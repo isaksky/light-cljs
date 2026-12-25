@@ -1474,14 +1474,16 @@ fn lower_plan(
 /// A nested run that can be emitted directly from its existing operands.
 /// Keep the IR intact for inference and for any emission without this table.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RepeatedUpdate {
+#[doc(hidden)]
+pub struct RepeatedUpdate {
     pub base: ExprId,
     pub slot: usize,
     pub updater: ExprId,
     pub count: usize,
 }
 
-pub(crate) type RepeatedUpdates = HashMap<ExprId, RepeatedUpdate>;
+#[doc(hidden)]
+pub type RepeatedUpdates = HashMap<ExprId, RepeatedUpdate>;
 
 fn repeated_update(
     program: &Program,
@@ -1841,7 +1843,8 @@ impl<'a> Rewriter<'a> {
 
 /// Fuse profitable mixed `assoc`, `dissoc`, and `update` chains on proven fresh
 /// private literals and `nil`. Returns the number of rewritten chains.
-pub(crate) fn fuse_mixed_map_edits(
+#[doc(hidden)]
+pub fn fuse_mixed_map_edits(
     program: &mut Program,
     facts: &ProgramFacts,
     repeats: &mut RepeatedUpdates,

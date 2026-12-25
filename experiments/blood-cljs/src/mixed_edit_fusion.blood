@@ -1,0 +1,2166 @@
+namespace light_cljs.mixed_edit_fusion
+
+/// Owned canonical scalar literal key (flattened, no nested `Option`).
+/// Matches `src/mixed_edit_fusion.rs::PathKey`.
+@derive(Eq, Hash, Show)
+pub enum PathKey {
+    Nil
+    Bool(bool)
+    Number(u64)
+    String(Vec<u16>)
+    KeywordBare(Vec<u16>)
+    KeywordNs {
+        ns: Vec<u16>
+        name: Vec<u16>
+    }
+}
+
+pub fn PathKey.clone_key(k: PathKey) -> PathKey {
+    match k {
+        .Nil => .Nil
+        .Bool(b) => .Bool(b)
+        .Number(n) => .Number(n)
+        .String(units) => .String(units.clone())
+        .KeywordBare(name) => .KeywordBare(name.clone())
+        .KeywordNs { ns, name } => .KeywordNs { ns: ns.clone(), name: name.clone() }
+    }
+}
+
+priv fn contains_slash_u16(units: [u16]) -> bool {
+    let slash: u16 = '/'
+    for i in 0..units.len() {
+        if units[i] == slash {
+            return true
+        }
+    }
+    false
+}
+
+/// Extract an owned scalar literal key, rejecting `NaN`, `-0.0`, dynamic
+/// expressions, collections, symbols, and keywords with embedded `/` splits.
+pub fn extract_path_key(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> Option<PathKey> {
+    match prog.exprs[id.index].kind {
+        .Nil => .Some(.Nil)
+        .Bool(b) => .Some(.Bool(b))
+        .Number(n) => {
+            if n.is_nan() || (n == 0.0 && (n.to_bits() >> 63) != 0) {
+                .None
+            } else {
+                .Some(.Number(n.to_bits()))
+            }
+        }
+        .String(sid) => .Some(.String(prog.strings[sid.index].clone()))
+        .Keyword(nid) => {
+            let slash: u16 = '/'
+            if prog.named_literals[nid.index].ns is .Some(ns) {
+                if contains_slash_u16(ns) || contains_slash_u16(prog.named_literals[nid.index].name) {
+                    return .None
+                }
+                .Some(.KeywordNs {
+                    ns: ns.clone(),
+                    name: prog.named_literals[nid.index].name.clone()
+                })
+            } else {
+                if contains_slash_u16(prog.named_literals[nid.index].name)
+                    && !(prog.named_literals[nid.index].name.len() == 1
+                        && prog.named_literals[nid.index].name[0] == slash)
+                {
+                    return .None
+                }
+                .Some(.KeywordBare(prog.named_literals[nid.index].name.clone()))
+            }
+        }
+        _ => .None
+    }
+}
+
+pub const FNV_OFFSET: u64 = 14695981039346656037u64
+pub const FNV_PRIME: u64 = 1099511628211u64
+
+@overflow(wrap)
+pub fn hash_u64(h_in: u64, v: u64) -> u64 {
+    let h = h_in ^ v
+    h = h * FNV_PRIME
+    h
+}
+
+@overflow(wrap)
+priv fn hash_u16_slice(h_in: u64, units: [u16]) -> u64 {
+    let h = hash_u64(h_in, units.len())
+    for i in 0..units.len() {
+        h = (h ^ units[i].to_u64()) * FNV_PRIME
+    }
+    h
+}
+
+pub fn hash_path_key(h_in: u64, key: PathKey) -> u64 {
+    match key {
+        .Nil => hash_u64(h_in, 1)
+        .Bool(b) => hash_u64(hash_u64(h_in, 2), if b { 1 } else { 0 })
+        .Number(bits) => hash_u64(hash_u64(h_in, 3), bits)
+        .String(units) => hash_u16_slice(hash_u64(h_in, 4), units)
+        .KeywordBare(name) => hash_u16_slice(hash_u64(h_in, 5), name)
+        .KeywordNs { ns, name } => {
+            let h = hash_u16_slice(hash_u64(h_in, 6), ns)
+            hash_u16_slice(h, name)
+        }
+    }
+}
+
+pub fn hash_opt_path_key(h_in: u64, opt: Option<PathKey>) -> u64 {
+    match opt {
+        .None => hash_u64(h_in, 0)
+        .Some(k) => hash_path_key(h_in, k)
+    }
+}
+
+@overflow(wrap)
+pub fn hash_finish(h_in: u64) -> u64 {
+    let z = h_in
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+priv fn may_be_constant_pooled(
+    prog: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId,
+    depth: u8
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) => true
+        .Vector(items)
+        | .List(items)
+        | .Map(items)
+        | .Set(items)
+        | .LiteralMap(items)
+        | .LiteralSet(items) => {
+            if depth == 0 {
+                return true
+            }
+            for i in 0..items.len() {
+                if !may_be_constant_pooled(prog, items[i], depth - 1) {
+                    return false
+                }
+            }
+            true
+        }
+        .WithMeta { value, metadata } => {
+            if depth == 0 {
+                return true
+            }
+            may_be_constant_pooled(prog, value, depth - 1)
+                && may_be_constant_pooled(prog, metadata, depth - 1)
+        }
+        .ReaderLiteral { items, .. } => {
+            if depth == 0 {
+                return true
+            }
+            for i in 0..items.len() {
+                if !may_be_constant_pooled(prog, items[i], depth - 1) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn map_literal_fingerprint(
+    prog: light_cljs.ir.Program,
+    kind: light_cljs.ir.ExprKind
+) -> Option<u64> {
+    let .Map(items) = kind else { return .None }
+    if items.is_empty() || items.len() > 16 || items.len() % 2 != 0 {
+        return .None
+    }
+    let p: u64 = 0
+    while p + 1 < items.len() {
+        if !may_be_constant_pooled(prog, items[p + 1], 4) {
+            return .None
+        }
+        p += 2
+    }
+    let h = hash_u64(FNV_OFFSET, items.len())
+    for i in 0..items.len() {
+        h = hash_opt_path_key(h, extract_path_key(prog, items[i]))
+    }
+    .Some(hash_finish(h))
+}
+
+priv fn is_map_edit_call(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    let .Call { callee, args } = prog.exprs[id.index].kind else { return false }
+    match prog.exprs[callee.index].kind {
+        .CoreFn(.Assoc) => args.len() >= 3 && args.len() % 2 == 1
+        .CoreFn(.Dissoc) => args.len() >= 2
+        .CoreFn(.Update) => args.len() >= 3
+        _ => false
+    }
+}
+
+priv const NO_FRAME: u32 = 0xFFFFFFFFu32
+
+priv struct ProgramIndex {
+    exposed_maps: Set<u64>
+    local_uses: Vec<u32>
+    local_mutated: Vec<bool>
+    local_same_frame_use: Vec<bool>
+    local_inits: Vec<Option<light_cljs.ir.ExprId>>
+    numeric_locals: Vec<bool>
+}
+
+priv fn record_use(
+    mut local_uses: Vec<u32>,
+    local_def_frame: [u32],
+    mut local_same_frame_use: Vec<bool>,
+    local: light_cljs.ir.LocalId,
+    frame: u32
+) {
+    let idx = local.index
+    if idx < local_uses.len() {
+        let cur = local_uses[idx]
+        local_uses[idx] = if cur == 0xFFFFFFFFu32 { cur } else { cur + 1 }
+    }
+    if idx < local_def_frame.len() && idx < local_same_frame_use.len() {
+        if local_def_frame[idx] != frame {
+            local_same_frame_use[idx] = false
+        }
+    }
+}
+
+priv fn mark_captures(
+    mut local_uses: Vec<u32>,
+    mut local_same_frame_use: Vec<bool>,
+    caps: [light_cljs.ir.LocalId]
+) {
+    for i in 0..caps.len() {
+        let idx = caps[i].index
+        if idx < local_uses.len() {
+            let cur = local_uses[idx]
+            local_uses[idx] = if cur == 0xFFFFFFFFu32 { cur } else { cur + 1 }
+        }
+        if idx < local_same_frame_use.len() {
+            local_same_frame_use[idx] = false
+        }
+    }
+}
+
+priv fn push_child(
+    prog: light_cljs.ir.Program,
+    visited: [bool],
+    mut stack: Vec<(light_cljs.ir.ExprId, u32)>,
+    mut local_uses: Vec<u32>,
+    local_def_frame: [u32],
+    mut local_same_frame_use: Vec<bool>,
+    child: light_cljs.ir.ExprId,
+    child_frame: u32
+) {
+    if !visited[child.index] {
+        stack.push((child, child_frame))
+    } else if prog.exprs[child.index].kind is .Local(local) {
+        record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, child_frame)
+    }
+}
+
+priv fn mark_target_local(
+    prog: light_cljs.ir.Program,
+    id_in: light_cljs.ir.ExprId,
+    mut mutated: Vec<bool>
+) {
+    let cur = id_in
+    for _ in 0..8 {
+        match prog.exprs[cur.index].kind {
+            .Local(local) => {
+                if local.index < mutated.len() {
+                    mutated[local.index] = true
+                }
+                return
+            }
+            .Property { receiver, .. } | .JsIndex { receiver, .. } => cur = receiver
+            _ => return
+        }
+    }
+}
+
+priv fn is_simple_numeric_update(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    self_local: light_cljs.ir.LocalId,
+    id: light_cljs.ir.ExprId,
+    depth: u8
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .Number(_) => true
+        .Local(local) => local == self_local
+        .Call { callee, args } => {
+            if depth == 0 {
+                return false
+            }
+            let .CoreFn(core) = prog.exprs[callee.index].kind else { return false }
+            if facts.replaced(core) {
+                return false
+            }
+            match core {
+                .Inc | .Dec => {
+                    args.len() == 1
+                        && is_simple_numeric_update(prog, facts, self_local, args[0], depth - 1)
+                }
+                .Add | .Subtract | .Multiply | .Divide => {
+                    if args.is_empty() {
+                        return false
+                    }
+                    for i in 0..args.len() {
+                        if !is_simple_numeric_update(prog, facts, self_local, args[i], depth - 1) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn is_private_map_literal(
+    index: ProgramIndex,
+    prog: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId
+) -> bool {
+    let .Map(items) = prog.exprs[id.index].kind else { return false }
+    if items.is_empty() || items.len() > 16 || items.len() % 2 != 0 {
+        return false
+    }
+    match map_literal_fingerprint(prog, prog.exprs[id.index].kind) {
+        .None => true
+        .Some(key) => !index.exposed_maps.contains(key)
+    }
+}
+
+priv fn is_fresh_single_use_let(index: ProgramIndex, local: light_cljs.ir.LocalId) -> bool {
+    let idx = local.index
+    if idx >= index.local_uses.len() {
+        return false
+    }
+    index.local_uses[idx] == 1
+        && !index.local_mutated[idx]
+        && index.local_same_frame_use[idx]
+        && index.local_inits[idx].is_some()
+}
+
+priv fn is_trivial_operand(
+    prog: light_cljs.ir.Program,
+    index: ProgramIndex,
+    id: light_cljs.ir.ExprId
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) => true
+        .Local(local) => {
+            let idx = local.index
+            let mutated = if idx < index.local_mutated.len() { index.local_mutated[idx] } else { true }
+            let numeric = if idx < index.numeric_locals.len() { index.numeric_locals[idx] } else { false }
+            !mutated || numeric
+        }
+        _ => false
+    }
+}
+
+priv fn is_known_numeric_pure(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    index: ProgramIndex,
+    id: light_cljs.ir.ExprId,
+    depth: u8
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .Number(_) => true
+        .Local(local) => {
+            if local.index < index.numeric_locals.len() {
+                index.numeric_locals[local.index]
+            } else {
+                false
+            }
+        }
+        .Call { callee, args } => {
+            if depth == 0 {
+                return false
+            }
+            let .CoreFn(core) = prog.exprs[callee.index].kind else { return false }
+            if facts.replaced(core) {
+                return false
+            }
+            match core {
+                .Inc | .Dec => {
+                    args.len() == 1 && is_known_numeric_pure(prog, facts, index, args[0], depth - 1)
+                }
+                .Add | .Subtract | .Multiply | .Divide => {
+                    if args.is_empty() {
+                        return false
+                    }
+                    for i in 0..args.len() {
+                        if !is_known_numeric_pure(prog, facts, index, args[i], depth - 1) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                .BitAnd | .BitOr | .BitXor => {
+                    if args.len() < 2 {
+                        return false
+                    }
+                    for i in 0..args.len() {
+                        if !is_known_numeric_pure(prog, facts, index, args[i], depth - 1) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                .BitShiftLeft | .BitShiftRight | .UnsignedBitShiftRight => {
+                    if args.len() != 2 {
+                        return false
+                    }
+                    for i in 0..args.len() {
+                        if !is_known_numeric_pure(prog, facts, index, args[i], depth - 1) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn is_pure_value_expr(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    index: ProgramIndex,
+    id: light_cljs.ir.ExprId,
+    depth: u8
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) | .Fn { .. } => true
+        .Local(local) => {
+            let idx = local.index
+            let mutated = if idx < index.local_mutated.len() { index.local_mutated[idx] } else { true }
+            let numeric = if idx < index.numeric_locals.len() { index.numeric_locals[idx] } else { false }
+            !mutated || numeric
+        }
+        .CoreFn(core) => !facts.replaced(core)
+        .Vector(items) | .List(items) => {
+            if depth == 0 {
+                return false
+            }
+            for i in 0..items.len() {
+                if !is_pure_value_expr(prog, facts, index, items[i], depth - 1) {
+                    return false
+                }
+            }
+            true
+        }
+        .Map(items) => {
+            if depth == 0 || items.len() % 2 != 0 || items.len() > 16 {
+                return false
+            }
+            let seen: Set<PathKey> = Set.new()
+            let p: u64 = 0
+            while p + 1 < items.len() {
+                let .Some(k) = extract_path_key(prog, items[p]) else { return false }
+                if !seen.insert(move k) {
+                    return false
+                }
+                if !is_pure_value_expr(prog, facts, index, items[p + 1], depth - 1) {
+                    return false
+                }
+                p += 2
+            }
+            true
+        }
+        .Call { .. } => {
+            if depth == 0 {
+                return false
+            }
+            is_known_numeric_pure(prog, facts, index, id, depth)
+        }
+        _ => false
+    }
+}
+
+priv struct BaseEntry {
+    key: PathKey
+    key_expr: light_cljs.ir.ExprId
+    val_expr: light_cljs.ir.ExprId
+}
+
+@derive(Copy)
+priv enum BaseKind {
+    Unknown
+    Nil
+    ArrayMap
+}
+
+priv struct BaseProvenance {
+    kind: BaseKind
+    entries: Vec<BaseEntry>
+    may_be_pooled: bool
+    meta_expr: Option<light_cljs.ir.ExprId>
+    meta_is_reader: bool
+}
+
+priv fn unknown_base() -> BaseProvenance {
+    BaseProvenance {
+        kind: .Unknown,
+        entries: [],
+        may_be_pooled: false,
+        meta_expr: .None,
+        meta_is_reader: false
+    }
+}
+
+priv fn base_is_all_pure(
+    prov: BaseProvenance,
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    index: ProgramIndex
+) -> bool {
+    match prov.kind {
+        .Nil => true
+        .Unknown => false
+        .ArrayMap => {
+            for i in 0..prov.entries.len() {
+                if !is_pure_value_expr(prog, facts, index, prov.entries[i].val_expr, 4) {
+                    return false
+                }
+            }
+            if prov.meta_expr is .Some(m) {
+                if !is_pure_value_expr(prog, facts, index, m, 4) {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn base_allocs(prov: BaseProvenance, prog: light_cljs.ir.Program) -> u64 {
+    match prov.kind {
+        .Nil | .Unknown => 0
+        .ArrayMap => {
+            let map_pooled = prov.may_be_pooled
+            if map_pooled {
+                for i in 0..prov.entries.len() {
+                    if !may_be_constant_pooled(prog, prov.entries[i].val_expr, 4) {
+                        map_pooled = false
+                        break
+                    }
+                }
+            }
+            let base_cost: u64 = if map_pooled { 0 } else { 1 }
+            match prov.meta_expr {
+                .None => base_cost
+                .Some(m) => {
+                    if prog.exprs[m.index].kind is .Nil {
+                        base_cost
+                    } else if prov.meta_is_reader && map_pooled && may_be_constant_pooled(prog, m, 4) {
+                        0
+                    } else {
+                        base_cost + 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_base_entries(
+    prog: light_cljs.ir.Program,
+    items: [light_cljs.ir.ExprId]
+) -> Option<Vec<BaseEntry>> {
+    if items.len() % 2 != 0 || items.len() > 16 {
+        return .None
+    }
+    let entries: Vec<BaseEntry> = Vec.with_capacity(items.len() / 2)
+    let p: u64 = 0
+    while p + 1 < items.len() {
+        let key_expr = items[p]
+        let val_expr = items[p + 1]
+        let .Some(key) = extract_path_key(prog, key_expr) else { return .None }
+        for j in 0..entries.len() {
+            if entries[j].key == key {
+                return .None
+            }
+        }
+        entries.push(BaseEntry { key: move key, key_expr, val_expr })
+        p += 2
+    }
+    .Some(move entries)
+}
+
+priv fn inspect_base(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    index: ProgramIndex,
+    id_in: light_cljs.ir.ExprId,
+    follow_local: bool
+) -> BaseProvenance {
+    let cur = id_in
+    let meta_expr: Option<light_cljs.ir.ExprId> = .None
+    let meta_is_reader = false
+    let followed_local = false
+
+    for _ in 0..4 {
+        match prog.exprs[cur.index].kind {
+            .Nil => {
+                if meta_expr.is_some() {
+                    return unknown_base()
+                }
+                return BaseProvenance {
+                    kind: .Nil,
+                    entries: [],
+                    may_be_pooled: false,
+                    meta_expr: .None,
+                    meta_is_reader: false
+                }
+            }
+            .Map(items) => {
+                if !is_private_map_literal(index, prog, cur) {
+                    return unknown_base()
+                }
+                let .Some(entries) = collect_base_entries(prog, items) else {
+                    return unknown_base()
+                }
+                return BaseProvenance {
+                    kind: .ArrayMap,
+                    entries: move entries,
+                    may_be_pooled: true,
+                    meta_expr,
+                    meta_is_reader
+                }
+            }
+            .WithMeta { value, metadata } => {
+                if meta_expr.is_some() || facts.replaced(.WithMeta) {
+                    return unknown_base()
+                }
+                meta_expr = .Some(metadata)
+                meta_is_reader = true
+                cur = value
+            }
+            .Call { callee, args } => {
+                match prog.exprs[callee.index].kind {
+                    .CoreFn(.WithMeta) => {
+                        if meta_expr.is_some() || args.len() != 2 || facts.replaced(.WithMeta) {
+                            return unknown_base()
+                        }
+                        meta_expr = .Some(args[1])
+                        meta_is_reader = false
+                        cur = args[0]
+                    }
+                    .CoreFn(.ArrayMap) => {
+                        if facts.replaced(.ArrayMap) {
+                            return unknown_base()
+                        }
+                        let .Some(entries) = collect_base_entries(prog, args) else {
+                            return unknown_base()
+                        }
+                        return BaseProvenance {
+                            kind: .ArrayMap,
+                            entries: move entries,
+                            may_be_pooled: false,
+                            meta_expr,
+                            meta_is_reader
+                        }
+                    }
+                    _ => return unknown_base()
+                }
+            }
+            .Local(local) => {
+                if follow_local && !followed_local && meta_expr.is_none() {
+                    if !is_fresh_single_use_let(index, local) {
+                        return unknown_base()
+                    }
+                    let .Some(init) = index.local_inits[local.index] else {
+                        return unknown_base()
+                    }
+                    followed_local = true
+                    cur = init
+                } else {
+                    return unknown_base()
+                }
+            }
+            .Do(items) => {
+                if items.len() == 1 {
+                    cur = items[0]
+                } else {
+                    return unknown_base()
+                }
+            }
+            _ => return unknown_base()
+        }
+    }
+    unknown_base()
+}
+
+priv fn build_program_index(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts
+) -> Option<ProgramIndex> {
+    let expr_len = prog.exprs.len()
+    let local_len = prog.locals.len()
+    let local_mutated: Vec<bool> = Vec.with_capacity(local_len)
+    let local_js_mutated: Vec<bool> = Vec.with_capacity(local_len)
+    let local_uses: Vec<u32> = Vec.with_capacity(local_len)
+    let local_def_frame: Vec<u32> = Vec.with_capacity(local_len)
+    let local_same_frame_use: Vec<bool> = Vec.with_capacity(local_len)
+    let local_inits: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(local_len)
+    for _ in 0..local_len {
+        local_mutated.push(false)
+        local_js_mutated.push(false)
+        local_uses.push(0)
+        local_def_frame.push(NO_FRAME)
+        local_same_frame_use.push(true)
+        local_inits.push(.None)
+    }
+    let fb_keys = prog.field_bindings.keys_view()
+    for i in 0..fb_keys.len() {
+        let idx = fb_keys[i].index
+        if idx < local_len {
+            local_mutated[idx] = true
+            local_js_mutated[idx] = true
+        }
+    }
+
+    let visited: Vec<bool> = Vec.with_capacity(expr_len)
+    for _ in 0..expr_len {
+        visited.push(false)
+    }
+    let stack: Vec<(light_cljs.ir.ExprId, u32)> = [(prog.root, 0)]
+    let loop_bindings: Vec<(light_cljs.ir.RecurTargetId, light_cljs.ir.ExprId)> = []
+    let recur_exprs: Map<light_cljs.ir.RecurTargetId, Vec<light_cljs.ir.ExprId>> = Map.new()
+    let seen_maps: Set<u64> = Set.new()
+    let exposed_maps: Set<u64> = Set.new()
+    let candidate_bases: Vec<light_cljs.ir.ExprId> = []
+    let next_frame: u32 = 1
+    let children: Vec<light_cljs.ir.ExprId> = []
+
+    while stack.len() > 0 {
+        let (id, frame) = stack.pop() ?? break
+        if std.mem.replace(mut visited[id.index], true) {
+            if prog.exprs[id.index].kind is .Local(local) {
+                record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, frame)
+            }
+            continue
+        }
+        if prog.exprs[id.index].kind is .Call { args, .. } {
+            if is_map_edit_call(prog, id) && !is_map_edit_call(prog, args[0]) {
+                candidate_bases.push(args[0])
+            }
+        }
+        if map_literal_fingerprint(prog, prog.exprs[id.index].kind) is .Some(key) {
+            if !seen_maps.insert(key) {
+                let _ = exposed_maps.insert(key)
+            }
+        }
+        match prog.exprs[id.index].kind {
+            .Local(local) => {
+                record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, frame)
+            }
+            .Let { bindings, body } => {
+                for i in 0..bindings.len() {
+                    let local = bindings[i].local
+                    let init = bindings[i].init
+                    if local.index < local_inits.len() {
+                        local_inits[local.index] = .Some(init)
+                    }
+                    if local.index < local_def_frame.len() {
+                        local_def_frame[local.index] = frame
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, init, frame)
+                }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+            }
+            .Loop { target, bindings, body } => {
+                loop_bindings.push((target, id))
+                for i in 0..bindings.len() {
+                    let idx = bindings[i].local.index
+                    if idx < local_mutated.len() {
+                        local_mutated[idx] = true
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, bindings[i].init, frame)
+                }
+                let body_frame = next_frame
+                if next_frame < NO_FRAME {
+                    next_frame += 1
+                }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, body_frame)
+            }
+            .Fn { methods, .. } => {
+                for i in 0..methods.len() {
+                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].captures)
+                    let fn_frame = next_frame
+                    if next_frame < NO_FRAME {
+                        next_frame += 1
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].body, fn_frame)
+                }
+            }
+            .ExtendType { target, methods, .. } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
+                for i in 0..methods.len() {
+                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+                    let m_frame = next_frame
+                    if next_frame < NO_FRAME {
+                        next_frame += 1
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
+                }
+            }
+            .Reify { metadata, captures, methods } => {
+                mark_captures(mut local_uses, mut local_same_frame_use, captures)
+                if metadata is .Some(meta) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, meta, frame)
+                }
+                for i in 0..methods.len() {
+                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+                    let m_frame = next_frame
+                    if next_frame < NO_FRAME {
+                        next_frame += 1
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
+                }
+            }
+            .DefType { layout, methods, .. } => {
+                let lv = layout.view()
+                if lv.body is .Some(lb) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, lb, frame)
+                }
+                if lv.masks is .Some(lm) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, lm, frame)
+                }
+                for i in 0..methods.len() {
+                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+                    let m_frame = next_frame
+                    if next_frame < NO_FRAME {
+                        next_frame += 1
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
+                }
+            }
+            .Recur { target, args } => {
+                let list: Vec<light_cljs.ir.ExprId> = recur_exprs.remove(target) ?? []
+                list.push(id)
+                recur_exprs.insert(target, move list)
+                for i in 0..args.len() {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
+                }
+            }
+            .SetGlobal { target, value } => {
+                mark_target_local(prog, target, mut local_mutated)
+                mark_target_local(prog, target, mut local_js_mutated)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+            }
+            .JsDelete { receiver, key } => {
+                mark_target_local(prog, receiver, mut local_mutated)
+                mark_target_local(prog, receiver, mut local_js_mutated)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, key, frame)
+            }
+            .Binding { bindings, body } => {
+                for i in 0..bindings.len() {
+                    let target = bindings[i].first
+                    let value = bindings[i].second
+                    mark_target_local(prog, target, mut local_mutated)
+                    mark_target_local(prog, target, mut local_js_mutated)
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+                }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+            }
+            .JsTemplate { args, .. } => {
+                for i in 0..args.len() {
+                    mark_target_local(prog, args[i], mut local_mutated)
+                    mark_target_local(prog, args[i], mut local_js_mutated)
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
+                }
+            }
+            _ => {
+                children.clear()
+                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                for i in 0..children.len() {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, children[i], frame)
+                }
+            }
+        }
+    }
+
+    let numeric_locals: Vec<bool> = Vec.with_capacity(local_len)
+    for _ in 0..local_len {
+        numeric_locals.push(false)
+    }
+    for lb_i in 0..loop_bindings.len() {
+        let target = loop_bindings[lb_i].0
+        let loop_id = loop_bindings[lb_i].1
+        let .Loop { bindings, .. } = prog.exprs[loop_id.index].kind else { continue }
+        let calls_opt = recur_exprs.get_view(target)
+        for pos in 0..bindings.len() {
+            let local = bindings[pos].local
+            let init = bindings[pos].init
+            if local.index >= local_len || local_js_mutated[local.index] {
+                continue
+            }
+            if !(prog.exprs[init.index].kind is .Number(_)) {
+                continue
+            }
+            let all_numeric = true
+            if calls_opt is .Some(calls) {
+                for ci in 0..calls.len() {
+                    let .Recur { args, .. } = prog.exprs[calls[ci].index].kind else {
+                        all_numeric = false
+                        break
+                    }
+                    if pos >= args.len()
+                        || !is_simple_numeric_update(prog, facts, local, args[pos], 4)
+                    {
+                        all_numeric = false
+                        break
+                    }
+                }
+            }
+            if all_numeric {
+                numeric_locals[local.index] = true
+            }
+        }
+    }
+
+    let index = ProgramIndex {
+        exposed_maps: move exposed_maps,
+        local_uses: move local_uses,
+        local_mutated: move local_mutated,
+        local_same_frame_use: move local_same_frame_use,
+        local_inits: move local_inits,
+        numeric_locals: move numeric_locals
+    }
+
+    let any_eligible = for i in 0..candidate_bases.len() {
+        let prov = inspect_base(prog, facts, index, candidate_bases[i], true)
+        if !(prov.kind is .Unknown) {
+            break true
+        }
+    } else {
+        false
+    }
+    if any_eligible {
+        .Some(move index)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum StepKind {
+    Assoc
+    Dissoc
+    Update
+}
+
+priv struct EditStep {
+    call_id: light_cljs.ir.ExprId
+    kind: StepKind
+    rest_args: Vec<light_cljs.ir.ExprId>
+}
+
+priv fn unwind_nested_edits(
+    prog: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId
+) -> Option<(light_cljs.ir.ExprId, Vec<EditStep>)> {
+    if !is_map_edit_call(prog, id) {
+        return .None
+    }
+    let steps: Vec<EditStep> = []
+    let cur = id
+    while prog.exprs[cur.index].kind is .Call { callee, args } {
+        let kind: StepKind = match prog.exprs[callee.index].kind {
+            .CoreFn(.Assoc) => {
+                if args.len() >= 3 && args.len() % 2 == 1 { .Assoc } else { break }
+            }
+            .CoreFn(.Dissoc) => {
+                if args.len() >= 2 { .Dissoc } else { break }
+            }
+            .CoreFn(.Update) => {
+                if args.len() >= 3 { .Update } else { break }
+            }
+            _ => break
+        }
+        let rest: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(args.len() - 1)
+        for j in 1..args.len() {
+            rest.push(args[j])
+        }
+        steps.push(EditStep { call_id: cur, kind, rest_args: move rest })
+        cur = args[0]
+    }
+    let rev: Vec<EditStep> = Vec.with_capacity(steps.len())
+    let k = steps.len()
+    while k > 0 {
+        k -= 1
+        let st = steps.pop() ?? break
+        rev.push(move st)
+    }
+    .Some((cur, move rev))
+}
+
+@derive(Copy, Eq, Show)
+priv enum SimVal {
+    Base(u64)
+    StepAssoc {
+        step_idx: u64
+        pair_idx: u64
+    }
+    StepUpdate(u64)
+}
+
+priv struct SimEntry {
+    key: PathKey
+    key_expr: light_cljs.ir.ExprId
+    val: SimVal
+}
+
+priv fn clone_sim_entries(src: [SimEntry]) -> Vec<SimEntry> {
+    let out: Vec<SimEntry> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(SimEntry {
+            key: src[i].key.clone_key(),
+            key_expr: src[i].key_expr,
+            val: src[i].val
+        })
+    }
+    out
+}
+
+priv fn find_sim_entry(entries: [SimEntry], key: PathKey) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_sim_entry_at(mut entries: Vec<SimEntry>, pos: u64) {
+    let n = entries.len()
+    if pos >= n {
+        return
+    }
+    let out: Vec<SimEntry> = Vec.with_capacity(n - 1)
+    for i in 0..n {
+        if i != pos {
+            out.push(SimEntry {
+                key: entries[i].key.clone_key(),
+                key_expr: entries[i].key_expr,
+                val: entries[i].val
+            })
+        }
+    }
+    entries = move out
+}
+
+priv struct ChainPlan {
+    base_is_nil: bool
+    base_entries: Vec<(light_cljs.ir.ExprId, light_cljs.ir.ExprId)>
+    base_entry_used: Vec<bool>
+    base_meta: Option<light_cljs.ir.ExprId>
+    prefix_len: u64
+    update_old_source: Vec<Option<SimVal>>
+    final_is_nil: bool
+    final_entries: Vec<(light_cljs.ir.ExprId, SimVal)>
+}
+
+priv fn plan_chain(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    index: ProgramIndex,
+    base_expr: light_cljs.ir.ExprId,
+    steps: [EditStep]
+) -> Option<ChainPlan> {
+    if steps.len() < 2 {
+        return .None
+    }
+
+    let base_prov = inspect_base(prog, facts, index, base_expr, false)
+    let base_cost = base_allocs(base_prov, prog)
+    let base_is_nil = false
+    let base_meta: Option<light_cljs.ir.ExprId> = .None
+    let base_pairs: Vec<(light_cljs.ir.ExprId, light_cljs.ir.ExprId)> = []
+    let state_is_nil = false
+    let state_entries: Vec<SimEntry> = []
+
+    match base_prov.kind {
+        .Unknown => return .None
+        .Nil => {
+            base_is_nil = true
+            state_is_nil = true
+        }
+        .ArrayMap => {
+            base_meta = base_prov.meta_expr
+            for idx in 0..base_prov.entries.len() {
+                base_pairs.push((base_prov.entries[idx].key_expr, base_prov.entries[idx].val_expr))
+                state_entries.push(SimEntry {
+                    key: base_prov.entries[idx].key.clone_key(),
+                    key_expr: base_prov.entries[idx].key_expr,
+                    val: .Base(idx)
+                })
+            }
+        }
+    }
+
+    let update_old_source: Vec<Option<SimVal>> = []
+    let prefix_len: u64 = 0
+    let distinct_assocs_only = true
+    let unfused_edit_allocs: u64 = 0
+
+    for step_idx in 0..steps.len() {
+        let next_is_nil = state_is_nil
+        let next_entries = clone_sim_entries(state_entries)
+        let step_allocs: u64 = 0
+        let step_update_old: Option<SimVal> = .None
+        let repeated_assoc = false
+        let step_ok = true
+        let rest = steps[step_idx].rest_args
+
+        match steps[step_idx].kind {
+            .Assoc => {
+                let pair_idx: u64 = 0
+                let p: u64 = 0
+                while p + 1 < rest.len() {
+                    let key_expr = rest[p]
+                    let .Some(key) = extract_path_key(prog, key_expr) else {
+                        step_ok = false
+                        break
+                    }
+                    step_allocs += 1
+                    let sim_val = SimVal.StepAssoc { step_idx, pair_idx }
+                    if next_is_nil {
+                        next_is_nil = false
+                        next_entries = [SimEntry { key: move key, key_expr, val: sim_val }]
+                    } else if find_sim_entry(next_entries, key) is .Some(pos) {
+                        if next_entries[pos].val is .StepAssoc { .. } {
+                            repeated_assoc = true
+                        }
+                        next_entries[pos].val = sim_val
+                    } else if next_entries.len() >= 8 {
+                        step_ok = false
+                        break
+                    } else {
+                        next_entries.push(SimEntry { key: move key, key_expr, val: sim_val })
+                    }
+                    pair_idx += 1
+                    p += 2
+                }
+            }
+            .Dissoc => {
+                for di in 0..rest.len() {
+                    let .Some(key) = extract_path_key(prog, rest[di]) else {
+                        step_ok = false
+                        break
+                    }
+                    if !next_is_nil {
+                        step_allocs += 1
+                        if find_sim_entry(next_entries, key) is .Some(pos) {
+                            remove_sim_entry_at(mut next_entries, pos)
+                        }
+                    }
+                }
+            }
+            .Update => {
+                let key_expr = rest[0]
+                let extra_count = rest.len() - 2
+                if extra_count >= 4 && (facts.replaced(.Apply) || facts.replaced(.ArraySeq)) {
+                    step_ok = false
+                } else if extract_path_key(prog, key_expr) is .Some(key) {
+                    step_allocs += 1
+                    let sim_val = SimVal.StepUpdate(step_idx)
+                    if next_is_nil {
+                        next_is_nil = false
+                        next_entries = [SimEntry { key: move key, key_expr, val: sim_val }]
+                    } else if find_sim_entry(next_entries, key) is .Some(pos) {
+                        step_update_old = .Some(next_entries[pos].val)
+                        next_entries[pos].val = sim_val
+                    } else if next_entries.len() >= 8 {
+                        step_ok = false
+                    } else {
+                        next_entries.push(SimEntry { key: move key, key_expr, val: sim_val })
+                    }
+                } else {
+                    step_ok = false
+                }
+            }
+        }
+
+        if !step_ok {
+            break
+        }
+        state_is_nil = next_is_nil
+        state_entries = move next_entries
+        unfused_edit_allocs += step_allocs
+        prefix_len = step_idx + 1
+        distinct_assocs_only = distinct_assocs_only && (steps[step_idx].kind == .Assoc) && !repeated_assoc
+        update_old_source.push(step_update_old)
+    }
+
+    if prefix_len < 2 || distinct_assocs_only {
+        return .None
+    }
+
+    let final_is_nil = state_is_nil
+    let final_empty_map = !final_is_nil && state_entries.is_empty()
+    if final_empty_map && facts.replaced(.ArrayMap) {
+        return .None
+    }
+
+    let has_eff_meta = false
+    if base_meta is .Some(m) {
+        if !(prog.exprs[m.index].kind is .Nil) {
+            has_eff_meta = true
+        }
+    }
+    let fused_allocs: u64 = if final_is_nil { 0 } else if has_eff_meta { 2 } else { 1 }
+    if base_cost + unfused_edit_allocs <= fused_allocs {
+        return .None
+    }
+
+    let base_entry_used: Vec<bool> = Vec.with_capacity(base_pairs.len())
+    for _ in 0..base_pairs.len() {
+        base_entry_used.push(false)
+    }
+    for i in 0..update_old_source.len() {
+        if update_old_source[i] is .Some(.Base(bidx)) {
+            base_entry_used[bidx] = true
+        }
+    }
+
+    let final_entries: Vec<(light_cljs.ir.ExprId, SimVal)> = []
+    if !final_is_nil {
+        for i in 0..state_entries.len() {
+            let v = state_entries[i].val
+            if v is .Base(bidx) {
+                base_entry_used[bidx] = true
+            }
+            final_entries.push((state_entries[i].key_expr, v))
+        }
+    }
+
+    .Some(ChainPlan {
+        base_is_nil,
+        base_entries: move base_pairs,
+        base_entry_used: move base_entry_used,
+        base_meta,
+        prefix_len,
+        update_old_source: move update_old_source,
+        final_is_nil,
+        final_entries: move final_entries
+    })
+}
+
+@derive(Copy, Eq, Show)
+priv enum ValHandle {
+    Nil
+    Local(light_cljs.ir.LocalId)
+    Trivial(light_cljs.ir.ExprId)
+}
+
+@derive(Copy)
+priv struct BuilderMeta {
+    span: light_cljs.tokenizer.Span
+    source_index: u64
+    compile_half: bool
+}
+
+priv fn push_expr(
+    mut prog: light_cljs.ir.Program,
+    meta: BuilderMeta,
+    move kind: light_cljs.ir.ExprKind,
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId {
+    let id = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: move kind,
+        span: meta.span,
+        context,
+        source_index: meta.source_index,
+        compile_half: meta.compile_half
+    })
+    id
+}
+
+priv fn push_val(
+    mut prog: light_cljs.ir.Program,
+    meta: BuilderMeta,
+    move kind: light_cljs.ir.ExprKind
+) -> light_cljs.ir.ExprId {
+    push_expr(mut prog, meta, move kind, .Value)
+}
+
+priv fn push_local(
+    mut prog: light_cljs.ir.Program,
+    meta: BuilderMeta,
+    name: str
+) -> light_cljs.ir.LocalId {
+    let id = light_cljs.ir.LocalId { index: prog.locals.len() }
+    prog.locals.push(light_cljs.ir.LocalBinding {
+        name: name.clone(),
+        span: meta.span,
+        source_index: meta.source_index
+    })
+    id
+}
+
+priv fn local_ref(
+    mut prog: light_cljs.ir.Program,
+    meta: BuilderMeta,
+    local: light_cljs.ir.LocalId
+) -> light_cljs.ir.ExprId {
+    push_val(mut prog, meta, .Local(local))
+}
+
+priv fn clone_simple(
+    mut prog: light_cljs.ir.Program,
+    meta: BuilderMeta,
+    id: light_cljs.ir.ExprId
+) -> light_cljs.ir.ExprId {
+    let kind = prog.exprs[id.index].kind.clone()
+    push_val(mut prog, meta, move kind)
+}
+
+priv fn handle_to_expr(
+    mut prog: light_cljs.ir.Program,
+    meta: BuilderMeta,
+    handle: ValHandle
+) -> light_cljs.ir.ExprId {
+    match handle {
+        .Nil => push_val(mut prog, meta, .Nil)
+        .Local(l) => local_ref(mut prog, meta, l)
+        .Trivial(id) => clone_simple(mut prog, meta, id)
+    }
+}
+
+priv fn is_guaranteed_non_null_pure_callee(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    id: light_cljs.ir.ExprId
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .CoreFn(core) => {
+            ops[core.table_row()].value == light_cljs.core_operations.FN && !facts.replaced(core)
+        }
+        .Keyword(_) | .Fn { .. } => true
+        _ => false
+    }
+}
+
+priv struct StepLoweringInfo {
+    kind: StepKind
+    is_apply: bool
+    assoc_vals: Vec<(light_cljs.ir.ExprId, bool)>
+    fn_expr: light_cljs.ir.ExprId
+    bind_fn: bool
+    extra_direct: Vec<(light_cljs.ir.ExprId, bool)>
+    extra_apply: Vec<light_cljs.ir.ExprId>
+}
+
+priv fn resolve_source(
+    src: SimVal,
+    base_handles: [ValHandle],
+    assoc_handles: [Vec<ValHandle>],
+    update_handles: [Option<ValHandle>]
+) -> ValHandle {
+    match src {
+        .Base(idx) => base_handles[idx]
+        .StepAssoc { step_idx, pair_idx } => assoc_handles[step_idx][pair_idx]
+        .StepUpdate(step_idx) => update_handles[step_idx] ?? .Nil
+    }
+}
+
+priv fn lower_plan(
+    mut prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    index: ProgramIndex,
+    steps: [EditStep],
+    plan: ChainPlan,
+    anchor_expr: light_cljs.ir.ExprId
+) -> light_cljs.ir.ExprId {
+    let ae = prog.exprs[anchor_expr.index]
+    let meta = BuilderMeta {
+        span: ae.span,
+        source_index: ae.source_index,
+        compile_half: ae.compile_half
+    }
+
+    let base_val_trivial: Vec<bool> = Vec.with_capacity(plan.base_entries.len())
+    let base_val_pure: Vec<bool> = Vec.with_capacity(plan.base_entries.len())
+    for i in 0..plan.base_entries.len() {
+        let v = plan.base_entries[i].1
+        base_val_trivial.push(is_trivial_operand(prog, index, v))
+        base_val_pure.push(is_pure_value_expr(prog, facts, index, v, 4))
+    }
+
+    let has_meta = false
+    let meta_expr = light_cljs.ir.ExprId { index: 0 }
+    let meta_is_nil = false
+    let meta_is_trivial = false
+    if plan.base_meta is .Some(m) {
+        has_meta = true
+        meta_expr = m
+        meta_is_nil = prog.exprs[m.index].kind is .Nil
+        meta_is_trivial = is_trivial_operand(prog, index, m)
+    }
+
+    let dummy_eid = light_cljs.ir.ExprId { index: 0 }
+    let step_infos: Vec<StepLoweringInfo> = Vec.with_capacity(plan.prefix_len)
+    for si in 0..plan.prefix_len {
+        let rest = steps[si].rest_args
+        match steps[si].kind {
+            .Assoc => {
+                let vals: Vec<(light_cljs.ir.ExprId, bool)> = []
+                let p: u64 = 0
+                while p + 1 < rest.len() {
+                    let ve = rest[p + 1]
+                    vals.push((ve, is_trivial_operand(prog, index, ve)))
+                    p += 2
+                }
+                step_infos.push(StepLoweringInfo {
+                    kind: .Assoc,
+                    is_apply: false,
+                    assoc_vals: move vals,
+                    fn_expr: dummy_eid,
+                    bind_fn: false,
+                    extra_direct: [],
+                    extra_apply: []
+                })
+            }
+            .Dissoc => {
+                step_infos.push(StepLoweringInfo {
+                    kind: .Dissoc,
+                    is_apply: false,
+                    assoc_vals: [],
+                    fn_expr: dummy_eid,
+                    bind_fn: false,
+                    extra_direct: [],
+                    extra_apply: []
+                })
+            }
+            .Update => {
+                let fn_expr = rest[1]
+                let extra_len = rest.len() - 2
+                if extra_len >= 4 {
+                    let extra: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(extra_len)
+                    for ei in 2..rest.len() {
+                        extra.push(rest[ei])
+                    }
+                    step_infos.push(StepLoweringInfo {
+                        kind: .Update,
+                        is_apply: true,
+                        assoc_vals: [],
+                        fn_expr,
+                        bind_fn: false,
+                        extra_direct: [],
+                        extra_apply: move extra
+                    })
+                } else {
+                    let any_extra_impure = for ei in 2..rest.len() {
+                        if !is_pure_value_expr(prog, facts, index, rest[ei], 4) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    let fn_safe = is_guaranteed_non_null_pure_callee(prog, facts, ops, fn_expr)
+                    let bind_fn = any_extra_impure && !fn_safe
+                    let extra: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(extra_len)
+                    for ei in 2..rest.len() {
+                        let a = rest[ei]
+                        extra.push((a, any_extra_impure && !is_trivial_operand(prog, index, a)))
+                    }
+                    step_infos.push(StepLoweringInfo {
+                        kind: .Update,
+                        is_apply: false,
+                        assoc_vals: [],
+                        fn_expr,
+                        bind_fn,
+                        extra_direct: move extra,
+                        extra_apply: []
+                    })
+                }
+            }
+        }
+    }
+
+    let outer_bindings: Vec<light_cljs.ir.LocalInit> = []
+
+    let base_handles: Vec<ValHandle> = Vec.with_capacity(plan.base_entries.len())
+    if !plan.base_is_nil {
+        for i in 0..plan.base_entries.len() {
+            let val_expr = plan.base_entries[i].1
+            if !plan.base_entry_used[i] && base_val_pure[i] {
+                base_handles.push(.Nil)
+            } else if base_val_trivial[i] {
+                base_handles.push(.Trivial(val_expr))
+            } else {
+                let loc = push_local(mut prog, meta, "me_b")
+                outer_bindings.push(light_cljs.ir.LocalInit { local: loc, init: val_expr })
+                base_handles.push(.Local(loc))
+            }
+        }
+    }
+
+    let meta_handle: Option<ValHandle> = if !has_meta || meta_is_nil {
+        .None
+    } else if meta_is_trivial {
+        .Some(.Trivial(meta_expr))
+    } else {
+        let loc = push_local(mut prog, meta, "me_meta")
+        outer_bindings.push(light_cljs.ir.LocalInit { local: loc, init: meta_expr })
+        .Some(.Local(loc))
+    }
+
+    let assoc_handles: Vec<Vec<ValHandle>> = Vec.with_capacity(plan.prefix_len)
+    let update_handles: Vec<Option<ValHandle>> = Vec.with_capacity(plan.prefix_len)
+    for _ in 0..plan.prefix_len {
+        assoc_handles.push([])
+        update_handles.push(.None)
+    }
+
+    for si in 0..step_infos.len() {
+        match step_infos[si].kind {
+            .Assoc => {
+                let handles: Vec<ValHandle> = Vec.with_capacity(step_infos[si].assoc_vals.len())
+                for vi in 0..step_infos[si].assoc_vals.len() {
+                    let ve = step_infos[si].assoc_vals[vi].0
+                    if step_infos[si].assoc_vals[vi].1 {
+                        handles.push(.Trivial(ve))
+                    } else {
+                        let loc = push_local(mut prog, meta, "me_v")
+                        outer_bindings.push(light_cljs.ir.LocalInit { local: loc, init: ve })
+                        handles.push(.Local(loc))
+                    }
+                }
+                assoc_handles[si] = move handles
+            }
+            .Dissoc => {}
+            .Update => {
+                let old_handle: ValHandle = match plan.update_old_source[si] {
+                    .None => .Nil
+                    .Some(src) => resolve_source(src, base_handles, assoc_handles, update_handles)
+                }
+                if step_infos[si].is_apply {
+                    let old_expr = handle_to_expr(mut prog, meta, old_handle)
+                    let tail_items: Vec<light_cljs.ir.ExprId> = []
+                    for ti in 3..step_infos[si].extra_apply.len() {
+                        tail_items.push(step_infos[si].extra_apply[ti])
+                    }
+                    let tail_arr = push_val(mut prog, meta, .ReaderLiteral {
+                        kind: .JsArray,
+                        items: move tail_items,
+                        quoted: false
+                    })
+                    let array_seq_callee = push_val(mut prog, meta, .CoreFn(.ArraySeq))
+                    let tail_seq = push_val(mut prog, meta, .Call {
+                        callee: array_seq_callee,
+                        args: [tail_arr]
+                    })
+                    let apply_callee = push_val(mut prog, meta, .CoreFn(.Apply))
+                    let call = push_val(mut prog, meta, .Call {
+                        callee: apply_callee,
+                        args: [
+                            step_infos[si].fn_expr,
+                            old_expr,
+                            step_infos[si].extra_apply[0],
+                            step_infos[si].extra_apply[1],
+                            step_infos[si].extra_apply[2],
+                            tail_seq
+                        ]
+                    })
+                    let u_loc = push_local(mut prog, meta, "me_u")
+                    outer_bindings.push(light_cljs.ir.LocalInit { local: u_loc, init: call })
+                    update_handles[si] = .Some(.Local(u_loc))
+                } else {
+                    let callee = if step_infos[si].bind_fn {
+                        let f_loc = push_local(mut prog, meta, "me_fn")
+                        outer_bindings.push(light_cljs.ir.LocalInit { local: f_loc, init: step_infos[si].fn_expr })
+                        local_ref(mut prog, meta, f_loc)
+                    } else {
+                        step_infos[si].fn_expr
+                    }
+                    let old_expr = handle_to_expr(mut prog, meta, old_handle)
+                    let call_args: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(2 + step_infos[si].extra_direct.len())
+                    call_args.push(push_val(mut prog, meta, .Nil))
+                    call_args.push(old_expr)
+                    for ai in 0..step_infos[si].extra_direct.len() {
+                        let ae_id = step_infos[si].extra_direct[ai].0
+                        if step_infos[si].extra_direct[ai].1 {
+                            let a_loc = push_local(mut prog, meta, "me_a")
+                            outer_bindings.push(light_cljs.ir.LocalInit { local: a_loc, init: ae_id })
+                            call_args.push(local_ref(mut prog, meta, a_loc))
+                        } else {
+                            call_args.push(ae_id)
+                        }
+                    }
+                    let call = push_val(mut prog, meta, .MethodCall {
+                        receiver: callee,
+                        method: "call",
+                        args: move call_args
+                    })
+                    let u_loc = push_local(mut prog, meta, "me_u")
+                    outer_bindings.push(light_cljs.ir.LocalInit { local: u_loc, init: call })
+                    update_handles[si] = .Some(.Local(u_loc))
+                }
+            }
+        }
+    }
+
+    let map_expr: light_cljs.ir.ExprId = if plan.final_is_nil {
+        push_val(mut prog, meta, .Nil)
+    } else if plan.final_entries.is_empty() {
+        let callee = push_val(mut prog, meta, .CoreFn(.ArrayMap))
+        push_val(mut prog, meta, .Call { callee, args: [] })
+    } else {
+        let items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(plan.final_entries.len() * 2)
+        let all_const_poolable = true
+        for fi in 0..plan.final_entries.len() {
+            let key = clone_simple(mut prog, meta, plan.final_entries[fi].0)
+            let handle = resolve_source(plan.final_entries[fi].1, base_handles, assoc_handles, update_handles)
+            let val = handle_to_expr(mut prog, meta, handle)
+            if !may_be_constant_pooled(prog, val, 4) {
+                all_const_poolable = false
+            }
+            items.push(key)
+            items.push(val)
+        }
+        if all_const_poolable {
+            let fresh_loc = push_local(mut prog, meta, "me_fresh")
+            outer_bindings.push(light_cljs.ir.LocalInit { local: fresh_loc, init: items[1] })
+            items[1] = local_ref(mut prog, meta, fresh_loc)
+        }
+        push_val(mut prog, meta, .Map(move items))
+    }
+
+    if meta_handle is .Some(mh) {
+        let meta_val = handle_to_expr(mut prog, meta, mh)
+        map_expr = push_val(mut prog, meta, .WithMeta { value: map_expr, metadata: meta_val })
+    }
+
+    for si in plan.prefix_len..steps.len() {
+        let prior = push_local(mut prog, meta, "me_map")
+        outer_bindings.push(light_cljs.ir.LocalInit { local: prior, init: map_expr })
+        let core: light_cljs.core_fn_id.CoreFnId = match steps[si].kind {
+            .Assoc => .Assoc
+            .Dissoc => .Dissoc
+            .Update => .Update
+        }
+        let callee = push_val(mut prog, meta, .CoreFn(core))
+        let rest = steps[si].rest_args
+        let args: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(1 + rest.len())
+        args.push(local_ref(mut prog, meta, prior))
+        for ri in 0..rest.len() {
+            args.push(rest[ri])
+        }
+        map_expr = push_val(mut prog, meta, .Call { callee, args: move args })
+    }
+
+    if outer_bindings.is_empty() {
+        map_expr
+    } else {
+        push_val(mut prog, meta, .Let { bindings: move outer_bindings, body: map_expr })
+    }
+}
+
+/// A nested run that can be emitted directly from its existing operands.
+/// Matches `src/mixed_edit_fusion.rs::RepeatedUpdate`.
+@derive(Copy, Eq, Show)
+pub struct RepeatedUpdate {
+    pub base: light_cljs.ir.ExprId
+    pub slot: u64
+    pub updater: light_cljs.ir.ExprId
+    pub count: u64
+}
+
+priv fn repeated_update(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    base: light_cljs.ir.ExprId,
+    steps: [EditStep],
+    plan: ChainPlan
+) -> Option<RepeatedUpdate> {
+    if plan.prefix_len != steps.len() || !(prog.exprs[base.index].kind is .Map(_)) {
+        return .None
+    }
+    let .Some(.Base(entry)) = plan.update_old_source[0] else { return .None }
+    let updater = steps[0].rest_args[1]
+    let .CoreFn(core) = prog.exprs[updater.index].kind else { return .None }
+    if facts.replaced(core) || ops[core.table_row()].value != light_cljs.core_operations.FN {
+        return .None
+    }
+    let prior = base
+    for i in 0..steps.len() {
+        let .Call { args, .. } = prog.exprs[steps[i].call_id.index].kind else { return .None }
+        if args[0] != prior || args.len() != 3 {
+            return .None
+        }
+        match prog.exprs[args[2].index].kind {
+            .CoreFn(f) => {
+                if f != core {
+                    return .None
+                }
+            }
+            _ => return .None
+        }
+        if i > 0 {
+            match plan.update_old_source[i] {
+                .Some(.StepUpdate(step_idx)) => {
+                    if step_idx + 1 != i {
+                        return .None
+                    }
+                }
+                _ => return .None
+            }
+        }
+        prior = steps[i].call_id
+    }
+    .Some(RepeatedUpdate {
+        base,
+        slot: 2 * entry + 1,
+        updater,
+        count: steps.len()
+    })
+}
+
+priv fn rewrite_chain(
+    mut repeats: Map<light_cljs.ir.ExprId, RepeatedUpdate>,
+    mut prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    index: ProgramIndex,
+    base_expr: light_cljs.ir.ExprId,
+    steps: [EditStep],
+    anchor_expr: light_cljs.ir.ExprId
+) -> Option<light_cljs.ir.ExprId> {
+    let .Some(plan) = plan_chain(prog, facts, index, base_expr, steps) else {
+        return .None
+    }
+    if repeated_update(prog, facts, ops, base_expr, steps, plan) is .Some(run) {
+        repeats.insert(anchor_expr, run)
+        return .None
+    }
+    .Some(lower_plan(mut prog, facts, ops, index, steps, plan, anchor_expr))
+}
+
+priv struct RewriterState {
+    orig_expr_len: u64
+    visited: Vec<bool>
+    rewritten_chains: u64
+}
+
+priv fn resolve_absorbed_base(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    index: ProgramIndex,
+    base_expr: light_cljs.ir.ExprId,
+    let_pos: Map<light_cljs.ir.LocalId, u64>,
+    new_bindings: [light_cljs.ir.LocalInit],
+    removed: [bool]
+) -> (light_cljs.ir.ExprId, Option<u64>) {
+    let .Local(base_local) = prog.exprs[base_expr.index].kind else {
+        return (base_expr, .None)
+    }
+    let .Some(pos) = let_pos.lookup(base_local) else {
+        return (base_expr, .None)
+    }
+    if removed[pos] || !is_fresh_single_use_let(index, base_local) {
+        return (base_expr, .None)
+    }
+    let init_expr = new_bindings[pos].init
+    if pos + 1 == new_bindings.len() {
+        return (init_expr, .Some(pos))
+    }
+    let prov = inspect_base(prog, facts, index, init_expr, false)
+    if base_is_all_pure(prov, prog, facts, index) {
+        (init_expr, .Some(pos))
+    } else {
+        (base_expr, .None)
+    }
+}
+
+priv fn rewriter_visit(
+    mut state: RewriterState,
+    mut repeats: Map<light_cljs.ir.ExprId, RepeatedUpdate>,
+    mut prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    index: ProgramIndex,
+    id: light_cljs.ir.ExprId
+) {
+    if id.index >= state.orig_expr_len || std.mem.replace(mut state.visited[id.index], true) {
+        return
+    }
+    if prog.exprs[id.index].kind is .Let { .. } {
+        rewriter_visit_let(mut state, mut repeats, mut prog, facts, ops, index, id)
+        return
+    }
+    if unwind_nested_edits(prog, id) is .Some((base_expr, steps)) {
+        for si in 0..steps.len() {
+            let cid = steps[si].call_id.index
+            if cid < state.orig_expr_len {
+                state.visited[cid] = true
+            }
+        }
+        rewriter_visit(mut state, mut repeats, mut prog, facts, ops, index, base_expr)
+        for si in 0..steps.len() {
+            let rest = steps[si].rest_args
+            for ri in 0..rest.len() {
+                rewriter_visit(mut state, mut repeats, mut prog, facts, ops, index, rest[ri])
+            }
+        }
+        if rewrite_chain(mut repeats, mut prog, facts, ops, index, base_expr, steps, id)
+            is .Some(new_expr)
+        {
+            let new_kind = prog.exprs[new_expr.index].kind.clone()
+            prog.exprs[id.index].kind = move new_kind
+            state.rewritten_chains += 1
+        }
+        return
+    }
+    let children: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+    for i in 0..children.len() {
+        let ch = children[i]
+        if ch.index < state.orig_expr_len && !state.visited[ch.index] {
+            rewriter_visit(mut state, mut repeats, mut prog, facts, ops, index, ch)
+        }
+    }
+}
+
+priv fn rewriter_visit_let(
+    mut state: RewriterState,
+    mut repeats: Map<light_cljs.ir.ExprId, RepeatedUpdate>,
+    mut prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    index: ProgramIndex,
+    id: light_cljs.ir.ExprId
+) {
+    let has_edit = false
+    let bindings_copy: Vec<light_cljs.ir.LocalInit> = []
+    let body = light_cljs.ir.ExprId { index: 0 }
+    match prog.exprs[id.index].kind {
+        .Let { bindings, body: b } => {
+            body = b
+            if is_map_edit_call(prog, b) {
+                has_edit = true
+            } else {
+                for bi in 0..bindings.len() {
+                    if is_map_edit_call(prog, bindings[bi].init) {
+                        has_edit = true
+                        break
+                    }
+                }
+            }
+            if has_edit {
+                bindings_copy = bindings.clone()
+            }
+        }
+        _ => return
+    }
+
+    if !has_edit {
+        let children: Vec<light_cljs.ir.ExprId> = []
+        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+        for i in 0..children.len() {
+            let ch = children[i]
+            if ch.index < state.orig_expr_len && !state.visited[ch.index] {
+                rewriter_visit(mut state, mut repeats, mut prog, facts, ops, index, ch)
+            }
+        }
+        return
+    }
+
+    let n = bindings_copy.len()
+    let new_bindings: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(n)
+    let removed: Vec<bool> = Vec.with_capacity(n)
+    let let_pos: Map<light_cljs.ir.LocalId, u64> = Map.new()
+    let changed = false
+    let absorbed_body = false
+    let i: u64 = 0
+
+    while i < n {
+        let first_local = bindings_copy[i].local
+        let first_init = bindings_copy[i].init
+        let .Some((base_expr, steps)) = unwind_nested_edits(prog, first_init) else {
+            rewriter_visit(mut state, mut repeats, mut prog, facts, ops, index, first_init)
+            let pos = new_bindings.len()
+            new_bindings.push(light_cljs.ir.LocalInit { local: first_local, init: first_init })
+            removed.push(false)
+            let_pos.insert(first_local, pos)
+            i += 1
+            continue
+        }
+
+        for si in 0..steps.len() {
+            let cid = steps[si].call_id.index
+            if cid < state.orig_expr_len {
+                state.visited[cid] = true
+            }
+        }
+
+        let end = i + 1
+        let prev_local = first_local
+        while end < n && is_fresh_single_use_let(index, prev_local) {
+            let next_local = bindings_copy[end].local
+            let next_init = bindings_copy[end].init
+            let .Some((next_base, next_steps)) = unwind_nested_edits(prog, next_init) else {
+                break
+            }
+            let same_local = false
+            if prog.exprs[next_base.index].kind is .Local(l) {
+                same_local = l == prev_local
+            }
+            if !same_local {
+                break
+            }
+            for si in 0..next_steps.len() {
+                let cid = next_steps[si].call_id.index
+                if cid < state.orig_expr_len {
+                    state.visited[cid] = true
+                }
+            }
+            for si in 0..next_steps.len() {
+                steps.push(EditStep {
+                    call_id: next_steps[si].call_id,
+                    kind: next_steps[si].kind,
+                    rest_args: next_steps[si].rest_args.clone()
+                })
+            }
+            prev_local = next_local
+            end += 1
+        }
+
+        let absorbs_body_here = false
+        if end == n && is_fresh_single_use_let(index, prev_local) {
+            if unwind_nested_edits(prog, body) is .Some((body_base, body_steps)) {
+                let same_local = false
+                if prog.exprs[body_base.index].kind is .Local(l) {
+                    same_local = l == prev_local
+                }
+                if same_local {
+                    for si in 0..body_steps.len() {
+                        let cid = body_steps[si].call_id.index
+                        if cid < state.orig_expr_len {
+                            state.visited[cid] = true
+                        }
+                    }
+                    for si in 0..body_steps.len() {
+                        steps.push(EditStep {
+                            call_id: body_steps[si].call_id,
+                            kind: body_steps[si].kind,
+                            rest_args: body_steps[si].rest_args.clone()
+                        })
+                    }
+                    absorbs_body_here = true
+                }
+            }
+        }
+
+        rewriter_visit(mut state, mut repeats, mut prog, facts, ops, index, base_expr)
+        for si in 0..steps.len() {
+            let rest = steps[si].rest_args
+            for ri in 0..rest.len() {
+                rewriter_visit(mut state, mut repeats, mut prog, facts, ops, index, rest[ri])
+            }
+        }
+
+        let (actual_base, absorbed_pos) =
+            resolve_absorbed_base(prog, facts, index, base_expr, let_pos, new_bindings, removed)
+        let anchor = if absorbs_body_here { body } else { bindings_copy[end - 1].init }
+
+        if rewrite_chain(mut repeats, mut prog, facts, ops, index, actual_base, steps, anchor)
+            is .Some(rewritten)
+        {
+            state.rewritten_chains += 1
+            changed = true
+            if absorbed_pos is .Some(pos) {
+                removed[pos] = true
+            }
+            if absorbs_body_here {
+                body = rewritten
+                absorbed_body = true
+            } else {
+                let pos = new_bindings.len()
+                new_bindings.push(light_cljs.ir.LocalInit { local: prev_local, init: rewritten })
+                removed.push(false)
+                let_pos.insert(prev_local, pos)
+            }
+        } else {
+            for bi in i..end {
+                let l = bindings_copy[bi].local
+                let init = bindings_copy[bi].init
+                let pos = new_bindings.len()
+                new_bindings.push(light_cljs.ir.LocalInit { local: l, init })
+                removed.push(false)
+                let_pos.insert(l, pos)
+            }
+            if absorbs_body_here {
+                absorbed_body = true
+            }
+        }
+
+        i = end
+    }
+
+    if !absorbed_body {
+        if unwind_nested_edits(prog, body) is .Some((body_base, body_steps)) {
+            for si in 0..body_steps.len() {
+                let cid = body_steps[si].call_id.index
+                if cid < state.orig_expr_len {
+                    state.visited[cid] = true
+                }
+            }
+            rewriter_visit(mut state, mut repeats, mut prog, facts, ops, index, body_base)
+            for si in 0..body_steps.len() {
+                let rest = body_steps[si].rest_args
+                for ri in 0..rest.len() {
+                    rewriter_visit(mut state, mut repeats, mut prog, facts, ops, index, rest[ri])
+                }
+            }
+            let (actual_base, absorbed_pos) =
+                resolve_absorbed_base(prog, facts, index, body_base, let_pos, new_bindings, removed)
+            if rewrite_chain(mut repeats, mut prog, facts, ops, index, actual_base, body_steps, body)
+                is .Some(rewritten)
+            {
+                state.rewritten_chains += 1
+                changed = true
+                if absorbed_pos is .Some(pos) {
+                    removed[pos] = true
+                }
+                body = rewritten
+            }
+        } else {
+            rewriter_visit(mut state, mut repeats, mut prog, facts, ops, index, body)
+        }
+    }
+
+    if changed {
+        let kept: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(new_bindings.len())
+        for bi in 0..new_bindings.len() {
+            if !removed[bi] {
+                kept.push(new_bindings[bi])
+            }
+        }
+        if kept.is_empty() {
+            let body_kind = prog.exprs[body.index].kind.clone()
+            prog.exprs[id.index].kind = move body_kind
+        } else {
+            prog.exprs[id.index].kind = .Let { bindings: move kept, body }
+        }
+    }
+}
+
+/// Fuse profitable mixed `assoc`, `dissoc`, and `update` chains on proven fresh
+/// private literals and `nil`. Returns the number of rewritten chains.
+pub fn fuse_mixed_map_edits(
+    mut prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    mut repeats: Map<light_cljs.ir.ExprId, RepeatedUpdate>
+) -> u64 {
+    if !facts.has_map_edit_chain_candidate()
+        || !facts.core_protocols_intact()
+        || !facts.core_slots_runtime_only()
+        || facts.equiv_by_name()
+        || facts.has_dynamic_eval()
+        || facts.replaced(.Assoc)
+        || facts.replaced(.Dissoc)
+        || facts.replaced(.Update)
+        || facts.replaced(.Get)
+    {
+        return 0
+    }
+
+    let .Some(index) = build_program_index(prog, facts) else {
+        return 0
+    }
+    let orig_expr_len = prog.exprs.len()
+    let root = prog.root
+    let visited: Vec<bool> = Vec.with_capacity(orig_expr_len)
+    for _ in 0..orig_expr_len {
+        visited.push(false)
+    }
+    let state = RewriterState {
+        orig_expr_len,
+        visited: move visited,
+        rewritten_chains: 0
+    }
+    rewriter_visit(mut state, mut repeats, mut prog, facts, ops, index, root)
+    state.rewritten_chains
+}
+
+priv fn run_mixed_src(src: str) -> (u64, u64) {
+    let .Ok(ops) = try light_cljs.core_operations.load_operations() else {
+        return (0, 0)
+    }
+    let .Ok(tree) = try light_cljs.parser.parse(src) else {
+        return (0, 0)
+    }
+    let .Ok(ar) = try light_cljs.analyzer.analyze_with_warnings(
+        src,
+        tree,
+        light_cljs.analyzer.default_options(),
+        .Some(7),
+        true
+    ) else {
+        return (0, 0)
+    }
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(ar.program, ar.program.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new(ar.program, top)
+    let repeats: Map<light_cljs.ir.ExprId, RepeatedUpdate> = Map.new()
+    let count = fuse_mixed_map_edits(mut ar.program, facts, ops, mut repeats)
+    (count, repeats.len())
+}
+
+test "mixed_edit_fusion extracts canonical keys and rejects NaN and -0.0" {
+    let src = "[nil true 1.0 -0.0 \"hi\" :a :ns/b :/ :a/b]"
+    let .Ok(tree) = try light_cljs.parser.parse(src) else { assert false; return }
+    let .Ok(ar) = try light_cljs.analyzer.analyze_with_warnings(
+        src,
+        tree,
+        light_cljs.analyzer.default_options(),
+        .Some(7),
+        true
+    ) else { assert false; return }
+    let root_id = light_cljs.ir.unwrap_do(ar.program, ar.program.root)
+    let .Vector(items) = ar.program.exprs[root_id.index].kind else { assert false; return }
+    assert extract_path_key(ar.program, items[0]) is .Some(.Nil)
+    assert extract_path_key(ar.program, items[1]) is .Some(.Bool(true))
+    assert extract_path_key(ar.program, items[2]) is .Some(.Number(_))
+    assert extract_path_key(ar.program, items[3]).is_none()
+    assert extract_path_key(ar.program, items[4]) is .Some(.String(_))
+    assert extract_path_key(ar.program, items[5]) is .Some(.KeywordBare(_))
+    assert extract_path_key(ar.program, items[6]) is .Some(.KeywordNs { .. })
+    assert extract_path_key(ar.program, items[7]) is .Some(.KeywordBare(_))
+}
+
+test "mixed_edit_fusion fuses mixed chain and records repeated updates" {
+    let (c1, r1) = run_mixed_src("(fn [x] (-> {:a x :b 2} (assoc :b 3) (dissoc :a) (update :b inc)))")
+    assert c1 == 1
+    assert r1 == 0
+    let (c2, r2) = run_mixed_src("(fn [x] (-> {:a x} (update :a inc) (update :a inc) (update :a inc)))")
+    assert c2 == 0
+    assert r2 == 1
+    let (c3, r3) = run_mixed_src("(fn [x] (let [m1 (assoc {:a x} :b 1) m2 (dissoc m1 :a)] (assoc m2 :c 2)))")
+    assert c3 == 1
+    assert r3 == 0
+}

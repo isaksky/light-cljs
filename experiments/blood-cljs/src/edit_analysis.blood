@@ -1,0 +1,1235 @@
+namespace light_cljs.edit_analysis
+
+/// Provenance of ordinary runtime values.
+/// Matches `src/edit_analysis.rs::Origin`.
+@derive(Copy, Eq, Show)
+pub enum Origin {
+    Unknown
+    Nil
+    ArrayMap
+    HashMap
+    Map
+    Vector
+    Set
+}
+
+/// Dispatch classification for collection edits.
+/// Matches `src/edit_analysis.rs::Dispatch`.
+@derive(Copy, Eq, Show)
+pub enum Dispatch {
+    Native
+    NeedsGuard
+    Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub struct Edit {
+    pub core: light_cljs.core_fn_id.CoreFnId
+    pub dispatch: Dispatch
+    pub may_alias_input: bool
+    pub unobserved: bool
+    pub can_delay: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Uses {
+    pub count: u64
+    pub captured: bool
+    pub stored: bool
+    pub multiple_reads: bool
+    pub crosses_boundary: bool
+    pub receiver: Option<light_cljs.ir.ExprId>
+}
+
+pub fn default_uses() -> Uses {
+    Uses {
+        count: 0,
+        captured: false,
+        stored: false,
+        multiple_reads: false,
+        crosses_boundary: false,
+        receiver: .None
+    }
+}
+
+pub fn Uses.sole_receiver(u: Uses) -> Option<light_cljs.ir.ExprId> {
+    if u.count == 1 && !u.multiple_reads && !u.crosses_boundary {
+        u.receiver
+    } else {
+        .None
+    }
+}
+
+priv fn merge_uses(mut dst: Uses, other: Uses) {
+    let sum = if other.count > std.u64.MAX - dst.count { std.u64.MAX } else { dst.count + other.count }
+    dst.count = sum
+    dst.captured = dst.captured || other.captured
+    dst.stored = dst.stored || other.stored
+    dst.multiple_reads = dst.multiple_reads || other.multiple_reads
+    dst.crosses_boundary = dst.crosses_boundary || other.crosses_boundary
+    if dst.receiver.is_none() {
+        dst.receiver = other.receiver
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Scope {
+    frame: u64
+    region_id: u64
+}
+
+priv fn default_scope() -> Scope {
+    Scope { frame: 0, region_id: 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LocalFacts {
+    pub init: Option<light_cljs.ir.ExprId>
+    pub reads: u64
+    pub captured: bool
+    pub stored: bool
+    pub loop_binding: bool
+    scope: Scope
+}
+
+priv fn default_local_facts() -> LocalFacts {
+    LocalFacts {
+        init: .None,
+        reads: 0,
+        captured: false,
+        stored: false,
+        loop_binding: false,
+        scope: default_scope()
+    }
+}
+
+@derive(Eq, Show)
+pub struct ExprFacts {
+    pub uses: Uses
+    pub origin: Origin
+    pub edit: Option<Edit>
+    pub may_have_effects: bool
+    pub alias_of: Option<light_cljs.ir.ExprId>
+    scalar_keys: bool
+    scalar_values: bool
+    effect_epoch: u64
+}
+
+priv fn default_expr_facts() -> ExprFacts {
+    ExprFacts {
+        uses: default_uses(),
+        origin: .Unknown,
+        edit: .None,
+        may_have_effects: true,
+        alias_of: .None,
+        scalar_keys: false,
+        scalar_values: false,
+        effect_epoch: 0
+    }
+}
+
+pub struct EditAnalysis {
+    exprs: Vec<ExprFacts>
+    locals: Vec<LocalFacts>
+    standard_runtime: bool
+}
+
+@derive(Copy, Eq)
+priv enum RoleKind {
+    Bind
+    Receiver
+    Store
+    Observe
+}
+
+@derive(Copy, Eq)
+priv struct Role {
+    kind: RoleKind
+    call_id: light_cljs.ir.ExprId
+}
+
+priv fn role_bind() -> Role {
+    Role { kind: .Bind, call_id: light_cljs.ir.ExprId { index: 0 } }
+}
+
+priv fn role_observe() -> Role {
+    Role { kind: .Observe, call_id: light_cljs.ir.ExprId { index: 0 } }
+}
+
+priv fn role_store() -> Role {
+    Role { kind: .Store, call_id: light_cljs.ir.ExprId { index: 0 } }
+}
+
+priv fn role_receiver(call_id: light_cljs.ir.ExprId) -> Role {
+    Role { kind: .Receiver, call_id }
+}
+
+@derive(Copy, Eq)
+priv enum StepKind {
+    Enter
+    Exit
+    EnterFields
+    LeaveFields
+}
+
+@derive(Copy, Eq)
+priv struct Step {
+    kind: StepKind
+    id: light_cljs.ir.ExprId
+    scope: Scope
+    role: Role
+}
+
+priv fn step_enter(id: light_cljs.ir.ExprId, scope: Scope, role: Role) -> Step {
+    Step { kind: .Enter, id, scope, role }
+}
+
+priv fn step_exit(id: light_cljs.ir.ExprId) -> Step {
+    Step { kind: .Exit, id, scope: default_scope(), role: role_observe() }
+}
+
+priv fn step_enter_fields(reify_id: light_cljs.ir.ExprId) -> Step {
+    Step { kind: .EnterFields, id: reify_id, scope: default_scope(), role: role_observe() }
+}
+
+priv fn step_leave_fields(reify_id: light_cljs.ir.ExprId) -> Step {
+    Step { kind: .LeaveFields, id: reify_id, scope: default_scope(), role: role_observe() }
+}
+
+priv fn scalar(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[id.index].kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) => true
+        _ => false
+    }
+}
+
+priv fn resolved_core(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    callee: light_cljs.ir.ExprId
+) -> Option<light_cljs.core_fn_id.CoreFnId> {
+    let .CoreFn(core) = prog.exprs[callee.index].kind else { return .None }
+    if !facts.replaced(core) { .Some(core) } else { .None }
+}
+
+priv fn stores_argument(core: light_cljs.core_fn_id.CoreFnId, index: u64, arity: u64) -> bool {
+    match core {
+        .Assoc | .AssocIn | .Conj => index != 0
+        .List
+        | .ListStar
+        | .Cons
+        | .Vector
+        | .HashSet
+        | .ArrayMap
+        | .HashMap
+        | .SortedMap
+        | .SortedMapBy
+        | .SortedSet
+        | .SortedSetBy
+        | .Array
+        | .Iterate
+        | .ChunkCons
+        | .ListType
+        | .ConsType
+        | .IndexedSeq
+        | .MapEntry
+        | .PersistentQueue
+        | .PersistentVector
+        | .PersistentArrayMap
+        | .PersistentHashMap
+        | .PersistentHashSet
+        | .PersistentTreeMap
+        | .PersistentTreeSet
+        | .PersistentTreeMapSeq
+        | .SubvecType
+        | .RepeatType
+        | .IterateType
+        | .CycleType
+        | .LazySeq => true
+        .JsObj => index % 2 == 1
+        .Repeat => index + 1 == arity
+        _ => false
+    }
+}
+
+priv fn valid_edit(core: light_cljs.core_fn_id.CoreFnId, arity: u64) -> bool {
+    match core {
+        .Assoc => arity >= 3 && arity % 2 == 1
+        .Dissoc | .Conj | .Disj => arity >= 1
+        .Update | .UpdateIn => arity >= 3
+        .AssocIn => arity == 3
+        _ => false
+    }
+}
+
+priv fn is_reflective(name: str) -> bool {
+    match name {
+        "prototype"
+        | "__proto__"
+        | "__defineGetter__"
+        | "__defineSetter__"
+        | "getPrototypeOf"
+        | "setPrototypeOf"
+        | "defineProperty"
+        | "defineProperties"
+        | "getOwnPropertyDescriptor"
+        | "getOwnPropertyDescriptors"
+        | "assign"
+        | "Reflect" => true
+        _ => false
+    }
+}
+
+priv fn is_member_target(prog: light_cljs.ir.Program, target: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[target.index].kind {
+        .Property { .. } | .JsIndex { .. } | .JsGlobal(_) => true
+        _ => false
+    }
+}
+
+priv fn may_change_collection_runtime(
+    prog: light_cljs.ir.Program,
+    kind: light_cljs.ir.ExprKind
+) -> bool {
+    match kind {
+        .JsTemplate { .. } | .JsDelete { .. } => true
+        .CoreFn(core) => {
+            match core {
+                .AGet
+                | .CheckedAGet
+                | .CheckedAGetStrict
+                | .UncheckedGet
+                | .ASet
+                | .CheckedASet
+                | .CheckedASetStrict
+                | .UncheckedSet
+                | .JsInvoke
+                | .JsDelete => true
+                _ => false
+            }
+        }
+        .SetGlobal { target, .. } => is_member_target(prog, target)
+        .Binding { bindings, .. } => {
+            for i in 0..bindings.len() {
+                if is_member_target(prog, bindings[i].first) {
+                    return true
+                }
+            }
+            false
+        }
+        .JsIndex { indices, .. } => {
+            for i in 0..indices.len() {
+                if !(prog.exprs[indices[i].index].kind is .Number(_)) {
+                    return true
+                }
+            }
+            false
+        }
+        .JsGlobal(global) => {
+            let path = prog.js_globals[global.index].path
+            for i in 0..path.len() {
+                if is_reflective(path[i]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Property { property, .. } => is_reflective(property)
+        .MethodCall { method, .. } => is_reflective(method)
+        .QualifiedMethod { method, .. } => {
+            if method is .Some(name) { is_reflective(name) } else { false }
+        }
+        _ => false
+    }
+}
+
+priv fn record_captures(mut ea: EditAnalysis, caps: [light_cljs.ir.LocalId]) {
+    for i in 0..caps.len() {
+        let idx = caps[i].index
+        ea.locals[idx].captured = true
+        ea.locals[idx].reads += 1
+        if ea.locals[idx].init is .Some(init) {
+            ea.exprs[init.index].uses.captured = true
+            ea.exprs[init.index].uses.count += 1
+        }
+    }
+}
+
+priv fn reverse_steps_from(mut stack: Vec<Step>, start: u64) {
+    if stack.len() <= start + 1 {
+        return
+    }
+    let lo = start
+    let hi = stack.len() - 1
+    while lo < hi {
+        let tmp = stack[lo]
+        stack[lo] = stack[hi]
+        stack[hi] = tmp
+        lo += 1
+        hi -= 1
+    }
+}
+
+priv fn index_uses(
+    mut ea: EditAnalysis,
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts
+) -> Vec<Option<light_cljs.ir.ExprId>> {
+    let stack: Vec<Step> = [step_enter(prog.root, default_scope(), role_observe())]
+    let order: Vec<Option<light_cljs.ir.ExprId>> = []
+    let seen: Vec<u8> = Vec.with_capacity(prog.exprs.len())
+    for _ in 0..prog.exprs.len() {
+        seen.push(0)
+    }
+    let fields: Vec<u64> = Vec.with_capacity(prog.locals.len())
+    for _ in 0..prog.locals.len() {
+        fields.push(0)
+    }
+    let children: Vec<light_cljs.ir.ExprId> = []
+
+    while stack.len() > 0 {
+        let step = stack.pop() ?? break
+        match step.kind {
+            .EnterFields => {
+                if prog.exprs[step.id.index].kind is .Reify { captures, .. } {
+                    for i in 0..captures.len() {
+                        fields[captures[i].index] += 1
+                    }
+                }
+                continue
+            }
+            .LeaveFields => {
+                if prog.exprs[step.id.index].kind is .Reify { captures, .. } {
+                    for i in 0..captures.len() {
+                        fields[captures[i].index] -= 1
+                    }
+                }
+                continue
+            }
+            .Exit => {
+                order.push(.Some(step.id))
+                continue
+            }
+            .Enter => {}
+        }
+
+        let id = step.id
+        let scope = step.scope
+        let role = step.role
+
+        if role.kind != .Bind {
+            ea.exprs[id.index].uses.count += 1
+        }
+        match role.kind {
+            .Receiver => ea.exprs[id.index].uses.receiver = .Some(role.call_id)
+            .Store => ea.exprs[id.index].uses.stored = true
+            _ => {}
+        }
+        if prog.exprs[id.index].kind is .Local(local) {
+            let lidx = local.index
+            ea.exprs[id.index].may_have_effects =
+                fields[lidx] != 0 || prog.field_bindings.contains(local)
+            ea.locals[lidx].reads += 1
+            ea.locals[lidx].stored = ea.locals[lidx].stored || ea.exprs[id.index].uses.stored
+            ea.exprs[id.index].uses.crosses_boundary =
+                ea.exprs[id.index].uses.crosses_boundary || ea.locals[lidx].loop_binding
+            if ea.locals[lidx].init.is_some() {
+                if ea.locals[lidx].scope.region_id != scope.region_id {
+                    ea.exprs[id.index].uses.crosses_boundary = true
+                }
+                if ea.locals[lidx].scope.frame != scope.frame {
+                    ea.exprs[id.index].uses.captured = true
+                }
+                ea.locals[lidx].captured = ea.locals[lidx].captured || ea.exprs[id.index].uses.captured
+            }
+        }
+
+        if seen[id.index] != 0 {
+            seen[id.index] = 2
+            order.push(.None)
+            continue
+        }
+        seen[id.index] = 1
+        if ea.standard_runtime && may_change_collection_runtime(prog, prog.exprs[id.index].kind) {
+            ea.standard_runtime = false
+        }
+        stack.push(step_exit(id))
+        let start = stack.len()
+        let boundary = Scope { frame: scope.frame, region_id: id.index + 1 }
+
+        match prog.exprs[id.index].kind {
+            .Loop { bindings, .. } => {
+                for i in 0..bindings.len() {
+                    ea.locals[bindings[i].local.index].loop_binding = true
+                }
+                children.clear()
+                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                for i in 0..children.len() {
+                    stack.push(step_enter(children[i], boundary, role_observe()))
+                }
+            }
+            .Let { bindings, body } => {
+                for i in 0..bindings.len() {
+                    let local = bindings[i].local
+                    let init = bindings[i].init
+                    ea.locals[local.index].init = .Some(init)
+                    ea.locals[local.index].scope = scope
+                    stack.push(step_enter(init, scope, role_bind()))
+                }
+                stack.push(step_enter(body, scope, role_observe()))
+            }
+            .Call { callee, args } => {
+                let core_opt = resolved_core(prog, facts, callee)
+                let is_edit = false
+                if core_opt is .Some(op) {
+                    is_edit = valid_edit(op, args.len())
+                }
+                stack.push(step_enter(callee, scope, role_observe()))
+                for i in 0..args.len() {
+                    let arg_role = if i == 0 && is_edit {
+                        role_receiver(id)
+                    } else if core_opt is .Some(op) && stores_argument(op, i, args.len()) {
+                        role_store()
+                    } else {
+                        role_observe()
+                    }
+                    stack.push(step_enter(args[i], scope, arg_role))
+                }
+            }
+            .Construct { callee, args } => {
+                let core_opt = resolved_core(prog, facts, callee)
+                stack.push(step_enter(callee, boundary, role_observe()))
+                for i in 0..args.len() {
+                    let arg_role = if core_opt is .Some(op) && stores_argument(op, i, args.len()) {
+                        role_store()
+                    } else {
+                        role_observe()
+                    }
+                    stack.push(step_enter(args[i], boundary, arg_role))
+                }
+            }
+            .Fn { methods, .. } => {
+                for i in 0..methods.len() {
+                    record_captures(mut ea, methods[i].captures)
+                    let frame = methods[i].body.index + 1
+                    stack.push(step_enter(
+                        methods[i].body,
+                        Scope { frame, region_id: frame },
+                        role_observe()
+                    ))
+                }
+            }
+            .Reify { metadata, captures, methods } => {
+                record_captures(mut ea, captures)
+                if metadata is .Some(meta) {
+                    stack.push(step_enter(meta, boundary, role_store()))
+                }
+                stack.push(step_enter_fields(id))
+                for i in 0..methods.len() {
+                    record_captures(mut ea, methods[i].method.captures)
+                    let frame = methods[i].method.body.index + 1
+                    stack.push(step_enter(
+                        methods[i].method.body,
+                        Scope { frame, region_id: boundary.region_id },
+                        role_observe()
+                    ))
+                }
+                stack.push(step_leave_fields(id))
+            }
+            .ExtendType { methods, .. } | .DefType { methods, .. } => {
+                for i in 0..methods.len() {
+                    record_captures(mut ea, methods[i].method.captures)
+                }
+                children.clear()
+                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                for i in 0..children.len() {
+                    let ch = children[i]
+                    stack.push(step_enter(
+                        ch,
+                        Scope { frame: ch.index + 1, region_id: boundary.region_id },
+                        role_observe()
+                    ))
+                }
+            }
+            _ => {
+                let is_store = false
+                match prog.exprs[id.index].kind {
+                    .JsTemplate { segments, .. } => {
+                        if !segments.is_empty()
+                            && segments[0] == "({"
+                            && segments[segments.len() - 1] == "})"
+                        {
+                            is_store = true
+                        }
+                    }
+                    .Map(_)
+                    | .Set(_)
+                    | .Vector(_)
+                    | .List(_)
+                    | .LiteralMap(_)
+                    | .LiteralSet(_)
+                    | .Def { .. }
+                    | .SetGlobal { .. }
+                    | .WithMeta { .. } => is_store = true
+                    .ReaderLiteral { kind, .. } => {
+                        match kind {
+                            .JsArray | .JsObject | .Queue => is_store = true
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                let child_role = if is_store { role_store() } else { role_observe() }
+                let child_scope = match prog.exprs[id.index].kind {
+                    .Vector(_) | .Do(_) => scope
+                    _ => boundary
+                }
+                children.clear()
+                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                for i in 0..children.len() {
+                    stack.push(step_enter(children[i], child_scope, child_role))
+                }
+            }
+        }
+        reverse_steps_from(mut stack, start)
+    }
+
+    let oi = order.len()
+    while oi > 0 {
+        oi -= 1
+        let .Some(id) = order[oi] else { continue }
+        if seen[id.index] == 2 {
+            ea.exprs[id.index].uses.crosses_boundary = true
+            ea.exprs[id.index].may_have_effects = true
+            children.clear()
+            light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+            for ci in 0..children.len() {
+                seen[children[ci].index] = 2
+            }
+        }
+        let uses = ea.exprs[id.index].uses
+        if prog.exprs[id.index].kind is .Local(local) {
+            if ea.locals[local.index].init is .Some(init) {
+                ea.locals[local.index].stored = ea.locals[local.index].stored || uses.stored
+                ea.locals[local.index].captured = ea.locals[local.index].captured || uses.captured
+                let mult = ea.locals[local.index].reads != 1
+                merge_uses(mut ea.exprs[init.index].uses, uses)
+                ea.exprs[init.index].uses.multiple_reads =
+                    ea.exprs[init.index].uses.multiple_reads || mult
+            }
+        }
+    }
+    order
+}
+
+priv fn eval_constructor(
+    ea: EditAnalysis,
+    prog: light_cljs.ir.Program,
+    mut value: ExprFacts,
+    origin: Origin,
+    items: [light_cljs.ir.ExprId]
+) {
+    if !ea.standard_runtime {
+        return
+    }
+    value.origin = origin
+    let sk = true
+    match origin {
+        .Vector => sk = true
+        .Set => {
+            for i in 0..items.len() {
+                if !scalar(prog, items[i]) {
+                    sk = false
+                    break
+                }
+            }
+        }
+        _ => {
+            let p: u64 = 0
+            while p < items.len() {
+                if !scalar(prog, items[p]) {
+                    sk = false
+                    break
+                }
+                p += 2
+            }
+        }
+    }
+    value.scalar_keys = sk
+    let sv = true
+    let q: u64 = 1
+    while q < items.len() {
+        if !scalar(prog, items[q]) {
+            sv = false
+            break
+        }
+        q += 2
+    }
+    value.scalar_values = sv
+    let has_eff = !sk
+    if !has_eff {
+        for i in 0..items.len() {
+            if ea.exprs[items[i].index].may_have_effects {
+                has_eff = true
+                break
+            }
+        }
+    }
+    value.may_have_effects = has_eff
+}
+
+priv fn compute_dispatch(
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference,
+    core: light_cljs.core_fn_id.CoreFnId,
+    source: light_cljs.ir.ExprId,
+    receiver: light_cljs.ir.ExprId,
+    origin: Origin
+) -> Dispatch {
+    let facts = inf.facts()
+    if core == .AssocIn || core == .UpdateIn
+        || (core == .Update && (facts.replaced(.Get) || facts.replaced(.Assoc)))
+    {
+        return .Unknown
+    }
+    let native: bool = match core {
+        .Assoc | .Update => {
+            match origin {
+                .Nil | .Map | .ArrayMap | .HashMap | .Vector => true
+                _ => false
+            }
+        }
+        .Dissoc => {
+            match origin {
+                .Nil | .Map | .ArrayMap | .HashMap => true
+                _ => false
+            }
+        }
+        .Conj => origin == .Vector || origin == .Set
+        .Disj => origin == .Set
+        _ => false
+    }
+    if native {
+        return .Native
+    }
+    match prog.exprs[source.index].kind {
+        .Construct { .. }
+        | .Reify { .. }
+        | .Loop { .. }
+        | .If { .. }
+        | .Try { .. }
+        | .Case { .. } => return .Unknown
+        .Call { callee, .. } => {
+            match prog.exprs[callee.index].kind {
+                .CoreFn(.SortedMap)
+                | .CoreFn(.SortedMapBy)
+                | .CoreFn(.SortedSet)
+                | .CoreFn(.SortedSetBy) => return .Unknown
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let supported: light_cljs.core_operations.Type = match core {
+        .Assoc | .Update => light_cljs.core_operations.MAP.union(light_cljs.core_operations.VECTOR)
+        .Dissoc => light_cljs.core_operations.MAP
+        .Conj => light_cljs.core_operations.VECTOR.union(light_cljs.core_operations.SET)
+        .Disj => light_cljs.core_operations.SET
+        _ => light_cljs.core_operations.NEVER
+    }
+    let ty = inf.ty(receiver)
+    if !ty.is_never() && supported.contains(ty) {
+        .NeedsGuard
+    } else {
+        .Unknown
+    }
+}
+
+priv fn eval_edit(
+    mut ea: EditAnalysis,
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference,
+    id: light_cljs.ir.ExprId,
+    core: light_cljs.core_fn_id.CoreFnId,
+    args: [light_cljs.ir.ExprId],
+    epoch: u64
+) {
+    let input = ea.exprs[args[0].index]
+    let source = input.alias_of ?? args[0]
+    let producer = ea.exprs[source.index]
+    let disp: Dispatch = if !ea.standard_runtime
+        || input.uses.crosses_boundary
+        || producer.uses.crosses_boundary
+    {
+        .Unknown
+    } else {
+        compute_dispatch(prog, inf, core, source, args[0], input.origin)
+    }
+    let edit = Edit {
+        core,
+        dispatch: disp,
+        may_alias_input: true,
+        unobserved: false,
+        can_delay: false
+    }
+    let native = disp == .Native
+    let operands_safe = for i in 0..args.len() {
+        if ea.exprs[args[i].index].may_have_effects {
+            break false
+        }
+    } else {
+        true
+    }
+    if native {
+        ea.exprs[id.index].origin = input.origin
+        ea.exprs[id.index].scalar_keys = input.scalar_keys
+        ea.exprs[id.index].scalar_values = input.scalar_values
+        if args.len() == 1 {
+            ea.exprs[id.index].may_have_effects = !operands_safe
+        } else if (core == .Assoc || core == .Update) && input.origin != .Vector {
+            ea.exprs[id.index].origin = match input.origin {
+                .Nil => if args.len() == 3 { .ArrayMap } else { .Map }
+                .HashMap => .HashMap
+                _ => .Map
+            }
+            let all_sk = input.scalar_keys
+            if all_sk {
+                let p: u64 = 1
+                while p < args.len() {
+                    if !scalar(prog, args[p]) {
+                        all_sk = false
+                        break
+                    }
+                    p += 2
+                }
+            }
+            ea.exprs[id.index].scalar_keys = all_sk
+            let all_sv = input.scalar_values && core == .Assoc
+            if all_sv {
+                let p: u64 = 2
+                while p < args.len() {
+                    if !scalar(prog, args[p]) {
+                        all_sv = false
+                        break
+                    }
+                    p += 2
+                }
+            }
+            ea.exprs[id.index].scalar_values = all_sv
+            edit.may_alias_input = core != .Assoc
+            let first_pair = input.origin == .Nil && args.len() == 3
+            ea.exprs[id.index].may_have_effects =
+                core != .Assoc || !operands_safe || !all_sk || (!first_pair && !all_sv)
+        } else if core == .Dissoc || core == .Disj {
+            let keys_ok = input.scalar_keys
+            if keys_ok {
+                for i in 1..args.len() {
+                    if !scalar(prog, args[i]) {
+                        keys_ok = false
+                        break
+                    }
+                }
+            }
+            ea.exprs[id.index].may_have_effects = !operands_safe || !keys_ok
+        } else if core == .Conj && input.origin == .Vector {
+            edit.may_alias_input = false
+            ea.exprs[id.index].may_have_effects = !operands_safe
+        } else if core == .Conj && input.origin == .Set {
+            let all_sk = input.scalar_keys
+            if all_sk {
+                for i in 1..args.len() {
+                    if !scalar(prog, args[i]) {
+                        all_sk = false
+                        break
+                    }
+                }
+            }
+            ea.exprs[id.index].scalar_keys = all_sk
+            ea.exprs[id.index].may_have_effects = !operands_safe || !all_sk
+        } else {
+            ea.exprs[id.index].origin = .Unknown
+        }
+    }
+    ea.exprs[id.index].edit = .Some(edit)
+    if producer.uses.sole_receiver() is .Some(sole) {
+        if sole == id {
+            if ea.exprs[source.index].edit is .Some(prev) {
+                let prev_disp = prev.dispatch
+                let unobs = native && !edit.may_alias_input && prev_disp == .Native
+                let delay = unobs && !producer.may_have_effects && producer.effect_epoch == epoch
+                ea.exprs[source.index].edit = .Some(Edit {
+                    core: prev.core,
+                    dispatch: prev.dispatch,
+                    may_alias_input: prev.may_alias_input,
+                    unobserved: unobs,
+                    can_delay: delay
+                })
+            }
+        }
+    }
+}
+
+priv fn evaluate(
+    mut ea: EditAnalysis,
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference,
+    id: light_cljs.ir.ExprId,
+    mut epoch: u64
+) {
+    let facts = inf.facts()
+    let value = ea.exprs[id.index]
+    match prog.exprs[id.index].kind {
+        .Nil => {
+            value.origin = .Nil
+            value.scalar_keys = true
+            value.scalar_values = true
+            value.may_have_effects = false
+        }
+        .Bool(_) | .Number(_) | .String(_) | .Keyword(_) => {
+            value.may_have_effects = false
+        }
+        .CoreFn(core) => value.may_have_effects = facts.replaced(core)
+        .Local(local) => {
+            if !value.may_have_effects {
+                if ea.locals[local.index].init is .Some(init) {
+                    let bound = ea.exprs[init.index]
+                    if !value.uses.crosses_boundary && !bound.uses.crosses_boundary {
+                        value.alias_of = .Some(bound.alias_of ?? init)
+                        if bound.uses.sole_receiver().is_some() {
+                            value.origin = bound.origin
+                            value.scalar_keys = bound.scalar_keys
+                            value.scalar_values = bound.scalar_values
+                        }
+                    }
+                }
+            }
+        }
+        .Map(items) => {
+            let has_dyn = for i in 0..items.len() {
+                match prog.exprs[items[i].index].kind {
+                    .Local(_) | .Call { .. } | .Global(_) => break true
+                    _ => {}
+                }
+            } else {
+                false
+            }
+            if has_dyn {
+                let origin: Origin = if items.len() <= 16 { .ArrayMap } else { .HashMap }
+                eval_constructor(ea, prog, mut value, origin, items)
+            }
+        }
+        .Vector(items) => {
+            let has_dyn = for i in 0..items.len() {
+                match prog.exprs[items[i].index].kind {
+                    .Local(_) | .Call { .. } | .Global(_) => break true
+                    _ => {}
+                }
+            } else {
+                false
+            }
+            if has_dyn {
+                eval_constructor(ea, prog, mut value, .Vector, items)
+            }
+        }
+        .Set(items) => {
+            let has_dyn = for i in 0..items.len() {
+                match prog.exprs[items[i].index].kind {
+                    .Local(_) | .Call { .. } | .Global(_) => break true
+                    _ => {}
+                }
+            } else {
+                false
+            }
+            if has_dyn {
+                eval_constructor(ea, prog, mut value, .Set, items)
+            }
+        }
+        .Call { callee, args } => {
+            if resolved_core(prog, facts, callee) is .Some(core) {
+                match core {
+                    .ArrayMap | .HashMap => {
+                        if args.len() % 2 == 0 {
+                            let origin: Origin = if core == .ArrayMap { .ArrayMap } else { .HashMap }
+                            eval_constructor(ea, prog, mut value, origin, args)
+                        }
+                    }
+                    .Vector => eval_constructor(ea, prog, mut value, .Vector, args)
+                    .HashSet => eval_constructor(ea, prog, mut value, .Set, args)
+                    _ => {
+                        if valid_edit(core, args.len()) {
+                            eval_edit(mut ea, prog, inf, id, core, args, epoch)
+                            value = ea.exprs[id.index]
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if value.may_have_effects {
+        epoch += 1
+    }
+    value.effect_epoch = epoch
+    ea.exprs[id.index] = value
+}
+
+pub fn EditAnalysis.new(
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference
+) -> EditAnalysis {
+    let facts = inf.facts()
+    let std_rt = facts.core_slots_runtime_only()
+        && !facts.equiv_by_name()
+        && !facts.has_dynamic_eval()
+        && !facts.replaced(.PersistentArrayMap)
+        && !facts.replaced(.PersistentHashMap)
+        && !facts.replaced(.PersistentVector)
+        && !facts.replaced(.PersistentHashSet)
+        && !facts.replaced(.Hash)
+        && !facts.replaced(.Equal)
+
+    let exprs: Vec<ExprFacts> = Vec.with_capacity(prog.exprs.len())
+    for _ in 0..prog.exprs.len() {
+        exprs.push(default_expr_facts())
+    }
+    let locals: Vec<LocalFacts> = Vec.with_capacity(prog.locals.len())
+    for _ in 0..prog.locals.len() {
+        locals.push(default_local_facts())
+    }
+    let ea = EditAnalysis { exprs: move exprs, locals: move locals, standard_runtime: std_rt }
+    let order = index_uses(mut ea, prog, facts)
+    let epoch: u64 = 0
+    for i in 0..order.len() {
+        match order[i] {
+            .Some(id) => evaluate(mut ea, prog, inf, id, mut epoch)
+            .None => epoch += 1
+        }
+    }
+    ea
+}
+
+pub fn EditAnalysis.get(ea: EditAnalysis, id: light_cljs.ir.ExprId) -> ExprFacts {
+    ea.exprs[id.index]
+}
+
+pub fn EditAnalysis.local(ea: EditAnalysis, local: light_cljs.ir.LocalId) -> LocalFacts {
+    ea.locals[local.index]
+}
+
+priv fn is_assoc_valid(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[id.index].kind {
+        .Call { callee, args } => {
+            prog.exprs[callee.index].kind is .CoreFn(.Assoc) && valid_edit(.Assoc, args.len())
+        }
+        _ => false
+    }
+}
+
+priv fn simple_item(prog: light_cljs.ir.Program, item: light_cljs.ir.ExprId) -> bool {
+    scalar(prog, item) || prog.exprs[item.index].kind is .Local(_)
+}
+
+priv fn is_keyword_path_key(key: light_cljs.mixed_edit_fusion.PathKey) -> bool {
+    match key {
+        .KeywordBare(_) | .KeywordNs { .. } => true
+        _ => false
+    }
+}
+
+priv fn keyword_batch(
+    ea: EditAnalysis,
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference,
+    call_in: light_cljs.ir.ExprId,
+    base: light_cljs.ir.ExprId,
+    items: [light_cljs.ir.ExprId]
+) -> Option<(light_cljs.ir.ExprId, Vec<light_cljs.ir.ExprId>)> {
+    let input = ea.get(base)
+    let origin_ok = match input.origin {
+        .Nil | .ArrayMap | .HashMap => true
+        _ => false
+    }
+    if !origin_ok || input.may_have_effects {
+        return .None
+    }
+    match input.uses.sole_receiver() {
+        .Some(sr) => {
+            if sr != call_in {
+                return .None
+            }
+        }
+        .None => return .None
+    }
+
+    let args: Vec<light_cljs.ir.ExprId> = [base]
+    let keys: Set<light_cljs.mixed_edit_fusion.PathKey> = Set.new()
+    let first = call_in
+    let call = call_in
+
+    loop {
+        let value = ea.get(call)
+        let .Some(edit) = value.edit else { return .None }
+        if edit.dispatch != .Native {
+            return .None
+        }
+        if !is_assoc_valid(prog, call) {
+            return .None
+        }
+        let .Call { args: call_args, .. } = prog.exprs[call.index].kind else { return .None }
+        let pairs_len = call_args.len() - 1
+        if args.len() + pairs_len > 1 + 2 * 128 {
+            return .None
+        }
+        let p: u64 = 1
+        while p + 1 < call_args.len() {
+            let key_id = call_args[p]
+            let item = call_args[p + 1]
+            let .Some(pk) = light_cljs.mixed_edit_fusion.extract_path_key(prog, key_id) else {
+                return .None
+            }
+            if !is_keyword_path_key(pk) {
+                return .None
+            }
+            if !keys.insert(move pk) || !simple_item(prog, item) || ea.get(item).may_have_effects {
+                return .None
+            }
+            if call != first {
+                if prog.exprs[item.index].kind is .Local(local) {
+                    if inf.pinned(local) {
+                        return .None
+                    }
+                }
+            }
+            p += 2
+        }
+        for pi in 1..call_args.len() {
+            args.push(call_args[pi])
+        }
+        let .Some(next) = value.uses.sole_receiver() else { break }
+        let next_ok = false
+        if is_assoc_valid(prog, next) {
+            if prog.exprs[next.index].kind is .Call { args: next_args, .. } {
+                next_ok = next_args[0] == call
+            }
+        }
+        if !next_ok {
+            break
+        }
+        if !edit.unobserved {
+            return .None
+        }
+        call = next
+    }
+
+    if call == first {
+        return .None
+    }
+
+    if !ea.get(call).scalar_values && (input.origin == .HashMap || items.len() / 2 + keys.len() > 8) {
+        let p: u64 = 0
+        while p < items.len() {
+            if prog.exprs[items[p].index].kind is .Keyword(_) {
+                let .Some(pk) = light_cljs.mixed_edit_fusion.extract_path_key(prog, items[p]) else {
+                    return .None
+                }
+                if keys.contains(pk) {
+                    return .None
+                }
+            }
+            p += 2
+        }
+    }
+
+    .Some((call, move args))
+}
+
+/// Matches `src/edit_analysis.rs::keyword_assocs`.
+pub fn keyword_assocs(
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference
+) -> Map<light_cljs.ir.ExprId, Vec<light_cljs.ir.ExprId>> {
+    let facts = inf.facts()
+    let batches: Map<light_cljs.ir.ExprId, Vec<light_cljs.ir.ExprId>> = Map.new()
+    if !facts.core_slots_runtime_only() || facts.replaced(.Assoc) {
+        return batches
+    }
+    let analysis: Option<EditAnalysis> = .None
+    let nested = facts.nested_assocs()
+    let empty_items: Vec<light_cljs.ir.ExprId> = []
+
+    for i in 0..nested.len() {
+        let id = nested[i]
+        if !is_assoc_valid(prog, id) {
+            continue
+        }
+        let .Call { args: outer, .. } = prog.exprs[id.index].kind else { continue }
+        if !is_assoc_valid(prog, outer[0]) {
+            continue
+        }
+        let .Call { args: inner, .. } = prog.exprs[outer[0].index].kind else { continue }
+        if !(prog.exprs[inner[1].index].kind is .Keyword(_))
+            || !simple_item(prog, inner[2])
+            || !(prog.exprs[outer[1].index].kind is .Keyword(_))
+            || !simple_item(prog, outer[2])
+        {
+            continue
+        }
+        let base = inner[0]
+        let base_ok = false
+        match prog.exprs[base.index].kind {
+            .Nil => base_ok = true
+            .Map(_) => base_ok = true
+            .Call { callee, .. } => {
+                match prog.exprs[callee.index].kind {
+                    .CoreFn(.ArrayMap) | .CoreFn(.HashMap) => base_ok = true
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if !base_ok {
+            continue
+        }
+        if analysis.is_none() {
+            analysis = .Some(EditAnalysis.new(prog, inf))
+        }
+        let .Some(idx_ea) = analysis else { break }
+        if !idx_ea.standard_runtime {
+            break
+        }
+        let res: Option<(light_cljs.ir.ExprId, Vec<light_cljs.ir.ExprId>)> = match prog.exprs[base.index].kind {
+            .Nil => keyword_batch(idx_ea, prog, inf, outer[0], base, empty_items)
+            .Map(items) => keyword_batch(idx_ea, prog, inf, outer[0], base, items)
+            .Call { args, .. } => keyword_batch(idx_ea, prog, inf, outer[0], base, args)
+            _ => .None
+        }
+        if res is .Some((last, batch_args)) {
+            batches.insert(last, move batch_args)
+        }
+    }
+    batches
+}
+
+test "edit_analysis tracks origins uses and keyword_assocs" {
+    let .Ok(ops) = try light_cljs.core_operations.load_operations() else { assert false; return }
+    let src = "(fn [x] (assoc (assoc {:a x} :b 1) :c 2))"
+    let .Ok(tree) = try light_cljs.parser.parse(src) else { assert false; return }
+    let .Ok(ar) = try light_cljs.analyzer.analyze_with_warnings(
+        src,
+        tree,
+        light_cljs.analyzer.default_options(),
+        .Some(7),
+        true
+    ) else { assert false; return }
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(ar.program, ar.program.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new(ar.program, top)
+    let closed = light_cljs.call_shapes_scan.closed_functions(ar.program, ops, [])
+    let inf = light_cljs.inference.Inference.new(ar.program, ops, move facts, closed)
+    let ea = EditAnalysis.new(ar.program, inf)
+    let kw = keyword_assocs(ar.program, inf)
+    assert kw.len() == 1
+    let keys = kw.keys_view()
+    assert ea.get(keys[0]).origin == .Map
+    assert ea.get(keys[0]).edit is .Some(_)
+}

@@ -1056,7 +1056,8 @@ impl ProgramFacts {
     }
 
     /// Extend `top` after an in-place rewrite that runs before `lower_vary_meta`.
-    pub(crate) fn extend_exprs_keeping_vary_meta(&mut self, expr_count: usize) {
+    #[doc(hidden)]
+    pub fn extend_exprs_keeping_vary_meta(&mut self, expr_count: usize) {
         if self.top.len() < expr_count {
             self.top.resize(expr_count, u32::MAX);
         }

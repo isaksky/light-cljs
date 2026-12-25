@@ -16,7 +16,8 @@ use crate::inference::ProgramFacts;
 use crate::program_fragment::visit_children;
 use std::collections::HashMap;
 
-pub(crate) type EditCalls = HashMap<ExprId, &'static str>;
+#[doc(hidden)]
+pub type EditCalls = HashMap<ExprId, &'static str>;
 
 fn edit(program: &Program, id: ExprId, facts: &ProgramFacts) -> Option<(ExprId, &'static str)> {
     let ExprKind::Call { callee, args } = &program.exprs[id.0].kind else {
@@ -427,7 +428,8 @@ fn plan_let(
     }
 }
 
-pub(crate) fn analyze(program: &Program, facts: &ProgramFacts) -> EditCalls {
+#[doc(hidden)]
+pub fn analyze(program: &Program, facts: &ProgramFacts) -> EditCalls {
     let mut result = EditCalls::new();
     if facts.core_protocols_intact()
         && facts.core_slots_runtime_only()

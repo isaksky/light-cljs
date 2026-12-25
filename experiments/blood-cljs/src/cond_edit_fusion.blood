@@ -1,0 +1,588 @@
+namespace light_cljs.cond_edit_fusion
+
+/// Matches `src/cond_edit_fusion.rs::conditional_edit`.
+pub fn conditional_edit(
+    prog: light_cljs.ir.Program,
+    yes: light_cljs.ir.ExprId,
+    no: light_cljs.ir.ExprId
+) -> bool {
+    light_cljs.ir.conditional_edit(prog, yes, no)
+}
+
+priv fn scalar_key(prog: light_cljs.ir.Program, key: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[key.index].kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) => true
+        _ => false
+    }
+}
+
+priv fn edit_call(
+    prog: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId,
+    facts: light_cljs.program_facts.ProgramFacts
+) -> Option<(light_cljs.ir.ExprId, str)> {
+    match prog.exprs[id.index].kind {
+        .Call { callee, args } => {
+            match prog.exprs[callee.index].kind {
+                .CoreFn(core) => {
+                    let len = args.len()
+                    let name: str = match core {
+                        .Assoc => {
+                            if len == 3 { "condAssocOwn" } else { return .None }
+                        }
+                        .Dissoc => {
+                            if len == 2 { "condDissocOwn" } else { return .None }
+                        }
+                        .Update => {
+                            if len >= 3 && len <= 6
+                                && !facts.replaced(.Assoc)
+                                && !facts.replaced(.Get)
+                            {
+                                "condUpdateOwn"
+                            } else {
+                                return .None
+                            }
+                        }
+                        _ => return .None
+                    }
+                    if !facts.replaced(core) && scalar_key(prog, args[1]) {
+                        .Some((args[0], move name))
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn is_candidate(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[id.index].kind {
+        .If { yes, no, .. } => conditional_edit(prog, yes, no)
+        _ => false
+    }
+}
+
+priv const NO_FRAME: u32 = 0xFFFFFFFFu32
+
+priv struct UseIndex {
+    local_uses: Vec<u32>
+    local_mutated: Vec<bool>
+    local_same_frame_use: Vec<bool>
+    local_inits: Vec<Option<light_cljs.ir.ExprId>>
+    candidate_lets: Vec<light_cljs.ir.ExprId>
+}
+
+priv fn record_use(
+    mut local_uses: Vec<u32>,
+    local_def_frame: [u32],
+    mut local_same_frame_use: Vec<bool>,
+    local: light_cljs.ir.LocalId,
+    frame: u32
+) {
+    let idx = local.index
+    if idx < local_uses.len() {
+        let cur = local_uses[idx]
+        local_uses[idx] = if cur == 0xFFFFFFFFu32 { cur } else { cur + 1 }
+    }
+    if idx < local_def_frame.len() && idx < local_same_frame_use.len() {
+        if local_def_frame[idx] != frame {
+            local_same_frame_use[idx] = false
+        }
+    }
+}
+
+priv fn mark_captures(
+    mut local_uses: Vec<u32>,
+    mut local_same_frame_use: Vec<bool>,
+    caps: [light_cljs.ir.LocalId]
+) {
+    for i in 0..caps.len() {
+        let idx = caps[i].index
+        if idx < local_uses.len() {
+            let cur = local_uses[idx]
+            local_uses[idx] = if cur == 0xFFFFFFFFu32 { cur } else { cur + 1 }
+        }
+        if idx < local_same_frame_use.len() {
+            local_same_frame_use[idx] = false
+        }
+    }
+}
+
+priv fn push_child(
+    prog: light_cljs.ir.Program,
+    visited: [bool],
+    mut stack: Vec<(light_cljs.ir.ExprId, u32)>,
+    mut local_uses: Vec<u32>,
+    local_def_frame: [u32],
+    mut local_same_frame_use: Vec<bool>,
+    child: light_cljs.ir.ExprId,
+    child_frame: u32
+) {
+    if !visited[child.index] {
+        stack.push((child, child_frame))
+    } else if prog.exprs[child.index].kind is .Local(local) {
+        record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, child_frame)
+    }
+}
+
+priv fn mark_target_local(
+    prog: light_cljs.ir.Program,
+    id_in: light_cljs.ir.ExprId,
+    mut mutated: Vec<bool>
+) {
+    let cur = id_in
+    for _ in 0..8 {
+        match prog.exprs[cur.index].kind {
+            .Local(local) => {
+                if local.index < mutated.len() {
+                    mutated[local.index] = true
+                }
+                return
+            }
+            .BooleanHint(inner) => cur = inner
+            .Property { receiver, .. } | .JsIndex { receiver, .. } => cur = receiver
+            _ => return
+        }
+    }
+}
+
+priv fn build_use_index(prog: light_cljs.ir.Program) -> Option<UseIndex> {
+    let expr_len = prog.exprs.len()
+    let local_len = prog.locals.len()
+    let local_mutated: Vec<bool> = Vec.with_capacity(local_len)
+    let local_uses: Vec<u32> = Vec.with_capacity(local_len)
+    let local_def_frame: Vec<u32> = Vec.with_capacity(local_len)
+    let local_same_frame_use: Vec<bool> = Vec.with_capacity(local_len)
+    let local_inits: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(local_len)
+    for _ in 0..local_len {
+        local_mutated.push(false)
+        local_uses.push(0)
+        local_def_frame.push(NO_FRAME)
+        local_same_frame_use.push(true)
+        local_inits.push(.None)
+    }
+    let fb_keys = prog.field_bindings.keys_view()
+    for i in 0..fb_keys.len() {
+        let idx = fb_keys[i].index
+        if idx < local_len {
+            local_mutated[idx] = true
+        }
+    }
+
+    let visited: Vec<bool> = Vec.with_capacity(expr_len)
+    for _ in 0..expr_len {
+        visited.push(false)
+    }
+    let stack: Vec<(light_cljs.ir.ExprId, u32)> = [(prog.root, 0)]
+    let candidate_lets: Vec<light_cljs.ir.ExprId> = []
+    let next_frame: u32 = 1
+    let children: Vec<light_cljs.ir.ExprId> = []
+
+    while stack.len() > 0 {
+        let (id, frame) = stack.pop() ?? break
+        if std.mem.replace(mut visited[id.index], true) {
+            if prog.exprs[id.index].kind is .Local(local) {
+                record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, frame)
+            }
+            continue
+        }
+        match prog.exprs[id.index].kind {
+            .Local(local) => {
+                record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, frame)
+            }
+            .Let { bindings, body } => {
+                let has_cond_edit = is_candidate(prog, body)
+                for i in 0..bindings.len() {
+                    let local = bindings[i].local
+                    let init = bindings[i].init
+                    if local.index < local_inits.len() {
+                        local_inits[local.index] = .Some(init)
+                    }
+                    if local.index < local_def_frame.len() {
+                        local_def_frame[local.index] = frame
+                    }
+                    if !has_cond_edit && is_candidate(prog, init) {
+                        has_cond_edit = true
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, init, frame)
+                }
+                if has_cond_edit {
+                    candidate_lets.push(id)
+                }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+            }
+            .Loop { bindings, body, .. } => {
+                for i in 0..bindings.len() {
+                    let idx = bindings[i].local.index
+                    if idx < local_mutated.len() {
+                        local_mutated[idx] = true
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, bindings[i].init, frame)
+                }
+                let body_frame = next_frame
+                if next_frame < NO_FRAME {
+                    next_frame += 1
+                }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, body_frame)
+            }
+            .Fn { methods, .. } => {
+                for i in 0..methods.len() {
+                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].captures)
+                    let fn_frame = next_frame
+                    if next_frame < NO_FRAME {
+                        next_frame += 1
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].body, fn_frame)
+                }
+            }
+            .ExtendType { target, methods, .. } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
+                for i in 0..methods.len() {
+                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+                    let m_frame = next_frame
+                    if next_frame < NO_FRAME {
+                        next_frame += 1
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
+                }
+            }
+            .Reify { metadata, captures, methods } => {
+                mark_captures(mut local_uses, mut local_same_frame_use, captures)
+                if metadata is .Some(meta) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, meta, frame)
+                }
+                for i in 0..methods.len() {
+                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+                    let m_frame = next_frame
+                    if next_frame < NO_FRAME {
+                        next_frame += 1
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
+                }
+            }
+            .DefType { layout, methods, .. } => {
+                let lv = layout.view()
+                if lv.body is .Some(lb) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, lb, frame)
+                }
+                if lv.masks is .Some(lm) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, lm, frame)
+                }
+                for i in 0..methods.len() {
+                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+                    let m_frame = next_frame
+                    if next_frame < NO_FRAME {
+                        next_frame += 1
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
+                }
+            }
+            .SetGlobal { target, value } => {
+                mark_target_local(prog, target, mut local_mutated)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+            }
+            .JsDelete { receiver, key } => {
+                mark_target_local(prog, receiver, mut local_mutated)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, key, frame)
+            }
+            .Binding { bindings, body } => {
+                for i in 0..bindings.len() {
+                    let target = bindings[i].first
+                    let value = bindings[i].second
+                    mark_target_local(prog, target, mut local_mutated)
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+                }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+            }
+            .JsTemplate { args, .. } => {
+                for i in 0..args.len() {
+                    mark_target_local(prog, args[i], mut local_mutated)
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
+                }
+            }
+            _ => {
+                children.clear()
+                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                for i in 0..children.len() {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, children[i], frame)
+                }
+            }
+        }
+    }
+
+    if candidate_lets.is_empty() {
+        return .None
+    }
+    .Some(UseIndex {
+        local_uses: move local_uses,
+        local_mutated: move local_mutated,
+        local_same_frame_use: move local_same_frame_use,
+        local_inits: move local_inits,
+        candidate_lets: move candidate_lets
+    })
+}
+
+priv fn is_fresh_let_with_uses(
+    index: UseIndex,
+    local: light_cljs.ir.LocalId,
+    expected_uses: u32
+) -> bool {
+    let idx = local.index
+    if idx >= index.local_uses.len() {
+        return false
+    }
+    index.local_uses[idx] == expected_uses
+        && !index.local_mutated[idx]
+        && index.local_same_frame_use[idx]
+        && index.local_inits[idx].is_some()
+}
+
+priv fn has_dynamic_map_item(prog: light_cljs.ir.Program, items: [light_cljs.ir.ExprId]) -> bool {
+    for i in 0..items.len() {
+        match prog.exprs[items[i].index].kind {
+            .Local(_) | .Call { .. } | .Global(_) => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn check_private_items(prog: light_cljs.ir.Program, items: [light_cljs.ir.ExprId]) -> bool {
+    if items.len() > 16 || items.len() % 2 != 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < items.len() {
+        if !scalar_key(prog, items[i]) {
+            return false
+        }
+        i += 2
+    }
+    true
+}
+
+priv fn private_base(
+    prog: light_cljs.ir.Program,
+    index: UseIndex,
+    facts: light_cljs.program_facts.ProgramFacts,
+    id_in: light_cljs.ir.ExprId
+) -> bool {
+    let cur = id_in
+    for _ in 0..8 {
+        match prog.exprs[cur.index].kind {
+            .Nil => return true
+            .Local(local) => {
+                if is_fresh_let_with_uses(index, local, 1) {
+                    if index.local_inits[local.index] is .Some(init) {
+                        cur = init
+                        continue
+                    }
+                }
+                return false
+            }
+            .Call { callee, args } => {
+                if prog.exprs[callee.index].kind is .CoreFn(.ArrayMap)
+                    && !facts.replaced(.ArrayMap)
+                {
+                    return check_private_items(prog, args)
+                }
+                return false
+            }
+            .Map(items) => {
+                if items.len() <= 16 && has_dynamic_map_item(prog, items) {
+                    return check_private_items(prog, items)
+                }
+                return false
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv struct Chain {
+    calls: Vec<(light_cljs.ir.ExprId, str)>
+    conditional: bool
+}
+
+priv fn plan_site(
+    prog: light_cljs.ir.Program,
+    index: UseIndex,
+    facts: light_cljs.program_facts.ProgramFacts,
+    bound: Option<light_cljs.ir.LocalId>,
+    init: light_cljs.ir.ExprId,
+    mut chains: Vec<Chain>,
+    mut tails: Map<light_cljs.ir.LocalId, u64>
+) {
+    let base: light_cljs.ir.ExprId = init
+    let pass: Option<light_cljs.ir.LocalId> = .None
+    if prog.exprs[init.index].kind is .If { yes, no, .. } {
+        match prog.exprs[no.index].kind {
+            .Local(l) => {
+                base = yes
+                pass = .Some(l)
+            }
+            _ => {
+                match prog.exprs[yes.index].kind {
+                    .Local(l) => {
+                        base = no
+                        pass = .Some(l)
+                    }
+                    _ => return
+                }
+            }
+        }
+    }
+
+    let calls: Vec<(light_cljs.ir.ExprId, str)> = []
+    while edit_call(prog, base, facts) is .Some((receiver, name)) {
+        calls.push((base, move name))
+        base = receiver
+    }
+
+    let has_pass = pass.is_some()
+    if pass is .Some(pass_local) {
+        if calls.is_empty() {
+            return
+        }
+        match prog.exprs[base.index].kind {
+            .Local(l) => {
+                if l != pass_local {
+                    return
+                }
+            }
+            _ => return
+        }
+    }
+
+    let linked: Option<u64> = .None
+    if prog.exprs[base.index].kind is .Local(l) {
+        let expected: u32 = if has_pass { 2 } else { 1 }
+        if !is_fresh_let_with_uses(index, l, expected) {
+            return
+        }
+        let .Some(next_base) = index.local_inits[l.index] else {
+            return
+        }
+        base = next_base
+        linked = tails.remove(l)
+    }
+
+    let cid: u64 = 0
+    if linked is .Some(existing) {
+        cid = existing
+    } else {
+        if calls.is_empty() || !private_base(prog, index, facts, base) {
+            return
+        }
+        cid = chains.len()
+        chains.push(Chain { calls: [], conditional: false })
+    }
+
+    for j in 0..calls.len() {
+        chains[cid].calls.push(calls[j].clone())
+    }
+    if has_pass {
+        chains[cid].conditional = true
+    }
+    if bound is .Some(b) {
+        tails.insert(b, cid)
+    }
+}
+
+priv fn plan_let(
+    prog: light_cljs.ir.Program,
+    index: UseIndex,
+    facts: light_cljs.program_facts.ProgramFacts,
+    id: light_cljs.ir.ExprId,
+    mut result: Map<light_cljs.ir.ExprId, str>
+) {
+    let .Let { bindings, body } = prog.exprs[id.index].kind else {
+        return
+    }
+    let chains: Vec<Chain> = []
+    let tails: Map<light_cljs.ir.LocalId, u64> = Map.new()
+    for i in 0..bindings.len() {
+        plan_site(prog, index, facts, .Some(bindings[i].local), bindings[i].init, mut chains, mut tails)
+    }
+    plan_site(prog, index, facts, .None, body, mut chains, mut tails)
+    for i in 0..chains.len() {
+        if chains[i].conditional && chains[i].calls.len() >= 2 {
+            for j in 0..chains[i].calls.len() {
+                result.insert(chains[i].calls[j].0, chains[i].calls[j].1.clone())
+            }
+        }
+    }
+}
+
+/// Analyze `prog` for conditional map edits on statically private maps.
+/// Matches `src/cond_edit_fusion.rs::analyze`.
+pub fn analyze(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts
+) -> Map<light_cljs.ir.ExprId, str> {
+    let result: Map<light_cljs.ir.ExprId, str> = Map.new()
+    if facts.core_protocols_intact()
+        && facts.core_slots_runtime_only()
+        && !facts.equiv_by_name()
+        && !facts.has_dynamic_eval()
+    {
+        if build_use_index(prog) is .Some(index) {
+            for i in 0..index.candidate_lets.len() {
+                plan_let(prog, index, facts, index.candidate_lets[i], mut result)
+            }
+        }
+    }
+    result
+}
+
+priv fn analyze_src(src: str) -> Map<light_cljs.ir.ExprId, str> {
+    let .Ok(tree) = try light_cljs.parser.parse(src) else {
+        return Map.new()
+    }
+    let .Ok(ar) = try light_cljs.analyzer.analyze_with_warnings(
+        src,
+        tree,
+        light_cljs.analyzer.default_options(),
+        .Some(7),
+        true
+    ) else {
+        return Map.new()
+    }
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(ar.program, ar.program.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new(ar.program, top)
+    analyze(ar.program, facts)
+}
+
+test "cond_edit_fusion detects assoc dissoc update on owned map" {
+    let src = "(fn [x c1 c2 c3] (let [m0 {:a x} m1 (if c1 (assoc m0 :b 1) m0) m2 (if c2 (dissoc m1 :a) m1) m3 (if c3 (update m2 :b inc) m2)] m3))"
+    let edits = analyze_src(src)
+    assert edits.len() == 3
+    let keys = edits.keys_view()
+    let saw_assoc = false
+    let saw_dissoc = false
+    let saw_update = false
+    for i in 0..keys.len() {
+        let name = edits.get_cloned(keys[i]) ?? ""
+        if name == "condAssocOwn" { saw_assoc = true }
+        else if name == "condDissocOwn" { saw_dissoc = true }
+        else if name == "condUpdateOwn" { saw_update = true }
+    }
+    assert saw_assoc
+    assert saw_dissoc
+    assert saw_update
+}
+
+test "cond_edit_fusion rejects non-owned parameter and replaced core" {
+    let s1 = "(fn [m] (cond-> m true (assoc :a 1) true (assoc :b 2)))"
+    assert analyze_src(s1).is_empty()
+    let s2 = "(def assoc (fn [m k v] m)) (fn [x] (cond-> {:a x} true (assoc :b 1) true (assoc :c 2)))"
+    assert analyze_src(s2).is_empty()
+}

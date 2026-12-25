@@ -668,7 +668,8 @@ impl EditAnalysis {
     }
 }
 
-pub(crate) type KeywordAssocs = HashMap<ExprId, Vec<ExprId>>;
+#[doc(hidden)]
+pub type KeywordAssocs = HashMap<ExprId, Vec<ExprId>>;
 
 fn assoc_args(program: &Program, id: ExprId) -> Option<&[ExprId]> {
     let ExprKind::Call { callee, args } = &program.exprs[id.0].kind else {
@@ -689,7 +690,8 @@ fn simple_item(program: &Program, item: ExprId) -> bool {
 /// Only a literal or a direct constructor can start a batch. In particular,
 /// never try the remaining suffix after a late rejection. Leave the IR intact
 /// for other analyses, and build the use index only on a plausible match.
-pub(crate) fn keyword_assocs(program: &Program, inference: &Inference) -> KeywordAssocs {
+#[doc(hidden)]
+pub fn keyword_assocs(program: &Program, inference: &Inference) -> KeywordAssocs {
     let facts = inference.facts();
     let mut batches = HashMap::new();
     if !facts.core_slots_runtime_only() || facts.replaced(CoreFnId::Assoc) {

@@ -3118,7 +3118,8 @@ impl<'a> Rewriter<'a> {
 
 /// Share ancestor edits across compatible sibling `assoc-in` paths in `program`.
 /// Returns the number of rewritten path groups.
-pub(crate) fn share_assoc_in_ancestors(program: &mut Program, facts: &ProgramFacts) -> usize {
+#[doc(hidden)]
+pub fn share_assoc_in_ancestors(program: &mut Program, facts: &ProgramFacts) -> usize {
     if !facts.has_assoc_in()
         || !facts.core_protocols_intact()
         || !facts.core_slots_runtime_only()

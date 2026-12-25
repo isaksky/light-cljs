@@ -12,8 +12,8 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 3B | Core analyzer (`src/analyzer.rs`) | Done | 6 analyzer + stage3b_cli (7 new files) | 8,823 | 15,093 | 281 cases (1.50 MB) | 0 | `29e9f6bd7` |
 | 4A | `BitSet`, `ProgramFacts`, `Scan`/`ClosedFunctions`, `Inference` | Done | 5 core + stage4a_cli (6 new files) | 6,334 | ~7,900 | 211 cases (1.00 MB) | 0 | `217c2c091` |
 | 4B | `CallShapes`, `RTA`, `rta_tables` | Done | 3 core + stage4b_cli (4 new files) | 2,980 | ~3,100 | 207 cases + 721 ops (137 KB) | 0 | `059b5d290` |
-| 4C | `folding_eval`, `folding`, `inlining` | Done | 3 core + stage4c_cli (4 new files) | 5,762 | 6,795 | 258 cases (930 KB) | 0 | (this commit) |
-| 4D | Edit analysis & fusion passes (`edit_analysis*`, `*_fusion`) | Pending | 0 / 5 | 0 | ~9,420 | — | — | — |
+| 4C | `folding_eval`, `folding`, `inlining` | Done | 3 core + stage4c_cli (4 new files) | 5,762 | 6,795 | 258 cases (930 KB) | 0 | `713d83dca` |
+| 4D | Edit analysis & fusion passes (`edit_analysis`, `*_fusion`) | Done | 4 core + stage4d_cli (5 new files; `edit_analysis_work.rs` is a prod no-op) | 7,842 | 9,428 | 234 cases (1.30 MB) | 0 | (this commit) |
 | 5 | JS emitter & source maps | Pending | 0 / 9 | 0 | ~30,000+ | — | — | — |
 | 6 | Compiler pipeline, scheduler, cache & CLI | Pending | 0 / 9+ | 0 | ~20,000+ | — | — | — |
 | 7 | `crates/bbp-{tables,rt,host,vm}` JS runtime | Pending | 0 / 138 | 0 | 130,603 | — | — | — |
@@ -41,7 +41,8 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 3B | Parse + analyze (119 standalone fixtures, 5 iters after warmup) | **50.601 ms** (52.116–56.202 ms earlier; down from 8,300.553 ms) | 24.116 ms (24.767–26.896 ms earlier) | 2.10× slower (optimization headroom noted) |
 | 4A | `ProgramFacts` + `closed_functions` + `Inference` (112 analyzable standalone fixtures, 5 iters after warmup) | **2.727 ms** (2.705 ms earlier) | 2.831 ms (2.777 ms earlier) | **1.03–1.04× faster** |
 | 4B | `RTA` + `CallShapes` full + `CallShapes` inlining (112 analyzable standalone fixtures, 5 iters after warmup) | **1.311 ms** (1.340 ms earlier) | 1.517 ms (1.590 ms) | **1.16–1.19× faster** |
-| 4C | `built_literals` + `ProgramFacts` + `fold` + `entry_lookups` + `CallShapes(inl)` + `inline` + `keep_built` (112 analyzable standalone fixtures, 5 iters after warmup) | **3.877 ms** | 4.290 ms | **1.11× faster** |
+| 4C | `built_literals` + `ProgramFacts` + `fold` + `entry_lookups` + `CallShapes(inl)` + `inline` + `keep_built` (112 analyzable standalone fixtures, 5 iters after warmup) | **3.877 ms** (3.885 ms rerun) | 4.290 ms (4.239 ms rerun) | **1.09–1.11× faster** |
+| 4D | `ProgramFacts` + `assoc_in_fusion` + `mixed_edit_fusion` + `closed_functions` + `Inference` + `EditAnalysis` + `keyword_assocs` + `cond_edit_fusion` (112 analyzable standalone fixtures, 5 iters after warmup) | **4.593–4.747 ms** | 4.670–4.677 ms | **0.99–1.02×** (parity) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -204,7 +205,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
     - `standalone fixtures (119 files)`: 90,004 B exact match, 0 diffs
   - Stage 4B benchmark (`RTA + CallShapes full + CallShapes inlining`, 112 analyzable standalone fixtures, 5 iters after 1 warmup): Blood **1.340 ms** vs Rust 1.590 ms (**1.19× faster**, `checksum=3671`).
 
-## Stage 4C Details & Verification
+## Stage 4C Details & Verification (`713d83dca`)
 
 - **Files created in `experiments/blood-cljs/src/`** (5,762 new Blood LOC vs 6,795 Rust LOC in `src/folding.rs` + `src/inlining.rs`):
   - `folding_eval.blood` (1,723), `folding.blood` (2,502), `inlining.blood` (1,140), `stage4c_cli.blood` (397).
@@ -238,7 +239,50 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - Stage 4A regression (`stage4a_oracle.bb`): 2/2 PASS (211 cases, 1,003,679 B, 0 diffs; Blood **2.753 ms** vs Rust 3.052 ms = **1.11× faster**).
   - Stage 4B regression (`stage4b_oracle.bb`): 3/3 PASS (207 cases + 721 ops, 137,443 B, 0 diffs; Blood **1.311 ms** vs Rust 1.517 ms = **1.16× faster**).
 
+## Stage 4D Details & Verification
+
+- **Files created in `experiments/blood-cljs/src/`** (7,842 new Blood LOC vs 9,428 Rust LOC across `src/cond_edit_fusion.rs` 622, `src/mixed_edit_fusion.rs` 2,161, `src/assoc_in_fusion.rs` 3,766, `src/edit_analysis.rs` 1,580, and `src/edit_analysis_work.rs` 1,299 [skipped: 100% production no-op]):
+  - `cond_edit_fusion.blood` (588), `mixed_edit_fusion.blood` (2,166), `assoc_in_fusion.blood` (3,449), `edit_analysis.blood` (1,235), `stage4d_cli.blood` (404).
+- **Existing Blood files updated**: `cli.blood` (wired `stage4d-smoke-internal` and `stage4d-*`).
+- **Rust visibility-only changes** (zero logic changes):
+  - `src/lib.rs`: `#[doc(hidden)] pub mod {assoc_in_fusion, cond_edit_fusion, mixed_edit_fusion};`.
+  - `src/cond_edit_fusion.rs`: `#[doc(hidden)] pub` on `EditCalls` and `analyze`.
+  - `src/assoc_in_fusion.rs`: `#[doc(hidden)] pub` on `share_assoc_in_ancestors`.
+  - `src/mixed_edit_fusion.rs`: `#[doc(hidden)] pub` on `RepeatedUpdate`, `RepeatedUpdates`, and `fuse_mixed_map_edits`.
+  - `src/edit_analysis.rs`: `#[doc(hidden)] pub` on `KeywordAssocs` and `keyword_assocs`.
+  - `src/inference.rs`: `#[doc(hidden)] pub` on `ProgramFacts::extend_exprs_keeping_vary_meta`.
+- **Oracle & runner**: `examples/blood_stage4d_oracle.rs` (`dump-hex`, `dump-files`, `bench-stage4d`), `experiments/blood-cljs/scripts/stage4d_oracle.bb`.
+- **Checks**:
+  - `blood check`: ok
+  - `blood test`: 54/54 passed (6 new Stage 4D unit tests across all 4 modules)
+  - `blood lint`: 0 findings (fixed 17 initial advice items)
+  - `blood build -o target/blood_cljs`: ok
+  - `cargo check`: ok
+  - `cargo test --lib {cond_edit_fusion,assoc_in_fusion,mixed_edit_fusion,edit_analysis}`: all passed (`edit_analysis` 33/33 passed)
+- **Static profile (`blood profile --static`)**:
+  - `light_cljs.cond_edit_fusion.analyze`: 320 B / 80 insns / frame=464 B / spills=0 / traps=0
+  - `light_cljs.mixed_edit_fusion.fuse_mixed_map_edits`: 640 B / 160 insns / frame=640 B / spills=6 / traps=1
+  - `light_cljs.assoc_in_fusion.share_assoc_in_ancestors`: 640 B / 160 insns / frame=624 B / spills=5 / traps=1
+  - `light_cljs.edit_analysis.EditAnalysis.new`: 876 B / 219 insns / frame=320 B / spills=6 / traps=2
+  - `light_cljs.edit_analysis.keyword_assocs`: 1,280 B / 320 insns / frame=464 B / spills=13 / traps=8
+  - Zero nested-enum tag-remap traps (`PathKey`, `SimVal`, `NodeRole`, `ProvKind`, `StepTargetKind`, `PosActionKind`, `Origin`, `Dispatch`, `Role`, `Step` all flat).
+- **Differential oracles**:
+  - Stage 4D (`stage4d_oracle.bb`): 2/2 PASS (**234 cases, 1,300,470 bytes exact match, 0 diffs**):
+    - `stage4d corpus (115 cases, 0 errors)`: 206,421 B exact match, 0 diffs (positive firings: `assoc-in=23` incl. `ai-cond=7`, `mixed=15` incl. `repeats=2`, `cond=5` incl. `cond-upd=3`, `kw=8`)
+    - `standalone fixtures (119 files)`: 1,094,049 B exact match, 0 diffs
+  - Stage 4D benchmark (112 analyzable fixtures, 5 iters after 1 warmup): Blood **4.747 ms** (4.593 ms first run) vs Rust **4.677 ms** (4.670 ms first run), `checksum=25546`.
+  - Stage 1 regression (`diff_oracle.bb`): 9/9 PASS (204,162 cases, 0 diffs).
+  - Stage 2 regression (`stage2_oracle.bb`): 7/7 PASS (23,133,124 B, 0 diffs; Blood **19.619 ms** vs Rust 26.345 ms = **1.34× faster**).
+  - Stage 3A regression (`stage3a_oracle.bb`): 4/4 PASS (636,218 B, 0 diffs; Blood **0.395 ms** vs Rust 0.529 ms = **1.34× faster**).
+  - Stage 3B regression (`stage3b_oracle.bb`): 3/3 PASS (281 cases, 1,502,224 B, 0 diffs; Blood **49.537 ms** vs Rust 24.181 ms).
+  - Stage 4A regression (`stage4a_oracle.bb`): 2/2 PASS (211 cases, 1,003,679 B, 0 diffs; Blood **2.729 ms** vs Rust 2.769 ms = **1.01× faster**).
+  - Stage 4B regression (`stage4b_oracle.bb`): 3/3 PASS (207 cases + 721 ops, 137,443 B, 0 diffs; Blood **1.325 ms** vs Rust 1.559 ms = **1.18× faster**).
+  - Stage 4C regression (`stage4c_oracle.bb`): 3/3 PASS (258 cases, 930,293 B, 0 diffs; Blood **3.885 ms** vs Rust 4.239 ms = **1.09× faster**).
+
 ## Blood `v0.0.22` Caveats Hit
+
+- `region` is a reserved keyword in Blood (`edit_analysis.Scope.region` renamed to `region_id`).
+- `large_copy_struct` lint flags `@derive(Copy)` structs > 64 B (`edit_analysis.ExprFacts` is 72 B; dropped `Copy`).
 
 - Flat enums (`TokenKind`, `ConstantPart`, `DatumKind`, `FormKind`) avoid nested-enum tag-remap chains in `v0.0.22`.
 - `decode_utf8` returns `(cp, byte_len)`, not `(cp, next_i)` — always use `i += byte_len`.

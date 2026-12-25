@@ -16,7 +16,8 @@ mod artifact_capture;
 pub mod artifact_codec;
 mod artifact_install;
 pub mod artifact_store;
-pub(crate) mod assoc_in_fusion;
+#[doc(hidden)]
+pub mod assoc_in_fusion;
 mod build_services;
 pub mod cache_key;
 pub mod cache_policy;
@@ -37,7 +38,8 @@ pub mod compiler_destructuring;
 mod compiler_libraries;
 pub mod compiler_names;
 pub mod compiler_reader;
-pub(crate) mod cond_edit_fusion;
+#[doc(hidden)]
+pub mod cond_edit_fusion;
 pub mod config_file;
 pub mod core_operations;
 pub mod defines;
@@ -95,7 +97,8 @@ pub mod macro_host;
 pub mod manifest_prefix;
 pub mod maven_pom;
 pub mod maven_resolver;
-pub(crate) mod mixed_edit_fusion;
+#[doc(hidden)]
+pub mod mixed_edit_fusion;
 pub mod module;
 pub mod namespace_artifact;
 pub mod parser;
