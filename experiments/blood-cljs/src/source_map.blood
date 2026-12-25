@@ -1,0 +1,941 @@
+namespace light_cljs.source_map
+
+/// The source index that marks text of `src/js_runtime.js`.
+pub const RUNTIME: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// The source index of text that maps to no source.
+pub const UNMAPPED: u64 = 0xFFFFFFFFFFFFFFFE
+
+/// The `sources` entry of `src/js_runtime.js`.
+pub const RUNTIME_SOURCE_URL: str = "light-cljs/js_runtime.js"
+
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    pub output: u64
+    pub has_origin: bool
+    pub origin_source: u64
+    pub origin_byte: u64
+    pub has_name: bool
+    pub name_idx: u32
+    /// Stable ordering tie-breaker: negative decrementing for unmapped marks,
+    /// positive incrementing for normal marks.
+    seq: i64
+}
+
+pub struct Marks {
+    pub list: Vec<Mark>
+    pub names: Vec<str>
+    numbers: Map<str, u32>
+    next_seq: i64
+    unmapped_seq: i64
+}
+
+pub fn Marks.new() -> Marks {
+    Marks {
+        list: []
+        names: []
+        numbers: Map.new()
+        next_seq: 1
+        unmapped_seq: -1
+    }
+}
+
+pub fn Marks.position(mut m: Marks, output: u64, source: u64, byte: u64) {
+    let seq = m.next_seq
+    m.next_seq += 1
+    m.list.push(Mark {
+        output
+        has_origin: true
+        origin_source: source
+        origin_byte: byte
+        has_name: false
+        name_idx: 0
+        seq
+    })
+}
+
+pub fn Marks.named(mut m: Marks, output: u64, has_origin: bool, origin_source: u64, origin_byte: u64, name: str) {
+    let number: u32 = match m.numbers.lookup(name) {
+        .Some(n) => n
+        .None => {
+            let n = m.names.len().to_u32()
+            m.names.push(name.clone())
+            m.numbers.insert(name.clone(), n)
+            n
+        }
+    }
+    let seq = m.next_seq
+    m.next_seq += 1
+    m.list.push(Mark {
+        output
+        has_origin
+        origin_source
+        origin_byte
+        has_name: true
+        name_idx: number
+        seq
+    })
+}
+
+pub fn Marks.unmapped(mut m: Marks, output: u64) {
+    let seq = m.unmapped_seq
+    m.unmapped_seq -= 1
+    m.list.push(Mark {
+        output
+        has_origin: true
+        origin_source: UNMAPPED
+        origin_byte: 0
+        has_name: false
+        name_idx: 0
+        seq
+    })
+}
+
+@overflow(wrap)
+pub fn Marks.shift(mut m: Marks, from: u64, delta: i64) {
+    let d = delta.cast_unsigned()
+    for mark in mut m.list {
+        if mark.output >= from {
+            mark.output += d
+        }
+    }
+}
+
+pub fn Marks.split_off(mut m: Marks, start: u64) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    if start >= m.list.len() {
+        return out
+    }
+    for i in start..m.list.len() {
+        out.push(m.list[i])
+    }
+    while m.list.len() > start {
+        let _ = m.list.pop() catch { std.NotFound { .. } => break }
+    }
+    out
+}
+
+pub fn Marks.place(mut m: Marks, marks: [Mark], at: u64) {
+    for mark in marks {
+        let seq = if mark.has_origin && mark.origin_source == UNMAPPED {
+            let s = m.unmapped_seq
+            m.unmapped_seq -= 1
+            s
+        } else {
+            let s = m.next_seq
+            m.next_seq += 1
+            s
+        }
+        m.list.push(Mark {
+            output: mark.output + at
+            has_origin: mark.has_origin
+            origin_source: mark.origin_source
+            origin_byte: mark.origin_byte
+            has_name: mark.has_name
+            name_idx: mark.name_idx
+            seq
+        })
+    }
+}
+
+pub fn Marks.absorb(mut m: Marks, move other: Marks, at: u64) {
+    for mark in other.list {
+        if mark.has_name {
+            m.named(
+                mark.output + at
+                mark.has_origin
+                mark.origin_source
+                mark.origin_byte
+                other.names[mark.name_idx.to_u64()].clone()
+            )
+        } else {
+            let seq = if mark.has_origin && mark.origin_source == UNMAPPED {
+                let s = m.unmapped_seq
+                m.unmapped_seq -= 1
+                s
+            } else {
+                let s = m.next_seq
+                m.next_seq += 1
+                s
+            }
+            m.list.push(Mark {
+                output: mark.output + at
+                has_origin: mark.has_origin
+                origin_source: mark.origin_source
+                origin_byte: mark.origin_byte
+                has_name: false
+                name_idx: 0
+                seq
+            })
+        }
+    }
+}
+
+pub fn Marks.relocate(mut m: Marks, relocate: (u64) -> Option<u64>) {
+    let write: u64 = 0
+    for i in 0..m.list.len() {
+        let mark = m.list[i]
+        match relocate(mark.output) {
+            .Some(new_out) => {
+                m.list[write] = Mark {
+                    output: new_out
+                    has_origin: mark.has_origin
+                    origin_source: mark.origin_source
+                    origin_byte: mark.origin_byte
+                    has_name: mark.has_name
+                    name_idx: mark.name_idx
+                    seq: mark.seq
+                }
+                write += 1
+            }
+            .None => {}
+        }
+    }
+    while m.list.len() > write {
+        let _ = m.list.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn trim_start_len(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && is_ascii_ws(bytes[i]) {
+        i += 1
+    }
+    i - start
+}
+
+priv fn is_header_bytes(bytes: [u8], start: u64, end: u64) -> bool {
+    let i = start + trim_start_len(bytes, start, end)
+    i + 3 <= end && bytes[i] == '/' && bytes[i + 1] == '/' && bytes[i + 2] == '@'
+}
+
+pub fn Marks.verbatim_runtime(mut m: Marks, text: str, at: u64, source: u64) {
+    let tb: [u8] = text
+    let n = tb.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && tb[end] != '\n' {
+            end += 1
+        }
+        if end < n {
+            end += 1
+        }
+        let indent = trim_start_len(tb, pos, end)
+        if indent < end - pos {
+            m.position(at + pos + indent, RUNTIME, source + pos + indent)
+        }
+        pos = end
+    }
+}
+
+pub fn Marks.whole_runtime(mut m: Marks, at: u64) {
+    let embedded = light_cljs.runtime_source_data.runtime_source()
+    let eb: [u8] = embedded
+    let skipped = trim_start_len(eb, 0, eb.len())
+    let ann = light_cljs.runtime_source_data.annotated_runtime()
+    let ab: [u8] = ann
+    let an = ab.len()
+    let offset: u64 = 0
+    let pos: u64 = 0
+    while pos < an {
+        let start = pos
+        let end = pos
+        while end < an && ab[end] != '\n' {
+            end += 1
+        }
+        if end < an {
+            end += 1
+        }
+        pos = end
+        if is_header_bytes(ab, start, end) {
+            continue
+        }
+        let indent = trim_start_len(ab, start, end)
+        if indent < end - start && offset + indent >= skipped {
+            m.position(at + offset + indent - skipped, RUNTIME, start + indent)
+        }
+        offset += end - start
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 & UTF-16 cursor helpers
+
+priv fn is_char_boundary(bytes: [u8], pos: u64) -> bool {
+    if pos == 0 || pos == bytes.len() {
+        return true
+    }
+    if pos > bytes.len() {
+        return false
+    }
+    let b = bytes[pos]
+    (b & 0xc0) != 0x80
+}
+
+priv fn decode_utf8(bytes: [u8], pos: u64) -> (u32, u64) {
+    let b0 = bytes[pos].to_u32()
+    if b0 < 0x80 {
+        (b0, 1)
+    } else if (b0 & 0xe0) == 0xc0 && pos + 1 < bytes.len() {
+        let b1 = bytes[pos + 1].to_u32()
+        (((b0 & 0x1f) << 6) | (b1 & 0x3f), 2)
+    } else if (b0 & 0xf0) == 0xe0 && pos + 2 < bytes.len() {
+        let b1 = bytes[pos + 1].to_u32()
+        let b2 = bytes[pos + 2].to_u32()
+        (((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f), 3)
+    } else if pos + 3 < bytes.len() {
+        let b1 = bytes[pos + 1].to_u32()
+        let b2 = bytes[pos + 2].to_u32()
+        let b3 = bytes[pos + 3].to_u32()
+        (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f), 4)
+    } else {
+        (0xfffd, 1)
+    }
+}
+
+priv fn utf16_len(cp: u32) -> u32 {
+    if cp > 0xffff { 2 } else { 1 }
+}
+
+@derive(Copy)
+priv struct Cursor {
+    at: u64
+    line: u32
+    column: u32
+    carriage: bool
+}
+
+priv fn Cursor.new() -> Cursor {
+    Cursor { at: 0, line: 0, column: 0, carriage: false }
+}
+
+priv fn Cursor.advance(mut c: Cursor, bytes: [u8], to: u64, mut lines: Vec<u32>) -> (u32, u32) {
+    let i = c.at
+    while i < to {
+        let (cp, len) = decode_utf8(bytes, i)
+        i += len
+        if cp == 0x0a && c.carriage {
+            // LF right after CR completes the same line break.
+        } else if cp == 0x0a || cp == 0x0d || cp == 0x2028 || cp == 0x2029 {
+            c.line += 1
+            c.column = 0
+            lines.push(c.line)
+        } else {
+            c.column += utf16_len(cp)
+        }
+        c.carriage = cp == 0x0d
+    }
+    c.at = to
+    (c.line, c.column)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    pub line: u32
+    pub column: u32
+    pub source: u64
+    pub byte: u64
+    pub has_name: bool
+    pub name_idx: u32
+}
+
+@derive(Eq, Show)
+pub struct SourceMapping {
+    pub segments: Vec<Segment>
+    pub names: Vec<str>
+}
+
+pub fn SourceMapping.empty() -> SourceMapping {
+    SourceMapping { segments: [], names: [] }
+}
+
+pub fn SourceMapping.len(m: SourceMapping) -> u64 {
+    m.segments.len()
+}
+
+pub fn SourceMapping.is_empty(m: SourceMapping) -> bool {
+    m.segments.is_empty()
+}
+
+@derive(Eq, Show)
+pub struct SourceFile {
+    pub url: str
+    pub text: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColumnShift {
+    pub line: u32
+    pub column: u32
+    pub delta: i64
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+pub fn Marks.finish(move m: Marks, code: str) -> SourceMapping {
+    let cb: [u8] = code
+    let clen = cb.len()
+    let list = m.list
+    list.sort_by({ a, b =>
+        let c = cmp_u64(a.output, b.output)
+        if c != .Equal { c } else { cmp_i64(a.seq, b.seq) }
+    })
+    let filtered: Vec<Mark> = []
+    for mk in list {
+        if mk.output <= clen && is_char_boundary(cb, mk.output) {
+            filtered.push(mk)
+        }
+    }
+    let segments: Vec<Segment> = []
+    let cursor = Cursor.new()
+    let has_origin = false
+    let origin_source: u64 = 0
+    let origin_byte: u64 = 0
+    let lines: Vec<u32> = []
+    let index: u64 = 0
+    while index <= filtered.len() {
+        let output = if index < filtered.len() { filtered[index].output } else { clen }
+        let (line, column) = cursor.advance(cb, output, mut lines)
+        if has_origin && origin_source != UNMAPPED {
+            for ln in lines {
+                segments.push(Segment {
+                    line: ln
+                    column: 0
+                    source: origin_source
+                    byte: origin_byte
+                    has_name: false
+                    name_idx: 0
+                })
+            }
+        }
+        lines.clear()
+        if index == filtered.len() {
+            break
+        }
+        let has_name = false
+        let name_idx: u32 = 0
+        while index < filtered.len() && filtered[index].output == output {
+            let mk = filtered[index]
+            if mk.has_origin {
+                has_origin = true
+                origin_source = mk.origin_source
+                origin_byte = mk.origin_byte
+            }
+            if mk.has_name {
+                has_name = true
+                name_idx = mk.name_idx
+            }
+            index += 1
+        }
+        if !has_origin {
+            continue
+        }
+        let keep_name = has_name && origin_source != UNMAPPED
+        if !keep_name && !segments.is_empty() {
+            let last = segments[segments.len() - 1]
+            if last.line == line && last.source == origin_source && last.byte == origin_byte {
+                continue
+            }
+        }
+        if !segments.is_empty() {
+            let last_i = segments.len() - 1
+            let last = segments[last_i]
+            if last.line == line && last.column == column {
+                segments[last_i] = Segment {
+                    line
+                    column
+                    source: origin_source
+                    byte: origin_byte
+                    has_name: keep_name
+                    name_idx: if keep_name { name_idx } else { 0 }
+                }
+                continue
+            }
+        }
+        segments.push(Segment {
+            line
+            column
+            source: origin_source
+            byte: origin_byte
+            has_name: keep_name
+            name_idx: if keep_name { name_idx } else { 0 }
+        })
+    }
+    SourceMapping { segments, names: m.names }
+}
+
+@overflow(wrap)
+pub fn SourceMapping.shift_columns(mut m: SourceMapping, shifts: [ColumnShift]) {
+    if shifts.is_empty() {
+        return
+    }
+    let next: u64 = 0
+    let moved: i64 = 0
+    let has_line = false
+    let cur_line: u32 = 0
+    for seg in mut m.segments {
+        if !has_line || cur_line != seg.line {
+            has_line = true
+            cur_line = seg.line
+            moved = 0
+            while next < shifts.len() && shifts[next].line < seg.line {
+                next += 1
+            }
+        }
+        while next < shifts.len() && shifts[next].line == seg.line && shifts[next].column < seg.column {
+            moved += shifts[next].delta
+            next += 1
+        }
+        seg.column += moved.to_i32().cast_unsigned()
+    }
+}
+
+pub fn SourceMapping.original(m: SourceMapping, line: u32, column: u32) -> Option<(u64, u64)> {
+    let i = m.segments.len()
+    while i > 0 {
+        i -= 1
+        let seg = m.segments[i]
+        if seg.line == line && seg.column <= column {
+            if seg.source != UNMAPPED && seg.source != RUNTIME {
+                return .Some((seg.source, seg.byte))
+            } else {
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv struct Positions {
+    lines: light_cljs.parser.LineIndex
+    has_units: bool
+    units: Vec<u32>
+}
+
+priv fn is_ascii(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn Positions.new(text: str) -> Positions {
+    let tb: [u8] = text
+    let ascii = is_ascii(tb)
+    let units: Vec<u32> = []
+    if !ascii {
+        let cap = tb.len() + 1
+        let u = Vec.with_capacity(cap)
+        let count: u32 = 0
+        let i: u64 = 0
+        while i < tb.len() {
+            let (cp, len) = decode_utf8(tb, i)
+            for _ in 0..len {
+                u.push(count)
+            }
+            count += utf16_len(cp)
+            i += len
+        }
+        u.push(count)
+        units = u
+    }
+    Positions {
+        lines: light_cljs.parser.LineIndex.new(text)
+        has_units: !ascii
+        units
+    }
+}
+
+priv fn Positions.at(p: Positions, byte: u64) -> (u64, u64) {
+    let (line, col) = p.lines.line_column(byte) ?? (1, 1)
+    let start = byte + 1 - col
+    let column = if p.has_units {
+        (p.units[byte] - p.units[start]).to_u64()
+    } else {
+        byte - start
+    }
+    (line - 1, column)
+}
+
+priv fn bsearch_u64(xs: [u64], target: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if xs[mid] == target {
+            return .Some(mid)
+        } else if xs[mid] < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn vlq_into(mut out: std.bytes.Bytes, value: i64) {
+    let digits: [u8] = B64
+    let rest: u64 = if value < 0 {
+        let mag = if value == -9223372036854775808 {
+            9223372036854775808u64
+        } else {
+            (0 - value).cast_unsigned()
+        }
+        (mag << 1) | 1
+    } else {
+        value.cast_unsigned() << 1
+    }
+    while true {
+        let digit = rest & 31
+        rest = rest >> 5
+        if rest > 0 {
+            digit = digit | 32
+        }
+        out.push_byte(digits[digit])
+        if rest == 0 {
+            break
+        }
+    }
+}
+
+pub fn data_url(json: str) -> str {
+    let digits: [u8] = B64
+    let jb: [u8] = json
+    let n = jb.len()
+    let out = std.bytes.Bytes.with_capacity(42 + (n + 2) / 3 * 4)
+    out.push_str("data:application/json;charset=utf-8;base64,")
+    let i: u64 = 0
+    while i < n {
+        let remain = n - i
+        let chunk_len = if remain < 3 { remain } else { 3 }
+        let bits: u32 = jb[i].to_u32() << 16
+        if chunk_len > 1 { bits = bits | (jb[i + 1].to_u32() << 8) }
+        if chunk_len > 2 { bits = bits | jb[i + 2].to_u32() }
+        for k in 0..4u64 {
+            if k <= chunk_len {
+                let shift = (18 - 6 * k).to_u32()
+                out.push_byte(digits[((bits >> shift) & 63).to_u64()])
+            } else {
+                out.push_byte('=')
+            }
+        }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex4_digit(nibble: u32) -> u8 {
+    let d = (nibble & 0x0f).to_u8()
+    if d < 10 { '0' + d } else { 'a' + (d - 10) }
+}
+
+pub fn json_string_into(mut out: std.bytes.Bytes, text: str) {
+    let tb: [u8] = text
+    let n = tb.len()
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < n {
+        let (cp, len) = decode_utf8(tb, i)
+        if cp == 0x22 {
+            out.push_str("\\\"")
+        } else if cp == 0x5c {
+            out.push_str("\\\\")
+        } else if cp == 0x0a {
+            out.push_str("\\n")
+        } else if cp == 0x0d {
+            out.push_str("\\r")
+        } else if cp == 0x09 {
+            out.push_str("\\t")
+        } else if cp < 0x20 || cp == 0x2028 || cp == 0x2029 {
+            out.push_str("\\u")
+            out.push_byte(hex4_digit(cp >> 12))
+            out.push_byte(hex4_digit(cp >> 8))
+            out.push_byte(hex4_digit(cp >> 4))
+            out.push_byte(hex4_digit(cp))
+        } else {
+            out.push_bytes(tb[i..(i + len)])
+        }
+        i += len
+    }
+    out.push_byte('"')
+}
+
+pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [SourceFile], include_sources: bool) -> str {
+    let ann = light_cljs.runtime_source_data.annotated_runtime()
+    let ann_len = ann.len()
+    let use_runtime = false
+    let used: Vec<u64> = []
+    let seen: Vec<bool> = []
+    let has_seen = false
+    let has_last = false
+    let last_src: u64 = 0
+    for seg in m.segments {
+        if seg.source == UNMAPPED {
+            continue
+        } else if seg.source == RUNTIME {
+            if seg.byte <= ann_len {
+                use_runtime = true
+            }
+            continue
+        } else if seg.source < sources.len() {
+            if seg.byte > sources[seg.source].text.len() || (has_last && last_src == seg.source) {
+                continue
+            }
+            has_last = true
+            last_src = seg.source
+            if has_seen {
+                if !seen[seg.source] {
+                    seen[seg.source] = true
+                    used.push(seg.source)
+                }
+            } else {
+                let already = for u in used {
+                    if u == seg.source { break true }
+                } else { false }
+                if !already {
+                    used.push(seg.source)
+                    if used.len() > 8 {
+                        let tbl: Vec<bool> = Vec.with_capacity(sources.len())
+                        for _ in 0..sources.len() { tbl.push(false) }
+                        for u in used { tbl[u] = true }
+                        seen = tbl
+                        has_seen = true
+                    }
+                }
+            }
+        }
+    }
+    used.sort()
+    let n_pos = used.len() + if use_runtime { 1 } else { 0 }
+    let positions: Vec<Option<Positions>> = Vec.with_capacity(n_pos)
+    for _ in 0..n_pos {
+        positions.push(.None)
+    }
+    let mappings = std.bytes.Bytes.new()
+    let line: u32 = 0
+    let prev0: i64 = 0
+    let prev1: i64 = 0
+    let prev2: i64 = 0
+    let prev3: i64 = 0
+    let prev4: i64 = 0
+    let first = true
+    let has_last_mapped = false
+    let last_mapped_src: u64 = 0
+    let last_mapped_compact: u64 = 0
+    for seg in m.segments {
+        let f0 = seg.column.to_i64()
+        let f1: i64 = 0
+        let f2: i64 = 0
+        let f3: i64 = 0
+        let f4: i64 = 0
+        let field_count: u64 = 1
+        if seg.source != UNMAPPED {
+            let compact: u64 = 0
+            let txt: str = ""
+            if seg.source == RUNTIME {
+                if seg.byte > ann_len { continue }
+                compact = used.len()
+                txt = ann.clone()
+            } else if seg.source < sources.len() {
+                if seg.byte > sources[seg.source].text.len() { continue }
+                compact = if has_last_mapped && last_mapped_src == seg.source {
+                    last_mapped_compact
+                } else {
+                    let c = bsearch_u64(used.view_of(), seg.source) ?? 0
+                    has_last_mapped = true
+                    last_mapped_src = seg.source
+                    last_mapped_compact = c
+                    c
+                }
+                txt = sources[seg.source].text.clone()
+            } else {
+                continue
+            }
+            let tb: [u8] = txt
+            let byte = seg.byte
+            while byte > 0 && !is_char_boundary(tb, byte) {
+                byte -= 1
+            }
+            let (orig_line, orig_col) = match positions[compact] {
+                .Some(p) => p.at(byte)
+                .None => {
+                    let p = Positions.new(txt)
+                    let pos = p.at(byte)
+                    positions[compact] = .Some(p)
+                    pos
+                }
+            }
+            f1 = compact.cast_signed()
+            f2 = orig_line.cast_signed()
+            f3 = orig_col.cast_signed()
+            field_count = 4
+            if seg.has_name {
+                f4 = seg.name_idx.to_i64()
+                field_count = 5
+            }
+        }
+        while line < seg.line {
+            mappings.push_byte(';')
+            line += 1
+            prev0 = 0
+            first = true
+        }
+        if !first {
+            mappings.push_byte(',')
+        }
+        first = false
+        vlq_into(mut mappings, f0 - prev0)
+        prev0 = f0
+        if field_count >= 4 {
+            vlq_into(mut mappings, f1 - prev1)
+            prev1 = f1
+            vlq_into(mut mappings, f2 - prev2)
+            prev2 = f2
+            vlq_into(mut mappings, f3 - prev3)
+            prev3 = f3
+        }
+        if field_count >= 5 {
+            vlq_into(mut mappings, f4 - prev4)
+            prev4 = f4
+        }
+    }
+    if !first {
+        mappings.push_byte(';')
+    }
+    let map_str = mappings.to_str() ?? ""
+    let json = std.bytes.Bytes.with_capacity(map_str.len() + 128)
+    json.push_str("{\"version\":3")
+    if file is .Some(f) {
+        json.push_str(",\"file\":")
+        json_string_into(mut json, f)
+    }
+    json.push_str(",\"sources\":[")
+    let si: u64 = 0
+    for u in used {
+        if si > 0 { json.push_byte(',') }
+        json_string_into(mut json, sources[u].url)
+        si += 1
+    }
+    if use_runtime {
+        if si > 0 { json.push_byte(',') }
+        json_string_into(mut json, RUNTIME_SOURCE_URL)
+    }
+    json.push_byte(']')
+    if include_sources {
+        json.push_str(",\"sourcesContent\":[")
+        let ti: u64 = 0
+        for u in used {
+            if ti > 0 { json.push_byte(',') }
+            json_string_into(mut json, sources[u].text)
+            ti += 1
+        }
+        if use_runtime {
+            if ti > 0 { json.push_byte(',') }
+            json_string_into(mut json, ann)
+        }
+        json.push_byte(']')
+    }
+    json.push_str(",\"names\":[")
+    for ni in 0..m.names.len() {
+        if ni > 0 { json.push_byte(',') }
+        json_string_into(mut json, m.names[ni])
+    }
+    json.push_str("],\"mappings\":")
+    json_string_into(mut json, map_str)
+    json.push_str("}\n")
+    json.to_str() ?? ""
+}
+
+pub struct MappedText {
+    pub text: std.bytes.Bytes
+    pub mapping: SourceMapping
+    cursor: Cursor
+}
+
+pub fn MappedText.new() -> MappedText {
+    MappedText {
+        text: std.bytes.Bytes.new()
+        mapping: SourceMapping.empty()
+        cursor: Cursor.new()
+    }
+}
+
+pub fn MappedText.push_str(mut mt: MappedText, s: str) {
+    mt.text.push_str(s)
+    let dummy: Vec<u32> = []
+    let _ = mt.cursor.advance(mt.text.view_of(), mt.text.len(), mut dummy)
+}
+
+pub fn MappedText.push_mapped_lines(mut mt: MappedText, s: str, mapping: SourceMapping, sources: [u64], first: u32) {
+    let line = mt.cursor.line
+    let column = mt.cursor.column
+    let dummy: Vec<u32> = []
+    let sb: [u8] = s
+    let sub_c = Cursor.new()
+    let (end_line, _) = sub_c.advance(sb, sb.len(), mut dummy)
+    let last = first + end_line
+    let names_off = mt.mapping.names.len().to_u32()
+    for seg in mapping.segments {
+        if seg.line >= first && seg.line <= last {
+            let new_src = if seg.source == RUNTIME || seg.source == UNMAPPED {
+                seg.source
+            } else if seg.source < sources.len() {
+                sources[seg.source]
+            } else {
+                UNMAPPED
+            }
+            mt.mapping.segments.push(Segment {
+                line: seg.line - first + line
+                column: seg.column + if seg.line == first { column } else { 0 }
+                source: new_src
+                byte: seg.byte
+                has_name: seg.has_name
+                name_idx: if seg.has_name { seg.name_idx + names_off } else { 0 }
+            })
+        }
+    }
+    for nm in mapping.names {
+        mt.mapping.names.push(nm.clone())
+    }
+    mt.push_str(s)
+}
+
+pub fn MappedText.push_mapped(mut mt: MappedText, s: str, mapping: SourceMapping, sources: [u64]) {
+    mt.push_mapped_lines(s, mapping, sources, 0)
+}
+
+test "source_map vlq, data_url, and utf16 marks" {
+    let b = std.bytes.Bytes.new()
+    for v in [0i64, 1, -1, 15, 16, -16, 1000] {
+        vlq_into(mut b, v)
+        b.push_byte(' ')
+    }
+    assert (b.to_str() ?? "") == "A C D e gB hB w+B "
+    assert data_url("{}\n") == "data:application/json;charset=utf-8;base64,e30K"
+    assert data_url("ab") == "data:application/json;charset=utf-8;base64,YWI="
+
+    let marks = Marks.new()
+    let code = "a\u{00e9}b\nc;\nd"
+    marks.position(0, 0, 0)
+    marks.position(3, 0, 4)
+    marks.position(4, 0, 4)
+    marks.named(5, false, 0, 0, "x")
+    marks.unmapped(6)
+    marks.position(8, 0, 11)
+    let mapping = marks.finish(code)
+    let json = mapping.to_json(.Some("out.js"), [SourceFile { url: "in.cljs", text: "(a b)\n  (\u{00e9} d)" }], false)
+    assert json == "{\"version\":3,\"file\":\"out.js\",\"sources\":[\"in.cljs\"],\"names\":[\"x\"],\"mappings\":\"AAAA,EAAI;AAAAA,C;AACA;\"}\n"
+}

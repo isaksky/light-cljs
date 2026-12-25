@@ -21,7 +21,8 @@ use crate::runtime_manifest::ANNOTATED_RUNTIME;
 
 /// The source index that marks text of `src/js_runtime.js`, beside the
 /// program's own source indices.
-pub(crate) const RUNTIME: usize = usize::MAX;
+#[doc(hidden)]
+pub const RUNTIME: usize = usize::MAX;
 
 /// The source index of text that maps to no source ([`Marks::unmapped`]).
 const UNMAPPED: usize = usize::MAX - 1;
@@ -32,28 +33,35 @@ pub const RUNTIME_SOURCE_URL: &str = "light-cljs/js_runtime.js";
 
 /// One mark: the output position where the text of `origin` starts.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Mark {
+#[doc(hidden)]
+pub struct Mark {
     /// Byte offset in the output.
-    pub(crate) output: usize,
+    #[doc(hidden)]
+    pub output: usize,
     /// The source index ([`RUNTIME`] for the runtime) and byte offset there,
     /// or `None` for a mark that only names the token at `output` and keeps
     /// the position mapped before it.
-    pub(crate) origin: Option<(usize, usize)>,
+    #[doc(hidden)]
+    pub origin: Option<(usize, usize)>,
     /// Index into the names.
-    pub(crate) name: Option<u32>,
+    #[doc(hidden)]
+    pub name: Option<u32>,
 }
 
 /// The marks of an output being emitted, with the names they use.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Marks {
-    pub(crate) list: Vec<Mark>,
+#[doc(hidden)]
+pub struct Marks {
+    #[doc(hidden)]
+    pub list: Vec<Mark>,
     names: Vec<String>,
     numbers: HashMap<String, u32>,
 }
 
 impl Marks {
     /// Text from `output` on is the text of byte `byte` of source `source`.
-    pub(crate) fn position(&mut self, output: usize, source: usize, byte: usize) {
+    #[doc(hidden)]
+    pub fn position(&mut self, output: usize, source: usize, byte: usize) {
         self.list.push(Mark {
             output,
             origin: Some((source, byte)),
@@ -63,7 +71,8 @@ impl Marks {
 
     /// The token at `output` has the original name `name`; `origin` is its
     /// position, or `None` to keep the position mapped before it.
-    pub(crate) fn named(&mut self, output: usize, origin: Option<(usize, usize)>, name: &str) {
+    #[doc(hidden)]
+    pub fn named(&mut self, output: usize, origin: Option<(usize, usize)>, name: &str) {
         let number = match self.numbers.get(name) {
             Some(&number) => number,
             None => {
@@ -82,7 +91,8 @@ impl Marks {
 
     /// Text from `output` on is the compiler's own, such as the host
     /// helpers, and maps to no source. Any other mark at `output` wins.
-    pub(crate) fn unmapped(&mut self, output: usize) {
+    #[doc(hidden)]
+    pub fn unmapped(&mut self, output: usize) {
         let mark = Mark {
             output,
             origin: Some((UNMAPPED, 0)),
@@ -93,7 +103,8 @@ impl Marks {
 
     /// Text was inserted (`delta` > 0) or removed at `from`: marks from
     /// `from` on move by `delta`.
-    pub(crate) fn shift(&mut self, from: usize, delta: isize) {
+    #[doc(hidden)]
+    pub fn shift(&mut self, from: usize, delta: isize) {
         for mark in &mut self.list[..] {
             if mark.output >= from {
                 mark.output = mark.output.wrapping_add_signed(delta);
@@ -103,13 +114,15 @@ impl Marks {
 
     /// Marks recorded since `start`, removed: the marks of text written into
     /// a buffer other than the output.
-    pub(crate) fn split_off(&mut self, start: usize) -> Vec<Mark> {
+    #[doc(hidden)]
+    pub fn split_off(&mut self, start: usize) -> Vec<Mark> {
         self.list.split_off(start)
     }
 
     /// Re-add `marks` (from [`Marks::split_off`]) for their text placed at
     /// `at` in the output.
-    pub(crate) fn place(&mut self, marks: &[Mark], at: usize) {
+    #[doc(hidden)]
+    pub fn place(&mut self, marks: &[Mark], at: usize) {
         self.list.extend(marks.iter().map(|mark| Mark {
             output: mark.output + at,
             ..*mark
@@ -117,7 +130,8 @@ impl Marks {
     }
 
     /// Add the marks of `other`, an output placed at `at` in this one.
-    pub(crate) fn absorb(&mut self, mut other: Marks, at: usize) {
+    #[doc(hidden)]
+    pub fn absorb(&mut self, mut other: Marks, at: usize) {
         let list = std::mem::take(&mut other.list);
         self.absorb_detached(&other, list, at);
     }
@@ -139,7 +153,8 @@ impl Marks {
 
     /// Move every mark to the position `relocate` gives for it in rewritten
     /// output, dropping the marks it gives none.
-    pub(crate) fn relocate(&mut self, relocate: impl Fn(usize) -> Option<usize>) {
+    #[doc(hidden)]
+    pub fn relocate(&mut self, relocate: impl Fn(usize) -> Option<usize>) {
         self.list.retain_mut(|mark| match relocate(mark.output) {
             Some(output) => {
                 mark.output = output;
@@ -152,7 +167,8 @@ impl Marks {
     /// Marks for text of `src/js_runtime.js` copied as is: `text`, written at
     /// output offset `at`, is the runtime source from byte `source` on. Each
     /// line maps to its first non-blank character.
-    pub(crate) fn verbatim_runtime(&mut self, text: &str, at: usize, source: usize) {
+    #[doc(hidden)]
+    pub fn verbatim_runtime(&mut self, text: &str, at: usize, source: usize) {
         let mut offset = 0;
         for line in text.split_inclusive('\n') {
             let indent = line.len() - line.trim_start().len();
@@ -166,7 +182,8 @@ impl Marks {
     /// Marks for the whole runtime as output embeds it,
     /// [`crate::runtime_manifest::RUNTIME`]`.trim()`, written at `at`: the
     /// annotated source without its header lines.
-    pub(crate) fn whole_runtime(&mut self, at: usize) {
+    #[doc(hidden)]
+    pub fn whole_runtime(&mut self, at: usize) {
         let embedded = crate::runtime_manifest::RUNTIME;
         let skipped = embedded.len() - embedded.trim_start().len();
         let mut offset = 0usize;
@@ -189,7 +206,8 @@ impl Marks {
     /// ([`crate::runtime_manifest::RuntimeManifest::sliced_bindings_text`]),
     /// `text`, written at `at`: the prologue and the bodies of the units it
     /// keeps, in manifest order, each copied as is, then its `return`.
-    pub(crate) fn readable_slice(&mut self, text: &str, at: usize) {
+    #[doc(hidden)]
+    pub fn readable_slice(&mut self, text: &str, at: usize) {
         let manifest = crate::runtime_manifest::RuntimeManifest::embedded();
         let sections = std::iter::once(manifest.prologue.clone())
             .chain(manifest.units.iter().map(|unit| unit.body_range.clone()));
@@ -208,7 +226,8 @@ impl Marks {
     /// The finished table of `code`, the output these marks are positions of.
     /// A mapping applies only on its generated line, so each line that
     /// starts inside mapped text also starts with the origin mapped there.
-    pub(crate) fn finish(mut self, code: &str) -> SourceMapping {
+    #[doc(hidden)]
+    pub fn finish(mut self, code: &str) -> SourceMapping {
         self.list.sort_by_key(|mark| mark.output);
         self.list
             .retain(|mark| mark.output <= code.len() && code.is_char_boundary(mark.output));
@@ -351,7 +370,8 @@ impl SourceMapping {
     /// delta)`, in text order, `delta` UTF-16 code units were inserted
     /// (removed when negative), so each segment after it on its line moves
     /// by `delta` ([`crate::runtime_key::RuntimeKey::apply_mapped`]).
-    pub(crate) fn shift_columns(&mut self, shifts: &[(u32, u32, isize)]) {
+    #[doc(hidden)]
+    pub fn shift_columns(&mut self, shifts: &[(u32, u32, isize)]) {
         if shifts.is_empty() {
             return;
         }
@@ -565,16 +585,20 @@ impl SourceMapping {
 /// their own text: a dev build unit made of the units of a namespace's forms
 /// ([`crate::dev_build::namespace_unit`]).
 #[derive(Default)]
-pub(crate) struct MappedText {
-    pub(crate) text: String,
-    pub(crate) mapping: SourceMapping,
+#[doc(hidden)]
+pub struct MappedText {
+    #[doc(hidden)]
+    pub text: String,
+    #[doc(hidden)]
+    pub mapping: SourceMapping,
     /// The end of `text`.
     cursor: Cursor,
 }
 
 impl MappedText {
     /// Append `text`, which maps to no source of its own.
-    pub(crate) fn push_str(&mut self, text: &str) {
+    #[doc(hidden)]
+    pub fn push_str(&mut self, text: &str) {
         self.text.push_str(text);
         self.cursor
             .advance(&self.text, self.text.len(), &mut Vec::new());
@@ -582,14 +606,16 @@ impl MappedText {
 
     /// Append `text`, whose own mapping is `mapping` with its sources at
     /// `sources`: its source index `i` is this output's `sources[i]`.
-    pub(crate) fn push_mapped(&mut self, text: &str, mapping: &SourceMapping, sources: &[usize]) {
+    #[doc(hidden)]
+    pub fn push_mapped(&mut self, text: &str, mapping: &SourceMapping, sources: &[usize]) {
         self.push_mapped_lines(text, mapping, sources, 0);
     }
 
     /// [`Self::push_mapped`] of `text`, the lines of a text mapped by
     /// `mapping` from the start of its line `first`: the segments of those
     /// lines, and of no other.
-    pub(crate) fn push_mapped_lines(
+    #[doc(hidden)]
+    pub fn push_mapped_lines(
         &mut self,
         text: &str,
         mapping: &SourceMapping,
@@ -707,7 +733,8 @@ fn vlq(out: &mut String, value: i64) {
 }
 
 /// Append `text` as a JSON string.
-pub(crate) fn json_string(out: &mut String, text: &str) {
+#[doc(hidden)]
+pub fn json_string(out: &mut String, text: &str) {
     out.push('"');
     for ch in text.chars() {
         match ch {

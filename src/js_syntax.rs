@@ -663,7 +663,8 @@ fn parse_with_variables<'t, 'a>(
 /// names in the same declaration retain their function-scoped declaration;
 /// declarations inside a nested function keep their ordinary shadowing.
 /// `locals` are unique identifier placeholders, not user-authored JS names.
-pub(crate) fn assign_existing_vars(source: &str, locals: &[&str]) -> Option<String> {
+#[doc(hidden)]
+pub fn assign_existing_vars(source: &str, locals: &[&str]) -> Option<String> {
     let tokens = lex(source, 0..source.len()).ok()?;
     let (parser, _) = parse_with_variables(source, &tokens, true).ok()?;
     let mut edits = Vec::new();

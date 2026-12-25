@@ -77,21 +77,24 @@ struct ShortNames {
 /// Per-slice `$LKEY` stem counts and escaped stems collected in parallel before
 /// merging into [`ShortNames`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct StemCounts {
+#[doc(hidden)]
+pub struct StemCounts {
     uses: std::collections::HashMap<String, usize>,
     escaped: std::collections::HashSet<String>,
 }
 
 impl StemCounts {
     /// Count `$LKEY` stems in `text` (one slice or chunk of an output).
-    pub(crate) fn of(text: &str) -> Self {
+    #[doc(hidden)]
+    pub fn of(text: &str) -> Self {
         let mut counts = Self::default();
         counts.scan(text);
         counts
     }
 
     /// Accumulate `$LKEY` stems from `text` into `self`.
-    pub(crate) fn scan(&mut self, text: &str) {
+    #[doc(hidden)]
+    pub fn scan(&mut self, text: &str) {
         for (at, _) in text.match_indices(KEY_PLACEHOLDER) {
             if !name_end(&text[at + KEY_PLACEHOLDER.len()..]) {
                 continue;
@@ -112,7 +115,8 @@ impl StemCounts {
     }
 
     /// Merge `other` into `self`.
-    pub(crate) fn merge(&mut self, other: Self) {
+    #[doc(hidden)]
+    pub fn merge(&mut self, other: Self) {
         for stem in other.escaped {
             self.escaped.insert(stem);
         }
@@ -276,7 +280,8 @@ impl RuntimeKey {
     /// Equivalent to [`Self::release`] on a single output file whose text is
     /// the concatenation of `pieces` (with total byte length `total_len`),
     /// streaming the pieces directly into SHA-256 without concatenating first.
-    pub(crate) fn release_pieces<'a>(
+    #[doc(hidden)]
+    pub fn release_pieces<'a>(
         pieces: impl IntoIterator<Item = &'a str>,
         total_len: usize,
         level: OptimizationLevel,
@@ -330,7 +335,8 @@ impl RuntimeKey {
 
     /// Equivalent to [`Self::shortened`] using pre-merged [`StemCounts`]
     /// counted in parallel across slices or chunks.
-    pub(crate) fn shortened_from_counts(mut self, counts: StemCounts) -> Self {
+    #[doc(hidden)]
+    pub fn shortened_from_counts(mut self, counts: StemCounts) -> Self {
         self.names = Some(ShortNames::from_counts(counts));
         self
     }
@@ -396,7 +402,8 @@ impl RuntimeKey {
 
     /// The bytes this key's substitution adds to `text` (removes, when
     /// negative): with short names, a fragment of the output's text.
-    pub(crate) fn written_growth(&self, text: &str) -> isize {
+    #[doc(hidden)]
+    pub fn written_growth(&self, text: &str) -> isize {
         let mut added = 0isize;
         self.substitute(text, |_, delta| added += delta);
         added
@@ -410,7 +417,8 @@ impl RuntimeKey {
     /// Apply [`Self::apply`] in parallel across `pieces` (split at statement
     /// boundaries, never inside a `$LKEY` identifier or placeholder) and
     /// assemble the result into a single pre-sized [`String`].
-    pub(crate) fn apply_pieces(
+    #[doc(hidden)]
+    pub fn apply_pieces(
         &self,
         pieces: Vec<String>,
         slots: crate::scheduler::Slots,
@@ -541,7 +549,8 @@ pub fn written_len(text: &str) -> usize {
 }
 
 /// The bytes [`written_len`] adds to `text`.
-pub(crate) fn growth(text: &str) -> usize {
+#[doc(hidden)]
+pub fn growth(text: &str) -> usize {
     if !text.contains("$L") {
         return 0;
     }

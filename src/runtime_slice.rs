@@ -63,11 +63,16 @@ pub const RECORD_KIT_UNITS: [&str; 4] = [
 /// Which per-type record methods are spliced into `defineType` at `Advanced`
 /// ([`RuntimeRoots::record_kits`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RecordKits {
-    pub(crate) equiv: bool,
-    pub(crate) hash: bool,
-    pub(crate) lookup: bool,
-    pub(crate) assoc: bool,
+#[doc(hidden)]
+pub struct RecordKits {
+    #[doc(hidden)]
+    pub equiv: bool,
+    #[doc(hidden)]
+    pub hash: bool,
+    #[doc(hidden)]
+    pub lookup: bool,
+    #[doc(hidden)]
+    pub assoc: bool,
 }
 
 impl RecordKits {
@@ -436,7 +441,8 @@ fn root_use(name: &RuntimeName, used: NameUse) -> RootUse {
 /// the innermost expression being emitted, or `None` for the namespace
 /// registration emitted with the runtime.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RuntimeRoots {
+#[doc(hidden)]
+pub struct RuntimeRoots {
     names: Vec<(RuntimeName, Option<ExprId>, NameUse)>,
     seen: HashMap<RuntimeName, usize>,
 }
@@ -448,7 +454,8 @@ impl RuntimeRoots {
         self.record(name, site, NameUse::Value);
     }
 
-    pub(crate) fn record(&mut self, name: RuntimeName, site: Option<ExprId>, used: NameUse) {
+    #[doc(hidden)]
+    pub fn record(&mut self, name: RuntimeName, site: Option<ExprId>, used: NameUse) {
         match self.seen.get(&name) {
             Some(&index) => self.names[index].2 = self.names[index].2.join(used),
             None => {
@@ -487,7 +494,8 @@ impl RuntimeRoots {
 
     /// The bindings of the direct roots the output reads, each once, in
     /// first-demand order: what an `Advanced` runtime slice returns.
-    pub(crate) fn direct_bindings(&self) -> Vec<&'static str> {
+    #[doc(hidden)]
+    pub fn direct_bindings(&self) -> Vec<&'static str> {
         let mut bindings: Vec<&'static str> = Vec::new();
         for (name, _, used) in &self.names {
             if name.direct && *used != NameUse::Keep && !bindings.contains(&name.binding) {
@@ -503,7 +511,8 @@ impl RuntimeRoots {
     /// context, the compiler form bridge, `eval`), or it reads, sets or binds a
     /// [`REGISTRY_CELLS`] cell (`*ns*`). Otherwise nothing in the output can
     /// observe the registration.
-    pub(crate) fn reach_reflection(&self) -> bool {
+    #[doc(hidden)]
+    pub fn reach_reflection(&self) -> bool {
         let manifest = RuntimeManifest::embedded();
         self.names.iter().any(|(name, ..)| {
             name.binding == CORE_CELLS
@@ -524,7 +533,8 @@ impl RuntimeRoots {
     /// for `-equiv` also keeps one of [`RECORD_EQUIV_USES`], so that a program
     /// that never compares values keeps its size. These are only faster: the
     /// shared methods give the same answers wherever these are not written.
-    pub(crate) fn record_kits(&self) -> RecordKits {
+    #[doc(hidden)]
+    pub fn record_kits(&self) -> RecordKits {
         let manifest = RuntimeManifest::embedded();
         let first = manifest.reached_by_uses(&self.units(manifest));
         let kept = |name: &str| {
@@ -572,7 +582,8 @@ impl RuntimeRoots {
 
 /// `bytes`, a terse slice's bytes by unit ([`crate::terse::terse_slice`]),
 /// as the output writer writes them ([`crate::runtime_key::written_len`]).
-pub(crate) fn written_unit_bytes(mut bytes: Vec<usize>) -> Vec<usize> {
+#[doc(hidden)]
+pub fn written_unit_bytes(mut bytes: Vec<usize>) -> Vec<usize> {
     for (unit, bytes) in crate::terse::TERSE_UNITS.iter().zip(&mut bytes) {
         if *bytes > 0 {
             *bytes += crate::runtime_key::growth(unit.text);
@@ -585,7 +596,8 @@ pub(crate) fn written_unit_bytes(mut bytes: Vec<usize>) -> Vec<usize> {
 /// recounted as `key` writes them, which gives them short names
 /// ([`crate::runtime_key::RuntimeKey::shortened`]): what each kept terse unit
 /// and the whole factory take in the output.
-pub(crate) fn shortened_bytes(
+#[doc(hidden)]
+pub fn shortened_bytes(
     whole: &mut usize,
     unit_bytes: &mut Option<Vec<usize>>,
     key: &crate::runtime_key::RuntimeKey,
@@ -659,7 +671,8 @@ pub struct ConstantPool {
 /// `terse` writes the units as `build.rs` strips and renames them
 /// ([`crate::terse::terse_slice`]) rather than as written, and also returns
 /// each unit's bytes.
-pub(crate) fn sliced_runtime(
+#[doc(hidden)]
+pub fn sliced_runtime(
     roots: &RuntimeRoots,
     terse: bool,
 ) -> (String, Vec<&'static str>, Option<Vec<usize>>) {
@@ -684,7 +697,8 @@ pub(crate) fn sliced_runtime(
 
 /// The units of `roots`' `Advanced` slice, by [`UnitId`]: those
 /// [`sliced_runtime`] writes.
-pub(crate) fn sliced_units(roots: &RuntimeRoots) -> Vec<bool> {
+#[doc(hidden)]
+pub fn sliced_units(roots: &RuntimeRoots) -> Vec<bool> {
     let manifest = RuntimeManifest::embedded();
     manifest
         .reached_by_uses(&roots.units(manifest))
@@ -698,7 +712,8 @@ pub(crate) fn sliced_units(roots: &RuntimeRoots) -> Vec<bool> {
 /// `demands` are the runtime names each part of the program reads, a
 /// chunk's code or a constant, with the roots whose code that part is, a
 /// bitset of `words` words. See [`RuntimeManifest::signatures`].
-pub(crate) fn unit_signatures(demands: &[(&RuntimeRoots, &[u64])], words: usize) -> Vec<Vec<u64>> {
+#[doc(hidden)]
+pub fn unit_signatures(demands: &[(&RuntimeRoots, &[u64])], words: usize) -> Vec<Vec<u64>> {
     let manifest = RuntimeManifest::embedded();
     let units = demands
         .iter()
@@ -718,7 +733,8 @@ pub(crate) fn unit_signatures(demands: &[(&RuntimeRoots, &[u64])], words: usize)
 /// The bindings that the `kept` units (by [`UnitId`]) require and other
 /// units declare, ordered by declaring unit and then by name: the
 /// parameters of a chunk's runtime factory.
-pub(crate) fn factory_parameters(kept: &[bool]) -> Vec<&'static str> {
+#[doc(hidden)]
+pub fn factory_parameters(kept: &[bool]) -> Vec<&'static str> {
     let manifest = RuntimeManifest::embedded();
     let mut parameters = manifest
         .units
@@ -739,11 +755,15 @@ pub(crate) fn factory_parameters(kept: &[bool]) -> Vec<&'static str> {
 /// One chunk's runtime in a chunked build at `Advanced`: its units, the
 /// bindings other chunks declare that they require, and the bindings it
 /// returns for its own code and for other chunks.
-pub(crate) struct ChunkSlice {
+#[doc(hidden)]
+pub struct ChunkSlice {
     /// By [`UnitId`].
-    pub(crate) kept: Vec<bool>,
-    pub(crate) parameters: Vec<&'static str>,
-    pub(crate) returned: Vec<&'static str>,
+    #[doc(hidden)]
+    pub kept: Vec<bool>,
+    #[doc(hidden)]
+    pub parameters: Vec<&'static str>,
+    #[doc(hidden)]
+    pub returned: Vec<&'static str>,
 }
 
 /// The runtime factories of a chunked build's slices, startup's first
@@ -756,7 +776,8 @@ pub(crate) struct ChunkSlice {
 /// parameter has the name of the binding in the chunk declaring it. Terse
 /// output takes these only where units at module level would capture a
 /// name its text reads (`emitter::chunked`, `names_kept_spelling`).
-pub(crate) fn chunk_factories(
+#[doc(hidden)]
+pub fn chunk_factories(
     slices: &[ChunkSlice],
     terse: bool,
 ) -> Vec<(String, Option<Vec<usize>>)> {

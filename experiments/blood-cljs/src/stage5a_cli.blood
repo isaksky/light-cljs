@@ -1,0 +1,800 @@
+namespace light_cljs.stage5a_cli
+
+priv fn escape_field(s: str) -> str {
+    let sb: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(sb.len())
+    let i: u64 = 0
+    while i < sb.len() {
+        let b = sb[i]
+        if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20 {
+            out.push_str("\\u00")
+            let hi = b >> 4
+            let lo = b & 0x0f
+            out.push_byte(if hi < 10 { '0' + hi } else { 'a' + (hi - 10) })
+            out.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10) })
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn kind_name(k: light_cljs.js_syntax.Kind) -> str {
+    match k {
+        .Name => "Name"
+        .Private => "Private"
+        .Punct => "Punct"
+        .Number => "Number"
+        .Str => "Str"
+        .Template => "Template"
+        .TemplateHead => "TemplateHead"
+        .TemplateMiddle => "TemplateMiddle"
+        .TemplateTail => "TemplateTail"
+        .Regex => "Regex"
+    }
+}
+
+priv fn join_str(xs: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..xs.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(xs[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn repeat_str(pat: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(pat.len() * count)
+    for _ in 0..count {
+        out.push_str(pat)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fmt_opt_str_dbg(o: Option<str>) -> str {
+    match o {
+        .Some(s) => "Some(\"$s\")"
+        .None => "None"
+    }
+}
+
+priv fn slice_str(src: str, start: u64, end: u64) -> str {
+    let v: view str = src[start..end]
+    v.to_owned()
+}
+
+priv fn run_sha256(mut out: std.bytes.Bytes) {
+    let inputs: Vec<str> = [
+        ""
+        "a"
+        "abc"
+        "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        repeat_str("x", 55)
+        repeat_str("x", 56)
+        repeat_str("x", 63)
+        repeat_str("x", 64)
+        repeat_str("x", 65)
+        repeat_str("z", 1000)
+    ]
+    for i in 0..inputs.len() {
+        let d = light_cljs.sha256.digest_str(inputs[i])
+        out.push_str("sha256|$i|${light_cljs.sha256.hex(d)}\n")
+    }
+    let h = light_cljs.sha256.Sha256.new()
+    let b1: [u8] = "hello "
+    let b2: [u8] = "world! "
+    let emo = repeat_str("😀", 25)
+    let b3: [u8] = emo
+    let zeros: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64 { zeros.push(0) }
+    h.update(b1)
+    h.update(b2)
+    h.update(b3)
+    h.update(zeros.view_of())
+    out.push_str("sha256|stream|${light_cljs.sha256.hex(h.finish())}\n")
+
+    let fp = light_cljs.sha256.Fingerprint.new("stage5a-oracle-domain")
+    let raw_bs: Vec<u8> = [0, 1, 2, 255]
+    fp.bytes(raw_bs.view_of())
+    fp.text("ab")
+    fp.text("c")
+    fp.text_pieces(["de", "f", "ghij"], 7)
+    fp.number(0x0102030405060708)
+    fp.flag(true)
+    fp.flag(false)
+    let inner = light_cljs.sha256.digest_str("inner")
+    fp.digest(inner)
+    fp.count(42)
+    fp.absent()
+    fp.present()
+    fp.optional_text(.Some("opt"))
+    fp.optional_text(.None)
+    out.push_str("sha256|fp|${light_cljs.sha256.hex(fp.finish())}\n")
+
+    out.push_str("sha256|ann|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(light_cljs.runtime_source_data.annotated_runtime()))}\n")
+    out.push_str("sha256|rt|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(light_cljs.runtime_source_data.runtime_source()))}\n")
+    out.push_str("sha256|dev|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(light_cljs.runtime_source_data.dev_runtime_source()))}\n")
+}
+
+priv fn js_cases() -> Vec<str> {
+    [
+        "function f(x, y) { const z = x + y; return z; }"
+        "if (a) /foo[\\]/]bar/gi; const b = (a) / 2; const c = a / 3;"
+        "const t = `a$${1 + `b$${{c: 2}.c}`}d`;"
+        "const r = a?.b?.3:4; const e = x >>>= 1; const p = {a, b: 1, [k]: v, m(z){return z;}};"
+        "function g(a = 1, {b, c: d} = {}) { var h = 2; { var h = 3; let k = 4; } return h + a + b + d; }"
+        "const q = 1\n+ 2\nconst w = 3\nreturn\n4;"
+        "try { throw new Error('x'); } catch (e) { console.log(e); } finally { cleanup(); }"
+        "class Foo extends Bar { static { this.x = 1; } #p = 2; get y() { return this.#p; } }"
+        "for (const [a, b] of xs) { if (a) continue label; } for (var i = 0; i < 3; i++) ;"
+        "switch (x) { case 1: ; break; default: do ; while (false); }"
+        "const f = async (x) => await g(x); const h = async function* gen(y) { yield* y; };"
+        "const a = 1; const b = 2; var c = 3; var d = 4; if (t) var e = 5; var f = 6;"
+        "const re = return_val / 2; function z() { return /abc/; }"
+        "const s = \"a\\\"b\\\\\n\";"
+        "const s2 = 'line\\\r\ncont'; const n = 1_000e+2 + 0x1f + 0o7 + 0b101;"
+        "const o = {delete: 1, return: 2}; const x = o.return / 2;"
+    ]
+}
+
+priv fn emit_js_case(mut out: std.bytes.Bytes, label: str, src: str) {
+    let lres = try light_cljs.js_syntax.lex(src, 0, src.len())
+    match lres {
+        .Err(e) => {
+            out.push_str("js|$label|lexerr|${e.offset}|${e.message}\n")
+        }
+        .Ok(toks) => {
+            let th = light_cljs.sha256.Sha256.new()
+            for t in toks {
+                let nb: u64 = if t.newline_before { 1 } else { 0 }
+                let row = "${kind_name(t.kind)}:${t.start}:${t.end}:$nb;"
+                let rb: [u8] = row
+                th.update(rb)
+            }
+            out.push_str("js|$label|toks|${toks.len()}|${light_cljs.sha256.hex(th.finish())}\n")
+            let ares = try light_cljs.js_syntax.analyze(src, toks.view_of())
+            match ares {
+                .Err(e) => {
+                    out.push_str("js|$label|anerr|${e.offset}|${escape_field(e.message)}\n")
+                }
+                .Ok(f) => {
+                    let eff = if f.has_effect_statements { "true" } else { "false" }
+                    out.push_str("js|$label|facts|${join_str(f.declares.view_of(), ",")}|${join_str(f.references.view_of(), ",")}|${join_str(f.load_time_calls.view_of(), ",")}|${join_str(f.load_time_runs.view_of(), ",")}|${join_str(f.assigns.view_of(), ",")}|${join_str(f.call_time_assigns.view_of(), ",")}|${join_str(f.load_time_appends.view_of(), ",")}|$eff\n")
+                }
+            }
+            let ttxt = light_cljs.js_syntax.terse(src, toks.view_of())
+            out.push_str("js|$label|terse|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(ttxt))}\n")
+        }
+    }
+}
+
+priv fn run_js_syntax(mut out: std.bytes.Bytes, manifest: light_cljs.runtime_manifest.RuntimeManifest) {
+    let cases = js_cases()
+    for i in 0..cases.len() {
+        emit_js_case(mut out, "case$i", cases[i])
+    }
+    let av_srcs: Vec<str> = [
+        "var x = 1, y = 2;"
+        "var x;"
+        "for (var x of xs) f(x);"
+        "function g() { var x = 1; return x; } var x = 2;"
+        "\"use strict\"; var a = 1, b = 2;"
+        "var z = 3;"
+    ]
+    let av_locs: Vec<str> = ["x", "x", "x", "x", "a", "x"]
+    for i in 0..av_srcs.len() {
+        match light_cljs.js_syntax.assign_existing_vars(av_srcs[i], [av_locs[i].clone()]) {
+            .Some(s) => out.push_str("assign|$i|Some|${escape_field(s)}\n")
+            .None => out.push_str("assign|$i|None\n")
+        }
+    }
+    let gen = light_cljs.js_syntax.NameGenerator.new()
+    let names: Vec<str> = Vec.with_capacity(120)
+    for _ in 0..120 { names.push(gen.next()) }
+    out.push_str("namegen|${join_str(names.view_of(), ",")}\n")
+
+    let idx: u64 = 0
+    let count: u64 = 0
+    while idx < manifest.units.len() && count < 120 {
+        let u = manifest.units[idx]
+        let body = slice_str(manifest.source, u.body_range.start, u.body_range.end)
+        emit_js_case(mut out, "u$idx", body)
+        idx += 19
+        count += 1
+    }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
+}
+
+priv fn cmp_str_ci(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        let ca = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32 } else { ab[i] }
+        let cb = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32 } else { bb[i] }
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { cmp_str(a, b) }
+}
+
+priv fn run_runtime_manifest(mut out: std.bytes.Bytes, m: light_cljs.runtime_manifest.RuntimeManifest) {
+    out.push_str("rm|count|${m.units.len()}\n")
+    out.push_str("rm|exports|${join_str(m.exports.names.view_of(), ",")}\n")
+    out.push_str("rm|wrapper|${fmt_opt_str_dbg(m.exports.wrapper)}\n")
+    let fp = light_cljs.sha256.Sha256.new()
+    for u in m.units {
+        let ct: u64 = if u.compile_time { 1 } else { 0 }
+        let mu: u64 = if u.mutator { 1 } else { 0 }
+        let ef: u64 = if u.has_effect_statements { 1 } else { 0 }
+        let row = "${u.name}|${u.body_range.start}|${u.body_range.end}|$ct|$mu|$ef|${join_str(u.req_bindings.view_of(), ",")}|${join_str(u.declares.view_of(), ",")}\n"
+        let rb: [u8] = row
+        fp.update(rb)
+    }
+    out.push_str("rm|meta|${light_cljs.sha256.hex(fp.finish())}\n")
+    let val_res = try m.validate()
+    out.push_str("rm|validate|${if val_res.is_ok() { "true" } else { "false" }}\n")
+
+    let cr_ok: u64 = 0
+    for i in 0..m.units.len() {
+        let cr = m.computed_requires(light_cljs.runtime_manifest.UnitId { index: i })
+        let sorted_req = m.units[i].req_bindings.clone()
+        sorted_req.sort_by({ a, b => cmp_str_ci(a, b) })
+        if cr == sorted_req { cr_ok += 1 }
+    }
+    out.push_str("rm|cr_ok|$cr_ok\n")
+
+    let core_keys: Vec<str> = []
+    m.core.for_each({ k, v =>
+        let desc = match v.kind {
+            .Binding => "B:${v.binding}"
+            .Member => "M:${v.binding}.${v.member}"
+            .Cell => "C:${v.binding}"
+        }
+        core_keys.push("$k=$desc")
+    })
+    core_keys.sort_by({ a, b => cmp_str(a, b) })
+    let core_joined = join_str(core_keys.view_of(), "\n")
+    out.push_str("rm|core|${core_keys.len()}|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(core_joined))}\n")
+
+    for dk in ["ICounted/-count", "ILookup/-lookup", "IEquiv/-equiv", "ISeqable/-seq", "missing/foo"] {
+        out.push_str("rm|disp|$dk|${fmt_opt_str_dbg(m.core_dispatcher(dk))}\n")
+    }
+
+    let sub_names: Vec<str> = ["add_call", "add_val", "vec_call", "vec_val", "kw_sym", "ext_vec", "map_get", "reduce", "str_pr", "multi", "lazy", "atom"]
+    let sub_bs: Vec<Vec<str>> = [
+        ["add"], ["add"], ["vector"], ["vector"], ["keyword", "symbol"], ["PersistentVectorValue"],
+        ["mapFromArray", "get"], ["reduce", "conj"], ["prStr", "displayStr"], ["defmulti", "MultiFn"],
+        ["LazySeq", "seq"], ["atom", "deref"]
+    ]
+    let sub_uses: Vec<Vec<light_cljs.runtime_manifest.RootUse>> = [
+        [.Call], [.Value], [.Call], [.Value], [.Value, .Value], [.Extend],
+        [.Value, .Call], [.Call, .Call], [.Call, .Call], [.Call, .Value],
+        [.Value, .Call], [.Call, .Call]
+    ]
+    for si in 0..sub_names.len() {
+        let roots: Vec<light_cljs.runtime_manifest.RootDemand> = []
+        let bnames: Vec<str> = []
+        for bi in 0..sub_bs[si].len() {
+            let bn = sub_bs[si][bi]
+            if m.unit_of(bn) is .Some(uid) {
+                roots.push(light_cljs.runtime_manifest.RootDemand { unit: uid, root_use: sub_uses[si][bi] })
+                bnames.push(bn.clone())
+            }
+        }
+        let reached = m.reached_by_uses(roots.view_of())
+        let h = light_cljs.sha256.Sha256.new()
+        let n_kept: u64 = 0
+        let kept_bool: Vec<bool> = Vec.with_capacity(m.units.len())
+        for i in 0..reached.len() {
+            match reached[i] {
+                .Some(idx) => {
+                    n_kept += 1
+                    kept_bool.push(true)
+                    let row = "$i:$idx;"
+                    let rb: [u8] = row
+                    h.update(rb)
+                }
+                .None => kept_bool.push(false)
+            }
+        }
+        out.push_str("rm|reach|${sub_names[si]}|$n_kept|${light_cljs.sha256.hex(h.finish())}\n")
+        let sb = m.sliced_bindings_text(kept_bool.view_of(), bnames.view_of())
+        out.push_str("rm|sb|${sub_names[si]}|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(sb))}\n")
+    }
+
+    let d1 = m.unit_of("add") ?? light_cljs.runtime_manifest.UnitId { index: 0 }
+    let d2 = m.unit_of("keyword") ?? light_cljs.runtime_manifest.UnitId { index: 0 }
+    let d3 = m.unit_of("symbol") ?? light_cljs.runtime_manifest.UnitId { index: 0 }
+    let sigs = m.signatures([
+        light_cljs.runtime_manifest.SignatureDemand { unit: d1, root_use: .Call, roots: [1] }
+        light_cljs.runtime_manifest.SignatureDemand { unit: d2, root_use: .Value, roots: [2] }
+        light_cljs.runtime_manifest.SignatureDemand { unit: d3, root_use: .Value, roots: [4] }
+    ], 1)
+    let sh = light_cljs.sha256.Sha256.new()
+    for i in 0..sigs.len() {
+        if sigs[i][0] != 0 {
+            let row = "$i:${sigs[i][0]};"
+            let rb: [u8] = row
+            sh.update(rb)
+        }
+    }
+    out.push_str("rm|sigs|${light_cljs.sha256.hex(sh.finish())}\n")
+
+    let pe_cases: Vec<str> = [
+        "const a = x.$$LKEY;"
+        "const b = \"$$LKEY\";"
+        "const c = $$LKEY;"
+        "const d = \"$$LHASH\"; const e = \"$$LHASH\";"
+        "const f = \"$$LNAMES\"; const g = \"$$LNAMES\";"
+    ]
+    for i in 0..pe_cases.len() {
+        out.push_str("rm|pe|$i|${light_cljs.runtime_manifest.placeholder_errors(pe_cases[i]).len()}\n")
+    }
+}
+
+priv fn fmt_opt_rk(rk_opt: Option<light_cljs.runtime_key.RuntimeKey>) -> str {
+    match rk_opt {
+        .Some(rk) => "Some((\"${rk.key}\", ${fmt_opt_str_dbg(rk.hash)}))"
+        .None => "None"
+    }
+}
+
+priv fn run_runtime_key(mut out: std.bytes.Bytes) {
+    let t1 = "const x = a.cnt$$LKEY + b.cnt$$LKEY + c.cljs$$core$$ICounted$$_count$$arity$$1$$LKEY + d.cljs$$lang$$kind$$$$LKEY; const h = \"$$LHASH\"; const n = \"$$LNAMES\";"
+    let t2 = "const y = e.cnt$$LKEY + f.foo$$LKEY + \"\\u0061$$LKEY\" + \"__lightDev$$LKEY\" + $$LKEYX;"
+    let levels: Vec<light_cljs.opt_level.OptimizationLevel> = [.None, .Prepare, .Advanced]
+    for lvl in levels {
+        let rk = light_cljs.runtime_key.RuntimeKey.release([t1.clone(), t2.clone()], lvl, .None)
+        out.push_str("rk|rel|${lvl.name()}|${rk.key}|${fmt_opt_str_dbg(rk.hash)}\n")
+        let rko = light_cljs.runtime_key.RuntimeKey.release([t1.clone(), t2.clone()], lvl, .Some("my-custom-key"))
+        out.push_str("rk|relk|${lvl.name()}|${rko.key}|${fmt_opt_str_dbg(rko.hash)}\n")
+    }
+    let joined = "$t1$t2"
+    let rkp = light_cljs.runtime_key.RuntimeKey.release_pieces([t1.clone(), t2.clone()], joined.len(), .Advanced, .None)
+    out.push_str("rk|relp|${rkp.key}|${fmt_opt_str_dbg(rkp.hash)}\n")
+    let dev = light_cljs.runtime_key.RuntimeKey.dev("dev-build-1")
+    out.push_str("rk|dev|${dev.key}|${fmt_opt_str_dbg(dev.hash)}\n")
+    let base = light_cljs.runtime_key.RuntimeKey.release([t1.clone(), t2.clone()], .Advanced, .None)
+    let short = base.shortened([t1.clone(), t2.clone()])
+    let applied = short.apply(joined)
+    out.push_str("rk|short_apply|${escape_field(applied)}\n")
+    let pairs: Vec<str> = []
+    for p in short.short_names() {
+        pairs.push("${p.short_name}=${p.full_name}")
+    }
+    out.push_str("rk|short_names|${join_str(pairs.view_of(), ",")}\n")
+    out.push_str("rk|growth|${short.written_growth(joined)}|${light_cljs.runtime_key.growth(joined)}\n")
+    out.push_str("rk|unapply|${escape_field(short.unapply(applied))}\n")
+    let ap = short.apply_pieces([t1.clone(), "", t2.clone()])
+    out.push_str("rk|apply_pieces|${if ap == applied { "true" } else { "false" }}\n")
+
+    let marks = light_cljs.source_map.Marks.new()
+    marks.position(0, 0, 0)
+    marks.position(15, 0, 10)
+    marks.position(60, 0, 20)
+    let mapping = marks.finish(joined)
+    let am = short.apply_mapped(joined, mut mapping)
+    let json = mapping.to_json(.None, [light_cljs.source_map.SourceFile { url: "a.cljs", text: "012345678901234567890123456789" }], false)
+    out.push_str("rk|apply_mapped|${if am == applied { "true" } else { "false" }}|${escape_field(json)}\n")
+
+    let sc1 = light_cljs.runtime_key.StemCounts.of(t1)
+    let sc2 = light_cljs.runtime_key.StemCounts.of(t2)
+    sc1.merge(move sc2)
+    let from_sc = light_cljs.runtime_key.RuntimeKey.release([t1, t2], .Advanced, .None).shortened_from_counts(move sc1)
+    out.push_str("rk|from_sc|${if from_sc.apply(joined) == applied { "true" } else { "false" }}\n")
+
+    let kbm_cases: Vec<str> = ["x.foo$$LKEY", "\"foo$$LKEY\"", "x.cljs$$core$$ICounted$$_count$$arity$$1$$LKEY", "x.$$LKEYX"]
+    for i in 0..kbm_cases.len() {
+        out.push_str("rk|kbm|$i|${if light_cljs.runtime_key.keyed_by_member(kbm_cases[i]) { "true" } else { "false" }}\n")
+    }
+    let rt_reg = "globalThis[Symbol.for(\"light-cljs.runtime-keys\")](\"$$q7kx0abc\",\"0123456789abcdef\")"
+    out.push_str("rk|written|${fmt_opt_rk(light_cljs.runtime_key.RuntimeKey.written(rt_reg))}\n")
+    let rt_reg2 = "Symbol.for(\"light-cljs.runtime-keys\");reg(\"$$q7kx0abc\", \"0123456789abcdef\")"
+    out.push_str("rk|written2|${fmt_opt_rk(light_cljs.runtime_key.RuntimeKey.written(rt_reg2))}\n")
+}
+
+priv fn fmt_opt_pair(p: Option<(u64, u64)>) -> str {
+    match p {
+        .Some((a, b)) => "Some(($a, $b))"
+        .None => "None"
+    }
+}
+
+priv fn run_source_map(mut out: std.bytes.Bytes) {
+    let urls: Vec<str> = ["{}\n", "ab", "a", "hello world 😀", ""]
+    for i in 0..urls.len() {
+        out.push_str("sm|url|$i|${light_cljs.source_map.data_url(urls[i])}\n")
+    }
+    let jstrs: Vec<str> = ["hello", "a\"b\\c\nd\re\tf\u{0001}\u{2028}\u{2029}😀"]
+    for i in 0..jstrs.len() {
+        let jb = std.bytes.Bytes.new()
+        light_cljs.source_map.json_string_into(mut jb, jstrs[i])
+        out.push_str("sm|jstr|$i|${escape_field(jb.to_str() ?? "")}\n")
+    }
+    let m1 = light_cljs.source_map.Marks.new()
+    m1.position(0, 0, 0)
+    m1.position(3, 0, 4)
+    m1.position(4, 0, 4)
+    m1.named(5, false, 0, 0, "alpha")
+    m1.unmapped(6)
+    m1.position(8, 0, 11)
+    let m2 = light_cljs.source_map.Marks.new()
+    m2.position(0, 1, 2)
+    m2.named(2, true, 1, 5, "beta")
+    m1.absorb(move m2, 9)
+    let code = "a\u{00e9}b\nc;\nd\nf(g);"
+    let sources: Vec<light_cljs.source_map.SourceFile> = [
+        light_cljs.source_map.SourceFile { url: "in.cljs", text: "(a b)\n  (\u{00e9} d)" }
+        light_cljs.source_map.SourceFile { url: "b.cljs", text: "(f g h)" }
+    ]
+    let map1 = m1.finish(code)
+    let j1 = map1.to_json(.Some("out.js"), sources.view_of(), true)
+    out.push_str("sm|j1|${escape_field(j1)}\n")
+    out.push_str("sm|orig|${fmt_opt_pair(map1.original(0, 2))}|${fmt_opt_pair(map1.original(1, 1))}\n")
+
+    let srcs2: Vec<light_cljs.source_map.SourceFile> = []
+    for i in 0..15u64 {
+        let pad = if i < 10 { "0$i" } else { "$i" }
+        srcs2.push(light_cljs.source_map.SourceFile { url: "s$pad.cljs", text: "(def v$i $i)\n" })
+    }
+    let m3 = light_cljs.source_map.Marks.new()
+    let c3 = std.bytes.Bytes.new()
+    let order: Vec<u64> = [14, 12, 10, 8, 6, 4, 2, 0, 13, 1]
+    for idx in 0..order.len() {
+        if idx > 0 { c3.push_byte('\n') }
+        m3.position(c3.len(), order[idx], 5)
+        c3.push_str("x;")
+    }
+    let j3 = m3.finish(c3.to_str() ?? "").to_json(.None, srcs2.view_of(), false)
+    out.push_str("sm|j3|${escape_field(j3)}\n")
+
+    let m4 = light_cljs.source_map.Marks.new()
+    let code4 = "f(\r\n  x\u{1f600}y\n);\ng\nh"
+    m4.position(0, 0, 5)
+    m4.unmapped(14)
+    let j4 = m4.finish(code4).to_json(.None, [light_cljs.source_map.SourceFile { url: "u.cljs", text: "\u{1f600} (f x)" }], false)
+    out.push_str("sm|j4|${escape_field(j4)}\n")
+
+    let mt = light_cljs.source_map.MappedText.new()
+    mt.push_str("head;")
+    mt.push_mapped(code, map1, [0, 1])
+    let jmt = mt.mapping.to_json(.Some("mt.js"), sources.view_of(), false)
+    out.push_str("sm|mt|${escape_field(jmt)}\n")
+
+    let mw = light_cljs.source_map.Marks.new()
+    mw.whole_runtime(0)
+    let rt_trim = light_cljs.runtime_source_data.runtime_source().trim()
+    let jw = mw.finish(rt_trim).to_json(.None, [], false)
+    out.push_str("sm|whole_rt|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(jw))}\n")
+}
+
+priv fn run_terse(
+    mut out: std.bytes.Bytes
+    m: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+) {
+    let cnames: Vec<str> = ["l0", "g3_1", "k0", "c2", "m1", "a0", "r5_0", "next0", "saved1", "temporary1", "captures4", "self4", "recur5", "installed1", "operand0", "rt$$add", "core$$inc", "g7$$", "lazy$$", "truth", "text", "f", "host", "pkg", "__lightSessionRuntime", "__lightUnitReify0", "console", "foo", "x"]
+    let cbuf = std.bytes.Bytes.new()
+    for w in cnames { cbuf.push_byte(if light_cljs.terse.compiler_name(w) { '1' } else { '0' }) }
+    out.push_str("terse|cname|${cbuf.to_str() ?? ""}\n")
+
+    let kbuf = std.bytes.Bytes.new()
+    for w in ["Atom", "LazySeq", "add", "foo"] { kbuf.push_byte(if light_cljs.terse.keeps_spelling(tr, w) { '1' } else { '0' }) }
+    out.push_str("terse|ksp|${kbuf.to_str() ?? ""}\n")
+    out.push_str("terse|hp|${light_cljs.terse.raw_hygiene_prefix(["__light0_a __light1_b"])}\n")
+
+    let snames: Vec<str> = ["small", "arith", "coll", "seq"]
+    let sbs: Vec<Vec<str>> = [["isObject", "keywordOf"], ["add", "subtract", "multiply"], ["vector", "mapFromArray", "get", "assoc", "conj"], ["seq", "first", "next", "reduce"]]
+    for si in 0..snames.len() {
+        let bs = sbs[si]
+        let roots: Vec<light_cljs.runtime_manifest.RootDemand> = []
+        for b in bs {
+            if m.unit_of(b) is .Some(uid) {
+                roots.push(light_cljs.runtime_manifest.RootDemand { unit: uid, root_use: .Value })
+            }
+        }
+        let reached = m.reached_by_uses(roots.view_of())
+        let kept: Vec<bool> = Vec.with_capacity(reached.len())
+        for r in reached { kept.push(r.is_some()) }
+        let (txt, ub) = light_cljs.terse.terse_slice(tr, m, kept.view_of(), bs.view_of())
+        let ub_sum: u64 = 0
+        for b in ub { ub_sum += b }
+        out.push_str("terse|slice|${snames[si]}|$ub_sum|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(txt))}\n")
+        let (mtxt, smarks) = light_cljs.terse.terse_slice_marks(tr, m, kept.view_of(), bs.view_of())
+        let mh = light_cljs.sha256.Sha256.new()
+        for sm in smarks {
+            let nm_dbg = fmt_opt_str_dbg(sm.name)
+            let row = "${sm.offset}:${sm.source}:$nm_dbg;"
+            let rb: [u8] = row
+            mh.update(rb)
+        }
+        let same = if mtxt == txt { "true" } else { "false" }
+        out.push_str("terse|smarks|${snames[si]}|$same|${smarks.len()}|${light_cljs.sha256.hex(mh.finish())}\n")
+    }
+
+    let pnames: Vec<str> = ["basic", "fn_scope", "dotted", "parens", "raw_ok", "raw_fallback", "operands", "nested_fn"]
+    let psrcs: Vec<str> = [
+        "const l0 = 1; const l1 = l0 + 2;"
+        "function f0(l0, l1) { const l2 = l0 + l1; return (l2); } function f1(l3) { return l3; }"
+        "const l0 = x[\"length\"] + x[\"f\"] + x[\"a-b\"];"
+        "const l0 = ((1 + 2)); const l1 = (x.y); const l2 = (function(a0) { return (a0); });"
+        "const l0 = 1; const l1 = /* keep */ foo(l0); const l2 = l1;"
+        "const l0 = 1; const l1 = \"hole l0 end\";"
+        "const g0 = (operand0 = 1, truth(operand0) ? operand0 : 2); const g1 = (operand0 = 3, operand0);"
+        "const g0 = function(a0, a1) { return a0 + a1; }; const g1 = g0(1, 2); g1;"
+    ]
+    let praws: Vec<Vec<light_cljs.terse.ByteRange>> = [
+        [], [], [], [],
+        [light_cljs.terse.ByteRange { start: 25, end: 36 }],
+        [light_cljs.terse.ByteRange { start: 25, end: 38 }],
+        [], []
+    ]
+    for pi in 0..pnames.len() {
+        let marks = light_cljs.source_map.Marks.new()
+        marks.position(0, 0, 0)
+        if psrcs[pi].len() > 10 { marks.position(10, 0, 5) }
+        let res = light_cljs.terse.terse_program(psrcs[pi], praws[pi].view_of(), .None, true, mut marks)
+        let json = marks.finish(res).to_json(.None, [light_cljs.source_map.SourceFile { url: "p.cljs", text: psrcs[pi].clone() }], false)
+        out.push_str("terse|prog|${pnames[pi]}|${escape_field(res)}|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(json))}\n")
+    }
+
+    let ttexts: Vec<light_cljs.terse.TerseTextInput> = [
+        light_cljs.terse.TerseTextInput { source: "export const g0 = 1; export const g1 = g0 + 2;", raw: [], has_rt: false, rt_range: light_cljs.terse.ByteRange { start: 0, end: 0 }, has_units: false, units: [] }
+        light_cljs.terse.TerseTextInput { source: "const l0 = g0 + g1; console.log(l0);", raw: [], has_rt: false, rt_range: light_cljs.terse.ByteRange { start: 0, end: 0 }, has_units: false, units: [] }
+    ]
+    let (outs, _) = light_cljs.terse.terse_texts(tr, ttexts.view_of())
+    out.push_str("terse|texts|${escape_field(join_str(outs.view_of(), "||"))}\n")
+
+    let sm1 = light_cljs.source_map.Marks.new()
+    sm1.position(0, 0, 0)
+    let sm2 = light_cljs.source_map.Marks.new()
+    sm2.position(0, 0, 5)
+    let ps = light_cljs.terse.terse_program_slices(
+        tr
+        m
+        [
+            light_cljs.terse.TerseSlice { source: "const truth = a => a != null && a !== false;\n", raw: [], has_marks: true, marks: sm1, has_k_prefix: false, k_prefix: "", remap: [] }
+            light_cljs.terse.TerseSlice { source: "const k0_0 = 1; const g0 = k0_0 + 2;\n", raw: [], has_marks: true, marks: sm2, has_k_prefix: true, k_prefix: "k0_", remap: [0] }
+            light_cljs.terse.TerseSlice { source: "const g1 = g0 + k0;\n", raw: [], has_marks: false, has_k_prefix: false, marks: light_cljs.source_map.Marks.new(), k_prefix: "", remap: [] }
+        ]
+        ["k0"]
+        .None
+        ""
+        light_cljs.terse.SliceEmitOpts { is_module: false, mapped: true, count_lkeys: true }
+    )
+    out.push_str("terse|pslices|${escape_field(join_str(ps.pieces.view_of(), ""))}\n")
+
+    // 8. terse_program_nested
+    let add_roots: Vec<light_cljs.runtime_manifest.RootDemand> = []
+    if m.unit_of("add") is .Some(uid) {
+        add_roots.push(light_cljs.runtime_manifest.RootDemand { unit: uid, root_use: .Value })
+    }
+    let add_reached = m.reached_by_uses(add_roots.view_of())
+    let add_kept: Vec<bool> = Vec.with_capacity(add_reached.len())
+    for r in add_reached { add_kept.push(r.is_some()) }
+    let (add_factory, _) = light_cljs.terse.terse_slice(tr, m, add_kept.view_of(), ["add"])
+    let nested_src = "const [rt$$add] = $add_factory; const g0 = rt$$add(1, 2);"
+    let stmt_str = "const [rt$$add] = $add_factory;"
+    let stmt_end = stmt_str.len()
+    let fac_prefix = "const [rt$$add] = "
+    let fac_start = fac_prefix.len()
+    let fac_end = fac_start + add_factory.len()
+    let nmarks = light_cljs.source_map.Marks.new()
+    nmarks.position(0, 0, 0)
+    nmarks.position(stmt_end + 1, 0, 5)
+    match light_cljs.terse.terse_program_nested(
+        tr
+        m
+        nested_src
+        [light_cljs.terse.ByteRange { start: fac_start, end: fac_end }]
+        light_cljs.terse.ByteRange { start: 0, end: stmt_end }
+        light_cljs.terse.ByteRange { start: fac_start, end: fac_end }
+        add_kept.view_of()
+        ["add"]
+        true
+        mut nmarks
+    ) {
+        .Some((ntxt, nub)) => {
+            let nsum: u64 = 0
+            for b in nub { nsum += b }
+            let njson = nmarks.finish(ntxt).to_json(.None, [light_cljs.source_map.SourceFile { url: "n.cljs", text: nested_src.clone() }], false)
+            out.push_str("terse|nested|Some|$nsum|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(ntxt))}|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(njson))}\n")
+        }
+        .None => out.push_str("terse|nested|None\n")
+    }
+    // 9. terse_module_units
+    let (mod_txt, mod_ub) = light_cljs.terse.terse_module_units(tr, m, add_kept.view_of(), { w => if w == "rt$$add" { "A" } else { "B" } })
+    let mod_sum: u64 = 0
+    for b in mod_ub { mod_sum += b }
+    out.push_str("terse|mod|$mod_sum|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(mod_txt))}\n")
+}
+
+priv fn run_runtime_slice(
+    mut out: std.bytes.Bytes
+    m: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+) {
+    for nm in ["EMPTY", "tail", "fromArrays", "meta", "nonexistent"] {
+        out.push_str("rs|mu|$nm|${fmt_opt_str_dbg(light_cljs.runtime_slice.member_unit(nm))}\n")
+    }
+    let rr = light_cljs.runtime_slice.RuntimeRoots.new()
+    rr.record(light_cljs.runtime_slice.RuntimeName.direct("add", .None), .None, .Call)
+    rr.record(light_cljs.runtime_slice.RuntimeName.direct("keyword", .None), .None, .Value)
+    rr.record(light_cljs.runtime_slice.RuntimeName.direct("get", .None), .None, .Call)
+    let rk = rr.record_kits(m)
+    out.push_str("rs|kits|${rk.equiv}|${rk.hash}|${rk.lookup}|${rk.assoc}\n")
+    out.push_str("rs|refl|${rr.reach_reflection(m)}\n")
+    let (txt_r, bs_r, ub_r) = light_cljs.runtime_slice.sliced_runtime(m, tr, rr, false)
+    out.push_str("rs|sr_read|${join_str(bs_r.view_of(), ",")}|${ub_r.is_some()}|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(txt_r))}\n")
+    let (txt_t, bs_t, ub_t) = light_cljs.runtime_slice.sliced_runtime(m, tr, rr, true)
+    let raw_ub = match ub_t { .Some(v) => v, .None => [] }
+    let wub = light_cljs.runtime_slice.written_unit_bytes(tr, move raw_ub)
+    let wsum: u64 = 0
+    for b in wub { wsum += b }
+    out.push_str("rs|sr_terse|${join_str(bs_t.view_of(), ",")}|$wsum|${light_cljs.sha256.hex(light_cljs.sha256.digest_str(txt_t))}\n")
+
+    let rr_refl = light_cljs.runtime_slice.RuntimeRoots.new()
+    rr_refl.record(light_cljs.runtime_slice.RuntimeName.direct("coreCells", .Some("currentNs")), .None, .Value)
+    out.push_str("rs|refl_yes|${rr_refl.reach_reflection(m)}\n")
+
+    let r1 = light_cljs.runtime_slice.RuntimeRoots.new()
+    r1.record(light_cljs.runtime_slice.RuntimeName.direct("add", .None), .None, .Call)
+    let r2 = light_cljs.runtime_slice.RuntimeRoots.new()
+    r2.record(light_cljs.runtime_slice.RuntimeName.direct("vector", .None), .None, .Value)
+    let sigs = light_cljs.runtime_slice.unit_signatures(m, [(r1, [1]), (r2, [2])], 1)
+    let kept0: Vec<bool> = Vec.with_capacity(sigs.len())
+    let kept1: Vec<bool> = Vec.with_capacity(sigs.len())
+    for s in sigs {
+        kept0.push((s[0] & 1) != 0)
+        kept1.push(s[0] == 2)
+    }
+    let p1 = light_cljs.runtime_slice.factory_parameters(m, kept1.view_of())
+    out.push_str("rs|fparams|${join_str(p1.view_of(), ",")}\n")
+    let cfs = light_cljs.runtime_slice.chunk_factories(
+        m
+        tr
+        [
+            light_cljs.runtime_slice.ChunkSlice { kept: kept0, parameters: [], returned: ["add"] }
+            light_cljs.runtime_slice.ChunkSlice { kept: kept1, parameters: p1, returned: ["vector"] }
+        ]
+        true
+    )
+    let cf_hashes: Vec<str> = []
+    for (t, _) in cfs {
+        cf_hashes.push(light_cljs.sha256.hex(light_cljs.sha256.digest_str(t)))
+    }
+    out.push_str("rs|cf|${join_str(cf_hashes.view_of(), ",")}\n")
+}
+
+priv fn bench_once(
+    m: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    unit_bodies: [str]
+    kept: [bool]
+    bindings: [str]
+    prog: str
+    key_src: str
+) -> u64 {
+    let sum: u64 = 0
+    for body in unit_bodies {
+        let toks = light_cljs.js_syntax.lex(body, 0, body.len()) ?? []
+        let t = light_cljs.js_syntax.terse(body, toks.view_of())
+        sum += t.len()
+    }
+    let (ts, _) = light_cljs.terse.terse_slice(tr, m, kept, bindings)
+    sum += ts.len()
+    let dm = light_cljs.source_map.Marks.new()
+    let tp = light_cljs.terse.terse_program(prog, [], .None, false, mut dm)
+    sum += tp.len()
+    let rk = light_cljs.runtime_key.RuntimeKey.release([key_src.clone()], .Advanced, .None).shortened([key_src.clone()])
+    let ap = rk.apply(key_src)
+    sum += ap.len()
+    let mk = light_cljs.source_map.Marks.new()
+    mk.position(0, 0, 0)
+    mk.position(10, 0, 10)
+    let j = mk.finish(tp).to_json(.None, [light_cljs.source_map.SourceFile { url: "p.cljs", text: prog.clone() }], false)
+    sum += j.len()
+    sum
+}
+
+pub fn run_stage5a_cmd(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let m = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+    let tr = light_cljs.terse.TerseRuntime.embedded()
+    let cmd = args[0]
+    if cmd == "stage5a-bench" {
+        let unit_bodies: Vec<str> = []
+        let idx: u64 = 0
+        while idx < m.units.len() && unit_bodies.len() < 150 {
+            let u = m.units[idx]
+            unit_bodies.push(slice_str(m.source, u.body_range.start, u.body_range.end))
+            idx += 16
+        }
+        let rr = light_cljs.runtime_slice.RuntimeRoots.new()
+        rr.record(light_cljs.runtime_slice.RuntimeName.direct("vector", .None), .None, .Value)
+        rr.record(light_cljs.runtime_slice.RuntimeName.direct("mapFromArray", .None), .None, .Value)
+        rr.record(light_cljs.runtime_slice.RuntimeName.direct("get", .None), .None, .Call)
+        let kept = light_cljs.runtime_slice.sliced_units(m, rr)
+        let bindings = rr.direct_bindings()
+        let prog = "const g0 = 1; function f0(l0, l1) { return (l0 + l1 + g0); } const g1 = f0(x[\"length\"], 2);"
+        let key_src = "const x = a.cnt$$LKEY + b.cnt$$LKEY + c.cljs$$core$$ICounted$$_count$$arity$$1$$LKEY;"
+        let _ = bench_once(m, tr, unit_bodies.view_of(), kept.view_of(), bindings.view_of(), prog, key_src)
+        let times: Vec<u64> = []
+        let checksum: u64 = 0
+        for _ in 0..5 {
+            let t0 = std.perf.now_ns()
+            checksum = bench_once(m, tr, unit_bodies.view_of(), kept.view_of(), bindings.view_of(), prog, key_src)
+            let t1 = std.perf.now_ns()
+            times.push(t1 - t0)
+        }
+        times.sort()
+        let med_ms_int = times[2] / 1000000
+        let med_ms_frac = (times[2] % 1000000) / 1000
+        let frac_pad = if med_ms_frac < 10 { "00$med_ms_frac" } else if med_ms_frac < 100 { "0$med_ms_frac" } else { "$med_ms_frac" }
+        let out = std.bytes.Bytes.new()
+        out.push_str("blood stage5a median_ms=$med_ms_int.$frac_pad checksum=$checksum\n")
+        try {
+            std.sys.Stdio.write_out(out.view_of())?
+            return 0
+        } catch {
+            std.sys.IoError { .. } => return 1
+        }
+    }
+
+    let suite = if args.len() > 1 { args[1] } else { "--all" }
+    let out = std.bytes.Bytes.new()
+    if suite == "sha256" { run_sha256(mut out) }
+    else if suite == "js_syntax" { run_js_syntax(mut out, m) }
+    else if suite == "runtime_manifest" { run_runtime_manifest(mut out, m) }
+    else if suite == "runtime_key" { run_runtime_key(mut out) }
+    else if suite == "source_map" { run_source_map(mut out) }
+    else if suite == "terse" { run_terse(mut out, m, tr) }
+    else if suite == "runtime_slice" { run_runtime_slice(mut out, m, tr) }
+    else {
+        run_sha256(mut out)
+        run_js_syntax(mut out, m)
+        run_runtime_manifest(mut out, m)
+        run_runtime_key(mut out)
+        run_source_map(mut out)
+        run_terse(mut out, m, tr)
+        run_runtime_slice(mut out, m, tr)
+    }
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+pub fn exercise_stage5a_helpers() -> u64 {
+    let acc: u64 = 0
+    if light_cljs.opt_level.OptimizationLevel.Advanced.is_advanced() { acc += 1 }
+    if light_cljs.opt_level.OptimizationLevel.Prepare.is_prepared() { acc += 1 }
+    acc += light_cljs.opt_level.OptimizationLevel.Advanced.rank().to_u64()
+    let rk = light_cljs.runtime_key.RuntimeKey.new_raw("00000000", .None)
+    acc += rk.key.len()
+    let m = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+    acc += m.unit_count()
+    if m.core_reference("add").is_some() { acc += 1 }
+    acc += m.export_roots().len()
+    let rn1 = light_cljs.runtime_slice.RuntimeName.core("add")
+    let rn2 = light_cljs.runtime_slice.RuntimeName.export_name("keyword")
+    acc += rn1.format().len() + rn2.format().len()
+    acc
+}

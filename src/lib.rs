@@ -67,7 +67,8 @@ pub mod goose_evaluator;
 pub mod inference;
 pub mod inlining;
 pub mod jar_extractor;
-mod js_syntax;
+#[doc(hidden)]
+pub mod js_syntax;
 mod layered;
 pub mod library_manifest;
 pub mod local_resolver;
@@ -111,7 +112,8 @@ pub mod runtime_slice;
 pub mod source_deps;
 pub mod source_map;
 pub mod source_provider;
-mod terse;
+#[doc(hidden)]
+pub mod terse;
 pub mod test_runner;
 pub mod value_hash;
 

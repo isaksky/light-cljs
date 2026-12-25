@@ -1623,7 +1623,8 @@ impl<'a> RuntimeManifest<'a> {
 /// opens a string that is appended to a name's stem, and is followed by a
 /// character that cannot continue a name; the hash placeholder is one
 /// whole string literal, at most once.
-pub(crate) fn placeholder_errors(source: &str) -> Vec<(usize, String)> {
+#[doc(hidden)]
+pub fn placeholder_errors(source: &str) -> Vec<(usize, String)> {
     use crate::runtime_key::{HASH_PLACEHOLDER, KEY_PLACEHOLDER};
     let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
     let mut errors = Vec::new();

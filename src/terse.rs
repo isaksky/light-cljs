@@ -122,20 +122,23 @@ fn binding_index(name: &str) -> usize {
 /// other binding has and no local visible at one of its occurrences has.
 /// (Closure's same-length batches in order of first occurrence, which the
 /// program's names use, measured no gzip gain here.)
-pub(crate) fn terse_slice(kept: &[bool], returned: &[&str]) -> (String, Vec<usize>) {
+#[doc(hidden)]
+pub fn terse_slice(kept: &[bool], returned: &[&str]) -> (String, Vec<usize>) {
     terse_slice_marked(kept, returned, None)
 }
 
 /// A mark of a terse runtime factory: an offset in the factory, the byte
 /// offset in `src/js_runtime.js` of the text there, and the source name of
 /// the binding a unit declares first, at the unit's start.
-pub(crate) type SliceMark = (usize, usize, Option<&'static str>);
+#[doc(hidden)]
+pub type SliceMark = (usize, usize, Option<&'static str>);
 
 /// The terse runtime factory [`terse_slice`] writes for `kept` and
 /// `returned`, with its marks: each source line of a unit maps to its first
 /// token, and a unit's start is named by its first binding, which a stack
 /// trace through the renamed runtime then shows.
-pub(crate) fn terse_slice_marks(kept: &[bool], returned: &[&str]) -> (String, Vec<SliceMark>) {
+#[doc(hidden)]
+pub fn terse_slice_marks(kept: &[bool], returned: &[&str]) -> (String, Vec<SliceMark>) {
     let mut marks = Vec::new();
     let (text, _) = terse_slice_marked(kept, returned, Some(&mut marks));
     (text, marks)
@@ -152,7 +155,8 @@ fn terse_slice_marked(
 
 /// The short names of the runtime's top-level bindings in terse slices
 /// ([`slice_names`]).
-pub(crate) struct SliceNames {
+#[doc(hidden)]
+pub struct SliceNames {
     /// By index into [`TERSE_BINDINGS`]: the binding's index in `generated`,
     /// or `None` for one that keeps its name or that no slice holds.
     names: Vec<Option<usize>>,
@@ -177,7 +181,8 @@ impl SliceNames {
 /// units of all its chunks at once (docs/code-splitting.md, "Phase 3"), so
 /// a binding a chunk takes as a parameter has the name it has in the chunk
 /// declaring it, and no other binding a chunk names has that name.
-pub(crate) fn slice_names(kept: &[bool], mentioned: &[&str]) -> SliceNames {
+#[doc(hidden)]
+pub fn slice_names(kept: &[bool], mentioned: &[&str]) -> SliceNames {
     debug_assert_eq!(kept.len(), TERSE_UNITS.len());
     let units = TERSE_UNITS
         .iter()
@@ -242,7 +247,8 @@ pub(crate) fn slice_names(kept: &[bool], mentioned: &[&str]) -> SliceNames {
 /// declare, which returns `returned` as an array, `((a,b)=>{...return[c]})`
 /// (no `"use strict"`: a chunk is a module), with the bindings named by
 /// `names`; and the bytes of each unit in it, by unit index.
-pub(crate) fn terse_chunk_factory(
+#[doc(hidden)]
+pub fn terse_chunk_factory(
     names: &SliceNames,
     kept: &[bool],
     parameters: &[&str],
@@ -254,7 +260,8 @@ pub(crate) fn terse_chunk_factory(
 /// The startup chunk's terse runtime, as [`terse_slice`] writes a single
 /// file's but with the bindings named by `names`: `(()=>{"use
 /// strict";...return[a,b]})()`, and the bytes of each unit in it.
-pub(crate) fn terse_startup_factory(
+#[doc(hidden)]
+pub fn terse_startup_factory(
     names: &SliceNames,
     kept: &[bool],
     returned: &[&str],
@@ -338,7 +345,8 @@ fn unit_words(kept: &[bool]) -> impl Iterator<Item = &'static str> + '_ {
 /// named as `name` names its compiler name `rt$<binding>`, the name the
 /// chunks' one table gives a program read of it ([`terse_texts`]); and the
 /// bytes of each unit in it, by unit index.
-pub(crate) fn terse_module_units<'n>(
+#[doc(hidden)]
+pub fn terse_module_units<'n>(
     kept: &[bool],
     name: impl Fn(&str) -> &'n str,
 ) -> (String, Vec<usize>) {
@@ -421,7 +429,8 @@ fn write_units<'n>(
 /// object's keys (`captures4.l7`) are such names too. A constant member key
 /// that is one of them stays bracketed (`x["f"]`).
 #[inline]
-pub(crate) fn compiler_name(word: &str) -> bool {
+#[doc(hidden)]
+pub fn compiler_name(word: &str) -> bool {
     let bytes = word.as_bytes();
     let Some(&first) = bytes.first() else {
         return false;
@@ -501,12 +510,14 @@ fn numbered_tail(tail: &[u8]) -> bool {
 }
 
 /// A prefix that no raw `js*` segment of `source` contains: `__light<n>_`.
-pub(crate) fn hygiene_prefix(source: &str, raw: &[Range<usize>]) -> String {
+#[doc(hidden)]
+pub fn hygiene_prefix(source: &str, raw: &[Range<usize>]) -> String {
     raw_hygiene_prefix(raw.iter().map(|range| &source[range.clone()]))
 }
 
 /// A prefix that none of the `raw` texts contains: `__light<n>_`.
-pub(crate) fn raw_hygiene_prefix<'r>(raw: impl Iterator<Item = &'r str> + Clone) -> String {
+#[doc(hidden)]
+pub fn raw_hygiene_prefix<'r>(raw: impl Iterator<Item = &'r str> + Clone) -> String {
     let mut index = 0;
     loop {
         let candidate = format!("__light{index}_");
@@ -1132,7 +1143,8 @@ impl<F: Fn(&str) -> bool> Candidates<F> {
 /// text they mark: a mark before a token to where that token is written
 /// (the next written one, for a token the rewrite drops), and a mark in
 /// the runtime factory by its offset there.
-pub(crate) fn terse_program(
+#[doc(hidden)]
+pub fn terse_program(
     source: &str,
     segments: &[Range<usize>],
     runtime: Option<Range<usize>>,
@@ -1203,7 +1215,8 @@ pub(crate) fn terse_program(
 /// do. Also returns each unit's bytes, by unit index. `None` where the
 /// program does not lex or the units could capture a name it reads
 /// ([`captured_by_units`]); the caller then writes the factory.
-pub(crate) fn terse_program_nested(
+#[doc(hidden)]
+pub fn terse_program_nested(
     source: &str,
     segments: &[Range<usize>],
     statement: Range<usize>,
@@ -1501,41 +1514,58 @@ pub(crate) fn terse_program_nested(
 /// One slice fed into [`terse_program_slices`]: the header slice `H`
 /// (`k_prefix = None`) or a body slice `s` (`k_prefix = Some("k{s}_")`,
 /// `remap` mapping slice-local constant IDs to canonical constant IDs).
-pub(crate) struct TerseSlice<'a> {
-    pub(crate) source: &'a str,
-    pub(crate) raw: &'a [Range<usize>],
-    pub(crate) marks: Option<crate::source_map::Marks>,
-    pub(crate) k_prefix: Option<&'a str>,
-    pub(crate) remap: &'a [usize],
+#[doc(hidden)]
+pub struct TerseSlice<'a> {
+    #[doc(hidden)]
+    pub source: &'a str,
+    #[doc(hidden)]
+    pub raw: &'a [Range<usize>],
+    #[doc(hidden)]
+    pub marks: Option<crate::source_map::Marks>,
+    #[doc(hidden)]
+    pub k_prefix: Option<&'a str>,
+    #[doc(hidden)]
+    pub remap: &'a [usize],
 }
 
 /// Runtime slice information for [`terse_program_slices`] when `embed && slice`.
-pub(crate) struct ParallelRuntime<'a> {
-    pub(crate) kept: &'a [bool],
-    pub(crate) bindings: &'a [&'static str],
+#[doc(hidden)]
+pub struct ParallelRuntime<'a> {
+    #[doc(hidden)]
+    pub kept: &'a [bool],
+    #[doc(hidden)]
+    pub bindings: &'a [&'static str],
     /// Whether the nested outer-IIFE runtime form (`terse_program_nested`) is
     /// eligible (true for terse ES modules; falls back to a runtime factory if
     /// raw `js*` text could be captured by the runtime units).
-    pub(crate) can_nest: bool,
+    #[doc(hidden)]
+    pub can_nest: bool,
 }
 
 /// Output of [`terse_program_slices`], ready for streaming `RuntimeKey` hashing
 /// and parallel `RuntimeKey::apply_pieces` (or source-mapped assembly).
-pub(crate) struct ParallelTerseOutput {
+#[doc(hidden)]
+pub struct ParallelTerseOutput {
     /// Non-empty text pieces in order, split strictly at statement/wrapper
     /// boundaries (never inside an identifier or `$LKEY` placeholder).
-    pub(crate) pieces: Vec<String>,
+    #[doc(hidden)]
+    pub pieces: Vec<String>,
     /// Total byte length of `pieces`.
-    pub(crate) total_len: usize,
+    #[doc(hidden)]
+    pub total_len: usize,
     /// Relocated source marks across the full output (when `mapped` is true).
-    pub(crate) marks: Option<crate::source_map::Marks>,
+    #[doc(hidden)]
+    pub marks: Option<crate::source_map::Marks>,
     /// Merged `$LKEY` stem counts across `pieces` (when `count_lkeys` is true).
-    pub(crate) lkey_counts: crate::runtime_key::StemCounts,
+    #[doc(hidden)]
+    pub lkey_counts: crate::runtime_key::StemCounts,
     /// Written bytes of the runtime slice (before short keyed-name adjustment).
-    pub(crate) runtime_bytes: usize,
+    #[doc(hidden)]
+    pub runtime_bytes: usize,
     /// Written per-unit bytes of the runtime slice (before short keyed-name
     /// adjustment).
-    pub(crate) unit_bytes: Option<Vec<usize>>,
+    #[doc(hidden)]
+    pub unit_bytes: Option<Vec<usize>>,
 }
 
 #[inline]
@@ -1618,7 +1648,8 @@ fn boundary_top_decls(
 /// cannot be followed by `raw_tokens` / `lex` (for example unparseable raw
 /// `js*` text).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn terse_program_slices<'a>(
+#[doc(hidden)]
+pub fn terse_program_slices<'a>(
     slices: Vec<TerseSlice<'a>>,
     canon_k_names: &'a [String],
     runtime: Option<ParallelRuntime<'a>>,
@@ -2546,16 +2577,22 @@ fn captured_by_units(text: &str, spelled: &HashSet<&str>) -> bool {
 /// in it, if any; or, `units`, the runtime units (by unit index) written at
 /// module level before it ([`terse_module_units`]), whose top-level
 /// bindings the table names too.
-pub(crate) struct Text<'s> {
-    pub(crate) source: &'s str,
-    pub(crate) raw: Vec<Range<usize>>,
-    pub(crate) runtime: Option<Range<usize>>,
-    pub(crate) units: Option<&'s [bool]>,
+#[doc(hidden)]
+pub struct Text<'s> {
+    #[doc(hidden)]
+    pub source: &'s str,
+    #[doc(hidden)]
+    pub raw: Vec<Range<usize>>,
+    #[doc(hidden)]
+    pub runtime: Option<Range<usize>>,
+    #[doc(hidden)]
+    pub units: Option<&'s [bool]>,
 }
 
 /// Whether a runtime binding that keeps its spelling ([`TERSE_KEPT`]) is
 /// `name`: a unit written at module level declares it under that name.
-pub(crate) fn keeps_spelling(name: &str) -> bool {
+#[doc(hidden)]
+pub fn keeps_spelling(name: &str) -> bool {
     keeps_name(name)
 }
 
@@ -2629,7 +2666,8 @@ pub(crate) fn terse_texts<'s>(texts: &[Text<'s>]) -> (Vec<String>, HashMap<&'s s
 /// merges the single global frequency table serially, then fans out local
 /// naming and rewriting across all `texts`. Produces output identical to
 /// [`terse_texts`].
-pub(crate) fn terse_texts_with_slots<'s>(
+#[doc(hidden)]
+pub fn terse_texts_with_slots<'s>(
     texts: &[Text<'s>],
     slots: crate::scheduler::Slots,
 ) -> (Vec<String>, HashMap<&'s str, String>) {
@@ -2785,7 +2823,8 @@ pub(crate) fn terse_texts_with_slots<'s>(
 
 /// Where text at `offset` of a source is in its renamed text, given the
 /// `anchors` of [`rename_compiler_names`].
-pub(crate) fn renamed_offset(anchors: &[(usize, usize)], offset: usize) -> usize {
+#[doc(hidden)]
+pub fn renamed_offset(anchors: &[(usize, usize)], offset: usize) -> usize {
     match anchors.partition_point(|(old, _)| *old <= offset) {
         0 => offset,
         at => {
@@ -2798,7 +2837,8 @@ pub(crate) fn renamed_offset(anchors: &[(usize, usize)], offset: usize) -> usize
 /// The compiler names of `source` outside the `skipped` ranges, with their
 /// ranges: identifiers outside double-quoted strings and template literal text,
 /// the only literals the emitter writes with free text.
-pub(crate) fn scanned_names<'s>(
+#[doc(hidden)]
+pub fn scanned_names<'s>(
     source: &'s str,
     skipped: &[Range<usize>],
 ) -> Vec<(Range<usize>, &'s str)> {
@@ -2901,7 +2941,8 @@ fn hygienic(
 /// [`hygiene_prefix`]; terse output with raw text adds it to a short name.
 /// Also returns the anchors of [`renamed_offset`]: the start and end of
 /// each renamed name in `source`, each with its offset in the output.
-pub(crate) fn rename_compiler_names(
+#[doc(hidden)]
+pub fn rename_compiler_names(
     source: &str,
     skipped: &[Range<usize>],
     rename: impl Fn(&str) -> String,
