@@ -694,6 +694,9 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Stdio, std.sys.
 }
 
 pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev1_oracle" {
+        return light_cljs.eval_compiler.run_dev1_oracle_cmd(args.view_of())
+    }
     let start: u64 = if repl { 1 } else { 0 }
     let rest: Vec<str> = []
     for i in start..args.len() { rest.push(args[i].clone()) }
