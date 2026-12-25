@@ -900,6 +900,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if cmd.starts_with("stage6d-") {
         return light_cljs.stage6d_cli.run_stage6d_cmd(args)
     }
+    if cmd.starts_with("stage7a-") {
+        return provide { std.Unsafe } {
+            provide { bbp.host.sys.BbpHostSys } {
+                light_cljs.stage7a_cli.run_stage7a_cmd(args)
+            }
+        }
+    }
     std.sys.Stdio.eprintln("unknown subcommand: $cmd")
     2
 }

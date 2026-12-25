@@ -1,0 +1,235 @@
+namespace bbp.rt.pod
+
+/// Encode unsigned LEB128 varint matching `bbp_rt::pod::write_uleb`.
+@overflow(wrap)
+pub fn write_uleb(mut out: Vec<u8>, v: u64) {
+    let cur = v
+    loop {
+        let b = (cur & 0x7f).to_u8()
+        cur >>= 7
+        if cur != 0 {
+            b |= 0x80
+        }
+        out.push(b)
+        if cur == 0 {
+            break
+        }
+    }
+}
+
+/// Decode unsigned LEB128 varint matching `bbp_rt::pod::read_uleb`.
+@overflow(wrap)
+pub fn read_uleb(data: [u8]) -> Option<(u64, u64)> {
+    let val: u64 = 0
+    let shift: u64 = 0
+    for i in 0..data.len() {
+        if shift >= 64 {
+            return .None
+        }
+        let b = data[i]
+        val |= (b & 0x7f).to_u64() << shift
+        if (b & 0x80) == 0 {
+            return .Some((val, i + 1))
+        }
+        shift += 7
+    }
+    .None
+}
+
+pub fn f64_of_bits(bits: u64) -> f64 {
+    std.f64.from_bits(bits)
+}
+
+pub fn bits_of_f64(v: f64) -> u64 {
+    v.to_bits()
+}
+
+pub fn f32_of_bits(bits: u32) -> f32 {
+    std.f32.from_bits(bits)
+}
+
+pub fn bits_of_f32(v: f32) -> u32 {
+    v.to_bits()
+}
+
+pub fn range_ok(data: [u8], at: i64, size: i64) -> bool {
+    let start = at.to_u64()
+    let dlen = data.len()
+    let sz = size.to_u64()
+    start <= dlen && sz <= (dlen - start)
+}
+
+@overflow(wrap)
+pub fn u16le(data: [u8], at: i64) -> u16 {
+    let i = at.to_u64()
+    data[i].to_u16() | (data[i + 1].to_u16() << 8)
+}
+
+@overflow(wrap)
+pub fn u32le(data: [u8], at: i64) -> u32 {
+    u16le(data, at).to_u32() | (u16le(data, at + 2).to_u32() << 16)
+}
+
+@overflow(wrap)
+pub fn u64le(data: [u8], at: i64) -> u64 {
+    u32le(data, at).to_u64() | (u32le(data, at + 4).to_u64() << 32)
+}
+
+pub fn read_u16le(data: [u8], at: i64) -> (u16, bool) {
+    if !range_ok(data, at, 2) { return (0, false) }
+    (u16le(data, at), true)
+}
+
+pub fn read_u32le(data: [u8], at: i64) -> (u32, bool) {
+    if !range_ok(data, at, 4) { return (0, false) }
+    (u32le(data, at), true)
+}
+
+pub fn read_i32le(data: [u8], at: i64) -> (i32, bool) {
+    let (v, ok) = read_u32le(data, at)
+    (v.to_i32(), ok)
+}
+
+pub fn read_u64le(data: [u8], at: i64) -> (u64, bool) {
+    if !range_ok(data, at, 8) { return (0, false) }
+    (u64le(data, at), true)
+}
+
+pub fn read_f32le(data: [u8], at: i64) -> (f32, bool) {
+    let (bits, ok) = read_u32le(data, at)
+    (f32_of_bits(bits), ok)
+}
+
+pub fn read_f64le(data: [u8], at: i64) -> (f64, bool) {
+    let (bits, ok) = read_u64le(data, at)
+    (f64_of_bits(bits), ok)
+}
+
+@overflow(wrap)
+pub fn write_u16le(mut out: Vec<u8>, v: u16) {
+    out.push(v.to_u8())
+    out.push((v >> 8).to_u8())
+}
+
+@overflow(wrap)
+pub fn write_u32le(mut out: Vec<u8>, v: u32) {
+    write_u16le(mut out, v.to_u16())
+    write_u16le(mut out, (v >> 16).to_u16())
+}
+
+pub fn write_i32le(mut out: Vec<u8>, v: i32) {
+    write_u32le(mut out, v.to_u32())
+}
+
+@overflow(wrap)
+pub fn write_u64le(mut out: Vec<u8>, v: u64) {
+    write_u32le(mut out, v.to_u32())
+    write_u32le(mut out, (v >> 32).to_u32())
+}
+
+pub fn write_i64le(mut out: Vec<u8>, v: i64) {
+    write_u64le(mut out, v.to_u64())
+}
+
+pub fn write_f64le(mut out: Vec<u8>, v: f64) {
+    write_u64le(mut out, bits_of_f64(v))
+}
+
+pub fn to_bytes_u8(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() + 10)
+    write_uleb(mut out, src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+pub fn from_bytes_u8(data: [u8]) -> (Vec<u8>, bool) {
+    let .Some((byte_len, hdr_len)) = read_uleb(data) else {
+        return ([], false)
+    }
+    let rest_len = data.len() - hdr_len
+    if rest_len != byte_len {
+        return ([], false)
+    }
+    let out: Vec<u8> = Vec.with_capacity(rest_len)
+    for i in hdr_len..data.len() {
+        out.push(data[i])
+    }
+    (out, true)
+}
+
+pub fn to_bytes_u32(src: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() * 4 + 10)
+    write_uleb(mut out, src.len() * 4)
+    for i in 0..src.len() {
+        write_u32le(mut out, src[i])
+    }
+    out
+}
+
+pub fn from_bytes_u32(data: [u8]) -> (Vec<u32>, bool) {
+    let .Some((byte_len, hdr_len)) = read_uleb(data) else {
+        return ([], false)
+    }
+    let rest_len = data.len() - hdr_len
+    if rest_len != byte_len || (rest_len % 4) != 0 {
+        return ([], false)
+    }
+    let count = rest_len / 4
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(u32le(data, (hdr_len + i * 4).to_i64()))
+    }
+    (out, true)
+}
+
+pub fn to_bytes_i64(src: [i64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() * 8 + 10)
+    write_uleb(mut out, src.len() * 8)
+    for i in 0..src.len() {
+        write_i64le(mut out, src[i])
+    }
+    out
+}
+
+pub fn from_bytes_i64(data: [u8]) -> (Vec<i64>, bool) {
+    let .Some((byte_len, hdr_len)) = read_uleb(data) else {
+        return ([], false)
+    }
+    let rest_len = data.len() - hdr_len
+    if rest_len != byte_len || (rest_len % 8) != 0 {
+        return ([], false)
+    }
+    let count = rest_len / 8
+    let out: Vec<i64> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(u64le(data, (hdr_len + i * 8).to_i64()).to_i64())
+    }
+    (out, true)
+}
+
+pub fn to_bytes_f64(src: [f64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len() * 8 + 10)
+    write_uleb(mut out, src.len() * 8)
+    for i in 0..src.len() {
+        write_f64le(mut out, src[i])
+    }
+    out
+}
+
+pub fn from_bytes_f64(data: [u8]) -> (Vec<f64>, bool) {
+    let .Some((byte_len, hdr_len)) = read_uleb(data) else {
+        return ([], false)
+    }
+    let rest_len = data.len() - hdr_len
+    if rest_len != byte_len || (rest_len % 8) != 0 {
+        return ([], false)
+    }
+    let count = rest_len / 8
+    let out: Vec<f64> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(f64_of_bits(u64le(data, (hdr_len + i * 8).to_i64())))
+    }
+    (out, true)
+}

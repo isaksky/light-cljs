@@ -1,0 +1,758 @@
+namespace light_cljs.stage7a_cli
+
+priv fn sha_update_u8(mut h: light_cljs.sha256.Sha256, data: [u8]) {
+    h.update(data)
+}
+
+priv fn sha_update_u16_le(mut h: light_cljs.sha256.Sha256, data: [u16]) {
+    let buf: Vec<u8> = Vec.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        bbp.rt.pod.write_u16le(mut buf, data[i])
+    }
+    h.update(buf)
+}
+
+priv fn sha_update_u32_le(mut h: light_cljs.sha256.Sha256, data: [u32]) {
+    let buf: Vec<u8> = Vec.with_capacity(data.len() * 4)
+    for i in 0..data.len() {
+        bbp.rt.pod.write_u32le(mut buf, data[i])
+    }
+    h.update(buf)
+}
+
+priv fn sha_update_u64_le(mut h: light_cljs.sha256.Sha256, data: [u64]) {
+    let buf: Vec<u8> = Vec.with_capacity(data.len() * 8)
+    for i in 0..data.len() {
+        bbp.rt.pod.write_u64le(mut buf, data[i])
+    }
+    h.update(buf)
+}
+
+priv fn push_u32_hash(mut out: std.bytes.Bytes, label: str, data: [u32]) {
+    let h = light_cljs.sha256.Sha256.new()
+    sha_update_u32_le(mut h, data)
+    let hex = h.finish().hex()
+    out.push_str("${label} len=${data.len()} sha256=${hex}\n")
+}
+
+priv fn push_u16_hash(mut out: std.bytes.Bytes, label: str, data: [u16]) {
+    let h = light_cljs.sha256.Sha256.new()
+    sha_update_u16_le(mut h, data)
+    let hex = h.finish().hex()
+    out.push_str("${label} len=${data.len()} sha256=${hex}\n")
+}
+
+priv fn push_u8_hash(mut out: std.bytes.Bytes, label: str, data: [u8]) {
+    let h = light_cljs.sha256.Sha256.new()
+    sha_update_u8(mut h, data)
+    let hex = h.finish().hex()
+    out.push_str("${label} len=${data.len()} sha256=${hex}\n")
+}
+
+priv fn push_u64_hash(mut out: std.bytes.Bytes, label: str, data: [u64]) {
+    let h = light_cljs.sha256.Sha256.new()
+    sha_update_u64_le(mut h, data)
+    let hex = h.finish().hex()
+    out.push_str("${label} len=${data.len()} sha256=${hex}\n")
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let chars: [u8] = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(16)
+    let i: u64 = 16
+    while i > 0 {
+        i -= 1
+        let nib = (v >> (i * 4)) & 0xf
+        b.push_byte(chars[nib])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn hex_u32(v: u32) -> str {
+    let chars: [u8] = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(8)
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        let nib = ((v >> (i * 4).to_u32()) & 0xf).to_u64()
+        b.push_byte(chars[nib])
+    }
+    b.to_str() ?? ""
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn run_tables() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    // unicode_data (22 arrays)
+    push_u32_hash(mut out, "unicode.UPPER_CODES", bbp.tables.unicode_data.UPPER_CODES)
+    push_u16_hash(mut out, "unicode.UPPER_STARTS", bbp.tables.unicode_data.UPPER_STARTS)
+    push_u32_hash(mut out, "unicode.UPPER_RUN", bbp.tables.unicode_data.UPPER_RUN)
+    push_u32_hash(mut out, "unicode.LOWER_CODES", bbp.tables.unicode_data.LOWER_CODES)
+    push_u16_hash(mut out, "unicode.LOWER_STARTS", bbp.tables.unicode_data.LOWER_STARTS)
+    push_u32_hash(mut out, "unicode.LOWER_RUN", bbp.tables.unicode_data.LOWER_RUN)
+    push_u32_hash(mut out, "unicode.NFD_CODES", bbp.tables.unicode_data.NFD_CODES)
+    push_u16_hash(mut out, "unicode.NFD_STARTS", bbp.tables.unicode_data.NFD_STARTS)
+    push_u32_hash(mut out, "unicode.NFD_RUN", bbp.tables.unicode_data.NFD_RUN)
+    push_u32_hash(mut out, "unicode.NFKD_CODES", bbp.tables.unicode_data.NFKD_CODES)
+    push_u16_hash(mut out, "unicode.NFKD_STARTS", bbp.tables.unicode_data.NFKD_STARTS)
+    push_u32_hash(mut out, "unicode.NFKD_RUN", bbp.tables.unicode_data.NFKD_RUN)
+    push_u32_hash(mut out, "unicode.CLASS_CODES", bbp.tables.unicode_data.CLASS_CODES)
+    push_u8_hash(mut out, "unicode.CLASSES", bbp.tables.unicode_data.CLASSES)
+    push_u64_hash(mut out, "unicode.COMPOSE_PAIRS", bbp.tables.unicode_data.COMPOSE_PAIRS)
+    push_u32_hash(mut out, "unicode.COMPOSED", bbp.tables.unicode_data.COMPOSED)
+    push_u32_hash(mut out, "unicode.CASED_FIRST", bbp.tables.unicode_data.CASED_FIRST)
+    push_u32_hash(mut out, "unicode.CASED_LAST", bbp.tables.unicode_data.CASED_LAST)
+    push_u32_hash(mut out, "unicode.CASE_IGNORABLE_FIRST", bbp.tables.unicode_data.CASE_IGNORABLE_FIRST)
+    push_u32_hash(mut out, "unicode.CASE_IGNORABLE_LAST", bbp.tables.unicode_data.CASE_IGNORABLE_LAST)
+    push_u32_hash(mut out, "unicode.SOFT_DOTTED_FIRST", bbp.tables.unicode_data.SOFT_DOTTED_FIRST)
+    push_u32_hash(mut out, "unicode.SOFT_DOTTED_LAST", bbp.tables.unicode_data.SOFT_DOTTED_LAST)
+
+    // regexp_folds (4 arrays)
+    push_u32_hash(mut out, "folds.SIMPLE_FOLD", bbp.tables.regexp_folds.SIMPLE_FOLD)
+    push_u32_hash(mut out, "folds.SIMPLE_FOLD_INVERSE", bbp.tables.regexp_folds.SIMPLE_FOLD_INVERSE)
+    push_u32_hash(mut out, "folds.LEGACY_UPPER", bbp.tables.regexp_folds.LEGACY_UPPER)
+    push_u32_hash(mut out, "folds.LEGACY_UPPER_INVERSE", bbp.tables.regexp_folds.LEGACY_UPPER_INVERSE)
+
+    // regexp_emoji (names + 4 arrays)
+    let eh = light_cljs.sha256.Sha256.new()
+    for i in 0..bbp.tables.regexp_emoji.EMOJI_NAME_COUNT {
+        let nm: [u8] = bbp.tables.regexp_emoji.emoji_name(i)
+        eh.update(nm)
+        let nl: [u8] = [0]
+        eh.update(nl)
+    }
+    out.push_str("emoji.NAMES count=${bbp.tables.regexp_emoji.EMOJI_NAME_COUNT} sha256=${eh.finish().hex()}\n")
+    push_u32_hash(mut out, "emoji.POINTS", bbp.tables.regexp_emoji.EMOJI_POINTS)
+    push_u32_hash(mut out, "emoji.FOLD", bbp.tables.regexp_emoji.EMOJI_FOLD)
+    push_u32_hash(mut out, "emoji.FORWARD", bbp.tables.regexp_emoji.EMOJI_FORWARD)
+    push_u32_hash(mut out, "emoji.REVERSE", bbp.tables.regexp_emoji.EMOJI_REVERSE)
+
+    // regexp_properties (metadata + aliases + RANGES)
+    let ph = light_cljs.sha256.Sha256.new()
+    let pbuf: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..bbp.tables.regexp_properties.PROPERTY_COUNT {
+        pbuf.clear()
+        let gcode: u8 = match bbp.tables.regexp_properties.property_group(i) {
+            .Binary => 0
+            .Category => 1
+            .Script => 2
+            .ScriptExtensions => 3
+        }
+        pbuf.push(gcode)
+        bbp.rt.pod.write_u32le(mut pbuf, bbp.tables.regexp_properties.PROPERTY_STARTS[i])
+        bbp.rt.pod.write_u32le(mut pbuf, bbp.tables.regexp_properties.PROPERTY_COUNTS[i])
+        let (a_start, a_end) = bbp.tables.regexp_properties.property_alias_range(i)
+        bbp.rt.pod.write_u32le(mut pbuf, (a_end - a_start).to_u32())
+        ph.update(pbuf)
+        for j in a_start..a_end {
+            let b: [u8] = [bbp.tables.regexp_properties.PROPERTY_ALIAS_BYTES[j]]
+            ph.update(b)
+        }
+    }
+    out.push_str("props.PROPERTIES count=${bbp.tables.regexp_properties.PROPERTY_COUNT} sha256=${ph.finish().hex()}\n")
+    let eq_a: [u8] = "Greek"
+    let eq_b: [u8] = "Grek"
+    let eq_c: [u8] = "AHex"
+    let eq_d: [u8] = "Zzzz"
+    let eq_e: [u8] = "NoSuchProp"
+    let match_count: u64 = 0
+    for i in 0..bbp.tables.regexp_properties.PROPERTY_COUNT {
+        if bbp.tables.regexp_properties.property_aliases_eq_at(i, eq_a) { match_count += 1 }
+        if bbp.tables.regexp_properties.property_aliases_eq_at(i, eq_b) { match_count += 1 }
+        if bbp.tables.regexp_properties.property_aliases_eq_at(i, eq_c) { match_count += 1 }
+        if bbp.tables.regexp_properties.property_aliases_eq_at(i, eq_d) { match_count += 1 }
+        if bbp.tables.regexp_properties.property_aliases_eq_at(i, eq_e) { match_count += 1 }
+    }
+    out.push_str("props.alias_matches=${match_count}\n")
+    push_u32_hash(mut out, "props.RANGES", bbp.tables.regexp_properties.RANGES)
+
+    // export_schema constants + 9 functions
+    let sh_hash = bbp.tables.export_schema.all_schema_constants_hash()
+    out.push_str("schema.CONSTS hash=${hex_u64(sh_hash)}\n")
+
+    let fh = light_cljs.sha256.Sha256.new()
+    let fbuf = std.bytes.Bytes.new()
+    let op: i64 = -4
+    while op <= 300 {
+        fbuf.push_i64(op)
+        fbuf.push_byte('|')
+        fbuf.push_str(bbp.tables.export_schema.export_well_known_symbol(op))
+        fbuf.push_byte('|')
+        fbuf.push_i64(bbp.tables.export_schema.export_descriptor(op))
+        fbuf.push_byte('|')
+        fbuf.push_str(if bbp.tables.export_schema.export_direct_eval_call(op) { "1" } else { "0" })
+        fbuf.push_byte('|')
+        fbuf.push_i64(bbp.tables.export_schema.export_form_arity(op))
+        fbuf.push_byte('|')
+        fbuf.push_i64(bbp.tables.export_schema.export_selector_count(op))
+        fbuf.push_byte('|')
+        fbuf.push_str(if bbp.tables.export_schema.export_name_operand(op) { "1" } else { "0" })
+        fbuf.push_byte('|')
+        fbuf.push_i64(bbp.tables.export_schema.export_stack_effect(op))
+        fbuf.push_byte('|')
+        fbuf.push_str(bbp.tables.export_schema.export_form_op_name(op))
+        fbuf.push_byte('|')
+        fbuf.push_str(bbp.tables.export_schema.export_opcode_name(op))
+        fbuf.push_byte('\n')
+        op += 1
+    }
+    fh.update(fbuf.view_of())
+    out.push_str("schema.FNS sha256=${fh.finish().hex()}\n")
+    write_stdout(out)
+}
+
+@overflow(wrap)
+priv fn xorshift64(mut s: u64) -> u64 {
+    let x = s
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    s = x
+    x
+}
+
+priv fn make_test_floats() -> Vec<f64> {
+    let out: Vec<f64> = [
+        0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 2.5, -2.5, 3.5, -3.5,
+        0.1, 0.2, 0.3, 0.1 + 0.2,
+        1e-4, 9.999e-5, 1e-5, 1e-6, 1e-20, 1e-100, 1e-300, 1e-308,
+        std.f64.from_bits(1), // smallest subnormal
+        std.f64.from_bits(2),
+        std.f64.from_bits(0x000f_ffff_ffff_ffff), // largest subnormal
+        std.f64.from_bits(0x0010_0000_0000_0000), // smallest normal
+        std.f64.from_bits(0x7fef_ffff_ffff_ffff), // MAX
+        std.f64.from_bits(0xffef_ffff_ffff_ffff), // -MAX
+        1e14, 1e15, 1e16, 1e20, 1e100, 1e300,
+        1234567890123456.0, 12345678901234568.0,
+        4503599627370495.5, 4503599627370496.0,
+        std.f64.from_bits(0x3fdf_ffff_ffff_ffff), // 0.5 - eps
+        bbp.rt.math.PI, bbp.rt.math.TAU, bbp.rt.math.E,
+        bbp.rt.math.INF, -bbp.rt.math.INF, bbp.rt.math.NAN,
+        9223372036854775808.0, -9223372036854775808.0,
+        9223372036854774784.0, -9223372036854774784.0,
+        1e25, -1e25
+    ]
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    for _ in 0..160 {
+        let bits = xorshift64(mut seed)
+        out.push(std.f64.from_bits(bits))
+    }
+    out
+}
+
+priv fn value_parts_str(vp: bbp.vm.value.ValueParts) -> str {
+    match vp {
+        .Undefined => "Undefined"
+        .Null => "Null"
+        .Bool(b) => if b { "Bool(true)" } else { "Bool(false)" }
+        .Number(x) => "Number(${hex_u64(x.to_bits())})"
+        .String(s) => "String(${s})"
+        .Symbol(s) => "Symbol(${s})"
+        .BigInt(b) => "BigInt(${b})"
+        .Object(o) => "Object(${o})"
+        .Empty => "Empty"
+        .Accessor(a) => "Accessor(${a})"
+    }
+}
+
+priv fn run_rt() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+
+    // 1. euclid_mod
+    let a8s: Vec<i8> = [std.i8.MIN, -127, -7, -1, 0, 1, 7, 127]
+    let b8s: Vec<i8> = [std.i8.MIN, -5, -3, -1, 1, 3, 5, 127]
+    for a in a8s {
+        for b in b8s {
+            let r = bbp.rt.ops.euclid_mod_i8(a, b)
+            out.push_str("emod8 ${a},${b}=${r}\n")
+        }
+    }
+    let a16s: Vec<i16> = [std.i16.MIN, -1000, -1, 0, 1, 1000, std.i16.MAX]
+    let b16s: Vec<i16> = [std.i16.MIN, -7, -1, 1, 7, std.i16.MAX]
+    for a in a16s {
+        for b in b16s {
+            out.push_str("emod16 ${a},${b}=${bbp.rt.ops.euclid_mod_i16(a, b)}\n")
+        }
+    }
+    let a32s: Vec<i32> = [std.i32.MIN, -100000, -1, 0, 1, 100000, std.i32.MAX]
+    let b32s: Vec<i32> = [std.i32.MIN, -13, -1, 1, 13, std.i32.MAX]
+    for a in a32s {
+        for b in b32s {
+            out.push_str("emod32 ${a},${b}=${bbp.rt.ops.euclid_mod_i32(a, b)}\n")
+        }
+    }
+    let a64s: Vec<i64> = [std.i64.MIN, -1000000000000, -5, -1, 0, 1, 5, 1000000000000, std.i64.MAX]
+    let b64s: Vec<i64> = [std.i64.MIN, -3, -1, 1, 3, std.i64.MAX]
+    for a in a64s {
+        for b in b64s {
+            out.push_str("emod64 ${a},${b}=${bbp.rt.ops.euclid_mod_i64(a, b)}\n")
+        }
+    }
+
+    // 2. f2i_wrap + bit ops + ByteSet
+    let floats = make_test_floats()
+    for i in 0..floats.len() {
+        let x = floats[i]
+        out.push_str("f2i ${i}=${bbp.rt.ops.f2i_wrap(x)}\n")
+    }
+    let uvals: Vec<u64> = [0, 1, 0x8000_0000_0000_0000, 0xdead_beef_cafe_babe, 0xffff_ffff_ffff_ffff]
+    for a in uvals {
+        out.push_str("bit ${hex_u64(a)} pc=${bbp.rt.ops.popcount(a)} clz=${bbp.rt.ops.clz(a)} ctz=${bbp.rt.ops.ctz(a)} rl=${hex_u64(bbp.rt.ops.rotl64(a, 13))} rr=${hex_u64(bbp.rt.ops.rotr64(a, 37))} bs64=${hex_u64(bbp.rt.ops.byte_swap64(a))}\n")
+        let a32 = (a & 0xffff_ffff).to_u32()
+        let a16 = (a & 0xffff).to_u16()
+        out.push_str("bit32 ${hex_u32(a32)} rl=${hex_u32(bbp.rt.ops.rotl32(a32, 7))} rr=${hex_u32(bbp.rt.ops.rotr32(a32, 40))} bs32=${hex_u32(bbp.rt.ops.byte_swap32(a32))} bs16=${bbp.rt.ops.byte_swap16(a16)}\n")
+    }
+    for a in uvals {
+        for b in uvals {
+            let (wh, wl) = bbp.rt.ops.mul_wide(a, b)
+            let mh = bbp.rt.ops.mul_hi(a, b)
+            let (ac, ak) = bbp.rt.ops.add_carry(a, b, a ^ b)
+            let (sb, sk) = bbp.rt.ops.sub_borrow(a, b, 1)
+            out.push_str("w ${hex_u64(mh)},${hex_u64(wh)},${hex_u64(wl)},${hex_u64(ac)},${ak},${hex_u64(sb)},${sk}\n")
+        }
+    }
+    let set_a = bbp.rt.ops.ByteSet.empty().with_byte('a').with_byte('x').with_byte(200)
+    let set_b = bbp.rt.ops.ByteSet.empty().with_byte('y').with_byte(201)
+    let hay: [u8] = [1, 2, 'a', 'z', 'x', 'q', 'y', 200, 0, 201]
+    out.push_str("bs ${bbp.rt.ops.find_any(hay, set_a)} ${bbp.rt.ops.find_pair(hay, set_a, 2, set_b)} ${bbp.rt.ops.find_pair(hay, set_a, -1, set_b)}\n")
+
+    // 3. Burger-Dybvig float_digits + fmt_f64 + fmt_f32
+    let dvec: Vec<u8> = []
+    let ftmp = std.bytes.Bytes.new()
+    for i in 0..floats.len() {
+        let x = floats[i]
+        dvec.clear()
+        let (cnt, pt) = bbp.rt.fmt.f64_digits(x, mut dvec)
+        let dstr = std.text.from_utf8_slice(dvec) ?? ""
+        let fb = std.bytes.Bytes.new()
+        bbp.rt.fmt.fmt_f64(mut fb, x)
+        let fs = fb.to_str() ?? ""
+        let f32b = std.bytes.Bytes.new()
+        bbp.rt.fmt.fmt_f32(mut f32b, x.to_f32())
+        let f32s = f32b.to_str() ?? ""
+        let _ = ftmp.len()
+        out.push_str("fmt ${i} n=${cnt} pt=${pt} d=${dstr} f64=${fs} f32=${f32s}\n")
+    }
+
+    // 4. pod LEB128 + binary LE
+    let bu8: Vec<u8> = [0, 1, 127, 128, 255]
+    let bu32: Vec<u32> = [0, 1, 0x1234_5678, std.u32.MAX]
+    let bi64: Vec<i64> = [0, -1, std.i64.MIN, std.i64.MAX, 123456789012345]
+    let bf64: Vec<f64> = [0.0, -0.0, 1.5, bbp.rt.math.PI]
+    let eu8 = bbp.rt.pod.to_bytes_u8(bu8)
+    let eu32 = bbp.rt.pod.to_bytes_u32(bu32)
+    let ei64 = bbp.rt.pod.to_bytes_i64(bi64)
+    let ef64 = bbp.rt.pod.to_bytes_f64(bf64)
+    let (du8, oku8) = bbp.rt.pod.from_bytes_u8(eu8)
+    let (du32, oku32) = bbp.rt.pod.from_bytes_u32(eu32)
+    let (di64, oki64) = bbp.rt.pod.from_bytes_i64(ei64)
+    let (df64, okf64) = bbp.rt.pod.from_bytes_f64(ef64)
+    out.push_str("pod ok=${oku8},${oku32},${oki64},${okf64} lens=${du8.len()},${du32.len()},${di64.len()},${df64.len()}\n")
+    let (ru16, r16ok) = bbp.rt.pod.read_u16le(eu32, 1)
+    let (ri32, ri32ok) = bbp.rt.pod.read_i32le(eu32, 9)
+    let (rf32, rf32ok) = bbp.rt.pod.read_f32le(eu32, 1)
+    let (rf64, rf64ok) = bbp.rt.pod.read_f64le(ef64, 17)
+    out.push_str("bin ${ru16},${r16ok},${ri32},${ri32ok},${hex_u32(bbp.rt.pod.bits_of_f32(rf32))},${rf32ok},${hex_u64(bbp.rt.pod.bits_of_f64(rf64))},${rf64ok}\n")
+    out.push_str("bin_oob ${bbp.rt.pod.range_ok(eu8, -1, 1)} ${bbp.rt.pod.range_ok(eu8, 100, 1)}\n")
+
+    // 5. math: frexp, ldexp, round, trunc, floor, ceil, copysign, mul_add, asinh, acosh, atanh
+    let math_xs: Vec<f64> = [
+        0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, 2.5, -2.5,
+        0.25, 0.99, 1.0 + 1e-10, 1e-10, -1e-10, 1e-15, 1e10, -1e10, 1e20,
+        std.f64.from_bits(1), std.f64.from_bits(0x0010_0000_0000_0000),
+        bbp.rt.math.INF, -bbp.rt.math.INF, bbp.rt.math.NAN,
+        std.f64.from_bits(0x3fdf_ffff_ffff_ffff), 4503599627370495.5
+    ]
+    let exps: Vec<i32> = [-1075, -1074, -1023, -1022, -53, -1, 0, 1, 53, 1023, 1024, 2100]
+    for i in 0..math_xs.len() {
+        let x = math_xs[i]
+        let (fm, fe) = bbp.rt.math.frexp(x)
+        let m_bits = if fm.is_nan() { 0x7ff8_0000_0000_0000u64 } else { fm.to_bits() }
+        let r64 = bbp.rt.math.round_f64(x)
+        let r64_bits = if r64.is_nan() { 0x7ff8_0000_0000_0000u64 } else { r64.to_bits() }
+        let r32 = bbp.rt.math.round_f32(x.to_f32())
+        let r32_bits = if r32.is_nan() { 0x7fc0_0000u32 } else { r32.to_bits() }
+        out.push_str("m ${i} fin=${bbp.rt.math.is_finite(x)} fr=${hex_u64(m_bits)},${fe} r64=${hex_u64(r64_bits)} r32=${hex_u32(r32_bits)}\n")
+    }
+    for i in 0..10 {
+        let x = math_xs[i]
+        for e in exps {
+            let lx = bbp.rt.math.ldexp(x, e)
+            let lb = if lx.is_nan() { 0x7ff8_0000_0000_0000u64 } else { lx.to_bits() }
+            out.push_str("ld ${i},${e}=${hex_u64(lb)}\n")
+        }
+    }
+    // Verify transcendental wrapper sanity (canonicalized NaN)
+    let hyps: Vec<f64> = [0.0, -0.0, 0.25, -0.25, 0.75, 1.0, 1.5, 2.5, 1e9, -1e9, bbp.rt.math.INF]
+    for i in 0..hyps.len() {
+        let x = hyps[i]
+        let s1 = bbp.rt.math.asinh(x)
+        let c1 = bbp.rt.math.acosh(x)
+        let t1 = bbp.rt.math.atanh(x)
+        let sb = std.bytes.Bytes.new()
+        bbp.rt.fmt.fmt_f64(mut sb, s1)
+        let cb = std.bytes.Bytes.new()
+        bbp.rt.fmt.fmt_f64(mut cb, c1)
+        let tb = std.bytes.Bytes.new()
+        bbp.rt.fmt.fmt_f64(mut tb, t1)
+        let _ = (bbp.rt.math.trunc_f64(x), bbp.rt.math.floor_f64(x), bbp.rt.math.ceil_f64(x), bbp.rt.math.copysign_f64(x, -1.0), bbp.rt.math.mul_add_f64(x, 2.0, 1.0))
+        out.push_str("hyp ${i} asinh=${sb.to_str() ?? ""} acosh=${cb.to_str() ?? ""} atanh=${tb.to_str() ?? ""}\n")
+    }
+
+    // 6. vm.value NaN-boxing
+    let vals: Vec<bbp.vm.value.Value> = [
+        bbp.vm.value.js_undefined(),
+        bbp.vm.value.js_null(),
+        bbp.vm.value.js_hole(),
+        bbp.vm.value.boolean(false),
+        bbp.vm.value.boolean(true),
+        bbp.vm.value.number(0.0),
+        bbp.vm.value.number(-0.0),
+        bbp.vm.value.number(42.5),
+        bbp.vm.value.number(bbp.rt.math.NAN),
+        bbp.vm.value.number(std.f64.from_bits(0xffff_0000_0000_0001)),
+        bbp.vm.value.string_value(7),
+        bbp.vm.value.symbol_value(19),
+        bbp.vm.value.bigint_value(3),
+        bbp.vm.value.object(123456),
+        bbp.vm.value.accessor_value(9),
+        bbp.vm.value.Value { word: 0xfff6_0000_0000_0000 },
+        bbp.vm.value.Value { word: 0xfff5_0000_0000_0002 },
+        bbp.vm.value.Value { word: 0xfff3_0000_0000_0001 }
+    ]
+    for i in 0..vals.len() {
+        let v = vals[i]
+        let _ = bbp.vm.value.is_undefined(v)
+        out.push_str("val ${i} w=${hex_u64(v.word)} tag=${bbp.vm.value.tag(v)} ok=${bbp.vm.value.valid_encoding(v)} p=${value_parts_str(bbp.vm.value.parts(v))} sid=${bbp.vm.value.sid(v)} oid=${bbp.vm.value.id(v)} bid=${bbp.vm.value.big_id(v)} sym=${bbp.vm.value.symbol_index(v)} fl=${bbp.vm.value.flag(v)} num=${hex_u64(bbp.vm.value.num(v).to_bits())}\n")
+    }
+
+    // 7. vm.integer BigInt ops
+    let a = bbp.vm.integer.BigInt.zero()
+    let b = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.from_number(mut a, 12345678901234567.0)
+    bbp.vm.integer.from_number(mut b, -9876543210987654.0)
+    let prod = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.multiply(mut prod, a, b)
+    let sum = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.add(mut sum, a, b, false)
+    let diff = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.add(mut diff, a, b, true)
+    let quot = bbp.vm.integer.BigInt.zero()
+    let rem = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.divide(mut quot, mut rem, prod, b)
+    let shl = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.shift(mut shl, a, 37, true)
+    let shr = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.shift(mut shr, b, 19, false)
+    let bw = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.bitwise(mut bw, a, b, 65) // xor
+    let nar = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.narrow(mut nar, b, 32, true)
+    let nars = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.narrow(mut nars, b, 32, false)
+    let p_str = std.bytes.Bytes.new()
+    let p_copy = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.copy_from(mut p_copy, prod)
+    bbp.vm.integer.format_digits(mut p_copy, 10, mut p_str)
+    let p36 = std.bytes.Bytes.new()
+    bbp.vm.integer.copy_from(mut p_copy, prod)
+    bbp.vm.integer.format_digits(mut p_copy, 36, mut p36)
+    let s16 = std.bytes.Bytes.new()
+    bbp.vm.integer.format_digits(mut shl, 16, mut s16)
+    let r10 = std.bytes.Bytes.new()
+    bbp.vm.integer.format_digits(mut shr, 10, mut r10)
+    let bw16 = std.bytes.Bytes.new()
+    bbp.vm.integer.format_digits(mut bw, 16, mut bw16)
+    let n10 = std.bytes.Bytes.new()
+    bbp.vm.integer.format_digits(mut nar, 10, mut n10)
+    let ns10 = std.bytes.Bytes.new()
+    bbp.vm.integer.format_digits(mut nars, 10, mut ns10)
+    let q10 = std.bytes.Bytes.new()
+    bbp.vm.integer.format_digits(mut quot, 10, mut q10)
+    let rm10 = std.bytes.Bytes.new()
+    bbp.vm.integer.format_digits(mut rem, 10, mut rm10)
+    out.push_str("int prod10=${p_str.to_str() ?? ""} prod36=${p36.to_str() ?? ""} shl16=${s16.to_str() ?? ""} shr10=${r10.to_str() ?? ""} xor16=${bw16.to_str() ?? ""} nar=${n10.to_str() ?? ""} nars=${ns10.to_str() ?? ""} q=${q10.to_str() ?? ""} r=${rm10.to_str() ?? ""} cmp=${bbp.vm.integer.compare(a, b)} cnt=${bbp.vm.integer.count(sum, 999999)} f=${hex_u64(bbp.vm.integer.to_number(prod).to_bits())} bits=${bbp.vm.integer.bits(diff)}\n")
+
+    // 8. vm.regexp_case across ALL 0..=0x10FFFF
+    let ch_u = light_cljs.sha256.Sha256.new()
+    let ch_l = light_cljs.sha256.Sha256.new()
+    let cbuf_u: Vec<u8> = Vec.with_capacity(4096)
+    let cbuf_l: Vec<u8> = Vec.with_capacity(4096)
+    let cp: i64 = 0
+    while cp <= 0x10ffff {
+        bbp.rt.pod.write_u32le(mut cbuf_u, bbp.vm.regexp_case.canonical(cp, true).to_u32())
+        bbp.rt.pod.write_u32le(mut cbuf_l, bbp.vm.regexp_case.canonical(cp, false).to_u32())
+        if cbuf_u.len() == 4096 {
+            ch_u.update(cbuf_u)
+            cbuf_u.clear()
+            ch_l.update(cbuf_l)
+            cbuf_l.clear()
+        }
+        cp += 1
+    }
+    if cbuf_u.len() > 0 {
+        ch_u.update(cbuf_u)
+        ch_l.update(cbuf_l)
+    }
+    out.push_str("fold u=${ch_u.finish().hex()} l=${ch_l.finish().hex()}\n")
+    let ir_hits: u64 = 0
+    let probes: Vec<i64> = [65, 97, 107, 115, 0x017f, 0x039c, 0x03bc, 0x03c2, 0x03c3, 0x212a, 0x01c5, 0x1e9e, 0x00df, 0x00b5]
+    for c in probes {
+        for lo in probes {
+            if bbp.vm.regexp_case.in_range(c, lo, lo + 2, true) { ir_hits += 1 }
+            if bbp.vm.regexp_case.in_range(c, lo, lo + 2, false) { ir_hits += 1000 }
+        }
+    }
+    out.push_str("in_range_hits=${ir_hits}\n")
+    write_stdout(out)
+}
+
+priv fn fmt_stats(st: bbp.host.arena.ArenaStats) -> str {
+    "cap=${st.cap_bytes} bump=${st.bumped_bytes} live=${st.live_bytes} peak=${st.peak_live_bytes} allocs=${st.alloc_count} frees=${st.free_count} reuses=${st.reuse_count}"
+}
+
+priv fn run_host() -> u8 needs { std.sys.Stdio, std.Unsafe, bbp.host.sys.BbpHostSys } {
+    let out = std.bytes.Bytes.new()
+
+    // 1. IsolateArena + ArenaBuf<i64> exact stats parity
+    let .Some(arena) = bbp.host.arena.IsolateArena.open(4 * 1024 * 1024) else {
+        out.push_str("ERROR arena open failed\n")
+        return write_stdout(out)
+    }
+    let buf = bbp.host.arena.ArenaBuf.new<i64>()
+    for i in 0..10_000 {
+        buf.push(mut arena, i.to_i64())
+    }
+    let s1 = arena.stats()
+    out.push_str("arena1 len=${buf.len()} cap=${buf.cap()} last=${buf.get(9_999)} ${fmt_stats(s1)}\n")
+    buf.destroy(mut arena)
+    let s2 = arena.stats()
+    out.push_str("arena2 ${fmt_stats(s2)}\n")
+
+    // LIFO rewind + freelist reuse + in-place realloc + cross-bucket realloc + 1MiB release + trim
+    let p1 = arena.alloc(64, 8)
+    let p2 = arena.alloc(64, 8)
+    arena.free(p2, 64, 8) // LIFO rewind
+    let p3 = arena.alloc(128, 8)
+    let p3b = arena.realloc(p3, 128, 256, 8) // in-place frontier expansion
+    arena.free(p1, 64, 8) // freelist push (class 64)
+    let p4 = arena.alloc(64, 8) // freelist reuse!
+    let p_big = arena.alloc(1024 * 1024, 8)
+    arena.free(p_big, 1024 * 1024, 8)
+    arena.trim()
+    out.push_str("arena3 same_p3=${p3 == p3b} reuse_p4=${p4 == p1} ${fmt_stats(arena.stats())}\n")
+    arena.free(p3b, 256, 8)
+    arena.free(p4, 64, 8)
+    out.push_str("arena4 ${fmt_stats(arena.stats())}\n")
+    arena.destroy()
+
+    let .Some(small) = bbp.host.arena.IsolateArena.open(128 * 1024) else {
+        out.push_str("ERROR small arena open failed\n")
+        return write_stdout(out)
+    }
+    let oom = small.alloc(256 * 1024, 8)
+    out.push_str("arena_oom=${oom == 0}\n")
+    small.destroy()
+
+    // 2. Host JIT MAP_JIT + W^X publish + SharedCodePool + ARM64 execution
+    let ps = bbp.host.jit.page_size()
+    let arm64 = bbp.host.jit.is_arm64()
+    let slim = bbp.host.jit.thread_stack_limit()
+    out.push_str("jit ps=${ps} arm64=${arm64} stack_limit_ok=${slim > 0}\n")
+    if arm64 {
+        // madd x0, x0, x1, x1; ret
+        let add_mul: Vec<u8> = [0x00, 0x04, 0x01, 0x9b, 0xc0, 0x03, 0x5f, 0xd6]
+        // sum(0..x0)
+        let sum_loop: Vec<u8> = [
+            0x01, 0x00, 0x80, 0xd2, 0x02, 0x00, 0x80, 0xd2,
+            0x5f, 0x00, 0x00, 0xeb, 0x8a, 0x00, 0x00, 0x54,
+            0x21, 0x00, 0x02, 0x8b, 0x42, 0x04, 0x00, 0x91,
+            0xfc, 0xff, 0xff, 0x17, 0xe0, 0x03, 0x01, 0xaa,
+            0xc0, 0x03, 0x5f, 0xd6
+        ]
+        let chunk = bbp.host.jit.alloc_chunk(ps)
+        let ok1 = bbp.host.jit.write_chunk(chunk, 0, add_mul)
+        let r1 = bbp.host.jit.call_ii_i(chunk, 6, 7)
+        let pg = bbp.host.jit.publish(sum_loop, ps)
+        let r2 = bbp.host.jit.call_i_i(pg, 1000)
+        let pool = bbp.host.jit.SharedCodePool.new()
+        let pa = pool.publish_code(add_mul)
+        let pb = pool.publish_code(sum_loop)
+        let r3 = bbp.host.jit.call_ii_i(pa, 11, 13)
+        let r4 = bbp.host.jit.call_i_i(pb, 500)
+        out.push_str("jit_run ok1=${ok1} r1=${r1} r2=${r2} r3=${r3} r4=${r4}\n")
+        pool.destroy()
+        bbp.host.jit.drop_page(pg, ps)
+        bbp.host.jit.drop_page(chunk, ps)
+    }
+    write_stdout(out)
+}
+
+priv fn fmt_ms(ns: u64) -> str {
+    let us = (ns + 500) / 1000
+    let w = us / 1000
+    let f = us % 1000
+    let fpad = if f < 10 { "00${f}" } else if f < 100 { "0${f}" } else { "${f}" }
+    "${w}.${fpad}"
+}
+
+priv fn bench_median(mut times: Vec<u64>) -> u64 {
+    times.sort()
+    times[times.len() / 2]
+}
+
+priv fn run_bench() -> u8 needs { std.sys.Stdio, std.Unsafe, bbp.host.sys.BbpHostSys } {
+    let out = std.bytes.Bytes.new()
+
+    // 1. unicode-fold (1,114,112 code points x2)
+    let uf_sum: u64 = 0
+    for _ in 0..1 {
+        let s: u64 = 0
+        let cp: i64 = 0
+        while cp <= 0x10ffff {
+            s = s.wrapping_add(bbp.vm.regexp_case.canonical(cp, true).to_u64())
+            s = s.wrapping_add(bbp.vm.regexp_case.canonical(cp, false).to_u64())
+            cp += 1
+        }
+        uf_sum = s.black_box()
+    }
+    let uf_times: Vec<u64> = []
+    for _ in 0..5 {
+        let t0 = std.perf.now_ns()
+        let s: u64 = 0
+        let cp: i64 = 0
+        while cp <= 0x10ffff {
+            s = s.wrapping_add(bbp.vm.regexp_case.canonical(cp, true).to_u64())
+            s = s.wrapping_add(bbp.vm.regexp_case.canonical(cp, false).to_u64())
+            cp += 1
+        }
+        let dt = std.perf.now_ns() - t0
+        assert s.black_box() == uf_sum
+        uf_times.push(dt)
+    }
+    out.push_str("bench unicode-fold ms=${fmt_ms(bench_median(mut uf_times))} checksum=${uf_sum}\n")
+
+    // 2. float-fmt (5,000 floats)
+    let bfloats: Vec<f64> = Vec.with_capacity(5000)
+    let seed: u64 = 0x1234_5678_9abc_def0
+    for i in 0..5000 {
+        let v = if i % 5 == 0 { (i.to_f64() * 0.123456789) } else { std.f64.from_bits(xorshift64(mut seed)) }
+        bfloats.push(v)
+    }
+    let ff_buf = std.bytes.Bytes.new()
+    let ff_d: Vec<u8> = []
+    let ff_sum: u64 = 0
+    for _ in 0..1 {
+        let s: u64 = 0
+        for i in 0..bfloats.len() {
+            ff_d.clear()
+            let (n, pt) = bbp.rt.fmt.f64_digits(bfloats[i], mut ff_d)
+            ff_buf.clear()
+            bbp.rt.fmt.fmt_f64(mut ff_buf, bfloats[i])
+            s = s.wrapping_add(n.to_u64()).wrapping_add(pt.to_u64()).wrapping_add(ff_buf.len())
+        }
+        ff_sum = s.black_box()
+    }
+    let ff_times: Vec<u64> = []
+    for _ in 0..5 {
+        let t0 = std.perf.now_ns()
+        let s: u64 = 0
+        for i in 0..bfloats.len() {
+            ff_d.clear()
+            let (n, pt) = bbp.rt.fmt.f64_digits(bfloats[i], mut ff_d)
+            ff_buf.clear()
+            bbp.rt.fmt.fmt_f64(mut ff_buf, bfloats[i])
+            s = s.wrapping_add(n.to_u64()).wrapping_add(pt.to_u64()).wrapping_add(ff_buf.len())
+        }
+        let dt = std.perf.now_ns() - t0
+        assert s.black_box() == ff_sum
+        ff_times.push(dt)
+    }
+    out.push_str("bench float-fmt ms=${fmt_ms(bench_median(mut ff_times))} checksum=${ff_sum}\n")
+
+    // 3. arena-vec (10,000 push/read/drop x 50 rounds)
+    let av_sum: u64 = 0
+    for _ in 0..1 {
+        let .Some(arena) = bbp.host.arena.IsolateArena.open(4 * 1024 * 1024) else { return 1 }
+        let s: u64 = 0
+        for _ in 0..50 {
+            let b = bbp.host.arena.ArenaBuf.new<i64>()
+            for i in 0..10_000 {
+                b.push(mut arena, i.to_i64())
+            }
+            for i in 0..10_000 {
+                s = s.wrapping_add(b.get(i).to_u64())
+            }
+            b.destroy(mut arena)
+        }
+        arena.destroy()
+        av_sum = s.black_box()
+    }
+    let av_times: Vec<u64> = []
+    for _ in 0..5 {
+        let t0 = std.perf.now_ns()
+        let .Some(arena) = bbp.host.arena.IsolateArena.open(4 * 1024 * 1024) else { return 1 }
+        let s: u64 = 0
+        for _ in 0..50 {
+            let b = bbp.host.arena.ArenaBuf.new<i64>()
+            for i in 0..10_000 {
+                b.push(mut arena, i.to_i64())
+            }
+            for i in 0..10_000 {
+                s = s.wrapping_add(b.get(i).to_u64())
+            }
+            b.destroy(mut arena)
+        }
+        arena.destroy()
+        let dt = std.perf.now_ns() - t0
+        assert s.black_box() == av_sum
+        av_times.push(dt)
+    }
+    out.push_str("bench arena-vec ms=${fmt_ms(bench_median(mut av_times))} checksum=${av_sum}\n")
+
+    // 4. jit-call (1,000,000 @indirect calls)
+    let add_mul: Vec<u8> = [0x00, 0x04, 0x01, 0x9b, 0xc0, 0x03, 0x5f, 0xd6]
+    let ps = bbp.host.jit.page_size()
+    let chunk = bbp.host.jit.alloc_chunk(ps)
+    let _ = bbp.host.jit.write_chunk(chunk, 0, add_mul)
+    let jc_sum: i64 = 0
+    for _ in 0..1 {
+        let acc: i64 = 0
+        for i in 0..1_000_000 {
+            acc = acc.wrapping_add(bbp.host.jit.call_ii_i(chunk, i.to_i64(), 3))
+        }
+        jc_sum = acc.black_box()
+    }
+    let jc_times: Vec<u64> = []
+    for _ in 0..5 {
+        let t0 = std.perf.now_ns()
+        let acc: i64 = 0
+        for i in 0..1_000_000 {
+            acc = acc.wrapping_add(bbp.host.jit.call_ii_i(chunk, i.to_i64(), 3))
+        }
+        let dt = std.perf.now_ns() - t0
+        assert acc.black_box() == jc_sum
+        jc_times.push(dt)
+    }
+    bbp.host.jit.drop_page(chunk, ps)
+    out.push_str("bench jit-call ms=${fmt_ms(bench_median(mut jc_times))} checksum=${jc_sum}\n")
+    write_stdout(out)
+}
+
+pub fn run_stage7a_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.Unsafe, bbp.host.sys.BbpHostSys } {
+    let cmd = args[0]
+    if cmd == "stage7a-tables" { return run_tables() }
+    if cmd == "stage7a-rt" { return run_rt() }
+    if cmd == "stage7a-host" { return run_host() }
+    if cmd == "stage7a-bench" { return run_bench() }
+    std.sys.Stdio.eprintln("unknown stage7a subcommand: ${cmd}")
+    2
+}

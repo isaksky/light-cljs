@@ -1,0 +1,123 @@
+namespace bbp.stage7a_tests
+
+test "bbp tables basic integrity" {
+    assert bbp.tables.unicode_data.UPPER_CODES.len() == 1580
+    assert bbp.tables.unicode_data.NFKD_RUN.len() == 9193
+    assert bbp.tables.regexp_folds.SIMPLE_FOLD.len() == 3024
+    assert bbp.tables.regexp_emoji.EMOJI_NAME_COUNT == 7
+    assert bbp.tables.regexp_emoji.emoji_name(0) == "Basic_Emoji"
+    assert bbp.tables.regexp_properties.PROPERTY_COUNT == 443
+    assert bbp.tables.regexp_properties.property_group(0) is .Binary
+    let key: [u8] = "AHex"
+    assert bbp.tables.regexp_properties.property_aliases_eq_at(0, key)
+    let key2: [u8] = "ASCII_Hex_Digit"
+    assert bbp.tables.regexp_properties.property_aliases_eq_at(0, key2)
+    let bad: [u8] = "Nope"
+    assert !bbp.tables.regexp_properties.property_aliases_eq_at(0, bad)
+    assert bbp.tables.export_schema.export_opcode_name(1) == "const"
+    assert bbp.tables.export_schema.all_schema_constants_hash() != 0
+}
+
+test "bbp rt ops and pod roundtrips" {
+    assert bbp.rt.ops.euclid_mod_i64(-1, 5) == 4
+    assert bbp.rt.ops.euclid_mod_i64(-5, -3) == 1
+    assert bbp.rt.ops.euclid_mod_i64(std.i64.MIN, -1) == 0
+    assert bbp.rt.ops.euclid_mod_i64(-1, std.i64.MIN) == std.i64.MAX
+    assert bbp.rt.ops.f2i_wrap(std.f64.NAN) == 0
+    assert bbp.rt.ops.f2i_wrap(-42.9) == -42
+    let (s, c) = bbp.rt.ops.add_carry(std.u64.MAX, std.u64.MAX, std.u64.MAX)
+    assert s == std.u64.MAX - 2
+    assert c == 2
+    let (d, b) = bbp.rt.ops.sub_borrow(0, 1, 0)
+    assert d == std.u64.MAX
+    assert b == 1
+    let set = bbp.rt.ops.ByteSet.empty().with_byte('x').with_byte('z')
+    let hay: [u8] = "abcxyz"
+    assert bbp.rt.ops.find_any(hay, set) == 3
+    let nums: Vec<i64> = [-100, 0, 42, std.i64.MAX, std.i64.MIN]
+    let enc = bbp.rt.pod.to_bytes_i64(nums)
+    let (dec, ok) = bbp.rt.pod.from_bytes_i64(enc)
+    assert ok
+    assert dec.len() == nums.len()
+    for i in 0..nums.len() {
+        assert dec[i] == nums[i]
+    }
+}
+
+test "bbp rt fmt and math edge cases" {
+    let out = std.bytes.Bytes.new()
+    bbp.rt.fmt.fmt_f64(mut out, 0.0)
+    assert (out.to_str() ?? "") == "0.0"
+    let out2 = std.bytes.Bytes.new()
+    bbp.rt.fmt.fmt_f64(mut out2, -0.0)
+    assert (out2.to_str() ?? "") == "-0.0"
+    let out3 = std.bytes.Bytes.new()
+    bbp.rt.fmt.fmt_f64(mut out3, 0.1 + 0.2)
+    assert (out3.to_str() ?? "") == "0.30000000000000004"
+    let (m, e) = bbp.rt.math.frexp(1.5)
+    assert m == 0.75
+    assert e == 1
+    assert bbp.rt.math.ldexp(0.75, 1) == 1.5
+    assert bbp.rt.math.round_f64(2.5) == 3.0
+    assert bbp.rt.math.round_f64(-2.5) == -3.0
+}
+
+test "bbp host arena and jit" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let .Some(arena) = bbp.host.arena.IsolateArena.open(4 * 1024 * 1024) else {
+                assert false
+                return
+            }
+            let buf = bbp.host.arena.ArenaBuf.new<i64>()
+            for i in 0..10_000 {
+                buf.push(mut arena, i.to_i64())
+            }
+            assert buf.len() == 10_000
+            assert buf.get(9_999) == 9_999
+            buf.destroy(mut arena)
+            assert arena.stats().live_bytes == 0
+            assert arena.stats().peak_live_bytes > 0
+            arena.destroy()
+
+            let .Some(small) = bbp.host.arena.IsolateArena.open(128 * 1024) else {
+                assert false
+                return
+            }
+            let oom = small.alloc(256 * 1024, 8)
+            assert oom == 0
+            small.destroy()
+
+            if bbp.host.jit.is_arm64() {
+                let code: Vec<u8> = [0x00, 0x04, 0x01, 0x9b, 0xc0, 0x03, 0x5f, 0xd6] // madd x0,x0,x1,x1; ret
+                let chunk = bbp.host.jit.alloc_chunk(16384)
+                assert chunk != 0
+                assert bbp.host.jit.write_chunk(chunk, 0, code)
+                assert bbp.host.jit.call_ii_i(chunk, 6, 7) == 49
+                bbp.host.jit.drop_page(chunk, 16384)
+            }
+        }
+    }
+}
+
+test "bbp vm value integer and regexp_case" {
+    let v = bbp.vm.value.number(3.5)
+    assert bbp.vm.value.is_number(v)
+    assert bbp.vm.value.num(v) == 3.5
+    assert bbp.vm.value.valid_encoding(v)
+    let u = bbp.vm.value.js_undefined()
+    assert bbp.vm.value.is_undefined(u)
+    assert bbp.vm.value.tag(u) == bbp.vm.value.VALUE_TAG_UNDEFINED
+    let a = bbp.vm.integer.BigInt.zero()
+    let b = bbp.vm.integer.BigInt.zero()
+    let prod = bbp.vm.integer.BigInt.zero()
+    bbp.vm.integer.from_number(mut a, 123456789.0)
+    bbp.vm.integer.from_number(mut b, -987654321.0)
+    bbp.vm.integer.multiply(mut prod, a, b)
+    let txt = std.bytes.Bytes.new()
+    bbp.vm.integer.format_digits(mut prod, 10, mut txt)
+    assert (txt.to_str() ?? "") == "-121932631112635269"
+    assert bbp.vm.regexp_case.canonical(65, true) == 97
+    assert bbp.vm.regexp_case.canonical(97, false) == 65
+    assert bbp.vm.regexp_case.in_range(107, 0x212a, 0x212a, true)
+}

@@ -21,9 +21,10 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6B | Embedded libraries, `source_provider`, `scheduler` (`PoolTasks`), `compiler`, real CLI (`compile`, `release`, `debug`) | Done | 7 new files (incl. `compiler_libraries_data`) | 4,246 | ~8,050 | 96 suite + 99 project + 22 CLI (217 checks) | 0 | `155becfc2` |
 | 6C-1 | Reloadable dev build (`dev_build.blood`, `dev_client_data.blood`, `NamespaceUnits`, `compile --entry ... --out-dir DIR`) | Done | 3 new files + emitter/ir/cli | 1,069 | 1,349 (+469 JS) | 8 suite + 23 projects + 8 CLI (39 checks) | 0 | `f9653e031` |
 | 6C-2 | Config (`BuildConfiguration`, `config_file`, `config_file_schema`, `print_config`, `config_cli`) | Done | 6 new files + compile_cli/cli | 5,193 | ~5,400 | 30 build-config + 54 config-file + 12 CLI (96 checks) | 0 | `55b5c5ef8` |
-| 6D | Local deps (`library_manifest`, `local_resolver`, `dependency_graph`, `source_deps`, `deps_tree`, `deps_cli`) | Done | 7 new files + config/compile/cli | 5,672 | 7,641 | 51 manifest + 14 local + 19 graph + 13 activation + 16 CLI (113 checks) | 0 | (this commit) |
+| 6D | Local deps (`library_manifest`, `local_resolver`, `dependency_graph`, `source_deps`, `deps_tree`, `deps_cli`) | Done | 7 new files + config/compile/cli | 5,672 | 7,641 | 51 manifest + 14 local + 19 graph + 13 activation + 16 CLI (113 checks) | 0 | `659090e5e` |
 | 6E+ | Git/Maven deps, cache (`cache_key`, `compile_cache`, `compilation_session`), watch/server/REPL | Pending | 0 / 10+ | 0 | ~20,000+ | — | — | — |
-| 7 | `crates/bbp-{tables,rt,host,vm}` JS runtime | Pending | 0 / 138 | 0 | 130,603 | — | — | — |
+| 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | (this commit) |
+| 7B–7D | Remaining `crates/bbp-vm` (JS compiler, bytecode VM, builtins, ARM64 JIT, snapshot) | Pending | 3 / 116 | 0 | ~113,953 | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -58,6 +59,10 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 6C-1 | Reloadable dev build `compile -> emit_dev_build_on` (23 real projects, 5 iters after 1 warmup, `--jobs 1` / `--jobs 4`) | **1,140.980 ms** / **920.550 ms** | 204.096 ms / 200.949 ms | 5.59× / 4.58× slower (1.24× `PoolTasks` speedup at 4 slots; `checksum=22567373`; optimization headroom noted) |
 | 6C-2 | Config parse, validate, `#light-cljs/env`, `LIGHT_CLJS`, `--config-merge`, `settings`, `print_config` (54 cases, 50 iters after warmup) | **27.331–27.924 ms** | 27.320–27.520 ms | **0.99–1.02×** (parity; `checksum=14672`) |
 | 6D | `deps.edn` manifest parse + validate (51 cases, 50 iters after warmup) | **2.262 ms** | 3.100 ms | **1.37× faster** (`checksum=2791`) |
+| 7A | `unicode-fold` (all 1,114,112 code points ×2, 5 iters after warmup) | **22.150 ms** | 26.078 ms | **1.18× faster** (`checksum=1241238138992`) |
+| 7A | `float-fmt` (`f64_digits` + `fmt_f64` × 5,000 floats, 5 iters after warmup) | **16.197 ms** | 15.313 ms | **0.95×** (parity; `checksum=192289`) |
+| 7A | `arena-vec` (`IsolateArena` + `ArenaBuf<i64>` 10k push/read/drop × 50 rounds) | 1.400 ms | **0.326 ms** | 4.29× slower (opt headroom; `checksum=2499750000`) |
+| 7A | `jit-call` (1M `@indirect` ARM64 `madd` calls, 5 iters after warmup) | **0.828 ms** | **0.828 ms** | **1.00×** (exact parity; 0.828 ns/call; `checksum=1500001500000`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -682,7 +687,28 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - Splitting read-only maps out of `CycleChecker` and `TreeBuilder` eliminates all `moved_read_param` errors and avoids cloning `metadata_cache` during graph cycle checks and tree rendering.
   - Checked `.pop()` results with `let popped = try v.pop(); assert popped.is_ok()` to satisfy `silent_try_discard` lint cleanly.
 
+- **Stage 7A Details & Verification**:
+  - **Files** (`experiments/blood-cljs/src/bbp/`, 14,231 Blood LOC total + `stage7a_cli.blood` 758 + `gen_bbp_tables.bb` 308 + `stage7a_oracle.bb` 77 + `examples/blood_stage7a_oracle.rs` 1,368):
+    - Generated via `bb experiments/blood-cljs/scripts/gen_bbp_tables.bb`: `tables_unicode_data.blood` (2,776; 22 arrays), `tables_regexp_folds.blood` (687; 4 arrays), `tables_regexp_emoji.blood` (2,671; 7 names + 4 arrays), `tables_regexp_properties.blood` (3,142; 443 properties, 6,399 alias bytes, 44,254 ranges), `tables_export_schema.blood` (1,872; 456 constants + 9 functions, 0 collisions).
+    - Hand-ported `bbp-rt`: `rt_ops.blood` (193), `rt_fmt.blood` (321 — pure-Blood Burger-Dybvig), `rt_pod.blood` (235), `rt_math.blood` (197 — pure-Blood `frexp`/`ldexp`/`round`/`asinh`/`acosh`/`atanh`).
+    - Hand-ported `bbp-host`: `host_sys.blood` (40 — `BbpHostSys` `extern service` + `@indirect`), `host_arena.blood` (394 — `IsolateArena` + `ArenaBuf<T>`), `host_jit.blood` (179 — `MAP_JIT`, W^X `mprotect`, `sys_icache_invalidate`, `SharedCodePool`).
+    - Hand-ported `bbp-vm` leaves: `vm_value.blood` (159 — NaN-boxed `Value` + flat `ValueParts`), `vm_integer.blood` (403 — `BigInt`), `vm_regexp_case.blood` (81).
+    - Tests & CLI: `stage7a_tests.blood` (123), `stage7a_cli.blood` (758), `package.blood` (FFI symbols), `cli.blood` (`stage7a-`).
+  - **Checks**: `blood check --all-errors` ok (2.35 s for all 5 large table files!), `blood test` 98/98 passed, `blood lint` 0 findings, `blood build -o target/blood_cljs` ok, `cargo check` ok, `cargo test -p bbp-host --test leaf_parity` 4/4 passed, `git diff --stat src/ crates/` empty.
+  - **Static profiles (0 nested-enum traps)**:
+    - `bbp.rt.fmt.float_digits`: 1,856 B / 464 insns / frame=992 B / spills=29 / traps=4
+    - `bbp.vm.regexp_case.canonical`: 320 B / 80 insns / frame=16 B / spills=0 / traps=2
+    - `bbp.vm.value.parts`: inlined completely (0 findings)
+    - `bbp.host.arena.IsolateArena.alloc`: 320 B / 80 insns / frame=48 B / spills=0 / traps=0
+    - `bbp.vm.integer.multiply`: inlined completely (0 nested-enum traps)
+  - **Oracle (`stage7a_oracle.bb`)**: **3/3 PASS, 0 diffs** (`tables` 36 lines / 3,432 B, `rt` 842 lines / 34,513 B, `host` 7 lines / 468 B) + 4/4 matching benchmark checksums.
+  - **Stage 7A lessons**:
+    - Baked `const` arrays up to 44,254 `u32` elements (`RANGES`, `EMOJI_FORWARD`) parse and typecheck in 2.35 s wall time in `v0.0.22` and fold directly to `.rodata` (`unicode-fold` beats Rust by 1.18×!).
+    - Shift RHS must match LHS signedness (`i64 << i64`, `u64 << u64`).
+    - Generic `ArenaBuf<T>` with `std.ffi.MutPtr<T>`, `std.mem.size_of<T>()`, and `std.mem.align_of<T>()` compiles cleanly out of the box (marked `@derive(Copy)` since it holds raw pointer handle).
+    - `arena-vec` 4.29× gap vs Rust is due to non-inlined `size_class`/`buf_grow_for` and per-element bounds `assert`s — clean optimization headroom for later.
+
 ## Remaining Work
 
 - Stage 6E: Git/Maven resolvers (or cache/session first: `cache_policy`, `cache_key`, `compile_cache`, `compilation_session`, `parallel_top_level`), and watch/server/REPL modes (`dev_session`, `dev_server`, `dev_watch`, `test_runner`).
-- Stage 7: Port `crates/bbp-{tables,rt,host,vm}` (130,603 LOC) to pure Blood (`MAP_JIT` + `@indirect` pattern from `experiments/blood-systems-eval/src/jit.blood`), replacing any temporary Stage 6 FFI bridge.
+- Stage 7B–7D: Port remaining `crates/bbp-vm` (113,953 LOC across 113 files) to pure Blood (JS lexer/parser/lowering/GSP image, regexp compiler/matcher, bytecode interpreter, builtins, GC, ARM64 JIT, snapshot/fork, direct session), replacing any temporary Stage 6 FFI bridge.
