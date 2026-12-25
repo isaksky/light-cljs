@@ -665,14 +665,16 @@ mod inprocess {
         share_grant: i64,
         wire_mode: i64,
     ) -> u64 {
-        bbp_host::direct::create(
-            image_ptr,
-            image_len,
-            memory_limit,
-            stack_limit,
-            share_grant,
-            wire_mode,
-        )
+        unsafe {
+            bbp_host::direct::create(
+                image_ptr,
+                image_len,
+                memory_limit,
+                stack_limit,
+                share_grant,
+                wire_mode,
+            )
+        }
     }
     pub(super) unsafe fn bbp_chan_release(handle: u64) {
         bbp_host::direct::release(handle);
@@ -695,7 +697,7 @@ mod inprocess {
         p2: *const u8,
         n2: i64,
     ) -> i32 {
-        bbp_host::direct::post_req(handle, p0, n0, p1, n1, p2, n2)
+        unsafe { bbp_host::direct::post_req(handle, p0, n0, p1, n1, p2, n2) }
     }
     pub(super) unsafe fn bbp_chan_wait_rep(handle: u64, timeout_ms: i32) -> i32 {
         bbp_host::direct::wait_rep(handle, timeout_ms)
@@ -709,15 +711,17 @@ mod inprocess {
         out_drops: *mut *const u32,
         out_drop_len: *mut i64,
     ) {
-        bbp_host::direct::read_rep(
-            handle,
-            out_tag,
-            out_used,
-            out_data,
-            out_len,
-            out_drops,
-            out_drop_len,
-        );
+        unsafe {
+            bbp_host::direct::read_rep(
+                handle,
+                out_tag,
+                out_used,
+                out_data,
+                out_len,
+                out_drops,
+                out_drop_len,
+            )
+        };
     }
     pub(super) unsafe fn bbp_chan_consume_rep(handle: u64) {
         bbp_host::direct::consume_rep(handle);
@@ -728,7 +732,7 @@ mod inprocess {
         out_data: *mut *const u8,
         out_len: *mut i64,
     ) {
-        bbp_host::direct::read_abort(handle, out_aborted, out_data, out_len);
+        unsafe { bbp_host::direct::read_abort(handle, out_aborted, out_data, out_len) };
     }
 
     pub(super) fn tag_name(code: i32) -> &'static str {
@@ -1629,7 +1633,9 @@ impl Bbp {
                 let mut aborted = 0i32;
                 let mut msg_ptr = std::ptr::null();
                 let mut msg_len = 0i64;
-                bbp_host::direct::read_abort(channel, &mut aborted, &mut msg_ptr, &mut msg_len);
+                unsafe {
+                    bbp_host::direct::read_abort(channel, &mut aborted, &mut msg_ptr, &mut msg_len)
+                };
                 if aborted != 0 {
                     let reason = if msg_len > 0 {
                         let bytes =

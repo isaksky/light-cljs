@@ -255,7 +255,7 @@ pub fn forward_dispatch(job: &mut crate::source_vm::Job<'_>, mut op: crate::comp
     if !(crate::value::is_object(receiver)) {
         return false;
     }
-    let mut key: crate::value::Value = crate::value::js_hole();
+    let mut key: crate::value::Value;
     let mut direct: bool = ((op == crate::compiler_intrinsics::Intrinsic::NthPath) || (op == crate::compiler_intrinsics::Intrinsic::CountPath));
     if direct {
         if ({ let _a0 = job.heap.intrinsic_keys.sequences.hooks; let _a1: crate::compiler_fields::FieldPosition = *(&job.heap.intrinsic_keys.fields.program); crate::compiler_fields::field_value(job.heap, _a0, &_a1) } != job.heap.intrinsic_keys.sequences.extended) {

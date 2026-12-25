@@ -1175,9 +1175,9 @@ pub fn index_of(heap: &mut crate::source_vm::Heap, mut s: crate::value::Value, m
     let mut hs: crate::source_vm::Str = { let _a0 = ((crate::value::sid(s)) as i64); crate::source_vm::header(&*(heap), _a0) };
     let mut ht: crate::source_vm::Str = { let _a1 = ((crate::value::sid(t)) as i64); crate::source_vm::header(&*(heap), _a1) };
     let mut quantum: i64 = crate::gs_std_std::min__i64(scan_quantum(), ((heap.limits.work).wrapping_sub(heap.work)).wrapping_add(1i64));
-    let mut p: i64 = -1i64;
-    let mut next: i64 = from;
-    let mut work: i64 = 0i64;
+    let mut p: i64;
+    let mut next: i64;
+    let mut work: i64;
     if hs.wide {
         if ht.wide {
             { let (_ma2_0, _ma2_1, _ma2_2) = find_units__u16_u16(crate::source_vm::wide_run(&*(heap), hs), crate::source_vm::wide_run(&*(heap), ht), from, quantum); p = _ma2_0; next = _ma2_1; work = _ma2_2; }

@@ -189,7 +189,7 @@ pub fn emit_branches(p: &mut crate::regexp_parse::Parser, first: i64, reverse: b
             break;
         }
         if (((item.kind == crate::regexp_parse::Atom::Group) || (item.kind == crate::regexp_parse::Atom::Look)) || (item.kind == crate::regexp_parse::Atom::Behind)) {
-            let mut close_id: i64 = 0i64;
+            let mut close_id: i64;
             let mut child_reverse: bool = rev;
             if (item.kind == crate::regexp_parse::Atom::Group) {
                 close_id = item.b;

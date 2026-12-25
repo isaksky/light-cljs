@@ -407,7 +407,7 @@ pub fn decode(job: &mut crate::source_vm::Job<'_>, mut b: crate::realm::Builtin,
         },
         8i64 => {
             let mut row: i64 = ((f.number) as i64);
-            if ((((row < 0i64) || (row >= bbp_rt::idx_nobc(&((*cell_base.get_mut()).ends)[..], (6i64) as usize))) || (row >= ((job.heap.nodes).len() as i64))) || ((crate::source_vm::node(&*(job.heap), row).kind != 2i8) && (crate::source_vm::node(&*(job.heap), row).kind != 4i8))) {
+            if ((((row < 0i64) || (row >= bbp_rt::idx_nobc(&(cell_base.get().ends)[..], (6i64) as usize))) || (row >= ((job.heap.nodes).len() as i64))) || ((crate::source_vm::node(&*(job.heap), row).kind != 2i8) && (crate::source_vm::node(&*(job.heap), row).kind != 4i8))) {
                 return cell_fail(job, b, b"a cell value does not import" as &[u8]);
             }
             return crate::value::object(row);
@@ -503,7 +503,7 @@ pub fn decode_callable(job: &mut crate::source_vm::Job<'_>, mut b: crate::realm:
     if (held >= 0i64) {
         return crate::value::object(held);
     }
-    if ((*cell_base.get_mut()).base <= 0i64) {
+    if (cell_base.get().base <= 0i64) {
         return owner_fail(job, b, 4i64);
     }
     if !job.can_write_code {
@@ -758,7 +758,7 @@ pub fn form_unshareable(heap: &mut crate::source_vm::Heap, roots: &[crate::value
 }
 
 pub fn callable_unshareable(heap: &mut crate::source_vm::Heap, roots: &[crate::value::Value], atoms: &mut bbp_rt::ArenaVec<i64>, closures: &mut bbp_rt::ArenaVec<i64>) -> &'static [u8] {
-    let mut floor: i64 = bbp_rt::idx_nobc(&((*cell_base.get_mut()).ends)[..], (6i64) as usize);
+    let mut floor: i64 = bbp_rt::idx_nobc(&(cell_base.get().ends)[..], (6i64) as usize);
     let mut marks: bbp_rt::ArenaVec<bool> = bbp_rt::ArenaVec::new();
     { let _rn0 = (((heap.nodes).len() as i64)) as usize; let _rv1 = false; (marks).resize_with_val(_rn0, _rv1) };
     let mut work: bbp_rt::ArenaVec<crate::value::Value> = bbp_rt::ArenaVec::new();
@@ -1002,12 +1002,12 @@ pub fn reaches_function(heap: &mut crate::source_vm::Heap, mut v: crate::value::
 
 pub fn encode_callable(heap: &mut crate::source_vm::Heap, rows: &[crate::source_vm::CellRow], mut v: crate::value::Value, failure: &mut i64, stored: &mut bbp_rt::ArenaVec<i64>, places: &[i64], publication: i64) -> (crate::cell_owner::Flat, bool) {
     (stored).clear();
-    if ((*cell_base.get_mut()).base <= 0i64) {
+    if (cell_base.get().base <= 0i64) {
         *failure = 4i64;
         return (crate::cell_owner::Flat { kind: 0i64, number: 0.0f64, identity: 0i64, data: bbp_rt::ArenaVec::new(), root: 0i64, nodes: bbp_rt::ArenaVec::new(), }, false);
     }
     let mut n: crate::source_vm::Node = { let _a0 = ((crate::value::id(v)) as i64); *(crate::source_vm::node(&*(heap), _a0)) };
-    if (((crate::value::id(v)) as i64) < bbp_rt::idx_nobc(&((*cell_base.get_mut()).ends)[..], (6i64) as usize)) {
+    if (((crate::value::id(v)) as i64) < bbp_rt::idx_nobc(&(cell_base.get().ends)[..], (6i64) as usize)) {
         if ((n.kind != 2i8) && (n.kind != 4i8)) {
             *failure = 5i64;
             return (crate::cell_owner::Flat { kind: 0i64, number: 0.0f64, identity: 0i64, data: bbp_rt::ArenaVec::new(), root: 0i64, nodes: bbp_rt::ArenaVec::new(), }, false);
@@ -1079,7 +1079,7 @@ pub fn expected(job: &mut crate::source_vm::Job<'_>, mut v: crate::value::Value)
     
     if crate::value::is_object(v) {
         let mut n: crate::source_vm::Node = { let _a0 = ((crate::value::id(v)) as i64); *(crate::source_vm::node(&*(job.heap), _a0)) };
-        if ((((crate::value::id(v)) as i64) < bbp_rt::idx_nobc(&((*cell_base.get_mut()).ends)[..], (6i64) as usize)) && ((n.kind == 2i8) || (n.kind == 4i8))) {
+        if ((((crate::value::id(v)) as i64) < bbp_rt::idx_nobc(&(cell_base.get().ends)[..], (6i64) as usize)) && ((n.kind == 2i8) || (n.kind == 4i8))) {
             return crate::cell_owner::Flat { kind: 8i64, number: ((crate::value::id(v)) as f64), identity: 0i64, data: bbp_rt::ArenaVec::new(), root: 0i64, nodes: bbp_rt::ArenaVec::new(), };
         }
         if (n.kind == 10i8) {
@@ -1144,7 +1144,7 @@ pub fn constructible(heap: &mut crate::source_vm::Heap, mut f: crate::value::Val
 pub fn swap_step(job: &mut crate::source_vm::Job<'_>, mut frame: crate::source_vm::Frame, mut b: crate::realm::Builtin) {
     
     let mut at: i64 = (((job.frames).len() as i64)).wrapping_sub(1i64);
-    let mut r: crate::value::Value = crate::value::js_undefined();
+    let mut r: crate::value::Value;
     if (frame.pc == 0i64) {
         let mut old: crate::value::Value = { let _a0 = frame.input; load(job, b, _a0) };
         if (job.heap.fault != crate::source_vm::Fault::None) {

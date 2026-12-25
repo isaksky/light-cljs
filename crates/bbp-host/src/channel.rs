@@ -43,13 +43,11 @@ fn cpu_relax() {
 
 fn spin_duration_default() -> Duration {
     let mut us = DEFAULT_SPIN_US;
-    if let Ok(env) = std::env::var("BBP_SPIN_US") {
-        if let Ok(parsed) = env.trim().parse::<u64>() {
-            if parsed <= 10_000 {
+    if let Ok(env) = std::env::var("BBP_SPIN_US")
+        && let Ok(parsed) = env.trim().parse::<u64>()
+            && parsed <= 10_000 {
                 us = parsed;
             }
-        }
-    }
     Duration::from_micros(us)
 }
 
@@ -205,7 +203,9 @@ pub fn close(handle: u64, wait_ms: i32, cancel_now: i32) {
     }
 }
 
-pub fn post_req(
+/// # Safety
+/// The channel must be live and the input buffers readable for their supplied lengths.
+pub unsafe fn post_req(
     handle: u64,
     p0: *const u8,
     n0: i64,
@@ -328,6 +328,8 @@ pub fn wait_rep(handle: u64, timeout_ms: i32) -> i32 {
     res
 }
 
+/// # Safety
+/// The handle must be live and outputs writable. Read the reply before consuming it.
 pub unsafe fn read_rep(
     handle: u64,
     out_tag: *mut i32,
@@ -366,6 +368,8 @@ pub fn consume_rep(handle: u64) {
     }
 }
 
+/// # Safety
+/// The handle must be live and outputs writable. Read the message before release.
 pub unsafe fn read_abort(
     handle: u64,
     out_aborted: *mut i32,
@@ -584,7 +588,9 @@ pub extern "C" fn bbp_rt_chan_is_cancelled(handle: u64) -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_chan_push_drops(handle: u64, raw: *const u8, raw_len: usize) {
+/// # Safety
+/// The channel must be live and the input buffers readable for their supplied lengths.
+pub unsafe extern "C" fn bbp_rt_chan_push_drops(handle: u64, raw: *const u8, raw_len: usize) {
     let count = raw_len / 4;
     if handle == 0 || count == 0 {
         return;
@@ -596,7 +602,7 @@ pub extern "C" fn bbp_rt_chan_push_drops(handle: u64, raw: *const u8, raw_len: u
     }
     let payloads = unsafe { &mut *ch.payloads.get() };
     let bytes = unsafe { slice::from_raw_parts(raw, count * 4) };
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         payloads
             .drop_buf
             .push(u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -604,7 +610,9 @@ pub extern "C" fn bbp_rt_chan_push_drops(handle: u64, raw: *const u8, raw_len: u
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_chan_send_rep(
+/// # Safety
+/// The channel must be live and the input buffers readable for their supplied lengths.
+pub unsafe extern "C" fn bbp_rt_chan_send_rep(
     handle: u64,
     tag: i64,
     data: *const u8,
@@ -717,7 +725,9 @@ pub extern "C" fn bbp_rt_chan_skip_req(handle: u64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_chan_worker_exited(
+/// # Safety
+/// The channel must be live and the input buffers readable for their supplied lengths.
+pub unsafe extern "C" fn bbp_rt_chan_worker_exited(
     handle: u64,
     ok: bool,
     reason: *const u8,
@@ -770,7 +780,7 @@ pub fn spawn_worker(chan: u64) -> Result<i64, String> {
             }));
             match outcome {
                 Ok(()) => {
-                    bbp_rt_chan_worker_exited(chan, true, ptr::null(), 0);
+                    unsafe { bbp_rt_chan_worker_exited(chan, true, ptr::null(), 0) };
                 }
                 Err(payload) => {
                     let msg = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -780,7 +790,7 @@ pub fn spawn_worker(chan: u64) -> Result<i64, String> {
                     } else {
                         "BBP Rust worker panicked".to_owned()
                     };
-                    bbp_rt_chan_worker_exited(chan, false, msg.as_ptr(), msg.len());
+                    unsafe { bbp_rt_chan_worker_exited(chan, false, msg.as_ptr(), msg.len()) };
                 }
             }
         })

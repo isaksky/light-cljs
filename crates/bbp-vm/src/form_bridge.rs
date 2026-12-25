@@ -915,7 +915,7 @@ pub fn key_class(g: &Graph, m: &mut Merging, id: i64) -> u64 {
         return m.class[(id) as usize];
     }
     let mut count: i64 = run_count(g, &*(m), id);
-    let mut h: u64 = 0u64;
+    let mut h: u64;
     if ((n.tag == 6i64) || (n.tag == 7i64)) {
         h = 38654705664u64;
         for i in 0i64..(count) {

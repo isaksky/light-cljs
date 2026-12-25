@@ -108,8 +108,8 @@ impl<T> GlobalCell<T> {
     }
 
     #[inline(always)]
-    pub fn get_mut(&self) -> &mut T {
-        unsafe { &mut *self.0.get() }
+    pub fn as_ptr(&self) -> *mut T {
+        self.0.get()
     }
 
     #[inline(always)]

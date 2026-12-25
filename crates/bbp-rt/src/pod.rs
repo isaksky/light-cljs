@@ -90,7 +90,7 @@ pub fn from_bytes<T: Pod>(data: &[u8]) -> (ArenaVec<T>, bool) {
     if elem_size == 0 {
         return (ArenaVec::new(), true);
     }
-    if rest.len() % elem_size != 0 {
+    if !rest.len().is_multiple_of(elem_size) {
         return (ArenaVec::new(), false);
     }
     let count = rest.len() / elem_size;
@@ -122,7 +122,7 @@ pub fn index_of<T>(base: &[T], elem: &T) -> i64 {
     }
     let b = base.as_ptr() as usize;
     let p = elem as *const T as usize;
-    if p < b || p >= b + base.len() * sz || (p - b) % sz != 0 {
+    if p < b || p >= b + core::mem::size_of_val(base) || !(p - b).is_multiple_of(sz) {
         goose_abort(b"index_of element not in array");
     }
     ((p - b) / sz) as i64
@@ -139,9 +139,9 @@ pub fn range_index<T>(base: &[T], sub: &[T]) -> i64 {
     }
     let b = base.as_ptr() as usize;
     let p = sub.as_ptr() as usize;
-    let end = p + sub.len() * sz;
-    let base_end = b + base.len() * sz;
-    if p < b || end > base_end || (p - b) % sz != 0 {
+    let end = p + core::mem::size_of_val(sub);
+    let base_end = b + core::mem::size_of_val(base);
+    if p < b || end > base_end || !(p - b).is_multiple_of(sz) {
         goose_abort(b"range_index slice not in array");
     }
     ((p - b) / sz) as i64

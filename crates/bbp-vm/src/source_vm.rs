@@ -6334,8 +6334,8 @@ pub fn boundary_detail(owner: &mut Job<'_>, mut frame: Frame) {
 }
 
 pub fn format_native(out: &mut bbp_rt::ArenaVec<u8>, mut n: Native) {
-    let mut prefix: &[u8] = b"" as &[u8];
-    let mut which: crate::realm::Builtin = crate::realm::Builtin::Retired;
+    let mut prefix: &[u8];
+    let mut which: crate::realm::Builtin;
     let mut has_construct: bool = false;
     let mut construct: bool = false;
     match n {
@@ -10386,7 +10386,7 @@ pub fn traversal_order(heap: &mut Heap, mut n: Node, order: &mut bbp_rt::ArenaVe
         let mut r: crate::value::Value = if (routes >= 0i64) {
             { let _a2 = (routes).wrapping_add(i); slot(&*(heap), _a2) }
         } else { crate::value::js_undefined() };
-        let mut h: u32 = 0u32;
+        let mut h: u32;
         if crate::value::is_number(r) {
             h = route_word(r);
         } else {
@@ -11848,7 +11848,7 @@ pub fn delete_property(heap: &mut Heap, mut object: crate::value::Value, mut k: 
             if (heap.fault != Fault::None) {
                 return false;
             }
-            let mut deleted: bool = false;
+            let mut deleted: bool;
             if !(crate::value::is_hole(object_element(&*(heap), o, i))) {
                 if !(charge(heap, 1i64)) {
                     return false;
@@ -12526,7 +12526,7 @@ pub fn receiver_set(job: &mut Job<'_>, mut base: crate::value::Value, mut k: cra
     if (job.heap.fault != Fault::None) {
         return (crate::value::js_undefined(), false);
     }
-    let mut ok: bool = false;
+    let mut ok: bool;
     if own.found {
         if crate::realm::is_pending(own.value) {
             crate::realm::pending_fault(job.heap, key);
@@ -12734,7 +12734,7 @@ pub fn shaped_object(h: &mut Heap, shape: u32, fields: &[crate::value::Value], m
 
 pub fn construct_builtin(job: &mut Job<'_>, mut b: crate::realm::Builtin, mut f: crate::value::Value, mut nt: crate::value::Value, base: i64, mut proto: crate::value::Value) {
     
-    let mut value: crate::value::Value = crate::value::js_undefined();
+    let mut value: crate::value::Value;
     match b {
         crate::realm::Builtin::ArrayBuffer | crate::realm::Builtin::DataView | crate::realm::Builtin::Int8Array | crate::realm::Builtin::Uint8Array | crate::realm::Builtin::Uint8ClampedArray | crate::realm::Builtin::Int16Array | crate::realm::Builtin::Uint16Array | crate::realm::Builtin::Int32Array | crate::realm::Builtin::Uint32Array | crate::realm::Builtin::Float32Array | crate::realm::Builtin::Float64Array | crate::realm::Builtin::BigInt64Array | crate::realm::Builtin::BigUint64Array => {
             crate::buffers::construct_binary(job, b, base, proto);
@@ -12904,7 +12904,7 @@ pub fn convert_step(job: &mut Job<'_>, mut frame: Frame, mut hint: Hint, finish:
         crate::realm::type_error(job, b"cannot convert object to primitive value" as &[u8]);
         return;
     }
-    let mut m: crate::value::Value = crate::value::js_undefined();
+    let mut m: crate::value::Value;
     if (frame.pc == 2i64) {
         m = (job.operands).pop_nobc();
         job.frames[(at) as usize].pc = 0i64;
@@ -13784,7 +13784,7 @@ pub fn dispatch_from__Portable_MeteredTrue(job: &mut Job<'_>, allowance: i64, lo
     
     
     let mut inline_calls: bool = job.inline_calls;
-    let mut metered: bool = false;
+    let mut metered: bool;
     {
         {
             metered = true;
@@ -13816,7 +13816,7 @@ pub fn dispatch_from__Portable_MeteredTrue(job: &mut Job<'_>, allowance: i64, lo
         let mut checked: bool = (((((job.operands).len() as i64)).wrapping_sub(ob) != depth) || (((((job.locals).len() as i64)).wrapping_add(ob)).wrapping_add(((job.heap.code.heights[(init_fid) as usize]) as i64)) > job.heap.limits.stack));
         let mut ran: i64 = 0i64;
         let mut left: i64 = fuel(&*(job), allowance, used);
-        let mut at: i64 = pc;
+        let mut at: i64;
         let mut named_miss: bool = false;
         if ((((((inline_calls && entered) && (pc == ((f.start) as i64))) && !(checked)) && (left > 0i64)) && (((job.operands).len() as i64) == ob)) && (memo.active || ((top > 0i64) && (job.frames[((top).wrapping_sub(1i64)) as usize].function == init_fid)))) {
             let mut cached: crate::value::Value = crate::recursive_calls::reuse_call(memo, &*(job), top, &f);
@@ -13838,7 +13838,7 @@ pub fn dispatch_from__Portable_MeteredTrue(job: &mut Job<'_>, allowance: i64, lo
         }
         loop {
             if (ran >= left) {
-                let mut ok: bool = false;
+                let mut ok: bool;
                 { let (_ma2_0, _ma2_1, _ma2_2, _ma2_3) = refill_fuel(job, top, pc, allowance, ran, used); ok = _ma2_0; ran = _ma2_1; used = _ma2_2; left = _ma2_3; }
                 if !(ok) {
                     return used;
@@ -13848,7 +13848,7 @@ pub fn dispatch_from__Portable_MeteredTrue(job: &mut Job<'_>, allowance: i64, lo
             ran = (ran).wrapping_add(1i64);
             let mut op: Ins = job.heap.code.ins[(at) as usize];
             if guarded {
-                let mut ok: bool = false;
+                let mut ok: bool;
                 { let (_ma3_0, _ma3_1, _ma3_2, _ma3_3) = check_guarded(job, memo, op, top, at, ob, &f, checked, guarded, ran, used); ok = _ma3_0; guarded = _ma3_1; ran = _ma3_2; used = _ma3_3; }
                 if !(ok) {
                     break;
@@ -14493,11 +14493,11 @@ pub fn dispatch_from__Portable_MeteredTrue(job: &mut Job<'_>, allowance: i64, lo
                 Ins::Return => {
                     let mut v: crate::value::Value = (job.operands).pop_checked();
                     if (((fast_depth > 0i64) && !(memo.active)) && ((((job.handlers).len() as i64) == 0i64) || (job.handlers[((((job.handlers).len() as i64)).wrapping_sub(1i64)) as usize].frame < top))) {
-                        let mut caller_fid: i64 = 0i64;
-                        let mut caller_pc: i64 = 0i64;
-                        let mut caller_lb: i64 = 0i64;
-                        let mut caller_ob: i64 = 0i64;
-                        let mut caller_fn: crate::value::Value = crate::value::js_undefined();
+                        let mut caller_fid: i64;
+                        let mut caller_pc: i64;
+                        let mut caller_lb: i64;
+                        let mut caller_ob: i64;
+                        let mut caller_fn: crate::value::Value;
                         {
                             let caller: &mut Frame = &mut job.frames[((top).wrapping_sub(1i64)) as usize];
                             caller_fid = caller.function;
@@ -14547,7 +14547,7 @@ pub fn dispatch_from__Portable_MeteredTrue(job: &mut Job<'_>, allowance: i64, lo
                                         let mut callee_fid: i64 = ((tnode.function) as i64);
                                         let mut first: i64 = (base).wrapping_add(1i64);
                                         if ((inline_calls && ((left).wrapping_sub(ran) > 0i64)) && call_jit_hot(backend, &*(job), callee_fid, argc)) {
-                                            let mut hit: bool = false;
+                                            let mut hit: bool;
                                             { let (_ma50_0, _ma50_1, _ma50_2, _ma50_3) = { let _a51 = crate::value::js_undefined(); run_prepared_call(backend, job, top, pc, target, _a51, first, base, allowance, ran, used) }; hit = _ma50_0; ran = _ma50_1; used = _ma50_2; left = _ma50_3; }
                                             if hit {
                                                 let mut site: i64 = { let _a52 = (left).wrapping_sub(ran); fragment_ready(backend, pc, _a52) };
@@ -14657,7 +14657,7 @@ pub fn dispatch_from__Portable_MeteredTrue(job: &mut Job<'_>, allowance: i64, lo
                                         let mut callee_fid: i64 = ((tnode.function) as i64);
                                         let mut n_argc: i64 = (((job.operands).len() as i64)).wrapping_sub(first);
                                         if ((inline_calls && ((left).wrapping_sub(ran) > 0i64)) && call_jit_hot(backend, &*(job), callee_fid, n_argc)) {
-                                            let mut hit: bool = false;
+                                            let mut hit: bool;
                                             { let (_ma62_0, _ma62_1, _ma62_2, _ma62_3) = run_prepared_call(backend, job, top, pc, target, receiver, first, base, allowance, ran, used); hit = _ma62_0; ran = _ma62_1; used = _ma62_2; left = _ma62_3; }
                                             if hit {
                                                 let mut site: i64 = { let _a63 = (left).wrapping_sub(ran); fragment_ready(backend, pc, _a63) };
@@ -19847,7 +19847,7 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
         let mut checked: bool = (((((job.operands).len() as i64)).wrapping_sub(ob) != depth) || (((((job.locals).len() as i64)).wrapping_add(ob)).wrapping_add(((job.heap.code.heights[(init_fid) as usize]) as i64)) > job.heap.limits.stack));
         let mut ran: i64 = 0i64;
         let mut left: i64 = fuel(&*(job), allowance, used);
-        let mut at: i64 = pc;
+        let mut at: i64;
         let mut named_miss: bool = false;
         if ((((((inline_calls && entered) && (pc == ((f.start) as i64))) && !(checked)) && (left > 0i64)) && (((job.operands).len() as i64) == ob)) && (memo.active || ((top > 0i64) && (job.frames[((top).wrapping_sub(1i64)) as usize].function == init_fid)))) {
             let mut cached: crate::value::Value = crate::recursive_calls::reuse_call(memo, &*(job), top, &f);
@@ -19885,7 +19885,7 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
         }
         loop {
             if (ran >= left) {
-                let mut ok: bool = false;
+                let mut ok: bool;
                 { let (_ma2_0, _ma2_1, _ma2_2, _ma2_3) = refill_fuel(job, top, pc, allowance, ran, used); ok = _ma2_0; ran = _ma2_1; used = _ma2_2; left = _ma2_3; }
                 if !(ok) {
                     return used;
@@ -19895,7 +19895,7 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
             ran = (ran).wrapping_add(1i64);
             let mut op: Ins = job.heap.code.ins[(at) as usize];
             if guarded {
-                let mut ok: bool = false;
+                let mut ok: bool;
                 { let (_ma3_0, _ma3_1, _ma3_2, _ma3_3) = check_guarded(job, memo, op, top, at, ob, &f, checked, guarded, ran, used); ok = _ma3_0; guarded = _ma3_1; ran = _ma3_2; used = _ma3_3; }
                 if !(ok) {
                     break;
@@ -20519,7 +20519,7 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
                             if (((advanced == 0i64) && inline_calls) && !(guarded)) {
                                 {
                                     if (((((backend.method_enabled && (((job.operands).len() as i64) == ob)) && (job.protected_nodes == 0i64)) && !(crate::value::is_object(job.root_receiver))) && crate::value::is_undefined(job.frames[(top) as usize].input)) && ((((job.handlers).len() as i64) == 0i64) || (job.handlers[((((job.handlers).len() as i64)).wrapping_sub(1i64)) as usize].frame < top))) {
-                                        let mut osr_hit: bool = false;
+                                        let mut osr_hit: bool;
                                         { let (_ma44_0, _ma44_1, _ma44_2, _ma44_3) = { let _a45 = job.frames[(top) as usize].function; let _a46 = (pc).wrapping_sub(((f.start) as i64)); crate::jit_method_rt::method_try_osr(backend, job, loop_owner, top, _a45, _a46, allowance, ran, used, left) }; osr_hit = _ma44_0; ran = _ma44_1; used = _ma44_2; left = _ma44_3; }
                                         if osr_hit {
                                             break;
@@ -20549,11 +20549,11 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
                 Ins::Return => {
                     let mut v: crate::value::Value = (job.operands).pop_checked();
                     if (((fast_depth > 0i64) && !(memo.active)) && ((((job.handlers).len() as i64) == 0i64) || (job.handlers[((((job.handlers).len() as i64)).wrapping_sub(1i64)) as usize].frame < top))) {
-                        let mut caller_fid: i64 = 0i64;
-                        let mut caller_pc: i64 = 0i64;
-                        let mut caller_lb: i64 = 0i64;
-                        let mut caller_ob: i64 = 0i64;
-                        let mut caller_fn: crate::value::Value = crate::value::js_undefined();
+                        let mut caller_fid: i64;
+                        let mut caller_pc: i64;
+                        let mut caller_lb: i64;
+                        let mut caller_ob: i64;
+                        let mut caller_fn: crate::value::Value;
                         {
                             let caller: &mut Frame = &mut job.frames[((top).wrapping_sub(1i64)) as usize];
                             caller_fid = caller.function;
@@ -20605,7 +20605,7 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
                                         {
                                             if (((inline_calls && ((left).wrapping_sub(ran) > 0i64)) && (job.protected_nodes == 0i64)) && !(crate::value::is_object(job.root_receiver))) {
                                                 if job.heap.code.aot_enabled {
-                                                    let mut aot_hit: bool = false;
+                                                    let mut aot_hit: bool;
                                                     { let (_ma53_0, _ma53_1, _ma53_2, _ma53_3) = { let _a54 = crate::value::js_undefined(); crate::aot_services::aot_try_call(backend, job, loop_owner, top, pc, target, _a54, first, base, allowance, ran, used, left) }; aot_hit = _ma53_0; ran = _ma53_1; used = _ma53_2; left = _ma53_3; }
                                                     if aot_hit {
                                                         if ((((((job.status != crate::vm::Status::Ready) || job.effect_pending) || !(crate::value::is_hole(job.aot_exc))) || (((job.frames).len() as i64) != (top).wrapping_add(1i64))) || (job.frames[(top) as usize].pc != pc)) || (((job.operands).len() as i64) != (base).wrapping_add(1i64))) {
@@ -20619,7 +20619,7 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
                                                     }
                                                 }
                                                 if backend.method_enabled {
-                                                    let mut mj_hit: bool = false;
+                                                    let mut mj_hit: bool;
                                                     { let (_ma57_0, _ma57_1, _ma57_2, _ma57_3) = { let _a58 = crate::value::js_undefined(); crate::jit_method_rt::method_try_call(backend, job, loop_owner, top, pc, target, _a58, first, base, allowance, ran, used, left) }; mj_hit = _ma57_0; ran = _ma57_1; used = _ma57_2; left = _ma57_3; }
                                                     if mj_hit {
                                                         if ((((((job.status != crate::vm::Status::Ready) || job.effect_pending) || !(crate::value::is_hole(job.aot_exc))) || (((job.frames).len() as i64) != (top).wrapping_add(1i64))) || (job.frames[(top) as usize].pc != pc)) || (((job.operands).len() as i64) != (base).wrapping_add(1i64))) {
@@ -20635,7 +20635,7 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
                                             }
                                         }
                                         if ((inline_calls && ((left).wrapping_sub(ran) > 0i64)) && crate::jit_calls::call_jit_hot(backend, &*(job), callee_fid, argc)) {
-                                            let mut hit: bool = false;
+                                            let mut hit: bool;
                                             { let (_ma61_0, _ma61_1, _ma61_2, _ma61_3) = { let _a62 = crate::value::js_undefined(); crate::jit_calls::run_prepared_call(backend, job, top, pc, target, _a62, first, base, allowance, ran, used) }; hit = _ma61_0; ran = _ma61_1; used = _ma61_2; left = _ma61_3; }
                                             if hit {
                                                 let mut site: i64 = { let _a63 = (left).wrapping_sub(ran); crate::jit_fragments::fragment_ready(backend, pc, _a63) };
@@ -20747,7 +20747,7 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
                                         {
                                             if (((inline_calls && ((left).wrapping_sub(ran) > 0i64)) && (job.protected_nodes == 0i64)) && !(crate::value::is_object(job.root_receiver))) {
                                                 if job.heap.code.aot_enabled {
-                                                    let mut aot_hit: bool = false;
+                                                    let mut aot_hit: bool;
                                                     { let (_ma73_0, _ma73_1, _ma73_2, _ma73_3) = crate::aot_services::aot_try_call(backend, job, loop_owner, top, pc, target, receiver, first, base, allowance, ran, used, left); aot_hit = _ma73_0; ran = _ma73_1; used = _ma73_2; left = _ma73_3; }
                                                     if aot_hit {
                                                         if ((((((job.status != crate::vm::Status::Ready) || job.effect_pending) || !(crate::value::is_hole(job.aot_exc))) || (((job.frames).len() as i64) != (top).wrapping_add(1i64))) || (job.frames[(top) as usize].pc != pc)) || (((job.operands).len() as i64) != (base).wrapping_add(1i64))) {
@@ -20761,7 +20761,7 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
                                                     }
                                                 }
                                                 if backend.method_enabled {
-                                                    let mut mj_hit: bool = false;
+                                                    let mut mj_hit: bool;
                                                     { let (_ma76_0, _ma76_1, _ma76_2, _ma76_3) = crate::jit_method_rt::method_try_call(backend, job, loop_owner, top, pc, target, receiver, first, base, allowance, ran, used, left); mj_hit = _ma76_0; ran = _ma76_1; used = _ma76_2; left = _ma76_3; }
                                                     if mj_hit {
                                                         if ((((((job.status != crate::vm::Status::Ready) || job.effect_pending) || !(crate::value::is_hole(job.aot_exc))) || (((job.frames).len() as i64) != (top).wrapping_add(1i64))) || (job.frames[(top) as usize].pc != pc)) || (((job.operands).len() as i64) != (base).wrapping_add(1i64))) {
@@ -20777,7 +20777,7 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
                                             }
                                         }
                                         if ((inline_calls && ((left).wrapping_sub(ran) > 0i64)) && crate::jit_calls::call_jit_hot(backend, &*(job), callee_fid, n_argc)) {
-                                            let mut hit: bool = false;
+                                            let mut hit: bool;
                                             { let (_ma79_0, _ma79_1, _ma79_2, _ma79_3) = crate::jit_calls::run_prepared_call(backend, job, top, pc, target, receiver, first, base, allowance, ran, used); hit = _ma79_0; ran = _ma79_1; used = _ma79_2; left = _ma79_3; }
                                             if hit {
                                                 let mut site: i64 = { let _a80 = (left).wrapping_sub(ran); crate::jit_fragments::fragment_ready(backend, pc, _a80) };
@@ -21205,7 +21205,7 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
     
     
     let mut inline_calls: bool = job.inline_calls;
-    let mut metered: bool = false;
+    let mut metered: bool;
     {
         {
             metered = true;
@@ -21237,7 +21237,7 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
         let mut checked: bool = (((((job.operands).len() as i64)).wrapping_sub(ob) != depth) || (((((job.locals).len() as i64)).wrapping_add(ob)).wrapping_add(((job.heap.code.heights[(init_fid) as usize]) as i64)) > job.heap.limits.stack));
         let mut ran: i64 = 0i64;
         let mut left: i64 = fuel(&*(job), allowance, used);
-        let mut at: i64 = pc;
+        let mut at: i64;
         let mut named_miss: bool = false;
         if ((((((inline_calls && entered) && (pc == ((f.start) as i64))) && !(checked)) && (left > 0i64)) && (((job.operands).len() as i64) == ob)) && (memo.active || ((top > 0i64) && (job.frames[((top).wrapping_sub(1i64)) as usize].function == init_fid)))) {
             let mut cached: crate::value::Value = crate::recursive_calls::reuse_call(memo, &*(job), top, &f);
@@ -21275,7 +21275,7 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
         }
         loop {
             if (ran >= left) {
-                let mut ok: bool = false;
+                let mut ok: bool;
                 { let (_ma2_0, _ma2_1, _ma2_2, _ma2_3) = refill_fuel(job, top, pc, allowance, ran, used); ok = _ma2_0; ran = _ma2_1; used = _ma2_2; left = _ma2_3; }
                 if !(ok) {
                     return used;
@@ -21285,7 +21285,7 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
             ran = (ran).wrapping_add(1i64);
             let mut op: Ins = job.heap.code.ins[(at) as usize];
             if guarded {
-                let mut ok: bool = false;
+                let mut ok: bool;
                 { let (_ma3_0, _ma3_1, _ma3_2, _ma3_3) = check_guarded(job, memo, op, top, at, ob, &f, checked, guarded, ran, used); ok = _ma3_0; guarded = _ma3_1; ran = _ma3_2; used = _ma3_3; }
                 if !(ok) {
                     break;
@@ -21909,7 +21909,7 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
                             if (((advanced == 0i64) && inline_calls) && !(guarded)) {
                                 {
                                     if ((((((!(metered) && backend.method_enabled) && (((job.operands).len() as i64) == ob)) && (job.protected_nodes == 0i64)) && !(crate::value::is_object(job.root_receiver))) && crate::value::is_undefined(job.frames[(top) as usize].input)) && ((((job.handlers).len() as i64) == 0i64) || (job.handlers[((((job.handlers).len() as i64)).wrapping_sub(1i64)) as usize].frame < top))) {
-                                        let mut osr_hit: bool = false;
+                                        let mut osr_hit: bool;
                                         { let (_ma44_0, _ma44_1, _ma44_2, _ma44_3) = { let _a45 = job.frames[(top) as usize].function; let _a46 = (pc).wrapping_sub(((f.start) as i64)); crate::jit_method_rt::method_try_osr(backend, job, loop_owner, top, _a45, _a46, allowance, ran, used, left) }; osr_hit = _ma44_0; ran = _ma44_1; used = _ma44_2; left = _ma44_3; }
                                         if osr_hit {
                                             break;
@@ -21939,11 +21939,11 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
                 Ins::Return => {
                     let mut v: crate::value::Value = (job.operands).pop_checked();
                     if (((fast_depth > 0i64) && !(memo.active)) && ((((job.handlers).len() as i64) == 0i64) || (job.handlers[((((job.handlers).len() as i64)).wrapping_sub(1i64)) as usize].frame < top))) {
-                        let mut caller_fid: i64 = 0i64;
-                        let mut caller_pc: i64 = 0i64;
-                        let mut caller_lb: i64 = 0i64;
-                        let mut caller_ob: i64 = 0i64;
-                        let mut caller_fn: crate::value::Value = crate::value::js_undefined();
+                        let mut caller_fid: i64;
+                        let mut caller_pc: i64;
+                        let mut caller_lb: i64;
+                        let mut caller_ob: i64;
+                        let mut caller_fn: crate::value::Value;
                         {
                             let caller: &mut Frame = &mut job.frames[((top).wrapping_sub(1i64)) as usize];
                             caller_fid = caller.function;
@@ -21995,7 +21995,7 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
                                         {
                                             if ((((!(metered) && inline_calls) && ((left).wrapping_sub(ran) > 0i64)) && (job.protected_nodes == 0i64)) && !(crate::value::is_object(job.root_receiver))) {
                                                 if job.heap.code.aot_enabled {
-                                                    let mut aot_hit: bool = false;
+                                                    let mut aot_hit: bool;
                                                     { let (_ma53_0, _ma53_1, _ma53_2, _ma53_3) = { let _a54 = crate::value::js_undefined(); crate::aot_services::aot_try_call(backend, job, loop_owner, top, pc, target, _a54, first, base, allowance, ran, used, left) }; aot_hit = _ma53_0; ran = _ma53_1; used = _ma53_2; left = _ma53_3; }
                                                     if aot_hit {
                                                         if ((((((job.status != crate::vm::Status::Ready) || job.effect_pending) || !(crate::value::is_hole(job.aot_exc))) || (((job.frames).len() as i64) != (top).wrapping_add(1i64))) || (job.frames[(top) as usize].pc != pc)) || (((job.operands).len() as i64) != (base).wrapping_add(1i64))) {
@@ -22009,7 +22009,7 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
                                                     }
                                                 }
                                                 if backend.method_enabled {
-                                                    let mut mj_hit: bool = false;
+                                                    let mut mj_hit: bool;
                                                     { let (_ma57_0, _ma57_1, _ma57_2, _ma57_3) = { let _a58 = crate::value::js_undefined(); crate::jit_method_rt::method_try_call(backend, job, loop_owner, top, pc, target, _a58, first, base, allowance, ran, used, left) }; mj_hit = _ma57_0; ran = _ma57_1; used = _ma57_2; left = _ma57_3; }
                                                     if mj_hit {
                                                         if ((((((job.status != crate::vm::Status::Ready) || job.effect_pending) || !(crate::value::is_hole(job.aot_exc))) || (((job.frames).len() as i64) != (top).wrapping_add(1i64))) || (job.frames[(top) as usize].pc != pc)) || (((job.operands).len() as i64) != (base).wrapping_add(1i64))) {
@@ -22025,7 +22025,7 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
                                             }
                                         }
                                         if ((inline_calls && ((left).wrapping_sub(ran) > 0i64)) && crate::jit_calls::call_jit_hot(backend, &*(job), callee_fid, argc)) {
-                                            let mut hit: bool = false;
+                                            let mut hit: bool;
                                             { let (_ma61_0, _ma61_1, _ma61_2, _ma61_3) = { let _a62 = crate::value::js_undefined(); crate::jit_calls::run_prepared_call(backend, job, top, pc, target, _a62, first, base, allowance, ran, used) }; hit = _ma61_0; ran = _ma61_1; used = _ma61_2; left = _ma61_3; }
                                             if hit {
                                                 let mut site: i64 = { let _a63 = (left).wrapping_sub(ran); crate::jit_fragments::fragment_ready(backend, pc, _a63) };
@@ -22137,7 +22137,7 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
                                         {
                                             if ((((!(metered) && inline_calls) && ((left).wrapping_sub(ran) > 0i64)) && (job.protected_nodes == 0i64)) && !(crate::value::is_object(job.root_receiver))) {
                                                 if job.heap.code.aot_enabled {
-                                                    let mut aot_hit: bool = false;
+                                                    let mut aot_hit: bool;
                                                     { let (_ma73_0, _ma73_1, _ma73_2, _ma73_3) = crate::aot_services::aot_try_call(backend, job, loop_owner, top, pc, target, receiver, first, base, allowance, ran, used, left); aot_hit = _ma73_0; ran = _ma73_1; used = _ma73_2; left = _ma73_3; }
                                                     if aot_hit {
                                                         if ((((((job.status != crate::vm::Status::Ready) || job.effect_pending) || !(crate::value::is_hole(job.aot_exc))) || (((job.frames).len() as i64) != (top).wrapping_add(1i64))) || (job.frames[(top) as usize].pc != pc)) || (((job.operands).len() as i64) != (base).wrapping_add(1i64))) {
@@ -22151,7 +22151,7 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
                                                     }
                                                 }
                                                 if backend.method_enabled {
-                                                    let mut mj_hit: bool = false;
+                                                    let mut mj_hit: bool;
                                                     { let (_ma76_0, _ma76_1, _ma76_2, _ma76_3) = crate::jit_method_rt::method_try_call(backend, job, loop_owner, top, pc, target, receiver, first, base, allowance, ran, used, left); mj_hit = _ma76_0; ran = _ma76_1; used = _ma76_2; left = _ma76_3; }
                                                     if mj_hit {
                                                         if ((((((job.status != crate::vm::Status::Ready) || job.effect_pending) || !(crate::value::is_hole(job.aot_exc))) || (((job.frames).len() as i64) != (top).wrapping_add(1i64))) || (job.frames[(top) as usize].pc != pc)) || (((job.operands).len() as i64) != (base).wrapping_add(1i64))) {
@@ -22167,7 +22167,7 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
                                             }
                                         }
                                         if ((inline_calls && ((left).wrapping_sub(ran) > 0i64)) && crate::jit_calls::call_jit_hot(backend, &*(job), callee_fid, n_argc)) {
-                                            let mut hit: bool = false;
+                                            let mut hit: bool;
                                             { let (_ma79_0, _ma79_1, _ma79_2, _ma79_3) = crate::jit_calls::run_prepared_call(backend, job, top, pc, target, receiver, first, base, allowance, ran, used); hit = _ma79_0; ran = _ma79_1; used = _ma79_2; left = _ma79_3; }
                                             if hit {
                                                 let mut site: i64 = { let _a80 = (left).wrapping_sub(ran); crate::jit_fragments::fragment_ready(backend, pc, _a80) };

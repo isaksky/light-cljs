@@ -569,8 +569,8 @@ pub fn reflect_access(job: &mut crate::source_vm::Job<'_>, at: i64, mut b: crate
         return;
     }
     let mut value: crate::value::Value = frame.output;
-    let mut setter: crate::value::Value = crate::value::js_undefined();
-    let mut ok: bool = false;
+    let mut setter: crate::value::Value;
+    let mut ok: bool;
     if (receiver == o) {
         if (!({ let _a0 = ((crate::value::id(o)) as i64); crate::source_vm::writable(&*(job), _a0) }) && !({ let _a1 = ((crate::value::id(o)) as i64); crate::regexp_object::shared_regexp(&*(job.heap), _a1) })) {
             crate::source_vm::image_write(job, k, b"" as &[u8]);
