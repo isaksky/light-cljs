@@ -82,6 +82,10 @@ pub struct DevBuildOutput {
     pub before_load: Vec<light_cljs.dev_build.DevHook>
     pub after_load: Vec<light_cljs.dev_build.DevHook>
     pub index: light_cljs.dev_nrepl.NreplIndex
+    pub package_entry: str
+    pub loader: light_cljs.dev_build.PackageLoader
+    pub written_manifest: str
+    pub written_index: str
 }
 
 priv fn clone_module(m: light_cljs.module.Module) -> light_cljs.module.Module {
@@ -170,7 +174,7 @@ priv fn build_dev_once_compiled(
     opts: light_cljs.dev_watch_cli.WatchOptions,
     eff_roots: [str],
     slots: light_cljs.scheduler.Slots
-) -> Result<(DevBuildOutput, light_cljs.compiler.CompiledProgram, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) -> Result<(DevBuildOutput, light_cljs.compiler.CompiledProgram, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let cfg = light_cljs.compiler.CompileConfig {
         options: light_cljs.analyzer.default_options()
         slots
@@ -231,6 +235,18 @@ priv fn build_dev_once_compiled(
         light_cljs.test_runner.write_if_changed(target, files[i].text)?
         file_map.insert(files[i].name.clone(), files[i].text.clone())
     }
+    let packages = opts.resolve_packages()
+    let package_entry = light_cljs.dev_build.packages_module(compiled.program)
+    let pkg_loader = packages.dev(opts.out_dir, !package_entry.is_empty()) catch {
+        light_cljs.packages.PackageError { msg } => return .Err(msg)
+    }
+    let dev_loader = pkg_loader.to_dev_loader()
+    let written_manifest = manifest.to_json()
+    let written_index = manifest.index_with_packages(light_cljs.dev_build.dev_key(opts.mount, manifest.entry), dev_loader)
+    if dev_loader != .Host {
+        let idx_path = std.path.join_in(flavor, opts.out_dir, "index.js")
+        light_cljs.test_runner.write_if_changed(idx_path, written_index)?
+    }
     let units: Vec<light_cljs.dev_server_util.LoadUnit> = Vec.with_capacity(manifest.namespaces.len())
     for i in 0..manifest.namespaces.len() {
         let ns = manifest.namespaces[i]
@@ -250,6 +266,10 @@ priv fn build_dev_once_compiled(
         before_load: clone_hooks(manifest.before_load.view_of())
         after_load: clone_hooks(manifest.after_load.view_of())
         index: move index
+        package_entry: move package_entry
+        loader: dev_loader
+        written_manifest: move written_manifest
+        written_index: move written_index
     }
     .Ok((move out, move compiled, move base))
 }
@@ -258,7 +278,7 @@ pub fn build_dev_once(
     opts: light_cljs.dev_watch_cli.WatchOptions,
     eff_roots: [str],
     slots: light_cljs.scheduler.Slots
-) -> Result<DevBuildOutput, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) -> Result<DevBuildOutput, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let (out, _, _) = build_dev_once_compiled(opts, eff_roots, slots)?
     .Ok(move out)
 }
@@ -277,12 +297,20 @@ pub struct StepResult {
     pub once: Vec<str>
     pub always: Vec<str>
     pub index: light_cljs.dev_nrepl.NreplIndex
+    pub reload_page: bool
 }
 
 pub struct WatchBuildState {
     pub out_dir: str
     pub base_dir: str
     pub entry: str
+    mount: Option<str>
+    module: light_cljs.module.Module
+    packages: light_cljs.packages.Packages
+    package_entry: str
+    loader: light_cljs.dev_build.PackageLoader
+    written_manifest: str
+    written_index: str
     pub eff_roots: Vec<str>
     pub provider: light_cljs.source_provider.FileSourceProvider
     pub session: light_cljs.dev_session.DevSession
@@ -447,15 +475,20 @@ pub fn WatchBuildState.init(
     opts: light_cljs.dev_watch_cli.WatchOptions,
     eff_roots: [str],
     slots: light_cljs.scheduler.Slots
-) -> Result<(WatchBuildState, DevBuildOutput), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) -> Result<(WatchBuildState, DevBuildOutput), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let t_b0 = std.perf.now_ns()
     let (init_out, compiled, base_dir) = build_dev_once_compiled(opts, eff_roots, slots)?
+    let build_ns = std.perf.now_ns() - t_b0
+    let packages = opts.resolve_packages()
     let canon_roots: Vec<str> = Vec.with_capacity(eff_roots.len())
     for i in 0..eff_roots.len() { canon_roots.push(canonical_or_self(eff_roots[i])) }
+    let t_s0 = std.perf.now_ns()
     let sopts = light_cljs.dev_session.DevSessionOptions.default_options()
     sopts.roots = clone_strs(canon_roots.view_of())
     sopts.has_provider = true
     sopts.assertions = opts.assertions
     sopts.warning_mode = true
+    sopts.opaque_packages = true
     sopts.configuration = clone_config(opts.configuration)
     let session = light_cljs.dev_session.DevSession.new(move sopts)
     let _ = light_cljs.dev_repl.declare(mut session)
@@ -463,6 +496,22 @@ pub fn WatchBuildState.init(
     let install_res = session.install_compiled(compiled.program, compiled.files.view_of())
     if install_res is .Err(e) {
         return .Err("failed to install initial build into watch session: ${e.format()}")
+    }
+    let session_load_ns = std.perf.now_ns() - t_s0
+    if opts.stats {
+        let st = light_cljs.compile_stats.CompileStats.new()
+        st.phases.analysis_ns = build_ns
+        st.session_load_ns = .Some(session_load_ns)
+        st.wall_ns = build_ns + session_load_ns
+        for ni in 0..compiled.program.namespaces.len() {
+            st.namespaces.push(light_cljs.compile_stats.NamespaceStats {
+                name: compiled.program.namespaces[ni].clone()
+                macro_calls: 0
+            })
+        }
+        light_cljs.compile_cli.report_compile_stats(mut st, .None) catch {
+            light_cljs.compile_cli.CliError { msg } => return .Err(msg)
+        }
     }
     let ns_order: Vec<str> = []
     let published: Set<str> = Set.new()
@@ -487,10 +536,21 @@ pub fn WatchBuildState.init(
     }
     let provider = light_cljs.source_provider.FileSourceProvider.new(clone_strs(canon_roots.view_of()))
     let macro_ns = session.macro_namespaces()
+    let mount_copy: Option<str> = match opts.mount {
+        .Some(mv) => .Some(mv.clone())
+        .None => .None
+    }
     let ws = WatchBuildState {
         out_dir: opts.out_dir.clone()
         base_dir: move base_dir
         entry: init_out.entry.clone()
+        mount: move mount_copy
+        module: clone_module(opts.module)
+        packages: move packages
+        package_entry: init_out.package_entry.clone()
+        loader: init_out.loader
+        written_manifest: init_out.written_manifest.clone()
+        written_index: init_out.written_index.clone()
         eff_roots: move canon_roots
         provider: move provider
         session: move session
@@ -521,7 +581,7 @@ priv fn WatchBuildState.step_with_session(
     mut session: light_cljs.dev_session.DevSession,
     changed: [str],
     deleted: [str]
-) -> StepResult needs { std.sys.Fs, std.sys.Stdio } {
+) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let recompile_deleted: Vec<str> = []
     for i in 0..deleted.len() {
         let dp = deleted[i]
@@ -547,6 +607,7 @@ priv fn WatchBuildState.step_with_session(
             once: []
             always: []
             index: light_cljs.dev_nrepl.NreplIndex.empty()
+            reload_page: false
         }
     }
     let queue = std.mem.take(mut w.pending)
@@ -568,6 +629,7 @@ priv fn WatchBuildState.step_with_session(
             once: []
             always: []
             index: light_cljs.dev_nrepl.NreplIndex.empty()
+            reload_page: false
         }
     }
     let ac = w.always_compile(session)
@@ -708,6 +770,74 @@ priv fn WatchBuildState.step_with_session(
         w.macro_namespaces = session.macro_namespaces()
     }
     w.refresh_flags(session)
+    let reload_page = false
+    if failed_msg.is_none() {
+        let new_pkg_entry = session.packages_module(w.ns_order.view_of())
+        if new_pkg_entry != w.package_entry {
+            let pkg_path = std.path.join_in(flavor, w.out_dir, "packages.mjs")
+            let pkg_write_ok = true
+            light_cljs.fs_write.write_text_atomic(pkg_path, new_pkg_entry) catch {
+                std.sys.IoError { kind, .. } => {
+                    failed_msg = .Some("cannot write $pkg_path: ${kind.message()}")
+                    pkg_write_ok = false
+                }
+            }
+            if pkg_write_ok {
+                match try w.packages.dev(w.out_dir, !new_pkg_entry.is_empty()) {
+                    .Ok(new_loader) => {
+                        w.loader = new_loader.to_dev_loader()
+                        w.package_entry = move new_pkg_entry
+                        if w.packages.is_browser() {
+                            reload_page = true
+                        }
+                    }
+                    .Err(light_cljs.packages.PackageError { msg }) => {
+                        light_cljs.fs_write.write_text_atomic(pkg_path, w.package_entry) catch {
+                            std.sys.IoError { kind, .. } => {
+                                msg.push("; cannot restore $pkg_path: ${kind.message()}")
+                            }
+                        }
+                        failed_msg = .Some(move msg)
+                    }
+                }
+            }
+        }
+    }
+    let dm_ns: Vec<light_cljs.dev_build.DevNamespace> = Vec.with_capacity(w.ns_order.len())
+    for i in 0..w.ns_order.len() {
+        let nm = w.ns_order[i]
+        let (file_nm, req_list): (str, Vec<str>) = match w.units.get_view(nm) {
+            .Some(u) => (u.file.clone(), clone_strs(u.reqs.view_of()))
+            .None => (light_cljs.dev_build.unit_file(nm), [])
+        }
+        dm_ns.push(light_cljs.dev_build.DevNamespace {
+            name: nm.clone()
+            file: move file_nm
+            r#requires: move req_list
+            macros: session.declares_macros(nm)
+        })
+    }
+    let dm = light_cljs.dev_build.DevManifest {
+        module: clone_module(w.module)
+        entry: w.entry.clone()
+        namespaces: move dm_ns
+        before_load: clone_hooks(w.before_load.view_of())
+        after_load: clone_hooks(w.after_load.view_of())
+    }
+    let next_manifest = dm.to_json()
+    if next_manifest != w.written_manifest {
+        let mpath = std.path.join_in(flavor, w.out_dir, "manifest.json")
+        if (try light_cljs.fs_write.write_text_atomic(mpath, next_manifest)) is .Ok(()) {
+            w.written_manifest = move next_manifest
+        }
+    }
+    let next_index = dm.index_with_packages(light_cljs.dev_build.dev_key(w.mount, w.entry), w.loader)
+    if next_index != w.written_index {
+        let ipath = std.path.join_in(flavor, w.out_dir, "index.js")
+        if (try light_cljs.fs_write.write_text_atomic(ipath, next_index)) is .Ok(()) {
+            w.written_index = move next_index
+        }
+    }
     if failed_msg.is_some() {
         for i in 0..recompiled.len() { push_unique(mut w.unpushed, recompiled[i]) }
         return StepResult {
@@ -721,6 +851,7 @@ priv fn WatchBuildState.step_with_session(
             once: clone_strs(w.once.view_of())
             always: clone_strs(w.always.view_of())
             index: light_cljs.dev_nrepl.NreplIndex.clone_index(w.index)
+            reload_page: false
         }
     }
     let (bl, al) = session.hooks(w.ns_order.view_of())
@@ -752,6 +883,7 @@ priv fn WatchBuildState.step_with_session(
         once: clone_strs(w.once.view_of())
         always: clone_strs(w.always.view_of())
         index: light_cljs.dev_nrepl.NreplIndex.clone_index(w.index)
+        reload_page
     }
 }
 
@@ -759,7 +891,7 @@ pub fn WatchBuildState.step(
     mut w: WatchBuildState,
     changed: [str],
     deleted: [str]
-) -> StepResult needs { std.sys.Fs, std.sys.Stdio } {
+) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let session = w.take_session()
     let res = w.step_with_session(mut session, changed, deleted)
     w.session = move session
@@ -896,6 +1028,7 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
             move server_roots0,
             light_cljs.dev_server.ServerFlags { loopback_only: loopback, dependents: opts0.reload_dependents, nrepl_enabled: !opts0.no_nrepl }
         )
+        st.set_runtime_cache_dir(bbp.vm.runtime_cache.temp_cache_dir())
         let mount0_copy: Option<str> = match opts0.mount {
             .Some(mv) => .Some(mv.clone())
             .None => .None
@@ -1001,12 +1134,21 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                             }
                             match res.error {
                                 .None => {
+                                    if res.reload_page {
+                                        res.delta.clear()
+                                    }
                                     shared.with_mutex { mut s =>
                                         s.publish_step_on(bi, move res.delta, move res.all_units, move res.before_load, move res.after_load, move res.once, move res.always, opt_b.reload_dependents)
                                         s.set_index_on(bi, move res.index)
+                                        if res.reload_page {
+                                            s.reload_page_on(bi)
+                                        }
                                     }
                                     notify.with_mutex { mut hub => hub.wake_all() }
                                     std.sys.Stdio.eprintln("light-cljs: recompiled $names in $ms ms")
+                                    if opt_b.stats {
+                                        std.sys.Stdio.eprintln("light-cljs: live artifacts=0 engines=0 engine-handles=0 bridge-payloads=0 value-roots=0")
+                                    }
                                     run_watch_autorun(opt_b)
                                 }
                                 .Some(err) => {

@@ -270,6 +270,13 @@ pub fn CompileStats.macro_calls_in(s: CompileStats, name: str) -> Option<u64> {
     .None
 }
 
+/// The process's peak resident set size so far in bytes, from
+/// `getrusage(RUSAGE_SELF)` on macOS and `/proc/self/status` `VmHWM`
+/// (with `getrusage` fallback) on Linux.
+pub fn peak_rss() -> Option<u64> {
+    std.perf.peak_rss_bytes()
+}
+
 /// Format nanoseconds as milliseconds with 1 decimal place (round-half-to-even).
 pub fn fmt_ms_1(ns: u64) -> str {
     let q = ns / 100_000
@@ -278,6 +285,17 @@ pub fn fmt_ms_1(ns: u64) -> str {
     let whole = rounded / 10
     let frac = rounded % 10
     "$whole.$frac"
+}
+
+/// Format nanoseconds as milliseconds with 3 decimal places (round-half-to-even).
+pub fn fmt_ms_3(ns: u64) -> str {
+    let q = ns / 1_000
+    let rem = ns % 1_000
+    let rounded = if rem > 500 || (rem == 500 && (q & 1) == 1) { q + 1 } else { q }
+    let whole = rounded / 1_000
+    let frac = rounded % 1_000
+    let pad = if frac < 10 { "00$frac" } else if frac < 100 { "0$frac" } else { "$frac" }
+    "$whole.$pad"
 }
 
 priv fn fmt_fixed_3(v: f64) -> str {

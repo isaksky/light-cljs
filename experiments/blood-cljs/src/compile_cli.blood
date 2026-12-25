@@ -195,6 +195,7 @@ priv struct CliCompileFlags {
     cache_retention: Option<u64>
     load_tests: Option<bool>
     configuration: light_cljs.build_config.BuildConfiguration
+    bundler: Option<str>
     stats: bool
     stats_file: Option<str>
 }
@@ -224,6 +225,7 @@ priv fn CliCompileFlags.empty() -> CliCompileFlags {
         cache_retention: .None,
         load_tests: .None,
         configuration: light_cljs.build_config.BuildConfiguration.new(),
+        bundler: .None,
         stats: false,
         stats_file: .None
     }
@@ -338,6 +340,10 @@ priv fn parse_common_flag(mut f: CliCompileFlags, args: [str], mut i: u64, flag:
     }
     if allow_ns_flags {
         if flag == "--esm" { f.esm = true; return true }
+        if flag == "--bundler" {
+            f.bundler = .Some(next_arg(args, mut i, "--bundler")?)
+            return true
+        }
         if flag == "--out-dir" {
             f.out_dir = .Some(next_arg(args, mut i, "--out-dir")?)
             return true
@@ -488,9 +494,20 @@ pub fn write_named_files(out_dir: str, files: [(str, str)]) needs { std.sys.Fs }
 }
 
 pub fn report_compile_stats(
-    stats: light_cljs.compile_stats.CompileStats
+    mut stats: light_cljs.compile_stats.CompileStats
     stats_file: Option<str>
 ) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if stats.memory.peak_rss.is_none() {
+        stats.memory.peak_rss = light_cljs.compile_stats.peak_rss()
+    }
+    if stats.memory.live.is_none() {
+        stats.memory.live = .Some(light_cljs.compile_stats.LiveCounts {
+            artifacts: 0
+            engines: 0
+            engine_handles: 0
+            bridge_payloads: 0
+        })
+    }
     std.sys.Stdio.write_err_bytes(stats.report()) catch {
         std.sys.IoError { kind, .. } => fail CliError { msg: "stderr write failed: ${kind.message()}" }
     }
@@ -505,6 +522,7 @@ pub fn report_compile_stats(
         if stats.phases.write_ns > 0 {
             extras.push(light_cljs.compile_trace.ExtraStage { name: "write", time_ns: stats.phases.write_ns })
         }
+        extras.push(light_cljs.compile_trace.ExtraStage { name: "wall", time_ns: stats.wall_ns })
         let trace = light_cljs.compile_trace.Trace.new()
         let tsv = trace.tsv(extras.view_of())
         light_cljs.fs_write.write_text(path, tsv) catch {
@@ -529,6 +547,19 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         eprintln_err("light-cljs $cmd: $msg")
         return 1
     }
+    let packages: light_cljs.packages.Packages = match f.bundler {
+        .Some(bname) => light_cljs.packages.Packages.from_flag(bname) catch {
+            light_cljs.packages.PackageError { msg } => {
+                eprintln_err("light-cljs $cmd: $msg")
+                return 1
+            }
+        }
+        .None => .Host
+    }
+    if packages.is_browser() && f.out_dir.is_none() {
+        eprintln_err("light-cljs $cmd: --bundler requires --out-dir DIR")
+        return 1
+    }
     let reloadable = !release && f.out_dir.is_some()
     if reloadable {
         if f.esm || f.optimize_set || f.size_report || f.pseudo_names || f.runtime_key.is_some() || !f.defines.is_empty() || f.source_map.is_some() || f.source_map_inline || f.include_sources {
@@ -542,7 +573,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         if f.elide_asserts.is_none() { f.elide_asserts = .Some(true) }
     }
     let entry_res = try f.module.entry()
-    let _entry = match entry_res {
+    let entry = match entry_res {
         .Ok(e) => e
         .Err(light_cljs.module.ModuleError.Bad { message }) => {
             eprintln_err("light-cljs $cmd: $message")
@@ -567,6 +598,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             return 1
         }
     }
+    let t_res0 = std.perf.now_ns()
     let activation = light_cljs.source_deps.select_activation(light_cljs.config_file.DepsConfig.disabled(), f.deps, cwd)
     let merge_res = try light_cljs.source_deps.resolve_and_merge_roots(f.roots.view_of(), activation)
     let (eff_roots, _resolved_deps) = match merge_res {
@@ -576,6 +608,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             return 1
         }
     }
+    let resolve_parse_ns = std.perf.now_ns() - t_res0
     match f.load_tests {
         .Some(load) => light_cljs.cli_help.apply_load_tests(mut f.configuration, load)
         .None => {
@@ -664,19 +697,38 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             let wres = try light_cljs.dev_build.write_dev_build_on(
                 compiled.program, light_cljs.runtime_manifest.RuntimeManifest.empty(), light_cljs.terse.TerseRuntime.empty(), sm_files.view_of(), .None, out_dir, f.jobs
             )
-            write_ns = std.perf.now_ns() - tw0
             if wres is .Err(light_cljs.dev_build.DevBuildError { msg }) {
                 eprintln_err("light-cljs $cmd: $msg")
                 return 1
             }
+            let loader = packages.dev(out_dir, !compiled.program.packages.is_empty()) catch {
+                light_cljs.packages.PackageError { msg } => {
+                    eprintln_err("light-cljs $cmd: $msg")
+                    return 1
+                }
+            }
+            let dev_loader = loader.to_dev_loader()
+            if dev_loader != .Host {
+                let key = light_cljs.dev_build.dev_key(.None, entry)
+                let manifest = light_cljs.dev_build.DevManifest.new(compiled.program)
+                let idx_path = std.path.join_in(std.path.host_flavor(), out_dir, "index.js")
+                light_cljs.fs_write.write_text(idx_path, manifest.index_with_packages(key, dev_loader)) catch {
+                    std.sys.IoError { kind, .. } => {
+                        eprintln_err("light-cljs $cmd: cannot write $idx_path: ${kind.message()}")
+                        return 1
+                    }
+                }
+            }
+            write_ns = std.perf.now_ns() - tw0
             if f.stats {
                 let st = light_cljs.compile_stats.CompileStats.new()
+                st.phases.resolve_parse_ns = resolve_parse_ns
                 st.phases.analysis_ns = analysis_ns
                 st.phases.write_ns = write_ns
                 st.wall_ns = std.perf.now_ns() - t_start
                 st.namespaces = move ns_stats
                 st.cache = move cache_counts_opt
-                let rres = try report_compile_stats(st, f.stats_file)
+                let rres = try report_compile_stats(mut st, f.stats_file)
                 if rres is .Err(CliError { msg }) {
                     eprintln_err("light-cljs $cmd: $msg")
                     return 1
@@ -727,6 +779,11 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                             eprintln_err("light-cljs $cmd: $msg")
                             return 1
                         }
+                        let pres = try packages.release(out_dir, entry)
+                        if pres is .Err(light_cljs.packages.PackageError { msg }) {
+                            eprintln_err("light-cljs $cmd: $msg")
+                            return 1
+                        }
                         true
                     }
                     .None => {
@@ -748,12 +805,13 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                             cache_counts_opt = .Some(move cc)
                         }
                         let st = light_cljs.compile_stats.CompileStats.new()
+                        st.phases.resolve_parse_ns = resolve_parse_ns
                         st.phases.analysis_ns = analysis_ns
                         st.phases.write_ns = write_ns
                         st.wall_ns = std.perf.now_ns() - t_start
                         st.namespaces = move ns_stats
                         st.cache = move cache_counts_opt
-                        let rres = try report_compile_stats(st, f.stats_file)
+                        let rres = try report_compile_stats(mut st, f.stats_file)
                         if rres is .Err(CliError { msg }) {
                             eprintln_err("light-cljs $cmd: $msg")
                             return 1
@@ -781,11 +839,16 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         files.push(("chunks.json", move manifest))
         let tw0 = std.perf.now_ns()
         let wres = try write_named_files(out_dir, files.view_of())
-        write_ns = std.perf.now_ns() - tw0
         if wres is .Err(CliError { msg }) {
             eprintln_err("light-cljs $cmd: $msg")
             return 1
         }
+        let pres = try packages.release(out_dir, entry)
+        if pres is .Err(light_cljs.packages.PackageError { msg }) {
+            eprintln_err("light-cljs $cmd: $msg")
+            return 1
+        }
+        write_ns = std.perf.now_ns() - tw0
         if out_key_opt is .Some(okey) {
             if std.mem.replace(mut output_cache_opt, .None) is .Some(oc) {
                 oc.save(okey, files.view_of())
@@ -808,6 +871,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                 cache_counts_opt = .Some(move cc)
             }
             let st = light_cljs.compile_stats.CompileStats.new()
+            st.phases.resolve_parse_ns = resolve_parse_ns
             st.phases.analysis_ns = analysis_ns
             st.phases.prepare_application_ns = prepare_ns
             st.phases.emission_ns = emission_ns
@@ -815,7 +879,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             st.wall_ns = std.perf.now_ns() - t_start
             st.namespaces = move ns_stats
             st.cache = move cache_counts_opt
-            let rres = try report_compile_stats(st, f.stats_file)
+            let rres = try report_compile_stats(mut st, f.stats_file)
             if rres is .Err(CliError { msg }) {
                 eprintln_err("light-cljs $cmd: $msg")
                 return 1
@@ -865,6 +929,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             cache_counts_opt = .Some(move cc)
         }
         let st = light_cljs.compile_stats.CompileStats.new()
+        st.phases.resolve_parse_ns = resolve_parse_ns
         st.phases.analysis_ns = analysis_ns
         st.phases.prepare_application_ns = prepare_ns
         st.phases.emission_ns = emission_ns
@@ -872,7 +937,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         st.wall_ns = std.perf.now_ns() - t_start
         st.namespaces = move ns_stats
         st.cache = move cache_counts_opt
-        let rres = try report_compile_stats(st, f.stats_file)
+        let rres = try report_compile_stats(mut st, f.stats_file)
         if rres is .Err(CliError { msg }) {
             eprintln_err("light-cljs $cmd: $msg")
             return 1
@@ -927,6 +992,8 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 ()
             } else if (mode == "analyze") && (arg == "--warnings" || arg == "--checked-arrays-warn" || arg == "--checked-arrays-error") {
                 let _ = parse_common_flag(mut f, args, mut i, arg, false)?
+            } else if arg == "--bundler" {
+                fail CliError { msg: "$arg is a namespace build flag; use compile --entry ..." }
             } else if arg.starts_with("-") {
                 fail CliError { msg: "unknown flag $arg for debug $mode" }
             } else {

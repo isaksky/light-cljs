@@ -1111,7 +1111,13 @@ priv fn handle_eval(
     }
     if repl_opt.is_none() {
         let eopts = light_cljs.eval_cli.EvalCliOptions.new(true)
-        match light_cljs.repl_session.ReplSession.new(eopts, source_roots) {
+        let cache_dir: Option<str> = shared.with_mutex { mut st =>
+            match st.runtime_cache_dir {
+                .Some(d) => .Some(d.clone())
+                .None => .None
+            }
+        }
+        match light_cljs.dev_server.load_or_boot_repl_cached(cache_dir, eopts, source_roots) {
             .Ok(rs) => repl_opt = .Some(move rs)
             .Err(err) => {
                 let d = light_cljs.bencode.BencodeDoc.new()

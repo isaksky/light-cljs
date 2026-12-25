@@ -324,6 +324,7 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
         .Ok(d) => move d
         .Err(e) => return .Err(move e)
     }
+    let t_res0 = std.perf.now_ns()
     let (cache_root, roots): (str, Vec<str>) = if !opts.roots.is_empty() {
         let cur: Vec<str> = []
         for i in 0..opts.roots.len() {
@@ -371,6 +372,7 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
             return .Err("test requires --source-paths DIR or a ${light_cljs.config_file.FILE_NAME} with :source-paths in $start or a parent directory (or --deps with deps.edn)")
         }
     }
+    let resolve_parse_ns = std.perf.now_ns() - t_res0
     let namespaces = light_cljs.test_runner.test_namespaces(
         roots.view_of(), opts.names.view_of(), opts.ns_regexp
     ) catch {
@@ -421,6 +423,8 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
         assertions_enabled: !opts.elide_asserts
         scope_override: .None
     }
+    let t_start = std.perf.now_ns()
+    let cache_counts_opt: Option<light_cljs.compile_stats.CacheCounts> = .None
     let compiled_res: Result<light_cljs.compiler.CompiledProgram, light_cljs.compiler.NamespaceCompileError> = if !opts.no_cache && opts.cache_dir is .Some(cdir) {
         let ret = light_cljs.artifact_store.Retention.default_retention()
         if opts.cache_retention is .Some(n) {
@@ -436,23 +440,53 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
             retention: ret
         }
         match try light_cljs.compiler.analyze_module_from_roots_cached_with_config(m, roots.view_of(), cfg, copts, bcfg) {
-            .Ok(cc) => .Ok(move cc.compiled)
+            .Ok(cc) => {
+                cache_counts_opt = .Some(move cc.cache_counts)
+                .Ok(move cc.compiled)
+            }
             .Err(err) => .Err(move err)
         }
     } else {
         try light_cljs.compiler.analyze_module_from_roots_with_config(m, roots.view_of(), cfg, bcfg)
     }
+    let analysis_ns = std.perf.now_ns() - t_start
     let compiled = match move compiled_res {
         .Ok(c) => move c
         .Err(err) => return .Err(err.format())
     }
+    let ns_stats: Vec<light_cljs.compile_stats.NamespaceStats> = []
+    if opts.stats {
+        for ni in 0..compiled.program.namespaces.len() {
+            ns_stats.push(light_cljs.compile_stats.NamespaceStats {
+                name: compiled.program.namespaces[ni].clone()
+                macro_calls: 0
+            })
+        }
+    }
     let ctx = light_cljs.application.PrepareContext.for_level(.Prepare, false)
+    let tp0 = std.perf.now_ns()
     let prepared = light_cljs.application.prepare_owned_application_ctx(
         move compiled.program,
         light_cljs.application.ApplicationOptions.new(.Prepare),
         ctx
     )
+    let prepare_ns = std.perf.now_ns() - tp0
+    let te0 = std.perf.now_ns()
     let js = prepared.emit_js_ctx(ctx)
+    let emission_ns = std.perf.now_ns() - te0
+    if opts.stats {
+        let st = light_cljs.compile_stats.CompileStats.new()
+        st.phases.resolve_parse_ns = resolve_parse_ns
+        st.phases.analysis_ns = analysis_ns
+        st.phases.prepare_application_ns = prepare_ns
+        st.phases.emission_ns = emission_ns
+        st.wall_ns = std.perf.now_ns() - t_start
+        st.namespaces = move ns_stats
+        st.cache = move cache_counts_opt
+        light_cljs.compile_cli.report_compile_stats(mut st, .None) catch {
+            light_cljs.compile_cli.CliError { msg } => return .Err(msg)
+        }
+    }
     let run_res = match light_cljs.test_runner.run_script(js) {
         .Ok(r) => move r
         .Err(e) => return .Err(move e)

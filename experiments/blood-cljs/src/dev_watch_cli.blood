@@ -17,6 +17,7 @@ pub enum PortRule {
 @derive(Copy, Eq, Show)
 pub enum WatchBundler {
     Host
+    Node
     Esbuild
 }
 
@@ -45,6 +46,14 @@ pub struct WatchOptions {
     pub cache_retention: Option<u64>
     pub macro_limits: light_cljs.cli_help.MacroLimitFlags
     pub test_build: Option<light_cljs.test_runner.TestBuild>
+}
+
+pub fn WatchOptions.resolve_packages(opts: WatchOptions) -> light_cljs.packages.Packages needs { std.sys.Env, std.sys.Fs } {
+    match opts.bundler {
+        .Host => .Host
+        .Node => .Node
+        .Esbuild => light_cljs.packages.Packages.esbuild_for_project(opts.nrepl_port_dir)
+    }
 }
 
 pub fn watch_help() -> str {

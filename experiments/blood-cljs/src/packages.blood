@@ -9,6 +9,14 @@ pub enum PackageLoader {
     Browser { css: bool }
 }
 
+pub fn PackageLoader.to_dev_loader(l: PackageLoader) -> light_cljs.dev_build.PackageLoader {
+    match l {
+        .Host => .Host
+        .Node => .Node
+        .Browser { css } => if css { .BrowserCss } else { .BrowserNoCss }
+    }
+}
+
 pub struct PackageError {
     pub msg: str
 }
@@ -33,7 +41,7 @@ pub fn Packages.esbuild_for_project(project: str) -> Packages needs { std.sys.En
         "node_modules/.bin/esbuild"
     }
     let local = std.path.join_in(std.path.host_flavor(), project, rel)
-    let is_file = match try std.sys.Fs.lstat(local) {
+    let is_file = match try std.sys.Fs.stat(local) {
         .Ok(st) => st.kind == .File
         .Err(_) => false
     }
@@ -60,6 +68,13 @@ pub fn Packages.bundler_name(p: Packages) -> Option<str> {
     match p {
         .Esbuild(_) => .Some("esbuild")
         .Host | .Node => .None
+    }
+}
+
+pub fn Packages.is_browser(p: Packages) -> bool {
+    match p {
+        .Esbuild(_) => true
+        .Host | .Node => false
     }
 }
 
@@ -115,7 +130,9 @@ priv fn run_esbuild(
         }
     }
     if !diag.is_empty() {
-        std.sys.Stdio.eprintln(diag)
+        std.sys.Stdio.write_err_bytes(diag) catch {
+            std.sys.IoError { kind, .. } => fail PackageError { msg: "stderr write failed: ${kind.message()}" }
+        }
     }
 }
 
@@ -128,7 +145,7 @@ pub fn Packages.dev(p: Packages, out_dir: str, has_packages: bool) -> PackageLoa
         .Node => .Node
         .Esbuild(tool) => {
             let staged_css = join_path(out_dir, "light-packages.next.css")
-            if (try std.sys.Fs.lstat(staged_css)) is .Ok(st) {
+            if (try std.sys.Fs.stat(staged_css)) is .Ok(st) {
                 if st.kind == .File {
                     std.sys.Fs.remove(staged_css) catch {
                         err => fail PackageError { msg: light_cljs.config_file.format_io_kind(err.kind) }
@@ -140,7 +157,7 @@ pub fn Packages.dev(p: Packages, out_dir: str, has_packages: bool) -> PackageLoa
                 "--define:process.env.NODE_ENV=\"development\""
             ]
             run_esbuild(tool, out_dir, "packages.mjs", args)?
-            let has_css = match try std.sys.Fs.lstat(staged_css) {
+            let has_css = match try std.sys.Fs.stat(staged_css) {
                 .Ok(st) => st.kind == .File
                 .Err(_) => false
             }
