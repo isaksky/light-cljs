@@ -1198,3 +1198,16 @@ pub fn install_validated(
 ) -> Result<InstallOutcome, str> {
     install_inner(artifact, source, source_index, mut program, mut store, mut names, mut index, mut warnings, true, .Strict)
 }
+
+pub fn install_validated_with_macros(
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact
+    source: InstallSource
+    source_index: u64
+    mut program: light_cljs.ir.Program
+    mut store: light_cljs.name_index.NameIndexStore
+    mut names: light_cljs.name_index.NameIndex
+    mut index: InstallIndex
+    mut warnings: Vec<light_cljs.ir.AnalysisWarning>
+) -> Result<InstallOutcome, str> {
+    install_inner(artifact, source, source_index, mut program, mut store, mut names, mut index, mut warnings, true, .WithMacros)
+}

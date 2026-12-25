@@ -2203,52 +2203,129 @@ pub fn analyze_entry_with_backend(
     analyze_entry_with_backend_config(entry, module_opt, move backend, cfg, light_cljs.build_config.BuildConfiguration.new())?
 }
 
-pub fn analyze_entry_with_backend_config(
-    entry: str,
-    module_opt: Option<light_cljs.module.Module>,
-    move backend: light_cljs.source_provider.SourceBackend,
-    cfg: CompileConfig,
-    build_cfg: light_cljs.build_config.BuildConfiguration
+priv fn build_top_level_file_desc(f: NamespaceSource) -> light_cljs.parallel_top_level.TopLevelFileDesc {
+    let ch_view: Option<light_cljs.parallel_top_level.TopLevelHalfView> = match f.compile_half {
+        .Some(ch) => .Some(light_cljs.parallel_top_level.TopLevelHalfView {
+            source: ch.source.clone()
+            syntax: light_cljs.parser.SyntaxTree {
+                nodes: clone_parser_nodes(ch.syntax.nodes.view_of())
+                roots: clone_node_ids(ch.syntax.roots.view_of())
+            }
+        })
+        .None => .None
+    }
+    let aliases: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(f.aliases.len())
+    for ai in 0..f.aliases.len() {
+        aliases.push(light_cljs.analyzer.AliasPair {
+            alias: f.aliases[ai].alias.clone()
+            target: f.aliases[ai].target.clone()
+        })
+    }
+    let ns_imps: Vec<(str, str)> = Vec.with_capacity(f.resolution.namespace_imports.len())
+    for ii in 0..f.resolution.namespace_imports.len() {
+        ns_imps.push((f.resolution.namespace_imports[ii].0.clone(), f.resolution.namespace_imports[ii].1.clone()))
+    }
+    let refers: Vec<light_cljs.parallel_top_level.TopLevelReferSpec> = Vec.with_capacity(f.resolution.refers.len())
+    for ri in 0..f.resolution.refers.len() {
+        let r = f.resolution.refers[ri]
+        refers.push(light_cljs.parallel_top_level.TopLevelReferSpec {
+            local: r.local.clone()
+            ns_name: r.ns.clone()
+            original: r.original.clone()
+        })
+    }
+    let rt_refers: Vec<light_cljs.parallel_top_level.TopLevelReferSpec> = []
+    for si in 0..f.runtime_specs.len() {
+        let spec = f.runtime_specs[si]
+        for ri in 0..spec.import.refers.len() {
+            let orig = spec.import.refers[ri]
+            let local = find_rename(spec.renames.view_of(), orig)
+            rt_refers.push(light_cljs.parallel_top_level.TopLevelReferSpec {
+                local
+                ns_name: spec.import.ns_name.clone()
+                original: orig.clone()
+            })
+        }
+    }
+    light_cljs.parallel_top_level.TopLevelFileDesc {
+        name: f.name.clone()
+        source: f.source.clone()
+        syntax: light_cljs.parser.SyntaxTree {
+            nodes: clone_parser_nodes(f.syntax.nodes.view_of())
+            roots: clone_node_ids(f.syntax.roots.view_of())
+        }
+        compile_half: move ch_view
+        aliases: move aliases
+        r#requires: clone_strs(f.reqs.view_of())
+        namespace_imports: move ns_imps
+        refers: move refers
+        runtime_refers: move rt_refers
+    }
+}
+
+priv fn build_namespace_input_for(
+    f: NamespaceSource
+    index: u64
+    move resolution: light_cljs.analyzer.NamespaceResolution
+) -> light_cljs.analyzer.NamespaceInput {
+    let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match f.compile_half {
+        .Some(ch) => .Some(light_cljs.analyzer.CompileHalfInput {
+            path: ch.path.clone()
+            source: ch.source.clone()
+            syntax: light_cljs.parser.SyntaxTree {
+                nodes: clone_parser_nodes(ch.syntax.nodes.view_of())
+                roots: clone_node_ids(ch.syntax.roots.view_of())
+            }
+        })
+        .None => .None
+    }
+    let aliases_c: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(f.aliases.len())
+    for ai in 0..f.aliases.len() {
+        aliases_c.push(light_cljs.analyzer.AliasPair {
+            alias: f.aliases[ai].alias.clone()
+            target: f.aliases[ai].target.clone()
+        })
+    }
+    light_cljs.analyzer.NamespaceInput {
+        name: f.name.clone()
+        source: f.source.clone()
+        syntax: light_cljs.parser.SyntaxTree {
+            nodes: clone_parser_nodes(f.syntax.nodes.view_of())
+            roots: clone_node_ids(f.syntax.roots.view_of())
+        }
+        compile_half: move ch_in
+        aliases: move aliases_c
+        r#requires: clone_strs(f.reqs.view_of())
+        resolution: move resolution
+        source_index: index
+        drain_before: false
+    }
+}
+
+priv fn sync_parallel_files(
+    mut pt: light_cljs.parallel_top_level.ParallelTopLevel
+    ordered: [NamespaceSource]
+    mut file_descs: Vec<light_cljs.parallel_top_level.TopLevelFileDesc>
+) {
+    let old_len = file_descs.len()
+    if ordered.len() <= old_len { return }
+    let added: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = Vec.with_capacity(ordered.len() - old_len)
+    for i in old_len..ordered.len() {
+        let desc = build_top_level_file_desc(ordered[i])
+        added.push(build_top_level_file_desc(ordered[i]))
+        file_descs.push(move desc)
+    }
+    pt.extend_graph(added.view_of())
+}
+
+priv fn analyze_entry_with_backend_config_serial(
+    mut ld: Loader
+    module_opt: Option<light_cljs.module.Module>
+    cfg: CompileConfig
+    move na: light_cljs.analyzer.NamespaceAnalysis
 ) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
-    if !light_cljs.source_provider.valid_namespace(entry) {
-        fail NamespaceCompileError.new("invalid entry namespace: use dot-separated ASCII names; js is reserved")
-    }
-    let ld = Loader {
-        backend: move backend,
-        states: Map.new(),
-        stack: [],
-        ordered: [],
-        warning_mode: cfg.options.warning_mode,
-        slots: cfg.slots,
-        raw_cache: Map.new(),
-        raw_err_cache: Map.new(),
-        parses: Map.new()
-    }
-    if module_opt is .Some(m) {
-        let m_entry = m.entry() catch {
-            light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
-        }
-        if m_entry != entry {
-            fail NamespaceCompileError.new("module entry mismatch")
-        }
-        let roots = m.roots()
-        for ri in 0..roots.len() {
-            ld.load(roots[ri])?
-        }
-    } else {
-        ld.load(entry)?
-    }
-    if ld.ordered.is_empty() {
-        fail NamespaceCompileError.new("no source for namespace $entry")
-    }
     let eager_end = ld.ordered.len() - 1
     let is_single_eval = module_opt.is_none()
-    let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
-    na.set_build_config(build_cfg)
-    let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
-    source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
-    na.add_warnings(init_sw.view_of())
-
     let drain_indices: Vec<u64> = []
     let drain_head: u64 = 0
     let index: u64 = 0
@@ -2286,38 +2363,7 @@ pub fn analyze_entry_with_backend_config(
                 break
             }
         }
-        let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match ld.ordered[index].compile_half {
-            .Some(ch) => .Some(light_cljs.analyzer.CompileHalfInput {
-                path: ch.path.clone(),
-                source: ch.source.clone(),
-                syntax: light_cljs.parser.SyntaxTree {
-                    nodes: clone_parser_nodes(ch.syntax.nodes.view_of()),
-                    roots: clone_node_ids(ch.syntax.roots.view_of())
-                }
-            })
-            .None => .None
-        }
-        let aliases_c: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(ld.ordered[index].aliases.len())
-        for ai in 0..ld.ordered[index].aliases.len() {
-            aliases_c.push(light_cljs.analyzer.AliasPair {
-                alias: ld.ordered[index].aliases[ai].alias.clone(),
-                target: ld.ordered[index].aliases[ai].target.clone()
-            })
-        }
-        let inp = light_cljs.analyzer.NamespaceInput {
-            name: ld.ordered[index].name.clone(),
-            source: ld.ordered[index].source.clone(),
-            syntax: light_cljs.parser.SyntaxTree {
-                nodes: clone_parser_nodes(ld.ordered[index].syntax.nodes.view_of()),
-                roots: clone_node_ids(ld.ordered[index].syntax.roots.view_of())
-            },
-            compile_half: move ch_in,
-            aliases: move aliases_c,
-            r#requires: clone_strs(ld.ordered[index].reqs.view_of()),
-            resolution: move resolution,
-            source_index: index,
-            drain_before: false
-        }
+        let inp = build_namespace_input_for(ld.ordered[index], index, move resolution)
         let is_entry = is_single_eval && index == eager_end
         let ares = try na.analyze_one(inp, is_entry)
         match ares {
@@ -2415,6 +2461,452 @@ pub fn analyze_entry_with_backend_config(
         prog.compile_half_sources = move ch_idxs
     }
     CompiledProgram { program: move prog, files: move files, warnings: move warnings }
+}
+
+priv fn route_pool_outcome(
+    move out: light_cljs.compilation_session.PoolOutcome
+    current_index: u64
+    mut pt: light_cljs.parallel_top_level.ParallelTopLevel
+    mut deferred_in_flight: Map<u64, u64>
+    mut deferred_results: Map<u64, Map<u64, light_cljs.analyzer.DeferredUnitPublication>>
+) {
+    match out {
+        .TopLevel(msg) => {
+            pt.reap_one(current_index, move msg)
+        }
+        .DeferredUnit(dres) => {
+            let pidx = dres.pending_index
+            let rem = deferred_in_flight.lookup(pidx) ?? 0
+            if rem > 1 {
+                deferred_in_flight.insert(pidx, rem - 1)
+            } else {
+                let _ = deferred_in_flight.remove(pidx)
+            }
+            match move dres.publication {
+                .Some(pub_box) => {
+                    let du_pub = std.Box.take(mut pub_box)
+                    let unit_map: Map<u64, light_cljs.analyzer.DeferredUnitPublication> = match deferred_results.remove(pidx) {
+                        .Some(m) => move m
+                        .None => Map.new()
+                    }
+                    unit_map.insert(dres.unit_index, move du_pub)
+                    deferred_results.insert(pidx, move unit_map)
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+priv fn drain_pool_nonblocking(
+    done_ch: std.sync.Channel<light_cljs.compilation_session.PoolOutcome>
+    mut drained: Vec<light_cljs.compilation_session.PoolOutcome>
+    current_index: u64
+    mut pt: light_cljs.parallel_top_level.ParallelTopLevel
+    mut deferred_in_flight: Map<u64, u64>
+    mut deferred_results: Map<u64, Map<u64, light_cljs.analyzer.DeferredUnitPublication>>
+) {
+    let _ = std.sync.Channel.drain(done_ch, mut drained)
+    while !drained.is_empty() {
+        let out = drained.pop() catch { std.NotFound { .. } => break }
+        route_pool_outcome(move out, current_index, mut pt, mut deferred_in_flight, mut deferred_results)
+    }
+}
+
+priv fn wait_deferred_for_pending(
+    pending_idx: u64
+    done_ch: std.sync.Channel<light_cljs.compilation_session.PoolOutcome>
+    current_index: u64
+    mut pt: light_cljs.parallel_top_level.ParallelTopLevel
+    mut deferred_in_flight: Map<u64, u64>
+    mut deferred_results: Map<u64, Map<u64, light_cljs.analyzer.DeferredUnitPublication>>
+) {
+    while (deferred_in_flight.lookup(pending_idx) ?? 0) > 0 {
+        match try done_ch.recv() {
+            .Ok(out) => route_pool_outcome(move out, current_index, mut pt, mut deferred_in_flight, mut deferred_results)
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn submit_deferred_for_pending(
+    na: light_cljs.analyzer.NamespaceAnalysis
+    pending_idx: u64
+    foreign_epoch: u64
+    work_sink: std.sync.Sink<light_cljs.compilation_session.PoolWorkItem>
+    session: light_cljs.compilation_session.CompilationSession
+    mut deferred_in_flight: Map<u64, u64>
+) {
+    let jobs = na.prepare_deferred_jobs(pending_idx, foreign_epoch)
+    let jcount = jobs.len()
+    if jcount == 0 { return }
+    let prev = deferred_in_flight.lookup(pending_idx) ?? 0
+    deferred_in_flight.insert(pending_idx, prev + jcount)
+    session.note_deferred_dispatched(jcount)
+    while !jobs.is_empty() {
+        let job = jobs.pop() catch { std.NotFound { .. } => break }
+        let _ = work_sink.send(.DeferredUnit(std.Box.new(move job)))
+    }
+}
+
+priv fn analyze_entry_with_backend_config_parallel(
+    mut ld: Loader
+    module_opt: Option<light_cljs.module.Module>
+    cfg: CompileConfig
+    move na: light_cljs.analyzer.NamespaceAnalysis
+) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    let eager_end = ld.ordered.len() - 1
+    let is_single_eval = module_opt.is_none()
+    let drain_indices: Vec<u64> = []
+    let drain_head: u64 = 0
+    let index: u64 = 0
+    let loop_err: Option<NamespaceCompileError> = .None
+    let drain_failed = false
+
+    let session = light_cljs.compilation_session.CompilationSession.new(cfg.slots)
+    let session_caps = session.caps
+    let worker_n = cfg.slots.workers()
+    let pt = light_cljs.parallel_top_level.ParallelTopLevel.new(worker_n, session.engine_worker_count())
+    let file_descs: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = []
+    sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+
+    let empty_skips: Set<str> = Set.new()
+    let work_ch = std.sync.Channel.new<light_cljs.compilation_session.PoolWorkItem>(0)
+    let work_sink = work_ch.sink()
+    let done_ch = std.sync.Channel.new<light_cljs.compilation_session.PoolOutcome>(0)
+    let drained: Vec<light_cljs.compilation_session.PoolOutcome> = []
+    let deferred_in_flight: Map<u64, u64> = Map.new()
+    let deferred_results: Map<u64, Map<u64, light_cljs.analyzer.DeferredUnitPublication>> = Map.new()
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for wi in 0..worker_n {
+            let t = fork { light_cljs.compilation_session.run_pool_worker(wi, session_caps, work_ch, done_ch) }
+            tasks.push_linear(move t)
+        }
+
+        while true {
+            if index >= ld.ordered.len() {
+                if drain_head >= drain_indices.len() { break }
+                let src_idx = drain_indices[drain_head]
+                drain_head += 1
+                let pidx = na.pending_head()
+                wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                let pre = deferred_results.remove(pidx) ?? Map.new()
+                let dres = na.drain_front_with_results(mut pre, pt.foreign_mutation_epoch)
+                match dres {
+                    .Err(le) => {
+                        drain_failed = true
+                        loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                        break
+                    }
+                    .Ok((.Some(lrefs), merged, fallbacks)) => {
+                        session.note_deferred_merged(merged, fallbacks)
+                        let vres = try visit_lazy_batch(mut ld, lrefs.view_of(), src_idx, cfg.options, mut na)
+                        if vres is .Err(e) {
+                            loop_err = .Some(move e)
+                            break
+                        }
+                        sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+                    }
+                    .Ok((.None, _, _)) => break
+                }
+                continue
+            }
+
+            // Reap completed worker results without blocking.
+            drain_pool_nonblocking(done_ch, mut drained, index, mut pt, mut deferred_in_flight, mut deferred_results)
+
+            // Dispatch ready Plain lookahead namespaces in one shared wave snapshot.
+            let macro_ver = na.macro_version()
+            let known_macros = na.known_macros()
+            let chosen = pt.select_dispatch_indices(
+                index,
+                ld.ordered.len(),
+                file_descs.view_of(),
+                known_macros,
+                macro_ver,
+                0,
+                cfg.options.warning_mode,
+                empty_skips
+            )
+            if !chosen.is_empty() {
+                let wave = na.wave_snapshot()
+                let snap_globals_len = wave.snap_globals_len
+                let snap_epoch = pt.foreign_mutation_epoch
+                let sent_tl: u64 = 0
+                for ci in 0..chosen.len() {
+                    let (j, needs_engine) = chosen[ci]
+                    let prep_res = try prepare_source(ld.ordered[j])
+                    match prep_res {
+                        .Ok(resolution) => {
+                            let inp = build_namespace_input_for(ld.ordered[j], j, move resolution)
+                            let item = light_cljs.parallel_top_level.TopLevelWorkItem {
+                                source_index: j
+                                needs_engine
+                                is_entry: is_single_eval && j == eager_end
+                                snap_index: index
+                                snap_globals_len
+                                snap_macro_version: macro_ver
+                                snap_env_bundles: 0
+                                snap_data_readers: 0
+                                snap_foreign_epoch: snap_epoch
+                                job: wave.job(j)
+                                input: move inp
+                            }
+                            let _ = work_sink.send(.TopLevel(std.Box.new(move item)))
+                            sent_tl += 1
+                        }
+                        .Err(_) => {
+                            // Replay prepare_source error canonically on coordinator.
+                            pt.reap_one(index, light_cljs.parallel_top_level.TopLevelResultMsg {
+                                source_index: j
+                                outcome: .NeedCoordinator { retry: false }
+                            })
+                        }
+                    }
+                }
+                session.note_top_level_dispatched(sent_tl)
+            }
+
+            // Wait for canonical `index` if already running on a worker.
+            while pt.is_running(index) {
+                match try done_ch.recv() {
+                    .Ok(out) => route_pool_outcome(move out, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                    .Err(_) => break
+                }
+            }
+
+            // Match analyze_one's macro drain barrier: drain pending before publishing or analyzing when macros exist.
+            if na.has_macros() {
+                while na.pending_merges() > 0 && drain_head < drain_indices.len() {
+                    let src_idx = drain_indices[drain_head]
+                    drain_head += 1
+                    let pidx = na.pending_head()
+                    wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                    let pre = deferred_results.remove(pidx) ?? Map.new()
+                    let dres = na.drain_front_with_results(mut pre, pt.foreign_mutation_epoch)
+                    match dres {
+                        .Err(le) => {
+                            drain_failed = true
+                            loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                            break
+                        }
+                        .Ok((.Some(dlrefs), merged, fallbacks)) => {
+                            session.note_deferred_merged(merged, fallbacks)
+                            let vres = try visit_lazy_batch(mut ld, dlrefs.view_of(), src_idx, cfg.options, mut na)
+                            if vres is .Err(e) {
+                                loop_err = .Some(move e)
+                                break
+                            }
+                            sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+                        }
+                        .Ok((.None, _, _)) => break
+                    }
+                }
+                if loop_err.is_some() { break }
+            }
+
+            let cur_name = ld.ordered[index].name
+            let ready_pub = pt.take_ready(index, cur_name, na, na.macro_version(), 0, 0)
+            let mutated_foreign = false
+            let pub_units: u64 = 0
+            let lazy_refs: Vec<light_cljs.analyzer.LazySiteRef> = match ready_pub {
+                .Some(pub_ns) => {
+                    mutated_foreign = pub_ns.mutated_foreign_ns
+                    pub_units = pub_ns.local_unit_count
+                    na.publish_overlay_namespace(move pub_ns, light_cljs.analyzer.LOCAL_UNIT_BASE_ID)
+                }
+                .None => {
+                    let res_res = try prepare_source(ld.ordered[index])
+                    let resolution = match res_res {
+                        .Ok(r) => move r
+                        .Err(e) => {
+                            loop_err = .Some(move e)
+                            break
+                        }
+                    }
+                    let inp = build_namespace_input_for(ld.ordered[index], index, move resolution)
+                    let is_entry = is_single_eval && index == eager_end
+                    let globals_before = na.globals_len()
+                    let ares = try na.analyze_one(inp, is_entry)
+                    match ares {
+                        .Err(le) => {
+                            loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                            break
+                        }
+                        .Ok(lrefs) => {
+                            for gi in globals_before..na.program.globals.len() {
+                                if na.program.globals[gi].declared && na.program.globals[gi].ns != cur_name {
+                                    mutated_foreign = true
+                                    break
+                                }
+                            }
+                            move lrefs
+                        }
+                    }
+                }
+            }
+
+            pt.note_published(index, cur_name, mutated_foreign)
+            session.note_top_level_published(cur_name, pub_units)
+            let just_pending = na.pending_len() - 1
+            submit_deferred_for_pending(na, just_pending, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight)
+            drain_indices.push(index)
+            let vres = try visit_lazy_batch(mut ld, lazy_refs.view_of(), index, cfg.options, mut na)
+            if vres is .Err(e) {
+                loop_err = .Some(move e)
+                break
+            }
+            sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+            index += 1
+            while na.pending_merges() > 6 && drain_head < drain_indices.len() {
+                let src_idx = drain_indices[drain_head]
+                drain_head += 1
+                let pidx = na.pending_head()
+                wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                let pre = deferred_results.remove(pidx) ?? Map.new()
+                let dres = na.drain_front_with_results(mut pre, pt.foreign_mutation_epoch)
+                match dres {
+                    .Err(le) => {
+                        drain_failed = true
+                        loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                        break
+                    }
+                    .Ok((.Some(dlrefs), merged, fallbacks)) => {
+                        session.note_deferred_merged(merged, fallbacks)
+                        let vres2 = try visit_lazy_batch(mut ld, dlrefs.view_of(), src_idx, cfg.options, mut na)
+                        if vres2 is .Err(e) {
+                            loop_err = .Some(move e)
+                            break
+                        }
+                        sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+                    }
+                    .Ok((.None, _, _)) => break
+                }
+            }
+            if loop_err.is_some() { break }
+        }
+
+        // Shutdown cleanly on both normal exit and loop_err before leaving scope.
+        std.sync.Sink.close(work_sink)
+        std.sync.Channel.close(work_ch)
+        std.Vec.drain_with(move tasks) { move t => t.join_ok() }
+    }
+    let _ = session.counters()
+    std.sync.Sink.release(move work_sink)
+    std.sync.Channel.release(move work_ch)
+    std.sync.Channel.release(move done_ch)
+    session.close()
+
+    if loop_err is .Some(err) {
+        if !drain_failed {
+            while na.pending_merges() > 0 {
+                let dres = try na.drain_front()
+                match dres {
+                    .Ok(.Some(_)) => ()
+                    .Ok(.None) => break
+                    .Err(le) => {
+                        err = format_located_err(ld.ordered.view_of(), le)
+                        break
+                    }
+                }
+            }
+        }
+        fail err
+    }
+
+    let finished = na.finish(eager_end, is_single_eval) catch {
+        le => fail format_located_err(ld.ordered.view_of(), le)
+    }
+    let prog = move finished.program
+    let warnings = move finished.warnings
+    locate_warnings(ld.ordered.view_of(), mut warnings)
+
+    if module_opt is .Some(m) {
+        m.link(mut prog) catch {
+            light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
+        }
+    }
+
+    let pkgs: Vec<light_cljs.ir.ProgramPackage> = []
+    let files: Vec<SourceFileEntry> = Vec.with_capacity(ld.ordered.len())
+    let ch_entries: Vec<(u64, str, str)> = []
+    for i in 0..ld.ordered.len() {
+        let f = ld.ordered[i]
+        for pi in 0..f.resolution.packages.len() {
+            let p = f.resolution.packages[pi]
+            pkgs.push(light_cljs.ir.ProgramPackage { source_index: i, name: p.name.clone(), side_effect: p.side_effect })
+        }
+        files.push(SourceFileEntry { path: f.path.clone(), source: f.source.clone() })
+        if f.compile_half is .Some(ch) {
+            ch_entries.push((i, ch.path.clone(), ch.source.clone()))
+        }
+    }
+    prog.packages = move pkgs
+    if !ch_entries.is_empty() {
+        let ch_idxs: Vec<Option<u64>> = Vec.with_capacity(files.len())
+        for _ in 0..files.len() { ch_idxs.push(.None) }
+        for ci in 0..ch_entries.len() {
+            let (si, cp, cs) = ch_entries[ci]
+            let extra = files.len()
+            files.push(SourceFileEntry { path: move cp, source: move cs })
+            ch_idxs[si] = .Some(extra)
+        }
+        prog.compile_half_sources = move ch_idxs
+    }
+    CompiledProgram { program: move prog, files: move files, warnings: move warnings }
+}
+
+pub fn analyze_entry_with_backend_config(
+    entry: str,
+    module_opt: Option<light_cljs.module.Module>,
+    move backend: light_cljs.source_provider.SourceBackend,
+    cfg: CompileConfig,
+    build_cfg: light_cljs.build_config.BuildConfiguration
+) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    if !light_cljs.source_provider.valid_namespace(entry) {
+        fail NamespaceCompileError.new("invalid entry namespace: use dot-separated ASCII names; js is reserved")
+    }
+    let ld = Loader {
+        backend: move backend,
+        states: Map.new(),
+        stack: [],
+        ordered: [],
+        warning_mode: cfg.options.warning_mode,
+        slots: cfg.slots,
+        raw_cache: Map.new(),
+        raw_err_cache: Map.new(),
+        parses: Map.new()
+    }
+    if module_opt is .Some(m) {
+        let m_entry = m.entry() catch {
+            light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
+        }
+        if m_entry != entry {
+            fail NamespaceCompileError.new("module entry mismatch")
+        }
+        let roots = m.roots()
+        for ri in 0..roots.len() {
+            ld.load(roots[ri])?
+        }
+    } else {
+        ld.load(entry)?
+    }
+    if ld.ordered.is_empty() {
+        fail NamespaceCompileError.new("no source for namespace $entry")
+    }
+    let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
+    na.set_build_config(build_cfg)
+    let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
+    source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
+    na.add_warnings(init_sw.view_of())
+
+    if cfg.slots.count > 1 && ld.ordered.len() >= 2 {
+        analyze_entry_with_backend_config_parallel(mut ld, module_opt, cfg, move na)?
+    } else {
+        analyze_entry_with_backend_config_serial(mut ld, module_opt, cfg, move na)?
+    }
 }
 
 priv fn clone_parser_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.parser.Node> {
@@ -2548,6 +3040,459 @@ pub fn analyze_entry_with_backend_cached(
     analyze_entry_with_backend_cached_config(entry, module_opt, move backend, cfg, cache_opts, light_cljs.build_config.BuildConfiguration.new())?
 }
 
+priv fn sync_loader_rec(
+    mut rec: light_cljs.dependency_manifest.LoaderRecord
+    ordered: [NamespaceSource]
+) {
+    for i in rec.sources.len()..ordered.len() {
+        append_loader_source(mut rec, ordered[i])
+    }
+}
+
+priv fn sync_skip_names(
+    cache: light_cljs.compile_cache.CompileCache
+    ordered: [NamespaceSource]
+    from_idx: u64
+    mut skip_names: Set<str>
+) {
+    for i in from_idx..ordered.len() {
+        let nm = ordered[i].name
+        if cache.has_candidates(nm) {
+            let _ = skip_names.insert(nm.clone())
+        }
+    }
+}
+
+priv fn build_lookup_window(
+    ordered: [NamespaceSource]
+    cur_idx: u64
+) -> Vec<light_cljs.compile_cache.LookupWindowItem> {
+    let max_n = light_cljs.compile_cache.LOOKUP_WINDOW_MAX_NS
+    let end = if cur_idx + max_n < ordered.len() { cur_idx + max_n } else { ordered.len() }
+    let out: Vec<light_cljs.compile_cache.LookupWindowItem> = Vec.with_capacity(end - cur_idx)
+    for i in cur_idx..end {
+        let f = ordered[i]
+        let cht: Option<str> = match f.compile_half {
+            .Some(ch) => .Some(ch.source.clone())
+            .None => .None
+        }
+        out.push(light_cljs.compile_cache.LookupWindowItem {
+            text: f.source.clone()
+            compile_half_text: cht
+            has_macros_hint: file_has_defmacro(f)
+        })
+    }
+    move out
+}
+
+priv fn finish_cached_program(
+    ld: Loader
+    module_opt: Option<light_cljs.module.Module>
+    move na: light_cljs.analyzer.NamespaceAnalysis
+    eager_end: u64
+    is_single_eval: bool
+    move cache_counts: light_cljs.compile_stats.CacheCounts
+) -> CachedCompileResult fails { NamespaceCompileError } {
+    let finished = na.finish(eager_end, is_single_eval) catch {
+        le => fail format_located_err(ld.ordered.view_of(), le)
+    }
+    let prog = move finished.program
+    let warnings = move finished.warnings
+    locate_warnings(ld.ordered.view_of(), mut warnings)
+
+    if module_opt is .Some(m) {
+        m.link(mut prog) catch {
+            light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
+        }
+    }
+
+    let pkgs: Vec<light_cljs.ir.ProgramPackage> = []
+    let files: Vec<SourceFileEntry> = Vec.with_capacity(ld.ordered.len())
+    let ch_entries: Vec<(u64, str, str)> = []
+    for i in 0..ld.ordered.len() {
+        let f = ld.ordered[i]
+        for pi in 0..f.resolution.packages.len() {
+            let p = f.resolution.packages[pi]
+            pkgs.push(light_cljs.ir.ProgramPackage { source_index: i, name: p.name.clone(), side_effect: p.side_effect })
+        }
+        files.push(SourceFileEntry { path: f.path.clone(), source: f.source.clone() })
+        if f.compile_half is .Some(ch) {
+            ch_entries.push((i, ch.path.clone(), ch.source.clone()))
+        }
+    }
+    prog.packages = move pkgs
+    if !ch_entries.is_empty() {
+        let ch_idxs: Vec<Option<u64>> = Vec.with_capacity(files.len())
+        for _ in 0..files.len() { ch_idxs.push(.None) }
+        for ci in 0..ch_entries.len() {
+            let (si, cp, cs) = ch_entries[ci]
+            let extra = files.len()
+            files.push(SourceFileEntry { path: move cp, source: move cs })
+            ch_idxs[si] = .Some(extra)
+        }
+        prog.compile_half_sources = move ch_idxs
+    }
+    CachedCompileResult {
+        compiled: CompiledProgram { program: move prog, files: move files, warnings: move warnings }
+        cache_counts: move cache_counts
+    }
+}
+
+priv fn analyze_entry_with_backend_cached_parallel(
+    mut ld: Loader
+    module_opt: Option<light_cljs.module.Module>
+    cfg: CompileConfig
+    move na: light_cljs.analyzer.NamespaceAnalysis
+    move cache: light_cljs.compile_cache.CompileCache
+) -> CachedCompileResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NamespaceCompileError } {
+    let eager_end = ld.ordered.len() - 1
+    let is_single_eval = module_opt.is_none()
+    let install_idx = light_cljs.artifact_install.InstallIndex.new()
+    let loader_rec = light_cljs.dependency_manifest.LoaderRecord.empty()
+    sync_loader_rec(mut loader_rec, ld.ordered.view_of())
+    cache.set_slots(cfg.slots)
+
+    let index: u64 = 0
+    let loop_err: Option<NamespaceCompileError> = .None
+    let first_miss_idx: u64 = ld.ordered.len()
+
+    // Phase 1: Zero-pool warm-cache fast path (no ParallelTopLevel or worker threads started on 100% hits).
+    while index < ld.ordered.len() {
+        let f_view = ld.ordered[index]
+        let has_macros = file_has_defmacro(f_view)
+        let ch_install: Option<(str, str)> = match f_view.compile_half {
+            .Some(ch) => .Some((ch.path.clone(), ch.source.clone()))
+            .None => .None
+        }
+        let is_entry = is_single_eval && index == eager_end
+        let win = build_lookup_window(ld.ordered.view_of(), index)
+        let lout = cache.lookup_batched(loader_rec, win.view_of(), index)
+        if lout is .Hit(art) {
+            let isrc = light_cljs.artifact_install.InstallSource {
+                ns_name: f_view.name.clone()
+                path: f_view.path.clone()
+                text: f_view.source.clone()
+                compile_half: ch_install
+                entry: is_entry
+                options: cfg.options
+            }
+            match na.install_cached_namespace_validated_with_macros(art, isrc, index, mut install_idx) {
+                .Ok(_) => {
+                    cache.record_hit(has_macros || na.program.declares_macros(f_view.name))
+                    index += 1
+                    continue
+                }
+                .Err(reason) => {
+                    cache.install_refused(reason)
+                    first_miss_idx = index
+                    break
+                }
+            }
+        } else {
+            first_miss_idx = index
+            break
+        }
+    }
+
+    if index >= ld.ordered.len() {
+        let counts = cache.finish_parallel()
+        return finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts)?
+    }
+
+    // Phase 2: Mixed/Cold parallel analysis + deferred unit pool + batched parallel cache encode/decode.
+    let session = light_cljs.compilation_session.CompilationSession.new(cfg.slots)
+    let session_caps = session.caps
+    let worker_n = cfg.slots.workers()
+    let pt = light_cljs.parallel_top_level.ParallelTopLevel.new(worker_n, session.engine_worker_count())
+    let file_descs: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = []
+    sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+    for k in 0..index {
+        pt.note_published(k, ld.ordered[k].name, false)
+    }
+    let skip_names: Set<str> = Set.new()
+    sync_skip_names(cache, ld.ordered.view_of(), index, mut skip_names)
+
+    let work_ch = std.sync.Channel.new<light_cljs.compilation_session.PoolWorkItem>(0)
+    let work_sink = work_ch.sink()
+    let done_ch = std.sync.Channel.new<light_cljs.compilation_session.PoolOutcome>(0)
+    let drained: Vec<light_cljs.compilation_session.PoolOutcome> = []
+    let deferred_in_flight: Map<u64, u64> = Map.new()
+    let deferred_results: Map<u64, Map<u64, light_cljs.analyzer.DeferredUnitPublication>> = Map.new()
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for wi in 0..worker_n {
+            let t = fork { light_cljs.compilation_session.run_pool_worker(wi, session_caps, work_ch, done_ch) }
+            tasks.push_linear(move t)
+        }
+
+        while index < ld.ordered.len() {
+            // Reap completed worker results without blocking.
+            drain_pool_nonblocking(done_ch, mut drained, index, mut pt, mut deferred_in_flight, mut deferred_results)
+
+            let cur_name = ld.ordered[index].name.clone()
+            let has_macros = file_has_defmacro(ld.ordered[index])
+            let is_entry = is_single_eval && index == eager_end
+
+            // For indices after first_miss_idx, probe cache if candidates exist.
+            if index > first_miss_idx && cache.has_candidates(cur_name) {
+                // Soundness barrier: flush pending drains and publishes before lookup.
+                while na.pending_merges() > 0 {
+                    let pidx = na.pending_head()
+                    wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                    let pre = deferred_results.remove(pidx) ?? Map.new()
+                    match na.drain_front_with_results(mut pre, pt.foreign_mutation_epoch) {
+                        .Ok((.Some(dlrefs), merged, fallbacks)) => {
+                            session.note_deferred_merged(merged, fallbacks)
+                            let vres = try visit_lazy_batch(mut ld, dlrefs.view_of(), index, cfg.options, mut na)
+                            if vres is .Err(e) {
+                                loop_err = .Some(move e)
+                                break
+                            }
+                            sync_loader_rec(mut loader_rec, ld.ordered.view_of())
+                            sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+                            sync_skip_names(cache, ld.ordered.view_of(), index + 1, mut skip_names)
+                        }
+                        .Ok((.None, _, _)) => break
+                        .Err(le) => {
+                            loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                            break
+                        }
+                    }
+                }
+                if loop_err.is_some() { break }
+                cache.flush_publishes()
+
+                let ch_install: Option<(str, str)> = match ld.ordered[index].compile_half {
+                    .Some(ch) => .Some((ch.path.clone(), ch.source.clone()))
+                    .None => .None
+                }
+                let win = build_lookup_window(ld.ordered.view_of(), index)
+                let lout = cache.lookup_batched(loader_rec, win.view_of(), index)
+                if lout is .Hit(art) {
+                    let isrc = light_cljs.artifact_install.InstallSource {
+                        ns_name: cur_name.clone()
+                        path: ld.ordered[index].path.clone()
+                        text: ld.ordered[index].source.clone()
+                        compile_half: ch_install
+                        entry: is_entry
+                        options: cfg.options
+                    }
+                    match na.install_cached_namespace_validated_with_macros(art, isrc, index, mut install_idx) {
+                        .Ok(_) => {
+                            cache.record_hit(has_macros || na.program.declares_macros(cur_name))
+                            pt.note_published(index, cur_name, false)
+                            index += 1
+                            continue
+                        }
+                        .Err(reason) => {
+                            cache.install_refused(reason)
+                        }
+                    }
+                }
+            }
+
+            // Dispatch ready Plain lookahead namespaces (skipping candidate-bearing cache hits).
+            let macro_ver = na.macro_version()
+            let known_macros = na.known_macros()
+            let chosen = pt.select_dispatch_indices(
+                index,
+                ld.ordered.len(),
+                file_descs.view_of(),
+                known_macros,
+                macro_ver,
+                0,
+                cfg.options.warning_mode,
+                skip_names
+            )
+            if !chosen.is_empty() {
+                let wave = na.wave_snapshot()
+                let snap_globals_len = wave.snap_globals_len
+                let snap_epoch = pt.foreign_mutation_epoch
+                let sent_tl: u64 = 0
+                for ci in 0..chosen.len() {
+                    let (j, needs_engine) = chosen[ci]
+                    let prep_res = try prepare_source(ld.ordered[j])
+                    match prep_res {
+                        .Ok(resolution) => {
+                            let inp = build_namespace_input_for(ld.ordered[j], j, move resolution)
+                            let item = light_cljs.parallel_top_level.TopLevelWorkItem {
+                                source_index: j
+                                needs_engine
+                                is_entry: is_single_eval && j == eager_end
+                                snap_index: index
+                                snap_globals_len
+                                snap_macro_version: macro_ver
+                                snap_env_bundles: 0
+                                snap_data_readers: 0
+                                snap_foreign_epoch: snap_epoch
+                                job: wave.job(j)
+                                input: move inp
+                            }
+                            let _ = work_sink.send(.TopLevel(std.Box.new(move item)))
+                            sent_tl += 1
+                        }
+                        .Err(_) => {
+                            pt.reap_one(index, light_cljs.parallel_top_level.TopLevelResultMsg {
+                                source_index: j
+                                outcome: .NeedCoordinator { retry: false }
+                            })
+                        }
+                    }
+                }
+                session.note_top_level_dispatched(sent_tl)
+            }
+
+            // Wait for canonical `index` if running on a worker.
+            while pt.is_running(index) {
+                match try done_ch.recv() {
+                    .Ok(out) => route_pool_outcome(move out, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                    .Err(_) => break
+                }
+            }
+
+            // Prepare capture metadata for `index`.
+            let res_res = try prepare_source(ld.ordered[index])
+            let resolution = match res_res {
+                .Ok(r) => move r
+                .Err(e) => {
+                    loop_err = .Some(move e)
+                    break
+                }
+            }
+            let ch_cap: Option<(str, u64)> = match ld.ordered[index].compile_half {
+                .Some(ch) => .Some((ch.path.clone(), ch.source.len()))
+                .None => .None
+            }
+            let aliases_cap: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(ld.ordered[index].aliases.len())
+            for ai in 0..ld.ordered[index].aliases.len() {
+                let ap = ld.ordered[index].aliases[ai]
+                aliases_cap.push(light_cljs.analyzer.AliasPair { alias: ap.alias.clone(), target: ap.target.clone() })
+            }
+            let cap_in = light_cljs.artifact_capture.CaptureInput {
+                ns_name: cur_name.clone()
+                path: ld.ordered[index].path.clone()
+                source_length: ld.ordered[index].source.len()
+                compile_half: ch_cap
+                entry: is_entry
+                resolution: resolution.duplicate()
+                aliases: move aliases_cap
+                names_from: light_cljs.generated_names.Counters.zero()
+                names_to: light_cljs.generated_names.Counters.zero()
+                reqs: clone_strs(ld.ordered[index].reqs.view_of())
+                options: cfg.options
+                accounting: .Some(light_cljs.artifact_capture.default_accounting())
+            }
+
+            let cap_start = na.begin_capture(index)
+            let ready_pub = pt.take_ready(index, cur_name, na, na.macro_version(), 0, 0)
+            let mutated_foreign = false
+            let pub_units: u64 = 0
+            let lazy_refs: Vec<light_cljs.analyzer.LazySiteRef> = match ready_pub {
+                .Some(pub_ns) => {
+                    mutated_foreign = pub_ns.mutated_foreign_ns
+                    pub_units = pub_ns.local_unit_count
+                    na.publish_overlay_namespace(move pub_ns, light_cljs.analyzer.LOCAL_UNIT_BASE_ID)
+                }
+                .None => {
+                    let inp = build_namespace_input_for(ld.ordered[index], index, move resolution)
+                    let globals_before = na.globals_len()
+                    let ares = try na.analyze_one(inp, is_entry)
+                    match ares {
+                        .Err(le) => {
+                            loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                            break
+                        }
+                        .Ok(lrefs) => {
+                            for gi in globals_before..na.program.globals.len() {
+                                if na.program.globals[gi].declared && na.program.globals[gi].ns != cur_name {
+                                    mutated_foreign = true
+                                    break
+                                }
+                            }
+                            move lrefs
+                        }
+                    }
+                }
+            }
+
+            let vres = try visit_lazy_batch(mut ld, lazy_refs.view_of(), index, cfg.options, mut na)
+            if vres is .Err(e) {
+                loop_err = .Some(move e)
+                break
+            }
+            sync_loader_rec(mut loader_rec, ld.ordered.view_of())
+            sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+            sync_skip_names(cache, ld.ordered.view_of(), index + 1, mut skip_names)
+
+            // Dispatch & drain `index`'s deferred units in parallel before capture so artifacts are self-contained.
+            let just_pending = na.pending_len() - 1
+            submit_deferred_for_pending(na, just_pending, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight)
+            while na.pending_merges() > 0 {
+                let pidx = na.pending_head()
+                wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                let pre = deferred_results.remove(pidx) ?? Map.new()
+                match na.drain_front_with_results(mut pre, pt.foreign_mutation_epoch) {
+                    .Ok((.Some(dlrefs), merged, fallbacks)) => {
+                        session.note_deferred_merged(merged, fallbacks)
+                        let vres2 = try visit_lazy_batch(mut ld, dlrefs.view_of(), index, cfg.options, mut na)
+                        if vres2 is .Err(e) {
+                            loop_err = .Some(move e)
+                            break
+                        }
+                        sync_loader_rec(mut loader_rec, ld.ordered.view_of())
+                        sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+                        sync_skip_names(cache, ld.ordered.view_of(), index + 1, mut skip_names)
+                    }
+                    .Ok((.None, _, _)) => break
+                    .Err(le) => {
+                        loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                        break
+                    }
+                }
+            }
+            if loop_err.is_some() { break }
+
+            let ns_has_macros = has_macros || na.program.declares_macros(cur_name)
+            let art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str> =
+                na.capture_namespace_with_macros(cap_start, index, cap_in)
+            let cht_pub: Option<str> = match ld.ordered[index].compile_half {
+                .Some(ch) => .Some(ch.source.clone())
+                .None => .None
+            }
+            cache.publish_namespace_deferred(
+                loader_rec,
+                ld.ordered[index].source,
+                cht_pub,
+                na.program.namespaces.view_of(),
+                ns_has_macros,
+                move art_res
+            )
+            install_idx.extend(na.program)
+            pt.note_published(index, cur_name, mutated_foreign)
+            session.note_top_level_published(cur_name, pub_units)
+            index += 1
+        }
+
+        std.sync.Sink.close(work_sink)
+        std.sync.Channel.close(work_ch)
+        std.Vec.drain_with(move tasks) { move t => t.join_ok() }
+    }
+    let _ = session.counters()
+    std.sync.Sink.release(move work_sink)
+    std.sync.Channel.release(move work_ch)
+    std.sync.Channel.release(move done_ch)
+    session.close()
+
+    if loop_err is .Some(err) {
+        let _ = cache.finish_parallel()
+        fail err
+    }
+
+    let counts = cache.finish_parallel()
+    finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts)?
+}
+
 pub fn analyze_entry_with_backend_cached_config(
     entry: str,
     module_opt: Option<light_cljs.module.Module>,
@@ -2596,6 +3541,9 @@ pub fn analyze_entry_with_backend_cached_config(
     na.add_warnings(init_sw.view_of())
 
     let cache = light_cljs.compile_cache.CompileCache.open_with_config(cache_opts, cfg.options, build_cfg.fingerprint(), entry)
+    if cfg.slots.count > 1 && ld.ordered.len() >= 2 {
+        return analyze_entry_with_backend_cached_parallel(mut ld, module_opt, cfg, move na, move cache)?
+    }
     let install_idx = light_cljs.artifact_install.InstallIndex.new()
     let loader_rec = light_cljs.dependency_manifest.LoaderRecord.empty()
     let index: u64 = 0

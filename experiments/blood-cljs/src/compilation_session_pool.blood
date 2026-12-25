@@ -1,0 +1,250 @@
+namespace light_cljs.compilation_session
+
+// Stage 6PAR-3 unified pool work/outcome types, macro-free deferred-unit
+// classifier, unified worker loop, and Track 1 BBPS v1 `MacroHost` fork hook.
+//
+// Track 1 BBPS v1 fork hook:
+// When Track 1 (`feat/blood-lexer-parser`) merges BBPS v1 snapshot/fork into
+// `macro_host.blood`, wire:
+//   1. `EngineWorkerCapabilities.bbps_fork_available = true`
+//   2. `EngineSnapshot.bbps_image` populated from `MacroHost.snapshot_bbps()`
+//   3. `EngineWorkerSlot.fork_from_snapshot` calling `MacroHost.fork_from_bbps(snap.bbps_image)`
+//   4. `CompilationSession.engine_worker_count()` feeding `ParallelTopLevel.admit_engine_workers`
+//   5. `run_pool_worker` routing `needs_engine` `.TopLevel` and macro-calling `.DeferredUnit`
+//      items onto the forked worker isolate instead of returning `.NeedsEngine` / `.None`.
+
+pub struct EngineSnapshot {
+    pub bbps_image: Vec<u8>
+    pub macro_version: u64
+    pub known_macros: Set<str>
+    pub config_entries: Vec<(str, str)>
+    pub prefix_cursor: u64
+    pub prefix_bundles: u64
+    pub prefix_env_bundles: u64
+}
+
+pub fn EngineSnapshot.empty(macro_version: u64) -> EngineSnapshot {
+    EngineSnapshot {
+        bbps_image: []
+        macro_version
+        known_macros: Set.new()
+        config_entries: []
+        prefix_cursor: 0
+        prefix_bundles: 0
+        prefix_env_bundles: 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EngineWorkerCapabilities {
+    pub bbps_fork_available: bool
+    pub max_engine_workers: u64
+    pub memory_limit_bytes: u64
+}
+
+pub fn EngineWorkerCapabilities.plain_only(policy: PoolPolicy) -> EngineWorkerCapabilities {
+    EngineWorkerCapabilities {
+        bbps_fork_available: false
+        max_engine_workers: 0
+        memory_limit_bytes: policy.memory_limit_bytes
+    }
+}
+
+@derive(Copy)
+pub struct EngineWorkerSlot {
+    pub slot_id: u64
+    pub active: bool
+    pub macro_version: u64
+    pub prefix_cursor: u64
+    pub capabilities: EngineWorkerCapabilities
+}
+
+pub fn EngineWorkerSlot.inactive(slot_id: u64, caps: EngineWorkerCapabilities) -> EngineWorkerSlot {
+    EngineWorkerSlot {
+        slot_id
+        active: false
+        macro_version: 0
+        prefix_cursor: 0
+        capabilities: caps
+    }
+}
+
+/// Track 1 BBPS v1 fork hook: activate an engine worker isolate from `snap`.
+/// Returns `false` cleanly while `!slot.capabilities.bbps_fork_available`.
+pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool {
+    if !slot.capabilities.bbps_fork_available || snap.bbps_image.is_empty() {
+        return false
+    }
+    // Track 1 merge hook: instantiate forked MacroHost here from `snap.bbps_image`
+    // and apply `snap.config_entries`.
+    slot.active = true
+    slot.macro_version = snap.macro_version
+    slot.prefix_cursor = snap.prefix_cursor
+    true
+}
+
+pub fn EngineWorkerSlot.can_run_engine(slot: EngineWorkerSlot) -> bool {
+    slot.active && slot.capabilities.bbps_fork_available
+}
+
+pub fn EngineWorkerSlot.retire(mut slot: EngineWorkerSlot) {
+    slot.active = false
+    slot.macro_version = 0
+    slot.prefix_cursor = 0
+}
+
+pub enum PoolWorkItem {
+    TopLevel(Box<light_cljs.parallel_top_level.TopLevelWorkItem>)
+    DeferredUnit(Box<light_cljs.analyzer.DeferredUnitJob>)
+}
+
+pub enum PoolOutcome {
+    TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg)
+    DeferredUnit(light_cljs.analyzer.DeferredUnitResult)
+}
+
+priv fn split_once_slash(s: str) -> Option<(str, str)> {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if bs[i] == '/' {
+            let l = std.text.from_utf8_slice(bs[0..i]) catch { std.Malformed { .. } => return .None }
+            let r = std.text.from_utf8_slice(bs[(i + 1)..bs.len()]) catch { std.Malformed { .. } => return .None }
+            return .Some((move l, move r))
+        }
+    }
+    .None
+}
+
+priv fn symbol_names_macro(
+    sym_ns: Option<str>
+    sym_name: str
+    known_macros: Set<str>
+    aliases: [light_cljs.analyzer.AliasPair]
+    refers: [light_cljs.analyzer.ReferEntry]
+    ns_name: str
+) -> bool {
+    match sym_ns {
+        .Some(prefix) => {
+            let target_ns: str = for ai in 0..aliases.len() {
+                if aliases[ai].alias == prefix { break aliases[ai].target.clone() }
+            } else { prefix }
+            known_macros.contains("$target_ns/$sym_name")
+        }
+        .None => {
+            for ri in 0..refers.len() {
+                let r = refers[ri]
+                if r.local == sym_name {
+                    return known_macros.contains("${r.ns}/${r.original}")
+                }
+            }
+            known_macros.contains("$ns_name/$sym_name")
+                || known_macros.contains("cljs.core/$sym_name")
+        }
+    }
+}
+
+/// Fast conservative check whether a deferred unit `Form` can execute without
+/// entering any JS macro engine. Returns `true` immediately when no JS macros
+/// are registered and no `defmacro` head appears.
+pub fn is_deferred_unit_macro_free(
+    form: light_cljs.compiler_data.Form
+    known_macros: Set<str>
+    aliases: [light_cljs.analyzer.AliasPair]
+    refers: [light_cljs.analyzer.ReferEntry]
+    ns_name: str
+) -> bool {
+    if form.nodes.is_empty() { return true }
+    let has_known = !known_macros.is_empty()
+    let stack: Vec<light_cljs.compiler_data.FormId> = [form.root]
+    while !stack.is_empty() {
+        let fid = stack.pop() catch { std.NotFound { .. } => break }
+        if fid.index >= form.nodes.len() { continue }
+        let node = form.nodes[fid.index]
+        if node.metadata is .Some(m) {
+            stack.push(m)
+        }
+        if node.compiler_payload is .Some(p) {
+            stack.push(p)
+        }
+        match node.kind {
+            .Scalar => ()
+            .List(cs) => {
+                if !cs.is_empty() {
+                    let head_fid = cs[0]
+                    let did = form.data[head_fid.index]
+                    let skip_quoted = false
+                    if did.index < form.arena.entries.len() {
+                        if form.arena.entries[did.index].kind is .Symbol(nm) {
+                            let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(nm.name.view_of())
+                            let h_ns: Option<str> = match nm.ns {
+                                .Some(ns_u16) => .Some(light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of()))
+                                .None => .None
+                            }
+                            if h_name == "quote" && (h_ns.is_none() || h_ns == .Some("cljs.core") || h_ns == .Some("clojure.core")) {
+                                skip_quoted = true
+                            } else if h_name == "defmacro" && (h_ns.is_none() || h_ns == .Some("cljs.core") || h_ns == .Some("clojure.core")) {
+                                return false
+                            } else if has_known {
+                                if h_ns.is_none() && split_once_slash(h_name) is .Some((p, m)) {
+                                    if symbol_names_macro(.Some(p), m, known_macros, aliases, refers, ns_name) {
+                                        return false
+                                    }
+                                } else if symbol_names_macro(h_ns, h_name, known_macros, aliases, refers, ns_name) {
+                                    return false
+                                }
+                            }
+                        }
+                    }
+                    if !skip_quoted {
+                        for i in 0..cs.len() { stack.push(cs[i]) }
+                    }
+                }
+            }
+            .Vector(cs) | .Map(cs) | .Set(cs) => {
+                for i in 0..cs.len() { stack.push(cs[i]) }
+            }
+        }
+    }
+    true
+}
+
+/// Unified persistent worker loop servicing both parallel top-level Plain
+/// namespaces and macro-free deferred-unit jobs while reusing one `CoreBindings`.
+pub fn run_pool_worker(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    work_ch: std.sync.Channel<PoolWorkItem>
+    done_ch: std.sync.Channel<PoolOutcome>
+) {
+    let cb = light_cljs.compiler_reader.CoreBindings.new()
+    let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
+    loop {
+        let item = work_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        match item {
+            .TopLevel(tl_box) => {
+                let tl_item = std.Box.take(mut tl_box)
+                if tl_item.needs_engine && !eng_slot.can_run_engine() {
+                    if caps.bbps_fork_available {
+                        let _ = eng_slot.fork_from_snapshot(EngineSnapshot.empty(tl_item.snap_macro_version))
+                    }
+                    let msg = light_cljs.parallel_top_level.TopLevelResultMsg {
+                        source_index: tl_item.source_index
+                        outcome: .NeedsEngine
+                    }
+                    let _ = done_ch.send(.TopLevel(move msg))
+                } else {
+                    let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work(move tl_item, move cb)
+                    cb = move cb2
+                    let _ = done_ch.send(.TopLevel(move msg))
+                }
+            }
+            .DeferredUnit(du_box) => {
+                let du_job = std.Box.take(mut du_box)
+                let (dres, cb2) = light_cljs.analyzer.analyze_deferred_unit_job(move du_job, move cb)
+                cb = move cb2
+                let _ = done_ch.send(.DeferredUnit(move dres))
+            }
+        }
+    }
+    eng_slot.retire()
+}

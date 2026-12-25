@@ -1,0 +1,152 @@
+namespace light_cljs.stage6_par2_tests
+
+priv fn mk_desc(name: str, src: str, move reqs: Vec<str>, move aliases: Vec<light_cljs.analyzer.AliasPair>) -> light_cljs.parallel_top_level.TopLevelFileDesc {
+    let tree = light_cljs.parser.parse(src) catch {
+        _ => {
+            assert false
+            light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
+        }
+    }
+    light_cljs.parallel_top_level.TopLevelFileDesc {
+        name: name.clone()
+        source: src.clone()
+        syntax: move tree
+        compile_half: .None
+        aliases: move aliases
+        r#requires: move reqs
+        namespace_imports: []
+        refers: []
+        runtime_refers: []
+    }
+}
+
+test "stage6_par2 classify_top_level distinguishes Plain, Engine, and CoordinatorOnly" {
+    let macros: Set<str> = Set.new()
+    let _ = macros.insert("demo.mac/my-mac")
+    let plain = mk_desc("demo.plain", "(ns demo.plain)\n(defn add [a b] (+ a b))\n(def x 10)\n", [], [])
+    assert light_cljs.parallel_top_level.classify_top_level(plain, macros, 0, false) == .Plain
+
+    let defm = mk_desc("demo.m", "(ns demo.m)\n(defmacro foo [x] x)\n", [], [])
+    assert light_cljs.parallel_top_level.classify_top_level(defm, macros, 0, false) == .CoordinatorOnly
+
+    let meta_m = mk_desc("demo.mm", "(ns demo.mm)\n(defn ^:macro bar [x] x)\n", [], [])
+    assert light_cljs.parallel_top_level.classify_top_level(meta_m, macros, 0, false) == .CoordinatorOnly
+
+    let eng = mk_desc(
+        "demo.u",
+        "(ns demo.u (:require [demo.mac :as m]))\n(m/my-mac 1 2)\n",
+        ["demo.mac"],
+        [light_cljs.analyzer.AliasPair { alias: "m", target: "demo.mac" }]
+    )
+    assert light_cljs.parallel_top_level.classify_top_level(eng, macros, 0, false) == .Engine
+
+    let deferred_call = mk_desc(
+        "demo.d",
+        "(ns demo.d (:require [demo.mac :as m]))\n(defn f [] (m/my-mac 1))\n",
+        ["demo.mac"],
+        [light_cljs.analyzer.AliasPair { alias: "m", target: "demo.mac" }]
+    )
+    assert light_cljs.parallel_top_level.classify_top_level(deferred_call, macros, 0, false) == .Plain
+    assert light_cljs.parallel_top_level.classify_top_level(deferred_call, macros, 0, true) == .Engine
+
+    let tagged = mk_desc("demo.t", "(ns demo.t)\n(def x #foo/bar 1)\n", [], [])
+    assert light_cljs.parallel_top_level.classify_top_level(tagged, macros, 0, false) == .Plain
+    assert light_cljs.parallel_top_level.classify_top_level(tagged, macros, 1, false) == .Engine
+}
+
+test "stage6_par2 extend_graph enforces strict forward DAG dependencies" {
+    let f0 = mk_desc("app.base", "(ns app.base) (def v 1)", [], [])
+    let f1 = mk_desc("app.a", "(ns app.a (:require [app.base :as b])) (def a b/v)", ["app.base"], [light_cljs.analyzer.AliasPair { alias: "b", target: "app.base" }])
+    let f2 = mk_desc("app.b", "(ns app.b) (def b app.base/v)", [], [])
+    let f3 = mk_desc("app.top", "(ns app.top (:require [app.a] [app.b])) (def t (+ app.a/a app.b/b))", ["app.a", "app.b"], [])
+    let pt = light_cljs.parallel_top_level.ParallelTopLevel.new(4, 0)
+    pt.extend_graph([f0, f1, f2, f3])
+    let empty: Set<str> = Set.new()
+    let none0 = pt.select_dispatch_indices(0, 4, [mk_desc("app.base", "(ns app.base) (def v 1)", [], []), mk_desc("app.a", "(ns app.a (:require [app.base :as b])) (def a b/v)", ["app.base"], [light_cljs.analyzer.AliasPair { alias: "b", target: "app.base" }]), mk_desc("app.b", "(ns app.b) (def b app.base/v)", [], []), mk_desc("app.top", "(ns app.top (:require [app.a] [app.b])) (def t (+ app.a/a app.b/b))", ["app.a", "app.b"], [])], empty, 0, 0, false, empty)
+    assert none0.is_empty()
+    pt.note_published(0, "app.base", false)
+    let ready = pt.select_dispatch_indices(0, 4, [mk_desc("app.base", "(ns app.base) (def v 1)", [], []), mk_desc("app.a", "(ns app.a (:require [app.base :as b])) (def a b/v)", ["app.base"], [light_cljs.analyzer.AliasPair { alias: "b", target: "app.base" }]), mk_desc("app.b", "(ns app.b) (def b app.base/v)", [], []), mk_desc("app.top", "(ns app.top (:require [app.a] [app.b])) (def t (+ app.a/a app.b/b))", ["app.a", "app.b"], [])], empty, 0, 0, false, empty)
+    assert ready.len() == 2
+    assert ready[0].0 == 1
+    assert ready[1].0 == 2
+}
+
+priv fn make_wide_project(n: u64) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    files.push(("app/base.cljs", "(ns app.base)\n(def ^:const k 3)\n(defprotocol Tag (tag [this]))\n(defrecord Item [x] Tag (tag [this] (+ x k)))\n(defn combine [a b] (+ (* a 7) b))\n"))
+    let req_b = std.bytes.Bytes.new()
+    let sum_b = std.bytes.Bytes.new()
+    for i in 0..n {
+        let nm = "app.m$i"
+        let path = "app/m$i.cljs"
+        let src = "(ns $nm (:require [app.base :as b]))\n(def item-$i (b/->Item $i))\n(defn val-$i [z] (b/combine z (b/tag item-$i)))\n(defn helper-$i [a] (+ a (val-$i $i)))\n"
+        files.push((path, src))
+        req_b.push_str(" [$nm :as m$i]")
+        if i > 0 { sum_b.push_byte(' ') }
+        sum_b.push_str("(m$i/helper-$i $i)")
+    }
+    let reqs = req_b.to_str() ?? ""
+    let sums = sum_b.to_str() ?? ""
+    files.push(("app/main.cljs", "(ns app.main (:require [app.base :as b]$reqs))\n(defn run [] (+ $sums))\n(run)\n"))
+    move files
+}
+
+priv fn compile_mem_with_jobs(files: [(str, str)], jobs: u64, warn: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let opts = light_cljs.analyzer.default_options()
+    opts.warning_mode = warn
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: opts
+        slots: light_cljs.scheduler.Slots { count: jobs }
+        assertions_enabled: true
+        scope_override: .None
+    }
+    let compiled = light_cljs.compiler.analyze_entry_with_backend("app.main", .None, .Memory(move prov), cfg) catch {
+        err => {
+            assert false
+            return err.format()
+        }
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(
+        move compiled.program,
+        light_cljs.application.ApplicationOptions.new(.Advanced),
+        ctx
+    )
+    prep.emit_js_ctx(ctx)
+}
+
+test "stage6_par2 wide DAG compiles identically across jobs 1 2 4 8" {
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            let files = make_wide_project(16)
+            let j1 = compile_mem_with_jobs(files.view_of(), 1, false)
+            let j2 = compile_mem_with_jobs(files.view_of(), 2, false)
+            let j4 = compile_mem_with_jobs(files.view_of(), 4, false)
+            let j8 = compile_mem_with_jobs(files.view_of(), 8, false)
+            assert j1 == j2
+            assert j1 == j4
+            assert j1 == j8
+            let w1 = compile_mem_with_jobs(files.view_of(), 1, true)
+            let w4 = compile_mem_with_jobs(files.view_of(), 4, true)
+            assert w1 == w4
+        }
+    }
+}
+
+test "stage6_par2 mixed macro and plain namespaces match jobs 1 vs 4" {
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            let files: [(str, str); 5] = [
+                ("app/mac.cljs", "(ns app.mac)\n(defmacro twice [x] `(+ ~x ~x))\n"),
+                ("app/p1.cljs", "(ns app.p1)\n(defn f1 [a] (+ a 1))\n"),
+                ("app/p2.cljs", "(ns app.p2)\n(defn f2 [a] (+ a 2))\n"),
+                ("app/use.cljs", "(ns app.use (:require [app.mac :refer [twice]] [app.p1 :as p1]))\n(defn u [z] (twice (p1/f1 z)))\n"),
+                ("app/main.cljs", "(ns app.main (:require [app.use :as u] [app.p2 :as p2]))\n(defn run [] (+ (u 5) (p2/f2 3)))\n(run)\n")
+            ]
+            let j1 = compile_mem_with_jobs(files, 1, true)
+            let j4 = compile_mem_with_jobs(files, 4, true)
+            assert j1 == j4
+        }
+    }
+}

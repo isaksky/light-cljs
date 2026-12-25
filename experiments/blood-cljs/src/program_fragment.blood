@@ -501,3 +501,1917 @@ test "compact_expressions drops dead exprs and remaps side tables" {
         _ => assert false
     }
 }
+
+// =============================================================================
+// Stage 6PAR-1: SharedPrefix, Publication, compact_resolution_snapshot,
+// changed_global_entries, append, and append_published (`src/program_fragment.rs`).
+// =============================================================================
+
+pub struct PublishedIds {
+    pub shared: u64
+    pub suffix: Vec<u64>
+}
+
+pub fn PublishedIds.identity(shared: u64) -> PublishedIds {
+    PublishedIds { shared, suffix: [] }
+}
+
+pub fn PublishedIds.map(p: PublishedIds, id: u64) -> u64 {
+    if id < p.shared { id } else { p.suffix[id - p.shared] }
+}
+
+pub fn PublishedIds.clone_ids(p: PublishedIds) -> PublishedIds {
+    let suffix: Vec<u64> = Vec.with_capacity(p.suffix.len())
+    for i in 0..p.suffix.len() { suffix.push(p.suffix[i]) }
+    PublishedIds { shared: p.shared, suffix: move suffix }
+}
+
+pub struct Publication {
+    pub exprs: PublishedIds
+    pub locals: PublishedIds
+    pub recur_targets: PublishedIds
+    pub strings: PublishedIds
+    pub named: PublishedIds
+    pub globals: PublishedIds
+    pub js: PublishedIds
+}
+
+pub fn Publication.clone_pub(p: Publication) -> Publication {
+    Publication {
+        exprs: p.exprs.clone_ids()
+        locals: p.locals.clone_ids()
+        recur_targets: p.recur_targets.clone_ids()
+        strings: p.strings.clone_ids()
+        named: p.named.clone_ids()
+        globals: p.globals.clone_ids()
+        js: p.js.clone_ids()
+    }
+}
+
+pub fn Publication.expr(p: Publication, id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+    light_cljs.ir.ExprId { index: p.exprs.map(id.index) }
+}
+
+pub fn Publication.opt_expr(p: Publication, id: Option<light_cljs.ir.ExprId>) -> Option<light_cljs.ir.ExprId> {
+    match id {
+        .Some(e) => .Some(p.expr(e))
+        .None => .None
+    }
+}
+
+pub fn Publication.local(p: Publication, id: light_cljs.ir.LocalId) -> light_cljs.ir.LocalId {
+    light_cljs.ir.LocalId { index: p.locals.map(id.index) }
+}
+
+pub fn Publication.recur(p: Publication, id: light_cljs.ir.RecurTargetId) -> light_cljs.ir.RecurTargetId {
+    light_cljs.ir.RecurTargetId { index: p.recur_targets.map(id.index) }
+}
+
+pub fn Publication.string(p: Publication, id: light_cljs.ir.StringId) -> light_cljs.ir.StringId {
+    light_cljs.ir.StringId { index: p.strings.map(id.index) }
+}
+
+pub fn Publication.named(p: Publication, id: light_cljs.ir.NamedLiteralId) -> light_cljs.ir.NamedLiteralId {
+    light_cljs.ir.NamedLiteralId { index: p.named.map(id.index) }
+}
+
+pub fn Publication.global(p: Publication, id: light_cljs.ir.GlobalId) -> light_cljs.ir.GlobalId {
+    light_cljs.ir.GlobalId { index: p.globals.map(id.index) }
+}
+
+pub fn Publication.js(p: Publication, id: light_cljs.ir.JsGlobalId) -> light_cljs.ir.JsGlobalId {
+    light_cljs.ir.JsGlobalId { index: p.js.map(id.index) }
+}
+
+pub struct SharedPrefix {
+    pub exprs: u64
+    pub strings: u64
+    pub named_literals: u64
+    pub locals: u64
+    pub recur_targets: u64
+    pub globals: u64
+    pub js_globals: u64
+    pub namespaces: u64
+    pub reader_contexts: u64
+    pub origin_exprs: Vec<u64>
+    pub origin_strings: Vec<u64>
+    pub origin_named: Vec<u64>
+    pub publication: Option<Box<Publication>>
+}
+
+priv fn clone_u64s(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_u16s(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn clone_opt_u64s(src: [Option<u64>]) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_local_ids(src: [light_cljs.ir.LocalId]) -> Vec<light_cljs.ir.LocalId> {
+    let out: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_expr_ids(src: [light_cljs.ir.ExprId]) -> Vec<light_cljs.ir.ExprId> {
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_expr_pairs(src: [light_cljs.ir.ExprPair]) -> Vec<light_cljs.ir.ExprPair> {
+    let out: Vec<light_cljs.ir.ExprPair> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_local_inits(src: [light_cljs.ir.LocalInit]) -> Vec<light_cljs.ir.LocalInit> {
+    let out: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_catch_clauses(src: [light_cljs.ir.CatchClause]) -> Vec<light_cljs.ir.CatchClause> {
+    let out: Vec<light_cljs.ir.CatchClause> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_fn_method(m: light_cljs.ir.FnMethod) -> light_cljs.ir.FnMethod {
+    light_cljs.ir.FnMethod {
+        params: clone_local_ids(m.params.view_of())
+        rest: m.rest
+        body: m.body
+        target: m.target
+        captures: clone_local_ids(m.captures.view_of())
+        asynchronous: m.asynchronous
+    }
+}
+
+priv fn clone_fn_methods(src: [light_cljs.ir.FnMethod]) -> Vec<light_cljs.ir.FnMethod> {
+    let out: Vec<light_cljs.ir.FnMethod> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(clone_fn_method(src[i])) }
+    out
+}
+
+priv fn clone_dispatch_methods(src: [light_cljs.ir.DispatchMethod]) -> Vec<light_cljs.ir.DispatchMethod> {
+    let out: Vec<light_cljs.ir.DispatchMethod> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let dm = src[i]
+        let disp: light_cljs.ir.MethodDispatch = match dm.dispatch {
+            .Protocol(s) => .Protocol(s.clone())
+            .Builtin(s) => .Builtin(s.clone())
+        }
+        out.push(light_cljs.ir.DispatchMethod {
+            dispatch: move disp
+            method: clone_fn_method(dm.method)
+        })
+    }
+    out
+}
+
+priv fn clone_protocol_methods(src: [light_cljs.ir.ProtocolMethod]) -> Vec<light_cljs.ir.ProtocolMethod> {
+    let out: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let pm = src[i]
+        out.push(light_cljs.ir.ProtocolMethod {
+            global: pm.global
+            key: pm.key.clone()
+            arities: clone_u64s(pm.arities.view_of())
+            variadic: pm.variadic
+        })
+    }
+    out
+}
+
+pub fn clone_global_binding(g: light_cljs.ir.GlobalBinding) -> light_cljs.ir.GlobalBinding {
+    light_cljs.ir.GlobalBinding {
+        type_descriptor: g.type_descriptor
+        declared: g.declared
+        unbound: g.unbound
+        constant: g.constant
+        define: g.define
+        boolean_tag: g.boolean_tag
+        metadata: g.metadata
+        ns: g.ns.clone()
+        name: g.name.clone()
+        span: g.span
+        source_index: g.source_index
+    }
+}
+
+priv fn clone_local_binding(l: light_cljs.ir.LocalBinding) -> light_cljs.ir.LocalBinding {
+    light_cljs.ir.LocalBinding {
+        name: l.name.clone()
+        span: l.span
+        source_index: l.source_index
+    }
+}
+
+priv fn clone_recur_target(rt: light_cljs.ir.RecurTarget) -> light_cljs.ir.RecurTarget {
+    light_cljs.ir.RecurTarget {
+        params: clone_local_ids(rt.params.view_of())
+        protocol_impl: rt.protocol_impl
+        receiver_from_this: rt.receiver_from_this
+        used: rt.used
+        argument_slots: clone_opt_u64s(rt.argument_slots.view_of())
+    }
+}
+
+priv fn clone_named_literal(lit: light_cljs.ir.NamedLiteral) -> light_cljs.ir.NamedLiteral {
+    let ns_opt: Option<Vec<u16>> = match lit.ns {
+        .Some(u) => .Some(clone_u16s(u.view_of()))
+        .None => .None
+    }
+    light_cljs.ir.NamedLiteral {
+        ns: move ns_opt
+        name: clone_u16s(lit.name.view_of())
+    }
+}
+
+priv fn clone_reader_ctx(rc: light_cljs.ir.RuntimeReaderNamespace) -> light_cljs.ir.RuntimeReaderNamespace {
+    let aliases: Vec<(str, str)> = Vec.with_capacity(rc.aliases.len())
+    for i in 0..rc.aliases.len() {
+        aliases.push((rc.aliases[i].0.clone(), rc.aliases[i].1.clone()))
+    }
+    let refers: Vec<(str, str, str)> = Vec.with_capacity(rc.refers.len())
+    for i in 0..rc.refers.len() {
+        refers.push((rc.refers[i].0.clone(), rc.refers[i].1.clone(), rc.refers[i].2.clone()))
+    }
+    light_cljs.ir.RuntimeReaderNamespace {
+        aliases: move aliases
+        refers: move refers
+        excludes: clone_strs(rc.excludes.view_of())
+        macros: clone_strs(rc.macros.view_of())
+    }
+}
+
+priv fn clone_expr_kind(kind: light_cljs.ir.ExprKind) -> light_cljs.ir.ExprKind {
+    match kind {
+        .Nil => .Nil
+        .Bool(b) => .Bool(b)
+        .Number(x) => .Number(x)
+        .String(id) => .String(id)
+        .ReaderLiteral { kind: rk, items, quoted } => .ReaderLiteral {
+            kind: rk
+            items: clone_expr_ids(items.view_of())
+            quoted
+        }
+        .DefinitionTest { value, unit } => .DefinitionTest { value, unit }
+        .NamespaceView { ns, value } => .NamespaceView { ns, value }
+        .WithMeta { value, metadata } => .WithMeta { value, metadata }
+        .Var { definition, value, symbol, metadata } => .Var { definition, value, symbol, metadata }
+        .Keyword(id) => .Keyword(id)
+        .Symbol(id) => .Symbol(id)
+        .List(items) => .List(clone_expr_ids(items.view_of()))
+        .Vector(items) => .Vector(clone_expr_ids(items.view_of()))
+        .Map(items) => .Map(clone_expr_ids(items.view_of()))
+        .Set(items) => .Set(clone_expr_ids(items.view_of()))
+        .LiteralMap(items) => .LiteralMap(clone_expr_ids(items.view_of()))
+        .LiteralSet(items) => .LiteralSet(clone_expr_ids(items.view_of()))
+        .CoreFn(id) => .CoreFn(id)
+        .Local(id) => .Local(id)
+        .Global(id) => .Global(id)
+        .JsGlobal(id) => .JsGlobal(id)
+        .ThisAs { binding, body } => .ThisAs { binding, body }
+        .JsArguments => .JsArguments
+        .JsTemplate { segments, args } => .JsTemplate {
+            segments: clone_strs(segments.view_of())
+            args: clone_expr_ids(args.view_of())
+        }
+        .JsIndex { receiver, indices } => .JsIndex {
+            receiver
+            indices: clone_expr_ids(indices.view_of())
+        }
+        .JsDelete { receiver, key } => .JsDelete { receiver, key }
+        .QualifiedMethod { class, method } => .QualifiedMethod { class, method: method.clone() }
+        .CopyArguments(id) => .CopyArguments(id)
+        .DefProtocol { global, methods, via_metadata } => .DefProtocol {
+            global
+            methods: clone_protocol_methods(methods.view_of())
+            via_metadata
+        }
+        .ProtocolPredicate { protocol, value, key, direct } => .ProtocolPredicate {
+            protocol
+            value
+            key: key.clone()
+            direct
+        }
+        .ExtendType { instance, return_target, target, methods } => .ExtendType {
+            instance
+            return_target
+            target
+            methods: clone_dispatch_methods(methods.view_of())
+        }
+        .Reify { metadata, captures, methods } => .Reify {
+            metadata
+            captures: clone_local_ids(captures.view_of())
+            methods: clone_dispatch_methods(methods.view_of())
+        }
+        .DefType { record, global, methods, layout } => {
+            let lv = layout.view()
+            let lay = light_cljs.ir.TypeLayout {
+                constructor: lv.constructor
+                body: lv.body
+                masks: lv.masks
+                map_constructor: lv.map_constructor
+                fields: clone_strs(lv.fields.view_of())
+                mutable: lv.mutable
+            }
+            .DefType {
+                record
+                global
+                methods: clone_dispatch_methods(methods.view_of())
+                layout: std.Box.new(move lay)
+            }
+        }
+        .Construct { callee, args } => .Construct { callee, args: clone_expr_ids(args.view_of()) }
+        .Assert { test_expr, message, form } => .Assert { test_expr, message, form }
+        .Def { global, init, test_expr, once } => .Def { global, init, test_expr, once }
+        .SetGlobal { target, value } => .SetGlobal { target, value }
+        .Binding { bindings, body } => .Binding { bindings: clone_expr_pairs(bindings.view_of()), body }
+        .WithOutStr(id) => .WithOutStr(id)
+        .Exists(id) => .Exists(id)
+        .Loadable { target, class } => .Loadable { target, class }
+        .LoadableType => .LoadableType
+        .BindingExists(id) => .BindingExists(id)
+        .BooleanHint(id) => .BooleanHint(id)
+        .Property { receiver, property } => .Property { receiver, property: property.clone() }
+        .MethodCall { receiver, method, args } => .MethodCall {
+            receiver
+            method: method.clone()
+            args: clone_expr_ids(args.view_of())
+        }
+        .If { test_expr, yes, no } => .If { test_expr, yes, no }
+        .Do(items) => .Do(clone_expr_ids(items.view_of()))
+        .Let { bindings, body } => .Let { bindings: clone_local_inits(bindings.view_of()), body }
+        .LetFn { bindings, body } => .LetFn { bindings: clone_local_inits(bindings.view_of()), body }
+        .Loop { target, bindings, body } => .Loop { target, bindings: clone_local_inits(bindings.view_of()), body }
+        .Recur { target, args } => .Recur { target, args: clone_expr_ids(args.view_of()) }
+        .Throw(id) => .Throw(id)
+        .Await(id) => .Await(id)
+        .Try { body, catches, finally_expr } => .Try {
+            body
+            catches: clone_catch_clauses(catches.view_of())
+            finally_expr
+        }
+        .Case { strict, keyword_tests, test_expr, branches, default_branch } => .Case {
+            strict
+            keyword_tests
+            test_expr
+            branches: clone_expr_pairs(branches.view_of())
+            default_branch
+        }
+        .Fn { name, methods } => .Fn { name, methods: clone_fn_methods(methods.view_of()) }
+        .Call { callee, args } => .Call { callee, args: clone_expr_ids(args.view_of()) }
+        .InstanceOf { class, value } => .InstanceOf { class, value }
+    }
+}
+
+priv fn clone_expr(e: light_cljs.ir.Expr) -> light_cljs.ir.Expr {
+    light_cljs.ir.Expr {
+        kind: clone_expr_kind(e.kind)
+        span: e.span
+        context: e.context
+        source_index: e.source_index
+        compile_half: e.compile_half
+    }
+}
+
+pub fn SharedPrefix.same(snapshot: light_cljs.ir.Program) -> SharedPrefix {
+    SharedPrefix {
+        exprs: snapshot.exprs.len()
+        strings: snapshot.strings.len()
+        named_literals: snapshot.named_literals.len()
+        locals: snapshot.locals.len()
+        recur_targets: snapshot.recur_targets.len()
+        globals: snapshot.globals.len()
+        js_globals: snapshot.js_globals.len()
+        namespaces: snapshot.namespaces.len()
+        reader_contexts: snapshot.reader_contexts.len()
+        origin_exprs: []
+        origin_strings: []
+        origin_named: []
+        publication: .None
+    }
+}
+
+pub fn SharedPrefix.clone_prefix(s: SharedPrefix) -> SharedPrefix {
+    let pub_opt: Option<Box<Publication>> = match s.publication {
+        .Some(pb) => .Some(std.Box.new(pb.view().clone_pub()))
+        .None => .None
+    }
+    SharedPrefix {
+        exprs: s.exprs
+        strings: s.strings
+        named_literals: s.named_literals
+        locals: s.locals
+        recur_targets: s.recur_targets
+        globals: s.globals
+        js_globals: s.js_globals
+        namespaces: s.namespaces
+        reader_contexts: s.reader_contexts
+        origin_exprs: clone_u64s(s.origin_exprs.view_of())
+        origin_strings: clone_u64s(s.origin_strings.view_of())
+        origin_named: clone_u64s(s.origin_named.view_of())
+        publication: move pub_opt
+    }
+}
+
+pub fn SharedPrefix.with_publication(move s: SharedPrefix, move publication: Publication) -> SharedPrefix {
+    s.publication = .Some(std.Box.new(move publication))
+    move s
+}
+
+priv fn size_diff(len: u64, shared: u64, unit_sz: u64) -> u64 {
+    if len > shared { (len - shared) * unit_sz } else { 0 }
+}
+
+pub fn SharedPrefix.added_bytes(s: SharedPrefix, fragment: light_cljs.ir.Program) -> u64 {
+    let str_units: u64 = 0
+    let start_s = if s.strings < fragment.strings.len() { s.strings } else { fragment.strings.len() }
+    for i in start_s..fragment.strings.len() {
+        str_units += fragment.strings[i].len() * 2
+    }
+    size_diff(fragment.exprs.len(), s.exprs, std.mem.size_of<light_cljs.ir.Expr>())
+        + size_diff(fragment.strings.len(), s.strings, 24)
+        + str_units
+        + size_diff(fragment.named_literals.len(), s.named_literals, std.mem.size_of<light_cljs.ir.NamedLiteral>())
+        + size_diff(fragment.locals.len(), s.locals, std.mem.size_of<light_cljs.ir.LocalBinding>())
+        + size_diff(fragment.recur_targets.len(), s.recur_targets, std.mem.size_of<light_cljs.ir.RecurTarget>())
+        + size_diff(fragment.globals.len(), s.globals, std.mem.size_of<light_cljs.ir.GlobalBinding>())
+        + size_diff(fragment.js_globals.len(), s.js_globals, 24)
+        + size_diff(fragment.namespaces.len(), s.namespaces, 24)
+}
+
+priv fn is_data_kind(kind: light_cljs.ir.ExprKind) -> bool {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .ReaderLiteral { .. } | .WithMeta { .. }
+        | .List(_) | .Vector(_) | .Map(_) | .Set(_)
+        | .LiteralMap(_) | .LiteralSet(_)
+        | .Var { .. } | .Global(_) | .CoreFn(_) | .JsGlobal(_) => true
+        .DefType { methods, layout, .. } => {
+            let lv = layout.view()
+            methods.is_empty() && lv.body.is_none() && lv.masks.is_none()
+        }
+        _ => false
+    }
+}
+
+priv fn map_with_origin(id: u64, shared: u64, start: u64, origins: [u64], pub_ids: Option<view PublishedIds>) -> u64 {
+    if id < shared {
+        let base = if origins.len() > 0 {
+            let orig = origins[id]
+            assert(orig != std.u64.MAX)
+            orig
+        } else {
+            id
+        }
+        match pub_ids {
+            .Some(pids) => pids.map(base)
+            .None => base
+        }
+    } else {
+        (id - shared) + start
+    }
+}
+
+priv struct FullRemap {
+    expr_shared: u64
+    expr_start: u64
+    expr_origins: Vec<u64>
+    local_shared: u64
+    local_start: u64
+    recur_shared: u64
+    recur_start: u64
+    string_shared: u64
+    string_start: u64
+    string_origins: Vec<u64>
+    named_shared: u64
+    named_start: u64
+    named_origins: Vec<u64>
+    first_global: u64
+    globals: Vec<light_cljs.ir.GlobalId>
+    js: Vec<light_cljs.ir.JsGlobalId>
+    lazy: Vec<light_cljs.ir.LazyTargetId>
+    pub_opt: Option<Box<Publication>>
+}
+
+priv fn fr_expr(r: FullRemap, id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+    if id.index < r.expr_shared {
+        let base = if !r.expr_origins.is_empty() {
+            let orig = r.expr_origins[id.index]
+            assert(orig != std.u64.MAX)
+            orig
+        } else {
+            id.index
+        }
+        let mapped = match r.pub_opt {
+            .Some(pb) => pb.view().exprs.map(base)
+            .None => base
+        }
+        light_cljs.ir.ExprId { index: mapped }
+    } else {
+        light_cljs.ir.ExprId { index: (id.index - r.expr_shared) + r.expr_start }
+    }
+}
+
+priv fn fr_opt_expr(r: FullRemap, opt: Option<light_cljs.ir.ExprId>) -> Option<light_cljs.ir.ExprId> {
+    match opt {
+        .Some(id) => .Some(fr_expr(r, id))
+        .None => .None
+    }
+}
+
+priv fn fr_exprs(r: FullRemap, mut items: Vec<light_cljs.ir.ExprId>) {
+    for item in mut items {
+        item = fr_expr(r, item)
+    }
+}
+
+priv fn fr_local(r: FullRemap, id: light_cljs.ir.LocalId) -> light_cljs.ir.LocalId {
+    if id.index < r.local_shared {
+        let mapped = match r.pub_opt {
+            .Some(pb) => pb.view().locals.map(id.index)
+            .None => id.index
+        }
+        light_cljs.ir.LocalId { index: mapped }
+    } else {
+        light_cljs.ir.LocalId { index: (id.index - r.local_shared) + r.local_start }
+    }
+}
+
+priv fn fr_opt_local(r: FullRemap, opt: Option<light_cljs.ir.LocalId>) -> Option<light_cljs.ir.LocalId> {
+    match opt {
+        .Some(id) => .Some(fr_local(r, id))
+        .None => .None
+    }
+}
+
+priv fn fr_locals(r: FullRemap, mut items: Vec<light_cljs.ir.LocalId>) {
+    for item in mut items {
+        item = fr_local(r, item)
+    }
+}
+
+priv fn fr_recur(r: FullRemap, id: light_cljs.ir.RecurTargetId) -> light_cljs.ir.RecurTargetId {
+    if id.index < r.recur_shared {
+        let mapped = match r.pub_opt {
+            .Some(pb) => pb.view().recur_targets.map(id.index)
+            .None => id.index
+        }
+        light_cljs.ir.RecurTargetId { index: mapped }
+    } else {
+        light_cljs.ir.RecurTargetId { index: (id.index - r.recur_shared) + r.recur_start }
+    }
+}
+
+priv fn fr_string(r: FullRemap, id: light_cljs.ir.StringId) -> light_cljs.ir.StringId {
+    if id.index < r.string_shared {
+        let base = if !r.string_origins.is_empty() { r.string_origins[id.index] } else { id.index }
+        let mapped = match r.pub_opt {
+            .Some(pb) => pb.view().strings.map(base)
+            .None => base
+        }
+        light_cljs.ir.StringId { index: mapped }
+    } else {
+        light_cljs.ir.StringId { index: (id.index - r.string_shared) + r.string_start }
+    }
+}
+
+priv fn fr_named(r: FullRemap, id: light_cljs.ir.NamedLiteralId) -> light_cljs.ir.NamedLiteralId {
+    if id.index < r.named_shared {
+        let base = if !r.named_origins.is_empty() { r.named_origins[id.index] } else { id.index }
+        let mapped = match r.pub_opt {
+            .Some(pb) => pb.view().named.map(base)
+            .None => base
+        }
+        light_cljs.ir.NamedLiteralId { index: mapped }
+    } else {
+        light_cljs.ir.NamedLiteralId { index: (id.index - r.named_shared) + r.named_start }
+    }
+}
+
+priv fn fr_global(r: FullRemap, id: light_cljs.ir.GlobalId) -> light_cljs.ir.GlobalId {
+    if id.index < r.first_global {
+        let mapped = match r.pub_opt {
+            .Some(pb) => pb.view().globals.map(id.index)
+            .None => id.index
+        }
+        light_cljs.ir.GlobalId { index: mapped }
+    } else {
+        r.globals[id.index - r.first_global]
+    }
+}
+
+priv fn fr_opt_global(r: FullRemap, opt: Option<light_cljs.ir.GlobalId>) -> Option<light_cljs.ir.GlobalId> {
+    match opt {
+        .Some(id) => .Some(fr_global(r, id))
+        .None => .None
+    }
+}
+
+priv fn fr_js(r: FullRemap, id: light_cljs.ir.JsGlobalId) -> light_cljs.ir.JsGlobalId {
+    r.js[id.index]
+}
+
+priv fn fr_lazy(r: FullRemap, id: light_cljs.ir.LazyTargetId) -> light_cljs.ir.LazyTargetId {
+    r.lazy[id.index]
+}
+
+priv fn fr_pairs(r: FullRemap, mut pairs: Vec<light_cljs.ir.ExprPair>) {
+    for p in mut pairs {
+        p = light_cljs.ir.ExprPair {
+            first: fr_expr(r, p.first)
+            second: fr_expr(r, p.second)
+        }
+    }
+}
+
+priv fn fr_inits(r: FullRemap, mut bindings: Vec<light_cljs.ir.LocalInit>) {
+    for b in mut bindings {
+        b = light_cljs.ir.LocalInit {
+            local: fr_local(r, b.local)
+            init: fr_expr(r, b.init)
+        }
+    }
+}
+
+priv fn fr_methods(r: FullRemap, mut methods: Vec<light_cljs.ir.FnMethod>) {
+    for m in mut methods {
+        fr_locals(r, mut m.params)
+        m.rest = fr_opt_local(r, m.rest)
+        m.body = fr_expr(r, m.body)
+        m.target = fr_recur(r, m.target)
+        fr_locals(r, mut m.captures)
+    }
+}
+
+priv fn fr_dispatch_methods(r: FullRemap, mut methods: Vec<light_cljs.ir.DispatchMethod>) {
+    for m in mut methods {
+        fr_locals(r, mut m.method.params)
+        m.method.rest = fr_opt_local(r, m.method.rest)
+        m.method.body = fr_expr(r, m.method.body)
+        m.method.target = fr_recur(r, m.method.target)
+        fr_locals(r, mut m.method.captures)
+    }
+}
+
+priv fn fr_expr_kind(r: FullRemap, mut kind: light_cljs.ir.ExprKind) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .JsArguments | .LoadableType => ()
+        .CoreFn(_) => ()
+        .String(sid) => { kind = .String(fr_string(r, sid)) }
+        .Keyword(nid) => { kind = .Keyword(fr_named(r, nid)) }
+        .Symbol(nid) => { kind = .Symbol(fr_named(r, nid)) }
+        .Local(lid) => { kind = .Local(fr_local(r, lid)) }
+        .Global(gid) => { kind = .Global(fr_global(r, gid)) }
+        .JsGlobal(jid) => { kind = .JsGlobal(fr_js(r, jid)) }
+        .Loadable { target, class } => {
+            kind = .Loadable { target: fr_lazy(r, target), class: fr_expr(r, class) }
+        }
+        .DefinitionTest { value, unit } => {
+            kind = .DefinitionTest { value: fr_expr(r, value), unit }
+        }
+        .NamespaceView { ns, value } => {
+            kind = .NamespaceView { ns: fr_string(r, ns), value: fr_expr(r, value) }
+        }
+        .ThisAs { binding, body } => {
+            kind = .ThisAs { binding: fr_local(r, binding), body: fr_expr(r, body) }
+        }
+        .QualifiedMethod { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .QualifiedMethod { class, method } = prev else { return }
+            kind = .QualifiedMethod { class: fr_expr(r, class), method: move method }
+        }
+        .CopyArguments(id) => { kind = .CopyArguments(fr_expr(r, id)) }
+        .WithOutStr(id) => { kind = .WithOutStr(fr_expr(r, id)) }
+        .Exists(id) => { kind = .Exists(fr_expr(r, id)) }
+        .BindingExists(id) => { kind = .BindingExists(fr_expr(r, id)) }
+        .BooleanHint(id) => { kind = .BooleanHint(fr_expr(r, id)) }
+        .Throw(id) => { kind = .Throw(fr_expr(r, id)) }
+        .Await(id) => { kind = .Await(fr_expr(r, id)) }
+        .Property { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Property { receiver, property } = prev else { return }
+            kind = .Property { receiver: fr_expr(r, receiver), property: move property }
+        }
+        .WithMeta { value, metadata } => {
+            kind = .WithMeta { value: fr_expr(r, value), metadata: fr_expr(r, metadata) }
+        }
+        .Var { definition, value, symbol, metadata } => {
+            kind = .Var {
+                definition
+                value: fr_expr(r, value)
+                symbol: fr_named(r, symbol)
+                metadata: fr_opt_expr(r, metadata)
+            }
+        }
+        .JsDelete { receiver, key } => {
+            kind = .JsDelete { receiver: fr_expr(r, receiver), key: fr_expr(r, key) }
+        }
+        .ProtocolPredicate { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .ProtocolPredicate { protocol, value, key, direct } = prev else { return }
+            kind = .ProtocolPredicate {
+                protocol: fr_expr(r, protocol)
+                value: fr_expr(r, value)
+                key: move key
+                direct
+            }
+        }
+        .SetGlobal { target, value } => {
+            kind = .SetGlobal { target: fr_expr(r, target), value: fr_expr(r, value) }
+        }
+        .If { test_expr, yes, no } => {
+            kind = .If { test_expr: fr_expr(r, test_expr), yes: fr_expr(r, yes), no: fr_expr(r, no) }
+        }
+        .InstanceOf { class, value } => {
+            kind = .InstanceOf { class: fr_expr(r, class), value: fr_expr(r, value) }
+        }
+        .DefProtocol { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .DefProtocol { global, methods, via_metadata } = prev else { return }
+            for pm in mut methods {
+                pm.global = fr_global(r, pm.global)
+            }
+            kind = .DefProtocol { global: fr_global(r, global), methods: move methods, via_metadata }
+        }
+        .ReaderLiteral { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .ReaderLiteral { kind: rkind, items, quoted } = prev else { return }
+            fr_exprs(r, mut items)
+            kind = .ReaderLiteral { kind: rkind, items: move items, quoted }
+        }
+        .List(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .List(items) = prev else { return }
+            fr_exprs(r, mut items)
+            kind = .List(move items)
+        }
+        .Vector(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Vector(items) = prev else { return }
+            fr_exprs(r, mut items)
+            kind = .Vector(move items)
+        }
+        .Map(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Map(items) = prev else { return }
+            fr_exprs(r, mut items)
+            kind = .Map(move items)
+        }
+        .Set(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Set(items) = prev else { return }
+            fr_exprs(r, mut items)
+            kind = .Set(move items)
+        }
+        .LiteralMap(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .LiteralMap(items) = prev else { return }
+            fr_exprs(r, mut items)
+            kind = .LiteralMap(move items)
+        }
+        .LiteralSet(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .LiteralSet(items) = prev else { return }
+            fr_exprs(r, mut items)
+            kind = .LiteralSet(move items)
+        }
+        .Do(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Do(items) = prev else { return }
+            fr_exprs(r, mut items)
+            kind = .Do(move items)
+        }
+        .JsTemplate { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .JsTemplate { segments, args } = prev else { return }
+            fr_exprs(r, mut args)
+            kind = .JsTemplate { segments: move segments, args: move args }
+        }
+        .Recur { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Recur { target, args } = prev else { return }
+            fr_exprs(r, mut args)
+            kind = .Recur { target: fr_recur(r, target), args: move args }
+        }
+        .JsIndex { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .JsIndex { receiver, indices } = prev else { return }
+            fr_exprs(r, mut indices)
+            kind = .JsIndex { receiver: fr_expr(r, receiver), indices: move indices }
+        }
+        .MethodCall { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .MethodCall { receiver, method, args } = prev else { return }
+            fr_exprs(r, mut args)
+            kind = .MethodCall { receiver: fr_expr(r, receiver), method: move method, args: move args }
+        }
+        .Construct { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Construct { callee, args } = prev else { return }
+            fr_exprs(r, mut args)
+            kind = .Construct { callee: fr_expr(r, callee), args: move args }
+        }
+        .Call { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Call { callee, args } = prev else { return }
+            fr_exprs(r, mut args)
+            kind = .Call { callee: fr_expr(r, callee), args: move args }
+        }
+        .Assert { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Assert { test_expr, message, form } = prev else { return }
+            kind = .Assert {
+                test_expr: fr_expr(r, test_expr)
+                message: fr_opt_expr(r, message)
+                form: fr_string(r, form)
+            }
+        }
+        .Def { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Def { global, init, test_expr, once } = prev else { return }
+            kind = .Def {
+                global: fr_global(r, global)
+                init: fr_opt_expr(r, init)
+                test_expr: fr_opt_expr(r, test_expr)
+                once
+            }
+        }
+        .Binding { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Binding { bindings, body } = prev else { return }
+            fr_pairs(r, mut bindings)
+            kind = .Binding { bindings: move bindings, body: fr_expr(r, body) }
+        }
+        .Let { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Let { bindings, body } = prev else { return }
+            fr_inits(r, mut bindings)
+            kind = .Let { bindings: move bindings, body: fr_expr(r, body) }
+        }
+        .LetFn { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .LetFn { bindings, body } = prev else { return }
+            fr_inits(r, mut bindings)
+            kind = .LetFn { bindings: move bindings, body: fr_expr(r, body) }
+        }
+        .Loop { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Loop { target, bindings, body } = prev else { return }
+            fr_inits(r, mut bindings)
+            kind = .Loop { target: fr_recur(r, target), bindings: move bindings, body: fr_expr(r, body) }
+        }
+        .Try { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Try { body, catches, finally_expr } = prev else { return }
+            for c in mut catches {
+                c = light_cljs.ir.CatchClause {
+                    class: fr_opt_expr(r, c.class)
+                    binding: fr_local(r, c.binding)
+                    body: fr_expr(r, c.body)
+                }
+            }
+            kind = .Try {
+                body: fr_expr(r, body)
+                catches: move catches
+                finally_expr: fr_opt_expr(r, finally_expr)
+            }
+        }
+        .Case { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Case { strict, keyword_tests, test_expr, branches, default_branch } = prev else { return }
+            fr_pairs(r, mut branches)
+            kind = .Case {
+                strict
+                keyword_tests
+                test_expr: fr_expr(r, test_expr)
+                branches: move branches
+                default_branch: fr_opt_expr(r, default_branch)
+            }
+        }
+        .Fn { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Fn { name, methods } = prev else { return }
+            fr_methods(r, mut methods)
+            kind = .Fn { name: fr_opt_local(r, name), methods: move methods }
+        }
+        .ExtendType { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .ExtendType { instance, return_target, target, methods } = prev else { return }
+            fr_dispatch_methods(r, mut methods)
+            kind = .ExtendType {
+                instance
+                return_target
+                target: fr_expr(r, target)
+                methods: move methods
+            }
+        }
+        .Reify { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Reify { metadata, captures, methods } = prev else { return }
+            fr_locals(r, mut captures)
+            fr_dispatch_methods(r, mut methods)
+            kind = .Reify {
+                metadata: fr_opt_expr(r, metadata)
+                captures: move captures
+                methods: move methods
+            }
+        }
+        .DefType { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .DefType { record, global, methods, layout } = prev else { return }
+            fr_dispatch_methods(r, mut methods)
+            let lv = layout.view()
+            let new_layout = light_cljs.ir.TypeLayout {
+                constructor: fr_opt_global(r, lv.constructor)
+                body: fr_opt_expr(r, lv.body)
+                masks: fr_opt_expr(r, lv.masks)
+                map_constructor: fr_opt_global(r, lv.map_constructor)
+                fields: clone_strs(lv.fields.view_of())
+                mutable: lv.mutable
+            }
+            kind = .DefType {
+                record
+                global: fr_global(r, global)
+                methods: move methods
+                layout: std.Box.new(move new_layout)
+            }
+        }
+    }
+}
+
+priv fn compact_intern_str(
+    old_id: u64
+    prog_strings: [Vec<u16>]
+    mut str_map: Map<u64, u64>
+    mut origin_strings: Vec<u64>
+    mut out_strings: Vec<Vec<u16>>
+) -> light_cljs.ir.StringId {
+    if str_map.lookup(old_id) is .Some(new_id) {
+        return light_cljs.ir.StringId { index: new_id }
+    }
+    let next = out_strings.len()
+    str_map.insert(old_id, next)
+    origin_strings.push(old_id)
+    out_strings.push(clone_u16s(prog_strings[old_id].view_of()))
+    light_cljs.ir.StringId { index: next }
+}
+
+priv fn compact_intern_named(
+    old_id: u64
+    prog_named: [light_cljs.ir.NamedLiteral]
+    prog_strings: [Vec<u16>]
+    mut named_map: Map<u64, u64>
+    mut origin_named: Vec<u64>
+    mut out_named: Vec<light_cljs.ir.NamedLiteral>
+    mut str_map: Map<u64, u64>
+    mut origin_strings: Vec<u64>
+    mut out_strings: Vec<Vec<u16>>
+) -> light_cljs.ir.NamedLiteralId {
+    if named_map.lookup(old_id) is .Some(new_id) {
+        return light_cljs.ir.NamedLiteralId { index: new_id }
+    }
+    let next = out_named.len()
+    named_map.insert(old_id, next)
+    origin_named.push(old_id)
+    let lit = prog_named[old_id]
+    let ns_opt: Option<Vec<u16>> = match lit.ns {
+        .Some(u) => .Some(clone_u16s(u.view_of()))
+        .None => .None
+    }
+    out_named.push(light_cljs.ir.NamedLiteral {
+        ns: move ns_opt
+        name: clone_u16s(lit.name.view_of())
+    })
+    let _ = prog_strings.len()
+    let _ = str_map.len()
+    let _ = origin_strings.len()
+    let _ = out_strings.len()
+    light_cljs.ir.NamedLiteralId { index: next }
+}
+
+priv fn remap_meta_expr_id_in(expr_map: Map<u64, u64>, id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+    match expr_map.lookup(id.index) {
+        .Some(mapped) => light_cljs.ir.ExprId { index: mapped }
+        .None => id
+    }
+}
+
+priv fn remap_meta_literals(
+    mut kind: light_cljs.ir.ExprKind
+    prog_strings: [Vec<u16>]
+    prog_named: [light_cljs.ir.NamedLiteral]
+    expr_map: Map<u64, u64>
+    mut str_map: Map<u64, u64>
+    mut origin_strings: Vec<u64>
+    mut out_strings: Vec<Vec<u16>>
+    mut named_map: Map<u64, u64>
+    mut origin_named: Vec<u64>
+    mut out_named: Vec<light_cljs.ir.NamedLiteral>
+) {
+    match kind {
+        .String(sid) => {
+            let mapped = compact_intern_str(sid.index, prog_strings, mut str_map, mut origin_strings, mut out_strings)
+            kind = .String(mapped)
+        }
+        .NamespaceView { ns, value } => {
+            let mapped = compact_intern_str(ns.index, prog_strings, mut str_map, mut origin_strings, mut out_strings)
+            kind = .NamespaceView { ns: mapped, value: remap_meta_expr_id_in(expr_map, value) }
+        }
+        .Assert { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Assert { test_expr, message, form } = prev else { return }
+            let mapped_f = compact_intern_str(form.index, prog_strings, mut str_map, mut origin_strings, mut out_strings)
+            let mapped_m: Option<light_cljs.ir.ExprId> = match message {
+                .Some(m) => .Some(remap_meta_expr_id_in(expr_map, m))
+                .None => .None
+            }
+            kind = .Assert { test_expr: remap_meta_expr_id_in(expr_map, test_expr), message: mapped_m, form: mapped_f }
+        }
+        .Keyword(nid) => {
+            let mapped = compact_intern_named(nid.index, prog_named, prog_strings, mut named_map, mut origin_named, mut out_named, mut str_map, mut origin_strings, mut out_strings)
+            kind = .Keyword(mapped)
+        }
+        .Symbol(nid) => {
+            let mapped = compact_intern_named(nid.index, prog_named, prog_strings, mut named_map, mut origin_named, mut out_named, mut str_map, mut origin_strings, mut out_strings)
+            kind = .Symbol(mapped)
+        }
+        .Var { definition, value, symbol, metadata } => {
+            let mapped_s = compact_intern_named(symbol.index, prog_named, prog_strings, mut named_map, mut origin_named, mut out_named, mut str_map, mut origin_strings, mut out_strings)
+            let mapped_m: Option<light_cljs.ir.ExprId> = match metadata {
+                .Some(m) => .Some(remap_meta_expr_id_in(expr_map, m))
+                .None => .None
+            }
+            kind = .Var { definition, value: remap_meta_expr_id_in(expr_map, value), symbol: mapped_s, metadata: mapped_m }
+        }
+        _ => ()
+    }
+}
+
+/// Build a compact resolution snapshot of `prog` for parallel top-level or
+/// deferred-unit analysis (`src/program_fragment.rs::compact_resolution_snapshot`).
+/// Includes stub `.DefType` entries for record constructors so record arity
+/// warnings match `--jobs 1`.
+pub fn compact_resolution_snapshot(prog: light_cljs.ir.Program) -> (light_cljs.ir.Program, SharedPrefix) {
+    let pending: Vec<light_cljs.ir.ExprId> = []
+    for gi in 0..prog.globals.len() {
+        if prog.globals[gi].metadata is .Some(mid) {
+            pending.push(mid)
+        }
+    }
+    let kept: Set<u64> = Set.new()
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { std.NotFound { .. } => break }
+        if kept.insert(cur.index) {
+            light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut pending)
+        }
+    }
+    let origins: Vec<u64> = []
+    let kept_items = kept.items_view()
+    for i in 0..kept_items.len() { origins.push(kept_items[i]) }
+    origins.sort()
+
+    let expr_map: Map<u64, u64> = Map.new()
+    for ni in 0..origins.len() {
+        expr_map.insert(origins[ni], ni)
+    }
+
+    let snap = light_cljs.ir.Program.new()
+    let all_data = true
+    let str_map: Map<u64, u64> = Map.new()
+    let origin_strings: Vec<u64> = []
+    let named_map: Map<u64, u64> = Map.new()
+    let origin_named: Vec<u64> = []
+
+    for ni in 0..origins.len() {
+        let orig = origins[ni]
+        let ex = clone_expr(prog.exprs[orig])
+        if !is_data_kind(ex.kind) {
+            all_data = false
+        }
+        remap_meta_literals(
+            mut ex.kind, prog.strings.view_of(), prog.named_literals.view_of(), expr_map,
+            mut str_map, mut origin_strings, mut snap.strings,
+            mut named_map, mut origin_named, mut snap.named_literals
+        )
+        match ex.kind {
+            .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+            | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+            | .LoadableType | .DefProtocol { .. } => ()
+            .Loadable { target, class } => { ex.kind = .Loadable { target, class: remap_meta_expr_id_in(expr_map, class) } }
+            .DefinitionTest { value, unit } => { ex.kind = .DefinitionTest { value: remap_meta_expr_id_in(expr_map, value), unit } }
+            .NamespaceView { ns, value } => { ex.kind = .NamespaceView { ns, value: remap_meta_expr_id_in(expr_map, value) } }
+            .ThisAs { binding, body } => { ex.kind = .ThisAs { binding, body: remap_meta_expr_id_in(expr_map, body) } }
+            .QualifiedMethod { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .QualifiedMethod { class, method } = prev else { continue }
+                ex.kind = .QualifiedMethod { class: remap_meta_expr_id_in(expr_map, class), method: move method }
+            }
+            .CopyArguments(id) => { ex.kind = .CopyArguments(remap_meta_expr_id_in(expr_map, id)) }
+            .WithOutStr(id) => { ex.kind = .WithOutStr(remap_meta_expr_id_in(expr_map, id)) }
+            .Exists(id) => { ex.kind = .Exists(remap_meta_expr_id_in(expr_map, id)) }
+            .BindingExists(id) => { ex.kind = .BindingExists(remap_meta_expr_id_in(expr_map, id)) }
+            .BooleanHint(id) => { ex.kind = .BooleanHint(remap_meta_expr_id_in(expr_map, id)) }
+            .Throw(id) => { ex.kind = .Throw(remap_meta_expr_id_in(expr_map, id)) }
+            .Await(id) => { ex.kind = .Await(remap_meta_expr_id_in(expr_map, id)) }
+            .Property { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Property { receiver, property } = prev else { continue }
+                ex.kind = .Property { receiver: remap_meta_expr_id_in(expr_map, receiver), property: move property }
+            }
+            .WithMeta { value, metadata } => { ex.kind = .WithMeta { value: remap_meta_expr_id_in(expr_map, value), metadata: remap_meta_expr_id_in(expr_map, metadata) } }
+            .Var { definition, value, symbol, metadata } => {
+                let mv: Option<light_cljs.ir.ExprId> = match metadata { .Some(m) => .Some(remap_meta_expr_id_in(expr_map, m)), .None => .None }
+                ex.kind = .Var { definition, value: remap_meta_expr_id_in(expr_map, value), symbol, metadata: mv }
+            }
+            .JsDelete { receiver, key } => { ex.kind = .JsDelete { receiver: remap_meta_expr_id_in(expr_map, receiver), key: remap_meta_expr_id_in(expr_map, key) } }
+            .ProtocolPredicate { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .ProtocolPredicate { protocol, value, key, direct } = prev else { continue }
+                ex.kind = .ProtocolPredicate { protocol: remap_meta_expr_id_in(expr_map, protocol), value: remap_meta_expr_id_in(expr_map, value), key: move key, direct }
+            }
+            .SetGlobal { target, value } => { ex.kind = .SetGlobal { target: remap_meta_expr_id_in(expr_map, target), value: remap_meta_expr_id_in(expr_map, value) } }
+            .If { test_expr, yes, no } => { ex.kind = .If { test_expr: remap_meta_expr_id_in(expr_map, test_expr), yes: remap_meta_expr_id_in(expr_map, yes), no: remap_meta_expr_id_in(expr_map, no) } }
+            .InstanceOf { class, value } => { ex.kind = .InstanceOf { class: remap_meta_expr_id_in(expr_map, class), value: remap_meta_expr_id_in(expr_map, value) } }
+            .ReaderLiteral { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .ReaderLiteral { kind: rk, items, quoted } = prev else { continue }
+                for it in mut items { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .ReaderLiteral { kind: rk, items: move items, quoted }
+            }
+            .List(_) => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .List(items) = prev else { continue }
+                for it in mut items { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .List(move items)
+            }
+            .Vector(_) => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Vector(items) = prev else { continue }
+                for it in mut items { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .Vector(move items)
+            }
+            .Map(_) => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Map(items) = prev else { continue }
+                for it in mut items { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .Map(move items)
+            }
+            .Set(_) => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Set(items) = prev else { continue }
+                for it in mut items { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .Set(move items)
+            }
+            .LiteralMap(_) => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .LiteralMap(items) = prev else { continue }
+                for it in mut items { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .LiteralMap(move items)
+            }
+            .LiteralSet(_) => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .LiteralSet(items) = prev else { continue }
+                for it in mut items { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .LiteralSet(move items)
+            }
+            .Do(_) => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Do(items) = prev else { continue }
+                for it in mut items { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .Do(move items)
+            }
+            .JsTemplate { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .JsTemplate { segments, args } = prev else { continue }
+                for it in mut args { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .JsTemplate { segments: move segments, args: move args }
+            }
+            .Recur { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Recur { target, args } = prev else { continue }
+                for it in mut args { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .Recur { target, args: move args }
+            }
+            .JsIndex { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .JsIndex { receiver, indices } = prev else { continue }
+                for it in mut indices { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .JsIndex { receiver: remap_meta_expr_id_in(expr_map, receiver), indices: move indices }
+            }
+            .MethodCall { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .MethodCall { receiver, method, args } = prev else { continue }
+                for it in mut args { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .MethodCall { receiver: remap_meta_expr_id_in(expr_map, receiver), method: move method, args: move args }
+            }
+            .Construct { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Construct { callee, args } = prev else { continue }
+                for it in mut args { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .Construct { callee: remap_meta_expr_id_in(expr_map, callee), args: move args }
+            }
+            .Call { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Call { callee, args } = prev else { continue }
+                for it in mut args { it = remap_meta_expr_id_in(expr_map, it) }
+                ex.kind = .Call { callee: remap_meta_expr_id_in(expr_map, callee), args: move args }
+            }
+            .Assert { .. } => ()
+            .Def { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Def { global, init, test_expr, once } = prev else { continue }
+                let ni_opt: Option<light_cljs.ir.ExprId> = match init { .Some(v) => .Some(remap_meta_expr_id_in(expr_map, v)), .None => .None }
+                let nt_opt: Option<light_cljs.ir.ExprId> = match test_expr { .Some(v) => .Some(remap_meta_expr_id_in(expr_map, v)), .None => .None }
+                ex.kind = .Def { global, init: ni_opt, test_expr: nt_opt, once }
+            }
+            .Binding { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Binding { bindings, body } = prev else { continue }
+                for p in mut bindings { p = light_cljs.ir.ExprPair { first: remap_meta_expr_id_in(expr_map, p.first), second: remap_meta_expr_id_in(expr_map, p.second) } }
+                ex.kind = .Binding { bindings: move bindings, body: remap_meta_expr_id_in(expr_map, body) }
+            }
+            .Let { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Let { bindings, body } = prev else { continue }
+                for b in mut bindings { b = light_cljs.ir.LocalInit { local: b.local, init: remap_meta_expr_id_in(expr_map, b.init) } }
+                ex.kind = .Let { bindings: move bindings, body: remap_meta_expr_id_in(expr_map, body) }
+            }
+            .LetFn { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .LetFn { bindings, body } = prev else { continue }
+                for b in mut bindings { b = light_cljs.ir.LocalInit { local: b.local, init: remap_meta_expr_id_in(expr_map, b.init) } }
+                ex.kind = .LetFn { bindings: move bindings, body: remap_meta_expr_id_in(expr_map, body) }
+            }
+            .Loop { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Loop { target, bindings, body } = prev else { continue }
+                for b in mut bindings { b = light_cljs.ir.LocalInit { local: b.local, init: remap_meta_expr_id_in(expr_map, b.init) } }
+                ex.kind = .Loop { target, bindings: move bindings, body: remap_meta_expr_id_in(expr_map, body) }
+            }
+            .Try { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Try { body, catches, finally_expr } = prev else { continue }
+                for c in mut catches {
+                    let cc: Option<light_cljs.ir.ExprId> = match c.class { .Some(v) => .Some(remap_meta_expr_id_in(expr_map, v)), .None => .None }
+                    c = light_cljs.ir.CatchClause { class: cc, binding: c.binding, body: remap_meta_expr_id_in(expr_map, c.body) }
+                }
+                let ff: Option<light_cljs.ir.ExprId> = match finally_expr { .Some(v) => .Some(remap_meta_expr_id_in(expr_map, v)), .None => .None }
+                ex.kind = .Try { body: remap_meta_expr_id_in(expr_map, body), catches: move catches, finally_expr: ff }
+            }
+            .Case { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Case { strict, keyword_tests, test_expr, branches, default_branch } = prev else { continue }
+                for p in mut branches { p = light_cljs.ir.ExprPair { first: remap_meta_expr_id_in(expr_map, p.first), second: remap_meta_expr_id_in(expr_map, p.second) } }
+                let dd: Option<light_cljs.ir.ExprId> = match default_branch { .Some(v) => .Some(remap_meta_expr_id_in(expr_map, v)), .None => .None }
+                ex.kind = .Case { strict, keyword_tests, test_expr: remap_meta_expr_id_in(expr_map, test_expr), branches: move branches, default_branch: dd }
+            }
+            .Fn { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Fn { name, methods } = prev else { continue }
+                for m in mut methods { m.body = remap_meta_expr_id_in(expr_map, m.body) }
+                ex.kind = .Fn { name, methods: move methods }
+            }
+            .ExtendType { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .ExtendType { instance, return_target, target, methods } = prev else { continue }
+                for m in mut methods { m.method.body = remap_meta_expr_id_in(expr_map, m.method.body) }
+                ex.kind = .ExtendType { instance, return_target, target: remap_meta_expr_id_in(expr_map, target), methods: move methods }
+            }
+            .Reify { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .Reify { metadata, captures, methods } = prev else { continue }
+                let mv: Option<light_cljs.ir.ExprId> = match metadata { .Some(v) => .Some(remap_meta_expr_id_in(expr_map, v)), .None => .None }
+                for m in mut methods { m.method.body = remap_meta_expr_id_in(expr_map, m.method.body) }
+                ex.kind = .Reify { metadata: mv, captures: move captures, methods: move methods }
+            }
+            .DefType { .. } => {
+                let prev = std.mem.replace(mut ex.kind, .Nil)
+                let .DefType { record, global, methods, layout } = prev else { continue }
+                for m in mut methods { m.method.body = remap_meta_expr_id_in(expr_map, m.method.body) }
+                let lv = layout.view()
+                let bv: Option<light_cljs.ir.ExprId> = match lv.body { .Some(v) => .Some(remap_meta_expr_id_in(expr_map, v)), .None => .None }
+                let mv: Option<light_cljs.ir.ExprId> = match lv.masks { .Some(v) => .Some(remap_meta_expr_id_in(expr_map, v)), .None => .None }
+                let new_layout = light_cljs.ir.TypeLayout {
+                    constructor: lv.constructor
+                    body: bv
+                    masks: mv
+                    map_constructor: lv.map_constructor
+                    fields: clone_strs(lv.fields.view_of())
+                    mutable: lv.mutable
+                }
+                ex.kind = .DefType { record, global, methods: move methods, layout: std.Box.new(move new_layout) }
+            }
+        }
+        snap.exprs.push(move ex)
+    }
+
+    // Add stub .DefType entries for record constructors so analyzer_forms.blood:2923
+    // finds exact record field counts when issuing fn-arity warnings.
+    if !prog.record_constructors.is_empty() {
+        for ei in 0..prog.exprs.len() {
+            if prog.exprs[ei].kind is .DefType { record: true, global, layout, .. } {
+                if prog.record_constructors.contains(global) && !kept.contains(ei) {
+                    let lv = layout.view()
+                    let stub_layout = light_cljs.ir.TypeLayout {
+                        constructor: .None
+                        body: .None
+                        masks: .None
+                        map_constructor: .None
+                        fields: clone_strs(lv.fields.view_of())
+                        mutable: lv.mutable
+                    }
+                    origins.push(std.u64.MAX)
+                    snap.exprs.push(light_cljs.ir.Expr {
+                        kind: .DefType {
+                            record: true
+                            global
+                            methods: []
+                            layout: std.Box.new(move stub_layout)
+                        }
+                        span: prog.exprs[ei].span
+                        context: .Value
+                        source_index: prog.exprs[ei].source_index
+                        compile_half: prog.exprs[ei].compile_half
+                    })
+                }
+            }
+        }
+    }
+
+    if !all_data {
+        snap.locals = Vec.with_capacity(prog.locals.len())
+        for li in 0..prog.locals.len() { snap.locals.push(clone_local_binding(prog.locals[li])) }
+        snap.recur_targets = Vec.with_capacity(prog.recur_targets.len())
+        for ri in 0..prog.recur_targets.len() { snap.recur_targets.push(clone_recur_target(prog.recur_targets[ri])) }
+        let fb_keys = prog.field_bindings.keys_view()
+        for fi in 0..fb_keys.len() {
+            let k = fb_keys[fi]
+            if prog.field_bindings.get_view(k) is .Some(v) {
+                snap.field_bindings.insert(k, light_cljs.ir.FieldBindingInfo { target: v.target, mutable: v.mutable })
+            }
+        }
+        let tm_items = prog.type_methods.items_view()
+        for ti in 0..tm_items.len() { let _ = snap.type_methods.insert(tm_items[ti]) }
+    }
+
+    snap.globals = Vec.with_capacity(prog.globals.len())
+    for gi in 0..prog.globals.len() {
+        let g = clone_global_binding(prog.globals[gi])
+        if g.metadata is .Some(mid) {
+            g.metadata = .Some(light_cljs.ir.ExprId { index: expr_map.lookup(mid.index) ?? mid.index })
+        }
+        snap.globals.push(move g)
+    }
+    snap.namespaces = clone_strs(prog.namespaces.view_of())
+    let rc_keys = prog.reader_contexts.keys_view()
+    for ri in 0..rc_keys.len() {
+        let k = rc_keys[ri]
+        if prog.reader_contexts.get_view(k) is .Some(v) {
+            snap.reader_contexts.insert(k.clone(), clone_reader_ctx(v))
+        }
+    }
+    let ni_keys = prog.namespace_imports.keys_view()
+    for ri in 0..ni_keys.len() {
+        let k = ni_keys[ri]
+        if prog.namespace_imports.get_view(k) is .Some(pairs) {
+            let copy: Vec<(str, str)> = Vec.with_capacity(pairs.len())
+            for pi in 0..pairs.len() {
+                copy.push((pairs[pi].0.clone(), pairs[pi].1.clone()))
+            }
+            snap.namespace_imports.insert(k.clone(), move copy)
+        }
+    }
+    let p_keys = prog.protocols.keys_view()
+    for pi in 0..p_keys.len() {
+        let k = p_keys[pi]
+        if prog.protocols.get_view(k) is .Some(ms) {
+            snap.protocols.insert(k, clone_protocol_methods(ms.view_of()))
+        }
+    }
+    let rc_items = prog.record_constructors.items_view()
+    for ri in 0..rc_items.len() { let _ = snap.record_constructors.insert(rc_items[ri]) }
+    snap.js_globals = Vec.with_capacity(prog.js_globals.len())
+    for ji in 0..prog.js_globals.len() {
+        snap.js_globals.push(light_cljs.ir.JsGlobal { path: clone_strs(prog.js_globals[ji].path.view_of()) })
+    }
+    snap.lazy_namespaces = clone_strs(prog.lazy_namespaces.view_of())
+
+    let shared = SharedPrefix {
+        exprs: snap.exprs.len()
+        strings: snap.strings.len()
+        named_literals: snap.named_literals.len()
+        locals: snap.locals.len()
+        recur_targets: snap.recur_targets.len()
+        globals: snap.globals.len()
+        js_globals: snap.js_globals.len()
+        namespaces: snap.namespaces.len()
+        reader_contexts: snap.reader_contexts.len()
+        origin_exprs: move origins
+        origin_strings: move origin_strings
+        origin_named: move origin_named
+        publication: .None
+    }
+    (move snap, move shared)
+}
+
+pub fn clone_program(prog: light_cljs.ir.Program) -> light_cljs.ir.Program {
+    let out = light_cljs.ir.Program.new()
+    out.namespaces = clone_strs(prog.namespaces.view_of())
+    let rc_keys = prog.reader_contexts.keys_view()
+    for ri in 0..rc_keys.len() {
+        let k = rc_keys[ri]
+        if prog.reader_contexts.get_view(k) is .Some(v) {
+            out.reader_contexts.insert(k.clone(), clone_reader_ctx(v))
+        }
+    }
+    let ni_keys = prog.namespace_imports.keys_view()
+    for ri in 0..ni_keys.len() {
+        let k = ni_keys[ri]
+        if prog.namespace_imports.get_view(k) is .Some(pairs) {
+            let copy: Vec<(str, str)> = Vec.with_capacity(pairs.len())
+            for pi in 0..pairs.len() { copy.push((pairs[pi].0.clone(), pairs[pi].1.clone())) }
+            out.namespace_imports.insert(k.clone(), move copy)
+        }
+    }
+    out.exprs = Vec.with_capacity(prog.exprs.len())
+    for i in 0..prog.exprs.len() { out.exprs.push(clone_expr(prog.exprs[i])) }
+    out.locals = Vec.with_capacity(prog.locals.len())
+    for i in 0..prog.locals.len() { out.locals.push(clone_local_binding(prog.locals[i])) }
+    out.recur_targets = Vec.with_capacity(prog.recur_targets.len())
+    for i in 0..prog.recur_targets.len() { out.recur_targets.push(clone_recur_target(prog.recur_targets[i])) }
+    let p_keys = prog.protocols.keys_view()
+    for i in 0..p_keys.len() {
+        let k = p_keys[i]
+        if prog.protocols.get_view(k) is .Some(ms) {
+            out.protocols.insert(k, clone_protocol_methods(ms.view_of()))
+        }
+    }
+    let rci = prog.record_constructors.items_view()
+    for i in 0..rci.len() { let _ = out.record_constructors.insert(rci[i]) }
+    let fbk = prog.field_bindings.keys_view()
+    for i in 0..fbk.len() {
+        let k = fbk[i]
+        if prog.field_bindings.get_view(k) is .Some(v) { out.field_bindings.insert(k, light_cljs.ir.FieldBindingInfo { target: v.target, mutable: v.mutable }) }
+    }
+    let tmi = prog.type_methods.items_view()
+    for i in 0..tmi.len() { let _ = out.type_methods.insert(tmi[i]) }
+    out.globals = Vec.with_capacity(prog.globals.len())
+    for i in 0..prog.globals.len() { out.globals.push(clone_global_binding(prog.globals[i])) }
+    out.js_globals = Vec.with_capacity(prog.js_globals.len())
+    for i in 0..prog.js_globals.len() {
+        out.js_globals.push(light_cljs.ir.JsGlobal { path: clone_strs(prog.js_globals[i].path.view_of()) })
+    }
+    out.strings = Vec.with_capacity(prog.strings.len())
+    for i in 0..prog.strings.len() { out.strings.push(clone_u16s(prog.strings[i].view_of())) }
+    out.named_literals = Vec.with_capacity(prog.named_literals.len())
+    for i in 0..prog.named_literals.len() { out.named_literals.push(clone_named_literal(prog.named_literals[i])) }
+    out.lazy_namespaces = clone_strs(prog.lazy_namespaces.view_of())
+    out.root = prog.root
+    move out
+}
+
+pub fn changed_global_entries(
+    before: [light_cljs.ir.GlobalBinding]
+    after: [light_cljs.ir.GlobalBinding]
+    limit: u64
+) -> Vec<u64> {
+    let n1 = if limit < before.len() { limit } else { before.len() }
+    let n = if n1 < after.len() { n1 } else { after.len() }
+    let out: Vec<u64> = []
+    for i in 0..n {
+        if before[i] != after[i] {
+            out.push(i)
+        }
+    }
+    move out
+}
+
+priv fn capture_pub_ids(
+    shared: u64
+    end: u64
+    prev_shared: u64
+    map_fn: |u64| -> u64 from { map_fn }
+) -> PublishedIds {
+    let _ = shared
+    let suffix: Vec<u64> = if end > prev_shared { Vec.with_capacity(end - prev_shared) } else { [] }
+    for id in prev_shared..end {
+        suffix.push(map_fn(id))
+    }
+    PublishedIds { shared: prev_shared, suffix: move suffix }
+}
+
+priv fn append_impl(
+    mut target: light_cljs.ir.Program
+    move fragment: light_cljs.ir.Program
+    shared: SharedPrefix
+    update_shared_globals: bool
+    own_namespace: Option<str>
+    mut store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    build_pub: bool
+) -> (light_cljs.ir.ExprId, Option<Publication>, light_cljs.name_index.NameIndex) {
+    assert(shared.globals <= target.globals.len() && shared.globals <= fragment.globals.len())
+    assert(shared.locals <= fragment.locals.len())
+    assert(shared.recur_targets <= fragment.recur_targets.len())
+    assert(shared.strings <= fragment.strings.len())
+    assert(shared.named_literals <= fragment.named_literals.len())
+    assert(shared.exprs <= fragment.exprs.len())
+    assert(shared.js_globals <= target.js_globals.len() && shared.js_globals <= fragment.js_globals.len())
+    assert(shared.namespaces <= target.namespaces.len() && shared.namespaces <= fragment.namespaces.len())
+
+    let pub_copy: Option<Box<Publication>> = match shared.publication {
+        .Some(pb) => .Some(std.Box.new(pb.view().clone_pub()))
+        .None => .None
+    }
+    let expr_start = target.exprs.len()
+    let local_start = target.locals.len()
+    let recur_start = target.recur_targets.len()
+    let string_start = target.strings.len()
+    let named_start = target.named_literals.len()
+    let first_global: u64 = if update_shared_globals { 0 } else { shared.globals }
+
+    let remap = FullRemap {
+        expr_shared: shared.exprs
+        expr_start
+        expr_origins: clone_u64s(shared.origin_exprs.view_of())
+        local_shared: shared.locals
+        local_start
+        recur_shared: shared.recur_targets
+        recur_start
+        string_shared: shared.strings
+        string_start
+        string_origins: clone_u64s(shared.origin_strings.view_of())
+        named_shared: shared.named_literals
+        named_start
+        named_origins: clone_u64s(shared.origin_named.view_of())
+        first_global
+        globals: Vec.with_capacity(fragment.globals.len() - first_global)
+        js: Vec.with_capacity(fragment.js_globals.len())
+        lazy: Vec.with_capacity(fragment.lazy_targets.len())
+        pub_opt: move pub_copy
+    }
+
+    // 1. Namespaces
+    for ni in shared.namespaces..fragment.namespaces.len() {
+        let ns_name = fragment.namespaces[ni]
+        if !target.namespaces.contains(ns_name) {
+            target.namespaces.push(ns_name.clone())
+        }
+    }
+
+    // 2. Reader contexts & namespace imports
+    match own_namespace {
+        .Some(own) => {
+            if fragment.reader_contexts.get_view(own) is .Some(ctx) {
+                let replace = match target.reader_contexts.get_view(own) {
+                    .Some(cur) => cur != ctx
+                    .None => true
+                }
+                if replace {
+                    target.reader_contexts.insert(own.clone(), clone_reader_ctx(ctx))
+                }
+            }
+            if fragment.namespace_imports.get_view(own) is .Some(imps) {
+                let copy: Vec<(str, str)> = Vec.with_capacity(imps.len())
+                for ii in 0..imps.len() {
+                    copy.push((imps[ii].0.clone(), imps[ii].1.clone()))
+                }
+                target.namespace_imports.insert(own.clone(), move copy)
+            }
+        }
+        .None => {
+            let rck = fragment.reader_contexts.keys_view()
+            for ri in 0..rck.len() {
+                let ns_k = rck[ri]
+                if fragment.reader_contexts.get_view(ns_k) is .Some(ctx) {
+                    let replace = match target.reader_contexts.get_view(ns_k) {
+                        .Some(cur) => cur != ctx
+                        .None => true
+                    }
+                    if replace {
+                        target.reader_contexts.insert(ns_k.clone(), clone_reader_ctx(ctx))
+                    }
+                }
+            }
+            let nik = fragment.namespace_imports.keys_view()
+            for ri in 0..nik.len() {
+                let ns_k = nik[ri]
+                if fragment.namespace_imports.get_view(ns_k) is .Some(imps) {
+                    let copy: Vec<(str, str)> = Vec.with_capacity(imps.len())
+                    for ii in 0..imps.len() {
+                        copy.push((imps[ii].0.clone(), imps[ii].1.clone()))
+                    }
+                    target.namespace_imports.insert(ns_k.clone(), move copy)
+                }
+            }
+        }
+    }
+
+    // 3. Globals (updating NameIndexStore/NameIndex for newly added globals)
+    let cur_names = names
+    for gi in first_global..fragment.globals.len() {
+        let g = fragment.globals[gi]
+        let existing: Option<u64> = if gi < shared.globals {
+            let mapped = match remap.pub_opt {
+                .Some(pb) => pb.view().globals.map(gi)
+                .None => gi
+            }
+            .Some(mapped)
+        } else {
+            match store.get_str(cur_names, g.ns, g.name) {
+                .Some(id) => .Some(id.index)
+                .None => .None
+            }
+        }
+        let gid: light_cljs.ir.GlobalId = match existing {
+            .Some(idx) => {
+                if g.declared {
+                    target.globals[idx].declared = true
+                    target.globals[idx].unbound = false
+                    target.globals[idx].type_descriptor = g.type_descriptor
+                    target.globals[idx].constant = g.constant
+                    target.globals[idx].define = g.define
+                    target.globals[idx].boolean_tag = g.boolean_tag
+                }
+                if g.metadata is .Some(mid) {
+                    target.globals[idx].metadata = .Some(fr_expr(remap, mid))
+                }
+                light_cljs.ir.GlobalId { index: idx }
+            }
+            .None => {
+                let id = light_cljs.ir.GlobalId { index: target.globals.len() }
+                let ng = clone_global_binding(g)
+                ng.metadata = fr_opt_expr(remap, ng.metadata)
+                let ir = store.insert(cur_names, ng.ns, ng.name, id)
+                cur_names = ir.index
+                target.globals.push(move ng)
+                id
+            }
+        }
+        remap.globals.push(gid)
+    }
+
+    // 4. JS globals
+    for ji in 0..fragment.js_globals.len() {
+        let jg = fragment.js_globals[ji]
+        let existing: Option<u64> = if ji < shared.js_globals {
+            let mapped = match remap.pub_opt {
+                .Some(pb) => pb.view().js.map(ji)
+                .None => ji
+            }
+            .Some(mapped)
+        } else {
+            for ti in 0..target.js_globals.len() {
+                if target.js_globals[ti] == jg { break .Some(ti) }
+            } else { .None }
+        }
+        let jid: light_cljs.ir.JsGlobalId = match existing {
+            .Some(idx) => light_cljs.ir.JsGlobalId { index: idx }
+            .None => {
+                let id = light_cljs.ir.JsGlobalId { index: target.js_globals.len() }
+                target.js_globals.push(light_cljs.ir.JsGlobal { path: clone_strs(jg.path.view_of()) })
+                id
+            }
+        }
+        remap.js.push(jid)
+    }
+
+    // 5. Lazy targets
+    let appended_lazy: Vec<u64> = []
+    for li in 0..fragment.lazy_targets.len() {
+        let lt = fragment.lazy_targets[li]
+        let site = fr_expr(remap, lt.site)
+        let existing: Option<u64> = if lt.site.index < shared.exprs {
+            for ti in 0..target.lazy_targets.len() {
+                if target.lazy_targets[ti].site == site { break .Some(ti) }
+            } else { .None }
+        } else {
+            .None
+        }
+        match existing {
+            .Some(idx) => remap.lazy.push(light_cljs.ir.LazyTargetId { index: idx })
+            .None => {
+                let next_idx = target.lazy_targets.len() + appended_lazy.len()
+                appended_lazy.push(li)
+                remap.lazy.push(light_cljs.ir.LazyTargetId { index: next_idx })
+            }
+        }
+    }
+    for ai in 0..appended_lazy.len() {
+        let lt = fragment.lazy_targets[appended_lazy[ai]]
+        let lns_name = fragment.lazy_namespaces[lt.ns_index]
+        let lns_idx: u64 = for ti in 0..target.lazy_namespaces.len() {
+            if target.lazy_namespaces[ti] == lns_name { break ti }
+        } else {
+            let next = target.lazy_namespaces.len()
+            target.lazy_namespaces.push(lns_name.clone())
+            next
+        }
+        target.lazy_targets.push(light_cljs.ir.LazyTarget {
+            site: fr_expr(remap, lt.site)
+            ns_index: lns_idx
+            global: fr_opt_global(remap, lt.global)
+        })
+    }
+
+    // 6. Namespace entries (only those added after shared.exprs)
+    let ne_keys = fragment.namespace_entries.keys_view()
+    for ki in 0..ne_keys.len() {
+        let eid = ne_keys[ki]
+        if eid.index >= shared.exprs {
+            if fragment.namespace_entries.get_view(eid) is .Some(nm) {
+                target.namespace_entries.insert(fr_expr(remap, eid), nm.to_owned())
+            }
+        }
+    }
+
+    // 7. Strings, NamedLiterals, Locals, RecurTargets
+    for si in shared.strings..fragment.strings.len() {
+        target.strings.push(clone_u16s(fragment.strings[si].view_of()))
+    }
+    for ni in shared.named_literals..fragment.named_literals.len() {
+        target.named_literals.push(clone_named_literal(fragment.named_literals[ni]))
+    }
+    for li in shared.locals..fragment.locals.len() {
+        target.locals.push(clone_local_binding(fragment.locals[li]))
+    }
+    for ri in shared.recur_targets..fragment.recur_targets.len() {
+        let rt = clone_recur_target(fragment.recur_targets[ri])
+        fr_locals(remap, mut rt.params)
+        target.recur_targets.push(move rt)
+    }
+
+    // 8. Protocols, record_constructors, field_bindings, type_methods, macro_functions
+    let p_keys = fragment.protocols.keys_view()
+    for pi in 0..p_keys.len() {
+        let gid = p_keys[pi]
+        if gid.index >= first_global {
+            if fragment.protocols.get_view(gid) is .Some(ms) {
+                let copy = clone_protocol_methods(ms.view_of())
+                for pm in mut copy { pm.global = fr_global(remap, pm.global) }
+                target.protocols.insert(fr_global(remap, gid), move copy)
+            }
+        }
+    }
+    let rci = fragment.record_constructors.items_view()
+    for ri in 0..rci.len() {
+        let gid = rci[ri]
+        if gid.index >= first_global {
+            let _ = target.record_constructors.insert(fr_global(remap, gid))
+        }
+    }
+    let fbk = fragment.field_bindings.keys_view()
+    for fi in 0..fbk.len() {
+        let lid = fbk[fi]
+        if lid.index >= shared.locals {
+            if fragment.field_bindings.get_view(lid) is .Some(info) {
+                target.field_bindings.insert(
+                    fr_local(remap, lid),
+                    light_cljs.ir.FieldBindingInfo {
+                        target: fr_recur(remap, info.target)
+                        mutable: info.mutable
+                    }
+                )
+            }
+        }
+    }
+    let tmi = fragment.type_methods.items_view()
+    for ti in 0..tmi.len() {
+        let tid = tmi[ti]
+        if tid.index >= shared.recur_targets {
+            let _ = target.type_methods.insert(fr_recur(remap, tid))
+        }
+    }
+    let mfi = fragment.macro_functions.items_view()
+    for mi in 0..mfi.len() {
+        let eid = mfi[mi]
+        if eid.index >= shared.exprs {
+            let _ = target.macro_functions.insert(fr_expr(remap, eid))
+        }
+    }
+
+    // 9. Expressions (move tail out of fragment with full 8-domain remap)
+    let frag_exprs_len = fragment.exprs.len()
+    let frag_root = fragment.root
+    for ei in shared.exprs..frag_exprs_len {
+        let ex = std.mem.replace(mut fragment.exprs[ei], dummy_nil_expr())
+        fr_expr_kind(remap, mut ex.kind)
+        target.exprs.push(move ex)
+    }
+
+    let root = fr_expr(remap, frag_root)
+    let pub_out: Option<Publication> = if build_pub {
+        let prev_expr_s = match remap.pub_opt { .Some(pb) => pb.view().exprs.shared, .None => shared.exprs }
+        let prev_local_s = match remap.pub_opt { .Some(pb) => pb.view().locals.shared, .None => shared.locals }
+        let prev_recur_s = match remap.pub_opt { .Some(pb) => pb.view().recur_targets.shared, .None => shared.recur_targets }
+        let prev_str_s = match remap.pub_opt { .Some(pb) => pb.view().strings.shared, .None => shared.strings }
+        let prev_named_s = match remap.pub_opt { .Some(pb) => pb.view().named.shared, .None => shared.named_literals }
+        let prev_global_s = match remap.pub_opt { .Some(pb) => pb.view().globals.shared, .None => shared.globals }
+        let prev_js_s = match remap.pub_opt { .Some(pb) => pb.view().js.shared, .None => shared.js_globals }
+        .Some(Publication {
+            exprs: capture_pub_ids(shared.exprs, frag_exprs_len, prev_expr_s) { id => fr_expr(remap, light_cljs.ir.ExprId { index: id }).index }
+            locals: capture_pub_ids(shared.locals, fragment.locals.len(), prev_local_s) { id => fr_local(remap, light_cljs.ir.LocalId { index: id }).index }
+            recur_targets: capture_pub_ids(shared.recur_targets, fragment.recur_targets.len(), prev_recur_s) { id => fr_recur(remap, light_cljs.ir.RecurTargetId { index: id }).index }
+            strings: capture_pub_ids(shared.strings, fragment.strings.len(), prev_str_s) { id => fr_string(remap, light_cljs.ir.StringId { index: id }).index }
+            named: capture_pub_ids(shared.named_literals, fragment.named_literals.len(), prev_named_s) { id => fr_named(remap, light_cljs.ir.NamedLiteralId { index: id }).index }
+            globals: capture_pub_ids(shared.globals, fragment.globals.len(), prev_global_s) { id => fr_global(remap, light_cljs.ir.GlobalId { index: id }).index }
+            js: capture_pub_ids(shared.js_globals, fragment.js_globals.len(), prev_js_s) { id => fr_js(remap, light_cljs.ir.JsGlobalId { index: id }).index }
+        })
+    } else {
+        .None
+    }
+    (root, move pub_out, cur_names)
+}
+
+pub fn append(
+    mut target: light_cljs.ir.Program
+    move fragment: light_cljs.ir.Program
+    shared: SharedPrefix
+    update_shared_globals: bool
+    own_namespace: Option<str>
+    mut store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+) -> (light_cljs.ir.ExprId, light_cljs.name_index.NameIndex) {
+    let (root, _, next_names) = append_impl(
+        mut target, move fragment, shared, update_shared_globals, own_namespace, mut store, names, false
+    )
+    (root, next_names)
+}
+
+pub fn append_published(
+    mut target: light_cljs.ir.Program
+    move fragment: light_cljs.ir.Program
+    shared: SharedPrefix
+    own_namespace: str
+    mut store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    changed_globals: [u64]
+) -> (light_cljs.ir.ExprId, Publication, light_cljs.name_index.NameIndex) {
+    // Save changed global records and their protocols/record_constructors before moving fragment.
+    let saved_changed: Vec<(u64, light_cljs.ir.GlobalBinding, Option<Vec<light_cljs.ir.ProtocolMethod>>, bool)> = Vec.with_capacity(changed_globals.len())
+    for ci in 0..changed_globals.len() {
+        let idx = changed_globals[ci]
+        assert(idx < shared.globals)
+        let gid = light_cljs.ir.GlobalId { index: idx }
+        let protos: Option<Vec<light_cljs.ir.ProtocolMethod>> = match fragment.protocols.get_view(gid) {
+            .Some(ms) => .Some(clone_protocol_methods(ms.view_of()))
+            .None => .None
+        }
+        let is_rec = fragment.record_constructors.contains(gid)
+        saved_changed.push((idx, clone_global_binding(fragment.globals[idx]), move protos, is_rec))
+    }
+    let (root, pub_opt, next_names) = append_impl(
+        mut target, move fragment, shared, false, .Some(own_namespace.clone()), mut store, names, true
+    )
+    let .Some(pub_ids) = pub_opt else {
+        assert false
+        return (root, Publication {
+            exprs: PublishedIds.identity(0)
+            locals: PublishedIds.identity(0)
+            recur_targets: PublishedIds.identity(0)
+            strings: PublishedIds.identity(0)
+            named: PublishedIds.identity(0)
+            globals: PublishedIds.identity(0)
+            js: PublishedIds.identity(0)
+        }, next_names)
+    }
+    for ci in 0..saved_changed.len() {
+        let (idx, binding, protos, is_rec) = saved_changed[ci]
+        let g = pub_ids.global(light_cljs.ir.GlobalId { index: idx })
+        let b = clone_global_binding(binding)
+        b.metadata = pub_ids.opt_expr(b.metadata)
+        target.globals[g.index] = move b
+        if protos is .Some(ms) {
+            let remapped_ms = clone_protocol_methods(ms.view_of())
+            for pm in mut remapped_ms {
+                pm.global = pub_ids.global(pm.global)
+            }
+            target.protocols.insert(g, move remapped_ms)
+        }
+        if is_rec {
+            let _ = target.record_constructors.insert(g)
+        }
+    }
+    (root, move pub_ids, next_names)
+}

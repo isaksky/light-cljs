@@ -1,0 +1,176 @@
+namespace light_cljs.stage6_par4_tests
+
+// Stage 6PAR-4 tests for parallel compile_cache: cold/warm/mixed/edit/macro/
+// blocker/corrupt-recovery determinism across `--jobs 1, 2, 4, 8`.
+
+priv fn make_cached_project(n: u64, tweak_idx: i64, tweak_val: u64, with_macros: bool) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    files.push(("par4/base.cljs", "(ns par4.base)\n(def ^:const base-k 5)\n(defprotocol Val (get-v [this]))\n(defrecord Boxed [x] Val (get-v [this] (+ x base-k)))\n(defn combine [a b] (+ (* a 3) b))\n"))
+    if with_macros {
+        files.push(("par4/mac.cljs", "(ns par4.mac)\n(defmacro inc-twice [x] `(+ (+ ~x 1) 1))\n"))
+    }
+    let req_b = std.bytes.Bytes.new()
+    let sum_b = std.bytes.Bytes.new()
+    for i in 0..n {
+        let bonus = if i.to_i64() == tweak_idx { tweak_val } else { i + 1 }
+        let extra_req = if with_macros { " [par4.mac :refer [inc-twice]]" } else { "" }
+        let expr_body = if with_macros { "(inc-twice (b/combine z (b/get-v item-$i)))" } else { "(b/combine z (b/get-v item-$i))" }
+        let src = "(ns par4.m$i (:require [par4.base :as b]$extra_req))\n(def item-$i (b/->Boxed $bonus))\n(defn val-$i [z] $expr_body)\n"
+        files.push(("par4/m$i.cljs", move src))
+        req_b.push_str(" [par4.m$i :as m$i]")
+        if i > 0 { sum_b.push_byte(' ') }
+        sum_b.push_str("(m$i/val-$i $i)")
+    }
+    let reqs = req_b.to_str() ?? ""
+    let sums = sum_b.to_str() ?? ""
+    files.push(("par4/main.cljs", "(ns par4.main (:require [par4.base :as b]$reqs))\n(defn run [] (+ $sums))\n(run)\n"))
+    move files
+}
+
+priv fn compile_cached(
+    files: [(str, str)]
+    cache_dir: str
+    jobs: u64
+    move blockers: Vec<str>
+) -> (str, light_cljs.compile_stats.CacheCounts) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        scope_override: .Some(42)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let cache_opts = light_cljs.compile_cache.CacheOptions {
+        dir: cache_dir.clone()
+        blockers: move blockers
+        retention: light_cljs.artifact_store.Retention.default_retention()
+    }
+    let res = light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        "par4.main",
+        .None,
+        .Memory(move prov),
+        cfg,
+        cache_opts,
+        light_cljs.build_config.BuildConfiguration.new()
+    ) catch {
+        err => {
+            assert false
+            return (err.format(), light_cljs.compile_stats.CacheCounts.zero())
+        }
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(
+        move res.compiled.program,
+        light_cljs.application.ApplicationOptions.new(.Advanced),
+        ctx
+    )
+    (prep.emit_js_ctx(ctx), move res.cache_counts)
+}
+
+priv fn run_cold_warm_mixed() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("par4-cache-") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let base = tmp.path()
+    let c1 = std.path.join(base, "c1")
+    let c4 = std.path.join(base, "c4")
+    let files = make_cached_project(20, -1, 0, false)
+
+    // Cold build: jobs=1 vs jobs=4
+    let (js1_cold, cnt1_cold) = compile_cached(files.view_of(), c1, 1, [])
+    let (js4_cold, cnt4_cold) = compile_cached(files.view_of(), c4, 4, [])
+    assert(js1_cold == js4_cold)
+    assert(cnt1_cold.published == 22)
+    assert(cnt4_cold.published == 22)
+    assert(cnt1_cold.hits == 0 && cnt4_cold.hits == 0)
+
+    // Warm build: jobs=1, 2, 4, 8 (100% hits, 0 misses)
+    let (js1_warm, cnt1_warm) = compile_cached(files.view_of(), c4, 1, [])
+    let (js2_warm, cnt2_warm) = compile_cached(files.view_of(), c4, 2, [])
+    let (js4_warm, cnt4_warm) = compile_cached(files.view_of(), c4, 4, [])
+    let (js8_warm, cnt8_warm) = compile_cached(files.view_of(), c4, 8, [])
+    assert(js1_warm == js1_cold)
+    assert(js2_warm == js1_cold)
+    assert(js4_warm == js1_cold)
+    assert(js8_warm == js1_cold)
+    assert(cnt1_warm.hits == 22 && cnt1_warm.misses.is_empty())
+    assert(cnt2_warm.hits == 22 && cnt2_warm.misses.is_empty())
+    assert(cnt4_warm.hits == 22 && cnt4_warm.misses.is_empty())
+    assert(cnt8_warm.hits == 22 && cnt8_warm.misses.is_empty())
+
+    // Mixed build: edit mid-DAG namespace par4.m10
+    let edited = make_cached_project(20, 10, 999, false)
+    let (js1_edit, _) = compile_cached(edited.view_of(), c1, 1, [])
+    let (js4_edit, cnt4_edit) = compile_cached(edited.view_of(), c4, 4, [])
+    assert(js1_edit == js4_edit)
+    assert(js1_edit != js1_cold)
+    assert(cnt4_edit.hits > 0 && cnt4_edit.published > 0)
+
+    // Blocker: bypass par4.m5
+    let (js1_blk, _) = compile_cached(edited.view_of(), c1, 1, ["par4.m5"])
+    let (js4_blk, cnt4_blk) = compile_cached(edited.view_of(), c4, 4, ["par4.m5"])
+    assert(js1_blk == js4_blk)
+    assert(cnt4_blk.hits > 0)
+
+    tmp.close_quiet()
+    .Ok(())
+}
+
+priv fn run_macros_and_corrupt() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("par4-mac-") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let base = tmp.path()
+    let c1 = std.path.join(base, "c1")
+    let c4 = std.path.join(base, "c4")
+    let files = make_cached_project(12, -1, 0, true)
+
+    let (js1_c, cnt1_c) = compile_cached(files.view_of(), c1, 1, [])
+    let (js4_c, cnt4_c) = compile_cached(files.view_of(), c4, 4, [])
+    assert(js1_c == js4_c)
+    assert(cnt1_c.published == 15 && cnt4_c.published == 15)
+
+    let (js4_w, cnt4_w) = compile_cached(files.view_of(), c4, 4, [])
+    assert(js4_w == js1_c)
+    assert(cnt4_w.hits == 15)
+
+    // Corrupt cached objects in c4/objects and verify jobs=4 recovers cleanly.
+    let obj_dir = std.path.join(c4, "objects")
+    let has_obj = std.sys.Fs.exists(obj_dir) catch { std.sys.IoError { .. } => false }
+    if has_obj {
+        let entries = std.sys.Fs.list(obj_dir) catch {
+            std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err("list: ${kind.message()}") }
+        }
+        if !entries.is_empty() {
+            let first_path = std.path.join(obj_dir, entries[0].name)
+            let _ = try std.sys.Fs.write(first_path, [1u8, 2u8, 3u8, 4u8])
+        }
+    }
+    let (js4_rec, _) = compile_cached(files.view_of(), c4, 4, [])
+    assert(js4_rec == js1_c)
+
+    tmp.close_quiet()
+    .Ok(())
+}
+
+test "parallel compile_cache cold warm mixed edit match serial" {
+    let r = provide { std.sys.Host } {
+        provide { std.sys.Clock.Live } {
+            provide { std.tasks.PoolTasks } {
+                run_cold_warm_mixed()
+            }
+        }
+    }
+    assert r is .Ok(_)
+}
+
+test "parallel compile_cache handles macros and corrupt object recovery" {
+    let r = provide { std.sys.Host } {
+        provide { std.sys.Clock.Live } {
+            provide { std.tasks.PoolTasks } {
+                run_macros_and_corrupt()
+            }
+        }
+    }
+    assert r is .Ok(_)
+}

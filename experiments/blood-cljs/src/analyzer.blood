@@ -573,6 +573,7 @@ pub struct NamespaceAnalysis {
     globals: light_cljs.name_index.NameIndex
     core_bindings: light_cljs.compiler_reader.CoreBindings
     macro_host: light_cljs.macro_host.MacroHost
+    macro_version: u64
     arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>
     pending: Vec<Option<PendingNs>>
     pending_head: u64
@@ -595,6 +596,7 @@ pub fn NamespaceAnalysis.new(
         globals: light_cljs.name_index.NameIndex.new(),
         core_bindings: light_cljs.compiler_reader.CoreBindings.new(),
         macro_host: light_cljs.macro_host.MacroHost.new(),
+        macro_version: 0,
         arities: Map.new(),
         pending: [],
         pending_head: 0,
@@ -608,6 +610,51 @@ pub fn NamespaceAnalysis.new(
 
 pub fn NamespaceAnalysis.pending_merges(na: NamespaceAnalysis) -> u64 {
     na.pending.len() - na.pending_head
+}
+
+pub fn NamespaceAnalysis.globals_len(na: NamespaceAnalysis) -> u64 {
+    na.program.globals.len()
+}
+
+pub fn NamespaceAnalysis.macro_version(na: NamespaceAnalysis) -> u64 {
+    na.macro_version
+}
+
+pub fn NamespaceAnalysis.has_macros(na: NamespaceAnalysis) -> bool {
+    !na.macro_host.macros.is_empty()
+}
+
+pub fn NamespaceAnalysis.known_macros(na: NamespaceAnalysis) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let items = na.macro_host.macros.items_view()
+    for i in 0..items.len() {
+        let _ = out.insert(items[i].clone())
+    }
+    out
+}
+
+pub fn NamespaceAnalysis.has_global_in_namespace_since(na: NamespaceAnalysis, since: u64, ns: str) -> bool {
+    for i in since..na.program.globals.len() {
+        if na.program.globals[i].ns == ns {
+            return true
+        }
+    }
+    false
+}
+
+pub fn NamespaceAnalysis.has_any_global_key_since(na: NamespaceAnalysis, since: u64, keys: [(str, str)]) -> bool {
+    if keys.is_empty() || since >= na.program.globals.len() {
+        return false
+    }
+    for ki in 0..keys.len() {
+        let (ns, nm) = keys[ki]
+        for i in since..na.program.globals.len() {
+            if na.program.globals[i].ns == ns && na.program.globals[i].name == nm {
+                return true
+            }
+        }
+    }
+    false
 }
 
 pub fn NamespaceAnalysis.add_warnings(mut na: NamespaceAnalysis, items: [light_cljs.ir.AnalysisWarning]) {
@@ -966,6 +1013,9 @@ pub fn NamespaceAnalysis.drain_front(
     na.globals = g2
     na.core_bindings = move c2
     na.macro_host = move m2
+    if na.macro_host.macros.len() != 0 {
+        na.macro_version += 1
+    }
     .Some(lazy_refs_since(na.program, first_lazy))
 }
 
@@ -1133,6 +1183,51 @@ pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
     collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
     na.roots.push(outcome.root)
     na.ns_requires.push(move outcome.reqs)
+    if !saved_macros.is_empty() {
+        na.macro_version += 1
+    }
+    .Ok(outcome.warnings_added)
+}
+
+pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
+    mut na: NamespaceAnalysis,
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact,
+    source: light_cljs.artifact_install.InstallSource,
+    source_index: u64,
+    mut index: light_cljs.artifact_install.InstallIndex
+) -> Result<u64, str> {
+    let saved_macros: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(artifact.declarations.macros.len())
+    for mi in 0..artifact.declarations.macros.len() {
+        let m = artifact.declarations.macros[mi]
+        saved_macros.push((
+            m.name.clone(),
+            m.code.text.clone(),
+            m.definition.source.clone(),
+            m.definition.bytes.start.to_u64(),
+            m.definition.bytes.end.to_u64()
+        ))
+    }
+    let ns_name = source.ns_name.clone()
+    let outcome = light_cljs.artifact_install.install_validated_with_macros(
+        artifact,
+        source,
+        source_index,
+        mut na.program,
+        mut na.store,
+        mut na.globals,
+        mut index,
+        mut na.warnings
+    )?
+    for mi in 0..saved_macros.len() {
+        let (mname, unit_js, site_src, s0, s1) = saved_macros[mi]
+        na.macro_host.register_cached_macro("$ns_name/$mname", unit_js, site_src, s0, s1)
+    }
+    collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
+    na.roots.push(outcome.root)
+    na.ns_requires.push(move outcome.reqs)
+    if !saved_macros.is_empty() {
+        na.macro_version += 1
+    }
     .Ok(outcome.warnings_added)
 }
 

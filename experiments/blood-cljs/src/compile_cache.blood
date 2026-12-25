@@ -5,6 +5,85 @@ namespace light_cljs.compile_cache
 // `compile_stats` (port of the core serial path of `src/compile_cache.rs`).
 
 pub const DEFAULT_DIR: str = ".light-cljs/cache"
+pub const LOOKUP_WINDOW_MAX_NS: u64 = 16
+pub const LOOKUP_WINDOW_MAX_BYTES: u64 = 33554432
+pub const PUBLISH_BATCH_MAX: u64 = 8
+
+pub struct LookupWindowItem {
+    pub text: str
+    pub compile_half_text: Option<str>
+    pub has_macros_hint: bool
+}
+
+priv struct PrefetchedHit {
+    prefix_fields: light_cljs.manifest_prefix.ManifestFields
+    key: light_cljs.cache_key.FrontEndKey
+    artifact_digest: light_cljs.sha256.Digest
+    has_macros_hint: bool
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact
+}
+
+priv struct PendingPublish {
+    ns_name: str
+    key_digest: light_cljs.sha256.Digest
+    names: light_cljs.generated_names.GeneratedNames
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact
+    fields: light_cljs.artifact_codec.ManifestFields
+}
+
+priv struct ValidatedCand {
+    cand_buf_idx: u64
+    prefix_fields: light_cljs.manifest_prefix.ManifestFields
+    key: light_cljs.cache_key.FrontEndKey
+    artifact_digest: light_cljs.sha256.Digest
+    has_macros_hint: bool
+}
+
+priv struct CandReadEntry {
+    win_idx: u64
+    cand: light_cljs.artifact_store.Entry
+    bytes: Vec<u8>
+}
+
+priv fn clone_prefix_fields(
+    f: light_cljs.manifest_prefix.ManifestFields
+) -> light_cljs.manifest_prefix.ManifestFields {
+    let deps: Vec<light_cljs.manifest_prefix.StoredDependency> = Vec.with_capacity(f.dependencies.len())
+    for i in 0..f.dependencies.len() {
+        deps.push(light_cljs.manifest_prefix.StoredDependency {
+            ns_name: f.dependencies[i].ns_name.clone()
+            kinds: f.dependencies[i].kinds
+        })
+    }
+    let inps: Vec<light_cljs.dependency_manifest.ExternalInput> = Vec.with_capacity(f.inputs.len())
+    for i in 0..f.inputs.len() {
+        inps.push(f.inputs[i].clone_input())
+    }
+    let decls: Option<light_cljs.dependency_manifest.DeclarationView> = match f.declarations {
+        .Some(v) => .Some(v.clone_view())
+        .None => .None
+    }
+    light_cljs.manifest_prefix.ManifestFields {
+        dependencies: move deps
+        coarse: f.coarse
+        declarations: decls
+        absent: clone_strs(f.absent.view_of())
+        inputs: move inps
+    }
+}
+
+priv fn clone_gen_names(gn: light_cljs.generated_names.GeneratedNames) -> light_cljs.generated_names.GeneratedNames {
+    let gs: Vec<Vec<u16>> = Vec.with_capacity(gn.gensyms.len())
+    for i in 0..gn.gensyms.len() {
+        gs.push(light_cljs.compiler_data.u16_slice_clone(gn.gensyms[i].view_of()))
+    }
+    light_cljs.generated_names.GeneratedNames {
+        from: gn.from
+        to: gn.to
+        gensym_to: gn.gensym_to
+        gensyms: move gs
+    }
+}
 
 pub struct CacheOptions {
     pub dir: str
@@ -188,6 +267,11 @@ pub struct CompileCache {
     counts: light_cljs.compile_stats.CacheCounts
     retention: light_cljs.artifact_store.Retention
     saw_damage: bool
+    slots: light_cljs.scheduler.Slots
+    pending_macros_hint: bool
+    prefetch_base: u64
+    prefetched: Vec<Option<PrefetchedHit>>
+    pending_publishes: Vec<PendingPublish>
 }
 
 pub fn CompileCache.open(
@@ -235,7 +319,28 @@ pub fn CompileCache.open_with_config(
         counts
         retention: opts.retention
         saw_damage: false
+        slots: light_cljs.scheduler.SLOTS_ONE
+        pending_macros_hint: false
+        prefetch_base: 0
+        prefetched: []
+        pending_publishes: []
     }
+}
+
+pub fn CompileCache.set_slots(mut c: CompileCache, slots: light_cljs.scheduler.Slots) {
+    c.slots = slots
+}
+
+pub fn CompileCache.has_candidates(c: CompileCache, ns_name: str) -> bool {
+    match c.snapshot.candidates(ns_name) {
+        .Ok(list) => !list.is_empty()
+        .Err(_) => false
+    }
+}
+
+priv fn CompileCache.clear_prefetch(mut c: CompileCache) {
+    c.prefetched.clear()
+    c.prefetch_base = 0
 }
 
 priv fn CompileCache.is_directly_bypassed(c: CompileCache, name: str) -> bool {
@@ -350,6 +455,7 @@ pub fn CompileCache.lookup_namespace(
     if c.is_directly_bypassed(name) {
         return .Bypassed
     }
+    c.clear_prefetch()
     let t0 = std.sys.Clock.now()
     let cands_res = c.snapshot.candidates(name)
     let cands: Vec<light_cljs.artifact_store.Entry> = match move cands_res {
@@ -442,6 +548,9 @@ pub fn CompileCache.record_hit(mut c: CompileCache, has_macros: bool) {
     c.artifacts.push(.Some(c.pending_artifact))
     c.counts.hits += 1
     c.pending_kind = 0
+    if has_macros != c.pending_macros_hint {
+        c.clear_prefetch()
+    }
 }
 
 pub fn CompileCache.install_refused(mut c: CompileCache, reason: str) {
@@ -450,7 +559,215 @@ pub fn CompileCache.install_refused(mut c: CompileCache, reason: str) {
     }
     c.pending_kind = 0
     c.pending_key = .None
+    c.clear_prefetch()
     c.note_miss("refused", reason)
+}
+
+pub fn CompileCache.lookup_batched(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    window: [LookupWindowItem]
+    cur_idx: u64
+) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if window.is_empty() { return .Miss }
+    if c.slots.count <= 1 || window.len() <= 1 {
+        return c.lookup_namespace(loader, window[0].text, window[0].compile_half_text)
+    }
+    // O(1) delivery from already-decoded prefetch buffer.
+    if cur_idx >= c.prefetch_base && cur_idx < c.prefetch_base + c.prefetched.len() && cur_idx == c.prefix.len() {
+        let off = cur_idx - c.prefetch_base
+        let slot = std.mem.replace(mut c.prefetched[off], .None)
+        if slot is .Some(hit) {
+            c.pending_kind = 1
+            c.pending_macros_hint = hit.has_macros_hint
+            c.pending_artifact = hit.artifact_digest
+            c.pending_key = .Some(move hit.key)
+            let _ = c.prefix.push_stored(loader, hit.prefix_fields, hit.has_macros_hint)
+            return .Hit(move hit.artifact)
+        }
+    }
+    c.clear_prefetch()
+
+    let t0 = std.sys.Clock.now()
+    let win_max = if window.len() < LOOKUP_WINDOW_MAX_NS { window.len() } else { LOOKUP_WINDOW_MAX_NS }
+    let reads: Vec<CandReadEntry> = []
+    let ranges: Vec<(u64, u64)> = []
+    let total_bytes: u64 = 0
+    let active_win: u64 = 0
+
+    // Stage A1: Bounded serial Fs reads for candidate artifacts in window order.
+    for w in 0..win_max {
+        let src_idx = cur_idx + w
+        if src_idx >= loader.sources.len() { break }
+        let name = loader.sources[src_idx].name
+        if c.is_directly_bypassed(name) { break }
+        let cands: Vec<light_cljs.artifact_store.Entry> = match c.snapshot.candidates(name) {
+            .Ok(list) => list
+            .Err(_) => []
+        }
+        if cands.is_empty() { break }
+        let start = reads.len()
+        for ci in 0..cands.len() {
+            if total_bytes >= LOOKUP_WINDOW_MAX_BYTES && !reads.is_empty() { break }
+            let cand = cands[ci]
+            match c.store.read_object(cand, c.limits.max_bytes) {
+                .Ok(bs) => {
+                    total_bytes += bs.len()
+                    c.counts.bytes_read += bs.len()
+                    reads.push(CandReadEntry { win_idx: w, cand: cand.clone_entry(), bytes: move bs })
+                }
+                .Err(_) => ()
+            }
+        }
+        let end = reads.len()
+        if end == start { break }
+        ranges.push((start, end))
+        active_win += 1
+        if total_bytes >= LOOKUP_WINDOW_MAX_BYTES { break }
+    }
+    if active_win == 0 || reads.is_empty() {
+        c.counts.validate_time_ns += std.sys.Clock.now() - t0
+        return c.lookup_namespace(loader, window[0].text, window[0].compile_half_text)
+    }
+
+    // Stage A2: Parallel manifest parsing across PoolTasks.
+    let limits_copy = c.limits
+    let raw_bufs: Vec<Vec<u8>> = Vec.with_capacity(reads.len())
+    for r in mut reads {
+        let b = std.mem.replace(mut r.bytes, [])
+        raw_bufs.push(move b)
+    }
+    let parsed_manifests = std.tasks.for_n_bounded(raw_bufs.len(), c.slots.count) { i =>
+        try light_cljs.artifact_codec_decode.read_manifest(raw_bufs[i].view_of(), limits_copy)
+    }
+
+    // Stage B: Serial chain validation pushing speculative prefix+keys.
+    let base_len = c.prefix.len()
+    let validated: Vec<ValidatedCand> = []
+    for w in 0..active_win {
+        let (r_start, r_end) = ranges[w]
+        let src_idx = cur_idx + w
+        let name = loader.sources[src_idx].name
+        let id = light_cljs.dependency_manifest.NamespaceId { index: (base_len + w).to_u32() }
+        let matched = false
+        for ri in r_start..r_end {
+            match parsed_manifests[ri] {
+                .Ok(m) => {
+                    if m.ns_name != name { continue }
+                    let no_cache = m.fields.no_cache
+                    let always = m.fields.always
+                    let pf = to_prefix_fields(m.fields)
+                    let pf_save = clone_prefix_fields(pf)
+                    let hint = window[w].has_macros_hint
+                    let _ = c.prefix.push_stored(loader, pf, hint)
+                    let cht: Option<str> = match window[w].compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
+                    let key = c.keys.next_on_prefix(c.environment, c.prefix, id, window[w].text, cht, c.entry)
+                    let cand = reads[ri].cand
+                    if key.digest != cand.key || m.fields.front_end_key.digest != key.digest {
+                        c.prefix.pop()
+                        continue
+                    }
+                    if no_cache || always || c.reaching(id).is_some() || c.origin(id, false, false).is_some() {
+                        c.prefix.pop()
+                        break
+                    }
+                    let rec = c.prefix.record_view(id)
+                    c.keys.append(rec, clone_key(key))
+                    validated.push(ValidatedCand {
+                        cand_buf_idx: ri
+                        prefix_fields: move pf_save
+                        key: move key
+                        artifact_digest: cand.artifact
+                        has_macros_hint: hint
+                    })
+                    matched = true
+                    break
+                }
+                .Err(_) => continue
+            }
+        }
+        if !matched { break }
+    }
+    // Unwind speculative prefix & keys back to base_len.
+    while c.prefix.len() > base_len { c.prefix.pop() }
+    while c.keys.len() > base_len { c.keys.pop() }
+    c.counts.validate_time_ns += std.sys.Clock.now() - t0
+
+    if validated.is_empty() {
+        return c.lookup_namespace(loader, window[0].text, window[0].compile_half_text)
+    }
+
+    // Stage C: Parallel verified decode across all validated hits.
+    let t_dec = std.sys.Clock.now()
+    let hit_bufs: Vec<Vec<u8>> = Vec.with_capacity(validated.len())
+    for vi in 0..validated.len() {
+        let bi = validated[vi].cand_buf_idx
+        let b = std.mem.replace(mut raw_bufs[bi], [])
+        hit_bufs.push(move b)
+    }
+    let decoded = std.tasks.for_n_bounded(hit_bufs.len(), c.slots.count) { i =>
+        try light_cljs.artifact_codec_decode.decode_verified(hit_bufs[i].view_of(), limits_copy)
+    }
+    c.counts.decode_time_ns += std.sys.Clock.now() - t_dec
+
+    // Stage D: Ordered delivery of hit 0 and stash of decoded hits 1..k.
+    let dec0 = std.mem.replace(mut decoded[0], .Err(.Truncated("consumed")))
+    let v0 = std.mem.replace(mut validated[0], ValidatedCand {
+        cand_buf_idx: 0
+        prefix_fields: light_cljs.manifest_prefix.ManifestFields {
+            dependencies: []
+            coarse: false
+            declarations: .None
+            absent: []
+            inputs: []
+        }
+        key: light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] }
+        artifact_digest: zero_digest()
+        has_macros_hint: false
+    })
+    match move dec0 {
+        .Err(err) => {
+            c.note_miss("undecodable", err.display())
+            .Miss
+        }
+        .Ok((_, art0)) => {
+            c.prefetch_base = cur_idx + 1
+            for vi in 1..validated.len() {
+                let d_res = std.mem.replace(mut decoded[vi], .Err(.Truncated("consumed")))
+                match move d_res {
+                    .Ok((_, art_i)) => {
+                        let vi_data = std.mem.replace(mut validated[vi], ValidatedCand {
+                            cand_buf_idx: 0
+                            prefix_fields: light_cljs.manifest_prefix.ManifestFields {
+                                dependencies: []
+                                coarse: false
+                                declarations: .None
+                                absent: []
+                                inputs: []
+                            }
+                            key: light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] }
+                            artifact_digest: zero_digest()
+                            has_macros_hint: false
+                        })
+                        c.prefetched.push(.Some(PrefetchedHit {
+                            prefix_fields: move vi_data.prefix_fields
+                            key: move vi_data.key
+                            artifact_digest: vi_data.artifact_digest
+                            has_macros_hint: vi_data.has_macros_hint
+                            artifact: move art_i
+                        }))
+                    }
+                    .Err(_) => break
+                }
+            }
+            let _ = c.prefix.push_stored(loader, v0.prefix_fields, v0.has_macros_hint)
+            c.pending_kind = 1
+            c.pending_macros_hint = v0.has_macros_hint
+            c.pending_artifact = v0.artifact_digest
+            c.pending_key = .Some(move v0.key)
+            .Hit(move art0)
+        }
+    }
 }
 
 pub fn CompileCache.publish_namespace(
@@ -462,6 +779,7 @@ pub fn CompileCache.publish_namespace(
     has_macros: bool
     move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
 ) needs { std.sys.Fs, std.sys.Clock } {
+    c.clear_prefetch()
     let t0 = std.sys.Clock.now()
     let name = loader.sources[c.prefix.len()].name.clone()
     let log = light_cljs.dependency_manifest.ObservationLog.empty()
@@ -533,6 +851,121 @@ pub fn CompileCache.publish_namespace(
         }
     }
     c.counts.write_time_ns += std.sys.Clock.now() - t0
+}
+
+pub fn CompileCache.flush_publishes(mut c: CompileCache) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if c.pending_publishes.is_empty() { return }
+    let t0 = std.sys.Clock.now()
+    let batch = std.mem.take(mut c.pending_publishes)
+    let encoded = std.tasks.for_n_bounded(batch.len(), c.slots.count) { i =>
+        try light_cljs.artifact_codec.encode(batch[i].artifact, batch[i].fields)
+    }
+    let pub_ts = std.sys.Clock.now() / 1000000000
+    for i in 0..batch.len() {
+        let nm = batch[i].ns_name
+        match encoded[i] {
+            .Ok(bs) => {
+                let entry_res = try c.store.publish_raw_object(nm, batch[i].key_digest, bs.view_of(), batch[i].names, pub_ts)
+                match entry_res {
+                    .Ok(entry) => {
+                        c.counts.published += 1
+                        c.counts.bytes_written += entry.bytes
+                        c.in_use.push(entry.artifact)
+                        c.artifacts.push(.Some(entry.artifact))
+                    }
+                    .Err(_) => {
+                        c.counts.unpublished.push((nm.clone(), "the cache cannot be written"))
+                        c.artifacts.push(.None)
+                    }
+                }
+            }
+            .Err(err) => {
+                c.counts.unpublished.push((nm.clone(), err.msg.clone()))
+                c.artifacts.push(.None)
+            }
+        }
+    }
+    c.counts.write_time_ns += std.sys.Clock.now() - t0
+}
+
+pub fn CompileCache.publish_namespace_deferred(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if c.slots.count <= 1 {
+        c.publish_namespace(loader, text, compile_half_text, program_namespaces, has_macros, move artifact_res)
+        return
+    }
+    c.clear_prefetch()
+    let t0 = std.sys.Clock.now()
+    let name = loader.sources[c.prefix.len()].name.clone()
+    let log = light_cljs.dependency_manifest.ObservationLog.empty()
+    let id = c.prefix.push_analyzed(loader, log, program_namespaces, has_macros)
+    let cht: Option<str> = match compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
+    c.keys.push_on_prefix(c.environment, c.prefix, id, text, cht, c.entry)
+    let key = clone_key(c.keys.keys[id.index.to_u64()])
+
+    let prop: Option<(light_cljs.cache_policy.Bypass, u32)> = match c.origin(id, false, true) {
+        .Some(reason) => .Some((reason, id.index))
+        .None => c.reaching(id)
+    }
+    if prop.is_some() { c.any_propagated = true }
+    c.propagated.push(prop)
+
+    let was_miss = c.pending_kind == 2
+    let mk = c.pending_miss_kind.clone()
+    let md = c.pending_miss_desc.clone()
+    c.pending_kind = 0
+    c.pending_key = .None
+
+    if prop is .Some((reason, _)) {
+        let path = c.bypass_path(id)
+        c.counts.bypasses.push(light_cljs.compile_stats.CacheBypass {
+            ns_name: name
+            reason: bypass_label(reason)
+            path
+        })
+        c.artifacts.push(.None)
+        c.counts.write_time_ns += std.sys.Clock.now() - t0
+        return
+    }
+    c.counts.misses.push(light_cljs.compile_stats.CacheMiss {
+        ns_name: name.clone()
+        kind: if was_miss { mk } else { "no-artifact" }
+        description: if was_miss { md } else { "no artifact was published" }
+    })
+    let art = match move artifact_res {
+        .Ok(a) => a
+        .Err(reason) => {
+            c.counts.unpublished.push((name, reason))
+            c.artifacts.push(.None)
+            c.counts.write_time_ns += std.sys.Clock.now() - t0
+            return
+        }
+    }
+    let fields = to_codec_fields(c.prefix, id, clone_key(key))
+    let names_c = clone_gen_names(art.names)
+    c.pending_publishes.push(PendingPublish {
+        ns_name: move name
+        key_digest: key.digest
+        names: move names_c
+        artifact: move art
+        fields: move fields
+    })
+    c.counts.write_time_ns += std.sys.Clock.now() - t0
+    if c.pending_publishes.len() >= PUBLISH_BATCH_MAX {
+        c.flush_publishes()
+    }
+}
+
+pub fn CompileCache.finish_parallel(mut c: CompileCache) -> light_cljs.compile_stats.CacheCounts needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    c.flush_publishes()
+    c.finish()
 }
 
 pub fn CompileCache.finish(mut c: CompileCache) -> light_cljs.compile_stats.CacheCounts needs { std.sys.Fs, std.sys.Stdio } {

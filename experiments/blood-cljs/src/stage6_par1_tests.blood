@@ -1,0 +1,264 @@
+namespace light_cljs.stage6_par1_tests
+
+priv fn clone_aliases(src: [light_cljs.analyzer.AliasPair]) -> Vec<light_cljs.analyzer.AliasPair> {
+    let out: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(light_cljs.analyzer.AliasPair { alias: src[i].alias.clone(), target: src[i].target.clone() })
+    }
+    out
+}
+
+priv fn clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn compile_serial_ns(
+    inputs: [(str, str, str, Option<(str, str)>, Vec<light_cljs.analyzer.AliasPair>, Vec<str>)]
+    opts: light_cljs.ir.AnalysisOptions
+    assertions: bool
+) -> (str, Vec<light_cljs.ir.AnalysisWarning>) {
+    let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, assertions)
+    let n = inputs.len()
+    for i in 0..n {
+        let ns_name = inputs[i].0
+        let path = inputs[i].1
+        let src = inputs[i].2
+        let ch_opt = inputs[i].3
+        let aliases = clone_aliases(inputs[i].4.view_of())
+        let reqs = clone_strs(inputs[i].5.view_of())
+        let tree = light_cljs.parser.parse(src) catch { _ => { assert false; return ("", []) } }
+        let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match ch_opt {
+            .Some((cp, cs)) => {
+                let ctree = light_cljs.parser.parse(cs) catch { _ => { assert false; return ("", []) } }
+                .Some(light_cljs.analyzer.CompileHalfInput { path: cp.clone(), source: cs.clone(), syntax: move ctree })
+            }
+            .None => .None
+        }
+        let res = light_cljs.analyzer.NamespaceResolution.empty()
+        res.source_name = .Some(path.clone())
+        res.reader_conditionals = path.ends_with(".cljc") || path.ends_with(".lcljs")
+        let inp = light_cljs.analyzer.NamespaceInput {
+            name: ns_name.clone()
+            source: src.clone()
+            syntax: move tree
+            compile_half: move ch_in
+            aliases: move aliases
+            r#requires: move reqs
+            resolution: move res
+            source_index: i
+            drain_before: false
+        }
+        let _ = na.analyze_one(inp, i + 1 == n) catch { _ => { assert false; return ("", []) } }
+    }
+    while na.pending_merges() > 0 {
+        let _ = na.drain_front() catch { _ => { assert false; return ("", []) } }
+    }
+    let fin = na.finish(n - 1, true) catch { _ => { assert false; return ("", []) } }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(
+        move fin.program,
+        light_cljs.application.ApplicationOptions.new(.Prepare),
+        ctx
+    )
+    (prep.emit_js_ctx(ctx), move fin.warnings)
+}
+
+priv fn compile_overlay_ns(
+    inputs: [(str, str, str, Option<(str, str)>, Vec<light_cljs.analyzer.AliasPair>, Vec<str>)]
+    wave_start: u64
+    opts: light_cljs.ir.AnalysisOptions
+    assertions: bool
+) -> (str, Vec<light_cljs.ir.AnalysisWarning>) {
+    let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, assertions)
+    let n = inputs.len()
+    for i in 0..wave_start {
+        let ns_name = inputs[i].0
+        let path = inputs[i].1
+        let src = inputs[i].2
+        let ch_opt = inputs[i].3
+        let aliases = clone_aliases(inputs[i].4.view_of())
+        let reqs = clone_strs(inputs[i].5.view_of())
+        let tree = light_cljs.parser.parse(src) catch { _ => { assert false; return ("", []) } }
+        let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match ch_opt {
+            .Some((cp, cs)) => {
+                let ctree = light_cljs.parser.parse(cs) catch { _ => { assert false; return ("", []) } }
+                .Some(light_cljs.analyzer.CompileHalfInput { path: cp.clone(), source: cs.clone(), syntax: move ctree })
+            }
+            .None => .None
+        }
+        let res = light_cljs.analyzer.NamespaceResolution.empty()
+        res.source_name = .Some(path.clone())
+        res.reader_conditionals = path.ends_with(".cljc") || path.ends_with(".lcljs")
+        let inp = light_cljs.analyzer.NamespaceInput {
+            name: ns_name.clone()
+            source: src.clone()
+            syntax: move tree
+            compile_half: move ch_in
+            aliases: move aliases
+            r#requires: move reqs
+            resolution: move res
+            source_index: i
+            drain_before: false
+        }
+        let _ = na.analyze_one(inp, i + 1 == n) catch { _ => { assert false; return ("", []) } }
+    }
+    let snap = na.wave_snapshot()
+    let pubs: Vec<light_cljs.analyzer.NamespacePublication> = []
+    let cb = light_cljs.compiler_reader.CoreBindings.new()
+    for i in wave_start..n {
+        let ns_name = inputs[i].0
+        let path = inputs[i].1
+        let src = inputs[i].2
+        let ch_opt = inputs[i].3
+        let aliases = clone_aliases(inputs[i].4.view_of())
+        let reqs = clone_strs(inputs[i].5.view_of())
+        let tree = light_cljs.parser.parse(src) catch { _ => { assert false; return ("", []) } }
+        let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match ch_opt {
+            .Some((cp, cs)) => {
+                let ctree = light_cljs.parser.parse(cs) catch { _ => { assert false; return ("", []) } }
+                .Some(light_cljs.analyzer.CompileHalfInput { path: cp.clone(), source: cs.clone(), syntax: move ctree })
+            }
+            .None => .None
+        }
+        let res = light_cljs.analyzer.NamespaceResolution.empty()
+        res.source_name = .Some(path.clone())
+        res.reader_conditionals = path.ends_with(".cljc") || path.ends_with(".lcljs")
+        let inp = light_cljs.analyzer.NamespaceInput {
+            name: ns_name.clone()
+            source: src.clone()
+            syntax: move tree
+            compile_half: move ch_in
+            aliases: move aliases
+            r#requires: move reqs
+            resolution: move res
+            source_index: i
+            drain_before: false
+        }
+        let job = snap.job(i)
+        let (p, cb2) = job.analyze_overlay(inp, i + 1 == n, move cb) catch { _ => { assert false; return ("", []) } }
+        cb = move cb2
+        pubs.push(move p)
+    }
+    // Publish in canonical order (after all siblings ran from the same WaveSnapshot!).
+    let rev: Vec<light_cljs.analyzer.NamespacePublication> = []
+    while !pubs.is_empty() {
+        let p = pubs.pop() catch { std.NotFound { .. } => break }
+        rev.push(move p)
+    }
+    while !rev.is_empty() {
+        let p = rev.pop() catch { std.NotFound { .. } => break }
+        let _ = na.publish_overlay_namespace(move p, light_cljs.analyzer.LOCAL_UNIT_BASE_ID)
+    }
+    while na.pending_merges() > 0 {
+        let _ = na.drain_front() catch { _ => { assert false; return ("", []) } }
+    }
+    let fin = na.finish(n - 1, true) catch { _ => { assert false; return ("", []) } }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(
+        move fin.program,
+        light_cljs.application.ApplicationOptions.new(.Prepare),
+        ctx
+    )
+    (prep.emit_js_ctx(ctx), move fin.warnings)
+}
+
+test "stage6_par1 SharedPrefix compact snapshot and append_published preserve diamond IR byte-for-byte" {
+    let inputs: Vec<(str, str, str, Option<(str, str)>, Vec<light_cljs.analyzer.AliasPair>, Vec<str>)> = [
+        ("app.base", "app/base.cljs", "(ns app.base)\n(def ^:const k 10)\n(defprotocol Greeter (greet [this who]))\n(defrecord Person [name] Greeter (greet [this who] (str who \":\" name)))\n(defn make-p [n] (->Person n))\n", .None, [], []),
+        ("app.left", "app/left.cljs", "(ns app.left (:require [app.base :as b]))\n(defn left-val [x] (+ x b/k))\n(def lp (b/make-p \"L\"))\n", .None, [light_cljs.analyzer.AliasPair { alias: "b", target: "app.base" }], ["app.base"]),
+        ("app.right", "app/right.cljs", "(ns app.right (:require [app.base :as b]))\n(defn right-val [x] (* x b/k))\n(def rp (b/->Person \"R\"))\n", .None, [light_cljs.analyzer.AliasPair { alias: "b", target: "app.base" }], ["app.base"]),
+        ("app.mid", "app/mid.cljs", "(ns app.mid (:require [app.base :as b]))\n(defn mid-fn [p] (b/greet p \"hi\"))\n(def m-ok (b/->Person \"M\"))\n", .None, [light_cljs.analyzer.AliasPair { alias: "b", target: "app.base" }], ["app.base"]),
+        ("app.top", "app/top.cljs", "(ns app.top (:require [app.base :as b] [app.left :as l] [app.right :as r]))\n(defn run [] [(l/left-val 5) (r/right-val 3) (b/greet l/lp \"hi\") (b/greet r/rp \"yo\")])\n(run)\n", .None, [light_cljs.analyzer.AliasPair { alias: "b", target: "app.base" }, light_cljs.analyzer.AliasPair { alias: "l", target: "app.left" }, light_cljs.analyzer.AliasPair { alias: "r", target: "app.right" }], ["app.base", "app.left", "app.right"])
+    ]
+    let opts = light_cljs.analyzer.default_options()
+    opts.warning_mode = true
+    let (js_serial, w_serial) = compile_serial_ns(inputs.view_of(), opts, true)
+    let (js_over, w_over) = compile_overlay_ns(inputs.view_of(), 1, opts, true)
+    assert js_serial == js_over
+    assert w_serial.len() == w_over.len()
+    for i in 0..w_serial.len() {
+        assert w_serial[i].kind == w_over[i].kind
+        assert w_serial[i].message == w_over[i].message
+    }
+}
+
+test "stage6_par1 overlay matches serial for two-file cljc+cljs and record arity warnings" {
+    let inputs: Vec<(str, str, str, Option<(str, str)>, Vec<light_cljs.analyzer.AliasPair>, Vec<str>)> = [
+        ("app.rec", "app/rec.cljs", "(ns app.rec)\n(defrecord Pair [a b])\n(def default-pair (->Pair 1 2))\n", .None, [], []),
+        ("app.two", "app/two.cljs", "(ns app.two (:require [app.rec :as r]))\n(defn use-two [] (r/->Pair 9 8))\n", .Some(("app/two.cljc", "(ns app.two)\n(def base-v #?(:cljs 40 :default 0))\n")), [light_cljs.analyzer.AliasPair { alias: "r", target: "app.rec" }], ["app.rec"]),
+        ("app.bad", "app/bad.cljs", "(ns app.bad (:require [app.rec :as r]))\n(defn bad-ctor [] (r/->Pair 1))\n(defn ok-val [] (+ 1 2))\n", .None, [light_cljs.analyzer.AliasPair { alias: "r", target: "app.rec" }], ["app.rec"])
+    ]
+    let opts = light_cljs.analyzer.default_options()
+    opts.warning_mode = true
+    let (js_serial, w_serial) = compile_serial_ns(inputs.view_of(), opts, true)
+    let (js_over, w_over) = compile_overlay_ns(inputs.view_of(), 1, opts, true)
+    assert js_serial == js_over
+    assert w_serial.len() == w_over.len()
+    assert w_serial.len() > 0
+    for i in 0..w_serial.len() {
+        assert w_serial[i].kind == w_over[i].kind
+        assert w_serial[i].message == w_over[i].message
+    }
+}
+
+test "stage6_par1 overlay detects foreign global mutation and added keys" {
+    let na = light_cljs.analyzer.NamespaceAnalysis.new(light_cljs.analyzer.default_options(), .None, true)
+    let t0 = light_cljs.parser.parse("(ns app.a) (declare x) (defn f [] x)")?
+    let r0 = light_cljs.analyzer.NamespaceResolution.empty()
+    r0.source_name = .Some("app/a.cljs")
+    let _ = na.analyze_one(light_cljs.analyzer.NamespaceInput {
+        name: "app.a", source: "(ns app.a) (declare x) (defn f [] x)", syntax: move t0,
+        compile_half: .None, aliases: [], r#requires: [], resolution: move r0, source_index: 0, drain_before: false
+    }, false)?
+    let snap = na.wave_snapshot()
+    assert snap.snap_globals_len == na.globals_len()
+    let t1 = light_cljs.parser.parse("(ns app.b) (def y 42) (def z (+ y 1))")?
+    let r1 = light_cljs.analyzer.NamespaceResolution.empty()
+    r1.source_name = .Some("app/b.cljs")
+    let cb = light_cljs.compiler_reader.CoreBindings.new()
+    let (pub_b, _) = snap.job(1).analyze_overlay(light_cljs.analyzer.NamespaceInput {
+        name: "app.b", source: "(ns app.b) (def y 42) (def z (+ y 1))", syntax: move t1,
+        compile_half: .None, aliases: [], r#requires: [], resolution: move r1, source_index: 1, drain_before: false
+    }, false, move cb)?
+    assert !pub_b.mutated_foreign_ns
+    assert pub_b.added_global_keys.len() >= 2
+    assert !na.has_global_in_namespace_since(snap.snap_globals_len, "app.b")
+    let _ = na.publish_overlay_namespace(move pub_b, light_cljs.analyzer.LOCAL_UNIT_BASE_ID)
+    assert na.has_global_in_namespace_since(snap.snap_globals_len, "app.b")
+    assert na.has_any_global_key_since(snap.snap_globals_len, [("app.b", "y")])
+    assert !na.has_any_global_key_since(snap.snap_globals_len, [("app.b", "missing")])
+}
+
+test "stage6_par1 append_published propagates changed_globals and protocols" {
+    let prog = light_cljs.ir.Program.new()
+    let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
+    prog.namespaces.push("app.a")
+    prog.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false, declared: false, unbound: true, constant: false, define: false, boolean_tag: false
+        metadata: .None, ns: "app.a", name: "p", span: sp, source_index: 0
+    })
+    let (frag, shared) = light_cljs.program_fragment.compact_resolution_snapshot(prog)
+    let store = light_cljs.name_index.NameIndexStore.new()
+    let names = light_cljs.name_index.NameIndex.new()
+    let ir0 = store.insert(names, "app.a", "p", light_cljs.ir.GlobalId { index: 0 })
+    names = ir0.index
+    let meta_id = light_cljs.ir.ExprId { index: frag.exprs.len() }
+    frag.exprs.push(light_cljs.ir.Expr { kind: .Map([]), span: sp, context: .Value, source_index: 0, compile_half: false })
+    frag.globals[0].declared = true
+    frag.globals[0].unbound = false
+    frag.globals[0].metadata = .Some(meta_id)
+    frag.protocols.insert(light_cljs.ir.GlobalId { index: 0 }, [
+        light_cljs.ir.ProtocolMethod { global: light_cljs.ir.GlobalId { index: 0 }, key: "m", arities: [1], variadic: .None }
+    ])
+    frag.root = meta_id
+    let (root, pub_ids, _next) = light_cljs.program_fragment.append_published(
+        mut prog, move frag, shared, "app.a", mut store, names, [0]
+    )
+    assert prog.globals[0].declared
+    assert !prog.globals[0].unbound
+    assert prog.globals[0].metadata == .Some(root)
+    assert pub_ids.expr(meta_id) == root
+    assert prog.protocols.contains(light_cljs.ir.GlobalId { index: 0 })
+}
