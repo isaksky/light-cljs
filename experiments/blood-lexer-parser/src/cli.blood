@@ -1,0 +1,724 @@
+namespace light_cljs.cli
+
+priv fn repeat_to_bytes(pattern: str, min_bytes: u64) -> str {
+    let plen = pattern.len()
+    let count = (min_bytes + plen - 1) / plen
+    let buf = std.bytes.Bytes.with_capacity(count * plen)
+    for _ in 0..count {
+        buf.push_str(pattern)
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn repeat_n(pattern: str, count: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(count * pattern.len())
+    for _ in 0..count {
+        buf.push_str(pattern)
+    }
+    buf.to_str() ?? ""
+}
+
+@inline(always)
+priv fn tok_kind_tag(kind: light_cljs.tokenizer.TokenKind) -> u64 {
+    match kind {
+        .OpenParen => 1
+        .CloseParen => 2
+        .OpenBracket => 3
+        .CloseBracket => 4
+        .OpenBrace => 5
+        .CloseBrace => 6
+        .Atom => 7
+        .String => 8
+        .Regex => 9
+        .Character => 10
+        .Comment => 11
+        .Quote => 12
+        .SyntaxQuote => 13
+        .Unquote => 14
+        .UnquoteSplicing => 15
+        .Deref => 16
+        .Metadata => 17
+        .SetStart => 18
+        .AnonymousFnStart => 19
+        .VarQuote => 20
+        .Discard => 21
+        .ReaderConditional => 22
+        .ReaderConditionalSplicing => 23
+        .NamespacedMap => 24
+        .AutoNamespacedMap => 25
+        .SymbolicValue => 26
+        .ReadEval => 27
+        .Dispatch => 28
+        .ErrUnterminatedString => 29
+        .ErrUnterminatedRegex => 30
+        .ErrMissingCharacter => 31
+        .ErrMissingDispatch => 32
+        .ErrUnreadableForm => 33
+    }
+}
+
+@inline(never)
+priv fn bench_scan_once(bytes: [u8]) -> u64 {
+    let t = light_cljs.tokenizer.Tokenizer.new()
+    let count: u64 = 0
+    while t.next(bytes) is .Some(tok) {
+        let _ = (tok.span.start ^ tok.span.end ^ tok_kind_tag(tok.kind)).black_box()
+        count += 1
+    }
+    count
+}
+
+@inline(never)
+priv fn bench_parse_once(bytes: [u8]) -> u64 {
+    let tree = try light_cljs.parser.parse_bytes(bytes)
+    match tree {
+        .Ok(t) => t.nodes.len().black_box()
+        .Err(_) => 0
+    }
+}
+
+priv struct BenchInput {
+    name: str
+    source: str
+    count: u64
+    roots: u64
+}
+
+priv fn make_tok_input(name: str, move source: str) -> BenchInput {
+    let bytes: [u8] = source
+    let t = light_cljs.tokenizer.Tokenizer.new()
+    let count: u64 = 0
+    while t.next(bytes) is .Some(tok) {
+        if tok.kind.lex_error().is_some() {
+            assert false
+        }
+        count += 1
+    }
+    BenchInput { name: name.clone(), source: move source, count, roots: 0 }
+}
+
+priv fn make_parse_input(name: str, move source: str) -> BenchInput {
+    let bytes: [u8] = source
+    let res = try light_cljs.parser.parse_bytes(bytes)
+    let (nodes, roots): (u64, u64) = match res {
+        .Ok(t) => (t.nodes.len(), t.roots.len())
+        .Err(_) => {
+            assert false
+            (0, 0)
+        }
+    }
+    BenchInput { name: name.clone(), source: move source, count: nodes, roots }
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+priv fn format_f64_1(v: f64) -> str {
+    let scaled = (v * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    "${whole}.${frac}"
+}
+
+priv fn run_bench_tokenizer(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let samples: u64 = 9
+    let millis: u64 = 100
+    let fixture_dir: str = "../../tests/fixtures"
+    let extra_files: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--samples" && i + 1 < args.len() {
+            samples = std.num.parse_u64(args[i + 1]) ?? 9
+            i += 2
+        } else if a == "--ms" && i + 1 < args.len() {
+            millis = std.num.parse_u64(args[i + 1]) ?? 100
+            i += 2
+        } else if a == "--fixture-dir" && i + 1 < args.len() {
+            fixture_dir = args[i + 1].clone()
+            i += 2
+        } else {
+            extra_files.push(a.clone())
+            i += 1
+        }
+    }
+
+    let reader_forms: Option<str> = try std.sys.Fs.read_text("${fixture_dir}/reader_forms.cljs")
+    let .Some(rf_src) = reader_forms else {
+        std.sys.Stdio.eprintln("failed to read ${fixture_dir}/reader_forms.cljs")
+        return 1
+    }
+
+    let small: u64 = 256 * 1024
+    let long_a = repeat_n("abcdefgh", 128)
+    let long_b = repeat_n("long-name", 128)
+    let long_line = "(${long_a} ${long_b})\n"
+    let ws_a = repeat_n(" \t,\n\r\x0b\x0c", 64)
+    let ws_b = repeat_n(" ", 128)
+    let ws_line = "${ws_a}(x)${ws_b}y\n"
+    let mixed = "(defn calculate (alpha café λ) (+ 123 456) (nested (x y z)))\n${long_line}${ws_line}"
+
+    let inputs: Vec<BenchInput> = []
+    inputs.push(make_tok_input("short-atoms", repeat_to_bytes("(+ 1 2 alpha :beta 42)\n", small)))
+    inputs.push(make_tok_input("long-atoms", repeat_to_bytes(long_line, small)))
+    inputs.push(make_tok_input("dense-parens", repeat_to_bytes("(()())()((()))", small)))
+    inputs.push(make_tok_input("whitespace-heavy", repeat_to_bytes(ws_line, small)))
+    inputs.push(make_tok_input("unicode", repeat_to_bytes("(café λ 你好 🦀 e\u{301})\n", small)))
+    inputs.push(make_tok_input("large-mixed", repeat_to_bytes(mixed, 16 * 1024 * 1024)))
+    inputs.push(make_tok_input("reader-syntax", repeat_to_bytes(rf_src, small)))
+    inputs.push(make_tok_input("large-reader", repeat_to_bytes(rf_src, 16 * 1024 * 1024)))
+    for path in extra_files {
+        let src: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(s) = src else {
+            std.sys.Stdio.eprintln("failed to read $path")
+            return 1
+        }
+        inputs.push(make_tok_input(path, move s))
+    }
+
+    let tok_sz = std.mem.size_of<light_cljs.tokenizer.Token>()
+    let tkr_sz = std.mem.size_of<light_cljs.tokenizer.Tokenizer>()
+    std.sys.Stdio.eprintln("Token: ${tok_sz} bytes; Tokenizer: ${tkr_sz} bytes")
+    std.sys.Stdio.eprintln("${samples} samples, target ${millis} ms/sample, >=20 ms calibration")
+
+    let target_ns = millis * 1_000_000
+    let out = std.bytes.Bytes.new()
+    out.push_str("input,bytes,tokens,median_mb_s,median_mtok_s,min_mb_s,max_mb_s\n")
+
+    for inp in inputs {
+        let bytes: [u8] = inp.source
+        // Calibrate
+        let iters: u64 = 1
+        loop {
+            let t0 = std.perf.now_ns()
+            let total: u64 = 0
+            for _ in 0..iters {
+                total = total.wrapping_add(bench_scan_once(bytes))
+            }
+            let elapsed = std.perf.now_ns() - t0
+            assert total == inp.count.wrapping_mul(iters)
+            if elapsed >= 20_000_000 {
+                let est = ((iters.to_f64() * target_ns.to_f64()) / elapsed.to_f64() + 0.5).to_u64()
+                iters = if est < 1 { 1 } else if est > 1_000_000 { 1_000_000 } else { est }
+                break
+            }
+            iters *= 2
+        }
+
+        let rates: Vec<f64> = []
+        for _ in 0..samples {
+            let t0 = std.perf.now_ns()
+            let total: u64 = 0
+            for _ in 0..iters {
+                total = total.wrapping_add(bench_scan_once(bytes))
+            }
+            let elapsed = std.perf.now_ns() - t0
+            assert total == inp.count.wrapping_mul(iters)
+            let secs = elapsed.to_f64() / 1_000_000_000.0
+            rates.push(iters.to_f64() / secs)
+        }
+        rates.sort_by { a, b =>
+            if a < b { std.Ordering.Less }
+            else if a > b { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+        let mid = rates.len() / 2
+        let med = if rates.len() % 2 == 0 {
+            (rates[mid - 1] + rates[mid]) / 2.0
+        } else {
+            rates[mid]
+        }
+        let mb_med = med * bytes.len().to_f64() / 1_000_000.0
+        let mt_med = med * inp.count.to_f64() / 1_000_000.0
+        let mb_min = rates[0] * bytes.len().to_f64() / 1_000_000.0
+        let mb_max = rates[rates.len() - 1] * bytes.len().to_f64() / 1_000_000.0
+
+        let mb_s = format_f64_1(mb_med)
+        let mt_s = format_f64_1(mt_med)
+        let lo_s = format_f64_1(mb_min)
+        let hi_s = format_f64_1(mb_max)
+        std.sys.Stdio.eprintln("${inp.name}: ${bytes.len()} bytes, ${inp.count} tokens -> ${mb_s} MB/s, ${mt_s} Mtokens/s (range ${lo_s}..${hi_s} MB/s)")
+        out.push_str("\"${inp.name}\",${bytes.len()},${inp.count},${mb_s},${mt_s},${lo_s},${hi_s}\n")
+    }
+    write_stdout(out)
+}
+
+priv fn run_bench_parser(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let samples: u64 = 9
+    let millis: u64 = 100
+    let count_allocs = false
+    let fixture_dir: str = "../../tests/fixtures"
+    let extra_files: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--samples" && i + 1 < args.len() {
+            samples = std.num.parse_u64(args[i + 1]) ?? 9
+            i += 2
+        } else if a == "--ms" && i + 1 < args.len() {
+            millis = std.num.parse_u64(args[i + 1]) ?? 100
+            i += 2
+        } else if a == "--allocations" {
+            count_allocs = true
+            i += 1
+        } else if a == "--fixture-dir" && i + 1 < args.len() {
+            fixture_dir = args[i + 1].clone()
+            i += 2
+        } else {
+            extra_files.push(a.clone())
+            i += 1
+        }
+    }
+
+    let parser_forms: Option<str> = try std.sys.Fs.read_text("${fixture_dir}/parser_forms.cljs")
+    let .Some(pf_src) = parser_forms else {
+        std.sys.Stdio.eprintln("failed to read ${fixture_dir}/parser_forms.cljs")
+        return 1
+    }
+
+    let small: u64 = 256 * 1024
+    let long_a = repeat_n("abcdefgh", 128)
+    let long_b = repeat_n("long-name", 128)
+    let long_line = "(${long_a} ${long_b})\n"
+    let ws_a = repeat_n(" \t,\n\r\x0b\x0c", 64)
+    let ws_b = repeat_n(" ", 128)
+    let ws_line = "${ws_a}(x)${ws_b}y\n"
+    let wide_inner = repeat_n("x 1 :k ", 50_000)
+    let wide_vec = "[${wide_inner}]"
+
+    let inputs: Vec<BenchInput> = []
+    inputs.push(make_parse_input("short-atoms", repeat_to_bytes("(+ 1 2 alpha :beta 42)\n", small)))
+    inputs.push(make_parse_input("long-atoms", repeat_to_bytes(long_line, small)))
+    inputs.push(make_parse_input("dense-parens", repeat_to_bytes("(()())()((()))", small)))
+    inputs.push(make_parse_input("whitespace-heavy", repeat_to_bytes(ws_line, small)))
+    inputs.push(make_parse_input("unicode", repeat_to_bytes("(café λ 你好 🦀 e\u{301})\n", small)))
+    inputs.push(make_parse_input("wide-vector", move wide_vec))
+    inputs.push(make_parse_input("reader-syntax", repeat_to_bytes(pf_src, small)))
+    inputs.push(make_parse_input("large-reader", repeat_to_bytes(pf_src, 8 * 1024 * 1024)))
+    for path in extra_files {
+        let src: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(s) = src else {
+            std.sys.Stdio.eprintln("failed to read $path")
+            return 1
+        }
+        inputs.push(make_parse_input(path, move s))
+    }
+
+    let node_sz = std.mem.size_of<light_cljs.parser.Node>()
+    let kind_sz = std.mem.size_of<light_cljs.parser.NodeKind>()
+    let id_sz = std.mem.size_of<light_cljs.parser.NodeId>()
+    let parser_sz = std.mem.size_of<light_cljs.parser.Parser>()
+    let tree_sz = std.mem.size_of<light_cljs.parser.SyntaxTree>()
+    std.sys.Stdio.eprintln("Node: ${node_sz} bytes; NodeKind: ${kind_sz}; NodeId: ${id_sz}; Parser: ${parser_sz}; SyntaxTree: ${tree_sz}")
+
+    if count_allocs {
+        let out = std.bytes.Bytes.new()
+        out.push_str("input,bytes,nodes,roots,heap_allocs,heap_bytes,buffer_copies\n")
+        for inp in inputs {
+            let bytes: [u8] = inp.source
+            let a0 = std.perf.heap_allocs()
+            let b0 = std.perf.heap_bytes()
+            let c0 = std.perf.buffer_copies()
+            let got = bench_parse_once(bytes)
+            let da = std.perf.heap_allocs() - a0
+            let db = std.perf.heap_bytes() - b0
+            let dc = std.perf.buffer_copies() - c0
+            assert got == inp.count
+            out.push_str("\"${inp.name}\",${bytes.len()},${inp.count},${inp.roots},${da},${db},${dc}\n")
+        }
+        return write_stdout(out)
+    }
+
+    std.sys.Stdio.eprintln("${samples} samples, target ${millis} ms/sample, >=20 ms calibration")
+    let target_ns = millis * 1_000_000
+    let out = std.bytes.Bytes.new()
+    out.push_str("input,bytes,nodes,roots,median_mb_s,median_mnodes_s,min_mb_s,max_mb_s\n")
+
+    for inp in inputs {
+        let bytes: [u8] = inp.source
+        let iters: u64 = 1
+        loop {
+            let t0 = std.perf.now_ns()
+            let total: u64 = 0
+            for _ in 0..iters {
+                total = total.wrapping_add(bench_parse_once(bytes))
+            }
+            let elapsed = std.perf.now_ns() - t0
+            assert total == inp.count.wrapping_mul(iters)
+            if elapsed >= 20_000_000 {
+                let est = ((iters.to_f64() * target_ns.to_f64()) / elapsed.to_f64() + 0.5).to_u64()
+                iters = if est < 1 { 1 } else if est > 1_000_000 { 1_000_000 } else { est }
+                break
+            }
+            iters *= 2
+        }
+
+        let rates: Vec<f64> = []
+        for _ in 0..samples {
+            let t0 = std.perf.now_ns()
+            let total: u64 = 0
+            for _ in 0..iters {
+                total = total.wrapping_add(bench_parse_once(bytes))
+            }
+            let elapsed = std.perf.now_ns() - t0
+            assert total == inp.count.wrapping_mul(iters)
+            let secs = elapsed.to_f64() / 1_000_000_000.0
+            rates.push(iters.to_f64() / secs)
+        }
+        rates.sort_by { a, b =>
+            if a < b { std.Ordering.Less }
+            else if a > b { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+        let mid = rates.len() / 2
+        let med = if rates.len() % 2 == 0 {
+            (rates[mid - 1] + rates[mid]) / 2.0
+        } else {
+            rates[mid]
+        }
+        let mb_med = med * bytes.len().to_f64() / 1_000_000.0
+        let mn_med = med * inp.count.to_f64() / 1_000_000.0
+        let mb_min = rates[0] * bytes.len().to_f64() / 1_000_000.0
+        let mb_max = rates[rates.len() - 1] * bytes.len().to_f64() / 1_000_000.0
+
+        let mb_s = format_f64_1(mb_med)
+        let mn_s = format_f64_1(mn_med)
+        let lo_s = format_f64_1(mb_min)
+        let hi_s = format_f64_1(mb_max)
+        std.sys.Stdio.eprintln("${inp.name}: ${bytes.len()} bytes, ${inp.count} nodes -> ${mb_s} MB/s, ${mn_s} Mnodes/s (range ${lo_s}..${hi_s} MB/s)")
+        out.push_str("\"${inp.name}\",${bytes.len()},${inp.count},${inp.roots},${mb_s},${mn_s},${lo_s},${hi_s}\n")
+    }
+    write_stdout(out)
+}
+
+priv fn push_tok_kind(mut out: std.bytes.Bytes, kind: light_cljs.tokenizer.TokenKind) {
+    match kind {
+        .OpenParen => out.push_str("OpenParen")
+        .CloseParen => out.push_str("CloseParen")
+        .OpenBracket => out.push_str("OpenBracket")
+        .CloseBracket => out.push_str("CloseBracket")
+        .OpenBrace => out.push_str("OpenBrace")
+        .CloseBrace => out.push_str("CloseBrace")
+        .Atom => out.push_str("Atom")
+        .String => out.push_str("String")
+        .Regex => out.push_str("Regex")
+        .Character => out.push_str("Character")
+        .Comment => out.push_str("Comment")
+        .Quote => out.push_str("Quote")
+        .SyntaxQuote => out.push_str("SyntaxQuote")
+        .Unquote => out.push_str("Unquote")
+        .UnquoteSplicing => out.push_str("UnquoteSplicing")
+        .Deref => out.push_str("Deref")
+        .Metadata => out.push_str("Metadata")
+        .SetStart => out.push_str("SetStart")
+        .AnonymousFnStart => out.push_str("AnonymousFnStart")
+        .VarQuote => out.push_str("VarQuote")
+        .Discard => out.push_str("Discard")
+        .ReaderConditional => out.push_str("ReaderConditional")
+        .ReaderConditionalSplicing => out.push_str("ReaderConditionalSplicing")
+        .NamespacedMap => out.push_str("NamespacedMap")
+        .AutoNamespacedMap => out.push_str("AutoNamespacedMap")
+        .SymbolicValue => out.push_str("SymbolicValue")
+        .ReadEval => out.push_str("ReadEval")
+        .Dispatch => out.push_str("Dispatch")
+        .ErrUnterminatedString => out.push_str("Error(UnterminatedString)")
+        .ErrUnterminatedRegex => out.push_str("Error(UnterminatedRegex)")
+        .ErrMissingCharacter => out.push_str("Error(MissingCharacter)")
+        .ErrMissingDispatch => out.push_str("Error(MissingDispatch)")
+        .ErrUnreadableForm => out.push_str("Error(UnreadableForm)")
+    }
+}
+
+priv fn push_node_kind(mut out: std.bytes.Bytes, kind: light_cljs.parser.NodeKind, bytes: [u8]) {
+    match kind {
+        .Nil => out.push_str("Nil")
+        .Boolean(b) => out.push_str(if b { "Boolean(true)" } else { "Boolean(false)" })
+        .Symbol => out.push_str("Symbol")
+        .Keyword { auto_resolve } => out.push_str(if auto_resolve { "Keyword(auto)" } else { "Keyword(plain)" })
+        .Number(nk) => match nk {
+            .Integer => out.push_str("Number(Integer)")
+            .BigInteger => out.push_str("Number(BigInteger)")
+            .Float => out.push_str("Number(Float)")
+            .Decimal => out.push_str("Number(Decimal)")
+            .Ratio => out.push_str("Number(Ratio)")
+        }
+        .String(sv) => {
+            match sv {
+                .Source(sp) => out.push_str("String(Source:${sp.start}..${sp.end})")
+                .Decoded(units) => {
+                    out.push_str("String(Decoded:")
+                    for i in 0..units.len() {
+                        if i > 0 { out.push_byte(',') }
+                        out.push_u64(units[i].to_u64())
+                    }
+                    out.push_byte(')')
+                }
+            }
+            let _ = bytes.len()
+        }
+        .Regex => out.push_str("Regex")
+        .Character(ch) => {
+            out.push_str("Character(")
+            out.push_u64(ch.to_u64())
+            out.push_byte(')')
+        }
+        .SymbolicValue(sv) => match sv {
+            .Infinity => out.push_str("SymbolicValue(Inf)")
+            .NegativeInfinity => out.push_str("SymbolicValue(-Inf)")
+            .NaN => out.push_str("SymbolicValue(NaN)")
+        }
+        .Collection { kind: ck, children } => {
+            out.push_str("Collection(")
+            match ck {
+                .List => out.push_str("List")
+                .Vector => out.push_str("Vector")
+                .Map => out.push_str("Map")
+                .Set => out.push_str("Set")
+                .AnonymousFn => out.push_str("AnonymousFn")
+            }
+            out.push_str(":[")
+            for i in 0..children.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_u64(children[i].index)
+            }
+            out.push_str("])")
+        }
+        .Prefix { kind: pk, form } => {
+            out.push_str("Prefix(")
+            match pk {
+                .Quote => out.push_str("Quote")
+                .SyntaxQuote => out.push_str("SyntaxQuote")
+                .Unquote => out.push_str("Unquote")
+                .UnquoteSplicing => out.push_str("UnquoteSplicing")
+                .Deref => out.push_str("Deref")
+                .VarQuote => out.push_str("VarQuote")
+            }
+            out.push_byte(':')
+            out.push_u64(form.index)
+            out.push_byte(')')
+        }
+        .Metadata { metadata, target } => out.push_str("Metadata(${metadata.index},${target.index})")
+        .Discard { form } => out.push_str("Discard(${form.index})")
+        .ReadEval { form } => out.push_str("ReadEval(${form.index})")
+        .Tagged { tag, form } => out.push_str("Tagged(${tag.index},${form.index})")
+        .Conditional { splicing, branches } => {
+            out.push_str(if splicing { "Conditional(splicing," } else { "Conditional(plain," })
+            out.push_u64(branches.index)
+            out.push_byte(')')
+        }
+        .NamespacedMap { auto_resolve, namespace_span, map } => {
+            out.push_str(if auto_resolve { "NamespacedMap(auto," } else { "NamespacedMap(plain," })
+            out.push_str("${namespace_span.start}..${namespace_span.end},${map.index})")
+        }
+        .Argument { rest, index } => {
+            out.push_str(if rest { "Argument(rest," } else { "Argument(pos," })
+            match index {
+                .Some(id) => out.push_u64(id.index)
+                .None => out.push_str("none")
+            }
+            out.push_byte(')')
+        }
+    }
+}
+
+priv fn push_parse_error(mut out: std.bytes.Bytes, err: light_cljs.parser.ParseError) {
+    out.push_str("ERR ")
+    match err.kind {
+        .Lexical(e) => {
+            out.push_str("Lexical(")
+            match e {
+                .UnterminatedString => out.push_str("UnterminatedString")
+                .UnterminatedRegex => out.push_str("UnterminatedRegex")
+                .MissingCharacter => out.push_str("MissingCharacter")
+                .MissingDispatch => out.push_str("MissingDispatch")
+                .UnreadableForm => out.push_str("UnreadableForm")
+            }
+            out.push_byte(')')
+        }
+        .UnexpectedDelimiter(c) => out.push_str("UnexpectedDelimiter(${c.to_u64()})")
+        .MismatchedDelimiter { expected, found } => out.push_str("MismatchedDelimiter(${expected.to_u64()},${found.to_u64()})")
+        .UnexpectedEof(e) => match e {
+            .Form => out.push_str("UnexpectedEof(Form)")
+            .ClosingDelimiter => out.push_str("UnexpectedEof(ClosingDelimiter)")
+        }
+        .NestingLimit => out.push_str("NestingLimit")
+        .OddMap => out.push_str("OddMap")
+        .InvalidNumber => out.push_str("InvalidNumber")
+        .InvalidSymbol => out.push_str("InvalidSymbol")
+        .InvalidKeyword => out.push_str("InvalidKeyword")
+        .InvalidEscape => out.push_str("InvalidEscape")
+        .InvalidCharacter => out.push_str("InvalidCharacter")
+        .InvalidMetadata => out.push_str("InvalidMetadata")
+        .InvalidTag => out.push_str("InvalidTag")
+        .InvalidConditional => out.push_str("InvalidConditional")
+        .ReservedConditionalFeature(f) => match f {
+            .Else => out.push_str("ReservedConditionalFeature(:else)")
+            .NoneFeature => out.push_str("ReservedConditionalFeature(:none)")
+        }
+        .InvalidNamespace => out.push_str("InvalidNamespace")
+        .InvalidSymbolicValue => out.push_str("InvalidSymbolicValue")
+        .InvalidArgument => out.push_str("InvalidArgument")
+        .NestedAnonymousFunction => out.push_str("NestedAnonymousFunction")
+    }
+    out.push_str(" ${err.span.start}..${err.span.end} ")
+    match err.related {
+        .Some(r) => out.push_str("${r.start}..${r.end}")
+        .None => out.push_str("none")
+    }
+    out.push_byte('\n')
+}
+
+priv fn dump_source(mut out: std.bytes.Bytes, source: str, mode: str) {
+    let bytes: [u8] = source
+    if mode == "tokens" {
+        let t = light_cljs.tokenizer.Tokenizer.new()
+        while t.next(bytes) is .Some(tok) {
+            push_tok_kind(mut out, tok.kind)
+            out.push_str(" ${tok.span.start}..${tok.span.end}\n")
+        }
+    } else {
+        match try light_cljs.parser.parse_bytes(bytes) {
+            .Ok(tree) => {
+                out.push_str("OK roots=[")
+                for i in 0..tree.roots.len() {
+                    if i > 0 { out.push_byte(',') }
+                    out.push_u64(tree.roots[i].index)
+                }
+                out.push_str("] nodes=${tree.nodes.len()}\n")
+                for i in 0..tree.nodes.len() {
+                    out.push_u64(i)
+                    out.push_byte(' ')
+                    push_node_kind(mut out, tree.nodes[i].kind, bytes)
+                    out.push_str(" ${tree.nodes[i].span.start}..${tree.nodes[i].span.end}\n")
+                }
+            }
+            .Err(err) => push_parse_error(mut out, err)
+        }
+    }
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 0 }
+}
+
+priv fn decode_hex_str(hex: str) -> str {
+    let hb: [u8] = hex
+    let buf = std.bytes.Bytes.with_capacity(hb.len() / 2)
+    let i: u64 = 0
+    while i + 1 < hb.len() {
+        let byte = (hex_val(hb[i]) << 4) | hex_val(hb[i + 1])
+        buf.push_byte(byte)
+        i += 2
+    }
+    buf.to_str() ?? ""
+}
+
+/// Read hex-encoded test cases (one per line) from stdin and dump tokens+AST.
+priv fn run_diff_hex_batch(mode: str) -> u8 needs { std.sys.Stdio } {
+    let inp = std.bytes.Bytes.new()
+    loop {
+        let n = try std.sys.Stdio.read_in(mut inp)
+        match n {
+            .Ok(0) => break
+            .Ok(_) => ()
+            .Err(_) => return 1
+        }
+    }
+    let text = inp.to_str() ?? ""
+    let out = std.bytes.Bytes.new()
+    let idx: u64 = 0
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let src = decode_hex_str(line)
+        out.push_str("=== CASE ${idx} ===\n")
+        dump_source(mut out, src, mode)
+        idx += 1
+    }
+    write_stdout(out)
+}
+
+priv fn run_diff_files(args: Vec<str>, mode: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    for i in 1..args.len() {
+        let path = args[i]
+        let res: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(src) = res else {
+            std.sys.Stdio.eprintln("failed to read $path")
+            return 1
+        }
+        out.push_str("=== FILE ${path} ===\n")
+        dump_source(mut out, src, mode)
+    }
+    write_stdout(out)
+}
+
+priv fn run_check_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let res: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(src) = res else {
+        std.sys.Stdio.eprintln("failed to read $path")
+        return 1
+    }
+    let toks = light_cljs.tokenizer.tokenize(src)
+    match try light_cljs.parser.parse(src) {
+        .Ok(tree) => {
+            let bytes: [u8] = src
+            let utf16_total: u64 = 0
+            for node in tree.nodes {
+                if node.kind is .String(sv) {
+                    utf16_total += sv.to_utf16(bytes).len()
+                }
+            }
+            std.sys.Stdio.eprintln("${path}: ok (${toks.len()} tokens, ${tree.nodes.len()} nodes, ${tree.roots.len()} roots, ${utf16_total} string utf16 units)")
+            0
+        }
+        .Err(err) => {
+            let idx = light_cljs.parser.LineIndex.new(src)
+            let loc = match idx.line_column(err.span.start) {
+                .Some((line, col)) => "${line}:${col}"
+                .None => "?:?"
+            }
+            std.sys.Stdio.eprintln("${path}:${loc}: ${err.message()}")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: light_cljs_blood <bench-tokenizer|bench-parser|dump-tokens|dump-ast|diff-hex-tokens|diff-hex-ast|check-file> [args...]")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "bench-tokenizer" {
+        return run_bench_tokenizer(args)
+    }
+    if cmd == "bench-parser" {
+        return run_bench_parser(args)
+    }
+    if cmd == "dump-tokens" {
+        return run_diff_files(args, "tokens")
+    }
+    if cmd == "dump-ast" {
+        return run_diff_files(args, "ast")
+    }
+    if cmd == "diff-hex-tokens" {
+        return run_diff_hex_batch("tokens")
+    }
+    if cmd == "diff-hex-ast" {
+        return run_diff_hex_batch("ast")
+    }
+    if cmd == "check-file" && args.len() > 1 {
+        return run_check_file(args[1])
+    }
+    std.sys.Stdio.eprintln("unknown subcommand: $cmd")
+    2
+}
