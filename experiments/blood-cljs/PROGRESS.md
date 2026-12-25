@@ -22,8 +22,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6C-1 | Reloadable dev build (`dev_build.blood`, `dev_client_data.blood`, `NamespaceUnits`, `compile --entry ... --out-dir DIR`) | Done | 3 new files + emitter/ir/cli | 1,069 | 1,349 (+469 JS) | 8 suite + 23 projects + 8 CLI (39 checks) | 0 | `f9653e031` |
 | 6C-2 | Config (`BuildConfiguration`, `config_file`, `config_file_schema`, `print_config`, `config_cli`) | Done | 6 new files + compile_cli/cli | 5,193 | ~5,400 | 30 build-config + 54 config-file + 12 CLI (96 checks) | 0 | `55b5c5ef8` |
 | 6D | Local deps (`library_manifest`, `local_resolver`, `dependency_graph`, `source_deps`, `deps_tree`, `deps_cli`) | Done | 7 new files + config/compile/cli | 5,672 | 7,641 | 51 manifest + 14 local + 19 graph + 13 activation + 16 CLI (113 checks) | 0 | `659090e5e` |
-| 6E-1 | `git_resolver`, `resolution_cache` (schema v2 binary codec) | Done | 4 new files (`git_resolver`, `resolution_cache`, tests, cli) + `source_deps`/`stage6d_cli`/`cli` | 2,827 (incl. tests + cli) | 3,327 | 28 git + 4 cache + cross-hit (33 checks) | 0 | (this commit) |
-| 6E+ | Maven/JAR (`jar_extractor`, `maven_pom`, `maven_resolver`), cache (`cache_key`, `compile_cache`, `compilation_session`), watch/server/REPL | Pending | 0 / 10+ | 0 | ~20,000+ | — | — | — |
+| 6E-1 | `git_resolver`, `resolution_cache` (schema v2 binary codec) | Done | 4 new files (`git_resolver`, `resolution_cache`, tests, cli) + `source_deps`/`stage6d_cli`/`cli` | 2,827 (incl. tests + cli) | 3,327 | 28 git + 4 cache + cross-hit (33 checks) | 0 | `ce38382e0` |
+| 6E-2 | `jar_extractor`, `maven_resolver`, `maven_pom` | Done | 5 new files (`jar_extractor`, `maven_resolver`, `maven_pom`, tests, cli) + `cli` | 7,049 (incl. tests + cli) | 8,810 | 43 jar + 31 pom + 24 maven + cross-hit (99 checks) | 0 | (this commit) |
+| 6E+ | Multi-source `source_deps` wiring, cache (`cache_key`, `compile_cache`, `compilation_session`), watch/server/REPL | Pending | 0 / 10+ | 0 | ~20,000+ | — | — | — |
 | 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | `8cd932a8a` |
 | 7B | `bbp-vm` Layer 1 (`parse_flt`, `number_text`, `program`, `language_tag`, `readiness`, `vm`, `js_identifiers`, `js_lexer`, `js_syntax`, `js_image`) | Done | 12 new `src/bbp/` + `stage7b_cli` + `gen_bbp_tables.bb` | 5,781 (397 gen + 5,384 hand) | ~3,950 | 391 num + 76 lang + 89 lex + 18 img (574 lines, 15.3 KB) | 0 | `2d20bd93d` |
 | 7C | Complete RegExp engine (`regexp_parse`, `regexp_sets`, `regexp_compile`, `regexp_match`, `regexp_set_match`) | Done | 6 new `src/bbp/` + `stage7c_cli` | 3,601 | 2,950 | 76 compile + 71 match (147 lines, 3.9 KB) | 0 | `8c2c1dc03` |
@@ -79,6 +80,9 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7D | `js-compile-corpus` (70 corpus snippets × 20) | **4.624 ms** | 4.716 ms | **1.02× faster** (`checksum=10625893342240266016`) |
 | 6E-1 | `git-warm-hit` (200 warm `resolve_library` calls w/ tag + subdir, 5 iters after warmup) | **15.927 ms** | 21.293 ms | **1.34× faster** (`checksum=8200`) |
 | 6E-1 | `cache-codec` (500 encode+decode round-trips, Blood only) | **25.565 ms** | — | `checksum=3492000` |
+| 6E-2 | `jar-warm-hit` (200 warm `extract_jar` calls, 5 iters after warmup) | **9.448 ms** | 8.507 ms | 0.90× (`checksum=28006000`) |
+| 6E-2 | `pom-resolve` (200 3-level parent + BOM + chained prop resolves, 5 iters) | **3.696 ms** | 3.427 ms | 0.93× (`checksum=400`) |
+| 6E-2 | `maven-m2-reuse` (100 POM + JAR `~/.m2` validates+hashes, 5 iters) | **7.374 ms** | 7.964 ms | **1.08× faster** (`checksum=27600`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -797,8 +801,26 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `rust-hit-blood-cache`: Rust accepted Blood-encoded `.res` as `ResolutionCacheStatus::Hit`.
 - **Benchmarks**: `git-warm-hit` **15.927 ms** vs Rust 21.293 ms (**1.34× faster**, `checksum=8200`); `cache-codec` **25.565 ms** (500 encode+decode round-trips, `checksum=3492000`).
 
+## Stage 6E-2 Details & Verification
+
+- **Files**: `jar_extractor.blood` (1,927), `maven_resolver.blood` (2,106), `maven_pom.blood` (2,502), `stage6e2_tests.blood` (127), `stage6e2_cli.blood` (387), plus `cli.blood` (`stage6e2-`), `scripts/stage6e2_oracle.bb` (256), and `examples/blood_stage6e2_oracle.rs` (363). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Checks**: `blood check --all-errors` ok, `blood test` 123/123 passed, `blood lint` 0 findings, `blood build -o target/blood_cljs` ok, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum traps)**:
+  - `light_cljs.jar_extractor.scan_zip_entries_fd`: 9,152 B / frame=0 B / spills=362 / traps=24
+  - `light_cljs.maven_pom.parse_pom_str_with_context`: 3,008 B / frame=880 B / spills=23 / traps=3
+  - `light_cljs.maven_pom.PomResolver.resolve_inner`: 21,684 B / frame=96 B / spills=647 / traps=16
+  - `light_cljs.maven_resolver.sha1_compress`: 768 B / frame=112 B / spills=0 / traps=4
+  - `light_cljs.maven_resolver.validate_pom_xml`: 3,904 B / frame=1,008 B / spills=116 / traps=6
+- **Oracle (`stage6e2_oracle.bb`)**: **4/4 PASS, 0 diffs**:
+  - `jar` (43 lines, 4,101 B): classification matrix, STORE+DEFLATE+ZIP64 extraction, source-free `root=None`, empty ZIP, symlink/FIFO/traversal/case-collision/file-dir/ancestor/encrypted/bad-method/bad-CRC/corrupt-magic rejections, warm hits, stricter limit re-checks, and bad-digest rejection.
+  - `pom` (31 lines, 3,731 B): strict XXE-safe XML 1.0 parser + Model 4.0.0 3-level parent/BOM/property-interpolation/exclusions/scope/optional/infra-skipping/cycle/metadata/namespace-prefix cases.
+  - `maven` (24 lines, 3,177 B): exact version & repo URL validation, NIST SHA-1 vectors, relative path mapping, offline `~/.m2/repository` reuse (`.sha1`/`.sha256` hits, bad checksum, bad XML, bad JAR, missing).
+  - `cross-verify`: Rust `JarExtractor` accepted Blood's extracted cache for both `valid-mixed.jar` and `source-free.jar` as warm `Hit` (`mixed_files=3 sf_root=0`).
+- **Benchmarks**: `jar-warm-hit` 9.448 ms vs 8.507 ms (0.90×), `pom-resolve` 3.696 ms vs 3.427 ms (0.93×), `maven-m2-reuse` **7.374 ms vs 7.964 ms (1.08× faster)**.
+- **Notes**: HTTPS transport in `maven_resolver.blood` shells out to `curl --proto =https --proto-redir =https` rather than unaudited Blood `pkg/tls`. Uses `std.hash.crc32` + `std.compress.deflate.inflate_into` + nominal `TextErr` error type.
+
 ## Remaining Work
 
-- Stage 6E-2: `jar_extractor`, `maven_pom`, `maven_resolver` (~8,810 Rust LOC).
-- Stage 6F+: Wire Git/Maven/JAR/resolution_cache into `source_deps.blood` & `deps_cli.blood`, port infrastructure leaves, cache/session (`cache_policy`, `cache_key`, `compile_cache`, `compilation_session`, `parallel_top_level`), and watch/server/REPL modes (`dev_session`, `dev_server`, `dev_watch`, `test_runner`).
+- Stage 6F: Wire Git/Maven/JAR/`resolution_cache` into `source_deps.blood` & `deps_cli.blood` with full E2E `deps`/`release` parity.
+- Stage 6G+: Infrastructure leaves, cache/session (`cache_policy`, `cache_key`, `compile_cache`, `compilation_session`, `parallel_top_level`), and watch/server/REPL modes (`dev_session`, `dev_server`, `dev_watch`, `test_runner`).
 - Stage 7E+: Remaining `crates/bbp-vm` (bytecode interpreter, builtins, GC, ARM64 JIT, snapshot/fork, direct session — ~102.5k Rust LOC), replacing any temporary Stage 6 FFI bridge.

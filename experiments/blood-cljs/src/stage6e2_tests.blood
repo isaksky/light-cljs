@@ -1,0 +1,127 @@
+namespace light_cljs.stage6e2_tests
+
+test "jar_extractor classifies sources, resources, and excluded JVM entries" {
+    assert light_cljs.jar_extractor.classify_jar_entry_path("vendor/widgets.lcljs") == .Source
+    assert light_cljs.jar_extractor.classify_jar_entry_path("vendor/widgets.cljs") == .Source
+    assert light_cljs.jar_extractor.classify_jar_entry_path("vendor/widgets.cljc") == .Source
+    assert light_cljs.jar_extractor.classify_jar_entry_path("vendor/schema.edn") == .Resource
+    assert light_cljs.jar_extractor.classify_jar_entry_path("vendor/query.sql") == .Resource
+    assert light_cljs.jar_extractor.classify_jar_entry_path("vendor/widgets.clj") == .Excluded
+    assert light_cljs.jar_extractor.classify_jar_entry_path("vendor/Widgets.class") == .Excluded
+    assert light_cljs.jar_extractor.classify_jar_entry_path("meta-inf/sneaky.cljs") == .Excluded
+    assert light_cljs.jar_extractor.classify_jar_entry_path("WEB-INF/web.edn") == .Excluded
+    assert light_cljs.jar_extractor.classify_jar_entry_path(".cljs") == .Excluded
+    assert light_cljs.jar_extractor.classify_jar_entry_path("vendor/WIDGETS.CLJS") == .Excluded
+}
+
+test "jar_extractor normalizes valid paths and rejects traversal" {
+    let ok1 = try light_cljs.jar_extractor.normalize_entry_path("a.jar", "./vendor/core.cljs", false)
+    assert ok1 is .Ok(.File("vendor/core.cljs"))
+    let ok2 = try light_cljs.jar_extractor.normalize_entry_path("a.jar", "vendor/", false)
+    assert ok2 is .Ok(.Dir("vendor"))
+    let ok3 = try light_cljs.jar_extractor.normalize_entry_path("a.jar", "./", false)
+    assert ok3 is .Ok(.RootDir)
+    let bad: [str] = ["../evil.cljs", "/etc/passwd", "C:/evil.cljs", "./C:escape.cljs", "a\\b.cljs", "a//b.cljs", "a/\0b.cljs", "."]
+    for i in 0..bad.len() {
+        let r = try light_cljs.jar_extractor.normalize_entry_path("a.jar", bad[i], false)
+        assert r is .Err(.PathTraversal { .. })
+    }
+}
+
+test "jar_extractor marker round-trips and zip64 helpers validate sentinels" {
+    let m = light_cljs.jar_extractor.ExtractMarker {
+        jar_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        jar_size: 1024
+        has_sources: true
+        entry_count: 12
+        file_count: 3
+        max_entry_bytes: 512
+        extracted_bytes: 900
+    }
+    let txt = light_cljs.jar_extractor.format_marker(m)
+    let .Some(m2) = light_cljs.jar_extractor.parse_marker(txt) else { assert false; return }
+    assert m2.jar_size == 1024 && m2.has_sources && m2.file_count == 3 && m2.extracted_bytes == 900
+    assert light_cljs.jar_extractor.parse_marker("bad\n").is_none()
+
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(0x0001)
+    b.push_u16_le(24)
+    b.push_u64_le(123)
+    b.push_u64_le(45)
+    b.push_u64_le(6789)
+    let .Ok((u, c, o, d)) = try light_cljs.jar_extractor.resolve_central_zip64_fields(b.view_of(), std.u32.MAX, std.u32.MAX, std.u32.MAX, 0) else { assert false; return }
+    assert u == 123 && c == 45 && o == 6789 && d == 0
+    assert (try light_cljs.jar_extractor.resolve_central_zip64_fields([], std.u32.MAX, 10, 0, 0)).is_err()
+}
+
+test "maven_resolver sha1 matches NIST vectors and maps paths" {
+    assert light_cljs.maven_resolver.sha1_digest_hex("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert light_cljs.maven_resolver.sha1_digest_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert light_cljs.maven_resolver.sha1_digest_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    let .Some(lib) = light_cljs.library_manifest.LibraryName.parse("org.clojure/tools.reader") else { assert false; return }
+    assert light_cljs.maven_resolver.maven_pom_relative_path(lib, "1.4.2")? == "org/clojure/tools.reader/1.4.2/tools.reader-1.4.2.pom"
+    assert light_cljs.maven_resolver.maven_jar_relative_path(lib, "1.4.2")? == "org/clojure/tools.reader/1.4.2/tools.reader-1.4.2.jar"
+}
+
+test "maven_resolver provenance and checksum helpers round-trip" {
+    let sha1 = "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert light_cljs.maven_resolver.parse_checksum_text("$sha1\n", .Sha1) == .Some(sha1.clone())
+    assert light_cljs.maven_resolver.parse_checksum_text("SHA1(demo.jar)= $sha1\n", .Sha1) == .Some(sha1.clone())
+    assert light_cljs.maven_resolver.parse_checksum_text("deadbeef", .Sha1).is_none()
+    let .Some(lib) = light_cljs.library_manifest.LibraryName.parse("reagent/reagent") else { assert false; return }
+    let prov = light_cljs.maven_resolver.ArtifactProvenance {
+        library: lib
+        version: "1.2.0"
+        kind: .Jar
+        origin: .Remote { repository: "clojars", url: "https://repo.clojars.org/reagent/reagent/1.2.0/reagent-1.2.0.jar" }
+        size: 4096
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+        verified_checksum: .Some(light_cljs.maven_resolver.VerifiedChecksum { algorithm: .Sha1, digest: sha1 })
+    }
+    let enc = light_cljs.maven_resolver.format_provenance(prov)
+    let .Some(dec) = light_cljs.maven_resolver.parse_provenance(enc) else { assert false; return }
+    assert dec.version == "1.2.0" && dec.size == 4096 && dec.kind == .Jar
+}
+
+test "maven_resolver validates pom xml structure" {
+    assert light_cljs.maven_resolver.validate_pom_bytes("<project/>").is_ok()
+    assert light_cljs.maven_resolver.validate_pom_bytes("\u{feff}<project/>").is_ok()
+    assert light_cljs.maven_resolver.validate_pom_bytes("").is_err()
+    assert light_cljs.maven_resolver.validate_pom_bytes("<html>404</html>").is_err()
+    assert light_cljs.maven_resolver.validate_pom_bytes("<project>&bogus;</project>").is_err()
+    assert light_cljs.maven_resolver.validate_pom_bytes("<project><!-- a -- b --></project>").is_err()
+}
+
+test "maven_pom parses xml and resolves parent, bom, and exclusions" {
+    let .Some(parent_lib) = light_cljs.library_manifest.LibraryName.parse("com.acme/parent") else { assert false; return }
+    let .Some(bom_lib) = light_cljs.library_manifest.LibraryName.parse("com.acme/bom") else { assert false; return }
+    let .Some(app_lib) = light_cljs.library_manifest.LibraryName.parse("com.acme/app") else { assert false; return }
+    let entries: Vec<light_cljs.maven_pom.MemoryPomEntry> = [
+        light_cljs.maven_pom.MemoryPomEntry {
+            coordinate: light_cljs.maven_pom.PomCoordinate.new(parent_lib, "1.0.0")
+            xml: "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>parent</artifactId><version>1.0.0</version><packaging>pom</packaging><properties><foo.ver>2.3.4</foo.ver></properties><dependencyManagement><dependencies><dependency><groupId>com.acme</groupId><artifactId>bom</artifactId><version>1.0.0</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement></project>"
+        }
+        light_cljs.maven_pom.MemoryPomEntry {
+            coordinate: light_cljs.maven_pom.PomCoordinate.new(bom_lib, "1.0.0")
+            xml: "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>bom</artifactId><version>1.0.0</version><packaging>pom</packaging><dependencyManagement><dependencies><dependency><groupId>com.acme</groupId><artifactId>util</artifactId><version>3.0.0</version><exclusions><exclusion><groupId>com.bad</groupId><artifactId>*</artifactId></exclusion></exclusions></dependency></dependencies></dependencyManagement></project>"
+        }
+        light_cljs.maven_pom.MemoryPomEntry {
+            coordinate: light_cljs.maven_pom.PomCoordinate.new(app_lib, "1.0.0")
+            xml: "<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.acme</groupId><artifactId>parent</artifactId><version>1.0.0</version></parent><artifactId>app</artifactId><dependencies><dependency><groupId>com.acme</groupId><artifactId>util</artifactId></dependency><dependency><groupId>org.clojure</groupId><artifactId>clojure</artifactId><version>1.12.0</version></dependency><dependency><groupId>com.acme</groupId><artifactId>opt</artifactId><version>1.0.0</version><optional>true</optional></dependency><dependency><groupId>com.acme</groupId><artifactId>tst</artifactId><version>1.0.0</version><scope>test</scope></dependency></dependencies></project>"
+        }
+    ]
+    let resolver = light_cljs.maven_pom.PomResolver.new()
+    let eff = provide { std.sys.MemFs } {
+        provide { std.sys.SystemProcess } {
+            provide { std.sys.Clock.Live } {
+                try resolver.resolve_with_backend(.Memory { entries }, app_lib, "1.0.0")
+            }
+        }
+    }
+    let .Ok(ep) = eff else { assert false; return }
+    assert ep.dependencies.len() == 1
+    assert ep.dependencies[0].library.format() == "com.acme/util"
+    assert ep.dependencies[0].version == "3.0.0"
+    assert ep.dependencies[0].exclusions.len() == 1
+    assert ep.skipped_infrastructure.len() == 1
+}

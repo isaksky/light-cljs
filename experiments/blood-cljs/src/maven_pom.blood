@@ -1,0 +1,2502 @@
+namespace light_cljs.maven_pom
+
+// Port of `src/maven_pom.rs`: strict pure-Blood XML 1.0 parser (XXE-safe, no
+// DTD entity expansion), Maven Model 4.0.0 parent inheritance, property
+// interpolation with cycle/byte/expansion budgets, `<dependencyManagement>` &
+// BOM imports, scope/optional filtering, infrastructure skipping, and
+// transitive DependencyEdge extraction.
+
+priv const MAX_XML_DEPTH: u64 = 512
+priv const MAX_XML_ELEMENTS: u64 = 100_000
+priv const MAX_PARENT_DEPTH: u64 = 32
+priv const MAX_BOM_DEPTH: u64 = 32
+priv const MAX_INTERPOLATION_DEPTH: u64 = 32
+priv const MAX_INTERPOLATION_BYTES: u64 = 4 * 1024
+priv const MAX_INTERPOLATION_EXPANSIONS: u64 = 256
+priv const MAX_ERROR_PROPERTY_NAME_BYTES: u64 = 128
+
+priv fn dq(s: str) -> str { light_cljs.jar_extractor.debug_quote(s) }
+priv fn eq_icase(a: str, b: str) -> bool { light_cljs.jar_extractor.eq_ascii_icase(a, b) }
+priv fn lower(s: str) -> str { light_cljs.jar_extractor.to_ascii_lower(s) }
+priv fn is_xml_space(b: u8) -> bool { light_cljs.maven_resolver.is_xml_space(b) }
+priv fn is_xml_char(cp: u32) -> bool { light_cljs.maven_resolver.is_xml_char(cp) }
+priv fn is_xml_name_start_char(cp: u32) -> bool { light_cljs.maven_resolver.is_xml_name_start_char(cp) }
+priv fn is_xml_name_char(cp: u32) -> bool { light_cljs.maven_resolver.is_xml_name_char(cp) }
+
+// ---------------------------------------------------------------------------
+// Public model types
+
+@derive(Eq, Hash)
+pub struct PomCoordinate {
+    pub library: light_cljs.library_manifest.LibraryName
+    pub version: str
+}
+
+pub fn PomCoordinate.new(library: light_cljs.library_manifest.LibraryName, version: str) -> PomCoordinate {
+    PomCoordinate { library: library.clone_lib(), version: version.clone() }
+}
+
+pub fn PomCoordinate.clone_coord(c: PomCoordinate) -> PomCoordinate {
+    PomCoordinate { library: c.library.clone_lib(), version: c.version.clone() }
+}
+
+pub fn PomCoordinate.format(c: PomCoordinate) -> str {
+    "${c.library.format()}:${c.version}"
+}
+
+pub fn cmp_pom_coordinate(a: PomCoordinate, b: PomCoordinate) -> Ordering {
+    let lc = light_cljs.library_manifest.cmp_library_name(a.library, b.library)
+    if !(lc is .Equal) { return lc }
+    light_cljs.build_config.cmp_str_bytes(a.version, b.version)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PomPackaging {
+    Jar
+    Pom
+}
+
+pub fn PomPackaging.name(p: PomPackaging) -> str {
+    match p { .Jar => "Jar", .Pom => "Pom" }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PomDependencyScope {
+    Compile
+    Runtime
+}
+
+pub fn PomDependencyScope.format(s: PomDependencyScope) -> str {
+    match s { .Compile => "compile", .Runtime => "runtime" }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PomArtifactType {
+    Jar
+}
+
+pub struct PomDependency {
+    pub library: light_cljs.library_manifest.LibraryName
+    pub version: str
+    pub scope: PomDependencyScope
+    pub artifact_type: PomArtifactType
+    pub exclusions: Vec<light_cljs.library_manifest.LibraryName>
+}
+
+pub struct SkippedInfrastructureDependency {
+    pub library: light_cljs.library_manifest.LibraryName
+    pub version: Option<str>
+    pub scope: PomDependencyScope
+}
+
+pub fn is_skipped_infrastructure(library: light_cljs.library_manifest.LibraryName) -> bool {
+    library.group == "org.clojure" && (library.artifact == "clojure" || library.artifact == "clojurescript")
+}
+
+pub struct RawParent {
+    pub group_id: Option<str>
+    pub artifact_id: Option<str>
+    pub version: Option<str>
+}
+
+pub struct RawExclusion {
+    pub group_id: Option<str>
+    pub artifact_id: Option<str>
+}
+
+pub struct RawDependency {
+    pub group_id: Option<str>
+    pub artifact_id: Option<str>
+    pub version: Option<str>
+    pub artifact_type: Option<str>
+    pub classifier: Option<str>
+    pub scope: Option<str>
+    pub optional: Option<str>
+    pub exclusions: Vec<RawExclusion>
+}
+
+pub struct RawPom {
+    pub model_version: Option<str>
+    pub parent: Option<RawParent>
+    pub group_id: Option<str>
+    pub artifact_id: Option<str>
+    pub version: Option<str>
+    pub packaging: Option<str>
+    pub properties: Vec<(str, str)>
+    pub dependency_management: Vec<RawDependency>
+    pub dependencies: Vec<RawDependency>
+    pub has_relocation: bool
+    pub unsupported_active_profiles: Vec<str>
+}
+
+pub struct EffectivePom {
+    pub coordinate: PomCoordinate
+    pub packaging: PomPackaging
+    pub parent_chain: Vec<PomCoordinate>
+    pub properties: Vec<(str, str)>
+    pub dependencies: Vec<PomDependency>
+    pub skipped_infrastructure: Vec<SkippedInfrastructureDependency>
+    pub pom_path: Option<str>
+    priv managed_entries: Vec<(DependencyKey, ResolvedManagedEntry)>
+}
+
+pub fn EffectivePom.dependency_edges(ep: EffectivePom) -> Vec<light_cljs.dependency_graph.DependencyEdge> {
+    let out: Vec<light_cljs.dependency_graph.DependencyEdge> = []
+    for i in 0..ep.dependencies.len() {
+        let dep = ep.dependencies[i]
+        let excls: Vec<light_cljs.library_manifest.LibraryName> = []
+        for j in 0..dep.exclusions.len() { excls.push(dep.exclusions[j].clone_lib()) }
+        let site: Option<light_cljs.dependency_graph.DeclarationSite> = match ep.pom_path {
+            .Some(p) => .Some(light_cljs.dependency_graph.DeclarationSite { file: p.clone(), span: .None })
+            .None => .None
+        }
+        out.push(light_cljs.dependency_graph.DependencyEdge {
+            library: dep.library.clone_lib()
+            coordinate: .Maven(light_cljs.library_manifest.MavenCoordinate { version: dep.version.clone() })
+            exclusions: move excls
+            declared_at: move site
+        })
+    }
+    move out
+}
+
+pub struct FetchedPom {
+    pub xml: str
+    pub path: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// Flat error enum
+
+pub enum PomError {
+    MalformedXml { coordinate: Option<PomCoordinate>, path: Option<str>, reason: str }
+    Fetch { coordinate: PomCoordinate, source: light_cljs.maven_resolver.MavenResolveError }
+    Io { coordinate: Option<PomCoordinate>, path: str, message: str }
+    ParentCycle { cycle: Vec<PomCoordinate> }
+    BomCycle { cycle: Vec<PomCoordinate> }
+    InheritanceDepthExceeded { coordinate: PomCoordinate, max_depth: u64 }
+    PropertyCycle { coordinate: PomCoordinate, cycle: Vec<str> }
+    PropertyExpansionLimitExceeded {
+        coordinate: PomCoordinate
+        field: str
+        property: Option<str>
+        max_bytes: u64
+        max_expansions: u64
+        reason: str
+    }
+    UnresolvedProperty { coordinate: PomCoordinate, field: str, property: str }
+    UnresolvedVersion { coordinate: PomCoordinate, dependency: light_cljs.library_manifest.LibraryName }
+    UnsupportedVersion {
+        coordinate: PomCoordinate
+        target: light_cljs.library_manifest.LibraryName
+        version: str
+        reason: str
+    }
+    InvalidCoordinate { coordinate: Option<PomCoordinate>, field: str, reason: str }
+    UnsupportedMetadata { coordinate: PomCoordinate, detail: str }
+}
+
+priv fn PomError.is_expansion_limit(e: PomError) -> bool {
+    e is .PropertyExpansionLimitExceeded { .. }
+}
+
+priv fn push_coord_chain(mut out: std.bytes.Bytes, chain: [PomCoordinate]) {
+    for i in 0..chain.len() {
+        if i > 0 { out.push_str(" -> ") }
+        out.push_str(chain[i].format())
+    }
+}
+
+pub fn PomError.format(e: PomError) -> str {
+    match e {
+        .MalformedXml { coordinate, path, reason } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("malformed Maven POM XML")
+            if coordinate is .Some(c) { out.push_str(" for ${c.format()}") }
+            if path is .Some(p) { out.push_str(" ($p)") }
+            out.push_str(": $reason")
+            out.to_str() ?? ""
+        }
+        .Fetch { coordinate, source } =>
+            "failed to fetch Maven POM for ${coordinate.format()}: ${source.format()}"
+        .Io { coordinate, path, message } => {
+            match coordinate {
+                .Some(c) => "cannot read Maven POM for ${c.format()} ($path): $message"
+                .None => "$path: $message"
+            }
+        }
+        .ParentCycle { cycle } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("Maven parent POM cycle: ")
+            push_coord_chain(mut out, cycle.view_of())
+            out.to_str() ?? ""
+        }
+        .BomCycle { cycle } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("Maven BOM import cycle: ")
+            push_coord_chain(mut out, cycle.view_of())
+            out.to_str() ?? ""
+        }
+        .InheritanceDepthExceeded { coordinate, max_depth } =>
+            "Maven POM inheritance/import depth exceeded limit ($max_depth) while resolving ${coordinate.format()}"
+        .PropertyCycle { coordinate, cycle } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("cyclic Maven property interpolation in POM ${coordinate.format()}: ")
+            for i in 0..cycle.len() {
+                if i > 0 { out.push_str(" -> ") }
+                out.push_str("$$")
+                out.push_byte('{')
+                out.push_str(cycle[i])
+                out.push_byte('}')
+            }
+            out.to_str() ?? ""
+        }
+        .PropertyExpansionLimitExceeded { coordinate, field, property, reason, .. } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("Maven property interpolation in $field of POM ${coordinate.format()} exceeded limit")
+            if property is .Some(prop) {
+                out.push_str(" while expanding ")
+                out.push_str("$$")
+                out.push_byte('{')
+                out.push_str(prop)
+                out.push_byte('}')
+            }
+            out.push_str(": $reason")
+            out.to_str() ?? ""
+        }
+        .UnresolvedProperty { coordinate, field, property } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("unresolved Maven property ")
+            out.push_byte('$')
+            out.push_byte('{')
+            out.push_str(property)
+            out.push_str("} in $field of POM ${coordinate.format()}")
+            out.to_str() ?? ""
+        }
+        .UnresolvedVersion { coordinate, dependency } =>
+            "unresolved version for Maven dependency ${dependency.format()} declared in POM ${coordinate.format()} (no direct <version> and no matching <dependencyManagement> entry)"
+        .UnsupportedVersion { coordinate, target, version, reason } =>
+            "unsupported Maven version ${dq(version)} for ${target.format()} in POM ${coordinate.format()}: $reason"
+        .InvalidCoordinate { coordinate, field, reason } => {
+            match coordinate {
+                .Some(c) => "invalid $field in POM ${c.format()}: $reason"
+                .None => "invalid $field in POM: $reason"
+            }
+        }
+        .UnsupportedMetadata { coordinate, detail } =>
+            "unsupported Maven POM metadata in ${coordinate.format()}: $detail"
+    }
+}
+
+priv fn clone_opt_str(s: Option<str>) -> Option<str> {
+    match s { .Some(t) => .Some(t.clone()), .None => .None }
+}
+
+priv fn clone_opt_coord(c: Option<PomCoordinate>) -> Option<PomCoordinate> {
+    match c { .Some(x) => .Some(x.clone_coord()), .None => .None }
+}
+
+priv fn clone_raw_excl(x: RawExclusion) -> RawExclusion {
+    RawExclusion { group_id: clone_opt_str(x.group_id), artifact_id: clone_opt_str(x.artifact_id) }
+}
+
+priv fn clone_raw_dep(d: RawDependency) -> RawDependency {
+    let excls: Vec<RawExclusion> = []
+    for i in 0..d.exclusions.len() { excls.push(clone_raw_excl(d.exclusions[i])) }
+    RawDependency {
+        group_id: clone_opt_str(d.group_id)
+        artifact_id: clone_opt_str(d.artifact_id)
+        version: clone_opt_str(d.version)
+        artifact_type: clone_opt_str(d.artifact_type)
+        classifier: clone_opt_str(d.classifier)
+        scope: clone_opt_str(d.scope)
+        optional: clone_opt_str(d.optional)
+        exclusions: move excls
+    }
+}
+
+priv fn clone_raw_pom(p: RawPom) -> RawPom {
+    let props: Vec<(str, str)> = []
+    for i in 0..p.properties.len() {
+        let (k, v) = p.properties[i]
+        props.push((k.clone(), v.clone()))
+    }
+    let dm: Vec<RawDependency> = []
+    for i in 0..p.dependency_management.len() { dm.push(clone_raw_dep(p.dependency_management[i])) }
+    let deps: Vec<RawDependency> = []
+    for i in 0..p.dependencies.len() { deps.push(clone_raw_dep(p.dependencies[i])) }
+    let profs: Vec<str> = []
+    for i in 0..p.unsupported_active_profiles.len() { profs.push(p.unsupported_active_profiles[i].clone()) }
+    let par: Option<RawParent> = match p.parent {
+        .Some(pp) => .Some(RawParent {
+            group_id: clone_opt_str(pp.group_id)
+            artifact_id: clone_opt_str(pp.artifact_id)
+            version: clone_opt_str(pp.version)
+        })
+        .None => .None
+    }
+    RawPom {
+        model_version: clone_opt_str(p.model_version)
+        parent: move par
+        group_id: clone_opt_str(p.group_id)
+        artifact_id: clone_opt_str(p.artifact_id)
+        version: clone_opt_str(p.version)
+        packaging: clone_opt_str(p.packaging)
+        properties: move props
+        dependency_management: move dm
+        dependencies: move deps
+        has_relocation: p.has_relocation
+        unsupported_active_profiles: move profs
+    }
+}
+
+priv fn clone_pom_err(e: PomError) -> PomError {
+    match e {
+        .MalformedXml { coordinate, path, reason } => .MalformedXml { coordinate: clone_opt_coord(coordinate), path: clone_opt_str(path), reason: reason.clone() }
+        .Fetch { coordinate, source } => .Fetch { coordinate: coordinate.clone_coord(), source: clone_maven_err(source) }
+        .Io { coordinate, path, message } => .Io { coordinate: clone_opt_coord(coordinate), path: path.clone(), message: message.clone() }
+        .ParentCycle { cycle } => {
+            let cs: Vec<PomCoordinate> = []
+            for i in 0..cycle.len() { cs.push(cycle[i].clone_coord()) }
+            .ParentCycle { cycle: move cs }
+        }
+        .BomCycle { cycle } => {
+            let cs: Vec<PomCoordinate> = []
+            for i in 0..cycle.len() { cs.push(cycle[i].clone_coord()) }
+            .BomCycle { cycle: move cs }
+        }
+        .InheritanceDepthExceeded { coordinate, max_depth } => .InheritanceDepthExceeded { coordinate: coordinate.clone_coord(), max_depth }
+        .PropertyCycle { coordinate, cycle } => {
+            let cs: Vec<str> = []
+            for i in 0..cycle.len() { cs.push(cycle[i].clone()) }
+            .PropertyCycle { coordinate: coordinate.clone_coord(), cycle: move cs }
+        }
+        .PropertyExpansionLimitExceeded { coordinate, field, property, max_bytes, max_expansions, reason } =>
+            .PropertyExpansionLimitExceeded { coordinate: coordinate.clone_coord(), field: field.clone(), property: clone_opt_str(property), max_bytes, max_expansions, reason: reason.clone() }
+        .UnresolvedProperty { coordinate, field, property } => .UnresolvedProperty { coordinate: coordinate.clone_coord(), field: field.clone(), property: property.clone() }
+        .UnresolvedVersion { coordinate, dependency } => .UnresolvedVersion { coordinate: coordinate.clone_coord(), dependency: dependency.clone_lib() }
+        .UnsupportedVersion { coordinate, target, version, reason } => .UnsupportedVersion { coordinate: coordinate.clone_coord(), target: target.clone_lib(), version: version.clone(), reason: reason.clone() }
+        .InvalidCoordinate { coordinate, field, reason } => .InvalidCoordinate { coordinate: clone_opt_coord(coordinate), field: field.clone(), reason: reason.clone() }
+        .UnsupportedMetadata { coordinate, detail } => .UnsupportedMetadata { coordinate: coordinate.clone_coord(), detail: detail.clone() }
+    }
+}
+
+priv fn clone_attempts(xs: [light_cljs.maven_resolver.RepositoryAttempt]) -> Vec<light_cljs.maven_resolver.RepositoryAttempt> {
+    let out: Vec<light_cljs.maven_resolver.RepositoryAttempt> = []
+    for i in 0..xs.len() {
+        out.push(light_cljs.maven_resolver.RepositoryAttempt {
+            repository: xs[i].repository.clone()
+            url: xs[i].url.clone()
+            status: xs[i].status
+            detail: xs[i].detail.clone()
+        })
+    }
+    move out
+}
+
+priv fn clone_maven_err(e: light_cljs.maven_resolver.MavenResolveError) -> light_cljs.maven_resolver.MavenResolveError {
+    match e {
+        .InvalidCoordinate { library, version, reason } => .InvalidCoordinate { library: library.clone_lib(), version: version.clone(), reason: reason.clone() }
+        .UnsupportedDynamicVersion { library, version, reason } => .UnsupportedDynamicVersion { library: library.clone_lib(), version: version.clone(), reason: reason.clone() }
+        .InvalidRepository { repository, url, reason } => .InvalidRepository { repository: repository.clone(), url: url.clone(), reason: reason.clone() }
+        .NotFound { library, version, kind, attempts, invalid_m2 } => .NotFound { library: library.clone_lib(), version: version.clone(), kind, attempts: clone_attempts(attempts.view_of()), invalid_m2: clone_opt_str(invalid_m2) }
+        .PartialDownload { library, version, kind, repository, url, expected_bytes, received_bytes, detail } => .PartialDownload { library: library.clone_lib(), version: version.clone(), kind, repository: repository.clone(), url: url.clone(), expected_bytes, received_bytes, detail: detail.clone() }
+        .CorruptArtifact { library, version, kind, source, reason } => .CorruptArtifact { library: library.clone_lib(), version: version.clone(), kind, source: source.clone(), reason: reason.clone() }
+        .ArtifactTooLarge { library, version, kind, repository, url, max_bytes, actual_bytes } => .ArtifactTooLarge { library: library.clone_lib(), version: version.clone(), kind, repository: repository.clone(), url: url.clone(), max_bytes, actual_bytes }
+        .DownloadFailed { library, version, kind, attempts, invalid_m2 } => .DownloadFailed { library: library.clone_lib(), version: version.clone(), kind, attempts: clone_attempts(attempts.view_of()), invalid_m2: clone_opt_str(invalid_m2) }
+        .UnsupportedPlatform { reason } => .UnsupportedPlatform { reason: reason.clone() }
+        .Io { path, message } => .Io { path: path.clone(), message: message.clone() }
+    }
+}
+
+priv fn clone_effective_pom(ep: EffectivePom) -> EffectivePom {
+    let pc: Vec<PomCoordinate> = []
+    for i in 0..ep.parent_chain.len() { pc.push(ep.parent_chain[i].clone_coord()) }
+    let props: Vec<(str, str)> = []
+    for i in 0..ep.properties.len() {
+        let (k, v) = ep.properties[i]
+        props.push((k.clone(), v.clone()))
+    }
+    let deps: Vec<PomDependency> = []
+    for i in 0..ep.dependencies.len() {
+        let d = ep.dependencies[i]
+        let excls: Vec<light_cljs.library_manifest.LibraryName> = []
+        for j in 0..d.exclusions.len() { excls.push(d.exclusions[j].clone_lib()) }
+        deps.push(PomDependency { library: d.library.clone_lib(), version: d.version.clone(), scope: d.scope, artifact_type: d.artifact_type, exclusions: move excls })
+    }
+    let skipped: Vec<SkippedInfrastructureDependency> = []
+    for i in 0..ep.skipped_infrastructure.len() {
+        let s = ep.skipped_infrastructure[i]
+        skipped.push(SkippedInfrastructureDependency { library: s.library.clone_lib(), version: clone_opt_str(s.version), scope: s.scope })
+    }
+    let managed: Vec<(DependencyKey, ResolvedManagedEntry)> = []
+    for i in 0..ep.managed_entries.len() {
+        let (mk, mv) = ep.managed_entries[i]
+        managed.push((clone_dep_key(mk), clone_resolved_managed(mv)))
+    }
+    EffectivePom {
+        coordinate: ep.coordinate.clone_coord()
+        packaging: ep.packaging
+        parent_chain: move pc
+        properties: move props
+        dependencies: move deps
+        skipped_infrastructure: move skipped
+        pom_path: clone_opt_str(ep.pom_path)
+        managed_entries: move managed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PomResolver (supports both pure in-memory POM maps and live MavenResolver)
+
+pub struct MemoryPomEntry {
+    pub coordinate: PomCoordinate
+    pub xml: str
+}
+
+pub enum PomBackend {
+    Memory { entries: Vec<MemoryPomEntry> }
+    Maven { resolver: light_cljs.maven_resolver.MavenResolver }
+}
+
+priv fn fetch_from_backend(
+    backend: PomBackend,
+    coord: PomCoordinate
+) -> FetchedPom needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PomError } {
+    match backend {
+        .Memory { entries } => {
+            for i in 0..entries.len() {
+                if entries[i].coordinate == coord {
+                    return FetchedPom { xml: entries[i].xml.clone(), path: .None }
+                }
+            }
+            fail .Fetch {
+                coordinate: coord.clone_coord()
+                source: .NotFound {
+                    library: coord.library.clone_lib()
+                    version: coord.version.clone()
+                    kind: .Pom
+                    attempts: []
+                    invalid_m2: .None
+                }
+            }
+        }
+        .Maven { resolver } => {
+            let art = resolver.fetch_pom(coord.library, coord.version) catch {
+                src => fail .Fetch { coordinate: coord.clone_coord(), source: move src }
+            }
+            read_cached_pom_artifact(art, coord)?
+        }
+    }
+}
+
+priv fn read_cached_pom_artifact(
+    artifact: light_cljs.maven_resolver.CachedArtifact,
+    coord: PomCoordinate
+) -> FetchedPom needs { std.sys.Fs } fails { PomError } {
+    let bytes = std.sys.Fs.read(artifact.path) catch {
+        err => fail .Io {
+            coordinate: .Some(coord.clone_coord())
+            path: artifact.path.clone()
+            message: light_cljs.config_file.format_io_kind(err.kind)
+        }
+    }
+    let xml = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => fail .MalformedXml {
+            coordinate: .Some(coord.clone_coord())
+            path: .Some(artifact.path.clone())
+            reason: "POM file is not valid UTF-8"
+        }
+    }
+    FetchedPom { xml, path: .Some(artifact.path.clone()) }
+}
+
+pub struct PomResolver {
+    raw_cache: Vec<(PomCoordinate, RawPom, Option<str>)>
+    effective_cache: Vec<(PomCoordinate, EffectivePom)>
+}
+
+pub fn PomResolver.new() -> PomResolver {
+    PomResolver { raw_cache: [], effective_cache: [] }
+}
+
+pub fn PomResolver.loaded_pom_paths(r: PomResolver) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..r.raw_cache.len() {
+        let (_, _, path) = r.raw_cache[i]
+        if path is .Some(p) { out.push(p.clone()) }
+    }
+    out.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    let dedup: Vec<str> = []
+    for i in 0..out.len() {
+        if dedup.is_empty() || dedup[dedup.len() - 1] != out[i] {
+            dedup.push(out[i].clone())
+        }
+    }
+    move dedup
+}
+
+pub fn PomResolver.resolve_with_backend(
+    mut r: PomResolver,
+    backend: PomBackend,
+    library: light_cljs.library_manifest.LibraryName,
+    version: str
+) -> EffectivePom needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PomError } {
+    let coord = PomCoordinate.new(library, version)
+    let active_boms: Vec<PomCoordinate> = []
+    r.resolve_inner(backend, coord, .None, mut active_boms, 0)?
+}
+
+pub fn PomResolver.resolve_from_cached(
+    mut r: PomResolver,
+    maven_resolver: light_cljs.maven_resolver.MavenResolver,
+    pom: light_cljs.maven_resolver.CachedArtifact
+) -> EffectivePom needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PomError } {
+    let coord = PomCoordinate.new(pom.provenance.library, pom.provenance.version)
+    if r.get_effective(coord) is .Some(cached) {
+        return move cached
+    }
+    let fetched = read_cached_pom_artifact(pom, coord)?
+    let backend = PomBackend.Maven { resolver: maven_resolver.clone_resolver() }
+    let active_boms: Vec<PomCoordinate> = []
+    r.resolve_inner(backend, coord, .Some(move fetched), mut active_boms, 0)?
+}
+
+priv fn PomResolver.get_raw(r: PomResolver, coord: PomCoordinate) -> Option<(RawPom, Option<str>)> {
+    for i in 0..r.raw_cache.len() {
+        let (c, p, path) = r.raw_cache[i]
+        if c == coord { return .Some((clone_raw_pom(p), clone_opt_str(path))) }
+    }
+    .None
+}
+
+priv fn PomResolver.get_effective(r: PomResolver, coord: PomCoordinate) -> Option<EffectivePom> {
+    for i in 0..r.effective_cache.len() {
+        let (c, ep) = r.effective_cache[i]
+        if c == coord { return .Some(clone_effective_pom(ep)) }
+    }
+    .None
+}
+
+priv fn PomResolver.load_raw(
+    mut r: PomResolver,
+    backend: PomBackend,
+    coord: PomCoordinate,
+    prefetched: Option<FetchedPom>
+) -> (RawPom, Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PomError } {
+    if r.get_raw(coord) is .Some(cached) { return move cached }
+    let fetched = match prefetched {
+        .Some(f) => FetchedPom { xml: f.xml.clone(), path: clone_opt_str(f.path) }
+        .None => fetch_from_backend(backend, coord)?
+    }
+    let raw = parse_pom_str_with_context(fetched.xml, .Some(coord.clone_coord()), fetched.path)?
+    let ret = (clone_raw_pom(raw), clone_opt_str(fetched.path))
+    r.raw_cache.push((coord.clone_coord(), move raw, move fetched.path))
+    move ret
+}
+
+priv fn PomResolver.resolve_inner(
+    mut r: PomResolver,
+    backend: PomBackend,
+    target_coord: PomCoordinate,
+    prefetched: Option<FetchedPom>,
+    mut active_boms: Vec<PomCoordinate>,
+    bom_depth: u64
+) -> EffectivePom needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PomError } {
+    if r.get_effective(target_coord) is .Some(cached) { return move cached }
+
+    let chain_coords: Vec<PomCoordinate> = []
+    let chain_poms: Vec<(RawPom, Option<str>)> = []
+    let current_coord = target_coord.clone_coord()
+    let current_prefetched: Option<FetchedPom> = match prefetched {
+        .Some(f) => .Some(FetchedPom { xml: f.xml.clone(), path: clone_opt_str(f.path) })
+        .None => .None
+    }
+
+    loop {
+        for i in 0..chain_coords.len() {
+            if chain_coords[i] == current_coord {
+                let cycle: Vec<PomCoordinate> = []
+                for j in i..chain_coords.len() { cycle.push(chain_coords[j].clone_coord()) }
+                cycle.push(current_coord.clone_coord())
+                fail .ParentCycle { cycle }
+            }
+        }
+        if chain_coords.len() > MAX_PARENT_DEPTH {
+            fail .InheritanceDepthExceeded { coordinate: current_coord, max_depth: MAX_PARENT_DEPTH }
+        }
+        let pref = std.mem.replace(mut current_prefetched, .None)
+        let (raw, path) = r.load_raw(backend, current_coord, pref)?
+        validate_raw_pom_basics(current_coord, raw)?
+        let next_parent: Option<PomCoordinate> = match raw.parent {
+            .Some(par) => .Some(parse_parent_coordinate(current_coord, par)?)
+            .None => .None
+        }
+        chain_coords.push(current_coord.clone_coord())
+        chain_poms.push((move raw, move path))
+        match next_parent {
+            .Some(parent_coord) => {
+                for i in 0..active_boms.len() {
+                    if active_boms[i] == parent_coord {
+                        let cycle: Vec<PomCoordinate> = []
+                        for j in i..active_boms.len() { cycle.push(active_boms[j].clone_coord()) }
+                        cycle.push(parent_coord.clone_coord())
+                        fail .BomCycle { cycle }
+                    }
+                }
+                current_coord = move parent_coord
+            }
+            .None => break
+        }
+    }
+
+    for idx in 0..chain_poms.len() {
+        let (raw, _) = chain_poms[idx]
+        let expected = chain_coords[idx]
+        let parent: Option<PomCoordinate> = if idx + 1 < chain_coords.len() { .Some(chain_coords[idx + 1].clone_coord()) } else { .None }
+        let gid = resolve_effective_group_id(expected, raw, parent)?
+        let aid = resolve_effective_artifact_id(expected, raw)?
+        let ver = resolve_effective_version(expected, raw, parent)?
+        if gid != expected.library.group || aid != expected.library.artifact || ver != expected.version {
+            fail .InvalidCoordinate {
+                coordinate: .Some(expected.clone_coord())
+                field: "project coordinates"
+                reason: "POM declares $gid/$aid:$ver, expected ${expected.format()}"
+            }
+        }
+    }
+
+    let (target_raw, target_path) = chain_poms[0]
+    let immediate_parent: Option<PomCoordinate> = if chain_coords.len() > 1 { .Some(chain_coords[1].clone_coord()) } else { .None }
+
+    let merged_props: Vec<(str, str)> = []
+    let ri = chain_poms.len()
+    while ri > 0 {
+        ri -= 1
+        let (rp, _) = chain_poms[ri]
+        for pi in 0..rp.properties.len() {
+            let (pk, pv) = rp.properties[pi]
+            set_kv(mut merged_props, pk, pv)
+        }
+    }
+    merged_props.sort_by({ a, b => { let (ak, _) = a; let (bk, _) = b; light_cljs.build_config.cmp_str_bytes(ak, bk) } })
+
+    let raw_packaging = target_raw.packaging ?? "jar"
+    let temp_ctx = PropertyContext {
+        coordinate: target_coord.clone_coord()
+        effective_group_id: target_coord.library.group.clone()
+        effective_artifact_id: target_coord.library.artifact.clone()
+        effective_version: target_coord.version.clone()
+        effective_packaging: raw_packaging.clone()
+        parent: clone_opt_coord(immediate_parent)
+        properties: clone_kv(merged_props.view_of())
+    }
+    let interpolated_packaging = temp_ctx.interpolate("<packaging>", raw_packaging)?
+    let packaging = parse_packaging(target_coord, interpolated_packaging)?
+
+    let prop_ctx = PropertyContext {
+        coordinate: target_coord.clone_coord()
+        effective_group_id: target_coord.library.group.clone()
+        effective_artifact_id: target_coord.library.artifact.clone()
+        effective_version: target_coord.version.clone()
+        effective_packaging: interpolated_packaging
+        parent: move immediate_parent
+        properties: clone_kv(merged_props.view_of())
+    }
+
+    let managed_table: Vec<(DependencyKey, ManagedEntry)> = []
+    let inherited_keys: Vec<DependencyKey> = []
+    let bom_imports: Vec<(light_cljs.library_manifest.LibraryName, RawDependency)> = []
+    for ci in 0..chain_poms.len() {
+        let (cp, _) = chain_poms[ci]
+        for ei in 0..cp.dependency_management.len() {
+            let entry = cp.dependency_management[ei]
+            let is_import = match entry.scope {
+                .Some(s) => eq_icase(prop_ctx.interpolate("<dependencyManagement><scope>", s)?, "import")
+                .None => false
+            }
+            if is_import {
+                let (key, library) = resolve_bom_import_key(target_coord, prop_ctx, entry)?
+                if insert_key_unique(mut inherited_keys, move key) {
+                    bom_imports.push((move library, clone_raw_dep(entry)))
+                }
+                continue
+            }
+            let .Some(mkey) = resolve_managed_key(prop_ctx, entry)? else { continue }
+            if insert_key_unique(mut inherited_keys, mkey.clone_key()) {
+                set_managed(mut managed_table, move mkey, managed_deferred(entry))
+            }
+        }
+    }
+
+    active_boms.push(target_coord.clone_coord())
+    let mgmt_res: Result<(), PomError> = try {
+        for bi in 0..bom_imports.len() {
+            let (blib, bentry) = bom_imports[bi]
+            let bom_coord = resolve_bom_import_coordinate(target_coord, prop_ctx, blib, bentry)?
+            for ai in 0..active_boms.len() {
+                if active_boms[ai] == bom_coord {
+                    let cycle: Vec<PomCoordinate> = []
+                    for aj in ai..active_boms.len() { cycle.push(active_boms[aj].clone_coord()) }
+                    cycle.push(bom_coord.clone_coord())
+                    fail .BomCycle { cycle }
+                }
+            }
+            for ci in 0..chain_coords.len() {
+                if chain_coords[ci] == bom_coord {
+                    let cycle: Vec<PomCoordinate> = []
+                    let cj = ci + 1
+                    while cj > 0 {
+                        cj -= 1
+                        cycle.push(chain_coords[cj].clone_coord())
+                    }
+                    cycle.push(bom_coord.clone_coord())
+                    fail .BomCycle { cycle }
+                }
+            }
+            if bom_depth >= MAX_BOM_DEPTH {
+                fail .InheritanceDepthExceeded { coordinate: bom_coord, max_depth: MAX_BOM_DEPTH }
+            }
+            let bom_eff = r.resolve_inner(backend, bom_coord, .None, mut active_boms, bom_depth + 1)?
+            for mi in 0..bom_eff.managed_entries.len() {
+                let (mk, mv) = bom_eff.managed_entries[mi]
+                if get_managed_idx(managed_table.view_of(), mk).is_none() {
+                    managed_table.push((clone_dep_key(mk), managed_from_pre_resolved(mv)))
+                }
+            }
+        }
+    }
+    let popped_bom = try active_boms.pop()
+    match popped_bom { .Ok(_) => (), .Err(_) => () }
+    if mgmt_res is .Err(e) { fail e }
+
+    let merged_deps_order: Vec<DependencyKey> = []
+    let merged_deps: Vec<(DependencyKey, RawDependency, Option<PomError>)> = []
+    let di = chain_poms.len()
+    while di > 0 {
+        di -= 1
+        let (rp, _) = chain_poms[di]
+        for ei in 0..rp.dependencies.len() {
+            let dep = rp.dependencies[ei]
+            let (key, deferred_err) = resolve_dependency_key(target_coord, prop_ctx, dep)?
+            let found: Option<u64> = .None
+            for fi in 0..merged_deps.len() {
+                let (fk, _, _) = merged_deps[fi]
+                if fk == key { found = .Some(fi); break }
+            }
+            match found {
+                .Some(fi) => {
+                    merged_deps[fi] = (key, clone_raw_dep(dep), move deferred_err)
+                }
+                .None => {
+                    merged_deps_order.push(key.clone_key())
+                    merged_deps.push((key, clone_raw_dep(dep), move deferred_err))
+                }
+            }
+        }
+    }
+
+    let dependencies: Vec<PomDependency> = []
+    let skipped_infra: Vec<SkippedInfrastructureDependency> = []
+
+    for oi in 0..merged_deps_order.len() {
+        let key = merged_deps_order[oi]
+        let found_idx: u64 = 0
+        for fi in 0..merged_deps.len() {
+            let (fk, _, _) = merged_deps[fi]
+            if fk == key { found_idx = fi; break }
+        }
+        let (_, raw_dep, deferred_key_err) = merged_deps[found_idx]
+        let managed_idx = get_managed_idx(managed_table.view_of(), key)
+
+        let opt_str: Option<str> = match raw_dep.optional {
+            .Some(ro) => .Some(prop_ctx.interpolate("<dependency><optional>", ro)?)
+            .None => match managed_idx {
+                .Some(mi) => {
+                    let (_, me) = managed_table[mi]
+                    match me.optional {
+                        .Some(mt) => .Some(resolve_managed_text(mt, prop_ctx, "<dependencyManagement><optional>")?)
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        if parse_optional_flag(target_coord, key, opt_str)? { continue }
+
+        let scope_str: Option<str> = match raw_dep.scope {
+            .Some(rs) => .Some(prop_ctx.interpolate("<dependency><scope>", rs)?)
+            .None => match managed_idx {
+                .Some(mi) => {
+                    let (_, me) = managed_table[mi]
+                    match me.scope {
+                        .Some(mt) => .Some(resolve_managed_text(mt, prop_ctx, "<dependencyManagement><scope>")?)
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        let scope = match parse_dependency_scope(target_coord, key, scope_str)? {
+            .Include(sc) => sc
+            .Omit => continue
+        }
+
+        let dep_lib = build_library_name(.Some(target_coord.clone_coord()), "<dependency>", key.group_id, key.artifact_id)?
+
+        if is_skipped_infrastructure(dep_lib) {
+            let best_ver: Option<str> = .None
+            if raw_dep.version is .Some(rv) {
+                match try prop_ctx.interpolate("<dependency><version>", rv) {
+                    .Ok(v) => { best_ver = .Some(v.clone()) }
+                    .Err(err) if err.is_expansion_limit() => fail clone_pom_err(err)
+                    .Err(_) => ()
+                }
+            }
+            if best_ver.is_none() {
+                if managed_idx is .Some(mi) {
+                    let (_, me) = managed_table[mi]
+                    if me.version is .Some(mt) {
+                        match try resolve_managed_text(mt, prop_ctx, "<dependencyManagement><version>") {
+                            .Ok(v) => { best_ver = .Some(v.clone()) }
+                            .Err(err) if err.is_expansion_limit() => fail clone_pom_err(err)
+                            .Err(_) => ()
+                        }
+                    }
+                }
+            }
+            skipped_infra.push(SkippedInfrastructureDependency { library: move dep_lib, version: move best_ver, scope })
+            continue
+        }
+
+        if deferred_key_err is .Some(derr) {
+            fail clone_pom_err(derr)
+        }
+        if !key.classifier.is_empty() {
+            fail .UnsupportedMetadata {
+                coordinate: target_coord.clone_coord()
+                detail: "dependency ${dep_lib.format()} uses unsupported Maven <classifier> ${dq(key.classifier)}"
+            }
+        }
+        let artifact_type = parse_active_artifact_type(target_coord, dep_lib, key.artifact_type)?
+
+        let ver_opt: Option<str> = match raw_dep.version {
+            .Some(rv) => {
+                let v = prop_ctx.interpolate("<dependency><version>", rv)?
+                if v.is_empty() { .None } else { .Some(move v) }
+            }
+            .None => match managed_idx {
+                .Some(mi) => {
+                    let (_, me) = managed_table[mi]
+                    match me.version {
+                        .Some(mt) => {
+                            let v = resolve_managed_text(mt, prop_ctx, "<dependencyManagement><version>")?
+                            if v.is_empty() { .None } else { .Some(move v) }
+                        }
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        let .Some(version) = ver_opt else {
+            fail .UnresolvedVersion { coordinate: target_coord.clone_coord(), dependency: move dep_lib }
+        }
+        validate_pom_dependency_version(target_coord, dep_lib, version)?
+
+        let exclusions: Vec<light_cljs.library_manifest.LibraryName> = []
+        for xi in 0..raw_dep.exclusions.len() {
+            let ex = resolve_raw_exclusion(target_coord, prop_ctx, raw_dep.exclusions[xi])?
+            insert_lib_unique(mut exclusions, move ex)
+        }
+        if managed_idx is .Some(mi) {
+            let (_, me) = managed_table[mi]
+            for xi in 0..me.exclusions.len() {
+                let ex = resolve_managed_excl(me.exclusions[xi], target_coord, prop_ctx)?
+                insert_lib_unique(mut exclusions, move ex)
+            }
+        }
+        exclusions.sort_by({ a, b => light_cljs.library_manifest.cmp_library_name(a, b) })
+
+        dependencies.push(PomDependency {
+            library: move dep_lib
+            version
+            scope
+            artifact_type
+            exclusions
+        })
+    }
+
+    let resolved_managed: Vec<(DependencyKey, ResolvedManagedEntry)> = []
+    for mi in 0..managed_table.len() {
+        let (mk, mv) = managed_table[mi]
+        let rm = finalize_managed(mv, prop_ctx, target_coord)?
+        resolved_managed.push((clone_dep_key(mk), move rm))
+    }
+
+    let parent_chain: Vec<PomCoordinate> = []
+    for ci in 1..chain_coords.len() { parent_chain.push(chain_coords[ci].clone_coord()) }
+
+    let eff = EffectivePom {
+        coordinate: target_coord.clone_coord()
+        packaging
+        parent_chain
+        properties: move merged_props
+        dependencies
+        skipped_infrastructure: move skipped_infra
+        pom_path: clone_opt_str(target_path)
+        managed_entries: move resolved_managed
+    }
+    r.effective_cache.push((target_coord.clone_coord(), clone_effective_pom(eff)))
+    move eff
+}
+
+// ---------------------------------------------------------------------------
+// Resolution helpers
+
+@derive(Eq)
+priv struct DependencyKey {
+    group_id: str
+    artifact_id: str
+    artifact_type: str
+    classifier: str
+}
+
+priv fn DependencyKey.clone_key(k: DependencyKey) -> DependencyKey {
+    DependencyKey {
+        group_id: k.group_id.clone()
+        artifact_id: k.artifact_id.clone()
+        artifact_type: k.artifact_type.clone()
+        classifier: k.classifier.clone()
+    }
+}
+
+priv fn clone_dep_key(k: DependencyKey) -> DependencyKey { k.clone_key() }
+
+priv fn insert_key_unique(mut xs: Vec<DependencyKey>, move k: DependencyKey) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == k { return false }
+    }
+    xs.push(move k)
+    true
+}
+
+priv fn insert_lib_unique(mut xs: Vec<light_cljs.library_manifest.LibraryName>, move l: light_cljs.library_manifest.LibraryName) {
+    for i in 0..xs.len() {
+        if xs[i] == l { return }
+    }
+    xs.push(move l)
+}
+
+priv fn set_kv(mut xs: Vec<(str, str)>, k: str, v: str) {
+    for i in 0..xs.len() {
+        let (ek, _) = xs[i]
+        if ek == k {
+            xs[i] = (k.clone(), v.clone())
+            return
+        }
+    }
+    xs.push((k.clone(), v.clone()))
+}
+
+priv fn get_kv(xs: [(str, str)], k: str) -> Option<str> {
+    for i in 0..xs.len() {
+        let (ek, ev) = xs[i]
+        if ek == k { return .Some(ev.clone()) }
+    }
+    .None
+}
+
+priv fn clone_kv(xs: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..xs.len() {
+        let (k, v) = xs[i]
+        out.push((k.clone(), v.clone()))
+    }
+    move out
+}
+
+priv enum ManagedText {
+    Deferred(str)
+    PreResolved(Result<str, PomError>)
+}
+
+priv enum ManagedExclusion {
+    Deferred(RawExclusion)
+    PreResolved(Result<light_cljs.library_manifest.LibraryName, PomError>)
+}
+
+priv struct ManagedEntry {
+    version: Option<ManagedText>
+    scope: Option<ManagedText>
+    optional: Option<ManagedText>
+    exclusions: Vec<ManagedExclusion>
+}
+
+priv struct ResolvedManagedEntry {
+    version: Option<Result<str, PomError>>
+    scope: Option<Result<str, PomError>>
+    optional: Option<Result<str, PomError>>
+    exclusions: Vec<Result<light_cljs.library_manifest.LibraryName, PomError>>
+}
+
+priv fn clone_res_str_err(r: Result<str, PomError>) -> Result<str, PomError> {
+    match r {
+        .Ok(s) => .Ok(s.clone())
+        .Err(e) => .Err(clone_pom_err(e))
+    }
+}
+
+priv fn clone_res_lib_err(r: Result<light_cljs.library_manifest.LibraryName, PomError>) -> Result<light_cljs.library_manifest.LibraryName, PomError> {
+    match r {
+        .Ok(l) => .Ok(l.clone_lib())
+        .Err(e) => .Err(clone_pom_err(e))
+    }
+}
+
+priv fn clone_resolved_managed(rm: ResolvedManagedEntry) -> ResolvedManagedEntry {
+    let excls: Vec<Result<light_cljs.library_manifest.LibraryName, PomError>> = []
+    for i in 0..rm.exclusions.len() { excls.push(clone_res_lib_err(rm.exclusions[i])) }
+    ResolvedManagedEntry {
+        version: match rm.version { .Some(v) => .Some(clone_res_str_err(v)), .None => .None }
+        scope: match rm.scope { .Some(v) => .Some(clone_res_str_err(v)), .None => .None }
+        optional: match rm.optional { .Some(v) => .Some(clone_res_str_err(v)), .None => .None }
+        exclusions: move excls
+    }
+}
+
+priv fn managed_deferred(raw: RawDependency) -> ManagedEntry {
+    let excls: Vec<ManagedExclusion> = []
+    for i in 0..raw.exclusions.len() { excls.push(.Deferred(clone_raw_excl(raw.exclusions[i]))) }
+    ManagedEntry {
+        version: match raw.version { .Some(v) => .Some(.Deferred(v.clone())), .None => .None }
+        scope: match raw.scope { .Some(v) => .Some(.Deferred(v.clone())), .None => .None }
+        optional: match raw.optional { .Some(v) => .Some(.Deferred(v.clone())), .None => .None }
+        exclusions: move excls
+    }
+}
+
+priv fn managed_from_pre_resolved(rm: ResolvedManagedEntry) -> ManagedEntry {
+    let excls: Vec<ManagedExclusion> = []
+    for i in 0..rm.exclusions.len() { excls.push(.PreResolved(clone_res_lib_err(rm.exclusions[i]))) }
+    ManagedEntry {
+        version: match rm.version { .Some(v) => .Some(.PreResolved(clone_res_str_err(v))), .None => .None }
+        scope: match rm.scope { .Some(v) => .Some(.PreResolved(clone_res_str_err(v))), .None => .None }
+        optional: match rm.optional { .Some(v) => .Some(.PreResolved(clone_res_str_err(v))), .None => .None }
+        exclusions: move excls
+    }
+}
+
+priv fn resolve_managed_text(mt: ManagedText, ctx: PropertyContext, field: str) -> str fails { PomError } {
+    match mt {
+        .Deferred(raw) => ctx.interpolate(field, raw)?
+        .PreResolved(.Ok(v)) => v.clone()
+        .PreResolved(.Err(e)) => fail clone_pom_err(e)
+    }
+}
+
+priv fn resolve_managed_excl(
+    mx: ManagedExclusion,
+    coord: PomCoordinate,
+    ctx: PropertyContext
+) -> light_cljs.library_manifest.LibraryName fails { PomError } {
+    match mx {
+        .Deferred(raw) => resolve_raw_exclusion(coord, ctx, raw)?
+        .PreResolved(.Ok(l)) => l.clone_lib()
+        .PreResolved(.Err(e)) => fail clone_pom_err(e)
+    }
+}
+
+priv fn finalize_opt_text(
+    opt: Option<ManagedText>,
+    ctx: PropertyContext,
+    field: str
+) -> Option<Result<str, PomError>> fails { PomError } {
+    match opt {
+        .None => .None
+        .Some(mt) => {
+            let r = try resolve_managed_text(mt, ctx, field)
+            match r {
+                .Err(e) if e.is_expansion_limit() => fail e
+                other => .Some(move other)
+            }
+        }
+    }
+}
+
+priv fn finalize_managed(
+    me: ManagedEntry,
+    ctx: PropertyContext,
+    coord: PomCoordinate
+) -> ResolvedManagedEntry fails { PomError } {
+    let version = finalize_opt_text(me.version, ctx, "<dependencyManagement><version>")?
+    let scope = finalize_opt_text(me.scope, ctx, "<dependencyManagement><scope>")?
+    let optional = finalize_opt_text(me.optional, ctx, "<dependencyManagement><optional>")?
+    let excls: Vec<Result<light_cljs.library_manifest.LibraryName, PomError>> = []
+    for i in 0..me.exclusions.len() {
+        let r = try resolve_managed_excl(me.exclusions[i], coord, ctx)
+        match r {
+            .Err(e) if e.is_expansion_limit() => fail e
+            other => excls.push(move other)
+        }
+    }
+    ResolvedManagedEntry { version, scope, optional, exclusions: move excls }
+}
+
+priv fn get_managed_idx(xs: [(DependencyKey, ManagedEntry)], key: DependencyKey) -> Option<u64> {
+    for i in 0..xs.len() {
+        let (ek, _) = xs[i]
+        if ek == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn set_managed(mut xs: Vec<(DependencyKey, ManagedEntry)>, move key: DependencyKey, move entry: ManagedEntry) {
+    for i in 0..xs.len() {
+        let (ek, _) = xs[i]
+        if ek == key {
+            xs[i] = (move key, move entry)
+            return
+        }
+    }
+    xs.push((move key, move entry))
+}
+
+priv struct PropertyContext {
+    coordinate: PomCoordinate
+    effective_group_id: str
+    effective_artifact_id: str
+    effective_version: str
+    effective_packaging: str
+    parent: Option<PomCoordinate>
+    properties: Vec<(str, str)>
+}
+
+priv fn PropertyContext.lookup(ctx: PropertyContext, key: str) -> Option<str> {
+    match key {
+        "project.groupId" | "pom.groupId" => return .Some(ctx.effective_group_id.clone())
+        "project.artifactId" | "pom.artifactId" => return .Some(ctx.effective_artifact_id.clone())
+        "project.version" | "pom.version" => return .Some(ctx.effective_version.clone())
+        "project.packaging" | "pom.packaging" => return .Some(ctx.effective_packaging.clone())
+        "project.parent.groupId" | "pom.parent.groupId" | "parent.groupId" =>
+            return match ctx.parent { .Some(p) => .Some(p.library.group.clone()), .None => .None }
+        "project.parent.artifactId" | "pom.parent.artifactId" | "parent.artifactId" =>
+            return match ctx.parent { .Some(p) => .Some(p.library.artifact.clone()), .None => .None }
+        "project.parent.version" | "pom.parent.version" | "parent.version" =>
+            return match ctx.parent { .Some(p) => .Some(p.version.clone()), .None => .None }
+        _ => ()
+    }
+    if get_kv(ctx.properties.view_of(), key) is .Some(v) { return .Some(move v) }
+    match key {
+        "groupId" => .Some(ctx.effective_group_id.clone())
+        "artifactId" => .Some(ctx.effective_artifact_id.clone())
+        "version" => .Some(ctx.effective_version.clone())
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv struct InterpolationBudget {
+    max_bytes: u64
+    max_expansions: u64
+    expansions: u64
+}
+
+priv fn InterpolationBudget.default() -> InterpolationBudget {
+    InterpolationBudget {
+        max_bytes: MAX_INTERPOLATION_BYTES
+        max_expansions: MAX_INTERPOLATION_EXPANSIONS
+        expansions: 0
+    }
+}
+
+priv fn InterpolationBudget.record_expansion(
+    mut b: InterpolationBudget,
+    coord: PomCoordinate,
+    field: str,
+    prop: str
+) fails { PomError } {
+    b.expansions += 1
+    if b.expansions > b.max_expansions {
+        fail .PropertyExpansionLimitExceeded {
+            coordinate: coord.clone_coord()
+            field: field.clone()
+            property: .Some(truncate_for_error(prop, MAX_ERROR_PROPERTY_NAME_BYTES))
+            max_bytes: b.max_bytes
+            max_expansions: b.max_expansions
+            reason: "property expansion count exceeds ${b.max_expansions}"
+        }
+    }
+}
+
+priv fn InterpolationBudget.push_bounded(
+    b: InterpolationBudget,
+    coord: PomCoordinate,
+    field: str,
+    chunk: str,
+    prop: Option<str>,
+    mut out: std.bytes.Bytes
+) fails { PomError } {
+    let cb: [u8] = chunk
+    if cb.len() > b.max_bytes || out.len() > b.max_bytes - cb.len() {
+        fail .PropertyExpansionLimitExceeded {
+            coordinate: coord.clone_coord()
+            field: field.clone()
+            property: match prop { .Some(p) => .Some(truncate_for_error(p, MAX_ERROR_PROPERTY_NAME_BYTES)), .None => .None }
+            max_bytes: b.max_bytes
+            max_expansions: b.max_expansions
+            reason: "expanded value exceeds ${b.max_bytes} bytes"
+        }
+    }
+    out.push_bytes(cb)
+}
+
+priv fn truncate_for_error(value: str, max_bytes: u64) -> str {
+    let vb: [u8] = value
+    if vb.len() <= max_bytes { return value.clone() }
+    let end = value.floor_char_boundary(max_bytes)
+    let prefix = std.text.from_utf8_slice(vb[0..end]) catch {
+        std.Malformed { .. } => return "<invalid-utf8>..."
+    }
+    "$prefix..."
+}
+
+priv fn find_substr_from(hay: str, from: u64, needle: str) -> Option<u64> {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.is_empty() { return .Some(from) }
+    if from + nb.len() > hb.len() { return .None }
+    let limit = hb.len() - nb.len() + 1
+    for i in from..limit {
+        let ok = for j in 0..nb.len() {
+            if hb[i + j] != nb[j] { break false }
+        } else { true }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn slice_str(s: str, a: u64, b: u64) -> str {
+    let sb: [u8] = s
+    std.text.from_utf8_slice(sb[a..b]) catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn PropertyContext.interpolate(ctx: PropertyContext, field: str, input: str) -> str fails { PomError } {
+    let budget = InterpolationBudget.default()
+    if !input.contains("$${") {
+        let ib: [u8] = input
+        if ib.len() > budget.max_bytes {
+            fail .PropertyExpansionLimitExceeded {
+                coordinate: ctx.coordinate.clone_coord()
+                field: field.clone()
+                property: .None
+                max_bytes: budget.max_bytes
+                max_expansions: budget.max_expansions
+                reason: "expanded value exceeds ${budget.max_bytes} bytes"
+            }
+        }
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<str> = []
+    ctx.interpolate_into(field, input, mut stack, mut budget, mut out)?
+    out.to_str() ?? ""
+}
+
+priv fn PropertyContext.interpolate_into(
+    ctx: PropertyContext,
+    field: str,
+    input: str,
+    mut stack: Vec<str>,
+    mut budget: InterpolationBudget,
+    mut out: std.bytes.Bytes
+) fails { PomError } {
+    let last_prop: Option<str> = if stack.is_empty() { .None } else { .Some(stack[stack.len() - 1].clone()) }
+    if !input.contains("$${") {
+        budget.push_bounded(ctx.coordinate, field, input, last_prop, mut out)?
+        return
+    }
+    let pos: u64 = 0
+    let ilen = input.len()
+    while pos < ilen {
+        let .Some(start) = find_substr_from(input, pos, "$${") else {
+            let cur_prop: Option<str> = if stack.is_empty() { .None } else { .Some(stack[stack.len() - 1].clone()) }
+            budget.push_bounded(ctx.coordinate, field, slice_str(input, pos, ilen), cur_prop, mut out)?
+            return
+        }
+        if start > pos {
+            let cur_prop: Option<str> = if stack.is_empty() { .None } else { .Some(stack[stack.len() - 1].clone()) }
+            budget.push_bounded(ctx.coordinate, field, slice_str(input, pos, start), cur_prop, mut out)?
+        }
+        let after_open = start + 2
+        let .Some(end) = find_substr_from(input, after_open, "}") else {
+            fail .UnresolvedProperty {
+                coordinate: ctx.coordinate.clone_coord()
+                field: field.clone()
+                property: truncate_for_error(slice_str(input, after_open, ilen), MAX_ERROR_PROPERTY_NAME_BYTES)
+            }
+        }
+        let prop_name = slice_str(input, after_open, end)
+        if prop_name.is_empty() {
+            fail .UnresolvedProperty {
+                coordinate: ctx.coordinate.clone_coord()
+                field: field.clone()
+                property: ""
+            }
+        }
+        for i in 0..stack.len() {
+            if stack[i] == prop_name {
+                let cycle: Vec<str> = []
+                for j in i..stack.len() { cycle.push(truncate_for_error(stack[j], MAX_ERROR_PROPERTY_NAME_BYTES)) }
+                cycle.push(truncate_for_error(prop_name, MAX_ERROR_PROPERTY_NAME_BYTES))
+                fail .PropertyCycle { coordinate: ctx.coordinate.clone_coord(), cycle }
+            }
+        }
+        if stack.len() >= MAX_INTERPOLATION_DEPTH {
+            let cycle: Vec<str> = []
+            for j in 0..stack.len() { cycle.push(truncate_for_error(stack[j], MAX_ERROR_PROPERTY_NAME_BYTES)) }
+            cycle.push(truncate_for_error(prop_name, MAX_ERROR_PROPERTY_NAME_BYTES))
+            fail .PropertyCycle { coordinate: ctx.coordinate.clone_coord(), cycle }
+        }
+        let .Some(raw_val) = ctx.lookup(prop_name) else {
+            fail .UnresolvedProperty {
+                coordinate: ctx.coordinate.clone_coord()
+                field: field.clone()
+                property: truncate_for_error(prop_name, MAX_ERROR_PROPERTY_NAME_BYTES)
+            }
+        }
+        budget.record_expansion(ctx.coordinate, field, prop_name)?
+        stack.push(move prop_name)
+        ctx.interpolate_into(field, raw_val, mut stack, mut budget, mut out)?
+        let popped = try stack.pop()
+        match popped { .Ok(_) => (), .Err(_) => () }
+        pos = end + 1
+    }
+}
+
+priv fn validate_raw_pom_basics(coord: PomCoordinate, raw: RawPom) fails { PomError } {
+    if raw.model_version is .Some(mv) {
+        if mv != "4.0.0" {
+            fail .UnsupportedMetadata {
+                coordinate: coord.clone_coord()
+                detail: "unsupported <modelVersion> ${dq(mv)} (only Maven POM 4.0.0 is supported)"
+            }
+        }
+    }
+    if raw.has_relocation {
+        fail .UnsupportedMetadata {
+            coordinate: coord.clone_coord()
+            detail: "<distributionManagement><relocation> is not supported"
+        }
+    }
+    if !raw.unsupported_active_profiles.is_empty() {
+        fail .UnsupportedMetadata {
+            coordinate: coord.clone_coord()
+            detail: "active-by-default Maven profile ${dq(raw.unsupported_active_profiles[0])} declaring dependencies, dependencyManagement, or properties is not supported"
+        }
+    }
+}
+
+priv fn extract_property_name(value: str) -> Option<str> {
+    let .Some(start) = find_substr_from(value, 0, "$${") else { return .None }
+    let after = start + 2
+    match find_substr_from(value, after, "}") {
+        .Some(end) => .Some(slice_str(value, after, end))
+        .None => .Some(slice_str(value, after, value.len()))
+    }
+}
+
+priv fn parse_parent_coordinate(child_coord: PomCoordinate, parent: RawParent) -> PomCoordinate fails { PomError } {
+    let .Some(gid) = parent.group_id else {
+        fail .InvalidCoordinate { coordinate: .Some(child_coord.clone_coord()), field: "<parent><groupId>", reason: "missing <groupId> in <parent>" }
+    }
+    let .Some(aid) = parent.artifact_id else {
+        fail .InvalidCoordinate { coordinate: .Some(child_coord.clone_coord()), field: "<parent><artifactId>", reason: "missing <artifactId> in <parent>" }
+    }
+    let .Some(ver) = parent.version else {
+        fail .InvalidCoordinate { coordinate: .Some(child_coord.clone_coord()), field: "<parent><version>", reason: "missing <version> in <parent>" }
+    }
+    let fields: [(str, str)] = [("<parent><groupId>", gid.clone()), ("<parent><artifactId>", aid.clone()), ("<parent><version>", ver.clone())]
+    for i in 0..fields.len() {
+        let (fl, val) = fields[i]
+        if extract_property_name(val) is .Some(prop) {
+            fail .UnresolvedProperty { coordinate: child_coord.clone_coord(), field: fl.clone(), property: prop }
+        }
+    }
+    let library = build_library_name(.Some(child_coord.clone_coord()), "<parent>", gid, aid)?
+    validate_pom_dependency_version(child_coord, library, ver)?
+    PomCoordinate.new(library, ver)
+}
+
+priv fn resolve_effective_group_id(coord: PomCoordinate, raw: RawPom, immediate_parent: Option<PomCoordinate>) -> str fails { PomError } {
+    if raw.group_id is .Some(rg) {
+        let res = substitute_parent_refs(coord, "<groupId>", rg, immediate_parent)?
+        if !res.is_empty() { return move res }
+    }
+    if immediate_parent is .Some(p) { return p.library.group.clone() }
+    fail .InvalidCoordinate { coordinate: .Some(coord.clone_coord()), field: "<groupId>", reason: "POM has neither <groupId> nor <parent>" }
+}
+
+priv fn resolve_effective_artifact_id(coord: PomCoordinate, raw: RawPom) -> str fails { PomError } {
+    let .Some(aid) = raw.artifact_id else {
+        fail .InvalidCoordinate { coordinate: .Some(coord.clone_coord()), field: "<artifactId>", reason: "POM is missing <artifactId>" }
+    }
+    if extract_property_name(aid) is .Some(prop) {
+        fail .UnresolvedProperty { coordinate: coord.clone_coord(), field: "<artifactId>", property: prop }
+    }
+    aid.clone()
+}
+
+priv fn resolve_effective_version(coord: PomCoordinate, raw: RawPom, immediate_parent: Option<PomCoordinate>) -> str fails { PomError } {
+    if raw.version is .Some(rv) {
+        let res = substitute_parent_refs(coord, "<version>", rv, immediate_parent)?
+        if !res.is_empty() { return move res }
+    }
+    if immediate_parent is .Some(p) { return p.version.clone() }
+    fail .InvalidCoordinate { coordinate: .Some(coord.clone_coord()), field: "<version>", reason: "POM has neither <version> nor <parent>" }
+}
+
+priv fn substitute_parent_refs(coord: PomCoordinate, field: str, input: str, parent: Option<PomCoordinate>) -> str fails { PomError } {
+    let budget = InterpolationBudget.default()
+    if !input.contains("$${") {
+        let ib: [u8] = input
+        if ib.len() > budget.max_bytes {
+            fail .PropertyExpansionLimitExceeded {
+                coordinate: coord.clone_coord()
+                field: field.clone()
+                property: .None
+                max_bytes: budget.max_bytes
+                max_expansions: budget.max_expansions
+                reason: "expanded value exceeds ${budget.max_bytes} bytes"
+            }
+        }
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let ilen = input.len()
+    while pos < ilen {
+        let .Some(start) = find_substr_from(input, pos, "$${") else {
+            budget.push_bounded(coord, field, slice_str(input, pos, ilen), .None, mut out)?
+            break
+        }
+        if start > pos {
+            budget.push_bounded(coord, field, slice_str(input, pos, start), .None, mut out)?
+        }
+        let after = start + 2
+        let .Some(end) = find_substr_from(input, after, "}") else {
+            fail .UnresolvedProperty {
+                coordinate: coord.clone_coord()
+                field: field.clone()
+                property: truncate_for_error(slice_str(input, after, ilen), MAX_ERROR_PROPERTY_NAME_BYTES)
+            }
+        }
+        let key = slice_str(input, after, end)
+        let val_opt: Option<str> = match key {
+            "project.parent.groupId" | "pom.parent.groupId" | "parent.groupId" =>
+                match parent { .Some(p) => .Some(p.library.group.clone()), .None => .None }
+            "project.parent.artifactId" | "pom.parent.artifactId" | "parent.artifactId" =>
+                match parent { .Some(p) => .Some(p.library.artifact.clone()), .None => .None }
+            "project.parent.version" | "pom.parent.version" | "parent.version" =>
+                match parent { .Some(p) => .Some(p.version.clone()), .None => .None }
+            _ => .None
+        }
+        let .Some(val) = val_opt else {
+            fail .UnresolvedProperty {
+                coordinate: coord.clone_coord()
+                field: field.clone()
+                property: truncate_for_error(key, MAX_ERROR_PROPERTY_NAME_BYTES)
+            }
+        }
+        budget.record_expansion(coord, field, key)?
+        budget.push_bounded(coord, field, val, .Some(key), mut out)?
+        pos = end + 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_packaging(coord: PomCoordinate, raw: str) -> PomPackaging fails { PomError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || eq_icase(trimmed, "jar") || eq_icase(trimmed, "bundle") {
+        .Jar
+    } else if eq_icase(trimmed, "pom") {
+        .Pom
+    } else {
+        fail .UnsupportedMetadata {
+            coordinate: coord.clone_coord()
+            detail: "unsupported Maven <packaging> ${dq(trimmed)}"
+        }
+    }
+}
+
+priv fn resolve_managed_key(ctx: PropertyContext, entry: RawDependency) -> Option<DependencyKey> fails { PomError } {
+    let .Some(rg) = entry.group_id else { return .None }
+    let .Some(ra) = entry.artifact_id else { return .None }
+    let group_id = ctx.interpolate("<dependencyManagement><groupId>", rg)?
+    let artifact_id = ctx.interpolate("<dependencyManagement><artifactId>", ra)?
+    if group_id.is_empty() || artifact_id.is_empty() { return .None }
+    let artifact_type: str = match entry.artifact_type {
+        .Some(t) => {
+            let r = try ctx.interpolate("<dependencyManagement><type>", t)
+            match r {
+                .Ok(res) if !res.is_empty() => lower(res)
+                .Ok(_) => "jar"
+                .Err(err) if err.is_expansion_limit() => fail clone_pom_err(err)
+                .Err(_) => return .None
+            }
+        }
+        .None => "jar"
+    }
+    let classifier: str = match entry.classifier {
+        .Some(c) => {
+            let r = try ctx.interpolate("<dependencyManagement><classifier>", c)
+            match r {
+                .Ok(res) => res.clone()
+                .Err(err) if err.is_expansion_limit() => fail clone_pom_err(err)
+                .Err(_) => return .None
+            }
+        }
+        .None => ""
+    }
+    .Some(DependencyKey { group_id, artifact_id, artifact_type, classifier })
+}
+
+priv fn resolve_dependency_key(coord: PomCoordinate, ctx: PropertyContext, dep: RawDependency) -> (DependencyKey, Option<PomError>) fails { PomError } {
+    let .Some(rg) = dep.group_id else {
+        fail .InvalidCoordinate { coordinate: .Some(coord.clone_coord()), field: "<dependency><groupId>", reason: "dependency is missing <groupId>" }
+    }
+    let .Some(ra) = dep.artifact_id else {
+        fail .InvalidCoordinate { coordinate: .Some(coord.clone_coord()), field: "<dependency><artifactId>", reason: "dependency is missing <artifactId>" }
+    }
+    let group_id = ctx.interpolate("<dependency><groupId>", rg)?
+    let artifact_id = ctx.interpolate("<dependency><artifactId>", ra)?
+    let deferred_err: Option<PomError> = .None
+    let artifact_type: str = match dep.artifact_type {
+        .Some(t) => {
+            let r = try ctx.interpolate("<dependency><type>", t)
+            match r {
+                .Ok(res) if !res.is_empty() => lower(res)
+                .Ok(_) => "jar"
+                .Err(err) if err.is_expansion_limit() => fail clone_pom_err(err)
+                .Err(err) => {
+                    deferred_err = .Some(clone_pom_err(err))
+                    lower(t)
+                }
+            }
+        }
+        .None => "jar"
+    }
+    let classifier: str = match dep.classifier {
+        .Some(c) => {
+            let r = try ctx.interpolate("<dependency><classifier>", c)
+            match r {
+                .Ok(res) => res.clone()
+                .Err(err) if err.is_expansion_limit() => fail clone_pom_err(err)
+                .Err(err) => {
+                    if deferred_err.is_none() { deferred_err = .Some(clone_pom_err(err)) }
+                    c.clone()
+                }
+            }
+        }
+        .None => ""
+    }
+    (DependencyKey { group_id, artifact_id, artifact_type, classifier }, move deferred_err)
+}
+
+priv fn resolve_bom_import_key(
+    coord: PomCoordinate,
+    ctx: PropertyContext,
+    entry: RawDependency
+) -> (DependencyKey, light_cljs.library_manifest.LibraryName) fails { PomError } {
+    let artifact_type = match entry.artifact_type {
+        .Some(t) => ctx.interpolate("<dependencyManagement><type>", t)?
+        .None => "jar"
+    }
+    if !eq_icase(artifact_type, "pom") {
+        fail .UnsupportedMetadata {
+            coordinate: coord.clone_coord()
+            detail: "<scope>import</scope> in <dependencyManagement> requires <type>pom</type>, got ${dq(artifact_type)}"
+        }
+    }
+    if entry.classifier is .Some(rc) {
+        let classifier = ctx.interpolate("<dependencyManagement><classifier>", rc)?
+        if !classifier.is_empty() {
+            fail .UnsupportedMetadata {
+                coordinate: coord.clone_coord()
+                detail: "BOM import in <dependencyManagement> does not support <classifier> ${dq(classifier)}"
+            }
+        }
+    }
+    let .Some(rg) = entry.group_id else {
+        fail .InvalidCoordinate { coordinate: .Some(coord.clone_coord()), field: "<dependencyManagement><groupId>", reason: "BOM import is missing <groupId>" }
+    }
+    let .Some(ra) = entry.artifact_id else {
+        fail .InvalidCoordinate { coordinate: .Some(coord.clone_coord()), field: "<dependencyManagement><artifactId>", reason: "BOM import is missing <artifactId>" }
+    }
+    let group_id = ctx.interpolate("<dependencyManagement><groupId>", rg)?
+    let artifact_id = ctx.interpolate("<dependencyManagement><artifactId>", ra)?
+    let library = build_library_name(.Some(coord.clone_coord()), "<dependencyManagement> BOM import", group_id, artifact_id)?
+    (DependencyKey { group_id, artifact_id, artifact_type: "pom", classifier: "" }, move library)
+}
+
+priv fn resolve_bom_import_coordinate(
+    coord: PomCoordinate,
+    ctx: PropertyContext,
+    library: light_cljs.library_manifest.LibraryName,
+    entry: RawDependency
+) -> PomCoordinate fails { PomError } {
+    let .Some(rv) = entry.version else {
+        fail .UnresolvedVersion { coordinate: coord.clone_coord(), dependency: library.clone_lib() }
+    }
+    let version = ctx.interpolate("<dependencyManagement><version>", rv)?
+    if version.is_empty() {
+        fail .UnresolvedVersion { coordinate: coord.clone_coord(), dependency: library.clone_lib() }
+    }
+    validate_pom_dependency_version(coord, library, version)?
+    PomCoordinate.new(library, version)
+}
+
+priv fn parse_optional_flag(coord: PomCoordinate, key: DependencyKey, raw: Option<str>) -> bool fails { PomError } {
+    match raw {
+        .None => false
+        .Some(r) => {
+            let t = r.trim()
+            if t.is_empty() || eq_icase(t, "false") { false }
+            else if eq_icase(t, "true") { true }
+            else {
+                fail .UnsupportedMetadata {
+                    coordinate: coord.clone_coord()
+                    detail: "invalid <optional> value ${dq(t)} on dependency ${key.group_id}/${key.artifact_id}"
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum ScopeDecision {
+    Include(PomDependencyScope)
+    Omit
+}
+
+priv fn parse_dependency_scope(coord: PomCoordinate, key: DependencyKey, raw: Option<str>) -> ScopeDecision fails { PomError } {
+    let trimmed = match raw { .Some(r) => r.trim(), .None => "" }
+    if trimmed.is_empty() || eq_icase(trimmed, "compile") {
+        .Include(.Compile)
+    } else if eq_icase(trimmed, "runtime") {
+        .Include(.Runtime)
+    } else if eq_icase(trimmed, "test") || eq_icase(trimmed, "provided") {
+        .Omit
+    } else {
+        fail .UnsupportedMetadata {
+            coordinate: coord.clone_coord()
+            detail: "unsupported Maven <scope> ${dq(trimmed)} on dependency ${key.group_id}/${key.artifact_id}"
+        }
+    }
+}
+
+priv fn parse_active_artifact_type(
+    coord: PomCoordinate,
+    library: light_cljs.library_manifest.LibraryName,
+    artifact_type: str
+) -> PomArtifactType fails { PomError } {
+    if artifact_type.is_empty() || eq_icase(artifact_type, "jar") {
+        .Jar
+    } else if eq_icase(artifact_type, "pom") {
+        let pom_q = dq("pom")
+        fail .UnsupportedMetadata {
+            coordinate: coord.clone_coord()
+            detail: "dependency ${library.format()} uses unsupported non-import Maven <type> $pom_q (only JAR dependencies and <dependencyManagement> <scope>import</scope> BOMs are supported)"
+        }
+    } else {
+        fail .UnsupportedMetadata {
+            coordinate: coord.clone_coord()
+            detail: "dependency ${library.format()} uses unsupported Maven <type> ${dq(artifact_type)}"
+        }
+    }
+}
+
+priv fn build_library_name(
+    coord: Option<PomCoordinate>,
+    field: str,
+    group_id: str,
+    artifact_id: str
+) -> light_cljs.library_manifest.LibraryName fails { PomError } {
+    if group_id.is_empty() || artifact_id.is_empty() {
+        fail .InvalidCoordinate { coordinate: clone_opt_coord(coord), field: field.clone(), reason: "groupId and artifactId must not be empty" }
+    }
+    if group_id.contains("*") || artifact_id.contains("*") {
+        fail .InvalidCoordinate {
+            coordinate: clone_opt_coord(coord)
+            field: field.clone()
+            reason: "wildcards are not allowed in coordinate $group_id/$artifact_id"
+        }
+    }
+    let combined = "$group_id/$artifact_id"
+    match light_cljs.library_manifest.LibraryName.parse(combined) {
+        .Some(lib) => move lib
+        .None => fail .InvalidCoordinate {
+            coordinate: clone_opt_coord(coord)
+            field: field.clone()
+            reason: "invalid Maven library coordinate ${dq(combined)}"
+        }
+    }
+}
+
+priv fn validate_pom_dependency_version(
+    coord: PomCoordinate,
+    target: light_cljs.library_manifest.LibraryName,
+    version: str
+) fails { PomError } {
+    if extract_property_name(version) is .Some(prop) {
+        fail .UnresolvedProperty {
+            coordinate: coord.clone_coord()
+            field: "version of ${target.format()}"
+            property: prop
+        }
+    }
+    if version.contains("*") {
+        fail .UnsupportedVersion {
+            coordinate: coord.clone_coord()
+            target: target.clone_lib()
+            version: version.clone()
+            reason: "wildcards are not exact Maven release versions"
+        }
+    }
+    light_cljs.maven_resolver.validate_maven_coordinate(target, version) catch {
+        light_cljs.maven_resolver.MavenResolveError.UnsupportedDynamicVersion { reason, .. } => fail .UnsupportedVersion {
+            coordinate: coord.clone_coord(), target: target.clone_lib(), version: version.clone(), reason
+        }
+        light_cljs.maven_resolver.MavenResolveError.InvalidCoordinate { reason, .. } => fail .UnsupportedVersion {
+            coordinate: coord.clone_coord(), target: target.clone_lib(), version: version.clone(), reason
+        }
+        other => fail .UnsupportedVersion {
+            coordinate: coord.clone_coord(), target: target.clone_lib(), version: version.clone(), reason: other.format()
+        }
+    }
+}
+
+priv fn resolve_raw_exclusion(
+    coord: PomCoordinate,
+    ctx: PropertyContext,
+    raw: RawExclusion
+) -> light_cljs.library_manifest.LibraryName fails { PomError } {
+    let .Some(rg) = raw.group_id else {
+        fail .InvalidCoordinate { coordinate: .Some(coord.clone_coord()), field: "<exclusion><groupId>", reason: "exclusion is missing <groupId>" }
+    }
+    let .Some(ra) = raw.artifact_id else {
+        fail .InvalidCoordinate { coordinate: .Some(coord.clone_coord()), field: "<exclusion><artifactId>", reason: "exclusion is missing <artifactId>" }
+    }
+    let group_id = ctx.interpolate("<exclusion><groupId>", rg)?
+    let artifact_id = ctx.interpolate("<exclusion><artifactId>", ra)?
+    let pairs: [(str, str)] = [("groupId", group_id.clone()), ("artifactId", artifact_id.clone())]
+    for i in 0..pairs.len() {
+        let (label, seg) = pairs[i]
+        if seg.is_empty() {
+            fail .InvalidCoordinate {
+                coordinate: .Some(coord.clone_coord())
+                field: "<exclusion><$label>"
+                reason: "exclusion <$label> must not be empty"
+            }
+        }
+        if seg != "*" && seg.contains("*") {
+            fail .UnsupportedMetadata {
+                coordinate: coord.clone_coord()
+                detail: "partial wildcard ${dq(seg)} in <exclusion><$label> is not supported (only exact names or '*' are supported)"
+            }
+        }
+    }
+    let combined = "$group_id/$artifact_id"
+    match light_cljs.library_manifest.LibraryName.parse(combined) {
+        .Some(lib) => move lib
+        .None => fail .InvalidCoordinate {
+            coordinate: .Some(coord.clone_coord())
+            field: "<exclusion>"
+            reason: "invalid Maven exclusion coordinate ${dq(combined)}"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict pure-Blood XML 1.0 parser (XXE-safe)
+
+pub fn parse_pom_str(xml: str) -> RawPom fails { PomError } {
+    parse_pom_str_with_context(xml, .None, .None)?
+}
+
+pub fn parse_pom_bytes(bytes: [u8]) -> RawPom fails { PomError } {
+    if bytes.is_empty() {
+        fail .MalformedXml { coordinate: .None, path: .None, reason: "POM file is empty" }
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 {
+            fail .MalformedXml { coordinate: .None, path: .None, reason: "POM file contains NUL bytes" }
+        }
+    }
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail .MalformedXml { coordinate: .None, path: .None, reason: "POM file is not valid UTF-8" }
+    }
+    parse_pom_str(text)?
+}
+
+pub fn parse_pom_file(path: str) -> RawPom needs { std.sys.Fs } fails { PomError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        err => fail .Io { coordinate: .None, path: path.clone(), message: light_cljs.config_file.format_io_kind(err.kind) }
+    }
+    let bs = bytes.view_of()
+    for i in 0..bs.len() {
+        if bs[i] == 0 {
+            fail .MalformedXml { coordinate: .None, path: .Some(path.clone()), reason: "POM file contains NUL bytes" }
+        }
+    }
+    let text = std.text.from_utf8_slice(bs) catch {
+        std.Malformed { .. } => fail .MalformedXml { coordinate: .None, path: .Some(path.clone()), reason: "POM file is not valid UTF-8" }
+    }
+    parse_pom_str_with_context(text, .None, .Some(path.clone()))?
+}
+
+priv fn parse_pom_str_with_context(
+    xml: str,
+    coordinate: Option<PomCoordinate>,
+    path: Option<str>
+) -> RawPom fails { PomError } {
+    let text: str = if xml.starts_with("\u{feff}") {
+        slice_str(xml, 3, xml.len())
+    } else { xml }
+    if text.is_empty() {
+        fail .MalformedXml { coordinate: clone_opt_coord(coordinate), path: clone_opt_str(path), reason: "POM file is empty" }
+    }
+    if text.contains("\0") {
+        fail .MalformedXml { coordinate: clone_opt_coord(coordinate), path: clone_opt_str(path), reason: "POM file contains NUL bytes" }
+    }
+    let tb: [u8] = text
+    let ci: u64 = 0
+    while ci < tb.len() {
+        let dec = std.text.decode_char(text, ci)
+        let cp: u32 = dec.c
+        if !is_xml_char(cp) {
+            fail .MalformedXml {
+                coordinate: clone_opt_coord(coordinate)
+                path: clone_opt_str(path)
+                reason: "POM XML contains invalid character U+${light_cljs.jar_extractor.format_hex_u32_pad(cp, 4)}"
+            }
+        }
+        ci += dec.len
+    }
+    let root = parse_xml_document(text) catch {
+        err => fail .MalformedXml { coordinate: clone_opt_coord(coordinate), path: clone_opt_str(path), reason: err.msg }
+    }
+    let rnb: [u8] = root.name
+    let colon_at: Option<u64> = .None
+    for i in 0..rnb.len() {
+        if rnb[i] == ':' { colon_at = .Some(i); break }
+    }
+    let root_prefix: Option<str> = match colon_at {
+        .Some(c) if c > 0 && slice_str(root.name, c + 1, rnb.len()) == "project" => .Some(slice_str(root.name, 0, c))
+        .None if root.name == "project" => .None
+        _ => fail .MalformedXml {
+            coordinate: clone_opt_coord(coordinate)
+            path: clone_opt_str(path)
+            reason: "POM XML root element must be <project>, found <${root.name}>"
+        }
+    }
+    decode_raw_pom(root, root_prefix) catch {
+        err => fail .MalformedXml { coordinate: clone_opt_coord(coordinate), path: clone_opt_str(path), reason: err.msg }
+    }
+}
+
+priv struct XmlElement {
+    name: str
+    text: str
+    children: Vec<XmlElement>
+}
+
+priv fn tag_matches(name: str, expected: str, prefix: Option<str>) -> bool {
+    match prefix {
+        .Some(p) => {
+            if name == expected { return true }
+            let pf = "$p:"
+            if name.starts_with(pf) {
+                return slice_str(name, pf.len(), name.len()) == expected
+            }
+            false
+        }
+        .None => name == expected
+    }
+}
+
+priv fn trim_xml_ws(s: str) -> str {
+    let sb: [u8] = s
+    let a: u64 = 0
+    while a < sb.len() && is_xml_space(sb[a]) { a += 1 }
+    let b = sb.len()
+    while b > a && is_xml_space(sb[b - 1]) { b -= 1 }
+    slice_str(s, a, b)
+}
+
+priv fn XmlElement.scalar_text(el: XmlElement) -> Option<str> fails { light_cljs.jar_extractor.TextErr } {
+    if !el.children.is_empty() {
+        fail light_cljs.jar_extractor.TextErr { msg: "unexpected child element <${el.children[0].name}> inside scalar POM element <${el.name}>" }
+    }
+    let trimmed = trim_xml_ws(el.text)
+    if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+}
+
+priv fn XmlElement.property_value(el: XmlElement) -> str fails { light_cljs.jar_extractor.TextErr } {
+    if !el.children.is_empty() {
+        fail light_cljs.jar_extractor.TextErr { msg: "unexpected child element <${el.children[0].name}> inside POM property <${el.name}>" }
+    }
+    trim_xml_ws(el.text)
+}
+
+priv fn decode_raw_pom(root: XmlElement, prefix: Option<str>) -> RawPom fails { light_cljs.jar_extractor.TextErr } {
+    let raw = RawPom {
+        model_version: .None
+        parent: .None
+        group_id: .None
+        artifact_id: .None
+        version: .None
+        packaging: .None
+        properties: []
+        dependency_management: []
+        dependencies: []
+        has_relocation: false
+        unsupported_active_profiles: []
+    }
+    for i in 0..root.children.len() {
+        let child = root.children[i]
+        if tag_matches(child.name, "modelVersion", prefix) {
+            raw.model_version = child.scalar_text()?
+        } else if tag_matches(child.name, "parent", prefix) {
+            if raw.parent.is_some() { fail light_cljs.jar_extractor.TextErr { msg: "duplicate <parent> element in POM" } }
+            raw.parent = .Some(decode_parent(child, prefix)?)
+        } else if tag_matches(child.name, "groupId", prefix) {
+            raw.group_id = child.scalar_text()?
+        } else if tag_matches(child.name, "artifactId", prefix) {
+            raw.artifact_id = child.scalar_text()?
+        } else if tag_matches(child.name, "version", prefix) {
+            raw.version = child.scalar_text()?
+        } else if tag_matches(child.name, "packaging", prefix) {
+            raw.packaging = child.scalar_text()?
+        } else if tag_matches(child.name, "properties", prefix) {
+            for pi in 0..child.children.len() {
+                let prop = child.children[pi]
+                let key: str = match prefix {
+                    .Some(p) => {
+                        let pf = "$p:"
+                        if prop.name.starts_with(pf) { slice_str(prop.name, pf.len(), prop.name.len()) } else { prop.name.clone() }
+                    }
+                    .None => prop.name.clone()
+                }
+                set_kv(mut raw.properties, key, prop.property_value()?)
+            }
+        } else if tag_matches(child.name, "dependencyManagement", prefix) {
+            for si in 0..child.children.len() {
+                let sec = child.children[si]
+                if tag_matches(sec.name, "dependencies", prefix) {
+                    for di in 0..sec.children.len() {
+                        let dep_el = sec.children[di]
+                        if tag_matches(dep_el.name, "dependency", prefix) {
+                            raw.dependency_management.push(decode_dependency(dep_el, prefix)?)
+                        }
+                    }
+                }
+            }
+        } else if tag_matches(child.name, "dependencies", prefix) {
+            for di in 0..child.children.len() {
+                let dep_el = child.children[di]
+                if tag_matches(dep_el.name, "dependency", prefix) {
+                    raw.dependencies.push(decode_dependency(dep_el, prefix)?)
+                }
+            }
+        } else if tag_matches(child.name, "distributionManagement", prefix) {
+            for dmi in 0..child.children.len() {
+                if tag_matches(child.children[dmi].name, "relocation", prefix) {
+                    raw.has_relocation = true
+                }
+            }
+        } else if tag_matches(child.name, "profiles", prefix) {
+            for pri in 0..child.children.len() {
+                let prof = child.children[pri]
+                if tag_matches(prof.name, "profile", prefix) {
+                    if check_unsupported_active_profile(prof, prefix)? is .Some(id) {
+                        raw.unsupported_active_profiles.push(move id)
+                    }
+                }
+            }
+        }
+    }
+    raw.properties.sort_by({ a, b => { let (ak, _) = a; let (bk, _) = b; light_cljs.build_config.cmp_str_bytes(ak, bk) } })
+    move raw
+}
+
+priv fn decode_parent(elem: XmlElement, prefix: Option<str>) -> RawParent fails { light_cljs.jar_extractor.TextErr } {
+    let parent = RawParent { group_id: .None, artifact_id: .None, version: .None }
+    for i in 0..elem.children.len() {
+        let child = elem.children[i]
+        if tag_matches(child.name, "groupId", prefix) { parent.group_id = child.scalar_text()? }
+        else if tag_matches(child.name, "artifactId", prefix) { parent.artifact_id = child.scalar_text()? }
+        else if tag_matches(child.name, "version", prefix) { parent.version = child.scalar_text()? }
+    }
+    move parent
+}
+
+priv fn decode_dependency(elem: XmlElement, prefix: Option<str>) -> RawDependency fails { light_cljs.jar_extractor.TextErr } {
+    let dep = RawDependency {
+        group_id: .None, artifact_id: .None, version: .None, artifact_type: .None,
+        classifier: .None, scope: .None, optional: .None, exclusions: []
+    }
+    for i in 0..elem.children.len() {
+        let child = elem.children[i]
+        if tag_matches(child.name, "groupId", prefix) { dep.group_id = child.scalar_text()? }
+        else if tag_matches(child.name, "artifactId", prefix) { dep.artifact_id = child.scalar_text()? }
+        else if tag_matches(child.name, "version", prefix) { dep.version = child.scalar_text()? }
+        else if tag_matches(child.name, "type", prefix) { dep.artifact_type = child.scalar_text()? }
+        else if tag_matches(child.name, "classifier", prefix) { dep.classifier = child.scalar_text()? }
+        else if tag_matches(child.name, "scope", prefix) { dep.scope = child.scalar_text()? }
+        else if tag_matches(child.name, "optional", prefix) { dep.optional = child.scalar_text()? }
+        else if tag_matches(child.name, "exclusions", prefix) {
+            for xi in 0..child.children.len() {
+                let xel = child.children[xi]
+                if tag_matches(xel.name, "exclusion", prefix) {
+                    dep.exclusions.push(decode_exclusion(xel, prefix)?)
+                }
+            }
+        }
+    }
+    move dep
+}
+
+priv fn decode_exclusion(elem: XmlElement, prefix: Option<str>) -> RawExclusion fails { light_cljs.jar_extractor.TextErr } {
+    let ex = RawExclusion { group_id: .None, artifact_id: .None }
+    for i in 0..elem.children.len() {
+        let child = elem.children[i]
+        if tag_matches(child.name, "groupId", prefix) { ex.group_id = child.scalar_text()? }
+        else if tag_matches(child.name, "artifactId", prefix) { ex.artifact_id = child.scalar_text()? }
+    }
+    move ex
+}
+
+priv fn check_unsupported_active_profile(profile: XmlElement, prefix: Option<str>) -> Option<str> fails { light_cljs.jar_extractor.TextErr } {
+    let id: Option<str> = .None
+    let active_by_default = false
+    let affects_deps = false
+    for i in 0..profile.children.len() {
+        let child = profile.children[i]
+        if tag_matches(child.name, "id", prefix) {
+            id = child.scalar_text()?
+        } else if tag_matches(child.name, "activation", prefix) {
+            for ai in 0..child.children.len() {
+                let act = child.children[ai]
+                if tag_matches(act.name, "activeByDefault", prefix) {
+                    if act.scalar_text()? is .Some(v) {
+                        if eq_icase(v, "true") { active_by_default = true }
+                    }
+                }
+            }
+        } else if tag_matches(child.name, "dependencies", prefix) {
+            for di in 0..child.children.len() {
+                if tag_matches(child.children[di].name, "dependency", prefix) { affects_deps = true }
+            }
+        } else if tag_matches(child.name, "dependencyManagement", prefix) {
+            for si in 0..child.children.len() {
+                let sec = child.children[si]
+                if tag_matches(sec.name, "dependencies", prefix) {
+                    for di in 0..sec.children.len() {
+                        if tag_matches(sec.children[di].name, "dependency", prefix) { affects_deps = true }
+                    }
+                }
+            }
+        } else if tag_matches(child.name, "properties", prefix) {
+            if !child.children.is_empty() { affects_deps = true }
+        }
+    }
+    if active_by_default && affects_deps {
+        .Some(id ?? "<unnamed>")
+    } else {
+        .None
+    }
+}
+
+priv fn parse_xml_document(text: str) -> XmlElement fails { light_cljs.jar_extractor.TextErr } {
+    let p = XmlParser { text: text.clone(), bytes: text, pos: 0 }
+    p.parse_prolog()?
+    if p.pos >= p.bytes.len() { fail light_cljs.jar_extractor.TextErr { msg: "POM XML has no root <project> element" } }
+    if !p.starts_with("<") || p.starts_with("</") || p.starts_with("<!") || p.starts_with("<?") {
+        fail light_cljs.jar_extractor.TextErr { msg: "unexpected content before POM XML root element" }
+    }
+    let (root_name, root_self_closing) = p.parse_start_tag()?
+    let elem_count: u64 = 1
+    let init_root = XmlElement { name: move root_name, text: "", children: [] }
+    let root: XmlElement = if root_self_closing {
+        move init_root
+    } else {
+        let stack: Vec<XmlElement> = [move init_root]
+        let finished_root: Option<XmlElement> = .None
+        while !stack.is_empty() {
+            if p.pos >= p.bytes.len() {
+                let unclosed = stack[stack.len() - 1].name
+                fail light_cljs.jar_extractor.TextErr { msg: "POM XML is truncated: unclosed <$unclosed> element" }
+            }
+            if p.starts_with("</") {
+                let close_name = p.parse_end_tag()?
+                let finished = stack.pop() catch { std.NotFound { .. } => fail light_cljs.jar_extractor.TextErr { msg: "internal XML stack underflow" } }
+                if close_name != finished.name {
+                    fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: mismatched closing tag </$close_name> for open <${finished.name}>" }
+                }
+                if !stack.is_empty() {
+                    let top_idx = stack.len() - 1
+                    stack[top_idx].children.push(move finished)
+                } else {
+                    finished_root = .Some(move finished)
+                    break
+                }
+            } else if p.starts_with("<!--") {
+                p.parse_comment()?
+            } else if p.starts_with("<![CDATA[") {
+                let cdata = p.parse_cdata()?
+                let top_idx = stack.len() - 1
+                stack[top_idx].text.push(cdata)
+            } else if p.starts_with("<?") {
+                p.parse_processing_instruction()?
+            } else if p.starts_with("<!") {
+                fail light_cljs.jar_extractor.TextErr { msg: "unexpected XML declaration inside POM element" }
+            } else if p.starts_with("<") {
+                let (tag_name, self_closing) = p.parse_start_tag()?
+                elem_count += 1
+                if elem_count > MAX_XML_ELEMENTS {
+                    fail light_cljs.jar_extractor.TextErr { msg: "POM XML element count exceeds limit" }
+                }
+                let child = XmlElement { name: move tag_name, text: "", children: [] }
+                if self_closing {
+                    let top_idx = stack.len() - 1
+                    stack[top_idx].children.push(move child)
+                } else {
+                    if stack.len() >= MAX_XML_DEPTH {
+                        fail light_cljs.jar_extractor.TextErr { msg: "POM XML nesting depth exceeds limit" }
+                    }
+                    stack.push(move child)
+                }
+            } else {
+                let top_idx = stack.len() - 1
+                let chunk = p.parse_char_data()?
+                stack[top_idx].text.push(chunk)
+            }
+        }
+        let .Some(fr) = finished_root else { fail light_cljs.jar_extractor.TextErr { msg: "POM XML has no root <project> element" } }
+        move fr
+    }
+    p.parse_epilog()?
+    move root
+}
+
+priv struct XmlParser {
+    text: str
+    bytes: [u8]
+    pos: u64
+}
+
+priv fn XmlParser.starts_with(p: XmlParser, prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if p.pos + pb.len() > p.bytes.len() { return false }
+    for i in 0..pb.len() {
+        if p.bytes[p.pos + i] != pb[i] { return false }
+    }
+    true
+}
+
+priv fn XmlParser.skip_ws(mut p: XmlParser) -> bool {
+    let start = p.pos
+    while p.pos < p.bytes.len() && is_xml_space(p.bytes[p.pos]) { p.pos += 1 }
+    p.pos > start
+}
+
+priv fn XmlParser.parse_prolog(mut p: XmlParser) fails { light_cljs.jar_extractor.TextErr } {
+    if p.starts_with("<?xml") && p.pos + 5 < p.bytes.len() {
+        let nb = p.bytes[p.pos + 5]
+        if is_xml_space(nb) || nb == '?' { p.parse_xml_decl()? }
+    }
+    let seen_doctype = false
+    loop {
+        let _ = p.skip_ws()
+        if p.starts_with("<!--") { p.parse_comment()? }
+        else if p.starts_with("<?") { p.parse_processing_instruction()? }
+        else if p.starts_with("<!DOCTYPE") {
+            if seen_doctype { fail light_cljs.jar_extractor.TextErr { msg: "duplicate <!DOCTYPE> declaration in POM XML" } }
+            p.parse_doctype()?
+            seen_doctype = true
+        } else { return }
+    }
+}
+
+priv fn XmlParser.parse_epilog(mut p: XmlParser) fails { light_cljs.jar_extractor.TextErr } {
+    loop {
+        let _ = p.skip_ws()
+        if p.pos >= p.bytes.len() { return }
+        if p.starts_with("<!--") { p.parse_comment()? }
+        else if p.starts_with("<?") { p.parse_processing_instruction()? }
+        else { fail light_cljs.jar_extractor.TextErr { msg: "unexpected trailing content after closing </project> element" } }
+    }
+}
+
+priv fn XmlParser.parse_xml_decl(mut p: XmlParser) fails { light_cljs.jar_extractor.TextErr } {
+    p.pos += 5
+    let saw_version = false
+    let seen_attrs: Vec<str> = []
+    loop {
+        let had_ws = p.skip_ws()
+        if p.starts_with("?>") {
+            p.pos += 2
+            if !saw_version { fail light_cljs.jar_extractor.TextErr { msg: "XML declaration in POM is missing version attribute" } }
+            return
+        }
+        if p.pos >= p.bytes.len() { fail light_cljs.jar_extractor.TextErr { msg: "unterminated XML declaration in POM" } }
+        if !had_ws { fail light_cljs.jar_extractor.TextErr { msg: "malformed XML declaration in POM" } }
+        let attr = p.parse_name()?
+        for i in 0..seen_attrs.len() {
+            if seen_attrs[i] == attr { fail light_cljs.jar_extractor.TextErr { msg: "duplicate attribute ${dq(attr)} in POM XML declaration" } }
+        }
+        seen_attrs.push(attr.clone())
+        if attr == "version" { saw_version = true }
+        let _ = p.skip_ws()
+        if p.pos >= p.bytes.len() || p.bytes[p.pos] != '=' {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed XML declaration in POM: expected '=' after ${dq(attr)}" }
+        }
+        p.pos += 1
+        let _ = p.skip_ws()
+        if p.pos >= p.bytes.len() || (p.bytes[p.pos] != '"' && p.bytes[p.pos] != 39) {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed XML declaration in POM: expected quoted value for ${dq(attr)}" }
+        }
+        let quote = p.bytes[p.pos]
+        p.pos += 1
+        let val_start = p.pos
+        while p.pos < p.bytes.len() && p.bytes[p.pos] != quote {
+            let b = p.bytes[p.pos]
+            if b == '<' || b == '>' { fail light_cljs.jar_extractor.TextErr { msg: "malformed XML declaration value in POM" } }
+            p.pos += 1
+        }
+        if p.pos >= p.bytes.len() || p.bytes[p.pos] != quote { fail light_cljs.jar_extractor.TextErr { msg: "unterminated quoted value in POM XML declaration" } }
+        if p.pos == val_start { fail light_cljs.jar_extractor.TextErr { msg: "empty value for ${dq(attr)} in POM XML declaration" } }
+        p.pos += 1
+    }
+}
+
+priv fn XmlParser.parse_comment(mut p: XmlParser) fails { light_cljs.jar_extractor.TextErr } {
+    p.pos += 4
+    let .Some(end) = find_substr_from(p.text, p.pos, "-->") else { fail light_cljs.jar_extractor.TextErr { msg: "unterminated XML comment in POM" } }
+    if end > p.pos && p.bytes[end - 1] == '-' { fail light_cljs.jar_extractor.TextErr { msg: "malformed XML comment containing '--' in POM" } }
+    if end > p.pos + 1 {
+        for i in p.pos..(end - 1) {
+            if p.bytes[i] == '-' && p.bytes[i + 1] == '-' { fail light_cljs.jar_extractor.TextErr { msg: "malformed XML comment containing '--' in POM" } }
+        }
+    }
+    p.pos = end + 3
+}
+
+priv fn XmlParser.parse_processing_instruction(mut p: XmlParser) fails { light_cljs.jar_extractor.TextErr } {
+    p.pos += 2
+    let target = p.parse_name() catch { _ => fail light_cljs.jar_extractor.TextErr { msg: "malformed XML processing instruction target in POM" } }
+    if eq_icase(target, "xml") { fail light_cljs.jar_extractor.TextErr { msg: "misplaced XML declaration in POM" } }
+    if p.starts_with("?>") { p.pos += 2; return }
+    if !p.skip_ws() { fail light_cljs.jar_extractor.TextErr { msg: "malformed XML processing instruction in POM" } }
+    let .Some(end) = find_substr_from(p.text, p.pos, "?>") else { fail light_cljs.jar_extractor.TextErr { msg: "unterminated XML processing instruction in POM" } }
+    p.pos = end + 2
+}
+
+priv fn XmlParser.parse_doctype(mut p: XmlParser) fails { light_cljs.jar_extractor.TextErr } {
+    p.pos += 9
+    if !p.skip_ws() { fail light_cljs.jar_extractor.TextErr { msg: "malformed <!DOCTYPE> declaration in POM XML" } }
+    let _ = p.parse_name() catch { _ => fail light_cljs.jar_extractor.TextErr { msg: "malformed <!DOCTYPE> root name in POM XML" } }
+    let in_subset = false
+    let quote: u8 = 0
+    while p.pos < p.bytes.len() {
+        if quote != 0 {
+            let b = p.bytes[p.pos]
+            p.pos += 1
+            if b == quote { quote = 0 }
+            continue
+        }
+        if p.starts_with("<!--") { p.parse_comment()?; continue }
+        let b = p.bytes[p.pos]
+        if b == '"' || b == 39 { quote = b; p.pos += 1 }
+        else if b == '[' && !in_subset { in_subset = true; p.pos += 1 }
+        else if b == ']' && in_subset { in_subset = false; p.pos += 1 }
+        else if b == '>' && !in_subset { p.pos += 1; return }
+        else { p.pos += 1 }
+    }
+    fail light_cljs.jar_extractor.TextErr { msg: "unterminated <!DOCTYPE> declaration in POM XML" }
+}
+
+priv fn XmlParser.parse_cdata(mut p: XmlParser) -> str fails { light_cljs.jar_extractor.TextErr } {
+    p.pos += 9
+    let .Some(end) = find_substr_from(p.text, p.pos, "]]>") else { fail light_cljs.jar_extractor.TextErr { msg: "unterminated CDATA section in POM XML" } }
+    let body = slice_str(p.text, p.pos, end)
+    p.pos = end + 3
+    move body
+}
+
+priv fn XmlParser.parse_start_tag(mut p: XmlParser) -> (str, bool) fails { light_cljs.jar_extractor.TextErr } {
+    p.pos += 1
+    let tag_name = p.parse_name()?
+    let seen_attrs: Vec<str> = []
+    loop {
+        let had_ws = p.skip_ws()
+        if p.starts_with("/>") { p.pos += 2; return (move tag_name, true) }
+        if p.pos < p.bytes.len() && p.bytes[p.pos] == '>' { p.pos += 1; return (move tag_name, false) }
+        if p.pos >= p.bytes.len() { fail light_cljs.jar_extractor.TextErr { msg: "POM XML is truncated inside <$tag_name> start tag" } }
+        if !had_ws { fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: expected whitespace before attribute in <$tag_name>" } }
+        let attr = p.parse_name()?
+        for i in 0..seen_attrs.len() {
+            if seen_attrs[i] == attr { fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: duplicate attribute ${dq(attr)} on <$tag_name>" } }
+        }
+        seen_attrs.push(attr.clone())
+        let _ = p.skip_ws()
+        if p.pos >= p.bytes.len() || p.bytes[p.pos] != '=' {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: expected '=' after attribute ${dq(attr)} on <$tag_name>" }
+        }
+        p.pos += 1
+        let _ = p.skip_ws()
+        if p.pos >= p.bytes.len() || (p.bytes[p.pos] != '"' && p.bytes[p.pos] != 39) {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: expected quoted value for attribute ${dq(attr)} on <$tag_name>" }
+        }
+        let quote = p.bytes[p.pos]
+        p.pos += 1
+        p.parse_attr_value(quote)?
+    }
+}
+
+priv fn XmlParser.parse_attr_value(mut p: XmlParser, quote: u8) fails { light_cljs.jar_extractor.TextErr } {
+    while p.pos < p.bytes.len() {
+        let b = p.bytes[p.pos]
+        if b == quote { p.pos += 1; return }
+        if b == '<' { fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: '<' is not allowed inside attribute value" } }
+        if b == '&' { let _ = p.parse_reference()? } else { p.pos += 1 }
+    }
+    fail light_cljs.jar_extractor.TextErr { msg: "POM XML is truncated: unterminated attribute value" }
+}
+
+priv fn XmlParser.parse_end_tag(mut p: XmlParser) -> str fails { light_cljs.jar_extractor.TextErr } {
+    p.pos += 2
+    let tag_name = p.parse_name()?
+    let _ = p.skip_ws()
+    if p.pos >= p.bytes.len() || p.bytes[p.pos] != '>' {
+        fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: expected '>' to close </$tag_name>" }
+    }
+    p.pos += 1
+    move tag_name
+}
+
+priv fn XmlParser.parse_char_data(mut p: XmlParser) -> str fails { light_cljs.jar_extractor.TextErr } {
+    let out = std.bytes.Bytes.new()
+    let chunk_start = p.pos
+    while p.pos < p.bytes.len() {
+        let b = p.bytes[p.pos]
+        if b == '<' { break }
+        if b == '&' {
+            out.push_bytes(p.bytes[chunk_start..p.pos])
+            let cp = p.parse_reference()?
+            push_utf8_bytes(mut out, cp)
+            chunk_start = p.pos
+        } else if b == ']' && p.starts_with("]]>") {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: ']]>' is not allowed in character data" }
+        } else {
+            p.pos += 1
+        }
+    }
+    out.push_bytes(p.bytes[chunk_start..p.pos])
+    out.to_str() ?? ""
+}
+
+priv fn push_utf8_bytes(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+priv fn parse_radix_u32(bs: [u8], radix: u32) -> Option<u32> {
+    if bs.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if radix == 16 && b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u32() }
+            else if radix == 16 && b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u32() }
+            else { return .None }
+        if d >= radix { return .None }
+        acc = acc * radix.to_u64() + d.to_u64()
+        if acc > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn XmlParser.parse_reference(mut p: XmlParser) -> u32 fails { light_cljs.jar_extractor.TextErr } {
+    p.pos += 1
+    if p.pos < p.bytes.len() && p.bytes[p.pos] == '#' {
+        p.pos += 1
+        let radix: u32 = 10
+        if p.pos < p.bytes.len() && p.bytes[p.pos] == 'x' { p.pos += 1; radix = 16 }
+        let start = p.pos
+        while p.pos < p.bytes.len() && p.bytes[p.pos] != ';' {
+            let b = p.bytes[p.pos]
+            let valid = if radix == 16 { light_cljs.jar_extractor.is_ascii_hexdigit(b) } else { b >= '0' && b <= '9' }
+            if !valid { fail light_cljs.jar_extractor.TextErr { msg: "malformed numeric character reference in POM XML" } }
+            p.pos += 1
+        }
+        if p.pos == start || p.pos >= p.bytes.len() || p.bytes[p.pos] != ';' {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed numeric character reference in POM XML" }
+        }
+        let .Some(code) = parse_radix_u32(p.bytes[start..p.pos], radix) else {
+            fail light_cljs.jar_extractor.TextErr { msg: "out-of-range character reference in POM XML" }
+        }
+        p.pos += 1
+        if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) {
+            fail light_cljs.jar_extractor.TextErr { msg: "invalid Unicode character reference in POM XML" }
+        }
+        if !is_xml_char(code) { fail light_cljs.jar_extractor.TextErr { msg: "forbidden XML character reference in POM XML" } }
+        code
+    } else {
+        let name = p.parse_name() catch { _ => fail light_cljs.jar_extractor.TextErr { msg: "malformed entity reference in POM XML" } }
+        if p.pos >= p.bytes.len() || p.bytes[p.pos] != ';' {
+            fail light_cljs.jar_extractor.TextErr { msg: "unterminated entity reference &$name in POM XML" }
+        }
+        p.pos += 1
+        match name {
+            "amp" => 38
+            "lt" => 60
+            "gt" => 62
+            "quot" => 34
+            "apos" => 39
+            _ => fail light_cljs.jar_extractor.TextErr { msg: "unsupported or undeclared XML entity reference &$name; in POM XML" }
+        }
+    }
+}
+
+priv fn XmlParser.parse_name(mut p: XmlParser) -> str fails { light_cljs.jar_extractor.TextErr } {
+    if p.pos >= p.bytes.len() { fail light_cljs.jar_extractor.TextErr { msg: "POM XML is truncated where an XML name was expected" } }
+    let start = p.pos
+    let first = std.text.decode_char(p.text, p.pos)
+    let fcp: u32 = first.c
+    if !is_xml_name_start_char(fcp) {
+        fail light_cljs.jar_extractor.TextErr { msg: "invalid XML name starting with U+${light_cljs.jar_extractor.format_hex_u32_pad(fcp, 4)} in POM" }
+    }
+    p.pos += first.len
+    while p.pos < p.bytes.len() {
+        let dec = std.text.decode_char(p.text, p.pos)
+        if is_xml_name_char(dec.c) { p.pos += dec.len } else { break }
+    }
+    slice_str(p.text, start, p.pos)
+}

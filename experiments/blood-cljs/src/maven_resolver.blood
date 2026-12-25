@@ -1,0 +1,2106 @@
+namespace light_cljs.maven_resolver
+
+// Port of `src/maven_resolver.rs`: exact Maven coordinate/version validation,
+// SHA-1 (FIPS 180-4) & SHA-256 verification, structural POM XML & JAR scanning,
+// provenance records, read-only `~/.m2/repository` reuse, isolated atomic cache,
+// and HTTPS downloads via `curl` (never unaudited `pkg/tls`).
+
+pub const M2_REPO_ENV: str = "LIGHT_CLJS_M2_REPO"
+pub const DEFAULT_CENTRAL_NAME: str = "central"
+pub const DEFAULT_CENTRAL_URL: str = "https://repo1.maven.org/maven2"
+pub const DEFAULT_CLOJARS_NAME: str = "clojars"
+pub const DEFAULT_CLOJARS_URL: str = "https://repo.clojars.org"
+
+priv const CACHE_VERSION_DIR: str = "v1"
+priv const PROVENANCE_HEADER: str = "light-cljs-maven-provenance-v1"
+priv const PROVENANCE_SUFFIX: str = ".provenance"
+priv const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 128 * 1024 * 1024
+priv const MAX_CHECKSUM_BYTES: u64 = 4096
+priv const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15
+priv const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 60
+priv const MAX_HTTPS_REDIRECTS: u64 = 5
+priv const STREAM_BUFFER_SIZE: u64 = 32 * 1024
+priv const MAX_XML_DEPTH: u64 = 512
+
+priv fn dq(s: str) -> str { light_cljs.jar_extractor.debug_quote(s) }
+priv fn join_path(a: str, b: str) -> str { light_cljs.jar_extractor.join_path(a, b) }
+priv fn join_slash_relative(base: str, rel: str) -> str { light_cljs.jar_extractor.join_slash_relative(base, rel) }
+priv fn eq_icase(a: str, b: str) -> bool { light_cljs.jar_extractor.eq_ascii_icase(a, b) }
+priv fn lower(s: str) -> str { light_cljs.jar_extractor.to_ascii_lower(s) }
+priv fn is_all_hex(s: str, n: u64) -> bool { light_cljs.jar_extractor.is_all_hex(s, n) }
+
+// ---------------------------------------------------------------------------
+// Public model types
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MavenArtifactKind {
+    Pom
+    Jar
+}
+
+pub fn MavenArtifactKind.extension(k: MavenArtifactKind) -> str {
+    match k {
+        .Pom => "pom"
+        .Jar => "jar"
+    }
+}
+
+priv fn artifact_kind_from_label(label: str) -> Option<MavenArtifactKind> {
+    if label == "pom" { .Some(.Pom) }
+    else if label == "jar" { .Some(.Jar) }
+    else { .None }
+}
+
+@derive(Eq, Hash)
+pub struct MavenRepository {
+    pub name: str
+    pub url: str
+}
+
+pub fn MavenRepository.new(name: str, url: str) -> MavenRepository {
+    MavenRepository { name: name.clone(), url: url.clone() }
+}
+
+pub fn MavenRepository.central() -> MavenRepository {
+    MavenRepository { name: DEFAULT_CENTRAL_NAME, url: DEFAULT_CENTRAL_URL }
+}
+
+pub fn MavenRepository.clojars() -> MavenRepository {
+    MavenRepository { name: DEFAULT_CLOJARS_NAME, url: DEFAULT_CLOJARS_URL }
+}
+
+pub fn MavenRepository.defaults() -> Vec<MavenRepository> {
+    [MavenRepository.central(), MavenRepository.clojars()]
+}
+
+@derive(Copy, Eq, Show)
+pub enum CacheStatus {
+    CacheHit
+    M2Hit
+    Fetched
+}
+
+pub fn CacheStatus.name(s: CacheStatus) -> str {
+    match s {
+        .CacheHit => "CacheHit"
+        .M2Hit => "M2Hit"
+        .Fetched => "Fetched"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ChecksumAlgorithm {
+    Sha256
+    Sha1
+}
+
+pub fn ChecksumAlgorithm.extension(a: ChecksumAlgorithm) -> str {
+    match a {
+        .Sha256 => "sha256"
+        .Sha1 => "sha1"
+    }
+}
+
+pub fn ChecksumAlgorithm.hex_len(a: ChecksumAlgorithm) -> u64 {
+    match a {
+        .Sha256 => 64
+        .Sha1 => 40
+    }
+}
+
+priv fn checksum_alg_from_label(label: str) -> Option<ChecksumAlgorithm> {
+    if label == "sha256" { .Some(.Sha256) }
+    else if label == "sha1" { .Some(.Sha1) }
+    else { .None }
+}
+
+@derive(Eq, Hash)
+pub struct VerifiedChecksum {
+    pub algorithm: ChecksumAlgorithm
+    pub digest: str
+}
+
+@derive(Eq, Hash)
+pub enum ArtifactOrigin {
+    Remote { repository: str, url: str }
+    LocalM2 { path: str }
+}
+
+@derive(Eq, Hash)
+pub struct ArtifactProvenance {
+    pub library: light_cljs.library_manifest.LibraryName
+    pub version: str
+    pub kind: MavenArtifactKind
+    pub origin: ArtifactOrigin
+    pub size: u64
+    pub sha256: str
+    pub verified_checksum: Option<VerifiedChecksum>
+}
+
+pub struct CachedArtifact {
+    pub path: str
+    pub provenance_path: Option<str>
+    pub provenance: ArtifactProvenance
+    pub cache_status: CacheStatus
+}
+
+pub struct ResolvedMavenRelease {
+    pub library: light_cljs.library_manifest.LibraryName
+    pub version: str
+    pub pom: CachedArtifact
+    pub jar: CachedArtifact
+}
+
+@derive(Eq)
+pub struct RepositoryAttempt {
+    pub repository: str
+    pub url: str
+    pub status: Option<u16>
+    pub detail: str
+}
+
+pub fn RepositoryAttempt.format(a: RepositoryAttempt) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${a.repository} (${a.url})")
+    if a.status is .Some(st) {
+        out.push_str(": HTTP ")
+        out.push_u64(st.to_u64())
+    }
+    if !a.detail.is_empty() {
+        out.push_str(": ")
+        out.push_str(a.detail)
+    }
+    out.to_str() ?? ""
+}
+
+pub enum MavenResolveError {
+    InvalidCoordinate { library: light_cljs.library_manifest.LibraryName, version: str, reason: str }
+    UnsupportedDynamicVersion { library: light_cljs.library_manifest.LibraryName, version: str, reason: str }
+    InvalidRepository { repository: str, url: str, reason: str }
+    NotFound {
+        library: light_cljs.library_manifest.LibraryName
+        version: str
+        kind: MavenArtifactKind
+        attempts: Vec<RepositoryAttempt>
+        invalid_m2: Option<str>
+    }
+    PartialDownload {
+        library: light_cljs.library_manifest.LibraryName
+        version: str
+        kind: MavenArtifactKind
+        repository: str
+        url: str
+        expected_bytes: Option<u64>
+        received_bytes: u64
+        detail: str
+    }
+    CorruptArtifact {
+        library: light_cljs.library_manifest.LibraryName
+        version: str
+        kind: MavenArtifactKind
+        source: str
+        reason: str
+    }
+    ArtifactTooLarge {
+        library: light_cljs.library_manifest.LibraryName
+        version: str
+        kind: MavenArtifactKind
+        repository: str
+        url: str
+        max_bytes: u64
+        actual_bytes: Option<u64>
+    }
+    DownloadFailed {
+        library: light_cljs.library_manifest.LibraryName
+        version: str
+        kind: MavenArtifactKind
+        attempts: Vec<RepositoryAttempt>
+        invalid_m2: Option<str>
+    }
+    UnsupportedPlatform { reason: str }
+    Io { path: str, message: str }
+}
+
+priv fn push_attempts(mut out: std.bytes.Bytes, attempts: [RepositoryAttempt]) {
+    for i in 0..attempts.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(attempts[i].format())
+    }
+}
+
+pub fn MavenResolveError.format(e: MavenResolveError) -> str {
+    match e {
+        .InvalidCoordinate { library, version, reason } =>
+            "invalid Maven coordinate ${library.format()} ${dq(version)}: $reason"
+        .UnsupportedDynamicVersion { library, version, reason } =>
+            "unsupported dynamic Maven version ${dq(version)} for ${library.format()}: $reason"
+        .InvalidRepository { repository, url, reason } =>
+            "invalid Maven repository ${dq(repository)} (${dq(url)}): $reason"
+        .NotFound { library, version, kind, attempts, invalid_m2 } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("Maven ${kind.extension()} artifact for ${library.format()} $version was not found")
+            if attempts.is_empty() {
+                out.push_str(" (no remote repositories configured)")
+            } else {
+                out.push_str("; tried ")
+                push_attempts(mut out, attempts.view_of())
+            }
+            if invalid_m2 is .Some(m2_reason) {
+                out.push_str("; ignored invalid ~/.m2 entry: $m2_reason")
+            }
+            out.to_str() ?? ""
+        }
+        .PartialDownload { library, version, kind, repository, url, expected_bytes, received_bytes, detail } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("partial download of Maven ${kind.extension()} artifact for ${library.format()} $version from $repository ($url): received $received_bytes bytes")
+            if expected_bytes is .Some(exp) {
+                out.push_str(" of expected $exp bytes")
+            }
+            if !detail.is_empty() {
+                out.push_str(" ($detail)")
+            }
+            out.to_str() ?? ""
+        }
+        .CorruptArtifact { library, version, kind, source, reason } =>
+            "corrupt Maven ${kind.extension()} artifact for ${library.format()} $version from $source: $reason"
+        .ArtifactTooLarge { library, version, kind, repository, url, max_bytes, actual_bytes } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("Maven ${kind.extension()} artifact for ${library.format()} $version from $repository ($url) exceeds maximum size of $max_bytes bytes")
+            if actual_bytes is .Some(act) {
+                out.push_str(" (reported $act bytes)")
+            }
+            out.to_str() ?? ""
+        }
+        .DownloadFailed { library, version, kind, attempts, invalid_m2 } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("failed to download Maven ${kind.extension()} artifact for ${library.format()} $version")
+            if !attempts.is_empty() {
+                out.push_str("; attempts: ")
+                push_attempts(mut out, attempts.view_of())
+            }
+            if invalid_m2 is .Some(m2_reason) {
+                out.push_str("; ignored invalid ~/.m2 entry: $m2_reason")
+            }
+            out.to_str() ?? ""
+        }
+        .UnsupportedPlatform { reason } =>
+            "Maven HTTPS downloads are not supported on this platform: $reason"
+        .Io { path, message } => "$path: $message"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Coordinate validation and POM/JAR path mapping
+
+priv fn dynamic_version_reason(version: str) -> Option<str> {
+    if eq_icase(version, "RELEASE") {
+        return .Some("RELEASE is a dynamic Maven metaversion; pin an exact version")
+    }
+    if eq_icase(version, "LATEST") {
+        return .Some("LATEST is a dynamic Maven metaversion; pin an exact version")
+    }
+    if eq_icase(version, "SNAPSHOT") {
+        return .Some("SNAPSHOT versions are mutable; pin an exact release version")
+    }
+    let vb: [u8] = version
+    if vb.len() >= 9 {
+        let suf = try std.text.from_utf8_slice(vb[vb.len() - 9..vb.len()])
+        if suf is .Ok(s) {
+            if eq_icase(s, "-SNAPSHOT") {
+                return .Some("SNAPSHOT versions are mutable; pin an exact release version")
+            }
+        }
+    }
+    for i in 0..vb.len() {
+        let b = vb[i]
+        if b == '[' || b == ']' || b == '(' || b == ')' || b == ',' {
+            return .Some("Maven version ranges are dynamic; pin an exact release version")
+        }
+    }
+    if version.contains("$${") {
+        return .Some("unresolved Maven property expressions are not exact versions")
+    }
+    .None
+}
+
+priv fn is_safe_maven_segment(segment: str) -> bool {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return false
+    }
+    let sb: [u8] = segment
+    for i in 0..sb.len() {
+        let b = sb[i]
+        if b < 0x21 || b > 0x7e { return false }
+        if b == '/' || b == '\\' || b == '?' || b == '#' || b == '%' || b == ':'
+            || b == '@' || b == '<' || b == '>' || b == '"' || b == 39 || b == ';'
+        {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validate_exact_maven_version(
+    library: light_cljs.library_manifest.LibraryName,
+    version: str
+) fails { MavenResolveError } {
+    if version.is_empty() {
+        fail .InvalidCoordinate { library: library.clone_lib(), version: version.clone(), reason: "version must not be empty" }
+    }
+    if dynamic_version_reason(version) is .Some(reason) {
+        fail .UnsupportedDynamicVersion { library: library.clone_lib(), version: version.clone(), reason }
+    }
+    if !is_safe_maven_segment(version) {
+        fail .InvalidCoordinate {
+            library: library.clone_lib()
+            version: version.clone()
+            reason: "version contains unsupported path or URL characters"
+        }
+    }
+}
+
+pub fn validate_maven_coordinate(
+    library: light_cljs.library_manifest.LibraryName,
+    version: str
+) fails { MavenResolveError } {
+    validate_exact_maven_version(library, version)?
+    let group = library.group
+    let segs = group.split(".")
+    if segs.is_empty() {
+        fail .InvalidCoordinate { library: library.clone_lib(), version: version.clone(), reason: "Maven group must not be empty" }
+    }
+    for i in 0..segs.len() {
+        if !is_safe_maven_segment(segs[i]) {
+            fail .InvalidCoordinate {
+                library: library.clone_lib()
+                version: version.clone()
+                reason: "Maven group ${dq(group)} contains an invalid path segment ${dq(segs[i])}"
+            }
+        }
+    }
+    let artifact = library.artifact
+    if !is_safe_maven_segment(artifact) {
+        fail .InvalidCoordinate {
+            library: library.clone_lib()
+            version: version.clone()
+            reason: "Maven artifact ${dq(artifact)} contains unsupported path or URL characters"
+        }
+    }
+}
+
+pub fn maven_relative_path(
+    library: light_cljs.library_manifest.LibraryName,
+    version: str,
+    kind: MavenArtifactKind
+) -> str fails { MavenResolveError } {
+    validate_maven_coordinate(library, version)?
+    let group_path = library.group.replace(".", "/")
+    let artifact = library.artifact
+    "$group_path/$artifact/$version/$artifact-$version.${kind.extension()}"
+}
+
+pub fn maven_pom_relative_path(
+    library: light_cljs.library_manifest.LibraryName,
+    version: str
+) -> str fails { MavenResolveError } {
+    maven_relative_path(library, version, .Pom)?
+}
+
+pub fn maven_jar_relative_path(
+    library: light_cljs.library_manifest.LibraryName,
+    version: str
+) -> str fails { MavenResolveError } {
+    maven_relative_path(library, version, .Jar)?
+}
+
+priv fn validate_repository_base_url(repo: MavenRepository) -> str fails { MavenResolveError } {
+    let raw = repo.url
+    if repo.name.trim().is_empty() || repo.name.contains("\0") || repo.name.contains("\n") || repo.name.contains("\r") {
+        fail .InvalidRepository {
+            repository: repo.name.clone()
+            url: raw.clone()
+            reason: "repository name must be non-empty single-line text"
+        }
+    }
+    if raw.is_empty() {
+        fail .InvalidRepository {
+            repository: repo.name.clone()
+            url: raw.clone()
+            reason: "repository URL must not be empty or contain whitespace/control characters"
+        }
+    }
+    let rb: [u8] = raw
+    let i: u64 = 0
+    while i < rb.len() {
+        let (cp, step) = light_cljs.tokenizer.decode_utf8(rb, i)
+        i += step
+        if cp <= 0x20 || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f) || cp == 0x00a0 || cp == 0x2028 || cp == 0x2029 {
+            fail .InvalidRepository {
+                repository: repo.name.clone()
+                url: raw.clone()
+                reason: "repository URL must not be empty or contain whitespace/control characters"
+            }
+        }
+    }
+    if raw.contains("?") || raw.contains("#") {
+        fail .InvalidRepository {
+            repository: repo.name.clone()
+            url: raw.clone()
+            reason: "repository base URL must not contain query or fragment components"
+        }
+    }
+    if !raw.starts_with("https://") {
+        fail .InvalidRepository {
+            repository: repo.name.clone()
+            url: raw.clone()
+            reason: "only https:// Maven repositories are allowed"
+        }
+    }
+    let rest_end = rb.len()
+    for j in 8..rb.len() {
+        if rb[j] == '/' {
+            rest_end = j
+            break
+        }
+    }
+    let authority = std.text.from_utf8_slice(rb[8..rest_end]) catch {
+        std.Malformed { .. } => fail .InvalidRepository {
+            repository: repo.name.clone()
+            url: raw.clone()
+            reason: "repository URL must be valid UTF-8"
+        }
+    }
+    let host: str = if authority.starts_with("[") {
+        let ab: [u8] = authority
+        let close = ab.len()
+        for j in 1..ab.len() {
+            if ab[j] == ']' { close = j; break }
+        }
+        std.text.from_utf8_slice(ab[1..close]) catch {
+            std.Malformed { .. } => fail .InvalidRepository {
+                repository: repo.name.clone()
+                url: raw.clone()
+                reason: "repository URL must be valid UTF-8"
+            }
+        }
+    } else {
+        let ab: [u8] = authority
+        let colon = ab.len()
+        for j in 0..ab.len() {
+            if ab[j] == ':' { colon = j; break }
+        }
+        std.text.from_utf8_slice(ab[0..colon]) catch {
+            std.Malformed { .. } => fail .InvalidRepository {
+                repository: repo.name.clone()
+                url: raw.clone()
+                reason: "repository URL must be valid UTF-8"
+            }
+        }
+    }
+    if authority.is_empty() || host.is_empty() || authority.contains("@") {
+        fail .InvalidRepository {
+            repository: repo.name.clone()
+            url: raw.clone()
+            reason: "repository URL must have a valid https:// host without embedded credentials"
+        }
+    }
+    let end = rb.len()
+    while end > 0 && rb[end - 1] == '/' {
+        end -= 1
+    }
+    std.text.from_utf8_slice(rb[0..end]) catch {
+        std.Malformed { .. } => raw.clone()
+    }
+}
+
+pub fn maven_artifact_url(repo: MavenRepository, relative_path: str) -> str fails { MavenResolveError } {
+    let base = validate_repository_base_url(repo)?
+    let rb: [u8] = relative_path
+    let start: u64 = 0
+    while start < rb.len() && rb[start] == '/' {
+        start += 1
+    }
+    let rel = std.text.from_utf8_slice(rb[start..rb.len()]) catch {
+        std.Malformed { .. } => fail .InvalidRepository {
+            repository: repo.name.clone()
+            url: repo.url.clone()
+            reason: "artifact relative path must be valid UTF-8"
+        }
+    }
+    "$base/$rel"
+}
+
+// ---------------------------------------------------------------------------
+// MavenResolver
+
+pub struct MavenResolver {
+    pub cache_dir: str
+    pub m2_repo_dir: Option<str>
+    pub repositories: Vec<MavenRepository>
+    pub max_artifact_bytes: u64
+    pub connect_timeout_secs: u64
+    pub request_timeout_secs: u64
+    pub extract_limits: light_cljs.resolution_cache.ExtractLimits
+}
+
+pub fn default_cache_dir_from(
+    deps_cache: Option<str>,
+    platform_cache: Option<str>,
+    home: Option<str>,
+    temp_dir: str
+) -> str {
+    if deps_cache is .Some(root) {
+        if !root.is_empty() { return join_path(root, "maven") }
+    }
+    if platform_cache is .Some(cache) {
+        if !cache.is_empty() { return join_path(join_path(join_path(cache, "light-cljs"), "deps"), "maven") }
+    }
+    if home is .Some(h) {
+        if !h.is_empty() { return join_path(join_path(join_path(join_path(h, ".cache"), "light-cljs"), "deps"), "maven") }
+    }
+    join_path(join_path(temp_dir, "light-cljs-deps-cache"), "maven")
+}
+
+pub fn default_m2_repo_dir_from(override_env: Option<str>, home: Option<str>) -> Option<str> {
+    if override_env is .Some(ov) {
+        return if ov.is_empty() { .None } else { .Some(ov.clone()) }
+    }
+    if home is .Some(h) {
+        if !h.is_empty() { return .Some(join_path(join_path(h, ".m2"), "repository")) }
+    }
+    .None
+}
+
+pub fn default_cache_dir() -> str needs { std.sys.Env } {
+    default_cache_dir_from(
+        std.sys.Env.var(light_cljs.git_resolver.DEPS_CACHE_ENV),
+        std.sys.Env.var("XDG_CACHE_HOME"),
+        std.sys.Env.var("HOME"),
+        "/tmp"
+    )
+}
+
+pub fn default_m2_repo_dir() -> Option<str> needs { std.sys.Env } {
+    default_m2_repo_dir_from(std.sys.Env.var(M2_REPO_ENV), std.sys.Env.var("HOME"))
+}
+
+pub fn MavenResolver.new(cache_dir: str) -> MavenResolver {
+    MavenResolver {
+        cache_dir: cache_dir.clone()
+        m2_repo_dir: .None
+        repositories: MavenRepository.defaults()
+        max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES
+        connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS
+        request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS
+        extract_limits: light_cljs.resolution_cache.ExtractLimits.default()
+    }
+}
+
+pub fn MavenResolver.from_env() -> MavenResolver needs { std.sys.Env } {
+    let r = MavenResolver.new(default_cache_dir())
+    r.m2_repo_dir = default_m2_repo_dir()
+    move r
+}
+
+pub fn MavenResolver.clone_resolver(r: MavenResolver) -> MavenResolver {
+    MavenResolver {
+        cache_dir: r.cache_dir.clone()
+        m2_repo_dir: clone_opt_str(r.m2_repo_dir)
+        repositories: clone_repos(r.repositories.view_of())
+        max_artifact_bytes: r.max_artifact_bytes
+        connect_timeout_secs: r.connect_timeout_secs
+        request_timeout_secs: r.request_timeout_secs
+        extract_limits: r.extract_limits
+    }
+}
+
+pub fn MavenResolver.with_m2_repo(r: MavenResolver, dir: str) -> MavenResolver {
+    MavenResolver {
+        cache_dir: r.cache_dir.clone()
+        m2_repo_dir: .Some(dir.clone())
+        repositories: clone_repos(r.repositories.view_of())
+        max_artifact_bytes: r.max_artifact_bytes
+        connect_timeout_secs: r.connect_timeout_secs
+        request_timeout_secs: r.request_timeout_secs
+        extract_limits: r.extract_limits
+    }
+}
+
+pub fn MavenResolver.without_m2_repo(r: MavenResolver) -> MavenResolver {
+    MavenResolver {
+        cache_dir: r.cache_dir.clone()
+        m2_repo_dir: .None
+        repositories: clone_repos(r.repositories.view_of())
+        max_artifact_bytes: r.max_artifact_bytes
+        connect_timeout_secs: r.connect_timeout_secs
+        request_timeout_secs: r.request_timeout_secs
+        extract_limits: r.extract_limits
+    }
+}
+
+pub fn MavenResolver.with_repositories(r: MavenResolver, repositories: Vec<MavenRepository>) -> MavenResolver {
+    MavenResolver {
+        cache_dir: r.cache_dir.clone()
+        m2_repo_dir: clone_opt_str(r.m2_repo_dir)
+        repositories: clone_repos(repositories.view_of())
+        max_artifact_bytes: r.max_artifact_bytes
+        connect_timeout_secs: r.connect_timeout_secs
+        request_timeout_secs: r.request_timeout_secs
+        extract_limits: r.extract_limits
+    }
+}
+
+pub fn MavenResolver.with_max_artifact_bytes(r: MavenResolver, max_bytes: u64) -> MavenResolver {
+    MavenResolver {
+        cache_dir: r.cache_dir.clone()
+        m2_repo_dir: clone_opt_str(r.m2_repo_dir)
+        repositories: clone_repos(r.repositories.view_of())
+        max_artifact_bytes: max_bytes
+        connect_timeout_secs: r.connect_timeout_secs
+        request_timeout_secs: r.request_timeout_secs
+        extract_limits: r.extract_limits
+    }
+}
+
+pub fn MavenResolver.with_extract_limits(r: MavenResolver, limits: light_cljs.resolution_cache.ExtractLimits) -> MavenResolver {
+    MavenResolver {
+        cache_dir: r.cache_dir.clone()
+        m2_repo_dir: clone_opt_str(r.m2_repo_dir)
+        repositories: clone_repos(r.repositories.view_of())
+        max_artifact_bytes: r.max_artifact_bytes
+        connect_timeout_secs: r.connect_timeout_secs
+        request_timeout_secs: r.request_timeout_secs
+        extract_limits: limits
+    }
+}
+
+priv fn clone_opt_str(s: Option<str>) -> Option<str> {
+    match s { .Some(t) => .Some(t.clone()), .None => .None }
+}
+
+priv fn clone_repos(repos: [MavenRepository]) -> Vec<MavenRepository> {
+    let out: Vec<MavenRepository> = []
+    for i in 0..repos.len() {
+        out.push(MavenRepository { name: repos[i].name.clone(), url: repos[i].url.clone() })
+    }
+    move out
+}
+
+pub fn MavenResolver.store_dir(r: MavenResolver) -> str {
+    join_path(r.cache_dir, CACHE_VERSION_DIR)
+}
+
+priv fn MavenResolver.locks_dir(r: MavenResolver) -> str {
+    join_path(r.store_dir(), "locks")
+}
+
+priv fn MavenResolver.repository_dir(r: MavenResolver) -> str {
+    join_path(r.store_dir(), "repository")
+}
+
+pub fn MavenResolver.jar_extractor(r: MavenResolver) -> light_cljs.jar_extractor.JarExtractor {
+    light_cljs.jar_extractor.JarExtractor.new(r.cache_dir).with_limits(r.extract_limits)
+}
+
+pub fn MavenResolver.extract_jar_sources(
+    r: MavenResolver,
+    jar: CachedArtifact
+) -> light_cljs.jar_extractor.ExtractedJar needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { light_cljs.jar_extractor.JarExtractError } {
+    r.jar_extractor().extract_cached_artifact(jar)?
+}
+
+pub fn MavenResolver.cached_artifact_path(
+    r: MavenResolver,
+    library: light_cljs.library_manifest.LibraryName,
+    version: str,
+    kind: MavenArtifactKind
+) -> str fails { MavenResolveError } {
+    let rel = maven_relative_path(library, version, kind)?
+    join_slash_relative(r.repository_dir(), rel)
+}
+
+pub fn provenance_path_for(artifact_path: str) -> str {
+    "$artifact_path$PROVENANCE_SUFFIX"
+}
+
+pub fn MavenResolver.fetch_pom(
+    r: MavenResolver,
+    library: light_cljs.library_manifest.LibraryName,
+    version: str
+) -> CachedArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MavenResolveError } {
+    r.fetch_artifact_with_preferred_repo(library, version, .Pom, .None)?
+}
+
+pub fn MavenResolver.fetch_jar(
+    r: MavenResolver,
+    library: light_cljs.library_manifest.LibraryName,
+    version: str
+) -> CachedArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MavenResolveError } {
+    r.fetch_artifact_with_preferred_repo(library, version, .Jar, .None)?
+}
+
+pub fn MavenResolver.fetch_artifact(
+    r: MavenResolver,
+    library: light_cljs.library_manifest.LibraryName,
+    version: str,
+    kind: MavenArtifactKind
+) -> CachedArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MavenResolveError } {
+    r.fetch_artifact_with_preferred_repo(library, version, kind, .None)?
+}
+
+pub fn MavenResolver.fetch_jar_for_pom(
+    r: MavenResolver,
+    pom: CachedArtifact
+) -> CachedArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MavenResolveError } {
+    let pref: Option<str> = match pom.provenance.origin {
+        .Remote { repository, .. } => .Some(repository.clone())
+        .LocalM2 { .. } => .None
+    }
+    r.fetch_artifact_with_preferred_repo(pom.provenance.library, pom.provenance.version, .Jar, pref)?
+}
+
+pub fn MavenResolver.resolve_release(
+    r: MavenResolver,
+    library: light_cljs.library_manifest.LibraryName,
+    coord: light_cljs.library_manifest.MavenCoordinate
+) -> ResolvedMavenRelease needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MavenResolveError } {
+    let pom = r.fetch_pom(library, coord.version)?
+    let jar = r.fetch_jar_for_pom(pom)?
+    ResolvedMavenRelease {
+        library: library.clone_lib()
+        version: coord.version.clone()
+        pom: move pom
+        jar: move jar
+    }
+}
+
+priv struct ArtifactTarget {
+    library: light_cljs.library_manifest.LibraryName
+    version: str
+    kind: MavenArtifactKind
+    relative: str
+    target_path: str
+    provenance_path: str
+}
+
+priv fn MavenResolver.fetch_artifact_with_preferred_repo(
+    r: MavenResolver,
+    library: light_cljs.library_manifest.LibraryName,
+    version: str,
+    kind: MavenArtifactKind,
+    preferred_repo: Option<str>
+) -> CachedArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MavenResolveError } {
+    let relative = maven_relative_path(library, version, kind)?
+    let target_path = join_slash_relative(r.repository_dir(), relative)
+    let provenance_path = provenance_path_for(target_path)
+    let tgt = ArtifactTarget {
+        library: library.clone_lib()
+        version: version.clone()
+        kind
+        relative
+        target_path
+        provenance_path
+    }
+
+    let initial_err: Option<str> = match try_read_cached_artifact(tgt) {
+        .Hit(cached) => return move cached
+        .Miss => .None
+        .Corrupt(reason) => .Some(move reason)
+    }
+
+    let invalid_m2_reason: Option<str> = .None
+    if r.m2_repo_dir is .Some(m2_dir) {
+        let m2_path = join_slash_relative(m2_dir, tgt.relative)
+        match try_reuse_m2_artifact(m2_path, tgt.library, tgt.version, tgt.kind) {
+            .Hit(reused) => return move reused
+            .Missing => ()
+            .Invalid(reason) => { invalid_m2_reason = .Some(move reason) }
+        }
+    }
+
+    if r.repositories.is_empty() {
+        if initial_err is .Some(reason) {
+            fail .CorruptArtifact {
+                library: tgt.library
+                version: tgt.version
+                kind: tgt.kind
+                source: tgt.target_path
+                reason
+            }
+        }
+        if invalid_m2_reason is .Some(m2r) {
+            let src = match r.m2_repo_dir {
+                .Some(d) => join_slash_relative(d, tgt.relative)
+                .None => "~/.m2/repository"
+            }
+            fail .CorruptArtifact {
+                library: tgt.library
+                version: tgt.version
+                kind: tgt.kind
+                source: src
+                reason: m2r
+            }
+        }
+        fail .NotFound {
+            library: tgt.library
+            version: tgt.version
+            kind: tgt.kind
+            attempts: []
+            invalid_m2: .None
+        }
+    }
+
+    let ordered_repos = r.ordered_repositories(preferred_repo)
+    for i in 0..ordered_repos.len() {
+        let _ = validate_repository_base_url(ordered_repos[i])?
+    }
+
+    r.prepare_store_dirs()?
+    let lock_key = artifact_lock_key(tgt.relative)
+    let lock_path = join_path(r.locks_dir(), "artifact-$lock_key.lock")
+    std.sys.Fs.with_lock(lock_path, .Exclusive) {
+        if try_read_cached_artifact(tgt) is .Hit(cached2) {
+            return move cached2
+        }
+        r.download_and_publish(tgt, ordered_repos, invalid_m2_reason)?
+    } catch {
+        std.sys.IoError { kind: ik, .. } => fail .Io {
+            path: lock_path
+            message: "cannot acquire Maven cache lock: ${light_cljs.config_file.format_io_kind(ik)}"
+        }
+        e => fail e
+    }
+}
+
+priv fn MavenResolver.ordered_repositories(r: MavenResolver, preferred_repo: Option<str>) -> Vec<MavenRepository> {
+    let .Some(pref) = preferred_repo else { return clone_repos(r.repositories.view_of()) }
+    let out: Vec<MavenRepository> = []
+    for i in 0..r.repositories.len() {
+        if r.repositories[i].name == pref {
+            out.push(MavenRepository { name: r.repositories[i].name.clone(), url: r.repositories[i].url.clone() })
+        }
+    }
+    for i in 0..r.repositories.len() {
+        if r.repositories[i].name != pref {
+            out.push(MavenRepository { name: r.repositories[i].name.clone(), url: r.repositories[i].url.clone() })
+        }
+    }
+    move out
+}
+
+priv fn MavenResolver.prepare_store_dirs(r: MavenResolver) needs { std.sys.Fs } fails { MavenResolveError } {
+    let dirs = [r.locks_dir(), r.repository_dir()]
+    for i in 0..dirs.len() {
+        std.sys.Fs.make_dir_all(dirs[i]) catch {
+            err => fail .Io {
+                path: dirs[i].clone()
+                message: "cannot create Maven cache directory: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remote HTTPS download via `curl` (avoids unaudited Blood `pkg/tls`)
+
+priv struct CurlFetchResult {
+    status: Option<u16>
+    detail: str
+    ok: bool
+    not_found: bool
+    too_large: bool
+}
+
+priv fn run_curl_to_file(
+    r: MavenResolver,
+    url: str,
+    dest_path: str
+) -> CurlFetchResult needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "--proto")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--proto-redir")
+    std.sys.arg(mut cmd, "=https")
+    std.sys.arg(mut cmd, "--max-redirs")
+    std.sys.arg(mut cmd, "$MAX_HTTPS_REDIRECTS")
+    std.sys.arg(mut cmd, "--location")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "${r.connect_timeout_secs}")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "${r.request_timeout_secs}")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, "${r.max_artifact_bytes}")
+    std.sys.arg(mut cmd, "--user-agent")
+    std.sys.arg(mut cmd, "light-cljs/0.1.0")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "%{http_code}")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, dest_path)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, url)
+    let out = std.sys.run_bytes(cmd, 65_536) catch {
+        err => return CurlFetchResult { status: .None, detail: light_cljs.config_file.format_io_kind(err.kind), ok: false, not_found: false, too_large: false }
+    }
+    if out.spawn is .Some(err) {
+        return CurlFetchResult { status: .None, detail: light_cljs.config_file.format_io_kind(err.kind), ok: false, not_found: false, too_large: false }
+    }
+    let exit_ok = match out.status {
+        .Code(0) => true
+        .Code(63) => return CurlFetchResult { status: .None, detail: "exceeds max filesize", ok: false, not_found: false, too_large: true }
+        _ => false
+    }
+    let code_txt = std.text.from_utf8_slice(out.stdout.view_of()) catch {
+        std.Malformed { .. } => return CurlFetchResult { status: .None, detail: "non-UTF-8 HTTP status from curl", ok: false, not_found: false, too_large: false }
+    }
+    let code_num = std.num.parse_u64(code_txt.trim()) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    let status: Option<u16> = if code_num > 0 && code_num <= 999 { .Some(code_num.to_u16()) } else { .None }
+    if !exit_ok {
+        let stderr_txt = std.text.from_utf8_slice(out.stderr.view_of()) catch {
+            std.Malformed { .. } => "curl failed with non-UTF-8 stderr"
+        }
+        return CurlFetchResult { status, detail: stderr_txt.trim(), ok: false, not_found: false, too_large: false }
+    }
+    match status {
+        .Some(404) => CurlFetchResult { status: .Some(404), detail: "not found", ok: false, not_found: true, too_large: false }
+        .Some(200) => CurlFetchResult { status: .Some(200), detail: "", ok: true, not_found: false, too_large: false }
+        .Some(st) => CurlFetchResult { status: .Some(st), detail: "unexpected HTTP status", ok: false, not_found: false, too_large: false }
+        .None => CurlFetchResult { status: .None, detail: "missing HTTP status from curl", ok: false, not_found: false, too_large: false }
+    }
+}
+
+priv fn MavenResolver.download_and_publish(
+    r: MavenResolver,
+    tgt: ArtifactTarget,
+    ordered_repos: [MavenRepository],
+    invalid_m2: Option<str>
+) -> CachedArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MavenResolveError } {
+    let parent_dir = std.path.parent(tgt.target_path) catch {
+        NotFound { .. } => fail .Io { path: tgt.target_path.clone(), message: "artifact path has no parent dir" }
+    }
+    std.sys.Fs.make_dir_all(parent_dir) catch {
+        err => fail .Io {
+            path: parent_dir
+            message: "cannot create Maven artifact cache directory: ${light_cljs.config_file.format_io_kind(err.kind)}"
+        }
+    }
+    let filename = std.path.file_name(tgt.target_path) ?? "artifact"
+    let attempts: Vec<RepositoryAttempt> = []
+    let all_not_found = true
+
+    for i in 0..ordered_repos.len() {
+        let repo = ordered_repos[i]
+        let url = maven_artifact_url(repo, tgt.relative)?
+        let tmp_path = join_path(parent_dir, ".tmp-$filename-${std.os.current_pid()}-${std.sys.Clock.now()}-$i")
+        let tmp_armed = true
+        defer {
+            if tmp_armed {
+                let _ = try std.sys.Fs.remove(tmp_path)
+            }
+        }
+        let fetched = run_curl_to_file(r, url, tmp_path)
+        if fetched.too_large {
+            fail .ArtifactTooLarge {
+                library: tgt.library.clone_lib()
+                version: tgt.version.clone()
+                kind: tgt.kind
+                repository: repo.name.clone()
+                url
+                max_bytes: r.max_artifact_bytes
+                actual_bytes: .None
+            }
+        }
+        if fetched.not_found {
+            attempts.push(RepositoryAttempt { repository: repo.name.clone(), url, status: .Some(404), detail: "not found" })
+            continue
+        }
+        if !fetched.ok {
+            all_not_found = false
+            attempts.push(RepositoryAttempt { repository: repo.name.clone(), url, status: fetched.status, detail: fetched.detail })
+            continue
+        }
+        let (size, actual_sha256, actual_sha1) = hash_file(tmp_path) catch {
+            err => fail .Io { path: tmp_path.clone(), message: "cannot read downloaded Maven artifact: ${light_cljs.config_file.format_io_kind(err.kind)}" }
+        }
+        if size > r.max_artifact_bytes {
+            fail .ArtifactTooLarge {
+                library: tgt.library.clone_lib()
+                version: tgt.version.clone()
+                kind: tgt.kind
+                repository: repo.name.clone()
+                url
+                max_bytes: r.max_artifact_bytes
+                actual_bytes: .Some(size)
+            }
+        }
+        let verified_checksum: Option<VerifiedChecksum> = .None
+        let cs_failed = false
+        let algs: [ChecksumAlgorithm] = [.Sha256, .Sha1]
+        for ai in 0..algs.len() {
+            let alg = algs[ai]
+            let cs_url = "$url.${alg.extension()}"
+            let cs_tmp = "$tmp_path.${alg.extension()}"
+            let cs_res = run_curl_to_file(r, cs_url, cs_tmp)
+            defer { let _ = try std.sys.Fs.remove(cs_tmp) }
+            if cs_res.not_found || cs_res.status is .Some(403) {
+                continue
+            }
+            if !cs_res.ok {
+                all_not_found = false
+                attempts.push(RepositoryAttempt {
+                    repository: repo.name.clone()
+                    url: url.clone()
+                    status: cs_res.status
+                    detail: "failed to fetch ${alg.extension()} checksum: ${cs_res.detail}"
+                })
+                cs_failed = true
+                break
+            }
+            let cs_bytes = std.sys.Fs.read_regular_bounded(cs_tmp, MAX_CHECKSUM_BYTES) catch {
+                err => fail .CorruptArtifact {
+                    library: tgt.library.clone_lib()
+                    version: tgt.version.clone()
+                    kind: tgt.kind
+                    source: cs_url
+                    reason: "cannot read ${alg.extension()} checksum response: ${light_cljs.config_file.format_io_kind(err.kind)}"
+                }
+            }
+            let cs_txt = cs_bytes.to_str() catch {
+                std.Malformed { .. } => fail .CorruptArtifact {
+                    library: tgt.library.clone_lib()
+                    version: tgt.version.clone()
+                    kind: tgt.kind
+                    source: cs_url
+                    reason: "malformed ${alg.extension()} checksum file"
+                }
+            }
+            let .Some(expected) = parse_checksum_text(cs_txt, alg) else {
+                fail .CorruptArtifact {
+                    library: tgt.library.clone_lib()
+                    version: tgt.version.clone()
+                    kind: tgt.kind
+                    source: cs_url
+                    reason: "malformed ${alg.extension()} checksum file"
+                }
+            }
+            let actual = if alg is .Sha256 { actual_sha256 } else { actual_sha1 }
+            if expected != actual {
+                fail .CorruptArtifact {
+                    library: tgt.library.clone_lib()
+                    version: tgt.version.clone()
+                    kind: tgt.kind
+                    source: url.clone()
+                    reason: "${alg.extension()} checksum mismatch: expected $expected, got $actual"
+                }
+            }
+            verified_checksum = .Some(VerifiedChecksum { algorithm: alg, digest: expected })
+            break
+        }
+        if cs_failed { continue }
+
+        if validate_artifact_file_structure(tmp_path, tgt.kind) is .Err(reason) {
+            fail .CorruptArtifact {
+                library: tgt.library.clone_lib()
+                version: tgt.version.clone()
+                kind: tgt.kind
+                source: url.clone()
+                reason
+            }
+        }
+        if light_cljs.library_manifest.stat_lstat(tgt.provenance_path).is_ok() {
+            let rm_prov = try std.sys.Fs.remove(tgt.provenance_path)
+            match rm_prov { .Ok(_) => (), .Err(_) => () }
+        }
+        let prov = ArtifactProvenance {
+            library: tgt.library.clone_lib()
+            version: tgt.version.clone()
+            kind: tgt.kind
+            origin: .Remote { repository: repo.name.clone(), url }
+            size
+            sha256: actual_sha256
+            verified_checksum
+        }
+        let prov_str = format_provenance(prov)
+        let prov_bytes: [u8] = prov_str
+        std.sys.Fs.rename(tmp_path, tgt.target_path) catch {
+            err => fail .Io {
+                path: tgt.target_path.clone()
+                message: "cannot atomically publish Maven cache file: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+        tmp_armed = false
+        std.sys.Fs.write_atomic(tgt.provenance_path, prov_bytes) catch {
+            err => fail .Io {
+                path: tgt.provenance_path.clone()
+                message: "cannot atomically publish Maven provenance file: ${light_cljs.config_file.format_io_kind(err.kind)}"
+            }
+        }
+        cleanup_stale_temps(parent_dir, filename)
+        let canon_art = light_cljs.library_manifest.canonicalize_path(tgt.target_path) catch {
+            std.sys.IoError { .. } => tgt.target_path.clone()
+        }
+        let canon_prov = light_cljs.library_manifest.canonicalize_path(tgt.provenance_path) catch {
+            std.sys.IoError { .. } => tgt.provenance_path.clone()
+        }
+        return CachedArtifact {
+            path: canon_art
+            provenance_path: .Some(canon_prov)
+            provenance: prov
+            cache_status: .Fetched
+        }
+    }
+
+    if all_not_found {
+        fail .NotFound {
+            library: tgt.library.clone_lib()
+            version: tgt.version.clone()
+            kind: tgt.kind
+            attempts
+            invalid_m2: clone_opt_str(invalid_m2)
+        }
+    } else {
+        fail .DownloadFailed {
+            library: tgt.library.clone_lib()
+            version: tgt.version.clone()
+            kind: tgt.kind
+            attempts
+            invalid_m2: clone_opt_str(invalid_m2)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache & ~/.m2/repository validation
+
+priv enum CacheLookup {
+    Hit(CachedArtifact)
+    Miss
+    Corrupt(str)
+}
+
+priv enum M2Lookup {
+    Hit(CachedArtifact)
+    Missing
+    Invalid(str)
+}
+
+priv fn try_read_cached_artifact(tgt: ArtifactTarget) -> CacheLookup needs { std.sys.Fs } {
+    let a_meta = light_cljs.library_manifest.stat_lstat(tgt.target_path)
+    let p_meta = light_cljs.library_manifest.stat_lstat(tgt.provenance_path)
+    match a_meta {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => match p_meta {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Miss
+            .Ok(_) => return .Corrupt("provenance record exists without its cached artifact file")
+            .Err(err) => return .Corrupt("cannot inspect provenance file: ${light_cljs.config_file.format_io_kind(err.kind)}")
+        }
+        .Err(err) => return .Corrupt("cannot inspect cached file: ${light_cljs.config_file.format_io_kind(err.kind)}")
+        .Ok(ast) => match p_meta {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Corrupt("cached artifact is missing its .provenance integrity record")
+            .Err(err) => return .Corrupt("cannot inspect provenance file: ${light_cljs.config_file.format_io_kind(err.kind)}")
+            .Ok(pst) => {
+                if ast.kind != .File { return .Corrupt("cached artifact path is not a regular file") }
+                if pst.kind != .File { return .Corrupt("cached provenance path is not a regular file") }
+            }
+        }
+    }
+    let prov_text = std.sys.Fs.read_text(tgt.provenance_path) catch {
+        std.sys.IoError { kind: ik, .. } => return .Corrupt("cannot read provenance file: ${light_cljs.config_file.format_io_kind(ik)}")
+        std.Malformed { .. } => return .Corrupt("cannot read provenance file: invalid UTF-8")
+    }
+    let .Some(prov) = parse_provenance(prov_text) else {
+        return .Corrupt("malformed provenance record")
+    }
+    if prov.library != tgt.library || prov.version != tgt.version || prov.kind != tgt.kind {
+        return .Corrupt("provenance coordinate mismatch (expected ${tgt.library.format()}:${tgt.version}:${tgt.kind.extension()}, got ${prov.library.format()}:${prov.version}:${prov.kind.extension()})")
+    }
+    let (actual_size, actual_sha256, _) = hash_file(tgt.target_path) catch {
+        err => return .Corrupt("cannot read cached artifact: ${light_cljs.config_file.format_io_kind(err.kind)}")
+    }
+    if actual_size != prov.size {
+        return .Corrupt("cached artifact size mismatch: expected ${prov.size} bytes, got $actual_size bytes")
+    }
+    if actual_sha256 != prov.sha256 {
+        return .Corrupt("cached artifact sha256 mismatch: expected ${prov.sha256}, got $actual_sha256")
+    }
+    if validate_artifact_file_structure(tgt.target_path, tgt.kind) is .Err(reason) {
+        return .Corrupt(reason)
+    }
+    let canon_art = light_cljs.library_manifest.canonicalize_path(tgt.target_path) catch {
+        std.sys.IoError { .. } => tgt.target_path.clone()
+    }
+    let canon_prov = light_cljs.library_manifest.canonicalize_path(tgt.provenance_path) catch {
+        std.sys.IoError { .. } => tgt.provenance_path.clone()
+    }
+    .Hit(CachedArtifact {
+        path: canon_art
+        provenance_path: .Some(canon_prov)
+        provenance: move prov
+        cache_status: .CacheHit
+    })
+}
+
+priv fn try_reuse_m2_artifact(
+    m2_path: str,
+    library: light_cljs.library_manifest.LibraryName,
+    version: str,
+    kind: MavenArtifactKind
+) -> M2Lookup needs { std.sys.Fs } {
+    let st = match light_cljs.library_manifest.stat_metadata(m2_path) {
+        .Ok(s) => s
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Missing
+        .Err(err) => return .Invalid("cannot inspect file: ${light_cljs.config_file.format_io_kind(err.kind)}")
+    }
+    if st.kind != .File { return .Invalid("path is not a regular file") }
+    let (size, actual_sha256, actual_sha1) = hash_file(m2_path) catch {
+        err => return .Invalid("cannot read file: ${light_cljs.config_file.format_io_kind(err.kind)}")
+    }
+    let verified_checksum: Option<VerifiedChecksum> = .None
+    let algs: [ChecksumAlgorithm] = [.Sha256, .Sha1]
+    for i in 0..algs.len() {
+        let alg = algs[i]
+        let actual = if alg is .Sha256 { actual_sha256 } else { actual_sha1 }
+        let cs_path = "$m2_path.${alg.extension()}"
+        let text = std.sys.Fs.read_text(cs_path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue
+            std.sys.IoError { kind: ik, .. } => return .Invalid("cannot read companion ${alg.extension()} checksum file: ${light_cljs.config_file.format_io_kind(ik)}")
+            std.Malformed { .. } => return .Invalid("malformed companion ${alg.extension()} checksum file at $cs_path")
+        }
+        let .Some(expected) = parse_checksum_text(text, alg) else {
+            return .Invalid("malformed companion ${alg.extension()} checksum file at $cs_path")
+        }
+        if expected != actual {
+            return .Invalid("${alg.extension()} checksum mismatch in ~/.m2: expected $expected, got $actual")
+        }
+        verified_checksum = .Some(VerifiedChecksum { algorithm: alg, digest: expected })
+        break
+    }
+    if validate_artifact_file_structure(m2_path, kind) is .Err(reason) {
+        return .Invalid(reason)
+    }
+    let canon_m2 = light_cljs.library_manifest.canonicalize_path(m2_path) catch {
+        std.sys.IoError { .. } => m2_path.clone()
+    }
+    .Hit(CachedArtifact {
+        path: canon_m2.clone()
+        provenance_path: .None
+        provenance: ArtifactProvenance {
+            library: library.clone_lib()
+            version: version.clone()
+            kind
+            origin: .LocalM2 { path: canon_m2 }
+            size
+            sha256: actual_sha256
+            verified_checksum
+        }
+        cache_status: .M2Hit
+    })
+}
+
+priv fn hash_file(path: str) -> (u64, str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h256 = light_cljs.sha256.Sha256.new()
+    let h1 = Sha1.new()
+    let total: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(STREAM_BUFFER_SIZE)
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, total, STREAM_BUFFER_SIZE, mut buf)?
+        if n == 0 { break }
+        total += n
+        let slice = buf.view_of()
+        h256.update(slice)
+        h1.update(slice)
+    }
+    (total, light_cljs.sha256.hex(h256.finish()), sha1_hex(h1.finish()))
+}
+
+// ---------------------------------------------------------------------------
+// Structural validation for POM XML and JAR (ZIP) archives
+
+priv fn validate_artifact_file_structure(path: str, kind: MavenArtifactKind) -> Result<(), str> needs { std.sys.Fs } {
+    match kind {
+        .Pom => {
+            let bytes = std.sys.Fs.read(path) catch {
+                err => return .Err("cannot read POM file: ${light_cljs.config_file.format_io_kind(err.kind)}")
+            }
+            validate_pom_bytes(bytes.view_of())
+        }
+        .Jar => light_cljs.jar_extractor.validate_jar_file_structure(path)
+    }
+}
+
+pub fn validate_pom_bytes(bytes: [u8]) -> Result<(), str> {
+    if bytes.is_empty() { return .Err("POM file is empty") }
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 { return .Err("POM file contains NUL bytes") }
+    }
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => return .Err("POM file is not valid UTF-8")
+    }
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let tb: [u8] = text
+    let body = if start == 3 {
+        std.text.from_utf8_slice(tb[3..tb.len()]) catch { std.Malformed { .. } => text }
+    } else { text }
+    validate_pom_xml(body)
+}
+
+pub fn validate_pom_xml(text: str) -> Result<(), str> {
+    let tb: [u8] = text
+    let ci: u64 = 0
+    while ci < tb.len() {
+        let dec = std.text.decode_char(text, ci)
+        let cp: u32 = dec.c
+        if !is_xml_char(cp) {
+            return .Err("POM XML contains invalid character U+${light_cljs.jar_extractor.format_hex_u32_pad(cp, 4)}")
+        }
+        ci += dec.len
+    }
+    let sc = XmlScanner { text: text.clone(), bytes: tb, pos: 0 }
+    let has_doctype_res = try sc.parse_prolog()
+    let has_doctype = match has_doctype_res { .Ok(v) => v, .Err(m) => return .Err(m.msg) }
+    if sc.pos >= sc.bytes.len() {
+        return .Err("POM XML has no root <project> element")
+    }
+    if !sc.starts_with("<") || sc.starts_with("</") || sc.starts_with("<!") || sc.starts_with("<?") {
+        return .Err("unexpected content before POM XML root element")
+    }
+    let root_res = try sc.parse_start_tag(has_doctype)
+    let (root_name, root_self_closing) = match root_res { .Ok(v) => v, .Err(m) => return .Err(m.msg) }
+    let rnb: [u8] = root_name
+    let colon_at: Option<u64> = .None
+    let second_colon = false
+    for i in 0..rnb.len() {
+        if rnb[i] == ':' {
+            if colon_at.is_none() { colon_at = .Some(i) } else { second_colon = true }
+        }
+    }
+    let root_local = match colon_at {
+        .Some(c) if c > 0 && !second_colon => std.text.from_utf8_slice(rnb[c + 1..rnb.len()]) catch {
+            std.Malformed { .. } => return .Err("invalid UTF-8 in POM root element name")
+        }
+        .None => root_name
+        _ => ""
+    }
+    if root_local != "project" {
+        return .Err("POM XML root element must be <project>, found <$root_name>")
+    }
+    let stack: Vec<str> = []
+    if !root_self_closing { stack.push(move root_name) }
+    while !stack.is_empty() {
+        if sc.pos >= sc.bytes.len() {
+            let unclosed = stack[stack.len() - 1]
+            return .Err("POM XML is truncated: unclosed <$unclosed> element")
+        }
+        if sc.starts_with("</") {
+            let cr = try sc.parse_end_tag()
+            let close_name = match cr { .Ok(v) => v, .Err(m) => return .Err(m.msg) }
+            let expected = stack.pop() catch {
+                std.NotFound { .. } => return .Err("internal XML stack underflow")
+            }
+            if close_name != expected {
+                return .Err("malformed POM XML: mismatched closing tag </$close_name> for open <$expected>")
+            }
+        } else if sc.starts_with("<!--") {
+            if (try sc.parse_comment()) is .Err(m) { return .Err(m.msg) }
+        } else if sc.starts_with("<![CDATA[") {
+            if (try sc.parse_cdata()) is .Err(m) { return .Err(m.msg) }
+        } else if sc.starts_with("<?") {
+            if (try sc.parse_processing_instruction()) is .Err(m) { return .Err(m.msg) }
+        } else if sc.starts_with("<!") {
+            return .Err("unexpected XML declaration inside POM element")
+        } else if sc.starts_with("<") {
+            let sr = try sc.parse_start_tag(has_doctype)
+            let (tag_name, self_closing) = match sr { .Ok(v) => v, .Err(m) => return .Err(m.msg) }
+            if !self_closing {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return .Err("POM XML nesting depth exceeds limit")
+                }
+                stack.push(move tag_name)
+            }
+        } else {
+            if (try sc.parse_char_data(has_doctype)) is .Err(m) { return .Err(m.msg) }
+        }
+    }
+    match try sc.parse_epilog() {
+        .Ok(_) => .Ok(())
+        .Err(m) => .Err(m.msg)
+    }
+}
+
+priv struct XmlScanner {
+    text: str
+    bytes: [u8]
+    pos: u64
+}
+
+priv fn XmlScanner.starts_with(sc: XmlScanner, prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if sc.pos + pb.len() > sc.bytes.len() { return false }
+    for i in 0..pb.len() {
+        if sc.bytes[sc.pos + i] != pb[i] { return false }
+    }
+    true
+}
+
+priv fn XmlScanner.skip_ws(mut sc: XmlScanner) -> bool {
+    let start = sc.pos
+    while sc.pos < sc.bytes.len() && is_xml_space(sc.bytes[sc.pos]) {
+        sc.pos += 1
+    }
+    sc.pos > start
+}
+
+priv fn XmlScanner.parse_prolog(mut sc: XmlScanner) -> bool fails { light_cljs.jar_extractor.TextErr } {
+    if sc.starts_with("<?xml") && sc.pos + 5 < sc.bytes.len() {
+        let nb = sc.bytes[sc.pos + 5]
+        if is_xml_space(nb) || nb == '?' {
+            sc.parse_xml_decl()?
+        }
+    }
+    let seen_doctype = false
+    loop {
+        let _ = sc.skip_ws()
+        if sc.starts_with("<!--") {
+            sc.parse_comment()?
+        } else if sc.starts_with("<?") {
+            sc.parse_processing_instruction()?
+        } else if sc.starts_with("<!DOCTYPE") {
+            if seen_doctype { fail light_cljs.jar_extractor.TextErr { msg: "duplicate <!DOCTYPE> declaration in POM XML" } }
+            sc.parse_doctype()?
+            seen_doctype = true
+        } else {
+            return seen_doctype
+        }
+    }
+}
+
+priv fn XmlScanner.parse_epilog(mut sc: XmlScanner) fails { light_cljs.jar_extractor.TextErr } {
+    loop {
+        let _ = sc.skip_ws()
+        if sc.pos >= sc.bytes.len() { return }
+        if sc.starts_with("<!--") {
+            sc.parse_comment()?
+        } else if sc.starts_with("<?") {
+            sc.parse_processing_instruction()?
+        } else {
+            fail light_cljs.jar_extractor.TextErr { msg: "unexpected trailing content after closing </project> element" }
+        }
+    }
+}
+
+priv fn XmlScanner.parse_xml_decl(mut sc: XmlScanner) fails { light_cljs.jar_extractor.TextErr } {
+    sc.pos += 5
+    let saw_version = false
+    let seen_attrs: Vec<str> = []
+    loop {
+        let had_ws = sc.skip_ws()
+        if sc.starts_with("?>") {
+            sc.pos += 2
+            if !saw_version { fail light_cljs.jar_extractor.TextErr { msg: "XML declaration in POM is missing version attribute" } }
+            return
+        }
+        if sc.pos >= sc.bytes.len() { fail light_cljs.jar_extractor.TextErr { msg: "unterminated XML declaration in POM" } }
+        if !had_ws { fail light_cljs.jar_extractor.TextErr { msg: "malformed XML declaration in POM" } }
+        let attr = sc.parse_name()?
+        for i in 0..seen_attrs.len() {
+            if seen_attrs[i] == attr { fail light_cljs.jar_extractor.TextErr { msg: "duplicate attribute ${dq(attr)} in POM XML declaration" } }
+        }
+        seen_attrs.push(attr.clone())
+        if attr == "version" { saw_version = true }
+        let _ = sc.skip_ws()
+        if sc.pos >= sc.bytes.len() || sc.bytes[sc.pos] != '=' {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed XML declaration in POM: expected '=' after ${dq(attr)}" }
+        }
+        sc.pos += 1
+        let _ = sc.skip_ws()
+        if sc.pos >= sc.bytes.len() || (sc.bytes[sc.pos] != '"' && sc.bytes[sc.pos] != 39) {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed XML declaration in POM: expected quoted value for ${dq(attr)}" }
+        }
+        let quote = sc.bytes[sc.pos]
+        sc.pos += 1
+        let val_start = sc.pos
+        while sc.pos < sc.bytes.len() && sc.bytes[sc.pos] != quote {
+            let b = sc.bytes[sc.pos]
+            if b == '<' || b == '>' { fail light_cljs.jar_extractor.TextErr { msg: "malformed XML declaration value in POM" } }
+            sc.pos += 1
+        }
+        if sc.pos >= sc.bytes.len() || sc.bytes[sc.pos] != quote {
+            fail light_cljs.jar_extractor.TextErr { msg: "unterminated quoted value in POM XML declaration" }
+        }
+        if sc.pos == val_start { fail light_cljs.jar_extractor.TextErr { msg: "empty value for ${dq(attr)} in POM XML declaration" } }
+        sc.pos += 1
+    }
+}
+
+priv fn find_bytes_from(hay: [u8], from: u64, needle: str) -> Option<u64> {
+    let nb: [u8] = needle
+    if nb.is_empty() { return .Some(from) }
+    if from + nb.len() > hay.len() { return .None }
+    let limit = hay.len() - nb.len() + 1
+    for i in from..limit {
+        let ok = for j in 0..nb.len() {
+            if hay[i + j] != nb[j] { break false }
+        } else { true }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn XmlScanner.parse_comment(mut sc: XmlScanner) fails { light_cljs.jar_extractor.TextErr } {
+    sc.pos += 4
+    let .Some(end) = find_bytes_from(sc.bytes, sc.pos, "-->") else {
+        fail light_cljs.jar_extractor.TextErr { msg: "unterminated XML comment in POM" }
+    }
+    if end > sc.pos && sc.bytes[end - 1] == '-' {
+        fail light_cljs.jar_extractor.TextErr { msg: "malformed XML comment containing '--' in POM" }
+    }
+    if end > sc.pos + 1 {
+        for i in sc.pos..(end - 1) {
+            if sc.bytes[i] == '-' && sc.bytes[i + 1] == '-' {
+                fail light_cljs.jar_extractor.TextErr { msg: "malformed XML comment containing '--' in POM" }
+            }
+        }
+    }
+    sc.pos = end + 3
+}
+
+priv fn XmlScanner.parse_processing_instruction(mut sc: XmlScanner) fails { light_cljs.jar_extractor.TextErr } {
+    sc.pos += 2
+    let target = sc.parse_name() catch {
+        _ => fail light_cljs.jar_extractor.TextErr { msg: "malformed XML processing instruction target in POM" }
+    }
+    if eq_icase(target, "xml") { fail light_cljs.jar_extractor.TextErr { msg: "misplaced XML declaration in POM" } }
+    if sc.starts_with("?>") { sc.pos += 2; return }
+    if !sc.skip_ws() { fail light_cljs.jar_extractor.TextErr { msg: "malformed XML processing instruction in POM" } }
+    let .Some(end) = find_bytes_from(sc.bytes, sc.pos, "?>") else {
+        fail light_cljs.jar_extractor.TextErr { msg: "unterminated XML processing instruction in POM" }
+    }
+    sc.pos = end + 2
+}
+
+priv fn XmlScanner.parse_doctype(mut sc: XmlScanner) fails { light_cljs.jar_extractor.TextErr } {
+    sc.pos += 9
+    if !sc.skip_ws() { fail light_cljs.jar_extractor.TextErr { msg: "malformed <!DOCTYPE> declaration in POM XML" } }
+    let _ = sc.parse_name() catch {
+        _ => fail light_cljs.jar_extractor.TextErr { msg: "malformed <!DOCTYPE> root name in POM XML" }
+    }
+    let in_subset = false
+    let quote: u8 = 0
+    while sc.pos < sc.bytes.len() {
+        if quote != 0 {
+            let b = sc.bytes[sc.pos]
+            sc.pos += 1
+            if b == quote { quote = 0 }
+            continue
+        }
+        if sc.starts_with("<!--") {
+            sc.parse_comment()?
+            continue
+        }
+        let b = sc.bytes[sc.pos]
+        if b == '"' || b == 39 {
+            quote = b
+            sc.pos += 1
+        } else if b == '[' && !in_subset {
+            in_subset = true
+            sc.pos += 1
+        } else if b == ']' && in_subset {
+            in_subset = false
+            sc.pos += 1
+        } else if b == '>' && !in_subset {
+            sc.pos += 1
+            return
+        } else {
+            sc.pos += 1
+        }
+    }
+    fail light_cljs.jar_extractor.TextErr { msg: "unterminated <!DOCTYPE> declaration in POM XML" }
+}
+
+priv fn XmlScanner.parse_cdata(mut sc: XmlScanner) fails { light_cljs.jar_extractor.TextErr } {
+    sc.pos += 9
+    let .Some(end) = find_bytes_from(sc.bytes, sc.pos, "]]>") else {
+        fail light_cljs.jar_extractor.TextErr { msg: "unterminated CDATA section in POM XML" }
+    }
+    sc.pos = end + 3
+}
+
+priv fn XmlScanner.parse_start_tag(mut sc: XmlScanner, has_doctype: bool) -> (str, bool) fails { light_cljs.jar_extractor.TextErr } {
+    sc.pos += 1
+    let tag_name = sc.parse_name()?
+    let seen_attrs: Vec<str> = []
+    loop {
+        let had_ws = sc.skip_ws()
+        if sc.starts_with("/>") {
+            sc.pos += 2
+            return (move tag_name, true)
+        }
+        if sc.pos < sc.bytes.len() && sc.bytes[sc.pos] == '>' {
+            sc.pos += 1
+            return (move tag_name, false)
+        }
+        if sc.pos >= sc.bytes.len() { fail light_cljs.jar_extractor.TextErr { msg: "POM XML is truncated inside <$tag_name> start tag" } }
+        if !had_ws { fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: expected whitespace before attribute in <$tag_name>" } }
+        let attr = sc.parse_name()?
+        for i in 0..seen_attrs.len() {
+            if seen_attrs[i] == attr { fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: duplicate attribute ${dq(attr)} on <$tag_name>" } }
+        }
+        seen_attrs.push(attr.clone())
+        let _ = sc.skip_ws()
+        if sc.pos >= sc.bytes.len() || sc.bytes[sc.pos] != '=' {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: expected '=' after attribute ${dq(attr)} on <$tag_name>" }
+        }
+        sc.pos += 1
+        let _ = sc.skip_ws()
+        if sc.pos >= sc.bytes.len() || (sc.bytes[sc.pos] != '"' && sc.bytes[sc.pos] != 39) {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: expected quoted value for attribute ${dq(attr)} on <$tag_name>" }
+        }
+        let quote = sc.bytes[sc.pos]
+        sc.pos += 1
+        sc.parse_attr_value(quote, has_doctype)?
+    }
+}
+
+priv fn XmlScanner.parse_attr_value(mut sc: XmlScanner, quote: u8, has_doctype: bool) fails { light_cljs.jar_extractor.TextErr } {
+    while sc.pos < sc.bytes.len() {
+        let b = sc.bytes[sc.pos]
+        if b == quote { sc.pos += 1; return }
+        if b == '<' { fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: '<' is not allowed inside attribute value" } }
+        if b == '&' { sc.parse_reference(has_doctype)? } else { sc.pos += 1 }
+    }
+    fail light_cljs.jar_extractor.TextErr { msg: "POM XML is truncated: unterminated attribute value" }
+}
+
+priv fn XmlScanner.parse_end_tag(mut sc: XmlScanner) -> str fails { light_cljs.jar_extractor.TextErr } {
+    sc.pos += 2
+    let tag_name = sc.parse_name()?
+    let _ = sc.skip_ws()
+    if sc.pos >= sc.bytes.len() || sc.bytes[sc.pos] != '>' {
+        fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: expected '>' to close </$tag_name>" }
+    }
+    sc.pos += 1
+    move tag_name
+}
+
+priv fn XmlScanner.parse_char_data(mut sc: XmlScanner, has_doctype: bool) fails { light_cljs.jar_extractor.TextErr } {
+    while sc.pos < sc.bytes.len() {
+        let b = sc.bytes[sc.pos]
+        if b == '<' { return }
+        if b == '&' {
+            sc.parse_reference(has_doctype)?
+        } else if b == ']' && sc.starts_with("]]>") {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed POM XML: ']]>' is not allowed in character data" }
+        } else {
+            sc.pos += 1
+        }
+    }
+}
+
+priv fn parse_radix_u32(bs: [u8], radix: u32) -> Option<u32> {
+    if bs.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if radix == 16 && b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u32() }
+            else if radix == 16 && b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u32() }
+            else { return .None }
+        if d >= radix { return .None }
+        acc = acc * radix.to_u64() + d.to_u64()
+        if acc > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn XmlScanner.parse_reference(mut sc: XmlScanner, has_doctype: bool) fails { light_cljs.jar_extractor.TextErr } {
+    sc.pos += 1
+    if sc.pos < sc.bytes.len() && sc.bytes[sc.pos] == '#' {
+        sc.pos += 1
+        let radix: u32 = 10
+        if sc.pos < sc.bytes.len() && sc.bytes[sc.pos] == 'x' {
+            sc.pos += 1
+            radix = 16
+        }
+        let start = sc.pos
+        while sc.pos < sc.bytes.len() && sc.bytes[sc.pos] != ';' {
+            let b = sc.bytes[sc.pos]
+            let valid = if radix == 16 { light_cljs.jar_extractor.is_ascii_hexdigit(b) } else { b >= '0' && b <= '9' }
+            if !valid { fail light_cljs.jar_extractor.TextErr { msg: "malformed numeric character reference in POM XML" } }
+            sc.pos += 1
+        }
+        if sc.pos == start || sc.pos >= sc.bytes.len() || sc.bytes[sc.pos] != ';' {
+            fail light_cljs.jar_extractor.TextErr { msg: "malformed numeric character reference in POM XML" }
+        }
+        let .Some(code) = parse_radix_u32(sc.bytes[start..sc.pos], radix) else {
+            fail light_cljs.jar_extractor.TextErr { msg: "out-of-range character reference in POM XML" }
+        }
+        sc.pos += 1
+        if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) {
+            fail light_cljs.jar_extractor.TextErr { msg: "invalid Unicode character reference in POM XML" }
+        }
+        if !is_xml_char(code) { fail light_cljs.jar_extractor.TextErr { msg: "forbidden XML character reference in POM XML" } }
+    } else {
+        let name = sc.parse_name() catch {
+            _ => fail light_cljs.jar_extractor.TextErr { msg: "malformed entity reference in POM XML" }
+        }
+        if sc.pos >= sc.bytes.len() || sc.bytes[sc.pos] != ';' {
+            fail light_cljs.jar_extractor.TextErr { msg: "unterminated entity reference &$name in POM XML" }
+        }
+        sc.pos += 1
+        if !has_doctype && name != "amp" && name != "lt" && name != "gt" && name != "quot" && name != "apos" {
+            fail light_cljs.jar_extractor.TextErr { msg: "undeclared XML entity reference &$name; in POM XML" }
+        }
+    }
+}
+
+priv fn XmlScanner.parse_name(mut sc: XmlScanner) -> str fails { light_cljs.jar_extractor.TextErr } {
+    if sc.pos >= sc.bytes.len() { fail light_cljs.jar_extractor.TextErr { msg: "POM XML is truncated where an XML name was expected" } }
+    let start = sc.pos
+    let first = std.text.decode_char(sc.text, sc.pos)
+    let fcp: u32 = first.c
+    if !is_xml_name_start_char(fcp) {
+        fail light_cljs.jar_extractor.TextErr { msg: "invalid XML name starting with U+${light_cljs.jar_extractor.format_hex_u32_pad(fcp, 4)} in POM" }
+    }
+    sc.pos += first.len
+    while sc.pos < sc.bytes.len() {
+        let dec = std.text.decode_char(sc.text, sc.pos)
+        if is_xml_name_char(dec.c) {
+            sc.pos += dec.len
+        } else {
+            break
+        }
+    }
+    std.text.from_utf8_slice(sc.bytes[start..sc.pos]) catch {
+        std.Malformed { .. } => fail light_cljs.jar_extractor.TextErr { msg: "invalid UTF-8 in XML name" }
+    }
+}
+
+pub fn is_xml_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+pub fn is_xml_char(ch: u32) -> bool {
+    ch == 0x09 || ch == 0x0a || ch == 0x0d
+        || (ch >= 0x20 && ch <= 0xd7ff)
+        || (ch >= 0xe000 && ch <= 0xfffd)
+        || (ch >= 0x10000 && ch <= 0x10ffff)
+}
+
+pub fn is_xml_name_start_char(ch: u32) -> bool {
+    (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_' || ch == ':'
+        || (ch >= 0xc0 && ch <= 0xd6) || (ch >= 0xd8 && ch <= 0xf6)
+        || (ch >= 0xf8 && ch <= 0x2ff) || (ch >= 0x370 && ch <= 0x37d)
+        || (ch >= 0x37f && ch <= 0x1fff) || (ch >= 0x200c && ch <= 0x200d)
+        || (ch >= 0x2070 && ch <= 0x218f) || (ch >= 0x2c00 && ch <= 0x2fef)
+        || (ch >= 0x3001 && ch <= 0xd7ff) || (ch >= 0xf900 && ch <= 0xfdcf)
+        || (ch >= 0xfdf0 && ch <= 0xfffd) || (ch >= 0x10000 && ch <= 0xeffff)
+}
+
+pub fn is_xml_name_char(ch: u32) -> bool {
+    is_xml_name_start_char(ch)
+        || (ch >= '0' && ch <= '9')
+        || ch == '-' || ch == '.' || ch == 0xb7
+        || (ch >= 0x0300 && ch <= 0x036f)
+        || (ch >= 0x203f && ch <= 0x2040)
+}
+
+// ---------------------------------------------------------------------------
+// Checksum parsing and pure-Blood SHA-1 (FIPS 180-4)
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+pub fn parse_checksum_text(text: str, algorithm: ChecksumAlgorithm) -> Option<str> {
+    if text.contains("\0") { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let tb: [u8] = trimmed
+    let cand_start: u64 = 0
+    if tb.len() >= 2 {
+        for i in 0..(tb.len() - 1) {
+            if tb[i] == ')' && tb[i + 1] == '=' {
+                cand_start = i + 2
+                break
+            }
+        }
+    }
+    while cand_start < tb.len() && is_ascii_ws(tb[cand_start]) { cand_start += 1 }
+    let cand_end = cand_start
+    while cand_end < tb.len() && !is_ascii_ws(tb[cand_end]) { cand_end += 1 }
+    let cand_res = try std.text.from_utf8_slice(tb[cand_start..cand_end])
+    let .Ok(cand) = cand_res else { return .None }
+    if !is_all_hex(cand, algorithm.hex_len()) { return .None }
+    .Some(lower(cand))
+}
+
+@overflow(wrap)
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32 - n))
+}
+
+pub struct Sha1 {
+    s0: u32
+    s1: u32
+    s2: u32
+    s3: u32
+    s4: u32
+    block: Vec<u8>
+    length: u64
+}
+
+pub fn Sha1.new() -> Sha1 {
+    Sha1 {
+        s0: 0x67452301
+        s1: 0xefcdab89
+        s2: 0x98badcfe
+        s3: 0x10325476
+        s4: 0xc3d2e1f0
+        block: Vec.with_capacity(64)
+        length: 0
+    }
+}
+
+@overflow(wrap)
+priv fn sha1_compress(mut h: Sha1, data: [u8], off: u64) {
+    let w: Vec<u32> = Vec.with_capacity(80)
+    for i in 0..16 {
+        let j = off + i * 4
+        let word = (data[j].to_u32() << 24)
+            | (data[j + 1].to_u32() << 16)
+            | (data[j + 2].to_u32() << 8)
+            | data[j + 3].to_u32()
+        w.push(word)
+    }
+    for i in 16..80 {
+        w.push(rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1))
+    }
+    let a = h.s0
+    let b = h.s1
+    let c = h.s2
+    let d = h.s3
+    let e = h.s4
+    for i in 0..80 {
+        let (f, k): (u32, u32) = if i < 20 {
+            ((b & c) | ((b ^ 0xffffffff) & d), 0x5a827999)
+        } else if i < 40 {
+            (b ^ c ^ d, 0x6ed9eba1)
+        } else if i < 60 {
+            ((b & c) | (b & d) | (c & d), 0x8f1bbcdc)
+        } else {
+            (b ^ c ^ d, 0xca62c1d6)
+        }
+        let temp = rotl32(a, 5) + f + e + k + w[i]
+        e = d
+        d = c
+        c = rotl32(b, 30)
+        b = a
+        a = temp
+    }
+    h.s0 = h.s0 + a
+    h.s1 = h.s1 + b
+    h.s2 = h.s2 + c
+    h.s3 = h.s3 + d
+    h.s4 = h.s4 + e
+}
+
+@overflow(wrap)
+pub fn Sha1.update(mut h: Sha1, data: [u8]) {
+    h.length = h.length + data.len()
+    let pos: u64 = 0
+    if !h.block.is_empty() {
+        let rem = 64 - h.block.len()
+        let take = if data.len() < rem { data.len() } else { rem }
+        for i in 0..take { h.block.push(data[i]) }
+        pos = take
+        if h.block.len() < 64 { return }
+        sha1_compress(mut h, h.block.view_of(), 0)
+        h.block.clear()
+    }
+    while pos + 64 <= data.len() {
+        sha1_compress(mut h, data, pos)
+        pos += 64
+    }
+    for i in pos..data.len() {
+        h.block.push(data[i])
+    }
+}
+
+@overflow(wrap)
+pub fn Sha1.finish(mut h: Sha1) -> Vec<u8> {
+    let bits = h.length * 8
+    h.block.push(0x80)
+    if h.block.len() > 56 {
+        if h.block.len() < 64 {
+            h.block.reserve(64 - h.block.len())
+            while h.block.len() < 64 { h.block.push(0) }
+        }
+        sha1_compress(mut h, h.block.view_of(), 0)
+        h.block.clear()
+    }
+    if h.block.len() < 56 {
+        h.block.reserve(56 - h.block.len())
+        while h.block.len() < 56 { h.block.push(0) }
+    }
+    for i in 0..8 {
+        let shift: u64 = 56 - i * 8
+        h.block.push(((bits >> shift) & 0xff).to_u8())
+    }
+    sha1_compress(mut h, h.block.view_of(), 0)
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_u32_be(h.s0)
+    out.push_u32_be(h.s1)
+    out.push_u32_be(h.s2)
+    out.push_u32_be(h.s3)
+    out.push_u32_be(h.s4)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn sha1_hex(digest: [u8]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(40)
+    for i in 0..digest.len() {
+        let b = digest[i]
+        out.push_byte(digits[(b >> 4).to_u64()])
+        out.push_byte(digits[(b & 0x0f).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn sha1_digest_hex(data: [u8]) -> str {
+    let h = Sha1.new()
+    h.update(data)
+    sha1_hex(h.finish().view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Provenance serialization
+
+pub fn format_provenance(prov: ArtifactProvenance) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$PROVENANCE_HEADER\n")
+    out.push_str("library=${prov.library.format()}\n")
+    out.push_str("version=${prov.version}\n")
+    out.push_str("kind=${prov.kind.extension()}\n")
+    match prov.origin {
+        .Remote { repository, url } => {
+            out.push_str("origin=remote\nrepository=$repository\nurl=$url\n")
+        }
+        .LocalM2 { path } => {
+            out.push_str("origin=m2\nm2_path=$path\n")
+        }
+    }
+    out.push_str("size=${prov.size}\n")
+    out.push_str("sha256=${prov.sha256}\n")
+    match prov.verified_checksum {
+        .Some(cs) => out.push_str("checksum=${cs.algorithm.extension()}:${cs.digest}\n")
+        .None => out.push_str("checksum=none\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    let r = try std.text.from_utf8_slice(sb[pb.len()..sb.len()])
+    match r { .Ok(v) => .Some(move v), .Err(_) => .None }
+}
+
+pub fn parse_provenance(text: str) -> Option<ArtifactProvenance> {
+    let lines = text.lines()
+    let idx: u64 = 0
+    if idx >= lines.len() || lines[idx] != PROVENANCE_HEADER { return .None }
+    idx += 1
+    if idx >= lines.len() { return .None }
+    let .Some(lib_s) = strip_prefix_opt(lines[idx], "library=") else { return .None }
+    let .Some(library) = light_cljs.library_manifest.LibraryName.parse(lib_s) else { return .None }
+    idx += 1
+    if idx >= lines.len() { return .None }
+    let .Some(version) = strip_prefix_opt(lines[idx], "version=") else { return .None }
+    idx += 1
+    if idx >= lines.len() { return .None }
+    let .Some(kind_s) = strip_prefix_opt(lines[idx], "kind=") else { return .None }
+    let .Some(kind) = artifact_kind_from_label(kind_s) else { return .None }
+    idx += 1
+    if idx >= lines.len() { return .None }
+    let .Some(orig_k) = strip_prefix_opt(lines[idx], "origin=") else { return .None }
+    idx += 1
+    let origin: ArtifactOrigin = if orig_k == "remote" {
+        if idx + 1 >= lines.len() { return .None }
+        let .Some(repository) = strip_prefix_opt(lines[idx], "repository=") else { return .None }
+        let .Some(url) = strip_prefix_opt(lines[idx + 1], "url=") else { return .None }
+        idx += 2
+        if repository.is_empty() || !url.starts_with("https://") { return .None }
+        .Remote { repository, url }
+    } else if orig_k == "m2" {
+        if idx >= lines.len() { return .None }
+        let .Some(path) = strip_prefix_opt(lines[idx], "m2_path=") else { return .None }
+        idx += 1
+        if path.is_empty() { return .None }
+        .LocalM2 { path }
+    } else {
+        return .None
+    }
+    if idx + 2 >= lines.len() { return .None }
+    let .Some(sz_s) = strip_prefix_opt(lines[idx], "size=") else { return .None }
+    let size = std.num.parse_u64(sz_s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let .Some(sha_raw) = strip_prefix_opt(lines[idx + 1], "sha256=") else { return .None }
+    if !is_all_hex(sha_raw, 64) { return .None }
+    let .Some(cs_raw) = strip_prefix_opt(lines[idx + 2], "checksum=") else { return .None }
+    idx += 3
+    let verified_checksum: Option<VerifiedChecksum> = if cs_raw == "none" {
+        .None
+    } else {
+        let cb: [u8] = cs_raw
+        let col: Option<u64> = .None
+        for j in 0..cb.len() {
+            if cb[j] == ':' { col = .Some(j); break }
+        }
+        let .Some(c) = col else { return .None }
+        let alg_s = std.text.from_utf8_slice(cb[0..c]) catch { std.Malformed { .. } => return .None }
+        let dig_s = std.text.from_utf8_slice(cb[c + 1..cb.len()]) catch { std.Malformed { .. } => return .None }
+        let .Some(alg) = checksum_alg_from_label(alg_s) else { return .None }
+        if !is_all_hex(dig_s, alg.hex_len()) { return .None }
+        .Some(VerifiedChecksum { algorithm: alg, digest: lower(dig_s) })
+    }
+    if idx != lines.len() { return .None }
+    .Some(ArtifactProvenance {
+        library
+        version
+        kind
+        origin
+        size
+        sha256: lower(sha_raw)
+        verified_checksum
+    })
+}
+
+pub fn artifact_lock_key(relative_path: str) -> str {
+    let fp = light_cljs.sha256.Fingerprint.new("light-cljs.maven.artifact.v1")
+    fp.text(relative_path)
+    light_cljs.sha256.hex(fp.finish())
+}
+
+priv fn cleanup_stale_temps(dir: str, filename: str) needs { std.sys.Fs } {
+    let art_prefix = ".tmp-$filename-"
+    let prov_prefix = ".tmp-$filename$PROVENANCE_SUFFIX-"
+    let res = try std.sys.Fs.list(dir)
+    let .Ok(entries) = res else { return }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.starts_with(art_prefix) || name.starts_with(prov_prefix) {
+            let rm = try std.sys.Fs.remove(join_path(dir, name))
+            match rm { .Ok(_) => (), .Err(_) => () }
+        }
+    }
+}
