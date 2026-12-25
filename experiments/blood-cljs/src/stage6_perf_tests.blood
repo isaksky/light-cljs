@@ -1,0 +1,123 @@
+namespace light_cljs.stage6_perf_tests
+
+// Track 4 (Stages 4A–4C) hot-path parser, emitter, cache key & codec tests.
+
+priv fn check_atom(s: str, expected: light_cljs.literals.AtomKind) {
+    let bs: [u8] = s
+    assert light_cljs.literals.classify_atom(bs, 0, bs.len()) == expected
+}
+
+priv fn check_sym(s: str, expected: bool) {
+    let bs: [u8] = s
+    assert light_cljs.literals.symbol(bs, 0, bs.len()) == expected
+}
+
+test "stage4a literals hot-cold split edge cases" {
+    check_atom("nil", .Nil)
+    check_atom("true", .BoolTrue)
+    check_atom("false", .BoolFalse)
+    check_atom("+", .Symbol)
+    check_atom("-", .Symbol)
+    check_atom("/", .Symbol)
+    check_atom("foo", .Symbol)
+    check_atom("foo/bar", .Symbol)
+    check_atom("foo//", .Symbol)
+    check_atom("abcdefghijklmnop", .Symbol)
+    check_atom("abcdefghijklmnopq", .Symbol)
+    check_atom("abcdefghij/klmnopq", .Symbol)
+    check_atom("abcdefghij/1bad", .InvalidSymbol)
+    check_atom("foo/bar/baz", .InvalidSymbol)
+    check_atom("foo:/bar", .InvalidSymbol)
+    check_atom("foo:", .InvalidSymbol)
+    check_atom("::foo", .KeywordAuto)
+    check_sym("::foo", false)
+    check_atom(":kw", .KeywordPlain)
+    check_atom("::auto", .KeywordAuto)
+    check_atom(":", .InvalidKeyword)
+    check_atom(":::bad", .InvalidKeyword)
+    check_atom(":a/b", .KeywordPlain)
+    check_atom("0", .NumInteger)
+    check_atom("42", .NumInteger)
+    check_atom("-123", .NumInteger)
+    check_atom("+9", .NumInteger)
+    check_atom("077", .NumInteger)
+    check_atom("08", .InvalidNumber)
+    check_atom("0x1f", .NumInteger)
+    check_atom("16rff", .NumInteger)
+    check_atom("42N", .NumBigInteger)
+    check_atom("3/4", .NumRatio)
+    check_atom("3/0", .InvalidNumber)
+    check_atom("1.5", .NumFloat)
+    check_atom("1e-3", .NumFloat)
+    check_atom("1.5M", .NumDecimal)
+    // Arabic-Indic digit U+0661 (UTF-8: 0xD9 0xA1)
+    check_atom("\u{0661}", .InvalidNumber)
+    check_atom("+\u{0661}", .InvalidNumber)
+    check_atom("ns/\u{0661}x", .InvalidSymbol)
+    check_sym("a/b", true)
+    check_sym("very-long-namespace/valid-name", true)
+    check_sym("very-long-namespace/9bad", false)
+    check_sym("very-long-namespace/a/b", false)
+    check_sym("", false)
+
+    let plain: str = "hello world"
+    let pbs: [u8] = plain
+    let psp = light_cljs.tokenizer.Span { start: 0, end: pbs.len() }
+    assert light_cljs.literals.string(pbs, psp)? == .Source(psp)
+
+    let esc: str = "a\\nb\\r\\t\\u0041"
+    let ebs: [u8] = esc
+    let esp = light_cljs.tokenizer.Span { start: 0, end: ebs.len() }
+    match light_cljs.literals.string(ebs, esp)? {
+        .Decoded(us) => {
+            assert us.len() == 6
+            assert us[0] == 'a'
+            assert us[1] == '\n'
+            assert us[2] == 'b'
+            assert us[3] == '\r'
+            assert us[4] == '\t'
+            assert us[5] == 'A'
+        }
+        .Source(_) => assert false
+    }
+}
+
+test "stage4a parser empty collections, lazy children, conditionals and discards" {
+    let t0 = light_cljs.parser.parse("() [] {} #{} #()")?
+    assert t0.roots.len() == 5
+    assert t0.nodes.len() == 5
+
+    let t1 = light_cljs.parser.parse("[1 2 3 4 5 6 7 8 9 10]")?
+    assert t1.roots.len() == 1
+    assert t1.nodes.len() == 11
+
+    let t2 = light_cljs.parser.parse("#_ ; comment\n #_ 1 [2 #_ 3 4] #?(:clj 5 #_ 6 :cljs 7)")?
+    // `#_ #_ 1 [2 #_ 3 4]` discards `#_ 1` which is NOT a form — it discards `1`, and the outer `#_` discards `[2 4]`!
+    assert t2.roots.len() == 1
+
+    let bad = try { let _ = light_cljs.parser.parse("#? 42")?; false } catch {
+        err => {
+            assert err.kind == .InvalidConditional
+            assert err.span.start == 3 && err.span.end == 5
+            true
+        }
+    }
+    assert bad
+
+    let odd = try { let _ = light_cljs.parser.parse("{:a 1 :b}")?; false } catch {
+        err => {
+            assert err.kind == .OddMap
+            true
+        }
+    }
+    assert odd
+
+    let mism = try { let _ = light_cljs.parser.parse("(1 2]")?; false } catch {
+        err => {
+            assert err.kind == .MismatchedDelimiter { expected: ')', found: ']' }
+            assert err.related.is_some()
+            true
+        }
+    }
+    assert mism
+}
