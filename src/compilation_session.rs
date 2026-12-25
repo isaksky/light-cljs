@@ -6509,6 +6509,9 @@ impl CatalogView for CompilationSession {
 /// the roots it evaluates are its own engine's. Made, used and dropped on
 /// the worker's thread.
 pub(crate) struct WorkerView {
+    // A unit that inspects the registry can leave its caller namespace in
+    // the isolate. A cache hit skips the unit and leaves no such entry.
+    reflected_namespaces: Cell<bool>,
     #[cfg(light_bbp)]
     restored_project: Cell<bool>,
     shared: Arc<SharedCatalog>,
@@ -6560,6 +6563,7 @@ impl WorkerView {
         let view = Rc::new_cyclic(|view| {
             host.engine.worker = Some(view.clone());
             Self {
+                reflected_namespaces: Cell::new(false),
                 #[cfg(light_bbp)]
                 restored_project: Cell::new(false),
                 shared,
@@ -7393,6 +7397,7 @@ fn execute_pool_job(
             } else if !retire
                 && slot.engines != PoolEngines::Fresh
                 && !view.terminal()
+                && !view.reflected_namespaces.get()
                 && !view.holds_excess_headroom()
             {
                 slot.view = Some(view);
@@ -7457,6 +7462,7 @@ fn execute_pool_job(
         slot.plain = Some(view);
     } else if slot.engines != PoolEngines::Fresh
         && !view.terminal()
+        && !view.reflected_namespaces.get()
         && !view.holds_excess_headroom()
     {
         slot.view = Some(view);
@@ -7648,6 +7654,9 @@ impl CatalogView for WorkerView {
     fn root_service(&self, request: &str) -> String {
         if let Some((ns_session, _)) = self.active_namespace.borrow().as_ref() {
             return ns_session.serve_overlay_root_request(request);
+        }
+        if request.starts_with("r\0") {
+            self.reflected_namespaces.set(true);
         }
         self.shared
             .serve_root_request(request, Some(self.installed.get()))
