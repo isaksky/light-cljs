@@ -1,0 +1,1404 @@
+namespace light_cljs.application
+
+pub struct VaryMetaManifestInfo {
+    pub core_reaches_apply: Vec<bool>
+    pub var_extend_reaches_apply: bool
+}
+
+pub fn VaryMetaManifestInfo.new(
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+) -> VaryMetaManifestInfo {
+    let count = manifest.unit_count()
+    let apply_unit = manifest.unit_of("apply")
+
+    let reaches_apply: Vec<bool> = Vec.with_capacity(count)
+    for _ in 0..count { reaches_apply.push(false) }
+
+    if apply_unit is .Some(apply_id) {
+        let reverse: Vec<Vec<light_cljs.runtime_manifest.UnitId>> = Vec.with_capacity(count)
+        for _ in 0..count { reverse.push([]) }
+        for raw in 0..count {
+            let unit = light_cljs.runtime_manifest.UnitId { index: raw }
+            let deps = manifest.dependencies(unit)
+            for di in 0..deps.len() {
+                reverse[deps[di].index].push(unit)
+            }
+            let effs = manifest.attached_effects(unit)
+            for ei in 0..effs.len() {
+                let eff = effs[ei]
+                if manifest.conditions(eff).is_empty() && manifest.blockers(eff).is_empty() {
+                    reverse[eff.index].push(unit)
+                }
+            }
+        }
+        let stack: Vec<light_cljs.runtime_manifest.UnitId> = [apply_id]
+        reaches_apply[apply_id.index] = true
+        while stack.len() > 0 {
+            let id = stack.pop() catch { std.NotFound { .. } => break }
+            let preds = reverse[id.index]
+            for pi in 0..preds.len() {
+                let p = preds[pi]
+                if !reaches_apply[p.index] {
+                    reaches_apply[p.index] = true
+                    stack.push(p)
+                }
+            }
+        }
+    }
+
+    let op_count = light_cljs.core_fn_id.all_count()
+    let core_reaches_apply: Vec<bool> = Vec.with_capacity(op_count)
+    for row in 0..op_count {
+        let reaches = match light_cljs.core_fn_id.CoreFnId.from_row(row) {
+            .Some(core) => {
+                match manifest.core_reference(core.runtime_name()) {
+                    .Some(r) => {
+                        if r.kind == .Binding || r.kind == .Member {
+                            match manifest.unit_of(r.binding) {
+                                .Some(u) => reaches_apply[u.index]
+                                .None => false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    .None => false
+                }
+            }
+            .None => false
+        }
+        core_reaches_apply.push(reaches)
+    }
+
+    let var_extend_reaches_apply = match (manifest.unit_of("Var"), apply_unit) {
+        (.Some(var_unit), .Some(apply_id)) => {
+            let rd: [light_cljs.runtime_manifest.RootDemand; 1] = [
+                light_cljs.runtime_manifest.RootDemand { unit: var_unit, root_use: .Extend }
+            ]
+            manifest.reached_by_uses(rd)[apply_id.index].is_some()
+        }
+        _ => false
+    }
+
+    VaryMetaManifestInfo {
+        core_reaches_apply
+        var_extend_reaches_apply
+    }
+}
+
+priv fn push_expr(
+    mut prog: light_cljs.ir.Program
+    move kind: light_cljs.ir.ExprKind
+    span: light_cljs.tokenizer.Span
+    context: light_cljs.ir.ExprContext
+    source_index: u64
+    compile_half: bool
+) -> light_cljs.ir.ExprId {
+    let id = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: move kind
+        span
+        context
+        source_index
+        compile_half
+    })
+    id
+}
+
+priv fn push_local(
+    mut prog: light_cljs.ir.Program
+    name: str
+    span: light_cljs.tokenizer.Span
+    source_index: u64
+) -> light_cljs.ir.LocalId {
+    let id = light_cljs.ir.LocalId { index: prog.locals.len() }
+    prog.locals.push(light_cljs.ir.LocalBinding {
+        name: name.clone()
+        span
+        source_index
+    })
+    id
+}
+
+priv fn clone_expr_kind_simple(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprKind {
+    match prog.exprs[id.index].kind {
+        .Nil => .Nil
+        .Bool(b) => .Bool(b)
+        .Number(n) => .Number(n)
+        .String(s) => .String(s)
+        .Keyword(k) => .Keyword(k)
+        .Symbol(s) => .Symbol(s)
+        .Local(l) => .Local(l)
+        .Global(g) => .Global(g)
+        .CoreFn(c) => .CoreFn(c)
+        .JsGlobal(jg) => .JsGlobal(jg)
+        .JsArguments => .JsArguments
+        .LoadableType => .LoadableType
+        _ => {
+            assert false
+            .Nil
+        }
+    }
+}
+
+priv fn body_reads_scope(prog: light_cljs.ir.Program, root: light_cljs.ir.ExprId) -> bool {
+    let stack: Vec<light_cljs.ir.ExprId> = [root]
+    while stack.len() > 0 {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        match prog.exprs[id.index].kind {
+            .JsArguments | .CopyArguments(_) | .JsTemplate { .. } => return true
+            .Fn { .. } | .Reify { .. } | .DefType { .. } | .ExtendType { .. } => ()
+            _ => light_cljs.ir.push_children(prog.exprs[id.index].kind, mut stack)
+        }
+    }
+    false
+}
+
+pub fn scan_mutable_locals(prog: light_cljs.ir.Program) -> Vec<bool> {
+    let mutable: Vec<bool> = Vec.with_capacity(prog.locals.len())
+    for _ in 0..prog.locals.len() { mutable.push(false) }
+    let fkeys = prog.field_bindings.keys_view()
+    for fi in 0..fkeys.len() {
+        let loc = fkeys[fi]
+        if loc.index < mutable.len() {
+            mutable[loc.index] = true
+        }
+    }
+    for ei in 0..prog.exprs.len() {
+        match prog.exprs[ei].kind {
+            .SetGlobal { target, .. } => {
+                if prog.exprs[target.index].kind is .Local(loc) {
+                    mutable[loc.index] = true
+                }
+            }
+            .Binding { bindings, .. } => {
+                for bi in 0..bindings.len() {
+                    if prog.exprs[bindings[bi].first.index].kind is .Local(loc) {
+                        mutable[loc.index] = true
+                    }
+                }
+            }
+            .JsTemplate { args, .. } => {
+                for ai in 0..args.len() {
+                    if prog.exprs[args[ai].index].kind is .Local(loc) {
+                        mutable[loc.index] = true
+                    }
+                }
+            }
+            .Fn { methods, .. } => {
+                for mi in 0..methods.len() {
+                    let m = methods[mi]
+                    if body_reads_scope(prog, m.body) {
+                        for pi in 0..m.params.len() { mutable[m.params[pi].index] = true }
+                        if m.rest is .Some(r) { mutable[r.index] = true }
+                    }
+                }
+            }
+            .Reify { captures, methods, .. } => {
+                for ci in 0..captures.len() { mutable[captures[ci].index] = true }
+                for mi in 0..methods.len() {
+                    let m = methods[mi].method
+                    for ci in 0..m.captures.len() { mutable[m.captures[ci].index] = true }
+                    if body_reads_scope(prog, m.body) {
+                        for pi in 0..m.params.len() { mutable[m.params[pi].index] = true }
+                        if m.rest is .Some(r) { mutable[r.index] = true }
+                    }
+                }
+            }
+            .DefType { methods, .. } | .ExtendType { methods, .. } => {
+                for mi in 0..methods.len() {
+                    let m = methods[mi].method
+                    for ci in 0..m.captures.len() { mutable[m.captures[ci].index] = true }
+                    if body_reads_scope(prog, m.body) {
+                        for pi in 0..m.params.len() { mutable[m.params[pi].index] = true }
+                        if m.rest is .Some(r) { mutable[r.index] = true }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    mutable
+}
+
+@derive(Copy)
+priv enum VaryStep {
+    Visit(light_cljs.ir.ExprId)
+    PushNonFn(light_cljs.ir.LocalId)
+    PopNonFn
+}
+
+@derive(Copy)
+priv struct VaryMetaSite {
+    call_id: light_cljs.ir.ExprId
+    x_nil_meta: bool
+    f_is_core: bool
+}
+
+priv fn top_defined_once(facts: light_cljs.program_facts.ProgramFacts, global: light_cljs.ir.GlobalId) -> bool {
+    match facts.definition(global) {
+        .Def(def_id) => facts.top_position(def_id).is_some()
+        .TypeConstructor { definition, .. }
+        | .TypeFactory { definition, .. }
+        | .TypeMapFactory { definition, .. }
+        | .Protocol(definition) => facts.top_position(definition).is_some()
+        .Unknown => false
+    }
+}
+
+priv fn is_top_defn_fn(
+    prog: light_cljs.ir.Program
+    facts: light_cljs.program_facts.ProgramFacts
+    global: light_cljs.ir.GlobalId
+) -> bool {
+    match facts.definition(global) {
+        .Def(def_id) => {
+            if facts.top_position(def_id).is_none() { return false }
+            match prog.exprs[def_id.index].kind {
+                .Def { init: .Some(init_id), .. } => prog.exprs[init_id.index].kind is .Fn { .. }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn is_immutable_operand(
+    prog: light_cljs.ir.Program
+    facts: light_cljs.program_facts.ProgramFacts
+    mutable_locals: [bool]
+    id: light_cljs.ir.ExprId
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) => true
+        .Local(loc) => light_cljs.emitter.local_is_immutable(mutable_locals, loc)
+        .CoreFn(core) => !facts.replaced(core)
+        .Global(g) => top_defined_once(facts, g)
+        _ => false
+    }
+}
+
+priv fn is_pure_extra(
+    prog: light_cljs.ir.Program
+    facts: light_cljs.program_facts.ProgramFacts
+    mutable_locals: [bool]
+    id: light_cljs.ir.ExprId
+    depth: u8
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) | .Fn { .. } => true
+        .Local(loc) => light_cljs.emitter.local_is_immutable(mutable_locals, loc)
+        .CoreFn(core) => !facts.replaced(core)
+        .Global(g) => top_defined_once(facts, g)
+        .Vector(items) | .Map(items) | .Set(items) | .List(items) | .LiteralMap(items) | .LiteralSet(items) => {
+            if depth == 0 { return false }
+            for i in 0..items.len() {
+                if !is_pure_extra(prog, facts, mutable_locals, items[i], depth - 1) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn is_inline_callee(
+    prog: light_cljs.ir.Program
+    facts: light_cljs.program_facts.ProgramFacts
+    mutable_locals: [bool]
+    id: light_cljs.ir.ExprId
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .CoreFn(core) => !facts.replaced(core)
+        .Keyword(_) | .Fn { .. } => true
+        .Local(loc) => light_cljs.emitter.local_is_immutable(mutable_locals, loc)
+        .Global(g) => top_defined_once(facts, g)
+        _ => false
+    }
+}
+
+priv fn callee_known_non_null(
+    prog: light_cljs.ir.Program
+    facts: light_cljs.program_facts.ProgramFacts
+    id: light_cljs.ir.ExprId
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .CoreFn(core) => !facts.replaced(core)
+        .Keyword(_) | .Fn { .. } => true
+        _ => false
+    }
+}
+
+priv fn clone_expr_ids_local(src: [light_cljs.ir.ExprId]) -> Vec<light_cljs.ir.ExprId> {
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn lower_vary_meta(
+    mut prog: light_cljs.ir.Program
+    facts: light_cljs.program_facts.ProgramFacts
+    manifest_info: VaryMetaManifestInfo
+) -> Option<Vec<bool>> {
+    let apply_drop_budget: u64 = 6000
+    let with_meta_drop_budget: u64 = 350
+    let per_site_direct: u64 = 12
+    let per_site_keyword: u64 = 50
+    let per_site_dynamic: u64 = 110
+    let per_binding: u64 = 18
+
+    let fold_bare_meta = facts.core_protocols_intact() && facts.core_slots_runtime_only()
+    let mutable_locals = scan_mutable_locals(prog)
+
+    let visited: Vec<bool> = Vec.with_capacity(prog.exprs.len())
+    for _ in 0..prog.exprs.len() { visited.push(false) }
+    let stack: Vec<VaryStep> = [.Visit(prog.root)]
+    let non_fn_locals: Vec<light_cljs.ir.LocalId> = []
+    let calls: Vec<VaryMetaSite> = []
+    let apply_kept_elsewhere = false
+    let children_buf: Vec<light_cljs.ir.ExprId> = []
+
+    while stack.len() > 0 {
+        let step = stack.pop() catch { std.NotFound { .. } => break }
+        match step {
+            .PushNonFn(loc) => non_fn_locals.push(loc)
+            .PopNonFn => {
+                let _ = non_fn_locals.pop() catch { std.NotFound { .. } => light_cljs.ir.LocalId { index: 0 } }
+            }
+            .Visit(id) => {
+                if visited[id.index] {
+                    continue
+                }
+                visited[id.index] = true
+                match prog.exprs[id.index].kind {
+                    .Call { callee, args } => {
+                        match prog.exprs[callee.index].kind {
+                            .CoreFn(.VaryMeta) => {
+                                if args.len() < 2 || args.len() > 21 {
+                                    return .None
+                                }
+                                let x = args[0]
+                                let f = args[1]
+                                if !light_cljs.emitter.is_non_fn_with_meta_target(prog, facts, mutable_locals.view_of(), non_fn_locals.view_of(), x, 4) {
+                                    return .None
+                                }
+                                let x_nil_meta = fold_bare_meta && light_cljs.emitter.is_bare_collection_expr(prog, x)
+                                let f_is_core = match prog.exprs[f.index].kind {
+                                    .CoreFn(core) => {
+                                        if !facts.replaced(core) {
+                                            if manifest_info.core_reaches_apply[core.table_row()] {
+                                                apply_kept_elsewhere = true
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    _ => false
+                                }
+                                calls.push(VaryMetaSite { call_id: id, x_nil_meta, f_is_core })
+                                let ai = args.len()
+                                while ai > 2 {
+                                    ai -= 1
+                                    if !visited[args[ai].index] { stack.push(.Visit(args[ai])) }
+                                }
+                                if !f_is_core && !visited[f.index] { stack.push(.Visit(f)) }
+                                if !visited[x.index] { stack.push(.Visit(x)) }
+                            }
+                            .CoreFn(.WithMeta) => {
+                                if args.len() != 2
+                                    || !light_cljs.emitter.is_non_fn_with_meta_target(prog, facts, mutable_locals.view_of(), non_fn_locals.view_of(), args[0], 4)
+                                {
+                                    return .None
+                                }
+                                let ai = args.len()
+                                while ai > 0 {
+                                    ai -= 1
+                                    if !visited[args[ai].index] { stack.push(.Visit(args[ai])) }
+                                }
+                            }
+                            .CoreFn(core) => {
+                                if manifest_info.core_reaches_apply[core.table_row()] {
+                                    apply_kept_elsewhere = true
+                                }
+                                let ai = args.len()
+                                while ai > 0 {
+                                    ai -= 1
+                                    if !visited[args[ai].index] { stack.push(.Visit(args[ai])) }
+                                }
+                            }
+                            _ => {
+                                let ai = args.len()
+                                while ai > 0 {
+                                    ai -= 1
+                                    if !visited[args[ai].index] { stack.push(.Visit(args[ai])) }
+                                }
+                                if !visited[callee.index] { stack.push(.Visit(callee)) }
+                            }
+                        }
+                    }
+                    .CoreFn(core) => {
+                        if core == .VaryMeta || core == .WithMeta {
+                            return .None
+                        }
+                        if manifest_info.core_reaches_apply[core.table_row()] {
+                            apply_kept_elsewhere = true
+                        }
+                    }
+                    .If { test_expr, yes, no } => {
+                        match light_cljs.emitter.implements_with_meta_local(prog, facts, mutable_locals.view_of(), test_expr) {
+                            .Some((loc, negated)) => {
+                                if negated {
+                                    stack.push(.PopNonFn)
+                                    stack.push(.Visit(no))
+                                    stack.push(.PushNonFn(loc))
+                                    stack.push(.Visit(yes))
+                                } else {
+                                    stack.push(.Visit(no))
+                                    stack.push(.PopNonFn)
+                                    stack.push(.Visit(yes))
+                                    stack.push(.PushNonFn(loc))
+                                }
+                            }
+                            .None => {
+                                stack.push(.Visit(no))
+                                stack.push(.Visit(yes))
+                            }
+                        }
+                        stack.push(.Visit(test_expr))
+                    }
+                    .Let { bindings, body } => {
+                        let pushed: u64 = 0
+                        let non_fn_flags: Vec<bool> = Vec.with_capacity(bindings.len())
+                        for bi in 0..bindings.len() {
+                            let b = bindings[bi]
+                            let is_nf = light_cljs.emitter.local_is_immutable(mutable_locals.view_of(), b.local)
+                                && light_cljs.emitter.is_non_fn_with_meta_target(prog, facts, mutable_locals.view_of(), non_fn_locals.view_of(), b.init, 4)
+                            non_fn_flags.push(is_nf)
+                            if is_nf {
+                                non_fn_locals.push(b.local)
+                                pushed += 1
+                            }
+                        }
+                        for _ in 0..pushed {
+                            let _ = non_fn_locals.pop() catch { std.NotFound { .. } => light_cljs.ir.LocalId { index: 0 } }
+                        }
+                        for _ in 0..pushed {
+                            stack.push(.PopNonFn)
+                        }
+                        stack.push(.Visit(body))
+                        let bi = bindings.len()
+                        while bi > 0 {
+                            bi -= 1
+                            let b = bindings[bi]
+                            if non_fn_flags[bi] {
+                                stack.push(.PushNonFn(b.local))
+                            }
+                            stack.push(.Visit(b.init))
+                        }
+                    }
+                    .Var { .. } => {
+                        apply_kept_elsewhere = true
+                        children_buf.clear()
+                        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                        for ci in 0..children_buf.len() {
+                            if !visited[children_buf[ci].index] { stack.push(.Visit(children_buf[ci])) }
+                        }
+                    }
+                    .Def { test_expr, .. } => {
+                        if test_expr.is_some() { apply_kept_elsewhere = true }
+                        children_buf.clear()
+                        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                        for ci in 0..children_buf.len() {
+                            if !visited[children_buf[ci].index] { stack.push(.Visit(children_buf[ci])) }
+                        }
+                    }
+                    .ExtendType { target, methods, .. } => {
+                        if prog.exprs[target.index].kind is .CoreFn(core) {
+                            if core == .VarClass && manifest_info.var_extend_reaches_apply {
+                                apply_kept_elsewhere = true
+                            }
+                        } else if !visited[target.index] {
+                            stack.push(.Visit(target))
+                        }
+                        let mi = methods.len()
+                        while mi > 0 {
+                            mi -= 1
+                            let mb = methods[mi].method.body
+                            if !visited[mb.index] { stack.push(.Visit(mb)) }
+                        }
+                    }
+                    .WithMeta { value, metadata } => {
+                        let bad_lit = match prog.exprs[value.index].kind {
+                            .ReaderLiteral { kind: rkind, .. } => rkind == .JsArray || rkind == .JsObject
+                            _ => false
+                        }
+                        if bad_lit || !light_cljs.emitter.is_non_fn_with_meta_target(prog, facts, mutable_locals.view_of(), non_fn_locals.view_of(), value, 4) {
+                            return .None
+                        }
+                        if !visited[metadata.index] { stack.push(.Visit(metadata)) }
+                        if !visited[value.index] { stack.push(.Visit(value)) }
+                    }
+                    _ => {
+                        children_buf.clear()
+                        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                        for ci in 0..children_buf.len() {
+                            if !visited[children_buf[ci].index] { stack.push(.Visit(children_buf[ci])) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if calls.is_empty() {
+        return .None
+    }
+
+    let budget = if apply_kept_elsewhere { with_meta_drop_budget } else { apply_drop_budget }
+    if calls.len() * per_site_direct >= budget {
+        return .None
+    }
+
+    let site_cost: u64 = 0
+    for si in 0..calls.len() {
+        let site = calls[si]
+        let .Call { args, .. } = prog.exprs[site.call_id.index].kind else {
+            assert false
+            return .None
+        }
+        let x = args[0]
+        let f = args[1]
+        let f_inline = is_inline_callee(prog, facts, mutable_locals.view_of(), f)
+        let f_non_null = f_inline && callee_known_non_null(prog, facts, f)
+        let extra_bindings: u64 = 0
+        for ai in 2..args.len() {
+            let hoist = !(site.x_nil_meta && f_non_null)
+                && !is_pure_extra(prog, facts, mutable_locals.view_of(), args[ai], 3)
+            if hoist { extra_bindings += 1 }
+        }
+        let meta_binding: u64 = if !site.x_nil_meta && !f_non_null { 1 } else { 0 }
+        let f_binding: u64 = if !f_inline { 1 } else { 0 }
+        let x_binding: u64 = if site.x_nil_meta {
+            if (f_binding > 0 || extra_bindings > 0) && !is_immutable_operand(prog, facts, mutable_locals.view_of(), x) { 1 } else { 0 }
+        } else {
+            if !is_immutable_operand(prog, facts, mutable_locals.view_of(), x) { 1 } else { 0 }
+        }
+        let total_bindings = x_binding + f_binding + extra_bindings + meta_binding
+        let is_fn_f = prog.exprs[f.index].kind is .Fn { .. }
+        let is_top_fn_f = match prog.exprs[f.index].kind {
+            .Global(g) => is_top_defn_fn(prog, facts, g)
+            _ => false
+        }
+        let base_cost: u64 = if site.f_is_core || is_fn_f || is_top_fn_f {
+            per_site_direct
+        } else if prog.exprs[f.index].kind is .Keyword(_) {
+            per_site_keyword
+        } else {
+            per_site_dynamic
+        }
+        site_cost += base_cost + total_bindings * per_binding
+        if site_cost >= budget {
+            return .None
+        }
+    }
+
+    for si in 0..calls.len() {
+        let site = calls[si]
+        let ed = prog.exprs[site.call_id.index]
+        let .Call { args: orig_args, .. } = ed.kind else {
+            assert false
+            return .None
+        }
+        let args = clone_expr_ids_local(orig_args)
+        let span = ed.span
+        let context = ed.context
+        let source_index = ed.source_index
+        let compile_half = ed.compile_half
+
+        let x = args[0]
+        let f = args[1]
+        let f_inline = is_inline_callee(prog, facts, mutable_locals.view_of(), f)
+        let f_non_null = f_inline && callee_known_non_null(prog, facts, f)
+        let any_later_binding = !f_inline
+        if !any_later_binding {
+            for ai in 2..args.len() {
+                if !(site.x_nil_meta && f_non_null)
+                    && !is_pure_extra(prog, facts, mutable_locals.view_of(), args[ai], 3)
+                {
+                    any_later_binding = true
+                    break
+                }
+            }
+        }
+
+        let bindings: Vec<light_cljs.ir.LocalInit> = []
+        let has_x_meta = false
+        let x_meta = light_cljs.ir.ExprId { index: 0 }
+        let x_with = x
+        if site.x_nil_meta && !any_later_binding {
+            has_x_meta = false
+            x_with = x
+        } else if is_immutable_operand(prog, facts, mutable_locals.view_of(), x) {
+            if !site.x_nil_meta {
+                let xk = clone_expr_kind_simple(prog, x)
+                let x_ed = prog.exprs[x.index]
+                let x_span = x_ed.span
+                let x_si = x_ed.source_index
+                let x_ch = x_ed.compile_half
+                x_meta = push_expr(mut prog, move xk, x_span, .Value, x_si, x_ch)
+                has_x_meta = true
+            }
+            x_with = x
+        } else {
+            let x_local = push_local(mut prog, "vary_meta_x", span, source_index)
+            bindings.push(light_cljs.ir.LocalInit { local: x_local, init: x })
+            if !site.x_nil_meta {
+                x_meta = push_expr(mut prog, .Local(x_local), span, .Value, source_index, compile_half)
+                has_x_meta = true
+            }
+            x_with = push_expr(mut prog, .Local(x_local), span, .Value, source_index, compile_half)
+        }
+
+        let f_ref = if f_inline {
+            f
+        } else {
+            let f_local = push_local(mut prog, "vary_meta_f", span, source_index)
+            bindings.push(light_cljs.ir.LocalInit { local: f_local, init: f })
+            push_expr(mut prog, .Local(f_local), span, .Value, source_index, compile_half)
+        }
+
+        let extra_refs: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(args.len() - 2)
+        for ai in 2..args.len() {
+            let arg = args[ai]
+            let hoist = !(site.x_nil_meta && f_non_null)
+                && !is_pure_extra(prog, facts, mutable_locals.view_of(), arg, 3)
+            if !hoist {
+                extra_refs.push(arg)
+            } else {
+                let a_local = push_local(mut prog, "vary_meta_a", span, source_index)
+                bindings.push(light_cljs.ir.LocalInit { local: a_local, init: arg })
+                extra_refs.push(push_expr(mut prog, .Local(a_local), span, .Value, source_index, compile_half))
+            }
+        }
+
+        let meta_arg = if has_x_meta {
+            let meta_callee = push_expr(mut prog, .CoreFn(.Meta), span, .Value, source_index, compile_half)
+            let meta_call = push_expr(mut prog, .Call { callee: meta_callee, args: [x_meta] }, span, .Value, source_index, compile_half)
+            if f_non_null {
+                meta_call
+            } else {
+                let m_local = push_local(mut prog, "vary_meta_m", span, source_index)
+                bindings.push(light_cljs.ir.LocalInit { local: m_local, init: meta_call })
+                push_expr(mut prog, .Local(m_local), span, .Value, source_index, compile_half)
+            }
+        } else {
+            push_expr(mut prog, .Nil, span, .Value, source_index, compile_half)
+        }
+
+        let call_args: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(1 + extra_refs.len())
+        call_args.push(meta_arg)
+        for ei in 0..extra_refs.len() { call_args.push(extra_refs[ei]) }
+        let f_call = push_expr(mut prog, .Call { callee: f_ref, args: move call_args }, span, .Value, source_index, compile_half)
+        let wm_callee = push_expr(mut prog, .CoreFn(.WithMeta), span, .Value, source_index, compile_half)
+        if bindings.is_empty() {
+            prog.exprs[site.call_id.index].kind = .Call { callee: wm_callee, args: [x_with, f_call] }
+        } else {
+            let body = push_expr(mut prog, .Call { callee: wm_callee, args: [x_with, f_call] }, span, context, source_index, compile_half)
+            prog.exprs[site.call_id.index].kind = .Let { bindings: move bindings, body }
+        }
+    }
+
+    .Some(mutable_locals)
+}
+
+@derive(Copy)
+priv enum VarVisitStep {
+    Enter { id: light_cljs.ir.ExprId, top_pos: u64, inside_fn: bool }
+    Exit { id: light_cljs.ir.ExprId, top_pos: u64, inside_fn: bool }
+}
+
+@derive(Copy)
+priv struct VarCallEntry {
+    id: light_cljs.ir.ExprId
+    top_pos: u64
+    inside_fn: bool
+}
+
+priv fn eligible_var_value(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> Option<light_cljs.ir.ExprId> {
+    let .Var { value, .. } = prog.exprs[id.index].kind else { return .None }
+    match prog.exprs[value.index].kind {
+        .Global(g) => if !prog.globals[g.index].name.contains(".") { .Some(value) } else { .None }
+        .CoreFn(_) | .Local(_) => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn is_fn_init_expr(prog: light_cljs.ir.Program, id_in: light_cljs.ir.ExprId) -> bool {
+    let id = id_in
+    loop {
+        match prog.exprs[id.index].kind {
+            .Fn { .. } => return true
+            .Do(items) => {
+                if items.len() == 1 { id = items[0] } else { return false }
+            }
+            _ => return false
+        }
+    }
+}
+
+priv fn is_non_nullish_init_expr(prog: light_cljs.ir.Program, id_in: light_cljs.ir.ExprId) -> bool {
+    let id = id_in
+    loop {
+        match prog.exprs[id.index].kind {
+            .Fn { .. } | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+            | .List(_) | .Vector(_) | .Map(_) | .LiteralMap(_) | .Set(_) | .LiteralSet(_)
+            | .Reify { .. } => return true
+            .Do(items) => {
+                if items.len() == 1 { id = items[0] } else { return false }
+            }
+            _ => return false
+        }
+    }
+}
+
+priv fn is_fixed_initialized_fn(
+    prog: light_cljs.ir.Program
+    facts: light_cljs.program_facts.ProgramFacts
+    ops: [light_cljs.core_operations.Operation]
+    value: light_cljs.ir.ExprId
+    top_pos: u64
+    inside_fn: bool
+) -> bool {
+    match prog.exprs[value.index].kind {
+        .Global(g) => {
+            if dynamic(prog, g) { return false }
+            let .Def(def_id) = facts.definition(g) else { return false }
+            let .Def { init: .Some(init_id), once: false, .. } = prog.exprs[def_id.index].kind else { return false }
+            if !is_fn_init_expr(prog, init_id) { return false }
+            match facts.top_position(def_id) {
+                .Some(def_pos) => def_pos < top_pos || (def_pos == top_pos && inside_fn)
+                .None => false
+            }
+        }
+        .CoreFn(core) => {
+            let row = core.table_row()
+            !facts.replaced(core) && ops[row].value == light_cljs.core_operations.FN
+        }
+        _ => false
+    }
+}
+
+priv fn is_fixed_initialized_non_nullish(
+    prog: light_cljs.ir.Program
+    facts: light_cljs.program_facts.ProgramFacts
+    ops: [light_cljs.core_operations.Operation]
+    value: light_cljs.ir.ExprId
+    top_pos: u64
+    inside_fn: bool
+) -> bool {
+    if is_fixed_initialized_fn(prog, facts, ops, value, top_pos, inside_fn) {
+        return true
+    }
+    match prog.exprs[value.index].kind {
+        .Global(g) => {
+            if dynamic(prog, g) { return false }
+            match facts.definition(g) {
+                .Def(def_id) => {
+                    let .Def { init: .Some(init_id), once: false, .. } = prog.exprs[def_id.index].kind else { return false }
+                    if !is_non_nullish_init_expr(prog, init_id) { return false }
+                    match facts.top_position(def_id) {
+                        .Some(def_pos) => def_pos < top_pos
+                        .None => false
+                    }
+                }
+                .TypeConstructor { definition, .. }
+                | .TypeFactory { definition, .. }
+                | .TypeMapFactory { definition, .. }
+                | .Protocol(definition) => {
+                    match facts.top_position(definition) {
+                        .Some(def_pos) => def_pos < top_pos
+                        .None => false
+                    }
+                }
+                .Unknown => false
+            }
+        }
+        .CoreFn(core) => {
+            let row = core.table_row()
+            !facts.replaced(core) && !ops[row].value.contains(light_cljs.core_operations.NIL)
+        }
+        _ => false
+    }
+}
+
+priv fn may_be_uninitialized_fn_def(
+    prog: light_cljs.ir.Program
+    facts: light_cljs.program_facts.ProgramFacts
+    value: light_cljs.ir.ExprId
+    top_pos: u64
+    inside_fn: bool
+) -> bool {
+    let .Global(g) = prog.exprs[value.index].kind else { return false }
+    let .Def(def_id) = facts.definition(g) else { return false }
+    let .Def { init: .Some(init_id), .. } = prog.exprs[def_id.index].kind else { return false }
+    if !is_fn_init_expr(prog, init_id) { return false }
+    match facts.top_position(def_id) {
+        .Some(def_pos) => !(def_pos < top_pos || (def_pos == top_pos && inside_fn))
+        .None => true
+    }
+}
+
+priv fn is_immutable_var_arg(
+    prog: light_cljs.ir.Program
+    mut has_mut: bool
+    mut mut_locals: Vec<bool>
+    id: light_cljs.ir.ExprId
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) => true
+        .Local(loc) => {
+            if !has_mut {
+                mut_locals = scan_mutable_locals(prog)
+                has_mut = true
+            }
+            light_cljs.emitter.local_is_immutable(mut_locals.view_of(), loc)
+        }
+        _ => false
+    }
+}
+
+pub fn lower_literal_var_invocations(
+    mut prog: light_cljs.ir.Program
+    facts: light_cljs.program_facts.ProgramFacts
+    ops: [light_cljs.core_operations.Operation]
+    top: [light_cljs.ir.ExprId]
+) -> bool {
+    let can_lower_ifn = !facts.var_ifn_extended()
+    let can_lower_deref = !facts.var_deref_extended() && !facts.replaced(.Deref)
+    let can_lower_apply = can_lower_ifn && !facts.replaced(.Apply)
+    if !can_lower_ifn && !can_lower_deref {
+        return false
+    }
+
+    let visited: Vec<bool> = Vec.with_capacity(prog.exprs.len())
+    for _ in 0..prog.exprs.len() { visited.push(false) }
+    let order: Vec<VarCallEntry> = []
+    let stack: Vec<VarVisitStep> = []
+    let ti = top.len()
+    while ti > 0 {
+        ti -= 1
+        stack.push(.Enter { id: top[ti], top_pos: ti, inside_fn: false })
+    }
+    let children_buf: Vec<light_cljs.ir.ExprId> = []
+    while stack.len() > 0 {
+        let step = stack.pop() catch { std.NotFound { .. } => break }
+        match step {
+            .Enter { id, top_pos, inside_fn } => {
+                if visited[id.index] { continue }
+                visited[id.index] = true
+                stack.push(.Exit { id, top_pos, inside_fn })
+                let child_in_fn = inside_fn || match prog.exprs[id.index].kind {
+                    .Fn { .. } | .Reify { .. } | .DefType { .. } | .ExtendType { .. } => true
+                    _ => false
+                }
+                match prog.exprs[id.index].kind {
+                    .ExtendType { target, methods, .. } => {
+                        let mi = methods.len()
+                        while mi > 0 {
+                            mi -= 1
+                            stack.push(.Enter { id: methods[mi].method.body, top_pos, inside_fn: true })
+                        }
+                        stack.push(.Enter { id: target, top_pos, inside_fn })
+                    }
+                    .Reify { metadata, methods, .. } => {
+                        let mi = methods.len()
+                        while mi > 0 {
+                            mi -= 1
+                            stack.push(.Enter { id: methods[mi].method.body, top_pos, inside_fn: true })
+                        }
+                        if metadata is .Some(m) {
+                            stack.push(.Enter { id: m, top_pos, inside_fn })
+                        }
+                    }
+                    _ => {
+                        children_buf.clear()
+                        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                        let ci = children_buf.len()
+                        while ci > 0 {
+                            ci -= 1
+                            stack.push(.Enter { id: children_buf[ci], top_pos, inside_fn: child_in_fn })
+                        }
+                    }
+                }
+            }
+            .Exit { id, top_pos, inside_fn } => {
+                if prog.exprs[id.index].kind is .Call { .. } {
+                    order.push(VarCallEntry { id, top_pos, inside_fn })
+                }
+            }
+        }
+    }
+
+    let has_mut = false
+    let mut_locals: Vec<bool> = []
+    let lowered_any = false
+
+    for oi in 0..order.len() {
+        let entry = order[oi]
+        let call_id = entry.id
+        let top_pos = entry.top_pos
+        let inside_fn = entry.inside_fn
+        let ed = prog.exprs[call_id.index]
+        let .Call { callee, args: orig_args } = ed.kind else { continue }
+        let args = clone_expr_ids_local(orig_args)
+        let span = ed.span
+        let context = ed.context
+        let source_index = ed.source_index
+        let compile_half = ed.compile_half
+
+        // 1. (deref #'f) / @#'f
+        if can_lower_deref && args.len() == 1 && (prog.exprs[callee.index].kind is .CoreFn(.Deref)) {
+            if eligible_var_value(prog, args[0]) is .Some(value) {
+                if may_be_uninitialized_fn_def(prog, facts, value, top_pos, inside_fn) {
+                    let fv_local = push_local(mut prog, "var_fn", span, source_index)
+                    let fv_body = push_expr(mut prog, .Local(fv_local), span, context, source_index, compile_half)
+                    prog.exprs[call_id.index].kind = .Let {
+                        bindings: [light_cljs.ir.LocalInit { local: fv_local, init: value }]
+                        body: fv_body
+                    }
+                } else {
+                    prog.exprs[call_id.index].kind = clone_expr_kind_simple(prog, value)
+                }
+                lowered_any = true
+                continue
+            }
+        }
+
+        // 2. (#'f arg0 ... argN)
+        if can_lower_ifn {
+            if eligible_var_value(prog, callee) is .Some(value) {
+                let need_local_fn = may_be_uninitialized_fn_def(prog, facts, value, top_pos, inside_fn)
+                let all_imm = true
+                let last_non_imm: Option<u64> = .None
+                if need_local_fn || (!args.is_empty() && !is_fixed_initialized_fn(prog, facts, ops, value, top_pos, inside_fn)) {
+                    for ai in 0..args.len() {
+                        if !is_immutable_var_arg(prog, mut has_mut, mut mut_locals, args[ai]) {
+                            all_imm = false
+                            last_non_imm = .Some(ai)
+                        }
+                    }
+                }
+                if !need_local_fn && (args.is_empty() || is_fixed_initialized_fn(prog, facts, ops, value, top_pos, inside_fn) || all_imm) {
+                    prog.exprs[call_id.index].kind = .Call { callee: value, args: move args }
+                } else {
+                    let bindings: Vec<light_cljs.ir.LocalInit> = []
+                    let new_args: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(args.len())
+                    for ai in 0..args.len() {
+                        let arg = args[ai]
+                        let bind_it = match last_non_imm {
+                            .Some(last) => {
+                                if ai <= last {
+                                    !is_immutable_var_arg(prog, mut has_mut, mut mut_locals, arg)
+                                } else {
+                                    false
+                                }
+                            }
+                            .None => false
+                        }
+                        if bind_it {
+                            let tmp = push_local(mut prog, "var_arg", span, source_index)
+                            bindings.push(light_cljs.ir.LocalInit { local: tmp, init: arg })
+                            new_args.push(push_expr(mut prog, .Local(tmp), span, .Value, source_index, compile_half))
+                        } else {
+                            new_args.push(arg)
+                        }
+                    }
+                    let call_callee = if need_local_fn {
+                        let fv_local = push_local(mut prog, "var_fn", span, source_index)
+                        bindings.push(light_cljs.ir.LocalInit { local: fv_local, init: value })
+                        push_expr(mut prog, .Local(fv_local), span, .Value, source_index, compile_half)
+                    } else {
+                        value
+                    }
+                    let call_expr = push_expr(mut prog, .Call { callee: call_callee, args: move new_args }, span, context, source_index, compile_half)
+                    prog.exprs[call_id.index].kind = .Let { bindings: move bindings, body: call_expr }
+                }
+                lowered_any = true
+                continue
+            }
+        }
+
+        // 3. (apply #'f a0 ... tail)
+        if can_lower_apply && args.len() >= 2 && (prog.exprs[callee.index].kind is .CoreFn(.Apply)) {
+            if eligible_var_value(prog, args[0]) is .Some(value) {
+                if is_fixed_initialized_non_nullish(prog, facts, ops, value, top_pos, inside_fn) {
+                    args[0] = value
+                    prog.exprs[call_id.index].kind = .Call { callee, args: move args }
+                    lowered_any = true
+                } else if !facts.replaced(.IsSome) && !facts.replaced(.ToArray) {
+                    let call_len = args.len() - 1
+                    let last_idx = call_len - 1
+                    let last_non_imm: Option<u64> = .None
+                    for ci in 0..call_len {
+                        if !is_immutable_var_arg(prog, mut has_mut, mut mut_locals, args[1 + ci]) {
+                            last_non_imm = .Some(ci)
+                        }
+                    }
+                    let bindings: Vec<light_cljs.ir.LocalInit> = []
+                    let apply_args: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(args.len())
+                    let fv_local = push_local(mut prog, "var_fn", span, source_index)
+                    let fv_yes = push_expr(mut prog, .Local(fv_local), span, .Value, source_index, compile_half)
+                    apply_args.push(fv_yes)
+                    let tail_no = light_cljs.ir.ExprId { index: 0 }
+                    let has_tail_no = false
+                    for ci in 0..call_len {
+                        let arg = args[1 + ci]
+                        let bind_it = match last_non_imm {
+                            .Some(last) => {
+                                if ci <= last {
+                                    !is_immutable_var_arg(prog, mut has_mut, mut mut_locals, arg)
+                                } else {
+                                    false
+                                }
+                            }
+                            .None => false
+                        }
+                        if bind_it {
+                            let tmp = push_local(mut prog, "var_arg", span, source_index)
+                            bindings.push(light_cljs.ir.LocalInit { local: tmp, init: arg })
+                            apply_args.push(push_expr(mut prog, .Local(tmp), span, .Value, source_index, compile_half))
+                            if ci == last_idx {
+                                tail_no = push_expr(mut prog, .Local(tmp), span, .Value, source_index, compile_half)
+                                has_tail_no = true
+                            }
+                        } else {
+                            apply_args.push(arg)
+                            if ci == last_idx {
+                                let ak = clone_expr_kind_simple(prog, arg)
+                                tail_no = push_expr(mut prog, move ak, span, .Value, source_index, compile_half)
+                                has_tail_no = true
+                            }
+                        }
+                    }
+                    assert(has_tail_no)
+                    bindings.push(light_cljs.ir.LocalInit { local: fv_local, init: value })
+                    let is_some_callee = push_expr(mut prog, .CoreFn(.IsSome), span, .Value, source_index, compile_half)
+                    let fv_test = push_expr(mut prog, .Local(fv_local), span, .Value, source_index, compile_half)
+                    let test_e = push_expr(mut prog, .Call { callee: is_some_callee, args: [fv_test] }, span, .Value, source_index, compile_half)
+                    let yes = push_expr(mut prog, .Call { callee, args: move apply_args }, span, context, source_index, compile_half)
+                    let to_array_callee = push_expr(mut prog, .CoreFn(.ToArray), span, .Value, source_index, compile_half)
+                    let realize_tail = push_expr(mut prog, .Call { callee: to_array_callee, args: [tail_no] }, span, .Discard, source_index, compile_half)
+                    let fv_no = push_expr(mut prog, .Local(fv_local), span, .Value, source_index, compile_half)
+                    let nil_arg = push_expr(mut prog, .Nil, span, .Value, source_index, compile_half)
+                    let call_nullish = push_expr(mut prog, .MethodCall { receiver: fv_no, method: "call", args: [nil_arg] }, span, context, source_index, compile_half)
+                    let no = push_expr(mut prog, .Do([realize_tail, call_nullish]), span, context, source_index, compile_half)
+                    let if_expr = push_expr(mut prog, .If { test_expr: test_e, yes, no }, span, context, source_index, compile_half)
+                    prog.exprs[call_id.index].kind = .Let { bindings: move bindings, body: if_expr }
+                    lowered_any = true
+                }
+            }
+        }
+    }
+
+    lowered_any
+}
+
+priv fn init_cannot_call(prog: light_cljs.ir.Program, root: light_cljs.ir.ExprId) -> bool {
+    let stack: Vec<light_cljs.ir.ExprId> = [root]
+    while stack.len() > 0 {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        match prog.exprs[id.index].kind {
+            .Fn { .. } | .Nil | .Bool(_) | .Number(_) | .String(_)
+            | .Keyword(_) | .Symbol(_) | .Local(_) | .CoreFn(_) => ()
+            .DefinitionTest { value, .. } | .NamespaceView { value, .. } => stack.push(value)
+            .Do(items) => {
+                for i in 0..items.len() { stack.push(items[i]) }
+            }
+            .Let { bindings, body } => {
+                for bi in 0..bindings.len() { stack.push(bindings[bi].init) }
+                stack.push(body)
+            }
+            .SetGlobal { target, value } => {
+                let ok = match prog.exprs[target.index].kind {
+                    .Property { receiver, property } => {
+                        (prog.exprs[receiver.index].kind is .Local(_)) && property == "cljs$$lang$$test"
+                    }
+                    _ => false
+                }
+                if ok {
+                    stack.push(value)
+                } else {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct ConstVarStep {
+    id: light_cljs.ir.ExprId
+    inside_fn: bool
+}
+
+pub fn collect_const_vars(
+    prog: light_cljs.ir.Program
+    facts: light_cljs.program_facts.ProgramFacts
+    ops: [light_cljs.core_operations.Operation]
+) -> Set<light_cljs.ir.ExprId> {
+    let const_vars: Set<light_cljs.ir.ExprId> = Set.new()
+    if facts.has_dynamic_eval() {
+        return const_vars
+    }
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let visited: Vec<bool> = Vec.with_capacity(prog.exprs.len())
+    for _ in 0..prog.exprs.len() { visited.push(false) }
+    let children_buf: Vec<light_cljs.ir.ExprId> = []
+
+    for ti in 0..top.len() {
+        let root_id = top[ti]
+        let .Some(top_pos) = facts.top_position(root_id) else { continue }
+        let stack: Vec<ConstVarStep> = [ConstVarStep { id: root_id, inside_fn: false }]
+        while stack.len() > 0 {
+            let st = stack.pop() catch { std.NotFound { .. } => break }
+            let id = st.id
+            let inside_fn = st.inside_fn
+            if visited[id.index] { continue }
+            visited[id.index] = true
+            if prog.exprs[id.index].kind is .Var { definition: true, value, .. } {
+                let eligible = match prog.exprs[value.index].kind {
+                    .Global(g) => {
+                        if prog.globals[g.index].name.contains(".") || dynamic(prog, g) {
+                            false
+                        } else {
+                            match facts.definition(g) {
+                                .Def(def_id) => {
+                                    match prog.exprs[def_id.index].kind {
+                                        .Def { init: .Some(init_id), test_expr, once: false, .. } => {
+                                            match facts.top_position(def_id) {
+                                                .Some(def_pos) => {
+                                                    def_pos < top_pos
+                                                        || (def_pos == top_pos
+                                                            && inside_fn
+                                                            && init_cannot_call(prog, init_id)
+                                                            && match test_expr {
+                                                                .Some(t) => init_cannot_call(prog, t)
+                                                                .None => true
+                                                            })
+                                                }
+                                                .None => false
+                                            }
+                                        }
+                                        _ => false
+                                    }
+                                }
+                                .TypeConstructor { definition, .. }
+                                | .TypeFactory { definition, .. }
+                                | .TypeMapFactory { definition, .. }
+                                | .Protocol(definition) => {
+                                    let is_decl = match prog.exprs[definition.index].kind {
+                                        .DefType { .. } | .DefProtocol { .. } => true
+                                        _ => false
+                                    }
+                                    is_decl && match facts.top_position(definition) {
+                                        .Some(def_pos) => def_pos < top_pos
+                                        .None => false
+                                    }
+                                }
+                                .Unknown => false
+                            }
+                        }
+                    }
+                    .CoreFn(core) => {
+                        let op = ops[core.table_row()]
+                        let has_cell = for ui in 0..op.units.len() {
+                            if op.units[ui] == light_cljs.runtime_manifest.CORE_CELLS { break true }
+                        } else { false }
+                        !facts.replaced(core)
+                            && op.value != light_cljs.core_operations.ANY
+                            && !has_cell
+                    }
+                    _ => false
+                }
+                if eligible {
+                    let _ = const_vars.insert(id)
+                }
+            }
+            let child_in_fn = inside_fn || match prog.exprs[id.index].kind {
+                .Fn { .. } | .DefType { .. } => true
+                _ => false
+            }
+            match prog.exprs[id.index].kind {
+                .ExtendType { target, methods, .. } => {
+                    for mi in 0..methods.len() {
+                        let mb = methods[mi].method.body
+                        if !visited[mb.index] { stack.push(ConstVarStep { id: mb, inside_fn: true }) }
+                    }
+                    if !visited[target.index] { stack.push(ConstVarStep { id: target, inside_fn }) }
+                }
+                .Reify { metadata, methods, .. } => {
+                    for mi in 0..methods.len() {
+                        let mb = methods[mi].method.body
+                        if !visited[mb.index] { stack.push(ConstVarStep { id: mb, inside_fn: true }) }
+                    }
+                    if metadata is .Some(m) {
+                        if !visited[m.index] { stack.push(ConstVarStep { id: m, inside_fn }) }
+                    }
+                }
+                _ => {
+                    children_buf.clear()
+                    light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                    for ci in 0..children_buf.len() {
+                        let c = children_buf[ci]
+                        if !visited[c.index] { stack.push(ConstVarStep { id: c, inside_fn: child_in_fn }) }
+                    }
+                }
+            }
+        }
+    }
+    const_vars
+}
+
+@derive(Eq, Hash)
+priv struct SymbolKey {
+    has_ns: bool
+    ns: Vec<u16>
+    name: Vec<u16>
+}
+
+priv fn clone_u16_vec(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn symbol_key_of(prog: light_cljs.ir.Program, lit: light_cljs.ir.NamedLiteralId) -> SymbolKey {
+    let nl = prog.named_literals[lit.index]
+    match nl.ns {
+        .Some(ns_u) => SymbolKey { has_ns: true, ns: clone_u16_vec(ns_u), name: clone_u16_vec(nl.name) }
+        .None => SymbolKey { has_ns: false, ns: [], name: clone_u16_vec(nl.name) }
+    }
+}
+
+priv fn clone_symbol_key(k: SymbolKey) -> SymbolKey {
+    SymbolKey { has_ns: k.has_ns, ns: clone_u16_vec(k.ns.view_of()), name: clone_u16_vec(k.name.view_of()) }
+}
+
+@derive(Copy)
+priv struct PoolStep {
+    id: light_cljs.ir.ExprId
+    repeatable: bool
+}
+
+pub fn collect_pooled_var_symbols(
+    prog: light_cljs.ir.Program
+    entry_lookups: Map<light_cljs.ir.ExprId, u64>
+) -> Set<light_cljs.ir.NamedLiteralId> {
+    let counts: Map<SymbolKey, (u64, bool)> = Map.new()
+    let var_symbols: Vec<(light_cljs.ir.NamedLiteralId, SymbolKey)> = []
+    let stack: Vec<PoolStep> = [PoolStep { id: prog.root, repeatable: false }]
+    let children_buf: Vec<light_cljs.ir.ExprId> = []
+
+    while stack.len() > 0 {
+        let st = stack.pop() catch { std.NotFound { .. } => break }
+        let id = st.id
+        let repeatable = st.repeatable
+        match prog.exprs[id.index].kind {
+            .Var { value, symbol, metadata, .. } => {
+                let key = symbol_key_of(prog, symbol)
+                let (prev_n, prev_r) = counts.lookup(clone_symbol_key(key)) ?? (0, false)
+                counts.insert(clone_symbol_key(key), (prev_n + 1, prev_r || repeatable))
+                var_symbols.push((symbol, move key))
+                stack.push(PoolStep { id: value, repeatable: true })
+                if metadata is .Some(m) {
+                    stack.push(PoolStep { id: m, repeatable })
+                }
+            }
+            .Symbol(symbol) => {
+                let key = symbol_key_of(prog, symbol)
+                let (prev_n, prev_r) = counts.lookup(clone_symbol_key(key)) ?? (0, false)
+                counts.insert(move key, (prev_n + 1, prev_r))
+            }
+            .Fn { methods, .. } => {
+                for mi in 0..methods.len() {
+                    stack.push(PoolStep { id: methods[mi].body, repeatable: true })
+                }
+            }
+            .Loop { bindings, body, .. } => {
+                for bi in 0..bindings.len() {
+                    stack.push(PoolStep { id: bindings[bi].init, repeatable })
+                }
+                stack.push(PoolStep { id: body, repeatable: true })
+            }
+            .DefType { methods, layout, .. } => {
+                for mi in 0..methods.len() {
+                    stack.push(PoolStep { id: methods[mi].method.body, repeatable: true })
+                }
+                let lv = layout.view()
+                if lv.body is .Some(b) { stack.push(PoolStep { id: b, repeatable: true }) }
+                if lv.masks is .Some(m) { stack.push(PoolStep { id: m, repeatable }) }
+            }
+            .ExtendType { target, methods, .. } => {
+                stack.push(PoolStep { id: target, repeatable })
+                for mi in 0..methods.len() {
+                    stack.push(PoolStep { id: methods[mi].method.body, repeatable: true })
+                }
+            }
+            .Reify { metadata, methods, .. } => {
+                if metadata is .Some(m) { stack.push(PoolStep { id: m, repeatable }) }
+                for mi in 0..methods.len() {
+                    stack.push(PoolStep { id: methods[mi].method.body, repeatable: true })
+                }
+            }
+            .JsTemplate { args, .. } => {
+                for ai in 0..args.len() {
+                    stack.push(PoolStep { id: args[ai], repeatable: true })
+                }
+            }
+            .Def { init, test_expr, .. } => {
+                if init is .Some(i) { stack.push(PoolStep { id: i, repeatable }) }
+                if test_expr is .Some(t) { stack.push(PoolStep { id: t, repeatable: true }) }
+            }
+            .DefinitionTest { value, .. } => {
+                stack.push(PoolStep { id: value, repeatable: true })
+            }
+            .Call { callee, args } => {
+                if entry_lookups.contains(id) {
+                    if prog.exprs[callee.index].kind is .Local(_) {
+                        stack.push(PoolStep { id: callee, repeatable })
+                    } else if !args.is_empty() {
+                        stack.push(PoolStep { id: args[0], repeatable })
+                    }
+                } else {
+                    children_buf.clear()
+                    light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                    for ci in 0..children_buf.len() {
+                        stack.push(PoolStep { id: children_buf[ci], repeatable })
+                    }
+                }
+            }
+            _ => {
+                children_buf.clear()
+                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                for ci in 0..children_buf.len() {
+                    stack.push(PoolStep { id: children_buf[ci], repeatable })
+                }
+            }
+        }
+    }
+
+    let out: Set<light_cljs.ir.NamedLiteralId> = Set.new()
+    for i in 0..var_symbols.len() {
+        let (lit, key) = var_symbols[i]
+        if counts.lookup(key) is .Some((n, rep)) {
+            if n > 1 || rep {
+                let _ = out.insert(lit)
+            }
+        }
+    }
+    out
+}

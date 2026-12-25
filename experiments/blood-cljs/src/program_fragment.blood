@@ -34,3 +34,470 @@ test "awaits detects await inside do but stops at nested fn" {
     assert(awaits(prog, light_cljs.ir.ExprId { index: 2 }))
     assert(!awaits(prog, light_cljs.ir.ExprId { index: 3 }))
 }
+
+priv fn dummy_nil_expr() -> light_cljs.ir.Expr {
+    light_cljs.ir.Expr {
+        kind: .Nil
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Value
+        source_index: 0
+        compile_half: false
+    }
+}
+
+priv fn remap_id(ids: [light_cljs.ir.ExprId], id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+    let mapped = ids[id.index]
+    assert(mapped.index != std.u64.MAX)
+    mapped
+}
+
+priv fn remap_opt(ids: [light_cljs.ir.ExprId], opt: Option<light_cljs.ir.ExprId>) -> Option<light_cljs.ir.ExprId> {
+    match opt {
+        .Some(id) => .Some(remap_id(ids, id))
+        .None => .None
+    }
+}
+
+priv fn remap_ids(ids: [light_cljs.ir.ExprId], mut items: Vec<light_cljs.ir.ExprId>) {
+    for item in mut items {
+        item = remap_id(ids, item)
+    }
+}
+
+priv fn remap_pairs(ids: [light_cljs.ir.ExprId], mut pairs: Vec<light_cljs.ir.ExprPair>) {
+    for p in mut pairs {
+        p = light_cljs.ir.ExprPair {
+            first: remap_id(ids, p.first)
+            second: remap_id(ids, p.second)
+        }
+    }
+}
+
+priv fn remap_inits(ids: [light_cljs.ir.ExprId], mut bindings: Vec<light_cljs.ir.LocalInit>) {
+    for b in mut bindings {
+        b = light_cljs.ir.LocalInit {
+            local: b.local
+            init: remap_id(ids, b.init)
+        }
+    }
+}
+
+priv fn remap_methods(ids: [light_cljs.ir.ExprId], mut methods: Vec<light_cljs.ir.FnMethod>) {
+    for m in mut methods {
+        m.body = remap_id(ids, m.body)
+    }
+}
+
+priv fn remap_dispatch_methods(ids: [light_cljs.ir.ExprId], mut methods: Vec<light_cljs.ir.DispatchMethod>) {
+    for m in mut methods {
+        m.method.body = remap_id(ids, m.method.body)
+    }
+}
+
+priv fn remap_expr_kind(mut kind: light_cljs.ir.ExprKind, ids: [light_cljs.ir.ExprId]) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+        | .LoadableType | .DefProtocol { .. } => ()
+        .Loadable { target, class } => {
+            kind = .Loadable { target, class: remap_id(ids, class) }
+        }
+        .DefinitionTest { value, unit } => {
+            kind = .DefinitionTest { value: remap_id(ids, value), unit }
+        }
+        .NamespaceView { ns, value } => {
+            kind = .NamespaceView { ns, value: remap_id(ids, value) }
+        }
+        .ThisAs { binding, body } => {
+            kind = .ThisAs { binding, body: remap_id(ids, body) }
+        }
+        .QualifiedMethod { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .QualifiedMethod { class, method } = prev else { return }
+            kind = .QualifiedMethod { class: remap_id(ids, class), method: move method }
+        }
+        .CopyArguments(id) => { kind = .CopyArguments(remap_id(ids, id)) }
+        .WithOutStr(id) => { kind = .WithOutStr(remap_id(ids, id)) }
+        .Exists(id) => { kind = .Exists(remap_id(ids, id)) }
+        .BindingExists(id) => { kind = .BindingExists(remap_id(ids, id)) }
+        .BooleanHint(id) => { kind = .BooleanHint(remap_id(ids, id)) }
+        .Throw(id) => { kind = .Throw(remap_id(ids, id)) }
+        .Await(id) => { kind = .Await(remap_id(ids, id)) }
+        .Property { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Property { receiver, property } = prev else { return }
+            kind = .Property { receiver: remap_id(ids, receiver), property: move property }
+        }
+        .WithMeta { value, metadata } => {
+            kind = .WithMeta { value: remap_id(ids, value), metadata: remap_id(ids, metadata) }
+        }
+        .Var { definition, value, symbol, metadata } => {
+            kind = .Var { definition, value: remap_id(ids, value), symbol, metadata: remap_opt(ids, metadata) }
+        }
+        .JsDelete { receiver, key } => {
+            kind = .JsDelete { receiver: remap_id(ids, receiver), key: remap_id(ids, key) }
+        }
+        .ProtocolPredicate { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .ProtocolPredicate { protocol, value, key, direct } = prev else { return }
+            kind = .ProtocolPredicate { protocol: remap_id(ids, protocol), value: remap_id(ids, value), key: move key, direct }
+        }
+        .SetGlobal { target, value } => {
+            kind = .SetGlobal { target: remap_id(ids, target), value: remap_id(ids, value) }
+        }
+        .If { test_expr, yes, no } => {
+            kind = .If { test_expr: remap_id(ids, test_expr), yes: remap_id(ids, yes), no: remap_id(ids, no) }
+        }
+        .InstanceOf { class, value } => {
+            kind = .InstanceOf { class: remap_id(ids, class), value: remap_id(ids, value) }
+        }
+        .ReaderLiteral { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .ReaderLiteral { kind: rkind, items, quoted } = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .ReaderLiteral { kind: rkind, items: move items, quoted }
+        }
+        .List(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .List(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .List(move items)
+        }
+        .Vector(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Vector(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .Vector(move items)
+        }
+        .Map(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Map(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .Map(move items)
+        }
+        .Set(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Set(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .Set(move items)
+        }
+        .LiteralMap(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .LiteralMap(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .LiteralMap(move items)
+        }
+        .LiteralSet(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .LiteralSet(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .LiteralSet(move items)
+        }
+        .Do(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Do(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .Do(move items)
+        }
+        .JsTemplate { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .JsTemplate { segments, args } = prev else { return }
+            remap_ids(ids, mut args)
+            kind = .JsTemplate { segments: move segments, args: move args }
+        }
+        .Recur { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Recur { target, args } = prev else { return }
+            remap_ids(ids, mut args)
+            kind = .Recur { target, args: move args }
+        }
+        .JsIndex { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .JsIndex { receiver, indices } = prev else { return }
+            remap_ids(ids, mut indices)
+            kind = .JsIndex { receiver: remap_id(ids, receiver), indices: move indices }
+        }
+        .MethodCall { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .MethodCall { receiver, method, args } = prev else { return }
+            remap_ids(ids, mut args)
+            kind = .MethodCall { receiver: remap_id(ids, receiver), method, args: move args }
+        }
+        .Construct { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Construct { callee, args } = prev else { return }
+            remap_ids(ids, mut args)
+            kind = .Construct { callee: remap_id(ids, callee), args: move args }
+        }
+        .Call { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Call { callee, args } = prev else { return }
+            remap_ids(ids, mut args)
+            kind = .Call { callee: remap_id(ids, callee), args: move args }
+        }
+        .Assert { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Assert { test_expr, message, form } = prev else { return }
+            kind = .Assert { test_expr: remap_id(ids, test_expr), message: remap_opt(ids, message), form }
+        }
+        .Def { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Def { global, init, test_expr, once } = prev else { return }
+            kind = .Def { global, init: remap_opt(ids, init), test_expr: remap_opt(ids, test_expr), once }
+        }
+        .Binding { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Binding { bindings, body } = prev else { return }
+            remap_pairs(ids, mut bindings)
+            kind = .Binding { bindings: move bindings, body: remap_id(ids, body) }
+        }
+        .Let { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Let { bindings, body } = prev else { return }
+            remap_inits(ids, mut bindings)
+            kind = .Let { bindings: move bindings, body: remap_id(ids, body) }
+        }
+        .LetFn { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .LetFn { bindings, body } = prev else { return }
+            remap_inits(ids, mut bindings)
+            kind = .LetFn { bindings: move bindings, body: remap_id(ids, body) }
+        }
+        .Loop { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Loop { target, bindings, body } = prev else { return }
+            remap_inits(ids, mut bindings)
+            kind = .Loop { target, bindings: move bindings, body: remap_id(ids, body) }
+        }
+        .Try { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Try { body, catches, finally_expr } = prev else { return }
+            for c in mut catches {
+                c = light_cljs.ir.CatchClause {
+                    class: remap_opt(ids, c.class)
+                    binding: c.binding
+                    body: remap_id(ids, c.body)
+                }
+            }
+            kind = .Try {
+                body: remap_id(ids, body)
+                catches: move catches
+                finally_expr: remap_opt(ids, finally_expr)
+            }
+        }
+        .Case { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Case { strict, keyword_tests, test_expr, branches, default_branch } = prev else { return }
+            remap_pairs(ids, mut branches)
+            kind = .Case {
+                strict
+                keyword_tests
+                test_expr: remap_id(ids, test_expr)
+                branches: move branches
+                default_branch: remap_opt(ids, default_branch)
+            }
+        }
+        .Fn { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Fn { name, methods } = prev else { return }
+            remap_methods(ids, mut methods)
+            kind = .Fn { name, methods: move methods }
+        }
+        .ExtendType { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .ExtendType { instance, return_target, target, methods } = prev else { return }
+            remap_dispatch_methods(ids, mut methods)
+            kind = .ExtendType {
+                instance
+                return_target
+                target: remap_id(ids, target)
+                methods: move methods
+            }
+        }
+        .Reify { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Reify { metadata, captures, methods } = prev else { return }
+            remap_dispatch_methods(ids, mut methods)
+            kind = .Reify {
+                metadata: remap_opt(ids, metadata)
+                captures: move captures
+                methods: move methods
+            }
+        }
+        .DefType { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .DefType { record, global, methods, layout } = prev else { return }
+            remap_dispatch_methods(ids, mut methods)
+            let lv = layout.view()
+            let new_fields: Vec<str> = Vec.with_capacity(lv.fields.len())
+            for fi in 0..lv.fields.len() { new_fields.push(lv.fields[fi].clone()) }
+            let new_layout = light_cljs.ir.TypeLayout {
+                constructor: lv.constructor
+                body: remap_opt(ids, lv.body)
+                masks: remap_opt(ids, lv.masks)
+                map_constructor: lv.map_constructor
+                fields: move new_fields
+                mutable: lv.mutable
+            }
+            kind = .DefType {
+                record
+                global
+                methods: move methods
+                layout: std.Box.new(move new_layout)
+            }
+        }
+    }
+}
+
+/// Remove unreachable expressions from `prog.exprs` and remap every `ExprId`
+/// reference (`src/program_fragment.rs::compact_expressions_with_slots`).
+/// Returns `.Some(origins)` where `origins[new] = old`, or `.None` if every
+/// expression is already live.
+pub fn compact_expressions(mut prog: light_cljs.ir.Program) -> Option<Vec<u64>> {
+    let total = prog.exprs.len()
+    let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
+    for gi in 0..prog.globals.len() {
+        if prog.globals[gi].metadata is .Some(mid) {
+            pending.push(mid)
+        }
+    }
+    let ns_keys = prog.namespace_entries.keys_view()
+    for ki in 0..ns_keys.len() {
+        pending.push(ns_keys[ki])
+    }
+    let mf_items = prog.macro_functions.items_view()
+    for mi in 0..mf_items.len() {
+        pending.push(mf_items[mi])
+    }
+    for li in 0..prog.lazy_targets.len() {
+        pending.push(prog.lazy_targets[li].site)
+    }
+
+    let live: Vec<bool> = Vec.with_capacity(total)
+    for _ in 0..total { live.push(false) }
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        if !live[id.index] {
+            live[id.index] = true
+            light_cljs.ir.push_children(prog.exprs[id.index].kind, mut pending)
+        }
+    }
+
+    let origins: Vec<u64> = []
+    for i in 0..total {
+        if live[i] { origins.push(i) }
+    }
+    if origins.len() == total {
+        return .None
+    }
+
+    let ids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(total)
+    for _ in 0..total { ids.push(light_cljs.ir.ExprId { index: std.u64.MAX }) }
+    for new_i in 0..origins.len() {
+        ids[origins[new_i]] = light_cljs.ir.ExprId { index: new_i }
+    }
+
+    let old_exprs = std.mem.replace(mut prog.exprs, [])
+    let compacted: Vec<light_cljs.ir.Expr> = Vec.with_capacity(origins.len())
+    for ni in 0..origins.len() {
+        let old = origins[ni]
+        let expr = std.mem.replace(mut old_exprs[old], dummy_nil_expr())
+        remap_expr_kind(mut expr.kind, ids.view_of())
+        compacted.push(move expr)
+    }
+    prog.exprs = move compacted
+
+    prog.root = remap_id(ids.view_of(), prog.root)
+    for g in mut prog.globals {
+        g.metadata = remap_opt(ids.view_of(), g.metadata)
+    }
+    let old_ns = std.mem.replace(mut prog.namespace_entries, Map.new())
+    let new_ns: Map<light_cljs.ir.ExprId, str> = Map.new()
+    let old_ns_keys = old_ns.keys_view()
+    for ki in 0..old_ns_keys.len() {
+        let k = old_ns_keys[ki]
+        if old_ns.get_cloned(k) is .Some(v) {
+            new_ns.insert(remap_id(ids.view_of(), k), move v)
+        }
+    }
+    prog.namespace_entries = move new_ns
+
+    let old_mf = std.mem.replace(mut prog.macro_functions, Set.new())
+    let new_mf: Set<light_cljs.ir.ExprId> = Set.new()
+    let old_mf_items = old_mf.items_view()
+    for mi in 0..old_mf_items.len() {
+        let _ = new_mf.insert(remap_id(ids.view_of(), old_mf_items[mi]))
+    }
+    prog.macro_functions = move new_mf
+
+    for lt in mut prog.lazy_targets {
+        lt = light_cljs.ir.LazyTarget {
+            site: remap_id(ids.view_of(), lt.site)
+            ns_index: lt.ns_index
+            global: lt.global
+        }
+    }
+
+    .Some(origins)
+}
+
+test "compact_expressions drops dead exprs and remaps side tables" {
+    let prog = light_cljs.ir.Program.new()
+    let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
+    // 0: dead nil
+    prog.exprs.push(light_cljs.ir.Expr { kind: .Nil, span: sp, context: .Value, source_index: 0, compile_half: false })
+    // 1: meta expr
+    prog.exprs.push(light_cljs.ir.Expr { kind: .Bool(true), span: sp, context: .Value, source_index: 0, compile_half: false })
+    // 2: deftype body
+    prog.exprs.push(light_cljs.ir.Expr { kind: .Number(1.0), span: sp, context: .Value, source_index: 0, compile_half: false })
+    // 3: deftype masks
+    prog.exprs.push(light_cljs.ir.Expr { kind: .Number(2.0), span: sp, context: .Value, source_index: 0, compile_half: false })
+    // 4: deftype
+    let layout = light_cljs.ir.TypeLayout {
+        constructor: .None
+        body: .Some(light_cljs.ir.ExprId { index: 2 })
+        masks: .Some(light_cljs.ir.ExprId { index: 3 })
+        map_constructor: .None
+        fields: ["x"]
+        mutable: false
+    }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .DefType { record: false, global: light_cljs.ir.GlobalId { index: 0 }, methods: [], layout: std.Box.new(move layout) }
+        span: sp
+        context: .Value
+        source_index: 0
+        compile_half: false
+    })
+    // 5: dead expr
+    prog.exprs.push(light_cljs.ir.Expr { kind: .Number(99.0), span: sp, context: .Value, source_index: 0, compile_half: false })
+    // 6: root Do([4])
+    prog.exprs.push(light_cljs.ir.Expr { kind: .Do([light_cljs.ir.ExprId { index: 4 }]), span: sp, context: .Return, source_index: 0, compile_half: false })
+    prog.root = light_cljs.ir.ExprId { index: 6 }
+    prog.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false, declared: false, unbound: false, constant: false, define: false, boolean_tag: false
+        metadata: .Some(light_cljs.ir.ExprId { index: 1 }), ns: "user", name: "T", span: sp, source_index: 0
+    })
+    prog.namespace_entries.insert(light_cljs.ir.ExprId { index: 4 }, "user")
+    let _ = prog.macro_functions.insert(light_cljs.ir.ExprId { index: 2 })
+    prog.lazy_targets.push(light_cljs.ir.LazyTarget { site: light_cljs.ir.ExprId { index: 3 }, ns_index: 0, global: .None })
+
+    let .Some(origins) = compact_expressions(mut prog) else {
+        assert false
+        return
+    }
+    assert origins.len() == 5
+    assert prog.exprs.len() == 5
+    assert prog.root.index == 4
+    assert prog.globals[0].metadata == .Some(light_cljs.ir.ExprId { index: 0 })
+    assert prog.namespace_entries.get_cloned(light_cljs.ir.ExprId { index: 3 }) == .Some("user")
+    assert prog.macro_functions.contains(light_cljs.ir.ExprId { index: 1 })
+    assert prog.lazy_targets[0].site.index == 2
+    match prog.exprs[3].kind {
+        .DefType { layout: lb, .. } => {
+            let lv = lb.view()
+            assert lv.body == .Some(light_cljs.ir.ExprId { index: 1 })
+            assert lv.masks == .Some(light_cljs.ir.ExprId { index: 2 })
+        }
+        _ => assert false
+    }
+}

@@ -2008,19 +2008,64 @@ pub fn is_non_fn_with_meta_target(
                 _ => false
             }
         }
-        .Do(items) => {
-            if !items.is_empty() {
-                is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, items[items.len() - 1], depth - 1)
-            } else {
-                false
+        .Call { callee, args } => {
+            match prog.exprs[callee.index].kind {
+                .CoreFn(.VaryMeta) => {
+                    if args.is_empty() || !facts.core_slots_runtime_only() { return false }
+                    is_bare_collection_expr(prog, args[0])
+                        || (!facts.implements_with_meta()
+                            && is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, args[0], depth - 1))
+                }
+                .CoreFn(.WithMeta) => {
+                    if args.len() != 2 || !facts.core_slots_runtime_only() { return false }
+                    is_bare_collection_expr(prog, args[0])
+                        || (!facts.implements_with_meta()
+                            && is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, args[0], depth - 1))
+                }
+                .Global(g) => facts.definition(g).type_role().is_some()
+                .CoreFn(core) => {
+                    if facts.replaced(core) || !facts.core_slots_runtime_only() {
+                        return false
+                    }
+                    match core {
+                        .Vector | .List | .HashMap | .ArrayMap | .HashSet | .SortedMap | .SortedSet
+                        | .Atom | .Volatile | .Keyword | .Symbol | .Subvec | .Range | .Cons | .ListStar => true
+                        .Vec => !facts.implements_vector() && !facts.implements_transient()
+                        .Set => !facts.implements_set()
+                        _ => false
+                    }
+                }
+                _ => false
             }
         }
-        .Let { body, .. } | .LetFn { body, .. } | .Loop { body, .. } => {
-            is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, body, depth - 1)
+        .Do(items) => {
+            if items.is_empty() {
+                true
+            } else {
+                is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, items[items.len() - 1], depth - 1)
+            }
         }
         .If { yes, no, .. } => {
             is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, yes, depth - 1)
                 && is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, no, depth - 1)
+        }
+        .Let { bindings, body } => {
+            let scoped: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(non_fn_locals.len() + bindings.len())
+            for i in 0..non_fn_locals.len() {
+                scoped.push(non_fn_locals[i])
+            }
+            for bi in 0..bindings.len() {
+                let b = bindings[bi]
+                if local_is_immutable(mutable_locals, b.local)
+                    && is_non_fn_with_meta_target(prog, facts, mutable_locals, scoped.view_of(), b.init, depth - 1)
+                {
+                    scoped.push(b.local)
+                }
+            }
+            is_non_fn_with_meta_target(prog, facts, mutable_locals, scoped.view_of(), body, depth - 1)
+        }
+        .BooleanHint(value) | .DefinitionTest { value, .. } | .NamespaceView { value, .. } => {
+            is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, value, depth - 1)
         }
         _ => false
     }

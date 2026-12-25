@@ -16,8 +16,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 4D | Edit analysis & fusion passes (`edit_analysis`, `*_fusion`) | Done | 4 core + stage4d_cli (5 new files; `edit_analysis_work.rs` is a prod no-op) | 7,842 | 9,428 | 234 cases (1.30 MB) | 0 | `2b4305629` |
 | 5A | `opt_level`, `sha256`, `js_syntax`, runtime assets, `source_map`, `runtime_key`, `runtime_manifest`, `terse`, `runtime_slice` | Done | 9 hand-ported + 3 generated (12 new files) | 16,788 (11,619 + 5,169 gen) | 15,077 | 7 suites / 537 lines (41.8 KB) | 0 | `fff5fb21f` |
 | 5B | `program_fragment`, `emitter/compiler_collections`, `emitter.rs`, `emitter/parallel.rs` | Done | 8 core + stage5b_cli (9 new files) | 12,154 | 18,408 | 131 corpus + 483 fixtures (2,764 mode-checks) | 0 | `8cd8f4348` |
-| 5C | `module.rs`, `chunks.rs`, `emitter/chunked.rs`, `ChunkedRetention::new` | Done | 3 core + stage5c_cli (4 new files) | 4,198 | 3,540 | 19 multi-ns scenarios × 3 modes (57 cases) | 0 | (this commit) |
-| 6 | Compiler pipeline, scheduler, cache & CLI | Pending | 0 / 9+ | 0 | ~20,000+ | — | — | — |
+| 5C | `module.rs`, `chunks.rs`, `emitter/chunked.rs`, `ChunkedRetention::new` | Done | 3 core + stage5c_cli (4 new files) | 4,198 | 3,540 | 19 multi-ns scenarios × 3 modes (57 cases) | 0 | `11bb26a75` |
+| 6A | `application.rs`, `compact_expressions`, `RetentionReport.format`, `DeferredUnit` `test_form` + `declared_snapshot` | Done | 3 core + stage6a_cli (4 new files) | 4,475 | 5,730 | 34 suite × 4 + 19 chunk × 4 + 112 fixtures × 4 (1,000 checks) | 0 | (this commit) |
+| 6B+ | Parallel scheduler (`PoolTasks`), config, deps, cache, multi-file compiler & CLI | Pending | 0 / 9+ | 0 | ~15,000+ | — | — | — |
 | 7 | `crates/bbp-{tables,rt,host,vm}` JS runtime | Pending | 0 / 138 | 0 | 130,603 | — | — | — |
 
 ## Codebase Dependency Map Summary
@@ -48,6 +49,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 5A | Lex + terse 150 runtime units + `terse_slice` + `terse_program` + `RuntimeKey` shorten/apply + source map JSON (5 iters after warmup) | **1.279 ms** | 0.740 ms | 1.73× slower |
 | 5B | Full pipeline: `parse -> analyze -> Stage 4A–4D -> emit :advanced terse + sourcemap` (112 analyzable standalone fixtures, 5 iters after 1 warmup) | **517.202 ms** (613.791 ms earlier) | 369.228 ms (379.941 ms earlier) | 1.40× slower (`checksum=17185861`) |
 | 5C | Chunked multi-ns pipeline (57 cases, 5 iters after 1 warmup; note Blood includes parse+analyze each iter while Rust pre-analyzed once) | **216.933 ms** | 87.961 ms | 2.47× (incl. Blood parse+analyze; `checksum=19992998`) |
+| 6A | Full `analyze + prepare_application + emit_js` (`:prepare` + `:advanced`, 112 fixtures, 5 iters after 1 warmup) | **929.250 ms** | 524.735 ms (477.311 ms prep+emit) | 1.77× slower (`checksum=112637080`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -416,6 +418,48 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
     - Stage 5A (`stage5a_oracle.bb`): 7/7 PASS (537 lines, 41,810 B, 0 diffs; Blood **0.902 ms** vs Rust 0.720 ms)
     - Stage 5B (`stage5b_oracle.bb`): 2,764/2,764 PASS (0 diffs; Blood **517.202 ms** vs Rust 369.228 ms = **1.40× slower**)
 
+## Stage 6A Details & Verification
+
+- **Files created in `experiments/blood-cljs/src/`** (4,475 new Blood LOC vs ~5,730 Rust LOC across `src/application.rs`, `compact_expressions_with_slots`, `RetentionReport::fmt`):
+  - `application_inert.blood` (1,408), `application_lower.blood` (1,404), `application.blood` (975), `stage6a_cli.blood` (688).
+- **Existing Blood files updated**:
+  - `program_fragment.blood`: added `compact_expressions` and `remap_expr_kind` across all `ExprKind` variants (incl. `Box<TypeLayout>`, `namespace_entries`, `macro_functions`, `globals.metadata`, `lazy_targets`) + unit test.
+  - `runtime_slice.blood`: switched `RetentionReport.new` to `report_roots` and added `RetentionReport.format` matching Rust `Display` byte-for-byte + unit test.
+  - `emitter_types.blood`: aligned `is_non_fn_with_meta_target` with Rust (`.Call`, empty `.Do`, scoped `.Let`, wrapper nodes).
+  - `analyzer_state.blood`, `analyzer_forms.blood`, `analyzer.blood`: added `DeferredUnit.declared_snapshot` and lowered `DeferredUnit.test_form` to `DefinitionTest` + `cljs$$lang$$test` assignment (restoring `metadata`/`declared` on error exits too).
+  - `cli.blood`: wired `stage6a-smoke-internal` and `stage6a-*`.
+- **Zero Rust `src/` edits** (`git diff src/` completely empty).
+- **Oracle & runner**: `examples/blood_stage6a_oracle.rs` (538 LOC), `experiments/blood-cljs/scripts/stage6a_oracle.bb` (388 LOC).
+- **Checks**:
+  - `cd experiments/blood-cljs && blood check && blood test && blood lint && blood build -o target/blood_cljs`: `ok: check`, `76/76 passed`, **`ok: 0 lint findings`**, `ok: built light_cljs.cli.main -> target/blood_cljs`.
+  - `cargo check && cargo test --lib application`: `40 passed; 0 failed; 1 ignored`.
+- **Static profile (`blood profile --static`)**:
+  - `light_cljs.application.Inert.shape`: 5,568 B / frame=1,632 B / spills=88 / traps=15
+  - `light_cljs.application.retain`: 5,440 B / frame=3,248 B / spills=59 / traps=34
+  - `light_cljs.application.lower_vary_meta`: 13,888 B / frame=656 B / spills=505 / traps=45
+  - `light_cljs.application.lower_literal_var_invocations`: 10,752 B / frame=784 B / spills=410 / traps=25
+  - `light_cljs.application.prepare_owned_application_ctx`: 9,856 B / frame=0 B / spills=281 / traps=11
+  - `light_cljs.program_fragment.compact_expressions`: 12,544 B / frame=3,456 B / spills=501 / traps=14
+  - Zero nested-enum tag-remap traps (`KnownConst`, `FreshObject`, `Shape`, `VaryStep`, `VarVisitStep` all flat).
+- **Differential oracles**:
+  - Stage 6A (`stage6a_oracle.bb`): **1,000 / 1,000 checks PASS (0 diffs)**:
+    - `suite`: 136/136 items (34 targeted cases × 4 modes: `none`, `prep`, `adv_r`, `adv_t`) — covers `:defines` (valid + rejected), explicit `exports`, `no_folding`, `no_inlining`, custom `runtime_key`, `short_names` (allowed + blocked), `vary-meta` lowering (`apply`-drop, `withMeta`-only, escaping, non-fn `let`), literal `Var` lowering (`#'f`, `@#'f`, `apply #'f`, forward-ref via `declare`, undeclared error, `^:dynamic`, `extend-type Var IFn`), `const_vars`/`pooled_var_symbols`, `Inert` (regexes, `ArrayBuffer`/`TypedArray`, `Math`/`Number`, `assert`/`if`, pure helper + `mapv`/`group-by`, `defmulti`/`defmethod` removed & kept, pinned `*print-fn*`, `^:test`), `specialize` (multi-arity + core alias + `js*` escape), `replaced_core_cell`, `assoc_in` + `cond_edit`, `equiv_by_name`, byte-for-byte `emit_js`, `emit_esm`, `emit_js_mapped`, source map JSON, `short_names` digest, and `RetentionReport` Display.
+    - `chunks`: 76/76 items (416/416 checks) — 19 multi-namespace scenarios × 4 modes through **full** `prepare_application` + `emit_chunks_reported` (stats, chunk files, `chunks.json` manifest, `ChunkedRetention` Display).
+    - `corpus`: 112/112 standalone `.cljs` fixtures (448/448 checks) — all 12 `ApplicationStats` counters, `replaced_core`, `rejected_defines`, `short_names`, `emit_js`, `emit_esm`, `emit_js_mapped`, source map JSON, and `RetentionReport` Display.
+  - Stage 6A benchmark (112 files, `:prepare` + `:advanced`, 5 iters after 1 warmup): Blood **929.250 ms** (incl. analyze) vs Rust **524.735 ms** (incl. analyze; 477.311 ms prep+emit only), `checksum=112637080`.
+  - All 11 prior regression oracles PASS (0 diffs):
+    - Stage 1 (`diff_oracle.bb`): 9/9 PASS (204,162 cases, 0 diffs)
+    - Stage 2 (`stage2_oracle.bb`): 7/7 PASS (23,133,124 B, 0 diffs; Blood **19.558 ms** vs Rust 25.978 ms = **1.33× faster**)
+    - Stage 3A (`stage3a_oracle.bb`): 4/4 PASS (636,218 B, 0 diffs; Blood **0.399 ms** vs Rust 0.544 ms = **1.36× faster**)
+    - Stage 3B (`stage3b_oracle.bb`): 3/3 PASS (281 cases, 1,502,224 B, 0 diffs; Blood **49.670 ms** vs Rust 23.805 ms)
+    - Stage 4A (`stage4a_oracle.bb`): 2/2 PASS (211 cases, 1,003,679 B, 0 diffs; Blood **2.717 ms** vs Rust 2.689 ms)
+    - Stage 4B (`stage4b_oracle.bb`): 3/3 PASS (207 cases + 721 ops, 137,443 B, 0 diffs; Blood **1.357 ms** vs Rust 1.528 ms = **1.13× faster**)
+    - Stage 4C (`stage4c_oracle.bb`): 3/3 PASS (258 cases, 930,293 B, 0 diffs; Blood **3.841 ms** vs Rust 4.182 ms = **1.09× faster**)
+    - Stage 4D (`stage4d_oracle.bb`): 2/2 PASS (234 cases, 1,300,470 B, 0 diffs; Blood **4.742 ms** vs Rust 4.507 ms)
+    - Stage 5A (`stage5a_oracle.bb`): 7/7 PASS (537 lines, 41,810 B, 0 diffs; Blood **0.853 ms** vs Rust 0.741 ms)
+    - Stage 5B (`stage5b_oracle.bb`): 2,764/2,764 PASS (0 diffs; Blood **514.051 ms** vs Rust 363.476 ms = **1.41× slower**)
+    - Stage 5C (`stage5c_oracle.bb`): 57/57 PASS (0 diffs; Blood **218.434 ms** vs Rust 87.838 ms)
+
 ## Blood `v0.0.22` Caveats Hit
 
 - `region` is a reserved keyword in Blood (`edit_analysis.Scope.region` renamed to `region_id`).
@@ -461,8 +505,13 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `}}` escapes a literal `}` inside an interpolated string (`"$open${forms}}})()"` emitted `}})()`; fix by appending `run_s.push("})()")`).
   - In Blood `analyze_namespaces`, matching Rust's `DRAIN_LAG = 6` + draining at the entry -> lazy-only namespace barrier (`drain_before: true`) is required so deferred `lazy/loadable` targets in the entry namespace reserve their `GlobalId`s before lazy-only shared dependencies load.
   - `Emitter.runtime_root` and `Emitter.startup_root` must record into BOTH `e.runtime` and `e.chunks` (when `e.has_chunks`), and chunked startup `registration` must pass `current: true`.
+- **Stage 6A lessons**:
+  - `DeferredUnit` must snapshot `declared` alongside `metadata` and lower `test_form` to `DefinitionTest` + `SetGlobal { Property { Local("definition-value"), "cljs$$lang$$test" }, test }` while the snapshot is active (and restore both on error exits).
+  - Double-quoted Blood strings escape `$` as `$$` (`"cljs$$lang$$test"`), while ClojureScript oracle inputs in `stage6a_oracle.bb` keep single `$`.
+  - Flattening `KnownConst` (`.None` variant instead of `Option<KnownConst>`) and `VaryStep`/`VarVisitStep` avoids nested-enum tag-remap chains in `v0.0.22`.
+  - Single-file `stage6a_oracle` runs must pass scope `7` (`generated_names::with_namespace_scope(7, ...)` / `analyze_with_warnings(..., .Some(7), true)`) for deterministic `#(...)` and `if-let`/`when-let` gensym names.
 
 ## Remaining Work
 
-- Stage 6: Compiler pipeline, parallel scheduler (`std.tasks.PoolTasks`), cache & CLI (`application.rs`, `compiler.rs`, `parallel_top_level.rs`, `source_deps.rs`, `dependency_graph.rs`, `config_file.rs`, `compile_cache.rs`, `compilation_session.rs`, `scheduler.rs`, CLI).
+- Stage 6B+: Parallel scheduler (`std.tasks.PoolTasks`), config, dependency resolution, cache, multi-file compiler pipeline & CLI (`scheduler.rs`, `config_file.rs`, `compiler_libraries.rs`, `dependency_manifest.rs`, `local_resolver.rs`, `dependency_graph.rs`, `source_deps.rs`, `cache_key.rs`, `compile_cache.rs`, `compilation_session.rs`, `parallel_top_level.rs`, `compiler.rs`, CLI).
 - Stage 7: Port `crates/bbp-{tables,rt,host,vm}` (130,603 LOC) to pure Blood (`MAP_JIT` + `@indirect` pattern from `experiments/blood-systems-eval/src/jit.blood`), replacing any temporary Stage 6 FFI bridge.

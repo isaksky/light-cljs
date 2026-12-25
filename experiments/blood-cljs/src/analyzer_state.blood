@@ -113,6 +113,7 @@ priv struct DeferredUnit {
     sub: u64
     warnings_at: Option<u64>
     meta_snapshot: Vec<Option<light_cljs.ir.ExprId>>
+    declared_snapshot: Vec<bool>
 }
 
 priv struct Analyzer {

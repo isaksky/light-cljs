@@ -1,0 +1,1408 @@
+namespace light_cljs.application
+
+pub const MAX_INERT_ARRAY_BUFFER_BYTES: u64 = 65536
+pub const MAX_INERT_CALL_DEPTH: u64 = 8
+pub const MAX_INERT_CALL_STEPS: u64 = 512
+
+pub const SCALAR: light_cljs.core_operations.Type = light_cljs.core_operations.Type {
+    bits: light_cljs.core_operations.NIL.bits
+        | light_cljs.core_operations.BOOLEAN.bits
+        | light_cljs.core_operations.NUMBER.bits
+        | light_cljs.core_operations.STRING.bits
+        | light_cljs.core_operations.KEYWORD.bits
+        | light_cljs.core_operations.SYMBOL.bits
+}
+
+@derive(Copy, Eq, Show)
+pub enum KnownConst {
+    None
+    Nil
+    Bool(bool)
+    Number(f64)
+}
+
+pub fn KnownConst.truthy(k: KnownConst) -> Option<bool> {
+    match k {
+        .None => .None
+        .Nil => .Some(false)
+        .Bool(b) => .Some(b)
+        .Number(_) => .Some(true)
+    }
+}
+
+pub fn KnownConst.to_folding(k: KnownConst) -> Option<light_cljs.folding_eval.Constant> {
+    match k {
+        .None => .None
+        .Nil => .Some(.Nil)
+        .Bool(b) => .Some(.Bool(b))
+        .Number(n) => .Some(.Number(n))
+    }
+}
+
+pub fn KnownConst.from_folding(c: light_cljs.folding_eval.Constant) -> KnownConst {
+    match c {
+        .Nil => .Nil
+        .Bool(b) => .Bool(b)
+        .Number(n) => .Number(n)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FreshObject {
+    None
+    Fn
+    ArrayBuffer(u64)
+    TypedArray(u64)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    pub ty: light_cljs.core_operations.Type
+    pub plain: bool
+    pub elements: light_cljs.core_operations.Type
+    pub constant: KnownConst
+    pub fresh: FreshObject
+}
+
+pub fn Shape.of(ty: light_cljs.core_operations.Type) -> Shape {
+    Shape {
+        ty
+        plain: SCALAR.contains(ty)
+        elements: light_cljs.core_operations.ANY
+        constant: .None
+        fresh: .None
+    }
+}
+
+pub fn Shape.of_const(ty: light_cljs.core_operations.Type, constant: KnownConst) -> Shape {
+    Shape {
+        ty
+        plain: SCALAR.contains(ty)
+        elements: light_cljs.core_operations.ANY
+        constant
+        fresh: .None
+    }
+}
+
+pub fn Shape.opaque(ty: light_cljs.core_operations.Type) -> Shape {
+    Shape {
+        ty
+        plain: false
+        elements: light_cljs.core_operations.ANY
+        constant: .None
+        fresh: .None
+    }
+}
+
+pub fn Shape.fresh_fn() -> Shape {
+    Shape {
+        ty: light_cljs.core_operations.FN
+        plain: false
+        elements: light_cljs.core_operations.ANY
+        constant: .None
+        fresh: .Fn
+    }
+}
+
+pub fn Shape.fresh_array_buffer(bytes: u64) -> Shape {
+    Shape {
+        ty: light_cljs.core_operations.HOST
+        plain: false
+        elements: light_cljs.core_operations.ANY
+        constant: .None
+        fresh: .ArrayBuffer(bytes)
+    }
+}
+
+pub fn Shape.fresh_typed_array(len: u64) -> Shape {
+    Shape {
+        ty: light_cljs.core_operations.HOST
+        plain: false
+        elements: light_cljs.core_operations.ANY
+        constant: .None
+        fresh: .TypedArray(len)
+    }
+}
+
+pub fn Shape.collection(
+    ty: light_cljs.core_operations.Type
+    plain: bool
+    elements: light_cljs.core_operations.Type
+) -> Shape {
+    Shape {
+        ty
+        plain
+        elements
+        constant: .None
+        fresh: .None
+    }
+}
+
+pub fn Shape.without_fresh(s: Shape) -> Shape {
+    Shape {
+        ty: s.ty
+        plain: s.plain
+        elements: s.elements
+        constant: s.constant
+        fresh: .None
+    }
+}
+
+pub fn Shape.known_truth(s: Shape) -> Option<bool> {
+    s.constant.truthy()
+}
+
+@derive(Copy, Eq, Show)
+pub struct Constructor {
+    pub position: u64
+    pub factory: bool
+    pub instance: light_cljs.core_operations.Type
+}
+
+pub fn scalar(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[id.index].kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) => true
+        _ => false
+    }
+}
+
+pub fn dynamic(prog: light_cljs.ir.Program, g: light_cljs.ir.GlobalId) -> bool {
+    light_cljs.ir.dynamic_global(prog, g)
+}
+
+pub fn builds_multimethod(prog: light_cljs.ir.Program, definition: light_cljs.ir.ExprId) -> bool {
+    let .Def { init: .Some(init_id), .. } = prog.exprs[definition.index].kind else {
+        return false
+    }
+    let unwrapped = light_cljs.ir.unwrap_do(prog, init_id)
+    match prog.exprs[unwrapped.index].kind {
+        .Construct { callee, .. } => prog.exprs[callee.index].kind is .CoreFn(.MultiFn)
+        _ => false
+    }
+}
+
+pub fn flatten(
+    prog: light_cljs.ir.Program
+    id: light_cljs.ir.ExprId
+    result: bool
+    mut out: Vec<(light_cljs.ir.ExprId, bool)>
+) {
+    match prog.exprs[id.index].kind {
+        .Do(items) => {
+            for i in 0..items.len() {
+                flatten(prog, items[i], result && (i + 1 == items.len()), mut out)
+            }
+        }
+        _ => out.push((id, result))
+    }
+}
+
+priv fn is_finite_f64(x: f64) -> bool {
+    !x.is_nan() && !x.is_infinite()
+}
+
+priv fn non_neg_int(shape: Shape, max: u64) -> Option<u64> {
+    let .Number(n) = shape.constant else {
+        return .None
+    }
+    if is_finite_f64(n) && n >= 0.0 && n.fract() == 0.0 && n <= max.to_f64() {
+        .Some(n.trunc().to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn array_call_args_id(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> Option<u64> {
+    match prog.exprs[id.index].kind {
+        .Call { callee, .. } => {
+            if prog.exprs[callee.index].kind is .CoreFn(.Array) {
+                .Some(id.index)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn hash_map_expansion(
+    prog: light_cljs.ir.Program
+    callee: light_cljs.ir.ExprId
+    args: [light_cljs.ir.ExprId]
+) -> Option<(u64, u64)> {
+    let .Property { receiver, property } = prog.exprs[callee.index].kind else {
+        return .None
+    }
+    if property != "fromArrays" {
+        return .None
+    }
+    if !(prog.exprs[receiver.index].kind is .CoreFn(.PersistentHashMap)) {
+        return .None
+    }
+    if args.len() != 2 {
+        return .None
+    }
+    let .Some(k_idx) = array_call_args_id(prog, args[0]) else {
+        return .None
+    }
+    let .Some(v_idx) = array_call_args_id(prog, args[1]) else {
+        return .None
+    }
+    let k_len = match prog.exprs[k_idx].kind {
+        .Call { args: ka, .. } => ka.len()
+        _ => return .None
+    }
+    let v_len = match prog.exprs[v_idx].kind {
+        .Call { args: va, .. } => va.len()
+        _ => return .None
+    }
+    if k_len == v_len {
+        .Some((k_idx, v_idx))
+    } else {
+        .None
+    }
+}
+
+priv fn regex_ascii(cu: u16) -> Option<u8> {
+    if cu < 0x80 { .Some(cu.to_u8()) } else { .None }
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u16> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u16()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10).to_u16()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10).to_u16()) }
+    else { .None }
+}
+
+priv fn byte_in_str(b: u8, s: str) -> bool {
+    let sb: [u8] = s
+    for i in 0..sb.len() {
+        if sb[i] == b { return true }
+    }
+    false
+}
+
+priv fn flag_index(b: u8) -> Option<u8> {
+    match b {
+        'g' => .Some(0)
+        'i' => .Some(1)
+        'm' => .Some(2)
+        's' => .Some(3)
+        'y' => .Some(4)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv struct JsRegexValidator {
+    pos: u64
+    depth: u64
+}
+
+priv fn JsRegexValidator.peek(v: JsRegexValidator, body: [u16]) -> Option<u16> {
+    if v.pos < body.len() { .Some(body[v.pos]) } else { .None }
+}
+
+priv fn JsRegexValidator.hex_byte(mut v: JsRegexValidator, body: [u16]) -> Option<u16> {
+    let .Some(hi_cu) = v.peek(body) else { return .None }
+    let .Some(hi_b) = regex_ascii(hi_cu) else { return .None }
+    let .Some(hi) = hex_digit_val(hi_b) else { return .None }
+    if v.pos + 1 >= body.len() { return .None }
+    let .Some(lo_b) = regex_ascii(body[v.pos + 1]) else { return .None }
+    let .Some(lo) = hex_digit_val(lo_b) else { return .None }
+    v.pos += 2
+    .Some((hi << 4) | lo)
+}
+
+priv fn ch_u16(b: u8) -> u16 {
+    b.to_u16()
+}
+
+priv fn JsRegexValidator.disjunction(mut v: JsRegexValidator, body: [u16]) -> bool {
+    if !v.alternative(body) {
+        return false
+    }
+    while v.peek(body) == .Some(ch_u16('|')) {
+        v.pos += 1
+        if !v.alternative(body) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn JsRegexValidator.alternative(mut v: JsRegexValidator, body: [u16]) -> bool {
+    loop {
+        let .Some(cu) = v.peek(body) else { break }
+        if cu >= 0xD800 && cu <= 0xDFFF {
+            return false
+        }
+        let quantifiable: bool = match regex_ascii(cu) {
+            .Some(b) => {
+                if b == '|' || b == ')' {
+                    break
+                } else if b == '*' || b == '+' || b == '?' || b == '{' || b == '}' || b == ']' {
+                    return false
+                } else if b == '^' || b == '$' {
+                    v.pos += 1
+                    false
+                } else if b == '(' {
+                    let .Some(q) = v.group(body) else { return false }
+                    q
+                } else if b == '[' {
+                    if !v.char_class(body) { return false }
+                    true
+                } else if b == '\\' {
+                    let .Some(q) = v.atom_escape(body) else { return false }
+                    q
+                } else {
+                    v.pos += 1
+                    true
+                }
+            }
+            .None => {
+                v.pos += 1
+                true
+            }
+        }
+        if quantifiable {
+            if v.peek(body) is .Some(next_cu) {
+                if regex_ascii(next_cu) is .Some(nb) {
+                    if nb == '*' || nb == '+' || nb == '?' {
+                        v.pos += 1
+                        if v.peek(body) == .Some(ch_u16('?')) {
+                            v.pos += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn JsRegexValidator.group(mut v: JsRegexValidator, body: [u16]) -> Option<bool> {
+    v.pos += 1
+    if v.depth >= 64 {
+        return .None
+    }
+    v.depth += 1
+    let quantifiable: bool = if v.peek(body) == .Some(ch_u16('?')) {
+        v.pos += 1
+        let .Some(cu) = v.peek(body) else { return .None }
+        let .Some(b) = regex_ascii(cu) else { return .None }
+        if b == ':' {
+            v.pos += 1
+            true
+        } else if b == '=' || b == '!' {
+            v.pos += 1
+            false
+        } else {
+            return .None
+        }
+    } else {
+        true
+    }
+    if !v.disjunction(body) || v.peek(body) != .Some(ch_u16(')')) {
+        return .None
+    }
+    v.pos += 1
+    v.depth -= 1
+    .Some(quantifiable)
+}
+
+priv fn JsRegexValidator.atom_escape(mut v: JsRegexValidator, body: [u16]) -> Option<bool> {
+    v.pos += 1
+    let .Some(cu) = v.peek(body) else { return .None }
+    let .Some(esc) = regex_ascii(cu) else { return .None }
+    v.pos += 1
+    if esc == 'b' || esc == 'B' {
+        .Some(false)
+    } else if esc == 'x' {
+        if v.hex_byte(body).is_some() { .Some(true) } else { .None }
+    } else if byte_in_str(esc, "dDsSwWfnrtv^$$\\.*+?()[]{}|/") {
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
+priv fn JsRegexValidator.char_class(mut v: JsRegexValidator, body: [u16]) -> bool {
+    v.pos += 1
+    if v.peek(body) == .Some(ch_u16('^')) {
+        v.pos += 1
+    }
+    loop {
+        let .Some(cu) = v.peek(body) else { break }
+        if cu == ch_u16(']') {
+            v.pos += 1
+            return true
+        }
+        let (ok_first, has_first, first_ch) = v.class_atom(body)
+        if !ok_first {
+            return false
+        }
+        let has_dash = v.peek(body) == .Some(ch_u16('-'))
+            && v.pos + 1 < body.len()
+            && body[v.pos + 1] != ch_u16(']')
+        if has_dash {
+            if !has_first {
+                return false
+            }
+            v.pos += 1
+            let (ok_end, has_end, end_ch) = v.class_atom(body)
+            if !ok_end || !has_end || first_ch > end_ch {
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn JsRegexValidator.class_atom(mut v: JsRegexValidator, body: [u16]) -> (bool, bool, u16) {
+    let .Some(cu) = v.peek(body) else { return (false, false, 0) }
+    v.pos += 1
+    if cu == ch_u16('\\') {
+        let .Some(ncu) = v.peek(body) else { return (false, false, 0) }
+        let .Some(esc) = regex_ascii(ncu) else { return (false, false, 0) }
+        v.pos += 1
+        if esc == 'x' {
+            match v.hex_byte(body) {
+                .Some(val) => (true, true, val)
+                .None => (false, false, 0)
+            }
+        } else if byte_in_str(esc, "dDsSwWbfnrtv-^$$\\.*+?()[]{}|/") {
+            (true, false, 0)
+        } else {
+            (false, false, 0)
+        }
+    } else if cu >= 0xD800 && cu <= 0xDFFF {
+        (false, false, 0)
+    } else {
+        (true, true, cu)
+    }
+}
+
+pub fn is_known_valid_js_regex(pattern: [u16]) -> bool {
+    if pattern.len() > 4096 {
+        return false
+    }
+    let flags_start: u64 = 0
+    let flags_end: u64 = 0
+    let body_start: u64 = 0
+    if pattern.len() >= 2 && pattern[0] == ch_u16('(') && pattern[1] == ch_u16('?') {
+        let i: u64 = 2
+        while i < pattern.len() {
+            let .Some(b) = regex_ascii(pattern[i]) else { break }
+            if !byte_in_str(b, "dgimsuxy") { break }
+            i += 1
+        }
+        if i < pattern.len() && pattern[i] == ch_u16(')') {
+            flags_start = 2
+            flags_end = i
+            body_start = i + 1
+        }
+    }
+    let seen: u8 = 0
+    for fi in flags_start..flags_end {
+        let .Some(b) = regex_ascii(pattern[fi]) else { return false }
+        let .Some(idx) = flag_index(b) else { return false }
+        let bit: u8 = 1u8 << idx
+        if (seen & bit) != 0 {
+            return false
+        }
+        seen = seen | bit
+    }
+    let body = pattern[body_start..pattern.len()]
+    let v = JsRegexValidator { pos: 0, depth: 0 }
+    v.disjunction(body) && v.pos == body.len()
+}
+
+pub struct Inert {
+    advanced: bool
+    core_calls: bool
+    equiv_by_name: bool
+    replaced: Vec<bool>
+    constructors: Vec<Option<Constructor>>
+    sole_defs: Vec<Option<light_cljs.ir.ExprId>>
+    functions: Vec<Option<(u64, light_cljs.ir.ExprId)>>
+    scalar_globals: Vec<Option<(u64, Shape, bool)>>
+    locals: Vec<Option<Shape>>
+    active_fns: Vec<light_cljs.ir.ExprId>
+    call_steps_left: u64
+    position: u64
+    changeable: bool
+}
+
+pub fn Inert.new(
+    prog: light_cljs.ir.Program
+    has_facts: bool
+    facts: light_cljs.program_facts.ProgramFacts
+) -> Inert {
+    if !has_facts {
+        return Inert {
+            advanced: false
+            core_calls: false
+            equiv_by_name: false
+            replaced: []
+            constructors: []
+            sole_defs: []
+            functions: []
+            scalar_globals: []
+            locals: []
+            active_fns: []
+            call_steps_left: MAX_INERT_CALL_STEPS
+            position: 0
+            changeable: false
+        }
+    }
+    let op_count = light_cljs.core_fn_id.all_count()
+    let replaced: Vec<bool> = Vec.with_capacity(op_count)
+    for row in 0..op_count {
+        let rep = match light_cljs.core_fn_id.CoreFnId.from_row(row) {
+            .Some(core) => facts.replaced(core)
+            .None => false
+        }
+        replaced.push(rep)
+    }
+    let locals: Vec<Option<Shape>> = Vec.with_capacity(prog.locals.len())
+    for _ in 0..prog.locals.len() { locals.push(.None) }
+    let g_len = prog.globals.len()
+    let constructors: Vec<Option<Constructor>> = Vec.with_capacity(g_len)
+    let sole_defs: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
+    let functions: Vec<Option<(u64, light_cljs.ir.ExprId)>> = Vec.with_capacity(g_len)
+    let scalar_globals: Vec<Option<(u64, Shape, bool)>> = Vec.with_capacity(g_len)
+    for g in 0..g_len {
+        let gid = light_cljs.ir.GlobalId { index: g }
+        let def_kind = facts.definition(gid)
+        let sd: Option<light_cljs.ir.ExprId> = .None
+        let fn_info: Option<(u64, light_cljs.ir.ExprId)> = .None
+        let ctor_info: Option<Constructor> = .None
+        match def_kind {
+            .Def(definition) => {
+                if !prog.globals[g].name.contains(".") && !dynamic(prog, gid) {
+                    sd = .Some(definition)
+                    if prog.exprs[definition.index].kind is .Def { init: .Some(init_id), .. } {
+                        let unwrapped = light_cljs.ir.unwrap_do(prog, init_id)
+                        if prog.exprs[unwrapped.index].kind is .Fn { .. } {
+                            if facts.top_position(definition) is .Some(pos) {
+                                fn_info = .Some((pos, unwrapped))
+                            }
+                        }
+                    }
+                }
+            }
+            .TypeConstructor { definition, record, .. } => {
+                if facts.top_position(definition) is .Some(pos) {
+                    ctor_info = .Some(Constructor {
+                        position: pos
+                        factory: false
+                        instance: if record { light_cljs.core_operations.RECORD } else { light_cljs.core_operations.OBJECT }
+                    })
+                }
+            }
+            .TypeFactory { definition, record, .. } => {
+                if facts.top_position(definition) is .Some(pos) {
+                    ctor_info = .Some(Constructor {
+                        position: pos
+                        factory: true
+                        instance: if record { light_cljs.core_operations.RECORD } else { light_cljs.core_operations.OBJECT }
+                    })
+                }
+            }
+            _ => ()
+        }
+        sole_defs.push(sd)
+        functions.push(fn_info)
+        constructors.push(ctor_info)
+        scalar_globals.push(.None)
+    }
+    Inert {
+        advanced: true
+        core_calls: facts.core_protocols_intact()
+        equiv_by_name: facts.equiv_by_name()
+        replaced
+        constructors
+        sole_defs
+        functions
+        scalar_globals
+        locals
+        active_fns: []
+        call_steps_left: MAX_INERT_CALL_STEPS
+        position: 0
+        changeable: false
+    }
+}
+
+pub fn Inert.record_scalar_def(
+    mut inert: Inert
+    definition: light_cljs.ir.ExprId
+    global: light_cljs.ir.GlobalId
+    position: u64
+    shape: Shape
+    changeable: bool
+) {
+    if inert.advanced
+        && global.index < inert.sole_defs.len()
+        && inert.sole_defs[global.index] == .Some(definition)
+        && SCALAR.contains(shape.ty)
+    {
+        inert.scalar_globals[global.index] = .Some((position, shape.without_fresh(), changeable))
+    }
+}
+
+pub fn Inert.initializer(
+    mut inert: Inert
+    prog: light_cljs.ir.Program
+    ops: [light_cljs.core_operations.Operation]
+    init: light_cljs.ir.ExprId
+    position: u64
+) -> Option<(Shape, bool)> {
+    inert.position = position
+    inert.changeable = false
+    inert.call_steps_left = MAX_INERT_CALL_STEPS
+    assert(inert.active_fns.is_empty())
+    let .Some(s) = inert.shape(prog, ops, init) else { return .None }
+    .Some((s, inert.changeable))
+}
+
+pub fn Inert.method(
+    mut inert: Inert
+    prog: light_cljs.ir.Program
+    ops: [light_cljs.core_operations.Operation]
+    id: light_cljs.ir.ExprId
+    position: u64
+) -> Option<light_cljs.ir.GlobalId> {
+    let .Call { callee, args } = prog.exprs[id.index].kind else { return .None }
+    if !(prog.exprs[callee.index].kind is .CoreFn(.AddMethod)) || args.len() != 3 {
+        return .None
+    }
+    let .Global(global) = prog.exprs[args[0].index].kind else { return .None }
+    let dispatch = args[1]
+    let method_expr = args[2]
+    if !inert.advanced
+        || !inert.core_calls
+        || inert.replaced[light_cljs.core_fn_id.CoreFnId.AddMethod.table_row()]
+        || !(prog.exprs[method_expr.index].kind is .Fn { .. })
+    {
+        return .None
+    }
+    inert.position = position
+    inert.call_steps_left = MAX_INERT_CALL_STEPS
+    assert(inert.active_fns.is_empty())
+    let .Some(s) = inert.shape(prog, ops, dispatch) else { return .None }
+    if s.plain { .Some(global) } else { .None }
+}
+
+priv fn builtin_constant(root: str, property: str) -> Option<Shape> {
+    let known = match root {
+        "Math" => match property {
+            "E" | "LN10" | "LN2" | "LOG2E" | "LOG10E" | "PI" | "SQRT1_2" | "SQRT2" => true
+            _ => false
+        }
+        "Number" => match property {
+            "EPSILON" | "MAX_SAFE_INTEGER" | "MAX_VALUE" | "MIN_SAFE_INTEGER"
+            | "MIN_VALUE" | "NEGATIVE_INFINITY" | "POSITIVE_INFINITY" | "NaN" => true
+            _ => false
+        }
+        _ => false
+    }
+    if known { .Some(Shape.of(light_cljs.core_operations.NUMBER)) } else { .None }
+}
+
+priv fn Inert.builtin_constant_global(
+    _inert: Inert
+    prog: light_cljs.ir.Program
+    js_global: light_cljs.ir.JsGlobalId
+) -> Option<Shape> {
+    let path = prog.js_globals[js_global.index].path
+    if path.len() != 2 { return .None }
+    builtin_constant(path[0], path[1])
+}
+
+priv fn Inert.changes(
+    inert: Inert
+    ops: [light_cljs.core_operations.Operation]
+    core: light_cljs.core_fn_id.CoreFnId
+) -> bool {
+    let row = core.table_row()
+    inert.advanced && (ops[row].value == light_cljs.core_operations.ANY || inert.replaced[row])
+}
+
+priv fn Inert.core_call(
+    inert: Inert
+    ops: [light_cljs.core_operations.Operation]
+    core: light_cljs.core_fn_id.CoreFnId
+    arguments: [Shape]
+) -> Option<light_cljs.core_operations.Type> {
+    let row = core.table_row()
+    if !inert.core_calls || inert.replaced[row] {
+        return .None
+    }
+    let types: Vec<light_cljs.core_operations.Type> = Vec.with_capacity(arguments.len())
+    for i in 0..arguments.len() { types.push(arguments[i].ty) }
+    let summary = ops[row].call(types.view_of())
+    let runs_no_code = match summary.calls {
+        .None => true
+        .Dispatch => {
+            for i in 0..arguments.len() {
+                if !arguments[i].plain { break false }
+            } else {
+                true
+            }
+        }
+        .Invoke => false
+    }
+    let is_inert_purity = summary.purity == .Pure || summary.purity == .Allocates
+    if is_inert_purity && runs_no_code {
+        .Some(summary.returns)
+    } else {
+        .None
+    }
+}
+
+priv fn Inert.construct_typed_array(
+    mut inert: Inert
+    prog: light_cljs.ir.Program
+    ops: [light_cljs.core_operations.Operation]
+    js_global: light_cljs.ir.JsGlobalId
+    args: [light_cljs.ir.ExprId]
+) -> Option<Shape> {
+    let path = prog.js_globals[js_global.index].path
+    if path.len() != 1 { return .None }
+    let name = path[0]
+    if name == "ArrayBuffer" {
+        if args.len() == 0 {
+            return .Some(Shape.fresh_array_buffer(0))
+        } else if args.len() == 1 {
+            let .Some(s0) = inert.shape(prog, ops, args[0]) else { return .None }
+            let .Some(bytes) = non_neg_int(s0, MAX_INERT_ARRAY_BUFFER_BYTES) else { return .None }
+            return .Some(Shape.fresh_array_buffer(bytes))
+        }
+        return .None
+    }
+    let elem_size: u64 = match name {
+        "Int8Array" | "Uint8Array" | "Uint8ClampedArray" => 1
+        "Int16Array" | "Uint16Array" => 2
+        "Int32Array" | "Uint32Array" | "Float32Array" => 4
+        "Float64Array" => 8
+        _ => return .None
+    }
+    if args.len() == 0 {
+        .Some(Shape.fresh_typed_array(0))
+    } else if args.len() == 1 {
+        let .Some(s0) = inert.shape(prog, ops, args[0]) else { return .None }
+        if s0.fresh is .ArrayBuffer(bytes) {
+            if bytes % elem_size == 0 { .Some(Shape.fresh_typed_array(bytes / elem_size)) } else { .None }
+        } else {
+            let .Some(count) = non_neg_int(s0, MAX_INERT_ARRAY_BUFFER_BYTES / elem_size) else { return .None }
+            .Some(Shape.fresh_typed_array(count))
+        }
+    } else if args.len() == 2 {
+        let .Some(s0) = inert.shape(prog, ops, args[0]) else { return .None }
+        let .ArrayBuffer(bytes) = s0.fresh else { return .None }
+        let .Some(s1) = inert.shape(prog, ops, args[1]) else { return .None }
+        let .Some(offset) = non_neg_int(s1, bytes) else { return .None }
+        let remaining = bytes - offset
+        if offset % elem_size == 0 && remaining % elem_size == 0 {
+            .Some(Shape.fresh_typed_array(remaining / elem_size))
+        } else {
+            .None
+        }
+    } else if args.len() == 3 {
+        let .Some(s0) = inert.shape(prog, ops, args[0]) else { return .None }
+        let .ArrayBuffer(bytes) = s0.fresh else { return .None }
+        let .Some(s1) = inert.shape(prog, ops, args[1]) else { return .None }
+        let .Some(offset) = non_neg_int(s1, bytes) else { return .None }
+        let .Some(s2) = inert.shape(prog, ops, args[2]) else { return .None }
+        let .Some(length) = non_neg_int(s2, bytes / elem_size) else { return .None }
+        let span = length * elem_size
+        if offset <= bytes - span {
+            .Some(Shape.fresh_typed_array(length))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn Inert.valid_re_pattern(
+    inert: Inert
+    prog: light_cljs.ir.Program
+    args: [light_cljs.ir.ExprId]
+) -> Option<Shape> {
+    if !inert.core_calls || inert.replaced[light_cljs.core_fn_id.CoreFnId.RePattern.table_row()] {
+        return .None
+    }
+    if args.len() != 1 { return .None }
+    let .String(sid) = prog.exprs[args[0].index].kind else { return .None }
+    if is_known_valid_js_regex(prog.strings[sid.index]) {
+        .Some(Shape.opaque(light_cljs.core_operations.HOST))
+    } else {
+        .None
+    }
+}
+
+priv fn Inert.construct(
+    inert: Inert
+    global: light_cljs.ir.GlobalId
+    factory: bool
+) -> Option<light_cljs.core_operations.Type> {
+    if global.index >= inert.constructors.len() { return .None }
+    let .Some(c) = inert.constructors[global.index] else { return .None }
+    if c.factory == factory && c.position < inert.position {
+        .Some(c.instance)
+    } else {
+        .None
+    }
+}
+
+priv fn Inert.hash_map(
+    mut inert: Inert
+    prog: light_cljs.ir.Program
+    ops: [light_cljs.core_operations.Operation]
+    keys_call_idx: u64
+    vals_call_idx: u64
+) -> Option<Shape> {
+    if inert.replaced[light_cljs.core_fn_id.CoreFnId.PersistentHashMap.table_row()] {
+        return .None
+    }
+    let k_shapes: Vec<Shape> = []
+    let v_shapes: Vec<Shape> = []
+    match prog.exprs[keys_call_idx].kind {
+        .Call { args, .. } => {
+            for i in 0..args.len() {
+                let .Some(s) = inert.shape(prog, ops, args[i]) else { return .None }
+                k_shapes.push(s)
+            }
+        }
+        _ => return .None
+    }
+    if inert.core_call(ops, .Array, k_shapes.view_of()).is_none() {
+        return .None
+    }
+    match prog.exprs[vals_call_idx].kind {
+        .Call { args, .. } => {
+            for i in 0..args.len() {
+                let .Some(s) = inert.shape(prog, ops, args[i]) else { return .None }
+                v_shapes.push(s)
+            }
+        }
+        _ => return .None
+    }
+    if inert.core_call(ops, .Array, v_shapes.view_of()).is_none() {
+        return .None
+    }
+    let pairs: Vec<Shape> = Vec.with_capacity(k_shapes.len() + v_shapes.len())
+    for i in 0..k_shapes.len() {
+        pairs.push(k_shapes[i])
+        pairs.push(v_shapes[i])
+    }
+    let .Some(ret) = inert.core_call(ops, .HashMap, pairs.view_of()) else { return .None }
+    .Some(Shape.opaque(ret))
+}
+
+priv fn Inert.is_core_op_unreplaced(
+    inert: Inert
+    prog: light_cljs.ir.Program
+    id: light_cljs.ir.ExprId
+    op: light_cljs.core_fn_id.CoreFnId
+) -> bool {
+    match prog.exprs[id.index].kind {
+        .CoreFn(found) => found == op && !inert.replaced[op.table_row()]
+        _ => false
+    }
+}
+
+priv fn Inert.fresh_atom(
+    inert: Inert
+    prog: light_cljs.ir.Program
+    id: light_cljs.ir.ExprId
+    empty_map: bool
+) -> bool {
+    let .Call { callee, args } = prog.exprs[id.index].kind else { return false }
+    if !inert.is_core_op_unreplaced(prog, callee, .Atom) || args.len() != 1 {
+        return false
+    }
+    match prog.exprs[args[0].index].kind {
+        .Map(items) | .LiteralMap(items) => empty_map && items.is_empty()
+        .Nil => !empty_map
+        _ => false
+    }
+}
+
+priv fn Inert.multimethod(
+    mut inert: Inert
+    prog: light_cljs.ir.Program
+    ops: [light_cljs.core_operations.Operation]
+    args: [light_cljs.ir.ExprId]
+) -> Option<Shape> {
+    if args.len() != 8 { return .None }
+    let name = args[0]
+    let dispatch = args[1]
+    let default_val = args[2]
+    let hierarchy = args[3]
+    let dispatch_ok = match prog.exprs[dispatch.index].kind {
+        .Keyword(_) | .Fn { .. } => true
+        .CoreFn(op) => {
+            inert.changeable = inert.changeable || inert.changes(ops, op)
+            true
+        }
+        .Global(g) => {
+            if g.index < inert.functions.len() {
+                match inert.functions[g.index] {
+                    .Some((at, _)) => at < inert.position
+                    .None => false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+    let global_hierarchy = match prog.exprs[hierarchy.index].kind {
+        .Call { callee, args: hargs } => hargs.is_empty() && inert.is_core_op_unreplaced(prog, callee, .GetGlobalHierarchy)
+        _ => false
+    }
+    let fresh_tables = inert.fresh_atom(prog, args[4], true)
+        && inert.fresh_atom(prog, args[5], true)
+        && inert.fresh_atom(prog, args[6], true)
+        && inert.fresh_atom(prog, args[7], false)
+    if inert.core_calls
+        && !inert.replaced[light_cljs.core_fn_id.CoreFnId.MultiFn.table_row()]
+        && (prog.exprs[name.index].kind is .Symbol(_))
+        && dispatch_ok
+        && scalar(prog, default_val)
+        && global_hierarchy
+        && fresh_tables
+    {
+        .Some(Shape.opaque(light_cljs.core_operations.ANY))
+    } else {
+        .None
+    }
+}
+
+priv fn Inert.invoke_fn(
+    mut inert: Inert
+    prog: light_cljs.ir.Program
+    ops: [light_cljs.core_operations.Operation]
+    function: light_cljs.ir.ExprId
+    arguments: [Shape]
+) -> Option<Shape> {
+    let .Fn { methods, .. } = prog.exprs[function.index].kind else { return .None }
+    if prog.macro_functions.contains(function)
+        || inert.active_fns.len() >= MAX_INERT_CALL_DEPTH
+        || inert.active_fns.contains(function)
+    {
+        return .None
+    }
+    let method_idx: Option<u64> = if methods.len() == 1 && methods[0].rest.is_none() {
+        .Some(0)
+    } else {
+        for mi in 0..methods.len() {
+            if methods[mi].rest.is_none() && methods[mi].params.len() == arguments.len() {
+                break .Some(mi)
+            }
+        } else {
+            .None
+        }
+    }
+    let .Some(mi) = method_idx else { return .None }
+    let m = methods[mi]
+    if m.asynchronous {
+        return .None
+    }
+    let saved: Vec<(light_cljs.ir.LocalId, Option<Shape>)> = Vec.with_capacity(m.params.len())
+    for i in 0..m.params.len() {
+        let param = m.params[i]
+        saved.push((param, inert.locals[param.index]))
+        let arg = if i < arguments.len() {
+            arguments[i].without_fresh()
+        } else {
+            Shape.of_const(light_cljs.core_operations.NIL, .Nil)
+        }
+        inert.locals[param.index] = .Some(arg)
+    }
+    inert.active_fns.push(function)
+    let result = inert.shape(prog, ops, m.body)
+    let _ = inert.active_fns.pop() catch { std.NotFound { .. } => light_cljs.ir.ExprId { index: 0 } }
+    let si = saved.len()
+    while si > 0 {
+        si -= 1
+        let (param, prev) = saved[si]
+        inert.locals[param.index] = prev
+    }
+    result
+}
+
+priv fn Inert.invoke(
+    mut inert: Inert
+    prog: light_cljs.ir.Program
+    ops: [light_cljs.core_operations.Operation]
+    function: light_cljs.ir.ExprId
+    arguments: [Shape]
+) -> Option<Shape> {
+    match prog.exprs[function.index].kind {
+        .CoreFn(core) => {
+            let types: Vec<light_cljs.core_operations.Type> = Vec.with_capacity(arguments.len())
+            for i in 0..arguments.len() { types.push(arguments[i].ty) }
+            if ops[core.table_row()].call(types.view_of()).calls == .Invoke {
+                return .None
+            }
+            let .Some(ret) = inert.core_call(ops, core, arguments) else { return .None }
+            .Some(Shape.of(ret))
+        }
+        .Fn { .. } => inert.invoke_fn(prog, ops, function, arguments)
+        _ => .None
+    }
+}
+
+priv fn Inert.core_call_shape(
+    mut inert: Inert
+    prog: light_cljs.ir.Program
+    ops: [light_cljs.core_operations.Operation]
+    core: light_cljs.core_fn_id.CoreFnId
+    args: [light_cljs.ir.ExprId]
+    arguments: [Shape]
+) -> Option<Shape> {
+    if core == .RePattern {
+        return inert.valid_re_pattern(prog, args)
+    }
+    let row = core.table_row()
+    let types: Vec<light_cljs.core_operations.Type> = Vec.with_capacity(arguments.len())
+    for i in 0..arguments.len() { types.push(arguments[i].ty) }
+    let summary = ops[row].call(types.view_of())
+    if summary.calls != .Invoke {
+        let .Some(returns) = inert.core_call(ops, core, arguments) else { return .None }
+        let constant: KnownConst = .None
+        if summary.purity == .Pure && !((core == .Equal || core == .NotEqual) && inert.equiv_by_name) {
+            let fconsts: Vec<light_cljs.folding_eval.Constant> = Vec.with_capacity(arguments.len())
+            let all_const = for i in 0..arguments.len() {
+                match arguments[i].constant.to_folding() {
+                    .Some(fc) => fconsts.push(move fc)
+                    .None => break false
+                }
+            } else {
+                true
+            }
+            if all_const {
+                if light_cljs.folding_eval.evaluate(prog, core, fconsts.view_of()) is .Some(folded) {
+                    constant = KnownConst.from_folding(folded)
+                }
+            }
+        }
+        return .Some(if constant != .None {
+            Shape.of_const(returns, constant)
+        } else {
+            Shape.of(returns)
+        })
+    }
+    let element_wise = match core {
+        .Mapv | .Filterv | .Every | .NotEvery | .NotAny | .Some | .GroupBy | .Run => true
+        _ => false
+    }
+    let is_inert_purity = summary.purity == .Pure || summary.purity == .Allocates
+    if !element_wise || !inert.core_calls || inert.replaced[row] || !is_inert_purity {
+        return .None
+    }
+    if arguments.len() <= 1 {
+        return .None
+    }
+    for i in 1..arguments.len() {
+        if !arguments[i].plain {
+            return .None
+        }
+    }
+    let elements: Vec<Shape> = Vec.with_capacity(arguments.len() - 1)
+    for i in 1..arguments.len() {
+        elements.push(Shape.collection(arguments[i].elements, true, light_cljs.core_operations.ANY))
+    }
+    let .Some(result) = inert.invoke(prog, ops, args[0], elements.view_of()) else {
+        return .None
+    }
+    match core {
+        .Mapv => .Some(Shape.collection(light_cljs.core_operations.VECTOR, result.plain, result.ty))
+        .Filterv => .Some(Shape.collection(light_cljs.core_operations.VECTOR, true, elements[0].ty))
+        .Some => .Some(Shape.collection(result.ty.union(light_cljs.core_operations.NIL), result.plain, result.elements))
+        .GroupBy => {
+            if result.plain {
+                .Some(Shape.collection(light_cljs.core_operations.MAP, true, light_cljs.core_operations.VECTOR))
+            } else {
+                .None
+            }
+        }
+        _ => .Some(Shape.of(summary.returns))
+    }
+}
+
+priv fn Inert.shape(
+    mut inert: Inert
+    prog: light_cljs.ir.Program
+    ops: [light_cljs.core_operations.Operation]
+    id: light_cljs.ir.ExprId
+) -> Option<Shape> {
+    if !inert.active_fns.is_empty() {
+        if inert.call_steps_left == 0 {
+            return .None
+        }
+        inert.call_steps_left -= 1
+    }
+    let kind = prog.exprs[id.index].kind
+    match kind {
+        .Nil => return .Some(Shape.of_const(light_cljs.core_operations.NIL, .Nil))
+        .Bool(v) => return .Some(Shape.of_const(light_cljs.core_operations.BOOLEAN, .Bool(v)))
+        .Number(v) => return .Some(Shape.of_const(light_cljs.core_operations.NUMBER, .Number(v)))
+        .String(_) => return .Some(Shape.of(light_cljs.core_operations.STRING))
+        .Keyword(_) => return .Some(Shape.of(light_cljs.core_operations.KEYWORD))
+        .Symbol(_) => return .Some(Shape.of(light_cljs.core_operations.SYMBOL))
+        .CoreFn(core) => {
+            inert.changeable = inert.changeable || inert.changes(ops, core)
+            return .Some(Shape.opaque(ops[core.table_row()].value))
+        }
+        .LoadableType => return .Some(Shape.opaque(light_cljs.core_operations.FN))
+        .Fn { .. } => return .Some(Shape.fresh_fn())
+        .Do(items) => {
+            let last = Shape.of_const(light_cljs.core_operations.NIL, .Nil)
+            for i in 0..items.len() {
+                let .Some(s) = inert.shape(prog, ops, items[i]) else { return .None }
+                last = s
+            }
+            return .Some(last)
+        }
+        .List(items) | .Vector(items) => {
+            let plain = true
+            let elements = light_cljs.core_operations.NEVER
+            for i in 0..items.len() {
+                let .Some(item) = inert.shape(prog, ops, items[i]) else { return .None }
+                plain = plain && item.plain
+                elements = elements.union(item.ty)
+            }
+            let ty = if kind is .List(_) {
+                light_cljs.core_operations.LIST
+            } else {
+                light_cljs.core_operations.VECTOR
+            }
+            return .Some(Shape.collection(ty, plain, elements))
+        }
+        .Map(items) | .LiteralMap(items) => {
+            let plain = true
+            let i: u64 = 0
+            while i + 1 < items.len() {
+                if !scalar(prog, items[i]) {
+                    return .None
+                }
+                let .Some(vs) = inert.shape(prog, ops, items[i + 1]) else { return .None }
+                plain = plain && vs.plain
+                i += 2
+            }
+            return .Some(Shape.collection(light_cljs.core_operations.MAP, plain, light_cljs.core_operations.VECTOR))
+        }
+        .Set(items) | .LiteralSet(items) => {
+            let elements = light_cljs.core_operations.NEVER
+            for i in 0..items.len() {
+                if !scalar(prog, items[i]) {
+                    return .None
+                }
+                let .Some(item) = inert.shape(prog, ops, items[i]) else { return .None }
+                elements = elements.union(item.ty)
+            }
+            return .Some(Shape.collection(light_cljs.core_operations.SET, true, elements))
+        }
+        _ => ()
+    }
+    if !inert.advanced {
+        return .None
+    }
+    match kind {
+        .BooleanHint(inner) => {
+            let .Some(s) = inert.shape(prog, ops, inner) else { return .None }
+            if s.constant is .Number(n) {
+                if n == 0.0 || n.is_nan() {
+                    s.constant = .None
+                }
+            }
+            .Some(s)
+        }
+        .JsGlobal(js_global) => inert.builtin_constant_global(prog, js_global)
+        .Property { receiver, property } => {
+            let .JsGlobal(js_global) = prog.exprs[receiver.index].kind else { return .None }
+            let path = prog.js_globals[js_global.index].path
+            if path.len() != 1 { return .None }
+            builtin_constant(path[0], property)
+        }
+        .Global(g) => {
+            if g.index < inert.functions.len() {
+                if inert.functions[g.index] is .Some((at, _)) {
+                    if at < inert.position && !prog.globals[g.index].name.contains(".") {
+                        return .Some(Shape.opaque(light_cljs.core_operations.FN))
+                    }
+                }
+            }
+            if g.index < inert.scalar_globals.len() {
+                if inert.scalar_globals[g.index] is .Some((at, s, changeable)) {
+                    if at < inert.position {
+                        inert.changeable = inert.changeable || changeable
+                        return .Some(s)
+                    }
+                }
+            }
+            .None
+        }
+        .Local(local) => {
+            if local.index < inert.locals.len() {
+                .Some(inert.locals[local.index] ?? Shape.opaque(light_cljs.core_operations.ANY))
+            } else {
+                .Some(Shape.opaque(light_cljs.core_operations.ANY))
+            }
+        }
+        .Let { bindings, body } => {
+            let saved: Vec<(light_cljs.ir.LocalId, Option<Shape>)> = Vec.with_capacity(bindings.len())
+            let ok = for bi in 0..bindings.len() {
+                let b = bindings[bi]
+                match inert.shape(prog, ops, b.init) {
+                    .Some(s) => {
+                        saved.push((b.local, inert.locals[b.local.index]))
+                        inert.locals[b.local.index] = .Some(s)
+                    }
+                    .None => break false
+                }
+            } else {
+                true
+            }
+            let result: Option<Shape> = if ok { inert.shape(prog, ops, body) } else { .None }
+            let si = saved.len()
+            while si > 0 {
+                si -= 1
+                let (loc, prev) = saved[si]
+                inert.locals[loc.index] = prev
+            }
+            result
+        }
+        .SetGlobal { target, value } => {
+            match prog.exprs[target.index].kind {
+                .Property { receiver, property } => {
+                    if property == "cljs$$lang$$test" {
+                        if prog.exprs[receiver.index].kind is .Local(loc) {
+                            if inert.locals[loc.index] is .Some(ls) {
+                                if ls.fresh == .Fn {
+                                    return inert.shape(prog, ops, value)
+                                }
+                            }
+                        }
+                    }
+                    .None
+                }
+                .JsIndex { receiver, indices } => {
+                    if indices.len() != 1 { return .None }
+                    let .Some(recv) = inert.shape(prog, ops, receiver) else { return .None }
+                    if !(recv.fresh is .TypedArray(_)) { return .None }
+                    let .Some(idx_s) = inert.shape(prog, ops, indices[0]) else { return .None }
+                    if idx_s.ty != light_cljs.core_operations.NUMBER { return .None }
+                    let .Some(val_s) = inert.shape(prog, ops, value) else { return .None }
+                    if val_s.ty != light_cljs.core_operations.NUMBER { return .None }
+                    .Some(val_s.without_fresh())
+                }
+                _ => .None
+            }
+        }
+        .JsIndex { receiver, indices } => {
+            if indices.len() != 1 { return .None }
+            let .Some(recv) = inert.shape(prog, ops, receiver) else { return .None }
+            let .TypedArray(len) = recv.fresh else { return .None }
+            let .Some(idx_s) = inert.shape(prog, ops, indices[0]) else { return .None }
+            if idx_s.ty != light_cljs.core_operations.NUMBER { return .None }
+            match idx_s.constant {
+                .Number(k) => {
+                    if is_finite_f64(k) && k >= 0.0 && k.fract() == 0.0 && k < len.to_f64() {
+                        .Some(Shape.of(light_cljs.core_operations.NUMBER))
+                    } else {
+                        .Some(Shape.of(light_cljs.core_operations.NUMBER.union(light_cljs.core_operations.NIL)))
+                    }
+                }
+                _ => .Some(Shape.of(light_cljs.core_operations.NUMBER.union(light_cljs.core_operations.NIL)))
+            }
+        }
+        .DefinitionTest { value, .. } => inert.shape(prog, ops, value)
+        .If { test_expr, yes, no } => {
+            let .Some(ts) = inert.shape(prog, ops, test_expr) else { return .None }
+            if ts.known_truth() is .Some(truth) {
+                return inert.shape(prog, ops, if truth { yes } else { no })
+            }
+            let .Some(ys) = inert.shape(prog, ops, yes) else { return .None }
+            let .Some(ns) = inert.shape(prog, ops, no) else { return .None }
+            .Some(Shape.collection(ys.ty.union(ns.ty), ys.plain && ns.plain, ys.elements.union(ns.elements)))
+        }
+        .Assert { test_expr, .. } => {
+            let .Some(ts) = inert.shape(prog, ops, test_expr) else { return .None }
+            if ts.known_truth() == .Some(true) {
+                .Some(Shape.of_const(light_cljs.core_operations.NIL, .Nil))
+            } else {
+                .None
+            }
+        }
+        .WithMeta { value, metadata } => {
+            let .Some(vs) = inert.shape(prog, ops, value) else { return .None }
+            let .Some(ms) = inert.shape(prog, ops, metadata) else { return .None }
+            let pair: [Shape; 2] = [vs, ms]
+            let .Some(ret) = inert.core_call(ops, .WithMeta, pair) else { return .None }
+            .Some(Shape.opaque(ret))
+        }
+        .ReaderLiteral { kind: rkind, items, .. } => {
+            if rkind == .Regex {
+                inert.valid_re_pattern(prog, items)
+            } else {
+                .None
+            }
+        }
+        .Call { callee, args } => {
+            if hash_map_expansion(prog, callee, args) is .Some((k_idx, v_idx)) {
+                return inert.hash_map(prog, ops, k_idx, v_idx)
+            }
+            let arguments: Vec<Shape> = Vec.with_capacity(args.len())
+            for i in 0..args.len() {
+                let .Some(s) = inert.shape(prog, ops, args[i]) else { return .None }
+                arguments.push(s)
+            }
+            match prog.exprs[callee.index].kind {
+                .CoreFn(core) => inert.core_call_shape(prog, ops, core, args, arguments.view_of())
+                .Global(g) => {
+                    if inert.construct(g, true) is .Some(instance) {
+                        .Some(Shape.opaque(instance))
+                    } else if g.index < inert.functions.len() {
+                        match inert.functions[g.index] {
+                            .Some((at, fn_expr)) => {
+                                if at < inert.position {
+                                    inert.invoke_fn(prog, ops, fn_expr, arguments.view_of())
+                                } else {
+                                    .None
+                                }
+                            }
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                .Fn { .. } => inert.invoke_fn(prog, ops, callee, arguments.view_of())
+                _ => .None
+            }
+        }
+        .Construct { callee, args } => {
+            match prog.exprs[callee.index].kind {
+                .CoreFn(.MultiFn) => inert.multimethod(prog, ops, args)
+                .Global(g) => {
+                    let .Some(instance) = inert.construct(g, false) else { return .None }
+                    for i in 0..args.len() {
+                        if inert.shape(prog, ops, args[i]).is_none() { return .None }
+                    }
+                    .Some(Shape.opaque(instance))
+                }
+                .JsGlobal(jg) => inert.construct_typed_array(prog, ops, jg, args)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}

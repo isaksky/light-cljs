@@ -391,7 +391,8 @@ priv fn an_catalog_bundle(
         is_macro: false,
         sub,
         warnings_at: .None,
-        meta_snapshot: []
+        meta_snapshot: [],
+        declared_snapshot: []
     })
     expr
 }
@@ -2034,8 +2035,10 @@ priv fn an_definition_inner(
                         let placeholder = an_push(mut a, .Nil, a.nodes[inid.index].span, .Value)
                         let sub = a.reader_gen.next_binding()
                         let meta_snap: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(a.program.globals.len())
+                        let decl_snap: Vec<bool> = Vec.with_capacity(a.program.globals.len())
                         for gi in 0..a.program.globals.len() {
                             meta_snap.push(a.program.globals[gi].metadata)
+                            decl_snap.push(a.program.globals[gi].declared)
                         }
                         a.deferred.push(DeferredUnit {
                             placeholder,
@@ -2046,7 +2049,8 @@ priv fn an_definition_inner(
                             is_macro,
                             sub,
                             warnings_at: .None,
-                            meta_snapshot: move meta_snap
+                            meta_snapshot: move meta_snap,
+                            declared_snapshot: move decl_snap
                         })
                         .Ok(.Some(placeholder))
                     }

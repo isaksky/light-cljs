@@ -91,21 +91,45 @@ priv fn an_drain_deferred(mut a: Analyzer) fails { light_cljs.ir.AnalysisError }
             a.reader_gen = light_cljs.compiler_reader.NameGen.scoped_child(d, u.sub)
             a.native_gs = light_cljs.native_core_macros.MacroGensym.new_child(d, u.sub, 1)
         }
+        let saved_meta: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(a.program.globals.len())
+        let saved_declared: Vec<bool> = Vec.with_capacity(a.program.globals.len())
+        for gi in 0..a.program.globals.len() {
+            saved_meta.push(a.program.globals[gi].metadata)
+            saved_declared.push(a.program.globals[gi].declared)
+        }
         let res = try {
-            let saved_meta: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(a.program.globals.len())
-            for gi in 0..a.program.globals.len() {
-                saved_meta.push(a.program.globals[gi].metadata)
-            }
             if u.is_def_init {
                 for gi in 0..u.meta_snapshot.len() {
                     a.program.globals[gi].metadata = u.meta_snapshot[gi]
+                }
+                for gi in 0..a.program.globals.len() {
+                    a.program.globals[gi].declared = if gi < u.declared_snapshot.len() {
+                        u.declared_snapshot[gi]
+                    } else {
+                        false
+                    }
                 }
             }
             let nid = an_import_form(mut a, move u.form)?
             let full_span = light_cljs.tokenizer.Span { start: 0, end: a.source.len() }
             let body_root = an_body(mut a, [nid], full_span, .Return)?
-            for gi in 0..saved_meta.len() {
-                a.program.globals[gi].metadata = saved_meta[gi]
+            if u.test_form is .Some(tf) {
+                let tn = an_import_form_at(mut a, tf.form_idx, tf.root)?
+                let test_val = an_body(mut a, [tn], full_span, .Return)?
+                let test_span = a.program.exprs[test_val.index].span
+                let test_expr = an_push(mut a, .DefinitionTest { value: test_val, unit: 0 }, test_span, .Value)
+                let bspan = a.program.exprs[body_root.index].span
+                let local = light_cljs.ir.LocalId { index: a.program.locals.len() }
+                a.program.locals.push(light_cljs.ir.LocalBinding {
+                    name: "definition-value",
+                    span: bspan,
+                    source_index: a.source_index
+                })
+                let val_ref = an_push(mut a, .Local(local), bspan, .Value)
+                let target = an_push(mut a, .Property { receiver: val_ref, property: "cljs$$lang$$test" }, bspan, .Value)
+                let assignment = an_push(mut a, .SetGlobal { target, value: test_expr }, bspan, .Discard)
+                let do_body = an_push(mut a, .Do([assignment, val_ref]), bspan, .Return)
+                body_root = an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local, init: body_root }], body: do_body }, bspan, .Return)
             }
             if u.is_def_init && u.is_macro {
                 let unwrapped = light_cljs.ir.unwrap_do(a.program, body_root)
@@ -115,6 +139,10 @@ priv fn an_drain_deferred(mut a: Analyzer) fails { light_cljs.ir.AnalysisError }
                 }
             }
             a.program.exprs[u.placeholder.index].kind = .Do([body_root])
+        }
+        for gi in 0..saved_meta.len() {
+            a.program.globals[gi].metadata = saved_meta[gi]
+            a.program.globals[gi].declared = saved_declared[gi]
         }
         match res {
             .Ok(_) => ()

@@ -1,0 +1,975 @@
+namespace light_cljs.application
+
+pub const SIMPLIFY_ROUNDS: u64 = 4
+
+pub struct PrepareContext {
+    pub ops: Vec<light_cljs.core_operations.Operation>
+    pub manifest: light_cljs.runtime_manifest.RuntimeManifest
+    pub tr: light_cljs.terse.TerseRuntime
+    pub vary_meta: VaryMetaManifestInfo
+}
+
+pub fn PrepareContext.embedded() -> PrepareContext {
+    let ops: Vec<light_cljs.core_operations.Operation> = light_cljs.core_operations.load_operations() catch {
+        light_cljs.core_operations.TableError { .. } => {
+            assert false
+            let empty_ops: Vec<light_cljs.core_operations.Operation> = []
+            empty_ops
+        }
+    }
+    let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+    let tr = light_cljs.terse.TerseRuntime.embedded()
+    let vary_meta = VaryMetaManifestInfo.new(manifest)
+    PrepareContext { ops, manifest, tr, vary_meta }
+}
+
+pub struct ApplicationOptions {
+    pub optimize: light_cljs.opt_level.OptimizationLevel
+    pub exports: Vec<light_cljs.ir.GlobalId>
+    pub defines: Vec<light_cljs.defines.Define>
+    pub no_inlining: bool
+    pub no_folding: bool
+    pub pseudo_names: bool
+    pub runtime_key: Option<str>
+}
+
+pub fn ApplicationOptions.new(optimize: light_cljs.opt_level.OptimizationLevel) -> ApplicationOptions {
+    ApplicationOptions {
+        optimize
+        exports: []
+        defines: []
+        no_inlining: false
+        no_folding: false
+        pseudo_names: false
+        runtime_key: .None
+    }
+}
+
+pub fn ApplicationOptions.default_opts() -> ApplicationOptions {
+    ApplicationOptions.new(.Prepare)
+}
+
+@derive(Eq, Show)
+pub struct ApplicationStats {
+    pub removed_definitions: u64
+    pub specialized_calls: u64
+    pub retained_globals: u64
+    pub uninstantiated_types: u64
+    pub dropped_methods: u64
+    pub devirtualized_calls: u64
+    pub direct_calls: u64
+    pub dispatchers_removed: u64
+    pub hoisted_methods: u64
+    pub typed_parameters: u64
+    pub inlined_calls: u64
+    pub folded_expressions: u64
+}
+
+pub fn ApplicationStats.empty() -> ApplicationStats {
+    ApplicationStats {
+        removed_definitions: 0
+        specialized_calls: 0
+        retained_globals: 0
+        uninstantiated_types: 0
+        dropped_methods: 0
+        devirtualized_calls: 0
+        direct_calls: 0
+        dispatchers_removed: 0
+        hoisted_methods: 0
+        typed_parameters: 0
+        inlined_calls: 0
+        folded_expressions: 0
+    }
+}
+
+pub struct PreparedApplication {
+    pub level: light_cljs.opt_level.OptimizationLevel
+    pub terse: bool
+    pub short_names: bool
+    pub program: light_cljs.ir.Program
+    pub app: light_cljs.emitter.Application
+    pub movable: Vec<bool>
+    pub rejected_defines: Vec<light_cljs.defines.DefineError>
+    pub runtime_key: Option<str>
+    pub stats: ApplicationStats
+}
+
+priv struct Retained {
+    top: Vec<(light_cljs.ir.ExprId, bool)>
+    candidates: Vec<bool>
+    pinned: Vec<bool>
+    raw: bool
+    removed: u64
+    facts: Option<light_cljs.program_facts.ProgramFacts>
+}
+
+priv fn top_expr_ids(top: [(light_cljs.ir.ExprId, bool)]) -> Vec<light_cljs.ir.ExprId> {
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(top.len())
+    for i in 0..top.len() { out.push(top[i].0) }
+    out
+}
+
+priv fn clone_unit_sites(src: [light_cljs.rta.UnitSite]) -> Vec<light_cljs.rta.UnitSite> {
+    let out: Vec<light_cljs.rta.UnitSite> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn can_use_short_names(prog: light_cljs.ir.Program, level: light_cljs.opt_level.OptimizationLevel, pseudo_names: bool) -> bool {
+    if !level.is_advanced() || pseudo_names {
+        return false
+    }
+    for i in 0..prog.exprs.len() {
+        if prog.exprs[i].kind is .JsTemplate { segments, .. } {
+            for si in 0..segments.len() {
+                if !light_cljs.runtime_key.keyed_by_member(segments[si]) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn retain(
+    mut prog: light_cljs.ir.Program
+    level: light_cljs.opt_level.OptimizationLevel
+    exports: [light_cljs.ir.GlobalId]
+    ops: [light_cljs.core_operations.Operation]
+    mut stats: ApplicationStats
+) -> (Retained, Vec<bool>) {
+    let e_len = prog.exprs.len()
+    let g_len = prog.globals.len()
+    let top: Vec<(light_cljs.ir.ExprId, bool)> = []
+    flatten(prog, prog.root, true, mut top)
+    let candidates: Vec<bool> = Vec.with_capacity(e_len)
+    let pinned: Vec<bool> = Vec.with_capacity(e_len)
+    for _ in 0..e_len {
+        candidates.push(false)
+        pinned.push(false)
+    }
+    let definitions: Vec<Vec<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
+    let methods: Vec<Vec<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
+    for _ in 0..g_len {
+        definitions.push([])
+        methods.push([])
+    }
+    let pending: Vec<light_cljs.ir.ExprId> = []
+
+    let facts_opt: Option<light_cljs.program_facts.ProgramFacts> = if level.is_advanced() {
+        let top_ids = top_expr_ids(top.view_of())
+        .Some(light_cljs.program_facts.ProgramFacts.new_light(prog, top_ids.view_of()))
+    } else {
+        .None
+    }
+    let inert: Inert = match std.mem.replace(mut facts_opt, .None) {
+        .Some(f) => {
+            let built = Inert.new(prog, true, f)
+            f.discard_tables()
+            facts_opt = .Some(move f)
+            move built
+        }
+        .None => {
+            let dummy = light_cljs.program_facts.ProgramFacts.new_light(prog, [])
+            Inert.new(prog, false, dummy)
+        }
+    }
+
+    for pos in 0..top.len() {
+        let (id, result) = top[pos]
+        let handled = false
+        if prog.exprs[id.index].kind is .Def { global, init, test_expr, .. } {
+            definitions[global.index].push(id)
+            let inert_init: Option<(Shape, bool)> = if !level.is_prepared() || result || test_expr.is_some() {
+                .None
+            } else {
+                match init {
+                    .None => .Some((Shape.of_const(light_cljs.core_operations.NIL, .Nil), false))
+                    .Some(init_id) => inert.initializer(prog, ops, init_id, pos)
+                }
+            }
+            if inert_init is .Some((shape, changeable)) {
+                if init.is_some() {
+                    inert.record_scalar_def(id, global, pos, shape, changeable)
+                }
+                candidates[id.index] = true
+                pinned[id.index] = changeable
+                handled = true
+            }
+        }
+        if handled { continue }
+        if !result {
+            if inert.method(prog, ops, id, pos) is .Some(g) {
+                if definitions[g.index].len() == 1 {
+                    let def_id = definitions[g.index][0]
+                    if candidates[def_id.index] && builds_multimethod(prog, def_id) {
+                        methods[g.index].push(id)
+                        continue
+                    }
+                }
+            }
+        }
+        pending.push(id)
+    }
+
+    for gi in 0..g_len {
+        if definitions[gi].len() > 1 && !methods[gi].is_empty() {
+            for mi in 0..methods[gi].len() {
+                pending.push(methods[gi][mi])
+            }
+            methods[gi].clear()
+        }
+    }
+    for ei in 0..exports.len() {
+        let eg = exports[ei]
+        if eg.index < definitions.len() {
+            let defs = definitions[eg.index]
+            for di in 0..defs.len() {
+                pending.push(defs[di])
+            }
+        }
+    }
+
+    let visited: Vec<bool> = Vec.with_capacity(e_len)
+    for _ in 0..e_len { visited.push(false) }
+    let retained_g: Vec<bool> = Vec.with_capacity(g_len)
+    for _ in 0..g_len { retained_g.push(false) }
+    let raw = false
+    let globals_buf: Vec<light_cljs.ir.GlobalId> = []
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        if visited[id.index] { continue }
+        visited[id.index] = true
+        let kind = prog.exprs[id.index].kind
+        if !raw && !level.is_advanced() && (kind is .JsTemplate { .. }) {
+            raw = true
+            for ti in 0..top.len() { pending.push(top[ti].0) }
+        }
+        globals_buf.clear()
+        light_cljs.ir.push_globals(kind, mut globals_buf)
+        for gi in 0..globals_buf.len() {
+            let g = globals_buf[gi]
+            if !retained_g[g.index] {
+                retained_g[g.index] = true
+                let defs = definitions[g.index]
+                for di in 0..defs.len() { pending.push(defs[di]) }
+                let ms = methods[g.index]
+                for mi in 0..ms.len() { pending.push(ms[mi]) }
+            }
+        }
+        light_cljs.ir.push_children(kind, mut pending)
+    }
+
+    let removed: u64 = 0
+    for idx in 0..e_len {
+        if candidates[idx] && !visited[idx] {
+            prog.exprs[idx].kind = .Nil
+            stats.removed_definitions += 1
+            removed += 1
+        }
+    }
+    for gi in 0..g_len {
+        let ms = methods[gi]
+        for mi in 0..ms.len() {
+            let id = ms[mi]
+            if !visited[id.index] {
+                prog.exprs[id.index].kind = .Nil
+                stats.removed_definitions += 1
+                removed += 1
+            }
+        }
+    }
+
+    if removed > 0 {
+        let need_refresh = match facts_opt {
+            .Some(f) => !f.core_protocols_intact()
+            .None => false
+        }
+        if need_refresh {
+            let top_ids = top_expr_ids(top.view_of())
+            let refreshed = light_cljs.program_facts.ProgramFacts.new_light(prog, top_ids.view_of())
+            refreshed.discard_tables()
+            facts_opt = .Some(move refreshed)
+        }
+    }
+
+    (
+        Retained {
+            top
+            candidates
+            pinned
+            raw
+            removed
+            facts: move facts_opt
+        },
+        retained_g
+    )
+}
+
+priv fn specialize(
+    mut prog: light_cljs.ir.Program
+    mut calls: Map<light_cljs.ir.ExprId, u64>
+    mut stats: ApplicationStats
+    top: [(light_cljs.ir.ExprId, bool)]
+) {
+    let e_len = prog.exprs.len()
+    let g_len = prog.globals.len()
+
+    let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
+    let visited: Vec<bool> = Vec.with_capacity(e_len)
+    for _ in 0..e_len { visited.push(false) }
+    let nodes: Vec<light_cljs.ir.ExprId> = []
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        if !visited[id.index] {
+            visited[id.index] = true
+            nodes.push(id)
+            light_cljs.ir.push_children(prog.exprs[id.index].kind, mut pending)
+        }
+    }
+
+    let defs: Vec<Vec<Option<light_cljs.ir.ExprId>>> = Vec.with_capacity(g_len)
+    let escaped: Vec<bool> = Vec.with_capacity(g_len)
+    let initialized: Vec<bool> = Vec.with_capacity(g_len)
+    for _ in 0..g_len {
+        defs.push([])
+        escaped.push(false)
+        initialized.push(false)
+    }
+    let callees: Vec<bool> = Vec.with_capacity(e_len)
+    for _ in 0..e_len { callees.push(false) }
+
+    for ni in 0..nodes.len() {
+        let id = nodes[ni]
+        if prog.exprs[id.index].kind is .Call { callee, .. } {
+            callees[callee.index] = true
+        }
+    }
+    for ni in 0..nodes.len() {
+        let id = nodes[ni]
+        match prog.exprs[id.index].kind {
+            .Def { global, init, once, test_expr } => {
+                if !once && test_expr.is_none() {
+                    defs[global.index].push(init)
+                } else {
+                    escaped[global.index] = true
+                }
+            }
+            .Global(g) => {
+                if !callees[id.index] {
+                    escaped[g.index] = true
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let core_calls: Vec<(light_cljs.ir.ExprId, light_cljs.ir.ExprId, light_cljs.core_fn_id.CoreFnId)> = []
+    for ti in 0..top.len() {
+        let id = top[ti].0
+        if prog.exprs[id.index].kind is .Def { global, .. } {
+            initialized[global.index] = true
+        }
+        let .Call { callee, args } = prog.exprs[id.index].kind else { continue }
+        let .Global(g) = prog.exprs[callee.index].kind else { continue }
+        if escaped[g.index] || !initialized[g.index] || dynamic(prog, g) || defs[g.index].len() != 1 {
+            continue
+        }
+        let .Some(init_raw) = defs[g.index][0] else { continue }
+        let init_id = light_cljs.ir.unwrap_do(prog, init_raw)
+        match prog.exprs[init_id.index].kind {
+            .Fn { methods, .. } => {
+                if methods.len() > 1 {
+                    let matches_n: u64 = 0
+                    for mi in 0..methods.len() {
+                        if methods[mi].rest.is_none() && methods[mi].params.len() == args.len() {
+                            matches_n += 1
+                        }
+                    }
+                    if matches_n == 1 {
+                        calls.insert(id, args.len())
+                    }
+                }
+            }
+            .CoreFn(core) => {
+                core_calls.push((id, callee, core))
+            }
+            _ => ()
+        }
+    }
+
+    for ci in 0..core_calls.len() {
+        let (id, callee, core) = core_calls[ci]
+        let orig = prog.exprs[callee.index]
+        let new_callee = light_cljs.ir.ExprId { index: prog.exprs.len() }
+        prog.exprs.push(light_cljs.ir.Expr {
+            kind: .CoreFn(core)
+            span: orig.span
+            context: orig.context
+            source_index: orig.source_index
+            compile_half: orig.compile_half
+        })
+        let prev = std.mem.replace(mut prog.exprs[id.index].kind, .Nil)
+        if prev is .Call { args, .. } {
+            prog.exprs[id.index].kind = .Call { callee: new_callee, args: move args }
+        }
+        stats.specialized_calls += 1
+    }
+}
+
+priv fn resize_false(mut v: Vec<bool>, target_len: u64) {
+    if v.len() < target_len {
+        v.reserve(target_len - v.len())
+        while v.len() < target_len {
+            v.push(false)
+        }
+    } else {
+        while v.len() > target_len {
+            let _ = v.pop() catch { std.NotFound { .. } => break }
+        }
+    }
+}
+
+priv fn take_facts(mut retained: Retained) -> light_cljs.program_facts.ProgramFacts {
+    let opt = std.mem.replace(mut retained.facts, .None)
+    match opt {
+        .Some(f) => f
+        .None => {
+            assert false
+            let empty = light_cljs.ir.Program.new()
+            light_cljs.program_facts.ProgramFacts.new_light(empty, [])
+        }
+    }
+}
+
+pub fn prepare_owned_application_ctx(
+    move prog: light_cljs.ir.Program
+    options: ApplicationOptions
+    ctx: PrepareContext
+) -> PreparedApplication {
+    let level = options.optimize
+    let terse = level.is_advanced() && !options.pseudo_names
+    let short_names = can_use_short_names(prog, level, options.pseudo_names)
+    let rejected_defines = light_cljs.defines.apply(mut prog, options.defines.view_of())
+
+    let exports: Vec<light_cljs.ir.GlobalId> = Vec.with_capacity(options.exports.len() + prog.lazy_targets.len() + prog.module_export_globals.len())
+    for i in 0..options.exports.len() { exports.push(options.exports[i]) }
+    for i in 0..prog.lazy_targets.len() {
+        if prog.lazy_targets[i].global is .Some(g) {
+            exports.push(g)
+        }
+    }
+    if prog.has_module {
+        for i in 0..prog.module_export_globals.len() {
+            exports.push(prog.module_export_globals[i])
+        }
+    }
+
+    let stats = ApplicationStats.empty()
+    let (retained, retained_globals) = retain(mut prog, level, exports.view_of(), ctx.ops.view_of(), mut stats)
+
+    if level.is_advanced() {
+        let facts = take_facts(mut retained)
+        let growth = light_cljs.inlining.growth_budget(prog.exprs.len())
+        if light_cljs.program_fragment.compact_expressions(mut prog) is .Some(origins) {
+            let old_len = retained.candidates.len()
+            let ids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(old_len)
+            for _ in 0..old_len { ids.push(light_cljs.ir.ExprId { index: std.u64.MAX }) }
+            for new_i in 0..origins.len() {
+                ids[origins[new_i]] = light_cljs.ir.ExprId { index: new_i }
+            }
+            for ti in mut retained.top {
+                ti.0 = ids[ti.0.index]
+            }
+            let new_cands: Vec<bool> = Vec.with_capacity(origins.len())
+            let new_pins: Vec<bool> = Vec.with_capacity(origins.len())
+            for ni in 0..origins.len() {
+                let old = origins[ni]
+                new_cands.push(retained.candidates[old])
+                new_pins.push(retained.pinned[old])
+            }
+            retained.candidates = move new_cands
+            retained.pinned = move new_pins
+            if facts.any_pessimistic_dropped(ids.view_of()) {
+                let top_ids = top_expr_ids(retained.top.view_of())
+                facts = light_cljs.program_facts.ProgramFacts.new_light(prog, top_ids.view_of())
+                facts.discard_tables()
+            }
+        }
+        facts.clear_pessimistic()
+        let built = light_cljs.folding.built_literals(prog)
+        let prev_inlined: u64 = 0
+        let prev_removed: u64 = 0
+        for round in 0..SIMPLIFY_ROUNDS {
+            let folded: u64 = if options.no_folding {
+                0
+            } else {
+                light_cljs.folding.fold_with_facts(mut prog, mut built, facts, ctx.ops.view_of())
+            }
+            stats.folded_expressions += folded
+            if round > 0 && folded == 0 && prev_inlined == 0 && prev_removed == 0 {
+                break
+            }
+            if folded > 0 || prev_inlined > 0 || prev_removed > 0 {
+                retained.top = []
+                retained.candidates = []
+                retained.pinned = []
+                let (next_ret, next_rg) = retain(mut prog, level, exports.view_of(), ctx.ops.view_of(), mut stats)
+                retained = move next_ret
+                retained_globals = move next_rg
+                facts = take_facts(mut retained)
+                facts.clear_pessimistic()
+                prev_removed = retained.removed
+                if round > 0 && folded == 0 && prev_inlined == 0 && prev_removed == 0 {
+                    break
+                }
+            } else {
+                prev_removed = 0
+            }
+            if round + 1 == SIMPLIFY_ROUNDS {
+                break
+            }
+            let inlined: u64 = 0
+            let invalidated_facts = false
+            if !options.no_inlining {
+                let shapes = light_cljs.call_shapes.analyze_for_inlining(prog, ctx.ops.view_of(), exports.view_of())
+                let res = light_cljs.inlining.inline_with_facts_checked(mut prog, shapes, mut growth, mut built, facts, ctx.ops.view_of())
+                inlined = res.inlined
+                invalidated_facts = res.invalidated_facts
+            }
+            stats.inlined_calls += inlined
+            prev_inlined = inlined
+            if invalidated_facts {
+                let top_ids: Vec<light_cljs.ir.ExprId> = []
+                light_cljs.ir.flatten_top_level(prog, prog.root, mut top_ids)
+                facts = light_cljs.program_facts.ProgramFacts.new_light(prog, top_ids.view_of())
+                facts.discard_tables()
+                facts.clear_pessimistic()
+            }
+            if inlined == 0 && folded == 0 {
+                break
+            }
+        }
+        light_cljs.folding.keep_built(mut prog, built.view_of())
+        resize_false(mut retained.candidates, prog.exprs.len())
+    }
+
+    let calls: Map<light_cljs.ir.ExprId, u64> = Map.new()
+    if level.is_prepared() && !retained.raw {
+        specialize(mut prog, mut calls, mut stats, retained.top.view_of())
+    }
+    if !level.is_prepared() {
+        for g in mut retained_globals { g = true }
+    }
+
+    let movable: Vec<bool> = []
+    let app: light_cljs.emitter.Application = if level.is_advanced() {
+        let top_ids = top_expr_ids(retained.top.view_of())
+        let facts = light_cljs.program_facts.ProgramFacts.new(prog, top_ids.view_of())
+        if facts.has_var() && (!facts.var_ifn_extended() || !facts.var_deref_extended()) {
+            if lower_literal_var_invocations(mut prog, facts, ctx.ops.view_of(), top_ids.view_of()) {
+                resize_false(mut retained.candidates, prog.exprs.len())
+                facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
+            }
+        }
+        let has_vm = false
+        let vm_mut_locals: Vec<bool> = []
+        if facts.has_vary_meta() && !facts.replaced(.VaryMeta) && !facts.replaced(.WithMeta) && !facts.replaced(.Meta) {
+            if lower_vary_meta(mut prog, facts, ctx.vary_meta) is .Some(ml) {
+                has_vm = true
+                vm_mut_locals = move ml
+                resize_false(mut retained.candidates, prog.exprs.len())
+                facts.extend_exprs(prog.exprs.len())
+            }
+        }
+        let assoc_in_rewrote = facts.has_assoc_in() && light_cljs.assoc_in_fusion.share_assoc_in_ancestors(mut prog, facts) > 0
+        if assoc_in_rewrote {
+            resize_false(mut retained.candidates, prog.exprs.len())
+            facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
+        }
+        let repeats: Map<light_cljs.ir.ExprId, light_cljs.mixed_edit_fusion.RepeatedUpdate> = Map.new()
+        if light_cljs.mixed_edit_fusion.fuse_mixed_map_edits(mut prog, facts, ctx.ops.view_of(), mut repeats) > 0 {
+            resize_false(mut retained.candidates, prog.exprs.len())
+            facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
+        }
+        let replaced_core = facts.replaced_names()
+        let closed = light_cljs.call_shapes_scan.closed_functions(prog, ctx.ops.view_of(), exports.view_of())
+        let inf = light_cljs.inference.Inference.new(prog, ctx.ops.view_of(), move facts, closed)
+        stats.typed_parameters = inf.typed_parameters()
+
+        let ta = light_cljs.rta.analyze(prog, inf, retained.candidates.view_of(), exports.view_of())
+        let rewrite = ta.apply(mut prog, mut retained_globals, retained.candidates.view_of())
+        let methods: Map<light_cljs.ir.ExprId, str> = Map.new()
+        let dcs = ta.direct_calls_sorted()
+        for di in 0..dcs.len() {
+            methods.insert(dcs[di].call, dcs[di].slot.clone())
+        }
+        let type_basis = ta.names_basis()
+        let type_static = ta.names_type_static()
+        let member_units = clone_unit_sites(ta.named_member_units())
+        let record_methods = clone_unit_sites(ta.named_record_methods())
+        let protocol_declarations = clone_unit_sites(ta.named_protocol_declarations())
+        let loadable_members = clone_unit_sites(ta.named_loadable_members())
+        let multi_tables = ta.needs_multi_tables()
+        let lean_multi = ta.lean_multimethods()
+        let keeps_full_filter = ta.keeps_full_filter()
+        let keeps_full_remove = ta.keeps_full_remove()
+        stats.removed_definitions += rewrite.removed_definitions
+        stats.uninstantiated_types = rewrite.uninstantiated_types
+        stats.dropped_methods = rewrite.dropped_methods
+        stats.devirtualized_calls = rewrite.devirtualized_calls
+
+        let shapes = light_cljs.call_shapes.analyze_with_inference(prog, ctx.ops.view_of(), inf, exports.view_of())
+        stats.direct_calls = shapes.direct_calls()
+        let disp_removed: u64 = 0
+        for gi in 0..prog.globals.len() {
+            if retained_globals[gi] && (shapes.function(light_cljs.ir.GlobalId { index: gi }) is .Entries { dispatcher: false, .. }) {
+                disp_removed += 1
+            }
+        }
+        disp_removed += shapes.local_functions().len()
+        stats.dispatchers_removed = disp_removed
+        stats.hoisted_methods = shapes.hoisted_methods()
+
+        let entry_lookups = light_cljs.folding.entry_lookups(prog, inf.facts())
+        let keyword_assocs = light_cljs.edit_analysis.keyword_assocs(prog, inf)
+        let cond_edits: Map<light_cljs.ir.ExprId, str> = if inf.facts().has_cond_map_edit() || assoc_in_rewrote {
+            light_cljs.cond_edit_fusion.analyze(prog, inf.facts())
+        } else {
+            Map.new()
+        }
+        let pooled_var_symbols: Set<light_cljs.ir.NamedLiteralId> = if inf.facts().has_var() {
+            collect_pooled_var_symbols(prog, entry_lookups)
+        } else {
+            Set.new()
+        }
+        let const_vars: Set<light_cljs.ir.ExprId> = if inf.facts().has_var() {
+            collect_const_vars(prog, inf.facts(), ctx.ops.view_of())
+        } else {
+            Set.new()
+        }
+
+        movable = Vec.with_capacity(retained.candidates.len())
+        for ci in 0..retained.candidates.len() {
+            let is_pinned = if ci < retained.pinned.len() { retained.pinned[ci] } else { false }
+            movable.push(retained.candidates[ci] && !is_pinned)
+        }
+
+        light_cljs.emitter.Application {
+            globals: move retained_globals
+            calls: move calls
+            has_direct: true
+            direct: move replaced_core
+            has_inference: true
+            inference: move inf
+            has_methods: true
+            methods: move methods
+            has_entries: true
+            entries: move entry_lookups
+            has_repeated_updates: true
+            repeated_updates: move repeats
+            has_keyword_assocs: true
+            keyword_assocs: move keyword_assocs
+            has_cond_edits: true
+            cond_edits: move cond_edits
+            basis: type_basis
+            type_static
+            member_units: move member_units
+            record_methods: move record_methods
+            protocol_declarations: move protocol_declarations
+            loadable_members: move loadable_members
+            multi_tables
+            lean_multi
+            has_vary_meta_mutable_locals: has_vm
+            vary_meta_mutable_locals: move vm_mut_locals
+            keeps_full_filter
+            keeps_full_remove
+            has_pooled_var_symbols: true
+            pooled_var_symbols: move pooled_var_symbols
+            has_const_vars: true
+            const_vars: move const_vars
+            has_shapes: true
+            shapes: move shapes
+            terse
+        }
+    } else {
+        let base = light_cljs.emitter.Application.empty(prog)
+        base.globals = move retained_globals
+        base.calls = move calls
+        base.basis = true
+        base.keeps_full_filter = true
+        base.keeps_full_remove = true
+        base.terse = false
+        move base
+    }
+
+    let retained_count: u64 = 0
+    for gi in 0..app.globals.len() {
+        if app.globals[gi] { retained_count += 1 }
+    }
+    stats.retained_globals = retained_count
+    stats.specialized_calls += app.calls.len()
+
+    PreparedApplication {
+        level
+        terse
+        short_names
+        program: move prog
+        app: move app
+        movable: move movable
+        rejected_defines
+        runtime_key: options.runtime_key.clone()
+        stats
+    }
+}
+
+pub fn prepare_owned_application(move prog: light_cljs.ir.Program, options: ApplicationOptions) -> PreparedApplication {
+    let ctx = PrepareContext.embedded()
+    prepare_owned_application_ctx(move prog, options, ctx)
+}
+
+pub fn PreparedApplication.movable_expr(p: PreparedApplication, id: light_cljs.ir.ExprId) -> bool {
+    id.index < p.movable.len() && p.movable[id.index]
+}
+
+priv fn PreparedApplication.keyed_emission_ctx(
+    p: PreparedApplication
+    ctx: PrepareContext
+    module: bool
+    mapped: bool
+) -> (str, light_cljs.runtime_key.RuntimeKey, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) {
+    let opts = light_cljs.emitter.EmitOptions {
+        module
+        mapped
+        count_lkeys: p.short_names && !mapped
+        force: false
+    }
+    let (code, runtime, mapping) = light_cljs.emitter.emit_application(p.program, ctx.manifest, ctx.tr, p.app, opts)
+    let key = light_cljs.runtime_key.RuntimeKey.release([code.clone()], p.level, p.runtime_key)
+    if p.short_names {
+        key = key.shortened([code.clone()])
+    }
+    (code, move key, move runtime, move mapping)
+}
+
+priv fn PreparedApplication.emit_ctx(
+    p: PreparedApplication
+    ctx: PrepareContext
+    module: bool
+    mapped: bool
+) -> (str, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) {
+    let (raw_code, key, runtime, mapping) = p.keyed_emission_ctx(ctx, module, mapped)
+    let code: str = match std.mem.replace(mut mapping, .None) {
+        .Some(mp) => {
+            let applied = key.apply_mapped(raw_code, mut mp)
+            mapping = .Some(move mp)
+            applied
+        }
+        .None => key.apply(raw_code)
+    }
+    if p.short_names && runtime.has_unit_bytes {
+        runtime.bytes = light_cljs.runtime_slice.shortened_bytes(ctx.tr, runtime.bytes, mut runtime.unit_bytes, key)
+    }
+    (code, move runtime, move mapping)
+}
+
+pub fn PreparedApplication.short_names_ctx(p: PreparedApplication, ctx: PrepareContext) -> Vec<light_cljs.runtime_key.ShortNamePair> {
+    if !p.short_names {
+        return []
+    }
+    let (_, key, _, _) = p.keyed_emission_ctx(ctx, false, false)
+    key.short_names()
+}
+
+pub fn PreparedApplication.emit_js_ctx(p: PreparedApplication, ctx: PrepareContext) -> str {
+    let (code, _, _) = p.emit_ctx(ctx, false, false)
+    code
+}
+
+pub fn PreparedApplication.emit_esm_ctx(p: PreparedApplication, ctx: PrepareContext) -> str {
+    let (code, _, _) = p.emit_ctx(ctx, true, false)
+    code
+}
+
+pub fn PreparedApplication.emit_js_mapped_ctx(
+    p: PreparedApplication
+    ctx: PrepareContext
+) -> (str, light_cljs.source_map.SourceMapping) {
+    let (code, _, mp) = p.emit_ctx(ctx, false, true)
+    match mp {
+        .Some(m) => (code, move m)
+        .None => {
+            assert false
+            (code, light_cljs.source_map.SourceMapping.empty())
+        }
+    }
+}
+
+pub fn PreparedApplication.emit_esm_mapped_ctx(
+    p: PreparedApplication
+    ctx: PrepareContext
+) -> (str, light_cljs.source_map.SourceMapping) {
+    let (code, _, mp) = p.emit_ctx(ctx, true, true)
+    match mp {
+        .Some(m) => (code, move m)
+        .None => {
+            assert false
+            (code, light_cljs.source_map.SourceMapping.empty())
+        }
+    }
+}
+
+pub fn PreparedApplication.retention_ctx(
+    p: PreparedApplication
+    ctx: PrepareContext
+) -> light_cljs.runtime_slice.RetentionReport {
+    let (_, runtime, _) = p.emit_ctx(ctx, false, false)
+    light_cljs.runtime_slice.RetentionReport.new(ctx.manifest, p.program, p.level, runtime)
+}
+
+priv fn PreparedApplication.write_chunks_ctx(
+    p: PreparedApplication
+    ctx: PrepareContext
+    plan: light_cljs.chunks.ChunkPlan
+    reflective: bool
+) -> Option<(light_cljs.chunks.ChunkedOutput, Option<light_cljs.runtime_slice.ChunkedRetention>)> {
+    if plan.chunks.len() == 1 {
+        let esm = p.emit_esm_ctx(ctx)
+        let ef: Vec<light_cljs.chunks.EmittedChunkFile> = [light_cljs.chunks.EmittedChunkFile { source: move esm, imports: [] }]
+        let output = light_cljs.chunks.ChunkedOutput.new(p.program, plan, ef.view_of())
+        return .Some((move output, .None))
+    }
+    let .Some((placed, emitted)) = light_cljs.emitter.emit_chunked_with_slots(p.program, ctx.manifest, ctx.tr, p.app, plan, reflective) else {
+        return .None
+    }
+    let sources: Vec<str> = Vec.with_capacity(emitted.len())
+    for i in 0..emitted.len() { sources.push(emitted[i].source.clone()) }
+    let key = light_cljs.runtime_key.RuntimeKey.release(sources.view_of(), p.level, p.runtime_key)
+    if p.short_names {
+        key = key.shortened(sources.view_of())
+    }
+    let ef: Vec<light_cljs.chunks.EmittedChunkFile> = Vec.with_capacity(emitted.len())
+    let rep_inputs: Vec<light_cljs.runtime_slice.ChunkInput> = Vec.with_capacity(emitted.len())
+    for ci in 0..emitted.len() {
+        let applied = key.apply(emitted[ci].source)
+        let rt_b = emitted[ci].runtime.bytes
+        if p.short_names && emitted[ci].runtime.has_unit_bytes {
+            rt_b = light_cljs.runtime_slice.shortened_bytes(ctx.tr, rt_b, mut emitted[ci].runtime.unit_bytes, key)
+        }
+        let imps: Vec<light_cljs.chunks.ChunkId> = Vec.with_capacity(emitted[ci].imports.len())
+        for ii in 0..emitted[ci].imports.len() { imps.push(emitted[ci].imports[ii]) }
+        let blen = applied.len()
+        ef.push(light_cljs.chunks.EmittedChunkFile { source: applied.clone(), imports: move imps })
+        if p.level.is_advanced() {
+            let c_in: Vec<light_cljs.runtime_slice.ChunkConstantInput> = Vec.with_capacity(emitted[ci].constants.len())
+            for ki in 0..emitted[ci].constants.len() {
+                let ck = emitted[ci].constants[ki]
+                c_in.push(light_cljs.runtime_slice.ChunkConstantInput {
+                    label: ck.label.clone()
+                    has_first: ck.has_first
+                    first_chunk: ck.first_chunk
+                    has_first_site: ck.has_first_site
+                    first_site: ck.first_site
+                })
+            }
+            let rt_copy = light_cljs.runtime_slice.RuntimeRoots.new()
+            rt_copy.extend(emitted[ci].runtime.roots)
+            let kept_copy: Vec<bool> = Vec.with_capacity(emitted[ci].runtime.kept.len())
+            for ki in 0..emitted[ci].runtime.kept.len() { kept_copy.push(emitted[ci].runtime.kept[ki]) }
+            let ubytes_copy: Vec<u64> = Vec.with_capacity(emitted[ci].runtime.unit_bytes.len())
+            for ki in 0..emitted[ci].runtime.unit_bytes.len() { ubytes_copy.push(emitted[ci].runtime.unit_bytes[ki]) }
+            rep_inputs.push(light_cljs.runtime_slice.ChunkInput {
+                file: placed.chunks[ci].name.clone()
+                bytes: blen
+                runtime: light_cljs.runtime_slice.ChunkRuntime {
+                    roots: move rt_copy
+                    kept: move kept_copy
+                    bytes: rt_b
+                    has_unit_bytes: emitted[ci].runtime.has_unit_bytes
+                    unit_bytes: move ubytes_copy
+                }
+                constants: move c_in
+            })
+        }
+    }
+    let report: Option<light_cljs.runtime_slice.ChunkedRetention> = if p.level.is_advanced() {
+        .Some(light_cljs.runtime_slice.ChunkedRetention.new(ctx.manifest, p.program, p.level, placed, rep_inputs.view_of()))
+    } else {
+        .None
+    }
+    let output = light_cljs.chunks.ChunkedOutput.new(p.program, placed, ef.view_of())
+    .Some((move output, move report))
+}
+
+pub fn PreparedApplication.emit_chunks_reported_ctx(
+    p: PreparedApplication
+    ctx: PrepareContext
+) -> (light_cljs.chunks.ChunkedOutput, Option<light_cljs.runtime_slice.ChunkedRetention>) {
+    let plan = light_cljs.chunks.plan_with(p.program, p.program, p.movable.view_of(), p.level.is_advanced())
+    if p.write_chunks_ctx(ctx, plan, false) is .Some(res) {
+        return res
+    }
+    let ns_plan = light_cljs.chunks.plan_with(p.program, p.program, p.movable.view_of(), false)
+    match p.write_chunks_ctx(ctx, ns_plan, true) {
+        .Some(res2) => res2
+        .None => {
+            assert false
+            (light_cljs.chunks.ChunkedOutput { files: [] }, .None)
+        }
+    }
+}
+
+pub fn PreparedApplication.emit_js(p: PreparedApplication) -> str {
+    let ctx = PrepareContext.embedded()
+    p.emit_js_ctx(ctx)
+}
+
+pub fn PreparedApplication.emit_esm(p: PreparedApplication) -> str {
+    let ctx = PrepareContext.embedded()
+    p.emit_esm_ctx(ctx)
+}
+
+pub fn PreparedApplication.retention(p: PreparedApplication) -> light_cljs.runtime_slice.RetentionReport {
+    let ctx = PrepareContext.embedded()
+    p.retention_ctx(ctx)
+}
+
+pub fn PreparedApplication.short_names_list(p: PreparedApplication) -> Vec<light_cljs.runtime_key.ShortNamePair> {
+    let ctx = PrepareContext.embedded()
+    p.short_names_ctx(ctx)
+}
+
+pub fn PreparedApplication.emit_chunks_reported(
+    p: PreparedApplication
+) -> (light_cljs.chunks.ChunkedOutput, Option<light_cljs.runtime_slice.ChunkedRetention>) {
+    let ctx = PrepareContext.embedded()
+    p.emit_chunks_reported_ctx(ctx)
+}
+
+test "prepare_owned_application levels remove unused defs and slice runtime" {
+    let src = "(def unused 1) 2"
+    let tree = light_cljs.parser.parse(src)?
+    let prog_none = light_cljs.analyzer.analyze(src, tree)?
+    let ctx = PrepareContext.embedded()
+    let pn = prepare_owned_application_ctx(move prog_none, ApplicationOptions.new(.None), ctx)
+    assert pn.stats.removed_definitions == 0
+    let prog_prep = light_cljs.analyzer.analyze(src, tree)?
+    let pp = prepare_owned_application_ctx(move prog_prep, ApplicationOptions.new(.Prepare), ctx)
+    assert pp.stats.removed_definitions == 1
+    let prog_adv = light_cljs.analyzer.analyze(src, tree)?
+    let pa = prepare_owned_application_ctx(move prog_adv, ApplicationOptions.new(.Advanced), ctx)
+    assert pa.stats.removed_definitions == 1
+    let rep = pa.retention_ctx(ctx)
+    assert rep.format().contains("advanced:")
+    let js = pa.emit_js_ctx(ctx)
+    assert js.contains("2")
+}
+
+test "is_known_valid_js_regex accepts simple patterns and rejects surrogates" {
+    let ok = light_cljs.compiler_data.utf8_to_utf16("(?i)^foo[a-z]+\\d{0}")
+    assert !is_known_valid_js_regex(ok.view_of())
+    let ok2 = light_cljs.compiler_data.utf8_to_utf16("(?i)^foo[a-z]+\\d+$$")
+    assert is_known_valid_js_regex(ok2.view_of())
+    let bad = light_cljs.compiler_data.utf8_to_utf16("[z-a]")
+    assert !is_known_valid_js_regex(bad.view_of())
+}
