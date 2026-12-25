@@ -1,0 +1,816 @@
+namespace light_cljs.stage5c_cli
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 0 }
+}
+
+priv fn decode_hex(hex: str) -> str {
+    let hb: [u8] = hex
+    let out = std.bytes.Bytes.with_capacity(hb.len() / 2)
+    let i: u64 = 0
+    while i + 1 < hb.len() {
+        out.push_byte((hex_val(hb[i]) << 4) | hex_val(hb[i + 1]))
+        i += 2
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sha_hex(s: str) -> str {
+    light_cljs.sha256.hex(light_cljs.sha256.digest_str(s))
+}
+
+priv fn utf8_ok(bs: [u8]) -> str {
+    std.text.from_utf8_slice(bs) catch { std.Malformed { .. } => { assert false; "" } }
+}
+
+priv fn split_csv(s: str) -> Vec<str> {
+    if s == "-" || s.is_empty() { return [] }
+    s.split(",")
+}
+
+priv fn split_once_char(s: str, ch: str) -> Option<(str, str)> {
+    let pos = try { s.find(ch)? } catch { std.NotFound { .. } => return .None }
+    let sb: [u8] = s
+    .Some((utf8_ok(sb[0..pos]), utf8_ok(sb[(pos + 1)..sb.len()])))
+}
+
+priv fn parse_u64_s(s: str) -> Option<u64> {
+    try std.num.parse_u64(s)
+}
+
+priv fn sort_strs(mut xs: Vec<str>) {
+    xs.sort_by({ a, b =>
+        let ab: [u8] = a
+        let bb: [u8] = b
+        let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+        for i in 0..n {
+            if ab[i] < bb[i] { return .Less }
+            if ab[i] > bb[i] { return .Greater }
+        }
+        if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
+    })
+}
+
+priv struct NsInputSpec {
+    name: str
+    aliases: Vec<light_cljs.analyzer.AliasPair>
+    reqs: Vec<str>
+    refers: Vec<light_cljs.analyzer.ReferEntry>
+    source: str
+}
+
+priv struct CaseSpec {
+    name: str
+    mode: str
+    entry: str
+    has_rt_key: bool
+    rt_key: str
+    has_module: bool
+    mod_entries: Vec<str>
+    has_mod_init: bool
+    mod_init: str
+    mod_exports: Vec<(str, str)>
+    has_movable_override: bool
+    movable_indices: Vec<u64>
+    namespaces: Vec<NsInputSpec>
+}
+
+priv fn parse_cases(stdin: str) -> Vec<CaseSpec> {
+    let cases: Vec<CaseSpec> = []
+    let has_cur = false
+    let cur = CaseSpec {
+        name: ""
+        mode: "none"
+        entry: ""
+        has_rt_key: false
+        rt_key: ""
+        has_module: false
+        mod_entries: []
+        has_mod_init: false
+        mod_init: ""
+        mod_exports: []
+        has_movable_override: false
+        movable_indices: []
+        namespaces: []
+    }
+    let lines = stdin.lines()
+    for li in 0..lines.len() {
+        let raw = lines[li]
+        let rb: [u8] = raw
+        let end = rb.len()
+        if end > 0 && rb[end - 1] == '\r' { end -= 1 }
+        if end == 0 { continue }
+        let line = utf8_ok(rb[0..end])
+        let parts = line.split("\t")
+        if parts.is_empty() { continue }
+        let tag = parts[0]
+        if tag == "CASE" && parts.len() >= 5 {
+            has_cur = true
+            let has_rk = parts[4] != "-"
+            cur = CaseSpec {
+                name: parts[1].clone()
+                mode: parts[2].clone()
+                entry: parts[3].clone()
+                has_rt_key: has_rk
+                rt_key: if has_rk { decode_hex(parts[4]) } else { "" }
+                has_module: false
+                mod_entries: []
+                has_mod_init: false
+                mod_init: ""
+                mod_exports: []
+                has_movable_override: false
+                movable_indices: []
+                namespaces: []
+            }
+        } else if tag == "MOD" && parts.len() >= 4 && has_cur {
+            cur.has_module = true
+            cur.mod_entries = split_csv(parts[1])
+            cur.has_mod_init = parts[2] != "-"
+            cur.mod_init = if cur.has_mod_init { parts[2].clone() } else { "" }
+            let exps = split_csv(parts[3])
+            for ei in 0..exps.len() {
+                if split_once_char(exps[ei], "=") is .Some((k, v)) {
+                    cur.mod_exports.push((move k, move v))
+                }
+            }
+        } else if tag == "NS" && parts.len() >= 6 && has_cur {
+            let aliases: Vec<light_cljs.analyzer.AliasPair> = []
+            let alist = split_csv(parts[2])
+            for ai in 0..alist.len() {
+                if split_once_char(alist[ai], "=") is .Some((al, tg)) {
+                    aliases.push(light_cljs.analyzer.AliasPair { alias: move al, target: move tg })
+                }
+            }
+            let reqs = split_csv(parts[3])
+            let refers: Vec<light_cljs.analyzer.ReferEntry> = []
+            let rlist = split_csv(parts[4])
+            for ri in 0..rlist.len() {
+                if split_once_char(rlist[ri], "=") is .Some((loc, qual)) {
+                    if split_once_char(qual, "/") is .Some((ns, orig)) {
+                        refers.push(light_cljs.analyzer.ReferEntry { local: move loc, ns: move ns, original: move orig })
+                    }
+                }
+            }
+            cur.namespaces.push(NsInputSpec {
+                name: parts[1].clone()
+                aliases: move aliases
+                reqs: move reqs
+                refers: move refers
+                source: decode_hex(parts[5])
+            })
+        } else if tag == "MOVABLE" && parts.len() >= 2 && has_cur {
+            cur.has_movable_override = true
+            cur.movable_indices = []
+            let mlist = split_csv(parts[1])
+            for mi in 0..mlist.len() {
+                if parse_u64_s(mlist[mi]) is .Some(idx) {
+                    cur.movable_indices.push(idx)
+                }
+            }
+        } else if tag == "END" && has_cur {
+            has_cur = false
+            cases.push(move cur)
+            cur = CaseSpec {
+                name: ""
+                mode: "none"
+                entry: ""
+                has_rt_key: false
+                rt_key: ""
+                has_module: false
+                mod_entries: []
+                has_mod_init: false
+                mod_init: ""
+                mod_exports: []
+                has_movable_override: false
+                movable_indices: []
+                namespaces: []
+            }
+        }
+    }
+    cases
+}
+
+priv fn apply_entry_value(mut prog: light_cljs.ir.Program, entry: u64) {
+    let root_idx = prog.root.index
+    let .Do(root_items) = prog.exprs[root_idx].kind else { return }
+    if entry >= root_items.len() { return }
+    let body_id = root_items[entry]
+    while prog.exprs[body_id.index].kind is .Do(items) {
+        if items.is_empty() { break }
+        let last = items[items.len() - 1]
+        if prog.exprs[last.index].kind is .Do(inner) {
+            if !inner.is_empty() { body_id = last; continue }
+        }
+        break
+    }
+    let .Do(body_items) = prog.exprs[body_id.index].kind else { return }
+    if body_items.is_empty() {
+        let nil_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
+        prog.exprs.push(light_cljs.ir.Expr {
+            kind: .Nil
+            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+            context: .Return
+            source_index: entry
+            compile_half: false
+        })
+        let r_old = std.mem.replace(mut prog.exprs[root_idx].kind, .Nil)
+        if r_old is .Do(rs) {
+            rs.push(nil_id)
+            prog.exprs[root_idx].kind = .Do(rs)
+        }
+        return
+    }
+    let last_id = body_items[body_items.len() - 1]
+    let sp = prog.exprs[last_id.index].span
+    let gid = light_cljs.ir.GlobalId { index: prog.globals.len() }
+    prog.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false
+        declared: false
+        unbound: false
+        constant: false
+        boolean_tag: false
+        define: false
+        metadata: .None
+        ns: prog.namespaces[entry].clone()
+        name: "<entry value>"
+        span: sp
+        source_index: entry
+    })
+    let target = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Global(gid)
+        span: sp
+        context: .Value
+        source_index: entry
+        compile_half: false
+    })
+    let store = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .SetGlobal { target, value: last_id }
+        span: sp
+        context: .Discard
+        source_index: entry
+        compile_half: false
+    })
+    let ret = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Global(gid)
+        span: sp
+        context: .Return
+        source_index: entry
+        compile_half: false
+    })
+    let b_old = std.mem.replace(mut prog.exprs[body_id.index].kind, .Nil)
+    if b_old is .Do(bs) {
+        bs[bs.len() - 1] = store
+        prog.exprs[body_id.index].kind = .Do(bs)
+    }
+    let r_old = std.mem.replace(mut prog.exprs[root_idx].kind, .Nil)
+    if r_old is .Do(rs) {
+        rs.push(ret)
+        prog.exprs[root_idx].kind = .Do(rs)
+    }
+}
+
+priv fn analyze_case(c: CaseSpec) -> light_cljs.ir.Program fails { light_cljs.ir.AnalysisError } {
+    let entry_pre: u64 = 0
+    for i in 0..c.namespaces.len() {
+        if c.namespaces[i].name == c.entry { entry_pre = i; break }
+    }
+    let inputs: Vec<light_cljs.analyzer.NamespaceInput> = Vec.with_capacity(c.namespaces.len())
+    for i in 0..c.namespaces.len() {
+        let ns = c.namespaces[i]
+        let tree = light_cljs.parser.parse(ns.source) catch {
+            light_cljs.parser.ParseError { kind, span, .. } => {
+                fail light_cljs.ir.AnalysisError { kind: .MacroExpansion(std.text.show(kind)), span }
+            }
+        }
+        let aliases: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(ns.aliases.len())
+        for ai in 0..ns.aliases.len() {
+            aliases.push(light_cljs.analyzer.AliasPair { alias: ns.aliases[ai].alias.clone(), target: ns.aliases[ai].target.clone() })
+        }
+        let reqs: Vec<str> = Vec.with_capacity(ns.reqs.len())
+        for ri in 0..ns.reqs.len() { reqs.push(ns.reqs[ri].clone()) }
+        let refers: Vec<light_cljs.analyzer.ReferEntry> = Vec.with_capacity(ns.refers.len())
+        for ri in 0..ns.refers.len() {
+            refers.push(light_cljs.analyzer.ReferEntry {
+                local: ns.refers[ri].local.clone()
+                ns: ns.refers[ri].ns.clone()
+                original: ns.refers[ri].original.clone()
+            })
+        }
+        let res = light_cljs.analyzer.NamespaceResolution.empty()
+        res.refers = move refers
+        res.source_name = .Some(ns.name.clone())
+        inputs.push(light_cljs.analyzer.NamespaceInput {
+            name: ns.name.clone()
+            source: ns.source.clone()
+            syntax: move tree
+            aliases: move aliases
+            r#requires: move reqs
+            resolution: move res
+            source_index: i
+            drain_before: i == entry_pre + 1
+        })
+    }
+    let opts = light_cljs.analyzer.default_options()
+    let ares = light_cljs.analyzer.analyze_namespaces(inputs.view_of(), opts, .Some(7))?
+    let prog = move ares.program
+    let idx_map: Map<str, u64> = Map.new()
+    for i in 0..prog.namespaces.len() { idx_map.insert(prog.namespaces[i].clone(), i) }
+    let ns_reqs: Vec<Vec<u64>> = Vec.with_capacity(c.namespaces.len())
+    for i in 0..c.namespaces.len() {
+        let r_idxs: Vec<u64> = []
+        let rs = c.namespaces[i].reqs.view_of()
+        for ri in 0..rs.len() {
+            if idx_map.lookup(rs[ri]) is .Some(si) { r_idxs.push(si) }
+        }
+        ns_reqs.push(move r_idxs)
+    }
+    prog.namespace_requires = move ns_reqs
+    let entry_idx = idx_map.lookup(c.entry) ?? 0
+    let lazy_only: Vec<bool> = Vec.with_capacity(prog.namespaces.len())
+    for i in 0..prog.namespaces.len() { lazy_only.push(i > entry_idx) }
+    prog.namespace_lazy_only = move lazy_only
+    if c.has_module {
+        let m_entries: Vec<str> = Vec.with_capacity(c.mod_entries.len())
+        for i in 0..c.mod_entries.len() { m_entries.push(c.mod_entries[i].clone()) }
+        let m_exports: Vec<(str, str)> = Vec.with_capacity(c.mod_exports.len())
+        for i in 0..c.mod_exports.len() { m_exports.push((c.mod_exports[i].0.clone(), c.mod_exports[i].1.clone())) }
+        let m = light_cljs.module.Module {
+            entries: move m_entries
+            has_init_fn: c.has_mod_init
+            init_fn: c.mod_init.clone()
+            exports: move m_exports
+        }
+        m.link(mut prog) catch {
+            light_cljs.module.ModuleError.Bad { message } => {
+                fail light_cljs.ir.AnalysisError {
+                    kind: .MacroExpansion(message)
+                    span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+                }
+            }
+        }
+    } else if entry_idx + 1 < prog.namespaces.len() {
+        apply_entry_value(mut prog, entry_idx)
+    }
+    prog
+}
+
+priv fn build_candidates(p: light_cljs.ir.Program, top: [light_cljs.ir.ExprId]) -> Vec<bool> {
+    let candidates: Vec<bool> = Vec.with_capacity(p.exprs.len())
+    for _ in 0..p.exprs.len() { candidates.push(false) }
+    for i in 0..top.len() {
+        let id = top[i]
+        if p.exprs[id.index].kind is .Def { .. } {
+            candidates[id.index] = true
+        }
+    }
+    candidates
+}
+
+priv fn clone_unit_sites(src: [light_cljs.rta.UnitSite]) -> Vec<light_cljs.rta.UnitSite> {
+    let out: Vec<light_cljs.rta.UnitSite> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn collect_exports(prog: light_cljs.ir.Program) -> Vec<light_cljs.ir.GlobalId> {
+    let ex: Vec<light_cljs.ir.GlobalId> = []
+    for i in 0..prog.lazy_targets.len() {
+        if prog.lazy_targets[i].global is .Some(g) { ex.push(g) }
+    }
+    if prog.has_module {
+        for i in 0..prog.module_export_globals.len() {
+            ex.push(prog.module_export_globals[i])
+        }
+    }
+    ex
+}
+
+priv fn none_app(prog: light_cljs.ir.Program) -> light_cljs.emitter.Application {
+    let retained: Vec<bool> = Vec.with_capacity(prog.globals.len())
+    for _ in 0..prog.globals.len() { retained.push(true) }
+    let app = light_cljs.emitter.Application.empty(prog)
+    app.globals = move retained
+    app.basis = true
+    app.keeps_full_filter = true
+    app.keeps_full_remove = true
+    app
+}
+
+priv fn build_adv_app(
+    mut prog: light_cljs.ir.Program
+    ops: [light_cljs.core_operations.Operation]
+    exports: [light_cljs.ir.GlobalId]
+    terse: bool
+) -> light_cljs.emitter.Application {
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new(prog, top.view_of())
+    let ag = light_cljs.assoc_in_fusion.share_assoc_in_ancestors(mut prog, facts)
+    if ag > 0 { facts.extend_exprs_keeping_vary_meta(prog.exprs.len()) }
+    let repeats: Map<light_cljs.ir.ExprId, light_cljs.mixed_edit_fusion.RepeatedUpdate> = Map.new()
+    let mr = light_cljs.mixed_edit_fusion.fuse_mixed_map_edits(mut prog, facts, ops, mut repeats)
+    if mr > 0 { facts.extend_exprs_keeping_vary_meta(prog.exprs.len()) }
+    let rep_names = facts.replaced_names()
+    sort_strs(mut rep_names)
+    let closed = light_cljs.call_shapes_scan.closed_functions(prog, ops, exports)
+    let inf = light_cljs.inference.Inference.new(prog, ops, move facts, closed)
+    let candidates = build_candidates(prog, top.view_of())
+    let ta = light_cljs.rta.analyze(prog, inf, candidates.view_of(), exports)
+    let retained: Vec<bool> = Vec.with_capacity(prog.globals.len())
+    for _ in 0..prog.globals.len() { retained.push(true) }
+    let _ = ta.apply(mut prog, mut retained, candidates.view_of())
+    let lookups = light_cljs.folding.entry_lookups(prog, inf.facts())
+    let kw = light_cljs.edit_analysis.keyword_assocs(prog, inf)
+    let ce = light_cljs.cond_edit_fusion.analyze(prog, inf.facts())
+    let shapes = light_cljs.call_shapes.analyze_with_inference(prog, ops, inf, exports)
+    let methods: Map<light_cljs.ir.ExprId, str> = Map.new()
+    let dcs = ta.direct_calls_sorted()
+    for i in 0..dcs.len() { methods.insert(dcs[i].call, dcs[i].slot.clone()) }
+    light_cljs.emitter.Application {
+        globals: move retained
+        calls: Map.new()
+        has_direct: true
+        direct: move rep_names
+        has_inference: true
+        inference: move inf
+        has_methods: true
+        methods: move methods
+        has_entries: true
+        entries: move lookups
+        has_repeated_updates: true
+        repeated_updates: move repeats
+        has_keyword_assocs: true
+        keyword_assocs: move kw
+        has_cond_edits: true
+        cond_edits: move ce
+        basis: ta.names_basis()
+        type_static: ta.names_type_static()
+        member_units: clone_unit_sites(ta.named_member_units())
+        record_methods: clone_unit_sites(ta.named_record_methods())
+        protocol_declarations: clone_unit_sites(ta.named_protocol_declarations())
+        loadable_members: clone_unit_sites(ta.named_loadable_members())
+        multi_tables: ta.needs_multi_tables()
+        lean_multi: ta.lean_multimethods()
+        has_vary_meta_mutable_locals: false
+        vary_meta_mutable_locals: []
+        keeps_full_filter: ta.keeps_full_filter()
+        keeps_full_remove: ta.keeps_full_remove()
+        has_pooled_var_symbols: false
+        pooled_var_symbols: Set.new()
+        has_const_vars: false
+        const_vars: Set.new()
+        has_shapes: true
+        shapes: move shapes
+        terse
+    }
+}
+
+priv fn can_use_short_names(prog: light_cljs.ir.Program, terse: bool) -> bool {
+    if !terse { return false }
+    for i in 0..prog.exprs.len() {
+        if prog.exprs[i].kind is .JsTemplate { segments, .. } {
+            for si in 0..segments.len() {
+                if !light_cljs.runtime_key.keyed_by_member(segments[si]) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn build_movable_flags(c: CaseSpec, prog: light_cljs.ir.Program, adv: bool) -> Vec<bool> {
+    let flags: Vec<bool> = Vec.with_capacity(prog.exprs.len())
+    for _ in 0..prog.exprs.len() { flags.push(false) }
+    if !adv { return flags }
+    if c.has_movable_override {
+        for i in 0..c.movable_indices.len() {
+            let idx = c.movable_indices[i]
+            if idx < flags.len() { flags[idx] = true }
+        }
+        return flags
+    }
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    for i in 0..top.len() {
+        let id = top[i]
+        if prog.exprs[id.index].kind is .Def { init, test_expr, once, .. } {
+            if init.is_some() && test_expr.is_none() && !once {
+                flags[id.index] = true
+            }
+        }
+    }
+    flags
+}
+
+priv fn format_plan(plan: light_cljs.chunks.ChunkPlan, prog: light_cljs.ir.Program) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("ROOTS ${plan.roots.len()}")
+    for i in 0..plan.roots.len() {
+        let r = plan.roots[i]
+        out.push_str(" ${prog.namespaces[r.ns]}:c${r.chunk.index}")
+    }
+    out.push_byte('\n')
+    for ci in 0..plan.chunks.len() {
+        let ch = plan.chunks[ci]
+        let sig_b = std.bytes.Bytes.new()
+        let first_s = true
+        for r in 0..plan.roots.len() {
+            if ch.signature.contains(r) {
+                if !first_s { sig_b.push_byte(',') }
+                first_s = false
+                sig_b.push_u64(r)
+            }
+        }
+        let ns_b = std.bytes.Bytes.new()
+        for i in 0..ch.namespaces.len() {
+            if i > 0 { ns_b.push_byte(',') }
+            ns_b.push_u64(ch.namespaces[i])
+        }
+        let imp_b = std.bytes.Bytes.new()
+        for i in 0..ch.imports.len() {
+            if i > 0 { imp_b.push_byte(',') }
+            imp_b.push_u64(ch.imports[i].index)
+        }
+        let set_b = std.bytes.Bytes.new()
+        for i in 0..ch.setters.len() {
+            if i > 0 { set_b.push_byte(',') }
+            set_b.push_u64(ch.setters[i].index)
+        }
+        let moved = plan.moved_items(light_cljs.chunks.ChunkId { index: ci })
+        out.push_str("CHUNK $ci|${ch.name}|sig=${sig_b.to_str() ?? ""}|ns=${ns_b.to_str() ?? ""}|imp=${imp_b.to_str() ?? ""}|set=${set_b.to_str() ?? ""}|sites=${ch.sites.len()}|moved=${moved.len()}\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn run_chunked_case(
+    c: CaseSpec
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    ops: [light_cljs.core_operations.Operation]
+) -> (light_cljs.chunks.ChunkPlan, light_cljs.chunks.ChunkedOutput, bool, str, light_cljs.ir.Program) fails { light_cljs.ir.AnalysisError } {
+    let prog = analyze_case(c)?
+    let adv = c.mode == "adv_r" || c.mode == "adv_t"
+    let terse = c.mode == "adv_t"
+    let level: light_cljs.opt_level.OptimizationLevel = if adv { .Advanced } else { .None }
+    let short_names = can_use_short_names(prog, terse)
+    let rk_opt: Option<str> = if c.has_rt_key { .Some(c.rt_key.clone()) } else { .None }
+    let exports = collect_exports(prog)
+    let app = if adv {
+        build_adv_app(mut prog, ops, exports.view_of(), terse)
+    } else {
+        none_app(prog)
+    }
+    let movable = build_movable_flags(c, prog, adv)
+    let plan = light_cljs.chunks.plan_with(prog, prog, movable.view_of(), adv)
+    if plan.chunks.len() == 1 {
+        let opts = light_cljs.emitter.EmitOptions { module: true, mapped: false, count_lkeys: false, force: false }
+        let (js_raw, _, _) = light_cljs.emitter.emit_application(prog, manifest, tr, app, opts)
+        let key = light_cljs.runtime_key.RuntimeKey.release([js_raw.clone()], level, rk_opt)
+        if short_names { key = key.shortened([js_raw.clone()]) }
+        let js_final = key.apply(js_raw)
+        let ef: Vec<light_cljs.chunks.EmittedChunkFile> = [light_cljs.chunks.EmittedChunkFile { source: move js_final, imports: [] }]
+        let co = light_cljs.chunks.ChunkedOutput.new(prog, plan, ef.view_of())
+        return (move plan, move co, false, "", move prog)
+    }
+    let plan_for_dump = light_cljs.chunks.plan_with(prog, prog, movable.view_of(), adv)
+    let (placed, emitted) = match light_cljs.emitter.emit_chunked_with_slots(prog, manifest, tr, app, plan, false) {
+        .Some(pair) => pair
+        .None => {
+            let np = light_cljs.chunks.plan_with(prog, prog, movable.view_of(), false)
+            match light_cljs.emitter.emit_chunked_with_slots(prog, manifest, tr, app, np, true) {
+                .Some(pair2) => pair2
+                .None => { assert false; return (move plan_for_dump, light_cljs.chunks.ChunkedOutput { files: [] }, false, "", move prog) }
+            }
+        }
+    }
+    let sources: Vec<str> = Vec.with_capacity(emitted.len())
+    for i in 0..emitted.len() { sources.push(emitted[i].source.clone()) }
+    let key = light_cljs.runtime_key.RuntimeKey.release(sources.view_of(), level, rk_opt)
+    if short_names { key = key.shortened(sources.view_of()) }
+    let ef: Vec<light_cljs.chunks.EmittedChunkFile> = Vec.with_capacity(emitted.len())
+    let rep_inputs: Vec<light_cljs.runtime_slice.ChunkInput> = Vec.with_capacity(emitted.len())
+    for ci in 0..emitted.len() {
+        let applied = key.apply(emitted[ci].source)
+        let rt_b = emitted[ci].runtime.bytes
+        if short_names && emitted[ci].runtime.has_unit_bytes {
+            rt_b = light_cljs.runtime_slice.shortened_bytes(tr, rt_b, mut emitted[ci].runtime.unit_bytes, key)
+        }
+        let imps: Vec<light_cljs.chunks.ChunkId> = Vec.with_capacity(emitted[ci].imports.len())
+        for ii in 0..emitted[ci].imports.len() { imps.push(emitted[ci].imports[ii]) }
+        let blen = applied.len()
+        ef.push(light_cljs.chunks.EmittedChunkFile { source: applied.clone(), imports: move imps })
+        let c_in: Vec<light_cljs.runtime_slice.ChunkConstantInput> = Vec.with_capacity(emitted[ci].constants.len())
+        for ki in 0..emitted[ci].constants.len() {
+            let ck = emitted[ci].constants[ki]
+            c_in.push(light_cljs.runtime_slice.ChunkConstantInput {
+                label: ck.label.clone()
+                has_first: ck.has_first
+                first_chunk: ck.first_chunk
+                has_first_site: ck.has_first_site
+                first_site: ck.first_site
+            })
+        }
+        let rt_copy = light_cljs.runtime_slice.RuntimeRoots.new()
+        rt_copy.extend(emitted[ci].runtime.roots)
+        let kept_copy: Vec<bool> = Vec.with_capacity(emitted[ci].runtime.kept.len())
+        for ki in 0..emitted[ci].runtime.kept.len() { kept_copy.push(emitted[ci].runtime.kept[ki]) }
+        let ub_copy: Vec<bool> = []
+        let _ = ub_copy
+        let ubytes_copy: Vec<u64> = Vec.with_capacity(emitted[ci].runtime.unit_bytes.len())
+        for ki in 0..emitted[ci].runtime.unit_bytes.len() { ubytes_copy.push(emitted[ci].runtime.unit_bytes[ki]) }
+        rep_inputs.push(light_cljs.runtime_slice.ChunkInput {
+            file: placed.chunks[ci].name.clone()
+            bytes: blen
+            runtime: light_cljs.runtime_slice.ChunkRuntime {
+                roots: move rt_copy
+                kept: move kept_copy
+                bytes: rt_b
+                has_unit_bytes: emitted[ci].runtime.has_unit_bytes
+                unit_bytes: move ubytes_copy
+            }
+            constants: move c_in
+        })
+    }
+    let has_rep = adv
+    let rep_s = if has_rep {
+        light_cljs.runtime_slice.ChunkedRetention.new(manifest, prog, level, placed, rep_inputs.view_of()).format()
+    } else {
+        ""
+    }
+    let co = light_cljs.chunks.ChunkedOutput.new(prog, placed, ef.view_of())
+    (move plan_for_dump, move co, has_rep, move rep_s, move prog)
+}
+
+priv fn emit_case_output(
+    mut out: std.bytes.Bytes
+    c: CaseSpec
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    ops: [light_cljs.core_operations.Operation]
+    dump_full: bool
+) {
+    out.push_str("=== CASE ${c.name} ===\n")
+    let res = try run_chunked_case(c, manifest, tr, ops)
+    match res {
+        .Err(e) => {
+            out.push_str("ERR ${e.message()}\n")
+        }
+        .Ok((plan, co, has_rep, rep_s, prog)) => {
+            out.push_str(format_plan(plan, prog))
+            for i in 0..co.files.len() {
+                let f = co.files[i]
+                out.push_str("FILE|${f.name}|${f.source.len()}|${sha_hex(f.source)}\n")
+                if dump_full {
+                    out.push_str("---SOURCE ${f.name}---\n")
+                    out.push_str(f.source)
+                    if !f.source.ends_with("\n") { out.push_byte('\n') }
+                }
+            }
+            let man = co.manifest()
+            out.push_str("MANIFEST|${man.len()}|${sha_hex(man)}\n")
+            if dump_full {
+                out.push_str("---MANIFEST---\n")
+                out.push_str(man)
+                if !man.ends_with("\n") { out.push_byte('\n') }
+            }
+            if has_rep {
+                out.push_str("RETENTION|${rep_s.len()}|${sha_hex(rep_s)}\n")
+                if dump_full {
+                    out.push_str("---RETENTION---\n")
+                    out.push_str(rep_s)
+                    if !rep_s.ends_with("\n") { out.push_byte('\n') }
+                }
+            }
+        }
+    }
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+@overflow(wrap)
+priv fn bench_once(
+    cases: [CaseSpec]
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    ops: [light_cljs.core_operations.Operation]
+) -> u64 {
+    let sum: u64 = 0
+    for i in 0..cases.len() {
+        let res = try run_chunked_case(cases[i], manifest, tr, ops)
+        if res is .Ok((_, co, has_rep, rep_s, _)) {
+            let man = co.manifest()
+            sum = sum + man.len()
+            for fi in 0..co.files.len() { sum = sum + co.files[fi].source.len() }
+            if has_rep { sum = sum + rep_s.len() }
+        }
+    }
+    sum.black_box()
+}
+
+pub fn run_stage5c_cmd(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+    let tr = light_cljs.terse.TerseRuntime.embedded()
+    let ops: Vec<light_cljs.core_operations.Operation> = light_cljs.core_operations.load_operations() catch {
+        light_cljs.core_operations.TableError { .. } => { assert false; [] }
+    }
+    let cmd = args[0]
+    let stdin = read_stdin_text()
+    let cases = parse_cases(stdin)
+    let out = std.bytes.Bytes.new()
+    if cmd == "stage5c-summary" {
+        for i in 0..cases.len() {
+            emit_case_output(mut out, cases[i], manifest, tr, ops.view_of(), false)
+        }
+        return write_stdout(out)
+    }
+    if cmd == "stage5c-dump" {
+        let target = if args.len() >= 2 { args[1] } else { "" }
+        for i in 0..cases.len() {
+            if target.is_empty() || cases[i].name == target {
+                emit_case_output(mut out, cases[i], manifest, tr, ops.view_of(), true)
+            }
+        }
+        return write_stdout(out)
+    }
+    if cmd == "stage5c-bench" {
+        let _ = bench_once(cases.view_of(), manifest, tr, ops.view_of())
+        let times: Vec<u64> = []
+        let checksum: u64 = 0
+        for _ in 0..5 {
+            let t0 = std.perf.now_ns()
+            checksum = bench_once(cases.view_of(), manifest, tr, ops.view_of())
+            let t1 = std.perf.now_ns()
+            times.push(t1 - t0)
+        }
+        times.sort()
+        let med = times[2]
+        let mi = med / 1000000
+        let mf = (med % 1000000) / 1000
+        let pad = if mf < 10 { "00$mf" } else if mf < 100 { "0$mf" } else { "$mf" }
+        out.push_str("blood stage5c median_ms=$mi.$pad checksum=$checksum cases=${cases.len()}\n")
+        return write_stdout(out)
+    }
+    std.sys.Stdio.eprintln("unknown stage5c subcommand: $cmd")
+    2
+}
+
+pub fn exercise_stage5c_helpers() -> u64 {
+    let m = light_cljs.module.Module.empty()
+    let s = light_cljs.chunks.Signature.full(2)
+    let ok = light_cljs.module.valid_namespace("app.core")
+        && light_cljs.module.qualified("app.core/main")
+        && light_cljs.module.export_name("default")
+        && m.roots().is_empty()
+        && s.len() == 2
+        && s.contains(0)
+        && !s.is_empty()
+        && s.is_superset(light_cljs.chunks.Signature.empty(2))
+        && s.roots().len() == 2
+        && !s.is_startup() == false
+        && light_cljs.chunks.chunk_name(["a", "b"]) == "a+b.js"
+        && light_cljs.chunks.fnv1a("a") == 0xaf63dc4c8601ec8c
+        && light_cljs.emitter.assigned_binding("g1$$") == .Some("g1")
+        && light_cljs.emitter.constant_entry("k1") == .Some(1)
+        && light_cljs.emitter.global_order("g1").0 == 1
+        && light_cljs.chunks.ChunkPlan {
+            roots: []
+            namespace_signatures: []
+            namespace_chunks: []
+            items: []
+            global_chunks: []
+            chunks: [light_cljs.chunks.Chunk {
+                name: "a.js"
+                signature: light_cljs.chunks.Signature.clone_sig(s)
+                namespaces: []
+                roots: []
+                items: []
+                imports: []
+                setters: []
+                sites: []
+            }]
+        }.drops_chunks() == false
+    s.insert(0)
+    if ok { 1 } else { 0 }
+}

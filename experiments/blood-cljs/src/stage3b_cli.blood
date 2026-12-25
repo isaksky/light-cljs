@@ -1152,7 +1152,8 @@ priv fn run_dump_analyze_ns_hex(stdin: str) -> u8 needs { std.sys.Stdio } {
                         aliases: move aliases,
                         r#requires: move r_reqs,
                         resolution: move res,
-                        source_index: ni
+                        source_index: ni,
+                        drain_before: false
                     })
                 }
                 .Err(e) => {

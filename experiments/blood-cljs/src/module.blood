@@ -1,0 +1,302 @@
+namespace light_cljs.module
+
+// Port of `src/module.rs` plus `valid_namespace` from `src/compiler.rs`.
+
+pub struct Module {
+    pub entries: Vec<str>
+    pub has_init_fn: bool
+    pub init_fn: str
+    pub exports: Vec<(str, str)>
+}
+
+pub fn Module.empty() -> Module {
+    Module {
+        entries: []
+        has_init_fn: false
+        init_fn: ""
+        exports: []
+    }
+}
+
+pub fn valid_namespace(name: str) -> bool {
+    if name == "js" || name.is_empty() {
+        return false
+    }
+    let parts = name.split(".")
+    for part in parts {
+        let pb: [u8] = part
+        if pb.is_empty() {
+            return false
+        }
+        let b0 = pb[0]
+        let ok0 = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_'
+        if !ok0 {
+            return false
+        }
+        for i in 1..pb.len() {
+            let b = pb[i]
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn split_once_slash(name: str) -> Option<(str, str)> {
+    let pos = try { name.find("/")? } catch { std.NotFound { .. } => return .None }
+    let nb: [u8] = name
+    let ns = std.text.from_utf8_slice(nb[0..pos]) catch { std.Malformed { .. } => return .None }
+    let var = std.text.from_utf8_slice(nb[(pos + 1)..nb.len()]) catch { std.Malformed { .. } => return .None }
+    .Some((move ns, move var))
+}
+
+priv fn has_whitespace(s: str) -> bool {
+    let sb: [u8] = s
+    let i: u64 = 0
+    while i < sb.len() {
+        let (cp, len) = light_cljs.tokenizer.decode_utf8(sb, i)
+        i += len
+        if cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0b || cp == 0x0c || cp == 0x85 || cp == 0xa0 || cp == 0x2028 || cp == 0x2029 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn qualified(name: str) -> bool {
+    let .Some((ns, var)) = split_once_slash(name) else { return false }
+    valid_namespace(ns) && !var.is_empty() && !var.contains("/") && !has_whitespace(var)
+}
+
+pub fn export_name(name: str) -> bool {
+    let nb: [u8] = name
+    if nb.is_empty() {
+        return false
+    }
+    for i in 0..nb.len() {
+        let b = nb[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' || (i > 0 && b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Module.roots(m: Module) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..m.entries.len() {
+        out.push(m.entries[i].clone())
+    }
+    if m.has_init_fn {
+        if split_once_slash(m.init_fn) is .Some((ns, _)) {
+            out.push(move ns)
+        }
+    }
+    for i in 0..m.exports.len() {
+        if split_once_slash(m.exports[i].1) is .Some((ns, _)) {
+            out.push(move ns)
+        }
+    }
+    out
+}
+
+pub fn Module.entry(m: Module) -> str fails { ModuleError } {
+    if m.has_init_fn && !qualified(m.init_fn) {
+        fail .Bad { message: ":init-fn requires a qualified symbol, got ${m.init_fn}" }
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..m.exports.len() {
+        let (ename, var) = m.exports[i]
+        if !export_name(ename) || !qualified(var) {
+            fail .Bad { message: "invalid export $ename=$var: expected NAME=NS/VAR" }
+        }
+        if !seen.insert(ename.clone()) {
+            fail .Bad { message: "duplicate export $ename" }
+        }
+    }
+    for i in 0..m.entries.len() {
+        if !valid_namespace(m.entries[i]) {
+            fail .Bad { message: "invalid entry namespace: use dot-separated ASCII names; js is reserved" }
+        }
+    }
+    if !m.entries.is_empty() {
+        return m.entries[m.entries.len() - 1].clone()
+    }
+    if m.has_init_fn {
+        if split_once_slash(m.init_fn) is .Some((ns, _)) {
+            return ns
+        }
+    }
+    if !m.exports.is_empty() {
+        if split_once_slash(m.exports[0].1) is .Some((ns, _)) {
+            return ns
+        }
+    }
+    fail .Bad { message: "a module needs an entry namespace, :init-fn, or :export" }
+}
+
+pub enum ModuleError {
+    Bad { message: str }
+}
+
+priv fn resolve_global(prog: light_cljs.ir.Program, qname: str) -> light_cljs.ir.GlobalId fails { ModuleError } {
+    let .Some((ns, name)) = split_once_slash(qname) else {
+        fail .Bad { message: "module target is not a qualified symbol: $qname" }
+    }
+    for i in 0..prog.globals.len() {
+        let g = prog.globals[i]
+        if g.ns == ns && g.name == name && !g.unbound {
+            return light_cljs.ir.GlobalId { index: i }
+        }
+    }
+    fail .Bad { message: "module target is not defined: $qname" }
+}
+
+pub fn Module.link(m: Module, mut prog: light_cljs.ir.Program) fails { ModuleError } {
+    let entry_ns = m.entry()?
+    let found_idx: Option<u64> = for i in 0..prog.namespaces.len() {
+        if prog.namespaces[i] == entry_ns {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(source_index) = found_idx else {
+        fail .Bad { message: "module entry namespace not loaded: $entry_ns" }
+    }
+    let init_opt: Option<light_cljs.ir.GlobalId> = if m.has_init_fn {
+        .Some(resolve_global(prog, m.init_fn)?)
+    } else {
+        .None
+    }
+    let exp_globals: Vec<light_cljs.ir.GlobalId> = Vec.with_capacity(m.exports.len())
+    let exp_names: Vec<(str, str)> = Vec.with_capacity(m.exports.len())
+    for i in 0..m.exports.len() {
+        exp_globals.push(resolve_global(prog, m.exports[i].1)?)
+        exp_names.push((m.exports[i].0.clone(), m.exports[i].1.clone()))
+    }
+    let end: Vec<light_cljs.ir.ExprId> = []
+    if init_opt is .Some(init_id) {
+        let callee = light_cljs.ir.ExprId { index: prog.exprs.len() }
+        prog.exprs.push(light_cljs.ir.Expr {
+            kind: .Global(init_id)
+            context: .Value
+            source_index
+            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+            compile_half: false
+        })
+        let call_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
+        prog.exprs.push(light_cljs.ir.Expr {
+            kind: .Call { callee, args: [] }
+            context: .Discard
+            source_index
+            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+            compile_half: false
+        })
+        end.push(call_id)
+    }
+    let result_kind: light_cljs.ir.ExprKind = if exp_globals.is_empty() {
+        .Nil
+    } else if exp_globals.len() == 1 {
+        .Global(exp_globals[0])
+    } else {
+        let items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(exp_globals.len())
+        for i in 0..exp_globals.len() {
+            let gid = light_cljs.ir.ExprId { index: prog.exprs.len() }
+            prog.exprs.push(light_cljs.ir.Expr {
+                kind: .Global(exp_globals[i])
+                context: .Value
+                source_index
+                span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+                compile_half: false
+            })
+            items.push(gid)
+        }
+        .ReaderLiteral { kind: .JsArray, items, quoted: false }
+    }
+    let result_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: result_kind
+        context: .Return
+        source_index
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        compile_half: false
+    })
+    end.push(result_id)
+    let root_idx = prog.root.index
+    let root_expr = std.mem.replace(mut prog.exprs[root_idx].kind, .Nil)
+    match root_expr {
+        .Do(body) => {
+            for i in 0..end.len() { body.push(end[i]) }
+            prog.exprs[root_idx].kind = .Do(body)
+        }
+        _ => {
+            assert false
+            prog.exprs[root_idx].kind = root_expr
+        }
+    }
+    prog.has_module = true
+    prog.module_entries = []
+    for i in 0..m.entries.len() { prog.module_entries.push(m.entries[i].clone()) }
+    prog.has_module_init_fn = m.has_init_fn
+    prog.module_init_fn = if m.has_init_fn { m.init_fn.clone() } else { "" }
+    prog.module_source_index = source_index
+    prog.module_export_names = move exp_names
+    prog.module_export_globals = move exp_globals
+}
+
+pub fn export_prefix(prog: light_cljs.ir.Program, mut out: std.bytes.Bytes) {
+    if !prog.has_module {
+        return
+    }
+    let exports = prog.module_export_names.view_of()
+    if exports.is_empty() {
+        out.push_str("export {};")
+        return
+    }
+    if exports.len() == 1 && exports[0].0 == "default" {
+        out.push_str("export default ")
+        return
+    }
+    out.push_str("export {")
+    for i in 0..exports.len() {
+        if i != 0 { out.push_byte(',') }
+        out.push_str("$$export$i as ${exports[i].0}")
+    }
+    out.push_str("};const ")
+    if exports.len() > 1 { out.push_byte('[') }
+    for i in 0..exports.len() {
+        if i != 0 { out.push_byte(',') }
+        out.push_str("$$export$i")
+    }
+    if exports.len() > 1 { out.push_byte(']') }
+    out.push_byte('=')
+}
+
+test "module validation and export_prefix" {
+    assert valid_namespace("app.core")
+    assert !valid_namespace("js")
+    assert !valid_namespace("1bad.ns")
+    assert qualified("app.core/main")
+    assert !qualified("js/foo")
+    assert !qualified("app.core/a/b")
+    assert export_name("default")
+    assert export_name("_foo$$1")
+    assert !export_name("1abc")
+    let prog = light_cljs.ir.Program.new()
+    prog.has_module = true
+    let out = std.bytes.Bytes.new()
+    export_prefix(prog, mut out)
+    assert (out.to_str() ?? "") == "export {};"
+    let out2 = std.bytes.Bytes.new()
+    prog.module_export_names = [("default", "app.core/main")]
+    export_prefix(prog, mut out2)
+    assert (out2.to_str() ?? "") == "export default "
+    let out3 = std.bytes.Bytes.new()
+    prog.module_export_names = [("a", "app.core/a"), ("b", "app.core/b")]
+    export_prefix(prog, mut out3)
+    assert (out3.to_str() ?? "") == "export {$$export0 as a,$$export1 as b};const [$$export0,$$export1]="
+}

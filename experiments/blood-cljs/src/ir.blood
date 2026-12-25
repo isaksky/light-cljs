@@ -454,6 +454,13 @@ pub struct Program {
     pub namespace_requires: Vec<Vec<u64>>
     pub namespace_lazy_only: Vec<bool>
     pub compile_half_sources: Vec<Option<u64>>
+    pub has_module: bool
+    pub module_entries: Vec<str>
+    pub has_module_init_fn: bool
+    pub module_init_fn: str
+    pub module_export_names: Vec<(str, str)>
+    pub module_export_globals: Vec<GlobalId>
+    pub module_source_index: u64
     pub root: ExprId
 }
 
@@ -480,6 +487,13 @@ pub fn Program.new() -> Program {
         namespace_requires: [],
         namespace_lazy_only: [],
         compile_half_sources: [],
+        has_module: false,
+        module_entries: [],
+        has_module_init_fn: false,
+        module_init_fn: "",
+        module_export_names: [],
+        module_export_globals: [],
+        module_source_index: 0,
         root: ExprId { index: 0 }
     }
 }

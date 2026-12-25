@@ -264,6 +264,48 @@ pub fn analyze_compiler_form(
     AnalyzeResult { program: move a.program, warnings: move a.warnings }
 }
 
+priv const DRAIN_LAG: u64 = 6
+
+priv struct PendingNs {
+    analyzer: Analyzer
+    range: ExprRange
+    fname: str
+    source: str
+}
+
+priv fn drain_one_pending(
+    move p: PendingNs
+    move program: light_cljs.ir.Program
+    move store: light_cljs.name_index.NameIndexStore
+    globals: light_cljs.name_index.NameIndex
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    mut arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>
+    mut all_warnings: Vec<light_cljs.ir.AnalysisWarning>
+) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings) fails { light_cljs.ir.AnalysisError } {
+    p.analyzer.program = move program
+    p.analyzer.globals_store = move store
+    p.analyzer.globals = globals
+    p.analyzer.core_bindings = move core_bindings
+    an_drain_deferred(mut p.analyzer)?
+    let drained_range = ExprRange { start: p.range.start, end: p.analyzer.program.exprs.len() }
+    let prior_w = all_warnings.len()
+    let w_start = all_warnings.len()
+    for wi in 0..p.analyzer.warnings.len() { all_warnings.push(p.analyzer.warnings[wi].clone()) }
+    expression_warnings(
+        p.analyzer.program,
+        [p.range, drained_range],
+        [p.range, drained_range],
+        p.analyzer.source_index,
+        p.analyzer.checked_array_exprs,
+        mut arities,
+        mut all_warnings,
+        prior_w,
+        w_start
+    )
+    locate_single_source_warnings(.Some(p.fname), p.source, mut all_warnings, w_start)
+    (move p.analyzer.program, move p.analyzer.globals_store, p.analyzer.globals, move p.analyzer.core_bindings)
+}
+
 pub fn analyze_namespaces(
     inputs: [NamespaceInput],
     options: light_cljs.ir.AnalysisOptions,
@@ -276,13 +318,24 @@ pub fn analyze_namespaces(
     let all_warnings: Vec<light_cljs.ir.AnalysisWarning> = []
     let root_exprs: Vec<light_cljs.ir.ExprId> = []
     let arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>> = Map.new()
-    let pending_a: Option<Analyzer> = .None
-    let pending_range: ExprRange = ExprRange { start: 0, end: 0 }
-    let pending_fname: str = ""
-    let pending_source: str = ""
+    let pending: Vec<Option<PendingNs>> = []
+    let pending_head: u64 = 0
 
     for ii in 0..inputs.len() {
         let inp = inputs[ii]
+        if inp.drain_before {
+            while pending_head < pending.len() {
+                let slot = std.mem.replace(mut pending[pending_head], .None)
+                pending_head += 1
+                if slot is .Some(pn) {
+                    let (p2, s2, g2, c2) = drain_one_pending(move pn, move program, move store, globals, move core_bindings, mut arities, mut all_warnings)?
+                    program = move p2
+                    store = move s2
+                    globals = g2
+                    core_bindings = move c2
+                }
+            }
+        }
         let prepared = if inp.resolution.reader_conditionals {
             let sel_tree = light_cljs.parser.SyntaxTree {
                 nodes: clone_nodes(inp.syntax.nodes),
@@ -394,70 +447,35 @@ pub fn analyze_namespaces(
         globals = a.globals
         core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
         let fname = inp.resolution.source_name.clone() ?? inp.name.clone()
-        // Drain previous pending namespace (DRAIN_LAG = 1 matching `src/analyzer.rs:4691`).
-        if std.mem.replace(mut pending_a, .Some(move a)) is .Some(pa) {
-            let pr = pending_range
-            let pf = pending_fname
-            let ps = pending_source
-            pa.program = move program
-            pa.globals_store = move store
-            pa.globals = globals
-            pa.core_bindings = move core_bindings
-            an_drain_deferred(mut pa)?
-            let drained_range = ExprRange { start: pr.start, end: pa.program.exprs.len() }
-            let prior_w = all_warnings.len()
-            let w_start = all_warnings.len()
-            for wi in 0..pa.warnings.len() { all_warnings.push(pa.warnings[wi].clone()) }
-            expression_warnings(
-                pa.program,
-                [pr, drained_range],
-                [pr, drained_range],
-                pa.source_index,
-                pa.checked_array_exprs,
-                mut arities,
-                mut all_warnings,
-                prior_w,
-                w_start
-            )
-            locate_single_source_warnings(.Some(pf), ps, mut all_warnings, w_start)
-            program = move pa.program
-            store = move pa.globals_store
-            globals = pa.globals
-            core_bindings = move pa.core_bindings
+        // Push pending namespace and drain once past `DRAIN_LAG` (matching `src/analyzer.rs:4894`).
+        pending.push(.Some(PendingNs {
+            analyzer: move a,
+            range,
+            fname: move fname,
+            source: inp.source.clone()
+        }))
+        while pending.len() - pending_head > DRAIN_LAG {
+            let slot = std.mem.replace(mut pending[pending_head], .None)
+            pending_head += 1
+            if slot is .Some(pn) {
+                let (p2, s2, g2, c2) = drain_one_pending(move pn, move program, move store, globals, move core_bindings, mut arities, mut all_warnings)?
+                program = move p2
+                store = move s2
+                globals = g2
+                core_bindings = move c2
+            }
         }
-        pending_range = range
-        pending_fname = move fname
-        pending_source = inp.source.clone()
     }
-    if pending_a is .Some(pa) {
-        let pr = pending_range
-        let pf = pending_fname
-        let ps = pending_source
-        pa.program = move program
-        pa.globals_store = move store
-        pa.globals = globals
-        pa.core_bindings = move core_bindings
-        an_drain_deferred(mut pa)?
-        let drained_range = ExprRange { start: pr.start, end: pa.program.exprs.len() }
-        let prior_w = all_warnings.len()
-        let w_start = all_warnings.len()
-        for wi in 0..pa.warnings.len() { all_warnings.push(pa.warnings[wi].clone()) }
-        expression_warnings(
-            pa.program,
-            [pr, drained_range],
-            [pr, drained_range],
-            pa.source_index,
-            pa.checked_array_exprs,
-            mut arities,
-            mut all_warnings,
-            prior_w,
-            w_start
-        )
-        locate_single_source_warnings(.Some(pf), ps, mut all_warnings, w_start)
-        program = move pa.program
-        store = move pa.globals_store
-        globals = pa.globals
-        core_bindings = move pa.core_bindings
+    while pending_head < pending.len() {
+        let slot = std.mem.replace(mut pending[pending_head], .None)
+        pending_head += 1
+        if slot is .Some(pn) {
+            let (p2, s2, g2, c2) = drain_one_pending(move pn, move program, move store, globals, move core_bindings, mut arities, mut all_warnings)?
+            program = move p2
+            store = move s2
+            globals = g2
+            core_bindings = move c2
+        }
     }
     sort_warnings(mut all_warnings)
     let total_root = {

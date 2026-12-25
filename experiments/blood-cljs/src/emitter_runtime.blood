@@ -164,6 +164,8 @@ pub fn Emitter.new(
         dev_host_ext_flags: 0
         has_dev_keywords
         dev_keywords: DevKeywordPool.new()
+        has_chunks: false
+        chunks: ChunkState.empty()
     }
 }
 
@@ -459,6 +461,9 @@ priv fn Emitter.namespace_registration(
 
 pub fn Emitter.record_application_roots(mut e: Emitter, app: Application) {
     if !e.has_direct || !e.has_app || e.runtime.is_empty() { return }
+    if e.has_chunks {
+        e.chunks.write_startup()
+    }
     for i in 0..app.protocol_declarations.len() {
         let u = app.protocol_declarations[i]
         e.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(u.unit, .None), .Some(u.site), .Keep)
@@ -523,7 +528,12 @@ pub fn Emitter.runtime_root(
     site: Option<light_cljs.ir.ExprId>
     used: light_cljs.runtime_slice.NameUse
 ) {
-    e.runtime.record(name, site, used)
+    if e.has_chunks {
+        e.runtime.record(name, site, used)
+        e.chunks.runtime_root(move name, site, used, false)
+    } else {
+        e.runtime.record(name, site, used)
+    }
 }
 
 pub fn Emitter.startup_root(
@@ -532,7 +542,12 @@ pub fn Emitter.startup_root(
     site: Option<light_cljs.ir.ExprId>
     used: light_cljs.runtime_slice.NameUse
 ) {
-    e.runtime.record(name, site, used)
+    if e.has_chunks {
+        e.runtime.record(name, site, used)
+        e.chunks.runtime_root(move name, site, used, true)
+    } else {
+        e.runtime.record(name, site, used)
+    }
 }
 
 pub fn Emitter.replaced(e: Emitter, app: Application, name: str) -> bool {
@@ -623,7 +638,12 @@ pub fn Emitter.runtime_read(
                     let target = light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .None)
                     if e.replaced(app, mem) {
                         let tcopy = light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .None)
-                        e.runtime.record(target, site, .Value)
+                        e.runtime.record(light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .None), site, .Value)
+                        if e.has_chunks {
+                            e.chunks.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .None), site, .Call, true)
+                            let c_used = if e.cell_callee.is_some() && e.cell_callee == site { light_cljs.runtime_slice.NameUse.Call } else { used }
+                            e.chunks.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .None), site, c_used, false)
+                        }
                         e.escaped_dispatcher(manifest, tcopy, site, true)
                         let found = for ci in 0..e.core_cells.len() {
                             if e.core_cells[ci].0 == mem { break true }
@@ -636,8 +656,13 @@ pub fn Emitter.runtime_read(
                 .Member => {
                     let target = light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .Some(cref.member.clone()))
                     if e.replaced(app, mem) {
-                        let tcopy = light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .Some(cref.member))
-                        e.runtime.record(target, site, .Value)
+                        let tcopy = light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .Some(cref.member.clone()))
+                        e.runtime.record(light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .Some(cref.member.clone())), site, .Value)
+                        if e.has_chunks {
+                            e.chunks.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .Some(cref.member.clone())), site, .Call, true)
+                            let c_used = if e.cell_callee.is_some() && e.cell_callee == site { light_cljs.runtime_slice.NameUse.Call } else { used }
+                            e.chunks.runtime_root(light_cljs.runtime_slice.RuntimeName.direct(cref.binding, .Some(cref.member)), site, c_used, false)
+                        }
                         e.escaped_dispatcher(manifest, tcopy, site, true)
                         let found = for ci in 0..e.core_cells.len() {
                             if e.core_cells[ci].0 == mem { break true }
@@ -899,6 +924,12 @@ pub fn Emitter.enter_constant_entry(
     let saved_has_ops = e.has_operands
     let saved_ops = std.mem.replace(mut e.operands, Operands.new(false))
     e.has_operands = false
+    if e.has_chunks {
+        let prev_has = e.chunks.has_initializer
+        let prev_init = std.mem.replace(mut e.chunks.initializer, ChunkInitializer.empty())
+        e.chunks.init_stack.push((prev_has, move prev_init))
+        e.chunks.has_initializer = true
+    }
     (move saved_out, marks_start, saved_has_ops, move saved_ops)
 }
 
@@ -916,6 +947,8 @@ priv fn Emitter.finish_constant_entry(
     let value_bytes = std.mem.replace(mut e.output, move saved_out)
     let value_str = value_bytes.to_str() ?? ""
     let number = e.constants.is_lazy.len()
+    let decl_start: u64 = 0
+    let decl_end: u64 = 0
     if e.constants.slice_id.is_some() {
         let entry_marks: Vec<light_cljs.source_map.Mark> = if e.has_marks {
             e.marks.split_off(marks_start)
@@ -940,17 +973,31 @@ priv fn Emitter.finish_constant_entry(
         }
         let at = e.constants.declarations.len() + decl.len()
         e.take_marks(marks_start, at)
+        decl_start = e.constants.declarations.len()
         e.constants.declarations.push_str(decl)
         e.constants.declarations.push_str(value_str)
         e.constants.declarations.push_str(";\n")
+        decl_end = e.constants.declarations.len()
     }
     if key is .Composite { .. } { e.constants.composites += 1 }
     e.constants.is_lazy.push(is_lazy)
+    if e.has_chunks {
+        let (prev_has, prev_init) = e.chunks.init_stack.pop() catch {
+            std.NotFound { .. } => (false, ChunkInitializer.empty())
+        }
+        let completed = std.mem.replace(mut e.chunks.initializer, move prev_init)
+        e.chunks.has_initializer = prev_has
+        e.chunks.constant(number, move completed, ConstantKey.label(key))
+        e.chunks.declared(number, decl_start, decl_end)
+    }
     e.constants.numbers.insert(move key, number)
     number
 }
 
 pub fn Emitter.constant_reference(mut e: Emitter, number: u64) {
+    if e.has_chunks {
+        e.chunks.read_constant(number, e.site)
+    }
     let call_suffix = if e.constants.is_lazy[number] { "()" } else { "" }
     match e.constants.slice_id {
         .Some(sid) => e.output.push_str("k${sid}_$number$call_suffix")
@@ -1789,9 +1836,16 @@ pub fn Emitter.assignment(
     target: (mut Emitter) -> ()
     value: (mut Emitter) -> ()
 ) {
+    let start = e.output.len()
     target(mut e)
-    e.output.push_str(" = ")
-    value(mut e)
+    if e.assigns_through_setter_at(start) {
+        e.output.push_str("$$(")
+        value(mut e)
+        e.output.push_byte(')')
+    } else {
+        e.output.push_str(" = ")
+        value(mut e)
+    }
 }
 
 pub fn Emitter.assignable(

@@ -262,8 +262,13 @@ priv fn Emitter.emit_expr(
                     e.binding_name(prog, target)
                     e.output.push_str(", temporary$i);\n")
                 } else {
+                    let asg_start = e.output.len()
                     e.assignable(prog, manifest, app, shared, fns, target)
-                    e.output.push_str(" = temporary$i;\n")
+                    if e.assigns_through_setter_at(asg_start) {
+                        e.output.push_str("$$(temporary$i);\n")
+                    } else {
+                        e.output.push_str(" = temporary$i;\n")
+                    }
                 }
                 e.indentation()
                 e.output.push_str("installed$i = true;\n")
@@ -284,8 +289,13 @@ priv fn Emitter.emit_expr(
                     e.binding_name(prog, target)
                     e.output.push_str(", saved$ri);\n")
                 } else {
+                    let asg_start = e.output.len()
                     e.assignable(prog, manifest, app, shared, fns, target)
-                    e.output.push_str(" = saved$ri;\n")
+                    if e.assigns_through_setter_at(asg_start) {
+                        e.output.push_str("$$(saved$ri);\n")
+                    } else {
+                        e.output.push_str(" = saved$ri;\n")
+                    }
                 }
             }
             e.indent -= 1

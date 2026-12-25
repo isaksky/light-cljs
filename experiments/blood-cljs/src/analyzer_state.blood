@@ -66,6 +66,7 @@ pub struct NamespaceInput {
     pub r#requires: Vec<str>
     pub resolution: NamespaceResolution
     pub source_index: u64
+    pub drain_before: bool
 }
 
 @derive(Copy, Eq, Show)

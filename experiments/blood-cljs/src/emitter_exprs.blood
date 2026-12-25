@@ -70,6 +70,10 @@ pub fn Emitter.hoisted_method(
         e.constants.entries[number].finalized_order = f_order
         e.constants.entries[number].marks = move entry_marks
         e.constants.entries[number].record_kit_sites = move hoisted_sites
+        if e.has_chunks {
+            e.chunks.method(number, ConstantKey.label(ConstantKey.Method { function, method }))
+            e.chunks.declared(number, 0, 0)
+        }
     } else {
         let decl = "  const k$number = "
         let at = e.constants.declarations.len() + decl.len()
@@ -83,9 +87,14 @@ pub fn Emitter.hoisted_method(
                 sole: hs.sole
             })
         }
+        let start = e.constants.declarations.len()
         e.constants.declarations.push_str(decl)
         e.constants.declarations.push_str(val_str)
         e.constants.declarations.push_str(";\n")
+        if e.has_chunks {
+            e.chunks.method(number, ConstantKey.label(ConstantKey.Method { function, method }))
+            e.chunks.declared(number, start, e.constants.declarations.len())
+        }
     }
     number
 }
@@ -948,16 +957,20 @@ pub fn Emitter.defined_type(
             e.output.push_str(", ")
             let start = e.output.len()
             e.output.push_str("null")
-            e.record_kit_sites.push(RecordKitSite { range: ByteRange { start, end: e.output.len() }, expr: id, prefix: "", sole })
+            if !e.has_chunks {
+                e.record_kit_sites.push(RecordKitSite { range: ByteRange { start, end: e.output.len() }, expr: id, prefix: "", sole })
+            }
             e.output.push_str(", true")
         } else {
             let at = e.output.len()
-            e.record_kit_sites.push(RecordKitSite {
-                range: ByteRange { start: at, end: at }
-                expr: id
-                prefix: if sole { ", null, " } else { ", " }
-                sole
-            })
+            if !e.has_chunks {
+                e.record_kit_sites.push(RecordKitSite {
+                    range: ByteRange { start: at, end: at }
+                    expr: id
+                    prefix: if sole { ", null, " } else { ", " }
+                    sole
+                })
+            }
         }
     }
     e.output.push_str("); ")
@@ -1524,14 +1537,18 @@ priv fn Emitter.value_expr(
     match kind {
         .Nil => e.output.push_str("null")
         .Loadable { target, class } => {
-            e.output.push_str("new ")
-            e.value(prog, manifest, app, shared, fns, class)
-            e.output.push_str("(null, () => ")
-            match prog.lazy_targets[target.index].global {
-                .Some(g) => e.global(prog, g)
-                .None => e.output.push_str("null")
+            if e.has_chunks && e.chunks.importer(prog, target).is_some() {
+                e.lazy_loadable(prog, manifest, app, shared, fns, target, class)
+            } else {
+                e.output.push_str("new ")
+                e.value(prog, manifest, app, shared, fns, class)
+                e.output.push_str("(null, () => ")
+                match prog.lazy_targets[target.index].global {
+                    .Some(g) => e.global(prog, g)
+                    .None => e.output.push_str("null")
+                }
+                e.output.push_byte(')')
             }
-            e.output.push_byte(')')
         }
         .LoadableType => e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("Loadable"))
         .Construct { .. } => e.construct_value(prog, manifest, app, shared, fns, id)
@@ -1570,7 +1587,7 @@ priv fn Emitter.value_expr(
         .CoreFn(core) => {
             let used: light_cljs.runtime_slice.NameUse = if e.extended_class == .Some(id) {
                 .Extend
-            } else if e.application_roots && e.cell_callee == .Some(id) {
+            } else if (e.application_roots || e.has_chunks) && e.cell_callee == .Some(id) {
                 .Call
             } else {
                 .Value
@@ -2574,10 +2591,18 @@ priv fn Emitter.set_global_value(
         _ => false
     }
     e.output.push_byte('(')
+    let asg_start = e.output.len()
     e.assignable(prog, manifest, app, shared, fns, target)
-    e.output.push_str(" = ")
-    if interop { e.interop_value(prog, manifest, app, shared, fns, value) }
-    else { e.value(prog, manifest, app, shared, fns, value) }
+    if e.assigns_through_setter_at(asg_start) {
+        e.output.push_str("$$(")
+        if interop { e.interop_value(prog, manifest, app, shared, fns, value) }
+        else { e.value(prog, manifest, app, shared, fns, value) }
+        e.output.push_byte(')')
+    } else {
+        e.output.push_str(" = ")
+        if interop { e.interop_value(prog, manifest, app, shared, fns, value) }
+        else { e.value(prog, manifest, app, shared, fns, value) }
+    }
     e.output.push_byte(')')
 }
 
@@ -2937,7 +2962,10 @@ priv fn Emitter.call_value(
         return
     }
     e.output.push_byte('(')
-    let is_cell = e.application_roots && spec_opt.is_none() && (prog.exprs[callee.index].kind is .CoreFn(_))
+    let is_cell = spec_opt.is_none() && match prog.exprs[callee.index].kind {
+        .CoreFn(core) => e.application_roots || (e.has_chunks && e.replaced(app, core.runtime_name()))
+        _ => false
+    }
     let saved_cc = e.cell_callee
     e.cell_callee = if is_cell { .Some(callee) } else { .None }
     e.value(prog, manifest, app, shared, fns, callee)

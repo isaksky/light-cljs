@@ -456,7 +456,7 @@ priv fn emit_js_mode(
         out_str
     }
     if e.has_imports {
-        let mod_s = module_source(e.imports.view_of(), final_out)
+        let mod_s = module_source(prog, e.imports.view_of(), final_out)
         if e.has_marks {
             let fbs: [u8] = final_out
             let trimmed_len = trim_end_bytes(fbs).len()
@@ -739,7 +739,7 @@ pub fn partition_slices(weights: [u64], target_slices: u64) -> Vec<ByteRange> {
     ranges
 }
 
-priv fn remap_constant_key(key: ConstantKey, remap: [u64]) -> ConstantKey {
+pub fn remap_constant_key(key: ConstantKey, remap: [u64]) -> ConstantKey {
     match key {
         .Keyword { has_ns, ns, name } => .Keyword { has_ns, ns: clone_u16s(ns.view_of()), name: clone_u16s(name.view_of()) }
         .Symbol { has_ns, ns, name } => .Symbol { has_ns, ns: clone_u16s(ns.view_of()), name: clone_u16s(name.view_of()) }
@@ -1379,6 +1379,13 @@ pub fn emit_application_parallel(
         lazy: lazy_cnt
         bytes: canon_decls.len()
     }
+    let exp_prefix = if module && prog.has_module {
+        let epb = std.bytes.Bytes.new()
+        light_cljs.module.export_prefix(prog, mut epb)
+        epb.to_str() ?? ""
+    } else {
+        ""
+    }
     if terse {
         let canon_k: Vec<str> = Vec.with_capacity(canon_lazy.len())
         for i in 0..canon_lazy.len() { canon_k.push("k$i") }
@@ -1412,7 +1419,7 @@ pub fn emit_application_parallel(
         } else { .None }
         let tout = light_cljs.terse.terse_program_slices(
             tr, manifest, tslices, canon_k.view_of(),
-            prt_opt, "",
+            prt_opt, exp_prefix,
             light_cljs.terse.SliceEmitOpts { is_module: module, mapped, count_lkeys }
         )
         runtime_bytes = tout.runtime_bytes
@@ -1428,7 +1435,7 @@ pub fn emit_application_parallel(
         }
         return (.Pieces { pieces: move tout.pieces, total_len: tout.total_len, has_lkey_counts: count_lkeys, lkey_counts: move tout.lkey_counts }, move rt_rep, .None)
     }
-    let open_prefix = PRELUDE_OPEN
+    let open_prefix = if module && prog.has_module { "$exp_prefix$PRELUDE_OPEN" } else { PRELUDE_OPEN }
     let close_suffix = if module { "})();\n" } else { "})()\n" }
     let final_h = header_s
     let final_hm = move header_marks

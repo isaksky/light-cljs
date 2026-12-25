@@ -858,6 +858,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if cmd.starts_with("stage5b-") {
         return light_cljs.stage5b_cli.run_stage5b_cmd(args)
     }
+    if cmd == "stage5c-smoke-internal" {
+        let _ = light_cljs.stage5c_cli.exercise_stage5c_helpers()
+        return 0
+    }
+    if cmd.starts_with("stage5c-") {
+        return light_cljs.stage5c_cli.run_stage5c_cmd(args)
+    }
     std.sys.Stdio.eprintln("unknown subcommand: $cmd")
     2
 }

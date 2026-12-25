@@ -309,6 +309,38 @@ pub fn ConstantKey.clone_key(k: ConstantKey) -> ConstantKey {
     }
 }
 
+priv fn fmt_named_u16(has_ns: bool, ns: [u16], name: [u16]) -> str {
+    let name_s = light_cljs.compiler_data.utf16_to_utf8_strict(name) ?? ""
+    if has_ns {
+        let ns_s = light_cljs.compiler_data.utf16_to_utf8_strict(ns) ?? ""
+        "$ns_s/$name_s"
+    } else {
+        name_s
+    }
+}
+
+pub fn ConstantKey.label(k: ConstantKey) -> str {
+    match k {
+        .Keyword { has_ns, ns, name } => ":${fmt_named_u16(has_ns, ns.view_of(), name.view_of())}"
+        .Symbol { has_ns, ns, name } => "'${fmt_named_u16(has_ns, ns.view_of(), name.view_of())}"
+        .Composite { constructor, parts } => {
+            match constructor {
+                .Vector => "vector of ${parts.len()}"
+                .List => "list of ${parts.len()}"
+                .ArrayMap | .HashMap | .LiteralMap => "map of ${parts.len() / 2}"
+                .Set | .CheckedSet | .LiteralSet => "set of ${parts.len()}"
+                .WithMeta => "value with metadata"
+                .Uuid => "uuid"
+            }
+        }
+        .Shape { is_set, keys } => {
+            if is_set { "set shape of ${keys.len()} members" }
+            else { "map shape of ${keys.len()} keys" }
+        }
+        .Method { method, .. } => "method $method of a function"
+    }
+}
+
 pub fn clone_part(p: light_cljs.value_hash.ConstantPart) -> light_cljs.value_hash.ConstantPart {
     match p {
         .Nil => .Nil
@@ -897,6 +929,79 @@ pub struct Emitter {
     pub dev_host_ext_flags: u8
     pub has_dev_keywords: bool
     pub dev_keywords: DevKeywordPool
+    pub has_chunks: bool
+    pub chunks: ChunkState
+}
+
+pub struct ChunkConstantMeta {
+    pub decl_start: u64
+    pub decl_end: u64
+    pub has_method: bool
+    pub method_chunk: light_cljs.chunks.ChunkId
+    pub parts: Vec<u64>
+    pub readers: light_cljs.chunks.Signature
+    pub runtime: light_cljs.runtime_slice.RuntimeRoots
+    pub label: str
+    pub has_first: bool
+    pub first_seq: u64
+    pub first_chunk: light_cljs.chunks.ChunkId
+    pub has_first_site: bool
+    pub first_site: light_cljs.ir.ExprId
+}
+
+pub struct ChunkInitializer {
+    pub parts: Vec<u64>
+    pub runtime: light_cljs.runtime_slice.RuntimeRoots
+}
+
+pub fn ChunkInitializer.empty() -> ChunkInitializer {
+    ChunkInitializer { parts: [], runtime: light_cljs.runtime_slice.RuntimeRoots.new() }
+}
+
+pub struct ChunkState {
+    pub plan: light_cljs.chunks.ChunkPlan
+    pub current: light_cljs.chunks.ChunkId
+    pub loaded: Vec<Vec<bool>>
+    pub task_mode: bool
+    pub constants: Vec<ChunkConstantMeta>
+    pub has_initializer: bool
+    pub initializer: ChunkInitializer
+    pub init_stack: Vec<(bool, ChunkInitializer)>
+    pub runtime: Vec<light_cljs.runtime_slice.RuntimeRoots>
+    pub targets: Vec<(light_cljs.chunks.ChunkId, str)>
+    pub lazy: bool
+    pub constant_reads: u64
+}
+
+pub fn ChunkState.empty() -> ChunkState {
+    ChunkState {
+        plan: light_cljs.chunks.ChunkPlan {
+            roots: []
+            namespace_signatures: []
+            namespace_chunks: []
+            items: []
+            global_chunks: []
+            chunks: []
+        }
+        current: light_cljs.chunks.STARTUP
+        loaded: []
+        task_mode: false
+        constants: []
+        has_initializer: false
+        initializer: ChunkInitializer.empty()
+        init_stack: []
+        runtime: []
+        targets: []
+        lazy: false
+        constant_reads: 0
+    }
+}
+
+pub struct EmittedChunk {
+    pub source: str
+    pub imports: Vec<light_cljs.chunks.ChunkId>
+    pub runtime: light_cljs.runtime_slice.ChunkRuntime
+    pub constants: Vec<light_cljs.runtime_slice.ChunkConstantInput>
 }
 
 // Mode constants for lazy/shared tables: 0=Pending, 1=Shared, 2=Owned, 3=Unit/Sparse
@@ -1548,11 +1653,12 @@ pub fn write_package_import(mut out: std.bytes.Bytes, imp: PackageImport) {
     }
 }
 
-pub fn module_source(imports: [PackageImport], expression: str) -> str {
+pub fn module_source(prog: light_cljs.ir.Program, imports: [PackageImport], expression: str) -> str {
     let out = std.bytes.Bytes.new()
     for i in 0..imports.len() {
         write_package_import(mut out, imports[i])
     }
+    light_cljs.module.export_prefix(prog, mut out)
     let bs: [u8] = expression
     let end = bs.len()
     while end > 0 && (bs[end - 1] == ' ' || bs[end - 1] == '\n' || bs[end - 1] == '\r' || bs[end - 1] == '\t') {
