@@ -1913,10 +1913,10 @@ mod tests {
                 "(() => {{ globalThis.kept = []; for (let i = 0; i < {old}; i++) kept.push(new Array({slots}).fill(1)); globalThis.young = []; for (let i = 0; i < 2000; i++) young.push(new Array(64).fill(i)); return kept.length; }})()"
             ));
             match result {
-                Ok(id) => {
-                    worker.release(id).unwrap();
-                    built += 1;
-                }
+                // Drop the full isolate with its result still rooted. Releasing
+                // the ID enters JavaScript again and can itself exhaust the
+                // heap before this test reaches teardown.
+                Ok(_) => built += 1,
                 Err(error) => {
                     assert!(error.0.contains("memory limit exhausted"), "{error}");
                     exhausted += 1;
