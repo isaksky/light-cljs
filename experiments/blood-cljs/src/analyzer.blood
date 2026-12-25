@@ -321,14 +321,16 @@ priv fn drain_one_pending_located(
     move store: light_cljs.name_index.NameIndexStore
     globals: light_cljs.name_index.NameIndex
     move core_bindings: light_cljs.compiler_reader.CoreBindings
+    move macro_host: light_cljs.macro_host.MacroHost
     mut arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>
     mut all_warnings: Vec<light_cljs.ir.AnalysisWarning>
     locate_warnings: bool
-) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings) fails { LocatedAnalysisError } {
+) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) fails { LocatedAnalysisError } {
     p.analyzer.program = move program
     p.analyzer.globals_store = move store
     p.analyzer.globals = globals
     p.analyzer.core_bindings = move core_bindings
+    p.analyzer.macro_host = move macro_host
     an_drain_deferred(mut p.analyzer)?
     let drained_range = ExprRange { start: p.range.start, end: p.analyzer.program.exprs.len() }
     let prior_w = all_warnings.len()
@@ -348,7 +350,7 @@ priv fn drain_one_pending_located(
     if locate_warnings {
         locate_single_source_warnings(.Some(p.fname), p.source, mut all_warnings, w_start)
     }
-    (move p.analyzer.program, move p.analyzer.globals_store, p.analyzer.globals, move p.analyzer.core_bindings)
+    (move p.analyzer.program, move p.analyzer.globals_store, p.analyzer.globals, move p.analyzer.core_bindings, move p.analyzer.macro_host)
 }
 
 priv fn drain_one_pending(
@@ -357,10 +359,11 @@ priv fn drain_one_pending(
     move store: light_cljs.name_index.NameIndexStore
     globals: light_cljs.name_index.NameIndex
     move core_bindings: light_cljs.compiler_reader.CoreBindings
+    move macro_host: light_cljs.macro_host.MacroHost
     mut arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>
     mut all_warnings: Vec<light_cljs.ir.AnalysisWarning>
-) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings) fails { light_cljs.ir.AnalysisError } {
-    match try drain_one_pending_located(move p, move program, move store, globals, move core_bindings, mut arities, mut all_warnings, true) {
+) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) fails { light_cljs.ir.AnalysisError } {
+    match try drain_one_pending_located(move p, move program, move store, globals, move core_bindings, move macro_host, mut arities, mut all_warnings, true) {
         .Ok(res) => res
         .Err(le) => fail le.error
     }
@@ -526,6 +529,7 @@ pub struct NamespaceAnalysis {
     store: light_cljs.name_index.NameIndexStore
     globals: light_cljs.name_index.NameIndex
     core_bindings: light_cljs.compiler_reader.CoreBindings
+    macro_host: light_cljs.macro_host.MacroHost
     arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>
     pending: Vec<Option<PendingNs>>
     pending_head: u64
@@ -547,6 +551,7 @@ pub fn NamespaceAnalysis.new(
         store: light_cljs.name_index.NameIndexStore.new(),
         globals: light_cljs.name_index.NameIndex.new(),
         core_bindings: light_cljs.compiler_reader.CoreBindings.new(),
+        macro_host: light_cljs.macro_host.MacroHost.new(),
         arities: Map.new(),
         pending: [],
         pending_head: 0,
@@ -574,6 +579,9 @@ pub fn NamespaceAnalysis.analyze_one(
     is_entry_result: bool
 ) -> Vec<LazySiteRef> fails { LocatedAnalysisError } {
     let first_lazy = na.program.lazy_targets.len()
+    if !na.macro_host.macros.is_empty() {
+        while na.drain_front()? is .Some(_) {}
+    }
     let combined_disc = match inp.compile_half {
         .Some(cljc) => {
             let b = std.bytes.Bytes.with_capacity(cljc.source.len() + 1 + inp.source.len())
@@ -610,7 +618,7 @@ pub fn NamespaceAnalysis.analyze_one(
                 || light_cljs.compiler_names.core_macro(r.original)
                 || light_cljs.compiler_names.is_definition_macro(r.ns, r.original)
         } else {
-            match na.store.get_str(na.globals, r.ns, r.original) {
+            na.macro_host.has_macro(r.ns, r.original) || match na.store.get_str(na.globals, r.ns, r.original) {
                 .Some(g) => na.program.globals[g.index].declared
                 .None => false
             }
@@ -744,6 +752,7 @@ pub fn NamespaceAnalysis.analyze_one(
                 ns_scope
             )
             a.assertions_enabled = na.assertions_enabled
+            a.macro_host = std.mem.replace(mut na.macro_host, light_cljs.macro_host.MacroHost.new())
             a.in_namespace_analysis = true
             a.compile_half = true
             a.two_file_active = true
@@ -831,6 +840,7 @@ pub fn NamespaceAnalysis.analyze_one(
                 ns_scope
             )
             a.assertions_enabled = na.assertions_enabled
+            a.macro_host = std.mem.replace(mut na.macro_host, light_cljs.macro_host.MacroHost.new())
             a.in_namespace_analysis = true
             register_namespace_context(mut a)
             let body_roots = skip_ns_header_roots(a.nodes.view_of(), inp.source, rt_prepared.roots.view_of())
@@ -860,6 +870,7 @@ pub fn NamespaceAnalysis.analyze_one(
         na.store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
         na.globals = a.globals
         na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+        na.macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
         fail le
     }
     a.program.namespace_entries.insert(ns_root, inp.name.clone())
@@ -870,6 +881,7 @@ pub fn NamespaceAnalysis.analyze_one(
     na.store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
     na.globals = a.globals
     na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    na.macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
     na.pending.push(.Some(PendingNs {
         analyzer: move a,
         range,
@@ -894,12 +906,14 @@ pub fn NamespaceAnalysis.drain_front(
     let prog_in = std.mem.replace(mut na.program, light_cljs.ir.Program.new())
     let store_in = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
     let cb_in = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
-    let (p2, s2, g2, c2) = drain_one_pending_located(
+    let mh_in = std.mem.replace(mut na.macro_host, light_cljs.macro_host.MacroHost.new())
+    let (p2, s2, g2, c2, m2) = drain_one_pending_located(
         move pn,
         move prog_in,
         move store_in,
         na.globals,
         move cb_in,
+        move mh_in,
         mut na.arities,
         mut na.warnings,
         false
@@ -908,6 +922,7 @@ pub fn NamespaceAnalysis.drain_front(
     na.store = move s2
     na.globals = g2
     na.core_bindings = move c2
+    na.macro_host = move m2
     .Some(lazy_refs_since(na.program, first_lazy))
 }
 
@@ -990,6 +1005,7 @@ pub fn analyze_namespaces(
     let store = light_cljs.name_index.NameIndexStore.new()
     let globals = light_cljs.name_index.NameIndex.new()
     let core_bindings = light_cljs.compiler_reader.CoreBindings.new()
+    let macro_host = light_cljs.macro_host.MacroHost.new()
     let all_warnings: Vec<light_cljs.ir.AnalysisWarning> = []
     let root_exprs: Vec<light_cljs.ir.ExprId> = []
     let arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>> = Map.new()
@@ -998,16 +1014,17 @@ pub fn analyze_namespaces(
 
     for ii in 0..inputs.len() {
         let inp = inputs[ii]
-        if inp.drain_before {
+        if inp.drain_before || !macro_host.macros.is_empty() {
             while pending_head < pending.len() {
                 let slot = std.mem.replace(mut pending[pending_head], .None)
                 pending_head += 1
                 if slot is .Some(pn) {
-                    let (p2, s2, g2, c2) = drain_one_pending(move pn, move program, move store, globals, move core_bindings, mut arities, mut all_warnings)?
+                    let (p2, s2, g2, c2, m2) = drain_one_pending(move pn, move program, move store, globals, move core_bindings, move macro_host, mut arities, mut all_warnings)?
                     program = move p2
                     store = move s2
                     globals = g2
                     core_bindings = move c2
+                    macro_host = move m2
                 }
             }
         }
@@ -1055,7 +1072,7 @@ pub fn analyze_namespaces(
                     || light_cljs.compiler_names.core_macro(r.original)
                     || light_cljs.compiler_names.is_definition_macro(r.ns, r.original)
             } else {
-                match store.get_str(globals, r.ns, r.original) {
+                macro_host.has_macro(r.ns, r.original) || match store.get_str(globals, r.ns, r.original) {
                     .Some(g) => program.globals[g.index].declared
                     .None => false
                 }
@@ -1111,6 +1128,7 @@ pub fn analyze_namespaces(
         for k in start_idx..prepared.roots.len() { body_roots.push(prepared.roots[k]) }
         let ctx: light_cljs.ir.ExprContext = if ii + 1 == inputs.len() { .Return } else { .Discard }
         register_namespace_context(mut a)
+        a.macro_host = std.mem.replace(mut macro_host, light_cljs.macro_host.MacroHost.new())
         a.in_namespace_analysis = true
         let ns_root = an_body(mut a, body_roots, light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)?
         an_read_discards_before(mut a, inp.source.len())?
@@ -1121,6 +1139,7 @@ pub fn analyze_namespaces(
         store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
         globals = a.globals
         core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+        macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
         let fname = inp.resolution.source_name.clone() ?? inp.name.clone()
         // Push pending namespace and drain once past `DRAIN_LAG` (matching `src/analyzer.rs:4894`).
         pending.push(.Some(PendingNs {
@@ -1133,11 +1152,12 @@ pub fn analyze_namespaces(
             let slot = std.mem.replace(mut pending[pending_head], .None)
             pending_head += 1
             if slot is .Some(pn) {
-                let (p2, s2, g2, c2) = drain_one_pending(move pn, move program, move store, globals, move core_bindings, mut arities, mut all_warnings)?
+                let (p2, s2, g2, c2, m2) = drain_one_pending(move pn, move program, move store, globals, move core_bindings, move macro_host, mut arities, mut all_warnings)?
                 program = move p2
                 store = move s2
                 globals = g2
                 core_bindings = move c2
+                macro_host = move m2
             }
         }
     }
@@ -1145,11 +1165,12 @@ pub fn analyze_namespaces(
         let slot = std.mem.replace(mut pending[pending_head], .None)
         pending_head += 1
         if slot is .Some(pn) {
-            let (p2, s2, g2, c2) = drain_one_pending(move pn, move program, move store, globals, move core_bindings, mut arities, mut all_warnings)?
+            let (p2, s2, g2, c2, m2) = drain_one_pending(move pn, move program, move store, globals, move core_bindings, move macro_host, mut arities, mut all_warnings)?
             program = move p2
             store = move s2
             globals = g2
             core_bindings = move c2
+            macro_host = move m2
         }
     }
     sort_warnings(mut all_warnings)
@@ -1177,6 +1198,7 @@ pub struct InteractiveState {
     pub record_constructors: Set<light_cljs.ir.GlobalId>
     pub record_fields: Map<light_cljs.ir.GlobalId, u64>
     pub core_bindings: light_cljs.compiler_reader.CoreBindings
+    pub macro_host: light_cljs.macro_host.MacroHost
     pub scope_counter: u64
 }
 
@@ -1190,6 +1212,7 @@ pub fn InteractiveState.new() -> InteractiveState {
         record_constructors: Set.new()
         record_fields: Map.new()
         core_bindings: light_cljs.compiler_reader.CoreBindings.new()
+        macro_host: light_cljs.macro_host.MacroHost.new()
         scope_counter: 0
     }
 }
@@ -1313,6 +1336,7 @@ pub fn analyze_interactive_step(
     )
     a.assertions_enabled = assertions_enabled
     a.record_fields = clone_record_fields_map(state.record_fields)
+    a.macro_host = std.mem.replace(mut state.macro_host, light_cljs.macro_host.MacroHost.new())
     register_namespace_context(mut a)
     let root_res: Result<light_cljs.ir.ExprId, light_cljs.ir.AnalysisError> = try {
         let root = an_body(mut a, prepared.roots, light_cljs.tokenizer.Span { start: 0, end: source.len() }, .Return)?
@@ -1325,6 +1349,7 @@ pub fn analyze_interactive_step(
     }
     state.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     state.globals_store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
+    state.macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
     let root = match root_res {
         .Ok(r) => r
         .Err(err) => {

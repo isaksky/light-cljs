@@ -570,6 +570,19 @@ pub fn emit_interactive_unit(
     out
 }
 
+pub fn emit_interactive_expr(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    entry: light_cljs.ir.ExprId
+) -> str {
+    let det = NamespaceRegistration.new()
+    let inter = Interactive.empty()
+    inter.entry = .Some(entry)
+    let (out, _, _) = emit_js_mode(prog, manifest, tr, Application.empty(prog), true, "__lightInteractiveRuntime", false, true, inter, false, false, false, false, mut det, false)
+    out
+}
+
 pub fn emit_namespace_registration(
     prog: light_cljs.ir.Program
     manifest: light_cljs.runtime_manifest.RuntimeManifest

@@ -472,12 +472,7 @@ priv fn an_intrinsic_form(
 ) -> Option<light_cljs.ir.ExprId> fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
     match intrinsic {
-        "defmacro" => {
-            if !a.top_level {
-                fail an_error(a, id, .InvalidForm("defmacro declarations must appear at top level"))
-            }
-            fail an_error(a, op_nid, .Unsupported("user defmacro requires compile-time JS engine"))
-        },
+        "defmacro" => .Some(an_defmacro_form(mut a, id, context)?),
         "delay" | "lazy-seq" => .Some(an_deferred_form(mut a, id, args, context, intrinsic == "delay")?),
         "defonce" => .Some(an_definition(mut a, id, args, context, true)?),
         "goog-define" => .Some(an_goog_define(mut a, id, args, context)?),
@@ -771,6 +766,107 @@ priv fn an_expand_seed_macro(
     .Some(light_cljs.compiler_data.Form.from_expansion(move arena, d_out, form, name_obj))
 }
 
+priv fn an_resolve_user_macro(a: Analyzer, op_name: str) -> Option<(str, str)> {
+    match an_split_once_byte(op_name, '/') {
+        .Some((q, m)) => {
+            let tns = an_alias_target(a, q)
+            if a.macro_host.has_macro(tns, m) {
+                .Some((move tns, move m))
+            } else {
+                .None
+            }
+        }
+        .None => {
+            if a.macro_host.has_macro(a.ns, op_name) {
+                return .Some((a.ns.clone(), op_name.clone()))
+            }
+            if an_find_refer(a, op_name) is .Some(r) {
+                if a.macro_host.has_macro(r.ns, r.original) {
+                    return .Some((r.ns.clone(), r.original.clone()))
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn an_build_macro_env(
+    a: Analyzer
+    context: light_cljs.ir.ExprContext
+) -> (light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId) {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let seen: Map<str, bool> = Map.new()
+    let local_pairs: Vec<light_cljs.compiler_data.DatumId> = []
+    for si in 0..a.scopes.len() {
+        for li in 0..a.scopes[si].len() {
+            let lid = a.scopes[si][li]
+            let nm = a.program.locals[lid.index].name
+            if !seen.contains(nm) {
+                seen.insert(nm.clone(), true)
+                let sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, nm))
+                let name_kw = arena.keyword(light_cljs.compiler_data.Name.new(.None, "name"))
+                let val_sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, nm))
+                let info_map = arena.map([name_kw, val_sym])
+                local_pairs.push(sym)
+                local_pairs.push(info_map)
+            }
+        }
+    }
+    let locals_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "locals"))
+    let locals_m = arena.map(move local_pairs)
+    let ns_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "ns"))
+    let name_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "name"))
+    let ns_sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, a.ns))
+    let ns_m = arena.map([name_k, ns_sym])
+    let ctx_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "context"))
+    let ctx_name = match context {
+        .Value => "expr"
+        .Discard => "statement"
+        .Return => "return"
+    }
+    let ctx_v = arena.keyword(light_cljs.compiler_data.Name.new(.None, ctx_name))
+    let env_id = arena.map([locals_k, locals_m, ns_k, ns_m, ctx_k, ctx_v])
+    (move arena, env_id)
+}
+
+priv fn an_defmacro_form(
+    mut a: Analyzer
+    id: light_cljs.parser.NodeId
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+    if !a.top_level {
+        fail an_error(a, id, .InvalidForm("defmacro declarations must appear at top level"))
+    }
+    let sp = a.nodes[id.index].span
+    let form = match try an_compiler_read_form(mut a, id) {
+        .Ok(f) => move f
+        .Err(e) => fail an_error(a, id, .MacroExpansion("while reading defmacro: ${e.message}"))
+    }
+    let lowering = match try light_cljs.compiler_binding_macros.lower_defmacro_declaration(form) {
+        .Ok(l) => move l
+        .Err(e) => fail an_error(a, id, .MacroExpansion(e.message))
+    }
+    if !a.deferred.is_empty() && !a.deferred_unit {
+        match try an_drain_deferred(mut a) {
+            .Ok(_) => ()
+            .Err(le) => fail le.error
+        }
+    }
+    let fn_nid = an_import_form(mut a, move lowering.function)?
+    let prev_top = a.top_level
+    a.top_level = false
+    let fn_res = try an_form(mut a, fn_nid, .Value)
+    a.top_level = prev_top
+    let fn_expr = fn_res?
+    let mkey = "${a.ns}/${lowering.name}"
+    match a.macro_host.register_macro(mkey, a.program, fn_expr) {
+        .Ok(_) => ()
+        .Err(msg) => fail an_error(a, id, .MacroExpansion(msg))
+    }
+    let _ = a.macro_names.insert(lowering.name.clone())
+    an_push(mut a, .Nil, sp, context)
+}
+
 priv fn an_expand_quoted_source(
     mut a: Analyzer,
     call: light_cljs.parser.NodeId,
@@ -830,42 +926,62 @@ priv fn an_expand_quoted_source(
             _ => .None
         }
         let .Some(hname) = head_sym else { break }
-        let target: str = match an_split_once_byte(hname, '/') {
-            .Some((q, m)) => if an_is_core_alias(a, q) { "cljs.core/$m" } else { hname }
-            .None => match an_find_refer(a, hname) {
-                .Some(r) => if r.ns == "cljs.core" { "cljs.core/${r.original}" } else { hname }
-                .None => hname
-            }
-        }
-        let shadowed = a.source_values.contains(hname) || an_global_declared(a, a.ns, hname) || an_excluded(a, hname)
-        let .Some(cname) = an_core_macro_name(a, target, shadowed) else { break }
-        let next_opt: Option<light_cljs.compiler_data.Form> = if is_seed_macro(cname) {
-            an_expand_seed_macro(mut a, cur, cname)?
-        } else if light_cljs.native_core_macros.is_native(cname) {
-            let ea = cur.arena.clone()
-            let ed = cur.data[cur.root.index]
-            match light_cljs.native_core_macros.expand(mut ea, cname, ed, a.ns, mut a.native_gs) {
-                .Some(out_d) => {
-                    let fixed = apply_native_arguments(mut ea, ed, out_d)
-                    .Some(light_cljs.compiler_data.Form.from_expansion(move ea, fixed, cur, light_cljs.compiler_data.Name.new(.Some("cljs.core"), cname)))
+        if an_lookup(a, hname).is_some() { break }
+        let user_m = an_resolve_user_macro(a, hname)
+        let next_opt: Option<light_cljs.compiler_data.Form> = if user_m is .Some((m_ns, m_name)) {
+            if !a.deferred.is_empty() && !a.deferred_unit {
+                match try an_drain_deferred(mut a) {
+                    .Ok(_) => ()
+                    .Err(le) => fail le.error
                 }
-                .None => .None
+            }
+            let (env_arena, env_id) = an_build_macro_env(a, .Value)
+            match a.macro_host.expand_macro("$m_ns/$m_name", a.program, cur, env_arena, env_id) {
+                .Ok(exp) => .Some(move exp)
+                .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $hname: $msg"), span: sp }
             }
         } else {
-            .None
+            let target: str = match an_split_once_byte(hname, '/') {
+                .Some((q, m)) => if an_is_core_alias(a, q) { "cljs.core/$m" } else { hname }
+                .None => match an_find_refer(a, hname) {
+                    .Some(r) => if r.ns == "cljs.core" { "cljs.core/${r.original}" } else { hname }
+                    .None => hname
+                }
+            }
+            let shadowed = a.source_values.contains(hname) || an_global_declared(a, a.ns, hname) || an_excluded(a, hname)
+            let .Some(cname) = an_core_macro_name(a, target, shadowed) else { break }
+            if is_seed_macro(cname) {
+                an_expand_seed_macro(mut a, cur, cname)?
+            } else if light_cljs.native_core_macros.is_native(cname) {
+                let ea = cur.arena.clone()
+                let ed = cur.data[cur.root.index]
+                match light_cljs.native_core_macros.expand(mut ea, cname, ed, a.ns, mut a.native_gs) {
+                    .Some(out_d) => {
+                        let fixed = apply_native_arguments(mut ea, ed, out_d)
+                        .Some(light_cljs.compiler_data.Form.from_expansion(move ea, fixed, cur, light_cljs.compiler_data.Name.new(.Some("cljs.core"), cname)))
+                    }
+                    .None => .None
+                }
+            } else {
+                .None
+            }
         }
         let .Some(nxt) = next_opt else { break }
         cur = move nxt
         if op == "macroexpand-1" { break }
     }
-    .Some(an_import_form(mut a, move cur)?)
+    let q_arena = cur.arena.clone()
+    let q_sym = q_arena.symbol(light_cljs.compiler_data.Name.new(.None, "quote"))
+    let q_list = q_arena.list([q_sym, cur.data[cur.root.index]])
+    let wrapped = light_cljs.compiler_data.Form.from_expansion(move q_arena, q_list, cur, light_cljs.compiler_data.Name.new(.Some("cljs.core"), op))
+    .Some(an_import_form(mut a, move wrapped)?)
 }
 
 priv fn an_expand_macro(
     mut a: Analyzer,
     call: light_cljs.parser.NodeId,
     op_nid: light_cljs.parser.NodeId,
-    _context: light_cljs.ir.ExprContext
+    context: light_cljs.ir.ExprContext
 ) -> Option<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
     match a.nodes[op_nid.index].kind {
         .Symbol => ()
@@ -898,6 +1014,28 @@ priv fn an_expand_macro(
                 return .Some(expanded)
             }
         }
+    }
+    if an_resolve_user_macro(a, name) is .Some((m_ns, m_name)) {
+        if an_expansion_depth_exceeded(a, a.macro_depth) {
+            fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: compiler macro expansion depth limit exceeded"), span: call_sp }
+        }
+        if !a.deferred.is_empty() && !a.deferred_unit {
+            match try an_drain_deferred(mut a) {
+                .Ok(_) => ()
+                .Err(le) => fail le.error
+            }
+        }
+        an_check_compiler_sets(mut a, call)?
+        let form = match try an_compiler_read_form(mut a, call) {
+            .Ok(f) => f
+            .Err(e) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: ${e.message}"), span: call_sp }
+        }
+        let (env_arena, env_id) = an_build_macro_env(a, context)
+        let expanded = match a.macro_host.expand_macro("$m_ns/$m_name", a.program, form, env_arena, env_id) {
+            .Ok(f) => move f
+            .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: $msg"), span: call_sp }
+        }
+        return .Some(an_import_form(mut a, move expanded)?)
     }
     let .Some(core_name) = an_core_macro_name(a, target, shadow_core) else {
         return .None

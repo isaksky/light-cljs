@@ -1,0 +1,73 @@
+namespace light_cljs.stage7p_cli
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn build_macro_bench_src() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(r"(defmacro add-scaled [a b] `(+ (* ~a 3) ~b))")
+    b.push_str("\n(+")
+    for k in 0..50u64 {
+        b.push_str(" (add-scaled $k 1)")
+    }
+    b.push_str(")\n")
+    b.to_str() ?? ""
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let src = build_macro_bench_src()
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let t0 = std.sys.Clock.now()
+    let tree = match try light_cljs.parser.parse(src) {
+        .Ok(t) => move t
+        .Err(e) => {
+            std.sys.Stdio.eprintln("macro bench parse failed: ${e.kind}")
+            return 1
+        }
+    }
+    let ares = match try light_cljs.analyzer.analyze_with_warnings(src, tree, light_cljs.analyzer.default_options(), .Some(1), true) {
+        .Ok(a) => move a
+        .Err(e) => {
+            std.sys.Stdio.eprintln("macro bench analyze failed: ${e.kind}")
+            return 1
+        }
+    }
+    let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js = prepared.emit_js_ctx(ctx)
+    let (h, res) = bbp.vm.eval_core.eval_js(js, 100000000)
+    let dt = std.sys.Clock.now() - t0
+    if res.status != .Returned {
+        std.sys.Stdio.eprintln("macro bench failed: ${res.status} ${res.fault}")
+        return 1
+    }
+    let chk = bbp.vm.eval_core.to_number(h, res.value).to_i64()
+    out.push_str("bench macro-50x ms=")
+    push_ms(mut out, dt)
+    out.push_str(" checksum=$chk\n")
+    write_stdout(out)
+}
+
+pub fn run_stage7p_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let cmd = args[0].clone()
+    if cmd == "stage7p-bench" { return cmd_bench() }
+    std.sys.Stdio.eprintln("unknown stage7p command: $cmd")
+    2
+}

@@ -264,6 +264,7 @@ priv struct Analyzer {
     assertions_enabled: bool
     macro_names: Set<str>
     source_values: Set<str>
+    macro_host: light_cljs.macro_host.MacroHost
     bootstrap_seed: bool
     compile_half: bool
     two_file_active: bool
@@ -416,6 +417,7 @@ priv fn new_analyzer(
         assertions_enabled: true,
         macro_names: Set.new(),
         source_values: Set.new(),
+        macro_host: light_cljs.macro_host.MacroHost.new(),
         bootstrap_seed: false,
         compile_half: false,
         two_file_active: false,

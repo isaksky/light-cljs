@@ -618,6 +618,7 @@ priv fn ReplSession.eval_form_internal(
     let res = s.vm.eval_script(call_js, FORM_STEP_LIMIT)
     match res.status {
         .Returned => {
+            s.state.macro_host.queue_program_defs(ares.program, s.manifest, s.terse)
             let printed = if commit_repl_history {
                 match s.commit_value(res.value) {
                     .Ok(p) => move p
@@ -658,4 +659,50 @@ pub fn ReplSession.eval_form_text(
     col_no: u64
 ) -> ReplStepOutput needs { std.sys.Fs } {
     s.eval_form_internal(file_name, form_src, line_no, col_no, true)
+}
+
+pub fn ReplSession.set_script_context(mut s: ReplSession, file_name: str, args: [str]) {
+    let f_lit = js_str_literal(file_name)
+    let arr_b = std.bytes.Bytes.new()
+    arr_b.push_byte('[')
+    for i in 0..args.len() {
+        if i > 0 { arr_b.push_byte(',') }
+        light_cljs.source_map.json_string_into(mut arr_b, args[i])
+    }
+    arr_b.push_byte(']')
+    let a_lit = arr_b.to_str() ?? "[]"
+    let _ = s.vm.eval_script("globalThis.__lightRt.core.sourceFile = $f_lit; globalThis.__lightRt.core.commandLineArgs = globalThis.__lightRt.listFromArray($a_lit); null;", FORM_STEP_LIMIT)
+}
+
+pub fn ReplSession.eval_script_source(
+    mut s: ReplSession
+    file_name: str
+    src: str
+) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Fs } {
+    let bytes: [u8] = src
+    let parser = light_cljs.parser.Parser.new().retaining_discards()
+    let lines = light_cljs.parser.LineIndex.new(src)
+    let spans: Vec<light_cljs.tokenizer.Span> = []
+    loop {
+        match try parser.read_form(bytes) {
+            .Ok(.Some(id)) => spans.push(parser.nodes[id.index].span)
+            .Ok(.None) => break
+            .Err(e) => return .Err(fmt_diag(file_name, 1, 1, e.message(), e.span.start, e.span.end))
+        }
+    }
+    let out_bytes: Vec<u8> = []
+    let err_bytes: Vec<u8> = []
+    let last_printed = "nil"
+    for sp in spans {
+        let fsrc = node_slice(src, sp)
+        let (ln, col) = lines.line_column(sp.start) ?? (1, 1)
+        let step = s.eval_form_internal(file_name, fsrc, ln, col, true)
+        append_buf(mut out_bytes, step.stdout_bytes.view_of())
+        append_buf(mut err_bytes, step.stderr_bytes.view_of())
+        if !step.ok {
+            return .Err(move step.error)
+        }
+        last_printed = move step.printed
+    }
+    .Ok((move out_bytes, move err_bytes, move last_printed))
 }

@@ -1,0 +1,84 @@
+namespace bbp.vm.stage7p_tests
+
+test "stage7p MacroHost datum_to_vm_desc roundtrip" {
+    let (h, _) = bbp.vm.eval_core.eval_js("null;", 1000)
+    let a = light_cljs.compiler_data.DatumArena.new()
+    let k_sym = a.symbol(light_cljs.compiler_data.Name.new(.Some("my.ns"), "foo"))
+    let k_kw = a.keyword(light_cljs.compiler_data.Name.new(.None, "bar"))
+    let s_id = a.string(light_cljs.compiler_data.utf8_to_utf16("hello"))
+    let i_id = a.integer(42)
+    let f_id = a.double(3.5)
+    let b_id = a.boolean(true)
+    let n_id = a.nil()
+    let rx_p = a.string(light_cljs.compiler_data.utf8_to_utf16("ab+c"))
+    let rx_id = a.compiler_literal(.Regex, rx_p)
+    let meta_id = a.map([a.keyword(light_cljs.compiler_data.Name.new(.None, "tag")), a.symbol(light_cljs.compiler_data.Name.new(.None, "number"))])
+    let v_id = a.with_meta(a.vector([k_sym, k_kw, s_id, i_id, f_id, b_id, n_id, rx_id]), meta_id) ?? a.nil()
+    let root_id = a.list([v_id, a.set([i_id])])
+
+    let vm_v = light_cljs.macro_host.datum_to_vm_desc(mut h, a, root_id)
+    let a2 = light_cljs.compiler_data.DatumArena.new()
+    let .Ok(out_id) = light_cljs.macro_host.vm_desc_to_datum(h, vm_v, mut a2) else {
+        assert false
+        return
+    }
+    match a2.entries[out_id.index].kind {
+        .List(cs) => {
+            assert cs.len() == 2
+            assert a2.entries[cs[0].index].metadata.is_some()
+            match a2.entries[cs[0].index].kind {
+                .Vector(vs) => {
+                    assert vs.len() == 8
+                    match a2.entries[vs[0].index].kind { .Symbol(_) => (), _ => assert false }
+                    match a2.entries[vs[1].index].kind { .Keyword(_) => (), _ => assert false }
+                    match a2.entries[vs[2].index].kind { .String(_) => (), _ => assert false }
+                    match a2.entries[vs[3].index].kind { .Integer(42) => (), _ => assert false }
+                    match a2.entries[vs[4].index].kind { .Double(x) => assert x == 3.5, _ => assert false }
+                    match a2.entries[vs[5].index].kind { .Boolean(true) => (), _ => assert false }
+                    match a2.entries[vs[6].index].kind { .Nil => (), _ => assert false }
+                    match a2.entries[vs[7].index].kind { .CompilerLiteral { kind: .Regex, .. } => (), _ => assert false }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "stage7p analyzer expands user defmacro into advanced JS" {
+    let src = r"(defn scale [n] (* n 10)) (defmacro twice [x] `(+ ~x ~x)) (defmacro scaled [a b] `(+ ~(scale 3) (twice ~a) ~b)) (defmacro env-info [x] `(vector ~(contains? (:locals &env) 'a) '~(:name (:ns &env)) '~(first &form) ~x)) (let [a 1] [(scaled 4 5) (env-info 9)])"
+    let tree = light_cljs.parser.parse(src)?
+    let ares = light_cljs.analyzer.analyze_with_warnings(src, tree, light_cljs.analyzer.default_options(), .Some(1), true)?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js = prepared.emit_js_ctx(ctx)
+    let wrapped = "(() => { const v = $js; return JSON.stringify(v); })();"
+    let (h, res) = bbp.vm.eval_core.eval_js(wrapped, 100000000)
+    assert res.status == .Returned
+    let s = h.str_as_utf8(res.value)
+    assert s.contains("43")
+    assert s.contains("true")
+    assert s.contains("env-info")
+}
+
+test "stage7p ReplSession supports defmacro, helper, redefinition, macroexpand-1" {
+    provide { std.sys.MemFs } {
+        let opts = light_cljs.eval_cli.EvalCliOptions.new(true)
+        let .Ok(s) = light_cljs.repl_session.ReplSession.new(opts, []) else {
+            assert false
+            return
+        }
+        let r0 = s.eval_form_text("<stdin>.cljc", "(defn f [n] (+ n 1))", 1, 1)
+        assert r0.ok
+        let r1 = s.eval_form_text("<stdin>.cljc", "(defmacro m [x] `(+ ~(f 9) ~x))", 2, 1)
+        assert r1.ok && r1.printed == "nil"
+        let r2 = s.eval_form_text("<stdin>.cljc", "(m 5)", 3, 1)
+        assert r2.ok && r2.printed == "15"
+        let r3 = s.eval_form_text("<stdin>.cljc", "(macroexpand-1 '(m 5))", 4, 1)
+        assert r3.ok && r3.printed == "(cljs.core/+ 10 5)"
+        let r4 = s.eval_form_text("<stdin>.cljc", "(defmacro m [x] `(* ~(f 9) ~x))", 5, 1)
+        assert r4.ok && r4.printed == "nil"
+        let r5 = s.eval_form_text("<stdin>.cljc", "(m 5)", 6, 1)
+        assert r5.ok && r5.printed == "50"
+    }
+}

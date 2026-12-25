@@ -1,0 +1,430 @@
+namespace light_cljs.macro_host
+
+// Pure-Blood compile-time MacroHost backed by a lazily booted `SessionVm`
+// running `dev_runtime_source()`. Bridges `DatumArena` <-> `VmHeap` directly
+// via compact tagged array descriptors (zero JSON escaping overhead).
+
+const BOOT_STEP_LIMIT: i64 = 200000000
+const MACRO_STEP_LIMIT: i64 = 100000000
+
+pub struct MacroHost {
+    booted: bool
+    vm: bbp.vm.eval_core.SessionVm
+    manifest: Option<light_cljs.runtime_manifest.RuntimeManifest>
+    terse: Option<light_cljs.terse.TerseRuntime>
+    pub macros: Set<str>
+    synced_defs: Map<str, u64>
+    pending_units: Vec<str>
+}
+
+pub fn MacroHost.new() -> MacroHost {
+    MacroHost {
+        booted: false
+        vm: bbp.vm.eval_core.SessionVm.new()
+        manifest: .None
+        terse: .None
+        macros: Set.new()
+        synced_defs: Map.new()
+        pending_units: []
+    }
+}
+
+pub fn MacroHost.queue_program_defs(
+    mut mh: MacroHost
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+) {
+    for ei in 0..prog.exprs.len() {
+        let sync_gid: Option<light_cljs.ir.GlobalId> = match prog.exprs[ei].kind {
+            .Def { global, init: .Some(_), .. } => .Some(global)
+            .DefType { global, .. } => .Some(global)
+            .DefProtocol { global, .. } => .Some(global)
+            _ => .None
+        }
+        let .Some(gid) = sync_gid else { continue }
+        if gid.index >= prog.globals.len() { continue }
+        let g = prog.globals[gid.index]
+        if g.name == "<entry value>" || g.name.contains(".") { continue }
+        let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: ei })
+        mh.pending_units.push(move unit)
+    }
+}
+
+priv fn MacroHost.flush_pending_units(mut mh: MacroHost) -> Result<(), str> {
+    if mh.pending_units.is_empty() {
+        return .Ok(())
+    }
+    let units = std.mem.replace(mut mh.pending_units, [])
+    for i in 0..units.len() {
+        let unit = units[i]
+        let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+        if res.status != .Returned {
+            return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn MacroHost.has_macro(mh: MacroHost, ns: str, name: str) -> bool {
+    mh.macros.contains("$ns/$name")
+}
+
+priv fn js_str_literal(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    light_cljs.source_map.json_string_into(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn split_macro_key(key: str) -> (str, str) {
+    let bs: [u8] = key
+    let slash: Option<u64> = for i in 0..bs.len() {
+        if bs[i] == '/' { break .Some(i) }
+    } else { .None }
+    match slash {
+        .Some(pos) => (key[0..pos].clone(), key[(pos + 1)..key.len()].clone())
+        .None => ("cljs.core", key.clone())
+    }
+}
+
+priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
+    if mh.booted {
+        return .Ok(())
+    }
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let boot = "globalThis.__lightRt = $rt_src; null;"
+    let r0 = mh.vm.eval_script(boot, BOOT_STEP_LIMIT)
+    if r0.status != .Returned {
+        let msg = if r0.status == .Thrown {
+            bbp.vm.eval_core.to_str_utf8(mh.vm.heap, r0.value)
+        } else {
+            "VM fault during macro host boot: ${r0.fault}"
+        }
+        return .Err(move msg)
+    }
+    let bridge_b = std.bytes.Bytes.new()
+    bridge_b.push_str(r"const r = globalThis.__lightRt; ")
+    bridge_b.push_str(r"const mh = { macros: Object.create(null) }; ")
+    bridge_b.push_str(r"mh.fromDesc = function(d) { ")
+    bridge_b.push_str(r"const t = d[0]; ")
+    bridge_b.push_str(r"if (t === 0) return null; ")
+    bridge_b.push_str(r"if (t === 1 || t === 2 || t === 3) return d[1]; ")
+    bridge_b.push_str(r"if (t === 4) return r.symbol(d[1], d[2]); ")
+    bridge_b.push_str(r"if (t === 5) return r.keyword(d[1], d[2]); ")
+    bridge_b.push_str(r"if (t === 6) return r.listFromArray(d[1].map(x => mh.fromDesc(x))); ")
+    bridge_b.push_str(r"if (t === 7) return r.vectorFromArray(d[1].map(x => mh.fromDesc(x))); ")
+    bridge_b.push_str(r"if (t === 8) return r.mapFromArray(d[1].map(x => mh.fromDesc(x))); ")
+    bridge_b.push_str(r"if (t === 9) return r.setFromArray(d[1].map(x => mh.fromDesc(x))); ")
+    bridge_b.push_str(r"if (t === 10) return r.core.withMeta(mh.fromDesc(d[2]), mh.fromDesc(d[1])); ")
+    bridge_b.push_str(r"if (t === 11) return r.core.rePattern(d[1]); ")
+    bridge_b.push_str(r"throw new Error('unknown macro descriptor tag: ' + t); }; ")
+    bridge_b.push_str(r"mh.toDesc = function(v, depth) { ")
+    bridge_b.push_str(r"if (depth > 256) throw new Error('macro output nesting limit exceeded'); ")
+    bridge_b.push_str(r"if (v == null) return [0]; ")
+    bridge_b.push_str(r"const tv = typeof v; ")
+    bridge_b.push_str(r"if (tv === 'boolean') return [1, v]; ")
+    bridge_b.push_str(r"if (tv === 'number') return [2, v]; ")
+    bridge_b.push_str(r"if (tv === 'string') return [3, v]; ")
+    bridge_b.push_str(r"if (v instanceof RegExp) return [11, v.source]; ")
+    bridge_b.push_str(r"const info = r.inspect(v); ")
+    bridge_b.push_str(r"if (!info) throw new Error('unsupported macro result: ' + String(v)); ")
+    bridge_b.push_str(r"let inner; ")
+    bridge_b.push_str(r"if (info.kind === 'symbol') inner = [4, info.namespace, info.name]; ")
+    bridge_b.push_str(r"else if (info.kind === 'keyword') inner = [5, info.namespace, info.name]; ")
+    bridge_b.push_str(r"else if (info.kind === 'list' || info.kind === 'seq') inner = [6, info.items.map(x => mh.toDesc(x, depth + 1))]; ")
+    bridge_b.push_str(r"else if (info.kind === 'vector') inner = [7, info.items.map(x => mh.toDesc(x, depth + 1))]; ")
+    bridge_b.push_str(r"else if (info.kind === 'map') { const flat = []; for (const p of info.entries) { flat.push(mh.toDesc(p[0], depth + 1), mh.toDesc(p[1], depth + 1)); } inner = [8, flat]; } ")
+    bridge_b.push_str(r"else if (info.kind === 'set') inner = [9, info.items.map(x => mh.toDesc(x, depth + 1))]; ")
+    bridge_b.push_str(r"else throw new Error('unsupported macro result kind: ' + info.kind); ")
+    bridge_b.push_str(r"if (info.kind !== 'keyword') { const m = r.core.meta(v); if (m != null) return [10, mh.toDesc(m, depth + 1), inner]; } ")
+    bridge_b.push_str(r"return inner; }; ")
+    bridge_b.push_str(r"mh.invoke = function(key, formDesc, envDesc) { ")
+    bridge_b.push_str(r"const f = mh.macros[key]; if (!f) throw new Error('missing macro: ' + key); ")
+    bridge_b.push_str(r"const formVal = mh.fromDesc(formDesc); ")
+    bridge_b.push_str(r"const envVal = mh.fromDesc(envDesc); ")
+    bridge_b.push_str(r"const items = r.inspect(formVal).items; ")
+    bridge_b.push_str(r"const args = [formVal, envVal]; for (let i = 1; i < items.length; i++) args.push(items[i]); ")
+    bridge_b.push_str(r"const out = f.apply(null, args); ")
+    bridge_b.push_str(r"return mh.toDesc(out, 0); }; ")
+    bridge_b.push_str(r"globalThis.__lightMacroHost = mh; null;")
+    let bridge_js = bridge_b.to_str() ?? "null;"
+    let r1 = mh.vm.eval_script(bridge_js, MACRO_STEP_LIMIT)
+    if r1.status != .Returned {
+        let msg = if r1.status == .Thrown {
+            bbp.vm.eval_core.to_str_utf8(mh.vm.heap, r1.value)
+        } else {
+            "VM fault during macro host bridge init: ${r1.fault}"
+        }
+        return .Err(move msg)
+    }
+    mh.manifest = .Some(light_cljs.runtime_manifest.RuntimeManifest.embedded())
+    mh.terse = .Some(light_cljs.terse.TerseRuntime.embedded())
+    mh.booted = true
+    .Ok(())
+}
+
+priv fn push_arr(mut h: bbp.vm.eval_core.VmHeap, move elems: Vec<bbp.vm.value.Value>) -> bbp.vm.value.Value {
+    let oid = h.alloc_obj(.Array, .Some(h.arr_proto))
+    h.objs[oid.to_u64()].elems = move elems
+    bbp.vm.value.object(oid.to_i64())
+}
+
+priv fn opt_u16_to_vm(mut h: bbp.vm.eval_core.VmHeap, opt: Option<Vec<u16>>) -> bbp.vm.value.Value {
+    match opt {
+        .Some(u) => h.intern_u16(u)
+        .None => bbp.vm.value.js_null()
+    }
+}
+
+pub fn datum_to_vm_desc(
+    mut h: bbp.vm.eval_core.VmHeap
+    arena: light_cljs.compiler_data.DatumArena
+    id: light_cljs.compiler_data.DatumId
+) -> bbp.vm.value.Value {
+    let entry = arena.entries[id.index]
+    let inner = match entry.kind {
+        .Nil => push_arr(mut h, [bbp.vm.value.number(0.0f64)])
+        .Boolean(b) => push_arr(mut h, [bbp.vm.value.number(1.0f64), bbp.vm.value.boolean(b)])
+        .Integer(n) => push_arr(mut h, [bbp.vm.value.number(2.0f64), bbp.vm.value.number(n.to_f64())])
+        .Double(x) => push_arr(mut h, [bbp.vm.value.number(2.0f64), bbp.vm.value.number(x)])
+        .Ratio { numerator, denominator } => {
+            let v = numerator.to_f64() / denominator.to_f64()
+            push_arr(mut h, [bbp.vm.value.number(2.0f64), bbp.vm.value.number(v)])
+        }
+        .Character(c) => {
+            let ch: [u16] = [c]
+            let sv = h.intern_u16(ch)
+            push_arr(mut h, [bbp.vm.value.number(3.0f64), sv])
+        }
+        .String(u) => {
+            let sv = h.intern_u16(u)
+            push_arr(mut h, [bbp.vm.value.number(3.0f64), sv])
+        }
+        .Symbol(n) => {
+            let ns_v = opt_u16_to_vm(mut h, n.ns)
+            let nm_v = h.intern_u16(n.name)
+            push_arr(mut h, [bbp.vm.value.number(4.0f64), ns_v, nm_v])
+        }
+        .Keyword(n) => {
+            let ns_v = opt_u16_to_vm(mut h, n.ns)
+            let nm_v = h.intern_u16(n.name)
+            push_arr(mut h, [bbp.vm.value.number(5.0f64), ns_v, nm_v])
+        }
+        .List(cs) => {
+            let items: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { items.push(datum_to_vm_desc(mut h, arena, cs[i])) }
+            let av = push_arr(mut h, move items)
+            push_arr(mut h, [bbp.vm.value.number(6.0f64), av])
+        }
+        .Vector(cs) => {
+            let items: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { items.push(datum_to_vm_desc(mut h, arena, cs[i])) }
+            let av = push_arr(mut h, move items)
+            push_arr(mut h, [bbp.vm.value.number(7.0f64), av])
+        }
+        .Map(cs) => {
+            let items: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { items.push(datum_to_vm_desc(mut h, arena, cs[i])) }
+            let av = push_arr(mut h, move items)
+            push_arr(mut h, [bbp.vm.value.number(8.0f64), av])
+        }
+        .Set(cs) => {
+            let items: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { items.push(datum_to_vm_desc(mut h, arena, cs[i])) }
+            let av = push_arr(mut h, move items)
+            push_arr(mut h, [bbp.vm.value.number(9.0f64), av])
+        }
+        .CompilerLiteral { kind, payload } => match kind {
+            .Regex => {
+                let ps = match arena.entries[payload.index].kind {
+                    .String(u) => h.intern_u16(u)
+                    _ => h.intern_str("")
+                }
+                push_arr(mut h, [bbp.vm.value.number(11.0f64), ps])
+            }
+            _ => datum_to_vm_desc(mut h, arena, payload)
+        }
+    }
+    match entry.metadata {
+        .Some(mid) => {
+            let mv = datum_to_vm_desc(mut h, arena, mid)
+            push_arr(mut h, [bbp.vm.value.number(10.0f64), mv, inner])
+        }
+        .None => inner
+    }
+}
+
+priv fn vm_arr_len(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> Option<u64> {
+    if !bbp.vm.value.is_object(v) { return .None }
+    let oid = bbp.vm.value.id(v).to_u64()
+    if oid >= h.objs.len() || !(h.objs[oid].kind is .Array) { return .None }
+    .Some(h.objs[oid].elems.len())
+}
+
+priv fn vm_arr_at(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, idx: u64) -> bbp.vm.value.Value {
+    h.objs[bbp.vm.value.id(v).to_u64()].elems[idx]
+}
+
+priv fn vm_opt_u16(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> Option<Vec<u16>> {
+    if bbp.vm.value.is_null(v) || bbp.vm.value.is_undefined(v) { return .None }
+    if bbp.vm.value.is_string(v) { return .Some(h.str_u16_vec(v)) }
+    .None
+}
+
+pub fn vm_desc_to_datum(
+    h: bbp.vm.eval_core.VmHeap
+    v: bbp.vm.value.Value
+    mut arena: light_cljs.compiler_data.DatumArena
+) -> Result<light_cljs.compiler_data.DatumId, str> {
+    let .Some(n) = vm_arr_len(h, v) else {
+        return .Err("invalid macro descriptor (expected array)")
+    }
+    if n == 0 { return .Err("empty macro descriptor") }
+    let tag = bbp.vm.value.num(vm_arr_at(h, v, 0)).to_i64()
+    if tag == 0 { return .Ok(arena.nil()) }
+    if tag == 1 {
+        if n < 2 { return .Err("truncated bool descriptor") }
+        return .Ok(arena.boolean(bbp.vm.value.flag(vm_arr_at(h, v, 1))))
+    }
+    if tag == 2 {
+        if n < 2 { return .Err("truncated number descriptor") }
+        let x = bbp.vm.value.num(vm_arr_at(h, v, 1))
+        let neg_zero = x == 0.0f64 && (x.to_bits() >> 63) == 1
+        if bbp.rt.math.is_finite(x) && bbp.rt.math.trunc_f64(x) == x && !neg_zero
+            && x >= -9007199254740991.0f64 && x <= 9007199254740991.0f64 {
+            return .Ok(arena.integer(x.to_i64()))
+        }
+        return .Ok(arena.double(x))
+    }
+    if tag == 3 {
+        if n < 2 { return .Err("truncated string descriptor") }
+        return .Ok(arena.string(h.str_u16_vec(vm_arr_at(h, v, 1))))
+    }
+    if tag == 4 || tag == 5 {
+        if n < 3 { return .Err("truncated named descriptor") }
+        let ns_opt = vm_opt_u16(h, vm_arr_at(h, v, 1))
+        let nm = h.str_u16_vec(vm_arr_at(h, v, 2))
+        let name = light_cljs.compiler_data.Name.from_utf16(move ns_opt, move nm)
+        return .Ok(if tag == 4 { arena.symbol(move name) } else { arena.keyword(move name) })
+    }
+    if tag >= 6 && tag <= 9 {
+        if n < 2 { return .Err("truncated collection descriptor") }
+        let cv = vm_arr_at(h, v, 1)
+        let .Some(cn) = vm_arr_len(h, cv) else {
+            return .Err("invalid collection descriptor payload")
+        }
+        let items: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cn)
+        for i in 0..cn {
+            let child = vm_desc_to_datum(h, vm_arr_at(h, cv, i), mut arena)?
+            items.push(child)
+        }
+        return .Ok(if tag == 6 {
+            arena.list(move items)
+        } else if tag == 7 {
+            arena.vector(move items)
+        } else if tag == 8 {
+            arena.map(move items)
+        } else {
+            arena.set(move items)
+        })
+    }
+    if tag == 10 {
+        if n < 3 { return .Err("truncated metadata descriptor") }
+        let meta_id = vm_desc_to_datum(h, vm_arr_at(h, v, 1), mut arena)?
+        let inner_id = vm_desc_to_datum(h, vm_arr_at(h, v, 2), mut arena)?
+        return .Ok(arena.with_meta(inner_id, meta_id) ?? inner_id)
+    }
+    if tag == 11 {
+        if n < 2 { return .Err("truncated regex descriptor") }
+        let p = arena.string(h.str_u16_vec(vm_arr_at(h, v, 1)))
+        return .Ok(arena.compiler_literal(.Regex, p))
+    }
+    .Err("unknown macro descriptor tag: $tag")
+}
+
+priv fn format_vm_err(mut mh: MacroHost, res: bbp.vm.eval_core.EvalResult, prefix: str) -> str {
+    if res.status == .Thrown {
+        mh.vm.set_global("__lightMErr", res.value)
+        let er = mh.vm.eval_script(r"globalThis.__lightRt.compilerExceptionMessage ? globalThis.__lightRt.compilerExceptionMessage(globalThis.__lightMErr) : String(globalThis.__lightMErr);", MACRO_STEP_LIMIT)
+        if er.status == .Returned {
+            return mh.vm.heap.str_as_utf8(er.value)
+        }
+        return bbp.vm.eval_core.to_str_utf8(mh.vm.heap, res.value)
+    }
+    "$prefix: ${res.fault}"
+}
+
+pub fn MacroHost.sync_definitions(mut mh: MacroHost, prog: light_cljs.ir.Program) -> Result<(), str> {
+    mh.flush_pending_units()?
+    let .Some(manifest) = mh.manifest else { return .Err("macro host not booted") }
+    let .Some(terse) = mh.terse else { return .Err("macro host not booted") }
+    for ei in 0..prog.exprs.len() {
+        let sync_gid: Option<light_cljs.ir.GlobalId> = match prog.exprs[ei].kind {
+            .Def { global, init: .Some(_), .. } => .Some(global)
+            .DefType { global, .. } => .Some(global)
+            .DefProtocol { global, .. } => .Some(global)
+            _ => .None
+        }
+        let .Some(gid) = sync_gid else { continue }
+        if gid.index >= prog.globals.len() { continue }
+        let g = prog.globals[gid.index]
+        if g.name == "<entry value>" || g.name.contains(".") { continue }
+        let key = "${g.ns}/${g.name}"
+        if mh.synced_defs.lookup(key) is .Some(prev_ei) {
+            if prev_ei == ei { continue }
+        }
+        let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
+        let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+        if res.status != .Returned {
+            return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+        }
+        mh.synced_defs.insert(move key, ei)
+    }
+    .Ok(())
+}
+
+pub fn MacroHost.register_macro(
+    mut mh: MacroHost
+    key: str
+    prog: light_cljs.ir.Program
+    fn_expr: light_cljs.ir.ExprId
+) -> Result<(), str> {
+    mh.ensure_booted()?
+    mh.sync_definitions(prog)?
+    let .Some(manifest) = mh.manifest else { return .Err("macro host not booted") }
+    let .Some(terse) = mh.terse else { return .Err("macro host not booted") }
+    let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, fn_expr)
+    let key_lit = js_str_literal(key)
+    let res = mh.vm.eval_script("globalThis.__lightMacroHost.macros[$key_lit] = ($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+    if res.status != .Returned {
+        return .Err(format_vm_err(mut mh, res, "macro registration fault"))
+    }
+    let _ = mh.macros.insert(key.clone())
+    .Ok(())
+}
+
+pub fn MacroHost.expand_macro(
+    mut mh: MacroHost
+    key: str
+    prog: light_cljs.ir.Program
+    form: light_cljs.compiler_data.Form
+    env_arena: light_cljs.compiler_data.DatumArena
+    env_id: light_cljs.compiler_data.DatumId
+) -> Result<light_cljs.compiler_data.Form, str> {
+    mh.ensure_booted()?
+    mh.sync_definitions(prog)?
+    let form_desc = datum_to_vm_desc(mut mh.vm.heap, form.arena, form.data[form.root.index])
+    let env_desc = datum_to_vm_desc(mut mh.vm.heap, env_arena, env_id)
+    mh.vm.set_global("__lightMForm", form_desc)
+    mh.vm.set_global("__lightMEnv", env_desc)
+    let key_lit = js_str_literal(key)
+    let res = mh.vm.eval_script("globalThis.__lightMacroHost.invoke($key_lit, globalThis.__lightMForm, globalThis.__lightMEnv);", MACRO_STEP_LIMIT)
+    if res.status != .Returned {
+        return .Err(format_vm_err(mut mh, res, "macro expansion fault"))
+    }
+    let out_arena = light_cljs.compiler_data.DatumArena.new()
+    let out_id = vm_desc_to_datum(mh.vm.heap, res.value, mut out_arena)?
+    let (m_ns, m_name) = split_macro_key(key)
+    let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
+    .Ok(light_cljs.compiler_data.Form.from_expansion(move out_arena, out_id, form, origin))
+}
