@@ -691,7 +691,7 @@ mod tests {
             r#"(defn plus-one [x] (+ x 1))
                (defn run [x] (plus-one x))
                (def counted (set! (.-countedRuns js/globalThis)
-                              (+ 1 (or (.-countedRuns js/globalThis) 0))))
+                              (+ 1 (if (.-countedRuns js/globalThis) (.-countedRuns js/globalThis) 0))))
                (defn raw [] (js* "21"))
                (defn deep [x] (inc (inc (inc (inc (inc (inc (inc (inc (inc (inc (inc (inc (inc (inc x)))))))))))))))
                (defn many ([x] x) ([x y] (+ x y)))"#,

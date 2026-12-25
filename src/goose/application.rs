@@ -256,6 +256,9 @@ fn reader_rows_bin(
 }
 
 impl Bindings {
+    pub(super) fn has_transport(&self) -> bool {
+        self.transport.get().is_some()
+    }
     fn set_transport(&self, host: &Rc<Bbp>) {
         let _ = self.transport.set(Rc::downgrade(host));
     }

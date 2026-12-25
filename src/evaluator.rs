@@ -2726,8 +2726,13 @@ mod engine_tests {
         // Keep runtime startup outside the intentionally short regex window.
         evaluator.begin_operation(&short).unwrap();
         // The lookahead keeps the regexp on V8's backtracking engine.
-        let work =
-            "(()=>{try { /^(?=a)(a+)+$/.test('a'.repeat(30)+'!'); } catch(e) {} return 42;})()";
+        // BBP bounds backtracking per match. Repeat short matches so the
+        // operation remains busy until the host interrupts it.
+        let work = if cfg!(light_bbp) {
+            "(()=>{while(true){ try { /^(?=a)(a+)+$/.test('a'.repeat(12)+'!'); } catch(e) {} }})()"
+        } else {
+            "(()=>{try { /^(?=a)(a+)+$/.test('a'.repeat(30)+'!'); } catch(e) {} return 42;})()"
+        };
         let error = evaluator.evaluate_js(work).unwrap_err();
         assert!(error.0.contains("deadline exceeded"), "{error}");
         assert!(

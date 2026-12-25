@@ -43,7 +43,7 @@
       } catch (e) {
         if (reply[1] === "evaluate" || reply[1] === "call") {
           const err = api.errorValue();
-          if (err !== null) unitException = { value: err };
+          if (err !== null || e === null) unitException = { value: err };
         }
         response = ["throw", String(e)];
       }
