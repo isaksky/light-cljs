@@ -1063,7 +1063,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     }
     if cmd == "cljs-repl" {
         return provide { std.sys.Net.Live } {
-            light_cljs.repl_connect.run_cljs_repl_cli(args)
+            light_cljs.config_cli.run_cljs_repl_config_cmd(args.view_of())
         }
     }
     if cmd == "watch" {

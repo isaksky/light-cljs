@@ -44,6 +44,7 @@ pub struct WatchOptions {
     pub cache_dir: Option<str>
     pub cache_retention: Option<u64>
     pub macro_limits: light_cljs.cli_help.MacroLimitFlags
+    pub test_build: Option<light_cljs.test_runner.TestBuild>
 }
 
 pub fn watch_help() -> str {
@@ -334,6 +335,7 @@ pub fn parse_watch_args(args: [str]) -> Result<WatchOptions, str> {
         cache_dir: move eff_cache
         cache_retention
         macro_limits
+        test_build: .None
     })
 }
 
@@ -342,6 +344,15 @@ pub fn run_watch_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     for i in 1..args.len() { rest.push(args[i].clone()) }
     if wants_help(rest) {
         return light_cljs.cli_help.print_full_help()
+    }
+    if args.len() > 1 && !args[1].starts_with("-") {
+        return light_cljs.config_cli.run_watch_config_cmd(args.view_of())
+    }
+    let has_flag_entry = for i in 1..args.len() {
+        if args[i] == "--entry" || args[i] == "--init-fn" || args[i] == "--export" { break true }
+    } else { false }
+    if !has_flag_entry {
+        return light_cljs.config_cli.run_missing_build_id("watch")
     }
     match parse_watch_args(rest) {
         .Ok(opts) => light_cljs.dev_watch.run_watch(opts)

@@ -239,6 +239,7 @@ pub fn diagnostic_message(msg: str) -> str {
 pub struct DevServerState {
     pub out_dir: str
     pub entry: str
+    pub mount: Option<str>
     pub source_roots: Vec<str>
     pub roots: Vec<(str, Vec<str>)>
     pub loopback_only: bool
@@ -278,6 +279,7 @@ pub fn DevServerState.new(
     DevServerState {
         out_dir: out_dir.clone()
         entry: entry.clone()
+        mount: .None
         source_roots: []
         roots: move roots
         loopback_only: flags.loopback_only
@@ -310,6 +312,37 @@ pub fn DevServerState.set_source_roots(mut st: DevServerState, src: [str]) {
     let cp: Vec<str> = Vec.with_capacity(src.len())
     for i in 0..src.len() { cp.push(src[i].clone()) }
     st.source_roots = move cp
+}
+
+pub fn DevServerState.set_mount(mut st: DevServerState, move mount: Option<str>) {
+    st.mount = move mount
+}
+
+priv fn strip_mount(path: str, mount: Option<str>) -> (bool, str) {
+    let .Some(m) = mount else { return (false, path.clone()) }
+    let pref = "/$m"
+    if path == pref { return (true, "$pref/") }
+    let pslash = "$pref/"
+    if path.starts_with(pslash) {
+        return (false, path[pref.len()..path.len()].clone())
+    }
+    (false, path.clone())
+}
+
+priv fn parse_repl_bind_cmd(code: str) -> Option<str> {
+    let t = code.trim()
+    let pref = "(light.dev/repl :"
+    if !t.starts_with(pref) || !t.ends_with(")") { return .None }
+    if t.len() <= pref.len() + 1 { return .None }
+    let inner = t[pref.len()..(t.len() - 1)].clone()
+    let bs: [u8] = inner
+    if bs.is_empty() { return .None }
+    for b in bs {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ')' || b == '(' || b == '/' {
+            return .None
+        }
+    }
+    .Some(move inner)
 }
 
 pub fn DevServerState.open_session(mut st: DevServerState, from_id: Option<str>) -> (str, str) {
@@ -855,13 +888,24 @@ priv fn handle_repl_http(
         .None => ""
     }
     if op == "open" {
-        let (sid, ns) = shared.with_mutex { mut st => st.open_session(.None) }
+        let (sid, ns, mount_opt) = shared.with_mutex { mut st =>
+            let (id, n) = st.open_session(.None)
+            let mo: Option<str> = match st.mount {
+                .Some(m) => .Some(m.clone())
+                .None => .None
+            }
+            (move id, move n, move mo)
+        }
         let out = std.bytes.Bytes.new()
         out.push_str("{\"session\":")
         light_cljs.source_map.json_string_into(mut out, sid)
         out.push_str(",\"namespace\":")
         light_cljs.source_map.json_string_into(mut out, ns)
-        out.push_str(",\"builds\":[]}")
+        out.push_str(",\"builds\":[")
+        if mount_opt is .Some(m) {
+            light_cljs.source_map.json_string_into(mut out, m)
+        }
+        out.push_str("]}")
         respond_json(fd, "200 OK", out.to_str() ?? "{}")
         return
     }
@@ -901,6 +945,39 @@ priv fn handle_repl_http(
         let file_name = match doc.get(root, "file") {
             .Some(fid) => doc.as_str(fid) ?? "<repl>"
             .None => "<repl>"
+        }
+        if parse_repl_bind_cmd(code_str) is .Some(target_id) {
+            let (ok_bind, cur_ns, mount_name) = shared.with_mutex { mut st =>
+                let cn = st.session_ns(sid) ?? (if st.entry.is_empty() { "cljs.user" } else { st.entry.clone() })
+                match st.mount {
+                    .Some(m) => {
+                        if m == target_id {
+                            let ens = if st.entry.is_empty() { "cljs.user" } else { st.entry.clone() }
+                            st.repl_sessions.insert(sid, ens.clone())
+                            (true, move ens, m.clone())
+                        } else {
+                            (false, move cn, m.clone())
+                        }
+                    }
+                    .None => {
+                        let ens = if st.entry.is_empty() { "cljs.user" } else { st.entry.clone() }
+                        st.repl_sessions.insert(sid, ens.clone())
+                        (true, move ens, "")
+                    }
+                }
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"namespace\":")
+            light_cljs.source_map.json_string_into(mut out, cur_ns)
+            if ok_bind {
+                out.push_str(",\"results\":[{\"warnings\":[]}]}")
+            } else {
+                out.push_str(",\"results\":[{\"warnings\":[],\"error\":{\"phase\":\"command\",\"diagnostic\":{\"message\":")
+                light_cljs.source_map.json_string_into(mut out, "this watch runs no build :$target_id; its builds are :$mount_name")
+                out.push_str("}}}]}")
+            }
+            respond_json(fd, "200 OK", out.to_str() ?? "{}")
+            return
         }
         if repl_opt.is_none() {
             let eopts = light_cljs.eval_cli.EvalCliOptions.new(true)
@@ -1053,14 +1130,18 @@ pub fn handle_http_request(
     mut repl_opt: Option<light_cljs.repl_session.ReplSession>,
     source_roots: [str]
 ) needs { std.sys.Net, std.sys.Fs } {
-    let (loopback_only, out_dir, roots_copy) = shared.with_mutex { mut st =>
+    let (loopback_only, out_dir, roots_copy, mount_opt) = shared.with_mutex { mut st =>
         let rs: Vec<(str, Vec<str>)> = Vec.with_capacity(st.roots.len())
         for i in 0..st.roots.len() {
             let pref: Vec<str> = Vec.with_capacity(st.roots[i].1.len())
             for j in 0..st.roots[i].1.len() { pref.push(st.roots[i].1[j].clone()) }
             rs.push((st.roots[i].0.clone(), move pref))
         }
-        (st.loopback_only, st.out_dir.clone(), move rs)
+        let mo: Option<str> = match st.mount {
+            .Some(mv) => .Some(mv.clone())
+            .None => .None
+        }
+        (st.loopback_only, st.out_dir.clone(), move rs, move mo)
     }
     if loopback_only {
         if req.headers.get_view("host") is .Some(host) {
@@ -1071,36 +1152,58 @@ pub fn handle_http_request(
         }
     }
     let m = req.method
-    if !(m == "POST" && (req.path == "/repl" || req.path == "/reply")) && foreign_origin(req) {
+    let (is_redir, eff_path) = strip_mount(req.path, mount_opt)
+    if (m == "GET" || m == "HEAD") && is_redir {
+        let loc = if req.query.is_empty() { eff_path } else { "$eff_path?${req.query}" }
+        let msg = "$loc\n"
+        let bs: [u8] = msg
+        let hdrs: [(str, str)] = [
+            ("Location", loc.clone())
+            ("Content-Type", "text/plain; charset=utf-8")
+        ]
+        respond_with(fd, "301 Moved Permanently", hdrs, bs, m == "HEAD")
+        return
+    }
+    let req_eff = HttpRequest {
+        method: req.method.clone()
+        target: req.target.clone()
+        path: move eff_path
+        query: req.query.clone()
+        version: req.version.clone()
+        headers: req.headers.clone()
+        body: req.body.clone()
+    }
+    let req_path = req_eff.path
+    if !(m == "POST" && (req_path == "/repl" || req_path == "/reply")) && foreign_origin(req_eff) {
         respond_text(fd, "403 Forbidden", "cross-origin request rejected")
         return
     }
     let head_only = m == "HEAD"
-    if (m == "GET" || m == "HEAD") && req.path == "/__light_bundle.js" {
-        handle_bundle(fd, req, shared, head_only)
+    if (m == "GET" || m == "HEAD") && req_path == "/__light_bundle.js" {
+        handle_bundle(fd, req_eff, shared, head_only)
         return
     }
-    if m == "POST" && req.path == "/reply" {
-        if foreign_origin(req) {
+    if m == "POST" && req_path == "/reply" {
+        if foreign_origin(req_eff) {
             respond_text(fd, "403 Forbidden", "a reply comes from a page of the dev server")
             return
         }
-        handle_reply(fd, req, shared)
+        handle_reply(fd, req_eff, shared)
         return
     }
-    if m == "POST" && req.path == "/repl" {
-        handle_repl_http(fd, req, shared, mut repl_opt, source_roots)
+    if m == "POST" && req_path == "/repl" {
+        handle_repl_http(fd, req_eff, shared, mut repl_opt, source_roots)
         return
     }
     if m == "GET" || m == "HEAD" {
-        handle_file(fd, req, out_dir, roots_copy, head_only)
+        handle_file(fd, req_eff, out_dir, roots_copy, head_only)
         return
     }
-    if req.path == "/reply" {
+    if req_path == "/reply" {
         respond_text(fd, "405 Method Not Allowed", "POST a reply")
         return
     }
-    if req.path == "/repl" {
+    if req_path == "/repl" {
         respond_text(fd, "405 Method Not Allowed", "POST a REPL request")
         return
     }
@@ -1137,6 +1240,24 @@ pub fn bind_server(host: str, port: u16) -> Result<(i32, u16), str> needs { std.
         }
     }
     .Ok((std.os.into_raw(move listener), bound_port))
+}
+
+pub fn bind_server_with_rule(host: str, port: u16, rule: light_cljs.dev_watch_cli.PortRule) -> Result<(i32, u16), str> needs { std.sys.Net } {
+    if rule != .NextFree || port == 0 {
+        return bind_server(host, port)
+    }
+    let last_err = "cannot bind $host:$port"
+    let max_tries: u64 = 100
+    let p_u64 = port.to_u64()
+    for off in 0..=max_tries {
+        let cand = p_u64 + off
+        if cand > 65535 { break }
+        match bind_server(host, cand.to_u16()) {
+            .Ok(pair) => return .Ok(pair)
+            .Err(err) => last_err = move err
+        }
+    }
+    .Err(move last_err)
 }
 
 priv fn close_poller(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
@@ -1231,7 +1352,14 @@ pub fn serve_loop(
                                 } else {
                                     match read_http_request_from(client, move init_buf) {
                                         .Some(req) => {
-                                            if req.method == "GET" && req.path == "/events" {
+                                            let mount_for_ev: Option<str> = shared.with_mutex { mut st =>
+                                                match st.mount {
+                                                    .Some(mv) => .Some(mv.clone())
+                                                    .None => .None
+                                                }
+                                            }
+                                            let (ev_redir, ev_path) = strip_mount(req.path, mount_for_ev)
+                                            if req.method == "GET" && !ev_redir && ev_path == "/events" {
                                                 let raw_c = std.os.into_raw(move client)
                                                 let t = fork { sse_stream_task(raw_c, shared.share()) }
                                                 bg_tasks.push_linear(move t)

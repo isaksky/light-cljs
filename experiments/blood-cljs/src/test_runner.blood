@@ -425,3 +425,23 @@ pub fn TestBuild.node_file(out_dir: str, release: bool) -> str {
         std.path.join(out_dir, "index.js")
     }
 }
+
+pub fn TestBuild.run_node(out_dir: str, release: bool) -> Result<bool, str> needs { std.sys.Process } {
+    let file = TestBuild.node_file(out_dir, release)
+    let cmd = std.sys.Command {
+        program: "node"
+        args: [file.clone()]
+        cwd: ""
+        stdout: .Inherit
+        stderr: .Inherit
+        timeout_ns: 0
+    }
+    let output = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot run node $file: ${kind.message()}")
+    }
+    let ok = match output.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+    .Ok(ok)
+}

@@ -33,7 +33,8 @@ priv fn an_form(
                             _ => {
                                 if an_lookup(a, nm).is_none() {
                                     let shadowed = an_global_declared(a, a.ns, nm) || an_excluded(a, nm)
-                                    an_core_macro_name(a, nm, shadowed).is_some()
+                                    an_resolve_user_macro(a, nm).is_some()
+                                        || an_core_macro_name(a, nm, shadowed).is_some()
                                 } else {
                                     false
                                 }

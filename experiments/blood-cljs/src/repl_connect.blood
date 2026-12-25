@@ -169,7 +169,12 @@ priv fn find_hdr_end(hay: [u8]) -> Option<u64> {
 pub fn post_repl(address: str, body: str) -> Result<(u16, str), str> needs { std.sys.Net } {
     let addr = parse_addr(address)?
     let fd = std.sys.Net.connect(addr, .None) catch {
-        std.sys.IoError { kind, .. } => return .Err("cannot connect to $address: ${kind.message()}")
+        std.sys.IoError { kind, .. } => {
+            if kind is .Other { code } && (code == 61 || code == 111) {
+                return .Err("ConnectionRefused: cannot connect to $address: ${kind.message()}")
+            }
+            return .Err("cannot connect to $address: ${kind.message()}")
+        }
     }
     let req = "POST /repl HTTP/1.1\r\nHost: $address\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
     let req_bs: [u8] = req
@@ -247,6 +252,41 @@ pub fn Connection.open(address: str) -> Result<Connection, str> needs { std.sys.
         ns_name: move ns_name
         builds: move builds
     })
+}
+
+pub fn Connection.bind(mut c: Connection, build: str) -> Result<(), str> needs { std.sys.Net } {
+    let req = build_eval_request(c.session, "(light.dev/repl :$build)", FILE, 1, 1)
+    let (status, body) = post_repl(c.address, req)?
+    if status != 200 {
+        return .Err("the dev server answered $status: ${body.trim()}")
+    }
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let root = match light_cljs.dev_json.parse(mut doc, body) {
+        .Ok(r) => r
+        .Err(e) => return .Err("the dev server's answer is not JSON: $e")
+    }
+    if doc.get(root, "results") is .Some(rid) {
+        if doc.nodes[rid.index] is .Array(items) {
+            for i in 0..items.len() {
+                if doc.get(items[i], "error") is .Some(eid) {
+                    let msg = match doc.get(eid, "diagnostic") {
+                        .Some(did) => match doc.get(did, "message") {
+                            .Some(mid) => doc.as_str(mid) ?? ""
+                            .None => ""
+                        }
+                        .None => ""
+                    }
+                    return .Err(move msg)
+                }
+            }
+        }
+    }
+    if doc.get(root, "namespace") is .Some(nid) {
+        if doc.as_str(nid) is .Some(ns_v) {
+            c.ns_name = move ns_v
+        }
+    }
+    .Ok(())
 }
 
 pub fn Connection.close(c: Connection) needs { std.sys.Net } {
@@ -331,6 +371,52 @@ priv fn line_col_pos(text: str, base_line: u64, base_col: u64, at: u64) -> (u64,
     }
 }
 
+pub fn run_repl_loop(mut conn: Connection) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    let in_buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut in_buf) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    let pending = in_buf.to_str() ?? ""
+    let line: u64 = 1
+    let col: u64 = 1
+    let status_rc: u8 = 0
+    loop {
+        match next_forms(pending) {
+            .Forms(end_pos) => {
+                let code = pending[0..end_pos].clone()
+                let (nl, nc) = line_col_pos(pending, line, col, end_pos)
+                let tail = pending[end_pos..pending.len()].clone()
+                match conn.evaluate(code, line, col) {
+                    .Ok(()) => ()
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("light-cljs: $err")
+                        status_rc = 1
+                        break
+                    }
+                }
+                line = nl
+                col = nc
+                pending = move tail
+            }
+            .Empty => break
+            .Incomplete => {
+                let (el, ec) = line_col_pos(pending, line, col, pending.len())
+                std.sys.Stdio.eprintln("$FILE:$el:$ec: unexpected end of input in an unfinished form")
+                status_rc = 1
+                break
+            }
+            .Error(msg) => {
+                std.sys.Stdio.eprintln("light-cljs: $FILE:$line:$col: $msg")
+                status_rc = 1
+                break
+            }
+        }
+    }
+    conn.close()
+    status_rc
+}
+
 pub fn run_cljs_repl_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio } {
     let connect: Option<str> = .None
     let typed: Vec<str> = []
@@ -384,47 +470,5 @@ pub fn run_cljs_repl_cli(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdi
             return 1
         }
     }
-    let in_buf = std.bytes.Bytes.new()
-    loop {
-        let n = std.sys.Stdio.read_in(mut in_buf) catch { std.sys.IoError { .. } => 0 }
-        if n == 0 { break }
-    }
-    let pending = in_buf.to_str() ?? ""
-    let line: u64 = 1
-    let col: u64 = 1
-    let status_rc: u8 = 0
-    loop {
-        match next_forms(pending) {
-            .Forms(end_pos) => {
-                let code = pending[0..end_pos].clone()
-                let (nl, nc) = line_col_pos(pending, line, col, end_pos)
-                let tail = pending[end_pos..pending.len()].clone()
-                match conn.evaluate(code, line, col) {
-                    .Ok(()) => ()
-                    .Err(err) => {
-                        std.sys.Stdio.eprintln("light-cljs: $err")
-                        status_rc = 1
-                        break
-                    }
-                }
-                line = nl
-                col = nc
-                pending = move tail
-            }
-            .Empty => break
-            .Incomplete => {
-                let (el, ec) = line_col_pos(pending, line, col, pending.len())
-                std.sys.Stdio.eprintln("$FILE:$el:$ec: unexpected end of input in an unfinished form")
-                status_rc = 1
-                break
-            }
-            .Error(msg) => {
-                std.sys.Stdio.eprintln("light-cljs: $FILE:$line:$col: $msg")
-                status_rc = 1
-                break
-            }
-        }
-    }
-    conn.close()
-    status_rc
+    run_repl_loop(mut conn)
 }

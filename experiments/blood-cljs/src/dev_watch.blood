@@ -172,7 +172,7 @@ pub fn build_dev_once(
     let index = light_cljs.dev_nrepl.build_index(compiled.program)
     let ctx = light_cljs.application.PrepareContext.embedded()
     let (manifest, files) = light_cljs.dev_build.emit_dev_build_bundle_on(
-        compiled.program, ctx.manifest, ctx.tr, sm_files.view_of(), .None, slots
+        compiled.program, ctx.manifest, ctx.tr, sm_files.view_of(), opts.mount, slots
     )
     let has_facade = false
     for i in 0..files.len() {
@@ -239,6 +239,13 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
             return 1
         }
     }
+    if opts.test_build is .Some(tb) {
+        let wr = try tb.write_runner()
+        if wr is .Err(light_cljs.test_runner.TestRunnerError { msg }) {
+            std.sys.Stdio.eprintln("light-cljs watch: $msg")
+            return 1
+        }
+    }
     let slots = light_cljs.scheduler.SLOTS_ONE
     let t0 = std.sys.Clock.now()
     let init_out = match build_dev_once(opts, eff_roots.view_of(), slots) {
@@ -252,6 +259,15 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
     std.sys.Stdio.eprintln(
         "light-cljs: built ${init_out.entry} (${init_out.ns_count} namespaces) into ${opts.out_dir} in $elapsed_ms ms; watching every ${opts.poll_ms} ms"
     )
+    if opts.test_build is .Some(tb) && tb.autorun {
+        let nf = light_cljs.test_runner.TestBuild.node_file(opts.out_dir, false)
+        std.sys.Stdio.eprintln("light-cljs: running node $nf")
+        match light_cljs.test_runner.TestBuild.run_node(opts.out_dir, false) {
+            .Ok(true) => ()
+            .Ok(false) => std.sys.Stdio.eprintln("light-cljs: tests failed")
+            .Err(err) => std.sys.Stdio.eprintln("light-cljs: $err")
+        }
+    }
     let stamps = scan_roots(eff_roots.view_of())
     let poll_dur = std.time.Duration { ns: (opts.poll_ms * 1000000).to_i64() }
 
@@ -260,19 +276,34 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
             .Some(h) => h.clone()
             .None => "127.0.0.1"
         }
-        let (listener, bound_port) = match light_cljs.dev_server.bind_server(host, port) {
+        let (listener, bound_port) = match light_cljs.dev_server.bind_server_with_rule(host, port, opts.port_rule) {
             .Ok(pair) => pair
             .Err(err) => {
                 std.sys.Stdio.eprintln("light-cljs watch: $err")
                 return 1
             }
         }
+        let http_port_written: Option<(str, str)> = .None
         if opts.http_port_file is .Some(pf) {
-            std.sys.write_text(pf, "$bound_port\n") catch {
+            match try std.path.parent(pf) {
+                .Ok(parent) => {
+                    if !parent.is_empty() {
+                        std.sys.Fs.make_dir_all(parent) catch {
+                            std.sys.IoError { kind, .. } => {
+                                std.sys.Stdio.eprintln("light-cljs watch: cannot create $parent: ${kind.message()}")
+                            }
+                        }
+                    }
+                }
+                .Err(_) => ()
+            }
+            let hp_text = "$bound_port"
+            std.sys.write_text(pf, hp_text) catch {
                 std.sys.IoError { kind, .. } => {
                     std.sys.Stdio.eprintln("light-cljs watch: cannot write $pf: ${kind.message()}")
                 }
             }
+            http_port_written = .Some((pf.clone(), move hp_text))
         }
         let server_roots = build_server_roots(eff_roots.view_of(), opts.out_dir)
         let loopback = light_cljs.dev_server_util.loopback_host(host)
@@ -282,6 +313,11 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
             move server_roots,
             light_cljs.dev_server.ServerFlags { loopback_only: loopback, dependents: opts.reload_dependents, nrepl_enabled: !opts.no_nrepl }
         )
+        let mount_copy: Option<str> = match opts.mount {
+            .Some(mv) => .Some(mv.clone())
+            .None => .None
+        }
+        st.set_mount(move mount_copy)
         st.set_initial_build(move init_out.units, move init_out.before_load, move init_out.after_load, opts.reload_dependents)
         st.set_index(move init_out.index)
         let nrepl_listener_raw: Option<i32> = .None
@@ -328,6 +364,12 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
                 let changed = diff_stamps(stamps, curr)
                 if !changed.is_empty() {
                     stamps = move curr
+                    if opts.test_build is .Some(tb) {
+                        let wr = try tb.write_runner()
+                        if wr is .Err(light_cljs.test_runner.TestRunnerError { msg }) {
+                            std.sys.Stdio.eprintln("light-cljs: $msg")
+                        }
+                    }
                     let t1 = std.sys.Clock.now()
                     match build_dev_once(opts, eff_roots.view_of(), slots) {
                         .Ok(out) => {
@@ -338,6 +380,15 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
                                 s.set_index(move out.index)
                             }
                             std.sys.Stdio.eprintln("light-cljs: recompiled $n_ch changed file(s) in $ms ms")
+                            if opts.test_build is .Some(tb) && tb.autorun {
+                                let nf = light_cljs.test_runner.TestBuild.node_file(opts.out_dir, false)
+                                std.sys.Stdio.eprintln("light-cljs: running node $nf")
+                                match light_cljs.test_runner.TestBuild.run_node(opts.out_dir, false) {
+                                    .Ok(true) => ()
+                                    .Ok(false) => std.sys.Stdio.eprintln("light-cljs: tests failed")
+                                    .Err(err) => std.sys.Stdio.eprintln("light-cljs: $err")
+                                }
+                            }
                         }
                         .Err(err) => {
                             shared.with_mutex { mut s => s.publish_error(err) }
@@ -356,6 +407,16 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
                 std.sys.Fs.remove(np_path) catch {
                     std.sys.IoError { kind, .. } => {
                         std.sys.Stdio.eprintln("light-cljs watch: cannot remove .nrepl-port: ${kind.message()}")
+                    }
+                }
+            }
+        }
+        if http_port_written is .Some((hp_path, hp_text)) {
+            let cur_opt: Option<str> = try std.sys.Fs.read_text(hp_path)
+            if cur_opt is .Some(cur_txt) && cur_txt == hp_text {
+                std.sys.Fs.remove(hp_path) catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.eprintln("light-cljs watch: cannot remove $hp_path: ${kind.message()}")
                     }
                 }
             }

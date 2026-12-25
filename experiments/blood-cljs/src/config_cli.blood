@@ -156,6 +156,13 @@ priv fn define_name(text: str) -> str {
     }
 }
 
+@derive(Copy, Eq)
+priv enum ConfigCmd {
+    Compile
+    Watch
+    Release
+}
+
 priv struct CmdFlags {
     roots: Vec<str>
     deps: light_cljs.source_deps.DepsFlag
@@ -182,6 +189,12 @@ priv struct CmdFlags {
     jobs: light_cljs.scheduler.Slots
     merges: Vec<str>
     print: bool
+    serve: Option<u16>
+    serve_host: Option<str>
+    nrepl: Option<u16>
+    no_nrepl: bool
+    poll_ms: Option<u64>
+    reload_dependents: bool
 }
 
 priv fn CmdFlags.empty() -> CmdFlags {
@@ -210,7 +223,13 @@ priv fn CmdFlags.empty() -> CmdFlags {
         jobs_set: false,
         jobs: light_cljs.scheduler.SLOTS_ONE,
         merges: [],
-        print: false
+        print: false,
+        serve: .None,
+        serve_host: .None,
+        nrepl: .None,
+        no_nrepl: false,
+        poll_ms: .None,
+        reload_dependents: false
     }
 }
 
@@ -218,12 +237,14 @@ priv fn replaces_dirs(f: CmdFlags) -> bool {
     f.out_dir.is_some() || !f.roots.is_empty() || f.cache_dir.is_some() || f.no_cache
 }
 
-priv fn parse_cmd_flags(cmd: str, release: bool, builds_len: u64, args: [str], start: u64, words: str) -> CmdFlags fails { CmdError } {
+priv fn parse_cmd_flags(cmd: str, kind: ConfigCmd, builds_len: u64, args: [str], start: u64, words: str) -> CmdFlags fails { CmdError } {
     let f = CmdFlags.empty()
+    let release = kind == .Release
+    let is_watch = kind == .Watch
     let writes = if release {
         "release writes a chunked build into :output-dir, as --out-dir does: ES modules without source maps"
     } else {
-        "compile writes the dev build into :output-dir with a source map per namespace"
+        "$cmd writes the dev build into :output-dir with a source map per namespace"
     }
     let i = start
     while i < args.len() {
@@ -235,7 +256,29 @@ priv fn parse_cmd_flags(cmd: str, release: bool, builds_len: u64, args: [str], s
             fail refused_flag(words, flag, args, mut i, "--entry and --out-dir name one build's entry and directory; give one build id")
         } else if is_output_flag(flag) {
             fail refused_flag(words, flag, args, mut i, "$writes; it takes no $flag")
-        } else if is_watch_flag(flag) {
+        } else if is_watch && (flag == "--serve" || flag == "--nrepl") {
+            let raw = next_val(args, mut i, words, "$flag requires a port number, 0 to 65535")?
+            let port = match light_cljs.dev_watch_cli.port_value(flag, raw) {
+                .Ok(p) => p
+                .Err(err) => fail fail_words(words, err)
+            }
+            if flag == "--serve" { f.serve = .Some(port) } else { f.nrepl = .Some(port) }
+        } else if is_watch && flag == "--serve-host" {
+            f.serve_host = .Some(next_val(args, mut i, words, "--serve-host requires a value")?)
+        } else if is_watch && flag == "--poll-ms" {
+            let raw = next_val(args, mut i, words, "--poll-ms requires a value")?
+            let ms = match light_cljs.dev_watch_cli.poll_value(raw) {
+                .Ok(m) => m
+                .Err(err) => fail fail_words(words, err)
+            }
+            f.poll_ms = .Some(ms)
+        } else if is_watch && flag == "--no-nrepl" {
+            f.no_nrepl = true
+        } else if is_watch && flag == "--reload-dependents" {
+            f.reload_dependents = true
+        } else if is_watch && (flag == "--jobs" || flag == "--stats-file") {
+            fail fail_words(words, "$flag is not a flag of watch; see light-cljs --help")
+        } else if !is_watch && is_watch_flag(flag) {
             fail refused_flag(words, flag, args, mut i, "$flag is a flag of light-cljs watch, which serves and watches the build; $cmd builds once")
         } else if flag == "--reloadable" {
             fail refused_flag(words, flag, args, mut i, "the command chooses the build: compile writes the dev build and release the optimized chunks; give no --reloadable")
@@ -328,6 +371,9 @@ priv fn parse_cmd_flags(cmd: str, release: bool, builds_len: u64, args: [str], s
     }
     if f.no_cache && f.cache_dir.is_some() {
         fail fail_words(words, "--no-cache and --cache-dir exclude each other")
+    }
+    if f.no_nrepl && f.nrepl.is_some() {
+        fail fail_words(words, "--nrepl and --no-nrepl exclude each other")
     }
     f
 }
@@ -543,11 +589,12 @@ priv fn apply_flags(
     cf: light_cljs.config_file.ConfigFile,
     mut s: light_cljs.config_file.BuildSettings,
     merges: [light_cljs.config_file.ConfigMerge],
-    release: bool,
+    kind: ConfigCmd,
     f: CmdFlags,
     words: str,
     printing: bool
 ) fails { CmdError } {
+    let release = kind == .Release
     if !f.roots.is_empty() {
         let typed = std.bytes.Bytes.new()
         let vals: Vec<light_cljs.config_file.Value> = Vec.with_capacity(f.roots.len())
@@ -573,12 +620,12 @@ priv fn apply_flags(
                 s.set_by_flag(.Deps, alias_value_kind(f.deps.aliases.view_of()), full_flag)
             } else {
                 let existing = s.deps_config()
-                let kind: light_cljs.config_file.ValueKind = if existing.aliases.is_empty() {
+                let dval: light_cljs.config_file.ValueKind = if existing.aliases.is_empty() {
                     .Boolean(true)
                 } else {
                     alias_value_kind(existing.aliases.view_of())
                 }
-                s.set_by_flag(.Deps, move kind, flag_s)
+                s.set_by_flag(.Deps, move dval, flag_s)
             }
         }
         .Enabled => {
@@ -587,12 +634,12 @@ priv fn apply_flags(
                 s.set_by_flag(.Deps, alias_value_kind(f.deps.aliases.view_of()), full_flag)
             } else {
                 let existing = s.deps_config()
-                let kind: light_cljs.config_file.ValueKind = if existing.aliases.is_empty() {
+                let dval: light_cljs.config_file.ValueKind = if existing.aliases.is_empty() {
                     .Boolean(true)
                 } else {
                     alias_value_kind(existing.aliases.view_of())
                 }
-                s.set_by_flag(.Deps, move kind, "--deps")
+                s.set_by_flag(.Deps, move dval, "--deps")
             }
         }
         .Unset => {
@@ -729,6 +776,14 @@ priv fn apply_flags(
                 .Some(p) => if p.is_empty() { "." } else { move p }
                 .None => "."
             }
+            if kind == .Watch {
+                if setting_str(s, .CacheRoot) is .Some(kept) {
+                    if cf.resolve(kept) != cf.resolve(root) {
+                        let expected_cache = std.path.join_in(flavor, kept, "cache")
+                        fail fail_words(words, "--cache-dir $dir: watch keeps http.port in :cache-root \"$kept\", which --cache-dir does not move, and a light-cljs.edn names its store as :cache-root's cache directory, so --print-config cannot print both; give --cache-dir $expected_cache or no --cache-dir")
+                    }
+                }
+            }
             s.set_by_flag(.CacheRoot, .String(move root), "--cache-dir $dir")
         } else {
             fail fail_words(words, "--cache-dir $dir: a light-cljs.edn names its store as :cache-root's cache directory, which $dir is not, so --print-config cannot print it; give --cache-dir a directory named cache")
@@ -744,6 +799,54 @@ priv fn apply_flags(
         }
         s.add_by_flag(.BuildCacheBlockers, "--cache-blocker", elems.view_of())
     }
+    if f.serve is .Some(port) {
+        s.set_by_flag(.HttpPort, .Number { kind: .Integer, text: "$port" }, "--serve $port")
+        s.set_by_flag(.HttpStrict, .Boolean(true), "--serve $port")
+    }
+    if f.serve_host is .Some(host) {
+        s.set_by_flag(.HttpHost, .String(host.clone()), "--serve-host $host")
+    }
+    if f.nrepl is .Some(port) {
+        let nval: light_cljs.config_file.ValueKind = .Map([(
+            light_cljs.config_file.Value.default_of(.Keyword("port")),
+            light_cljs.config_file.Value.default_of(.Number { kind: .Integer, text: "$port" })
+        )])
+        s.set_by_flag(.Nrepl, move nval, "--nrepl $port")
+    }
+    if f.no_nrepl {
+        s.set_by_flag(.Nrepl, .Boolean(false), "--no-nrepl")
+    }
+    if f.poll_ms is .Some(ms) {
+        s.set_by_flag(.FsWatchLoopWait, .Number { kind: .Integer, text: "$ms" }, "--poll-ms $ms")
+    }
+    if f.reload_dependents {
+        s.set_by_flag(.ReloadStrategy, .Keyword("full"), "--reload-dependents")
+    }
+}
+
+priv fn build_test_config(
+    cf: light_cljs.config_file.ConfigFile,
+    s: light_cljs.config_file.BuildSettings,
+    roots: [str],
+    f: CmdFlags,
+    words: str
+) -> Option<light_cljs.test_runner.TestBuild> fails { CmdError } {
+    let is_test = validate_test_target(s, f, words)?
+    if !is_test { return .None }
+    let tgt_name = setting_kw(s, .Target) ?? "node-test"
+    let .Some(target) = light_cljs.test_runner.TestTarget.named(tgt_name) else { return .None }
+    let cache_root = setting_str(s, .CacheRoot) ?? ".light-cljs"
+    let flavor = std.path.host_flavor()
+    let runner_root = std.path.join_in(flavor, std.path.join_in(flavor, cf.resolve(cache_root), "test-runner"), s.name)
+    let rcopy: Vec<str> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() { rcopy.push(roots[i].clone()) }
+    .Some(light_cljs.test_runner.TestBuild {
+        target
+        roots: move rcopy
+        ns_regexp: setting_str(s, .NsRegexp)
+        autorun: setting_bool(s, .Autorun)
+        runner_root
+    })
 }
 
 priv fn validate_test_target(s: light_cljs.config_file.BuildSettings, f: CmdFlags, words: str) -> bool fails { CmdError } {
@@ -781,10 +884,6 @@ priv fn run_one_build(
     cmd: str
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } fails { CmdError } {
     let words = "$cmd ${s.name}"
-    let is_test = validate_test_target(s, f, words)?
-    if is_test {
-        fail fail_words(words, "test targets (:node-test / :browser-test) are not yet ported")
-    }
     let project_roots: Vec<str> = []
     if f.roots.is_empty() {
         if s.get(.SourcePaths) is .Some(sv) {
@@ -804,7 +903,20 @@ priv fn run_one_build(
     if roots.is_empty() {
         fail fail_words(words, "build :${s.name} has no source paths; add :source-paths or pass --source-paths")
     }
+    let test_opt = build_test_config(cf, s, roots.view_of(), f, words)?
     let mod_plan = module_from_settings(s, f)
+    if test_opt is .Some(tb) {
+        let wr = try tb.write_runner()
+        if wr is .Err(light_cljs.test_runner.TestRunnerError { msg }) {
+            fail fail_words(words, msg)
+        }
+        mod_plan.entries = [light_cljs.test_runner.RUNNER_NAMESPACE]
+        if tb.target == .Browser {
+            mod_plan.has_init_fn = true
+            mod_plan.init_fn = "${light_cljs.test_runner.RUNNER_NAMESPACE}/run"
+        }
+        roots.push(tb.runner_root.clone())
+    }
     let _ = mod_plan.entry() catch {
         light_cljs.module.ModuleError.Bad { message } => fail fail_words(words, message)
     }
@@ -840,7 +952,7 @@ priv fn run_one_build(
             aopts.array_checks = checks
         }
     } else {
-        aopts.warning_mode = true
+        aopts.warning_mode = false
     }
     let cfg = light_cljs.compiler.CompileConfig {
         options: aopts,
@@ -925,9 +1037,19 @@ priv fn run_one_build(
     }
     let ms = (std.perf.now_ns() - t0) / 1000000
     eprintln("[:${s.name}] Build completed in $ms ms: $out_dir")
+    if test_opt is .Some(tb) && tb.autorun {
+        let nf = light_cljs.test_runner.TestBuild.node_file(out_dir, release)
+        eprintln("[:${s.name}] Running node $nf")
+        match light_cljs.test_runner.TestBuild.run_node(out_dir, release) {
+            .Ok(true) => ()
+            .Ok(false) => fail fail_words(words, "tests failed")
+            .Err(err) => fail fail_words(words, err)
+        }
+    }
 }
 
 pub fn run_config_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+    let kind: ConfigCmd = if release { .Release } else { .Compile }
     let typed: Vec<str> = []
     let i: u64 = 1
     while i < args.len() && !args[i].starts_with("-") {
@@ -951,7 +1073,7 @@ pub fn run_config_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             } else { false }
             if !dup { build_ids.push(bid) }
         }
-        let flags = parse_cmd_flags(cmd, release, build_ids.len(), args, i, words)?
+        let flags = parse_cmd_flags(cmd, kind, build_ids.len(), args, i, words)?
         let merges: Vec<light_cljs.config_file.ConfigMerge> = Vec.with_capacity(flags.merges.len())
         for mi in 0..flags.merges.len() {
             let m = light_cljs.config_file.ConfigMerge.parse(mi + 1, flags.merges[mi], cf.project, { nm => env_lookup(nm) }) catch {
@@ -984,7 +1106,7 @@ pub fn run_config_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                     check_directories(cf, settings_list[bi], merges.view_of(), flags, words)?
                 }
                 let _ = validate_test_target(settings_list[bi], flags, words)?
-                apply_flags(cf, mut settings_list[bi], merges.view_of(), release, flags, words, true)?
+                apply_flags(cf, mut settings_list[bi], merges.view_of(), kind, flags, words, true)?
                 if bi > 0 { out.push_byte('\n') }
                 out.push_str(cf.print_config(settings_list[bi], merges.view_of(), false))
             }
@@ -1004,4 +1126,368 @@ pub fn run_config_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         return 1
     }
     0
+}
+
+priv fn watch_options_from_settings(
+    cf: light_cljs.config_file.ConfigFile,
+    s: light_cljs.config_file.BuildSettings,
+    f: CmdFlags,
+    words: str
+) -> light_cljs.dev_watch_cli.WatchOptions needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { CmdError } {
+    let project_roots: Vec<str> = []
+    if f.roots.is_empty() {
+        if s.get(.SourcePaths) is .Some(sv) {
+            if sv.kind is .Vector(ps) {
+                for i in 0..ps.len() {
+                    if ps[i].as_str() is .Some(pt) { project_roots.push(cf.resolve(pt)) }
+                }
+            }
+        }
+    } else {
+        for i in 0..f.roots.len() { project_roots.push(cf.resolve(f.roots[i])) }
+    }
+    let activation = light_cljs.source_deps.select_activation(s.deps_config(), f.deps, cf.project)
+    let (roots, _resolved_deps) = light_cljs.source_deps.resolve_and_merge_roots(project_roots.view_of(), activation) catch {
+        err => fail fail_words(words, err.format())
+    }
+    if roots.is_empty() {
+        fail fail_words(words, "build :${s.name} has no source paths; add :source-paths or pass --source-paths")
+    }
+    let test_opt = build_test_config(cf, s, roots.view_of(), f, words)?
+    let mod_plan = module_from_settings(s, f)
+    if test_opt is .Some(tb) {
+        mod_plan.entries = [light_cljs.test_runner.RUNNER_NAMESPACE]
+        if tb.target == .Browser {
+            mod_plan.has_init_fn = true
+            mod_plan.init_fn = "${light_cljs.test_runner.RUNNER_NAMESPACE}/run"
+        }
+        roots.push(tb.runner_root.clone())
+    }
+    let entry = mod_plan.entry() catch {
+        light_cljs.module.ModuleError.Bad { message } => fail fail_words(words, message)
+    }
+    let out_raw = match f.out_dir {
+        .Some(d) => d.clone()
+        .None => setting_str(s, .OutputDir) ?? ""
+    }
+    if out_raw.is_empty() {
+        fail fail_words(words, "the build has no :output-dir")
+    }
+    let out_dir = cf.resolve(out_raw)
+    let (serve_port, port_rule): (u16, light_cljs.dev_watch_cli.PortRule) = match f.serve {
+        .Some(p) => (p, .Exact)
+        .None => {
+            let p_u64 = setting_count(s, .HttpPort) ?? 9630
+            let p = if p_u64 <= 65535 { p_u64.to_u16() } else { 9630 }
+            let rule: light_cljs.dev_watch_cli.PortRule = if setting_bool(s, .HttpStrict) { .Strict } else { .NextFree }
+            (p, rule)
+        }
+    }
+    let nrepl: Option<u16> = match f.nrepl {
+        .Some(p) => .Some(p)
+        .None => {
+            if f.no_nrepl {
+                .None
+            } else {
+                match s.get(.Nrepl) {
+                    .Some(nv) => {
+                        let found: Option<u16> = .None
+                        if nv.kind is .Map(entries) {
+                            for ei in 0..entries.len() {
+                                if entries[ei].0.as_keyword() == .Some("port") {
+                                    if entries[ei].1.kind is .Number { text, .. } {
+                                        let po: Option<u64> = try std.num.parse_u64(text)
+                                        if po is .Some(n) && n <= 65535 {
+                                            found = .Some(n.to_u16())
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        found
+                    }
+                    .None => .None
+                }
+            }
+        }
+    }
+    let no_nrepl = f.no_nrepl || (f.nrepl.is_none() && match s.get(.Nrepl) {
+        .Some(nv) => nv.kind is .Boolean(false)
+        .None => false
+    })
+    let poll_ms: u64 = f.poll_ms ?? (setting_count(s, .FsWatchLoopWait) ?? 100)
+    let cache_root = setting_str(s, .CacheRoot) ?? ".light-cljs"
+    let http_port_file = std.path.join_in(std.path.host_flavor(), cf.resolve(cache_root), "http.port")
+    let serve_host: str = match f.serve_host {
+        .Some(h) => h.clone()
+        .None => setting_str(s, .HttpHost) ?? "127.0.0.1"
+    }
+    let reload_dependents = f.reload_dependents || setting_kw(s, .ReloadStrategy) == .Some("full")
+    let elide = f.elide_asserts ?? setting_bool(s, .ElideAsserts)
+    let eff_cache: Option<str> = if f.no_cache {
+        .None
+    } else {
+        match f.cache_dir {
+            .Some(d) => .Some(d.clone())
+            .None => .None
+        }
+    }
+    let blockers: Vec<str> = Vec.with_capacity(f.cache_blockers.len())
+    for i in 0..f.cache_blockers.len() { blockers.push(f.cache_blockers[i].clone()) }
+    light_cljs.dev_watch_cli.WatchOptions {
+        entry
+        module: move mod_plan
+        roots: move roots
+        deps: light_cljs.source_deps.DepsFlag.unset()
+        out_dir
+        poll_ms
+        assertions: !elide
+        serve: .Some(serve_port)
+        port_rule
+        serve_host: .Some(move serve_host)
+        reload_dependents
+        bundler: .Host
+        nrepl
+        no_nrepl
+        nrepl_port_dir: cf.project.clone()
+        http_port_file: .Some(move http_port_file)
+        mount: .Some(s.name.clone())
+        stats: false
+        configuration: light_cljs.build_config.BuildConfiguration.new()
+        blockers: move blockers
+        cache_dir: move eff_cache
+        cache_retention: f.cache_retention
+        macro_limits: light_cljs.cli_help.MacroLimitFlags.empty()
+        test_build: move test_opt
+    }
+}
+
+pub fn run_watch_config_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+    let typed: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() && !args[i].starts_with("-") {
+        typed.push(args[i].clone())
+        i += 1
+    }
+    let wb = std.bytes.Bytes.new()
+    wb.push_str("watch")
+    for ti in 0..typed.len() {
+        wb.push_byte(' ')
+        wb.push_str(typed[ti])
+    }
+    let words = wb.to_str() ?? "watch"
+    let res: Result<u8, CmdError> = try {
+        let (path, cf) = discover_config(words)?
+        let build_ids: Vec<light_cljs.config_file.BuildId> = []
+        for ti in 0..typed.len() {
+            let bid = find_build(cf, path, typed[ti], words)?
+            let dup = for bi in 0..build_ids.len() {
+                if build_ids[bi] == bid { break true }
+            } else { false }
+            if !dup { build_ids.push(bid) }
+        }
+        let flags = parse_cmd_flags("watch", .Watch, build_ids.len(), args, i, words)?
+        let merges: Vec<light_cljs.config_file.ConfigMerge> = Vec.with_capacity(flags.merges.len())
+        for mi in 0..flags.merges.len() {
+            let m = light_cljs.config_file.ConfigMerge.parse(mi + 1, flags.merges[mi], cf.project, { nm => env_lookup(nm) }) catch {
+                err => fail fail_words(words, err.format())
+            }
+            merges.push(move m)
+        }
+        let replaced = replaces_dirs(flags)
+        let settings_list: Vec<light_cljs.config_file.BuildSettings> = Vec.with_capacity(build_ids.len())
+        for bi in 0..build_ids.len() {
+            let bs = if replaced {
+                cf.settings_before_flags(build_ids[bi], .Dev, merges.view_of()) catch {
+                    err => fail fail_words(words, err.format())
+                }
+            } else {
+                cf.settings(build_ids[bi], .Dev, merges.view_of()) catch {
+                    err => fail fail_words(words, err.format())
+                }
+            }
+            settings_list.push(move bs)
+        }
+        cf.check_outputs(settings_list.view_of(), merges.view_of()) catch {
+            err => fail fail_words(words, err.format())
+        }
+        if flags.print {
+            let out = std.bytes.Bytes.new()
+            for bi in 0..settings_list.len() {
+                if replaced {
+                    check_directories(cf, settings_list[bi], merges.view_of(), flags, words)?
+                }
+                let _ = validate_test_target(settings_list[bi], flags, words)?
+                apply_flags(cf, mut settings_list[bi], merges.view_of(), .Watch, flags, words, true)?
+                if bi > 0 { out.push_byte('\n') }
+                out.push_str(cf.print_config(settings_list[bi], merges.view_of(), true))
+            }
+            let _ = write_stdout_str(out.to_str() ?? "")
+            0
+        } else {
+            if settings_list.len() > 1 {
+                fail fail_words(words, "watching multiple builds in one process is not yet ported")
+            }
+            if replaced {
+                check_directories(cf, settings_list[0], merges.view_of(), flags, words)?
+            }
+            let watch_opts = watch_options_from_settings(cf, settings_list[0], flags, words)?
+            eprintln("light-cljs - config: $path")
+            light_cljs.dev_watch.run_watch(watch_opts)
+        }
+    }
+    match res {
+        .Ok(rc) => rc
+        .Err(CmdError { msg }) => {
+            eprintln(msg)
+            1
+        }
+    }
+}
+
+priv fn cljs_repl_words(typed: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("cljs-repl")
+    for i in 0..typed.len() {
+        b.push_byte(' ')
+        b.push_str(typed[i])
+    }
+    b.to_str() ?? "cljs-repl"
+}
+
+pub fn run_cljs_repl_config_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let typed: Vec<str> = []
+    let connect: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("-") {
+            let words = cljs_repl_words(typed.view_of())
+            if a == "--help" || a == "-h" {
+                return light_cljs.cli_help.print_full_help()
+            } else if a == "--connect" {
+                if connect.is_some() {
+                    eprintln("light-cljs $words: --connect may only be given once")
+                    return 1
+                }
+                if i + 1 >= args.len() {
+                    eprintln("light-cljs $words: --connect requires HOST:PORT")
+                    return 1
+                }
+                let val = args[i + 1]
+                if val.is_empty() || val.starts_with("-") {
+                    eprintln("light-cljs $words: --connect requires HOST:PORT")
+                    return 1
+                }
+                connect = .Some(val.clone())
+                i += 2
+            } else if a == "--print-length" || a == "--print-level" {
+                if i + 1 >= args.len() {
+                    eprintln("light-cljs $words: $a requires a value")
+                    return 1
+                }
+                i += 2
+            } else {
+                eprintln("light-cljs $words: $a is not a flag of cljs-repl, which connects to a running watch; it takes --connect, --print-length and --print-level")
+                return 1
+            }
+        } else {
+            typed.push(a.clone())
+            i += 1
+        }
+    }
+    let words = cljs_repl_words(typed.view_of())
+    if connect is .Some(address) {
+        let build_name: Option<str> = if typed.is_empty() {
+            .None
+        } else if typed.len() == 1 {
+            let raw = typed[0]
+            let nm = if raw.starts_with(":") { raw[1..raw.len()].clone() } else { raw.clone() }
+            if nm.is_empty() {
+                eprintln("light-cljs $words: build id cannot be empty")
+                return 1
+            }
+            .Some(move nm)
+        } else {
+            eprintln("light-cljs $words: takes one build id, the build the session is bound to; (light.dev/repl :ID) binds it to another")
+            return 1
+        }
+        let conn = match light_cljs.repl_connect.Connection.open(address) {
+            .Ok(c) => move c
+            .Err(err) => {
+                eprintln("light-cljs $words: cannot open a REPL session at $address: $err")
+                return 1
+            }
+        }
+        if build_name is .Some(bn) {
+            if conn.bind(bn) is .Err(err) {
+                conn.close()
+                eprintln("light-cljs $words: $err")
+                return 1
+            }
+        } else if conn.builds.len() > 1 {
+            let nb = std.bytes.Bytes.new()
+            for bi in 0..conn.builds.len() {
+                if bi > 0 { nb.push_str(", ") }
+                nb.push_byte(':')
+                nb.push_str(conn.builds[bi])
+            }
+            conn.close()
+            eprintln("light-cljs $words: the watch at $address runs several builds (${nb.to_str() ?? ""}); pass a build id")
+            return 1
+        }
+        return light_cljs.repl_connect.run_repl_loop(mut conn)
+    }
+    let res: Result<u8, CmdError> = try {
+        let (path, cf) = discover_config(words)?
+        if typed.is_empty() {
+            fail fail_words(words, "requires one build id; $path defines ${defined_builds(cf)}")
+        }
+        if typed.len() > 1 {
+            fail fail_words(words, "takes one build id, the build the session is bound to; (light.dev/repl :ID) binds it to another")
+        }
+        let bid = find_build(cf, path, typed[0], words)?
+        let empty_m: [light_cljs.config_file.ConfigMerge; 0] = []
+        let settings = cf.settings_before_flags(bid, .Dev, empty_m) catch {
+            err => fail fail_words(words, err.format())
+        }
+        let name = settings.name.clone()
+        let cache_root = setting_str(settings, .CacheRoot) ?? ".light-cljs"
+        let port_file = std.path.join_in(std.path.host_flavor(), cf.resolve(cache_root), "http.port")
+        let not_running = "no watch is running for $path; start one with light-cljs watch $name"
+        let port_txt_opt: Option<str> = try std.sys.Fs.read_text(port_file)
+        let .Some(port_txt) = port_txt_opt else {
+            fail fail_words(words, not_running)
+        }
+        let port_opt: Option<u64> = try std.num.parse_u64(port_txt.trim())
+        let .Some(port_u64) = port_opt else {
+            fail fail_words(words, not_running)
+        }
+        if port_u64 == 0 || port_u64 > 65535 {
+            fail fail_words(words, not_running)
+        }
+        let address = "127.0.0.1:$port_u64"
+        let conn = match light_cljs.repl_connect.Connection.open(address) {
+            .Ok(c) => move c
+            .Err(err) => {
+                if err.starts_with("ConnectionRefused:") {
+                    fail fail_words(words, not_running)
+                }
+                fail fail_words(words, "cannot open a REPL session at $address: $err")
+            }
+        }
+        if conn.bind(name) is .Err(err) {
+            conn.close()
+            fail fail_words(words, err)
+        }
+        light_cljs.repl_connect.run_repl_loop(mut conn)
+    }
+    match res {
+        .Ok(rc) => rc
+        .Err(CmdError { msg }) => {
+            eprintln(msg)
+            1
+        }
+    }
 }
