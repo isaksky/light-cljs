@@ -1293,17 +1293,14 @@ fn report_stats(
         stats.wall = begun.elapsed();
         stats.memory.peak_rss = light_cljs::compile_stats::peak_rss();
         stats.memory.live = Some(light_cljs::compile_stats::live_counts());
+        #[cfg(light_bbp)]
+        {
+            stats.memory.child_peak_rss = light_cljs::compile_stats::peak_child_rss();
+            stats.memory.peak_children = light_cljs::compile_stats::peak_children();
+        }
         // Available counters still reach the user when the trace is absent
         // (an early compilation failure) or its destination cannot be written.
         io::stderr().lock().write_all(stats.report().as_bytes())?;
-        #[cfg(light_bbp)]
-        if let Some(bytes) = light_cljs::compile_stats::peak_child_rss() {
-            eprintln!("memory.child-peak-rss-bytes {bytes}");
-            eprintln!(
-                "memory.peak-children {}",
-                light_cljs::compile_stats::peak_children()
-            );
-        }
         light_cljs::wait_timeline::finish()?;
         if let Some(path) = file {
             let trace = stats

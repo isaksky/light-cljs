@@ -198,7 +198,7 @@ fn private_brand_survives_collection_and_promotes_on_write_or_another_field() {
 
 #[test]
 fn tagged_templates_keep_identity_across_requests_and_failures() {
-    let engine = Evaluator::new(Default::default()).unwrap();
+    let engine = Evaluator::interactive(Default::default()).unwrap();
     check(
         &engine,
         r#"
@@ -1373,5 +1373,52 @@ fn structural_inequality_still_runs_protocol_methods_and_record_getters() {
         return log.join();
         "#,
         "false,false,false,false,false,false,2,true,1,true,false,2",
+    );
+}
+
+#[test]
+fn host_clock_supplies_date_now_and_system_time() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        const now = Date.now();
+        const ms = new Date().getTime();
+        const text = Date();
+        const sys = rt.core.systemTime();
+        const offset = new Date(0).getTimezoneOffset();
+        return [
+            Number.isFinite(now) && now > 1_500_000_000_000,
+            Number.isFinite(ms) && ms >= now && ms - now < 60_000,
+            typeof text === "string" && text.length > 0,
+            Number.isFinite(sys) && sys > 1_500_000_000_000,
+            offset === 0,
+        ].join();
+        "#,
+        "true,true,true,true,true",
+    );
+}
+
+#[test]
+fn error_is_error_matches_brand_and_rejects_proxies_and_construct() {
+    let engine = Evaluator::new(Default::default()).unwrap();
+    check(
+        &engine,
+        r#"
+        let ctorThrew = false;
+        try { new Error.isError(); } catch (e) { ctorThrew = e instanceof TypeError; }
+        return [
+            typeof Error.isError === "function",
+            Error.isError.length === 1,
+            Error.isError(new Error("x")),
+            Error.isError(new TypeError("y")),
+            Error.isError({}),
+            Error.isError(null),
+            Error.isError("x"),
+            Error.isError(new Proxy(new Error("p"), {})),
+            ctorThrew,
+        ].join();
+        "#,
+        "true,true,true,true,false,false,false,false,true",
     );
 }

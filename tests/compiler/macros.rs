@@ -4280,3 +4280,71 @@ fn demanded_record_initializers_restore_generation_views_after_nested_demand_and
         "42\n"
     );
 }
+
+#[test]
+fn macro_namespace_without_require_compiles_in_process() {
+    let sources = Sources::new();
+    sources.write(
+        "plain.cljs",
+        "(ns plain) (defmacro m [x] `(+ ~x 1)) (js/console.log (m 5))",
+    );
+    assert_eq!(execute(&sources.compile("plain").unwrap()), "6\n");
+
+    let separate = Sources::new();
+    separate.write("app/m.cljs", "(ns app.m) (defmacro m [x] `(+ ~x 1))");
+    separate.write(
+        "app/core.cljs",
+        "(ns app.core (:require [app.m :refer [m]])) (js/console.log (m 5))",
+    );
+    assert_eq!(execute(&separate.compile("app.core").unwrap()), "6\n");
+}
+
+#[test]
+fn lazy_macro_realization_error_preserves_native_and_string_causes_and_skips_proxy() {
+    let cases = [
+        (
+            "exi",
+            r#"(defmacro exi [] (map (fn [x] (if (= x 2) (throw (ex-info "real-cause-exinfo" {})) x)) [1 2 3])) (vec (exi))"#,
+            "real-cause-exinfo",
+        ),
+        (
+            "boom",
+            r#"(defmacro boom [] (map (fn [x] (if (= x 2) (throw (js/Error. "real-cause-boom")) x)) [1 2 3])) (vec (boom))"#,
+            "real-cause-boom",
+        ),
+        (
+            "typ",
+            r#"(defmacro typ [] (map (fn [x] (if (= x 2) (throw (js/TypeError. "real-cause-type")) x)) [1 2 3])) (vec (typ))"#,
+            "real-cause-type",
+        ),
+        (
+            "strg",
+            r#"(defmacro strg [] (map (fn [x] (if (= x 2) (throw "real-cause-string") x)) [1 2 3])) (vec (strg))"#,
+            "real-cause-string",
+        ),
+    ];
+    for (name, source, expected) in cases {
+        let mut host = MacroHost::new();
+        let error = light_cljs::compile_with_macros(source, &mut host)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("lazy realization failure at $") && error.contains(expected),
+            "{name}: {error}"
+        );
+    }
+    let mut host = MacroHost::new();
+    let proxy_source = r#"
+      (defmacro prx []
+        (let [p (js/Proxy. (js/Error. "hidden-proxy")
+                           #js {:getOwnPropertyDescriptor
+                                (fn [_ _] (throw (js/Error. "proxy-trap-fired")))})]
+          (map (fn [x] (if (= x 2) (throw p) x)) [1 2 3])))
+      (vec (prx))"#;
+    let error = light_cljs::compile_with_macros(proxy_source, &mut host)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("lazy realization failure at $"), "{error}");
+    assert!(!error.contains("proxy-trap-fired"), "{error}");
+    assert!(!error.contains("hidden-proxy"), "{error}");
+}

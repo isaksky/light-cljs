@@ -280,6 +280,7 @@ RangedIteratorHelper	ranged-iterator	fn	-	any	any	effect	invoke	rangedIterator
 Iter	iter	fn	-	any	any	effect	invoke	sequenceIterator
 Es6IteratorSeq	es6-iterator-seq	fn	-	any	any	effect	invoke	iteratorSeq
 Es6Iterator	es6-iterator	fn	-	any	any	effect	invoke	es6Iterator
+Es6EntriesIterator	es6-entries-iterator	fn	-	any	any	effect	invoke	es6EntriesIterator
 ApplyTo	apply-to	fn	-	any	any	effect	invoke	applyTo
 MkBoundFn	mk-bound-fn	fn	-	any	any	effect	invoke	mkBoundFn
 EquivMap	equiv-map	fn	-	any	any	effect	invoke	equivMap

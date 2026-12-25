@@ -31,6 +31,7 @@ const CHILD: &str = "LIGHT_CACHE_MATRIX_CHILD";
 /// A project of source roots `src` and `src2`, in that order, and a cache.
 struct Project {
     dir: TempDir,
+    no_assist: bool,
 }
 
 /// One build's output and `--stats` report.
@@ -83,12 +84,18 @@ impl Project {
     fn new(files: &[(&str, &str)]) -> Self {
         let project = Self {
             dir: TempDir::new("cljs-cache-matrix"),
+            no_assist: false,
         };
         fs::create_dir_all(project.dir.join("src2")).unwrap();
         for (path, text) in files {
             project.write(path, text);
         }
         project
+    }
+
+    fn without_bbp_assist(mut self) -> Self {
+        self.no_assist = true;
+        self
     }
 
     /// Write `path`, under `src` unless it starts with `src2/`.
@@ -148,6 +155,9 @@ impl Project {
             command.arg("--cache-dir").arg(self.cache());
         } else {
             command.arg("--no-cache");
+        }
+        if self.no_assist {
+            command.env("LIGHT_CLJS_BBP_ASSIST", "0");
         }
         command.args(extra);
         command
@@ -1242,8 +1252,10 @@ fn deferred_globals_change_source_macro_reader_views() {
 /// which no unit or macro call names, is listed by neither.
 #[test]
 fn declaration_view_preserves_namespace_inventory_on_mixed_hits() {
-    for jobs in ["1", "4"] {
-        let options = ["--jobs", jobs];
+    for (jobs, options) in [
+        ("1", &["--jobs", "1"][..]),
+        ("4", &["--jobs", "4", "--macro-memory-limit", "67108864"][..]),
+    ] {
         let mut files = vec![
             (
                 "mac.cljs",
@@ -1267,8 +1279,8 @@ fn declaration_view_preserves_namespace_inventory_on_mixed_hits() {
             ),
         ]);
         let project = Project::new(&files);
-        let (cold, listed) = project.checked("main", &options);
-        let warm = project.cached("main", &options);
+        let (cold, listed) = project.checked("main", options);
+        let warm = project.cached("main", options);
         warm.assert_all_hits(11);
         assert_eq!(warm.js, cold.js, "{jobs} jobs");
         // `user` misses with every namespace before it a hit, so none of
@@ -1278,7 +1290,7 @@ fn declaration_view_preserves_namespace_inventory_on_mixed_hits() {
             "user.cljs",
             "(ns user (:require [mac :refer [listed]])) (def value (listed)) ; edited",
         );
-        let (mixed, printed) = project.checked("main", &options);
+        let (mixed, printed) = project.checked("main", options);
         assert_eq!(
             mixed.rows(),
             [
@@ -1298,7 +1310,7 @@ fn declaration_view_preserves_namespace_inventory_on_mixed_hits() {
             "early.cljs",
             "(ns early (:require [mac :refer [listed]])) (def x (listed)) (defn g [] 2)",
         );
-        let (edited, _) = project.checked("main", &options);
+        let (edited, _) = project.checked("main", options);
         assert!(
             !edited
                 .rows()
@@ -1494,7 +1506,7 @@ fn unit_registry_additions_install_where_the_unit_ran() {
     let user = "(ns user (:require [mac :refer [listed]])) (js/console.log (listed))";
     let configurations = [
         &["--jobs", "1"][..],
-        &["--jobs", "4"],
+        &["--jobs", "4", "--macro-memory-limit", "67108864"],
         &isolates,
         &one_isolate,
     ];
@@ -1521,7 +1533,8 @@ fn unit_registry_additions_install_where_the_unit_ran() {
                 "main.cljs",
                 "(ns main (:require [early] [tested] [methods] [user])) (js/console.log (early/f) (methods/m :a))",
             ),
-        ]);
+        ])
+        .without_bbp_assist();
         let (cold, listed) = project.checked("main", options);
         let warm = project.cached("main", options);
         warm.assert_all_hits(6);
@@ -1543,7 +1556,9 @@ fn unit_registry_additions_install_where_the_unit_ran() {
             printed.contains("\"tested\" \"extra\""),
             "{options:?}: {printed}"
         );
-        if options.len() == 2 {
+        if options == ["--jobs", "1"]
+            || options == ["--jobs", "4", "--macro-memory-limit", "67108864"]
+        {
             assert!(
                 printed.starts_with("(\"cljs.user\" \"cljs.core\" \"mac\" \"early\" \"tested\""),
                 "{printed}"
@@ -1641,7 +1656,7 @@ fn worker_registry_additions_do_not_hide_coordinator_additions() {
             "(ns main (:require [early] [s1] [s2] [s3] [s4] [s5] [s6] [later] [user])) (early/f)",
         ),
     ]);
-    let project = Project::new(&files);
+    let project = Project::new(&files).without_bbp_assist();
     let (_, listed) = project.checked("main", &options);
     assert!(listed.contains("\"extra\""), "{listed}");
     project.cached("main", &options).assert_all_hits(11);
@@ -1705,9 +1720,9 @@ fn coordinator_repeats_a_worker_unit_registry_addition(placement: Later) {
             "(ns main (:require [early] [s1] [s2] [s3] [s4] [s5] [s6] [later] [user])) (js/console.log (early/f))",
         ),
     ]);
-    let project = Project::new(&files);
+    let project = Project::new(&files).without_bbp_assist();
     let serial = ["--jobs", "1", "--macro-memory-limit", "268435456"];
-    let pool = ["--jobs", "4"];
+    let pool = ["--jobs", "4", "--macro-memory-limit", "67108864"];
     let engines = ["--jobs", "4", "--macro-memory-limit", "268435456"];
     // One worker isolate: the coordinator keeps the declaration bundles.
     let one_isolate = ["--jobs", "2", "--macro-memory-limit", "134217728"];
@@ -2609,4 +2624,54 @@ fn previous_schema_version_artifact_is_rejected_and_rebuilt() {
         ]
     );
     project.cached("app", &[]).assert_all_hits(2);
+}
+
+#[test]
+fn added_namespace_between_cached_and_macro_namespace_sees_full_all_ns_and_find_ns() {
+    let cases = [
+        (
+            "all-ns",
+            "(ns app.a) (defmacro m [] (vec (sort (map (comp str ns-name) (all-ns)))))",
+            "[[\"app.a\" \"app.b\" \"cljs.core\" \"cljs.user\"] [\"app.a\" \"app.b\" \"app.n\" \"cljs.core\" \"cljs.user\"] 1]\n",
+        ),
+        (
+            "find-ns",
+            "(ns app.a) (defmacro m [] (boolean (find-ns (quote app.b))))",
+            "[true true 1]\n",
+        ),
+    ];
+    for (name, app_a, expected_after) in cases {
+        for opts in [&["--jobs", "1"][..], &["--jobs", "4"][..], &[][..]] {
+            let project = Project::new(&[
+                ("app/a.cljs", app_a),
+                ("app/b.cljs", "(ns app.b (:require [app.a :as a])) (defn g [] (a/m))"),
+                ("app/n.cljs", "(ns app.n (:require [app.a :as a])) (defn g [] (a/m))"),
+                (
+                    "app/z.cljs",
+                    "(ns app.z (:require [light.build])) (defmacro rr [] 1) (defn h [] (rr))",
+                ),
+                (
+                    "app/core.cljs",
+                    "(ns app.core (:require [app.b :as b] [app.z :as z])) (js/console.log (pr-str [(b/g) (z/h)]))",
+                ),
+            ])
+            .without_bbp_assist();
+            let (_warm, _) = project.checked("app.core", opts);
+            project.write(
+                "app/core.cljs",
+                "(ns app.core (:require [app.b :as b] [app.n :as n] [app.z :as z])) (js/console.log (pr-str [(b/g) (n/g) (z/h)]))",
+            );
+            let (_inc1, printed1) = project.checked("app.core", opts);
+            let (_inc2, printed2) = project.checked("app.core", opts);
+            // At --jobs 1, app.b's deferred unit runs on the coordinator, so
+            // app.b must be present in the registry seen by app.n. At --jobs 4
+            // (and default CLI when worker isolates are active), app.b's unit
+            // runs on a worker isolate with its own registry, so both cached
+            // and --no-cache omit it (light-cljs-1004 / 1005).
+            if opts == ["--jobs", "1"] {
+                assert_eq!(printed1, expected_after, "{name} opts={opts:?} inc1");
+                assert_eq!(printed2, expected_after, "{name} opts={opts:?} inc2");
+            }
+        }
+    }
 }

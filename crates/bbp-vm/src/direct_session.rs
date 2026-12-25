@@ -96,6 +96,7 @@ struct SavedJob {
     queue: ArenaVec<crate::continuations::Task>,
     queue_head: i64,
     draining: bool,
+    defer_jobs: bool,
     entry: Value,
     rejections: ArenaVec<u32>,
     rejection_head: i64,
@@ -154,6 +155,7 @@ impl SavedJob {
             queue: job.queue,
             queue_head: job.queue_head,
             draining: job.draining,
+            defer_jobs: job.defer_jobs,
             entry: job.entry,
             rejections: job.rejections,
             rejection_head: job.rejection_head,
@@ -213,6 +215,7 @@ impl SavedJob {
             queue: self.queue,
             queue_head: self.queue_head,
             draining: self.draining,
+            defer_jobs: self.defer_jobs,
             entry: self.entry,
             rejections: self.rejections,
             rejection_head: self.rejection_head,
@@ -289,7 +292,7 @@ fn default_heap() -> Heap {
             stack: 1048576i64,
             shapes: 1048576i64,
             conts: 1048576i64,
-            code: 1048576i64,
+            code: 16777216i64,
             buffer_bytes: 67108864i64,
         },
         extras: ArenaVec::new(),
@@ -360,7 +363,10 @@ struct SessionCore {
     state: SessionState,
     reply_kind: session_wire::Reply,
     skip_encode: bool,
+    defer_jobs_default: bool,
     last_result: Value,
+    pending_queue: ArenaVec<crate::continuations::Task>,
+    pending_rejections: ArenaVec<u32>,
     saved_job: Option<SavedJob>,
     reply_buf: ArenaVec<u8>,
     drop_buf: ArenaVec<u32>,
@@ -400,6 +406,8 @@ impl SessionCore {
 
     #[inline(always)]
     fn close_core(&mut self, heap: &mut Heap) {
+        self.pending_queue.clear();
+        self.pending_rejections.clear();
         if let Some(sj) = self.saved_job.take() {
             let mut job = sj.into_job(heap);
             source_vm::retire(&mut job, false);
@@ -579,12 +587,28 @@ impl SessionCore {
     }
 
     fn finish_job(&mut self, mut job: Job<'_>) -> DirectReplyMeta {
+        self.pending_queue.clear();
+        self.pending_rejections.clear();
+        let fatal = job.fault == Fault::MemoryLimit
+            || (job.fault != Fault::None
+                && ((!job.thrown && !source_vm::catchable(job.fault))
+                    || job.fault == Fault::StackLimit));
+        if !fatal {
+            if job.queue_head < (job.queue.len() as i64) {
+                self.pending_queue
+                    .append_slice(&job.queue[(job.queue_head as usize)..]);
+            }
+            if job.rejection_head < (job.rejections.len() as i64) {
+                self.pending_rejections
+                    .append_slice(&job.rejections[(job.rejection_head as usize)..]);
+            }
+        }
         self.clean = job.status == Status::Complete
             && job.fault == Fault::None
             && !job.effect_pending
             && job.frames.is_empty()
-            && job.queue_head == (job.queue.len() as i64)
-            && job.rejection_head == (job.rejections.len() as i64)
+            && self.pending_queue.is_empty()
+            && self.pending_rejections.is_empty()
             && job.claims == 0;
         if self.native.report {
             jit::report(&mut self.native, false);
@@ -705,6 +729,11 @@ impl DirectSession {
     }
 
     #[inline(always)]
+    pub fn set_defer_jobs(&mut self, defer: bool) {
+        self.core.defer_jobs_default = defer;
+    }
+
+    #[inline(always)]
     pub fn is_closed(&self) -> bool {
         self.core.state == SessionState::Closed
     }
@@ -745,7 +774,10 @@ impl DirectSession {
                 state: SessionState::Closed,
                 reply_kind: session_wire::Reply::Plain,
                 skip_encode: false,
+                defer_jobs_default: false,
                 last_result: value::js_undefined(),
+                pending_queue: ArenaVec::new(),
+                pending_rejections: ArenaVec::new(),
                 saved_job: None,
                 reply_buf: ArenaVec::new(),
                 drop_buf: ArenaVec::new(),
@@ -1048,9 +1080,10 @@ impl DirectSession {
 
     fn start_and_run_val(&mut self, v: Value, max_ticks: i64) -> DirectReplyMeta {
         self.core.pending = application::export_after(&mut self.heap, v);
-        let rk = {
+        let (rk, is_drain_jobs) = {
             let slot = compiler_intrinsics::dense_slot(&self.heap, v, 1i64);
-            session_wire::reply_kind(&mut self.heap, slot, self.core.compact)
+            let drain = value::is_string(slot) && source_vm::key_is(&mut self.heap, slot, b"drainJobs");
+            (session_wire::reply_kind(&mut self.heap, slot, self.core.compact), drain)
         };
         self.core.reply_kind = rk;
 
@@ -1093,11 +1126,12 @@ impl DirectSession {
             claims: 0i64,
             can_write_code: true,
             compiled_ops: 0i64,
-            queue: ArenaVec::new(),
+            queue: core::mem::take(&mut self.core.pending_queue),
             queue_head: 0i64,
             draining: false,
+            defer_jobs: self.core.defer_jobs_default && !is_drain_jobs,
             entry: value::js_undefined(),
-            rejections: ArenaVec::new(),
+            rejections: core::mem::take(&mut self.core.pending_rejections),
             rejection_head: 0i64,
             rejection_observer: self.core.entry,
             inline_calls: true,
@@ -1295,11 +1329,12 @@ impl DirectSession {
             claims: 0i64,
             can_write_code: true,
             compiled_ops: 0i64,
-            queue: ArenaVec::new(),
+            queue: core::mem::take(&mut self.core.pending_queue),
             queue_head: 0i64,
             draining: false,
+            defer_jobs: self.core.defer_jobs_default,
             entry: value::js_undefined(),
-            rejections: ArenaVec::new(),
+            rejections: core::mem::take(&mut self.core.pending_rejections),
             rejection_head: 0i64,
             rejection_observer: self.core.entry,
             inline_calls: true,
@@ -1331,10 +1366,12 @@ impl DirectSession {
             }
             return self.core.fail_and_close_core(&mut self.heap, b"Invalid BBP request");
         }
-        let rk = {
+        let (rk, is_drain_jobs) = {
             let slot = compiler_intrinsics::dense_slot(&*job.heap, v, 1i64);
-            session_wire::reply_kind(job.heap, slot, self.core.compact)
+            let drain = value::is_string(slot) && source_vm::key_is(job.heap, slot, b"drainJobs");
+            (session_wire::reply_kind(job.heap, slot, self.core.compact), drain)
         };
+        job.defer_jobs = self.core.defer_jobs_default && !is_drain_jobs;
         self.core.reply_kind = rk;
 
         let args = [v];

@@ -2965,7 +2965,11 @@ pub(crate) fn session_evaluator(
 ) -> Result<Box<dyn SessionEvaluator>, EvalError> {
     match engine {
         #[cfg(light_bbp)]
-        EvalEngine::Bbp => Ok(Box::new(Evaluator::interactive(options)?)),
+        EvalEngine::Bbp => {
+            let evaluator = Evaluator::interactive(options)?;
+            evaluator.enable_deferred_jobs();
+            Ok(Box::new(evaluator))
+        }
         #[cfg(light_v8)]
         EvalEngine::V8 => Ok(Box::new(crate::v8_evaluator::V8Evaluator::interactive(
             options,

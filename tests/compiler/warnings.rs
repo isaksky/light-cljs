@@ -1856,3 +1856,63 @@ fn warning_order_and_failure_truncation_match_across_modes_and_caches() {
         "{failing_stderr}"
     );
 }
+
+#[test]
+fn no_resolve_allows_forward_def_inline_and_from_macro_without_warning() {
+    use light_cljs::compiler::analyze_namespace_entry;
+    use light_cljs::{ApplicationOptions, OptimizationLevel, prepare_application};
+
+    let inline = "(let [v ^:cljs.analyzer/no-resolve cache-x] (def cache-x 42) (js/console.log v))";
+    assert!(warnings(inline, false).is_empty());
+
+    let dir = TempDir::new("cljs-no-resolve");
+    std::fs::write(
+        dir.join("m.cljc"),
+        "(ns m)\n\
+         (defmacro later [] `(let [v# ~(vary-meta 'cache-x assoc :cljs.analyzer/no-resolve true)] (def ~'cache-x 42) v#))\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.cljs"),
+        "(ns app (:require [m :refer [later]]))\n\
+         (def inline-v (let [v ^:cljs.analyzer/no-resolve inline-x] (def inline-x 7) v))\n\
+         (js/console.log inline-v (later))\n",
+    )
+    .unwrap();
+    let mut macro_warnings = Vec::new();
+    let program = analyze_namespace_entry(
+        "app",
+        &[dir.path().to_path_buf()],
+        &mut light_cljs::MacroHost::new(),
+        AnalysisOptions::default(),
+        &mut macro_warnings,
+    )
+    .unwrap();
+    assert!(macro_warnings.is_empty(), "{macro_warnings:?}");
+    for level in OptimizationLevel::ALL {
+        let js = prepare_application(&program, ApplicationOptions::new(level)).emit_js();
+        assert_eq!(
+            crate::canonical_json::node_stdout(&js),
+            "undefined undefined\n",
+            "level={level:?}"
+        );
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_light-cljs"))
+        .args([
+            "compile",
+            "--no-cache",
+            "--warnings",
+            "--entry",
+            "app",
+            "--source-paths",
+            dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("undeclared-var"),
+        "unexpected warning: {stderr}"
+    );
+}

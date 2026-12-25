@@ -2,7 +2,7 @@
 #![allow(unused_variables, unused_mut, unused_parens, dead_code, non_snake_case, non_camel_case_types, non_upper_case_globals, clippy::all)]
 
 pub fn parse(p: &mut crate::js_syntax::Tree, source: &[u8]) -> bool {
-    if (((source).len() as i64) > 8388608i64) {
+    if (((source).len() as i64) > 67108864i64) {
         { let _a0 = crate::js_lexer::Token { kind: crate::js_lexer::Lexeme::End, start: 0i64, end: 0i64, newline: false, escaped: false, external: false, }; crate::js_syntax::fail_at(p, _a0, b"JavaScript source limit exceeded" as &[u8], true) };
         return false;
     }

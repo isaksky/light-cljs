@@ -5305,8 +5305,6 @@ pub fn compile_function(code: &crate::source_vm::Code, fid: i64, out: &mut bbp_r
                 { let _a458 = (d).wrapping_sub(1i64); load_op(out, 0i64, _a458) };
                 movz_x(out, 9i64, 1i64, 0i64);
                 stp_x(out, 9i64, 0i64, 19i64, 256i64);
-                { let _pv459 = emit_b_placeholder(out); (throw_fixups).push(_pv459) };
-                { let _rn460 = ((((out).len() as i64)).wrapping_sub(4i64)) as usize; (out).truncate_checked(_rn460) };
                 movz_x(out, 15i64, 1i64, 0i64);
                 { let _pv461 = emit_b_placeholder(out); (throw_fixups).push(_pv461) };
             },

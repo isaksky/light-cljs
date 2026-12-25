@@ -354,6 +354,7 @@ enable-console-print!	{:file "cljs/core.cljs", :line 199, :column 1, :end-line 1
 ensure-reduced	{:file "cljs/core.cljs", :line 1526, :column 1, :end-line 1526, :end-column 21, :doc "If x is already reduced?, returns it, else returns (reduced x)", :arglists ([x])}
 equiv-map	{:file "cljs/core.cljs", :line 6613, :column 1, :end-line 6613, :end-column 16, :doc "Test map equivalence. Returns true if x equals y, otherwise returns false.", :arglists ([x y])}
 es6-iterator	{:file "cljs/core.cljs", :line 1370, :column 1, :end-line 1370, :end-column 19, :doc "Return a ES2015+ compatible iterator for coll.", :arglists ([coll])}
+es6-entries-iterator	{:file "cljs/core.cljs", :line 1378, :column 1, :end-line 1378, :end-column 27, :doc "Return an ES2015+ compatible entries iterator for coll.", :arglists ([coll] [coll set-entries?])}
 es6-iterator-seq	{:file "cljs/core.cljs", :line 1385, :column 1, :end-line 1385, :end-column 23, :doc "Given an ES2015+ compatible iterator return a seq.", :arglists ([iter])}
 eval	{:file "cljs/core.cljs", :line 12339, :column 1, :end-line 12339, :end-column 11, :doc "Evaluates the form data structure (not text!) and returns the result.\n  Delegates to cljs.core/*eval*. Intended for use in self-hosted ClojureScript,\n  which sets up an implementation of cljs.core/*eval* for that environment.", :arglists ([form])}
 even?	{:file "cljs/core.cljs", :line 4455, :column 1, :end-line 4455, :end-column 12, :doc "Returns true if n is even, throws an exception if n is not an integer", :arglists ([n])}

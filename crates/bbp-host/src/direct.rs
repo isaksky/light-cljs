@@ -175,7 +175,7 @@ pub fn wait_rep(handle: u64, timeout_ms: i32) -> i32 {
             let mut first = true;
             loop {
                 let meta: DirectReplyMeta =
-                    sess.step(if first { req_slice } else { &[] }, 32i64);
+                    sess.step(if first { req_slice } else { &[] }, 1i64);
                 first = false;
                 if !meta.timed_out {
                     return meta;
@@ -316,6 +316,16 @@ pub fn cancel(handle: u64) {
     rt.cancelled = true;
 }
 
+pub fn set_defer_jobs(handle: u64, defer: bool) {
+    if handle == 0 {
+        return;
+    }
+    let rt = unsafe { rt_mut(handle) };
+    if let Some(sess) = rt.session.as_mut() {
+        sess.set_defer_jobs(defer);
+    }
+}
+
 pub fn close(handle: u64, _wait_ms: i32, _cancel_now: i32) {
     if handle == 0 {
         return;
@@ -371,14 +381,14 @@ where
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rt.arena.with(|| {
             let first_meta = if sess.is_export_continuation() {
-                sess.step_continue_direct(32i64)
+                sess.step_continue_direct(1i64)
             } else {
                 match sess.prepare_direct() {
                     Err(meta) => meta,
                     Ok(is_host_reply) => {
                         let f = build_opt.take().unwrap();
                         match f(&mut sess.heap) {
-                            Ok(val) => sess.run_direct(val, is_host_reply, 32i64),
+                            Ok(val) => sess.run_direct(val, is_host_reply, 1i64),
                             Err(e) => {
                                 build_err = Some(e);
                                 return DirectReplyMeta {
@@ -397,7 +407,7 @@ where
                 if Instant::now() >= dl {
                     return meta;
                 }
-                meta = sess.step_continue_direct(32i64);
+                meta = sess.step_continue_direct(1i64);
             }
             meta
         })
@@ -429,13 +439,13 @@ pub fn step_grow_direct(handle: u64, offered: i64, timeout_ms: i32) -> i32 {
     let timeout = Duration::from_millis(timeout_ms.max(1) as u64);
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rt.arena.with(|| {
-            let mut meta = sess.step_grow_direct(offered, 32i64);
+            let mut meta = sess.step_grow_direct(offered, 1i64);
             while meta.timed_out {
                 let dl = *deadline.get_or_insert_with(|| Instant::now() + timeout);
                 if Instant::now() >= dl {
                     return meta;
                 }
-                meta = sess.step_continue_direct(32i64);
+                meta = sess.step_continue_direct(1i64);
             }
             meta
         })
@@ -463,7 +473,7 @@ pub fn step_continue_direct(handle: u64, timeout_ms: i32) -> i32 {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rt.arena.with(|| {
             loop {
-                let meta = sess.step_continue_direct(32i64);
+                let meta = sess.step_continue_direct(1i64);
                 if !meta.timed_out {
                     return meta;
                 }

@@ -491,7 +491,7 @@ pub fn call_for_aot(owner: &mut crate::source_vm::Job<'_>, base: i64, argc: i64,
     }
     if ((owner.inline_calls && crate::value::is_object(callee)) && ({ let _a4 = ((crate::value::id(callee)) as i64); crate::source_vm::node(&*(owner.heap), _a4) }.kind == 4i8)) {
         let mut id: u32 = { let _a5 = ((crate::value::id(callee)) as i64); crate::source_vm::node(&*(owner.heap), _a5) }.function;
-        let mut v: crate::value::Value = if (method && (((id) as i64) < 467i64)) {
+        let mut v: crate::value::Value = if (method && (((id) as i64) < 470i64)) {
             let _qargs = bbp_rt::SmallSlice::<_, 8>::from_slice(&(owner.operands)[(first) as usize..]);
             { let _a6 = crate::realm::BUILTINS[(id) as usize].which; let _a7 = bbp_rt::idx_nobc(&(owner.operands)[..], (base) as usize); crate::source_vm::quick_method(owner, _a6, _a7, &_qargs[..]) }
         } else { crate::value::js_hole() };

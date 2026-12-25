@@ -471,6 +471,9 @@ pub enum Builtin {
     AsyncGeneratorThrow,
     PromiseSpecies,
     CaptureCapability,
+    ErrorIsError,
+    ErrorStackGet,
+    ErrorStackSet,
 }
 unsafe impl bbp_rt::Pod for Builtin {}
 impl bbp_rt::GooseDisplay for Builtin {
@@ -943,6 +946,9 @@ impl bbp_rt::GooseDisplay for Builtin {
             Builtin::AsyncGeneratorThrow => b"Builtin.AsyncGeneratorThrow",
             Builtin::PromiseSpecies => b"Builtin.PromiseSpecies",
             Builtin::CaptureCapability => b"Builtin.CaptureCapability",
+            Builtin::ErrorIsError => b"Builtin.ErrorIsError",
+            Builtin::ErrorStackGet => b"Builtin.ErrorStackGet",
+            Builtin::ErrorStackSet => b"Builtin.ErrorStackSet",
         };
         out.append_slice(tag);
     }
@@ -1045,7 +1051,7 @@ impl Default for Leaf {
     }
 }
 
-pub const BUILTINS: [BuiltinInfo; 467] = [
+pub const BUILTINS: [BuiltinInfo; 470] = [
     BuiltinInfo { which: Builtin::MacroReaderFunction, name: bbp_rt::InlineVec::from_copy_slice(b"macroReaderFunction"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Inc, name: bbp_rt::InlineVec::from_copy_slice(b"inc"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Mapv, name: bbp_rt::InlineVec::from_copy_slice(b"mapv"), length: 2u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Vec, name: bbp_rt::InlineVec::from_copy_slice(b"vec"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Into, name: bbp_rt::InlineVec::from_copy_slice(b"into"), length: 2u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Gensym, name: bbp_rt::InlineVec::from_copy_slice(b"gensym"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::SharedIncrement, name: bbp_rt::InlineVec::from_copy_slice(b"sharedIncrement"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::SharedRead, name: bbp_rt::InlineVec::from_copy_slice(b"sharedRead"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::External, name: bbp_rt::InlineVec::from_copy_slice(b"external"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Retired, name: bbp_rt::InlineVec::from_copy_slice(b""), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::VectorFromArray, name: bbp_rt::InlineVec::from_copy_slice(b"vectorFromArray"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ListFromArray, name: bbp_rt::InlineVec::from_copy_slice(b"listFromArray"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::MapFromArray, name: bbp_rt::InlineVec::from_copy_slice(b"mapFromArray"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::SetFromArray, name: bbp_rt::InlineVec::from_copy_slice(b"setFromArray"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::FunctionPrototypeCall, name: bbp_rt::InlineVec::from_copy_slice(b"call"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::FnRest, name: bbp_rt::InlineVec::from_copy_slice(b"fnRest"), length: 2u8, plan: 0u8, }, 
     BuiltinInfo { which: Builtin::Sequence, name: bbp_rt::InlineVec::from_copy_slice(b"sequence"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::MapSeq, name: bbp_rt::InlineVec::from_copy_slice(b"mapSeq"), length: 2u8, plan: 0u8, }, BuiltinInfo { which: Builtin::List, name: bbp_rt::InlineVec::from_copy_slice(b"list"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Symbol, name: bbp_rt::InlineVec::from_copy_slice(b"symbol"), length: 2u8, plan: 0u8, }, BuiltinInfo { which: Builtin::IntrinsicRegExp, name: bbp_rt::InlineVec::from_copy_slice(b"intrinsicRegExp"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::FunctionPrototype, name: bbp_rt::InlineVec::from_copy_slice(b""), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Object, name: bbp_rt::InlineVec::from_copy_slice(b"Object"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Function, name: bbp_rt::InlineVec::from_copy_slice(b"Function"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Array, name: bbp_rt::InlineVec::from_copy_slice(b"Array"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Error, name: bbp_rt::InlineVec::from_copy_slice(b"Error"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::EvalError, name: bbp_rt::InlineVec::from_copy_slice(b"EvalError"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::RangeError, name: bbp_rt::InlineVec::from_copy_slice(b"RangeError"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ReferenceError, name: bbp_rt::InlineVec::from_copy_slice(b"ReferenceError"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::SyntaxError, name: bbp_rt::InlineVec::from_copy_slice(b"SyntaxError"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::TypeError, name: bbp_rt::InlineVec::from_copy_slice(b"TypeError"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::URIError, name: bbp_rt::InlineVec::from_copy_slice(b"URIError"), length: 1u8, plan: 0u8, }, 
     BuiltinInfo { which: Builtin::InternalError, name: bbp_rt::InlineVec::from_copy_slice(b"InternalError"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ObjectGetPrototypeOf, name: bbp_rt::InlineVec::from_copy_slice(b"getPrototypeOf"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ObjectIs, name: bbp_rt::InlineVec::from_copy_slice(b"is"), length: 2u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ObjectHasOwn, name: bbp_rt::InlineVec::from_copy_slice(b"hasOwn"), length: 2u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ObjectPrototypeHasOwnProperty, name: bbp_rt::InlineVec::from_copy_slice(b"hasOwnProperty"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ObjectPrototypeValueOf, name: bbp_rt::InlineVec::from_copy_slice(b"valueOf"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ObjectPrototypeToString, name: bbp_rt::InlineVec::from_copy_slice(b"toString"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ArrayIsArray, name: bbp_rt::InlineVec::from_copy_slice(b"isArray"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ErrorPrototypeToString, name: bbp_rt::InlineVec::from_copy_slice(b"toString"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::SymbolFunction, name: bbp_rt::InlineVec::from_copy_slice(b"Symbol"), length: 0u8, plan: 3u8, }, BuiltinInfo { which: Builtin::ObjectGetOwnPropertyDescriptor, name: bbp_rt::InlineVec::from_copy_slice(b"getOwnPropertyDescriptor"), length: 2u8, plan: 0u8, }, BuiltinInfo { which: Builtin::NativeCoreBinding, name: bbp_rt::InlineVec::from_copy_slice(b"nativeCoreBinding"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ArrayPrototypeMap, name: bbp_rt::InlineVec::from_copy_slice(b"map"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ArrayPrototypeForEach, name: bbp_rt::InlineVec::from_copy_slice(b"forEach"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Atom, name: bbp_rt::InlineVec::from_copy_slice(b"atom"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::Deref, name: bbp_rt::InlineVec::from_copy_slice(b"deref"), length: 1u8, plan: 0u8, }, 
@@ -1075,7 +1081,7 @@ pub const BUILTINS: [BuiltinInfo; 467] = [
     BuiltinInfo { which: Builtin::BufferIsView, name: bbp_rt::InlineVec::from_copy_slice(b"isView"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::BufferSlice, name: bbp_rt::InlineVec::from_copy_slice(b"slice"), length: 2u8, plan: 8u8, }, BuiltinInfo { which: Builtin::BufferByteLength, name: bbp_rt::InlineVec::from_copy_slice(b"get byteLength"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::DataBuffer, name: bbp_rt::InlineVec::from_copy_slice(b"get buffer"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::DataByteLength, name: bbp_rt::InlineVec::from_copy_slice(b"get byteLength"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::DataByteOffset, name: bbp_rt::InlineVec::from_copy_slice(b"get byteOffset"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::TypedBuffer, name: bbp_rt::InlineVec::from_copy_slice(b"get buffer"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::TypedByteLength, name: bbp_rt::InlineVec::from_copy_slice(b"get byteLength"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::TypedByteOffset, name: bbp_rt::InlineVec::from_copy_slice(b"get byteOffset"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::TypedLength, name: bbp_rt::InlineVec::from_copy_slice(b"get length"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::TypedSet, name: bbp_rt::InlineVec::from_copy_slice(b"set"), length: 1u8, plan: 21u8, }, BuiltinInfo { which: Builtin::TypedSlice, name: bbp_rt::InlineVec::from_copy_slice(b"slice"), length: 2u8, plan: 8u8, }, BuiltinInfo { which: Builtin::TypedSubarray, name: bbp_rt::InlineVec::from_copy_slice(b"subarray"), length: 2u8, plan: 8u8, }, BuiltinInfo { which: Builtin::DataGetInt8, name: bbp_rt::InlineVec::from_copy_slice(b"getInt8"), length: 1u8, plan: 4u8, }, BuiltinInfo { which: Builtin::DataSetInt8, name: bbp_rt::InlineVec::from_copy_slice(b"setInt8"), length: 2u8, plan: 8u8, }, BuiltinInfo { which: Builtin::DataGetUint8, name: bbp_rt::InlineVec::from_copy_slice(b"getUint8"), length: 1u8, plan: 4u8, }, 
     BuiltinInfo { which: Builtin::DataSetUint8, name: bbp_rt::InlineVec::from_copy_slice(b"setUint8"), length: 2u8, plan: 8u8, }, BuiltinInfo { which: Builtin::DataGetInt16, name: bbp_rt::InlineVec::from_copy_slice(b"getInt16"), length: 1u8, plan: 4u8, }, BuiltinInfo { which: Builtin::DataSetInt16, name: bbp_rt::InlineVec::from_copy_slice(b"setInt16"), length: 2u8, plan: 8u8, }, BuiltinInfo { which: Builtin::DataGetUint16, name: bbp_rt::InlineVec::from_copy_slice(b"getUint16"), length: 1u8, plan: 4u8, }, BuiltinInfo { which: Builtin::DataSetUint16, name: bbp_rt::InlineVec::from_copy_slice(b"setUint16"), length: 2u8, plan: 8u8, }, BuiltinInfo { which: Builtin::DataGetInt32, name: bbp_rt::InlineVec::from_copy_slice(b"getInt32"), length: 1u8, plan: 4u8, }, BuiltinInfo { which: Builtin::DataSetInt32, name: bbp_rt::InlineVec::from_copy_slice(b"setInt32"), length: 2u8, plan: 8u8, }, BuiltinInfo { which: Builtin::DataGetUint32, name: bbp_rt::InlineVec::from_copy_slice(b"getUint32"), length: 1u8, plan: 4u8, }, BuiltinInfo { which: Builtin::DataSetUint32, name: bbp_rt::InlineVec::from_copy_slice(b"setUint32"), length: 2u8, plan: 8u8, }, BuiltinInfo { which: Builtin::DataGetFloat32, name: bbp_rt::InlineVec::from_copy_slice(b"getFloat32"), length: 1u8, plan: 4u8, }, BuiltinInfo { which: Builtin::DataSetFloat32, name: bbp_rt::InlineVec::from_copy_slice(b"setFloat32"), length: 2u8, plan: 8u8, }, BuiltinInfo { which: Builtin::DataGetFloat64, name: bbp_rt::InlineVec::from_copy_slice(b"getFloat64"), length: 1u8, plan: 4u8, }, BuiltinInfo { which: Builtin::DataSetFloat64, name: bbp_rt::InlineVec::from_copy_slice(b"setFloat64"), length: 2u8, plan: 8u8, }, BuiltinInfo { which: Builtin::DataGetBigInt64, name: bbp_rt::InlineVec::from_copy_slice(b"getBigInt64"), length: 1u8, plan: 4u8, }, BuiltinInfo { which: Builtin::DataSetBigInt64, name: bbp_rt::InlineVec::from_copy_slice(b"setBigInt64"), length: 2u8, plan: 22u8, }, BuiltinInfo { which: Builtin::DataGetBigUint64, name: bbp_rt::InlineVec::from_copy_slice(b"getBigUint64"), length: 1u8, plan: 4u8, }, 
     BuiltinInfo { which: Builtin::DataSetBigUint64, name: bbp_rt::InlineVec::from_copy_slice(b"setBigUint64"), length: 2u8, plan: 22u8, }, BuiltinInfo { which: Builtin::EncodeURI, name: bbp_rt::InlineVec::from_copy_slice(b"encodeURI"), length: 1u8, plan: 5u8, }, BuiltinInfo { which: Builtin::EncodeURIComponent, name: bbp_rt::InlineVec::from_copy_slice(b"encodeURIComponent"), length: 1u8, plan: 5u8, }, BuiltinInfo { which: Builtin::DecodeURI, name: bbp_rt::InlineVec::from_copy_slice(b"decodeURI"), length: 1u8, plan: 5u8, }, BuiltinInfo { which: Builtin::DecodeURIComponent, name: bbp_rt::InlineVec::from_copy_slice(b"decodeURIComponent"), length: 1u8, plan: 5u8, }, BuiltinInfo { which: Builtin::Escape, name: bbp_rt::InlineVec::from_copy_slice(b"escape"), length: 1u8, plan: 5u8, }, BuiltinInfo { which: Builtin::Unescape, name: bbp_rt::InlineVec::from_copy_slice(b"unescape"), length: 1u8, plan: 5u8, }, BuiltinInfo { which: Builtin::RegExpEscape, name: bbp_rt::InlineVec::from_copy_slice(b"escape"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::DateParse, name: bbp_rt::InlineVec::from_copy_slice(b"parse"), length: 1u8, plan: 5u8, }, BuiltinInfo { which: Builtin::DatePrototypeToString, name: bbp_rt::InlineVec::from_copy_slice(b"toString"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::DatePrototypeToDateString, name: bbp_rt::InlineVec::from_copy_slice(b"toDateString"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::DatePrototypeToTimeString, name: bbp_rt::InlineVec::from_copy_slice(b"toTimeString"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::DatePrototypeToUTCString, name: bbp_rt::InlineVec::from_copy_slice(b"toUTCString"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::AsyncIteratorIdentity, name: bbp_rt::InlineVec::from_copy_slice(b"[Symbol.asyncIterator]"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::AsyncGeneratorNext, name: bbp_rt::InlineVec::from_copy_slice(b"next"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::AsyncGeneratorReturn, name: bbp_rt::InlineVec::from_copy_slice(b"return"), length: 1u8, plan: 0u8, }, 
-    BuiltinInfo { which: Builtin::AsyncGeneratorThrow, name: bbp_rt::InlineVec::from_copy_slice(b"throw"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::PromiseSpecies, name: bbp_rt::InlineVec::from_copy_slice(b"get [Symbol.species]"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::CaptureCapability, name: bbp_rt::InlineVec::from_copy_slice(b""), length: 2u8, plan: 0u8, }
+    BuiltinInfo { which: Builtin::AsyncGeneratorThrow, name: bbp_rt::InlineVec::from_copy_slice(b"throw"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::PromiseSpecies, name: bbp_rt::InlineVec::from_copy_slice(b"get [Symbol.species]"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::CaptureCapability, name: bbp_rt::InlineVec::from_copy_slice(b""), length: 2u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ErrorIsError, name: bbp_rt::InlineVec::from_copy_slice(b"isError"), length: 1u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ErrorStackGet, name: bbp_rt::InlineVec::from_copy_slice(b"get stack"), length: 0u8, plan: 0u8, }, BuiltinInfo { which: Builtin::ErrorStackSet, name: bbp_rt::InlineVec::from_copy_slice(b"set stack"), length: 1u8, plan: 0u8, }
 ];
 pub const function_kind__Generator: i64 = 0i64;
 pub const function_kind__Async: i64 = 1i64;
@@ -1090,7 +1096,7 @@ pub const ERROR_NAMES: [Name; 8] = [Name { text: bbp_rt::InlineVec::from_copy_sl
 pub const NUMBER_CONSTANTS: [NumberConstant; 8] = [NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"MAX_VALUE"), }, value: 1.7976931348623157e+308f64, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"MIN_VALUE"), }, value: 4.9406564584124654e-324f64, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"NaN"), }, value: f64::NAN, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"NEGATIVE_INFINITY"), }, value: f64::NEG_INFINITY, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"POSITIVE_INFINITY"), }, value: f64::INFINITY, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"EPSILON"), }, value: 2.2204460492503131e-16f64, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"MAX_SAFE_INTEGER"), }, value: 9007199254740991.0f64, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"MIN_SAFE_INTEGER"), }, value: -9007199254740991.0f64, }];
 pub const MATH_CONSTANTS: [NumberConstant; 8] = [NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"E"), }, value: 2.7182818284590451f64, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"LN10"), }, value: 2.3025850929940459f64, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"LN2"), }, value: 0.69314718055994529f64, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"LOG2E"), }, value: 1.4426950408889634f64, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"LOG10E"), }, value: 0.43429448190325182f64, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"PI"), }, value: 3.1415926535897931f64, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"SQRT1_2"), }, value: 0.70710678118654757f64, }, NumberConstant { name: Name { text: bbp_rt::InlineVec::from_copy_slice(b"SQRT2"), }, value: 1.4142135623730951f64, }];
 pub const ERROR_BUILTINS: [Builtin; 8] = [Builtin::Error, Builtin::EvalError, Builtin::RangeError, Builtin::ReferenceError, Builtin::SyntaxError, Builtin::TypeError, Builtin::URIError, Builtin::InternalError];
-pub const REALM_FUNCTIONS: [Method; 394] = [
+pub const REALM_FUNCTIONS: [Method; 397] = [
     Method { which: Builtin::FunctionPrototypeCall, holder: 2i64, }, Method { which: Builtin::ObjectGetPrototypeOf, holder: 12i64, }, Method { which: Builtin::ObjectIs, holder: 12i64, }, Method { which: Builtin::ObjectHasOwn, holder: 12i64, }, Method { which: Builtin::ObjectPrototypeHasOwnProperty, holder: 1i64, }, Method { which: Builtin::ObjectPrototypeValueOf, holder: 1i64, }, Method { which: Builtin::ObjectPrototypeToString, holder: 1i64, }, Method { which: Builtin::ArrayIsArray, holder: 14i64, }, Method { which: Builtin::ErrorPrototypeToString, holder: 4i64, }, Method { which: Builtin::ObjectGetOwnPropertyDescriptor, holder: 12i64, }, Method { which: Builtin::SymbolFunction, holder: 0i64, }, Method { which: Builtin::ArrayPrototypeMap, holder: 3i64, }, Method { which: Builtin::ArrayPrototypeForEach, holder: 3i64, }, Method { which: Builtin::GeneratorPrototypeNext, holder: 24i64, }, Method { which: Builtin::GeneratorPrototypeReturn, holder: 24i64, }, Method { which: Builtin::GeneratorPrototypeThrow, holder: 24i64, }, 
     Method { which: Builtin::IteratorPrototypeIterator, holder: 23i64, }, Method { which: Builtin::Eval, holder: 0i64, }, Method { which: Builtin::NumberPrototypeToString, holder: 26i64, }, Method { which: Builtin::NumberPrototypeValueOf, holder: 26i64, }, Method { which: Builtin::StringPrototypeToString, holder: 27i64, }, Method { which: Builtin::StringPrototypeValueOf, holder: 27i64, }, Method { which: Builtin::BooleanPrototypeToString, holder: 28i64, }, Method { which: Builtin::BooleanPrototypeValueOf, holder: 28i64, }, Method { which: Builtin::FunctionPrototypeHasInstance, holder: 2i64, }, Method { which: Builtin::ArrayPrototypePush, holder: 3i64, }, Method { which: Builtin::ArrayPrototypeJoin, holder: 3i64, }, Method { which: Builtin::ArrayPrototypeToString, holder: 3i64, }, Method { which: Builtin::ArrayPrototypeValues, holder: 3i64, }, Method { which: Builtin::ArrayPrototypeKeys, holder: 3i64, }, Method { which: Builtin::ArrayPrototypeEntries, holder: 3i64, }, Method { which: Builtin::ArrayIteratorPrototypeNext, holder: 32i64, }, 
     Method { which: Builtin::StringPrototypeIterator, holder: 27i64, }, Method { which: Builtin::StringIteratorPrototypeNext, holder: 33i64, }, Method { which: Builtin::Proxy, holder: 0i64, }, Method { which: Builtin::FunctionPrototypeApply, holder: 2i64, }, Method { which: Builtin::ReflectApply, holder: 34i64, }, Method { which: Builtin::ReflectConstruct, holder: 34i64, }, Method { which: Builtin::FunctionPrototypeBind, holder: 2i64, }, Method { which: Builtin::FunctionPrototypeToString, holder: 2i64, }, Method { which: Builtin::ThrowTypeError, holder: 2i64, }, Method { which: Builtin::ObjectDefineProperty, holder: 12i64, }, Method { which: Builtin::ObjectDefineProperties, holder: 12i64, }, Method { which: Builtin::ReflectDefineProperty, holder: 34i64, }, Method { which: Builtin::ReflectGetOwnPropertyDescriptor, holder: 34i64, }, Method { which: Builtin::ReflectDeleteProperty, holder: 34i64, }, Method { which: Builtin::ObjectPrototypeDefineGetter, holder: 1i64, }, Method { which: Builtin::ObjectPrototypeDefineSetter, holder: 1i64, }, 
@@ -1115,7 +1121,7 @@ pub const REALM_FUNCTIONS: [Method; 394] = [
     Method { which: Builtin::Int16Array, holder: global_row(), }, Method { which: Builtin::Uint16Array, holder: global_row(), }, Method { which: Builtin::Int32Array, holder: global_row(), }, Method { which: Builtin::Uint32Array, holder: global_row(), }, Method { which: Builtin::Float32Array, holder: global_row(), }, Method { which: Builtin::Float64Array, holder: global_row(), }, Method { which: Builtin::BigInt64Array, holder: global_row(), }, Method { which: Builtin::BigUint64Array, holder: global_row(), }, Method { which: Builtin::BufferIsView, holder: buffer_row(), }, Method { which: Builtin::BufferSlice, holder: buffer_prototype_row(), }, Method { which: Builtin::BufferByteLength, holder: buffer_prototype_row(), }, Method { which: Builtin::DataBuffer, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataByteLength, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataByteOffset, holder: view_prototype_row(0i64), }, Method { which: Builtin::TypedBuffer, holder: typed_prototype_row(), }, Method { which: Builtin::TypedByteLength, holder: typed_prototype_row(), }, 
     Method { which: Builtin::TypedByteOffset, holder: typed_prototype_row(), }, Method { which: Builtin::TypedLength, holder: typed_prototype_row(), }, Method { which: Builtin::TypedSet, holder: typed_prototype_row(), }, Method { which: Builtin::TypedSlice, holder: typed_prototype_row(), }, Method { which: Builtin::TypedSubarray, holder: typed_prototype_row(), }, Method { which: Builtin::DataGetInt8, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataSetInt8, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataGetUint8, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataSetUint8, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataGetInt16, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataSetInt16, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataGetUint16, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataSetUint16, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataGetInt32, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataSetInt32, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataGetUint32, holder: view_prototype_row(0i64), }, 
     Method { which: Builtin::DataSetUint32, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataGetFloat32, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataSetFloat32, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataGetFloat64, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataSetFloat64, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataGetBigInt64, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataSetBigInt64, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataGetBigUint64, holder: view_prototype_row(0i64), }, Method { which: Builtin::DataSetBigUint64, holder: view_prototype_row(0i64), }, Method { which: Builtin::EncodeURI, holder: global_row(), }, Method { which: Builtin::EncodeURIComponent, holder: global_row(), }, Method { which: Builtin::DecodeURI, holder: global_row(), }, Method { which: Builtin::DecodeURIComponent, holder: global_row(), }, Method { which: Builtin::Escape, holder: global_row(), }, Method { which: Builtin::Unescape, holder: global_row(), }, Method { which: Builtin::RegExpEscape, holder: regexp_row(), }, 
-    Method { which: Builtin::DateParse, holder: date_row(), }, Method { which: Builtin::DatePrototypeToString, holder: date_prototype_row(), }, Method { which: Builtin::DatePrototypeToDateString, holder: date_prototype_row(), }, Method { which: Builtin::DatePrototypeToTimeString, holder: date_prototype_row(), }, Method { which: Builtin::DatePrototypeToUTCString, holder: date_prototype_row(), }, Method { which: Builtin::AsyncIteratorIdentity, holder: async_iterator_row(), }, Method { which: Builtin::AsyncGeneratorNext, holder: async_generator_row(), }, Method { which: Builtin::AsyncGeneratorReturn, holder: async_generator_row(), }, Method { which: Builtin::AsyncGeneratorThrow, holder: async_generator_row(), }, Method { which: Builtin::PromiseSpecies, holder: promise_row(), }
+    Method { which: Builtin::DateParse, holder: date_row(), }, Method { which: Builtin::DatePrototypeToString, holder: date_prototype_row(), }, Method { which: Builtin::DatePrototypeToDateString, holder: date_prototype_row(), }, Method { which: Builtin::DatePrototypeToTimeString, holder: date_prototype_row(), }, Method { which: Builtin::DatePrototypeToUTCString, holder: date_prototype_row(), }, Method { which: Builtin::AsyncIteratorIdentity, holder: async_iterator_row(), }, Method { which: Builtin::AsyncGeneratorNext, holder: async_generator_row(), }, Method { which: Builtin::AsyncGeneratorReturn, holder: async_generator_row(), }, Method { which: Builtin::AsyncGeneratorThrow, holder: async_generator_row(), }, Method { which: Builtin::PromiseSpecies, holder: promise_row(), }, Method { which: Builtin::ErrorIsError, holder: error_constructor_row(0i64), }, Method { which: Builtin::ErrorStackGet, holder: 4i64, }, Method { which: Builtin::ErrorStackSet, holder: 4i64, }
 ];
 pub const PENDING: [PendingName; 44] = [
     PendingName { holder: 3i64, key: bbp_rt::InlineVec::from_copy_slice(b"toLocaleString"), symbol: -1i64, }, PendingName { holder: 38i64, key: bbp_rt::InlineVec::from_copy_slice(b"constructor"), symbol: -1i64, }, PendingName { holder: 39i64, key: bbp_rt::InlineVec::from_copy_slice(b"constructor"), symbol: -1i64, }, PendingName { holder: 40i64, key: bbp_rt::InlineVec::from_copy_slice(b"constructor"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"constructor"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"drop"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"every"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"filter"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"find"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"flatMap"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"forEach"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"map"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"reduce"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"some"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"take"), symbol: -1i64, }, PendingName { holder: 23i64, key: bbp_rt::InlineVec::from_copy_slice(b"toArray"), symbol: -1i64, }, 
@@ -1432,6 +1438,23 @@ pub fn build_realm(heap: &mut crate::source_vm::Heap) -> bool {
                 if ((heap.fault != crate::source_vm::Fault::None) || !({ let _a71 = m.holder; let _a72 = crate::value::accessor_value(((((a) as u32)) as i64)); let _a73 = crate::source_vm::attr_configurable(); crate::source_vm::add_own(heap, _a71, k, _a72, _a73) })) {
                     return false;
                 }
+            }
+            continue;
+        }
+        if (m.which == Builtin::ErrorStackSet) {
+            continue;
+        }
+        if (m.which == Builtin::ErrorStackGet) {
+            let mut a: i64 = { let _a107 = crate::source_vm::Pair { get: crate::value::object((fixed_rows()).wrapping_add(j)), set: crate::value::object(((fixed_rows()).wrapping_add(j)).wrapping_add(1i64)), }; crate::source_vm::add_accessor(heap, _a107) };
+            if (a < 0i64) {
+                if (heap.fault == crate::source_vm::Fault::None) {
+                    crate::source_vm::memory(heap);
+                }
+                return false;
+            }
+            if (a != error_stack_pair()) {
+                heap.fault = crate::source_vm::Fault::InvalidState;
+                return false;
             }
             continue;
         }
@@ -1819,6 +1842,11 @@ pub const fn proto_pair() -> i64 {
 }
 
 #[inline(always)]
+pub const fn error_stack_pair() -> i64 {
+    return 29i64;
+}
+
+#[inline(always)]
 pub const fn arguments_template_row(mapped: bool) -> i64 {
     return if mapped {
         36i64
@@ -1897,7 +1925,7 @@ pub const fn exception_info_constructor_row() -> i64 {
 
 #[inline(always)]
 pub const fn exception_info_prototype_row() -> i64 {
-    return (fixed_rows()).wrapping_add(394i64);
+    return (fixed_rows()).wrapping_add(397i64);
 }
 
 #[inline(always)]
@@ -1946,7 +1974,7 @@ pub fn compact_realm_slots(heap: &mut crate::source_vm::Heap) -> bool {
 
 pub fn builtin_of(heap: &crate::source_vm::Heap, o: i64) -> Builtin {
     let mut c: i64 = ((crate::source_vm::node(heap, o).function) as i64);
-    if ((c < 0i64) || (c >= 467i64)) {
+    if ((c < 0i64) || (c >= 470i64)) {
         bbp_rt::goose_abort(&(b"row is not a built-in function" as &[u8])[..]);
     }
     return BUILTINS[(c) as usize].which;
@@ -2038,6 +2066,15 @@ pub fn error_object(heap: &mut crate::source_vm::Heap, t: i64, code: u32, mut me
     if (crate::value::is_string(message) && !({ let _a1 = ((crate::value::id(e)) as i64); let _a2 = crate::source_vm::key_named(heap, b"message" as &[u8]); let _a3 = (crate::source_vm::attr_writable() | crate::source_vm::attr_configurable()); crate::source_vm::add_own(heap, _a1, _a2, message, _a3) })) {
         return crate::value::js_undefined();
     }
+    if ((heap.accessors.len() as i64) > error_stack_pair()) {
+        let mut sk: crate::value::Value = crate::source_vm::key_named(heap, b"stack" as &[u8]);
+        if (heap.fault != crate::source_vm::Fault::None) {
+            return crate::value::js_undefined();
+        }
+        if !crate::source_vm::add_own(heap, (crate::value::id(e)) as i64, sk, crate::value::accessor_value(error_stack_pair()), crate::source_vm::attr_configurable()) {
+            return crate::value::js_undefined();
+        }
+    }
     return e;
 }
 
@@ -2121,7 +2158,7 @@ pub fn wrapper_type(mut v: crate::value::Value) -> i64 {
 
 #[inline(always)]
 pub fn builtin_code_is(c: u32, mut b: Builtin) -> bool {
-    return ((((c) as i64) < 467i64) && (BUILTINS[(c) as usize].which == b));
+    return ((((c) as i64) < 470i64) && (BUILTINS[(c) as usize].which == b));
 }
 
 pub fn is_builtin(heap: &mut crate::source_vm::Heap, mut v: crate::value::Value, mut b: Builtin) -> bool {
@@ -2240,7 +2277,7 @@ pub fn call_builtin(job: &mut crate::source_vm::Job<'_>, id: i64, mut receiver: 
 
 pub fn builtin_value(job: &mut crate::source_vm::Job<'_>, id: i64, mut receiver: crate::value::Value, args: &[crate::value::Value]) -> crate::value::Value {
     
-    if ((id < 0i64) || (id >= 467i64)) {
+    if ((id < 0i64) || (id >= 470i64)) {
         job.heap.fault = crate::source_vm::Fault::InvalidState;
         return crate::value::js_undefined();
     }
@@ -2311,6 +2348,13 @@ pub fn builtin_value(job: &mut crate::source_vm::Job<'_>, id: i64, mut receiver:
                 crate::value::boolean(r)
             } else { crate::value::js_undefined() };
         },
+        Builtin::ErrorIsError => {
+            let v: crate::value::Value = arg(args, 0i64);
+            let is_err: bool = crate::value::is_object(v)
+                && ((crate::value::id(v)) as i64) < ((job.heap.nodes).len() as i64)
+                && crate::source_vm::node(&*(job.heap), (crate::value::id(v)) as i64).kind == 13i8;
+            return crate::value::boolean(is_err);
+        },
         Builtin::Proxy => {
             return type_error(job, b"Proxy: constructor requires 'new'" as &[u8]);
         },
@@ -2322,6 +2366,20 @@ pub fn builtin_value(job: &mut crate::source_vm::Job<'_>, id: i64, mut receiver:
         },
         Builtin::ErrorPrototypeToString => {
             return error_to_string(job, receiver);
+        },
+        Builtin::ErrorStackGet => {
+            return error_to_string(job, receiver);
+        },
+        Builtin::ErrorStackSet => {
+            if (crate::value::is_object(receiver) && crate::source_vm::writable(&*(job), (crate::value::id(receiver)) as i64)) {
+                let mut sk: crate::value::Value = crate::source_vm::key_named(job.heap, b"stack" as &[u8]);
+                if (job.heap.fault == crate::source_vm::Fault::None) {
+                    let mut v: crate::value::Value = arg(args, 0i64);
+                    let mut attrs: u8 = crate::source_vm::attr_writable() | crate::source_vm::attr_configurable();
+                    let _ = crate::source_vm::define_property(job.heap, receiver, sk, v, attrs, 0i64);
+                }
+            }
+            return crate::value::js_undefined();
         },
         Builtin::FunctionPrototypeToString => {
             return crate::function_calls::function_text(job, receiver);
@@ -3033,7 +3091,7 @@ pub fn realm_valid(nodes: &[crate::source_vm::Node], extras: &[crate::source_vm:
 
 #[inline(always)]
 pub const fn builtin_count() -> i64 {
-    return 467i64;
+    return 470i64;
 }
 
 pub fn construct_exception_info(job: &mut crate::source_vm::Job<'_>, mut nt: crate::value::Value, args: &[crate::value::Value], resolved: bool, mut prototype: crate::value::Value) -> crate::value::Value {
@@ -3598,7 +3656,7 @@ pub fn number_builtin(job: &mut crate::source_vm::Job<'_>, mut b: Builtin, args:
 }
 
 pub fn unnamed_boundary(job: &mut crate::source_vm::Job<'_>, id: i64, args: &[crate::value::Value]) {
-    if (((id < 0i64) || (id >= 467i64)) || (BUILTINS[(id) as usize].which != Builtin::MapSeq)) {
+    if (((id < 0i64) || (id >= 470i64)) || (BUILTINS[(id) as usize].which != Builtin::MapSeq)) {
         crate::source_vm::builtin_boundary(job, id, b"unsupported arguments" as &[u8]);
         return;
     }
@@ -3899,9 +3957,31 @@ pub fn construct_wrapper(job: &mut crate::source_vm::Job<'_>, mut b: Builtin, ar
 
 pub fn conditional_native(mut b: Builtin) -> bool {
     return match b {
-        Builtin::Error | Builtin::EvalError | Builtin::RangeError | Builtin::ReferenceError | Builtin::SyntaxError | Builtin::TypeError | Builtin::URIError | Builtin::InternalError | Builtin::ErrorPrototypeToString | Builtin::ReflectDeleteProperty | Builtin::ObjectGetOwnPropertyDescriptor | Builtin::ReflectGetOwnPropertyDescriptor => true,
+        Builtin::Error | Builtin::EvalError | Builtin::RangeError | Builtin::ReferenceError | Builtin::SyntaxError | Builtin::TypeError | Builtin::URIError | Builtin::InternalError | Builtin::ErrorPrototypeToString | Builtin::ErrorStackGet | Builtin::ReflectDeleteProperty | Builtin::ObjectGetOwnPropertyDescriptor | Builtin::ReflectGetOwnPropertyDescriptor => true,
         _ => ((crate::object_statics::statics_conditional(b) || crate::proxy::proxy_conditional(b)) || crate::integrity::integrity_walks(b)),
     };
+}
+
+pub fn start_error_stack_get(job: &mut crate::source_vm::Job<'_>, mut receiver: crate::value::Value, base: i64) {
+    let mut ctor: crate::value::Value = crate::value::object(error_constructor_row(0i64));
+    let mut key: crate::value::Value = crate::source_vm::key_named(job.heap, b"prepareStackTrace" as &[u8]);
+    if (job.heap.fault != crate::source_vm::Fault::None) {
+        return;
+    }
+    let (mut prep, mut getter) = crate::source_vm::lookup(job.heap, ctor, key);
+    if (job.heap.fault != crate::source_vm::Fault::None) {
+        return;
+    }
+    if (crate::value::is_undefined(getter) && crate::function_calls::is_callable(&*(job.heap), prep)) {
+        let mut sites: crate::value::Value = crate::regexp_object::new_array(job.heap, &[]);
+        if (job.heap.fault != crate::source_vm::Fault::None) {
+            return;
+        }
+        let mut call_args: [crate::value::Value; 2] = [receiver, sites];
+        crate::function_calls::start_bound(job, prep, ctor, &call_args[..], base, false);
+        return;
+    }
+    start_error_text(job, receiver, base);
 }
 
 pub fn start_conditional_native(job: &mut crate::source_vm::Job<'_>, mut b: Builtin, mut receiver: crate::value::Value, args: &[crate::value::Value], base: i64) {
@@ -3915,6 +3995,10 @@ pub fn start_conditional_native(job: &mut crate::source_vm::Job<'_>, mut b: Buil
     }
     if crate::object_statics::statics_conditional(b) {
         crate::object_statics::start_statics(job, b, receiver, args, base);
+        return;
+    }
+    if (b == Builtin::ErrorStackGet) {
+        start_error_stack_get(job, receiver, base);
         return;
     }
     if (b == Builtin::ErrorPrototypeToString) {
