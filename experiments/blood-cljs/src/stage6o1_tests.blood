@@ -1,0 +1,288 @@
+namespace light_cljs.stage6o1_tests
+
+priv fn mk_input(ns: str, path: str, src: str, entry: bool, reqs: Vec<str>) -> Result<(light_cljs.analyzer.NamespaceInput, light_cljs.artifact_capture.CaptureInput), str> {
+    let tree = match try light_cljs.parser.parse(src) {
+        .Ok(t) => move t
+        .Err(e) => return .Err("parse failed: ${e.kind}")
+    }
+    let res = light_cljs.analyzer.NamespaceResolution.empty()
+    res.source_name = .Some(path.clone())
+    let reqs1: Vec<str> = []
+    let reqs2: Vec<str> = []
+    for i in 0..reqs.len() {
+        reqs1.push(reqs[i].clone())
+        reqs2.push(reqs[i].clone())
+    }
+    let ni = light_cljs.analyzer.NamespaceInput {
+        name: ns.clone()
+        source: src.clone()
+        syntax: move tree
+        compile_half: .None
+        aliases: []
+        r#requires: move reqs1
+        resolution: res.duplicate()
+        source_index: if entry { 1 } else { 0 }
+        drain_before: false
+    }
+    let ci = light_cljs.artifact_capture.CaptureInput {
+        ns_name: ns.clone()
+        path: path.clone()
+        source_length: src.len()
+        compile_half: .None
+        entry
+        resolution: move res
+        aliases: []
+        names_from: light_cljs.generated_names.Counters.zero()
+        names_to: light_cljs.generated_names.Counters.zero()
+        reqs: move reqs2
+        options: light_cljs.analyzer.default_options()
+        accounting: .Some(light_cljs.artifact_capture.default_accounting())
+    }
+    .Ok((move ni, move ci))
+}
+
+priv fn mk_fields() -> light_cljs.artifact_codec.ManifestFields {
+    let d0 = light_cljs.sha256.digest("stage6o1")
+    let comps: Vec<light_cljs.sha256.Digest> = Vec.with_capacity(8)
+    for _ in 0..8 { comps.push(d0) }
+    light_cljs.artifact_codec.ManifestFields {
+        front_end_key: light_cljs.cache_key.FrontEndKey {
+            digest: d0
+            components: comps
+            dependencies: []
+        }
+        emission_key: d0
+        dependencies: []
+        inputs: []
+        coarse: false
+        declarations: .None
+        absent: []
+        no_cache: false
+        always: false
+    }
+}
+
+priv fn run_capture_roundtrip() -> Result<(), str> {
+    let s0 = "(ns app.proto)\n(defprotocol Greet (greet [this who]))\n(defrecord Person [name] Greet (greet [this who] (str name \" hi \" who)))\n(deftype Counter [^:mutable n] Greet (greet [this who] (set! n (+ n 1)) (str who \"=\" n)))\n(defn make-reified [prefix] (reify Greet (greet [_ who] (str prefix who))))\n"
+    let s1 = "(ns app.main (:require [app.proto :as p]))\n(defn compute [x] (assert (number? x)) (try (loop [i 0 acc 0] (if (< i x) (recur (+ i 1) (+ acc i)) acc)) (catch :default _ 0) (finally nil)))\n(defn dispatch [k] (case k :a 1 :b 2 3))\n(println (p/greet (p/->Person \"Ada\") \"Bob\") (compute 4) (dispatch :a))\n"
+    let opts = light_cljs.analyzer.default_options()
+    let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+
+    let (ni0, ci0) = mk_input("app.proto", "src/app/proto.cljs", s0, false, [])?
+    let st0 = na.begin_capture(0)
+    match try na.analyze_one(ni0, false) {
+        .Ok(_) => ()
+        .Err(le) => return .Err("analyze 0: ${le.error.message()}")
+    }
+    while (match try na.drain_front() {
+        .Ok(o) => o
+        .Err(le) => return .Err("drain 0: ${le.error.message()}")
+    }) is .Some(_) {}
+    let art0 = na.capture_namespace(st0, 0, ci0)?
+
+    let (ni1, ci1) = mk_input("app.main", "src/app/main.cljs", s1, true, ["app.proto"])?
+    ni1.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+    ci1.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+    let st1 = na.begin_capture(1)
+    match try na.analyze_one(ni1, false) {
+        .Ok(_) => ()
+        .Err(le) => return .Err("analyze 1: ${le.error.message()}")
+    }
+    while (match try na.drain_front() {
+        .Ok(o) => o
+        .Err(le) => return .Err("drain 1: ${le.error.message()}")
+    }) is .Some(_) {}
+    let art1 = na.capture_namespace(st1, 1, ci1)?
+
+    let fresh_res = match try na.finish(1, false) {
+        .Ok(r) => move r
+        .Err(le) => return .Err("finish fresh: ${le.error.message()}")
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let fresh_js = light_cljs.application.prepare_owned_application_ctx(
+        move fresh_res.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx
+    ).emit_js_ctx(ctx)
+
+    let b0 = match try light_cljs.artifact_codec.encode(art0, mk_fields()) {
+        .Ok(bs) => move bs
+        .Err(e) => return .Err("encode 0: ${e.msg}")
+    }
+    let b1 = match try light_cljs.artifact_codec.encode(art1, mk_fields()) {
+        .Ok(bs) => move bs
+        .Err(e) => return .Err("encode 1: ${e.msg}")
+    }
+    let lim = light_cljs.artifact_codec.DecodeLimits.default()
+    let (_, d0) = match try light_cljs.artifact_codec_decode.decode(b0, lim) {
+        .Ok(p) => move p
+        .Err(e) => return .Err("decode 0: ${e.display()}")
+    }
+    let (_, d1) = match try light_cljs.artifact_codec_decode.decode(b1, lim) {
+        .Ok(p) => move p
+        .Err(e) => return .Err("decode 1: ${e.display()}")
+    }
+
+    let na2 = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let idx = light_cljs.artifact_install.InstallIndex.new()
+    let is0 = light_cljs.artifact_install.InstallSource {
+        ns_name: "app.proto", path: "src/app/proto.cljs", text: s0,
+        compile_half: .None, entry: false, options: opts
+    }
+    let is1 = light_cljs.artifact_install.InstallSource {
+        ns_name: "app.main", path: "src/app/main.cljs", text: s1,
+        compile_half: .None, entry: true, options: opts
+    }
+    let _ = na2.install_cached_namespace(d0, is0, 0, mut idx)?
+    let _ = na2.install_cached_namespace(d1, is1, 1, mut idx)?
+    let inst_res = match try na2.finish(1, false) {
+        .Ok(r) => move r
+        .Err(le) => return .Err("finish inst: ${le.error.message()}")
+    }
+    let inst_js = light_cljs.application.prepare_owned_application_ctx(
+        move inst_res.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx
+    ).emit_js_ctx(ctx)
+    if inst_js != fresh_js {
+        return .Err("installed JS (${inst_js.len()} B) != fresh JS (${fresh_js.len()} B)")
+    }
+    .Ok(())
+}
+
+test "capture encode decode install matches fresh multi-ns advanced JS" {
+    assert run_capture_roundtrip() is .Ok(_)
+}
+
+priv fn run_refusal_checks() -> Result<(), str> {
+    let s0 = "(ns app.a)\n(defn foo [x] (+ x 1))\n"
+    let opts = light_cljs.analyzer.default_options()
+    let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let (ni0, ci0) = mk_input("app.a", "src/app/a.cljs", s0, true, [])?
+    let st0 = na.begin_capture(0)
+    match try na.analyze_one(ni0, true) {
+        .Ok(_) => ()
+        .Err(le) => return .Err("analyze: ${le.error.message()}")
+    }
+    while (match try na.drain_front() {
+        .Ok(o) => o
+        .Err(le) => return .Err("drain: ${le.error.message()}")
+    }) is .Some(_) {}
+    let art0 = na.capture_namespace(st0, 0, ci0)?
+
+    let na2 = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let idx = light_cljs.artifact_install.InstallIndex.new()
+    let bad_src = light_cljs.artifact_install.InstallSource {
+        ns_name: "app.a", path: "src/app/a.cljs", text: "different text",
+        compile_half: .None, entry: true, options: opts
+    }
+    if na2.install_cached_namespace(art0, bad_src, 0, mut idx) is .Ok(_) {
+        return .Err("expected text mismatch refusal")
+    }
+    if !na2.program.namespaces.is_empty() || !na2.program.exprs.is_empty()
+        || !na2.program.globals.is_empty() || !na2.warnings.is_empty() {
+        return .Err("refusal mutated program or warnings")
+    }
+    .Ok(())
+}
+
+test "install refusal leaves Program, NameIndex, and warnings unchanged" {
+    assert run_refusal_checks() is .Ok(_)
+}
+
+test "strict install refuses artifact with deferred units" {
+    let s0 = "(ns app.u)\n(def x 1)\n"
+    let opts = light_cljs.analyzer.default_options()
+    let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let (ni0, ci0) = match mk_input("app.u", "src/app/u.cljs", s0, true, []) {
+        .Ok(p) => p
+        .Err(_) => { assert false; return }
+    }
+    let st0 = na.begin_capture(0)
+    match try na.analyze_one(ni0, false) {
+        .Ok(_) => ()
+        .Err(_) => { assert false; return }
+    }
+    while (match try na.drain_front() { .Ok(o) => o, .Err(_) => { assert false; return } }) is .Some(_) {}
+    let art0 = match na.capture_namespace(st0, 0, ci0) {
+        .Ok(a) => move a
+        .Err(_) => { assert false; return }
+    }
+    art0.units.units.push(light_cljs.namespace_artifact.Unit {
+        name: .Declaration, generation: 0, analyses: 0, emitted: false,
+        code: light_cljs.namespace_artifact.RelocatableCode.empty(),
+        view: light_cljs.namespace_artifact.RegistrationView.empty(),
+        extension_frontier: 0
+    })
+    art0.units.registrations.push(.Root {
+        name: "declaration#0", unit: .Some(light_cljs.namespace_artifact.UnitRef { index: 0 }),
+        test_unit: .None, once: false, location: ""
+    })
+    let na2 = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let idx = light_cljs.artifact_install.InstallIndex.new()
+    let src = light_cljs.artifact_install.InstallSource {
+        ns_name: "app.u", path: "src/app/u.cljs", text: s0,
+        compile_half: .None, entry: true, options: opts
+    }
+    let r = na2.install_cached_namespace(art0, src, 0, mut idx)
+    assert r is .Err(_)
+    assert na2.program.namespaces.is_empty()
+    assert na2.program.exprs.is_empty()
+}
+
+priv fn run_global_patch_test() -> Result<(), str> {
+    let p = light_cljs.ir.Program.new()
+    let st = light_cljs.name_index.NameIndexStore.new()
+    let ni = light_cljs.name_index.NameIndex.new()
+    p.namespaces.push("early.ns")
+    p.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false, declared: false, unbound: false, constant: false,
+        define: false, boolean_tag: false, metadata: .None,
+        ns: "early.ns", name: "v", span: light_cljs.tokenizer.Span { start: 0, end: 1 }, source_index: 0
+    })
+    let ir = st.insert(ni, "early.ns", "v", light_cljs.ir.GlobalId { index: 0 })
+    ni = ir.index
+    let cs = light_cljs.artifact_capture.begin(p, 1, [])
+    p.namespaces.push("late.ns")
+    p.globals[0].declared = true
+    p.globals[0].constant = true
+    let root = light_cljs.ir.ExprId { index: p.exprs.len() }
+    p.exprs.push(light_cljs.ir.Expr {
+        kind: .Global(light_cljs.ir.GlobalId { index: 0 })
+        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        context: .Return, source_index: 1, compile_half: false
+    })
+    let cin = light_cljs.artifact_capture.CaptureInput {
+        ns_name: "late.ns", path: "src/late.cljs", source_length: 1, compile_half: .None, entry: true,
+        resolution: light_cljs.analyzer.NamespaceResolution.empty(), aliases: [],
+        names_from: light_cljs.generated_names.Counters.zero(),
+        names_to: light_cljs.generated_names.Counters.zero(),
+        reqs: ["early.ns"], options: light_cljs.analyzer.default_options(),
+        accounting: .Some(light_cljs.artifact_capture.default_accounting())
+    }
+    let art = light_cljs.artifact_capture.finish(cs, p, st, ni, [], root, 1, cin, [], 0)?
+    if art.patches.len() != 1 { return .Err("expected 1 patch") }
+
+    let p2 = light_cljs.ir.Program.new()
+    let st2 = light_cljs.name_index.NameIndexStore.new()
+    let ni2 = light_cljs.name_index.NameIndex.new()
+    p2.namespaces.push("early.ns")
+    p2.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false, declared: false, unbound: false, constant: false,
+        define: false, boolean_tag: false, metadata: .None,
+        ns: "early.ns", name: "v", span: light_cljs.tokenizer.Span { start: 0, end: 1 }, source_index: 0
+    })
+    let ir2 = st2.insert(ni2, "early.ns", "v", light_cljs.ir.GlobalId { index: 0 })
+    ni2 = ir2.index
+    let idx = light_cljs.artifact_install.InstallIndex.new()
+    let warns: Vec<light_cljs.ir.AnalysisWarning> = []
+    let is = light_cljs.artifact_install.InstallSource {
+        ns_name: "late.ns", path: "src/late.cljs", text: "x",
+        compile_half: .None, entry: true, options: light_cljs.analyzer.default_options()
+    }
+    let out = light_cljs.artifact_install.install(art, is, 1, mut p2, mut st2, mut ni2, mut idx, mut warns)?
+    if out.root.index != 0 || !p2.globals[0].declared || !p2.globals[0].constant {
+        return .Err("patch not applied")
+    }
+    .Ok(())
+}
+
+test "capture and install preserve GlobalPatch on earlier namespace global" {
+    assert run_global_patch_test() is .Ok(_)
+}

@@ -1108,6 +1108,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             light_cljs.stage6h4_cli.run_stage6h4_cmd(args)
         }
     }
+    if cmd.starts_with("stage6o1-") {
+        return provide { std.sys.Clock.Live } {
+            light_cljs.stage6o1_cli.run_stage6o1_cmd(args)
+        }
+    }
     if cmd == "-e" || cmd == "-" || cmd == "-m" || cmd == "--print-length" || cmd == "--print-level"
         || cmd == "--elide-asserts" || cmd == "--warnings" || cmd == "--stats" || cmd == "--engine"
         || cmd == "--memory-limit" || cmd == "--stack-limit" || cmd == "--source-limit" || cmd == "--output-limit"

@@ -926,6 +926,80 @@ pub fn NamespaceAnalysis.drain_front(
     .Some(lazy_refs_since(na.program, first_lazy))
 }
 
+pub fn NamespaceAnalysis.begin_capture(
+    na: NamespaceAnalysis,
+    source_index: u64
+) -> light_cljs.artifact_capture.CaptureStart {
+    light_cljs.artifact_capture.begin(na.program, source_index, na.warnings.view_of())
+}
+
+pub fn NamespaceAnalysis.capture_namespace(
+    na: NamespaceAnalysis,
+    start: light_cljs.artifact_capture.CaptureStart,
+    source_index: u64,
+    input: light_cljs.artifact_capture.CaptureInput
+) -> Result<light_cljs.namespace_artifact.NamespaceArtifact, str> {
+    if source_index >= na.roots.len() {
+        return .Err("namespace root $source_index is missing")
+    }
+    light_cljs.artifact_capture.finish(
+        start,
+        na.program,
+        na.store,
+        na.globals,
+        na.warnings.view_of(),
+        na.roots[source_index],
+        source_index,
+        input,
+        [],
+        0
+    )
+}
+
+pub fn NamespaceAnalysis.install_cached_namespace(
+    mut na: NamespaceAnalysis,
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact,
+    source: light_cljs.artifact_install.InstallSource,
+    source_index: u64,
+    mut index: light_cljs.artifact_install.InstallIndex
+) -> Result<u64, str> {
+    let outcome = light_cljs.artifact_install.install(
+        artifact,
+        source,
+        source_index,
+        mut na.program,
+        mut na.store,
+        mut na.globals,
+        mut index,
+        mut na.warnings
+    )?
+    na.roots.push(outcome.root)
+    na.ns_requires.push(move outcome.reqs)
+    .Ok(outcome.warnings_added)
+}
+
+pub fn NamespaceAnalysis.install_cached_namespace_ir_only(
+    mut na: NamespaceAnalysis,
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact,
+    source: light_cljs.artifact_install.InstallSource,
+    source_index: u64,
+    mut index: light_cljs.artifact_install.InstallIndex
+) -> Result<u64, str> {
+    let outcome = light_cljs.artifact_install.install_ir_only(
+        artifact,
+        source,
+        source_index,
+        mut na.program,
+        mut na.store,
+        mut na.globals,
+        mut index,
+        mut na.warnings
+    )?
+    na.roots.push(outcome.root)
+    na.ns_requires.push(move outcome.reqs)
+    .Ok(outcome.warnings_added)
+}
+
 pub fn NamespaceAnalysis.finish(
     move na: NamespaceAnalysis,
     eager_end: u64,
