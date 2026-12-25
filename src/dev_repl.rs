@@ -575,6 +575,23 @@ mod tests {
     }
 
     #[test]
+    fn stack_frames_recognize_windows_and_unix_unit_paths() {
+        let units = [SentUnit {
+            url: "unit.js".into(),
+            mapping: SourceMapping::default(),
+            file: "user.cljs".into(),
+            text: "(throw 1)".into(),
+            start: 0,
+        }];
+        for frame in [r"at f (C:\out\unit.js:3:4)", "at f (/out/unit.js:3:4)"] {
+            assert_eq!(
+                map_line(frame, &units, Path::new(".")),
+                ("at f (user.cljs:1:1)".into(), true)
+            );
+        }
+    }
+
+    #[test]
     fn stacks_keep_what_they_cannot_map() {
         let stack = "Error: boom\n    at f (http://127.0.0.1:1/runtime.js:3:4)\n    at x.js:1";
         assert_eq!(map_stack(stack, &[], Path::new("/nonexistent")), stack);

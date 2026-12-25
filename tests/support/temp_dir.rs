@@ -125,23 +125,7 @@ pub fn keep_requested() -> bool {
 
 #[cfg(windows)]
 fn canonicalize_temp_dir(path: PathBuf) -> PathBuf {
-    let Ok(canonical) = fs::canonicalize(&path) else {
-        return path;
-    };
-    let Some(text) = canonical.to_str() else {
-        return canonical;
-    };
-    let Some(plain) = text.strip_prefix(r"\\?\") else {
-        return canonical;
-    };
-    let bytes = plain.as_bytes();
-    let drive =
-        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
-    if drive && plain.len() < 260 {
-        PathBuf::from(plain)
-    } else {
-        canonical
-    }
+    light_cljs::canonical_path::canonicalize(&path).unwrap_or(path)
 }
 
 #[cfg(not(windows))]
