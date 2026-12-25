@@ -1,0 +1,64 @@
+namespace light_cljs.compilation_session
+
+// Coordinator facade for Stage 6PAR-3 parallel compilation session.
+// Combines `PoolPolicy`, `EngineWorkerCapabilities` (Track 1 BBPS v1 fork hook),
+// `SharedCatalog`, and `EngineSnapshot` behind a single linear session handle.
+
+pub linear struct CompilationSession {
+    pub policy: PoolPolicy
+    pub caps: EngineWorkerCapabilities
+    pub catalog: SharedCatalog
+    pub engine_snapshot: EngineSnapshot
+}
+
+pub fn CompilationSession.new(slots: light_cljs.scheduler.Slots) -> CompilationSession {
+    let policy = PoolPolicy.plain_only(slots.workers())
+    let caps = EngineWorkerCapabilities.plain_only(policy)
+    CompilationSession {
+        policy
+        caps
+        catalog: SharedCatalog.new()
+        engine_snapshot: EngineSnapshot.empty(0)
+    }
+}
+
+/// Number of engine-enabled worker isolates admitted by policy and capabilities.
+/// Returns `0` while Track 1 BBPS v1 snapshot/fork is not yet enabled.
+pub fn CompilationSession.engine_worker_count(s: CompilationSession) -> u64 {
+    if !s.caps.bbps_fork_available {
+        return 0
+    }
+    let iso = pool_isolate_count(s.policy)
+    let avail = if iso > 1 { iso - 1 } else { 0 }
+    if avail < s.caps.max_engine_workers { avail } else { s.caps.max_engine_workers }
+}
+
+pub fn CompilationSession.note_top_level_dispatched(s: CompilationSession, count: u64) {
+    if count == 0 { return }
+    s.catalog.record_counters(count, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn CompilationSession.note_top_level_published(s: CompilationSession, ns_name: str, local_units: u64) {
+    let _ = ns_name
+    let _ = local_units
+    s.catalog.record_counters(0, 1, 0, 0, 0, 0, 0)
+}
+
+pub fn CompilationSession.note_deferred_dispatched(s: CompilationSession, count: u64) {
+    if count == 0 { return }
+    s.catalog.record_counters(0, 0, count, 0, 0, 0, 0)
+}
+
+pub fn CompilationSession.note_deferred_merged(s: CompilationSession, merged: u64, fallbacks: u64) {
+    if merged == 0 && fallbacks == 0 { return }
+    s.catalog.record_counters(0, 0, 0, merged, fallbacks, 0, 0)
+}
+
+pub fn CompilationSession.counters(s: CompilationSession) -> PoolCounters {
+    s.catalog.snapshot_counters()
+}
+
+pub fn CompilationSession.close(move s: CompilationSession) {
+    let CompilationSession { catalog, .. } = s
+    catalog.release()
+}
