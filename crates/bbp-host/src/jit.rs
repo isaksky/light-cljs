@@ -884,10 +884,8 @@ mod tests {
     }
 
     #[test]
-    fn map_jit_chunk_alloc_write_and_direct_yield() {
-        let chunk = bbp_rt_jit_alloc_chunk(65536);
-        assert_ne!(chunk, 0);
-
+    #[cfg(unix)]
+    fn publish_and_direct_yield() {
         // Emit a tiny ARM64 function that calls direct yield op=7 with arg0=41,
         // adds 1 to the returned value, and returns.
         //   stp x29, x30, [sp, #-16]!
@@ -916,7 +914,18 @@ mod tests {
         for (i, w) in insns.iter().enumerate() {
             bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
         }
-        assert!(bbp_rt_jit_write_chunk(chunk, 0, bytes.as_ptr(), bytes.len() as i64));
+        // MAP_JIT chunks are macOS-only. Linux publishes a complete RX page.
+        let capacity = bbp_rt_jit_page_size();
+        #[cfg(target_os = "macos")]
+        let chunk = {
+            let chunk = bbp_rt_jit_alloc_chunk(capacity);
+            assert_ne!(chunk, 0);
+            assert!(bbp_rt_jit_write_chunk(chunk, 0, bytes.as_ptr(), bytes.len() as i64));
+            chunk
+        };
+        #[cfg(not(target_os = "macos"))]
+        let chunk = bbp_rt_jit_publish(bytes.as_ptr(), bytes.len() as i64, capacity);
+        assert_ne!(chunk, 0);
 
         extern "C" fn mock_yield(op: i64, ctx: *mut u64) -> i64 {
             assert_eq!(op, 7);
@@ -947,6 +956,6 @@ mod tests {
         let rc2 = bbp_rt_jit_method_start(ctx.as_mut_ptr());
         assert_eq!(rc2, 3);
 
-        bbp_rt_jit_drop(chunk, 65536);
+        bbp_rt_jit_drop(chunk, capacity);
     }
 }
