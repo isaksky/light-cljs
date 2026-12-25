@@ -1,0 +1,2326 @@
+namespace bbp.vm.eval_builtins
+
+// Pure-Blood ECMAScript builtin realm for `bbp.vm.eval_core`.
+// Installs global constructors/namespaces and prototype methods (enumerable: false)
+// reusing Stage 7A–7K modules (`vm_date_core`, `vm_date_strings`, `vm_math_core`,
+// `vm_number_text`, `vm_uri`, `vm_bigint_core`, `vm_integer`, `vm_regexp_*`).
+
+@overflow(wrap)
+priv fn i32_mul(a: i32, b: i32) -> i32 { a * b }
+@overflow(wrap)
+priv fn i64_add(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+priv fn i64_sub(a: i64, b: i64) -> i64 { a - b }
+
+// Global functions (1..19)
+const B_IS_NAN: u32 = 1
+const B_IS_FINITE: u32 = 2
+const B_PARSE_INT: u32 = 3
+const B_PARSE_FLOAT: u32 = 4
+const B_ENCODE_URI: u32 = 5
+const B_ENCODE_URI_COMP: u32 = 6
+const B_DECODE_URI: u32 = 7
+const B_DECODE_URI_COMP: u32 = 8
+const B_ESCAPE: u32 = 9
+const B_UNESCAPE: u32 = 10
+const B_BOOLEAN: u32 = 11
+const B_NUMBER: u32 = 12
+const B_STRING: u32 = 13
+const B_OBJECT: u32 = 14
+const B_ARRAY: u32 = 15
+const B_SYMBOL: u32 = 16
+const B_ERROR: u32 = 17
+const B_TYPE_ERROR: u32 = 18
+const B_RANGE_ERROR: u32 = 19
+const B_SYNTAX_ERROR: u32 = 20
+const B_REF_ERROR: u32 = 21
+const B_MAP: u32 = 22
+const B_SET: u32 = 23
+const B_WEAK_MAP: u32 = 24
+const B_WEAK_SET: u32 = 25
+const B_DATE: u32 = 26
+const B_REGEXP: u32 = 27
+const B_BIGINT: u32 = 28
+const B_FUNCTION: u32 = 29
+
+// Object statics (30..59)
+const B_OBJ_CREATE: u32 = 30
+const B_OBJ_FREEZE: u32 = 31
+const B_OBJ_SEAL: u32 = 32
+const B_OBJ_IS_FROZEN: u32 = 33
+const B_OBJ_IS_SEALED: u32 = 34
+const B_OBJ_KEYS: u32 = 35
+const B_OBJ_VALUES: u32 = 36
+const B_OBJ_ENTRIES: u32 = 37
+const B_OBJ_FROM_ENTRIES: u32 = 38
+const B_OBJ_ASSIGN: u32 = 39
+const B_OBJ_DEFINE_PROP: u32 = 40
+const B_OBJ_DEFINE_PROPS: u32 = 41
+const B_OBJ_GET_OWN_DESC: u32 = 42
+const B_OBJ_GET_OWN_DESCS: u32 = 43
+const B_OBJ_GET_OWN_NAMES: u32 = 44
+const B_OBJ_GET_OWN_SYMS: u32 = 45
+const B_OBJ_GET_PROTO: u32 = 46
+const B_OBJ_SET_PROTO: u32 = 47
+const B_OBJ_HAS_OWN: u32 = 48
+const B_OBJ_IS: u32 = 49
+const B_OBJ_P_HAS_OWN: u32 = 50
+const B_OBJ_P_TO_STRING: u32 = 51
+const B_OBJ_P_VALUE_OF: u32 = 52
+
+// Array statics & proto (60..99)
+const B_ARR_IS_ARRAY: u32 = 60
+const B_ARR_FROM: u32 = 61
+const B_ARR_OF: u32 = 62
+const B_ARR_P_PUSH: u32 = 63
+const B_ARR_P_POP: u32 = 64
+const B_ARR_P_SHIFT: u32 = 65
+const B_ARR_P_UNSHIFT: u32 = 66
+const B_ARR_P_SLICE: u32 = 67
+const B_ARR_P_SPLICE: u32 = 68
+const B_ARR_P_CONCAT: u32 = 69
+const B_ARR_P_JOIN: u32 = 70
+const B_ARR_P_INDEX_OF: u32 = 71
+const B_ARR_P_LAST_INDEX_OF: u32 = 72
+const B_ARR_P_INCLUDES: u32 = 73
+const B_ARR_P_REVERSE: u32 = 74
+const B_ARR_P_FILL: u32 = 75
+const B_ARR_P_MAP: u32 = 76
+const B_ARR_P_FILTER: u32 = 77
+const B_ARR_P_FOR_EACH: u32 = 78
+const B_ARR_P_REDUCE: u32 = 79
+const B_ARR_P_REDUCE_RIGHT: u32 = 80
+const B_ARR_P_FIND: u32 = 81
+const B_ARR_P_FIND_INDEX: u32 = 82
+const B_ARR_P_SOME: u32 = 83
+const B_ARR_P_EVERY: u32 = 84
+const B_ARR_P_FLAT: u32 = 85
+const B_ARR_P_SORT: u32 = 86
+const B_ARR_P_TO_STRING: u32 = 87
+
+// String statics & proto (100..129)
+const B_STR_FROM_CHAR_CODE: u32 = 100
+const B_STR_FROM_CODE_POINT: u32 = 101
+const B_STR_P_SLICE: u32 = 102
+const B_STR_P_SUBSTRING: u32 = 103
+const B_STR_P_CHAR_CODE_AT: u32 = 104
+const B_STR_P_CHAR_AT: u32 = 105
+const B_STR_P_CODE_POINT_AT: u32 = 106
+const B_STR_P_INDEX_OF: u32 = 107
+const B_STR_P_LAST_INDEX_OF: u32 = 108
+const B_STR_P_STARTS_WITH: u32 = 109
+const B_STR_P_ENDS_WITH: u32 = 110
+const B_STR_P_INCLUDES: u32 = 111
+const B_STR_P_SPLIT: u32 = 112
+const B_STR_P_TRIM: u32 = 113
+const B_STR_P_TRIM_START: u32 = 114
+const B_STR_P_TRIM_END: u32 = 115
+const B_STR_P_TO_LOWER: u32 = 116
+const B_STR_P_TO_UPPER: u32 = 117
+const B_STR_P_REPEAT: u32 = 118
+const B_STR_P_PAD_START: u32 = 119
+const B_STR_P_PAD_END: u32 = 120
+const B_STR_P_REPLACE: u32 = 121
+const B_STR_P_REPLACE_ALL: u32 = 122
+const B_STR_P_CONCAT: u32 = 123
+const B_STR_P_MATCH: u32 = 124
+const B_STR_P_TO_STRING: u32 = 125
+
+// Number statics & proto (130..145)
+const B_NUM_IS_FINITE: u32 = 130
+const B_NUM_IS_INTEGER: u32 = 131
+const B_NUM_IS_NAN: u32 = 132
+const B_NUM_IS_SAFE_INT: u32 = 133
+const B_NUM_P_TO_STRING: u32 = 134
+const B_NUM_P_TO_FIXED: u32 = 135
+const B_NUM_P_VALUE_OF: u32 = 136
+
+// Math (150..169)
+const B_MATH_ABS: u32 = 150
+const B_MATH_CEIL: u32 = 151
+const B_MATH_FLOOR: u32 = 152
+const B_MATH_ROUND: u32 = 153
+const B_MATH_TRUNC: u32 = 154
+const B_MATH_FROUND: u32 = 155
+const B_MATH_F16ROUND: u32 = 156
+const B_MATH_MIN: u32 = 157
+const B_MATH_MAX: u32 = 158
+const B_MATH_IMUL: u32 = 159
+const B_MATH_CLZ32: u32 = 160
+const B_MATH_SIGN: u32 = 161
+const B_MATH_POW: u32 = 162
+const B_MATH_SQRT: u32 = 163
+const B_MATH_LOG2: u32 = 164
+
+// Date (170..199)
+const B_DATE_PARSE: u32 = 170
+const B_DATE_UTC: u32 = 171
+const B_DATE_P_GET_TIME: u32 = 172
+const B_DATE_P_GET_UTC_FULL_YEAR: u32 = 173
+const B_DATE_P_GET_UTC_MONTH: u32 = 174
+const B_DATE_P_GET_UTC_DATE: u32 = 175
+const B_DATE_P_GET_UTC_DAY: u32 = 176
+const B_DATE_P_GET_UTC_HOURS: u32 = 177
+const B_DATE_P_GET_UTC_MINUTES: u32 = 178
+const B_DATE_P_GET_UTC_SECONDS: u32 = 179
+const B_DATE_P_GET_UTC_MS: u32 = 180
+const B_DATE_P_TO_ISO: u32 = 181
+const B_DATE_P_TO_UTC: u32 = 182
+const B_DATE_P_TO_DATE_STR: u32 = 183
+const B_DATE_P_TO_TIME_STR: u32 = 184
+const B_DATE_P_TO_STR: u32 = 185
+
+// RegExp (200..209)
+const B_RE_ESCAPE: u32 = 200
+const B_RE_P_TEST: u32 = 201
+const B_RE_P_EXEC: u32 = 202
+const B_RE_P_TO_STR: u32 = 203
+
+// BigInt (210..219)
+const B_BI_AS_INT_N: u32 = 210
+const B_BI_AS_UINT_N: u32 = 211
+const B_BI_P_TO_STR: u32 = 212
+const B_BI_P_VALUE_OF: u32 = 213
+
+// Function.prototype & Reflect (220..235)
+const B_FN_P_CALL: u32 = 220
+const B_FN_P_APPLY: u32 = 221
+const B_FN_P_BIND: u32 = 222
+const B_REFLECT_APPLY: u32 = 223
+const B_REFLECT_CONSTRUCT: u32 = 224
+const B_REFLECT_GET: u32 = 225
+const B_REFLECT_SET: u32 = 226
+const B_REFLECT_HAS: u32 = 227
+const B_REFLECT_OWN_KEYS: u32 = 228
+
+// Map / Set (240..255)
+const B_MAP_P_GET: u32 = 240
+const B_MAP_P_SET: u32 = 241
+const B_MAP_P_HAS: u32 = 242
+const B_MAP_P_DELETE: u32 = 243
+const B_MAP_P_CLEAR: u32 = 244
+const B_MAP_P_FOR_EACH: u32 = 245
+const B_MAP_P_ITER: u32 = 246
+const B_SET_P_ADD: u32 = 247
+const B_SET_P_HAS: u32 = 248
+const B_SET_P_DELETE: u32 = 249
+const B_SET_P_CLEAR: u32 = 250
+const B_SET_P_FOR_EACH: u32 = 251
+const B_SET_P_ITER: u32 = 252
+
+// Symbol (260..265)
+const B_SYM_FOR: u32 = 260
+const B_SYM_KEY_FOR: u32 = 261
+const B_SYM_P_TO_STR: u32 = 262
+
+// JSON (270..275)
+const B_JSON_PARSE: u32 = 270
+const B_JSON_STRINGIFY: u32 = 271
+
+// Error.prototype (280)
+const B_ERR_P_TO_STR: u32 = 280
+const B_BOOL_P_TO_STR: u32 = 281
+
+priv fn def_method(mut h: bbp.vm.eval_core.VmHeap, oid: u32, name: str, bid: u32) {
+    let fv = h.alloc_builtin(bid)
+    h.set_prop_own_flags(oid.to_u64(), name, fv, false)
+}
+
+priv fn def_sym_method(mut h: bbp.vm.eval_core.VmHeap, oid: u32, sym_id: i64, bid: u32) {
+    let fv = h.alloc_builtin(bid)
+    h.set_prop_sym(oid.to_u64(), sym_id, fv, false)
+}
+
+priv fn arg_at(args: [bbp.vm.value.Value], idx: u64) -> bbp.vm.value.Value {
+    if idx < args.len() { args[idx] } else { bbp.vm.value.js_undefined() }
+}
+
+priv fn new_arr(mut h: bbp.vm.eval_core.VmHeap) -> u32 {
+    h.alloc_obj(.Array, .Some(h.arr_proto))
+}
+
+priv fn new_plain(mut h: bbp.vm.eval_core.VmHeap) -> u32 {
+    h.alloc_obj(.Plain, .Some(h.obj_proto))
+}
+
+pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
+    let gid = h.global_id
+    def_method(mut h, gid, "isNaN", B_IS_NAN)
+    def_method(mut h, gid, "isFinite", B_IS_FINITE)
+    def_method(mut h, gid, "parseInt", B_PARSE_INT)
+    def_method(mut h, gid, "parseFloat", B_PARSE_FLOAT)
+    def_method(mut h, gid, "encodeURI", B_ENCODE_URI)
+    def_method(mut h, gid, "encodeURIComponent", B_ENCODE_URI_COMP)
+    def_method(mut h, gid, "decodeURI", B_DECODE_URI)
+    def_method(mut h, gid, "decodeURIComponent", B_DECODE_URI_COMP)
+    def_method(mut h, gid, "escape", B_ESCAPE)
+    def_method(mut h, gid, "unescape", B_UNESCAPE)
+
+    // Boolean + Boolean.prototype
+    let bool_ctor = h.alloc_builtin(B_BOOLEAN)
+    h.set_prop_own_flags(bbp.vm.value.id(bool_ctor).to_u64(), "prototype", bbp.vm.value.object(h.bool_proto.to_i64()), false)
+    h.set_prop_own_flags(h.bool_proto.to_u64(), "constructor", bool_ctor, false)
+    h.set_prop_own_flags(gid.to_u64(), "Boolean", bool_ctor, false)
+
+    // Function + Function.prototype
+    let fn_ctor = h.alloc_builtin(B_FUNCTION)
+    h.set_prop_own_flags(bbp.vm.value.id(fn_ctor).to_u64(), "prototype", bbp.vm.value.object(h.fn_proto.to_i64()), false)
+    h.set_prop_own_flags(h.fn_proto.to_u64(), "constructor", fn_ctor, false)
+    h.set_prop_own_flags(gid.to_u64(), "Function", fn_ctor, false)
+
+    // Object + Object.prototype
+    let obj_ctor = h.alloc_builtin(B_OBJECT)
+    let ocid = bbp.vm.value.id(obj_ctor)
+    h.set_prop_own_flags(ocid.to_u64(), "prototype", bbp.vm.value.object(h.obj_proto.to_i64()), false)
+    h.set_prop_own_flags(h.obj_proto.to_u64(), "constructor", obj_ctor, false)
+    def_method(mut h, ocid, "create", B_OBJ_CREATE)
+    def_method(mut h, ocid, "freeze", B_OBJ_FREEZE)
+    def_method(mut h, ocid, "seal", B_OBJ_SEAL)
+    def_method(mut h, ocid, "isFrozen", B_OBJ_IS_FROZEN)
+    def_method(mut h, ocid, "isSealed", B_OBJ_IS_SEALED)
+    def_method(mut h, ocid, "keys", B_OBJ_KEYS)
+    def_method(mut h, ocid, "values", B_OBJ_VALUES)
+    def_method(mut h, ocid, "entries", B_OBJ_ENTRIES)
+    def_method(mut h, ocid, "fromEntries", B_OBJ_FROM_ENTRIES)
+    def_method(mut h, ocid, "assign", B_OBJ_ASSIGN)
+    def_method(mut h, ocid, "defineProperty", B_OBJ_DEFINE_PROP)
+    def_method(mut h, ocid, "defineProperties", B_OBJ_DEFINE_PROPS)
+    def_method(mut h, ocid, "getOwnPropertyDescriptor", B_OBJ_GET_OWN_DESC)
+    def_method(mut h, ocid, "getOwnPropertyDescriptors", B_OBJ_GET_OWN_DESCS)
+    def_method(mut h, ocid, "getOwnPropertyNames", B_OBJ_GET_OWN_NAMES)
+    def_method(mut h, ocid, "getOwnPropertySymbols", B_OBJ_GET_OWN_SYMS)
+    def_method(mut h, ocid, "getPrototypeOf", B_OBJ_GET_PROTO)
+    def_method(mut h, ocid, "setPrototypeOf", B_OBJ_SET_PROTO)
+    def_method(mut h, ocid, "hasOwn", B_OBJ_HAS_OWN)
+    def_method(mut h, ocid, "is", B_OBJ_IS)
+    h.set_prop_own_flags(gid.to_u64(), "Object", obj_ctor, false)
+    def_method(mut h, h.obj_proto, "hasOwnProperty", B_OBJ_P_HAS_OWN)
+    def_method(mut h, h.obj_proto, "toString", B_OBJ_P_TO_STRING)
+    def_method(mut h, h.obj_proto, "valueOf", B_OBJ_P_VALUE_OF)
+
+    // Array + Array.prototype
+    let arr_ctor = h.alloc_builtin(B_ARRAY)
+    let acid = bbp.vm.value.id(arr_ctor)
+    h.set_prop_own_flags(acid.to_u64(), "prototype", bbp.vm.value.object(h.arr_proto.to_i64()), false)
+    h.set_prop_own_flags(h.arr_proto.to_u64(), "constructor", arr_ctor, false)
+    def_method(mut h, acid, "isArray", B_ARR_IS_ARRAY)
+    def_method(mut h, acid, "from", B_ARR_FROM)
+    def_method(mut h, acid, "of", B_ARR_OF)
+    h.set_prop_own_flags(gid.to_u64(), "Array", arr_ctor, false)
+    def_method(mut h, h.arr_proto, "push", B_ARR_P_PUSH)
+    def_method(mut h, h.arr_proto, "pop", B_ARR_P_POP)
+    def_method(mut h, h.arr_proto, "shift", B_ARR_P_SHIFT)
+    def_method(mut h, h.arr_proto, "unshift", B_ARR_P_UNSHIFT)
+    def_method(mut h, h.arr_proto, "slice", B_ARR_P_SLICE)
+    def_method(mut h, h.arr_proto, "splice", B_ARR_P_SPLICE)
+    def_method(mut h, h.arr_proto, "concat", B_ARR_P_CONCAT)
+    def_method(mut h, h.arr_proto, "join", B_ARR_P_JOIN)
+    def_method(mut h, h.arr_proto, "indexOf", B_ARR_P_INDEX_OF)
+    def_method(mut h, h.arr_proto, "lastIndexOf", B_ARR_P_LAST_INDEX_OF)
+    def_method(mut h, h.arr_proto, "includes", B_ARR_P_INCLUDES)
+    def_method(mut h, h.arr_proto, "reverse", B_ARR_P_REVERSE)
+    def_method(mut h, h.arr_proto, "fill", B_ARR_P_FILL)
+    def_method(mut h, h.arr_proto, "map", B_ARR_P_MAP)
+    def_method(mut h, h.arr_proto, "filter", B_ARR_P_FILTER)
+    def_method(mut h, h.arr_proto, "forEach", B_ARR_P_FOR_EACH)
+    def_method(mut h, h.arr_proto, "reduce", B_ARR_P_REDUCE)
+    def_method(mut h, h.arr_proto, "reduceRight", B_ARR_P_REDUCE_RIGHT)
+    def_method(mut h, h.arr_proto, "find", B_ARR_P_FIND)
+    def_method(mut h, h.arr_proto, "findIndex", B_ARR_P_FIND_INDEX)
+    def_method(mut h, h.arr_proto, "some", B_ARR_P_SOME)
+    def_method(mut h, h.arr_proto, "every", B_ARR_P_EVERY)
+    def_method(mut h, h.arr_proto, "flat", B_ARR_P_FLAT)
+    def_method(mut h, h.arr_proto, "sort", B_ARR_P_SORT)
+    def_method(mut h, h.arr_proto, "toString", B_ARR_P_TO_STRING)
+
+    // String + String.prototype
+    let str_ctor = h.alloc_builtin(B_STRING)
+    let scid = bbp.vm.value.id(str_ctor)
+    h.set_prop_own_flags(scid.to_u64(), "prototype", bbp.vm.value.object(h.str_proto.to_i64()), false)
+    h.set_prop_own_flags(h.str_proto.to_u64(), "constructor", str_ctor, false)
+    def_method(mut h, scid, "fromCharCode", B_STR_FROM_CHAR_CODE)
+    def_method(mut h, scid, "fromCodePoint", B_STR_FROM_CODE_POINT)
+    h.set_prop_own_flags(gid.to_u64(), "String", str_ctor, false)
+    def_method(mut h, h.str_proto, "slice", B_STR_P_SLICE)
+    def_method(mut h, h.str_proto, "substring", B_STR_P_SUBSTRING)
+    def_method(mut h, h.str_proto, "charCodeAt", B_STR_P_CHAR_CODE_AT)
+    def_method(mut h, h.str_proto, "charAt", B_STR_P_CHAR_AT)
+    def_method(mut h, h.str_proto, "codePointAt", B_STR_P_CODE_POINT_AT)
+    def_method(mut h, h.str_proto, "indexOf", B_STR_P_INDEX_OF)
+    def_method(mut h, h.str_proto, "lastIndexOf", B_STR_P_LAST_INDEX_OF)
+    def_method(mut h, h.str_proto, "startsWith", B_STR_P_STARTS_WITH)
+    def_method(mut h, h.str_proto, "endsWith", B_STR_P_ENDS_WITH)
+    def_method(mut h, h.str_proto, "includes", B_STR_P_INCLUDES)
+    def_method(mut h, h.str_proto, "split", B_STR_P_SPLIT)
+    def_method(mut h, h.str_proto, "trim", B_STR_P_TRIM)
+    def_method(mut h, h.str_proto, "trimStart", B_STR_P_TRIM_START)
+    def_method(mut h, h.str_proto, "trimEnd", B_STR_P_TRIM_END)
+    def_method(mut h, h.str_proto, "toLowerCase", B_STR_P_TO_LOWER)
+    def_method(mut h, h.str_proto, "toUpperCase", B_STR_P_TO_UPPER)
+    def_method(mut h, h.str_proto, "repeat", B_STR_P_REPEAT)
+    def_method(mut h, h.str_proto, "padStart", B_STR_P_PAD_START)
+    def_method(mut h, h.str_proto, "padEnd", B_STR_P_PAD_END)
+    def_method(mut h, h.str_proto, "replace", B_STR_P_REPLACE)
+    def_method(mut h, h.str_proto, "replaceAll", B_STR_P_REPLACE_ALL)
+    def_method(mut h, h.str_proto, "concat", B_STR_P_CONCAT)
+    def_method(mut h, h.str_proto, "match", B_STR_P_MATCH)
+    def_method(mut h, h.str_proto, "toString", B_STR_P_TO_STRING)
+
+    // Number + Number.prototype
+    let num_ctor = h.alloc_builtin(B_NUMBER)
+    let ncid = bbp.vm.value.id(num_ctor)
+    h.set_prop_own_flags(ncid.to_u64(), "prototype", bbp.vm.value.object(h.num_proto.to_i64()), false)
+    h.set_prop_own_flags(h.num_proto.to_u64(), "constructor", num_ctor, false)
+    def_method(mut h, ncid, "isFinite", B_NUM_IS_FINITE)
+    def_method(mut h, ncid, "isInteger", B_NUM_IS_INTEGER)
+    def_method(mut h, ncid, "isNaN", B_NUM_IS_NAN)
+    def_method(mut h, ncid, "isSafeInteger", B_NUM_IS_SAFE_INT)
+    def_method(mut h, ncid, "parseInt", B_PARSE_INT)
+    def_method(mut h, ncid, "parseFloat", B_PARSE_FLOAT)
+    h.set_prop_own_flags(ncid.to_u64(), "MAX_SAFE_INTEGER", bbp.vm.value.number(9007199254740991.0f64), false)
+    h.set_prop_own_flags(ncid.to_u64(), "MIN_SAFE_INTEGER", bbp.vm.value.number(-9007199254740991.0f64), false)
+    h.set_prop_own_flags(ncid.to_u64(), "MAX_VALUE", bbp.vm.value.number(1.7976931348623157e+308f64), false)
+    h.set_prop_own_flags(ncid.to_u64(), "MIN_VALUE", bbp.vm.value.number(5.0e-324f64), false)
+    h.set_prop_own_flags(ncid.to_u64(), "EPSILON", bbp.vm.value.number(2.220446049250313e-16f64), false)
+    h.set_prop_own_flags(ncid.to_u64(), "NaN", bbp.vm.value.number(std.f64.NAN), false)
+    h.set_prop_own_flags(ncid.to_u64(), "POSITIVE_INFINITY", bbp.vm.value.number(std.f64.INFINITY), false)
+    h.set_prop_own_flags(ncid.to_u64(), "NEGATIVE_INFINITY", bbp.vm.value.number(-std.f64.INFINITY), false)
+    h.set_prop_own_flags(gid.to_u64(), "Number", num_ctor, false)
+    def_method(mut h, h.num_proto, "toString", B_NUM_P_TO_STRING)
+    def_method(mut h, h.num_proto, "toFixed", B_NUM_P_TO_FIXED)
+    def_method(mut h, h.num_proto, "valueOf", B_NUM_P_VALUE_OF)
+
+    // Boolean.prototype
+    def_method(mut h, h.bool_proto, "toString", B_BOOL_P_TO_STR)
+
+    // Function.prototype
+    def_method(mut h, h.fn_proto, "call", B_FN_P_CALL)
+    def_method(mut h, h.fn_proto, "apply", B_FN_P_APPLY)
+    def_method(mut h, h.fn_proto, "bind", B_FN_P_BIND)
+
+    // Math
+    let math_id = new_plain(mut h)
+    def_method(mut h, math_id, "abs", B_MATH_ABS)
+    def_method(mut h, math_id, "ceil", B_MATH_CEIL)
+    def_method(mut h, math_id, "floor", B_MATH_FLOOR)
+    def_method(mut h, math_id, "round", B_MATH_ROUND)
+    def_method(mut h, math_id, "trunc", B_MATH_TRUNC)
+    def_method(mut h, math_id, "fround", B_MATH_FROUND)
+    def_method(mut h, math_id, "f16round", B_MATH_F16ROUND)
+    def_method(mut h, math_id, "min", B_MATH_MIN)
+    def_method(mut h, math_id, "max", B_MATH_MAX)
+    def_method(mut h, math_id, "imul", B_MATH_IMUL)
+    def_method(mut h, math_id, "clz32", B_MATH_CLZ32)
+    def_method(mut h, math_id, "sign", B_MATH_SIGN)
+    def_method(mut h, math_id, "pow", B_MATH_POW)
+    def_method(mut h, math_id, "sqrt", B_MATH_SQRT)
+    def_method(mut h, math_id, "log2", B_MATH_LOG2)
+    h.set_prop_own_flags(math_id.to_u64(), "PI", bbp.vm.value.number(3.141592653589793f64), false)
+    h.set_prop_own_flags(math_id.to_u64(), "E", bbp.vm.value.number(2.718281828459045f64), false)
+    h.set_prop_own_flags(math_id.to_u64(), "LN2", bbp.vm.value.number(0.6931471805599453f64), false)
+    h.set_prop_own_flags(math_id.to_u64(), "LN10", bbp.vm.value.number(2.302585092994046f64), false)
+    h.set_prop_own_flags(math_id.to_u64(), "SQRT2", bbp.vm.value.number(1.4142135623730951f64), false)
+    h.set_prop_own_flags(gid.to_u64(), "Math", bbp.vm.value.object(math_id.to_i64()), false)
+
+    // Date + Date.prototype
+    let date_ctor = h.alloc_builtin(B_DATE)
+    let dcid = bbp.vm.value.id(date_ctor)
+    h.set_prop_own_flags(dcid.to_u64(), "prototype", bbp.vm.value.object(h.date_proto.to_i64()), false)
+    h.set_prop_own_flags(h.date_proto.to_u64(), "constructor", date_ctor, false)
+    def_method(mut h, dcid, "parse", B_DATE_PARSE)
+    def_method(mut h, dcid, "UTC", B_DATE_UTC)
+    h.set_prop_own_flags(gid.to_u64(), "Date", date_ctor, false)
+    def_method(mut h, h.date_proto, "getTime", B_DATE_P_GET_TIME)
+    def_method(mut h, h.date_proto, "valueOf", B_DATE_P_GET_TIME)
+    def_method(mut h, h.date_proto, "getUTCFullYear", B_DATE_P_GET_UTC_FULL_YEAR)
+    def_method(mut h, h.date_proto, "getFullYear", B_DATE_P_GET_UTC_FULL_YEAR)
+    def_method(mut h, h.date_proto, "getUTCMonth", B_DATE_P_GET_UTC_MONTH)
+    def_method(mut h, h.date_proto, "getMonth", B_DATE_P_GET_UTC_MONTH)
+    def_method(mut h, h.date_proto, "getUTCDate", B_DATE_P_GET_UTC_DATE)
+    def_method(mut h, h.date_proto, "getDate", B_DATE_P_GET_UTC_DATE)
+    def_method(mut h, h.date_proto, "getUTCDay", B_DATE_P_GET_UTC_DAY)
+    def_method(mut h, h.date_proto, "getDay", B_DATE_P_GET_UTC_DAY)
+    def_method(mut h, h.date_proto, "getUTCHours", B_DATE_P_GET_UTC_HOURS)
+    def_method(mut h, h.date_proto, "getHours", B_DATE_P_GET_UTC_HOURS)
+    def_method(mut h, h.date_proto, "getUTCMinutes", B_DATE_P_GET_UTC_MINUTES)
+    def_method(mut h, h.date_proto, "getMinutes", B_DATE_P_GET_UTC_MINUTES)
+    def_method(mut h, h.date_proto, "getUTCSeconds", B_DATE_P_GET_UTC_SECONDS)
+    def_method(mut h, h.date_proto, "getSeconds", B_DATE_P_GET_UTC_SECONDS)
+    def_method(mut h, h.date_proto, "getUTCMilliseconds", B_DATE_P_GET_UTC_MS)
+    def_method(mut h, h.date_proto, "getMilliseconds", B_DATE_P_GET_UTC_MS)
+    def_method(mut h, h.date_proto, "toISOString", B_DATE_P_TO_ISO)
+    def_method(mut h, h.date_proto, "toUTCString", B_DATE_P_TO_UTC)
+    def_method(mut h, h.date_proto, "toDateString", B_DATE_P_TO_DATE_STR)
+    def_method(mut h, h.date_proto, "toTimeString", B_DATE_P_TO_TIME_STR)
+    def_method(mut h, h.date_proto, "toString", B_DATE_P_TO_STR)
+
+    // RegExp + RegExp.prototype
+    let re_ctor = h.alloc_builtin(B_REGEXP)
+    let rcid = bbp.vm.value.id(re_ctor)
+    h.set_prop_own_flags(rcid.to_u64(), "prototype", bbp.vm.value.object(h.regexp_proto.to_i64()), false)
+    h.set_prop_own_flags(h.regexp_proto.to_u64(), "constructor", re_ctor, false)
+    def_method(mut h, rcid, "escape", B_RE_ESCAPE)
+    h.set_prop_own_flags(gid.to_u64(), "RegExp", re_ctor, false)
+    def_method(mut h, h.regexp_proto, "test", B_RE_P_TEST)
+    def_method(mut h, h.regexp_proto, "exec", B_RE_P_EXEC)
+    def_method(mut h, h.regexp_proto, "toString", B_RE_P_TO_STR)
+
+    // BigInt + BigInt.prototype
+    let bi_ctor = h.alloc_builtin(B_BIGINT)
+    let bcid = bbp.vm.value.id(bi_ctor)
+    h.set_prop_own_flags(bcid.to_u64(), "prototype", bbp.vm.value.object(h.bigint_proto.to_i64()), false)
+    h.set_prop_own_flags(h.bigint_proto.to_u64(), "constructor", bi_ctor, false)
+    def_method(mut h, bcid, "asIntN", B_BI_AS_INT_N)
+    def_method(mut h, bcid, "asUintN", B_BI_AS_UINT_N)
+    h.set_prop_own_flags(gid.to_u64(), "BigInt", bi_ctor, false)
+    def_method(mut h, h.bigint_proto, "toString", B_BI_P_TO_STR)
+    def_method(mut h, h.bigint_proto, "valueOf", B_BI_P_VALUE_OF)
+
+    // Symbol + Symbol.prototype
+    let sym_ctor = h.alloc_builtin(B_SYMBOL)
+    let syid = bbp.vm.value.id(sym_ctor)
+    h.set_prop_own_flags(syid.to_u64(), "prototype", bbp.vm.value.object(h.sym_proto.to_i64()), false)
+    h.set_prop_own_flags(h.sym_proto.to_u64(), "constructor", sym_ctor, false)
+    h.set_prop_own_flags(syid.to_u64(), "iterator", bbp.vm.value.symbol_value(0), false)
+    h.set_prop_own_flags(syid.to_u64(), "asyncIterator", bbp.vm.value.symbol_value(1), false)
+    h.set_prop_own_flags(syid.to_u64(), "toStringTag", bbp.vm.value.symbol_value(2), false)
+    h.set_prop_own_flags(syid.to_u64(), "hasInstance", bbp.vm.value.symbol_value(3), false)
+    h.set_prop_own_flags(syid.to_u64(), "toPrimitive", bbp.vm.value.symbol_value(4), false)
+    def_method(mut h, syid, "for", B_SYM_FOR)
+    def_method(mut h, syid, "keyFor", B_SYM_KEY_FOR)
+    h.set_prop_own_flags(gid.to_u64(), "Symbol", sym_ctor, false)
+    def_method(mut h, h.sym_proto, "toString", B_SYM_P_TO_STR)
+
+    // Map / Set / WeakMap / WeakSet
+    let map_ctor = h.alloc_builtin(B_MAP)
+    h.set_prop_own_flags(bbp.vm.value.id(map_ctor).to_u64(), "prototype", bbp.vm.value.object(h.map_proto.to_i64()), false)
+    h.set_prop_own_flags(h.map_proto.to_u64(), "constructor", map_ctor, false)
+    h.set_prop_own_flags(gid.to_u64(), "Map", map_ctor, false)
+    def_method(mut h, h.map_proto, "get", B_MAP_P_GET)
+    def_method(mut h, h.map_proto, "set", B_MAP_P_SET)
+    def_method(mut h, h.map_proto, "has", B_MAP_P_HAS)
+    def_method(mut h, h.map_proto, "delete", B_MAP_P_DELETE)
+    def_method(mut h, h.map_proto, "clear", B_MAP_P_CLEAR)
+    def_method(mut h, h.map_proto, "forEach", B_MAP_P_FOR_EACH)
+    def_sym_method(mut h, h.map_proto, 0, B_MAP_P_ITER)
+
+    let wm_ctor = h.alloc_builtin(B_WEAK_MAP)
+    h.set_prop_own_flags(bbp.vm.value.id(wm_ctor).to_u64(), "prototype", bbp.vm.value.object(h.map_proto.to_i64()), false)
+    h.set_prop_own_flags(gid.to_u64(), "WeakMap", wm_ctor, false)
+
+    let set_ctor = h.alloc_builtin(B_SET)
+    h.set_prop_own_flags(bbp.vm.value.id(set_ctor).to_u64(), "prototype", bbp.vm.value.object(h.set_proto.to_i64()), false)
+    h.set_prop_own_flags(h.set_proto.to_u64(), "constructor", set_ctor, false)
+    h.set_prop_own_flags(gid.to_u64(), "Set", set_ctor, false)
+    def_method(mut h, h.set_proto, "add", B_SET_P_ADD)
+    def_method(mut h, h.set_proto, "has", B_SET_P_HAS)
+    def_method(mut h, h.set_proto, "delete", B_SET_P_DELETE)
+    def_method(mut h, h.set_proto, "clear", B_SET_P_CLEAR)
+    def_method(mut h, h.set_proto, "forEach", B_SET_P_FOR_EACH)
+    def_sym_method(mut h, h.set_proto, 0, B_SET_P_ITER)
+
+    let ws_ctor = h.alloc_builtin(B_WEAK_SET)
+    h.set_prop_own_flags(bbp.vm.value.id(ws_ctor).to_u64(), "prototype", bbp.vm.value.object(h.set_proto.to_i64()), false)
+    h.set_prop_own_flags(gid.to_u64(), "WeakSet", ws_ctor, false)
+
+    // JSON
+    let json_id = new_plain(mut h)
+    def_method(mut h, json_id, "parse", B_JSON_PARSE)
+    def_method(mut h, json_id, "stringify", B_JSON_STRINGIFY)
+    h.set_prop_own_flags(gid.to_u64(), "JSON", bbp.vm.value.object(json_id.to_i64()), false)
+
+    // Reflect
+    let ref_id = new_plain(mut h)
+    def_method(mut h, ref_id, "apply", B_REFLECT_APPLY)
+    def_method(mut h, ref_id, "construct", B_REFLECT_CONSTRUCT)
+    def_method(mut h, ref_id, "get", B_REFLECT_GET)
+    def_method(mut h, ref_id, "set", B_REFLECT_SET)
+    def_method(mut h, ref_id, "has", B_REFLECT_HAS)
+    def_method(mut h, ref_id, "ownKeys", B_REFLECT_OWN_KEYS)
+    h.set_prop_own_flags(gid.to_u64(), "Reflect", bbp.vm.value.object(ref_id.to_i64()), false)
+
+    // Error hierarchy
+    let err_ctor = h.alloc_builtin(B_ERROR)
+    h.set_prop_own_flags(bbp.vm.value.id(err_ctor).to_u64(), "prototype", bbp.vm.value.object(h.err_proto.to_i64()), false)
+    h.set_prop_own_flags(h.err_proto.to_u64(), "constructor", err_ctor, false)
+    h.set_prop_own_flags(gid.to_u64(), "Error", err_ctor, false)
+    def_method(mut h, h.err_proto, "toString", B_ERR_P_TO_STR)
+
+    let te_ctor = h.alloc_builtin(B_TYPE_ERROR)
+    h.set_prop_own_flags(bbp.vm.value.id(te_ctor).to_u64(), "prototype", bbp.vm.value.object(h.type_err_proto.to_i64()), false)
+    h.set_prop_own_flags(h.type_err_proto.to_u64(), "constructor", te_ctor, false)
+    h.set_prop_own_flags(gid.to_u64(), "TypeError", te_ctor, false)
+
+    let re_err_ctor = h.alloc_builtin(B_RANGE_ERROR)
+    h.set_prop_own_flags(bbp.vm.value.id(re_err_ctor).to_u64(), "prototype", bbp.vm.value.object(h.range_err_proto.to_i64()), false)
+    h.set_prop_own_flags(h.range_err_proto.to_u64(), "constructor", re_err_ctor, false)
+    h.set_prop_own_flags(gid.to_u64(), "RangeError", re_err_ctor, false)
+
+    let se_ctor = h.alloc_builtin(B_SYNTAX_ERROR)
+    h.set_prop_own_flags(bbp.vm.value.id(se_ctor).to_u64(), "prototype", bbp.vm.value.object(h.syntax_err_proto.to_i64()), false)
+    h.set_prop_own_flags(h.syntax_err_proto.to_u64(), "constructor", se_ctor, false)
+    h.set_prop_own_flags(gid.to_u64(), "SyntaxError", se_ctor, false)
+
+    let ref_e_ctor = h.alloc_builtin(B_REF_ERROR)
+    h.set_prop_own_flags(bbp.vm.value.id(ref_e_ctor).to_u64(), "prototype", bbp.vm.value.object(h.ref_err_proto.to_i64()), false)
+    h.set_prop_own_flags(h.ref_err_proto.to_u64(), "constructor", ref_e_ctor, false)
+    h.set_prop_own_flags(gid.to_u64(), "ReferenceError", ref_e_ctor, false)
+}
+
+// --- JSON parser/serializer directly on VmHeap ---
+
+@derive(Copy, Eq)
+priv struct JsonCur {
+    pos: u64
+}
+
+priv fn json_skip_ws(bs: [u8], mut c: JsonCur) {
+    while c.pos < bs.len() {
+        let b = bs[c.pos]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { c.pos += 1 } else { return }
+    }
+}
+
+priv fn json_hex4(bs: [u8], pos: u64) -> i64 {
+    if pos + 4 > bs.len() { return -1 }
+    let v: i64 = 0
+    for i in 0..4u64 {
+        let d = bbp.vm.uri_core.uri_hex(bs[pos + i].to_i64())
+        if d < 0 { return -1 }
+        v = v * 16 + d
+    }
+    v
+}
+
+priv fn json_parse_str(mut h: bbp.vm.eval_core.VmHeap, bs: [u8], mut c: JsonCur) -> Option<bbp.vm.value.Value> {
+    if c.pos >= bs.len() || bs[c.pos] != '"' { return .None }
+    c.pos += 1
+    let buf: Vec<u16> = []
+    while c.pos < bs.len() {
+        let b = bs[c.pos]
+        c.pos += 1
+        if b == '"' { return .Some(h.intern_u16(buf)) }
+        if b == '\\' {
+            if c.pos >= bs.len() { return .None }
+            let e = bs[c.pos]
+            c.pos += 1
+            if e == '"' || e == '\\' || e == '/' { buf.push(e.to_u16()) }
+            else if e == 'b' { buf.push(8) }
+            else if e == 'f' { buf.push(12) }
+            else if e == 'n' { buf.push(10) }
+            else if e == 'r' { buf.push(13) }
+            else if e == 't' { buf.push(9) }
+            else if e == 'u' {
+                let cp = json_hex4(bs, c.pos)
+                if cp < 0 { return .None }
+                c.pos += 4
+                buf.push(cp.to_u16())
+            } else { return .None }
+        } else if b < 0x20 {
+            return .None
+        } else if b < 0x80 {
+            buf.push(b.to_u16())
+        } else {
+            let (cp, ln) = light_cljs.tokenizer.decode_utf8(bs, c.pos - 1)
+            c.pos += ln - 1
+            if cp < 0x10000 {
+                buf.push(cp.to_u16())
+            } else {
+                let k = cp - 0x10000
+                buf.push((0xD800 + (k >> 10)).to_u16())
+                buf.push((0xDC00 + (k & 0x3FF)).to_u16())
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_parse_val(mut h: bbp.vm.eval_core.VmHeap, bs: [u8], mut c: JsonCur, depth: u64) -> Option<bbp.vm.value.Value> {
+    if depth > 256 { return .None }
+    json_skip_ws(bs, mut c)
+    if c.pos >= bs.len() { return .None }
+    let b = bs[c.pos]
+    if b == '"' { return json_parse_str(mut h, bs, mut c) }
+    if b == '{' {
+        c.pos += 1
+        let oid = new_plain(mut h)
+        json_skip_ws(bs, mut c)
+        if c.pos < bs.len() && bs[c.pos] == '}' { c.pos += 1; return .Some(bbp.vm.value.object(oid.to_i64())) }
+        loop {
+            json_skip_ws(bs, mut c)
+            let .Some(kv) = json_parse_str(mut h, bs, mut c) else { return .None }
+            let key = h.str_as_utf8(kv)
+            json_skip_ws(bs, mut c)
+            if c.pos >= bs.len() || bs[c.pos] != ':' { return .None }
+            c.pos += 1
+            let .Some(vv) = json_parse_val(mut h, bs, mut c, depth + 1) else { return .None }
+            h.set_prop_own_flags(oid.to_u64(), key, vv, true)
+            json_skip_ws(bs, mut c)
+            if c.pos >= bs.len() { return .None }
+            if bs[c.pos] == ',' { c.pos += 1 }
+            else if bs[c.pos] == '}' { c.pos += 1; return .Some(bbp.vm.value.object(oid.to_i64())) }
+            else { return .None }
+        }
+    }
+    if b == '[' {
+        c.pos += 1
+        let oid = new_arr(mut h)
+        json_skip_ws(bs, mut c)
+        if c.pos < bs.len() && bs[c.pos] == ']' { c.pos += 1; return .Some(bbp.vm.value.object(oid.to_i64())) }
+        loop {
+            let .Some(ev) = json_parse_val(mut h, bs, mut c, depth + 1) else { return .None }
+            h.objs[oid.to_u64()].elems.push(ev)
+            json_skip_ws(bs, mut c)
+            if c.pos >= bs.len() { return .None }
+            if bs[c.pos] == ',' { c.pos += 1 }
+            else if bs[c.pos] == ']' { c.pos += 1; return .Some(bbp.vm.value.object(oid.to_i64())) }
+            else { return .None }
+        }
+    }
+    if b == 't' && c.pos + 4 <= bs.len() && bs[c.pos + 1] == 'r' && bs[c.pos + 2] == 'u' && bs[c.pos + 3] == 'e' {
+        c.pos += 4; return .Some(bbp.vm.value.boolean(true))
+    }
+    if b == 'f' && c.pos + 5 <= bs.len() && bs[c.pos + 1] == 'a' && bs[c.pos + 2] == 'l' && bs[c.pos + 3] == 's' && bs[c.pos + 4] == 'e' {
+        c.pos += 5; return .Some(bbp.vm.value.boolean(false))
+    }
+    if b == 'n' && c.pos + 4 <= bs.len() && bs[c.pos + 1] == 'u' && bs[c.pos + 2] == 'l' && bs[c.pos + 3] == 'l' {
+        c.pos += 4; return .Some(bbp.vm.value.js_null())
+    }
+    let start = c.pos
+    while c.pos < bs.len() {
+        let ch = bs[c.pos]
+        if (ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E' {
+            c.pos += 1
+        } else { break }
+    }
+    if c.pos == start { return .None }
+    let slice = bs[start..c.pos]
+    let (n, consumed) = bbp.vm.number_text.parse_float_u8(slice)
+    if consumed != slice.len().to_i64() { return .None }
+    .Some(bbp.vm.value.number(n))
+}
+
+priv fn json_stringify_into(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, mut out: std.bytes.Bytes, depth: u64) -> bool {
+    if depth > 128 { return false }
+    if bbp.vm.value.is_null(v) { out.push_str("null"); return true }
+    if bbp.vm.value.is_bool(v) {
+        out.push_str(if bbp.vm.value.flag(v) { "true" } else { "false" })
+        return true
+    }
+    if bbp.vm.value.is_number(v) {
+        let n = bbp.vm.value.num(v)
+        if n.is_nan() || !bbp.rt.math.is_finite(n) { out.push_str("null") }
+        else { out.push_str(bbp.vm.eval_core.fmt_js_number(n)) }
+        return true
+    }
+    if bbp.vm.value.is_string(v) {
+        light_cljs.source_map.json_string_into(mut out, h.str_as_utf8(v))
+        return true
+    }
+    if bbp.vm.value.is_object(v) {
+        let oid = bbp.vm.value.id(v).to_u64()
+        if h.objs[oid].kind is .Array {
+            out.push_byte('[')
+            for i in 0..h.objs[oid].elems.len() {
+                if i > 0 { out.push_byte(',') }
+                let ev = h.objs[oid].elems[i]
+                if !json_stringify_into(h, ev, mut out, depth + 1) { out.push_str("null") }
+            }
+            out.push_byte(']')
+            return true
+        }
+        if h.objs[oid].kind is .Closure || h.objs[oid].kind is .Builtin || h.objs[oid].kind is .BoundFn {
+            return false
+        }
+        out.push_byte('{')
+        let first = true
+        for p in h.objs[oid].props {
+            if p.sym < 0 && p.enumerable && !bbp.vm.value.is_undefined(p.value) {
+                if bbp.vm.value.is_object(p.value) {
+                    let poid = bbp.vm.value.id(p.value).to_u64()
+                    if h.objs[poid].kind is .Closure || h.objs[poid].kind is .Builtin || h.objs[poid].kind is .BoundFn {
+                        continue
+                    }
+                }
+                if !first { out.push_byte(',') }
+                first = false
+                light_cljs.source_map.json_string_into(mut out, p.key)
+                out.push_byte(':')
+                let _ = json_stringify_into(h, p.value, mut out, depth + 1)
+            }
+        }
+        out.push_byte('}')
+        return true
+    }
+    false
+}
+
+// --- RegExp runtime execution via Stage 7C ---
+
+priv fn re_exec_at(mut h: bbp.vm.eval_core.VmHeap, re_oid: u64, input_v: bbp.vm.value.Value, advance: bool) -> bbp.vm.value.Value {
+    let rid = h.objs[re_oid].func_id.to_u64()
+    let pat_u = light_cljs.compiler_data.utf8_to_utf16(h.regexps[rid].pattern)
+    let fl_u = light_cljs.compiler_data.utf8_to_utf16(h.regexps[rid].flags)
+    let bytes: Vec<u8> = []
+    let _ = bbp.vm.regexp_compile.compile_runtime_budgeted(mut bytes, pat_u, fl_u, bbp.vm.regexp_parse.max_compile_steps())
+    let pl = bbp.vm.program.pattern_layout(bytes, 0)
+    let p = bbp.vm.program.pattern_at(bytes, pl, 0)
+    if p.failure != 0 {
+        return h.throw_error(h.syntax_err_proto, "SyntaxError", "Invalid regular expression")
+    }
+    let total_ops = p.instructions.to_i64() + p.members.to_i64() + p.names.to_i64()
+    let ops: Vec<bbp.vm.program.PatternOp> = Vec.with_capacity(total_ops.to_u64())
+    for i in 0..total_ops {
+        ops.push(bbp.vm.program.pattern_op(bytes, pl, p.start.to_i64() + i))
+    }
+    let inp_u = h.str_u16_vec(input_v)
+    let use_last = h.regexps[rid].global || h.regexps[rid].sticky
+    let from: i64 = if use_last && h.regexps[rid].last_index > 0 { h.regexps[rid].last_index } else { 0 }
+    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+    let status = bbp.vm.regexp_match.search_u16(mut m, ops, p, inp_u, from)
+    if status != bbp.vm.regexp_match.MATCH_MATCHED {
+        if use_last { h.regexps[rid].last_index = 0 }
+        return bbp.vm.value.js_null()
+    }
+    let match_start = m.caps[0]
+    let match_end = m.caps[1]
+    if use_last { h.regexps[rid].last_index = match_end }
+    if !advance {
+        return bbp.vm.value.boolean(true)
+    }
+    let arr_id = new_arr(mut h)
+    let n_caps = m.caps.len() / 2
+    for ci in 0..n_caps {
+        let cs = m.caps[ci * 2]
+        let ce = m.caps[ci * 2 + 1]
+        if cs < 0 || ce < 0 {
+            h.objs[arr_id.to_u64()].elems.push(bbp.vm.value.js_undefined())
+        } else {
+            let sv = h.intern_u16(inp_u[cs.to_u64()..ce.to_u64()])
+            h.objs[arr_id.to_u64()].elems.push(sv)
+        }
+    }
+    h.set_prop_own_flags(arr_id.to_u64(), "index", bbp.vm.value.number(match_start.to_f64()), true)
+    h.set_prop_own_flags(arr_id.to_u64(), "input", input_v, true)
+    bbp.vm.value.object(arr_id.to_i64())
+}
+
+// --- Small helpers ---
+
+priv fn clamp_index(idx_f: f64, len: i64) -> u64 {
+    let i = if idx_f.is_nan() { 0 } else { bbp.rt.math.trunc_f64(idx_f).to_i64() }
+    if i < 0 {
+        let r = i64_add(len, i)
+        if r < 0 { 0 } else { r.to_u64() }
+    } else if i > len {
+        len.to_u64()
+    } else {
+        i.to_u64()
+    }
+}
+
+priv fn u16_slice_str(h: bbp.vm.eval_core.VmHeap, s: bbp.vm.value.Value) -> Vec<u16> {
+    if bbp.vm.value.is_string(s) { return h.str_u16_vec(s) }
+    light_cljs.compiler_data.utf8_to_utf16(bbp.vm.eval_core.to_str_utf8(h, s))
+}
+
+priv fn find_u16_sub(hay: [u16], needle: [u16], from: u64) -> i64 {
+    if needle.is_empty() { return if from <= hay.len() { from.to_i64() } else { hay.len().to_i64() } }
+    if needle.len() > hay.len() || from > hay.len() - needle.len() { return -1 }
+    let limit = hay.len() - needle.len()
+    let i = from
+    while i <= limit {
+        let ok = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { break false }
+        } else { true }
+        if ok { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+priv fn rfind_u16_sub(hay: [u16], needle: [u16], max_pos: u64) -> i64 {
+    if needle.is_empty() { return if max_pos <= hay.len() { max_pos.to_i64() } else { hay.len().to_i64() } }
+    if needle.len() > hay.len() { return -1 }
+    let limit = hay.len() - needle.len()
+    let start = if max_pos < limit { max_pos } else { limit }
+    let i = start.to_i64()
+    while i >= 0 {
+        let iu = i.to_u64()
+        let ok = for j in 0..needle.len() {
+            if hay[iu + j] != needle[j] { break false }
+        } else { true }
+        if ok { return i }
+        i -= 1
+    }
+    -1
+}
+
+priv fn clz32(x: u32) -> i64 {
+    if x == 0 { return 32 }
+    let n: i64 = 0
+    let v = x
+    if (v & 0xFFFF0000) == 0 { n += 16; v = v << 16 }
+    if (v & 0xFF000000) == 0 { n += 8; v = v << 8 }
+    if (v & 0xF0000000) == 0 { n += 4; v = v << 4 }
+    if (v & 0xC0000000) == 0 { n += 2; v = v << 2 }
+    if (v & 0x80000000) == 0 { n += 1 }
+    n
+}
+
+priv fn map_find(h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.value.Value) -> Option<u64> {
+    for i in 0..h.map_entries[mid].len() {
+        let (ek, _) = h.map_entries[mid][i]
+        if bbp.vm.eval_core.same_value_zero(h, ek, key) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn arr_copy_elems(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> Vec<bbp.vm.value.Value> {
+    if bbp.vm.value.is_object(v) {
+        let oid = bbp.vm.value.id(v).to_u64()
+        if h.objs[oid].kind is .Array || h.objs[oid].kind is .Arguments {
+            let out: Vec<bbp.vm.value.Value> = Vec.with_capacity(h.objs[oid].elems.len())
+            for ev in h.objs[oid].elems { out.push(ev) }
+            return move out
+        }
+        if h.objs[oid].kind is .JsSet {
+            let mid = h.objs[oid].func_id.to_u64()
+            let out: Vec<bbp.vm.value.Value> = Vec.with_capacity(h.map_entries[mid].len())
+            for (k, _) in h.map_entries[mid] { out.push(k) }
+            return move out
+        }
+    }
+    []
+}
+
+priv fn is_callable(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bool {
+    if !bbp.vm.value.is_object(v) { return false }
+    let oid = bbp.vm.value.id(v).to_u64()
+    if oid >= h.objs.len() { return false }
+    match h.objs[oid].kind {
+        .Closure | .Builtin | .BoundFn | .NativeIterNext => true
+        _ => false
+    }
+}
+
+priv fn propagate_err(mut h: bbp.vm.eval_core.VmHeap, er: bbp.vm.eval_core.EvalResult) -> bbp.vm.value.Value {
+    if er.status == .Thrown {
+        h.threw = true
+        h.thrown_val = er.value
+    } else {
+        h.fault = er.fault
+    }
+    bbp.vm.value.js_undefined()
+}
+
+pub fn call_builtin(
+    mut h: bbp.vm.eval_core.VmHeap,
+    code: bbp.vm.code.Code,
+    step_limit: i64,
+    bid: u32,
+    recv: bbp.vm.value.Value,
+    args: [bbp.vm.value.Value],
+    constructing: bool
+) -> bbp.vm.value.Value {
+    let a0 = arg_at(args, 0)
+    let a1 = arg_at(args, 1)
+    let a2 = arg_at(args, 2)
+    match bid {
+        // --- Global functions ---
+        B_IS_NAN => bbp.vm.value.boolean(bbp.vm.eval_core.to_number(h, a0).is_nan())
+        B_IS_FINITE => bbp.vm.value.boolean(bbp.rt.math.is_finite(bbp.vm.eval_core.to_number(h, a0)))
+        B_PARSE_INT => {
+            let u = u16_slice_str(h, a0)
+            let s: u64 = 0
+            while s < u.len() && bbp.vm.date_strings.str_white_space(u[s]) { s += 1 }
+            let rad = if bbp.vm.value.is_undefined(a1) { 0 } else { bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a1)) }
+            let (n, _) = bbp.vm.number_text.parse_int_u16(u[s..u.len()], rad)
+            bbp.vm.value.number(n)
+        }
+        B_PARSE_FLOAT => {
+            let u = u16_slice_str(h, a0)
+            let s: u64 = 0
+            while s < u.len() && bbp.vm.date_strings.str_white_space(u[s]) { s += 1 }
+            let (n, consumed) = bbp.vm.number_text.parse_float_u16(u[s..u.len()])
+            if consumed > 0 { bbp.vm.value.number(n) } else { bbp.vm.value.number(std.f64.NAN) }
+        }
+        B_ENCODE_URI | B_ENCODE_URI_COMP | B_ESCAPE => {
+            let mode = if bid == B_ENCODE_URI { bbp.vm.uri.UriMode.Full } else if bid == B_ENCODE_URI_COMP { bbp.vm.uri.UriMode.Component } else { bbp.vm.uri.UriMode.Legacy }
+            match bbp.vm.uri.encode_uri(u16_slice_str(h, a0), mode) {
+                .Ok(res) => h.intern_u16(res)
+                .Err(()) => h.throw_error(h.err_proto, "URIError", "URI malformed")
+            }
+        }
+        B_DECODE_URI | B_DECODE_URI_COMP | B_UNESCAPE => {
+            let mode = if bid == B_DECODE_URI { bbp.vm.uri.UriMode.Full } else if bid == B_DECODE_URI_COMP { bbp.vm.uri.UriMode.Component } else { bbp.vm.uri.UriMode.Legacy }
+            match bbp.vm.uri.decode_uri(u16_slice_str(h, a0), mode) {
+                .Ok(res) => h.intern_u16(res)
+                .Err(()) => h.throw_error(h.err_proto, "URIError", "URI malformed")
+            }
+        }
+        B_BOOLEAN => bbp.vm.value.boolean(bbp.vm.eval_core.to_bool(h, a0))
+        B_NUMBER => {
+            if args.is_empty() { return bbp.vm.value.number(0.0f64) }
+            if bbp.vm.value.is_bigint(a0) { return bbp.vm.value.number(bbp.vm.bigint_core.bigint_to_f64(h.read_bigint(a0))) }
+            bbp.vm.value.number(bbp.vm.eval_core.to_number(h, a0))
+        }
+        B_STRING => {
+            if args.is_empty() { return h.intern_str("") }
+            bbp.vm.eval_core.to_str_val(mut h, a0)
+        }
+        B_OBJECT => {
+            if bbp.vm.value.is_object(a0) { return a0 }
+            bbp.vm.value.object(new_plain(mut h).to_i64())
+        }
+        B_FUNCTION => {
+            let oid = new_plain(mut h)
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_ARRAY => {
+            let oid = new_arr(mut h)
+            if args.len() == 1 && bbp.vm.value.is_number(a0) {
+                let n = bbp.vm.eval_core.to_uint32(bbp.vm.value.num(a0)).to_u64()
+                for _ in 0..n { h.objs[oid.to_u64()].elems.push(bbp.vm.value.js_hole()) }
+            } else {
+                for a in args { h.objs[oid.to_u64()].elems.push(a) }
+            }
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_SYMBOL => {
+            let desc = if bbp.vm.value.is_undefined(a0) { "" } else { bbp.vm.eval_core.to_str_utf8(h, a0) }
+            h.intern_symbol(desc)
+        }
+        B_ERROR => h.make_error_obj(h.err_proto, "Error", if bbp.vm.value.is_undefined(a0) { "" } else { bbp.vm.eval_core.to_str_utf8(h, a0) })
+        B_TYPE_ERROR => h.make_error_obj(h.type_err_proto, "TypeError", if bbp.vm.value.is_undefined(a0) { "" } else { bbp.vm.eval_core.to_str_utf8(h, a0) })
+        B_RANGE_ERROR => h.make_error_obj(h.range_err_proto, "RangeError", if bbp.vm.value.is_undefined(a0) { "" } else { bbp.vm.eval_core.to_str_utf8(h, a0) })
+        B_SYNTAX_ERROR => h.make_error_obj(h.syntax_err_proto, "SyntaxError", if bbp.vm.value.is_undefined(a0) { "" } else { bbp.vm.eval_core.to_str_utf8(h, a0) })
+        B_REF_ERROR => h.make_error_obj(h.ref_err_proto, "ReferenceError", if bbp.vm.value.is_undefined(a0) { "" } else { bbp.vm.eval_core.to_str_utf8(h, a0) })
+        B_MAP | B_WEAK_MAP => {
+            let mid = h.map_entries.len().to_u32()
+            h.map_entries.push([])
+            let oid = h.alloc_obj(.JsMap, .Some(h.map_proto))
+            h.objs[oid.to_u64()].func_id = mid
+            if !bbp.vm.value.is_undefined(a0) && !bbp.vm.value.is_null(a0) {
+                let pairs = arr_copy_elems(h, a0)
+                for pair in pairs {
+                    if bbp.vm.value.is_object(pair) {
+                        let pk = h.get_prop(pair, "0")
+                        let pv = h.get_prop(pair, "1")
+                        if map_find(h, mid.to_u64(), pk) is .Some(idx) {
+                            h.map_entries[mid.to_u64()][idx] = (pk, pv)
+                        } else {
+                            h.map_entries[mid.to_u64()].push((pk, pv))
+                        }
+                    }
+                }
+            }
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_SET | B_WEAK_SET => {
+            let mid = h.map_entries.len().to_u32()
+            h.map_entries.push([])
+            let oid = h.alloc_obj(.JsSet, .Some(h.set_proto))
+            h.objs[oid.to_u64()].func_id = mid
+            if !bbp.vm.value.is_undefined(a0) && !bbp.vm.value.is_null(a0) {
+                let items = arr_copy_elems(h, a0)
+                for it in items {
+                    if map_find(h, mid.to_u64(), it).is_none() {
+                        h.map_entries[mid.to_u64()].push((it, bbp.vm.value.js_undefined()))
+                    }
+                }
+            }
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_DATE => {
+            if !constructing {
+                return h.intern_str(bbp.vm.date_strings.format_date_text(.Full, 0.0f64))
+            }
+            let t: f64 = if args.is_empty() {
+                0.0f64
+            } else if args.len() == 1 {
+                if bbp.vm.value.is_string(a0) {
+                    bbp.vm.date_strings.parse_date_u16(h.str_u16_vec(a0))
+                } else {
+                    bbp.vm.date_core.time_clip(bbp.vm.eval_core.to_number(h, a0))
+                }
+            } else {
+                let ns: [f64; 7] = [0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+                for i in 0..7u64 {
+                    if i < args.len() { ns[i] = bbp.vm.eval_core.to_number(h, args[i]) }
+                }
+                if bbp.rt.math.is_finite(ns[0]) {
+                    let y = bbp.rt.math.trunc_f64(ns[0])
+                    if y >= 0.0f64 && y <= 99.0f64 { ns[0] = 1900.0f64 + y }
+                }
+                let (_, raw_t) = bbp.vm.date_core.fields_time(ns)
+                bbp.vm.date_core.time_clip(raw_t)
+            }
+            let did = h.dates.len().to_u32()
+            h.dates.push(t)
+            let oid = h.alloc_obj(.JsDate, .Some(h.date_proto))
+            h.objs[oid.to_u64()].func_id = did
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_REGEXP => {
+            let pat = if bbp.vm.value.is_undefined(a0) { "" } else if bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsRegExp {
+                h.regexps[h.objs[bbp.vm.value.id(a0).to_u64()].func_id.to_u64()].pattern.clone()
+            } else {
+                bbp.vm.eval_core.to_str_utf8(h, a0)
+            }
+            let fl = if bbp.vm.value.is_undefined(a1) {
+                if bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsRegExp {
+                    h.regexps[h.objs[bbp.vm.value.id(a0).to_u64()].func_id.to_u64()].flags.clone()
+                } else { "" }
+            } else {
+                bbp.vm.eval_core.to_str_utf8(h, a1)
+            }
+            let g = false; let ic = false; let ml = false; let da = false; let uni = false; let st = false
+            let fbs: [u8] = fl
+            for fb in fbs {
+                if fb == 'g' { g = true } else if fb == 'i' { ic = true }
+                else if fb == 'm' { ml = true } else if fb == 's' { da = true }
+                else if fb == 'u' || fb == 'v' { uni = true } else if fb == 'y' { st = true }
+            }
+            let rid = h.regexps.len().to_u32()
+            h.regexps.push(bbp.vm.eval_core.RegExpState {
+                pattern: pat, flags: fl, global: g, ignore_case: ic, multiline: ml, dot_all: da, unicode: uni, sticky: st, last_index: 0
+            })
+            let oid = h.alloc_obj(.JsRegExp, .Some(h.regexp_proto))
+            h.objs[oid.to_u64()].func_id = rid
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_BIGINT => {
+            if bbp.vm.value.is_bigint(a0) { return a0 }
+            if bbp.vm.value.is_bool(a0) {
+                let bi = bbp.vm.integer.BigInt.zero()
+                if bbp.vm.value.flag(a0) { bi.d.push(1) }
+                return h.write_bigint(bi)
+            }
+            if bbp.vm.value.is_number(a0) {
+                let x = bbp.vm.value.num(a0)
+                if !bbp.rt.math.is_finite(x) || x != bbp.rt.math.trunc_f64(x) {
+                    return h.throw_error(h.range_err_proto, "RangeError", "Cannot convert a non-integer number to a BigInt")
+                }
+                let bi = bbp.vm.integer.BigInt.zero()
+                bbp.vm.integer.from_number(mut bi, x)
+                return h.write_bigint(bi)
+            }
+            if bbp.vm.value.is_string(a0) {
+                match bbp.vm.bigint_core.parse_bigint_u16(h.str_u16_vec(a0)) {
+                    .Some(bi) => return h.write_bigint(bi)
+                    .None => return h.throw_error(h.syntax_err_proto, "SyntaxError", "Cannot convert string to a BigInt")
+                }
+            }
+            h.throw_error(h.type_err_proto, "TypeError", "Cannot convert value to a BigInt")
+        }
+
+        // --- Object statics & prototype ---
+        B_OBJ_CREATE => {
+            let p_opt: Option<u32> = if bbp.vm.value.is_object(a0) { .Some(bbp.vm.value.id(a0)) } else { .None }
+            let oid = h.alloc_obj(.Plain, p_opt)
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_OBJ_FREEZE => {
+            if bbp.vm.value.is_object(a0) {
+                let oid = bbp.vm.value.id(a0).to_u64()
+                h.objs[oid].frozen = true
+                h.objs[oid].sealed = true
+                h.objs[oid].extensible = false
+            }
+            a0
+        }
+        B_OBJ_SEAL => {
+            if bbp.vm.value.is_object(a0) {
+                let oid = bbp.vm.value.id(a0).to_u64()
+                h.objs[oid].sealed = true
+                h.objs[oid].extensible = false
+            }
+            a0
+        }
+        B_OBJ_IS_FROZEN => bbp.vm.value.boolean(!bbp.vm.value.is_object(a0) || h.objs[bbp.vm.value.id(a0).to_u64()].frozen)
+        B_OBJ_IS_SEALED => bbp.vm.value.boolean(!bbp.vm.value.is_object(a0) || h.objs[bbp.vm.value.id(a0).to_u64()].sealed)
+        B_OBJ_KEYS | B_OBJ_GET_OWN_NAMES => {
+            let out_id = new_arr(mut h)
+            if bbp.vm.value.is_object(a0) {
+                let oid = bbp.vm.value.id(a0).to_u64()
+                let keys: Vec<str> = []
+                if h.objs[oid].kind is .Array || h.objs[oid].kind is .Arguments {
+                    for i in 0..h.objs[oid].elems.len() {
+                        if !bbp.vm.value.is_hole(h.objs[oid].elems[i]) { keys.push("$i") }
+                    }
+                }
+                for p in h.objs[oid].props {
+                    if p.sym < 0 && (bid == B_OBJ_GET_OWN_NAMES || p.enumerable) { keys.push(p.key.clone()) }
+                }
+                for k in keys {
+                    let kv = h.intern_str(k)
+                    h.objs[out_id.to_u64()].elems.push(kv)
+                }
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_OBJ_GET_OWN_SYMS => {
+            let out_id = new_arr(mut h)
+            if bbp.vm.value.is_object(a0) {
+                let oid = bbp.vm.value.id(a0).to_u64()
+                for p in h.objs[oid].props {
+                    if p.sym >= 0 { h.objs[out_id.to_u64()].elems.push(bbp.vm.value.symbol_value(p.sym)) }
+                }
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_OBJ_VALUES => {
+            let out_id = new_arr(mut h)
+            if bbp.vm.value.is_object(a0) {
+                let oid = bbp.vm.value.id(a0).to_u64()
+                if h.objs[oid].kind is .Array || h.objs[oid].kind is .Arguments {
+                    for i in 0..h.objs[oid].elems.len() {
+                        let ev = h.objs[oid].elems[i]
+                        if !bbp.vm.value.is_hole(ev) { h.objs[out_id.to_u64()].elems.push(ev) }
+                    }
+                }
+                let vals: Vec<bbp.vm.value.Value> = []
+                for p in h.objs[oid].props {
+                    if p.sym < 0 && p.enumerable { vals.push(p.value) }
+                }
+                for v in vals { h.objs[out_id.to_u64()].elems.push(v) }
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_OBJ_ENTRIES => {
+            let out_id = new_arr(mut h)
+            if bbp.vm.value.is_object(a0) {
+                let oid = bbp.vm.value.id(a0).to_u64()
+                let items: Vec<(str, bbp.vm.value.Value)> = []
+                if h.objs[oid].kind is .Array || h.objs[oid].kind is .Arguments {
+                    for i in 0..h.objs[oid].elems.len() {
+                        let ev = h.objs[oid].elems[i]
+                        if !bbp.vm.value.is_hole(ev) { items.push(("$i", ev)) }
+                    }
+                }
+                for p in h.objs[oid].props {
+                    if p.sym < 0 && p.enumerable { items.push((p.key.clone(), p.value)) }
+                }
+                for (k, v) in items {
+                    let pair = new_arr(mut h)
+                    let kv = h.intern_str(k)
+                    h.objs[pair.to_u64()].elems.push(kv)
+                    h.objs[pair.to_u64()].elems.push(v)
+                    h.objs[out_id.to_u64()].elems.push(bbp.vm.value.object(pair.to_i64()))
+                }
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_OBJ_FROM_ENTRIES => {
+            let oid = new_plain(mut h)
+            let pairs = arr_copy_elems(h, a0)
+            for pair in pairs {
+                if bbp.vm.value.is_object(pair) {
+                    let pk = h.get_prop(pair, "0")
+                    let pv = h.get_prop(pair, "1")
+                    h.set_prop_val(code, step_limit, bbp.vm.value.object(oid.to_i64()), pk, pv)
+                }
+            }
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_OBJ_ASSIGN => {
+            if !bbp.vm.value.is_object(a0) { return a0 }
+            let tid = bbp.vm.value.id(a0).to_u64()
+            for i in 1..args.len() {
+                let src = args[i]
+                if bbp.vm.value.is_object(src) {
+                    let sid = bbp.vm.value.id(src).to_u64()
+                    let sks: Vec<(str, i64, bbp.vm.value.Value)> = []
+                    for p in h.objs[sid].props {
+                        if p.enumerable { sks.push((p.key.clone(), p.sym, p.value)) }
+                    }
+                    for (pk, ps, pv) in sks {
+                        if ps >= 0 { h.set_prop_sym(tid, ps, pv, true) }
+                        else { h.set_prop_own_flags(tid, pk, pv, true) }
+                    }
+                }
+            }
+            a0
+        }
+        B_OBJ_DEFINE_PROP => {
+            if !bbp.vm.value.is_object(a0) || !bbp.vm.value.is_object(a2) { return a0 }
+            let oid = bbp.vm.value.id(a0).to_u64()
+            let has_get = h.has_prop(a2, "get")
+            let has_set = h.has_prop(a2, "set")
+            let is_sym = bbp.vm.value.is_symbol(a1)
+            let sym_id: i64 = if is_sym { bbp.vm.value.symbol_index(a1) } else { -1 }
+            let key = if is_sym { "" } else { bbp.vm.eval_core.to_str_utf8(h, a1) }
+            if has_get || has_set {
+                let g = if has_get { h.get_prop(a2, "get") } else { bbp.vm.value.js_hole() }
+                let s = if has_set { h.get_prop(a2, "set") } else { bbp.vm.value.js_hole() }
+                h.define_accessor_prop(oid, key, sym_id, g, s)
+            } else {
+                let v = if h.has_prop(a2, "value") { h.get_prop(a2, "value") } else { bbp.vm.value.js_undefined() }
+                let w = if h.has_prop(a2, "writable") { bbp.vm.eval_core.to_bool(h, h.get_prop(a2, "writable")) } else { false }
+                let e = if h.has_prop(a2, "enumerable") { bbp.vm.eval_core.to_bool(h, h.get_prop(a2, "enumerable")) } else { false }
+                let c = if h.has_prop(a2, "configurable") { bbp.vm.eval_core.to_bool(h, h.get_prop(a2, "configurable")) } else { false }
+                let idx_opt = if is_sym { h.get_prop_own_sym_idx(oid, sym_id) } else { h.get_prop_own_idx(oid, key) }
+                if idx_opt is .Some(pi) {
+                    if h.has_prop(a2, "value") { h.objs[oid].props[pi].value = v }
+                    if h.has_prop(a2, "writable") { h.objs[oid].props[pi].writable = w }
+                    if h.has_prop(a2, "enumerable") { h.objs[oid].props[pi].enumerable = e }
+                    if h.has_prop(a2, "configurable") { h.objs[oid].props[pi].configurable = c }
+                } else {
+                    h.objs[oid].props.push(bbp.vm.eval_core.make_prop(key, sym_id, v, bbp.vm.eval_core.PropAttrs { writable: w, enumerable: e, configurable: c }))
+                }
+            }
+            a0
+        }
+        B_OBJ_DEFINE_PROPS => {
+            if bbp.vm.value.is_object(a0) && bbp.vm.value.is_object(a1) {
+                let sid = bbp.vm.value.id(a1).to_u64()
+                let descs: Vec<(str, i64, bbp.vm.value.Value)> = []
+                for p in h.objs[sid].props {
+                    if p.enumerable { descs.push((p.key.clone(), p.sym, p.value)) }
+                }
+                for (pk, ps, dv) in descs {
+                    let kv = if ps >= 0 { bbp.vm.value.symbol_value(ps) } else { h.intern_str(pk) }
+                    let dargs: [bbp.vm.value.Value] = [a0, kv, dv]
+                    let _ = call_builtin(mut h, code, step_limit, B_OBJ_DEFINE_PROP, recv, dargs, false)
+                }
+            }
+            a0
+        }
+        B_OBJ_GET_OWN_DESC => {
+            if !bbp.vm.value.is_object(a0) { return bbp.vm.value.js_undefined() }
+            let oid = bbp.vm.value.id(a0).to_u64()
+            let idx_opt = if bbp.vm.value.is_symbol(a1) {
+                h.get_prop_own_sym_idx(oid, bbp.vm.value.symbol_index(a1))
+            } else {
+                h.get_prop_own_idx(oid, bbp.vm.eval_core.to_str_utf8(h, a1))
+            }
+            let .Some(pi) = idx_opt else { return bbp.vm.value.js_undefined() }
+            let pv = h.objs[oid].props[pi].value
+            let pg = h.objs[oid].props[pi].getter
+            let ps = h.objs[oid].props[pi].setter
+            let pw = h.objs[oid].props[pi].writable
+            let pe = h.objs[oid].props[pi].enumerable
+            let pc = h.objs[oid].props[pi].configurable
+            let did = new_plain(mut h)
+            if !bbp.vm.value.is_hole(pg) || !bbp.vm.value.is_hole(ps) {
+                h.set_prop_own_flags(did.to_u64(), "get", if bbp.vm.value.is_hole(pg) { bbp.vm.value.js_undefined() } else { pg }, true)
+                h.set_prop_own_flags(did.to_u64(), "set", if bbp.vm.value.is_hole(ps) { bbp.vm.value.js_undefined() } else { ps }, true)
+            } else {
+                h.set_prop_own_flags(did.to_u64(), "value", pv, true)
+                h.set_prop_own_flags(did.to_u64(), "writable", bbp.vm.value.boolean(pw), true)
+            }
+            h.set_prop_own_flags(did.to_u64(), "enumerable", bbp.vm.value.boolean(pe), true)
+            h.set_prop_own_flags(did.to_u64(), "configurable", bbp.vm.value.boolean(pc), true)
+            bbp.vm.value.object(did.to_i64())
+        }
+        B_OBJ_GET_OWN_DESCS => {
+            let out_id = new_plain(mut h)
+            if bbp.vm.value.is_object(a0) {
+                let oid = bbp.vm.value.id(a0).to_u64()
+                let entries: Vec<(str, i64)> = []
+                for p in h.objs[oid].props { entries.push((p.key.clone(), p.sym)) }
+                for (pk, ps) in entries {
+                    let kv = if ps >= 0 { bbp.vm.value.symbol_value(ps) } else { h.intern_str(pk) }
+                    let dargs: [bbp.vm.value.Value] = [a0, kv]
+                    let dv = call_builtin(mut h, code, step_limit, B_OBJ_GET_OWN_DESC, recv, dargs, false)
+                    if ps >= 0 { h.set_prop_sym(out_id.to_u64(), ps, dv, true) }
+                    else { h.set_prop_own_flags(out_id.to_u64(), pk, dv, true) }
+                }
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_OBJ_GET_PROTO => match h.proto_of_val(a0) {
+            .Some(pid) => bbp.vm.value.object(pid.to_i64())
+            .None => bbp.vm.value.js_null()
+        }
+        B_OBJ_SET_PROTO => {
+            if bbp.vm.value.is_object(a0) {
+                h.objs[bbp.vm.value.id(a0).to_u64()].proto = if bbp.vm.value.is_object(a1) { .Some(bbp.vm.value.id(a1)) } else { .None }
+            }
+            a0
+        }
+        B_OBJ_HAS_OWN => {
+            if !bbp.vm.value.is_object(a0) { return bbp.vm.value.boolean(false) }
+            let oid = bbp.vm.value.id(a0).to_u64()
+            if bbp.vm.value.is_symbol(a1) {
+                return bbp.vm.value.boolean(h.get_prop_own_sym_idx(oid, bbp.vm.value.symbol_index(a1)).is_some())
+            }
+            bbp.vm.value.boolean(h.get_prop_own_idx(oid, bbp.vm.eval_core.to_str_utf8(h, a1)).is_some())
+        }
+        B_OBJ_P_HAS_OWN => {
+            if !bbp.vm.value.is_object(recv) { return bbp.vm.value.boolean(false) }
+            let oid = bbp.vm.value.id(recv).to_u64()
+            if bbp.vm.value.is_symbol(a0) {
+                return bbp.vm.value.boolean(h.get_prop_own_sym_idx(oid, bbp.vm.value.symbol_index(a0)).is_some())
+            }
+            bbp.vm.value.boolean(h.get_prop_own_idx(oid, bbp.vm.eval_core.to_str_utf8(h, a0)).is_some())
+        }
+        B_OBJ_IS => bbp.vm.value.boolean(bbp.vm.eval_core.same_value(h, a0, a1))
+        B_OBJ_P_TO_STRING => {
+            if bbp.vm.value.is_undefined(recv) { return h.intern_str("[object Undefined]") }
+            if bbp.vm.value.is_null(recv) { return h.intern_str("[object Null]") }
+            if bbp.vm.value.is_bool(recv) { return h.intern_str("[object Boolean]") }
+            if bbp.vm.value.is_number(recv) { return h.intern_str("[object Number]") }
+            if bbp.vm.value.is_string(recv) { return h.intern_str("[object String]") }
+            if bbp.vm.value.is_symbol(recv) { return h.intern_str("[object Symbol]") }
+            if bbp.vm.value.is_bigint(recv) { return h.intern_str("[object BigInt]") }
+            let oid = bbp.vm.value.id(recv).to_u64()
+            let tag = match h.objs[oid].kind {
+                .Array => "Array"
+                .Closure | .Builtin | .BoundFn | .NativeIterNext => "Function"
+                .Arguments => "Arguments"
+                .JsMap => "Map"
+                .JsSet => "Set"
+                .JsDate => "Date"
+                .JsRegExp => "RegExp"
+                .Error => "Error"
+                _ => "Object"
+            }
+            h.intern_str("[object $tag]")
+        }
+        B_OBJ_P_VALUE_OF => recv
+
+        // --- Array statics & prototype ---
+        B_ARR_IS_ARRAY => bbp.vm.value.boolean(bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .Array)
+        B_ARR_FROM => {
+            let out_id = new_arr(mut h)
+            if bbp.vm.value.is_string(a0) {
+                let u = h.str_u16_vec(a0)
+                for i in 0..u.len() {
+                    let ch: [u16] = [u[i]]
+                    let sv = h.intern_u16(ch)
+                    h.objs[out_id.to_u64()].elems.push(sv)
+                }
+            } else if bbp.vm.value.is_object(a0) {
+                let src = arr_copy_elems(h, a0)
+                if !src.is_empty() || h.objs[bbp.vm.value.id(a0).to_u64()].kind is .Array || h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsSet {
+                    for i in 0..src.len() {
+                        let ev = if bbp.vm.value.is_hole(src[i]) { bbp.vm.value.js_undefined() } else { src[i] }
+                        if is_callable(h, a1) {
+                            let cargs: [bbp.vm.value.Value] = [ev, bbp.vm.value.number(i.to_f64())]
+                            match h.call_sync(code, step_limit, a1, a2, cargs, false) {
+                                .Ok(mv) => h.objs[out_id.to_u64()].elems.push(mv)
+                                .Err(er) => return propagate_err(mut h, er)
+                            }
+                        } else {
+                            h.objs[out_id.to_u64()].elems.push(ev)
+                        }
+                    }
+                } else {
+                    let lv = h.get_prop(a0, "length")
+                    let n = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, lv)).to_u64()
+                    for i in 0..n {
+                        let ev = h.get_prop(a0, "$i")
+                        if is_callable(h, a1) {
+                            let cargs: [bbp.vm.value.Value] = [ev, bbp.vm.value.number(i.to_f64())]
+                            match h.call_sync(code, step_limit, a1, a2, cargs, false) {
+                                .Ok(mv) => h.objs[out_id.to_u64()].elems.push(mv)
+                                .Err(er) => return propagate_err(mut h, er)
+                            }
+                        } else {
+                            h.objs[out_id.to_u64()].elems.push(ev)
+                        }
+                    }
+                }
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_ARR_OF => {
+            let out_id = new_arr(mut h)
+            for a in args { h.objs[out_id.to_u64()].elems.push(a) }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_ARR_P_PUSH => {
+            let oid = bbp.vm.value.id(recv).to_u64()
+            for a in args { h.objs[oid].elems.push(a) }
+            bbp.vm.value.number(h.objs[oid].elems.len().to_f64())
+        }
+        B_ARR_P_POP => {
+            let oid = bbp.vm.value.id(recv).to_u64()
+            let v = h.objs[oid].elems.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+            if bbp.vm.value.is_hole(v) { bbp.vm.value.js_undefined() } else { v }
+        }
+        B_ARR_P_SHIFT => {
+            let oid = bbp.vm.value.id(recv).to_u64()
+            if h.objs[oid].elems.is_empty() { return bbp.vm.value.js_undefined() }
+            let first = h.objs[oid].elems[0]
+            let n = h.objs[oid].elems.len()
+            for i in 1..n { h.objs[oid].elems[i - 1] = h.objs[oid].elems[i] }
+            let _ = h.objs[oid].elems.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+            if bbp.vm.value.is_hole(first) { bbp.vm.value.js_undefined() } else { first }
+        }
+        B_ARR_P_UNSHIFT => {
+            let oid = bbp.vm.value.id(recv).to_u64()
+            let old: Vec<bbp.vm.value.Value> = []
+            for ev in h.objs[oid].elems { old.push(ev) }
+            h.objs[oid].elems.clear()
+            for a in args { h.objs[oid].elems.push(a) }
+            for ev in old { h.objs[oid].elems.push(ev) }
+            bbp.vm.value.number(h.objs[oid].elems.len().to_f64())
+        }
+        B_ARR_P_SLICE => {
+            let elems = arr_copy_elems(h, recv)
+            let len = elems.len().to_i64()
+            let s = if bbp.vm.value.is_undefined(a0) { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a0), len) }
+            let e = if bbp.vm.value.is_undefined(a1) { elems.len() } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), len) }
+            let out_id = new_arr(mut h)
+            let i = s
+            while i < e {
+                h.objs[out_id.to_u64()].elems.push(elems[i])
+                i += 1
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_ARR_P_SPLICE => {
+            let oid = bbp.vm.value.id(recv).to_u64()
+            let len = h.objs[oid].elems.len().to_i64()
+            let s = clamp_index(bbp.vm.eval_core.to_number(h, a0), len)
+            let del_max = h.objs[oid].elems.len() - s
+            let del_count = if args.len() < 2 {
+                del_max
+            } else {
+                let d = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a1)).to_i64()
+                if d < 0 { 0 } else if d.to_u64() > del_max { del_max } else { d.to_u64() }
+            }
+            let removed = new_arr(mut h)
+            for i in 0..del_count { h.objs[removed.to_u64()].elems.push(h.objs[oid].elems[s + i]) }
+            let tail: Vec<bbp.vm.value.Value> = []
+            for i in (s + del_count)..h.objs[oid].elems.len() { tail.push(h.objs[oid].elems[i]) }
+            h.objs[oid].elems.truncate(s)
+            for i in 2..args.len() { h.objs[oid].elems.push(args[i]) }
+            for ev in tail { h.objs[oid].elems.push(ev) }
+            bbp.vm.value.object(removed.to_i64())
+        }
+        B_ARR_P_CONCAT => {
+            let out_id = new_arr(mut h)
+            let base = arr_copy_elems(h, recv)
+            for ev in base { h.objs[out_id.to_u64()].elems.push(ev) }
+            for a in args {
+                if bbp.vm.value.is_object(a) && h.objs[bbp.vm.value.id(a).to_u64()].kind is .Array {
+                    for ev in arr_copy_elems(h, a) { h.objs[out_id.to_u64()].elems.push(ev) }
+                } else {
+                    h.objs[out_id.to_u64()].elems.push(a)
+                }
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_ARR_P_JOIN => {
+            let sep = if bbp.vm.value.is_undefined(a0) { "," } else { bbp.vm.eval_core.to_str_utf8(h, a0) }
+            let elems = arr_copy_elems(h, recv)
+            let out = std.bytes.Bytes.new()
+            for i in 0..elems.len() {
+                if i > 0 { out.push_str(sep) }
+                let ev = elems[i]
+                if !bbp.vm.value.is_undefined(ev) && !bbp.vm.value.is_null(ev) && !bbp.vm.value.is_hole(ev) {
+                    out.push_str(bbp.vm.eval_core.to_str_utf8(h, ev))
+                }
+            }
+            h.intern_str(out.to_str() ?? "")
+        }
+        B_ARR_P_TO_STRING => call_builtin(mut h, code, step_limit, B_ARR_P_JOIN, recv, [], false)
+        B_ARR_P_INDEX_OF => {
+            let elems = arr_copy_elems(h, recv)
+            let from = if args.len() < 2 { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), elems.len().to_i64()) }
+            for i in from..elems.len() {
+                if !bbp.vm.value.is_hole(elems[i]) && bbp.vm.eval_core.strict_eq(h, elems[i], a0) {
+                    return bbp.vm.value.number(i.to_f64())
+                }
+            }
+            bbp.vm.value.number(-1.0f64)
+        }
+        B_ARR_P_LAST_INDEX_OF => {
+            let elems = arr_copy_elems(h, recv)
+            if elems.is_empty() { return bbp.vm.value.number(-1.0f64) }
+            let i: i64 = elems.len().to_i64() - 1
+            if args.len() >= 2 {
+                let n = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a1)).to_i64()
+                i = if n < 0 { elems.len().to_i64() + n } else if n < i { n } else { i }
+            }
+            while i >= 0 {
+                let ev = elems[i.to_u64()]
+                if !bbp.vm.value.is_hole(ev) && bbp.vm.eval_core.strict_eq(h, ev, a0) {
+                    return bbp.vm.value.number(i.to_f64())
+                }
+                i -= 1
+            }
+            bbp.vm.value.number(-1.0f64)
+        }
+        B_ARR_P_INCLUDES => {
+            let elems = arr_copy_elems(h, recv)
+            let from = if args.len() < 2 { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), elems.len().to_i64()) }
+            for i in from..elems.len() {
+                let ev = if bbp.vm.value.is_hole(elems[i]) { bbp.vm.value.js_undefined() } else { elems[i] }
+                if bbp.vm.eval_core.same_value_zero(h, ev, a0) { return bbp.vm.value.boolean(true) }
+            }
+            bbp.vm.value.boolean(false)
+        }
+        B_ARR_P_REVERSE => {
+            let oid = bbp.vm.value.id(recv).to_u64()
+            let n = h.objs[oid].elems.len()
+            let i: u64 = 0
+            while i < n / 2 {
+                let j = n - 1 - i
+                let tmp = h.objs[oid].elems[i]
+                h.objs[oid].elems[i] = h.objs[oid].elems[j]
+                h.objs[oid].elems[j] = tmp
+                i += 1
+            }
+            recv
+        }
+        B_ARR_P_FILL => {
+            let oid = bbp.vm.value.id(recv).to_u64()
+            let len = h.objs[oid].elems.len().to_i64()
+            let s = if bbp.vm.value.is_undefined(a1) { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), len) }
+            let e = if bbp.vm.value.is_undefined(a2) { h.objs[oid].elems.len() } else { clamp_index(bbp.vm.eval_core.to_number(h, a2), len) }
+            for i in s..e { h.objs[oid].elems[i] = a0 }
+            recv
+        }
+        B_ARR_P_MAP => {
+            let elems = arr_copy_elems(h, recv)
+            let out_id = new_arr(mut h)
+            for i in 0..elems.len() {
+                if bbp.vm.value.is_hole(elems[i]) {
+                    h.objs[out_id.to_u64()].elems.push(bbp.vm.value.js_hole())
+                    continue
+                }
+                let cargs: [bbp.vm.value.Value] = [elems[i], bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(mv) => h.objs[out_id.to_u64()].elems.push(mv)
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_ARR_P_FILTER => {
+            let elems = arr_copy_elems(h, recv)
+            let out_id = new_arr(mut h)
+            for i in 0..elems.len() {
+                if bbp.vm.value.is_hole(elems[i]) { continue }
+                let cargs: [bbp.vm.value.Value] = [elems[i], bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(keep) => if bbp.vm.eval_core.to_bool(h, keep) { h.objs[out_id.to_u64()].elems.push(elems[i]) }
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_ARR_P_FOR_EACH => {
+            let elems = arr_copy_elems(h, recv)
+            for i in 0..elems.len() {
+                if bbp.vm.value.is_hole(elems[i]) { continue }
+                let cargs: [bbp.vm.value.Value] = [elems[i], bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(_) => ()
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            bbp.vm.value.js_undefined()
+        }
+        B_ARR_P_REDUCE => {
+            let elems = arr_copy_elems(h, recv)
+            let acc = bbp.vm.value.js_undefined()
+            let start: u64 = 0
+            if args.len() >= 2 {
+                acc = a1
+            } else {
+                if elems.is_empty() { return h.throw_error(h.type_err_proto, "TypeError", "Reduce of empty array with no initial value") }
+                acc = elems[0]
+                start = 1
+            }
+            for i in start..elems.len() {
+                if bbp.vm.value.is_hole(elems[i]) { continue }
+                let cargs: [bbp.vm.value.Value] = [acc, elems[i], bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, bbp.vm.value.js_undefined(), cargs, false) {
+                    .Ok(nv) => acc = nv
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            acc
+        }
+        B_ARR_P_REDUCE_RIGHT => {
+            let elems = arr_copy_elems(h, recv)
+            if elems.is_empty() && args.len() < 2 {
+                return h.throw_error(h.type_err_proto, "TypeError", "Reduce of empty array with no initial value")
+            }
+            let i: i64 = elems.len().to_i64() - 1
+            let acc = bbp.vm.value.js_undefined()
+            if args.len() >= 2 {
+                acc = a1
+            } else {
+                acc = elems[i.to_u64()]
+                i -= 1
+            }
+            while i >= 0 {
+                let ev = elems[i.to_u64()]
+                if !bbp.vm.value.is_hole(ev) {
+                    let cargs: [bbp.vm.value.Value] = [acc, ev, bbp.vm.value.number(i.to_f64()), recv]
+                    match h.call_sync(code, step_limit, a0, bbp.vm.value.js_undefined(), cargs, false) {
+                        .Ok(nv) => acc = nv
+                        .Err(er) => return propagate_err(mut h, er)
+                    }
+                }
+                i -= 1
+            }
+            acc
+        }
+        B_ARR_P_FIND | B_ARR_P_FIND_INDEX => {
+            let elems = arr_copy_elems(h, recv)
+            for i in 0..elems.len() {
+                let ev = if bbp.vm.value.is_hole(elems[i]) { bbp.vm.value.js_undefined() } else { elems[i] }
+                let cargs: [bbp.vm.value.Value] = [ev, bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(ok) => if bbp.vm.eval_core.to_bool(h, ok) {
+                        return if bid == B_ARR_P_FIND { ev } else { bbp.vm.value.number(i.to_f64()) }
+                    }
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            if bid == B_ARR_P_FIND { bbp.vm.value.js_undefined() } else { bbp.vm.value.number(-1.0f64) }
+        }
+        B_ARR_P_SOME => {
+            let elems = arr_copy_elems(h, recv)
+            for i in 0..elems.len() {
+                if bbp.vm.value.is_hole(elems[i]) { continue }
+                let cargs: [bbp.vm.value.Value] = [elems[i], bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(ok) => if bbp.vm.eval_core.to_bool(h, ok) { return bbp.vm.value.boolean(true) }
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            bbp.vm.value.boolean(false)
+        }
+        B_ARR_P_EVERY => {
+            let elems = arr_copy_elems(h, recv)
+            for i in 0..elems.len() {
+                if bbp.vm.value.is_hole(elems[i]) { continue }
+                let cargs: [bbp.vm.value.Value] = [elems[i], bbp.vm.value.number(i.to_f64()), recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(ok) => if !bbp.vm.eval_core.to_bool(h, ok) { return bbp.vm.value.boolean(false) }
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            bbp.vm.value.boolean(true)
+        }
+        B_ARR_P_FLAT => {
+            let out_id = new_arr(mut h)
+            let elems = arr_copy_elems(h, recv)
+            for ev in elems {
+                if bbp.vm.value.is_hole(ev) { continue }
+                if bbp.vm.value.is_object(ev) && h.objs[bbp.vm.value.id(ev).to_u64()].kind is .Array {
+                    for sub in arr_copy_elems(h, ev) {
+                        if !bbp.vm.value.is_hole(sub) { h.objs[out_id.to_u64()].elems.push(sub) }
+                    }
+                } else {
+                    h.objs[out_id.to_u64()].elems.push(ev)
+                }
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_ARR_P_SORT => {
+            let oid = bbp.vm.value.id(recv).to_u64()
+            let has_cmp = is_callable(h, a0)
+            let n = h.objs[oid].elems.len()
+            let i: u64 = 1
+            while i < n {
+                let key = h.objs[oid].elems[i]
+                let j = i.to_i64() - 1
+                while j >= 0 {
+                    let prev = h.objs[oid].elems[j.to_u64()]
+                    let greater = if has_cmp {
+                        let cargs: [bbp.vm.value.Value] = [prev, key]
+                        match h.call_sync(code, step_limit, a0, bbp.vm.value.js_undefined(), cargs, false) {
+                            .Ok(cv) => bbp.vm.eval_core.to_number(h, cv) > 0.0f64
+                            .Err(er) => return propagate_err(mut h, er)
+                        }
+                    } else {
+                        bbp.vm.eval_core.to_str_utf8(h, prev) > bbp.vm.eval_core.to_str_utf8(h, key)
+                    }
+                    if greater {
+                        h.objs[oid].elems[(j + 1).to_u64()] = prev
+                        j -= 1
+                    } else { break }
+                }
+                h.objs[oid].elems[(j + 1).to_u64()] = key
+                i += 1
+            }
+            recv
+        }
+
+        // --- String statics & prototype ---
+        B_STR_FROM_CHAR_CODE => {
+            let buf: Vec<u16> = Vec.with_capacity(args.len())
+            for a in args { buf.push((bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a)) & 0xFFFF).to_u16()) }
+            h.intern_u16(buf)
+        }
+        B_STR_FROM_CODE_POINT => {
+            let buf: Vec<u16> = Vec.with_capacity(args.len())
+            for a in args {
+                let cp = bbp.vm.eval_core.to_number(h, a).to_i64()
+                if cp < 0 || cp > 0x10FFFF {
+                    return h.throw_error(h.range_err_proto, "RangeError", "Invalid code point")
+                }
+                if cp < 0x10000 {
+                    buf.push(cp.to_u16())
+                } else {
+                    let k = cp - 0x10000
+                    buf.push((0xD800 + (k >> 10)).to_u16())
+                    buf.push((0xDC00 + (k & 0x3FF)).to_u16())
+                }
+            }
+            h.intern_u16(buf)
+        }
+        B_STR_P_TO_STRING => bbp.vm.eval_core.to_str_val(mut h, recv)
+        B_STR_P_SLICE => {
+            let u = u16_slice_str(h, recv)
+            let len = u.len().to_i64()
+            let s = if bbp.vm.value.is_undefined(a0) { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a0), len) }
+            let e = if bbp.vm.value.is_undefined(a1) { u.len() } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), len) }
+            if s >= e { return h.intern_str("") }
+            h.intern_u16(u[s..e])
+        }
+        B_STR_P_SUBSTRING => {
+            let u = u16_slice_str(h, recv)
+            let len = u.len().to_i64()
+            let raw_s = if bbp.vm.value.is_undefined(a0) { 0 } else { bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64() }
+            let raw_e = if bbp.vm.value.is_undefined(a1) { len } else { bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a1)).to_i64() }
+            let cs = if raw_s < 0 { 0 } else if raw_s > len { len } else { raw_s }
+            let ce = if raw_e < 0 { 0 } else if raw_e > len { len } else { raw_e }
+            let lo = (if cs < ce { cs } else { ce }).to_u64()
+            let hi = (if cs < ce { ce } else { cs }).to_u64()
+            h.intern_u16(u[lo..hi])
+        }
+        B_STR_P_CHAR_CODE_AT => {
+            let u = u16_slice_str(h, recv)
+            let i = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
+            if i < 0 || i.to_u64() >= u.len() { return bbp.vm.value.number(std.f64.NAN) }
+            bbp.vm.value.number(u[i.to_u64()].to_f64())
+        }
+        B_STR_P_CHAR_AT => {
+            let u = u16_slice_str(h, recv)
+            let i = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
+            if i < 0 || i.to_u64() >= u.len() { return h.intern_str("") }
+            let ch: [u16] = [u[i.to_u64()]]
+            h.intern_u16(ch)
+        }
+        B_STR_P_CODE_POINT_AT => {
+            let u = u16_slice_str(h, recv)
+            let i = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
+            if i < 0 || i.to_u64() >= u.len() { return bbp.vm.value.js_undefined() }
+            let iu = i.to_u64()
+            let c = u[iu].to_i64()
+            if c >= 0xD800 && c <= 0xDBFF && iu + 1 < u.len() {
+                let lo = u[iu + 1].to_i64()
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    return bbp.vm.value.number((0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00)).to_f64())
+                }
+            }
+            bbp.vm.value.number(c.to_f64())
+        }
+        B_STR_P_INDEX_OF => {
+            let hay = u16_slice_str(h, recv)
+            let needle = u16_slice_str(h, a0)
+            let from_raw = if args.len() < 2 { 0 } else { bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a1)).to_i64() }
+            let from = if from_raw < 0 { 0 } else { from_raw.to_u64() }
+            bbp.vm.value.number(find_u16_sub(hay, needle, from).to_f64())
+        }
+        B_STR_P_LAST_INDEX_OF => {
+            let hay = u16_slice_str(h, recv)
+            let needle = u16_slice_str(h, a0)
+            let mp = if args.len() < 2 || bbp.vm.value.is_undefined(a1) { hay.len() } else {
+                let raw = bbp.vm.eval_core.to_number(h, a1)
+                if raw.is_nan() { hay.len() } else if raw < 0.0f64 { 0 } else { raw.to_u64() }
+            }
+            bbp.vm.value.number(rfind_u16_sub(hay, needle, mp).to_f64())
+        }
+        B_STR_P_STARTS_WITH => {
+            let hay = u16_slice_str(h, recv)
+            let needle = u16_slice_str(h, a0)
+            let pos = if args.len() < 2 { 0 } else {
+                let p = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a1)).to_i64()
+                if p < 0 { 0 } else { p.to_u64() }
+            }
+            if pos + needle.len() > hay.len() { return bbp.vm.value.boolean(false) }
+            for j in 0..needle.len() { if hay[pos + j] != needle[j] { return bbp.vm.value.boolean(false) } }
+            bbp.vm.value.boolean(true)
+        }
+        B_STR_P_ENDS_WITH => {
+            let hay = u16_slice_str(h, recv)
+            let needle = u16_slice_str(h, a0)
+            let end_pos = if args.len() < 2 || bbp.vm.value.is_undefined(a1) { hay.len() } else {
+                let p = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a1)).to_i64()
+                if p < 0 { 0 } else if p.to_u64() > hay.len() { hay.len() } else { p.to_u64() }
+            }
+            if needle.len() > end_pos { return bbp.vm.value.boolean(false) }
+            let start = end_pos - needle.len()
+            for j in 0..needle.len() { if hay[start + j] != needle[j] { return bbp.vm.value.boolean(false) } }
+            bbp.vm.value.boolean(true)
+        }
+        B_STR_P_INCLUDES => {
+            let hay = u16_slice_str(h, recv)
+            let needle = u16_slice_str(h, a0)
+            bbp.vm.value.boolean(find_u16_sub(hay, needle, 0) >= 0)
+        }
+        B_STR_P_SPLIT => {
+            let out_id = new_arr(mut h)
+            let hay = u16_slice_str(h, recv)
+            if bbp.vm.value.is_undefined(a0) {
+                h.objs[out_id.to_u64()].elems.push(bbp.vm.eval_core.to_str_val(mut h, recv))
+                return bbp.vm.value.object(out_id.to_i64())
+            }
+            let sep = u16_slice_str(h, a0)
+            if sep.is_empty() {
+                for ch in hay {
+                    let s1: [u16] = [ch]
+                    let sv = h.intern_u16(s1)
+                    h.objs[out_id.to_u64()].elems.push(sv)
+                }
+                return bbp.vm.value.object(out_id.to_i64())
+            }
+            let pos: u64 = 0
+            loop {
+                let found = find_u16_sub(hay, sep, pos)
+                if found < 0 {
+                    let sv = h.intern_u16(hay[pos..hay.len()])
+                    h.objs[out_id.to_u64()].elems.push(sv)
+                    break
+                }
+                let fu = found.to_u64()
+                let sv = h.intern_u16(hay[pos..fu])
+                h.objs[out_id.to_u64()].elems.push(sv)
+                pos = fu + sep.len()
+            }
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_STR_P_TRIM => {
+            let u = u16_slice_str(h, recv)
+            let s: u64 = 0
+            let e = u.len()
+            while s < e && bbp.vm.date_strings.str_white_space(u[s]) { s += 1 }
+            while e > s && bbp.vm.date_strings.str_white_space(u[e - 1]) { e -= 1 }
+            h.intern_u16(u[s..e])
+        }
+        B_STR_P_TRIM_START => {
+            let u = u16_slice_str(h, recv)
+            let s: u64 = 0
+            while s < u.len() && bbp.vm.date_strings.str_white_space(u[s]) { s += 1 }
+            h.intern_u16(u[s..u.len()])
+        }
+        B_STR_P_TRIM_END => {
+            let u = u16_slice_str(h, recv)
+            let e = u.len()
+            while e > 0 && bbp.vm.date_strings.str_white_space(u[e - 1]) { e -= 1 }
+            h.intern_u16(u[0..e])
+        }
+        B_STR_P_TO_LOWER => {
+            let u = u16_slice_str(h, recv)
+            for i in 0..u.len() { if u[i] >= 65 && u[i] <= 90 { u[i] = u[i] + 32 } }
+            h.intern_u16(u)
+        }
+        B_STR_P_TO_UPPER => {
+            let u = u16_slice_str(h, recv)
+            for i in 0..u.len() { if u[i] >= 97 && u[i] <= 122 { u[i] = u[i] - 32 } }
+            h.intern_u16(u)
+        }
+        B_STR_P_REPEAT => {
+            let u = u16_slice_str(h, recv)
+            let n = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
+            if n < 0 { return h.throw_error(h.range_err_proto, "RangeError", "Invalid count value") }
+            let out: Vec<u16> = Vec.with_capacity(u.len() * n.to_u64())
+            for _ in 0..n { for ch in u { out.push(ch) } }
+            h.intern_u16(out)
+        }
+        B_STR_P_PAD_START | B_STR_P_PAD_END => {
+            let u = u16_slice_str(h, recv)
+            let target = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
+            if target <= u.len().to_i64() { return h.intern_u16(u) }
+            let fill: Vec<u16> = if bbp.vm.value.is_undefined(a1) { [32] } else { u16_slice_str(h, a1) }
+            if fill.is_empty() { return h.intern_u16(u) }
+            let need = target.to_u64() - u.len()
+            let out: Vec<u16> = Vec.with_capacity(target.to_u64())
+            if bid == B_STR_P_PAD_START {
+                for i in 0..need { out.push(fill[i % fill.len()]) }
+                for ch in u { out.push(ch) }
+            } else {
+                for ch in u { out.push(ch) }
+                for i in 0..need { out.push(fill[i % fill.len()]) }
+            }
+            h.intern_u16(out)
+        }
+        B_STR_P_REPLACE | B_STR_P_REPLACE_ALL => {
+            let hay = u16_slice_str(h, recv)
+            let needle = u16_slice_str(h, a0)
+            let rep = u16_slice_str(h, a1)
+            let out: Vec<u16> = []
+            let pos: u64 = 0
+            let all = bid == B_STR_P_REPLACE_ALL
+            loop {
+                let found = find_u16_sub(hay, needle, pos)
+                if found < 0 {
+                    for i in pos..hay.len() { out.push(hay[i]) }
+                    break
+                }
+                let fu = found.to_u64()
+                for i in pos..fu { out.push(hay[i]) }
+                for ch in rep { out.push(ch) }
+                pos = fu + needle.len()
+                if !all {
+                    for i in pos..hay.len() { out.push(hay[i]) }
+                    break
+                }
+                if needle.is_empty() {
+                    if pos >= hay.len() { break }
+                    out.push(hay[pos])
+                    pos += 1
+                }
+            }
+            h.intern_u16(out)
+        }
+        B_STR_P_CONCAT => {
+            let out = std.bytes.Bytes.new()
+            out.push_str(bbp.vm.eval_core.to_str_utf8(h, recv))
+            for a in args { out.push_str(bbp.vm.eval_core.to_str_utf8(h, a)) }
+            h.intern_str(out.to_str() ?? "")
+        }
+        B_STR_P_MATCH => {
+            let re = if bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsRegExp {
+                a0
+            } else {
+                let rargs: [bbp.vm.value.Value] = [a0]
+                call_builtin(mut h, code, step_limit, B_REGEXP, bbp.vm.value.js_undefined(), rargs, true)
+            }
+            let re_oid = bbp.vm.value.id(re).to_u64()
+            let sv = bbp.vm.eval_core.to_str_val(mut h, recv)
+            re_exec_at(mut h, re_oid, sv, true)
+        }
+
+        // --- Number statics & prototype ---
+        B_NUM_IS_FINITE => bbp.vm.value.boolean(bbp.vm.value.is_number(a0) && bbp.rt.math.is_finite(bbp.vm.value.num(a0)))
+        B_NUM_IS_INTEGER => {
+            if !bbp.vm.value.is_number(a0) { return bbp.vm.value.boolean(false) }
+            let n = bbp.vm.value.num(a0)
+            bbp.vm.value.boolean(bbp.rt.math.is_finite(n) && bbp.rt.math.trunc_f64(n) == n)
+        }
+        B_NUM_IS_NAN => bbp.vm.value.boolean(bbp.vm.value.is_number(a0) && bbp.vm.value.num(a0).is_nan())
+        B_NUM_IS_SAFE_INT => {
+            if !bbp.vm.value.is_number(a0) { return bbp.vm.value.boolean(false) }
+            let n = bbp.vm.value.num(a0)
+            bbp.vm.value.boolean(bbp.rt.math.is_finite(n) && bbp.rt.math.trunc_f64(n) == n && n >= -9007199254740991.0f64 && n <= 9007199254740991.0f64)
+        }
+        B_NUM_P_VALUE_OF => recv
+        B_NUM_P_TO_STRING => {
+            let n = bbp.vm.eval_core.to_number(h, recv)
+            let rad: i64 = if bbp.vm.value.is_undefined(a0) { 10 } else { bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0)) }
+            if rad < 2 || rad > 36 { return h.throw_error(h.range_err_proto, "RangeError", "toString() radix must be between 2 and 36") }
+            if rad == 10 { return h.intern_str(bbp.vm.eval_core.fmt_js_number(n)) }
+            let buf: Vec<u8> = []
+            let _ = bbp.vm.number_text.append_radix(mut buf, n, rad)
+            h.intern_str((try std.text.from_utf8_slice(buf)).ok() ?? "NaN")
+        }
+        B_NUM_P_TO_FIXED => {
+            let n = bbp.vm.eval_core.to_number(h, recv)
+            let places: i64 = if bbp.vm.value.is_undefined(a0) { 0 } else { bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0)) }
+            if places < 0 || places > 100 { return h.throw_error(h.range_err_proto, "RangeError", "toFixed() digits argument must be between 0 and 100") }
+            let buf: Vec<u8> = []
+            let _ = bbp.vm.number_text.append_fixed(mut buf, n, places)
+            h.intern_str((try std.text.from_utf8_slice(buf)).ok() ?? "NaN")
+        }
+        B_BOOL_P_TO_STR => h.intern_str(if bbp.vm.eval_core.to_bool(h, recv) { "true" } else { "false" })
+
+        // --- Math ---
+        B_MATH_ABS => {
+            let x = bbp.vm.eval_core.to_number(h, a0)
+            bbp.vm.value.number(if x < 0.0f64 { -x } else if x == 0.0f64 { 0.0f64 } else { x })
+        }
+        B_MATH_CEIL => bbp.vm.value.number(bbp.rt.math.ceil_f64(bbp.vm.eval_core.to_number(h, a0)))
+        B_MATH_FLOOR => bbp.vm.value.number(bbp.rt.math.floor_f64(bbp.vm.eval_core.to_number(h, a0)))
+        B_MATH_ROUND => bbp.vm.value.number(bbp.vm.math_core.math_round(bbp.vm.eval_core.to_number(h, a0)))
+        B_MATH_TRUNC => bbp.vm.value.number(bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)))
+        B_MATH_FROUND => bbp.vm.value.number(bbp.vm.math_core.fround(bbp.vm.eval_core.to_number(h, a0)))
+        B_MATH_F16ROUND => bbp.vm.value.number(bbp.vm.math_core.f16round(bbp.vm.eval_core.to_number(h, a0)))
+        B_MATH_MIN => {
+            if args.is_empty() { return bbp.vm.value.number(std.f64.INFINITY) }
+            let best = std.f64.INFINITY
+            for a in args {
+                let x = bbp.vm.eval_core.to_number(h, a)
+                if x.is_nan() { return bbp.vm.value.number(std.f64.NAN) }
+                if x < best || (x == 0.0f64 && best == 0.0f64 && (x.to_bits() >> 63) == 1) { best = x }
+            }
+            bbp.vm.value.number(best)
+        }
+        B_MATH_MAX => {
+            if args.is_empty() { return bbp.vm.value.number(-std.f64.INFINITY) }
+            let best = -std.f64.INFINITY
+            for a in args {
+                let x = bbp.vm.eval_core.to_number(h, a)
+                if x.is_nan() { return bbp.vm.value.number(std.f64.NAN) }
+                if x > best || (x == 0.0f64 && best == 0.0f64 && (best.to_bits() >> 63) == 1) { best = x }
+            }
+            bbp.vm.value.number(best)
+        }
+        B_MATH_IMUL => {
+            let x = bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0)).to_i32()
+            let y = bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a1)).to_i32()
+            bbp.vm.value.number(i32_mul(x, y).to_i64().to_f64())
+        }
+        B_MATH_CLZ32 => bbp.vm.value.number(clz32(bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u32()).to_f64())
+        B_MATH_SIGN => {
+            let x = bbp.vm.eval_core.to_number(h, a0)
+            if x.is_nan() || x == 0.0f64 { bbp.vm.value.number(x) }
+            else if x > 0.0f64 { bbp.vm.value.number(1.0f64) }
+            else { bbp.vm.value.number(-1.0f64) }
+        }
+        B_MATH_POW => bbp.vm.value.number(bbp.rt.math.pow_f64(bbp.vm.eval_core.to_number(h, a0), bbp.vm.eval_core.to_number(h, a1)))
+        B_MATH_SQRT => {
+            let x = bbp.vm.eval_core.to_number(h, a0)
+            bbp.vm.value.number(if x < 0.0f64 || x.is_nan() { std.f64.NAN } else { bbp.rt.math.pow_f64(x, 0.5f64) })
+        }
+        B_MATH_LOG2 => bbp.vm.value.number(bbp.vm.math_core.math_log2(bbp.vm.eval_core.to_number(h, a0)))
+
+        // --- Date ---
+        B_DATE_PARSE => bbp.vm.value.number(bbp.vm.date_strings.parse_date_u16(u16_slice_str(h, a0)))
+        B_DATE_UTC => {
+            let ns: [f64; 7] = [0.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+            for i in 0..7u64 { if i < args.len() { ns[i] = bbp.vm.eval_core.to_number(h, args[i]) } }
+            if bbp.rt.math.is_finite(ns[0]) {
+                let y = bbp.rt.math.trunc_f64(ns[0])
+                if y >= 0.0f64 && y <= 99.0f64 { ns[0] = 1900.0f64 + y }
+            }
+            let (_, raw_t) = bbp.vm.date_core.fields_time(ns)
+            bbp.vm.value.number(bbp.vm.date_core.time_clip(raw_t))
+        }
+        B_DATE_P_GET_TIME => bbp.vm.value.number(h.dates[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()])
+        B_DATE_P_GET_UTC_FULL_YEAR | B_DATE_P_GET_UTC_MONTH | B_DATE_P_GET_UTC_DATE | B_DATE_P_GET_UTC_DAY
+        | B_DATE_P_GET_UTC_HOURS | B_DATE_P_GET_UTC_MINUTES | B_DATE_P_GET_UTC_SECONDS | B_DATE_P_GET_UTC_MS => {
+            let t = h.dates[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            let (ok, f) = bbp.vm.date_core.date_fields(t)
+            if !ok { return bbp.vm.value.number(std.f64.NAN) }
+            let val: i64 = match bid {
+                B_DATE_P_GET_UTC_FULL_YEAR => f.year
+                B_DATE_P_GET_UTC_MONTH => f.month
+                B_DATE_P_GET_UTC_DATE => f.date
+                B_DATE_P_GET_UTC_DAY => f.weekday
+                B_DATE_P_GET_UTC_HOURS => f.hours
+                B_DATE_P_GET_UTC_MINUTES => f.minutes
+                B_DATE_P_GET_UTC_SECONDS => f.seconds
+                _ => f.ms
+            }
+            bbp.vm.value.number(val.to_f64())
+        }
+        B_DATE_P_TO_ISO => {
+            let t = h.dates[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            match bbp.vm.date_strings.format_iso_string(t) {
+                .Ok(s) => h.intern_str(s)
+                .Err(()) => h.throw_error(h.range_err_proto, "RangeError", "Invalid time value")
+            }
+        }
+        B_DATE_P_TO_UTC => h.intern_str(bbp.vm.date_strings.format_date_text(.Utc, h.dates[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]))
+        B_DATE_P_TO_DATE_STR => h.intern_str(bbp.vm.date_strings.format_date_text(.DateOnly, h.dates[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]))
+        B_DATE_P_TO_TIME_STR => h.intern_str(bbp.vm.date_strings.format_date_text(.TimeOnly, h.dates[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]))
+        B_DATE_P_TO_STR => h.intern_str(bbp.vm.date_strings.format_date_text(.Full, h.dates[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]))
+
+        // --- RegExp ---
+        B_RE_ESCAPE => {
+            if !bbp.vm.value.is_string(a0) { return h.throw_error(h.type_err_proto, "TypeError", "RegExp.escape requires a string") }
+            h.intern_u16(bbp.vm.uri.regexp_escape(h.str_u16_vec(a0)))
+        }
+        B_RE_P_TEST => {
+            let re_oid = bbp.vm.value.id(recv).to_u64()
+            let sv = bbp.vm.eval_core.to_str_val(mut h, a0)
+            let r = re_exec_at(mut h, re_oid, sv, false)
+            if h.threw { return bbp.vm.value.js_undefined() }
+            bbp.vm.value.boolean(bbp.vm.value.is_bool(r) && bbp.vm.value.flag(r))
+        }
+        B_RE_P_EXEC => {
+            let re_oid = bbp.vm.value.id(recv).to_u64()
+            let sv = bbp.vm.eval_core.to_str_val(mut h, a0)
+            re_exec_at(mut h, re_oid, sv, true)
+        }
+        B_RE_P_TO_STR => {
+            let re = h.regexps[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
+            h.intern_str("/${re.pattern}/${re.flags}")
+        }
+
+        // --- BigInt ---
+        B_BI_AS_INT_N => {
+            let w = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
+            if !bbp.vm.value.is_bigint(a1) { return h.throw_error(h.type_err_proto, "TypeError", "Cannot convert value to a BigInt") }
+            h.write_bigint(bbp.vm.bigint_core.bigint_as_int_n(w, h.read_bigint(a1)))
+        }
+        B_BI_AS_UINT_N => {
+            let w = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
+            if !bbp.vm.value.is_bigint(a1) { return h.throw_error(h.type_err_proto, "TypeError", "Cannot convert value to a BigInt") }
+            h.write_bigint(bbp.vm.bigint_core.bigint_as_uint_n(w, h.read_bigint(a1)))
+        }
+        B_BI_P_TO_STR => {
+            let rad: i64 = if bbp.vm.value.is_undefined(a0) { 10 } else { bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0)) }
+            if rad < 2 || rad > 36 { return h.throw_error(h.range_err_proto, "RangeError", "radix must be between 2 and 36") }
+            h.intern_str(bbp.vm.bigint_core.format_bigint(h.read_bigint(recv), rad))
+        }
+        B_BI_P_VALUE_OF => recv
+
+        // --- Function.prototype & Reflect ---
+        B_FN_P_CALL => {
+            let cargs: Vec<bbp.vm.value.Value> = []
+            for i in 1..args.len() { cargs.push(args[i]) }
+            match h.call_sync(code, step_limit, recv, a0, cargs, false) {
+                .Ok(v) => v
+                .Err(er) => propagate_err(mut h, er)
+            }
+        }
+        B_FN_P_APPLY => {
+            let cargs = if bbp.vm.value.is_null(a1) || bbp.vm.value.is_undefined(a1) { [] } else { arr_copy_elems(h, a1) }
+            match h.call_sync(code, step_limit, recv, a0, cargs, false) {
+                .Ok(v) => v
+                .Err(er) => propagate_err(mut h, er)
+            }
+        }
+        B_FN_P_BIND => {
+            let bargs: Vec<bbp.vm.value.Value> = []
+            for i in 1..args.len() { bargs.push(args[i]) }
+            let bidx = h.bound_fns.len().to_u32()
+            h.bound_fns.push(bbp.vm.eval_core.BoundFnState { target: recv, bound_this: a0, bound_args: move bargs })
+            let oid = h.alloc_obj(.BoundFn, .Some(h.fn_proto))
+            h.objs[oid.to_u64()].func_id = bidx
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_REFLECT_APPLY => {
+            let cargs = arr_copy_elems(h, a2)
+            match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                .Ok(v) => v
+                .Err(er) => propagate_err(mut h, er)
+            }
+        }
+        B_REFLECT_CONSTRUCT => {
+            let cargs = arr_copy_elems(h, a1)
+            match h.call_sync(code, step_limit, a0, bbp.vm.value.js_undefined(), cargs, true) {
+                .Ok(v) => v
+                .Err(er) => propagate_err(mut h, er)
+            }
+        }
+        B_REFLECT_GET => h.get_prop_val(code, step_limit, a0, a1)
+        B_REFLECT_SET => {
+            h.set_prop_val(code, step_limit, a0, a1, a2)
+            bbp.vm.value.boolean(!h.threw && h.fault == .None)
+        }
+        B_REFLECT_HAS => bbp.vm.value.boolean(if bbp.vm.value.is_symbol(a1) {
+            h.has_prop_sym(a0, bbp.vm.value.symbol_index(a1))
+        } else {
+            h.has_prop(a0, bbp.vm.eval_core.to_str_utf8(h, a1))
+        })
+        B_REFLECT_OWN_KEYS => {
+            let keys = call_builtin(mut h, code, step_limit, B_OBJ_GET_OWN_NAMES, recv, [a0], false)
+            let syms = call_builtin(mut h, code, step_limit, B_OBJ_GET_OWN_SYMS, recv, [a0], false)
+            let koid = bbp.vm.value.id(keys).to_u64()
+            let sym_elems = arr_copy_elems(h, syms)
+            for s in sym_elems { h.objs[koid].elems.push(s) }
+            keys
+        }
+
+        // --- Map / Set ---
+        B_MAP_P_GET => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            match map_find(h, mid, a0) {
+                .Some(idx) => h.map_entries[mid][idx].1
+                .None => bbp.vm.value.js_undefined()
+            }
+        }
+        B_MAP_P_SET => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            match map_find(h, mid, a0) {
+                .Some(idx) => h.map_entries[mid][idx] = (a0, a1)
+                .None => h.map_entries[mid].push((a0, a1))
+            }
+            recv
+        }
+        B_MAP_P_HAS | B_SET_P_HAS => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            bbp.vm.value.boolean(map_find(h, mid, a0).is_some())
+        }
+        B_MAP_P_DELETE | B_SET_P_DELETE => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            let .Some(idx) = map_find(h, mid, a0) else { return bbp.vm.value.boolean(false) }
+            let last = h.map_entries[mid].len() - 1
+            let i = idx
+            while i < last {
+                h.map_entries[mid][i] = h.map_entries[mid][i + 1]
+                i += 1
+            }
+            let _ = h.map_entries[mid].pop() catch { std.NotFound { .. } => (bbp.vm.value.js_undefined(), bbp.vm.value.js_undefined()) }
+            bbp.vm.value.boolean(true)
+        }
+        B_MAP_P_CLEAR | B_SET_P_CLEAR => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            h.map_entries[mid].clear()
+            bbp.vm.value.js_undefined()
+        }
+        B_MAP_P_FOR_EACH => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            let snap: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = []
+            for pair in h.map_entries[mid] { snap.push(pair) }
+            for (k, v) in snap {
+                let cargs: [bbp.vm.value.Value] = [v, k, recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(_) => ()
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            bbp.vm.value.js_undefined()
+        }
+        B_SET_P_ADD => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            if map_find(h, mid, a0).is_none() { h.map_entries[mid].push((a0, bbp.vm.value.js_undefined())) }
+            recv
+        }
+        B_SET_P_FOR_EACH => {
+            let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
+            let snap: Vec<bbp.vm.value.Value> = []
+            for (k, _) in h.map_entries[mid] { snap.push(k) }
+            for k in snap {
+                let cargs: [bbp.vm.value.Value] = [k, k, recv]
+                match h.call_sync(code, step_limit, a0, a1, cargs, false) {
+                    .Ok(_) => ()
+                    .Err(er) => return propagate_err(mut h, er)
+                }
+            }
+            bbp.vm.value.js_undefined()
+        }
+        B_MAP_P_ITER | B_SET_P_ITER => recv
+
+        // --- Symbol ---
+        B_SYM_FOR => h.symbol_for(bbp.vm.eval_core.to_str_utf8(h, a0))
+        B_SYM_KEY_FOR => match h.symbol_key_for(a0) {
+            .Some(k) => h.intern_str(k)
+            .None => bbp.vm.value.js_undefined()
+        }
+        B_SYM_P_TO_STR => {
+            let desc = h.symbol_desc(recv)
+            h.intern_str("Symbol($desc)")
+        }
+
+        // --- JSON ---
+        B_JSON_PARSE => {
+            let s = bbp.vm.eval_core.to_str_utf8(h, a0)
+            let bs: [u8] = s
+            let cur = JsonCur { pos: 0 }
+            let .Some(val) = json_parse_val(mut h, bs, mut cur, 0) else {
+                return h.throw_error(h.syntax_err_proto, "SyntaxError", "Unexpected token in JSON")
+            }
+            json_skip_ws(bs, mut cur)
+            if cur.pos != bs.len() {
+                return h.throw_error(h.syntax_err_proto, "SyntaxError", "Unexpected trailing token in JSON")
+            }
+            val
+        }
+        B_JSON_STRINGIFY => {
+            let out = std.bytes.Bytes.new()
+            if !json_stringify_into(h, a0, mut out, 0) { return bbp.vm.value.js_undefined() }
+            h.intern_str(out.to_str() ?? "")
+        }
+
+        // --- Error.prototype ---
+        B_ERR_P_TO_STR => h.intern_str(bbp.vm.eval_core.to_str_utf8(h, recv))
+
+        _ => bbp.vm.value.js_undefined()
+    }
+}

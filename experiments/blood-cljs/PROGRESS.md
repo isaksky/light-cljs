@@ -47,8 +47,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 7H | `bbp-vm` bytecode loader, verifier, stack-depth analyzer, span codec & instruction fuser (`vm_code.blood`, 127-variant flat `Ins`) | Done | 1 core + `stage7h_tests` + `stage7h_cli` + `cli` | 1,934 (+5 `cli`) | ~1,900 (`source_vm.rs` 1–2972) | 3 suites (repo 26/3,612 B incl. 4.84 MB `js_runtime.gsp`, corpus 54/6,240 B, edges 3/245 B) | 0 | `a4e266fe2` |
 | 7I | `bbp-vm` pure runtime math/date/URI/Unicode (`vm_date_core`, `vm_math_core`, `vm_uri_core`, `vm_unicode_norm`) | Done | 4 core + `stage7i_tests` + `stage7i_cli` + `cli` | 620 (+5 `cli`) | ~450 (pure helpers) | 4 suites (date 41/3,226 B, math 34/4,216 B, uri 133/5,715 B, unicode 15/243 B) | 0 | `22425d7cb` |
 | 7J | Pure-Blood BBP bytecode interpreter (`vm_eval_core.blood`: `eval_js` -> `run_code`, closures, `MappedCell`, iterators, `try/finally`) | Done | 1 core + `stage7j_tests` + `stage7j_cli` + `cli` | 1,645 (+5 `cli`) | ~2,500+ (interpreter subset) | 40 end-to-end JS cases (2,369 B) | 0 | `443353950` |
-| 7K | `bbp-vm` pure runtime codecs (`vm_date_strings`, `vm_uri`, `vm_bigint_core`) | Done | 3 core + `stage7k_tests` + `stage7k_cli` + `cli` | 1,078 (+5 `cli`) | ~1,012 (`date_strings`, `uri`, `bigint`, `iso_string`) | 3 suites (`date` 62/4,604 B, `uri` 53/17,782 B, `bigint` 205/7,862 B) | 0 | (this commit) |
-| 7L+ | Remaining `crates/bbp-vm` (builtins, GC, snapshot, direct session) | Pending | 57 / 116 | 0 | ~93,640 | — | — | — |
+| 7K | `bbp-vm` pure runtime codecs (`vm_date_strings`, `vm_uri`, `vm_bigint_core`) | Done | 3 core + `stage7k_tests` + `stage7k_cli` + `cli` | 1,078 (+5 `cli`) | ~1,012 (`date_strings`, `uri`, `bigint`, `iso_string`) | 3 suites (`date` 62/4,604 B, `uri` 53/17,782 B, `bigint` 205/7,862 B) | 0 | `c5abd4beb` |
+| 7L | ECMAScript builtin realm + classes/super/private fields + pure-Blood CLJS e2e (`vm_eval_builtins`, `vm_eval_core`, `vm_uri.regexp_escape`) | Done | 1 new + 2 ext + `stage7l_tests` + `stage7l_cli` + `cli` | 2,708 new + 1,431 net ext | ~4,000+ (builtins/class/private subset) | 2 suites (`builtins` 54/5,375 B, `cljs-e2e` 15/761 B) | 0 | (this commit) |
+| 7M+ | Remaining `crates/bbp-vm` (Proxy, GC, snapshot, direct session, eval_cli wiring) | Pending | 58 / 116 | 0 | ~89,640 | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -137,6 +138,8 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7K | `date-parse-fmt` (`parse_date_u16` × 44 inputs × 2,000 rounds, 5 iters) | **2.690 ms** | 6.110 ms | **2.27× faster** (`checksum=9244350848255974949`) |
 | 7K | `uri-codec` (`encode_uri` `.Component` × 53 inputs × 500 rounds, 5 iters) | **1.095 ms** | 1.288 ms | **1.18× faster** (`checksum=9170398638112849125`) |
 | 7K | `bigint-ops` (`parse_bigint_u16` + `format_bigint` × 50 inputs × 500 rounds, 5 iters) | 1.548 ms | **1.331 ms** | **0.86×** (`checksum=10239549303186389597`) |
+| 7L | `vm-builtins-arr` (`200`-elem `map`/`filter`/`reduce` × 10, 5 iters) | **0.335 ms** | 0.481 ms | **1.44× faster** (`checksum=101000`) |
+| 7L | `vm-cljs-reduce` (real `:advanced` `(reduce + 0 (map inc [1..10]))`, 5 iters) | 1.417 ms | **1.226 ms** | **0.87×** (`checksum=65`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -1136,7 +1139,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `smoke`: 2 lines, 70 B (`cli_help ml=true cf=true`, `dev_watch parse=true errs=true help_len=5560`).
 - **Benchmark (Blood only)**: `watch-parse-args` **0.437 ms** (`checksum=206000`).
 
-## Stage 7K Details & Verification
+## Stage 7K Details & Verification (`c5abd4beb`)
 
 - **Files** (1,078 Blood LOC + 5 `cli` + 70 `bb` + 644 Rust oracle): `src/bbp/vm_date_strings.blood` (288), `src/bbp/vm_uri.blood` (152), `src/bbp/vm_bigint_core.blood` (202), `src/bbp/stage7k_tests.blood` (65), `src/stage7k_cli.blood` (371), `src/cli.blood` (+5: wired `stage7k-`), `scripts/stage7k_oracle.bb` (70), `examples/blood_stage7k_oracle.rs` (644). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Design**: Exact ports of `crates/bbp-vm/src/{date_strings,uri,bigint}.rs` and `date::{append_padded,iso_string}` reusing Stage 7A `vm_integer` and Stage 7I `vm_date_core`/`vm_uri_core`. Flat enums (`DateFormat { Full, DateOnly, TimeOnly, Utc }`, `UriMode { Full, Component, Legacy }`). Exact `str_white_space(u: u16)` match against `source_vm.rs:6925`.
@@ -1152,6 +1155,21 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `bigint`: 205 lines, 7,862 B (50 parses × radices 10/16/2/36 + bit-exact `to_number`, 13×5 `asIntN`/`asUintN`, 6×8 binary ops, 6×3 shift/pow ops, 6×4 unary ops), 0 diffs.
 - **Benchmarks**: `date-parse-fmt` **2.690 ms** vs Rust 6.110 ms (**2.27× faster**, `checksum=9244350848255974949`); `uri-codec` **1.095 ms** vs Rust 1.288 ms (**1.18× faster**, `checksum=9170398638112849125`); `bigint-ops` 1.548 ms vs Rust 1.331 ms (0.86×, `checksum=10239549303186389597`).
 
+## Stage 7L Details & Verification
+
+- **Files** (2,326 + 71 + 249 = 2,646 new Blood LOC; `vm_eval_core.blood` 2,738 total, `vm_uri.blood` 214 total, +5 `cli`, 71 `bb`, 510 Rust oracle): `src/bbp/vm_eval_builtins.blood` (2,326), `src/bbp/vm_eval_core.blood` (+1,495 net), `src/bbp/vm_uri.blood` (+62: `regexp_escape`), `src/bbp/stage7l_tests.blood` (71), `src/stage7l_cli.blood` (249), `src/cli.blood` (+5: wired `stage7l-`), `scripts/stage7l_oracle.bb` (71), `examples/blood_stage7l_oracle.rs` (510). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Design**: Pure-Blood ECMAScript builtin realm (`Object`, `Array`, `String`, `Number`, `Boolean`, `Function`, `Math`, `Date`, `RegExp`, `BigInt`, `Symbol`, `Map`/`Set`/`WeakMap`/`WeakSet`, `JSON`, `Reflect`, `Error` hierarchy, global functions) with complete `prototype`/`constructor` links (so `arrayMapSlice` takes the fast non-`Proxy` `Array` path), class/heritage/super opcodes (`DefineClass`, `CheckHeritage`, `InitHeritage`, `SuperConstructor`, `ConstructSuper`, `BindThis`, `SuperBase`, `SuperKey`, `GetSuper`, `SetSuper`, `NewTarget`, `Closure { home }`, derived constructors, `ResolveThis`, `SloppyThis`), and private-field opcodes (`priv_props: Vec<Prop>`, `NewPrivate`, `GetPrivate`, `PutPrivate`, `PrivateIn`, `DefinePrivate`). Fixed `parseInt` leading JS whitespace skip, `.Numeric2` BigInt preservation, JSON RFC 8259 control-char rejection (`b < 0x20`), `json-roundtrip` `\\\\n` escaping in both Blood & Rust oracles, and `PropAttrs` struct + `for ... else` lint cleanup.
+- **Checks**: `blood check --all-errors` ok, `blood test` 184/184 passed (incl. `class extends super`, `#cell` private brand, and pure-Blood CLJS `let-arith`/`filter-reduce`/`map-get-assoc`), `blood lint` 0 findings, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum tag-remap traps)**:
+  - `bbp.vm.eval_core.run_until_depth`: 31,296 B / 7,824 insns / frame=3,952 B / spills=738 / traps=157
+  - `bbp.vm.eval_builtins.call_builtin`: 45,888 B / 11,472 insns / frame=0 B / spills=1,550 / traps=179
+  - `bbp.vm.uri.regexp_escape`: 1,984 B / 496 insns / frame=96 B / spills=0 / traps=10
+- **Oracle (`stage7l_oracle.bb`)**: **2/2 PASS, 0 diffs** against Rust `bbp-vm` + `light-cljs`:
+  - `builtins`: **54 lines, 5,375 B, 0 diffs**.
+  - `cljs-e2e`: **15 lines, 761 B, 0 diffs** — all 15 real `:advanced` ClojureScript programs compiled AND executed end-to-end in 100% pure Blood!
+- **Regression (`stage7j_oracle.bb`)**: **PASS corpus 40 lines, 2,369 B, 0 diffs**. Note: Stage 7J interpreter loop slowed relative to `443353950` (`vm-loop-sum` 9.464 ms vs 4.410 ms / 0.47×; `vm-fib-rec` 6.034 ms vs 2.084 ms / 0.35×; `vm-closure-obj` 1.959 ms vs 1.109 ms / 0.57×) due to the larger `run_until_depth` dispatch loop (`frame=3,952 B`) and extra `CallFrame`/`Obj` fields — clear future optimization target (splitting cold class/private handlers out of `run_until_depth`).
+- **Benchmarks**: `vm-builtins-arr` **0.335 ms** vs Rust 0.481 ms (**1.44× faster**, `checksum=101000`); `vm-cljs-reduce` **1.417 ms** vs Rust 1.226 ms (**0.87×**, `checksum=65`).
+
 ## Remaining Work
 
-- Stage 6O+ / 7L+: `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`; remaining `crates/bbp-vm` (~93.6k Rust LOC).
+- Stage 6O+ / 7M+: `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`; `Proxy`, GC, snapshot, direct session, `eval_cli` wiring; remaining `crates/bbp-vm` (~89.6k Rust LOC).

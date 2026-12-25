@@ -150,3 +150,65 @@ pub fn decode_uri(units: [u16], mode: UriMode) -> Result<Vec<u16>, ()> {
     }
     .Ok(move out)
 }
+
+priv fn hex_lower_u16(d: i64) -> u16 {
+    (if d < 10 { 48 + d } else { 87 + d }).to_u16()
+}
+
+/// Port of `regexp_escape` from `crates/bbp-vm/src/uri.rs:222-292`.
+pub fn regexp_escape(units: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(units.len())
+    let len = units.len()
+    let i: u64 = 0
+    while i < len {
+        let c = units[i]
+        i += 1
+        if c >= 55296 && c <= 56319 && i < len && units[i] >= 56320 && units[i] <= 57343 {
+            out.push(c)
+            out.push(units[i])
+            i += 1
+            continue
+        }
+        let syntax = match c {
+            94 | 36 | 92 | 46 | 42 | 43 | 63 | 40 | 41 | 91 | 93 | 123 | 125 | 124 | 47 => true
+            _ => false
+        }
+        if syntax {
+            out.push(92)
+            out.push(c)
+            continue
+        }
+        let esc: u16 = match c {
+            9 => 116
+            10 => 110
+            11 => 118
+            12 => 102
+            13 => 114
+            _ => 0
+        }
+        if esc != 0 {
+            out.push(92)
+            out.push(esc)
+            continue
+        }
+        let punct = match c {
+            44 | 45 | 61 | 60 | 62 | 35 | 38 | 33 | 37 | 58 | 59 | 64 | 126 | 39 | 34 | 96 => true
+            _ => false
+        }
+        if (i == 1 && bbp.vm.uri_core.uri_alpha_num(c.to_i64()))
+            || punct
+            || bbp.vm.date_strings.str_white_space(c)
+            || (c >= 55296 && c <= 57343) {
+            out.push(92)
+            out.push(if c <= 255 { 120 } else { 117 })
+            let digits: i64 = if c <= 255 { 2 } else { 4 }
+            for j in 0..digits {
+                let sh = i64_mul(4, i64_sub(i64_sub(digits, j), 1))
+                out.push(hex_lower_u16(i64_shr(c.to_i64(), sh) & 15))
+            }
+        } else {
+            out.push(c)
+        }
+    }
+    move out
+}
