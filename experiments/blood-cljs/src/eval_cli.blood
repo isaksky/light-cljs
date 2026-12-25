@@ -255,10 +255,10 @@ pub fn parse_args(repl: bool, args: [str]) -> Result<Option<EvalCliOptions>, str
             if arg == "--engine" {
                 if i >= args.len() { return .Err("--engine requires a value") }
                 let eng = args[i]
-                if eng != "bbp" && eng != "big-boy-pants" {
+                if eng != "bbp" && eng != "big-boy-pants" && eng != "big-boy-pants-js" {
                     return .Err("unsupported engine: $eng")
                 }
-                opts.engine = eng.clone()
+                opts.engine = "bbp"
                 i += 1
                 continue
             }
@@ -734,6 +734,102 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
     0
 }
 
+priv fn print_eval_stats(engine: str, start_ns: u64) -> bool needs { std.sys.Stdio } {
+    let wall_ns = std.perf.now_ns() - start_ns
+    let out = std.bytes.Bytes.new()
+    out.push_str("light-cljs-stats 1\nengine ")
+    out.push_str(engine)
+    out.push_str("\ntime.wall-ms ")
+    out.push_str(light_cljs.compile_stats.fmt_ms_3(wall_ns))
+    out.push_byte('\n')
+    if light_cljs.compile_stats.peak_rss() is .Some(bytes) {
+        out.push_str("memory.peak-rss-bytes ")
+        out.push_u64(bytes)
+        out.push_byte('\n')
+    }
+    try {
+        std.sys.Stdio.write_err_bytes(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    if repl {
+        return run_repl_cli(opts)
+    }
+    if opts.input is .Main(target) {
+        return match eval_cljs_main(target, opts) {
+            .Ok((stdout_bytes, stderr_bytes)) => {
+                flush_stderr_bytes(stderr_bytes)
+                if write_bytes_to(stdout_bytes, false) { 0 } else { 1 }
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+        }
+    }
+    let file_name = "<text>.cljc"
+    let src = ""
+    match opts.input {
+        .Text(t) => {
+            file_name = "<text>.cljc"
+            src = t.clone()
+        }
+        .File(path) => {
+            if path.ends_with(".clj") {
+                std.sys.Stdio.eprintln(".clj scripts are retired; rename/adapt to .lcljs, .cljs or .cljc using :lcljs/:cljs reader conditionals")
+                return 1
+            }
+            let txt: Option<str> = try std.sys.Fs.read_text(path)
+            let .Some(t) = txt else {
+                std.sys.Stdio.eprintln("failed to read script: $path")
+                return 1
+            }
+            file_name = path.clone()
+            src = move t
+        }
+        .Stdin => {
+            let b = std.bytes.Bytes.new()
+            let ok = try {
+                while std.sys.Stdio.read_in(mut b)? > 0 {}
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !ok {
+                std.sys.Stdio.eprintln("failed to read stdin")
+                return 1
+            }
+            let txt: Option<str> = try b.to_str()
+            let .Some(t) = txt else {
+                std.sys.Stdio.eprintln("source must be valid UTF-8")
+                return 1
+            }
+            file_name = "<stdin>.cljc"
+            src = move t
+        }
+        _ => return 2
+    }
+    let _ = has_ns_header(src)
+    match eval_cljs_source_script(file_name, src, opts) {
+        .Ok((stdout_bytes, stderr_bytes, rendered)) => {
+            flush_stderr_bytes(stderr_bytes)
+            let out = std.bytes.Bytes.new()
+            for b in stdout_bytes { out.push_byte(b) }
+            out.push_str(rendered)
+            out.push_byte('\n')
+            if write_bytes_to(out, false) { 0 } else { 1 }
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}
+
 pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev1_oracle" {
         return light_cljs.eval_compiler.run_dev1_oracle_cmd(args.view_of())
@@ -762,78 +858,16 @@ pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Env, std.s
             }
         }
         .Ok(.Some(opts)) => {
-            if repl {
-                return run_repl_cli(opts)
-            }
-            if opts.input is .Main(target) {
-                return match eval_cljs_main(target, opts) {
-                    .Ok((stdout_bytes, stderr_bytes)) => {
-                        flush_stderr_bytes(stderr_bytes)
-                        if write_bytes_to(stdout_bytes, false) { 0 } else { 1 }
-                    }
-                    .Err(msg) => {
-                        std.sys.Stdio.eprintln(msg)
-                        1
-                    }
+            let show_stats = opts.stats
+            let engine_name = opts.engine.clone()
+            let t0 = std.perf.now_ns()
+            let rc = run_eval_opts(repl, opts)
+            if show_stats {
+                if !print_eval_stats(engine_name, t0) && rc == 0 {
+                    return 1
                 }
             }
-            let file_name = "<text>.cljc"
-            let src = ""
-            match opts.input {
-                .Text(t) => {
-                    file_name = "<text>.cljc"
-                    src = t.clone()
-                }
-                .File(path) => {
-                    if path.ends_with(".clj") {
-                        std.sys.Stdio.eprintln(".clj scripts are retired; rename/adapt to .lcljs, .cljs or .cljc using :lcljs/:cljs reader conditionals")
-                        return 1
-                    }
-                    let txt: Option<str> = try std.sys.Fs.read_text(path)
-                    let .Some(t) = txt else {
-                        std.sys.Stdio.eprintln("failed to read script: $path")
-                        return 1
-                    }
-                    file_name = path.clone()
-                    src = move t
-                }
-                .Stdin => {
-                    let b = std.bytes.Bytes.new()
-                    let ok = try {
-                        while std.sys.Stdio.read_in(mut b)? > 0 {}
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false
-                    }
-                    if !ok {
-                        std.sys.Stdio.eprintln("failed to read stdin")
-                        return 1
-                    }
-                    let txt: Option<str> = try b.to_str()
-                    let .Some(t) = txt else {
-                        std.sys.Stdio.eprintln("source must be valid UTF-8")
-                        return 1
-                    }
-                    file_name = "<stdin>.cljc"
-                    src = move t
-                }
-                _ => return 2
-            }
-            let _ = has_ns_header(src)
-            match eval_cljs_source_script(file_name, src, opts) {
-                .Ok((stdout_bytes, stderr_bytes, rendered)) => {
-                    flush_stderr_bytes(stderr_bytes)
-                    let out = std.bytes.Bytes.new()
-                    for b in stdout_bytes { out.push_byte(b) }
-                    out.push_str(rendered)
-                    out.push_byte('\n')
-                    if write_bytes_to(out, false) { 0 } else { 1 }
-                }
-                .Err(msg) => {
-                    std.sys.Stdio.eprintln(msg)
-                    1
-                }
-            }
+            rc
         }
         .Err(msg) => {
             std.sys.Stdio.eprintln(msg)
