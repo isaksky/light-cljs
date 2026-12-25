@@ -1,0 +1,1657 @@
+namespace light_cljs.dev_session
+
+// Port of `src/dev_session.rs` and `src/dev_build.rs::namespace_unit`:
+// action-producing incremental dev session compiler over `InteractiveCompiler`
+// with transactional namespace reload, `script`, and `namespace_unit`.
+
+pub struct Unit {
+    pub ns_name: str
+    pub js: str
+    pub source_map: Option<str>
+    pub file: str
+    pub source_text: str
+    pub span_start: u64
+    pub span_end: u64
+    pub has_mapping: bool
+    pub mapping: light_cljs.source_map.SourceMapping
+}
+
+pub fn Unit.clone_unit(u: Unit) -> Unit {
+    let sm: Option<str> = match u.source_map {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    Unit {
+        ns_name: u.ns_name.clone()
+        js: u.js.clone()
+        source_map: move sm
+        file: u.file.clone()
+        source_text: u.source_text.clone()
+        span_start: u.span_start
+        span_end: u.span_end
+        has_mapping: u.has_mapping
+        mapping: u.mapping.clone_mapping()
+    }
+}
+
+pub fn Unit.apply_key_with_source_map(
+    u: Unit
+    unit_key: light_cljs.runtime_key.RuntimeKey
+) -> (str, Option<str>) {
+    let trailer = "\n//# sourceURL=${light_cljs.dev_build.unit_file(u.ns_name)}\n"
+    let raw_js = if u.js.ends_with(trailer) {
+        u.js[0..(u.js.len() - trailer.len())].clone()
+    } else {
+        u.js.clone()
+    }
+    if u.has_mapping {
+        let m = u.mapping.clone_mapping()
+        let js = unit_key.apply_mapped(raw_js, mut m)
+        let sf = light_cljs.source_map.SourceFile { url: u.file.clone(), text: u.source_text.clone() }
+        let map_json = m.to_json(.None, [sf], true)
+        (move js, .Some(move map_json))
+    } else {
+        (unit_key.apply(raw_js), .None)
+    }
+}
+
+pub enum Action {
+    Invoke(Unit)
+    Load(Vec<Unit>)
+    Namespace(str)
+    Warnings(Vec<light_cljs.eval_compiler.EvalDiagnostic>)
+    Error(light_cljs.eval_compiler.EvalDiagnostic)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Repl
+    Load
+}
+
+pub struct Registration {
+    pub has_ctx: bool
+    pub ctx: light_cljs.ir.RuntimeReaderNamespace
+    pub count: u64
+    pub version: u64
+}
+
+pub fn Registration.empty() -> Registration {
+    Registration {
+        has_ctx: false
+        ctx: light_cljs.ir.RuntimeReaderNamespace {
+            aliases: []
+            refers: []
+            excludes: []
+            macros: []
+        }
+        count: 0
+        version: 0
+    }
+}
+
+pub fn Registration.clone_reg(r: Registration) -> Registration {
+    Registration {
+        has_ctx: r.has_ctx
+        ctx: clone_reader_ctx(r.ctx)
+        count: r.count
+        version: r.version
+    }
+}
+
+priv fn clone_reader_ctx(c: light_cljs.ir.RuntimeReaderNamespace) -> light_cljs.ir.RuntimeReaderNamespace {
+    let aliases: Vec<(str, str)> = Vec.with_capacity(c.aliases.len())
+    for i in 0..c.aliases.len() { aliases.push((c.aliases[i].0.clone(), c.aliases[i].1.clone())) }
+    let refers: Vec<(str, str, str)> = Vec.with_capacity(c.refers.len())
+    for i in 0..c.refers.len() { refers.push((c.refers[i].0.clone(), c.refers[i].1.clone(), c.refers[i].2.clone())) }
+    let excludes: Vec<str> = Vec.with_capacity(c.excludes.len())
+    for i in 0..c.excludes.len() { excludes.push(c.excludes[i].clone()) }
+    let macros: Vec<str> = Vec.with_capacity(c.macros.len())
+    for i in 0..c.macros.len() { macros.push(c.macros[i].clone()) }
+    light_cljs.ir.RuntimeReaderNamespace {
+        aliases: move aliases
+        refers: move refers
+        excludes: move excludes
+        macros: move macros
+    }
+}
+
+priv fn reader_ctx_eq(a: light_cljs.ir.RuntimeReaderNamespace, b: light_cljs.ir.RuntimeReaderNamespace) -> bool {
+    if a.aliases.len() != b.aliases.len() || a.refers.len() != b.refers.len()
+        || a.excludes.len() != b.excludes.len() || a.macros.len() != b.macros.len() {
+        return false
+    }
+    for i in 0..a.aliases.len() {
+        if a.aliases[i].0 != b.aliases[i].0 || a.aliases[i].1 != b.aliases[i].1 { return false }
+    }
+    for i in 0..a.refers.len() {
+        if a.refers[i].0 != b.refers[i].0 || a.refers[i].1 != b.refers[i].1 || a.refers[i].2 != b.refers[i].2 { return false }
+    }
+    for i in 0..a.excludes.len() {
+        if a.excludes[i] != b.excludes[i] { return false }
+    }
+    for i in 0..a.macros.len() {
+        if a.macros[i] != b.macros[i] { return false }
+    }
+    true
+}
+
+pub struct ChangedReg {
+    pub ns_name: str
+    pub reg: Registration
+    pub has_known: bool
+    pub known: u64
+}
+
+pub struct DevSessionOptions {
+    pub ns_name: str
+    pub aliases: Vec<(str, str)>
+    pub roots: Vec<str>
+    pub has_provider: bool
+    pub max_source_bytes: u64
+    pub assertions: bool
+    pub warning_mode: bool
+    pub policy: light_cljs.eval_compiler.NamePolicy
+    pub configuration: light_cljs.build_config.BuildConfiguration
+    pub opaque_packages: bool
+}
+
+pub fn DevSessionOptions.default_options() -> DevSessionOptions {
+    DevSessionOptions {
+        ns_name: "cljs.user"
+        aliases: []
+        roots: []
+        has_provider: false
+        max_source_bytes: 4194304
+        assertions: true
+        warning_mode: true
+        policy: light_cljs.eval_compiler.NamePolicy.default_policy()
+        configuration: light_cljs.build_config.BuildConfiguration.new()
+        opaque_packages: false
+    }
+}
+
+priv struct BufferedLoad {
+    pub kind: u8
+    pub ns_name: str
+    pub units: Vec<Unit>
+    pub warnings: Vec<light_cljs.eval_compiler.EvalDiagnostic>
+    pub defined: Vec<str>
+    pub defined_macros: Vec<str>
+}
+
+pub struct DevSession {
+    pub compiler: light_cljs.eval_compiler.InteractiveCompiler
+    pub provider: Option<light_cljs.source_provider.FileSourceProvider>
+    pub max_source_bytes: u64
+    pub loaded: Set<str>
+    pub loading: Vec<str>
+    lazy_loads: Vec<(str, str, u64, u64)>
+    lazy_checks: Vec<(str, str, str, u64, u64)>
+    has_reload_all: bool
+    reload_all: Set<str>
+    registered: Map<str, Registration>
+    pub registering: bool
+    file_vars: Map<str, Set<str>>
+    unbound_vars: Map<str, Set<str>>
+    pub page_key: light_cljs.runtime_key.RuntimeKey
+    pub mark_ns_loaded: bool
+    has_provisional: bool
+    provisional_ns: str
+    provisional_vars: Set<str>
+    pending_defined: Vec<(str, str)>
+    pending_macros: Vec<(str, str)>
+}
+
+priv fn clone_str_set(s: Set<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let items = s.items_view()
+    for i in 0..items.len() {
+        let _ = out.insert(items[i].clone())
+    }
+    out
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn clone_diags(ds: [light_cljs.eval_compiler.EvalDiagnostic]) -> Vec<light_cljs.eval_compiler.EvalDiagnostic> {
+    let out: Vec<light_cljs.eval_compiler.EvalDiagnostic> = Vec.with_capacity(ds.len())
+    for i in 0..ds.len() { out.push(ds[i].clone_diag()) }
+    out
+}
+
+priv fn push_action_merging_load(mut actions: Vec<Action>, move act: Action) {
+    match move act {
+        .Load(more) => {
+            if !actions.is_empty() {
+                let last_i = actions.len() - 1
+                if actions[last_i] is .Load(_) {
+                    let prev = std.mem.replace(mut actions[last_i], .Namespace(""))
+                    if prev is .Load(existing) {
+                        for i in 0..more.len() {
+                            existing.push(Unit.clone_unit(more[i]))
+                        }
+                        actions[last_i] = .Load(move existing)
+                        return
+                    }
+                }
+            }
+            actions.push(.Load(move more))
+        }
+        other => actions.push(move other)
+    }
+}
+
+priv fn append_unique_str(mut dst: Vec<str>, s: str) {
+    for i in 0..dst.len() {
+        if dst[i] == s { return }
+    }
+    dst.push(s.clone())
+}
+
+priv fn strip_source_url(js: str) -> str {
+    let needle = "\n//# sourceURL="
+    let jb: [u8] = js
+    let nb: [u8] = needle
+    if jb.len() >= nb.len() {
+        let i = jb.len() - nb.len()
+        loop {
+            let ok = for j in 0..nb.len() {
+                if jb[i + j] != nb[j] { break false }
+            } else { true }
+            if ok {
+                return js[0..i].clone()
+            }
+            if i == 0 { break }
+            i -= 1
+        }
+    }
+    js.trim_end()
+}
+
+priv fn is_directive_node(text: str, nodes: [light_cljs.parser.Node], root: light_cljs.parser.NodeId) -> bool {
+    if root.index >= nodes.len() { return false }
+    match nodes[root.index].kind {
+        .Conditional { splicing, branches } => {
+            if branches.index >= nodes.len() { return false }
+            let .Collection { children, .. } = nodes[branches.index].kind else { return false }
+            let i: u64 = 0
+            while i + 1 < children.len() {
+                let expr = children[i + 1]
+                if splicing {
+                    if expr.index < nodes.len() {
+                        if nodes[expr.index].kind is .Collection { children: cs, .. } {
+                            for ci in 0..cs.len() {
+                                if is_directive_node(text, nodes, cs[ci]) { return true }
+                            }
+                        }
+                    }
+                } else if is_directive_node(text, nodes, expr) {
+                    return true
+                }
+                i += 2
+            }
+            false
+        }
+        .Collection { kind: .List, children } => {
+            if children.is_empty() { return false }
+            let h = children[0]
+            if h.index >= nodes.len() { return false }
+            if !(nodes[h.index].kind is .Symbol) { return false }
+            let sp = nodes[h.index].span
+            if sp.end > text.len() { return false }
+            let head = text[sp.start..sp.end].clone()
+            head == "ns" || head == "ns*" || head == "cljs.core/ns*" || head == "clojure.core/ns*"
+                || head == "in-ns" || head == "require" || head == "cljs.core/require" || head == "clojure.core/require"
+        }
+        _ => false
+    }
+}
+
+priv fn form_head_is_any(form: light_cljs.compiler_data.Form, names: [str]) -> bool {
+    let arena = form.arena
+    let did = form.data[form.root.index]
+    let .List(cs) = arena.entries[did.index].kind else { return false }
+    if cs.is_empty() { return false }
+    let .Symbol(nm) = arena.entries[cs[0].index].kind else { return false }
+    let ok_ns = match nm.ns {
+        .None => true
+        .Some(ns_u) => {
+            let s = light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u.view_of())
+            s == "cljs.core" || s == "clojure.core"
+        }
+    }
+    if !ok_ns { return false }
+    let fn_name = light_cljs.compiler_data.utf16_to_utf8_lossy(nm.name.view_of())
+    for i in 0..names.len() {
+        if names[i] == fn_name { return true }
+    }
+    false
+}
+
+priv fn node_is_top_level_do_with_nsstar(text: str, nodes: [light_cljs.parser.Node], id: light_cljs.parser.NodeId) -> bool {
+    if id.index >= nodes.len() { return false }
+    let .Collection { kind: .List, children } = nodes[id.index].kind else { return false }
+    if children.is_empty() { return false }
+    let h = children[0]
+    if h.index >= nodes.len() || !(nodes[h.index].kind is .Symbol) { return false }
+    let sp = nodes[h.index].span
+    if sp.end > text.len() { return false }
+    let head = text[sp.start..sp.end].clone()
+    if head != "do" { return false }
+    for i in 1..children.len() {
+        let ch = children[i]
+        if ch.index < nodes.len() {
+            if nodes[ch.index].kind is .Collection { kind: .List, children: cs } {
+                if !cs.is_empty() && cs[0].index < nodes.len() && (nodes[cs[0].index].kind is .Symbol) {
+                    let csp = nodes[cs[0].index].span
+                    if csp.end <= text.len() {
+                        let ch_h = text[csp.start..csp.end].clone()
+                        if ch_h == "ns*" || ch_h == "cljs.core/ns*" || ch_h == "clojure.core/ns*" {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        if node_is_top_level_do_with_nsstar(text, nodes, ch) { return true }
+    }
+    false
+}
+
+priv fn split_top_level_do_nsstar(
+    arena: light_cljs.compiler_data.DatumArena
+    did: light_cljs.compiler_data.DatumId
+) -> bool {
+    let .List(cs) = arena.entries[did.index].kind else { return false }
+    if cs.is_empty() { return false }
+    let .Symbol(nm) = arena.entries[cs[0].index].kind else { return false }
+    if !nm.ns.is_none() { return false }
+    let h = light_cljs.compiler_data.utf16_to_utf8_lossy(nm.name.view_of())
+    if h != "do" { return false }
+    for i in 1..cs.len() {
+        if datum_has_nsstar(arena, cs[i]) { return true }
+    }
+    false
+}
+
+priv fn datum_has_nsstar(
+    arena: light_cljs.compiler_data.DatumArena
+    did: light_cljs.compiler_data.DatumId
+) -> bool {
+    let .List(cs) = arena.entries[did.index].kind else { return false }
+    if cs.is_empty() { return false }
+    let .Symbol(nm) = arena.entries[cs[0].index].kind else { return false }
+    let h = light_cljs.compiler_data.utf16_to_utf8_lossy(nm.name.view_of())
+    if h == "ns*" {
+        return match nm.ns {
+            .None => true
+            .Some(u) => {
+                let ns_s = light_cljs.compiler_data.utf16_to_utf8_lossy(u.view_of())
+                ns_s == "cljs.core" || ns_s == "clojure.core"
+            }
+        }
+    }
+    if h == "do" && nm.ns.is_none() {
+        for i in 1..cs.len() {
+            if datum_has_nsstar(arena, cs[i]) { return true }
+        }
+    }
+    false
+}
+
+priv fn clone_read_form_with_sub_datum(
+    read: light_cljs.eval_compiler.ReadFormResult
+    child_did: light_cljs.compiler_data.DatumId
+) -> light_cljs.eval_compiler.ReadFormResult {
+    let arena = read.form.arena.clone()
+    let sp = read.form.spans[read.form.root.index]
+    let f = light_cljs.compiler_data.Form.from_data(move arena, child_did, sp, .Source)
+    light_cljs.eval_compiler.ReadFormResult {
+        form: move f
+        syntax: light_cljs.parser.SyntaxTree {
+            nodes: clone_parser_nodes(read.syntax.nodes.view_of())
+            roots: [read.root]
+        }
+        root: read.root
+        source_text: read.source_text.clone()
+        file_name: read.file_name.clone()
+        span_start: read.span_start
+        span_end: read.span_end
+        next_cursor: read.next_cursor
+    }
+}
+
+priv fn clone_parser_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.parser.Node> {
+    let out: Vec<light_cljs.parser.Node> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+pub fn DevSession.new(move opts: DevSessionOptions) -> DevSession {
+    let aopts = light_cljs.ir.AnalysisOptions {
+        warning_mode: opts.warning_mode
+        checked_arrays: false
+        array_checks: .Off
+    }
+    let compiler = light_cljs.eval_compiler.InteractiveCompiler.with_config(
+        aopts,
+        opts.assertions,
+        opts.configuration
+    )
+    compiler.policy = opts.policy.clone_policy()
+    compiler.set_namespace(opts.ns_name)
+    for i in 0..opts.aliases.len() {
+        compiler.set_alias(opts.aliases[i].0, opts.aliases[i].1)
+    }
+    let provider: Option<light_cljs.source_provider.FileSourceProvider> = if opts.has_provider || !opts.roots.is_empty() {
+        .Some(light_cljs.source_provider.FileSourceProvider.new(move opts.roots))
+    } else {
+        .None
+    }
+    DevSession {
+        compiler: move compiler
+        provider: move provider
+        max_source_bytes: opts.max_source_bytes
+        loaded: Set.new()
+        loading: []
+        lazy_loads: []
+        lazy_checks: []
+        has_reload_all: false
+        reload_all: Set.new()
+        registered: Map.new()
+        registering: true
+        file_vars: Map.new()
+        unbound_vars: Map.new()
+        page_key: light_cljs.dev_build.dev_key(.None, "")
+        mark_ns_loaded: false
+        has_provisional: false
+        provisional_ns: ""
+        provisional_vars: Set.new()
+        pending_defined: []
+        pending_macros: []
+    }
+}
+
+pub fn DevSession.warning_mode(s: DevSession) -> bool {
+    s.compiler.options.warning_mode
+}
+
+pub fn DevSession.set_warning_mode(mut s: DevSession, on: bool) {
+    s.compiler.options.warning_mode = on
+}
+
+pub fn DevSession.page_key(s: DevSession) -> light_cljs.runtime_key.RuntimeKey {
+    s.page_key.clone()
+}
+
+pub fn DevSession.set_page_key(mut s: DevSession, move key: light_cljs.runtime_key.RuntimeKey) {
+    s.page_key = move key
+}
+
+pub fn DevSession.namespace(s: DevSession) -> str {
+    s.compiler.namespace()
+}
+
+pub fn DevSession.set_namespace(mut s: DevSession, ns_name: str) {
+    s.compiler.set_namespace(ns_name)
+}
+
+pub fn DevSession.loaded(s: DevSession, ns_name: str) -> bool {
+    s.loaded.contains(ns_name)
+}
+
+pub fn DevSession.mark_loaded(mut s: DevSession, ns_name: str) {
+    let _ = s.loaded.insert(ns_name.clone())
+}
+
+pub fn DevSession.set_mark_ns_loaded(mut s: DevSession, on: bool) {
+    s.mark_ns_loaded = on
+}
+
+pub fn DevSession.requires(s: DevSession, ns_name: str) -> Vec<str> {
+    let raw = s.compiler.namespace_requires(ns_name)
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let r = raw[i]
+        if r != ns_name && seen.insert(r.clone()) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+pub fn DevSession.packages_module(s: DevSession, namespaces: [str]) -> str {
+    let order: Vec<str> = []
+    let bindings: Map<str, bool> = Map.new()
+    for ni in 0..namespaces.len() {
+        let pkgs = s.compiler.namespace_packages(namespaces[ni])
+        for pi in 0..pkgs.len() {
+            let pkg = pkgs[pi].name
+            let prev = match bindings.lookup(pkg) {
+                .Some(b) => b
+                .None => {
+                    order.push(pkg.clone())
+                    false
+                }
+            }
+            bindings.insert(pkg.clone(), prev || !pkgs[pi].side_effect)
+        }
+    }
+    let module = std.bytes.Bytes.new()
+    let entries = std.bytes.Bytes.new()
+    for i in 0..order.len() {
+        let name = order[i]
+        let spec = std.bytes.Bytes.new()
+        light_cljs.source_map.json_string_into(mut spec, name)
+        let spec_s = spec.to_str() ?? ""
+        if bindings.lookup(name) ?? false {
+            module.push_str("import * as p$i from $spec_s;\n")
+            entries.push_str("  [$spec_s]: p$i,\n")
+        } else {
+            module.push_str("import $spec_s;\n")
+        }
+    }
+    if !entries.is_empty() {
+        module.push_str("globalThis.lightCljsPackages = { ...globalThis.lightCljsPackages,\n")
+        module.push_bytes(entries.view_of())
+        module.push_str("};\n")
+    }
+    module.to_str() ?? ""
+}
+
+pub fn DevSession.declares_macros(s: DevSession, ns_name: str) -> bool {
+    let prefix = "$ns_name/"
+    let items = s.compiler.state.macro_host.macros.items_view()
+    for i in 0..items.len() {
+        if items[i].starts_with(prefix) { return true }
+    }
+    false
+}
+
+pub fn DevSession.macro_namespaces(s: DevSession) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let items = s.compiler.state.macro_host.macros.items_view()
+    for i in 0..items.len() {
+        if (try items[i].find("/")) is .Ok(pos) {
+            let _ = out.insert(items[i][0..pos].clone())
+        }
+    }
+    out
+}
+
+pub fn DevSession.hooks(mut s: DevSession, namespaces: [str]) -> (Vec<light_cljs.dev_build.DevHook>, Vec<light_cljs.dev_build.DevHook>) {
+    s.compiler.dev_hooks(namespaces)
+}
+
+pub fn DevSession.namespace_flag(s: DevSession, ns_name: str, flag_name: str) -> bool {
+    s.compiler.namespace_flag(ns_name, flag_name)
+}
+
+pub fn DevSession.registration(s: DevSession, namespaces: [str]) -> str {
+    let .Some(p) = s.compiler.program else { return "" }
+    light_cljs.emitter.emit_namespace_registration(p, s.compiler.manifest, true, namespaces)
+}
+
+pub fn DevSession.file_vars_sorted(s: DevSession, ns_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.file_vars.get_view(ns_name) is .Some(vs) {
+        let items = vs.items_view()
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out.sort()
+    out
+}
+
+pub fn DevSession.unbinds(s: DevSession, ns_name: str) -> str {
+    let .Some(names) = s.unbound_vars.get_view(ns_name) else { return "" }
+    if names.is_empty() { return "" }
+    let items = names.items_view()
+    let sorted: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() { sorted.push(items[i].clone()) }
+    sorted.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_str("  if (globalThis.__lightApplicationRoots$$LKEY) {\n")
+    for i in 0..sorted.len() {
+        out.push_str("    delete globalThis.__lightApplicationRoots$$LKEY[")
+        light_cljs.source_map.json_string_into(mut out, "$ns_name/${sorted[i]}")
+        out.push_str("];\n")
+    }
+    out.push_str("  }\n")
+    out.to_str() ?? ""
+}
+
+priv fn DevSession.record_registration(mut s: DevSession, ns_name: str) {
+    let .Some(p) = s.compiler.program else { return }
+    let has_ctx = p.reader_contexts.contains(ns_name)
+    let ctx = match p.reader_contexts.get_view(ns_name) {
+        .Some(c) => clone_reader_ctx(c)
+        .None => light_cljs.ir.RuntimeReaderNamespace { aliases: [], refers: [], excludes: [], macros: [] }
+    }
+    let count: u64 = match s.compiler.namespace_globals.get_view(ns_name) {
+        .Some(ids) => ids.len()
+        .None => 0
+    }
+    let version = s.compiler.declaration_version(ns_name)
+    s.registered.insert(ns_name.clone(), Registration { has_ctx, ctx: move ctx, count, version })
+}
+
+priv fn DevSession.unbind_unit(
+    mut s: DevSession
+    ns_name: str
+    deleted: [str]
+    file_name: str
+    source_text: str
+    span_start: u64
+    span_end: u64
+) -> Unit {
+    let js = std.bytes.Bytes.new()
+    js.push_str("(__lightInteractiveRuntime) => {\n  const rt = __lightInteractiveRuntime;\n")
+    js.push_str("  if (globalThis.__lightApplicationRoots$$LKEY) {\n")
+    for i in 0..deleted.len() {
+        js.push_str("    delete globalThis.__lightApplicationRoots$$LKEY[")
+        light_cljs.source_map.json_string_into(mut js, "$ns_name/${deleted[i]}")
+        js.push_str("];\n")
+    }
+    js.push_str("  }\n  if (globalThis.__lightDev$$LKEY?.units?.[")
+    light_cljs.source_map.json_string_into(mut js, ns_name)
+    js.push_str("]) {\n    globalThis.__lightDev$$LKEY.units[")
+    light_cljs.source_map.json_string_into(mut js, ns_name)
+    js.push_str("].defined = [")
+    let fvars = s.file_vars_sorted(ns_name)
+    for i in 0..fvars.len() {
+        if i > 0 { js.push_str(", ") }
+        light_cljs.source_map.json_string_into(mut js, fvars[i])
+    }
+    js.push_str("];\n  }\n")
+    js.push_str(s.registration([ns_name.clone()]))
+    js.push_str("  return null;\n}\n//# sourceURL=")
+    js.push_str(light_cljs.dev_build.unit_file(ns_name))
+    js.push_byte('\n')
+    s.record_registration(ns_name)
+    Unit {
+        ns_name: ns_name.clone()
+        js: js.to_str() ?? ""
+        source_map: .None
+        file: file_name.clone()
+        source_text: source_text.clone()
+        span_start
+        span_end
+        has_mapping: false
+        mapping: light_cljs.source_map.SourceMapping.empty()
+    }
+}
+
+pub fn DevSession.install_compiled(
+    mut s: DevSession
+    prog: light_cljs.ir.Program
+    files: [light_cljs.compiler.SourceFileEntry]
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    let current = s.namespace()
+    s.compiler.adopt_program(prog)
+    let limit = if files.len() < prog.namespaces.len() { files.len() } else { prog.namespaces.len() }
+    let names: Vec<str> = Vec.with_capacity(limit)
+    for i in 0..limit {
+        let nm = prog.namespaces[i]
+        names.push(nm.clone())
+        let _ = s.loaded.insert(nm.clone())
+    }
+    for gi in 0..prog.globals.len() {
+        let g = prog.globals[gi]
+        if g.declared && !g.name.contains(".") && g.name != "<entry value>" && s.loaded.contains(g.ns) {
+            let fv = s.file_vars.remove(g.ns) ?? Set.new()
+            let _ = fv.insert(g.name.clone())
+            s.file_vars.insert(g.ns.clone(), move fv)
+        }
+    }
+    for ni in 0..prog.namespaces.len() {
+        s.record_registration(prog.namespaces[ni])
+    }
+    for index in 0..names.len() {
+        let ns_name = names[index]
+        let path = files[index].path
+        let text = files[index].source
+        s.compiler.set_namespace(ns_name)
+        let src = light_cljs.source_provider.SourceInput.new(path.clone(), text.clone())
+        let cursor: u64 = 0
+        let text_bytes: [u8] = text
+        loop {
+            if cursor >= text_bytes.len() { break }
+            let parser = light_cljs.parser.Parser.at_offset(cursor).retaining_discards()
+            let root = match try parser.read_form(text_bytes) {
+                .Ok(.Some(r)) => r
+                _ => break
+            }
+            let pos = parser.position()
+            let is_dir = is_directive_node(text, parser.nodes.view_of(), root)
+            if !is_dir {
+                cursor = if pos > cursor { pos } else { text_bytes.len() }
+                continue
+            }
+            let read_opt = s.next_form(src, mut cursor)?
+            let .Some(read) = read_opt else { break }
+            let loaded_snap = clone_str_set(s.loaded)
+            let prov_snap = clone_opt_provider(s.provider)
+            let dir_res = s.compiler.directive(read) { req => hosted_with(loaded_snap, prov_snap, req) }
+            match dir_res {
+                .Ok(.Some(d)) => {
+                    let req_count = d.requests.len()
+                    let _ = req_count
+                    if s.compiler.finish_directive(move d.staged) is .Err(msg) {
+                        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(msg))
+                    }
+                    s.compiler.warnings.clear()
+                }
+                .Ok(.None) => {
+                    s.compiler.warnings.clear()
+                }
+                .Err(e) => {
+                    s.compiler.warnings.clear()
+                    return .Err(move e)
+                }
+            }
+        }
+    }
+    s.compiler.set_namespace(current)
+    .Ok(())
+}
+
+pub fn DevSession.check_source(s: DevSession, src: light_cljs.source_provider.SourceInput) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
+    if src.file.ends_with(".clj") {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("native .clj evaluation is retired; use .cljs or .cljc"))
+    }
+    if src.source.len() > s.max_source_bytes {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("compiler source byte limit exceeded"))
+    }
+    .Ok(())
+}
+
+pub fn DevSession.next_form(
+    mut s: DevSession
+    src: light_cljs.source_provider.SourceInput
+    mut cursor: u64
+) -> Result<Option<light_cljs.eval_compiler.ReadFormResult>, light_cljs.eval_compiler.EvalDiagnostic> {
+    let wm = s.compiler.options.warning_mode
+    s.compiler.next_form_with_warnings(src, mut cursor, wm)
+}
+
+pub fn DevSession.read_form(
+    mut s: DevSession
+    src: light_cljs.source_provider.SourceInput
+    mut cursor: u64
+) -> Result<Option<light_cljs.eval_compiler.ReadFormResult>, light_cljs.eval_compiler.EvalDiagnostic> {
+    s.check_source(src)?
+    s.next_form(src, mut cursor)
+}
+
+pub fn DevSession.read_forms(
+    mut s: DevSession
+    src: light_cljs.source_provider.SourceInput
+) -> Result<Vec<light_cljs.eval_compiler.ReadFormResult>, light_cljs.eval_compiler.EvalDiagnostic> {
+    s.check_source(src)?
+    s.compiler.read_forms(src)
+}
+
+pub fn DevSession.declare(
+    mut s: DevSession
+    ns_name: str
+    name: str
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
+    let current = s.namespace()
+    s.compiler.set_namespace(ns_name)
+    let res = s.compiler.declare_binding(ns_name, name)
+    s.compiler.set_namespace(current)
+    res
+}
+
+pub fn DevSession.take_warnings(
+    mut s: DevSession
+    file_name: str
+    source_text: str
+) -> Vec<light_cljs.eval_compiler.EvalDiagnostic> {
+    let ws = std.mem.replace(mut s.compiler.warnings, [])
+    let standalone = s.registering
+    let out: Vec<light_cljs.eval_compiler.EvalDiagnostic> = []
+    for i in 0..ws.len() {
+        let w = ws[i]
+        if standalone || !w.compile_half {
+            let msg = "${w.message} [${w.kind}]"
+            out.push(light_cljs.eval_compiler.EvalDiagnostic.at(msg, file_name, source_text, w.span.start, w.span.end))
+        }
+    }
+    out
+}
+
+priv fn DevSession.flush_warnings(
+    mut s: DevSession
+    file_name: str
+    source_text: str
+    mut actions: Vec<Action>
+) {
+    let ws = s.take_warnings(file_name, source_text)
+    if !ws.is_empty() {
+        push_action_merging_load(mut actions, .Warnings(move ws))
+    }
+}
+
+priv fn clone_opt_provider(p: Option<light_cljs.source_provider.FileSourceProvider>) -> Option<light_cljs.source_provider.FileSourceProvider> {
+    match p {
+        .Some(fp) => .Some(light_cljs.source_provider.FileSourceProvider.new(clone_strs_vec(fp.roots.view_of())))
+        .None => .None
+    }
+}
+
+priv fn clone_strs_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn hosted_with(
+    loaded: Set<str>
+    provider: Option<light_cljs.source_provider.FileSourceProvider>
+    req: light_cljs.source_provider.LoadRequest
+) -> bool needs { std.sys.Fs } {
+    if loaded.contains(req.ns_name) { return false }
+    let .Some(p) = provider else { return true }
+    match try p.load(req.ns_name) {
+        .Ok(.None) => true
+        _ => false
+    }
+}
+
+priv fn DevSession.changed_registrations(s: DevSession, prog: light_cljs.ir.Program) -> Vec<ChangedReg> {
+    let candidates: Vec<str> = []
+    if s.registered.is_empty() {
+        for i in 0..prog.namespaces.len() {
+            candidates.push(prog.namespaces[i].clone())
+        }
+    } else {
+        let touched = s.compiler.touched.items_view()
+        for i in 0..touched.len() {
+            if s.compiler.has_namespace(touched[i]) {
+                candidates.push(touched[i].clone())
+            }
+        }
+        candidates.sort()
+    }
+    let out: Vec<ChangedReg> = []
+    for i in 0..candidates.len() {
+        let ns_name = candidates[i]
+        let has_ctx = prog.reader_contexts.contains(ns_name)
+        let ctx = match prog.reader_contexts.get_view(ns_name) {
+            .Some(c) => clone_reader_ctx(c)
+            .None => light_cljs.ir.RuntimeReaderNamespace { aliases: [], refers: [], excludes: [], macros: [] }
+        }
+        let count: u64 = match s.compiler.namespace_globals.get_view(ns_name) {
+            .Some(ids) => ids.len()
+            .None => 0
+        }
+        let version = s.compiler.declaration_version(ns_name)
+        let known_opt: Option<u64> = match s.registered.get_view(ns_name) {
+            .Some(prev) => {
+                if prev.has_ctx == has_ctx && prev.version == version && (!has_ctx || reader_ctx_eq(prev.ctx, ctx)) {
+                    .Some(prev.count)
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        if known_opt == .Some(count) { continue }
+        let (has_known, known) = match known_opt {
+            .Some(k) => if k < count { (true, k) } else { (false, 0u64) }
+            .None => (false, 0u64)
+        }
+        out.push(ChangedReg {
+            ns_name: ns_name.clone()
+            reg: Registration { has_ctx, ctx: move ctx, count, version }
+            has_known
+            known
+        })
+    }
+    out
+}
+
+priv fn DevSession.analyze_one(
+    mut s: DevSession
+    read: light_cljs.eval_compiler.ReadFormResult
+) -> Result<(Unit, light_cljs.ir.Program, Vec<ChangedReg>, Vec<(str, str)>, Vec<(str, str)>), light_cljs.eval_compiler.EvalDiagnostic> {
+    let f_name = read.file_name.clone()
+    let f_text = read.source_text.clone()
+    let sp_start = read.span_start
+    let sp_end = read.span_end
+    let prog = s.compiler.analyze_form(read)?
+    let defined = s.compiler.take_last_defined()
+    let defined_macros = s.compiler.take_last_defined_macros()
+    if !s.compiler.in_file_load() && !defined.is_empty() {
+        for i in 0..defined.len() {
+            let (dns, dnm) = defined[i]
+            if s.unbound_vars.get_view(dns) is .Some(_) {
+                let uvs = s.unbound_vars.remove(dns) ?? Set.new()
+                let _ = uvs.remove(dnm)
+                s.unbound_vars.insert(dns.clone(), move uvs)
+            }
+        }
+    }
+    let ns_name = s.namespace()
+    let regs: Vec<ChangedReg> = if s.registering { s.changed_registrations(prog) } else { [] }
+    let reg_names: Vec<str> = Vec.with_capacity(regs.len())
+    for i in 0..regs.len() { reg_names.push(regs[i].ns_name.clone()) }
+
+    // Temporarily narrow `prog.namespaces` to the namespaces this unit registers
+    // so `emit_interactive_unit_mapped` emits zero embedded registrations when
+    // `s.registering == false` (matching `src/dev_session.rs`).
+    let saved_ns = std.mem.replace(mut prog.namespaces, move reg_names)
+    let (raw_js, mapping) = light_cljs.emitter.emit_interactive_unit_mapped(
+        prog,
+        s.compiler.manifest,
+        s.compiler.terse
+    )
+    prog.namespaces = move saved_ns
+
+    let url = light_cljs.dev_build.unit_file(ns_name)
+    let js_out = std.bytes.Bytes.new()
+    js_out.push_str(raw_js)
+    js_out.push_str("\n//# sourceURL=$url\n")
+    let sf = light_cljs.source_map.SourceFile { url: f_name.clone(), text: f_text.clone() }
+    let sm_json = mapping.to_json(.Some(url), [sf], false)
+    let unit = Unit {
+        ns_name: move ns_name
+        js: js_out.to_str() ?? raw_js
+        source_map: .Some(move sm_json)
+        file: move f_name
+        source_text: move f_text
+        span_start: sp_start
+        span_end: sp_end
+        has_mapping: true
+        mapping: move mapping
+    }
+    .Ok((move unit, move prog, move regs, move defined, move defined_macros))
+}
+
+priv fn DevSession.commit_provisional(mut s: DevSession) {
+    if !s.has_provisional { return }
+    let ns_name = std.mem.replace(mut s.provisional_ns, "")
+    let vars = std.mem.replace(mut s.provisional_vars, Set.new())
+    s.has_provisional = false
+    if s.unbound_vars.contains(ns_name) {
+        let uvs = s.unbound_vars.remove(ns_name) ?? Set.new()
+        let items = vars.items_view()
+        for i in 0..items.len() { let _ = uvs.remove(items[i]) }
+        s.unbound_vars.insert(ns_name.clone(), move uvs)
+    }
+    let fv = s.file_vars.remove(ns_name) ?? Set.new()
+    let items = vars.items_view()
+    for i in 0..items.len() { let _ = fv.insert(items[i].clone()) }
+    s.file_vars.insert(ns_name.clone(), move fv)
+    let _ = s.loaded.insert(move ns_name)
+}
+
+priv fn DevSession.record_lazy(mut s: DevSession, prog: light_cljs.ir.Program, file_name: str, sp_start: u64, sp_end: u64) {
+    for i in 0..prog.lazy_targets.len() {
+        let tgt = prog.lazy_targets[i]
+        let ns_name = prog.lazy_namespaces[tgt.ns_index]
+        let in_prog = for pi in 0..prog.namespaces.len() {
+            if prog.namespaces[pi] == ns_name { break true }
+        } else { false }
+        let queued = for qi in 0..s.lazy_loads.len() {
+            if s.lazy_loads[qi].0 == ns_name { break true }
+        } else { false }
+        if !s.loaded.contains(ns_name) && !in_prog && !queued {
+            s.lazy_loads.push((ns_name.clone(), file_name.clone(), sp_start, sp_end))
+        }
+        if tgt.global is .Some(gid) && gid.index < prog.globals.len() {
+            let g = prog.globals[gid.index]
+            s.lazy_checks.push((g.ns.clone(), g.name.clone(), file_name.clone(), sp_start, sp_end))
+        }
+    }
+}
+
+priv fn DevSession.drain_lazy(
+    mut s: DevSession
+    mut actions: Vec<Action>
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    if !s.loading.is_empty() { return .Ok(()) }
+    while !s.lazy_loads.is_empty() {
+        let Some((nm, fn_s, sp0, sp1)) = std.Vec.try_remove(mut s.lazy_loads, 0) else { break }
+        let req = light_cljs.source_provider.LoadRequest {
+            ns_name: move nm
+            requesting_ns: s.namespace()
+            requesting_file: .None
+            reload: .None
+        }
+        s.load_requests([move req], fn_s, "", sp0, sp1, true, mut actions)?
+    }
+    let checks = std.mem.replace(mut s.lazy_checks, [])
+    for i in 0..checks.len() {
+        let (ns_s, nm, fn_s, sp0, sp1) = checks[i]
+        if !s.compiler.defines(ns_s, nm) {
+            s.lazy_loads = []
+            s.lazy_checks = []
+            return .Err(light_cljs.eval_compiler.EvalDiagnostic.at("lazy target $ns_s/$nm is not defined", fn_s, "", sp0, sp1))
+        }
+    }
+    .Ok(())
+}
+
+priv fn DevSession.run_file_into(
+    mut s: DevSession
+    src: light_cljs.source_provider.SourceInput
+    mode: Mode
+    mut actions: Vec<Action>
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    s.check_source(src)?
+    let outer_has_prov = s.has_provisional
+    let outer_prov_ns = std.mem.replace(mut s.provisional_ns, "")
+    let outer_prov_vars = std.mem.replace(mut s.provisional_vars, Set.new())
+    s.has_provisional = false
+    let cursor: u64 = 0
+    let result: Result<(), light_cljs.eval_compiler.EvalDiagnostic> = .Ok(())
+    loop {
+        let next = match s.next_form(src, mut cursor) {
+            .Ok(.Some(r)) => move r
+            .Ok(.None) => break
+            .Err(e) => {
+                result = .Err(move e)
+                break
+            }
+        }
+        if s.run_form_into(next, mode, mut actions) is .Err(e) {
+            result = .Err(move e)
+            break
+        }
+    }
+    let cur_has = s.has_provisional
+    let cur_ns = std.mem.replace(mut s.provisional_ns, move outer_prov_ns)
+    let cur_vars = std.mem.replace(mut s.provisional_vars, move outer_prov_vars)
+    s.has_provisional = outer_has_prov
+    if result.is_ok() && cur_has {
+        let saved_h = s.has_provisional
+        let saved_n = std.mem.replace(mut s.provisional_ns, move cur_ns)
+        let saved_v = std.mem.replace(mut s.provisional_vars, move cur_vars)
+        s.has_provisional = true
+        s.commit_provisional()
+        s.has_provisional = saved_h
+        s.provisional_ns = move saved_n
+        s.provisional_vars = move saved_v
+    }
+    result
+}
+
+priv fn DevSession.run_two_file_into(
+    mut s: DevSession
+    expected_ns: str
+    src: light_cljs.source_provider.SourceInput
+    mut actions: Vec<Action>
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    let .Some(ch) = src.compile_half else {
+        return s.run_file_into(src, .Load, mut actions)
+    }
+    let _ = expected_ns
+    let cljc_in = light_cljs.source_provider.SourceInput.new(ch.file.clone(), ch.source.clone())
+    let rt_in = light_cljs.source_provider.SourceInput.new(src.file.clone(), src.source.clone())
+    s.run_file_into(cljc_in, .Load, mut actions)?
+    s.run_file_into(rt_in, .Load, mut actions)
+}
+
+priv fn DevSession.run_form_into(
+    mut s: DevSession
+    read: light_cljs.eval_compiler.ReadFormResult
+    mode: Mode
+    mut actions: Vec<Action>
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    let root_did = read.form.data[read.form.root.index]
+    if split_top_level_do_nsstar(read.form.arena, root_did) {
+        if read.form.arena.entries[root_did.index].kind is .List(cs) {
+            for i in 1..cs.len() {
+                let child = clone_read_form_with_sub_datum(read, cs[i])
+                s.run_form_into(child, mode, mut actions)?
+            }
+            return .Ok(())
+        }
+    }
+    if s.loading.is_empty() {
+        s.lazy_loads = []
+        s.lazy_checks = []
+    }
+    let f_name = read.file_name.clone()
+    let f_text = read.source_text.clone()
+    let res = s.compile_form_into(read, mode, mut actions)
+    if res.is_err() {
+        s.flush_warnings(f_name, f_text, mut actions)
+    }
+    res
+}
+
+priv fn DevSession.compile_form_into(
+    mut s: DevSession
+    read: light_cljs.eval_compiler.ReadFormResult
+    mode: Mode
+    mut actions: Vec<Action>
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    let top_level_ns = s.mark_ns_loaded && s.loading.is_empty() && form_head_is_any(read.form, ["ns"])
+    if top_level_ns && s.has_provisional {
+        s.commit_provisional()
+    }
+    let f_name = read.file_name.clone()
+    let f_text = read.source_text.clone()
+    let sp0 = read.span_start
+    let sp1 = read.span_end
+    // Keep a re-read copy for `analyze_one` because `directive` borrows/moves `read`.
+    let analysis_read = clone_read_form_with_sub_datum(read, read.form.data[read.form.root.index])
+    let loaded_snap = clone_str_set(s.loaded)
+    let prov_snap = clone_opt_provider(s.provider)
+    let dir_opt = s.compiler.directive(read) { req => hosted_with(loaded_snap, prov_snap, req) }?
+    s.flush_warnings(f_name, f_text, mut actions)
+    if dir_opt is .Some(dir) {
+        push_action_merging_load(mut actions, .Namespace(s.namespace()))
+        s.load_requests(dir.requests.view_of(), f_name, f_text, sp0, sp1, false, mut actions)?
+        if s.compiler.finish_directive(move dir.staged) is .Err(msg) {
+            return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(msg, f_name, f_text, sp0, sp1))
+        }
+        if top_level_ns {
+            s.has_provisional = true
+            s.provisional_ns = s.namespace()
+            s.provisional_vars = Set.new()
+        }
+        return s.drain_lazy(mut actions)
+    }
+    let (unit, prog, regs, defined, defined_macros) = s.analyze_one(analysis_read)?
+    if s.loading.is_empty() && s.has_provisional {
+        for i in 0..defined.len() {
+            if defined[i].0 == s.provisional_ns {
+                let _ = s.provisional_vars.insert(defined[i].1.clone())
+            }
+        }
+    }
+    s.flush_warnings(f_name, f_text, mut actions)
+    if !prog.lazy_targets.is_empty() && !s.loaded.contains("light.lazy") {
+        let req = light_cljs.source_provider.LoadRequest {
+            ns_name: "light.lazy"
+            requesting_ns: s.namespace()
+            requesting_file: .None
+            reload: .None
+        }
+        s.load_requests([move req], f_name, f_text, sp0, sp1, false, mut actions)?
+    }
+    s.record_lazy(prog, f_name, sp0, sp1)
+    s.drain_lazy(mut actions)?
+    for i in 0..regs.len() {
+        s.registered.insert(regs[i].ns_name.clone(), Registration.clone_reg(regs[i].reg))
+    }
+    if s.registering {
+        s.compiler.clear_touched()
+    }
+    s.pending_defined = defined
+    s.pending_macros = defined_macros
+    let act: Action = match mode {
+        .Repl => .Invoke(move unit)
+        .Load => .Load([move unit])
+    }
+    push_action_merging_load(mut actions, move act)
+    .Ok(())
+}
+
+priv fn DevSession.load_requests(
+    mut s: DevSession
+    requests: [light_cljs.source_provider.LoadRequest]
+    file_name: str
+    source_text: str
+    sp0: u64
+    sp1: u64
+    lazy: bool
+    mut actions: Vec<Action>
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    for ri in 0..requests.len() {
+        let req = requests[ri]
+        let name = req.ns_name.clone()
+        let already_in_reload_all: Option<bool> = if s.has_reload_all {
+            .Some(s.reload_all.contains(name))
+        } else {
+            .None
+        }
+        if s.loaded.contains(name) && req.reload == .None && already_in_reload_all != .Some(false) {
+            continue
+        }
+        if req.reload == .All && !s.has_reload_all {
+            s.has_reload_all = true
+            s.reload_all = Set.new()
+            let one_req = light_cljs.source_provider.LoadRequest {
+                ns_name: name.clone()
+                requesting_ns: req.requesting_ns.clone()
+                requesting_file: clone_opt_str(req.requesting_file)
+                reload: req.reload
+            }
+            let r = s.load_requests([move one_req], file_name, source_text, sp0, sp1, lazy, mut actions)
+            s.has_reload_all = false
+            s.reload_all = Set.new()
+            r?
+            continue
+        }
+        if s.has_reload_all {
+            let _ = s.reload_all.insert(name.clone())
+        }
+        let in_cycle = for ci in 0..s.loading.len() {
+            if s.loading[ci] == name { break true }
+        } else { false }
+        if in_cycle {
+            let chain = std.text.join(s.loading, " -> ")
+            return .Err(light_cljs.eval_compiler.EvalDiagnostic.at("namespace load cycle: $chain -> $name", file_name, source_text, sp0, sp1))
+        }
+        if name == "cljs.core" || name == "clojure.core" { continue }
+        let provided: Option<light_cljs.source_provider.SourceInput> = match s.provider {
+            .Some(p) => match try p.load(name) {
+                .Ok(opt) => move opt
+                .Err(err) => return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(err.message(), file_name, source_text, sp0, sp1))
+            }
+            .None => .None
+        }
+        let bundled_opt = light_cljs.compiler_libraries.source(name)
+        let src: light_cljs.source_provider.SourceInput = match (provided, bundled_opt) {
+            (.Some(p_src), _) => move p_src
+            (.None, .Some(b_src)) => light_cljs.source_provider.SourceInput.new("<builtin>/$name.cljs", b_src.clone())
+            (.None, .None) => {
+                if s.provider.is_none() {
+                    return .Err(light_cljs.eval_compiler.EvalDiagnostic.at("no source provider for $name", file_name, source_text, sp0, sp1))
+                }
+                let msg = if lazy { "lazy target namespace $name not found" } else { "missing namespace $name" }
+                return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(msg, file_name, source_text, sp0, sp1))
+            }
+        }
+        let prev_ns = s.namespace()
+        let reloading = s.loaded.contains(name)
+        let prev_file_vars: Set<str> = match s.file_vars.get_view(name) {
+            .Some(vs) => if reloading { clone_str_set(vs) } else { Set.new() }
+            .None => Set.new()
+        }
+        let saved_opt: Option<light_cljs.eval_compiler.SavedNamespaceVars> = if reloading {
+            .Some(s.compiler.take_namespace_vars(name, prev_file_vars))
+        } else {
+            .None
+        }
+        s.loading.push(name.clone())
+        s.compiler.begin_file_load(name)
+        let buffered_actions: Vec<Action> = []
+        let load_res = if reloading {
+            if src.compile_half.is_some() {
+                s.run_two_file_into(name, src, mut buffered_actions)
+            } else {
+                s.run_file_into(src, .Load, mut buffered_actions)
+            }
+        } else {
+            if src.compile_half.is_some() {
+                s.run_two_file_into(name, src, mut actions)
+            } else {
+                s.run_file_into(src, .Load, mut actions)
+            }
+        }
+        let defined = s.compiler.end_file_load()
+        let _ = std.Vec.try_remove(mut s.loading, s.loading.len() - 1)
+        if load_res.is_err() {
+            if saved_opt is .Some(sv) {
+                for bi in 0..buffered_actions.len() {
+                    if buffered_actions[bi] is .Warnings(ws) {
+                        push_action_merging_load(mut actions, .Warnings(clone_diags(ws.view_of())))
+                    }
+                }
+                s.compiler.restore_namespace_vars(name, move sv, defined, Set.new())
+                s.registered = Map.new()
+            }
+            s.compiler.set_namespace(prev_ns)
+            push_action_merging_load(mut actions, .Namespace(prev_ns))
+            return load_res
+        }
+        if saved_opt is .Some(sv) {
+            for ba in mut buffered_actions {
+                let moved = std.mem.replace(mut ba, .Namespace(""))
+                push_action_merging_load(mut actions, move moved)
+            }
+            let deleted: Vec<str> = []
+            let prev_items = prev_file_vars.items_view()
+            for pi in 0..prev_items.len() {
+                if !defined.contains(prev_items[pi]) {
+                    deleted.push(prev_items[pi].clone())
+                }
+            }
+            deleted.sort()
+            s.compiler.commit_namespace_vars(name, move sv, deleted.view_of())
+            s.compiler.sync_reader_macros(name)
+            if !deleted.is_empty() {
+                let _ = s.registered.remove(name)
+                let uvs = s.unbound_vars.remove(name) ?? Set.new()
+                for di in 0..deleted.len() { let _ = uvs.insert(deleted[di].clone()) }
+                s.unbound_vars.insert(name.clone(), move uvs)
+            }
+            if s.unbound_vars.contains(name) {
+                let uvs = s.unbound_vars.remove(name) ?? Set.new()
+                let def_items = defined.items_view()
+                for di in 0..def_items.len() { let _ = uvs.remove(def_items[di]) }
+                s.unbound_vars.insert(name.clone(), move uvs)
+            }
+            s.file_vars.insert(name.clone(), move defined)
+            if !deleted.is_empty() && s.registering {
+                let u = s.unbind_unit(name, deleted.view_of(), file_name, source_text, sp0, sp1)
+                push_action_merging_load(mut actions, .Load([move u]))
+            }
+        } else {
+            if s.unbound_vars.contains(name) {
+                let uvs = s.unbound_vars.remove(name) ?? Set.new()
+                let def_items = defined.items_view()
+                for di in 0..def_items.len() { let _ = uvs.remove(def_items[di]) }
+                s.unbound_vars.insert(name.clone(), move uvs)
+            }
+            s.file_vars.insert(name.clone(), move defined)
+        }
+        s.compiler.set_namespace(prev_ns)
+        push_action_merging_load(mut actions, .Namespace(prev_ns))
+        let _ = s.loaded.insert(move name)
+    }
+    .Ok(())
+}
+
+pub fn DevSession.form_actions(
+    mut s: DevSession
+    read: light_cljs.eval_compiler.ReadFormResult
+) -> Vec<Action> needs { std.sys.Fs } {
+    let actions: Vec<Action> = []
+    if s.run_form_into(read, .Repl, mut actions) is .Err(e) {
+        actions.push(.Error(move e))
+    }
+    actions
+}
+
+pub fn DevSession.source(
+    mut s: DevSession
+    src: light_cljs.source_provider.SourceInput
+) -> Vec<Action> needs { std.sys.Fs } {
+    let actions: Vec<Action> = []
+    if s.run_file_into(src, .Repl, mut actions) is .Err(e) {
+        actions.push(.Error(move e))
+    }
+    actions
+}
+
+pub fn DevSession.load_file(
+    mut s: DevSession
+    src: light_cljs.source_provider.SourceInput
+) -> Vec<Action> needs { std.sys.Fs } {
+    let actions: Vec<Action> = []
+    if s.run_file_into(src, .Load, mut actions) is .Err(e) {
+        actions.push(.Error(move e))
+    }
+    actions
+}
+
+pub fn DevSession.load_namespace_file(
+    mut s: DevSession
+    ns_name: str
+    src: light_cljs.source_provider.SourceInput
+) -> Vec<Action> needs { std.sys.Fs } {
+    let actions: Vec<Action> = []
+    s.compiler.set_namespace(ns_name)
+    let prev_file_vars: Set<str> = match s.file_vars.get_view(ns_name) {
+        .Some(vs) => clone_str_set(vs)
+        .None => Set.new()
+    }
+    let saved_vars = s.compiler.take_namespace_vars(ns_name, prev_file_vars)
+    s.compiler.begin_file_load(ns_name)
+    let prev_reg = s.registering
+    s.registering = false
+    let res = if src.compile_half.is_some() {
+        s.run_two_file_into(ns_name, src, mut actions)
+    } else {
+        s.run_file_into(src, .Load, mut actions)
+    }
+    s.registering = prev_reg
+    let defined = s.compiler.end_file_load()
+    if res is .Err(e) {
+        s.compiler.restore_namespace_vars(ns_name, move saved_vars, defined, Set.new())
+        actions.push(.Error(move e))
+    } else {
+        let deleted: Vec<str> = []
+        let prev_items = prev_file_vars.items_view()
+        for i in 0..prev_items.len() {
+            if !defined.contains(prev_items[i]) {
+                deleted.push(prev_items[i].clone())
+            }
+        }
+        deleted.sort()
+        s.compiler.commit_namespace_vars(ns_name, move saved_vars, deleted.view_of())
+        s.compiler.sync_reader_macros(ns_name)
+        if !deleted.is_empty() {
+            let _ = s.registered.remove(ns_name)
+            let uvs = s.unbound_vars.remove(ns_name) ?? Set.new()
+            for i in 0..deleted.len() { let _ = uvs.insert(deleted[i].clone()) }
+            s.unbound_vars.insert(ns_name.clone(), move uvs)
+        }
+        if s.unbound_vars.contains(ns_name) {
+            let uvs = s.unbound_vars.remove(ns_name) ?? Set.new()
+            let def_items = defined.items_view()
+            for i in 0..def_items.len() { let _ = uvs.remove(def_items[i]) }
+            s.unbound_vars.insert(ns_name.clone(), move uvs)
+        }
+        s.file_vars.insert(ns_name.clone(), move defined)
+    }
+    actions
+}
+
+pub fn DevSession.forget_registrations(mut s: DevSession) {
+    s.registered = Map.new()
+}
+
+pub fn DevSession.last_defined_pairs(s: DevSession) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(s.pending_defined.len())
+    for i in 0..s.pending_defined.len() {
+        out.push((s.pending_defined[i].0.clone(), s.pending_defined[i].1.clone()))
+    }
+    out
+}
+
+pub fn script(actions: [Action]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..actions.len() {
+        match actions[i] {
+            .Namespace(name) => {
+                out.push_str("(rt => { rt.core.currentNs = rt.core.createNs(rt.symbol(null, ")
+                light_cljs.source_map.json_string_into(mut out, name)
+                out.push_str(")); })(globalThis.__lightRuntime$$LKEY);\n")
+            }
+            .Load(units) => {
+                let ui: u64 = 0
+                while ui < units.len() {
+                    let ns_name = units[ui].ns_name
+                    let end = ui + 1
+                    while end < units.len() && units[end].ns_name == ns_name {
+                        end += 1
+                    }
+                    out.push_str("globalThis.__lightDev$$LKEY.define(")
+                    light_cljs.source_map.json_string_into(mut out, ns_name)
+                    out.push_str(", [], ((__lightInteractiveRuntime) => {\n")
+                    for j in ui..end {
+                        if j + 1 == end {
+                            out.push_str("  return (")
+                        } else {
+                            out.push_str("  (")
+                        }
+                        out.push_str(units[j].js)
+                        out.push_str(")(__lightInteractiveRuntime);\n")
+                    }
+                    out.push_str("}));\n")
+                    ui = end
+                }
+            }
+            .Invoke(unit) => {
+                out.push_byte('(')
+                out.push_str(unit.js)
+                out.push_str(")(globalThis.__lightRuntime$$LKEY);\n")
+            }
+            .Warnings(_) => ()
+            .Error(err) => {
+                out.push_str("throw new Error(")
+                light_cljs.source_map.json_string_into(mut out, err.format())
+                out.push_str(");\n")
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn json_list_into(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        light_cljs.source_map.json_string_into(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn count_newlines(s: str) -> u32 {
+    let n: u32 = 0
+    let bs: [u8] = s
+    for b in bs {
+        if b == '\n' { n += 1 }
+    }
+    n
+}
+
+pub fn namespace_unit(
+    s: DevSession
+    ns_name: str
+    reqs: [str]
+    registered: [str]
+    units: [Unit]
+    value: bool
+    url_fn: (str) -> str
+) -> (light_cljs.dev_build.DevFile, light_cljs.dev_build.DevFile) {
+    let file = light_cljs.dev_build.unit_file(ns_name)
+    let map_name = "$file.map"
+    let prelude = light_cljs.emitter.interactive_prelude()
+    let prelude_lines = count_newlines(prelude)
+    let texts: Vec<str> = Vec.with_capacity(units.len())
+    let stmts: Vec<str> = Vec.with_capacity(units.len())
+    let all_stmts = true
+    for i in 0..units.len() {
+        let t = strip_source_url(units[i].js)
+        if t.starts_with(prelude) && t.ends_with(light_cljs.emitter.INTERACTIVE_CLOSE) {
+            let body_end = t.len() - light_cljs.emitter.INTERACTIVE_CLOSE.len()
+            stmts.push(t[prelude.len()..body_end].clone())
+        } else {
+            all_stmts = false
+        }
+        texts.push(move t)
+    }
+    let head = std.bytes.Bytes.new()
+    head.push_str("globalThis.__lightDev$$LKEY.define(")
+    light_cljs.source_map.json_string_into(mut head, ns_name)
+    head.push_str(", ")
+    json_list_into(mut head, reqs)
+    head.push_str(", (")
+    let setup = std.bytes.Bytes.new()
+    setup.push_str(s.registration(registered))
+    setup.push_str(s.unbinds(ns_name))
+    setup.push_str("  rt.core.currentNs = rt.core.createNs(rt.symbol(null, ")
+    light_cljs.source_map.json_string_into(mut setup, ns_name)
+    setup.push_str("));\n")
+    let setup_s = setup.to_str() ?? ""
+    if all_stmts {
+        head.push_str(prelude)
+        head.push_str(setup_s)
+    } else {
+        head.push_str("(__lightInteractiveRuntime) => {\n  ((rt) => {\n")
+        head.push_str(setup_s)
+        head.push_str("})(__lightInteractiveRuntime);\n")
+    }
+    let mt = light_cljs.source_map.MappedText.new()
+    mt.push_str(head.to_str() ?? "")
+    let src_names: Vec<str> = []
+    let src_texts: Vec<str> = []
+    for i in 0..units.len() {
+        let returns = value && (i + 1 == units.len())
+        let s_name = units[i].file
+        let at_opt: Option<u64> = .None
+        for si in 0..src_names.len() {
+            if src_names[si] == s_name {
+                at_opt = .Some(si)
+                break
+            }
+        }
+        let at = match at_opt {
+            .Some(idx) => idx
+            .None => {
+                let idx = src_names.len()
+                src_names.push(s_name.clone())
+                src_texts.push(units[i].source_text.clone())
+                idx
+            }
+        }
+        mt.push_str(if returns { "  return (" } else { "  (" })
+        if all_stmts {
+            mt.push_str("() => {\n")
+            if units[i].has_mapping {
+                mt.push_mapped_lines(stmts[i], units[i].mapping, [at], prelude_lines)
+            } else {
+                mt.push_str(stmts[i])
+            }
+            mt.push_str("})();\n")
+        } else {
+            if units[i].has_mapping {
+                mt.push_mapped(texts[i], units[i].mapping, [at])
+            } else {
+                mt.push_str(texts[i])
+            }
+            mt.push_str(")(__lightInteractiveRuntime);\n")
+        }
+    }
+    if !value || units.is_empty() {
+        mt.push_str("  return null;\n")
+    }
+    let close = std.bytes.Bytes.new()
+    close.push_str("), ")
+    let defined = s.file_vars_sorted(ns_name)
+    json_list_into(mut close, defined.view_of())
+    close.push_str(");\n")
+    if all_stmts {
+        mt.push_str(light_cljs.emitter.INTERACTIVE_CLOSE)
+    } else {
+        mt.push_str("}")
+    }
+    mt.push_str(close.to_str() ?? "")
+    let mapping = mt.mapping
+    let out_text = s.page_key.units().apply_mapped(mt.text.to_str() ?? "", mut mapping)
+    let sm_files: Vec<light_cljs.source_map.SourceFile> = Vec.with_capacity(src_names.len())
+    for i in 0..src_names.len() {
+        sm_files.push(light_cljs.source_map.SourceFile {
+            url: url_fn(src_names[i])
+            text: src_texts[i].clone()
+        })
+    }
+    let map_json = mapping.to_json(.Some(file.clone()), sm_files.view_of(), false)
+    let js_final = "$out_text//# sourceMappingURL=$map_name\n"
+    (
+        light_cljs.dev_build.DevFile { name: file, text: move js_final },
+        light_cljs.dev_build.DevFile { name: map_name, text: move map_json }
+    )
+}
+
+pub fn run_dev2_smoke_cmd() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = DevSessionOptions.default_options()
+    let s = DevSession.new(move opts)
+    let wm: u8 = if s.warning_mode() { 1 } else { 0 }
+    let src = light_cljs.source_provider.SourceInput.new("demo/smoke.cljs", "(ns demo.smoke)\n(def x 1)\n")
+    let acts = s.source(src)
+    let scr = script(acts.view_of())
+    let out = "wm=$wm len=${scr.len()}\n"
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}

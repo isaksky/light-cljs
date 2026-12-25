@@ -203,7 +203,9 @@ pub fn load_message(
     flags: LoadMsgFlags,
     units: [light_cljs.dev_server_util.LoadUnit],
     before_load: [light_cljs.dev_build.DevHook],
-    after_load: [light_cljs.dev_build.DevHook]
+    after_load: [light_cljs.dev_build.DevHook],
+    once: [str],
+    always: [str]
 ) -> str {
     let out = std.bytes.Bytes.new()
     let r_str = if flags.replay { "true" } else { "false" }
@@ -224,7 +226,11 @@ pub fn load_message(
     json_hooks_into(mut out, before_load)
     out.push_str(",\"after-load\":")
     json_hooks_into(mut out, after_load)
-    out.push_str(",\"once\":[],\"always\":[],\"dependents\":")
+    out.push_str(",\"once\":")
+    json_names_into(mut out, once)
+    out.push_str(",\"always\":")
+    json_names_into(mut out, always)
+    out.push_str(",\"dependents\":")
     out.push_str(if flags.dependents { "true" } else { "false" })
     out.push_byte('}')
     out.to_str() ?? "{}"
@@ -378,6 +384,8 @@ pub struct MountState {
     pub units: Vec<light_cljs.dev_server_util.LoadUnit>
     pub before_load: Vec<light_cljs.dev_build.DevHook>
     pub after_load: Vec<light_cljs.dev_build.DevHook>
+    pub once: Vec<str>
+    pub always: Vec<str>
     pub dependents: bool
     pub diagnostics: Vec<str>
     pub bundle_step: u64
@@ -411,6 +419,8 @@ pub fn MountState.new(
         units: []
         before_load: []
         after_load: []
+        once: []
+        always: []
         dependents
         diagnostics: []
         bundle_step: 0
@@ -864,65 +874,17 @@ pub fn DevServerState.set_initial_build_on(
     st.mounts[mid].dependents = dependents
 }
 
-priv fn reqs_equal(a: [str], b: [str]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
-}
-
-priv fn load_unit_clone(u: light_cljs.dev_server_util.LoadUnit) -> light_cljs.dev_server_util.LoadUnit {
-    let reqs: Vec<str> = Vec.with_capacity(u.reqs.len())
-    for i in 0..u.reqs.len() { reqs.push(u.reqs[i].clone()) }
-    light_cljs.dev_server_util.LoadUnit {
-        ns_name: u.ns_name.clone()
-        file: u.file.clone()
-        js: u.js.clone()
-        reqs: move reqs
-    }
-}
-
-priv fn changed_units(
-    prev: [light_cljs.dev_server_util.LoadUnit],
-    next: [light_cljs.dev_server_util.LoadUnit]
-) -> Vec<light_cljs.dev_server_util.LoadUnit> {
-    let out: Vec<light_cljs.dev_server_util.LoadUnit> = []
-    if prev.is_empty() {
-        for i in 0..next.len() { out.push(load_unit_clone(next[i])) }
-        return out
-    }
-    for i in 0..next.len() {
-        let nu = next[i]
-        let found_same = false
-        for j in 0..prev.len() {
-            let pu = prev[j]
-            if pu.ns_name == nu.ns_name {
-                if pu.js == nu.js && reqs_equal(pu.reqs.view_of(), nu.reqs.view_of()) {
-                    found_same = true
-                }
-                break
-            }
-        }
-        if !found_same {
-            out.push(load_unit_clone(nu))
-        }
-    }
-    if out.is_empty() {
-        for i in 0..next.len() { out.push(load_unit_clone(next[i])) }
-    }
-    out
-}
-
-pub fn DevServerState.publish_build_on(
+pub fn DevServerState.publish_step_on(
     mut st: DevServerState,
     mid: u64,
+    move delta: Vec<light_cljs.dev_server_util.LoadUnit>,
     move units: Vec<light_cljs.dev_server_util.LoadUnit>,
     move before_load: Vec<light_cljs.dev_build.DevHook>,
     move after_load: Vec<light_cljs.dev_build.DevHook>,
+    move once: Vec<str>,
+    move always: Vec<str>,
     dependents: bool
 ) {
-    let delta = changed_units(st.mounts[mid].units.view_of(), units.view_of())
     st.mounts[mid].step += 1
     st.mounts[mid].diagnostics.clear()
     st.mounts[mid].has_bundle = false
@@ -930,13 +892,17 @@ pub fn DevServerState.publish_build_on(
     st.mounts[mid].units = move units
     st.mounts[mid].before_load = move before_load
     st.mounts[mid].after_load = move after_load
+    st.mounts[mid].once = move once
+    st.mounts[mid].always = move always
     st.mounts[mid].dependents = dependents
     let msg = load_message(
         st.mounts[mid].step,
         LoadMsgFlags { replay: false, dependents: st.mounts[mid].dependents },
         delta.view_of(),
         st.mounts[mid].before_load.view_of(),
-        st.mounts[mid].after_load.view_of()
+        st.mounts[mid].after_load.view_of(),
+        st.mounts[mid].once.view_of(),
+        st.mounts[mid].always.view_of()
     )
     push_event_on(mut st, mid, light_cljs.dev_server_util.format_sse(msg))
 }
@@ -2155,7 +2121,7 @@ priv fn sse_stream_task(
             buf.push_str(light_cljs.dev_server_util.format_sse("{\"op\":\"hello\",\"runtime\":\"$my_rid\"}"))
             if !m.units.is_empty() {
                 buf.push_str(light_cljs.dev_server_util.format_sse(
-                    load_message(m.step, LoadMsgFlags { replay: true, dependents: m.dependents }, m.units.view_of(), m.before_load.view_of(), m.after_load.view_of())
+                    load_message(m.step, LoadMsgFlags { replay: true, dependents: m.dependents }, m.units.view_of(), m.before_load.view_of(), m.after_load.view_of(), m.once.view_of(), m.always.view_of())
                 ))
             }
             for i in 0..m.diagnostics.len() {
@@ -2463,6 +2429,7 @@ pub fn serve_loop(
     listener_raw: i32,
     nrepl_listener_raw: Option<i32>,
     move shared: std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    move notify: std.sync.Shared<std.sync.Mutex<NotifyHub>>,
     source_roots: [str]
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     shared.with_mutex { mut st =>
@@ -2493,7 +2460,6 @@ pub fn serve_loop(
         }
         .Err(_) => .None
     }
-    let notify = std.sync.Shared.new_mutex(NotifyHub.new())
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
     scope {
         let bg_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()

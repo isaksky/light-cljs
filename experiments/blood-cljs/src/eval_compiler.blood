@@ -1405,6 +1405,15 @@ pub fn InteractiveCompiler.adopt_program(mut c: InteractiveCompiler, prog: light
             }
         }
     }
+    let rkeys = retained.reader_contexts.keys_view()
+    for ki in 0..rkeys.len() {
+        let rns = rkeys[ki]
+        if retained.reader_contexts.get_view(rns) is .Some(rctx) {
+            for mi in 0..rctx.macros.len() {
+                let _ = c.state.macro_host.macros.insert("$rns/${rctx.macros[mi]}")
+            }
+        }
+    }
     c.state.macro_host.queue_program_defs(prog, c.manifest, c.terse)
     c.state.globals = move new_state_globals
     c.state.namespaces = move new_ns

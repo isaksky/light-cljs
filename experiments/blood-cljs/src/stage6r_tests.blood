@@ -63,8 +63,9 @@ test "stage6r dev_server mount routing and Connection.bind" {
                         )
                         st.set_mount_on(0, .Some("app"))
                         let shared = std.sync.Shared.new_mutex(move st)
+                        let notify = std.sync.Shared.new_mutex(light_cljs.dev_server.NotifyHub.new())
                         scope {
-                            let srv = fork { light_cljs.dev_server.serve_loop(lraw, .None, shared.share(), []) }
+                            let srv = fork { light_cljs.dev_server.serve_loop(lraw, .None, shared.share(), notify.share(), []) }
 
                             let r_redir = http_get(port, "/app")
                             assert r_redir.starts_with("HTTP/1.1 301 Moved Permanently")
@@ -79,6 +80,7 @@ test "stage6r dev_server mount routing and Connection.bind" {
                                 .Err(_) => {
                                     shared.with_mutex { mut s => s.stopped = true }
                                     srv.join_ok()
+                                    std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
                                     std.sync.Shared.release_mutex(move shared)
                                     tmp.close_quiet()
                                     assert false
@@ -98,6 +100,7 @@ test "stage6r dev_server mount routing and Connection.bind" {
 
                             shared.with_mutex { mut s => s.stopped = true }
                             srv.join_ok()
+                            std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
                             std.sync.Shared.release_mutex(move shared)
                         }
                         tmp.close_quiet()

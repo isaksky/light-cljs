@@ -18,7 +18,7 @@
 (let [rust-exe (str (fs/absolutize "target/release/examples/blood_stage6_dev1_oracle"))
       rust-src (str (fs/absolutize "examples/blood_stage6_dev1_oracle.rs"))]
   (when (or (not (fs/exists? rust-exe))
-            (> (fs/last-modified-time rust-src) (fs/last-modified-time rust-exe)))
+            (> (.toMillis (fs/last-modified-time rust-src)) (.toMillis (fs/last-modified-time rust-exe))))
     (let [r (p/shell {:out :string :err :string}
                      "cargo" "build" "--release" "--example" "blood_stage6_dev1_oracle")]
       (when (not= 0 (:exit r))

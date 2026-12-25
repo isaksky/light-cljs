@@ -28,7 +28,7 @@ test "stage6q1 content_type, etag, parse_segments, and load_message" {
     let units: [light_cljs.dev_server_util.LoadUnit] = [
         light_cljs.dev_server_util.LoadUnit { ns_name: "demo.app", file: "demo.app.js", js: "console.log(1);", reqs: ["demo.util"] }
     ]
-    let msg = light_cljs.dev_server.load_message(2, light_cljs.dev_server.LoadMsgFlags { replay: false, dependents: false }, units, [], [])
+    let msg = light_cljs.dev_server.load_message(2, light_cljs.dev_server.LoadMsgFlags { replay: false, dependents: false }, units, [], [], [], [])
     assert msg == "{\"op\":\"load\",\"step\":2,\"replay\":false,\"units\":[{\"namespace\":\"demo.app\",\"file\":\"demo.app.js\",\"js\":\"console.log(1);\",\"requires\":[\"demo.util\"]}],\"before-load\":[],\"after-load\":[],\"once\":[],\"always\":[],\"dependents\":false}"
 
     let ds = light_cljs.dev_server.DevServerState.new("/tmp", "demo.app", [], light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: false })
@@ -44,12 +44,17 @@ test "stage6q1 content_type, etag, parse_segments, and load_message" {
     )
     assert ds.mounts[0].step == 0
     assert ds.mounts[0].events.is_empty()
-    ds.publish_build_on(
+    ds.publish_step_on(
         0,
+        [
+            light_cljs.dev_server_util.LoadUnit { ns_name: "demo.util", file: "demo.util.js", js: "u2", reqs: [] }
+        ],
         [
             light_cljs.dev_server_util.LoadUnit { ns_name: "demo.util", file: "demo.util.js", js: "u2", reqs: [] }
             light_cljs.dev_server_util.LoadUnit { ns_name: "demo.app", file: "demo.app.js", js: "a1", reqs: ["demo.util"] }
         ],
+        [],
+        [],
         [],
         [],
         false
@@ -72,7 +77,7 @@ test "stage6q1 scan_roots and diff_stamps detect changes" {
         let f2 = std.path.join_in(std.path.host_flavor(), d, "b.cljs")
         std.sys.write_text(f2, "(ns b)") catch { std.sys.IoError { .. } => { assert false; return } }
         let s1 = light_cljs.dev_watch.scan_roots([d.clone()])
-        let diff = light_cljs.dev_watch.diff_stamps(s0, s1)
+        let (diff, _) = light_cljs.dev_watch.diff_stamps(s0, s1)
         assert diff.len() == 1
         assert diff[0] == f2
         tmp.close_quiet()
@@ -118,8 +123,9 @@ test "stage6q1 live dev_server serves index, 304, bundle, 404, 405, and /repl" {
                         )
                         assert st.mounts[0].step == 0
                         let shared = std.sync.Shared.new_mutex(move st)
+                        let notify = std.sync.Shared.new_mutex(light_cljs.dev_server.NotifyHub.new())
                         scope {
-                            let t = fork { light_cljs.dev_server.serve_loop(listener, .None, shared.share(), []) }
+                            let t = fork { light_cljs.dev_server.serve_loop(listener, .None, shared.share(), notify.share(), []) }
                             let r_idx = http_roundtrip(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
                             assert r_idx.starts_with("HTTP/1.1 200 OK")
                             assert r_idx.contains("light-cljs dev build: console")
@@ -151,6 +157,7 @@ test "stage6q1 live dev_server serves index, 304, bundle, 404, 405, and /repl" {
 
                             shared.with_mutex { mut s => s.stopped = true }
                             t.join_ok()
+                            std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
                             std.sync.Shared.release_mutex(move shared)
                         }
                         tmp.close_quiet()

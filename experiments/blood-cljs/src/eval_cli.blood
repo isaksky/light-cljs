@@ -697,6 +697,9 @@ pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio, std
     if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev1_oracle" {
         return light_cljs.eval_compiler.run_dev1_oracle_cmd(args.view_of())
     }
+    if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev2_oracle" {
+        return light_cljs.dev_session.run_dev2_smoke_cmd()
+    }
     let start: u64 = if repl { 1 } else { 0 }
     let rest: Vec<str> = []
     for i in start..args.len() { rest.push(args[i].clone()) }
