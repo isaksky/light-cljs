@@ -1,0 +1,937 @@
+namespace light_cljs.config_cli
+
+// Port of `compile ID...`, `release ID...`, and `--print-config` from `src/config_cli.rs`.
+
+priv struct CmdError {
+    msg: str
+}
+
+priv fn eprintln(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn write_stdout_str(s: str) -> u8 needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    try {
+        std.sys.Stdio.write_out(b)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn fail_words(words: str, msg: str) -> CmdError {
+    CmdError { msg: "light-cljs $words: $msg" }
+}
+
+priv fn env_lookup(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+priv fn defined_builds(cf: light_cljs.config_file.ConfigFile) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..cf.builds.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_byte(':')
+        out.push_str(cf.builds[i].name)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn discover_config(words: str) -> (str, light_cljs.config_file.ConfigFile) needs { std.sys.Env, std.sys.Fs } fails { CmdError } {
+    let start = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => fail fail_words(words, kind.message())
+    }
+    let .Some(path) = light_cljs.config_file.ConfigFile.discover(start) else {
+        fail fail_words(words, "no ${light_cljs.config_file.FILE_NAME} in $start or any parent directory; create one (docs/build-configuration.md)")
+    }
+    let cf = light_cljs.config_file.ConfigFile.read(path, { nm => env_lookup(nm) }) catch {
+        err => fail fail_words(words, err.format())
+    }
+    (move path, move cf)
+}
+
+pub fn run_missing_build_id(cmd: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let start = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => {
+            eprintln("light-cljs $cmd: ${kind.message()}")
+            return 1
+        }
+    }
+    let .Some(path) = light_cljs.config_file.ConfigFile.discover(start) else {
+        eprintln("light-cljs $cmd: no ${light_cljs.config_file.FILE_NAME} in $start or any parent directory; create one (docs/build-configuration.md); or pass --entry NAMESPACE for a flag-defined build")
+        return 1
+    }
+    let cf = light_cljs.config_file.ConfigFile.read(path, { nm => env_lookup(nm) }) catch {
+        err => {
+            eprintln("light-cljs $cmd: ${err.format()}")
+            return 1
+        }
+    }
+    eprintln("light-cljs $cmd: requires one or more build ids (or --entry NAMESPACE); $path defines ${defined_builds(cf)}")
+    1
+}
+
+priv fn find_build(cf: light_cljs.config_file.ConfigFile, path: str, id: str, words: str) -> light_cljs.config_file.BuildId fails { CmdError } {
+    let name = if id.starts_with(":") {
+        let ib: [u8] = id
+        let stripped_res = try std.text.from_utf8_slice(ib[1..ib.len()])
+        if stripped_res is .Ok(v) { move v } else { "" }
+    } else {
+        id.clone()
+    }
+    match cf.find_build(name) {
+        .Some(bid) => bid
+        .None => {
+            let names = defined_builds(cf)
+            match cf.suggest_build(name) {
+                .Some(sugg) => fail fail_words(words, "$path defines no build :$name; did you mean :$sugg? Its builds are $names")
+                .None => fail fail_words(words, "$path defines no build :$name; its builds are $names")
+            }
+        }
+    }
+}
+
+priv fn is_watch_flag(flag: str) -> bool {
+    flag == "--serve" || flag == "--serve-host" || flag == "--nrepl" || flag == "--no-nrepl" || flag == "--poll-ms" || flag == "--reload-dependents"
+}
+
+priv fn is_release_flag(flag: str) -> bool {
+    flag == "--optimize" || flag == "--size-report" || flag == "--pseudo-names" || flag == "--runtime-key" || flag == "--define" || flag == "--checked-arrays-warn" || flag == "--checked-arrays-error"
+}
+
+priv fn is_output_flag(flag: str) -> bool {
+    flag == "--esm" || flag == "--source-map" || flag == "--source-map-inline" || flag == "--source-map-include-sources"
+}
+
+priv fn is_valued_flag(flag: str) -> bool {
+    flag == "--init-fn" || flag == "--export" || flag == "--entry" || flag == "--out-dir"
+        || flag == "--deps-file" || flag == "--deps-alias" || flag == "--source-map"
+        || flag == "--optimize" || flag == "--runtime-key" || flag == "--define"
+        || flag == "--serve" || flag == "--serve-host" || flag == "--nrepl" || flag == "--poll-ms"
+}
+
+priv fn refused_flag(words: str, flag: str, args: [str], mut i: u64, msg: str) -> CmdError {
+    let quoted = "$words $flag"
+    if is_valued_flag(flag) && i < args.len() {
+        quoted = "$quoted ${args[i]}"
+        i += 1
+    }
+    fail_words(quoted, msg)
+}
+
+priv fn next_val(args: [str], mut i: u64, words: str, msg: str) -> str fails { CmdError } {
+    if i >= args.len() { fail fail_words(words, msg) }
+    let v = args[i].clone()
+    i += 1
+    v
+}
+
+priv fn parse_pos_u64(flag: str, raw: str, words: str) -> u64 fails { CmdError } {
+    let n = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => fail fail_words(words, "$flag requires a positive integer, got $raw")
+        std.Overflow { .. } => fail fail_words(words, "$flag requires a positive integer, got $raw")
+    }
+    if n == 0 { fail fail_words(words, "$flag requires a positive integer, got $raw") }
+    n
+}
+
+priv fn split_once_eq(s: str) -> Option<(str, str)> {
+    let sb: [u8] = s
+    for i in 0..sb.len() {
+        if sb[i] == '=' {
+            let l = std.text.from_utf8_slice(sb[0..i]) catch { std.Malformed { .. } => return .None }
+            let r = std.text.from_utf8_slice(sb[(i + 1)..sb.len()]) catch { std.Malformed { .. } => return .None }
+            return .Some((move l, move r))
+        }
+    }
+    .None
+}
+
+priv fn define_name(text: str) -> str {
+    match split_once_eq(text) {
+        .Some((nm, _)) => move nm
+        .None => text.clone()
+    }
+}
+
+priv struct CmdFlags {
+    roots: Vec<str>
+    out_dir: Option<str>
+    module: light_cljs.module.Module
+    optimize_set: bool
+    level: light_cljs.opt_level.OptimizationLevel
+    size_report: bool
+    pseudo_names: bool
+    runtime_key: Option<str>
+    defines: Vec<str>
+    elide_asserts: Option<bool>
+    load_tests: Option<bool>
+    warnings: bool
+    checked_arrays: light_cljs.ir.CheckedArrays
+    has_checked_arrays: bool
+    macro_memory_limit: Option<u64>
+    configuration: light_cljs.build_config.BuildConfiguration
+    cache_dir: Option<str>
+    no_cache: bool
+    cache_blockers: Vec<str>
+    cache_retention: Option<u64>
+    jobs_set: bool
+    jobs: light_cljs.scheduler.Slots
+    merges: Vec<str>
+    print: bool
+}
+
+priv fn CmdFlags.empty() -> CmdFlags {
+    CmdFlags {
+        roots: [],
+        out_dir: .None,
+        module: light_cljs.module.Module.empty(),
+        optimize_set: false,
+        level: .Prepare,
+        size_report: false,
+        pseudo_names: false,
+        runtime_key: .None,
+        defines: [],
+        elide_asserts: .None,
+        load_tests: .None,
+        warnings: false,
+        checked_arrays: .Off,
+        has_checked_arrays: false,
+        macro_memory_limit: .None,
+        configuration: light_cljs.build_config.BuildConfiguration.new(),
+        cache_dir: .None,
+        no_cache: false,
+        cache_blockers: [],
+        cache_retention: .None,
+        jobs_set: false,
+        jobs: light_cljs.scheduler.SLOTS_ONE,
+        merges: [],
+        print: false
+    }
+}
+
+priv fn replaces_dirs(f: CmdFlags) -> bool {
+    f.out_dir.is_some() || !f.roots.is_empty() || f.cache_dir.is_some() || f.no_cache
+}
+
+priv fn parse_cmd_flags(cmd: str, release: bool, builds_len: u64, args: [str], start: u64, words: str) -> CmdFlags fails { CmdError } {
+    let f = CmdFlags.empty()
+    let writes = if release {
+        "release writes a chunked build into :output-dir, as --out-dir does: ES modules without source maps"
+    } else {
+        "compile writes the dev build into :output-dir with a source map per namespace"
+    }
+    let i = start
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--config-merge" {
+            f.merges.push(next_val(args, mut i, words, "--config-merge requires EDN text starting with { or a file path")?)
+        } else if (flag == "--entry" || flag == "--init-fn" || flag == "--export" || flag == "--out-dir") && builds_len > 1 {
+            fail refused_flag(words, flag, args, mut i, "--entry and --out-dir name one build's entry and directory; give one build id")
+        } else if is_output_flag(flag) {
+            fail refused_flag(words, flag, args, mut i, "$writes; it takes no $flag")
+        } else if is_watch_flag(flag) {
+            fail refused_flag(words, flag, args, mut i, "$flag is a flag of light-cljs watch, which serves and watches the build; $cmd builds once")
+        } else if flag == "--reloadable" {
+            fail refused_flag(words, flag, args, mut i, "the command chooses the build: compile writes the dev build and release the optimized chunks; give no --reloadable")
+        } else if !release && is_release_flag(flag) {
+            fail refused_flag(words, flag, args, mut i, "$flag applies to release builds; $cmd writes the dev build at none semantics")
+        } else if flag == "--warnings" {
+            f.warnings = true
+        } else if flag == "--print-config" {
+            f.print = true
+        } else if flag == "--checked-arrays-warn" {
+            f.checked_arrays = .Warn
+            f.has_checked_arrays = true
+        } else if flag == "--checked-arrays-error" {
+            f.checked_arrays = .Error
+            f.has_checked_arrays = true
+        } else if flag == "--entry" {
+            f.module.entries.push(next_val(args, mut i, words, "--entry requires a namespace")?)
+        } else if flag == "--init-fn" {
+            if f.module.has_init_fn { fail fail_words(words, "--init-fn may only be specified once") }
+            f.module.has_init_fn = true
+            f.module.init_fn = next_val(args, mut i, words, "--init-fn requires NS/FN")?
+        } else if flag == "--export" {
+            let v = next_val(args, mut i, words, "--export requires NAME=NS/VAR")?
+            let .Some((nm, target)) = split_once_eq(v) else { fail fail_words(words, "--export requires NAME=NS/VAR") }
+            f.module.exports.push((move nm, move target))
+        } else if flag == "--source-paths" {
+            f.roots.push(next_val(args, mut i, words, "--source-paths requires a directory")?)
+        } else if flag == "--out-dir" {
+            f.out_dir = .Some(next_val(args, mut i, words, "--out-dir requires a directory")?)
+        } else if flag == "--optimize" {
+            let raw = next_val(args, mut i, words, "--optimize requires a level: none, prepare or advanced")?
+            let .Some(lv) = light_cljs.compile_cli.parse_opt_level(raw) else {
+                fail fail_words(words, "invalid optimization level $raw: expected none, prepare or advanced")
+            }
+            f.level = lv
+            f.optimize_set = true
+        } else if flag == "--size-report" {
+            f.size_report = true
+        } else if flag == "--pseudo-names" {
+            f.pseudo_names = true
+        } else if flag == "--runtime-key" {
+            let k = next_val(args, mut i, words, "--runtime-key requires a string")?
+            if k.is_empty() { fail fail_words(words, "--runtime-key requires a nonempty string") }
+            f.runtime_key = .Some(move k)
+        } else if flag == "--define" {
+            f.defines.push(next_val(args, mut i, words, "--define requires NS/NAME=VALUE")?)
+        } else if flag == "--elide-asserts" {
+            f.elide_asserts = .Some(true)
+        } else if flag == "--no-elide-asserts" {
+            f.elide_asserts = .Some(false)
+        } else if flag == "--load-tests" {
+            f.load_tests = .Some(true)
+        } else if flag == "--no-load-tests" {
+            f.load_tests = .Some(false)
+        } else if flag == "--macro-memory-limit" {
+            let raw = next_val(args, mut i, words, "--macro-memory-limit requires a number")?
+            f.macro_memory_limit = .Some(parse_pos_u64("--macro-memory-limit", raw, words)?)
+        } else if flag == "--config" {
+            let raw = next_val(args, mut i, words, "--config requires KEY=EDN")?
+            f.configuration.insert_text(raw) catch {
+                err => fail fail_words(words, "--config $raw: ${err.msg}")
+            }
+        } else if flag == "--cache-dir" {
+            f.cache_dir = .Some(next_val(args, mut i, words, "--cache-dir requires a directory")?)
+        } else if flag == "--no-cache" {
+            f.no_cache = true
+        } else if flag == "--cache-blocker" {
+            f.cache_blockers.push(next_val(args, mut i, words, "--cache-blocker requires a namespace")?)
+        } else if flag == "--cache-retention" {
+            let raw = next_val(args, mut i, words, "--cache-retention requires a number")?
+            f.cache_retention = .Some(parse_pos_u64("--cache-retention", raw, words)?)
+        } else if flag == "--jobs" {
+            let raw = next_val(args, mut i, words, "--jobs requires a number")?
+            let n = parse_pos_u64("--jobs", raw, words)?
+            f.jobs = light_cljs.scheduler.Slots.new(n) ?? light_cljs.scheduler.SLOTS_ONE
+            f.jobs_set = true
+        } else {
+            fail fail_words(words, "$flag is not a flag of $cmd; see light-cljs --help")
+        }
+    }
+    for di in 0..f.defines.len() {
+        let nm = define_name(f.defines[di])
+        for prev in 0..di {
+            if define_name(f.defines[prev]) == nm {
+                fail fail_words(words, "--define ${f.defines[di]}: the define $nm is given twice")
+            }
+        }
+    }
+    if f.no_cache && f.cache_dir.is_some() {
+        fail fail_words(words, "--no-cache and --cache-dir exclude each other")
+    }
+    f
+}
+
+priv fn setting_str(s: light_cljs.config_file.BuildSettings, st: light_cljs.config_file.Setting) -> Option<str> {
+    match s.get(st) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+priv fn setting_bool(s: light_cljs.config_file.BuildSettings, st: light_cljs.config_file.Setting) -> bool {
+    match s.get(st) {
+        .Some(v) => match v.kind {
+            .Boolean(b) => b
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn setting_kw(s: light_cljs.config_file.BuildSettings, st: light_cljs.config_file.Setting) -> Option<str> {
+    match s.get(st) {
+        .Some(v) => v.as_keyword()
+        .None => .None
+    }
+}
+
+priv fn setting_count(s: light_cljs.config_file.BuildSettings, st: light_cljs.config_file.Setting) -> Option<u64> {
+    let .Some(sl) = s.slot(st) else { return .None }
+    if sl.value.source == .Default { return .None }
+    match sl.value.kind {
+        .Number { text, .. } => try std.num.parse_u64(text)
+        _ => .None
+    }
+}
+
+priv fn module_from_settings(s: light_cljs.config_file.BuildSettings, f: CmdFlags) -> light_cljs.module.Module {
+    let entries: Vec<str> = []
+    for i in 0..f.module.entries.len() { entries.push(f.module.entries[i].clone()) }
+    let has_init_fn = f.module.has_init_fn
+    let init_fn = f.module.init_fn.clone()
+    let exports: Vec<(str, str)> = []
+    for i in 0..f.module.exports.len() { exports.push((f.module.exports[i].0.clone(), f.module.exports[i].1.clone())) }
+    if s.get(.Modules) is .Some(mv) {
+        if mv.kind is .Map(mods) {
+            if !mods.is_empty() {
+                let m = mods[0].1
+                if entries.is_empty() {
+                    if m.get_key("entries") is .Some(ev) {
+                        if ev.kind is .Vector(names) {
+                            for ni in 0..names.len() { entries.push(names[ni].to_edn()) }
+                        }
+                    }
+                }
+                if !has_init_fn {
+                    if m.get_key("init-fn") is .Some(iv) {
+                        has_init_fn = true
+                        init_fn = iv.to_edn()
+                    }
+                }
+                if exports.is_empty() {
+                    if m.get_key("exports") is .Some(exv) {
+                        if exv.kind is .Map(es) {
+                            for ei in 0..es.len() {
+                                let nm = es[ei].0.to_edn()
+                                let nms: [u8] = nm
+                                let stripped = if !nms.is_empty() && nms[0] == ':' {
+                                    let sr = try std.text.from_utf8_slice(nms[1..nms.len()])
+                                    if sr is .Ok(v) { move v } else { "" }
+                                } else {
+                                    move nm
+                                }
+                                exports.push((move stripped, es[ei].1.to_edn()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    light_cljs.module.Module { entries: move entries, has_init_fn, init_fn, exports: move exports }
+}
+
+priv fn define_value(text: str) -> light_cljs.config_file.Value {
+    let parsed = try light_cljs.config_file.Value.parse_edn(text)
+    if parsed is .Ok(v) {
+        let ok = match v.kind {
+            .Boolean(_) => true
+            .Number { kind, .. } => kind == .Integer || kind == .Float
+            _ => false
+        }
+        if ok && v.to_edn() == text {
+            return move v
+        }
+    }
+    light_cljs.config_file.Value.default_of(.String(text.clone()))
+}
+
+priv fn define_text(v: light_cljs.config_file.Value) -> str {
+    match v.kind {
+        .String(s) => s.clone()
+        _ => v.to_edn()
+    }
+}
+
+priv fn check_directories(
+    cf: light_cljs.config_file.ConfigFile,
+    s: light_cljs.config_file.BuildSettings,
+    merges: [light_cljs.config_file.ConfigMerge],
+    f: CmdFlags,
+    words: str
+) fails { CmdError } {
+    let mode = s.mode
+    let mode_name = mode.name()
+    let name = s.name.clone()
+    let (out_path, out_text, out_orig): (str, str, str) = match f.out_dir {
+        .Some(dir) => (cf.resolve(dir), dir.clone(), "--out-dir")
+        .None => {
+            let .Some(ov) = s.get(.OutputDir) else { return }
+            let .Some(ot) = ov.as_str() else { return }
+            (cf.resolve(ot), ot.clone(), cf.origin(ov, merges).format())
+        }
+    }
+    for i in 0..cf.builds.len() {
+        if i == s.build.index.to_u64() { continue }
+        let other = cf.builds[i]
+        let .Some(tv) = other.output_dir_value(mode) else { continue }
+        let .Some(tt) = tv.as_str() else { continue }
+        let tp = cf.resolve(tt)
+        if tp == out_path {
+            let (a, b) = if light_cljs.build_config.cmp_str_bytes(name, other.name) != .Greater { (name.clone(), other.name.clone()) } else { (other.name.clone(), name.clone()) }
+            let empty_m: [light_cljs.config_file.ConfigMerge; 0] = []
+            let to = cf.origin(tv, empty_m).format()
+            fail fail_words(words, "builds :$a and :$b both write $out_text in $mode_name mode (:$name's from $out_orig, :${other.name}'s from $to)")
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let has_store = false
+    let store_path = ""
+    let store_text = ""
+    let store_orig = ""
+    if !f.no_cache {
+        if f.cache_dir is .Some(dir) {
+            has_store = true
+            store_path = cf.resolve(dir)
+            store_text = dir.clone()
+            store_orig = "--cache-dir"
+        } else if setting_kw(s, .CacheLevel) != .Some("off") {
+            if s.get(.CacheRoot) is .Some(rv) {
+                if rv.as_str() is .Some(rt) {
+                    has_store = true
+                    store_path = std.path.join_in(flavor, cf.resolve(rt), "cache")
+                    let qb = std.bytes.Bytes.new()
+                    light_cljs.config_file.print_string_into(rt, mut qb)
+                    store_text = ":cache-root ${qb.to_str() ?? "\"\""}"
+                    store_orig = cf.origin(rv, merges).format()
+                }
+            }
+        }
+    }
+    if has_store && store_path == out_path {
+        fail fail_words(words, "build :$name writes $out_text in $mode_name mode ($out_orig), the cache store of $store_text ($store_orig); give it a directory of its own")
+    }
+    if f.roots.is_empty() {
+        if s.get(.SourcePaths) is .Some(sv) {
+            if sv.kind is .Vector(paths) {
+                for i in 0..paths.len() {
+                    if paths[i].as_str() is .Some(pt) {
+                        if cf.resolve(pt) == out_path {
+                            let qb = std.bytes.Bytes.new()
+                            light_cljs.config_file.print_string_into(pt, mut qb)
+                            let orig = cf.origin(paths[i], merges).format()
+                            fail fail_words(words, "build :$name writes $out_text in $mode_name mode ($out_orig), the source path ${qb.to_str() ?? "\"\""} ($orig); give it a directory of its own")
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..f.roots.len() {
+            let rt = f.roots[i]
+            if cf.resolve(rt) == out_path {
+                let qb = std.bytes.Bytes.new()
+                light_cljs.config_file.print_string_into(rt, mut qb)
+                fail fail_words(words, "build :$name writes $out_text in $mode_name mode ($out_orig), the source path ${qb.to_str() ?? "\"\""} (--source-paths); give it a directory of its own")
+            }
+        }
+    }
+}
+
+priv fn apply_flags(
+    cf: light_cljs.config_file.ConfigFile,
+    mut s: light_cljs.config_file.BuildSettings,
+    merges: [light_cljs.config_file.ConfigMerge],
+    release: bool,
+    f: CmdFlags,
+    words: str
+) fails { CmdError } {
+    if !f.roots.is_empty() {
+        let typed = std.bytes.Bytes.new()
+        let vals: Vec<light_cljs.config_file.Value> = Vec.with_capacity(f.roots.len())
+        for i in 0..f.roots.len() {
+            if i > 0 { typed.push_byte(' ') }
+            typed.push_str("--source-paths ${f.roots[i]}")
+            vals.push(light_cljs.config_file.Value.default_of(.String(f.roots[i].clone())))
+        }
+        s.set_by_flag(.SourcePaths, .Vector(move vals), typed.to_str() ?? "")
+    }
+    let has_mod = !f.module.entries.is_empty() || f.module.has_init_fn || !f.module.exports.is_empty()
+    if has_mod {
+        let plan = module_from_settings(s, f)
+        let mod_id = "main"
+        if s.get(.Modules) is .Some(mv) {
+            if mv.kind is .Map(mods) {
+                if !mods.is_empty() {
+                    if mods[0].0.as_keyword() is .Some(k) { mod_id = move k }
+                }
+            }
+        }
+        let fields: Vec<(light_cljs.config_file.Value, light_cljs.config_file.Value)> = []
+        let typed = std.bytes.Bytes.new()
+        if !plan.entries.is_empty() {
+            let es: Vec<light_cljs.config_file.Value> = []
+            for i in 0..plan.entries.len() { es.push(light_cljs.config_file.Value.default_of(.Symbol(plan.entries[i].clone()))) }
+            fields.push((light_cljs.config_file.Value.default_of(.Keyword("entries")), light_cljs.config_file.Value.default_of(.Vector(move es))))
+            for i in 0..f.module.entries.len() {
+                if typed.len() > 0 { typed.push_byte(' ') }
+                typed.push_str("--entry ${f.module.entries[i]}")
+            }
+        }
+        if plan.has_init_fn {
+            fields.push((light_cljs.config_file.Value.default_of(.Keyword("init-fn")), light_cljs.config_file.Value.default_of(.Symbol(plan.init_fn.clone()))))
+            if f.module.has_init_fn {
+                if typed.len() > 0 { typed.push_byte(' ') }
+                typed.push_str("--init-fn ${plan.init_fn}")
+            }
+        }
+        if !plan.exports.is_empty() {
+            let emap: Vec<(light_cljs.config_file.Value, light_cljs.config_file.Value)> = []
+            for i in 0..plan.exports.len() {
+                emap.push((
+                    light_cljs.config_file.Value.default_of(.Symbol(plan.exports[i].0.clone())),
+                    light_cljs.config_file.Value.default_of(.Symbol(plan.exports[i].1.clone()))
+                ))
+            }
+            fields.push((light_cljs.config_file.Value.default_of(.Keyword("exports")), light_cljs.config_file.Value.default_of(.Map(move emap))))
+            for i in 0..f.module.exports.len() {
+                if typed.len() > 0 { typed.push_byte(' ') }
+                typed.push_str("--export ${f.module.exports[i].0}=${f.module.exports[i].1}")
+            }
+        }
+        let mval: light_cljs.config_file.ValueKind = .Map([(
+            light_cljs.config_file.Value.default_of(.Keyword(move mod_id)),
+            light_cljs.config_file.Value.default_of(.Map(move fields))
+        )])
+        s.set_by_flag(.Modules, move mval, typed.to_str() ?? "")
+    }
+    if f.out_dir is .Some(dir) {
+        s.set_by_flag(.OutputDir, .String(dir.clone()), "--out-dir $dir")
+    }
+    if release {
+        if f.optimize_set {
+            s.set_by_flag(.Optimizations, .Keyword(f.level.name()), "--optimize ${f.level.name()}")
+        }
+        if f.pseudo_names {
+            s.set_by_flag(.PseudoNames, .Boolean(true), "--pseudo-names")
+        }
+        if f.runtime_key is .Some(k) {
+            s.set_by_flag(.RuntimeKey, .String(k.clone()), "--runtime-key $k")
+        }
+        for i in 0..f.defines.len() {
+            let text = f.defines[i]
+            let (nm, val_s): (str, str) = match split_once_eq(text) {
+                .Some(pair) => pair
+                .None => (text.clone(), "")
+            }
+            s.set_entry_by_flag(
+                cf, merges, .ClosureDefines,
+                light_cljs.config_file.Value.default_of(.Symbol(move nm)),
+                define_value(val_s),
+                "--define $text"
+            )
+        }
+        if f.warnings {
+            s.set_by_flag(.CljsWarnings, .Boolean(true), "--warnings")
+        }
+        if f.has_checked_arrays {
+            match f.checked_arrays {
+                .Warn => s.set_by_flag(.CheckedArrays, .Keyword("warn"), "--checked-arrays-warn")
+                .Error => s.set_by_flag(.CheckedArrays, .Keyword("error"), "--checked-arrays-error")
+                .Off => ()
+            }
+        }
+    }
+    if f.elide_asserts is .Some(ea) {
+        s.set_by_flag(.ElideAsserts, .Boolean(ea), if ea { "--elide-asserts" } else { "--no-elide-asserts" })
+    }
+    if f.load_tests is .Some(lt) {
+        s.set_by_flag(.LoadTests, .Boolean(lt), if lt { "--load-tests" } else { "--no-load-tests" })
+    }
+    if f.macro_memory_limit is .Some(ml) {
+        s.set_by_flag(.MacroMemoryLimit, .Number { kind: .Integer, text: "$ml" }, "--macro-memory-limit $ml")
+    }
+    if f.jobs_set {
+        let j = f.jobs.get()
+        s.set_by_flag(.CompileThreads, .Number { kind: .Integer, text: "$j" }, "--jobs $j")
+    }
+    if f.cache_retention is .Some(cr) {
+        s.set_by_flag(.CacheRetention, .Number { kind: .Integer, text: "$cr" }, "--cache-retention $cr")
+    }
+    let cfg_entries = f.configuration.entries_view()
+    for i in 0..cfg_entries.len() {
+        let k = cfg_entries[i].0
+        let vtext = cfg_entries[i].1
+        let val = light_cljs.config_file.Value.parse_edn(vtext) catch {
+            err => fail fail_words(words, "--config $k=$vtext: ${err.msg}")
+        }
+        s.set_entry_by_flag(
+            cf, merges, .Config,
+            light_cljs.config_file.Value.default_of(.Keyword(k.clone())),
+            move val,
+            "--config $k=$vtext"
+        )
+    }
+    if f.no_cache {
+        s.set_by_flag(.CacheLevel, .Keyword("off"), "--no-cache")
+    } else if f.cache_dir is .Some(dir) {
+        let flavor = std.path.host_flavor()
+        let fn_opt: Option<str> = try std.path.file_name_in(flavor, dir)
+        let par_opt: Option<str> = try std.path.parent_in(flavor, dir)
+        if fn_opt == .Some("cache") {
+            let root = match par_opt {
+                .Some(p) => if p.is_empty() { "." } else { move p }
+                .None => "."
+            }
+            s.set_by_flag(.CacheRoot, .String(move root), "--cache-dir $dir")
+        } else {
+            fail fail_words(words, "--cache-dir $dir: a light-cljs.edn names its store as :cache-root's cache directory, which $dir is not, so --print-config cannot print it; give --cache-dir a directory named cache")
+        }
+        if setting_kw(s, .CacheLevel) == .Some("off") {
+            s.set_by_flag(.CacheLevel, .Keyword("all"), "--cache-dir $dir")
+        }
+    }
+    if !f.cache_blockers.is_empty() {
+        let elems: Vec<light_cljs.config_file.Value> = Vec.with_capacity(f.cache_blockers.len())
+        for i in 0..f.cache_blockers.len() {
+            elems.push(light_cljs.config_file.Value.default_of(.Symbol(f.cache_blockers[i].clone())))
+        }
+        s.add_by_flag(.BuildCacheBlockers, "--cache-blocker", elems.view_of())
+    }
+}
+
+priv fn validate_test_target(s: light_cljs.config_file.BuildSettings, f: CmdFlags, words: str) -> bool fails { CmdError } {
+    let tgt = setting_kw(s, .Target)
+    let is_node = tgt == .Some("node-test")
+    let is_browser = tgt == .Some("browser-test")
+    if !is_node && !is_browser {
+        if s.get(.NsRegexp).is_some() {
+            fail fail_words(words, ":ns-regexp of build :${s.name} configures a :node-test or :browser-test build, not :${tgt ?? "esm"}")
+        }
+        if s.get(.Autorun).is_some() {
+            fail fail_words(words, ":autorun of build :${s.name} configures a :node-test or :browser-test build, not :${tgt ?? "esm"}")
+        }
+        return false
+    }
+    let tn = if is_node { "node-test" } else { "browser-test" }
+    if s.get(.Modules).is_some() {
+        fail fail_words(words, "build :${s.name} is a :$tn build, whose entry is the cljs.test runner light-cljs generates; delete its :modules")
+    }
+    let has_mod_flag = !f.module.entries.is_empty() || f.module.has_init_fn || !f.module.exports.is_empty()
+    if has_mod_flag {
+        fail fail_words(words, "--entry: build :${s.name} is a :$tn build, whose entry is the cljs.test runner light-cljs generates; select its tests with :ns-regexp")
+    }
+    if setting_bool(s, .Autorun) && is_browser {
+        fail fail_words(words, ":autorun of build :${s.name} runs a :node-test build in Node; a :browser-test build runs its tests in the page, again after each reload")
+    }
+    true
+}
+
+priv fn run_one_build(
+    cf: light_cljs.config_file.ConfigFile,
+    s: light_cljs.config_file.BuildSettings,
+    release: bool,
+    f: CmdFlags,
+    cmd: str
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CmdError } {
+    let words = "$cmd ${s.name}"
+    if s.deps_config().enabled {
+        fail fail_words(words, ":deps resolution is not yet ported (Stage 6D)")
+    }
+    let is_test = validate_test_target(s, f, words)?
+    if is_test {
+        fail fail_words(words, "test targets (:node-test / :browser-test) are not yet ported")
+    }
+    let roots: Vec<str> = []
+    if f.roots.is_empty() {
+        if s.get(.SourcePaths) is .Some(sv) {
+            if sv.kind is .Vector(ps) {
+                for i in 0..ps.len() {
+                    if ps[i].as_str() is .Some(pt) { roots.push(cf.resolve(pt)) }
+                }
+            }
+        }
+    } else {
+        for i in 0..f.roots.len() { roots.push(cf.resolve(f.roots[i])) }
+    }
+    if roots.is_empty() {
+        fail fail_words(words, "build :${s.name} has no source paths; add :source-paths or pass --source-paths")
+    }
+    let mod_plan = module_from_settings(s, f)
+    let _ = mod_plan.entry() catch {
+        light_cljs.module.ModuleError.Bad { message } => fail fail_words(words, message)
+    }
+    let out_raw = match f.out_dir {
+        .Some(d) => d.clone()
+        .None => setting_str(s, .OutputDir) ?? ""
+    }
+    let out_dir = cf.resolve(out_raw)
+    let slots = if f.jobs_set {
+        f.jobs
+    } else {
+        match setting_count(s, .CompileThreads) {
+            .Some(n) => light_cljs.scheduler.Slots.new(n) ?? f.jobs
+            .None => f.jobs
+        }
+    }
+    let elide = f.elide_asserts ?? setting_bool(s, .ElideAsserts)
+    let aopts = light_cljs.analyzer.default_options()
+    if release {
+        aopts.warning_mode = f.warnings || setting_bool(s, .CljsWarnings)
+        let checks: light_cljs.ir.CheckedArrays = if f.has_checked_arrays {
+            f.checked_arrays
+        } else {
+            match setting_kw(s, .CheckedArrays) {
+                .Some("warn") => .Warn
+                .Some("error") => .Error
+                _ => .Off
+            }
+        }
+        if checks != .Off {
+            aopts.warning_mode = true
+            aopts.checked_arrays = true
+            aopts.array_checks = checks
+        }
+    } else {
+        aopts.warning_mode = true
+    }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: aopts,
+        slots,
+        assertions_enabled: !elide,
+        scope_override: .None
+    }
+    eprintln("[:${s.name}] Compiling ...")
+    let t0 = std.perf.now_ns()
+    let compiled = light_cljs.compiler.analyze_module_from_roots(mod_plan, roots.view_of(), cfg) catch {
+        err => fail fail_words(words, err.format())
+    }
+    if aopts.warning_mode {
+        light_cljs.compile_cli.print_warnings(compiled.warnings.view_of(), true)
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    if !release {
+        std.sys.Fs.make_dir_all(out_dir) catch {
+            std.sys.IoError { kind, .. } => fail fail_words(words, "cannot create $out_dir: ${kind.message()}")
+        }
+        let base = std.sys.Fs.resolve(out_dir) catch {
+            std.sys.IoError { kind, .. } => fail fail_words(words, "cannot resolve $out_dir: ${kind.message()}")
+        }
+        let sm_files: Vec<light_cljs.source_map.SourceFile> = Vec.with_capacity(compiled.files.len())
+        for fi in 0..compiled.files.len() {
+            let url = light_cljs.compile_cli.source_url(compiled.files[fi].path, base)
+            sm_files.push(light_cljs.source_map.SourceFile { url, text: compiled.files[fi].source.clone() })
+        }
+        light_cljs.dev_build.write_dev_build_on(
+            compiled.program, ctx.manifest, ctx.tr, sm_files.view_of(), .Some(s.name.clone()), out_dir, slots
+        ) catch {
+            light_cljs.dev_build.DevBuildError { msg } => fail fail_words(words, msg)
+        }
+    } else {
+        let level: light_cljs.opt_level.OptimizationLevel = if f.optimize_set {
+            f.level
+        } else {
+            light_cljs.compile_cli.parse_opt_level(setting_kw(s, .Optimizations) ?? "advanced") ?? .Advanced
+        }
+        let app_opts = light_cljs.application.ApplicationOptions.new(level)
+        app_opts.pseudo_names = f.pseudo_names || setting_bool(s, .PseudoNames)
+        app_opts.runtime_key = match f.runtime_key {
+            .Some(k) => .Some(k.clone())
+            .None => setting_str(s, .RuntimeKey)
+        }
+        if s.get(.ClosureDefines) is .Some(dv) {
+            if dv.kind is .Map(ds) {
+                for di in 0..ds.len() {
+                    if ds[di].0.kind is .Symbol(nm) {
+                        let overridden = for fi in 0..f.defines.len() {
+                            if define_name(f.defines[fi]) == nm { break true }
+                        } else { false }
+                        if !overridden {
+                            let d = light_cljs.defines.Define.parse(compiled.program, "$nm=${define_text(ds[di].1)}") catch {
+                                err => fail fail_words(words, err.message())
+                            }
+                            app_opts.defines.push(move d)
+                        }
+                    }
+                }
+            }
+        }
+        for fi in 0..f.defines.len() {
+            let d = light_cljs.defines.Define.parse(compiled.program, f.defines[fi]) catch {
+                err => fail fail_words(words, err.message())
+            }
+            app_opts.defines.push(move d)
+        }
+        let prepared = light_cljs.application.prepare_owned_application_ctx(move compiled.program, app_opts, ctx)
+        let (chunks, report_opt) = prepared.emit_chunks_reported_ctx(ctx)
+        light_cljs.compile_cli.write_chunk_files(out_dir, chunks) catch {
+            light_cljs.compile_cli.CliError { msg } => fail fail_words(words, msg)
+        }
+        if f.size_report {
+            if report_opt is .Some(rep) {
+                std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => fail fail_words(words, "stderr write failed") }
+            } else {
+                let rep = prepared.retention_ctx(ctx)
+                std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => fail fail_words(words, "stderr write failed") }
+            }
+        }
+    }
+    let ms = (std.perf.now_ns() - t0) / 1000000
+    eprintln("[:${s.name}] Build completed in $ms ms: $out_dir")
+}
+
+pub fn run_config_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let typed: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() && !args[i].starts_with("-") {
+        typed.push(args[i].clone())
+        i += 1
+    }
+    let wb = std.bytes.Bytes.new()
+    wb.push_str(cmd)
+    for ti in 0..typed.len() {
+        wb.push_byte(' ')
+        wb.push_str(typed[ti])
+    }
+    let words = wb.to_str() ?? cmd
+    let res = try {
+        let (path, cf) = discover_config(words)?
+        let build_ids: Vec<light_cljs.config_file.BuildId> = []
+        for ti in 0..typed.len() {
+            let bid = find_build(cf, path, typed[ti], words)?
+            let dup = for bi in 0..build_ids.len() {
+                if build_ids[bi] == bid { break true }
+            } else { false }
+            if !dup { build_ids.push(bid) }
+        }
+        let flags = parse_cmd_flags(cmd, release, build_ids.len(), args, i, words)?
+        let merges: Vec<light_cljs.config_file.ConfigMerge> = Vec.with_capacity(flags.merges.len())
+        for mi in 0..flags.merges.len() {
+            let m = light_cljs.config_file.ConfigMerge.parse(mi + 1, flags.merges[mi], cf.project, { nm => env_lookup(nm) }) catch {
+                err => fail fail_words(words, err.format())
+            }
+            merges.push(move m)
+        }
+        let mode: light_cljs.config_file.BuildMode = if release { .Release } else { .Dev }
+        let replaced = replaces_dirs(flags)
+        let settings_list: Vec<light_cljs.config_file.BuildSettings> = Vec.with_capacity(build_ids.len())
+        for bi in 0..build_ids.len() {
+            let bs = if replaced {
+                cf.settings_before_flags(build_ids[bi], mode, merges.view_of()) catch {
+                    err => fail fail_words(words, err.format())
+                }
+            } else {
+                cf.settings(build_ids[bi], mode, merges.view_of()) catch {
+                    err => fail fail_words(words, err.format())
+                }
+            }
+            settings_list.push(move bs)
+        }
+        cf.check_outputs(settings_list.view_of(), merges.view_of()) catch {
+            err => fail fail_words(words, err.format())
+        }
+        if flags.print {
+            let out = std.bytes.Bytes.new()
+            for bi in 0..settings_list.len() {
+                if replaced {
+                    check_directories(cf, settings_list[bi], merges.view_of(), flags, words)?
+                }
+                let _ = validate_test_target(settings_list[bi], flags, words)?
+                apply_flags(cf, mut settings_list[bi], merges.view_of(), release, flags, words)?
+                if bi > 0 { out.push_byte('\n') }
+                out.push_str(cf.print_config(settings_list[bi], merges.view_of(), false))
+            }
+            let _ = write_stdout_str(out.to_str() ?? "")
+            return 0
+        }
+        eprintln("light-cljs - config: $path")
+        for bi in 0..settings_list.len() {
+            if replaced {
+                check_directories(cf, settings_list[bi], merges.view_of(), flags, words)?
+            }
+            run_one_build(cf, settings_list[bi], release, flags, cmd)?
+        }
+    }
+    if res is .Err(CmdError { msg }) {
+        eprintln(msg)
+        return 1
+    }
+    0
+}

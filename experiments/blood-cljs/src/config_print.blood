@@ -1,0 +1,344 @@
+namespace light_cljs.config_file
+
+// Port of `src/config_file/print_config.rs` (`--print-config`).
+
+const CODE_WIDTH: u64 = 52
+
+priv enum PrintItem {
+    Leaf { key: str, value: str, origin: str }
+    Map { key: str, items: Vec<PrintItem> }
+    Builds { id: str, items: Vec<PrintItem> }
+}
+
+priv struct Printer {
+    lines: Vec<(str, Option<str>)>
+    line: std.bytes.Bytes
+    comment: Option<str>
+}
+
+priv fn Printer.new() -> Printer {
+    Printer { lines: [], line: std.bytes.Bytes.new(), comment: .None }
+}
+
+priv fn utf8_char_count(bs: [u8]) -> u64 {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < bs.len() {
+        let (_, step) = light_cljs.tokenizer.decode_utf8(bs, i)
+        i += step
+        count += 1
+    }
+    count
+}
+
+priv fn one_line(text: str) -> str {
+    text.replace("\n", "\\n").replace("\r", "\\r")
+}
+
+priv fn Printer.newline(mut p: Printer, indent: u64) {
+    let prev = std.mem.replace(mut p.line, std.bytes.Bytes.new())
+    let comm = std.mem.replace(mut p.comment, .None)
+    p.lines.push((prev.to_str() ?? "", move comm))
+    for _ in 0..indent {
+        p.line.push_byte(' ')
+    }
+}
+
+priv fn Printer.emit_map(mut p: Printer, items: [PrintItem]) {
+    p.line.push_byte('{')
+    let col = utf8_char_count(p.line.view_of())
+    for i in 0..items.len() {
+        if i > 0 { p.newline(col) }
+        p.emit_item(items[i])
+    }
+    p.line.push_byte('}')
+}
+
+priv fn Printer.emit_item(mut p: Printer, item: PrintItem) {
+    match item {
+        .Leaf { key, value, origin } => {
+            p.line.push_str(key)
+            p.line.push_byte(' ')
+            p.line.push_str(value)
+            p.comment = .Some(origin.clone())
+        }
+        .Map { key, items } => {
+            p.line.push_str(key)
+            p.line.push_byte(' ')
+            p.emit_map(items.view_of())
+        }
+        .Builds { id, items } => {
+            let col = utf8_char_count(p.line.view_of())
+            p.line.push_str(":builds")
+            p.newline(col)
+            p.line.push_str("{:")
+            p.line.push_str(id)
+            p.newline(col + 1)
+            p.emit_map(items.view_of())
+            p.line.push_byte('}')
+        }
+    }
+}
+
+priv fn Printer.finish(mut p: Printer, mut out: std.bytes.Bytes) {
+    p.newline(0)
+    for i in 0..p.lines.len() {
+        let code = p.lines[i].0
+        let comm = p.lines[i].1
+        match comm {
+            .Some(c) => {
+                out.push_str(code)
+                let cb: [u8] = code
+                let w = utf8_char_count(cb)
+                while w < CODE_WIDTH {
+                    out.push_byte(' ')
+                    w += 1
+                }
+                out.push_str(" ; ")
+                out.push_str(one_line(c))
+            }
+            .None => out.push_str(code)
+        }
+        out.push_byte('\n')
+    }
+}
+
+priv fn canonical_edn(v: Value) -> str {
+    match v.kind {
+        .Set(xs) => {
+            let texts: Vec<str> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                texts.push(canonical_edn(xs[i]))
+            }
+            texts.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+            let out = std.bytes.Bytes.new()
+            out.push_str("#{")
+            for i in 0..texts.len() {
+                if i > 0 { out.push_byte(' ') }
+                out.push_str(texts[i])
+            }
+            out.push_byte('}')
+            out.to_str() ?? "#{}"
+        }
+        _ => v.to_edn()
+    }
+}
+
+pub fn ConfigFile.value_origin(
+    cf: ConfigFile,
+    settings: BuildSettings,
+    v: Value,
+    merges: [ConfigMerge]
+) -> SettingOrigin {
+    if v.source is .Flag(_) {
+        return settings.flag_origin_of(v.source)
+    }
+    let mode = settings.mode
+    let in_mode = false
+    if v.source == .File || v.source == .LightCljs {
+        let mlayer = cf.build(settings.build).layer(.Some(mode))
+        for i in 0..SETTING_COUNT {
+            if mlayer.slots[i] is .Some(e) {
+                if e.value.holds(v) {
+                    in_mode = true
+                    break
+                }
+            }
+        }
+    }
+    origin_of(cf.lines, cf.has_light, cf.light_lines, merges, v, if in_mode { .Some(mode) } else { .None })
+}
+
+priv fn push_leaf(mut out: Vec<PrintItem>, settings: BuildSettings, s: Setting) {
+    if settings.slot(s) is .Some(sv) {
+        out.push(.Leaf {
+            key: ":${s.key()}"
+            value: canonical_edn(sv.value)
+            origin: sv.origin.format()
+        })
+    }
+}
+
+priv fn push_given(mut out: Vec<PrintItem>, settings: BuildSettings, s: Setting) {
+    if settings.slot(s) is .Some(sv) {
+        if sv.origin.source != .Default {
+            out.push(.Leaf {
+                key: ":${s.key()}"
+                value: canonical_edn(sv.value)
+                origin: sv.origin.format()
+            })
+        }
+    }
+}
+
+priv fn push_map_item(mut out: Vec<PrintItem>, key: str, move items: Vec<PrintItem>) {
+    if !items.is_empty() {
+        out.push(.Map { key: ":$key", items: move items })
+    }
+}
+
+priv fn entry_map_item(key: str, move items: Vec<PrintItem>, origin: str) -> PrintItem {
+    if items.is_empty() {
+        .Leaf { key: ":$key", value: "{}", origin: origin.clone() }
+    } else {
+        .Map { key: ":$key", items: move items }
+    }
+}
+
+priv fn config_print_item(cf: ConfigFile, settings: BuildSettings, merges: [ConfigMerge]) -> Option<PrintItem> {
+    let .Some(sv) = settings.slot(.Config) else { return .None }
+    let .Map(es) = sv.value.kind else { return .None }
+    let cfg = light_cljs.build_config.BuildConfiguration.new()
+    for i in 0..es.len() {
+        if es[i].0.as_keyword() is .Some(k) {
+            let r = try cfg.insert(k, es[i].1.to_edn())
+            if r.is_err() { return .None }
+        }
+    }
+    let items: Vec<PrintItem> = []
+    let entries = cfg.entries_view()
+    for i in 0..entries.len() {
+        let key = entries[i].0.clone()
+        let text = entries[i].1.clone()
+        for j in 0..es.len() {
+            if es[j].0.as_keyword() == .Some(key.clone()) {
+                items.push(.Leaf {
+                    key: ":$key"
+                    value: move text
+                    origin: cf.value_origin(settings, es[j].1, merges).format()
+                })
+                break
+            }
+        }
+    }
+    .Some(entry_map_item("config", move items, sv.origin.format()))
+}
+
+priv fn defines_print_item(cf: ConfigFile, settings: BuildSettings, merges: [ConfigMerge]) -> Option<PrintItem> {
+    let .Some(sv) = settings.slot(.ClosureDefines) else { return .None }
+    let .Map(es) = sv.value.kind else { return .None }
+    let order: Vec<(str, u64)> = Vec.with_capacity(es.len())
+    for i in 0..es.len() {
+        order.push((es[i].0.to_edn(), i))
+    }
+    order.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a.0, b.0) })
+    let items: Vec<PrintItem> = Vec.with_capacity(order.len())
+    for i in 0..order.len() {
+        let idx = order[i].1
+        items.push(.Leaf {
+            key: order[i].0.clone()
+            value: canonical_edn(es[idx].1)
+            origin: cf.value_origin(settings, es[idx].1, merges).format()
+        })
+    }
+    .Some(entry_map_item("closure-defines", move items, sv.origin.format()))
+}
+
+priv fn own_blockers_item(settings: BuildSettings) -> Option<PrintItem> {
+    let .Some(sv) = settings.slot(.BuildCacheBlockers) else { return .None }
+    let .Set(items) = sv.value.kind else { return .None }
+    let top: Vec<str> = []
+    if settings.get(.CacheBlockers) is .Some(tv) {
+        if tv.kind is .Set(txs) {
+            for i in 0..txs.len() { top.push(value_identity(txs[i])) }
+        }
+    }
+    let own: Vec<Value> = []
+    for i in 0..items.len() {
+        let id = value_identity(items[i])
+        let in_top = for j in 0..top.len() {
+            if top[j] == id { break true }
+        } else { false }
+        if !in_top { own.push(clone_value(items[i])) }
+    }
+    if own.is_empty() { return .None }
+    .Some(.Leaf {
+        key: ":cache-blockers"
+        value: canonical_edn(Value.default_of(.Set(move own)))
+        origin: sv.origin.format()
+    })
+}
+
+pub fn ConfigFile.print_config(
+    cf: ConfigFile,
+    settings: BuildSettings,
+    merges: [ConfigMerge],
+    watch: bool
+) -> str {
+    let release = settings.mode == .Release
+    let top: Vec<PrintItem> = []
+    push_leaf(mut top, settings, .SourcePaths)
+    push_given(mut top, settings, .Deps)
+    push_leaf(mut top, settings, .CacheRoot)
+    push_leaf(mut top, settings, .CacheBlockers)
+    push_leaf(mut top, settings, .CompileThreads)
+    push_given(mut top, settings, .CacheRetention)
+    if watch {
+        let http: Vec<PrintItem> = []
+        push_leaf(mut http, settings, .HttpPort)
+        push_leaf(mut http, settings, .HttpHost)
+        push_leaf(mut http, settings, .HttpStrict)
+        push_map_item(mut top, "http", move http)
+        push_leaf(mut top, settings, .Nrepl)
+        let fsw: Vec<PrintItem> = []
+        push_leaf(mut fsw, settings, .FsWatchLoopWait)
+        push_leaf(mut fsw, settings, .FsWatchImpl)
+        push_map_item(mut top, "fs-watch", move fsw)
+    }
+
+    let build: Vec<PrintItem> = []
+    push_leaf(mut build, settings, .Target)
+    push_leaf(mut build, settings, .OutputDir)
+    push_leaf(mut build, settings, .Modules)
+    push_leaf(mut build, settings, .Bundler)
+    push_leaf(mut build, settings, .NsRegexp)
+    push_leaf(mut build, settings, .Autorun)
+    if config_print_item(cf, settings, merges) is .Some(ci) {
+        build.push(move ci)
+    }
+    let opts: Vec<PrintItem> = []
+    if release {
+        push_leaf(mut opts, settings, .Optimizations)
+        push_given(mut opts, settings, .PseudoNames)
+        push_given(mut opts, settings, .RuntimeKey)
+        push_given(mut opts, settings, .ElideAsserts)
+        push_given(mut opts, settings, .LoadTests)
+        push_given(mut opts, settings, .CljsWarnings)
+    } else {
+        push_given(mut opts, settings, .ElideAsserts)
+        push_given(mut opts, settings, .LoadTests)
+    }
+    push_given(mut opts, settings, .MacroMemoryLimit)
+    push_map_item(mut build, "compiler-options", move opts)
+
+    let bopts: Vec<PrintItem> = []
+    push_leaf(mut bopts, settings, .CacheLevel)
+    if own_blockers_item(settings) is .Some(bi) {
+        bopts.push(move bi)
+    }
+    push_map_item(mut build, "build-options", move bopts)
+
+    if watch {
+        let dt: Vec<PrintItem> = []
+        push_given(mut dt, settings, .ReloadStrategy)
+        push_map_item(mut build, "devtools", move dt)
+    }
+    if release {
+        let only: Vec<PrintItem> = []
+        let rel_co: Vec<PrintItem> = []
+        push_given(mut rel_co, settings, .CheckedArrays)
+        push_map_item(mut only, "compiler-options", move rel_co)
+        if defines_print_item(cf, settings, merges) is .Some(di) {
+            only.push(move di)
+        }
+        push_map_item(mut build, "release", move only)
+    }
+    top.push(.Builds { id: settings.name.clone(), items: move build })
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(";; build :${settings.name}, ${settings.mode.name()} mode, from ${one_line(cf.path)}\n")
+    let p = Printer.new()
+    p.emit_map(top.view_of())
+    p.finish(mut out)
+    out.to_str() ?? ""
+}

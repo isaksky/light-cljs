@@ -1,0 +1,253 @@
+namespace light_cljs.stage6c_config_cli
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 0 }
+}
+
+priv fn decode_hex(hex: str) -> str {
+    let hb: [u8] = hex
+    let out = std.bytes.Bytes.with_capacity(hb.len() / 2)
+    let i: u64 = 0
+    while i + 1 < hb.len() {
+        out.push_byte((hex_val(hb[i]) << 4) | hex_val(hb[i + 1]))
+        i += 2
+    }
+    out.to_str() ?? ""
+}
+
+priv fn encode_hex(s: str) -> str {
+    let sb: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(sb.len() * 2)
+    for i in 0..sb.len() {
+        let b = sb[i]
+        let hi = b >> 4
+        let lo = b & 0x0f
+        out.push_byte(if hi < 10 { '0' + hi } else { 'a' + (hi - 10) })
+        out.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10) })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn sha_hex(s: str) -> str {
+    light_cljs.sha256.hex(light_cljs.sha256.digest_str(s))
+}
+
+priv fn sanitize(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let sb: [u8] = s
+    for i in 0..sb.len() {
+        let b = sb[i]
+        if b == '\t' { out.push_byte(' ') }
+        else if b == '\n' { out.push_byte('\\'); out.push_byte('n') }
+        else if b == '\r' { () }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_cr(raw: str) -> str {
+    let rb: [u8] = raw
+    let end = rb.len()
+    if end > 0 && rb[end - 1] == '\r' { end -= 1 }
+    if end == 0 { return "" }
+    std.text.from_utf8_slice(rb[0..end]) catch { std.Malformed { .. } => { assert false; "" } }
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut b) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 { break }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn run_build_config() -> u8 needs { std.sys.Stdio } {
+    let stdin = read_stdin_all()
+    let lines = stdin.lines()
+    let out = std.bytes.Bytes.new()
+    let cfg = light_cljs.build_config.BuildConfiguration.new()
+    let name = ""
+    let has_case = false
+    let failed = false
+    for li in 0..lines.len() {
+        let line = strip_cr(lines[li])
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts[0] == "CASE" && parts.len() >= 2 {
+            name = parts[1].clone()
+            cfg = light_cljs.build_config.BuildConfiguration.new()
+            has_case = true
+            failed = false
+        } else if parts[0] == "INSERT" && parts.len() >= 3 && has_case && !failed {
+            cfg.insert(parts[1], decode_hex(parts[2])) catch {
+                err => {
+                    out.push_str("ERR\t$name\t${sanitize(err.msg)}\n")
+                    failed = true
+                }
+            }
+        } else if parts[0] == "SET" && parts.len() >= 3 && has_case && !failed {
+            cfg.set(parts[1], decode_hex(parts[2])) catch {
+                err => {
+                    out.push_str("ERR\t$name\t${sanitize(err.msg)}\n")
+                    failed = true
+                }
+            }
+        } else if parts[0] == "END" && has_case {
+            if !failed {
+                let txt = cfg.text()
+                let fp = light_cljs.sha256.hex(cfg.fingerprint())
+                out.push_str("OK\t$name\t${encode_hex(txt)}\t$fp\n")
+            }
+            has_case = false
+        }
+    }
+    write_stdout(out)
+}
+
+priv struct ConfigTestCase {
+    name: str
+    path: str
+    source: str
+    envs: Vec<(str, str)>
+    merges: Vec<str>
+    build: str
+    mode: str
+    watch: bool
+}
+
+priv fn parse_config_cases(stdin: str) -> Vec<ConfigTestCase> {
+    let cases: Vec<ConfigTestCase> = []
+    let has_cur = false
+    let cur = ConfigTestCase { name: "", path: "light-cljs.edn", source: "", envs: [], merges: [], build: "app", mode: "dev", watch: false }
+    let lines = stdin.lines()
+    for li in 0..lines.len() {
+        let line = strip_cr(lines[li])
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts[0] == "CASE" && parts.len() >= 2 {
+            has_cur = true
+            cur = ConfigTestCase { name: parts[1].clone(), path: "light-cljs.edn", source: "", envs: [], merges: [], build: "app", mode: "dev", watch: false }
+        } else if parts[0] == "FILE" && parts.len() >= 3 && has_cur {
+            cur.path = parts[1].clone()
+            cur.source = decode_hex(parts[2])
+        } else if parts[0] == "ENV" && parts.len() >= 3 && has_cur {
+            cur.envs.push((parts[1].clone(), decode_hex(parts[2])))
+        } else if parts[0] == "MERGE" && parts.len() >= 2 && has_cur {
+            cur.merges.push(decode_hex(parts[1]))
+        } else if parts[0] == "RUN" && parts.len() >= 4 && has_cur {
+            cur.build = parts[1].clone()
+            cur.mode = parts[2].clone()
+            cur.watch = parts[3] == "1"
+        } else if parts[0] == "END" && has_cur {
+            cases.push(std.mem.replace(mut cur, ConfigTestCase { name: "", path: "light-cljs.edn", source: "", envs: [], merges: [], build: "app", mode: "dev", watch: false }))
+            has_cur = false
+        }
+    }
+    cases
+}
+
+priv fn env_from_pairs(pairs: [(str, str)], key: str) -> Option<str> {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key { return .Some(pairs[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn eval_config_case(c: ConfigTestCase) -> Result<str, str> needs { std.sys.Fs } {
+    let cf = light_cljs.config_file.ConfigFile.from_source(c.path, c.source.clone(), { k => env_from_pairs(c.envs.view_of(), k) }) catch {
+        err => return .Err(err.format())
+    }
+    let merges: Vec<light_cljs.config_file.ConfigMerge> = Vec.with_capacity(c.merges.len())
+    for mi in 0..c.merges.len() {
+        let m = light_cljs.config_file.ConfigMerge.parse(mi + 1, c.merges[mi], cf.project, { k => env_from_pairs(c.envs.view_of(), k) }) catch {
+            err => return .Err(err.format())
+        }
+        merges.push(move m)
+    }
+    let .Some(bid) = cf.find_build(c.build) else {
+        return .Err("missing build :${c.build}")
+    }
+    let mode: light_cljs.config_file.BuildMode = if c.mode == "release" { .Release } else { .Dev }
+    let bs = cf.settings(bid, mode, merges.view_of()) catch {
+        err => return .Err(err.format())
+    }
+    .Ok(cf.print_config(bs, merges.view_of(), c.watch))
+}
+
+priv fn run_config_file() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let stdin = read_stdin_all()
+    let cases = parse_config_cases(stdin)
+    let out = std.bytes.Bytes.new()
+    for i in 0..cases.len() {
+        let c = cases[i]
+        match eval_config_case(c) {
+            .Ok(printed) => out.push_str("OK\t${c.name}\t${sha_hex(printed)}\t${encode_hex(printed)}\n")
+            .Err(msg) => out.push_str("ERR\t${c.name}\t${sanitize(msg)}\n")
+        }
+    }
+    write_stdout(out)
+}
+
+priv fn run_config_bench() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let stdin = read_stdin_all()
+    let cases = parse_config_cases(stdin)
+    let iters: u64 = 50
+    let checksum: u64 = 0
+    for round in 0..(iters + 1) {
+        let cs: u64 = 0
+        for i in 0..cases.len() {
+            match eval_config_case(cases[i]) {
+                .Ok(printed) => cs += printed.len()
+                .Err(msg) => cs += msg.len()
+            }
+        }
+        if round >= 1 { checksum = cs }
+    }
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        let cs: u64 = 0
+        for i in 0..cases.len() {
+            match eval_config_case(cases[i]) {
+                .Ok(printed) => cs += printed.len()
+                .Err(msg) => cs += msg.len()
+            }
+        }
+        checksum = cs
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let whole_ms = elapsed_ns / 1000000
+    let frac_ms = (elapsed_ns % 1000000) / 1000
+    let frac_s = if frac_ms < 10 { "00$frac_ms" } else if frac_ms < 100 { "0$frac_ms" } else { "$frac_ms" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("BENCH\tcases=${cases.len()}\titers=$iters\ttotal_ms=$whole_ms.$frac_s\tchecksum=$checksum\n")
+    write_stdout(out)
+}
+
+pub fn run_stage6c_config_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args[0] == "stage6c-config-build-config" {
+        return run_build_config()
+    }
+    if args[0] == "stage6c-config-file" {
+        return run_config_file()
+    }
+    if args[0] == "stage6c-config-bench" {
+        return run_config_bench()
+    }
+    std.sys.Stdio.eprintln("unknown stage6c-config command: ${args[0]}")
+    2
+}

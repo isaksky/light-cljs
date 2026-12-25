@@ -3,8 +3,8 @@ namespace light_cljs.compile_cli
 // Flag-defined CLI commands (`compile`, `release`, `debug lex|parse|analyze|compile`)
 // matching `src/main.rs` and `src/config_cli.rs::run_flag_build`.
 
-priv struct CliError {
-    msg: str
+pub struct CliError {
+    pub msg: str
 }
 
 priv fn eprintln_err(msg: str) needs { std.sys.Stdio } {
@@ -22,7 +22,7 @@ priv fn write_stdout_str(s: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-priv fn print_warnings(warnings: [light_cljs.ir.AnalysisWarning], esm: bool) needs { std.sys.Stdio } {
+pub fn print_warnings(warnings: [light_cljs.ir.AnalysisWarning], esm: bool) needs { std.sys.Stdio } {
     for i in 0..warnings.len() {
         let w = warnings[i]
         if esm && !(w.compile_half || w.kind != "package-require-no-effect") {
@@ -50,7 +50,7 @@ priv fn split_once_byte(s: str, ch: u8) -> Option<(str, str)> {
     .None
 }
 
-priv fn parse_opt_level(s: str) -> Option<light_cljs.opt_level.OptimizationLevel> {
+pub fn parse_opt_level(s: str) -> Option<light_cljs.opt_level.OptimizationLevel> {
     if s == "none" { .Some(.None) }
     else if s == "prepare" { .Some(.Prepare) }
     else if s == "advanced" { .Some(.Advanced) }
@@ -111,7 +111,7 @@ priv fn split_slash_nonempty(s: str) -> Vec<str> {
     out
 }
 
-priv fn source_url(path: str, base: str) -> str needs { std.sys.Fs } {
+pub fn source_url(path: str, base: str) -> str needs { std.sys.Fs } {
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     let canon_res: Result<str, std.sys.IoError> = if exists {
         try std.sys.Fs.resolve(path)
@@ -247,6 +247,13 @@ priv fn parse_common_flag(mut f: CliCompileFlags, args: [str], mut i: u64, flag:
     if flag == "--load-tests" || flag == "--no-load-tests" || flag == "--no-cache" {
         return true
     }
+    if flag == "--config" || flag == "--cache-dir" || flag == "--cache-blocker" || flag == "--cache-retention" || flag == "--macro-memory-limit" {
+        let _ = next_arg(args, mut i, flag)?
+        return true
+    }
+    if flag == "--config-merge" || flag == "--print-config" {
+        fail CliError { msg: "$flag requires a build id from light-cljs.edn; flag-defined builds read no light-cljs.edn" }
+    }
     if flag == "--source-map" {
         f.source_map = .Some(next_arg(args, mut i, "--source-map")?)
         return true
@@ -379,7 +386,7 @@ priv fn emit_single_output(
     (out.to_str() ?? "", move map_out)
 }
 
-priv fn write_chunk_files(out_dir: str, chunks: light_cljs.chunks.ChunkedOutput) needs { std.sys.Fs } fails { CliError } {
+pub fn write_chunk_files(out_dir: str, chunks: light_cljs.chunks.ChunkedOutput) needs { std.sys.Fs } fails { CliError } {
     std.sys.Fs.make_dir_all(out_dir) catch {
         std.sys.IoError { kind, .. } => fail CliError { msg: "cannot create $out_dir: ${kind.message()}" }
     }
@@ -699,11 +706,29 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     rc
 }
 
-pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() > 1 && !args[1].starts_with("-") {
+        return light_cljs.config_cli.run_config_cmd("compile", args.view_of(), false)
+    }
+    let has_flag_entry = for i in 1..args.len() {
+        if args[i] == "--entry" || args[i] == "--init-fn" || args[i] == "--export" { break true }
+    } else { false }
+    if !has_flag_entry {
+        return light_cljs.config_cli.run_missing_build_id("compile")
+    }
     run_build_cmd("compile", args.view_of(), false)
 }
 
-pub fn run_release_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_release_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() > 1 && !args[1].starts_with("-") {
+        return light_cljs.config_cli.run_config_cmd("release", args.view_of(), true)
+    }
+    let has_flag_entry = for i in 1..args.len() {
+        if args[i] == "--entry" || args[i] == "--init-fn" || args[i] == "--export" { break true }
+    } else { false }
+    if !has_flag_entry {
+        return light_cljs.config_cli.run_missing_build_id("release")
+    }
     run_build_cmd("release", args.view_of(), true)
 }
 

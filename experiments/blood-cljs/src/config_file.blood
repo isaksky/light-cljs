@@ -1,0 +1,1727 @@
+namespace light_cljs.config_file
+
+// Port of `src/config_file.rs` (Part 1: types, reader, discovery, `ConfigFile`,
+// `BuildSettings`, `deep_merge`). Schema validation lives in `config_file_schema.blood`
+// and `--print-config` lives in `config_print.blood`.
+
+pub const FILE_NAME: str = "light-cljs.edn"
+pub const ENVIRONMENT_TAG: str = "light-cljs/env"
+pub const ENVIRONMENT_VARIABLE: str = "LIGHT_CLJS"
+pub const DEFAULT_CACHE_ROOT: str = ".light-cljs"
+pub const DEFAULT_CACHE_RETENTION: u64 = 3
+pub const DEFAULT_MEMORY_LIMIT: u64 = 67108864
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ConfigSource {
+    Default
+    File
+    LightCljs
+    ConfigMerge(u64)
+    Flag(u64)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BuildId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BuildMode {
+    Dev
+    Release
+}
+
+pub fn BuildMode.name(m: BuildMode) -> str {
+    match m {
+        .Dev => "dev"
+        .Release => "release"
+    }
+}
+
+pub fn BuildMode.layer(m: BuildMode) -> u64 {
+    match m {
+        .Dev => 1
+        .Release => 2
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Setting {
+    SourcePaths
+    Deps
+    CacheRoot
+    CacheBlockers
+    CompileThreads
+    CacheRetention
+    HttpPort
+    HttpHost
+    HttpStrict
+    Nrepl
+    FsWatchImpl
+    FsWatchLoopWait
+    Target
+    OutputDir
+    Modules
+    Config
+    ClosureDefines
+    Optimizations
+    PseudoNames
+    RuntimeKey
+    ElideAsserts
+    LoadTests
+    CheckedArrays
+    CljsWarnings
+    CompilerClosureDefines
+    MacroMemoryLimit
+    CacheLevel
+    BuildCacheBlockers
+    ReloadStrategy
+    NsRegexp
+    Autorun
+    Bundler
+}
+
+pub const SETTING_COUNT: u64 = 32
+
+pub fn Setting.index(s: Setting) -> u64 {
+    match s {
+        .SourcePaths => 0
+        .Deps => 1
+        .CacheRoot => 2
+        .CacheBlockers => 3
+        .CompileThreads => 4
+        .CacheRetention => 5
+        .HttpPort => 6
+        .HttpHost => 7
+        .HttpStrict => 8
+        .Nrepl => 9
+        .FsWatchImpl => 10
+        .FsWatchLoopWait => 11
+        .Target => 12
+        .OutputDir => 13
+        .Modules => 14
+        .Config => 15
+        .ClosureDefines => 16
+        .Optimizations => 17
+        .PseudoNames => 18
+        .RuntimeKey => 19
+        .ElideAsserts => 20
+        .LoadTests => 21
+        .CheckedArrays => 22
+        .CljsWarnings => 23
+        .CompilerClosureDefines => 24
+        .MacroMemoryLimit => 25
+        .CacheLevel => 26
+        .BuildCacheBlockers => 27
+        .ReloadStrategy => 28
+        .NsRegexp => 29
+        .Autorun => 30
+        .Bundler => 31
+    }
+}
+
+pub fn setting_at(i: u64) -> Setting {
+    match i {
+        0 => .SourcePaths
+        1 => .Deps
+        2 => .CacheRoot
+        3 => .CacheBlockers
+        4 => .CompileThreads
+        5 => .CacheRetention
+        6 => .HttpPort
+        7 => .HttpHost
+        8 => .HttpStrict
+        9 => .Nrepl
+        10 => .FsWatchImpl
+        11 => .FsWatchLoopWait
+        12 => .Target
+        13 => .OutputDir
+        14 => .Modules
+        15 => .Config
+        16 => .ClosureDefines
+        17 => .Optimizations
+        18 => .PseudoNames
+        19 => .RuntimeKey
+        20 => .ElideAsserts
+        21 => .LoadTests
+        22 => .CheckedArrays
+        23 => .CljsWarnings
+        24 => .CompilerClosureDefines
+        25 => .MacroMemoryLimit
+        26 => .CacheLevel
+        27 => .BuildCacheBlockers
+        28 => .ReloadStrategy
+        29 => .NsRegexp
+        30 => .Autorun
+        _ => .Bundler
+    }
+}
+
+pub fn Setting.key(s: Setting) -> str {
+    match s {
+        .SourcePaths => "source-paths"
+        .Deps => "deps"
+        .CacheRoot => "cache-root"
+        .CacheBlockers | .BuildCacheBlockers => "cache-blockers"
+        .CompileThreads => "compile-threads"
+        .CacheRetention => "cache-retention"
+        .HttpPort => "port"
+        .HttpHost => "host"
+        .HttpStrict => "strict"
+        .Nrepl => "nrepl"
+        .FsWatchImpl => "impl"
+        .FsWatchLoopWait => "loop-wait"
+        .Target => "target"
+        .OutputDir => "output-dir"
+        .Modules => "modules"
+        .Config => "config"
+        .ClosureDefines | .CompilerClosureDefines => "closure-defines"
+        .Optimizations => "optimizations"
+        .PseudoNames => "pseudo-names"
+        .RuntimeKey => "runtime-key"
+        .ElideAsserts => "elide-asserts"
+        .LoadTests => "load-tests"
+        .CheckedArrays => "checked-arrays"
+        .CljsWarnings => "cljs-warnings"
+        .MacroMemoryLimit => "macro-memory-limit"
+        .CacheLevel => "cache-level"
+        .ReloadStrategy => "reload-strategy"
+        .NsRegexp => "ns-regexp"
+        .Autorun => "autorun"
+        .Bundler => "bundler"
+    }
+}
+
+pub struct DepsConfig {
+    pub enabled: bool
+    pub aliases: Vec<str>
+}
+
+pub fn DepsConfig.disabled() -> DepsConfig {
+    DepsConfig { enabled: false, aliases: [] }
+}
+
+pub struct EnvironmentValue {
+    pub variable: str
+    pub set: bool
+    pub has_default: bool
+}
+
+pub enum ValueKind {
+    Nil
+    Boolean(bool)
+    Number { kind: light_cljs.literals.NumberKind, text: str }
+    Symbolic(light_cljs.parser.SymbolicValue)
+    String(str)
+    Utf16String(Vec<u16>)
+    Keyword(str)
+    Symbol(str)
+    List(Vec<Value>)
+    Vector(Vec<Value>)
+    Set(Vec<Value>)
+    Map(Vec<(Value, Value)>)
+    Other(str)
+}
+
+pub struct Value {
+    pub kind: ValueKind
+    pub span: light_cljs.tokenizer.Span
+    pub environment: Option<EnvironmentValue>
+    pub source: ConfigSource
+}
+
+pub fn empty_span() -> light_cljs.tokenizer.Span {
+    light_cljs.tokenizer.Span { start: 0, end: 0 }
+}
+
+pub fn clone_env(e: Option<EnvironmentValue>) -> Option<EnvironmentValue> {
+    match e {
+        .Some(ev) => .Some(EnvironmentValue { variable: ev.variable.clone(), set: ev.set, has_default: ev.has_default })
+        .None => .None
+    }
+}
+
+pub fn clone_value_vec(xs: [Value]) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(clone_value(xs[i]))
+    }
+    out
+}
+
+pub fn clone_value(v: Value) -> Value {
+    let kind: ValueKind = match v.kind {
+        .Nil => .Nil
+        .Boolean(b) => .Boolean(b)
+        .Number { kind, text } => .Number { kind, text: text.clone() }
+        .Symbolic(sv) => .Symbolic(sv)
+        .String(s) => .String(s.clone())
+        .Utf16String(us) => {
+            let cp: Vec<u16> = Vec.with_capacity(us.len())
+            for i in 0..us.len() { cp.push(us[i]) }
+            .Utf16String(move cp)
+        }
+        .Keyword(k) => .Keyword(k.clone())
+        .Symbol(s) => .Symbol(s.clone())
+        .List(xs) => .List(clone_value_vec(xs.view_of()))
+        .Vector(xs) => .Vector(clone_value_vec(xs.view_of()))
+        .Set(xs) => .Set(clone_value_vec(xs.view_of()))
+        .Map(es) => {
+            let out: Vec<(Value, Value)> = Vec.with_capacity(es.len())
+            for i in 0..es.len() {
+                out.push((clone_value(es[i].0), clone_value(es[i].1)))
+            }
+            .Map(move out)
+        }
+        .Other(s) => .Other(s.clone())
+    }
+    Value {
+        kind: move kind
+        span: v.span
+        environment: clone_env(v.environment)
+        source: v.source
+    }
+}
+
+pub fn Value.default_of(move kind: ValueKind) -> Value {
+    Value { kind: move kind, span: empty_span(), environment: .None, source: .Default }
+}
+
+pub fn print_string_into(text: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let tb: [u8] = text
+    let i: u64 = 0
+    while i < tb.len() {
+        let (cp, step) = light_cljs.tokenizer.decode_utf8(tb, i)
+        i += step
+        light_cljs.build_config.push_edn_char(mut out, cp)
+    }
+    out.push_byte('"')
+}
+
+pub fn print_value_kind(kind: ValueKind, mut out: std.bytes.Bytes) {
+    match kind {
+        .Nil => out.push_str("nil")
+        .Boolean(b) => out.push_str(if b { "true" } else { "false" })
+        .Number { text, .. } => out.push_str(text)
+        .Symbolic(sv) => out.push_str(match sv {
+            .Infinity => "##Inf"
+            .NegativeInfinity => "##-Inf"
+            .NaN => "##NaN"
+        })
+        .String(s) => print_string_into(s, mut out)
+        .Utf16String(us) => light_cljs.build_config.canonical_string_into(us.view_of(), mut out)
+        .Keyword(k) => {
+            out.push_byte(':')
+            out.push_str(k)
+        }
+        .Symbol(s) | .Other(s) => out.push_str(s)
+        .List(xs) => {
+            out.push_byte('(')
+            for i in 0..xs.len() {
+                if i > 0 { out.push_byte(' ') }
+                print_value_kind(xs[i].kind, mut out)
+            }
+            out.push_byte(')')
+        }
+        .Vector(xs) => {
+            out.push_byte('[')
+            for i in 0..xs.len() {
+                if i > 0 { out.push_byte(' ') }
+                print_value_kind(xs[i].kind, mut out)
+            }
+            out.push_byte(']')
+        }
+        .Set(xs) => {
+            out.push_str("#{")
+            for i in 0..xs.len() {
+                if i > 0 { out.push_byte(' ') }
+                print_value_kind(xs[i].kind, mut out)
+            }
+            out.push_byte('}')
+        }
+        .Map(es) => {
+            out.push_byte('{')
+            for i in 0..es.len() {
+                if i > 0 { out.push_byte(' ') }
+                print_value_kind(es[i].0.kind, mut out)
+                out.push_byte(' ')
+                print_value_kind(es[i].1.kind, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn Value.to_edn(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    print_value_kind(v.kind, mut out)
+    out.to_str() ?? ""
+}
+
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v.kind {
+        .String(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+pub fn Value.as_keyword(v: Value) -> Option<str> {
+    match v.kind {
+        .Keyword(k) => .Some(k.clone())
+        _ => .None
+    }
+}
+
+pub fn Value.get_key(v: Value, name: str) -> Option<view Value> {
+    match v.kind {
+        .Map(es) => {
+            for i in 0..es.len() {
+                if es[i].0.as_keyword() is .Some(k) {
+                    if k == name {
+                        return .Some(es[i].1)
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Value.is_unset_environment(v: Value) -> bool {
+    match v.kind {
+        .Nil => match v.environment {
+            .Some(ev) => !ev.set && !ev.has_default
+            .None => false
+        }
+        _ => false
+    }
+}
+
+pub fn Value.place(mut v: Value, source: ConfigSource) {
+    v.source = source
+    v.span = empty_span()
+    match v.kind {
+        .List(xs) | .Vector(xs) | .Set(xs) => {
+            let next: Vec<Value> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                let item = clone_value(xs[i])
+                item.place(source)
+                next.push(move item)
+            }
+            v.kind = match v.kind {
+                .List(_) => .List(move next)
+                .Vector(_) => .Vector(move next)
+                _ => .Set(move next)
+            }
+        }
+        .Map(es) => {
+            let next: Vec<(Value, Value)> = Vec.with_capacity(es.len())
+            for i in 0..es.len() {
+                let k = clone_value(es[i].0)
+                let val = clone_value(es[i].1)
+                k.place(source)
+                val.place(source)
+                next.push((move k, move val))
+            }
+            v.kind = .Map(move next)
+        }
+        _ => ()
+    }
+}
+
+pub fn Value.holds(v: Value, target: Value) -> bool {
+    if v.source == target.source && v.span.start == target.span.start && v.span.end == target.span.end {
+        return true
+    }
+    match v.kind {
+        .List(xs) | .Vector(xs) | .Set(xs) => {
+            for i in 0..xs.len() {
+                if xs[i].holds(target) { return true }
+            }
+            false
+        }
+        .Map(es) => {
+            for i in 0..es.len() {
+                if es[i].0.holds(target) || es[i].1.holds(target) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn value_identity(v: Value) -> str {
+    match v.kind {
+        .Number { kind, text } => {
+            if kind == .Integer || kind == .Float {
+                let num_opt: Option<f64> = try std.num.parse_f64(text)
+                if num_opt is .Some(num) {
+                    if num == 0.0 { return "0" }
+                    if num.is_finite() { return light_cljs.build_config.rust_format_f64(num) }
+                }
+            }
+            text.clone()
+        }
+        .List(xs) | .Vector(xs) => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte('[')
+            for i in 0..xs.len() {
+                if i > 0 { out.push_byte(' ') }
+                out.push_str(value_identity(xs[i]))
+            }
+            out.push_byte(']')
+            out.to_str() ?? "[]"
+        }
+        .Set(xs) => {
+            let parts: Vec<str> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { parts.push(value_identity(xs[i])) }
+            parts.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+            let out = std.bytes.Bytes.new()
+            out.push_str("#{")
+            for i in 0..parts.len() {
+                if i > 0 { out.push_byte(' ') }
+                out.push_str(parts[i])
+            }
+            out.push_byte('}')
+            out.to_str() ?? "#{}"
+        }
+        .Map(es) => {
+            let parts: Vec<str> = Vec.with_capacity(es.len())
+            for i in 0..es.len() {
+                parts.push("${value_identity(es[i].0)} ${value_identity(es[i].1)}")
+            }
+            parts.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+            let out = std.bytes.Bytes.new()
+            out.push_byte('{')
+            for i in 0..parts.len() {
+                if i > 0 { out.push_byte(' ') }
+                out.push_str(parts[i])
+            }
+            out.push_byte('}')
+            out.to_str() ?? "{}"
+        }
+        _ => v.to_edn()
+    }
+}
+
+pub struct Entry {
+    pub key: light_cljs.tokenizer.Span
+    pub value: Value
+}
+
+pub fn clone_entry(e: Entry) -> Entry {
+    Entry { key: e.key, value: clone_value(e.value) }
+}
+
+pub struct Layer {
+    pub slots: Vec<Option<Entry>>
+}
+
+pub fn Layer.empty() -> Layer {
+    let slots: Vec<Option<Entry>> = Vec.with_capacity(SETTING_COUNT)
+    for _ in 0..SETTING_COUNT { slots.push(.None) }
+    Layer { slots: move slots }
+}
+
+pub fn Layer.get(l: Layer, s: Setting) -> Option<Entry> {
+    match l.slots[s.index()] {
+        .Some(e) => .Some(clone_entry(e))
+        .None => .None
+    }
+}
+
+pub fn Layer.set(mut l: Layer, s: Setting, key: light_cljs.tokenizer.Span, value: Value) {
+    l.slots[s.index()] = .Some(Entry { key, value: clone_value(value) })
+}
+
+pub fn Layer.overlay(mut l: Layer, upper: Layer) {
+    for i in 0..SETTING_COUNT {
+        if upper.slots[i] is .Some(u) {
+            let cur = std.mem.replace(mut l.slots[i], .None)
+            let next: Entry = match cur {
+                .Some(lo) => {
+                    if (u.value.kind is .Nil) && !(lo.value.kind is .Nil) {
+                        move lo
+                    } else {
+                        Entry { key: u.key, value: deep_merge(move lo.value, clone_value(u.value)) }
+                    }
+                }
+                .None => clone_entry(u)
+            }
+            l.slots[i] = .Some(move next)
+        }
+    }
+}
+
+pub struct BuildDefinition {
+    pub name: str
+    pub span: light_cljs.tokenizer.Span
+    pub source: ConfigSource
+    pub layers: Vec<Layer>
+}
+
+pub fn BuildDefinition.layer(b: BuildDefinition, mode: Option<BuildMode>) -> view Layer {
+    let idx: u64 = match mode {
+        .Some(m) => m.layer()
+        .None => 0
+    }
+    b.layers[idx]
+}
+
+pub fn BuildDefinition.setting(b: BuildDefinition, mode: Option<BuildMode>, s: Setting) -> Option<Value> {
+    match b.layer(mode).get(s) {
+        .Some(e) => .Some(clone_value(e.value))
+        .None => .None
+    }
+}
+
+pub fn BuildDefinition.test_target(b: BuildDefinition, mode: BuildMode) -> bool {
+    let opt: Option<Value> = match b.setting(.Some(mode), .Target) {
+        .Some(v) => .Some(move v)
+        .None => b.setting(.None, .Target)
+    }
+    match opt {
+        .Some(v) => match v.as_keyword() {
+            .Some(k) => k == "node-test" || k == "browser-test"
+            .None => false
+        }
+        .None => false
+    }
+}
+
+pub fn BuildDefinition.output_dir_value(b: BuildDefinition, mode: BuildMode) -> Option<Value> {
+    if b.setting(.Some(mode), .OutputDir) is .Some(v) {
+        if !(v.kind is .Nil) { return .Some(move v) }
+    }
+    b.setting(.None, .OutputDir)
+}
+
+pub fn BuildDefinition.output_dir(b: BuildDefinition, mode: BuildMode) -> Option<str> {
+    match b.output_dir_value(mode) {
+        .Some(v) => v.as_str()
+        .None => .None
+    }
+}
+
+pub struct ConfigFileError {
+    pub path: str
+    pub has_location: bool
+    pub line: u64
+    pub column: u64
+    pub build: Option<str>
+    pub mode: Option<BuildMode>
+    pub message: str
+}
+
+pub fn ConfigFileError.format(e: ConfigFileError) -> str {
+    if e.has_location {
+        "${e.path}:${e.line}:${e.column}: ${e.message}"
+    } else {
+        "${e.path}: ${e.message}"
+    }
+}
+
+pub struct LocatedError {
+    pub span: light_cljs.tokenizer.Span
+    pub message: str
+    pub build: Option<str>
+    pub mode: Option<BuildMode>
+    pub source: Option<ConfigSource>
+}
+
+pub fn located_at(span: light_cljs.tokenizer.Span, msg: str) -> LocatedError {
+    LocatedError { span, message: msg.clone(), build: .None, mode: .None, source: .None }
+}
+
+pub fn located_at_value(v: Value, msg: str) -> LocatedError {
+    LocatedError { span: v.span, message: msg.clone(), build: .None, mode: .None, source: .Some(v.source) }
+}
+
+pub fn located_scoped(move loc: LocatedError, build: str, mode: BuildMode) -> LocatedError {
+    LocatedError { span: loc.span, message: loc.message, build: .Some(build.clone()), mode: .Some(mode), source: loc.source }
+}
+
+pub struct SettingOrigin {
+    pub source: ConfigSource
+    pub span: light_cljs.tokenizer.Span
+    pub has_location: bool
+    pub line: u64
+    pub column: u64
+    pub mode: Option<BuildMode>
+    pub environment: Option<EnvironmentValue>
+    pub flag: Option<str>
+}
+
+pub fn SettingOrigin.format(o: SettingOrigin) -> str {
+    if o.flag is .Some(f) {
+        return f.clone()
+    }
+    if !o.has_location {
+        return "default"
+    }
+    let out = std.bytes.Bytes.new()
+    match o.source {
+        .Default | .Flag(_) => return "default"
+        .File => out.push_str("$FILE_NAME:${o.line}:${o.column}")
+        .LightCljs => out.push_str("$ENVIRONMENT_VARIABLE:${o.line}:${o.column}")
+        .ConfigMerge(idx) => out.push_str("--config-merge $idx:${o.line}:${o.column}")
+    }
+    if o.mode is .Some(m) {
+        out.push_str(" (:${m.name()})")
+    }
+    if o.environment is .Some(ev) {
+        if ev.set {
+            out.push_str(", from ${ev.variable}")
+        } else {
+            out.push_str(", ${ev.variable} unset")
+        }
+    }
+    out.to_str() ?? "default"
+}
+
+pub struct SettingValue {
+    pub value: Value
+    pub origin: SettingOrigin
+}
+
+pub struct BuildSettings {
+    pub build: BuildId
+    pub name: str
+    pub mode: BuildMode
+    pub slots: Vec<Option<SettingValue>>
+    pub flags: Vec<str>
+}
+
+pub fn clone_setting_origin(o: SettingOrigin) -> SettingOrigin {
+    SettingOrigin {
+        source: o.source, span: o.span, has_location: o.has_location, line: o.line, column: o.column,
+        mode: o.mode, environment: clone_env(o.environment), flag: o.flag.clone()
+    }
+}
+
+pub fn BuildSettings.slot(s: BuildSettings, st: Setting) -> Option<SettingValue> {
+    match s.slots[st.index()] {
+        .Some(sv) => .Some(SettingValue { value: clone_value(sv.value), origin: clone_setting_origin(sv.origin) })
+        .None => .None
+    }
+}
+
+pub fn BuildSettings.get(s: BuildSettings, st: Setting) -> Option<Value> {
+    match s.slot(st) {
+        .Some(sv) => .Some(move sv.value)
+        .None => .None
+    }
+}
+
+pub fn BuildSettings.origin(s: BuildSettings, st: Setting) -> Option<SettingOrigin> {
+    match s.slot(st) {
+        .Some(sv) => .Some(move sv.origin)
+        .None => .None
+    }
+}
+
+pub fn deps_config_from_value(opt: Option<Value>) -> DepsConfig {
+    let .Some(v) = opt else { return DepsConfig.disabled() }
+    match v.kind {
+        .Boolean(b) => DepsConfig { enabled: b, aliases: [] }
+        .Map(_) => {
+            let aliases: Vec<str> = []
+            if v.get_key("aliases") is .Some(av) {
+                if av.kind is .Vector(items) {
+                    for i in 0..items.len() {
+                        if items[i].as_keyword() is .Some(nm) {
+                            let seen = for j in 0..aliases.len() {
+                                if aliases[j] == nm { break true }
+                            } else { false }
+                            if !seen { aliases.push(move nm) }
+                        }
+                    }
+                }
+            }
+            DepsConfig { enabled: true, aliases: move aliases }
+        }
+        _ => DepsConfig.disabled()
+    }
+}
+
+pub fn BuildSettings.deps_config(s: BuildSettings) -> DepsConfig {
+    deps_config_from_value(s.get(.Deps))
+}
+
+priv fn flag_source(mut s: BuildSettings, text: str) -> ConfigSource {
+    s.flags.push(text.clone())
+    .Flag(s.flags.len() - 1)
+}
+
+pub fn BuildSettings.flag_origin_of(s: BuildSettings, source: ConfigSource) -> SettingOrigin {
+    let flag: Option<str> = match source {
+        .Flag(idx) => if idx < s.flags.len() { .Some(s.flags[idx].clone()) } else { .None }
+        _ => .None
+    }
+    SettingOrigin { source, span: empty_span(), has_location: false, line: 0, column: 0, mode: .None, environment: .None, flag }
+}
+
+priv fn over_text(s: BuildSettings, st: Setting, lower: SettingValue) -> str {
+    if lower.origin.source == .Default {
+        let mode_prefix = match st {
+            .Optimizations | .ElideAsserts | .LoadTests | .CljsWarnings => "${s.mode.name()} "
+            _ => ""
+        }
+        "over the ${mode_prefix}default ${lower.value.to_edn()}"
+    } else {
+        "over ${lower.value.to_edn()} at ${lower.origin.format()}"
+    }
+}
+
+pub fn BuildSettings.set_by_flag(mut s: BuildSettings, st: Setting, move kind: ValueKind, flag: str) {
+    let text = match s.slot(st) {
+        .Some(lower) => "$flag, ${over_text(s, st, lower)}"
+        .None => flag.clone()
+    }
+    let src = flag_source(mut s, text)
+    let val = Value.default_of(move kind)
+    val.place(src)
+    let orig = s.flag_origin_of(src)
+    s.slots[st.index()] = .Some(SettingValue { value: move val, origin: move orig })
+}
+
+pub fn BuildSettings.set_entry_by_flag(
+    mut s: BuildSettings,
+    cf: ConfigFile,
+    merges: [ConfigMerge],
+    st: Setting,
+    move key: Value,
+    move value: Value,
+    flag: str
+) {
+    let key_id = value_identity(key)
+    let pos_opt: Option<u64> = .None
+    let text = flag.clone()
+    if s.get(st) is .Some(map_v) {
+        if map_v.kind is .Map(es) {
+            for i in 0..es.len() {
+                if value_identity(es[i].0) == key_id {
+                    pos_opt = .Some(i)
+                    let lower = es[i].1
+                    let orig_str = cf.value_origin(s, lower, merges).format()
+                    text = "$flag, over ${lower.to_edn()} at $orig_str"
+                    break
+                }
+            }
+        }
+    }
+    let src = flag_source(mut s, text)
+    key.place(src)
+    value.place(src)
+    let orig = s.flag_origin_of(src)
+    let cur = std.mem.replace(mut s.slots[st.index()], .None)
+    match cur {
+        .Some(sv) => {
+            if sv.value.kind is .Map(es) {
+                let next_es: Vec<(Value, Value)> = Vec.with_capacity(es.len() + 1)
+                for i in 0..es.len() {
+                    if pos_opt is .Some(p) {
+                        if i == p {
+                            next_es.push((clone_value(key), clone_value(value)))
+                            continue
+                        }
+                    }
+                    next_es.push((clone_value(es[i].0), clone_value(es[i].1)))
+                }
+                if pos_opt.is_none() {
+                    next_es.push((move key, move value))
+                }
+                let next_v = Value { kind: .Map(move next_es), span: sv.value.span, environment: sv.value.environment, source: sv.value.source }
+                s.slots[st.index()] = .Some(SettingValue { value: move next_v, origin: sv.origin })
+                return
+            }
+        }
+        .None => ()
+    }
+    let fresh = Value { kind: .Map([(move key, move value)]), span: empty_span(), environment: .None, source: src }
+    s.slots[st.index()] = .Some(SettingValue { value: move fresh, origin: move orig })
+}
+
+pub fn BuildSettings.add_by_flag(mut s: BuildSettings, st: Setting, flag: str, elements: [Value]) {
+    let held: Vec<Value> = []
+    if s.get(st) is .Some(set_v) {
+        if set_v.kind is .Set(xs) {
+            held = clone_value_vec(xs.view_of())
+        }
+    }
+    let added: Vec<Value> = []
+    for i in 0..elements.len() {
+        let eid = value_identity(elements[i])
+        let dup = for j in 0..held.len() {
+            if value_identity(held[j]) == eid { break true }
+        } else { false }
+        let dup2 = dup || for j in 0..added.len() {
+            if value_identity(added[j]) == eid { break true }
+        } else { false }
+        if !dup2 { added.push(clone_value(elements[i])) }
+    }
+    if added.is_empty() { return }
+    let fb = std.bytes.Bytes.new()
+    for i in 0..added.len() {
+        if i > 0 { fb.push_byte(' ') }
+        fb.push_str("$flag ${added[i].to_edn()}")
+    }
+    let flag_s = fb.to_str() ?? ""
+    let text = match s.slot(st) {
+        .Some(lower) => {
+            if lower.origin.source != .Default || !held.is_empty() {
+                "$flag_s, added to ${lower.value.to_edn()} at ${lower.origin.format()}"
+            } else {
+                move flag_s
+            }
+        }
+        .None => move flag_s
+    }
+    let src = flag_source(mut s, text)
+    for i in 0..added.len() {
+        let item = clone_value(added[i])
+        item.place(src)
+        held.push(move item)
+    }
+    let orig = s.flag_origin_of(src)
+    let set_val = Value { kind: .Set(move held), span: empty_span(), environment: .None, source: src }
+    s.slots[st.index()] = .Some(SettingValue { value: move set_val, origin: move orig })
+}
+
+pub struct ConfigMerge {
+    pub index: u64
+    pub text: str
+    pub lines: light_cljs.parser.LineIndex
+    pub layer: Layer
+}
+
+pub struct ConfigFile {
+    pub path: str
+    pub source: str
+    pub lines: light_cljs.parser.LineIndex
+    pub document: Value
+    pub has_light: bool
+    pub light_text: str
+    pub light_lines: light_cljs.parser.LineIndex
+    pub project: str
+    pub top: Layer
+    pub builds: Vec<BuildDefinition>
+}
+
+pub fn merge_name(index: u64) -> str {
+    "--config-merge $index"
+}
+
+pub fn noun(origin: ConfigSource) -> str {
+    match origin {
+        .LightCljs => ENVIRONMENT_VARIABLE
+        .ConfigMerge(_) => "--config-merge"
+        .File | .Default => "the configuration file"
+        .Flag(_) => "the command line"
+    }
+}
+
+priv struct Reader {
+    source: str
+    lines: light_cljs.parser.LineIndex
+    nodes: [light_cljs.parser.Node]
+    discards: [(light_cljs.tokenizer.Span, light_cljs.parser.NodeId)]
+    origin: ConfigSource
+}
+
+priv fn rd_spelled(r: Reader, id: light_cljs.parser.NodeId) -> str {
+    let sb: [u8] = r.source
+    let sp = r.nodes[id.index].span
+    let sr = try std.text.from_utf8_slice(sb[sp.start..sp.end])
+    if sr is .Ok(v) { move v } else { "" }
+}
+
+priv fn rd_position(r: Reader, sp: light_cljs.tokenizer.Span) -> str {
+    let (ln, col) = r.lines.line_column(sp.start) ?? (1, 1)
+    "$ln:$col"
+}
+
+priv fn rd_distinct(r: Reader, values: [Value], what: str) fails { LocatedError } {
+    let ids: Vec<(str, u64)> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        ids.push((value_identity(values[i]), i))
+    }
+    ids.sort_by({ a, b =>
+        let c = light_cljs.build_config.cmp_str_bytes(a.0, b.0)
+        if c != .Equal { c } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+    })
+    let found = false
+    let best_pos: u64 = 0
+    let first_idx: u64 = 0
+    let second_idx: u64 = 0
+    for i in 1..ids.len() {
+        if ids[i].0 == ids[i - 1].0 {
+            let sp = values[ids[i].1].span
+            if !found || sp.start < best_pos {
+                found = true
+                best_pos = sp.start
+                first_idx = ids[i - 1].1
+                second_idx = ids[i].1
+            }
+        }
+    }
+    if found {
+        let first = values[first_idx]
+        let second = values[second_idx]
+        fail located_at(second.span, "duplicate $what ${second.to_edn()}, first given at ${rd_position(r, first.span)}")
+    }
+}
+
+priv fn span_within(outer: light_cljs.tokenizer.Span, inner: light_cljs.tokenizer.Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+priv fn rd_hidden_duplicates(
+    r: Reader,
+    env: (str) -> Option<str>,
+    span: light_cljs.tokenizer.Span,
+    children: [light_cljs.parser.NodeId],
+    keys: [Value]
+) fails { LocatedError } {
+    for di in 0..r.discards.len() {
+        let (dsp, fid) = r.discards[di]
+        if dsp.start <= span.start || dsp.start >= span.end {
+            continue
+        }
+        let in_child = for ci in 0..children.len() {
+            if span_within(r.nodes[children[ci].index].span, dsp) { break true }
+        } else { false }
+        if in_child { continue }
+        let in_disc = for oi in 0..r.discards.len() {
+            if span_within(r.discards[oi].0, dsp) { break true }
+        } else { false }
+        if in_disc { continue }
+        let d_res = try rd_value(r, env, fid)
+        let .Ok(discarded) = d_res else { continue }
+        let hidden = value_identity(discarded)
+        for ki in 0..keys.len() {
+            if value_identity(keys[ki]) == hidden {
+                fail located_at(dsp, "#_ discards a second ${discarded.to_edn()}, beside the key at ${rd_position(r, keys[ki].span)}; delete one of them")
+            }
+        }
+    }
+}
+
+priv fn single_node_kind(text: str) -> Option<light_cljs.parser.NodeKind> {
+    let tree_opt: Option<light_cljs.parser.SyntaxTree> = try light_cljs.parser.parse(text)
+    let .Some(tree) = tree_opt else { return .None }
+    if tree.roots.len() != 1 { return .None }
+    let node = tree.nodes[tree.roots[0].index]
+    if node.span.start == 0 && node.span.end == text.len() {
+        .Some(node.kind)
+    } else {
+        .None
+    }
+}
+
+priv fn rd_env_value(r: Reader, env: (str) -> Option<str>, form: light_cljs.parser.NodeId, span: light_cljs.tokenizer.Span) -> Value fails { LocatedError } {
+    let bad = "#light-cljs/env takes \"NAME\", [\"NAME\"], [\"NAME\" DEFAULT] or [\"NAME\" :as TYPE :default DEFAULT]"
+    let as_type: Option<str> = .None
+    let default_val: Option<Value> = .None
+    let name: str = ""
+    match r.nodes[form.index].kind {
+        .String(_) => {
+            let v = rd_value(r, env, form)?
+            match v.kind {
+                .String(nm) => {
+                    if nm.is_empty() { fail located_at(span, bad) }
+                    name = move nm
+                }
+                _ => fail located_at(span, bad)
+            }
+        }
+        .Collection { kind, children } => {
+            if kind != .Vector || children.is_empty() {
+                fail located_at(span, bad)
+            }
+            let first = rd_value(r, env, children[0])?
+            match first.kind {
+                .String(nm) => {
+                    if nm.is_empty() { fail located_at(span, bad) }
+                    name = move nm
+                }
+                _ => fail located_at(span, bad)
+            }
+            let rest_len = children.len() - 1
+            if rest_len == 1 {
+                default_val = .Some(rd_value(r, env, children[1])?)
+            } else if rest_len > 0 && (rest_len % 2) == 0 {
+                let pairs = rest_len / 2
+                for pi in 0..pairs {
+                    let knode = children[1 + pi * 2]
+                    let vnode = children[2 + pi * 2]
+                    let opt = match r.nodes[knode.index].kind {
+                        .Keyword { auto_resolve } => {
+                            if auto_resolve { fail located_at(span, bad) }
+                            rd_spelled(r, knode)
+                        }
+                        _ => fail located_at(span, bad)
+                    }
+                    if opt == ":as" && as_type.is_none() {
+                        let tv = rd_value(r, env, vnode)?
+                        match tv.as_keyword() {
+                            .Some(kw) => {
+                                if kw == "int" || kw == "bool" || kw == "symbol" || kw == "keyword" {
+                                    as_type = .Some(move kw)
+                                } else {
+                                    fail located_at(tv.span, "#light-cljs/env :as takes :int, :bool, :symbol or :keyword, got ${tv.to_edn()}")
+                                }
+                            }
+                            .None => fail located_at(tv.span, "#light-cljs/env :as takes :int, :bool, :symbol or :keyword, got ${tv.to_edn()}")
+                        }
+                    } else if opt == ":default" && default_val.is_none() {
+                        default_val = .Some(rd_value(r, env, vnode)?)
+                    } else {
+                        fail located_at(span, bad)
+                    }
+                }
+            } else if rest_len > 0 {
+                fail located_at(span, bad)
+            }
+        }
+        _ => fail located_at(span, bad)
+    }
+    let found = env(name)
+    let ev = EnvironmentValue { variable: name.clone(), set: found.is_some(), has_default: default_val.is_some() }
+    let .Some(text) = found else {
+        let kind: ValueKind = match default_val {
+            .Some(dv) => move dv.kind
+            .None => .Nil
+        }
+        return Value { kind: move kind, span, environment: .Some(move ev), source: r.origin }
+    }
+    let kind: ValueKind = match as_type {
+        .None => .String(move text)
+        .Some(t) => {
+            if t == "int" {
+                let tb: [u8] = text
+                let di: u64 = if !tb.is_empty() && (tb[0] == '+' || tb[0] == '-') { 1 } else { 0 }
+                let all_digits = di < tb.len() && for i in di..tb.len() {
+                    if tb[i] < '0' || tb[i] > '9' { break false }
+                } else { true }
+                let parsed: Option<i64> = if all_digits { try std.num.parse_i64(text) } else { .None }
+                let .Some(num) = parsed else {
+                    let qb = std.bytes.Bytes.new()
+                    print_string_into(text, mut qb)
+                    fail located_at(span, "$name is ${qb.to_str() ?? "\"\""}, not a decimal integer (:as :int)")
+                }
+                .Number { kind: .Integer, text: "$num" }
+            } else if t == "bool" {
+                .Boolean(text == "true")
+            } else if t == "symbol" {
+                let ok = match single_node_kind(text) {
+                    .Some(nk) => nk is .Symbol
+                    .None => false
+                }
+                if !ok {
+                    let qb = std.bytes.Bytes.new()
+                    print_string_into(text, mut qb)
+                    fail located_at(span, "$name is ${qb.to_str() ?? "\"\""}, not a symbol (:as :symbol)")
+                }
+                .Symbol(move text)
+            } else {
+                let ok = match single_node_kind(":$text") {
+                    .Some(nk) => match nk {
+                        .Keyword { auto_resolve } => !auto_resolve
+                        _ => false
+                    }
+                    .None => false
+                }
+                if !ok {
+                    let qb = std.bytes.Bytes.new()
+                    print_string_into(text, mut qb)
+                    fail located_at(span, "$name is ${qb.to_str() ?? "\"\""}, not a keyword name (:as :keyword)")
+                }
+                .Keyword(move text)
+            }
+        }
+    }
+    Value { kind: move kind, span, environment: .Some(move ev), source: r.origin }
+}
+
+priv fn rd_value(r: Reader, env: (str) -> Option<str>, id: light_cljs.parser.NodeId) -> Value fails { LocatedError } {
+    let node = r.nodes[id.index]
+    let span = node.span
+    let spelled = rd_spelled(r, id)
+    let kind: ValueKind = match node.kind {
+        .Nil => .Nil
+        .Boolean(b) => .Boolean(b)
+        .Symbol => .Symbol(move spelled)
+        .Keyword { auto_resolve } => {
+            if auto_resolve {
+                fail located_at(span, "$spelled: EDN has no auto-resolved keywords; write the namespace in full")
+            }
+            let sb: [u8] = spelled
+            let sr = try std.text.from_utf8_slice(sb[1..sb.len()])
+            let rest = if sr is .Ok(v) { move v } else { "" }
+            .Keyword(move rest)
+        }
+        .Number(nk) => .Number { kind: nk, text: move spelled }
+        .SymbolicValue(sv) => .Symbolic(sv)
+        .String(sv) => {
+            let sb: [u8] = r.source
+            let units = sv.to_utf16(sb)
+            let b = std.bytes.Bytes.new()
+            let i: u64 = 0
+            let has_lone = false
+            while i < units.len() {
+                let u = units[i].to_u32()
+                if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len() {
+                    let lo = units[i + 1].to_u32()
+                    if lo >= 0xdc00 && lo <= 0xdfff {
+                        let cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                        push_utf8_cp_local(mut b, cp)
+                        i += 2
+                        continue
+                    }
+                }
+                if u >= 0xd800 && u <= 0xdfff {
+                    has_lone = true
+                    break
+                }
+                push_utf8_cp_local(mut b, u)
+                i += 1
+            }
+            if has_lone {
+                .Utf16String(move units)
+            } else {
+                .String(b.to_str() ?? "")
+            }
+        }
+        .Regex | .Character(_) | .Discard { .. } | .Argument { .. } => .Other(move spelled)
+        .Collection { kind, children } => {
+            if kind == .AnonymousFn {
+                fail located_at(span, "#(...) is code; the configuration file holds EDN data")
+            }
+            let values: Vec<Value> = Vec.with_capacity(children.len())
+            for i in 0..children.len() {
+                values.push(rd_value(r, env, children[i])?)
+            }
+            match kind {
+                .List => .List(move values)
+                .Vector => .Vector(move values)
+                .Set => {
+                    rd_distinct(r, values.view_of(), "element")?
+                    .Set(move values)
+                }
+                _ => {
+                    let pairs = values.len() / 2
+                    let entries: Vec<(Value, Value)> = Vec.with_capacity(pairs)
+                    let keys: Vec<Value> = Vec.with_capacity(pairs)
+                    for i in 0..pairs {
+                        let k = clone_value(values[i * 2])
+                        let v = clone_value(values[i * 2 + 1])
+                        keys.push(clone_value(k))
+                        entries.push((move k, move v))
+                    }
+                    rd_distinct(r, keys.view_of(), "key")?
+                    rd_hidden_duplicates(r, env, span, children.view_of(), keys.view_of())?
+                    .Map(move entries)
+                }
+            }
+        }
+        .Tagged { tag, form } => {
+            let tag_s = rd_spelled(r, tag)
+            if tag_s == ENVIRONMENT_TAG {
+                return rd_env_value(r, env, form, span)?
+            } else if tag_s == "shadow/env" || tag_s == "env" {
+                fail located_at(span, "#$tag_s: write #light-cljs/env, which takes the same forms")
+            } else {
+                fail located_at(span, "#$tag_s: the configuration file reads no tagged literal but #light-cljs/env")
+            }
+        }
+        .Conditional { splicing, .. } => {
+            let prefix = if splicing { "#?@" } else { "#?" }
+            fail located_at(span, "$prefix: the configuration file is EDN, which has no reader conditionals")
+        }
+        .NamespacedMap { .. } => {
+            fail located_at(span, "the configuration file reads no namespaced map syntax; write each key in full")
+        }
+        .Metadata { .. } => {
+            fail located_at(span, "^: the configuration file is EDN, which has no metadata")
+        }
+        .Prefix { kind, .. } => {
+            let nm = match kind {
+                .Quote => "quote"
+                .SyntaxQuote => "syntax quote"
+                .Unquote => "unquote"
+                .UnquoteSplicing => "unquote-splicing"
+                .Deref => "deref"
+                .VarQuote => "var"
+            }
+            fail located_at(span, "the configuration file is EDN, which has no $nm form")
+        }
+        .ReadEval { .. } => {
+            fail located_at(span, "#=: the configuration file is EDN, which has no reader evaluation")
+        }
+    }
+    Value { kind: move kind, span, environment: .None, source: r.origin }
+}
+
+priv fn push_utf8_cp_local(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+pub fn read_document(
+    source: str,
+    lines: light_cljs.parser.LineIndex,
+    env: (str) -> Option<str>,
+    origin: ConfigSource
+) -> Option<Value> fails { LocatedError } {
+    let p = light_cljs.parser.Parser.new().retaining_discards()
+    let bs: [u8] = source
+    let roots: Vec<light_cljs.parser.NodeId> = []
+    loop {
+        let next = p.read_form(bs) catch {
+            err => fail located_at(err.span, err.message())
+        }
+        match next {
+            .Some(id) => roots.push(id)
+            .None => break
+        }
+    }
+    let discards: Vec<(light_cljs.tokenizer.Span, light_cljs.parser.NodeId)> = []
+    for i in 0..p.discarded.len() {
+        let did = p.discarded[i]
+        let dn = p.nodes[did.index]
+        if dn.kind is .Discard { form } {
+            discards.push((dn.span, form))
+        }
+    }
+    discards.sort_by({ a, b =>
+        if a.0.start < b.0.start { .Less } else if a.0.start > b.0.start { .Greater } else { .Equal }
+    })
+    let reader = Reader {
+        source: source.clone()
+        lines: lines.clone()
+        nodes: p.nodes.view_of()
+        discards: discards.view_of()
+        origin
+    }
+    if roots.is_empty() {
+        .None
+    } else if roots.len() == 1 {
+        .Some(rd_value(reader, env, roots[0])?)
+    } else {
+        fail located_at(p.nodes[roots[1].index].span, "${noun(origin)} holds one map; this is a second form")
+    }
+}
+
+pub fn Value.parse_edn(text: str) -> Value fails { light_cljs.build_config.BuildConfigError } {
+    let lines = light_cljs.parser.LineIndex.new(text)
+    let opt = read_document(text, lines, { _ => .None }, .Default) catch {
+        err => fail light_cljs.build_config.BuildConfigError { msg: err.message }
+    }
+    let .Some(val) = opt else {
+        fail light_cljs.build_config.BuildConfigError { msg: "${light_cljs.build_config.debug_quote(text)} holds no form" }
+    }
+    val.place(.Default)
+    val
+}
+
+priv fn distinct_values(lower: [Value], upper: [Value]) -> Vec<Value> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<Value> = Vec.with_capacity(lower.len() + upper.len())
+    for i in 0..lower.len() {
+        let id = value_identity(lower[i])
+        if seen.insert(move id) {
+            out.push(clone_value(lower[i]))
+        }
+    }
+    for i in 0..upper.len() {
+        let id = value_identity(upper[i])
+        if seen.insert(move id) {
+            out.push(clone_value(upper[i]))
+        }
+    }
+    out
+}
+
+pub fn deep_merge(move lower: Value, move upper: Value) -> Value {
+    if lower.kind is .Nil { return move upper }
+    if upper.kind is .Nil { return move lower }
+    let span = upper.span
+    let env = upper.environment
+    let source = upper.source
+    let kind: ValueKind = match lower.kind {
+        .Map(les) => {
+            if upper.kind is .Map(ues) {
+                let entries: Vec<(Value, Value)> = Vec.with_capacity(les.len() + ues.len())
+                let index: Map<str, u64> = Map.new()
+                for i in 0..les.len() {
+                    let k = clone_value(les[i].0)
+                    let v = clone_value(les[i].1)
+                    index.insert(value_identity(k), entries.len())
+                    entries.push((move k, move v))
+                }
+                for i in 0..ues.len() {
+                    let uk = clone_value(ues[i].0)
+                    let uv = clone_value(ues[i].1)
+                    let kid = value_identity(uk)
+                    match index.lookup(kid) {
+                        .Some(pos) => {
+                            let below = std.mem.replace(mut entries[pos].1, Value.default_of(.Nil))
+                            entries[pos].1 = deep_merge(move below, move uv)
+                        }
+                        .None => {
+                            index.insert(move kid, entries.len())
+                            entries.push((move uk, move uv))
+                        }
+                    }
+                }
+                .Map(move entries)
+            } else {
+                move upper.kind
+            }
+        }
+        .Vector(lxs) => {
+            if upper.kind is .Vector(uxs) {
+                .Vector(distinct_values(lxs.view_of(), uxs.view_of()))
+            } else {
+                move upper.kind
+            }
+        }
+        .Set(lxs) => {
+            if upper.kind is .Set(uxs) {
+                .Set(distinct_values(lxs.view_of(), uxs.view_of()))
+            } else {
+                move upper.kind
+            }
+        }
+        _ => move upper.kind
+    }
+    Value { kind: move kind, span, environment: move env, source }
+}
+
+pub fn lexical_join(base: str, path: str) -> str {
+    let flavor = std.path.host_flavor()
+    let joined = if std.path.is_abs_in(flavor, path) { path.clone() } else { std.path.join_in(flavor, base, path) }
+    std.path.normalize_in(flavor, joined)
+}
+
+pub fn ConfigFile.discover(start: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let abs = std.sys.Fs.resolve(start) catch { std.sys.IoError { .. } => return .None }
+    let cur = move abs
+    loop {
+        let candidate = std.path.join_in(flavor, cur, FILE_NAME)
+        let st_res = try std.sys.Fs.stat(candidate)
+        if st_res is .Ok(st) {
+            if st.kind is .File {
+                return .Some(move candidate)
+            }
+            if st.kind is .Symlink {
+                let r_res = try std.sys.Fs.resolve(candidate)
+                if r_res is .Ok(real) {
+                    let rst_res = try std.sys.Fs.stat(real)
+                    if rst_res is .Ok(rst) {
+                        if rst.kind is .File {
+                            return .Some(move candidate)
+                        }
+                    }
+                }
+            }
+        }
+        if std.path.is_root_in(flavor, cur) {
+            return .None
+        }
+        let next = std.path.parent_in(flavor, cur) catch { std.NotFound { .. } => return .None }
+        if next == cur || next.is_empty() {
+            return .None
+        }
+        cur = move next
+    }
+}
+
+pub fn format_io_kind(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory (os error 2)"
+        .Denied => "Permission denied (os error 13)"
+        .Exists => "File exists (os error 17)"
+        .NotDir => "Not a directory (os error 20)"
+        .IsDir => "Is a directory (os error 21)"
+        .Invalid => "Invalid argument (os error 22)"
+        .BrokenPipe => "Broken pipe (os error 32)"
+        .Other { code } => "${kind.message()} (os error $code)"
+        _ => kind.message()
+    }
+}
+
+pub fn ConfigFile.read(path: str, env: (str) -> Option<str>) -> ConfigFile needs { std.sys.Fs } fails { ConfigFileError } {
+    let source = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail ConfigFileError {
+            path: path.clone(), has_location: false, line: 0, column: 0, build: .None, mode: .None,
+            message: "cannot read the configuration file: ${format_io_kind(kind)}"
+        }
+        std.Malformed { .. } => fail ConfigFileError {
+            path: path.clone(), has_location: false, line: 0, column: 0, build: .None, mode: .None,
+            message: "cannot read the configuration file: stream did not contain valid UTF-8"
+        }
+    }
+    ConfigFile.from_source(path, move source, env)?
+}
+
+pub fn locate_error(
+    cf_path: str,
+    cf_lines: light_cljs.parser.LineIndex,
+    has_light: bool,
+    light_lines: light_cljs.parser.LineIndex,
+    merges: [ConfigMerge],
+    err: LocatedError,
+    default_src: ConfigSource
+) -> ConfigFileError {
+    let src = err.source ?? default_src
+    let (line, col): (u64, u64) = match src {
+        .File => cf_lines.line_column(err.span.start) ?? (1, 1)
+        .LightCljs => if has_light { light_lines.line_column(err.span.start) ?? (1, 1) } else { (1, 1) }
+        .ConfigMerge(idx) => {
+            let found: (u64, u64) = (1, 1)
+            for i in 0..merges.len() {
+                if merges[i].index == idx {
+                    found = merges[i].lines.line_column(err.span.start) ?? (1, 1)
+                    break
+                }
+            }
+            found
+        }
+        .Default | .Flag(_) => (1, 1)
+    }
+    let path = match src {
+        .LightCljs => ENVIRONMENT_VARIABLE
+        .ConfigMerge(idx) => merge_name(idx)
+        _ => cf_path.clone()
+    }
+    ConfigFileError {
+        path: move path, has_location: true, line, column: col,
+        build: err.build.clone(), mode: err.mode, message: err.message.clone()
+    }
+}
+
+pub fn origin_of(
+    cf_lines: light_cljs.parser.LineIndex,
+    has_light: bool,
+    light_lines: light_cljs.parser.LineIndex,
+    merges: [ConfigMerge],
+    v: Value,
+    mode: Option<BuildMode>
+) -> SettingOrigin {
+    let (has_loc, line, col): (bool, u64, u64) = match v.source {
+        .Default | .Flag(_) => (false, 0, 0)
+        .File => {
+            let (ln, c) = cf_lines.line_column(v.span.start) ?? (1, 1)
+            (true, ln, c)
+        }
+        .LightCljs => {
+            let pair: (u64, u64) = if has_light { light_lines.line_column(v.span.start) ?? (1, 1) } else { (1, 1) }
+            (true, pair.0, pair.1)
+        }
+        .ConfigMerge(idx) => {
+            let res: (u64, u64) = (1, 1)
+            for i in 0..merges.len() {
+                if merges[i].index == idx {
+                    res = merges[i].lines.line_column(v.span.start) ?? (1, 1)
+                    break
+                }
+            }
+            (true, res.0, res.1)
+        }
+    }
+    SettingOrigin {
+        source: v.source, span: v.span, has_location: has_loc, line, column: col,
+        mode, environment: clone_env(v.environment), flag: .None
+    }
+}
+
+pub fn ConfigFile.from_source(
+    path: str,
+    move source: str,
+    env: (str) -> Option<str>
+) -> ConfigFile needs { std.sys.Fs } fails { ConfigFileError } {
+    let lines = light_cljs.parser.LineIndex.new(source)
+    let light_text_opt: Option<str> = match env(ENVIRONMENT_VARIABLE) {
+        .Some(t) => if t.is_empty() { .None } else { .Some(move t) }
+        .None => .None
+    }
+    let has_light_text = light_text_opt.is_some()
+    let light_text = match light_text_opt {
+        .Some(t) => move t
+        .None => ""
+    }
+    let light_lines = light_cljs.parser.LineIndex.new(light_text)
+    let empty_merges: [ConfigMerge; 0] = []
+    let doc_opt = read_document(source, lines, env, .File) catch {
+        err => fail locate_error(path, lines, has_light_text, light_lines, empty_merges, err, .File)
+    }
+    let .Some(document) = doc_opt else {
+        let err = located_at(empty_span(), "the configuration file is empty; it holds one map, such as {:source-paths [\"src\"] :builds {...}}")
+        fail locate_error(path, lines, has_light_text, light_lines, empty_merges, err, .File)
+    }
+    let light_doc_opt: Option<Value> = if has_light_text {
+        read_document(light_text, light_lines, env, .LightCljs) catch {
+            err => fail locate_error(path, lines, true, light_lines, empty_merges, err, .LightCljs)
+        }
+    } else {
+        .None
+    }
+    let has_light = light_doc_opt.is_some()
+    let merged = validate_document(document, has_light, .File) catch {
+        err => fail locate_error(path, lines, has_light, light_lines, empty_merges, err, .File)
+    }
+    if light_doc_opt is .Some(ldoc) {
+        let overlay = validate_document(ldoc, true, .LightCljs) catch {
+            err => fail locate_error(path, lines, true, light_lines, empty_merges, err, .LightCljs)
+        }
+        overlay_document(mut merged, move overlay)
+        for i in 0..merged.builds.len() {
+            check_required(merged.builds[i]) catch {
+                err => fail locate_error(path, lines, true, light_lines, empty_merges, err, .File)
+            }
+        }
+        check_complete(merged, document.span) catch {
+            err => fail locate_error(path, lines, true, light_lines, empty_merges, err, .File)
+        }
+    }
+    for i in 0..merged.builds.len() {
+        let b = merged.builds[i]
+        for mi in 0..2u64 {
+            let mode: BuildMode = if mi == 0 { .Dev } else { .Release }
+            let mods: Option<Value> = .None
+            if b.layer(.None).get(.Modules) is .Some(e0) {
+                mods = .Some(clone_value(e0.value))
+            }
+            if b.layer(.Some(mode)).get(.Modules) is .Some(em) {
+                mods = match mods {
+                    .Some(lo) => {
+                        if (em.value.kind is .Nil) && !(lo.kind is .Nil) { .Some(move lo) }
+                        else { .Some(deep_merge(move lo, clone_value(em.value))) }
+                    }
+                    .None => .Some(clone_value(em.value))
+                }
+            }
+            if mods is .Some(mv) {
+                check_modules_value(mv, b.name, mode) catch {
+                    err => fail locate_error(path, lines, has_light, light_lines, empty_merges, err, .File)
+                }
+            }
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let parent_res = try std.path.parent_in(flavor, path)
+    let parent = if parent_res is .Ok(v) { move v } else { "" }
+    let parent_dir = if parent.is_empty() { "." } else { move parent }
+    let project = std.sys.Fs.resolve(parent_dir) catch { std.sys.IoError { .. } => parent_dir.clone() }
+    ConfigFile {
+        path: path.clone()
+        source: move source
+        lines: move lines
+        document: move document
+        has_light
+        light_text: if has_light { move light_text } else { "" }
+        light_lines: move light_lines
+        project: move project
+        top: move merged.top
+        builds: move merged.builds
+    }
+}
+
+pub fn ConfigFile.find_build(cf: ConfigFile, name: str) -> Option<BuildId> {
+    let lo: u64 = 0
+    let hi = cf.builds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let ord = light_cljs.build_config.cmp_str_bytes(cf.builds[mid].name, name)
+        if ord == .Equal { return .Some(BuildId { index: mid.to_u32() }) }
+        else if ord == .Less { lo = mid + 1 }
+        else { hi = mid }
+    }
+    .None
+}
+
+pub fn ConfigFile.build(cf: ConfigFile, id: BuildId) -> view BuildDefinition {
+    cf.builds[id.index.to_u64()]
+}
+
+pub fn ConfigFile.suggest_build(cf: ConfigFile, name: str) -> Option<str> {
+    let cands: Vec<str> = Vec.with_capacity(cf.builds.len())
+    for i in 0..cf.builds.len() { cands.push(cf.builds[i].name.clone()) }
+    suggest_name(name, cands.view_of())
+}
+
+pub fn ConfigFile.setting(cf: ConfigFile, s: Setting) -> Option<Value> {
+    match cf.top.get(s) {
+        .Some(e) => .Some(clone_value(e.value))
+        .None => .None
+    }
+}
+
+pub fn ConfigFile.origin(cf: ConfigFile, v: Value, merges: [ConfigMerge]) -> SettingOrigin {
+    origin_of(cf.lines, cf.has_light, cf.light_lines, merges, v, .None)
+}
+
+pub fn ConfigFile.resolve(cf: ConfigFile, path: str) -> str {
+    lexical_join(cf.project, path)
+}
+
+pub fn ConfigFile.settings(
+    cf: ConfigFile,
+    build: BuildId,
+    mode: BuildMode,
+    merges: [ConfigMerge]
+) -> BuildSettings fails { ConfigFileError } {
+    merged_settings_inner(cf, build, mode, merges, true)?
+}
+
+pub fn ConfigFile.settings_before_flags(
+    cf: ConfigFile,
+    build: BuildId,
+    mode: BuildMode,
+    merges: [ConfigMerge]
+) -> BuildSettings fails { ConfigFileError } {
+    merged_settings_inner(cf, build, mode, merges, false)?
+}
+
+pub fn ConfigFile.check_outputs(
+    cf: ConfigFile,
+    settings: [BuildSettings],
+    merges: [ConfigMerge]
+) fails { ConfigFileError } {
+    let seen: Map<str, str> = Map.new()
+    for i in 0..settings.len() {
+        let bs = settings[i]
+        let .Some(val) = bs.get(.OutputDir) else { continue }
+        let .Some(text) = val.as_str() else { continue }
+        let target = lexical_join(cf.project, text)
+        match seen.lookup(target) {
+            .Some(other_name) => {
+                let (a, b) = if light_cljs.build_config.cmp_str_bytes(other_name, bs.name) != .Greater { (other_name.clone(), bs.name.clone()) } else { (bs.name.clone(), other_name.clone()) }
+                let err = located_scoped(
+                    located_at_value(val, "builds :$a and :$b both write $text in ${bs.mode.name()} mode"),
+                    bs.name, bs.mode
+                )
+                fail locate_error(cf.path, cf.lines, cf.has_light, cf.light_lines, merges, err, .File)
+            }
+            .None => seen.insert(move target, bs.name.clone())
+        }
+    }
+}
