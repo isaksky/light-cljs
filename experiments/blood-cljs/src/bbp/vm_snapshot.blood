@@ -1116,6 +1116,11 @@ priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.O
     for g in snap.generators { generators.push(clone_generator(g)) }
     let async_gens: Vec<bbp.vm.eval_core.AsyncGenState> = Vec.with_capacity(snap.async_gens.len())
     for ag in snap.async_gens { async_gens.push(clone_async_gen(ag)) }
+    let buf_bytes = snap.buffer_bytes.len()
+    let live_ent = if snap.objs.len() > snap.strings.len() { snap.objs.len() } else { snap.strings.len() }
+    let gc_th = if live_ent * 2 > bbp.vm.reclaim.DEFAULT_MIN_OBJS { live_ent * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_OBJS }
+    let gc_uth = if snap.units.len() * 2 > bbp.vm.reclaim.DEFAULT_MIN_UNITS { snap.units.len() * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_UNITS }
+    let gc_bth = if buf_bytes * 2 > bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES { buf_bytes * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES }
     bbp.vm.eval_core.VmHeap {
         strings: copy_vec(snap.strings)
         units: copy_vec(snap.units)
@@ -1182,6 +1187,18 @@ priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.O
         fault: .None
         threw: false
         thrown_val: bbp.vm.value.js_undefined()
+        gc_enabled: true
+        gc_inhibit: 0
+        gc_min_objs: bbp.vm.reclaim.DEFAULT_MIN_OBJS
+        gc_min_units: bbp.vm.reclaim.DEFAULT_MIN_UNITS
+        gc_min_buf_bytes: bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES
+        gc_threshold: gc_th
+        gc_units_threshold: gc_uth
+        gc_buf_bytes: buf_bytes
+        gc_buf_bytes_threshold: gc_bth
+        gc_collections: 0
+        gc_reclaimed_objs: 0
+        gc_reclaimed_units: 0
     }
 }
 
@@ -1477,4 +1494,18 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
     h.fault = .None
     h.threw = false
     h.thrown_val = bbp.vm.value.js_undefined()
+    let buf_bytes = snap.buffer_bytes.len()
+    let live_ent = if snap.objs.len() > snap.strings.len() { snap.objs.len() } else { snap.strings.len() }
+    h.gc_enabled = true
+    h.gc_inhibit = 0
+    h.gc_min_objs = bbp.vm.reclaim.DEFAULT_MIN_OBJS
+    h.gc_min_units = bbp.vm.reclaim.DEFAULT_MIN_UNITS
+    h.gc_min_buf_bytes = bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES
+    h.gc_threshold = if live_ent * 2 > bbp.vm.reclaim.DEFAULT_MIN_OBJS { live_ent * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_OBJS }
+    h.gc_units_threshold = if snap.units.len() * 2 > bbp.vm.reclaim.DEFAULT_MIN_UNITS { snap.units.len() * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_UNITS }
+    h.gc_buf_bytes = buf_bytes
+    h.gc_buf_bytes_threshold = if buf_bytes * 2 > bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES { buf_bytes * 2 } else { bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES }
+    h.gc_collections = 0
+    h.gc_reclaimed_objs = 0
+    h.gc_reclaimed_units = 0
 }

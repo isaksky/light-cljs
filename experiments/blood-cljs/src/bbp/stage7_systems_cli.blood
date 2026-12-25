@@ -411,10 +411,359 @@ priv fn cmd_stage7u_smoke() -> u8 needs { std.sys.Stdio } {
     write_stdout(out)
 }
 
+priv fn cmd_stage7v_parity() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+
+    // 1. temp-obj-closure-churn
+    let s1 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s1, "'ok';", 100000)
+    s1.set_gc_thresholds(2048, 16384, 65536)
+    let .Some(v1) = eval_str(mut s1, r"
+        let acc = 0;
+        for (let i = 0; i < 20000; i++) {
+            const o = { a: i, b: i + 1, c: [i, i * 2] };
+            const f = (x) => x + o.a;
+            acc += f(o.b) - o.c[0];
+        }
+        String(acc);
+    ", 200000000) else { return 1 }
+    out.push_str("temp-obj-closure-churn\t$v1\n")
+
+    // 2. temp-string-churn
+    let s2 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s2, "'ok';", 100000)
+    s2.set_gc_thresholds(2048, 16384, 65536)
+    let .Some(v2) = eval_str(mut s2, r"
+        let last = '';
+        let total = 0;
+        for (let i = 0; i < 10000; i++) {
+            const s = 'item-' + i + '-' + (i * 7);
+            total += s.length;
+            if (i === 9999) last = s;
+        }
+        total + '|' + last;
+    ", 200000000) else { return 1 }
+    out.push_str("temp-string-churn\t$v2\n")
+
+    // 3. temp-bigint-churn
+    let s3 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s3, "'ok';", 100000)
+    s3.set_gc_thresholds(2048, 16384, 65536)
+    let .Some(v3) = eval_str(mut s3, r"
+        let sum = 0n;
+        const base = 9007199254740993n;
+        for (let i = 0n; i < 3000n; i++) {
+            sum += (base + i) - base;
+        }
+        sum.toString();
+    ", 200000000) else { return 1 }
+    out.push_str("temp-bigint-churn\t$v3\n")
+
+    // 4. temp-buffer-ta-churn
+    let s4 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s4, "'ok';", 100000)
+    s4.set_gc_thresholds(2048, 16384, 65536)
+    let .Some(v4) = eval_str(mut s4, r"
+        let sum = 0;
+        for (let i = 0; i < 120; i++) {
+            const ab = new ArrayBuffer(2048);
+            const ta = new Int32Array(ab);
+            const dv = new DataView(ab);
+            ta[0] = i;
+            ta[1] = i * 3;
+            dv.setInt32(8, i * 5, true);
+            sum += ta[0] + ta[1] + dv.getInt32(8, true);
+        }
+        String(sum);
+    ", 200000000) else { return 1 }
+    out.push_str("temp-buffer-ta-churn\t$v4\n")
+
+    // 5. cycles-and-survive
+    let s5 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s5, "'ok';", 100000)
+    s5.set_gc_thresholds(1024, 8192, 32768)
+    let .Some(v5) = eval_str(mut s5, r"
+        for (let i = 0; i < 800; i++) {
+            const a = { i };
+            const b = { peer: a };
+            a.peer = b;
+        }
+        const r1 = { tag: 'alpha' };
+        const r2 = { tag: 'beta', back: r1 };
+        r1.next = r2;
+        r1.next.back.tag + ':' + r1.next.tag;
+    ", 50000000) else { return 1 }
+    let _ = s5.collect_gc()
+    out.push_str("cycles-and-survive\t$v5\n")
+
+    // 6. complex-objects-survive
+    let s6 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s6, "'ok';", 100000)
+    s6.set_gc_thresholds(768, 8192, 32768)
+    let .Some(v6) = eval_str(mut s6, r"
+        class Base { constructor(x) { this.x = x; } val() { return this.x * 2; } }
+        class Sub extends Base {
+            #s = 0;
+            constructor(x) { super(x); this.#s = x + 5; }
+            read() { return super.val() + this.#s; }
+        }
+        const sub = new Sub(11);
+        function mkArgs(a, b) { a = a + 3; return [arguments[0], arguments[1], b]; }
+        const ar = mkArgs(4, 9);
+        const prx = new Proxy({ k: 7 }, { get(t, p) { return p === 'k' ? t.k * 3 : t[p]; } });
+        const rev = Proxy.revocable({ z: 99 }, {});
+        function add(a, b) { return this.base + a + b; }
+        const bfn = add.bind({ base: 100 }, 20);
+        for (let i = 0; i < 600; i++) { ({ pad: i }); }
+        const zv = rev.proxy.z;
+        rev.revoke();
+        let threw = false;
+        try { void rev.proxy.z; } catch (e) { threw = true; }
+        [sub.read(), ar.join(','), prx.k, zv, threw, bfn(3)].join('|');
+    ", 50000000) else { return 1 }
+    out.push_str("complex-objects-survive\t$v6\n")
+
+    // 7. weakmap-weakset-ephemeron
+    let s7 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s7, "'ok';", 100000)
+    s7.set_gc_thresholds(1024, 8192, 32768)
+    let .Some(_) = eval_str(mut s7, r"
+        globalThis.wm = new WeakMap();
+        globalThis.ws = new WeakSet();
+        const k1 = { id: 1 }, k2 = { id: 2 }, k3 = { id: 3 };
+        globalThis.wm.set(k1, k2);
+        globalThis.wm.set(k2, k3);
+        globalThis.wm.set(k3, { ans: 42 });
+        globalThis.ws.add(k1);
+        globalThis.k1 = k1;
+        for (let i = 0; i < 500; i++) {
+            const dk = { i };
+            globalThis.wm.set(dk, { back: dk });
+            globalThis.ws.add(dk);
+        }
+        'ok';
+    ", 50000000) else { return 1 }
+    let _ = s7.collect_gc()
+    let .Some(v7) = eval_str(mut s7, r"
+        const a = globalThis.wm.get(globalThis.k1);
+        const b = globalThis.wm.get(a);
+        const c = globalThis.wm.get(b);
+        c.ans + '|' + globalThis.ws.has(globalThis.k1) + '|' + globalThis.wm.has(globalThis.k1);
+    ", 10000000) else { return 1 }
+    out.push_str("weakmap-weakset-ephemeron\t$v7\n")
+
+    // 8. generator-survive
+    let s8 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s8, "'ok';", 100000)
+    s8.set_gc_thresholds(768, 8192, 32768)
+    let .Some(_) = eval_str(mut s8, r"
+        function* gen(n) {
+            let x = n;
+            const d = yield x;
+            x += d;
+            yield x;
+            return x * 2;
+        }
+        globalThis.g = gen(10);
+        globalThis.g0 = globalThis.g.next().value;
+        for (let i = 0; i < 600; i++) { ({ g: i }); }
+        'ok';
+    ", 50000000) else { return 1 }
+    let _ = s8.collect_gc()
+    let .Some(v8) = eval_str(mut s8, r"
+        const a = globalThis.g.next(5).value;
+        const b = globalThis.g.next().value;
+        globalThis.g0 + '|' + a + '|' + b;
+    ", 10000000) else { return 1 }
+    out.push_str("generator-survive\t$v8\n")
+
+    // 9. promise-async-gc
+    let s9 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s9, "'ok';", 100000)
+    s9.set_gc_thresholds(1024, 8192, 32768)
+    let .Some(_) = eval_str(mut s9, r"
+        globalThis.pSum = 0;
+        async function chain(n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const o = { v: await Promise.resolve(i) };
+                acc += o.v;
+            }
+            globalThis.pSum = acc;
+        }
+        chain(100);
+        'ok';
+    ", 50000000) else { return 1 }
+    let jr9 = s9.run_jobs(50000000)
+    if jr9.status != .Returned { return 1 }
+    let _ = s9.collect_gc()
+    let .Some(v9) = eval_str(mut s9, "String(globalThis.pSum);", 1000000) else { return 1 }
+    out.push_str("promise-async-gc\t$v9\n")
+
+    // 10. rt-repeated-eval-gc
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let s10 = bbp.vm.eval_core.SessionVm.new()
+    let .Some(_) = eval_str(mut s10, "globalThis.__lightRt = $rt_src; 'ok';", 200000000) else { return 1 }
+    let _ = s10.collect_gc()
+    let round_src = r"
+        (() => {
+            const rt = globalThis.__lightRt;
+            const c = rt.core;
+            let acc = 0;
+            for (let i = 0; i < 20; i++) {
+                const v = rt.vector(i, i + 1, i + 2);
+                const m = rt.mapFromArray([rt.keyword(null, 'k'), v]);
+                acc += c.prStr(m).length;
+            }
+            return String(acc);
+        })();
+    "
+    let last_rt = ""
+    for _ in 0..20u64 {
+        let .Some(rv) = eval_str(mut s10, round_src, 50000000) else { return 1 }
+        last_rt = move rv
+        let _ = s10.collect_gc()
+    }
+    out.push_str("rt-repeated-eval-gc\t$last_rt\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7v_bench() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+
+    // 1. gc-obj-closure-100k
+    let s1 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s1, "'ok';", 100000)
+    s1.set_gc_thresholds(32768, 262144, 16777216)
+    let t0 = std.sys.Clock.now()
+    let .Some(r1) = eval_str(mut s1, r"
+        let acc = 0;
+        for (let i = 0; i < 50000; i++) {
+            const o = { a: i, b: i + 1 };
+            const f = (x) => x + o.a;
+            acc += f(o.b) - i;
+        }
+        String(acc);
+    ", 200000000) else { return 1 }
+    let d1 = std.sys.Clock.now() - t0
+    let _ = s1.collect_gc()
+    let m1 = s1.heap_metrics()
+
+    // 2. gc-string-50k
+    let s2 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s2, "'ok';", 100000)
+    s2.set_gc_thresholds(32768, 262144, 16777216)
+    let t1 = std.sys.Clock.now()
+    let .Some(r2) = eval_str(mut s2, r"
+        let total = 0;
+        for (let i = 0; i < 50000; i++) {
+            const s = 'item-' + i + '-' + (i * 3);
+            total += s.length;
+        }
+        String(total);
+    ", 200000000) else { return 1 }
+    let d2 = std.sys.Clock.now() - t1
+    let _ = s2.collect_gc()
+    let m2 = s2.heap_metrics()
+
+    // 3. gc-buffer-200x16k
+    let s3 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s3, "'ok';", 100000)
+    s3.set_gc_thresholds(32768, 262144, 524288)
+    let t2 = std.sys.Clock.now()
+    let .Some(r3) = eval_str(mut s3, r"
+        let sum = 0;
+        for (let i = 0; i < 200; i++) {
+            const ab = new ArrayBuffer(16384);
+            const u8 = new Uint8Array(ab);
+            u8[0] = i & 255;
+            u8[16383] = (i * 3) & 255;
+            sum += u8[0] + u8[16383];
+        }
+        String(sum);
+    ", 200000000) else { return 1 }
+    let d3 = std.sys.Clock.now() - t2
+    let _ = s3.collect_gc()
+    let m3 = s3.heap_metrics()
+
+    // 4. gc-rt-50-rounds
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let s4 = bbp.vm.eval_core.SessionVm.new()
+    let .Some(_) = eval_str(mut s4, "globalThis.__lightRt = $rt_src; 'ok';", 200000000) else { return 1 }
+    let _ = s4.collect_gc()
+    let round_src = r"
+        (() => {
+            const rt = globalThis.__lightRt;
+            const c = rt.core;
+            let acc = 0;
+            for (let i = 0; i < 40; i++) {
+                const v = rt.vector(i, i + 1, i + 2);
+                const m = rt.mapFromArray([rt.keyword(null, 'k'), v]);
+                acc += c.prStr(m).length;
+            }
+            return String(acc);
+        })();
+    "
+    let t3 = std.sys.Clock.now()
+    let sum4: i64 = 0
+    for _ in 0..50u64 {
+        let .Some(rv) = eval_str(mut s4, round_src, 50000000) else { return 1 }
+        sum4 += (try std.num.parse_i64(rv)).ok() ?? 0
+    }
+    let _ = s4.collect_gc()
+    let d4 = std.sys.Clock.now() - t3
+    let m4 = s4.heap_metrics()
+
+    out.push_str("INFO gc-obj-closure-50k cols=${m1.collections} final_objs=${m1.objs} reclaimed_objs=${m1.total_reclaimed_objs}\n")
+    out.push_str("INFO gc-string-50k cols=${m2.collections} final_strs=${m2.strings} reclaimed_units=${m2.total_reclaimed_units}\n")
+    out.push_str("INFO gc-buffer-200x16k cols=${m3.collections} final_buf_bytes=${m3.buf_bytes} reclaimed_objs=${m3.total_reclaimed_objs}\n")
+    out.push_str("INFO gc-rt-50-rounds cols=${m4.collections} final_objs=${m4.objs} reclaimed_objs=${m4.total_reclaimed_objs}\n")
+
+    out.push_str("BENCH gc-obj-closure-50k ")
+    push_ms(mut out, d1)
+    out.push_str(" $r1\n")
+    out.push_str("BENCH gc-string-50k ")
+    push_ms(mut out, d2)
+    out.push_str(" $r2\n")
+    out.push_str("BENCH gc-buffer-200x16k ")
+    push_ms(mut out, d3)
+    out.push_str(" $r3\n")
+    out.push_str("BENCH gc-rt-50-rounds ")
+    push_ms(mut out, d4)
+    out.push_str(" $sum4\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7v_smoke() -> u8 needs { std.sys.Stdio } {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s, "for (let i = 0; i < 500; i++) ({ x: i }); 'ok';", 1000000)
+    let kept = s.eval_script("({ pin: 42 });", 100000).value
+    let ct = bbp.vm.cells.CellTable.new()
+    let a = ct.alloc_atom(kept)
+    let v = ct.alloc_volatile(bbp.vm.value.number(1.0f64))
+    let d = ct.alloc_delay(bbp.vm.value.js_undefined())
+    assert !ct.delay_realized(d)
+    assert ct.settle_delay(d, bbp.vm.value.number(7.0f64), .Realized)
+    assert ct.delay_realized(d)
+    assert ct.live_count() == 3
+    let st = bbp.vm.cells.collect_with_cells(mut s.heap, mut ct)
+    assert st.objs_reclaimed >= 490
+    let .Some(reloc) = ct.deref(a) else { return 1 }
+    assert bbp.vm.value.num(s.heap.get_prop(reloc, "pin")).to_i64() == 42
+    assert ct.compare_and_set(s.heap, a, reloc, bbp.vm.value.number(9.0f64))
+    assert ct.reset_vals(a, bbp.vm.value.number(10.0f64)) is .Some(_)
+    assert ct.reset(v, bbp.vm.value.number(2.0f64)) is .Some(_)
+    ct.release(v)
+    assert ct.live_count() == 2
+    let out = std.bytes.Bytes.new()
+    out.push_str("stage7v-smoke ok reclaimed=${st.objs_reclaimed} after=${st.objs_after}\n")
+    write_stdout(out)
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     if args.is_empty() {
-        std.sys.Stdio.eprintln("usage: blood_bbp_systems <stage7u-parity|stage7u-bench|stage7u-smoke>")
+        std.sys.Stdio.eprintln("usage: blood_bbp_systems <stage7u-parity|stage7u-bench|stage7u-smoke|stage7v-parity|stage7v-bench|stage7v-smoke>")
         return 2
     }
     let cmd = args[0]
@@ -422,6 +771,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         if cmd == "stage7u-parity" { return cmd_stage7u_parity() }
         if cmd == "stage7u-bench" { return cmd_stage7u_bench() }
         if cmd == "stage7u-smoke" { return cmd_stage7u_smoke() }
+        if cmd == "stage7v-parity" { return cmd_stage7v_parity() }
+        if cmd == "stage7v-bench" { return cmd_stage7v_bench() }
+        if cmd == "stage7v-smoke" { return cmd_stage7v_smoke() }
     }
     std.sys.Stdio.eprintln("unknown command: $cmd")
     2

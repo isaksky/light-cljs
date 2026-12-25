@@ -305,6 +305,18 @@ pub struct VmHeap {
     pub fault: bbp.vm.code.Fault
     pub threw: bool
     pub thrown_val: bbp.vm.value.Value
+    pub gc_enabled: bool
+    pub gc_inhibit: u32
+    pub gc_min_objs: u64
+    pub gc_min_units: u64
+    pub gc_min_buf_bytes: u64
+    pub gc_threshold: u64
+    pub gc_units_threshold: u64
+    pub gc_buf_bytes: u64
+    pub gc_buf_bytes_threshold: u64
+    pub gc_collections: u64
+    pub gc_reclaimed_objs: u64
+    pub gc_reclaimed_units: u64
 }
 
 @derive(Copy, Eq)
@@ -1522,6 +1534,18 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
         fault: .None
         threw: false
         thrown_val: bbp.vm.value.js_undefined()
+        gc_enabled: true
+        gc_inhibit: 0
+        gc_min_objs: bbp.vm.reclaim.DEFAULT_MIN_OBJS
+        gc_min_units: bbp.vm.reclaim.DEFAULT_MIN_UNITS
+        gc_min_buf_bytes: bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES
+        gc_threshold: 65536
+        gc_units_threshold: 524288
+        gc_buf_bytes: 0
+        gc_buf_bytes_threshold: bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES
+        gc_collections: 0
+        gc_reclaimed_objs: 0
+        gc_reclaimed_units: 0
     }
     h.units.reserve(code.units.len())
     for u in code.units { h.units.push(u) }
@@ -1603,6 +1627,13 @@ priv fn make_closure(mut h: VmHeap, code: bbp.vm.code.Code, fid: u64, caps: [bbp
 }
 
 pub fn VmHeap.call_sync_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> Result<bbp.vm.value.Value, EvalResult> {
+    h.gc_inhibit += 1
+    let r = call_sync_nt_inner(mut h, mut code, step_limit, callee, recv, args, constructing, new_target)
+    h.gc_inhibit -= 1
+    r
+}
+
+priv fn call_sync_nt_inner(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> Result<bbp.vm.value.Value, EvalResult> {
     let stop_depth = h.frames.len()
     let saved_loc_len = h.locals.len()
     let saved_op_len = h.operands.len()
@@ -3772,6 +3803,9 @@ pub fn run_jobs(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64) -> E
         if h.steps >= limit {
             return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InstructionLimit, steps: h.steps }
         }
+        if h.gc_inhibit == 0 {
+            let _ = bbp.vm.reclaim.maybe_collect(mut h)
+        }
         let task = h.microtasks[h.microtask_head]
         h.microtask_head += 1
         if h.microtask_head == h.microtasks.len() {
@@ -4259,6 +4293,21 @@ priv fn async_gen_run_step(
     resume_val: bbp.vm.value.Value,
     resume_kind: u8
 ) {
+    h.gc_inhibit += 1
+    async_gen_run_step_inner(mut h, mut code, step_limit, agid, gen_val, is_await_resume, resume_val, resume_kind)
+    h.gc_inhibit -= 1
+}
+
+priv fn async_gen_run_step_inner(
+    mut h: VmHeap,
+    mut code: bbp.vm.code.Code,
+    step_limit: i64,
+    agid: u64,
+    gen_val: bbp.vm.value.Value,
+    is_await_resume: bool,
+    resume_val: bbp.vm.value.Value,
+    resume_kind: u8
+) {
     let stop_depth = h.frames.len()
     let lb = h.locals.len()
     let ob = h.operands.len()
@@ -4434,6 +4483,20 @@ pub fn gen_resume(
     kind: u8,
     arg: bbp.vm.value.Value
 ) -> bbp.vm.value.Value {
+    h.gc_inhibit += 1
+    let r = gen_resume_inner(mut h, mut code, step_limit, gen_val, kind, arg)
+    h.gc_inhibit -= 1
+    r
+}
+
+priv fn gen_resume_inner(
+    mut h: VmHeap,
+    mut code: bbp.vm.code.Code,
+    step_limit: i64,
+    gen_val: bbp.vm.value.Value,
+    kind: u8,
+    arg: bbp.vm.value.Value
+) -> bbp.vm.value.Value {
     if !bbp.vm.value.is_object(gen_val) || !(h.objs[bbp.vm.value.id(gen_val).to_u64()].kind is .JsGenerator) {
         return h.throw_error(h.type_err_proto, "TypeError", "Method Generator.prototype called on incompatible receiver")
     }
@@ -4541,6 +4604,9 @@ pub fn run_until_depth(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i6
             return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InstructionLimit, steps: h.steps })
         }
         h.steps += 1
+        if stop_depth == 0 && (h.steps & 1023) == 0 && h.gc_inhibit == 0 {
+            let _ = bbp.vm.reclaim.maybe_collect(mut h)
+        }
         let top = h.frames.len() - 1
         let fid = h.frames[top].fid
         let pc = h.frames[top].pc
@@ -4915,6 +4981,15 @@ priv fn empty_heap(fault: bbp.vm.code.Fault) -> VmHeap {
         err_proto: 0, type_err_proto: 0, range_err_proto: 0, syntax_err_proto: 0, ref_err_proto: 0, uri_err_proto: 0, eval_err_proto: 0, eval_fn_oid: 0
         locals: [], operands: [], frames: [], handlers: [], steps: 0, fault
         threw: false, thrown_val: bbp.vm.value.js_undefined()
+        gc_enabled: false, gc_inhibit: 0
+        gc_min_objs: bbp.vm.reclaim.DEFAULT_MIN_OBJS
+        gc_min_units: bbp.vm.reclaim.DEFAULT_MIN_UNITS
+        gc_min_buf_bytes: bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES
+        gc_threshold: 65536
+        gc_units_threshold: 524288
+        gc_buf_bytes: 0
+        gc_buf_bytes_threshold: bbp.vm.reclaim.DEFAULT_MIN_BUF_BYTES
+        gc_collections: 0, gc_reclaimed_objs: 0, gc_reclaimed_units: 0
     }
 }
 
@@ -5170,4 +5245,24 @@ pub fn SessionVm.take_unhandled_rejections(mut s: SessionVm) -> Vec<str> {
         }
     }
     move out
+}
+
+pub fn SessionVm.collect_gc(mut s: SessionVm) -> bbp.vm.reclaim.GcStats {
+    if !s.initialized {
+        return bbp.vm.reclaim.GcStats.empty()
+    }
+    bbp.vm.reclaim.collect(mut s.heap)
+}
+
+pub fn SessionVm.set_gc_thresholds(mut s: SessionVm, min_objs: u64, min_units: u64, min_buf_bytes: u64) {
+    s.heap.gc_min_objs = min_objs
+    s.heap.gc_min_units = min_units
+    s.heap.gc_min_buf_bytes = min_buf_bytes
+    s.heap.gc_threshold = min_objs
+    s.heap.gc_units_threshold = min_units
+    s.heap.gc_buf_bytes_threshold = min_buf_bytes
+}
+
+pub fn SessionVm.heap_metrics(s: SessionVm) -> bbp.vm.reclaim.HeapMetrics {
+    bbp.vm.reclaim.heap_metrics(s.heap)
 }
