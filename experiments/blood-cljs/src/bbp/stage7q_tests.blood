@@ -1,0 +1,97 @@
+namespace light_cljs.bbp_stage7q_tests
+
+priv fn run_js_jobs(src: str) -> Result<(str, Vec<str>), str> {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script(src, 10000000)
+    let j = vm.run_jobs(10000000)
+    let out_b = vm.take_stdout()
+    let b = std.bytes.Bytes.with_capacity(out_b.len())
+    b.push_bytes(out_b.view_of())
+    let out = b.to_str() ?? ""
+    if r.status != .Returned { return .Err("script failed: ${r.status}") }
+    if j.status != .Returned { return .Err("jobs failed: ${j.status}") }
+    .Ok((move out, vm.unhandled_rejections()))
+}
+
+test "stage7q promise chains, microtask order, and combinators" {
+    let r1 = run_js_jobs("const log = []; log.push('a'); queueMicrotask(() => log.push('m1')); Promise.resolve(1).then(x => { log.push('p1'); return x + 1; }).then(x => log.push('p' + x)); queueMicrotask(() => { log.push('m2'); console.log(log.join(',')); }); log.push('b');")
+    assert r1 == .Ok(("a,b,m1,p1,m2\n", []))
+
+    let r2 = run_js_jobs("Promise.all([Promise.resolve(1), 2, Promise.resolve(3)]).then(a => console.log(a.join(',')));")
+    assert r2 == .Ok(("1,2,3\n", []))
+
+    let r3 = run_js_jobs("Promise.allSettled([Promise.resolve(5), Promise.reject('e')]).then(a => console.log(a.map(x => x.status).join(',')));")
+    assert r3 == .Ok(("fulfilled,rejected\n", []))
+
+    let r4 = run_js_jobs("Promise.resolve(7).finally(() => console.log('fin')).then(x => console.log(x));")
+    assert r4 == .Ok(("fin\n7\n", []))
+
+    let r5 = run_js_jobs("Promise.reject('unhandled!');")
+    assert r5 == .Ok(("", ["\"unhandled!\""]))
+}
+
+test "stage7q async await normal, try/catch, nested, and rejection" {
+    let r1 = run_js_jobs("async function inc(x) { return (await Promise.resolve(x)) + 1; } (async () => { console.log(await inc(await inc(40))); })();")
+    assert r1 == .Ok(("42\n", []))
+
+    let r2 = run_js_jobs("(async () => { try { await Promise.reject('nope'); console.log('bad'); } catch (e) { console.log('ok:' + e); } })();")
+    assert r2 == .Ok(("ok:nope\n", []))
+
+    let r3 = run_js_jobs("async function f() { return Promise.resolve(77); } f().then(v => console.log(v));")
+    assert r3 == .Ok(("77\n", []))
+}
+
+priv fn run_async_test_runner() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("s7q-at-") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let base = tmp.path()
+    let src_dir = "$base/src"
+    let demo_dir = "$src_dir/demo"
+    let runner_dir = "$base/runner"
+    try {
+        std.sys.Fs.make_dir_all(demo_dir)?
+        std.sys.write_text("$demo_dir/async_test.cljs", "(ns demo.async-test (:require [cljs.test :refer [deftest is async]]))\n(deftest ^:async a-ok (let [v (await (js/Promise.resolve 42))] (is (= 42 v))))\n(deftest cb-ok (async done (.then (js/Promise.resolve 9) (fn [x] (is (= 9 x)) (done)))))\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err("write: ${kind.message()}") }
+    }
+    let srcs = light_cljs.test_runner.runner_sources(["demo.async-test"])
+    for i in 0..srcs.len() {
+        match light_cljs.test_runner.write_if_changed(std.path.join(runner_dir, srcs[i].0), srcs[i].1) {
+            .Ok(_) => ()
+            .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+        }
+    }
+    let m = light_cljs.module.Module { entries: [light_cljs.test_runner.RUNNER_NAMESPACE], has_init_fn: false, init_fn: "", exports: [] }
+    let cfg = light_cljs.compiler.CompileConfig { options: light_cljs.analyzer.default_options(), slots: light_cljs.scheduler.SLOTS_ONE, assertions_enabled: true, scope_override: .None }
+    let compiled = match try light_cljs.compiler.analyze_module_from_roots(m, [src_dir, runner_dir], cfg) {
+        .Ok(c) => move c
+        .Err(e) => { tmp.close_quiet(); return .Err(e.format()) }
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let js = light_cljs.application.prepare_owned_application_ctx(move compiled.program, light_cljs.application.ApplicationOptions.new(.Prepare), ctx).emit_js_ctx(ctx)
+    let rr = light_cljs.test_runner.run_script(js)
+    tmp.close_quiet()
+    match rr {
+        .Ok(res) => {
+            let b = std.bytes.Bytes.with_capacity(res.stdout.len())
+            b.push_bytes(res.stdout.view_of())
+            let out = b.to_str() ?? ""
+            if !(res.outcome is .Passed) || !out.contains("Ran 2 tests containing 2 assertions.") || !out.contains("0 failures, 0 errors.") {
+                .Err("unexpected outcome=${res.outcome} out=$out")
+            } else {
+                .Ok(())
+            }
+        }
+        .Err(e) => .Err(move e)
+    }
+}
+
+test "stage7q test_runner executes ^:async deftest via SessionVm run_jobs" {
+    let tmp_res = provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            run_async_test_runner()
+        }
+    }
+    assert tmp_res is .Ok(_)
+}

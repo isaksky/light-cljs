@@ -264,6 +264,18 @@ const B_DATE_NOW: u32 = 339
 const B_MATH_RANDOM: u32 = 340
 const B_HOST_WRITE_OUT: u32 = 341
 const B_HOST_WRITE_ERR: u32 = 342
+const B_PROMISE_CTOR: u32 = 343
+const B_PROMISE_P_THEN: u32 = 344
+const B_PROMISE_P_CATCH: u32 = 345
+const B_PROMISE_P_FINALLY: u32 = 346
+const B_PROMISE_RESOLVE: u32 = 347
+const B_PROMISE_REJECT: u32 = 348
+const B_PROMISE_ALL: u32 = 349
+const B_PROMISE_RACE: u32 = 350
+const B_PROMISE_ALL_SETTLED: u32 = 351
+const B_PROMISE_ANY: u32 = 352
+const B_PROMISE_WITH_RESOLVERS: u32 = 353
+const B_QUEUE_MICROTASK: u32 = 354
 
 pub fn install_repl_io_builtins(mut h: bbp.vm.eval_core.VmHeap) {
     let gid = h.global_id
@@ -725,6 +737,24 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     h.set_prop_own_flags(bbp.vm.value.id(ref_e_ctor).to_u64(), "prototype", bbp.vm.value.object(h.ref_err_proto.to_i64()), false)
     h.set_prop_own_flags(h.ref_err_proto.to_u64(), "constructor", ref_e_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "ReferenceError", ref_e_ctor, false)
+
+    // Promise + queueMicrotask
+    let prom_ctor = h.alloc_builtin(B_PROMISE_CTOR)
+    let prom_cid = bbp.vm.value.id(prom_ctor)
+    h.set_prop_own_flags(prom_cid.to_u64(), "prototype", bbp.vm.value.object(h.promise_proto.to_i64()), false)
+    h.set_prop_own_flags(h.promise_proto.to_u64(), "constructor", prom_ctor, false)
+    def_method(mut h, h.promise_proto, "then", B_PROMISE_P_THEN)
+    def_method(mut h, h.promise_proto, "catch", B_PROMISE_P_CATCH)
+    def_method(mut h, h.promise_proto, "finally", B_PROMISE_P_FINALLY)
+    def_method(mut h, prom_cid, "resolve", B_PROMISE_RESOLVE)
+    def_method(mut h, prom_cid, "reject", B_PROMISE_REJECT)
+    def_method(mut h, prom_cid, "all", B_PROMISE_ALL)
+    def_method(mut h, prom_cid, "race", B_PROMISE_RACE)
+    def_method(mut h, prom_cid, "allSettled", B_PROMISE_ALL_SETTLED)
+    def_method(mut h, prom_cid, "any", B_PROMISE_ANY)
+    def_method(mut h, prom_cid, "withResolvers", B_PROMISE_WITH_RESOLVERS)
+    h.set_prop_own_flags(gid.to_u64(), "Promise", prom_ctor, false)
+    def_method(mut h, gid, "queueMicrotask", B_QUEUE_MICROTASK)
 }
 
 // --- JSON parser/serializer directly on VmHeap ---
@@ -1119,7 +1149,7 @@ priv fn is_callable(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bool {
     let oid = bbp.vm.value.id(v).to_u64()
     if oid >= h.objs.len() { return false }
     match h.objs[oid].kind {
-        .Closure | .Builtin | .BoundFn | .NativeIterNext => true
+        .Closure | .Builtin | .BoundFn | .NativeIterNext | .PromiseClosure | .ProxyRevoke => true
         _ => false
     }
 }
@@ -3032,6 +3062,234 @@ pub fn call_builtin(
 
         // --- Error.prototype ---
         B_ERR_P_TO_STR => h.intern_str(bbp.vm.eval_core.to_str_utf8(h, recv))
+
+        // --- Promise + queueMicrotask ---
+        B_PROMISE_CTOR => {
+            if !constructing {
+                return h.throw_error(h.type_err_proto, "TypeError", "Promise constructor requires 'new'")
+            }
+            if !is_callable(h, a0) {
+                return h.throw_error(h.type_err_proto, "TypeError", "Promise resolver is not a function")
+            }
+            let p = bbp.vm.eval_core.alloc_promise(mut h)
+            let pid = h.objs[bbp.vm.value.id(p).to_u64()].func_id
+            let (res_fn, rej_fn) = bbp.vm.eval_core.make_resolving_pair(mut h, pid)
+            let fidx = h.objs[bbp.vm.value.id(res_fn).to_u64()].func_id.to_u64()
+            let flag_idx = h.promise_closures[fidx].aux_oid.to_u64()
+            let eargs: [bbp.vm.value.Value; 2] = [res_fn, rej_fn]
+            match h.call_sync(code, step_limit, a0, bbp.vm.value.js_undefined(), eargs, false) {
+                .Ok(_) => ()
+                .Err(er) => {
+                    if er.status == .Thrown {
+                        if flag_idx < h.promise_settled_flags.len() && !h.promise_settled_flags[flag_idx] {
+                            h.promise_settled_flags[flag_idx] = true
+                            bbp.vm.eval_core.promise_reject(mut h, pid, er.value)
+                        }
+                    } else {
+                        return propagate_err(mut h, er)
+                    }
+                }
+            }
+            p
+        }
+        B_PROMISE_RESOLVE => {
+            if bbp.vm.value.is_object(a0) && (h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsPromise) {
+                return a0
+            }
+            let p = bbp.vm.eval_core.alloc_promise(mut h)
+            let pid = h.objs[bbp.vm.value.id(p).to_u64()].func_id
+            bbp.vm.eval_core.promise_resolve_with(mut h, code, step_limit, pid, a0)
+            p
+        }
+        B_PROMISE_REJECT => {
+            let p = bbp.vm.eval_core.alloc_promise(mut h)
+            let pid = h.objs[bbp.vm.value.id(p).to_u64()].func_id
+            bbp.vm.eval_core.promise_reject(mut h, pid, a0)
+            p
+        }
+        B_PROMISE_P_THEN => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsPromise) {
+                return h.throw_error(h.type_err_proto, "TypeError", "Method Promise.prototype.then called on incompatible receiver")
+            }
+            let pid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id
+            let on_ful = if is_callable(h, a0) { a0 } else { bbp.vm.value.js_undefined() }
+            let on_rej = if is_callable(h, a1) { a1 } else { bbp.vm.value.js_undefined() }
+            let child = bbp.vm.eval_core.alloc_promise(mut h)
+            let child_pid = h.objs[bbp.vm.value.id(child).to_u64()].func_id
+            bbp.vm.eval_core.promise_perform_then(mut h, pid, on_ful, on_rej, child_pid, true)
+            child
+        }
+        B_PROMISE_P_CATCH => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsPromise) {
+                return h.throw_error(h.type_err_proto, "TypeError", "Method Promise.prototype.catch called on incompatible receiver")
+            }
+            let pid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id
+            let on_rej = if is_callable(h, a0) { a0 } else { bbp.vm.value.js_undefined() }
+            let child = bbp.vm.eval_core.alloc_promise(mut h)
+            let child_pid = h.objs[bbp.vm.value.id(child).to_u64()].func_id
+            bbp.vm.eval_core.promise_perform_then(mut h, pid, bbp.vm.value.js_undefined(), on_rej, child_pid, true)
+            child
+        }
+        B_PROMISE_P_FINALLY => {
+            if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsPromise) {
+                return h.throw_error(h.type_err_proto, "TypeError", "Method Promise.prototype.finally called on incompatible receiver")
+            }
+            let pid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id
+            let child = bbp.vm.eval_core.alloc_promise(mut h)
+            let child_pid = h.objs[bbp.vm.value.id(child).to_u64()].func_id
+            if !is_callable(h, a0) {
+                bbp.vm.eval_core.promise_perform_then(mut h, pid, bbp.vm.value.js_undefined(), bbp.vm.value.js_undefined(), child_pid, true)
+            } else {
+                let then_f = bbp.vm.eval_core.alloc_promise_closure(mut h, bbp.vm.eval_core.PromiseClosure {
+                    tag: 2, pid: 0, aux_oid: 0, idx: 0, counter_idx: 0, val: a0
+                })
+                let catch_f = bbp.vm.eval_core.alloc_promise_closure(mut h, bbp.vm.eval_core.PromiseClosure {
+                    tag: 3, pid: 0, aux_oid: 0, idx: 0, counter_idx: 0, val: a0
+                })
+                bbp.vm.eval_core.promise_perform_then(mut h, pid, then_f, catch_f, child_pid, true)
+            }
+            child
+        }
+        B_PROMISE_ALL => {
+            let items = arr_copy_elems(h, a0)
+            let out_p = bbp.vm.eval_core.alloc_promise(mut h)
+            let out_pid = h.objs[bbp.vm.value.id(out_p).to_u64()].func_id
+            let res_oid = h.alloc_obj(.Array, .Some(h.arr_proto))
+            if items.is_empty() {
+                bbp.vm.eval_core.promise_fulfill(mut h, out_pid, bbp.vm.value.object(res_oid.to_i64()))
+                return out_p
+            }
+            for _ in 0..items.len() { h.objs[res_oid.to_u64()].elems.push(bbp.vm.value.js_undefined()) }
+            let cidx = h.promise_counters.len().to_u32()
+            h.promise_counters.push(items.len())
+            let (_, rej_fn) = bbp.vm.eval_core.make_resolving_pair(mut h, out_pid)
+            for i in 0..items.len() {
+                let it = items[i]
+                let ip_pid: u32 = if bbp.vm.value.is_object(it) && (h.objs[bbp.vm.value.id(it).to_u64()].kind is .JsPromise) {
+                    h.objs[bbp.vm.value.id(it).to_u64()].func_id
+                } else {
+                    let wp = bbp.vm.eval_core.alloc_promise(mut h)
+                    let wp_pid = h.objs[bbp.vm.value.id(wp).to_u64()].func_id
+                    bbp.vm.eval_core.promise_resolve_with(mut h, code, step_limit, wp_pid, it)
+                    wp_pid
+                }
+                let step = bbp.vm.eval_core.alloc_promise_closure(mut h, bbp.vm.eval_core.PromiseClosure {
+                    tag: 6, pid: out_pid, aux_oid: res_oid, idx: i.to_u32(), counter_idx: cidx, val: bbp.vm.value.js_undefined()
+                })
+                bbp.vm.eval_core.promise_perform_then(mut h, ip_pid, step, rej_fn, 0, false)
+            }
+            out_p
+        }
+        B_PROMISE_ALL_SETTLED => {
+            let items = arr_copy_elems(h, a0)
+            let out_p = bbp.vm.eval_core.alloc_promise(mut h)
+            let out_pid = h.objs[bbp.vm.value.id(out_p).to_u64()].func_id
+            let res_oid = h.alloc_obj(.Array, .Some(h.arr_proto))
+            if items.is_empty() {
+                bbp.vm.eval_core.promise_fulfill(mut h, out_pid, bbp.vm.value.object(res_oid.to_i64()))
+                return out_p
+            }
+            for _ in 0..items.len() { h.objs[res_oid.to_u64()].elems.push(bbp.vm.value.js_undefined()) }
+            let cidx = h.promise_counters.len().to_u32()
+            h.promise_counters.push(items.len())
+            for i in 0..items.len() {
+                let it = items[i]
+                let ip_pid: u32 = if bbp.vm.value.is_object(it) && (h.objs[bbp.vm.value.id(it).to_u64()].kind is .JsPromise) {
+                    h.objs[bbp.vm.value.id(it).to_u64()].func_id
+                } else {
+                    let wp = bbp.vm.eval_core.alloc_promise(mut h)
+                    let wp_pid = h.objs[bbp.vm.value.id(wp).to_u64()].func_id
+                    bbp.vm.eval_core.promise_resolve_with(mut h, code, step_limit, wp_pid, it)
+                    wp_pid
+                }
+                let ok_step = bbp.vm.eval_core.alloc_promise_closure(mut h, bbp.vm.eval_core.PromiseClosure {
+                    tag: 7, pid: out_pid, aux_oid: res_oid, idx: i.to_u32(), counter_idx: cidx, val: bbp.vm.value.js_undefined()
+                })
+                let er_step = bbp.vm.eval_core.alloc_promise_closure(mut h, bbp.vm.eval_core.PromiseClosure {
+                    tag: 8, pid: out_pid, aux_oid: res_oid, idx: i.to_u32(), counter_idx: cidx, val: bbp.vm.value.js_undefined()
+                })
+                bbp.vm.eval_core.promise_perform_then(mut h, ip_pid, ok_step, er_step, 0, false)
+            }
+            out_p
+        }
+        B_PROMISE_RACE => {
+            let items = arr_copy_elems(h, a0)
+            let out_p = bbp.vm.eval_core.alloc_promise(mut h)
+            let out_pid = h.objs[bbp.vm.value.id(out_p).to_u64()].func_id
+            let (res_fn, rej_fn) = bbp.vm.eval_core.make_resolving_pair(mut h, out_pid)
+            for i in 0..items.len() {
+                let it = items[i]
+                let ip_pid: u32 = if bbp.vm.value.is_object(it) && (h.objs[bbp.vm.value.id(it).to_u64()].kind is .JsPromise) {
+                    h.objs[bbp.vm.value.id(it).to_u64()].func_id
+                } else {
+                    let wp = bbp.vm.eval_core.alloc_promise(mut h)
+                    let wp_pid = h.objs[bbp.vm.value.id(wp).to_u64()].func_id
+                    bbp.vm.eval_core.promise_resolve_with(mut h, code, step_limit, wp_pid, it)
+                    wp_pid
+                }
+                bbp.vm.eval_core.promise_perform_then(mut h, ip_pid, res_fn, rej_fn, 0, false)
+            }
+            out_p
+        }
+        B_PROMISE_ANY => {
+            let items = arr_copy_elems(h, a0)
+            let out_p = bbp.vm.eval_core.alloc_promise(mut h)
+            let out_pid = h.objs[bbp.vm.value.id(out_p).to_u64()].func_id
+            let err_oid = h.alloc_obj(.Array, .Some(h.arr_proto))
+            if items.is_empty() {
+                let err = h.make_error_obj(h.err_proto, "AggregateError", "All promises were rejected")
+                h.set_prop_own_flags(bbp.vm.value.id(err).to_u64(), "errors", bbp.vm.value.object(err_oid.to_i64()), true)
+                bbp.vm.eval_core.promise_reject(mut h, out_pid, err)
+                return out_p
+            }
+            for _ in 0..items.len() { h.objs[err_oid.to_u64()].elems.push(bbp.vm.value.js_undefined()) }
+            let cidx = h.promise_counters.len().to_u32()
+            h.promise_counters.push(items.len())
+            let (res_fn, _) = bbp.vm.eval_core.make_resolving_pair(mut h, out_pid)
+            for i in 0..items.len() {
+                let it = items[i]
+                let ip_pid: u32 = if bbp.vm.value.is_object(it) && (h.objs[bbp.vm.value.id(it).to_u64()].kind is .JsPromise) {
+                    h.objs[bbp.vm.value.id(it).to_u64()].func_id
+                } else {
+                    let wp = bbp.vm.eval_core.alloc_promise(mut h)
+                    let wp_pid = h.objs[bbp.vm.value.id(wp).to_u64()].func_id
+                    bbp.vm.eval_core.promise_resolve_with(mut h, code, step_limit, wp_pid, it)
+                    wp_pid
+                }
+                let er_step = bbp.vm.eval_core.alloc_promise_closure(mut h, bbp.vm.eval_core.PromiseClosure {
+                    tag: 9, pid: out_pid, aux_oid: err_oid, idx: i.to_u32(), counter_idx: cidx, val: bbp.vm.value.js_undefined()
+                })
+                bbp.vm.eval_core.promise_perform_then(mut h, ip_pid, res_fn, er_step, 0, false)
+            }
+            out_p
+        }
+        B_PROMISE_WITH_RESOLVERS => {
+            let p = bbp.vm.eval_core.alloc_promise(mut h)
+            let pid = h.objs[bbp.vm.value.id(p).to_u64()].func_id
+            let (res_fn, rej_fn) = bbp.vm.eval_core.make_resolving_pair(mut h, pid)
+            let oid = h.alloc_obj(.Plain, .Some(h.obj_proto))
+            h.set_prop_own_flags(oid.to_u64(), "promise", p, true)
+            h.set_prop_own_flags(oid.to_u64(), "resolve", res_fn, true)
+            h.set_prop_own_flags(oid.to_u64(), "reject", rej_fn, true)
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_QUEUE_MICROTASK => {
+            if !is_callable(h, a0) {
+                return h.throw_error(h.type_err_proto, "TypeError", "queueMicrotask requires a function")
+            }
+            bbp.vm.eval_core.enqueue_microtask(mut h, bbp.vm.eval_core.Microtask {
+                kind: 2
+                is_rejected: false
+                value: bbp.vm.value.js_undefined()
+                reaction: bbp.vm.eval_core.PromiseReaction {
+                    is_async_resume: false, async_id: 0, child_pid: 0, has_child: false
+                    on_fulfilled: bbp.vm.value.js_undefined(), on_rejected: bbp.vm.value.js_undefined()
+                }
+                target_pid: 0
+                fn_val: a0
+            })
+            bbp.vm.value.js_undefined()
+        }
 
         _ => bbp.vm.value.js_undefined()
     }

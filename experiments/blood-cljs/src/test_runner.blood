@@ -79,24 +79,36 @@ pub fn write_if_changed(path: str, text: str) -> Result<(), str> needs { std.sys
 pub fn run_script(js: str) -> Result<RunResult, str> {
     let vm = bbp.vm.eval_core.SessionVm.new()
     let res = vm.eval_script(js, TEST_STEP_LIMIT)
+    let jobs = vm.run_jobs(TEST_STEP_LIMIT)
     let out = vm.take_stdout()
     let err = vm.take_stderr()
     match res.status {
-        .Returned => {
-            let g = vm.get_global(RESULT_GLOBAL)
-            let outcome: RunOutcome = if bbp.vm.value.is_bool(g) {
-                if bbp.vm.value.flag(g) { .Passed } else { .Failed }
-            } else {
-                .Unfinished
-            }
-            .Ok(RunResult { outcome, stdout: move out, stderr: move err })
-        }
+        .Returned => ()
         .Thrown => {
             let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, res.value)
-            .Err(move msg)
+            return .Err(move msg)
         }
-        .Faulted => .Err("VM fault: ${res.fault}")
+        .Faulted => return .Err("VM fault: ${res.fault}")
     }
+    match jobs.status {
+        .Returned => ()
+        .Thrown => {
+            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, jobs.value)
+            return .Err(move msg)
+        }
+        .Faulted => return .Err("VM fault: ${jobs.fault}")
+    }
+    let rej = vm.unhandled_rejections()
+    if !rej.is_empty() {
+        return .Err("unhandled promise rejection: ${rej[0]}")
+    }
+    let g = vm.get_global(RESULT_GLOBAL)
+    let outcome: RunOutcome = if bbp.vm.value.is_bool(g) {
+        if bbp.vm.value.flag(g) { .Passed } else { .Failed }
+    } else {
+        .Unfinished
+    }
+    .Ok(RunResult { outcome, stdout: move out, stderr: move err })
 }
 
 pub struct TestBuild {
