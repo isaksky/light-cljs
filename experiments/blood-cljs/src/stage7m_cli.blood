@@ -124,7 +124,7 @@ priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
         let t0 = std.sys.Clock.now()
         let code = bbp.vm.code.Code.default()
         assert bbp.vm.code.load_bytes(mut code, gsp1)
-        let (_h, res) = bbp.vm.eval_core.run_code(code, 100000000)
+        let (_h, res) = bbp.vm.eval_core.run_code(mut code, 100000000)
         assert res.status == .Returned
         chk1 = bbp.vm.value.num(res.value).to_i64()
         let dt = std.sys.Clock.now() - t0
@@ -141,7 +141,7 @@ priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
         let t0 = std.sys.Clock.now()
         let code = bbp.vm.code.Code.default()
         assert bbp.vm.code.load_bytes(mut code, gsp2)
-        let (_h, res) = bbp.vm.eval_core.run_code(code, 100000000)
+        let (_h, res) = bbp.vm.eval_core.run_code(mut code, 100000000)
         assert res.status == .Returned
         chk2 = bbp.vm.value.num(res.value).to_i64()
         let dt = std.sys.Clock.now() - t0

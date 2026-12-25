@@ -58,8 +58,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6P | Live pure-Blood `light_cljs test`, `lightCljsBuild` services, `defmulti`/`defmethod` sync, tracked `MacroHost` spans | Done | 7 ext + `stage6p_tests` + `stage6p_oracle.bb` | 109 new + 669 net ext | ~900 (`test_cli`/bridge/span subset) | 1 suite (`cli-test` 8 cases, 658 B) | 0 | `5f113fda6` |
 | 7Q | Pure-Blood `Promise`, microtask job queue, `async`/`await`, combinators, `queueMicrotask`, `^:async deftest` | Done | 4 ext + `stage7q_tests` + `stage7q_cli` + `stage7q_oracle.bb` + `blood_stage7q_oracle.rs` | 189 new + 934 net ext | ~1,400 (Promise/async subset) | 2 suites (`js-async` 28 lines/688 B, `cli-async-test` 5 cases/770 B) | 0 | `0347b80e4` |
 | 7R | Pure-Blood generators, TypedArrays, `ArrayBuffer.isView`, and CLI `Promise` job draining | Done | 5 ext + `stage7r_tests` + `stage7r_cli` + `stage7r_oracle.bb` + `blood_stage7r_oracle.rs` | 143 new + 1,105 net ext | ~1,300 (Generator/TypedArray subset) | 2 suites (`js-gen-ta` 31 lines/987 B, `cli-async-eval` 4 cases/24 B) | 0 | `5aaa55787` |
-| 7S | Pure-Blood async generators, `for await`, stable merge sort, ES2023 Array methods, `Symbol.toStringTag`, `Error.isError` | Done | 3 ext + `stage7s_tests` + `stage7s_cli` + `stage7s_oracle.bb` + `blood_stage7s_oracle.rs` | 167 new + 753 net ext | ~1,100 (AsyncGen/Array/Sort subset) | 1 suite (`js-async-gen-arr` 36 lines/1,269 B) | 0 | (this commit) |
-| 7T+ | `parallel_top_level`, `compilation_session`, dev watch/server, GC, snapshot, direct session | Pending | 59 / 116 | 0 | ~73,260 | — | — | — |
+| 7S | Pure-Blood async generators, `for await`, stable merge sort, ES2023 Array methods, `Symbol.toStringTag`, `Error.isError` | Done | 3 ext + `stage7s_tests` + `stage7s_cli` + `stage7s_oracle.bb` + `blood_stage7s_oracle.rs` | 167 new + 753 net ext | ~1,100 (AsyncGen/Array/Sort subset) | 1 suite (`js-async-gen-arr` 36 lines/1,269 B) | 0 | `1a419301c` |
+| 7T | Pure-Blood runtime JS compiler (`DirectEval`, indirect `eval`, `new Function`, `URIError`/`EvalError`, catchable `ReferenceError`) | Done | 6 ext + `stage7t_tests` + `stage7t_cli` + `stage7t_oracle.bb` + `blood_stage7t_oracle.rs` | 152 new + 288 net ext | ~422 (`runtime_compile.rs` + eval/fn) | 1 suite (`js-eval-fn` 28 lines/764 B) | 0 | (this commit) |
+| 7U+ | `parallel_top_level`, `compilation_session`, dev watch/server, GC, snapshot, direct session | Pending | 59 / 116 | 0 | ~72,840 | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -163,6 +164,8 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7R | `vm-typed-array` (TypedArray read/write loop, 5 iters) | 13.767 ms | **6.823 ms** | 0.50× (`checksum=112640`) |
 | 7S | `vm-async-gen` (5 × `for await` over 200-item `async function*`, 5 iters) | **3.276 ms** | 9.614 ms | **2.93× faster** (`checksum=99500`) |
 | 7S | `vm-array-sort` (5 × 500-elem `sort` + `toSorted`, 5 iters) | **10.206 ms** | 30.710 ms | **3.01× faster** (`checksum=653340`) |
+| 7T | `vm-eval-compile` (50 `eval(...)` compiles+runs, 5 iters) | **0.850 ms** | 7.527 ms | **8.86× faster** (`checksum=2500`) |
+| 7T | `vm-new-function` (50 `new Function(...)` compiles+calls, 5 iters) | **1.051 ms** | 7.266 ms | **6.91× faster** (`checksum=2600`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -1324,7 +1327,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `stage7p_oracle.bb`: `cli-macros` 10/178 B (`macro-50x` 108.243 ms vs 35.053 ms / 0.32×).
 - **Benchmarks**: `vm-gen-sum` Blood **1.919 ms** vs Rust **3.948 ms** (**2.06× faster**, `checksum=12497500`); `vm-typed-array` Blood 13.767 ms vs Rust 6.823 ms (0.50×, `checksum=112640`).
 
-## Stage 7S Details & Verification
+## Stage 7S Details & Verification (`1a419301c`)
 
 - **Files** (167 new Blood LOC + 926 insertions / 173 deletions across 3 modified Blood files + 61 `bb` + 110 Rust oracle): `src/bbp/vm_eval_core.blood` (729 diff lines: `ObjKind.JsAsyncGenerator`, `HandlerKind.AsyncGen`, flat `AsyncGenRequest`/`AsyncGenState`, `PromiseReaction.mode: u8`, `async_gens`/`async_iter_proto`/`async_gen_proto` w/ `[Symbol.toStringTag]="AsyncGenerator"`, `promise_attach_reaction`, `cmp_str_u16`, async branch in `gen_initial_yield`/`gen_yield`/`await_suspended`/`raise_val`/`return_val`, `pop_async_gen_req`/`async_gen_run_step`/`async_gen_drain`/`async_gen_enqueue`, `run_jobs` modes `2`/`3`, extracted `get_sync_iterator_record` + `.GetIterator { asynchronous }` w/ `sync: true/false` & `handle_call_fail`), `src/bbp/vm_eval_builtins.blood` (365 diff lines: `B_ASYNC_GEN_P_{NEXT,RETURN,THROW}`, `B_ARR_P_{TO_SORTED,TO_REVERSED,TO_SPLICED,WITH,FIND_LAST,FIND_LAST_INDEX,COPY_WITHIN,VALUES,KEYS,ENTRIES}`, `B_ERR_IS_ERROR`, shared `Array.prototype[Symbol.iterator] === Array.prototype.values`, iterative bottom-up stable merge sort `array_sort_impl`, `[Symbol.toStringTag]` lookup in `B_OBJ_P_TO_STRING`, `AsyncIterator.prototype[Symbol.asyncIterator]`), `src/cli.blood` (+5: `stage7s-`), `src/bbp/stage7s_tests.blood` (54), `src/stage7s_cli.blood` (113), `scripts/stage7s_oracle.bb` (61), `examples/blood_stage7s_oracle.rs` (110). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Fixes during verification**: Only 1 oracle diff on first run (`agen-tag-proto`: `[object Object]` -> `[object AsyncGenerator]`); resolved by reading `[Symbol.toStringTag]` (`sym_id = 2`) in `B_OBJ_P_TO_STRING`.
@@ -1344,6 +1347,27 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `stage7p_oracle.bb`: `cli-macros` 10/178 B (`macro-50x` 110.295 ms vs 35.456 ms / 0.32×).
 - **Benchmarks**: `vm-async-gen` Blood **3.276 ms** vs Rust **9.614 ms** (**2.93× faster**, `checksum=99500`); `vm-array-sort` Blood **10.206 ms** vs Rust **30.710 ms** (**3.01× faster**, `checksum=653340`).
 
+## Stage 7T Details & Verification
+
+- **Files** (152 new Blood LOC + 486 insertions / 198 deletions across 6 modified Blood files + 61 `bb` + 104 Rust oracle): `src/bbp/vm_eval_core.blood` (495 diff lines: threaded `mut code` across 22 execution fns; fixed `append_session_code` `code_unit_off` for `name_start` & added `sites`/`site_sources`/`site_records` rebasing; added `eval_fn_oid`/`uri_err_proto`/`eval_err_proto`, `site_at`, `compile_runtime_code`, `eval_indirect`, `push_ascii_u16`, `construct_dynamic_function`, `exec_direct_eval` w/ all 6 `SiteSource` kinds, `.DirectEval` dispatch in `exec_cold_ins`; catchable `ReferenceError` in `.GetGlobal`), `src/bbp/vm_eval_builtins.blood` (174 diff lines: `mut code` threading, `B_EVAL = 400`, `B_URI_ERROR = 401`, `B_EVAL_ERROR = 402`, `globalThis.eval`, `URIError`/`EvalError` ctors & `h.uri_err_proto` in URI builtins, `B_FUNCTION` -> `construct_dynamic_function`), `src/cli.blood` (+5: `stage7t-`), `src/stage7j_cli.blood` (`mut code`), `src/stage7l_cli.blood` (`mut code`), `src/stage7m_cli.blood` (`mut code`), `src/bbp/stage7t_tests.blood` (45), `src/stage7t_cli.blood` (107), `scripts/stage7t_oracle.bb` (61), `examples/blood_stage7t_oracle.rs` (104). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Fixes during verification**: Only 1 oracle diff on first run (`eval-ref-err`: uncaught `Fault.ReferenceError` vs catchable JS `ReferenceError`); updated `.GetGlobal` in `vm_eval_core.blood` to raise a catchable `ReferenceError` object via `raise_val`.
+- **Checks**: `blood check --all-errors` ok, `blood test` 215/215 passed (71 executed, 144 cached), `blood lint` 0 findings, `blood build light_cljs.cli.main -o target/blood_cljs` ok, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum tag-remap traps)**:
+  - `bbp.vm.eval_core.run_until_depth`: **11,328 B / 2,914 insns / frame=1,536 B / spills=324 / traps=46** (`vec=1B`).
+  - `bbp.vm.eval_core.exec_direct_eval`: **2,944 B / 755 insns / frame=240 B / spills=33 / traps=17** (`vec=1B`).
+  - `bbp.vm.eval_core.construct_dynamic_function`: **2,880 B / 720 insns / frame=208 B / spills=17 / traps=2** (`vec=1B`).
+- **Oracle (`stage7t_oracle.bb`)**: **PASS `js-eval-fn` 28 lines, 764 B, 0 diffs** (28 cases byte-for-byte vs Rust `bbp-vm`).
+- **Regressions (8/8 PASS, 0 diffs)**:
+  - `stage7s_oracle.bb`: `js-async-gen-arr` 36/1,269 B (`vm-async-gen` **3.609 ms** vs 10.837 ms / **3.00× faster**, `vm-array-sort` **11.720 ms** vs 35.410 ms / **3.02× faster**).
+  - `stage7r_oracle.bb`: `js-gen-ta` 31/987 B + `cli-async-eval` 4/24 B (`vm-gen-sum` **2.134 ms** vs 4.392 ms / **2.06× faster**, `vm-typed-array` 16.302 ms vs 7.796 ms / 0.48×).
+  - `stage7q_oracle.bb`: `js-async` 28/688 B + `cli-async-test` 5/772 B (`vm-promise-chain` **0.624 ms** vs 3.857 ms / **6.18× faster**).
+  - `stage6p_oracle.bb`: `cli-test` 8/656 B (`test-cold` 352.142 ms vs 144.583 ms / 0.41×, `test-warm` 307.749 ms vs 109.630 ms / 0.36×).
+  - `stage7m_oracle.bb`: `js` 22/1,839 B + `cli-eval` 16/135 B (`vm-proxy-get` 1.293 ms vs 1.267 ms / 0.98×, `vm-str-replace-re` 1.225 ms vs 1.167 ms / 0.95×).
+  - `stage7n_oracle.bb`: `session` 12/756 B + `cli-eval-n` 8/237 B (`vm-session-multi` **0.150 ms** vs 0.270 ms / **1.80× faster**).
+  - `stage7o_oracle.bb`: `boot` 2/131 B + `cli-repl` 3/382 B (`repl-20forms` 11.126 ms vs 6.634 ms / 0.60×).
+  - `stage7p_oracle.bb`: `cli-macros` 10/178 B (`macro-50x` 116.834 ms vs 40.200 ms / 0.34×).
+- **Benchmarks**: `vm-eval-compile` Blood **0.850 ms** vs Rust **7.527 ms** (**8.86× faster**, `checksum=2500`); `vm-new-function` Blood **1.051 ms** vs Rust **7.266 ms** (**6.91× faster**, `checksum=2600`).
+
 ## Remaining Work
 
-- Stage 7T+: `parallel_top_level`, `compilation_session`, dev watch/server, GC, snapshot, direct session; remaining `crates/bbp-vm` (~73.3k Rust LOC).
+- Stage 7U+: `parallel_top_level`, `compilation_session`, dev watch/server, GC, snapshot, direct session; remaining `crates/bbp-vm` (~72.8k Rust LOC).

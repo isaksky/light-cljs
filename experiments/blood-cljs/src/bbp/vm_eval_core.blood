@@ -294,6 +294,9 @@ pub struct VmHeap {
     pub range_err_proto: u32
     pub syntax_err_proto: u32
     pub ref_err_proto: u32
+    pub uri_err_proto: u32
+    pub eval_err_proto: u32
+    pub eval_fn_oid: u32
     pub locals: Vec<bbp.vm.value.Value>
     pub operands: Vec<bbp.vm.value.Value>
     pub frames: Vec<CallFrame>
@@ -640,19 +643,19 @@ pub fn to_str_val(mut h: VmHeap, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
     h.intern_str(s)
 }
 
-pub fn VmHeap.to_str_val_call(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+pub fn VmHeap.to_str_val_call(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
     if bbp.vm.value.is_string(v) { return v }
     if bbp.vm.value.is_object(v) {
         let oid = bbp.vm.value.id(v).to_u64()
         if oid < h.objs.len() && !(h.objs[oid].kind is .Closure) && !(h.objs[oid].kind is .Builtin)
             && !(h.objs[oid].kind is .BoundFn) && !(h.objs[oid].kind is .ProxyRevoke) && !(h.objs[oid].kind is .Array) {
             let ts_k = h.intern_str("toString")
-            let ts_fn = h.get_prop_val(code, step_limit, v, ts_k)
+            let ts_fn = h.get_prop_val(mut code, step_limit, v, ts_k)
             if h.threw || h.fault != .None { return bbp.vm.value.js_undefined() }
             if bbp.vm.value.is_object(ts_fn) {
                 let fk = h.objs[bbp.vm.value.id(ts_fn).to_u64()].kind
                 if fk is .Closure || fk is .Builtin || fk is .BoundFn || fk is .JsProxy {
-                    match h.call_sync(code, step_limit, ts_fn, v, [], false) {
+                    match h.call_sync(mut code, step_limit, ts_fn, v, [], false) {
                         .Ok(rv) => {
                             if !bbp.vm.value.is_object(rv) {
                                 return to_str_val(mut h, rv)
@@ -911,18 +914,18 @@ pub fn VmHeap.get_prop_sym(h: VmHeap, obj: bbp.vm.value.Value, sym_id: i64) -> b
     bbp.vm.value.js_undefined()
 }
 
-pub fn VmHeap.get_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bbp.vm.value.Value {
+pub fn VmHeap.get_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bbp.vm.value.Value {
     if bbp.vm.value.is_object(obj) {
         let poid = bbp.vm.value.id(obj).to_u64()
         if poid < h.objs.len() && h.objs[poid].kind is .JsProxy {
             let .Some((target, handler)) = h.check_proxy(obj, "get") else { return bbp.vm.value.js_undefined() }
             let get_k = h.intern_str("get")
-            let trap = h.get_prop_val(code, step_limit, handler, get_k)
+            let trap = h.get_prop_val(mut code, step_limit, handler, get_k)
             if h.threw || h.fault != .None { return bbp.vm.value.js_undefined() }
             if !bbp.vm.value.is_undefined(trap) && !bbp.vm.value.is_null(trap) {
                 let kval = if bbp.vm.value.is_symbol(key_val) { key_val } else { to_str_val(mut h, key_val) }
                 let targs: [bbp.vm.value.Value] = [target, kval, obj]
-                match h.call_sync(code, step_limit, trap, handler, targs, false) {
+                match h.call_sync(mut code, step_limit, trap, handler, targs, false) {
                     .Ok(rv) => return rv
                     .Err(er) => {
                         h.threw = er.status == .Thrown
@@ -931,7 +934,7 @@ pub fn VmHeap.get_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
                     }
                 }
             }
-            return h.get_prop_val(code, step_limit, target, key_val)
+            return h.get_prop_val(mut code, step_limit, target, key_val)
         }
     }
     if bbp.vm.value.is_symbol(key_val) {
@@ -939,7 +942,7 @@ pub fn VmHeap.get_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
         if find_prop_chain(h, obj, "", sym_id) is .Some((oid, pi)) {
             let getter = h.objs[oid].props[pi].getter
             if !bbp.vm.value.is_hole(getter) {
-                match h.call_sync(code, step_limit, getter, obj, [], false) {
+                match h.call_sync(mut code, step_limit, getter, obj, [], false) {
                     .Ok(rv) => return rv
                     .Err(er) => {
                         h.threw = er.status == .Thrown
@@ -1022,7 +1025,7 @@ pub fn VmHeap.get_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
     if find_prop_chain(h, obj, key, -1) is .Some((oid, pi)) {
         let getter = h.objs[oid].props[pi].getter
         if !bbp.vm.value.is_hole(getter) {
-            match h.call_sync(code, step_limit, getter, obj, [], false) {
+            match h.call_sync(mut code, step_limit, getter, obj, [], false) {
                 .Ok(rv) => return rv
                 .Err(er) => {
                     h.threw = er.status == .Thrown
@@ -1066,18 +1069,18 @@ pub fn VmHeap.has_prop_sym(h: VmHeap, obj: bbp.vm.value.Value, sym_id: i64) -> b
     find_prop_chain(h, obj, "", sym_id).is_some()
 }
 
-pub fn VmHeap.has_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bool {
+pub fn VmHeap.has_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bool {
     if bbp.vm.value.is_object(obj) {
         let poid = bbp.vm.value.id(obj).to_u64()
         if poid < h.objs.len() && h.objs[poid].kind is .JsProxy {
             let .Some((target, handler)) = h.check_proxy(obj, "has") else { return false }
             let has_k = h.intern_str("has")
-            let trap = h.get_prop_val(code, step_limit, handler, has_k)
+            let trap = h.get_prop_val(mut code, step_limit, handler, has_k)
             if h.threw || h.fault != .None { return false }
             if !bbp.vm.value.is_undefined(trap) && !bbp.vm.value.is_null(trap) {
                 let kval = if bbp.vm.value.is_symbol(key_val) { key_val } else { to_str_val(mut h, key_val) }
                 let targs: [bbp.vm.value.Value] = [target, kval]
-                match h.call_sync(code, step_limit, trap, handler, targs, false) {
+                match h.call_sync(mut code, step_limit, trap, handler, targs, false) {
                     .Ok(rv) => return to_bool(h, rv)
                     .Err(er) => {
                         h.threw = er.status == .Thrown
@@ -1086,7 +1089,7 @@ pub fn VmHeap.has_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
                     }
                 }
             }
-            return h.has_prop_val(code, step_limit, target, key_val)
+            return h.has_prop_val(mut code, step_limit, target, key_val)
         }
     }
     if bbp.vm.value.is_symbol(key_val) {
@@ -1096,18 +1099,18 @@ pub fn VmHeap.has_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
     }
 }
 
-pub fn VmHeap.delete_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bool {
+pub fn VmHeap.delete_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bool {
     if bbp.vm.value.is_object(obj) {
         let poid = bbp.vm.value.id(obj).to_u64()
         if poid < h.objs.len() && h.objs[poid].kind is .JsProxy {
             let .Some((target, handler)) = h.check_proxy(obj, "deleteProperty") else { return false }
             let del_k = h.intern_str("deleteProperty")
-            let trap = h.get_prop_val(code, step_limit, handler, del_k)
+            let trap = h.get_prop_val(mut code, step_limit, handler, del_k)
             if h.threw || h.fault != .None { return false }
             if !bbp.vm.value.is_undefined(trap) && !bbp.vm.value.is_null(trap) {
                 let kval = if bbp.vm.value.is_symbol(key_val) { key_val } else { to_str_val(mut h, key_val) }
                 let targs: [bbp.vm.value.Value] = [target, kval]
-                match h.call_sync(code, step_limit, trap, handler, targs, false) {
+                match h.call_sync(mut code, step_limit, trap, handler, targs, false) {
                     .Ok(rv) => return to_bool(h, rv)
                     .Err(er) => {
                         h.threw = er.status == .Thrown
@@ -1116,7 +1119,7 @@ pub fn VmHeap.delete_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit:
                     }
                 }
             }
-            return h.delete_prop_val(code, step_limit, target, key_val)
+            return h.delete_prop_val(mut code, step_limit, target, key_val)
         }
     }
     if bbp.vm.value.is_symbol(key_val) {
@@ -1194,19 +1197,19 @@ pub fn VmHeap.define_accessor_prop(mut h: VmHeap, oid: u64, key: str, sym_id: i6
     h.define_accessor_prop_flags(oid, key, sym_id, getter, setter, true)
 }
 
-pub fn VmHeap.set_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value, val: bbp.vm.value.Value) {
+pub fn VmHeap.set_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value, val: bbp.vm.value.Value) {
     if !bbp.vm.value.is_object(obj) { return }
     let oid = bbp.vm.value.id(obj).to_u64()
     if oid >= h.objs.len() { return }
     if h.objs[oid].kind is .JsProxy {
         let .Some((target, handler)) = h.check_proxy(obj, "set") else { return }
         let set_k = h.intern_str("set")
-        let trap = h.get_prop_val(code, step_limit, handler, set_k)
+        let trap = h.get_prop_val(mut code, step_limit, handler, set_k)
         if h.threw || h.fault != .None { return }
         if !bbp.vm.value.is_undefined(trap) && !bbp.vm.value.is_null(trap) {
             let kval = if bbp.vm.value.is_symbol(key_val) { key_val } else { to_str_val(mut h, key_val) }
             let targs: [bbp.vm.value.Value] = [target, kval, val, obj]
-            match h.call_sync(code, step_limit, trap, handler, targs, false) {
+            match h.call_sync(mut code, step_limit, trap, handler, targs, false) {
                 .Ok(_) => ()
                 .Err(er) => {
                     h.threw = er.status == .Thrown
@@ -1215,7 +1218,7 @@ pub fn VmHeap.set_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
             }
             return
         }
-        h.set_prop_val(code, step_limit, target, key_val, val)
+        h.set_prop_val(mut code, step_limit, target, key_val, val)
         return
     }
     if bbp.vm.value.is_symbol(key_val) {
@@ -1224,7 +1227,7 @@ pub fn VmHeap.set_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
             let setter = h.objs[poid].props[pi].setter
             if !bbp.vm.value.is_hole(setter) {
                 let sargs: [bbp.vm.value.Value] = [val]
-                match h.call_sync(code, step_limit, setter, obj, sargs, false) {
+                match h.call_sync(mut code, step_limit, setter, obj, sargs, false) {
                     .Ok(_) => ()
                     .Err(er) => {
                         h.threw = er.status == .Thrown
@@ -1251,7 +1254,7 @@ pub fn VmHeap.set_prop_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
         let setter = h.objs[poid].props[pi].setter
         if !bbp.vm.value.is_hole(setter) {
             let sargs: [bbp.vm.value.Value] = [val]
-            match h.call_sync(code, step_limit, setter, obj, sargs, false) {
+            match h.call_sync(mut code, step_limit, setter, obj, sargs, false) {
                 .Ok(_) => ()
                 .Err(er) => {
                     h.threw = er.status == .Thrown
@@ -1508,6 +1511,9 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
         range_err_proto: 0
         syntax_err_proto: 0
         ref_err_proto: 0
+        uri_err_proto: 0
+        eval_err_proto: 0
+        eval_fn_oid: 0
         locals: []
         operands: []
         frames: []
@@ -1561,6 +1567,8 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
     h.range_err_proto = h.alloc_obj(.Plain, .Some(h.err_proto))
     h.syntax_err_proto = h.alloc_obj(.Plain, .Some(h.err_proto))
     h.ref_err_proto = h.alloc_obj(.Plain, .Some(h.err_proto))
+    h.uri_err_proto = h.alloc_obj(.Plain, .Some(h.err_proto))
+    h.eval_err_proto = h.alloc_obj(.Plain, .Some(h.err_proto))
     h.global_id = h.alloc_obj(.Plain, .Some(h.obj_proto))
     let gid = h.global_id.to_u64()
     h.set_prop_own_flags(gid, "NaN", bbp.vm.value.number(std.f64.NAN), false)
@@ -1594,12 +1602,12 @@ priv fn make_closure(mut h: VmHeap, code: bbp.vm.code.Code, fid: u64, caps: [bbp
     bbp.vm.value.object(oid.to_i64())
 }
 
-pub fn VmHeap.call_sync_nt(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> Result<bbp.vm.value.Value, EvalResult> {
+pub fn VmHeap.call_sync_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> Result<bbp.vm.value.Value, EvalResult> {
     let stop_depth = h.frames.len()
     let saved_loc_len = h.locals.len()
     let saved_op_len = h.operands.len()
     let saved_hd_len = h.handlers.len()
-    if !push_call_nt(mut h, code, step_limit, callee, recv, args, constructing, new_target) {
+    if !push_call_nt(mut h, mut code, step_limit, callee, recv, args, constructing, new_target) {
         if h.threw {
             let ev = h.thrown_val
             h.threw = false
@@ -1608,7 +1616,7 @@ pub fn VmHeap.call_sync_nt(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
         return .Err(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps })
     }
     if h.frames.len() > stop_depth {
-        if run_until_depth(mut h, code, step_limit, stop_depth) is .Some(er) {
+        if run_until_depth(mut h, mut code, step_limit, stop_depth) is .Some(er) {
             while h.frames.len() > stop_depth {
                 let _ = h.frames.pop() catch { std.NotFound { .. } => break }
             }
@@ -1635,9 +1643,9 @@ pub fn VmHeap.call_sync_nt(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i6
     .Ok(bbp.vm.value.js_undefined())
 }
 
-pub fn VmHeap.call_sync(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool) -> Result<bbp.vm.value.Value, EvalResult> {
+pub fn VmHeap.call_sync(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool) -> Result<bbp.vm.value.Value, EvalResult> {
     let nt = if constructing { callee } else { bbp.vm.value.js_undefined() }
-    h.call_sync_nt(code, step_limit, callee, recv, args, constructing, nt)
+    h.call_sync_nt(mut code, step_limit, callee, recv, args, constructing, nt)
 }
 
 pub fn is_callable_val(h: VmHeap, v: bbp.vm.value.Value) -> bool {
@@ -1762,7 +1770,7 @@ pub fn promise_reject(mut h: VmHeap, pid: u32, reason: bbp.vm.value.Value) {
     }
 }
 
-pub fn promise_resolve_with(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, pid: u32, resolution: bbp.vm.value.Value) {
+pub fn promise_resolve_with(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, pid: u32, resolution: bbp.vm.value.Value) {
     if bbp.vm.value.is_object(resolution) {
         let roid = bbp.vm.value.id(resolution).to_u64()
         if roid < h.objs.len() && (h.objs[roid].kind is .JsPromise) && h.objs[roid].func_id == pid {
@@ -1774,7 +1782,7 @@ pub fn promise_resolve_with(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i
         let saved_threw = h.threw
         let saved_thrown = h.thrown_val
         h.threw = false
-        let then_val = h.get_prop_val(code, step_limit, resolution, then_k)
+        let then_val = h.get_prop_val(mut code, step_limit, resolution, then_k)
         if h.threw {
             let exc = h.thrown_val
             h.threw = saved_threw
@@ -1833,7 +1841,7 @@ pub fn make_resolving_pair(mut h: VmHeap, pid: u32) -> (bbp.vm.value.Value, bbp.
     (res_fn, rej_fn)
 }
 
-priv fn invoke_promise_closure(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, cid: u64, args: [bbp.vm.value.Value]) -> bool {
+priv fn invoke_promise_closure(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, cid: u64, args: [bbp.vm.value.Value]) -> bool {
     let cidx = h.objs[cid].func_id.to_u64()
     let c = h.promise_closures[cidx]
     let arg0 = if args.is_empty() { bbp.vm.value.js_undefined() } else { args[0] }
@@ -1844,7 +1852,7 @@ priv fn invoke_promise_closure(mut h: VmHeap, code: bbp.vm.code.Code, step_limit
             return true
         }
         if fi < h.promise_settled_flags.len() { h.promise_settled_flags[fi] = true }
-        promise_resolve_with(mut h, code, step_limit, c.pid, arg0)
+        promise_resolve_with(mut h, mut code, step_limit, c.pid, arg0)
         h.operands.push(bbp.vm.value.js_undefined())
         return true
     }
@@ -1861,7 +1869,7 @@ priv fn invoke_promise_closure(mut h: VmHeap, code: bbp.vm.code.Code, step_limit
     }
     if c.tag == 2 || c.tag == 3 {
         let empty: [bbp.vm.value.Value; 0] = []
-        let res = match h.call_sync(code, step_limit, c.val, bbp.vm.value.js_undefined(), empty, false) {
+        let res = match h.call_sync(mut code, step_limit, c.val, bbp.vm.value.js_undefined(), empty, false) {
             .Ok(v) => v
             .Err(er) => {
                 if er.status == .Thrown {
@@ -1875,7 +1883,7 @@ priv fn invoke_promise_closure(mut h: VmHeap, code: bbp.vm.code.Code, step_limit
         }
         let wp = alloc_promise(mut h)
         let wp_pid = h.objs[bbp.vm.value.id(wp).to_u64()].func_id
-        promise_resolve_with(mut h, code, step_limit, wp_pid, res)
+        promise_resolve_with(mut h, mut code, step_limit, wp_pid, res)
         let thunk_tag: u8 = if c.tag == 2 { 4 } else { 5 }
         let thunk = alloc_promise_closure(mut h, PromiseClosure {
             tag: thunk_tag, pid: 0, aux_oid: 0, idx: 0, counter_idx: 0, val: arg0
@@ -1957,12 +1965,12 @@ priv fn invoke_promise_closure(mut h: VmHeap, code: bbp.vm.code.Code, step_limit
     true
 }
 
-priv fn push_call(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool) -> bool {
+priv fn push_call(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool) -> bool {
     let nt = if constructing { callee } else { bbp.vm.value.js_undefined() }
-    push_call_nt(mut h, code, step_limit, callee, recv, args, constructing, nt)
+    push_call_nt(mut h, mut code, step_limit, callee, recv, args, constructing, nt)
 }
 
-priv fn push_call_nt(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> bool {
+priv fn push_call_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> bool {
     if !bbp.vm.value.is_object(callee) {
         h.fault = .TypeError
         return false
@@ -1973,7 +1981,7 @@ priv fn push_call_nt(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, cal
         return false
     }
     if h.objs[cid].kind is .PromiseClosure {
-        return invoke_promise_closure(mut h, code, step_limit, cid, args)
+        return invoke_promise_closure(mut h, mut code, step_limit, cid, args)
     }
     if h.objs[cid].kind is .ProxyRevoke {
         let pidx = h.objs[cid].func_id.to_u64()
@@ -1985,7 +1993,7 @@ priv fn push_call_nt(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, cal
         let op_name = if constructing { "construct" } else { "apply" }
         let .Some((target, handler)) = h.check_proxy(callee, op_name) else { return false }
         let trap_k = h.intern_str(op_name)
-        let trap = h.get_prop_val(code, step_limit, handler, trap_k)
+        let trap = h.get_prop_val(mut code, step_limit, handler, trap_k)
         if h.threw || h.fault != .None { return false }
         if !bbp.vm.value.is_undefined(trap) && !bbp.vm.value.is_null(trap) {
             let aid = h.alloc_obj(.Array, .Some(h.arr_proto))
@@ -1993,7 +2001,7 @@ priv fn push_call_nt(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, cal
             let args_arr = bbp.vm.value.object(aid.to_i64())
             if constructing {
                 let targs: [bbp.vm.value.Value] = [target, args_arr, new_target]
-                match h.call_sync(code, step_limit, trap, handler, targs, false) {
+                match h.call_sync(mut code, step_limit, trap, handler, targs, false) {
                     .Ok(rv) => {
                         if !bbp.vm.value.is_object(rv) {
                             let _ = h.throw_error(h.type_err_proto, "TypeError", "'construct' on proxy: trap returned non-object")
@@ -2010,7 +2018,7 @@ priv fn push_call_nt(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, cal
                 }
             } else {
                 let targs: [bbp.vm.value.Value] = [target, recv, args_arr]
-                match h.call_sync(code, step_limit, trap, handler, targs, false) {
+                match h.call_sync(mut code, step_limit, trap, handler, targs, false) {
                     .Ok(rv) => {
                         h.operands.push(rv)
                         return true
@@ -2023,12 +2031,12 @@ priv fn push_call_nt(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, cal
                 }
             }
         }
-        return push_call_nt(mut h, code, step_limit, target, recv, args, constructing, new_target)
+        return push_call_nt(mut h, mut code, step_limit, target, recv, args, constructing, new_target)
     }
     if h.objs[cid].kind is .Builtin {
         let bid = h.objs[cid].func_id
         h.threw = false
-        let rv = bbp.vm.eval_builtins.call_builtin(mut h, code, step_limit, bid, recv, args, constructing)
+        let rv = bbp.vm.eval_builtins.call_builtin(mut h, mut code, step_limit, bid, recv, args, constructing)
         if h.threw || h.fault != .None {
             return false
         }
@@ -2050,7 +2058,7 @@ priv fn push_call_nt(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, cal
         for ba in h.bound_fns[bidx].bound_args { merged.push(ba) }
         for a in args { merged.push(a) }
         let next_nt = if constructing && bbp.vm.value.is_object(new_target) && bbp.vm.value.id(new_target) == bbp.vm.value.id(callee) { target } else { new_target }
-        return push_call_nt(mut h, code, step_limit, target, bthis, merged, constructing, next_nt)
+        return push_call_nt(mut h, mut code, step_limit, target, bthis, merged, constructing, next_nt)
     }
     if h.objs[cid].kind is .NativeIterNext {
         if !bbp.vm.value.is_object(recv) {
@@ -2228,7 +2236,7 @@ priv fn raise_val(mut h: VmHeap, exc: bbp.vm.value.Value, stop_depth: u64) -> Op
     }
 }
 
-priv fn return_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, val: bbp.vm.value.Value, stop_depth: u64) -> Option<EvalResult> {
+priv fn return_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, val: bbp.vm.value.Value, stop_depth: u64) -> Option<EvalResult> {
     let top = h.frames.len() - 1
     let async_outer: Option<bbp.vm.value.Value> = .None
     let gen_outer: Option<bbp.vm.value.Value> = .None
@@ -2281,7 +2289,7 @@ priv fn return_val(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, val: 
     }
     if async_outer is .Some(outer_p) {
         let outer_pid = h.objs[bbp.vm.value.id(outer_p).to_u64()].func_id
-        promise_resolve_with(mut h, code, step_limit, outer_pid, val)
+        promise_resolve_with(mut h, mut code, step_limit, outer_pid, val)
         if h.frames.is_empty() && stop_depth == 0 {
             return .Some(EvalResult { status: .Returned, value: outer_p, fault: .None, steps: h.steps })
         }
@@ -2349,7 +2357,7 @@ priv fn make_regexp_obj(mut h: VmHeap, pattern: str, flags: str) -> bbp.vm.value
 
 priv fn exec_cold_ins(
     mut h: VmHeap,
-    code: bbp.vm.code.Code,
+    mut code: bbp.vm.code.Code,
     step_limit: i64,
     stop_depth: u64,
     top: u64,
@@ -2414,7 +2422,7 @@ priv fn exec_cold_ins(
             let hd = h.handlers.pop() catch { std.NotFound { .. } => return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps }) }
             match hd.kind {
                 .PendingReturn => {
-                    if return_val(mut h, code, step_limit, hd.value, stop_depth) is .Some(res) { return .Some(res) }
+                    if return_val(mut h, mut code, step_limit, hd.value, stop_depth) is .Some(res) { return .Some(res) }
                 }
                 .PendingThrow => {
                     if raise_val(mut h, hd.value, stop_depth) is .Some(res) { return .Some(res) }
@@ -2448,7 +2456,7 @@ priv fn exec_cold_ins(
                     args.push(if bbp.vm.value.is_hole(ev) { bbp.vm.value.js_undefined() } else { ev })
                 }
             }
-            if !push_call(mut h, code, step_limit, callee, recv, args, false) {
+            if !push_call(mut h, mut code, step_limit, callee, recv, args, false) {
                 if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
             }
         }
@@ -2462,7 +2470,7 @@ priv fn exec_cold_ins(
                     args.push(if bbp.vm.value.is_hole(ev) { bbp.vm.value.js_undefined() } else { ev })
                 }
             }
-            if !push_call(mut h, code, step_limit, callee, bbp.vm.value.js_undefined(), args, true) {
+            if !push_call(mut h, mut code, step_limit, callee, bbp.vm.value.js_undefined(), args, true) {
                 if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
             }
         }
@@ -2559,7 +2567,7 @@ priv fn exec_cold_ins(
             let k = pop_op(mut h)
             let obj = pop_op(mut h)
             h.threw = false
-            let ok = h.delete_prop_val(code, step_limit, obj, k)
+            let ok = h.delete_prop_val(mut code, step_limit, obj, k)
             if h.threw || h.fault != .None {
                 if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
             } else {
@@ -2570,7 +2578,7 @@ priv fn exec_cold_ins(
             let obj = pop_op(mut h)
             let k = pop_op(mut h)
             h.threw = false
-            let ok = h.has_prop_val(code, step_limit, obj, k)
+            let ok = h.has_prop_val(mut code, step_limit, obj, k)
             if h.threw || h.fault != .None {
                 if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
             } else {
@@ -2694,7 +2702,7 @@ priv fn exec_cold_ins(
                 for i in 0..n { args.push(h.operands[base + 2 + i]) }
                 while h.operands.len() > base { let _ = pop_op(mut h) }
             }
-            if !push_call_nt(mut h, code, step_limit, parent, bbp.vm.value.js_undefined(), args, true, target) {
+            if !push_call_nt(mut h, mut code, step_limit, parent, bbp.vm.value.js_undefined(), args, true, target) {
                 if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
             }
         }
@@ -2753,7 +2761,7 @@ priv fn exec_cold_ins(
                 if find_prop_chain(h, base, key, sym_id) is .Some((poid, pi)) {
                     let getter = h.objs[poid].props[pi].getter
                     if !bbp.vm.value.is_hole(getter) {
-                        match h.call_sync(code, step_limit, getter, receiver, [], false) {
+                        match h.call_sync(mut code, step_limit, getter, receiver, [], false) {
                             .Ok(rv) => h.operands.push(rv)
                             .Err(er) => {
                                 if er.status == .Thrown {
@@ -2791,7 +2799,7 @@ priv fn exec_cold_ins(
                     if !bbp.vm.value.is_hole(setter) {
                         handled = true
                         let sargs: [bbp.vm.value.Value] = [val]
-                        match h.call_sync(code, step_limit, setter, receiver, sargs, false) {
+                        match h.call_sync(mut code, step_limit, setter, receiver, sargs, false) {
                             .Ok(_) => h.operands.push(val)
                             .Err(er) => {
                                 if er.status == .Thrown {
@@ -2821,7 +2829,7 @@ priv fn exec_cold_ins(
         .ToString => {
             let x = pop_op(mut h)
             h.threw = false
-            let sv = h.to_str_val_call(code, step_limit, x)
+            let sv = h.to_str_val_call(mut code, step_limit, x)
             if h.threw || h.fault != .None {
                 if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
             } else {
@@ -2883,7 +2891,7 @@ priv fn exec_cold_ins(
                 let saved_threw = h.threw
                 let saved_thrown = h.thrown_val
                 h.threw = false
-                let method = h.get_prop_val(code, step_limit, iterable, bbp.vm.value.symbol_value(1))
+                let method = h.get_prop_val(mut code, step_limit, iterable, bbp.vm.value.symbol_value(1))
                 if h.threw || h.fault != .None {
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                     return .None
@@ -2897,7 +2905,7 @@ priv fn exec_cold_ins(
                         return .None
                     }
                     let empty_args: [bbp.vm.value.Value; 0] = []
-                    match h.call_sync(code, step_limit, method, iterable, empty_args, false) {
+                    match h.call_sync(mut code, step_limit, method, iterable, empty_args, false) {
                         .Ok(iter_obj) => {
                             if !bbp.vm.value.is_object(iter_obj) {
                                 let _ = h.throw_error(h.type_err_proto, "TypeError", "iterator must be an object")
@@ -2905,7 +2913,7 @@ priv fn exec_cold_ins(
                                 return .None
                             }
                             let next_k = h.intern_str("next")
-                            let next_fn = h.get_prop_val(code, step_limit, iter_obj, next_k)
+                            let next_fn = h.get_prop_val(mut code, step_limit, iter_obj, next_k)
                             if h.threw || h.fault != .None {
                                 if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                                 return .None
@@ -2929,7 +2937,7 @@ priv fn exec_cold_ins(
                     }
                 }
             }
-            if get_sync_iterator_record(mut h, code, step_limit, stop_depth, iterable, asynchronous) is .Some(res) {
+            if get_sync_iterator_record(mut h, mut code, step_limit, stop_depth, iterable, asynchronous) is .Some(res) {
                 return .Some(res)
             }
         }
@@ -3123,7 +3131,7 @@ priv fn exec_cold_ins(
                     let _ = h.throw_error(h.type_err_proto, "TypeError", "private accessor has no getter")
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                 } else {
-                    match h.call_sync(code, step_limit, getter, obj, [], false) {
+                    match h.call_sync(mut code, step_limit, getter, obj, [], false) {
                         .Ok(rv) => h.operands.push(rv)
                         .Err(er) => {
                             if er.status == .Thrown { h.threw = true; h.thrown_val = er.value } else { h.fault = er.fault }
@@ -3162,7 +3170,7 @@ priv fn exec_cold_ins(
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                 } else {
                     let sargs: [bbp.vm.value.Value] = [val]
-                    match h.call_sync(code, step_limit, setter, obj, sargs, false) {
+                    match h.call_sync(mut code, step_limit, setter, obj, sargs, false) {
                         .Ok(_) => h.operands.push(val)
                         .Err(er) => {
                             if er.status == .Thrown { h.threw = true; h.thrown_val = er.value } else { h.fault = er.fault }
@@ -3255,18 +3263,258 @@ priv fn exec_cold_ins(
             })
         }
         .Await => {
-            if await_suspended(mut h, code, step_limit, stop_depth, top) is .Some(res) {
+            if await_suspended(mut h, mut code, step_limit, stop_depth, top) is .Some(res) {
                 return .Some(res)
             }
         }
         .ThrowError { .. } => {
             return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .TypeError, steps: h.steps })
         }
+        .DirectEval { argc, method, spread } => {
+            if exec_direct_eval(mut h, mut code, step_limit, stop_depth, top, pc, argc, method, spread) is .Some(res) {
+                return .Some(res)
+            }
+        }
         _ => {
             return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .Unsupported, steps: h.steps })
         }
     }
     .None
+}
+
+priv fn site_at(code: bbp.vm.code.Code, op: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = code.sites.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if code.sites[mid].op.to_u64() < op {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < code.sites.len() && code.sites[lo].op.to_u64() == op {
+        .Some(lo)
+    } else {
+        .None
+    }
+}
+
+priv fn compile_runtime_code(
+    mut h: VmHeap,
+    mut code: bbp.vm.code.Code,
+    units: [u16],
+    mode: bbp.vm.js_syntax.Mode,
+    strict: bool,
+    parameter_units: i64,
+    site: [u8]
+) -> Option<u64> {
+    let out: Vec<u8> = []
+    let (compiled, refused) = bbp.vm.js_lower.compile_runtime(mut out, units, mode, strict, parameter_units, site)
+    if refused {
+        h.fault = .UnsupportedOperand
+        return .None
+    }
+    if !compiled {
+        let b = std.bytes.Bytes.with_capacity(out.len())
+        b.push_bytes(out.view_of())
+        let msg = b.to_str() ?? "SyntaxError"
+        let _ = h.throw_error(h.syntax_err_proto, "SyntaxError", msg)
+        return .None
+    }
+    let part = bbp.vm.code.Code.default()
+    if !bbp.vm.code.load_bytes(mut part, out.view_of()) || !part.valid || part.functions.is_empty() {
+        h.fault = .InvalidState
+        return .None
+    }
+    let root = append_session_code(mut h, mut code, part)
+    code.functions[root].eval = mode != .DynamicFunction
+    .Some(root)
+}
+
+pub fn eval_indirect(
+    mut h: VmHeap,
+    mut code: bbp.vm.code.Code,
+    step_limit: i64,
+    src_val: bbp.vm.value.Value
+) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_string(src_val) {
+        return src_val
+    }
+    let units = h.str_u16_vec(src_val)
+    match compile_runtime_code(mut h, mut code, units.view_of(), .IndirectEval, false, 0, []) {
+        .None => bbp.vm.value.js_undefined()
+        .Some(root_fid) => {
+            let entry = make_closure(mut h, code, root_fid, [])
+            let empty: [bbp.vm.value.Value; 0] = []
+            match h.call_sync(mut code, step_limit, entry, bbp.vm.value.object(h.global_id.to_i64()), empty, false) {
+                .Ok(v) => v
+                .Err(er) => {
+                    if er.status == .Thrown {
+                        h.threw = true
+                        h.thrown_val = er.value
+                    } else {
+                        h.fault = er.fault
+                    }
+                    bbp.vm.value.js_undefined()
+                }
+            }
+        }
+    }
+}
+
+priv fn push_ascii_u16(mut dst: Vec<u16>, s: str) {
+    let bs: [u8] = s
+    for b in bs { dst.push(b.to_u16()) }
+}
+
+pub fn construct_dynamic_function(
+    mut h: VmHeap,
+    mut code: bbp.vm.code.Code,
+    step_limit: i64,
+    args: [bbp.vm.value.Value]
+) -> bbp.vm.value.Value {
+    let n = args.len()
+    let arg_units: Vec<Vec<u16>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a = args[i]
+        if bbp.vm.value.is_symbol(a) {
+            return h.throw_error(h.type_err_proto, "TypeError", "Cannot convert a Symbol value to a string")
+        }
+        let sv = h.to_str_val_call(mut code, step_limit, a)
+        if h.threw || h.fault != .None {
+            return bbp.vm.value.js_undefined()
+        }
+        arg_units.push(h.str_u16_vec(sv))
+    }
+    let units: Vec<u16> = []
+    push_ascii_u16(mut units, "function anonymous(")
+    if n > 1 {
+        let pcount = n - 1
+        for i in 0..pcount {
+            if i > 0 { units.push(44u16) }
+            for u in arg_units[i] { units.push(u) }
+        }
+    }
+    units.push(10u16)
+    units.push(41u16)
+    let parameter_units = units.len().to_i64()
+    units.push(32u16)
+    units.push(123u16)
+    units.push(10u16)
+    if n > 0 {
+        for u in arg_units[n - 1] { units.push(u) }
+    }
+    units.push(10u16)
+    units.push(125u16)
+    match compile_runtime_code(mut h, mut code, units.view_of(), .DynamicFunction, false, parameter_units, []) {
+        .None => bbp.vm.value.js_undefined()
+        .Some(root_fid) => make_closure(mut h, code, root_fid, [])
+    }
+}
+
+priv fn exec_direct_eval(
+    mut h: VmHeap,
+    mut code: bbp.vm.code.Code,
+    step_limit: i64,
+    stop_depth: u64,
+    top: u64,
+    pc: u64,
+    argc_u16: u16,
+    method: bool,
+    spread: bool
+) -> Option<EvalResult> {
+    let args: Vec<bbp.vm.value.Value> = []
+    let callee = bbp.vm.value.js_undefined()
+    let recv = bbp.vm.value.js_undefined()
+    if spread {
+        let args_arr = pop_op(mut h)
+        callee = pop_op(mut h)
+        if method { recv = pop_op(mut h) }
+        if bbp.vm.value.is_object(args_arr) {
+            let aid = bbp.vm.value.id(args_arr).to_u64()
+            for ev in h.objs[aid].elems {
+                args.push(if bbp.vm.value.is_hole(ev) { bbp.vm.value.js_undefined() } else { ev })
+            }
+        }
+    } else {
+        let n = argc_u16.to_u64()
+        let base = h.operands.len() - n - (if method { 2 } else { 1 })
+        if method {
+            recv = h.operands[base]
+            callee = h.operands[base + 1]
+        } else {
+            callee = h.operands[base]
+        }
+        let arg_start = if method { base + 2 } else { base + 1 }
+        for i in 0..n { args.push(h.operands[arg_start + i]) }
+        while h.operands.len() > base { let _ = pop_op(mut h) }
+    }
+    let is_direct = bbp.vm.value.is_object(callee) && bbp.vm.value.id(callee) == h.eval_fn_oid
+    if !is_direct {
+        if !push_call(mut h, mut code, step_limit, callee, recv, args, false) {
+            return handle_call_fail(mut h, stop_depth)
+        }
+        return .None
+    }
+    let x = if args.len() > 0 { args[0] } else { bbp.vm.value.js_undefined() }
+    if !bbp.vm.value.is_string(x) {
+        h.operands.push(x)
+        return .None
+    }
+    let .Some(site_idx) = site_at(code, pc) else {
+        return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .UnsupportedOperand, steps: h.steps })
+    }
+    let site = code.sites[site_idx]
+    let frame = h.frames[top]
+    let src_start = site.sources.to_u64()
+    let src_end = src_start + site.count.to_u64()
+    let captures: Vec<bbp.vm.value.Value> = Vec.with_capacity(site.count.to_u64())
+    for si in src_start..src_end {
+        let ss = code.site_sources[si]
+        if ss.kind == 0 {
+            captures.push(h.locals[frame.local_base + ss.index.to_u64()])
+        } else if ss.kind == 1 {
+            let cstart = h.objs[bbp.vm.value.id(frame.callee).to_u64()].captures_start
+            captures.push(h.captures[cstart + ss.index.to_u64()])
+        } else if ss.kind == 2 {
+            captures.push(frame.callee)
+        } else if ss.kind == 3 {
+            let rv = frame.receiver
+            if !code.functions[frame.fid].strict && !bbp.vm.value.is_object(rv) {
+                if bbp.vm.value.is_null(rv) || bbp.vm.value.is_undefined(rv) {
+                    rv = bbp.vm.value.object(h.global_id.to_i64())
+                    h.frames[top].receiver = rv
+                }
+            }
+            captures.push(rv)
+        } else if ss.kind == 4 {
+            captures.push(bbp.vm.value.object(h.global_id.to_i64()))
+        } else if ss.kind == 5 {
+            captures.push(frame.new_target)
+        } else {
+            return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps })
+        }
+    }
+    let rec_start = site.record.to_u64()
+    let rec_end = rec_start + site.length.to_u64()
+    let record: Vec<u8> = Vec.with_capacity(site.length.to_u64())
+    for ri in rec_start..rec_end { record.push(code.site_records[ri]) }
+    let units = h.str_u16_vec(x)
+    match compile_runtime_code(mut h, mut code, units.view_of(), .DirectEval, false, 0, record.view_of()) {
+        .None => handle_call_fail(mut h, stop_depth)
+        .Some(root_fid) => {
+            if code.functions[root_fid].captures.to_u64() != captures.len() {
+                return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .UnsupportedOperand, steps: h.steps })
+            }
+            let entry = make_closure(mut h, code, root_fid, captures)
+            let empty: [bbp.vm.value.Value; 0] = []
+            if !push_call(mut h, mut code, step_limit, entry, bbp.vm.value.js_undefined(), empty, false) {
+                return handle_call_fail(mut h, stop_depth)
+            }
+            .None
+        }
+    }
 }
 
 priv fn empty_suspended_async() -> SuspendedAsync {
@@ -3287,7 +3535,7 @@ priv fn empty_suspended_async() -> SuspendedAsync {
 
 priv fn get_sync_iterator_record(
     mut h: VmHeap,
-    code: bbp.vm.code.Code,
+    mut code: bbp.vm.code.Code,
     step_limit: i64,
     stop_depth: u64,
     iterable: bbp.vm.value.Value,
@@ -3318,10 +3566,10 @@ priv fn get_sync_iterator_record(
                 if bbp.vm.value.is_object(iter_fn) {
                     let ik = h.objs[bbp.vm.value.id(iter_fn).to_u64()].kind
                     if ik is .Closure || ik is .BoundFn || ik is .Builtin {
-                        match h.call_sync(code, step_limit, iter_fn, iterable, [], false) {
+                        match h.call_sync(mut code, step_limit, iter_fn, iterable, [], false) {
                             .Ok(iter_obj) => {
                                 let next_k = h.intern_str("next")
-                                let next_fn = h.get_prop_val(code, step_limit, iter_obj, next_k)
+                                let next_fn = h.get_prop_val(mut code, step_limit, iter_obj, next_k)
                                 if h.threw || h.fault != .None {
                                     return handle_call_fail(mut h, stop_depth)
                                 }
@@ -3409,7 +3657,7 @@ priv fn get_sync_iterator_record(
     .None
 }
 
-priv fn await_suspended(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, stop_depth: u64, top: u64) -> Option<EvalResult> {
+priv fn await_suspended(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, stop_depth: u64, top: u64) -> Option<EvalResult> {
     let awaited = pop_op(mut h)
     let hi = h.handlers.len()
     let found_ah: Option<u64> = .None
@@ -3436,7 +3684,7 @@ priv fn await_suspended(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, 
     } else {
         let wp = alloc_promise(mut h)
         let wp_pid = h.objs[bbp.vm.value.id(wp).to_u64()].func_id
-        promise_resolve_with(mut h, code, step_limit, wp_pid, awaited)
+        promise_resolve_with(mut h, mut code, step_limit, wp_pid, awaited)
         if h.fault != .None {
             return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps })
         }
@@ -3518,7 +3766,7 @@ priv fn await_suspended(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, 
     .None
 }
 
-pub fn run_jobs(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64) -> EvalResult {
+pub fn run_jobs(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64) -> EvalResult {
     let limit = h.steps + step_limit
     while h.microtask_head < h.microtasks.len() {
         if h.steps >= limit {
@@ -3550,7 +3798,7 @@ pub fn run_jobs(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64) -> EvalR
                 } else {
                     h.operands.push(task.value)
                 }
-                let _ = run_until_depth(mut h, code, limit, 0)
+                let _ = run_until_depth(mut h, mut code, limit, 0)
                 if h.fault != .None {
                     return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps }
                 }
@@ -3560,11 +3808,11 @@ pub fn run_jobs(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64) -> EvalR
                 if agid >= h.async_gens.len() { continue }
                 h.async_gens[agid].waiting_await = false
                 let rkind: u8 = if task.is_rejected { 2 } else { 0 }
-                async_gen_run_step(mut h, code, limit, agid, gen_val, true, task.value, rkind)
+                async_gen_run_step(mut h, mut code, limit, agid, gen_val, true, task.value, rkind)
                 if h.fault != .None {
                     return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps }
                 }
-                async_gen_drain(mut h, code, limit, agid, gen_val)
+                async_gen_drain(mut h, mut code, limit, agid, gen_val)
                 if h.fault != .None {
                     return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps }
                 }
@@ -3578,12 +3826,12 @@ pub fn run_jobs(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64) -> EvalR
                     promise_reject(mut h, req.promise_oid, task.value)
                 } else {
                     let ir = make_iter_result(mut h, task.value, true)
-                    promise_resolve_with(mut h, code, limit, req.promise_oid, ir)
+                    promise_resolve_with(mut h, mut code, limit, req.promise_oid, ir)
                 }
                 if h.fault != .None {
                     return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps }
                 }
-                async_gen_drain(mut h, code, limit, agid, gen_val)
+                async_gen_drain(mut h, mut code, limit, agid, gen_val)
                 if h.fault != .None {
                     return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps }
                 }
@@ -3591,10 +3839,10 @@ pub fn run_jobs(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64) -> EvalR
                 let cb = if task.is_rejected { task.reaction.on_rejected } else { task.reaction.on_fulfilled }
                 if is_callable_val(h, cb) {
                     let cargs: [bbp.vm.value.Value; 1] = [task.value]
-                    match h.call_sync(code, limit, cb, bbp.vm.value.js_undefined(), cargs, false) {
+                    match h.call_sync(mut code, limit, cb, bbp.vm.value.js_undefined(), cargs, false) {
                         .Ok(rv) => {
                             if task.reaction.has_child {
-                                promise_resolve_with(mut h, code, limit, task.reaction.child_pid, rv)
+                                promise_resolve_with(mut h, mut code, limit, task.reaction.child_pid, rv)
                             }
                         }
                         .Err(er) => {
@@ -3622,7 +3870,7 @@ pub fn run_jobs(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64) -> EvalR
             let fidx = h.objs[bbp.vm.value.id(res_fn).to_u64()].func_id.to_u64()
             let flag_idx = h.promise_closures[fidx].aux_oid.to_u64()
             let targs: [bbp.vm.value.Value; 2] = [res_fn, rej_fn]
-            match h.call_sync(code, limit, task.fn_val, task.value, targs, false) {
+            match h.call_sync(mut code, limit, task.fn_val, task.value, targs, false) {
                 .Ok(_) => ()
                 .Err(er) => {
                     if er.status == .Thrown {
@@ -3637,7 +3885,7 @@ pub fn run_jobs(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64) -> EvalR
             }
         } else if task.kind == 2 {
             let empty: [bbp.vm.value.Value; 0] = []
-            match h.call_sync(code, limit, task.fn_val, bbp.vm.value.js_undefined(), empty, false) {
+            match h.call_sync(mut code, limit, task.fn_val, bbp.vm.value.js_undefined(), empty, false) {
                 .Ok(_) => ()
                 .Err(er) => return er
             }
@@ -4003,7 +4251,7 @@ priv fn pop_async_gen_req(mut h: VmHeap, agid: u64) -> AsyncGenRequest {
 
 priv fn async_gen_run_step(
     mut h: VmHeap,
-    code: bbp.vm.code.Code,
+    mut code: bbp.vm.code.Code,
     step_limit: i64,
     agid: u64,
     gen_val: bbp.vm.value.Value,
@@ -4048,18 +4296,18 @@ priv fn async_gen_run_step(
         if resume_kind == 2 {
             match raise_val(mut h, resume_val, stop_depth) {
                 .Some(er) => .Some(er)
-                .None => run_until_depth(mut h, code, step_limit, stop_depth)
+                .None => run_until_depth(mut h, mut code, step_limit, stop_depth)
             }
         } else {
             h.operands.push(resume_val)
-            run_until_depth(mut h, code, step_limit, stop_depth)
+            run_until_depth(mut h, mut code, step_limit, stop_depth)
         }
     } else {
         if prev_state == 1 {
             h.operands.push(resume_val)
             h.operands.push(bbp.vm.value.number(resume_kind.to_f64()))
         }
-        run_until_depth(mut h, code, step_limit, stop_depth)
+        run_until_depth(mut h, mut code, step_limit, stop_depth)
     }
     while h.frames.len() > stop_depth {
         let _ = h.frames.pop() catch { std.NotFound { .. } => break }
@@ -4090,20 +4338,20 @@ priv fn async_gen_run_step(
                 let done = h.async_gens[agid].state != 1
                 if done { h.async_gens[agid].state = 3 }
                 let ir = make_iter_result(mut h, er.value, done)
-                promise_resolve_with(mut h, code, step_limit, req.promise_oid, ir)
+                promise_resolve_with(mut h, mut code, step_limit, req.promise_oid, ir)
             }
         }
         .None => {
             h.async_gens[agid].state = 3
             let ir = make_iter_result(mut h, bbp.vm.value.js_undefined(), true)
-            promise_resolve_with(mut h, code, step_limit, req.promise_oid, ir)
+            promise_resolve_with(mut h, mut code, step_limit, req.promise_oid, ir)
         }
     }
 }
 
 priv fn async_gen_drain(
     mut h: VmHeap,
-    code: bbp.vm.code.Code,
+    mut code: bbp.vm.code.Code,
     step_limit: i64,
     agid: u64,
     gen_val: bbp.vm.value.Value
@@ -4125,7 +4373,7 @@ priv fn async_gen_drain(
                 } else {
                     let wp = alloc_promise(mut h)
                     let wp_pid = h.objs[bbp.vm.value.id(wp).to_u64()].func_id
-                    promise_resolve_with(mut h, code, step_limit, wp_pid, req.arg)
+                    promise_resolve_with(mut h, mut code, step_limit, wp_pid, req.arg)
                     if h.fault != .None { return }
                     wp_pid
                 }
@@ -4145,18 +4393,18 @@ priv fn async_gen_drain(
                     promise_reject(mut h, req.promise_oid, req.arg)
                 } else {
                     let ir = make_iter_result(mut h, bbp.vm.value.js_undefined(), true)
-                    promise_resolve_with(mut h, code, step_limit, req.promise_oid, ir)
+                    promise_resolve_with(mut h, mut code, step_limit, req.promise_oid, ir)
                 }
             }
         } else {
-            async_gen_run_step(mut h, code, step_limit, agid, gen_val, false, req.arg, req.kind)
+            async_gen_run_step(mut h, mut code, step_limit, agid, gen_val, false, req.arg, req.kind)
         }
     }
 }
 
 pub fn async_gen_enqueue(
     mut h: VmHeap,
-    code: bbp.vm.code.Code,
+    mut code: bbp.vm.code.Code,
     step_limit: i64,
     recv: bbp.vm.value.Value,
     kind: u8,
@@ -4173,14 +4421,14 @@ pub fn async_gen_enqueue(
     h.async_gens[agid].queue.push(AsyncGenRequest { promise_oid: pid, kind, arg })
     let qlen = h.async_gens[agid].queue.len() - h.async_gens[agid].queue_head
     if qlen == 1 && !h.async_gens[agid].waiting_await && h.async_gens[agid].state != 2 {
-        async_gen_drain(mut h, code, step_limit, agid, recv)
+        async_gen_drain(mut h, mut code, step_limit, agid, recv)
     }
     p
 }
 
 pub fn gen_resume(
     mut h: VmHeap,
-    code: bbp.vm.code.Code,
+    mut code: bbp.vm.code.Code,
     step_limit: i64,
     gen_val: bbp.vm.value.Value,
     kind: u8,
@@ -4244,7 +4492,7 @@ pub fn gen_resume(
         h.operands.push(arg)
         h.operands.push(bbp.vm.value.number(kind.to_f64()))
     }
-    let raw_val = match run_until_depth(mut h, code, step_limit, stop_depth) {
+    let raw_val = match run_until_depth(mut h, mut code, step_limit, stop_depth) {
         .Some(er) => {
             while h.frames.len() > stop_depth {
                 let _ = h.frames.pop() catch { std.NotFound { .. } => break }
@@ -4284,7 +4532,7 @@ pub fn gen_resume(
     make_iter_result(mut h, raw_val, done)
 }
 
-pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, stop_depth: u64) -> Option<EvalResult> {
+pub fn run_until_depth(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, stop_depth: u64) -> Option<EvalResult> {
     loop {
         if h.frames.len() <= stop_depth {
             return .None
@@ -4379,7 +4627,7 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
             }
             .Return => {
                 let v = pop_op(mut h)
-                if return_val(mut h, code, step_limit, v, stop_depth) is .Some(res) {
+                if return_val(mut h, mut code, step_limit, v, stop_depth) is .Some(res) {
                     return .Some(res)
                 }
             }
@@ -4434,7 +4682,7 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
                 let args: Vec<bbp.vm.value.Value> = Vec.with_capacity(n)
                 for i in 0..n { args.push(h.operands[base + 1 + i]) }
                 while h.operands.len() > base { let _ = pop_op(mut h) }
-                if !push_call(mut h, code, step_limit, callee, bbp.vm.value.js_undefined(), args, false) {
+                if !push_call(mut h, mut code, step_limit, callee, bbp.vm.value.js_undefined(), args, false) {
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                 }
             }
@@ -4446,7 +4694,7 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
                 let args: Vec<bbp.vm.value.Value> = Vec.with_capacity(n)
                 for i in 0..n { args.push(h.operands[base + 2 + i]) }
                 while h.operands.len() > base { let _ = pop_op(mut h) }
-                if !push_call(mut h, code, step_limit, callee, recv, args, false) {
+                if !push_call(mut h, mut code, step_limit, callee, recv, args, false) {
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                 }
             }
@@ -4455,7 +4703,7 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
                 let recv = h.operands[base]
                 let callee = h.operands[base + 1]
                 while h.operands.len() > base { let _ = pop_op(mut h) }
-                if !push_call(mut h, code, step_limit, callee, recv, [], false) {
+                if !push_call(mut h, mut code, step_limit, callee, recv, [], false) {
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                 }
             }
@@ -4466,7 +4714,7 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
                 let args: Vec<bbp.vm.value.Value> = Vec.with_capacity(n)
                 for i in 0..n { args.push(h.operands[base + 1 + i]) }
                 while h.operands.len() > base { let _ = pop_op(mut h) }
-                if !push_call(mut h, code, step_limit, callee, bbp.vm.value.js_undefined(), args, true) {
+                if !push_call(mut h, mut code, step_limit, callee, bbp.vm.value.js_undefined(), args, true) {
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                 }
             }
@@ -4538,7 +4786,7 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
                 let obj = pop_op(mut h)
                 let kv = h.consts[cbase + k.to_u64()]
                 h.threw = false
-                let v = h.get_prop_val(code, step_limit, obj, kv)
+                let v = h.get_prop_val(mut code, step_limit, obj, kv)
                 if h.threw || h.fault != .None {
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                 } else {
@@ -4549,7 +4797,7 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
                 let k = pop_op(mut h)
                 let obj = pop_op(mut h)
                 h.threw = false
-                let v = h.get_prop_val(code, step_limit, obj, k)
+                let v = h.get_prop_val(mut code, step_limit, obj, k)
                 if h.threw || h.fault != .None {
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                 } else {
@@ -4561,7 +4809,7 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
                 let obj = pop_op(mut h)
                 let kv = h.consts[cbase + k.to_u64()]
                 h.threw = false
-                h.set_prop_val(code, step_limit, obj, kv, val)
+                h.set_prop_val(mut code, step_limit, obj, kv, val)
                 if h.threw || h.fault != .None {
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                 } else {
@@ -4573,7 +4821,7 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
                 let k = pop_op(mut h)
                 let obj = pop_op(mut h)
                 h.threw = false
-                h.set_prop_val(code, step_limit, obj, k, val)
+                h.set_prop_val(mut code, step_limit, obj, k, val)
                 if h.threw || h.fault != .None {
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                 } else {
@@ -4593,9 +4841,11 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
                 let key = to_str_utf8(h, h.consts[cbase + k.to_u64()])
                 let gv = bbp.vm.value.object(h.global_id.to_i64())
                 if throws && !h.has_prop(gv, key) {
-                    return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .ReferenceError, steps: h.steps })
+                    let err = h.make_error_obj(h.ref_err_proto, "ReferenceError", "$key is not defined")
+                    if raise_val(mut h, err, stop_depth) is .Some(res) { return .Some(res) }
+                } else {
+                    h.operands.push(h.get_prop(gv, key))
                 }
-                h.operands.push(h.get_prop(gv, key))
             }
             .GlobalOp { op, k } => {
                 let key = to_str_utf8(h, h.consts[cbase + k.to_u64()])
@@ -4623,7 +4873,7 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
                 h.operands.push(sv)
             }
             _ => {
-                if exec_cold_ins(mut h, code, step_limit, stop_depth, top, lb, cbase, f, pc, ins) is .Some(res) {
+                if exec_cold_ins(mut h, mut code, step_limit, stop_depth, top, lb, cbase, f, pc, ins) is .Some(res) {
                     return .Some(res)
                 }
             }
@@ -4631,14 +4881,14 @@ pub fn run_until_depth(mut h: VmHeap, code: bbp.vm.code.Code, step_limit: i64, s
     }
 }
 
-pub fn run_code(code: bbp.vm.code.Code, step_limit: i64) -> (VmHeap, EvalResult) {
+pub fn run_code(mut code: bbp.vm.code.Code, step_limit: i64) -> (VmHeap, EvalResult) {
     let h = init_heap(code)
     if !code.valid || code.functions.is_empty() {
         return (move h, EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: 0 })
     }
     let entry = make_closure(mut h, code, 0, [])
-    let _ = push_call(mut h, code, step_limit, entry, bbp.vm.value.js_undefined(), [], false)
-    match run_until_depth(mut h, code, step_limit, 0) {
+    let _ = push_call(mut h, mut code, step_limit, entry, bbp.vm.value.js_undefined(), [], false)
+    match run_until_depth(mut h, mut code, step_limit, 0) {
         .Some(res) => (move h, res)
         .None => {
             let v = pop_op(mut h)
@@ -4662,7 +4912,7 @@ priv fn empty_heap(fault: bbp.vm.code.Fault) -> VmHeap {
         str_proto: 0, num_proto: 0, bool_proto: 0, sym_proto: 0
         map_proto: 0, set_proto: 0, date_proto: 0, regexp_proto: 0, bigint_proto: 0
         ab_proto: 0, dv_proto: 0, promise_proto: 0, gen_proto: 0, async_iter_proto: 0, async_gen_proto: 0, ta_proto: 0, ta_protos: []
-        err_proto: 0, type_err_proto: 0, range_err_proto: 0, syntax_err_proto: 0, ref_err_proto: 0
+        err_proto: 0, type_err_proto: 0, range_err_proto: 0, syntax_err_proto: 0, ref_err_proto: 0, uri_err_proto: 0, eval_err_proto: 0, eval_fn_oid: 0
         locals: [], operands: [], frames: [], handlers: [], steps: 0, fault
         threw: false, thrown_val: bbp.vm.value.js_undefined()
     }
@@ -4680,7 +4930,7 @@ pub fn eval_js(source: [u8], step_limit: i64) -> (VmHeap, EvalResult) {
     if !bbp.vm.code.load_bytes(mut code, gsp) {
         return (empty_heap(.InvalidState), EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: 0 })
     }
-    run_code(code, step_limit)
+    run_code(mut code, step_limit)
 }
 
 pub struct SessionVm {
@@ -4717,11 +4967,14 @@ priv fn rebase_ins(ins: bbp.vm.code.Ins, off: u32) -> bbp.vm.code.Ins {
 
 priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.vm.code.Code) -> u64 {
     let unit_off = h.units.len()
+    let code_unit_off = dst.units.len()
     let str_off = h.strings.len()
     let const_off = h.consts.len()
     let fn_off = dst.functions.len()
     let ins_off = dst.ins.len()
     let child_off = dst.children.len()
+    let site_src_off = dst.site_sources.len().to_u32()
+    let site_rec_off = dst.site_records.len().to_u32()
     h.units.reserve(src.units.len())
     dst.units.reserve(src.units.len())
     for u in src.units {
@@ -4764,7 +5017,7 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
             kind: nf.kind
             generator: nf.generator
             asynchronous: nf.asynchronous
-            name_start: nf.name_start + unit_off.to_u32()
+            name_start: nf.name_start + code_unit_off.to_u32()
             name_len: nf.name_len
             length: nf.length
             has_text: nf.has_text
@@ -4774,6 +5027,20 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
             eval: nf.eval
         })
     }
+    dst.sites.reserve(src.sites.len())
+    for st in src.sites {
+        dst.sites.push(bbp.vm.code.Site {
+            op: st.op + ins_off.to_u32()
+            sources: st.sources + site_src_off
+            count: st.count
+            record: st.record + site_rec_off
+            length: st.length
+        })
+    }
+    dst.site_sources.reserve(src.site_sources.len())
+    for ss in src.site_sources { dst.site_sources.push(ss) }
+    dst.site_records.reserve(src.site_records.len())
+    for sr in src.site_records { dst.site_records.push(sr) }
     fn_off
 }
 
@@ -4805,8 +5072,8 @@ pub fn SessionVm.eval_script(mut s: SessionVm, source: [u8], step_limit: i64) ->
     s.heap.handlers.clear()
     let entry = make_closure(mut s.heap, s.code, entry_fid, [])
     let limit = s.heap.steps + step_limit
-    let _ = push_call(mut s.heap, s.code, limit, entry, bbp.vm.value.js_undefined(), [], false)
-    match run_until_depth(mut s.heap, s.code, limit, 0) {
+    let _ = push_call(mut s.heap, mut s.code, limit, entry, bbp.vm.value.js_undefined(), [], false)
+    match run_until_depth(mut s.heap, mut s.code, limit, 0) {
         .Some(res) => {
             if res.status != .Returned {
                 s.heap.frames.clear()
@@ -4866,7 +5133,7 @@ pub fn SessionVm.run_jobs(mut s: SessionVm, step_limit: i64) -> EvalResult {
     if !s.initialized {
         return EvalResult { status: .Returned, value: bbp.vm.value.js_undefined(), fault: .None, steps: s.heap.steps }
     }
-    run_jobs(mut s.heap, s.code, step_limit)
+    run_jobs(mut s.heap, mut s.code, step_limit)
 }
 
 pub fn SessionVm.unhandled_rejections(s: SessionVm) -> Vec<str> {
