@@ -523,7 +523,11 @@ fn package_as_alias_is_reader_only() {
     .unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!js.contains("pkg("));
-    assert_eq!(run_node(node().args(["-p", &js])), ":@scope/pkg/x\n");
+    dir.write("check.cjs", &format!("console.log({js});\n"));
+    assert_eq!(
+        run_node(node().arg(dir.0.join("check.cjs"))),
+        ":@scope/pkg/x\n"
+    );
     let module = compile_namespace_esm("main", std::slice::from_ref(dir.0.path())).unwrap();
     assert!(!module.contains("export default "));
 }

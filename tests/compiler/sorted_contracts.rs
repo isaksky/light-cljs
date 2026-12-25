@@ -544,13 +544,16 @@ fn compare_of_builtin_keys_skips_protocol_lookup() {
         head,
         &format!("{head} if (key && key.name === \"IComparable\") globalThis.__cmp_probes++;"),
     );
-    let output = Command::new("node")
-        .args([
-            "-e",
-            &format!("globalThis.__cmp_probes = 0; console.log({js});"),
-        ])
-        .output()
+    let script = format!("globalThis.__cmp_probes = 0; console.log({js});");
+    let mut child = Command::new("node")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("run node");
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), script.as_bytes())
+        .expect("write node stdin");
+    let output = child.wait_with_output().expect("run node");
     assert!(
         output.status.success(),
         "node failed: {}",

@@ -643,9 +643,11 @@ fn a_cross_worker_cycle_fails_the_build_at_the_same_unit_under_any_schedule() {
     }
     let oracle = stress_keyed("cycle", &fixture, Perturbation::default(), cycle);
     let error = oracle.output.unwrap_err();
+    let error_norm = error.replace('\\', "/");
     assert!(
-        error.contains("app/main.cljs:5:12: macro expansion: while expanding mb")
-            && error.contains("compile dependency cycle: app.main/a -> app.main/b -> app.main/a"),
+        error_norm.contains("app/main.cljs:5:12: macro expansion: while expanding mb")
+            && error_norm
+                .contains("compile dependency cycle: app.main/a -> app.main/b -> app.main/a"),
         "{error}"
     );
     assert_several_workers("cycle");
@@ -776,8 +778,9 @@ fn an_isolate_past_the_deadline_fails_the_build_under_any_schedule() {
         fixture
     };
     let serial = fixture.build(1, None).output.unwrap_err();
+    let serial_norm = serial.replace('\\', "/");
     assert!(
-        serial.contains("app/main.cljs:4:8") && serial.contains("deadline exceeded"),
+        serial_norm.contains("app/main.cljs:4:8") && serial_norm.contains("deadline exceeded"),
         "{serial}"
     );
     // One seed in two modes: every build waits for the deadline.

@@ -310,11 +310,11 @@ mod original_reader_rejections {
                 directory
             }
         };
-        let root = directory.canonicalize().unwrap();
+        let root = light_cljs::canonical_path::canonicalize(&directory).unwrap();
         let input = fs::read_to_string(root.join("input.tsv")).unwrap();
         let original_root = std::env::var("LIGHT_CLJC_REJECTIONS_SOURCE_ROOT")
             .ok()
-            .map(|path| PathBuf::from(path).canonicalize().unwrap());
+            .map(|path| light_cljs::canonical_path::canonicalize(path).unwrap());
         let mut output = fs::File::create(root.join("observations.tsv")).unwrap();
         let mut reused = MacroHost::new();
         let warm_source =

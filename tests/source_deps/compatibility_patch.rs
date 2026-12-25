@@ -485,7 +485,10 @@ fn run_node_module(file: &Path) -> String {
     let out = Command::new("node")
         .arg("--input-type=module")
         .arg("-e")
-        .arg(format!("await import({:?});", file.to_string_lossy()))
+        .arg(format!(
+            "import {{ pathToFileURL }} from 'node:url'; await import(pathToFileURL({:?}).href);",
+            file.to_string_lossy()
+        ))
         .output()
         .expect("run node");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -502,7 +505,10 @@ fn run_node_module_err(file: &Path) -> String {
     let out = Command::new("node")
         .arg("--input-type=module")
         .arg("-e")
-        .arg(format!("await import({:?});", file.to_string_lossy()))
+        .arg(format!(
+            "import {{ pathToFileURL }} from 'node:url'; await import(pathToFileURL({:?}).href);",
+            file.to_string_lossy()
+        ))
         .output()
         .expect("run node");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -1151,9 +1157,10 @@ fn duplicate_winning_files_fail_for_lcljs_cljs_and_cljc() {
             .unwrap_err()
             .to_string();
             let expected_header = format!("ambiguous namespace {expected_ns}:");
+            let rev_dup_norm = rev_dup_err.replace('\\', "/");
             assert!(
-                rev_dup_err.contains(&expected_header)
-                    && rev_dup_err.matches(expected_file).count() >= 2,
+                rev_dup_norm.contains(&expected_header)
+                    && rev_dup_norm.matches(expected_file).count() >= 2,
                 "expected reversed-order ambiguity error `{expected_header}` naming two `{expected_file}` paths, got:\n{rev_dup_err}"
             );
         };
@@ -1172,9 +1179,10 @@ fn duplicate_winning_files_fail_for_lcljs_cljs_and_cljc() {
     );
     for cmd in [&["compile", "app"][..], &["release", "app"][..]] {
         let stderr = run_err(&app_dup_lcljs, cmd, &env);
+        let stderr_norm = stderr.replace('\\', "/");
         assert!(
-            stderr.contains("ambiguous namespace vendor.widgets.clock:")
-                && stderr.matches("vendor/widgets/clock.lcljs").count() >= 2,
+            stderr_norm.contains("ambiguous namespace vendor.widgets.clock:")
+                && stderr_norm.matches("vendor/widgets/clock.lcljs").count() >= 2,
             "expected duplicate .lcljs ambiguity error naming both files for {cmd:?}, got:\n{stderr}"
         );
     }
@@ -1197,9 +1205,10 @@ fn duplicate_winning_files_fail_for_lcljs_cljs_and_cljc() {
         WIDGETS_SUMMARY_UPSTREAM_CLJS,
     );
     let stderr = run_err(&app_dup_cljs, &["compile", "app"], &env);
+    let stderr_norm = stderr.replace('\\', "/");
     assert!(
-        stderr.contains("ambiguous namespace vendor.widgets.summary:")
-            && stderr.matches("vendor/widgets/summary.cljs").count() >= 2,
+        stderr_norm.contains("ambiguous namespace vendor.widgets.summary:")
+            && stderr_norm.matches("vendor/widgets/summary.cljs").count() >= 2,
         "expected duplicate .cljs ambiguity error naming both files, got:\n{stderr}"
     );
     assert_reversed_roots_ambiguous(
@@ -1218,9 +1227,10 @@ fn duplicate_winning_files_fail_for_lcljs_cljs_and_cljc() {
     );
     for cmd in [&["compile", "app"][..], &["release", "app"][..]] {
         let stderr = run_err(&app_dup_cljc, cmd, &env);
+        let stderr_norm = stderr.replace('\\', "/");
         assert!(
-            stderr.contains("ambiguous namespace vendor.widgets.label:")
-                && stderr.matches("vendor/widgets/label.cljc").count() >= 2,
+            stderr_norm.contains("ambiguous namespace vendor.widgets.label:")
+                && stderr_norm.matches("vendor/widgets/label.cljc").count() >= 2,
             "expected duplicate .cljc ambiguity error naming both files for {cmd:?}, got:\n{stderr}"
         );
     }

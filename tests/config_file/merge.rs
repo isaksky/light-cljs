@@ -1142,7 +1142,7 @@ fn directories_compare_alike_however_they_are_spelled() {
     // The file is named relatively, so relative paths are the current
     // directory's, and some paths are written absolute.
     let cwd = std::env::current_dir().unwrap();
-    let cwd = cwd.to_str().unwrap();
+    let cwd = cwd.to_str().unwrap().replace('\\', "/");
     let source = format!(
         "{{:source-paths [\"{cwd}/src\"]
  :cache-root \"{cwd}/state\"

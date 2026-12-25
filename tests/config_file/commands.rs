@@ -141,7 +141,7 @@ fn the_features_example_builds_from_its_directory_and_below_it() {
                 "[:features] Compiling ...".to_owned(),
                 format!(
                     "[:features] Build completed: {}",
-                    project.join("out/release").display()
+                    project.join("out").join("release").display()
                 ),
             ],
             "{}",
@@ -439,12 +439,12 @@ fn several_builds_run_in_the_order_named_and_stop_at_the_first_failure() {
             "[:other] Compiling ...".to_owned(),
             format!(
                 "[:other] Build completed: {}",
-                project.join("out/other").display()
+                project.join("out").join("other").display()
             ),
             "[:app] Compiling ...".to_owned(),
             format!(
                 "[:app] Build completed: {}",
-                project.join("out/app").display()
+                project.join("out").join("app").display()
             ),
         ]
     );

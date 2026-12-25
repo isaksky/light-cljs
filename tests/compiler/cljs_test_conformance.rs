@@ -38,9 +38,28 @@ fn write(root: &Path, path: &str, source: &str) {
 
 /// `text` with the source root `root` written as `SRC`.
 fn relative(text: String, root: &Path) -> String {
-    let canonical = fs::canonicalize(root).unwrap();
-    text.replace(canonical.to_str().unwrap(), "SRC")
-        .replace(root.to_str().unwrap(), "SRC")
+    let canonical = light_cljs::canonical_path::canonicalize(root).unwrap();
+    let out = text
+        .replace(canonical.to_str().unwrap(), "SRC")
+        .replace(root.to_str().unwrap(), "SRC");
+    #[cfg(windows)]
+    {
+        let mut normalized = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.find("SRC\\") {
+            normalized.push_str(&rest[..pos]);
+            rest = &rest[pos..];
+            let end = rest
+                .find(|c: char| matches!(c, ':' | ')' | '"' | '\n' | ' '))
+                .unwrap_or(rest.len());
+            normalized.push_str(&rest[..end].replace('\\', "/"));
+            rest = &rest[end..];
+        }
+        normalized.push_str(rest);
+        normalized
+    }
+    #[cfg(not(windows))]
+    out
 }
 
 /// The JavaScript of an uncached build of `entry` at `level`.

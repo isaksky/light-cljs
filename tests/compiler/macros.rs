@@ -1306,7 +1306,7 @@ fn unsupported_generated_collection_program_forms_keep_file_macro_and_callsite_d
         assert!(output.stdout.is_empty(), "{body}: partial JS");
         let diagnostic = String::from_utf8(output.stderr).unwrap();
         assert!(
-            diagnostic.contains("bad/main.cljs:3:1:"),
+            diagnostic.replace('\\', "/").contains("bad/main.cljs:3:1:"),
             "{body}: {diagnostic}"
         );
         assert!(diagnostic.contains("m/emit-bad"), "{body}: {diagnostic}");

@@ -81,9 +81,12 @@ fn node_test_builds_run_in_node_and_fail_with_their_tests() {
         assert_eq!(stdout, PASSED, "{command}");
         let lines = stderr.lines().collect::<Vec<_>>();
         assert_eq!(lines[1], "[:node-test] Compiling ...", "{stderr}");
+        let expected_file = file
+            .split('/')
+            .fold(project.clone(), |acc, seg| acc.join(seg));
         assert_eq!(
             lines[3],
-            format!("[:node-test] Running node {}", project.join(file).display()),
+            format!("[:node-test] Running node {}", expected_file.display()),
             "{stderr}"
         );
         assert_eq!(
