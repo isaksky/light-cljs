@@ -2351,7 +2351,14 @@ fn root_endpoints_survive_matching_mount_names() {
         );
     }
     assert_eq!(server.mount_named("events"), Some(MountId(1)));
-    assert_eq!(server.mount(MountId(1)).runtimes(), Vec::<u64>::new());
+    // stream_events dropped the socket, but the server observes EOF on
+    // another thread. Wait for that thread to unregister the runtime.
+    let events = server.mount(MountId(1));
+    let begun = std::time::Instant::now();
+    while !events.runtimes().is_empty() {
+        assert!(begun.elapsed() < TIMEOUT, "events runtime still connected");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// [`Listen`]: with `next_free`, a port the test holds gives way to the next

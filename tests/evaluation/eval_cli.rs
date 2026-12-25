@@ -1163,21 +1163,17 @@ fn invalid_light_cljs_edn_fails_unless_source_paths_is_given() {
         "{:source-paths [\"src\"] :builds {:app {:target :browser}}} :extra\n",
     );
     let run_in = |args: &[&str], input: &str| {
-        let mut child = command()
+        // Invalid configuration can make the child exit before it reads
+        // stdin. Queue the single REPL form before starting the process.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(input.as_bytes()).unwrap();
+        drop(writer);
+        command()
             .current_dir(&dir.0)
             .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
+            .stdin(reader)
+            .output()
             .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
     };
     for (args, input) in [(&["-e", "(+ 1 2)"][..], ""), (&["repl"][..], "(+ 1 2)\n")] {
         let out = run_in(args, input);
