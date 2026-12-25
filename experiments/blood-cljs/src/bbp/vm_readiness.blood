@@ -1,0 +1,19 @@
+namespace bbp.vm.readiness
+
+@derive(Copy, Eq)
+pub struct Wake {
+    pub ready: bool
+}
+
+pub fn Wake.default() -> Wake {
+    Wake { ready: true }
+}
+
+@derive(Copy, Eq)
+pub struct InputCredit {
+    pub ready: bool
+}
+
+pub fn InputCredit.default() -> InputCredit {
+    InputCredit { ready: true }
+}

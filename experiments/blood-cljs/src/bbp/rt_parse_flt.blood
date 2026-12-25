@@ -1,0 +1,458 @@
+namespace bbp.rt.parse_flt
+
+priv fn eq_3(s: [u8], i: u64, a: u8, b: u8, c: u8) -> bool {
+    s.len() - i == 3 && s[i] == a && s[i + 1] == b && s[i + 2] == c
+}
+
+@overflow(wrap)
+priv fn shl_wide(h: u64, l: u64, s: i64) -> (u64, u64) {
+    if s >= 64 {
+        return (l << (s - 64).to_u64(), 0)
+    }
+    let su = s.to_u64()
+    ((h << su) | (l >> (64 - su)), l << su)
+}
+
+@overflow(wrap)
+priv fn compare_near(w: u64, e10: i64, h: u64, p: i64) -> i64 {
+    let ah: u64 = 0
+    let al: u64 = w
+    let bh: u64 = 0
+    let bl: u64 = h
+    if e10 >= 0 {
+        let (ph, pl) = bbp.rt.ops.mul_wide(w, bbp.tables.float_text.POW5[e10.to_u64()])
+        ah = ph
+        al = pl
+    } else {
+        let (ph, pl) = bbp.rt.ops.mul_wide(h, bbp.tables.float_text.POW5[(-e10).to_u64()])
+        bh = ph
+        bl = pl
+    }
+    let d: i64 = e10 - p
+    if d > 0 {
+        let (sh, sl) = shl_wide(ah, al, d)
+        ah = sh
+        al = sl
+    } else if d < 0 {
+        let (sh, sl) = shl_wide(bh, bl, -d)
+        bh = sh
+        bl = sl
+    }
+    if ah != bh {
+        return if ah < bh { -1 } else { 1 }
+    }
+    if al != bl {
+        return if al < bl { -1 } else { 1 }
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn eisel_lemire(mant: u64, exp10: i64) -> (f64, bool) {
+    if mant == 0 {
+        return (0.0, true)
+    }
+    if exp10 >= -348 && exp10 < 348 {
+        let lz: i64 = bbp.rt.ops.clz(mant)
+        let m: u64 = mant << lz.to_u64()
+        let exp2: i64 = ((((217706 * exp10) >> 16) + 64) + 1023) - lz
+        let row: u64 = (2 * (exp10 - bbp.tables.float_text.POW10_128_MIN)).to_u64()
+        let (hi, lo) = bbp.rt.ops.mul_wide(m, bbp.tables.float_text.POW10_128[row])
+        if (hi & 511) == 511 && (lo + m) < m {
+            let (yhi, ylo) = bbp.rt.ops.mul_wide(m, bbp.tables.float_text.POW10_128[row + 1])
+            let mhi: u64 = hi
+            let mlo: u64 = lo + yhi
+            if mlo < lo {
+                mhi += 1
+            }
+            if (mhi & 511) == 511 && (mlo + 1) == 0 && (ylo + m) < m {
+                return (0.0, false)
+            }
+            hi = mhi
+            lo = mlo
+        }
+        let top: u64 = hi >> 63
+        let r: u64 = hi >> (top + 9)
+        if top == 0 {
+            exp2 -= 1
+        }
+        if lo == 0 && (hi & 511) == 0 && (r & 3) == 1 {
+            return (0.0, false)
+        }
+        r += r & 1
+        r >>= 1
+        if (r >> 53) > 0 {
+            r >>= 1
+            exp2 += 1
+        }
+        if exp2 >= 1 && exp2 < 2047 {
+            return (bbp.rt.math.ldexp(r.to_f64(), (exp2 - 1075).to_i32()), true)
+        }
+        return (0.0, false)
+    }
+    (0.0, false)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn quick(mant: u64, exp10: i64, whole: u64, frac_digits: i64, plain: bool) -> (f64, bool) {
+    let v: f64 = mant.to_f64()
+    if mant <= bbp.tables.float_text.MAX_EXACT && exp10 >= -22 && exp10 <= 22 {
+        if exp10 > 0 {
+            v *= bbp.tables.float_text.POW10[exp10.to_u64()]
+        } else if exp10 < 0 {
+            v /= bbp.tables.float_text.POW10[(-exp10).to_u64()]
+        }
+        return (v, true)
+    }
+    let frac: u64 = mant - (whole * bbp.tables.float_text.POW10_U64[frac_digits.to_u64()])
+    if plain && frac_digits > 0 && whole <= bbp.tables.float_text.MAX_EXACT && frac <= bbp.tables.float_text.MAX_EXACT {
+        let w: f64 = whole.to_f64()
+        let f: f64 = frac.to_f64()
+        let q: f64 = f / bbp.tables.float_text.POW10[frac_digits.to_u64()]
+        v = w + (q * 0.99999999999999978)
+        return (v, v == (w + (q * 1.0000000000000002)))
+    }
+    eisel_lemire(mant, exp10)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn significant(text: [u8], from: u64, to: u64) -> (u64, i64, i64) {
+    let mant: u64 = 0
+    let taken: i64 = 0
+    let dropped: i64 = 0
+    for i in from..to {
+        let c = text[i]
+        if c == 46 || (taken == 0 && c == 48) {
+            continue
+        }
+        if taken < 19 {
+            mant = (mant * 10) + (c - 48).to_u64()
+            taken += 1
+        } else {
+            dropped += 1
+        }
+    }
+    (mant, taken, dropped)
+}
+
+@overflow(wrap)
+priv fn scale(v: f64, e: i64) -> f64 {
+    let x: f64 = v
+    let k: i64 = e
+    while k > 22 {
+        x *= 1e+22
+        k -= 22
+    }
+    while k < -22 {
+        x /= 1e+22
+        k += 22
+    }
+    if k > 0 {
+        x *= bbp.tables.float_text.POW10[k.to_u64()]
+    } else if k < 0 {
+        x /= bbp.tables.float_text.POW10[(-k).to_u64()]
+    }
+    x
+}
+
+@overflow(wrap)
+priv fn round_near(w: u64, e10: i64, v: f64) -> f64 {
+    let b: u64 = v.to_bits()
+    let m0: u64 = (b & 4503599627370495) | 4503599627370496
+    let be: i64 = ((b >> 52) & 2047).to_i64()
+    let k0: i64 = be - 1075
+    let m: u64 = m0
+    let k: i64 = k0
+    loop {
+        let up: i64 = compare_near(w, e10, (2 * m) + 1, k - 1)
+        if up > 0 || (up == 0 && (m % 2) == 1) {
+            m += 1
+            if m == 9007199254740992 {
+                m = 4503599627370496
+                k += 1
+            }
+            continue
+        }
+        let down: i64 = if m == 4503599627370496 {
+            compare_near(w, e10, (4 * m) - 1, k - 2)
+        } else {
+            compare_near(w, e10, (2 * m) - 1, k - 1)
+        }
+        if down < 0 || (down == 0 && (m % 2) == 1) {
+            m -= 1
+            if m < 4503599627370496 {
+                m = (2 * m) + 1
+                k -= 1
+            }
+            continue
+        }
+        break
+    }
+    if m == m0 && k == k0 {
+        v
+    } else {
+        bbp.rt.math.ldexp(m.to_f64(), k.to_i32())
+    }
+}
+
+@overflow(wrap)
+priv fn big_mul_add(mut x: Vec<u32>, m: u32, a: u32) {
+    let carry: u64 = a.to_u64()
+    let m64: u64 = m.to_u64()
+    for limb in mut x {
+        let t: u64 = (limb.to_u64() * m64) + carry
+        limb = t.to_u32()
+        carry = t >> 32
+    }
+    if carry > 0 {
+        x.push(carry.to_u32())
+    }
+}
+
+@overflow(wrap)
+priv fn big_mul_pow5(mut x: Vec<u32>, e: i64) {
+    let k: i64 = e
+    while k >= 13 {
+        big_mul_add(mut x, 1220703125, 0)
+        k -= 13
+    }
+    let m: u32 = 1
+    for _ in 0..k {
+        m *= 5
+    }
+    big_mul_add(mut x, m, 0)
+}
+
+@overflow(wrap)
+priv fn big_shl(mut x: Vec<u32>, e: i64) {
+    let k: i64 = e
+    while k >= 31 {
+        big_mul_add(mut x, 2147483648, 0)
+        k -= 31
+    }
+    big_mul_add(mut x, 1u32 << k.to_u32(), 0)
+}
+
+priv fn big_cmp(a: [u32], b: [u32]) -> i64 {
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -1 } else { 1 }
+    }
+    let i: u64 = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 }
+        }
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn compare_exact(digits: [u32], e10: i64, h: u64, p: i64) -> i64 {
+    let a: Vec<u32> = Vec.with_capacity<u32>(digits.len() + 8)
+    for d in digits {
+        a.push(d)
+    }
+    let b: Vec<u32> = Vec.with_capacity<u32>(8)
+    b.push(h.to_u32())
+    if (h >> 32) > 0 {
+        b.push((h >> 32).to_u32())
+    }
+    if e10 >= 0 {
+        big_mul_pow5(mut a, e10)
+    } else {
+        big_mul_pow5(mut b, -e10)
+    }
+    if e10 >= p {
+        big_shl(mut a, e10 - p)
+    } else {
+        big_shl(mut b, p - e10)
+    }
+    big_cmp(a.view_of(), b.view_of())
+}
+
+@overflow(wrap)
+priv fn round_exact(text: [u8], from: u64, to: u64, e10: i64, v: f64) -> f64 {
+    let digits: Vec<u32> = []
+    for i in from..to {
+        let c = text[i]
+        if c != 46 {
+            big_mul_add(mut digits, 10, (c - 48).to_u32())
+        }
+    }
+    let m: u64 = 0
+    let k: i64 = -1074
+    if !v.is_finite() {
+        m = 9007199254740991
+        k = 971
+    } else if v > 0.0 {
+        let (f, e) = bbp.rt.math.frexp(v)
+        m = bbp.rt.ops.f2i_wrap(f * 9007199254740992.0).to_u64()
+        k = (e - 53).to_i64()
+        if k < -1074 {
+            m >>= (-1074 - k).to_u64()
+            k = -1074
+        }
+    }
+    loop {
+        let up: i64 = compare_exact(digits.view_of(), e10, (2 * m) + 1, k - 1)
+        if up > 0 || (up == 0 && (m % 2) == 1) {
+            m += 1
+            if m == 9007199254740992 {
+                m = 4503599627370496
+                k += 1
+            }
+            if k > 971 {
+                return std.f64.INFINITY
+            }
+            continue
+        }
+        if m == 0 {
+            break
+        }
+        let down: i64 = if m == 4503599627370496 && k > -1074 {
+            compare_exact(digits.view_of(), e10, (4 * m) - 1, k - 2)
+        } else {
+            compare_exact(digits.view_of(), e10, (2 * m) - 1, k - 1)
+        }
+        if down < 0 || (down == 0 && (m % 2) == 1) {
+            m -= 1
+            if m < 4503599627370496 && k > -1074 {
+                m = (2 * m) + 1
+                k -= 1
+            }
+            continue
+        }
+        break
+    }
+    bbp.rt.math.ldexp(m.to_f64(), k.to_i32())
+}
+
+@overflow(wrap)
+priv fn nearest(text: [u8], from: u64, to: u64, e10: i64, mant: u64, taken: i64, dropped: i64) -> f64 {
+    let digits: i64 = taken + dropped
+    let v: f64 = mant.to_f64()
+    if digits == 0 || (digits + e10) < -324 {
+        return 0.0
+    }
+    if (digits + e10) > 310 {
+        return std.f64.INFINITY
+    }
+    if dropped == 0 && mant <= bbp.tables.float_text.MAX_EXACT && e10 >= -22 && e10 <= 22 {
+        return scale(v, e10)
+    }
+    if dropped == 0 && e10 >= -27 && e10 <= 27 {
+        return round_near(mant, e10, scale(v, e10))
+    }
+    if dropped == 0 {
+        let (w, ok) = eisel_lemire(mant, e10)
+        if ok {
+            return w
+        }
+    }
+    round_exact(text, from, to, e10, scale(v, e10 + dropped))
+}
+
+/// Exact port of `bbp_vm::gs_std_std::parse_flt`.
+@overflow(wrap)
+pub fn parse_flt(s: [u8]) -> (f64, bool) {
+    let slen = s.len()
+    let i: u64 = 0
+    let neg = false
+    if slen > 0 && (s[0] == 45 || s[0] == 43) {
+        neg = s[0] == 45
+        i = 1
+    }
+    if i < slen {
+        if eq_3(s, i, 105, 110, 102) { // "inf"
+            return (if neg { -std.f64.INFINITY } else { std.f64.INFINITY }, true)
+        }
+        if i == 0 && eq_3(s, i, 110, 97, 110) { // "nan"
+            return (std.f64.NAN, true)
+        }
+    }
+    let start: u64 = i
+    let mant: u64 = 0
+    while i < slen {
+        let d: u8 = s[i] - 48
+        if d >= 10 {
+            break
+        }
+        mant = (mant * 10) + d.to_u64()
+        i += 1
+    }
+    let whole: u64 = mant
+    let digits: i64 = (i - start).to_i64()
+    let frac_digits: i64 = 0
+    if i < slen && s[i] == 46 {
+        i += 1
+        let fstart: u64 = i
+        while i < slen {
+            let d: u8 = s[i] - 48
+            if d >= 10 {
+                break
+            }
+            mant = (mant * 10) + d.to_u64()
+            i += 1
+        }
+        frac_digits = (i - fstart).to_i64()
+        digits += frac_digits
+    }
+    if digits == 0 {
+        return (0.0, false)
+    }
+    let exp10: i64 = -frac_digits
+    if digits <= 19 && i == slen && (mant >> 63) == 0 && (frac_digits == 0 || mant <= bbp.tables.float_text.MAX_EXACT) {
+        let v: f64 = mant.to_i64().to_f64()
+        if exp10 < 0 {
+            v /= bbp.tables.float_text.POW10[(-exp10).to_u64()]
+        }
+        if neg {
+            v = -v
+        }
+        return (v, true)
+    }
+    let end: u64 = i
+    if i < slen && (s[i] == 101 || s[i] == 69) {
+        i += 1
+        let eneg = false
+        if i < slen && (s[i] == 45 || s[i] == 43) {
+            eneg = s[i] == 45
+            i += 1
+        }
+        let e: i64 = 0
+        let edigits: i64 = 0
+        while i < slen && s[i] >= 48 && s[i] <= 57 {
+            if e < 100000 {
+                e = (e * 10) + (s[i] - 48).to_i64()
+            }
+            edigits += 1
+            i += 1
+        }
+        if edigits == 0 {
+            return (0.0, false)
+        }
+        exp10 += if eneg { -e } else { e }
+    }
+    if i != slen {
+        return (0.0, false)
+    }
+    let v: f64 = 0.0
+    let settled = false
+    if digits <= 19 {
+        let (qv, qs) = quick(mant, exp10, whole, frac_digits, end == slen)
+        v = qv
+        settled = qs
+    }
+    if settled {
+        if neg {
+            v = -v
+        }
+        return (v, true)
+    }
+    let (m, taken, dropped) = significant(s, start, end)
+    let x: f64 = nearest(s, start, end, exp10, m, taken, dropped)
+    (if neg { -x } else { x }, true)
+}

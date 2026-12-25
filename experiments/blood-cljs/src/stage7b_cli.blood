@@ -1,0 +1,847 @@
+namespace light_cljs.stage7b_cli
+
+@overflow(wrap)
+priv fn fnv_u64(h: u64, v: u64) -> u64 {
+    let acc = h
+    for i in 0..8 {
+        acc = (acc ^ ((v >> (i * 8)) & 0xff)) * 0x100000001b3
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn fnv_bytes(bs: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in bs {
+        h = (h ^ b.to_u64()) * 0x100000001b3
+    }
+    h
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let hex: [u8] = "0123456789abcdef"
+    let i: i64 = 60
+    while i >= 0 {
+        out.push_byte(hex[((v >> i.to_u64()) & 15)])
+        i -= 4
+    }
+}
+
+priv fn push_vec_u8(mut out: std.bytes.Bytes, v: [u8]) {
+    for b in v {
+        out.push_byte(b)
+    }
+}
+
+priv fn str_to_u16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let b: [u8] = s
+    let i: i64 = 0
+    let slen = b.len().to_i64()
+    while i < slen {
+        let cp = bbp.vm.js_lexer.code_point(b, mut i)
+        bbp.vm.js_lexer.append_point(mut out, cp)
+    }
+    out
+}
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn lexeme_code(k: bbp.vm.js_lexer.Lexeme) -> u64 {
+    match k {
+        .End => 0
+        .Invalid => 1
+        .Identifier => 2
+        .Number => 3
+        .BigInt => 4
+        .String => 5
+        .Punctuation => 6
+        .RegExp => 7
+        .Template => 8
+    }
+}
+
+priv fn prog_err_name(e: bbp.vm.program.Error) -> str {
+    match e {
+        .None => "None"
+        .Header => "Header"
+        .Version => "Version"
+        .Limits => "Limits"
+        .Truncated => "Truncated"
+        .Source => "Source"
+        .Range => "Range"
+        .Reference => "Reference"
+        .Operation => "Operation"
+        .Branch => "Branch"
+        .Trailing => "Trailing"
+    }
+}
+
+priv fn run_number() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let flt_cases: Vec<str> = [
+        "0", "-0", "+0", "0.0", "-0.0", "1", "-1", "42", "123456789", "9007199254740991",
+        "9007199254740992", "9007199254740993", "18446744073709551615", "0.1", "0.2", "0.3",
+        "0.5", "0.25", "0.125", "1.2345678901234567", "3.141592653589793", "2.718281828459045",
+        "1.0000000000000002", "1.0000000000000001", "1e0", "1e1", "1e22", "1e23", "1e-22", "1e-23",
+        "1e27", "1e-27", "1e28", "1e-28", "1e308", "1.7976931348623157e308", "1.7976931348623159e308",
+        "1e309", "1e-308", "2.2250738585072014e-308", "2.225073858507201e-308", "5e-324",
+        "2.5e-324", "2.4e-324", "4.9406564584124654e-324", "1e-325", "1e-400", "1e400",
+        "123456789012345678901234567890", "123456789012345678901234567890e-20",
+        "99999999999999999999999999999e-50", "1.234567890123456789012345678901234567890e100",
+        "72057594037927935e-100", "73177642807474129e-20", "9007199254740993e22",
+        "1.4489974452386991", "8.9884656743115795e307", "inf", "-inf", "+inf", "nan",
+        "", "abc", "1e", "1e+", "1.2x", ".5", "1.", "-nan", "+nan",
+        "1000000000000000000.5", "9999999999999999.999", "0.000000000000000000001",
+        "2.22507385850720113605740979670913197593481954635164564e-308",
+        "2.22507385850720125957382210615568621719507036619412767e-308",
+        "1.1754943508222875e-38", "3.4028234663852886e38", "1234567890123456789",
+        "9223372036854775807", "9223372036854775808", "9223372036854775809",
+        "000000000000000000001.5", "1.50000000000000000000", "4503599627370497"
+    ]
+    for s in flt_cases {
+        let (v, ok) = bbp.rt.parse_flt.parse_flt(s)
+        out.push_str("pf ")
+        out.push_str(s)
+        out.push_str(if ok { " ok " } else { " err " })
+        push_hex_u64(mut out, bbp.vm.number_text.bits(v))
+        out.push_byte('\n')
+    }
+
+    let lit_cases: Vec<str> = [
+        "", "0", "-0", "Infinity", "+Infinity", "-Infinity", "0x0", "0xff", "0XDEADBEEF",
+        "0x1fffffffffffff", "0x1fffffffffffff01", "0x2000000000000001", "0x100000000000000000",
+        "0o77", "0O777", "0b101010", "0B111111111111111111111111111111111111111111111111111111",
+        "0x", "0xgg", "0o8", "0b2", "1.5e-3", ".25", "1.", "1e", "abc", "+123.45", "-1e309"
+    ]
+    for s in lit_cases {
+        let v = bbp.vm.number_text.parse_literal(s)
+        out.push_str("pl ")
+        out.push_str(s)
+        out.push_byte(' ')
+        out.push_str(if bbp.vm.number_text.decimal_literal(s) { "1 " } else { "0 " })
+        push_hex_u64(mut out, v.to_bits())
+        out.push_byte('\n')
+    }
+
+    let dec_vals: Vec<f64> = [
+        0.0, -0.0, 1.0, -1.0, 0.1, 0.2, 0.3, 1.5, 42.0, -123.456, 1e20, 1e21, -1e21,
+        1e-6, 1e-7, 9.999999999999999e-7, 1.7976931348623157e308, -1.7976931348623157e308,
+        5e-324, 2.2250738585072014e-308, std.f64.INFINITY, -std.f64.INFINITY, std.f64.NAN
+    ]
+    let buf: Vec<u8> = []
+    for x in dec_vals {
+        buf.clear()
+        bbp.vm.number_text.append_decimal(mut buf, x)
+        out.push_str("ad ")
+        push_hex_u64(mut out, x.to_bits())
+        out.push_byte(' ')
+        push_vec_u8(mut out, buf.view_of())
+        out.push_byte('\n')
+
+        let dg: Vec<u8> = []
+        if x.is_finite() && x != 0.0 {
+            let ax = if x < 0.0 { -x } else { x }
+            let sh = bbp.vm.number_text.shortest(ax, mut dg)
+            out.push_str("sh ")
+            out.push_i64(sh)
+            out.push_byte(' ')
+            push_vec_u8(mut out, dg.view_of())
+            out.push_byte('\n')
+        }
+    }
+
+    let rad_vals: Vec<f64> = [0.0, -0.0, 1.0, 255.0, -255.0, 0.1, 0.5, 0.25, 1.5, 123.456, 1e20, 5e-324, std.f64.INFINITY, std.f64.NAN]
+    let rads: Vec<i64> = [2, 8, 10, 16, 36]
+    for x in rad_vals {
+        for r in rads {
+            buf.clear()
+            let w = bbp.vm.number_text.append_radix(mut buf, x, r)
+            out.push_str("ar ")
+            out.push_i64(r)
+            out.push_byte(' ')
+            out.push_i64(w)
+            out.push_byte(' ')
+            push_vec_u8(mut out, buf.view_of())
+            out.push_byte('\n')
+        }
+    }
+
+    let fx_vals: Vec<f64> = [0.0, -0.0, 1.23456, -1.23456, 9.999, 0.0049, 0.005, 1e20, 1e21, std.f64.INFINITY, std.f64.NAN]
+    let fx_places: Vec<i64> = [0, 1, 2, 5, 20]
+    for x in fx_vals {
+        for p in fx_places {
+            buf.clear()
+            let w = bbp.vm.number_text.append_fixed(mut buf, x, p)
+            out.push_str("af ")
+            out.push_i64(p)
+            out.push_byte(' ')
+            out.push_i64(w)
+            out.push_byte(' ')
+            push_vec_u8(mut out, buf.view_of())
+            out.push_byte('\n')
+        }
+    }
+
+    let sg_vals: Vec<f64> = [0.0, -0.0, 1234.5, 0.00001234, 0.0000001234, 9.999, 1e21, std.f64.INFINITY, std.f64.NAN]
+    let sg_precs: Vec<i64> = [0, 1, 3, 6, 15]
+    for x in sg_vals {
+        for pr in sg_precs {
+            for ex in [false, true] {
+                if pr == 0 && !ex { continue }
+                buf.clear()
+                let w = bbp.vm.number_text.append_significant(mut buf, x, pr, ex)
+                out.push_str("as ")
+                out.push_i64(pr)
+                out.push_str(if ex { " e " } else { " p " })
+                out.push_i64(w)
+                out.push_byte(' ')
+                push_vec_u8(mut out, buf.view_of())
+                out.push_byte('\n')
+            }
+        }
+    }
+
+    let pi_cases: Vec<(str, i64)> = [
+        ("0", 0), ("42", 10), ("-42", 10), ("+42", 10), ("0x1f", 0), ("0x1f", 16),
+        ("0x1f", 10), ("-0XFF", 0), ("zz", 36), ("123456789012345678901234567890", 10),
+        ("1", 1), ("1", 37), ("", 10), ("+abc", 16), ("99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999", 10)
+    ]
+    for (s, r) in pi_cases {
+        let (v8, n8) = bbp.vm.number_text.parse_int_u8(s, r)
+        let u = str_to_u16(s)
+        let (v16, n16) = bbp.vm.number_text.parse_int_u16(u.view_of(), r)
+        out.push_str("pi ")
+        out.push_i64(r)
+        out.push_byte(' ')
+        out.push_i64(n8)
+        out.push_byte(' ')
+        push_hex_u64(mut out, v8.to_bits())
+        out.push_byte(' ')
+        out.push_i64(n16)
+        out.push_byte(' ')
+        push_hex_u64(mut out, v16.to_bits())
+        out.push_byte('\n')
+    }
+
+    let pfl_cases: Vec<str> = [
+        "", "0", "-0", "Infinity", "-Infinity", "+Infinity", "3.14px", ".5", "-1.2e+3x",
+        "1e-324", "1e400", "abc", "12e", "12e-", "0000.000", "-0.0e10",
+        "1.234567890123456789012345678901234567890123456789"
+    ]
+    for s in pfl_cases {
+        let (v8, n8) = bbp.vm.number_text.parse_float_u8(s)
+        let u = str_to_u16(s)
+        let (v16, n16) = bbp.vm.number_text.parse_float_u16(u.view_of())
+        out.push_str("pfl ")
+        out.push_i64(n8)
+        out.push_byte(' ')
+        push_hex_u64(mut out, v8.to_bits())
+        out.push_byte(' ')
+        out.push_i64(n16)
+        out.push_byte(' ')
+        push_hex_u64(mut out, v16.to_bits())
+        out.push_byte('\n')
+    }
+    let _ = bbp.vm.number_text.is_digit('5')
+    write_stdout(out)
+}
+
+priv fn run_lang() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let tags: Vec<str> = [
+        "", "e", "en", "eng", "engl", "english", "en-US", "EN-us", "en-419", "en-12", "en-1234",
+        "zh-Hant-TW", "zh-Hans-CN", "sr-Cyrl-RS", "de-DE-1996", "sl-rozaj-biske", "de-DE-1996-1996",
+        "de-CH-1901", "de-1901-1901", "en-GB-oed", "x-private", "x-a-12345678", "x-123456789", "x-",
+        "en-x-foo-bar", "en-x-", "en-u-co-phonebook", "en-u-co-dictionary", "en-u-co-bad",
+        "en-u-co-a1", "en-u-ca-gregory-nu-latn", "en-u-attr-ca-buddhist", "en-u-ca-islamic-civil",
+        "en-u-1a-abc", "en-u-a1-abc", "en-u-co-ab", "en-u-co", "en-u-ca-gregory-u-nu-latn",
+        "en-t-de-DE", "en-t-de-DE-t0-und", "en-t-d0-ascii", "en-t-m0-names-prprname",
+        "en-t-d0", "en-t-d0-ab", "en-t-1234", "en-t-en-US-x0-foo", "en-a-ext", "en-a-e",
+        "en-a-123456789", "en-a-foo-b-bar", "en-a-foo-a-bar", "en-0-abc", "en-9-abc",
+        "en--US", "-en", "en-", "en_US", "a-b", "en-1234-abc", "en-u-co-phonebook-t-fr-FR-x-zz"
+    ]
+    for t in tags {
+        let u = str_to_u16(t)
+        let r = bbp.vm.language_tag.language_subtag(u.view_of())
+        out.push_str("lt ")
+        out.push_str(t)
+        out.push_byte(' ')
+        out.push_i64(r)
+        out.push_byte('\n')
+    }
+    let non_ascii: Vec<u16> = [101, 110, 45, 200]
+    out.push_str("lt_na ")
+    out.push_i64(bbp.vm.language_tag.language_subtag(non_ascii.view_of()))
+    out.push_byte('\n')
+
+    let long_tag: Vec<u16> = Vec.with_capacity<u16>(512)
+    for _ in 0..512 { long_tag.push(97) }
+    out.push_str("lt_long ")
+    out.push_i64(bbp.vm.language_tag.language_subtag(long_tag.view_of()))
+    out.push_byte('\n')
+
+    let ops: Vec<i64> = [7, 73, 8, 9, 33, 34, 38, 75, 39, 76, 40, 77, 41]
+    for op in ops {
+        let v = bbp.vm.core.number_binary(op, 7.5, 2.5)
+        out.push_str("nb ")
+        out.push_i64(op)
+        out.push_byte(' ')
+        match v {
+            .Undefined => out.push_str("u")
+            .Null => out.push_str("n")
+            .Bool(b) => out.push_str(if b { "t" } else { "f" })
+            .Number(x) => push_hex_u64(mut out, x.to_bits())
+            .Object(id) => out.push_i64(id)
+        }
+        out.push_byte('\n')
+    }
+    let w = bbp.vm.readiness.Wake.default()
+    let c = bbp.vm.readiness.InputCredit.default()
+    let ins = bbp.vm.core.Instruction.default()
+    let prog = bbp.vm.core.Program.new()
+    let job = bbp.vm.core.Job.new()
+    let sess = bbp.vm.core.Session.new()
+    out.push_str("vm ")
+    out.push_str(if w.ready && c.ready && ins.depth == -1 && !prog.valid && job.pc == 0 && sess.next_object == 1 { "ok\n" } else { "bad\n" })
+    write_stdout(out)
+}
+
+priv fn run_lexer() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let files: Vec<str> = [
+        "../../src/bbp_reader.js",
+        "../../src/build_services.js",
+        "../../src/goose/services.js",
+        "../../src/goose/intrinsics.js",
+        "../../src/js_runtime.js"
+    ]
+    for rel in files {
+        let src_opt: Option<Vec<u8>> = try std.sys.Fs.read(rel)
+        let .Some(src_vec) = src_opt else {
+            std.sys.Stdio.eprintln("failed to read ${rel}")
+            return 1
+        }
+        let src = src_vec.view_of()
+        let h: u64 = 0xcbf29ce484222325
+        let count: u64 = 0
+        let hist: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let pos: i64 = 0
+        loop {
+            let tok = bbp.vm.js_lexer.scan(src, pos)
+            let code = lexeme_code(tok.kind)
+            hist[code] += 1
+            h = fnv_u64(h, code)
+            h = fnv_u64(h, tok.start.to_u64())
+            h = fnv_u64(h, tok.end.to_u64())
+            let flags: u64 = (if tok.newline { 1 } else { 0 }) | (if tok.escaped { 2 } else { 0 }) | (if tok.external { 4 } else { 0 })
+            h = fnv_u64(h, flags)
+            count += 1
+            if tok.kind == .End || tok.kind == .Invalid {
+                break
+            }
+            pos = tok.end
+        }
+        out.push_str("file ")
+        out.push_str(rel)
+        out.push_byte(' ')
+        out.push_u64(src.len())
+        out.push_byte(' ')
+        out.push_u64(count)
+        out.push_byte(' ')
+        for k in 0..9 {
+            out.push_u64(hist[k])
+            out.push_byte(',')
+        }
+        push_hex_u64(mut out, h)
+        out.push_byte('\n')
+    }
+
+    // Verbatim edge-case token dump
+    let corpus: str = "#!/usr/bin/env node\nlet \\u0061 = 0x1_0n + 0b10_1 + 0o7_7 + 1.5e-2 + .5 + 077 + 0_1 + 00n;\n/* multi\nline */ 'a\\nb' \"c\\\r\nd\" === !== >>>= >>> ... ?. ?.1 **= &&= ||= ??= => ++ --\nconst café = λ + `unclosed";
+    let cb: [u8] = corpus
+    let p: i64 = 0
+    loop {
+        let tok = bbp.vm.js_lexer.scan(cb, p)
+        out.push_str("tok ")
+        out.push_u64(lexeme_code(tok.kind))
+        out.push_byte(' ')
+        out.push_i64(tok.start)
+        out.push_byte(' ')
+        out.push_i64(tok.end)
+        out.push_byte(' ')
+        out.push_str(if tok.newline { "1" } else { "0" })
+        out.push_str(if tok.escaped { "1" } else { "0" })
+        out.push_byte('\n')
+        if tok.kind == .End {
+            break
+        }
+        p = if tok.end > p { tok.end } else { p + 1 }
+    }
+
+    // RegExp & template scanners
+    let re_cases: Vec<str> = ["/abc/gi", "/[a/b]c/u", "/a\\/b/ms", "/unterm\nx", "/a\\"]
+    for s in re_cases {
+        let t = bbp.vm.js_lexer.scan_regexp(s, 0)
+        out.push_str("re ")
+        out.push_u64(lexeme_code(t.kind))
+        out.push_byte(' ')
+        out.push_i64(t.end)
+        out.push_byte('\n')
+    }
+    let tpl_cases: Vec<str> = ["`hello`", "`a $${b}`", "`esc \\` end`", "`unclosed", "`$$"]
+    for s in tpl_cases {
+        let t = bbp.vm.js_lexer.scan_template(s, 0)
+        out.push_str("tpl ")
+        out.push_u64(lexeme_code(t.kind))
+        out.push_byte(' ')
+        out.push_i64(t.end)
+        out.push_byte('\n')
+    }
+
+    // Decode (strict & sloppy) + encode_source + append_wtf8
+    let dec_cases: Vec<str> = ["a\\nb\\rc\\td\\be\\vf\\f", "\\u0041\\x42\\u{1F600}", "\\0", "\\07", "\\123", "\\\r\nX", "a\r\nb\rc"]
+    for s in dec_cases {
+        for strict in [false, true] {
+            let u: Vec<u16> = []
+            let ok = bbp.vm.js_lexer.decode(mut u, s, if strict { .Strict } else { .Sloppy })
+            out.push_str("dec ")
+            out.push_str(if strict { "s " } else { "l " })
+            out.push_str(if ok { "1 " } else { "0 " })
+            for c in u {
+                out.push_u64(c.to_u64())
+                out.push_byte(',')
+            }
+            out.push_byte('\n')
+        }
+    }
+    let sur: Vec<u16> = [0x41, 0xd83d, 0xde00, 0xd800, 0x00e9, 0x4e2d]
+    let enc: Vec<u8> = []
+    bbp.vm.js_lexer.encode_source(mut enc, sur.view_of())
+    out.push_str("enc ")
+    push_hex_u64(mut out, fnv_bytes(enc.view_of()))
+    out.push_byte(' ')
+    out.push_u64(enc.len())
+    out.push_byte('\n')
+    let wf: Vec<u8> = []
+    bbp.vm.js_lexer.append_wtf8(mut wf, 0x1f600)
+    out.push_str("wf ")
+    out.push_u64(wf.len())
+    out.push_byte('\n')
+
+    let ic_cps: Vec<i64> = [36, 95, 65, 97, 48, 0x00e9, 0x03bb, 0x4e2d, 0x200c, 0x200d, 0x1f600, 0x00aa]
+    for cp in ic_cps {
+        out.push_str("ic ")
+        out.push_i64(cp)
+        out.push_byte(' ')
+        out.push_str(if bbp.vm.js_lexer.identifier_char(cp, true) { "1" } else { "0" })
+        out.push_str(if bbp.vm.js_lexer.identifier_char(cp, false) { "1" } else { "0" })
+        out.push_byte('\n')
+    }
+    let _ = bbp.vm.js_lexer.whitespace(32)
+    let _ = bbp.vm.js_lexer.newline(10)
+    let _ = bbp.vm.js_lexer.byte_at("a", 0)
+    let _ = bbp.vm.js_lexer.digit(50)
+    let hp: i64 = 0
+    let _ = bbp.vm.js_lexer.hex_value("0f", mut hp, 2)
+    write_stdout(out)
+}
+
+priv fn write_u32_le_at(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 255).to_u8()
+    buf[off + 1] = ((v >> 8) & 255).to_u8()
+    buf[off + 2] = ((v >> 16) & 255).to_u8()
+    buf[off + 3] = ((v >> 24) & 255).to_u8()
+}
+
+priv fn clone_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+priv fn run_image(gsp_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+
+    // Part A: synthetic js_syntax + js_image program exercising all exports
+    let p = bbp.vm.js_syntax.Tree.new()
+    let src: [u8] = "const foo = 42; 0x123456789abcdef0123n; 0o77n; 0b1011n; 123n; 'hi\\n'; 077;"
+    for b in src { p.source.push(b) }
+    p.cur = bbp.vm.js_lexer.scan(p.source.view_of(), 0)
+    let _ = bbp.vm.js_syntax.done(p)
+    let _ = bbp.vm.js_syntax.at(p, "const")
+    let _ = bbp.vm.js_syntax.follows(p, "foo")
+    let _ = bbp.vm.js_syntax.ahead(p)
+    let _ = bbp.vm.js_syntax.enter(mut p)
+    let _ = bbp.vm.js_syntax.eat(mut p, "const")
+    let name_node = bbp.vm.js_syntax.name_token(mut p)
+    let sp = bbp.vm.js_syntax.spelling(p, name_node)
+    let _ = bbp.vm.js_syntax.keyword(sp)
+    let _ = bbp.vm.js_syntax.bytes_eq(sp, "foo")
+    bbp.vm.js_syntax.expect(mut p, "=")
+    let lit_tok = bbp.vm.js_lexer.scan(p.source.view_of(), p.cur.start)
+    let lit_node = bbp.vm.js_syntax.add(mut p, .Literal, lit_tok, 0, 0, 0, 0, 0)
+    let _ = bbp.vm.js_syntax.advance(mut p)
+    let list = bbp.vm.js_syntax.List.empty()
+    bbp.vm.js_syntax.link(mut p, mut list, name_node)
+    bbp.vm.js_syntax.link(mut p, mut list, lit_node)
+    let llen = bbp.vm.js_syntax.list_length(p, list.first)
+    let jn = bbp.vm.js_syntax.join(mut p, .Declaration, lit_tok, name_node, lit_node, 0)
+    bbp.vm.js_syntax.semi(mut p)
+    let _ = bbp.vm.js_syntax.Node.default()
+    let _ = bbp.vm.js_syntax.Binding.default()
+    let _ = bbp.vm.js_syntax.Scope.default()
+    let _ = jn
+    out.push_str("syn ")
+    out.push_i64(llen)
+    out.push_byte(' ')
+    out.push_i64(p.nodes.len().to_i64())
+    out.push_byte('\n')
+
+    let t_hex = bbp.vm.js_lexer.scan(p.source.view_of(), 16)
+    let t_oct = bbp.vm.js_lexer.scan(p.source.view_of(), t_hex.end + 1)
+    let t_bin = bbp.vm.js_lexer.scan(p.source.view_of(), t_oct.end + 1)
+    let t_dec = bbp.vm.js_lexer.scan(p.source.view_of(), t_bin.end + 1)
+    let t_str = bbp.vm.js_lexer.scan(p.source.view_of(), t_dec.end + 1)
+    let t_sloppy = bbp.vm.js_lexer.scan(p.source.view_of(), t_str.end + 1)
+
+    let p2 = bbp.vm.js_syntax.Tree.new()
+    for b in src { p2.source.push(b) }
+    let root_tok = bbp.vm.js_lexer.scan(p2.source.view_of(), 0)
+    let root = bbp.vm.js_syntax.add(mut p2, .Script, root_tok, 0, 0, 0, 0, 0)
+    let fn0 = bbp.vm.js_syntax.Function.default()
+    fn0.node = root
+    fn0.strict = false
+    fn0.simple = true
+    p2.functions.push(move fn0)
+
+    let o = bbp.vm.js_image.Output.new()
+    bbp.vm.js_image.begin_function(p2, mut o, 0)
+    bbp.vm.js_image.push_number(mut o, 0.0)
+    bbp.vm.js_image.push_number(mut o, -0.0)
+    bbp.vm.js_image.push_number(mut o, 0.0)
+    bbp.vm.js_image.push_number(mut o, -0.0)
+    bbp.vm.js_image.push_number(mut o, 3.14159)
+    bbp.vm.js_image.push_null(mut o)
+    bbp.vm.js_image.push_boolean(mut o, true)
+    bbp.vm.js_image.push_boolean(mut o, false)
+    bbp.vm.js_image.bigint_literal(p2, mut o, t_hex)
+    bbp.vm.js_image.bigint_literal(p2, mut o, t_oct)
+    bbp.vm.js_image.bigint_literal(p2, mut o, t_bin)
+    bbp.vm.js_image.bigint_literal(p2, mut o, t_dec)
+    let _ = bbp.vm.js_image.temp(mut o)
+    let load_global = bbp.tables.export_schema.OPCODE_GET_GLOBAL
+    bbp.vm.js_image.named(mut o, load_global, "globalName")
+    bbp.vm.js_image.name_op(mut p2, mut o, load_global, t_str)
+    let _ = bbp.vm.js_image.numeric_value(mut p2, t_sloppy, false)
+    let j_idx = bbp.vm.js_image.emit(mut o, bbp.tables.export_schema.OPCODE_JUMP, 0)
+    bbp.vm.js_image.patch(mut o, j_idx, o.pc)
+    let _ = bbp.vm.js_image.emit(mut o, bbp.tables.export_schema.OPCODE_RETURN, 0)
+    // Add 40 distinct strings to force const_rehash
+    for k in 0..40 {
+        let tb = std.bytes.Bytes.new()
+        tb.push_str("k_")
+        tb.push_u64(k)
+        let _ = bbp.vm.js_image.string_index(mut o, tb.view_of())
+    }
+    let _ = bbp.vm.js_image.name_index(mut p2, mut o, lit_tok)
+    bbp.vm.js_image.finish_function(mut p2, mut o)
+    let img_bytes: Vec<u8> = []
+    bbp.vm.js_image.write_image(mut img_bytes, p2, o)
+    let syn_err = bbp.vm.program.validate(img_bytes.view_of())
+    out.push_str("synth ")
+    out.push_u64(img_bytes.len())
+    out.push_byte(' ')
+    out.push_str(prog_err_name(syn_err))
+    out.push_byte(' ')
+    push_hex_u64(mut out, fnv_bytes(img_bytes.view_of()))
+    out.push_byte('\n')
+
+    // Also exercise js_syntax.fail / write_word / words / write_units / write_patterns / Image.install
+    bbp.vm.js_syntax.fail_msg(mut p, "boom")
+    let dummy: Vec<u8> = []
+    bbp.vm.js_image.write_word(mut dummy, 1)
+    let u32s: [u32; 1] = [1]
+    bbp.vm.js_image.words(mut dummy, u32s)
+    let u16s: [u16; 1] = [2]
+    bbp.vm.js_image.write_units(mut dummy, u16s)
+    bbp.vm.js_image.write_patterns(mut dummy, o)
+    let inst = bbp.vm.program.Image.new()
+    let _ = bbp.vm.program.install(mut inst, img_bytes.view_of())
+
+    // Part B: validate all 5 real GSP images emitted by Rust bbp_vm::js_lower::compile
+    let names: Vec<str> = [
+        "bbp_reader.gsp",
+        "build_services.gsp",
+        "services.gsp",
+        "intrinsics.gsp",
+        "js_runtime.gsp"
+    ]
+    let first_gsp: Vec<u8> = []
+    for name in names {
+        let path = "${gsp_dir}/${name}"
+        let opt: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        let .Some(gv) = opt else {
+            std.sys.Stdio.eprintln("failed to read ${path}")
+            return 1
+        }
+        let gs = gv.view_of()
+        let err = bbp.vm.program.validate(gs)
+        let l = bbp.vm.program.layout(gs)
+        let pl = bbp.vm.program.pattern_layout(gs, l.patterns)
+        let np = bbp.vm.program.word(gs, pl.counts)
+        let nops = bbp.vm.program.word(gs, pl.counts + 4)
+        out.push_str("gsp ")
+        out.push_str(name)
+        out.push_byte(' ')
+        out.push_u64(gs.len())
+        out.push_byte(' ')
+        out.push_str(prog_err_name(err))
+        out.push_byte(' ')
+        out.push_i64(l.functions)
+        out.push_byte(',')
+        out.push_i64(l.constants)
+        out.push_byte(',')
+        out.push_i64(l.instructions)
+        out.push_byte(',')
+        out.push_i64(l.patterns)
+        out.push_byte(',')
+        out.push_i64(l.end)
+        out.push_byte(' ')
+        out.push_i64(np)
+        out.push_byte(',')
+        out.push_i64(nops)
+        out.push_byte('\n')
+        if np > 0 {
+            let pat = bbp.vm.program.pattern_at(gs, pl, 0)
+            let pop = bbp.vm.program.pattern_op(gs, pl, 0)
+            out.push_str("pat0 ")
+            out.push_u64(pat.op.to_u64())
+            out.push_byte(',')
+            out.push_u64(pat.instructions.to_u64())
+            out.push_byte(',')
+            out.push_u64(pop.kind.to_u64())
+            out.push_byte('\n')
+        }
+        if first_gsp.len() == 0 {
+            first_gsp = move gv
+        }
+    }
+
+    // Mutate valid GSP to cover every program.Error variant
+    let base = first_gsp.view_of()
+    let m1 = clone_vec(base[0..16])
+    out.push_str("mut trunc ")
+    out.push_str(prog_err_name(bbp.vm.program.validate(m1.view_of())))
+    out.push_byte('\n')
+
+    let m2 = clone_vec(base)
+    m2[0] = 88
+    out.push_str("mut header ")
+    out.push_str(prog_err_name(bbp.vm.program.validate(m2.view_of())))
+    out.push_byte('\n')
+
+    let m3 = clone_vec(base)
+    write_u32_le_at(mut m3, 4, 6)
+    out.push_str("mut version ")
+    out.push_str(prog_err_name(bbp.vm.program.validate(m3.view_of())))
+    out.push_byte('\n')
+
+    let m4 = clone_vec(base)
+    write_u32_le_at(mut m4, 12, 0)
+    out.push_str("mut limits ")
+    out.push_str(prog_err_name(bbp.vm.program.validate(m4.view_of())))
+    out.push_byte('\n')
+
+    let m5 = clone_vec(base)
+    m5.push(0)
+    out.push_str("mut trailing ")
+    out.push_str(prog_err_name(bbp.vm.program.validate(m5.view_of())))
+    out.push_byte('\n')
+
+    let m6 = clone_vec(base)
+    let src_len = bbp.vm.program.word(base, 8)
+    if src_len > 0 {
+        m6[32] = 0xff
+    }
+    out.push_str("mut source ")
+    out.push_str(prog_err_name(bbp.vm.program.validate(m6.view_of())))
+    out.push_byte('\n')
+
+    let bl = bbp.vm.program.layout(base)
+    let m7 = clone_vec(base)
+    write_u32_le_at(mut m7, bl.instructions.to_u64(), 0x00ffffff)
+    out.push_str("mut op ")
+    out.push_str(prog_err_name(bbp.vm.program.validate(m7.view_of())))
+    out.push_byte('\n')
+
+    let m8 = clone_vec(base)
+    write_u32_le_at(mut m8, bl.functions.to_u64(), 999999)
+    out.push_str("mut range ")
+    out.push_str(prog_err_name(bbp.vm.program.validate(m8.view_of())))
+    out.push_byte('\n')
+
+    let m9 = clone_vec(base)
+    write_u32_le_at(mut m9, (bl.constants + 4).to_u64(), 0x7fffffff)
+    out.push_str("mut const_ref ")
+    out.push_str(prog_err_name(bbp.vm.program.validate(m9.view_of())))
+    out.push_byte('\n')
+
+    // Standalone pattern validation check
+    let bad_pat: Vec<u8> = []
+    bbp.vm.js_image.write_word(mut bad_pat, 0)
+    bbp.vm.js_image.write_word(mut bad_pat, 0)
+    bbp.vm.js_image.write_word(mut bad_pat, 0)
+    let bpl = bbp.vm.program.pattern_layout(bad_pat.view_of(), 0)
+    out.push_str("mut pat_img ")
+    out.push_str(prog_err_name(bbp.vm.program.validate_patterns(bad_pat.view_of(), bpl, 0, false)))
+    out.push_byte('\n')
+
+    // Touch remaining program helpers
+    let _ = bbp.vm.program.source_text("ok")
+    let _ = bbp.vm.program.range(0, 1, 2)
+    let _ = bbp.vm.program.unit(base, bl.units, 0)
+    let _ = bbp.vm.program.site_row(base, bl, 0)
+    let _ = bbp.vm.program.literal_pattern(base, bbp.vm.program.pattern_layout(base, bl.patterns), 0)
+    let empty_pat = bbp.vm.program.Pattern { op: 0, literal: false, flags: 0, failure: 1, captures: 0, repeats: 0, start: 0, instructions: 0, members: 0, names: 0, units: 0, unit_count: 0 }
+    let empty_ops: Vec<bbp.vm.program.PatternOp> = []
+    let empty_u16: Vec<u16> = []
+    let _ = bbp.vm.program.pattern_valid(empty_pat, empty_ops.view_of(), empty_u16.view_of())
+    write_stdout(out)
+}
+
+@overflow(wrap)
+priv fn run_bench(gsp_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+
+    // 1. parse-flt (20k parses)
+    let flts: Vec<str> = [
+        "0", "3.141592653589793", "1.2345678901234567e-100", "1.7976931348623157e308",
+        "5e-324", "12345.6789", "9007199254740993e22", "2.2250738585072014e-308",
+        "99999999999999999999999999999e-50", "42"
+    ]
+    let t0 = std.perf.now_ns()
+    let cs1: u64 = 0
+    for _ in 0..2000 {
+        for s in flts {
+            let (v, ok) = bbp.rt.parse_flt.parse_flt(s)
+            cs1 ^= v.to_bits().black_box()
+            if ok { cs1 += 1 }
+        }
+    }
+    let dt1 = std.perf.now_ns() - t0
+    out.push_str("bench parse-flt ms=")
+    push_ms(mut out, dt1)
+    out.push_str(" checksum=")
+    out.push_u64(cs1)
+    out.push_byte('\n')
+
+    // 2. js-lexer (lex 1.16 MB src/js_runtime.js x3)
+    let js_opt: Option<Vec<u8>> = try std.sys.Fs.read("../../src/js_runtime.js")
+    let .Some(js_vec) = js_opt else { return 1 }
+    let js_src = js_vec.view_of()
+    let t1 = std.perf.now_ns()
+    let cs2: u64 = 0
+    for _ in 0..3 {
+        let pos: i64 = 0
+        loop {
+            let tok = bbp.vm.js_lexer.scan(js_src, pos)
+            cs2 += lexeme_code(tok.kind) + tok.end.to_u64()
+            if tok.kind == .End || tok.kind == .Invalid {
+                break
+            }
+            pos = tok.end
+        }
+    }
+    let dt2 = std.perf.now_ns() - t1
+    out.push_str("bench js-lexer ms=")
+    push_ms(mut out, dt2)
+    out.push_str(" checksum=")
+    out.push_u64(cs2.black_box())
+    out.push_byte('\n')
+
+    // 3. gsp-validate (validate js_runtime.gsp x3)
+    let g_opt: Option<Vec<u8>> = try std.sys.Fs.read("${gsp_dir}/js_runtime.gsp")
+    let .Some(g_vec) = g_opt else { return 1 }
+    let g_src = g_vec.view_of()
+    let t2 = std.perf.now_ns()
+    let cs3: u64 = 0
+    for _ in 0..3 {
+        let e = bbp.vm.program.validate(g_src)
+        if e == .None { cs3 += 1 }
+    }
+    let dt3 = std.perf.now_ns() - t2
+    out.push_str("bench gsp-validate ms=")
+    push_ms(mut out, dt3)
+    out.push_str(" checksum=")
+    out.push_u64(cs3.black_box())
+    out.push_byte('\n')
+
+    // 4. const-dedup (50k string & number inserts across 100 distinct values)
+    let keys: Vec<str> = []
+    for i in 0..100 {
+        let tb = std.bytes.Bytes.new()
+        tb.push_str("constant_key_name_")
+        tb.push_u64(i)
+        keys.push(tb.to_str() ?? "")
+    }
+    let t3 = std.perf.now_ns()
+    let cs4: u64 = 0
+    let o = bbp.vm.js_image.Output.new()
+    for _ in 0..500 {
+        for k in keys {
+            cs4 += bbp.vm.js_image.string_index(mut o, k).to_u64()
+        }
+    }
+    let dt4 = std.perf.now_ns() - t3
+    out.push_str("bench const-dedup ms=")
+    push_ms(mut out, dt4)
+    out.push_str(" checksum=")
+    out.push_u64(cs4.black_box())
+    out.push_byte('\n')
+
+    write_stdout(out)
+}
+
+pub fn run_stage7b_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cmd = args[0]
+    if cmd == "stage7b-number" {
+        return run_number()
+    }
+    if cmd == "stage7b-lang" {
+        return run_lang()
+    }
+    if cmd == "stage7b-lexer" {
+        return run_lexer()
+    }
+    if cmd == "stage7b-image" {
+        let dir = if args.len() > 1 { args[1] } else { "target/stage7b_gsp" }
+        return run_image(dir)
+    }
+    if cmd == "stage7b-bench" {
+        let dir = if args.len() > 1 { args[1] } else { "target/stage7b_gsp" }
+        return run_bench(dir)
+    }
+    std.sys.Stdio.eprintln("unknown stage7b cmd: ${cmd}")
+    2
+}

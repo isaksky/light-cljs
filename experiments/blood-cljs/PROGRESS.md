@@ -23,8 +23,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6C-2 | Config (`BuildConfiguration`, `config_file`, `config_file_schema`, `print_config`, `config_cli`) | Done | 6 new files + compile_cli/cli | 5,193 | ~5,400 | 30 build-config + 54 config-file + 12 CLI (96 checks) | 0 | `55b5c5ef8` |
 | 6D | Local deps (`library_manifest`, `local_resolver`, `dependency_graph`, `source_deps`, `deps_tree`, `deps_cli`) | Done | 7 new files + config/compile/cli | 5,672 | 7,641 | 51 manifest + 14 local + 19 graph + 13 activation + 16 CLI (113 checks) | 0 | `659090e5e` |
 | 6E+ | Git/Maven deps, cache (`cache_key`, `compile_cache`, `compilation_session`), watch/server/REPL | Pending | 0 / 10+ | 0 | ~20,000+ | — | — | — |
-| 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | (this commit) |
-| 7B–7D | Remaining `crates/bbp-vm` (JS compiler, bytecode VM, builtins, ARM64 JIT, snapshot) | Pending | 3 / 116 | 0 | ~113,953 | — | — | — |
+| 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | `8cd932a8a` |
+| 7B | `bbp-vm` Layer 1 (`parse_flt`, `number_text`, `program`, `language_tag`, `readiness`, `vm`, `js_identifiers`, `js_lexer`, `js_syntax`, `js_image`) | Done | 12 new `src/bbp/` + `stage7b_cli` + `gen_bbp_tables.bb` | 5,781 (397 gen + 5,384 hand) | ~3,950 | 391 num + 76 lang + 89 lex + 18 img (574 lines, 15.3 KB) | 0 | (this commit) |
+| 7C–7E+ | Remaining `crates/bbp-vm` (RegExp engine, JS compiler, bytecode VM, builtins, ARM64 JIT, snapshot) | Pending | 13 / 116 | 0 | ~110,000 | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -63,6 +64,10 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7A | `float-fmt` (`f64_digits` + `fmt_f64` × 5,000 floats, 5 iters after warmup) | **16.197 ms** | 15.313 ms | **0.95×** (parity; `checksum=192289`) |
 | 7A | `arena-vec` (`IsolateArena` + `ArenaBuf<i64>` 10k push/read/drop × 50 rounds) | 1.400 ms | **0.326 ms** | 4.29× slower (opt headroom; `checksum=2499750000`) |
 | 7A | `jit-call` (1M `@indirect` ARM64 `madd` calls, 5 iters after warmup) | **0.828 ms** | **0.828 ms** | **1.00×** (exact parity; 0.828 ns/call; `checksum=1500001500000`) |
+| 7B | `parse-flt` (20k float parses across fast/Eisel-Lemire/bignum) | **2.517 ms** (2.390 ms run 1) | 2.475 ms (2.450 ms run 1) | **0.98–1.03×** (parity; `checksum=32000`) |
+| 7B | `js-lexer` (lex 1.16 MB `src/js_runtime.js` × 3) | **0.439 ms** | 0.395 ms | **0.90×** (`checksum=566766402`) |
+| 7B | `gsp-validate` (validate `js_runtime.gsp` × 3) | **9.953 ms** | 7.810 ms | **0.78×** (`checksum=3`) |
+| 7B | `const-dedup` (50k string inserts across 100 distinct keys) | **3.088 ms** | 2.653 ms | **0.86×** (`checksum=2475000`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -708,7 +713,28 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
     - Generic `ArenaBuf<T>` with `std.ffi.MutPtr<T>`, `std.mem.size_of<T>()`, and `std.mem.align_of<T>()` compiles cleanly out of the box (marked `@derive(Copy)` since it holds raw pointer handle).
     - `arena-vec` 4.29× gap vs Rust is due to non-inlined `size_class`/`buf_grow_for` and per-element bounds `assert`s — clean optimization headroom for later.
 
+## Stage 7B Details & Verification
+
+- **Files** (`experiments/blood-cljs/src/bbp/`, 5,781 Blood LOC incl. `stage7b_cli.blood`, + `stage7b_oracle.bb` 80 + `examples/blood_stage7b_oracle.rs` 634):
+  - Generated via `bb experiments/blood-cljs/scripts/gen_bbp_tables.bb`: `tables_float_text.blood` (202 — `POW10(23)`, `POW10_U64(20)`, `POW5(28)`, `POW10_128(1392)`), `tables_js_identifiers.blood` (195 — `ID_START(1364)`, `ID_CONTINUE(1590)`).
+  - Hand-ported: `rt_parse_flt.blood` (458), `vm_number_text.blood` (1,029), `vm_program.blood` (831), `vm_language_tag.blood` (281), `vm_readiness.blood` (19), `vm_core.blood` (133), `vm_js_lexer.blood` (515), `vm_js_syntax.blood` (515), `vm_js_image.blood` (595).
+  - Tests & CLI: `stage7b_tests.blood` (161), `stage7b_cli.blood` (847), `cli.blood` (`stage7b-`).
+- **Checks**: `blood check --all-errors` ok, `blood test` 105/105 passed, `blood lint` 0 findings, `blood build -o target/blood_cljs` ok, `cargo check` ok, `git diff --stat src/ crates/` empty.
+- **Static profiles (0 nested-enum traps)**:
+  - `bbp.rt.parse_flt.parse_flt`: 1,344 B / 336 insns / frame=96 B / spills=7 / traps=3
+  - `bbp.vm.js_lexer.scan`: 1,920 B / 480 insns / frame=96 B / spills=5 / traps=15
+  - `bbp.vm.program.validate`: 5,056 B / 1,264 insns / frame=512 B / spills=233 / traps=39 (`validate_patterns`: 1,472 B / 368 insns / frame=336 B / spills=47 / traps=9)
+  - `bbp.vm.js_image.constant_index`: 1,600 B / 400 insns / frame=80 B / spills=4 / traps=9
+- **Oracle (`stage7b_oracle.bb`)**: **4/4 PASS, 0 diffs** (`number` 391 lines / 11,877 B, `lang` 76 lines / 1,223 B, `lexer` 89 lines / 1,668 B across all 5 repo JS files incl. 1.16 MB `src/js_runtime.js`, `image` 18 lines / 576 B across all 5 real `.gsp` images + synthetic image + 10 error mutations) + 4/4 matching benchmark checksums.
+- **Stage 7B lessons**:
+  - `fail` is a reserved keyword in Blood (`js_syntax.fail` renamed to `fail_msg`); `region` is reserved (`language_tag.region` renamed to `is_region`).
+  - `EscapeMode { Raw, Strict, Sloppy }` replaced two `bool` params on `js_lexer.decode` to satisfy `bool_param_flag` lint cleanly.
+  - Kept `Natural`, `Layout`, `Node`, `Binding`, and `Function` non-`Copy` (> 64 B `large_copy_struct` threshold); added `@derive(Copy, Eq)` on `js_image.Control`.
+  - Used `catch { std.NotFound { .. } => ... }` on `Vec.pop()` to avoid `silent_try_discard` / `silent_catch` lint warnings.
+
 ## Remaining Work
 
 - Stage 6E: Git/Maven resolvers (or cache/session first: `cache_policy`, `cache_key`, `compile_cache`, `compilation_session`, `parallel_top_level`), and watch/server/REPL modes (`dev_session`, `dev_server`, `dev_watch`, `test_runner`).
-- Stage 7B–7D: Port remaining `crates/bbp-vm` (113,953 LOC across 113 files) to pure Blood (JS lexer/parser/lowering/GSP image, regexp compiler/matcher, bytecode interpreter, builtins, GC, ARM64 JIT, snapshot/fork, direct session), replacing any temporary Stage 6 FFI bridge.
+- Stage 7C: Complete RegExp engine (`regexp_parse`, `regexp_sets`, `regexp_compile`, `regexp_match`, `regexp_set_match` — 2,950 Rust LOC).
+- Stage 7D: Complete JS compiler (`js_parser`, `js_bind`, `js_ops`, `js_eval`, `js_expr`, `js_lower` — 4,350 Rust LOC) with byte-for-byte GSP parity on all 5 real repo JS files.
+- Stage 7E+: Remaining `crates/bbp-vm` (bytecode interpreter, builtins, GC, ARM64 JIT, snapshot/fork, direct session — ~102k Rust LOC), replacing any temporary Stage 6 FFI bridge.

@@ -1,0 +1,161 @@
+namespace bbp.stage7b_tests
+
+priv fn to_u16_vec(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let b: [u8] = s
+    for byte in b {
+        out.push(byte.to_u16())
+    }
+    out
+}
+
+priv fn vec_to_str(v: Vec<u8>) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    for byte in v {
+        b.push_byte(byte)
+    }
+    b.to_str() ?? ""
+}
+
+test "parse_flt basic and edge values" {
+    let (v0, ok0) = bbp.rt.parse_flt.parse_flt("0")
+    assert ok0 && v0.to_bits() == 0
+    let (vn0, okn0) = bbp.rt.parse_flt.parse_flt("-0")
+    assert okn0 && vn0.to_bits() == 0x8000_0000_0000_0000
+    let (pi, okpi) = bbp.rt.parse_flt.parse_flt("3.141592653589793")
+    let expected_pi: f64 = 3.141592653589793
+    assert okpi && pi.to_bits() == expected_pi.to_bits()
+    let (sub, oksub) = bbp.rt.parse_flt.parse_flt("5e-324")
+    assert oksub && sub.to_bits() == 1
+    let (infv, okinf) = bbp.rt.parse_flt.parse_flt("inf")
+    assert okinf && infv.is_infinite() && infv > 0.0
+    let (nanv, oknan) = bbp.rt.parse_flt.parse_flt("nan")
+    assert oknan && nanv.is_nan()
+    let (_, bad) = bbp.rt.parse_flt.parse_flt("12x")
+    assert !bad
+}
+
+test "number_text formatting and parsing" {
+    let out: Vec<u8> = []
+    bbp.vm.number_text.append_decimal(mut out, 123.456)
+    assert vec_to_str(out) == "123.456"
+
+    let out2: Vec<u8> = []
+    let _ = bbp.vm.number_text.append_radix(mut out2, 255.0, 16)
+    assert vec_to_str(out2) == "ff"
+
+    let out3: Vec<u8> = []
+    let _ = bbp.vm.number_text.append_fixed(mut out3, 3.14159, 2)
+    assert vec_to_str(out3) == "3.14"
+
+    let out4: Vec<u8> = []
+    let _ = bbp.vm.number_text.append_significant(mut out4, 1234.5, 3, false)
+    assert vec_to_str(out4) == "1.23e+3"
+
+    assert bbp.vm.number_text.parse_literal("0xff") == 255.0
+    assert bbp.vm.number_text.parse_literal("0b1010") == 10.0
+    assert bbp.vm.number_text.parse_literal("0o77") == 63.0
+
+    let (iv, ir) = bbp.vm.number_text.parse_int_u8("0x1f", 0)
+    assert iv == 31.0 && ir == 4
+    let (fv, fr) = bbp.vm.number_text.parse_float_u8("-12.5e1px")
+    assert fv == -125.0 && fr == 8
+    let u = to_u16_vec("42")
+    let (iv2, ir2) = bbp.vm.number_text.parse_int_u16(u.view_of(), 10)
+    assert iv2 == 42.0 && ir2 == 2
+}
+
+test "language_tag valid and invalid BCP47 tags" {
+    let en = to_u16_vec("en-US")
+    assert bbp.vm.language_tag.language_subtag(en.view_of()) == 2
+    let zh = to_u16_vec("zh-Hant-TW-u-co-phonebook")
+    assert bbp.vm.language_tag.language_subtag(zh.view_of()) == 2
+    let bad = to_u16_vec("en--US")
+    assert bbp.vm.language_tag.language_subtag(bad.view_of()) == -1
+    let bad2 = to_u16_vec("en-u-co-a-u-ca-gregory")
+    assert bbp.vm.language_tag.language_subtag(bad2.view_of()) == -1
+}
+
+test "readiness and vm_core helpers" {
+    let w = bbp.vm.readiness.Wake.default()
+    let c = bbp.vm.readiness.InputCredit.default()
+    assert w.ready && c.ready
+    let s = bbp.vm.core.Session.new()
+    assert s.next_object == 1
+    let v = bbp.vm.core.number_binary(7, 2.0, 3.0)
+    match v {
+        .Number(n) => assert n == 5.0
+        _ => assert false
+    }
+    let cmp = bbp.vm.core.number_binary(38, 5.0, 2.0)
+    match cmp {
+        .Bool(b) => assert b
+        _ => assert false
+    }
+}
+
+test "js_lexer scan regexp template and decode" {
+    let src: [u8] = "const x = 1_000n + 0xff;"
+    let t1 = bbp.vm.js_lexer.scan(src, 0)
+    assert t1.kind == .Identifier && t1.start == 0 && t1.end == 5
+    let t2 = bbp.vm.js_lexer.scan(src, t1.end)
+    assert t2.kind == .Identifier && t2.start == 6 && t2.end == 7
+    let t3 = bbp.vm.js_lexer.scan(src, t2.end)
+    assert t3.kind == .Punctuation
+    let t4 = bbp.vm.js_lexer.scan(src, t3.end)
+    assert t4.kind == .BigInt
+
+    let re = bbp.vm.js_lexer.scan_regexp("/[a/b]+/gi", 0)
+    assert re.kind == .RegExp && re.end == 10
+    let tpl = bbp.vm.js_lexer.scan_template("`hi $${x}`", 0)
+    assert tpl.kind == .Template && tpl.end == 6
+
+    let units: Vec<u16> = []
+    assert bbp.vm.js_lexer.decode(mut units, "\\u{1F600}\\n", .Strict)
+    assert units.len() == 3 && units[0] == 0xd83d && units[1] == 0xde00 && units[2] == 10
+}
+
+test "js_image constant dedup distinguishes pos and neg zero" {
+    let o = bbp.vm.js_image.Output.new()
+    let p0 = bbp.vm.js_image.constant_index(mut o, 3, 0, 0)
+    let n0 = bbp.vm.js_image.constant_index(mut o, 3, 0, 0x8000_0000)
+    let p0_2 = bbp.vm.js_image.constant_index(mut o, 3, 0, 0)
+    let n0_2 = bbp.vm.js_image.constant_index(mut o, 3, 0, 0x8000_0000)
+    assert p0 != n0
+    assert p0 == p0_2
+    assert n0 == n0_2
+    assert o.constants.len() == 6
+
+    let s1 = bbp.vm.js_image.string_index(mut o, "alpha")
+    let s2 = bbp.vm.js_image.string_index(mut o, "alpha")
+    let s3 = bbp.vm.js_image.string_index(mut o, "beta")
+    assert s1 == s2 && s1 != s3
+}
+
+test "js_syntax and js_image emit valid GSP image" {
+    let p = bbp.vm.js_syntax.Tree.new()
+    let src: [u8] = "42"
+    for b in src { p.source.push(b) }
+    p.cur = bbp.vm.js_lexer.scan(p.source.view_of(), 0)
+    let cur = p.cur
+    let root = bbp.vm.js_syntax.add(mut p, .Script, cur, 0, 0, 0, 0, 0)
+    let f = bbp.vm.js_syntax.Function.default()
+    f.node = root
+    f.strict = true
+    f.simple = true
+    p.functions.push(move f)
+
+    let o = bbp.vm.js_image.Output.new()
+    bbp.vm.js_image.begin_function(p, mut o, 0)
+    bbp.vm.js_image.push_number(mut o, 42.0)
+    let ret_op = bbp.tables.export_schema.OPCODE_RETURN
+    let _ = bbp.vm.js_image.emit(mut o, ret_op, 0)
+    bbp.vm.js_image.finish_function(mut p, mut o)
+
+    let bytes: Vec<u8> = []
+    bbp.vm.js_image.write_image(mut bytes, p, o)
+    assert bbp.vm.program.validate(bytes.view_of()) == .None
+    let img = bbp.vm.program.Image.new()
+    assert bbp.vm.program.install(mut img, bytes.view_of()) == .None
+    assert img.valid
+}
