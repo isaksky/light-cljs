@@ -1,0 +1,525 @@
+namespace light_cljs.compile_stats
+
+// Port of `src/compile_stats.rs`: `--stats` counters and exact report formatting.
+
+pub const REPORT_VERSION: u32 = 1
+pub const REPORT_NAMESPACES: u64 = 20
+
+@derive(Copy, Eq, Show)
+pub struct PhaseTimes {
+    pub resolve_parse_ns: u64
+    pub analysis_ns: u64
+    pub deferred_units_ns: u64
+    pub prepare_application_ns: u64
+    pub emission_ns: u64
+    pub write_ns: u64
+}
+
+pub fn PhaseTimes.zero() -> PhaseTimes {
+    PhaseTimes {
+        resolve_parse_ns: 0
+        analysis_ns: 0
+        deferred_units_ns: 0
+        prepare_application_ns: 0
+        emission_ns: 0
+        write_ns: 0
+    }
+}
+
+pub fn PhaseTimes.total_ns(t: PhaseTimes) -> u64 {
+    t.resolve_parse_ns + t.analysis_ns + t.deferred_units_ns + t.prepare_application_ns + t.emission_ns + t.write_ns
+}
+
+@derive(Eq, Show)
+pub struct NamespaceStats {
+    pub name: str
+    pub macro_calls: u64
+}
+
+@derive(Eq, Show)
+pub struct PoolCounts {
+    pub started: u64
+    pub helped: u64
+    pub help_depth_max: u64
+    pub local: u64
+    pub claims: u64
+    pub claimed: u64
+    pub steals: u64
+    pub stolen: u64
+    pub parks: u64
+    pub peak_admitted: u64
+    pub peak_backlog: u64
+    pub queue_wait_ns: u64
+    pub queue_wait_max_ns: u64
+    pub contended: u64
+}
+
+pub fn PoolCounts.zero() -> PoolCounts {
+    PoolCounts {
+        started: 0, helped: 0, help_depth_max: 0, local: 0,
+        claims: 0, claimed: 0, steals: 0, stolen: 0, parks: 0,
+        peak_admitted: 0, peak_backlog: 0, queue_wait_ns: 0,
+        queue_wait_max_ns: 0, contended: 0
+    }
+}
+
+@derive(Eq, Show)
+pub struct DeferredUnitCounts {
+    pub registered: u64
+    pub analyzed: u64
+    pub prepared: u64
+    pub executed: u64
+    pub macro_free: u64
+    pub macro_free_time_ns: u64
+    pub pooled: u64
+    pub worker_isolates: u64
+    pub worker_isolate_startup_ns: u64
+    pub worker_unit_time_ns: u64
+    pub worker_initializations: u64
+    pub pool_workers: u64
+    pub pool_engine_workers: u64
+    pub pool_engine_participants: u64
+    pub engine_less_units: u64
+    pub pool_time_ns: u64
+    pub pool: PoolCounts
+    pub catalog_contended: u64
+}
+
+pub fn DeferredUnitCounts.zero() -> DeferredUnitCounts {
+    DeferredUnitCounts {
+        registered: 0, analyzed: 0, prepared: 0, executed: 0,
+        macro_free: 0, macro_free_time_ns: 0, pooled: 0,
+        worker_isolates: 0, worker_isolate_startup_ns: 0,
+        worker_unit_time_ns: 0, worker_initializations: 0,
+        pool_workers: 0, pool_engine_workers: 0,
+        pool_engine_participants: 0, engine_less_units: 0,
+        pool_time_ns: 0, pool: PoolCounts.zero(), catalog_contended: 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParsedTreePeak {
+    pub bytes: u64
+    pub files: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueuedIrPeak {
+    pub bytes: u64
+    pub units: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LiveCounts {
+    pub artifacts: u64
+    pub engines: u64
+    pub engine_handles: u64
+    pub bridge_payloads: u64
+}
+
+pub fn LiveCounts.summary(l: LiveCounts) -> str {
+    "artifacts=${l.artifacts} engines=${l.engines} engine-handles=${l.engine_handles} bridge-payloads=${l.bridge_payloads}"
+}
+
+@derive(Eq, Show)
+pub struct MemoryCounts {
+    pub peak_rss: Option<u64>
+    pub parsed_trees: ParsedTreePeak
+    pub queued_ir: QueuedIrPeak
+    pub live: Option<LiveCounts>
+    pub child_peak_rss: Option<u64>
+    pub peak_children: u64
+}
+
+pub fn MemoryCounts.zero() -> MemoryCounts {
+    MemoryCounts {
+        peak_rss: .None
+        parsed_trees: ParsedTreePeak { bytes: 0, files: 0 }
+        queued_ir: QueuedIrPeak { bytes: 0, units: 0 }
+        live: .None
+        child_peak_rss: .None
+        peak_children: 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct OutputCounts {
+    pub reused: bool
+    pub stored: bool
+    pub bytes_read: u64
+    pub bytes_written: u64
+    pub time_ns: u64
+}
+
+pub struct CacheMiss {
+    pub ns_name: str
+    pub kind: str
+    pub description: str
+}
+
+pub struct CacheBypass {
+    pub ns_name: str
+    pub reason: str
+    pub path: str
+}
+
+pub struct CacheCounts {
+    pub hits: u64
+    pub misses: Vec<CacheMiss>
+    pub bypasses: Vec<CacheBypass>
+    pub published: u64
+    pub bytes_written: u64
+    pub unpublished: Vec<(str, str)>
+    pub view_earlier: u64
+    pub view_declaring: u64
+    pub bytes_read: u64
+    pub validate_time_ns: u64
+    pub decode_time_ns: u64
+    pub write_time_ns: u64
+    pub output: Option<OutputCounts>
+}
+
+pub fn CacheCounts.zero() -> CacheCounts {
+    CacheCounts {
+        hits: 0, misses: [], bypasses: [], published: 0,
+        bytes_written: 0, unpublished: [], view_earlier: 0,
+        view_declaring: 0, bytes_read: 0, validate_time_ns: 0,
+        decode_time_ns: 0, write_time_ns: 0, output: .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyCounts {
+    pub namespaces: u64
+    pub source_bytes: u64
+    pub time_ns: u64
+    pub changed: u64
+    pub revalidate_time_ns: u64
+}
+
+pub struct CodecCounts {
+    pub artifacts: u64
+    pub failed: u64
+    pub bytes: u64
+    pub largest: (u64, str)
+    pub source_bytes: u64
+    pub sections: Vec<u64>
+    pub ir_depth: u32
+    pub encode_time_ns: u64
+    pub decode_time_ns: u64
+}
+
+pub struct InstallCounts {
+    pub installed: Vec<str>
+    pub refused: Vec<(str, str)>
+    pub time_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CaptureCounts {
+    pub captured: u64
+    pub skipped: u64
+    pub bytes: u64
+    pub time_ns: u64
+}
+
+pub struct CompileStats {
+    pub phases: PhaseTimes
+    pub wall_ns: u64
+    pub namespaces: Vec<NamespaceStats>
+    pub macro_calls: u64
+    pub peak_macro_nodes: u64
+    pub deferred_units: DeferredUnitCounts
+    pub parse_pool: Option<PoolCounts>
+    pub session_load_ns: Option<u64>
+    pub capture: Option<CaptureCounts>
+    pub install: Option<InstallCounts>
+    pub codec: Option<CodecCounts>
+    pub keys: Option<KeyCounts>
+    pub cache: Option<CacheCounts>
+    pub trace_lines: Vec<(str, str)>
+    pub memory: MemoryCounts
+}
+
+pub fn CompileStats.new() -> CompileStats {
+    CompileStats {
+        phases: PhaseTimes.zero()
+        wall_ns: 0
+        namespaces: []
+        macro_calls: 0
+        peak_macro_nodes: 0
+        deferred_units: DeferredUnitCounts.zero()
+        parse_pool: .None
+        session_load_ns: .None
+        capture: .None
+        install: .None
+        codec: .None
+        keys: .None
+        cache: .None
+        trace_lines: []
+        memory: MemoryCounts.zero()
+    }
+}
+
+pub fn CompileStats.macro_calls_in(s: CompileStats, name: str) -> Option<u64> {
+    for i in 0..s.namespaces.len() {
+        if s.namespaces[i].name == name {
+            return .Some(s.namespaces[i].macro_calls)
+        }
+    }
+    .None
+}
+
+/// Format nanoseconds as milliseconds with 1 decimal place (round-half-to-even).
+pub fn fmt_ms_1(ns: u64) -> str {
+    let q = ns / 100_000
+    let rem = ns % 100_000
+    let rounded = if rem > 50_000 || (rem == 50_000 && (q & 1) == 1) { q + 1 } else { q }
+    let whole = rounded / 10
+    let frac = rounded % 10
+    "$whole.$frac"
+}
+
+priv fn fmt_fixed_3(v: f64) -> str {
+    let scaled_f = v * 1000.0
+    let fl = scaled_f.floor()
+    let frac = scaled_f - fl
+    let base = fl.to_u64()
+    let rounded = if frac > 0.5 || (frac == 0.5 && (base & 1) == 1) { base + 1 } else { base }
+    let whole = rounded / 1000
+    let f = rounded % 1000
+    let pad = if f < 10 { "00$f" } else if f < 100 { "0$f" } else { "$f" }
+    "$whole.$pad"
+}
+
+priv fn push_line_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_str(key)
+    out.push_byte(' ')
+    out.push_u64(val)
+    out.push_byte('\n')
+}
+
+priv fn push_line_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_str(key)
+    out.push_byte(' ')
+    out.push_str(val)
+    out.push_byte('\n')
+}
+
+priv fn push_line_ms(mut out: std.bytes.Bytes, key: str, ns: u64) {
+    push_line_str(mut out, key, fmt_ms_1(ns))
+}
+
+priv fn section_name(idx: u64) -> str {
+    match idx {
+        0 => "strings"
+        1 => "declarations"
+        2 => "ir"
+        3 => "units"
+        4 => "diagnostics"
+        _ => "names"
+    }
+}
+
+priv fn push_grouped_counts(mut out: std.bytes.Bytes, prefix: str, mut labels: Vec<str>) {
+    if labels.is_empty() { return }
+    labels.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    let i: u64 = 0
+    while i < labels.len() {
+        let j = i + 1
+        while j < labels.len() && labels[j] == labels[i] { j += 1 }
+        push_line_u64(mut out, "$prefix${labels[i]}", j - i)
+        i = j
+    }
+}
+
+priv fn push_cache_lines(mut out: std.bytes.Bytes, c: CacheCounts) {
+    push_line_u64(mut out, "cache.hits", c.hits)
+    push_line_u64(mut out, "cache.misses", c.misses.len())
+    let mkinds: Vec<str> = Vec.with_capacity(c.misses.len())
+    for i in 0..c.misses.len() { mkinds.push(c.misses[i].kind.clone()) }
+    push_grouped_counts(mut out, "cache.miss.", mut mkinds)
+    push_line_u64(mut out, "cache.bypasses", c.bypasses.len())
+    let breasons: Vec<str> = Vec.with_capacity(c.bypasses.len())
+    for i in 0..c.bypasses.len() { breasons.push(c.bypasses[i].reason.clone()) }
+    push_grouped_counts(mut out, "cache.bypass.", mut breasons)
+    push_line_u64(mut out, "cache.published", c.published)
+    push_line_u64(mut out, "cache.unpublished", c.unpublished.len())
+    push_line_u64(mut out, "cache.view.earlier-namespaces", c.view_earlier)
+    push_line_u64(mut out, "cache.view.declaration-keys", c.view_declaring)
+    push_line_u64(mut out, "cache.bytes-read", c.bytes_read)
+    push_line_u64(mut out, "cache.bytes-written", c.bytes_written)
+    push_line_ms(mut out, "cache.validate-ms", c.validate_time_ns)
+    push_line_ms(mut out, "cache.decode-ms", c.decode_time_ns)
+    push_line_ms(mut out, "cache.write-ms", c.write_time_ns)
+    if c.output is .Some(o) {
+        push_line_u64(mut out, "cache.output.reused", if o.reused { 1 } else { 0 })
+        push_line_u64(mut out, "cache.output.stored", if o.stored { 1 } else { 0 })
+        push_line_u64(mut out, "cache.output.bytes-read", o.bytes_read)
+        push_line_u64(mut out, "cache.output.bytes-written", o.bytes_written)
+        push_line_ms(mut out, "cache.output-ms", o.time_ns)
+    }
+}
+
+priv fn push_cache_rows(mut out: std.bytes.Bytes, c: CacheCounts, limit: u64) {
+    let mn = if c.misses.len() < limit { c.misses.len() } else { limit }
+    for i in 0..mn {
+        let m = c.misses[i]
+        out.push_str("${m.ns_name} miss ${m.kind}: ${m.description}\n")
+    }
+    let bn = if c.bypasses.len() < limit { c.bypasses.len() } else { limit }
+    for i in 0..bn {
+        let b = c.bypasses[i]
+        if b.path.is_empty() {
+            out.push_str("${b.ns_name} bypass ${b.reason}\n")
+        } else {
+            out.push_str("${b.ns_name} bypass ${b.reason} ${b.path}\n")
+        }
+    }
+}
+
+pub fn CompileStats.report(s: CompileStats) -> str {
+    let out = std.bytes.Bytes.new()
+    push_line_u64(mut out, "light-cljs-stats", REPORT_VERSION.to_u64())
+    push_line_ms(mut out, "time.wall-ms", s.wall_ns)
+    push_line_ms(mut out, "time.resolve-parse-ms", s.phases.resolve_parse_ns)
+    push_line_ms(mut out, "time.analysis-ms", s.phases.analysis_ns)
+    push_line_ms(mut out, "time.deferred-units-ms", s.phases.deferred_units_ns)
+    push_line_ms(mut out, "time.prepare-application-ms", s.phases.prepare_application_ns)
+    push_line_ms(mut out, "time.emission-ms", s.phases.emission_ns)
+    push_line_ms(mut out, "time.write-ms", s.phases.write_ns)
+    if s.session_load_ns is .Some(d) {
+        push_line_ms(mut out, "time.session-load-ms", d)
+    }
+    push_line_u64(mut out, "namespaces", s.namespaces.len())
+    push_line_u64(mut out, "macro-calls", s.macro_calls)
+    push_line_u64(mut out, "macro-nodes.peak", s.peak_macro_nodes)
+    let u = s.deferred_units
+    push_line_u64(mut out, "deferred-units.registered", u.registered)
+    push_line_u64(mut out, "deferred-units.analyzed", u.analyzed)
+    push_line_u64(mut out, "deferred-units.prepared", u.prepared)
+    push_line_u64(mut out, "deferred-units.executed", u.executed)
+    push_line_u64(mut out, "deferred-units.macro-free", u.macro_free)
+    push_line_ms(mut out, "time.macro-free-units-ms", u.macro_free_time_ns)
+    if u.pooled > 0 || u.worker_isolates > 0 {
+        push_line_u64(mut out, "deferred-units.pooled", u.pooled)
+        push_line_u64(mut out, "pool.worker-isolates", u.worker_isolates)
+        push_line_ms(mut out, "time.worker-isolate-startup-ms", u.worker_isolate_startup_ns)
+        push_line_ms(mut out, "time.worker-units-ms", u.worker_unit_time_ns)
+        push_line_u64(mut out, "pool.worker-initializations", u.worker_initializations)
+        let pool = u.pool
+        push_line_u64(mut out, "pool.workers", u.pool_workers)
+        push_line_u64(mut out, "pool.engine-workers", u.pool_engine_workers)
+        push_line_u64(mut out, "pool.engine-participants", u.pool_engine_participants)
+        push_line_u64(mut out, "pool.engine-less-units", u.engine_less_units)
+        push_line_ms(mut out, "time.pool-ms", u.pool_time_ns)
+        let cap = (u.pool_time_ns.to_f64() / 1_000_000_000.0) * u.pool_workers.to_f64()
+        let busy = u.worker_unit_time_ns.to_f64() / 1_000_000_000.0
+        let util = if cap > 0.0 { busy / cap } else { 0.0 }
+        push_line_str(mut out, "pool.utilization", fmt_fixed_3(util))
+        push_line_u64(mut out, "pool.jobs", pool.started)
+        push_line_u64(mut out, "pool.jobs.helped", pool.helped)
+        push_line_u64(mut out, "pool.help-depth.max", pool.help_depth_max)
+        push_line_u64(mut out, "pool.jobs.local", pool.local)
+        push_line_u64(mut out, "pool.claims", pool.claims)
+        push_line_u64(mut out, "pool.claimed", pool.claimed)
+        push_line_u64(mut out, "pool.steals", pool.steals)
+        push_line_u64(mut out, "pool.stolen", pool.stolen)
+        push_line_u64(mut out, "pool.parks", pool.parks)
+        push_line_u64(mut out, "pool.peak-admitted", pool.peak_admitted)
+        push_line_u64(mut out, "pool.peak-backlog", pool.peak_backlog)
+        push_line_ms(mut out, "time.pool.queue-wait-ms", pool.queue_wait_ns)
+        push_line_ms(mut out, "time.pool.queue-wait.max-ms", pool.queue_wait_max_ns)
+        push_line_u64(mut out, "pool.lock-contended", pool.contended)
+        push_line_u64(mut out, "catalog.lock-contended", u.catalog_contended)
+    }
+    if s.parse_pool is .Some(pp) {
+        push_line_u64(mut out, "parse-pool.jobs", pp.started)
+        push_line_u64(mut out, "parse-pool.steals", pp.steals)
+        push_line_u64(mut out, "parse-pool.parks", pp.parks)
+        push_line_u64(mut out, "parse-pool.peak-admitted", pp.peak_admitted)
+        push_line_u64(mut out, "parse-pool.peak-backlog", pp.peak_backlog)
+        push_line_ms(mut out, "time.parse-pool.queue-wait-ms", pp.queue_wait_ns)
+        push_line_ms(mut out, "time.parse-pool.queue-wait.max-ms", pp.queue_wait_max_ns)
+        push_line_u64(mut out, "parse-pool.lock-contended", pp.contended)
+    }
+    if s.capture is .Some(cap) {
+        push_line_u64(mut out, "cache.capture.namespaces", cap.captured)
+        push_line_u64(mut out, "cache.capture.skipped", cap.skipped)
+        push_line_u64(mut out, "cache.capture.bytes", cap.bytes)
+        push_line_ms(mut out, "cache.capture-ms", cap.time_ns)
+    }
+    if s.install is .Some(inst) {
+        push_line_u64(mut out, "cache.install.namespaces", inst.installed.len())
+        push_line_u64(mut out, "cache.install.refused", inst.refused.len())
+        push_line_ms(mut out, "cache.install-ms", inst.time_ns)
+    }
+    if s.codec is .Some(co) {
+        push_line_u64(mut out, "cache.codec.artifacts", co.artifacts)
+        push_line_u64(mut out, "cache.codec.failed", co.failed)
+        push_line_u64(mut out, "cache.codec.bytes", co.bytes)
+        push_line_u64(mut out, "cache.codec.largest", co.largest.0)
+        push_line_u64(mut out, "cache.codec.source-bytes", co.source_bytes)
+        push_line_u64(mut out, "cache.codec.ir-depth", co.ir_depth.to_u64())
+        for si in 0..6 {
+            let sb = if si < co.sections.len() { co.sections[si] } else { 0 }
+            push_line_u64(mut out, "cache.codec.section.${section_name(si)}", sb)
+        }
+        push_line_ms(mut out, "cache.encode-ms", co.encode_time_ns)
+        push_line_ms(mut out, "cache.decode-ms", co.decode_time_ns)
+    }
+    if s.keys is .Some(k) {
+        push_line_u64(mut out, "cache.keys.namespaces", k.namespaces)
+        push_line_u64(mut out, "cache.keys.source-bytes", k.source_bytes)
+        push_line_u64(mut out, "cache.keys.changed", k.changed)
+        push_line_ms(mut out, "cache.keys-ms", k.time_ns)
+        push_line_ms(mut out, "cache.revalidate-ms", k.revalidate_time_ns)
+    }
+    if s.cache is .Some(c) {
+        push_cache_lines(mut out, c)
+    }
+    for i in 0..s.trace_lines.len() {
+        push_line_str(mut out, s.trace_lines[i].0, s.trace_lines[i].1)
+    }
+    let m = s.memory
+    if m.peak_rss is .Some(rss) {
+        push_line_u64(mut out, "memory.peak-rss-bytes", rss)
+    }
+    push_line_u64(mut out, "memory.parsed-trees.peak-bytes", m.parsed_trees.bytes)
+    push_line_u64(mut out, "memory.parsed-trees.peak-files", m.parsed_trees.files)
+    push_line_u64(mut out, "memory.queued-ir.peak-bytes", m.queued_ir.bytes)
+    push_line_u64(mut out, "memory.queued-ir.peak-units", m.queued_ir.units)
+    if m.live is .Some(live) {
+        push_line_u64(mut out, "memory.live.artifacts", live.artifacts)
+        push_line_u64(mut out, "memory.live.engines", live.engines)
+        push_line_u64(mut out, "memory.live.engine-handles", live.engine_handles)
+        push_line_u64(mut out, "memory.live.bridge-payloads", live.bridge_payloads)
+    }
+    if m.child_peak_rss is .Some(crss) {
+        push_line_u64(mut out, "memory.child-peak-rss-bytes", crss)
+        push_line_u64(mut out, "memory.peak-children", m.peak_children)
+    }
+    out.push_str("[macro-calls-by-namespace]\n")
+    let order: Vec<u64> = Vec.with_capacity(s.namespaces.len())
+    for i in 0..s.namespaces.len() { order.push(i) }
+    // Most calls first; ties preserve source order.
+    order.sort_by({ a, b =>
+        let ca = s.namespaces[a].macro_calls
+        let cb = s.namespaces[b].macro_calls
+        if ca > cb { .Less }
+        else if ca < cb { .Greater }
+        else if a < b { .Less }
+        else if a > b { .Greater }
+        else { .Equal }
+    })
+    let top_n = if order.len() < REPORT_NAMESPACES { order.len() } else { REPORT_NAMESPACES }
+    for i in 0..top_n {
+        let ns = s.namespaces[order[i]]
+        out.push_str("${ns.name} ${ns.macro_calls}\n")
+    }
+    if s.cache is .Some(c) {
+        out.push_str("[cache-misses-and-bypasses]\n")
+        push_cache_rows(mut out, c, REPORT_NAMESPACES)
+    }
+    out.to_str() ?? ""
+}

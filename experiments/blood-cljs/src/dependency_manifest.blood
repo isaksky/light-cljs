@@ -1,0 +1,1302 @@
+namespace light_cljs.dependency_manifest
+
+// Port of `src/dependency_manifest.rs`: conservative compilation dependency graph.
+
+@derive(Copy, Eq, Hash, Show)
+pub struct NamespaceId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LookupId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct InputId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct EdgeKinds {
+    pub bits: u8
+}
+
+pub const EDGE_RUNTIME: u8 = 1
+pub const EDGE_MACRO_PROVIDER: u8 = 2
+pub const EDGE_HELPER: u8 = 4
+pub const EDGE_OBSERVED: u8 = 8
+pub const EDGE_COARSE: u8 = 16
+pub const EDGE_LAZY: u8 = 32
+pub const EDGE_COMPILATION: u8 = 31
+
+pub fn EdgeKinds.empty() -> EdgeKinds { EdgeKinds { bits: 0 } }
+pub fn EdgeKinds.runtime() -> EdgeKinds { EdgeKinds { bits: EDGE_RUNTIME } }
+pub fn EdgeKinds.macro_provider() -> EdgeKinds { EdgeKinds { bits: EDGE_MACRO_PROVIDER } }
+pub fn EdgeKinds.helper() -> EdgeKinds { EdgeKinds { bits: EDGE_HELPER } }
+pub fn EdgeKinds.observed() -> EdgeKinds { EdgeKinds { bits: EDGE_OBSERVED } }
+pub fn EdgeKinds.coarse() -> EdgeKinds { EdgeKinds { bits: EDGE_COARSE } }
+pub fn EdgeKinds.lazy() -> EdgeKinds { EdgeKinds { bits: EDGE_LAZY } }
+pub fn EdgeKinds.compilation() -> EdgeKinds { EdgeKinds { bits: EDGE_COMPILATION } }
+
+pub fn EdgeKinds.contains(e: EdgeKinds, other: EdgeKinds) -> bool {
+    (e.bits & other.bits) == other.bits
+}
+
+pub fn EdgeKinds.intersects(e: EdgeKinds, other: EdgeKinds) -> bool {
+    (e.bits & other.bits) != 0
+}
+
+pub fn EdgeKinds.bitor(e: EdgeKinds, other: EdgeKinds) -> EdgeKinds {
+    EdgeKinds { bits: e.bits | other.bits }
+}
+
+pub fn EdgeKinds.stored(e: EdgeKinds) -> Option<EdgeKinds> {
+    let k = EdgeKinds { bits: e.bits & (0xff ^ EDGE_COARSE) }
+    if k.bits != 0 { .Some(k) } else { .None }
+}
+
+@derive(Eq, Hash, Show)
+pub struct Candidate {
+    pub path: str
+    pub present: bool
+}
+
+pub fn Candidate.clone_cand(c: Candidate) -> Candidate {
+    Candidate { path: c.path.clone(), present: c.present }
+}
+
+@derive(Eq, Show)
+pub struct Lookup {
+    pub ns_name: str
+    pub requester: str
+    pub candidates: Vec<Candidate>
+    pub found: Option<str>
+    pub compile_half_found: Option<str>
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o { .Some(s) => .Some(s.clone()), .None => .None }
+}
+
+pub fn Lookup.clone_lookup(l: Lookup) -> Lookup {
+    let cs: Vec<Candidate> = Vec.with_capacity(l.candidates.len())
+    for i in 0..l.candidates.len() {
+        cs.push(l.candidates[i].clone_cand())
+    }
+    Lookup {
+        ns_name: l.ns_name.clone()
+        requester: l.requester.clone()
+        candidates: move cs
+        found: clone_opt_str(l.found)
+        compile_half_found: clone_opt_str(l.compile_half_found)
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceKind {
+    Lcljs
+    Cljs
+    Cljc
+}
+
+pub fn SourceKind.from_name(file: str) -> SourceKind {
+    if file.ends_with(".lcljs") {
+        .Lcljs
+    } else if file.ends_with(".cljc") {
+        .Cljc
+    } else {
+        .Cljs
+    }
+}
+
+pub fn SourceKind.allows_reader_conditionals(k: SourceKind) -> bool {
+    match k {
+        .Lcljs | .Cljc => true
+        .Cljs => false
+    }
+}
+
+pub fn SourceKind.tag(k: SourceKind) -> u64 {
+    match k {
+        .Cljs => 0
+        .Cljc => 1
+        .Lcljs => 2
+    }
+}
+
+@derive(Eq, Show)
+pub struct CompileHalfIdentity {
+    pub file: str
+    pub kind: SourceKind
+}
+
+pub fn CompileHalfIdentity.clone_half(h: CompileHalfIdentity) -> CompileHalfIdentity {
+    CompileHalfIdentity { file: h.file.clone(), kind: h.kind }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SourceOrigin {
+    Provider
+    Bundled
+}
+
+@derive(Eq, Show)
+pub struct SourceIdentity {
+    pub file: str
+    pub kind: SourceKind
+    pub origin: SourceOrigin
+    pub lookup: LookupId
+    pub compile_half: Option<CompileHalfIdentity>
+}
+
+priv fn clone_opt_half(h: Option<CompileHalfIdentity>) -> Option<CompileHalfIdentity> {
+    match h {
+        .Some(v) => .Some(v.clone_half())
+        .None => .None
+    }
+}
+
+pub fn SourceIdentity.clone_identity(s: SourceIdentity) -> SourceIdentity {
+    SourceIdentity {
+        file: s.file.clone()
+        kind: s.kind
+        origin: s.origin
+        lookup: s.lookup
+        compile_half: clone_opt_half(s.compile_half)
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RequireTarget {
+    Namespace(u32)
+    Core
+    Host
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RequireForm {
+    Declared
+    ClojureRewrite
+    ImplicitLazy
+}
+
+@derive(Eq, Show)
+pub struct RequireRecord {
+    pub written: str
+    pub target: RequireTarget
+    pub form: RequireForm
+    pub lookups: Vec<LookupId>
+}
+
+pub fn RequireRecord.clone_req(r: RequireRecord) -> RequireRecord {
+    let ls: Vec<LookupId> = Vec.with_capacity(r.lookups.len())
+    for i in 0..r.lookups.len() { ls.push(r.lookups[i]) }
+    RequireRecord {
+        written: r.written.clone()
+        target: r.target
+        form: r.form
+        lookups: move ls
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct ResolvedResource {
+    pub identity: Option<str>
+    pub sha256: light_cljs.sha256.Digest
+    pub bytes: u64
+}
+
+pub fn ResolvedResource.clone_res(r: ResolvedResource) -> ResolvedResource {
+    ResolvedResource {
+        identity: clone_opt_str(r.identity)
+        sha256: r.sha256
+        bytes: r.bytes
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct ResourceDependency {
+    pub path: str
+    pub candidates: Vec<Candidate>
+    pub found: Option<ResolvedResource>
+    pub stable: bool
+}
+
+pub fn ResourceDependency.clone_dep(r: ResourceDependency) -> ResourceDependency {
+    let cs: Vec<Candidate> = Vec.with_capacity(r.candidates.len())
+    for i in 0..r.candidates.len() { cs.push(r.candidates[i].clone_cand()) }
+    let f: Option<ResolvedResource> = match r.found {
+        .Some(v) => .Some(v.clone_res())
+        .None => .None
+    }
+    ResourceDependency {
+        path: r.path.clone()
+        candidates: move cs
+        found: move f
+        stable: r.stable
+    }
+}
+
+/// Flat external input enum (avoids nested BroadView enum tag-remap chains).
+@derive(Eq, Hash, Show)
+pub enum ExternalInput {
+    Resource(ResourceDependency)
+    Namespace(str)
+    Provider { token: str, fingerprint: str }
+    Configuration { sha256: light_cljs.sha256.Digest }
+    ViewNamespaces
+    ViewDeclarations
+    ViewConfig
+}
+
+pub fn ExternalInput.clone_input(inp: ExternalInput) -> ExternalInput {
+    match inp {
+        .Resource(r) => .Resource(r.clone_dep())
+        .Namespace(n) => .Namespace(n.clone())
+        .Provider { token, fingerprint } => .Provider { token: token.clone(), fingerprint: fingerprint.clone() }
+        .Configuration { sha256 } => .Configuration { sha256 }
+        .ViewNamespaces => .ViewNamespaces
+        .ViewDeclarations => .ViewDeclarations
+        .ViewConfig => .ViewConfig
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct DeclarationView {
+    pub iface: light_cljs.sha256.Digest
+    pub prefix: Option<light_cljs.sha256.Digest>
+}
+
+pub fn DeclarationView.clone_view(v: DeclarationView) -> DeclarationView {
+    DeclarationView { iface: v.iface, prefix: v.prefix }
+}
+
+@derive(Eq, Show)
+pub struct NamespaceRecord {
+    pub name: str
+    pub source: SourceIdentity
+    pub reqs: Vec<RequireRecord>
+    pub absent: Vec<str>
+    pub coarse: bool
+    pub declarations: Option<DeclarationView>
+    pub external_inputs: Vec<InputId>
+}
+
+pub fn NamespaceRecord.clone_record(r: NamespaceRecord) -> NamespaceRecord {
+    let reqs: Vec<RequireRecord> = Vec.with_capacity(r.reqs.len())
+    for i in 0..r.reqs.len() { reqs.push(r.reqs[i].clone_req()) }
+    let abs: Vec<str> = Vec.with_capacity(r.absent.len())
+    for i in 0..r.absent.len() { abs.push(r.absent[i].clone()) }
+    let inps: Vec<InputId> = Vec.with_capacity(r.external_inputs.len())
+    for i in 0..r.external_inputs.len() { inps.push(r.external_inputs[i]) }
+    let decls: Option<DeclarationView> = match r.declarations {
+        .Some(v) => .Some(v.clone_view())
+        .None => .None
+    }
+    NamespaceRecord {
+        name: r.name.clone()
+        source: r.source.clone_identity()
+        reqs: move reqs
+        absent: move abs
+        coarse: r.coarse
+        declarations: decls
+        external_inputs: move inps
+    }
+}
+
+pub struct Rows {
+    pub offsets: Vec<u32>
+    pub targets: Vec<u32>
+    pub kinds: Vec<EdgeKinds>
+}
+
+pub fn Rows.row_len(rows: Rows, id: u32) -> u64 {
+    let s = rows.offsets[id.to_u64()].to_u64()
+    let e = rows.offsets[id.to_u64() + 1].to_u64()
+    e - s
+}
+
+pub fn Rows.row_at(rows: Rows, id: u32, pos: u64) -> (NamespaceId, EdgeKinds) {
+    let base = rows.offsets[id.to_u64()].to_u64()
+    (NamespaceId { index: rows.targets[base + pos] }, rows.kinds[base + pos])
+}
+
+pub fn Rows.collect_row(rows: Rows, id: u32) -> Vec<(NamespaceId, EdgeKinds)> {
+    let s = rows.offsets[id.to_u64()].to_u64()
+    let e = rows.offsets[id.to_u64() + 1].to_u64()
+    let out: Vec<(NamespaceId, EdgeKinds)> = Vec.with_capacity(e - s)
+    for i in s..e {
+        out.push((NamespaceId { index: rows.targets[i] }, rows.kinds[i]))
+    }
+    move out
+}
+
+pub struct DependencyManifest {
+    pub namespaces: Vec<NamespaceRecord>
+    pub lookups: Vec<Lookup>
+    pub inputs: Vec<ExternalInput>
+    ids: Map<str, u32>
+    forward: Rows
+    reverse: Rows
+}
+
+pub fn DependencyManifest.empty() -> DependencyManifest {
+    DependencyManifest {
+        namespaces: []
+        lookups: []
+        inputs: []
+        ids: Map.new()
+        forward: Rows { offsets: [0], targets: [], kinds: [] }
+        reverse: Rows { offsets: [0], targets: [], kinds: [] }
+    }
+}
+
+pub fn DependencyManifest.id(m: DependencyManifest, name: str) -> Option<NamespaceId> {
+    match m.ids.lookup(name) {
+        .Some(idx) => .Some(NamespaceId { index: idx })
+        .None => .None
+    }
+}
+
+pub fn DependencyManifest.record_view(m: DependencyManifest, id: NamespaceId) -> view NamespaceRecord {
+    m.namespaces[id.index.to_u64()]
+}
+
+pub fn DependencyManifest.lookup_view(m: DependencyManifest, id: LookupId) -> view Lookup {
+    m.lookups[id.index.to_u64()]
+}
+
+pub fn DependencyManifest.input_view(m: DependencyManifest, id: InputId) -> view ExternalInput {
+    m.inputs[id.index.to_u64()]
+}
+
+pub fn DependencyManifest.dependencies(m: DependencyManifest, id: NamespaceId) -> Vec<(NamespaceId, EdgeKinds)> {
+    m.forward.collect_row(id.index)
+}
+
+pub fn DependencyManifest.dependents(m: DependencyManifest, id: NamespaceId) -> Vec<(NamespaceId, EdgeKinds)> {
+    m.reverse.collect_row(id.index)
+}
+
+pub fn DependencyManifest.dependents_len(m: DependencyManifest, id: NamespaceId) -> u64 {
+    m.reverse.row_len(id.index)
+}
+
+pub fn DependencyManifest.dependents_at(m: DependencyManifest, id: NamespaceId, pos: u64) -> (NamespaceId, EdgeKinds) {
+    m.reverse.row_at(id.index, pos)
+}
+
+pub fn DependencyManifest.edge(m: DependencyManifest, from: NamespaceId, to: NamespaceId) -> Option<EdgeKinds> {
+    let n = m.forward.row_len(from.index)
+    for i in 0..n {
+        let (target, kinds) = m.forward.row_at(from.index, i)
+        if target.index == to.index {
+            return .Some(kinds)
+        }
+    }
+    .None
+}
+
+pub fn DependencyManifest.edge_count(m: DependencyManifest) -> u64 {
+    m.forward.targets.len()
+}
+
+priv fn walk_rows(rows: Rows, count: u64, start: NamespaceId, kinds: EdgeKinds) -> Vec<NamespaceId> {
+    let seen: Vec<bool> = Vec.with_capacity(count)
+    for _ in 0..count { seen.push(false) }
+    seen[start.index.to_u64()] = true
+    let stack: Vec<u32> = [start.index]
+    let reached: Vec<NamespaceId> = []
+    while !stack.is_empty() {
+        let id = stack.pop() catch { NotFound { .. } => break }
+        let n = rows.row_len(id)
+        for i in 0..n {
+            let (target, edge) = rows.row_at(id, i)
+            let ti = target.index.to_u64()
+            if edge.intersects(kinds) && !seen[ti] {
+                seen[ti] = true
+                reached.push(target)
+                stack.push(target.index)
+            }
+        }
+    }
+    reached.sort_by({ a, b =>
+        if a.index < b.index { .Less }
+        else if a.index > b.index { .Greater }
+        else { .Equal }
+    })
+    move reached
+}
+
+pub fn DependencyManifest.closure(m: DependencyManifest, id: NamespaceId) -> Vec<NamespaceId> {
+    walk_rows(m.forward, m.namespaces.len(), id, EdgeKinds.compilation())
+}
+
+pub fn DependencyManifest.reverse_closure(m: DependencyManifest, id: NamespaceId) -> Vec<NamespaceId> {
+    walk_rows(m.reverse, m.namespaces.len(), id, EdgeKinds.compilation())
+}
+
+pub fn DependencyManifest.closure_through(m: DependencyManifest, id: NamespaceId, kinds: EdgeKinds) -> Vec<NamespaceId> {
+    walk_rows(m.forward, m.namespaces.len(), id, kinds)
+}
+
+pub struct Observations {
+    pub named: Vec<(str, EdgeKinds)>
+    pub coarse: bool
+    pub inputs: Vec<ExternalInput>
+    pub helper_inputs: Vec<ExternalInput>
+}
+
+pub fn Observations.empty() -> Observations {
+    Observations { named: [], coarse: false, inputs: [], helper_inputs: [] }
+}
+
+pub struct Revision {
+    pub file: str
+    pub compile_half: Option<str>
+    pub reqs: Vec<str>
+    pub observations: Observations
+}
+
+pub fn Revision.empty() -> Revision {
+    Revision { file: "", compile_half: .None, reqs: [], observations: Observations.empty() }
+}
+
+pub struct InputRecord {
+    pub own: u32
+    pub helpers: Vec<u32>
+    pub initializer: bool
+    pub input: ExternalInput
+}
+
+pub struct ObservationLog {
+    pub loaded: Vec<(u32, u32)>
+    pub window: u32
+    pub named: Vec<(u32, str, EdgeKinds)>
+    pub absent: Vec<(u32, str)>
+    pub executes: Vec<u32>
+    pub inputs: Vec<InputRecord>
+    pub configuration: Option<light_cljs.sha256.Digest>
+}
+
+pub fn ObservationLog.empty() -> ObservationLog {
+    ObservationLog {
+        loaded: []
+        window: 0
+        named: []
+        absent: []
+        executes: []
+        inputs: []
+        configuration: .None
+    }
+}
+
+pub fn ObservationLog.loaded_ns(mut log: ObservationLog, observer: u64, position: u64) {
+    let entry = (observer.to_u32(), position.to_u32())
+    if !log.loaded.is_empty() {
+        let last = log.loaded[log.loaded.len() - 1]
+        if last.0 == entry.0 && last.1 == entry.1 { return }
+    }
+    log.loaded.push(entry)
+}
+
+pub fn ObservationLog.absent_ns(mut log: ObservationLog, observer: u64, ns_name: str) {
+    let obs = observer.to_u32()
+    if !log.absent.is_empty() {
+        let last = log.absent[log.absent.len() - 1]
+        if last.0 == obs && last.1 == ns_name { return }
+    }
+    log.absent.push((obs, ns_name.clone()))
+}
+
+pub fn ObservationLog.named_for(mut log: ObservationLog, observer: u32, ns_name: str, kinds: EdgeKinds) {
+    if !log.named.is_empty() {
+        let last = log.named[log.named.len() - 1]
+        if last.0 == observer && last.1 == ns_name && last.2.bits == kinds.bits { return }
+    }
+    log.named.push((observer, ns_name.clone(), kinds))
+}
+
+pub fn ObservationLog.named_ns(mut log: ObservationLog, ns_name: str, kinds: EdgeKinds) {
+    let obs = log.window
+    log.named_for(obs, ns_name, kinds)
+}
+
+pub fn ObservationLog.executes_ns(mut log: ObservationLog, source: u64) {
+    let s = source.to_u32()
+    if !log.executes.is_empty() && log.executes[log.executes.len() - 1] == s { return }
+    log.executes.push(s)
+}
+
+pub struct LoadedRequire {
+    pub written: str
+    pub target: str
+    pub form: RequireForm
+    pub lookups: Vec<LookupId>
+}
+
+pub struct LoadedSource {
+    pub name: str
+    pub file: str
+    pub kind: SourceKind
+    pub origin: SourceOrigin
+    pub lookup: LookupId
+    pub compile_half: Option<CompileHalfIdentity>
+    pub reqs: Vec<LoadedRequire>
+}
+
+pub struct LoaderRecord {
+    pub lookups: Vec<Lookup>
+    pub sources: Vec<LoadedSource>
+    pub lazy: Vec<(u32, str)>
+}
+
+pub fn LoaderRecord.empty() -> LoaderRecord {
+    LoaderRecord { lookups: [], sources: [], lazy: [] }
+}
+
+pub fn merge_edges(mut row: Vec<(u32, EdgeKinds)>) {
+    if row.len() <= 1 { return }
+    row.sort_by({ a, b =>
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else { .Equal }
+    })
+    let write: u64 = 0
+    for read in 1..row.len() {
+        if row[read].0 == row[write].0 {
+            row[write] = (row[write].0, row[write].1.bitor(row[read].1))
+        } else {
+            write += 1
+            row[write] = row[read]
+        }
+    }
+    let keep = write + 1
+    while row.len() > keep {
+        let popped = try row.pop()
+        assert popped.is_ok()
+    }
+}
+
+priv fn sort_dedup_strs(mut xs: Vec<str>) {
+    if xs.len() <= 1 { return }
+    xs.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    let write: u64 = 0
+    for read in 1..xs.len() {
+        if xs[read] != xs[write] {
+            write += 1
+            xs[write] = xs[read].clone()
+        }
+    }
+    let keep = write + 1
+    while xs.len() > keep {
+        let popped = try xs.pop()
+        assert popped.is_ok()
+    }
+}
+
+priv fn sort_dedup_u32(mut xs: Vec<u32>) {
+    if xs.len() <= 1 { return }
+    xs.sort()
+    let write: u64 = 0
+    for read in 1..xs.len() {
+        if xs[read] != xs[write] {
+            write += 1
+            xs[write] = xs[read]
+        }
+    }
+    let keep = write + 1
+    while xs.len() > keep {
+        let popped = try xs.pop()
+        assert popped.is_ok()
+    }
+}
+
+pub fn sort_dedup_input_ids(mut xs: Vec<InputId>) {
+    if xs.len() <= 1 { return }
+    xs.sort_by({ a, b =>
+        if a.index < b.index { .Less }
+        else if a.index > b.index { .Greater }
+        else { .Equal }
+    })
+    let write: u64 = 0
+    for read in 1..xs.len() {
+        if xs[read].index != xs[write].index {
+            write += 1
+            xs[write] = xs[read]
+        }
+    }
+    let keep = write + 1
+    while xs.len() > keep {
+        let popped = try xs.pop()
+        assert popped.is_ok()
+    }
+}
+
+priv fn compress_forward(count: u64, rows: [Vec<(u32, EdgeKinds)>]) -> Rows {
+    let offsets: Vec<u32> = Vec.with_capacity(count + 1)
+    for _ in 0..(count + 1) { offsets.push(0) }
+    for from in 0..count {
+        offsets[from + 1] = rows[from].len().to_u32()
+    }
+    for i in 0..count {
+        offsets[i + 1] += offsets[i]
+    }
+    let total = offsets[count].to_u64()
+    let targets: Vec<u32> = Vec.with_capacity(total)
+    let kinds: Vec<EdgeKinds> = Vec.with_capacity(total)
+    for from in 0..count {
+        let r = rows[from]
+        for j in 0..r.len() {
+            targets.push(r[j].0)
+            kinds.push(r[j].1)
+        }
+    }
+    Rows { offsets, targets, kinds }
+}
+
+priv fn compress_reverse(count: u64, rows: [Vec<(u32, EdgeKinds)>]) -> Rows {
+    let offsets: Vec<u32> = Vec.with_capacity(count + 1)
+    for _ in 0..(count + 1) { offsets.push(0) }
+    for from in 0..count {
+        let r = rows[from]
+        for j in 0..r.len() {
+            let to = r[j].0.to_u64()
+            offsets[to + 1] += 1
+        }
+    }
+    for i in 0..count {
+        offsets[i + 1] += offsets[i]
+    }
+    let total = offsets[count].to_u64()
+    let targets: Vec<u32> = Vec.with_capacity(total)
+    let kinds: Vec<EdgeKinds> = Vec.with_capacity(total)
+    for _ in 0..total {
+        targets.push(0)
+        kinds.push(EdgeKinds.empty())
+    }
+    let next: Vec<u32> = Vec.with_capacity(count + 1)
+    for i in 0..(count + 1) { next.push(offsets[i]) }
+    for from in 0..count {
+        let r = rows[from]
+        for j in 0..r.len() {
+            let to = r[j].0.to_u64()
+            let at = next[to].to_u64()
+            targets[at] = from.to_u32()
+            kinds[at] = r[j].1
+            next[to] += 1
+        }
+    }
+    Rows { offsets, targets, kinds }
+}
+
+priv fn intern_input(mut inputs: Vec<ExternalInput>, mut interned: Map<ExternalInput, u32>, move inp: ExternalInput) -> InputId {
+    match interned.lookup(inp) {
+        .Some(id) => InputId { index: id }
+        .None => {
+            let id = inputs.len().to_u32()
+            interned.insert(inp.clone_input(), id)
+            inputs.push(move inp)
+            InputId { index: id }
+        }
+    }
+}
+
+priv fn attribute_inputs(
+    mut manifest: DependencyManifest,
+    move records: Vec<InputRecord>,
+    configuration: Option<light_cljs.sha256.Digest>
+) {
+    if records.is_empty() && configuration.is_none() {
+        return
+    }
+    let count = manifest.namespaces.len()
+    let interned: Map<ExternalInput, u32> = Map.new()
+    let own: Vec<Vec<InputId>> = Vec.with_capacity(count)
+    let helpers: Vec<Vec<InputId>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        own.push([])
+        helpers.push([])
+    }
+    if configuration is .Some(sha256) {
+        let id = intern_input(mut manifest.inputs, mut interned, .Configuration { sha256 })
+        for i in 0..count {
+            own[i].push(id)
+        }
+    }
+    for ri in 0..records.len() {
+        let rec = records[ri]
+        let id = intern_input(mut manifest.inputs, mut interned, rec.input.clone_input())
+        let oi = rec.own.to_u64()
+        if oi < count {
+            own[oi].push(id)
+        }
+        for hi in 0..rec.helpers.len() {
+            let h = rec.helpers[hi].to_u64()
+            if h < count {
+                helpers[h].push(id)
+            }
+        }
+    }
+    for src in 0..count {
+        if helpers[src].is_empty() { continue }
+        let hs = helpers[src]
+        sort_dedup_input_ids(mut hs)
+        let rev = manifest.reverse_closure(NamespaceId { index: src.to_u32() })
+        for k in 0..hs.len() {
+            own[src].push(hs[k])
+        }
+        for ci in 0..rev.len() {
+            let c = rev[ci].index.to_u64()
+            for k in 0..hs.len() {
+                own[c].push(hs[k])
+            }
+        }
+    }
+    for i in 0..count {
+        sort_dedup_input_ids(mut own[i])
+        manifest.namespaces[i].external_inputs = std.mem.take(mut own[i])
+    }
+}
+
+pub fn build(
+    move loader: LoaderRecord,
+    move log: ObservationLog,
+    program_namespaces: [str],
+    declares_macros: str -> bool
+) -> DependencyManifest {
+    let count = loader.sources.len()
+    let ids: Map<str, u32> = Map.new()
+    let provides_macros: Vec<bool> = Vec.with_capacity(count)
+    for i in 0..count {
+        let name = loader.sources[i].name
+        ids.insert(name.clone(), i.to_u32())
+        provides_macros.push(declares_macros(name))
+    }
+    let rows: Vec<Vec<(u32, EdgeKinds)>> = Vec.with_capacity(count)
+    let absent: Vec<Vec<str>> = Vec.with_capacity(count)
+    let namespaces: Vec<NamespaceRecord> = Vec.with_capacity(count)
+    for i in 0..count {
+        rows.push([])
+        absent.push([])
+    }
+    for i in 0..count {
+        let src = loader.sources[i]
+        let reqs: Vec<RequireRecord> = Vec.with_capacity(src.reqs.len())
+        for ri in 0..src.reqs.len() {
+            let rq = src.reqs[ri]
+            let target: RequireTarget = if rq.target == "cljs.core" || rq.target == "clojure.core" {
+                .Core
+            } else if ids.lookup(rq.target) is .Some(tid) {
+                let bits = EDGE_RUNTIME | (if provides_macros[tid.to_u64()] { EDGE_MACRO_PROVIDER } else { 0 })
+                rows[i].push((tid, EdgeKinds { bits }))
+                .Namespace(tid)
+            } else {
+                .Host
+            }
+            let ls: Vec<LookupId> = Vec.with_capacity(rq.lookups.len())
+            for li in 0..rq.lookups.len() { ls.push(rq.lookups[li]) }
+            reqs.push(RequireRecord {
+                written: rq.written.clone()
+                target
+                form: rq.form
+                lookups: move ls
+            })
+        }
+        namespaces.push(NamespaceRecord {
+            name: src.name.clone()
+            source: SourceIdentity {
+                file: src.file.clone()
+                kind: src.kind
+                origin: src.origin
+                lookup: src.lookup
+                compile_half: clone_opt_half(src.compile_half)
+            }
+            reqs: move reqs
+            absent: []
+            coarse: false
+            declarations: .None
+            external_inputs: []
+        })
+    }
+    for i in 0..log.loaded.len() {
+        let (obs, pos) = log.loaded[i]
+        let oi = obs.to_u64()
+        let pi = pos.to_u64()
+        if oi < count && pi < program_namespaces.len() {
+            if ids.lookup(program_namespaces[pi]) is .Some(target) {
+                if target < obs {
+                    rows[oi].push((target, EdgeKinds.observed()))
+                }
+            }
+        }
+    }
+    for i in 0..log.named.len() {
+        let (obs, observed, kinds) = log.named[i]
+        let oi = obs.to_u64()
+        if oi >= count { continue }
+        match ids.lookup(observed) {
+            .Some(tid) => {
+                if tid == obs {
+                    ()
+                } else if tid < obs {
+                    rows[oi].push((tid, EdgeKinds { bits: kinds.bits | EDGE_OBSERVED }))
+                } else {
+                    absent[oi].push(observed.clone())
+                }
+            }
+            .None => absent[oi].push(observed.clone())
+        }
+    }
+    for i in 0..log.absent.len() {
+        let (obs, name) = log.absent[i]
+        let oi = obs.to_u64()
+        if oi < count {
+            absent[oi].push(name.clone())
+        }
+    }
+    for i in 0..loader.lazy.len() {
+        let (src, tgt_name) = loader.lazy[i]
+        let si = src.to_u64()
+        if si < count {
+            if ids.lookup(tgt_name) is .Some(tid) {
+                if tid != src {
+                    rows[si].push((tid, EdgeKinds.lazy()))
+                }
+            }
+        }
+    }
+    for i in 0..count {
+        merge_edges(mut rows[i])
+    }
+    let helper_sources = EDGE_RUNTIME | EDGE_OBSERVED
+    let helpers: Vec<(u32, EdgeKinds)> = []
+    for id in 0..count {
+        helpers.clear()
+        for j in 0..rows[id].len() {
+            let (prov, kinds) = rows[id][j]
+            if kinds.contains(EdgeKinds.macro_provider()) {
+                let pi = prov.to_u64()
+                for k in 0..rows[pi].len() {
+                    let (t, tk) = rows[pi][k]
+                    if (tk.bits & helper_sources) != 0 {
+                        helpers.push((t, EdgeKinds.helper()))
+                    }
+                }
+            }
+        }
+        if !helpers.is_empty() {
+            for k in 0..helpers.len() { rows[id].push(helpers[k]) }
+            merge_edges(mut rows[id])
+        }
+    }
+    let executes: Vec<bool> = Vec.with_capacity(count)
+    for _ in 0..count { executes.push(false) }
+    for i in 0..log.executes.len() {
+        let s = log.executes[i].to_u64()
+        if s < count { executes[s] = true }
+    }
+    for id in 0..count {
+        if executes[id] {
+            namespaces[id].coarse = true
+            for earlier in 0..id {
+                rows[id].push((earlier.to_u32(), EdgeKinds.coarse()))
+            }
+            merge_edges(mut rows[id])
+        }
+    }
+    for id in 0..count {
+        sort_dedup_strs(mut absent[id])
+        namespaces[id].absent = std.mem.take(mut absent[id])
+    }
+    let forward = compress_forward(count, rows.view_of())
+    let reverse = compress_reverse(count, rows.view_of())
+    let manifest = DependencyManifest {
+        namespaces
+        lookups: move loader.lookups
+        inputs: []
+        ids
+        forward
+        reverse
+    }
+    attribute_inputs(mut manifest, move log.inputs, log.configuration)
+    move manifest
+}
+
+pub fn from_rows(
+    move namespaces: Vec<NamespaceRecord>,
+    move lookups: Vec<Lookup>,
+    move inputs: Vec<ExternalInput>,
+    move rows: Vec<Vec<(u32, EdgeKinds)>>,
+    lazy: [(u32, str)],
+    helper_inputs: [(Vec<u32>, InputId)]
+) -> DependencyManifest {
+    let count = namespaces.len()
+    let ids: Map<str, u32> = Map.new()
+    for i in 0..count {
+        ids.insert(namespaces[i].name.clone(), i.to_u32())
+    }
+    for i in 0..lazy.len() {
+        let (src, tgt_name) = lazy[i]
+        let si = src.to_u64()
+        if si < count {
+            if ids.lookup(tgt_name) is .Some(tid) {
+                if tid != src {
+                    rows[si].push((tid, EdgeKinds.lazy()))
+                }
+            }
+        }
+    }
+    for i in 0..count {
+        merge_edges(mut rows[i])
+    }
+    let forward = compress_forward(count, rows.view_of())
+    let reverse = compress_reverse(count, rows.view_of())
+    let manifest = DependencyManifest {
+        namespaces
+        lookups
+        inputs
+        ids
+        forward
+        reverse
+    }
+    let added: Vec<Vec<InputId>> = Vec.with_capacity(count)
+    for _ in 0..count { added.push([]) }
+    for hi in 0..helper_inputs.len() {
+        let hs = helper_inputs[hi].0
+        let inp = helper_inputs[hi].1
+        for k in 0..hs.len() {
+            let h = hs[k].to_u64()
+            if h < count {
+                let hid = NamespaceId { index: hs[k] }
+                added[h].push(inp)
+                let rev = manifest.reverse_closure(hid)
+                for ci in 0..rev.len() {
+                    added[rev[ci].index.to_u64()].push(inp)
+                }
+            }
+        }
+    }
+    for i in 0..count {
+        if !added[i].is_empty() {
+            for k in 0..added[i].len() {
+                manifest.namespaces[i].external_inputs.push(added[i][k])
+            }
+            sort_dedup_input_ids(mut manifest.namespaces[i].external_inputs)
+        }
+    }
+    move manifest
+}
+
+priv fn keep_observations(
+    m: DependencyManifest,
+    id: NamespaceId,
+    observer: u32,
+    position: Map<str, u64>,
+    at: u64,
+    mut log: ObservationLog
+) {
+    let n = m.forward.row_len(id.index)
+    for i in 0..n {
+        let (target, kinds) = m.forward.row_at(id.index, i)
+        let tname = m.namespaces[target.index.to_u64()].name
+        let is_earlier = match position.lookup(tname) {
+            .Some(pos) => pos < at
+            .None => true
+        }
+        if kinds.contains(EdgeKinds.observed()) && is_earlier {
+            let kept = EdgeKinds { bits: kinds.bits & (EDGE_OBSERVED | EDGE_MACRO_PROVIDER) }
+            log.named.push((observer, tname.clone(), kept))
+        }
+    }
+    let rec = m.namespaces[id.index.to_u64()]
+    for i in 0..rec.absent.len() {
+        log.absent.push((observer, rec.absent[i].clone()))
+    }
+    if rec.coarse {
+        log.executes.push(observer)
+    }
+}
+
+priv fn is_earlier(position: Map<str, u64>, name: str, at: u64) -> bool {
+    match position.lookup(name) {
+        .Some(pos) => pos < at
+        .None => true
+    }
+}
+
+priv fn compile_time_dependencies(
+    m: DependencyManifest,
+    name: str,
+    revision: Revision,
+    revised: Map<str, Revision>,
+    declares_macros: str -> bool,
+    position: Map<str, u64>,
+    at: u64
+) -> Vec<u32> {
+    let providers: Vec<str> = []
+    for i in 0..revision.reqs.len() {
+        if declares_macros(revision.reqs[i]) {
+            providers.push(revision.reqs[i].clone())
+        }
+    }
+    for i in 0..revision.observations.named.len() {
+        if revision.observations.named[i].1.contains(EdgeKinds.macro_provider()) {
+            providers.push(revision.observations.named[i].0.clone())
+        }
+    }
+    let reached: Vec<str> = []
+    if m.id(name) is .Some(id) {
+        let n = m.forward.row_len(id.index)
+        for i in 0..n {
+            let (target, kinds) = m.forward.row_at(id.index, i)
+            let tname = m.namespaces[target.index.to_u64()].name
+            if kinds.contains(EdgeKinds.macro_provider()) {
+                providers.push(tname.clone())
+            } else if kinds.contains(EdgeKinds.helper()) {
+                reached.push(tname.clone())
+            }
+        }
+    }
+    let helper_sources = EDGE_RUNTIME | EDGE_OBSERVED
+    for pi in 0..providers.len() {
+        let prov = providers[pi]
+        reached.push(prov.clone())
+        if revised.get_view(prov) is .Some(rev) {
+            for ri in 0..rev.reqs.len() {
+                reached.push(rev.reqs[ri].clone())
+            }
+        } else if m.id(prov) is .Some(pid) {
+            let n = m.forward.row_len(pid.index)
+            for i in 0..n {
+                let (t, tk) = m.forward.row_at(pid.index, i)
+                if (tk.bits & helper_sources) != 0 {
+                    reached.push(m.namespaces[t.index.to_u64()].name.clone())
+                }
+            }
+        }
+    }
+    let positions: Vec<u32> = []
+    for i in 0..reached.len() {
+        let rname = reached[i]
+        let is_bundled = match m.id(rname) {
+            .Some(rid) => m.namespaces[rid.index.to_u64()].source.origin == .Bundled
+            .None => false
+        }
+        if !is_bundled {
+            if position.lookup(rname) is .Some(pos) {
+                if pos < at {
+                    positions.push(pos.to_u32())
+                }
+            }
+        }
+    }
+    sort_dedup_u32(mut positions)
+    move positions
+}
+
+pub fn DependencyManifest.revise(
+    m: DependencyManifest,
+    order: [str],
+    revised: Map<str, Revision>,
+    declares_macros: str -> bool
+) -> DependencyManifest {
+    let position: Map<str, u64> = Map.new()
+    for at in 0..order.len() {
+        position.insert(order[at].clone(), at)
+    }
+    let loader = LoaderRecord.empty()
+    for i in 0..m.lookups.len() {
+        loader.lookups.push(m.lookups[i].clone_lookup())
+    }
+    let log = ObservationLog.empty()
+    let cfg: Option<light_cljs.sha256.Digest> = .None
+    for i in 0..m.inputs.len() {
+        if m.inputs[i] is .Configuration { sha256 } {
+            cfg = .Some(sha256)
+            break
+        }
+    }
+    for at in 0..order.len() {
+        let name = order[at]
+        let observer = at.to_u32()
+        let old_id = m.id(name)
+        let rev_opt = revised.get_view(name)
+
+        let file: str = ""
+        let kind: SourceKind = .Cljs
+        let origin: SourceOrigin = .Provider
+        let lookup = LookupId { index: 0 }
+        let compile_half: Option<CompileHalfIdentity> = .None
+
+        match old_id {
+            .Some(oid) => {
+                let rec = m.namespaces[oid.index.to_u64()]
+                let old_half_file: Option<str> = match rec.source.compile_half {
+                    .Some(h) => .Some(h.file.clone())
+                    .None => .None
+                }
+                let use_rev = match rev_opt {
+                    .Some(rv) => {
+                        !rv.file.is_empty() && (rv.file != rec.source.file || rv.compile_half != old_half_file)
+                    }
+                    .None => false
+                }
+                if use_rev {
+                    if rev_opt is .Some(rv) {
+                        let hf = clone_opt_str(rv.compile_half)
+                        loader.lookups.push(Lookup {
+                            ns_name: name.clone()
+                            requester: name.clone()
+                            candidates: []
+                            found: .Some(rv.file.clone())
+                            compile_half_found: clone_opt_str(hf)
+                        })
+                        lookup = LookupId { index: loader.lookups.len().to_u32() - 1 }
+                        file = rv.file.clone()
+                        kind = SourceKind.from_name(file)
+                        origin = .Provider
+                        compile_half = match hf {
+                            .Some(h) => .Some(CompileHalfIdentity { kind: SourceKind.from_name(h), file: move h })
+                            .None => .None
+                        }
+                    }
+                } else {
+                    file = rec.source.file.clone()
+                    kind = rec.source.kind
+                    origin = rec.source.origin
+                    lookup = rec.source.lookup
+                    compile_half = clone_opt_half(rec.source.compile_half)
+                }
+            }
+            .None => {
+                let hf: Option<str> = .None
+                if rev_opt is .Some(rv) {
+                    file = rv.file.clone()
+                    hf = clone_opt_str(rv.compile_half)
+                }
+                loader.lookups.push(Lookup {
+                    ns_name: name.clone()
+                    requester: name.clone()
+                    candidates: []
+                    found: .Some(file.clone())
+                    compile_half_found: clone_opt_str(hf)
+                })
+                lookup = LookupId { index: loader.lookups.len().to_u32() - 1 }
+                kind = SourceKind.from_name(file)
+                origin = .Provider
+                compile_half = match hf {
+                    .Some(h) => .Some(CompileHalfIdentity { kind: SourceKind.from_name(h), file: move h })
+                    .None => .None
+                }
+            }
+        }
+
+        let reqs: Vec<LoadedRequire> = []
+        match rev_opt {
+            .Some(rv) => {
+                for ri in 0..rv.reqs.len() {
+                    let req_name = rv.reqs[ri]
+                    if is_earlier(position, req_name, at) {
+                        reqs.push(LoadedRequire {
+                            written: req_name.clone()
+                            target: req_name.clone()
+                            form: .Declared
+                            lookups: []
+                        })
+                    }
+                }
+                if old_id is .Some(oid) {
+                    keep_observations(m, oid, observer, position, at, mut log)
+                    let n = m.forward.row_len(oid.index)
+                    for i in 0..n {
+                        let (target, kinds) = m.forward.row_at(oid.index, i)
+                        if kinds.contains(EdgeKinds.lazy()) {
+                            loader.lazy.push((observer, m.namespaces[target.index.to_u64()].name.clone()))
+                        }
+                    }
+                }
+                for ni in 0..rv.observations.named.len() {
+                    let (obs_name, kinds) = rv.observations.named[ni]
+                    if is_earlier(position, obs_name, at) {
+                        log.named.push((observer, obs_name.clone(), kinds))
+                    }
+                }
+                if rv.observations.coarse {
+                    log.executes.push(observer)
+                }
+                for ii in 0..rv.observations.inputs.len() {
+                    log.inputs.push(InputRecord {
+                        own: observer
+                        helpers: []
+                        initializer: false
+                        input: rv.observations.inputs[ii].clone_input()
+                    })
+                }
+                if !rv.observations.helper_inputs.is_empty() {
+                    let hs = compile_time_dependencies(m, name, rv, revised, declares_macros, position, at)
+                    for hi in 0..rv.observations.helper_inputs.len() {
+                        log.inputs.push(InputRecord {
+                            own: observer
+                            helpers: hs.clone()
+                            initializer: true
+                            input: rv.observations.helper_inputs[hi].clone_input()
+                        })
+                    }
+                }
+            }
+            .None => {
+                if old_id is .Some(oid) {
+                    let rec = m.namespaces[oid.index.to_u64()]
+                    for ri in 0..rec.reqs.len() {
+                        let rq = rec.reqs[ri]
+                        let target: str = match rq.target {
+                            .Namespace(tid) => m.namespaces[tid.to_u64()].name.clone()
+                            .Core => "cljs.core"
+                            .Host => rq.written.clone()
+                        }
+                        if is_earlier(position, target, at) {
+                            let ls: Vec<LookupId> = Vec.with_capacity(rq.lookups.len())
+                            for li in 0..rq.lookups.len() { ls.push(rq.lookups[li]) }
+                            reqs.push(LoadedRequire {
+                                written: rq.written.clone()
+                                target
+                                form: rq.form
+                                lookups: move ls
+                            })
+                        }
+                    }
+                    keep_observations(m, oid, observer, position, at, mut log)
+                    let n = m.forward.row_len(oid.index)
+                    for i in 0..n {
+                        let (target, kinds) = m.forward.row_at(oid.index, i)
+                        if kinds.contains(EdgeKinds.lazy()) {
+                            loader.lazy.push((observer, m.namespaces[target.index.to_u64()].name.clone()))
+                        }
+                    }
+                    for ii in 0..rec.external_inputs.len() {
+                        log.inputs.push(InputRecord {
+                            own: observer
+                            helpers: []
+                            initializer: false
+                            input: m.inputs[rec.external_inputs[ii].index.to_u64()].clone_input()
+                        })
+                    }
+                }
+            }
+        }
+        loader.sources.push(LoadedSource {
+            name: name.clone()
+            file
+            kind
+            origin
+            lookup
+            compile_half
+            reqs
+        })
+    }
+    log.configuration = cfg
+    let empty_prog: [str; 0] = []
+    build(move loader, move log, empty_prog, declares_macros)
+}

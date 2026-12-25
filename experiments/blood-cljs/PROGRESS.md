@@ -24,8 +24,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6D | Local deps (`library_manifest`, `local_resolver`, `dependency_graph`, `source_deps`, `deps_tree`, `deps_cli`) | Done | 7 new files + config/compile/cli | 5,672 | 7,641 | 51 manifest + 14 local + 19 graph + 13 activation + 16 CLI (113 checks) | 0 | `659090e5e` |
 | 6E-1 | `git_resolver`, `resolution_cache` (schema v2 binary codec) | Done | 4 new files (`git_resolver`, `resolution_cache`, tests, cli) + `source_deps`/`stage6d_cli`/`cli` | 2,827 (incl. tests + cli) | 3,327 | 28 git + 4 cache + cross-hit (33 checks) | 0 | `ce38382e0` |
 | 6E-2 | `jar_extractor`, `maven_resolver`, `maven_pom` | Done | 5 new files (`jar_extractor`, `maven_resolver`, `maven_pom`, tests, cli) + `cli` | 7,049 (incl. tests + cli) | 8,810 | 43 jar + 31 pom + 24 maven + cross-hit (99 checks) | 0 | `846eb5dcd` |
-| 6F | Multi-source `source_deps` wiring (local + Git + Maven + JAR + `resolution_cache`), CLI effects, e2e `deps`/`release` | Done | 2 new (`stage6f_tests`, `stage6f_cli`) + `source_deps`/`deps_cli`/`compile_cli`/`config_cli`/`cli` | +1,161 net (1,480 total `source_deps`) | ~2,087 (`source_deps.rs`) | 4 suites (resolve 76 lines, cross-cache, deps-cli 28 lines, e2e-release 5,885 B) | 0 | (this commit) |
-| 6G+ | Compiler cache core (`dependency_manifest`, `cache_policy`, `manifest_prefix`, `compile_stats`, `cache_key`), artifact store, `compile_cache`, `compilation_session`, watch/server/REPL | Pending | 0 / 15+ | 0 | ~35,000+ | — | — | — |
+| 6F | Multi-source `source_deps` wiring (local + Git + Maven + JAR + `resolution_cache`), CLI effects, e2e `deps`/`release` | Done | 2 new (`stage6f_tests`, `stage6f_cli`) + `source_deps`/`deps_cli`/`compile_cli`/`config_cli`/`cli` | +1,161 net (1,480 total `source_deps`) | ~2,087 (`source_deps.rs`) | 4 suites (resolve 76 lines, cross-cache, deps-cli 28 lines, e2e-release 5,885 B) | 0 | `bd7769b8a` |
+| 6G | Compiler cache core (`dependency_manifest`, `cache_policy`, `manifest_prefix`, `compile_stats`, `cache_key`) | Done | 5 core + `stage6g_tests` + `stage6g_cli` + `cli` | 4,108 (incl. tests + cli) | 5,060 | 4 suites (manifest 58, policy 16, keys 51, stats 153 lines) | 0 | (this commit) |
+| 6H+ | Artifact codec & store (`generated_names`, `namespace_artifact`, `artifact_codec`, `artifact_store`, `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`), watch/server/REPL | Pending | 0 / 12+ | 0 | ~30,000+ | — | — | — |
 | 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | `8cd932a8a` |
 | 7B | `bbp-vm` Layer 1 (`parse_flt`, `number_text`, `program`, `language_tag`, `readiness`, `vm`, `js_identifiers`, `js_lexer`, `js_syntax`, `js_image`) | Done | 12 new `src/bbp/` + `stage7b_cli` + `gen_bbp_tables.bb` | 5,781 (397 gen + 5,384 hand) | ~3,950 | 391 num + 76 lang + 89 lex + 18 img (574 lines, 15.3 KB) | 0 | `2d20bd93d` |
 | 7C | Complete RegExp engine (`regexp_parse`, `regexp_sets`, `regexp_compile`, `regexp_match`, `regexp_set_match`) | Done | 6 new `src/bbp/` + `stage7c_cli` | 3,601 | 2,950 | 76 compile + 71 match (147 lines, 3.9 KB) | 0 | `8c2c1dc03` |
@@ -86,6 +87,8 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 6E-2 | `maven-m2-reuse` (100 POM + JAR `~/.m2` validates+hashes, 5 iters) | **7.374 ms** | 7.964 ms | **1.08× faster** (`checksum=27600`) |
 | 6F | `resolve-warm-hit` (100 cached multi-source resolves, 5 iters after warmup) | **17.661 ms** | 20.842 ms | **1.18× faster** (`checksum=1200`) |
 | 6F | `resolve-cold-graph` (20 uncached local+Git+Maven resolves, 5 iters) | **12.288 ms** | 16.794 ms | **1.37× faster** (`checksum=240`) |
+| 6G | `policy-eval` (500 `cache_policy.evaluate` calls w/ all 5 bypass reasons, 5 iters) | **0.072 ms** | 0.090 ms | **1.25× faster** (`checksum=1000`) |
+| 6G | `cache-key-compute` (200 5-ns `NamespaceKeys.compute` SHA-256 chains, 5 iters) | 9.305 ms | **4.527 ms** | 0.49× (opt headroom: `SourceDigestSpec` clones; `checksum=787431798600`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -837,8 +840,24 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 - **Regressions**: `stage6d_oracle.bb` (51 manifest + 14 local + 19 graph + 13 activation + 16 CLI, 0 diffs; manifest bench 1.773 ms vs 2.092 ms) and `stage6e1_oracle.bb` (28 git + 4 cache + rust-hit-blood-cache, 0 diffs; git-warm-hit 15.394 ms vs 20.181 ms = 1.31× faster).
 - **Benchmarks**: `resolve-warm-hit` **17.661 ms** vs 20.842 ms (**1.18× faster**, `checksum=1200`), `resolve-cold-graph` **12.288 ms** vs 16.794 ms (**1.37× faster**, `checksum=240`).
 
+## Stage 6G Details & Verification
+
+- **Files** (4,108 Blood LOC + 67 `bb` + 514 Rust oracle): `dependency_manifest.blood` (1,302), `cache_policy.blood` (408), `manifest_prefix.blood` (437), `compile_stats.blood` (525), `cache_key.blood` (867), `stage6g_tests.blood` (103), `stage6g_cli.blood` (466), `cli.blood` (+3: wired `stage6g-`), `scripts/stage6g_oracle.bb` (67), `examples/blood_stage6g_oracle.rs` (514). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Checks**: `blood check --all-errors` ok, `blood test` 130/130 passed (0 failed, 0 skipped, 0 refused), `blood lint` 0 findings, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum traps)**:
+  - `light_cljs.dependency_manifest.build`: 10,112 B / 2,528 insns / frame=2,112 B / spills=408 / traps=36 (bounds checks only)
+  - `light_cljs.cache_policy.evaluate`: 1,860 B / 465 insns / frame=224 B / spills=41 / traps=6 (arena OOM checks only)
+  - `light_cljs.cache_key.NamespaceKeys.next_on_manifest`: 0 nested-enum traps (inlined; `SourceDigestSpec`/drop opt headroom noted)
+- **Oracle (`stage6g_oracle.bb`)**: **4/4 PASS, 0 diffs**:
+  - `manifest` (58 lines, 1,268 B): `DependencyManifest.revise` (incl. `app.macros`, `clojure.string` rewrite, `app.extra`, `helper_inputs`, coarse edges, forward/reverse CSR rows, closures) + internal `ManifestPrefix` parity check (`push_analyzed`, `to_manifest`, `set_declarations`, `set_macros`, `pop`, `push_stored`).
+  - `policy` (16 lines, 956 B): all 5 `Bypass` reasons (`CacheOff`, `NoCache`, `AlwaysCompile`, `Blocked`, `NonCacheableInput`), shortest reverse-closure paths, `describe()`, `BlockerReach`, and `NamespaceMetadata.of_symbol`.
+  - `keys` (51 lines, 3,821 B): exact SHA-256 parity on `core_table` (721 `CoreFnId` rows), `empty_config`, `compiler_identity`, all 5 `FrontEndKey`s × 8 component digests, `mismatch()`, `emission_key()`, and `output_key()`.
+  - `stats` (153 lines, 3,345 B): exact `--stats` report formatting (round-half-to-even ms, pool utilization `{:.3}`, codec/keys/cache/output/memory/live counters, top-20 tie-break preserving source order).
+- **Benchmarks**: `policy-eval` **0.072 ms** vs 0.090 ms (**1.25× faster**, `checksum=1000`); `cache-key-compute` 9.305 ms vs 4.527 ms (0.49×, `checksum=787431798600`).
+- **Stage 6G lessons**: `namespace` and `requires` are reserved keywords in Blood (used `ns_name` and `reqs` fields; kept string literals like `"[macro-calls-by-namespace]"` untouched). Flattened `ExternalInput` (`ViewNamespaces`/`ViewDeclarations`/`ViewConfig`) to avoid nested enums. Built the shared cross-language fixture via public `DependencyManifest::revise` so zero Rust `src/` edits were needed.
+
 ## Remaining Work
 
-- Stage 6G: Compiler cache core (`dependency_manifest`, `cache_policy`, `manifest_prefix`, `compile_stats`, `cache_key`).
-- Stage 6H+: Artifact codec & store (`generated_names`, `namespace_artifact`, `artifact_codec`, `artifact_store`, `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`), and watch/server/REPL modes (`dev_session`, `dev_server`, `dev_watch`, `test_runner`).
+- Stage 6H: Artifact codec & store (`generated_names`, `namespace_artifact`, `artifact_codec`, `artifact_store`, `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`).
+- Stage 6I+: Watch/server/REPL/test modes (`dev_session`, `dev_server`, `dev_watch`, `dev_nrepl`, `dev_repl`, `eval_session`, `test_runner`).
 - Stage 7E+: Remaining `crates/bbp-vm` (bytecode interpreter, builtins, GC, ARM64 JIT, snapshot/fork, direct session — ~102.5k Rust LOC), replacing any temporary Stage 6 FFI bridge.

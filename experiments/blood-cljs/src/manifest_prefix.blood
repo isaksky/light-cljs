@@ -1,0 +1,437 @@
+namespace light_cljs.manifest_prefix
+
+// Port of `src/manifest_prefix.rs`: incremental ns_name dependency records.
+
+@derive(Eq, Show)
+pub struct StoredDependency {
+    pub ns_name: str
+    pub kinds: u8
+}
+
+pub struct ManifestFields {
+    pub dependencies: Vec<StoredDependency>
+    pub coarse: bool
+    pub declarations: Option<light_cljs.dependency_manifest.DeclarationView>
+    pub absent: Vec<str>
+    pub inputs: Vec<light_cljs.dependency_manifest.ExternalInput>
+}
+
+pub struct ManifestPrefix {
+    pub namespaces: Vec<light_cljs.dependency_manifest.NamespaceRecord>
+    pub rows: Vec<Vec<(light_cljs.dependency_manifest.NamespaceId, light_cljs.dependency_manifest.EdgeKinds)>>
+    pub macros: Vec<bool>
+    pub lookups: Vec<light_cljs.dependency_manifest.Lookup>
+    pub inputs: Vec<light_cljs.dependency_manifest.ExternalInput>
+    interned: Map<light_cljs.dependency_manifest.ExternalInput, u32>
+    ids: Map<str, u32>
+    helper_inputs: Vec<(Vec<u32>, light_cljs.dependency_manifest.InputId)>
+}
+
+pub fn ManifestPrefix.new() -> ManifestPrefix {
+    ManifestPrefix {
+        namespaces: []
+        rows: []
+        macros: []
+        lookups: []
+        inputs: []
+        interned: Map.new()
+        ids: Map.new()
+        helper_inputs: []
+    }
+}
+
+pub fn ManifestPrefix.len(p: ManifestPrefix) -> u64 { p.namespaces.len() }
+pub fn ManifestPrefix.is_empty(p: ManifestPrefix) -> bool { p.namespaces.is_empty() }
+
+pub fn ManifestPrefix.id(p: ManifestPrefix, name: str) -> Option<light_cljs.dependency_manifest.NamespaceId> {
+    match p.ids.lookup(name) {
+        .Some(idx) => .Some(light_cljs.dependency_manifest.NamespaceId { index: idx })
+        .None => .None
+    }
+}
+
+pub fn ManifestPrefix.record_view(p: ManifestPrefix, id: light_cljs.dependency_manifest.NamespaceId) -> view light_cljs.dependency_manifest.NamespaceRecord {
+    p.namespaces[id.index.to_u64()]
+}
+
+pub fn ManifestPrefix.lookup_view(p: ManifestPrefix, id: light_cljs.dependency_manifest.LookupId) -> view light_cljs.dependency_manifest.Lookup {
+    p.lookups[id.index.to_u64()]
+}
+
+pub fn ManifestPrefix.input_view(p: ManifestPrefix, id: light_cljs.dependency_manifest.InputId) -> view light_cljs.dependency_manifest.ExternalInput {
+    p.inputs[id.index.to_u64()]
+}
+
+pub fn ManifestPrefix.dependency_row(
+    p: ManifestPrefix,
+    id: light_cljs.dependency_manifest.NamespaceId
+) -> Vec<(light_cljs.dependency_manifest.NamespaceId, light_cljs.dependency_manifest.EdgeKinds)> {
+    let idx = id.index.to_u64()
+    let row = p.rows[idx]
+    let is_coarse = p.namespaces[idx].coarse
+    let out: Vec<(light_cljs.dependency_manifest.NamespaceId, light_cljs.dependency_manifest.EdgeKinds)> = Vec.with_capacity(row.len())
+    for i in 0..row.len() {
+        let (target, kinds) = row[i]
+        let eff = if is_coarse {
+            kinds.bitor(light_cljs.dependency_manifest.EdgeKinds.coarse())
+        } else {
+            kinds
+        }
+        out.push((target, eff))
+    }
+    move out
+}
+
+priv fn intern_input(mut p: ManifestPrefix, move inp: light_cljs.dependency_manifest.ExternalInput) -> light_cljs.dependency_manifest.InputId {
+    match p.interned.lookup(inp) {
+        .Some(id) => light_cljs.dependency_manifest.InputId { index: id }
+        .None => {
+            let id = p.inputs.len().to_u32()
+            p.interned.insert(inp.clone_input(), id)
+            p.inputs.push(move inp)
+            light_cljs.dependency_manifest.InputId { index: id }
+        }
+    }
+}
+
+priv fn merge_ns_edges(
+    mut row: Vec<(light_cljs.dependency_manifest.NamespaceId, light_cljs.dependency_manifest.EdgeKinds)>
+) {
+    if row.len() <= 1 { return }
+    row.sort_by({ a, b =>
+        if a.0.index < b.0.index { .Less }
+        else if a.0.index > b.0.index { .Greater }
+        else { .Equal }
+    })
+    let write: u64 = 0
+    for read in 1..row.len() {
+        if row[read].0.index == row[write].0.index {
+            row[write] = (row[write].0, row[write].1.bitor(row[read].1))
+        } else {
+            write += 1
+            row[write] = row[read]
+        }
+    }
+    let keep = write + 1
+    while row.len() > keep {
+        let popped = try row.pop()
+        assert popped.is_ok()
+    }
+}
+
+priv fn sort_dedup_strs(mut xs: Vec<str>) {
+    if xs.len() <= 1 { return }
+    xs.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    let write: u64 = 0
+    for read in 1..xs.len() {
+        if xs[read] != xs[write] {
+            write += 1
+            xs[write] = xs[read].clone()
+        }
+    }
+    let keep = write + 1
+    while xs.len() > keep {
+        let popped = try xs.pop()
+        assert popped.is_ok()
+    }
+}
+
+priv fn clone_opt_half(h: Option<light_cljs.dependency_manifest.CompileHalfIdentity>) -> Option<light_cljs.dependency_manifest.CompileHalfIdentity> {
+    match h {
+        .Some(v) => .Some(v.clone_half())
+        .None => .None
+    }
+}
+
+priv fn loaded(
+    mut p: ManifestPrefix,
+    loader: light_cljs.dependency_manifest.LoaderRecord
+) -> (
+    light_cljs.dependency_manifest.NamespaceRecord,
+    Vec<(light_cljs.dependency_manifest.NamespaceId, light_cljs.dependency_manifest.EdgeKinds)>
+) {
+    let have = p.lookups.len()
+    for i in have..loader.lookups.len() {
+        p.lookups.push(loader.lookups[i].clone_lookup())
+    }
+    let id = p.namespaces.len()
+    let src = loader.sources[id]
+    let rows: Vec<(light_cljs.dependency_manifest.NamespaceId, light_cljs.dependency_manifest.EdgeKinds)> = []
+    let reqs: Vec<light_cljs.dependency_manifest.RequireRecord> = Vec.with_capacity(src.reqs.len())
+    for ri in 0..src.reqs.len() {
+        let rq = src.reqs[ri]
+        let target: light_cljs.dependency_manifest.RequireTarget = if rq.target == "cljs.core" || rq.target == "clojure.core" {
+            .Core
+        } else if p.ids.lookup(rq.target) is .Some(tid) {
+            let bits = light_cljs.dependency_manifest.EDGE_RUNTIME | (if p.macros[tid.to_u64()] { light_cljs.dependency_manifest.EDGE_MACRO_PROVIDER } else { 0 })
+            rows.push((light_cljs.dependency_manifest.NamespaceId { index: tid }, light_cljs.dependency_manifest.EdgeKinds { bits }))
+            .Namespace(tid)
+        } else {
+            .Host
+        }
+        let ls: Vec<light_cljs.dependency_manifest.LookupId> = Vec.with_capacity(rq.lookups.len())
+        for li in 0..rq.lookups.len() { ls.push(rq.lookups[li]) }
+        reqs.push(light_cljs.dependency_manifest.RequireRecord {
+            written: rq.written.clone()
+            target
+            form: rq.form
+            lookups: move ls
+        })
+    }
+    let rec = light_cljs.dependency_manifest.NamespaceRecord {
+        name: src.name.clone()
+        source: light_cljs.dependency_manifest.SourceIdentity {
+            file: src.file.clone()
+            kind: src.kind
+            origin: src.origin
+            lookup: src.lookup
+            compile_half: clone_opt_half(src.compile_half)
+        }
+        reqs: move reqs
+        absent: []
+        coarse: false
+        declarations: .None
+        external_inputs: []
+    }
+    (move rec, move rows)
+}
+
+priv fn append_rec(
+    mut p: ManifestPrefix,
+    move rec: light_cljs.dependency_manifest.NamespaceRecord,
+    move rows: Vec<(light_cljs.dependency_manifest.NamespaceId, light_cljs.dependency_manifest.EdgeKinds)>,
+    macros: bool
+) -> light_cljs.dependency_manifest.NamespaceId {
+    merge_ns_edges(mut rows)
+    let id = light_cljs.dependency_manifest.NamespaceId { index: p.namespaces.len().to_u32() }
+    p.ids.insert(rec.name.clone(), id.index)
+    p.namespaces.push(move rec)
+    p.rows.push(move rows)
+    p.macros.push(macros)
+    id
+}
+
+pub fn ManifestPrefix.push_stored(
+    mut p: ManifestPrefix,
+    loader: light_cljs.dependency_manifest.LoaderRecord,
+    fields: ManifestFields,
+    macros: bool
+) -> light_cljs.dependency_manifest.NamespaceId {
+    let (rec, _unused) = loaded(mut p, loader)
+    let rows: Vec<(light_cljs.dependency_manifest.NamespaceId, light_cljs.dependency_manifest.EdgeKinds)> = Vec.with_capacity(fields.dependencies.len())
+    for i in 0..fields.dependencies.len() {
+        let dep = fields.dependencies[i]
+        let bits = dep.kinds & (0xff ^ light_cljs.dependency_manifest.EDGE_LAZY)
+        if bits == 0 { continue }
+        if p.ids.lookup(dep.ns_name) is .Some(tid) {
+            rows.push((light_cljs.dependency_manifest.NamespaceId { index: tid }, light_cljs.dependency_manifest.EdgeKinds { bits }))
+        }
+    }
+    rec.coarse = fields.coarse
+    rec.declarations = match fields.declarations {
+        .Some(v) => .Some(v.clone_view())
+        .None => .None
+    }
+    let abs: Vec<str> = Vec.with_capacity(fields.absent.len())
+    for i in 0..fields.absent.len() { abs.push(fields.absent[i].clone()) }
+    rec.absent = move abs
+    let inps: Vec<light_cljs.dependency_manifest.InputId> = Vec.with_capacity(fields.inputs.len())
+    for i in 0..fields.inputs.len() {
+        inps.push(intern_input(mut p, fields.inputs[i].clone_input()))
+    }
+    rec.external_inputs = move inps
+    append_rec(mut p, move rec, move rows, macros)
+}
+
+priv fn reached_exact(
+    p: ManifestPrefix,
+    rows: [(light_cljs.dependency_manifest.NamespaceId, light_cljs.dependency_manifest.EdgeKinds)],
+    id: u64
+) -> Vec<bool> {
+    let reached: Vec<bool> = Vec.with_capacity(id + 1)
+    for _ in 0..(id + 1) { reached.push(false) }
+    reached[id] = true
+    let stack: Vec<u32> = []
+    let exact = light_cljs.dependency_manifest.EdgeKinds { bits: light_cljs.dependency_manifest.EDGE_COMPILATION & (0xff ^ light_cljs.dependency_manifest.EDGE_COARSE) }
+    for i in 0..rows.len() {
+        let (target, kinds) = rows[i]
+        let ti = target.index.to_u64()
+        if kinds.intersects(exact) && !reached[ti] {
+            reached[ti] = true
+            stack.push(target.index)
+        }
+    }
+    while !stack.is_empty() {
+        let next = stack.pop() catch { NotFound { .. } => break }
+        let nrow = p.rows[next.to_u64()]
+        for i in 0..nrow.len() {
+            let (target, kinds) = nrow[i]
+            let ti = target.index.to_u64()
+            if kinds.intersects(exact) && !reached[ti] {
+                reached[ti] = true
+                stack.push(target.index)
+            }
+        }
+    }
+    move reached
+}
+
+pub fn ManifestPrefix.push_analyzed(
+    mut p: ManifestPrefix,
+    loader: light_cljs.dependency_manifest.LoaderRecord,
+    log: light_cljs.dependency_manifest.ObservationLog,
+    program_namespaces: [str],
+    macros: bool
+) -> light_cljs.dependency_manifest.NamespaceId {
+    let (rec, rows) = loaded(mut p, loader)
+    let id = p.namespaces.len().to_u32()
+    let id_u = id.to_u64()
+    let absent: Vec<str> = []
+    for i in 0..log.loaded.len() {
+        let (obs, pos) = log.loaded[i]
+        if obs != id { continue }
+        let pi = pos.to_u64()
+        if pi < program_namespaces.len() {
+            if p.ids.lookup(program_namespaces[pi]) is .Some(obs_id) {
+                if obs_id < id {
+                    rows.push((light_cljs.dependency_manifest.NamespaceId { index: obs_id }, light_cljs.dependency_manifest.EdgeKinds.observed()))
+                }
+            }
+        }
+    }
+    for i in 0..log.named.len() {
+        let (obs, observed, kinds) = log.named[i]
+        if obs != id { continue }
+        match p.ids.lookup(observed) {
+            .Some(tid) => rows.push((light_cljs.dependency_manifest.NamespaceId { index: tid }, light_cljs.dependency_manifest.EdgeKinds { bits: kinds.bits | light_cljs.dependency_manifest.EDGE_OBSERVED }))
+            .None => {
+                if observed != rec.name {
+                    absent.push(observed.clone())
+                }
+            }
+        }
+    }
+    for i in 0..log.absent.len() {
+        let (obs, name) = log.absent[i]
+        if obs == id {
+            absent.push(name.clone())
+        }
+    }
+    let is_coarse = for i in 0..log.executes.len() {
+        if log.executes[i] == id { break true }
+    } else { false }
+    merge_ns_edges(mut rows)
+    let helper_sources = light_cljs.dependency_manifest.EDGE_RUNTIME | light_cljs.dependency_manifest.EDGE_OBSERVED
+    let helpers: Vec<(light_cljs.dependency_manifest.NamespaceId, light_cljs.dependency_manifest.EdgeKinds)> = []
+    for i in 0..rows.len() {
+        let (prov, kinds) = rows[i]
+        if kinds.contains(light_cljs.dependency_manifest.EdgeKinds.macro_provider()) {
+            let prow = p.rows[prov.index.to_u64()]
+            for k in 0..prow.len() {
+                let (t, tk) = prow[k]
+                if (tk.bits & helper_sources) != 0 {
+                    helpers.push((t, light_cljs.dependency_manifest.EdgeKinds.helper()))
+                }
+            }
+        }
+    }
+    for k in 0..helpers.len() { rows.push(helpers[k]) }
+    if is_coarse { rec.coarse = true }
+    merge_ns_edges(mut rows)
+    sort_dedup_strs(mut absent)
+    rec.absent = move absent
+
+    let inps: Vec<light_cljs.dependency_manifest.InputId> = []
+    if log.configuration is .Some(sha256) {
+        inps.push(intern_input(mut p, .Configuration { sha256 }))
+    }
+    for i in 0..log.inputs.len() {
+        let ir = log.inputs[i]
+        if ir.own != id { continue }
+        let iid = intern_input(mut p, ir.input.clone_input())
+        inps.push(iid)
+        let hs: Vec<u32> = []
+        for hi in 0..ir.helpers.len() {
+            if ir.helpers[hi] != ir.own { hs.push(ir.helpers[hi]) }
+        }
+        if !hs.is_empty() {
+            p.helper_inputs.push((move hs, iid))
+        }
+    }
+    if !p.helper_inputs.is_empty() {
+        let reached = reached_exact(p, rows.view_of(), id_u)
+        for hi in 0..p.helper_inputs.len() {
+            let sources = p.helper_inputs[hi].0
+            let hit = for si in 0..sources.len() {
+                let s = sources[si].to_u64()
+                if s < reached.len() && reached[s] {
+                    break true
+                }
+            } else { false }
+            if hit { inps.push(p.helper_inputs[hi].1) }
+        }
+    }
+    light_cljs.dependency_manifest.sort_dedup_input_ids(mut inps)
+    rec.external_inputs = move inps
+    append_rec(mut p, move rec, move rows, macros)
+}
+
+pub fn ManifestPrefix.to_manifest(p: ManifestPrefix, lazy: [(u32, str)]) -> light_cljs.dependency_manifest.DependencyManifest {
+    let count = p.namespaces.len()
+    let ns_copy: Vec<light_cljs.dependency_manifest.NamespaceRecord> = Vec.with_capacity(count)
+    for i in 0..count { ns_copy.push(p.namespaces[i].clone_record()) }
+    let lk_copy: Vec<light_cljs.dependency_manifest.Lookup> = Vec.with_capacity(p.lookups.len())
+    for i in 0..p.lookups.len() { lk_copy.push(p.lookups[i].clone_lookup()) }
+    let in_copy: Vec<light_cljs.dependency_manifest.ExternalInput> = Vec.with_capacity(p.inputs.len())
+    for i in 0..p.inputs.len() { in_copy.push(p.inputs[i].clone_input()) }
+    let rows: Vec<Vec<(u32, light_cljs.dependency_manifest.EdgeKinds)>> = Vec.with_capacity(count)
+    for id in 0..count {
+        let row = p.rows[id]
+        if !p.namespaces[id].coarse {
+            let out: Vec<(u32, light_cljs.dependency_manifest.EdgeKinds)> = Vec.with_capacity(row.len())
+            for j in 0..row.len() { out.push((row[j].0.index, row[j].1)) }
+            rows.push(move out)
+        } else {
+            let out: Vec<(u32, light_cljs.dependency_manifest.EdgeKinds)> = Vec.with_capacity(id)
+            let ei: u64 = 0
+            for at in 0..id {
+                let bits = light_cljs.dependency_manifest.EDGE_COARSE
+                if ei < row.len() && row[ei].0.index.to_u64() == at {
+                    bits |= row[ei].1.bits
+                    ei += 1
+                }
+                out.push((at.to_u32(), light_cljs.dependency_manifest.EdgeKinds { bits }))
+            }
+            while ei < row.len() {
+                out.push((row[ei].0.index, row[ei].1))
+                ei += 1
+            }
+            rows.push(move out)
+        }
+    }
+    light_cljs.dependency_manifest.from_rows(move ns_copy, move lk_copy, move in_copy, move rows, lazy, p.helper_inputs.view_of())
+}
+
+pub fn ManifestPrefix.set_declarations(
+    mut p: ManifestPrefix,
+    id: light_cljs.dependency_manifest.NamespaceId,
+    move declarations: Option<light_cljs.dependency_manifest.DeclarationView>
+) {
+    p.namespaces[id.index.to_u64()].declarations = move declarations
+}
+
+pub fn ManifestPrefix.set_macros(mut p: ManifestPrefix, id: light_cljs.dependency_manifest.NamespaceId, macros: bool) {
+    p.macros[id.index.to_u64()] = macros
+}
+
+pub fn ManifestPrefix.pop(mut p: ManifestPrefix) {
+    if p.namespaces.is_empty() { return }
+    let popped_ns = try p.namespaces.pop()
+    if popped_ns is .Ok(rec) {
+        let _ = p.ids.remove(rec.name)
+    }
+    let popped_r = try p.rows.pop()
+    assert popped_r.is_ok()
+    let popped_m = try p.macros.pop()
+    assert popped_m.is_ok()
+}
