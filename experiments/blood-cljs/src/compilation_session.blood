@@ -22,6 +22,25 @@ pub fn CompilationSession.new(slots: light_cljs.scheduler.Slots) -> CompilationS
     }
 }
 
+pub fn CompilationSession.with_bbps_engine(slots: light_cljs.scheduler.Slots, max_engine_workers: u64) -> CompilationSession {
+    let policy = PoolPolicy {
+        workers: slots.workers()
+        engines: if max_engine_workers == 0 { .None } else { .Capped(max_engine_workers) }
+        memory_limit_bytes: 256u64 << 20
+    }
+    let caps = EngineWorkerCapabilities.with_bbps_fork(policy, max_engine_workers)
+    CompilationSession {
+        policy
+        caps
+        catalog: SharedCatalog.new()
+        engine_snapshot: EngineSnapshot.empty(0)
+    }
+}
+
+pub fn CompilationSession.publish_engine_snapshot(mut s: CompilationSession, move snap: EngineSnapshot) {
+    s.engine_snapshot = move snap
+}
+
 /// Number of engine-enabled worker isolates admitted by policy and capabilities.
 /// Returns `0` while Track 1 BBPS v1 snapshot/fork is not yet enabled.
 pub fn CompilationSession.engine_worker_count(s: CompilationSession) -> u64 {

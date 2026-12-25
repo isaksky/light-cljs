@@ -303,10 +303,11 @@ priv fn EvalSession.run_unit_js(
     .Ok(ValueHandle { id, session_id: s.identity })
 }
 
-pub fn EvalSession.new_with_id(
-    move opts: EvalOptions
-    identity: u64
-) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> {
+pub struct EvalRuntimeSnapshot {
+    pub snap: bbp.vm.snapshot.VmSnapshot
+}
+
+priv fn boot_base_eval_vm() -> Result<bbp.vm.eval_core.SessionVm, light_cljs.eval_compiler.EvalDiagnostic> {
     let vm = bbp.vm.eval_core.SessionVm.new()
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
     let boot = "globalThis.__lightRt = $rt_src; globalThis.__lightRuntime = globalThis.__lightRt; null;"
@@ -314,26 +315,13 @@ pub fn EvalSession.new_with_id(
     if r0.status != .Returned {
         return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(vm, r0)))
     }
-    vm.install_repl_io()
-    let p = opts.print
-    let args_js = js_str_array(opts.arguments.view_of())
-    let ns_lit = js_str(opts.ns_name)
     let init_b = std.bytes.Bytes.new()
     init_b.push_str(r"if (!globalThis.__lightApplicationRoots$LKEY) globalThis.__lightApplicationRoots$LKEY = Object.create(null); ")
     init_b.push_str(r"const rt = globalThis.__lightRt; const c = rt.core; ")
-    init_b.push_str(r"c.printFn = globalThis.__lightHostWriteOut; ")
-    init_b.push_str(r"c.printErrFn = globalThis.__lightHostWriteErr; ")
-    init_b.push_str("c.printReadably = ${bool_js(p.readably)}; ")
-    init_b.push_str("c.printNewline = ${bool_js(p.newline)}; ")
-    init_b.push_str("c.printLength = ${opt_u64_js(p.length)}; ")
-    init_b.push_str("c.printLevel = ${opt_u64_js(p.level)}; ")
-    init_b.push_str("c.printNamespaceMaps = ${bool_js(p.namespace_maps)}; ")
-    init_b.push_str("c.printMeta = ${bool_js(p.meta)}; ")
-    init_b.push_str("c.printDup = ${bool_js(p.dup)}; ")
-    init_b.push_str("c.flushOnNewline = ${bool_js(p.flush_on_newline)}; ")
-    init_b.push_str("c.assertions = ${bool_js(opts.assertions)}; ")
-    init_b.push_str("c.commandLineArgs = rt.listFromArray($args_js); ")
-    init_b.push_str("c.currentNs = c.createNs(rt.symbol(null, $ns_lit)); ")
+    init_b.push_str(r"c.printReadably = true; c.printNewline = true; c.printLength = null; c.printLevel = null; ")
+    init_b.push_str(r"c.printNamespaceMaps = false; c.printMeta = false; c.printDup = false; c.flushOnNewline = true; ")
+    init_b.push_str(r"c.assertions = true; c.commandLineArgs = rt.listFromArray([]); ")
+    init_b.push_str(r"c.currentNs = c.createNs(rt.symbol(null, 'cljs.user')); ")
     init_b.push_str(r"globalThis.__lightFileStack = []; ")
     init_b.push_str(r"c.loadFile = (path) => { if (globalThis.__lightFileStack.includes(path)) { throw new Error('file load cycle: ' + globalThis.__lightFileStack.join(' -> ') + ' -> ' + path); } throw new Error('load-file from runtime requires host callback'); }; ")
     init_b.push_str(r"globalThis.console = { log: (...a) => { globalThis.__lightHostWriteOut(a.map(v => String(v)).join(' ') + '\n'); }, info: (...a) => { globalThis.__lightHostWriteOut(a.map(v => String(v)).join(' ') + '\n'); }, warn: (...a) => { globalThis.__lightHostWriteErr(a.map(v => String(v)).join(' ') + '\n'); }, error: (...a) => { globalThis.__lightHostWriteErr(a.map(v => String(v)).join(' ') + '\n'); } }; ")
@@ -358,6 +346,39 @@ pub fn EvalSession.new_with_id(
     init_b.push_str("null;")
     let init_js = init_b.to_str() ?? "null;"
     let r1 = vm.eval_script(init_js, FORM_STEP_LIMIT)
+    if r1.status != .Returned {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(vm, r1)))
+    }
+    .Ok(move vm)
+}
+
+priv fn finalize_eval_session(
+    move vm: bbp.vm.eval_core.SessionVm
+    move opts: EvalOptions
+    identity: u64
+) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> {
+    vm.install_repl_io()
+    let p = opts.print
+    let args_js = js_str_array(opts.arguments.view_of())
+    let ns_lit = js_str(opts.ns_name)
+    let cfg_b = std.bytes.Bytes.new()
+    cfg_b.push_str(r"(() => { const rt = globalThis.__lightRt; const c = rt.core; ")
+    cfg_b.push_str(r"c.printFn = globalThis.__lightHostWriteOut; ")
+    cfg_b.push_str(r"c.printErrFn = globalThis.__lightHostWriteErr; ")
+    cfg_b.push_str("c.printReadably = ${bool_js(p.readably)}; ")
+    cfg_b.push_str("c.printNewline = ${bool_js(p.newline)}; ")
+    cfg_b.push_str("c.printLength = ${opt_u64_js(p.length)}; ")
+    cfg_b.push_str("c.printLevel = ${opt_u64_js(p.level)}; ")
+    cfg_b.push_str("c.printNamespaceMaps = ${bool_js(p.namespace_maps)}; ")
+    cfg_b.push_str("c.printMeta = ${bool_js(p.meta)}; ")
+    cfg_b.push_str("c.printDup = ${bool_js(p.dup)}; ")
+    cfg_b.push_str("c.flushOnNewline = ${bool_js(p.flush_on_newline)}; ")
+    cfg_b.push_str("c.assertions = ${bool_js(opts.assertions)}; ")
+    cfg_b.push_str("c.commandLineArgs = rt.listFromArray($args_js); ")
+    cfg_b.push_str("c.currentNs = c.createNs(rt.symbol(null, $ns_lit)); ")
+    cfg_b.push_str("return null; })();")
+    let cfg_js = cfg_b.to_str() ?? "null;"
+    let r1 = vm.eval_script(cfg_js, FORM_STEP_LIMIT)
     if r1.status != .Returned {
         return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(vm, r1)))
     }
@@ -388,12 +409,107 @@ pub fn EvalSession.new_with_id(
     })
 }
 
+pub fn EvalSession.new_with_id(
+    move opts: EvalOptions
+    identity: u64
+) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> {
+    let vm = boot_base_eval_vm()?
+    finalize_eval_session(move vm, move opts, identity)
+}
+
+pub fn EvalSession.capture_base_snapshot() -> Result<EvalRuntimeSnapshot, light_cljs.eval_compiler.EvalDiagnostic> {
+    let vm = boot_base_eval_vm()?
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(vm, mut ctrl) else {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("eval base snapshot capture failed: ${ctrl.error}"))
+    }
+    .Ok(EvalRuntimeSnapshot { snap: move snap })
+}
+
+pub fn EvalSession.from_snapshot(
+    snap: EvalRuntimeSnapshot
+    move opts: EvalOptions
+    identity: u64
+) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> {
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(vm) = bbp.vm.snapshot.fork(snap.snap, mut ctrl) else {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("eval base snapshot fork failed: ${ctrl.error}"))
+    }
+    finalize_eval_session(move vm, move opts, identity)
+}
+
+pub fn EvalSession.from_bbps_bytes(
+    bytes: [u8]
+    move opts: EvalOptions
+    identity: u64
+) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> {
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(vm) = bbp.vm.service_image.install_image(bytes, mut ctrl) else {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("eval BBPS install failed: ${ctrl.error}"))
+    }
+    finalize_eval_session(move vm, move opts, identity)
+}
+
+priv fn load_or_build_eval_snapshot() -> Result<EvalRuntimeSnapshot, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let key = bbp.vm.runtime_cache.cache_key_hex("es-v1", rt_src, "eval-base-v1")
+    if bbp.vm.runtime_cache.load_cached_image("es-v1", key) is .Some(bytes) {
+        let ctrl = bbp.vm.snapshot.SnapControl.default()
+        if bbp.vm.service_image.decode(bytes, mut ctrl) is .Some(snap) {
+            return .Ok(EvalRuntimeSnapshot { snap: move snap })
+        }
+    }
+    let base = EvalSession.capture_base_snapshot()?
+    let img = bbp.vm.service_image.encode(base.snap)
+    let _ = bbp.vm.runtime_cache.save_cached_image("es-v1", key, img)
+    .Ok(move base)
+}
+
+pub fn EvalSession.new_cached_with_id(
+    move opts: EvalOptions
+    identity: u64
+) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let key = bbp.vm.runtime_cache.cache_key_hex("es-v1", rt_src, "eval-base-v1")
+    if bbp.vm.runtime_cache.load_cached_image("es-v1", key) is .Some(bytes) {
+        let opts_try = opts.clone_options()
+        if EvalSession.from_bbps_bytes(bytes, move opts_try, identity) is .Ok(s) {
+            return .Ok(move s)
+        }
+    }
+    let vm = boot_base_eval_vm()?
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
+        let img = bbp.vm.service_image.encode(snap)
+        let _ = bbp.vm.runtime_cache.save_cached_image("es-v1", key, img)
+    }
+    finalize_eval_session(move vm, move opts, identity)
+}
+
+pub fn EvalSession.new_cached(move opts: EvalOptions) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
+    EvalSession.new_cached_with_id(move opts, 1)
+}
+
 pub fn EvalSession.new(move opts: EvalOptions) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> {
     EvalSession.new_with_id(move opts, 1)
 }
 
 pub fn EvalSession.fresh_session(s: EvalSession) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> {
     EvalSession.new_with_id(s.options.clone_options(), s.identity + 1)
+}
+
+pub fn EvalSession.reset_from_snapshot(mut s: EvalSession, base: EvalRuntimeSnapshot) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
+    let fresh = EvalSession.from_snapshot(base, s.options.clone_options(), s.identity + 1)?
+    s.vm = move fresh.vm
+    s.dev = move fresh.dev
+    s.identity = fresh.identity
+    s.file_loading = []
+    s.rejections = []
+    s.warnings = []
+    s.output_bytes = 0
+    s.stdout_buf = []
+    s.stderr_buf = []
+    .Ok(())
 }
 
 pub fn EvalSession.reset(mut s: EvalSession) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
@@ -946,7 +1062,7 @@ priv fn write_line(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('\n')
 }
 
-pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if args.len() < 3 {
         std.sys.Stdio.eprintln("usage: --engine __stage6_dev4_oracle <case_dir> [--bench <iters>]")
         return 2
@@ -961,7 +1077,7 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
 
     if bench_iters > 0 {
         let bo = EvalOptions.default_options()
-        let bs = match EvalSession.new(move bo) {
+        let bs = match EvalSession.new_cached(move bo) {
             .Ok(s) => move s
             .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
         }
@@ -982,10 +1098,15 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
         return try { std.sys.Stdio.write_out(out)?; 0 } catch { std.sys.IoError { .. } => 1 }
     }
 
+    let base_snap = match load_or_build_eval_snapshot() {
+        .Ok(b) => move b
+        .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
+    }
+
     let opts = EvalOptions.default_options()
     opts.roots = [case_dir.clone()]
     opts.has_provider = true
-    let s = match EvalSession.new(move opts) {
+    let s = match EvalSession.from_snapshot(base_snap, move opts, 1) {
         .Ok(x) => move x
         .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
     }
@@ -1025,7 +1146,7 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     // 4. policy_deny
     let po = EvalOptions.default_options()
     po.policy.deny_name(.Some("clojure.core"), "inc")
-    let ps = match EvalSession.new(move po) {
+    let ps = match EvalSession.from_snapshot(base_snap, move po, 1) {
         .Ok(x) => move x
         .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
     }
@@ -1088,7 +1209,7 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
                 .Ok(r) => s.print(r.value).ok() ?? "ERR"
                 .Err(e) => "ERR:${e.message}"
             }
-            let s2 = match s.fresh_session() {
+            let s2 = match EvalSession.from_snapshot(base_snap, s.options.clone_options(), s.identity + 1) {
                 .Ok(x) => move x
                 .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
             }
@@ -1120,7 +1241,7 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     // 11. print_opts
     let pr_opts = EvalOptions.default_options()
     pr_opts.print.length = .Some(2)
-    let pr_s = match EvalSession.new(move pr_opts) {
+    let pr_s = match EvalSession.from_snapshot(base_snap, move pr_opts, 1) {
         .Ok(x) => move x
         .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
     }
@@ -1133,7 +1254,7 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     // 12. source_limit
     let sl_opts = EvalOptions.default_options()
     sl_opts.max_source_bytes = 4
-    let sl_s = match EvalSession.new(move sl_opts) {
+    let sl_s = match EvalSession.from_snapshot(base_snap, move sl_opts, 1) {
         .Ok(x) => move x
         .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
     }
@@ -1146,7 +1267,7 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     // 13. output_limit
     let ol_opts = EvalOptions.default_options()
     ol_opts.max_output_bytes = 4
-    let ol_s = match EvalSession.new(move ol_opts) {
+    let ol_s = match EvalSession.from_snapshot(base_snap, move ol_opts, 1) {
         .Ok(x) => move x
         .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
     }
@@ -1181,7 +1302,7 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     // 17. rej_report & 18. rej_fail
     let rr_opts = EvalOptions.default_options()
     rr_opts.unhandled_rejections = .Report
-    let rr_s = match EvalSession.new(move rr_opts) {
+    let rr_s = match EvalSession.from_snapshot(base_snap, move rr_opts, 1) {
         .Ok(x) => move x
         .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
     }
@@ -1193,7 +1314,7 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
 
     let rf_opts = EvalOptions.default_options()
     rf_opts.unhandled_rejections = .Fail
-    let rf_s = match EvalSession.new(move rf_opts) {
+    let rf_s = match EvalSession.from_snapshot(base_snap, move rf_opts, 1) {
         .Ok(x) => move x
         .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
     }
@@ -1206,7 +1327,7 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     // 19. warnings
     let w_opts = EvalOptions.default_options()
     w_opts.warning_mode = true
-    let w_s = match EvalSession.new(move w_opts) {
+    let w_s = match EvalSession.from_snapshot(base_snap, move w_opts, 1) {
         .Ok(x) => move x
         .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
     }
@@ -1236,7 +1357,7 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     write_line(mut out, "macroexpand=$me_ok")
 
     // 21. reset_fresh
-    let rf_a: u8 = if s.reset().is_ok() { 1 } else { 0 }
+    let rf_a: u8 = if s.reset_from_snapshot(base_snap).is_ok() { 1 } else { 0 }
     let rf_b: u8 = if s.eval_string("custom").is_err() { 1 } else { 0 }
     write_line(mut out, "reset_fresh=$rf_a,$rf_b")
 

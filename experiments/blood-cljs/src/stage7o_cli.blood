@@ -96,10 +96,10 @@ priv fn cmd_boot() -> u8 needs { std.sys.Stdio } {
     write_stdout(out)
 }
 
-priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+priv fn cmd_bench() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     let opts = light_cljs.eval_cli.EvalCliOptions.new(true)
-    let .Ok(s) = light_cljs.repl_session.ReplSession.new(opts, []) else {
+    let .Ok(s) = light_cljs.repl_session.ReplSession.new_cached(opts, []) else {
         std.sys.Stdio.eprintln("failed to boot ReplSession")
         return 1
     }
@@ -121,7 +121,7 @@ priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     write_stdout(out)
 }
 
-pub fn run_stage7o_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+pub fn run_stage7o_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     let cmd = args[0].clone()
     if cmd == "stage7o-boot" { return cmd_boot() }
     if cmd == "stage7o-bench" { return cmd_bench() }

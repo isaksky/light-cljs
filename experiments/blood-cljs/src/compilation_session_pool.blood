@@ -35,6 +35,27 @@ pub fn EngineSnapshot.empty(macro_version: u64) -> EngineSnapshot {
     }
 }
 
+pub fn EngineSnapshot.from_macro_host(
+    mut mh: light_cljs.macro_host.MacroHost
+    macro_version: u64
+    prefix_cursor: u64
+    prefix_bundles: u64
+    prefix_env_bundles: u64
+) -> Result<EngineSnapshot, str> {
+    let bbps_image = mh.snapshot_bbps()?
+    let known_macros = mh.clone_known_macros()
+    let config_entries = mh.config_pairs()
+    .Ok(EngineSnapshot {
+        bbps_image: move bbps_image
+        macro_version
+        known_macros: move known_macros
+        config_entries: move config_entries
+        prefix_cursor
+        prefix_bundles
+        prefix_env_bundles
+    })
+}
+
 @derive(Copy, Eq, Show)
 pub struct EngineWorkerCapabilities {
     pub bbps_fork_available: bool
@@ -50,13 +71,21 @@ pub fn EngineWorkerCapabilities.plain_only(policy: PoolPolicy) -> EngineWorkerCa
     }
 }
 
-@derive(Copy)
+pub fn EngineWorkerCapabilities.with_bbps_fork(policy: PoolPolicy, max_engine_workers: u64) -> EngineWorkerCapabilities {
+    EngineWorkerCapabilities {
+        bbps_fork_available: true
+        max_engine_workers
+        memory_limit_bytes: policy.memory_limit_bytes
+    }
+}
+
 pub struct EngineWorkerSlot {
     pub slot_id: u64
     pub active: bool
     pub macro_version: u64
     pub prefix_cursor: u64
     pub capabilities: EngineWorkerCapabilities
+    pub host: Option<light_cljs.macro_host.MacroHost>
 }
 
 pub fn EngineWorkerSlot.inactive(slot_id: u64, caps: EngineWorkerCapabilities) -> EngineWorkerSlot {
@@ -66,17 +95,27 @@ pub fn EngineWorkerSlot.inactive(slot_id: u64, caps: EngineWorkerCapabilities) -
         macro_version: 0
         prefix_cursor: 0
         capabilities: caps
+        host: .None
     }
 }
 
-/// Track 1 BBPS v1 fork hook: activate an engine worker isolate from `snap`.
-/// Returns `false` cleanly while `!slot.capabilities.bbps_fork_available`.
+/// Activate an engine worker isolate by forking a `MacroHost` from `snap.bbps_image`.
+/// Returns `false` cleanly while `!slot.capabilities.bbps_fork_available` or on invalid image.
 pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool {
     if !slot.capabilities.bbps_fork_available || snap.bbps_image.is_empty() {
         return false
     }
-    // Track 1 merge hook: instantiate forked MacroHost here from `snap.bbps_image`
-    // and apply `snap.config_entries`.
+    let .Ok(host) = light_cljs.macro_host.MacroHost.from_bbps_bytes(snap.bbps_image) else {
+        return false
+    }
+    for i in 0..snap.config_entries.len() {
+        host.set_config(snap.config_entries[i].0, snap.config_entries[i].1)
+    }
+    let items = snap.known_macros.items_view()
+    for i in 0..items.len() {
+        let _ = host.macros.insert(items[i].clone())
+    }
+    slot.host = .Some(move host)
     slot.active = true
     slot.macro_version = snap.macro_version
     slot.prefix_cursor = snap.prefix_cursor
@@ -88,6 +127,7 @@ pub fn EngineWorkerSlot.can_run_engine(slot: EngineWorkerSlot) -> bool {
 }
 
 pub fn EngineWorkerSlot.retire(mut slot: EngineWorkerSlot) {
+    slot.host = .None
     slot.active = false
     slot.macro_version = 0
     slot.prefix_cursor = 0

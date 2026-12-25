@@ -522,6 +522,38 @@ pub fn MacroHost.collect_gc(mut mh: MacroHost) -> bbp.vm.reclaim.GcStats {
     st
 }
 
+pub fn MacroHost.snapshot_bbps(mut mh: MacroHost) -> Result<Vec<u8>, str> {
+    mh.ensure_booted()?
+    mh.flush_pending_units()?
+    mh.flush_pending_macros()?
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(mh.vm, mut ctrl) else {
+        return .Err("macro host BBPS capture failed: ${ctrl.error}")
+    }
+    .Ok(bbp.vm.service_image.encode(snap))
+}
+
+pub fn MacroHost.config_pairs(mh: MacroHost) -> Vec<(str, str)> {
+    let ks = mh.config_entries.keys_view()
+    let out: Vec<(str, str)> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if mh.config_entries.get_view(k) is .Some(v) {
+            out.push((k.clone(), v.to_owned()))
+        }
+    }
+    out
+}
+
+pub fn MacroHost.clone_known_macros(mh: MacroHost) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let items = mh.macros.items_view()
+    for i in 0..items.len() {
+        let _ = out.insert(items[i].clone())
+    }
+    out
+}
+
 priv fn push_arr(mut h: bbp.vm.eval_core.VmHeap, move elems: Vec<bbp.vm.value.Value>) -> bbp.vm.value.Value {
     let oid = h.alloc_obj(.Array, .Some(h.arr_proto))
     h.objs[oid.to_u64()].elems = move elems

@@ -354,7 +354,7 @@ priv fn has_ns_header(src: str) -> bool {
     c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
-pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Fs } {
+pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Env, std.sys.Fs } {
     if src.len() > opts.source_limit {
         return .Err("compiler source byte limit exceeded")
     }
@@ -373,7 +373,7 @@ pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -
         let arg_copy: Vec<str> = Vec.with_capacity(opts.arguments.len())
         for i in 0..opts.arguments.len() { arg_copy.push(opts.arguments[i].clone()) }
         eopts.arguments = move arg_copy
-        let sess = match light_cljs.eval_session.EvalSession.new(move eopts) {
+        let sess = match light_cljs.eval_session.EvalSession.new_cached(move eopts) {
             .Ok(s) => move s
             .Err(e) => return .Err(e.format())
         }
@@ -638,9 +638,9 @@ priv fn advance_line_col(bs: [u8], mut line: u64, mut col: u64) {
     }
 }
 
-priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let roots = resolve_repl_roots(opts)
-    let session = match light_cljs.repl_session.ReplSession.new(opts, roots.view_of()) {
+    let session = match light_cljs.repl_session.ReplSession.new_cached(opts, roots.view_of()) {
         .Ok(s) => move s
         .Err(msg) => {
             std.sys.Stdio.eprintln(msg)
@@ -734,7 +734,7 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Stdio, std.sys.
     0
 }
 
-pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev1_oracle" {
         return light_cljs.eval_compiler.run_dev1_oracle_cmd(args.view_of())
     }

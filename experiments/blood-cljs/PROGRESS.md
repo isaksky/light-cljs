@@ -36,7 +36,7 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6L | `dev_server_util`, `repl_connect`, `test_cli` (`test --help`) | Done | 3 core + `stage6l_tests` + `stage6l_cli` + `cli` | 683 (+8 `cli`) | ~650 (pure helpers/CLI) | 3 suites (`test-help` 29/1,908 B, `smoke` 3/158 B, `cargo test`) | 0 | `96c7c16c6` |
 | 6M | `goose/bbw1` binary wire codec, `dev_repl_util`, `eval_cli` (`repl --help`) | Done | 3 core + `stage6m_tests` + `stage6m_cli` + `cli` | 1,626 (+8 `cli`) | ~1,300 | 3 suites (`repl-help` 57/3,646 B, `smoke` 3/195 B, `cargo test`) | 0 | `2abef24f6` |
 | 6N | `cli_help_data`, `cli_help`, `dev_watch_cli` (`--help`, `debug --help`, `watch --help` byte-for-byte vs Rust) | Done | 3 core + `stage6n_tests` + `stage6n_cli` + `cli`/`compile_cli` | 671 (+19 `cli`/`compile_cli`) | ~600 | 7 suites (`help`/`-h`/`watch` 199/28,282 B, `debug` 10/657 B, `smoke`) | 0 | `3ceb70134` |
-| 6O+ | `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, watch/server/REPL | Pending | 0 / 8+ | 0 | ~18,450+ | — | — | — |
+| 6O–6V | `artifact_capture`/`install`, serial `compile_cache`, `test`, live HTTP/SSE/nREPL dev server, multi-build watch, `light.dev/*`, `NotifyHub` | Done | See rows 6O-1..6V below | — | — | All pass | 0 | `908477f48` |
 | 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | `8cd932a8a` |
 | 7B | `bbp-vm` Layer 1 (`parse_flt`, `number_text`, `program`, `language_tag`, `readiness`, `vm`, `js_identifiers`, `js_lexer`, `js_syntax`, `js_image`) | Done | 12 new `src/bbp/` + `stage7b_cli` + `gen_bbp_tables.bb` | 5,781 (397 gen + 5,384 hand) | ~3,950 | 391 num + 76 lang + 89 lex + 18 img (574 lines, 15.3 KB) | 0 | `2d20bd93d` |
 | 7C | Complete RegExp engine (`regexp_parse`, `regexp_sets`, `regexp_compile`, `regexp_match`, `regexp_set_match`) | Done | 6 new `src/bbp/` + `stage7c_cli` | 3,601 | 2,950 | 76 compile + 71 match (147 lines, 3.9 KB) | 0 | `8c2c1dc03` |
@@ -72,7 +72,11 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 7W | Wire numeric-loop JIT (`MAP_JIT`) into `vm_eval_core` + hot-loop tuning (merged `bff2743ab`) | Done | 2 core + tests + C host + CLI/cdylib (`src/bbp/`) | 1,315 (+511 core/CLI + 106 C) | 1,879 | 12 lines / 261 B + 2 unit tests | 0 | `53780ef72` |
 | 7X | Method JIT (`jit_calls_plan.rs`, `jit_method.rs`, `jit_method_rt.rs`; merged `bff2743ab`) | Done | 3 core + tests + C host + CLI/cdylib (`src/bbp/`) | 3,825 (+276 core/CLI/C) | 9,838 | 14 lines / 346 B + 4 unit tests | 0 | `3cdfac457` |
 | 7Y | Direct session & compiler intrinsics (`compiler_intrinsics.rs`, `form_ops.rs`, `direct_session.rs`, `aot_runtime.rs`; merged `bff2743ab`) | Done | 4 core + tests + CLI ext (`src/bbp/`) | 3,678 (+557 core/CLI) | 6,745 | 16 lines / 625 B + 5 unit tests | 0 | `42e0ac16c` |
-| 6W+ | `dev_session`, `dev_repl`, `parallel_top_level`, `namespace_publication`, `compilation_session`, parallel `compile_cache` | Pending | — | 0 | ~22,000+ | — | — | — |
+| 7Z | Track 1: `SessionVm.call_fn`, zero-copy `into_session`, fast BBPS decode (`0` traps), `vm_runtime_cache`, GC-safe `MacroHost` & `ReplSession` caching | Done | 1 core + tests + oracle + 7 wired/opt | 326 (+1,494/-369) | — | 11 lines / 283 B + 5 unit tests | 0 | `bb1ce67f8` |
+| 6PAR-1..4 | Track 3: `namespace_publication`, `parallel_top_level`, `compilation_session` pool, parallel `compile_cache` (merged `cb99bf77f`) | Done | 20 files (10 new + 10 ext; `PROGRESS_PAR.md`) | +8,342 / -69 | — | 4 par suites + 6 regressions + 14 tests | 0 | `503dfca51` |
+| 4A–4C | Track 4: PR #8 parser/literals splits, emitter hot paths, `cache_key` & `artifact_codec` encode/decode opts (merged `e7964b40e`) | Done | 15 files (`PROGRESS_PERF.md`) | +3,247 / -1,668 | — | 12 oracles (incl. 204,162 parser cases) + 8 tests | 0 | `6b32c9c16` |
+| 6W-1..4 | Track 2: `eval_compiler`, `dev_session`, incremental `dev_watch`, `dev_repl`, connected `dev_server`/`dev_nrepl`, `eval_session` (merged `8fd295e2f`) | Done | 22 files (14 new + 8 ext; `PROGRESS_DEV.md`) | +10,405 / -194 | — | 9/9 suites (`stage6_dev1..4` + `6q1..6v`) + 15 tests | 0 | `1ab1a6639` |
+| 8A | Cross-track integration: `MacroHost` BBPS fork in `EngineWorkerSlot`/`CompilationSession`, cached BBPS base VM in `eval_session`/`eval_cli`/`stage7o_cli` | Done | 1 new test + 7 wired (`stage8a-smoke`) | 101 (+303 / -47) | — | `305/305` tests + 13/13 oracles | 0 | this commit |
 
 ## Codebase Dependency Map Summary
 
@@ -1638,7 +1642,42 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `stage6p_oracle.bb`: ALL PASS (`cli-test` 8/658 B, `test-cold` `344.094 ms` vs `156.941 ms` / **0.46×**, `test-warm` **125.541 ms** vs `121.599 ms` / **0.97×**).
   - `stage7p_oracle.bb`: ALL PASS (`cli-macros` 10/178 B, `macro-50x` `115.559 ms` vs `36.926 ms` / **0.32×**, `checksum=3725`).
 
-## Remaining Work
+## Parallel Tracks (1–4) Merge & Stage 8A Integration
 
-- **Stage 7 (`crates/bbp-*` systems track)**: **Complete & merged** on `feat/blood-lexer-parser` (`bff2743ab`, Stages 7A–7Y). Next optional integration: wire BBPS v1 snapshot/fork + GC/JIT into `macro_host.blood` and `repl_session.blood` to cut cold-boot/macro-eval latency.
-- **Stage 6 (`src/` compiler pipeline)**: `dev_session`, `dev_repl`, `parallel_top_level`, `namespace_publication`, `compilation_session`, parallel `compile_cache`, and remaining CLI parity/optimizations.
+All 4 parallel tracks launched from `6ea36abda` merged cleanly onto `feat/blood-lexer-parser` with **0 conflicts** and **0 file overlap**, followed by Stage 8A cross-track integration:
+
+| Track | Branch | Head SHA | Merge SHA | Summary |
+|---|---|---|---|---|
+| 1 — BBP Systems Wiring | `feat/blood-lexer-parser` | `bb1ce67f8` | (direct) | Stage 7Z: `SessionVm.call_fn`, zero-copy `into_session`, fast BBPS decode (`13,888 B / 850 spills / 18 traps` → `4,288 B / 326 spills / 0 traps`), `vm_runtime_cache`, GC-safe `MacroHost` & `ReplSession` caching (fixed `__lightReplSetErr` fallback for `ex-info`). See [PROGRESS_BBP.md](PROGRESS_BBP.md). |
+| 3 — Parallel Compile Engine | `feat/blood-parallel-compile` | `503dfca51` | `cb99bf77f` | Stages 6PAR-1..4: `program_fragment`, `namespace_publication`, `parallel_top_level`, `compilation_session_{types,overlay,pool}`, parallel sliding-window `compile_cache`. See [PROGRESS_PAR.md](PROGRESS_PAR.md). |
+| 4 — Hot-Path Perf Parity | `feat/blood-hotpath-perf` | `6b32c9c16` | `e7964b40e` | Stages 4A–4C: PR #8 parser/literals hot/cold splits, emitter frame/hot-path opts, `cache_key` (`4.58×` faster) & `artifact_codec` encode/decode (`2.02×` / `1.79×` faster). See [PROGRESS_PERF.md](PROGRESS_PERF.md). |
+| 2 — Interactive Dev & Reload | `feat/blood-dev-session` | `1ab1a6639` | `8fd295e2f` | Stages 6W-1..4: `eval_compiler`, `dev_session`, incremental `dev_watch`, `dev_repl`, connected `dev_server`/`dev_nrepl`, `eval_session`. See [PROGRESS_DEV.md](PROGRESS_DEV.md). |
+| 8A — Cross-Track Integration | `feat/blood-lexer-parser` | this commit | (direct) | Wired `MacroHost.snapshot_bbps`/`config_pairs`/`clone_known_macros` into `EngineSnapshot.from_macro_host`, `CompilationSession.with_bbps_engine`, `EngineWorkerSlot.fork_from_snapshot`; wired cached BBPS base VM (`"es-v1"`/`"eval-base-v1"`) into `eval_session`, `eval_cli`, `stage7o_cli`, plus `stage8a-smoke` & `stage8a_tests.blood`. |
+
+- **Total Blood Codebase**: **`329` `.blood` files, `242,736` LOC** under `experiments/blood-cljs/src/` (`git diff --stat -- src/ crates/` empty).
+- **Stage 8A Gate**: `ok: check`, **`305/305` tests passed** (`56` executed, `249` cached, `0` failed/skipped/refused), **`ok: 0 lint findings`**, both `target/blood_cljs` and `target/blood_bbp_systems` built cleanly, `stage8a-smoke ok parent=[:ok 7 parent] worker=[:ok 7 worker] eval=42/42`, `cargo check --quiet --all-targets` exit `0`.
+- **Stage 8A Static Profiles (0 nested-enum tag-remap traps)**:
+  - `light_cljs.compilation_session.EngineWorkerSlot.fork_from_snapshot`: `640 B / 160 insns / frame=4,176 B / spills=4 / traps=0`
+  - `light_cljs.eval_session.EvalSession.new_cached_with_id`: `0` `brk #1` traps.
+- **Stage 8A Cross-Track Oracles (13/13 PASS, 0 diffs)** & Headline Blood vs Rust Benchmarks:
+  - `stage6_dev4` (`EvalSession` cached BBPS base + snapshot fork): `1,141.1 ms` → **`153.5 ms` warm (`7.43×` faster; `163.6 ms` cold-cache run)**; 20-iter bench `104.8 ms` → **`13.0 ms` (`8.06×` faster)** vs Rust `10.4 ms` (`0.80×`).
+  - `stage7o` (`repl-20forms`): `11.712 ms` → **`2.036 ms` vs Rust `8.033 ms` (`3.95×` faster than Rust, `5.75×` speedup)**.
+  - `stage6_dev1`: `10/10` lines (`blood=4.5 ms` vs `rust=257.5 ms`); 20-iter bench **`7.0 ms` vs `34.2 ms` (`4.89×` faster)**.
+  - `stage6_dev2`: base + `--reload-dependents` `0` diffs; 15ns 10x edits **`357.0 ms` vs `376.8 ms` (`1.06×` faster)**.
+  - `stage6_dev3`: `24/24` checks (`blood_int=154.4 ms` vs `rust_int=162.1 ms`); 50x connected nREPL eval **`36.9 ms` vs `38.9 ms` (`1.05×` faster)**.
+  - `stage6v`: ALL PASS; `connected-repl-50x` **`40.7 ms` vs `44.1 ms` (`1.09×` faster)**.
+  - `stage7z`: `11 lines / 283 B` (`0` diffs); `repl-cached-boot` **`9.349 ms/iter` vs `102.525 ms/iter` (`10.97×` faster)**; `repl-eval-20x` **`1.515 ms`**.
+  - `stage7p`: `cli-macros` `10/178 B` (`0` diffs); `macro-50x` `117.256 ms` vs `43.058 ms` (`0.37×`).
+  - `stage6_par1`: `4/4` tests + `diamond-advanced` `49,390 B` (`0` diffs).
+  - `stage6_par3`: `heavy-defn-24-advanced` `16,613 B` (`r1=r4=b1=b2=b4=b8`, `0` diffs); `jobs=1` `27.2 ms` vs `9.3 ms`.
+  - `stage6_par4`: `cache-{cold,warm,mixed}-42ns` (`0` diffs); warm `jobs=1` `16.1 ms` vs `9.0 ms`; cold `jobs=1` `195.5 ms` vs `52.0 ms`.
+  - `stage6_perf`: `stage2` `7/7`, `stage5b` (`560.8 ms` vs `386.3 ms`), `stage6c-dev` `jobs=1` `202.0 ms` vs `186.6 ms`, `stage6g` (`policy-eval` **`1.42×`**, `cache-key-compute` **`4.58×`**), `stage6h3` (`artifact-decode` **`1.79×`**, `artifact-encode` **`2.02×`**).
+  - `stage6t`: ALL PASS (`compile-app-warm-5x` **`5.7 ms` vs `8.0 ms`, `1.39×` faster**; standalone **`6.1 ms` vs `8.7 ms`, `1.42×` faster**; `compile-unit-warm-5x` `13.6 ms` vs `13.1 ms`, `0.97×`).
+
+## Remaining Gaps / Future Work
+
+- **Parallel pool `Program` sharing (`stage6_par2`/`par3`)**: multi-worker `jobs=2..8` currently clones `Program` per job; switching to `Shared<T>` snapshots + routing `needs_engine` work items onto `EngineWorkerSlot.host` inside `compiler.blood` unlocks real multi-core scaling.
+- **Cached BBPS boot in `dev_server.blood`, `dev_nrepl.blood`, `stage7p_cli.blood`**: switching their remaining `ReplSession.new` / `MacroHost.new` calls to `new_cached` / `boot_cached` (and giving `dev_server`/`dev_nrepl` `std.sys.Env` access) removes the last cold-boot sites.
+- **Release & cold-unit perf headroom**: `release-adv-warm-5x` (`10.9 ms` vs `4.5 ms`), `release-prep-warm-5x` (`10.5 ms` vs `7.5 ms`), `test-warm-5x` (`274.8 ms` vs `118.0 ms`), `stage6_par4` cold cache (`195.5 ms` vs `52.0 ms`), and `stage7p` `macro-50x` (`117.3 ms` vs `43.1 ms`).
+- **BBPS eager decode vs Rust lazy cold thaw**: `rt-img-install` (`37.6 ms` vs `6.2 ms`) and `direct-rt-fork-eval` (`59.6 ms` vs `10.7 ms`) eagerly validate and decode all instructions; lazy instruction decoding can close that gap if needed.
+- **Unported prod-no-op / optional features**: `edit_analysis_work.rs` (prod no-op), native `light.build/resource` callbacks in `MacroHost` (if project-relative resource reads are needed), and Maven HTTPS/TLS audit replacement (Blood's `pkg/tls` remains unaudited).
