@@ -1025,7 +1025,8 @@ impl ProgramFacts {
     /// Lightweight scan that skips program-protocol implementor tables
     /// (`protocols`), `lookups`, and emission-only protocol member name scans,
     /// for `retain`, `folding`, and `inlining` (light-cljs-1098).
-    pub(crate) fn new_light(program: &Program, top: &[ExprId]) -> Self {
+    #[doc(hidden)]
+    pub fn new_light(program: &Program, top: &[ExprId]) -> Self {
         Self::build(program, top, false)
     }
 

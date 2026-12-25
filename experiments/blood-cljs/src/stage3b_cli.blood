@@ -1220,6 +1220,32 @@ priv fn run_bench(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     write_stdout(out)
 }
 
+/// Dump mutated post-optimization `Program` fields for Stage 4C+ differential oracles.
+pub fn dump_program_mutated(mut out: std.bytes.Bytes, p: light_cljs.ir.Program) {
+    out.push_str("ROOT ")
+    out.push_u64(p.root.index)
+    out.push_str("\nLOCALS ")
+    out.push_u64(p.locals.len())
+    out.push_byte('\n')
+    for i in 0..p.locals.len() {
+        out.push_byte('L')
+        out.push_u64(i)
+        out.push_byte(' ')
+        push_sanitized(mut out, p.locals[i].name)
+        out.push_byte('\n')
+    }
+    out.push_str("EXPRS ")
+    out.push_u64(p.exprs.len())
+    out.push_byte('\n')
+    for i in 0..p.exprs.len() {
+        out.push_byte('E')
+        out.push_u64(i)
+        out.push_byte(' ')
+        push_expr_kind(mut out, p, p.exprs[i].kind)
+        out.push_byte('\n')
+    }
+}
+
 /// Wire remaining public Stage 3B exports so `blood lint` reports 0 unwired exports.
 pub fn exercise_stage3b_helpers() -> u64 {
     let acc: u64 = 0

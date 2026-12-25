@@ -173,7 +173,8 @@ pub fn inline_with_facts_with_slots(
 /// position that [`ProgramFacts`] inspects directly (assignment target or
 /// receiver, raw JS hole, or `extend-type` target), so callers know whether
 /// cached facts must refresh before the next fold.
-pub(crate) fn inline_with_facts_checked(
+#[doc(hidden)]
+pub fn inline_with_facts_checked(
     program: &mut Program,
     shapes: &CallShapes,
     growth: &mut usize,

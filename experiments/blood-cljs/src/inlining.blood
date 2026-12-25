@@ -1,0 +1,1140 @@
+namespace light_cljs.inlining
+
+pub const INLINE_BUDGET: u64 = 10
+pub const SINGLE_USE_LIMIT: u64 = 4096
+
+const NO_OWNER: u32 = 0xFFFFFFFFu32
+const FLAG_BLOCK: u8 = 1
+const FLAG_MULTI_PARENT: u8 = 2
+
+/// Growth budget for pure inlining over a program of `nodes` expressions.
+pub fn growth_budget(nodes: u64) -> u64 {
+    nodes / 2 + 64
+}
+
+@derive(Copy, Eq, Show)
+pub struct InlineResult {
+    pub inlined: u64
+    pub invalidated_facts: bool
+}
+
+priv struct Body {
+    nodes: u64
+    pure: bool
+    binds: bool
+    reads: Vec<u32>
+}
+
+priv struct CachedBody {
+    version: u32
+    body: Option<Body>
+}
+
+@derive(Copy, Eq)
+priv enum Use {
+    Value
+    Moved
+    Dropped
+    Bound
+}
+
+@derive(Copy, Eq)
+priv enum Parameter {
+    Value(light_cljs.ir.ExprId)
+    Local(light_cljs.ir.LocalId)
+    Moved(light_cljs.ir.ExprId)
+    Unread
+}
+
+@derive(Copy, Eq)
+priv enum Scan {
+    Found
+    Clean
+    Dirty
+}
+
+@derive(Copy)
+priv struct DirectCallInfo {
+    id: u32
+    top_index: u32
+    owner: u32
+    flags: u8
+}
+
+priv fn call_is_block(c: DirectCallInfo) -> bool {
+    (c.flags & FLAG_BLOCK) != 0
+}
+
+priv fn call_is_multi_parent(c: DirectCallInfo) -> bool {
+    (c.flags & FLAG_MULTI_PARENT) != 0
+}
+
+priv struct InlineScan {
+    reached: light_cljs.bitset.BitSet
+    direct_calls: Vec<DirectCallInfo>
+    fn_owners: Map<u32, u32>
+    def_positions: Map<u32, u32>
+    fact_sites: light_cljs.bitset.BitSet
+    has_shared: bool
+}
+
+priv fn record_assign_site(
+    prog: light_cljs.ir.Program,
+    target: light_cljs.ir.ExprId,
+    mut fact_sites: light_cljs.bitset.BitSet
+) {
+    let _ = fact_sites.set(target.index)
+    match prog.exprs[target.index].kind {
+        .Property { receiver, .. } | .JsIndex { receiver, .. } => {
+            let _ = fact_sites.set(receiver.index)
+        }
+        _ => ()
+    }
+}
+
+priv fn child_roles(
+    prog: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId,
+    block: bool,
+    mut out: Vec<(light_cljs.ir.ExprId, bool)>
+) {
+    let kind = prog.exprs[id.index].kind
+    match kind {
+        .Do(items) => {
+            out.reserve(items.len())
+            for i in 0..items.len() {
+                out.push((items[i], block))
+            }
+        }
+        .If { test_expr, yes, no } => {
+            out.push((test_expr, false))
+            out.push((yes, block))
+            out.push((no, block))
+        }
+        .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+            out.reserve(bindings.len() + 1)
+            for i in 0..bindings.len() {
+                out.push((bindings[i].init, false))
+            }
+            out.push((body, true))
+        }
+        .Fn { methods, .. } => {
+            out.reserve(methods.len())
+            for i in 0..methods.len() {
+                out.push((methods[i].body, true))
+            }
+        }
+        _ => {
+            let children: Vec<light_cljs.ir.ExprId> = []
+            light_cljs.ir.push_children(kind, mut children)
+            out.reserve(children.len())
+            for i in 0..children.len() {
+                out.push((children[i], false))
+            }
+        }
+    }
+}
+
+priv fn scan_inline_serial(
+    prog: light_cljs.ir.Program,
+    shapes: light_cljs.call_shapes.CallShapes,
+    top: [light_cljs.ir.ExprId]
+) -> InlineScan {
+    let count = prog.exprs.len()
+    let visited = light_cljs.bitset.BitSet.new(count)
+    let pushed = light_cljs.bitset.BitSet.new(count)
+    let multi_parents = light_cljs.bitset.BitSet.new(count)
+    let fact_sites = light_cljs.bitset.BitSet.new(count)
+    let direct_calls: Vec<DirectCallInfo> = []
+    let fn_owners: Map<u32, u32> = Map.new()
+    let def_positions: Map<u32, u32> = Map.new()
+    let roles: Vec<(light_cljs.ir.ExprId, bool)> = []
+    let pending: Vec<(light_cljs.ir.ExprId, bool, bool, u32)> = []
+    let has_shared = false
+    let any_multi = false
+
+    for index in 0..top.len() {
+        let form = top[index]
+        if visited.contains(form.index) {
+            has_shared = true
+            continue
+        }
+        if pushed.set(form.index) {
+            let _ = multi_parents.set(form.index)
+            any_multi = true
+        }
+        pending.push((form, false, true, NO_OWNER))
+        while pending.len() > 0 {
+            let (id, expanded, is_block, cur_owner) = pending.pop() catch { std.NotFound { .. } => break }
+            if expanded {
+                if prog.exprs[id.index].kind is .Call { .. } && shapes.call(id).is_some() {
+                    direct_calls.push(DirectCallInfo {
+                        id: id.index.to_u32(),
+                        top_index: index.to_u32(),
+                        owner: cur_owner,
+                        flags: if is_block { FLAG_BLOCK } else { 0 }
+                    })
+                }
+                continue
+            }
+            if visited.set(id.index) {
+                has_shared = true
+                continue
+            }
+            let kind = prog.exprs[id.index].kind
+            match kind {
+                .SetGlobal { target, .. } => record_assign_site(prog, target, mut fact_sites)
+                .Binding { bindings, .. } => {
+                    for bi in 0..bindings.len() {
+                        record_assign_site(prog, bindings[bi].first, mut fact_sites)
+                    }
+                }
+                .JsTemplate { args, .. } => {
+                    for ai in 0..args.len() {
+                        record_assign_site(prog, args[ai], mut fact_sites)
+                    }
+                }
+                .ExtendType { target, .. } => { let _ = fact_sites.set(target.index) }
+                .Def { .. } => { def_positions.insert(id.index.to_u32(), index.to_u32()) }
+                .Fn { .. } => { fn_owners.insert(id.index.to_u32(), cur_owner) }
+                _ => ()
+            }
+            pending.push((id, true, is_block, cur_owner))
+            roles.clear()
+            child_roles(prog, id, is_block, mut roles)
+            let inner = if kind is .Fn { .. } { id.index.to_u32() } else { cur_owner }
+            let ri = roles.len()
+            while ri > 0 {
+                ri -= 1
+                let (child, role) = roles[ri]
+                if pushed.set(child.index) {
+                    let _ = multi_parents.set(child.index)
+                    any_multi = true
+                    has_shared = true
+                }
+                if !visited.contains(child.index) {
+                    pending.push((child, false, role, inner))
+                }
+            }
+        }
+    }
+
+    if any_multi {
+        has_shared = true
+        for ci in mut direct_calls {
+            if multi_parents.contains(ci.id.to_u64()) {
+                ci.flags = ci.flags | FLAG_MULTI_PARENT
+            }
+        }
+    }
+
+    InlineScan {
+        reached: move visited,
+        direct_calls: move direct_calls,
+        fn_owners: move fn_owners,
+        def_positions: move def_positions,
+        fact_sites: move fact_sites,
+        has_shared
+    }
+}
+
+priv fn lowers_cost(body: u64, arguments: u64, parameters: u64, sites: Option<u64>) -> bool {
+    let call = 2 + arguments
+    match sites {
+        .None => body <= call
+        .Some(s) => s * body <= s * call + body + 3 + parameters
+    }
+}
+
+priv fn builds(prog: light_cljs.ir.Program, built: [bool], id_in: light_cljs.ir.ExprId) -> bool {
+    let pending: Vec<light_cljs.ir.ExprId> = [id_in]
+    let children: Vec<light_cljs.ir.ExprId> = []
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        if id.index < built.len() && built[id.index] {
+            return true
+        }
+        let kind = prog.exprs[id.index].kind
+        if kind is .Vector(_) | .List(_) | .Map(_) | .Set(_)
+            | .LiteralMap(_) | .LiteralSet(_) | .WithMeta { .. }
+        {
+            children.clear()
+            light_cljs.ir.push_children(kind, mut children)
+            for ci in 0..children.len() {
+                pending.push(children[ci])
+            }
+        }
+    }
+    false
+}
+
+priv fn is_scalar_expr(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    prog.exprs[id.index].kind is .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+}
+
+priv fn pooled(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> bool {
+    match kind {
+        .Vector(items) | .List(items) => {
+            if items.len() == 0 { return false }
+            for i in 0..items.len() {
+                let it = items[i]
+                if !is_scalar_expr(prog, it) && !pooled(prog, prog.exprs[it.index].kind) {
+                    return false
+                }
+            }
+            true
+        }
+        .Map(items) | .LiteralMap(items) => {
+            if items.len() == 0 { return false }
+            let i: u64 = 0
+            while i + 1 < items.len() {
+                if !is_scalar_expr(prog, items[i]) {
+                    return false
+                }
+                let v = items[i + 1]
+                if !is_scalar_expr(prog, v) && !pooled(prog, prog.exprs[v.index].kind) {
+                    return false
+                }
+                i += 2
+            }
+            true
+        }
+        .Set(items) | .LiteralSet(items) => {
+            if items.len() == 0 { return false }
+            for i in 0..items.len() {
+                if !is_scalar_expr(prog, items[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn trivial(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> bool {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .CoreFn(_) => true
+        .Local(local) => match prog.field_bindings.get_cloned(local) {
+            .Some(info) => !info.mutable
+            .None => true
+        }
+        _ => pooled(prog, kind)
+    }
+}
+
+priv fn stable(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> bool {
+    if !light_cljs.folding_eval.effect_free(prog, kind) {
+        return false
+    }
+    match kind {
+        .Global(_) => false
+        .Local(_) => trivial(prog, kind)
+        .Vector(items) | .List(items) | .Map(items) | .LiteralMap(items)
+        | .Set(items) | .LiteralSet(items) => {
+            for i in 0..items.len() {
+                if !stable(prog, prog.exprs[items[i].index].kind) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn op_scan(s: Scan) -> Scan {
+    if s == .Found { .Found } else { .Dirty }
+}
+
+priv fn first_read(
+    prog: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId,
+    parameter: light_cljs.ir.LocalId
+) -> Scan {
+    match prog.exprs[id.index].kind {
+        .Local(local) => if local.index == parameter.index { .Found } else { .Clean }
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .Global(_) | .CoreFn(_) => .Clean
+        .Do(items) | .Vector(items) | .List(items) => {
+            for i in 0..items.len() {
+                let s = first_read(prog, items[i], parameter)
+                if s != .Clean { return s }
+            }
+            .Clean
+        }
+        .Let { bindings, body } => {
+            for i in 0..bindings.len() {
+                let s = first_read(prog, bindings[i].init, parameter)
+                if s != .Clean { return s }
+            }
+            first_read(prog, body, parameter)
+        }
+        .BooleanHint(inner) => first_read(prog, inner, parameter)
+        .If { test_expr, .. } => op_scan(first_read(prog, test_expr, parameter))
+        .Call { callee, args } => {
+            let cs = first_read(prog, callee, parameter)
+            if cs != .Clean { return op_scan(cs) }
+            for i in 0..args.len() {
+                let s = first_read(prog, args[i], parameter)
+                if s != .Clean { return op_scan(s) }
+            }
+            .Dirty
+        }
+        .MethodCall { receiver, args, .. } => {
+            let rs = first_read(prog, receiver, parameter)
+            if rs != .Clean { return op_scan(rs) }
+            for i in 0..args.len() {
+                let s = first_read(prog, args[i], parameter)
+                if s != .Clean { return op_scan(s) }
+            }
+            .Dirty
+        }
+        .Property { receiver, .. } => op_scan(first_read(prog, receiver, parameter))
+        .Construct { callee, args } => {
+            let cs = first_read(prog, callee, parameter)
+            if cs != .Clean { return op_scan(cs) }
+            for i in 0..args.len() {
+                let s = first_read(prog, args[i], parameter)
+                if s != .Clean { return op_scan(s) }
+            }
+            .Dirty
+        }
+        _ => .Dirty
+    }
+}
+
+priv fn fresh(mut prog: light_cljs.ir.Program, like: light_cljs.ir.LocalId) -> light_cljs.ir.LocalId {
+    let orig = prog.locals[like.index]
+    prog.locals.push(light_cljs.ir.LocalBinding {
+        name: orig.name.clone(),
+        span: orig.span,
+        source_index: orig.source_index
+    })
+    light_cljs.ir.LocalId { index: prog.locals.len() - 1 }
+}
+
+priv fn measure(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    body: light_cljs.ir.ExprId,
+    limit: u64
+) -> Option<Body> {
+    let nodes: u64 = 0
+    let pure = true
+    let binds = false
+    let reads: Vec<u32> = []
+    let pending: Vec<(light_cljs.ir.ExprId, bool)> = [(body, true)]
+    let children: Vec<light_cljs.ir.ExprId> = []
+    while pending.len() > 0 {
+        let (id, produces) = pending.pop() catch { std.NotFound { .. } => break }
+        nodes += 1
+        if nodes > limit {
+            return .None
+        }
+        let kind = prog.exprs[id.index].kind
+        if pooled(prog, kind) {
+            continue
+        }
+        match kind {
+            .Local(local) => reads.push(local.index.to_u32())
+            .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_)
+            | .Symbol(_) | .Global(_) | .CoreFn(_) => ()
+            .Do(items) => {
+                for i in 0..items.len() {
+                    pending.push((items[i], produces))
+                }
+            }
+            .If { test_expr, yes, no } => {
+                pending.push((test_expr, false))
+                pending.push((yes, produces))
+                pending.push((no, produces))
+            }
+            .Let { bindings, body: lbody } => {
+                binds = binds || produces
+                for i in 0..bindings.len() {
+                    pending.push((bindings[i].init, false))
+                }
+                pending.push((lbody, produces))
+            }
+            .BooleanHint(inner) => pending.push((inner, produces))
+            .List(items) | .Vector(items) | .Map(items) | .Set(items)
+            | .LiteralMap(items) | .LiteralSet(items) => {
+                for i in 0..items.len() {
+                    pending.push((items[i], false))
+                }
+            }
+            .Call { callee, args } => {
+                let call_pure = match prog.exprs[callee.index].kind {
+                    .CoreFn(core) => {
+                        let op = ops[core.table_row()]
+                        !facts.replaced(core)
+                            && (op.purity == .Pure || op.purity == .Allocates)
+                            && op.calls != .Invoke
+                    }
+                    .Keyword(_) => true
+                    _ => false
+                }
+                pure = pure && call_pure
+                pending.push((callee, false))
+                for i in 0..args.len() {
+                    pending.push((args[i], false))
+                }
+            }
+            .JsGlobal(_) | .Property { .. } | .MethodCall { .. } | .JsIndex { .. }
+            | .Construct { .. } | .InstanceOf { .. } | .WithMeta { .. } => {
+                pure = false
+                children.clear()
+                light_cljs.ir.push_children(kind, mut children)
+                for ci in 0..children.len() {
+                    pending.push((children[ci], false))
+                }
+            }
+            _ => return .None
+        }
+    }
+    .Some(Body { nodes, pure, binds, reads: move reads })
+}
+
+priv fn copier_param(
+    parameters: [(light_cljs.ir.LocalId, Parameter)],
+    local: light_cljs.ir.LocalId
+) -> Option<Parameter> {
+    let i = parameters.len()
+    while i > 0 {
+        i -= 1
+        if parameters[i].0.index == local.index {
+            return .Some(parameters[i].1)
+        }
+    }
+    .None
+}
+
+priv fn copier_push(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    like: light_cljs.ir.ExprId,
+    move kind: light_cljs.ir.ExprKind
+) -> light_cljs.ir.ExprId {
+    let orig = prog.exprs[like.index]
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: move kind,
+        span: orig.span,
+        context: orig.context,
+        source_index: orig.source_index,
+        compile_half: orig.compile_half
+    })
+    let copy_id = light_cljs.ir.ExprId { index: prog.exprs.len() - 1 }
+    let mark = if like.index < built.len() { built[like.index] } else { false }
+    if built.len() < prog.exprs.len() {
+        built.reserve(prog.exprs.len() - built.len())
+        while built.len() < prog.exprs.len() {
+            built.push(false)
+        }
+    }
+    built[copy_id.index] = mark
+    copy_id
+}
+
+priv fn copier_duplicate(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    id: light_cljs.ir.ExprId
+) -> light_cljs.ir.ExprId {
+    let orig_kind: light_cljs.ir.ExprKind = prog.exprs[id.index].kind.clone()
+    let dup_kind: light_cljs.ir.ExprKind = match orig_kind {
+        .Vector(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
+            .Vector(move out)
+        }
+        .List(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
+            .List(move out)
+        }
+        .Map(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
+            .Map(move out)
+        }
+        .Set(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
+            .Set(move out)
+        }
+        .LiteralMap(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
+            .LiteralMap(move out)
+        }
+        .LiteralSet(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
+            .LiteralSet(move out)
+        }
+        _ => orig_kind.clone()
+    }
+    copier_push(mut prog, mut built, id, move dup_kind)
+}
+
+priv fn copier_all(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    call: light_cljs.ir.ExprId,
+    mut parameters: Vec<(light_cljs.ir.LocalId, Parameter)>,
+    ids: [light_cljs.ir.ExprId]
+) -> Option<Vec<light_cljs.ir.ExprId>> {
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let .Some(c) = copier_copy(mut prog, mut built, call, mut parameters, ids[i]) else {
+            return .None
+        }
+        out.push(c)
+    }
+    .Some(move out)
+}
+
+priv fn fenced_keys_became_constant(
+    prog: light_cljs.ir.Program,
+    orig_id: light_cljs.ir.ExprId,
+    copy_kind: light_cljs.ir.ExprKind
+) -> bool {
+    match copy_kind {
+        .Map(ck) | .LiteralMap(ck) => {
+            let orig_items: [light_cljs.ir.ExprId] = match prog.exprs[orig_id.index].kind {
+                .Map(ok) | .LiteralMap(ok) => ok.view_of()
+                _ => return false
+            }
+            let i: u64 = 0
+            while i < ck.len() && i < orig_items.len() {
+                if light_cljs.folding_eval.constant_like(prog, prog.exprs[ck[i].index].kind)
+                    && !light_cljs.folding_eval.constant_like(prog, prog.exprs[orig_items[i].index].kind)
+                {
+                    return true
+                }
+                i += 2
+            }
+            false
+        }
+        .Set(ck) | .LiteralSet(ck) => {
+            let orig_items: [light_cljs.ir.ExprId] = match prog.exprs[orig_id.index].kind {
+                .Set(ok) | .LiteralSet(ok) => ok.view_of()
+                _ => return false
+            }
+            let i: u64 = 0
+            while i < ck.len() && i < orig_items.len() {
+                if light_cljs.folding_eval.constant_like(prog, prog.exprs[ck[i].index].kind)
+                    && !light_cljs.folding_eval.constant_like(prog, prog.exprs[orig_items[i].index].kind)
+                {
+                    return true
+                }
+                i += 1
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn copier_copy(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    call: light_cljs.ir.ExprId,
+    mut parameters: Vec<(light_cljs.ir.LocalId, Parameter)>,
+    id: light_cljs.ir.ExprId
+) -> Option<light_cljs.ir.ExprId> {
+    if id.index == call.index {
+        return .None
+    }
+    let orig_kind: light_cljs.ir.ExprKind = prog.exprs[id.index].kind.clone()
+    let kind: light_cljs.ir.ExprKind = match orig_kind {
+        .Nil => .Nil
+        .Bool(b) => .Bool(b)
+        .Number(n) => .Number(n)
+        .String(s) => .String(s)
+        .Keyword(k) => .Keyword(k)
+        .Symbol(s) => .Symbol(s)
+        .Global(g) => .Global(g)
+        .CoreFn(c) => .CoreFn(c)
+        .JsGlobal(j) => .JsGlobal(j)
+        .Local(local) => {
+            let .Some(param) = copier_param(parameters, local) else { return .None }
+            match param {
+                .Value(arg) => return .Some(copier_duplicate(mut prog, mut built, arg))
+                .Local(loc) => .Local(loc)
+                .Moved(arg) => return .Some(arg)
+                .Unread => return .None
+            }
+        }
+        .Let { bindings, body } => {
+            let copies: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(bindings.len())
+            for bi in 0..bindings.len() {
+                let b = bindings[bi]
+                let .Some(ci) = copier_copy(mut prog, mut built, call, mut parameters, b.init) else {
+                    return .None
+                }
+                let copy_loc = fresh(mut prog, b.local)
+                parameters.push((b.local, .Local(copy_loc)))
+                copies.push(light_cljs.ir.LocalInit { local: copy_loc, init: ci })
+            }
+            let .Some(cb) = copier_copy(mut prog, mut built, call, mut parameters, body) else {
+                return .None
+            }
+            .Let { bindings: move copies, body: cb }
+        }
+        .If { test_expr, yes, no } => {
+            let .Some(ct) = copier_copy(mut prog, mut built, call, mut parameters, test_expr) else { return .None }
+            let .Some(cy) = copier_copy(mut prog, mut built, call, mut parameters, yes) else { return .None }
+            let .Some(cn) = copier_copy(mut prog, mut built, call, mut parameters, no) else { return .None }
+            .If { test_expr: ct, yes: cy, no: cn }
+        }
+        .Do(items) => {
+            let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
+            .Do(move cs)
+        }
+        .BooleanHint(inner) => {
+            let .Some(ci) = copier_copy(mut prog, mut built, call, mut parameters, inner) else { return .None }
+            .BooleanHint(ci)
+        }
+        .List(items) => {
+            let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
+            .List(move cs)
+        }
+        .Vector(items) => {
+            let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
+            .Vector(move cs)
+        }
+        .Map(items) => {
+            let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
+            .Map(move cs)
+        }
+        .Set(items) => {
+            let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
+            .Set(move cs)
+        }
+        .LiteralMap(items) => {
+            let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
+            .LiteralMap(move cs)
+        }
+        .LiteralSet(items) => {
+            let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
+            .LiteralSet(move cs)
+        }
+        .Call { callee, args } => {
+            if prog.exprs[callee.index].kind is .Local(local) {
+                if copier_param(parameters, local) is .Some(param) {
+                    let arg_opt: Option<light_cljs.ir.ExprId> = match param {
+                        .Value(a) => .Some(a)
+                        .Moved(a) => .Some(a)
+                        _ => .None
+                    }
+                    if arg_opt is .Some(arg) {
+                        if prog.exprs[arg.index].kind is .JsGlobal(jg) {
+                            if prog.js_globals[jg.index].path.len() > 1 {
+                                return .None
+                            }
+                        }
+                    }
+                }
+            }
+            let .Some(cc) = copier_copy(mut prog, mut built, call, mut parameters, callee) else { return .None }
+            let .Some(ca) = copier_all(mut prog, mut built, call, mut parameters, args) else { return .None }
+            .Call { callee: cc, args: move ca }
+        }
+        .Property { receiver, property } => {
+            let prop = property.clone()
+            let .Some(cr) = copier_copy(mut prog, mut built, call, mut parameters, receiver) else { return .None }
+            .Property { receiver: cr, property: move prop }
+        }
+        .MethodCall { receiver, method, args } => {
+            let meth = method.clone()
+            let .Some(cr) = copier_copy(mut prog, mut built, call, mut parameters, receiver) else { return .None }
+            let .Some(ca) = copier_all(mut prog, mut built, call, mut parameters, args) else { return .None }
+            .MethodCall { receiver: cr, method: move meth, args: move ca }
+        }
+        .JsIndex { receiver, indices } => {
+            let .Some(cr) = copier_copy(mut prog, mut built, call, mut parameters, receiver) else { return .None }
+            let .Some(ci) = copier_all(mut prog, mut built, call, mut parameters, indices) else { return .None }
+            .JsIndex { receiver: cr, indices: move ci }
+        }
+        .Construct { callee, args } => {
+            let .Some(cc) = copier_copy(mut prog, mut built, call, mut parameters, callee) else { return .None }
+            let .Some(ca) = copier_all(mut prog, mut built, call, mut parameters, args) else { return .None }
+            .Construct { callee: cc, args: move ca }
+        }
+        .InstanceOf { class, value } => {
+            let .Some(cc) = copier_copy(mut prog, mut built, call, mut parameters, class) else { return .None }
+            let .Some(cv) = copier_copy(mut prog, mut built, call, mut parameters, value) else { return .None }
+            .InstanceOf { class: cc, value: cv }
+        }
+        .WithMeta { value, metadata } => {
+            let .Some(cv) = copier_copy(mut prog, mut built, call, mut parameters, value) else { return .None }
+            let .Some(cm) = copier_copy(mut prog, mut built, call, mut parameters, metadata) else { return .None }
+            .WithMeta { value: cv, metadata: cm }
+        }
+        _ => return .None
+    }
+    if fenced_keys_became_constant(prog, id, kind) {
+        return .None
+    }
+    .Some(copier_push(mut prog, mut built, id, move kind))
+}
+
+priv fn count_reads(reads: [u32], target: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..reads.len() {
+        if reads[i] == target {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Inline qualifying calls using precomputed `CallShapes` and `ProgramFacts`,
+/// reporting both inline count and whether any fact-inspected site changed.
+pub fn inline_with_facts_checked(
+    mut prog: light_cljs.ir.Program,
+    shapes: light_cljs.call_shapes.CallShapes,
+    mut growth: u64,
+    mut built: Vec<bool>,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation]
+) -> InlineResult {
+    let count = prog.exprs.len()
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+
+    let scan = scan_inline_serial(prog, shapes, top)
+    let (definitions, fenced) = light_cljs.folding.sole_definitions_and_fenced(prog, scan.reached)
+
+    if built.len() < count {
+        built.reserve(count - built.len())
+        while built.len() < count {
+            built.push(false)
+        }
+    }
+
+    let sites: Map<u32, u32> = Map.new()
+    for i in 0..scan.direct_calls.len() {
+        let cid = light_cljs.ir.ExprId { index: scan.direct_calls[i].id.to_u64() }
+        if shapes.call(cid) is .Some(direct) {
+            let fn_key = direct.function.index.to_u32()
+            let prev = sites.get_cloned(fn_key) ?? 0
+            sites.insert(fn_key, prev + 1)
+        }
+    }
+
+    let measured_bodies: Map<u64, CachedBody> = Map.new()
+    let fn_versions: Map<u32, u32> = Map.new()
+
+    let inlined: u64 = 0
+    let invalidated_facts = false
+
+    for ci in 0..scan.direct_calls.len() {
+        let call_info = scan.direct_calls[ci]
+        let call_id = light_cljs.ir.ExprId { index: call_info.id.to_u64() }
+        let .Some(direct) = shapes.call(call_id) else { continue }
+        if call_is_multi_parent(call_info) { continue }
+        let global_opt: Option<light_cljs.ir.GlobalId> = .None
+        let args: Vec<light_cljs.ir.ExprId> = []
+        match prog.exprs[call_id.index].kind {
+            .Call { callee, args: cargs } => {
+                if prog.exprs[callee.index].kind is .Global(g) {
+                    global_opt = .Some(g)
+                    args.reserve(cargs.len())
+                    for ai in 0..cargs.len() { args.push(cargs[ai]) }
+                }
+            }
+            _ => continue
+        }
+        let .Some(global) = global_opt else { continue }
+        if prog.globals[global.index].boolean_tag { continue }
+        let .Some(definition) = definitions[global.index] else { continue }
+        let defined = scan.def_positions.get_cloned(definition.index.to_u32()) ?? light_cljs.folding.NOWHERE
+        if defined.to_u64() >= top.len()
+            || top[defined.to_u64()].index != definition.index
+            || call_info.top_index == light_cljs.folding.NOWHERE
+            || call_info.top_index < defined
+        {
+            continue
+        }
+        if call_info.top_index == defined {
+            let inside = false
+            let func = call_info.owner
+            let target_fn = direct.function.index.to_u32()
+            while func != NO_OWNER {
+                if func == target_fn {
+                    inside = true
+                    break
+                }
+                func = scan.fn_owners.get_cloned(func) ?? NO_OWNER
+            }
+            if !inside { continue }
+        }
+
+        let m_params: Vec<light_cljs.ir.LocalId> = []
+        let m_rest: Option<light_cljs.ir.LocalId> = .None
+        let m_body: light_cljs.ir.ExprId = light_cljs.ir.ExprId { index: 0 }
+        let m_target: light_cljs.ir.RecurTargetId = light_cljs.ir.RecurTargetId { index: 0 }
+        let m_caps_len: u64 = 0
+        let m_async = false
+        match prog.exprs[direct.function.index].kind {
+            .Fn { methods, .. } => {
+                let m = methods[direct.method]
+                m_params.reserve(m.params.len())
+                for pi in 0..m.params.len() { m_params.push(m.params[pi]) }
+                m_rest = m.rest
+                m_body = m.body
+                m_target = m.target
+                m_caps_len = m.captures.len()
+                m_async = m.asynchronous
+            }
+            _ => continue
+        }
+        let fixed = m_params.len()
+        if m_async
+            || m_caps_len > 0
+            || prog.recur_targets[m_target.index].used
+            || (m_rest.is_none() && args.len() != fixed)
+            || args.len() < fixed
+        {
+            continue
+        }
+
+        let closed = shapes.closed(global)
+        let func32 = direct.function.index.to_u32()
+        let call_count = (sites.get_cloned(func32) ?? 0).to_u64()
+        let single = closed && call_count == 1
+        let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
+
+        let key: u64 = (func32.to_u64() << 32) | direct.method
+        let cur_ver = fn_versions.get_cloned(func32) ?? 0
+        let body_opt: Option<Body> = if scan.has_shared {
+            measure(prog, facts, ops, m_body, limit)
+        } else if single {
+            match measured_bodies.remove(key) {
+                .Some(cb) => {
+                    if cb.version == cur_ver {
+                        move cb.body
+                    } else {
+                        measure(prog, facts, ops, m_body, limit)
+                    }
+                }
+                .None => measure(prog, facts, ops, m_body, limit)
+            }
+        } else {
+            let hit = false
+            let cached_res: Option<Body> = .None
+            if measured_bodies.get_view(key) is .Some(cb) {
+                if cb.version == cur_ver {
+                    hit = true
+                    cached_res = cb.body.clone()
+                }
+            }
+            if hit {
+                move cached_res
+            } else {
+                let fresh_body = measure(prog, facts, ops, m_body, limit)
+                let stored = fresh_body.clone()
+                measured_bodies.insert(key, CachedBody { version: cur_ver, body: move stored })
+                move fresh_body
+            }
+        }
+        let .Some(body) = body_opt else { continue }
+        if !single {
+            let site_opt: Option<u64> = if closed { .Some(call_count) } else { .None }
+            if !body.pure || growth < body.nodes || !lowers_cost(body.nodes, args.len(), fixed, site_opt) {
+                continue
+            }
+        }
+        if body.binds && !call_is_block(call_info) {
+            continue
+        }
+
+        let uses: Vec<Use> = Vec.with_capacity(args.len())
+        for index in 0..args.len() {
+            let arg = args[index]
+            let ak = prog.exprs[arg.index].kind
+            let reads: u64 = if index < m_params.len() {
+                count_reads(body.reads, m_params[index].index.to_u32())
+            } else {
+                0
+            }
+            if reads > 0 && trivial(prog, ak) && !builds(prog, built, arg) {
+                uses.push(.Value)
+            } else if reads == 0 && light_cljs.folding_eval.effect_free(prog, ak) {
+                uses.push(.Dropped)
+            } else if reads == 1 && stable(prog, ak) {
+                uses.push(.Moved)
+            } else {
+                uses.push(.Bound)
+            }
+        }
+
+        let bound_count: u64 = 0
+        let bound_idx: u64 = 0
+        for ui in 0..uses.len() {
+            if uses[ui] == .Bound {
+                bound_count += 1
+                bound_idx = ui
+            }
+        }
+        if bound_count == 1 && bound_idx < m_params.len() {
+            let param = m_params[bound_idx]
+            let arg = args[bound_idx]
+            if !light_cljs.folding_eval.scoped(prog, arg)
+                && !light_cljs.ir.expr_awaits(prog, arg)
+                && count_reads(body.reads, param.index.to_u32()) == 1
+                && first_read(prog, m_body, param) == .Found
+            {
+                uses[bound_idx] = .Moved
+            }
+        }
+
+        let any_bound = for ui in 0..uses.len() {
+            if uses[ui] == .Bound {
+                break true
+            }
+        } else {
+            false
+        }
+        if any_bound && !call_is_block(call_info) {
+            continue
+        }
+
+        let saved_exprs = prog.exprs.len()
+        let saved_locals = prog.locals.len()
+        let parameters: Vec<(light_cljs.ir.LocalId, Parameter)> = Vec.with_capacity(args.len() + 1)
+        let bindings: Vec<light_cljs.ir.LocalInit> = []
+        for index in 0..args.len() {
+            let arg = args[index]
+            let u = uses[index]
+            let read: Parameter = match u {
+                .Value => .Value(arg)
+                .Moved => .Moved(arg)
+                .Dropped => .Unread
+                .Bound => {
+                    let like = if index < m_params.len() {
+                        m_params[index]
+                    } else {
+                        match m_rest {
+                            .Some(r) => r
+                            .None => break
+                        }
+                    }
+                    let loc = fresh(mut prog, like)
+                    bindings.push(light_cljs.ir.LocalInit { local: loc, init: arg })
+                    .Local(loc)
+                }
+            }
+            if index < m_params.len() {
+                parameters.push((m_params[index], read))
+            }
+        }
+        if m_rest is .Some(rest) {
+            parameters.push((rest, .Unread))
+        }
+
+        let copy_opt = copier_copy(mut prog, mut built, call_id, mut parameters, m_body)
+        let accepted = match copy_opt {
+            .Some(copy_id) => {
+                !fenced.contains(call_id.index)
+                    || !light_cljs.folding_eval.constant_like(prog, prog.exprs[copy_id.index].kind)
+            }
+            .None => false
+        }
+        if !accepted {
+            prog.exprs.truncate(saved_exprs)
+            prog.locals.truncate(saved_locals)
+            built.truncate(saved_exprs)
+            continue
+        }
+        let .Some(copy_id) = copy_opt else { continue }
+        if bindings.len() == 0 {
+            built[call_id.index] = built[copy_id.index]
+            let repl = prog.exprs[copy_id.index].kind.clone()
+            prog.exprs[call_id.index].kind = move repl
+        } else {
+            built[call_id.index] = false
+            prog.exprs[call_id.index].kind = .Let { bindings: move bindings, body: copy_id }
+        }
+
+        let enclosing = call_info.owner
+        while enclosing != NO_OWNER {
+            let prev_v = fn_versions.get_cloned(enclosing) ?? 0
+            fn_versions.insert(enclosing, prev_v + 1)
+            enclosing = scan.fn_owners.get_cloned(enclosing) ?? NO_OWNER
+        }
+        if !single {
+            growth -= body.nodes
+        }
+        if scan.fact_sites.contains(call_id.index) {
+            invalidated_facts = true
+        }
+        inlined += 1
+    }
+
+    InlineResult { inlined, invalidated_facts }
+}
+
+pub fn inline_with_facts(
+    mut prog: light_cljs.ir.Program,
+    shapes: light_cljs.call_shapes.CallShapes,
+    mut growth: u64,
+    mut built: Vec<bool>,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation]
+) -> u64 {
+    inline_with_facts_checked(mut prog, shapes, mut growth, mut built, facts, ops).inlined
+}
+
+pub fn inline(
+    mut prog: light_cljs.ir.Program,
+    shapes: light_cljs.call_shapes.CallShapes,
+    mut growth: u64,
+    mut built: Vec<bool>,
+    ops: [light_cljs.core_operations.Operation]
+) -> u64 {
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new_light(prog, top)
+    inline_with_facts(mut prog, shapes, mut growth, mut built, facts, ops)
+}
+
+test "inlining small pure and single-use functions" {
+    let ops = light_cljs.core_operations.load_operations()?
+    let src = "(defn add1 [x] (+ x 1)) (defn twice [y] (+ (add1 y) (add1 y))) (twice 4)"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let built = light_cljs.folding.built_literals(prog)
+    let shapes = light_cljs.call_shapes.analyze_for_inlining(prog, ops, [])
+    let growth = growth_budget(prog.exprs.len())
+    let n = inline(mut prog, shapes, mut growth, mut built, ops)
+    assert n >= 2
+}
+
+test "inlining direct inline moves effectful first read" {
+    let ops = light_cljs.core_operations.load_operations()?
+    let src = "(defn inc2 [x] (+ x 2)) (defn run [] (inc2 (js/getVal))) (run)"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let built = light_cljs.folding.built_literals(prog)
+    let shapes = light_cljs.call_shapes.analyze_for_inlining(prog, ops, [])
+    let growth = growth_budget(prog.exprs.len())
+    let n = inline(mut prog, shapes, mut growth, mut built, ops)
+    assert n >= 1
+}
+
+test "inlining rejects await direct move in value position" {
+    let ops = light_cljs.core_operations.load_operations()?
+    let src = "(defn id [x] (+ x 1)) (defn ^:async f [p] [(id (await p))])"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let built = light_cljs.folding.built_literals(prog)
+    let shapes = light_cljs.call_shapes.analyze_for_inlining(prog, ops, [])
+    let growth = growth_budget(prog.exprs.len())
+    let n = inline(mut prog, shapes, mut growth, mut built, ops)
+    assert n == 0
+}

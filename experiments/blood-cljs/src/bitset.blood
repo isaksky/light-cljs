@@ -28,6 +28,20 @@ pub fn BitSet.set(mut bs: BitSet, idx: u64) -> bool {
 }
 
 @overflow(wrap)
+pub fn BitSet.resize(mut bs: BitSet, new_bits: u64) {
+    let needed = (new_bits + 63) / 64
+    if bs.words.len() < needed {
+        bs.words.reserve(needed - bs.words.len())
+        while bs.words.len() < needed {
+            bs.words.push(0)
+        }
+    }
+    if new_bits > bs.len {
+        bs.len = new_bits
+    }
+}
+
+@overflow(wrap)
 pub fn BitSet.contains(bs: BitSet, idx: u64) -> bool {
     if idx >= bs.len {
         return false
@@ -224,4 +238,12 @@ test "bitset operations" {
     assert bs.count_ones() == 4
     bs.reset_all()
     assert bs.is_empty()
+    bs.resize(260)
+    assert bs.len == 260
+    assert !bs.set(259)
+    assert bs.contains(259)
+    assert bs.count_ones() == 1
+    bs.resize(100)
+    assert bs.len == 260
+    assert bs.contains(259)
 }

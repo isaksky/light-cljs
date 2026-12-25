@@ -1,0 +1,2502 @@
+namespace light_cljs.folding
+
+pub const NOWHERE: u32 = 0xFFFFFFFFu32
+const COPIED_STRING_LIMIT: u64 = 16
+const COPY_LIMIT: u64 = 256
+const SWEEPS: u64 = 4
+const FLUSH_BATCH: u64 = 64
+
+priv struct TopForms {
+    top: Vec<light_cljs.ir.ExprId>
+    top_discarded: Vec<bool>
+    spine_dos: Vec<(light_cljs.ir.ExprId, bool)>
+    spine_bits: light_cljs.bitset.BitSet
+    spine_shared: bool
+    root_is_do: bool
+}
+
+priv fn walk_top_forms(
+    prog: light_cljs.ir.Program,
+    id: light_cljs.ir.ExprId,
+    discarded: bool,
+    mut top: Vec<light_cljs.ir.ExprId>,
+    mut top_discarded: Vec<bool>,
+    mut spine_dos: Vec<(light_cljs.ir.ExprId, bool)>,
+    mut spine_bits: light_cljs.bitset.BitSet,
+    spine_shared: bool
+) -> bool {
+    let shared = spine_shared
+    match prog.exprs[id.index].kind {
+        .Do(items) => {
+            let already = spine_bits.set(id.index)
+            if already {
+                shared = true
+            }
+            let n = items.len()
+            let last = if n > 0 { n - 1 } else { 0 }
+            for i in 0..n {
+                shared = walk_top_forms(
+                    prog,
+                    items[i],
+                    discarded || i != last,
+                    mut top,
+                    mut top_discarded,
+                    mut spine_dos,
+                    mut spine_bits,
+                    shared
+                )
+            }
+            if !already {
+                spine_dos.push((id, discarded))
+            }
+            shared
+        }
+        _ => {
+            top.push(id)
+            top_discarded.push(discarded)
+            shared
+        }
+    }
+}
+
+priv fn collect_top_forms(prog: light_cljs.ir.Program) -> TopForms {
+    let count = prog.exprs.len()
+    let root_is_do = prog.exprs[prog.root.index].kind is .Do(_)
+    let top: Vec<light_cljs.ir.ExprId> = []
+    let top_discarded: Vec<bool> = []
+    let spine_dos: Vec<(light_cljs.ir.ExprId, bool)> = []
+    let spine_bits = light_cljs.bitset.BitSet.new(count)
+    let spine_shared = walk_top_forms(
+        prog,
+        prog.root,
+        false,
+        mut top,
+        mut top_discarded,
+        mut spine_dos,
+        mut spine_bits,
+        false
+    )
+    TopForms {
+        top,
+        top_discarded,
+        spine_dos,
+        spine_bits,
+        spine_shared,
+        root_is_do
+    }
+}
+
+@overflow(wrap)
+priv fn sat_inc_u8(v: u8) -> u8 {
+    if v < 255 { v + 1 } else { 255 }
+}
+
+@overflow(wrap)
+priv fn sat_inc_u32(v: u32) -> u32 {
+    if v < 0xFFFFFFFFu32 { v + 1 } else { 0xFFFFFFFFu32 }
+}
+
+priv fn recompute_first_positions(
+    prog: light_cljs.ir.Program,
+    top: [light_cljs.ir.ExprId],
+    mut position: Vec<u32>
+) {
+    for p in mut position {
+        p = NOWHERE
+    }
+    let pending: Vec<light_cljs.ir.ExprId> = []
+    let children: Vec<light_cljs.ir.ExprId> = []
+    for index in 0..top.len() {
+        let form = top[index]
+        let pos = index.to_u32()
+        if position[form.index] == NOWHERE {
+            position[form.index] = pos
+            pending.push(form)
+            while pending.len() > 0 {
+                let id = pending.pop() catch { std.NotFound { .. } => break }
+                children.clear()
+                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                for ci in 0..children.len() {
+                    let child = children[ci]
+                    if position[child.index] == NOWHERE {
+                        position[child.index] = pos
+                        pending.push(child)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv struct FoldReachData {
+    position: Vec<u32>
+    parents: Vec<u8>
+    reads: Vec<u32>
+    saw_spine_edge: bool
+}
+
+priv fn scan_fold_reachability_serial(prog: light_cljs.ir.Program, forms: TopForms) -> FoldReachData {
+    let count = prog.exprs.len()
+    let position: Vec<u32> = Vec.with_capacity(count)
+    let parents: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count {
+        position.push(NOWHERE)
+        parents.push(0)
+    }
+    let reads: Vec<u32> = Vec.with_capacity(prog.locals.len())
+    for _ in 0..prog.locals.len() {
+        reads.push(0)
+    }
+    let reached = light_cljs.bitset.BitSet.new(count)
+    let saw_spine_edge = forms.spine_shared
+
+    if forms.root_is_do {
+        let spine: Vec<light_cljs.ir.ExprId> = [prog.root]
+        let _ = reached.set(prog.root.index)
+        while spine.len() > 0 {
+            let d = spine.pop() catch { std.NotFound { .. } => break }
+            if prog.exprs[d.index].kind is .Do(children) {
+                for ci in 0..children.len() {
+                    let c = children[ci]
+                    parents[c.index] = sat_inc_u8(parents[c.index])
+                    if prog.exprs[c.index].kind is .Do(_) && !reached.set(c.index) {
+                        spine.push(c)
+                    }
+                }
+            }
+        }
+    }
+
+    let pending: Vec<light_cljs.ir.ExprId> = []
+    let children: Vec<light_cljs.ir.ExprId> = []
+    for index in 0..forms.top.len() {
+        let form = forms.top[index]
+        let pos = index.to_u32()
+        if position[form.index] == NOWHERE {
+            position[form.index] = pos
+            if !reached.set(form.index) {
+                pending.push(form)
+                while pending.len() > 0 {
+                    let id = pending.pop() catch { std.NotFound { .. } => break }
+                    if prog.exprs[id.index].kind is .Local(local) {
+                        reads[local.index] = sat_inc_u32(reads[local.index])
+                    }
+                    children.clear()
+                    light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                    for ci in 0..children.len() {
+                        let child = children[ci]
+                        parents[child.index] = sat_inc_u8(parents[child.index])
+                        if prog.exprs[child.index].kind is .Do(_) && forms.spine_bits.contains(child.index) {
+                            saw_spine_edge = true
+                        }
+                        if position[child.index] == NOWHERE {
+                            position[child.index] = pos
+                        }
+                        if !reached.set(child.index) {
+                            pending.push(child)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if saw_spine_edge {
+        recompute_first_positions(prog, forms.top, mut position)
+    }
+
+    FoldReachData { position, parents, reads, saw_spine_edge }
+}
+
+priv fn mark_target_global(
+    prog: light_cljs.ir.Program,
+    target_in: light_cljs.ir.ExprId,
+    mut assigned: light_cljs.bitset.BitSet
+) {
+    let target = target_in
+    while prog.exprs[target.index].kind is .BooleanHint(inner) {
+        target = inner
+    }
+    if prog.exprs[target.index].kind is .Global(g) {
+        let _ = assigned.set(g.index)
+    }
+}
+
+priv struct FoldArenaFacts {
+    definitions: Vec<Option<light_cljs.ir.ExprId>>
+    pinned: light_cljs.bitset.BitSet
+    assignable: light_cljs.bitset.BitSet
+    fenced: light_cljs.bitset.BitSet
+}
+
+priv fn scan_fold_arena(prog: light_cljs.ir.Program, position: [u32]) -> FoldArenaFacts {
+    let count = prog.exprs.len()
+    let globals = prog.globals.len()
+    let locals = prog.locals.len()
+
+    let def_counts: Vec<u32> = Vec.with_capacity(globals)
+    let def_exprs: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(globals)
+    for _ in 0..globals {
+        def_counts.push(0)
+        def_exprs.push(.None)
+    }
+    let assigned = light_cljs.bitset.BitSet.new(globals)
+    let pinned = light_cljs.bitset.BitSet.new(locals)
+    let assignable = light_cljs.bitset.BitSet.new(locals)
+    let fenced = light_cljs.bitset.BitSet.new(count)
+    let gbuf: Vec<light_cljs.ir.GlobalId> = []
+
+    let fb_keys = prog.field_bindings.keys_view()
+    for i in 0..fb_keys.len() {
+        let loc = fb_keys[i]
+        let _ = pinned.set(loc.index)
+        let _ = assignable.set(loc.index)
+    }
+
+    for index in 0..count {
+        let kind = prog.exprs[index].kind
+        match kind {
+            .SetGlobal { target, .. } => {
+                mark_target_global(prog, target, mut assigned)
+                if prog.exprs[target.index].kind is .Local(local) {
+                    let _ = pinned.set(local.index)
+                    let _ = assignable.set(local.index)
+                }
+            }
+            .Binding { bindings, .. } => {
+                for bi in 0..bindings.len() {
+                    mark_target_global(prog, bindings[bi].first, mut assigned)
+                }
+            }
+            .JsTemplate { args, .. } => {
+                for ai in 0..args.len() {
+                    let arg = args[ai]
+                    mark_target_global(prog, arg, mut assigned)
+                    if prog.exprs[arg.index].kind is .Local(local) {
+                        let _ = pinned.set(local.index)
+                        let _ = assignable.set(local.index)
+                    }
+                }
+            }
+            .Def { global, init, once, .. } => {
+                if position[index] != NOWHERE && (init.is_some() || once) {
+                    def_counts[global.index] += 1
+                    def_exprs[global.index] = .Some(light_cljs.ir.ExprId { index })
+                }
+            }
+            .Global(_) => ()
+            .Fn { methods, .. } => {
+                for mi in 0..methods.len() {
+                    let caps = methods[mi].captures
+                    for ci in 0..caps.len() {
+                        let _ = pinned.set(caps[ci].index)
+                    }
+                }
+            }
+            .Reify { captures, methods, .. } => {
+                for ci in 0..captures.len() {
+                    let _ = pinned.set(captures[ci].index)
+                }
+                for mi in 0..methods.len() {
+                    let caps = methods[mi].method.captures
+                    for ci in 0..caps.len() {
+                        let _ = pinned.set(caps[ci].index)
+                    }
+                }
+            }
+            .DefType { methods, .. } | .ExtendType { methods, .. } => {
+                gbuf.clear()
+                light_cljs.ir.push_globals(kind, mut gbuf)
+                for gi in 0..gbuf.len() {
+                    let _ = assigned.set(gbuf[gi].index)
+                }
+                for mi in 0..methods.len() {
+                    let caps = methods[mi].method.captures
+                    for ci in 0..caps.len() {
+                        let _ = pinned.set(caps[ci].index)
+                    }
+                }
+            }
+            .Map(items) | .LiteralMap(items) => {
+                let i: u64 = 0
+                while i < items.len() {
+                    let key = items[i]
+                    let _ = fenced.set(key.index)
+                    if prog.exprs[key.index].kind is .Local(local) {
+                        let _ = pinned.set(local.index)
+                    }
+                    i += 2
+                }
+            }
+            .Set(items) | .LiteralSet(items) => {
+                for i in 0..items.len() {
+                    let member = items[i]
+                    let _ = fenced.set(member.index)
+                    if prog.exprs[member.index].kind is .Local(local) {
+                        let _ = pinned.set(local.index)
+                    }
+                }
+            }
+            _ => {
+                gbuf.clear()
+                light_cljs.ir.push_globals(kind, mut gbuf)
+                for gi in 0..gbuf.len() {
+                    let _ = assigned.set(gbuf[gi].index)
+                }
+            }
+        }
+    }
+
+    let definitions: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(globals)
+    for g in 0..globals {
+        if def_counts[g] == 1 && !assigned.contains(g) {
+            definitions.push(def_exprs[g])
+        } else {
+            definitions.push(.None)
+        }
+    }
+    FoldArenaFacts { definitions, pinned, assignable, fenced }
+}
+
+/// Fused single-pass `sole_definitions` + `fenced_positions` for `inlining`.
+pub fn sole_definitions_and_fenced(
+    prog: light_cljs.ir.Program,
+    reached: light_cljs.bitset.BitSet
+) -> (Vec<Option<light_cljs.ir.ExprId>>, light_cljs.bitset.BitSet) {
+    let count = prog.exprs.len()
+    let globals = prog.globals.len()
+
+    let def_counts: Vec<u32> = Vec.with_capacity(globals)
+    let def_exprs: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(globals)
+    for _ in 0..globals {
+        def_counts.push(0)
+        def_exprs.push(.None)
+    }
+    let assigned = light_cljs.bitset.BitSet.new(globals)
+    let fenced = light_cljs.bitset.BitSet.new(count)
+    let gbuf: Vec<light_cljs.ir.GlobalId> = []
+
+    for index in 0..count {
+        let kind = prog.exprs[index].kind
+        match kind {
+            .SetGlobal { target, .. } => mark_target_global(prog, target, mut assigned)
+            .Binding { bindings, .. } => {
+                for bi in 0..bindings.len() {
+                    mark_target_global(prog, bindings[bi].first, mut assigned)
+                }
+            }
+            .JsTemplate { args, .. } => {
+                for ai in 0..args.len() {
+                    mark_target_global(prog, args[ai], mut assigned)
+                }
+            }
+            .Def { global, init, once, .. } => {
+                if reached.contains(index) && (init.is_some() || once) {
+                    def_counts[global.index] += 1
+                    def_exprs[global.index] = .Some(light_cljs.ir.ExprId { index })
+                }
+            }
+            .Global(_) => ()
+            .Map(items) | .LiteralMap(items) => {
+                let i: u64 = 0
+                while i < items.len() {
+                    let _ = fenced.set(items[i].index)
+                    i += 2
+                }
+            }
+            .Set(items) | .LiteralSet(items) => {
+                for i in 0..items.len() {
+                    let _ = fenced.set(items[i].index)
+                }
+            }
+            _ => {
+                gbuf.clear()
+                light_cljs.ir.push_globals(kind, mut gbuf)
+                for gi in 0..gbuf.len() {
+                    let _ = assigned.set(gbuf[gi].index)
+                }
+            }
+        }
+    }
+
+    let definitions: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(globals)
+    for g in 0..globals {
+        if def_counts[g] == 1 && !assigned.contains(g) {
+            definitions.push(def_exprs[g])
+        } else {
+            definitions.push(.None)
+        }
+    }
+    (move definitions, move fenced)
+}
+
+priv struct ConstantGlobals {
+    values: Vec<Option<(u32, light_cljs.ir.ExprKind)>>
+    collections: Vec<Option<(u32, light_cljs.ir.ExprId)>>
+    returns: Vec<Option<(u32, light_cljs.ir.ExprKind)>>
+}
+
+priv fn called_global_ov(
+    prog: light_cljs.ir.Program,
+    ov: light_cljs.folding_eval.FoldOverlay,
+    callee_in: light_cljs.ir.ExprId
+) -> Option<light_cljs.ir.GlobalId> {
+    let callee = callee_in
+    loop {
+        match light_cljs.folding_eval.overlay_kind(prog, ov, callee) {
+            .BooleanHint(inner) => { callee = inner }
+            .Global(global) => return .Some(global)
+            _ => return .None
+        }
+    }
+}
+
+priv fn known_value(
+    prog: light_cljs.ir.Program,
+    ov: light_cljs.folding_eval.FoldOverlay,
+    known: ConstantGlobals,
+    id_in: light_cljs.ir.ExprId,
+    at: u32
+) -> Option<light_cljs.ir.ExprKind> {
+    let id = light_cljs.ir.unwrap_do(prog, id_in)
+    match prog.exprs[id.index].kind {
+        .BooleanHint(inner) => {
+            let .Some(val) = known_value(prog, ov, known, inner, at) else {
+                return .None
+            }
+            let .Some(c) = light_cljs.folding_eval.constant_of_kind_ov(prog, ov, val) else {
+                return .None
+            }
+            if c.truth_is_js() {
+                .Some(move val)
+            } else {
+                .None
+            }
+        }
+        .Global(global) => match known.values[global.index] {
+            .Some((defined, value)) => {
+                if defined < at { .Some(value.clone()) } else { .None }
+            }
+            .None => .None
+        }
+        .Call { callee, args } => {
+            if args.len() != 0 { return .None }
+            let .Some(g) = called_global_ov(prog, ov, callee) else { return .None }
+            match known.returns[g.index] {
+                .Some((defined, value)) => {
+                    if defined < at { .Some(value.clone()) } else { .None }
+                }
+                .None => .None
+            }
+        }
+        _ => {
+            let kind = prog.exprs[id.index].kind
+            if light_cljs.folding_eval.constant_of_kind_ov(prog, ov, kind).is_some() {
+                .Some(kind.clone())
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn constant_globals_from_defs(
+    prog: light_cljs.ir.Program,
+    top: [light_cljs.ir.ExprId],
+    position: [u32],
+    definitions: [Option<light_cljs.ir.ExprId>]
+) -> ConstantGlobals {
+    let count = prog.globals.len()
+    let values: Vec<Option<(u32, light_cljs.ir.ExprKind)>> = Vec.with_capacity(count)
+    let collections: Vec<Option<(u32, light_cljs.ir.ExprId)>> = Vec.with_capacity(count)
+    let returns: Vec<Option<(u32, light_cljs.ir.ExprKind)>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        values.push(.None)
+        collections.push(.None)
+        returns.push(.None)
+    }
+    let known = ConstantGlobals { values, collections, returns }
+    let ov = light_cljs.folding_eval.FoldOverlay.empty(prog)
+
+    let order: Vec<(u32, u64, light_cljs.ir.ExprId)> = []
+    for index in 0..definitions.len() {
+        let .Some(def) = definitions[index] else { continue }
+        let at = position[def.index]
+        if at.to_u64() >= top.len() || top[at.to_u64()].index != def.index {
+            continue
+        }
+        if prog.exprs[def.index].kind is .Def { init: .Some(init), once: false, test_expr: .None, .. } {
+            order.push((at, index, init))
+        }
+    }
+    order.sort_by { a, b =>
+        if a.0 < b.0 { std.Ordering.Less }
+        else if a.0 > b.0 { std.Ordering.Greater }
+        else if a.1 < b.1 { std.Ordering.Less }
+        else if a.1 > b.1 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+
+    for oi in 0..order.len() {
+        let (at, index, init_raw) = order[oi]
+        let binding = prog.globals[index]
+        let init = light_cljs.ir.unwrap_do(prog, init_raw)
+        if binding.constant && light_cljs.folding_eval.constant_of_ov(prog, ov, init).is_some() {
+            known.values[index] = .Some((at, prog.exprs[init.index].kind.clone()))
+        } else if known_value(prog, ov, known, init, at) is .Some(val) {
+            let tag_ok = !binding.boolean_tag || (val is .Bool(_) | .Nil)
+            let str_ok = binding.constant || match val {
+                .String(sid) => prog.strings[sid.index].len() <= COPIED_STRING_LIMIT
+                _ => true
+            }
+            if tag_ok && str_ok {
+                known.values[index] = .Some((at, move val))
+            }
+        } else if binding.constant && light_cljs.folding_eval.shape_unwrapped_ov(prog, ov, init).is_some() {
+            known.collections[index] = .Some((at, init))
+        } else if prog.exprs[init.index].kind is .Fn { methods, .. } && methods.len() == 1 {
+            let m = methods[0]
+            if m.params.len() == 0 && m.rest.is_none() && !m.asynchronous {
+                if known_value(prog, ov, known, m.body, at) is .Some(val) {
+                    let tag_ok = !binding.boolean_tag || (val is .Bool(_) | .Nil)
+                    let str_ok = binding.constant || match val {
+                        .String(sid) => prog.strings[sid.index].len() <= COPIED_STRING_LIMIT
+                        _ => true
+                    }
+                    if tag_ok && str_ok {
+                        known.returns[index] = .Some((at, move val))
+                    }
+                }
+            }
+        }
+    }
+    known
+}
+
+priv struct FoldTables {
+    replaced: Vec<str>
+    position: Vec<u32>
+    globals: Vec<Option<(u32, light_cljs.ir.ExprKind)>>
+    collections: Vec<Option<(u32, light_cljs.ir.ExprId)>>
+    returns: Vec<Option<(u32, light_cljs.ir.ExprKind)>>
+    pinned: light_cljs.bitset.BitSet
+    assignable: light_cljs.bitset.BitSet
+    reads: Vec<u32>
+    kept: light_cljs.bitset.BitSet
+    fenced: light_cljs.bitset.BitSet
+    parents: Vec<u8>
+}
+
+priv struct Folder {
+    ov: light_cljs.folding_eval.FoldOverlay
+    visited: light_cljs.bitset.BitSet
+    new_built: Vec<bool>
+    new_positions: Vec<u32>
+    built_overrides: Map<u64, bool>
+    locals: Map<u32, light_cljs.ir.ExprKind>
+    local_undo: Vec<(u32, Option<light_cljs.ir.ExprKind>)>
+    truths: Set<u32>
+    truth_undo: Vec<u32>
+    bound: Map<u32, light_cljs.ir.ExprId>
+    bound_undo: Vec<(u32, Option<light_cljs.ir.ExprId>)>
+    classes: Map<u64, light_cljs.folding_eval.ConstantClass>
+    folded: u64
+    saw_shared_unread_let: bool
+}
+
+priv fn folder_new(prog: light_cljs.ir.Program, move visited: light_cljs.bitset.BitSet) -> Folder {
+    Folder {
+        ov: light_cljs.folding_eval.FoldOverlay.for_batch(prog),
+        visited: move visited,
+        new_built: [],
+        new_positions: [],
+        built_overrides: Map.new(),
+        locals: Map.new(),
+        local_undo: [],
+        truths: Set.new(),
+        truth_undo: [],
+        bound: Map.new(),
+        bound_undo: [],
+        classes: Map.new(),
+        folded: 0,
+        saw_shared_unread_let: false
+    }
+}
+
+priv fn folder_position_of(f: Folder, tables: FoldTables, id: light_cljs.ir.ExprId) -> u32 {
+    if id.index >= f.ov.base_exprs {
+        f.new_positions[id.index - f.ov.base_exprs]
+    } else if id.index < tables.position.len() {
+        tables.position[id.index]
+    } else {
+        NOWHERE
+    }
+}
+
+priv fn folder_built_of(f: Folder, built: [bool], id: light_cljs.ir.ExprId) -> bool {
+    if id.index >= f.ov.base_exprs {
+        f.new_built[id.index - f.ov.base_exprs]
+    } else if f.built_overrides.get_cloned(id.index) is .Some(v) {
+        v
+    } else if id.index < built.len() {
+        built[id.index]
+    } else {
+        false
+    }
+}
+
+priv fn folder_set_built(mut f: Folder, built: [bool], id: light_cljs.ir.ExprId, val: bool) {
+    if id.index >= f.ov.base_exprs {
+        f.new_built[id.index - f.ov.base_exprs] = val
+    } else if folder_built_of(f, built, id) != val {
+        f.built_overrides.insert(id.index, val)
+    }
+}
+
+priv fn folder_set_kind(mut f: Folder, id: light_cljs.ir.ExprId, move kind: light_cljs.ir.ExprKind) {
+    let _ = f.classes.remove(id.index)
+    if id.index >= f.ov.base_exprs {
+        f.ov.new_exprs[id.index - f.ov.base_exprs].kind = move kind
+    } else if f.ov.modified_bits.contains(id.index) {
+        let slot = f.ov.delta_map.get_cloned(id.index) ?? 0
+        f.ov.replacements[slot].1 = move kind
+    } else {
+        let slot = f.ov.replacements.len()
+        f.ov.replacements.push((id, move kind))
+        f.ov.delta_map.insert(id.index, slot)
+        let _ = f.ov.modified_bits.set(id.index)
+    }
+}
+
+priv fn folder_constant_to_kind(
+    mut f: Folder,
+    move constant: light_cljs.folding_eval.Constant
+) -> light_cljs.ir.ExprKind {
+    match constant {
+        .Nil => .Nil
+        .Bool(v) => .Bool(v)
+        .Number(v) => .Number(v)
+        .String(units) => {
+            let sid = light_cljs.ir.StringId { index: f.ov.base_strings + f.ov.new_strings.len() }
+            f.ov.new_strings.push(move units)
+            .String(sid)
+        }
+        .Keyword(lit) => .Keyword(lit)
+        .Symbol(lit) => .Symbol(lit)
+        .Collection(_) => .Nil
+    }
+}
+
+priv fn folder_push_local(
+    mut f: Folder,
+    local: light_cljs.ir.LocalId,
+    move kind: light_cljs.ir.ExprKind
+) {
+    let key = local.index.to_u32()
+    let prev = f.locals.remove(key)
+    f.locals.insert(key, move kind)
+    f.local_undo.push((key, move prev))
+}
+
+priv fn folder_push_bound(
+    mut f: Folder,
+    local: light_cljs.ir.LocalId,
+    init: light_cljs.ir.ExprId
+) {
+    let key = local.index.to_u32()
+    let prev = f.bound.remove(key)
+    f.bound.insert(key, init)
+    f.bound_undo.push((key, prev))
+}
+
+priv fn folder_push_truth(mut f: Folder, local: light_cljs.ir.LocalId) {
+    let key = local.index.to_u32()
+    if f.truths.insert(key) {
+        f.truth_undo.push(key)
+    }
+}
+
+priv fn folder_rollback_scopes(
+    mut f: Folder,
+    saved_locals: u64,
+    saved_truths: u64,
+    saved_bound: u64
+) {
+    while f.local_undo.len() > saved_locals {
+        let (key, prev) = f.local_undo.pop() catch { std.NotFound { .. } => break }
+        match prev {
+            .Some(kind) => f.locals.insert(key, move kind)
+            .None => { let _ = f.locals.remove(key) }
+        }
+    }
+    while f.truth_undo.len() > saved_truths {
+        let key = f.truth_undo.pop() catch { std.NotFound { .. } => break }
+        let _ = f.truths.remove(key)
+    }
+    while f.bound_undo.len() > saved_bound {
+        let (key, prev) = f.bound_undo.pop() catch { std.NotFound { .. } => break }
+        match prev {
+            .Some(init) => f.bound.insert(key, init)
+            .None => { let _ = f.bound.remove(key) }
+        }
+    }
+}
+
+priv fn folder_push(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    mut f: Folder,
+    like: light_cljs.ir.ExprId,
+    move kind: light_cljs.ir.ExprKind
+) -> light_cljs.ir.ExprId {
+    let (span, context, source_index, compile_half) = if like.index >= f.ov.base_exprs {
+        let t = f.ov.new_exprs[like.index - f.ov.base_exprs]
+        (t.span, t.context, t.source_index, t.compile_half)
+    } else {
+        let t = prog.exprs[like.index]
+        (t.span, t.context, t.source_index, t.compile_half)
+    }
+    let pos = folder_position_of(f, tables, like)
+    let id = light_cljs.ir.ExprId { index: f.ov.base_exprs + f.ov.new_exprs.len() }
+    f.ov.new_exprs.push(light_cljs.ir.Expr {
+        kind: move kind,
+        span,
+        context,
+        source_index,
+        compile_half
+    })
+    f.new_built.push(false)
+    f.new_positions.push(pos)
+    id
+}
+
+priv fn folder_constant_class(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    mut f: Folder,
+    id: light_cljs.ir.ExprId
+) -> bool {
+    light_cljs.folding_eval.constant_nodes_ov(
+        prog,
+        f.ov,
+        tables.replaced,
+        mut f.classes,
+        id
+    ).is_some()
+}
+
+priv fn folder_collection(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    mut f: Folder,
+    id_in: light_cljs.ir.ExprId
+) -> Option<light_cljs.ir.ExprId> {
+    let id = id_in
+    let steps = f.bound.len() + 3
+    for _ in 0..steps {
+        let kind = light_cljs.folding_eval.overlay_kind(prog, f.ov, id)
+        match kind {
+            .Local(local) => {
+                let .Some(next) = f.bound.get_cloned(local.index.to_u32()) else {
+                    return .None
+                }
+                id = next
+            }
+            .Global(global) => {
+                let .Some((at, literal)) = tables.collections[global.index] else {
+                    return .None
+                }
+                let read = folder_position_of(f, tables, id)
+                if read == NOWHERE || read <= at {
+                    return .None
+                }
+                id = literal
+            }
+            _ => {
+                if light_cljs.folding_eval.shape_unwrapped_ov(prog, f.ov, id).is_none() {
+                    return .None
+                }
+                return if folder_constant_class(prog, tables, mut f, id) {
+                    .Some(id)
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn folder_is_bound_candidate(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    f: Folder,
+    init: light_cljs.ir.ExprId
+) -> bool {
+    match light_cljs.folding_eval.overlay_kind(prog, f.ov, init) {
+        .Local(other) => f.bound.get_cloned(other.index.to_u32()).is_some()
+        .Global(global) => tables.collections[global.index].is_some()
+        _ => light_cljs.folding_eval.shape_unwrapped_ov(prog, f.ov, init).is_some()
+    }
+}
+
+priv fn folder_keyed(
+    prog: light_cljs.ir.Program,
+    f: Folder,
+    id_in: light_cljs.ir.ExprId
+) -> Option<light_cljs.ir.ExprId> {
+    let id = id_in
+    let steps = f.bound.len() + 2
+    for _ in 0..steps {
+        match light_cljs.folding_eval.overlay_kind(prog, f.ov, id) {
+            .Local(local) => {
+                let .Some(next) = f.bound.get_cloned(local.index.to_u32()) else {
+                    return .None
+                }
+                id = next
+            }
+            .Map(items) => {
+                let i: u64 = 0
+                while i < items.len() {
+                    if light_cljs.folding_eval.constant_item_ov(prog, f.ov, items[i]).is_none() {
+                        return .None
+                    }
+                    i += 2
+                }
+                if light_cljs.folding_eval.distinct_keys_ov(prog, f.ov, items.view_of(), 2) {
+                    return .Some(id)
+                }
+                return .None
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn folder_value(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    mut f: Folder,
+    id: light_cljs.ir.ExprId
+) -> Option<light_cljs.folding_eval.Constant> {
+    match light_cljs.folding_eval.constant_of_ov(prog, f.ov, id) {
+        .Some(c) => .Some(move c)
+        .None => match folder_collection(prog, tables, mut f, id) {
+            .Some(cid) => .Some(.Collection(cid))
+            .None => .None
+        }
+    }
+}
+
+priv fn folder_copyable(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    id: light_cljs.ir.ExprId
+) -> bool {
+    if light_cljs.folding_eval.constant_of_ov(prog, f.ov, id).is_some() {
+        return true
+    }
+    if !folder_constant_class(prog, tables, mut f, id) {
+        return false
+    }
+    let pending: Vec<light_cljs.ir.ExprId> = [id]
+    let nodes: u64 = 0
+    while pending.len() > 0 {
+        let node = pending.pop() catch { std.NotFound { .. } => break }
+        nodes += 1
+        if nodes > COPY_LIMIT || folder_built_of(f, built, node) {
+            return false
+        }
+        light_cljs.ir.push_children(light_cljs.folding_eval.overlay_kind(prog, f.ov, node), mut pending)
+    }
+    true
+}
+
+priv fn folder_copy(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    id: light_cljs.ir.ExprId
+) -> Option<light_cljs.ir.ExprKind> {
+    if !folder_copyable(prog, tables, built, mut f, id) {
+        return .None
+    }
+    let kind = light_cljs.folding_eval.overlay_kind(prog, f.ov, id).to_owned()
+    match kind {
+        .Vector(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(ck) = folder_copy(prog, tables, built, mut f, items[i]) else { return .None }
+                out.push(folder_push(prog, tables, mut f, items[i], move ck))
+            }
+            .Some(.Vector(move out))
+        }
+        .List(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(ck) = folder_copy(prog, tables, built, mut f, items[i]) else { return .None }
+                out.push(folder_push(prog, tables, mut f, items[i], move ck))
+            }
+            .Some(.List(move out))
+        }
+        .Map(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(ck) = folder_copy(prog, tables, built, mut f, items[i]) else { return .None }
+                out.push(folder_push(prog, tables, mut f, items[i], move ck))
+            }
+            .Some(.Map(move out))
+        }
+        .Set(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(ck) = folder_copy(prog, tables, built, mut f, items[i]) else { return .None }
+                out.push(folder_push(prog, tables, mut f, items[i], move ck))
+            }
+            .Some(.Set(move out))
+        }
+        .LiteralMap(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(ck) = folder_copy(prog, tables, built, mut f, items[i]) else { return .None }
+                out.push(folder_push(prog, tables, mut f, items[i], move ck))
+            }
+            .Some(.LiteralMap(move out))
+        }
+        .LiteralSet(items) => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(ck) = folder_copy(prog, tables, built, mut f, items[i]) else { return .None }
+                out.push(folder_push(prog, tables, mut f, items[i], move ck))
+            }
+            .Some(.LiteralSet(move out))
+        }
+        .ReaderLiteral { kind: lk, items, quoted } => {
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(ck) = folder_copy(prog, tables, built, mut f, items[i]) else { return .None }
+                out.push(folder_push(prog, tables, mut f, items[i], move ck))
+            }
+            .Some(.ReaderLiteral { kind: lk, items: move out, quoted })
+        }
+        .WithMeta { value, metadata } => {
+            let .Some(vk) = folder_copy(prog, tables, built, mut f, value) else { return .None }
+            let vc = folder_push(prog, tables, mut f, value, move vk)
+            let .Some(mk) = folder_copy(prog, tables, built, mut f, metadata) else { return .None }
+            let mc = folder_push(prog, tables, mut f, metadata, move mk)
+            .Some(.WithMeta { value: vc, metadata: mc })
+        }
+        _ => .Some(move kind)
+    }
+}
+
+priv fn folder_adopt(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    parent: light_cljs.ir.ExprId,
+    child: light_cljs.ir.ExprId
+) -> Option<light_cljs.ir.ExprKind> {
+    if child.index < f.ov.base_exprs && tables.kept.contains(child.index) {
+        return .None
+    }
+    if parent.index < f.ov.base_exprs
+        && tables.fenced.contains(parent.index)
+        && light_cljs.folding_eval.constant_like_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, child))
+    {
+        return .None
+    }
+    let child_built = folder_built_of(f, built, child)
+    folder_set_built(mut f, built, parent, child_built)
+    f.folded += 1
+    .Some(light_cljs.folding_eval.overlay_kind(prog, f.ov, child).to_owned())
+}
+
+priv fn folder_check_skipped_unread_let(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    mut f: Folder,
+    root: light_cljs.ir.ExprId
+) {
+    if f.folded > 0 || f.saw_shared_unread_let {
+        return
+    }
+    let pending: Vec<light_cljs.ir.ExprId> = [root]
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        if id.index < f.ov.base_exprs && f.visited.contains(id.index) {
+            continue
+        }
+        let kind = light_cljs.folding_eval.overlay_kind(prog, f.ov, id)
+        if kind is .Let { bindings, .. } {
+            for bi in 0..bindings.len() {
+                let b = bindings[bi]
+                if tables.reads[b.local.index] == 0
+                    && !tables.pinned.contains(b.local.index)
+                    && light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, b.init))
+                {
+                    f.saw_shared_unread_let = true
+                    return
+                }
+            }
+        }
+        light_cljs.ir.push_children(kind, mut pending)
+    }
+}
+
+priv fn equiv_written(facts: light_cljs.program_facts.ProgramFacts, core: light_cljs.core_fn_id.CoreFnId) -> bool {
+    (core == .Equal || core == .NotEqual) && facts.equiv_by_name()
+}
+
+priv fn folder_uncaptured(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    f: Folder,
+    id_in: light_cljs.ir.ExprId
+) -> bool {
+    let id = id_in
+    let steps = f.bound.len() + 2
+    for _ in 0..steps {
+        let .Local(local) = light_cljs.folding_eval.overlay_kind(prog, f.ov, id) else {
+            return true
+        }
+        match f.bound.get_cloned(local.index.to_u32()) {
+            .Some(init) => {
+                if tables.pinned.contains(local.index) {
+                    return false
+                }
+                id = init
+            }
+            .None => return false
+        }
+    }
+    false
+}
+
+priv fn folder_dropped(
+    prog: light_cljs.ir.Program,
+    f: Folder,
+    receiver: light_cljs.ir.ExprId,
+    map_id: light_cljs.ir.ExprId,
+    kept: Option<light_cljs.ir.ExprId>
+) -> bool {
+    if receiver.index != map_id.index {
+        return true
+    }
+    let .Map(items) = light_cljs.folding_eval.overlay_kind(prog, f.ov, map_id) else {
+        return false
+    }
+    for i in 0..items.len() {
+        let it = items[i]
+        let is_kept = match kept {
+            .Some(k) => k.index == it.index
+            .None => false
+        }
+        if !is_kept && !light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, it)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn folder_keyed_walk(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    receiver: light_cljs.ir.ExprId,
+    map_id: light_cljs.ir.ExprId,
+    key: light_cljs.folding_eval.Constant,
+    rest: [light_cljs.ir.ExprId],
+    default_idx: Option<u64>
+) -> Option<light_cljs.folding_eval.Folded> {
+    let .Some(found) = light_cljs.folding_eval.lookup_ov(prog, f.ov, map_id, key) else {
+        return .None
+    }
+    match found {
+        .Found(value) => {
+            if folder_copyable(prog, tables, built, mut f, value) {
+                if !folder_dropped(prog, f, receiver, map_id, .None) {
+                    return .None
+                }
+                let .Some(current) = light_cljs.folding_eval.constant_item_ov(prog, f.ov, value) else {
+                    return .None
+                }
+                light_cljs.folding_eval.walk_ov(prog, f.ov, move current, .Some(value), rest, default_idx.is_some())
+            } else if receiver.index == map_id.index && rest.len() == 0 {
+                if folder_dropped(prog, f, receiver, map_id, .Some(value)) {
+                    .Some(.Expression(value))
+                } else {
+                    .None
+                }
+            } else if rest.len() == 0
+                && (light_cljs.folding_eval.overlay_kind(prog, f.ov, value) is .Local(loc) && !tables.assignable.contains(loc.index))
+                && folder_uncaptured(prog, tables, f, receiver)
+            {
+                .Some(.Expression(value))
+            } else {
+                .None
+            }
+        }
+        .Missing => {
+            if !folder_dropped(prog, f, receiver, map_id, .None) {
+                return .None
+            }
+            match default_idx {
+                .Some(idx) => .Some(.Argument(idx))
+                .None => light_cljs.folding_eval.walk_ov(prog, f.ov, .Nil, .None, rest, false)
+            }
+        }
+    }
+}
+
+priv fn folder_write(
+    prog: light_cljs.ir.Program,
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    id: light_cljs.ir.ExprId,
+    move folded: light_cljs.folding_eval.Folded,
+    args: [light_cljs.ir.ExprId],
+    default_idx: Option<u64>
+) -> Option<light_cljs.ir.ExprKind> {
+    let kind: light_cljs.ir.ExprKind = match folded {
+        .Argument(index) => return folder_adopt(prog, tables, built, mut f, id, args[index])
+        .Expression(value) => {
+            if default_idx is .Some(index) {
+                if !light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, args[index])) {
+                    return .None
+                }
+            }
+            return folder_adopt(prog, tables, built, mut f, id, value)
+        }
+        .ValNil => .Nil
+        .ValBool(b) => .Bool(b)
+        .ValNumber(n) => .Number(n)
+        .ValString(units) => folder_constant_to_kind(mut f, .String(move units))
+        .ValKeyword(lit) => .Keyword(lit)
+        .ValSymbol(lit) => .Symbol(lit)
+        .Item(item) => {
+            let .Some(ck) = folder_copy(prog, tables, built, mut f, item) else { return .None }
+            move ck
+        }
+        .List(items) => {
+            for i in 0..items.len() {
+                if !folder_copyable(prog, tables, built, mut f, items[i]) {
+                    return .None
+                }
+            }
+            let copied: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(ck) = folder_copy(prog, tables, built, mut f, items[i]) else { return .None }
+                copied.push(folder_push(prog, tables, mut f, items[i], move ck))
+            }
+            .List(move copied)
+        }
+    }
+    if default_idx is .Some(index) {
+        if !light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, args[index])) {
+            let val_id = folder_push(prog, tables, mut f, id, move kind)
+            return .Some(.Do([args[index], val_id]))
+        }
+    }
+    .Some(move kind)
+}
+
+priv fn folder_prefix(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    tables: FoldTables,
+    mut f: Folder,
+    core: light_cljs.core_fn_id.CoreFnId,
+    args: [light_cljs.ir.ExprId]
+) -> Option<Vec<light_cljs.ir.ExprId>> {
+    if !(core is .Add | .Subtract | .Multiply | .Divide) || facts.replaced(core) {
+        return .None
+    }
+    let _ = ops
+    let numbers: Vec<light_cljs.folding_eval.Constant> = []
+    for i in 0..args.len() {
+        match light_cljs.folding_eval.overlay_kind(prog, f.ov, args[i]) {
+            .Number(v) => numbers.push(.Number(v))
+            _ => break
+        }
+    }
+    if numbers.len() < 2 || numbers.len() == args.len() {
+        return .None
+    }
+    let .Some(val) = light_cljs.folding_eval.evaluate_ov(prog, f.ov, core, numbers) else {
+        return .None
+    }
+    let kind = folder_constant_to_kind(mut f, move val)
+    let folded_id = folder_push(prog, tables, mut f, args[0], move kind)
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(1 + args.len() - numbers.len())
+    out.push(folded_id)
+    for i in numbers.len()..args.len() {
+        out.push(args[i])
+    }
+    .Some(move out)
+}
+
+priv fn folder_keyed_call(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    tables: FoldTables,
+    mut f: Folder,
+    core: light_cljs.core_fn_id.CoreFnId,
+    args: [light_cljs.ir.ExprId]
+) -> Option<light_cljs.folding_eval.Constant> {
+    if !facts.core_protocols_intact() || args.len() == 0 {
+        return .None
+    }
+    let receiver = args[0]
+    let .Some(map_id) = folder_keyed(prog, f, receiver) else { return .None }
+    if !folder_dropped(prog, f, receiver, map_id, .None) {
+        return .None
+    }
+    let constants: Vec<light_cljs.folding_eval.Constant> = [.Collection(map_id)]
+    for i in 1..args.len() {
+        let .Some(c) = folder_value(prog, tables, mut f, args[i]) else { return .None }
+        constants.push(move c)
+    }
+    let types: Vec<light_cljs.core_operations.Type> = Vec.with_capacity(constants.len())
+    for i in 0..constants.len() {
+        types.push(light_cljs.folding_eval.constant_ty_ov(prog, f.ov, constants[i]))
+    }
+    let summary = ops[core.table_row()].call(types)
+    if summary.purity != .Pure || !facts.trusted(core, summary.calls) || equiv_written(facts, core) {
+        return .None
+    }
+    light_cljs.folding_eval.evaluate_ov(prog, f.ov, core, constants)
+}
+
+priv fn folder_call(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    tables: FoldTables,
+    mut f: Folder,
+    core: light_cljs.core_fn_id.CoreFnId,
+    args: [light_cljs.ir.ExprId]
+) -> Option<light_cljs.folding_eval.Constant> {
+    let constants: Vec<light_cljs.folding_eval.Constant> = Vec.with_capacity(args.len())
+    let has_coll = false
+    for i in 0..args.len() {
+        let .Some(c) = folder_value(prog, tables, mut f, args[i]) else {
+            return folder_keyed_call(prog, facts, ops, tables, mut f, core, args)
+        }
+        if c is .Collection(_) {
+            has_coll = true
+        }
+        constants.push(move c)
+    }
+    if has_coll && !facts.core_protocols_intact() {
+        return .None
+    }
+    let types: Vec<light_cljs.core_operations.Type> = Vec.with_capacity(constants.len())
+    for i in 0..constants.len() {
+        types.push(light_cljs.folding_eval.constant_ty_ov(prog, f.ov, constants[i]))
+    }
+    let summary = ops[core.table_row()].call(types)
+    if summary.purity != .Pure || !facts.trusted(core, summary.calls) || equiv_written(facts, core) {
+        return .None
+    }
+    light_cljs.folding_eval.evaluate_ov(prog, f.ov, core, constants)
+}
+
+priv fn folder_member_set(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    callee: light_cljs.ir.ExprId,
+    args: [light_cljs.ir.ExprId]
+) {
+    if !facts.core_protocols_intact() || facts.implements_equiv() {
+        return
+    }
+    let operand: light_cljs.ir.ExprId = match light_cljs.folding_eval.overlay_kind(prog, f.ov, callee) {
+        .CoreFn(core) => {
+            if (core == .Contains || core == .Get) && args.len() == 2 && !facts.replaced(core) {
+                args[0]
+            } else if args.len() == 1 {
+                callee
+            } else {
+                return
+            }
+        }
+        _ => {
+            if args.len() == 1 {
+                callee
+            } else {
+                return
+            }
+        }
+    }
+    match light_cljs.folding_eval.overlay_kind(prog, f.ov, operand) {
+        .Local(_) | .Global(_) => ()
+        _ => return
+    }
+    let .Some(set_id) = folder_collection(prog, tables, mut f, operand) else {
+        return
+    }
+    let is_comparable = match light_cljs.folding_eval.overlay_kind(prog, f.ov, set_id) {
+        .Set(ms) | .LiteralSet(ms) => light_cljs.folding_eval.members_ov(prog, f.ov, ms.view_of()).is_some()
+        _ => false
+    }
+    if !is_comparable {
+        return
+    }
+    if folder_copy(prog, tables, built, mut f, set_id) is .Some(kind) {
+        folder_set_kind(mut f, operand, move kind)
+        f.folded += 1
+    }
+}
+
+priv fn folder_select(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    id: light_cljs.ir.ExprId,
+    core: light_cljs.core_fn_id.CoreFnId,
+    args: [light_cljs.ir.ExprId]
+) -> Option<light_cljs.ir.ExprKind> {
+    if !(core is .Get | .GetIn | .Nth | .First | .Second | .Last | .Peek | .Rest | .Next | .Seq | .NotEmpty)
+        || !facts.core_protocols_intact()
+    {
+        return .None
+    }
+    let values: Vec<Option<light_cljs.folding_eval.Constant>> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        values.push(folder_value(prog, tables, mut f, args[i]))
+    }
+    let keyed: Option<light_cljs.ir.ExprId> = if (core == .Get || core == .GetIn)
+        && values.len() >= 2
+        && values[0].is_none()
+        && values[1].is_some()
+    {
+        match folder_keyed(prog, f, args[0]) {
+            .Some(m) => .Some(m)
+            .None => return .None
+        }
+    } else {
+        .None
+    }
+    let types: Vec<light_cljs.core_operations.Type> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        match values[i] {
+            .Some(v) => types.push(light_cljs.folding_eval.constant_ty_ov(prog, f.ov, v))
+            .None => {
+                if i == 0 && keyed.is_some() {
+                    types.push(light_cljs.core_operations.MAP)
+                } else {
+                    types.push(light_cljs.core_operations.ANY)
+                }
+            }
+        }
+    }
+    let summary = ops[core.table_row()].call(types)
+    if summary.purity == .Effect || !facts.trusted(core, summary.calls) {
+        return .None
+    }
+    let folded: light_cljs.folding_eval.Folded = match keyed {
+        .Some(map_id) => {
+            let def_arg: Option<u64> = if args.len() == 3 { .Some(2) } else { .None }
+            if core == .Get {
+                let .Some(key) = values[1] else { return .None }
+                let .Some(res) = folder_keyed_walk(prog, tables, built, mut f, args[0], map_id, key, [], def_arg) else {
+                    return .None
+                }
+                move res
+            } else {
+                let .Some(path_c) = values[1] else { return .None }
+                let .Some(puid) = light_cljs.folding_eval.path_keys_unwrapped_ov(prog, f.ov, path_c) else {
+                    return .None
+                }
+                let path_items: Vec<light_cljs.ir.ExprId> = []
+                match light_cljs.folding_eval.overlay_kind(prog, f.ov, puid) {
+                    .Vector(xs) | .List(xs) => {
+                        path_items.reserve(xs.len())
+                        for pi in 0..xs.len() { path_items.push(xs[pi]) }
+                    }
+                    _ => return .None
+                }
+                if path_items.len() == 0 {
+                    return folder_write(prog, tables, built, mut f, id, .Argument(0), args, .None)
+                }
+                let .Some(first_key) = light_cljs.folding_eval.constant_of_ov(prog, f.ov, path_items[0]) else {
+                    return .None
+                }
+                let rest_keys = path_items.view_of()[1..]
+                let .Some(res) = folder_keyed_walk(prog, tables, built, mut f, args[0], map_id, first_key, rest_keys, def_arg) else {
+                    return .None
+                }
+                move res
+            }
+        }
+        .None => {
+            let .Some(res) = light_cljs.folding_eval.select_ov(prog, f.ov, core, values) else {
+                return .None
+            }
+            move res
+        }
+    }
+    let default_idx: Option<u64> = if args.len() > 2 {
+        match values[args.len() - 1] {
+            .Some(_) => .None
+            .None => .Some(args.len() - 1)
+        }
+    } else {
+        .None
+    }
+    folder_write(prog, tables, built, mut f, id, move folded, args, default_idx)
+}
+
+priv fn folder_invoke(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    id: light_cljs.ir.ExprId,
+    callee: light_cljs.ir.ExprId,
+    args: [light_cljs.ir.ExprId]
+) -> Option<light_cljs.ir.ExprKind> {
+    if !facts.core_protocols_intact() || facts.replaced(.Get) {
+        return .None
+    }
+    if args.len() != 1 && args.len() != 2 {
+        return .None
+    }
+    let values: Vec<Option<light_cljs.folding_eval.Constant>> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        values.push(folder_value(prog, tables, mut f, args[i]))
+    }
+    let defaulted = values.len() == 2
+    let default_idx: Option<u64> = if defaulted && values[1].is_none() { .Some(1) } else { .None }
+    let named: Option<light_cljs.folding_eval.Constant> = match light_cljs.folding_eval.overlay_kind(prog, f.ov, callee) {
+        .Keyword(lit) => .Some(.Keyword(lit))
+        .Symbol(lit) => .Some(.Symbol(lit))
+        _ => .None
+    }
+    let folded: light_cljs.folding_eval.Folded = match named {
+        .Some(nkey) => match values[0] {
+            .Some(v0) => {
+                let .Some(lres) = light_cljs.folding_eval.get_ov(prog, f.ov, v0, nkey) else {
+                    return .None
+                }
+                match lres {
+                    .Found(it) => .Item(it)
+                    .Missing => if defaulted { .Argument(1) } else { .ValNil }
+                }
+            }
+            .None => {
+                let .Some(map_id) = folder_keyed(prog, f, args[0]) else { return .None }
+                let def_arg: Option<u64> = if defaulted { .Some(1) } else { .None }
+                let .Some(res) = folder_keyed_walk(prog, tables, built, mut f, args[0], map_id, nkey, [], def_arg) else {
+                    return .None
+                }
+                move res
+            }
+        }
+        .None => {
+            let .Some(key) = values[0] else { return .None }
+            let .Some(coll_id) = folder_collection(prog, tables, mut f, callee) else {
+                let .Some(map_id) = folder_keyed(prog, f, callee) else { return .None }
+                let def_arg: Option<u64> = if defaulted { .Some(1) } else { .None }
+                let .Some(res) = folder_keyed_walk(prog, tables, built, mut f, callee, map_id, key, [], def_arg) else {
+                    return .None
+                }
+                return folder_write(prog, tables, built, mut f, id, move res, args, default_idx)
+            }
+            let .Some((sh, _)) = light_cljs.folding_eval.shape_unwrapped_ov(prog, f.ov, coll_id) else {
+                return .None
+            }
+            match sh {
+                .Vector => {
+                    let is_num = key is .Number(_)
+                    let .Some(lres) = light_cljs.folding_eval.lookup_ov(prog, f.ov, coll_id, key) else {
+                        return .None
+                    }
+                    match lres {
+                        .Found(it) => {
+                            if !is_num {
+                                return .None
+                            }
+                            if defaulted && !light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, args[1])) {
+                                return .None
+                            }
+                            return folder_write(prog, tables, built, mut f, id, .Item(it), args, .None)
+                        }
+                        .Missing => return .None
+                    }
+                }
+                .List => return .None
+                .Map | .LiteralMap | .Set | .LiteralSet => {
+                    let .Some(lres) = light_cljs.folding_eval.lookup_ov(prog, f.ov, coll_id, key) else {
+                        return .None
+                    }
+                    match lres {
+                        .Found(it) => .Item(it)
+                        .Missing => if defaulted { .Argument(1) } else { .ValNil }
+                    }
+                }
+            }
+        }
+    }
+    folder_write(prog, tables, built, mut f, id, move folded, args, default_idx)
+}
+
+priv fn folder_visit(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    id: light_cljs.ir.ExprId,
+    discarded: bool
+) {
+    if id.index >= f.ov.base_exprs || f.visited.set(id.index) {
+        return
+    }
+    let kind = prog.exprs[id.index].kind
+    match kind {
+        .Global(global) => {
+            if tables.globals[global.index] is .Some((at, value)) {
+                if !tables.fenced.contains(id.index)
+                    && tables.position[id.index] != NOWHERE
+                    && tables.position[id.index] > at
+                {
+                    f.folded += 1
+                    folder_set_kind(mut f, id, value.clone())
+                }
+            }
+        }
+        .Local(local) => {
+            if f.locals.get_view(local.index.to_u32()) is .Some(val) {
+                let cloned = val.to_owned()
+                f.folded += 1
+                folder_set_kind(mut f, id, move cloned)
+            }
+        }
+        .Let { bindings, body } => {
+            let shared = body.index < f.ov.base_exprs && f.visited.contains(body.index)
+            let saved_locals = f.local_undo.len()
+            let saved_truths = f.truth_undo.len()
+            let saved_bound = f.bound_undo.len()
+            let has_kept = false
+            let kept_vec: Vec<light_cljs.ir.LocalInit> = []
+            for bi in 0..bindings.len() {
+                let b = bindings[bi]
+                let local = b.local
+                let init = b.init
+                folder_visit(prog, facts, ops, tables, built, mut f, init, false)
+                if !shared && !tables.assignable.contains(local.index) && folder_is_bound_candidate(prog, tables, f, init) {
+                    folder_push_bound(mut f, local, init)
+                }
+                let is_alias = !tables.pinned.contains(local.index)
+                    && !shared
+                    && match light_cljs.folding_eval.overlay_kind(prog, f.ov, init) {
+                        .Local(other) => !tables.assignable.contains(other.index)
+                        _ => false
+                    }
+                    && (folder_collection(prog, tables, mut f, init).is_some() || folder_keyed(prog, f, init).is_some())
+                let keep_binding = false
+                if tables.pinned.contains(local.index) || shared {
+                    if shared
+                        && !tables.pinned.contains(local.index)
+                        && tables.reads[local.index] == 0
+                        && light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init))
+                    {
+                        f.saw_shared_unread_let = true
+                    }
+                    keep_binding = true
+                } else if light_cljs.folding_eval.constant_of_kind_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init)).is_some()
+                    || is_alias
+                {
+                    let val = light_cljs.folding_eval.overlay_kind(prog, f.ov, init).to_owned()
+                    folder_push_local(mut f, local, move val)
+                    f.folded += 1
+                } else if tables.reads[local.index] == 0
+                    && light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init))
+                {
+                    f.folded += 1
+                } else {
+                    if light_cljs.folding_eval.literal_truth_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init)) == .Some(true) {
+                        folder_push_truth(mut f, local)
+                    }
+                    keep_binding = true
+                }
+                if keep_binding {
+                    if has_kept {
+                        kept_vec.push(b)
+                    }
+                } else if !has_kept {
+                    has_kept = true
+                    kept_vec.reserve(bindings.len() - 1)
+                    for prev_i in 0..bi {
+                        kept_vec.push(bindings[prev_i])
+                    }
+                }
+            }
+            let body_discarded = discarded && tables.parents[id.index] <= 1
+            folder_visit(prog, facts, ops, tables, built, mut f, body, body_discarded)
+            folder_rollback_scopes(mut f, saved_locals, saved_truths, saved_bound)
+            let kept_empty = if has_kept { kept_vec.len() == 0 } else { bindings.len() == 0 }
+            if kept_empty && !light_cljs.folding_eval.scoped_ov(prog, f.ov, body) {
+                if folder_adopt(prog, tables, built, mut f, id, body) is .Some(nk) {
+                    folder_set_kind(mut f, id, move nk)
+                    return
+                }
+            }
+            if has_kept {
+                folder_set_kind(mut f, id, .Let { bindings: move kept_vec, body })
+            }
+        }
+        .If { test_expr, yes, no } => {
+            folder_visit(prog, facts, ops, tables, built, mut f, test_expr, false)
+            let branch_discarded = discarded && tables.parents[id.index] <= 1
+            let tk = light_cljs.folding_eval.overlay_kind(prog, f.ov, test_expr)
+            let truth: Option<bool> = match tk {
+                .Local(local) => {
+                    if f.truths.contains(local.index.to_u32()) {
+                        .Some(true)
+                    } else {
+                        light_cljs.folding_eval.literal_truth_ov(prog, f.ov, tk)
+                    }
+                }
+                _ => light_cljs.folding_eval.literal_truth_ov(prog, f.ov, tk)
+            }
+            if truth is .Some(t) {
+                let branch = if t { yes } else { no }
+                folder_visit(prog, facts, ops, tables, built, mut f, branch, branch_discarded)
+                if folder_adopt(prog, tables, built, mut f, id, branch) is .Some(nk) {
+                    folder_set_kind(mut f, id, move nk)
+                    return
+                }
+            }
+            folder_visit(prog, facts, ops, tables, built, mut f, yes, branch_discarded)
+            folder_visit(prog, facts, ops, tables, built, mut f, no, branch_discarded)
+        }
+        .BooleanHint(inner) => {
+            folder_visit(prog, facts, ops, tables, built, mut f, inner, false)
+            if light_cljs.folding_eval.constant_of_ov(prog, f.ov, inner) is .Some(c) {
+                if c.truth_is_js() {
+                    if folder_adopt(prog, tables, built, mut f, id, inner) is .Some(nk) {
+                        folder_set_kind(mut f, id, move nk)
+                    }
+                }
+            }
+        }
+        .Do(items) => {
+            let do_discarded = discarded && tables.parents[id.index] <= 1
+            let n = items.len()
+            let last = if n > 0 { n - 1 } else { 0 }
+            for i in 0..n {
+                folder_visit(prog, facts, ops, tables, built, mut f, items[i], do_discarded || i != last)
+            }
+            if tables.kept.contains(id.index) || n == 0 {
+                return
+            }
+            let has_forms = false
+            let forms_vec: Vec<light_cljs.ir.ExprId> = []
+            for i in 0..n {
+                let item = items[i]
+                let keep_item = (i == last && !do_discarded)
+                    || tables.kept.contains(item.index)
+                    || !light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, item))
+                if keep_item {
+                    if has_forms {
+                        forms_vec.push(item)
+                    }
+                } else if !has_forms {
+                    has_forms = true
+                    forms_vec.reserve(n - 1)
+                    for prev_i in 0..i {
+                        forms_vec.push(items[prev_i])
+                    }
+                }
+            }
+            let kept_len = if has_forms { forms_vec.len() } else { n }
+            f.folded += n - kept_len
+            if kept_len == 0 {
+                folder_set_kind(mut f, id, .Nil)
+                return
+            }
+            if kept_len == 1 {
+                let single = if has_forms { forms_vec[0] } else { items[0] }
+                if !light_cljs.folding_eval.scoped_ov(prog, f.ov, single) {
+                    if folder_adopt(prog, tables, built, mut f, id, single) is .Some(nk) {
+                        folder_set_kind(mut f, id, move nk)
+                        return
+                    }
+                }
+            }
+            if has_forms {
+                folder_set_kind(mut f, id, .Do(move forms_vec))
+            }
+        }
+        .Call { callee, args } => {
+            folder_visit(prog, facts, ops, tables, built, mut f, callee, false)
+            for i in 0..args.len() {
+                folder_visit(prog, facts, ops, tables, built, mut f, args[i], false)
+            }
+            let is_fenced = tables.fenced.contains(id.index)
+            let callee_core: Option<light_cljs.core_fn_id.CoreFnId> = match light_cljs.folding_eval.overlay_kind(prog, f.ov, callee) {
+                .CoreFn(c) => .Some(c)
+                _ => .None
+            }
+            match callee_core {
+                .Some(core) => {
+                    if !is_fenced {
+                        if folder_call(prog, facts, ops, tables, mut f, core, args.view_of()) is .Some(val) {
+                            f.folded += 1
+                            let nk = folder_constant_to_kind(mut f, move val)
+                            folder_set_kind(mut f, id, move nk)
+                            return
+                        }
+                        if folder_select(prog, facts, ops, tables, built, mut f, id, core, args.view_of()) is .Some(nk) {
+                            f.folded += 1
+                            folder_set_kind(mut f, id, move nk)
+                            return
+                        }
+                    }
+                    if folder_prefix(prog, facts, ops, tables, mut f, core, args.view_of()) is .Some(new_args) {
+                        f.folded += 1
+                        folder_set_kind(mut f, id, .Call { callee, args: move new_args })
+                        return
+                    }
+                }
+                .None => {
+                    if args.len() == 0 && !is_fenced && !tables.kept.contains(id.index) {
+                        if called_global_ov(prog, f.ov, callee) is .Some(global) {
+                            if tables.returns[global.index] is .Some((at, value)) {
+                                if tables.position[id.index] != NOWHERE && tables.position[id.index] > at {
+                                    f.folded += 1
+                                    folder_set_kind(mut f, id, value.clone())
+                                    return
+                                }
+                            }
+                        }
+                    }
+                    if !is_fenced {
+                        if folder_invoke(prog, facts, tables, built, mut f, id, callee, args.view_of()) is .Some(nk) {
+                            f.folded += 1
+                            folder_set_kind(mut f, id, move nk)
+                            return
+                        }
+                    }
+                }
+            }
+            folder_member_set(prog, facts, tables, built, mut f, callee, args.view_of())
+        }
+        .Var { value, metadata, .. } => {
+            folder_check_skipped_unread_let(prog, tables, mut f, value)
+            if metadata is .Some(m) {
+                folder_check_skipped_unread_let(prog, tables, mut f, m)
+            }
+        }
+        .Exists(inner) | .BindingExists(inner) => {
+            folder_check_skipped_unread_let(prog, tables, mut f, inner)
+        }
+        .SetGlobal { target, value } => {
+            match light_cljs.folding_eval.overlay_kind(prog, f.ov, target) {
+                .Global(_) | .Local(_) | .CoreFn(_) => ()
+                _ => folder_visit(prog, facts, ops, tables, built, mut f, target, false)
+            }
+            folder_visit(prog, facts, ops, tables, built, mut f, value, false)
+        }
+        .Binding { bindings, body } => {
+            for bi in 0..bindings.len() {
+                folder_check_skipped_unread_let(prog, tables, mut f, bindings[bi].first)
+                folder_visit(prog, facts, ops, tables, built, mut f, bindings[bi].second, false)
+            }
+            folder_visit(prog, facts, ops, tables, built, mut f, body, false)
+        }
+        .Case { test_expr, branches, default_branch, .. } => {
+            folder_visit(prog, facts, ops, tables, built, mut f, test_expr, false)
+            for bi in 0..branches.len() {
+                folder_check_skipped_unread_let(prog, tables, mut f, branches[bi].first)
+                folder_visit(prog, facts, ops, tables, built, mut f, branches[bi].second, false)
+            }
+            if default_branch is .Some(d) {
+                folder_visit(prog, facts, ops, tables, built, mut f, d, false)
+            }
+        }
+        _ => {
+            let children: Vec<light_cljs.ir.ExprId> = []
+            light_cljs.ir.push_children(kind, mut children)
+            for ci in 0..children.len() {
+                folder_visit(prog, facts, ops, tables, built, mut f, children[ci], false)
+            }
+        }
+    }
+}
+
+priv fn apply_fold_delta(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    move ov: light_cljs.folding_eval.FoldOverlay,
+    move built_updates: Map<u64, bool>
+) {
+    for s in move ov.new_strings {
+        prog.strings.push(move s)
+    }
+    for e in move ov.new_exprs {
+        prog.exprs.push(move e)
+    }
+    if built.len() < prog.exprs.len() {
+        built.reserve(prog.exprs.len() - built.len())
+        while built.len() < prog.exprs.len() {
+            built.push(false)
+        }
+    }
+    for pair in move ov.replacements {
+        prog.exprs[pair.0.index].kind = move pair.1
+    }
+    let bkeys = built_updates.keys_view()
+    for i in 0..bkeys.len() {
+        let idx = bkeys[i]
+        if idx < built.len() {
+            built[idx] = built_updates.get_cloned(idx) ?? false
+        }
+    }
+}
+
+priv fn fold_do_spine(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    spine_dos: [(light_cljs.ir.ExprId, bool)],
+    kept: light_cljs.bitset.BitSet,
+    fenced: light_cljs.bitset.BitSet,
+    parents: [u8]
+) -> u64 {
+    let folded: u64 = 0
+    for si in 0..spine_dos.len() {
+        let (do_id, discarded) = spine_dos[si]
+        if kept.contains(do_id.index) {
+            continue
+        }
+        let items_len: u64 = match prog.exprs[do_id.index].kind {
+            .Do(items) => items.len()
+            _ => continue
+        }
+        if items_len == 0 {
+            continue
+        }
+        let do_discarded = discarded && parents[do_id.index] <= 1
+        let last = items_len - 1
+        let has_forms = false
+        let forms_vec: Vec<light_cljs.ir.ExprId> = []
+        let kept_single: Option<light_cljs.ir.ExprId> = .None
+        let kept_count: u64 = 0
+        if prog.exprs[do_id.index].kind is .Do(items) {
+            for index in 0..items_len {
+                let item = items[index]
+                let keep_item = (index == last && !do_discarded)
+                    || kept.contains(item.index)
+                    || !light_cljs.folding_eval.effect_free(prog, prog.exprs[item.index].kind)
+                if keep_item {
+                    kept_count += 1
+                    kept_single = .Some(item)
+                    if has_forms {
+                        forms_vec.push(item)
+                    }
+                } else if !has_forms {
+                    has_forms = true
+                    forms_vec.reserve(items_len - 1)
+                    for prev_i in 0..index {
+                        forms_vec.push(items[prev_i])
+                    }
+                }
+            }
+        }
+        folded += items_len - kept_count
+        if kept_count == 0 {
+            prog.exprs[do_id.index].kind = .Nil
+            continue
+        }
+        if kept_count == 1 {
+            if kept_single is .Some(form) {
+                if !light_cljs.folding_eval.scoped(prog, form)
+                    && !kept.contains(form.index)
+                    && !(fenced.contains(do_id.index) && light_cljs.folding_eval.constant_like(prog, prog.exprs[form.index].kind))
+                {
+                    if do_id.index < built.len() {
+                        built[do_id.index] = if form.index < built.len() { built[form.index] } else { false }
+                    }
+                    let repl = prog.exprs[form.index].kind.clone()
+                    prog.exprs[do_id.index].kind = move repl
+                    folded += 1
+                    continue
+                }
+            }
+        }
+        if has_forms {
+            prog.exprs[do_id.index].kind = .Do(move forms_vec)
+        }
+    }
+    folded
+}
+
+priv fn reachable_reads_and_lets(prog: light_cljs.ir.Program) -> (Vec<u32>, Vec<u64>) {
+    let count = prog.exprs.len()
+    let reached = light_cljs.bitset.BitSet.new(count)
+    let reads: Vec<u32> = Vec.with_capacity(prog.locals.len())
+    for _ in 0..prog.locals.len() {
+        reads.push(0)
+    }
+    let lets: Vec<u64> = []
+    let _ = reached.set(prog.root.index)
+    let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
+    let children: Vec<light_cljs.ir.ExprId> = []
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        match prog.exprs[id.index].kind {
+            .Local(local) => { reads[local.index] = sat_inc_u32(reads[local.index]) }
+            .Let { .. } => lets.push(id.index)
+            _ => ()
+        }
+        children.clear()
+        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+        for ci in 0..children.len() {
+            let child = children[ci]
+            if !reached.set(child.index) {
+                pending.push(child)
+            }
+        }
+    }
+    (move reads, move lets)
+}
+
+priv fn sweep(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    pinned: light_cljs.bitset.BitSet,
+    kept_ids: light_cljs.bitset.BitSet,
+    fenced: light_cljs.bitset.BitSet
+) -> u64 {
+    let total_folded: u64 = 0
+    for _ in 0..SWEEPS {
+        let (reads, lets) = reachable_reads_and_lets(prog)
+        lets.sort()
+        let dropped: u64 = 0
+        for li in 0..lets.len() {
+            let index = lets[li]
+            let body_opt: Option<light_cljs.ir.ExprId> = .None
+            let has_kept = false
+            let kept_vec: Vec<light_cljs.ir.LocalInit> = []
+            let orig_len: u64 = 0
+            match prog.exprs[index].kind {
+                .Let { bindings, body } => {
+                    body_opt = .Some(body)
+                    orig_len = bindings.len()
+                    for bi in 0..orig_len {
+                        let b = bindings[bi]
+                        let keep_binding = reads[b.local.index] > 0
+                            || pinned.contains(b.local.index)
+                            || !light_cljs.folding_eval.effect_free(prog, prog.exprs[b.init.index].kind)
+                        if keep_binding {
+                            if has_kept {
+                                kept_vec.push(b)
+                            }
+                        } else if !has_kept {
+                            has_kept = true
+                            kept_vec.reserve(orig_len - 1)
+                            for prev_i in 0..bi {
+                                kept_vec.push(bindings[prev_i])
+                            }
+                        }
+                    }
+                }
+                _ => continue
+            }
+            let .Some(body) = body_opt else { continue }
+            if !has_kept { continue }
+            dropped += orig_len - kept_vec.len()
+            if kept_vec.len() == 0
+                && !kept_ids.contains(index)
+                && !light_cljs.folding_eval.scoped(prog, body)
+                && !kept_ids.contains(body.index)
+                && !(fenced.contains(index) && light_cljs.folding_eval.constant_like(prog, prog.exprs[body.index].kind))
+            {
+                if index < built.len() {
+                    built[index] = if body.index < built.len() { built[body.index] } else { false }
+                }
+                let repl = prog.exprs[body.index].kind.clone()
+                prog.exprs[index].kind = move repl
+                total_folded += 1
+                continue
+            }
+            prog.exprs[index].kind = .Let { bindings: move kept_vec, body }
+        }
+        total_folded += dropped
+        if dropped == 0 {
+            break
+        }
+    }
+    total_folded
+}
+
+/// Fold `program` in place using precomputed `ProgramFacts`, returning how many
+/// expressions were rewritten.
+pub fn fold_with_facts(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation]
+) -> u64 {
+    let forms = collect_top_forms(prog)
+    let count = prog.exprs.len()
+    if built.len() < count {
+        built.reserve(count - built.len())
+        while built.len() < count {
+            built.push(false)
+        }
+    }
+    let reach = scan_fold_reachability_serial(prog, forms)
+    let arena = scan_fold_arena(prog, reach.position)
+    let cg = constant_globals_from_defs(prog, forms.top, reach.position, arena.definitions)
+
+    let kept = light_cljs.bitset.BitSet.new(count)
+    let _ = kept.set(prog.root.index)
+    let ns_keys = prog.namespace_entries.keys_view()
+    for i in 0..ns_keys.len() {
+        let _ = kept.set(ns_keys[i].index)
+    }
+    let mf_keys = prog.macro_functions.items_view()
+    for i in 0..mf_keys.len() {
+        if mf_keys[i].index < count {
+            let _ = kept.set(mf_keys[i].index)
+        }
+    }
+
+    let tables = FoldTables {
+        replaced: facts.replaced_names(),
+        position: move reach.position,
+        globals: move cg.values,
+        collections: move cg.collections,
+        returns: move cg.returns,
+        pinned: move arena.pinned,
+        assignable: move arena.assignable,
+        reads: move reach.reads,
+        kept: move kept,
+        fenced: move arena.fenced,
+        parents: move reach.parents
+    }
+
+    let total_folded: u64 = 0
+    let saw_shared_unread_let = false
+
+    if forms.root_is_do && !forms.spine_shared && !reach.saw_spine_edge && forms.top.len() > 0 {
+        let visited = light_cljs.bitset.BitSet.new(prog.exprs.len())
+        for si in 0..forms.spine_dos.len() {
+            let _ = visited.set(forms.spine_dos[si].0.index)
+        }
+        let batch_start: u64 = 0
+        while batch_start < forms.top.len() {
+            let batch_end = batch_start + FLUSH_BATCH
+            if batch_end > forms.top.len() {
+                batch_end = forms.top.len()
+            }
+            visited.resize(prog.exprs.len())
+            let f = folder_new(prog, move visited)
+            for ti in batch_start..batch_end {
+                folder_visit(prog, facts, ops, tables, built, mut f, forms.top[ti], forms.top_discarded[ti])
+            }
+            visited = move f.visited
+            total_folded += f.folded
+            saw_shared_unread_let = saw_shared_unread_let || f.saw_shared_unread_let
+            let added = f.ov.new_exprs.len()
+            apply_fold_delta(mut prog, mut built, move f.ov, move f.built_overrides)
+            if added > 0 {
+                let new_len = prog.exprs.len()
+                if tables.position.len() < new_len {
+                    tables.position.reserve(new_len - tables.position.len())
+                    while tables.position.len() < new_len {
+                        tables.position.push(NOWHERE)
+                    }
+                }
+                if tables.parents.len() < new_len {
+                    tables.parents.reserve(new_len - tables.parents.len())
+                    while tables.parents.len() < new_len {
+                        tables.parents.push(1)
+                    }
+                }
+                tables.kept.resize(new_len)
+                tables.fenced.resize(new_len)
+            }
+            batch_start = batch_end
+        }
+        total_folded += fold_do_spine(mut prog, mut built, forms.spine_dos, tables.kept, tables.fenced, tables.parents)
+    } else {
+        let f = folder_new(prog, light_cljs.bitset.BitSet.new(prog.exprs.len()))
+        folder_visit(prog, facts, ops, tables, built, mut f, prog.root, false)
+        total_folded += f.folded
+        saw_shared_unread_let = f.saw_shared_unread_let
+        apply_fold_delta(mut prog, mut built, move f.ov, move f.built_overrides)
+        let final_len = prog.exprs.len()
+        tables.kept.resize(final_len)
+        tables.fenced.resize(final_len)
+    }
+
+    if total_folded > 0 || saw_shared_unread_let {
+        total_folded += sweep(mut prog, mut built, tables.pinned, tables.kept, tables.fenced)
+    }
+    total_folded
+}
+
+/// Fold `program` in place, computing light `ProgramFacts` first.
+pub fn fold(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    ops: [light_cljs.core_operations.Operation]
+) -> u64 {
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new_light(prog, top)
+    fold_with_facts(mut prog, mut built, facts, ops)
+}
+
+priv fn reachable_bitset(prog: light_cljs.ir.Program) -> light_cljs.bitset.BitSet {
+    let reached = light_cljs.bitset.BitSet.new(prog.exprs.len())
+    let _ = reached.set(prog.root.index)
+    let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
+    let children: Vec<light_cljs.ir.ExprId> = []
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        children.clear()
+        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+        for ci in 0..children.len() {
+            let child = children[ci]
+            if !reached.set(child.index) {
+                pending.push(child)
+            }
+        }
+    }
+    reached
+}
+
+priv fn resolve_entry_map(
+    prog: light_cljs.ir.Program,
+    assignable: light_cljs.bitset.BitSet,
+    bound: [u32],
+    id_in: light_cljs.ir.ExprId
+) -> Option<light_cljs.ir.ExprId> {
+    let id = id_in
+    let steps = bound.len() + 1
+    for _ in 0..steps {
+        match prog.exprs[id.index].kind {
+            .Local(local) => {
+                if assignable.contains(local.index) {
+                    return .None
+                }
+                let next = bound[local.index]
+                if next == 0xFFFFFFFFu32 {
+                    return .None
+                }
+                id = light_cljs.ir.ExprId { index: next.to_u64() }
+            }
+            .Map(_) => return .Some(id)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Lookups of a constant key in a map literal, or in a local bound to one.
+pub fn entry_lookups(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts
+) -> Map<light_cljs.ir.ExprId, u64> {
+    let lookups: Map<light_cljs.ir.ExprId, u64> = Map.new()
+    if !facts.core_protocols_intact() || facts.replaced(.Get) {
+        return lookups
+    }
+    let count = prog.exprs.len()
+    let locals_len = prog.locals.len()
+    let reached = reachable_bitset(prog)
+    let assignable = light_cljs.bitset.BitSet.new(locals_len)
+    let fb_keys = prog.field_bindings.keys_view()
+    for i in 0..fb_keys.len() {
+        let _ = assignable.set(fb_keys[i].index)
+    }
+    let bound: Vec<u32> = Vec.with_capacity(locals_len)
+    for _ in 0..locals_len {
+        bound.push(0xFFFFFFFFu32)
+    }
+    for index in 0..count {
+        match prog.exprs[index].kind {
+            .SetGlobal { target, .. } => {
+                if prog.exprs[target.index].kind is .Local(local) {
+                    let _ = assignable.set(local.index)
+                }
+            }
+            .JsTemplate { args, .. } => {
+                for ai in 0..args.len() {
+                    if prog.exprs[args[ai].index].kind is .Local(local) {
+                        let _ = assignable.set(local.index)
+                    }
+                }
+            }
+            .Let { bindings, .. } => {
+                if reached.contains(index) {
+                    for bi in 0..bindings.len() {
+                        let b = bindings[bi]
+                        if prog.exprs[b.init.index].kind is .Local(_) | .Map(_) {
+                            bound[b.local.index] = b.init.index.to_u32()
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let ov = light_cljs.folding_eval.FoldOverlay.empty(prog)
+    for index in 0..count {
+        let .Call { callee, args } = prog.exprs[index].kind else { continue }
+        if !reached.contains(index) {
+            continue
+        }
+        let map_value: light_cljs.ir.ExprId = light_cljs.ir.ExprId { index: 0 }
+        let key: light_cljs.folding_eval.Constant = .Nil
+        let rest_start: u64 = 0
+        let matched = false
+        match prog.exprs[callee.index].kind {
+            .Keyword(lit) => {
+                if args.len() >= 1 {
+                    map_value = args[0]
+                    key = .Keyword(lit)
+                    rest_start = 1
+                    matched = true
+                }
+            }
+            .Symbol(lit) => {
+                if args.len() >= 1 {
+                    map_value = args[0]
+                    key = .Symbol(lit)
+                    rest_start = 1
+                    matched = true
+                }
+            }
+            .CoreFn(.Get) => {
+                if args.len() >= 2 {
+                    if light_cljs.folding_eval.constant_of_ov(prog, ov, args[1]) is .Some(kc) {
+                        map_value = args[0]
+                        key = move kc
+                        rest_start = 2
+                        matched = true
+                    }
+                }
+            }
+            .Local(_) => {
+                if args.len() >= 1 {
+                    if light_cljs.folding_eval.constant_of_ov(prog, ov, args[0]) is .Some(kc) {
+                        map_value = callee
+                        key = move kc
+                        rest_start = 1
+                        matched = true
+                    }
+                }
+            }
+            _ => ()
+        }
+        if !matched { continue }
+        let rest_len = args.len() - rest_start
+        if rest_len > 1 { continue }
+        let rest_ok = for ri in rest_start..args.len() {
+            if !light_cljs.folding_eval.effect_free_ov(prog, ov, prog.exprs[args[ri].index].kind) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !rest_ok { continue }
+        let .Some(map_id) = resolve_entry_map(prog, assignable, bound, map_value) else {
+            continue
+        }
+        let .Map(items) = prog.exprs[map_id.index].kind else { continue }
+        let keys_ok = true
+        let i: u64 = 0
+        while i < items.len() {
+            if light_cljs.folding_eval.constant_item_ov(prog, ov, items[i]).is_none() {
+                keys_ok = false
+                break
+            }
+            i += 2
+        }
+        if !keys_ok || !light_cljs.folding_eval.distinct_keys_ov(prog, ov, items.view_of(), 2) {
+            continue
+        }
+        let found: Option<u64> = .None
+        let pos: u64 = 0
+        let ki: u64 = 0
+        while ki < items.len() {
+            match light_cljs.folding_eval.same_key_ov(prog, ov, key, items[ki]) {
+                .Some(true) => {
+                    if found.is_none() {
+                        found = .Some(pos)
+                    } else {
+                        found = .None
+                        break
+                    }
+                }
+                .Some(false) => ()
+                .None => {
+                    found = .None
+                    break
+                }
+            }
+            pos += 1
+            ki += 2
+        }
+        if found is .Some(p) {
+            lookups.insert(light_cljs.ir.ExprId { index }, p)
+        }
+    }
+    lookups
+}
+
+priv fn pooled_kind(kind: light_cljs.ir.ExprKind) -> bool {
+    kind is .Vector(_) | .List(_) | .Map(_) | .Set(_) | .LiteralMap(_) | .LiteralSet(_) | .WithMeta { .. }
+}
+
+/// By expression: literals that the program builds at each evaluation.
+pub fn built_literals(prog: light_cljs.ir.Program) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(prog.exprs.len())
+    for i in 0..prog.exprs.len() {
+        let kind = prog.exprs[i].kind
+        out.push(pooled_kind(kind) && !light_cljs.folding_eval.constant_like(prog, kind))
+    }
+    out
+}
+
+/// Keep each literal `built_literals` marked built unpooled even after folding
+/// or inlining made all of its items constants.
+pub fn keep_built(mut prog: light_cljs.ir.Program, built: [bool]) {
+    let orig_len = prog.exprs.len()
+    for index in 0..orig_len {
+        let is_built = if index < built.len() { built[index] } else { false }
+        if !is_built || !light_cljs.folding_eval.constant_like(prog, prog.exprs[index].kind) {
+            continue
+        }
+        let slot: Option<u64> = match prog.exprs[index].kind {
+            .Map(items) | .LiteralMap(items) => if items.len() > 1 { .Some(1) } else { .None }
+            .Vector(items) | .List(items) | .Set(items) | .LiteralSet(items) => if items.len() > 0 { .Some(0) } else { .None }
+            .WithMeta { .. } => .Some(0)
+            _ => .None
+        }
+        let .Some(s) = slot else { continue }
+        let item: light_cljs.ir.ExprId = match prog.exprs[index].kind {
+            .WithMeta { value, .. } => value
+            .Vector(items) | .List(items) | .Map(items) | .Set(items)
+            | .LiteralMap(items) | .LiteralSet(items) => items[s]
+            _ => continue
+        }
+        let orig = prog.exprs[item.index]
+        prog.exprs.push(light_cljs.ir.Expr {
+            kind: .Do([item]),
+            span: orig.span,
+            context: orig.context,
+            source_index: orig.source_index,
+            compile_half: orig.compile_half
+        })
+        let wrapped = light_cljs.ir.ExprId { index: prog.exprs.len() - 1 }
+        let prev = std.mem.replace(mut prog.exprs[index].kind, .Nil)
+        let next_kind: light_cljs.ir.ExprKind = match prev {
+            .Vector(items) => {
+                items[s] = wrapped
+                .Vector(move items)
+            }
+            .List(items) => {
+                items[s] = wrapped
+                .List(move items)
+            }
+            .Map(items) => {
+                items[s] = wrapped
+                .Map(move items)
+            }
+            .Set(items) => {
+                items[s] = wrapped
+                .Set(move items)
+            }
+            .LiteralMap(items) => {
+                items[s] = wrapped
+                .LiteralMap(move items)
+            }
+            .LiteralSet(items) => {
+                items[s] = wrapped
+                .LiteralSet(move items)
+            }
+            .WithMeta { metadata, .. } => .WithMeta { value: wrapped, metadata }
+            other => move other
+        }
+        prog.exprs[index].kind = move next_kind
+    }
+}
+
+test "folding basic constants and sweep" {
+    let ops = light_cljs.core_operations.load_operations()?
+    let src = "(if true (+ 1 2) 99)"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let built = built_literals(prog)
+    let folded = fold(mut prog, mut built, ops)
+    assert folded >= 2
+    let root = light_cljs.ir.unwrap_do(prog, prog.root)
+    match prog.exprs[root.index].kind {
+        .Number(v) => assert v == 3.0
+        _ => assert false
+    }
+}
+
+test "folding sweep drops unread let in case operand" {
+    let ops = light_cljs.core_operations.load_operations()?
+    let src = "(case [1] [(let [unused [42]] 1)] 7 0)"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let let_idx: u64 = 0
+    let found_let = false
+    for i in 0..prog.exprs.len() {
+        if prog.exprs[i].kind is .Let { .. } {
+            let_idx = i
+            found_let = true
+            break
+        }
+    }
+    assert found_let
+    let built = built_literals(prog)
+    let folded = fold(mut prog, mut built, ops)
+    assert folded >= 1
+    match prog.exprs[let_idx].kind {
+        .Let { bindings, .. } => assert bindings.len() == 0
+        _ => ()
+    }
+}
+
+test "folding entry_lookups on map literal" {
+    let ops = light_cljs.core_operations.load_operations()?
+    let src = "(defn f [x] (let [m {:a (inc x) :b 2}] [(:a m) (get m :b)]))"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let built = built_literals(prog)
+    let _ = fold(mut prog, mut built, ops)
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new_light(prog, top)
+    let lookups = entry_lookups(prog, facts)
+    assert lookups.len() >= 1
+}
