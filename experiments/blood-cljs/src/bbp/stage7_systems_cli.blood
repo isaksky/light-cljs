@@ -760,10 +760,193 @@ priv fn cmd_stage7v_smoke() -> u8 needs { std.sys.Stdio } {
     write_stdout(out)
 }
 
+priv fn stage7w_cases() -> Vec<(str, str)> {
+    [
+        ("sum-global-50k", "let s = 0; for (let i = 0; i < 50000; i++) { s = (s + i) | 0; } String(s);")
+        ("sum-local-50k", "function f(n) { let s = 0; for (let i = 0; i < n; i++) { s = s + i; } return s; } String(f(50000));")
+        ("bitwise-loop", "function f(n) { let x = 1; for (let i = 0; i < n; i++) { x = (x ^ (i << 1)) | 0; } return x; } String(f(10000));")
+        ("f64-math-loop", "function f(n) { let s = 1.5; for (let i = 1; i < n; i++) { s = s + (i * 0.25) - (i % 3); } return s; } String(f(4000));")
+        ("nested-loops", "function f() { let s = 0; for (let i = 0; i < 50; i++) { for (let j = 0; j < 200; j++) { s = (s + i + j) | 0; } } return s; } String(f());")
+        ("mid-loop-break", "function f(n) { let s = 0; for (let i = 0; i < n; i++) { if (i === 1234) { s += 7; break; } s += i; } return s; } String(f(5000));")
+        ("overflow-widen", "function f() { let s = 562949953421310; for (let i = 0; i < 5000; i++) { s = s + 1000000000000; } return s; } String(f());")
+        ("arr-elem-read", "function f() { const a = []; for (let i = 0; i < 64; i++) a.push(i + 1); let s = 0; for (let r = 0; r < 100; r++) { for (let i = 0; i < a.length; i++) s = (s + a[i]) | 0; } return s; } String(f());")
+        ("ta-i32-read", "function f() { const a = new Int32Array(512); for (let i = 0; i < 512; i++) a[i] = i * 3 + 1; let s = 0; for (let i = 0; i < a.length; i++) s = (s + a[i]) | 0; return s; } String(f());")
+        ("ta-f64-read", "function f() { const a = new Float64Array(128); for (let i = 0; i < 128; i++) a[i] = i + 0.5; let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; } String(f());")
+        ("vm-typed-array", "const a = new Int32Array(2048); let total = 0; for (let r = 0; r < 10; r++) { a.fill(r + 1); for (let i = 1; i < a.length; i++) a[i] = (a[i] + a[i - 1]) | 0; total = (total + a[a.length - 1]) | 0; } String(total);")
+        ("vm-fib-rec", "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } String(fib(21));")
+    ]
+}
+
+priv fn eval_pure_str(src: str, jit_on: bool) -> Option<str> {
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = .Script
+    p.inherited_strict = false
+    let gsp: Vec<u8> = []
+    if !bbp.vm.js_lower.compile(mut p, src, mut gsp) { return .None }
+    let code = bbp.vm.code.Code.default()
+    if !bbp.vm.code.load_bytes(mut code, gsp) { return .None }
+    let (h, ok) = bbp.vm.eval_core.prepare_run_code(mut code, 200000000)
+    if !ok { return .None }
+    h.jit_enabled = jit_on
+    let res = match bbp.vm.eval_core.run_until_depth(mut h, mut code, 200000000, 0) {
+        .Some(er) => er
+        .None => {
+            let rv = h.operands.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+            bbp.vm.eval_core.EvalResult { status: .Returned, value: rv, fault: .None, steps: h.steps }
+        }
+    }
+    if res.status != .Returned { return .None }
+    .Some(h.str_as_utf8(res.value))
+}
+
+priv fn copy_to_buf(src: [u8], mut dst: [u8]) -> i64 {
+    let n = if src.len() < dst.len() { src.len() } else { dst.len() }
+    for i in 0..n { dst[i] = src[i] }
+    n.to_i64()
+}
+
+priv fn stage7w_parity_inner(mut out: std.bytes.Bytes) -> bool needs { std.Unsafe, bbp.host.sys.BbpHostSys } {
+    let jc = bbp.vm.numeric_jit.JitCache.new()
+    let cases = stage7w_cases()
+    for (name, src) in cases {
+        let .Some(interp_v) = eval_pure_str(src, false) else { jc.destroy(); return false }
+        let .Some(pure_v) = eval_pure_str(src, true) else { jc.destroy(); return false }
+        let (hj, rj) = bbp.vm.numeric_jit.eval_js_jit(src, 200000000, mut jc)
+        if rj.status != .Returned { jc.destroy(); return false }
+        let jit_v = hj.str_as_utf8(rj.value)
+        if interp_v != pure_v || interp_v != jit_v {
+            out.push_str("stage7w mismatch on $name: interp=$interp_v pure=$pure_v jit=$jit_v\n")
+            jc.destroy()
+            return false
+        }
+        out.push_str("$name\t$jit_v\n")
+    }
+    jc.destroy()
+    true
+}
+
+priv fn stage7w_smoke_inner(mut out: std.bytes.Bytes) -> bool needs { std.Unsafe, bbp.host.sys.BbpHostSys } {
+    let jc = bbp.vm.numeric_jit.JitCache.new()
+    let (_h, r) = bbp.vm.numeric_jit.eval_js_jit("let s = 0; for (let i = 0; i < 5000; i++) s = (s + i) | 0; s;", 10000000, mut jc)
+    assert r.status == .Returned && bbp.vm.value.num(r.value).to_i64() == 12497500
+    let sv = bbp.vm.eval_core.SessionVm.new()
+    let rs = bbp.vm.numeric_jit.eval_script_jit(mut sv, "let a = 0; for (let i = 0; i < 2000; i++) a = (a + i) | 0; a;", 10000000, mut jc)
+    assert rs.status == .Returned && bbp.vm.value.num(rs.value).to_i64() == 1999000
+    let lc = bbp.vm.numeric_loop.LoopCache.new()
+    lc.invalidate()
+    out.push_str("stage7w-smoke ok compiled=${jc.stats.compiled} iters=${jc.stats.iterations} int_plans=${jc.stats.integer_plans}\n")
+    jc.destroy()
+    true
+}
+
+@export("blood_bbp_stage7w_run")
+pub fn stage7w_ffi_run(mode: u32, mut out_buf: [u8]) -> i64 {
+    let out = std.bytes.Bytes.new()
+    let ok = provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if mode == 0 {
+                stage7w_parity_inner(mut out)
+            } else {
+                stage7w_smoke_inner(mut out)
+            }
+        }
+    }
+    let n = copy_to_buf(out.view_of(), mut out_buf)
+    if ok { n } else { -1 }
+}
+
+@export("blood_bbp_stage7w_compile")
+pub fn stage7w_ffi_compile(case_id: u32, mut out_buf: [u8]) -> i64 {
+    let src: str = match case_id {
+        0 => "let s = 0; for (let i = 0; i < 50000; i++) { s = (s + i) | 0; } s;"
+        1 => "function sum1m(n) { let s = 0; for (let i = 0; i < n; i++) { s = (s + i) | 0; } return s; } sum1m(1000000);"
+        2 => "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(21);"
+        3 => "const a = new Int32Array(2048); let total = 0; for (let r = 0; r < 10; r++) { a.fill(r + 1); for (let i = 1; i < a.length; i++) a[i] = (a[i] + a[i - 1]) | 0; total = (total + a[a.length - 1]) | 0; } total;"
+        _ => "function rd() { const a = new Int32Array(4096); for (let i = 0; i < 4096; i++) a[i] = (i & 255) + 1; let s = 0; for (let r = 0; r < 50; r++) { for (let i = 0; i < 4096; i++) s = (s + a[i]) | 0; } return s; } rd();"
+    }
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = .Script
+    p.inherited_strict = false
+    let gsp: Vec<u8> = []
+    if !bbp.vm.js_lower.compile(mut p, src, mut gsp) { return -1 }
+    copy_to_buf(gsp, mut out_buf)
+}
+
+@export("blood_bbp_stage7w_bench_one")
+pub fn stage7w_ffi_bench_one(gsp: [u8], mut out_buf: [u8]) -> i64 {
+    let out = std.bytes.Bytes.new()
+    let ok = provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let jc = bbp.vm.numeric_jit.JitCache.new()
+            let code = bbp.vm.code.Code.default()
+            if !bbp.vm.code.load_bytes(mut code, gsp) {
+                jc.destroy()
+                false
+            } else {
+                let (_h, res) = bbp.vm.numeric_jit.run_code_jit(mut code, 200000000, mut jc)
+                if res.status != .Returned {
+                    jc.destroy()
+                    false
+                } else {
+                    let chk = bbp.vm.value.num(res.value).to_i64()
+                    out.push_str("$chk ${jc.stats.compiled} ${jc.stats.reused} ${jc.stats.integer_plans} ${jc.stats.float_plans} ${jc.stats.iterations} ${jc.stats.exits} ${jc.stats.retries} ${jc.stats.skipped}")
+                    jc.destroy()
+                    true
+                }
+            }
+        }
+    }
+    let n = copy_to_buf(out.view_of(), mut out_buf)
+    if ok { n } else { -1 }
+}
+
+priv fn compile_gsp_w(src: str) -> Vec<u8> {
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = .Script
+    p.inherited_strict = false
+    let out: Vec<u8> = []
+    assert bbp.vm.js_lower.compile(mut p, src, mut out)
+    move out
+}
+
+priv fn bench_pure_5(src: str) -> (u64, i64) needs { std.sys.Clock } {
+    let gsp = compile_gsp_w(src)
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _ in 0..5 {
+        let code = bbp.vm.code.Code.default()
+        assert bbp.vm.code.load_bytes(mut code, gsp)
+        let t0 = std.sys.Clock.now()
+        let (_h, res) = bbp.vm.eval_core.run_code(mut code, 100000000)
+        let dt = std.sys.Clock.now() - t0
+        assert res.status == .Returned
+        chk = bbp.vm.value.num(res.value).to_i64()
+        if dt < best { best = dt }
+    }
+    (best, chk)
+}
+
+priv fn cmd_stage7w_pure_bench() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let (d_sum, c_sum) = bench_pure_5("let s = 0; for (let i = 0; i < 50000; i++) { s = (s + i) | 0; } s;")
+    let (d_fib, c_fib) = bench_pure_5("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(21);")
+    let (d_ta, c_ta) = bench_pure_5("const a = new Int32Array(2048); let total = 0; for (let r = 0; r < 10; r++) { a.fill(r + 1); for (let i = 1; i < a.length; i++) a[i] = (a[i] + a[i - 1]) | 0; total = (total + a[a.length - 1]) | 0; } total;")
+    out.push_str("BENCH vm-loop-sum-pure ")
+    push_ms(mut out, d_sum)
+    out.push_str(" $c_sum\n")
+    out.push_str("BENCH vm-fib-rec-pure ")
+    push_ms(mut out, d_fib)
+    out.push_str(" $c_fib\n")
+    out.push_str("BENCH vm-typed-array-pure ")
+    push_ms(mut out, d_ta)
+    out.push_str(" $c_ta\n")
+    write_stdout(out)
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     if args.is_empty() {
-        std.sys.Stdio.eprintln("usage: blood_bbp_systems <stage7u-parity|stage7u-bench|stage7u-smoke|stage7v-parity|stage7v-bench|stage7v-smoke>")
+        std.sys.Stdio.eprintln("usage: blood_bbp_systems <stage7u-parity|stage7u-bench|stage7u-smoke|stage7v-parity|stage7v-bench|stage7v-smoke|stage7w-pure-bench>")
         return 2
     }
     let cmd = args[0]
@@ -774,6 +957,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         if cmd == "stage7v-parity" { return cmd_stage7v_parity() }
         if cmd == "stage7v-bench" { return cmd_stage7v_bench() }
         if cmd == "stage7v-smoke" { return cmd_stage7v_smoke() }
+        if cmd == "stage7w-pure-bench" { return cmd_stage7w_pure_bench() }
     }
     std.sys.Stdio.eprintln("unknown command: $cmd")
     2

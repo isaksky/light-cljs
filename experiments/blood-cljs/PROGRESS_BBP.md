@@ -8,8 +8,8 @@ Toolchain: `blood 0.0.22` | Scripts: Babashka (`bb`) | CLI: `experiments/blood-c
 | Stage | Scope | Status | Modules Ported | Blood LOC | Rust LOC | Oracle Cases | Diffs | Commit |
 |---|---|---|---|---:|---:|---:|---:|---|
 | 7U | Heap snapshot, BBPS v1 binary service image & sub-ms fast fork (`snapshot.rs`, `service_image.rs`) | Done | 2 core + tests + systems CLI (4 new files) | 3,865 | 6,845 | 10 lines / 538 B + 4 unit tests | 0 | `28aadc8b1` |
-| 7V | GC, ephemerons, cell handles & memory reclamation (`reclaim.rs`, `ephemerons.rs`, `cells.rs`) | Done | 2 core + tests + CLI ext (3 new Blood files) | 1,833 (+484 wire/CLI) | 3,251 | 10 lines / 317 B + 4 unit tests | 0 | (this commit) |
-| 7W | Wire numeric-loop JIT (`jit_plan` + `jit_arm64` + `host_jit`) into `vm_eval_core` + hot-loop tuning | Pending | — | — | — | — | — | — |
+| 7V | GC, ephemerons, cell handles & memory reclamation (`reclaim.rs`, `ephemerons.rs`, `cells.rs`) | Done | 2 core + tests + CLI ext (3 new Blood files) | 1,833 (+484 wire/CLI) | 3,251 | 10 lines / 317 B + 4 unit tests | 0 | `b759aae27` |
+| 7W | Wire numeric-loop JIT (`jit_plan` + `jit_arm64` + `host_jit`) into `vm_eval_core` + hot-loop tuning | Done | 2 core + tests + C host + CLI/cdylib | 1,315 (+511 core/CLI + 106 C) | 1,879 | 12 lines / 261 B + 2 unit tests | 0 | (this commit) |
 | 7X | Method JIT (`jit_calls_plan.rs`, `jit_method.rs`, `jit_method_rt.rs`) | Pending | — | — | 9,838 | — | — | — |
 | 7Y | Direct session & compiler intrinsics (`compiler_intrinsics.rs`, `form_ops.rs`, `direct_session.rs`, `aot_runtime.rs`) | Pending | — | — | 6,745 | — | — | — |
 
@@ -100,3 +100,51 @@ Bounded heap proof: across 40 repeated CLJS `dev_runtime_source()` evaluation ro
 | `bbp.vm.reclaim.collect_with_roots` | 1,536 B | 384 | 656 B | 0 | 5 |
 | `bbp.vm.reclaim.trace_obj` | 5,184 B | 1,296 | 160 B | 120 | 10 |
 | `bbp.vm.eval_core.run_until_depth` | 11,008 B | 2,752 | 1,488 B | 245 | 46 |
+
+## Stage 7W Details & Verification
+
+- **Files added/updated**:
+  - `experiments/blood-cljs/src/bbp/vm_numeric_loop.blood` (750 LOC): pure-Blood (`0 needs`) numeric-loop recorder & unboxed `f64` trace runner mirroring `crates/bbp-vm/src/numeric_loop.rs`, extending `LoopMember` tracking to script-level numeric globals (`let`/`var`) plus `.Array`/`.JsTypedArray` `.length`, `ViewRead`, and `Index` table reads.
+  - `experiments/blood-cljs/src/bbp/vm_numeric_jit.blood` (471 LOC): native `MAP_JIT` (`@indirect`) numeric-loop compiler, code cache with machine-code byte deduplication, table bank manager, integer->f64 overflow widening/retry, exact deopt to interpreter, and `evaluate_jit`/`run_code_jit`/`eval_js_jit`/`eval_script_jit`.
+  - `experiments/blood-cljs/src/bbp/vm_eval_core.blood` (+512 / -126 LOC): `jit_enabled` flag, single-dispatch fused instruction execution (`.LoadLoad`, `.LoadConst`, `.LoadJumpUnless`, `.DupStorePop`, `.StrictEqJumpUnless`, `.StrictEqNot`, `.StrictEqNotBranch`, `.NotBranch`, `.CapturePair`, `.CaptureRead*`), zero-alloc `fast_call_closure_from_stack`, fast `.Return`, `fast_num_binary`, zero-string-alloc `.length`/`.GetIndexed`/`.SetIndexed` (inline `Int32Array` fast path), cold arms extracted to `exec_cold_ins`, backward-jump loop-JIT hook (`HOT_THRESHOLD = 16`), and `run_until_depth_jit_step`/`prepare_run_code`/`prepare_session_script`/`empty_heap_pub` — keeping `vm_eval_core` 100% pure (`0 needs`).
+  - `experiments/blood-cljs/src/bbp/vm_snapshot.blood` (+2 LOC): `jit_enabled: true` in `build_heap_from_snap` / `restore_heap_into`.
+  - `experiments/blood-cljs/src/bbp/stage7w_tests.blood` (94 LOC): 2 unit tests covering pure numeric-loop parity and live ARM64 `MAP_JIT` integer sum, overflow widening, break deopt, `Int32Array`/`Float64Array` `ViewRead`, and GC invalidation between JIT loops.
+  - `experiments/blood-cljs/src/bbp/stage7_systems_cli.blood` + `experiments/blood-cljs/src/bbp/stage7_jit_host.c` (106 LOC) + `experiments/blood-cljs/package.blood` (+1 line `"blood_bbp_*"` in `ffi.symbols`): sanctioned local-FFI `@export` `cdylib` (`libblood_bbp_jit.dylib` + `blood_bbp_jit.h`) hosting live `MAP_JIT` parity/smoke/bench cleanly without modifying `src/cli.blood` or `PROGRESS.md`.
+  - `examples/blood_stage7w_oracle.rs` (76 LOC) + `experiments/blood-cljs/scripts/stage7w_oracle.bb` (80 LOC).
+- **Verification Gate**:
+  - `blood check --all-errors`: `ok: check` (0 errors)
+  - `blood test`: `228/228 passed` (83 executed, 145 cached, 0 failed/skipped/refused)
+  - `blood lint`: `ok: 0 lint findings`
+  - `stage7w_oracle.bb`: `stage7w-smoke ok compiled=1 iters=6968 int_plans=2`, `PASS jit-loop-parity 12 lines, 261 bytes, 0 diffs` (`interp == pure loop == live ARM64 MAP_JIT == Rust bbp-vm`)
+  - `jit_stats` (`stage7w-bench`): `compiled=3 reused=49 int_plans=52 float_plans=0 iters=1253968 exits=52 retries=0 skipped=0`
+  - All 6 regression oracles PASSED (0 diffs): `stage7j` (`40 lines / 2,369 B`), `stage7r` (`31 lines / 987 B` + `4 cases / 24 B`), `stage7u` (`10 lines / 538 B`), `stage7v` (`10 lines / 317 B`), `stage7o` (`2/131 B` + `3/382 B`), `stage7t` (`28 lines / 764 B`).
+  - `cargo check --quiet`: ok; forbidden files clean (`git diff --stat src/ crates/ experiments/blood-cljs/PROGRESS.md experiments/blood-cljs/src/cli.blood` empty).
+
+### Stage 7W Benchmarks (Blood Pure + Live ARM64 `MAP_JIT` vs Rust)
+
+| Workload | Blood | Rust | Ratio (Rust/Blood) | Note |
+|---|---:|---:|---:|---|
+| `vm-loop-sum-pure` (50k) | **0.996 ms** | — | Blood only | pure `run_numeric_loop` (`checksum=1249975000`) |
+| `vm-loop-sum` (50k, `MAP_JIT`) | **0.059 ms** | 1.499 ms | **25.41× faster** | **16.9× faster** than pure (`checksum=1249975000`) |
+| `vm-loop-sum-1m` (1M, `MAP_JIT`) | **0.779 ms** | 2.210 ms | **2.84× faster** | `checksum=1783293664` |
+| `vm-ta-read-sum` (`Int32Array(4096)` × 50, `MAP_JIT`) | **1.902 ms** | 5.613 ms | **2.95× faster** | `checksum=26316800` |
+| `vm-fib-rec` (`fib(21)`) | 5.264 ms | **1.279 ms** | 0.24× | pure interp (`checksum=10946`; Method JIT in 7X) |
+| `vm-typed-array` (prefix sum) | 8.983 ms | **7.052 ms** | 0.79× | `stage7w_oracle` (`checksum=112640`) |
+
+Regression oracle speedups from Stage 7W hot-loop tuning:
+- `stage7j` `vm-loop-sum` (pure!): `10.313 ms` (0.42×) -> **1.121 ms** (**3.86× faster than Rust**, **9.2× speedup**)
+- `stage7r` `vm-typed-array` (pure!): `16.302 ms` (0.48×) -> **2.852 ms** (**2.49× faster than Rust**, **5.7× speedup**)
+- `stage7r` `vm-gen-sum`: **2.017 ms** vs 3.934 ms (**1.95× faster**)
+- `stage7u` `rt-snap-fork-pure`: **0.449 ms/fork** (`8.986 ms / 20` vs 14.474 ms, **1.61× faster**); `rt-snap-restore` **0.180 ms/restore**
+- `stage7u` `rt-snap-capture`: **2.624 ms** vs 22.779 ms (**8.68× faster**)
+- `stage7v` `gc-buffer-200x16k`: **1.164 ms** vs 1.710 ms (**1.47× faster**); `gc-obj-closure-50k` `32.995 ms`; `gc-string-50k` `43.686 ms`; `gc-rt-50-rounds` `72.304 ms`
+- `stage7o` `repl-20forms`: `11.766 ms` vs 6.910 ms (0.59×)
+- `stage7t` `vm-eval-compile`: **0.835 ms** vs 7.357 ms (**8.81× faster**); `vm-new-function`: **1.008 ms** vs 7.167 ms (**7.11× faster**)
+
+### Stage 7W Static Profiles (`blood profile --static`, 0 nested-enum tag-remap traps)
+
+| Function | Code Size | Insns | Frame | Spills | Traps |
+|---|---:|---:|---:|---:|---:|
+| `bbp.vm.eval_core.run_until_depth_inner` | 14,144 B (10.8% L1I) | 3,536 | **0 B** (down from 1,488 B) | **197** (down from 245) | 83 |
+| `bbp.vm.numeric_loop.run_numeric_loop` | 1,600 B | 400 | 320 B | 22 | 18 |
+| `bbp.vm.numeric_jit.advance` | 2,048 B | 512 | 240 B | 28 | 22 |

@@ -1199,6 +1199,7 @@ priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.O
         gc_collections: 0
         gc_reclaimed_objs: 0
         gc_reclaimed_units: 0
+        jit_enabled: true
     }
 }
 
@@ -1508,4 +1509,5 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
     h.gc_collections = 0
     h.gc_reclaimed_objs = 0
     h.gc_reclaimed_units = 0
+    h.jit_enabled = true
 }

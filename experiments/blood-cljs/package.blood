@@ -55,6 +55,7 @@ Package {
             "coshf"
             "tanhf"
             "@indirect"
+            "blood_bbp_*"
         ]
     }
 }

@@ -1,0 +1,94 @@
+namespace bbp.vm.stage7w_tests
+
+// Unit tests for Stage 7W: pure numeric-loop trace recording/execution,
+// live ARM64 MAP_JIT integer + float execution, overflow retry/widening,
+// exact interpreter deopt, TypedArray/Array table reads, and GC invalidation.
+
+priv fn eval_num_pure(src: str, jit_on: bool) -> f64 {
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = .Script
+    p.inherited_strict = false
+    let gsp: Vec<u8> = []
+    assert bbp.vm.js_lower.compile(mut p, src, mut gsp)
+    let code = bbp.vm.code.Code.default()
+    assert bbp.vm.code.load_bytes(mut code, gsp)
+    let (h, ok) = bbp.vm.eval_core.prepare_run_code(mut code, 100000000)
+    assert ok
+    h.jit_enabled = jit_on
+    let res = match bbp.vm.eval_core.run_until_depth(mut h, mut code, 100000000, 0) {
+        .Some(er) => er
+        .None => {
+            let rv = h.operands.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+            bbp.vm.eval_core.EvalResult { status: .Returned, value: rv, fault: .None, steps: h.steps }
+        }
+    }
+    assert res.status == .Returned
+    bbp.vm.value.num(res.value)
+}
+
+test "stage7w pure numeric loop matches interpreter across math, branches, tables" {
+    let cases: Vec<str> = [
+        "let s = 0; for (let i = 0; i < 50000; i++) { s = (s + i) | 0; } s;"
+        "function sumLocal(n) { let s = 0; for (let i = 0; i < n; i++) { s = s + i; } return s; } sumLocal(20000);"
+        "function f64Loop(n) { let s = 1.5; for (let i = 1; i < n; i++) { s = s + (i * 0.25) - (i % 3); } return s; } f64Loop(4000);"
+        "function bitLoop(n) { let x = 1; for (let i = 0; i < n; i++) { x = (x ^ (i << 1)) | 0; } return x; } bitLoop(4000);"
+        "function brkLoop(n) { let s = 0; for (let i = 0; i < n; i++) { if (i === 1234) { s += 7; break; } s += i; } return s; } brkLoop(5000);"
+        "function taSum() { const a = new Int32Array(256); for (let i = 0; i < 256; i++) a[i] = i + 1; let s = 0; for (let i = 0; i < a.length; i++) s = (s + a[i]) | 0; return s; } taSum();"
+    ]
+    for src in cases {
+        let off = eval_num_pure(src, false)
+        let on = eval_num_pure(src, true)
+        assert on == off
+    }
+}
+
+test "stage7w live MAP_JIT integer, float widening, deopt, ViewRead, and GC safety" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let jc = bbp.vm.numeric_jit.JitCache.new()
+
+            // 1. Hot integer loop (`vm-loop-sum`) compiles & executes on ARM64 MAP_JIT.
+            let s1 = "let s = 0; for (let i = 0; i < 50000; i++) { s = (s + i) | 0; } s;"
+            let (_h1, r1) = bbp.vm.numeric_jit.eval_js_jit(s1, 100000000, mut jc)
+            assert r1.status == .Returned
+            assert bbp.vm.value.num(r1.value).to_i64() == 1249975000
+            assert jc.stats.compiled >= 1
+            assert jc.stats.iterations >= 49000
+
+            // 2. Integer-range overflow triggers widening/retry to f64 JIT or exact fallback.
+            let s2 = "function widen() { let s = 562949953421310; for (let i = 0; i < 5000; i++) { s = s + 1000000000000; } return s; } widen();"
+            let exp2 = eval_num_pure(s2, false)
+            let (_h2, r2) = bbp.vm.numeric_jit.eval_js_jit(s2, 100000000, mut jc)
+            assert r2.status == .Returned
+            assert bbp.vm.value.num(r2.value) == exp2
+
+            // 3. Mid-loop break exits JIT cleanly to interpreter.
+            let s3 = "function brk() { let s = 0; for (let i = 0; i < 5000; i++) { if (i === 1234) { s += 7; break; } s += i; } return s; } brk();"
+            let exp3 = eval_num_pure(s3, false)
+            let (_h3, r3) = bbp.vm.numeric_jit.eval_js_jit(s3, 100000000, mut jc)
+            assert r3.status == .Returned
+            assert bbp.vm.value.num(r3.value) == exp3
+
+            // 4. TypedArray ViewRead loop executes on native ARM64 MAP_JIT.
+            let s4 = "function taRead() { const a = new Int32Array(512); for (let i = 0; i < 512; i++) a[i] = (i * 3) + 1; let s = 0; for (let i = 0; i < 512; i++) s = (s + a[i]) | 0; return s; } taRead();"
+            let exp4 = eval_num_pure(s4, false)
+            let (_h4, r4) = bbp.vm.numeric_jit.eval_js_jit(s4, 100000000, mut jc)
+            assert r4.status == .Returned
+            assert bbp.vm.value.num(r4.value) == exp4
+
+            // 5. Float64Array read loop + SessionVm GC between JIT loops.
+            let sv = bbp.vm.eval_core.SessionVm.new()
+            let r5a = bbp.vm.numeric_jit.eval_script_jit(mut sv, "function fsum() { const a = new Float64Array(128); for (let i = 0; i < 128; i++) a[i] = i + 0.5; let s = 0; for (let i = 0; i < 128; i++) s += a[i]; return s; } fsum();", 100000000, mut jc)
+            assert r5a.status == .Returned
+            assert bbp.vm.value.num(r5a.value) == 8192.0f64
+            let _ = bbp.vm.numeric_jit.eval_script_jit(mut sv, "for (let i = 0; i < 400; i++) ({ g: i }); 'ok';", 10000000, mut jc)
+            let _ = sv.collect_gc()
+            let r5b = bbp.vm.numeric_jit.eval_script_jit(mut sv, "fsum();", 100000000, mut jc)
+            assert r5b.status == .Returned
+            assert bbp.vm.value.num(r5b.value) == 8192.0f64
+
+            jc.destroy()
+        }
+    }
+}
