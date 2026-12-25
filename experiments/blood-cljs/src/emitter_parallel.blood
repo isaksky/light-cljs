@@ -167,19 +167,51 @@ priv fn emit_js_mode(
     mut detached: NamespaceRegistration
     native_forms: bool
 ) -> (str, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) {
+    let empty_fns = FunctionNames.empty()
+    let empty_globals: Map<str, Vec<light_cljs.ir.GlobalId>> = Map.new()
+    let empty_pos: Map<str, u64> = Map.new()
+    emit_js_mode_inner(
+        prog, manifest, tr, app, has_shared_param, shared_param, demand_roots,
+        has_interactive, inter, has_app, module, mapped, has_detached, mut detached, native_forms,
+        empty_fns, false, empty_globals, empty_pos
+    )
+}
+
+priv fn emit_js_mode_inner(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    app: Application
+    has_shared_param: bool
+    shared_param: str
+    demand_roots: bool
+    has_interactive: bool
+    inter: Interactive
+    has_app: bool
+    module: bool
+    mapped: bool
+    has_detached: bool
+    mut detached: NamespaceRegistration
+    native_forms: bool
+    shared_fns: FunctionNames
+    has_shared_ns: bool
+    shared_ns_globals: Map<str, Vec<light_cljs.ir.GlobalId>>
+    shared_ns_positions: Map<str, u64>
+) -> (str, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) {
     let application_roots = has_interactive
     let root = if has_interactive { inter.entry ?? prog.root } else { prog.root }
     let has_direct = has_app && app.has_direct && !has_shared_param
     let terse = has_direct && app.terse
     let shared_tables = SharedTables.empty()
-    let fns = if mapped && !(has_interactive && inter.has_shared_names) {
+    let use_shared_fns = mapped && has_interactive && inter.has_shared_names
+    let owned_fns = if mapped && !use_shared_fns {
         FunctionNames.new(prog, if has_interactive { inter.first_expr } else { 0 })
     } else {
         FunctionNames.empty()
     }
     let slice = has_direct
     let (e1, p1) = emit_body_once(
-        prog, manifest, app, shared_tables, fns, root,
+        prog, manifest, app, shared_tables, if use_shared_fns { shared_fns } else { owned_fns }, root,
         demand_roots, application_roots, module, mapped, has_app, has_direct,
         has_interactive && inter.has_shared_exposed, inter.shared_exposed.view_of(),
         has_shared_param, root,
@@ -188,7 +220,7 @@ priv fn emit_js_mode(
     )
     let (e, prelude_end) = if slice && e1.runtime.reach_reflection(manifest) {
         emit_body_once(
-            prog, manifest, app, shared_tables, fns, root,
+            prog, manifest, app, shared_tables, if use_shared_fns { shared_fns } else { owned_fns }, root,
             demand_roots, application_roots, module, mapped, has_app, has_direct,
             has_interactive && inter.has_shared_exposed, inter.shared_exposed.view_of(),
             has_shared_param, root,
@@ -251,7 +283,8 @@ priv fn emit_js_mode(
                     has_indexes: has_interactive && inter.has_indexes
                 },
                 inter.registered.view_of(), inter.added.view_of(),
-                inter.namespace_globals, inter.namespace_positions
+                if has_shared_ns { shared_ns_globals } else { inter.namespace_globals },
+                if has_shared_ns { shared_ns_positions } else { inter.namespace_positions }
             )
         }
         let rt_marks = light_cljs.source_map.Marks.new()
@@ -562,6 +595,103 @@ pub fn emit_namespace_registration(
     let e = Emitter.new(prog, app, shared, setup, true)
     let empty_added: [(str, u64); 0] = []
     e.registration(prog, manifest, app, RegFlags { has_registered, current: false, filter_retained: false, has_indexes: false }, registered, empty_added, Map.new(), Map.new())
+}
+
+// ---------------------------------------------------------------------------
+// Precomputed per-namespace unit emission (`src/emitter.rs::NamespaceUnits`)
+
+pub struct NamespaceUnits {
+    pub function_names: FunctionNames
+    pub js_exposed_locals: Vec<bool>
+    pub namespace_globals: Map<str, Vec<light_cljs.ir.GlobalId>>
+    pub namespace_positions: Map<str, u64>
+}
+
+pub fn NamespaceUnits.new(prog: light_cljs.ir.Program) -> NamespaceUnits {
+    let ns_globals: Map<str, Vec<light_cljs.ir.GlobalId>> = Map.new()
+    for gid in 0..prog.globals.len() {
+        let g = prog.globals[gid]
+        let list = ns_globals.lookup(g.ns) ?? []
+        list.push(light_cljs.ir.GlobalId { index: gid })
+        ns_globals.insert(g.ns.clone(), move list)
+    }
+    let ns_positions: Map<str, u64> = Map.new()
+    for pos in 0..prog.namespaces.len() {
+        let ns = prog.namespaces[pos]
+        if !ns_positions.contains(ns) {
+            ns_positions.insert(ns.clone(), pos)
+        }
+    }
+    let (exposed, _) = scan_local_flags(prog, LocalScanFlags { compute_exposed: true, compute_assignable: false })
+    NamespaceUnits {
+        function_names: FunctionNames.new(prog, 0)
+        js_exposed_locals: move exposed
+        namespace_globals: move ns_globals
+        namespace_positions: move ns_positions
+    }
+}
+
+pub fn NamespaceUnits.namespace_declared_names(u: NamespaceUnits, prog: light_cljs.ir.Program, ns: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if u.namespace_globals.get_view(ns) is .Some(ids) {
+        for i in 0..ids.len() {
+            let g = prog.globals[ids[i].index]
+            if g.declared && !g.name.contains(".") && g.name != ENTRY_VALUE {
+                names.push(g.name.clone())
+            }
+        }
+    }
+    names.sort_by({ a, b => cmp_str_bytes(a, b) })
+    let dedup: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        if i == 0 || names[i] != names[i - 1] {
+            dedup.push(names[i].clone())
+        }
+    }
+    dedup
+}
+
+pub fn NamespaceUnits.emit(
+    u: NamespaceUnits
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    entry: light_cljs.ir.ExprId
+    ns_name: str
+    every_namespace: bool
+    before: str
+    after: str
+) -> (str, light_cljs.source_map.SourceMapping) {
+    let reg: Vec<str> = if every_namespace { [] } else { [ns_name.clone()] }
+    let inter = Interactive {
+        compiler_collections: false
+        entry: .Some(entry)
+        has_registered: !every_namespace
+        registered: move reg
+        added: []
+        before: before.clone()
+        after: after.clone()
+        first_expr: 0
+        has_indexes: true
+        namespace_globals: Map.new()
+        namespace_positions: Map.new()
+        has_shared_names: true
+        has_shared_exposed: true
+        shared_exposed: clone_bools(u.js_exposed_locals.view_of())
+    }
+    let det = NamespaceRegistration.new()
+    let (unit, _, mapping_opt) = emit_js_mode_inner(
+        prog, manifest, tr, Application.empty(prog),
+        true, "__lightInteractiveRuntime", false,
+        true, inter, false, false, true,
+        false, mut det, false,
+        u.function_names, true, u.namespace_globals, u.namespace_positions
+    )
+    let .Some(mapping) = mapping_opt else {
+        assert false
+        return (move unit, light_cljs.source_map.SourceMapping.empty())
+    }
+    (move unit, move mapping)
 }
 
 // ---------------------------------------------------------------------------

@@ -49,7 +49,36 @@ priv fn an_form(
     let res = try an_form_inner(mut a, id, context)
     a.top_level = prev_top
     a.analysis_depth -= 1
-    res?
+    let expr = res?
+    if prev_top && !allows_decl && an_defers(a) {
+        an_catalog_definition_group(mut a, expr)
+    }
+    expr
+}
+
+priv fn an_catalog_definition_group(mut a: Analyzer, expr: light_cljs.ir.ExprId) {
+    let pending: Vec<light_cljs.ir.ExprId> = [expr]
+    let found = false
+    while !pending.is_empty() {
+        let value = pending.pop() catch { std.NotFound { .. } => break }
+        let kind = a.program.exprs[value.index].kind
+        match kind {
+            .Fn { .. } | .Reify { .. } | .DefType { .. } | .ExtendType { .. } => continue
+            .Def { init, .. } => {
+                if init.is_some() {
+                    found = true
+                    break
+                }
+            }
+            _ => ()
+        }
+        light_cljs.program_fragment.visit_children(kind, { child =>
+            pending.push(child)
+        })
+    }
+    if found {
+        let _ = a.reader_gen.next_binding()
+    }
 }
 
 priv fn an_non_tail_form(
@@ -2192,7 +2221,10 @@ priv fn an_definition_inner(
                     .Err(e) => .Err(an_error(a, id, .MacroExpansion(e.message)))
                 }
             }
-            .None => .Ok(.None)
+            .None => {
+                let _ = a.reader_gen.next_binding()
+                .Ok(.None)
+            }
         }
     } else {
         match init_opt {

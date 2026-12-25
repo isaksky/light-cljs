@@ -824,3 +824,10 @@ pub fn contains_utf16_ascii(units: [u16], needle: [u8]) -> bool {
     }
     false
 }
+
+pub fn Program.declares_macros(prog: Program, ns: str) -> bool {
+    match prog.reader_contexts.get_view(ns) {
+        .Some(ctx) => !ctx.macros.is_empty()
+        .None => false
+    }
+}

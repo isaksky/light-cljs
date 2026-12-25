@@ -888,6 +888,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if cmd.starts_with("stage6b-") {
         return provide { std.tasks.PoolTasks } { light_cljs.stage6b_cli.run_stage6b_cmd(args) }
     }
+    if cmd.starts_with("stage6c-") {
+        return provide { std.tasks.PoolTasks } { light_cljs.stage6c_cli.run_stage6c_cmd(args) }
+    }
     std.sys.Stdio.eprintln("unknown subcommand: $cmd")
     2
 }
