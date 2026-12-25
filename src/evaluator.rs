@@ -2716,6 +2716,32 @@ mod engine_tests {
     }
 
     #[test]
+    fn loop_at_function_entry_preserves_the_updated_parameter_across_slices() {
+        let evaluator = Evaluator::new(EvaluatorOptions {
+            timeout: Duration::from_secs(10),
+            ..Default::default()
+        })
+        .unwrap();
+        let value = evaluator
+            .evaluate_js(
+                "(() => {
+                function loop(f) {
+                    for (;;) {
+                        const next = f.call(null);
+                        if (typeof next !== 'function') return next;
+                        f = next;
+                    }
+                }
+                function step(n) { return n ? () => step(n - 1) : 42; }
+                return loop(step(50000));
+            })()",
+            )
+            .unwrap();
+        assert_eq!(evaluator.number(value).unwrap(), 42.0);
+        evaluator.release(value).unwrap();
+    }
+
+    #[test]
     fn backtracking_deadline_is_terminal_and_fresh_operations_recover() {
         let host = crate::MacroHost::new();
         let evaluator = host.new_evaluator().unwrap();

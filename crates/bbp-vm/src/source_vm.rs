@@ -19862,7 +19862,9 @@ pub fn dispatch_from__Cache_MeteredFalse(job: &mut Job<'_>, allowance: i64, loop
         let mut guarded: bool = (checked || memo.active);
         let mut fast_depth: i64 = 0i64;
         {
-            if (((((inline_calls && !(guarded)) && (pc == ((f.start) as i64))) && crate::value::is_undefined(job.frames[(top) as usize].input)) && (job.protected_nodes == 0i64)) && !(crate::value::is_object(job.root_receiver))) {
+            // A back edge or resumed slice can also land at the first opcode.
+            // Only a fresh call may initialize locals from the original arguments.
+            if entered && (((((inline_calls && !(guarded)) && (pc == ((f.start) as i64))) && crate::value::is_undefined(job.frames[(top) as usize].input)) && (job.protected_nodes == 0i64)) && !(crate::value::is_object(job.root_receiver))) {
                 if job.heap.code.aot_enabled {
                     let (mut aot_ok, mut aot_used) = crate::aot_services::aot_try_enter(backend, job, loop_owner, top, init_fid, allowance, used);
                     if aot_ok {
@@ -21252,7 +21254,8 @@ pub fn dispatch_from__Cache_MeteredTrue(job: &mut Job<'_>, allowance: i64, loop_
         let mut guarded: bool = (checked || memo.active);
         let mut fast_depth: i64 = 0i64;
         {
-            if ((((((!(metered) && inline_calls) && !(guarded)) && (pc == ((f.start) as i64))) && crate::value::is_undefined(job.frames[(top) as usize].input)) && (job.protected_nodes == 0i64)) && !(crate::value::is_object(job.root_receiver))) {
+            // As in the unmetered dispatcher, preserve locals on loop re-entry.
+            if entered && ((((((!(metered) && inline_calls) && !(guarded)) && (pc == ((f.start) as i64))) && crate::value::is_undefined(job.frames[(top) as usize].input)) && (job.protected_nodes == 0i64)) && !(crate::value::is_object(job.root_receiver))) {
                 if job.heap.code.aot_enabled {
                     let (mut aot_ok, mut aot_used) = crate::aot_services::aot_try_enter(backend, job, loop_owner, top, init_fid, allowance, used);
                     if aot_ok {
