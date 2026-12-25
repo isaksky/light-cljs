@@ -296,9 +296,71 @@ pub fn parse_args(repl: bool, args: [str]) -> Result<Option<EvalCliOptions>, str
     .Ok(.Some(move opts))
 }
 
-pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> {
+    let plen = match opts.print.length {
+        .Some(n) => "$n"
+        .None => "nil"
+    }
+    let plev = match opts.print.level {
+        .Some(n) => "$n"
+        .None => "nil"
+    }
+    let wrapped = "(do (enable-console-print!) (let [__light_eval_res__ (do\n$src\n)] (binding [*print-length* $plen *print-level* $plev] (pr-str __light_eval_res__))))"
+    let tree = match try light_cljs.parser.parse_bytes(wrapped) {
+        .Ok(t) => move t
+        .Err(e) => return .Err("parse error: ${e.kind}")
+    }
+    let aopts = light_cljs.ir.AnalysisOptions {
+        warning_mode: opts.warning_mode
+        checked_arrays: false
+        array_checks: .Off
+    }
+    let ares = match try light_cljs.analyzer.analyze_named_with_warnings(file_name, wrapped, tree, aopts, .None, !opts.elide_asserts) {
+        .Ok(a) => move a
+        .Err(e) => return .Err("analysis error: ${e.kind}")
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js = prepared.emit_js_ctx(ctx)
+    let (h, res) = bbp.vm.eval_core.eval_js(js, 100000000)
+    match res.status {
+        .Returned => {
+            let rendered = h.str_as_utf8(res.value)
+            .Ok((move h.stdout_buf, move h.stderr_buf, move rendered))
+        }
+        .Thrown => {
+            let msg = bbp.vm.eval_core.to_str_utf8(h, res.value)
+            .Err(move msg)
+        }
+        .Faulted => .Err("VM fault: ${res.fault}")
+    }
+}
+
+priv fn write_bytes_to(out: [u8], is_err: bool) -> bool needs { std.sys.Stdio } {
+    if out.is_empty() { return true }
+    if is_err {
+        let s = try std.text.from_utf8_slice(out)
+        match s {
+            .Ok(t) => {
+                std.sys.Stdio.eprintln(t)
+                true
+            }
+            .Err(_) => false
+        }
+    } else {
+        try {
+            std.sys.Stdio.write_out(out)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let start: u64 = if repl { 1 } else { 0 }
     let rest: Vec<str> = []
-    for i in 1..args.len() { rest.push(args[i].clone()) }
+    for i in start..args.len() { rest.push(args[i].clone()) }
     match parse_args(repl, rest) {
         .Ok(.None) => {
             let out = std.bytes.Bytes.new()
@@ -313,9 +375,77 @@ pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio } {
                 std.sys.IoError { .. } => 1
             }
         }
-        .Ok(.Some(_)) => {
-            std.sys.Stdio.eprintln("light-cljs eval/repl execution requires the full Blood JS runtime (Stage 7J+)")
-            2
+        .Ok(.Some(opts)) => {
+            if repl {
+                std.sys.Stdio.eprintln("light-cljs repl execution requires the interactive loop (Stage 7N)")
+                return 2
+            }
+            let file_name = "<text>.cljc"
+            let src = ""
+            match opts.input {
+                .Text(t) => {
+                    file_name = "<text>.cljc"
+                    src = t.clone()
+                }
+                .File(path) => {
+                    if path.ends_with(".clj") {
+                        std.sys.Stdio.eprintln(".clj scripts are retired; rename/adapt to .lcljs, .cljs or .cljc using :lcljs/:cljs reader conditionals")
+                        return 1
+                    }
+                    let txt: Option<str> = try std.sys.Fs.read_text(path)
+                    let .Some(t) = txt else {
+                        std.sys.Stdio.eprintln("failed to read script: $path")
+                        return 1
+                    }
+                    file_name = path.clone()
+                    src = move t
+                }
+                .Stdin => {
+                    let b = std.bytes.Bytes.new()
+                    let ok = try {
+                        while std.sys.Stdio.read_in(mut b)? > 0 {}
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if !ok {
+                        std.sys.Stdio.eprintln("failed to read stdin")
+                        return 1
+                    }
+                    let txt: Option<str> = try b.to_str()
+                    let .Some(t) = txt else {
+                        std.sys.Stdio.eprintln("source must be valid UTF-8")
+                        return 1
+                    }
+                    file_name = "<stdin>.cljc"
+                    src = move t
+                }
+                _ => {
+                    std.sys.Stdio.eprintln("light-cljs -m execution is not yet wired (Stage 7N)")
+                    return 2
+                }
+            }
+            match eval_cljs_source(file_name, src, opts) {
+                .Ok((stdout_bytes, stderr_bytes, rendered)) => {
+                    if !stderr_bytes.is_empty() {
+                        let s = std.bytes.Bytes.new()
+                        for b in stderr_bytes { s.push_byte(b) }
+                        if (try s.to_str()) is .Ok(t) {
+                            let trim = if t.ends_with("\n") { t[0..(t.len() - 1)].clone() } else { move t }
+                            std.sys.Stdio.eprintln(trim)
+                        }
+                    }
+                    let out = std.bytes.Bytes.new()
+                    for b in stdout_bytes { out.push_byte(b) }
+                    out.push_str(rendered)
+                    out.push_byte('\n')
+                    if write_bytes_to(out, false) { 0 } else { 1 }
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(msg)
+                    1
+                }
+            }
         }
         .Err(msg) => {
             std.sys.Stdio.eprintln(msg)

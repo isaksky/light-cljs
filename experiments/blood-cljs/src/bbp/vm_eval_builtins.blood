@@ -221,6 +221,15 @@ const B_JSON_STRINGIFY: u32 = 271
 const B_ERR_P_TO_STR: u32 = 280
 const B_BOOL_P_TO_STR: u32 = 281
 
+// Proxy / Object extensions / Reflect / Console (290..305)
+const B_PROXY: u32 = 290
+const B_PROXY_REVOCABLE: u32 = 291
+const B_OBJ_PREVENT_EXT: u32 = 292
+const B_OBJ_IS_EXT: u32 = 293
+const B_REFLECT_DELETE: u32 = 294
+const B_CONSOLE_LOG: u32 = 295
+const B_CONSOLE_ERR: u32 = 296
+
 priv fn def_method(mut h: bbp.vm.eval_core.VmHeap, oid: u32, name: str, bid: u32) {
     let fv = h.alloc_builtin(bid)
     h.set_prop_own_flags(oid.to_u64(), name, fv, false)
@@ -293,6 +302,8 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, ocid, "setPrototypeOf", B_OBJ_SET_PROTO)
     def_method(mut h, ocid, "hasOwn", B_OBJ_HAS_OWN)
     def_method(mut h, ocid, "is", B_OBJ_IS)
+    def_method(mut h, ocid, "preventExtensions", B_OBJ_PREVENT_EXT)
+    def_method(mut h, ocid, "isExtensible", B_OBJ_IS_EXT)
     h.set_prop_own_flags(gid.to_u64(), "Object", obj_ctor, false)
     def_method(mut h, h.obj_proto, "hasOwnProperty", B_OBJ_P_HAS_OWN)
     def_method(mut h, h.obj_proto, "toString", B_OBJ_P_TO_STRING)
@@ -536,8 +547,23 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, ref_id, "get", B_REFLECT_GET)
     def_method(mut h, ref_id, "set", B_REFLECT_SET)
     def_method(mut h, ref_id, "has", B_REFLECT_HAS)
+    def_method(mut h, ref_id, "deleteProperty", B_REFLECT_DELETE)
     def_method(mut h, ref_id, "ownKeys", B_REFLECT_OWN_KEYS)
     h.set_prop_own_flags(gid.to_u64(), "Reflect", bbp.vm.value.object(ref_id.to_i64()), false)
+
+    // Proxy
+    let proxy_ctor = h.alloc_builtin(B_PROXY)
+    let prcid = bbp.vm.value.id(proxy_ctor)
+    def_method(mut h, prcid, "revocable", B_PROXY_REVOCABLE)
+    h.set_prop_own_flags(gid.to_u64(), "Proxy", proxy_ctor, false)
+
+    // console
+    let con_id = new_plain(mut h)
+    def_method(mut h, con_id, "log", B_CONSOLE_LOG)
+    def_method(mut h, con_id, "info", B_CONSOLE_LOG)
+    def_method(mut h, con_id, "warn", B_CONSOLE_ERR)
+    def_method(mut h, con_id, "error", B_CONSOLE_ERR)
+    h.set_prop_own_flags(gid.to_u64(), "console", bbp.vm.value.object(con_id.to_i64()), false)
 
     // Error hierarchy
     let err_ctor = h.alloc_builtin(B_ERROR)
@@ -856,6 +882,58 @@ priv fn rfind_u16_sub(hay: [u16], needle: [u16], max_pos: u64) -> i64 {
     -1
 }
 
+priv fn push_u16_slice(mut out: Vec<u16>, src: [u16]) {
+    for ch in src { out.push(ch) }
+}
+
+priv fn expand_replace_template(rep: [u16], hay: [u16], m_start: u64, m_end: u64, caps: [Vec<u16>], mut out: Vec<u16>) {
+    let i: u64 = 0
+    while i < rep.len() {
+        let ch = rep[i]
+        if ch == 36 && i + 1 < rep.len() {
+            let nx = rep[i + 1]
+            if nx == 36 {
+                out.push(36)
+                i += 2
+                continue
+            }
+            if nx == 38 {
+                push_u16_slice(mut out, hay[m_start..m_end])
+                i += 2
+                continue
+            }
+            if nx == 96 {
+                push_u16_slice(mut out, hay[0..m_start])
+                i += 2
+                continue
+            }
+            if nx == 39 {
+                push_u16_slice(mut out, hay[m_end..hay.len()])
+                i += 2
+                continue
+            }
+            if nx >= 48 && nx <= 57 {
+                let d1 = (nx - 48).to_u64()
+                if i + 2 < rep.len() && rep[i + 2] >= 48 && rep[i + 2] <= 57 {
+                    let d2 = d1 * 10 + (rep[i + 2] - 48).to_u64()
+                    if d2 >= 1 && d2 < caps.len() {
+                        push_u16_slice(mut out, caps[d2])
+                        i += 3
+                        continue
+                    }
+                }
+                if d1 >= 1 && d1 < caps.len() {
+                    push_u16_slice(mut out, caps[d1])
+                    i += 2
+                    continue
+                }
+            }
+        }
+        out.push(ch)
+        i += 1
+    }
+}
+
 priv fn clz32(x: u32) -> i64 {
     if x == 0 { return 32 }
     let n: i64 = 0
@@ -967,7 +1045,7 @@ pub fn call_builtin(
         }
         B_STRING => {
             if args.is_empty() { return h.intern_str("") }
-            bbp.vm.eval_core.to_str_val(mut h, a0)
+            h.to_str_val_call(code, step_limit, a0)
         }
         B_OBJECT => {
             if bbp.vm.value.is_object(a0) { return a0 }
@@ -1140,7 +1218,37 @@ pub fn call_builtin(
         }
         B_OBJ_IS_FROZEN => bbp.vm.value.boolean(!bbp.vm.value.is_object(a0) || h.objs[bbp.vm.value.id(a0).to_u64()].frozen)
         B_OBJ_IS_SEALED => bbp.vm.value.boolean(!bbp.vm.value.is_object(a0) || h.objs[bbp.vm.value.id(a0).to_u64()].sealed)
+        B_OBJ_PREVENT_EXT => {
+            if bbp.vm.value.is_object(a0) {
+                h.objs[bbp.vm.value.id(a0).to_u64()].extensible = false
+            }
+            a0
+        }
+        B_OBJ_IS_EXT => bbp.vm.value.boolean(bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].extensible)
         B_OBJ_KEYS | B_OBJ_GET_OWN_NAMES => {
+            if bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsProxy {
+                let .Some((target, handler)) = h.check_proxy(a0, "ownKeys") else { return bbp.vm.value.js_undefined() }
+                let ok_k = h.intern_str("ownKeys")
+                let trap = h.get_prop_val(code, step_limit, handler, ok_k)
+                if h.threw || h.fault != .None { return bbp.vm.value.js_undefined() }
+                if !bbp.vm.value.is_undefined(trap) && !bbp.vm.value.is_null(trap) {
+                    let targs: [bbp.vm.value.Value] = [target]
+                    match h.call_sync(code, step_limit, trap, handler, targs, false) {
+                        .Ok(rv) => {
+                            if bid == B_OBJ_GET_OWN_NAMES { return rv }
+                            let out_id = new_arr(mut h)
+                            let elems = arr_copy_elems(h, rv)
+                            for ev in elems {
+                                if !bbp.vm.value.is_symbol(ev) { h.objs[out_id.to_u64()].elems.push(ev) }
+                            }
+                            return bbp.vm.value.object(out_id.to_i64())
+                        }
+                        .Err(er) => return propagate_err(mut h, er)
+                    }
+                }
+                let fargs: [bbp.vm.value.Value] = [target]
+                return call_builtin(mut h, code, step_limit, bid, recv, fargs, false)
+            }
             let out_id = new_arr(mut h)
             if bbp.vm.value.is_object(a0) {
                 let oid = bbp.vm.value.id(a0).to_u64()
@@ -1330,12 +1438,45 @@ pub fn call_builtin(
             }
             bbp.vm.value.object(out_id.to_i64())
         }
-        B_OBJ_GET_PROTO => match h.proto_of_val(a0) {
-            .Some(pid) => bbp.vm.value.object(pid.to_i64())
-            .None => bbp.vm.value.js_null()
+        B_OBJ_GET_PROTO => {
+            if bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsProxy {
+                let .Some((target, handler)) = h.check_proxy(a0, "getPrototypeOf") else { return bbp.vm.value.js_undefined() }
+                let gp_k = h.intern_str("getPrototypeOf")
+                let trap = h.get_prop_val(code, step_limit, handler, gp_k)
+                if h.threw || h.fault != .None { return bbp.vm.value.js_undefined() }
+                if !bbp.vm.value.is_undefined(trap) && !bbp.vm.value.is_null(trap) {
+                    let targs: [bbp.vm.value.Value] = [target]
+                    return match h.call_sync(code, step_limit, trap, handler, targs, false) {
+                        .Ok(rv) => rv
+                        .Err(er) => propagate_err(mut h, er)
+                    }
+                }
+                let fargs: [bbp.vm.value.Value] = [target]
+                return call_builtin(mut h, code, step_limit, B_OBJ_GET_PROTO, recv, fargs, false)
+            }
+            match h.proto_of_val(a0) {
+                .Some(pid) => bbp.vm.value.object(pid.to_i64())
+                .None => bbp.vm.value.js_null()
+            }
         }
         B_OBJ_SET_PROTO => {
             if bbp.vm.value.is_object(a0) {
+                if h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsProxy {
+                    let .Some((target, handler)) = h.check_proxy(a0, "setPrototypeOf") else { return bbp.vm.value.js_undefined() }
+                    let sp_k = h.intern_str("setPrototypeOf")
+                    let trap = h.get_prop_val(code, step_limit, handler, sp_k)
+                    if h.threw || h.fault != .None { return bbp.vm.value.js_undefined() }
+                    if !bbp.vm.value.is_undefined(trap) && !bbp.vm.value.is_null(trap) {
+                        let targs: [bbp.vm.value.Value] = [target, a1]
+                        return match h.call_sync(code, step_limit, trap, handler, targs, false) {
+                            .Ok(_) => a0
+                            .Err(er) => propagate_err(mut h, er)
+                        }
+                    }
+                    let fargs: [bbp.vm.value.Value] = [target, a1]
+                    let _ = call_builtin(mut h, code, step_limit, B_OBJ_SET_PROTO, recv, fargs, false)
+                    return a0
+                }
                 h.objs[bbp.vm.value.id(a0).to_u64()].proto = if bbp.vm.value.is_object(a1) { .Some(bbp.vm.value.id(a1)) } else { .None }
             }
             a0
@@ -1382,7 +1523,16 @@ pub fn call_builtin(
         B_OBJ_P_VALUE_OF => recv
 
         // --- Array statics & prototype ---
-        B_ARR_IS_ARRAY => bbp.vm.value.boolean(bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .Array)
+        B_ARR_IS_ARRAY => {
+            let cur = a0
+            let depth: u64 = 0
+            while bbp.vm.value.is_object(cur) && h.objs[bbp.vm.value.id(cur).to_u64()].kind is .JsProxy && depth < 64 {
+                depth += 1
+                let .Some((target, _)) = h.check_proxy(cur, "isArray") else { return bbp.vm.value.js_undefined() }
+                cur = target
+            }
+            bbp.vm.value.boolean(bbp.vm.value.is_object(cur) && h.objs[bbp.vm.value.id(cur).to_u64()].kind is .Array)
+        }
         B_ARR_FROM => {
             let out_id = new_arr(mut h)
             if bbp.vm.value.is_string(a0) {
@@ -1460,6 +1610,33 @@ pub fn call_builtin(
             bbp.vm.value.number(h.objs[oid].elems.len().to_f64())
         }
         B_ARR_P_SLICE => {
+            if bbp.vm.value.is_object(recv) {
+                let rk = h.objs[bbp.vm.value.id(recv).to_u64()].kind
+                if !(rk is .Array) && !(rk is .Arguments) && !(rk is .JsSet) {
+                    let lk = h.intern_str("length")
+                    let lv = h.get_prop_val(code, step_limit, recv, lk)
+                    if h.threw || h.fault != .None { return bbp.vm.value.js_undefined() }
+                    let ulen = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, lv))
+                    let s = if bbp.vm.value.is_undefined(a0) { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a0), ulen) }
+                    let e = if bbp.vm.value.is_undefined(a1) { ulen.to_u64() } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), ulen) }
+                    let out_id = new_arr(mut h)
+                    let i = s
+                    while i < e {
+                        let ik = h.intern_str("$i")
+                        let present = h.has_prop_val(code, step_limit, recv, ik)
+                        if h.threw || h.fault != .None { return bbp.vm.value.js_undefined() }
+                        if present {
+                            let iv = h.get_prop_val(code, step_limit, recv, ik)
+                            if h.threw || h.fault != .None { return bbp.vm.value.js_undefined() }
+                            h.objs[out_id.to_u64()].elems.push(iv)
+                        } else {
+                            h.objs[out_id.to_u64()].elems.push(bbp.vm.value.js_hole())
+                        }
+                        i += 1
+                    }
+                    return bbp.vm.value.object(out_id.to_i64())
+                }
+            }
             let elems = arr_copy_elems(h, recv)
             let len = elems.len().to_i64()
             let s = if bbp.vm.value.is_undefined(a0) { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a0), len) }
@@ -1948,24 +2125,84 @@ pub fn call_builtin(
             h.intern_u16(out)
         }
         B_STR_P_REPLACE | B_STR_P_REPLACE_ALL => {
-            let hay = u16_slice_str(h, recv)
-            let needle = u16_slice_str(h, a0)
-            let rep = u16_slice_str(h, a1)
+            let hay_val = bbp.vm.eval_core.to_str_val(mut h, recv)
+            let hay = h.str_u16_vec(hay_val)
+            let rep_is_fn = is_callable(h, a1)
+            let rep_u16: Vec<u16> = if rep_is_fn { [] } else { u16_slice_str(h, a1) }
             let out: Vec<u16> = []
+            if bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsRegExp {
+                let re_oid = bbp.vm.value.id(a0).to_u64()
+                let rid = h.objs[re_oid].func_id.to_u64()
+                let is_global = h.regexps[rid].global
+                if bid == B_STR_P_REPLACE_ALL && !is_global {
+                    return h.throw_error(h.type_err_proto, "TypeError", "String.prototype.replaceAll called with a non-global RegExp argument")
+                }
+                if is_global { h.regexps[rid].last_index = 0 }
+                let prev: u64 = 0
+                loop {
+                    let m = re_exec_at(mut h, re_oid, hay_val, true)
+                    if h.threw { return bbp.vm.value.js_undefined() }
+                    if bbp.vm.value.is_null(m) { break }
+                    let m_idx = bbp.vm.eval_core.to_number(h, h.get_prop(m, "index")).to_i64().to_u64()
+                    let m_elems = arr_copy_elems(h, m)
+                    let m0 = if m_elems.is_empty() { h.intern_str("") } else { m_elems[0] }
+                    let m0_len = if bbp.vm.value.is_string(m0) { h.str_len(m0) } else { 0 }
+                    if m_idx >= prev && m_idx <= hay.len() {
+                        push_u16_slice(mut out, hay[prev..m_idx])
+                    }
+                    if rep_is_fn {
+                        let cargs: Vec<bbp.vm.value.Value> = []
+                        for ev in m_elems { cargs.push(ev) }
+                        cargs.push(bbp.vm.value.number(m_idx.to_f64()))
+                        cargs.push(hay_val)
+                        match h.call_sync(code, step_limit, a1, bbp.vm.value.js_undefined(), cargs, false) {
+                            .Ok(rv) => push_u16_slice(mut out, u16_slice_str(h, rv))
+                            .Err(er) => return propagate_err(mut h, er)
+                        }
+                    } else {
+                        let caps: Vec<Vec<u16>> = []
+                        for ev in m_elems {
+                            caps.push(if bbp.vm.value.is_string(ev) { h.str_u16_vec(ev) } else { [] })
+                        }
+                        let m_end = if m_idx + m0_len <= hay.len() { m_idx + m0_len } else { hay.len() }
+                        expand_replace_template(rep_u16, hay, m_idx, m_end, caps, mut out)
+                    }
+                    prev = if m_idx + m0_len <= hay.len() { m_idx + m0_len } else { hay.len() }
+                    if !is_global { break }
+                    if m0_len == 0 {
+                        if h.regexps[rid].last_index >= hay.len().to_i64() { break }
+                        h.regexps[rid].last_index += 1
+                    }
+                }
+                if prev <= hay.len() { push_u16_slice(mut out, hay[prev..hay.len()]) }
+                return h.intern_u16(out)
+            }
+            let needle_val = bbp.vm.eval_core.to_str_val(mut h, a0)
+            let needle = h.str_u16_vec(needle_val)
             let pos: u64 = 0
             let all = bid == B_STR_P_REPLACE_ALL
             loop {
                 let found = find_u16_sub(hay, needle, pos)
                 if found < 0 {
-                    for i in pos..hay.len() { out.push(hay[i]) }
+                    push_u16_slice(mut out, hay[pos..hay.len()])
                     break
                 }
                 let fu = found.to_u64()
-                for i in pos..fu { out.push(hay[i]) }
-                for ch in rep { out.push(ch) }
+                push_u16_slice(mut out, hay[pos..fu])
+                if rep_is_fn {
+                    let cargs: [bbp.vm.value.Value] = [needle_val, bbp.vm.value.number(fu.to_f64()), hay_val]
+                    match h.call_sync(code, step_limit, a1, bbp.vm.value.js_undefined(), cargs, false) {
+                        .Ok(rv) => push_u16_slice(mut out, u16_slice_str(h, rv))
+                        .Err(er) => return propagate_err(mut h, er)
+                    }
+                } else {
+                    let m_end = fu + needle.len()
+                    let empty_caps: Vec<Vec<u16>> = [needle.clone()]
+                    expand_replace_template(rep_u16, hay, fu, m_end, empty_caps, mut out)
+                }
                 pos = fu + needle.len()
                 if !all {
-                    for i in pos..hay.len() { out.push(hay[i]) }
+                    push_u16_slice(mut out, hay[pos..hay.len()])
                     break
                 }
                 if needle.is_empty() {
@@ -2203,11 +2440,47 @@ pub fn call_builtin(
             h.set_prop_val(code, step_limit, a0, a1, a2)
             bbp.vm.value.boolean(!h.threw && h.fault == .None)
         }
-        B_REFLECT_HAS => bbp.vm.value.boolean(if bbp.vm.value.is_symbol(a1) {
-            h.has_prop_sym(a0, bbp.vm.value.symbol_index(a1))
-        } else {
-            h.has_prop(a0, bbp.vm.eval_core.to_str_utf8(h, a1))
-        })
+        B_REFLECT_HAS => bbp.vm.value.boolean(h.has_prop_val(code, step_limit, a0, a1))
+        B_REFLECT_DELETE => bbp.vm.value.boolean(h.delete_prop_val(code, step_limit, a0, a1))
+        B_PROXY => {
+            if !constructing {
+                return h.throw_error(h.type_err_proto, "TypeError", "Constructor Proxy requires 'new'")
+            }
+            if !bbp.vm.value.is_object(a0) || !bbp.vm.value.is_object(a1) {
+                return h.throw_error(h.type_err_proto, "TypeError", "Cannot create proxy with a non-object as target or handler")
+            }
+            let (oid, _) = h.alloc_proxy(a0, a1)
+            bbp.vm.value.object(oid.to_i64())
+        }
+        B_PROXY_REVOCABLE => {
+            if !bbp.vm.value.is_object(a0) || !bbp.vm.value.is_object(a1) {
+                return h.throw_error(h.type_err_proto, "TypeError", "Cannot create proxy with a non-object as target or handler")
+            }
+            let (poid, pidx) = h.alloc_proxy(a0, a1)
+            let rev_oid = h.alloc_obj(.ProxyRevoke, .Some(h.fn_proto))
+            h.objs[rev_oid.to_u64()].func_id = pidx
+            let out_id = new_plain(mut h)
+            h.set_prop_own_flags(out_id.to_u64(), "proxy", bbp.vm.value.object(poid.to_i64()), true)
+            h.set_prop_own_flags(out_id.to_u64(), "revoke", bbp.vm.value.object(rev_oid.to_i64()), true)
+            bbp.vm.value.object(out_id.to_i64())
+        }
+        B_CONSOLE_LOG | B_CONSOLE_ERR => {
+            let line = std.bytes.Bytes.new()
+            for i in 0..args.len() {
+                if i > 0 { line.push_byte(' ') }
+                let sv = h.to_str_val_call(code, step_limit, args[i])
+                if h.threw || h.fault != .None { return bbp.vm.value.js_undefined() }
+                line.push_str(h.str_as_utf8(sv))
+            }
+            line.push_byte('\n')
+            let bs: [u8] = line
+            if bid == B_CONSOLE_LOG {
+                for b in bs { h.stdout_buf.push(b) }
+            } else {
+                for b in bs { h.stderr_buf.push(b) }
+            }
+            bbp.vm.value.js_undefined()
+        }
         B_REFLECT_OWN_KEYS => {
             let keys = call_builtin(mut h, code, step_limit, B_OBJ_GET_OWN_NAMES, recv, [a0], false)
             let syms = call_builtin(mut h, code, step_limit, B_OBJ_GET_OWN_SYMS, recv, [a0], false)

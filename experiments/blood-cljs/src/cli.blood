@@ -993,6 +993,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             light_cljs.stage7l_cli.run_stage7l_cmd(args)
         }
     }
+    if cmd.starts_with("stage7m-") {
+        return provide { std.sys.Clock.Live } {
+            light_cljs.stage7m_cli.run_stage7m_cmd(args)
+        }
+    }
     if cmd.starts_with("stage6j-") {
         return provide { std.sys.Clock.Live } {
             light_cljs.stage6j_cli.run_stage6j_cmd(args)
@@ -1085,6 +1090,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         return provide { std.sys.Clock.Live } {
             light_cljs.stage6h4_cli.run_stage6h4_cmd(args)
         }
+    }
+    if cmd == "-e" || cmd == "-" || cmd == "-m" || cmd == "--print-length" || cmd == "--print-level"
+        || cmd == "--elide-asserts" || cmd == "--warnings" || cmd == "--stats" || cmd == "--engine"
+        || cmd == "--memory-limit" || cmd == "--stack-limit" || cmd == "--source-limit" || cmd == "--output-limit"
+        || cmd == "--source-paths" || cmd == "--deps" || cmd == "--deps-file" || cmd == "--deps-alias"
+        || cmd == "--no-deps" || cmd.ends_with(".cljs") || cmd.ends_with(".cljc") || cmd.ends_with(".lcljs")
+        || cmd.ends_with(".clj") {
+        return light_cljs.eval_cli.run_eval_cli(false, args)
     }
     std.sys.Stdio.eprintln("unknown subcommand: $cmd")
     2

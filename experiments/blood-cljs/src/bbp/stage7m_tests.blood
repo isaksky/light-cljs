@@ -1,0 +1,59 @@
+namespace bbp.stage7m_tests
+
+test "vm_eval_core Proxy traps and Proxy.revocable" {
+    let js = "let log = []; let t = { a: 1, b: 2 }; let p = new Proxy(t, { get(o, k) { return k === 'a' ? 40 : o[k]; }, set(o, k, v) { o[k] = v * 2; return true; }, has(o, k) { return k === 'ghost' || k in o; }, deleteProperty(o, k) { log.push(k); return delete o[k]; } }); p.c = 5; let r = p.a + p.b + p.c + ('ghost' in p ? 1 : 0) + (Reflect.deleteProperty(p, 'b') ? 10 : 0); r + ':' + log.join(',');"
+    let (h, res) = bbp.vm.eval_core.eval_js(js, 100000)
+    assert res.status == .Returned && h.str_as_utf8(res.value) == "63:b"
+
+    let js2 = "let fn = new Proxy((x) => x + 1, { apply(t, th, a) { return t(a[0]) * 10; } }); fn(3);"
+    let (_h2, res2) = bbp.vm.eval_core.eval_js(js2, 100000)
+    assert res2.status == .Returned && bbp.vm.value.num(res2.value) == 40.0f64
+
+    let js3 = "let arr = [10, 20, 30]; let p = new Proxy(arr, { get(o, k) { return k === '1' ? 99 : o[k]; }, has(o, k) { return k in o; } }); Array.isArray(p) + ':' + Array.prototype.slice.call(p).join(',');"
+    let (h3, res3) = bbp.vm.eval_core.eval_js(js3, 100000)
+    assert res3.status == .Returned && h3.str_as_utf8(res3.value) == "true:10,99,30"
+
+    let js4 = "let { proxy, revoke } = Proxy.revocable({ x: 7 }, {}); let a = proxy.x; revoke(); let err = ''; try { proxy.x; } catch (e) { err = e.name; } a + ':' + err;"
+    let (h4, res4) = bbp.vm.eval_core.eval_js(js4, 100000)
+    assert res4.status == .Returned && h4.str_as_utf8(res4.value) == "7:TypeError"
+}
+
+test "vm_eval_core TemplateObject frozen and cached" {
+    let js = r"function tag(s, v) { return s; } function run() { return tag`a\nb${1}c`; } let t1 = run(); let t2 = run(); (t1 === t2) + '|' + t1[0].length + '|' + t1.raw[0].length + '|' + Object.isFrozen(t1) + '|' + Object.isFrozen(t1.raw);"
+    let (h, res) = bbp.vm.eval_core.eval_js(js, 100000)
+    assert res.status == .Returned && h.str_as_utf8(res.value) == "true|3|4|true|true"
+}
+
+test "vm_eval_builtins replace with RegExp and function replacer" {
+    let (h1, r1) = bbp.vm.eval_core.eval_js(r"'a1-b2-c3'.replace(/([a-z])([0-9])/g, '$2$1');", 100000)
+    assert r1.status == .Returned && h1.str_as_utf8(r1.value) == "1a-2b-3c"
+
+    let (h2, r2) = bbp.vm.eval_core.eval_js("'foo=1,bar=2'.replace(/([a-z]+)=([0-9]+)/g, (m, k, v) => k.toUpperCase() + ':' + (Number(v) * 10));", 100000)
+    assert r2.status == .Returned && h2.str_as_utf8(r2.value) == "FOO:10,BAR:20"
+
+    let (h3, r3) = bbp.vm.eval_core.eval_js("let o = { a: 1 }; let e1 = Object.isExtensible(o); Object.preventExtensions(o); e1 + ',' + Object.isExtensible(o);", 100000)
+    assert r3.status == .Returned && h3.str_as_utf8(r3.value) == "true,false"
+}
+
+test "eval_cli pure-Blood eval_cljs_source" {
+    let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
+    let r1 = light_cljs.eval_cli.eval_cljs_source("<t>.cljc", "(println \"hello\" 42) {:a 1 :b \"x\\ny\"}", opts)
+    match r1 {
+        .Ok((out_b, err_b, rendered)) => {
+            let s = std.bytes.Bytes.new()
+            for b in out_b { s.push_byte(b) }
+            assert (s.to_str() ?? "") == "hello 42\n"
+            assert err_b.is_empty()
+            assert rendered == "{:a 1, :b \"x\\ny\"}"
+        }
+        .Err(_) => assert false
+    }
+
+    let opts2 = light_cljs.eval_cli.EvalCliOptions.new(false)
+    opts2.print.length = .Some(2)
+    let r2 = light_cljs.eval_cli.eval_cljs_source("<t2>.cljc", "[1 2 3 4]", opts2)
+    match r2 {
+        .Ok((_, _, rendered)) => assert rendered == "[1 2 ...]"
+        .Err(_) => assert false
+    }
+}
