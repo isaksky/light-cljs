@@ -1126,11 +1126,11 @@ fn reuses_valid_m2_entries_offline_and_respects_isolated_cache() {
     assert!(release.jar.provenance_path.is_none());
     assert_eq!(
         release.pom.path,
-        m2_pom.canonicalize().expect("canonical m2 pom")
+        light_cljs::canonical_path::canonicalize(&m2_pom).expect("canonical m2 pom")
     );
     assert_eq!(
         release.jar.path,
-        m2_jar.canonicalize().expect("canonical m2 jar")
+        light_cljs::canonical_path::canonicalize(&m2_jar).expect("canonical m2 jar")
     );
     assert_eq!(
         release.pom.provenance.verified_checksum,

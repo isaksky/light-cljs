@@ -215,8 +215,9 @@ fn a_worker_isolate_that_runs_out_of_time_fails_its_unit_and_the_build_ends() {
         // Wall-clock failures are scheduling-sensitive ("Semantics and
         // determinism", Limits): the unit and the kind of failure are the
         // same, the message may be its expansion's or its charge's.
+        let error_norm = error.replace('\\', "/");
         assert!(
-            error.contains("app/s.cljs:4:8") && error.contains("deadline exceeded"),
+            error_norm.contains("app/s.cljs:4:8") && error_norm.contains("deadline exceeded"),
             "{slots} slots: {error}"
         );
     }
@@ -227,7 +228,7 @@ fn a_worker_isolate_that_runs_out_of_time_fails_its_unit_and_the_build_ends() {
 #[test]
 #[cfg(debug_assertions)]
 fn pooled_macro_charging_propagates_main_engine_startup_failure() {
-    // `f`'s unit expands `dotimes`, a JavaScript core macro, on a worker; no
+    // `f`'s unit expands a nine-entry `js-obj` in JavaScript, on a worker; no
     // top-level form starts the coordinator's engine, which it starts where
     // it charges the unit, as a build with one slot would have at that
     // expansion. Held until the shared deadline has passed, before the
@@ -238,7 +239,7 @@ fn pooled_macro_charging_propagates_main_engine_startup_failure() {
     sources.write(
         "app/s.cljs",
         r#"(ns app.s)
-(defn f [] (let [a (array)] (dotimes [i 2] (.push a (+ i 2))) (vec a)))
+(defn f [] (let [a (js-obj 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9)] [(aget a 1) (aget a 2)]))
 (js/console.log (pr-str (f)))"#,
     );
     // A worker isolate takes `f`: the default memory limit gives none
@@ -265,8 +266,8 @@ fn pooled_macro_charging_propagates_main_engine_startup_failure() {
             panic!("attach {attach}: the unit was charged with its engine's start failed");
         };
         assert!(
-            error.contains("app/s.cljs:2:")
-                && error.contains("while expanding dotimes")
+            error.replace('\\', "/").contains("app/s.cljs:2:")
+                && error.contains("while expanding js-obj")
                 && error.contains("deadline exceeded"),
             "attach {attach}: {error}"
         );

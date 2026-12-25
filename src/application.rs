@@ -4321,12 +4321,8 @@ impl JsRegexValidator<'_> {
                     Some(q) => q,
                     None => return false,
                 },
-                Some(b'[') => {
-                    if !self.char_class() {
-                        return false;
-                    }
-                    true
-                }
+                Some(b'[') if self.char_class() => true,
+                Some(b'[') => return false,
                 Some(b'\\') => match self.atom_escape() {
                     Some(q) => q,
                     None => return false,

@@ -135,5 +135,8 @@ fn chunked_driver_waits_for_dynamic_imports_and_reports_errors() {
         )
     );
     let error = run_modules(&files, "never.js").unwrap_err();
-    assert!(error.contains("exit status: 13"), "{error}");
+    assert!(
+        error.contains("exit status: 13") || error.contains("exit code: 13"),
+        "{error}"
+    );
 }

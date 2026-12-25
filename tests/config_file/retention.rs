@@ -133,8 +133,9 @@ fn print_config_shows_cache_retention_with_its_origin() {
             .replace(&project.display().to_string(), "PROJECT")
     };
     let top = |retention: &str| {
+        let sep = std::path::MAIN_SEPARATOR;
         format!(
-            ";; build :features, dev mode, from PROJECT/light-cljs.edn
+            ";; build :features, dev mode, from PROJECT{sep}light-cljs.edn
 {{:source-paths [\".\"]                                 ; light-cljs.edn:7:16
  :cache-root \".light-cljs\"                           ; default
  :cache-blockers #{{}}                                 ; default
@@ -179,9 +180,9 @@ fn a_bad_cache_retention_is_located_and_nothing_builds() {
         assert_eq!(
             String::from_utf8(output.stderr).unwrap(),
             format!(
-                "light-cljs compile features: {}/light-cljs.edn:8:19: :cache-retention must be \
+                "light-cljs compile features: {}:8:19: :cache-retention must be \
                  a positive integer, got {got}\n",
-                project.display()
+                project.join("light-cljs.edn").display()
             ),
             "{value}"
         );

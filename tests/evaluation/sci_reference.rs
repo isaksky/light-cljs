@@ -159,17 +159,18 @@ fn protocol_rejects_lossy_unknown_malformed_and_unbounded_results() {
 fn pinned_sci_reference_matches_committed_outcomes() {
     let checkout = std::env::var_os("LIGHT_CLJS_SCI_CHECKOUT")
         .expect("Set LIGHT_CLJS_SCI_CHECKOUT to the clean pinned SCI source checkout");
-    let output =
-        std::process::Command::new(std::env::var_os("PYTHON").unwrap_or_else(|| "python3".into()))
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args([
-                "tests/reference/sci/regenerate.py",
-                "--evaluator",
-                "--checkout",
-            ])
-            .arg(checkout)
-            .output()
-            .expect("explicit SCI reference requires Python 3");
+    let python = std::env::var_os("PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let output = std::process::Command::new(python)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "tests/reference/sci/regenerate.py",
+            "--evaluator",
+            "--checkout",
+        ])
+        .arg(checkout)
+        .output()
+        .expect("explicit SCI reference requires Python 3");
     assert!(
         output.status.success(),
         "SCI reference failed:\n{}\n{}",

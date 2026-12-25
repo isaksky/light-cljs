@@ -6,7 +6,7 @@
   {:target :node-script
    :output-to "out/shadow-prn.js"
    :output-dir "out/shadow-prn-dev"
-   :main std-bench.prn/main
+   :main std-bench.prn-baseline/main
    :compiler-options {:source-map false}}
   :math
   {:target :node-script

@@ -1195,7 +1195,7 @@ pub fn to_spliced_unit(job: &mut crate::source_vm::Job<'_>, m: &mut Micro) {
         if fast {
             m.stop = true;
             for i in 0i64..(((len).wrapping_add(items)).wrapping_sub(skipped)) {
-                let mut v: crate::value::Value = crate::value::js_undefined();
+                let mut v: crate::value::Value;
                 if (i < start) {
                     let (mut e, _) = crate::source_vm::own_element(job.heap, o, i);
                     v = e;
@@ -1222,7 +1222,7 @@ pub fn to_spliced_unit(job: &mut crate::source_vm::Job<'_>, m: &mut Micro) {
         micro_finish(job, m, a);
         return;
     }
-    let mut v: crate::value::Value = crate::value::js_undefined();
+    let mut v: crate::value::Value;
     if ((i >= start) && (i < (start).wrapping_add(items))) {
         v = job.operands[(((((m.base).wrapping_add(13i64)).wrapping_add(2i64)).wrapping_add(i)).wrapping_sub(start)) as usize];
     } else {

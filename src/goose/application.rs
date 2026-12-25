@@ -256,6 +256,9 @@ fn reader_rows_bin(
 }
 
 impl Bindings {
+    pub(super) fn has_transport(&self) -> bool {
+        self.transport.get().is_some()
+    }
     fn set_transport(&self, host: &Rc<Bbp>) {
         let _ = self.transport.set(Rc::downgrade(host));
     }
@@ -622,8 +625,7 @@ impl Drop for Share {
 mod inprocess {
     use std::sync::OnceLock;
 
-    const BBP_SERVICES_JS: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/bbp-services.js"));
+    const BBP_SERVICES_JS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bbp-services.js"));
 
     pub(super) const TAG_OK: i32 = 1;
     pub(super) const TAG_EXPORT: i32 = 2;
@@ -666,14 +668,16 @@ mod inprocess {
         share_grant: i64,
         wire_mode: i64,
     ) -> u64 {
-        bbp_host::direct::create(
-            image_ptr,
-            image_len,
-            memory_limit,
-            stack_limit,
-            share_grant,
-            wire_mode,
-        )
+        unsafe {
+            bbp_host::direct::create(
+                image_ptr,
+                image_len,
+                memory_limit,
+                stack_limit,
+                share_grant,
+                wire_mode,
+            )
+        }
     }
     pub(super) unsafe fn bbp_chan_release(handle: u64) {
         bbp_host::direct::release(handle);
@@ -696,7 +700,7 @@ mod inprocess {
         p2: *const u8,
         n2: i64,
     ) -> i32 {
-        bbp_host::direct::post_req(handle, p0, n0, p1, n1, p2, n2)
+        unsafe { bbp_host::direct::post_req(handle, p0, n0, p1, n1, p2, n2) }
     }
     pub(super) unsafe fn bbp_chan_wait_rep(handle: u64, timeout_ms: i32) -> i32 {
         bbp_host::direct::wait_rep(handle, timeout_ms)
@@ -710,15 +714,17 @@ mod inprocess {
         out_drops: *mut *const u32,
         out_drop_len: *mut i64,
     ) {
-        bbp_host::direct::read_rep(
-            handle,
-            out_tag,
-            out_used,
-            out_data,
-            out_len,
-            out_drops,
-            out_drop_len,
-        );
+        unsafe {
+            bbp_host::direct::read_rep(
+                handle,
+                out_tag,
+                out_used,
+                out_data,
+                out_len,
+                out_drops,
+                out_drop_len,
+            )
+        };
     }
     pub(super) unsafe fn bbp_chan_consume_rep(handle: u64) {
         bbp_host::direct::consume_rep(handle);
@@ -729,7 +735,7 @@ mod inprocess {
         out_data: *mut *const u8,
         out_len: *mut i64,
     ) {
-        bbp_host::direct::read_abort(handle, out_aborted, out_data, out_len);
+        unsafe { bbp_host::direct::read_abort(handle, out_aborted, out_data, out_len) };
     }
 
     pub(super) fn tag_name(code: i32) -> &'static str {
@@ -1098,8 +1104,7 @@ impl Bbp {
                         &[]
                     };
                     let reply = if tag_code == inprocess::TAG_FORK {
-                        let mut image =
-                            self.transfer.lock().ok().and_then(|mut slot| slot.take());
+                        let mut image = self.transfer.lock().ok().and_then(|mut slot| slot.take());
                         let ok = image
                             .as_mut()
                             .and_then(|img| {
@@ -1174,9 +1179,8 @@ impl Bbp {
                     }
                     if aborted != 0 {
                         let reason = if msg_len > 0 {
-                            let bytes = unsafe {
-                                std::slice::from_raw_parts(msg_ptr, msg_len as usize)
-                            };
+                            let bytes =
+                                unsafe { std::slice::from_raw_parts(msg_ptr, msg_len as usize) };
                             String::from_utf8_lossy(bytes).into_owned()
                         } else {
                             "BBP worker aborted".to_owned()
@@ -1579,38 +1583,43 @@ impl Bbp {
                         bbp_host::direct::step_continue_direct(channel, 2)
                     } else {
                         let build = build_opt.take().unwrap();
-                        let allow_direct_export = name == "exportForm"
-                            || name == "importSnapshot";
+                        let allow_direct_export = name == "exportForm" || name == "importSnapshot";
                         bbp_host::direct::run_direct(channel, 2, |heap| {
                             let args = build(heap)?;
                             heap.direct_export_enabled = allow_direct_export;
                             heap.direct_export_valid = false;
                             heap.direct_export_plan.items.clear();
-                            Ok::<_, EvalError>(direct_bridge::call_envelope(heap, name, args, frame_id))
+                            Ok::<_, EvalError>(direct_bridge::call_envelope(
+                                heap, name, args, frame_id,
+                            ))
                         })
                         .map_err(|e| e.0)?
                     }
                 }
-                NextAction::Grow(granted) => bbp_host::direct::step_grow_direct(channel, granted, 2),
-                NextAction::HostReply(reply_res) => bbp_host::direct::run_direct(channel, 2, |heap| {
-                    heap.direct_export_enabled = false;
-                    heap.direct_export_valid = false;
-                    heap.direct_export_plan.items.clear();
-                    let val = match reply_res {
-                        Ok(data) => {
-                            let ok_s = direct_bridge::str_latin1(heap, b"ok");
-                            let v = data.to_bbp(heap);
-                            direct_bridge::make_array(heap, &[ok_s, v])
-                        }
-                        Err(msg) => {
-                            let err_s = direct_bridge::str_latin1(heap, b"error");
-                            let v = direct_bridge::str_rust(heap, &msg);
-                            direct_bridge::make_array(heap, &[err_s, v])
-                        }
-                    };
-                    Ok::<_, EvalError>(val)
-                })
-                .map_err(|e| e.0)?,
+                NextAction::Grow(granted) => {
+                    bbp_host::direct::step_grow_direct(channel, granted, 2)
+                }
+                NextAction::HostReply(reply_res) => {
+                    bbp_host::direct::run_direct(channel, 2, |heap| {
+                        heap.direct_export_enabled = false;
+                        heap.direct_export_valid = false;
+                        heap.direct_export_plan.items.clear();
+                        let val = match reply_res {
+                            Ok(data) => {
+                                let ok_s = direct_bridge::str_latin1(heap, b"ok");
+                                let v = data.to_bbp(heap);
+                                direct_bridge::make_array(heap, &[ok_s, v])
+                            }
+                            Err(msg) => {
+                                let err_s = direct_bridge::str_latin1(heap, b"error");
+                                let v = direct_bridge::str_rust(heap, &msg);
+                                direct_bridge::make_array(heap, &[err_s, v])
+                            }
+                        };
+                        Ok::<_, EvalError>(val)
+                    })
+                    .map_err(|e| e.0)?
+                }
             };
 
             while status == 0 {
@@ -1627,7 +1636,9 @@ impl Bbp {
                 let mut aborted = 0i32;
                 let mut msg_ptr = std::ptr::null();
                 let mut msg_len = 0i64;
-                bbp_host::direct::read_abort(channel, &mut aborted, &mut msg_ptr, &mut msg_len);
+                unsafe {
+                    bbp_host::direct::read_abort(channel, &mut aborted, &mut msg_ptr, &mut msg_len)
+                };
                 if aborted != 0 {
                     let reason = if msg_len > 0 {
                         let bytes =
@@ -1744,8 +1755,7 @@ impl Bbp {
                 Some(Outcome::Done(r)) => return r,
                 Some(Outcome::Grow(used_i64)) => {
                     let share = self.share.as_ref().ok_or("unexpected BBP heap request")?;
-                    let used =
-                        usize::try_from(used_i64).map_err(|_| "invalid BBP heap size")?;
+                    let used = usize::try_from(used_i64).map_err(|_| "invalid BBP heap size")?;
                     let granted = share.grow(used);
                     evaluator.0.application.headroom.set(share.extra.get());
                     next = NextAction::Grow(granted as i64);

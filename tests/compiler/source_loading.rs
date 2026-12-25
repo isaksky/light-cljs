@@ -134,7 +134,7 @@ fn order(made: &Made) -> Vec<String> {
     files
         .iter()
         .map(|path| {
-            let path = path.to_string_lossy();
+            let path = path.to_string_lossy().replace('\\', "/");
             let at = path.find("/app/").or_else(|| path.find("<first-party>"));
             path[at.unwrap_or(0)..].to_owned()
         })
@@ -881,11 +881,12 @@ fn two_file_lcljs_and_cljc_does_not_read_cljs_supports_cross_root_and_rejects_am
     roots.write(1, "app/foo.cljc", "(ns app.foo)\n(def extra 1)\n");
     let made = loaded(&roots, "app.main");
     let msg = error_message(&made);
+    let msg_norm = msg.replace('\\', "/");
     assert!(
         msg.starts_with("ambiguous namespace app.foo: "),
         "expected ambiguous namespace error, got: {msg}"
     );
-    assert!(msg.contains("app/foo.cljc"), "{msg}");
+    assert!(msg_norm.contains("app/foo.cljc"), "{msg}");
 }
 
 #[test]
@@ -1029,8 +1030,9 @@ fn two_file_ns_header_errors_report_both_files_and_positions() {
             err.message.contains("conflicting namespace alias dep"),
             "{err}"
         );
-        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
-        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+        let msg_norm = err.message.replace('\\', "/");
+        assert!(msg_norm.contains("app/foo.cljc:2:"), "{err}");
+        assert!(msg_norm.contains("app/foo.cljs:2:"), "{err}");
     }
 
     // 3. Conflicting :refer across halves names both files and line:col.
@@ -1053,8 +1055,9 @@ fn two_file_ns_header_errors_report_both_files_and_positions() {
         let made = loaded(&roots, "app.main");
         let err = error(&made);
         assert!(err.message.contains("conflicting refer x"), "{err}");
-        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
-        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+        let msg_norm = err.message.replace('\\', "/");
+        assert!(msg_norm.contains("app/foo.cljc:2:"), "{err}");
+        assert!(msg_norm.contains("app/foo.cljs:2:"), "{err}");
     }
 
     // 4. Conflicting :refer-clojure :rename across halves names both files.
@@ -1075,8 +1078,9 @@ fn two_file_ns_header_errors_report_both_files_and_positions() {
         let made = loaded(&roots, "app.main");
         let err = error(&made);
         assert!(err.message.contains("conflicting refer size"), "{err}");
-        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
-        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+        let msg_norm = err.message.replace('\\', "/");
+        assert!(msg_norm.contains("app/foo.cljc:2:"), "{err}");
+        assert!(msg_norm.contains("app/foo.cljs:2:"), "{err}");
     }
 
     // 5. Conflicting :import global across halves names both files.
@@ -1097,8 +1101,9 @@ fn two_file_ns_header_errors_report_both_files_and_positions() {
         let made = loaded(&roots, "app.main");
         let err = error(&made);
         assert!(err.message.contains("conflicting global refer M"), "{err}");
-        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
-        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+        let msg_norm = err.message.replace('\\', "/");
+        assert!(msg_norm.contains("app/foo.cljc:2:"), "{err}");
+        assert!(msg_norm.contains("app/foo.cljs:2:"), "{err}");
     }
 
     // 6. Retired macro clauses remain errors in both halves (including self-require).
@@ -1194,8 +1199,9 @@ fn two_file_duplicate_definitions_and_phase_conflicts_report_both_files() {
                 .contains(&format!("{name} is defined in both halves:")),
             "expected duplicate def for {name}, got: {err}"
         );
-        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
-        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+        let msg_norm = err.message.replace('\\', "/");
+        assert!(msg_norm.contains("app/foo.cljc:2:"), "{err}");
+        assert!(msg_norm.contains("app/foo.cljs:2:"), "{err}");
         assert!(
             err.path
                 .as_ref()
@@ -1254,8 +1260,9 @@ fn two_file_duplicate_definitions_and_phase_conflicts_report_both_files() {
                 .contains("binding app.foo/clash cannot change between an ordinary Var and a compile-time macro"),
             "{err}"
         );
-        assert!(err.message.contains("app/foo.cljc:2:"), "{err}");
-        assert!(err.message.contains("app/foo.cljs:2:"), "{err}");
+        let msg_norm = err.message.replace('\\', "/");
+        assert!(msg_norm.contains("app/foo.cljc:2:"), "{err}");
+        assert!(msg_norm.contains("app/foo.cljs:2:"), "{err}");
     }
 }
 
@@ -1333,9 +1340,9 @@ fn two_file_diagnostics_warnings_var_metadata_and_reflection() {
                    interns (set (keys (ns-interns 'app.foo)))\n\
                    publics (set (keys (ns-publics 'app.foo)))\n\
                    matching-ns (count (filter #(= 'app.foo (ns-name %)) (all-ns)))]\n\
-               (pr-str [(.endsWith (:file m1) \"app/foo.cljc\") (:line m1)\n\
-                        (.endsWith (:file m2) \"app/foo.lcljs\") (:line m2)\n\
-                        (.endsWith (:file m3) \"app/foo.lcljs\") (:line m3)\n\
+               (pr-str [(boolean (re-find #\"app[/\\\\]foo\\.cljc$\" (:file m1))) (:line m1)\n\
+                        (boolean (re-find #\"app[/\\\\]foo\\.lcljs$\" (:file m2))) (:line m2)\n\
+                        (boolean (re-find #\"app[/\\\\]foo\\.lcljs$\" (:file m3))) (:line m3)\n\
                         (contains? interns 'from-cljc) (contains? interns 'from-lcljs) (contains? interns 'from-macro)\n\
                         (contains? publics 'from-cljc) (contains? publics 'from-lcljs)\n\
                         matching-ns]))\n",
@@ -1351,7 +1358,7 @@ fn two_file_diagnostics_warnings_var_metadata_and_reflection() {
         .filter(|w| {
             w.file
                 .as_deref()
-                .is_some_and(|f| f.ends_with("app/foo.cljc"))
+                .is_some_and(|f| f.replace('\\', "/").ends_with("app/foo.cljc"))
         })
         .map(|w| w.kind)
         .collect();
@@ -1360,7 +1367,7 @@ fn two_file_diagnostics_warnings_var_metadata_and_reflection() {
         .filter(|w| {
             w.file
                 .as_deref()
-                .is_some_and(|f| f.ends_with("app/foo.lcljs"))
+                .is_some_and(|f| f.replace('\\', "/").ends_with("app/foo.lcljs"))
         })
         .map(|w| w.kind)
         .collect();

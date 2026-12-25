@@ -3,6 +3,7 @@
 //! `^:async` tests, `test-ns-hook` and `run-all-tests`, in `compile --entry`
 //! builds at every optimization level (uncached and cached), `-e` and
 //! `repl`, with custom `assert-expr` methods and the macros' errors.
+use crate::diagnostic_paths::relative;
 use crate::temp_dir::TempDir;
 use std::{
     fs,
@@ -53,13 +54,6 @@ fn write(root: &Path, path: &str, source: &str) {
 /// written as `SRC`.
 fn run_node(js: &str, root: &Path) -> String {
     relative(crate::canonical_json::node_stdout(js), root)
-}
-
-/// `text` with the source root `root` written as `SRC`.
-fn relative(text: String, root: &Path) -> String {
-    let canonical = fs::canonicalize(root).unwrap();
-    text.replace(canonical.to_str().unwrap(), "SRC")
-        .replace(root.to_str().unwrap(), "SRC")
 }
 
 /// Four test namespaces, two requiring `cljs.test` and two `clojure.test`,

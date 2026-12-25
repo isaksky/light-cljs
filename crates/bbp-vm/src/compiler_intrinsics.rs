@@ -581,7 +581,7 @@ pub fn data_slot_slow(h: &mut crate::source_vm::Heap, mut receiver: crate::value
             if (crate::source_vm::shape_id(&n) != 0u32) {
                 let mut w: i64 = ((kw) as i64);
                 let site: &mut crate::source_vm::ShapeSite = &mut h.shape_sites_cache[(crate::source_vm::shape_index(((crate::source_vm::shape_id(&n)) as i64), w)) as usize];
-                let mut position: i64 = -1i64;
+                let mut position: i64;
                 if ((site.shape == crate::source_vm::shape_id(&n)) && (site.key == w)) {
                     position = (((site.count) as i64)).wrapping_sub(1i64);
                 } else {
@@ -1777,7 +1777,7 @@ pub fn direct_lookup(job: &mut crate::source_vm::Job<'_>, args: &[crate::value::
             { let _a33 = ((args).len() as i64); let _a34 = crate::value::js_hole(); let _a35 = crate::value::js_hole(); publish_method(job.heap, completed, cache_idx, 6u8, resolved, _a33, obj, slots, name, method, mask_name, _a34, _a35, names_map) };
         }
     }
-    let mut result: crate::value::Value = crate::value::js_hole();
+    let mut result: crate::value::Value;
     if (kind == 28i64) {
         if (method != if (((args).len() as i64) == 2i64) {
             job.heap.intrinsic_keys.array2

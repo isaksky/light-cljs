@@ -41,7 +41,12 @@ fn host() -> MacroHost {
 fn complete_declaration_sources_execute_in_fresh_and_reused_hosts_and_both_phases() {
     let mut reused = host();
     #[cfg(light_native)]
-    let evaluator = Evaluator::new(EvaluatorOptions::default()).unwrap();
+    let evaluator = Evaluator::new(EvaluatorOptions {
+        #[cfg(light_bbp)]
+        memory_limit: 512 << 20,
+        ..Default::default()
+    })
+    .unwrap();
     let adapter = include_str!("../support/sci_execution_observation.js");
     let mut node_batch = String::new();
     let mut expected_batch = Vec::new();
@@ -87,9 +92,11 @@ fn complete_declaration_sources_execute_in_fresh_and_reused_hosts_and_both_phase
                         format!("eval({emitted:?})")
                     };
                     #[cfg(light_native)]
-                    let actual = evaluator
-                        .string(evaluator.evaluate_js(&script).unwrap())
-                        .unwrap();
+                    let value = evaluator.evaluate_js(&script).unwrap();
+                    #[cfg(light_native)]
+                    let actual = evaluator.string(value).unwrap();
+                    #[cfg(light_native)]
+                    evaluator.release(value).unwrap();
                     #[cfg(light_native)]
                     assert_eq!(actual, expected, "{id} {phase} {session} {_cycle}");
                     #[cfg(light_native)]

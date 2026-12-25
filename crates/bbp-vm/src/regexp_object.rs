@@ -469,7 +469,7 @@ pub fn exec_string(job: &mut crate::source_vm::Job<'_>, at: i64, mut b: crate::r
 
 pub fn exec_last_index(job: &mut crate::source_vm::Job<'_>, at: i64, mut b: crate::realm::Builtin, mut r: crate::value::Value, mut s: crate::value::Value, base: i64) {
     
-    let mut v: crate::value::Value = crate::value::js_undefined();
+    let mut v: crate::value::Value;
     let mut getter: crate::value::Value = crate::value::js_undefined();
     if template_layout(&*(job.heap), r) {
         v = { let _a0 = ((crate::value::id(r)) as i64); crate::source_vm::node(&*(job.heap), _a0) }.namespace_value;

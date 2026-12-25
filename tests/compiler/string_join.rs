@@ -3,11 +3,7 @@ use crate::temp_dir::TempDir;
 use light_cljs::MacroHost;
 #[cfg(light_native)]
 use light_cljs::evaluator::{Evaluator, EvaluatorOptions};
-use std::{
-    fs,
-    io::Write,
-    process::{Command, Stdio},
-};
+use std::fs;
 
 fn compile(
     host: &mut MacroHost,
@@ -36,23 +32,7 @@ fn both(host: &mut MacroHost, source: &str, expected: &str) {
         );
     }
     let script = format!("console.log({js});");
-    let output = if script.len() > 131_072 {
-        let mut child = Command::new("node")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(script.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
-    } else {
-        Command::new("node").args(["-e", &script]).output().unwrap()
-    };
+    let output = crate::node::eval(&script).unwrap();
     assert!(
         output.status.success(),
         "{}",

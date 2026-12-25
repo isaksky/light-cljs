@@ -372,15 +372,8 @@ fn materialize_case(case: &PortingCase) -> (TempDir, Vec<PathBuf>) {
 /// Replace the canonical temp directory (or single source root) with `/...` so
 /// documented diagnostic lines match verbatim.
 fn normalize_paths(text: &str, dir: &Path, roots: &[PathBuf]) -> String {
-    let base = if roots.len() == 1 {
-        fs::canonicalize(&roots[0]).unwrap()
-    } else {
-        fs::canonicalize(dir).unwrap()
-    };
-    let mut out = text.replace(&base.display().to_string(), "/...");
-    let raw_base = if roots.len() == 1 { &roots[0] } else { dir };
-    out = out.replace(&raw_base.display().to_string(), "/...");
-    out
+    let base = if roots.len() == 1 { &roots[0] } else { dir };
+    crate::diagnostic_paths::replace_root(text, base, "/...")
 }
 
 #[test]

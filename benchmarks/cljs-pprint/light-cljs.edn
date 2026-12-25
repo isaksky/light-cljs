@@ -5,7 +5,7 @@
  {:prn
   {:target :esm
    :output-dir "out/light-prn"
-   :modules {:main {:exports {default pprint-bench.prn/main}}}
+   :modules {:main {:exports {default pprint-bench.prn-baseline/main}}}
    :build-options {:cache-level :off}}
   :pprint-only
   {:target :esm

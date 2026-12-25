@@ -1413,9 +1413,6 @@ pub fn dispatch(heap: &mut crate::source_vm::Heap, roots: &[crate::snapshot::Bin
             crate::source_vm::retire(&mut job, false);
         }
     }
-    {
-        crate::jit::close(&mut native);
-    }
 }
 
 pub fn bin_wire_env() -> bool {

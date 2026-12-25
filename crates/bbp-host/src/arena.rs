@@ -336,7 +336,9 @@ impl IsolateArena {
     }
 
     #[inline]
-    pub fn free(&mut self, p: *mut u8, bytes: usize, align: usize) {
+    /// # Safety
+    /// A non-null pointer must belong to this arena and match the original layout.
+    pub unsafe fn free(&mut self, p: *mut u8, bytes: usize, align: usize) {
         if p.is_null() || bytes == 0 {
             return;
         }
@@ -375,12 +377,12 @@ impl IsolateArena {
     /// buckets (`>= 64 KiB`), keeping the first page of each block intact for
     /// its intrusive `FreeNode` pointer.
     pub fn trim(&mut self) {
-        for cls in 0..NUM_CLASSES {
+        for (cls, &head) in self.freelists.iter().enumerate() {
             let rounded = 1usize << (cls + MIN_CLASS_SHIFT);
             if rounded < 65536 {
                 continue;
             }
-            let mut cur = self.freelists[cls];
+            let mut cur = head;
             while !cur.is_null() {
                 let next = unsafe { (*cur).next };
                 unsafe {
@@ -392,7 +394,9 @@ impl IsolateArena {
     }
 
     #[inline]
-    pub fn realloc(
+    /// # Safety
+    /// A non-null pointer must belong to this arena and match the original layout.
+    pub unsafe fn realloc(
         &mut self,
         p: *mut u8,
         old_bytes: usize,
@@ -411,23 +415,21 @@ impl IsolateArena {
         // In-place frontier expansion if `p` is the latest bump block!
         if p == self.last_alloc && old_rounded == self.last_size && new_rounded > old_rounded {
             let offset = unsafe { p.offset_from(self.base) as usize };
-            if offset + old_rounded == self.cursor {
-                if let Some(next_cursor) = offset.checked_add(new_rounded) {
-                    if next_cursor <= self.cap
-                        && unsafe {
-                            sys::commit_up_to(self.base, self.cap, &mut self.committed, next_cursor)
-                        }
-                    {
-                        let delta = new_rounded - old_rounded;
-                        self.cursor = next_cursor;
-                        self.last_size = new_rounded;
-                        self.live_bytes += delta;
-                        if self.live_bytes > self.peak_live_bytes {
-                            self.peak_live_bytes = self.live_bytes;
-                        }
-                        return p;
-                    }
+            if offset + old_rounded == self.cursor
+                && let Some(next_cursor) = offset.checked_add(new_rounded)
+                && next_cursor <= self.cap
+                && unsafe {
+                    sys::commit_up_to(self.base, self.cap, &mut self.committed, next_cursor)
                 }
+            {
+                let delta = new_rounded - old_rounded;
+                self.cursor = next_cursor;
+                self.last_size = new_rounded;
+                self.live_bytes += delta;
+                if self.live_bytes > self.peak_live_bytes {
+                    self.peak_live_bytes = self.live_bytes;
+                }
+                return p;
             }
         }
         let np = self.alloc(new_bytes, align);
@@ -438,7 +440,7 @@ impl IsolateArena {
         unsafe {
             ptr::copy_nonoverlapping(p, np, copy_len);
         }
-        self.free(p, old_bytes, align);
+        unsafe { self.free(p, old_bytes, align) };
         np
     }
 }
@@ -486,18 +488,23 @@ pub extern "C" fn bbp_rt_arena_alloc(bytes: usize, align: usize) -> *mut u8 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_arena_realloc(
+/// # Safety
+/// The pointer must be null or a live allocation of the stated layout in the active arena.
+pub unsafe extern "C" fn bbp_rt_arena_realloc(
     p: *mut u8,
     old_bytes: usize,
     new_bytes: usize,
     align: usize,
 ) -> *mut u8 {
-    with_active_arena(|a| a.realloc(p, old_bytes, new_bytes, align)).unwrap_or(ptr::null_mut())
+    with_active_arena(|a| unsafe { a.realloc(p, old_bytes, new_bytes, align) })
+        .unwrap_or(ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bbp_rt_arena_free(p: *mut u8, bytes: usize, align: usize) {
-    let _ = with_active_arena(|a| a.free(p, bytes, align));
+/// # Safety
+/// The pointer must be null or a live allocation of the stated layout in the active arena.
+pub unsafe extern "C" fn bbp_rt_arena_free(p: *mut u8, bytes: usize, align: usize) {
+    let _ = with_active_arena(|a| unsafe { a.free(p, bytes, align) });
 }
 
 #[unsafe(no_mangle)]

@@ -93,7 +93,10 @@ fn run_node_module(file: &Path) -> String {
     let out = Command::new("node")
         .arg("--input-type=module")
         .arg("-e")
-        .arg(format!("await import({:?});", file.to_string_lossy()))
+        .arg(format!(
+            "import {{ pathToFileURL }} from 'node:url'; await import(pathToFileURL({:?}).href);",
+            file.to_string_lossy()
+        ))
         .output()
         .expect("run node");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();

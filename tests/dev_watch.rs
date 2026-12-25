@@ -1615,7 +1615,11 @@ fn the_macro_memory_limit_flag_bounds_the_startup_build() {
     let out = dir.join("dev");
     let cache = dir.join("cache");
     let (flag, value) = ("--macro-memory-limit", "100000");
-    let message = "JavaScript memory limit must be at least";
+    let message = if cfg!(light_bbp) {
+        "JavaScript session memory limit exhausted"
+    } else {
+        "JavaScript memory limit must be at least"
+    };
     for cached in [false, true] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         command
@@ -3916,7 +3920,10 @@ fn a_node_test_watch_runs_the_tests_again_after_each_step() {
             .any(|line| line.starts_with("[:node-test] built light-cljs.test-runner (")),
         "{lines:#?}"
     );
-    assert!(run.ends_with("out/node-test/index.js"), "{run}");
+    assert!(
+        run.replace('\\', "/").ends_with("out/node-test/index.js"),
+        "{run}"
+    );
     watch.until("[:node-test] tests passed");
 
     let test = project.join("test/example/cart_test.cljs");
@@ -4701,7 +4708,9 @@ fn watch_two_file_syntax_errors_recovery_and_ns_requires() {
         "{lines:#?}\n{step}"
     );
     assert!(
-        lines.iter().any(|l| l.contains("app/view.cljc")),
+        lines
+            .iter()
+            .any(|l| l.replace('\\', "/").contains("app/view.cljc")),
         "expected error naming app/view.cljc, got {lines:#?}"
     );
     // Repair `.cljc` half.
@@ -4729,7 +4738,9 @@ fn watch_two_file_syntax_errors_recovery_and_ns_requires() {
         "{lines:#?}\n{step}"
     );
     assert!(
-        lines.iter().any(|l| l.contains("app/view.lcljs")),
+        lines
+            .iter()
+            .any(|l| l.replace('\\', "/").contains("app/view.lcljs")),
         "expected error naming app/view.lcljs, got {lines:#?}"
     );
     // Repair `.lcljs` half.
@@ -4957,8 +4968,10 @@ fn watch_test_builds_discover_and_rerun_lcljs_and_two_file_tests() {
         .output()
         .unwrap();
     let report = String::from_utf8(run_out.stdout).unwrap();
+    let report_norm = report.replace('\\', "/");
     assert!(
-        report.contains("FAIL in (runtime-half-check)") && report.contains("app/two_test.lcljs:"),
+        report_norm.contains("FAIL in (runtime-half-check)")
+            && report_norm.contains("app/two_test.lcljs:"),
         "expected cljs.test failure report to name app/two_test.lcljs, got:\n{report}"
     );
     // Also fail the assertion inside `app/two_test.cljc` and verify `:file` names `.cljc`.
@@ -4972,8 +4985,10 @@ fn watch_test_builds_discover_and_rerun_lcljs_and_two_file_tests() {
         .output()
         .unwrap();
     let report = String::from_utf8(run_out.stdout).unwrap();
+    let report_norm = report.replace('\\', "/");
     assert!(
-        report.contains("FAIL in (cljc-half-check)") && report.contains("app/two_test.cljc:"),
+        report_norm.contains("FAIL in (cljc-half-check)")
+            && report_norm.contains("app/two_test.cljc:"),
         "expected cljs.test failure report to name app/two_test.cljc, got:\n{report}"
     );
     file_watch::save(&cljc_path, &cljc_orig);
@@ -5007,12 +5022,13 @@ fn watch_test_builds_discover_and_rerun_lcljs_and_two_file_tests() {
         .lines()
         .find(|line| line.starts_with("{\"id\":\"program\""))
         .unwrap_or_else(|| panic!("no record in {stdout}"));
+    let rec_norm = rec.replace("\\\\", "/");
     assert!(
-        rec.contains("Ran 3 tests containing 3 assertions.\\n0 failures, 0 errors.")
-            && rec.contains("Running the tests again after a reload")
-            && rec.contains("FAIL in (cljc-half-check)")
-            && rec.contains("app/two_test.cljc:")
-            && rec.contains("1 failures, 0 errors."),
+        rec_norm.contains("Ran 3 tests containing 3 assertions.\\n0 failures, 0 errors.")
+            && rec_norm.contains("Running the tests again after a reload")
+            && rec_norm.contains("FAIL in (cljc-half-check)")
+            && rec_norm.contains("app/two_test.cljc:")
+            && rec_norm.contains("1 failures, 0 errors."),
         "{rec}"
     );
 }
@@ -5058,11 +5074,18 @@ fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
         )
         .unwrap();
     });
+    let warning_paths = |lines: &[String]| {
+        lines
+            .iter()
+            .filter(|line| line.starts_with("WARNING:"))
+            .map(|line| line.replace('\\', "/"))
+            .collect::<Vec<_>>()
+    };
     let count_matching =
         |lines: &[String], needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
 
     // Startup build: every warning appears exactly once with its own half's file, line, column & kind.
-    let startup_lines = watch.startup.clone();
+    let startup_lines: Vec<String> = watch.startup.iter().map(|l| l.replace('\\', "/")).collect();
     assert!(watch.built.contains("app.main"), "{}", watch.built);
     assert_eq!(startup_lines.len(), 6, "{startup_lines:#?}");
     assert_eq!(
@@ -5130,11 +5153,7 @@ fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
         step.starts_with("light-cljs: recompiled app.m in "),
         "{step}"
     );
-    let warning_lines: Vec<_> = cljc_lines
-        .iter()
-        .filter(|line| line.starts_with("WARNING:"))
-        .cloned()
-        .collect();
+    let warning_lines = warning_paths(&cljc_lines);
     assert_eq!(warning_lines.len(), 5, "{warning_lines:#?}");
     assert_eq!(
         count_matching(&warning_lines, "app/m.cljc:1:"),
@@ -5175,11 +5194,7 @@ fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
         step.starts_with("light-cljs: recompiled app.m in "),
         "{step}"
     );
-    let warning_lines: Vec<_> = lcljs_lines
-        .iter()
-        .filter(|line| line.starts_with("WARNING:"))
-        .cloned()
-        .collect();
+    let warning_lines = warning_paths(&lcljs_lines);
     assert_eq!(warning_lines.len(), 5, "{warning_lines:#?}");
     assert_eq!(
         count_matching(&warning_lines, "app/m.cljc:1:"),
@@ -5214,11 +5229,7 @@ fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
         step.starts_with("light-cljs: recompiled app.ns-only in "),
         "{step}"
     );
-    let warning_lines: Vec<_> = ns_only_lines
-        .iter()
-        .filter(|line| line.starts_with("WARNING:"))
-        .cloned()
-        .collect();
+    let warning_lines = warning_paths(&ns_only_lines);
     assert_eq!(warning_lines.len(), 1, "{warning_lines:#?}");
     assert!(
         warning_lines[0].contains("app/ns_only.cljc:1:")

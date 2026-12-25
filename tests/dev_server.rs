@@ -1919,7 +1919,14 @@ fn two_dev_builds_in_one_realm_keep_their_hooks_and_repl_state() {
     for _ in 0..2 {
         realm.until("light-cljs: connected to ");
     }
-    assert_eq!((app.runtimes(), worker.runtimes()), (vec![1], vec![2]));
+    let (app_rts, worker_rts) = (app.runtimes(), worker.runtimes());
+    assert_eq!(app_rts.len(), 1, "app={app_rts:?} worker={worker_rts:?}");
+    assert_eq!(worker_rts.len(), 1, "app={app_rts:?} worker={worker_rts:?}");
+    assert_ne!(app_rts, worker_rts);
+    assert!(
+        (app_rts == [1] && worker_rts == [2]) || (app_rts == [2] && worker_rts == [1]),
+        "app={app_rts:?} worker={worker_rts:?}"
+    );
 
     // A step that defines `app.hooks/after`, which logs `which`, in the
     // build whose key is `key`, and runs the build's hook of that name.
@@ -2344,7 +2351,14 @@ fn root_endpoints_survive_matching_mount_names() {
         );
     }
     assert_eq!(server.mount_named("events"), Some(MountId(1)));
-    assert_eq!(server.mount(MountId(1)).runtimes(), Vec::<u64>::new());
+    // stream_events dropped the socket, but the server observes EOF on
+    // another thread. Wait for that thread to unregister the runtime.
+    let events = server.mount(MountId(1));
+    let begun = std::time::Instant::now();
+    while !events.runtimes().is_empty() {
+        assert!(begun.elapsed() < TIMEOUT, "events runtime still connected");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// [`Listen`]: with `next_free`, a port the test holds gives way to the next

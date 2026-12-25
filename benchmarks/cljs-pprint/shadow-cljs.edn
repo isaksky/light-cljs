@@ -6,7 +6,7 @@
   {:target :node-script
    :output-to "out/shadow-prn.js"
    :output-dir "out/shadow-prn-dev"
-   :main pprint-bench.prn/main
+   :main pprint-bench.prn-baseline/main
    :compiler-options {:source-map false}}
   :pprint-only
   {:target :node-script

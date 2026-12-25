@@ -288,12 +288,13 @@ fn quoted_macro_diagnostic_receipts_preserve_exact_historical_gap_bodies() {
 // JavaScript or the observe callback reaches the limit first depend on native
 // frame sizes. Compare the shape of the recorded and current observations.
 const STACK_DEPTH_DEPENDENT: &[&str] = &["sci-deferred-lazy-reentry"];
-const STACK_EXHAUSTED: [&str; 6] = [
+const STACK_EXHAUSTED: [&str; 7] = [
     "Error: Maximum call stack size exceeded",
     "Error: user/observe: Error: Maximum call stack size exceeded",
     "RangeError: Maximum call stack size exceeded",
     "Error: user/observe: RangeError: Maximum call stack size exceeded",
     "InternalError: stack overflow",
+    "Error: InternalError: stack overflow",
     "Error: user/observe: InternalError: stack overflow",
 ];
 const REALIZING: &str = " (bool false)";

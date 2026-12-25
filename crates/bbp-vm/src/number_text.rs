@@ -274,7 +274,7 @@ pub fn append_radix(out: &mut bbp_rt::ArenaVec<u8>, x: f64, radix: i64) -> i64 {
     } else { 0u64 }, crate::gs_std_std::max__i64(e, 0i64));
     let mut reverse: bbp_rt::ArenaVec<u8> = bbp_rt::ArenaVec::new();
     let mut work: i64 = 0i64;
-    while true {
+    loop {
         { let _pv0 = divide(&mut integer, r, &mut work); (reverse).push(_pv0) };
         if (integer.used == 0i64) {
             break;

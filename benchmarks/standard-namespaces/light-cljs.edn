@@ -5,7 +5,7 @@
  {:prn
   {:target :esm
    :output-dir "out/light-prn"
-   :modules {:main {:exports {default std-bench.prn/main}}}
+   :modules {:main {:exports {default std-bench.prn-baseline/main}}}
    :build-options {:cache-level :off}}
   :math
   {:target :esm

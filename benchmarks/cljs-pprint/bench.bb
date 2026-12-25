@@ -25,8 +25,8 @@
 (def mac? (str/includes? (System/getProperty "os.name") "Mac"))
 
 (def twin-programs
-  [{:id "prn"         :ns "pprint-bench.prn"         :file "src/pprint_bench/prn.cljs"}
-   {:id "pprint-only" :ns "pprint-bench.pprint-only" :file "src/pprint_bench/pprint_only.cljs"}])
+  [{:id "prn"         :ns "pprint-bench.prn-baseline" :file "src/pprint_bench/prn_baseline.cljs"}
+   {:id "pprint-only" :ns "pprint-bench.pprint-only"  :file "src/pprint_bench/pprint_only.cljs"}])
 
 (def test-programs
   [{:id "prn-test"    :ns "pprint-bench.prn-test"    :file "test/pprint_bench/prn_test.cljs"}

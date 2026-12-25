@@ -328,7 +328,7 @@ pub fn join_finish(job: &mut crate::source_vm::Job<'_>, at: i64) {
     
     let mut frame: crate::source_vm::Frame = job.frames[(at) as usize];
     let mut count: i64 = (((job.operands).len() as i64)).wrapping_sub(frame.operand_base);
-    let mut r: crate::value::Value = crate::value::js_undefined();
+    let mut r: crate::value::Value;
     if (count == 0i64) {
         r = crate::source_vm::key_named(job.heap, b"" as &[u8]);
     } else if (count == 1i64) {

@@ -1092,6 +1092,10 @@ impl GitResolver {
         }
 
         let checkout_args = vec![
+            // Keep pinned source bytes independent of Git for Windows' default
+            // line-ending conversion. The library's own attributes still apply.
+            OsString::from("-c"),
+            OsString::from("core.autocrlf=false"),
             OsString::from("--git-dir"),
             bare_dir.as_os_str().to_os_string(),
             OsString::from("--work-tree"),

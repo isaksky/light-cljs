@@ -82,7 +82,7 @@ pub fn parse_date(h: &mut crate::source_vm::Heap, mut v: crate::value::Value) ->
     while ((s.i < s.end) && crate::source_vm::str_white_space({ let _a1 = (s.end).wrapping_sub(1i64); crate::source_vm::unit(&*(h), v, _a1) })) {
         s.end = (s.end).wrapping_sub(1i64);
     }
-    let mut year: i64 = 0i64;
+    let mut year: i64;
     let mut month: i64 = 1i64;
     let mut day: i64 = 1i64;
     let mut spelled: bool = date_weekday(&*(h), &mut s);

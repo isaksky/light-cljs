@@ -595,7 +595,7 @@ pub fn emit_descriptors(h: &mut crate::source_vm::Heap, plan: &mut ExportPlan, m
             return crate::value::js_undefined();
         }
     }
-    let mut result: crate::value::Value = crate::value::js_undefined();
+    let mut result: crate::value::Value;
     if (((roots).len() as i64) == 0i64) {
         result = { let _a2: [crate::value::Value; 2] = [plan.items[(0i64) as usize].output, crate::value::number(((plan.cost) as f64))]; crate::regexp_object::new_array(h, &_a2[..]) };
     } else {

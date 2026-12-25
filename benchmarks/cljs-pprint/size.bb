@@ -14,7 +14,7 @@
 (def repo (fs/parent (fs/parent here)))
 
 (def programs
-  [{:id "prn"            :ns "pprint-bench.prn"}
+  [{:id "prn"            :ns "pprint-bench.prn-baseline"}
    {:id "pprint-only"    :ns "pprint-bench.pprint-only"}
    {:id "cl-format-only" :ns "pprint-bench.cl-format-only"}
    {:id "code-dispatch"  :ns "pprint-bench.code-dispatch"}])

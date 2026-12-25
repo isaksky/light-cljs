@@ -3274,7 +3274,7 @@ pub fn number_to_string(job: &mut crate::source_vm::Job<'_>, mut b: Builtin, mut
         return crate::value::js_undefined();
     }
     let mut text: bbp_rt::ArenaVec<u8> = bbp_rt::ArenaVec::new();
-    let mut work: i64 = 0i64;
+    let mut work: i64;
     match b {
         Builtin::NumberPrototypeToString => {
             work = { let _a1 = ((count) as i64); crate::number_text::append_radix(&mut text, value, _a1) };
@@ -3626,8 +3626,8 @@ pub fn number_builtin(job: &mut crate::source_vm::Job<'_>, mut b: Builtin, args:
                 start = (start).wrapping_add(1i64);
             }
             let mut h: crate::source_vm::Str = { let _a3 = ((crate::value::sid(s)) as i64); crate::source_vm::header(&*(job.heap), _a3) };
-            let mut value: f64 = 0.0f64;
-            let mut read: i64 = 0i64;
+            let mut value: f64;
+            let mut read: i64;
             if h.wide {
                 let t: &[u16] = &(crate::source_vm::wide_run(&*(job.heap), h))[(start) as usize..];
                 if (b == Builtin::ParseInt) {
