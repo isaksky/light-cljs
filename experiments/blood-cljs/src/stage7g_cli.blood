@@ -1,0 +1,175 @@
+namespace light_cljs.stage7g_cli
+
+@overflow(wrap)
+priv fn add_wrap(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn add_i64_wrap(a: i64, b: i64) -> i64 { a + b }
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn cmd_parse_digit() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let bases: Vec<i64> = [2, 8, 10, 16, 36]
+    for base in bases {
+        out.push_str("base=$base:")
+        for c in 0..256u64 {
+            let d = bbp.vm.gs_std_std.parse_digit(c.to_u8(), base)
+            if d >= 0 {
+                out.push_str(" $c=$d")
+            }
+        }
+        out.push_byte('\n')
+    }
+    write_stdout(out)
+}
+
+priv fn cmd_parse_int() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let inputs: Vec<str> = [
+        "", "+", "-", "0", "-0", "+42", "-42",
+        "9223372036854775807", "9223372036854775808",
+        "-9223372036854775808", "-9223372036854775809",
+        "7fffffffffffffff", "-8000000000000000", "8000000000000000",
+        "101010", "zzzz", "ZZZZ", "12g", " 1", "1 ", "1_0"
+    ]
+    let bases: Vec<i64> = [1, 2, 8, 10, 16, 36, 37]
+    for base in bases {
+        for inp in inputs {
+            let (v, ok) = bbp.vm.gs_std_std.parse_int(inp, base)
+            out.push_str("b=$base s='$inp' ok=$ok v=$v\n")
+        }
+    }
+    write_stdout(out)
+}
+
+priv fn cmd_byteset() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let s1 = bbp.vm.gs_std_std.ByteSet.default()
+    s1.members[0] = true
+    s1.members[1] = true
+    let s2 = bbp.vm.gs_std_std.ByteSet.default()
+    s2.members[2] = true
+    s2.members[8] = true
+    let hay1: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 0, 16]
+    let hay2: Vec<u8> = [1, 2, 3, 4, 5]
+    let hay3: Vec<u8> = []
+    out.push_str("fa1=${bbp.vm.gs_std_std.find_any(hay1, s1)}\n")
+    out.push_str("fa2=${bbp.vm.gs_std_std.find_any(hay2, s1)}\n")
+    out.push_str("fa3=${bbp.vm.gs_std_std.find_any(hay3, s1)}\n")
+    out.push_str("fa4=${bbp.vm.gs_std_std.find_any(hay1, s2)}\n")
+    let ds: Vec<i64> = [-1, 0, 1, 2, 3, 10]
+    for d in ds {
+        out.push_str("fp d=$d r1=${bbp.vm.gs_std_std.byte_set_pair(hay1, s1, d, s2)} r2=${bbp.vm.gs_std_std.byte_set_pair(hay2, s1, d, s2)}\n")
+    }
+    write_stdout(out)
+}
+
+priv fn cmd_primitives() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("i64 min=${bbp.vm.gs_std_std.min_i64(-5, 3)} max=${bbp.vm.gs_std_std.max_i64(-5, 3)} abs=${bbp.vm.gs_std_std.abs_i64(-42)} min_abs=${bbp.vm.gs_std_std.abs_i64(std.i64.MIN)}\n")
+    out.push_str("u32 min=${bbp.vm.gs_std_std.min_u32(7, 3)} max=${bbp.vm.gs_std_std.max_u32(7, 3)}\n")
+    let nan = std.f64.from_bits(0x7ff8000000000001u64)
+    let pz = 0.0f64
+    let nz = -0.0f64
+    out.push_str("f64 min_nn=${bbp.vm.gs_std_std.min_f64(nan, 1.0f64).to_bits()} min_1n=${bbp.vm.gs_std_std.min_f64(1.0f64, nan).to_bits()} min_pn=${bbp.vm.gs_std_std.min_f64(pz, nz).to_bits()} max_np=${bbp.vm.gs_std_std.max_f64(nz, pz).to_bits()}\n")
+    out.push_str("abs f64=${bbp.vm.gs_std_std.abs_f64(-3.25f64).to_bits()} nz=${bbp.vm.gs_std_std.abs_f64(nz).to_bits()} f32=${bbp.vm.gs_std_std.abs_f32(-1.5f32).to_bits()}\n")
+    let (fv, fok) = bbp.vm.gs_std_std.parse_flt("3.141592653589793")
+    out.push_str("pflt ok=$fok bits=${fv.to_bits()}\n")
+    let (hi, lo) = bbp.vm.gs_std_std.mul_wide(0xffff_ffff_ffff_ffffu64, 0xffff_ffff_ffff_ffffu64)
+    let (sc, ck) = bbp.vm.gs_std_std.add_carry(0xffff_ffff_ffff_ffffu64, 1, 1)
+    let (sd, bk) = bbp.vm.gs_std_std.sub_borrow(0, 1, 1)
+    out.push_str("bits clz=${bbp.vm.gs_std_std.clz(256)} ctz=${bbp.vm.gs_std_std.ctz(256)} pop=${bbp.vm.gs_std_std.popcount(0xdead_beef)} mhi=${bbp.vm.gs_std_std.mul_hi(0xffff_ffff_ffff_ffffu64, 2)} mw=$hi,$lo ac=$sc,$ck sb=$sd,$bk\n")
+    out.push_str("rot r32=${bbp.vm.gs_std_std.rotl32(0x12345678, 8)},${bbp.vm.gs_std_std.rotr32(0x12345678, 8)} r64=${bbp.vm.gs_std_std.rotl64(0x123456789abcdef0, 12)},${bbp.vm.gs_std_std.rotr64(0x123456789abcdef0, 12)}\n")
+    out.push_str("bswap ${bbp.vm.gs_std_std.byte_swap16(0x1234)},${bbp.vm.gs_std_std.byte_swap32(0x12345678)},${bbp.vm.gs_std_std.byte_swap64(0x0102030405060708)}\n")
+    let r = bbp.vm.gs_std_std.Rng.default()
+    let xs: Vec<i64> = [3, 1, 2]
+    bbp.vm.gs_std_std.sort_by(mut xs, { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let s0 = xs[0]
+    let s1 = xs[1]
+    let s2 = xs[2]
+    bbp.vm.gs_std_std.reverse_slice(mut xs)
+    out.push_str("misc rng=${r.s} sort=$s0,$s1,$s2 rev=${xs[0]},${xs[1]},${xs[2]}\n")
+    write_stdout(out)
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let hay: Vec<u8> = Vec.with_capacity(2048)
+    for i in 0..2047u64 {
+        hay.push(((i % 200) + 1).to_u8())
+    }
+    hay.push(0)
+    let bs = bbp.vm.gs_std_std.ByteSet.default()
+    bs.members[0] = true
+    let _ = bbp.vm.gs_std_std.find_any(hay, bs)
+    let best_b: u64 = std.u64.MAX
+    let chk_b: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let acc: i64 = 0
+        for _ in 0..2000u64 {
+            acc = add_i64_wrap(acc, bbp.vm.gs_std_std.find_any(hay, bs))
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk_b = acc.to_u64()
+        if dt < best_b { best_b = dt }
+    }
+
+    let num: Vec<u8> = []
+    let num_src: [u8] = "-922337203685477580"
+    for b in num_src { num.push(b) }
+    let _ = bbp.vm.gs_std_std.parse_int(num, 10)
+    let best_p: u64 = std.u64.MAX
+    let chk_p: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let acc: u64 = 0
+        for i in 0..20000u64 {
+            num[18] = (48u64 + (i % 10)).to_u8()
+            let (v, ok) = bbp.vm.gs_std_std.parse_int(num, 10)
+            let ok_u: u64 = if ok { 1 } else { 0 }
+            acc = add_wrap(acc, v.to_u64() ^ ok_u)
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk_p = acc
+        if dt < best_p { best_p = dt }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("bench byteset-find ms=")
+    push_ms(mut out, best_b)
+    out.push_str(" checksum=$chk_b\n")
+    out.push_str("bench parse-int ms=")
+    push_ms(mut out, best_p)
+    out.push_str(" checksum=$chk_p\n")
+    write_stdout(out)
+}
+
+pub fn run_stage7g_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let cmd = args[0].clone()
+    if cmd == "stage7g-parse-digit" { return cmd_parse_digit() }
+    if cmd == "stage7g-parse-int" { return cmd_parse_int() }
+    if cmd == "stage7g-byteset" { return cmd_byteset() }
+    if cmd == "stage7g-primitives" { return cmd_primitives() }
+    if cmd == "stage7g-bench" { return cmd_bench() }
+    std.sys.Stdio.eprintln("unknown stage7g command: $cmd")
+    2
+}
