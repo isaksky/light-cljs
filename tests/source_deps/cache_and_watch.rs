@@ -1251,6 +1251,8 @@ fn watch_offline_warm_start_and_missing_cached_root_recovery_and_diagnostic() {
 
         // 4. Delete cached Git checkout while offline (remote deleted):
         //    watch detects missing cached root and emits an explicit restart/cache diagnostic.
+        #[cfg(not(unix))]
+        let _ = fs::remove_dir_all(deps_cache.join("git/v1/repos"));
         fs::remove_dir_all(deps_cache.join("git/v1/checkouts")).unwrap();
         let diag = watch.wait_for("cached dependency root");
         assert!(

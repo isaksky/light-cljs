@@ -215,8 +215,9 @@ fn a_worker_isolate_that_runs_out_of_time_fails_its_unit_and_the_build_ends() {
         // Wall-clock failures are scheduling-sensitive ("Semantics and
         // determinism", Limits): the unit and the kind of failure are the
         // same, the message may be its expansion's or its charge's.
+        let error_norm = error.replace('\\', "/");
         assert!(
-            error.contains("app/s.cljs:4:8") && error.contains("deadline exceeded"),
+            error_norm.contains("app/s.cljs:4:8") && error_norm.contains("deadline exceeded"),
             "{slots} slots: {error}"
         );
     }

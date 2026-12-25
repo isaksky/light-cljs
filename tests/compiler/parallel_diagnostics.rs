@@ -102,8 +102,9 @@ fn a_later_namespace_does_not_run_after_an_earlier_failure() {
         let started = std::time::Instant::now();
         let built = build_with(&sources, "app.main", slots, true, limited());
         let error = built.output.unwrap_err();
+        let error_norm = error.replace('\\', "/");
         assert!(
-            error.contains("later failure") && error.contains("app/a.cljs:2:"),
+            error_norm.contains("later failure") && error_norm.contains("app/a.cljs:2:"),
             "{error}"
         );
         assert!(
@@ -151,8 +152,9 @@ fn a_kept_units_failure_stops_the_build_before_the_next_top_level_pass() {
     );
     let serial = build_with(&sources, "app.main", 1, false, limited());
     let error = serial.output.as_ref().unwrap_err();
+    let error_norm = error.replace('\\', "/");
     assert!(
-        error.contains("later failure") && error.contains("app/a.cljs:3:"),
+        error_norm.contains("later failure") && error_norm.contains("app/a.cljs:3:"),
         "{error}"
     );
     assert!(serial.stats.namespaces.iter().all(|n| n.name != "app.b"));
@@ -187,8 +189,9 @@ fn a_failed_drain_point_reports_its_error_and_drains_no_later_namespace() {
         let started = std::time::Instant::now();
         let built = build_with(&sources, "app.main", slots, false, limited());
         let error = built.output.unwrap_err();
+        let error_norm = error.replace('\\', "/");
         assert!(
-            error.contains("later failure") && error.contains("app/a.cljs:2:"),
+            error_norm.contains("later failure") && error_norm.contains("app/a.cljs:2:"),
             "{slots} slots: {error}"
         );
         assert!(
@@ -280,14 +283,16 @@ fn the_memory_limit_is_one_budget_across_the_isolates() {
         built.output.unwrap_err()
     };
     let serial = failure(1);
+    let serial_norm = serial.replace('\\', "/");
     assert!(
-        serial.contains("app/h.cljs:5:") && serial.contains("memory limit"),
+        serial_norm.contains("app/h.cljs:5:") && serial_norm.contains("memory limit"),
         "{serial}"
     );
     for _ in 0..2 {
         let pooled = failure(4);
+        let pooled_norm = pooled.replace('\\', "/");
         assert!(
-            pooled.contains("app/h.cljs:5:") && pooled.contains("memory limit"),
+            pooled_norm.contains("app/h.cljs:5:") && pooled_norm.contains("memory limit"),
             "{pooled}"
         );
     }
@@ -679,7 +684,11 @@ fn check_spin_diagnostic(sources: &Sources, message: &str, site: &str) {
     };
     let serial = run(1, Mode::Uncached, Some(128));
     let error = &serial.0;
-    assert!(error.contains(message) && error.contains(site), "{error}");
+    let error_norm = error.replace('\\', "/");
+    assert!(
+        error_norm.contains(message) && error_norm.contains(site),
+        "{error}"
+    );
     assert_eq!(run(8, Mode::Uncached, Some(128)), serial);
     // No lookahead at two slots. A cold cache starts the pool lazily and
     // captures each miss. Also cover capture without a persistent store.

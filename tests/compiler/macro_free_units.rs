@@ -452,7 +452,7 @@ fn several_slots_emit_the_one_slot_program_warnings_and_errors() {
     );
     let serial = same_at_every_slot_count(&sources, "app.main", true);
     let error = serial.output.unwrap_err();
-    assert!(error.contains("app/n3.cljs"), "{error}");
+    assert!(error.replace('\\', "/").contains("app/n3.cljs"), "{error}");
 }
 
 #[test]

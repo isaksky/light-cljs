@@ -17,8 +17,9 @@ fn program(source: &str) -> Program {
 pub(crate) fn execute(js: &str) -> String {
     let node = std::env::var_os("NODE").unwrap_or_else(|| "node".into());
     // Large scripts (e.g. unoptimized multi-form programs near 1 MB) can
-    // exhaust macOS argv/stack space if passed via `--eval`; pipe via stdin.
-    let output = if js.len() > 131_072 {
+    // exhaust Windows CreateProcess (32 KiB) or macOS argv/stack limits if
+    // passed via `--eval`; pipe via stdin.
+    let output = if js.len() > 8_192 {
         let mut child = Command::new(node)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

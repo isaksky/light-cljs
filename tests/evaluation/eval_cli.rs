@@ -1296,10 +1296,11 @@ fn scripts_load_two_file_namespaces_and_reject_cross_half_duplicates() {
     );
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
+    let stderr_norm = stderr.replace('\\', "/");
     assert!(
-        stderr.contains("app.dup/x is defined in both halves:")
-            && stderr.contains("app/dup.cljc:2:")
-            && stderr.contains("app/dup.cljs:2:"),
+        stderr_norm.contains("app.dup/x is defined in both halves:")
+            && stderr_norm.contains("app/dup.cljc:2:")
+            && stderr_norm.contains("app/dup.cljs:2:"),
         "{stderr}"
     );
 }

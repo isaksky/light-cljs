@@ -92,7 +92,7 @@ fn edited_example(dir: &Path, view: &str) -> PathBuf {
     let root = dir.join("src");
     fs::create_dir_all(root.join("app")).unwrap();
     // The analyzer reports canonical source paths; `$TMPDIR` may sit behind a symlink.
-    let root = root.canonicalize().unwrap();
+    let root = light_cljs::canonical_path::canonicalize(&root).unwrap();
     for name in ["state", "macros", "view", "main"] {
         let file = format!("app/{name}.cljs");
         fs::copy(Path::new(EXAMPLE).join(&file), root.join(&file)).unwrap();
@@ -316,7 +316,7 @@ fn hooks_run_in_order_around_the_applied_units() {
     let root = dir.join("src");
     fs::create_dir_all(root.join("app")).unwrap();
     // The analyzer reports canonical source paths; `$TMPDIR` may sit behind a symlink.
-    let root = root.canonicalize().unwrap();
+    let root = light_cljs::canonical_path::canonicalize(&root).unwrap();
     fs::write(
         root.join("app/main.cljs"),
         r#"(ns app.main)
@@ -518,7 +518,7 @@ const listeners = new Set();
 globalThis.addEventListener = (type, listener) => { if (type === "error") listeners.add(listener); };
 globalThis.removeEventListener = (type, listener) => listeners.delete(listener);
 const index = process.argv[1];
-const name = file => file.slice(file.lastIndexOf("/") + 1);
+const name = file => file.slice(Math.max(file.lastIndexOf("/"), file.lastIndexOf("\\")) + 1);
 const scripts = [];
 let appended = 0;
 const run = () => {
@@ -751,7 +751,7 @@ fn unit_source_maps_point_node_stack_traces_at_the_sources() {
     let root = dir.join("src");
     fs::create_dir_all(root.join("app")).unwrap();
     // The analyzer reports canonical source paths; `$TMPDIR` may sit behind a symlink.
-    let root = root.canonicalize().unwrap();
+    let root = light_cljs::canonical_path::canonicalize(&root).unwrap();
     fs::write(
         root.join("app/util.cljs"),
         "(ns app.util)\n\n(defn check [x]\n  (when (neg? x)\n    (throw (js/Error. (str \"negative \" x))))\n  x)\n",
@@ -906,7 +906,7 @@ fn parallel_dev_build_matches_single_slot_byte_for_byte() {
     let root = dir.join("src");
     fs::create_dir_all(root.join("app")).unwrap();
     // The analyzer reports canonical source paths; `$TMPDIR` may sit behind a symlink.
-    let root = root.canonicalize().unwrap();
+    let root = light_cljs::canonical_path::canonicalize(&root).unwrap();
     // 40 namespaces so coarse batching creates multiple batches across 8 slots.
     let count = 40usize;
     fs::write(
@@ -1073,7 +1073,7 @@ fn parallel_dev_build_preserves_accepted_nesting() {
     let root = dir.join("src");
     fs::create_dir_all(root.join("app")).unwrap();
     // The analyzer reports canonical source paths; `$TMPDIR` may sit behind a symlink.
-    let root = root.canonicalize().unwrap();
+    let root = light_cljs::canonical_path::canonicalize(&root).unwrap();
     let deep_127 = format!("{}0{}", "(let* [] ".repeat(127), ")".repeat(127));
     let deep_126 = format!("{}42{}", "(let* [] ".repeat(126), ")".repeat(126));
     fs::write(
@@ -1128,7 +1128,7 @@ fn streaming_dev_build_propagates_namespace_write_errors() {
     let root = dir.join("src");
     fs::create_dir_all(root.join("app")).unwrap();
     // The analyzer reports canonical source paths; `$TMPDIR` may sit behind a symlink.
-    let root = root.canonicalize().unwrap();
+    let root = light_cljs::canonical_path::canonicalize(&root).unwrap();
     let count = 24usize;
     let mut requires = String::new();
     for i in 0..count {
@@ -1218,7 +1218,7 @@ fn dev_build_and_cached_warning_mode_avoid_single_unit_pool_ping_pong() {
     let root = dir.join("src");
     fs::create_dir_all(root.join("app")).unwrap();
     // The analyzer reports canonical source paths; `$TMPDIR` may sit behind a symlink.
-    let root = root.canonicalize().unwrap();
+    let root = light_cljs::canonical_path::canonicalize(&root).unwrap();
     let count = 8usize;
     let mut requires = String::new();
     let mut calls = String::new();
@@ -2057,12 +2057,12 @@ fn dev_build_two_file_source_maps_node_stacks_var_file_and_hooks() {
     assert_eq!(lines.len(), 3, "{stdout}");
     assert_eq!(lines[0], "CLJC_MARKER_TOKEN macro:LCLJS_MARKER_TOKEN");
     assert!(
-        lines[1].ends_with("app/two.cljc"),
+        lines[1].replace('\\', "/").ends_with("app/two.cljc"),
         "Var :file for cljc-val: {}",
         lines[1]
     );
     assert!(
-        lines[2].ends_with("app/two.lcljs"),
+        lines[2].replace('\\', "/").ends_with("app/two.lcljs"),
         "Var :file for lcljs-val: {}",
         lines[2]
     );
@@ -2087,9 +2087,10 @@ fn dev_build_two_file_source_maps_node_stacks_var_file_and_hooks() {
             .unwrap();
         assert!(stack_out.status.success(), "{stack_out:?}");
         let stack = String::from_utf8(stack_out.stdout).unwrap();
+        let stack_norm = stack.replace('\\', "/");
         let needle = format!("{expected_file}:{expected_line}:");
         assert!(
-            stack.contains(&needle),
+            stack_norm.contains(&needle),
             "expected Node mapped stack for {fn_name} to contain {needle:?}, got:\n{stack}"
         );
     }

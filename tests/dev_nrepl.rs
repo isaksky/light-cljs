@@ -1459,7 +1459,7 @@ fn nrepl_in_ns_load_file_lookup_and_reload_for_two_file_namespaces() {
     ));
     let cljc_def_file = text(cljc_def.get("info").unwrap(), "file");
     assert!(
-        cljc_def_file.ends_with("app/two.cljc"),
+        cljc_def_file.replace('\\', "/").ends_with("app/two.cljc"),
         "expected app/two.cljc, got {cljc_def_file}"
     );
 
