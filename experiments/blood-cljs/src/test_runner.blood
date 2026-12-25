@@ -41,6 +41,64 @@ pub enum RunOutcome {
     Unfinished
 }
 
+pub struct RunResult {
+    pub outcome: RunOutcome
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+}
+
+pub const TEST_STEP_LIMIT: i64 = 100000000
+
+pub fn write_if_changed(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let same = try {
+        let old = std.sys.Fs.read_text(path)?
+        old == text
+    } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed { .. } => false
+    }
+    if same {
+        return .Ok(())
+    }
+    match try std.path.parent(path) {
+        .Ok(parent) => {
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    std.sys.IoError { kind, .. } => return .Err("cannot create $parent: ${kind.message()}")
+                }
+            }
+        }
+        .Err(_) => ()
+    }
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot write $path: ${kind.message()}")
+    }
+    .Ok(())
+}
+
+pub fn run_script(js: str) -> Result<RunResult, str> {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let res = vm.eval_script(js, TEST_STEP_LIMIT)
+    let out = vm.take_stdout()
+    let err = vm.take_stderr()
+    match res.status {
+        .Returned => {
+            let g = vm.get_global(RESULT_GLOBAL)
+            let outcome: RunOutcome = if bbp.vm.value.is_bool(g) {
+                if bbp.vm.value.flag(g) { .Passed } else { .Failed }
+            } else {
+                .Unfinished
+            }
+            .Ok(RunResult { outcome, stdout: move out, stderr: move err })
+        }
+        .Thrown => {
+            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, res.value)
+            .Err(move msg)
+        }
+        .Faulted => .Err("VM fault: ${res.fault}")
+    }
+}
+
 pub struct TestBuild {
     pub target: TestTarget
     pub roots: Vec<str>

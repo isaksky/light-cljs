@@ -947,13 +947,23 @@ priv fn add_form_expansion(
     datum: DatumId,
     original: Form,
     originals: Map<u64, FormId>,
+    use_orig_map: bool,
+    orig_map: Map<u64, u64>,
     macro_name: Name,
     mut nodes: Vec<FormNode>,
     mut values: Vec<DatumId>,
     mut spans: Vec<SpanRef>
 ) -> FormId {
     let fallback_span = original.spans[original.root.index]
-    let (span, origin): (SpanRef, Origin) = match originals.get_view(datum.index) {
+    let matched_fid: Option<FormId> = if use_orig_map {
+        match orig_map.get_view(datum.index) {
+            .Some(orig_did) => originals.lookup(orig_did)
+            .None => .None
+        }
+    } else {
+        originals.lookup(datum.index)
+    }
+    let (span, origin): (SpanRef, Origin) = match matched_fid {
         .Some(orig_fid) => (original.spans[orig_fid.index], original.nodes[orig_fid.index].origin.clone())
         .None => (fallback_span, .MacroExpansion(macro_name.clone()))
     }
@@ -961,39 +971,39 @@ priv fn add_form_expansion(
         .List(cs) => {
             let fids: Vec<FormId> = Vec.with_capacity(cs.len())
             for i in 0..cs.len() {
-                fids.push(add_form_expansion(arena, cs[i], original, originals, macro_name, mut nodes, mut values, mut spans))
+                fids.push(add_form_expansion(arena, cs[i], original, originals, use_orig_map, orig_map, macro_name, mut nodes, mut values, mut spans))
             }
             .List(move fids)
         }
         .Vector(cs) => {
             let fids: Vec<FormId> = Vec.with_capacity(cs.len())
             for i in 0..cs.len() {
-                fids.push(add_form_expansion(arena, cs[i], original, originals, macro_name, mut nodes, mut values, mut spans))
+                fids.push(add_form_expansion(arena, cs[i], original, originals, use_orig_map, orig_map, macro_name, mut nodes, mut values, mut spans))
             }
             .Vector(move fids)
         }
         .Map(cs) => {
             let fids: Vec<FormId> = Vec.with_capacity(cs.len())
             for i in 0..cs.len() {
-                fids.push(add_form_expansion(arena, cs[i], original, originals, macro_name, mut nodes, mut values, mut spans))
+                fids.push(add_form_expansion(arena, cs[i], original, originals, use_orig_map, orig_map, macro_name, mut nodes, mut values, mut spans))
             }
             .Map(move fids)
         }
         .Set(cs) => {
             let fids: Vec<FormId> = Vec.with_capacity(cs.len())
             for i in 0..cs.len() {
-                fids.push(add_form_expansion(arena, cs[i], original, originals, macro_name, mut nodes, mut values, mut spans))
+                fids.push(add_form_expansion(arena, cs[i], original, originals, use_orig_map, orig_map, macro_name, mut nodes, mut values, mut spans))
             }
             .Set(move fids)
         }
         _ => .Scalar
     }
     let meta: Option<FormId> = match arena.metadata(datum) {
-        .Some(m) => .Some(add_form_expansion(arena, m, original, originals, macro_name, mut nodes, mut values, mut spans))
+        .Some(m) => .Some(add_form_expansion(arena, m, original, originals, use_orig_map, orig_map, macro_name, mut nodes, mut values, mut spans))
         .None => .None
     }
     let payload: Option<FormId> = match arena.compiler_literal_data(datum) {
-        .Some(p) => .Some(add_form_expansion(arena, p, original, originals, macro_name, mut nodes, mut values, mut spans))
+        .Some(p) => .Some(add_form_expansion(arena, p, original, originals, use_orig_map, orig_map, macro_name, mut nodes, mut values, mut spans))
         .None => .None
     }
     let id = FormId { index: nodes.len() }
@@ -1009,7 +1019,34 @@ pub fn Form.from_expansion(move arena: DatumArena, datum: DatumId, original: For
     let nodes: Vec<FormNode> = []
     let values: Vec<DatumId> = []
     let spans: Vec<SpanRef> = []
-    let root = add_form_expansion(arena, datum, original, originals, macro_name, mut nodes, mut values, mut spans)
+    let empty_orig: Map<u64, u64> = Map.new()
+    let root = add_form_expansion(arena, datum, original, originals, false, empty_orig, macro_name, mut nodes, mut values, mut spans)
+    let exps: Vec<ExpansionOrigin> = Vec.with_capacity(original.expansions.len() + 1)
+    for i in 0..original.expansions.len() {
+        exps.push(original.expansions[i].clone())
+    }
+    exps.push(ExpansionOrigin {
+        macro_name: macro_name.clone(),
+        call: original.spans[original.root.index],
+        definition: .None,
+        helpers: []
+    })
+    Form { arena: move arena, nodes, data: values, spans, expansions: exps, root }
+}
+
+pub fn Form.from_bridge_expansion(
+    move arena: DatumArena,
+    datum: DatumId,
+    original: Form,
+    macro_name: Name,
+    orig_map: Map<u64, u64>
+) -> Form {
+    let originals: Map<u64, FormId> = Map.new()
+    collect_originals(original, original.root, mut originals)
+    let nodes: Vec<FormNode> = []
+    let values: Vec<DatumId> = []
+    let spans: Vec<SpanRef> = []
+    let root = add_form_expansion(arena, datum, original, originals, true, orig_map, macro_name, mut nodes, mut values, mut spans)
     let exps: Vec<ExpansionOrigin> = Vec.with_capacity(original.expansions.len() + 1)
     for i in 0..original.expansions.len() {
         exps.push(original.expansions[i].clone())

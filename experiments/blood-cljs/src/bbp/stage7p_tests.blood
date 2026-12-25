@@ -16,9 +16,10 @@ test "stage7p MacroHost datum_to_vm_desc roundtrip" {
     let v_id = a.with_meta(a.vector([k_sym, k_kw, s_id, i_id, f_id, b_id, n_id, rx_id]), meta_id) ?? a.nil()
     let root_id = a.list([v_id, a.set([i_id])])
 
-    let vm_v = light_cljs.macro_host.datum_to_vm_desc(mut h, a, root_id)
+    let vm_v = light_cljs.macro_host.datum_to_vm_desc(mut h, a, root_id, false)
     let a2 = light_cljs.compiler_data.DatumArena.new()
-    let .Ok(out_id) = light_cljs.macro_host.vm_desc_to_datum(h, vm_v, mut a2) else {
+    let orig_map: Map<u64, u64> = Map.new()
+    let .Ok(out_id) = light_cljs.macro_host.vm_desc_to_datum(h, vm_v, mut a2, mut orig_map) else {
         assert false
         return
     }

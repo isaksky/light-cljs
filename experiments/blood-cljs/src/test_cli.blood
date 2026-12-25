@@ -191,7 +191,275 @@ pub fn parse_args(args: [str]) -> Result<TestCliOptions, str> {
     .Ok(move opts)
 }
 
-pub fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+priv fn deps_flag_of(opts: TestCliOptions) -> Result<light_cljs.source_deps.DepsFlag, str> {
+    let df = if opts.deps_file.is_some() {
+        light_cljs.source_deps.DepsFlag.unset()
+    } else {
+        match opts.deps_mode {
+            .Default => light_cljs.source_deps.DepsFlag.unset()
+            .Enabled => light_cljs.source_deps.DepsFlag.enabled()
+            .Disabled => light_cljs.source_deps.DepsFlag.disabled()
+        }
+    }
+    if opts.deps_file is .Some(p) {
+        let idx: u64 = 0
+        let arr: Vec<str> = [p.clone()]
+        let r = try df.accept("--deps-file", arr.view_of(), mut idx)
+        if r is .Err(err) { return .Err(err.msg) }
+    }
+    for i in 0..opts.deps_aliases.len() {
+        let idx: u64 = 0
+        let arr: Vec<str> = [opts.deps_aliases[i].clone()]
+        let r = try df.accept("--deps-alias", arr.view_of(), mut idx)
+        if r is .Err(err) { return .Err(err.msg) }
+    }
+    .Ok(move df)
+}
+
+priv fn join_str_vec(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(items[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn configured_from(
+    path: str,
+    mut opts: TestCliOptions,
+    deps_flag: light_cljs.source_deps.DepsFlag
+) -> Result<(str, Vec<str>), str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let cf = light_cljs.config_file.ConfigFile.read(path, { nm => std.sys.Env.var(nm) }) catch {
+        err => return .Err(err.format())
+    }
+    let project_roots: Vec<str> = []
+    if cf.setting(.SourcePaths) is .Some(sv) {
+        match sv.kind {
+            .Vector(vs) | .Set(vs) => {
+                for i in 0..vs.len() {
+                    if vs[i].as_str() is .Some(root) {
+                        project_roots.push(cf.resolve(root))
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    let deps_config = cf.deps_config()
+    let activation = light_cljs.source_deps.select_activation(deps_config, deps_flag, cf.project)
+    let (merged_roots, _) = match try light_cljs.source_deps.resolve_and_merge_roots(project_roots.view_of(), activation) {
+        .Ok(pair) => move pair
+        .Err(err) => return .Err(err.format())
+    }
+    if merged_roots.is_empty() {
+        if deps_flag.is_disabled() && deps_config.enabled {
+            return .Err("no source paths: --no-deps disabled :deps and $path gives no :source-paths")
+        }
+        match activation {
+            .Manifest { manifest, .. } => {
+                return .Err("$path gives no :source-paths and $manifest resolved no source paths")
+            }
+            .Off => return .Err("$path gives no :source-paths")
+        }
+    }
+    if cf.setting(.CacheBlockers) is .Some(bv) {
+        match bv.kind {
+            .Vector(vs) | .Set(vs) => {
+                for i in 0..vs.len() {
+                    match vs[i].kind {
+                        .Symbol(nm) => {
+                            if !opts.cache_blockers.contains(nm) {
+                                opts.cache_blockers.push(nm.clone())
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    if opts.cache_retention.is_none() {
+        if cf.setting(.CacheRetention) is .Some(rv) {
+            match rv.kind {
+                .Number { text, .. } => {
+                    let parsed: Option<u64> = try std.num.parse_u64(text)
+                    if parsed is .Some(n) {
+                        opts.cache_retention = .Some(n)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    let raw_cache_root: str = match cf.setting(.CacheRoot) {
+        .Some(cv) => cv.as_str() ?? ".light-cljs"
+        .None => ".light-cljs"
+    }
+    let cache_root = cf.resolve(raw_cache_root)
+    if !opts.no_cache && opts.cache_dir.is_none() {
+        opts.cache_dir = .Some(std.path.join(cache_root, "cache"))
+    }
+    std.sys.Stdio.eprintln("light-cljs - config: $path")
+    .Ok((move cache_root, move merged_roots))
+}
+
+priv fn write_bytes(bytes: [u8], is_err: bool) -> Result<(), str> needs { std.sys.Stdio } {
+    if bytes.is_empty() { return .Ok(()) }
+    if is_err {
+        std.sys.Stdio.write_err_bytes(bytes) catch {
+            std.sys.IoError { kind, .. } => return .Err("stderr write failed: ${kind.message()}")
+        }
+    } else {
+        std.sys.Stdio.write_out(bytes) catch {
+            std.sys.IoError { kind, .. } => return .Err("stdout write failed: ${kind.message()}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    let deps_flag = match deps_flag_of(opts) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(move e)
+    }
+    let (cache_root, roots): (str, Vec<str>) = if !opts.roots.is_empty() {
+        let cur: Vec<str> = []
+        for i in 0..opts.roots.len() {
+            cur.push(opts.roots[i].clone())
+        }
+        let eff: Vec<str> = if deps_flag.is_enabled_explicitly() {
+            let cwd = std.sys.Fs.resolve(".") catch {
+                std.sys.IoError { kind, .. } => return .Err(light_cljs.config_file.format_io_kind(kind))
+            }
+            let activation = light_cljs.source_deps.select_activation(
+                light_cljs.config_file.DepsConfig.disabled(), deps_flag, cwd
+            )
+            let (merged, _) = match try light_cljs.source_deps.resolve_and_merge_roots(cur.view_of(), activation) {
+                .Ok(pair) => move pair
+                .Err(err) => return .Err(err.format())
+            }
+            move merged
+        } else {
+            move cur
+        }
+        (".light-cljs", move eff)
+    } else {
+        let start = std.sys.Fs.resolve(".") catch {
+            std.sys.IoError { kind, .. } => return .Err(light_cljs.config_file.format_io_kind(kind))
+        }
+        if light_cljs.config_file.ConfigFile.discover(start) is .Some(cfg_path) {
+            match configured_from(cfg_path, mut opts, deps_flag) {
+                .Ok(pair) => move pair
+                .Err(e) => return .Err(move e)
+            }
+        } else if deps_flag.is_enabled_explicitly() {
+            let activation = light_cljs.source_deps.select_activation(
+                light_cljs.config_file.DepsConfig.disabled(), deps_flag, start
+            )
+            let empty_roots: Vec<str> = []
+            let (merged, _) = match try light_cljs.source_deps.resolve_and_merge_roots(empty_roots.view_of(), activation) {
+                .Ok(pair) => move pair
+                .Err(err) => return .Err(err.format())
+            }
+            if merged.is_empty() {
+                return .Err("no source paths resolved from deps.edn; pass --source-paths DIR or add :paths / :deps")
+            }
+            (".light-cljs", move merged)
+        } else {
+            return .Err("test requires --source-paths DIR or a ${light_cljs.config_file.FILE_NAME} with :source-paths in $start or a parent directory (or --deps with deps.edn)")
+        }
+    }
+    let namespaces = light_cljs.test_runner.test_namespaces(
+        roots.view_of(), opts.names.view_of(), opts.ns_regexp
+    ) catch {
+        light_cljs.test_runner.TestRunnerError { msg } => {
+            if opts.ns_regexp.is_some() && msg.starts_with("invalid regular expression") {
+                return .Err("--ns-regexp: $msg")
+            }
+            return .Err(move msg)
+        }
+    }
+    if namespaces.is_empty() {
+        let pat: str = match opts.ns_regexp {
+            .Some(p) => p.clone()
+            .None => light_cljs.test_runner.DEFAULT_NS_REGEXP
+        }
+        return .Err("no test namespaces match $pat under the source roots ${join_str_vec(roots.view_of(), ", ")}")
+    }
+    let runner_root = std.path.join(cache_root, "test-runner")
+    let srcs = light_cljs.test_runner.runner_sources(namespaces.view_of())
+    for i in 0..srcs.len() {
+        let full = std.path.join(runner_root, srcs[i].0)
+        match light_cljs.test_runner.write_if_changed(full, srcs[i].1) {
+            .Ok(_) => ()
+            .Err(e) => return .Err(move e)
+        }
+    }
+    roots.push(move runner_root)
+    let m = light_cljs.module.Module {
+        entries: [light_cljs.test_runner.RUNNER_NAMESPACE]
+        has_init_fn: false
+        init_fn: ""
+        exports: []
+    }
+    let slots = match opts.jobs {
+        .Some(n) => light_cljs.scheduler.Slots.new(n) ?? light_cljs.scheduler.SLOTS_ONE
+        .None => light_cljs.scheduler.SLOTS_ONE
+    }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots
+        assertions_enabled: !opts.elide_asserts
+        scope_override: .None
+    }
+    let compiled_res: Result<light_cljs.compiler.CompiledProgram, light_cljs.compiler.NamespaceCompileError> = if !opts.no_cache && opts.cache_dir is .Some(cdir) {
+        let ret = light_cljs.artifact_store.Retention.default_retention()
+        if opts.cache_retention is .Some(n) {
+            ret.per_namespace = n
+        }
+        let bs: Vec<str> = []
+        for bi in 0..opts.cache_blockers.len() {
+            bs.push(opts.cache_blockers[bi].clone())
+        }
+        let copts = light_cljs.compile_cache.CacheOptions {
+            dir: cdir.clone()
+            blockers: move bs
+            retention: ret
+        }
+        match try light_cljs.compiler.analyze_module_from_roots_cached(m, roots.view_of(), cfg, copts) {
+            .Ok(cc) => .Ok(move cc.compiled)
+            .Err(err) => .Err(move err)
+        }
+    } else {
+        try light_cljs.compiler.analyze_module_from_roots(m, roots.view_of(), cfg)
+    }
+    let compiled = match move compiled_res {
+        .Ok(c) => move c
+        .Err(err) => return .Err(err.format())
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prepared = light_cljs.application.prepare_owned_application_ctx(
+        move compiled.program,
+        light_cljs.application.ApplicationOptions.new(.Prepare),
+        ctx
+    )
+    let js = prepared.emit_js_ctx(ctx)
+    let run_res = match light_cljs.test_runner.run_script(js) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(move e)
+    }
+    write_bytes(run_res.stdout.view_of(), false)?
+    write_bytes(run_res.stderr.view_of(), true)?
+    match run_res.outcome {
+        .Passed => .Ok(0)
+        .Failed => .Err("tests failed")
+        .Unfinished => .Err("the test run did not finish: a test waits on something other than a promise, such as a timer, a DOM event or a Node API, which the embedded JavaScript engine does not have; run such tests in a Node or browser build")
+    }
+}
+
+pub fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
     let rest: Vec<str> = []
     for i in 1..args.len() {
         rest.push(args[i].clone())
@@ -209,11 +477,16 @@ pub fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
                     std.sys.IoError { .. } => 1
                 }
             }
-            std.sys.Stdio.eprintln("light-cljs test execution requires the full Blood JS runtime (Stage 7H+)")
-            2
+            match execute_test_cli(mut opts) {
+                .Ok(code) => code
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("light-cljs: $msg")
+                    1
+                }
+            }
         }
         .Err(msg) => {
-            std.sys.Stdio.eprintln(msg)
+            std.sys.Stdio.eprintln("light-cljs: $msg")
             1
         }
     }

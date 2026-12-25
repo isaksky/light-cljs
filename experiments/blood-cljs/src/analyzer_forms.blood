@@ -516,24 +516,39 @@ priv fn an_intrinsic_form(
                 a.macro_depth -= 1
                 a.top_level = prev_top
                 let expr = res?
+                if prev_top {
+                    let _ = a.macro_host.side_effect_exprs.insert(expr.index)
+                }
                 .Some(an_catalog_bundle(mut a, id, expr)?)
             } else { .None }
         }
         "defprotocol" => {
             let expr = an_defprotocol_form(mut a, id, args, context)?
+            if a.top_level {
+                let _ = a.macro_host.side_effect_exprs.insert(expr.index)
+            }
             .Some(an_catalog_bundle(mut a, id, expr)?)
         }
         "extend-type" => {
             let expr = an_extend_type_form(mut a, id, args, context)?
+            if a.top_level {
+                let _ = a.macro_host.side_effect_exprs.insert(expr.index)
+            }
             .Some(an_catalog_bundle(mut a, id, expr)?)
         }
         "extend-protocol" => {
             let expr = an_extend_protocol_form(mut a, id, args, context)?
+            if a.top_level {
+                let _ = a.macro_host.side_effect_exprs.insert(expr.index)
+            }
             .Some(an_catalog_bundle(mut a, id, expr)?)
         }
         "specify!" | "specify" => .Some(an_specify_form(mut a, id, args, context, op_name == "specify")?),
         "deftype" | "defrecord" => {
             let expr = an_type_form(mut a, id, args, context, intrinsic == "defrecord")?
+            if a.top_level {
+                let _ = a.macro_host.side_effect_exprs.insert(expr.index)
+            }
             .Some(an_catalog_bundle(mut a, id, expr)?)
         }
         "assert" => .Some(an_assert_form(mut a, id, args, context)?),
@@ -791,7 +806,8 @@ priv fn an_resolve_user_macro(a: Analyzer, op_name: str) -> Option<(str, str)> {
 }
 
 priv fn an_build_macro_env(
-    a: Analyzer
+    mut a: Analyzer
+    call_sp: light_cljs.tokenizer.Span
     context: light_cljs.ir.ExprContext
 ) -> (light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId) {
     let arena = light_cljs.compiler_data.DatumArena.new()
@@ -814,10 +830,28 @@ priv fn an_build_macro_env(
     }
     let locals_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "locals"))
     let locals_m = arena.map(move local_pairs)
+    let seen_reqs: Set<str> = Set.new()
+    let req_pairs: Vec<light_cljs.compiler_data.DatumId> = []
+    for ai in 0..a.aliases.len() {
+        let ap = a.aliases[ai]
+        if seen_reqs.insert(ap.alias.clone()) {
+            req_pairs.push(arena.symbol(light_cljs.compiler_data.Name.new(.None, ap.alias)))
+            req_pairs.push(arena.symbol(light_cljs.compiler_data.Name.new(.None, ap.target)))
+        }
+    }
+    for ri in 0..a.r#requires.len() {
+        let rn = a.r#requires[ri]
+        if seen_reqs.insert(rn.clone()) {
+            req_pairs.push(arena.symbol(light_cljs.compiler_data.Name.new(.None, rn)))
+            req_pairs.push(arena.symbol(light_cljs.compiler_data.Name.new(.None, rn)))
+        }
+    }
+    let reqs_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "requires"))
+    let reqs_m = arena.map(move req_pairs)
     let ns_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "ns"))
     let name_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "name"))
     let ns_sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, a.ns))
-    let ns_m = arena.map([name_k, ns_sym])
+    let ns_m = arena.map([name_k, ns_sym, reqs_k, reqs_m])
     let ctx_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "context"))
     let ctx_name = match context {
         .Value => "expr"
@@ -825,7 +859,41 @@ priv fn an_build_macro_env(
         .Return => "return"
     }
     let ctx_v = arena.keyword(light_cljs.compiler_data.Name.new(.None, ctx_name))
-    let env_id = arena.map([locals_k, locals_m, ns_k, ns_m, ctx_k, ctx_v])
+    let (ln, col) = an_source_line_column(mut a, call_sp.start) ?? (1, 1)
+    let file_str = a.resolution.source_name.clone() ?? a.ns.clone()
+    let file_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "file"))
+    let file_v = arena.string(light_cljs.compiler_data.utf8_to_utf16(file_str))
+    let line_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "line"))
+    let line_v = arena.integer(ln.to_i64())
+    let col_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "column"))
+    let col_v = arena.integer(col.to_i64())
+    let refer_vecs: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(a.resolution.refers.len())
+    for i in 0..a.resolution.refers.len() {
+        let rf = a.resolution.refers[i]
+        let s0 = arena.string(light_cljs.compiler_data.utf8_to_utf16(rf.local))
+        let s1 = arena.string(light_cljs.compiler_data.utf8_to_utf16(rf.ns))
+        let s2 = arena.string(light_cljs.compiler_data.utf8_to_utf16(rf.original))
+        refer_vecs.push(arena.vector([s0, s1, s2]))
+    }
+    let excl_vecs: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(a.resolution.excludes.len())
+    for i in 0..a.resolution.excludes.len() {
+        excl_vecs.push(arena.string(light_cljs.compiler_data.utf8_to_utf16(a.resolution.excludes[i])))
+    }
+    let rctx_k = arena.keyword(light_cljs.compiler_data.Name.new(.Some("light-cljs"), "reader-context"))
+    let refers_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "refers"))
+    let refers_v = arena.vector(move refer_vecs)
+    let excl_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "excludes"))
+    let excl_v = arena.vector(move excl_vecs)
+    let rctx_m = arena.map([refers_k, refers_v, excl_k, excl_v])
+    let env_id = arena.map([
+        locals_k, locals_m,
+        ns_k, ns_m,
+        ctx_k, ctx_v,
+        file_k, file_v,
+        line_k, line_v,
+        col_k, col_v,
+        rctx_k, rctx_m
+    ])
     (move arena, env_id)
 }
 
@@ -935,7 +1003,7 @@ priv fn an_expand_quoted_source(
                     .Err(le) => fail le.error
                 }
             }
-            let (env_arena, env_id) = an_build_macro_env(a, .Value)
+            let (env_arena, env_id) = an_build_macro_env(mut a, sp, .Value)
             match a.macro_host.expand_macro("$m_ns/$m_name", a.program, cur, env_arena, env_id) {
                 .Ok(exp) => .Some(move exp)
                 .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $hname: $msg"), span: sp }
@@ -1030,7 +1098,7 @@ priv fn an_expand_macro(
             .Ok(f) => f
             .Err(e) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: ${e.message}"), span: call_sp }
         }
-        let (env_arena, env_id) = an_build_macro_env(a, context)
+        let (env_arena, env_id) = an_build_macro_env(mut a, call_sp, context)
         let expanded = match a.macro_host.expand_macro("$m_ns/$m_name", a.program, form, env_arena, env_id) {
             .Ok(f) => move f
             .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: $msg"), span: call_sp }

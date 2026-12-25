@@ -54,8 +54,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 7O | Full 929 KB `dev_runtime_source()` boot on `SessionVm` + live interactive `light_cljs repl` | Done | `repl_session` + 5 ext + `stage7o_tests` + `stage7o_cli` | 895 new + 870 net ext | ~1,500+ (`repl_session`/builtins) | 2 suites (`boot` 2/131 B, `cli-repl` 3/382 B) | 0 | `aa4878def` |
 | 7P | Pure-Blood compile-time `MacroHost` for user `defmacro`s + `macroexpand-1` quote wrapping | Done | `macro_host` + 7 ext + `stage7p_tests` + `stage7p_cli` | 587 new + 240 net ext | ~1,200+ (`macro_host`/user macros) | 1 suite (`cli-macros` 10/178 B) | 0 | `60663d8ed` |
 | 6O-1 | `artifact_capture` + `artifact_install` (two-phase transactional + `bodies` + `InstallMode`) | Done | 2 core + 2 ext + `stage6o1_tests` + `stage6o1_cli` | 3,081 new + 79 net ext | 4,379 (`artifact_capture` + `artifact_install`) | 3 suites (`roundtrip-e2e` 50,520 B, `blood-art-in-rust` 2/2, `rust-art-in-blood` 50,520 B) | 0 | `b14a52dd0` |
-| 6O-2 | `compile_cache` (serial persistent cache + live `--cache-dir`/`--no-cache`/`--cache-blocker`/`--cache-retention`) | Done | 1 core + 3 ext + `stage6o2_tests` + `stage6o2_cli` | 869 new + 430 net ext | ~1,300 (serial cache subset) | 2 suites (`cli-cache` 4 modes/50,178 B, `cli-edit` 50,178 B) | 0 | (this commit) |
-| 6P+ | Live `light_cljs test`, `parallel_top_level`, `compilation_session`, GC, snapshot, direct session | Pending | 61 / 116 | 0 | ~77,960 | — | — | — |
+| 6O-2 | `compile_cache` (serial persistent cache + live `--cache-dir`/`--no-cache`/`--cache-blocker`/`--cache-retention`) | Done | 1 core + 3 ext + `stage6o2_tests` + `stage6o2_cli` | 869 new + 430 net ext | ~1,300 (serial cache subset) | 2 suites (`cli-cache` 4 modes/50,178 B, `cli-edit` 50,178 B) | 0 | `780b407ec` |
+| 6P | Live pure-Blood `light_cljs test`, `lightCljsBuild` services, `defmulti`/`defmethod` sync, tracked `MacroHost` spans | Done | 7 ext + `stage6p_tests` + `stage6p_oracle.bb` | 109 new + 669 net ext | ~900 (`test_cli`/bridge/span subset) | 1 suite (`cli-test` 8 cases, 658 B) | 0 | (this commit) |
+| 7Q+ | `Promise`/microtasks/`async`/`await`/`^:async deftest`, `parallel_top_level`, `compilation_session`, GC, snapshot, direct session | Pending | 60 / 116 | 0 | ~77,060 | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -153,6 +154,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7P | `macro-50x` (50 user `defmacro` invocations -> `:advanced` JS -> `eval_js`, 1 iter) | 120.947 ms | **39.442 ms** | 0.33× (`checksum=3725`) |
 | 6O-1 | `artifact-decode-install` (2 `LCLJSART` v16 files × 20 rounds; Blood=decode+install, Rust=decode only) | 4.848 ms | **0.592 ms** | 0.12× (incl. Blood install; `checksum=5700`) |
 | 6O-2 | `cache-cold` / `cache-warm` (8-ns project; Blood in-proc vs Rust CLI w/ spawn) | 3.661 ms / **1.004 ms** | 10.313 ms / 3.849 ms | **3.65× warm speedup** (Blood internal; `checksum=22`) |
+| 6P | `test-cold` / `test-warm` (3-ns `cljs.test` CLI end-to-end incl. spawn) | 326.497 ms / 285.585 ms | **143.146 ms** / **109.013 ms** | 0.44× / 0.38× (0 diffs) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -1251,7 +1253,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 - **Regressions**: `stage6h3_oracle.bb` **PASS** (`errors` 16/582 B, `synthetic` 9/709 B raw=2,661 B, `real-cache` 3/3 byte-for-byte, 0 diffs); `stage6b_oracle.bb` **PASS** (`suite` 96/96, `projects` 99/99, `cli` 22/22, 0 diffs; **`--jobs 1`: 374.608 ms vs 466.048 ms / 1.24× faster**, **`--jobs 4`: 378.670 ms vs 506.978 ms / 1.34× faster**).
 - **Benchmark**: `artifact-decode-install` Blood **4.848 ms** (decode+install) vs Rust **0.592 ms** (decode only), `checksum=5700`.
 
-## Stage 6O-2 Details & Verification
+## Stage 6O-2 Details & Verification (`780b407ec`)
 
 - **Files** (869 new Blood LOC + 430 net ext (`-4`) + 101 `bb`): `src/compile_cache.blood` (537: `CacheOptions`, `LookupOutcome`, `CompileCache.{open,lookup_namespace,record_hit,install_refused,publish_namespace,finish}`), `src/compiler.blood` (`CachedCompileResult`, `append_loader_source`, `tree_has_defmacro`, `file_has_defmacro`, `analyze_entry_with_backend_cached`, `analyze_module_from_roots_cached`; `CompileConfig` left `@derive(Copy)` and untouched), `src/compile_cli.blood` (wired `--cache-dir`, `--no-cache`, `--cache-blocker`, `--cache-retention`), `src/cli.blood` (wired `stage6o2-` under `Clock.Live` + `PoolTasks`), `src/stage6o2_tests.blood` (215: cold/warm/partial-leaf-edit, `--cache-blocker` propagation, corrupt-object recovery & healing), `src/stage6o2_cli.blood` (117), `scripts/stage6o2_oracle.bb` (101). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Fixes during verification**: Resolved `Mismatch.Inconsistent`, `reason.clone()`, `compiled_res` annotation, `tmp.path()`/`tmp.close_quiet()`, and 2 `[lower] BorrowedWrite` errors (`let cands_res = ...; match move cands_res`, `move artifact_res` param on `publish_namespace`).
@@ -1265,6 +1267,19 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 - **Regressions**: `stage6o1_oracle.bb` **PASS** (3/3, 0 diffs; `artifact-decode-install` 4.777 ms vs 0.568 ms); `stage6b_oracle.bb` **PASS** (`suite` 96/96, `projects` 99/99, `cli` 22/22, 0 diffs; **`--jobs 1`: 388.391 ms vs 471.113 ms / 1.21× faster**, **`--jobs 4`: 395.543 ms vs 512.649 ms / 1.30× faster**).
 - **Benchmark (8-ns project)**: Blood `cache-cold` **3.661 ms**, `cache-warm` **1.004 ms** (**3.65× warm speedup**, `checksum=22`); Rust CLI (incl. process spawn) `cold+emit=10.313 ms`, `warm+emit=3.849 ms`.
 
+## Stage 6P Details & Verification
+
+- **Files** (109 new Blood LOC + 730 insertions / 61 deletions across 7 modified Blood files + 107 `bb`): `src/test_runner.blood` (`RunResult`, `TEST_STEP_LIMIT`, `write_if_changed`, `run_script` on `SessionVm`), `src/test_cli.blood` (`deps_flag_of`, `configured_from`, `write_bytes`, `execute_test_cli`, Rust-matching `light-cljs: ...` errors), `src/macro_host.blood` (`format_vm_err` fallback, `globalThis.lightCljsBuild` w/ `config`/`classify`/`dependOn`/stubs, `coreKinds` from `core_public_bindings()`, `progKinds`, `side_effect_exprs` + `is_ready_side_effect` + `record_do_kinds`, `WeakMap`-backed tag `12` identity tracking in `datum_to_vm_desc`/`vm_desc_to_datum`), `src/analyzer_forms.blood` (`defmulti`/`defmethod`/`defprotocol`/`extend-type`/`extend-protocol`/`deftype`/`defrecord` in `side_effect_exprs`, full `&env` metadata `:ns {:name :requires}`, `:file`, `:line`, `:column`, `:light-cljs/reader-context {:refers :excludes}`), `src/compiler_data.blood` (`Form.from_bridge_expansion`), `src/bbp/stage7p_tests.blood` (updated `datum_to_vm_desc`/`vm_desc_to_datum` signature), `src/cli.blood` (`Libc`/`SystemProcess`/`Clock.Live`/`PoolTasks` for `test`), `src/stage6p_tests.blood` (109: passing & failing `cljs.test` suites + `write_if_changed`), `scripts/stage6p_oracle.bb` (107: 8 CLI parity cases vs `target/release/light-cljs test` + cold/warm bench). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Fixes during verification**: Resolved `moved_read_param` & missing `Libc`/`Process` wiring; fixed `format_vm_err` empty message on ordinary JS exceptions; fixed missing `globalThis.lightCljsBuild` & `defmulti`/`defmethod` `.Do` bundle syncing in `MacroHost`; fixed cross-arena `DatumId` span collisions in `Form.from_expansion` via tag `12` `WeakMap` tracking + `Form.from_bridge_expansion` (fixed `fail-suite` col 21 -> exact col 17!); folded tracked params into public `datum_to_vm_desc`/`vm_desc_to_datum` (0 `unwired_export`); fixed 2 `empty_catch_swallow` warnings in `test_cli.blood::write_bytes`.
+- **Checks**: `blood check --all-errors` ok, `blood test` 206/206 passed (50 executed, 156 cached), `blood lint` 0 findings, `blood build light_cljs.cli.main -o target/blood_cljs` ok, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum tag-remap traps)**:
+  - `light_cljs.test_runner.run_script`: inlined (0 standalone fns, 0 traps).
+  - `light_cljs.test_cli.run_test_cli`: 1,024 B / 274 insns / frame=896 B / spills=12 / traps=1.
+  - `light_cljs.macro_host.MacroHost.sync_definitions`: 4,480 B / 1,124 insns / frame=864 B / spills=94 / traps=1.
+- **Oracle (`stage6p_oracle.bb`)**: **PASS `cli-test` 8 cases, 658 B, 0 diffs** (`pass-suite`, `fail-suite`, `explicit-ns`, `ns-regexp`, `no-match-err`, `config-edn`, `cached-cold`, `cached-warm` — byte-for-byte vs `target/release/light-cljs test`).
+- **Regressions**: `stage7p_oracle.bb` **PASS** (`cli-macros` 10/178 B, 0 diffs; `macro-50x` 107.994 ms vs 39.009 ms / 0.36×); `stage6l_oracle.bb` **PASS** (`test-help` 29/1,908 B, `smoke` 3/158 B, `rust-unit`); `stage6j_oracle.bb` **PASS** (6/6 suites, 0 diffs; `test-runner-match` **0.372 ms** vs 43.703 ms / **117.48× faster**); `stage6o2_oracle.bb` **PASS** (`cli-cache` 4 modes/50,178 B, `cli-edit` 50,178 B, 0 diffs; `cache-cold` 3.626 ms, `cache-warm` 1.003 ms).
+- **Benchmark (3-ns `cljs.test` CLI end-to-end incl. spawn)**: `test-cold` Blood 326.497 ms vs Rust 143.146 ms (0.44×); `test-warm` Blood 285.585 ms vs Rust 109.013 ms (0.38×). Note: sync `cljs.test` suites run cleanly; `Promise`/microtask/`^:async deftest` support is next in Stage 7Q.
+
 ## Remaining Work
 
-- Stage 6P+: live `light_cljs test`, `parallel_top_level`, `compilation_session`, dev watch/server, GC, snapshot, direct session; remaining `crates/bbp-vm` (~78k Rust LOC).
+- Stage 7Q+: `Promise`/microtasks/`async`/`await`/`^:async deftest`, `parallel_top_level`, `compilation_session`, dev watch/server, GC, snapshot, direct session; remaining `crates/bbp-vm` (~77k Rust LOC).
