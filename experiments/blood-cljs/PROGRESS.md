@@ -60,8 +60,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 7R | Pure-Blood generators, TypedArrays, `ArrayBuffer.isView`, and CLI `Promise` job draining | Done | 5 ext + `stage7r_tests` + `stage7r_cli` + `stage7r_oracle.bb` + `blood_stage7r_oracle.rs` | 143 new + 1,105 net ext | ~1,300 (Generator/TypedArray subset) | 2 suites (`js-gen-ta` 31 lines/987 B, `cli-async-eval` 4 cases/24 B) | 0 | `5aaa55787` |
 | 7S | Pure-Blood async generators, `for await`, stable merge sort, ES2023 Array methods, `Symbol.toStringTag`, `Error.isError` | Done | 3 ext + `stage7s_tests` + `stage7s_cli` + `stage7s_oracle.bb` + `blood_stage7s_oracle.rs` | 167 new + 753 net ext | ~1,100 (AsyncGen/Array/Sort subset) | 1 suite (`js-async-gen-arr` 36 lines/1,269 B) | 0 | `1a419301c` |
 | 7T | Pure-Blood runtime JS compiler (`DirectEval`, indirect `eval`, `new Function`, `URIError`/`EvalError`, catchable `ReferenceError`) | Done | 6 ext + `stage7t_tests` + `stage7t_cli` + `stage7t_oracle.bb` + `blood_stage7t_oracle.rs` | 152 new + 288 net ext | ~422 (`runtime_compile.rs` + eval/fn) | 1 suite (`js-eval-fn` 28 lines/764 B) | 0 | `4290e9fc0` |
-| 6Q-1 | Pure-Blood live `dev_server` (HTTP/1.1 + ETag/304 + `/__light_bundle.js` + SSE `/events` + `POST /reply` + stateful `POST /repl`) and `dev_watch` CLI | Done | 2 core + 3 ext + `stage6q1_tests` + `stage6q1_oracle.bb` | 1,615 new + 18 net ext | ~1,800 (HTTP/SSE/watch subset) | `http-initial` (18/2.90 MB) + `sse-initial` (1,883 B) + `sse-reload` + `live-reload` + `repl-http` | 0 | (this commit) |
-| 7U+ | `dev_nrepl`, `parallel_top_level`, `compilation_session`, GC, snapshot, direct session | Pending | 57 / 116 | 0 | ~71,040 | — | — | — |
+| 6Q-1 | Pure-Blood live `dev_server` (HTTP/1.1 + ETag/304 + `/__light_bundle.js` + SSE `/events` + `POST /reply` + stateful `POST /repl`) and `dev_watch` CLI | Done | 2 core + 3 ext + `stage6q1_tests` + `stage6q1_oracle.bb` | 1,615 new + 18 net ext | ~1,800 (HTTP/SSE/watch subset) | `http-initial` (18/2.90 MB) + `sse-initial` (1,883 B) + `sse-reload` + `live-reload` + `repl-http` | 0 | `536947a10` |
+| 6Q-2 | Pure-Blood live `dev_nrepl` (all 9 ops, `.nrepl-port`, `'d'` sniff + `--nrepl PORT`), `std.sys.Poll`-backed `dev_server`, aligned `POST /repl`, and live `cljs-repl` client | Done | 1 core (`dev_nrepl`) + 8 ext + `stage6q2_tests` + `stage6q2_oracle.bb` | 1,468 new + 619 net ext | ~2,000 (`dev_nrepl.rs` + `repl_connect.rs`) | `cljs-repl-help` (28,282 B) + `nrepl-port-file` + `nrepl-describe` (290 B) + `nrepl-lifecycle` (8 ops) + `nrepl-completions` (410 B) + `nrepl-lookup` (888 B) + `nrepl-eval` + `cljs-repl-cli` | 0 | (this commit) |
+| 6R+ | `dev_session`, `dev_repl`, `parallel_top_level`, `namespace_publication`, `compilation_session`, parallel `compile_cache` (Stage 7U+ `src/bbp/` owned by `feat/blood-bbp-systems`) | Pending | — | 0 | ~24,000+ | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -168,6 +169,8 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7T | `vm-eval-compile` (50 `eval(...)` compiles+runs, 5 iters) | **0.850 ms** | 7.527 ms | **8.86× faster** (`checksum=2500`) |
 | 7T | `vm-new-function` (50 `new Function(...)` compiles+calls, 5 iters) | **1.051 ms** | 7.266 ms | **6.91× faster** (`checksum=2600`) |
 | 6Q-1 | `dev-server-http` (100× `/__light_bundle.js` + 100× `/demo.app.js`, pre-edit) | 4,689.148 ms | **160.101 ms** | 0.03× (15 ms `WouldBlock` poll sleep + bundle byte-copy loop; `checksum=96428700`) |
+| 6Q-2 | `dev-server-http` (100× `/__light_bundle.js` + 100× `/demo.app.js`, `Poll` + `push_bytes`) | **172.183 ms** (203.893 ms in 6Q-1 reg) | 156.480 ms (185.481 ms in 6Q-1 reg) | **0.91×** (**27.2× faster** than 6Q-1; `checksum=96445300` / `96428700`) |
+| 6Q-2 | `nrepl-ops-100` (100× `describe` + `completions` on persistent TCP socket) | **17.689 ms** | 19.967 ms | **1.13× faster** (`checksum=38300`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -1370,7 +1373,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `stage7p_oracle.bb`: `cli-macros` 10/178 B (`macro-50x` 116.834 ms vs 40.200 ms / 0.34×).
 - **Benchmarks**: `vm-eval-compile` Blood **0.850 ms** vs Rust **7.527 ms** (**8.86× faster**, `checksum=2500`); `vm-new-function` Blood **1.051 ms** vs Rust **7.266 ms** (**6.91× faster**, `checksum=2600`).
 
-## Stage 6Q-1 Details & Verification
+## Stage 6Q-1 Details & Verification (`536947a10`)
 
 - **Files** (1,615 new Blood LOC + 28 insertions / 10 deletions across 3 modified Blood files + 274 `bb` oracle): `src/dev_server.blood` (1,116: `INDEX_PAGE`, `content_type`, `fnv1a`, `etag_of`/`etag_matches`, `parse_segments`, `LoadMsgFlags`, `load_message`, `diagnostic_message`, `ServerFlags`, `DevServerState` w/ `set_initial_build` & changed-unit diffing in `publish_build`, `read_http_request`, `respond_with`/`respond_text`/`respond_json`/`send_bytes`, `handle_bundle`, `resolve_file`/`handle_file`, `handle_reply`, stateful `handle_repl_http`, `sse_stream_task`, `handle_http_request`, `parse_ipv4`, `bind_server`, `serve_loop`), `src/dev_watch.blood` (342: `FileStamp`, `scan_roots`, `diff_stamps`, `DevBuildOutput`, `resolve_watch_roots`, `build_dev_once`, `run_watch`), `src/dev_build.blood` (extracted `emit_dev_build_bundle_on`, made `remove_stale_facade` `pub`), `src/dev_watch_cli.blood` (wired `run_watch_cli` to `dev_watch.run_watch`), `src/cli.blood` (wrapped `watch` in `Libc`/`SystemProcess`/`Clock.Live`/`Net.Live`/`PoolTasks`), `src/stage6q1_tests.blood` (157), `scripts/stage6q1_oracle.bb` (274). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Fixes during verification**:
@@ -1397,6 +1400,37 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `stage6o2_oracle.bb`: `cli-cache` 4 modes/50,178 B, `cli-edit` 50,178 B (`cache-cold` 4.894 ms, `cache-warm` 1.121 ms vs Rust 13.698 ms / 6.407 ms).
 - **Benchmark**: `dev-server-http` Blood 4,689.148 ms vs Rust 160.101 ms (0.03×, `checksum=96428700`; optimization headroom: 15 ms `WouldBlock` sleep in `serve_loop` + byte-by-byte bundle copy loop in `handle_bundle`).
 
+## Stage 6Q-2 Details & Verification
+
+- **Files** (1,468 new Blood LOC + 757 insertions / 138 deletions across 8 modified files + 384 `bb` oracle): `src/dev_nrepl.blood` (1,285: `VERSION = "0.1.0"`, `NreplDef`/`NreplNs`/`NreplIndex`, `build_index`/`clone_index`/`empty`, `core_names`, `datum_info`/`datum_edn`/`fill_core_metadata`, `completions`, `lookup`, `serve_connection` supporting all 9 ops in `bencode.OPS`), `src/bencode.blood` (+62: `PrefixResult`, `parse_prefix`, `BencodeDoc.get_int`, `BencodeDoc.clone_node`), `src/dev_server.blood` (+341/-: `nrepl_enabled`, `index`, `source_roots`, session helpers, `Bytes.push_bytes` fast bundle copy, aligned `POST /repl` w/ `204` on `close` and `{"namespace","results"}` on `eval`, `std.sys.Poll`-backed `serve_loop` w/ 1-byte `'d'` protocol sniff & dedicated nREPL listener, `close_poller`), `src/dev_watch.blood` (+49/-: `NreplIndex` on initial/reload builds, `--nrepl PORT`, `.nrepl-port` write & clean removal, `std.sys.Poll`), `src/dev_watch_cli.blood` (`std.sys.Poll`), `src/repl_connect.blood` (+328: `next_single_form`, `parse_host_port`, `post_repl`, `Connection`, `run_cljs_repl_cli`), `src/cli.blood` (`Poll.Live` on `watch`, `cljs-repl` w/ `Net.Live`), `src/stage6q1_tests.blood`, `scripts/stage6q1_oracle.bb`, `src/stage6q2_tests.blood` (183), `scripts/stage6q2_oracle.bb` (384). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty); zero edits to `experiments/blood-cljs/src/bbp/`.
+- **Fixes during verification**:
+  1. Single-form splitting & session ns sync: added `repl_connect.next_single_form` so `eval` / `load-file` step one top-level form at a time (fixing `(ns tmp.lf) (def y 7) (+ y 3)` returning `nil` when `eval_form_internal` hit early return on `ns`) and initialized `rs.ns` from `shared.session_ns(sid)` so `load-file` restores `"demo.app"`.
+  2. `fork` capture boundary: passed 1-byte `has_initial_d: bool` and stored `source_roots` on `DevServerState` instead of moving non-`Copy` `Vec<u8>`/`Vec<str>` into `fork`.
+  3. `bencode` oracle dict encoding (`bdict` via `array-map`) and `<SID>` normalization in `nrepl-lifecycle` comparison; removed duplicate block from initial `repl_connect.blood` edit; fixed `stage6q2_tests` (`second` + `secret`).
+  4. Cleaned up all 11 `blood lint` advice/warning findings (`map_double_probe`, 4 `needless_clone` / `view_escapes` in `completions`, `silent_try_discard` / `empty_catch_swallow` via `close_poller`, early `return`, explicit `IoError` logging/propagation).
+- **Checks**: `blood check --all-errors` ok, `blood test` 221/221 passed (24 executed, 197 cached), `blood lint` 0 findings, `blood build light_cljs.cli.main -o target/blood_cljs` ok, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum tag-remap traps)**:
+  - `light_cljs.dev_nrepl.completions`: inlined/no standalone trap (`code: 0 fns`, 15 drop-inlining `MissedOpt` notes).
+  - `light_cljs.dev_nrepl.lookup`: inlined/no standalone trap (`code: 0 fns`, 15 drop-inlining/bounds `MissedOpt` notes).
+  - `light_cljs.dev_server.handle_http_request`: **17,728 B / 4,432 insns / frame=4,192 B / spills=758 / traps=9** (`vec=1B`, down from 26,384 B / 6,596 insns in Stage 6Q-1).
+- **Oracle (`stage6q2_oracle.bb`)**: **ALL PASS, 0 diffs**:
+  - `cljs-repl-help`: **28,282 bytes, 0 diffs**.
+  - `nrepl-port-file`: exact port match, no trailing newline.
+  - `nrepl-describe`: **290 bytes (dedicated + sniff), 0 diffs**.
+  - `nrepl-lifecycle`: **8 ops byte-for-byte matched, 0 diffs** (normalized `<SID>`).
+  - `nrepl-completions`: **4 prefixes, 410 bytes, 0 diffs**.
+  - `nrepl-lookup`: **3 symbols, 888 bytes, 0 diffs**.
+  - `nrepl-eval`: `eval` + multi-form + `load-file` restore PASS.
+  - `cljs-repl-cli`: piped 3 forms -> `123 / 7 / 42`.
+- **Regressions (5/5 PASS, 0 diffs)**:
+  - `stage6q1_oracle.bb`: `http-initial` 18/2,895,534 B, `sse-initial` 1,883 B, `sse-reload`, `live-reload` (`app=663 B`, `bundle=963,624 B`, `etag="bundle-1-963624"`), `repl-http` (`204` close); `dev-server-http` **203.893 ms** vs 185.481 ms (**0.91×**, `checksum=96428700`).
+  - `stage6k_oracle.bb`: `bencode` 20/540 B, `json` 24/855 B (`bencode-roundtrip` **1.325 ms** vs 1.949 ms / **1.47× faster**, `json-roundtrip` **1.514 ms** vs 1.550 ms / **1.02× faster**).
+  - `stage6l_oracle.bb`: `test-help` 29/1,908 B, `smoke` 3/158 B, `rust-unit` PASS (`dev-util-ops` 0.413 ms, `repl-next-forms` 0.384 ms).
+  - `stage6n_oracle.bb`: `help`/`-h`/`watch` 199/28,282 B, `debug` 10/657 B, `smoke` 2/70 B (`watch-parse-args` 0.481 ms).
+  - `stage6c_dev_oracle.bb`: suite 8/8, projects 23/23, cli 8/8 (`jobs=1`: 935.885 ms vs 206.165 ms; `jobs=4`: 788.246 ms vs 212.683 ms; `checksum=22567373`).
+- **Benchmarks**: `dev-server-http` Blood **172.183 ms** vs Rust **156.480 ms** (**0.91×**, **27.2× faster** than Stage 6Q-1's 4,689.148 ms, `checksum=96445300`); `nrepl-ops-100` Blood **17.689 ms** vs Rust **19.967 ms** (**1.13× faster**, `checksum=38300`).
+
 ## Remaining Work
 
-- Stage 7U+: `dev_nrepl`, `parallel_top_level`, `compilation_session`, GC, snapshot, direct session; remaining `crates/bbp-vm` (~71.0k Rust LOC).
+- **Stage 6 (this branch `feat/blood-lexer-parser`)**: `dev_session`, `dev_repl`, `parallel_top_level`, `namespace_publication`, `compilation_session`, parallel `compile_cache`, and remaining CLI parity/optimizations outside `src/bbp/`.
+- **Stage 7U+ (parallel branch `feat/blood-bbp-systems`, branched from `536947a10`)**: owns `experiments/blood-cljs/src/bbp/` and `experiments/blood-cljs/PROGRESS_BBP.md` (heap snapshot/fork, GC reclamation, numeric-loop/method JIT, direct session intrinsics).

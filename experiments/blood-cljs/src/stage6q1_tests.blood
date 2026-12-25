@@ -31,7 +31,7 @@ test "stage6q1 content_type, etag, parse_segments, and load_message" {
     let msg = light_cljs.dev_server.load_message(2, light_cljs.dev_server.LoadMsgFlags { replay: false, dependents: false }, units, [], [])
     assert msg == "{\"op\":\"load\",\"step\":2,\"replay\":false,\"units\":[{\"namespace\":\"demo.app\",\"file\":\"demo.app.js\",\"js\":\"console.log(1);\",\"requires\":[\"demo.util\"]}],\"before-load\":[],\"after-load\":[],\"once\":[],\"always\":[],\"dependents\":false}"
 
-    let ds = light_cljs.dev_server.DevServerState.new("/tmp", "demo.app", [], light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false })
+    let ds = light_cljs.dev_server.DevServerState.new("/tmp", "demo.app", [], light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: false })
     ds.set_initial_build(
         [
             light_cljs.dev_server_util.LoadUnit { ns_name: "demo.util", file: "demo.util.js", js: "u1", reqs: [] }
@@ -94,62 +94,64 @@ priv fn http_roundtrip(port: u16, req_text: str) -> str needs { std.sys.Net } {
 test "stage6q1 live dev_server serves index, 304, bundle, 404, 405, and /repl" {
     provide { std.sys.Host } {
         provide { std.sys.Net.Live } {
-            provide { std.sys.Clock.Live } {
-                provide { std.tasks.PoolTasks } {
-                    let tmp = std.r#test.TempDir.with_prefix("blood-stage6q1-srv") catch { std.sys.IoError { .. } => { assert false; return } }
-                    let out_dir = tmp.path().clone()
-                    let flavor = std.path.host_flavor()
-                    let _ = try std.sys.write_text(std.path.join_in(flavor, out_dir, "runtime.js"), "/*rt*/")
-                    let _ = try std.sys.write_text(std.path.join_in(flavor, out_dir, "client.js"), "/*cl*/")
-                    let (listener, port) = match light_cljs.dev_server.bind_server("127.0.0.1", 0) {
-                        .Ok(pair) => pair
-                        .Err(_) => { tmp.close_quiet(); assert false; return }
+            provide { std.sys.Poll.Live } {
+                provide { std.sys.Clock.Live } {
+                    provide { std.tasks.PoolTasks } {
+                        let tmp = std.r#test.TempDir.with_prefix("blood-stage6q1-srv") catch { std.sys.IoError { .. } => { assert false; return } }
+                        let out_dir = tmp.path().clone()
+                        let flavor = std.path.host_flavor()
+                        let _ = try std.sys.write_text(std.path.join_in(flavor, out_dir, "runtime.js"), "/*rt*/")
+                        let _ = try std.sys.write_text(std.path.join_in(flavor, out_dir, "client.js"), "/*cl*/")
+                        let (listener, port) = match light_cljs.dev_server.bind_server("127.0.0.1", 0) {
+                            .Ok(pair) => pair
+                            .Err(_) => { tmp.close_quiet(); assert false; return }
+                        }
+                        let st = light_cljs.dev_server.DevServerState.new(out_dir, "demo.app", [], light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: false })
+                        st.set_initial_build(
+                            [light_cljs.dev_server_util.LoadUnit { ns_name: "demo.app", file: "demo.app.js", js: "console.log(1);\n//# sourceMappingURL=demo.app.js.map\n", reqs: [] }],
+                            [],
+                            [],
+                            false
+                        )
+                        assert st.step == 0
+                        let shared = std.sync.Shared.new_mutex(move st)
+                        scope {
+                            let t = fork { light_cljs.dev_server.serve_loop(listener, .None, shared.share(), []) }
+                            let r_idx = http_roundtrip(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+                            assert r_idx.starts_with("HTTP/1.1 200 OK")
+                            assert r_idx.contains("light-cljs dev build: console")
+
+                            let et = light_cljs.dev_server.etag_of(light_cljs.dev_server.INDEX_PAGE)
+                            let r_304 = http_roundtrip(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nIf-None-Match: $et\r\n\r\n")
+                            assert r_304.starts_with("HTTP/1.1 304 Not Modified")
+
+                            let r_bun = http_roundtrip(port, "GET /__light_bundle.js?n=3 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+                            assert r_bun.starts_with("HTTP/1.1 200 OK")
+                            assert r_bun.contains("/*rt*/\n/*cl*/\nconsole.log(1);\n")
+                            assert !r_bun.contains("sourceMappingURL")
+
+                            let r_404 = http_roundtrip(port, "GET /missing.js HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+                            assert r_404.starts_with("HTTP/1.1 404 Not Found")
+
+                            let r_405 = http_roundtrip(port, "DELETE / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+                            assert r_405.starts_with("HTTP/1.1 405 Method Not Allowed")
+
+                            let open_body = "{\"op\":\"open\"}"
+                            let r_open = http_roundtrip(port, "POST /repl HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${open_body.len()}\r\n\r\n$open_body")
+                            assert r_open.starts_with("HTTP/1.1 200 OK")
+                            assert r_open.contains("\"session\":\"s1\"")
+
+                            let eval_body = "{\"op\":\"eval\",\"session\":\"s1\",\"code\":\"(+ 20 22)\"}"
+                            let r_eval = http_roundtrip(port, "POST /repl HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${eval_body.len()}\r\n\r\n$eval_body")
+                            assert r_eval.starts_with("HTTP/1.1 200 OK")
+                            assert r_eval.contains("\"value\":\"42\"")
+
+                            shared.with_mutex { mut s => s.stopped = true }
+                            t.join_ok()
+                            std.sync.Shared.release_mutex(move shared)
+                        }
+                        tmp.close_quiet()
                     }
-                    let st = light_cljs.dev_server.DevServerState.new(out_dir, "demo.app", [], light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false })
-                    st.set_initial_build(
-                        [light_cljs.dev_server_util.LoadUnit { ns_name: "demo.app", file: "demo.app.js", js: "console.log(1);\n//# sourceMappingURL=demo.app.js.map\n", reqs: [] }],
-                        [],
-                        [],
-                        false
-                    )
-                    assert st.step == 0
-                    let shared = std.sync.Shared.new_mutex(move st)
-                    scope {
-                        let t = fork { light_cljs.dev_server.serve_loop(listener, shared.share(), []) }
-                        let r_idx = http_roundtrip(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
-                        assert r_idx.starts_with("HTTP/1.1 200 OK")
-                        assert r_idx.contains("light-cljs dev build: console")
-
-                        let et = light_cljs.dev_server.etag_of(light_cljs.dev_server.INDEX_PAGE)
-                        let r_304 = http_roundtrip(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nIf-None-Match: $et\r\n\r\n")
-                        assert r_304.starts_with("HTTP/1.1 304 Not Modified")
-
-                        let r_bun = http_roundtrip(port, "GET /__light_bundle.js?n=3 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
-                        assert r_bun.starts_with("HTTP/1.1 200 OK")
-                        assert r_bun.contains("/*rt*/\n/*cl*/\nconsole.log(1);\n")
-                        assert !r_bun.contains("sourceMappingURL")
-
-                        let r_404 = http_roundtrip(port, "GET /missing.js HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
-                        assert r_404.starts_with("HTTP/1.1 404 Not Found")
-
-                        let r_405 = http_roundtrip(port, "DELETE / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
-                        assert r_405.starts_with("HTTP/1.1 405 Method Not Allowed")
-
-                        let open_body = "{\"op\":\"open\"}"
-                        let r_open = http_roundtrip(port, "POST /repl HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${open_body.len()}\r\n\r\n$open_body")
-                        assert r_open.starts_with("HTTP/1.1 200 OK")
-                        assert r_open.contains("\"session\":\"s1\"")
-
-                        let eval_body = "{\"op\":\"eval\",\"session\":\"s1\",\"code\":\"(+ 20 22)\"}"
-                        let r_eval = http_roundtrip(port, "POST /repl HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${eval_body.len()}\r\n\r\n$eval_body")
-                        assert r_eval.starts_with("HTTP/1.1 200 OK")
-                        assert r_eval.contains("\"value\":\"42\"")
-
-                        shared.with_mutex { mut s => s.stopped = true }
-                        t.join_ok()
-                        std.sync.Shared.release_mutex(move shared)
-                    }
-                    tmp.close_quiet()
                 }
             }
         }

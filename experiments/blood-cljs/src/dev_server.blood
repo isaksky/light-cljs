@@ -239,8 +239,11 @@ pub fn diagnostic_message(msg: str) -> str {
 pub struct DevServerState {
     pub out_dir: str
     pub entry: str
+    pub source_roots: Vec<str>
     pub roots: Vec<(str, Vec<str>)>
     pub loopback_only: bool
+    pub nrepl_enabled: bool
+    pub index: light_cljs.dev_nrepl.NreplIndex
     pub step: u64
     pub units: Vec<light_cljs.dev_server_util.LoadUnit>
     pub before_load: Vec<light_cljs.dev_build.DevHook>
@@ -263,6 +266,7 @@ pub struct DevServerState {
 pub struct ServerFlags {
     pub loopback_only: bool
     pub dependents: bool
+    pub nrepl_enabled: bool
 }
 
 pub fn DevServerState.new(
@@ -274,8 +278,11 @@ pub fn DevServerState.new(
     DevServerState {
         out_dir: out_dir.clone()
         entry: entry.clone()
+        source_roots: []
         roots: move roots
         loopback_only: flags.loopback_only
+        nrepl_enabled: flags.nrepl_enabled
+        index: light_cljs.dev_nrepl.NreplIndex.empty()
         step: 0
         units: []
         before_load: []
@@ -293,6 +300,46 @@ pub fn DevServerState.new(
         repl_sessions: Map.new()
         pending_replies: Map.new()
     }
+}
+
+pub fn DevServerState.set_index(mut st: DevServerState, move idx: light_cljs.dev_nrepl.NreplIndex) {
+    st.index = move idx
+}
+
+pub fn DevServerState.set_source_roots(mut st: DevServerState, src: [str]) {
+    let cp: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { cp.push(src[i].clone()) }
+    st.source_roots = move cp
+}
+
+pub fn DevServerState.open_session(mut st: DevServerState, from_id: Option<str>) -> (str, str) {
+    let id = "s${st.next_session_id}"
+    st.next_session_id += 1
+    let inherited: Option<str> = match from_id {
+        .Some(fid) => st.repl_sessions.get_cloned(fid)
+        .None => .None
+    }
+    let ns_name = match inherited {
+        .Some(n) => move n
+        .None => if st.entry.is_empty() { "cljs.user" } else { st.entry.clone() }
+    }
+    st.repl_sessions.insert(id.clone(), ns_name.clone())
+    (move id, move ns_name)
+}
+
+pub fn DevServerState.close_session(mut st: DevServerState, sid: str) -> bool {
+    st.repl_sessions.remove(sid).is_some()
+}
+
+pub fn DevServerState.session_ids(st: DevServerState) -> Vec<str> {
+    let ks = st.repl_sessions.keys_view()
+    let out: Vec<str> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() { out.push(ks[i].clone()) }
+    out
+}
+
+pub fn DevServerState.session_ns(st: DevServerState, sid: str) -> Option<str> {
+    st.repl_sessions.get_cloned(sid)
 }
 
 priv fn push_event(mut st: DevServerState, move sse_line: str) {
@@ -424,8 +471,7 @@ priv fn find_sub_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
     .None
 }
 
-priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net } {
-    let buf = std.bytes.Bytes.with_capacity(4096)
+priv fn read_http_request_from(fd: std.os.Fd, move buf: std.bytes.Bytes) -> Option<HttpRequest> needs { std.sys.Net } {
     let sep: [u8] = "\r\n\r\n"
     let hdr_end: Option<u64> = .None
     loop {
@@ -601,9 +647,9 @@ priv fn handle_bundle(
         } else if expected_n is .Some(n) && st.units.len() + 2 != n {
             (true, 0, false, [], "", [])
         } else if st.has_bundle && st.bundle_step == st.step {
-            let copy: Vec<u8> = Vec.with_capacity(st.bundle_bytes.len())
-            for b in st.bundle_bytes { copy.push(b) }
-            (false, st.step, true, move copy, "", [])
+            let cp = std.bytes.Bytes.with_capacity(st.bundle_bytes.len())
+            cp.push_bytes(st.bundle_bytes.view_of())
+            (false, st.step, true, std.bytes.Bytes.into_vec(move cp), "", [])
         } else {
             let ujs: Vec<str> = Vec.with_capacity(st.units.len())
             for i in 0..st.units.len() { ujs.push(st.units[i].js.clone()) }
@@ -641,11 +687,11 @@ priv fn handle_bundle(
         let combined = std.bytes.Bytes.into_vec(move out)
         shared.with_mutex { mut st =>
             if st.step == step {
-                let copy: Vec<u8> = Vec.with_capacity(combined.len())
-                for b in combined { copy.push(b) }
+                let cp = std.bytes.Bytes.with_capacity(combined.len())
+                cp.push_bytes(combined.view_of())
                 st.bundle_step = step
                 st.has_bundle = true
-                st.bundle_bytes = move copy
+                st.bundle_bytes = std.bytes.Bytes.into_vec(move cp)
             }
         }
         move combined
@@ -809,13 +855,7 @@ priv fn handle_repl_http(
         .None => ""
     }
     if op == "open" {
-        let (sid, ns) = shared.with_mutex { mut st =>
-            let id = "s${st.next_session_id}"
-            st.next_session_id += 1
-            let entry_ns = if st.entry.is_empty() { "cljs.user" } else { st.entry.clone() }
-            st.repl_sessions.insert(id.clone(), entry_ns.clone())
-            (move id, move entry_ns)
-        }
+        let (sid, ns) = shared.with_mutex { mut st => st.open_session(.None) }
         let out = std.bytes.Bytes.new()
         out.push_str("{\"session\":")
         light_cljs.source_map.json_string_into(mut out, sid)
@@ -826,70 +866,109 @@ priv fn handle_repl_http(
         return
     }
     if op == "close" {
-        let sid = match doc.get(root, "session") {
-            .Some(sid_id) => doc.as_str(sid_id) ?? ""
-            .None => ""
+        if doc.get(root, "session") is .Some(sid_id) {
+            if doc.as_str(sid_id) is .Some(sid) {
+                shared.with_mutex { mut st =>
+                    let _ = st.close_session(sid)
+                }
+            }
         }
-        shared.with_mutex { mut st =>
-            let _ = st.repl_sessions.remove(sid)
-        }
-        respond_json(fd, "200 OK", "{\"closed\":true}")
+        respond_with(fd, "204 No Content", [], [], false)
         return
     }
     if op == "eval" {
-        let code_str = match doc.get(root, "code") {
-            .Some(cid) => doc.as_str(cid) ?? ""
-            .None => ""
+        let sid_opt: Option<str> = match doc.get(root, "session") {
+            .Some(sid_id) => doc.as_str(sid_id)
+            .None => .None
+        }
+        let .Some(sid) = sid_opt else {
+            respond_text(fd, "404 Not Found", "no such REPL session; open one first")
+            return
+        }
+        let valid_sid = shared.with_mutex { mut st => st.repl_sessions.contains(sid) }
+        if !valid_sid {
+            respond_text(fd, "404 Not Found", "no such REPL session; open one first")
+            return
+        }
+        let code_opt: Option<str> = match doc.get(root, "code") {
+            .Some(cid) => doc.as_str(cid)
+            .None => .None
+        }
+        let .Some(code_str) = code_opt else {
+            respond_text(fd, "400 Bad Request", "eval needs its \"code\"")
+            return
+        }
+        let file_name = match doc.get(root, "file") {
+            .Some(fid) => doc.as_str(fid) ?? "<repl>"
+            .None => "<repl>"
         }
         if repl_opt.is_none() {
             let eopts = light_cljs.eval_cli.EvalCliOptions.new(true)
             match light_cljs.repl_session.ReplSession.new(eopts, source_roots) {
                 .Ok(rs) => repl_opt = .Some(move rs)
                 .Err(err) => {
-                    let out = std.bytes.Bytes.new()
-                    out.push_str("{\"error\":")
-                    light_cljs.source_map.json_string_into(mut out, err)
-                    out.push_byte('}')
-                    respond_json(fd, "200 OK", out.to_str() ?? "{}")
+                    respond_text(fd, "503 Service Unavailable", err)
                     return
                 }
             }
         }
         match std.mem.replace(mut repl_opt, .None) {
             .Some(rs) => {
-                let res = rs.eval_form_text("repl", code_str, 1, 1)
-                let out_txt = (try std.text.from_utf8_slice(res.stdout_bytes.view_of())).ok() ?? ""
-                let err_txt = (try std.text.from_utf8_slice(res.stderr_bytes.view_of())).ok() ?? ""
-                let out = std.bytes.Bytes.new()
-                if !res.ok {
-                    out.push_str("{\"error\":")
-                    light_cljs.source_map.json_string_into(mut out, res.error)
-                    out.push_str(",\"namespace\":")
-                    light_cljs.source_map.json_string_into(mut out, rs.ns)
-                    out.push_str(",\"out\":")
-                    light_cljs.source_map.json_string_into(mut out, out_txt)
-                    out.push_str(",\"err\":")
-                    light_cljs.source_map.json_string_into(mut out, err_txt)
-                    out.push_byte('}')
-                } else {
-                    out.push_str("{\"value\":")
-                    light_cljs.source_map.json_string_into(mut out, res.printed)
-                    out.push_str(",\"namespace\":")
-                    light_cljs.source_map.json_string_into(mut out, rs.ns)
-                    out.push_str(",\"out\":")
-                    light_cljs.source_map.json_string_into(mut out, out_txt)
-                    out.push_str(",\"err\":")
-                    light_cljs.source_map.json_string_into(mut out, err_txt)
-                    out.push_byte('}')
+                let results = std.bytes.Bytes.new()
+                let n_res: u64 = 0
+                let rem = code_str.clone()
+                loop {
+                    match light_cljs.repl_connect.next_single_form(rem) {
+                        .Forms(end_pos) => {
+                            let chunk = rem[0..end_pos].clone()
+                            let tail = rem[end_pos..rem.len()].clone()
+                            rem = move tail
+                            let step = rs.eval_form_text(file_name, chunk, 1, 1)
+                            if n_res > 0 { results.push_byte(',') }
+                            n_res += 1
+                            if !step.ok {
+                                results.push_str("{\"warnings\":[],\"error\":{\"phase\":\"runtime\",\"diagnostic\":{\"message\":")
+                                light_cljs.source_map.json_string_into(mut results, step.error)
+                                results.push_str("}}}")
+                                break
+                            }
+                            results.push_str("{\"warnings\":[],\"value\":")
+                            light_cljs.source_map.json_string_into(mut results, step.printed)
+                            results.push_byte('}')
+                        }
+                        .Empty => break
+                        .Incomplete => {
+                            if n_res > 0 { results.push_byte(',') }
+                            results.push_str("{\"warnings\":[],\"error\":{\"phase\":\"compile\",\"diagnostic\":{\"message\":\"unexpected end of input\"}}}")
+                            break
+                        }
+                        .Error(msg) => {
+                            if n_res > 0 { results.push_byte(',') }
+                            results.push_str("{\"warnings\":[],\"error\":{\"phase\":\"compile\",\"diagnostic\":{\"message\":")
+                            light_cljs.source_map.json_string_into(mut results, msg)
+                            results.push_str("}}}")
+                            break
+                        }
+                    }
                 }
+                let final_ns = rs.ns.clone()
                 repl_opt = .Some(move rs)
+                shared.with_mutex { mut st =>
+                    st.repl_sessions.insert(sid, final_ns.clone())
+                }
+                let out = std.bytes.Bytes.new()
+                out.push_str("{\"namespace\":")
+                light_cljs.source_map.json_string_into(mut out, final_ns)
+                out.push_str(",\"results\":[")
+                out.push_bytes(results.view_of())
+                out.push_str("]}")
                 respond_json(fd, "200 OK", out.to_str() ?? "{}")
             }
             .None => respond_text(fd, "503 Service Unavailable", "REPL unavailable")
         }
         return
     }
-    respond_text(fd, "400 Bad Request", "unknown REPL op")
+    respond_text(fd, "400 Bad Request", "a REPL request's \"op\" is open, eval or close")
 }
 
 priv fn sse_stream_task(
@@ -1060,56 +1139,154 @@ pub fn bind_server(host: str, port: u16) -> Result<(i32, u16), str> needs { std.
     .Ok((std.os.into_raw(move listener), bound_port))
 }
 
+priv fn close_poller(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    std.sys.Poll.close(mut p) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
 pub fn serve_loop(
     listener_raw: i32,
+    nrepl_listener_raw: Option<i32>,
     move shared: std.sync.Shared<std.sync.Mutex<DevServerState>>,
     source_roots: [str]
-) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    shared.with_mutex { mut st =>
+        st.set_source_roots(source_roots)
+    }
     let listener = std.os.from_raw(listener_raw)
     let repl_opt: Option<light_cljs.repl_session.ReplSession> = .None
-    scope {
-        let sse_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        loop {
-            let is_stop = shared.with_mutex { mut st => st.stopped }
-            if is_stop { break }
-            match try std.sys.Net.accept(listener) {
-                .Ok(client) => {
-                    let nb_ok = true
-                    std.sys.Net.set_nonblocking(client, false) catch { std.sys.IoError { .. } => nb_ok = false }
-                    if !nb_ok {
-                        std.sys.Net.close_quiet(move client)
-                    } else {
-                        match read_http_request(client) {
-                            .Some(req) => {
-                                if req.method == "GET" && req.path == "/events" {
-                                    let raw_c = std.os.into_raw(move client)
-                                    let t = fork { sse_stream_task(raw_c, shared.share()) }
-                                    sse_tasks.push_linear(move t)
-                                } else {
-                                    handle_http_request(client, req, shared, mut repl_opt, source_roots)
-                                    std.sys.Net.close_quiet(move client)
-                                }
-                            }
-                            .None => {
-                                std.sys.Net.close_quiet(move client)
-                            }
-                        }
-                    }
-                }
-                .Err(std.sys.IoError { kind, .. }) => {
-                    if kind is .WouldBlock {
-                        std.sys.Clock.sleep(std.time.Duration { ns: 15000000 })
-                    } else {
-                        let stop_now = shared.with_mutex { mut st => st.stopped }
-                        if stop_now { break }
-                        std.sys.Clock.sleep(std.time.Duration { ns: 15000000 })
+    let poller_res = try std.sys.Poll.open()
+    let poller_opt: Option<std.sys.Poller> = match poller_res {
+        .Ok(p) => {
+            let reg_ok = true
+            std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+                std.sys.IoError { .. } => reg_ok = false
+            }
+            if reg_ok {
+                if nrepl_listener_raw is .Some(nr) {
+                    std.sys.Poll.register(mut p, nr, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable)) catch {
+                        std.sys.IoError { .. } => reg_ok = false
                     }
                 }
             }
+            if reg_ok {
+                .Some(move p)
+            } else {
+                let _ = close_poller(mut p)
+                .None
+            }
         }
-        std.Vec.drain_with(move sse_tasks) { move t =>
+        .Err(_) => .None
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
+    scope {
+        let bg_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            let is_stop = shared.with_mutex { mut st => st.stopped }
+            if is_stop { break }
+            let accept_http = false
+            let accept_nrepl = false
+            match std.mem.replace(mut poller_opt, .None) {
+                .Some(p) => {
+                    let wait_res = try std.sys.Poll.wait(mut p, mut events, .Some(50000000))
+                    if wait_res is .Ok(_) {
+                        for i in 0..events.len() {
+                            if events[i].token.raw == 1 { accept_http = true }
+                            if events[i].token.raw == 2 { accept_nrepl = true }
+                        }
+                    } else {
+                        std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+                    }
+                    poller_opt = .Some(move p)
+                }
+                .None => {
+                    accept_http = true
+                    accept_nrepl = nrepl_listener_raw.is_some()
+                }
+            }
+            let got_any = false
+            if accept_http {
+                loop {
+                    match try std.sys.Net.accept(listener) {
+                        .Ok(client) => {
+                            got_any = true
+                            let nb_ok = true
+                            std.sys.Net.set_nonblocking(client, false) catch { std.sys.IoError { .. } => nb_ok = false }
+                            if !nb_ok {
+                                std.sys.Net.close_quiet(move client)
+                            } else {
+                                let init_buf = std.bytes.Bytes.with_capacity(4096)
+                                let n0 = std.sys.Net.recv_upto(client, mut init_buf, 1) catch { std.sys.IoError { .. } => 0 }
+                                if n0 == 0 {
+                                    std.sys.Net.close_quiet(move client)
+                                } else if init_buf.view_of()[0] == 'd' {
+                                    let nrepl_ok = shared.with_mutex { mut st => st.nrepl_enabled }
+                                    if !nrepl_ok {
+                                        std.sys.Net.close_quiet(move client)
+                                    } else {
+                                        let raw_c = std.os.into_raw(move client)
+                                        let t = fork { light_cljs.dev_nrepl.serve_connection(raw_c, true, shared.share()) }
+                                        bg_tasks.push_linear(move t)
+                                    }
+                                } else {
+                                    match read_http_request_from(client, move init_buf) {
+                                        .Some(req) => {
+                                            if req.method == "GET" && req.path == "/events" {
+                                                let raw_c = std.os.into_raw(move client)
+                                                let t = fork { sse_stream_task(raw_c, shared.share()) }
+                                                bg_tasks.push_linear(move t)
+                                            } else {
+                                                handle_http_request(client, req, shared, mut repl_opt, source_roots)
+                                                std.sys.Net.close_quiet(move client)
+                                            }
+                                        }
+                                        .None => {
+                                            std.sys.Net.close_quiet(move client)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+            }
+            if accept_nrepl {
+                if nrepl_listener_raw is .Some(nr) {
+                    let nfd = std.os.from_raw(nr)
+                    loop {
+                        match try std.sys.Net.accept(nfd) {
+                            .Ok(client) => {
+                                got_any = true
+                                let nb_ok = true
+                                std.sys.Net.set_nonblocking(client, false) catch { std.sys.IoError { .. } => nb_ok = false }
+                                if !nb_ok {
+                                    std.sys.Net.close_quiet(move client)
+                                } else {
+                                    let raw_c = std.os.into_raw(move client)
+                                    let t = fork { light_cljs.dev_nrepl.serve_connection(raw_c, false, shared.share()) }
+                                    bg_tasks.push_linear(move t)
+                                }
+                            }
+                            .Err(_) => break
+                        }
+                    }
+                    let _ = std.os.into_raw(move nfd)
+                }
+            }
+            if poller_opt.is_none() && !got_any {
+                std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+            }
+        }
+        std.Vec.drain_with(move bg_tasks) { move t =>
             t.join_ok()
         }
+    }
+    if poller_opt is .Some(p) {
+        let _ = close_poller(mut p)
+    }
+    if nrepl_listener_raw is .Some(nr) {
+        std.sys.Net.close_quiet(std.os.from_raw(nr))
     }
     std.sys.Net.close_quiet(move listener)
     std.sync.Shared.release_mutex(move shared)

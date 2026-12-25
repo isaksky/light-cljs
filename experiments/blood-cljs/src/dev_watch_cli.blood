@@ -337,7 +337,7 @@ pub fn parse_watch_args(args: [str]) -> Result<WatchOptions, str> {
     })
 }
 
-pub fn run_watch_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+pub fn run_watch_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio } {
     let rest: Vec<str> = []
     for i in 1..args.len() { rest.push(args[i].clone()) }
     if wants_help(rest) {

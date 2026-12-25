@@ -262,7 +262,7 @@
               r-close (http-req b-port "POST" "/repl" {"Content-Type" "application/json"} "{\"op\":\"close\",\"session\":\"s1\"}")]
           (when-not (and (str/includes? (:body r-open) "\"session\":\"s1\"")
                          (str/includes? (:body r-eval) "\"value\":\"42\"")
-                         (str/includes? (:body r-close) "\"closed\":true"))
+                         (str/starts-with? (:status r-close) "HTTP/1.1 204"))
             (println "FAIL repl-http:" (:body r-open) (:body r-eval) (:body r-close))
             (System/exit 1))
           (println "PASS repl-http        open + eval (+ 20 22) => 42 + close"))))

@@ -1061,13 +1061,20 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             light_cljs.eval_cli.run_eval_cli(true, args)
         }
     }
+    if cmd == "cljs-repl" {
+        return provide { std.sys.Net.Live } {
+            light_cljs.repl_connect.run_cljs_repl_cli(args)
+        }
+    }
     if cmd == "watch" {
         return provide { std.os.Libc } {
             provide { std.sys.SystemProcess } {
                 provide { std.sys.Clock.Live } {
                     provide { std.sys.Net.Live } {
-                        provide { std.tasks.PoolTasks } {
-                            light_cljs.dev_watch_cli.run_watch_cli(args)
+                        provide { std.sys.Poll.Live } {
+                            provide { std.tasks.PoolTasks } {
+                                light_cljs.dev_watch_cli.run_watch_cli(args)
+                            }
                         }
                     }
                 }

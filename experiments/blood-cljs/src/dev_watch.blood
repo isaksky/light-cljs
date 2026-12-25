@@ -79,6 +79,7 @@ pub struct DevBuildOutput {
     pub units: Vec<light_cljs.dev_server_util.LoadUnit>
     pub before_load: Vec<light_cljs.dev_build.DevHook>
     pub after_load: Vec<light_cljs.dev_build.DevHook>
+    pub index: light_cljs.dev_nrepl.NreplIndex
 }
 
 priv fn clone_module(m: light_cljs.module.Module) -> light_cljs.module.Module {
@@ -168,6 +169,7 @@ pub fn build_dev_once(
         let url = light_cljs.compile_cli.source_url(compiled.files[fi].path, base)
         sm_files.push(light_cljs.source_map.SourceFile { url, text: compiled.files[fi].source.clone() })
     }
+    let index = light_cljs.dev_nrepl.build_index(compiled.program)
     let ctx = light_cljs.application.PrepareContext.embedded()
     let (manifest, files) = light_cljs.dev_build.emit_dev_build_bundle_on(
         compiled.program, ctx.manifest, ctx.tr, sm_files.view_of(), .None, slots
@@ -214,6 +216,7 @@ pub fn build_dev_once(
         units: move units
         before_load: move bl
         after_load: move al
+        index: move index
     })
 }
 
@@ -228,7 +231,7 @@ priv fn build_server_roots(eff_roots: [str], out_dir: str) -> Vec<(str, Vec<str>
     res
 }
 
-pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio } {
     let eff_roots = match resolve_watch_roots(opts) {
         .Ok(r) => move r
         .Err(err) => {
@@ -277,16 +280,45 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
             opts.out_dir,
             init_out.entry,
             move server_roots,
-            light_cljs.dev_server.ServerFlags { loopback_only: loopback, dependents: opts.reload_dependents }
+            light_cljs.dev_server.ServerFlags { loopback_only: loopback, dependents: opts.reload_dependents, nrepl_enabled: !opts.no_nrepl }
         )
         st.set_initial_build(move init_out.units, move init_out.before_load, move init_out.after_load, opts.reload_dependents)
+        st.set_index(move init_out.index)
+        let nrepl_listener_raw: Option<i32> = .None
+        let nrepl_port_file: Option<(str, str)> = .None
+        if opts.nrepl is .Some(nport) {
+            let nbound: u16 = if nport != 0 && nport == bound_port {
+                bound_port
+            } else {
+                match light_cljs.dev_server.bind_server(host, nport) {
+                    .Ok((nr, np)) => {
+                        nrepl_listener_raw = .Some(nr)
+                        np
+                    }
+                    .Err(err) => {
+                        std.sys.Net.close_quiet(std.os.from_raw(listener))
+                        std.sys.Stdio.eprintln("light-cljs watch: cannot serve nREPL on $host:$nport: $err")
+                        return 1
+                    }
+                }
+            }
+            let np_text = "$nbound"
+            let np_path = std.path.join_in(std.path.host_flavor(), opts.nrepl_port_dir, ".nrepl-port")
+            std.sys.write_text(np_path, np_text) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("light-cljs watch: cannot write .nrepl-port: ${kind.message()}")
+                }
+            }
+            nrepl_port_file = .Some((move np_path, move np_text))
+            std.sys.Stdio.eprintln("light-cljs: serving nREPL at $host:$nbound")
+        }
         let shared = std.sync.Shared.new_mutex(move st)
         std.sys.Stdio.eprintln("light-cljs: serving ${opts.out_dir} at http://$host:$bound_port/")
         let roots_for_srv: Vec<str> = Vec.with_capacity(eff_roots.len())
         for i in 0..eff_roots.len() { roots_for_srv.push(eff_roots[i].clone()) }
         scope {
             let srv_task = fork {
-                light_cljs.dev_server.serve_loop(listener, shared.share(), roots_for_srv)
+                light_cljs.dev_server.serve_loop(listener, nrepl_listener_raw, shared.share(), roots_for_srv)
             }
             loop {
                 let stop_now = shared.with_mutex { mut s => s.stopped }
@@ -303,6 +335,7 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
                             let n_ch = changed.len()
                             shared.with_mutex { mut s =>
                                 s.publish_build(move out.units, move out.before_load, move out.after_load, opts.reload_dependents)
+                                s.set_index(move out.index)
                             }
                             std.sys.Stdio.eprintln("light-cljs: recompiled $n_ch changed file(s) in $ms ms")
                         }
@@ -316,6 +349,16 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
             shared.with_mutex { mut s => s.stopped = true }
             srv_task.join_ok()
             std.sync.Shared.release_mutex(move shared)
+        }
+        if nrepl_port_file is .Some((np_path, np_text)) {
+            let cur_opt: Option<str> = try std.sys.Fs.read_text(np_path)
+            if cur_opt is .Some(cur_txt) && cur_txt == np_text {
+                std.sys.Fs.remove(np_path) catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.eprintln("light-cljs watch: cannot remove .nrepl-port: ${kind.message()}")
+                    }
+                }
+            }
         }
         return 0
     }

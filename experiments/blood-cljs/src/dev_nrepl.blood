@@ -1,0 +1,1285 @@
+namespace light_cljs.dev_nrepl
+
+// Pure-Blood nREPL server ported from `src/dev_nrepl.rs`:
+// lightweight `NreplIndex` for `completions`/`lookup` plus live bencode TCP handler
+// supporting all 9 operations in `bencode.OPS`.
+
+pub const VERSION: str = "0.1.0"
+
+pub struct NreplDef {
+    pub name: str
+    pub private: bool
+    pub kind: str
+    pub arglists: Option<str>
+    pub doc: Option<str>
+    pub file: Option<str>
+    pub line: Option<i64>
+    pub column: Option<i64>
+}
+
+pub struct NreplNs {
+    pub name: str
+    pub aliases: Vec<(str, str)>
+    pub refers: Vec<(str, str, str)>
+    pub excludes: Vec<str>
+    pub macros: Vec<str>
+    pub defs: Vec<NreplDef>
+}
+
+pub struct NreplIndex {
+    pub namespaces: Vec<str>
+    pub by_ns: Map<str, NreplNs>
+}
+
+pub struct Completion {
+    pub candidate: str
+    pub ns_name: Option<str>
+    pub kind: str
+}
+
+pub struct Info {
+    pub ns_name: str
+    pub name: str
+    pub kind: str
+    pub arglists: Option<str>
+    pub doc: Option<str>
+    pub file: Option<str>
+    pub line: Option<i64>
+    pub column: Option<i64>
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn clone_def(d: NreplDef) -> NreplDef {
+    NreplDef {
+        name: d.name.clone()
+        private: d.private
+        kind: d.kind.clone()
+        arglists: clone_opt_str(d.arglists)
+        doc: clone_opt_str(d.doc)
+        file: clone_opt_str(d.file)
+        line: d.line
+        column: d.column
+    }
+}
+
+priv fn clone_ns(n: NreplNs) -> NreplNs {
+    let aliases: Vec<(str, str)> = Vec.with_capacity(n.aliases.len())
+    for i in 0..n.aliases.len() {
+        aliases.push((n.aliases[i].0.clone(), n.aliases[i].1.clone()))
+    }
+    let refers: Vec<(str, str, str)> = Vec.with_capacity(n.refers.len())
+    for i in 0..n.refers.len() {
+        refers.push((n.refers[i].0.clone(), n.refers[i].1.clone(), n.refers[i].2.clone()))
+    }
+    let excludes: Vec<str> = Vec.with_capacity(n.excludes.len())
+    for i in 0..n.excludes.len() { excludes.push(n.excludes[i].clone()) }
+    let macros: Vec<str> = Vec.with_capacity(n.macros.len())
+    for i in 0..n.macros.len() { macros.push(n.macros[i].clone()) }
+    let defs: Vec<NreplDef> = Vec.with_capacity(n.defs.len())
+    for i in 0..n.defs.len() { defs.push(clone_def(n.defs[i])) }
+    NreplNs {
+        name: n.name.clone()
+        aliases: move aliases
+        refers: move refers
+        excludes: move excludes
+        macros: move macros
+        defs: move defs
+    }
+}
+
+pub fn NreplIndex.empty() -> NreplIndex {
+    NreplIndex {
+        namespaces: []
+        by_ns: Map.new()
+    }
+}
+
+pub fn NreplIndex.clone_index(idx: NreplIndex) -> NreplIndex {
+    let namespaces: Vec<str> = Vec.with_capacity(idx.namespaces.len())
+    for i in 0..idx.namespaces.len() { namespaces.push(idx.namespaces[i].clone()) }
+    let by_ns: Map<str, NreplNs> = Map.new()
+    let keys = idx.by_ns.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if idx.by_ns.get_view(k) is .Some(v) {
+            by_ns.insert(k.clone(), clone_ns(v))
+        }
+    }
+    NreplIndex { namespaces: move namespaces, by_ns }
+}
+
+priv fn u16_eq_ascii(units: [u16], key: str) -> bool {
+    let bs: [u8] = key
+    if units.len() != bs.len() { return false }
+    for i in 0..bs.len() {
+        if units[i] != bs[i].to_u16() { return false }
+    }
+    true
+}
+
+priv fn meta_entry(program: light_cljs.ir.Program, metadata: light_cljs.ir.ExprId, key: str) -> Option<light_cljs.ir.ExprId> {
+    let entries: [light_cljs.ir.ExprId] = match program.exprs[metadata.index].kind {
+        .Map(es) => es.view_of()
+        .LiteralMap(es) => es.view_of()
+        _ => return .None
+    }
+    let i: u64 = 0
+    while i + 1 < entries.len() {
+        let k_id = entries[i]
+        if program.exprs[k_id.index].kind is .Keyword(lit_id) {
+            let lit = program.named_literals[lit_id.index]
+            if lit.ns.is_none() && u16_eq_ascii(lit.name.view_of(), key) {
+                return .Some(entries[i + 1])
+            }
+        }
+        i += 2
+    }
+    .None
+}
+
+priv fn push_named_lit(program: light_cljs.ir.Program, id: light_cljs.ir.NamedLiteralId, mut out: std.bytes.Bytes) {
+    let lit = program.named_literals[id.index]
+    if lit.ns is .Some(ns_u16) {
+        out.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of()))
+        out.push_byte('/')
+    }
+    out.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(lit.name.view_of()))
+}
+
+priv fn push_expr_items(
+    program: light_cljs.ir.Program,
+    open_s: str,
+    items: [light_cljs.ir.ExprId],
+    close_b: u8,
+    mut out: std.bytes.Bytes
+) {
+    out.push_str(open_s)
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(' ') }
+        expr_edn(program, items[i], mut out)
+    }
+    out.push_byte(close_b)
+}
+
+priv fn expr_edn(program: light_cljs.ir.Program, id: light_cljs.ir.ExprId, mut out: std.bytes.Bytes) {
+    match program.exprs[id.index].kind {
+        .Nil => out.push_str("nil")
+        .Bool(v) => out.push_str(if v { "true" } else { "false" })
+        .Number(n) => {
+            if n == n.trunc() && n > -9.0e15 && n < 9.0e15 {
+                out.push_i64(n.to_i64())
+            } else {
+                out.push_str(std.text.show(n))
+            }
+        }
+        .String(sid) => {
+            let txt = light_cljs.compiler_data.utf16_to_utf8_lossy(program.strings[sid.index].view_of())
+            light_cljs.dev_repl_util.edn_string(mut out, txt)
+        }
+        .Keyword(lid) => {
+            out.push_byte(':')
+            push_named_lit(program, lid, mut out)
+        }
+        .Symbol(lid) => push_named_lit(program, lid, mut out)
+        .List(items) => push_expr_items(program, "(", items.view_of(), ')', mut out)
+        .Vector(items) => push_expr_items(program, "[", items.view_of(), ']', mut out)
+        .Map(items) => push_expr_items(program, "{", items.view_of(), '}', mut out)
+        .LiteralMap(items) => push_expr_items(program, "{", items.view_of(), '}', mut out)
+        .Set(items) => push_expr_items(program, "#{", items.view_of(), '}', mut out)
+        .LiteralSet(items) => push_expr_items(program, "#{", items.view_of(), '}', mut out)
+        .WithMeta { value, .. } => expr_edn(program, value, mut out)
+        _ => out.push_byte('_')
+    }
+}
+
+priv fn def_kind_from_meta(program: light_cljs.ir.Program, metadata: Option<light_cljs.ir.ExprId>) -> str {
+    let .Some(mid) = metadata else { return "var" }
+    let .Some(arglists) = meta_entry(program, mid, "arglists") else { return "var" }
+    match program.exprs[arglists.index].kind {
+        .List(items) => if !items.is_empty() { "function" } else { "var" }
+        .Vector(items) => if !items.is_empty() { "function" } else { "var" }
+        _ => "var"
+    }
+}
+
+priv fn meta_text(program: light_cljs.ir.Program, metadata: Option<light_cljs.ir.ExprId>, key: str) -> Option<str> {
+    let .Some(mid) = metadata else { return .None }
+    let .Some(val) = meta_entry(program, mid, key) else { return .None }
+    match program.exprs[val.index].kind {
+        .String(sid) => .Some(light_cljs.compiler_data.utf16_to_utf8_lossy(program.strings[sid.index].view_of()))
+        _ => .None
+    }
+}
+
+priv fn meta_int(program: light_cljs.ir.Program, metadata: Option<light_cljs.ir.ExprId>, key: str) -> Option<i64> {
+    let .Some(mid) = metadata else { return .None }
+    let .Some(val) = meta_entry(program, mid, key) else { return .None }
+    match program.exprs[val.index].kind {
+        .Number(n) => if n == n.trunc() { .Some(n.to_i64()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn slice_contains_str(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+pub fn build_index(program: light_cljs.ir.Program) -> NreplIndex {
+    let namespaces: Vec<str> = Vec.with_capacity(program.namespaces.len())
+    let by_ns: Map<str, NreplNs> = Map.new()
+    for i in 0..program.namespaces.len() {
+        let nm = program.namespaces[i]
+        namespaces.push(nm.clone())
+        if !by_ns.contains(nm) {
+            by_ns.insert(nm.clone(), NreplNs {
+                name: nm.clone()
+                aliases: []
+                refers: []
+                excludes: []
+                macros: []
+                defs: []
+            })
+        }
+    }
+    let ctx_keys = program.reader_contexts.keys_view()
+    for i in 0..ctx_keys.len() {
+        let ns_name = ctx_keys[i]
+        let .Some(ctx) = program.reader_contexts.get_view(ns_name) else { continue }
+        let aliases: Vec<(str, str)> = Vec.with_capacity(ctx.aliases.len())
+        for j in 0..ctx.aliases.len() {
+            aliases.push((ctx.aliases[j].0.clone(), ctx.aliases[j].1.clone()))
+        }
+        let refers: Vec<(str, str, str)> = Vec.with_capacity(ctx.refers.len())
+        for j in 0..ctx.refers.len() {
+            refers.push((ctx.refers[j].0.clone(), ctx.refers[j].1.clone(), ctx.refers[j].2.clone()))
+        }
+        let excludes: Vec<str> = Vec.with_capacity(ctx.excludes.len())
+        for j in 0..ctx.excludes.len() { excludes.push(ctx.excludes[j].clone()) }
+        let macros: Vec<str> = Vec.with_capacity(ctx.macros.len())
+        for j in 0..ctx.macros.len() { macros.push(ctx.macros[j].clone()) }
+        by_ns.insert(ns_name.clone(), NreplNs {
+            name: ns_name.clone()
+            aliases: move aliases
+            refers: move refers
+            excludes: move excludes
+            macros: move macros
+            defs: []
+        })
+    }
+    for i in 0..program.globals.len() {
+        let g = program.globals[i]
+        if !g.declared { continue }
+        let priv_flag = match g.metadata {
+            .Some(mid) => match meta_entry(program, mid, "private") {
+                .Some(vid) => program.exprs[vid.index].kind is .Bool(true)
+                .None => false
+            }
+            .None => false
+        }
+        let arglists: Option<str> = match g.metadata {
+            .Some(mid) => match meta_entry(program, mid, "arglists") {
+                .Some(aid) => {
+                    let buf = std.bytes.Bytes.new()
+                    expr_edn(program, aid, mut buf)
+                    .Some(buf.to_str() ?? "")
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        let is_mac = match by_ns.get_view(g.ns) {
+            .Some(ns_entry) => slice_contains_str(ns_entry.macros.view_of(), g.name)
+            .None => false
+        }
+        let kind = if is_mac { "macro" } else { def_kind_from_meta(program, g.metadata) }
+        let ndef = NreplDef {
+            name: g.name.clone()
+            private: priv_flag
+            kind
+            arglists
+            doc: meta_text(program, g.metadata, "doc")
+            file: meta_text(program, g.metadata, "file")
+            line: meta_int(program, g.metadata, "line")
+            column: meta_int(program, g.metadata, "column")
+        }
+        if !by_ns.contains(g.ns) {
+            by_ns.insert(g.ns.clone(), NreplNs {
+                name: g.ns.clone()
+                aliases: []
+                refers: []
+                excludes: []
+                macros: []
+                defs: [move ndef]
+            })
+        } else {
+            let .Some(existing) = by_ns.remove(g.ns) else { continue }
+            existing.defs.push(move ndef)
+            by_ns.insert(g.ns.clone(), move existing)
+        }
+    }
+    NreplIndex { namespaces: move namespaces, by_ns }
+}
+
+priv fn core_namespace(ns_name: str) -> bool {
+    ns_name == "cljs.core" || ns_name == "clojure.core"
+}
+
+priv fn core_names() -> Vec<(str, str)> {
+    let raw = light_cljs.core_tables.core_public_bindings()
+    let out: Vec<(str, str)> = []
+    for i in 0..raw.len() {
+        let nm = raw[i].name
+        if light_cljs.core_fn_id.CoreFnId.resolve(nm).is_none()
+            && !light_cljs.compiler_names.core_macro(nm) {
+            continue
+        }
+        let kind = if raw[i].kind_tag == 1 {
+            "macro"
+        } else {
+            match light_cljs.core_tables.core_metadata(nm) {
+                .Some(m) => if m.contains(":arglists ([") { "function" } else { "var" }
+                .None => "var"
+            }
+        }
+        out.push((nm.clone(), kind))
+    }
+    out
+}
+
+priv fn push_datum_name(nm: light_cljs.compiler_data.Name, mut out: std.bytes.Bytes) {
+    if nm.ns is .Some(ns_u16) {
+        out.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of()))
+        out.push_byte('/')
+    }
+    out.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(nm.name.view_of()))
+}
+
+priv fn datum_edn(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId, mut out: std.bytes.Bytes) {
+    match arena.entries[id.index].kind {
+        .Nil => out.push_str("nil")
+        .Boolean(v) => out.push_str(if v { "true" } else { "false" })
+        .Integer(n) => out.push_i64(n)
+        .Double(n) => out.push_str(std.text.show(n))
+        .String(us) => light_cljs.dev_repl_util.edn_string(mut out, light_cljs.compiler_data.utf16_to_utf8_lossy(us.view_of()))
+        .Symbol(nm) => push_datum_name(nm, mut out)
+        .Keyword(nm) => {
+            out.push_byte(':')
+            push_datum_name(nm, mut out)
+        }
+        .List(items) => {
+            out.push_byte('(')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(' ') }
+                datum_edn(arena, items[i], mut out)
+            }
+            out.push_byte(')')
+        }
+        .Vector(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(' ') }
+                datum_edn(arena, items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Map(items) => {
+            out.push_byte('{')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(' ') }
+                datum_edn(arena, items[i], mut out)
+            }
+            out.push_byte('}')
+        }
+        .Set(items) => {
+            out.push_str("#{")
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(' ') }
+                datum_edn(arena, items[i], mut out)
+            }
+            out.push_byte('}')
+        }
+        _ => out.push_byte('_')
+    }
+}
+
+priv fn fill_info_from_datum(
+    arena: light_cljs.compiler_data.DatumArena,
+    root: light_cljs.compiler_data.DatumId,
+    mut info: Info
+) {
+    let items: [light_cljs.compiler_data.DatumId] = match arena.entries[root.index].kind {
+        .Map(cs) => cs.view_of()
+        _ => return
+    }
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let kid = items[i]
+        let vid = items[i + 1]
+        if arena.entries[kid.index].kind is .Keyword(kname) {
+            if kname.ns.is_none() {
+                let kstr = light_cljs.compiler_data.utf16_to_utf8_lossy(kname.name.view_of())
+                if kstr == "doc" {
+                    if arena.entries[vid.index].kind is .String(us) {
+                        info.doc = .Some(light_cljs.compiler_data.utf16_to_utf8_lossy(us.view_of()))
+                    }
+                } else if kstr == "file" {
+                    if arena.entries[vid.index].kind is .String(us) {
+                        info.file = .Some(light_cljs.compiler_data.utf16_to_utf8_lossy(us.view_of()))
+                    }
+                } else if kstr == "line" {
+                    if arena.entries[vid.index].kind is .Integer(n) {
+                        info.line = .Some(n)
+                    }
+                } else if kstr == "column" {
+                    if arena.entries[vid.index].kind is .Integer(n) {
+                        info.column = .Some(n)
+                    }
+                } else if kstr == "arglists" {
+                    let target = match arena.entries[vid.index].kind {
+                        .List(cs) => {
+                            if cs.len() == 2 {
+                                match arena.entries[cs[0].index].kind {
+                                    .Symbol(sn) => {
+                                        if sn.ns.is_none() && u16_eq_ascii(sn.name.view_of(), "quote") {
+                                            cs[1]
+                                        } else {
+                                            vid
+                                        }
+                                    }
+                                    _ => vid
+                                }
+                            } else {
+                                vid
+                            }
+                        }
+                        _ => vid
+                    }
+                    let buf = std.bytes.Bytes.new()
+                    datum_edn(arena, target, mut buf)
+                    info.arglists = .Some(buf.to_str() ?? "")
+                }
+            }
+        }
+        i += 2
+    }
+}
+
+priv fn fill_core_metadata(name: str, mut info: Info) {
+    let .Some(meta_text) = light_cljs.core_tables.core_metadata(name) else { return }
+    let src = light_cljs.compiler_data.Source.new(0, "<core metadata>", meta_text)
+    let tree = match try light_cljs.parser.parse(meta_text) {
+        .Ok(t) => move t
+        .Err(_) => return
+    }
+    if tree.roots.is_empty() { return }
+    let root = tree.roots[0]
+    let view_ns = light_cljs.compiler_reader.NamespaceView.new("cljs.core", src.id)
+    let core = light_cljs.compiler_reader.CoreBindings.new()
+    let ngen = light_cljs.compiler_reader.NameGen.new()
+    match try light_cljs.compiler_reader.lower_form(src, tree, root, view_ns, core, [], mut ngen) {
+        .Ok(form) => fill_info_from_datum(form.arena, form.data[form.root.index], mut info)
+        .Err(_) => ()
+    }
+}
+
+priv fn qualified_ns(index: NreplIndex, ns_name: str, qualifier: str) -> str {
+    if index.by_ns.get_view(ns_name) is .Some(n) {
+        for i in 0..n.aliases.len() {
+            if n.aliases[i].0 == qualifier {
+                return n.aliases[i].1.clone()
+            }
+        }
+    }
+    qualifier.clone()
+}
+
+priv fn public_names(index: NreplIndex, ns_name: str, include_private: bool) -> Vec<(str, str)> {
+    if core_namespace(ns_name) {
+        return core_names()
+    }
+    let out: Vec<(str, str)> = []
+    let .Some(n) = index.by_ns.get_view(ns_name) else { return out }
+    for i in 0..n.defs.len() {
+        let d = n.defs[i]
+        if include_private || !d.private {
+            out.push((d.name.clone(), d.kind.clone()))
+        }
+    }
+    for i in 0..n.macros.len() {
+        let m = n.macros[i]
+        out.push((m.clone(), "macro"))
+    }
+    out
+}
+
+priv fn ns_has_macro(index: NreplIndex, ns_name: str, name: str) -> bool {
+    let .Some(n) = index.by_ns.get_view(ns_name) else { return false }
+    slice_contains_str(n.macros.view_of(), name)
+}
+
+priv fn info_of(index: NreplIndex, ns_name: str, name: str) -> Option<Info> {
+    if core_namespace(ns_name) {
+        let cns = core_names()
+        for i in 0..cns.len() {
+            if cns[i].0 == name {
+                let info = Info {
+                    ns_name: "cljs.core"
+                    name: name.clone()
+                    kind: cns[i].1.clone()
+                    arglists: .None
+                    doc: .None
+                    file: .None
+                    line: .None
+                    column: .None
+                }
+                fill_core_metadata(name, mut info)
+                return .Some(move info)
+            }
+        }
+        return .None
+    }
+    if index.by_ns.get_view(ns_name) is .Some(n) {
+        for i in 0..n.defs.len() {
+            let d = n.defs[i]
+            if d.name == name {
+                return .Some(Info {
+                    ns_name: ns_name.clone()
+                    name: name.clone()
+                    kind: d.kind.clone()
+                    arglists: clone_opt_str(d.arglists)
+                    doc: clone_opt_str(d.doc)
+                    file: clone_opt_str(d.file)
+                    line: d.line
+                    column: d.column
+                })
+            }
+        }
+    }
+    if ns_has_macro(index, ns_name, name) {
+        return .Some(Info {
+            ns_name: ns_name.clone()
+            name: name.clone()
+            kind: "macro"
+            arglists: .None
+            doc: .None
+            file: .None
+            line: .None
+            column: .None
+        })
+    }
+    .None
+}
+
+priv fn add_completion(mut found: Map<str, Completion>, candidate: str, ns_name: Option<str>, kind: str) {
+    if !found.contains(candidate) {
+        found.insert(candidate.clone(), Completion {
+            candidate: candidate.clone()
+            ns_name: clone_opt_str(ns_name)
+            kind: kind.clone()
+        })
+    }
+}
+
+priv fn sorted_completions(found: Map<str, Completion>) -> Vec<Completion> {
+    let keys: Vec<str> = []
+    let kv = found.keys_view()
+    for i in 0..kv.len() { keys.push(kv[i].clone()) }
+    keys.sort()
+    let out: Vec<Completion> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        if found.get_view(keys[i]) is .Some(c) {
+            out.push(Completion {
+                candidate: c.candidate.clone()
+                ns_name: clone_opt_str(c.ns_name)
+                kind: c.kind.clone()
+            })
+        }
+    }
+    out
+}
+
+pub fn completions(index: NreplIndex, ns_name: str, prefix: str) -> Vec<Completion> {
+    let found: Map<str, Completion> = Map.new()
+    let slash_opt: Option<u64> = try prefix.find("/")
+    if slash_opt is .Some(slash) && slash > 0 {
+        let qual = prefix[0..slash].clone()
+        let rest = prefix[(slash + 1)..prefix.len()].clone()
+        let target = qualified_ns(index, ns_name, qual)
+        let pubs = public_names(index, target, target == ns_name)
+        for i in 0..pubs.len() {
+            if pubs[i].0.starts_with(rest) {
+                add_completion(mut found, "$qual/${pubs[i].0}", .Some(target.clone()), pubs[i].1.clone())
+            }
+        }
+        return sorted_completions(found)
+    }
+    let own_pubs = public_names(index, ns_name, true)
+    for i in 0..own_pubs.len() {
+        if own_pubs[i].0.starts_with(prefix) {
+            add_completion(mut found, own_pubs[i].0.clone(), .Some(ns_name.clone()), own_pubs[i].1.clone())
+        }
+    }
+    if index.by_ns.get_view(ns_name) is .Some(ctx) {
+        for i in 0..ctx.refers.len() {
+            let local = ctx.refers[i].0
+            let target = ctx.refers[i].1.clone()
+            let orig = ctx.refers[i].2.clone()
+            if local.starts_with(prefix) {
+                let kind = match info_of(index, target, orig) {
+                    .Some(info) => info.kind
+                    .None => "var"
+                }
+                if !found.contains(local) {
+                    found.insert(local.clone(), Completion { candidate: local.clone(), ns_name: .Some(target.clone()), kind })
+                }
+            }
+        }
+    }
+    let cns = core_names()
+    for i in 0..cns.len() {
+        let nm = cns[i].0
+        if nm.starts_with(prefix) {
+            let excluded = match index.by_ns.get_view(ns_name) {
+                .Some(ctx) => slice_contains_str(ctx.excludes.view_of(), nm)
+                .None => false
+            }
+            if !excluded {
+                if !found.contains(nm) {
+                    found.insert(nm.clone(), Completion { candidate: nm.clone(), ns_name: .Some("cljs.core"), kind: cns[i].1.clone() })
+                }
+            }
+        }
+    }
+    if index.by_ns.get_view(ns_name) is .Some(ctx) {
+        for i in 0..ctx.aliases.len() {
+            let al = ctx.aliases[i].0
+            if al.starts_with(prefix) {
+                if !found.contains(al) {
+                    found.insert(al.clone(), Completion { candidate: al.clone(), ns_name: .None, kind: "namespace" })
+                }
+            }
+        }
+    }
+    for i in 0..index.namespaces.len() {
+        let kn = index.namespaces[i]
+        if kn.starts_with(prefix) {
+            if !found.contains(kn) {
+                found.insert(kn.clone(), Completion { candidate: kn.clone(), ns_name: .None, kind: "namespace" })
+            }
+        }
+    }
+    sorted_completions(found)
+}
+
+pub fn lookup(index: NreplIndex, ns_name: str, symbol: str) -> Option<Info> {
+    let slash_opt: Option<u64> = try symbol.find("/")
+    if slash_opt is .Some(slash) && slash > 0 && slash + 1 < symbol.len() {
+        let qual = symbol[0..slash].clone()
+        let name = symbol[(slash + 1)..symbol.len()].clone()
+        let target = qualified_ns(index, ns_name, qual)
+        return info_of(index, target, name)
+    }
+    if index.by_ns.get_view(ns_name) is .Some(ctx) {
+        for i in 0..ctx.defs.len() {
+            if ctx.defs[i].name == symbol {
+                return info_of(index, ns_name, symbol)
+            }
+        }
+        if slice_contains_str(ctx.macros.view_of(), symbol) {
+            return info_of(index, ns_name, symbol)
+        }
+        for i in 0..ctx.refers.len() {
+            if ctx.refers[i].0 == symbol {
+                return info_of(index, ctx.refers[i].1, ctx.refers[i].2)
+            }
+        }
+        if slice_contains_str(ctx.excludes.view_of(), symbol) {
+            return .None
+        }
+    }
+    info_of(index, "cljs.core", symbol)
+}
+
+priv fn add_dict_entry(mut doc: light_cljs.bencode.BencodeDoc, mut entries: Vec<light_cljs.bencode.DictEntry>, key: str, value: light_cljs.bencode.BencodeId) {
+    let kbs: [u8] = key
+    let kv: Vec<u8> = Vec.with_capacity(kbs.len())
+    for b in kbs { kv.push(b) }
+    entries.push(light_cljs.bencode.DictEntry { key: move kv, value })
+}
+
+priv fn send_reply(
+    fd: std.os.Fd,
+    req_doc: light_cljs.bencode.BencodeDoc,
+    req_id: light_cljs.bencode.BencodeId,
+    session: Option<str>,
+    mut resp_doc: light_cljs.bencode.BencodeDoc,
+    mut entries: Vec<light_cljs.bencode.DictEntry>
+) needs { std.sys.Net } {
+    if req_doc.get(req_id, "id") is .Some(msg_id) {
+        let cloned = light_cljs.bencode.BencodeDoc.clone_node(mut resp_doc, req_doc, msg_id)
+        add_dict_entry(mut resp_doc, mut entries, "id", cloned)
+    }
+    if session is .Some(sid) {
+        let sv = resp_doc.add_text(sid)
+        add_dict_entry(mut resp_doc, mut entries, "session", sv)
+    }
+    let root = resp_doc.add_dict(std.mem.replace(mut entries, []))
+    let buf = std.bytes.Bytes.new()
+    resp_doc.write(root, mut buf)
+    std.sys.Net.send(fd, buf.view_of()) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn send_status(
+    fd: std.os.Fd,
+    req_doc: light_cljs.bencode.BencodeDoc,
+    req_id: light_cljs.bencode.BencodeId,
+    session: Option<str>,
+    statuses: [str]
+) needs { std.sys.Net } {
+    let d = light_cljs.bencode.BencodeDoc.new()
+    let sv = d.add_texts(statuses)
+    let entries: Vec<light_cljs.bencode.DictEntry> = []
+    add_dict_entry(mut d, mut entries, "status", sv)
+    send_reply(fd, req_doc, req_id, session, mut d, mut entries)
+}
+
+priv fn resolve_req_ns(
+    req_doc: light_cljs.bencode.BencodeDoc,
+    req_id: light_cljs.bencode.BencodeId,
+    own: Option<str>,
+    shared: view std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.DevServerState>>
+) -> str {
+    if req_doc.get(req_id, "ns") is .Some(nid) {
+        if req_doc.as_str(nid) is .Some(ns_s) {
+            if !ns_s.is_empty() { return ns_s.clone() }
+        }
+    }
+    let req_sid: Option<str> = match req_doc.get(req_id, "session") {
+        .Some(sid_id) => req_doc.as_str(sid_id)
+        .None => clone_opt_str(own)
+    }
+    shared.with_mutex { mut st =>
+        if req_sid is .Some(sid) {
+            if st.session_ns(sid) is .Some(ns_v) {
+                return ns_v
+            }
+        }
+        if st.entry.is_empty() { "cljs.user" } else { st.entry.clone() }
+    }
+}
+
+priv fn ensure_session(
+    fd: std.os.Fd,
+    req_doc: light_cljs.bencode.BencodeDoc,
+    req_id: light_cljs.bencode.BencodeId,
+    mut opened: Vec<str>,
+    mut own: Option<str>,
+    shared: view std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.DevServerState>>
+) -> Option<str> needs { std.sys.Net } {
+    if req_doc.get(req_id, "session") is .Some(sid_id) {
+        if req_doc.as_str(sid_id) is .Some(sid) {
+            let exists = shared.with_mutex { mut st => st.repl_sessions.contains(sid) }
+            if exists {
+                return .Some(sid.clone())
+            }
+            send_status(fd, req_doc, req_id, .Some(sid.clone()), ["error", "unknown-session", "done"])
+            return .None
+        }
+    }
+    if own is .Some(s) {
+        let exists = shared.with_mutex { mut st => st.repl_sessions.contains(s) }
+        if exists {
+            return .Some(s.clone())
+        }
+    }
+    let (new_sid, _) = shared.with_mutex { mut st => st.open_session(.None) }
+    opened.push(new_sid.clone())
+    own = .Some(new_sid.clone())
+    .Some(new_sid)
+}
+
+priv fn set_repl_ns(mut rs: light_cljs.repl_session.ReplSession, ns_name: str) {
+    let b = std.bytes.Bytes.new()
+    light_cljs.source_map.json_string_into(mut b, ns_name)
+    let lit = b.to_str() ?? "\"cljs.user\""
+    let _ = rs.vm.eval_script("globalThis.__lightReplSetNs($lit); null;", 10000000)
+    rs.ns = ns_name.clone()
+}
+
+priv fn line_col_after(text: str, line: u64, col: u64) -> (u64, u64) {
+    let bs: [u8] = text
+    let nl_count: u64 = 0
+    let last_nl: Option<u64> = .None
+    for i in 0..bs.len() {
+        if bs[i] == '\n' {
+            nl_count += 1
+            last_nl = .Some(i)
+        }
+    }
+    match last_nl {
+        .Some(pos) => (line + nl_count, bs.len() - pos)
+        .None => (line, col + bs.len())
+    }
+}
+
+priv fn handle_eval(
+    fd: std.os.Fd,
+    req_doc: light_cljs.bencode.BencodeDoc,
+    req_id: light_cljs.bencode.BencodeId,
+    load_file: bool,
+    mut opened: Vec<str>,
+    mut own: Option<str>,
+    shared: view std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.DevServerState>>,
+    mut repl_opt: Option<light_cljs.repl_session.ReplSession>,
+    source_roots: [str]
+) needs { std.sys.Net, std.sys.Fs } {
+    let .Some(sid) = ensure_session(fd, req_doc, req_id, mut opened, mut own, shared) else { return }
+    let code_key = if load_file { "file" } else { "code" }
+    let code_opt: Option<str> = match req_doc.get(req_id, code_key) {
+        .Some(cid) => req_doc.as_str(cid)
+        .None => .None
+    }
+    let .Some(code) = code_opt else {
+        let what = if load_file { "no-file" } else { "no-code" }
+        send_status(fd, req_doc, req_id, .Some(sid), ["error", what, "done"])
+        return
+    }
+    let file_name: str = if load_file {
+        match req_doc.get(req_id, "file-path") {
+            .Some(fid) => req_doc.as_str(fid) ?? "<nrepl>"
+            .None => match req_doc.get(req_id, "file-name") {
+                .Some(fid) => req_doc.as_str(fid) ?? "<nrepl>"
+                .None => "<nrepl>"
+            }
+        }
+    } else {
+        match req_doc.get(req_id, "file") {
+            .Some(fid) => req_doc.as_str(fid) ?? "<nrepl>"
+            .None => "<nrepl>"
+        }
+    }
+    let start_line: u64 = if load_file { 1 } else {
+        match req_doc.get_int(req_id, "line") {
+            .Some(n) if n >= 1 => n.to_u64()
+            _ => 1
+        }
+    }
+    let start_col: u64 = if load_file { 1 } else {
+        match req_doc.get_int(req_id, "column") {
+            .Some(n) if n >= 1 => n.to_u64()
+            _ => 1
+        }
+    }
+    if repl_opt.is_none() {
+        let eopts = light_cljs.eval_cli.EvalCliOptions.new(true)
+        match light_cljs.repl_session.ReplSession.new(eopts, source_roots) {
+            .Ok(rs) => repl_opt = .Some(move rs)
+            .Err(err) => {
+                let d = light_cljs.bencode.BencodeDoc.new()
+                let ev = d.add_text("$err\n")
+                let entries: Vec<light_cljs.bencode.DictEntry> = []
+                add_dict_entry(mut d, mut entries, "err", ev)
+                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d, mut entries)
+                send_status(fd, req_doc, req_id, .Some(sid), ["error", "done"])
+                return
+            }
+        }
+    }
+    let .Some(rs) = std.mem.replace(mut repl_opt, .None) else { return }
+    let sess_ns = shared.with_mutex { mut st => st.session_ns(sid) ?? rs.ns.clone() }
+    if sess_ns != rs.ns {
+        set_repl_ns(mut rs, sess_ns)
+    }
+    let prev_ns = rs.ns.clone()
+    if req_doc.get(req_id, "ns") is .Some(nid) {
+        if req_doc.as_str(nid) is .Some(req_ns) {
+            if !req_ns.is_empty() && req_ns != rs.ns {
+                set_repl_ns(mut rs, req_ns)
+            }
+        }
+    }
+    let rem = code.clone()
+    let cur_line = start_line
+    let cur_col = start_col
+    let last_val: Option<str> = .None
+    let had_err = false
+    loop {
+        match light_cljs.repl_connect.next_single_form(rem) {
+            .Forms(end_pos) => {
+                let chunk = rem[0..end_pos].clone()
+                let tail = rem[end_pos..rem.len()].clone()
+                let step = rs.eval_form_text(file_name, chunk, cur_line, cur_col)
+                let (nl, nc) = line_col_after(chunk, cur_line, cur_col)
+                cur_line = nl
+                cur_col = nc
+                rem = move tail
+                if step.ok {
+                    if load_file {
+                        last_val = .Some(move step.printed)
+                    } else {
+                        let d = light_cljs.bencode.BencodeDoc.new()
+                        let vv = d.add_text(step.printed)
+                        let nv = d.add_text(rs.ns)
+                        let entries: Vec<light_cljs.bencode.DictEntry> = []
+                        add_dict_entry(mut d, mut entries, "value", vv)
+                        add_dict_entry(mut d, mut entries, "ns", nv)
+                        send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d, mut entries)
+                    }
+                } else {
+                    last_val = .None
+                    had_err = true
+                    let d1 = light_cljs.bencode.BencodeDoc.new()
+                    let ev = d1.add_text("${step.error}\n")
+                    let e1: Vec<light_cljs.bencode.DictEntry> = []
+                    add_dict_entry(mut d1, mut e1, "err", ev)
+                    send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d1, mut e1)
+                    let d2 = light_cljs.bencode.BencodeDoc.new()
+                    let exv = d2.add_text("light-cljs/eval-error")
+                    let rexv = d2.add_text("light-cljs/eval-error")
+                    let stv = d2.add_texts(["eval-error"])
+                    let e2: Vec<light_cljs.bencode.DictEntry> = []
+                    add_dict_entry(mut d2, mut e2, "ex", exv)
+                    add_dict_entry(mut d2, mut e2, "root-ex", rexv)
+                    add_dict_entry(mut d2, mut e2, "status", stv)
+                    send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d2, mut e2)
+                    break
+                }
+            }
+            .Empty => break
+            .Incomplete => {
+                had_err = true
+                let d1 = light_cljs.bencode.BencodeDoc.new()
+                let ev = d1.add_text("unexpected end of input\n")
+                let e1: Vec<light_cljs.bencode.DictEntry> = []
+                add_dict_entry(mut d1, mut e1, "err", ev)
+                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d1, mut e1)
+                let d2 = light_cljs.bencode.BencodeDoc.new()
+                let exv = d2.add_text("light-cljs/compile-error")
+                let rexv = d2.add_text("light-cljs/compile-error")
+                let stv = d2.add_texts(["eval-error"])
+                let e2: Vec<light_cljs.bencode.DictEntry> = []
+                add_dict_entry(mut d2, mut e2, "ex", exv)
+                add_dict_entry(mut d2, mut e2, "root-ex", rexv)
+                add_dict_entry(mut d2, mut e2, "status", stv)
+                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d2, mut e2)
+                break
+            }
+            .Error(msg) => {
+                had_err = true
+                let d1 = light_cljs.bencode.BencodeDoc.new()
+                let ev = d1.add_text("$msg\n")
+                let e1: Vec<light_cljs.bencode.DictEntry> = []
+                add_dict_entry(mut d1, mut e1, "err", ev)
+                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d1, mut e1)
+                let d2 = light_cljs.bencode.BencodeDoc.new()
+                let exv = d2.add_text("light-cljs/compile-error")
+                let rexv = d2.add_text("light-cljs/compile-error")
+                let stv = d2.add_texts(["eval-error"])
+                let e2: Vec<light_cljs.bencode.DictEntry> = []
+                add_dict_entry(mut d2, mut e2, "ex", exv)
+                add_dict_entry(mut d2, mut e2, "root-ex", rexv)
+                add_dict_entry(mut d2, mut e2, "status", stv)
+                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d2, mut e2)
+                break
+            }
+        }
+    }
+    if load_file {
+        if rs.ns != prev_ns {
+            set_repl_ns(mut rs, prev_ns)
+        }
+        if !had_err {
+            if last_val is .Some(lv) {
+                let d = light_cljs.bencode.BencodeDoc.new()
+                let vv = d.add_text(lv)
+                let nv = d.add_text(rs.ns)
+                let entries: Vec<light_cljs.bencode.DictEntry> = []
+                add_dict_entry(mut d, mut entries, "value", vv)
+                add_dict_entry(mut d, mut entries, "ns", nv)
+                send_reply(fd, req_doc, req_id, .Some(sid.clone()), mut d, mut entries)
+            }
+        }
+    }
+    let final_ns = rs.ns.clone()
+    repl_opt = .Some(move rs)
+    shared.with_mutex { mut st =>
+        st.repl_sessions.insert(sid.clone(), final_ns)
+    }
+    send_status(fd, req_doc, req_id, .Some(sid), ["done"])
+}
+
+priv fn handle_message(
+    fd: std.os.Fd,
+    req_doc: light_cljs.bencode.BencodeDoc,
+    req_id: light_cljs.bencode.BencodeId,
+    mut opened: Vec<str>,
+    mut own: Option<str>,
+    shared: view std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.DevServerState>>,
+    mut repl_opt: Option<light_cljs.repl_session.ReplSession>,
+    source_roots: [str]
+) needs { std.sys.Net, std.sys.Fs } {
+    let op: str = match req_doc.get(req_id, "op") {
+        .Some(oid) => req_doc.as_str(oid) ?? ""
+        .None => ""
+    }
+    let req_session: Option<str> = match req_doc.get(req_id, "session") {
+        .Some(sid_id) => req_doc.as_str(sid_id)
+        .None => .None
+    }
+    if op == "describe" {
+        let d = light_cljs.bencode.BencodeDoc.new()
+        let ops_entries: Vec<light_cljs.bencode.DictEntry> = []
+        for i in 0..light_cljs.bencode.OPS.len() {
+            let empty_dict = d.add_dict([])
+            add_dict_entry(mut d, mut ops_entries, light_cljs.bencode.OPS[i], empty_dict)
+        }
+        let ops_id = d.add_dict(move ops_entries)
+
+        let nr_entries: Vec<light_cljs.bencode.DictEntry> = []
+        let v1 = d.add_int(1)
+        let v0a = d.add_int(0)
+        let v0b = d.add_int(0)
+        let vs = d.add_text("1.0.0")
+        add_dict_entry(mut d, mut nr_entries, "major", v1)
+        add_dict_entry(mut d, mut nr_entries, "minor", v0a)
+        add_dict_entry(mut d, mut nr_entries, "incremental", v0b)
+        add_dict_entry(mut d, mut nr_entries, "version-string", vs)
+        let nr_id = d.add_dict(move nr_entries)
+
+        let lc_entries: Vec<light_cljs.bencode.DictEntry> = []
+        let lvs = d.add_text(VERSION)
+        add_dict_entry(mut d, mut lc_entries, "version-string", lvs)
+        let lc_id = d.add_dict(move lc_entries)
+
+        let ver_entries: Vec<light_cljs.bencode.DictEntry> = []
+        add_dict_entry(mut d, mut ver_entries, "nrepl", nr_id)
+        add_dict_entry(mut d, mut ver_entries, "light-cljs", lc_id)
+        let ver_id = d.add_dict(move ver_entries)
+
+        let cur_ns = resolve_req_ns(req_doc, req_id, own, shared)
+        let aux_entries: Vec<light_cljs.bencode.DictEntry> = []
+        let nsv = d.add_text(cur_ns)
+        add_dict_entry(mut d, mut aux_entries, "current-ns", nsv)
+        let aux_id = d.add_dict(move aux_entries)
+
+        let st_id = d.add_texts(["done"])
+        let entries: Vec<light_cljs.bencode.DictEntry> = []
+        add_dict_entry(mut d, mut entries, "ops", ops_id)
+        add_dict_entry(mut d, mut entries, "versions", ver_id)
+        add_dict_entry(mut d, mut entries, "aux", aux_id)
+        add_dict_entry(mut d, mut entries, "status", st_id)
+        send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
+        return
+    }
+    if op == "clone" {
+        let (_, new_id) = shared.with_mutex { mut st =>
+            let (id, ns) = st.open_session(clone_opt_str(req_session))
+            (ns, id)
+        }
+        opened.push(new_id.clone())
+        let d = light_cljs.bencode.BencodeDoc.new()
+        let nsv = d.add_text(new_id)
+        let stv = d.add_texts(["done"])
+        let entries: Vec<light_cljs.bencode.DictEntry> = []
+        add_dict_entry(mut d, mut entries, "new-session", nsv)
+        add_dict_entry(mut d, mut entries, "status", stv)
+        send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
+        return
+    }
+    if op == "close" {
+        let .Some(sid) = ensure_session(fd, req_doc, req_id, mut opened, mut own, shared) else { return }
+        shared.with_mutex { mut st =>
+            let _ = st.close_session(sid)
+        }
+        let keep: Vec<str> = []
+        for i in 0..opened.len() {
+            if opened[i] != sid { keep.push(opened[i].clone()) }
+        }
+        opened = move keep
+        if own is .Some(o) && o == sid { own = .None }
+        send_status(fd, req_doc, req_id, .Some(sid), ["session-closed", "done"])
+        return
+    }
+    if op == "ls-sessions" {
+        let ids = shared.with_mutex { mut st => st.session_ids() }
+        let d = light_cljs.bencode.BencodeDoc.new()
+        let sv = d.add_texts(ids.view_of())
+        let stv = d.add_texts(["done"])
+        let entries: Vec<light_cljs.bencode.DictEntry> = []
+        add_dict_entry(mut d, mut entries, "sessions", sv)
+        add_dict_entry(mut d, mut entries, "status", stv)
+        send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
+        return
+    }
+    if op == "interrupt" {
+        let .Some(sid) = ensure_session(fd, req_doc, req_id, mut opened, mut own, shared) else { return }
+        send_status(fd, req_doc, req_id, .Some(sid), ["session-idle", "done"])
+        return
+    }
+    if op == "completions" {
+        let ns_name = resolve_req_ns(req_doc, req_id, own, shared)
+        let prefix = match req_doc.get(req_id, "prefix") {
+            .Some(pid) => req_doc.as_str(pid) ?? ""
+            .None => ""
+        }
+        let idx = shared.with_mutex { mut st => NreplIndex.clone_index(st.index) }
+        let found = completions(idx, ns_name, prefix)
+        let d = light_cljs.bencode.BencodeDoc.new()
+        let list_items: Vec<light_cljs.bencode.BencodeId> = Vec.with_capacity(found.len())
+        for i in 0..found.len() {
+            let c = found[i]
+            let ce: Vec<light_cljs.bencode.DictEntry> = []
+            let cv = d.add_text(c.candidate)
+            let tv = d.add_text(c.kind)
+            add_dict_entry(mut d, mut ce, "candidate", cv)
+            add_dict_entry(mut d, mut ce, "type", tv)
+            if c.ns_name is .Some(cn) {
+                let nsv = d.add_text(cn)
+                add_dict_entry(mut d, mut ce, "ns", nsv)
+            }
+            list_items.push(d.add_dict(move ce))
+        }
+        let lv = d.add_list(move list_items)
+        let stv = d.add_texts(["done"])
+        let entries: Vec<light_cljs.bencode.DictEntry> = []
+        add_dict_entry(mut d, mut entries, "completions", lv)
+        add_dict_entry(mut d, mut entries, "status", stv)
+        send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
+        return
+    }
+    if op == "lookup" {
+        let ns_name = resolve_req_ns(req_doc, req_id, own, shared)
+        let sym_a = match req_doc.get(req_id, "sym") {
+            .Some(sid_id) => req_doc.as_str(sid_id) ?? ""
+            .None => ""
+        }
+        let symbol = if sym_a.is_empty() {
+            match req_doc.get(req_id, "symbol") {
+                .Some(sid_id) => req_doc.as_str(sid_id) ?? ""
+                .None => ""
+            }
+        } else {
+            move sym_a
+        }
+        let idx = shared.with_mutex { mut st => NreplIndex.clone_index(st.index) }
+        let d = light_cljs.bencode.BencodeDoc.new()
+        let entries: Vec<light_cljs.bencode.DictEntry> = []
+        match lookup(idx, ns_name, symbol) {
+            .Some(info) => {
+                let ie: Vec<light_cljs.bencode.DictEntry> = []
+                let nsv = d.add_text(info.ns_name)
+                let nmv = d.add_text(info.name)
+                let kv = d.add_text(info.kind)
+                add_dict_entry(mut d, mut ie, "ns", nsv)
+                add_dict_entry(mut d, mut ie, "name", nmv)
+                add_dict_entry(mut d, mut ie, "type", kv)
+                if info.kind == "macro" {
+                    let mv = d.add_text("true")
+                    add_dict_entry(mut d, mut ie, "macro", mv)
+                }
+                if info.arglists is .Some(a) {
+                    let av = d.add_text(a)
+                    add_dict_entry(mut d, mut ie, "arglists-str", av)
+                }
+                if info.doc is .Some(dc) {
+                    let dv = d.add_text(dc)
+                    add_dict_entry(mut d, mut ie, "doc", dv)
+                }
+                if info.file is .Some(f) {
+                    let fv = d.add_text(f)
+                    add_dict_entry(mut d, mut ie, "file", fv)
+                }
+                if info.line is .Some(ln) {
+                    let lnv = d.add_int(ln)
+                    add_dict_entry(mut d, mut ie, "line", lnv)
+                }
+                if info.column is .Some(cl) {
+                    let clv = d.add_int(cl)
+                    add_dict_entry(mut d, mut ie, "column", clv)
+                }
+                let info_id = d.add_dict(move ie)
+                let stv = d.add_texts(["done"])
+                add_dict_entry(mut d, mut entries, "info", info_id)
+                add_dict_entry(mut d, mut entries, "status", stv)
+            }
+            .None => {
+                let info_id = d.add_dict([])
+                let stv = d.add_texts(["done", "no-info"])
+                add_dict_entry(mut d, mut entries, "info", info_id)
+                add_dict_entry(mut d, mut entries, "status", stv)
+            }
+        }
+        send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
+        return
+    }
+    if op == "eval" || op == "load-file" {
+        handle_eval(fd, req_doc, req_id, op == "load-file", mut opened, mut own, shared, mut repl_opt, source_roots)
+        return
+    }
+    let d = light_cljs.bencode.BencodeDoc.new()
+    let stv = d.add_texts(["error", "unknown-op", "done"])
+    let opv = d.add_text(op)
+    let entries: Vec<light_cljs.bencode.DictEntry> = []
+    add_dict_entry(mut d, mut entries, "status", stv)
+    add_dict_entry(mut d, mut entries, "op", opv)
+    send_reply(fd, req_doc, req_id, req_session, mut d, mut entries)
+}
+
+pub fn serve_connection(
+    fd_raw: i32,
+    has_initial_d: bool,
+    move shared: std.sync.Shared<std.sync.Mutex<light_cljs.dev_server.DevServerState>>
+) needs { std.sys.Net, std.sys.Fs } {
+    let fd = std.os.from_raw(fd_raw)
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    if has_initial_d {
+        rx.push_byte('d')
+    }
+    let source_roots = shared.with_mutex { mut st =>
+        let cp: Vec<str> = Vec.with_capacity(st.source_roots.len())
+        for i in 0..st.source_roots.len() { cp.push(st.source_roots[i].clone()) }
+        cp
+    }
+    let opened: Vec<str> = []
+    let own: Option<str> = .None
+    let repl_opt: Option<light_cljs.repl_session.ReplSession> = .None
+    let alive = true
+    while alive {
+        let doc = light_cljs.bencode.BencodeDoc.new()
+        let parsed = light_cljs.bencode.parse_prefix(mut doc, rx.view_of())
+        if parsed.tag == 0 {
+            let n = std.sys.Net.recv_upto(fd, mut rx, 4096) catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { break }
+        } else if parsed.tag == 1 {
+            let next_rx = std.bytes.Bytes.new()
+            let cur_v = rx.view_of()
+            if parsed.consumed < cur_v.len() {
+                next_rx.push_bytes(cur_v[parsed.consumed..cur_v.len()])
+            }
+            rx = move next_rx
+            if !(doc.nodes[parsed.id.index] is .Dict(_)) {
+                alive = false
+            } else {
+                handle_message(fd, doc, parsed.id, mut opened, mut own, shared, mut repl_opt, source_roots.view_of())
+            }
+        } else {
+            alive = false
+        }
+    }
+    shared.with_mutex { mut st =>
+        for i in 0..opened.len() {
+            let _ = st.close_session(opened[i])
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex(move shared)
+}

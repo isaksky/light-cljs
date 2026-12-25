@@ -294,3 +294,65 @@ pub fn parse(mut doc: BencodeDoc, data: [u8]) -> Result<Option<BencodeId>, str> 
         .Err(e) => .Err(e.clone())
     }
 }
+
+pub struct PrefixResult {
+    /// 0 = Incomplete, 1 = Complete, 2 = Error
+    pub tag: u8
+    pub id: BencodeId
+    pub consumed: u64
+    pub error: str
+}
+
+pub fn parse_prefix(mut doc: BencodeDoc, data: [u8]) -> PrefixResult {
+    if data.is_empty() {
+        return PrefixResult { tag: 0, id: BencodeId { index: 0 }, consumed: 0, error: "" }
+    }
+    let r = Reader { data, pos: 0, budget: MAX_MESSAGE_BYTES }
+    let first = match next_byte(mut r, true) {
+        .Ok(.Some(b)) => b
+        .Ok(.None) => return PrefixResult { tag: 0, id: BencodeId { index: 0 }, consumed: 0, error: "" }
+        .Err(e) => return PrefixResult { tag: 2, id: BencodeId { index: 0 }, consumed: 0, error: e.clone() }
+    }
+    match parse_value(mut doc, mut r, first, 0) {
+        .Ok(id) => PrefixResult { tag: 1, id, consumed: r.pos, error: "" }
+        .Err(e) => {
+            if e == "unexpected end of file" || e == "failed to fill whole buffer" {
+                PrefixResult { tag: 0, id: BencodeId { index: 0 }, consumed: 0, error: "" }
+            } else {
+                PrefixResult { tag: 2, id: BencodeId { index: 0 }, consumed: 0, error: e }
+            }
+        }
+    }
+}
+
+pub fn BencodeDoc.get_int(doc: BencodeDoc, id: BencodeId, key: str) -> Option<i64> {
+    let .Some(vid) = doc.get(id, key) else { return .None }
+    match doc.nodes[vid.index] {
+        .Integer(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn BencodeDoc.clone_node(mut dst: BencodeDoc, src: BencodeDoc, id: BencodeId) -> BencodeId {
+    match src.nodes[id.index] {
+        .Integer(n) => dst.add_int(n)
+        .Bytes(bs) => dst.add_bytes(bs)
+        .List(items) => {
+            let out: Vec<BencodeId> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(BencodeDoc.clone_node(mut dst, src, items[i]))
+            }
+            dst.add_list(move out)
+        }
+        .Dict(entries) => {
+            let out: Vec<DictEntry> = Vec.with_capacity(entries.len())
+            for i in 0..entries.len() {
+                let kcp: Vec<u8> = Vec.with_capacity(entries[i].key.len())
+                for kb in entries[i].key { kcp.push(kb) }
+                let vcp = BencodeDoc.clone_node(mut dst, src, entries[i].value)
+                out.push(DictEntry { key: move kcp, value: vcp })
+            }
+            dst.add_dict(move out)
+        }
+    }
+}
