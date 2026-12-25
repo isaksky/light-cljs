@@ -45,9 +45,10 @@ fn spin_duration_default() -> Duration {
     let mut us = DEFAULT_SPIN_US;
     if let Ok(env) = std::env::var("BBP_SPIN_US")
         && let Ok(parsed) = env.trim().parse::<u64>()
-            && parsed <= 10_000 {
-                us = parsed;
-            }
+        && parsed <= 10_000
+    {
+        us = parsed;
+    }
     Duration::from_micros(us)
 }
 

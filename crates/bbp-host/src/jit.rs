@@ -592,13 +592,12 @@ mod shared_method {
         let page_size = super::bbp_rt_jit_page_size().max(4096);
         if let Some((addr, used, size)) = st.chunks.last_mut() {
             let aligned = (*used + 15) & !15;
-            if aligned + len <= *size
-                && super::bbp_rt_jit_write_chunk(*addr, aligned, bytes, len) {
-                    let out = *addr + aligned as u64;
-                    *used = aligned + len;
-                    st.total_bytes += len;
-                    return out;
-                }
+            if aligned + len <= *size && super::bbp_rt_jit_write_chunk(*addr, aligned, bytes, len) {
+                let out = *addr + aligned as u64;
+                *used = aligned + len;
+                st.total_bytes += len;
+                return out;
+            }
         }
         let want = (65536i64).max(((len + page_size - 1) / page_size) * page_size);
         if st.total_bytes + want > SHARED_CODE_BUDGET {

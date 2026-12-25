@@ -294,7 +294,12 @@ pub fn consume_rep(handle: u64) {
 
 /// # Safety
 /// The handle must be live and the outputs writable. Consume the returned slices before modifying or releasing the channel.
-pub unsafe fn read_abort(handle: u64, out_aborted: *mut i32, out_msg: *mut *const u8, out_len: *mut i64) {
+pub unsafe fn read_abort(
+    handle: u64,
+    out_aborted: *mut i32,
+    out_msg: *mut *const u8,
+    out_len: *mut i64,
+) {
     if handle == 0 {
         return;
     }

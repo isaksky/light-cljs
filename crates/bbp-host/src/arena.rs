@@ -417,20 +417,20 @@ impl IsolateArena {
             let offset = unsafe { p.offset_from(self.base) as usize };
             if offset + old_rounded == self.cursor
                 && let Some(next_cursor) = offset.checked_add(new_rounded)
-                    && next_cursor <= self.cap
-                        && unsafe {
-                            sys::commit_up_to(self.base, self.cap, &mut self.committed, next_cursor)
-                        }
-                    {
-                        let delta = new_rounded - old_rounded;
-                        self.cursor = next_cursor;
-                        self.last_size = new_rounded;
-                        self.live_bytes += delta;
-                        if self.live_bytes > self.peak_live_bytes {
-                            self.peak_live_bytes = self.live_bytes;
-                        }
-                        return p;
-                    }
+                && next_cursor <= self.cap
+                && unsafe {
+                    sys::commit_up_to(self.base, self.cap, &mut self.committed, next_cursor)
+                }
+            {
+                let delta = new_rounded - old_rounded;
+                self.cursor = next_cursor;
+                self.last_size = new_rounded;
+                self.live_bytes += delta;
+                if self.live_bytes > self.peak_live_bytes {
+                    self.peak_live_bytes = self.live_bytes;
+                }
+                return p;
+            }
         }
         let np = self.alloc(new_bytes, align);
         if np.is_null() {
@@ -496,7 +496,8 @@ pub unsafe extern "C" fn bbp_rt_arena_realloc(
     new_bytes: usize,
     align: usize,
 ) -> *mut u8 {
-    with_active_arena(|a| unsafe { a.realloc(p, old_bytes, new_bytes, align) }).unwrap_or(ptr::null_mut())
+    with_active_arena(|a| unsafe { a.realloc(p, old_bytes, new_bytes, align) })
+        .unwrap_or(ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]

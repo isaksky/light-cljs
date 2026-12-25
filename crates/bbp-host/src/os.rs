@@ -222,10 +222,11 @@ pub unsafe extern "C" fn bbp_rt_os_list_dir(
 #[unsafe(no_mangle)]
 pub extern "C" fn bbp_rt_os_resource_dir(out: &mut ArenaVec<u8>) -> bool {
     if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent().and_then(|d| d.to_str()) {
-            out.append_slice(dir.as_bytes());
-            return true;
-        }
+        && let Some(dir) = exe.parent().and_then(|d| d.to_str())
+    {
+        out.append_slice(dir.as_bytes());
+        return true;
+    }
     false
 }
 
@@ -360,7 +361,12 @@ pub extern "C" fn bbp_rt_os_random_u64() -> u64 {
 #[unsafe(no_mangle)]
 /// # Safety
 /// The output buffer must be exclusively writable for its supplied length and any input buffer readable for its length.
-pub unsafe extern "C" fn bbp_rt_f64_digits(x: f64, out: *mut u8, out_len: usize, point: &mut i64) -> i64 {
+pub unsafe extern "C" fn bbp_rt_f64_digits(
+    x: f64,
+    out: *mut u8,
+    out_len: usize,
+    point: &mut i64,
+) -> i64 {
     if !x.is_finite() || x == 0.0 || out_len == 0 {
         *point = 0;
         return 0;
