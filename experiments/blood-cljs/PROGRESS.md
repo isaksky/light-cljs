@@ -35,7 +35,7 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6K | `dev_nrepl` Bencode codec & `dev_server` JSON codec (`bencode.blood`, `dev_json.blood`) | Done | 2 core + `stage6k_tests` + `stage6k_cli` + `cli` | 985 (incl. tests + cli) | ~550 (codecs) | 2 suites (bencode 20 lines/540 B, json 24 lines/855 B) | 0 | `5adcbe2a6` |
 | 6L | `dev_server_util`, `repl_connect`, `test_cli` (`test --help`) | Done | 3 core + `stage6l_tests` + `stage6l_cli` + `cli` | 683 (+8 `cli`) | ~650 (pure helpers/CLI) | 3 suites (`test-help` 29/1,908 B, `smoke` 3/158 B, `cargo test`) | 0 | `96c7c16c6` |
 | 6M | `goose/bbw1` binary wire codec, `dev_repl_util`, `eval_cli` (`repl --help`) | Done | 3 core + `stage6m_tests` + `stage6m_cli` + `cli` | 1,626 (+8 `cli`) | ~1,300 | 3 suites (`repl-help` 57/3,646 B, `smoke` 3/195 B, `cargo test`) | 0 | `2abef24f6` |
-| 6N | `cli_help_data`, `cli_help`, `dev_watch_cli` (`--help`, `debug --help`, `watch --help` byte-for-byte vs Rust) | Done | 3 core + `stage6n_tests` + `stage6n_cli` + `cli`/`compile_cli` | 671 (+19 `cli`/`compile_cli`) | ~600 | 7 suites (`help`/`-h`/`watch` 199/28,282 B, `debug` 10/657 B, `smoke`) | 0 | (this commit) |
+| 6N | `cli_help_data`, `cli_help`, `dev_watch_cli` (`--help`, `debug --help`, `watch --help` byte-for-byte vs Rust) | Done | 3 core + `stage6n_tests` + `stage6n_cli` + `cli`/`compile_cli` | 671 (+19 `cli`/`compile_cli`) | ~600 | 7 suites (`help`/`-h`/`watch` 199/28,282 B, `debug` 10/657 B, `smoke`) | 0 | `3ceb70134` |
 | 6O+ | `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, watch/server/REPL | Pending | 0 / 8+ | 0 | ~18,450+ | — | — | — |
 | 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | `8cd932a8a` |
 | 7B | `bbp-vm` Layer 1 (`parse_flt`, `number_text`, `program`, `language_tag`, `readiness`, `vm`, `js_identifiers`, `js_lexer`, `js_syntax`, `js_image`) | Done | 12 new `src/bbp/` + `stage7b_cli` + `gen_bbp_tables.bb` | 5,781 (397 gen + 5,384 hand) | ~3,950 | 391 num + 76 lang + 89 lex + 18 img (574 lines, 15.3 KB) | 0 | `2d20bd93d` |
@@ -47,7 +47,8 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 7H | `bbp-vm` bytecode loader, verifier, stack-depth analyzer, span codec & instruction fuser (`vm_code.blood`, 127-variant flat `Ins`) | Done | 1 core + `stage7h_tests` + `stage7h_cli` + `cli` | 1,934 (+5 `cli`) | ~1,900 (`source_vm.rs` 1–2972) | 3 suites (repo 26/3,612 B incl. 4.84 MB `js_runtime.gsp`, corpus 54/6,240 B, edges 3/245 B) | 0 | `a4e266fe2` |
 | 7I | `bbp-vm` pure runtime math/date/URI/Unicode (`vm_date_core`, `vm_math_core`, `vm_uri_core`, `vm_unicode_norm`) | Done | 4 core + `stage7i_tests` + `stage7i_cli` + `cli` | 620 (+5 `cli`) | ~450 (pure helpers) | 4 suites (date 41/3,226 B, math 34/4,216 B, uri 133/5,715 B, unicode 15/243 B) | 0 | `22425d7cb` |
 | 7J | Pure-Blood BBP bytecode interpreter (`vm_eval_core.blood`: `eval_js` -> `run_code`, closures, `MappedCell`, iterators, `try/finally`) | Done | 1 core + `stage7j_tests` + `stage7j_cli` + `cli` | 1,645 (+5 `cli`) | ~2,500+ (interpreter subset) | 40 end-to-end JS cases (2,369 B) | 0 | `443353950` |
-| 7K+ | Remaining `crates/bbp-vm` (builtins, GC, snapshot, direct session) | Pending | 54 / 116 | 0 | ~94,650 | — | — | — |
+| 7K | `bbp-vm` pure runtime codecs (`vm_date_strings`, `vm_uri`, `vm_bigint_core`) | Done | 3 core + `stage7k_tests` + `stage7k_cli` + `cli` | 1,078 (+5 `cli`) | ~1,012 (`date_strings`, `uri`, `bigint`, `iso_string`) | 3 suites (`date` 62/4,604 B, `uri` 53/17,782 B, `bigint` 205/7,862 B) | 0 | (this commit) |
+| 7L+ | Remaining `crates/bbp-vm` (builtins, GC, snapshot, direct session) | Pending | 57 / 116 | 0 | ~93,640 | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -133,6 +134,9 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7J | `vm-fib-rec` (`fib(21)` recursive JS, 5 iters) | 3.293 ms | **2.164 ms** | **0.66×** (`checksum=10946`) |
 | 7J | `vm-closure-obj` (5k closure + object property updates, 5 iters) | 1.223 ms | **1.044 ms** | **0.85×** (`checksum=12502500`) |
 | 6N | `watch-parse-args` (1,000 full flag parses, 5 iters, Blood only) | **0.437 ms** | — | `checksum=206000` |
+| 7K | `date-parse-fmt` (`parse_date_u16` × 44 inputs × 2,000 rounds, 5 iters) | **2.690 ms** | 6.110 ms | **2.27× faster** (`checksum=9244350848255974949`) |
+| 7K | `uri-codec` (`encode_uri` `.Component` × 53 inputs × 500 rounds, 5 iters) | **1.095 ms** | 1.288 ms | **1.18× faster** (`checksum=9170398638112849125`) |
+| 7K | `bigint-ops` (`parse_bigint_u16` + `format_bigint` × 50 inputs × 500 rounds, 5 iters) | 1.548 ms | **1.331 ms** | **0.86×** (`checksum=10239549303186389597`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -1118,7 +1122,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 - **Oracle (`stage7j_oracle.bb`)**: **PASS corpus 40 lines, 2,369 bytes, 0 diffs** against Rust `bbp-vm` (`source_vm::initialize` + `source_vm::run__ref_Job_i64`) covering arithmetic, `-0`/`NaN`/`±Infinity`, bitwise/shifts, unary/`typeof`, strict & abstract equality, string comparison/concat, short-circuit/`??`, loops/labeled `break`/`switch`, closures, `let`-loop cells, recursion (`fib`/`ack`/mutual), objects/methods/`delete`/`in`, constructors/`prototype`/`instanceof`, sparse arrays, higher-order functions, rest args, sloppy `arguments` (`MappedArguments`), spread calls (`GetIterator`), `for..in`, `try/catch/finally`/nested rethrow/uncaught throw, compound assignment, and fused idioms. (Updated `typeof-all` in both Blood & Rust oracle files to avoid `Array.prototype.join`.)
 - **Benchmarks**: `vm-loop-sum` 5.110 ms vs Rust 4.034 ms (0.79×, `checksum=1249975000`); `vm-fib-rec` 3.295 ms vs Rust 2.110 ms (0.64×, `checksum=10946`); `vm-closure-obj` 1.182 ms vs Rust 1.040 ms (0.88×, `checksum=12502500`).
 
-## Stage 6N Details & Verification
+## Stage 6N Details & Verification (`3ceb70134`)
 
 - **Files** (671 Blood LOC + 19 `cli`/`compile_cli` + 66 `bb`): `src/cli_help_data.blood` (11 — extracted verbatim from `src/main.rs` and `src/dev_watch.rs`), `src/cli_help.blood` (129), `src/dev_watch_cli.blood` (356), `src/stage6n_tests.blood` (84), `src/stage6n_cli.blood` (91), `src/cli.blood` (+13: wired `--help`/`-h`, `watch`, `stage6n-`), `src/compile_cli.blood` (+6: wired `debug --help`/`-h`), `scripts/stage6n_oracle.bb` (66). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Finding**: In Rust `src/config_cli.rs:227`, `light-cljs watch --help` invokes `crate::print_help()` (same full help as `--help`), whereas `dev_watch::SYNOPSIS + OPTIONS_HELP` appears on unexpected watch options (`src/dev_watch.rs:516`).
@@ -1132,7 +1136,22 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `smoke`: 2 lines, 70 B (`cli_help ml=true cf=true`, `dev_watch parse=true errs=true help_len=5560`).
 - **Benchmark (Blood only)**: `watch-parse-args` **0.437 ms** (`checksum=206000`).
 
+## Stage 7K Details & Verification
+
+- **Files** (1,078 Blood LOC + 5 `cli` + 70 `bb` + 644 Rust oracle): `src/bbp/vm_date_strings.blood` (288), `src/bbp/vm_uri.blood` (152), `src/bbp/vm_bigint_core.blood` (202), `src/bbp/stage7k_tests.blood` (65), `src/stage7k_cli.blood` (371), `src/cli.blood` (+5: wired `stage7k-`), `scripts/stage7k_oracle.bb` (70), `examples/blood_stage7k_oracle.rs` (644). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Design**: Exact ports of `crates/bbp-vm/src/{date_strings,uri,bigint}.rs` and `date::{append_padded,iso_string}` reusing Stage 7A `vm_integer` and Stage 7I `vm_date_core`/`vm_uri_core`. Flat enums (`DateFormat { Full, DateOnly, TimeOnly, Utc }`, `UriMode { Full, Component, Legacy }`). Exact `str_white_space(u: u16)` match against `source_vm.rs:6925`.
+- **Checks**: `blood check --all-errors` ok, `blood test` 180/180 passed, `blood lint` 0 findings, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum tag-remap traps)**:
+  - `bbp.vm.date_strings.parse_date_u16`: 4,160 B / frame=160 B / spills=32 / traps=19
+  - `bbp.vm.uri.encode_uri`: 960 B / frame=128 B / spills=20 / **traps=0**
+  - `bbp.vm.uri.decode_uri`: 2,880 B / frame=128 B / spills=7 / traps=14
+  - `bbp.vm.bigint_core.parse_bigint_u16`: 1,144 B / frame=160 B / spills=4 / traps=4
+- **Oracle (`stage7k_oracle.bb`)**: **3/3 PASS, 0 diffs** against Rust `bbp-vm`:
+  - `date`: 62 lines, 4,604 B (44 ISO/RFC-2822/extended/invalid parses w/ bit-exact `f64::to_bits()` + 18 timestamps × `iso_string`/`full`/`date`/`time`/`utc`), 0 diffs.
+  - `uri`: 53 lines, 17,782 B (46 ASCII/UTF-8/emoji/reserved/malformed/overlong + 7 lone-surrogate inputs × 6 modes `enc`/`encc`/`esc`/`dec`/`decc`/`unesc`), 0 diffs.
+  - `bigint`: 205 lines, 7,862 B (50 parses × radices 10/16/2/36 + bit-exact `to_number`, 13×5 `asIntN`/`asUintN`, 6×8 binary ops, 6×3 shift/pow ops, 6×4 unary ops), 0 diffs.
+- **Benchmarks**: `date-parse-fmt` **2.690 ms** vs Rust 6.110 ms (**2.27× faster**, `checksum=9244350848255974949`); `uri-codec` **1.095 ms** vs Rust 1.288 ms (**1.18× faster**, `checksum=9170398638112849125`); `bigint-ops` 1.548 ms vs Rust 1.331 ms (0.86×, `checksum=10239549303186389597`).
+
 ## Remaining Work
 
-- Stage 7K: `bbp-vm` pure runtime codecs (`vm_date_strings`, `vm_uri`, `vm_bigint_core`).
 - Stage 6O+ / 7L+: `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`; remaining `crates/bbp-vm` (~93.6k Rust LOC).
