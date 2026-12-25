@@ -598,7 +598,7 @@ fn warnings_and_ordinary_errors_are_the_same_under_any_schedule() {
     let oracle = stress("ordinary errors", &failing);
     let error = oracle.output.unwrap_err();
     assert!(
-        error.contains("earlier failure") && error.contains("app/e.cljs:3:"),
+        error.contains("earlier failure") && error.replace('\\', "/").contains("app/e.cljs:3:"),
         "{error}"
     );
 }
@@ -682,9 +682,16 @@ fn a_panic_in_a_nested_demand_callback_fails_the_build_the_same_way_and_retires_
     };
     let oracle = stress_with("callback panic", &fixture, base.clone());
     let error = oracle.output.unwrap_err();
+    let panic_message = if cfg!(light_bbp) {
+        "compiler service panicked"
+    } else {
+        "compiler unit service panicked"
+    };
     assert!(
-        error.contains("app/main.cljs:14:12: macro expansion: while expanding bumped")
-            && error.contains("compiler unit service panicked"),
+        error
+            .replace('\\', "/")
+            .contains("app/main.cljs:14:12: macro expansion: while expanding bumped")
+            && error.contains(panic_message),
         "{error}"
     );
     // With one worker taking every unit in the seed's order, a unit before
@@ -734,7 +741,7 @@ fn an_isolate_out_of_memory_is_retired_and_the_build_fails_the_same_way() {
     let oracle = stress("out of memory", &fixture);
     let error = oracle.output.unwrap_err();
     assert!(
-        error.contains("app/h.cljs:10:") && error.contains("memory limit"),
+        error.replace('\\', "/").contains("app/h.cljs:10:") && error.contains("memory limit"),
         "{error}"
     );
     retired_for_some_seed(&fixture, &Perturbation::default());

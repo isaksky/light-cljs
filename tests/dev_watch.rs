@@ -5070,12 +5070,15 @@ fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
         )
         .unwrap();
     });
-    let count_matching = |lines: &[String], needle: &str| {
+    let warning_paths = |lines: &[String]| {
         lines
             .iter()
-            .filter(|line| line.replace('\\', "/").contains(needle))
-            .count()
+            .filter(|line| line.starts_with("WARNING:"))
+            .map(|line| line.replace('\\', "/"))
+            .collect::<Vec<_>>()
     };
+    let count_matching =
+        |lines: &[String], needle: &str| lines.iter().filter(|line| line.contains(needle)).count();
 
     // Startup build: every warning appears exactly once with its own half's file, line, column & kind.
     let startup_lines: Vec<String> = watch.startup.iter().map(|l| l.replace('\\', "/")).collect();
@@ -5146,11 +5149,7 @@ fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
         step.starts_with("light-cljs: recompiled app.m in "),
         "{step}"
     );
-    let warning_lines: Vec<_> = cljc_lines
-        .iter()
-        .filter(|line| line.starts_with("WARNING:"))
-        .cloned()
-        .collect();
+    let warning_lines = warning_paths(&cljc_lines);
     assert_eq!(warning_lines.len(), 5, "{warning_lines:#?}");
     assert_eq!(
         count_matching(&warning_lines, "app/m.cljc:1:"),
@@ -5191,11 +5190,7 @@ fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
         step.starts_with("light-cljs: recompiled app.m in "),
         "{step}"
     );
-    let warning_lines: Vec<_> = lcljs_lines
-        .iter()
-        .filter(|line| line.starts_with("WARNING:"))
-        .cloned()
-        .collect();
+    let warning_lines = warning_paths(&lcljs_lines);
     assert_eq!(warning_lines.len(), 5, "{warning_lines:#?}");
     assert_eq!(
         count_matching(&warning_lines, "app/m.cljc:1:"),
@@ -5230,11 +5225,7 @@ fn watch_two_file_warnings_reported_once_on_startup_and_recompile() {
         step.starts_with("light-cljs: recompiled app.ns-only in "),
         "{step}"
     );
-    let warning_lines: Vec<_> = ns_only_lines
-        .iter()
-        .filter(|line| line.starts_with("WARNING:"))
-        .cloned()
-        .collect();
+    let warning_lines = warning_paths(&ns_only_lines);
     assert_eq!(warning_lines.len(), 1, "{warning_lines:#?}");
     assert!(
         warning_lines[0].contains("app/ns_only.cljc:1:")
