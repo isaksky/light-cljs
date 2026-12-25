@@ -2961,6 +2961,7 @@ pub fn analyze_module_from_roots_with_config(
 pub struct CachedCompileResult {
     pub compiled: CompiledProgram
     pub cache_counts: light_cljs.compile_stats.CacheCounts
+    pub output_cache: light_cljs.compile_cache.OutputCache
 }
 
 priv fn append_loader_source(
@@ -3092,6 +3093,7 @@ priv fn finish_cached_program(
     eager_end: u64
     is_single_eval: bool
     move cache_counts: light_cljs.compile_stats.CacheCounts
+    move output_cache: light_cljs.compile_cache.OutputCache
 ) -> CachedCompileResult fails { NamespaceCompileError } {
     let finished = na.finish(eager_end, is_single_eval) catch {
         le => fail format_located_err(ld.ordered.view_of(), le)
@@ -3135,6 +3137,7 @@ priv fn finish_cached_program(
     CachedCompileResult {
         compiled: CompiledProgram { program: move prog, files: move files, warnings: move warnings }
         cache_counts: move cache_counts
+        output_cache: move output_cache
     }
 }
 
@@ -3195,8 +3198,8 @@ priv fn analyze_entry_with_backend_cached_parallel(
     }
 
     if index >= ld.ordered.len() {
-        let counts = cache.finish_parallel()
-        return finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts)?
+        let (counts, output_cache) = cache.finish_parallel_with_output()
+        return finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts, move output_cache)?
     }
 
     // Phase 2: Mixed/Cold parallel analysis + deferred unit pool + batched parallel cache encode/decode.
@@ -3485,12 +3488,12 @@ priv fn analyze_entry_with_backend_cached_parallel(
     session.close()
 
     if loop_err is .Some(err) {
-        let _ = cache.finish_parallel()
+        let _ = cache.finish_parallel_with_output()
         fail err
     }
 
-    let counts = cache.finish_parallel()
-    finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts)?
+    let (counts, output_cache) = cache.finish_parallel_with_output()
+    finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts, move output_cache)?
 }
 
 pub fn analyze_entry_with_backend_cached_config(
@@ -3761,10 +3764,11 @@ pub fn analyze_entry_with_backend_cached_config(
         }
         prog.compile_half_sources = move ch_idxs
     }
-    let cache_counts = cache.finish()
+    let (cache_counts, output_cache) = cache.finish_with_output()
     CachedCompileResult {
         compiled: CompiledProgram { program: move prog, files: move files, warnings: move warnings }
         cache_counts: move cache_counts
+        output_cache: move output_cache
     }
 }
 

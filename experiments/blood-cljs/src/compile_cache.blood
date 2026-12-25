@@ -29,6 +29,7 @@ priv struct PendingPublish {
     names: light_cljs.generated_names.GeneratedNames
     artifact: light_cljs.namespace_artifact.NamespaceArtifact
     fields: light_cljs.artifact_codec.ManifestFields
+    artifact_slot: u64
 }
 
 priv struct ValidatedCand {
@@ -871,17 +872,15 @@ pub fn CompileCache.flush_publishes(mut c: CompileCache) needs { std.sys.Fs, std
                         c.counts.published += 1
                         c.counts.bytes_written += entry.bytes
                         c.in_use.push(entry.artifact)
-                        c.artifacts.push(.Some(entry.artifact))
+                        c.artifacts[batch[i].artifact_slot] = .Some(entry.artifact)
                     }
                     .Err(_) => {
                         c.counts.unpublished.push((nm.clone(), "the cache cannot be written"))
-                        c.artifacts.push(.None)
                     }
                 }
             }
             .Err(err) => {
                 c.counts.unpublished.push((nm.clone(), err.msg.clone()))
-                c.artifacts.push(.None)
             }
         }
     }
@@ -950,12 +949,15 @@ pub fn CompileCache.publish_namespace_deferred(
     }
     let fields = to_codec_fields(c.prefix, id, clone_key(key))
     let names_c = clone_gen_names(art.names)
+    let slot = c.artifacts.len()
+    c.artifacts.push(.None)
     c.pending_publishes.push(PendingPublish {
         ns_name: move name
         key_digest: key.digest
         names: move names_c
         artifact: move art
         fields: move fields
+        artifact_slot: slot
     })
     c.counts.write_time_ns += std.sys.Clock.now() - t0
     if c.pending_publishes.len() >= PUBLISH_BATCH_MAX {
@@ -963,17 +965,107 @@ pub fn CompileCache.publish_namespace_deferred(
     }
 }
 
-pub fn CompileCache.finish_parallel(mut c: CompileCache) -> light_cljs.compile_stats.CacheCounts needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    c.flush_publishes()
-    c.finish()
+pub struct OutputCache {
+    store: light_cljs.artifact_store.Store
+    environment: light_cljs.cache_key.KeyEnvironment
+    program: Option<light_cljs.sha256.Digest>
+    retention: light_cljs.artifact_store.Retention
+    counts: light_cljs.compile_stats.OutputCounts
 }
 
-pub fn CompileCache.finish(mut c: CompileCache) -> light_cljs.compile_stats.CacheCounts needs { std.sys.Fs, std.sys.Stdio } {
+pub fn OutputCache.key(oc: OutputCache, opts: light_cljs.cache_key.EmissionOptions) -> Option<light_cljs.sha256.Digest> {
+    match oc.program {
+        .Some(prog) => .Some(light_cljs.cache_key.output_key(oc.environment, prog, opts))
+        .None => .None
+    }
+}
+
+pub fn OutputCache.load(mut oc: OutputCache, key: light_cljs.sha256.Digest) -> Option<Vec<(str, str)>> needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let files = oc.store.read_output(key, light_cljs.artifact_store.MAX_OUTPUT_BYTES)
+    oc.counts.time_ns += std.sys.Clock.now() - t0
+    if files is .Some(fs) {
+        oc.counts.reused = true
+        let total: u64 = 0
+        for i in 0..fs.len() { total += fs[i].1.len() }
+        oc.counts.bytes_read = total
+    }
+    files
+}
+
+pub fn OutputCache.save(mut oc: OutputCache, key: light_cljs.sha256.Digest, files: [(str, str)]) needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    if oc.store.write_output(key, files, oc.retention, light_cljs.artifact_store.MAX_OUTPUT_BYTES) is .Some(bytes) {
+        oc.counts.stored = true
+        oc.counts.bytes_written = bytes
+    }
+    oc.counts.time_ns += std.sys.Clock.now() - t0
+}
+
+pub fn OutputCache.counts(oc: OutputCache) -> light_cljs.compile_stats.OutputCounts {
+    oc.counts
+}
+
+priv fn CompileCache.build_output_cache(c: CompileCache) -> OutputCache {
+    let program: Option<light_cljs.sha256.Digest> = if c.artifacts.len() == c.prefix.len() && c.keys.keys.len() == c.prefix.len() {
+        let fp = light_cljs.sha256.Fingerprint.new("light-cljs program")
+        fp.text(c.entry)
+        fp.count(c.artifacts.len())
+        let complete = for at in 0..c.artifacts.len() {
+            match c.artifacts[at] {
+                .Some(art) => {
+                    let id = light_cljs.dependency_manifest.NamespaceId { index: at.to_u32() }
+                    fp.text(c.prefix.record_view(id).name)
+                    fp.digest(c.keys.keys[at].digest)
+                    fp.digest(art)
+                }
+                .None => {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if complete { .Some(fp.finish()) } else { .None }
+    } else {
+        .None
+    }
+    OutputCache {
+        store: light_cljs.artifact_store.Store.open(c.store.dir)
+        environment: light_cljs.cache_key.KeyEnvironment {
+            compiler: c.environment.compiler
+            options: c.environment.options
+            config: c.environment.config
+        }
+        program
+        retention: light_cljs.artifact_store.Retention {
+            per_namespace: c.retention.per_namespace
+            max_bytes: c.retention.max_bytes
+            grace_ns: c.retention.grace_ns
+        }
+        counts: light_cljs.compile_stats.OutputCounts {
+            reused: false
+            stored: false
+            bytes_read: 0
+            bytes_written: 0
+            time_ns: 0
+        }
+    }
+}
+
+pub fn CompileCache.finish_parallel_with_output(mut c: CompileCache) -> (light_cljs.compile_stats.CacheCounts, OutputCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    c.flush_publishes()
+    c.finish_with_output()
+}
+
+pub fn CompileCache.finish_with_output(mut c: CompileCache) -> (light_cljs.compile_stats.CacheCounts, OutputCache) needs { std.sys.Fs, std.sys.Stdio } {
+    let out_cache = c.build_output_cache()
     if c.counts.published > 0 || c.saw_damage {
         let trim_res = try c.store.trim(c.retention, c.in_use.view_of())
         if trim_res is .Err(std.sys.IoError { kind, .. }) {
             std.sys.Stdio.eprintln("warning: cannot trim the compiler cache in ${c.store.root}: ${kind.message()}")
         }
     }
-    std.mem.replace(mut c.counts, light_cljs.compile_stats.CacheCounts.zero())
+    let counts = std.mem.replace(mut c.counts, light_cljs.compile_stats.CacheCounts.zero())
+    (move counts, move out_cache)
 }

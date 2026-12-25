@@ -138,6 +138,20 @@ pub fn Module.entry(m: Module) -> str fails { ModuleError } {
     fail .Bad { message: "a module needs an entry namespace, :init-fn, or :export" }
 }
 
+pub fn Module.fingerprint(m: Module) -> light_cljs.sha256.Digest {
+    let fp = light_cljs.sha256.Fingerprint.new("module")
+    fp.count(m.entries.len())
+    for i in 0..m.entries.len() {
+        fp.text(m.entries[i])
+    }
+    fp.text(if m.has_init_fn { m.init_fn } else { "" })
+    for i in 0..m.exports.len() {
+        fp.text(m.exports[i].0)
+        fp.text(m.exports[i].1)
+    }
+    fp.finish()
+}
+
 pub enum ModuleError {
     Bad { message: str }
 }

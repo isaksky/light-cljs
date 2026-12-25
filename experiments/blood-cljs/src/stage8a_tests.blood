@@ -99,3 +99,92 @@ test "stage8a EvalSession cached boot, base snapshot fork, reset_from_snapshot, 
         assert sc.eval_string("ephem").is_err()
     }
 }
+
+test "stage8b Module.fingerprint is deterministic and sensitive to fields" {
+    let m1 = light_cljs.module.Module.empty()
+    m1.entries = ["app.main"]
+    let d1 = m1.fingerprint()
+    assert d1 == m1.fingerprint()
+
+    let m2 = light_cljs.module.Module.empty()
+    m2.entries = ["app.other"]
+    assert m2.fingerprint() != d1
+
+    let m3 = light_cljs.module.Module.empty()
+    m3.entries = ["app.main"]
+    m3.has_init_fn = true
+    m3.init_fn = "app.main/init"
+    assert m3.fingerprint() != d1
+
+    let m4 = light_cljs.module.Module.empty()
+    m4.entries = ["app.main"]
+    m4.exports = [("default", "app.main/main")]
+    assert m4.fingerprint() != d1
+}
+
+test "stage8b OutputCache roundtrip stores and reuses built files" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let tmp = std.r#test.TempDir.with_prefix("blood-stage8b-outcache") catch { _ => { assert false; return } }
+            defer { let _ = try tmp.close() }
+            let src_dir = std.path.join_in(std.path.host_flavor(), tmp.path(), "src")
+            let app_dir = std.path.join_in(std.path.host_flavor(), src_dir, "app")
+            let cache_dir = std.path.join_in(std.path.host_flavor(), tmp.path(), "cache")
+            std.sys.Fs.make_dir_all(app_dir) catch { _ => { assert false; return } }
+            std.sys.write_text(
+                std.path.join_in(std.path.host_flavor(), app_dir, "dep.cljs"),
+                "(ns app.dep)\n(defn add [a b] (+ a b))\n"
+            ) catch { _ => { assert false; return } }
+            std.sys.write_text(
+                std.path.join_in(std.path.host_flavor(), app_dir, "main.cljs"),
+                "(ns app.main (:require [app.dep :as d]))\n(defn main [] (d/add 20 22))\n"
+            ) catch { _ => { assert false; return } }
+
+            let m = light_cljs.module.Module.empty()
+            m.entries = ["app.main"]
+            m.exports = [("default", "app.main/main")]
+            let cfg = light_cljs.compiler.CompileConfig {
+                options: light_cljs.analyzer.default_options()
+                slots: light_cljs.scheduler.SLOTS_ONE
+                assertions_enabled: false
+                scope_override: .None
+            }
+            let bcfg = light_cljs.build_config.BuildConfiguration.new()
+            let eopts = light_cljs.cache_key.EmissionOptions {
+                application: light_cljs.application.ApplicationOptions.new(.Advanced)
+                layout: .Chunks
+                source_map: .None
+                include_sources: false
+                modules: .Some(m.fingerprint())
+            }
+
+            let r1 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(
+                m, [src_dir.clone()], cfg, light_cljs.compile_cache.CacheOptions.for_dir(cache_dir), bcfg
+            ) catch { _ => { assert false; return } }
+            let .Some(k1) = r1.output_cache.key(eopts) else { assert false; return }
+            assert r1.output_cache.load(k1).is_none()
+            let files: Vec<(str, str)> = [("app.main.js", "export default 42;"), ("chunks.json", "{}")]
+            r1.output_cache.save(k1, files.view_of())
+            let c1 = r1.output_cache.counts()
+            assert c1.stored
+            assert !c1.reused
+            assert c1.bytes_written > 0
+
+            let r2 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(
+                m, [src_dir.clone()], cfg, light_cljs.compile_cache.CacheOptions.for_dir(cache_dir), bcfg
+            ) catch { _ => { assert false; return } }
+            let .Some(k2) = r2.output_cache.key(eopts) else { assert false; return }
+            assert k1 == k2
+            let .Some(loaded) = r2.output_cache.load(k2) else { assert false; return }
+            assert loaded.len() == 2
+            assert loaded[0].0 == "app.main.js"
+            assert loaded[0].1 == "export default 42;"
+            assert loaded[1].0 == "chunks.json"
+            assert loaded[1].1 == "{}"
+            let c2 = r2.output_cache.counts()
+            assert c2.reused
+            assert !c2.stored
+            assert c2.bytes_read == 20
+        }
+    }
+}
