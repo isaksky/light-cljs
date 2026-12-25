@@ -1,0 +1,694 @@
+namespace light_cljs.call_shapes
+
+pub const NONE_U32: u32 = 0xFFFFFFFFu32
+
+pub struct CallShapes {
+    pub functions: Vec<light_cljs.call_shapes_scan.FunctionShape>
+    pub closed_bits: Vec<bool>
+    pub slots: Vec<u32>
+    pub direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)>
+    pub locals_map: Vec<u32>
+    pub local_functions_list: Vec<light_cljs.call_shapes_scan.LocalFunction>
+    pub entry_offsets: Vec<u32>
+    pub selected: Vec<bool>
+    pub once: Vec<bool>
+}
+
+pub fn CallShapes.function(cs: CallShapes, global: light_cljs.ir.GlobalId) -> light_cljs.call_shapes_scan.FunctionShape {
+    if global.index < cs.functions.len() {
+        cs.functions[global.index]
+    } else {
+        .Generic
+    }
+}
+
+pub fn CallShapes.defined_once(cs: CallShapes, global: light_cljs.ir.GlobalId) -> bool {
+    if global.index < cs.once.len() { cs.once[global.index] } else { false }
+}
+
+pub fn CallShapes.call_index(cs: CallShapes, call_id: light_cljs.ir.ExprId) -> Option<u64> {
+    if call_id.index >= cs.slots.len() { return .None }
+    let slot = cs.slots[call_id.index]
+    if slot == NONE_U32 || slot.to_u64() >= cs.direct_calls_list.len() {
+        .None
+    } else {
+        .Some(slot.to_u64())
+    }
+}
+
+pub fn CallShapes.call(cs: CallShapes, call_id: light_cljs.ir.ExprId) -> Option<light_cljs.call_shapes_scan.DirectCall> {
+    let .Some(idx) = cs.call_index(call_id) else { return .None }
+    let (_, d) = cs.direct_calls_list[idx]
+    .Some(light_cljs.call_shapes_scan.DirectCall {
+        function: d.function,
+        method: d.method,
+        entry: d.entry,
+        rest: d.rest,
+        receiver: d.receiver
+    })
+}
+
+pub fn CallShapes.direct_calls(cs: CallShapes) -> u64 {
+    cs.direct_calls_list.len()
+}
+
+pub fn CallShapes.closed(cs: CallShapes, global: light_cljs.ir.GlobalId) -> bool {
+    if global.index < cs.closed_bits.len() { cs.closed_bits[global.index] } else { false }
+}
+
+pub fn CallShapes.calls_of(cs: CallShapes, function: light_cljs.ir.ExprId) -> Vec<(light_cljs.ir.ExprId, u64)> {
+    let out: Vec<(light_cljs.ir.ExprId, u64)> = []
+    for i in 0..cs.direct_calls_list.len() {
+        let (call_id, d) = cs.direct_calls_list[i]
+        if d.function.index == function.index {
+            out.push((call_id, d.method))
+        }
+    }
+    out
+}
+
+pub fn CallShapes.entry_used(cs: CallShapes, global: light_cljs.ir.GlobalId, method: u64) -> bool {
+    if global.index < cs.entry_offsets.len() {
+        let offset = cs.entry_offsets[global.index]
+        if offset != NONE_U32 {
+            return cs.selected[offset.to_u64() + method]
+        }
+    }
+    true
+}
+
+pub fn CallShapes.local_function_index(cs: CallShapes, local: light_cljs.ir.LocalId) -> Option<u64> {
+    if local.index >= cs.locals_map.len() { return .None }
+    let idx = cs.locals_map[local.index]
+    if idx == NONE_U32 || idx.to_u64() >= cs.local_functions_list.len() {
+        .None
+    } else {
+        .Some(idx.to_u64())
+    }
+}
+
+pub fn CallShapes.local_functions(cs: CallShapes) -> [light_cljs.call_shapes_scan.LocalFunction] {
+    cs.local_functions_list
+}
+
+pub fn CallShapes.hoisted_methods(cs: CallShapes) -> u64 {
+    let count: u64 = 0
+    for i in 0..cs.local_functions_list.len() {
+        let ps = cs.local_functions_list[i].placements
+        for j in 0..ps.len() {
+            if ps[j] == .Hoisted { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn insert_direct(
+    mut slots: Vec<u32>,
+    mut direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)>,
+    call_id: light_cljs.ir.ExprId,
+    move direct: light_cljs.call_shapes_scan.DirectCall
+) {
+    slots[call_id.index] = direct_calls_list.len().to_u32()
+    direct_calls_list.push((call_id, move direct))
+}
+
+priv fn raw_javascript(prog: light_cljs.ir.Program, body: light_cljs.ir.ExprId) -> bool {
+    let pending: Vec<light_cljs.ir.ExprId> = [body]
+    let children_buf: Vec<light_cljs.ir.ExprId> = []
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        match prog.exprs[id.index].kind {
+            .JsTemplate { .. } => return true
+            .Fn { .. } => ()
+            _ => {
+                children_buf.clear()
+                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                for ci in 0..children_buf.len() {
+                    pending.push(children_buf[ci])
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn receiver_direct(
+    prog: light_cljs.ir.Program,
+    mut by_body: Vec<Option<bool>>,
+    function: light_cljs.ir.ExprId,
+    method: u64,
+    entry: Option<light_cljs.call_shapes_scan.Entry>
+) -> light_cljs.call_shapes_scan.DirectCall {
+    let (rest, body): (Option<u64>, light_cljs.ir.ExprId) = match prog.exprs[function.index].kind {
+        .Fn { methods, .. } => {
+            let m = methods[method]
+            let r: Option<u64> = if m.rest.is_some() { .Some(m.params.len()) } else { .None }
+            (r, m.body)
+        }
+        _ => (.None, function)
+    }
+    let receiver = match by_body[body.index] {
+        .Some(v) => v
+        .None => {
+            let v = raw_javascript(prog, body)
+            by_body[body.index] = .Some(v)
+            v
+        }
+    }
+    light_cljs.call_shapes_scan.DirectCall { function, method, entry, rest, receiver }
+}
+
+priv fn fn_methods_len(prog: light_cljs.ir.Program, function: light_cljs.ir.ExprId) -> u64 {
+    match prog.exprs[function.index].kind {
+        .Fn { methods, .. } => methods.len()
+        _ => 0
+    }
+}
+
+priv fn fn_is_single_fixed(prog: light_cljs.ir.Program, function: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[function.index].kind {
+        .Fn { methods, .. } => light_cljs.call_shapes_scan.is_single_fixed(methods)
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct LocalCallEntry {
+    call: light_cljs.ir.ExprId
+    fn_idx: u32
+    method: u64
+}
+
+@derive(Copy, Eq, Show)
+enum PlaceTask {
+    Visit(light_cljs.ir.ExprId)
+    Enter {
+        number: u64
+        fn_expr: light_cljs.ir.ExprId
+        method_idx: u64
+    }
+    Exit
+}
+
+struct PlaceWalk {
+    target: Vec<u32>
+    scoped: Vec<bool>
+    callers: Vec<Vec<u64>>
+    depth: Vec<u64>
+    frames: Vec<u64>
+}
+
+priv fn walk_bind_local(mut w: PlaceWalk, local: light_cljs.ir.LocalId) {
+    w.depth[local.index] = w.frames.len()
+}
+
+priv fn walk_bind_method_params(mut w: PlaceWalk, m: light_cljs.ir.FnMethod) {
+    let d = w.frames.len()
+    for i in 0..m.params.len() {
+        w.depth[m.params[i].index] = d
+    }
+    if m.rest is .Some(r) {
+        w.depth[r.index] = d
+    }
+}
+
+priv fn walk_read_local(mut w: PlaceWalk, local: light_cljs.ir.LocalId, call_opt: Option<light_cljs.ir.ExprId>) {
+    let d = w.depth[local.index]
+    let flen = w.frames.len()
+    let start = if d < flen { d } else { flen }
+    let method_opt: Option<u32> = match call_opt {
+        .Some(c) => {
+            let t = w.target[c.index]
+            if t != NONE_U32 { .Some(t) } else { .None }
+        }
+        .None => .None
+    }
+    match method_opt {
+        .Some(m) => {
+            let mi = m.to_u64()
+            for fi in start..flen {
+                w.callers[mi].push(w.frames[fi])
+            }
+        }
+        .None => {
+            for fi in start..flen {
+                w.scoped[w.frames[fi]] = true
+            }
+        }
+    }
+}
+
+priv fn walk_scope_frames(mut w: PlaceWalk) {
+    for fi in 0..w.frames.len() {
+        w.scoped[w.frames[fi]] = true
+    }
+}
+
+priv fn local_functions_place(
+    prog: light_cljs.ir.Program,
+    scan: light_cljs.call_shapes_scan.Scan,
+    mut functions: Vec<light_cljs.call_shapes_scan.LocalFunction>,
+    calls: [LocalCallEntry]
+) {
+    let first: Vec<u64> = Vec.with_capacity(functions.len())
+    let total_methods: u64 = 0
+    for i in 0..functions.len() {
+        first.push(total_methods)
+        total_methods += functions[i].placements.len()
+    }
+    let count = prog.exprs.len()
+    let function_of: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count { function_of.push(NONE_U32) }
+    for i in 0..functions.len() {
+        function_of[functions[i].function.index] = i.to_u32()
+    }
+
+    let target: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count { target.push(NONE_U32) }
+    let scoped: Vec<bool> = Vec.with_capacity(total_methods)
+    let callers: Vec<Vec<u64>> = Vec.with_capacity(total_methods)
+    for _ in 0..total_methods {
+        scoped.push(false)
+        callers.push([])
+    }
+    let depth: Vec<u64> = Vec.with_capacity(prog.locals.len())
+    for _ in 0..prog.locals.len() { depth.push(0) }
+    let walk = PlaceWalk { target, scoped, callers, depth, frames: [] }
+
+    for ci in 0..calls.len() {
+        let ce = calls[ci]
+        walk.target[ce.call.index] = (first[ce.fn_idx.to_u64()] + ce.method).to_u32()
+    }
+
+    let visited: Vec<bool> = Vec.with_capacity(count)
+    for _ in 0..count { visited.push(false) }
+    let children_buf: Vec<light_cljs.ir.ExprId> = []
+
+    for ri in 0..functions.len() {
+        let root = functions[ri].function
+        if visited[root.index] { continue }
+        visited[root.index] = true
+        let tasks: Vec<PlaceTask> = [.Visit(root)]
+        while tasks.len() > 0 {
+            let task = tasks.pop() catch { std.NotFound { .. } => break }
+            let id: light_cljs.ir.ExprId = match task {
+                .Visit(eid) => eid
+                .Enter { number, fn_expr, method_idx } => {
+                    walk.frames.push(number)
+                    if prog.exprs[fn_expr.index].kind is .Fn { methods, .. } {
+                        walk_bind_method_params(mut walk, methods[method_idx])
+                    }
+                    continue
+                }
+                .Exit => {
+                    let _ = walk.frames.pop() catch { std.NotFound { .. } => 0 }
+                    continue
+                }
+            }
+            let skip_children = false
+            match prog.exprs[id.index].kind {
+                .Local(local) => {
+                    let call_opt: Option<light_cljs.ir.ExprId> = match scan.parent_of(id) {
+                        .Some(par) => match prog.exprs[par.index].kind {
+                            .Call { callee, .. } => if callee.index == id.index { .Some(par) } else { .None }
+                            _ => .None
+                        }
+                        .None => .None
+                    }
+                    walk_read_local(mut walk, local, call_opt)
+                }
+                .JsTemplate { .. } => walk_scope_frames(mut walk)
+                .Let { bindings, .. } | .LetFn { bindings, .. } | .Loop { bindings, .. } => {
+                    for bi in 0..bindings.len() {
+                        walk_bind_local(mut walk, bindings[bi].local)
+                    }
+                }
+                .ThisAs { binding, .. } => walk_bind_local(mut walk, binding)
+                .Try { catches, .. } => {
+                    for ci in 0..catches.len() {
+                        walk_bind_local(mut walk, catches[ci].binding)
+                    }
+                }
+                .Fn { name, methods } => {
+                    if name is .Some(n) {
+                        walk_bind_local(mut walk, n)
+                    }
+                    let fidx = function_of[id.index]
+                    if fidx != NONE_U32 {
+                        let base = first[fidx.to_u64()]
+                        let offset = methods.len()
+                        while offset > 0 {
+                            offset -= 1
+                            let number = base + offset
+                            let mbody = methods[offset].body
+                            let already = visited[mbody.index]
+                            visited[mbody.index] = true
+                            if already || scan.has_multiple_parents(mbody) {
+                                walk.scoped[number] = true
+                            }
+                            tasks.push(.Exit)
+                            tasks.push(.Visit(mbody))
+                            tasks.push(.Enter { number, fn_expr: id, method_idx: offset })
+                        }
+                        skip_children = true
+                    } else {
+                        for mi in 0..methods.len() {
+                            walk_bind_method_params(mut walk, methods[mi])
+                        }
+                    }
+                }
+                .Reify { captures, methods, .. } => {
+                    for ci in 0..captures.len() {
+                        walk_read_local(mut walk, captures[ci], .None)
+                    }
+                    for mi in 0..methods.len() {
+                        walk_bind_method_params(mut walk, methods[mi].method)
+                    }
+                }
+                .DefType { methods, .. } | .ExtendType { methods, .. } => {
+                    for mi in 0..methods.len() {
+                        walk_bind_method_params(mut walk, methods[mi].method)
+                    }
+                }
+                _ => ()
+            }
+            if !skip_children {
+                children_buf.clear()
+                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                for ci in 0..children_buf.len() {
+                    let child = children_buf[ci]
+                    if scan.has_multiple_parents(child) {
+                        walk_scope_frames(mut walk)
+                    }
+                    if !visited[child.index] {
+                        visited[child.index] = true
+                        tasks.push(.Visit(child))
+                    }
+                }
+            }
+        }
+    }
+
+    let pending: Vec<u64> = []
+    for m in 0..total_methods {
+        if walk.scoped[m] { pending.push(m) }
+    }
+    while pending.len() > 0 {
+        let m = pending.pop() catch { std.NotFound { .. } => break }
+        let cs = walk.callers[m]
+        for ci in 0..cs.len() {
+            let caller = cs[ci]
+            if !walk.scoped[caller] {
+                walk.scoped[caller] = true
+                pending.push(caller)
+            }
+        }
+    }
+
+    for fi in 0..functions.len() {
+        let base = first[fi]
+        let plen = functions[fi].placements.len()
+        for off in 0..plen {
+            if functions[fi].placements[off] == .Hoisted && walk.scoped[base + off] {
+                functions[fi].placements[off] = .Scoped
+            }
+        }
+    }
+}
+
+priv fn local_functions_new(
+    prog: light_cljs.ir.Program,
+    scan: light_cljs.call_shapes_scan.Scan
+) -> (Vec<u32>, Vec<light_cljs.call_shapes_scan.LocalFunction>, Vec<LocalCallEntry>) {
+    let functions: Vec<light_cljs.call_shapes_scan.LocalFunction> = []
+    let calls: Vec<LocalCallEntry> = []
+    for oi in 0..scan.order.len() {
+        let id = light_cljs.ir.ExprId { index: scan.order[oi].to_u64() }
+        let bindings: [light_cljs.ir.LocalInit] = match prog.exprs[id.index].kind {
+            .Let { bindings, .. } | .LetFn { bindings, .. } => bindings
+            _ => continue
+        }
+        for bi in 0..bindings.len() {
+            let binding = bindings[bi].local
+            let init = bindings[bi].init
+            let function = light_cljs.ir.unwrap_do(prog, init)
+            let (name_opt, methods): (Option<light_cljs.ir.LocalId>, [light_cljs.ir.FnMethod]) = match prog.exprs[function.index].kind {
+                .Fn { name, methods } => (name, methods)
+                _ => continue
+            }
+            if light_cljs.call_shapes_scan.is_single_fixed(methods)
+                || prog.macro_functions.contains(function)
+            {
+                continue
+            }
+            let sole_matches = match scan.sole_use(prog, function) {
+                .Some((u, v)) => u.index == id.index && v.index == init.index
+                .None => false
+            }
+            if !sole_matches { continue }
+
+            let index = functions.len().to_u32()
+            let start = calls.len()
+            let placements: Vec<light_cljs.call_shapes_scan.Placement> = Vec.with_capacity(methods.len())
+            for _ in 0..methods.len() { placements.push(.Unused) }
+            let readers: Vec<light_cljs.ir.LocalId> = [binding]
+            if name_opt is .Some(n) { readers.push(n) }
+            let ok = true
+            for ri in 0..readers.len() {
+                let reader = readers[ri]
+                if scan.local_escapes[reader.index] || scan.object_captures[reader.index] {
+                    ok = false
+                    break
+                }
+                let lcs = scan.local_calls[reader.index]
+                for ci in 0..lcs.len() {
+                    let call_id = lcs[ci]
+                    let .Call { args, .. } = prog.exprs[call_id.index].kind else {
+                        ok = false
+                        break
+                    }
+                    let .Some(m) = light_cljs.call_shapes_scan.method_for_arity(methods, args.len()) else {
+                        ok = false
+                        break
+                    }
+                    placements[m] = .Hoisted
+                    calls.push(LocalCallEntry { call: call_id, fn_idx: index, method: m })
+                }
+                if !ok { break }
+            }
+            if !ok {
+                while calls.len() > start {
+                    let _ = calls.pop() catch { std.NotFound { .. } => LocalCallEntry { call: id, fn_idx: 0, method: 0 } }
+                }
+                continue
+            }
+            functions.push(light_cljs.call_shapes_scan.LocalFunction { local: binding, function, placements })
+        }
+    }
+    if functions.len() == 0 {
+        return ([], [], [])
+    }
+    let locals_map: Vec<u32> = Vec.with_capacity(prog.locals.len())
+    for _ in 0..prog.locals.len() { locals_map.push(NONE_U32) }
+    for i in 0..functions.len() {
+        locals_map[functions[i].local.index] = i.to_u32()
+    }
+    local_functions_place(prog, scan, mut functions, calls)
+    (locals_map, functions, calls)
+}
+
+priv fn build_entry_tables(
+    prog: light_cljs.ir.Program,
+    functions: [light_cljs.call_shapes_scan.FunctionShape]
+) -> (Vec<u32>, Vec<bool>) {
+    let entry_offsets: Vec<u32> = Vec.with_capacity(functions.len())
+    let selected: Vec<bool> = []
+    for g in 0..functions.len() {
+        match functions[g] {
+            .Entries { function, dispatcher, .. } => {
+                if !dispatcher {
+                    entry_offsets.push(selected.len().to_u32())
+                    let mlen = fn_methods_len(prog, function)
+                    if mlen > 0 {
+                        selected.reserve(mlen)
+                        for _ in 0..mlen { selected.push(false) }
+                    }
+                } else {
+                    entry_offsets.push(NONE_U32)
+                }
+            }
+            _ => entry_offsets.push(NONE_U32)
+        }
+    }
+    (entry_offsets, selected)
+}
+
+priv fn populate_resolved(
+    prog: light_cljs.ir.Program,
+    functions: [light_cljs.call_shapes_scan.FunctionShape],
+    entry_offsets: [u32],
+    mut selected: Vec<bool>,
+    mut slots: Vec<u32>,
+    mut direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)>,
+    mut by_body: Vec<Option<bool>>,
+    items: [light_cljs.call_shapes_scan.ResolvedCall]
+) {
+    for i in 0..items.len() {
+        let rc = items[i]
+        let (function, entry): (light_cljs.ir.ExprId, Option<light_cljs.call_shapes_scan.Entry>) = match functions[rc.global.index] {
+            .Generic => continue
+            .Single { function, .. } => (function, .None)
+            .Entries { function, .. } => {
+                let offset = entry_offsets[rc.global.index]
+                if offset != NONE_U32 {
+                    selected[offset.to_u64() + rc.method] = true
+                }
+                (function, .Some(.Global { global: rc.global, method: rc.method }))
+            }
+        }
+        let d = receiver_direct(prog, mut by_body, function, rc.method, entry)
+        insert_direct(mut slots, mut direct_calls_list, rc.call, move d)
+    }
+}
+
+pub fn analyze_with_inference(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    inf: light_cljs.inference.Inference,
+    exports: [light_cljs.ir.GlobalId]
+) -> CallShapes {
+    let scan = light_cljs.call_shapes_scan.Scan.new_serial(prog, ops, exports, .Full)
+    let (locals_map, local_functions_list, local_calls) = local_functions_new(prog, scan)
+    let count = prog.exprs.len()
+    let (entry_offsets, selected) = build_entry_tables(prog, scan.functions)
+    let slots: Vec<u32> = Vec.with_capacity(count)
+    let by_body: Vec<Option<bool>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        slots.push(NONE_U32)
+        by_body.push(.None)
+    }
+    let direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)> = []
+    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut slots, mut direct_calls_list, mut by_body, scan.resolved)
+    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut slots, mut direct_calls_list, mut by_body, scan.name_resolved)
+    for ci in 0..local_calls.len() {
+        let lc = local_calls[ci]
+        let lf = local_functions_list[lc.fn_idx.to_u64()]
+        let entry: light_cljs.call_shapes_scan.Entry = match lf.placements[lc.method] {
+            .Hoisted => .Hoisted { function: lf.function, method: lc.method }
+            .Scoped | .Unused => .Scoped { local: lf.local, method: lc.method }
+        }
+        let d = receiver_direct(prog, mut by_body, lf.function, lc.method, .Some(entry))
+        insert_direct(mut slots, mut direct_calls_list, lc.call, move d)
+    }
+    for si in 0..scan.inferred_sites.len() {
+        let call_id = scan.inferred_sites[si]
+        if slots[call_id.index] != NONE_U32 { continue }
+        let .Some(function) = inf.callee(prog, call_id) else { continue }
+        let .Call { callee, .. } = prog.exprs[call_id.index].kind else { continue }
+        if inf.ty(callee) == light_cljs.core_operations.FN
+            && fn_is_single_fixed(prog, function)
+            && !prog.macro_functions.contains(function)
+        {
+            let d = receiver_direct(prog, mut by_body, function, 0, .None)
+            insert_direct(mut slots, mut direct_calls_list, call_id, move d)
+        }
+    }
+    CallShapes {
+        functions: move scan.functions,
+        closed_bits: move scan.closed,
+        slots,
+        direct_calls_list,
+        locals_map,
+        local_functions_list,
+        entry_offsets,
+        selected,
+        once: move scan.top_definitions
+    }
+}
+
+pub fn analyze_without_inference(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId]
+) -> CallShapes {
+    let scan = light_cljs.call_shapes_scan.Scan.new_serial(prog, ops, exports, .Full)
+    let count = prog.exprs.len()
+    let (entry_offsets, selected) = build_entry_tables(prog, scan.functions)
+    let slots: Vec<u32> = Vec.with_capacity(count)
+    let by_body: Vec<Option<bool>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        slots.push(NONE_U32)
+        by_body.push(.None)
+    }
+    let direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)> = []
+    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut slots, mut direct_calls_list, mut by_body, scan.resolved)
+    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut slots, mut direct_calls_list, mut by_body, scan.name_resolved)
+    CallShapes {
+        functions: move scan.functions,
+        closed_bits: move scan.closed,
+        slots,
+        direct_calls_list,
+        locals_map: [],
+        local_functions_list: [],
+        entry_offsets,
+        selected,
+        once: move scan.top_definitions
+    }
+}
+
+pub fn analyze_for_inlining(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId]
+) -> CallShapes {
+    let scan = light_cljs.call_shapes_scan.Scan.new_serial(prog, ops, exports, .Inlining)
+    let count = prog.exprs.len()
+    let slots: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count { slots.push(NONE_U32) }
+    let direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)> = Vec.with_capacity(scan.resolved.len() + scan.name_resolved.len())
+    for i in 0..scan.resolved.len() {
+        let rc = scan.resolved[i]
+        let function: light_cljs.ir.ExprId = match scan.functions[rc.global.index].function() {
+            .Some(f) => f
+            .None => continue
+        }
+        let d = light_cljs.call_shapes_scan.DirectCall { function, method: rc.method, entry: .None, rest: .None, receiver: false }
+        insert_direct(mut slots, mut direct_calls_list, rc.call, move d)
+    }
+    for i in 0..scan.name_resolved.len() {
+        let rc = scan.name_resolved[i]
+        let function: light_cljs.ir.ExprId = match scan.functions[rc.global.index].function() {
+            .Some(f) => f
+            .None => continue
+        }
+        let d = light_cljs.call_shapes_scan.DirectCall { function, method: rc.method, entry: .None, rest: .None, receiver: false }
+        insert_direct(mut slots, mut direct_calls_list, rc.call, move d)
+    }
+    CallShapes {
+        functions: move scan.functions,
+        closed_bits: move scan.closed,
+        slots,
+        direct_calls_list,
+        locals_map: [],
+        local_functions_list: [],
+        entry_offsets: [],
+        selected: [],
+        once: []
+    }
+}
+
+test "call shapes detects hoisted local multi-arity and receiver flag" {
+    let src = "(let [f (fn ([x] (+ x 1)) ([x y] (js* \"this\"))) ] [(f 1) (f 2 3)])"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let ops = light_cljs.core_operations.load_operations()?
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new(prog, top)
+    let closed = light_cljs.call_shapes_scan.closed_functions(prog, ops, [])
+    let inf = light_cljs.inference.Inference.new(prog, ops, move facts, closed)
+    let cs = analyze_with_inference(prog, ops, inf, [])
+    assert cs.direct_calls() == 2
+    assert cs.local_functions().len() == 1
+    assert cs.hoisted_methods() == 1
+}

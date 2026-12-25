@@ -624,7 +624,8 @@ pub fn analyze_with_slots(
 /// `method`) and [`CallShapes::closed`]. Bypasses `ReceiverCache` /
 /// `raw_javascript` body walks, `LocalFunctions`, `inferred_sites`, callbacks,
 /// and emission-only metadata.
-pub(crate) fn analyze_for_inlining_with_slots(
+#[doc(hidden)]
+pub fn analyze_for_inlining_with_slots(
     program: &Program,
     exports: &[GlobalId],
     slots: Slots,

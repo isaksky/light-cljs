@@ -1,0 +1,168 @@
+namespace light_cljs.rta_tables
+
+pub const MAX_EXACT_PROPERTY_LEN: u64 = 20
+
+pub fn member_unit(name: str) -> Option<str> {
+    match name {
+        "EMPTY" => .Some("typeStatics")
+        "__hash" => .Some("member___hash")
+        "_hash" => .Some("member__hash")
+        "_meta" => .Some("member__meta")
+        "_next" => .Some("member__next")
+        "add" => .Some("member_add")
+        "all" => .Some("member_all")
+        "arr" => .Some("member_arr")
+        "ascending_QMARK_" => .Some("member_ascending_QMARK_")
+        "buf" => .Some("member_buf")
+        "chunk" => .Some("member_chunk")
+        "chunk_next" => .Some("member_chunk_next")
+        "cnt" => .Some("member_cnt")
+        "coll" => .Some("member_coll")
+        "comp" => .Some("member_comp")
+        "count" => .Some("member_count")
+        "current" => .Some("member_current")
+        "currentval" => .Some("member_currentval")
+        "end" => .Some("member_end")
+        "f" => .Some("member_f")
+        "first" => .Some("member_first")
+        "fn" => .Some("member_fn")
+        "forceChunk" => .Some("member_forceChunk")
+        "fqn" => .Some("member_fqn")
+        "front" => .Some("member_front")
+        "has_nil_QMARK_" => .Some("member_has_nil_QMARK_")
+        "hash_map" => .Some("member_hash_map")
+        "i" => .Some("member_i")
+        "key" => .Some("member_key")
+        "left" => .Some("member_left")
+        "meta" => .Some("member_meta")
+        "more" => .Some("member_more")
+        "name" => .Some("member_name")
+        "next" => .Some("member_next")
+        "nil_val" => .Some("member_nil_val")
+        "node" => .Some("member_node")
+        "ns" => .Some("member_ns")
+        "off" => .Some("member_off")
+        "prev" => .Some("member_prev")
+        "prev_seed" => .Some("member_prev_seed")
+        "rear" => .Some("member_rear")
+        "rest" => .Some("member_rest")
+        "right" => .Some("member_right")
+        "root" => .Some("member_root")
+        "s" => .Some("member_s")
+        "seed" => .Some("member_seed")
+        "shift" => .Some("member_shift")
+        "stack" => .Some("member_stack")
+        "start" => .Some("member_start")
+        "step" => .Some("member_step")
+        "str" => .Some("member_str")
+        "sval" => .Some("member_sval")
+        "tail" => .Some("member_tail")
+        "tree" => .Some("member_tree")
+        "tree_map" => .Some("member_tree_map")
+        "v" => .Some("member_v")
+        "val" => .Some("member_val")
+        "value" => .Some("member_value")
+        "vec" => .Some("member_vec")
+        "xform" => .Some("member_xform")
+        "HASHMAP_THRESHOLD" => .Some("member_HASHMAP_THRESHOLD")
+        "fromArray" => .Some("member_fromArray")
+        "fromArrays" => .Some("member_fromArrays")
+        _ => .None
+    }
+}
+
+pub fn is_multi_table_field(name: str) -> bool {
+    match name {
+        "cached_hierarchy" | "default_dispatch_val" | "hierarchy"
+        | "method_cache" | "method_table" | "prefer_table" => true
+        _ => false
+    }
+}
+
+pub fn protocol_roots() -> Vec<str> {
+    ["IChunkedSeq", "ISeqable", "ISequential"]
+}
+
+@derive(Eq, Show)
+pub struct RecordMethodSlot {
+    pub stem: str
+    pub method_idx: u64
+}
+
+pub fn record_method_units() -> Vec<str> {
+    [
+        "clone",
+        "hashOf",
+        "equalPairOf",
+        "metaSupported",
+        "withMetaSupported",
+        "getOf",
+        "countOf",
+        "conjOf",
+        "containsOf",
+        "assocOf",
+        "dissocOf",
+        "seqOf",
+        "iterator",
+        "printWriterImpl",
+        "reduceKvOf"
+    ]
+}
+
+pub fn record_method_slots() -> Vec<RecordMethodSlot> {
+    [
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("ICloneable/-clone", 1), method_idx: 0 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("IHash/-hash", 1), method_idx: 1 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("IEquiv/-equiv", 2), method_idx: 2 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("IMeta/-meta", 1), method_idx: 3 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("IWithMeta/-with-meta", 2), method_idx: 4 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("ILookup/-lookup", 2), method_idx: 5 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("ILookup/-lookup", 3), method_idx: 5 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("ICounted/-count", 1), method_idx: 6 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("ICollection/-conj", 2), method_idx: 7 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("IAssociative/-contains-key?", 2), method_idx: 8 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("IAssociative/-assoc", 3), method_idx: 9 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("IMap/-dissoc", 2), method_idx: 10 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("ISeqable/-seq", 1), method_idx: 11 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("IIterable/-iterator", 1), method_idx: 12 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("IPrintWithWriter/-pr-writer", 3), method_idx: 13 },
+        RecordMethodSlot { stem: light_cljs.analyzer.protocol_slot_stem("IKVReduce/-kv-reduce", 3), method_idx: 14 }
+    ]
+}
+
+pub fn loadable_member_units() -> Vec<str> {
+    ["protocolSlot", "protocolMaskNames", "typeNames"]
+}
+
+pub fn matches_loadable_member(text: str, idx: u64) -> bool {
+    match idx {
+        0 => text.contains("cljs$$core$$IDeref$$")
+        1 => text.contains("cljs$$lang$$protocol_mask$$partition")
+        2 => text.contains("cljs$$lang$$ctorStr") || text.contains("cljs$$lang$$type")
+        _ => false
+    }
+}
+
+pub fn multi_table_core_op(row: u64) -> bool {
+    match row {
+        36 | 45 | 46 | 48 | 49 | 50 | 51 | 54 | 56 | 58 | 61
+        | 77 | 80 | 81 | 167 | 169 | 170 | 171 | 173
+        | 292 | 293 | 294 | 295 | 297 => true
+        _ => false
+    }
+}
+
+test "rta tables basic lookups" {
+    assert member_unit("EMPTY") == .Some("typeStatics")
+    assert member_unit("tail") == .Some("member_tail")
+    assert member_unit("fromArrays") == .Some("member_fromArrays")
+    assert member_unit("nonexistent_prop").is_none()
+    assert is_multi_table_field("default_dispatch_val")
+    assert !is_multi_table_field("EMPTY")
+    assert multi_table_core_op(36)
+    assert multi_table_core_op(297)
+    assert !multi_table_core_op(0)
+    assert record_method_slots().len() == 16
+    assert matches_loadable_member("cljs$$core$$IDeref$$", 0)
+    assert matches_loadable_member("cljs$$lang$$ctorStr", 2)
+}

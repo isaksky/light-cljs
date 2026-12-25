@@ -71,7 +71,8 @@ pub mod library_manifest;
 pub mod local_resolver;
 mod name_index;
 mod program_fragment;
-mod rta;
+#[doc(hidden)]
+pub mod rta;
 pub mod scheduler;
 pub mod sha256;
 pub mod shared;

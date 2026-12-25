@@ -123,7 +123,8 @@ use crate::scheduler::Slots;
 
 /// The result of [`analyze`]: what [`TypeAnalysis::apply`] rewrites and
 /// emission reads.
-pub(crate) struct TypeAnalysis {
+#[doc(hidden)]
+pub struct TypeAnalysis {
     /// Expressions the walk reached, by `ExprId`.
     live: Vec<bool>,
     /// Program types with instances, by `GlobalId` of the constructor.
@@ -178,7 +179,8 @@ pub(crate) struct TypeAnalysis {
 
 /// What a rewrite removed, for [`crate::ApplicationStats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Rewrite {
+#[doc(hidden)]
+pub struct Rewrite {
     pub removed_definitions: usize,
     pub uninstantiated_types: usize,
     pub dropped_methods: usize,
@@ -272,7 +274,8 @@ pub(crate) fn analyze(
 /// arena scans into a single parallel chunked pass via [`crate::scheduler::map`]
 /// and overlapping one-time `RuntimeManifest::embedded()` initialization with
 /// the reachability walk when parallel.
-pub(crate) fn analyze_with_slots(
+#[doc(hidden)]
+pub fn analyze_with_slots(
     program: &Program,
     inference: &Inference,
     candidates: &[bool],
@@ -945,21 +948,24 @@ impl Walker<'_> {
 
 impl TypeAnalysis {
     /// The slot a devirtualized call reads from its receiver.
-    pub(crate) fn direct_calls(&self) -> &HashMap<ExprId, String> {
+    #[doc(hidden)]
+    pub fn direct_calls(&self) -> &HashMap<ExprId, String> {
         &self.direct
     }
 
     /// Whether reachable code names `getBasis`, the static method of
     /// `deftype` and `defrecord` types. Only then can it be called, as Closure
     /// assumes when it removes properties nothing reads.
-    pub(crate) fn names_basis(&self) -> bool {
+    #[doc(hidden)]
+    pub fn names_basis(&self) -> bool {
         self.basis
     }
 
     /// The first reachable expression that names `EMPTY`, a static of the
     /// runtime's types ([`crate::runtime_slice::TYPE_STATICS`]), which only
     /// then can read one.
-    pub(crate) fn names_type_static(&self) -> Option<ExprId> {
+    #[doc(hidden)]
+    pub fn names_type_static(&self) -> Option<ExprId> {
         self.statics
     }
 
@@ -967,7 +973,8 @@ impl TypeAnalysis {
     /// members and the statics other than `EMPTY` that reachable code names,
     /// each with the first expression naming it: the effects defining a
     /// member wait for its flag (light-cljs-1077).
-    pub(crate) fn named_member_units(&self) -> &[(&'static str, ExprId)] {
+    #[doc(hidden)]
+    pub fn named_member_units(&self) -> &[(&'static str, ExprId)] {
         &self.member_units
     }
 
@@ -975,7 +982,8 @@ impl TypeAnalysis {
     /// the runtime installs the record methods whose slots reachable code
     /// names ([`crate::runtime_slice::RECORD_METHODS`]), each with the first
     /// expression naming one of its slots.
-    pub(crate) fn named_record_methods(&self) -> &[(&'static str, ExprId)] {
+    #[doc(hidden)]
+    pub fn named_record_methods(&self) -> &[(&'static str, ExprId)] {
         &self.record_methods
     }
 
@@ -988,7 +996,8 @@ impl TypeAnalysis {
     /// those protocols, which naming it or one of its method slots
     /// (`cljs$core$ISeqable$`) roots. A name computed at run time does not
     /// count, as for protocol slots.
-    pub(crate) fn named_protocol_declarations(&self) -> &[(&'static str, ExprId)] {
+    #[doc(hidden)]
+    pub fn named_protocol_declarations(&self) -> &[(&'static str, ExprId)] {
         &self.declarations
     }
 
@@ -1000,38 +1009,44 @@ impl TypeAnalysis {
     /// comes with the first expression naming it. The effects adding these
     /// otherwise wait for operations observing them, which a direct read such
     /// as `(.cljs$core$IDeref$_deref$arity$1 l l)` does not keep.
-    pub(crate) fn named_loadable_members(&self) -> &[(&'static str, ExprId)] {
+    #[doc(hidden)]
+    pub fn named_loadable_members(&self) -> &[(&'static str, ExprId)] {
         &self.loadable_members
     }
 
     /// The first reachable expression that needs multimethods to keep their
     /// tables in their atoms (see [`post_walk_scan`]).
-    pub(crate) fn needs_multi_tables(&self) -> Option<ExprId> {
+    #[doc(hidden)]
+    pub fn needs_multi_tables(&self) -> Option<ExprId> {
         self.tables
     }
 
     /// Whether reachable code builds multimethods whose tables are arrays
     /// (see [`post_walk_scan`]): then only multimethods implement `IMultiFn`,
     /// so that `-add-method` calls `addMethodDirect`.
-    pub(crate) fn lean_multimethods(&self) -> bool {
+    #[doc(hidden)]
+    pub fn lean_multimethods(&self) -> bool {
         self.lean_multi
     }
 
     /// Whether reachable code keeps full `filter` (so 2-arity `(filter p c)`
     /// should call `filter` directly rather than emitting a separate `filterSeq`).
-    pub(crate) fn keeps_full_filter(&self) -> bool {
+    #[doc(hidden)]
+    pub fn keeps_full_filter(&self) -> bool {
         self.keeps_full_filter
     }
 
     /// Whether reachable code keeps full `remove` (so 2-arity `(remove p c)`
     /// should call `remove` directly rather than emitting a separate `removeSeq`).
-    pub(crate) fn keeps_full_remove(&self) -> bool {
+    #[doc(hidden)]
+    pub fn keeps_full_remove(&self) -> bool {
         self.keeps_full_remove
     }
 
     /// Rewrite `program` as the analysis decided (see the module docs) and
     /// update `retained`, the globals emission declares.
-    pub(crate) fn apply(
+    #[doc(hidden)]
+    pub fn apply(
         &self,
         program: &mut Program,
         retained: &mut [bool],
@@ -1340,7 +1355,8 @@ fn max_exact_property_len() -> usize {
 /// By `CoreFnId::table_row()`, whether the operation either takes a chosen
 /// cached hash (`chosen_hash`) or requires a unit that `MultiFn.tables` waits
 /// for (`keeps_tables`). Depends only on the static runtime manifest.
-fn multi_table_core_ops() -> &'static [bool] {
+#[doc(hidden)]
+pub fn multi_table_core_ops() -> &'static [bool] {
     static OPS: LazyLock<Vec<bool>> = LazyLock::new(|| {
         let manifest = crate::runtime_manifest::RuntimeManifest::embedded();
         let conditions = manifest

@@ -1,0 +1,1646 @@
+namespace light_cljs.rta
+
+@derive(Copy, Eq, Show)
+pub struct Rewrite {
+    pub removed_definitions: u64
+    pub uninstantiated_types: u64
+    pub dropped_methods: u64
+    pub devirtualized_calls: u64
+}
+
+@derive(Eq, Show)
+pub struct UnitSite {
+    pub unit: str
+    pub site: light_cljs.ir.ExprId
+}
+
+@derive(Eq, Show)
+pub struct DirectSlot {
+    pub call: light_cljs.ir.ExprId
+    pub slot: str
+}
+
+@derive(Copy, Eq, Show)
+enum Then {
+    Nothing
+    Called(u64)
+    Dispatched(u64)
+    Observed(u64)
+}
+
+@derive(Copy, Eq, Show)
+struct RtaEntry {
+    owner: light_cljs.ir.ExprId
+    index: u64
+    instance: Option<light_cljs.ir.GlobalId>
+    then: Then
+}
+
+@derive(Copy, Eq, Show)
+struct SlotTarget {
+    method: Option<u64>
+    protocol: u64
+}
+
+@derive(Copy, Eq, Show)
+struct MultiCandidate {
+    site: light_cljs.ir.ExprId
+    op: light_cljs.core_fn_id.CoreFnId
+}
+
+pub struct TypeAnalysis {
+    pub live: Vec<bool>
+    pub instantiated: Vec<bool>
+    pub read: Vec<bool>
+    pub dispatched: Vec<bool>
+    pub kept: Map<light_cljs.ir.ExprId, Vec<bool>>
+    pub direct: Map<light_cljs.ir.ExprId, str>
+    pub quiet: Vec<bool>
+    pub discarded: Vec<bool>
+    pub basis: bool
+    pub statics: Option<light_cljs.ir.ExprId>
+    pub member_units: Vec<UnitSite>
+    pub record_methods: Vec<UnitSite>
+    pub declarations: Vec<UnitSite>
+    pub loadable_members: Vec<UnitSite>
+    pub tables: Option<light_cljs.ir.ExprId>
+    pub lean_multi: bool
+    pub names: bool
+    pub full_filter: bool
+    pub full_remove: bool
+}
+
+struct Walker {
+    candidates_len: u64
+    method_ids: Map<str, u64>
+    protocol_ids: Map<str, u64>
+    method_of: Vec<Option<u64>>
+    protocol_of: Vec<Option<u64>>
+    type_of: Vec<Option<light_cljs.ir.GlobalId>>
+    slots: Map<str, Vec<SlotTarget>>
+    slot_lengths: Vec<u64>
+    replaced_core_names: Vec<str>
+    live: Vec<bool>
+    instantiated: Vec<bool>
+    read: Vec<bool>
+    called: Vec<bool>
+    dispatched: Vec<bool>
+    observed: Vec<bool>
+    kept: Map<light_cljs.ir.ExprId, Vec<bool>>
+    direct: Map<light_cljs.ir.ExprId, str>
+    quiet: Vec<bool>
+    discarded: Vec<bool>
+    pending: Vec<light_cljs.ir.ExprId>
+    on_instance: Vec<Vec<RtaEntry>>
+    on_called: Vec<Vec<RtaEntry>>
+    on_dispatched: Vec<Vec<RtaEntry>>
+    on_observed: Vec<Vec<RtaEntry>>
+    on_read: Vec<Vec<light_cljs.ir.ExprId>>
+    has_records: bool
+    has_loadable: bool
+    has_multifn: bool
+}
+
+priv fn is_ecmascript_builtin_ctor(name: str) -> bool {
+    match name {
+        "Object" | "Function" | "Boolean" | "Symbol" | "BigInt" | "Number"
+        | "String" | "Array" | "Date" | "RegExp" | "Map" | "Set" | "WeakMap"
+        | "WeakSet" | "Promise" | "ArrayBuffer" | "DataView" | "Int8Array"
+        | "Uint8Array" | "Uint8ClampedArray" | "Int16Array" | "Uint16Array"
+        | "Int32Array" | "Uint32Array" | "Float32Array" | "Float64Array"
+        | "Error" | "EvalError" | "RangeError" | "ReferenceError"
+        | "SyntaxError" | "TypeError" | "URIError" | "AggregateError" => true
+        _ => false
+    }
+}
+
+priv fn hex_digit_val(cp: u32) -> Option<u32> {
+    if cp >= '0' && cp <= '9' {
+        .Some(cp - '0')
+    } else if cp >= 'a' && cp <= 'f' {
+        .Some(cp - 'a' + 10)
+    } else if cp >= 'A' && cp <= 'F' {
+        .Some(cp - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn is_unicode_scalar(cp: u32) -> bool {
+    cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)
+}
+
+priv fn push_utf8_char(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Exact port of `src/rta.rs::unescaped`.
+priv fn unescaped_owned(text: str) -> str {
+    let cps: Vec<u32> = []
+    let tbytes: [u8] = text
+    let bi: u64 = 0
+    while bi < tbytes.len() {
+        let (cp, clen) = light_cljs.tokenizer.decode_utf8(tbytes, bi)
+        cps.push(cp)
+        bi += clen
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < cps.len() {
+        let c = cps[i]
+        i += 1
+        if c != '\\' {
+            push_utf8_char(mut out, c)
+            continue
+        }
+        if i >= cps.len() {
+            out.push_byte(' ')
+            continue
+        }
+        let esc = cps[i]
+        i += 1
+        if esc == '\r' {
+            if i < cps.len() && cps[i] == '\n' {
+                i += 1
+            }
+            continue
+        }
+        if esc == '\n' || esc == 0x2028 || esc == 0x2029 {
+            continue
+        }
+        if esc == 'x' {
+            let ok = true
+            let val: u32 = 0
+            for _ in 0..2 {
+                if i < cps.len() {
+                    match hex_digit_val(cps[i]) {
+                        .Some(d) => {
+                            val = val * 16 + d
+                            i += 1
+                        }
+                        .None => { ok = false; break }
+                    }
+                } else {
+                    ok = false
+                    break
+                }
+            }
+            if ok && is_unicode_scalar(val) {
+                push_utf8_char(mut out, val)
+            } else {
+                out.push_byte(' ')
+            }
+        } else if esc == 'u' {
+            if i < cps.len() && cps[i] == '{' {
+                i += 1
+                let val: u32 = 0
+                while i < cps.len() {
+                    match hex_digit_val(cps[i]) {
+                        .Some(d) => {
+                            let next = val.saturating_mul(16).saturating_add(d)
+                            val = next
+                            i += 1
+                        }
+                        .None => break
+                    }
+                }
+                if i < cps.len() && cps[i] == '}' {
+                    i += 1
+                }
+                if is_unicode_scalar(val) {
+                    push_utf8_char(mut out, val)
+                } else {
+                    out.push_byte(' ')
+                }
+            } else {
+                let ok = true
+                let val: u32 = 0
+                for _ in 0..4 {
+                    if i < cps.len() {
+                        match hex_digit_val(cps[i]) {
+                            .Some(d) => {
+                                val = val * 16 + d
+                                i += 1
+                            }
+                            .None => { ok = false; break }
+                        }
+                    } else {
+                        ok = false
+                        break
+                    }
+                }
+                if ok && is_unicode_scalar(val) {
+                    push_utf8_char(mut out, val)
+                } else {
+                    out.push_byte(' ')
+                }
+            }
+        } else if esc == 'n' || esc == 'r' || esc == 't' || esc == 'b' || esc == 'f' || esc == 'v' || esc == '0' {
+            out.push_byte(' ')
+        } else {
+            push_utf8_char(mut out, esc)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn str_contains_dollar(s: str) -> bool {
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        if bytes[i] == '$' { break true }
+    } else { false }
+}
+
+priv fn texts_with_dollar_collect(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind, mut out: Vec<str>) {
+    match kind {
+        .Property { property: name, .. }
+        | .MethodCall { method: name, .. }
+        | .QualifiedMethod { method: .Some(name), .. } => {
+            if str_contains_dollar(name) { out.push(name.clone()) }
+        }
+        .JsGlobal(global) => {
+            let path = prog.js_globals[global.index].path
+            for i in 0..path.len() {
+                if str_contains_dollar(path[i]) { out.push(path[i].clone()) }
+            }
+        }
+        .JsTemplate { segments, .. } => {
+            for i in 0..segments.len() {
+                if str_contains_dollar(segments[i]) { out.push(segments[i].clone()) }
+            }
+        }
+        .String(sid) => {
+            let units = prog.strings[sid.index]
+            let has_dollar = for i in 0..units.len() {
+                if units[i] == 36u16 { break true }
+            } else { false }
+            if has_dollar {
+                out.push(light_cljs.ir.utf16_to_lossy_str(units))
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn walker_ensure_kept(mut w: Walker, owner: light_cljs.ir.ExprId, len: u64) {
+    if !w.kept.contains(owner) {
+        let flags: Vec<bool> = Vec.with_capacity(len)
+        for _ in 0..len { flags.push(false) }
+        w.kept.insert(owner, move flags)
+    }
+}
+
+priv fn walker_activate(prog: light_cljs.ir.Program, mut w: Walker, entry: RtaEntry) {
+    let (methods, quiet_target): ([light_cljs.ir.DispatchMethod], Option<light_cljs.ir.ExprId>) = match prog.exprs[entry.owner.index].kind {
+        .DefType { methods, .. } | .Reify { methods, .. } => (methods, .None)
+        .ExtendType { target, methods, .. } => {
+            let qt: Option<light_cljs.ir.ExprId> = if w.quiet[entry.owner.index] { .Some(target) } else { .None }
+            (methods, qt)
+        }
+        _ => return
+    }
+    walker_ensure_kept(mut w, entry.owner, methods.len())
+    let already = match w.kept.get_view(entry.owner) {
+        .Some(flags) => flags[entry.index]
+        .None => true
+    }
+    if !already {
+        let flags = w.kept.get(entry.owner) catch { std.NotFound { .. } => [] }
+        flags[entry.index] = true
+        w.kept.insert(entry.owner, move flags)
+        if quiet_target is .Some(target) {
+            if !w.live[target.index] {
+                w.pending.push(target)
+            }
+        }
+        w.pending.push(methods[entry.index].method.body)
+    }
+}
+
+priv fn walker_read_global_ctx(
+    prog: light_cljs.ir.Program,
+    mut w: Walker,
+    global: light_cljs.ir.GlobalId,
+    benign: bool
+) {
+    if !w.read[global.index] {
+        w.read[global.index] = true
+        let deferred = std.mem.take(mut w.on_read[global.index])
+        for i in 0..deferred.len() {
+            w.pending.push(deferred[i])
+        }
+    }
+    if w.type_of[global.index] is .Some(ptype) {
+        if ptype.index != global.index || !benign {
+            walker_instantiate_ctx(prog, mut w, ptype)
+        }
+    }
+    if w.method_of[global.index] is .Some(method) {
+        walker_call_ctx(prog, mut w, method)
+        if !w.dispatched[method] {
+            w.dispatched[method] = true
+            let deferred = std.mem.take(mut w.on_dispatched[method])
+            for i in 0..deferred.len() {
+                walker_require_ctx(prog, mut w, deferred[i])
+            }
+        }
+    }
+    if w.protocol_of[global.index] is .Some(protocol) {
+        walker_observe_ctx(prog, mut w, protocol)
+    }
+}
+
+priv fn walker_instantiate_ctx(prog: light_cljs.ir.Program, mut w: Walker, global: light_cljs.ir.GlobalId) {
+    if !w.instantiated[global.index] {
+        w.instantiated[global.index] = true
+        let deferred = std.mem.take(mut w.on_instance[global.index])
+        for i in 0..deferred.len() {
+            walker_require_ctx(prog, mut w, deferred[i])
+        }
+    }
+}
+
+priv fn walker_call_ctx(prog: light_cljs.ir.Program, mut w: Walker, method: u64) {
+    if !w.called[method] {
+        w.called[method] = true
+        let deferred = std.mem.take(mut w.on_called[method])
+        for i in 0..deferred.len() {
+            walker_require_ctx(prog, mut w, deferred[i])
+        }
+    }
+}
+
+priv fn walker_observe_ctx(prog: light_cljs.ir.Program, mut w: Walker, protocol: u64) {
+    if !w.observed[protocol] {
+        w.observed[protocol] = true
+        let deferred = std.mem.take(mut w.on_observed[protocol])
+        for i in 0..deferred.len() {
+            walker_require_ctx(prog, mut w, deferred[i])
+        }
+    }
+}
+
+priv fn walker_require_ctx(prog: light_cljs.ir.Program, mut w: Walker, entry: RtaEntry) {
+    if entry.instance is .Some(g) {
+        if !w.instantiated[g.index] {
+            w.on_instance[g.index].push(entry)
+            return
+        }
+    }
+    match entry.then {
+        .Called(id) => {
+            if !w.called[id] {
+                w.on_called[id].push(entry)
+                return
+            }
+        }
+        .Dispatched(id) => {
+            if !w.dispatched[id] {
+                w.on_dispatched[id].push(entry)
+                return
+            }
+        }
+        .Observed(id) => {
+            if !w.observed[id] {
+                w.on_observed[id].push(entry)
+                return
+            }
+        }
+        .Nothing => ()
+    }
+    walker_activate(prog, mut w, entry)
+}
+
+priv fn walker_entries(
+    prog: light_cljs.ir.Program,
+    mut w: Walker,
+    owner: light_cljs.ir.ExprId,
+    methods: [light_cljs.ir.DispatchMethod],
+    instance: Option<light_cljs.ir.GlobalId>,
+    called: bool
+) {
+    walker_ensure_kept(mut w, owner, methods.len())
+    for idx in 0..methods.len() {
+        let dm = methods[idx]
+        let then: Then = match dm.dispatch {
+            .Protocol(key) => match w.method_ids.get_cloned(key) {
+                .Some(id) => if called { .Called(id) } else { .Dispatched(id) }
+                .None => .Nothing
+            }
+            .Builtin(key) => {
+                if dm.method.params.len() == 0 && dm.method.rest.is_none() {
+                    match w.protocol_ids.get_cloned(key) {
+                        .Some(id) => .Observed(id)
+                        .None => .Nothing
+                    }
+                } else {
+                    .Nothing
+                }
+            }
+        }
+        walker_require_ctx(prog, mut w, RtaEntry { owner, index: idx, instance, then })
+    }
+}
+
+priv fn walker_named_slots(prog: light_cljs.ir.Program, mut w: Walker, kind: light_cljs.ir.ExprKind) {
+    if w.slots.len() == 0 { return }
+    let texts: Vec<str> = []
+    texts_with_dollar_collect(prog, kind, mut texts)
+    if texts.len() == 0 { return }
+    let named: Vec<SlotTarget> = []
+    for ti in 0..texts.len() {
+        let text = texts[ti]
+        let tb: [u8] = text
+        for pos in 0..tb.len() {
+            if tb[pos] == '$' {
+                let end = pos + 1
+                for li in 0..w.slot_lengths.len() {
+                    let len = w.slot_lengths[li]
+                    if len > end { break }
+                    let start = end - len
+                    if text.is_char_boundary(start) && text.is_char_boundary(end) {
+                        let key_v: view str = text[start..end]
+                        if w.slots.get_view(key_v.to_owned()) is .Some(found) {
+                            for fi in 0..found.len() {
+                                named.push(found[fi])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for ni in 0..named.len() {
+        walker_observe_ctx(prog, mut w, named[ni].protocol)
+        if named[ni].method is .Some(m) {
+            walker_call_ctx(prog, mut w, m)
+        }
+    }
+}
+
+priv fn quiet_extension(prog: light_cljs.ir.Program, inf: light_cljs.inference.Inference, extension: light_cljs.ir.ExprId, global: light_cljs.ir.GlobalId) -> bool {
+    let facts = inf.facts()
+    let .Some((definition, _)) = facts.program_type(global) else {
+        return false
+    }
+    let has_ctor = match prog.exprs[definition.index].kind {
+        .DefType { layout, .. } => layout.view().constructor.is_some()
+        _ => false
+    }
+    if !has_ctor { return false }
+    match (facts.top_position(definition), facts.top_position(extension)) {
+        (.Some(dpos), .Some(epos)) => dpos < epos
+        _ => false
+    }
+}
+
+priv fn quiet_target(prog: light_cljs.ir.Program, replaced_names: [str], target: light_cljs.ir.ExprId) -> bool {
+    match prog.exprs[target.index].kind {
+        .String(_) => true
+        .CoreFn(core) => {
+            let name = core.runtime_name()
+            if name.len() == 0 { return false }
+            let first = name.byte(0)
+            if first < 'A' || first > 'Z' { return false }
+            for i in 0..replaced_names.len() {
+                if replaced_names[i] == name { return false }
+            }
+            true
+        }
+        .JsGlobal(jg) => {
+            let path = prog.js_globals[jg.index].path
+            path.len() == 1 && is_ecmascript_builtin_ctor(path[0])
+        }
+        _ => false
+    }
+}
+
+priv fn devirtualize(
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference,
+    w: Walker,
+    call_id: light_cljs.ir.ExprId
+) -> Option<(u64, str)> {
+    let .Call { callee, args } = prog.exprs[call_id.index].kind else { return .None }
+    let .Global(global) = prog.exprs[callee.index].kind else { return .None }
+    let .Some(method_id) = w.method_of[global.index] else { return .None }
+    let facts = inf.facts()
+    let .Protocol(protocol) = facts.definition(global) else { return .None }
+    let .DefProtocol { global: proto_global, methods, via_metadata } = prog.exprs[protocol.index].kind else {
+        return .None
+    }
+    if via_metadata || proto_global.index == global.index {
+        return .None
+    }
+    let found_mi: Option<u64> = for i in 0..methods.len() {
+        if methods[i].global.index == global.index { break .Some(i) }
+    } else { .None }
+    let .Some(mi) = found_mi else { return .None }
+    let method = methods[mi]
+    if method.variadic.is_some() { return .None }
+    let arity_ok = for i in 0..method.arities.len() {
+        if method.arities[i] == args.len() { break true }
+    } else { false }
+    if !arity_ok || args.len() == 0 { return .None }
+    let receiver = inf.value(args[0])
+    let .Instance(program_type) = receiver.known else { return .None }
+    let inst_cls = light_cljs.core_operations.RECORD.union(light_cljs.core_operations.OBJECT)
+    if receiver.ty.is_never() || !inst_cls.contains(receiver.ty) {
+        return .None
+    }
+    let .Some((definition, _)) = facts.program_type(program_type) else { return .None }
+    let .DefType { methods: implementations, .. } = prog.exprs[definition.index].kind else {
+        return .None
+    }
+    let implemented = for i in 0..implementations.len() {
+        let dm = implementations[i]
+        let key_match = match dm.dispatch {
+            .Protocol(k) => k == method.key
+            _ => false
+        }
+        if key_match && dm.method.rest.is_none() && dm.method.params.len() == args.len() {
+            break true
+        }
+    } else { false }
+    if !implemented { return .None }
+    let ordered = match (facts.top_position(protocol), facts.top_position(definition)) {
+        (.Some(ppos), .Some(dpos)) => ppos < dpos
+        _ => false
+    }
+    if ordered {
+        .Some((method_id, light_cljs.analyzer.protocol_slot(method.key, args.len())))
+    } else {
+        .None
+    }
+}
+
+priv fn walker_visit(
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference,
+    candidates: [bool],
+    mut w: Walker,
+    id: light_cljs.ir.ExprId,
+    mut children_buf: Vec<light_cljs.ir.ExprId>
+) {
+    let kind = prog.exprs[id.index].kind
+    if kind is .Global(global) {
+        w.live[id.index] = true
+        walker_read_global_ctx(prog, mut w, global, false)
+        return
+    }
+    if kind is .Def { global, .. } {
+        let is_cand = if id.index < candidates.len() { candidates[id.index] } else { false }
+        if is_cand && !w.read[global.index] {
+            w.on_read[global.index].push(id)
+            return
+        }
+    }
+    if w.live[id.index] {
+        return
+    }
+    w.live[id.index] = true
+    match kind {
+        .DefType { record, layout, .. } => {
+            if record && layout.view().constructor.is_some() {
+                w.has_records = true
+            }
+        }
+        .LoadableType => w.has_loadable = true
+        .CoreFn(.MultiFn) => w.has_multifn = true
+        _ => ()
+    }
+    walker_named_slots(prog, mut w, kind)
+    match kind {
+        .DefType { global, layout, methods, .. } => {
+            let lv = layout.view()
+            if lv.body is .Some(b) { w.pending.push(b) }
+            if lv.masks is .Some(m) { w.pending.push(m) }
+            if !w.discarded[id.index] {
+                walker_read_global_ctx(prog, mut w, global, false)
+            }
+            walker_entries(prog, mut w, id, methods, .Some(global), true)
+        }
+        .Reify { metadata, methods, .. } => {
+            if metadata is .Some(m) { w.pending.push(m) }
+            walker_entries(prog, mut w, id, methods, .None, true)
+        }
+        .ExtendType { instance, return_target, target, methods } => {
+            let all = !w.discarded[id.index] && !return_target
+            let program_type: Option<light_cljs.ir.GlobalId> = if !instance {
+                match prog.exprs[target.index].kind {
+                    .Global(g) => match w.type_of[g.index] {
+                        .Some(t) => {
+                            if t.index == g.index && inf.facts().program_type(g).is_some() {
+                                .Some(g)
+                            } else { .None }
+                        }
+                        .None => .None
+                    }
+                    _ => .None
+                }
+            } else { .None }
+            match program_type {
+                .Some(g) => {
+                    if !all && quiet_extension(prog, inf, id, g) {
+                        w.live[target.index] = true
+                        w.quiet[id.index] = true
+                    } else {
+                        w.live[target.index] = true
+                        walker_read_global_ctx(prog, mut w, g, true)
+                    }
+                }
+                .None => {
+                    let q = !all && !instance && quiet_target(prog, w.replaced_core_names, target)
+                    w.quiet[id.index] = q
+                    if !q {
+                        w.pending.push(target)
+                    }
+                }
+            }
+            if all {
+                walker_ensure_kept(mut w, id, methods.len())
+                for mi in 0..methods.len() {
+                    walker_activate(prog, mut w, RtaEntry { owner: id, index: mi, instance: .None, then: .Nothing })
+                }
+            } else {
+                walker_entries(prog, mut w, id, methods, program_type, program_type.is_some() || instance)
+            }
+        }
+        .InstanceOf { class, value } => {
+            match prog.exprs[class.index].kind {
+                .Global(g) => match w.type_of[g.index] {
+                    .Some(t) => {
+                        if t.index == g.index {
+                            w.live[class.index] = true
+                            walker_read_global_ctx(prog, mut w, g, true)
+                        } else {
+                            w.pending.push(class)
+                        }
+                    }
+                    .None => w.pending.push(class)
+                }
+                _ => w.pending.push(class)
+            }
+            w.pending.push(value)
+        }
+        .ProtocolPredicate { protocol, value, key, direct } => {
+            if w.protocol_ids.get_cloned(key) is .Some(pid) {
+                walker_observe_ctx(prog, mut w, pid)
+            }
+            if !direct {
+                w.pending.push(protocol)
+            }
+            w.pending.push(value)
+        }
+        .Call { callee, args } => {
+            match devirtualize(prog, inf, w, id) {
+                .Some((method, slot)) => {
+                    walker_call_ctx(prog, mut w, method)
+                    w.direct.insert(id, slot)
+                }
+                .None => w.pending.push(callee)
+            }
+            for ai in 0..args.len() {
+                w.pending.push(args[ai])
+            }
+        }
+        _ => {
+            children_buf.clear()
+            light_cljs.ir.push_children(kind, mut children_buf)
+            for ci in 0..children_buf.len() {
+                w.pending.push(children_buf[ci])
+            }
+        }
+    }
+}
+
+priv fn is_fresh_atom(prog: light_cljs.ir.Program, facts: light_cljs.program_facts.ProgramFacts, id: light_cljs.ir.ExprId, empty_map: bool) -> bool {
+    let .Call { callee, args } = prog.exprs[id.index].kind else { return false }
+    if args.len() != 1 { return false }
+    if !(prog.exprs[callee.index].kind is .CoreFn(.Atom)) || facts.replaced(.Atom) { return false }
+    match prog.exprs[args[0].index].kind {
+        .Map(items) | .LiteralMap(items) => empty_map && items.len() == 0
+        .Nil => !empty_map
+        _ => false
+    }
+}
+
+priv fn is_hierarchy_call(prog: light_cljs.ir.Program, facts: light_cljs.program_facts.ProgramFacts, id: light_cljs.ir.ExprId) -> Option<light_cljs.ir.ExprId> {
+    let .Call { callee, args } = prog.exprs[id.index].kind else { return .None }
+    if args.len() != 0 { return .None }
+    if prog.exprs[callee.index].kind is .CoreFn(.GetGlobalHierarchy) && !facts.replaced(.GetGlobalHierarchy) {
+        .Some(callee)
+    } else {
+        .None
+    }
+}
+
+priv fn has_own_multi_methods(methods: [light_cljs.ir.DispatchMethod]) -> bool {
+    for i in 0..methods.len() {
+        if methods[i].dispatch is .Builtin(key) {
+            if key.starts_with("IEquiv/") || key.starts_with("IHash/") || key.starts_with("IMultiFn/") {
+                break true
+            }
+        }
+    } else { false }
+}
+
+priv fn is_word_sep_cp(cp: u32) -> bool {
+    let alnum = match std.text.Char.check(cp) {
+        .Some(ch) => std.text.is_alphanumeric(ch)
+        .None => false
+    }
+    !(alnum || cp == '_' || cp == '$')
+}
+
+priv fn check_prop(
+    name: str,
+    site: light_cljs.ir.ExprId,
+    has_multifn: bool,
+    basis_in: bool,
+    statics_in: Option<light_cljs.ir.ExprId>,
+    mut member_units: Vec<UnitSite>,
+    blocks_multi_names_in: bool,
+    multi_direct_site_in: Option<light_cljs.ir.ExprId>
+) -> (bool, Option<light_cljs.ir.ExprId>, bool, Option<light_cljs.ir.ExprId>) {
+    let basis = basis_in
+    let statics = statics_in
+    let blocks_multi_names = blocks_multi_names_in
+    let multi_direct_site = multi_direct_site_in
+    if name == "getBasis" { basis = true }
+    if name == "EMPTY" {
+        if statics.is_none() { statics = .Some(site) }
+    } else if light_cljs.rta_tables.member_unit(name) is .Some(unit) {
+        let seen = for i in 0..member_units.len() {
+            if member_units[i].unit == unit { break true }
+        } else { false }
+        if !seen {
+            member_units.push(UnitSite { unit, site })
+        }
+    }
+    if name == "name" { blocks_multi_names = true }
+    if has_multifn && multi_direct_site.is_none() {
+        if name == "__hash" || name == "_hash" || light_cljs.rta_tables.is_multi_table_field(name) {
+            multi_direct_site = .Some(site)
+        }
+    }
+    (basis, statics, blocks_multi_names, multi_direct_site)
+}
+
+priv fn check_cljs_text(
+    text: str,
+    site: light_cljs.ir.ExprId,
+    has_records: bool,
+    has_loadable: bool,
+    has_multifn: bool,
+    record_slots: [light_cljs.rta_tables.RecordMethodSlot],
+    markers: [str],
+    mut record_first: Vec<Option<light_cljs.ir.ExprId>>,
+    mut decl_first: Vec<Option<light_cljs.ir.ExprId>>,
+    mut loadable_first: Vec<Option<light_cljs.ir.ExprId>>,
+    multi_direct_site_in: Option<light_cljs.ir.ExprId>
+) -> Option<light_cljs.ir.ExprId> {
+    let multi_direct_site = multi_direct_site_in
+    if !text.contains("cljs$$") {
+        return multi_direct_site
+    }
+    let is_mask = text.contains("cljs$$lang$$protocol_mask$$partition")
+    if has_records && text.contains("$$arity$$") {
+        for i in 0..record_slots.len() {
+            let rs = record_slots[i]
+            if record_first[rs.method_idx].is_none() && text.contains(rs.stem) {
+                record_first[rs.method_idx] = .Some(site)
+            }
+        }
+    }
+    for unit in 0..decl_first.len() {
+        if decl_first[unit].is_none() {
+            let hit = is_mask || (unit < markers.len() && text.contains(markers[unit]))
+            if hit {
+                decl_first[unit] = .Some(site)
+            }
+        }
+    }
+    if has_loadable {
+        for li in 0..loadable_first.len() {
+            if loadable_first[li].is_none() && light_cljs.rta_tables.matches_loadable_member(text, li) {
+                loadable_first[li] = .Some(site)
+            }
+        }
+    }
+    if has_multifn && multi_direct_site.is_none() {
+        if is_mask
+            || text.contains("cljs$$core$$IMultiFn$$")
+            || text.contains("cljs$$core$$IEquiv$$")
+            || text.contains("cljs$$core$$IHash$$")
+        {
+            multi_direct_site = .Some(site)
+        }
+    }
+    multi_direct_site
+}
+
+priv fn check_segment_words(
+    seg: str,
+    site: light_cljs.ir.ExprId,
+    has_multifn: bool,
+    basis_in: bool,
+    statics_in: Option<light_cljs.ir.ExprId>,
+    mut member_units: Vec<UnitSite>,
+    blocks_multi_names_in: bool,
+    multi_direct_site_in: Option<light_cljs.ir.ExprId>
+) -> (bool, Option<light_cljs.ir.ExprId>, bool, Option<light_cljs.ir.ExprId>) {
+    let basis = basis_in
+    let statics = statics_in
+    let blocks_multi_names = blocks_multi_names_in
+    let multi_direct_site = multi_direct_site_in
+    let bytes: [u8] = seg
+    let i: u64 = 0
+    while i <= bytes.len() {
+        let start = i
+        while i < bytes.len() {
+            let (cp, len) = light_cljs.tokenizer.decode_utf8(bytes, i)
+            if is_word_sep_cp(cp) { break }
+            i += len
+        }
+        let word_v: view str = seg[start..i]
+        let (b2, s2, bm2, md2) = check_prop(word_v.to_owned(), site, has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+        basis = b2
+        statics = s2
+        blocks_multi_names = bm2
+        multi_direct_site = md2
+        if i >= bytes.len() { break }
+        let (_sep, slen) = light_cljs.tokenizer.decode_utf8(bytes, i)
+        i += slen
+    }
+    (basis, statics, blocks_multi_names, multi_direct_site)
+}
+
+pub fn analyze(
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference,
+    candidates: [bool],
+    exports: [light_cljs.ir.GlobalId]
+) -> TypeAnalysis {
+    let g_len = prog.globals.len()
+    let e_len = prog.exprs.len()
+    let method_ids: Map<str, u64> = Map.new()
+    let protocol_ids: Map<str, u64> = Map.new()
+    let method_of: Vec<Option<u64>> = Vec.with_capacity(g_len)
+    let protocol_of: Vec<Option<u64>> = Vec.with_capacity(g_len)
+    let type_of: Vec<Option<light_cljs.ir.GlobalId>> = Vec.with_capacity(g_len)
+    for _ in 0..g_len {
+        method_of.push(.None)
+        protocol_of.push(.None)
+        type_of.push(.None)
+    }
+    let slots_map: Map<str, Vec<SlotTarget>> = Map.new()
+    let raw_types: Vec<light_cljs.ir.GlobalId> = []
+
+    for ei in 0..e_len {
+        match prog.exprs[ei].kind {
+            .DefProtocol { global, methods, .. } => {
+                let b = prog.globals[global.index]
+                let marker = "${b.ns}/${b.name}"
+                let proto_id: u64 = match protocol_ids.get_cloned(marker) {
+                    .Some(pid) => pid
+                    .None => {
+                        let next = protocol_ids.len()
+                        protocol_ids.insert(marker.clone(), next)
+                        next
+                    }
+                }
+                protocol_of[global.index] = .Some(proto_id)
+                let mstem = light_cljs.analyzer.protocol_slot_stem(marker, 0)
+                match slots_map.get_view(mstem) {
+                    .Some(_) => {
+                        let list = slots_map.get(mstem) catch { std.NotFound { .. } => [] }
+                        list.push(SlotTarget { method: .None, protocol: proto_id })
+                        slots_map.insert(mstem, move list)
+                    }
+                    .None => slots_map.insert(mstem, [SlotTarget { method: .None, protocol: proto_id }])
+                }
+                for mi in 0..methods.len() {
+                    let m = methods[mi]
+                    let mid: u64 = match method_ids.get_cloned(m.key) {
+                        .Some(id) => id
+                        .None => {
+                            let next = method_ids.len()
+                            method_ids.insert(m.key.clone(), next)
+                            next
+                        }
+                    }
+                    method_of[m.global.index] = .Some(mid)
+                    let stem = light_cljs.analyzer.protocol_slot_stem(m.key, 1)
+                    let pref_v: view str = stem[..(stem.len() - 1)]
+                    let pref = pref_v.to_owned()
+                    match slots_map.get_view(pref) {
+                        .Some(_) => {
+                            let list = slots_map.get(pref) catch { std.NotFound { .. } => [] }
+                            list.push(SlotTarget { method: .Some(mid), protocol: proto_id })
+                            slots_map.insert(pref, move list)
+                        }
+                        .None => slots_map.insert(pref, [SlotTarget { method: .Some(mid), protocol: proto_id }])
+                    }
+                }
+            }
+            .DefType { global, layout, .. } => {
+                type_of[global.index] = .Some(global)
+                let lv = layout.view()
+                if lv.constructor is .Some(c) { type_of[c.index] = .Some(global) }
+                if lv.map_constructor is .Some(mc) { type_of[mc.index] = .Some(global) }
+                if lv.constructor.is_none() {
+                    raw_types.push(global)
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let skeys = slots_map.keys_view()
+    let raw_lens: Vec<u64> = Vec.with_capacity(skeys.len())
+    for i in 0..skeys.len() { raw_lens.push(skeys[i].len()) }
+    raw_lens.sort()
+    let slot_lengths: Vec<u64> = Vec.with_capacity(raw_lens.len())
+    for i in 0..raw_lens.len() {
+        if slot_lengths.len() == 0 || slot_lengths[slot_lengths.len() - 1] != raw_lens[i] {
+            slot_lengths.push(raw_lens[i])
+        }
+    }
+
+    let discarded: Vec<bool> = Vec.with_capacity(e_len)
+    for _ in 0..e_len { discarded.push(false) }
+    let discarded_dos: Vec<light_cljs.ir.ExprId> = []
+    for ei in 0..e_len {
+        if prog.exprs[ei].kind is .Do(items) {
+            if items.len() > 1 {
+                for ii in 0..(items.len() - 1) {
+                    discarded[items[ii].index] = true
+                    discarded_dos.push(items[ii])
+                }
+            }
+        }
+    }
+    while discarded_dos.len() > 0 {
+        let id = discarded_dos.pop() catch { std.NotFound { .. } => break }
+        if prog.exprs[id.index].kind is .Do(items) {
+            if items.len() > 0 {
+                let last = items[items.len() - 1]
+                if !discarded[last.index] {
+                    discarded[last.index] = true
+                    discarded_dos.push(last)
+                }
+            }
+        }
+    }
+
+    let m_len = method_ids.len()
+    let p_len = protocol_ids.len()
+    let live: Vec<bool> = Vec.with_capacity(e_len)
+    let quiet: Vec<bool> = Vec.with_capacity(e_len)
+    for _ in 0..e_len {
+        live.push(false)
+        quiet.push(false)
+    }
+    let instantiated: Vec<bool> = Vec.with_capacity(g_len)
+    let read: Vec<bool> = Vec.with_capacity(g_len)
+    let on_instance: Vec<Vec<RtaEntry>> = Vec.with_capacity(g_len)
+    let on_read: Vec<Vec<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
+    for _ in 0..g_len {
+        instantiated.push(false)
+        read.push(false)
+        on_instance.push([])
+        on_read.push([])
+    }
+    let called: Vec<bool> = Vec.with_capacity(m_len)
+    let dispatched_m: Vec<bool> = Vec.with_capacity(m_len)
+    let on_called: Vec<Vec<RtaEntry>> = Vec.with_capacity(m_len)
+    let on_dispatched: Vec<Vec<RtaEntry>> = Vec.with_capacity(m_len)
+    for _ in 0..m_len {
+        called.push(false)
+        dispatched_m.push(false)
+        on_called.push([])
+        on_dispatched.push([])
+    }
+    let observed: Vec<bool> = Vec.with_capacity(p_len)
+    let on_observed: Vec<Vec<RtaEntry>> = Vec.with_capacity(p_len)
+    for _ in 0..p_len {
+        observed.push(false)
+        on_observed.push([])
+    }
+    let pending: Vec<light_cljs.ir.ExprId> = if e_len > 0 { [prog.root] } else { [] }
+
+    let walker = Walker {
+        candidates_len: candidates.len(),
+        method_ids,
+        protocol_ids,
+        method_of,
+        protocol_of,
+        type_of,
+        slots: slots_map,
+        slot_lengths,
+        replaced_core_names: inf.facts().replaced_names(),
+        live,
+        instantiated,
+        read,
+        called,
+        dispatched: dispatched_m,
+        observed,
+        kept: Map.new(),
+        direct: Map.new(),
+        quiet,
+        discarded,
+        pending,
+        on_instance,
+        on_called,
+        on_dispatched,
+        on_observed,
+        on_read,
+        has_records: false,
+        has_loadable: false,
+        has_multifn: false
+    }
+
+    for i in 0..raw_types.len() {
+        walker_instantiate_ctx(prog, mut walker, raw_types[i])
+    }
+    for i in 0..exports.len() {
+        walker_read_global_ctx(prog, mut walker, exports[i], false)
+    }
+    let children_buf: Vec<light_cljs.ir.ExprId> = []
+    while walker.pending.len() > 0 {
+        let id = walker.pending.pop() catch { std.NotFound { .. } => break }
+        walker_visit(prog, inf, candidates, mut walker, id, mut children_buf)
+    }
+
+    let dispatched: Vec<bool> = Vec.with_capacity(g_len)
+    for g in 0..g_len {
+        let is_disp = match walker.method_of[g] {
+            .Some(mid) => walker.dispatched[mid]
+            .None => false
+        }
+        dispatched.push(is_disp)
+    }
+
+    // Post-walk scan
+    let facts = inf.facts()
+    let proto_roots = light_cljs.rta_tables.protocol_roots()
+    let markers: Vec<str> = Vec.with_capacity(proto_roots.len())
+    for i in 0..proto_roots.len() {
+        markers.push(light_cljs.analyzer.protocol_slot_stem(proto_roots[i], 0))
+    }
+    let rec_units = light_cljs.rta_tables.record_method_units()
+    let rec_slots: Vec<light_cljs.rta_tables.RecordMethodSlot> = if walker.has_records {
+        light_cljs.rta_tables.record_method_slots()
+    } else { [] }
+    let load_units = light_cljs.rta_tables.loadable_member_units()
+
+    let basis = false
+    let statics: Option<light_cljs.ir.ExprId> = .None
+    let member_units: Vec<UnitSite> = []
+    let record_first: Vec<Option<light_cljs.ir.ExprId>> = if walker.has_records {
+        let v: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(rec_units.len())
+        for _ in 0..rec_units.len() { v.push(.None) }
+        v
+    } else { [] }
+    let decl_first: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(proto_roots.len() + 1)
+    for _ in 0..(proto_roots.len() + 1) { decl_first.push(.None) }
+    let loadable_first: Vec<Option<light_cljs.ir.ExprId>> = if walker.has_loadable {
+        let v: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(load_units.len())
+        for _ in 0..load_units.len() { v.push(.None) }
+        v
+    } else { [] }
+    let blocks_multi_names = false
+    let multi_direct_site: Option<light_cljs.ir.ExprId> = .None
+    let allowed: Set<light_cljs.ir.ExprId> = Set.new()
+    let multi_core_candidates: Vec<MultiCandidate> = []
+    let total_filter: u64 = 0
+    let direct2_filter: u64 = 0
+    let total_remove: u64 = 0
+    let direct2_remove: u64 = 0
+    let has_filter_caller = false
+    let b_cljs: [u8] = "cljs$$"
+
+    for idx in 0..e_len {
+        let kind = prog.exprs[idx].kind
+        if walker.has_multifn {
+            if kind is .InstanceOf { class, .. } {
+                if prog.exprs[class.index].kind is .CoreFn(_) {
+                    let _ = allowed.insert(class)
+                }
+            }
+        }
+        if !walker.live[idx] { continue }
+        let site = light_cljs.ir.ExprId { index: idx }
+        match kind {
+            .CoreFn(op) => {
+                match op {
+                    .Filter => total_filter += 1
+                    .Remove => total_remove += 1
+                    .Flatten | .RandomSample => has_filter_caller = true
+                    .Name | .Namespace | .NameProtocol | .NamespaceProtocol => blocks_multi_names = true
+                    _ => ()
+                }
+                if walker.has_multifn {
+                    match op {
+                        .Derive | .Underive => {
+                            if multi_direct_site.is_none() { multi_direct_site = .Some(site) }
+                        }
+                        .MultiFn | .AddMethod | .GetGlobalHierarchy => {
+                            multi_core_candidates.push(MultiCandidate { site, op })
+                        }
+                        _ => {
+                            if light_cljs.rta_tables.multi_table_core_op(op.table_row()) {
+                                multi_core_candidates.push(MultiCandidate { site, op })
+                            }
+                        }
+                    }
+                }
+            }
+            .Call { callee, args } => {
+                if args.len() == 2 && walker.live[callee.index] {
+                    match prog.exprs[callee.index].kind {
+                        .CoreFn(.Filter) => direct2_filter += 1
+                        .CoreFn(.Remove) => direct2_remove += 1
+                        _ => ()
+                    }
+                }
+            }
+            .Construct { callee, args } => {
+                if walker.has_multifn
+                    && args.len() == 8
+                    && prog.exprs[callee.index].kind is .CoreFn(.MultiFn)
+                    && !facts.replaced(.MultiFn)
+                {
+                    if is_hierarchy_call(prog, facts, args[3]) is .Some(h) {
+                        if is_fresh_atom(prog, facts, args[4], true)
+                            && is_fresh_atom(prog, facts, args[5], true)
+                            && is_fresh_atom(prog, facts, args[6], true)
+                            && is_fresh_atom(prog, facts, args[7], false)
+                        {
+                            let _ = allowed.insert(callee)
+                            let _ = allowed.insert(h)
+                        }
+                    }
+                }
+            }
+            .ExtendType { target, methods, .. } => {
+                if walker.has_multifn && multi_direct_site.is_none() {
+                    let core_tgt = prog.exprs[target.index].kind is .CoreFn(_) && walker.live[target.index]
+                    if core_tgt || has_own_multi_methods(methods) {
+                        multi_direct_site = .Some(site)
+                    }
+                }
+            }
+            .DefType { methods, .. } | .Reify { methods, .. } => {
+                if walker.has_multifn && multi_direct_site.is_none() && has_own_multi_methods(methods) {
+                    multi_direct_site = .Some(site)
+                }
+            }
+            .Property { property: name, .. }
+            | .MethodCall { method: name, .. }
+            | .QualifiedMethod { method: .Some(name), .. } => {
+                let (b2, s2, bm2, md2) = check_prop(name, site, walker.has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
+                multi_direct_site = check_cljs_text(name, site, walker.has_records, walker.has_loadable, walker.has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
+            }
+            .JsGlobal(global) => {
+                let path = prog.js_globals[global.index].path
+                for pi in 0..path.len() {
+                    let name = path[pi]
+                    let (b2, s2, bm2, md2) = check_prop(name, site, walker.has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                    basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
+                    multi_direct_site = check_cljs_text(name, site, walker.has_records, walker.has_loadable, walker.has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
+                }
+            }
+            .JsTemplate { segments, .. } => {
+                for si in 0..segments.len() {
+                    let seg = segments[si]
+                    multi_direct_site = check_cljs_text(seg, site, walker.has_records, walker.has_loadable, walker.has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
+                    let (b2, s2, bm2, md2) = check_segment_words(seg, site, walker.has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                    basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
+                    if seg.contains("\\") {
+                        let decoded = unescaped_owned(seg)
+                        let (b3, s3, bm3, md3) = check_segment_words(decoded, site, walker.has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                        basis = b3; statics = s3; blocks_multi_names = bm3; multi_direct_site = md3
+                    }
+                }
+            }
+            .String(sid) => {
+                let units = prog.strings[sid.index]
+                if units.len() > 0 && units.len() <= light_cljs.rta_tables.MAX_EXACT_PROPERTY_LEN {
+                    let all_ascii = for ui in 0..units.len() {
+                        if units[ui] >= 128u16 { break false }
+                    } else { true }
+                    if all_ascii {
+                        let owned = light_cljs.ir.utf16_to_lossy_str(units)
+                        let (b2, s2, bm2, md2) = check_prop(owned, site, walker.has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                        basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
+                    }
+                }
+                if light_cljs.ir.contains_utf16_ascii(units, b_cljs) {
+                    let owned = light_cljs.ir.utf16_to_lossy_str(units)
+                    multi_direct_site = check_cljs_text(owned, site, walker.has_records, walker.has_loadable, walker.has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let record_methods: Vec<UnitSite> = []
+    if walker.has_records {
+        for i in 0..rec_units.len() {
+            if record_first[i] is .Some(s) {
+                record_methods.push(UnitSite { unit: rec_units[i].clone(), site: s })
+            }
+        }
+    }
+    let declarations: Vec<UnitSite> = []
+    for i in 0..proto_roots.len() {
+        if decl_first[i] is .Some(s) {
+            declarations.push(UnitSite { unit: proto_roots[i].clone(), site: s })
+        }
+    }
+    if decl_first[proto_roots.len()] is .Some(s) {
+        declarations.push(UnitSite { unit: "installMethods", site: s })
+    }
+    let loadable_members: Vec<UnitSite> = []
+    if walker.has_loadable {
+        for i in 0..load_units.len() {
+            if loadable_first[i] is .Some(s) {
+                loadable_members.push(UnitSite { unit: load_units[i].clone(), site: s })
+            }
+        }
+    }
+
+    let tables: Option<light_cljs.ir.ExprId> = if !walker.has_multifn {
+        .None
+    } else {
+        let added: u64 = 0
+        let top_level: Vec<light_cljs.ir.ExprId> = if e_len > 0 { [prog.root] } else { [] }
+        while top_level.len() > 0 {
+            let id = top_level.pop() catch { std.NotFound { .. } => break }
+            match prog.exprs[id.index].kind {
+                .Do(items) => {
+                    for ii in 0..items.len() {
+                        top_level.push(items[ii])
+                    }
+                }
+                .Call { callee, .. } => {
+                    if walker.live[id.index]
+                        && prog.exprs[callee.index].kind is .CoreFn(.AddMethod)
+                        && !facts.replaced(.AddMethod)
+                    {
+                        let _ = allowed.insert(callee)
+                        added += 1
+                    }
+                }
+                _ => ()
+            }
+        }
+        let site = multi_direct_site
+        let limit: u64 = match site {
+            .Some(s) => s.index
+            .None => 0xFFFFFFFFFFFFFFFFu64
+        }
+        for ci in 0..multi_core_candidates.len() {
+            let cand = multi_core_candidates[ci]
+            if cand.site.index >= limit { break }
+            let triggers = if cand.op == .AddMethod {
+                !allowed.contains(cand.site) || added > 8
+            } else {
+                !allowed.contains(cand.site)
+            }
+            if triggers {
+                site = .Some(cand.site)
+                break
+            }
+        }
+        match site {
+            .Some(s) => .Some(s)
+            .None => if !facts.core_protocols_intact() { .Some(prog.root) } else { .None }
+        }
+    }
+
+    let lean_multi = walker.has_multifn && tables.is_none()
+    let names = tables.is_none() && !blocks_multi_names
+    let full_remove = facts.replaced(.Remove) || total_remove > direct2_remove
+    let full_filter = facts.replaced(.Filter) || full_remove || has_filter_caller || total_filter > direct2_filter
+
+    TypeAnalysis {
+        live: move walker.live,
+        instantiated: move walker.instantiated,
+        read: move walker.read,
+        dispatched,
+        kept: move walker.kept,
+        direct: move walker.direct,
+        quiet: move walker.quiet,
+        discarded: move walker.discarded,
+        basis,
+        statics,
+        member_units,
+        record_methods,
+        declarations,
+        loadable_members,
+        tables,
+        lean_multi,
+        names,
+        full_filter,
+        full_remove
+    }
+}
+
+pub fn TypeAnalysis.direct_calls_sorted(ta: TypeAnalysis) -> Vec<DirectSlot> {
+    let ks = ta.direct.keys_view()
+    let out: Vec<DirectSlot> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if ta.direct.get_cloned(k) is .Some(s) {
+            out.push(DirectSlot { call: k, slot: s })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.call.index < b.call.index { .Less }
+        else if a.call.index > b.call.index { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+pub fn TypeAnalysis.direct_calls_len(ta: TypeAnalysis) -> u64 { ta.direct.len() }
+pub fn TypeAnalysis.names_basis(ta: TypeAnalysis) -> bool { ta.basis }
+pub fn TypeAnalysis.names_type_static(ta: TypeAnalysis) -> Option<light_cljs.ir.ExprId> { ta.statics }
+pub fn TypeAnalysis.named_member_units(ta: TypeAnalysis) -> [UnitSite] { ta.member_units }
+pub fn TypeAnalysis.named_record_methods(ta: TypeAnalysis) -> [UnitSite] { ta.record_methods }
+pub fn TypeAnalysis.named_protocol_declarations(ta: TypeAnalysis) -> [UnitSite] { ta.declarations }
+pub fn TypeAnalysis.named_loadable_members(ta: TypeAnalysis) -> [UnitSite] { ta.loadable_members }
+pub fn TypeAnalysis.needs_multi_tables(ta: TypeAnalysis) -> Option<light_cljs.ir.ExprId> { ta.tables }
+pub fn TypeAnalysis.lean_multimethods(ta: TypeAnalysis) -> bool { ta.lean_multi }
+pub fn TypeAnalysis.keeps_full_filter(ta: TypeAnalysis) -> bool { ta.full_filter }
+pub fn TypeAnalysis.keeps_full_remove(ta: TypeAnalysis) -> bool { ta.full_remove }
+
+priv fn retain_dispatch_methods(
+    mut methods: Vec<light_cljs.ir.DispatchMethod>,
+    kept: [bool]
+) -> (Vec<light_cljs.ir.DispatchMethod>, u64) {
+    let before = methods.len()
+    let out: Vec<light_cljs.ir.DispatchMethod> = Vec.with_capacity(before)
+    let i: u64 = 0
+    let rev: Vec<light_cljs.ir.DispatchMethod> = Vec.with_capacity(before)
+    while methods.len() > 0 {
+        rev.push(methods.pop() catch { std.NotFound { .. } => break })
+    }
+    while rev.len() > 0 {
+        let m = rev.pop() catch { std.NotFound { .. } => break }
+        if i < kept.len() && kept[i] {
+            out.push(move m)
+        }
+        i += 1
+    }
+    (out, before - out.len())
+}
+
+priv fn retain_protocol_methods(
+    mut methods: Vec<light_cljs.ir.ProtocolMethod>,
+    dispatched: [bool]
+) -> Vec<light_cljs.ir.ProtocolMethod> {
+    let rev: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(methods.len())
+    while methods.len() > 0 {
+        rev.push(methods.pop() catch { std.NotFound { .. } => break })
+    }
+    let out: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(rev.len())
+    while rev.len() > 0 {
+        let m = rev.pop() catch { std.NotFound { .. } => break }
+        if dispatched[m.global.index] {
+            out.push(move m)
+        }
+    }
+    out
+}
+
+priv fn name_multimethods(mut prog: light_cljs.ir.Program, live: [bool]) {
+    let names: Vec<light_cljs.ir.ExprId> = []
+    for i in 0..prog.exprs.len() {
+        if i < live.len() && live[i] {
+            if prog.exprs[i].kind is .Construct { callee, args } {
+                if args.len() > 0 && prog.exprs[callee.index].kind is .CoreFn(.MultiFn) {
+                    names.push(args[0])
+                }
+            }
+        }
+    }
+    for ni in 0..names.len() {
+        let name_id = names[ni]
+        let sym_opt: Option<light_cljs.ir.NamedLiteralId> = match prog.exprs[name_id.index].kind {
+            .Symbol(s) => .Some(s)
+            _ => .None
+        }
+        let .Some(sid) = sym_opt else { continue }
+        let nl = prog.named_literals[sid.index]
+        let text: Vec<u16> = []
+        if nl.ns is .Some(ns) {
+            for j in 0..ns.len() { text.push(ns[j]) }
+            text.push(47u16)
+        }
+        for j in 0..nl.name.len() { text.push(nl.name[j]) }
+        let str_id = light_cljs.ir.StringId { index: prog.strings.len() }
+        prog.strings.push(move text)
+        prog.exprs[name_id.index].kind = .String(str_id)
+    }
+}
+
+priv fn unbind_multimethod_tables(mut prog: light_cljs.ir.Program, live: [bool]) {
+    let unread: Vec<light_cljs.ir.ExprId> = []
+    for i in 0..prog.exprs.len() {
+        if i < live.len() && live[i] {
+            if prog.exprs[i].kind is .Construct { callee, args } {
+                if args.len() == 8 && prog.exprs[callee.index].kind is .CoreFn(.MultiFn) {
+                    for ai in 3..8 {
+                        unread.push(args[ai])
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..unread.len() {
+        prog.exprs[unread[i].index].kind = .Nil
+    }
+}
+
+pub fn TypeAnalysis.apply(
+    ta: TypeAnalysis,
+    mut prog: light_cljs.ir.Program,
+    mut retained: Vec<bool>,
+    candidates: [bool]
+) -> Rewrite {
+    let removed_definitions: u64 = 0
+    let uninstantiated_types: u64 = 0
+    let dropped_methods: u64 = 0
+    let devirtualized_calls = ta.direct.len()
+
+    let g_len = prog.globals.len()
+    let keep: Vec<bool> = Vec.with_capacity(g_len)
+    for g in 0..g_len {
+        keep.push(if g < ta.read.len() { ta.read[g] } else { false })
+    }
+
+    for idx in 0..prog.exprs.len() {
+        let id = light_cljs.ir.ExprId { index: idx }
+        let is_cand = if idx < candidates.len() { candidates[idx] } else { false }
+        if is_cand && !ta.live[idx] {
+            if !(prog.exprs[idx].kind is .Nil) {
+                prog.exprs[idx].kind = .Nil
+                removed_definitions += 1
+            }
+            continue
+        }
+        if !ta.live[idx] { continue }
+        let discard = ta.discarded[idx]
+        match prog.exprs[idx].kind {
+            .Def { global, .. } => {
+                keep[global.index] = true
+            }
+            .DefType { .. } => {
+                let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
+                let .DefType { record, global, methods, layout } = prev else { continue }
+                let lv = layout.view()
+                let ctor = lv.constructor
+                let body = lv.body
+                let masks = lv.masks
+                let map_ctor = lv.map_constructor
+                let fields: Vec<str> = Vec.with_capacity(lv.fields.len())
+                for fi in 0..lv.fields.len() { fields.push(lv.fields[fi].clone()) }
+                let mutable = lv.mutable
+                let next_record = record
+                let next_ctor = ctor
+                let next_map_ctor = map_ctor
+                let next_methods: Vec<light_cljs.ir.DispatchMethod> = []
+                if ctor.is_some() && !ta.instantiated[global.index] {
+                    uninstantiated_types += 1
+                    dropped_methods += methods.len()
+                    if !ta.read[global.index] && discard && body.is_none() && masks.is_none() {
+                        continue
+                    }
+                    next_record = false
+                    next_ctor = .None
+                    next_map_ctor = .None
+                } else {
+                    let kept_flags: Vec<bool> = match ta.kept.get_cloned(id) {
+                        .Some(kf) => kf
+                        .None => []
+                    }
+                    let (rm, dropped) = retain_dispatch_methods(mut methods, kept_flags)
+                    next_methods = move rm
+                    dropped_methods += dropped
+                    if next_map_ctor is .Some(f) {
+                        if !ta.read[f.index] {
+                            next_map_ctor = .None
+                        }
+                    }
+                }
+                keep[global.index] = true
+                let next_layout = Box.new(light_cljs.ir.TypeLayout {
+                    constructor: next_ctor,
+                    body,
+                    masks,
+                    map_constructor: next_map_ctor,
+                    fields,
+                    mutable
+                })
+                prog.exprs[idx].kind = .DefType {
+                    record: next_record,
+                    global,
+                    methods: move next_methods,
+                    layout: move next_layout
+                }
+            }
+            .Reify { .. } => {
+                let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
+                let .Reify { metadata, captures, methods } = prev else { continue }
+                let kept_flags: Vec<bool> = match ta.kept.get_cloned(id) {
+                    .Some(kf) => kf
+                    .None => []
+                }
+                let (next_methods, dropped) = retain_dispatch_methods(mut methods, kept_flags)
+                dropped_methods += dropped
+                prog.exprs[idx].kind = .Reify { metadata, captures: move captures, methods: move next_methods }
+            }
+            .ExtendType { .. } => {
+                let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
+                let .ExtendType { instance, return_target, target, methods } = prev else { continue }
+                let kept_flags: Vec<bool> = match ta.kept.get_cloned(id) {
+                    .Some(kf) => kf
+                    .None => []
+                }
+                let (next_methods, dropped) = retain_dispatch_methods(mut methods, kept_flags)
+                dropped_methods += dropped
+                if next_methods.len() == 0 && discard && ta.quiet[idx] {
+                    prog.exprs[idx].kind = .Nil
+                } else {
+                    prog.exprs[idx].kind = .ExtendType { instance, return_target, target, methods: move next_methods }
+                }
+            }
+            .DefProtocol { .. } => {
+                let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
+                let .DefProtocol { global, methods, via_metadata } = prev else { continue }
+                let next_methods = retain_protocol_methods(mut methods, ta.dispatched)
+                for mi in 0..next_methods.len() {
+                    keep[next_methods[mi].global.index] = true
+                }
+                let unread = !ta.read[global.index]
+                if unread && next_methods.len() == 0 && discard {
+                    prog.exprs[idx].kind = .Nil
+                } else {
+                    prog.exprs[idx].kind = .DefProtocol { global, methods: move next_methods, via_metadata }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let r_len = if retained.len() < g_len { retained.len() } else { g_len }
+    for g in 0..r_len {
+        retained[g] = keep[g]
+    }
+    if ta.names {
+        name_multimethods(mut prog, ta.live)
+    }
+    if ta.tables.is_none() {
+        unbind_multimethod_tables(mut prog, ta.live)
+    }
+    Rewrite { removed_definitions, uninstantiated_types, dropped_methods, devirtualized_calls }
+}
+
+test "rta devirtualizes protocol call and drops uninstantiated type" {
+    let src = "(defprotocol P (m [this x])) (deftype Unused [a] P (m [this x] a)) (deftype Used [a] P (m [this x] (+ a x))) (def u (->Used 1)) (m u 2)"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let ops = light_cljs.core_operations.load_operations()?
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new(prog, top)
+    let closed = light_cljs.call_shapes_scan.closed_functions(prog, ops, [])
+    let inf = light_cljs.inference.Inference.new(prog, ops, move facts, closed)
+    let candidates: Vec<bool> = Vec.with_capacity(prog.exprs.len())
+    for _ in 0..prog.exprs.len() { candidates.push(false) }
+    let retained: Vec<bool> = Vec.with_capacity(prog.globals.len())
+    for _ in 0..prog.globals.len() { retained.push(true) }
+    let ta = analyze(prog, inf, candidates, [])
+    let rw = ta.apply(mut prog, mut retained, candidates)
+    assert rw.devirtualized_calls == 1
+    assert rw.uninstantiated_types == 1
+}
