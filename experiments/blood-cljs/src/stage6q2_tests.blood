@@ -143,8 +143,9 @@ test "stage6q2 live nREPL sniff, dedicated listener, and repl_connect.Connection
                         )
                         let shared = std.sync.Shared.new_mutex(move st)
                         let notify = std.sync.Shared.new_mutex(light_cljs.dev_server.NotifyHub.new())
+                        let sessions: std.sync.Shared<std.sync.Mutex<Vec<light_cljs.dev_session.DevSession>>> = std.sync.Shared.new_mutex([])
                         scope {
-                            let srv = fork { light_cljs.dev_server.serve_loop(h_raw, .Some(n_raw), shared.share(), notify.share(), []) }
+                            let srv = fork { light_cljs.dev_server.serve_loop(h_raw, .Some(n_raw), shared.share(), notify.share(), sessions.share(), []) }
 
                             let desc_req: [u8] = "d2:id2:d12:op8:describee"
                             let r_sniff = send_bencode_and_recv(h_port, desc_req)
@@ -161,6 +162,7 @@ test "stage6q2 live nREPL sniff, dedicated listener, and repl_connect.Connection
                                 .Err(_) => {
                                     shared.with_mutex { mut s => s.stopped = true }
                                     srv.join_ok()
+                                    std.sync.Shared.release_mutex(move sessions)
                                     std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
                                     std.sync.Shared.release_mutex(move shared)
                                     assert false
@@ -175,6 +177,7 @@ test "stage6q2 live nREPL sniff, dedicated listener, and repl_connect.Connection
 
                             shared.with_mutex { mut s => s.stopped = true }
                             srv.join_ok()
+                            std.sync.Shared.release_mutex(move sessions)
                             std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
                             std.sync.Shared.release_mutex(move shared)
                         }

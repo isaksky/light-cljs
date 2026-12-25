@@ -350,19 +350,19 @@ priv fn WatchBuildState.namespace_of(w: WatchBuildState, path: str) -> Option<st
     .None
 }
 
-priv fn WatchBuildState.refresh_flags(mut w: WatchBuildState) {
+priv fn WatchBuildState.refresh_flags(mut w: WatchBuildState, session: light_cljs.dev_session.DevSession) {
     let once_list: Vec<str> = []
     let always_list: Vec<str> = []
     for i in 0..w.ns_order.len() {
         let ns = w.ns_order[i]
-        if w.session.namespace_flag(ns, "once") { once_list.push(ns.clone()) }
-        if w.session.namespace_flag(ns, "always") { always_list.push(ns.clone()) }
+        if session.namespace_flag(ns, "once") { once_list.push(ns.clone()) }
+        if session.namespace_flag(ns, "always") { always_list.push(ns.clone()) }
     }
     w.once = move once_list
     w.always = move always_list
 }
 
-priv fn WatchBuildState.always_compile(w: WatchBuildState) -> Vec<str> {
+priv fn WatchBuildState.always_compile(w: WatchBuildState, session: light_cljs.dev_session.DevSession) -> Vec<str> {
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
     for i in 0..w.always.len() {
@@ -376,7 +376,7 @@ priv fn WatchBuildState.always_compile(w: WatchBuildState) -> Vec<str> {
         for i in 0..w.ns_order.len() {
             let other = w.ns_order[i]
             if !seen.contains(other) {
-                let reqs = w.session.requires(other)
+                let reqs = session.requires(other)
                 let uses = for r in reqs {
                     if r == cur { break true }
                 } else { false }
@@ -390,7 +390,7 @@ priv fn WatchBuildState.always_compile(w: WatchBuildState) -> Vec<str> {
     out
 }
 
-priv fn WatchBuildState.reload_set(w: WatchBuildState, written: [str]) -> Vec<str> {
+priv fn WatchBuildState.reload_set(w: WatchBuildState, session: light_cljs.dev_session.DevSession, written: [str]) -> Vec<str> {
     let once_set: Set<str> = Set.new()
     for i in 0..w.once.len() { let _ = once_set.insert(w.once[i].clone()) }
     let set: Vec<str> = []
@@ -413,7 +413,7 @@ priv fn WatchBuildState.reload_set(w: WatchBuildState, written: [str]) -> Vec<st
                     continue
                 }
                 if !seen.contains(other) {
-                    let reqs = w.session.requires(other)
+                    let reqs = session.requires(other)
                     let uses = for r in reqs {
                         if r == cur { break true }
                     } else { false }
@@ -458,9 +458,7 @@ pub fn WatchBuildState.init(
     sopts.warning_mode = true
     sopts.configuration = clone_config(opts.configuration)
     let session = light_cljs.dev_session.DevSession.new(move sopts)
-    for li in 0..light_cljs.dev_repl_util.LIGHT_DEV.len() {
-        let _ = session.declare("light.dev", light_cljs.dev_repl_util.LIGHT_DEV[li])
-    }
+    let _ = light_cljs.dev_repl.declare(mut session)
     session.set_page_key(light_cljs.dev_build.dev_key(opts.mount, init_out.entry))
     let install_res = session.install_compiled(compiled.program, compiled.files.view_of())
     if install_res is .Err(e) {
@@ -510,12 +508,17 @@ pub fn WatchBuildState.init(
         dependents: opts.reload_dependents
         index: light_cljs.dev_nrepl.NreplIndex.clone_index(init_out.index)
     }
-    ws.refresh_flags()
+    ws.refresh_flags(ws.session)
     .Ok((move ws, move init_out))
 }
 
-pub fn WatchBuildState.step(
+priv fn WatchBuildState.take_session(mut w: WatchBuildState) -> light_cljs.dev_session.DevSession {
+    std.mem.replace(mut w.session, light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options()))
+}
+
+priv fn WatchBuildState.step_with_session(
     mut w: WatchBuildState,
+    mut session: light_cljs.dev_session.DevSession,
     changed: [str],
     deleted: [str]
 ) -> StepResult needs { std.sys.Fs, std.sys.Stdio } {
@@ -567,7 +570,7 @@ pub fn WatchBuildState.step(
             index: light_cljs.dev_nrepl.NreplIndex.empty()
         }
     }
-    let ac = w.always_compile()
+    let ac = w.always_compile(session)
     for i in 0..ac.len() { push_unique(mut queue, ac[i]) }
     let recompiled: Vec<str> = []
     let failed_msg: Option<str> = .None
@@ -599,7 +602,7 @@ pub fn WatchBuildState.step(
             break
         }
         let src_file_canon = canonical_or_self(src.file)
-        let actions = w.session.load_namespace_file(ns_name, src)
+        let actions = session.load_namespace_file(ns_name, src)
         let step_err: Option<str> = .None
         let grouped_ns: Vec<str> = []
         let grouped_units: Vec<Vec<light_cljs.dev_session.Unit>> = []
@@ -643,10 +646,10 @@ pub fn WatchBuildState.step(
         let write_err: Option<str> = .None
         for gi in 0..grouped_ns.len() {
             let gns = grouped_ns[gi]
-            let reqs = w.session.requires(gns)
+            let reqs = session.requires(gns)
             let base_copy = w.base_dir.clone()
             let (js_file, map_file) = light_cljs.dev_session.namespace_unit(
-                w.session,
+                session,
                 gns,
                 reqs.view_of(),
                 [gns.clone()],
@@ -684,7 +687,7 @@ pub fn WatchBuildState.step(
             break
         }
         let had_macros = w.macro_namespaces.contains(ns_name)
-        let now_macros = w.session.declares_macros(ns_name)
+        let now_macros = session.declares_macros(ns_name)
         if had_macros || now_macros {
             for oi in 0..w.ns_order.len() {
                 let other = w.ns_order[oi]
@@ -692,7 +695,7 @@ pub fn WatchBuildState.step(
                     if recompiled[ri] == other { break true }
                 } else { false }
                 if !already && other != ns_name {
-                    let reqs = w.session.requires(other)
+                    let reqs = session.requires(other)
                     let uses_mac = for r in reqs {
                         if r == ns_name { break true }
                     } else { false }
@@ -702,9 +705,9 @@ pub fn WatchBuildState.step(
                 }
             }
         }
-        w.macro_namespaces = w.session.macro_namespaces()
+        w.macro_namespaces = session.macro_namespaces()
     }
-    w.refresh_flags()
+    w.refresh_flags(session)
     if failed_msg.is_some() {
         for i in 0..recompiled.len() { push_unique(mut w.unpushed, recompiled[i]) }
         return StepResult {
@@ -720,12 +723,12 @@ pub fn WatchBuildState.step(
             index: light_cljs.dev_nrepl.NreplIndex.clone_index(w.index)
         }
     }
-    let (bl, al) = w.session.hooks(w.ns_order.view_of())
+    let (bl, al) = session.hooks(w.ns_order.view_of())
     w.before_load = move bl
     w.after_load = move al
     let written = std.mem.take(mut w.unpushed)
     for i in 0..recompiled.len() { push_unique(mut written, recompiled[i]) }
-    let rel_names = w.reload_set(written.view_of())
+    let rel_names = w.reload_set(session, written.view_of())
     let delta: Vec<light_cljs.dev_server_util.LoadUnit> = []
     for i in 0..rel_names.len() {
         if w.units.get_view(rel_names[i]) is .Some(u) {
@@ -735,7 +738,7 @@ pub fn WatchBuildState.step(
     for i in 0..w.ns_order.len() {
         let _ = w.published.insert(w.ns_order[i].clone())
     }
-    if w.session.compiler.program is .Some(p) {
+    if session.compiler.program is .Some(p) {
         w.index = light_cljs.dev_nrepl.build_index(p)
     }
     StepResult {
@@ -750,6 +753,17 @@ pub fn WatchBuildState.step(
         always: clone_strs(w.always.view_of())
         index: light_cljs.dev_nrepl.NreplIndex.clone_index(w.index)
     }
+}
+
+pub fn WatchBuildState.step(
+    mut w: WatchBuildState,
+    changed: [str],
+    deleted: [str]
+) -> StepResult needs { std.sys.Fs, std.sys.Stdio } {
+    let session = w.take_session()
+    let res = w.step_with_session(mut session, changed, deleted)
+    w.session = move session
+    move res
 }
 
 priv fn build_server_roots(eff_roots: [str], out_dir: str) -> Vec<(str, Vec<str>)> needs { std.sys.Fs } {
@@ -938,8 +952,13 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
             nrepl_port_file = .Some((move np_path, move np_text))
             std.sys.Stdio.eprintln("light-cljs: serving nREPL at $host:$nbound")
         }
+        let sessions_vec: Vec<light_cljs.dev_session.DevSession> = Vec.with_capacity(watch_states.len())
+        for ws in mut watch_states {
+            sessions_vec.push(ws.take_session())
+        }
         let shared = std.sync.Shared.new_mutex(move st)
         let notify = std.sync.Shared.new_mutex(light_cljs.dev_server.NotifyHub.new())
+        let sessions = std.sync.Shared.new_mutex(move sessions_vec)
         for bi in 0..opts_list.len() {
             let under = if bi > 0 {
                 match opts_list[bi].mount {
@@ -951,7 +970,7 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
         }
         scope {
             let srv_task = fork {
-                light_cljs.dev_server.serve_loop(listener, nrepl_listener_raw, shared.share(), notify.share(), all_roots)
+                light_cljs.dev_server.serve_loop(listener, nrepl_listener_raw, shared.share(), notify.share(), sessions.share(), all_roots)
             }
             loop {
                 let stop_now = shared.with_mutex { mut s => s.stopped }
@@ -970,7 +989,9 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                             }
                         }
                         let t1 = std.sys.Clock.now()
-                        let res = watch_states[bi].step(changed.view_of(), deleted.view_of())
+                        let res = sessions.with_mutex { mut ss =>
+                            watch_states[bi].step_with_session(mut ss[bi], changed.view_of(), deleted.view_of())
+                        }
                         if res.did_work {
                             let ms = (std.sys.Clock.now() - t1) / 1000000
                             let names = if res.recompiled.is_empty() {
@@ -1001,6 +1022,7 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
             shared.with_mutex { mut s => s.stopped = true }
             notify.with_mutex { mut hub => hub.wake_all() }
             srv_task.join_ok()
+            std.sync.Shared.release_mutex(move sessions)
             std.sync.Shared.release_mutex_with(move notify, { move hub => light_cljs.dev_server.NotifyHub.close(move hub) })
             std.sync.Shared.release_mutex(move shared)
         }
