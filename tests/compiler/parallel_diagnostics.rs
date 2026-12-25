@@ -302,13 +302,13 @@ fn the_memory_limit_is_one_budget_across_the_isolates() {
     }
 }
 
-// Expects the stack-limit error class of a V8 isolate.
+// Each engine reports its own catchable stack-limit error.
 #[cfg(light_native)]
 #[test]
 fn deep_recursion_in_a_macro_on_a_pool_thread_meets_the_engine_stack_limit() {
     // V8's stack limit is set from the thread an engine entry starts on:
     // a worker's 8 MiB pool thread stops runaway recursion as the main
-    // thread does, with a catchable RangeError, and a macro that catches
+    // thread does, with a catchable exception, and a macro that catches
     // it goes on.
     let sources = Sources::new();
     sources.write(
@@ -326,13 +326,24 @@ fn deep_recursion_in_a_macro_on_a_pool_thread_meets_the_engine_stack_limit() {
     let serial = same_at_one_and_four(&sources, "app.s", limited);
     assert_eq!(
         crate::macro_free_units::execute(&serial.output.unwrap()),
-        "RangeError\n"
+        if cfg!(light_bbp) {
+            "InternalError\n"
+        } else {
+            "RangeError\n"
+        }
     );
     body.push_str("\n(defn s9 [] (runaway))");
     sources.write("app/s.cljs", &body);
     let serial = same_at_one_and_four(&sources, "app.s", limited);
     let error = serial.output.unwrap_err();
-    assert!(error.contains("call stack"), "{error}");
+    assert!(
+        error.contains(if cfg!(light_bbp) {
+            "stack overflow"
+        } else {
+            "call stack"
+        }),
+        "{error}"
+    );
 }
 
 // Tests isolate headroom lending.
@@ -350,7 +361,13 @@ fn headroom_a_worker_took_returns_for_the_main_isolate() {
     // worker keeps between jobs (light-cljs-459), so the worker's later
     // units run in a replacement isolate.
     let sources = Sources::new();
-    sources.write("app/m.cljs", &hog());
+    if cfg!(light_bbp) {
+        // Keep the allocation live through BBPx27s end-of-call collection so
+        // the worker must borrow the full amount from the shared budget.
+        sources.write("app/m.cljs", "(ns app.m) (defmacro hog [mb] (set! (.-held js/globalThis) (js/ArrayBuffer. (* mb 1048576))) mb)");
+    } else {
+        sources.write("app/m.cljs", &hog());
+    }
     sources.write(
         "app/h.cljs",
         "(ns app.h (:require [app.m :refer [hog]])) (defn h0 [] (hog 150)) (defn h1 [] 1) \

@@ -154,7 +154,13 @@ fn regex_failures_reuse_sessions_and_reset_clears_state_and_bounds() {
 fn built_in_backtracking_observes_cancellation() {
     // The input causes pathological backtracking inside native RegExp. The
     // deadline case lives in evaluator's unit tests.
-    let work = "(()=>{try { /^(a+)+$/.test('a'.repeat(28)+'!'); } catch(e) {} return 42;})()";
+    // BBP bounds backtracking per match. Repeat short matches so the
+    // operation remains busy until the host interrupts it.
+    let work = if cfg!(light_bbp) {
+        "(()=>{while(true){ try { /^(a+)+$/.test('a'.repeat(12)+'!'); } catch(e) {} }})()"
+    } else {
+        "(()=>{try { /^(a+)+$/.test('a'.repeat(28)+'!'); } catch(e) {} return 42;})()"
+    };
     let e = Evaluator::new(EvaluatorOptions::default()).unwrap();
     let control = e.control();
     let canceller = std::thread::spawn(move || {

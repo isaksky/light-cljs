@@ -1615,7 +1615,11 @@ fn the_macro_memory_limit_flag_bounds_the_startup_build() {
     let out = dir.join("dev");
     let cache = dir.join("cache");
     let (flag, value) = ("--macro-memory-limit", "100000");
-    let message = "JavaScript memory limit must be at least";
+    let message = if cfg!(light_bbp) {
+        "JavaScript session memory limit exhausted"
+    } else {
+        "JavaScript memory limit must be at least"
+    };
     for cached in [false, true] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
         command
