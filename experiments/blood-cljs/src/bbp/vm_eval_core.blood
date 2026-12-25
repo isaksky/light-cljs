@@ -2980,39 +2980,188 @@ pub fn run_code(code: bbp.vm.code.Code, step_limit: i64) -> (VmHeap, EvalResult)
     }
 }
 
+priv fn empty_heap(fault: bbp.vm.code.Fault) -> VmHeap {
+    VmHeap {
+        strings: [], units: [], consts: [], objs: [], captures: []
+        symbols: [], sym_for: Map.new(), map_entries: [], dates: [], regexps: [], bound_fns: []
+        proxies: [], templates: [], stdout_buf: [], stderr_buf: []
+        global_id: 0, obj_proto: 0, arr_proto: 0, fn_proto: 0
+        str_proto: 0, num_proto: 0, bool_proto: 0, sym_proto: 0
+        map_proto: 0, set_proto: 0, date_proto: 0, regexp_proto: 0, bigint_proto: 0
+        err_proto: 0, type_err_proto: 0, range_err_proto: 0, syntax_err_proto: 0, ref_err_proto: 0
+        locals: [], operands: [], frames: [], handlers: [], steps: 0, fault
+        threw: false, thrown_val: bbp.vm.value.js_undefined()
+    }
+}
+
 pub fn eval_js(source: [u8], step_limit: i64) -> (VmHeap, EvalResult) {
     let p = bbp.vm.js_syntax.Tree.new()
     p.mode = .Script
     p.inherited_strict = false
     let gsp: Vec<u8> = []
     if !bbp.vm.js_lower.compile(mut p, source, mut gsp) {
-        let h = VmHeap {
-            strings: [], units: [], consts: [], objs: [], captures: []
-            symbols: [], sym_for: Map.new(), map_entries: [], dates: [], regexps: [], bound_fns: []
-            proxies: [], templates: [], stdout_buf: [], stderr_buf: []
-            global_id: 0, obj_proto: 0, arr_proto: 0, fn_proto: 0
-            str_proto: 0, num_proto: 0, bool_proto: 0, sym_proto: 0
-            map_proto: 0, set_proto: 0, date_proto: 0, regexp_proto: 0, bigint_proto: 0
-            err_proto: 0, type_err_proto: 0, range_err_proto: 0, syntax_err_proto: 0, ref_err_proto: 0
-            locals: [], operands: [], frames: [], handlers: [], steps: 0, fault: .SyntaxError
-            threw: false, thrown_val: bbp.vm.value.js_undefined()
-        }
-        return (move h, EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .SyntaxError, steps: 0 })
+        return (empty_heap(.SyntaxError), EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .SyntaxError, steps: 0 })
     }
     let code = bbp.vm.code.Code.default()
     if !bbp.vm.code.load_bytes(mut code, gsp) {
-        let h = VmHeap {
-            strings: [], units: [], consts: [], objs: [], captures: []
-            symbols: [], sym_for: Map.new(), map_entries: [], dates: [], regexps: [], bound_fns: []
-            proxies: [], templates: [], stdout_buf: [], stderr_buf: []
-            global_id: 0, obj_proto: 0, arr_proto: 0, fn_proto: 0
-            str_proto: 0, num_proto: 0, bool_proto: 0, sym_proto: 0
-            map_proto: 0, set_proto: 0, date_proto: 0, regexp_proto: 0, bigint_proto: 0
-            err_proto: 0, type_err_proto: 0, range_err_proto: 0, syntax_err_proto: 0, ref_err_proto: 0
-            locals: [], operands: [], frames: [], handlers: [], steps: 0, fault: .InvalidState
-            threw: false, thrown_val: bbp.vm.value.js_undefined()
-        }
-        return (move h, EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: 0 })
+        return (empty_heap(.InvalidState), EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: 0 })
     }
     run_code(code, step_limit)
+}
+
+pub struct SessionVm {
+    pub heap: VmHeap
+    pub code: bbp.vm.code.Code
+    pub initialized: bool
+}
+
+pub fn SessionVm.new() -> SessionVm {
+    SessionVm {
+        heap: empty_heap(.None)
+        code: bbp.vm.code.Code.default()
+        initialized: false
+    }
+}
+
+priv fn rebase_ins(ins: bbp.vm.code.Ins, off: u32) -> bbp.vm.code.Ins {
+    match ins {
+        .Jump { to } => .Jump { to: to + off }
+        .JumpUnless { to } => .JumpUnless { to: to + off }
+        .Try { to } => .Try { to: to + off }
+        .PushFinally { to } => .PushFinally { to: to + off }
+        .DupAnd { to } => .DupAnd { to: to + off }
+        .DupOr { to } => .DupOr { to: to + off }
+        .DupPresent { to } => .DupPresent { to: to + off }
+        .DupNullish { to } => .DupNullish { to: to + off }
+        .StrictEqJumpUnless { to } => .StrictEqJumpUnless { to: to + off }
+        .StrictEqNotBranch { to } => .StrictEqNotBranch { to: to + off }
+        .NotBranch { to } => .NotBranch { to: to + off }
+        .CallIterNext { done_to } => .CallIterNext { done_to: done_to + off }
+        other => other
+    }
+}
+
+priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.vm.code.Code) -> u64 {
+    let unit_off = h.units.len()
+    let str_off = h.strings.len()
+    let const_off = h.consts.len()
+    let fn_off = dst.functions.len()
+    let ins_off = dst.ins.len()
+    let child_off = dst.children.len()
+    h.units.reserve(src.units.len())
+    dst.units.reserve(src.units.len())
+    for u in src.units {
+        h.units.push(u)
+        dst.units.push(u)
+    }
+    h.strings.reserve(src.strings.len())
+    for st in src.strings {
+        h.strings.push(StrEntry { start: st.start.to_u64() + unit_off, len: st.len.to_u64() })
+    }
+    h.consts.reserve(src.constants.len())
+    for cv in src.constants {
+        if bbp.vm.value.is_string(cv) {
+            h.consts.push(bbp.vm.value.string_value(bbp.vm.value.sid(cv).to_i64() + str_off.to_i64()))
+        } else if bbp.vm.value.is_bigint(cv) {
+            h.consts.push(bbp.vm.value.bigint_value(bbp.vm.value.big_id(cv).to_i64() + str_off.to_i64()))
+        } else {
+            h.consts.push(cv)
+        }
+    }
+    dst.children.reserve(src.children.len())
+    for ch in src.children {
+        dst.children.push(ch + fn_off.to_u32())
+    }
+    dst.ins.reserve(src.ins.len())
+    for ins in src.ins {
+        dst.ins.push(rebase_ins(ins, ins_off.to_u32()))
+    }
+    dst.functions.reserve(src.functions.len())
+    for nf in src.functions {
+        dst.functions.push(bbp.vm.code.Function {
+            start: nf.start + ins_off.to_u32()
+            count: nf.count
+            constants: nf.constants + const_off.to_u32()
+            children: nf.children + child_off.to_u32()
+            params: nf.params
+            locals: nf.locals
+            captures: nf.captures
+            strict: nf.strict
+            kind: nf.kind
+            generator: nf.generator
+            asynchronous: nf.asynchronous
+            name_start: nf.name_start
+            name_len: nf.name_len
+            length: nf.length
+            has_text: nf.has_text
+            text_start: nf.text_start
+            text_end: nf.text_end
+            simple: nf.simple
+            eval: nf.eval
+        })
+    }
+    fn_off
+}
+
+pub fn SessionVm.eval_script(mut s: SessionVm, source: [u8], step_limit: i64) -> EvalResult {
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = .Script
+    p.inherited_strict = false
+    let gsp: Vec<u8> = []
+    if !bbp.vm.js_lower.compile(mut p, source, mut gsp) {
+        return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .SyntaxError, steps: s.heap.steps }
+    }
+    let new_code = bbp.vm.code.Code.default()
+    if !bbp.vm.code.load_bytes(mut new_code, gsp) || !new_code.valid || new_code.functions.is_empty() {
+        return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: s.heap.steps }
+    }
+    let entry_fid: u64 = if !s.initialized {
+        s.heap = init_heap(new_code)
+        s.code = move new_code
+        s.initialized = true
+        0
+    } else {
+        append_session_code(mut s.heap, mut s.code, new_code)
+    }
+    s.heap.threw = false
+    s.heap.fault = .None
+    s.heap.frames.clear()
+    s.heap.locals.clear()
+    s.heap.operands.clear()
+    s.heap.handlers.clear()
+    let entry = make_closure(mut s.heap, s.code, entry_fid, [])
+    let limit = s.heap.steps + step_limit
+    let _ = push_call(mut s.heap, s.code, limit, entry, bbp.vm.value.js_undefined(), [], false)
+    match run_until_depth(mut s.heap, s.code, limit, 0) {
+        .Some(res) => {
+            if res.status != .Returned {
+                s.heap.frames.clear()
+                s.heap.locals.clear()
+                s.heap.operands.clear()
+                s.heap.handlers.clear()
+                s.heap.threw = false
+                s.heap.fault = .None
+            }
+            res
+        }
+        .None => {
+            let v = pop_op(mut s.heap)
+            let st = s.heap.steps
+            EvalResult { status: .Returned, value: v, fault: .None, steps: st }
+        }
+    }
+}
+
+pub fn SessionVm.take_stdout(mut s: SessionVm) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.heap.stdout_buf.len())
+    for b in s.heap.stdout_buf { out.push(b) }
+    s.heap.stdout_buf.clear()
+    move out
+}
+
+pub fn SessionVm.take_stderr(mut s: SessionVm) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.heap.stderr_buf.len())
+    for b in s.heap.stderr_buf { out.push(b) }
+    s.heap.stderr_buf.clear()
+    move out
 }

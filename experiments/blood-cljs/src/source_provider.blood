@@ -448,6 +448,7 @@ pub fn MemorySourceProvider.load(
 pub enum SourceBackend {
     Files(FileSourceProvider)
     Memory(MemorySourceProvider)
+    Overlay { entry_ns: str, entry_input: SourceInput, base: FileSourceProvider }
 }
 
 pub fn SourceBackend.load(
@@ -457,6 +458,17 @@ pub fn SourceBackend.load(
     match b {
         .Files(p) => p.load(ns_name)?
         .Memory(p) => p.load(ns_name)?
+        .Overlay { entry_ns, entry_input, base } => {
+            if ns_name == entry_ns {
+                .Some(SourceInput {
+                    file: entry_input.file.clone(),
+                    source: entry_input.source.clone(),
+                    compile_half: .None
+                })
+            } else {
+                base.load(ns_name)?
+            }
+        }
     }
 }
 

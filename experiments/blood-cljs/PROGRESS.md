@@ -49,8 +49,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 7J | Pure-Blood BBP bytecode interpreter (`vm_eval_core.blood`: `eval_js` -> `run_code`, closures, `MappedCell`, iterators, `try/finally`) | Done | 1 core + `stage7j_tests` + `stage7j_cli` + `cli` | 1,645 (+5 `cli`) | ~2,500+ (interpreter subset) | 40 end-to-end JS cases (2,369 B) | 0 | `443353950` |
 | 7K | `bbp-vm` pure runtime codecs (`vm_date_strings`, `vm_uri`, `vm_bigint_core`) | Done | 3 core + `stage7k_tests` + `stage7k_cli` + `cli` | 1,078 (+5 `cli`) | ~1,012 (`date_strings`, `uri`, `bigint`, `iso_string`) | 3 suites (`date` 62/4,604 B, `uri` 53/17,782 B, `bigint` 205/7,862 B) | 0 | `c5abd4beb` |
 | 7L | ECMAScript builtin realm + classes/super/private fields + pure-Blood CLJS e2e (`vm_eval_builtins`, `vm_eval_core`, `vm_uri.regexp_escape`) | Done | 1 new + 2 ext + `stage7l_tests` + `stage7l_cli` + `cli` | 2,708 new + 1,431 net ext | ~4,000+ (builtins/class/private subset) | 2 suites (`builtins` 54/5,375 B, `cljs-e2e` 15/761 B) | 0 | `1aee815d0` |
-| 7M | Hot/cold interpreter split + `Proxy`/`TemplateObject`/RegExp `replace`/`console` + live `-e`/file/stdin CLI | Done | 4 ext + `stage7m_tests` + `stage7m_cli` | 221 new + 696 net ext | ~2,500+ (Proxy/templates/replace/CLI) | 2 suites (`js` 22/1,839 B, `cli-eval` 16/135 B) | 0 | (this commit) |
-| 7N+ | Persistent `SessionVm`, `-m`/multi-ns eval, `artifact_capture`/`install`, GC, snapshot, direct session | Pending | 58 / 116 | 0 | ~87,140 | — | — | — |
+| 7M | Hot/cold interpreter split + `Proxy`/`TemplateObject`/RegExp `replace`/`console` + live `-e`/file/stdin CLI | Done | 4 ext + `stage7m_tests` + `stage7m_cli` | 221 new + 696 net ext | ~2,500+ (Proxy/templates/replace/CLI) | 2 suites (`js` 22/1,839 B, `cli-eval` 16/135 B) | 0 | `7189bd65b` |
+| 7N | Persistent `SessionVm` (`append_session_code`) + `SourceBackend.Overlay` + `*file*`/`*command-line-args*` + multi-ns `-m` | Done | 4 ext + `stage7n_tests` + `stage7n_cli` | 177 new + 318 net ext | ~800+ (append/overlay/`-m`) | 2 suites (`session` 12/756 B, `cli-eval-n` 8/237 B) | 0 | (this commit) |
+| 7O+ | Interactive `repl`, `artifact_capture`/`install`, `compile_cache`, `parallel_top_level`, GC, snapshot | Pending | 58 / 116 | 0 | ~86,340 | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -143,6 +144,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7L | `vm-cljs-reduce` (real `:advanced` `(reduce + 0 (map inc [1..10]))`, 5 iters) | 1.417 ms | **1.226 ms** | **0.87×** (`checksum=65`) |
 | 7M | `vm-proxy-get` (2k `Proxy` `get` trap property reads, 5 iters) | **1.210 ms** | 1.314 ms | **1.09× faster** (`checksum=6000`) |
 | 7M | `vm-str-replace-re` (200 RegExp `/g` capture replaces, 5 iters) | 1.241 ms | **1.184 ms** | **0.95×** (`checksum=2800`) |
+| 7N | `vm-session-multi` (50 sequential `eval_script` calls on one persistent VM, 5 iters) | **0.125 ms** | 0.245 ms | **1.96× faster** (`checksum=2500`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -1173,7 +1175,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 - **Regression (`stage7j_oracle.bb`)**: **PASS corpus 40 lines, 2,369 B, 0 diffs**. Note: Stage 7J interpreter loop slowed relative to `443353950` (`vm-loop-sum` 9.464 ms vs 4.410 ms / 0.47×; `vm-fib-rec` 6.034 ms vs 2.084 ms / 0.35×; `vm-closure-obj` 1.959 ms vs 1.109 ms / 0.57×) due to the larger `run_until_depth` dispatch loop (`frame=3,952 B`) and extra `CallFrame`/`Obj` fields — clear future optimization target (splitting cold class/private handlers out of `run_until_depth`).
 - **Benchmarks**: `vm-builtins-arr` **0.335 ms** vs Rust 0.481 ms (**1.44× faster**, `checksum=101000`); `vm-cljs-reduce` **1.417 ms** vs Rust 1.226 ms (**0.87×**, `checksum=65`).
 
-## Stage 7M Details & Verification
+## Stage 7M Details & Verification (`7189bd65b`)
 
 - **Files** (221 new Blood LOC + 696 net ext + 112 `bb` + 380 Rust oracle): `src/bbp/vm_eval_core.blood` (+282 net: `.JsProxy`, `.ProxyRevoke`, `ProxyState`, `templates`, `stdout_buf`/`stderr_buf`, `to_str_val_call`, `.TemplateObject`, hot/cold `exec_cold_ins` split), `src/bbp/vm_eval_builtins.blood` (+270 net: `Proxy`, `Proxy.revocable`, `Object.preventExtensions`/`isExtensible`, `Reflect.deleteProperty`, Proxy-aware `Array.isArray`/`getPrototypeOf`/`setPrototypeOf`/`keys`/`getOwnPropertyNames`/`slice`, RegExp & fn replacers for `replace`/`replaceAll`, `console.{log,info,warn,error}`), `src/eval_cli.blood` (+131 net: live `eval_cljs_source` for `-e`, repeatable `-e`, `FILE`, `-`), `src/cli.blood` (+13), `src/bbp/stage7m_tests.blood` (59), `src/stage7m_cli.blood` (162), `scripts/stage7m_oracle.bb` (112), `examples/blood_stage7m_oracle.rs` (380). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Checks**: `blood check --all-errors` ok, `blood test` 188/188 passed, `blood lint` 0 findings, `cargo check --quiet` ok.
@@ -1187,6 +1189,19 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 - **Regressions**: `stage7j_oracle.bb` **PASS 40 lines / 2,369 B, 0 diffs** (`vm-loop-sum` 10.313 ms vs 4.350 ms / 0.42×; `vm-fib-rec` 5.990 ms vs 2.262 ms / 0.38×; `vm-closure-obj` 2.274 ms vs 1.132 ms / 0.50×); `stage7l_oracle.bb` **PASS 54 builtins + 15 cljs-e2e, 0 diffs** (`vm-builtins-arr` **0.304 ms** vs 0.480 ms / **1.58× faster**, `vm-cljs-reduce` 1.443 ms vs 1.324 ms / **0.92×**); `stage6m_oracle.bb` **PASS repl-help 57/3,646 B + smoke 3/195 B + rust-unit**.
 - **Benchmarks**: `vm-proxy-get` **1.210 ms** vs Rust 1.314 ms (**1.09× faster**, `checksum=6000`); `vm-str-replace-re` **1.241 ms** vs Rust 1.184 ms (**0.95×**, `checksum=2800`).
 
+## Stage 7N Details & Verification
+
+- **Files** (177 new Blood LOC + 318 net ext + 115 `bb` + 358 Rust oracle): `src/bbp/vm_eval_core.blood` (+149 net: `empty_heap`, `SessionVm`, `rebase_ins`, `append_session_code` rebasing string & BigInt constants + child/fn/ins offsets, `eval_script` w/ error recovery, `take_stdout`/`take_stderr`), `src/source_provider.blood` (+12: `SourceBackend.Overlay`), `src/eval_cli.blood` (+145 net: `parse_main_target`, `edn_str_literal`, `edn_args_list`, `*file*`/`*command-line-args*` bindings, `resolve_eval_roots` w/ `ConfigFile.discover(".")`, live multi-ns `eval_cljs_main` for `-m`), `src/cli.blood` (+11 net: `PoolTasks` provider for `eval_cli` + `stage7n-`), `src/bbp/stage7n_tests.blood` (46), `src/stage7n_cli.blood` (131), `scripts/stage7n_oracle.bb` (115), `examples/blood_stage7n_oracle.rs` (358). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Checks**: `blood check --all-errors` ok, `blood test` 191/191 passed, `blood lint` 0 findings, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum tag-remap traps)**:
+  - `bbp.vm.eval_core.SessionVm.eval_script`: **820 B / 205 insns / frame=2,064 B / spills=3 / traps=1**.
+  - `light_cljs.eval_cli.eval_cljs_main`: 5,824 B / 1,456 insns / frame=4,192 B / spills=250 / traps=1.
+- **Oracle (`stage7n_oracle.bb`)**: **2/2 PASS, 0 diffs**:
+  - `session`: **12 lines, 756 B, 0 diffs** vs Rust `bbp-vm` `source_vm::append_code` on a single persistent `Heap` (globals, closures, `var Base = class Base` + `extends`/`super`, `Map`/`Proxy`, thrown error recovery, `BigInt`, `TemplateObject`).
+  - `cli-eval-n`: **8 cases, 237 B, 0 diffs** directly comparing `target/blood_cljs` vs `target/release/light-cljs` (`[*file* *command-line-args*]`, `FILE`, `-`, multi-ns `-m demo.app`, `-m demo.app/greet`, `-m demo.app/args-check`, invalid `-m`).
+- **Regression (`stage7m_oracle.bb`)**: **PASS js 22/22 (1,839 B) + cli-eval 16/16 (135 B), 0 diffs** (`vm-proxy-get` 1.328 ms vs 1.160 ms / 0.87×; `vm-str-replace-re` 1.222 ms vs 1.130 ms / 0.92×).
+- **Benchmark**: `vm-session-multi` **0.125 ms** vs Rust 0.245 ms (**1.96× faster**, `checksum=2500`).
+
 ## Remaining Work
 
-- Stage 7N+: Persistent `SessionVm`, `-m`/multi-ns eval, `artifact_capture`/`install`, `compile_cache`, `parallel_top_level`, `compilation_session`, GC, snapshot, direct session; remaining `crates/bbp-vm` (~87.1k Rust LOC).
+- Stage 7O+: Interactive `repl` loop, `artifact_capture`/`artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, GC, snapshot, direct session; remaining `crates/bbp-vm` (~86.3k Rust LOC).

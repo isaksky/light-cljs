@@ -998,6 +998,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             light_cljs.stage7m_cli.run_stage7m_cmd(args)
         }
     }
+    if cmd.starts_with("stage7n-") {
+        return provide { std.sys.Clock.Live } {
+            light_cljs.stage7n_cli.run_stage7n_cmd(args)
+        }
+    }
     if cmd.starts_with("stage6j-") {
         return provide { std.sys.Clock.Live } {
             light_cljs.stage6j_cli.run_stage6j_cmd(args)
@@ -1022,7 +1027,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         return light_cljs.cli_help.print_full_help()
     }
     if cmd == "repl" {
-        return light_cljs.eval_cli.run_eval_cli(true, args)
+        return provide { std.tasks.PoolTasks } {
+            light_cljs.eval_cli.run_eval_cli(true, args)
+        }
     }
     if cmd == "watch" {
         return light_cljs.dev_watch_cli.run_watch_cli(args)
@@ -1097,7 +1104,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         || cmd == "--source-paths" || cmd == "--deps" || cmd == "--deps-file" || cmd == "--deps-alias"
         || cmd == "--no-deps" || cmd.ends_with(".cljs") || cmd.ends_with(".cljc") || cmd.ends_with(".lcljs")
         || cmd.ends_with(".clj") {
-        return light_cljs.eval_cli.run_eval_cli(false, args)
+        return provide { std.tasks.PoolTasks } {
+            light_cljs.eval_cli.run_eval_cli(false, args)
+        }
     }
     std.sys.Stdio.eprintln("unknown subcommand: $cmd")
     2

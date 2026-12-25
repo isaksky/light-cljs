@@ -296,6 +296,64 @@ pub fn parse_args(repl: bool, args: [str]) -> Result<Option<EvalCliOptions>, str
     .Ok(.Some(move opts))
 }
 
+priv fn is_valid_main_part(text: str) -> bool {
+    let bs: [u8] = text
+    if bs.is_empty() { return false }
+    let first = bs[0]
+    if (first >= '0' && first <= '9') || first == ':' { return false }
+    for b in bs {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\x0c' || b == '\x0b'
+            || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+            || b == '"' || b == '\'' || b == '`' || b == '~' || b == '@' || b == '^'
+            || b == ';' || b == ',' || b == '#' || b == '\\' || b == '/' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_main_target(target: str) -> Result<(str, str), str> {
+    let bs: [u8] = target
+    let slash: Option<u64> = for i in 0..bs.len() {
+        if bs[i] == '/' { break .Some(i) }
+    } else { .None }
+    let (ns_name, fn_name): (str, str) = match slash {
+        .Some(pos) => (target[0..pos].clone(), target[(pos + 1)..target.len()].clone())
+        .None => (target.clone(), "-main")
+    }
+    if !is_valid_main_part(ns_name) || !is_valid_main_part(fn_name) {
+        return .Err("-m requires NAMESPACE or NAMESPACE/FUNCTION, got $target")
+    }
+    .Ok((move ns_name, move fn_name))
+}
+
+priv fn edn_str_literal(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    light_cljs.dev_repl_util.edn_string(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn edn_args_list(args: [str]) -> str {
+    if args.is_empty() { return "(list)" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("(list")
+    for a in args {
+        b.push_byte(' ')
+        light_cljs.dev_repl_util.edn_string(mut b, a)
+    }
+    b.push_byte(')')
+    b.to_str() ?? "(list)"
+}
+
+priv fn has_ns_header(src: str) -> bool {
+    let bs: [u8] = src
+    let i: u64 = 0
+    while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\n' || bs[i] == '\r') { i += 1 }
+    if i + 3 >= bs.len() || bs[i] != '(' || bs[i + 1] != 'n' || bs[i + 2] != 's' { return false }
+    let c = bs[i + 3]
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
 pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> {
     let plen = match opts.print.length {
         .Some(n) => "$n"
@@ -305,7 +363,9 @@ pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Resul
         .Some(n) => "$n"
         .None => "nil"
     }
-    let wrapped = "(do (enable-console-print!) (let [__light_eval_res__ (do\n$src\n)] (binding [*print-length* $plen *print-level* $plev] (pr-str __light_eval_res__))))"
+    let file_lit = edn_str_literal(file_name)
+    let args_lit = edn_args_list(opts.arguments.view_of())
+    let wrapped = "(do (enable-console-print!) (binding [*file* $file_lit *command-line-args* $args_lit] (let [__light_eval_res__ (do\n$src\n)] (binding [*print-length* $plen *print-level* $plev] (pr-str __light_eval_res__)))))"
     let tree = match try light_cljs.parser.parse_bytes(wrapped) {
         .Ok(t) => move t
         .Err(e) => return .Err("parse error: ${e.kind}")
@@ -336,6 +396,80 @@ pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Resul
     }
 }
 
+priv fn resolve_eval_roots(opts: EvalCliOptions) -> Vec<str> needs { std.sys.Fs } {
+    if !opts.roots.is_empty() {
+        let out: Vec<str> = []
+        for r in opts.roots { out.push(r.clone()) }
+        return move out
+    }
+    if light_cljs.config_file.ConfigFile.discover(".") is .Some(cfg_path) {
+        let cf_res = try light_cljs.config_file.ConfigFile.read(cfg_path, { _ => .None })
+        if cf_res is .Ok(cf) {
+            if cf.setting(.SourcePaths) is .Some(sv) {
+                match sv.kind {
+                    .Vector(vs) | .Set(vs) => {
+                        let out: Vec<str> = []
+                        for v in vs {
+                            if v.as_str() is .Some(rs) {
+                                out.push(cf.resolve(rs))
+                            }
+                        }
+                        if !out.is_empty() { return move out }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    ["."]
+}
+
+pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (ns_name, fn_name) = match parse_main_target(target) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let roots = resolve_eval_roots(opts)
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots(roots.view_of()) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let file_lit = edn_str_literal("<main>.cljc")
+    let args_lit = edn_args_list(opts.arguments.view_of())
+    let runner_src = "(ns light.eval.main (:require [$ns_name]))\n(enable-console-print!)\n(binding [*file* $file_lit *command-line-args* $args_lit]\n  (apply $ns_name/$fn_name *command-line-args*)\n  nil)\n"
+    let backend = light_cljs.source_provider.SourceBackend.Overlay {
+        entry_ns: "light.eval.main"
+        entry_input: light_cljs.source_provider.SourceInput.new("<main>.cljc", move runner_src)
+        base: move prov
+    }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.ir.AnalysisOptions {
+            warning_mode: opts.warning_mode
+            checked_arrays: false
+            array_checks: .Off
+        }
+        slots: light_cljs.scheduler.SLOTS_ONE
+        assertions_enabled: !opts.elide_asserts
+        scope_override: .None
+    }
+    let compiled = match try light_cljs.compiler.analyze_entry_with_backend("light.eval.main", .None, move backend, cfg) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prepared = light_cljs.application.prepare_owned_application_ctx(move compiled.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js = prepared.emit_js_ctx(ctx)
+    let (h, res) = bbp.vm.eval_core.eval_js(js, 100000000)
+    match res.status {
+        .Returned => .Ok((move h.stdout_buf, move h.stderr_buf))
+        .Thrown => {
+            let msg = bbp.vm.eval_core.to_str_utf8(h, res.value)
+            .Err(move msg)
+        }
+        .Faulted => .Err("VM fault: ${res.fault}")
+    }
+}
+
 priv fn write_bytes_to(out: [u8], is_err: bool) -> bool needs { std.sys.Stdio } {
     if out.is_empty() { return true }
     if is_err {
@@ -357,7 +491,18 @@ priv fn write_bytes_to(out: [u8], is_err: bool) -> bool needs { std.sys.Stdio } 
     }
 }
 
-pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn flush_stderr_bytes(stderr_bytes: [u8]) needs { std.sys.Stdio } {
+    if !stderr_bytes.is_empty() {
+        let s = std.bytes.Bytes.new()
+        for b in stderr_bytes { s.push_byte(b) }
+        if (try s.to_str()) is .Ok(t) {
+            let trim = if t.ends_with("\n") { t[0..(t.len() - 1)].clone() } else { move t }
+            std.sys.Stdio.eprintln(trim)
+        }
+    }
+}
+
+pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let start: u64 = if repl { 1 } else { 0 }
     let rest: Vec<str> = []
     for i in start..args.len() { rest.push(args[i].clone()) }
@@ -377,8 +522,20 @@ pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio, std
         }
         .Ok(.Some(opts)) => {
             if repl {
-                std.sys.Stdio.eprintln("light-cljs repl execution requires the interactive loop (Stage 7N)")
+                std.sys.Stdio.eprintln("light-cljs repl execution requires the interactive loop (Stage 7O)")
                 return 2
+            }
+            if opts.input is .Main(target) {
+                return match eval_cljs_main(target, opts) {
+                    .Ok((stdout_bytes, stderr_bytes)) => {
+                        flush_stderr_bytes(stderr_bytes)
+                        if write_bytes_to(stdout_bytes, false) { 0 } else { 1 }
+                    }
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        1
+                    }
+                }
             }
             let file_name = "<text>.cljc"
             let src = ""
@@ -420,21 +577,12 @@ pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio, std
                     file_name = "<stdin>.cljc"
                     src = move t
                 }
-                _ => {
-                    std.sys.Stdio.eprintln("light-cljs -m execution is not yet wired (Stage 7N)")
-                    return 2
-                }
+                _ => return 2
             }
+            let _ = has_ns_header(src)
             match eval_cljs_source(file_name, src, opts) {
                 .Ok((stdout_bytes, stderr_bytes, rendered)) => {
-                    if !stderr_bytes.is_empty() {
-                        let s = std.bytes.Bytes.new()
-                        for b in stderr_bytes { s.push_byte(b) }
-                        if (try s.to_str()) is .Ok(t) {
-                            let trim = if t.ends_with("\n") { t[0..(t.len() - 1)].clone() } else { move t }
-                            std.sys.Stdio.eprintln(trim)
-                        }
-                    }
+                    flush_stderr_bytes(stderr_bytes)
                     let out = std.bytes.Bytes.new()
                     for b in stdout_bytes { out.push_byte(b) }
                     out.push_str(rendered)
