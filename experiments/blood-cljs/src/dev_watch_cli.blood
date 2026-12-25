@@ -337,17 +337,14 @@ pub fn parse_watch_args(args: [str]) -> Result<WatchOptions, str> {
     })
 }
 
-pub fn run_watch_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+pub fn run_watch_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio } {
     let rest: Vec<str> = []
     for i in 1..args.len() { rest.push(args[i].clone()) }
     if wants_help(rest) {
         return light_cljs.cli_help.print_full_help()
     }
     match parse_watch_args(rest) {
-        .Ok(_) => {
-            std.sys.Stdio.eprintln("light-cljs watch execution requires the full dev server loop (Stage 6O+)")
-            2
-        }
+        .Ok(opts) => light_cljs.dev_watch.run_watch(opts)
         .Err(msg) => {
             std.sys.Stdio.eprintln("light-cljs watch: $msg")
             1

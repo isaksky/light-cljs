@@ -574,14 +574,14 @@ priv fn emit_dev_namespace_one(
     )
 }
 
-pub fn emit_dev_build_on(
+pub fn emit_dev_build_bundle_on(
     prog: light_cljs.ir.Program
     rt_manifest: light_cljs.runtime_manifest.RuntimeManifest
     tr: light_cljs.terse.TerseRuntime
     sources: [light_cljs.source_map.SourceFile]
     build: Option<str>
     slots: light_cljs.scheduler.Slots
-) -> Vec<DevFile> needs { std.tasks.Tasks } {
+) -> (DevManifest, Vec<DevFile>) needs { std.tasks.Tasks } {
     let entries: Map<str, light_cljs.ir.ExprId> = Map.new()
     for (eid, ns) in prog.namespace_entries.entries() {
         entries.insert(ns.clone(), eid)
@@ -622,10 +622,21 @@ pub fn emit_dev_build_on(
         files.push(DevFile { name: "index.mjs", text: move text })
     }
     files.push(DevFile { name: "index.js", text: dev_manifest.index(page) })
-    files
+    (move dev_manifest, move files)
 }
 
-priv fn remove_stale_facade(out_dir: str) needs { std.sys.Fs } fails { DevBuildError } {
+pub fn emit_dev_build_on(
+    prog: light_cljs.ir.Program
+    rt_manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    sources: [light_cljs.source_map.SourceFile]
+    build: Option<str>
+    slots: light_cljs.scheduler.Slots
+) -> Vec<DevFile> needs { std.tasks.Tasks } {
+    emit_dev_build_bundle_on(prog, rt_manifest, tr, sources, build, slots).1
+}
+
+pub fn remove_stale_facade(out_dir: str) needs { std.sys.Fs } fails { DevBuildError } {
     let path = std.path.join_in(std.path.host_flavor(), out_dir, "index.mjs")
     let st_res = try std.sys.Fs.stat(path)
     if st_res is .Ok(st) {

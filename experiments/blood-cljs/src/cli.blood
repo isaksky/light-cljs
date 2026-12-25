@@ -1062,7 +1062,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
     }
     if cmd == "watch" {
-        return light_cljs.dev_watch_cli.run_watch_cli(args)
+        return provide { std.os.Libc } {
+            provide { std.sys.SystemProcess } {
+                provide { std.sys.Clock.Live } {
+                    provide { std.sys.Net.Live } {
+                        provide { std.tasks.PoolTasks } {
+                            light_cljs.dev_watch_cli.run_watch_cli(args)
+                        }
+                    }
+                }
+            }
+        }
     }
     if cmd.starts_with("stage6n-") {
         return provide { std.sys.Clock.Live } {

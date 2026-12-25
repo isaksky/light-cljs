@@ -1,0 +1,342 @@
+namespace light_cljs.dev_watch
+
+// Pure-Blood live file watcher and dev server host matching `src/dev_watch.rs`.
+
+@derive(Copy, Eq)
+pub struct FileStamp {
+    pub len: u64
+    pub mtime_ns: i64
+    pub ctime_ns: i64
+    pub inode: u64
+}
+
+priv fn is_watched_ext(name: str) -> bool {
+    name.ends_with(".cljs") || name.ends_with(".cljc") || name.ends_with(".lcljs") || name.ends_with(".js")
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".light-cljs" || name == "target" || name == "node_modules"
+}
+
+priv fn scan_dir(dir: str, mut out: Map<str, FileStamp>) needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => move es
+        .Err(_) => return
+    }
+    let flavor = std.path.host_flavor()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.kind is .Dir {
+            if !should_skip_dir(e.name) {
+                scan_dir(std.path.join_in(flavor, dir, e.name), mut out)
+            }
+        } else if (e.kind is .File) && is_watched_ext(e.name) {
+            let full = std.path.join_in(flavor, dir, e.name)
+            if (try std.sys.Fs.lstat(full)) is .Ok(st) {
+                out.insert(move full, FileStamp {
+                    len: st.len
+                    mtime_ns: st.modified.ns
+                    ctime_ns: st.changed.ns
+                    inode: st.inode
+                })
+            }
+        }
+    }
+}
+
+pub fn scan_roots(roots: [str]) -> Map<str, FileStamp> needs { std.sys.Fs } {
+    let out: Map<str, FileStamp> = Map.new()
+    for i in 0..roots.len() {
+        scan_dir(roots[i], mut out)
+    }
+    out
+}
+
+pub fn diff_stamps(prev: Map<str, FileStamp>, curr: Map<str, FileStamp>) -> Vec<str> {
+    let changed: Vec<str> = []
+    for (k, v) in curr.entries() {
+        match prev.get_view(k) {
+            .Some(pv) => {
+                if !(pv == v) {
+                    changed.push(k.clone())
+                }
+            }
+            .None => changed.push(k.clone())
+        }
+    }
+    for (k, _) in prev.entries() {
+        if !curr.contains(k) {
+            changed.push(k.clone())
+        }
+    }
+    changed.sort()
+    changed
+}
+
+pub struct DevBuildOutput {
+    pub ns_count: u64
+    pub entry: str
+    pub units: Vec<light_cljs.dev_server_util.LoadUnit>
+    pub before_load: Vec<light_cljs.dev_build.DevHook>
+    pub after_load: Vec<light_cljs.dev_build.DevHook>
+}
+
+priv fn clone_module(m: light_cljs.module.Module) -> light_cljs.module.Module {
+    let entries: Vec<str> = Vec.with_capacity(m.entries.len())
+    for i in 0..m.entries.len() { entries.push(m.entries[i].clone()) }
+    let exports: Vec<(str, str)> = Vec.with_capacity(m.exports.len())
+    for i in 0..m.exports.len() { exports.push((m.exports[i].0.clone(), m.exports[i].1.clone())) }
+    light_cljs.module.Module {
+        entries: move entries
+        has_init_fn: m.has_init_fn
+        init_fn: m.init_fn.clone()
+        exports: move exports
+    }
+}
+
+priv fn clone_deps(d: light_cljs.source_deps.DepsFlag) -> light_cljs.source_deps.DepsFlag {
+    let aliases: Vec<str> = Vec.with_capacity(d.aliases.len())
+    for i in 0..d.aliases.len() { aliases.push(d.aliases[i].clone()) }
+    let src = match d.source {
+        .Unset => light_cljs.source_deps.DepsSourceFlag.Unset
+        .Enabled => light_cljs.source_deps.DepsSourceFlag.Enabled
+        .File(p) => light_cljs.source_deps.DepsSourceFlag.File(p.clone())
+        .Disabled => light_cljs.source_deps.DepsSourceFlag.Disabled
+    }
+    light_cljs.source_deps.DepsFlag {
+        source: move src
+        aliases: move aliases
+    }
+}
+
+pub fn resolve_watch_roots(opts: light_cljs.dev_watch_cli.WatchOptions) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let cwd = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot resolve cwd: ${kind.message()}")
+    }
+    let activation = light_cljs.source_deps.select_activation(
+        light_cljs.config_file.DepsConfig.disabled(),
+        clone_deps(opts.deps),
+        cwd
+    )
+    match try light_cljs.source_deps.resolve_and_merge_roots(opts.roots.view_of(), activation) {
+        .Ok((eff, _)) => .Ok(move eff)
+        .Err(err) => .Err(err.format())
+    }
+}
+
+pub fn build_dev_once(
+    opts: light_cljs.dev_watch_cli.WatchOptions,
+    eff_roots: [str],
+    slots: light_cljs.scheduler.Slots
+) -> Result<DevBuildOutput, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots
+        assertions_enabled: opts.assertions
+        scope_override: .None
+    }
+    let mod_copy = clone_module(opts.module)
+    let compiled_res: Result<light_cljs.compiler.CompiledProgram, light_cljs.compiler.NamespaceCompileError> = if opts.cache_dir is .Some(cdir) {
+        let ret = light_cljs.artifact_store.Retention.default_retention()
+        if opts.cache_retention is .Some(n) { ret.per_namespace = n }
+        let bs: Vec<str> = Vec.with_capacity(opts.blockers.len())
+        for i in 0..opts.blockers.len() { bs.push(opts.blockers[i].clone()) }
+        let copts = light_cljs.compile_cache.CacheOptions {
+            dir: cdir.clone()
+            blockers: move bs
+            retention: ret
+        }
+        match try light_cljs.compiler.analyze_module_from_roots_cached(mod_copy, eff_roots, cfg, copts) {
+            .Ok(cc) => .Ok(move cc.compiled)
+            .Err(err) => .Err(move err)
+        }
+    } else {
+        try light_cljs.compiler.analyze_module_from_roots(mod_copy, eff_roots, cfg)
+    }
+    let compiled = match compiled_res {
+        .Ok(c) => move c
+        .Err(err) => return .Err(err.format())
+    }
+    std.sys.Fs.make_dir_all(opts.out_dir) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot create ${opts.out_dir}: ${kind.message()}")
+    }
+    let base = std.sys.Fs.resolve(opts.out_dir) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot resolve ${opts.out_dir}: ${kind.message()}")
+    }
+    let sm_files: Vec<light_cljs.source_map.SourceFile> = Vec.with_capacity(compiled.files.len())
+    for fi in 0..compiled.files.len() {
+        let url = light_cljs.compile_cli.source_url(compiled.files[fi].path, base)
+        sm_files.push(light_cljs.source_map.SourceFile { url, text: compiled.files[fi].source.clone() })
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let (manifest, files) = light_cljs.dev_build.emit_dev_build_bundle_on(
+        compiled.program, ctx.manifest, ctx.tr, sm_files.view_of(), .None, slots
+    )
+    let has_facade = false
+    for i in 0..files.len() {
+        if files[i].name == "index.mjs" { has_facade = true }
+    }
+    if !has_facade {
+        let rm = try light_cljs.dev_build.remove_stale_facade(opts.out_dir)
+        if rm is .Err(light_cljs.dev_build.DevBuildError { msg }) { return .Err(msg) }
+    }
+    let file_map: Map<str, str> = Map.new()
+    let flavor = std.path.host_flavor()
+    for i in 0..files.len() {
+        let target = std.path.join_in(flavor, opts.out_dir, files[i].name)
+        light_cljs.test_runner.write_if_changed(target, files[i].text)?
+        file_map.insert(files[i].name.clone(), files[i].text.clone())
+    }
+    let units: Vec<light_cljs.dev_server_util.LoadUnit> = Vec.with_capacity(manifest.namespaces.len())
+    for i in 0..manifest.namespaces.len() {
+        let ns = manifest.namespaces[i]
+        let js_txt = file_map.get_cloned(ns.file) ?? ""
+        let reqs: Vec<str> = Vec.with_capacity(ns.r#requires.len())
+        for j in 0..ns.r#requires.len() { reqs.push(ns.r#requires[j].clone()) }
+        units.push(light_cljs.dev_server_util.LoadUnit {
+            ns_name: ns.name.clone()
+            file: ns.file.clone()
+            js: move js_txt
+            reqs: move reqs
+        })
+    }
+    let bl: Vec<light_cljs.dev_build.DevHook> = Vec.with_capacity(manifest.before_load.len())
+    for i in 0..manifest.before_load.len() {
+        bl.push(light_cljs.dev_build.DevHook { name: manifest.before_load[i].name.clone(), asynchronous: manifest.before_load[i].asynchronous })
+    }
+    let al: Vec<light_cljs.dev_build.DevHook> = Vec.with_capacity(manifest.after_load.len())
+    for i in 0..manifest.after_load.len() {
+        al.push(light_cljs.dev_build.DevHook { name: manifest.after_load[i].name.clone(), asynchronous: manifest.after_load[i].asynchronous })
+    }
+    .Ok(DevBuildOutput {
+        ns_count: manifest.namespaces.len()
+        entry: manifest.entry.clone()
+        units: move units
+        before_load: move bl
+        after_load: move al
+    })
+}
+
+priv fn build_server_roots(eff_roots: [str], out_dir: str) -> Vec<(str, Vec<str>)> needs { std.sys.Fs } {
+    let out_canon = std.sys.Fs.resolve(out_dir) catch { std.sys.IoError { .. } => out_dir.clone() }
+    let res: Vec<(str, Vec<str>)> = []
+    for i in 0..eff_roots.len() {
+        let rc = std.sys.Fs.resolve(eff_roots[i]) catch { std.sys.IoError { .. } => eff_roots[i].clone() }
+        let pref = light_cljs.dev_server_util.served_prefix(rc, out_canon) ?? []
+        res.push((move rc, move pref))
+    }
+    res
+}
+
+pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let eff_roots = match resolve_watch_roots(opts) {
+        .Ok(r) => move r
+        .Err(err) => {
+            std.sys.Stdio.eprintln("light-cljs watch: $err")
+            return 1
+        }
+    }
+    let slots = light_cljs.scheduler.SLOTS_ONE
+    let t0 = std.sys.Clock.now()
+    let init_out = match build_dev_once(opts, eff_roots.view_of(), slots) {
+        .Ok(o) => move o
+        .Err(err) => {
+            std.sys.Stdio.eprintln("light-cljs watch: $err")
+            return 1
+        }
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
+    std.sys.Stdio.eprintln(
+        "light-cljs: built ${init_out.entry} (${init_out.ns_count} namespaces) into ${opts.out_dir} in $elapsed_ms ms; watching every ${opts.poll_ms} ms"
+    )
+    let stamps = scan_roots(eff_roots.view_of())
+    let poll_dur = std.time.Duration { ns: (opts.poll_ms * 1000000).to_i64() }
+
+    if opts.serve is .Some(port) {
+        let host = match opts.serve_host {
+            .Some(h) => h.clone()
+            .None => "127.0.0.1"
+        }
+        let (listener, bound_port) = match light_cljs.dev_server.bind_server(host, port) {
+            .Ok(pair) => pair
+            .Err(err) => {
+                std.sys.Stdio.eprintln("light-cljs watch: $err")
+                return 1
+            }
+        }
+        if opts.http_port_file is .Some(pf) {
+            std.sys.write_text(pf, "$bound_port\n") catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("light-cljs watch: cannot write $pf: ${kind.message()}")
+                }
+            }
+        }
+        let server_roots = build_server_roots(eff_roots.view_of(), opts.out_dir)
+        let loopback = light_cljs.dev_server_util.loopback_host(host)
+        let st = light_cljs.dev_server.DevServerState.new(
+            opts.out_dir,
+            init_out.entry,
+            move server_roots,
+            light_cljs.dev_server.ServerFlags { loopback_only: loopback, dependents: opts.reload_dependents }
+        )
+        st.set_initial_build(move init_out.units, move init_out.before_load, move init_out.after_load, opts.reload_dependents)
+        let shared = std.sync.Shared.new_mutex(move st)
+        std.sys.Stdio.eprintln("light-cljs: serving ${opts.out_dir} at http://$host:$bound_port/")
+        let roots_for_srv: Vec<str> = Vec.with_capacity(eff_roots.len())
+        for i in 0..eff_roots.len() { roots_for_srv.push(eff_roots[i].clone()) }
+        scope {
+            let srv_task = fork {
+                light_cljs.dev_server.serve_loop(listener, shared.share(), roots_for_srv)
+            }
+            loop {
+                let stop_now = shared.with_mutex { mut s => s.stopped }
+                if stop_now { break }
+                std.sys.Clock.sleep(poll_dur)
+                let curr = scan_roots(eff_roots.view_of())
+                let changed = diff_stamps(stamps, curr)
+                if !changed.is_empty() {
+                    stamps = move curr
+                    let t1 = std.sys.Clock.now()
+                    match build_dev_once(opts, eff_roots.view_of(), slots) {
+                        .Ok(out) => {
+                            let ms = (std.sys.Clock.now() - t1) / 1000000
+                            let n_ch = changed.len()
+                            shared.with_mutex { mut s =>
+                                s.publish_build(move out.units, move out.before_load, move out.after_load, opts.reload_dependents)
+                            }
+                            std.sys.Stdio.eprintln("light-cljs: recompiled $n_ch changed file(s) in $ms ms")
+                        }
+                        .Err(err) => {
+                            shared.with_mutex { mut s => s.publish_error(err) }
+                            std.sys.Stdio.eprintln("light-cljs: $err")
+                        }
+                    }
+                }
+            }
+            shared.with_mutex { mut s => s.stopped = true }
+            srv_task.join_ok()
+            std.sync.Shared.release_mutex(move shared)
+        }
+        return 0
+    }
+
+    while true {
+        std.sys.Clock.sleep(poll_dur)
+        let curr = scan_roots(eff_roots.view_of())
+        let changed = diff_stamps(stamps, curr)
+        if !changed.is_empty() {
+            stamps = move curr
+            let t1 = std.sys.Clock.now()
+            match build_dev_once(opts, eff_roots.view_of(), slots) {
+                .Ok(_) => {
+                    let ms = (std.sys.Clock.now() - t1) / 1000000
+                    std.sys.Stdio.eprintln("light-cljs: recompiled ${changed.len()} changed file(s) in $ms ms")
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("light-cljs: $err")
+                }
+            }
+        }
+    }
+    0
+}

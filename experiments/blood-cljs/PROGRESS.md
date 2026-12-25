@@ -59,8 +59,9 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 7Q | Pure-Blood `Promise`, microtask job queue, `async`/`await`, combinators, `queueMicrotask`, `^:async deftest` | Done | 4 ext + `stage7q_tests` + `stage7q_cli` + `stage7q_oracle.bb` + `blood_stage7q_oracle.rs` | 189 new + 934 net ext | ~1,400 (Promise/async subset) | 2 suites (`js-async` 28 lines/688 B, `cli-async-test` 5 cases/770 B) | 0 | `0347b80e4` |
 | 7R | Pure-Blood generators, TypedArrays, `ArrayBuffer.isView`, and CLI `Promise` job draining | Done | 5 ext + `stage7r_tests` + `stage7r_cli` + `stage7r_oracle.bb` + `blood_stage7r_oracle.rs` | 143 new + 1,105 net ext | ~1,300 (Generator/TypedArray subset) | 2 suites (`js-gen-ta` 31 lines/987 B, `cli-async-eval` 4 cases/24 B) | 0 | `5aaa55787` |
 | 7S | Pure-Blood async generators, `for await`, stable merge sort, ES2023 Array methods, `Symbol.toStringTag`, `Error.isError` | Done | 3 ext + `stage7s_tests` + `stage7s_cli` + `stage7s_oracle.bb` + `blood_stage7s_oracle.rs` | 167 new + 753 net ext | ~1,100 (AsyncGen/Array/Sort subset) | 1 suite (`js-async-gen-arr` 36 lines/1,269 B) | 0 | `1a419301c` |
-| 7T | Pure-Blood runtime JS compiler (`DirectEval`, indirect `eval`, `new Function`, `URIError`/`EvalError`, catchable `ReferenceError`) | Done | 6 ext + `stage7t_tests` + `stage7t_cli` + `stage7t_oracle.bb` + `blood_stage7t_oracle.rs` | 152 new + 288 net ext | ~422 (`runtime_compile.rs` + eval/fn) | 1 suite (`js-eval-fn` 28 lines/764 B) | 0 | (this commit) |
-| 7U+ | `parallel_top_level`, `compilation_session`, dev watch/server, GC, snapshot, direct session | Pending | 59 / 116 | 0 | ~72,840 | — | — | — |
+| 7T | Pure-Blood runtime JS compiler (`DirectEval`, indirect `eval`, `new Function`, `URIError`/`EvalError`, catchable `ReferenceError`) | Done | 6 ext + `stage7t_tests` + `stage7t_cli` + `stage7t_oracle.bb` + `blood_stage7t_oracle.rs` | 152 new + 288 net ext | ~422 (`runtime_compile.rs` + eval/fn) | 1 suite (`js-eval-fn` 28 lines/764 B) | 0 | `4290e9fc0` |
+| 6Q-1 | Pure-Blood live `dev_server` (HTTP/1.1 + ETag/304 + `/__light_bundle.js` + SSE `/events` + `POST /reply` + stateful `POST /repl`) and `dev_watch` CLI | Done | 2 core + 3 ext + `stage6q1_tests` + `stage6q1_oracle.bb` | 1,615 new + 18 net ext | ~1,800 (HTTP/SSE/watch subset) | `http-initial` (18/2.90 MB) + `sse-initial` (1,883 B) + `sse-reload` + `live-reload` + `repl-http` | 0 | (this commit) |
+| 7U+ | `dev_nrepl`, `parallel_top_level`, `compilation_session`, GC, snapshot, direct session | Pending | 57 / 116 | 0 | ~71,040 | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -166,6 +167,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 7S | `vm-array-sort` (5 × 500-elem `sort` + `toSorted`, 5 iters) | **10.206 ms** | 30.710 ms | **3.01× faster** (`checksum=653340`) |
 | 7T | `vm-eval-compile` (50 `eval(...)` compiles+runs, 5 iters) | **0.850 ms** | 7.527 ms | **8.86× faster** (`checksum=2500`) |
 | 7T | `vm-new-function` (50 `new Function(...)` compiles+calls, 5 iters) | **1.051 ms** | 7.266 ms | **6.91× faster** (`checksum=2600`) |
+| 6Q-1 | `dev-server-http` (100× `/__light_bundle.js` + 100× `/demo.app.js`, pre-edit) | 4,689.148 ms | **160.101 ms** | 0.03× (15 ms `WouldBlock` poll sleep + bundle byte-copy loop; `checksum=96428700`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -1347,7 +1349,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `stage7p_oracle.bb`: `cli-macros` 10/178 B (`macro-50x` 110.295 ms vs 35.456 ms / 0.32×).
 - **Benchmarks**: `vm-async-gen` Blood **3.276 ms** vs Rust **9.614 ms** (**2.93× faster**, `checksum=99500`); `vm-array-sort` Blood **10.206 ms** vs Rust **30.710 ms** (**3.01× faster**, `checksum=653340`).
 
-## Stage 7T Details & Verification
+## Stage 7T Details & Verification (`4290e9fc0`)
 
 - **Files** (152 new Blood LOC + 486 insertions / 198 deletions across 6 modified Blood files + 61 `bb` + 104 Rust oracle): `src/bbp/vm_eval_core.blood` (495 diff lines: threaded `mut code` across 22 execution fns; fixed `append_session_code` `code_unit_off` for `name_start` & added `sites`/`site_sources`/`site_records` rebasing; added `eval_fn_oid`/`uri_err_proto`/`eval_err_proto`, `site_at`, `compile_runtime_code`, `eval_indirect`, `push_ascii_u16`, `construct_dynamic_function`, `exec_direct_eval` w/ all 6 `SiteSource` kinds, `.DirectEval` dispatch in `exec_cold_ins`; catchable `ReferenceError` in `.GetGlobal`), `src/bbp/vm_eval_builtins.blood` (174 diff lines: `mut code` threading, `B_EVAL = 400`, `B_URI_ERROR = 401`, `B_EVAL_ERROR = 402`, `globalThis.eval`, `URIError`/`EvalError` ctors & `h.uri_err_proto` in URI builtins, `B_FUNCTION` -> `construct_dynamic_function`), `src/cli.blood` (+5: `stage7t-`), `src/stage7j_cli.blood` (`mut code`), `src/stage7l_cli.blood` (`mut code`), `src/stage7m_cli.blood` (`mut code`), `src/bbp/stage7t_tests.blood` (45), `src/stage7t_cli.blood` (107), `scripts/stage7t_oracle.bb` (61), `examples/blood_stage7t_oracle.rs` (104). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Fixes during verification**: Only 1 oracle diff on first run (`eval-ref-err`: uncaught `Fault.ReferenceError` vs catchable JS `ReferenceError`); updated `.GetGlobal` in `vm_eval_core.blood` to raise a catchable `ReferenceError` object via `raise_val`.
@@ -1368,6 +1370,33 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `stage7p_oracle.bb`: `cli-macros` 10/178 B (`macro-50x` 116.834 ms vs 40.200 ms / 0.34×).
 - **Benchmarks**: `vm-eval-compile` Blood **0.850 ms** vs Rust **7.527 ms** (**8.86× faster**, `checksum=2500`); `vm-new-function` Blood **1.051 ms** vs Rust **7.266 ms** (**6.91× faster**, `checksum=2600`).
 
+## Stage 6Q-1 Details & Verification
+
+- **Files** (1,615 new Blood LOC + 28 insertions / 10 deletions across 3 modified Blood files + 274 `bb` oracle): `src/dev_server.blood` (1,116: `INDEX_PAGE`, `content_type`, `fnv1a`, `etag_of`/`etag_matches`, `parse_segments`, `LoadMsgFlags`, `load_message`, `diagnostic_message`, `ServerFlags`, `DevServerState` w/ `set_initial_build` & changed-unit diffing in `publish_build`, `read_http_request`, `respond_with`/`respond_text`/`respond_json`/`send_bytes`, `handle_bundle`, `resolve_file`/`handle_file`, `handle_reply`, stateful `handle_repl_http`, `sse_stream_task`, `handle_http_request`, `parse_ipv4`, `bind_server`, `serve_loop`), `src/dev_watch.blood` (342: `FileStamp`, `scan_roots`, `diff_stamps`, `DevBuildOutput`, `resolve_watch_roots`, `build_dev_once`, `run_watch`), `src/dev_build.blood` (extracted `emit_dev_build_bundle_on`, made `remove_stale_facade` `pub`), `src/dev_watch_cli.blood` (wired `run_watch_cli` to `dev_watch.run_watch`), `src/cli.blood` (wrapped `watch` in `Libc`/`SystemProcess`/`Clock.Live`/`Net.Live`/`PoolTasks`), `src/stage6q1_tests.blood` (157), `scripts/stage6q1_oracle.bb` (274). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Fixes during verification**:
+  1. `INDEX_PAGE` trailing newline: Blood `"""` strips the final `\n` before closing delimiter; added a blank line before `"""` to match Rust `src/dev_server.rs:2744` byte-for-byte (`1,502 B`).
+  2. `foreign_origin` ordering: moved `POST /repl` (which checks any `Origin` header inside `handle_repl_http` and returns `"the REPL endpoint answers REPL clients, not pages"`) and `POST /reply` (returns `"a reply comes from a page of the dev server"`) ahead of the generic `foreign_origin` check.
+  3. macOS accepted-socket `O_NONBLOCK` reset: accepted TCP sockets inherited `O_NONBLOCK` from the non-blocking listener, causing `std.sys.Net.send` to truncate `runtime.js` (498,565 / 940,674 B) and `/__light_bundle.js` (498,566 / 963,623 B) on `EAGAIN`; fixed by calling `std.sys.Net.set_nonblocking(client, false)` in `serve_loop` after `accept`.
+  4. Initial `step: 0` & changed-unit SSE reload: added `DevServerState.set_initial_build` (`step = 0`, no SSE push, matching Rust `src/dev_server.rs:470`) and changed-unit diffing in `DevServerState.publish_build` so editing `demo/util.cljs` bumps `step` `0 -> 1` and emits only `demo.util`. (Note: incremental `DevSession`/`createNs` reload awaits `compilation_session`.)
+  5. Fixed unbalanced parentheses and header-skip in `scripts/stage6q1_oracle.bb`; moved `dev-server-http` benchmark before the live file edit so Blood and Rust serve byte-for-byte identical payloads.
+- **Checks**: `blood check --all-errors` ok, `blood test` 218/218 passed (24 executed, 194 cached), `blood lint` 0 findings, `blood build light_cljs.cli.main -o target/blood_cljs` ok, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum tag-remap traps)**:
+  - `light_cljs.dev_server.handle_http_request`: **26,384 B / 6,596 insns / frame=96 B / spills=1,137 / traps=14** (`vec=1B`).
+  - `light_cljs.dev_watch.scan_roots`: **192 B / 48 insns / frame=176 B / spills=0 / traps=0** (`vec=1B`).
+- **Oracle (`stage6q1_oracle.bb`)**: **ALL PASS, 0 diffs**:
+  - `http-initial`: **18 checks, 2,895,534 bytes, 0 diffs**.
+  - `sse-initial`: `hello` + replay `load` (`step=0`), **1,883 bytes, 0 diffs**.
+  - `sse-reload`: `step=1`, `replay=false`, `demo.util` only, `"yo:"`.
+  - `live-reload`: `app=663 B (0 diffs)`, `util=841 B`, `bundle=963,624 B`, `etag="bundle-1-963624"`.
+  - `repl-http`: `open` + `eval (+ 20 22) => 42` + `close`.
+- **Regressions (5/5 PASS, 0 diffs)**:
+  - `stage6n_oracle.bb`: `help`/`-h`/`watch` 199/28,282 B, `debug` 10/657 B, `smoke` 2/70 B (`watch-parse-args` 0.517 ms).
+  - `stage6c_dev_oracle.bb`: suite 8/8, projects 23/23, cli 8/8 (`jobs=1`: 1,049.698 ms vs 200.075 ms; `jobs=4`: 942.954 ms vs 209.715 ms; `checksum=22567373`).
+  - `stage6k_oracle.bb`: `bencode` 20/540 B, `json` 24/855 B (`bencode-roundtrip` **1.356 ms** vs 1.879 ms / **1.39× faster**, `json-roundtrip` **1.439 ms** vs 1.539 ms / **1.07× faster**).
+  - `stage6l_oracle.bb`: `test-help` 29/1,908 B, `smoke` 3/158 B, `rust-unit` PASS (`dev-util-ops` 0.411 ms, `repl-next-forms` 0.374 ms).
+  - `stage6o2_oracle.bb`: `cli-cache` 4 modes/50,178 B, `cli-edit` 50,178 B (`cache-cold` 4.894 ms, `cache-warm` 1.121 ms vs Rust 13.698 ms / 6.407 ms).
+- **Benchmark**: `dev-server-http` Blood 4,689.148 ms vs Rust 160.101 ms (0.03×, `checksum=96428700`; optimization headroom: 15 ms `WouldBlock` sleep in `serve_loop` + byte-by-byte bundle copy loop in `handle_bundle`).
+
 ## Remaining Work
 
-- Stage 7U+: `parallel_top_level`, `compilation_session`, dev watch/server, GC, snapshot, direct session; remaining `crates/bbp-vm` (~72.8k Rust LOC).
+- Stage 7U+: `dev_nrepl`, `parallel_top_level`, `compilation_session`, GC, snapshot, direct session; remaining `crates/bbp-vm` (~71.0k Rust LOC).

@@ -1,0 +1,1116 @@
+namespace light_cljs.dev_server
+
+// Pure-Blood HTTP/1.1 + SSE dev server matching `src/dev_server.rs` wire protocol.
+
+pub const MAX_HEADER_BYTES: u64 = 65536
+pub const MAX_BODY_BYTES: u64 = 4194304
+pub const SSE_POLL_NS: i64 = 50000000
+pub const SSE_HEARTBEAT_TICKS: u64 = 300
+pub const EVENT_RING_CAP: u64 = 64
+
+pub const INDEX_PAGE: str = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>light-cljs dev</title>
+<style>
+  body { margin: 0; font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #fafafa; color: #222; }
+  header { padding: 8px 16px; background: #222; color: #eee; }
+  #light-cljs-console { margin: 0; padding: 8px 16px; white-space: pre-wrap; }
+  #light-cljs-console .warn { color: #8a6100; }
+  #light-cljs-console .error { color: #b00020; }
+</style>
+</head>
+<body>
+<header>light-cljs dev build: console</header>
+<pre id="light-cljs-console"></pre>
+<script>
+  (() => {
+    const out = document.getElementById("light-cljs-console");
+    const text = value => {
+      if (typeof value === "string") return value;
+      if (value instanceof Error) return value.stack || String(value);
+      try { return String(value); } catch { return Object.prototype.toString.call(value); }
+    };
+    for (const level of ["log", "info", "warn", "error", "debug"]) {
+      const original = console[level].bind(console);
+      console[level] = (...values) => {
+        original(...values);
+        const line = document.createElement("div");
+        line.className = level;
+        line.textContent = values.map(text).join(" ");
+        out.append(line);
+      };
+    }
+  })();
+</script>
+<script src="index.js"></script>
+<script>
+  globalThis.__lightDevLoaded.catch(error => console.error(error));
+</script>
+</body>
+</html>
+
+"""
+
+priv fn ascii_lower_str(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn content_type(path: str) -> str {
+    let bs: [u8] = path
+    let dot: Option<u64> = .None
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == '.' {
+            dot = .Some(i)
+            break
+        }
+        if bs[i] == '/' || bs[i] == '\\' {
+            break
+        }
+    }
+    let .Some(pos) = dot else {
+        return "application/octet-stream"
+    }
+    let ext = ascii_lower_str((try std.text.from_utf8_slice(bs[(pos + 1)..bs.len()])).ok() ?? "")
+    if ext == "js" || ext == "mjs" || ext == "cjs" { return "text/javascript; charset=utf-8" }
+    if ext == "json" || ext == "map" { return "application/json; charset=utf-8" }
+    if ext == "html" || ext == "htm" { return "text/html; charset=utf-8" }
+    if ext == "css" { return "text/css; charset=utf-8" }
+    if ext == "lcljs" || ext == "cljs" || ext == "cljc" || ext == "clj" || ext == "edn" || ext == "txt" || ext == "md" {
+        return "text/plain; charset=utf-8"
+    }
+    if ext == "svg" { return "image/svg+xml" }
+    if ext == "png" { return "image/png" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "webp" { return "image/webp" }
+    if ext == "ico" { return "image/x-icon" }
+    if ext == "wasm" { return "application/wasm" }
+    if ext == "woff2" { return "font/woff2" }
+    "application/octet-stream"
+}
+
+@overflow(wrap)
+pub fn fnv1a(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 0x0100000001b3
+    }
+    h
+}
+
+priv fn hex_digit(n: u64) -> u8 {
+    let z: u8 = '0'
+    let a: u8 = 'a'
+    if n < 10 { (z.to_u64() + n).to_u8() } else { (a.to_u64() + (n - 10)).to_u8() }
+}
+
+pub fn etag_of(bytes: [u8]) -> str {
+    let h = fnv1a(bytes)
+    let out = std.bytes.Bytes.with_capacity(18)
+    out.push_byte('"')
+    let shift: u64 = 60
+    loop {
+        out.push_byte(hex_digit((h >> shift) & 0xF))
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"0\""
+}
+
+pub fn etag_matches(header: str, etag: str) -> bool {
+    let parts = header.split(",")
+    for i in 0..parts.len() {
+        let tag = parts[i].trim()
+        if tag == "*" { return true }
+        let norm = if tag.starts_with("W/") { tag[2..tag.len()].clone() } else { tag }
+        if norm == etag { return true }
+    }
+    false
+}
+
+priv fn plain_segment(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." { return false }
+    let bs: [u8] = seg
+    for b in bs {
+        if b == '/' || b == '\\' || b == 0 || b == ':' { return false }
+    }
+    true
+}
+
+pub fn parse_segments(path: str) -> Option<Vec<str>> {
+    if !path.starts_with("/") { return .None }
+    let rest = path[1..path.len()].clone()
+    let raw = rest.split("/")
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let .Some(dec) = light_cljs.dev_server_util.percent_decode(raw[i]) else { return .None }
+        if !plain_segment(dec) { return .None }
+        out.push(move dec)
+    }
+    .Some(move out)
+}
+
+priv fn json_names_into(mut out: std.bytes.Bytes, names: [str]) {
+    out.push_byte('[')
+    for i in 0..names.len() {
+        if i > 0 { out.push_byte(',') }
+        light_cljs.source_map.json_string_into(mut out, names[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn json_hooks_into(mut out: std.bytes.Bytes, hooks: [light_cljs.dev_build.DevHook]) {
+    out.push_byte('[')
+    for i in 0..hooks.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        light_cljs.source_map.json_string_into(mut out, hooks[i].name)
+        if hooks[i].asynchronous {
+            out.push_str(",\"async\":true}")
+        } else {
+            out.push_str(",\"async\":false}")
+        }
+    }
+    out.push_byte(']')
+}
+
+@derive(Copy, Eq)
+pub struct LoadMsgFlags {
+    pub replay: bool
+    pub dependents: bool
+}
+
+pub fn load_message(
+    step: u64,
+    flags: LoadMsgFlags,
+    units: [light_cljs.dev_server_util.LoadUnit],
+    before_load: [light_cljs.dev_build.DevHook],
+    after_load: [light_cljs.dev_build.DevHook]
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let r_str = if flags.replay { "true" } else { "false" }
+    out.push_str("{\"op\":\"load\",\"step\":$step,\"replay\":$r_str,\"units\":[")
+    for i in 0..units.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"namespace\":")
+        light_cljs.source_map.json_string_into(mut out, units[i].ns_name)
+        out.push_str(",\"file\":")
+        light_cljs.source_map.json_string_into(mut out, units[i].file)
+        out.push_str(",\"js\":")
+        light_cljs.source_map.json_string_into(mut out, units[i].js)
+        out.push_str(",\"requires\":")
+        json_names_into(mut out, units[i].reqs.view_of())
+        out.push_byte('}')
+    }
+    out.push_str("],\"before-load\":")
+    json_hooks_into(mut out, before_load)
+    out.push_str(",\"after-load\":")
+    json_hooks_into(mut out, after_load)
+    out.push_str(",\"once\":[],\"always\":[],\"dependents\":")
+    out.push_str(if flags.dependents { "true" } else { "false" })
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn diagnostic_message(msg: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"diagnostic\",\"message\":")
+    light_cljs.source_map.json_string_into(mut out, msg)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub struct DevServerState {
+    pub out_dir: str
+    pub entry: str
+    pub roots: Vec<(str, Vec<str>)>
+    pub loopback_only: bool
+    pub step: u64
+    pub units: Vec<light_cljs.dev_server_util.LoadUnit>
+    pub before_load: Vec<light_cljs.dev_build.DevHook>
+    pub after_load: Vec<light_cljs.dev_build.DevHook>
+    pub dependents: bool
+    pub diagnostics: Vec<str>
+    pub bundle_step: u64
+    pub has_bundle: bool
+    pub bundle_bytes: Vec<u8>
+    pub events: Vec<(u64, str)>
+    pub next_seq: u64
+    pub next_runtime_id: u64
+    pub stopped: bool
+    pub next_session_id: u64
+    pub repl_sessions: Map<str, str>
+    pub pending_replies: Map<str, str>
+}
+
+@derive(Copy, Eq)
+pub struct ServerFlags {
+    pub loopback_only: bool
+    pub dependents: bool
+}
+
+pub fn DevServerState.new(
+    out_dir: str,
+    entry: str,
+    move roots: Vec<(str, Vec<str>)>,
+    flags: ServerFlags
+) -> DevServerState {
+    DevServerState {
+        out_dir: out_dir.clone()
+        entry: entry.clone()
+        roots: move roots
+        loopback_only: flags.loopback_only
+        step: 0
+        units: []
+        before_load: []
+        after_load: []
+        dependents: flags.dependents
+        diagnostics: []
+        bundle_step: 0
+        has_bundle: false
+        bundle_bytes: []
+        events: []
+        next_seq: 1
+        next_runtime_id: 1
+        stopped: false
+        next_session_id: 1
+        repl_sessions: Map.new()
+        pending_replies: Map.new()
+    }
+}
+
+priv fn push_event(mut st: DevServerState, move sse_line: str) {
+    let seq = st.next_seq
+    st.next_seq += 1
+    st.events.push((seq, move sse_line))
+    if st.events.len() > EVENT_RING_CAP {
+        let keep: Vec<(u64, str)> = Vec.with_capacity(EVENT_RING_CAP)
+        let start = st.events.len() - EVENT_RING_CAP
+        for i in start..st.events.len() {
+            keep.push((st.events[i].0, st.events[i].1.clone()))
+        }
+        st.events = move keep
+    }
+}
+
+pub fn DevServerState.set_initial_build(
+    mut st: DevServerState,
+    move units: Vec<light_cljs.dev_server_util.LoadUnit>,
+    move before_load: Vec<light_cljs.dev_build.DevHook>,
+    move after_load: Vec<light_cljs.dev_build.DevHook>,
+    dependents: bool
+) {
+    st.step = 0
+    st.diagnostics.clear()
+    st.has_bundle = false
+    st.bundle_bytes.clear()
+    st.units = move units
+    st.before_load = move before_load
+    st.after_load = move after_load
+    st.dependents = dependents
+}
+
+priv fn reqs_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn load_unit_clone(u: light_cljs.dev_server_util.LoadUnit) -> light_cljs.dev_server_util.LoadUnit {
+    let reqs: Vec<str> = Vec.with_capacity(u.reqs.len())
+    for i in 0..u.reqs.len() { reqs.push(u.reqs[i].clone()) }
+    light_cljs.dev_server_util.LoadUnit {
+        ns_name: u.ns_name.clone()
+        file: u.file.clone()
+        js: u.js.clone()
+        reqs: move reqs
+    }
+}
+
+priv fn changed_units(
+    prev: [light_cljs.dev_server_util.LoadUnit],
+    next: [light_cljs.dev_server_util.LoadUnit]
+) -> Vec<light_cljs.dev_server_util.LoadUnit> {
+    let out: Vec<light_cljs.dev_server_util.LoadUnit> = []
+    if prev.is_empty() {
+        for i in 0..next.len() { out.push(load_unit_clone(next[i])) }
+        return out
+    }
+    for i in 0..next.len() {
+        let nu = next[i]
+        let found_same = false
+        for j in 0..prev.len() {
+            let pu = prev[j]
+            if pu.ns_name == nu.ns_name {
+                if pu.js == nu.js && reqs_equal(pu.reqs.view_of(), nu.reqs.view_of()) {
+                    found_same = true
+                }
+                break
+            }
+        }
+        if !found_same {
+            out.push(load_unit_clone(nu))
+        }
+    }
+    if out.is_empty() {
+        for i in 0..next.len() { out.push(load_unit_clone(next[i])) }
+    }
+    out
+}
+
+pub fn DevServerState.publish_build(
+    mut st: DevServerState,
+    move units: Vec<light_cljs.dev_server_util.LoadUnit>,
+    move before_load: Vec<light_cljs.dev_build.DevHook>,
+    move after_load: Vec<light_cljs.dev_build.DevHook>,
+    dependents: bool
+) {
+    let delta = changed_units(st.units.view_of(), units.view_of())
+    st.step += 1
+    st.diagnostics.clear()
+    st.has_bundle = false
+    st.bundle_bytes.clear()
+    st.units = move units
+    st.before_load = move before_load
+    st.after_load = move after_load
+    st.dependents = dependents
+    let msg = load_message(st.step, LoadMsgFlags { replay: false, dependents: st.dependents }, delta.view_of(), st.before_load.view_of(), st.after_load.view_of())
+    push_event(mut st, light_cljs.dev_server_util.format_sse(msg))
+}
+
+pub fn DevServerState.publish_error(mut st: DevServerState, msg: str) {
+    let d = diagnostic_message(msg)
+    st.diagnostics.push(d.clone())
+    push_event(mut st, light_cljs.dev_server_util.format_sse(d))
+}
+
+pub struct HttpRequest {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub version: str
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+}
+
+priv fn find_sub_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || hay.len() < needle.len() { return .None }
+    let lim = hay.len() - needle.len()
+    for i in 0..=lim {
+        let ok = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { break false }
+        } else { true }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let sep: [u8] = "\r\n\r\n"
+    let hdr_end: Option<u64> = .None
+    loop {
+        if find_sub_bytes(buf.view_of(), sep) is .Some(pos) {
+            hdr_end = .Some(pos)
+            break
+        }
+        if buf.len() >= MAX_HEADER_BYTES { return .None }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { return .None }
+    }
+    let .Some(h_end) = hdr_end else { return .None }
+    let raw_bs = buf.view_of()
+    let hdr_text = (try std.text.from_utf8_slice(raw_bs[0..h_end])).ok() ?? ""
+    let lines = hdr_text.split("\r\n")
+    if lines.is_empty() { return .None }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 3 { return .None }
+    let method = req_parts[0].clone()
+    let target = req_parts[1].clone()
+    let version = req_parts[2].clone()
+    let (path, query) = match try target.find("?") {
+        .Ok(qpos) => (target[0..qpos].clone(), target[(qpos + 1)..target.len()].clone())
+        .Err(_) => (target.clone(), "")
+    }
+    let headers: Map<str, str> = Map.new()
+    for li in 1..lines.len() {
+        let ln = lines[li]
+        if ln.is_empty() { continue }
+        if (try ln.find(":")) is .Ok(cpos) {
+            let k = ascii_lower_str(ln[0..cpos].trim())
+            let v = ln[(cpos + 1)..ln.len()].trim()
+            headers.insert(move k, move v)
+        }
+    }
+    let content_len: u64 = match headers.get_view("content-length") {
+        .Some(v) => (try std.num.parse_u64(v.trim())).ok() ?? 0
+        .None => 0
+    }
+    if content_len > MAX_BODY_BYTES { return .None }
+    let body_start = h_end + 4
+    while buf.len() - body_start < content_len {
+        let rem = content_len - (buf.len() - body_start)
+        let chunk = if rem < 8192 { rem } else { 8192 }
+        let n = std.sys.Net.recv_upto(fd, mut buf, chunk) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { break }
+    }
+    let full = buf.view_of()
+    let take_len = if full.len() >= body_start + content_len { content_len } else if full.len() > body_start { full.len() - body_start } else { 0 }
+    let body: Vec<u8> = Vec.with_capacity(take_len)
+    for bi in 0..take_len {
+        body.push(full[body_start + bi])
+    }
+    .Some(HttpRequest {
+        method: move method
+        target: move target
+        path: move path
+        query: move query
+        version: move version
+        headers: move headers
+        body: move body
+    })
+}
+
+priv fn respond_with(
+    fd: std.os.Fd,
+    status: str,
+    headers: [(str, str)],
+    body: [u8],
+    head_only: bool
+) needs { std.sys.Net } {
+    let head = std.bytes.Bytes.new()
+    head.push_str("HTTP/1.1 $status\r\n")
+    for i in 0..headers.len() {
+        head.push_str("${headers[i].0}: ${headers[i].1}\r\n")
+    }
+    head.push_str("Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    std.sys.Net.send(fd, head.view_of()) catch { std.sys.IoError { .. } => return }
+    if !head_only && !body.is_empty() {
+        std.sys.Net.send(fd, body) catch { std.sys.IoError { .. } => return }
+    }
+}
+
+priv fn respond_text(fd: std.os.Fd, status: str, text: str) needs { std.sys.Net } {
+    let msg = "$text\n"
+    let bs: [u8] = msg
+    let hdrs: [(str, str)] = [("Content-Type", "text/plain; charset=utf-8")]
+    respond_with(fd, status, hdrs, bs, false)
+}
+
+priv fn respond_json(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    let bs: [u8] = body
+    let hdrs: [(str, str)] = [("Content-Type", "application/json; charset=utf-8")]
+    respond_with(fd, status, hdrs, bs, false)
+}
+
+priv fn send_bytes(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    ctype: str,
+    bytes: [u8],
+    head_only: bool
+) needs { std.sys.Net } {
+    let etag = etag_of(bytes)
+    let matched = match req.headers.get_view("if-none-match") {
+        .Some(h) => etag_matches(h, etag)
+        .None => false
+    }
+    let hdrs: [(str, str)] = [
+        ("Content-Type", ctype.clone())
+        ("ETag", etag)
+        ("Cache-Control", "no-cache")
+    ]
+    if matched {
+        respond_with(fd, "304 Not Modified", hdrs, [], head_only)
+    } else {
+        respond_with(fd, "200 OK", hdrs, bytes, head_only)
+    }
+}
+
+priv fn foreign_origin(req: HttpRequest) -> bool {
+    let .Some(origin) = req.headers.get_view("origin") else { return false }
+    let .Some(host) = req.headers.get_view("host") else { return true }
+    origin != "http://$host" && origin != "https://$host"
+}
+
+priv fn parse_expected_n(query: str) -> Option<u64> {
+    if query.is_empty() { return .None }
+    let pairs = query.split("&")
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        if p.starts_with("n=") {
+            return (try std.num.parse_u64(p[2..p.len()].clone())).ok()
+        }
+    }
+    .None
+}
+
+priv fn strip_sourcemap_comment(text: str) -> str {
+    let t = text.clone()
+    while t.ends_with("\n") { t = t[0..(t.len() - 1)].clone() }
+    let bs: [u8] = t
+    let nl: Option<u64> = .None
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == '\n' {
+            nl = .Some(i)
+            break
+        }
+    }
+    match nl {
+        .Some(at) => {
+            let tail = t[(at + 1)..t.len()].clone()
+            if tail.starts_with("//# sourceMappingURL=") { t[0..at].clone() } else { move t }
+        }
+        .None => {
+            if t.starts_with("//# sourceMappingURL=") { "" } else { move t }
+        }
+    }
+}
+
+priv fn handle_bundle(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    head_only: bool
+) needs { std.sys.Net, std.sys.Fs } {
+    let expected_n = parse_expected_n(req.query)
+    let (empty_or_mismatch, step, has_cached, cached_bytes, out_dir, unit_js): (bool, u64, bool, Vec<u8>, str, Vec<str>) = shared.with_mutex { mut st =>
+        if st.units.is_empty() {
+            (true, 0, false, [], "", [])
+        } else if expected_n is .Some(n) && st.units.len() + 2 != n {
+            (true, 0, false, [], "", [])
+        } else if st.has_bundle && st.bundle_step == st.step {
+            let copy: Vec<u8> = Vec.with_capacity(st.bundle_bytes.len())
+            for b in st.bundle_bytes { copy.push(b) }
+            (false, st.step, true, move copy, "", [])
+        } else {
+            let ujs: Vec<str> = Vec.with_capacity(st.units.len())
+            for i in 0..st.units.len() { ujs.push(st.units[i].js.clone()) }
+            (false, st.step, false, [], st.out_dir.clone(), move ujs)
+        }
+    }
+    if empty_or_mismatch {
+        respond_text(fd, "404 Not Found", "no dev bundle")
+        return
+    }
+    let bytes: Vec<u8> = if has_cached {
+        move cached_bytes
+    } else {
+        let rt_path = std.path.join_in(std.path.host_flavor(), out_dir, "runtime.js")
+        let cl_path = std.path.join_in(std.path.host_flavor(), out_dir, "client.js")
+        let rt_res = try std.sys.Fs.read(rt_path)
+        let .Ok(rt_bytes) = rt_res else {
+            respond_text(fd, "404 Not Found", "no runtime.js")
+            return
+        }
+        let cl_res = try std.sys.Fs.read(cl_path)
+        let .Ok(cl_bytes) = cl_res else {
+            respond_text(fd, "404 Not Found", "no client.js")
+            return
+        }
+        let out = std.bytes.Bytes.with_capacity(rt_bytes.len() + cl_bytes.len() + 4096)
+        out.push_bytes(rt_bytes)
+        out.push_byte('\n')
+        out.push_bytes(cl_bytes)
+        out.push_byte('\n')
+        for i in 0..unit_js.len() {
+            out.push_str(strip_sourcemap_comment(unit_js[i]))
+            out.push_byte('\n')
+        }
+        let combined = std.bytes.Bytes.into_vec(move out)
+        shared.with_mutex { mut st =>
+            if st.step == step {
+                let copy: Vec<u8> = Vec.with_capacity(combined.len())
+                for b in combined { copy.push(b) }
+                st.bundle_step = step
+                st.has_bundle = true
+                st.bundle_bytes = move copy
+            }
+        }
+        move combined
+    }
+    let etag = "\"bundle-$step-${bytes.len()}\""
+    let matched = match req.headers.get_view("if-none-match") {
+        .Some(h) => etag_matches(h, etag)
+        .None => false
+    }
+    let hdrs: [(str, str)] = [
+        ("Content-Type", "text/javascript; charset=utf-8")
+        ("ETag", etag)
+        ("Cache-Control", "no-cache")
+    ]
+    if matched {
+        respond_with(fd, "304 Not Modified", hdrs, [], head_only)
+    } else {
+        respond_with(fd, "200 OK", hdrs, bytes, head_only)
+    }
+}
+
+priv fn join_segments(base: str, segs: [str]) -> str {
+    let cur = base.clone()
+    let flavor = std.path.host_flavor()
+    for i in 0..segs.len() {
+        cur = std.path.join_in(flavor, cur, segs[i])
+    }
+    cur
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn resolve_file(
+    out_dir: str,
+    roots: [(str, Vec<str>)],
+    path: str
+) -> Option<str> needs { std.sys.Fs } {
+    let .Some(segs) = parse_segments(path) else { return .None }
+    let candidate = join_segments(out_dir, segs)
+    if is_regular_file(candidate) {
+        return .Some(move candidate)
+    }
+    for i in 0..roots.len() {
+        let root_dir = roots[i].0
+        let prefix = roots[i].1
+        if segs.len() > prefix.len() {
+            let match_pref = for j in 0..prefix.len() {
+                if segs[j] != prefix[j] { break false }
+            } else { true }
+            if match_pref {
+                let rest: Vec<str> = []
+                for j in prefix.len()..segs.len() { rest.push(segs[j].clone()) }
+                let rc = join_segments(root_dir, rest)
+                if is_regular_file(rc) {
+                    return .Some(move rc)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn handle_file(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    out_dir: str,
+    roots: [(str, Vec<str>)],
+    head_only: bool
+) needs { std.sys.Net, std.sys.Fs } {
+    if req.path == "/" || req.path == "/index.html" {
+        let idx = std.path.join_in(std.path.host_flavor(), out_dir, "index.html")
+        if is_regular_file(idx) {
+            match try std.sys.Fs.read(idx) {
+                .Ok(bs) => { send_bytes(fd, req, "text/html; charset=utf-8", bs, head_only); return }
+                .Err(_) => ()
+            }
+        }
+        let page_bs: [u8] = INDEX_PAGE
+        send_bytes(fd, req, "text/html; charset=utf-8", page_bs, head_only)
+        return
+    }
+    let .Some(found) = resolve_file(out_dir, roots, req.path) else {
+        respond_text(fd, "404 Not Found", "no file ${req.path}")
+        return
+    }
+    match try std.sys.Fs.read(found) {
+        .Ok(bs) => send_bytes(fd, req, content_type(found), bs, head_only)
+        .Err(_) => respond_text(fd, "404 Not Found", "no file ${req.path}")
+    }
+}
+
+priv fn handle_reply(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>
+) needs { std.sys.Net } {
+    let text = match try std.text.from_utf8_slice(req.body) {
+        .Ok(s) => move s
+        .Err(_) => { respond_text(fd, "400 Bad Request", "the reply is not UTF-8"); return }
+    }
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let root = match light_cljs.dev_json.parse(mut doc, text) {
+        .Ok(id) => id
+        .Err(e) => { respond_text(fd, "400 Bad Request", e); return }
+    }
+    if !(doc.nodes[root.index] is .Object(_)) {
+        respond_text(fd, "400 Bad Request", "the reply is a JSON object")
+        return
+    }
+    let id_str = match doc.get(root, "id") {
+        .Some(nid) => doc.as_str(nid) ?? ""
+        .None => ""
+    }
+    if !id_str.is_empty() {
+        shared.with_mutex { mut st =>
+            st.pending_replies.insert(move id_str, move text)
+        }
+    }
+    respond_with(fd, "204 No Content", [], [], false)
+}
+
+priv fn handle_repl_http(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    mut repl_opt: Option<light_cljs.repl_session.ReplSession>,
+    source_roots: [str]
+) needs { std.sys.Net, std.sys.Fs } {
+    if req.headers.contains("origin") {
+        respond_text(fd, "403 Forbidden", "the REPL endpoint answers REPL clients, not pages")
+        return
+    }
+    let is_json = match req.headers.get_view("content-type") {
+        .Some(ct) => ct.starts_with("application/json")
+        .None => false
+    }
+    if !is_json {
+        respond_text(fd, "415 Unsupported Media Type", "a REPL request is a JSON object sent as application/json")
+        return
+    }
+    let text = match try std.text.from_utf8_slice(req.body) {
+        .Ok(s) => move s
+        .Err(_) => { respond_text(fd, "400 Bad Request", "the request is not UTF-8"); return }
+    }
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let root = match light_cljs.dev_json.parse(mut doc, text) {
+        .Ok(id) => id
+        .Err(e) => { respond_text(fd, "400 Bad Request", e); return }
+    }
+    if !(doc.nodes[root.index] is .Object(_)) {
+        respond_text(fd, "400 Bad Request", "a REPL request is a JSON object")
+        return
+    }
+    let op = match doc.get(root, "op") {
+        .Some(oid) => doc.as_str(oid) ?? ""
+        .None => ""
+    }
+    if op == "open" {
+        let (sid, ns) = shared.with_mutex { mut st =>
+            let id = "s${st.next_session_id}"
+            st.next_session_id += 1
+            let entry_ns = if st.entry.is_empty() { "cljs.user" } else { st.entry.clone() }
+            st.repl_sessions.insert(id.clone(), entry_ns.clone())
+            (move id, move entry_ns)
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"session\":")
+        light_cljs.source_map.json_string_into(mut out, sid)
+        out.push_str(",\"namespace\":")
+        light_cljs.source_map.json_string_into(mut out, ns)
+        out.push_str(",\"builds\":[]}")
+        respond_json(fd, "200 OK", out.to_str() ?? "{}")
+        return
+    }
+    if op == "close" {
+        let sid = match doc.get(root, "session") {
+            .Some(sid_id) => doc.as_str(sid_id) ?? ""
+            .None => ""
+        }
+        shared.with_mutex { mut st =>
+            let _ = st.repl_sessions.remove(sid)
+        }
+        respond_json(fd, "200 OK", "{\"closed\":true}")
+        return
+    }
+    if op == "eval" {
+        let code_str = match doc.get(root, "code") {
+            .Some(cid) => doc.as_str(cid) ?? ""
+            .None => ""
+        }
+        if repl_opt.is_none() {
+            let eopts = light_cljs.eval_cli.EvalCliOptions.new(true)
+            match light_cljs.repl_session.ReplSession.new(eopts, source_roots) {
+                .Ok(rs) => repl_opt = .Some(move rs)
+                .Err(err) => {
+                    let out = std.bytes.Bytes.new()
+                    out.push_str("{\"error\":")
+                    light_cljs.source_map.json_string_into(mut out, err)
+                    out.push_byte('}')
+                    respond_json(fd, "200 OK", out.to_str() ?? "{}")
+                    return
+                }
+            }
+        }
+        match std.mem.replace(mut repl_opt, .None) {
+            .Some(rs) => {
+                let res = rs.eval_form_text("repl", code_str, 1, 1)
+                let out_txt = (try std.text.from_utf8_slice(res.stdout_bytes.view_of())).ok() ?? ""
+                let err_txt = (try std.text.from_utf8_slice(res.stderr_bytes.view_of())).ok() ?? ""
+                let out = std.bytes.Bytes.new()
+                if !res.ok {
+                    out.push_str("{\"error\":")
+                    light_cljs.source_map.json_string_into(mut out, res.error)
+                    out.push_str(",\"namespace\":")
+                    light_cljs.source_map.json_string_into(mut out, rs.ns)
+                    out.push_str(",\"out\":")
+                    light_cljs.source_map.json_string_into(mut out, out_txt)
+                    out.push_str(",\"err\":")
+                    light_cljs.source_map.json_string_into(mut out, err_txt)
+                    out.push_byte('}')
+                } else {
+                    out.push_str("{\"value\":")
+                    light_cljs.source_map.json_string_into(mut out, res.printed)
+                    out.push_str(",\"namespace\":")
+                    light_cljs.source_map.json_string_into(mut out, rs.ns)
+                    out.push_str(",\"out\":")
+                    light_cljs.source_map.json_string_into(mut out, out_txt)
+                    out.push_str(",\"err\":")
+                    light_cljs.source_map.json_string_into(mut out, err_txt)
+                    out.push_byte('}')
+                }
+                repl_opt = .Some(move rs)
+                respond_json(fd, "200 OK", out.to_str() ?? "{}")
+            }
+            .None => respond_text(fd, "503 Service Unavailable", "REPL unavailable")
+        }
+        return
+    }
+    respond_text(fd, "400 Bad Request", "unknown REPL op")
+}
+
+priv fn sse_stream_task(
+    fd_raw: i32,
+    move shared: std.sync.Shared<std.sync.Mutex<DevServerState>>
+) needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.os.from_raw(fd_raw)
+    let (stopped, first, cursor): (bool, str, u64) = shared.with_mutex { mut st =>
+        if st.stopped {
+            (true, "", 0u64)
+        } else {
+            let rid = st.next_runtime_id
+            st.next_runtime_id += 1
+            let buf = std.bytes.Bytes.new()
+            buf.push_str(light_cljs.dev_server_util.format_sse("{\"op\":\"hello\",\"runtime\":\"$rid\"}"))
+            if !st.units.is_empty() {
+                buf.push_str(light_cljs.dev_server_util.format_sse(
+                    load_message(st.step, LoadMsgFlags { replay: true, dependents: st.dependents }, st.units.view_of(), st.before_load.view_of(), st.after_load.view_of())
+                ))
+            }
+            for i in 0..st.diagnostics.len() {
+                buf.push_str(light_cljs.dev_server_util.format_sse(st.diagnostics[i]))
+            }
+            (false, buf.to_str() ?? "", st.next_seq)
+        }
+    }
+    if stopped {
+        respond_text(fd, "503 Service Unavailable", "the server stopped")
+        std.sys.Net.close_quiet(move fd)
+        std.sync.Shared.release_mutex(move shared)
+        return
+    }
+    let hdr_str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    let hdr_bs: [u8] = hdr_str
+    let first_bs: [u8] = first
+    let ok = true
+    std.sys.Net.send(fd, hdr_bs) catch { std.sys.IoError { .. } => ok = false }
+    if ok {
+        std.sys.Net.send(fd, first_bs) catch { std.sys.IoError { .. } => ok = false }
+    }
+    let idle_ticks: u64 = 0
+    while ok {
+        std.sys.Clock.sleep(std.time.Duration { ns: SSE_POLL_NS })
+        let (is_stop, outgoing, next_cur) = shared.with_mutex { mut st =>
+            if st.stopped {
+                (true, "", cursor)
+            } else {
+                let buf = std.bytes.Bytes.new()
+                let nc = cursor
+                for i in 0..st.events.len() {
+                    if st.events[i].0 >= cursor {
+                        buf.push_str(st.events[i].1)
+                        if st.events[i].0 >= nc { nc = st.events[i].0 + 1 }
+                    }
+                }
+                (false, buf.to_str() ?? "", nc)
+            }
+        }
+        if is_stop { break }
+        cursor = next_cur
+        if !outgoing.is_empty() {
+            idle_ticks = 0
+            let bs: [u8] = outgoing
+            std.sys.Net.send(fd, bs) catch { std.sys.IoError { .. } => ok = false }
+        } else {
+            idle_ticks += 1
+            if idle_ticks >= SSE_HEARTBEAT_TICKS {
+                idle_ticks = 0
+                let hb: [u8] = ": heartbeat\n\n"
+                std.sys.Net.send(fd, hb) catch { std.sys.IoError { .. } => ok = false }
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex(move shared)
+}
+
+pub fn handle_http_request(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    shared: view std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    mut repl_opt: Option<light_cljs.repl_session.ReplSession>,
+    source_roots: [str]
+) needs { std.sys.Net, std.sys.Fs } {
+    let (loopback_only, out_dir, roots_copy) = shared.with_mutex { mut st =>
+        let rs: Vec<(str, Vec<str>)> = Vec.with_capacity(st.roots.len())
+        for i in 0..st.roots.len() {
+            let pref: Vec<str> = Vec.with_capacity(st.roots[i].1.len())
+            for j in 0..st.roots[i].1.len() { pref.push(st.roots[i].1[j].clone()) }
+            rs.push((st.roots[i].0.clone(), move pref))
+        }
+        (st.loopback_only, st.out_dir.clone(), move rs)
+    }
+    if loopback_only {
+        if req.headers.get_view("host") is .Some(host) {
+            if !light_cljs.dev_server_util.loopback_host(host) {
+                respond_text(fd, "403 Forbidden", "non-loopback Host rejected")
+                return
+            }
+        }
+    }
+    let m = req.method
+    if !(m == "POST" && (req.path == "/repl" || req.path == "/reply")) && foreign_origin(req) {
+        respond_text(fd, "403 Forbidden", "cross-origin request rejected")
+        return
+    }
+    let head_only = m == "HEAD"
+    if (m == "GET" || m == "HEAD") && req.path == "/__light_bundle.js" {
+        handle_bundle(fd, req, shared, head_only)
+        return
+    }
+    if m == "POST" && req.path == "/reply" {
+        if foreign_origin(req) {
+            respond_text(fd, "403 Forbidden", "a reply comes from a page of the dev server")
+            return
+        }
+        handle_reply(fd, req, shared)
+        return
+    }
+    if m == "POST" && req.path == "/repl" {
+        handle_repl_http(fd, req, shared, mut repl_opt, source_roots)
+        return
+    }
+    if m == "GET" || m == "HEAD" {
+        handle_file(fd, req, out_dir, roots_copy, head_only)
+        return
+    }
+    if req.path == "/reply" {
+        respond_text(fd, "405 Method Not Allowed", "POST a reply")
+        return
+    }
+    if req.path == "/repl" {
+        respond_text(fd, "405 Method Not Allowed", "POST a REPL request")
+        return
+    }
+    respond_text(fd, "405 Method Not Allowed", "the dev server answers GET, HEAD, POST /reply and POST /repl")
+}
+
+pub fn parse_ipv4(host: str) -> Result<std.sys.Ipv4Addr, str> {
+    if host == "localhost" {
+        return .Ok(std.sys.Ipv4Addr.LOCALHOST)
+    }
+    match try std.sys.Ipv4Addr.parse(host) {
+        .Ok(ip) => .Ok(ip)
+        .Err(_) => .Err("invalid IPv4 host: $host")
+    }
+}
+
+pub fn bind_server(host: str, port: u16) -> Result<(i32, u16), str> needs { std.sys.Net } {
+    let ip = parse_ipv4(host)?
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot bind $host:$port: ${kind.message()}")
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("cannot read bound port: ${kind.message()}")
+        }
+    }
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("cannot set non-blocking mode: ${kind.message()}")
+        }
+    }
+    .Ok((std.os.into_raw(move listener), bound_port))
+}
+
+pub fn serve_loop(
+    listener_raw: i32,
+    move shared: std.sync.Shared<std.sync.Mutex<DevServerState>>,
+    source_roots: [str]
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let listener = std.os.from_raw(listener_raw)
+    let repl_opt: Option<light_cljs.repl_session.ReplSession> = .None
+    scope {
+        let sse_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            let is_stop = shared.with_mutex { mut st => st.stopped }
+            if is_stop { break }
+            match try std.sys.Net.accept(listener) {
+                .Ok(client) => {
+                    let nb_ok = true
+                    std.sys.Net.set_nonblocking(client, false) catch { std.sys.IoError { .. } => nb_ok = false }
+                    if !nb_ok {
+                        std.sys.Net.close_quiet(move client)
+                    } else {
+                        match read_http_request(client) {
+                            .Some(req) => {
+                                if req.method == "GET" && req.path == "/events" {
+                                    let raw_c = std.os.into_raw(move client)
+                                    let t = fork { sse_stream_task(raw_c, shared.share()) }
+                                    sse_tasks.push_linear(move t)
+                                } else {
+                                    handle_http_request(client, req, shared, mut repl_opt, source_roots)
+                                    std.sys.Net.close_quiet(move client)
+                                }
+                            }
+                            .None => {
+                                std.sys.Net.close_quiet(move client)
+                            }
+                        }
+                    }
+                }
+                .Err(std.sys.IoError { kind, .. }) => {
+                    if kind is .WouldBlock {
+                        std.sys.Clock.sleep(std.time.Duration { ns: 15000000 })
+                    } else {
+                        let stop_now = shared.with_mutex { mut st => st.stopped }
+                        if stop_now { break }
+                        std.sys.Clock.sleep(std.time.Duration { ns: 15000000 })
+                    }
+                }
+            }
+        }
+        std.Vec.drain_with(move sse_tasks) { move t =>
+            t.join_ok()
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move shared)
+}
