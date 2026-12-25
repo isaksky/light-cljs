@@ -73,7 +73,7 @@ fn an_earlier_units_error_wins_over_a_later_workers_that_failed_first() {
     let serial = same_at_one_and_four(&sources, "app.e", limited);
     let error = serial.output.unwrap_err();
     assert!(
-        error.contains("earlier failure") && error.contains("app/e.cljs:3:"),
+        error.contains("earlier failure") && error.replace('\\', "/").contains("app/e.cljs:3:"),
         "{error}"
     );
 }
@@ -272,7 +272,11 @@ fn the_memory_limit_is_one_budget_across_the_isolates() {
         let built = build_with(&sources, "app.h", slots, false, limited());
         assert!(built.output.is_ok(), "{slots} slots: {:?}", built.output);
         if slots == 4 {
-            assert_eq!(built.stats.deferred_units.worker_isolates, 3);
+            // All three workers have budget, but only workers that claim
+            // a unit need to start an isolate.
+            let units = &built.stats.deferred_units;
+            assert_eq!(units.pool_engine_workers, 3);
+            assert!((1..=3).contains(&units.worker_isolates), "{units:?}");
         }
     }
     // One that needs more than the whole limit fails at every slot count,
