@@ -4734,7 +4734,9 @@ fn watch_two_file_syntax_errors_recovery_and_ns_requires() {
         "{lines:#?}\n{step}"
     );
     assert!(
-        lines.iter().any(|l| l.contains("app/view.lcljs")),
+        lines
+            .iter()
+            .any(|l| l.replace('\\', "/").contains("app/view.lcljs")),
         "expected error naming app/view.lcljs, got {lines:#?}"
     );
     // Repair `.lcljs` half.

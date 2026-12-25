@@ -1560,7 +1560,9 @@ fn nrepl_in_ns_load_file_lookup_and_reload_for_two_file_namespaces() {
     fs::write(&late_cljc, "(ns app.late)\n(defn broken [\n").unwrap();
     let bad_cljc = client.eval(&session, "(require '[app.late :as late] :reload)", "");
     assert!(
-        bad_cljc.iter().any(|s| s.contains("app/late.cljc")),
+        bad_cljc
+            .iter()
+            .any(|s| s.replace('\\', "/").contains("app/late.cljc")),
         "expected nREPL error naming app/late.cljc, got {bad_cljc:#?}"
     );
     fs::write(
@@ -1571,7 +1573,9 @@ fn nrepl_in_ns_load_file_lookup_and_reload_for_two_file_namespaces() {
     fs::write(&late_lcljs, "(ns app.late)\n(defn val-l [\n").unwrap();
     let bad_lcljs = client.eval(&session, "(require '[app.late :as late] :reload)", "");
     assert!(
-        bad_lcljs.iter().any(|s| s.contains("app/late.lcljs")),
+        bad_lcljs
+            .iter()
+            .any(|s| s.replace('\\', "/").contains("app/late.lcljs")),
         "expected nREPL error naming app/late.lcljs, got {bad_lcljs:#?}"
     );
 }
