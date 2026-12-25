@@ -964,7 +964,11 @@ fn compiler_settings_reach_the_build_as_their_flags_do() {
     let warning = format!(
         "WARNING: {}:3:2: Use of undeclared Var app.broken/no-such-function [undeclared-var] \
          (bytes 18..34)",
-        project.join("src/app/broken.cljs").display()
+        project
+            .join("src")
+            .join("app")
+            .join("broken.cljs")
+            .display()
     );
     fails(&project, &["release", "broken"]);
     for args in [
@@ -981,10 +985,12 @@ fn compiler_settings_reach_the_build_as_their_flags_do() {
     // A macro limit: a merge's, then the flag over it.
     let limit = "{:compiler-options {:macro-memory-limit 1000}}";
     let stderr = fails(&project, &["compile", "app", "--config-merge", limit]);
-    assert!(
-        stderr.contains("JavaScript memory limit must be at least"),
-        "{stderr}"
-    );
+    let expected = if cfg!(light_bbp) {
+        "JavaScript session memory limit exhausted"
+    } else {
+        "JavaScript memory limit must be at least"
+    };
+    assert!(stderr.contains(expected), "{stderr}");
     succeeds(
         &project,
         &[
