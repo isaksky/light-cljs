@@ -1,0 +1,357 @@
+namespace light_cljs.dev_repl_util
+
+// Pure command recognition, EDN escaping, VLQ reverse Source Map v3 lookup,
+// and runtime stack mapping ported from `src/dev_repl.rs`.
+
+pub const LIGHT_DEV: [str; 5] = ["ref", "inspect", "runtimes", "select!", "repl"]
+
+@derive(Eq, Show)
+pub enum Command {
+    Runtimes
+    Select(Option<u64>)
+    Repl(str)
+}
+
+priv fn u16s_eq_ascii(units: [u16], s: str) -> bool {
+    let bs: [u8] = s
+    if units.len() != bs.len() { return false }
+    for i in 0..bs.len() {
+        if units[i] != bs[i].to_u16() { return false }
+    }
+    true
+}
+
+priv fn name_eq_strs(n: light_cljs.compiler_data.Name, ns_opt: Option<str>, nm: str) -> bool {
+    let ns_ok = match (n.ns, ns_opt) {
+        (.Some(a), .Some(b)) => u16s_eq_ascii(a, b)
+        (.None, .None) => true
+        _ => false
+    }
+    ns_ok && u16s_eq_ascii(n.name, nm)
+}
+
+pub fn command(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId) -> Option<Result<Command, str>> {
+    let children = match arena.entries[id.index].kind {
+        .List(cs) => cs
+        _ => return .None
+    }
+    if children.is_empty() { return .None }
+    let op_name = match arena.entries[children[0].index].kind {
+        .Symbol(nm) => nm
+        _ => return .None
+    }
+    if name_eq_strs(op_name, .Some("light.dev"), "runtimes") {
+        if children.len() == 1 {
+            return .Some(.Ok(.Runtimes))
+        }
+        return .Some(.Err("light.dev/runtimes takes no arguments"))
+    }
+    if name_eq_strs(op_name, .Some("light.dev"), "select!") {
+        if children.len() != 2 {
+            return .Some(.Err("light.dev/select! takes a runtime ID, as (light.dev/runtimes) lists them, or nil"))
+        }
+        let sel: Option<Option<u64>> = match arena.entries[children[1].index].kind {
+            .Nil => .Some(.None)
+            .Integer(v) => if v > 0 { .Some(.Some(v.to_u64())) } else { .None }
+            .Double(v) => {
+                if v >= 1.0f64 && v == v.floor() && v < 9000000000000000.0f64 {
+                    .Some(.Some(v.to_u64()))
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        return match sel {
+            .Some(s) => .Some(.Ok(.Select(s)))
+            .None => .Some(.Err("light.dev/select! takes a runtime ID, as (light.dev/runtimes) lists them, or nil"))
+        }
+    }
+    if name_eq_strs(op_name, .Some("light.dev"), "repl") {
+        if children.len() != 2 {
+            return .Some(.Err("light.dev/repl takes one build id, a keyword such as :app"))
+        }
+        return match arena.entries[children[1].index].kind {
+            .Keyword(kw) => {
+                if kw.ns.is_none() {
+                    .Some(.Ok(.Repl(light_cljs.compiler_data.utf16_to_utf8_lossy(kw.name))))
+                } else {
+                    .Some(.Err("light.dev/repl takes one build id, a keyword such as :app"))
+                }
+            }
+            _ => .Some(.Err("light.dev/repl takes one build id, a keyword such as :app"))
+        }
+    }
+    .None
+}
+
+pub struct SentUnit {
+    pub url: str
+    pub mapping: light_cljs.source_map.SourceMapping
+    pub file: str
+    pub text: str
+    pub start: u64
+}
+
+pub fn vlq(segment: str) -> Option<Vec<i64>> {
+    let fields: Vec<i64> = []
+    let value: i64 = 0
+    let shift: u64 = 0
+    let bs: [u8] = segment
+    for b in bs {
+        let digit: i64 = if b >= 'A' && b <= 'Z' {
+            (b - 'A').to_i64()
+        } else if b >= 'a' && b <= 'z' {
+            (b - 'a' + 26).to_i64()
+        } else if b >= '0' && b <= '9' {
+            (b - '0' + 52).to_i64()
+        } else if b == '+' {
+            62
+        } else if b == '/' {
+            63
+        } else {
+            return .None
+        }
+        if shift > 60 { return .None }
+        value += (digit & 31) << shift.to_i64()
+        if (digit & 32) == 0 {
+            let signed = if (value & 1) == 1 { -(value >> 1) } else { value >> 1 }
+            fields.push(signed)
+            value = 0
+            shift = 0
+        } else {
+            shift += 5
+        }
+    }
+    if shift == 0 && !fields.is_empty() { .Some(move fields) } else { .None }
+}
+
+pub fn lookup(mappings: str, line: u32, column: u32) -> Option<(u64, u32, u32)> {
+    let source: i64 = 0
+    let original_line: i64 = 0
+    let original_column: i64 = 0
+    let line_u = line.to_u64()
+    let col_i = column.to_i64()
+    let lines = mappings.split(";")
+    for index in 0..lines.len() {
+        let generated: i64 = 0
+        let found: Option<(i64, i64, i64)> = .None
+        let segs = lines[index].split(",")
+        for seg in segs {
+            if seg.is_empty() { continue }
+            let .Some(fields) = vlq(seg) else { return .None }
+            generated += fields[0]
+            let mapped = fields.len() >= 4
+            if mapped {
+                source += fields[1]
+                original_line += fields[2]
+                original_column += fields[3]
+            }
+            if index == line_u && generated <= col_i {
+                found = if mapped {
+                    .Some((source, original_line, original_column))
+                } else {
+                    .None
+                }
+            }
+        }
+        if index == line_u {
+            let .Some((s, l, c)) = found else { return .None }
+            if s < 0 || l < 0 || c < 0 || l > 4294967295 || c > 4294967295 {
+                return .None
+            }
+            return .Some((s.to_u64(), l.to_u32(), c.to_u32()))
+        }
+    }
+    .None
+}
+
+pub fn normalize_path(path: str) -> str {
+    let abs = path.starts_with("/")
+    let parts: Vec<str> = []
+    let segs = path.split("/")
+    for seg in segs {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() && parts[parts.len() - 1] != ".." {
+                let saved = parts.len() - 1
+                parts = parts.slice(0, saved)
+            } else if !abs {
+                parts.push("..")
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if abs { out.push_byte('/') }
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte('/') }
+        out.push_str(parts[i])
+    }
+    out.to_str() ?? path.clone()
+}
+
+priv fn map_unit(unit: SentUnit, line: u32, column: u32) -> Option<str> {
+    let byte = match unit.mapping.original(line, column) {
+        .Some((src, off)) => if src == 0 {
+            if off > unit.start { off } else { unit.start }
+        } else { unit.start }
+        .None => unit.start
+    }
+    let idx = light_cljs.parser.LineIndex.new(unit.text)
+    let .Some((l, c)) = idx.line_column(byte) else { return .None }
+    .Some("${unit.file}:$l:$c")
+}
+
+priv fn map_build_file(out_dir: str, name: str, line: u32, column: u32) -> Option<str> needs { std.sys.Fs } {
+    if name.starts_with(".") || name.contains("/") || name.contains("\\") || name.contains(":") {
+        return .None
+    }
+    let path = if out_dir.ends_with("/") { "$out_dir$name.map" } else { "$out_dir/$name.map" }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else { return .None }
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let root = match light_cljs.dev_json.parse(mut doc, text) {
+        .Ok(id) => id
+        .Err(_) => return .None
+    }
+    let .Some(m_id) = doc.get(root, "mappings") else { return .None }
+    let .Some(mappings) = doc.as_str(m_id) else { return .None }
+    let .Some((src_idx, orig_line, orig_col)) = lookup(mappings, line, column) else { return .None }
+    let .Some(s_id) = doc.get(root, "sources") else { return .None }
+    let url = match doc.nodes[s_id.index] {
+        .Array(items) => {
+            if src_idx >= items.len() { return .None }
+            let .Some(u) = doc.as_str(items[src_idx]) else { return .None }
+            u
+        }
+        _ => return .None
+    }
+    let joined = if out_dir.ends_with("/") { "$out_dir$url" } else { "$out_dir/$url" }
+    let norm = normalize_path(joined)
+    .Some("$norm:${orig_line + 1}:${orig_col + 1}")
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn parse_pos_u32(bs: [u8]) -> Option<u32> {
+    if bs.is_empty() { return .None }
+    let val: u64 = 0
+    for b in bs {
+        if !is_ascii_digit(b) { return .None }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 4294967295 { return .None }
+    }
+    if val == 0 { .None } else { .Some(val.to_u32()) }
+}
+
+priv fn find_js_colon(bs: [u8], from: u64) -> Option<u64> {
+    if bs.len() < 4 || from + 4 > bs.len() { return .None }
+    for i in from..(bs.len() - 3) {
+        if bs[i] == '.' && bs[i + 1] == 'j' && bs[i + 2] == 's' && bs[i + 3] == ':' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn map_line(line: str, units: [SentUnit], out_dir: str) -> (str, bool) needs { std.sys.Fs } {
+    let bs: [u8] = line
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let copied: u64 = 0
+    let repl = false
+    let search: u64 = 0
+    while find_js_colon(bs, search) is .Some(at) {
+        search = at + 1
+        if at < copied { continue }
+        let start: u64 = 0
+        let scan = at
+        while scan > 0 {
+            scan -= 1
+            let ch = bs[scan]
+            if ch == ' ' || ch == '(' || ch == '@' || ch == '\t' {
+                start = scan + 1
+                break
+            }
+        }
+        let name_start = start
+        let s2 = at
+        while s2 > start {
+            s2 -= 1
+            if bs[s2] == '/' {
+                name_start = s2 + 1
+                break
+            }
+        }
+        let name = (try std.text.from_utf8_slice(bs[name_start..(at + 3)])).ok() ?? ""
+        let l_start = at + 4
+        let l_end = l_start
+        while l_end < bs.len() && is_ascii_digit(bs[l_end]) { l_end += 1 }
+        if l_end >= bs.len() || bs[l_end] != ':' { continue }
+        let c_start = l_end + 1
+        let c_end = c_start
+        while c_end < bs.len() && is_ascii_digit(bs[c_end]) { c_end += 1 }
+        let .Some(row) = parse_pos_u32(bs[l_start..l_end]) else { continue }
+        let .Some(col) = parse_pos_u32(bs[c_start..c_end]) else { continue }
+        let end = c_end
+        let found_unit: Option<u64> = .None
+        let ui = units.len()
+        while ui > 0 {
+            ui -= 1
+            if units[ui].url == name {
+                found_unit = .Some(ui)
+                break
+            }
+        }
+        let mapped: Option<str> = match found_unit {
+            .Some(idx) => {
+                repl = true
+                map_unit(units[idx], row - 1, col - 1)
+            }
+            .None => map_build_file(out_dir, name, row - 1, col - 1)
+        }
+        if mapped is .Some(rep) {
+            out.push_bytes(bs[copied..start])
+            out.push_str(rep)
+            copied = end
+        }
+    }
+    out.push_bytes(bs[copied..bs.len()])
+    (out.to_str() ?? line.clone(), repl)
+}
+
+pub fn map_stack(stack: str, units: [SentUnit], out_dir: str) -> str needs { std.sys.Fs } {
+    let lines = stack.lines()
+    let mapped_lines: Vec<str> = []
+    let last_repl: Option<u64> = .None
+    for i in 0..lines.len() {
+        let (mapped, repl) = map_line(lines[i], units, out_dir)
+        if repl { last_repl = .Some(i) }
+        mapped_lines.push(move mapped)
+    }
+    let keep = match last_repl {
+        .Some(last) => last + 1
+        .None => mapped_lines.len()
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..keep {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(mapped_lines[i])
+    }
+    out.to_str() ?? stack.clone()
+}
+
+pub fn edn_string(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    let bs: [u8] = text
+    for b in bs {
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}

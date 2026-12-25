@@ -1,0 +1,692 @@
+namespace light_cljs.bbw1
+
+// Compact binary wire (BBW1) encoder and decoder ported from `src/goose/bbw1.rs`
+// and `src/host_evaluator.rs` (`Json` / `WireSlot` / `SHORT_UNITS`).
+// Flat arena representation avoids recursive enums and drop overhead.
+
+pub const TAG_NULL: u8 = 0
+pub const TAG_FALSE: u8 = 1
+pub const TAG_TRUE: u8 = 2
+pub const TAG_I32: u8 = 3
+pub const TAG_F64: u8 = 4
+pub const TAG_LATIN1: u8 = 5
+pub const TAG_UTF16: u8 = 6
+pub const TAG_TOKEN: u8 = 7
+pub const TAG_ARRAY: u8 = 8
+pub const TAG_LEAF_REF: u8 = 9
+
+pub const SNAP_LEAF_REF: u8 = 0
+pub const SNAP_NIL: u8 = 1
+pub const SNAP_FALSE: u8 = 2
+pub const SNAP_TRUE: u8 = 3
+pub const SNAP_NUMBER: u8 = 4
+pub const SNAP_STRING: u8 = 5
+pub const SNAP_KEYWORD: u8 = 6
+pub const SNAP_SYMBOL: u8 = 7
+pub const SNAP_LIST: u8 = 8
+pub const SNAP_VECTOR: u8 = 9
+pub const SNAP_MAP: u8 = 10
+pub const SNAP_SET: u8 = 11
+
+const MAX_DEPTH: u64 = 1024
+const SHORT_UNITS: u64 = 15
+
+@derive(Copy, Eq, Show)
+pub enum WireSlot {
+    Ordinary
+    SingleReply
+    MultiReply
+    Snapshots
+    Snapshot
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BbwId {
+    pub index: u64
+}
+
+pub enum BbwNode {
+    Null
+    Leaf(u32)
+    SnapshotScalar { id: u32, datum: light_cljs.compiler_data.DatumId }
+    Branch { kind: light_cljs.parser.CollectionKind, id: u32, items: Vec<BbwId> }
+    Boolean(bool)
+    Number(f64)
+    String(Vec<u16>)
+    Array(Vec<BbwId>)
+}
+
+pub struct BbwDoc {
+    pub nodes: Vec<BbwNode>
+    pub datums: light_cljs.compiler_data.DatumArena
+}
+
+pub fn BbwDoc.new() -> BbwDoc {
+    BbwDoc {
+        nodes: []
+        datums: light_cljs.compiler_data.DatumArena.new()
+    }
+}
+
+pub fn BbwDoc.push(mut doc: BbwDoc, move node: BbwNode) -> BbwId {
+    let id = BbwId { index: doc.nodes.len() }
+    doc.nodes.push(move node)
+    id
+}
+
+pub fn write_null(mut out: Vec<u8>) {
+    out.push(TAG_NULL)
+}
+
+pub fn write_bool(mut out: Vec<u8>, value: bool) {
+    out.push(if value { TAG_TRUE } else { TAG_FALSE })
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    let x = v.to_u64()
+    out.push((x & 255).to_u8())
+    out.push(((x >> 8) & 255).to_u8())
+    out.push(((x >> 16) & 255).to_u8())
+    out.push(((x >> 24) & 255).to_u8())
+}
+
+pub fn write_i32(mut out: Vec<u8>, value: i32) {
+    out.push(TAG_I32)
+    push_u32_le(mut out, (value.to_i64().to_u64() & 0xffffffff).to_u32())
+}
+
+pub fn write_f64(mut out: Vec<u8>, value: f64) {
+    if value >= -2147483648.0f64 && value <= 2147483647.0f64 {
+        let iv = value.to_i32()
+        let sign_pos = (value.to_bits() >> 63) == 0
+        if iv.to_f64() == value && (iv != 0 || sign_pos) {
+            write_i32(mut out, iv)
+            return
+        }
+    }
+    out.push(TAG_F64)
+    let bits = value.to_bits()
+    for i in 0..8u64 {
+        out.push(((bits >> (i * 8)) & 255).to_u8())
+    }
+}
+
+pub fn write_u64(mut out: Vec<u8>, value: u64) {
+    if value <= 2147483647 {
+        write_i32(mut out, value.to_i32())
+    } else {
+        write_f64(mut out, value.to_f64())
+    }
+}
+
+pub fn write_token(mut out: Vec<u8>, id: u32) {
+    out.push(TAG_TOKEN)
+    push_u32_le(mut out, id)
+}
+
+pub fn write_array_head(mut out: Vec<u8>, len: u64) {
+    out.push(TAG_ARRAY)
+    push_u32_le(mut out, (len & 0xffffffff).to_u32())
+}
+
+pub fn begin_array(mut out: Vec<u8>) -> u64 {
+    out.push(TAG_ARRAY)
+    let pos = out.len()
+    push_u32_le(mut out, 0)
+    pos
+}
+
+pub fn finish_array(mut out: Vec<u8>, pos: u64, count: u32) {
+    let x = count.to_u64()
+    out[pos] = (x & 255).to_u8()
+    out[pos + 1] = ((x >> 8) & 255).to_u8()
+    out[pos + 2] = ((x >> 16) & 255).to_u8()
+    out[pos + 3] = ((x >> 24) & 255).to_u8()
+}
+
+pub fn write_str(mut out: Vec<u8>, text: str) {
+    let bytes: [u8] = text
+    let is_ascii = for b in bytes {
+        if b > 127 { break false }
+    } else { true }
+    if is_ascii {
+        out.push(TAG_LATIN1)
+        push_u32_le(mut out, (bytes.len() & 0xffffffff).to_u32())
+        for b in bytes { out.push(b) }
+        return
+    }
+    let all_latin1 = for ch in text.chars() {
+        if ch > 255 { break false }
+    } else { true }
+    if all_latin1 {
+        out.push(TAG_LATIN1)
+        let pos = out.len()
+        push_u32_le(mut out, 0)
+        let start = out.len()
+        for ch in text.chars() { out.push(ch.to_u8()) }
+        finish_array(mut out, pos, ((out.len() - start) & 0xffffffff).to_u32())
+        return
+    }
+    out.push(TAG_UTF16)
+    let pos = out.len()
+    push_u32_le(mut out, 0)
+    let count: u32 = 0
+    for ch in text.chars() {
+        if ch <= 0xffff {
+            out.push((ch & 255).to_u8())
+            out.push(((ch >> 8) & 255).to_u8())
+            count += 1
+        } else {
+            let v = ch - 0x10000
+            let hi = 0xd800 + (v >> 10)
+            let lo = 0xdc00 + (v & 0x3ff)
+            out.push((hi & 255).to_u8())
+            out.push(((hi >> 8) & 255).to_u8())
+            out.push((lo & 255).to_u8())
+            out.push(((lo >> 8) & 255).to_u8())
+            count += 2
+        }
+    }
+    finish_array(mut out, pos, count)
+}
+
+pub fn write_utf16(mut out: Vec<u8>, units: [u16]) {
+    let all_latin1 = for u in units {
+        if u > 255 { break false }
+    } else { true }
+    if all_latin1 {
+        out.push(TAG_LATIN1)
+        push_u32_le(mut out, (units.len() & 0xffffffff).to_u32())
+        out.reserve(units.len())
+        for u in units { out.push(u.to_u8()) }
+    } else {
+        out.push(TAG_UTF16)
+        push_u32_le(mut out, (units.len() & 0xffffffff).to_u32())
+        out.reserve(units.len() * 2)
+        for u in units {
+            let x = u.to_u64()
+            out.push((x & 255).to_u8())
+            out.push(((x >> 8) & 255).to_u8())
+        }
+    }
+}
+
+pub fn write_json(mut out: Vec<u8>, jdoc: light_cljs.dev_json.JsonDoc, id: light_cljs.dev_json.JsonId) -> Result<(), str> {
+    match jdoc.nodes[id.index] {
+        .Null => write_null(mut out)
+        .Bool(b) => write_bool(mut out, b)
+        .Number(n) => write_f64(mut out, n)
+        .String(s) => write_str(mut out, s)
+        .Array(items) => {
+            write_array_head(mut out, items.len())
+            for item in items {
+                match write_json(mut out, jdoc, item) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+        .Object(_) => return .Err("unexpected object in BBW1 request")
+    }
+    .Ok(())
+}
+
+pub fn json_str_to_bin(text: str) -> Result<Vec<u8>, str> {
+    let jdoc = light_cljs.dev_json.JsonDoc.new()
+    let root = match light_cljs.dev_json.parse(mut jdoc, text) {
+        .Ok(id) => id
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    match write_json(mut out, jdoc, root) {
+        .Ok(()) => .Ok(move out)
+        .Err(e) => .Err(e)
+    }
+}
+
+@derive(Copy)
+priv struct BinParser {
+    at: u64
+    references: bool
+    snapshots: bool
+    previous: u32
+}
+
+priv struct Container {
+    is_branch: bool
+    kind: light_cljs.parser.CollectionKind
+    id: u32
+    slot: WireSlot
+    remaining: u64
+    items: Vec<BbwId>
+}
+
+priv fn fail_at(p: BinParser) -> str {
+    "invalid BBW1 answer at byte ${p.at}"
+}
+
+priv fn read_u8(mut p: BinParser, bytes: [u8]) -> Result<u8, str> {
+    if p.at >= bytes.len() {
+        return .Err(fail_at(p))
+    }
+    let b = bytes[p.at]
+    p.at += 1
+    .Ok(b)
+}
+
+priv fn read_u32(mut p: BinParser, bytes: [u8]) -> Result<u32, str> {
+    if p.at > std.u64.MAX - 4 {
+        return .Err("BBW1 overflow")
+    }
+    let end = p.at + 4
+    if end > bytes.len() {
+        return .Err(fail_at(p))
+    }
+    let b0 = bytes[p.at].to_u64()
+    let b1 = bytes[p.at + 1].to_u64()
+    let b2 = bytes[p.at + 2].to_u64()
+    let b3 = bytes[p.at + 3].to_u64()
+    p.at = end
+    .Ok((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_u32())
+}
+
+priv fn read_i32(mut p: BinParser, bytes: [u8]) -> Result<i32, str> {
+    match read_u32(mut p, bytes) {
+        .Ok(u) => .Ok(u.to_i32())
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn read_f64(mut p: BinParser, bytes: [u8]) -> Result<f64, str> {
+    if p.at > std.u64.MAX - 8 {
+        return .Err("BBW1 overflow")
+    }
+    let end = p.at + 8
+    if end > bytes.len() {
+        return .Err(fail_at(p))
+    }
+    let bits: u64 = 0
+    for i in 0..8u64 {
+        bits |= bytes[p.at + i].to_u64() << (i * 8)
+    }
+    p.at = end
+    .Ok(std.f64.from_bits(bits))
+}
+
+priv fn read_latin1(mut p: BinParser, bytes: [u8]) -> Result<Vec<u16>, str> {
+    let len = match read_u32(mut p, bytes) {
+        .Ok(n) => n.to_u64()
+        .Err(e) => return .Err(e)
+    }
+    if p.at > std.u64.MAX - len {
+        return .Err("BBW1 overflow")
+    }
+    let end = p.at + len
+    if end > bytes.len() {
+        return .Err(fail_at(p))
+    }
+    let units: Vec<u16> = Vec.with_capacity(len)
+    for i in p.at..end {
+        units.push(bytes[i].to_u16())
+    }
+    p.at = end
+    .Ok(move units)
+}
+
+priv fn read_utf16(mut p: BinParser, bytes: [u8]) -> Result<Vec<u16>, str> {
+    let count = match read_u32(mut p, bytes) {
+        .Ok(n) => n.to_u64()
+        .Err(e) => return .Err(e)
+    }
+    if count > std.u64.MAX / 2 {
+        return .Err("BBW1 overflow")
+    }
+    let byte_len = count * 2
+    if p.at > std.u64.MAX - byte_len {
+        return .Err("BBW1 overflow")
+    }
+    let end = p.at + byte_len
+    if end > bytes.len() {
+        return .Err(fail_at(p))
+    }
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        let base = p.at + i * 2
+        let lo = bytes[base].to_u16()
+        let hi = bytes[base + 1].to_u16()
+        units.push(lo | (hi << 8))
+    }
+    p.at = end
+    .Ok(move units)
+}
+
+priv fn read_string_value(mut p: BinParser, bytes: [u8]) -> Result<Vec<u16>, str> {
+    let tag = match read_u8(mut p, bytes) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    if tag == TAG_LATIN1 { return read_latin1(mut p, bytes) }
+    if tag == TAG_UTF16 { return read_utf16(mut p, bytes) }
+    .Err(fail_at(p))
+}
+
+priv fn read_opt_string_value(mut p: BinParser, bytes: [u8]) -> Result<Option<Vec<u16>>, str> {
+    let tag = match read_u8(mut p, bytes) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    if tag == TAG_NULL { return .Ok(.None) }
+    if tag == TAG_LATIN1 {
+        return match read_latin1(mut p, bytes) {
+            .Ok(u) => .Ok(.Some(move u))
+            .Err(e) => .Err(e)
+        }
+    }
+    if tag == TAG_UTF16 {
+        return match read_utf16(mut p, bytes) {
+            .Ok(u) => .Ok(.Some(move u))
+            .Err(e) => .Err(e)
+        }
+    }
+    .Err(fail_at(p))
+}
+
+priv fn read_number_value(mut p: BinParser, bytes: [u8]) -> Result<f64, str> {
+    let tag = match read_u8(mut p, bytes) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    if tag == TAG_I32 {
+        return match read_i32(mut p, bytes) {
+            .Ok(n) => .Ok(n.to_f64())
+            .Err(e) => .Err(e)
+        }
+    }
+    if tag == TAG_F64 { return read_f64(mut p, bytes) }
+    .Err(fail_at(p))
+}
+
+priv fn str_to_u16_vec(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    let bs: [u8] = s
+    for b in bs { out.push(b.to_u16()) }
+    move out
+}
+
+priv fn make_desc_array(mut doc: BbwDoc, tag: str, id: u32, a: BbwId, b: BbwId) -> BbwId {
+    let tag_id = doc.push(.String(str_to_u16_vec(tag)))
+    let tok_id = if id == 0 {
+        doc.push(.Null)
+    } else {
+        doc.push(.Number(id.to_f64()))
+    }
+    let null_id = doc.push(.Null)
+    doc.push(.Array([tag_id, tok_id, null_id, a, b]))
+}
+
+priv fn snapshot_scalar(mut p: BinParser, mut doc: BbwDoc, bytes: [u8], id: u32, code: u8, slot: WireSlot) -> Result<BbwId, str> {
+    if code == SNAP_LEAF_REF && id != 0 {
+        return .Ok(doc.push(.Leaf(id)))
+    }
+    let is_snap = slot is .Snapshot
+    if code == SNAP_NIL {
+        if is_snap {
+            let d = doc.datums.nil()
+            return .Ok(doc.push(.SnapshotScalar { id, datum: d }))
+        }
+        let a = doc.push(.Null)
+        let b = doc.push(.Null)
+        return .Ok(make_desc_array(mut doc, "nil", id, a, b))
+    }
+    if code == SNAP_FALSE || code == SNAP_TRUE {
+        let bv = code == SNAP_TRUE
+        if is_snap {
+            let d = doc.datums.boolean(bv)
+            return .Ok(doc.push(.SnapshotScalar { id, datum: d }))
+        }
+        let a = doc.push(.Boolean(bv))
+        let b = doc.push(.Null)
+        return .Ok(make_desc_array(mut doc, "bool", id, a, b))
+    }
+    if code == SNAP_NUMBER {
+        let n = match read_number_value(mut p, bytes) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if is_snap {
+            let d = doc.datums.double(n)
+            return .Ok(doc.push(.SnapshotScalar { id, datum: d }))
+        }
+        let a = doc.push(.Number(n))
+        let b = doc.push(.Null)
+        return .Ok(make_desc_array(mut doc, "number", id, a, b))
+    }
+    if code == SNAP_STRING {
+        let u = match read_string_value(mut p, bytes) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if is_snap && u.len() <= SHORT_UNITS {
+            let d = doc.datums.string(move u)
+            return .Ok(doc.push(.SnapshotScalar { id, datum: d }))
+        }
+        let a = doc.push(.String(move u))
+        let b = doc.push(.Null)
+        return .Ok(make_desc_array(mut doc, "string", id, a, b))
+    }
+    if code == SNAP_KEYWORD || code == SNAP_SYMBOL {
+        let ns_opt = match read_opt_string_value(mut p, bytes) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let nm = match read_string_value(mut p, bytes) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let ns_short = match ns_opt {
+            .Some(u) => u.len() <= SHORT_UNITS
+            .None => true
+        }
+        if is_snap && ns_short && nm.len() <= SHORT_UNITS {
+            let name = light_cljs.compiler_data.Name.from_utf16(move ns_opt, move nm)
+            let d = if code == SNAP_SYMBOL {
+                doc.datums.symbol(move name)
+            } else {
+                doc.datums.keyword(move name)
+            }
+            return .Ok(doc.push(.SnapshotScalar { id, datum: d }))
+        }
+        let a = match ns_opt {
+            .Some(u) => doc.push(.String(move u))
+            .None => doc.push(.Null)
+        }
+        let b = doc.push(.String(move nm))
+        let tag = if code == SNAP_SYMBOL { "symbol" } else { "keyword" }
+        return .Ok(make_desc_array(mut doc, tag, id, a, b))
+    }
+    .Err(fail_at(p))
+}
+
+pub fn parse(mut doc: BbwDoc, bytes: [u8]) -> Result<BbwId, str> {
+    parse_wire(mut doc, bytes, false, .Ordinary)
+}
+
+pub fn parse_wire(mut doc: BbwDoc, bytes: [u8], references: bool, initial_slot: WireSlot) -> Result<BbwId, str> {
+    let p = BinParser {
+        at: 0
+        references
+        snapshots: !(initial_slot is .Ordinary)
+        previous: 0
+    }
+    let stack: Vec<Container> = []
+    let slot = initial_slot
+    loop {
+        if stack.len() > MAX_DEPTH {
+            return .Err(fail_at(p))
+        }
+        let tag = match read_u8(mut p, bytes) {
+            .Ok(t) => t
+            .Err(e) => return .Err(e)
+        }
+        let produced: Option<BbwId> = if tag == TAG_NULL {
+            .Some(doc.push(.Null))
+        } else if tag == TAG_FALSE {
+            .Some(doc.push(.Boolean(false)))
+        } else if tag == TAG_TRUE {
+            .Some(doc.push(.Boolean(true)))
+        } else if tag == TAG_I32 {
+            match read_i32(mut p, bytes) {
+                .Ok(n) => .Some(doc.push(.Number(n.to_f64())))
+                .Err(e) => return .Err(e)
+            }
+        } else if tag == TAG_F64 {
+            match read_f64(mut p, bytes) {
+                .Ok(n) => .Some(doc.push(.Number(n)))
+                .Err(e) => return .Err(e)
+            }
+        } else if tag == TAG_LATIN1 {
+            match read_latin1(mut p, bytes) {
+                .Ok(u) => .Some(doc.push(.String(move u)))
+                .Err(e) => return .Err(e)
+            }
+        } else if tag == TAG_UTF16 {
+            match read_utf16(mut p, bytes) {
+                .Ok(u) => .Some(doc.push(.String(move u)))
+                .Err(e) => return .Err(e)
+            }
+        } else if tag == TAG_TOKEN {
+            match read_u32(mut p, bytes) {
+                .Ok(id) => {
+                    if id == 0 { return .Err(fail_at(p)) }
+                    .Some(doc.push(.Number(id.to_f64())))
+                }
+                .Err(e) => return .Err(e)
+            }
+        } else if tag == TAG_LEAF_REF && p.references {
+            match read_u32(mut p, bytes) {
+                .Ok(id) => {
+                    if id == 0 { return .Err(fail_at(p)) }
+                    .Some(doc.push(.Leaf(id)))
+                }
+                .Err(e) => return .Err(e)
+            }
+        } else if tag == TAG_ARRAY {
+            let count = match read_u32(mut p, bytes) {
+                .Ok(n) => n.to_u64()
+                .Err(e) => return .Err(e)
+            }
+            if count > bytes.len() - p.at {
+                return .Err(fail_at(p))
+            }
+            if count == 0 {
+                .Some(doc.push(.Array([])))
+            } else {
+                stack.push(Container {
+                    is_branch: false
+                    kind: .List
+                    id: 0
+                    slot
+                    remaining: count
+                    items: Vec.with_capacity(count)
+                })
+                slot = match slot {
+                    .Snapshots => .Snapshot
+                    _ => .Ordinary
+                }
+                .None
+            }
+        } else if p.snapshots && ((tag & 0xf0) == 0x10 || (tag & 0xf0) == 0x20 || (tag & 0xf0) == 0x30) {
+            let hi = tag & 0xf0
+            let id: u32 = if hi == 0x10 {
+                if p.previous == 4294967295 { return .Err(fail_at(p)) }
+                let next = p.previous + 1
+                p.previous = next
+                next
+            } else if hi == 0x20 {
+                0
+            } else {
+                match read_u32(mut p, bytes) {
+                    .Ok(explicit) => {
+                        if explicit == 0 { return .Err(fail_at(p)) }
+                        p.previous = explicit
+                        explicit
+                    }
+                    .Err(e) => return .Err(e)
+                }
+            }
+            let code = tag & 0x0f
+            let kind_opt: Option<light_cljs.parser.CollectionKind> = match code {
+                8 => .Some(.List)
+                9 => .Some(.Vector)
+                10 => .Some(.Map)
+                11 => .Some(.Set)
+                _ => .None
+            }
+            match kind_opt {
+                .Some(kind) => {
+                    let count = match read_u32(mut p, bytes) {
+                        .Ok(n) => n.to_u64()
+                        .Err(e) => return .Err(e)
+                    }
+                    if count > bytes.len() - p.at {
+                        return .Err(fail_at(p))
+                    }
+                    if count == 0 {
+                        .Some(doc.push(.Branch { kind, id, items: [] }))
+                    } else {
+                        stack.push(Container {
+                            is_branch: true
+                            kind
+                            id
+                            slot
+                            remaining: count
+                            items: Vec.with_capacity(count)
+                        })
+                        slot = .Snapshot
+                        .None
+                    }
+                }
+                .None => {
+                    match snapshot_scalar(mut p, mut doc, bytes, id, code, slot) {
+                        .Ok(node_id) => .Some(node_id)
+                        .Err(e) => return .Err(e)
+                    }
+                }
+            }
+        } else {
+            return .Err(fail_at(p))
+        }
+        let .Some(val) = produced else { continue }
+        loop {
+            if stack.is_empty() {
+                if p.at != bytes.len() {
+                    return .Err("invalid BBW1 answer: trailing bytes")
+                }
+                return .Ok(val)
+            }
+            let top_idx = stack.len() - 1
+            stack[top_idx].items.push(val)
+            stack[top_idx].remaining -= 1
+            if stack[top_idx].remaining > 0 {
+                if stack[top_idx].is_branch {
+                    slot = .Snapshot
+                } else {
+                    let next_idx = stack[top_idx].items.len()
+                    slot = match stack[top_idx].slot {
+                        .Snapshots => .Snapshot
+                        .SingleReply => if next_idx == 1 { .Snapshot } else { .Ordinary }
+                        .MultiReply => if next_idx == 1 { .Snapshots } else { .Ordinary }
+                        _ => .Ordinary
+                    }
+                }
+                break
+            }
+            let done = stack.pop() catch { std.NotFound { .. } => return .Err(fail_at(p)) }
+            val = if done.is_branch {
+                doc.push(.Branch { kind: done.kind, id: done.id, items: move done.items })
+            } else {
+                doc.push(.Array(move done.items))
+            }
+        }
+    }
+}

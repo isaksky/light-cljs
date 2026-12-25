@@ -1,0 +1,167 @@
+namespace light_cljs.stage6m_cli
+
+@overflow(wrap)
+priv fn add_wrap(a: u64, b: u64) -> u64 { a + b }
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn cmd_smoke() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+
+    // BBW1 smoke
+    let b: Vec<u8> = []
+    light_cljs.bbw1.write_array_head(mut b, 5)
+    light_cljs.bbw1.write_null(mut b)
+    light_cljs.bbw1.write_bool(mut b, false)
+    light_cljs.bbw1.write_f64(mut b, -0.0f64)
+    light_cljs.bbw1.write_str(mut b, "café 😀")
+    light_cljs.bbw1.write_token(mut b, 9)
+    let u16_buf: Vec<u8> = []
+    light_cljs.bbw1.write_utf16(mut u16_buf, [65, 66])
+    light_cljs.bbw1.write_u64(mut u16_buf, 3000000000)
+    let jbin = light_cljs.bbw1.json_str_to_bin("[1,\"hi\",true]")
+    let doc = light_cljs.bbw1.BbwDoc.new()
+    let rt = match light_cljs.bbw1.parse(mut doc, b) {
+        .Ok(id) => doc.nodes[id.index] is .Array(_) && jbin.is_ok()
+        .Err(_) => false
+    }
+    let neg0 = if b[7] == light_cljs.bbw1.TAG_F64 { true } else { false }
+    let utf16_ok = u16_buf.len() == 16 && u16_buf[0] == light_cljs.bbw1.TAG_LATIN1
+    let tok_ok = doc.nodes.len() > 5
+    let leaf_res = light_cljs.bbw1.parse_wire(mut doc, [0x09, 3, 0, 0, 0], true, .Ordinary)
+    let leaf_ok = match leaf_res {
+        .Ok(id) => doc.nodes[id.index] is .Leaf(3)
+        .Err(_) => false
+    }
+    // Snapshot branch [vector id=1, elem int 7]
+    let snap_bytes: Vec<u8> = [0x19, 1, 0, 0, 0, 0x14, 0x03, 7, 0, 0, 0]
+    let snap_res = light_cljs.bbw1.parse_wire(mut doc, snap_bytes, false, .Snapshot)
+    let snap_ok = match snap_res {
+        .Ok(id) => doc.nodes[id.index] is .Branch { .. }
+        .Err(_) => false
+    }
+    let errs_ok = light_cljs.bbw1.parse(mut doc, [0x07, 0, 0, 0, 0]).is_err()
+        && light_cljs.bbw1.parse(mut doc, [0x00, 0x00]).is_err()
+        && light_cljs.bbw1.parse(mut doc, [0x09, 1, 0, 0, 0]).is_err()
+    out.push_str("bbw1 rt=$rt neg0=$neg0 utf16=$utf16_ok tok=$tok_ok leaf=$leaf_ok snap=$snap_ok errs=$errs_ok\n")
+
+    // dev_repl_util smoke
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let s1 = arena.symbol(light_cljs.compiler_data.Name.new(.Some("light.dev"), "runtimes"))
+    let f1 = arena.list([s1])
+    let s2 = arena.symbol(light_cljs.compiler_data.Name.new(.Some("light.dev"), "select!"))
+    let n2 = arena.integer(4)
+    let f2 = arena.list([s2, n2])
+    let cmd_ok = light_cljs.dev_repl_util.command(arena, f1) == .Some(.Ok(.Runtimes))
+        && light_cljs.dev_repl_util.command(arena, f2) == .Some(.Ok(.Select(.Some(4))))
+    let vlq_ok = light_cljs.dev_repl_util.vlq("SAAQ") == .Some([9, 0, 0, 8])
+    let lk_ok = light_cljs.dev_repl_util.lookup("AAAA,IACE;EAAI", 1, 5) == .Some((0, 1, 6))
+    let eb = std.bytes.Bytes.new()
+    light_cljs.dev_repl_util.edn_string(mut eb, "a\"b\\c\n")
+    let edn_ok = (eb.to_str() ?? "") == "\"a\\\"b\\\\c\\n\""
+    let norm_ok = light_cljs.dev_repl_util.normalize_path("/a/dev/../src/./b.cljs") == "/a/src/b.cljs"
+    let stk = "Error: x\n    at f (http://127.0.0.1:1/runtime.js:3:4)\n    at x.js:1"
+    let stack_ok = light_cljs.dev_repl_util.map_stack(stk, [], "/nonexistent") == stk
+    let mapfile_ok = provide { std.sys.MemFs } {
+        let map_json = "{\"version\":3,\"sources\":[\"../src/app.cljs\"],\"mappings\":\"AAAA,IACE\"}"
+        let _mk: Option<()> = try std.sys.Fs.make_dir_all("/out")
+        let wrote = match try std.sys.write_text("/out/app.js.map", map_json) {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+        let mapped = light_cljs.dev_repl_util.map_stack("    at fn (http://127.0.0.1:1/app.js:1:5)", [], "/out")
+        wrote && mapped == "    at fn (/src/app.cljs:2:3)"
+    }
+    out.push_str("dev_repl cmd=$cmd_ok vlq=$vlq_ok lookup=$lk_ok edn=$edn_ok norm=$norm_ok stack=$stack_ok mapfile=$mapfile_ok\n")
+
+    // eval_cli smoke
+    let e1 = light_cljs.eval_cli.parse_args(false, ["-e", "1", "-e", "2", "a", "--", "--b"])
+    let e_ok = match e1 {
+        .Ok(.Some(o)) => o.input == .Text("1\n2") && o.arguments == ["a", "--b"]
+        _ => false
+    }
+    let ret_ok = light_cljs.eval_cli.parse_args(false, ["--fuel", "1"]).is_err()
+        && light_cljs.eval_cli.parse_args(false, ["--eval", "1"]).is_err()
+    let repl_ok = light_cljs.eval_cli.parse_args(true, ["--help"]) is .Ok(.None)
+        && light_cljs.eval_cli.parse_args(true, ["file.cljs"]).is_err()
+    out.push_str("eval_cli ok=$e_ok retired=$ret_ok repl=$repl_ok\n")
+    write_stdout(out)
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let payload: Vec<u8> = []
+    let pos = light_cljs.bbw1.begin_array(mut payload)
+    light_cljs.bbw1.write_null(mut payload)
+    light_cljs.bbw1.write_bool(mut payload, true)
+    light_cljs.bbw1.write_i32(mut payload, 42)
+    light_cljs.bbw1.write_f64(mut payload, 3.14f64)
+    light_cljs.bbw1.write_str(mut payload, "hello world")
+    light_cljs.bbw1.finish_array(mut payload, pos, 5)
+
+    let best_b: u64 = std.u64.MAX
+    let chk_b: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let acc: u64 = 0
+        for _ in 0..2000u64 {
+            let doc = light_cljs.bbw1.BbwDoc.new()
+            if light_cljs.bbw1.parse(mut doc, payload) is .Ok(_) {
+                acc = add_wrap(acc, doc.nodes.len())
+            }
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk_b = acc
+        if dt < best_b { best_b = dt }
+    }
+
+    let mappings = "AAAA,IACE,QAAQ,MACR;EAAI,KAAK,MAAM"
+    let best_r: u64 = std.u64.MAX
+    let chk_r: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let acc: u64 = 0
+        for _ in 0..2000u64 {
+            if light_cljs.dev_repl_util.lookup(mappings, 1, 5) is .Some((_, l, c)) {
+                acc = add_wrap(acc, l.to_u64() + c.to_u64())
+            }
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk_r = acc
+        if dt < best_r { best_r = dt }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("bench bbw1-roundtrip ms=")
+    push_ms(mut out, best_b)
+    out.push_str(" checksum=$chk_b\n")
+    out.push_str("bench dev-repl-map-stack ms=")
+    push_ms(mut out, best_r)
+    out.push_str(" checksum=$chk_r\n")
+    write_stdout(out)
+}
+
+pub fn run_stage6m_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let cmd = args[0].clone()
+    if cmd == "stage6m-smoke" { return cmd_smoke() }
+    if cmd == "stage6m-bench" { return cmd_bench() }
+    std.sys.Stdio.eprintln("unknown stage6m command: $cmd")
+    2
+}

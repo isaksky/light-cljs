@@ -1,0 +1,325 @@
+namespace light_cljs.eval_cli
+
+// Port of `SYNOPSIS`, `OPTIONS_HELP`, `removed_flag_replacement`, and flag
+// parsing from `src/eval_cli.rs` and `src/main.rs`.
+
+pub const SYNOPSIS: str = "Running code in the embedded JavaScript engine:\n  light-cljs [OPTIONS] -e EXPR [-e EXPR ...] [ARG ...]\n  light-cljs [OPTIONS] -m NAMESPACE[/FUNCTION] [ARG ...]\n  light-cljs [OPTIONS] FILE [ARG ...]\n  light-cljs [OPTIONS] - [ARG ...]\n  light-cljs repl [OPTIONS]"
+
+pub const OPTIONS_HELP: str = "  -e EXPR            Evaluate EXPR and print its final value (repeatable\n                     before any other input, evaluated in order)\n  -m NAMESPACE[/FUNCTION]\n                     Require NAMESPACE from the source paths and call its\n                     -main, or FUNCTION of NAMESPACE/FUNCTION, with the ARGs\n  --source-paths DIR Explicit .lcljs/.cljs/.cljc namespace roots (.lcljs,\n                     then .cljs, then .cljc; repeatable, one DIR each;\n                     replaces light-cljs.edn :source-paths and skips reading\n                     light-cljs.edn)\n  --deps             Resolve source roots from deps.edn (next to light-cljs.edn\n                     when configured, or in the current directory otherwise)\n  --deps-file PATH   Resolve source roots from PATH instead of deps.edn\n  --deps-alias ALIAS Apply root alias ALIAS (:extra-paths, :extra-deps,\n                     :override-deps) from deps.edn (repeatable, in order;\n                     implies --deps and replaces :deps :aliases)\n  --no-deps          Disable :deps from light-cljs.edn\n  --engine NAME      Select the engine compiled into this executable\n  --stats            Report the engine, wall time and peak RSS on stderr\n  --memory-limit N   JavaScript heap bytes (repl: 67108864; scripts: 4294967296)\n  --stack-limit N    JavaScript stack bytes (1048576)\n  --source-limit N   Source bytes per input (4194304)\n  --output-limit N   UTF-8 emitted/rendered bytes per operation\n                     (repl: 1048576; scripts: unlimited)\n  --print-length N   Collection result length (100)\n  --print-level N    Collection result depth (20)\n  --elide-asserts    Compile without assert and fn :pre/:post checks\n  --warnings         Warning mode: undeclared Vars and conflicting arities are\n                     warnings, printed to stderr, as compile --warnings does\n\n-e, FILE and - print the final value only after success; program output is\nimmediate. All light-cljs options must come before the input; once the input\n(-e, -m, FILE or -) has been seen, every remaining argument becomes a string of\n*command-line-args* (dropping only the first --, so a -- --b gives [\"a\" \"--b\"]).\n-m calls the function with the ARGs, as cljs.main -m and a shadow-cljs\n:node-script :main do, and prints no result.\nWhen light-cljs.edn is found in the current or a parent directory and\n--source-paths is not given, its :source-paths are used (resolved against the\nfile's directory); an invalid light-cljs.edn fails unless --source-paths is given.\nA script and a repl form run to their end, as node FILE does: there is no\ndeadline, only the heap limit, and no output limit stops a script by default.\njs/console.log and console.info write to stdout, console.error and\nconsole.warn to stderr.\nrepl retains namespaces and *1/*2/*3/*e and recovers language/reader errors.\nTerminal prompts go to stderr. Terminal engine limits/cancellation exit nonzero.\nLegacy --fuel/--allocation-limit/--call-depth/--evaluation-depth are rejected.\n.clj inputs are retired: rename/adapt to .lcljs, .cljs or .cljc with :lcljs/:cljs conditionals.\nNumbers use JavaScript semantics; ECMAScript intrinsics work. No Node/JVM process.\nPackage requires such as [\"react\" :as r] read globalThis.lightCljsPackages[\"react\"]\nat each use; no package is loaded, so supply the registry first, for example with\n(set! js/lightCljsPackages (js-obj \"react\" ...))."
+
+pub const SCRIPT_MEMORY_LIMIT: u64 = 4294967296
+
+pub fn removed_flag_replacement(flag: str) -> Option<str> {
+    if flag == "--eval" { return .Some("use -e, -m or a FILE") }
+    if flag == "--repl" { return .Some("use repl or cljs-repl --connect HOST:PORT") }
+    if flag == "--text" { return .Some("use -e EXPR") }
+    if flag == "--main" { return .Some("use -m NAMESPACE[/FUNCTION]") }
+    if flag == "--compile" { return .Some("use compile, release or debug compile") }
+    if flag == "--watch" { return .Some("use watch") }
+    if flag == "--parse" { return .Some("use debug parse") }
+    if flag == "--analyze" { return .Some("use debug analyze") }
+    if flag == "--reloadable" { return .Some("use compile --entry NAMESPACE --source-paths DIR --out-dir DIR") }
+    if flag == "--source-root" { return .Some("use --source-paths") }
+    if flag == "--macro-expansions" || flag == "--macro-nodes" || flag == "--macro-timeout-ms"
+        || flag == "--macro-poll-budget" || flag == "--timeout-ms" || flag == "--poll-budget" {
+        return .Some("this limit was removed, so drop the flag: only the memory limit remains")
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum Input {
+    None
+    Stdin
+    File(str)
+    Text(str)
+    Main(str)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PrintOptions {
+    pub length: Option<u64>
+    pub level: Option<u64>
+}
+
+pub fn print_defaults() -> PrintOptions {
+    PrintOptions { length: .Some(100), level: .Some(20) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DepsMode {
+    Default
+    Enabled
+    Disabled
+}
+
+pub struct EvalCliOptions {
+    pub input: Input
+    pub roots: Vec<str>
+    pub deps_mode: DepsMode
+    pub deps_file: Option<str>
+    pub deps_aliases: Vec<str>
+    pub arguments: Vec<str>
+    pub memory_limit: u64
+    pub stack_limit: u64
+    pub source_limit: u64
+    pub output_limit: u64
+    pub print: PrintOptions
+    pub elide_asserts: bool
+    pub warning_mode: bool
+    pub stats: bool
+    pub engine: str
+}
+
+pub fn EvalCliOptions.new(repl: bool) -> EvalCliOptions {
+    EvalCliOptions {
+        input: .None
+        roots: []
+        deps_mode: .Default
+        deps_file: .None
+        deps_aliases: []
+        arguments: []
+        memory_limit: if repl { 67108864 } else { SCRIPT_MEMORY_LIMIT }
+        stack_limit: 1048576
+        source_limit: 4194304
+        output_limit: if repl { 1048576 } else { std.u64.MAX }
+        print: print_defaults()
+        elide_asserts: false
+        warning_mode: false
+        stats: false
+        engine: "bbp"
+    }
+}
+
+priv fn parse_nonneg_u64(val: str, flag: str) -> Result<u64, str> {
+    let bs: [u8] = val
+    if bs.is_empty() { return .Err("$flag requires a nonnegative integer") }
+    for b in bs {
+        if b < '0' || b > '9' { return .Err("$flag requires a nonnegative integer") }
+    }
+    let opt: Option<u64> = try std.num.parse_u64(val)
+    match opt {
+        .Some(n) => .Ok(n)
+        .None => .Err("$flag value is too large")
+    }
+}
+
+pub fn parse_args(repl: bool, args: [str]) -> Result<Option<EvalCliOptions>, str> {
+    let opts = EvalCliOptions.new(repl)
+    let script_args = false
+    let dropped_dash_dash = false
+    let positional_before_input = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if script_args {
+            if !dropped_dash_dash && arg == "--" {
+                dropped_dash_dash = true
+                continue
+            }
+            opts.arguments.push(arg.clone())
+            continue
+        }
+        if opts.input is .Text(prev) {
+            if arg == "-e" {
+                if i >= args.len() { return .Err("-e requires a value") }
+                let expr = args[i]
+                i += 1
+                opts.input = .Text("$prev\n$expr")
+                continue
+            }
+            if arg == "-m" {
+                return .Err("-e and -m cannot be combined")
+            }
+            if arg == "--" {
+                script_args = true
+                dropped_dash_dash = true
+                continue
+            }
+            script_args = true
+            opts.arguments.push(arg.clone())
+            continue
+        }
+        if !positional_before_input {
+            if arg == "--help" || arg == "-h" {
+                return .Ok(.None)
+            }
+            if arg == "--connect" && repl {
+                return .Err("repl --connect is not supported; use light-cljs cljs-repl --connect HOST:PORT")
+            }
+            if arg == "--" {
+                positional_before_input = true
+                continue
+            }
+            if arg == "--source-paths" {
+                if i >= args.len() { return .Err("--source-paths requires a value") }
+                opts.roots.push(args[i].clone())
+                i += 1
+                continue
+            }
+            if arg == "--deps" {
+                if opts.deps_mode is .Disabled { return .Err("--deps and --no-deps exclude each other") }
+                opts.deps_mode = .Enabled
+                continue
+            }
+            if arg == "--no-deps" {
+                if opts.deps_mode is .Enabled || opts.deps_file.is_some() || !opts.deps_aliases.is_empty() {
+                    return .Err("--no-deps excludes --deps, --deps-file and --deps-alias")
+                }
+                opts.deps_mode = .Disabled
+                continue
+            }
+            if arg == "--deps-file" {
+                if opts.deps_mode is .Disabled { return .Err("--deps-file and --no-deps exclude each other") }
+                if i >= args.len() { return .Err("--deps-file requires a value") }
+                opts.deps_mode = .Enabled
+                opts.deps_file = .Some(args[i].clone())
+                i += 1
+                continue
+            }
+            if arg == "--deps-alias" {
+                if opts.deps_mode is .Disabled { return .Err("--deps-alias and --no-deps exclude each other") }
+                if i >= args.len() { return .Err("--deps-alias requires a value") }
+                opts.deps_mode = .Enabled
+                opts.deps_aliases.push(args[i].clone())
+                i += 1
+                continue
+            }
+            if arg == "--memory-limit" {
+                if i >= args.len() { return .Err("--memory-limit requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.memory_limit = n
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--stats" { opts.stats = true; continue }
+            if arg == "--stack-limit" {
+                if i >= args.len() { return .Err("--stack-limit requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.stack_limit = n
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--source-limit" {
+                if i >= args.len() { return .Err("--source-limit requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.source_limit = n
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--output-limit" {
+                if i >= args.len() { return .Err("--output-limit requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.output_limit = n
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--fuel" || arg == "--allocation-limit" || arg == "--call-depth" || arg == "--evaluation-depth" {
+                if arg == "--fuel" {
+                    return .Err("--fuel is retired and has no replacement: nothing counts an operation's work")
+                }
+                let replacement = if arg == "--allocation-limit" {
+                    "--memory-limit (JS heap bytes)"
+                } else {
+                    "--stack-limit (JS stack bytes)"
+                }
+                return .Err("$arg is retired; use $replacement; native resource units are not equivalent")
+            }
+            if arg == "--print-length" {
+                if i >= args.len() { return .Err("--print-length requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.print.length = .Some(n)
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--print-level" {
+                if i >= args.len() { return .Err("--print-level requires a value") }
+                match parse_nonneg_u64(args[i], arg) {
+                    .Ok(n) => opts.print.level = .Some(n)
+                    .Err(e) => return .Err(e)
+                }
+                i += 1
+                continue
+            }
+            if arg == "--engine" {
+                if i >= args.len() { return .Err("--engine requires a value") }
+                let eng = args[i]
+                if eng != "bbp" && eng != "big-boy-pants" {
+                    return .Err("unsupported engine: $eng")
+                }
+                opts.engine = eng.clone()
+                i += 1
+                continue
+            }
+            if arg == "--elide-asserts" { opts.elide_asserts = true; continue }
+            if arg == "--warnings" { opts.warning_mode = true; continue }
+            if arg == "-m" && !repl {
+                if i >= args.len() { return .Err("-m requires a value") }
+                opts.input = .Main(args[i].clone())
+                script_args = true
+                i += 1
+                continue
+            }
+            if arg == "-e" && !repl {
+                if i >= args.len() { return .Err("-e requires a value") }
+                opts.input = .Text(args[i].clone())
+                i += 1
+                continue
+            }
+            if arg.starts_with("-") && arg != "-" {
+                if removed_flag_replacement(arg) is .Some(hint) {
+                    return .Err("unknown flag: $arg ($hint)")
+                }
+                return .Err("unknown flag: $arg\n$SYNOPSIS\n\n$OPTIONS_HELP")
+            }
+        }
+        if repl {
+            return .Err("unexpected input argument: $arg\n$SYNOPSIS\n\n$OPTIONS_HELP")
+        }
+        opts.input = if arg == "-" { .Stdin } else { .File(arg.clone()) }
+        script_args = true
+    }
+    if !repl && opts.input is .None {
+        return .Err("expected -e EXPR, -m NAMESPACE[/FUNCTION], FILE, or -\n$SYNOPSIS\n\n$OPTIONS_HELP")
+    }
+    .Ok(.Some(move opts))
+}
+
+pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    match parse_args(repl, rest) {
+        .Ok(.None) => {
+            let out = std.bytes.Bytes.new()
+            out.push_str(SYNOPSIS)
+            out.push_str("\n\n")
+            out.push_str(OPTIONS_HELP)
+            out.push_byte('\n')
+            try {
+                std.sys.Stdio.write_out(out)?
+                0
+            } catch {
+                std.sys.IoError { .. } => 1
+            }
+        }
+        .Ok(.Some(_)) => {
+            std.sys.Stdio.eprintln("light-cljs eval/repl execution requires the full Blood JS runtime (Stage 7J+)")
+            2
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}
