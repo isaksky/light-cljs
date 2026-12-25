@@ -1,0 +1,177 @@
+namespace light_cljs.stage6h3_tests
+
+priv fn d0(seed: u8) -> light_cljs.sha256.Digest {
+    let b: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32 { b.push(seed + i.to_u8()) }
+    light_cljs.sha256.digest(b)
+}
+
+priv fn make_empty_manifest_fields() -> light_cljs.artifact_codec.ManifestFields {
+    let comps: Vec<light_cljs.sha256.Digest> = Vec.with_capacity(8)
+    for i in 0..8 { comps.push(d0(i.to_u8() + 10)) }
+    light_cljs.artifact_codec.ManifestFields {
+        front_end_key: light_cljs.cache_key.FrontEndKey {
+            digest: d0(1)
+            components: comps
+            dependencies: []
+        }
+        emission_key: d0(2)
+        dependencies: []
+        inputs: []
+        coarse: false
+        declarations: .None
+        absent: []
+        no_cache: false
+        always: false
+    }
+}
+
+priv fn make_minimal_artifact() -> light_cljs.namespace_artifact.NamespaceArtifact {
+    let ir = light_cljs.namespace_artifact.SemanticIr.empty()
+    ir.exprs.push(light_cljs.namespace_artifact.Expr {
+        kind: .Nil
+        span: light_cljs.namespace_artifact.Bytes { start: 0, end: 3 }
+        context: .Return
+        source: .Own
+        compile_half: false
+    })
+    light_cljs.namespace_artifact.NamespaceArtifact {
+        header: light_cljs.namespace_artifact.Header {
+            ns_name: "demo.core"
+            path: "src/demo/core.cljs"
+            source_length: 10
+            extension: .Cljs
+            reader_conditionals: false
+            compile_half: .None
+            source_name: .None
+            entry: true
+            root: light_cljs.namespace_artifact.ExprRef { index: 0 }
+            policy: light_cljs.namespace_artifact.AnalysisPolicy.default()
+        }
+        declarations: light_cljs.namespace_artifact.Declarations.empty()
+        ir
+        patches: []
+        units: light_cljs.namespace_artifact.DeferredUnits.empty()
+        diagnostics: light_cljs.namespace_artifact.Diagnostics.empty()
+        references: light_cljs.namespace_artifact.References.empty()
+        names: light_cljs.generated_names.GeneratedNames.empty()
+        accounting: .None
+        registry: []
+        bodies: .None
+    }
+}
+
+test "artifact_codec minimal round-trip is byte-identical" {
+    let art = make_minimal_artifact()
+    let fields = make_empty_manifest_fields()
+    let bytes = light_cljs.artifact_codec.encode(art, fields) catch {
+        light_cljs.artifact_codec.EncodeError { msg } => {
+            dbg(msg)
+            assert false
+            return
+        }
+    }
+    let lim = light_cljs.artifact_codec.DecodeLimits.default()
+    assert light_cljs.artifact_codec.manifest_end(bytes).is_some()
+    let m = light_cljs.artifact_codec_decode.read_manifest(bytes, lim) catch {
+        e => { dbg(e.display()); assert false; return }
+    }
+    assert m.ns_name == "demo.core"
+    assert m.entry
+    let (m2, art2) = light_cljs.artifact_codec_decode.decode(bytes, lim) catch {
+        e => { dbg(e.display()); assert false; return }
+    }
+    assert m2.ns_name == "demo.core"
+    let depth = art2.validate_with_depth() catch {
+        light_cljs.namespace_artifact.ArtifactError { msg } => { dbg(msg); assert false; return }
+    }
+    assert depth == 1
+    let re = light_cljs.artifact_codec.encode(art2, m2.fields) catch {
+        light_cljs.artifact_codec.EncodeError { msg } => { dbg(msg); assert false; return }
+    }
+    assert re.len() == bytes.len()
+    for i in 0..bytes.len() {
+        assert re[i] == bytes[i]
+    }
+}
+
+test "artifact_codec error rejections and cyclic IR" {
+    let art = make_minimal_artifact()
+    let fields = make_empty_manifest_fields()
+    let bytes = light_cljs.artifact_codec.encode(art, fields) catch {
+        _ => { assert false; return }
+    }
+    let lim = light_cljs.artifact_codec.DecodeLimits.default()
+
+    let bad_magic = bytes.clone()
+    bad_magic[0] = 'X'
+    let e1 = try { let _ = light_cljs.artifact_codec_decode.decode(bad_magic, lim)?; "" } catch { e => e.display() }
+    assert e1 == "not an artifact"
+
+    let bad_ver = bytes.clone()
+    bad_ver[8] = 99
+    let e2 = try { let _ = light_cljs.artifact_codec_decode.decode(bad_ver, lim)?; "" } catch { e => e.display() }
+    assert e2 == "schema version 99, this compiler reads 16"
+
+    let bad_bo = bytes.clone()
+    bad_bo[12] = 0
+    let e3 = try { let _ = light_cljs.artifact_codec_decode.decode(bad_bo, lim)?; "" } catch { e => e.display() }
+    assert e3 == "byte-order mark mismatch"
+
+    let bad_sha = bytes.clone()
+    bad_sha[25] = bad_sha[25] ^ 1
+    let e4 = try { let _ = light_cljs.artifact_codec_decode.decode(bad_sha, lim)?; "" } catch { e => e.display() }
+    assert e4 == "manifest fails its integrity hash"
+
+    let bad_trail = bytes.clone()
+    bad_trail.push(0)
+    let e5 = try { let _ = light_cljs.artifact_codec_decode.decode(bad_trail, lim)?; "" } catch { e => e.display() }
+    assert e5 == "trailing bytes after its sections"
+
+    // Cyclic IR validation
+    let cyc = make_minimal_artifact()
+    cyc.ir.exprs[0] = light_cljs.namespace_artifact.Expr {
+        kind: .Throw(light_cljs.namespace_artifact.ExprRef { index: 0 })
+        span: light_cljs.namespace_artifact.Bytes { start: 0, end: 1 }
+        context: .Value
+        source: .Own
+        compile_half: false
+    }
+    let ce = try { let _ = cyc.validate_with_depth()?; "" } catch {
+        light_cljs.namespace_artifact.ArtifactError { msg } => msg
+    }
+    assert ce == "expression 0 contains itself"
+}
+
+test "artifact_codec rejects bad core_table" {
+    let art = make_minimal_artifact()
+    let fields = make_empty_manifest_fields()
+    let bytes = light_cljs.artifact_codec.encode(art, fields) catch {
+        _ => { assert false; return }
+    }
+    // Flip a byte inside core_table inside the manifest and re-seal.
+    let lim = light_cljs.artifact_codec.DecodeLimits.default()
+    let m = light_cljs.artifact_codec_decode.read_manifest(bytes, lim) catch {
+        _ => { assert false; return }
+    }
+    // core_table is right before reqs in the manifest; find its digest bytes.
+    let ct = light_cljs.artifact_codec.core_table()
+    let mut_bytes = bytes.clone()
+    let found = false
+    for i in 52..(bytes.len() - 32) {
+        let eq = true
+        for j in 0..32 {
+            if bytes[i + j] != ct.byte(j) { eq = false; break }
+        }
+        if eq {
+            mut_bytes[i] = mut_bytes[i] ^ 1
+            found = true
+            break
+        }
+    }
+    assert found
+    let _ = m
+    light_cljs.artifact_codec.seal(mut mut_bytes) catch { _ => { assert false; return } }
+    let e = try { let _ = light_cljs.artifact_codec_decode.decode(mut_bytes, lim)?; "" } catch { err => err.display() }
+    assert e == "encoded with another core operation table"
+}

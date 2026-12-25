@@ -1,0 +1,667 @@
+namespace light_cljs.stage6h3_cli
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn push_hex_digest(mut out: std.bytes.Bytes, d: light_cljs.sha256.Digest) {
+    out.push_str(d.hex())
+}
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+@overflow(wrap)
+priv fn fnv_bytes(bs: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in bs {
+        h = (h ^ b.to_u64()) * 0x100000001b3
+    }
+    h
+}
+
+priv fn d_pat(seed: u8) -> light_cljs.sha256.Digest {
+    let bs: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32 {
+        bs.push((seed & 0xff) ^ i.to_u8())
+    }
+    light_cljs.sha256.digest(bs)
+}
+
+priv fn u16_of(s: str) -> Vec<u16> {
+    light_cljs.compiler_data.utf8_to_utf16(s)
+}
+
+priv fn b(s: u32, e: u32) -> light_cljs.namespace_artifact.Bytes {
+    light_cljs.namespace_artifact.Bytes { start: s, end: e }
+}
+
+priv fn er(i: u32) -> light_cljs.namespace_artifact.ExprRef {
+    light_cljs.namespace_artifact.ExprRef { index: i }
+}
+
+priv fn lr(i: u32) -> light_cljs.namespace_artifact.LocalRef {
+    light_cljs.namespace_artifact.LocalRef { index: i }
+}
+
+priv fn rr(i: u32) -> light_cljs.namespace_artifact.RecurRef {
+    light_cljs.namespace_artifact.RecurRef { index: i }
+}
+
+priv fn sr(i: u32) -> light_cljs.namespace_artifact.StringRef {
+    light_cljs.namespace_artifact.StringRef { index: i }
+}
+
+priv fn nr(i: u32) -> light_cljs.namespace_artifact.NamedRef {
+    light_cljs.namespace_artifact.NamedRef { index: i }
+}
+
+priv fn ur(i: u32) -> light_cljs.namespace_artifact.UnitRef {
+    light_cljs.namespace_artifact.UnitRef { index: i }
+}
+
+priv fn mk_fn_method() -> light_cljs.namespace_artifact.FnMethod {
+    light_cljs.namespace_artifact.FnMethod {
+        params: [lr(0)]
+        rest: .Some(lr(1))
+        body: er(0)
+        target: rr(0)
+        captures: [lr(0)]
+        asynchronous: true
+    }
+}
+
+priv fn mk_proto_method() -> light_cljs.namespace_artifact.ProtocolMethod {
+    light_cljs.namespace_artifact.ProtocolMethod {
+        global: .Own(0)
+        key: "pm_key"
+        arities: [1, 2]
+        variadic: .Some(3)
+    }
+}
+
+priv fn mk_view() -> light_cljs.namespace_artifact.RegistrationView {
+    light_cljs.namespace_artifact.RegistrationView {
+        own_globals: 1
+        added: [
+            light_cljs.namespace_artifact.AddedGlobal {
+                ns_name: "synth.ns"
+                name: "added1"
+                flags: light_cljs.namespace_artifact.GlobalFlags {
+                    type_descriptor: true, declared: true, constant: false, define: true, boolean_tag: false
+                }
+            }
+        ]
+        reader_context: .Some(light_cljs.namespace_artifact.ReaderContext {
+            aliases: [light_cljs.namespace_artifact.StrPair { first: "a", second: "b" }]
+            refers: [light_cljs.namespace_artifact.StrTriple { first: "x", second: "y", third: "z" }]
+            excludes: ["map"]
+            macros: ["m1"]
+        })
+    }
+}
+
+priv fn mk_code() -> light_cljs.namespace_artifact.RelocatableCode {
+    light_cljs.namespace_artifact.RelocatableCode {
+        text: "globalThis.__lightCompilerTest(0)"
+        units: [light_cljs.namespace_artifact.UnitSpan { range: b(31, 32), unit: ur(0) }]
+    }
+}
+
+priv fn mk_rich_datum() -> light_cljs.namespace_artifact.Datum {
+    let lone: Vec<u16> = [65, 0xd83d, 0xde00, 0xd800]
+    let meta_d = light_cljs.namespace_artifact.Datum.new(.Collection {
+        kind: .Map
+        children: [
+            light_cljs.namespace_artifact.Datum.new(.Keyword { ns_units: .Some(u16_of("ns")), name_units: u16_of("k") })
+            light_cljs.namespace_artifact.Datum.new(.Boolean(true))
+        ]
+    })
+    let items: Vec<light_cljs.namespace_artifact.Datum> = [
+        light_cljs.namespace_artifact.Datum.new(.Nil)
+        light_cljs.namespace_artifact.Datum.new(.Boolean(false))
+        light_cljs.namespace_artifact.Datum.new(.Integer(-123456789))
+        light_cljs.namespace_artifact.Datum.new(.Double(-0.0))
+        light_cljs.namespace_artifact.Datum.new(.Ratio { numerator: -3, denominator: 7 })
+        light_cljs.namespace_artifact.Datum.new(.Character(0x03bb))
+        light_cljs.namespace_artifact.Datum.new(.String(move lone))
+        light_cljs.namespace_artifact.Datum.new(.Symbol { ns_units: .None, name_units: u16_of("sym") })
+        light_cljs.namespace_artifact.Datum.new(.CompilerLiteral {
+            kind: .Regex
+            payload: Box.new(light_cljs.namespace_artifact.Datum.new(.String(u16_of("^a+$"))))
+        })
+    ]
+    light_cljs.namespace_artifact.Datum.with_meta(
+        .Collection { kind: .Vector, children: items }
+        move meta_d
+    )
+}
+
+priv fn mk_expr(move kind: light_cljs.namespace_artifact.ExprKind, idx: u32) -> light_cljs.namespace_artifact.Expr {
+    let ctx: light_cljs.ir.ExprContext = match idx % 3 {
+        0 => .Value
+        1 => .Discard
+        _ => .Return
+    }
+    light_cljs.namespace_artifact.Expr {
+        kind
+        span: b(0, 1)
+        context: ctx
+        source: .Own
+        compile_half: (idx % 2) == 1
+    }
+}
+
+priv fn build_synthetic() -> (light_cljs.namespace_artifact.NamespaceArtifact, light_cljs.artifact_codec.ManifestFields) {
+    let ir = light_cljs.namespace_artifact.SemanticIr.empty()
+    ir.strings.push(u16_of("hello"))
+    ir.strings.push(u16_of("ns_v"))
+    ir.named_literals.push(light_cljs.namespace_artifact.NamedLiteral { ns_ref: .Some(sr(1)), name: sr(0) })
+    ir.js_globals.push(["Math", "max"])
+    ir.locals.push(light_cljs.namespace_artifact.LocalBinding { name: "x", span: b(0, 1), source: .Own })
+    ir.locals.push(light_cljs.namespace_artifact.LocalBinding { name: "rest", span: b(1, 2), source: .Namespace(0) })
+    ir.recur_targets.push(light_cljs.namespace_artifact.RecurTarget {
+        params: [lr(0)]
+        protocol_impl: true
+        receiver_from_this: false
+        used: true
+        argument_slots: [.Some(0), .None]
+    })
+    let last_core: light_cljs.core_fn_id.CoreFnId = match light_cljs.core_fn_id.CoreFnId.from_row(light_cljs.core_fn_id.all_count() - 1) {
+        .Some(c) => c
+        .None => .ExecTapFn
+    }
+
+    // All 59 ExprKind variants (tags 0..58); child refs always point to expr 0 (Nil) so IR is acyclic!
+    let exprs = ir.exprs
+    exprs.push(mk_expr(.Nil, 0))
+    exprs.push(mk_expr(.Bool(true), 1))
+    exprs.push(mk_expr(.Number(-3.25), 2))
+    exprs.push(mk_expr(.String(sr(0)), 3))
+    exprs.push(mk_expr(.ReaderLiteral { kind: .BigInteger, items: [er(0)], quoted: true }, 4))
+    exprs.push(mk_expr(.DefinitionTest { value: er(0), unit: ur(0) }, 5))
+    exprs.push(mk_expr(.WithMeta { value: er(0), metadata: er(0) }, 6))
+    exprs.push(mk_expr(.Var { definition: true, value: er(0), symbol: nr(0), metadata: light_cljs.namespace_artifact.VarMeta.expr(er(0)) }, 7))
+    exprs.push(mk_expr(.Keyword(nr(0)), 8))
+    exprs.push(mk_expr(.Symbol(nr(0)), 9))
+    exprs.push(mk_expr(.List([er(0), er(0)]), 10))
+    exprs.push(mk_expr(.Vector([er(0)]), 11))
+    exprs.push(mk_expr(.Map([er(0), er(0)]), 12))
+    exprs.push(mk_expr(.Set([]), 13))
+    exprs.push(mk_expr(.LiteralMap([er(0), er(0)]), 14))
+    exprs.push(mk_expr(.LiteralSet([er(0)]), 15))
+    exprs.push(mk_expr(.CoreFn(last_core), 16))
+    exprs.push(mk_expr(.Local(lr(0)), 17))
+    exprs.push(mk_expr(.Global(.Own(0)), 18))
+    exprs.push(mk_expr(.JsGlobal(light_cljs.namespace_artifact.JsGlobalRef { index: 0 }), 19))
+    exprs.push(mk_expr(.ThisAs { binding: lr(0), body: er(0) }, 20))
+    exprs.push(mk_expr(.JsArguments, 21))
+    exprs.push(mk_expr(.JsTemplate { segments: ["a", "b"], args: [er(0)] }, 22))
+    exprs.push(mk_expr(.JsIndex { receiver: er(0), indices: [er(0)] }, 23))
+    exprs.push(mk_expr(.JsDelete { receiver: er(0), key: er(0) }, 24))
+    exprs.push(mk_expr(.QualifiedMethod { class: er(0), method: .Some("foo") }, 25))
+    exprs.push(mk_expr(.CopyArguments(er(0)), 26))
+    exprs.push(mk_expr(.DefProtocol { global: .Own(0), methods: [mk_proto_method()], via_metadata: true }, 27))
+    exprs.push(mk_expr(.ProtocolPredicate { protocol: er(0), value: er(0), key: "P", direct: false }, 28))
+    exprs.push(mk_expr(.ExtendType {
+        instance: true, return_target: false, target: er(0)
+        methods: [light_cljs.namespace_artifact.DispatchMethod { dispatch: .Protocol("p"), method: mk_fn_method() }]
+    }, 29))
+    exprs.push(mk_expr(.Reify {
+        metadata: .Some(er(0)), captures: [lr(0)]
+        methods: [light_cljs.namespace_artifact.DispatchMethod { dispatch: .Builtin("toString"), method: mk_fn_method() }]
+    }, 30))
+    exprs.push(mk_expr(.DefType {
+        record: true, global: .External(0), methods: []
+        layout: Box.new(light_cljs.namespace_artifact.TypeLayout {
+            constructor: .Some(.Own(0)), body: .Some(er(0)), masks: .Some(er(0)),
+            map_constructor: .Some(.External(0)), fields: ["f1"], is_mut: true
+        })
+    }, 31))
+    exprs.push(mk_expr(.Construct { callee: er(0), args: [er(0)] }, 32))
+    exprs.push(mk_expr(.Assert { test_expr: er(0), message: .Some(er(0)), form: sr(0) }, 33))
+    exprs.push(mk_expr(.Def { global: .Own(0), init: .Some(er(0)), test_expr: .Some(er(0)), once: true }, 34))
+    exprs.push(mk_expr(.SetGlobal { target: er(0), value: er(0) }, 35))
+    exprs.push(mk_expr(.Binding { bindings: [light_cljs.namespace_artifact.ExprPair { first: er(0), second: er(0) }], body: er(0) }, 36))
+    exprs.push(mk_expr(.WithOutStr(er(0)), 37))
+    exprs.push(mk_expr(.Exists(er(0)), 38))
+    exprs.push(mk_expr(.Loadable { target: light_cljs.namespace_artifact.LazyRef { index: 0 }, class: er(0) }, 39))
+    exprs.push(mk_expr(.LoadableType, 40))
+    exprs.push(mk_expr(.BindingExists(er(0)), 41))
+    exprs.push(mk_expr(.BooleanHint(er(0)), 42))
+    exprs.push(mk_expr(.Property { receiver: er(0), property: "len" }, 43))
+    exprs.push(mk_expr(.MethodCall { receiver: er(0), method: "push", args: [er(0)] }, 44))
+    exprs.push(mk_expr(.If { test_expr: er(0), yes: er(0), no: er(0) }, 45))
+    exprs.push(mk_expr(.Do([er(0)]), 46))
+    exprs.push(mk_expr(.Let { bindings: [light_cljs.namespace_artifact.LocalExpr { local: lr(0), expr: er(0) }], body: er(0) }, 47))
+    exprs.push(mk_expr(.LetFn { bindings: [light_cljs.namespace_artifact.LocalExpr { local: lr(0), expr: er(0) }], body: er(0) }, 48))
+    exprs.push(mk_expr(.Loop { target: rr(0), bindings: [light_cljs.namespace_artifact.LocalExpr { local: lr(0), expr: er(0) }], body: er(0) }, 49))
+    exprs.push(mk_expr(.Recur { target: rr(0), args: [er(0)] }, 50))
+    exprs.push(mk_expr(.Throw(er(0)), 51))
+    exprs.push(mk_expr(.Await(er(0)), 52))
+    exprs.push(mk_expr(.Try {
+        body: er(0)
+        catches: [light_cljs.namespace_artifact.CatchClause { class: .Some(er(0)), binding: lr(0), body: er(0) }]
+        finally: .Some(er(0))
+    }, 53))
+    exprs.push(mk_expr(.Case {
+        strict: true, keyword_tests: false, test_expr: er(0)
+        branches: [light_cljs.namespace_artifact.ExprPair { first: er(0), second: er(0) }]
+        default: .Some(er(0))
+    }, 54))
+    exprs.push(mk_expr(.Fn { name: .Some(lr(0)), methods: [mk_fn_method()] }, 55))
+    exprs.push(mk_expr(.Call { callee: er(0), args: [er(0)] }, 56))
+    exprs.push(mk_expr(.InstanceOf { class: er(0), value: er(0) }, 57))
+    exprs.push(mk_expr(.NamespaceView { ns_ref: sr(1), value: er(0) }, 58))
+    // Also exercise VarMeta.global(.External(0)) via expr 59!
+    exprs.push(mk_expr(.Var { definition: false, value: er(0), symbol: nr(0), metadata: light_cljs.namespace_artifact.VarMeta.global(.External(0)) }, 59))
+    exprs.push(mk_expr(.Var { definition: false, value: er(0), symbol: nr(0), metadata: light_cljs.namespace_artifact.VarMeta.none() }, 60))
+    ir.exprs = move exprs
+
+    let decls = light_cljs.namespace_artifact.Declarations.empty()
+    decls.globals.push(light_cljs.namespace_artifact.Global {
+        ns_name: "synth.ns", name: "g0"
+        flags: light_cljs.namespace_artifact.GlobalFlags { type_descriptor: false, declared: true, constant: true, define: true, boolean_tag: true }
+        metadata: .Some(er(0)), span: b(0, 5), source: .Own
+        priv_flag: .Some(false), function: true, binding: .Some(.Value)
+    })
+    decls.protocols.push(light_cljs.namespace_artifact.ProtocolDecl { global: .Own(0), methods: [mk_proto_method()] })
+    decls.record_constructors.push(.Own(0))
+    decls.field_bindings.push(light_cljs.namespace_artifact.FieldBinding { binding: lr(0), target: rr(0), is_mut: true })
+    decls.type_methods.push(rr(0))
+    decls.macro_functions.push(er(0))
+    decls.macros.push(light_cljs.namespace_artifact.MacroDeclaration {
+        name: "my-mac", generation: 2, metadata: mk_rich_datum()
+        definition: light_cljs.namespace_artifact.Site { source: "src/synth/ns.cljc", bytes: b(0, 10) }
+        code: mk_code(), view: mk_view()
+    })
+    decls.aliases.push(light_cljs.namespace_artifact.StrPair { first: "s", second: "clojure.string" })
+    decls.reqs.push("dep.a")
+    decls.refers.push(light_cljs.namespace_artifact.StrTriple { first: "join", second: "clojure.string", third: "join" })
+    decls.excludes.push("get")
+    decls.js_refers.push(light_cljs.namespace_artifact.JsReferEntry { local: "M", refer: .Global("Math") })
+    decls.js_refers.push(light_cljs.namespace_artifact.JsReferEntry { local: "P", refer: .Package { pkg: "pkg-x", export_name: .Some("exp") } })
+    decls.reader_context = light_cljs.namespace_artifact.ReaderContext {
+        aliases: [light_cljs.namespace_artifact.StrPair { first: "s", second: "clojure.string" }]
+        refers: [], excludes: ["get"], macros: ["my-mac"]
+    }
+    decls.imports.push(light_cljs.namespace_artifact.Import { ns_name: "host.mod", alias: .Some("hm"), refers: ["Fn"] })
+    decls.renames.push(light_cljs.namespace_artifact.StrTriple { first: "m", second: "dep.a", third: "orig" })
+    decls.namespace_imports.push(light_cljs.namespace_artifact.StrPair { first: "Date", second: "Date" })
+    decls.namespace_symbol = .Some(light_cljs.namespace_artifact.Datum.new(.Symbol { ns_units: .None, name_units: u16_of("synth.ns") }))
+    decls.namespace_doc = .Some(light_cljs.namespace_artifact.Datum.new(.String(u16_of("Synthetic doc"))))
+    decls.lazy_targets.push(light_cljs.namespace_artifact.LazyTarget { site: er(39), ns_name: "dep.a", global: .Some(.External(0)) })
+
+    let body_ir = light_cljs.namespace_artifact.SemanticIr.empty()
+    body_ir.exprs.push(light_cljs.namespace_artifact.Expr { kind: .Nil, span: b(0, 1), context: .Return, source: .Own, compile_half: false })
+    let bodies = light_cljs.namespace_artifact.Bodies {
+        ir: body_ir
+        declarations: light_cljs.namespace_artifact.Declarations.empty()
+        patches: [light_cljs.namespace_artifact.GlobalPatch {
+            global: .External(0)
+            flags: light_cljs.namespace_artifact.GlobalFlags { type_descriptor: false, declared: true, constant: false, define: false, boolean_tag: false }
+            metadata: .None
+        }]
+        references: light_cljs.namespace_artifact.References {
+            namespaces: ["dep.a"]
+            globals: [light_cljs.namespace_artifact.ExternalGlobal { ns_name: "dep.a", name: "ext", declared: true, priv_flag: .None, function: false }]
+        }
+        placeholders: [light_cljs.namespace_artifact.PlaceholderPair { placeholder: er(0), root: er(0) }]
+        charges: [light_cljs.namespace_artifact.UnitCharge {
+            unit: ur(0), warnings: 1
+            expansions: [light_cljs.namespace_artifact.ChargedExpansion { operator: .Some("my-mac"), call: b(0, 3), nodes: 4 }]
+        }]
+    }
+
+    let units = light_cljs.namespace_artifact.DeferredUnits {
+        units: [
+            light_cljs.namespace_artifact.Unit { name: .Var("synth.ns/g0"), generation: 1, analyses: 2, emitted: true, code: mk_code(), view: mk_view(), extension_frontier: 1 }
+            light_cljs.namespace_artifact.Unit { name: .Declaration, generation: 1, analyses: 1, emitted: false, code: light_cljs.namespace_artifact.RelocatableCode.empty(), view: light_cljs.namespace_artifact.RegistrationView.empty(), extension_frontier: 0 }
+            light_cljs.namespace_artifact.Unit { name: .Test("g0 :test#2"), generation: 1, analyses: 1, emitted: false, code: light_cljs.namespace_artifact.RelocatableCode.empty(), view: light_cljs.namespace_artifact.RegistrationView.empty(), extension_frontier: 0 }
+        ]
+        registrations: [
+            .Root { name: "synth.ns/g0", unit: .Some(ur(0)), test_unit: .Some(ur(2)), once: true, location: "src/synth/ns.cljs:1:1" }
+            .Bundle {
+                products: ["synth.ns/g0"], unit: ur(1)
+                extensions: [
+                    light_cljs.namespace_artifact.Extension { protocol: "P", selector: .Some("s"), identity: .Method(7) }
+                    light_cljs.namespace_artifact.Extension { protocol: "Q", selector: .None, identity: .Text("k") }
+                ]
+                once: false, group: true, location: "src/synth/ns.cljs:2:1"
+            }
+        ]
+    }
+
+    let diags = light_cljs.namespace_artifact.Diagnostics {
+        warnings: [
+            light_cljs.namespace_artifact.Warning { kind: "undeclared-var", message: "oops", span: b(0, 4), source: .Own, compile_half: true }
+        ]
+        expansions: [
+            light_cljs.namespace_artifact.MacroExpansion {
+                macro_namespace: "dep.a", name: "mac", generation: 1, call: b(0, 3), source: .Namespace(0)
+                definition: light_cljs.namespace_artifact.Site { source: "src/dep/a.cljc", bytes: b(0, 9) }
+            }
+        ]
+    }
+
+    let art = light_cljs.namespace_artifact.NamespaceArtifact {
+        header: light_cljs.namespace_artifact.Header {
+            ns_name: "synth.ns"
+            path: "src/synth/ns.cljs"
+            source_length: 120
+            extension: .Lcljs
+            reader_conditionals: true
+            compile_half: .Some(Box.new(light_cljs.namespace_artifact.CompileHalfHeader { path: "src/synth/ns.cljc", source_length: 40, extension: .Cljc }))
+            source_name: .Some("synth/ns.cljs")
+            entry: false
+            root: er(0)
+            policy: light_cljs.namespace_artifact.AnalysisPolicy { warning_mode: true, checked_arrays: true, array_checks: .Warn }
+        }
+        declarations: decls
+        ir
+        patches: [light_cljs.namespace_artifact.GlobalPatch {
+            global: .Own(0)
+            flags: light_cljs.namespace_artifact.GlobalFlags { type_descriptor: false, declared: true, constant: false, define: true, boolean_tag: false }
+            metadata: .Some(er(0))
+        }]
+        units
+        diagnostics: diags
+        references: light_cljs.namespace_artifact.References {
+            namespaces: ["dep.a"]
+            globals: [light_cljs.namespace_artifact.ExternalGlobal { ns_name: "dep.a", name: "ext", declared: true, priv_flag: .Some(true), function: true }]
+        }
+        names: light_cljs.generated_names.GeneratedNames {
+            from: light_cljs.generated_names.Counters { syntax_quote: 1, anonymous: 2, binding: 3, destructure: 4 }
+            to: light_cljs.generated_names.Counters { syntax_quote: 5, anonymous: 6, binding: 7, destructure: 8 }
+            gensym_to: 9
+            gensyms: [u16_of("G__9")]
+        }
+        accounting: .Some(light_cljs.namespace_artifact.Accounting {
+            expansions: 3, generated_nodes: 10, node_peak: 12, macro_depth: 1, analysis_depth: 2, unit_depth: 1, conversion_peak: 5
+        })
+        registry: [
+            light_cljs.namespace_artifact.RegistryEntry { ns_name: "synth.ns", registered: false, unit: .None }
+            light_cljs.namespace_artifact.RegistryEntry { ns_name: "dep.a", registered: true, unit: .Some(.Definition) }
+            light_cljs.namespace_artifact.RegistryEntry { ns_name: "dep.b", registered: true, unit: .Some(.Bundle) }
+            light_cljs.namespace_artifact.RegistryEntry { ns_name: "dep.c", registered: true, unit: .Some(.Coordinator) }
+        ]
+        bodies: .Some(Box.new(bodies))
+    }
+
+    let comps: Vec<light_cljs.sha256.Digest> = Vec.with_capacity(8)
+    for i in 0..8 { comps.push(d_pat((i + 10).to_u8())) }
+    let fields = light_cljs.artifact_codec.ManifestFields {
+        front_end_key: light_cljs.cache_key.FrontEndKey {
+            digest: d_pat(1)
+            components: comps
+            dependencies: [light_cljs.cache_key.DependencyKey { ns_name: "dep.a", kinds: 3, key: d_pat(40) }]
+        }
+        emission_key: d_pat(2)
+        dependencies: [light_cljs.artifact_codec.Dependency { ns_name: "dep.a", kinds: 5 }]
+        inputs: [
+            .Resource(light_cljs.dependency_manifest.ResourceDependency {
+                path: "res.edn"
+                candidates: [light_cljs.dependency_manifest.Candidate { path: "src/res.edn", present: true }]
+                found: .Some(light_cljs.dependency_manifest.ResolvedResource { identity: .Some("id1"), sha256: d_pat(50), bytes: 12 })
+                stable: true
+            })
+            .Resource(light_cljs.dependency_manifest.ResourceDependency {
+                path: "res2.edn"
+                candidates: []
+                found: .Some(light_cljs.dependency_manifest.ResolvedResource { identity: .None, sha256: d_pat(51), bytes: 0 })
+                stable: false
+            })
+            .Resource(light_cljs.dependency_manifest.ResourceDependency { path: "missing.edn", candidates: [], found: .None, stable: true })
+            .Namespace("dep.a")
+            .Provider { token: "tok", fingerprint: "fp" }
+            .Configuration { sha256: d_pat(52) }
+            .ViewNamespaces
+            .ViewDeclarations
+            .ViewConfig
+        ]
+        coarse: true
+        declarations: .Some(light_cljs.dependency_manifest.DeclarationView { iface: d_pat(60), prefix: .Some(d_pat(61)) })
+        absent: ["ghost.ns"]
+        no_cache: true
+        always: false
+    }
+    (move art, move fields)
+}
+
+priv fn cmd_synthetic(out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (art, fields) = build_synthetic()
+    let depth = art.validate_with_depth() catch {
+        light_cljs.namespace_artifact.ArtifactError { msg } => {
+            std.sys.Stdio.eprintln("validate failed: $msg")
+            return 1
+        }
+    }
+    let bytes = light_cljs.artifact_codec.encode(art, fields) catch {
+        light_cljs.artifact_codec.EncodeError { msg } => {
+            std.sys.Stdio.eprintln("encode failed: $msg")
+            return 1
+        }
+    }
+    try {
+        std.sys.Fs.write(out_path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    let lim = light_cljs.artifact_codec.DecodeLimits.default()
+    let (m, art2) = light_cljs.artifact_codec_decode.decode(bytes, lim) catch {
+        e => {
+            std.sys.Stdio.eprintln("decode failed: ${e.display()}")
+            return 1
+        }
+    }
+    let re = light_cljs.artifact_codec.encode(art2, m.fields) catch {
+        light_cljs.artifact_codec.EncodeError { msg } => {
+            std.sys.Stdio.eprintln("reencode failed: $msg")
+            return 1
+        }
+    }
+    let m_full = light_cljs.artifact_codec_decode.read_manifest(bytes, lim) catch {
+        e => {
+            std.sys.Stdio.eprintln("read_manifest failed: ${e.display()}")
+            return 1
+        }
+    }
+    if m_full.ns_name != m.ns_name { return 1 }
+    let _p = light_cljs.namespace_artifact.AnalysisPolicy.default()
+    let _du = light_cljs.namespace_artifact.DeferredUnits.empty()
+    let _di = light_cljs.namespace_artifact.Diagnostics.empty()
+    let _gn = light_cljs.generated_names.GeneratedNames.empty()
+    if _p.warning_mode || !_du.units.is_empty() || !_di.warnings.is_empty() || _gn.gensym_to != 0 {
+        return 1
+    }
+    let re_eq: u64 = if re.len() == bytes.len() { 1 } else { 0 }
+    if re_eq == 1 {
+        for i in 0..bytes.len() {
+            if re[i] != bytes[i] { re_eq = 0; break }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("len=${bytes.len()} sha=")
+    push_hex_digest(mut out, light_cljs.sha256.digest(bytes))
+    out.push_str(" depth=$depth re_eq=$re_eq\n")
+    out.push_str(light_cljs.namespace_artifact.describe_summary(art2))
+    write_stdout(out)
+}
+
+priv fn cmd_inspect(path: str, reencode_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    let lim = light_cljs.artifact_codec.DecodeLimits.default()
+    let me = light_cljs.artifact_codec.manifest_end(bytes) ?? 0
+    let m = light_cljs.artifact_codec_decode.read_manifest_prefix(bytes[0..me], bytes.len(), lim) catch {
+        e => { std.sys.Stdio.eprintln("manifest_prefix failed: ${e.display()}"); return 1 }
+    }
+    let (m2, art) = light_cljs.artifact_codec_decode.decode(bytes, lim) catch {
+        e => { std.sys.Stdio.eprintln("decode failed: ${e.display()}"); return 1 }
+    }
+    let depth = art.validate_with_depth() catch {
+        light_cljs.namespace_artifact.ArtifactError { msg } => {
+            std.sys.Stdio.eprintln("validate failed: $msg"); return 1
+        }
+    }
+    let re = light_cljs.artifact_codec.encode(art, m2.fields) catch {
+        light_cljs.artifact_codec.EncodeError { msg } => {
+            std.sys.Stdio.eprintln("reencode failed: $msg"); return 1
+        }
+    }
+    let byte_eq: u64 = if re.len() == bytes.len() { 1 } else { 0 }
+    if byte_eq == 1 {
+        for i in 0..bytes.len() {
+            if re[i] != bytes[i] { byte_eq = 0; break }
+        }
+    }
+    if reencode_dir != "" {
+        try {
+            std.sys.Fs.write(reencode_dir, re)?
+        } catch {
+            std.sys.IoError { .. } => return 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("me=$me len=${bytes.len()} re_len=${re.len()} byte_eq=$byte_eq depth=$depth sha=")
+    push_hex_digest(mut out, light_cljs.sha256.digest(bytes))
+    out.push_str(" mns=${m.ns_name}\n")
+    out.push_str(light_cljs.namespace_artifact.describe_summary(art))
+    write_stdout(out)
+}
+
+priv fn cmd_errors() -> u8 needs { std.sys.Stdio } {
+    let errs: Vec<light_cljs.artifact_codec.DecodeError> = [
+        .BadMagic
+        .Version(15)
+        .ByteOrder
+        .Truncated("header")
+        .Limit { what: "entries", value: 9, limit: 4 }
+        .Layout("sections out of order")
+        .Integrity("manifest")
+        .Tag { what: "datum", tag: 99 }
+        .Index { what: "string", index: 5, len: 2 }
+        .Overflow("ir")
+        .Text("strings")
+        .TooDeep(1024)
+        .Trailing("sections")
+        .CoreTable
+        .Cancelled
+        .Invalid("expression 0 contains itself")
+    ]
+    let out = std.bytes.Bytes.new()
+    for i in 0..errs.len() {
+        out.push_str("err $i ${errs[i].display()}\n")
+    }
+    write_stdout(out)
+}
+
+@overflow(wrap)
+priv fn add_wrap(a: u64, b: u64) -> u64 { a + b }
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let blobs: Vec<Vec<u8>> = []
+    for i in 1..args.len() {
+        let bs = try {
+            std.sys.Fs.read(args[i])?
+        } catch {
+            std.sys.IoError { .. } => return 1
+        }
+        blobs.push(move bs)
+    }
+    let lim = light_cljs.artifact_codec.DecodeLimits.default()
+    // Warmup + decode bench (20 rounds)
+    let chk_dec: u64 = 0
+    for round in 0..20u64 {
+        for b in blobs {
+            let (_, art) = light_cljs.artifact_codec_decode.decode(b, lim) catch {
+                e => { std.sys.Stdio.eprintln("decode failed: ${e.display()}"); return 1 }
+            }
+            if round == 0 { chk_dec += art.ir.exprs.len() }
+        }
+    }
+    let best_dec: u64 = std.u64.MAX
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let s: u64 = 0
+        for _ in 0..20u64 {
+            for b in blobs {
+                let (_, art) = light_cljs.artifact_codec_decode.decode(b, lim) catch {
+                    e => { std.sys.Stdio.eprintln("decode failed: ${e.display()}"); return 1 }
+                }
+                s += art.ir.exprs.len()
+            }
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk_dec = s
+        if dt < best_dec { best_dec = dt }
+    }
+
+    // Pre-decode once for encode bench (20 rounds)
+    let ms: Vec<light_cljs.artifact_codec.Manifest> = []
+    let arts: Vec<light_cljs.namespace_artifact.NamespaceArtifact> = []
+    for b in blobs {
+        let (m, a) = light_cljs.artifact_codec_decode.decode(b, lim) catch {
+            e => { std.sys.Stdio.eprintln("decode failed: ${e.display()}"); return 1 }
+        }
+        ms.push(move m)
+        arts.push(move a)
+    }
+    let best_enc: u64 = std.u64.MAX
+    let chk_enc: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let s: u64 = 0
+        for _ in 0..20u64 {
+            for idx in 0..arts.len() {
+                let bs = light_cljs.artifact_codec.encode(arts[idx], ms[idx].fields) catch {
+                    light_cljs.artifact_codec.EncodeError { msg } => {
+                        std.sys.Stdio.eprintln("encode failed: $msg")
+                        return 1
+                    }
+                }
+                s = add_wrap(s, fnv_bytes(bs))
+            }
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk_enc = s
+        if dt < best_enc { best_enc = dt }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("bench artifact-decode ms=")
+    push_ms(mut out, best_dec)
+    out.push_str(" checksum=$chk_dec\n")
+    out.push_str("bench artifact-encode ms=")
+    push_ms(mut out, best_enc)
+    out.push_str(" checksum=$chk_enc\n")
+    write_stdout(out)
+}
+
+pub fn run_stage6h3_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let cmd = args[0].clone()
+    if cmd == "stage6h3-synthetic" && args.len() >= 2 { return cmd_synthetic(args[1]) }
+    if cmd == "stage6h3-inspect" && args.len() >= 2 {
+        let rd = if args.len() >= 3 { args[2].clone() } else { "" }
+        return cmd_inspect(args[1], rd)
+    }
+    if cmd == "stage6h3-errors" { return cmd_errors() }
+    if cmd == "stage6h3-bench" && args.len() >= 2 { return cmd_bench(args) }
+    std.sys.Stdio.eprintln("usage: stage6h3-<synthetic OUT|inspect IN [REENCODE]|errors|bench FILES...>")
+    2
+}
