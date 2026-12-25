@@ -2139,6 +2139,10 @@ priv fn push_call_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64,
         return false
     }
     let fid = h.objs[cid].func_id.to_u64()
+    if !code.cold_fn_offs.is_empty() && !bbp.vm.code.thaw_fn(mut code, fid) {
+        h.fault = .InvalidState
+        return false
+    }
     let f = code.functions[fid]
     let lb = h.locals.len()
     let n_locals = f.locals.to_u64()
@@ -4753,11 +4757,12 @@ priv fn is_str_length_key(h: VmHeap, kv: bbp.vm.value.Value) -> bool {
         && h.units[s + 3] == 103 && h.units[s + 4] == 116 && h.units[s + 5] == 104
 }
 
-priv fn fast_call_closure_from_stack(mut h: VmHeap, code: bbp.vm.code.Code, base: u64, n: u64, callee: bbp.vm.value.Value) -> bool {
+priv fn fast_call_closure_from_stack(mut h: VmHeap, mut code: bbp.vm.code.Code, base: u64, n: u64, callee: bbp.vm.value.Value) -> bool {
     if !bbp.vm.value.is_object(callee) { return false }
     let cid = bbp.vm.value.id(callee).to_u64()
     if cid >= h.objs.len() || !(h.objs[cid].kind is .Closure) { return false }
     let fid = h.objs[cid].func_id.to_u64()
+    if !code.cold_fn_offs.is_empty() && !bbp.vm.code.thaw_fn(mut code, fid) { return false }
     let f = code.functions[fid]
     if f.kind >= 2 || f.generator || f.asynchronous { return false }
     let lb = h.locals.len()
@@ -5137,7 +5142,7 @@ priv fn run_until_depth_inner(
                 let n = argc.to_u64()
                 let base = h.operands.len() - n - 1
                 let callee = h.operands[base]
-                if fast_call_closure_from_stack(mut h, code, base, n, callee) {
+                if fast_call_closure_from_stack(mut h, mut code, base, n, callee) {
                     if jit_yield && lc.method_enabled && note_method_call(mut lc, h.frames[h.frames.len() - 1].fid) {
                         return .None
                     }
@@ -5513,7 +5518,12 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
         dst.ins.push(rebase_ins(ins, ins_off.to_u32()))
     }
     dst.functions.reserve(src.functions.len())
+    let had_cold = !dst.cold_fn_offs.is_empty()
     for nf in src.functions {
+        if had_cold {
+            dst.cold_fn_offs.push(bbp.vm.code.COLD_THAWED)
+            dst.cold_fn_lens.push(0)
+        }
         dst.functions.push(bbp.vm.code.Function {
             start: nf.start + ins_off.to_u32()
             count: nf.count

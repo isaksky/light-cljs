@@ -244,7 +244,7 @@ pub fn method_ensure_init(mut mc: MethodCache, code: bbp.vm.code.Code) -> bool n
 pub fn method_compile_fn(
     mut mc: MethodCache,
     mut lc: bbp.vm.numeric_loop.LoopCache,
-    code: bbp.vm.code.Code,
+    mut code: bbp.vm.code.Code,
     fid: u64
 ) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !method_ensure_init(mut mc, code) || fid >= mc.fn_ptrs.len() {
@@ -261,6 +261,12 @@ pub fn method_compile_fn(
     while lc.method_state.len() <= fid {
         lc.method_state.push(0)
         lc.method_hot.push(0)
+    }
+    if !code.cold_fn_offs.is_empty() && !bbp.vm.code.thaw_fn(mut code, fid) {
+        mc.fn_ptrs[fid] = 1
+        lc.method_state[fid] = 1
+        mc.stats.skipped += 1
+        return 0
     }
     if !bbp.vm.jit_method.eligible(code, fid.to_i64()) {
         mc.fn_ptrs[fid] = 1
@@ -298,7 +304,7 @@ pub fn method_compile_fn(
 priv fn method_prepare_fn(
     mut mc: MethodCache,
     mut lc: bbp.vm.numeric_loop.LoopCache,
-    code: bbp.vm.code.Code,
+    mut code: bbp.vm.code.Code,
     fid: u64
 ) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !method_ensure_init(mut mc, code) || fid >= mc.fn_ptrs.len() {
@@ -311,7 +317,7 @@ priv fn method_prepare_fn(
     if ptr == 1 {
         return 0
     }
-    method_compile_fn(mut mc, mut lc, code, fid)
+    method_compile_fn(mut mc, mut lc, mut code, fid)
 }
 
 priv fn find_global_str_word(mut h: bbp.vm.eval_core.VmHeap, s: str) -> u64 {
@@ -464,7 +470,7 @@ pub fn method_try_enter(
     mut mc: MethodCache,
     mut lc: bbp.vm.numeric_loop.LoopCache,
     mut h: bbp.vm.eval_core.VmHeap,
-    code: bbp.vm.code.Code,
+    mut code: bbp.vm.code.Code,
     step_limit: i64
 ) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !bbp.host.jit.is_arm64() || !h.jit_enabled || h.frames.is_empty() {
@@ -483,7 +489,7 @@ pub fn method_try_enter(
     if left <= 0 {
         return false
     }
-    let code_ptr = method_prepare_fn(mut mc, mut lc, code, fr.fid)
+    let code_ptr = method_prepare_fn(mut mc, mut lc, mut code, fr.fid)
     if code_ptr == 0 {
         return false
     }
@@ -537,7 +543,7 @@ pub fn method_try_enter(
             let want = ctx.read_at(bbp.vm.jit_method.CTX_WANT_COMPILE_FID)
             if want > 0 {
                 let wfid = want - 1
-                if method_compile_fn(mut mc, mut lc, code, wfid) != 0 {
+                if method_compile_fn(mut mc, mut lc, mut code, wfid) != 0 {
                     mc.stats.retries += 1
                     continue
                 }
@@ -569,7 +575,7 @@ pub fn evaluate_method_jit(
     loop {
         if lc.method_ready && !h.frames.is_empty() {
             lc.method_ready = false
-            let entered = method_try_enter(mut mc, mut lc, mut h, code, step_limit)
+            let entered = method_try_enter(mut mc, mut lc, mut h, mut code, step_limit)
             if entered {
                 if h.fault != .None {
                     return bbp.vm.eval_core.EvalResult {

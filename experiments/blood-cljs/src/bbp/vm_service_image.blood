@@ -4,7 +4,7 @@ namespace bbp.vm.service_image
 // `bbp.vm.snapshot.VmSnapshot`, mirroring `crates/bbp-vm/src/service_image.rs`.
 // Header layout (16 B): "BBPS" (4 B) | format_version u32le (1) | fnv1a64 u64le.
 
-pub const FORMAT_VERSION: u32 = 1
+pub const FORMAT_VERSION: u32 = 2
 
 @overflow(wrap)
 priv fn fnv1a_bytes(data: [u8]) -> u64 {
@@ -336,226 +336,6 @@ priv fn write_ins(mut out: std.bytes.Bytes, ins: bbp.vm.code.Ins) {
         .PrivateIn => out.push_byte(124)
         .DefinePrivate { op } => { out.push_byte(125); out.push_byte(op) }
         .RegExpLiteral { k } => { out.push_byte(126); out.push_u16_le(k) }
-    }
-}
-
-priv fn read_ins(data: [u8], mut at: u64) -> Option<bbp.vm.code.Ins> {
-    let .Some(tag) = read_u8(data, mut at) else { return .None }
-    match tag {
-        0 => { let .Some(k) = read_u16(data, mut at) else { return .None }; .Some(.Const { k }) }
-        1 => {
-            let .Some(k) = read_u16(data, mut at) else { return .None }
-            let .Some(nullish) = read_bool(data, mut at) else { return .None }
-            .Some(.ConstTest { k, nullish })
-        }
-        2 => .Some(.Undefined)
-        3 => { let .Some(slot) = read_u16(data, mut at) else { return .None }; .Some(.Load { slot }) }
-        4 => {
-            let .Some(slot) = read_u16(data, mut at) else { return .None }
-            let .Some(k) = read_u16(data, mut at) else { return .None }
-            .Some(.LoadGetNamed { slot, k })
-        }
-        5 => {
-            let .Some(slot) = read_u8(data, mut at) else { return .None }
-            let .Some(dst) = read_u8(data, mut at) else { return .None }
-            let .Some(k) = read_u16(data, mut at) else { return .None }
-            .Some(.LoadGetNamedStore { slot, dst, k })
-        }
-        6 => {
-            let .Some(slot) = read_u16(data, mut at) else { return .None }
-            let .Some(rel) = read_i16(data, mut at) else { return .None }
-            .Some(.LoadJumpUnless { slot, rel })
-        }
-        7 => {
-            let .Some(a) = read_u16(data, mut at) else { return .None }
-            let .Some(b) = read_u16(data, mut at) else { return .None }
-            .Some(.LoadLoad { a, b })
-        }
-        8 => {
-            let .Some(slot) = read_u16(data, mut at) else { return .None }
-            let .Some(k) = read_u16(data, mut at) else { return .None }
-            .Some(.LoadConst { slot, k })
-        }
-        9 => { let .Some(slot) = read_u16(data, mut at) else { return .None }; .Some(.Store { slot }) }
-        10 => .Some(.Pop)
-        11 => .Some(.Dup)
-        12 => { let .Some(k) = read_u16(data, mut at) else { return .None }; .Some(.DupGetNamed { k }) }
-        13 => {
-            let .Some(k) = read_u16(data, mut at) else { return .None }
-            let .Some(slot) = read_u16(data, mut at) else { return .None }
-            .Some(.DupGetNamedLoad { k, slot })
-        }
-        14 => { let .Some(slot) = read_u16(data, mut at) else { return .None }; .Some(.DupStorePop { slot }) }
-        15 => { let .Some(to) = read_u32(data, mut at) else { return .None }; .Some(.DupAnd { to }) }
-        16 => { let .Some(to) = read_u32(data, mut at) else { return .None }; .Some(.DupOr { to }) }
-        17 => { let .Some(to) = read_u32(data, mut at) else { return .None }; .Some(.DupPresent { to }) }
-        18 => { let .Some(to) = read_u32(data, mut at) else { return .None }; .Some(.DupNullish { to }) }
-        19 => .Some(.Dup2)
-        20 => .Some(.Dup3)
-        21 => { let .Some(op) = read_u8(data, mut at) else { return .None }; .Some(.Binary { op }) }
-        22 => .Some(.StrictEq)
-        23 => { let .Some(to) = read_u32(data, mut at) else { return .None }; .Some(.StrictEqJumpUnless { to }) }
-        24 => .Some(.StrictEqNot)
-        25 => { let .Some(to) = read_u32(data, mut at) else { return .None }; .Some(.StrictEqNotBranch { to }) }
-        26 => .Some(.Not)
-        27 => { let .Some(to) = read_u32(data, mut at) else { return .None }; .Some(.NotBranch { to }) }
-        28 => { let .Some(to) = read_u32(data, mut at) else { return .None }; .Some(.Jump { to }) }
-        29 => { let .Some(to) = read_u32(data, mut at) else { return .None }; .Some(.JumpUnless { to }) }
-        30 => .Some(.Return)
-        31 => { let .Some(bare) = read_bool(data, mut at) else { return .None }; .Some(.NewObject { bare }) }
-        32 => .Some(.NewArray)
-        33 => { let .Some(to) = read_u32(data, mut at) else { return .None }; .Some(.Try { to }) }
-        34 => .Some(.Throw)
-        35 => .Some(.EndTry)
-        36 => { let .Some(op) = read_u8(data, mut at) else { return .None }; .Some(.Unary { op }) }
-        37 => .Some(.Numeric2)
-        38 => {
-            let .Some(child) = read_u16(data, mut at) else { return .None }
-            let .Some(home) = read_bool(data, mut at) else { return .None }
-            .Some(.Closure { child, home })
-        }
-        39 => { let .Some(argc) = read_u16(data, mut at) else { return .None }; .Some(.Call { argc }) }
-        40 => { let .Some(argc) = read_u16(data, mut at) else { return .None }; .Some(.CallMethod { argc }) }
-        41 => { let .Some(done_to) = read_u32(data, mut at) else { return .None }; .Some(.CallIterNext { done_to }) }
-        42 => .Some(.Arguments)
-        43 => { let .Some(slot) = read_u16(data, mut at) else { return .None }; .Some(.ArgumentsStore { slot }) }
-        44 => .Some(.MappedArguments)
-        45 => {
-            let .Some(skip) = read_u16(data, mut at) else { return .None }
-            let .Some(forward) = read_bool(data, mut at) else { return .None }
-            .Some(.Rest { skip, forward })
-        }
-        46 => .Some(.Callee)
-        47 => { let .Some(slot) = read_u16(data, mut at) else { return .None }; .Some(.Capture { slot }) }
-        48 => { let .Some(slot) = read_u16(data, mut at) else { return .None }; .Some(.CaptureRead { slot }) }
-        49 => {
-            let .Some(slot) = read_u16(data, mut at) else { return .None }
-            let .Some(local) = read_u16(data, mut at) else { return .None }
-            .Some(.CaptureReadLoad { slot, local })
-        }
-        50 => {
-            let .Some(slot) = read_u16(data, mut at) else { return .None }
-            let .Some(k) = read_u16(data, mut at) else { return .None }
-            .Some(.CaptureReadConst { slot, k })
-        }
-        51 => {
-            let .Some(a) = read_u16(data, mut at) else { return .None }
-            let .Some(b) = read_u16(data, mut at) else { return .None }
-            .Some(.CapturePair { a, b })
-        }
-        52 => {
-            let .Some(immutable) = read_bool(data, mut at) else { return .None }
-            let .Some(sealable) = read_bool(data, mut at) else { return .None }
-            .Some(.NewCell { immutable, sealable })
-        }
-        53 => .Some(.InitCell)
-        54 => .Some(.ReadCell)
-        55 => .Some(.WriteCell)
-        56 => { let .Some(k) = read_u16(data, mut at) else { return .None }; .Some(.GetNamed { k }) }
-        57 => .Some(.GetIndexed)
-        58 => {
-            let .Some(k) = read_u16(data, mut at) else { return .None }
-            let .Some(strict) = read_bool(data, mut at) else { return .None }
-            .Some(.SetNamed { k, strict })
-        }
-        59 => {
-            let .Some(k) = read_u16(data, mut at) else { return .None }
-            let .Some(half) = read_u8(data, mut at) else { return .None }
-            .Some(.DefineNamed { k, half })
-        }
-        60 => { let .Some(strict) = read_bool(data, mut at) else { return .None }; .Some(.SetIndexed { strict }) }
-        61 => { let .Some(half) = read_u8(data, mut at) else { return .None }; .Some(.DefineIndexed { half }) }
-        62 => .Some(.SetProto)
-        63 => { let .Some(strict) = read_bool(data, mut at) else { return .None }; .Some(.Delete { strict }) }
-        64 => .Some(.In)
-        65 => .Some(.Append)
-        66 => .Some(.ResolveThis)
-        67 => { let .Some(sloppy) = read_bool(data, mut at) else { return .None }; .Some(.This { sloppy }) }
-        68 => .Some(.Global)
-        69 => {
-            let .Some(k) = read_u16(data, mut at) else { return .None }
-            let .Some(throws) = read_bool(data, mut at) else { return .None }
-            .Some(.GetGlobal { k, throws })
-        }
-        70 => {
-            let .Some(kind) = read_u8(data, mut at) else { return .None }
-            let .Some(count) = read_u16(data, mut at) else { return .None }
-            .Some(.Literal { kind, count })
-        }
-        71 => { let .Some(op) = read_u16(data, mut at) else { return .None }; .Some(.Form { op }) }
-        72 => .Some(.ToString)
-        73 => {
-            let .Some(opcode) = read_u8(data, mut at) else { return .None }
-            let .Some(arg) = read_u16(data, mut at) else { return .None }
-            .Some(.Unsupported { opcode, arg })
-        }
-        74 => { let .Some(argc) = read_u16(data, mut at) else { return .None }; .Some(.Construct { argc }) }
-        75 => .Some(.NewTarget)
-        76 => { let .Some(to) = read_u32(data, mut at) else { return .None }; .Some(.PushFinally { to }) }
-        77 => .Some(.PopFinally)
-        78 => .Some(.EndFinally)
-        79 => .Some(.CallFinally)
-        80 => .Some(.DropCompletion)
-        81 => { let .Some(what) = read_u8(data, mut at) else { return .None }; .Some(.Pending { what }) }
-        82 => .Some(.ForInStart)
-        83 => .Some(.ForInNext)
-        84 => .Some(.OwnKeys)
-        85 => .Some(.IsEnumerable)
-        86 => .Some(.CopyData)
-        87 => .Some(.ToPropertyKey)
-        88 => .Some(.RequireCoercible)
-        89 => .Some(.TypeOf)
-        90 => .Some(.ToObject)
-        91 => .Some(.Instanceof)
-        92 => { let .Some(asynchronous) = read_bool(data, mut at) else { return .None }; .Some(.GetIterator { asynchronous }) }
-        93 => .Some(.RequireObject)
-        94 => .Some(.AppendHole)
-        95 => .Some(.IsCell)
-        96 => .Some(.IsObject)
-        97 => { let .Some(k) = read_u16(data, mut at) else { return .None }; .Some(.ComputedName { k }) }
-        98 => { let .Some(asynchronous) = read_bool(data, mut at) else { return .None }; .Some(.GeneratorStart { asynchronous }) }
-        99 => .Some(.GeneratorInitialYield)
-        100 => { let .Some(star) = read_bool(data, mut at) else { return .None }; .Some(.GeneratorYield { star }) }
-        101 => .Some(.AsyncStart)
-        102 => .Some(.Await)
-        103 => {
-            let .Some(argc) = read_u16(data, mut at) else { return .None }
-            let .Some(method) = read_bool(data, mut at) else { return .None }
-            let .Some(spread) = read_bool(data, mut at) else { return .None }
-            .Some(.DirectEval { argc, method, spread })
-        }
-        104 => .Some(.SloppyThis)
-        105 => .Some(.CheckSpread)
-        106 => { let .Some(method) = read_bool(data, mut at) else { return .None }; .Some(.CallSpread { method }) }
-        107 => .Some(.ConstructSpread)
-        108 => {
-            let .Some(op) = read_u8(data, mut at) else { return .None }
-            let .Some(k) = read_u16(data, mut at) else { return .None }
-            .Some(.GlobalOp { op, k })
-        }
-        109 => { let .Some(kind) = read_u8(data, mut at) else { return .None }; .Some(.ThrowError { kind }) }
-        110 => { let .Some(count) = read_u16(data, mut at) else { return .None }; .Some(.TemplateObject { count }) }
-        111 => { let .Some(half) = read_u8(data, mut at) else { return .None }; .Some(.DefineClass { half }) }
-        112 => .Some(.CheckHeritage)
-        113 => .Some(.InitHeritage)
-        114 => .Some(.SuperConstructor)
-        115 => {
-            let .Some(argc) = read_u16(data, mut at) else { return .None }
-            let .Some(spread) = read_bool(data, mut at) else { return .None }
-            .Some(.ConstructSuper { argc, spread })
-        }
-        116 => .Some(.BindThis)
-        117 => .Some(.SuperBase)
-        118 => .Some(.GetSuper)
-        119 => { let .Some(strict) = read_bool(data, mut at) else { return .None }; .Some(.SetSuper { strict }) }
-        120 => .Some(.SuperKey)
-        121 => { let .Some(k) = read_u16(data, mut at) else { return .None }; .Some(.NewPrivate { k }) }
-        122 => .Some(.GetPrivate)
-        123 => .Some(.PutPrivate)
-        124 => .Some(.PrivateIn)
-        125 => { let .Some(op) = read_u8(data, mut at) else { return .None }; .Some(.DefinePrivate { op }) }
-        126 => { let .Some(k) = read_u16(data, mut at) else { return .None }; .Some(.RegExpLiteral { k }) }
-        _ => .None
     }
 }
 
@@ -1184,7 +964,25 @@ pub fn encode(snap: bbp.vm.snapshot.VmSnapshot) -> Vec<u8> {
         out.push_u32_le(f.text_end)
     }
     out.push_u32_le(snap.ins.len().to_u32())
-    for ins in snap.ins { write_ins(mut out, ins) }
+    let ins_bytes_len_pos = out.len()
+    out.push_u32_le(0)
+    let ins_data_start = out.len()
+    let ins_starts: Vec<u32> = Vec.with_capacity(snap.ins.len() + 1)
+    for ins in snap.ins {
+        ins_starts.push((out.len() - ins_data_start).to_u32())
+        write_ins(mut out, ins)
+    }
+    ins_starts.push((out.len() - ins_data_start).to_u32())
+    let ins_byte_len = (out.len() - ins_data_start).to_u32()
+    out.push_u32_le(snap.functions.len().to_u32())
+    for f in snap.functions {
+        let s_idx = f.start.to_u64()
+        let e_idx = s_idx + f.count.to_u64()
+        let off = ins_starts[s_idx]
+        let len = ins_starts[e_idx] - off
+        out.push_u32_le(off)
+        out.push_u32_le(len)
+    }
     write_u32s(mut out, snap.children)
     write_u16s(mut out, snap.code_units)
     out.push_u32_le(snap.sites.len().to_u32())
@@ -1208,6 +1006,7 @@ pub fn encode(snap: bbp.vm.snapshot.VmSnapshot) -> Vec<u8> {
     }
 
     let raw = out.into_vec()
+    raw.put_u32_le(ins_bytes_len_pos, ins_byte_len)
     let csum = fnv1a_bytes(raw[16..raw.len()])
     raw.put_u64_le(8, csum)
     move raw
@@ -1730,14 +1529,63 @@ priv fn read_functions_vec(data: [u8], mut at: u64) -> Option<Vec<bbp.vm.code.Fu
 @overflow(wrap)
 priv fn read_ins_vec(data: [u8], mut at: u64, mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<Vec<bbp.vm.code.Ins>> {
     let .Some(in32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let .Some(byte_len32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
     let inn = in32.to_u64()
-    if inn > data.len() - at { return fail_ctrl_none(mut ctrl, .Length) }
+    let byte_len = byte_len32.to_u64()
+    if byte_len > data.len() - at { return fail_ctrl_none(mut ctrl, .Length) }
+    let end_at = at + byte_len
+    let ins_slice = data[at..end_at]
+    let ins_at: u64 = 0
     let ins: Vec<bbp.vm.code.Ins> = Vec.with_capacity(inn)
     for _ in 0..inn {
-        let .Some(op) = read_ins(data, mut at) else { return fail_ctrl_none(mut ctrl, .Code) }
+        let .Some(op) = bbp.vm.code.decode_cold_ins(ins_slice, mut ins_at) else { return fail_ctrl_none(mut ctrl, .Code) }
         ins.push(op)
     }
+    if ins_at != byte_len { return fail_ctrl_none(mut ctrl, .Length) }
+    at = end_at
+    let .Some(fn32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let fnn = fn32.to_u64()
+    if fnn > (data.len() - at) / 8 { return fail_ctrl_none(mut ctrl, .Length) }
+    at += fnn * 8
     .Some(move ins)
+}
+
+@overflow(wrap)
+priv fn read_cold_ins_tables(
+    data: [u8],
+    mut at: u64,
+    expected_ins: u64,
+    expected_fns: u64,
+    mut ctrl: bbp.vm.snapshot.SnapControl
+) -> Option<(Vec<u8>, Vec<u32>, Vec<u32>)> {
+    let .Some(in32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let .Some(byte_len32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    if in32.to_u64() != expected_ins { return fail_ctrl_none(mut ctrl, .Length) }
+    let byte_len = byte_len32.to_u64()
+    if byte_len > data.len() - at { return fail_ctrl_none(mut ctrl, .Length) }
+    let slice = data[at..(at + byte_len)]
+    let cold_bytes: Vec<u8> = Vec.with_capacity(byte_len)
+    for b in slice { cold_bytes.push(b) }
+    at += byte_len
+    let .Some(fn32) = read_u32(data, mut at) else { return fail_ctrl_none(mut ctrl, .Length) }
+    let fnn = fn32.to_u64()
+    if fnn != expected_fns || fnn > (data.len() - at) / 8 { return fail_ctrl_none(mut ctrl, .Length) }
+    let tab = data[at..(at + fnn * 8)]
+    let offs: Vec<u32> = Vec.with_capacity(fnn)
+    let lens: Vec<u32> = Vec.with_capacity(fnn)
+    let toff: u64 = 0
+    for _ in 0..fnn {
+        let co = le_u32(tab, toff)
+        let cl = le_u32(tab, toff + 4)
+        if co.to_u64() > byte_len || cl.to_u64() > byte_len - co.to_u64() {
+            return fail_ctrl_none(mut ctrl, .Code)
+        }
+        offs.push(co)
+        lens.push(cl)
+        toff += 8
+    }
+    at += fnn * 8
+    .Some((move cold_bytes, move offs, move lens))
 }
 
 @overflow(wrap)
@@ -1802,6 +1650,10 @@ priv fn fail_ctrl_none<T>(mut ctrl: bbp.vm.snapshot.SnapControl, err: bbp.vm.sna
 }
 
 pub fn decode(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.snapshot.VmSnapshot> {
+    decode_mode(data, false, mut ctrl)
+}
+
+priv fn decode_mode(data: [u8], lazy: bool, mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.snapshot.VmSnapshot> {
     if data.len() < 16 { return fail_ctrl(mut ctrl, .Length) }
     if data[0] != 'B' || data[1] != 'B' || data[2] != 'P' || data[3] != 'S' {
         return fail_ctrl(mut ctrl, .Version)
@@ -1847,7 +1699,19 @@ pub fn decode(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.v
     let .Some(typed_arrays) = read_typed_arrays_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(ta_protos) = read_u32s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(functions) = read_functions_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
-    let .Some(ins) = read_ins_vec(data, mut at, mut ctrl) else { return .None }
+    let ins: Vec<bbp.vm.code.Ins> = []
+    let cold_ins_bytes: Vec<u8> = []
+    let cold_fn_offs: Vec<u32> = []
+    let cold_fn_lens: Vec<u32> = []
+    if lazy {
+        let .Some((cb, co, cl)) = read_cold_ins_tables(data, mut at, header.ins_count, functions.len(), mut ctrl) else { return .None }
+        cold_ins_bytes = move cb
+        cold_fn_offs = move co
+        cold_fn_lens = move cl
+    } else {
+        let .Some(decoded_ins) = read_ins_vec(data, mut at, mut ctrl) else { return .None }
+        ins = move decoded_ins
+    }
     let .Some(children) = read_u32s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(code_units) = read_u16s(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
     let .Some(sites) = read_sites_vec(data, mut at) else { return fail_ctrl(mut ctrl, .Length) }
@@ -1909,6 +1773,9 @@ pub fn decode(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.v
         heights: []
         patterns: []
         pattern_ops: []
+        cold_ins_bytes: move cold_ins_bytes
+        cold_fn_offs: move cold_fn_offs
+        cold_fn_lens: move cold_fn_lens
     }
     if include_dbg && !read_debug_code(data, mut at, mut snap) {
         return fail_ctrl(mut ctrl, .Length)
@@ -1935,6 +1802,6 @@ pub fn freeze_js(source: [u8], step_limit: i64, mut ctrl: bbp.vm.snapshot.SnapCo
 }
 
 pub fn install_image(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.eval_core.SessionVm> {
-    let .Some(snap) = decode(data, mut ctrl) else { return .None }
+    let .Some(snap) = decode_mode(data, true, mut ctrl) else { return .None }
     bbp.vm.snapshot.into_session(move snap, mut ctrl)
 }

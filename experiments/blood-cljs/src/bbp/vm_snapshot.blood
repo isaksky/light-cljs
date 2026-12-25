@@ -228,6 +228,9 @@ pub struct VmSnapshot {
     pub heights: Vec<u32>
     pub patterns: Vec<bbp.vm.program.Pattern>
     pub pattern_ops: Vec<bbp.vm.program.PatternOp>
+    pub cold_ins_bytes: Vec<u8>
+    pub cold_fn_offs: Vec<u32>
+    pub cold_fn_lens: Vec<u32>
 }
 
 pub const FLAG_HAS_PROTO: u8 = 1
@@ -394,8 +397,9 @@ priv fn validate_frame(snap: VmSnapshot, f: bbp.vm.eval_core.CallFrame) -> bool 
 }
 
 priv fn validate_handlers(snap: VmSnapshot, hs: Vec<bbp.vm.eval_core.ExHandler>) -> bool {
+    let ins_n = if !snap.cold_ins_bytes.is_empty() { snap.header.ins_count } else { snap.ins.len() }
     for hd in hs {
-        if hd.target_pc > snap.ins.len() { return false }
+        if hd.target_pc > ins_n { return false }
         if !validate_val(snap, hd.value, true) { return false }
     }
     true
@@ -458,6 +462,7 @@ pub fn footprint_bytes(snap: VmSnapshot) -> u64 {
     total += snap.ta_protos.len() * 4
     total += snap.functions.len() * std.mem.size_of<bbp.vm.code.Function>()
     total += snap.ins.len() * std.mem.size_of<bbp.vm.code.Ins>()
+    total += snap.cold_ins_bytes.len()
     total += snap.children.len() * 4
     total += snap.code_units.len() * 2
     total += snap.sites.len() * std.mem.size_of<bbp.vm.code.Site>()
@@ -488,7 +493,7 @@ pub fn stats(snap: VmSnapshot) -> SnapStats {
         consts: snap.consts.len()
         captures: snap.captures.len()
         functions: snap.functions.len()
-        ins: snap.ins.len()
+        ins: if !snap.cold_ins_bytes.is_empty() { snap.header.ins_count } else { snap.ins.len() }
         footprint_bytes: footprint_bytes(snap)
     }
 }
@@ -504,7 +509,7 @@ priv fn validate_header_counts(snap: VmSnapshot) -> bool {
         && hd.const_count == snap.consts.len()
         && hd.capture_count == snap.captures.len()
         && hd.fn_count == snap.functions.len()
-        && hd.ins_count == snap.ins.len()
+        && (hd.ins_count == snap.ins.len() || (!snap.cold_ins_bytes.is_empty() && snap.cold_fn_offs.len() == snap.functions.len() && snap.cold_fn_lens.len() == snap.functions.len()))
         && hd.code_unit_count == snap.code_units.len()
         && hd.child_count == snap.children.len()
         && hd.site_count == snap.sites.len()
@@ -613,9 +618,18 @@ pub fn validate(snap: VmSnapshot, mut ctrl: SnapControl) -> bool {
         if !poll(mut ctrl, 1) { return false }
         if !range_in_bounds(se.start, se.len, snap.units.len()) { return reject(mut ctrl, .Link) }
     }
-    for fn_rec in snap.functions {
+    let ins_bound = if !snap.cold_ins_bytes.is_empty() { snap.header.ins_count } else { snap.ins.len() }
+    for fi in 0..snap.functions.len() {
+        let fn_rec = snap.functions[fi]
         if !poll(mut ctrl, 1) { return false }
-        if !range_in_bounds(fn_rec.start.to_u64(), fn_rec.count.to_u64(), snap.ins.len()) { return reject(mut ctrl, .Code) }
+        if !range_in_bounds(fn_rec.start.to_u64(), fn_rec.count.to_u64(), ins_bound) { return reject(mut ctrl, .Code) }
+        if !snap.cold_ins_bytes.is_empty() {
+            let co = snap.cold_fn_offs[fi]
+            let cl = snap.cold_fn_lens[fi].to_u64()
+            if co != bbp.vm.code.COLD_THAWED && !range_in_bounds(co.to_u64(), cl, snap.cold_ins_bytes.len()) {
+                return reject(mut ctrl, .Code)
+            }
+        }
         if fn_rec.constants.to_u64() > snap.consts.len() { return reject(mut ctrl, .Code) }
         if fn_rec.children.to_u64() > snap.children.len() { return reject(mut ctrl, .Code) }
         if fn_rec.name_len > 0 && !range_in_bounds(fn_rec.name_start.to_u64(), fn_rec.name_len.to_u64(), snap.code_units.len()) {
@@ -628,7 +642,7 @@ pub fn validate(snap: VmSnapshot, mut ctrl: SnapControl) -> bool {
     }
     for st in snap.sites {
         if !poll(mut ctrl, 1) { return false }
-        if st.op.to_u64() >= snap.ins.len() { return reject(mut ctrl, .Code) }
+        if st.op.to_u64() >= ins_bound { return reject(mut ctrl, .Code) }
         if !range_in_bounds(st.sources.to_u64(), st.count.to_u64(), snap.site_sources.len()) { return reject(mut ctrl, .Code) }
         if !range_in_bounds(st.record.to_u64(), st.length.to_u64(), snap.site_records.len()) { return reject(mut ctrl, .Code) }
     }
@@ -917,6 +931,31 @@ pub fn capture_with_options(
         eval_fn_oid: h.eval_fn_oid
     }
 
+    let cap_ins = copy_vec(c.ins)
+    if !c.cold_fn_offs.is_empty() {
+        for fi in 0..c.functions.len() {
+            if fi < c.cold_fn_offs.len() && c.cold_fn_offs[fi] != bbp.vm.code.COLD_THAWED {
+                let off = c.cold_fn_offs[fi].to_u64()
+                let len = c.cold_fn_lens[fi].to_u64()
+                if off > c.cold_ins_bytes.len() || len > c.cold_ins_bytes.len() - off {
+                    let _ = reject(mut ctrl, .Code)
+                    return .None
+                }
+                let slice = c.cold_ins_bytes[off..(off + len)]
+                let f = c.functions[fi]
+                let fstart = f.start.to_u64()
+                let fcount = f.count.to_u64()
+                let at: u64 = 0
+                for k in 0..fcount {
+                    let .Some(op) = bbp.vm.code.decode_cold_ins(slice, mut at) else {
+                        let _ = reject(mut ctrl, .Code)
+                        return .None
+                    }
+                    cap_ins[fstart + k] = op
+                }
+            }
+        }
+    }
     let inc = opts.include_debug_code
     let snap = VmSnapshot {
         header: move header
@@ -954,7 +993,7 @@ pub fn capture_with_options(
         typed_arrays: copy_vec(h.typed_arrays)
         ta_protos: copy_vec(h.ta_protos)
         functions: copy_vec(c.functions)
-        ins: copy_vec(c.ins)
+        ins: move cap_ins
         children: copy_vec(c.children)
         code_units: copy_vec(c.units)
         sites: copy_vec(c.sites)
@@ -972,6 +1011,9 @@ pub fn capture_with_options(
         heights: if inc { copy_vec(c.heights) } else { [] }
         patterns: if inc { copy_vec(c.patterns) } else { [] }
         pattern_ops: if inc { copy_vec(c.pattern_ops) } else { [] }
+        cold_ins_bytes: []
+        cold_fn_offs: []
+        cold_fn_lens: []
     }
     if !validate(snap, mut ctrl) {
         return .None
@@ -1013,6 +1055,9 @@ priv fn build_code_from_snap(snap: VmSnapshot) -> bbp.vm.code.Code {
         site_records: copy_vec(snap.site_records)
         patterns: if inc { copy_vec(snap.patterns) } else { [] }
         pattern_ops: if inc { copy_vec(snap.pattern_ops) } else { [] }
+        cold_ins_bytes: copy_vec(snap.cold_ins_bytes)
+        cold_fn_offs: copy_vec(snap.cold_fn_offs)
+        cold_fn_lens: copy_vec(snap.cold_fn_lens)
     }
 }
 
@@ -1302,6 +1347,14 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
     let str_count = snap.strings.len()
     let unit_count = snap.units.len()
 
+    let lazy_ins = !snap.cold_ins_bytes.is_empty()
+    let ins_vec: Vec<bbp.vm.code.Ins> = if lazy_ins {
+        let v: Vec<bbp.vm.code.Ins> = Vec.with_capacity(hd.ins_count)
+        for _ in 0..hd.ins_count { v.push(.Undefined) }
+        move v
+    } else {
+        std.mem.replace(mut snap.ins, [])
+    }
     let code = bbp.vm.code.Code {
         source_bytes: if inc { std.mem.replace(mut snap.source_bytes, []) } else { [] }
         functions: std.mem.replace(mut snap.functions, [])
@@ -1312,7 +1365,7 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
         valid: hd.code_valid
         error: .None
         error_pc: -1
-        ins: std.mem.replace(mut snap.ins, [])
+        ins: move ins_vec
         decoded: hd.code_decoded
         depths: if inc { std.mem.replace(mut snap.depths, []) } else { [] }
         deep_depths: if inc { std.mem.replace(mut snap.deep_depths, []) } else { [] }
@@ -1327,6 +1380,20 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
         site_records: std.mem.replace(mut snap.site_records, [])
         patterns: if inc { std.mem.replace(mut snap.patterns, []) } else { [] }
         pattern_ops: if inc { std.mem.replace(mut snap.pattern_ops, []) } else { [] }
+        cold_ins_bytes: if lazy_ins { std.mem.replace(mut snap.cold_ins_bytes, []) } else { [] }
+        cold_fn_offs: if lazy_ins { std.mem.replace(mut snap.cold_fn_offs, []) } else { [] }
+        cold_fn_lens: if lazy_ins { std.mem.replace(mut snap.cold_fn_lens, []) } else { [] }
+    }
+    if lazy_ins {
+        for sa in snap.suspended_asyncs {
+            if !bbp.vm.code.thaw_fn(mut code, sa.frame.fid) { let _ = reject(mut ctrl, .Code); return .None }
+        }
+        for g in snap.generators {
+            if !bbp.vm.code.thaw_fn(mut code, g.frame.fid) { let _ = reject(mut ctrl, .Code); return .None }
+        }
+        for ag in snap.async_gens {
+            if !bbp.vm.code.thaw_fn(mut code, ag.frame.fid) { let _ = reject(mut ctrl, .Code); return .None }
+        }
     }
 
     let src_props = std.mem.replace(mut snap.props, [])
@@ -1527,6 +1594,9 @@ pub fn restore_into(snap: VmSnapshot, mut dst: bbp.vm.eval_core.SessionVm, mut c
     }
     replace_vec_copy(mut dst.code.functions, snap.functions)
     replace_vec_copy(mut dst.code.ins, snap.ins)
+    replace_vec_copy(mut dst.code.cold_ins_bytes, snap.cold_ins_bytes)
+    replace_vec_copy(mut dst.code.cold_fn_offs, snap.cold_fn_offs)
+    replace_vec_copy(mut dst.code.cold_fn_lens, snap.cold_fn_lens)
     replace_vec_copy(mut dst.code.children, snap.children)
     replace_vec_copy(mut dst.code.units, snap.code_units)
     replace_vec_copy(mut dst.code.sites, snap.sites)

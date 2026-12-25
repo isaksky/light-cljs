@@ -412,6 +412,9 @@ pub struct Code {
     pub site_records: Vec<u8>
     pub patterns: Vec<bbp.vm.program.Pattern>
     pub pattern_ops: Vec<bbp.vm.program.PatternOp>
+    pub cold_ins_bytes: Vec<u8>
+    pub cold_fn_offs: Vec<u32>
+    pub cold_fn_lens: Vec<u32>
 }
 
 pub fn Code.default() -> Code {
@@ -440,7 +443,293 @@ pub fn Code.default() -> Code {
         site_records: []
         patterns: []
         pattern_ops: []
+        cold_ins_bytes: []
+        cold_fn_offs: []
+        cold_fn_lens: []
     }
+}
+
+pub const COLD_THAWED: u32 = 0xffffffff
+
+@overflow(wrap)
+priv fn cold_u8(data: [u8], mut at: u64) -> Option<u8> {
+    if at >= data.len() { return .None }
+    let b = data[at]
+    at += 1
+    .Some(b)
+}
+
+priv fn cold_bool(data: [u8], mut at: u64) -> Option<bool> {
+    let .Some(b) = cold_u8(data, mut at) else { return .None }
+    if b > 1 { return .None }
+    .Some(b == 1)
+}
+
+@overflow(wrap)
+priv fn cold_u16(data: [u8], mut at: u64) -> Option<u16> {
+    if at > data.len() || data.len() - at < 2 { return .None }
+    let v = data[at].to_u16() | (data[at + 1].to_u16() << 8)
+    at += 2
+    .Some(v)
+}
+
+priv fn cold_i16(data: [u8], mut at: u64) -> Option<i16> {
+    let .Some(v) = cold_u16(data, mut at) else { return .None }
+    .Some(v.to_i16())
+}
+
+@overflow(wrap)
+priv fn cold_u32(data: [u8], mut at: u64) -> Option<u32> {
+    if at > data.len() || data.len() - at < 4 { return .None }
+    let v = data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+    at += 4
+    .Some(v)
+}
+
+pub fn decode_cold_ins(data: [u8], mut at: u64) -> Option<Ins> {
+    let .Some(tag) = cold_u8(data, mut at) else { return .None }
+    match tag {
+        0 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.Const { k }) }
+        1 => {
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            let .Some(nullish) = cold_bool(data, mut at) else { return .None }
+            .Some(.ConstTest { k, nullish })
+        }
+        2 => .Some(.Undefined)
+        3 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.Load { slot }) }
+        4 => {
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            .Some(.LoadGetNamed { slot, k })
+        }
+        5 => {
+            let .Some(slot) = cold_u8(data, mut at) else { return .None }
+            let .Some(dst) = cold_u8(data, mut at) else { return .None }
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            .Some(.LoadGetNamedStore { slot, dst, k })
+        }
+        6 => {
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            let .Some(rel) = cold_i16(data, mut at) else { return .None }
+            .Some(.LoadJumpUnless { slot, rel })
+        }
+        7 => {
+            let .Some(a) = cold_u16(data, mut at) else { return .None }
+            let .Some(b) = cold_u16(data, mut at) else { return .None }
+            .Some(.LoadLoad { a, b })
+        }
+        8 => {
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            .Some(.LoadConst { slot, k })
+        }
+        9 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.Store { slot }) }
+        10 => .Some(.Pop)
+        11 => .Some(.Dup)
+        12 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.DupGetNamed { k }) }
+        13 => {
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            .Some(.DupGetNamedLoad { k, slot })
+        }
+        14 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.DupStorePop { slot }) }
+        15 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.DupAnd { to }) }
+        16 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.DupOr { to }) }
+        17 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.DupPresent { to }) }
+        18 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.DupNullish { to }) }
+        19 => .Some(.Dup2)
+        20 => .Some(.Dup3)
+        21 => { let .Some(op) = cold_u8(data, mut at) else { return .None }; .Some(.Binary { op }) }
+        22 => .Some(.StrictEq)
+        23 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.StrictEqJumpUnless { to }) }
+        24 => .Some(.StrictEqNot)
+        25 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.StrictEqNotBranch { to }) }
+        26 => .Some(.Not)
+        27 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.NotBranch { to }) }
+        28 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.Jump { to }) }
+        29 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.JumpUnless { to }) }
+        30 => .Some(.Return)
+        31 => { let .Some(bare) = cold_bool(data, mut at) else { return .None }; .Some(.NewObject { bare }) }
+        32 => .Some(.NewArray)
+        33 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.Try { to }) }
+        34 => .Some(.Throw)
+        35 => .Some(.EndTry)
+        36 => { let .Some(op) = cold_u8(data, mut at) else { return .None }; .Some(.Unary { op }) }
+        37 => .Some(.Numeric2)
+        38 => {
+            let .Some(child) = cold_u16(data, mut at) else { return .None }
+            let .Some(home) = cold_bool(data, mut at) else { return .None }
+            .Some(.Closure { child, home })
+        }
+        39 => { let .Some(argc) = cold_u16(data, mut at) else { return .None }; .Some(.Call { argc }) }
+        40 => { let .Some(argc) = cold_u16(data, mut at) else { return .None }; .Some(.CallMethod { argc }) }
+        41 => { let .Some(done_to) = cold_u32(data, mut at) else { return .None }; .Some(.CallIterNext { done_to }) }
+        42 => .Some(.Arguments)
+        43 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.ArgumentsStore { slot }) }
+        44 => .Some(.MappedArguments)
+        45 => {
+            let .Some(skip) = cold_u16(data, mut at) else { return .None }
+            let .Some(forward) = cold_bool(data, mut at) else { return .None }
+            .Some(.Rest { skip, forward })
+        }
+        46 => .Some(.Callee)
+        47 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.Capture { slot }) }
+        48 => { let .Some(slot) = cold_u16(data, mut at) else { return .None }; .Some(.CaptureRead { slot }) }
+        49 => {
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            let .Some(local) = cold_u16(data, mut at) else { return .None }
+            .Some(.CaptureReadLoad { slot, local })
+        }
+        50 => {
+            let .Some(slot) = cold_u16(data, mut at) else { return .None }
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            .Some(.CaptureReadConst { slot, k })
+        }
+        51 => {
+            let .Some(a) = cold_u16(data, mut at) else { return .None }
+            let .Some(b) = cold_u16(data, mut at) else { return .None }
+            .Some(.CapturePair { a, b })
+        }
+        52 => {
+            let .Some(immutable) = cold_bool(data, mut at) else { return .None }
+            let .Some(sealable) = cold_bool(data, mut at) else { return .None }
+            .Some(.NewCell { immutable, sealable })
+        }
+        53 => .Some(.InitCell)
+        54 => .Some(.ReadCell)
+        55 => .Some(.WriteCell)
+        56 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.GetNamed { k }) }
+        57 => .Some(.GetIndexed)
+        58 => {
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            let .Some(strict) = cold_bool(data, mut at) else { return .None }
+            .Some(.SetNamed { k, strict })
+        }
+        59 => {
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            let .Some(half) = cold_u8(data, mut at) else { return .None }
+            .Some(.DefineNamed { k, half })
+        }
+        60 => { let .Some(strict) = cold_bool(data, mut at) else { return .None }; .Some(.SetIndexed { strict }) }
+        61 => { let .Some(half) = cold_u8(data, mut at) else { return .None }; .Some(.DefineIndexed { half }) }
+        62 => .Some(.SetProto)
+        63 => { let .Some(strict) = cold_bool(data, mut at) else { return .None }; .Some(.Delete { strict }) }
+        64 => .Some(.In)
+        65 => .Some(.Append)
+        66 => .Some(.ResolveThis)
+        67 => { let .Some(sloppy) = cold_bool(data, mut at) else { return .None }; .Some(.This { sloppy }) }
+        68 => .Some(.Global)
+        69 => {
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            let .Some(throws) = cold_bool(data, mut at) else { return .None }
+            .Some(.GetGlobal { k, throws })
+        }
+        70 => {
+            let .Some(kind) = cold_u8(data, mut at) else { return .None }
+            let .Some(count) = cold_u16(data, mut at) else { return .None }
+            .Some(.Literal { kind, count })
+        }
+        71 => { let .Some(op) = cold_u16(data, mut at) else { return .None }; .Some(.Form { op }) }
+        72 => .Some(.ToString)
+        73 => {
+            let .Some(opcode) = cold_u8(data, mut at) else { return .None }
+            let .Some(arg) = cold_u16(data, mut at) else { return .None }
+            .Some(.Unsupported { opcode, arg })
+        }
+        74 => { let .Some(argc) = cold_u16(data, mut at) else { return .None }; .Some(.Construct { argc }) }
+        75 => .Some(.NewTarget)
+        76 => { let .Some(to) = cold_u32(data, mut at) else { return .None }; .Some(.PushFinally { to }) }
+        77 => .Some(.PopFinally)
+        78 => .Some(.EndFinally)
+        79 => .Some(.CallFinally)
+        80 => .Some(.DropCompletion)
+        81 => { let .Some(what) = cold_u8(data, mut at) else { return .None }; .Some(.Pending { what }) }
+        82 => .Some(.ForInStart)
+        83 => .Some(.ForInNext)
+        84 => .Some(.OwnKeys)
+        85 => .Some(.IsEnumerable)
+        86 => .Some(.CopyData)
+        87 => .Some(.ToPropertyKey)
+        88 => .Some(.RequireCoercible)
+        89 => .Some(.TypeOf)
+        90 => .Some(.ToObject)
+        91 => .Some(.Instanceof)
+        92 => { let .Some(asynchronous) = cold_bool(data, mut at) else { return .None }; .Some(.GetIterator { asynchronous }) }
+        93 => .Some(.RequireObject)
+        94 => .Some(.AppendHole)
+        95 => .Some(.IsCell)
+        96 => .Some(.IsObject)
+        97 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.ComputedName { k }) }
+        98 => { let .Some(asynchronous) = cold_bool(data, mut at) else { return .None }; .Some(.GeneratorStart { asynchronous }) }
+        99 => .Some(.GeneratorInitialYield)
+        100 => { let .Some(star) = cold_bool(data, mut at) else { return .None }; .Some(.GeneratorYield { star }) }
+        101 => .Some(.AsyncStart)
+        102 => .Some(.Await)
+        103 => {
+            let .Some(argc) = cold_u16(data, mut at) else { return .None }
+            let .Some(method) = cold_bool(data, mut at) else { return .None }
+            let .Some(spread) = cold_bool(data, mut at) else { return .None }
+            .Some(.DirectEval { argc, method, spread })
+        }
+        104 => .Some(.SloppyThis)
+        105 => .Some(.CheckSpread)
+        106 => { let .Some(method) = cold_bool(data, mut at) else { return .None }; .Some(.CallSpread { method }) }
+        107 => .Some(.ConstructSpread)
+        108 => {
+            let .Some(op) = cold_u8(data, mut at) else { return .None }
+            let .Some(k) = cold_u16(data, mut at) else { return .None }
+            .Some(.GlobalOp { op, k })
+        }
+        109 => { let .Some(kind) = cold_u8(data, mut at) else { return .None }; .Some(.ThrowError { kind }) }
+        110 => { let .Some(count) = cold_u16(data, mut at) else { return .None }; .Some(.TemplateObject { count }) }
+        111 => { let .Some(half) = cold_u8(data, mut at) else { return .None }; .Some(.DefineClass { half }) }
+        112 => .Some(.CheckHeritage)
+        113 => .Some(.InitHeritage)
+        114 => .Some(.SuperConstructor)
+        115 => {
+            let .Some(argc) = cold_u16(data, mut at) else { return .None }
+            let .Some(spread) = cold_bool(data, mut at) else { return .None }
+            .Some(.ConstructSuper { argc, spread })
+        }
+        116 => .Some(.BindThis)
+        117 => .Some(.SuperBase)
+        118 => .Some(.GetSuper)
+        119 => { let .Some(strict) = cold_bool(data, mut at) else { return .None }; .Some(.SetSuper { strict }) }
+        120 => .Some(.SuperKey)
+        121 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.NewPrivate { k }) }
+        122 => .Some(.GetPrivate)
+        123 => .Some(.PutPrivate)
+        124 => .Some(.PrivateIn)
+        125 => { let .Some(op) = cold_u8(data, mut at) else { return .None }; .Some(.DefinePrivate { op }) }
+        126 => { let .Some(k) = cold_u16(data, mut at) else { return .None }; .Some(.RegExpLiteral { k }) }
+        _ => .None
+    }
+}
+
+pub fn thaw_fn(mut code: Code, fid: u64) -> bool {
+    if fid >= code.cold_fn_offs.len() { return true }
+    let off = code.cold_fn_offs[fid]
+    if off == COLD_THAWED { return true }
+    let len = code.cold_fn_lens[fid].to_u64()
+    let start = off.to_u64()
+    if start > code.cold_ins_bytes.len() || len > code.cold_ins_bytes.len() - start {
+        return false
+    }
+    let slice = code.cold_ins_bytes[start..(start + len)]
+    let f = code.functions[fid]
+    let fstart = f.start.to_u64()
+    let fcount = f.count.to_u64()
+    let at: u64 = 0
+    for k in 0..fcount {
+        let .Some(op) = decode_cold_ins(slice, mut at) else { return false }
+        code.ins[fstart + k] = op
+    }
+    if at != len { return false }
+    code.cold_fn_offs[fid] = COLD_THAWED
+    true
 }
 
 pub fn reject(mut code: Code, error: bbp.vm.core.LoadError, pc: i64) -> bool {

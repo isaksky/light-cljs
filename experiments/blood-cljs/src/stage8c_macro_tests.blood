@@ -1,0 +1,117 @@
+namespace light_cljs.stage8c_macro_tests
+
+priv fn make_call(ns_opt: Option<str>, name: str, arg: i64) -> (light_cljs.compiler_data.Form, light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId) {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let s = arena.symbol(light_cljs.compiler_data.Name.new(ns_opt, name))
+    let n = arena.integer(arg)
+    let call_id = arena.list([s, n])
+    let sp = light_cljs.compiler_data.SpanRef { source_id: light_cljs.compiler_data.SourceId { id: 0 }, start: 0, end: 0 }
+    let form = light_cljs.compiler_data.Form.from_data(move arena, call_id, sp, .SuppliedData)
+    let env_arena = light_cljs.compiler_data.DatumArena.new()
+    let env_id = env_arena.map([])
+    (move form, move env_arena, env_id)
+}
+
+priv fn form_str(form: light_cljs.compiler_data.Form) -> str {
+    let root = form.data[form.root.index]
+    match form.arena.entries[root.index].kind {
+        .String(u) => light_cljs.compiler_data.utf16_to_utf8_lossy(u)
+        _ => ""
+    }
+}
+
+test "stage8c MacroHost.sync_definitions skips non-macro runtime namespaces and syncs transitive helpers" {
+    let prog = light_cljs.ir.Program.new()
+    prog.namespaces.push("demo.helper")
+    prog.namespaces.push("demo.macros")
+    prog.namespaces.push("demo.runtime")
+    prog.reader_contexts.insert("demo.macros", light_cljs.ir.RuntimeReaderNamespace {
+        aliases: [("h", "demo.helper")]
+        refers: []
+        excludes: []
+        macros: ["emit"]
+    })
+    // Add 100 runtime defs containing a bogus un-emittable shape (Global init with unbound runtime var).
+    // If sync_definitions ever evaluated demo.runtime, macro expansion would fault or explode.
+    let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
+    for i in 0..100 {
+        let gid = light_cljs.ir.GlobalId { index: prog.globals.len() }
+        prog.globals.push(light_cljs.ir.GlobalBinding {
+            type_descriptor: false
+            declared: true
+            unbound: false
+            constant: false
+            define: false
+            boolean_tag: false
+            metadata: .None
+            ns: "demo.runtime"
+            name: "w$i"
+            span: sp
+            source_index: 2
+        })
+        let boom = light_cljs.ir.ExprId { index: prog.exprs.len() }
+        prog.exprs.push(light_cljs.ir.Expr {
+            kind: .Call { callee: light_cljs.ir.ExprId { index: 0 }, args: [] }
+            context: .Value
+            source_index: 2
+            span: sp
+            compile_half: false
+        })
+        prog.exprs.push(light_cljs.ir.Expr {
+            kind: .Def { global: gid, init: .Some(boom), test_expr: .None, once: false }
+            context: .Value
+            source_index: 2
+            span: sp
+            compile_half: false
+        })
+    }
+
+    let .Ok(mh) = light_cljs.macro_host.MacroHost.capture_snapshot() else { assert false; return }
+    let .Ok(host) = light_cljs.macro_host.MacroHost.fork_from_snapshot(mh) else { assert false; return }
+    host.set_resource("cfg.txt", "ok-resource")
+    host.register_cached_macro(
+        "demo.macros/emit",
+        "function(r) { return function(form, env, x) { return globalThis.lightCljsBuild.classify('demo.runtime/w0') + ':' + globalThis.lightCljsBuild.resource('cfg.txt') + ':' + String(x); }; }",
+        "macros.cljc",
+        0,
+        1
+    )
+    let (form, env_arena, env_id) = make_call(.Some("demo.macros"), "emit", 42)
+    let .Ok(out) = host.expand_macro("demo.macros/emit", prog, form, env_arena, env_id) else {
+        assert false
+        return
+    }
+    assert form_str(out) == "var:ok-resource:42"
+}
+
+test "stage8c BBPS lazy bytecode thaw preserves eval, re-capture, and GC" {
+    let src = "function hot(n) { let s = 0; for (let i = 1; i <= n; i++) s += i; return s; } function cold(n) { return n * 7; } hot(10);"
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(img) = bbp.vm.service_image.freeze_js(src, 100000, mut ctrl) else { assert false; return }
+    let ictrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(vm) = bbp.vm.service_image.install_image(img, mut ictrl) else { assert false; return }
+    // Verify lazy state is active immediately after install_image.
+    assert !vm.code.cold_ins_bytes.is_empty()
+    assert vm.code.cold_fn_offs.len() == vm.code.functions.len()
+
+    let r1 = vm.eval_script("hot(20) + cold(6);", 100000)
+    assert r1.status == .Returned
+    assert bbp.vm.value.num(r1.value) == 252.0
+
+    // GC works with partially thawed code.
+    let _ = vm.collect_gc()
+    let r2 = vm.eval_script("cold(10);", 100000)
+    assert r2.status == .Returned
+    assert bbp.vm.value.num(r2.value) == 70.0
+
+    // Re-capture produces a valid complete snapshot even if some functions remained cold.
+    let cctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap2) = bbp.vm.snapshot.capture(vm, mut cctrl) else { assert false; return }
+    assert snap2.validated
+    let img2 = bbp.vm.service_image.encode(snap2)
+    let ictrl2 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(vm2) = bbp.vm.service_image.install_image(img2, mut ictrl2) else { assert false; return }
+    let r3 = vm2.eval_script("hot(5) + cold(2);", 100000)
+    assert r3.status == .Returned
+    assert bbp.vm.value.num(r3.value) == 29.0
+}

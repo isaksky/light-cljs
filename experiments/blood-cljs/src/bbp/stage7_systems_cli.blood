@@ -1871,8 +1871,29 @@ priv fn cmd_stage8a_smoke() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     let e_s2 = ec.print(er2.value).ok() ?? ""
     assert e_s2 == "42"
 
+    // Track A smoke: pre-loaded base BBPS image + light.build/resource
+    let .Ok(mh_base) = light_cljs.macro_host.MacroHost.boot_cached() else { return 1 }
+    let .Ok(base_img) = mh_base.snapshot_bbps() else { return 1 }
+    let mh_res = light_cljs.macro_host.MacroHost.new()
+    mh_res.set_base_bbps(base_img)
+    mh_res.set_resource("hello.txt", "world-8c")
+    mh_res.register_cached_macro(
+        "demo.m/res",
+        "function(r) { return function(form, env) { return globalThis.lightCljsBuild.resource('hello.txt'); }; }",
+        "demo.cljs",
+        0,
+        1
+    )
+    let .Ok(r_out) = mh_res.expand_macro("demo.m/res", prog, form, env_arena, env_id) else { return 1 }
+    let r_root = r_out.data[r_out.root.index]
+    let r_s = match r_out.arena.entries[r_root.index].kind {
+        .String(u) => light_cljs.compiler_data.utf16_to_utf8_lossy(u)
+        _ => ""
+    }
+    assert r_s == "world-8c"
+
     let out = std.bytes.Bytes.new()
-    out.push_str("stage8a-smoke ok parent=$p_s worker=$w_s eval=$e_s1/$e_s2\n")
+    out.push_str("stage8a-smoke ok parent=$p_s worker=$w_s eval=$e_s1/$e_s2 res=$r_s\n")
     write_stdout(out)
 }
 
