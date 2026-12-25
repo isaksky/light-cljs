@@ -1,0 +1,4 @@
+Package {
+    name: "blood_cljs"
+    entry: "light_cljs.cli.main"
+}
