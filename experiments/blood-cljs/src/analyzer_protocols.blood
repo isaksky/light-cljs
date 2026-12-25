@@ -7,14 +7,20 @@ priv fn an_protocol_metadata(
     mut a: Analyzer,
     global: light_cljs.ir.GlobalId,
     entries: [light_cljs.ir.ExprId]
-) {
-    let .Some(meta_id) = a.program.globals[global.index].metadata else { return }
-    match a.program.exprs[meta_id.index].kind {
+) needs { ResolutionBase } {
+    let .Some(meta_id) = an_global_meta(a, global.index) else { return }
+    if a.base_active && meta_id.index < a.base_exprs {
+        a.needs_coordinator_bail = true
+        return
+    }
+    let midx = an_expr_idx(a, meta_id)
+    match a.program.exprs[midx].kind {
         .Map(existing) => {
             let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(existing.len() + entries.len())
             for i in 0..existing.len() { out.push(existing[i]) }
             for i in 0..entries.len() { out.push(entries[i]) }
-            a.program.exprs[meta_id.index].kind = .Map(move out)
+            a.program.exprs[midx].kind = .Map(move out)
+            a.dirty_meta_globals.push(global.index)
         }
         _ => ()
     }
@@ -26,7 +32,7 @@ priv fn an_protocol_predicate_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     direct: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 2 {
         fail an_error(a, id, .InvalidForm("protocol predicate requires a protocol symbol and value"))
     }
@@ -49,7 +55,10 @@ priv fn an_protocol_predicate_form(
         }
         _ => {
             let key: str = match res {
-                .Ok(.Global(g)) => "${a.program.globals[g.index].ns}/${a.program.globals[g.index].name}"
+                .Ok(.Global(g)) => {
+                    let (gns, gnm) = an_global_ns_name(a, g.index)
+                    "$gns/$gnm"
+                }
                 _ => match an_split_once_byte(spelling, '/') {
                     .Some((ns_p, nm_p)) => "${an_alias_target(a, ns_p)}/$nm_p"
                     .None => "${a.ns}/$spelling"
@@ -66,15 +75,16 @@ priv fn an_defprotocol_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+    if a.base_active { a.local_defs_dirty = true }
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("defprotocol requires a name"))
     }
     let name_node = args[0]
     let global = an_declare_global(mut a, name_node, false)?
-    a.program.globals[global.index].type_descriptor = false
+    an_set_global_type_descriptor(mut a, global.index, false)
     let _ = an_definition(mut a, id, [name_node], .Discard, false)?
-    let proto_name = "${a.ns}/${a.program.globals[global.index].name}"
+    let proto_name = "${a.ns}/${an_global_name(a, global.index)}"
     let metadata: Vec<light_cljs.ir.ExprId> = [
         an_data_source(mut a, ":protocol-symbol")?,
         an_data_source(mut a, "true")?
@@ -164,7 +174,7 @@ priv fn an_defprotocol_form(
                     al_expr
                 ]
                 an_protocol_metadata(mut a, method, mmeta)
-                let method_name = a.program.globals[method.index].name.clone()
+                let method_name = an_global_name(a, method.index)
                 sigs.push(an_data_source(mut a, ":$method_name")?)
                 let s_entries: Vec<light_cljs.ir.ExprId> = [
                     an_data_source(mut a, ":name")?,
@@ -332,7 +342,7 @@ priv fn an_source_method(
     id: light_cljs.parser.NodeId,
     kind: MethodKind,
     fields: [TypeField]
-) -> light_cljs.ir.FnMethod fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.FnMethod needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let orig_nid = if an_has_generated(a, id) {
         id
     } else {
@@ -403,7 +413,7 @@ priv fn an_object_methods(
     fields: [TypeField],
     strict: bool,
     native: bool
-) -> Vec<light_cljs.ir.DispatchMethod> fails { light_cljs.ir.AnalysisError } {
+) -> Vec<light_cljs.ir.DispatchMethod> needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let has_proto = false
     let proto_is_builtin = false
     let proto_global = light_cljs.ir.GlobalId { index: 0 }
@@ -435,13 +445,14 @@ priv fn an_object_methods(
             } else {
                 match an_resolve(mut a, arg, name)? {
                     .Global(g) => {
-                        if !a.program.protocols.contains(g) {
+                        if !an_has_protocol(a, g.index) {
                             fail an_error(a, arg, .InvalidForm("method requires a declared protocol"))
                         }
                         has_proto = true
                         proto_is_builtin = false
                         proto_global = g
-                        "${a.program.globals[g.index].ns}/${a.program.globals[g.index].name}"
+                        let (gns, gnm) = an_global_ns_name(a, g.index)
+                        "$gns/$gnm"
                     }
                     _ => fail an_error(a, arg, .InvalidForm("method requires a declared protocol"))
                 }
@@ -517,16 +528,7 @@ priv fn an_object_methods(
             }
         }
         let (dispatch, mkind, arities): (light_cljs.ir.MethodDispatch, MethodKind, Vec<u64>) = if !proto_is_builtin {
-            let found_m: Option<light_cljs.ir.ProtocolMethod> = match a.program.protocols.get_view(proto_global) {
-                .Some(pms) => {
-                    for pmi in 0..pms.len() {
-                        if a.program.globals[pms[pmi].global.index].name == spelling {
-                            break .Some(pms[pmi].clone())
-                        }
-                    } else { .None }
-                }
-                .None => .None
-            }
+            let found_m: Option<light_cljs.ir.ProtocolMethod> = an_find_protocol_method(a, proto_global.index, spelling)
             let .Some(pm) = found_m else {
                 fail an_error(a, mnode, .InvalidForm("method is not declared by this protocol"))
             }
@@ -572,8 +574,9 @@ priv fn an_object_methods(
             let eff_kind: MethodKind = if native || (!strict && !a.raw_type) { .Function } else { mkind }
             let parsed = an_source_method(mut a, sub_arg, eff_kind, fields)?
             if !native && !strict {
-                a.program.recur_targets[parsed.target.index].receiver_from_this = mkind != .IFn || parsed.rest.is_some()
-                if !a.raw_type && is_ifn_invoke && a.program.recur_targets[parsed.target.index].used {
+                let ridx = an_recur_idx(a, parsed.target)
+                a.program.recur_targets[ridx].receiver_from_this = mkind != .IFn || parsed.rest.is_some()
+                if !a.raw_type && is_ifn_invoke && a.program.recur_targets[ridx].used {
                     fail an_error(a, sub_arg, .InvalidForm("IFn extension recur arities differ between call and invoke adapters"))
                 }
             }
@@ -619,7 +622,8 @@ priv fn an_extend_type_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+    if a.base_active { a.local_defs_dirty = true }
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("extend-type requires a type"))
     }
@@ -672,7 +676,7 @@ priv fn an_specify_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     copy: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("specify requires a value"))
     }
@@ -693,7 +697,7 @@ priv fn an_extend_protocol_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("extend-protocol requires a protocol"))
     }
@@ -733,7 +737,7 @@ priv fn an_extend_protocol_form(
 priv fn an_type_field_names(
     mut a: Analyzer,
     node_in: light_cljs.parser.NodeId
-) -> Vec<TypeField> fails { light_cljs.ir.AnalysisError } {
+) -> Vec<TypeField> needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let node = if an_has_generated(a, node_in) {
         node_in
     } else {
@@ -767,16 +771,17 @@ priv fn an_type_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     record: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+    if a.base_active { a.local_defs_dirty = true }
     if args.len() < 2 {
         fail an_error(a, id, .InvalidForm("type requires a name and field vector"))
     }
     let global = an_declare_global(mut a, args[0], false)?
-    a.program.globals[global.index].type_descriptor = true
+    an_set_global_type_descriptor(mut a, global.index, true)
     if record {
-        let _ = a.program.record_constructors.insert(global)
+        an_insert_record_constructor(mut a, global)
     } else {
-        let _ = a.program.record_constructors.remove(global)
+        an_remove_record_constructor(mut a, global)
     }
     let fields = an_type_field_names(mut a, args[1])?
     for i in 0..fields.len() {
@@ -786,7 +791,7 @@ priv fn an_type_form(
             }
         }
     }
-    let name = a.program.globals[global.index].name.clone()
+    let name = an_global_name(a, global.index)
     an_record_or_check_two_file_binding(mut a, args[0], name, 0u8)?
     let constructor = an_bind_declared_global(mut a, "->$name", args[0], false)?
     an_record_or_check_two_file_binding(mut a, args[0], "->$name", 0u8)?
@@ -815,16 +820,17 @@ priv fn an_type_form(
         let meta_expr = an_data_source(mut a, "{:doc \"$doc\" :arglists ([$params_s])}")?
         let prov: Vec<light_cljs.ir.ExprId> = []
         an_definition_provenance(mut a, id, mut prov)
-        match a.program.exprs[meta_expr.index].kind {
+        let midx = an_expr_idx(a, meta_expr)
+        match a.program.exprs[midx].kind {
             .Map(existing) => {
                 let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(existing.len() + prov.len())
                 for ei in 0..existing.len() { out.push(existing[ei]) }
                 for pi in 0..prov.len() { out.push(prov[pi]) }
-                a.program.exprs[meta_expr.index].kind = .Map(move out)
+                a.program.exprs[midx].kind = .Map(move out)
             }
             _ => ()
         }
-        a.program.globals[factory.index].metadata = .Some(meta_expr)
+        an_set_global_metadata(mut a, factory.index, .Some(meta_expr))
     }
     let prev_scopes = std.mem.take(mut a.scopes)
     let method_fields = clone_type_fields(fields)
@@ -853,6 +859,9 @@ priv fn an_type_form(
         fields: move fnames,
         mutable: any_mut
     })
+    if an_record_field_count(a, global).is_none() {
+        a.record_field_counts.insert(global.index, fields.len())
+    }
     an_push(mut a, .DefType { record, global, methods: move methods, layout: move layout }, a.nodes[id.index].span, context)
 }
 
@@ -862,17 +871,18 @@ priv fn an_raw_type_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     record: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+    if a.base_active { a.local_defs_dirty = true }
     if args.len() < 3 || args.len() > 4 {
         fail an_error(a, id, .InvalidForm("deftype* requires a name, fields, protocol masks and optional body"))
     }
     let global = an_declare_global(mut a, args[0], false)?
-    a.program.globals[global.index].type_descriptor = true
+    an_set_global_type_descriptor(mut a, global.index, true)
     let masks = an_datum(mut a, args[2], .Value)?
     if record {
-        let _ = a.program.record_constructors.insert(global)
+        an_insert_record_constructor(mut a, global)
     } else {
-        let _ = a.program.record_constructors.remove(global)
+        an_remove_record_constructor(mut a, global)
     }
     let fields = an_type_field_names(mut a, args[1])?
     for i in 0..fields.len() {
@@ -909,6 +919,9 @@ priv fn an_raw_type_form(
         fields: move fnames,
         mutable: any_mut
     })
+    if an_record_field_count(a, global).is_none() {
+        a.record_field_counts.insert(global.index, fields.len())
+    }
     an_push(mut a, .DefType { record, global, methods: [], layout: move layout }, a.nodes[id.index].span, context)
 }
 
@@ -917,7 +930,7 @@ priv fn an_reify_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let captures: Vec<light_cljs.ir.LocalId> = []
     let seen_names: Set<str> = Set.new()
     let si = a.scopes.len()
@@ -927,7 +940,7 @@ priv fn an_reify_form(
         while li > 0 {
             li -= 1
             let lid = a.scopes[si][li]
-            let nm = a.program.locals[lid.index].name.clone()
+            let nm = a.program.locals[an_local_idx(a, lid)].name.clone()
             if seen_names.insert(nm) {
                 captures.push(lid)
             }

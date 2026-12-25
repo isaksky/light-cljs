@@ -202,6 +202,525 @@ priv struct GeneratedRef {
     root: light_cljs.compiler_data.FormId
 }
 
+@derive(Copy, Eq, Show)
+priv struct GlobalMutation {
+    global_idx: u64
+    old_metadata: Option<light_cljs.ir.ExprId>
+    old_declared: bool
+    new_metadata: Option<light_cljs.ir.ExprId>
+    new_declared: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlobalFlags {
+    pub type_descriptor: bool
+    pub declared: bool
+    pub unbound: bool
+    pub constant: bool
+    pub define: bool
+    pub boolean_tag: bool
+    pub meta_private: bool
+    pub meta_const: bool
+    pub meta_declared: bool
+    pub has_metadata: bool
+}
+
+pub fn empty_global_flags() -> GlobalFlags {
+    GlobalFlags {
+        type_descriptor: false
+        declared: false
+        unbound: false
+        constant: false
+        define: false
+        boolean_tag: false
+        meta_private: false
+        meta_const: false
+        meta_declared: false
+        has_metadata: false
+    }
+}
+
+pub struct CompactGlobal {
+    pub ns: str
+    pub name: str
+    pub span: light_cljs.tokenizer.Span
+    pub source_index: u64
+    pub metadata: Option<light_cljs.ir.ExprId>
+    pub flags: GlobalFlags
+}
+
+pub struct CompactResolutionSnapshot {
+    pub globals: Vec<CompactGlobal>
+    pub global_lookup: Map<str, Map<str, u64>>
+    pub declared_arglists: Map<u64, str>
+    pub ns_globals: Map<str, Vec<u64>>
+    pub namespaces: Set<str>
+    pub js_globals: Vec<Vec<str>>
+    pub js_globals_index: Map<str, u64>
+    pub protocols: Map<u64, Vec<light_cljs.ir.ProtocolMethod>>
+    pub record_constructors: Set<u64>
+    pub record_field_counts: Map<u64, u64>
+    pub lazy_namespaces: Map<str, u64>
+    pub reader_refers: Map<str, Vec<(str, str, str)>>
+    pub namespace_imports: Map<str, Vec<(str, str)>>
+    pub known_macros: Set<str>
+    pub shared_exprs: u64
+    pub shared_locals: u64
+    pub shared_recurs: u64
+    pub shared_strings: u64
+    pub shared_named: u64
+    pub shared_globals: u64
+    pub shared_js: u64
+    pub shared_namespaces: u64
+    pub shared_lazy_ns: u64
+}
+
+priv fn clone_compact_global(cg: CompactGlobal) -> CompactGlobal {
+    CompactGlobal {
+        ns: cg.ns.clone()
+        name: cg.name.clone()
+        span: cg.span
+        source_index: cg.source_index
+        metadata: cg.metadata
+        flags: cg.flags
+    }
+}
+
+priv fn compact_global_to_binding(cg: CompactGlobal) -> light_cljs.ir.GlobalBinding {
+    light_cljs.ir.GlobalBinding {
+        type_descriptor: cg.flags.type_descriptor
+        declared: cg.flags.declared
+        unbound: cg.flags.unbound
+        constant: cg.flags.constant
+        define: cg.flags.define
+        boolean_tag: cg.flags.boolean_tag
+        metadata: cg.metadata
+        ns: cg.ns.clone()
+        name: cg.name.clone()
+        span: cg.span
+        source_index: cg.source_index
+    }
+}
+
+priv fn clone_pm(pm: light_cljs.ir.ProtocolMethod) -> light_cljs.ir.ProtocolMethod {
+    let ar: Vec<u64> = Vec.with_capacity(pm.arities.len())
+    for i in 0..pm.arities.len() { ar.push(pm.arities[i]) }
+    light_cljs.ir.ProtocolMethod {
+        global: pm.global
+        key: pm.key.clone()
+        arities: move ar
+        variadic: pm.variadic
+    }
+}
+
+priv fn clone_u64_vec(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn clone_str_pair_vec(src: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push((src[i].0.clone(), src[i].1.clone())) }
+    out
+}
+
+priv fn clone_str_triple_vec(src: [(str, str, str)]) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push((src[i].0.clone(), src[i].1.clone(), src[i].2.clone())) }
+    out
+}
+
+priv fn clone_compact_snapshot(s: CompactResolutionSnapshot) -> CompactResolutionSnapshot {
+    let globals: Vec<CompactGlobal> = Vec.with_capacity(s.globals.len())
+    for i in 0..s.globals.len() { globals.push(clone_compact_global(s.globals[i])) }
+    let global_lookup: Map<str, Map<str, u64>> = Map.new()
+    let gl_ns = s.global_lookup.keys_view()
+    for i in 0..gl_ns.len() {
+        let ns_k = gl_ns[i]
+        if s.global_lookup.get_view(ns_k) is .Some(inner) {
+            let ic: Map<str, u64> = Map.new()
+            let iks = inner.keys_view()
+            for j in 0..iks.len() {
+                if inner.lookup(iks[j]) is .Some(gi) { ic.insert(iks[j].clone(), gi) }
+            }
+            global_lookup.insert(ns_k.clone(), move ic)
+        }
+    }
+    let declared_arglists: Map<u64, str> = Map.new()
+    let da_ks = s.declared_arglists.keys_view()
+    for i in 0..da_ks.len() {
+        if s.declared_arglists.get_view(da_ks[i]) is .Some(v) {
+            declared_arglists.insert(da_ks[i], v.to_owned())
+        }
+    }
+    let ns_globals: Map<str, Vec<u64>> = Map.new()
+    let ng_ks = s.ns_globals.keys_view()
+    for i in 0..ng_ks.len() {
+        if s.ns_globals.get_view(ng_ks[i]) is .Some(v) {
+            ns_globals.insert(ng_ks[i].clone(), clone_u64_vec(v.view_of()))
+        }
+    }
+    let namespaces: Set<str> = Set.new()
+    let nsi = s.namespaces.items_view()
+    for i in 0..nsi.len() { let _ = namespaces.insert(nsi[i].clone()) }
+    let js_globals: Vec<Vec<str>> = Vec.with_capacity(s.js_globals.len())
+    for i in 0..s.js_globals.len() { js_globals.push(clone_str_vec(s.js_globals[i].view_of())) }
+    let js_globals_index: Map<str, u64> = Map.new()
+    let jgk = s.js_globals_index.keys_view()
+    for i in 0..jgk.len() {
+        if s.js_globals_index.lookup(jgk[i]) is .Some(idx) {
+            js_globals_index.insert(jgk[i].clone(), idx)
+        }
+    }
+    let protocols: Map<u64, Vec<light_cljs.ir.ProtocolMethod>> = Map.new()
+    let pk = s.protocols.keys_view()
+    for i in 0..pk.len() {
+        if s.protocols.get_view(pk[i]) is .Some(ms) {
+            let mc: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(ms.len())
+            for j in 0..ms.len() { mc.push(clone_pm(ms[j])) }
+            protocols.insert(pk[i], move mc)
+        }
+    }
+    let record_constructors: Set<u64> = Set.new()
+    let rci = s.record_constructors.items_view()
+    for i in 0..rci.len() { let _ = record_constructors.insert(rci[i]) }
+    let record_field_counts: Map<u64, u64> = Map.new()
+    let rfck = s.record_field_counts.keys_view()
+    for i in 0..rfck.len() {
+        if s.record_field_counts.lookup(rfck[i]) is .Some(fc) {
+            record_field_counts.insert(rfck[i], fc)
+        }
+    }
+    let lazy_namespaces: Map<str, u64> = Map.new()
+    let lnk = s.lazy_namespaces.keys_view()
+    for i in 0..lnk.len() {
+        if s.lazy_namespaces.lookup(lnk[i]) is .Some(idx) {
+            lazy_namespaces.insert(lnk[i].clone(), idx)
+        }
+    }
+    let reader_refers: Map<str, Vec<(str, str, str)>> = Map.new()
+    let rrk = s.reader_refers.keys_view()
+    for i in 0..rrk.len() {
+        if s.reader_refers.get_view(rrk[i]) is .Some(rs) {
+            reader_refers.insert(rrk[i].clone(), clone_str_triple_vec(rs.view_of()))
+        }
+    }
+    let namespace_imports: Map<str, Vec<(str, str)>> = Map.new()
+    let nik = s.namespace_imports.keys_view()
+    for i in 0..nik.len() {
+        if s.namespace_imports.get_view(nik[i]) is .Some(imps) {
+            namespace_imports.insert(nik[i].clone(), clone_str_pair_vec(imps.view_of()))
+        }
+    }
+    let known_macros: Set<str> = Set.new()
+    let kmi = s.known_macros.items_view()
+    for i in 0..kmi.len() { let _ = known_macros.insert(kmi[i].clone()) }
+    CompactResolutionSnapshot {
+        globals, global_lookup, declared_arglists, ns_globals, namespaces,
+        js_globals, js_globals_index, protocols, record_constructors,
+        record_field_counts, lazy_namespaces, reader_refers, namespace_imports,
+        known_macros,
+        shared_exprs: s.shared_exprs, shared_locals: s.shared_locals,
+        shared_recurs: s.shared_recurs, shared_strings: s.shared_strings,
+        shared_named: s.shared_named, shared_globals: s.shared_globals,
+        shared_js: s.shared_js, shared_namespaces: s.shared_namespaces,
+        shared_lazy_ns: s.shared_lazy_ns
+    }
+}
+
+priv fn release_compact_snap(move s: std.sync.Shared<CompactResolutionSnapshot>) {
+    std.sync.Shared.release(move s)
+}
+
+pub service ResolutionBase {
+    fn is_active() -> bool
+    fn get_global(idx: u64) -> Option<CompactGlobal>
+    fn get_global_flags(idx: u64) -> Option<GlobalFlags>
+    fn get_global_ns_name(idx: u64) -> Option<(str, str)>
+    fn get_global_name(idx: u64) -> Option<str>
+    fn get_declared_arglists(idx: u64) -> Option<str>
+    fn lookup_global(ns: str, name: str) -> Option<u64>
+    fn get_ns_globals(ns: str) -> Option<Vec<u64>>
+    fn has_namespace(ns: str) -> bool
+    fn get_js_global_path(idx: u64) -> Option<Vec<str>>
+    fn find_js_global(key: str) -> Option<u64>
+    fn has_protocol(global_idx: u64) -> bool
+    fn find_protocol_method(global_idx: u64, name: str) -> Option<light_cljs.ir.ProtocolMethod>
+    fn is_record_constructor(global_idx: u64) -> bool
+    fn get_record_field_count(global_idx: u64) -> Option<u64>
+    fn find_lazy_namespace(name: str) -> Option<u64>
+    fn get_reader_refers(ns: str) -> Option<Vec<(str, str, str)>>
+    fn get_ns_imports(ns: str) -> Option<Vec<(str, str)>>
+}
+
+pub layer ResolutionBase.Empty: ResolutionBase {
+    fn is_active() -> bool { false }
+    fn get_global(_idx: u64) -> Option<CompactGlobal> { .None }
+    fn get_global_flags(_idx: u64) -> Option<GlobalFlags> { .None }
+    fn get_global_ns_name(_idx: u64) -> Option<(str, str)> { .None }
+    fn get_global_name(_idx: u64) -> Option<str> { .None }
+    fn get_declared_arglists(_idx: u64) -> Option<str> { .None }
+    fn lookup_global(_ns: str, _name: str) -> Option<u64> { .None }
+    fn get_ns_globals(_ns: str) -> Option<Vec<u64>> { .None }
+    fn has_namespace(_ns: str) -> bool { false }
+    fn get_js_global_path(_idx: u64) -> Option<Vec<str>> { .None }
+    fn find_js_global(_key: str) -> Option<u64> { .None }
+    fn has_protocol(_global_idx: u64) -> bool { false }
+    fn find_protocol_method(_global_idx: u64, _name: str) -> Option<light_cljs.ir.ProtocolMethod> { .None }
+    fn is_record_constructor(_global_idx: u64) -> bool { false }
+    fn get_record_field_count(_global_idx: u64) -> Option<u64> { .None }
+    fn find_lazy_namespace(_name: str) -> Option<u64> { .None }
+    fn get_reader_refers(_ns: str) -> Option<Vec<(str, str, str)>> { .None }
+    fn get_ns_imports(_ns: str) -> Option<Vec<(str, str)>> { .None }
+}
+
+pub layer ResolutionBase.SharedOverlay(snap: view std.sync.Shared<CompactResolutionSnapshot>): ResolutionBase {
+    fn is_active() -> bool { true }
+    fn get_global(idx: u64) -> Option<CompactGlobal> {
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() {
+                .Some(clone_compact_global(base.globals[idx]))
+            } else {
+                .None
+            }
+        }
+    }
+    fn get_global_flags(idx: u64) -> Option<GlobalFlags> {
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() { .Some(base.globals[idx].flags) } else { .None }
+        }
+    }
+    fn get_global_ns_name(idx: u64) -> Option<(str, str)> {
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() {
+                .Some((base.globals[idx].ns.clone(), base.globals[idx].name.clone()))
+            } else {
+                .None
+            }
+        }
+    }
+    fn get_global_name(idx: u64) -> Option<str> {
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.globals.len() { .Some(base.globals[idx].name.clone()) } else { .None }
+        }
+    }
+    fn get_declared_arglists(idx: u64) -> Option<str> {
+        std.sync.Shared.with(snap) { base =>
+            match base.declared_arglists.get_view(idx) {
+                .Some(s) => .Some(s.to_owned())
+                .None => .None
+            }
+        }
+    }
+    fn lookup_global(ns: str, name: str) -> Option<u64> {
+        std.sync.Shared.with(snap) { base =>
+            match base.global_lookup.get_view(ns) {
+                .Some(inner) => inner.lookup(name)
+                .None => .None
+            }
+        }
+    }
+    fn get_ns_globals(ns: str) -> Option<Vec<u64>> {
+        std.sync.Shared.with(snap) { base =>
+            match base.ns_globals.get_view(ns) {
+                .Some(v) => .Some(clone_u64_vec(v.view_of()))
+                .None => .None
+            }
+        }
+    }
+    fn has_namespace(ns: str) -> bool {
+        std.sync.Shared.with(snap) { base => base.namespaces.contains(ns) }
+    }
+    fn get_js_global_path(idx: u64) -> Option<Vec<str>> {
+        std.sync.Shared.with(snap) { base =>
+            if idx < base.js_globals.len() {
+                .Some(clone_str_vec(base.js_globals[idx].view_of()))
+            } else {
+                .None
+            }
+        }
+    }
+    fn find_js_global(key: str) -> Option<u64> {
+        std.sync.Shared.with(snap) { base => base.js_globals_index.lookup(key) }
+    }
+    fn has_protocol(global_idx: u64) -> bool {
+        std.sync.Shared.with(snap) { base => base.protocols.contains(global_idx) }
+    }
+    fn find_protocol_method(global_idx: u64, name: str) -> Option<light_cljs.ir.ProtocolMethod> {
+        std.sync.Shared.with(snap) { base =>
+            match base.protocols.get_view(global_idx) {
+                .Some(pms) => {
+                    for i in 0..pms.len() {
+                        let mg = pms[i].global.index
+                        if mg < base.globals.len() && base.globals[mg].name == name {
+                            return .Some(clone_pm(pms[i]))
+                        }
+                    }
+                    .None
+                }
+                .None => .None
+            }
+        }
+    }
+    fn is_record_constructor(global_idx: u64) -> bool {
+        std.sync.Shared.with(snap) { base => base.record_constructors.contains(global_idx) }
+    }
+    fn get_record_field_count(global_idx: u64) -> Option<u64> {
+        std.sync.Shared.with(snap) { base => base.record_field_counts.lookup(global_idx) }
+    }
+    fn find_lazy_namespace(name: str) -> Option<u64> {
+        std.sync.Shared.with(snap) { base => base.lazy_namespaces.lookup(name) }
+    }
+    fn get_reader_refers(ns: str) -> Option<Vec<(str, str, str)>> {
+        std.sync.Shared.with(snap) { base =>
+            match base.reader_refers.get_view(ns) {
+                .Some(rs) => .Some(clone_str_triple_vec(rs.view_of()))
+                .None => .None
+            }
+        }
+    }
+    fn get_ns_imports(ns: str) -> Option<Vec<(str, str)>> {
+        std.sync.Shared.with(snap) { base =>
+            match base.namespace_imports.get_view(ns) {
+                .Some(imps) => .Some(clone_str_pair_vec(imps.view_of()))
+                .None => .None
+            }
+        }
+    }
+}
+
+priv fn metadata_value_in(
+    prog: light_cljs.ir.Program
+    expr_base: u64
+    named_base: u64
+    metadata: light_cljs.ir.ExprId
+    key: str
+) -> Option<light_cljs.ir.ExprId> {
+    if metadata.index < expr_base { return .None }
+    let midx = metadata.index - expr_base
+    if midx >= prog.exprs.len() { return .None }
+    match prog.exprs[midx].kind {
+        .Map(entries) => {
+            let pc = entries.len() / 2
+            for i in 0..pc {
+                let k = entries[i * 2]
+                let v = entries[i * 2 + 1]
+                if k.index < expr_base { continue }
+                match prog.exprs[k.index - expr_base].kind {
+                    .Keyword(nid) => {
+                        if nid.index < named_base { continue }
+                        let lit = prog.named_literals[nid.index - named_base]
+                        if lit.ns.is_none() && light_cljs.compiler_data.utf16_to_utf8_lossy(lit.name) == key {
+                            return .Some(v)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn datum_text_in(
+    prog: light_cljs.ir.Program
+    expr_base: u64
+    named_base: u64
+    value: light_cljs.ir.ExprId
+) -> str {
+    if value.index < expr_base { return "?" }
+    let vidx = value.index - expr_base
+    if vidx >= prog.exprs.len() { return "?" }
+    match prog.exprs[vidx].kind {
+        .Symbol(nid) | .Keyword(nid) => {
+            if nid.index < named_base { return "?" }
+            let is_kw = match prog.exprs[vidx].kind { .Keyword(_) => true, _ => false }
+            let lit = prog.named_literals[nid.index - named_base]
+            let b = std.bytes.Bytes.new()
+            if is_kw { b.push_byte(':') }
+            if lit.ns is .Some(ns) {
+                b.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(ns))
+                b.push_byte('/')
+            }
+            b.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(lit.name))
+            b.to_str() ?? "?"
+        }
+        .Vector(items) | .List(items) => {
+            let is_vec = match prog.exprs[vidx].kind { .Vector(_) => true, _ => false }
+            let b = std.bytes.Bytes.new()
+            b.push_byte(if is_vec { '[' } else { '(' })
+            for i in 0..items.len() {
+                if i > 0 { b.push_byte(' ') }
+                b.push_str(datum_text_in(prog, expr_base, named_base, items[i]))
+            }
+            b.push_byte(if is_vec { ']' } else { ')' })
+            b.to_str() ?? "?"
+        }
+        .WithMeta { value: inner, .. } => datum_text_in(prog, expr_base, named_base, inner)
+        .Bool(b) => if b { "true" } else { "false" }
+        .Nil => "nil"
+        _ => "?"
+    }
+}
+
+/// Bit 0 = :private is Bool(true); Bit 1 = :const present & not Nil/Bool(false);
+/// Bit 2 = :declared key present; Bit 3 = has_metadata.
+priv fn compute_meta_flags_in(
+    prog: light_cljs.ir.Program
+    expr_base: u64
+    named_base: u64
+    meta_opt: Option<light_cljs.ir.ExprId>
+) -> (u8, Option<str>) {
+    let .Some(mid) = meta_opt else { return (0u8, .None) }
+    let bits: u8 = 8u8
+    if metadata_value_in(prog, expr_base, named_base, mid, "private") is .Some(pv) {
+        if pv.index >= expr_base {
+            if prog.exprs[pv.index - expr_base].kind is .Bool(true) {
+                bits = bits | 1u8
+            }
+        }
+    }
+    if metadata_value_in(prog, expr_base, named_base, mid, "const") is .Some(cv) {
+        if cv.index >= expr_base {
+            match prog.exprs[cv.index - expr_base].kind {
+                .Nil | .Bool(false) => ()
+                _ => { bits = bits | 2u8 }
+            }
+        }
+    }
+    let al_opt: Option<str> = .None
+    if metadata_value_in(prog, expr_base, named_base, mid, "declared").is_some() {
+        bits = bits | 4u8
+        if metadata_value_in(prog, expr_base, named_base, mid, "arglists") is .Some(al_id) {
+            al_opt = .Some(datum_text_in(prog, expr_base, named_base, al_id))
+        }
+    }
+    (bits, al_opt)
+}
+
+priv fn flags_from_binding_and_meta(b: light_cljs.ir.GlobalBinding, meta_bits: u8) -> GlobalFlags {
+    GlobalFlags {
+        type_descriptor: b.type_descriptor
+        declared: b.declared
+        unbound: b.unbound
+        constant: b.constant
+        define: b.define
+        boolean_tag: b.boolean_tag
+        meta_private: (meta_bits & 1u8) != 0
+        meta_const: (meta_bits & 2u8) != 0
+        meta_declared: (meta_bits & 4u8) != 0
+        has_metadata: (meta_bits & 8u8) != 0
+    }
+}
+
 priv struct DeferredUnit {
     placeholder: light_cljs.ir.ExprId
     form: light_cljs.compiler_data.Form
@@ -212,8 +731,9 @@ priv struct DeferredUnit {
     compile_half: bool
     sub: u64
     warnings_at: Option<u64>
-    meta_snapshot: Vec<Option<light_cljs.ir.ExprId>>
-    declared_snapshot: Vec<bool>
+    snap_globals_len: u64
+    snap_mutation_len: u64
+    extra_hidden_globals: Vec<u64>
 }
 
 priv struct Analyzer {
@@ -256,6 +776,19 @@ priv struct Analyzer {
     asynchronous: bool
     first_expr: u64
     record_fields: Map<light_cljs.ir.GlobalId, u64>
+    record_field_counts: Map<u64, u64>
+    global_mutations: Vec<GlobalMutation>
+    active_snapshot_watermark: u64
+    hidden_globals_start: u64
+    hidden_globals_end: u64
+    hidden_declared_overrides: Set<u64>
+    extra_hidden_set: Set<u64>
+    ns_globals: Map<str, Vec<u64>>
+    ns_globals_indexed: u64
+    loaded_namespaces: Set<str>
+    loaded_namespaces_indexed: u64
+    js_globals_index: Map<str, u64>
+    js_globals_indexed: u64
     source_lines: Option<light_cljs.parser.LineIndex>
     source_obj: Option<light_cljs.compiler_data.Source>
     reader_gen: light_cljs.compiler_reader.NameGen
@@ -273,6 +806,27 @@ priv struct Analyzer {
     two_file_compile_source: str
     two_file_runtime_path: str
     two_file_bindings: Map<str, (u8, light_cljs.tokenizer.Span)>
+    base_active: bool
+    base_exprs: u64
+    base_globals: u64
+    base_strings: u64
+    base_named: u64
+    base_locals: u64
+    base_recurs: u64
+    base_js: u64
+    base_lazy_ns: u64
+    base_namespaces: u64
+    base_global_overrides: Map<u64, light_cljs.ir.GlobalBinding>
+    base_global_override_flags: Map<u64, GlobalFlags>
+    base_declared_arglists: Map<u64, str>
+    base_mutated_globals: Set<u64>
+    base_unit_mutated_existing: bool
+    removed_record_constructors: Vec<light_cljs.ir.GlobalId>
+    dirty_meta_globals: Vec<u64>
+    local_defs_dirty: bool
+    needs_coordinator_bail: bool
+    entered_engine: bool
+    reflected_namespaces: Vec<str>
 }
 
 priv struct CompilerSyntaxOut {
@@ -347,6 +901,33 @@ priv fn compiler_syntax(source: str, syntax: light_cljs.parser.SyntaxTree) -> Co
     CompilerSyntaxOut { nodes, roots, discards }
 }
 
+priv fn compiler_syntax_owned(source: str, move syntax: light_cljs.parser.SyntaxTree) -> CompilerSyntaxOut {
+    if !source.contains("#_") {
+        return CompilerSyntaxOut {
+            nodes: move syntax.nodes,
+            roots: move syntax.roots,
+            discards: []
+        }
+    }
+    let bytes: [u8] = source
+    let tok = light_cljs.tokenizer.Tokenizer.new()
+    let has_discard = false
+    while tok.next(bytes) is .Some(t) {
+        if t.kind == .Discard {
+            has_discard = true
+            break
+        }
+    }
+    if !has_discard {
+        return CompilerSyntaxOut {
+            nodes: move syntax.nodes,
+            roots: move syntax.roots,
+            discards: []
+        }
+    }
+    compiler_syntax(source, syntax)
+}
+
 priv fn new_analyzer(
     source: str,
     move syntax_nodes: Vec<light_cljs.parser.Node>,
@@ -409,6 +990,19 @@ priv fn new_analyzer(
         asynchronous: false,
         first_expr,
         record_fields: Map.new(),
+        record_field_counts: Map.new(),
+        global_mutations: [],
+        active_snapshot_watermark: 0,
+        hidden_globals_start: 0,
+        hidden_globals_end: 0,
+        hidden_declared_overrides: Set.new(),
+        extra_hidden_set: Set.new(),
+        ns_globals: Map.new(),
+        ns_globals_indexed: 0,
+        loaded_namespaces: Set.new(),
+        loaded_namespaces_indexed: 0,
+        js_globals_index: Map.new(),
+        js_globals_indexed: 0,
         source_lines: .None,
         source_obj: .None,
         reader_gen,
@@ -425,7 +1019,28 @@ priv fn new_analyzer(
         two_file_compile_path: "",
         two_file_compile_source: "",
         two_file_runtime_path: "",
-        two_file_bindings: Map.new()
+        two_file_bindings: Map.new(),
+        base_active: false,
+        base_exprs: 0,
+        base_globals: 0,
+        base_strings: 0,
+        base_named: 0,
+        base_locals: 0,
+        base_recurs: 0,
+        base_js: 0,
+        base_lazy_ns: 0,
+        base_namespaces: 0,
+        base_global_overrides: Map.new(),
+        base_global_override_flags: Map.new(),
+        base_declared_arglists: Map.new(),
+        base_mutated_globals: Set.new(),
+        base_unit_mutated_existing: false,
+        removed_record_constructors: [],
+        dirty_meta_globals: [],
+        local_defs_dirty: false,
+        needs_coordinator_bail: false,
+        entered_engine: false,
+        reflected_namespaces: []
     }
 }
 
@@ -465,13 +1080,51 @@ priv fn an_warn(mut a: Analyzer, node: light_cljs.parser.NodeId, kind: str, mess
     })
 }
 
+priv fn an_expr_idx(a: Analyzer, id: light_cljs.ir.ExprId) -> u64 {
+    id.index - a.base_exprs
+}
+
+priv fn an_local_idx(a: Analyzer, id: light_cljs.ir.LocalId) -> u64 {
+    id.index - a.base_locals
+}
+
+priv fn an_recur_idx(a: Analyzer, id: light_cljs.ir.RecurTargetId) -> u64 {
+    id.index - a.base_recurs
+}
+
+priv fn an_string_idx(a: Analyzer, id: light_cljs.ir.StringId) -> u64 {
+    id.index - a.base_strings
+}
+
+priv fn an_named_idx(a: Analyzer, id: light_cljs.ir.NamedLiteralId) -> u64 {
+    id.index - a.base_named
+}
+
+priv fn an_globals_len(a: Analyzer) -> u64 {
+    a.base_globals + a.program.globals.len()
+}
+
+priv fn an_unwrap_do(a: Analyzer, id_in: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+    let id = id_in
+    loop {
+        if id.index < a.base_exprs { break id }
+        match a.program.exprs[id.index - a.base_exprs].kind {
+            .Do(items) => {
+                if items.len() != 1 { break id }
+                id = items[0]
+            }
+            _ => break id
+        }
+    }
+}
+
 priv fn an_push(
     mut a: Analyzer,
     move kind: light_cljs.ir.ExprKind,
     span: light_cljs.tokenizer.Span,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId {
-    let id = light_cljs.ir.ExprId { index: a.program.exprs.len() }
+    let id = light_cljs.ir.ExprId { index: a.base_exprs + a.program.exprs.len() }
     if !a.unchecked_arrays && (a.options.checked_arrays || a.options.array_checks != .Off) {
         let is_arr = match kind {
             .JsIndex { .. } | .SetGlobal { .. } => true
@@ -533,7 +1186,7 @@ priv fn an_record_or_check_two_file_binding(
 }
 
 priv fn an_own_string(mut a: Analyzer, move units: Vec<u16>) -> light_cljs.ir.StringId {
-    let id = light_cljs.ir.StringId { index: a.program.strings.len() }
+    let id = light_cljs.ir.StringId { index: a.base_strings + a.program.strings.len() }
     a.program.strings.push(move units)
     id
 }
@@ -547,7 +1200,7 @@ priv fn an_lookup(a: Analyzer, name: str) -> Option<light_cljs.ir.LocalId> {
         while li > 0 {
             li -= 1
             let lid = scope[li]
-            if a.program.locals[lid.index].name == name {
+            if lid.index >= a.base_locals && a.program.locals[lid.index - a.base_locals].name == name {
                 return .Some(lid)
             }
         }
@@ -569,7 +1222,7 @@ priv fn an_binding_name(a: Analyzer, node: light_cljs.parser.NodeId) -> str fail
 
 priv fn an_bind(mut a: Analyzer, node: light_cljs.parser.NodeId) -> light_cljs.ir.LocalId fails { light_cljs.ir.AnalysisError } {
     let name = an_binding_name(a, node)?
-    let id = light_cljs.ir.LocalId { index: a.program.locals.len() }
+    let id = light_cljs.ir.LocalId { index: a.base_locals + a.program.locals.len() }
     a.program.locals.push(light_cljs.ir.LocalBinding {
         name,
         span: a.nodes[node.index].span,
@@ -596,7 +1249,7 @@ priv fn an_new_recur_target(
     move params: Vec<light_cljs.ir.LocalId>,
     protocol_impl: bool
 ) -> light_cljs.ir.RecurTargetId {
-    let id = light_cljs.ir.RecurTargetId { index: a.program.recur_targets.len() }
+    let id = light_cljs.ir.RecurTargetId { index: a.base_recurs + a.program.recur_targets.len() }
     a.program.recur_targets.push(light_cljs.ir.RecurTarget {
         params: move params,
         protocol_impl,
@@ -607,8 +1260,16 @@ priv fn an_new_recur_target(
     id
 }
 
-priv fn an_globals_get(a: Analyzer, ns: str, name: str) -> Option<light_cljs.ir.GlobalId> {
-    a.globals_store.get_str(a.globals, ns, name)
+priv fn an_globals_get(a: Analyzer, ns: str, name: str) -> Option<light_cljs.ir.GlobalId> needs { ResolutionBase } {
+    if a.globals_store.get_str(a.globals, ns, name) is .Some(g) {
+        return .Some(g)
+    }
+    if a.base_active {
+        if ResolutionBase.lookup_global(ns, name) is .Some(idx) {
+            return .Some(light_cljs.ir.GlobalId { index: idx })
+        }
+    }
+    .None
 }
 
 priv fn an_globals_insert(mut a: Analyzer, ns: str, name: str, gid: light_cljs.ir.GlobalId) {
@@ -616,16 +1277,270 @@ priv fn an_globals_insert(mut a: Analyzer, ns: str, name: str, gid: light_cljs.i
     a.globals = res.index
 }
 
+priv fn an_global_flags(a: Analyzer, gi: u64) -> GlobalFlags needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            return fl
+        }
+        return ResolutionBase.get_global_flags(gi) ?? empty_global_flags()
+    }
+    let li = gi - a.base_globals
+    let b = a.program.globals[li]
+    let (mbits, _) = compute_meta_flags_in(a.program, a.base_exprs, a.base_named, b.metadata)
+    flags_from_binding_and_meta(b, mbits)
+}
+
+priv fn an_global_ns_name(a: Analyzer, gi: u64) -> (str, str) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            return (b.ns.clone(), b.name.clone())
+        }
+        return ResolutionBase.get_global_ns_name(gi) ?? ("", "")
+    }
+    let b = a.program.globals[gi - a.base_globals]
+    (b.ns.clone(), b.name.clone())
+}
+
+priv fn an_global_name(a: Analyzer, gi: u64) -> str needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            return b.name.clone()
+        }
+        return ResolutionBase.get_global_name(gi) ?? ""
+    }
+    a.program.globals[gi - a.base_globals].name.clone()
+}
+
+priv fn an_global_meta(a: Analyzer, gi: u64) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            return b.metadata
+        }
+        return match ResolutionBase.get_global(gi) {
+            .Some(cg) => cg.metadata
+            .None => .None
+        }
+    }
+    a.program.globals[gi - a.base_globals].metadata
+}
+
+priv fn an_global_declared_arglists(a: Analyzer, gi: u64) -> Option<str> needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_declared_arglists.get_view(gi) is .Some(s) {
+            return .Some(s.to_owned())
+        }
+        return ResolutionBase.get_declared_arglists(gi)
+    }
+    let b = a.program.globals[gi - a.base_globals]
+    let (_, al) = compute_meta_flags_in(a.program, a.base_exprs, a.base_named, b.metadata)
+    al
+}
+
+priv fn an_ensure_base_override(mut a: Analyzer, gi: u64) needs { ResolutionBase } {
+    if !a.base_active || gi >= a.base_globals { return }
+    let _ = a.base_mutated_globals.insert(gi)
+    if a.deferred_unit {
+        a.base_unit_mutated_existing = true
+    }
+    if a.base_global_overrides.contains(gi) { return }
+    if ResolutionBase.get_global(gi) is .Some(cg) {
+        let fl = cg.flags
+        a.base_global_overrides.insert(gi, compact_global_to_binding(cg))
+        a.base_global_override_flags.insert(gi, fl)
+    }
+}
+
+priv fn an_set_global_type_descriptor(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: val, declared: b.declared, unbound: b.unbound,
+                constant: b.constant, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.type_descriptor = val
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    a.program.globals[gi - a.base_globals].type_descriptor = val
+}
+
+priv fn an_set_global_unbound(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: b.declared, unbound: val,
+                constant: b.constant, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.unbound = val
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    a.program.globals[gi - a.base_globals].unbound = val
+}
+
+priv fn an_set_global_constant(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: b.declared, unbound: b.unbound,
+                constant: val, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.constant = val
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    a.program.globals[gi - a.base_globals].constant = val
+}
+
+priv fn an_set_global_define(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: b.declared, unbound: b.unbound,
+                constant: b.constant, define: val, boolean_tag: b.boolean_tag,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.define = val
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    a.program.globals[gi - a.base_globals].define = val
+}
+
+priv fn an_set_global_boolean_tag(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: b.declared, unbound: b.unbound,
+                constant: b.constant, define: b.define, boolean_tag: val,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.boolean_tag = val
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    a.program.globals[gi - a.base_globals].boolean_tag = val
+}
+
+priv fn an_mark_global_meta_declared(mut a: Analyzer, gi: u64) needs { ResolutionBase } {
+    a.dirty_meta_globals.push(gi)
+    if a.base_active && gi < a.base_globals {
+        an_ensure_base_override(mut a, gi)
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.meta_declared = true
+            nfl.has_metadata = true
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+    }
+}
+
+priv fn an_has_protocol(a: Analyzer, gi: u64) -> bool needs { ResolutionBase } {
+    let gid = light_cljs.ir.GlobalId { index: gi }
+    if a.program.protocols.contains(gid) { return true }
+    if a.base_active && gi < a.base_globals {
+        return ResolutionBase.has_protocol(gi)
+    }
+    false
+}
+
+priv fn an_find_protocol_method(a: Analyzer, gi: u64, method_name: str) -> Option<light_cljs.ir.ProtocolMethod> needs { ResolutionBase } {
+    let gid = light_cljs.ir.GlobalId { index: gi }
+    if a.program.protocols.get_view(gid) is .Some(pms) {
+        for pmi in 0..pms.len() {
+            if an_global_name(a, pms[pmi].global.index) == method_name {
+                return .Some(clone_pm(pms[pmi]))
+            }
+        }
+        return .None
+    }
+    if a.base_active && gi < a.base_globals {
+        return ResolutionBase.find_protocol_method(gi, method_name)
+    }
+    .None
+}
+
+priv fn an_is_record_constructor(a: Analyzer, g: light_cljs.ir.GlobalId) -> bool needs { ResolutionBase } {
+    if a.program.record_constructors.contains(g) { return true }
+    if a.base_active && g.index < a.base_globals {
+        for i in 0..a.removed_record_constructors.len() {
+            if a.removed_record_constructors[i] == g { return false }
+        }
+        return ResolutionBase.is_record_constructor(g.index)
+    }
+    false
+}
+
+priv fn an_insert_record_constructor(mut a: Analyzer, g: light_cljs.ir.GlobalId) {
+    let _ = a.program.record_constructors.insert(g)
+    if a.base_active && g.index < a.base_globals {
+        let i = a.removed_record_constructors.len()
+        while i > 0 {
+            i -= 1
+            if a.removed_record_constructors[i] == g {
+                let _ = a.removed_record_constructors.swap_remove(i) catch { std.NotFound { .. } => break }
+            }
+        }
+    }
+}
+
+priv fn an_remove_record_constructor(mut a: Analyzer, g: light_cljs.ir.GlobalId) needs { ResolutionBase } {
+    let _ = a.program.record_constructors.remove(g)
+    if a.base_active && g.index < a.base_globals && ResolutionBase.is_record_constructor(g.index) {
+        if !a.removed_record_constructors.contains(g) {
+            a.removed_record_constructors.push(g)
+        }
+    }
+}
+
 priv fn an_reserve_global(
     mut a: Analyzer,
     ns: str,
     name: str,
     node: light_cljs.parser.NodeId
-) -> light_cljs.ir.GlobalId {
+) -> light_cljs.ir.GlobalId needs { ResolutionBase } {
     if an_globals_get(a, ns, name) is .Some(g) {
         return g
     }
-    let g = light_cljs.ir.GlobalId { index: a.program.globals.len() }
+    let g = light_cljs.ir.GlobalId { index: a.base_globals + a.program.globals.len() }
     a.program.globals.push(light_cljs.ir.GlobalBinding {
         type_descriptor: false,
         declared: false,
@@ -643,21 +1558,351 @@ priv fn an_reserve_global(
     g
 }
 
+priv fn an_record_field_count(a: Analyzer, g: light_cljs.ir.GlobalId) -> Option<u64> needs { ResolutionBase } {
+    if a.record_field_counts.lookup(g.index) is .Some(fc) {
+        return .Some(fc)
+    }
+    if a.base_active && g.index < a.base_globals {
+        return ResolutionBase.get_record_field_count(g.index)
+    }
+    .None
+}
+
+priv fn an_is_hidden_global(a: Analyzer, gi: u64) -> bool {
+    (gi >= a.hidden_globals_start && gi < a.hidden_globals_end)
+        || (!a.extra_hidden_set.is_empty() && a.extra_hidden_set.contains(gi))
+}
+
+priv fn an_is_global_declared(a: Analyzer, gi: u64) -> bool needs { ResolutionBase } {
+    if an_is_hidden_global(a, gi) {
+        return a.hidden_declared_overrides.contains(gi)
+    }
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            return fl.declared
+        }
+        return match ResolutionBase.get_global_flags(gi) {
+            .Some(fl) => fl.declared
+            .None => false
+        }
+    }
+    a.program.globals[gi - a.base_globals].declared
+}
+
+priv fn an_set_global_declared(mut a: Analyzer, gi: u64, val: bool) needs { ResolutionBase } {
+    if an_is_hidden_global(a, gi) {
+        if val {
+            let _ = a.hidden_declared_overrides.insert(gi)
+        } else {
+            let _ = a.hidden_declared_overrides.remove(gi)
+        }
+        return
+    }
+    if a.base_active && gi < a.base_globals {
+        let cur_fl = an_global_flags(a, gi)
+        if cur_fl.declared == val { return }
+        an_ensure_base_override(mut a, gi)
+        let old_meta = an_global_meta(a, gi)
+        if gi < a.active_snapshot_watermark {
+            a.global_mutations.push(GlobalMutation {
+                global_idx: gi
+                old_metadata: old_meta
+                old_declared: cur_fl.declared
+                new_metadata: old_meta
+                new_declared: val
+            })
+        }
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: val, unbound: b.unbound,
+                constant: b.constant, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: b.metadata, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        let nfl = cur_fl
+        nfl.declared = val
+        a.base_global_override_flags.insert(gi, nfl)
+        return
+    }
+    let li = gi - a.base_globals
+    let old_decl = a.program.globals[li].declared
+    if old_decl == val { return }
+    if gi < a.active_snapshot_watermark {
+        let old_meta = a.program.globals[li].metadata
+        a.global_mutations.push(GlobalMutation {
+            global_idx: gi
+            old_metadata: old_meta
+            old_declared: old_decl
+            new_metadata: old_meta
+            new_declared: val
+        })
+    }
+    a.program.globals[li].declared = val
+}
+
+priv fn an_set_global_metadata(mut a: Analyzer, gi: u64, val: Option<light_cljs.ir.ExprId>) needs { ResolutionBase } {
+    a.dirty_meta_globals.push(gi)
+    if a.base_active && gi < a.base_globals {
+        let old_meta = an_global_meta(a, gi)
+        if old_meta == val { return }
+        an_ensure_base_override(mut a, gi)
+        let cur_fl = an_global_flags(a, gi)
+        if gi < a.active_snapshot_watermark {
+            a.global_mutations.push(GlobalMutation {
+                global_idx: gi
+                old_metadata: old_meta
+                old_declared: cur_fl.declared
+                new_metadata: val
+                new_declared: cur_fl.declared
+            })
+        }
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: b.declared, unbound: b.unbound,
+                constant: b.constant, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: val, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        let nfl = cur_fl
+        match val {
+            .Some(mid) => {
+                if mid.index >= a.base_exprs {
+                    let (mbits, al_opt) = compute_meta_flags_in(a.program, a.base_exprs, a.base_named, .Some(mid))
+                    nfl.meta_private = (mbits & 1u8) != 0
+                    nfl.meta_const = (mbits & 2u8) != 0
+                    nfl.meta_declared = (mbits & 4u8) != 0
+                    nfl.has_metadata = true
+                    if al_opt is .Some(als) {
+                        a.base_declared_arglists.insert(gi, move als)
+                    } else {
+                        let _ = a.base_declared_arglists.remove(gi)
+                    }
+                } else {
+                    if ResolutionBase.get_global_flags(gi) is .Some(bf) {
+                        nfl.meta_private = bf.meta_private
+                        nfl.meta_const = bf.meta_const
+                        nfl.meta_declared = bf.meta_declared
+                        nfl.has_metadata = bf.has_metadata
+                    }
+                }
+            }
+            .None => {
+                nfl.meta_private = false
+                nfl.meta_const = false
+                nfl.meta_declared = false
+                nfl.has_metadata = false
+                let _ = a.base_declared_arglists.remove(gi)
+            }
+        }
+        a.base_global_override_flags.insert(gi, nfl)
+        return
+    }
+    let li = gi - a.base_globals
+    let old_meta = a.program.globals[li].metadata
+    if old_meta == val { return }
+    if gi < a.active_snapshot_watermark {
+        let old_decl = a.program.globals[li].declared
+        a.global_mutations.push(GlobalMutation {
+            global_idx: gi
+            old_metadata: old_meta
+            old_declared: old_decl
+            new_metadata: val
+            new_declared: old_decl
+        })
+    }
+    a.program.globals[li].metadata = val
+}
+
+priv fn an_sync_ns_globals(mut a: Analyzer) {
+    let glen = a.program.globals.len()
+    let i = a.ns_globals_indexed
+    if i >= glen { return }
+    while i < glen {
+        let run_ns = a.program.globals[i].ns.clone()
+        let run_start = i
+        i += 1
+        while i < glen && a.program.globals[i].ns == run_ns {
+            i += 1
+        }
+        let vec: Vec<u64> = match a.ns_globals.remove(run_ns) {
+            .Some(v) => move v
+            .None => Vec.with_capacity(i - run_start)
+        }
+        for gi in run_start..i {
+            vec.push(a.base_globals + gi)
+        }
+        a.ns_globals.insert(move run_ns, move vec)
+    }
+    a.ns_globals_indexed = glen
+}
+
+priv fn an_sync_loaded_namespaces(mut a: Analyzer) {
+    let nlen = a.program.namespaces.len()
+    if a.loaded_namespaces_indexed >= nlen { return }
+    for i in a.loaded_namespaces_indexed..nlen {
+        let _ = a.loaded_namespaces.insert(a.program.namespaces[i].clone())
+    }
+    a.loaded_namespaces_indexed = nlen
+}
+
+priv fn an_has_loaded_namespace(mut a: Analyzer, ns: str) -> bool needs { ResolutionBase } {
+    if a.base_active && ResolutionBase.has_namespace(ns) {
+        return true
+    }
+    an_sync_loaded_namespaces(mut a)
+    a.loaded_namespaces.contains(ns)
+}
+
+priv fn an_js_path_key(path: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        b.push_u64(path[i].len())
+        b.push_byte(':')
+        b.push_str(path[i])
+        b.push_byte('|')
+    }
+    b.to_str() ?? ""
+}
+
+priv fn an_sync_js_globals(mut a: Analyzer) {
+    let jlen = a.program.js_globals.len()
+    if a.js_globals_indexed >= jlen { return }
+    for i in a.js_globals_indexed..jlen {
+        let k = an_js_path_key(a.program.js_globals[i].path.view_of())
+        if !a.js_globals_index.contains(k) {
+            a.js_globals_index.insert(move k, a.base_js + i)
+        }
+    }
+    a.js_globals_indexed = jlen
+}
+
+priv fn an_apply_mutation_pair(
+    mut a: Analyzer
+    gi: u64
+    meta: Option<light_cljs.ir.ExprId>
+    decl: bool
+) needs { ResolutionBase } {
+    if a.base_active && gi < a.base_globals {
+        if a.base_global_overrides.get_view(gi) is .Some(b) {
+            let nb = light_cljs.ir.GlobalBinding {
+                type_descriptor: b.type_descriptor, declared: decl, unbound: b.unbound,
+                constant: b.constant, define: b.define, boolean_tag: b.boolean_tag,
+                metadata: meta, ns: b.ns.clone(), name: b.name.clone(),
+                span: b.span, source_index: b.source_index
+            }
+            a.base_global_overrides.insert(gi, move nb)
+        }
+        if a.base_global_override_flags.lookup(gi) is .Some(fl) {
+            let nfl = fl
+            nfl.declared = decl
+            match meta {
+                .Some(mid) if mid.index >= a.base_exprs => {
+                    let (mbits, _) = compute_meta_flags_in(a.program, a.base_exprs, a.base_named, .Some(mid))
+                    nfl.meta_private = (mbits & 1u8) != 0
+                    nfl.meta_const = (mbits & 2u8) != 0
+                    nfl.meta_declared = (mbits & 4u8) != 0
+                    nfl.has_metadata = true
+                }
+                .Some(_) => {
+                    if ResolutionBase.get_global_flags(gi) is .Some(bf) {
+                        nfl.meta_private = bf.meta_private
+                        nfl.meta_const = bf.meta_const
+                        nfl.meta_declared = bf.meta_declared
+                        nfl.has_metadata = bf.has_metadata
+                    }
+                }
+                .None => {
+                    nfl.meta_private = false
+                    nfl.meta_const = false
+                    nfl.meta_declared = false
+                    nfl.has_metadata = false
+                }
+            }
+            a.base_global_override_flags.insert(gi, nfl)
+        }
+        return
+    }
+    let li = gi - a.base_globals
+    a.program.globals[li].metadata = meta
+    a.program.globals[li].declared = decl
+}
+
+priv fn an_rollback_globals_for_unit(
+    mut a: Analyzer
+    snap_globals_len: u64
+    snap_mutation_len: u64
+    extra_hidden: [u64]
+    g_pre: u64
+    m_pre: u64
+) needs { ResolutionBase } {
+    a.hidden_globals_start = snap_globals_len
+    a.hidden_globals_end = g_pre
+    a.hidden_declared_overrides.clear()
+    a.extra_hidden_set.clear()
+    for hi in 0..extra_hidden.len() {
+        let _ = a.extra_hidden_set.insert(extra_hidden[hi])
+    }
+    let mi = m_pre
+    while mi > snap_mutation_len {
+        mi -= 1
+        let m = a.global_mutations[mi]
+        if m.global_idx < snap_globals_len {
+            an_apply_mutation_pair(mut a, m.global_idx, m.old_metadata, m.old_declared)
+        }
+    }
+}
+
+priv fn an_restore_globals_after_unit(
+    mut a: Analyzer
+    is_def_init: bool
+    snap_globals_len: u64
+    snap_mutation_len: u64
+    m_pre: u64
+    prev_wm: u64
+) needs { ResolutionBase } {
+    let ui = a.global_mutations.len()
+    while ui > m_pre {
+        ui -= 1
+        let m = a.global_mutations[ui]
+        an_apply_mutation_pair(mut a, m.global_idx, m.old_metadata, m.old_declared)
+    }
+    while a.global_mutations.len() > m_pre {
+        let _ = a.global_mutations.pop() catch { std.NotFound { .. } => break }
+    }
+    a.hidden_globals_start = 0
+    a.hidden_globals_end = 0
+    a.hidden_declared_overrides.clear()
+    a.extra_hidden_set.clear()
+    a.active_snapshot_watermark = prev_wm
+    if is_def_init {
+        for mi in snap_mutation_len..m_pre {
+            let m = a.global_mutations[mi]
+            if m.global_idx < snap_globals_len {
+                an_apply_mutation_pair(mut a, m.global_idx, m.new_metadata, m.new_declared)
+            }
+        }
+    }
+}
+
 priv fn an_bind_declared_global(
     mut a: Analyzer,
     name: str,
     node: light_cljs.parser.NodeId,
     reject_constant: bool
-) -> light_cljs.ir.GlobalId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.GlobalId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if an_globals_get(a, a.ns, name) is .Some(g) {
-        if reject_constant && a.program.globals[g.index].constant {
+        if reject_constant && an_global_flags(a, g.index).constant {
             fail an_error(a, node, .InvalidForm("Can't redefine a constant"))
         }
-        a.program.globals[g.index].declared = true
-        a.program.globals[g.index].unbound = false
+        an_set_global_declared(mut a, g.index, true)
+        an_set_global_unbound(mut a, g.index, false)
         return g
     }
-    let g = light_cljs.ir.GlobalId { index: a.program.globals.len() }
+    let g = light_cljs.ir.GlobalId { index: a.base_globals + a.program.globals.len() }
     a.program.globals.push(light_cljs.ir.GlobalBinding {
         type_descriptor: false,
         declared: true,
@@ -679,7 +1924,7 @@ priv fn an_declare_global(
     mut a: Analyzer,
     node: light_cljs.parser.NodeId,
     _function: bool
-) -> light_cljs.ir.GlobalId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.GlobalId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let name = an_binding_name(a, node)?
     an_bind_declared_global(mut a, name, node, false)?
 }
@@ -746,9 +1991,9 @@ priv fn an_is_core_alias(a: Analyzer, qualifier: str) -> bool {
     false
 }
 
-priv fn an_global_declared(a: Analyzer, ns: str, name: str) -> bool {
+priv fn an_global_declared(a: Analyzer, ns: str, name: str) -> bool needs { ResolutionBase } {
     match an_globals_get(a, ns, name) {
-        .Some(g) => a.program.globals[g.index].declared
+        .Some(g) => an_is_global_declared(a, g.index)
         .None => false
     }
 }
@@ -796,71 +2041,19 @@ priv fn an_source_line_column(mut a: Analyzer, offset: u64) -> Option<(u64, u64)
 }
 
 priv fn an_metadata_value(a: Analyzer, metadata: light_cljs.ir.ExprId, key: str) -> Option<light_cljs.ir.ExprId> {
-    match a.program.exprs[metadata.index].kind {
-        .Map(entries) => {
-            let pc = entries.len() / 2
-            for i in 0..pc {
-                let k = entries[i * 2]
-                let v = entries[i * 2 + 1]
-                match a.program.exprs[k.index].kind {
-                    .Keyword(nid) => {
-                        let lit = a.program.named_literals[nid.index]
-                        if lit.ns.is_none() && light_cljs.compiler_data.utf16_to_utf8_lossy(lit.name) == key {
-                            return .Some(v)
-                        }
-                    }
-                    _ => ()
-                }
-            }
-            .None
-        }
-        _ => .None
-    }
+    metadata_value_in(a.program, a.base_exprs, a.base_named, metadata, key)
 }
 
 priv fn an_datum_text(a: Analyzer, value: light_cljs.ir.ExprId) -> str {
-    match a.program.exprs[value.index].kind {
-        .Symbol(nid) | .Keyword(nid) => {
-            let is_kw = match a.program.exprs[value.index].kind { .Keyword(_) => true, _ => false }
-            let lit = a.program.named_literals[nid.index]
-            let b = std.bytes.Bytes.new()
-            if is_kw { b.push_byte(':') }
-            if lit.ns is .Some(ns) {
-                b.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(ns))
-                b.push_byte('/')
-            }
-            b.push_str(light_cljs.compiler_data.utf16_to_utf8_lossy(lit.name))
-            b.to_str() ?? "?"
-        }
-        .Vector(items) | .List(items) => {
-            let is_vec = match a.program.exprs[value.index].kind { .Vector(_) => true, _ => false }
-            let b = std.bytes.Bytes.new()
-            b.push_byte(if is_vec { '[' } else { '(' })
-            for i in 0..items.len() {
-                if i > 0 { b.push_byte(' ') }
-                b.push_str(an_datum_text(a, items[i]))
-            }
-            b.push_byte(if is_vec { ']' } else { ')' })
-            b.to_str() ?? "?"
-        }
-        .WithMeta { value: inner, .. } => an_datum_text(a, inner)
-        .Bool(b) => if b { "true" } else { "false" }
-        .Nil => "nil"
-        _ => "?"
-    }
+    datum_text_in(a.program, a.base_exprs, a.base_named, value)
 }
 
-priv fn an_check_private_var(mut a: Analyzer, node: light_cljs.parser.NodeId, global: light_cljs.ir.GlobalId) {
+priv fn an_check_private_var(mut a: Analyzer, node: light_cljs.parser.NodeId, global: light_cljs.ir.GlobalId) needs { ResolutionBase } {
     if a.resolving_var { return }
-    let b = a.program.globals[global.index]
-    if b.ns == a.ns { return }
-    if b.metadata is .Some(m) {
-        if an_metadata_value(a, m, "private") is .Some(vid) {
-            match a.program.exprs[vid.index].kind {
-                .Bool(true) => an_warn(mut a, node, "private-var-access", "var: ${b.ns}/${b.name} is not public")
-                _ => ()
-            }
-        }
+    let (b_ns, b_name) = an_global_ns_name(a, global.index)
+    if b_ns == a.ns { return }
+    if an_global_flags(a, global.index).meta_private {
+        an_warn(mut a, node, "private-var-access", "var: $b_ns/$b_name is not public")
     }
 }
 
@@ -987,7 +2180,7 @@ priv fn an_definition_provenance(
 }
 
 priv fn an_push_kw_direct(mut a: Analyzer, name: str, raw_len: u64) -> light_cljs.ir.ExprId {
-    let nid = light_cljs.ir.NamedLiteralId { index: a.program.named_literals.len() }
+    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
     a.program.named_literals.push(light_cljs.ir.NamedLiteral {
         ns: .None,
         name: light_cljs.compiler_data.utf8_to_utf16(name)
@@ -1015,7 +2208,7 @@ priv fn an_ensure_source_obj(mut a: Analyzer) -> light_cljs.compiler_data.Source
     s
 }
 
-priv fn an_ensure_reader_view(mut a: Analyzer) -> light_cljs.compiler_reader.NamespaceView {
+priv fn an_ensure_reader_view(mut a: Analyzer) -> light_cljs.compiler_reader.NamespaceView needs { ResolutionBase } {
     let view = match std.mem.replace(mut a.reader_view, .None) {
         .Some(v) => v
         .None => {
@@ -1049,6 +2242,20 @@ priv fn an_ensure_reader_view(mut a: Analyzer) -> light_cljs.compiler_reader.Nam
                     light_cljs.compiler_data.Name.new(.Some(r.ns), r.original)
                 )
             }
+            if a.base_active {
+                if ResolutionBase.get_ns_globals(a.ns) is .Some(gis) {
+                    for i in 0..gis.len() {
+                        let gi = gis[i]
+                        if !an_global_flags(a, gi).unbound {
+                            let (gns, gnm) = an_global_ns_name(a, gi)
+                            v.refers.insert(
+                                light_cljs.compiler_data.Name.new(.None, gnm),
+                                light_cljs.compiler_data.Name.new(.Some(gns), gnm)
+                            )
+                        }
+                    }
+                }
+            }
             a.reader_view_globals = 0
             v
         }
@@ -1070,7 +2277,7 @@ priv fn an_ensure_reader_view(mut a: Analyzer) -> light_cljs.compiler_reader.Nam
 priv fn an_compiler_read_form(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId
-) -> light_cljs.compiler_data.Form fails { light_cljs.compiler_data.ReadError } {
+) -> light_cljs.compiler_data.Form needs { ResolutionBase } fails { light_cljs.compiler_data.ReadError } {
     if an_generated_form_at(a, id) is .Some(f) {
         return f
     }
@@ -1112,7 +2319,7 @@ priv fn an_needs_reader(a: Analyzer, root: light_cljs.parser.NodeId) -> bool {
     false
 }
 
-priv fn an_read_discards_before(mut a: Analyzer, end: u64) fails { light_cljs.ir.AnalysisError } {
+priv fn an_read_discards_before(mut a: Analyzer, end: u64) needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     while a.next_discard < a.discards.len() {
         let id = a.discards[a.next_discard]
         if a.nodes[id.index].span.start >= end {
@@ -1123,7 +2330,7 @@ priv fn an_read_discards_before(mut a: Analyzer, end: u64) fails { light_cljs.ir
     }
 }
 
-priv fn an_read_discard(mut a: Analyzer, id: light_cljs.parser.NodeId) fails { light_cljs.ir.AnalysisError } {
+priv fn an_read_discard(mut a: Analyzer, id: light_cljs.parser.NodeId) needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if a.resolution.reader_conditionals {
         let inner = match a.nodes[id.index].kind {
             .Discard { form } => form
@@ -1155,7 +2362,7 @@ priv fn an_read_discard(mut a: Analyzer, id: light_cljs.parser.NodeId) fails { l
     }
 }
 
-priv fn an_expand_reader(mut a: Analyzer, id: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+priv fn an_expand_reader(mut a: Analyzer, id: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     an_check_compiler_sets(mut a, id)?
     let form = match try an_compiler_read_form(mut a, id) {
         .Ok(f) => f
@@ -1291,7 +2498,7 @@ priv fn an_import_form_at(
     id
 }
 
-priv fn an_data_source(mut a: Analyzer, text: str) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+priv fn an_data_source(mut a: Analyzer, text: str) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let bytes: [u8] = text
     let p = light_cljs.parser.Parser.new()
     let parsed = try p.read_form(bytes)
@@ -1385,7 +2592,7 @@ priv fn an_keyword(
     auto_resolve: bool
 ) -> light_cljs.ir.ExprKind fails { light_cljs.ir.AnalysisError } {
     let (ns, name) = an_keyword_name(a, id, auto_resolve)?
-    let nid = light_cljs.ir.NamedLiteralId { index: a.program.named_literals.len() }
+    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
     a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: move ns, name: move name })
     .Keyword(nid)
 }
@@ -1441,25 +2648,26 @@ priv fn an_symbol_name(a: Analyzer, id: light_cljs.parser.NodeId) -> (Option<Vec
 
 priv fn an_symbol_literal(mut a: Analyzer, id: light_cljs.parser.NodeId) -> light_cljs.ir.ExprKind {
     let (ns, name) = an_symbol_name(a, id)
-    let nid = light_cljs.ir.NamedLiteralId { index: a.program.named_literals.len() }
+    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
     a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: move ns, name: move name })
     .Symbol(nid)
 }
 
-priv fn an_js_global(mut a: Analyzer, move path: Vec<str>) -> light_cljs.ir.ExprKind {
-    for i in 0..a.program.js_globals.len() {
-        let ep = a.program.js_globals[i].path
-        if ep.len() == path.len() {
-            let eq = for j in 0..ep.len() {
-                if ep[j] != path[j] { break false }
-            } else { true }
-            if eq {
-                return .JsGlobal(light_cljs.ir.JsGlobalId { index: i })
-            }
+priv fn an_js_global(mut a: Analyzer, move path: Vec<str>) -> light_cljs.ir.ExprKind needs { ResolutionBase } {
+    an_sync_js_globals(mut a)
+    let key = an_js_path_key(path.view_of())
+    if a.base_active {
+        if ResolutionBase.find_js_global(key) is .Some(bi) {
+            return .JsGlobal(light_cljs.ir.JsGlobalId { index: bi })
         }
     }
-    let id = light_cljs.ir.JsGlobalId { index: a.program.js_globals.len() }
+    if a.js_globals_index.lookup(key) is .Some(i) {
+        return .JsGlobal(light_cljs.ir.JsGlobalId { index: i })
+    }
+    let id = light_cljs.ir.JsGlobalId { index: a.base_js + a.program.js_globals.len() }
     a.program.js_globals.push(light_cljs.ir.JsGlobal { path: move path })
+    a.js_globals_index.insert(move key, id.index)
+    a.js_globals_indexed = a.program.js_globals.len()
     .JsGlobal(id)
 }
 
@@ -1481,11 +2689,15 @@ priv fn an_dotted_fields(
     id: light_cljs.parser.NodeId,
     move root: light_cljs.ir.ExprKind,
     fields: str
-) -> light_cljs.ir.ExprKind fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprKind needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let parts = an_split_dots(fields)
     match root {
         .JsGlobal(gid) => {
-            let gp = a.program.js_globals[gid.index].path
+            let gp: Vec<str> = if a.base_active && gid.index < a.base_js {
+                ResolutionBase.get_js_global_path(gid.index) ?? []
+            } else {
+                clone_str_vec(a.program.js_globals[gid.index - a.base_js].path.view_of())
+            }
             let is_pkg = gp.len() >= 2 && gp[0] == light_cljs.ir.PACKAGE_REGISTRY
             if is_pkg {
                 let path: Vec<str> = Vec.with_capacity(gp.len() + parts.len())
@@ -1906,7 +3118,7 @@ priv fn an_attach_metadata(
     value: light_cljs.ir.ExprId,
     context: light_cljs.ir.ExprContext,
     quoted: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let .Some(gref) = an_generated_ref(a, id) else { return value }
     let .Some(meta_fid) = a.generated_forms[gref.form_idx].nodes[gref.root.index].metadata else { return value }
     let meta_nid = an_import_form_at(mut a, gref.form_idx, meta_fid)?
@@ -1955,13 +3167,14 @@ priv fn an_attach_metadata(
     } else {
         an_datum(mut a, meta_nid, .Value)?
     }
-    match a.program.exprs[value.index].kind {
+    let vidx = an_expr_idx(a, value)
+    match a.program.exprs[vidx].kind {
         .Reify { captures, methods, .. } => {
             let cs: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(captures.len())
             for i in 0..captures.len() { cs.push(captures[i]) }
             let ms: Vec<light_cljs.ir.DispatchMethod> = Vec.with_capacity(methods.len())
             for i in 0..methods.len() { ms.push(methods[i].clone()) }
-            a.program.exprs[value.index].kind = .Reify {
+            a.program.exprs[vidx].kind = .Reify {
                 metadata: .Some(meta_expr),
                 captures: move cs,
                 methods: move ms
@@ -1979,7 +3192,7 @@ priv fn an_reader_literal(
     kind: light_cljs.compiler_data.CompilerLiteralKind,
     context: light_cljs.ir.ExprContext,
     quoted: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let fspan = a.generated_forms[gref.form_idx].spans[gref.root.index]
     let sp = light_cljs.tokenizer.Span { start: fspan.start, end: fspan.end }
     let did = a.generated_forms[gref.form_idx].data[gref.root.index]
@@ -2047,7 +3260,7 @@ priv fn an_datum(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if an_generated_nesting_exceeded(a) {
         fail an_error(a, id, .MacroExpansion("generated runtime form nesting limit exceeded"))
     }
@@ -2061,7 +3274,7 @@ priv fn an_datum_inner(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if an_needs_reader(a, id) {
         let expanded = an_expand_reader(mut a, id)?
         return an_datum(mut a, expanded, context)?
@@ -2114,7 +3327,7 @@ priv fn an_datum_inner(
         }
         .Prefix { kind: .Quote, form: inner } => {
             let name_u16 = light_cljs.compiler_data.utf8_to_utf16("quote")
-            let nid = light_cljs.ir.NamedLiteralId { index: a.program.named_literals.len() }
+            let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
             a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: move name_u16 })
             let head = an_push(mut a, .Symbol(nid), sp, .Value)
             let data = an_datum(mut a, inner, .Value)?

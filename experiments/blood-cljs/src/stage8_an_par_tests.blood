@@ -1,0 +1,266 @@
+namespace light_cljs.stage8_an_par_tests
+
+// Track B tests covering:
+//   1. O(1) record_field_counts across defrecord, deftype*, cached install, and overlay
+//   2. Sparse GlobalMutation rollback, hidden_globals forward-ref hiding, declare/def
+//      arglist mismatch warning, 200-def namespace, and ns-interns/ns-publics parity
+//   3. Demand-driven macro drain (pending_merges() stays > 0 across non-macro ns)
+//   4. Zero-clone SharedWaveSnapshot + ResolutionBase parity across --jobs 1/2/4/8
+//      (diamond DAG, .cljc+.cljs two-file, warnings, ns-interns reflection)
+//   5. CompilationSession.with_bbps_engine + EngineWorkerSlot parallel macro-calling
+//      namespaces (--jobs 1/2/4 parity) and local-def-before-macro coordinator bail
+
+priv fn compile_mem(
+    files: [(str, str)]
+    entry: str
+    jobs: u64
+    warning_mode: bool
+) -> (str, Vec<light_cljs.ir.AnalysisWarning>) needs { std.sys.Fs, std.tasks.Tasks } fails { light_cljs.compiler.NamespaceCompileError } {
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let opts = light_cljs.analyzer.default_options()
+    opts.warning_mode = warning_mode
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: opts
+        scope_override: .Some(131)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let compiled = light_cljs.compiler.analyze_entry_with_backend(entry, .None, .Memory(move prov), cfg)?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(
+        move compiled.program,
+        light_cljs.application.ApplicationOptions.new(.None),
+        ctx
+    )
+    (prep.emit_js_ctx(ctx), move compiled.warnings)
+}
+
+priv fn count_warning_kind(ws: [light_cljs.ir.AnalysisWarning], kind: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..ws.len() {
+        if ws[i].kind == kind { n += 1 }
+    }
+    n
+}
+
+priv fn mk_ns_input(
+    name: str
+    path: str
+    source: str
+    source_index: u64
+    move aliases: Vec<light_cljs.analyzer.AliasPair>
+    move reqs: Vec<str>
+) -> Result<light_cljs.analyzer.NamespaceInput, str> {
+    let tree = light_cljs.parser.parse(source) catch { _ => return .Err("parse failed") }
+    let res = light_cljs.analyzer.NamespaceResolution.empty()
+    res.source_name = .Some(path.clone())
+    res.reader_conditionals = path.ends_with(".cljc") || path.ends_with(".lcljs")
+    .Ok(light_cljs.analyzer.NamespaceInput {
+        name: name.clone()
+        source: source.clone()
+        syntax: move tree
+        compile_half: .None
+        aliases: move aliases
+        r#requires: move reqs
+        resolution: move res
+        source_index
+        drain_before: false
+    })
+}
+
+test "trackb task1 record_field_counts arity warnings across defrecord deftype* overlay and cache" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let files: Vec<(str, str)> = [
+                ("tb1/types.cljs", "(ns tb1.types)\n(defrecord Rec [a b])\n(defrecord RawRec [x y z])\n(defn ok-r [] (->Rec 1 2))\n"),
+                ("tb1/use_a.cljs", "(ns tb1.use-a (:require [tb1.types :as t]))\n(defn bad1 [] (t/Rec. 1))\n(defn ok1 [] (t/->Rec 1 2))\n"),
+                ("tb1/use_b.cljs", "(ns tb1.use-b (:require [tb1.types :as t]))\n(defn bad2 [] (t/RawRec. 1 2))\n(defn ok2 [] (t/->RawRec 1 2 3))\n"),
+                ("tb1/main.cljs", "(ns tb1.main (:require [tb1.use-a :as a] [tb1.use-b :as b]))\n[(a/ok1) (b/ok2)]\n")
+            ]
+            let (js1, w1) = compile_mem(files.view_of(), "tb1.main", 1, true)?
+            let (js4, w4) = compile_mem(files.view_of(), "tb1.main", 4, true)?
+            assert js1 == js4
+            let ar1 = count_warning_kind(w1.view_of(), "fn-arity")
+            let ar4 = count_warning_kind(w4.view_of(), "fn-arity")
+            assert ar1 == 2
+            assert ar1 == ar4
+
+            // Cached install path preserves record_field_counts for downstream callers.
+            let tmp = std.r#test.TempDir.with_prefix("blood-tb1-rec-cache") catch { _ => { assert false; return } }
+            defer { let _ = try tmp.close() }
+            let src_dir = std.path.join_in(std.path.host_flavor(), tmp.path(), "src")
+            let pkg_dir = std.path.join_in(std.path.host_flavor(), src_dir, "tb1")
+            let cache_dir = std.path.join_in(std.path.host_flavor(), tmp.path(), "cache")
+            std.sys.Fs.make_dir_all(pkg_dir) catch { _ => { assert false; return } }
+            for i in 0..files.len() {
+                let fp = std.path.join_in(std.path.host_flavor(), src_dir, files[i].0)
+                std.sys.write_text(fp, files[i].1) catch { _ => { assert false; return } }
+            }
+            let m = light_cljs.module.Module.empty()
+            m.entries = ["tb1.main"]
+            let opts = light_cljs.analyzer.default_options()
+            opts.warning_mode = true
+            let cfg = light_cljs.compiler.CompileConfig {
+                options: opts
+                slots: light_cljs.scheduler.SLOTS_ONE
+                assertions_enabled: false
+                scope_override: .Some(131)
+            }
+            let bcfg = light_cljs.build_config.BuildConfiguration.new()
+            let r1 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(
+                m, [src_dir.clone()], cfg, light_cljs.compile_cache.CacheOptions.for_dir(cache_dir), bcfg
+            )?
+            assert count_warning_kind(r1.compiled.warnings.view_of(), "fn-arity") == 2
+            // Edit only use_a.cljs so tb1.types installs from cache while use_a re-analyzes.
+            std.sys.write_text(
+                std.path.join_in(std.path.host_flavor(), pkg_dir, "use_a.cljs"),
+                "(ns tb1.use-a (:require [tb1.types :as t]))\n(defn bad1 [] (t/Rec. 1 2 3))\n(defn ok1 [] (t/->Rec 1 2))\n"
+            ) catch { _ => { assert false; return } }
+            let r2 = light_cljs.compiler.analyze_module_from_roots_cached_with_config(
+                m, [src_dir], cfg, light_cljs.compile_cache.CacheOptions.for_dir(cache_dir), bcfg
+            )?
+            assert r2.cache_counts.hits >= 1
+            assert count_warning_kind(r2.compiled.warnings.view_of(), "fn-arity") == 2
+        }
+    }
+}
+
+test "trackb task2 sparse GlobalMutation rollback hidden_globals 200 defs and ns reflection" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Forward-ref hidden in def init + declare/def arglist mismatch.
+        let src_fwd = "(ns tb2.fwd)\n(declare ^{:arglists '([a b])} g)\n(defn f [] later)\n(def later 10)\n(defn g [a] (+ a later))\n"
+        let files_fwd: Vec<(str, str)> = [("tb2/fwd.cljs", src_fwd)]
+        let (jf1, wf1) = compile_mem(files_fwd.view_of(), "tb2.fwd", 1, true)?
+        let (jf4, wf4) = compile_mem(files_fwd.view_of(), "tb2.fwd", 4, true)?
+        assert jf1 == jf4
+        assert count_warning_kind(wf1.view_of(), "undeclared-var") >= 1
+        assert count_warning_kind(wf1.view_of(), "declared-arglists-mismatch") == 1
+        assert wf1.len() == wf4.len()
+
+        // 200-def namespace exercises sparse GlobalMutation + ns_globals index.
+        let big = std.bytes.Bytes.new()
+        big.push_str("(ns tb2.big)\n")
+        for i in 0..200 {
+            big.push_str("(defn d$i [x] (+ x $i))\n")
+        }
+        big.push_str("(defn ^:private priv-helper [] 99)\n(d199 1)\n")
+        let big_s = big.to_str() ?? ""
+        let refl_s = "(ns tb2.refl (:require [tb2.big :as b]))\n(def pubs (count (ns-publics 'tb2.big)))\n(def ints (count (ns-interns 'tb2.big)))\n[pubs ints (b/d0 5)]\n"
+        let files_big: Vec<(str, str)> = [
+            ("tb2/big.cljs", move big_s),
+            ("tb2/refl.cljs", move refl_s)
+        ]
+        let (jb1, wb1) = compile_mem(files_big.view_of(), "tb2.refl", 1, true)?
+        let (jb4, wb4) = compile_mem(files_big.view_of(), "tb2.refl", 4, true)?
+        assert jb1 == jb4
+        assert wb1.len() == wb4.len()
+    }
+}
+
+test "trackb task3 demand-driven macro drain defers across non-macro namespaces" {
+    let opts = light_cljs.analyzer.default_options()
+    let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .Some(77), true)
+    let .Ok(i0) = mk_ns_input(
+        "tb3.mac",
+        "tb3/mac.cljs",
+        "(ns tb3.mac)\n(defmacro wrap-inc [x] (list '+ x 1))\n",
+        0,
+        [],
+        []
+    ) else { assert false; return }
+    let _ = na.analyze_one(i0, false)?
+    assert na.has_macros()
+
+    let .Ok(i1) = mk_ns_input(
+        "tb3.plain1",
+        "tb3/plain1.cljs",
+        "(ns tb3.plain1)\n(defn p1 [x] (+ x 1))\n(defn p2 [x] (+ x 2))\n",
+        1,
+        [],
+        []
+    ) else { assert false; return }
+    assert !na.needs_macro_drain(i1)
+    let _ = na.analyze_one(i1, false)?
+    let pending_after_plain1 = na.pending_merges()
+    assert pending_after_plain1 > 0
+
+    let .Ok(i2) = mk_ns_input(
+        "tb3.plain2",
+        "tb3/plain2.cljs",
+        "(ns tb3.plain2 (:require [tb3.plain1 :as p]))\n(defn q [x] (p/p1 x))\n",
+        2,
+        [light_cljs.analyzer.AliasPair { alias: "p", target: "tb3.plain1" }],
+        ["tb3.plain1"]
+    ) else { assert false; return }
+    assert !na.needs_macro_drain(i2)
+    let _ = na.analyze_one(i2, false)?
+    assert na.pending_merges() > pending_after_plain1
+
+    let .Ok(i3) = mk_ns_input(
+        "tb3.use",
+        "tb3/use.cljs",
+        "(ns tb3.use (:require [tb3.mac :as m]))\n(m/wrap-inc 41)\n",
+        3,
+        [light_cljs.analyzer.AliasPair { alias: "m", target: "tb3.mac" }],
+        ["tb3.mac"]
+    ) else { assert false; return }
+    assert na.needs_macro_drain(i3)
+    let _ = na.analyze_one(i3, true)?
+    while na.pending_merges() > 0 {
+        let _ = na.drain_front()?
+    }
+    let fin = na.finish(3, true)?
+    assert fin.program.namespaces.len() == 4
+}
+
+test "trackb task4 SharedWaveSnapshot and ResolutionBase parity across jobs 1 2 4 8" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("tb4/base.cljs", "(ns tb4.base)\n(def ^:const k 7)\n(defprotocol P (f [this x]))\n(defrecord Box [v] P (f [this x] (+ v x k)))\n(defn make [v] (->Box v))\n"),
+            ("tb4/two.cljs", "(ns tb4.two (:require [tb4.base :as b]))\n(defn use-two [] (b/f (b/make 3) 4))\n"),
+            ("tb4/two.cljc", "(ns tb4.two)\n(def cval #?(:cljs 100 :default 0))\n"),
+            ("tb4/sib1.cljs", "(ns tb4.sib1 (:require [tb4.base :as b]))\n(defn s1 [x] (b/f (b/->Box x) 1))\n(defn ^:private hidden [] 5)\n"),
+            ("tb4/sib2.cljs", "(ns tb4.sib2 (:require [tb4.base :as b]))\n(defn s2 [x] (b/f (b/->Box x) 2))\n(defn bad-rec [] (b/->Box 1 2))\n"),
+            ("tb4/refl.cljs", "(ns tb4.refl (:require [tb4.sib1 :as s1]))\n(def rpubs (ns-publics 'tb4.sib1))\n(def rints (ns-interns 'tb4.sib1))\n(defn cnt [] [(count rpubs) (count rints)])\n"),
+            ("tb4/main.cljs", "(ns tb4.main (:require [tb4.two :as t] [tb4.sib1 :as s1] [tb4.sib2 :as s2] [tb4.refl :as r]))\n[(t/use-two) (s1/s1 5) (s2/s2 6) (r/cnt)]\n")
+        ]
+        let (js1, w1) = compile_mem(files.view_of(), "tb4.main", 1, true)?
+        let (js2, w2) = compile_mem(files.view_of(), "tb4.main", 2, true)?
+        let (js4, w4) = compile_mem(files.view_of(), "tb4.main", 4, true)?
+        let (js8, w8) = compile_mem(files.view_of(), "tb4.main", 8, true)?
+        assert js1 == js2
+        assert js1 == js4
+        assert js1 == js8
+        assert w1.len() == w2.len()
+        assert w1.len() == w4.len()
+        assert w1.len() == w8.len()
+        assert count_warning_kind(w1.view_of(), "fn-arity") == 1
+        for i in 0..w1.len() {
+            assert w1[i].kind == w4[i].kind
+            assert w1[i].message == w4[i].message
+        }
+    }
+}
+
+test "trackb task5 with_bbps_engine parallel macro callers and local-def coordinator bail" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let files: Vec<(str, str)> = [
+                ("tb5/mac.cljs", "(ns tb5.mac)\n(defmacro double-add [a b] (list '* 2 (list '+ a b)))\n"),
+                ("tb5/u0.cljs", "(ns tb5.u0 (:require [tb5.mac :as m]))\n(def v0 (m/double-add 1 2))\n"),
+                ("tb5/u1.cljs", "(ns tb5.u1 (:require [tb5.mac :as m]))\n(def v1 (m/double-add 3 4))\n"),
+                ("tb5/u2.cljs", "(ns tb5.u2 (:require [tb5.mac :as m]))\n(def v2 (m/double-add 5 6))\n"),
+                ("tb5/u3.cljs", "(ns tb5.u3 (:require [tb5.mac :as m]))\n(def v3 (m/double-add 7 8))\n"),
+                ("tb5/u_dirty.cljs", "(ns tb5.u-dirty (:require [tb5.mac :as m]))\n(def local-k 10)\n(def vd (m/double-add local-k 9))\n"),
+                ("tb5/main.cljs", "(ns tb5.main (:require [tb5.u0 :as u0] [tb5.u1 :as u1] [tb5.u2 :as u2] [tb5.u3 :as u3] [tb5.u-dirty :as ud]))\n(+ u0/v0 u1/v1 u2/v2 u3/v3 ud/vd)\n")
+            ]
+            let (js1, w1) = compile_mem(files.view_of(), "tb5.main", 1, false)?
+            let (js2, w2) = compile_mem(files.view_of(), "tb5.main", 2, false)?
+            let (js4, w4) = compile_mem(files.view_of(), "tb5.main", 4, false)?
+            assert js1 == js2
+            assert js1 == js4
+            assert w1.len() == w2.len()
+            assert w1.len() == w4.len()
+        }
+    }
+}

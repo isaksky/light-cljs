@@ -347,6 +347,9 @@ priv fn catalog_claim(sc: SharedCatalog, unit_id: u64) -> Option<AnalysisState> 
             cat.units[unit_id].state = .Running
             return .Some(.Running)
         }
+        if st == .Running {
+            return .None
+        }
         .Some(st)
     }
 }

@@ -73,7 +73,52 @@ pub enum TopLevelOutcome {
     NeedCoordinator { retry: bool }
 }
 
-pub struct TopLevelWorkItem {
+pub linear enum EngineSnapOpt {
+    None
+    Some(std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>)
+}
+
+pub fn EngineSnapOpt.none() -> EngineSnapOpt { .None }
+
+pub fn EngineSnapOpt.is_none(e: EngineSnapOpt) -> bool {
+    match e { .None => true, .Some(_) => false }
+}
+
+pub fn EngineSnapOpt.share_opt(e: EngineSnapOpt) -> EngineSnapOpt {
+    match e {
+        .Some(es) => .Some(es.share())
+        .None => .None
+    }
+}
+
+pub fn EngineSnapOpt.some(move s: std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>) -> EngineSnapOpt {
+    .Some(move s)
+}
+
+pub fn EngineSnapOpt.try_fork_slot(
+    e: EngineSnapOpt
+    mut slot: light_cljs.compilation_session.EngineWorkerSlot
+) -> bool {
+    match e {
+        .Some(es) => {
+            let ok = false
+            std.sync.Shared.with(es) { snap =>
+                ok = slot.fork_from_snapshot(snap)
+            }
+            ok
+        }
+        .None => false
+    }
+}
+
+pub fn EngineSnapOpt.release(move e: EngineSnapOpt) {
+    match e {
+        .None => ()
+        .Some(s) => std.sync.Shared.release(move s)
+    }
+}
+
+pub linear struct TopLevelWorkItem {
     pub source_index: u64
     pub needs_engine: bool
     pub is_entry: bool
@@ -84,7 +129,49 @@ pub struct TopLevelWorkItem {
     pub snap_data_readers: u64
     pub snap_foreign_epoch: u64
     pub job: light_cljs.analyzer.NamespaceJob
-    pub input: light_cljs.analyzer.NamespaceInput
+    pub input: Box<light_cljs.analyzer.NamespaceInput>
+    pub engine_snap: EngineSnapOpt
+}
+
+@derive(Copy, Eq, Show)
+pub struct TopLevelWorkFlags {
+    pub needs_engine: bool
+    pub is_entry: bool
+}
+
+pub fn TopLevelWorkItem.new(
+    source_index: u64
+    flags: TopLevelWorkFlags
+    snap_index: u64
+    snap_globals_len: u64
+    snap_macro_version: u64
+    snap_env_bundles: u64
+    snap_data_readers: u64
+    snap_foreign_epoch: u64
+    move job: light_cljs.analyzer.NamespaceJob
+    move input: Box<light_cljs.analyzer.NamespaceInput>
+    move engine_snap: EngineSnapOpt
+) -> TopLevelWorkItem {
+    TopLevelWorkItem {
+        source_index
+        needs_engine: flags.needs_engine
+        is_entry: flags.is_entry
+        snap_index
+        snap_globals_len
+        snap_macro_version
+        snap_env_bundles
+        snap_data_readers
+        snap_foreign_epoch
+        job: move job
+        input: move input
+        engine_snap: move engine_snap
+    }
+}
+
+pub fn TopLevelWorkItem.release(move item: TopLevelWorkItem) {
+    let TopLevelWorkItem { job, engine_snap, .. } = move item
+    job.release()
+    engine_snap.release()
 }
 
 pub struct TopLevelResultMsg {
@@ -101,6 +188,7 @@ pub struct ParallelTopLevel {
     indexed_len: u64
     dependents: Vec<Vec<u64>>
     unmet_deps: Vec<u64>
+    max_dep_index: Vec<u64>
     pub states: Vec<SlotState>
     force_engine: Vec<bool>
     retries: Vec<u8>
@@ -132,6 +220,7 @@ pub fn ParallelTopLevel.new(workers: u64, engine_workers: u64) -> ParallelTopLev
         indexed_len: 0
         dependents: []
         unmet_deps: []
+        max_dep_index: []
         states: []
         force_engine: []
         retries: []
@@ -160,6 +249,50 @@ pub fn ParallelTopLevel.indexed_len(p: ParallelTopLevel) -> u64 {
 pub fn ParallelTopLevel.admit_engine_workers(mut p: ParallelTopLevel, admitted: u64) {
     p.engine_workers = admitted
     p.max_in_flight_engine = if admitted > 1 { admitted - 1 } else { 0 }
+}
+
+pub fn ParallelTopLevel.max_dep_for(p: ParallelTopLevel, j: u64) -> u64 {
+    if j < p.max_dep_index.len() { p.max_dep_index[j] } else { 0 }
+}
+
+pub fn ParallelTopLevel.retry_count_for(p: ParallelTopLevel, j: u64) -> u8 {
+    if j < p.retries.len() { p.retries[j] } else { 0 }
+}
+
+pub fn ParallelTopLevel.has_ready_engine_candidate(
+    mut p: ParallelTopLevel
+    current_index: u64
+    total_len: u64
+    files: [TopLevelFileDesc]
+    known_macros: Set<str>
+    macro_version: u64
+    data_readers_now: u64
+    warning_mode: bool
+    skip_names: Set<str>
+) -> bool {
+    let end = if current_index + 1 + LOOKAHEAD < total_len { current_index + 1 + LOOKAHEAD } else { total_len }
+    if current_index + 1 >= end { return false }
+    for j in (current_index + 1)..end {
+        if p.states[j] != .Pending || p.unmet_deps[j] != 0 { continue }
+        let file = files[j]
+        if skip_names.contains(file.name) { continue }
+        let cls: TopLevelClass = if p.force_engine[j] {
+            .Engine
+        } else if p.class_cache_valid[j]
+            && p.class_cache_macro_ver[j] == macro_version
+            && p.class_cache_readers[j] == data_readers_now {
+            p.class_cache_val[j]
+        } else {
+            let computed = classify_top_level(file, known_macros, data_readers_now, warning_mode)
+            p.class_cache_valid[j] = true
+            p.class_cache_macro_ver[j] = macro_version
+            p.class_cache_readers[j] = data_readers_now
+            p.class_cache_val[j] = computed
+            computed
+        }
+        if cls == .Engine { return true }
+    }
+    false
 }
 
 priv fn split_once_byte(s: str, ch: u8) -> Option<(str, str)> {
@@ -196,11 +329,17 @@ priv fn add_dep_edge(
     mut seen: Set<u64>
     mut dependents: Vec<Vec<u64>>
     mut unmet_deps: Vec<u64>
+    mut max_dep_index: Vec<u64>
 ) {
     if ns_index.lookup(ns_name) is .Some(dep) {
-        if dep < j && seen.insert(dep) && dep >= published_count {
-            dependents[dep].push(j)
-            unmet_deps[j] += 1
+        if dep < j && seen.insert(dep) {
+            if dep + 1 > max_dep_index[j] {
+                max_dep_index[j] = dep + 1
+            }
+            if dep >= published_count {
+                dependents[dep].push(j)
+                unmet_deps[j] += 1
+            }
         }
     }
 }
@@ -214,6 +353,7 @@ priv fn scan_syntax_deps(
     mut seen: Set<u64>
     mut dependents: Vec<Vec<u64>>
     mut unmet_deps: Vec<u64>
+    mut max_dep_index: Vec<u64>
 ) {
     for ni in 0..syntax.nodes.len() {
         if syntax.nodes[ni].kind is .Symbol {
@@ -222,11 +362,11 @@ priv fn scan_syntax_deps(
                 let text: view str = source[sp.start..sp.end]
                 if split_once_byte(text, '/') is .Some((prefix, _)) {
                     if !prefix.is_empty() {
-                        add_dep_edge(prefix, j, published_count, ns_index, mut seen, mut dependents, mut unmet_deps)
+                        add_dep_edge(prefix, j, published_count, ns_index, mut seen, mut dependents, mut unmet_deps, mut max_dep_index)
                     }
                 } else if rsplit_once_byte(text, '.') is .Some((prefix, member)) {
                     if !prefix.is_empty() && !member.is_empty() {
-                        add_dep_edge(prefix, j, published_count, ns_index, mut seen, mut dependents, mut unmet_deps)
+                        add_dep_edge(prefix, j, published_count, ns_index, mut seen, mut dependents, mut unmet_deps, mut max_dep_index)
                     }
                 }
             }
@@ -243,6 +383,7 @@ pub fn ParallelTopLevel.extend_graph(mut p: ParallelTopLevel, new_files: [TopLev
     for _ in 0..new_files.len() {
         p.dependents.push([])
         p.unmet_deps.push(0)
+        p.max_dep_index.push(0)
         p.states.push(.Pending)
         p.force_engine.push(false)
         p.retries.push(0)
@@ -262,18 +403,18 @@ pub fn ParallelTopLevel.extend_graph(mut p: ParallelTopLevel, new_files: [TopLev
         let f = new_files[off]
         seen.clear()
         for ri in 0..f.r#requires.len() {
-            add_dep_edge(f.r#requires[ri], j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps)
+            add_dep_edge(f.r#requires[ri], j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
         }
         for ai in 0..f.aliases.len() {
-            add_dep_edge(f.aliases[ai].target, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps)
+            add_dep_edge(f.aliases[ai].target, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
         }
         for ii in 0..f.namespace_imports.len() {
-            add_dep_edge(f.namespace_imports[ii].1, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps)
+            add_dep_edge(f.namespace_imports[ii].1, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
         }
         if f.compile_half is .Some(ch) {
-            scan_syntax_deps(ch.source, ch.syntax, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps)
+            scan_syntax_deps(ch.source, ch.syntax, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
         }
-        scan_syntax_deps(f.source, f.syntax, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps)
+        scan_syntax_deps(f.source, f.syntax, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
     }
     p.indexed_len = new_len
 }
@@ -708,37 +849,124 @@ pub fn execute_plain_top_level_work(
     move item: TopLevelWorkItem
     move core_bindings: light_cljs.compiler_reader.CoreBindings
 ) -> (TopLevelResultMsg, light_cljs.compiler_reader.CoreBindings) {
-    if item.needs_engine {
+    let TopLevelWorkItem {
+        source_index: item_src_idx
+        needs_engine: item_needs_engine
+        is_entry: item_is_entry
+        snap_index: item_snap_index
+        snap_globals_len: item_snap_globals_len
+        snap_macro_version: item_snap_macro_version
+        snap_env_bundles: item_snap_env_bundles
+        snap_data_readers: item_snap_data_readers
+        snap_foreign_epoch: item_snap_foreign_epoch
+        job: item_job
+        input: item_input
+        engine_snap: item_engine_snap
+    } = move item
+    if item_needs_engine {
+        item_job.release()
+        item_engine_snap.release()
         return (
-            TopLevelResultMsg { source_index: item.source_index, outcome: .NeedsEngine },
+            TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedsEngine },
             move core_bindings
         )
     }
-    let res = item.job.analyze_overlay(item.input, item.is_entry, move core_bindings)
+    item_engine_snap.release()
+    let inp = std.Box.take(mut item_input)
+    let (res, bail) = item_job.analyze_overlay_owned(move inp, item_is_entry, move core_bindings)
+    if bail {
+        return (
+            TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
+            light_cljs.compiler_reader.CoreBindings.new()
+        )
+    }
     match res {
         .Ok((publication, cb_out)) => {
+            let entered_engine = publication.entered_engine
+            let reflected = std.mem.take(mut publication.reflected_namespaces)
             let done = CompletedNamespace {
                 publication: move publication
-                snap_index: item.snap_index
-                snap_globals_len: item.snap_globals_len
-                snap_macro_version: item.snap_macro_version
-                snap_env_bundles: item.snap_env_bundles
-                snap_data_readers: item.snap_data_readers
-                snap_foreign_epoch: item.snap_foreign_epoch
-                entered_engine: false
-                reflected_namespaces: []
+                snap_index: item_snap_index
+                snap_globals_len: item_snap_globals_len
+                snap_macro_version: item_snap_macro_version
+                snap_env_bundles: item_snap_env_bundles
+                snap_data_readers: item_snap_data_readers
+                snap_foreign_epoch: item_snap_foreign_epoch
+                entered_engine
+                reflected_namespaces: move reflected
             }
             (
-                TopLevelResultMsg { source_index: item.source_index, outcome: .Ready(std.Box.new(move done)) },
+                TopLevelResultMsg { source_index: item_src_idx, outcome: .Ready(std.Box.new(move done)) },
                 move cb_out
             )
         }
         .Err(_) => {
-            // Replay failing namespace on coordinator so partial stats, warnings,
-            // and error precedence match `--jobs 1` identically.
             (
-                TopLevelResultMsg { source_index: item.source_index, outcome: .NeedCoordinator { retry: false } },
+                TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
                 light_cljs.compiler_reader.CoreBindings.new()
+            )
+        }
+    }
+}
+
+pub fn execute_engine_top_level_work(
+    move item: TopLevelWorkItem
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    move mh: light_cljs.macro_host.MacroHost
+) -> (TopLevelResultMsg, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, bool) {
+    let TopLevelWorkItem {
+        source_index: item_src_idx
+        needs_engine: _item_needs_engine
+        is_entry: item_is_entry
+        snap_index: item_snap_index
+        snap_globals_len: item_snap_globals_len
+        snap_macro_version: item_snap_macro_version
+        snap_env_bundles: item_snap_env_bundles
+        snap_data_readers: item_snap_data_readers
+        snap_foreign_epoch: item_snap_foreign_epoch
+        job: item_job
+        input: item_input
+        engine_snap: item_engine_snap
+    } = move item
+    item_engine_snap.release()
+    let inp = std.Box.take(mut item_input)
+    let (res, mh_back, bail) = item_job.analyze_overlay_with_host(move inp, item_is_entry, move core_bindings, move mh)
+    if bail {
+        return (
+            TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
+            light_cljs.compiler_reader.CoreBindings.new(),
+            move mh_back,
+            true
+        )
+    }
+    match res {
+        .Ok((publication, cb_out)) => {
+            let entered_engine = publication.entered_engine
+            let reflected = std.mem.take(mut publication.reflected_namespaces)
+            let done = CompletedNamespace {
+                publication: move publication
+                snap_index: item_snap_index
+                snap_globals_len: item_snap_globals_len
+                snap_macro_version: item_snap_macro_version
+                snap_env_bundles: item_snap_env_bundles
+                snap_data_readers: item_snap_data_readers
+                snap_foreign_epoch: item_snap_foreign_epoch
+                entered_engine
+                reflected_namespaces: move reflected
+            }
+            (
+                TopLevelResultMsg { source_index: item_src_idx, outcome: .Ready(std.Box.new(move done)) },
+                move cb_out,
+                move mh_back,
+                false
+            )
+        }
+        .Err(_) => {
+            (
+                TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
+                light_cljs.compiler_reader.CoreBindings.new(),
+                move mh_back,
+                true
             )
         }
     }
