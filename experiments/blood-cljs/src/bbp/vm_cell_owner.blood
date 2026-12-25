@@ -1,0 +1,270 @@
+namespace bbp.vm.cell_owner
+
+pub const FLAT_KIND_UNDEFINED: i64 = 0
+pub const FLAT_KIND_NULL: i64 = 1
+pub const FLAT_KIND_BOOL: i64 = 2
+pub const FLAT_KIND_NUMBER: i64 = 3
+pub const FLAT_KIND_STRING: i64 = 4
+pub const FLAT_KIND_GRAPH: i64 = 5
+pub const FLAT_KIND_THROWN: i64 = 6
+pub const FLAT_KIND_CALLABLE: i64 = 7
+pub const FLAT_KIND_FUNCTION: i64 = 8
+pub const FLAT_KIND_KEYWORD: i64 = 9
+
+pub const CELL_FLAVOR_ATOM: i64 = 0
+pub const CELL_FLAVOR_VOLATILE: i64 = 1
+pub const CELL_FLAVOR_DELAY: i64 = 2
+
+pub const CELL_OP_NONE: i64 = 0
+pub const CELL_OP_NEW: i64 = 1
+pub const CELL_OP_LOAD: i64 = 2
+pub const CELL_OP_STORE: i64 = 3
+pub const CELL_OP_COMPARE_AND_SET: i64 = 4
+pub const CELL_OP_FORCE: i64 = 5
+pub const CELL_OP_SETTLE: i64 = 6
+pub const CELL_OP_RELEASE: i64 = 7
+pub const CELL_OP_STOP: i64 = 9
+
+pub const CELL_ERROR_NONE: i64 = 0
+pub const CELL_ERROR_BUDGET: i64 = 1
+pub const CELL_ERROR_NO_CELL: i64 = 2
+pub const CELL_ERROR_HALTING: i64 = 3
+pub const CELL_ERROR_NO_OWNER: i64 = 4
+pub const CELL_ERROR_ENCODE: i64 = 5
+pub const CELL_ERROR_CYCLE: i64 = 6
+pub const CELL_ERROR_NOT_CLAIM: i64 = 7
+
+pub const DELAY_STATE_PENDING: i64 = 0
+pub const DELAY_STATE_CLAIMED: i64 = 1
+pub const DELAY_STATE_REALIZED: i64 = 2
+pub const DELAY_STATE_FAILED: i64 = 3
+pub const DELAY_STATE_WAITING: i64 = 4
+
+@derive(Eq)
+pub struct Flat {
+    pub kind: i64
+    pub number: f64
+    pub identity: i64
+    pub data: Vec<u8>
+    pub root: i64
+    pub nodes: Vec<i64>
+}
+
+pub fn Flat.default() -> Flat {
+    Flat {
+        kind: FLAT_KIND_UNDEFINED
+        number: 0.0
+        identity: 0
+        data: []
+        root: 0
+        nodes: []
+    }
+}
+
+pub fn Flat.duplicate(f: Flat) -> Flat {
+    Flat {
+        kind: f.kind
+        number: f.number
+        identity: f.identity
+        data: f.data.clone()
+        root: f.root
+        nodes: f.nodes.clone()
+    }
+}
+
+@derive(Eq)
+pub struct Request {
+    pub slot: i64
+    pub op: i64
+    pub cell: i64
+    pub flavor: i64
+    pub expected: Flat
+    pub value: Flat
+    pub holder: i64
+    pub failed: bool
+}
+
+pub fn Request.default() -> Request {
+    Request {
+        slot: -1
+        op: CELL_OP_NONE
+        cell: -1
+        flavor: CELL_FLAVOR_ATOM
+        expected: Flat.default()
+        value: Flat.default()
+        holder: 0
+        failed: false
+    }
+}
+
+@derive(Eq)
+pub struct Answer {
+    pub ok: bool
+    pub error: i64
+    pub cell: i64
+    pub value: Flat
+    pub state: i64
+    pub epoch: i64
+}
+
+pub fn Answer.default() -> Answer {
+    Answer {
+        ok: true
+        error: CELL_ERROR_NONE
+        cell: -1
+        value: Flat.default()
+        state: DELAY_STATE_PENDING
+        epoch: 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Settled {
+    pub cell: i64
+    pub epoch: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Slot {
+    pub slot: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Halt {}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub cells: i64
+    pub identities: i64
+    pub operations: i64
+    pub conflicts: i64
+    pub waits: i64
+    pub owner_ns: i64
+    pub bytes: i64
+}
+
+pub fn Stats.default() -> Stats {
+    Stats {
+        cells: 0
+        identities: 0
+        operations: 0
+        conflicts: 0
+        waits: 0
+        owner_ns: 0
+        bytes: 0
+    }
+}
+
+@derive(Eq)
+pub struct Entry {
+    pub flavor: i64
+    pub kind: i64
+    pub number: f64
+    pub identity: i64
+    pub start: i64
+    pub len: i64
+    pub ids_start: i64
+    pub ids_len: i64
+    pub root: i64
+    pub state: i64
+    pub holder: i64
+    pub epoch: i64
+    pub waiters: i64
+}
+
+pub fn Entry.default() -> Entry {
+    Entry {
+        flavor: CELL_FLAVOR_ATOM
+        kind: FLAT_KIND_UNDEFINED
+        number: 0.0
+        identity: 0
+        start: 0
+        len: 0
+        ids_start: 0
+        ids_len: 0
+        root: 0
+        state: DELAY_STATE_PENDING
+        holder: 0
+        epoch: 0
+        waiters: 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaitEdge {
+    pub holder: i64
+    pub cell: i64
+}
+
+pub struct Store {
+    pub entries: Vec<Entry>
+    pub edges: Vec<WaitEdge>
+    pub stats: Stats
+    pub held: i64
+    pub next: i64
+    pub limit: i64
+}
+
+pub fn Store.default() -> Store {
+    Store {
+        entries: []
+        edges: []
+        stats: Stats.default()
+        held: 0
+        next: 1
+        limit: 0
+    }
+}
+
+@derive(Eq)
+pub struct Reply {
+    pub answer: Answer
+}
+
+pub fn Reply.default() -> Reply {
+    Reply { answer: Answer.default() }
+}
+
+/// Explicit per-isolate queue state replacing `bbp_rt::GlobalCell` / `bbp_rt::queue`.
+pub struct OwnerQueues {
+    pub enabled: bool
+    pub halted_flag: bool
+    pub replies: Vec<Answer>
+}
+
+pub fn OwnerQueues.default() -> OwnerQueues {
+    OwnerQueues {
+        enabled: false
+        halted_flag: false
+        replies: []
+    }
+}
+
+/// Matches `bbp_vm::cell_owner::exchange`: unconditionally returns `NoOwner` (`error: 4`).
+pub fn exchange(_r: Request) -> Answer {
+    Answer {
+        ok: false
+        error: CELL_ERROR_NO_OWNER
+        cell: -1
+        value: Flat.default()
+        state: DELAY_STATE_PENDING
+        epoch: 0
+    }
+}
+
+pub fn halted(q: OwnerQueues) -> bool {
+    q.halted_flag
+}
+
+pub fn take(mut q: OwnerQueues) -> (Answer, bool) {
+    let ans = try {
+        q.replies.remove(0)?
+    } catch {
+        std.NotFound { .. } => return (Answer.default(), false)
+    }
+    (ans, true)
+}
+
+pub fn receive(mut q: OwnerQueues, _slot: i64) -> (Answer, bool) {
+    take(mut q)
+}

@@ -934,6 +934,26 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if cmd.starts_with("stage7d-") {
         return light_cljs.stage7d_cli.run_stage7d_cmd(args)
     }
+    if cmd == "stage7e-os" {
+        return provide { std.sys.MemFs } {
+            provide { std.sys.Clock.Fixed } {
+                provide { std.sys.Random.Fixed } {
+                    provide { bbp.vm.gs_std_math.BbpLibm } {
+                        light_cljs.stage7e_cli.run_stage7e_cmd(args)
+                    }
+                }
+            }
+        }
+    }
+    if cmd.starts_with("stage7e-") {
+        return provide { std.sys.Clock.Live } {
+            provide { std.sys.Random.Live } {
+                provide { bbp.vm.gs_std_math.BbpLibm } {
+                    light_cljs.stage7e_cli.run_stage7e_cmd(args)
+                }
+            }
+        }
+    }
     if cmd.starts_with("stage6e1-") {
         return provide { std.os.Libc } {
             provide { std.sys.SystemProcess } {

@@ -1,0 +1,56 @@
+namespace bbp.vm.gs_std_slice_pool_internal
+
+@derive(Eq)
+pub struct Node {
+    pub n: i64
+    pub link: i64
+    pub data: [i64; 62]
+}
+
+pub fn Node.default() -> Node {
+    Node {
+        n: 0
+        link: 0
+        data: [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Tree {
+    pub root: i64
+    pub height: i64
+    pub chain: i64
+}
+
+pub fn Tree.default() -> Tree {
+    Tree { root: 0, height: 0, chain: 0 }
+}
+
+/// Stub error matching `bbp_rt::externs::gs_slice_pool_*` (multi-worker `cell_owner` only).
+@derive(Copy, Eq, Show)
+pub enum SlicePoolError {
+    UnimplementedPlace
+    UnimplementedFree
+    UnimplementedRegrow
+}
+
+pub fn release_run(mut _nodes: Vec<Node>, mut _tree: Tree, _idx: i64, _cnt: i64) fails { SlicePoolError } {
+    fail .UnimplementedFree
+}
+
+pub fn place(mut _nodes: Vec<Node>, mut _tree: Tree, _length: i64, _cnt: i64) -> i64 fails { SlicePoolError } {
+    fail .UnimplementedPlace
+}
+
+pub fn trim_pages(mut _nodes: Vec<Node>, mut _tree: Tree, mut _items: [u8], _elem: i64) -> bool {
+    false
+}
+
+pub fn regrow(mut _nodes: Vec<Node>, mut _tree: Tree, _length: i64, _idx: i64, _old: i64, _cnt: i64) -> i64 fails { SlicePoolError } {
+    fail .UnimplementedRegrow
+}

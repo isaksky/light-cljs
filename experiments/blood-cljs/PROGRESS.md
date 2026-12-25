@@ -27,13 +27,14 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6F | Multi-source `source_deps` wiring (local + Git + Maven + JAR + `resolution_cache`), CLI effects, e2e `deps`/`release` | Done | 2 new (`stage6f_tests`, `stage6f_cli`) + `source_deps`/`deps_cli`/`compile_cli`/`config_cli`/`cli` | +1,161 net (1,480 total `source_deps`) | ~2,087 (`source_deps.rs`) | 4 suites (resolve 76 lines, cross-cache, deps-cli 28 lines, e2e-release 5,885 B) | 0 | `bd7769b8a` |
 | 6G | Compiler cache core (`dependency_manifest`, `cache_policy`, `manifest_prefix`, `compile_stats`, `cache_key`) | Done | 5 core + `stage6g_tests` + `stage6g_cli` + `cli` | 4,108 (incl. tests + cli) | 5,060 | 4 suites (manifest 58, policy 16, keys 51, stats 153 lines) | 0 | `28aebe753` |
 | 6H-1 | `generated_names`, `artifact_store` (`LCLJSIDX`/`LCLJSOUT` codecs, locking, `trim`, `snapshot_all`) | Done | 2 core + `stage6h1_tests` + `stage6h1_cli` + `cli` | 1,445 (incl. tests + cli) | ~3,308 | 3 suites (names 14, outputs 5, real-cache index cross 3/3) | 0 | `5992eb6e4` |
-| 6H-2 | Infrastructure leaves (`canonical_path`, `shared`, `packages`, `environment_cache`, `init_cli`, `wait_timeline`) | Done | 6 core + `stage6h2_tests` + `stage6h2_cli` + `cli` | 884 (+111 `bb` oracle) | ~1,300 | 3 suites (init-help, init-cli 5/5, infra-smoke 5 modules) | 0 | (this commit) |
+| 6H-2 | Infrastructure leaves (`canonical_path`, `shared`, `packages`, `environment_cache`, `init_cli`, `wait_timeline`) | Done | 6 core + `stage6h2_tests` + `stage6h2_cli` + `cli` | 884 (+111 `bb` oracle) | ~1,300 | 3 suites (init-help, init-cli 5/5, infra-smoke 5 modules) | 0 | `9d7746913` |
 | 6H-3+ | Artifact codec/capture/install (`namespace_artifact`, `artifact_codec`, `artifact_capture`, `artifact_install`), `compile_cache`, `parallel_top_level`, `compilation_session`, watch/server/REPL | Pending | 0 / 12+ | 0 | ~25,700+ | — | — | — |
 | 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | `8cd932a8a` |
 | 7B | `bbp-vm` Layer 1 (`parse_flt`, `number_text`, `program`, `language_tag`, `readiness`, `vm`, `js_identifiers`, `js_lexer`, `js_syntax`, `js_image`) | Done | 12 new `src/bbp/` + `stage7b_cli` + `gen_bbp_tables.bb` | 5,781 (397 gen + 5,384 hand) | ~3,950 | 391 num + 76 lang + 89 lex + 18 img (574 lines, 15.3 KB) | 0 | `2d20bd93d` |
 | 7C | Complete RegExp engine (`regexp_parse`, `regexp_sets`, `regexp_compile`, `regexp_match`, `regexp_set_match`) | Done | 6 new `src/bbp/` + `stage7c_cli` | 3,601 | 2,950 | 76 compile + 71 match (147 lines, 3.9 KB) | 0 | `8c2c1dc03` |
 | 7D | Complete BBP JS compiler (`js_parser`, `js_bind`, `js_ops`, `js_eval`, `js_expr`, `js_lower`) | Done | 7 new `src/bbp/` + `stage7d_cli` (+ `kind_name`) | 5,552 (incl. tests + cli) | 4,358 | 26 repo + 79 corpus (105 lines, 11.25 KB) | 0 | `8609cf453` |
-| 7E+ | Remaining `crates/bbp-vm` (bytecode VM, builtins, GC, ARM64 JIT, snapshot, direct session) | Pending | 24 / 116 | 0 | ~102,500 | — | — | — |
+| 7E | Remaining non-SCC `bbp-vm` leaves (`gs_std_slice_pool_internal`, `gs_std_slice_pool`, `gs_std_binary`, `gs_std_math`, `gs_std_os`, `cell_owner`) | Done | 6 core + `stage7e_tests` + `stage7e_cli` + `cli` + `package.blood` | 1,496 (incl. tests + cli) | 1,023 | 5 suites (binary 13, math 886, cell-owner 5, slice-pool 1, os-smoke) | 0 | (this commit) |
+| 7F+ | Remaining `crates/bbp-vm` (bytecode VM, builtins, GC, ARM64 JIT, snapshot, direct session) | Pending | 47 / 116 | 0 | ~101,500 | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -93,6 +94,8 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 6G | `cache-key-compute` (200 5-ns `NamespaceKeys.compute` SHA-256 chains, 5 iters) | 9.305 ms | **4.527 ms** | 0.49× (opt headroom: `SourceDigestSpec` clones; `checksum=787431798600`) |
 | 6H-1 | `output-codec` (500 `LCLJSOUT` encode+decode round-trips, Blood only) | **0.768 ms** | — | `checksum=103000` |
 | 6H-1 | `snapshot-all` (50 full index dir scans + `Reservation.of`, 5 iters) | **1.823 ms** | 1.781 ms | **0.98×** (parity) |
+| 7E | `math-loop` (5,000 rounds × 6 `f64` transcendentals+sqrt, 5 iters) | 0.083 ms | **0.034 ms** | 0.41× (`BbpLibm` service dispatch; `checksum=661845359198581744`) |
+| 7E | `binary-codec` (20,000 LE u64/u32/u16 encode+decode round-trips, 5 iters) | **0.110 ms** | 0.532 ms | **4.84× faster** (`checksum=7564852406478761712`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -874,7 +877,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `index-cross`: Blood decoded + re-encoded **all 3 real Rust `light-cljs compile --cache-dir` `LCLJSIDX` files byte-for-byte identically** (`idx=3 byte_eq=3 obj=3`), verified SHA-256 on all 3 real objects, exercised `Store.trim` keeping `in_use` entry, and Rust `Store::open` + `snapshot_all` + `read` accepted Blood's `LCLJSIDX` store (`entries=2 read_ok=2`).
 - **Benchmarks**: `output-codec` **0.768 ms** (`checksum=103000`); `snapshot-all` **1.823 ms** vs 1.781 ms (**0.98×**, parity).
 
-## Stage 6H-2 Details & Verification
+## Stage 6H-2 Details & Verification (`9d7746913`)
 
 - **Files** (884 Blood LOC + 111 `bb` oracle): `canonical_path.blood` (36), `shared.blood` (49), `packages.blood` (173), `environment_cache.blood` (236), `init_cli.blood` (79, wired to `init` in `cli.blood`), `wait_timeline.blood` (140), `stage6h2_tests.blood` (83), `stage6h2_cli.blood` (88, wired to `stage6h2-` in `cli.blood`), `scripts/stage6h2_oracle.bb` (111). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Checks**: `blood check --all-errors` ok, `blood test` 136/136 passed (0 failed, 0 skipped, 0 refused), `blood lint` 0 findings, `cargo check --quiet` ok.
@@ -883,9 +886,22 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `init-cli`: 5/5 cases, byte-for-byte scaffold match, 0 diffs.
   - `infra-smoke`: 5 modules (`canonical_path`, `shared`, `packages`, `environment_cache`, `wait_timeline`) verified with exact `timeline.tsv` (122 B), 0 diffs.
 
+## Stage 7E Details & Verification
+
+- **Files** (1,496 Blood LOC + 85 `bb` + 404 Rust oracle): `src/bbp/vm_gs_std_slice_pool_internal.blood` (56), `src/bbp/vm_gs_std_slice_pool.blood` (29), `src/bbp/vm_gs_std_binary.blood` (104), `src/bbp/vm_gs_std_math.blood` (113), `src/bbp/vm_gs_std_os.blood` (322), `src/bbp/vm_cell_owner.blood` (270), `src/bbp/stage7e_tests.blood` (124), `src/stage7e_cli.blood` (478), `package.blood` (+40 `libm` transcendental symbols), `cli.blood` (wired `stage7e-` and `stage7e-os` under `MemFs`+`Clock.Fixed`+`Random.Fixed`+`BbpLibm`), `scripts/stage7e_oracle.bb` (85), `examples/blood_stage7e_oracle.rs` (404). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Design**: Hybrid `BbpLibm` `shareable extern service` for the 40 C `libm` transcendentals only (exact 0-ULP IEEE-754 bit parity with Rust `bbp_rt::externs`); exact IEEE-754 ops (`trunc`, `floor`, `ceil`, `round`, `copysign`, `sqrt`, `mul_add`, `is_finite`, constants) stay zero-effect pure Blood via `bbp.rt.math` (covering 116/134 call sites in `crates/bbp-vm/src/`). Removed `Copy` on 512 B `Node` and 104 B `Entry`.
+- **Checks**: `blood check --all-errors` ok, `blood test` 141/141 passed (0 failed, 0 skipped, 0 refused), `blood lint` 0 findings, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum traps)**: `read_u64le` 412 B / 103 insns / frame=48 B / spills=0 / traps=8 (bounds checks); `write_u64le` 52 B / 13 insns / frame=32 B / spills=0 / traps=0; `round_f64` and `cell_owner.exchange` fully inlined (0 findings).
+- **Oracle (`stage7e_oracle.bb`)**: **5/5 PASS, 0 diffs**:
+  - `binary`: 13 lines, 366 B, 0 diffs
+  - `math`: **886 lines, 22,613 B, 0 diffs** (exact IEEE-754 hex bit match across all 44 `f64`/`f32` ops + constants + `is_finite`)
+  - `cell-owner`: 5 lines, 346 B, 0 diffs
+  - `slice-pool`: 1 line, 57 B, 0 diffs
+  - `os-smoke`: `os ok len=11 rng=5 t=0 c=0 r=12667813741948575970 argc=1`
+- **Benchmarks**: `binary-codec` **0.110 ms** vs Rust 0.532 ms (**4.84× faster**, `checksum=7564852406478761712`); `math-loop` 0.083 ms vs Rust 0.034 ms (0.41×, `BbpLibm` service dispatch; `checksum=661845359198581744`).
+
 ## Remaining Work
 
-- Stage 7E: Remaining non-SCC `crates/bbp-vm` leaves (`gs_std_slice_pool_internal`, `gs_std_slice_pool`, `gs_std_os`, `gs_std_binary`, `gs_std_math`, `cell_owner`).
-- Stage 6H-3+: Artifact codec & store runtime (`namespace_artifact`, `artifact_codec`, `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`).
+- Stage 6H-3: `namespace_artifact` + `artifact_codec` (byte-for-byte `LCLJSART` v16 decoding/re-encoding against real Rust `light-cljs compile --cache-dir` objects).
 - Stage 6I+: Watch/server/REPL/test modes (`dev_session`, `dev_server`, `dev_watch`, `dev_nrepl`, `dev_repl`, `eval_session`, `test_runner`).
 - Stage 7E+: Remaining `crates/bbp-vm` (bytecode interpreter, builtins, GC, ARM64 JIT, snapshot/fork, direct session — ~102.5k Rust LOC), replacing any temporary Stage 6 FFI bridge.
