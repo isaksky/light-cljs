@@ -737,8 +737,7 @@ pub fn json_string_into(mut out: std.bytes.Bytes, text: str) {
 }
 
 pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [SourceFile], include_sources: bool) -> str {
-    let ann = light_cljs.runtime_source_data.annotated_runtime()
-    let ann_len = ann.len()
+    let ann_len = light_cljs.runtime_source_data.ANNOTATED_RUNTIME_LEN
     let use_runtime = false
     let used: Vec<u64> = []
     let seen: Vec<bool> = []
@@ -787,6 +786,7 @@ pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [Sour
     for u in used {
         positions.push(Positions.new(sources[u].text))
     }
+    let ann = if use_runtime { light_cljs.runtime_source_data.annotated_runtime() } else { "" }
     if use_runtime {
         positions.push(Positions.new(ann))
     }

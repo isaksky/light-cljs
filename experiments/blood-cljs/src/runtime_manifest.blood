@@ -1252,6 +1252,10 @@ pub fn RuntimeManifest.embedded() -> RuntimeManifest {
     }
 }
 
+pub fn RuntimeManifest.empty() -> RuntimeManifest {
+    RuntimeManifest.empty_dummy()
+}
+
 priv fn RuntimeManifest.empty_dummy() -> RuntimeManifest {
     RuntimeManifest {
         source: ""

@@ -168,7 +168,12 @@ pub struct KeyEnvironment {
     pub config: light_cljs.sha256.Digest
 }
 
-pub fn core_table() -> light_cljs.sha256.Digest {
+priv const CORE_TABLE_DIGEST: light_cljs.sha256.Digest = light_cljs.sha256.Digest {
+    d0: 0x4fee0e0b, d1: 0x26a07ac2, d2: 0x331031e6, d3: 0x3da67561,
+    d4: 0x0bf4ae55, d5: 0xce24a5ee, d6: 0xf1b4b529, d7: 0x34e41c3f
+}
+
+priv fn compute_core_table() -> light_cljs.sha256.Digest {
     let hash = light_cljs.sha256.Sha256.new()
     let n = light_cljs.core_fn_id.all_count()
     for i in 0..n {
@@ -179,6 +184,14 @@ pub fn core_table() -> light_cljs.sha256.Digest {
         }
     }
     hash.finish()
+}
+
+pub fn core_table() -> light_cljs.sha256.Digest {
+    CORE_TABLE_DIGEST
+}
+
+test "precomputed core_table matches compute_core_table" {
+    assert core_table() == compute_core_table()
 }
 
 pub fn empty_config() -> light_cljs.sha256.Digest {

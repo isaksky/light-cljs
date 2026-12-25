@@ -445,13 +445,13 @@ pub fn write_chunk_files(out_dir: str, chunks: light_cljs.chunks.ChunkedOutput) 
             fail CliError { msg: "chunk file name ${cf.name} is not a plain file name" }
         }
         let target = std.path.join_in(flavor, out_dir, cf.name)
-        std.sys.write_text(target, cf.source) catch {
+        light_cljs.fs_write.write_text(target, cf.source) catch {
             std.sys.IoError { kind, .. } => fail CliError { msg: "cannot write $target: ${kind.message()}" }
         }
     }
     let manifest = chunks.manifest()
     let mpath = std.path.join_in(flavor, out_dir, "chunks.json")
-    std.sys.write_text(mpath, manifest) catch {
+    light_cljs.fs_write.write_text(mpath, manifest) catch {
         std.sys.IoError { kind, .. } => fail CliError { msg: "cannot write $mpath: ${kind.message()}" }
     }
 }
@@ -583,9 +583,8 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                 let url = source_url(compiled.files[fi].path, base)
                 sm_files.push(light_cljs.source_map.SourceFile { url, text: compiled.files[fi].source.clone() })
             }
-            let ctx = light_cljs.application.PrepareContext.embedded()
             let wres = try light_cljs.dev_build.write_dev_build_on(
-                compiled.program, ctx.manifest, ctx.tr, sm_files.view_of(), .None, out_dir, f.jobs
+                compiled.program, light_cljs.runtime_manifest.RuntimeManifest.empty(), light_cljs.terse.TerseRuntime.empty(), sm_files.view_of(), .None, out_dir, f.jobs
             )
             if wres is .Err(light_cljs.dev_build.DevBuildError { msg }) {
                 eprintln_err("light-cljs $cmd: $msg")
@@ -602,7 +601,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             return 1
         }
     }
-    let ctx = light_cljs.application.PrepareContext.embedded()
+    let ctx = light_cljs.application.PrepareContext.for_level(app_opts.optimize, f.size_report)
     let prepared = light_cljs.application.prepare_owned_application_ctx(move compiled.program, app_opts, ctx)
     if f.out_dir is .Some(out_dir) {
         let (chunks, report_opt) = prepared.emit_chunks_reported_ctx(ctx)
@@ -631,7 +630,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
     }
     if f.source_map is .Some(mp) {
         if map_opt is .Some(json) {
-            let wm = try std.sys.write_text(mp, json)
+            let wm = try light_cljs.fs_write.write_text(mp, json)
             if wm is .Err(std.sys.IoError { kind, .. }) {
                 eprintln_err("light-cljs $cmd: cannot write $mp: ${kind.message()}")
                 return 1
@@ -777,7 +776,7 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let app_opts = build_app_options(f, ares.program) catch {
         CliError { msg } => { eprintln_err("light-cljs: $msg"); return 1 }
     }
-    let ctx = light_cljs.application.PrepareContext.embedded()
+    let ctx = light_cljs.application.PrepareContext.for_level(app_opts.optimize, f.size_report)
     let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, app_opts, ctx)
     let sf = [light_cljs.compiler.SourceFileEntry { path: source_name, source }]
     let (code, map_opt) = emit_single_output(f, prepared, ctx, false, sf) catch {
@@ -785,7 +784,7 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     if f.source_map is .Some(mp) {
         if map_opt is .Some(json) {
-            std.sys.write_text(mp, json) catch {
+            light_cljs.fs_write.write_text(mp, json) catch {
                 std.sys.IoError { kind, .. } => { eprintln_err("light-cljs: cannot write $mp: ${kind.message()}"); return 1 }
             }
         }

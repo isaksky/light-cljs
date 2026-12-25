@@ -9,7 +9,7 @@ pub struct PrepareContext {
     pub vary_meta: VaryMetaManifestInfo
 }
 
-pub fn PrepareContext.embedded() -> PrepareContext {
+pub fn PrepareContext.for_level(level: light_cljs.opt_level.OptimizationLevel, need_report: bool) -> PrepareContext {
     let ops: Vec<light_cljs.core_operations.Operation> = light_cljs.core_operations.load_operations() catch {
         light_cljs.core_operations.TableError { .. } => {
             assert false
@@ -17,10 +17,26 @@ pub fn PrepareContext.embedded() -> PrepareContext {
             empty_ops
         }
     }
-    let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded()
-    let tr = light_cljs.terse.TerseRuntime.embedded()
-    let vary_meta = VaryMetaManifestInfo.new(manifest)
-    PrepareContext { ops, manifest, tr, vary_meta }
+    if level.is_advanced() {
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+        let tr = light_cljs.terse.TerseRuntime.embedded()
+        let vary_meta = VaryMetaManifestInfo.new(manifest)
+        PrepareContext { ops, manifest, tr, vary_meta }
+    } else if need_report {
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+        let tr = light_cljs.terse.TerseRuntime.empty()
+        let vary_meta = VaryMetaManifestInfo.empty()
+        PrepareContext { ops, manifest, tr, vary_meta }
+    } else {
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+        let tr = light_cljs.terse.TerseRuntime.empty()
+        let vary_meta = VaryMetaManifestInfo.empty()
+        PrepareContext { ops, manifest, tr, vary_meta }
+    }
+}
+
+pub fn PrepareContext.embedded() -> PrepareContext {
+    PrepareContext.for_level(.Advanced, true)
 }
 
 pub struct ApplicationOptions {

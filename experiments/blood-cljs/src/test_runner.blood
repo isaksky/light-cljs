@@ -70,7 +70,7 @@ pub fn write_if_changed(path: str, text: str) -> Result<(), str> needs { std.sys
         }
         .Err(_) => ()
     }
-    std.sys.write_text(path, text) catch {
+    light_cljs.fs_write.write_text_atomic(path, text) catch {
         std.sys.IoError { kind, .. } => return .Err("cannot write $path: ${kind.message()}")
     }
     .Ok(())
@@ -410,7 +410,7 @@ pub fn TestBuild.write_runner(tb: TestBuild) -> Vec<str> needs { std.sys.Fs } fa
             }
             .Err(_) => ()
         }
-        std.sys.write_text(path, text) catch {
+        light_cljs.fs_write.write_text(path, text) catch {
             std.sys.IoError { .. } => fail TestRunnerError { msg: "cannot write $path" }
         }
         written.push(move path)

@@ -136,5 +136,5 @@ pub fn Timeline.format_tsv(t: Timeline) -> str {
 }
 
 pub fn Timeline.write_to_file(t: Timeline, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text(path, t.format_tsv())?
+    light_cljs.fs_write.write_text(path, t.format_tsv())?
 }

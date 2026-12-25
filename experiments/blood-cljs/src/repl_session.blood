@@ -149,8 +149,8 @@ pub fn ReplSession.new(opts: light_cljs.eval_cli.EvalCliOptions, roots: [str]) -
     }
     .Ok(ReplSession {
         vm: move vm
-        manifest: light_cljs.runtime_manifest.RuntimeManifest.embedded()
-        terse: light_cljs.terse.TerseRuntime.embedded()
+        manifest: light_cljs.runtime_manifest.RuntimeManifest.empty()
+        terse: light_cljs.terse.TerseRuntime.empty()
         ns: "cljs.user"
         ns_contexts: Map.new()
         state: light_cljs.analyzer.InteractiveState.new()

@@ -125,7 +125,8 @@ priv fn parse_suite_cases(stdin: str) -> Vec<DevSuiteCase> {
 priv fn run_dev_suite() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let stdin = read_stdin_all()
     let cases = parse_suite_cases(stdin)
-    let ctx = light_cljs.application.PrepareContext.embedded()
+    let ctx_manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+    let ctx_tr = light_cljs.terse.TerseRuntime.empty()
     let out = std.bytes.Bytes.new()
     for ci in 0..cases.len() {
         let c = cases[ci]
@@ -169,7 +170,7 @@ priv fn run_dev_suite() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
                     })
                 }
                 let dev_files = light_cljs.dev_build.emit_dev_build_on(
-                    compiled.program, ctx.manifest, ctx.tr, sm_files.view_of(), c.build, light_cljs.scheduler.SLOTS_ONE
+                    compiled.program, ctx_manifest, ctx_tr, sm_files.view_of(), c.build, light_cljs.scheduler.SLOTS_ONE
                 )
                 out.push_str("OK\t${c.name}\t${dev_files.len()}\t${files_signature(dev_files.view_of())}\n")
             }
@@ -204,7 +205,8 @@ priv fn parse_project_cases(stdin: str) -> Vec<ProjectCase> {
 priv fn run_dev_projects() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let stdin = read_stdin_all()
     let cases = parse_project_cases(stdin)
-    let ctx = light_cljs.application.PrepareContext.embedded()
+    let ctx_manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+    let ctx_tr = light_cljs.terse.TerseRuntime.empty()
     let out = std.bytes.Bytes.new()
     for i in 0..cases.len() {
         let p = cases[i]
@@ -229,7 +231,7 @@ priv fn run_dev_projects() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
                     })
                 }
                 let dev_files = light_cljs.dev_build.emit_dev_build_on(
-                    compiled.program, ctx.manifest, ctx.tr, sm_files.view_of(), .None, light_cljs.scheduler.SLOTS_ONE
+                    compiled.program, ctx_manifest, ctx_tr, sm_files.view_of(), .None, light_cljs.scheduler.SLOTS_ONE
                 )
                 out.push_str("OK\t${p.name}\t${dev_files.len()}\t${files_signature(dev_files.view_of())}\n")
             }
@@ -245,7 +247,8 @@ priv fn run_dev_bench(jobs: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.ta
     let stdin = read_stdin_all()
     let cases = parse_project_cases(stdin)
     let slots = light_cljs.scheduler.Slots.new(jobs) ?? light_cljs.scheduler.SLOTS_ONE
-    let ctx = light_cljs.application.PrepareContext.embedded()
+    let ctx_manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+    let ctx_tr = light_cljs.terse.TerseRuntime.empty()
     let iters: u64 = 5
     let checksum: u64 = 0
     // 1 warmup iteration before timing
@@ -281,7 +284,7 @@ priv fn run_dev_bench(jobs: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.ta
                 })
             }
             let dev_files = light_cljs.dev_build.emit_dev_build_on(
-                compiled.program, ctx.manifest, ctx.tr, sm_files.view_of(), .None, slots
+                compiled.program, ctx_manifest, ctx_tr, sm_files.view_of(), .None, slots
             )
             for fi in 0..dev_files.len() {
                 cs += dev_files[fi].text.len()

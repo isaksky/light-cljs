@@ -1080,7 +1080,6 @@ priv fn run_one_build(
     if aopts.warning_mode {
         light_cljs.compile_cli.print_warnings(compiled.warnings.view_of(), true)
     }
-    let ctx = light_cljs.application.PrepareContext.embedded()
     if !release {
         std.sys.Fs.make_dir_all(out_dir) catch {
             std.sys.IoError { kind, .. } => fail fail_words(words, "cannot create $out_dir: ${kind.message()}")
@@ -1094,7 +1093,13 @@ priv fn run_one_build(
             sm_files.push(light_cljs.source_map.SourceFile { url, text: compiled.files[fi].source.clone() })
         }
         light_cljs.dev_build.write_dev_build_on(
-            compiled.program, ctx.manifest, ctx.tr, sm_files.view_of(), .Some(s.name.clone()), out_dir, slots
+            compiled.program,
+            light_cljs.runtime_manifest.RuntimeManifest.empty(),
+            light_cljs.terse.TerseRuntime.empty(),
+            sm_files.view_of(),
+            .Some(s.name.clone()),
+            out_dir,
+            slots
         ) catch {
             light_cljs.dev_build.DevBuildError { msg } => fail fail_words(words, msg)
         }
@@ -1104,6 +1109,7 @@ priv fn run_one_build(
         } else {
             light_cljs.compile_cli.parse_opt_level(setting_kw(s, .Optimizations) ?? "advanced") ?? .Advanced
         }
+        let ctx = light_cljs.application.PrepareContext.for_level(level, f.size_report)
         let app_opts = light_cljs.application.ApplicationOptions.new(level)
         app_opts.pseudo_names = f.pseudo_names || setting_bool(s, .PseudoNames)
         app_opts.runtime_key = match f.runtime_key {

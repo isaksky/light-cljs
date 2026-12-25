@@ -84,10 +84,10 @@ pub fn MacroHost.macro_site(mh: MacroHost, key: str) -> Option<(str, u64, u64)> 
 
 priv fn MacroHost.ensure_emit_assets(mut mh: MacroHost) {
     if mh.manifest.is_none() {
-        mh.manifest = .Some(light_cljs.runtime_manifest.RuntimeManifest.embedded())
+        mh.manifest = .Some(light_cljs.runtime_manifest.RuntimeManifest.empty())
     }
     if mh.terse.is_none() {
-        mh.terse = .Some(light_cljs.terse.TerseRuntime.embedded())
+        mh.terse = .Some(light_cljs.terse.TerseRuntime.empty())
     }
 }
 

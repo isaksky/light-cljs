@@ -325,6 +325,8 @@ struct Converter {
     ext_named: Map<u64, u32>
     js_map: Map<u64, u32>
     js_table: Vec<Vec<str>>
+    deferred_units: Vec<light_cljs.namespace_artifact.Unit>
+    deferred_regs: Vec<light_cljs.namespace_artifact.Registration>
 }
 
 priv fn c_source(
@@ -636,8 +638,27 @@ priv fn c_kind(
         })
         .DefinitionTest { value, unit } => {
             let _ = unit
-            let _ = value
-            .Err("the namespace refers to deferred unit $unit of another namespace")
+            let uid = c.deferred_units.len().to_u32()
+            c.deferred_units.push(light_cljs.namespace_artifact.Unit {
+                name: .Test("")
+                generation: 0
+                analyses: 0
+                emitted: false
+                code: light_cljs.namespace_artifact.RelocatableCode.empty()
+                view: light_cljs.namespace_artifact.RegistrationView.empty()
+                extension_frontier: 0
+            })
+            c.deferred_regs.push(.Root {
+                name: ""
+                unit: .Some(light_cljs.namespace_artifact.UnitRef { index: uid })
+                test_unit: .None
+                once: false
+                location: ""
+            })
+            .Ok(.DefinitionTest {
+                value: c_expr(c, value)?
+                unit: light_cljs.namespace_artifact.UnitRef { index: uid }
+            })
         }
         .NamespaceView { ns, value } => .Ok(.NamespaceView {
             ns_ref: c_string(mut c, program, ns)
@@ -1094,6 +1115,8 @@ pub fn finish_with_macros(
         ext_named: Map.new()
         js_map: Map.new()
         js_table: []
+        deferred_units: []
+        deferred_regs: []
     }
     // Copy own strings first so string indices match `start_strings..program.strings.len()`.
     for si in start.strings..program.strings.len() {
@@ -1237,7 +1260,10 @@ pub fn finish_with_macros(
             js_globals: move c.js_table
         }
         patches
-        units: light_cljs.namespace_artifact.DeferredUnits.empty()
+        units: light_cljs.namespace_artifact.DeferredUnits {
+            units: move c.deferred_units
+            registrations: move c.deferred_regs
+        }
         diagnostics: light_cljs.namespace_artifact.Diagnostics {
             warnings: move out_warnings
             expansions: []

@@ -170,9 +170,10 @@ pub fn build_dev_once(
         sm_files.push(light_cljs.source_map.SourceFile { url, text: compiled.files[fi].source.clone() })
     }
     let index = light_cljs.dev_nrepl.build_index(compiled.program)
-    let ctx = light_cljs.application.PrepareContext.embedded()
+    let ctx_manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+    let ctx_tr = light_cljs.terse.TerseRuntime.empty()
     let (manifest, files) = light_cljs.dev_build.emit_dev_build_bundle_on(
-        compiled.program, ctx.manifest, ctx.tr, sm_files.view_of(), opts.mount, slots
+        compiled.program, ctx_manifest, ctx_tr, sm_files.view_of(), opts.mount, slots
     )
     let has_facade = false
     for i in 0..files.len() {
@@ -298,7 +299,7 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
                 .Err(_) => ()
             }
             let hp_text = "$bound_port"
-            std.sys.write_text(pf, hp_text) catch {
+            light_cljs.fs_write.write_text_atomic(pf, hp_text) catch {
                 std.sys.IoError { kind, .. } => {
                     std.sys.Stdio.eprintln("light-cljs watch: cannot write $pf: ${kind.message()}")
                 }
@@ -340,7 +341,7 @@ pub fn run_watch(opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.
             }
             let np_text = "$nbound"
             let np_path = std.path.join_in(std.path.host_flavor(), opts.nrepl_port_dir, ".nrepl-port")
-            std.sys.write_text(np_path, np_text) catch {
+            light_cljs.fs_write.write_text_atomic(np_path, np_text) catch {
                 std.sys.IoError { kind, .. } => {
                     std.sys.Stdio.eprintln("light-cljs watch: cannot write .nrepl-port: ${kind.message()}")
                 }

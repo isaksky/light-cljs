@@ -48,7 +48,7 @@ priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
             return 1
         }
     }
-    let ctx = light_cljs.application.PrepareContext.embedded()
+    let ctx = light_cljs.application.PrepareContext.for_level(.Advanced, false)
     let js = light_cljs.application.prepare_owned_application_ctx(
         move res.compiled.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx
     ).emit_js_ctx(ctx)
@@ -79,7 +79,7 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.s
         .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
     }
     let cold_ns = std.sys.Clock.now() - t0
-    let ctx = light_cljs.application.PrepareContext.embedded()
+    let ctx = light_cljs.application.PrepareContext.for_level(.Advanced, false)
     let js0 = light_cljs.application.prepare_owned_application_ctx(
         move r0.compiled.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx
     ).emit_js_ctx(ctx)

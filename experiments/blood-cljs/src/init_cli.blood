@@ -25,7 +25,7 @@ priv fn create_if_absent(path: str, contents: str) -> bool needs { std.sys.Fs, s
             fail std.sys.io_of(std.os.EEXIST, path)
         }
         .Err(_) => {
-            std.sys.write_text(path, contents)?
+            light_cljs.fs_write.write_text(path, contents)?
             println_out("Created $path")
             true
         }

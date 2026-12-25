@@ -24,6 +24,10 @@ pub struct TerseRuntime {
     pub units: Vec<light_cljs.terse_runtime_data.TerseUnit>
 }
 
+pub fn TerseRuntime.empty() -> TerseRuntime {
+    TerseRuntime { bindings: [], binding_ids: Map.new(), kept: Set.new(), globals: Set.new(), units: [] }
+}
+
 pub fn TerseRuntime.embedded() -> TerseRuntime {
     let bindings = light_cljs.terse_runtime_data.terse_bindings()
     let binding_ids: Map<str, u64> = Map.new()

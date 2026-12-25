@@ -5,6 +5,13 @@ pub struct VaryMetaManifestInfo {
     pub var_extend_reaches_apply: bool
 }
 
+pub fn VaryMetaManifestInfo.empty() -> VaryMetaManifestInfo {
+    VaryMetaManifestInfo {
+        core_reaches_apply: []
+        var_extend_reaches_apply: false
+    }
+}
+
 pub fn VaryMetaManifestInfo.new(
     manifest: light_cljs.runtime_manifest.RuntimeManifest
 ) -> VaryMetaManifestInfo {

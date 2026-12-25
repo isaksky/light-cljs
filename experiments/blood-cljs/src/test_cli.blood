@@ -446,7 +446,7 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
         .Ok(c) => move c
         .Err(err) => return .Err(err.format())
     }
-    let ctx = light_cljs.application.PrepareContext.embedded()
+    let ctx = light_cljs.application.PrepareContext.for_level(.Prepare, false)
     let prepared = light_cljs.application.prepare_owned_application_ctx(
         move compiled.program,
         light_cljs.application.ApplicationOptions.new(.Prepare),

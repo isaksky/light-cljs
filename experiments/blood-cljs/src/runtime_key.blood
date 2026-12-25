@@ -82,10 +82,13 @@ priv fn is_stem_char_cp(cp: u32) -> bool {
     }
 }
 
-priv fn stem_start(bs: [u8], at: u64) -> u64 {
+priv fn stem_start_in(bs: [u8], min_pos: u64, at: u64) -> u64 {
     let cur = at
-    while cur > 0 {
+    while cur > min_pos {
         let (cp, prev) = decode_utf8_before(bs, cur)
+        if prev < min_pos {
+            break
+        }
         if is_stem_char_cp(cp) {
             cur = prev
         } else {
@@ -95,12 +98,20 @@ priv fn stem_start(bs: [u8], at: u64) -> u64 {
     cur
 }
 
-priv fn name_end_at(bs: [u8], pos: u64) -> bool {
-    if pos >= bs.len() {
+priv fn stem_start(bs: [u8], at: u64) -> u64 {
+    stem_start_in(bs, 0, at)
+}
+
+priv fn name_end_at_in(bs: [u8], pos: u64, end: u64) -> bool {
+    if pos >= end {
         return true
     }
     let (cp, _) = decode_utf8_at(bs, pos)
     !is_ident_cont_cp(cp)
+}
+
+priv fn name_end_at(bs: [u8], pos: u64) -> bool {
+    name_end_at_in(bs, pos, bs.len())
 }
 
 priv fn escaped_stem(bs: [u8], at: u64) -> bool {
@@ -108,6 +119,7 @@ priv fn escaped_stem(bs: [u8], at: u64) -> bool {
     s > 0 && bs[s - 1] == '\\'
 }
 
+@overflow(wrap)
 priv fn starts_at(bs: [u8], pos: u64, pat: [u8]) -> bool {
     if pos + pat.len() > bs.len() {
         return false
@@ -120,6 +132,7 @@ priv fn starts_at(bs: [u8], pos: u64, pat: [u8]) -> bool {
     true
 }
 
+@overflow(wrap)
 priv fn find_sub(bs: [u8], from: u64, pat: [u8]) -> Option<u64> {
     if pat.is_empty() || from + pat.len() > bs.len() {
         return .None
@@ -130,6 +143,22 @@ priv fn find_sub(bs: [u8], from: u64, pat: [u8]) -> Option<u64> {
         if bs[i] == first && starts_at(bs, i, pat) {
             return .Some(i)
         }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn find_dl(tb: [u8], from: u64, end: u64) -> Option<u64> {
+    if from + 2 > end {
+        return .None
+    }
+    let limit = end - 1
+    let i = from
+    while i < limit {
+        if tb[i] == '$' && tb[i + 1] == 'L' {
+            return .Some(i)
+        }
+        i += 1
     }
     .None
 }
@@ -362,12 +391,20 @@ pub fn RuntimeKey.release_pieces(pieces: [str], total_len: u64, level: light_clj
     RuntimeKey { key: base36_key(d), hash: .Some(hex_slice_8_16(d)), names: .None }
 }
 
-pub fn RuntimeKey.dev(identity: str) -> RuntimeKey {
+priv const DEV_RUNTIME_KEY_DIGEST: light_cljs.sha256.Digest = light_cljs.sha256.Digest {
+    d0: 0x5d0752ea, d1: 0x35699666, d2: 0xb0d2845a, d3: 0x35f78ff0,
+    d4: 0x08d52505, d5: 0xeb255b89, d6: 0x22bf4b2b, d7: 0x85e6b5b7
+}
+
+priv fn compute_dev_runtime_digest() -> light_cljs.sha256.Digest {
     let rt_fp = light_cljs.sha256.Fingerprint.new("light-cljs dev runtime 1")
     rt_fp.text(light_cljs.runtime_source_data.runtime_source())
-    let rt_d = rt_fp.finish()
+    rt_fp.finish()
+}
+
+pub fn RuntimeKey.dev(identity: str) -> RuntimeKey {
     let fp = light_cljs.sha256.Fingerprint.new("light-cljs dev runtime key 2")
-    fp.digest(rt_d)
+    fp.digest(DEV_RUNTIME_KEY_DIGEST)
     fp.text(identity)
     let d = fp.finish()
     RuntimeKey { key: base36_key(d), hash: .Some(hex_slice_8_16(d)), names: .None }
@@ -444,62 +481,54 @@ pub fn RuntimeKey.short_names(rk: RuntimeKey) -> Vec<ShortNamePair> {
     out
 }
 
-priv fn substitute_internal(rk: RuntimeKey, text: str, record_shifts: bool) -> (str, Vec<light_cljs.source_map.ColumnShift>, i64) {
+@overflow(wrap)
+priv fn substitute_slice_into(
+    rk: RuntimeKey
+    text: str
+    start: u64
+    end: u64
+    mut out: std.bytes.Bytes
+    record_shifts: bool
+) -> (Vec<light_cljs.source_map.ColumnShift>, i64) {
     let tb: [u8] = text
-    let n = tb.len()
-    let pat_l: [u8] = "$$L"
-    let key_b: [u8] = KEY_PLACEHOLDER
-    let hash_b: [u8] = HASH_PLACEHOLDER
-    let names_b: [u8] = NAMES_PLACEHOLDER
-    let out = std.bytes.Bytes.with_capacity(n + n / 64)
     let shifts: Vec<light_cljs.source_map.ColumnShift> = []
     let added: i64 = 0
-    let copied: u64 = 0
-    let from: u64 = 0
+    let copied: u64 = start
+    let from: u64 = start
 
     // Incremental UTF-16 position cursor for shift_columns.
-    let cur_at: u64 = 0
+    let cur_at: u64 = start
     let cur_line: u32 = 0
     let cur_col: u32 = 0
     let cur_cr = false
 
-    while find_sub(tb, from, pat_l) is .Some(at) {
+    while find_dl(tb, from, end) is .Some(at) {
         from = at + 2
         let plen: u64 = 0
-        let rep: str = ""
-        let is_key = false
-        if starts_at(tb, at, key_b) {
-            plen = key_b.len()
-            rep = rk.key.clone()
-            is_key = true
-        } else if starts_at(tb, at, hash_b) {
-            match rk.hash {
-                .Some(h) => {
-                    plen = hash_b.len()
-                    rep = h.clone()
-                }
-                .None => continue
-            }
-        } else if starts_at(tb, at, names_b) {
-            match rk.names {
-                .Some(nm) => {
-                    plen = names_b.len()
-                    rep = nm.table.clone()
-                }
-                .None => continue
-            }
+        let kind: u8 = 0
+        if at + 5 <= end && tb[at + 2] == 'K' && tb[at + 3] == 'E' && tb[at + 4] == 'Y' {
+            plen = 5
+            kind = 1
+        } else if at + 6 <= end && tb[at + 2] == 'H' && tb[at + 3] == 'A' && tb[at + 4] == 'S' && tb[at + 5] == 'H' {
+            if rk.hash.is_none() { continue }
+            plen = 6
+            kind = 2
+        } else if at + 7 <= end && tb[at + 2] == 'N' && tb[at + 3] == 'A' && tb[at + 4] == 'M' && tb[at + 5] == 'E' && tb[at + 6] == 'S' {
+            if rk.names.is_none() { continue }
+            plen = 7
+            kind = 3
         } else {
             continue
         }
-        if !name_end_at(tb, at + plen) {
+        if !name_end_at_in(tb, at + plen, end) {
             continue
         }
         let used_short = false
         let short_start: u64 = 0
         let short_code_s: str = ""
-        if is_key {
+        if kind == 1 {
             if rk.names is .Some(nm) {
-                let ss = stem_start(tb, at)
+                let ss = stem_start_in(tb, start, at)
                 let stem_v: view str = text[ss..at]
                 let stem = stem_v.to_owned()
                 if nm.codes.lookup(stem) is .Some(code) {
@@ -517,18 +546,26 @@ priv fn substitute_internal(rk: RuntimeKey, text: str, record_shifts: bool) -> (
             out.push_byte('$')
             out.push_str(rk.key)
             out.push_str(short_code_s)
-            let end = at + plen
-            shift_at = end - 1
-            delta = (out.len() - written_at).cast_signed() - (end - short_start).cast_signed()
-            copied = end
+            let tok_end = at + plen
+            shift_at = tok_end - 1
+            delta = (out.len() - written_at).cast_signed() - (tok_end - short_start).cast_signed()
+            copied = tok_end
             from = copied
         } else {
             out.push_bytes(tb[copied..at])
             let written_at = out.len()
-            if is_key {
+            if kind == 1 {
                 out.push_byte('$')
+                out.push_str(rk.key)
+            } else if kind == 2 {
+                if rk.hash is .Some(h) {
+                    out.push_str(h)
+                }
+            } else {
+                if rk.names is .Some(nm) {
+                    out.push_str(nm.table)
+                }
             }
-            out.push_str(rep)
             shift_at = at
             delta = (out.len() - written_at).cast_signed() - plen.cast_signed()
             copied = at + plen
@@ -551,7 +588,19 @@ priv fn substitute_internal(rk: RuntimeKey, text: str, record_shifts: bool) -> (
             shifts.push(light_cljs.source_map.ColumnShift { line: cur_line, column: cur_col, delta })
         }
     }
-    out.push_bytes(tb[copied..n])
+    out.push_bytes(tb[copied..end])
+    (shifts, added)
+}
+
+pub fn RuntimeKey.apply_slice_into(rk: RuntimeKey, text: str, start: u64, end: u64, mut out: std.bytes.Bytes) -> i64 {
+    let (_, added) = substitute_slice_into(rk, text, start, end, mut out, false)
+    added
+}
+
+priv fn substitute_internal(rk: RuntimeKey, text: str, record_shifts: bool) -> (str, Vec<light_cljs.source_map.ColumnShift>, i64) {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n + n / 64)
+    let (shifts, added) = substitute_slice_into(rk, text, 0, n, mut out, record_shifts)
     (out.to_str() ?? "", shifts, added)
 }
 
@@ -615,6 +664,15 @@ pub fn unkeyed(text: str) -> str {
 }
 
 test "runtime_key substitution and boundary checks" {
+    let fresh_rt = compute_dev_runtime_digest()
+    let fp = light_cljs.sha256.Fingerprint.new("light-cljs dev runtime key 2")
+    fp.digest(fresh_rt)
+    fp.text("app\ndemo.app")
+    let expected = fp.finish()
+    let got_rk = RuntimeKey.dev("app\ndemo.app")
+    let hex_e = light_cljs.sha256.hex(expected)
+    let expected_hash: str = hex_e[16..32].clone()
+    assert got_rk.hash == .Some(expected_hash)
     let rk = RuntimeKey.new_raw("q7kx0abc", .Some("0123456789abcdef"))
     assert rk.apply("a.foo$$LKEY + \"$$LKEY\" + $$LKEYX + \"$$LHASH\"") == "a.foo$$q7kx0abc + \"$$q7kx0abc\" + $$LKEYX + \"0123456789abcdef\""
     assert rk.unapply(rk.apply("a.foo$$LKEY \"$$LHASH\"")) == "a.foo$$LKEY \"$$LHASH\""
