@@ -1,0 +1,341 @@
+namespace light_cljs.name_index
+
+// Persistent global-name lookup for definition snapshots (arena-backed HAMT).
+// Each version shares unchanged subtrees; an insertion copies only a bounded path.
+
+@derive(Eq, Hash, Show)
+pub struct NameKey {
+    pub ns: str
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct NameEntry {
+    pub key: NameKey
+    pub value: light_cljs.ir.GlobalId
+}
+
+priv enum NameNode {
+    Leaf {
+        hash: u64
+        entries: Vec<NameEntry>
+    }
+    Branch {
+        bitmap: u32
+        children: Vec<u64>
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct NameIndex {
+    pub root: Option<u64>
+}
+
+pub fn NameIndex.new() -> NameIndex {
+    NameIndex { root: .None }
+}
+
+pub struct NameIndexStore {
+    priv nodes: Vec<NameNode>
+}
+
+pub fn NameIndexStore.new() -> NameIndexStore {
+    NameIndexStore { nodes: [] }
+}
+
+@overflow(wrap)
+pub fn hash_pair(ns: str, name: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let prime: u64 = 0x1000_0000_01b3
+    let nsb: [u8] = ns
+    for i in 0..nsb.len() {
+        h = (h ^ nsb[i].to_u64()) * prime
+    }
+    h = (h ^ 0xFF) * prime
+    let nb: [u8] = name
+    for i in 0..nb.len() {
+        h = (h ^ nb[i].to_u64()) * prime
+    }
+    h
+}
+
+priv fn hamt_bit(hash: u64, shift: u32) -> u32 {
+    let idx: u32 = ((hash >> shift) & 31).to_u32()
+    1u32 << idx
+}
+
+priv fn hamt_pos(bitmap: u32, bit: u32) -> u64 {
+    (bitmap & (bit - 1)).popcount().to_u64()
+}
+
+priv fn clone_entries(src: [NameEntry]) -> Vec<NameEntry> {
+    let out: Vec<NameEntry> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
+    out
+}
+
+priv fn clone_u64s(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn alloc_node(mut store: NameIndexStore, move node: NameNode) -> u64 {
+    let id = store.nodes.len()
+    store.nodes.push(move node)
+    id
+}
+
+pub fn NameIndexStore.get_str(
+    store: NameIndexStore,
+    idx: NameIndex,
+    ns: str,
+    name: str
+) -> Option<light_cljs.ir.GlobalId> {
+    let .Some(cur_in) = idx.root else {
+        return .None
+    }
+    let hash = hash_pair(ns, name)
+    let cur = cur_in
+    let shift: u32 = 0
+    loop {
+        match store.nodes[cur] {
+            .Leaf { hash: old_hash, entries } => {
+                if old_hash != hash {
+                    break .None
+                }
+                break for i in 0..entries.len() {
+                    if entries[i].key.ns == ns && entries[i].key.name == name {
+                        break .Some(entries[i].value)
+                    }
+                } else {
+                    .None
+                }
+            }
+            .Branch { bitmap, children } => {
+                let bit = hamt_bit(hash, shift)
+                if (bitmap & bit) == 0 {
+                    break .None
+                }
+                cur = children[hamt_pos(bitmap, bit)]
+                shift += 5
+            }
+        }
+    }
+}
+
+pub fn NameIndexStore.get(
+    store: NameIndexStore,
+    idx: NameIndex,
+    key: NameKey
+) -> Option<light_cljs.ir.GlobalId> {
+    store.get_str(idx, key.ns, key.name)
+}
+
+priv fn join_nodes(
+    mut store: NameIndexStore,
+    old_id: u64,
+    old_hash: u64,
+    new_id: u64,
+    new_hash: u64,
+    shift: u32
+) -> u64 {
+    let a = hamt_bit(old_hash, shift)
+    let b = hamt_bit(new_hash, shift)
+    let children: Vec<u64> = if a == b {
+        [join_nodes(mut store, old_id, old_hash, new_id, new_hash, shift + 5)]
+    } else if a < b {
+        [old_id, new_id]
+    } else {
+        [new_id, old_id]
+    }
+    alloc_node(mut store, .Branch { bitmap: a | b, children })
+}
+
+@derive(Copy)
+priv struct InsertOut {
+    node_id: u64
+    prev: Option<light_cljs.ir.GlobalId>
+}
+
+priv fn insert_at(
+    mut store: NameIndexStore,
+    node_id: u64,
+    hash: u64,
+    ns: str,
+    name: str,
+    value: light_cljs.ir.GlobalId,
+    shift: u32
+) -> InsertOut {
+    let leaf_info: Option<(u64, Vec<NameEntry>)> = match store.nodes[node_id] {
+        .Leaf { hash: oh, entries } => .Some((oh, clone_entries(entries)))
+        .Branch { .. } => .None
+    }
+    if leaf_info is .Some((old_hash, entries)) {
+        if old_hash != hash {
+            let new_leaf = alloc_node(mut store, .Leaf {
+                hash,
+                entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
+            })
+            let branch = join_nodes(mut store, node_id, old_hash, new_leaf, hash, shift)
+            return InsertOut { node_id: branch, prev: .None }
+        }
+        for i in 0..entries.len() {
+            if entries[i].key.ns == ns && entries[i].key.name == name {
+                let old_val = entries[i].value
+                if old_val == value {
+                    return InsertOut { node_id, prev: .Some(value) }
+                }
+                entries[i].value = value
+                let updated = alloc_node(mut store, .Leaf { hash: old_hash, entries })
+                return InsertOut { node_id: updated, prev: .Some(old_val) }
+            }
+        }
+        entries.push(NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value })
+        let updated = alloc_node(mut store, .Leaf { hash: old_hash, entries })
+        return InsertOut { node_id: updated, prev: .None }
+    }
+    let (bitmap, children): (u32, Vec<u64>) = match store.nodes[node_id] {
+        .Branch { bitmap: bm, children: cs } => (bm, clone_u64s(cs))
+        .Leaf { .. } => (0, [])
+    }
+    let bit = hamt_bit(hash, shift)
+    let pos = hamt_pos(bitmap, bit)
+    if (bitmap & bit) == 0 {
+        let leaf = alloc_node(mut store, .Leaf {
+            hash,
+            entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
+        })
+        let next_cs: Vec<u64> = Vec.with_capacity(children.len() + 1)
+        for i in 0..pos { next_cs.push(children[i]) }
+        next_cs.push(leaf)
+        for i in pos..children.len() { next_cs.push(children[i]) }
+        let updated = alloc_node(mut store, .Branch { bitmap: bitmap | bit, children: next_cs })
+        InsertOut { node_id: updated, prev: .None }
+    } else {
+        let sub = insert_at(mut store, children[pos], hash, ns, name, value, shift + 5)
+        children[pos] = sub.node_id
+        let updated = alloc_node(mut store, .Branch { bitmap, children })
+        InsertOut { node_id: updated, prev: sub.prev }
+    }
+}
+
+@derive(Copy)
+pub struct InsertResult {
+    pub index: NameIndex
+    pub previous: Option<light_cljs.ir.GlobalId>
+}
+
+pub fn NameIndexStore.insert(
+    mut store: NameIndexStore,
+    idx: NameIndex,
+    ns: str,
+    name: str,
+    value: light_cljs.ir.GlobalId
+) -> InsertResult {
+    let hash = hash_pair(ns, name)
+    match idx.root {
+        .Some(r) => {
+            let res = insert_at(mut store, r, hash, ns, name, value, 0)
+            InsertResult { index: NameIndex { root: .Some(res.node_id) }, previous: res.prev }
+        }
+        .None => {
+            let leaf = alloc_node(mut store, .Leaf {
+                hash,
+                entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
+            })
+            InsertResult { index: NameIndex { root: .Some(leaf) }, previous: .None }
+        }
+    }
+}
+
+test "definition versions preserve overwritten and new names" {
+    let store = NameIndexStore.new()
+    let names = NameIndex.new()
+    let oracle: Map<NameKey, light_cljs.ir.GlobalId> = Map.new()
+    let snapshots: Vec<(NameIndex, Map<NameKey, light_cljs.ir.GlobalId>)> = []
+    for i in 0..300 {
+        let ns = "ns${i % 13}"
+        let nm = "name${i % 71}"
+        let key = NameKey { ns: ns.clone(), name: nm.clone() }
+        let gid = light_cljs.ir.GlobalId { index: i }
+        let res = store.insert(names, ns, nm, gid)
+        names = res.index
+        let expected_prev = oracle.get_cloned(key)
+        assert res.previous == expected_prev
+        oracle.insert(key, gid)
+        if (i % 43) == 0 {
+            let copy: Map<NameKey, light_cljs.ir.GlobalId> = Map.new()
+            oracle.for_each { k, v => copy.insert(k.clone(), v) }
+            snapshots.push((names, copy))
+        }
+    }
+    snapshots.push((names, oracle))
+    for si in 0..snapshots.len() {
+        let (snap_idx, snap_map) = snapshots[si]
+        snap_map.for_each { k, v =>
+            assert store.get(snap_idx, k) == .Some(v)
+            assert store.get_str(snap_idx, k.ns, k.name) == .Some(v)
+        }
+        assert store.get_str(snap_idx, "missing", "missing") == .None
+    }
+}
+
+test "get_str matches get including hash collisions" {
+    let store = NameIndexStore.new()
+    let target_hash = hash_pair("ns", "k0")
+    let root = alloc_node(mut store, .Leaf {
+        hash: target_hash,
+        entries: [NameEntry { key: NameKey { ns: "ns", name: "k0" }, value: light_cljs.ir.GlobalId { index: 10 } }]
+    })
+    for i in 1..6 {
+        let res = insert_at(mut store, root, target_hash, "ns", "k$i", light_cljs.ir.GlobalId { index: 10 + i }, 0)
+        assert res.prev == .None
+        root = res.node_id
+    }
+    let other_hash = hash_pair("other", "sym")
+    let res_other = insert_at(mut store, root, other_hash, "other", "sym", light_cljs.ir.GlobalId { index: 99 }, 0)
+    let idx = NameIndex { root: .Some(res_other.node_id) }
+    assert store.get_str(idx, "ns", "k0") == .Some(light_cljs.ir.GlobalId { index: 10 })
+    assert store.get_str(idx, "other", "sym") == .Some(light_cljs.ir.GlobalId { index: 99 })
+    for i in 1..6 {
+        assert store.get_str(idx, "ns", "k$i") == .None
+    }
+    assert store.get_str(idx, "ns", "missing") == .None
+}
+
+test "collision leaves and last hash bits preserve every key" {
+    let store = NameIndexStore.new()
+    let root = alloc_node(mut store, .Leaf {
+        hash: 0,
+        entries: [NameEntry { key: NameKey { ns: "ns", name: "k0" }, value: light_cljs.ir.GlobalId { index: 0 } }]
+    })
+    for i in 1..8 {
+        let res = insert_at(mut store, root, 0, "ns", "k$i", light_cljs.ir.GlobalId { index: i }, 0)
+        assert res.prev == .None
+        root = res.node_id
+    }
+    let old_root = root
+    let upd = insert_at(mut store, root, 0, "ns", "k4", light_cljs.ir.GlobalId { index: 99 }, 0)
+    assert upd.prev == .Some(light_cljs.ir.GlobalId { index: 4 })
+    match store.nodes[old_root] {
+        .Leaf { entries, .. } => assert entries[4].value == light_cljs.ir.GlobalId { index: 4 }
+        .Branch { .. } => assert false
+    }
+    let hi_bit: u64 = 1u64 << 63
+    let hi_res = insert_at(mut store, upd.node_id, hi_bit, "ns", "k8", light_cljs.ir.GlobalId { index: 8 }, 0)
+    let cur = hi_res.node_id
+    let shift: u32 = 0
+    loop {
+        match store.nodes[cur] {
+            .Branch { bitmap, children } => {
+                cur = children[hamt_pos(bitmap, hamt_bit(hi_bit, shift))]
+                shift += 5
+            }
+            .Leaf { entries, .. } => {
+                assert entries.len() == 1 && entries[0].value == light_cljs.ir.GlobalId { index: 8 }
+                break
+            }
+        }
+    }
+}

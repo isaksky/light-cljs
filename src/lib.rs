@@ -29,9 +29,11 @@ pub mod compile_cache;
 pub mod compile_stats;
 pub mod compile_trace;
 pub mod compiler;
-mod compiler_binding_macros;
+#[doc(hidden)]
+pub mod compiler_binding_macros;
 pub mod compiler_data;
-mod compiler_destructuring;
+#[doc(hidden)]
+pub mod compiler_destructuring;
 mod compiler_libraries;
 pub mod compiler_names;
 pub mod compiler_reader;
@@ -445,6 +447,8 @@ impl Iterator for Tokenizer<'_> {
 
 impl FusedIterator for Tokenizer<'_> {}
 
-mod compiler_bootstrap;
+#[doc(hidden)]
+pub mod compiler_bootstrap;
 mod compiler_evaluator;
-mod native_core_macros;
+#[doc(hidden)]
+pub mod native_core_macros;

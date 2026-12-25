@@ -23,7 +23,8 @@ use crate::CollectionKind;
 use crate::compiler_data::{DataBuilder, Datum, DatumKind, Name};
 
 /// The core macros the analyzer expands in Rust.
-pub(crate) fn native(name: &str) -> bool {
+#[doc(hidden)]
+pub fn native(name: &str) -> bool {
     matches!(
         name,
         "and"
@@ -82,7 +83,8 @@ pub(crate) fn native(name: &str) -> bool {
 /// Allocates names with the compile-time runtime's `gensym`, one per
 /// prefix, in order. It is called at most once per expansion, after the
 /// call is known to expand.
-pub(crate) type Gensym<'a> = &'a mut dyn FnMut(&[&str]) -> Result<Vec<Datum>, String>;
+#[doc(hidden)]
+pub type Gensym<'a> = &'a mut dyn FnMut(&[&str]) -> Result<Vec<Datum>, String>;
 
 const C: DataBuilder = DataBuilder;
 
@@ -266,7 +268,8 @@ impl Arguments {
 /// The expansion of the call `call` of the core macro `name` (one that
 /// [`native`] knows) in namespace `namespace`, or `None` if the engine
 /// expands it instead (the module documentation says when).
-pub(crate) fn expand(
+#[doc(hidden)]
+pub fn expand(
     name: &str,
     call: &Datum,
     namespace: &str,

@@ -763,7 +763,8 @@ pub enum CoreFnId {
 }
 
 impl CoreFnId {
-    pub(crate) fn resolve(name: &str) -> Option<Self> {
+    #[doc(hidden)]
+    pub fn resolve(name: &str) -> Option<Self> {
         Some(match name {
             "MultiFn" => Self::MultiFn,
             "IMultiFn" => Self::IMultiFn,
@@ -1504,7 +1505,8 @@ impl CoreFnId {
 
     // Selected core operations reject malformed direct calls before execution.
     // Saved function values use each operation's ordinary runtime ABI.
-    fn accepts_direct_arity(self, arity: usize) -> bool {
+    #[doc(hidden)]
+    pub fn accepts_direct_arity(self, arity: usize) -> bool {
         match self {
             Self::SystemTime | Self::AllNs | Self::Flush | Self::EnableConsolePrint => arity == 0,
             Self::FindNs
@@ -1583,7 +1585,8 @@ impl CoreFnId {
         }
     }
 
-    pub(crate) fn runtime_name(self) -> &'static str {
+    #[doc(hidden)]
+    pub fn runtime_name(self) -> &'static str {
         match self {
             Self::EdnReadString => "ednReadString",
             Self::EdnRead => "ednRead",

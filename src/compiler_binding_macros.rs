@@ -445,13 +445,15 @@ impl<'a> Expander<'a> {
     }
 }
 
-pub(crate) fn let_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
+#[doc(hidden)]
+pub fn let_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
     let bindings = Expander::new(c)?.bindings(&args[2])?;
     let mut forms = vec![c.vector(&bindings)?];
     forms.extend_from_slice(&args[3..]);
     call(c, "let*", &forms)
 }
-pub(crate) fn loop_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
+#[doc(hidden)]
+pub fn loop_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
     let expander = Expander::new(c)?;
     // Validate first, including nested patterns before emitting any execution.
     expander.bindings(&args[2])?;
@@ -490,10 +492,12 @@ pub(crate) fn loop_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, S
         ],
     )
 }
-pub(crate) fn fn_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
+#[doc(hidden)]
+pub fn fn_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
     Expander::new(c)?.function(&args[2..])
 }
-pub(crate) fn letfn_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
+#[doc(hidden)]
+pub fn letfn_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
     if !matches!(args[2].inspect(), DatumView::Vector(_)) {
         return Err(invalid("letfn requires a vector"));
     }
@@ -516,10 +520,12 @@ pub(crate) fn letfn_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, 
     forms.extend_from_slice(&args[3..]);
     call(c, "letfn*", &forms)
 }
-pub(crate) fn defn_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
+#[doc(hidden)]
+pub fn defn_macro(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
     definition(c, args, false)
 }
-pub(crate) fn private_defn(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
+#[doc(hidden)]
+pub fn private_defn(c: &mut DataBuilder, args: &[Datum]) -> Result<Datum, String> {
     definition(c, args, true)
 }
 fn definition(c: &DataBuilder, args: &[Datum], private: bool) -> Result<Datum, String> {

@@ -1,0 +1,667 @@
+namespace light_cljs.core_operations
+
+/// A set of value classes encoded in the low 15 bits of `bits`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Type {
+    pub bits: u16
+}
+
+pub const NEVER: Type = Type { bits: 0 }
+pub const NIL: Type = Type { bits: 1 << 0 }
+pub const BOOLEAN: Type = Type { bits: 1 << 1 }
+pub const NUMBER: Type = Type { bits: 1 << 2 }
+pub const STRING: Type = Type { bits: 1 << 3 }
+pub const KEYWORD: Type = Type { bits: 1 << 4 }
+pub const SYMBOL: Type = Type { bits: 1 << 5 }
+pub const FN: Type = Type { bits: 1 << 6 }
+pub const SEQ: Type = Type { bits: 1 << 7 }
+pub const VECTOR: Type = Type { bits: 1 << 8 }
+pub const MAP: Type = Type { bits: 1 << 9 }
+pub const SET: Type = Type { bits: 1 << 10 }
+pub const LIST: Type = Type { bits: 1 << 11 }
+pub const RECORD: Type = Type { bits: 1 << 12 }
+pub const OBJECT: Type = Type { bits: 1 << 13 }
+pub const HOST: Type = Type { bits: 1 << 14 }
+pub const ANY: Type = Type { bits: (1 << 15) - 1 }
+
+pub fn Type.union(a: Type, b: Type) -> Type {
+    Type { bits: a.bits | b.bits }
+}
+
+pub fn Type.intersection(a: Type, b: Type) -> Type {
+    Type { bits: a.bits & b.bits }
+}
+
+pub fn Type.difference(a: Type, b: Type) -> Type {
+    Type { bits: a.bits & (b.bits ^ 0xFFFF) }
+}
+
+pub fn Type.contains(a: Type, b: Type) -> bool {
+    (b.bits & (a.bits ^ 0xFFFF)) == 0
+}
+
+pub fn Type.is_never(a: Type) -> bool {
+    a.bits == 0
+}
+
+priv fn class_name(bit: u64) -> str {
+    match bit {
+        0 => "nil"
+        1 => "boolean"
+        2 => "number"
+        3 => "string"
+        4 => "keyword"
+        5 => "symbol"
+        6 => "fn"
+        7 => "seq"
+        8 => "vector"
+        9 => "map"
+        10 => "set"
+        11 => "list"
+        12 => "record"
+        13 => "object"
+        _ => "host"
+    }
+}
+
+priv fn type_atom(name: str) -> Option<Type> {
+    match name {
+        "nil" => .Some(NIL)
+        "boolean" => .Some(BOOLEAN)
+        "number" => .Some(NUMBER)
+        "string" => .Some(STRING)
+        "keyword" => .Some(KEYWORD)
+        "symbol" => .Some(SYMBOL)
+        "fn" => .Some(FN)
+        "seq" => .Some(SEQ)
+        "vector" => .Some(VECTOR)
+        "map" => .Some(MAP)
+        "set" => .Some(SET)
+        "list" => .Some(LIST)
+        "record" => .Some(RECORD)
+        "object" => .Some(OBJECT)
+        "host" => .Some(HOST)
+        "scalar" => .Some(Type { bits: NIL.bits | BOOLEAN.bits | NUMBER.bits | STRING.bits | KEYWORD.bits | SYMBOL.bits })
+        "coll" => .Some(Type { bits: SEQ.bits | VECTOR.bits | MAP.bits | SET.bits | LIST.bits })
+        "seqable" => .Some(Type { bits: NIL.bits | STRING.bits | SEQ.bits | VECTOR.bits | MAP.bits | SET.bits | LIST.bits })
+        _ => .None
+    }
+}
+
+pub fn Type.parse(text: str) -> Option<Type> {
+    if text == "any" { return .Some(ANY) }
+    if text == "never" { return .Some(NEVER) }
+    let acc = NEVER
+    let bytes: [u8] = text
+    let start: u64 = 0
+    for i in 0..(bytes.len() + 1) {
+        if i == bytes.len() || bytes[i] == '|' {
+            let part: view str = text[start..i]
+            let .Some(pt) = type_atom(part.to_owned()) else {
+                return .None
+            }
+            if !acc.intersection(pt).is_never() {
+                return .None
+            }
+            acc = acc.union(pt)
+            start = i + 1
+        }
+    }
+    .Some(acc)
+}
+
+pub fn Type.format(t: Type) -> str {
+    if t.bits == ANY.bits { return "any" }
+    if t.bits == 0 { return "never" }
+    let out = std.bytes.Bytes.new()
+    let wrote = false
+    for bit in 0..15 {
+        let mask: u16 = 1u16 << bit.to_u16()
+        if (t.bits & mask) != 0 {
+            if wrote { out.push_byte('|') }
+            out.push_str(class_name(bit))
+            wrote = true
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Purity {
+    Pure
+    Allocates
+    Throws
+    Effect
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Calls {
+    None
+    Dispatch
+    Invoke
+}
+
+@derive(Copy, Eq, Show)
+pub enum Term {
+    Type(Type)
+    Argument(u64)
+    Element(u64)
+    Arguments(u64)
+    Elements(u64)
+    State(u64)
+    Returns(u64)
+}
+
+@derive(Eq, Show)
+pub struct Descriptor {
+    pub terms: Vec<Term>
+}
+
+pub fn Descriptor.spread(d: Descriptor) -> Option<Term> {
+    if d.terms.len() != 1 { return .None }
+    match d.terms[0] {
+        .Arguments(i) => .Some(.Arguments(i))
+        .Elements(i) => .Some(.Elements(i))
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct Callback {
+    pub index: u64
+    pub calls: Vec<Vec<Descriptor>>
+}
+
+@derive(Eq, Show)
+pub struct Arity {
+    pub params: Vec<Type>
+    pub rest: Option<Type>
+    pub callbacks: Vec<Callback>
+    pub returns: Option<Type>
+}
+
+pub fn Arity.callback(a: Arity, index: u64) -> Option<u64> {
+    for i in 0..a.callbacks.len() {
+        if a.callbacks[i].index == index {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Arity.accepts_count(a: Arity, count: u64) -> bool {
+    if a.rest.is_some() {
+        count >= a.params.len()
+    } else {
+        count == a.params.len()
+    }
+}
+
+pub fn Arity.param(a: Arity, index: u64) -> Option<Type> {
+    if index < a.params.len() {
+        .Some(a.params[index])
+    } else {
+        a.rest
+    }
+}
+
+pub fn Arity.admits(a: Arity, args: [Type]) -> bool {
+    if !a.accepts_count(args.len()) { return false }
+    for i in 0..args.len() {
+        match a.param(i) {
+            .Some(p) => {
+                if !p.contains(args[i]) { return false }
+            }
+            .None => return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub struct CallSummary {
+    pub returns: Type
+    pub purity: Purity
+    pub calls: Calls
+}
+
+@derive(Eq, Show)
+pub struct Operation {
+    pub variant: str
+    pub name: str
+    pub value: Type
+    pub arities: Option<Vec<Arity>>
+    pub returns: Type
+    pub elements: Option<Descriptor>
+    pub otherwise: Type
+    pub purity: Purity
+    pub calls: Calls
+    pub units: Vec<str>
+    pub line: u64
+}
+
+pub fn Operation.arity_idx(op: Operation, count: u64) -> Option<u64> {
+    let .Some(arities) = op.arities else { return .None }
+    for i in 0..arities.len() {
+        if arities[i].rest.is_none() && arities[i].params.len() == count {
+            return .Some(i)
+        }
+    }
+    for i in 0..arities.len() {
+        if arities[i].accepts_count(count) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Operation.returns_for(op: Operation, count: u64) -> Type {
+    match op.arities {
+        .Some(arities) => match op.arity_idx(count) {
+            .Some(idx) => arities[idx].returns ?? op.returns
+            .None => op.returns
+        }
+        .None => op.returns
+    }
+}
+
+pub fn Operation.call(op: Operation, args: [Type]) -> CallSummary {
+    match op.arities {
+        .Some(arities) => match op.arity_idx(args.len()) {
+            .Some(idx) => {
+                if arities[idx].admits(args) {
+                    return CallSummary {
+                        returns: arities[idx].returns ?? op.returns,
+                        purity: op.purity,
+                        calls: op.calls
+                    }
+                }
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    CallSummary { returns: op.otherwise, purity: .Effect, calls: .Invoke }
+}
+
+@derive(Eq, Show)
+pub struct TableError {
+    pub line: u64
+    pub message: str
+}
+
+priv fn find_byte(s: str, start: u64, needle: u8) -> Option<u64> {
+    let bytes: [u8] = s
+    for i in start..bytes.len() {
+        if bytes[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn parse_index_prefix(term: str, prefix: u8) -> Option<u64> {
+    let bytes: [u8] = term
+    if bytes.len() < 2 || bytes[0] != prefix {
+        return .None
+    }
+    for i in 1..bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' { return .None }
+    }
+    let rest: view str = term[1..]
+    light_cljs.reader_literals.opt_parse_u64(rest.to_owned())
+}
+
+priv fn parse_descriptor(text: str) -> Option<Descriptor> {
+    let terms: Vec<Term> = []
+    let bytes: [u8] = text
+    let start: u64 = 0
+    for i in 0..(bytes.len() + 1) {
+        if i == bytes.len() || bytes[i] == '|' {
+            let raw_v: view str = text[start..i]
+            let raw = raw_v.to_owned()
+            let rlen = raw.len()
+            let from_plus = rlen > 0 && raw.byte(rlen - 1) == '+'
+            let body: str = if from_plus {
+                let bv: view str = raw[..(rlen - 1)]
+                bv.to_owned()
+            } else {
+                raw
+            }
+            let term: Term = if parse_index_prefix(body, 'a') is .Some(idx) {
+                if from_plus { .Arguments(idx) } else { .Argument(idx) }
+            } else if parse_index_prefix(body, 'e') is .Some(idx) {
+                if from_plus { .Elements(idx) } else { .Element(idx) }
+            } else if !from_plus && parse_index_prefix(body, 'r') is .Some(idx) {
+                .Returns(idx)
+            } else if !from_plus && parse_index_prefix(body, 's') is .Some(idx) {
+                .State(idx)
+            } else if !from_plus {
+                match Type.parse(body) {
+                    .Some(t) => .Type(t)
+                    .None => return .None
+                }
+            } else {
+                return .None
+            }
+            terms.push(term)
+            start = i + 1
+        }
+    }
+    .Some(Descriptor { terms })
+}
+
+priv fn parse_calls(text: str) -> Option<Vec<Vec<Descriptor>>> {
+    let calls: Vec<Vec<Descriptor>> = []
+    let bytes: [u8] = text
+    let pos: u64 = 0
+    loop {
+        let .Some(close_pos) = find_byte(text, pos, ')') else {
+            return .None
+        }
+        let body_v: view str = text[pos..close_pos]
+        let call_descs: Vec<Descriptor> = []
+        if body_v.len() > 0 {
+            let body = body_v.to_owned()
+            let bbytes: [u8] = body
+            let dstart: u64 = 0
+            for i in 0..(bbytes.len() + 1) {
+                if i == bbytes.len() || bbytes[i] == ',' {
+                    let dv: view str = body[dstart..i]
+                    let .Some(desc) = parse_descriptor(dv.to_owned()) else {
+                        return .None
+                    }
+                    call_descs.push(desc)
+                    dstart = i + 1
+                }
+            }
+        }
+        for p in 0..call_descs.len() {
+            let d = call_descs[p]
+            let has_from = for ti in 0..d.terms.len() {
+                match d.terms[ti] {
+                    .Arguments(_) | .Elements(_) => break true
+                    _ => ()
+                }
+            } else {
+                false
+            }
+            if has_from && (p + 1 != call_descs.len() || d.spread().is_none()) {
+                return .None
+            }
+        }
+        calls.push(call_descs)
+        let after = close_pos + 1
+        if after >= bytes.len() {
+            return .Some(calls)
+        }
+        if bytes[after] != '(' {
+            return .None
+        }
+        pos = after + 1
+    }
+}
+
+priv fn split_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() && is_ascii_ws(bytes[i]) { i += 1 }
+        if i >= bytes.len() { break }
+        let start = i
+        while i < bytes.len() && !is_ascii_ws(bytes[i]) { i += 1 }
+        let w: view str = text[start..i]
+        out.push(w.to_owned())
+    }
+    out
+}
+
+priv fn parse_params(text: str) -> Option<Vec<Arity>> fails { TableError } {
+    if text == "-" {
+        return .None
+    }
+    let arities: Vec<Arity> = []
+    let bytes: [u8] = text
+    let pos: u64 = 0
+    while pos < bytes.len() && is_ascii_ws(bytes[pos]) { pos += 1 }
+    while pos < bytes.len() {
+        if bytes[pos] != '[' {
+            fail TableError { line: 0, message: "invalid params `$text`" }
+        }
+        let .Some(close_pos) = find_byte(text, pos + 1, ']') else {
+            fail TableError { line: 0, message: "invalid params `$text`" }
+        }
+        let body_v: view str = text[(pos + 1)..close_pos]
+        let body = body_v.to_owned()
+        let after = close_pos + 1
+        let ret_ty: Option<Type> = if after < bytes.len() && bytes[after] == ':' {
+            let rstart = after + 1
+            let rend = rstart
+            while rend < bytes.len() && !is_ascii_ws(bytes[rend]) { rend += 1 }
+            let rv: view str = text[rstart..rend]
+            let rstr = rv.to_owned()
+            let .Some(ty) = Type.parse(rstr) else {
+                fail TableError { line: 0, message: "invalid arity returns type `$rstr`" }
+            }
+            after = rend
+            .Some(ty)
+        } else {
+            .None
+        }
+        pos = after
+        while pos < bytes.len() && is_ascii_ws(bytes[pos]) { pos += 1 }
+
+        let params: Vec<Type> = []
+        let rest_ty: Option<Type> = .None
+        let callbacks: Vec<Callback> = []
+        let words = split_ws(body)
+        let wi: u64 = 0
+        while wi < words.len() {
+            let word = words[wi]
+            wi += 1
+            if word == "&" {
+                if wi >= words.len() {
+                    fail TableError { line: 0, message: "missing rest type in `$text`" }
+                }
+                let ty_s = words[wi]
+                wi += 1
+                let .Some(ty) = Type.parse(ty_s) else {
+                    fail TableError { line: 0, message: "invalid type `$ty_s`" }
+                }
+                rest_ty = .Some(ty)
+                if wi < words.len() {
+                    fail TableError { line: 0, message: "the rest type must come last in `$text`" }
+                }
+            } else if word.starts_with("fn(") {
+                let shape_v: view str = word[3..]
+                let .Some(calls) = parse_calls(shape_v.to_owned()) else {
+                    fail TableError { line: 0, message: "invalid callback shape `$word`" }
+                }
+                callbacks.push(Callback { index: params.len(), calls })
+                params.push(FN)
+            } else {
+                let .Some(ty) = Type.parse(word) else {
+                    fail TableError { line: 0, message: "invalid type `$word`" }
+                }
+                params.push(ty)
+            }
+        }
+        for ci in 0..callbacks.len() {
+            let cb = callbacks[ci]
+            for cl in 0..cb.calls.len() {
+                let call = cb.calls[cl]
+                for di in 0..call.len() {
+                    let desc = call[di]
+                    for ti in 0..desc.terms.len() {
+                        let ok = match desc.terms[ti] {
+                            .Type(_) => true
+                            .Argument(idx) | .Element(idx) | .Arguments(idx) | .Elements(idx) | .State(idx) => {
+                                idx < params.len() || rest_ty.is_some()
+                            }
+                            .Returns(idx) => for ck in 0..callbacks.len() {
+                                if callbacks[ck].index == idx { break true }
+                            } else { false }
+                        }
+                        if !ok {
+                            fail TableError { line: 0, message: "a callback shape names a missing parameter in `$text`" }
+                        }
+                    }
+                }
+            }
+        }
+        arities.push(Arity { params, rest: rest_ty, callbacks, returns: ret_ty })
+    }
+    if arities.len() == 0 {
+        fail TableError { line: 0, message: "empty params; use `-`" }
+    }
+    .Some(arities)
+}
+
+priv fn split_tabs(row: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = row
+    let start: u64 = 0
+    for i in 0..(bytes.len() + 1) {
+        if i == bytes.len() || bytes[i] == '\t' {
+            let part: view str = row[start..i]
+            out.push(part.to_owned())
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn split_commas(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let start: u64 = 0
+    for i in 0..(bytes.len() + 1) {
+        if i == bytes.len() || bytes[i] == ',' {
+            let part: view str = text[start..i]
+            out.push(part.to_owned())
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn parse_row(row: str, line: u64) -> Operation fails { TableError } {
+    let fields = split_tabs(row)
+    if fields.len() != 9 {
+        fail TableError { line, message: "expected 9 tab-separated columns, found ${fields.len()}" }
+    }
+    let variant = fields[0].clone()
+    let name = fields[1].clone()
+    let value_s = fields[2]
+    let params_s = fields[3]
+    let returns_raw = fields[4].clone()
+    let otherwise_s = fields[5]
+    let purity_s = fields[6]
+    let calls_s = fields[7]
+    let units_s = fields[8]
+    let (returns_s, elements): (str, Option<Descriptor>) = match find_byte(returns_raw, 0, '<') {
+        .Some(lt) => {
+            let lhs = returns_raw[..lt].clone()
+            let rstr = returns_raw[(lt + 1)..].clone()
+            if rstr.len() == 0 || rstr.byte(rstr.len() - 1) != '>' {
+                fail TableError { line, message: "$variant: invalid element type `<$rstr`" }
+            }
+            let inner = rstr[..(rstr.len() - 1)].clone()
+            let .Some(desc) = parse_descriptor(inner) else {
+                fail TableError { line, message: "$variant: invalid element type `<$rstr`" }
+            }
+            (lhs, .Some(desc))
+        }
+        .None => (returns_raw, .None)
+    }
+    let .Some(val_ty) = Type.parse(value_s) else {
+        fail TableError { line, message: "$variant: invalid value type `$value_s`" }
+    }
+    let arities = match try parse_params(params_s) {
+        .Ok(a) => a
+        .Err(e) => fail TableError { line, message: "$variant: ${e.message}" }
+    }
+    let .Some(ret_ty) = Type.parse(returns_s) else {
+        fail TableError { line, message: "$variant: invalid returns type `$returns_s`" }
+    }
+    let .Some(oth_ty) = Type.parse(otherwise_s) else {
+        fail TableError { line, message: "$variant: invalid otherwise type `$otherwise_s`" }
+    }
+    let purity: Purity = match purity_s {
+        "pure" => .Pure
+        "allocates" => .Allocates
+        "throws" => .Throws
+        "effect" => .Effect
+        _ => fail TableError { line, message: "$variant: invalid purity `$purity_s`" }
+    }
+    let calls: Calls = match calls_s {
+        "-" => .None
+        "dispatch" => .Dispatch
+        "invoke" => .Invoke
+        _ => fail TableError { line, message: "$variant: invalid calls `$calls_s`" }
+    }
+    let units: Vec<str> = if units_s == "-" { [] } else { split_commas(units_s) }
+    if name.len() == 0 {
+        fail TableError { line, message: "$variant: empty name" }
+    }
+    for i in 0..units.len() {
+        if units[i].len() == 0 {
+            fail TableError { line, message: "$variant: invalid units `$units_s`" }
+        }
+    }
+    Operation {
+        variant,
+        name,
+        value: val_ty,
+        arities,
+        returns: ret_ty,
+        elements,
+        otherwise: oth_ty,
+        purity,
+        calls,
+        units,
+        line
+    }
+}
+
+pub fn load_operations() -> Vec<Operation> fails { TableError } {
+    let rows = light_cljs.core_operations_data.raw_rows()
+    let out: Vec<Operation> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(parse_row(rows[i].text, rows[i].line)?)
+    }
+    out
+}
+
+test "every row parses and names its variant" {
+    let ops = load_operations()?
+    assert ops.len() == light_cljs.core_fn_id.all_count()
+    for row in 0..ops.len() {
+        let .Some(id) = light_cljs.core_fn_id.CoreFnId.from_row(row) else {
+            assert false
+            return
+        }
+        assert id.table_row() == row
+        assert id.variant_name() == ops[row].variant
+        assert light_cljs.core_fn_id.CoreFnId.resolve(ops[row].name) == .Some(id)
+    }
+}
+
+test "types form a lattice and round trip" {
+    let .Some(seqish) = Type.parse("seq|list|nil") else { assert false; return }
+    assert seqish == NIL.union(SEQ).union(LIST)
+    assert seqish.format() == "nil|seq|list"
+    assert ANY.contains(seqish) && seqish.contains(LIST)
+    assert !seqish.contains(VECTOR)
+    assert seqish.intersection(LIST.union(MAP)) == LIST
+    assert seqish.difference(NIL.union(MAP)) == SEQ.union(LIST)
+    assert ANY.difference(ANY) == NEVER
+    assert Type.parse("any") == .Some(ANY)
+    assert Type.parse("never") == .Some(NEVER)
+    let .Some(combo) = Type.parse("scalar|fn|coll") else { assert false; return }
+    assert combo.format() == "nil|boolean|number|string|keyword|symbol|fn|seq|vector|map|set|list"
+}

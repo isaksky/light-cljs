@@ -1055,7 +1055,8 @@ impl CompiledMacro {
 
 /// Declaration seed: add the hidden ABI parameters without evaluating a macro.
 /// The returned defn belongs to a compile-time unit, never an application unit.
-pub(crate) fn lower_declaration(form: &Form) -> Result<(String, Form, Form), String> {
+#[doc(hidden)]
+pub fn lower_declaration(form: &Form) -> Result<(String, Form, Form), String> {
     use crate::compiler_data::DatumView;
     let c = DataBuilder;
     let parts = form.data().elements()?;

@@ -53,7 +53,8 @@ fn extended(pattern: &Datum) -> Result<bool> {
     }
 }
 
-pub(super) fn expand(
+#[doc(hidden)]
+pub fn expand(
     c: &DataBuilder,
     form: &Form,
     name: &Name,

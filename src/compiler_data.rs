@@ -661,7 +661,8 @@ impl DiagnosticLocation {
 /// Pure form construction used by the reader and compiler bootstrap transforms.
 /// These operations do not execute language code or allocate evaluator roots.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DataBuilder;
+#[doc(hidden)]
+pub struct DataBuilder;
 impl DataBuilder {
     pub(crate) fn nil(&self) -> Datum {
         Datum::new(DatumKind::Nil)

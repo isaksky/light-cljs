@@ -1,0 +1,582 @@
+namespace light_cljs.ir
+
+pub const PACKAGE_REGISTRY: str = "lightCljsPackages"
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExprId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LocalId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct StringId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct NamedLiteralId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct GlobalId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct JsGlobalId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RecurTargetId {
+    pub index: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct LazyTargetId {
+    pub index: u64
+}
+
+@derive(Eq, Hash, Show)
+pub struct NamedLiteral {
+    pub ns: Option<Vec<u16>>
+    pub name: Vec<u16>
+}
+
+@derive(Eq, Show)
+pub struct RecurTarget {
+    pub params: Vec<LocalId>
+    pub protocol_impl: bool
+    pub receiver_from_this: bool
+    pub used: bool
+    pub argument_slots: Vec<Option<u64>>
+}
+
+@derive(Eq, Show)
+pub struct GlobalBinding {
+    pub type_descriptor: bool
+    pub declared: bool
+    pub unbound: bool
+    pub constant: bool
+    pub define: bool
+    pub boolean_tag: bool
+    pub metadata: Option<ExprId>
+    pub ns: str
+    pub name: str
+    pub span: light_cljs.tokenizer.Span
+    pub source_index: u64
+}
+
+@derive(Eq, Show)
+pub struct JsGlobal {
+    pub path: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExprContext {
+    Value
+    Discard
+    Return
+}
+
+@derive(Eq, Show)
+pub struct TypeLayout {
+    pub constructor: Option<GlobalId>
+    pub body: Option<ExprId>
+    pub masks: Option<ExprId>
+    pub map_constructor: Option<GlobalId>
+    pub fields: Vec<str>
+    pub mutable: bool
+}
+
+@derive(Eq, Show)
+pub struct FnMethod {
+    pub params: Vec<LocalId>
+    pub rest: Option<LocalId>
+    pub body: ExprId
+    pub target: RecurTargetId
+    pub captures: Vec<LocalId>
+    pub asynchronous: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct CatchClause {
+    pub class: Option<ExprId>
+    pub binding: LocalId
+    pub body: ExprId
+}
+
+@derive(Eq, Show)
+pub struct ProtocolMethod {
+    pub global: GlobalId
+    pub key: str
+    pub arities: Vec<u64>
+    pub variadic: Option<u64>
+}
+
+@derive(Eq, Show)
+pub enum MethodDispatch {
+    Protocol(str)
+    Builtin(str)
+}
+
+@derive(Eq, Show)
+pub struct DispatchMethod {
+    pub dispatch: MethodDispatch
+    pub method: FnMethod
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExprPair {
+    pub first: ExprId
+    pub second: ExprId
+}
+
+@derive(Copy, Eq, Show)
+pub struct LocalInit {
+    pub local: LocalId
+    pub init: ExprId
+}
+
+@derive(Show)
+pub enum ExprKind {
+    Nil
+    Bool(bool)
+    Number(f64)
+    String(StringId)
+    ReaderLiteral {
+        kind: light_cljs.compiler_data.CompilerLiteralKind
+        items: Vec<ExprId>
+        quoted: bool
+    }
+    DefinitionTest {
+        value: ExprId
+        unit: u64
+    }
+    NamespaceView {
+        ns: StringId
+        value: ExprId
+    }
+    WithMeta {
+        value: ExprId
+        metadata: ExprId
+    }
+    Var {
+        definition: bool
+        value: ExprId
+        symbol: NamedLiteralId
+        metadata: Option<ExprId>
+    }
+    Keyword(NamedLiteralId)
+    Symbol(NamedLiteralId)
+    List(Vec<ExprId>)
+    Vector(Vec<ExprId>)
+    Map(Vec<ExprId>)
+    Set(Vec<ExprId>)
+    LiteralMap(Vec<ExprId>)
+    LiteralSet(Vec<ExprId>)
+    CoreFn(light_cljs.core_fn_id.CoreFnId)
+    Local(LocalId)
+    Global(GlobalId)
+    JsGlobal(JsGlobalId)
+    ThisAs {
+        binding: LocalId
+        body: ExprId
+    }
+    JsArguments
+    JsTemplate {
+        segments: Vec<str>
+        args: Vec<ExprId>
+    }
+    JsIndex {
+        receiver: ExprId
+        indices: Vec<ExprId>
+    }
+    JsDelete {
+        receiver: ExprId
+        key: ExprId
+    }
+    QualifiedMethod {
+        class: ExprId
+        method: Option<str>
+    }
+    CopyArguments(ExprId)
+    DefProtocol {
+        global: GlobalId
+        methods: Vec<ProtocolMethod>
+        via_metadata: bool
+    }
+    ProtocolPredicate {
+        protocol: ExprId
+        value: ExprId
+        key: str
+        direct: bool
+    }
+    ExtendType {
+        instance: bool
+        return_target: bool
+        target: ExprId
+        methods: Vec<DispatchMethod>
+    }
+    Reify {
+        metadata: Option<ExprId>
+        captures: Vec<LocalId>
+        methods: Vec<DispatchMethod>
+    }
+    DefType {
+        record: bool
+        global: GlobalId
+        methods: Vec<DispatchMethod>
+        layout: Box<TypeLayout>
+    }
+    Construct {
+        callee: ExprId
+        args: Vec<ExprId>
+    }
+    Assert {
+        test_expr: ExprId
+        message: Option<ExprId>
+        form: StringId
+    }
+    Def {
+        global: GlobalId
+        init: Option<ExprId>
+        test_expr: Option<ExprId>
+        once: bool
+    }
+    SetGlobal {
+        target: ExprId
+        value: ExprId
+    }
+    Binding {
+        bindings: Vec<ExprPair>
+        body: ExprId
+    }
+    WithOutStr(ExprId)
+    Exists(ExprId)
+    Loadable {
+        target: LazyTargetId
+        class: ExprId
+    }
+    LoadableType
+    BindingExists(ExprId)
+    BooleanHint(ExprId)
+    Property {
+        receiver: ExprId
+        property: str
+    }
+    MethodCall {
+        receiver: ExprId
+        method: str
+        args: Vec<ExprId>
+    }
+    If {
+        test_expr: ExprId
+        yes: ExprId
+        no: ExprId
+    }
+    Do(Vec<ExprId>)
+    Let {
+        bindings: Vec<LocalInit>
+        body: ExprId
+    }
+    LetFn {
+        bindings: Vec<LocalInit>
+        body: ExprId
+    }
+    Loop {
+        target: RecurTargetId
+        bindings: Vec<LocalInit>
+        body: ExprId
+    }
+    Recur {
+        target: RecurTargetId
+        args: Vec<ExprId>
+    }
+    Throw(ExprId)
+    Await(ExprId)
+    Try {
+        body: ExprId
+        catches: Vec<CatchClause>
+        finally_expr: Option<ExprId>
+    }
+    Case {
+        strict: bool
+        keyword_tests: bool
+        test_expr: ExprId
+        branches: Vec<ExprPair>
+        default_branch: Option<ExprId>
+    }
+    Fn {
+        name: Option<LocalId>
+        methods: Vec<FnMethod>
+    }
+    Call {
+        callee: ExprId
+        args: Vec<ExprId>
+    }
+    InstanceOf {
+        class: ExprId
+        value: ExprId
+    }
+}
+
+@derive(Show)
+pub struct Expr {
+    pub kind: ExprKind
+    pub span: light_cljs.tokenizer.Span
+    pub context: ExprContext
+    pub source_index: u64
+    pub compile_half: bool
+}
+
+@derive(Eq, Show)
+pub struct LocalBinding {
+    pub name: str
+    pub span: light_cljs.tokenizer.Span
+    pub source_index: u64
+}
+
+@derive(Eq, Show)
+pub struct CompilationUse {
+    pub name: str
+    pub generation: u64
+    pub analyses: u64
+    pub emissions: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LazyTarget {
+    pub site: ExprId
+    pub ns_index: u64
+    pub global: Option<GlobalId>
+}
+
+@derive(Eq, Show)
+pub enum AnalysisErrorKind {
+    UnresolvedSymbol(str)
+    Unsupported(str)
+    InvalidForm(str)
+    InvalidBinding
+    DuplicateParameter(str)
+    NumberOutOfRange(str)
+    MacroExpansion(str)
+    LazyTarget(str)
+    DuplicateDefinition(str)
+}
+
+@derive(Eq, Show)
+pub struct AnalysisError {
+    pub kind: AnalysisErrorKind
+    pub span: light_cljs.tokenizer.Span
+}
+
+pub fn AnalysisError.message(err: AnalysisError) -> str {
+    match err.kind {
+        .UnresolvedSymbol(name) => "unresolved symbol: $name"
+        .Unsupported(what) => "unsupported construct: $what"
+        .InvalidForm(msg) => msg.clone()
+        .InvalidBinding => "binding must be an unqualified symbol without '.' and cannot be '&'"
+        .DuplicateParameter(name) => "duplicate parameter: $name"
+        .MacroExpansion(msg) => "macro expansion: $msg"
+        .LazyTarget(msg) => msg.clone()
+        .DuplicateDefinition(msg) => msg.clone()
+        .NumberOutOfRange(msg) => msg.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub struct AnalysisWarning {
+    pub kind: str
+    pub message: str
+    pub span: light_cljs.tokenizer.Span
+    pub source_index: u64
+    pub file: Option<str>
+    pub line: u64
+    pub col: u64
+    pub has_line_col: bool
+    pub compile_half: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckedArrays {
+    Off
+    Warn
+    Error
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnalysisOptions {
+    pub warning_mode: bool
+    pub checked_arrays: bool
+    pub array_checks: CheckedArrays
+}
+
+pub struct Program {
+    pub namespaces: Vec<str>
+    pub compilation_uses: Vec<CompilationUse>
+    pub exprs: Vec<Expr>
+    pub locals: Vec<LocalBinding>
+    pub recur_targets: Vec<RecurTarget>
+    pub globals: Vec<GlobalBinding>
+    pub js_globals: Vec<JsGlobal>
+    pub strings: Vec<Vec<u16>>
+    pub named_literals: Vec<NamedLiteral>
+    pub lazy_targets: Vec<LazyTarget>
+    pub lazy_namespaces: Vec<str>
+    pub namespace_requires: Vec<Vec<u64>>
+    pub namespace_lazy_only: Vec<bool>
+    pub compile_half_sources: Vec<Option<u64>>
+    pub root: ExprId
+}
+
+pub fn Program.new() -> Program {
+    Program {
+        namespaces: [],
+        compilation_uses: [],
+        exprs: [],
+        locals: [],
+        recur_targets: [],
+        globals: [],
+        js_globals: [],
+        strings: [],
+        named_literals: [],
+        lazy_targets: [],
+        lazy_namespaces: [],
+        namespace_requires: [],
+        namespace_lazy_only: [],
+        compile_half_sources: [],
+        root: ExprId { index: 0 }
+    }
+}
+
+/// Pushes child `ExprId`s of `kind` in the exact order of `src/program_fragment.rs::visit_children`.
+pub fn push_children(kind: ExprKind, mut out: Vec<ExprId>) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+        | .LoadableType | .DefProtocol { .. } => ()
+        .Loadable { class: v, .. }
+        | .DefinitionTest { value: v, .. }
+        | .NamespaceView { value: v, .. }
+        | .ThisAs { body: v, .. }
+        | .QualifiedMethod { class: v, .. }
+        | .Property { receiver: v, .. }
+        | .CopyArguments(v)
+        | .WithOutStr(v)
+        | .Exists(v)
+        | .BindingExists(v)
+        | .BooleanHint(v)
+        | .Throw(v)
+        | .Await(v) => out.push(v)
+        .ReaderLiteral { items, .. }
+        | .List(items)
+        | .Vector(items)
+        | .Map(items)
+        | .Set(items)
+        | .LiteralMap(items)
+        | .LiteralSet(items)
+        | .Do(items)
+        | .JsTemplate { args: items, .. }
+        | .Recur { args: items, .. } => {
+            for i in 0..items.len() { out.push(items[i]) }
+        }
+        .WithMeta { value: a, metadata: b }
+        | .JsDelete { receiver: a, key: b }
+        | .ProtocolPredicate { protocol: a, value: b, .. }
+        | .SetGlobal { target: a, value: b }
+        | .InstanceOf { class: a, value: b } => {
+            out.push(a)
+            out.push(b)
+        }
+        .Var { value, metadata, .. } => {
+            out.push(value)
+            if metadata is .Some(m) { out.push(m) }
+        }
+        .JsIndex { receiver, indices: args }
+        | .MethodCall { receiver, args, .. }
+        | .Construct { callee: receiver, args }
+        | .Call { callee: receiver, args } => {
+            out.push(receiver)
+            for i in 0..args.len() { out.push(args[i]) }
+        }
+        .ExtendType { target, methods, .. } => {
+            out.push(target)
+            for i in 0..methods.len() { out.push(methods[i].method.body) }
+        }
+        .Reify { metadata, methods, .. } => {
+            if metadata is .Some(m) { out.push(m) }
+            for i in 0..methods.len() { out.push(methods[i].method.body) }
+        }
+        .DefType { layout, methods, .. } => {
+            let lv = layout.view()
+            if lv.body is .Some(b) { out.push(b) }
+            if lv.masks is .Some(m) { out.push(m) }
+            for i in 0..methods.len() { out.push(methods[i].method.body) }
+        }
+        .Assert { test_expr, message, .. } => {
+            out.push(test_expr)
+            if message is .Some(m) { out.push(m) }
+        }
+        .Def { init, test_expr, .. } => {
+            if init is .Some(i) { out.push(i) }
+            if test_expr is .Some(t) { out.push(t) }
+        }
+        .Binding { bindings, body } => {
+            for i in 0..bindings.len() {
+                out.push(bindings[i].first)
+                out.push(bindings[i].second)
+            }
+            out.push(body)
+        }
+        .If { test_expr, yes, no } => {
+            out.push(test_expr)
+            out.push(yes)
+            out.push(no)
+        }
+        .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+            for i in 0..bindings.len() { out.push(bindings[i].init) }
+            out.push(body)
+        }
+        .Try { body, catches, finally_expr } => {
+            out.push(body)
+            for i in 0..catches.len() {
+                if catches[i].class is .Some(c) { out.push(c) }
+                out.push(catches[i].body)
+            }
+            if finally_expr is .Some(f) { out.push(f) }
+        }
+        .Case { test_expr, branches, default_branch, .. } => {
+            out.push(test_expr)
+            for i in 0..branches.len() {
+                out.push(branches[i].first)
+                out.push(branches[i].second)
+            }
+            if default_branch is .Some(d) { out.push(d) }
+        }
+        .Fn { methods, .. } => {
+            for i in 0..methods.len() { out.push(methods[i].body) }
+        }
+    }
+}
+
+/// Unwrap single-expression `Do` wrappers (`src/application.rs::unwrap_do`).
+pub fn unwrap_do(prog: Program, id_in: ExprId) -> ExprId {
+    let id = id_in
+    loop {
+        match prog.exprs[id.index].kind {
+            .Do(items) => {
+                if items.len() != 1 {
+                    break id
+                }
+                id = items[0]
+            }
+            _ => break id
+        }
+    }
+}

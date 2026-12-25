@@ -399,6 +399,18 @@ pub fn NameGen.next_anonymous(mut g: NameGen) -> u64 {
     n
 }
 
+pub fn NameGen.next_binding(mut g: NameGen) -> u64 {
+    let n = g.binding
+    g.binding += 1
+    n
+}
+
+pub fn NameGen.next_destructure(mut g: NameGen) -> u64 {
+    let n = g.destructure
+    g.destructure += 1
+    n
+}
+
 @derive(Copy, Eq, Hash, Show)
 pub struct BindingId {
     pub index: u64

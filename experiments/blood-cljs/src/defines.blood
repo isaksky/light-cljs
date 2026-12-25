@@ -1,0 +1,252 @@
+namespace light_cljs.defines
+
+@derive(Eq, Show)
+pub enum DefineValue {
+    Boolean(bool)
+    Number(f64)
+    String(str)
+}
+
+pub fn DefineValue.kind(v: DefineValue) -> str {
+    match v {
+        .Boolean(_) => "boolean"
+        .Number(_) => "number"
+        .String(_) => "string"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Define {
+    pub name: str
+    pub value: DefineValue
+}
+
+@derive(Eq, Show)
+pub enum DefineError {
+    Syntax(str)
+    Unknown(str)
+    Kind {
+        name: str
+        expected: str
+        value: str
+    }
+}
+
+pub fn DefineError.message(err: DefineError) -> str {
+    match err {
+        .Syntax(text) => "--define requires NAMESPACE/NAME=VALUE (for example cljs.user/DEBUG=true), got \"$text\""
+        .Unknown(name) => "no goog-define named $name in the program"
+        .Kind { name, expected, value } => "define $name requires a $expected value, got \"$value\""
+    }
+}
+
+priv fn parse_define_number(text: str) -> Option<f64> {
+    if text == "##Inf" { return .Some(std.f64.INFINITY) }
+    if text == "##-Inf" { return .Some(std.f64.NEG_INFINITY) }
+    if text == "##NaN" { return .Some(std.f64.NAN) }
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' || b == 'e' || b == 'E'
+        if !ok {
+            return .None
+        }
+    }
+    light_cljs.reader_literals.parse_f64_compat(text)
+}
+
+priv fn split_once_byte(text: str, needle: u8) -> Option<(str, str)> {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        if bytes[i] == needle {
+            let l: view str = text[..i]
+            let r: view str = text[(i + 1)..]
+            return .Some((l.to_owned(), r.to_owned()))
+        }
+    }
+    .None
+}
+
+priv fn rsplit_once_byte(text: str, needle: u8) -> Option<(str, str)> {
+    let bytes: [u8] = text
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == needle {
+            let l: view str = text[..i]
+            let r: view str = text[(i + 1)..]
+            return .Some((l.to_owned(), r.to_owned()))
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct FoundDefine {
+    global: light_cljs.ir.GlobalId
+    literal: light_cljs.ir.ExprId
+}
+
+priv fn find_define(program: light_cljs.ir.Program, name: str) -> Option<FoundDefine> {
+    let .Some((ns, local)) = rsplit_once_byte(name, '/') else {
+        return .None
+    }
+    let gid_opt: Option<light_cljs.ir.GlobalId> = for i in 0..program.globals.len() {
+        let g = program.globals[i]
+        if g.define && g.ns == ns && g.name == local {
+            break .Some(light_cljs.ir.GlobalId { index: i })
+        }
+    } else {
+        .None
+    }
+    let .Some(global) = gid_opt else {
+        return .None
+    }
+    let pending: Vec<light_cljs.ir.ExprId> = [program.root]
+    let visited: Vec<bool> = Vec.with_capacity(program.exprs.len())
+    for _ in 0..program.exprs.len() { visited.push(false) }
+    while pending.len() > 0 {
+        let .Ok(id) = try pending.pop() else { break }
+        if visited[id.index] {
+            continue
+        }
+        visited[id.index] = true
+        match program.exprs[id.index].kind {
+            .Def { global: defined, init: .Some(init_id), .. } => {
+                if defined == global {
+                    let literal = light_cljs.ir.unwrap_do(program, init_id)
+                    let is_lit = match program.exprs[literal.index].kind {
+                        .Bool(_) | .Number(_) | .String(_) => true
+                        _ => false
+                    }
+                    if is_lit {
+                        return .Some(FoundDefine { global, literal })
+                    }
+                    return .None
+                }
+            }
+            _ => ()
+        }
+        light_cljs.ir.push_children(program.exprs[id.index].kind, mut pending)
+    }
+    .None
+}
+
+pub fn Define.parse(program: light_cljs.ir.Program, text: str) -> Define fails { DefineError } {
+    let .Some((name, value)) = split_once_byte(text, '=') else {
+        fail .Syntax(text.clone())
+    }
+    if !name.contains("/") || name.starts_with("/") || name.ends_with("/") {
+        fail .Syntax(text.clone())
+    }
+    let .Some(found) = find_define(program, name) else {
+        fail .Unknown(name)
+    }
+    let def_val: DefineValue = match program.exprs[found.literal.index].kind {
+        .Bool(_) => {
+            if value == "true" { .Boolean(true) }
+            else if value == "false" { .Boolean(false) }
+            else { fail .Kind { name, expected: "boolean", value } }
+        }
+        .Number(_) => {
+            match parse_define_number(value) {
+                .Some(n) => .Number(n)
+                .None => fail .Kind { name, expected: "number", value }
+            }
+        }
+        _ => .String(value)
+    }
+    Define { name, value: def_val }
+}
+
+pub fn apply(mut program: light_cljs.ir.Program, defines: [Define]) -> Vec<DefineError> {
+    let rejected: Vec<DefineError> = []
+    for i in 0..defines.len() {
+        let d = defines[i]
+        let .Some(found) = find_define(program, d.name) else {
+            rejected.push(.Unknown(d.name.clone()))
+            continue
+        }
+        let lit_kind = program.exprs[found.literal.index].kind
+        let updated: Option<light_cljs.ir.ExprKind> = match (lit_kind, d.value) {
+            (.Bool(_), .Boolean(b)) => .Some(.Bool(b))
+            (.Number(_), .Number(n)) => .Some(.Number(n))
+            (.String(_), .String(s)) => {
+                let sid = light_cljs.ir.StringId { index: program.strings.len() }
+                program.strings.push(light_cljs.compiler_data.utf8_to_utf16(s))
+                .Some(.String(sid))
+            }
+            _ => .None
+        }
+        match updated {
+            .Some(k) => program.exprs[found.literal.index].kind = k
+            .None => {
+                let expected = match lit_kind {
+                    .Bool(_) => "boolean"
+                    .Number(_) => "number"
+                    _ => "string"
+                }
+                let val_str = match d.value {
+                    .Boolean(b) => if b { "true" } else { "false" }
+                    .Number(n) => "$n"
+                    .String(s) => s.clone()
+                }
+                rejected.push(.Kind { name: d.name.clone(), expected, value: val_str })
+            }
+        }
+    }
+    rejected
+}
+
+test "defines parse and apply bool, number, string, and errors" {
+    let prog = light_cljs.ir.Program.new()
+    let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
+    prog.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false,
+        declared: false,
+        unbound: false,
+        constant: true,
+        define: true,
+        boolean_tag: true,
+        metadata: .None,
+        ns: "cljs.user",
+        name: "DEBUG",
+        span: sp,
+        source_index: 0
+    })
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Bool(false),
+        span: sp,
+        context: .Value,
+        source_index: 0,
+        compile_half: false
+    })
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Def {
+            global: light_cljs.ir.GlobalId { index: 0 },
+            init: .Some(light_cljs.ir.ExprId { index: 0 }),
+            test_expr: .None,
+            once: false
+        },
+        span: sp,
+        context: .Value,
+        source_index: 0,
+        compile_half: false
+    })
+    prog.root = light_cljs.ir.ExprId { index: 1 }
+    let parsed = try Define.parse(prog, "cljs.user/DEBUG=true")
+    let .Ok(def_ok) = parsed else { assert false; return }
+    assert def_ok.name == "cljs.user/DEBUG" && def_ok.value == .Boolean(true)
+    let bad_syn = try Define.parse(prog, "DEBUG=true")
+    assert bad_syn.is_err()
+    let bad_unk = try Define.parse(prog, "cljs.user/NOPE=true")
+    assert bad_unk.is_err()
+    let bad_kind = try Define.parse(prog, "cljs.user/DEBUG=42")
+    assert bad_kind.is_err()
+    let rej = apply(mut prog, [def_ok])
+    assert rej.len() == 0
+    match prog.exprs[0].kind {
+        .Bool(b) => assert b
+        _ => assert false
+    }
+}
