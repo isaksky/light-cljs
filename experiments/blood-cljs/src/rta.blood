@@ -53,7 +53,8 @@ pub struct TypeAnalysis {
     pub instantiated: Vec<bool>
     pub read: Vec<bool>
     pub dispatched: Vec<bool>
-    pub kept: Map<light_cljs.ir.ExprId, Vec<bool>>
+    pub kept_slots: Vec<u32>
+    pub kept_vecs: Vec<Vec<bool>>
     pub direct: Map<light_cljs.ir.ExprId, str>
     pub quiet: Vec<bool>
     pub discarded: Vec<bool>
@@ -86,7 +87,8 @@ struct Walker {
     called: Vec<bool>
     dispatched: Vec<bool>
     observed: Vec<bool>
-    kept: Map<light_cljs.ir.ExprId, Vec<bool>>
+    kept_slots: Vec<u32>
+    kept_vecs: Vec<Vec<bool>>
     direct: Map<light_cljs.ir.ExprId, str>
     quiet: Vec<bool>
     discarded: Vec<bool>
@@ -296,11 +298,17 @@ priv fn texts_with_dollar_collect(prog: light_cljs.ir.Program, kind: light_cljs.
     }
 }
 
-priv fn walker_ensure_kept(mut w: Walker, owner: light_cljs.ir.ExprId, len: u64) {
-    if !w.kept.contains(owner) {
+priv fn walker_ensure_kept(mut w: Walker, owner: light_cljs.ir.ExprId, len: u64) -> u64 {
+    let slot = w.kept_slots[owner.index]
+    if slot == 0xFFFFFFFFu32 {
+        let next = w.kept_vecs.len().to_u32()
         let flags: Vec<bool> = Vec.with_capacity(len)
         for _ in 0..len { flags.push(false) }
-        w.kept.insert(owner, move flags)
+        w.kept_vecs.push(move flags)
+        w.kept_slots[owner.index] = next
+        next.to_u64()
+    } else {
+        slot.to_u64()
     }
 }
 
@@ -313,15 +321,9 @@ priv fn walker_activate(prog: light_cljs.ir.Program, mut w: Walker, entry: RtaEn
         }
         _ => return
     }
-    walker_ensure_kept(mut w, entry.owner, methods.len())
-    let already = match w.kept.get_view(entry.owner) {
-        .Some(flags) => flags[entry.index]
-        .None => true
-    }
-    if !already {
-        let flags = w.kept.get(entry.owner) catch { std.NotFound { .. } => [] }
-        flags[entry.index] = true
-        w.kept.insert(entry.owner, move flags)
+    let slot = walker_ensure_kept(mut w, entry.owner, methods.len())
+    if !w.kept_vecs[slot][entry.index] {
+        w.kept_vecs[slot][entry.index] = true
         if quiet_target is .Some(target) {
             if !w.live[target.index] {
                 w.pending.push(target)
@@ -890,12 +892,224 @@ priv fn check_segment_words(
     (basis, statics, blocks_multi_names, multi_direct_site)
 }
 
-pub fn analyze(
+priv fn rta_post_scan_range(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    live: [bool],
+    has_records: bool,
+    has_loadable: bool,
+    has_multifn: bool,
+    rec_slots: [light_cljs.rta_tables.RecordMethodSlot],
+    markers: [str],
+    rec_len: u64,
+    decl_len: u64,
+    load_len: u64,
+    start: u64,
+    end: u64
+) -> RtaPostSlice {
+    let basis = false
+    let statics: Option<light_cljs.ir.ExprId> = .None
+    let member_units: Vec<UnitSite> = []
+    let record_first: Vec<Option<light_cljs.ir.ExprId>> = if has_records {
+        let v: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(rec_len)
+        for _ in 0..rec_len { v.push(.None) }
+        v
+    } else { [] }
+    let decl_first: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(decl_len)
+    for _ in 0..decl_len { decl_first.push(.None) }
+    let loadable_first: Vec<Option<light_cljs.ir.ExprId>> = if has_loadable {
+        let v: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(load_len)
+        for _ in 0..load_len { v.push(.None) }
+        v
+    } else { [] }
+    let blocks_multi_names = false
+    let multi_direct_site: Option<light_cljs.ir.ExprId> = .None
+    let allowed: Vec<light_cljs.ir.ExprId> = []
+    let multi_core_candidates: Vec<MultiCandidate> = []
+    let total_filter: u64 = 0
+    let direct2_filter: u64 = 0
+    let total_remove: u64 = 0
+    let direct2_remove: u64 = 0
+    let has_filter_caller = false
+    let b_cljs: [u8] = "cljs$$"
+    for idx in start..end {
+        let kind = prog.exprs[idx].kind
+        if has_multifn {
+            if kind is .InstanceOf { class, .. } {
+                if prog.exprs[class.index].kind is .CoreFn(_) {
+                    allowed.push(class)
+                }
+            }
+        }
+        if !live[idx] { continue }
+        let site = light_cljs.ir.ExprId { index: idx }
+        match kind {
+            .CoreFn(op) => {
+                match op {
+                    .Filter => total_filter += 1
+                    .Remove => total_remove += 1
+                    .Flatten | .RandomSample => has_filter_caller = true
+                    .Name | .Namespace | .NameProtocol | .NamespaceProtocol => blocks_multi_names = true
+                    _ => ()
+                }
+                if has_multifn {
+                    match op {
+                        .Derive | .Underive => {
+                            if multi_direct_site.is_none() { multi_direct_site = .Some(site) }
+                        }
+                        .MultiFn | .AddMethod | .GetGlobalHierarchy => {
+                            multi_core_candidates.push(MultiCandidate { site, op })
+                        }
+                        _ => {
+                            if light_cljs.rta_tables.multi_table_core_op(op.table_row()) {
+                                multi_core_candidates.push(MultiCandidate { site, op })
+                            }
+                        }
+                    }
+                }
+            }
+            .Call { callee, args } => {
+                if args.len() == 2 && live[callee.index] {
+                    match prog.exprs[callee.index].kind {
+                        .CoreFn(.Filter) => direct2_filter += 1
+                        .CoreFn(.Remove) => direct2_remove += 1
+                        _ => ()
+                    }
+                }
+            }
+            .Construct { callee, args } => {
+                if has_multifn
+                    && args.len() == 8
+                    && prog.exprs[callee.index].kind is .CoreFn(.MultiFn)
+                    && !facts.replaced(.MultiFn)
+                {
+                    if is_hierarchy_call(prog, facts, args[3]) is .Some(h) {
+                        if is_fresh_atom(prog, facts, args[4], true)
+                            && is_fresh_atom(prog, facts, args[5], true)
+                            && is_fresh_atom(prog, facts, args[6], true)
+                            && is_fresh_atom(prog, facts, args[7], false)
+                        {
+                            allowed.push(callee)
+                            allowed.push(h)
+                        }
+                    }
+                }
+            }
+            .ExtendType { target, methods, .. } => {
+                if has_multifn && multi_direct_site.is_none() {
+                    let core_tgt = prog.exprs[target.index].kind is .CoreFn(_) && live[target.index]
+                    if core_tgt || has_own_multi_methods(methods) {
+                        multi_direct_site = .Some(site)
+                    }
+                }
+            }
+            .DefType { methods, .. } | .Reify { methods, .. } => {
+                if has_multifn && multi_direct_site.is_none() && has_own_multi_methods(methods) {
+                    multi_direct_site = .Some(site)
+                }
+            }
+            .Property { property: name, .. }
+            | .MethodCall { method: name, .. }
+            | .QualifiedMethod { method: .Some(name), .. } => {
+                let (b2, s2, bm2, md2) = check_prop(name, site, has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
+                multi_direct_site = check_cljs_text(name, site, has_records, has_loadable, has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
+            }
+            .JsGlobal(global) => {
+                let path = prog.js_globals[global.index].path
+                for pi in 0..path.len() {
+                    let name = path[pi]
+                    let (b2, s2, bm2, md2) = check_prop(name, site, has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                    basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
+                    multi_direct_site = check_cljs_text(name, site, has_records, has_loadable, has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
+                }
+            }
+            .JsTemplate { segments, .. } => {
+                for si in 0..segments.len() {
+                    let seg = segments[si]
+                    multi_direct_site = check_cljs_text(seg, site, has_records, has_loadable, has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
+                    let (b2, s2, bm2, md2) = check_segment_words(seg, site, has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                    basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
+                    if seg.contains("\\") {
+                        let decoded = unescaped_owned(seg)
+                        let (b3, s3, bm3, md3) = check_segment_words(decoded, site, has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                        basis = b3; statics = s3; blocks_multi_names = bm3; multi_direct_site = md3
+                    }
+                }
+            }
+            .String(sid) => {
+                let units = prog.strings[sid.index]
+                if units.len() > 0 && units.len() <= light_cljs.rta_tables.MAX_EXACT_PROPERTY_LEN {
+                    let all_ascii = for ui in 0..units.len() {
+                        if units[ui] >= 128u16 { break false }
+                    } else { true }
+                    if all_ascii {
+                        let owned = light_cljs.ir.utf16_to_lossy_str(units)
+                        let (b2, s2, bm2, md2) = check_prop(owned, site, has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                        basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
+                    }
+                }
+                if light_cljs.ir.contains_utf16_ascii(units, b_cljs) {
+                    let owned = light_cljs.ir.utf16_to_lossy_str(units)
+                    multi_direct_site = check_cljs_text(owned, site, has_records, has_loadable, has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
+                }
+            }
+            _ => ()
+        }
+    }
+    RtaPostSlice {
+        basis
+        statics
+        member_units
+        record_first
+        decl_first
+        loadable_first
+        blocks_multi_names
+        multi_direct_site
+        allowed
+        multi_core_candidates
+        total_filter
+        direct2_filter
+        total_remove
+        direct2_remove
+        has_filter_caller
+    }
+}
+
+struct RtaPostSlice {
+    basis: bool
+    statics: Option<light_cljs.ir.ExprId>
+    member_units: Vec<UnitSite>
+    record_first: Vec<Option<light_cljs.ir.ExprId>>
+    decl_first: Vec<Option<light_cljs.ir.ExprId>>
+    loadable_first: Vec<Option<light_cljs.ir.ExprId>>
+    blocks_multi_names: bool
+    multi_direct_site: Option<light_cljs.ir.ExprId>
+    allowed: Vec<light_cljs.ir.ExprId>
+    multi_core_candidates: Vec<MultiCandidate>
+    total_filter: u64
+    direct2_filter: u64
+    total_remove: u64
+    direct2_remove: u64
+    has_filter_caller: bool
+}
+
+priv fn min_site(a: Option<light_cljs.ir.ExprId>, b: Option<light_cljs.ir.ExprId>) -> Option<light_cljs.ir.ExprId> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => if x.index <= y.index { .Some(x) } else { .Some(y) }
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
+pub fn analyze_with_slots(
     prog: light_cljs.ir.Program,
     inf: light_cljs.inference.Inference,
     candidates: [bool],
-    exports: [light_cljs.ir.GlobalId]
-) -> TypeAnalysis {
+    exports: [light_cljs.ir.GlobalId],
+    slots: light_cljs.scheduler.Slots
+) -> TypeAnalysis needs { std.tasks.Tasks } {
     let g_len = prog.globals.len()
     let e_len = prog.exprs.len()
     let method_ids: Map<str, u64> = Map.new()
@@ -1012,9 +1226,11 @@ pub fn analyze(
     let p_len = protocol_ids.len()
     let live: Vec<bool> = Vec.with_capacity(e_len)
     let quiet: Vec<bool> = Vec.with_capacity(e_len)
+    let kept_slots: Vec<u32> = Vec.with_capacity(e_len)
     for _ in 0..e_len {
         live.push(false)
         quiet.push(false)
+        kept_slots.push(0xFFFFFFFFu32)
     }
     let instantiated: Vec<bool> = Vec.with_capacity(g_len)
     let read: Vec<bool> = Vec.with_capacity(g_len)
@@ -1060,7 +1276,8 @@ pub fn analyze(
         called,
         dispatched: dispatched_m,
         observed,
-        kept: Map.new(),
+        kept_slots,
+        kept_vecs: [],
         direct: Map.new(),
         quiet,
         discarded,
@@ -1109,6 +1326,7 @@ pub fn analyze(
     } else { [] }
     let load_units = light_cljs.rta_tables.loadable_member_units()
 
+    let decl_len = proto_roots.len() + 1
     let basis = false
     let statics: Option<light_cljs.ir.ExprId> = .None
     let member_units: Vec<UnitSite> = []
@@ -1117,8 +1335,8 @@ pub fn analyze(
         for _ in 0..rec_units.len() { v.push(.None) }
         v
     } else { [] }
-    let decl_first: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(proto_roots.len() + 1)
-    for _ in 0..(proto_roots.len() + 1) { decl_first.push(.None) }
+    let decl_first: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(decl_len)
+    for _ in 0..decl_len { decl_first.push(.None) }
     let loadable_first: Vec<Option<light_cljs.ir.ExprId>> = if walker.has_loadable {
         let v: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(load_units.len())
         for _ in 0..load_units.len() { v.push(.None) }
@@ -1133,132 +1351,62 @@ pub fn analyze(
     let total_remove: u64 = 0
     let direct2_remove: u64 = 0
     let has_filter_caller = false
-    let b_cljs: [u8] = "cljs$$"
 
-    for idx in 0..e_len {
-        let kind = prog.exprs[idx].kind
-        if walker.has_multifn {
-            if kind is .InstanceOf { class, .. } {
-                if prog.exprs[class.index].kind is .CoreFn(_) {
-                    let _ = allowed.insert(class)
-                }
-            }
+    let post_slices: Vec<RtaPostSlice> = if slots.count > 1 && e_len >= 4096 {
+        let num_slices = slots.count * 2
+        if num_slices > e_len { num_slices = e_len }
+        let chunk = (e_len + num_slices - 1) / num_slices
+        let actual = (e_len + chunk - 1) / chunk
+        std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+            let st = sidx * chunk
+            let en = st + chunk
+            if en > e_len { en = e_len }
+            rta_post_scan_range(
+                prog, facts, walker.live.view_of(),
+                walker.has_records, walker.has_loadable, walker.has_multifn,
+                rec_slots.view_of(), markers.view_of(),
+                rec_units.len(), decl_len, load_units.len(), st, en
+            )
         }
-        if !walker.live[idx] { continue }
-        let site = light_cljs.ir.ExprId { index: idx }
-        match kind {
-            .CoreFn(op) => {
-                match op {
-                    .Filter => total_filter += 1
-                    .Remove => total_remove += 1
-                    .Flatten | .RandomSample => has_filter_caller = true
-                    .Name | .Namespace | .NameProtocol | .NamespaceProtocol => blocks_multi_names = true
-                    _ => ()
-                }
-                if walker.has_multifn {
-                    match op {
-                        .Derive | .Underive => {
-                            if multi_direct_site.is_none() { multi_direct_site = .Some(site) }
-                        }
-                        .MultiFn | .AddMethod | .GetGlobalHierarchy => {
-                            multi_core_candidates.push(MultiCandidate { site, op })
-                        }
-                        _ => {
-                            if light_cljs.rta_tables.multi_table_core_op(op.table_row()) {
-                                multi_core_candidates.push(MultiCandidate { site, op })
-                            }
-                        }
+    } else {
+        [rta_post_scan_range(
+            prog, facts, walker.live.view_of(),
+            walker.has_records, walker.has_loadable, walker.has_multifn,
+            rec_slots.view_of(), markers.view_of(),
+            rec_units.len(), decl_len, load_units.len(), 0, e_len
+        )]
+    }
+    for sl in mut post_slices {
+        if sl.basis { basis = true }
+        statics = min_site(statics, sl.statics)
+        let mus = std.mem.replace(mut sl.member_units, [])
+        for mu in move mus {
+            let found = for ei in 0..member_units.len() {
+                if member_units[ei].unit == mu.unit {
+                    if mu.site.index < member_units[ei].site.index {
+                        member_units[ei].site = mu.site
                     }
+                    break true
                 }
-            }
-            .Call { callee, args } => {
-                if args.len() == 2 && walker.live[callee.index] {
-                    match prog.exprs[callee.index].kind {
-                        .CoreFn(.Filter) => direct2_filter += 1
-                        .CoreFn(.Remove) => direct2_remove += 1
-                        _ => ()
-                    }
-                }
-            }
-            .Construct { callee, args } => {
-                if walker.has_multifn
-                    && args.len() == 8
-                    && prog.exprs[callee.index].kind is .CoreFn(.MultiFn)
-                    && !facts.replaced(.MultiFn)
-                {
-                    if is_hierarchy_call(prog, facts, args[3]) is .Some(h) {
-                        if is_fresh_atom(prog, facts, args[4], true)
-                            && is_fresh_atom(prog, facts, args[5], true)
-                            && is_fresh_atom(prog, facts, args[6], true)
-                            && is_fresh_atom(prog, facts, args[7], false)
-                        {
-                            let _ = allowed.insert(callee)
-                            let _ = allowed.insert(h)
-                        }
-                    }
-                }
-            }
-            .ExtendType { target, methods, .. } => {
-                if walker.has_multifn && multi_direct_site.is_none() {
-                    let core_tgt = prog.exprs[target.index].kind is .CoreFn(_) && walker.live[target.index]
-                    if core_tgt || has_own_multi_methods(methods) {
-                        multi_direct_site = .Some(site)
-                    }
-                }
-            }
-            .DefType { methods, .. } | .Reify { methods, .. } => {
-                if walker.has_multifn && multi_direct_site.is_none() && has_own_multi_methods(methods) {
-                    multi_direct_site = .Some(site)
-                }
-            }
-            .Property { property: name, .. }
-            | .MethodCall { method: name, .. }
-            | .QualifiedMethod { method: .Some(name), .. } => {
-                let (b2, s2, bm2, md2) = check_prop(name, site, walker.has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
-                basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
-                multi_direct_site = check_cljs_text(name, site, walker.has_records, walker.has_loadable, walker.has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
-            }
-            .JsGlobal(global) => {
-                let path = prog.js_globals[global.index].path
-                for pi in 0..path.len() {
-                    let name = path[pi]
-                    let (b2, s2, bm2, md2) = check_prop(name, site, walker.has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
-                    basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
-                    multi_direct_site = check_cljs_text(name, site, walker.has_records, walker.has_loadable, walker.has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
-                }
-            }
-            .JsTemplate { segments, .. } => {
-                for si in 0..segments.len() {
-                    let seg = segments[si]
-                    multi_direct_site = check_cljs_text(seg, site, walker.has_records, walker.has_loadable, walker.has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
-                    let (b2, s2, bm2, md2) = check_segment_words(seg, site, walker.has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
-                    basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
-                    if seg.contains("\\") {
-                        let decoded = unescaped_owned(seg)
-                        let (b3, s3, bm3, md3) = check_segment_words(decoded, site, walker.has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
-                        basis = b3; statics = s3; blocks_multi_names = bm3; multi_direct_site = md3
-                    }
-                }
-            }
-            .String(sid) => {
-                let units = prog.strings[sid.index]
-                if units.len() > 0 && units.len() <= light_cljs.rta_tables.MAX_EXACT_PROPERTY_LEN {
-                    let all_ascii = for ui in 0..units.len() {
-                        if units[ui] >= 128u16 { break false }
-                    } else { true }
-                    if all_ascii {
-                        let owned = light_cljs.ir.utf16_to_lossy_str(units)
-                        let (b2, s2, bm2, md2) = check_prop(owned, site, walker.has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
-                        basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
-                    }
-                }
-                if light_cljs.ir.contains_utf16_ascii(units, b_cljs) {
-                    let owned = light_cljs.ir.utf16_to_lossy_str(units)
-                    multi_direct_site = check_cljs_text(owned, site, walker.has_records, walker.has_loadable, walker.has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
-                }
-            }
-            _ => ()
+            } else { false }
+            if !found { member_units.push(move mu) }
         }
+        if walker.has_records {
+            for i in 0..rec_units.len() { record_first[i] = min_site(record_first[i], sl.record_first[i]) }
+        }
+        for i in 0..decl_len { decl_first[i] = min_site(decl_first[i], sl.decl_first[i]) }
+        if walker.has_loadable {
+            for i in 0..load_units.len() { loadable_first[i] = min_site(loadable_first[i], sl.loadable_first[i]) }
+        }
+        if sl.blocks_multi_names { blocks_multi_names = true }
+        multi_direct_site = min_site(multi_direct_site, sl.multi_direct_site)
+        for ai in 0..sl.allowed.len() { let _ = allowed.insert(sl.allowed[ai]) }
+        for ci in 0..sl.multi_core_candidates.len() { multi_core_candidates.push(sl.multi_core_candidates[ci]) }
+        total_filter += sl.total_filter
+        direct2_filter += sl.direct2_filter
+        total_remove += sl.total_remove
+        direct2_remove += sl.direct2_remove
+        if sl.has_filter_caller { has_filter_caller = true }
     }
 
     let record_methods: Vec<UnitSite> = []
@@ -1346,7 +1494,8 @@ pub fn analyze(
         instantiated: move walker.instantiated,
         read: move walker.read,
         dispatched,
-        kept: move walker.kept,
+        kept_slots: move walker.kept_slots,
+        kept_vecs: move walker.kept_vecs,
         direct: move walker.direct,
         quiet: move walker.quiet,
         discarded: move walker.discarded,
@@ -1361,6 +1510,17 @@ pub fn analyze(
         names,
         full_filter,
         full_remove
+    }
+}
+
+pub fn analyze(
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference,
+    candidates: [bool],
+    exports: [light_cljs.ir.GlobalId]
+) -> TypeAnalysis {
+    provide { light_cljs.program_facts.SerialTasks } {
+        analyze_with_slots(prog, inf, candidates, exports, light_cljs.scheduler.SLOTS_ONE)
     }
 }
 
@@ -1379,6 +1539,26 @@ pub fn TypeAnalysis.direct_calls_sorted(ta: TypeAnalysis) -> Vec<DirectSlot> {
         else { .Equal }
     }
     out
+}
+
+pub fn TypeAnalysis.take_direct(mut ta: TypeAnalysis) -> Map<light_cljs.ir.ExprId, str> {
+    std.mem.replace(mut ta.direct, Map.new())
+}
+
+pub fn TypeAnalysis.take_member_units(mut ta: TypeAnalysis) -> Vec<UnitSite> {
+    std.mem.replace(mut ta.member_units, [])
+}
+
+pub fn TypeAnalysis.take_record_methods(mut ta: TypeAnalysis) -> Vec<UnitSite> {
+    std.mem.replace(mut ta.record_methods, [])
+}
+
+pub fn TypeAnalysis.take_protocol_declarations(mut ta: TypeAnalysis) -> Vec<UnitSite> {
+    std.mem.replace(mut ta.declarations, [])
+}
+
+pub fn TypeAnalysis.take_loadable_members(mut ta: TypeAnalysis) -> Vec<UnitSite> {
+    std.mem.replace(mut ta.loadable_members, [])
 }
 
 pub fn TypeAnalysis.direct_calls_len(ta: TypeAnalysis) -> u64 { ta.direct.len() }
@@ -1499,7 +1679,6 @@ pub fn TypeAnalysis.apply(
     }
 
     for idx in 0..prog.exprs.len() {
-        let id = light_cljs.ir.ExprId { index: idx }
         let is_cand = if idx < candidates.len() { candidates[idx] } else { false }
         if is_cand && !ta.live[idx] {
             if !(prog.exprs[idx].kind is .Nil) {
@@ -1539,11 +1718,13 @@ pub fn TypeAnalysis.apply(
                     next_ctor = .None
                     next_map_ctor = .None
                 } else {
-                    let kept_flags: Vec<bool> = match ta.kept.get_cloned(id) {
-                        .Some(kf) => kf
-                        .None => []
+                    let slot = ta.kept_slots[idx]
+                    let (rm, dropped) = if slot != 0xFFFFFFFFu32 {
+                        retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                    } else {
+                        let empty_k: [bool; 0] = []
+                        retain_dispatch_methods(mut methods, empty_k)
                     }
-                    let (rm, dropped) = retain_dispatch_methods(mut methods, kept_flags)
                     next_methods = move rm
                     dropped_methods += dropped
                     if next_map_ctor is .Some(f) {
@@ -1571,22 +1752,26 @@ pub fn TypeAnalysis.apply(
             .Reify { .. } => {
                 let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
                 let .Reify { metadata, captures, methods } = prev else { continue }
-                let kept_flags: Vec<bool> = match ta.kept.get_cloned(id) {
-                    .Some(kf) => kf
-                    .None => []
+                let slot = ta.kept_slots[idx]
+                let (next_methods, dropped) = if slot != 0xFFFFFFFFu32 {
+                    retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                } else {
+                    let empty_k: [bool; 0] = []
+                    retain_dispatch_methods(mut methods, empty_k)
                 }
-                let (next_methods, dropped) = retain_dispatch_methods(mut methods, kept_flags)
                 dropped_methods += dropped
                 prog.exprs[idx].kind = .Reify { metadata, captures: move captures, methods: move next_methods }
             }
             .ExtendType { .. } => {
                 let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
                 let .ExtendType { instance, return_target, target, methods } = prev else { continue }
-                let kept_flags: Vec<bool> = match ta.kept.get_cloned(id) {
-                    .Some(kf) => kf
-                    .None => []
+                let slot = ta.kept_slots[idx]
+                let (next_methods, dropped) = if slot != 0xFFFFFFFFu32 {
+                    retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                } else {
+                    let empty_k: [bool; 0] = []
+                    retain_dispatch_methods(mut methods, empty_k)
                 }
-                let (next_methods, dropped) = retain_dispatch_methods(mut methods, kept_flags)
                 dropped_methods += dropped
                 if next_methods.len() == 0 && discard && ta.quiet[idx] {
                     prog.exprs[idx].kind = .Nil

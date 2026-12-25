@@ -998,15 +998,12 @@ priv fn build_facts(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId], fu
                             }
                         }
                     }
-                    _ => {
+                    .Global(g) => {
                         if is_em {
-                            globals_buf.clear()
-                            light_cljs.ir.push_globals(kind, mut globals_buf)
-                            for gi in 0..globals_buf.len() {
-                                definitions[globals_buf[gi].index] += 1
-                            }
+                            definitions[g.index] += 1
                         }
                     }
+                    _ => ()
                 }
             }
         }
@@ -1139,7 +1136,8 @@ priv fn build_facts(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId], fu
 
     let protocols: Map<str, Implementors> = Map.new()
     if full {
-        let impls_map: Map<str, ImplAccum> = Map.new()
+        let impls_map: Map<str, u64> = Map.new()
+        let impls_list: Vec<ImplAccum> = []
         for ii in 0..protocol_impl_exprs.len() {
             let idx = protocol_impl_exprs[ii]
             let (classes, ptype, meths): (light_cljs.core_operations.Type, Option<light_cljs.ir.GlobalId>, [light_cljs.ir.DispatchMethod]) = match prog.exprs[idx].kind {
@@ -1173,20 +1171,24 @@ priv fn build_facts(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId], fu
             }
             for mi in 0..meths.len() {
                 if marker_key_of(markers, meths[mi].dispatch, meths[mi].method) is .Some(key) {
-                    let acc = match impls_map.get_view(key) {
-                        .Some(_) => impls_map.get(key) catch { std.NotFound { .. } => ImplAccum { classes: light_cljs.core_operations.NEVER, types: [], other: false } }
-                        .None => ImplAccum { classes: light_cljs.core_operations.NEVER, types: [], other: false }
+                    let slot: u64 = match impls_map.get_cloned(key) {
+                        .Some(s) => s
+                        .None => {
+                            let s = impls_list.len()
+                            impls_list.push(ImplAccum { classes: light_cljs.core_operations.NEVER, types: [], other: false })
+                            impls_map.insert(key, s)
+                            s
+                        }
                     }
-                    acc.classes = acc.classes.union(classes)
+                    impls_list[slot].classes = impls_list[slot].classes.union(classes)
                     match ptype {
                         .Some(g) => {
-                            if !acc.types.contains(g) {
-                                acc.types.push(g)
+                            if !impls_list[slot].types.contains(g) {
+                                impls_list[slot].types.push(g)
                             }
                         }
-                        .None => acc.other = true
+                        .None => impls_list[slot].other = true
                     }
-                    impls_map.insert(key, move acc)
                 }
             }
         }
@@ -1198,8 +1200,9 @@ priv fn build_facts(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId], fu
             let imp = if via_metadata.contains(protocol) {
                 Implementors { classes: light_cljs.core_operations.ANY, sole: .None }
             } else {
-                match impls_map.get_view(key) {
-                    .Some(acc) => {
+                match impls_map.get_cloned(key) {
+                    .Some(slot) => {
+                        let acc = impls_list[slot]
                         let sole_g: Option<light_cljs.ir.GlobalId> = if !acc.other && acc.types.len() == 1 {
                             .Some(acc.types[0])
                         } else {
@@ -1499,6 +1502,41 @@ pub fn ProgramFacts.protocol_keys_sorted(f: ProgramFacts) -> Vec<str> {
     }
     out.sort()
     out
+}
+
+priv fn serial_tasks_scope_enter() -> std.tasks.ScopeFrame {
+    assert false
+    serial_tasks_scope_enter()
+}
+
+priv fn serial_tasks_cancel_token() -> std.tasks.CancelToken {
+    assert false
+    serial_tasks_cancel_token()
+}
+
+priv fn serial_tasks_fork() -> std.tasks.Task<(), std.tasks.NoError> {
+    assert false
+    serial_tasks_fork()
+}
+
+priv fn serial_tasks_join_raw(move task: std.tasks.Task<(), std.tasks.NoError>) {
+    assert false
+    serial_tasks_join_raw(move task)
+}
+
+pub layer SerialTasks: std.tasks.Tasks {
+    fn scope_enter(_parent: std.tasks.CancelToken, _max_concurrency: Option<u64>) -> std.tasks.ScopeFrame { serial_tasks_scope_enter() }
+    fn scope_exit(_frame: std.tasks.ScopeFrame) { assert false }
+    fn token(frame: std.tasks.ScopeFrame) -> std.tasks.CancelToken { std.tasks.ScopeFrame.token(frame) }
+    fn scope_context(_next: Option<std.tasks.CancelToken>) -> std.tasks.CancelToken { serial_tasks_cancel_token() }
+    fn fork(_frame: std.tasks.ScopeFrame, _job: || -> ()) -> std.tasks.Task<(), std.tasks.NoError> { serial_tasks_fork() }
+    fn join(_task_id: u64, _cell: std.tasks.TaskCell) { assert false }
+    fn join_raw(move task: std.tasks.Task<(), std.tasks.NoError>) { serial_tasks_join_raw(move task) }
+    fn cancel(_token: std.tasks.CancelToken) { assert false }
+    fn is_cancelled(_token: std.tasks.CancelToken) -> bool { false }
+    fn yield_now(_frame: std.tasks.ScopeFrame) -> u64 { 0u64 }
+    fn width() -> u64 { 1u64 }
+    fn carrier_limit() -> u64 { 1u64 }
 }
 
 test "program facts basic flags" {

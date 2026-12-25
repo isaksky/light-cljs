@@ -1086,11 +1086,14 @@ pub fn Emitter.method_function(
         if named {
             let ab = std.bytes.Bytes.new()
             for _ in 0..e.indent { ab.push_str("  ") }
-            ab.push_str("l${recv_loc.index} = this;\n")
+            ab.push_byte('l')
+            ab.push_u64(recv_loc.index)
+            ab.push_str(" = this;\n")
             e.insert_at(body_at, ab.view_of())
             if deferred {
                 let pb = std.bytes.Bytes.new()
-                pb.push_str("l${recv_loc.index}")
+                pb.push_byte('l')
+                pb.push_u64(recv_loc.index)
                 e.insert_at(params_at, pb.view_of())
             }
         }
@@ -1118,7 +1121,9 @@ priv fn Emitter.method_body(
     let explicit_recv = e.native_protocol_target == .Some(method.target)
     if explicit_recv {
         e.indentation()
-        e.output.push_str("const receiver${method.target.index} = ")
+        e.output.push_str("const receiver")
+        e.output.push_u64(method.target.index)
+        e.output.push_str(" = ")
         e.local(method.params[0])
         e.output.push_str(";\n")
     }
@@ -1134,7 +1139,11 @@ priv fn Emitter.method_body(
     } else if is_rr || is_tm {
         e.indentation()
         e.output.push_str(if field_reset { "let self${method.target.index} = " } else { "const self${method.target.index} = " })
-        if explicit_recv { e.output.push_str("receiver${method.target.index};\n") }
+        if explicit_recv {
+            e.output.push_str("receiver")
+            e.output.push_u64(method.target.index)
+            e.output.push_str(";\n")
+        }
         else { e.output.push_str("this;\n") }
         if !explicit_recv && !method.params.is_empty() {
             e.indentation()
@@ -1150,7 +1159,9 @@ priv fn Emitter.method_body(
     let prev_caps = e.captures.len()
     if cap_reset {
         e.indentation()
-        e.output.push_str("let captures${method.target.index} = {")
+        e.output.push_str("let captures")
+        e.output.push_u64(method.target.index)
+        e.output.push_str(" = {")
         for i in 0..method.captures.len() {
             let cap = method.captures[i]
             if i > 0 { e.output.push_str(", ") }
@@ -1185,7 +1196,9 @@ priv fn Emitter.method_body(
             let _ = e.self_aliases.pop() catch { std.NotFound { .. } => light_cljs.ir.RecurTargetId { index: 0 } }
             let ab = std.bytes.Bytes.new()
             for _ in 0..e.indent { ab.push_str("  ") }
-            ab.push_str("const self${method.target.index} = this;\n")
+            ab.push_str("const self")
+            ab.push_u64(method.target.index)
+            ab.push_str(" = this;\n")
             e.insert_at(start, ab.view_of())
         }
     }
@@ -1237,7 +1250,8 @@ pub fn Emitter.exit_operand_scope(mut e: Emitter, start: InsertPoint, outer_has:
     decl.push_str("let ")
     for i in 0..finished.declared {
         if i > 0 { decl.push_str(", ") }
-        decl.push_str("operand$i")
+        decl.push_str("operand")
+        decl.push_u64(i)
     }
     decl.push_str(";\n")
     e.insert_at(start, decl.view_of())
@@ -1294,7 +1308,8 @@ pub fn Emitter.return_open(mut e: Emitter) {
         if lift.is_local {
             e.local(light_cljs.ir.LocalId { index: lift.target })
         } else {
-            e.output.push_str("operand${lift.target}")
+            e.output.push_str("operand")
+            e.output.push_u64(lift.target)
         }
         e.output.push_str(" = ")
         return
@@ -1304,7 +1319,8 @@ pub fn Emitter.return_open(mut e: Emitter) {
 
 pub fn Emitter.return_close(mut e: Emitter) {
     if e.has_operands && e.operands.has_lift {
-        e.output.push_str("; break recur_${e.operands.lift.label}")
+        e.output.push_str("; break recur_")
+        e.output.push_u64(e.operands.lift.label)
         return
     }
     if e.boxed_return { e.output.push_byte(']') }
@@ -1435,7 +1451,10 @@ pub fn Emitter.named_dispatcher(
     let any_async = for i in 0..methods.len() { if methods[i].asynchronous { break true } } else { false }
     if any_async { e.output.push_str("async ") }
     e.output.push_str("function")
-    if name is .Some(n) { e.output.push_str(" l${n.index}") }
+    if name is .Some(n) {
+        e.output.push_str(" l")
+        e.output.push_u64(n.index)
+    }
     e.output.push_byte('(')
     let count: u64 = if macro_function {
         1

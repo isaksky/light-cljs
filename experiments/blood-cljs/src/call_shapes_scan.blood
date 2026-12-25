@@ -423,6 +423,12 @@ priv fn clone_expr_id_vec(src: [light_cljs.ir.ExprId]) -> Vec<light_cljs.ir.Expr
     out
 }
 
+priv fn clone_global_id_vec(src: [light_cljs.ir.GlobalId]) -> Vec<light_cljs.ir.GlobalId> {
+    let out: Vec<light_cljs.ir.GlobalId> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
 priv fn clone_cb_vec(src: [CallbackSite]) -> Vec<CallbackSite> {
     let out: Vec<CallbackSite> = Vec.with_capacity(src.len())
     for i in 0..src.len() { out.push(src[i]) }
@@ -439,56 +445,17 @@ priv fn global_calls_of(resolved: [ResolvedCall], g_len: u64) -> Vec<Vec<light_c
     out
 }
 
-pub fn Scan.new_serial(prog: light_cljs.ir.Program, ops: [light_cljs.core_operations.Operation], exports: [light_cljs.ir.GlobalId], mode: ScanMode) -> Scan {
-    let count = prog.exprs.len()
+priv fn build_scan_from_order(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId],
+    mode: ScanMode,
+    move parent: Vec<u32>,
+    move order: Vec<u32>,
+    top: [bool]
+) -> Scan {
     let track_callbacks = mode == .Closed
     let track_inferred = mode == .Full
-
-    let parent: Vec<u32> = Vec.with_capacity(count)
-    for _ in 0..count { parent.push(NO_PARENT) }
-    let order: Vec<u32> = Vec.with_capacity(count)
-    let visited = light_cljs.bitset.BitSet.new(count)
-    if count > 0 {
-        let _ = visited.set(prog.root.index)
-        let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
-        let children_buf: Vec<light_cljs.ir.ExprId> = []
-        while pending.len() > 0 {
-            let id = pending.pop() catch { std.NotFound { .. } => break }
-            order.push(id.index.to_u32())
-            children_buf.clear()
-            light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
-            for ci in 0..children_buf.len() {
-                let child = children_buf[ci]
-                let prev = parent[child.index]
-                parent[child.index] = if prev == NO_PARENT {
-                    id.index.to_u32()
-                } else {
-                    MULTI_PARENT
-                }
-                if !visited.set(child.index) {
-                    pending.push(child)
-                }
-            }
-        }
-    }
-
-    let top: Vec<bool> = Vec.with_capacity(count)
-    for _ in 0..count { top.push(false) }
-    if count > 0 {
-        let forms: Vec<light_cljs.ir.ExprId> = [prog.root]
-        while forms.len() > 0 {
-            let id = forms.pop() catch { std.NotFound { .. } => break }
-            match prog.exprs[id.index].kind {
-                .Do(items) => {
-                    for ii in 0..items.len() {
-                        forms.push(items[ii])
-                    }
-                }
-                _ => top[id.index] = true
-            }
-        }
-    }
-
     let g_len = prog.globals.len()
     let l_len = prog.locals.len()
     let definitions: Vec<u32> = Vec.with_capacity(g_len)
@@ -524,7 +491,6 @@ pub fn Scan.new_serial(prog: light_cljs.ir.Program, ops: [light_cljs.core_operat
 
     let sites: Vec<CallSite> = []
     let inferred_sites: Vec<light_cljs.ir.ExprId> = []
-    let g_buf: Vec<light_cljs.ir.GlobalId> = []
 
     for oi in 0..order.len() {
         let id = light_cljs.ir.ExprId { index: order[oi].to_u64() }
@@ -642,13 +608,17 @@ pub fn Scan.new_serial(prog: light_cljs.ir.Program, ops: [light_cljs.core_operat
                     _ => ()
                 }
             }
-            _ => {
-                g_buf.clear()
-                light_cljs.ir.push_globals(kind, mut g_buf)
-                for gi in 0..g_buf.len() {
-                    fixed[g_buf[gi].index] = false
-                }
+            .DefProtocol { global, methods, .. } => {
+                fixed[global.index] = false
+                for mi in 0..methods.len() { fixed[methods[mi].global.index] = false }
             }
+            .DefType { global, layout, .. } => {
+                fixed[global.index] = false
+                let lv = layout.view()
+                if lv.constructor is .Some(c) { fixed[c.index] = false }
+                if lv.map_constructor is .Some(mc) { fixed[mc.index] = false }
+            }
+            _ => ()
         }
     }
 
@@ -846,6 +816,198 @@ pub fn Scan.new_serial(prog: light_cljs.ir.Program, ops: [light_cljs.core_operat
         sole_definitions,
         top_definitions
     }
+}
+
+pub fn Scan.new_serial(prog: light_cljs.ir.Program, ops: [light_cljs.core_operations.Operation], exports: [light_cljs.ir.GlobalId], mode: ScanMode) -> Scan {
+    let count = prog.exprs.len()
+    let parent: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count { parent.push(NO_PARENT) }
+    let order: Vec<u32> = Vec.with_capacity(count)
+    let visited = light_cljs.bitset.BitSet.new(count)
+    if count > 0 {
+        let _ = visited.set(prog.root.index)
+        let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
+        let children_buf: Vec<light_cljs.ir.ExprId> = []
+        while pending.len() > 0 {
+            let id = pending.pop() catch { std.NotFound { .. } => break }
+            order.push(id.index.to_u32())
+            children_buf.clear()
+            light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+            for ci in 0..children_buf.len() {
+                let child = children_buf[ci]
+                let prev = parent[child.index]
+                parent[child.index] = if prev == NO_PARENT {
+                    id.index.to_u32()
+                } else {
+                    MULTI_PARENT
+                }
+                if !visited.set(child.index) {
+                    pending.push(child)
+                }
+            }
+        }
+    }
+
+    let top: Vec<bool> = Vec.with_capacity(count)
+    for _ in 0..count { top.push(false) }
+    if count > 0 {
+        let forms: Vec<light_cljs.ir.ExprId> = [prog.root]
+        while forms.len() > 0 {
+            let id = forms.pop() catch { std.NotFound { .. } => break }
+            match prog.exprs[id.index].kind {
+                .Do(items) => {
+                    for ii in 0..items.len() {
+                        forms.push(items[ii])
+                    }
+                }
+                _ => top[id.index] = true
+            }
+        }
+    }
+
+    build_scan_from_order(prog, ops, exports, mode, move parent, move order, top.view_of())
+}
+
+pub fn Scan.new_with_slots(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId],
+    mode: ScanMode,
+    slots: light_cljs.scheduler.Slots
+) -> Scan needs { std.tasks.Tasks } {
+    let count = prog.exprs.len()
+    if slots.count <= 1 || count < 1048576 {
+        return Scan.new_serial(prog, ops, exports, mode)
+    }
+    let spine_dos: Vec<(u64, u32)> = []
+    let top_forms: Vec<light_cljs.ir.ExprId> = []
+    let spine_parent: Vec<u32> = Vec.with_capacity(count)
+    let top: Vec<bool> = Vec.with_capacity(count)
+    for _ in 0..count {
+        spine_parent.push(NO_PARENT)
+        top.push(false)
+    }
+    let spine_seen = light_cljs.bitset.BitSet.new(count)
+    let _ = spine_seen.set(prog.root.index)
+    let stack: Vec<light_cljs.ir.ExprId> = [prog.root]
+    while stack.len() > 0 {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        if prog.exprs[id.index].kind is .Do(items) {
+            spine_dos.push((top_forms.len(), id.index.to_u32()))
+            for ci in 0..items.len() {
+                let child = items[ci]
+                let prev = spine_parent[child.index]
+                spine_parent[child.index] = if prev == NO_PARENT { id.index.to_u32() } else { MULTI_PARENT }
+                if spine_seen.set(child.index) {
+                    return Scan.new_serial(prog, ops, exports, mode)
+                }
+                stack.push(child)
+            }
+        } else {
+            top[id.index] = true
+            top_forms.push(id)
+        }
+    }
+    if top_forms.len() < 2 {
+        return Scan.new_serial(prog, ops, exports, mode)
+    }
+
+    let num_slices = slots.count * 2
+    if num_slices > top_forms.len() { num_slices = top_forms.len() }
+    let chunk = (top_forms.len() + num_slices - 1) / num_slices
+    let actual = (top_forms.len() + chunk - 1) / chunk
+    let slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > top_forms.len() { en = top_forms.len() }
+        let visited = light_cljs.bitset.BitSet.new(count)
+        let multi_par = light_cljs.bitset.BitSet.new(count)
+        let nodes: Vec<(u32, u32)> = []
+        let form_starts: Vec<u32> = Vec.with_capacity(en - st)
+        let pending: Vec<(light_cljs.ir.ExprId, u32)> = []
+        let children_buf: Vec<light_cljs.ir.ExprId> = []
+        let touched_spine = false
+        for fi in st..en {
+            form_starts.push(nodes.len().to_u32())
+            let form = top_forms[fi]
+            if visited.set(form.index) {
+                let _ = multi_par.set(form.index)
+                continue
+            }
+            pending.push((form, spine_parent[form.index]))
+            while pending.len() > 0 {
+                let (id, par_raw) = pending.pop() catch { std.NotFound { .. } => break }
+                nodes.push((id.index.to_u32(), par_raw))
+                children_buf.clear()
+                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                for ci in 0..children_buf.len() {
+                    let child = children_buf[ci]
+                    if spine_seen.contains(child.index) {
+                        touched_spine = true
+                        break
+                    }
+                    if visited.set(child.index) {
+                        let _ = multi_par.set(child.index)
+                    } else {
+                        pending.push((child, id.index.to_u32()))
+                    }
+                }
+                if touched_spine { break }
+            }
+            if touched_spine { break }
+        }
+        (touched_spine, move visited, move multi_par, move nodes, move form_starts)
+    }
+
+    let global_visited = spine_seen.clone_bits()
+    let overlaps = false
+    for sidx in 0..slices.len() {
+        if slices[sidx].0 {
+            overlaps = true
+            break
+        }
+        let wlen = slices[sidx].1.words.len()
+        for wi in 0..wlen {
+            if (global_visited.words[wi] & slices[sidx].1.words[wi]) != 0 {
+                overlaps = true
+                break
+            }
+        }
+        if overlaps { break }
+        let _ = global_visited.union_with(slices[sidx].1)
+    }
+    if overlaps {
+        return Scan.new_serial(prog, ops, exports, mode)
+    }
+
+    let parent = move spine_parent
+    let order: Vec<u32> = Vec.with_capacity(count)
+    let sp_idx: u64 = 0
+    let fidx: u64 = 0
+    for sidx in 0..slices.len() {
+        let nodes = slices[sidx].3
+        let starts = slices[sidx].4
+        let multi_par = slices[sidx].2
+        for local_f in 0..starts.len() {
+            while sp_idx < spine_dos.len() && spine_dos[sp_idx].0 == fidx {
+                order.push(spine_dos[sp_idx].1)
+                sp_idx += 1
+            }
+            let n_st = starts[local_f].to_u64()
+            let n_en = if local_f + 1 < starts.len() { starts[local_f + 1].to_u64() } else { nodes.len() }
+            for ni in n_st..n_en {
+                let (id_u, par_u) = nodes[ni]
+                order.push(id_u)
+                parent[id_u.to_u64()] = if multi_par.contains(id_u.to_u64()) { MULTI_PARENT } else { par_u }
+            }
+            fidx += 1
+        }
+    }
+    while sp_idx < spine_dos.len() {
+        order.push(spine_dos[sp_idx].1)
+        sp_idx += 1
+    }
+    build_scan_from_order(prog, ops, exports, mode, move parent, move order, top.view_of())
 }
 
 priv fn check_proto_str(s: str) -> (bool, bool, bool) {
@@ -1102,7 +1264,8 @@ priv fn finish_protocol_methods(
         open.push(is_open)
     }
 
-    let prefixes: Map<str, Vec<light_cljs.ir.GlobalId>> = Map.new()
+    let prefixes: Map<str, u64> = Map.new()
+    let prefix_lists: Vec<Vec<light_cljs.ir.GlobalId>> = []
     for g in 0..g_len {
         if declared_owner[g] is .Some((def_idx, mi)) {
             if prog.exprs[def_idx].kind is .DefProtocol { methods, .. } {
@@ -1110,30 +1273,37 @@ priv fn finish_protocol_methods(
                 let stem = light_cljs.analyzer.protocol_slot_stem(m.key, 1)
                 let prefix_v: view str = stem[..(stem.len() - 1)]
                 let prefix = prefix_v.to_owned()
-                match prefixes.get_view(prefix) {
-                    .Some(_) => {
-                        let existing = prefixes.get(prefix) catch { std.NotFound { .. } => [] }
-                        existing.push(m.global)
-                        prefixes.insert(prefix, move existing)
+                match prefixes.get_cloned(prefix) {
+                    .Some(slot) => {
+                        prefix_lists[slot].push(m.global)
                     }
-                    .None => prefixes.insert(prefix, [m.global])
+                    .None => {
+                        let slot = prefix_lists.len()
+                        prefix_lists.push([m.global])
+                        prefixes.insert(prefix, slot)
+                    }
                 }
+            }
+        }
+    }
+
+    for pi in 0..prefix_lists.len() {
+        let gs = prefix_lists[pi]
+        if gs.len() > 1 {
+            for gi in 0..gs.len() {
+                open[gs[gi].index] = true
             }
         }
     }
 
     let pkeys = prefixes.keys_view()
-    for pi in 0..pkeys.len() {
-        if prefixes.get_view(pkeys[pi]) is .Some(gs) {
-            if gs.len() > 1 {
-                for gi in 0..gs.len() {
-                    open[gs[gi].index] = true
-                }
+    if proto_arity_candidates.len() > 0 {
+        let flat_prefixes: Map<str, Vec<light_cljs.ir.GlobalId>> = Map.new()
+        for pi in 0..pkeys.len() {
+            if prefixes.get_cloned(pkeys[pi]) is .Some(slot) {
+                flat_prefixes.insert(pkeys[pi].clone(), clone_global_id_vec(prefix_lists[slot]))
             }
         }
-    }
-
-    if proto_arity_candidates.len() > 0 {
         let lengths: Vec<u64> = Vec.with_capacity(pkeys.len())
         for pi in 0..pkeys.len() {
             lengths.push(pkeys[pi].len())
@@ -1152,21 +1322,21 @@ priv fn finish_protocol_methods(
                 | .MethodCall { method: name, .. }
                 | .QualifiedMethod { method: .Some(name), .. } => {
                     if name.contains("$$arity$$") {
-                        open_slots_in_text(name, dedup_lens, prefixes, mut open)
+                        open_slots_in_text(name, dedup_lens, flat_prefixes, mut open)
                     }
                 }
                 .JsGlobal(jg) => {
                     let path = prog.js_globals[jg.index].path
                     for pi in 0..path.len() {
                         if path[pi].contains("$$arity$$") {
-                            open_slots_in_text(path[pi], dedup_lens, prefixes, mut open)
+                            open_slots_in_text(path[pi], dedup_lens, flat_prefixes, mut open)
                         }
                     }
                 }
                 .JsTemplate { segments, .. } => {
                     for si in 0..segments.len() {
                         if segments[si].contains("$$arity$$") {
-                            open_slots_in_text(segments[si], dedup_lens, prefixes, mut open)
+                            open_slots_in_text(segments[si], dedup_lens, flat_prefixes, mut open)
                         }
                     }
                 }
@@ -1175,7 +1345,7 @@ priv fn finish_protocol_methods(
                     let b_arity: [u8] = "$$arity$$"
                     if light_cljs.ir.contains_utf16_ascii(units, b_arity) {
                         let s = light_cljs.ir.utf16_to_lossy_str(units)
-                        open_slots_in_text(s, dedup_lens, prefixes, mut open)
+                        open_slots_in_text(s, dedup_lens, flat_prefixes, mut open)
                     }
                 }
                 _ => ()
@@ -1307,18 +1477,23 @@ priv fn finish_closed_atoms(
     }
 }
 
-pub fn closed_functions(prog: light_cljs.ir.Program, ops: [light_cljs.core_operations.Operation], exports: [light_cljs.ir.GlobalId]) -> ClosedFunctions {
-    let scan = Scan.new_serial(prog, ops, exports, .Closed)
+pub fn closed_functions_with_slots(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId],
+    slots: light_cljs.scheduler.Slots
+) -> ClosedFunctions needs { std.tasks.Tasks } {
+    let scan = Scan.new_with_slots(prog, ops, exports, .Closed, slots)
     let count = prog.exprs.len()
     let functions: Vec<bool> = Vec.with_capacity(count)
-    let slots: Vec<u32> = Vec.with_capacity(count)
+    let call_slots: Vec<u32> = Vec.with_capacity(count)
     for _ in 0..count {
         functions.push(false)
-        slots.push(NONE_U32)
+        call_slots.push(NONE_U32)
     }
     let closed = ClosedFunctions {
         functions,
-        slots,
+        slots: call_slots,
         calls: [],
         callback_slots: [],
         callbacks_list: [],
@@ -1497,6 +1672,12 @@ pub fn closed_functions(prog: light_cljs.ir.Program, ops: [light_cljs.core_opera
         closed.callback_slots = move cb_slots
     }
     closed
+}
+
+pub fn closed_functions(prog: light_cljs.ir.Program, ops: [light_cljs.core_operations.Operation], exports: [light_cljs.ir.GlobalId]) -> ClosedFunctions {
+    provide { light_cljs.program_facts.SerialTasks } {
+        closed_functions_with_slots(prog, ops, exports, light_cljs.scheduler.SLOTS_ONE)
+    }
 }
 
 test "closed functions basic" {

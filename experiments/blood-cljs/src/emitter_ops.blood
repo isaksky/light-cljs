@@ -960,8 +960,7 @@ priv fn Emitter.lowered_core_call_rare(
         }
         .WithMeta => {
             if n == 2 && e.non_function_with_meta(prog, app, args[0]) {
-                let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("collectionWithMeta", .None), e.site, .Call)
-                e.output.push_str(text)
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("collectionWithMeta", .None), .Call)
                 e.output.push_byte('(')
                 e.value(prog, manifest, app, shared, fns, args[0])
                 e.output.push_str(", ")
@@ -973,8 +972,7 @@ priv fn Emitter.lowered_core_call_rare(
         }
         .Vec => {
             if n == 1 && e.direct_vec(app) {
-                let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("vecDirect", .None), e.site, .Call)
-                e.output.push_str(text)
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("vecDirect", .None), .Call)
                 e.output.push_byte('(')
                 e.value(prog, manifest, app, shared, fns, args[0])
                 e.output.push_byte(')')
@@ -984,8 +982,7 @@ priv fn Emitter.lowered_core_call_rare(
         }
         .Filter => {
             if n == 2 && e.has_direct && !e.keeps_full_filter {
-                let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("filterSeq", .None), e.site, .Call)
-                e.output.push_str(text)
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("filterSeq", .None), .Call)
                 e.output.push_byte('(')
                 e.value(prog, manifest, app, shared, fns, args[0])
                 e.output.push_str(", ")
@@ -997,8 +994,7 @@ priv fn Emitter.lowered_core_call_rare(
         }
         .Remove => {
             if n == 2 && e.has_direct && !e.keeps_full_remove {
-                let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("removeSeq", .None), e.site, .Call)
-                e.output.push_str(text)
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("removeSeq", .None), .Call)
                 e.output.push_byte('(')
                 e.value(prog, manifest, app, shared, fns, args[0])
                 e.output.push_str(", ")
@@ -1025,8 +1021,7 @@ priv fn Emitter.lowered_core_call_rare(
                             _ => ""
                         }
                         if !entry.is_empty() {
-                            let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(entry, .None), e.site, .Call)
-                            e.output.push_str(text)
+                            e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(entry, .None), .Call)
                             e.output.push_byte('(')
                             e.value(prog, manifest, app, shared, fns, args[1])
                             e.output.push_byte(')')
@@ -1083,8 +1078,8 @@ priv fn Emitter.site_call(
         _ => ""
     }
     if entry.is_empty() { return false }
-    let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(entry, .None), e.site, .Call)
-    e.output.push_str("$text(")
+    e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(entry, .None), .Call)
+    e.output.push_byte('(')
     e.arguments(prog, manifest, app, shared, fns, args)
     e.output.push_byte(')')
     true
@@ -1128,8 +1123,8 @@ priv fn Emitter.str_call(
             e.value(prog, manifest, app, shared, fns, args[i])
             e.output.push_str("}`")
         } else {
-            let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("strOne", .None), e.site, .Call)
-            e.output.push_str("$text(")
+            e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("strOne", .None), .Call)
+            e.output.push_byte('(')
             e.value(prog, manifest, app, shared, fns, args[i])
             e.output.push_byte(')')
         }

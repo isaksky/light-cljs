@@ -1116,11 +1116,14 @@ pub fn Emitter.constant_reference(mut e: Emitter, number: u64) {
     if e.has_chunks {
         e.chunks.read_constant(number, e.site)
     }
-    let call_suffix = if e.constants.is_lazy[number] { "()" } else { "" }
-    match e.constants.slice_id {
-        .Some(sid) => e.output.push_str("k${sid}_$number$call_suffix")
-        .None => e.output.push_str("k$number$call_suffix")
+    let is_lazy = e.constants.is_lazy[number]
+    e.output.push_byte('k')
+    if e.constants.slice_id is .Some(sid) {
+        e.output.push_u64(sid)
+        e.output.push_byte('_')
     }
+    e.output.push_u64(number)
+    if is_lazy { e.output.push_str("()") }
 }
 
 pub fn Emitter.construct_named(
@@ -1336,7 +1339,9 @@ pub fn Emitter.constant_part(
                     }
                     e.construct_parts(prog, manifest, app, ctor, parts.view_of(), inline_hash)
                     if wrapped_hash is .Some(h) {
-                        e.output.push_str(", $h)")
+                        e.output.push_str(", ")
+                        e.output.push_i64(h.to_i64())
+                        e.output.push_byte(')')
                     }
                     e.finish_constant_entry(move key, is_lazy, move ce_out, ce_marks, ce_has, move ce_ops)
                 }
@@ -1395,8 +1400,8 @@ priv fn Emitter.shaped_map(
     }
     if !e.constants.hashes.distinct(keys.view_of()) { return false }
     if n <= 8 {
-        let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("arrayMapOfLiteral", .None), e.site, .Call)
-        e.output.push_str("$text([")
+        e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("arrayMapOfLiteral", .None), .Call)
+        e.output.push_str("([")
         for i in 0..n {
             if i > 0 { e.output.push_str(", ") }
             e.emit_part(prog, manifest, app, keys[i])

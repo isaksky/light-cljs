@@ -274,18 +274,19 @@ priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
     cmp_u64(ab.len(), bb.len())
 }
 
-pub fn ChunkedOutput.new(
+pub fn ChunkedOutput.from_owned(
     prog: light_cljs.ir.Program
     plan: ChunkPlan
-    emitted: [EmittedChunkFile]
+    move emitted: Vec<EmittedChunkFile>
 ) -> ChunkedOutput {
     let files: Vec<ChunkFile> = Vec.with_capacity(plan.chunks.len())
     for cid in 0..plan.chunks.len() {
         let ch = plan.chunks[cid]
-        let em = emitted[cid]
-        let imports: Vec<str> = Vec.with_capacity(em.imports.len())
-        for i in 0..em.imports.len() {
-            imports.push(plan.chunks[em.imports[i].index].name.clone())
+        let em_src = std.mem.replace(mut emitted[cid].source, "")
+        let em_imps = std.mem.replace(mut emitted[cid].imports, [])
+        let imports: Vec<str> = Vec.with_capacity(em_imps.len())
+        for i in 0..em_imps.len() {
+            imports.push(plan.chunks[em_imps[i].index].name.clone())
         }
         let namespaces: Vec<str> = Vec.with_capacity(ch.namespaces.len())
         for i in 0..ch.namespaces.len() {
@@ -326,7 +327,7 @@ pub fn ChunkedOutput.new(
         }
         files.push(ChunkFile {
             name: ch.name.clone()
-            source: em.source.clone()
+            source: move em_src
             imports
             namespaces
             definitions
@@ -335,6 +336,20 @@ pub fn ChunkedOutput.new(
         })
     }
     ChunkedOutput { files }
+}
+
+pub fn ChunkedOutput.new(
+    prog: light_cljs.ir.Program
+    plan: ChunkPlan
+    emitted: [EmittedChunkFile]
+) -> ChunkedOutput {
+    let owned: Vec<EmittedChunkFile> = Vec.with_capacity(emitted.len())
+    for i in 0..emitted.len() {
+        let imps: Vec<ChunkId> = Vec.with_capacity(emitted[i].imports.len())
+        for j in 0..emitted[i].imports.len() { imps.push(emitted[i].imports[j]) }
+        owned.push(EmittedChunkFile { source: emitted[i].source.clone(), imports: move imps })
+    }
+    ChunkedOutput.from_owned(prog, plan, move owned)
 }
 
 priv fn push_json_str_list(mut out: std.bytes.Bytes, items: [str]) {
@@ -381,7 +396,7 @@ pub fn ChunkedOutput.manifest(co: ChunkedOutput) -> str {
         out.push_byte('}')
     }
     out.push_str("\n  ]\n}\n")
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 pub fn ChunkPlan.target_chunk(plan: ChunkPlan, prog: light_cljs.ir.Program, target: light_cljs.ir.LazyTargetId) -> ChunkId {
@@ -1159,7 +1174,7 @@ pub fn chunk_name(roots_in: [str]) -> str {
         if i > 0 { jb.push_byte('+') }
         jb.push_str(roots[i])
     }
-    let joined = jb.to_str() ?? ""
+    let joined = std.bytes.Bytes.into_str(move jb) ?? ""
     let name = "$joined.js"
     if roots.len() > 1 && name.len() > MAX_NAME_LENGTH {
         let h = fnv1a(joined)
@@ -1172,7 +1187,7 @@ pub fn chunk_name(roots_in: [str]) -> str {
             if shift >= 4 { shift -= 4 }
         }
         hb.push_str(".js")
-        hb.to_str() ?? ""
+        std.bytes.Bytes.into_str(move hb) ?? ""
     } else {
         name
     }
@@ -1213,16 +1228,16 @@ test "chunks_are_named_by_their_roots_and_long_names_by_a_hash" {
     let long_b = std.bytes.Bytes.new()
     long_b.push_str("app.")
     for _ in 0..90 { long_b.push_byte('x') }
-    let long_s = long_b.to_str() ?? ""
+    let long_s = std.bytes.Bytes.into_str(move long_b) ?? ""
     assert chunk_name([long_s.clone()]) == "$long_s.js"
     let ab = std.bytes.Bytes.new()
     ab.push_str("a.")
     for _ in 0..36 { ab.push_byte('x') }
-    let a_s = ab.to_str() ?? ""
+    let a_s = std.bytes.Bytes.into_str(move ab) ?? ""
     let bb = std.bytes.Bytes.new()
     bb.push_str("b.")
     for _ in 0..36 { bb.push_byte('y') }
-    let b_s = bb.to_str() ?? ""
+    let b_s = std.bytes.Bytes.into_str(move bb) ?? ""
     assert chunk_name([b_s.clone(), a_s.clone()]).len() == MAX_NAME_LENGTH
     let longer = "${b_s}z"
     let n1 = chunk_name([longer.clone(), a_s.clone()])

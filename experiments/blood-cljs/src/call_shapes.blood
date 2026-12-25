@@ -551,25 +551,26 @@ priv fn populate_resolved(
     }
 }
 
-pub fn analyze_with_inference(
+pub fn analyze_with_inference_with_slots(
     prog: light_cljs.ir.Program,
     ops: [light_cljs.core_operations.Operation],
     inf: light_cljs.inference.Inference,
-    exports: [light_cljs.ir.GlobalId]
-) -> CallShapes {
-    let scan = light_cljs.call_shapes_scan.Scan.new_serial(prog, ops, exports, .Full)
+    exports: [light_cljs.ir.GlobalId],
+    slots: light_cljs.scheduler.Slots
+) -> CallShapes needs { std.tasks.Tasks } {
+    let scan = light_cljs.call_shapes_scan.Scan.new_with_slots(prog, ops, exports, .Full, slots)
     let (locals_map, local_functions_list, local_calls) = local_functions_new(prog, scan)
     let count = prog.exprs.len()
     let (entry_offsets, selected) = build_entry_tables(prog, scan.functions)
-    let slots: Vec<u32> = Vec.with_capacity(count)
+    let call_slots: Vec<u32> = Vec.with_capacity(count)
     let by_body: Vec<Option<bool>> = Vec.with_capacity(count)
     for _ in 0..count {
-        slots.push(NONE_U32)
+        call_slots.push(NONE_U32)
         by_body.push(.None)
     }
     let direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)> = []
-    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut slots, mut direct_calls_list, mut by_body, scan.resolved)
-    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut slots, mut direct_calls_list, mut by_body, scan.name_resolved)
+    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut call_slots, mut direct_calls_list, mut by_body, scan.resolved)
+    populate_resolved(prog, scan.functions, entry_offsets, mut selected, mut call_slots, mut direct_calls_list, mut by_body, scan.name_resolved)
     for ci in 0..local_calls.len() {
         let lc = local_calls[ci]
         let lf = local_functions_list[lc.fn_idx.to_u64()]
@@ -578,11 +579,11 @@ pub fn analyze_with_inference(
             .Scoped | .Unused => .Scoped { local: lf.local, method: lc.method }
         }
         let d = receiver_direct(prog, mut by_body, lf.function, lc.method, .Some(entry))
-        insert_direct(mut slots, mut direct_calls_list, lc.call, move d)
+        insert_direct(mut call_slots, mut direct_calls_list, lc.call, move d)
     }
     for si in 0..scan.inferred_sites.len() {
         let call_id = scan.inferred_sites[si]
-        if slots[call_id.index] != NONE_U32 { continue }
+        if call_slots[call_id.index] != NONE_U32 { continue }
         let .Some(function) = inf.callee(prog, call_id) else { continue }
         let .Call { callee, .. } = prog.exprs[call_id.index].kind else { continue }
         if inf.ty(callee) == light_cljs.core_operations.FN
@@ -590,19 +591,30 @@ pub fn analyze_with_inference(
             && !prog.macro_functions.contains(function)
         {
             let d = receiver_direct(prog, mut by_body, function, 0, .None)
-            insert_direct(mut slots, mut direct_calls_list, call_id, move d)
+            insert_direct(mut call_slots, mut direct_calls_list, call_id, move d)
         }
     }
     CallShapes {
         functions: move scan.functions,
         closed_bits: move scan.closed,
-        slots,
+        slots: call_slots,
         direct_calls_list,
         locals_map,
         local_functions_list,
         entry_offsets,
         selected,
         once: move scan.top_definitions
+    }
+}
+
+pub fn analyze_with_inference(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    inf: light_cljs.inference.Inference,
+    exports: [light_cljs.ir.GlobalId]
+) -> CallShapes {
+    provide { light_cljs.program_facts.SerialTasks } {
+        analyze_with_inference_with_slots(prog, ops, inf, exports, light_cljs.scheduler.SLOTS_ONE)
     }
 }
 
@@ -636,15 +648,16 @@ pub fn analyze_without_inference(
     }
 }
 
-pub fn analyze_for_inlining(
+pub fn analyze_for_inlining_with_slots(
     prog: light_cljs.ir.Program,
     ops: [light_cljs.core_operations.Operation],
-    exports: [light_cljs.ir.GlobalId]
-) -> CallShapes {
-    let scan = light_cljs.call_shapes_scan.Scan.new_serial(prog, ops, exports, .Inlining)
+    exports: [light_cljs.ir.GlobalId],
+    slots: light_cljs.scheduler.Slots
+) -> CallShapes needs { std.tasks.Tasks } {
+    let scan = light_cljs.call_shapes_scan.Scan.new_with_slots(prog, ops, exports, .Inlining, slots)
     let count = prog.exprs.len()
-    let slots: Vec<u32> = Vec.with_capacity(count)
-    for _ in 0..count { slots.push(NONE_U32) }
+    let call_slots: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count { call_slots.push(NONE_U32) }
     let direct_calls_list: Vec<(light_cljs.ir.ExprId, light_cljs.call_shapes_scan.DirectCall)> = Vec.with_capacity(scan.resolved.len() + scan.name_resolved.len())
     for i in 0..scan.resolved.len() {
         let rc = scan.resolved[i]
@@ -653,7 +666,7 @@ pub fn analyze_for_inlining(
             .None => continue
         }
         let d = light_cljs.call_shapes_scan.DirectCall { function, method: rc.method, entry: .None, rest: .None, receiver: false }
-        insert_direct(mut slots, mut direct_calls_list, rc.call, move d)
+        insert_direct(mut call_slots, mut direct_calls_list, rc.call, move d)
     }
     for i in 0..scan.name_resolved.len() {
         let rc = scan.name_resolved[i]
@@ -662,18 +675,28 @@ pub fn analyze_for_inlining(
             .None => continue
         }
         let d = light_cljs.call_shapes_scan.DirectCall { function, method: rc.method, entry: .None, rest: .None, receiver: false }
-        insert_direct(mut slots, mut direct_calls_list, rc.call, move d)
+        insert_direct(mut call_slots, mut direct_calls_list, rc.call, move d)
     }
     CallShapes {
         functions: move scan.functions,
         closed_bits: move scan.closed,
-        slots,
+        slots: call_slots,
         direct_calls_list,
         locals_map: [],
         local_functions_list: [],
         entry_offsets: [],
         selected: [],
         once: []
+    }
+}
+
+pub fn analyze_for_inlining(
+    prog: light_cljs.ir.Program,
+    ops: [light_cljs.core_operations.Operation],
+    exports: [light_cljs.ir.GlobalId]
+) -> CallShapes {
+    provide { light_cljs.program_facts.SerialTasks } {
+        analyze_for_inlining_with_slots(prog, ops, exports, light_cljs.scheduler.SLOTS_ONE)
     }
 }
 

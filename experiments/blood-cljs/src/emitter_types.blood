@@ -506,31 +506,48 @@ pub fn constant_nodes_fn(
     } else if EmptyCollection.of(kind) is .Some(empty) {
         if !str_bsearch(replaced, empty.core_type()) { .Some(1) } else { .None }
     } else {
-        match composite_of(prog, kind) {
-            .Some((.CheckedSet, _)) | .None => .None
-            .Some((.WithMeta, items)) => {
-                if str_bsearch(replaced, "withMeta") {
+        match kind {
+            .Vector(items) | .List(items) | .Map(items) | .LiteralMap(items) | .LiteralSet(items) => {
+                sum_child_nodes(prog, replaced, mut classes, items.view_of())
+            }
+            .Set(items) => {
+                let all_scalar = for i in 0..items.len() {
+                    if !scalar_constant(prog.exprs[items[i].index].kind) { break false }
+                } else { true }
+                if all_scalar {
+                    sum_child_nodes(prog, replaced, mut classes, items.view_of())
+                } else {
+                    .None
+                }
+            }
+            .WithMeta { value, metadata } => {
+                let is_quoted_js = match prog.exprs[value.index].kind {
+                    .ReaderLiteral { kind: k, quoted: q, .. } => q && (k == .JsArray || k == .JsObject)
+                    _ => false
+                }
+                if is_quoted_js || str_bsearch(replaced, "withMeta") {
                     .None
                 } else {
-                    let ok_val = match prog.exprs[items[0].index].kind {
+                    let ok_val = match prog.exprs[value.index].kind {
                         .Vector(_) | .List(_) | .Map(_) | .Set(_) | .LiteralMap(_) | .LiteralSet(_) | .Symbol(_) | .WithMeta { .. } => true
                         _ => false
                     }
                     if !ok_val {
                         .None
                     } else {
-                        sum_child_nodes(prog, replaced, mut classes, items.view_of())
+                        let pair: [light_cljs.ir.ExprId; 2] = [value, metadata]
+                        sum_child_nodes(prog, replaced, mut classes, pair)
                     }
                 }
             }
-            .Some((.Uuid, items)) => {
-                if str_bsearch(replaced, "uuid") {
-                    .None
-                } else {
+            .ReaderLiteral { kind: k, items, .. } => {
+                if k == .Uuid && !str_bsearch(replaced, "uuid") {
                     sum_child_nodes(prog, replaced, mut classes, items.view_of())
+                } else {
+                    .None
                 }
             }
-            .Some((_, items)) => sum_child_nodes(prog, replaced, mut classes, items.view_of())
+            _ => .None
         }
     }
     classes[id.index] = match nodes {
@@ -1301,12 +1318,12 @@ priv fn ends_with_bytes(buf: std.bytes.Bytes, start: u64, suffix: [u8]) -> bool 
 }
 
 priv fn replace_byte_with_u0024(mut out: std.bytes.Bytes, at: u64) {
-    let v = out.view_of()
-    let nb = std.bytes.Bytes.with_capacity(v.len() + 5)
-    nb.push_bytes(v[0..at])
-    nb.push_str("\\u0024")
-    nb.push_bytes(v[(at + 1)..v.len()])
-    out = move nb
+    let old_len = out.len()
+    out.resize(old_len + 5, 0)
+    if at + 1 < old_len {
+        out.copy_within(at + 6, at + 1, old_len - (at + 1))
+    }
+    out.copy_from_str(at, "\\u0024", 0, 6)
 }
 
 @overflow(wrap)
@@ -1871,22 +1888,36 @@ pub fn hygienic_js(
 }
 
 pub fn bytes_insert_at(mut buf: std.bytes.Bytes, at: u64, text: [u8]) {
-    if text.is_empty() { return }
-    let v = buf.view_of()
-    let nb = std.bytes.Bytes.with_capacity(v.len() + text.len())
-    nb.push_bytes(v[0..at])
-    nb.push_bytes(text)
-    nb.push_bytes(v[at..v.len()])
-    buf = move nb
+    let add = text.len()
+    if add == 0 { return }
+    let old_len = buf.len()
+    buf.resize(old_len + add, 0)
+    if at < old_len {
+        buf.copy_within(at + add, at, old_len - at)
+    }
+    buf.copy_from_slice(at, text, 0, add)
 }
 
 pub fn bytes_replace_range(mut buf: std.bytes.Bytes, start: u64, end: u64, text: [u8]) {
-    let v = buf.view_of()
-    let nb = std.bytes.Bytes.with_capacity(v.len() - (end - start) + text.len())
-    nb.push_bytes(v[0..start])
-    nb.push_bytes(text)
-    nb.push_bytes(v[end..v.len()])
-    buf = move nb
+    let add = text.len()
+    let del = end - start
+    let old_len = buf.len()
+    if add > del {
+        let grow = add - del
+        buf.resize(old_len + grow, 0)
+        if end < old_len {
+            buf.copy_within(end + grow, end, old_len - end)
+        }
+    } else if del > add {
+        let shrink = del - add
+        if end < old_len {
+            buf.copy_within(end - shrink, end, old_len - end)
+        }
+        buf.truncate(old_len - shrink)
+    }
+    if add > 0 {
+        buf.copy_from_slice(start, text, 0, add)
+    }
 }
 
 pub fn trim_end_bytes(bs: [u8]) -> [u8] {

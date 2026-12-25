@@ -535,7 +535,8 @@ priv fn plan_chunk_tasks(prog: light_cljs.ir.Program, chunk_items: [Vec<ChunkFor
         let total_w: u64 = 0
         for ii in 0..items.len() {
             let it = items[ii]
-            let w: u64 = if it.is_ns_entry { 1 } else { expr_weight(prog, it.id, mut memo, mut stack) }
+            let kids: Vec<light_cljs.ir.ExprId> = []
+            let w: u64 = if it.is_ns_entry { 1 } else { expr_weight(prog, it.id, mut memo, mut stack, mut kids) }
             weights.push(w)
             total_w += w
         }
@@ -621,7 +622,96 @@ priv fn add_chunk_app_roots(
     startup_rt.extend(app_rt)
 }
 
-priv fn run_chunk_tasks(
+priv fn run_one_chunk_task(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    plan: light_cljs.chunks.ChunkPlan
+    loaded: [Vec<bool>]
+    chunk_items: [Vec<ChunkFormItem>]
+    spec: ChunkTaskSpec
+    tid: u64
+    slice: bool
+    register_namespaces: bool
+) -> ChunkTaskOut {
+    let setup = Setup {
+        demand_roots: false
+        application_roots: false
+        module: true
+        mapped: false
+        has_app: true
+        has_direct: slice
+        has_function_names: false
+        use_shared_tables: true
+        has_shared_exposed: false
+        shared_exposed: []
+        unit_root: .None
+        constant_slice: if slice { .Some(tid) } else { .None }
+        track_runtime: true
+    }
+    let e = Emitter.new(prog, app, shared, setup, register_namespaces)
+    e.has_chunks = true
+    e.chunks = ChunkState {
+        plan: clone_chunk_plan(plan)
+        current: spec.chunk
+        loaded: clone_loaded(loaded)
+        task_mode: true
+        constants: []
+        has_initializer: false
+        initializer: ChunkInitializer.empty()
+        init_stack: []
+        runtime: [light_cljs.runtime_slice.RuntimeRoots.new(), light_cljs.runtime_slice.RuntimeRoots.new()]
+        targets: []
+        lazy: false
+        constant_reads: 0
+    }
+    e.has_operands = true
+    e.operands = Operands.new(false)
+    let items = chunk_items[spec.chunk.index].view_of()
+    for ii in spec.start..spec.end {
+        let it = items[ii]
+        if it.is_ns_entry {
+            let prev_site = e.site
+            e.site = .Some(it.id)
+            e.namespace_entry(prog, manifest, app, it.id)
+            if it.empty_return {
+                e.indentation()
+                e.output.push_str("return null;\n")
+            }
+            e.site = prev_site
+        } else {
+            e.emit(prog, manifest, app, shared, fns, it.id, it.context)
+        }
+    }
+    let ops_decl = if e.has_operands { e.operands.declared } else { 0 }
+    let ch = std.mem.replace(mut e.chunks, ChunkState.empty())
+    let own_rt = ch.runtime.pop() catch { std.NotFound { .. } => light_cljs.runtime_slice.RuntimeRoots.new() }
+    let st_rt = ch.runtime.pop() catch { std.NotFound { .. } => light_cljs.runtime_slice.RuntimeRoots.new() }
+    let out_b = std.mem.replace(mut e.output, std.bytes.Bytes.new())
+    let out_s = std.bytes.Bytes.into_str(move out_b) ?? ""
+    ChunkTaskOut {
+        chunk: spec.chunk
+        output: move out_s
+        raw_segments: move e.raw_segments
+        imports: move e.imports
+        operands_declared: ops_decl
+        runtime_global: move e.runtime
+        startup_runtime: move st_rt
+        own_runtime: move own_rt
+        core_cells: move e.core_cells
+        targets: move ch.targets
+        lazy: ch.lazy
+        constant_reads: ch.constant_reads
+        local_constants: move e.constants.entries
+        local_chunk_constants: move ch.constants
+        has_raw_js: e.has_raw_js
+        needs_runtime: e.needs_runtime
+    }
+}
+
+priv fn run_chunk_tasks_with_slots(
     prog: light_cljs.ir.Program
     manifest: light_cljs.runtime_manifest.RuntimeManifest
     app: Application
@@ -633,84 +723,18 @@ priv fn run_chunk_tasks(
     tasks: [ChunkTaskSpec]
     slice: bool
     register_namespaces: bool
-) -> Vec<ChunkTaskOut> {
-    let outs: Vec<ChunkTaskOut> = Vec.with_capacity(tasks.len())
-    for tid in 0..tasks.len() {
-        let spec = tasks[tid]
-        let setup = Setup {
-            demand_roots: false
-            application_roots: false
-            module: true
-            mapped: false
-            has_app: true
-            has_direct: slice
-            has_function_names: false
-            use_shared_tables: true
-            has_shared_exposed: false
-            shared_exposed: []
-            unit_root: .None
-            constant_slice: if slice { .Some(tid) } else { .None }
-            track_runtime: true
+    slots: light_cljs.scheduler.Slots
+) -> Vec<ChunkTaskOut> needs { std.tasks.Tasks } {
+    if slots.count <= 1 || tasks.len() <= 1 {
+        let outs: Vec<ChunkTaskOut> = Vec.with_capacity(tasks.len())
+        for tid in 0..tasks.len() {
+            outs.push(run_one_chunk_task(prog, manifest, app, shared, fns, plan, loaded, chunk_items, tasks[tid], tid, slice, register_namespaces))
         }
-        let e = Emitter.new(prog, app, shared, setup, register_namespaces)
-        e.has_chunks = true
-        e.chunks = ChunkState {
-            plan: clone_chunk_plan(plan)
-            current: spec.chunk
-            loaded: clone_loaded(loaded)
-            task_mode: true
-            constants: []
-            has_initializer: false
-            initializer: ChunkInitializer.empty()
-            init_stack: []
-            runtime: [light_cljs.runtime_slice.RuntimeRoots.new(), light_cljs.runtime_slice.RuntimeRoots.new()]
-            targets: []
-            lazy: false
-            constant_reads: 0
-        }
-        e.has_operands = true
-        e.operands = Operands.new(false)
-        let items = chunk_items[spec.chunk.index].view_of()
-        for ii in spec.start..spec.end {
-            let it = items[ii]
-            if it.is_ns_entry {
-                let prev_site = e.site
-                e.site = .Some(it.id)
-                e.namespace_entry(prog, manifest, app, it.id)
-                if it.empty_return {
-                    e.indentation()
-                    e.output.push_str("return null;\n")
-                }
-                e.site = prev_site
-            } else {
-                e.emit(prog, manifest, app, shared, fns, it.id, it.context)
-            }
-        }
-        let ops_decl = if e.has_operands { e.operands.declared } else { 0 }
-        let ch = std.mem.replace(mut e.chunks, ChunkState.empty())
-        let own_rt = ch.runtime.pop() catch { std.NotFound { .. } => light_cljs.runtime_slice.RuntimeRoots.new() }
-        let st_rt = ch.runtime.pop() catch { std.NotFound { .. } => light_cljs.runtime_slice.RuntimeRoots.new() }
-        let out_s = e.output.to_str() ?? ""
-        outs.push(ChunkTaskOut {
-            chunk: spec.chunk
-            output: move out_s
-            raw_segments: move e.raw_segments
-            imports: move e.imports
-            operands_declared: ops_decl
-            runtime_global: move e.runtime
-            startup_runtime: move st_rt
-            own_runtime: move own_rt
-            core_cells: move e.core_cells
-            targets: move ch.targets
-            lazy: ch.lazy
-            constant_reads: ch.constant_reads
-            local_constants: move e.constants.entries
-            local_chunk_constants: move ch.constants
-            has_raw_js: e.has_raw_js
-            needs_runtime: e.needs_runtime
-        })
+        return outs
     }
-    outs
+    std.tasks.for_n_bounded(tasks.len(), slots.count) { tid =>
+        run_one_chunk_task(prog, manifest, app, shared, fns, plan, loaded, chunk_items, tasks[tid], tid, slice, register_namespaces)
+    }
 }
 
 priv fn merge_chunk_runtime(
@@ -767,7 +791,7 @@ priv fn insert_pkg_import(mut list: Vec<PackageImport>, imp: PackageImport) {
 priv fn chunk_package_imports(prog: light_cljs.ir.Program, packages: [PackageImport], chunk_namespaces: [u64]) -> str {
     let out = std.bytes.Bytes.new()
     write_package_imports_ordered(mut out, prog, packages, true, chunk_namespaces)
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 priv fn names_kept_spelling(
@@ -841,7 +865,7 @@ priv fn join_strs(items: [str], sep: str) -> str {
         if i > 0 { out.push_str(sep) }
         out.push_str(items[i])
     }
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 priv fn chunk_unit_has_effect(manifest: light_cljs.runtime_manifest.RuntimeManifest, kept: [bool]) -> bool {
@@ -1037,7 +1061,7 @@ priv fn emit_chunk_file_source(
         out.push_str(bytes_str_trim_end(run))
         out.push_str(";\n")
     }
-    (out.to_str() ?? "", move imp_ids)
+    (std.bytes.Bytes.into_str(move out) ?? "", move imp_ids)
 }
 
 priv fn resolve_final_name(has_table: bool, table: Map<str, str>, prefix: str, word: str) -> str {
@@ -1051,6 +1075,98 @@ priv fn resolve_final_name(has_table: bool, table: Map<str, str>, prefix: str, w
     }
 }
 
+priv fn rewrite_chunk_bodies_serial(
+    mut task_outs: Vec<ChunkTaskOut>
+    remaps: [(Vec<u64>, Vec<(u64, bool)>)]
+    count0: u64
+    slice: bool
+) -> (Vec<ChunkBody>, Vec<u64>) {
+    let bodies: Vec<ChunkBody> = Vec.with_capacity(count0)
+    let max_ops: Vec<u64> = Vec.with_capacity(count0)
+    for _ in 0..count0 {
+        bodies.push(ChunkBody { forms: "", raw: [], packages: [] })
+        max_ops.push(0)
+    }
+    for tid in 0..task_outs.len() {
+        let (remap, changed) = remaps[tid]
+        let t_out = std.mem.replace(mut task_outs[tid].output, "")
+        let t_raw = std.mem.replace(mut task_outs[tid].raw_segments, [])
+        if slice && !remap.is_empty() {
+            let (rw, anc) = rewrite_slice_k_names(t_out, t_raw.view_of(), "k${tid}_", remap.view_of(), changed.view_of())
+            for rng in mut t_raw {
+                let ln = rng.end - rng.start
+                let ns = light_cljs.terse.renamed_offset(anc.view_of(), rng.start)
+                rng = ByteRange { start: ns, end: ns + ln }
+            }
+            t_out = move rw
+        }
+        let ch_i = task_outs[tid].chunk.index
+        if task_outs[tid].operands_declared > max_ops[ch_i] { max_ops[ch_i] = task_outs[tid].operands_declared }
+        let base = bodies[ch_i].forms.len()
+        bodies[ch_i].forms.push(t_out)
+        for ri in 0..t_raw.len() {
+            bodies[ch_i].raw.push(ByteRange { start: t_raw[ri].start + base, end: t_raw[ri].end + base })
+        }
+        for pi in 0..task_outs[tid].imports.len() {
+            insert_pkg_import(mut bodies[ch_i].packages, task_outs[tid].imports[pi])
+        }
+    }
+    (move bodies, move max_ops)
+}
+
+priv fn rewrite_chunk_bodies_with_slots(
+    mut task_outs: Vec<ChunkTaskOut>
+    remaps: [(Vec<u64>, Vec<(u64, bool)>)]
+    count0: u64
+    slice: bool
+    slots: light_cljs.scheduler.Slots
+) -> (Vec<ChunkBody>, Vec<u64>) needs { std.tasks.Tasks } {
+    if !slice || slots.count <= 1 || task_outs.len() <= 1 {
+        return rewrite_chunk_bodies_serial(mut task_outs, remaps, count0, slice)
+    }
+    let bodies: Vec<ChunkBody> = Vec.with_capacity(count0)
+    let max_ops: Vec<u64> = Vec.with_capacity(count0)
+    for _ in 0..count0 {
+        bodies.push(ChunkBody { forms: "", raw: [], packages: [] })
+        max_ops.push(0)
+    }
+    let rws = std.tasks.for_n_bounded(task_outs.len(), slots.count) { tid =>
+        let (remap, changed) = remaps[tid]
+        if remap.is_empty() {
+            let empty_anc: Vec<light_cljs.terse.Anchor> = []
+            ("", move empty_anc, false)
+        } else {
+            let (rw, anc) = rewrite_slice_k_names(task_outs[tid].output, task_outs[tid].raw_segments.view_of(), "k${tid}_", remap.view_of(), changed.view_of())
+            (move rw, move anc, true)
+        }
+    }
+    for tid in 0..task_outs.len() {
+        let t_raw = std.mem.replace(mut task_outs[tid].raw_segments, [])
+        let t_out = if rws[tid].2 {
+            let anc = rws[tid].1.view_of()
+            for rng in mut t_raw {
+                let ln = rng.end - rng.start
+                let ns = light_cljs.terse.renamed_offset(anc, rng.start)
+                rng = ByteRange { start: ns, end: ns + ln }
+            }
+            std.mem.replace(mut rws[tid].0, "")
+        } else {
+            std.mem.replace(mut task_outs[tid].output, "")
+        }
+        let ch_i = task_outs[tid].chunk.index
+        if task_outs[tid].operands_declared > max_ops[ch_i] { max_ops[ch_i] = task_outs[tid].operands_declared }
+        let base = bodies[ch_i].forms.len()
+        bodies[ch_i].forms.push(t_out)
+        for ri in 0..t_raw.len() {
+            bodies[ch_i].raw.push(ByteRange { start: t_raw[ri].start + base, end: t_raw[ri].end + base })
+        }
+        for pi in 0..task_outs[tid].imports.len() {
+            insert_pkg_import(mut bodies[ch_i].packages, task_outs[tid].imports[pi])
+        }
+    }
+    (move bodies, move max_ops)
+}
+
 pub fn emit_chunked_with_slots(
     prog: light_cljs.ir.Program
     manifest: light_cljs.runtime_manifest.RuntimeManifest
@@ -1059,8 +1175,21 @@ pub fn emit_chunked_with_slots(
     plan_in: light_cljs.chunks.ChunkPlan
     reflective: bool
 ) -> Option<(light_cljs.chunks.ChunkPlan, Vec<EmittedChunk>)> {
+    provide { light_cljs.program_facts.SerialTasks } {
+        emit_chunked_in_slots(prog, manifest, tr, app, plan_in, reflective, light_cljs.scheduler.SLOTS_ONE)
+    }
+}
+
+pub fn emit_chunked_in_slots(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    app: Application
+    plan_in: light_cljs.chunks.ChunkPlan
+    reflective: bool
+    slots: light_cljs.scheduler.Slots
+) -> Option<(light_cljs.chunks.ChunkPlan, Vec<EmittedChunk>)> needs { std.tasks.Tasks } {
     let slice = app.has_direct
-    let terse = slice && app.terse
     let count0 = plan_in.chunks.len()
     let sources: Map<str, u64> = Map.new()
     for i in 0..prog.namespaces.len() { sources.insert(prog.namespaces[i].clone(), i) }
@@ -1076,21 +1205,104 @@ pub fn emit_chunked_with_slots(
     for _ in 0..count0 { chunk_items.push([]) }
     collect_chunk_forms(prog, plan_in, sources, forms.view_of(), entry_ns, mut chunk_items)
     let tasks = plan_chunk_tasks(prog, chunk_items.view_of())
-    let shared = SharedTables.new(prog, app, slice)
+    let shared = SharedTables.new_with_slots(prog, app, slice, slots)
     let fns = FunctionNames.empty()
     let reg_ns = !slice || reflective
-    let task_outs = run_chunk_tasks(prog, manifest, app, shared, fns, plan_in, loaded.view_of(), chunk_items.view_of(), tasks.view_of(), slice, reg_ns)
+    let task_outs = run_chunk_tasks_with_slots(prog, manifest, app, shared, fns, plan_in, loaded.view_of(), chunk_items.view_of(), tasks.view_of(), slice, reg_ns, slots)
     let (merged_rt, chunks_rt) = merge_chunk_runtime(app, count0, slice, task_outs.view_of())
     if slice && !reflective && merged_rt.reach_reflection(manifest) {
         if plan_in.moves_definitions() || plan_in.drops_chunks() {
             return .None
         }
         reg_ns = true
-        task_outs = run_chunk_tasks(prog, manifest, app, shared, fns, plan_in, loaded.view_of(), chunk_items.view_of(), tasks.view_of(), slice, true)
+        task_outs = run_chunk_tasks_with_slots(prog, manifest, app, shared, fns, plan_in, loaded.view_of(), chunk_items.view_of(), tasks.view_of(), slice, true, slots)
         let (mrt2, crt2) = merge_chunk_runtime(app, count0, slice, task_outs.view_of())
         merged_rt = move mrt2
         chunks_rt = move crt2
     }
+    let (remaps, _, core_cells, targets, chunks_lazy, has_raw_js, needs_runtime, canon_constants, canon_decls) =
+        merge_chunk_task_meta(task_outs.view_of(), count0, slice)
+    let (bodies2, max_ops2) = rewrite_chunk_bodies_with_slots(mut task_outs, remaps.view_of(), count0, slice, slots)
+    let files_prep = finish_chunk_plan_and_write(
+        prog, manifest, tr, app, plan_in, loaded.view_of(), shared, count0, slice, reg_ns,
+        move merged_rt, move chunks_rt, mut core_cells, mut targets,
+        chunks_lazy, has_raw_js, needs_runtime,
+        canon_constants, canon_decls, mut bodies2, max_ops2
+    )
+    let count = files_prep.count
+    let files: Vec<EmittedChunk> = Vec.with_capacity(count)
+    if slots.count > 1 && count > 1 {
+        let emitted_src = std.tasks.for_n_bounded(count, slots.count) { ci =>
+            let rt_copy = light_cljs.runtime_slice.ChunkRuntime {
+                roots: clone_rt_roots(files_prep.chunk_runtimes[ci].roots)
+                kept: clone_bools(files_prep.chunk_runtimes[ci].kept.view_of())
+                bytes: files_prep.chunk_runtimes[ci].bytes
+                has_unit_bytes: files_prep.chunk_runtimes[ci].has_unit_bytes
+                unit_bytes: clone_u64s(files_prep.chunk_runtimes[ci].unit_bytes.view_of())
+            }
+            let (src, imp_ids) = emit_chunk_file_source(
+                prog, tr, manifest, files_prep.placed_plan, ci,
+                files_prep.renamed[ci * 2], files_prep.renamed[ci * 2 + 1],
+                files_prep.written[ci].packages.view_of(),
+                mut rt_copy,
+                files_prep.imports[ci].view_of(),
+                files_prep.exports[ci], files_prep.globals[ci], files_prep.aliases,
+                files_prep.terse, files_prep.module_units, files_prep.has_table, files_prep.table, files_prep.prefix
+            )
+            (move src, move imp_ids, move rt_copy)
+        }
+        for ci in 0..count {
+            let src = std.mem.replace(mut emitted_src[ci].0, "")
+            let imp_ids = std.mem.replace(mut emitted_src[ci].1, [])
+            let final_rt = std.mem.replace(mut emitted_src[ci].2, light_cljs.runtime_slice.ChunkRuntime.empty())
+            let final_consts = std.mem.replace(mut files_prep.chunk_consts[ci], [])
+            files.push(EmittedChunk {
+                source: move src
+                imports: move imp_ids
+                runtime: move final_rt
+                constants: move final_consts
+            })
+        }
+    } else {
+        for ci in 0..count {
+            let (src, imp_ids) = emit_chunk_file_source(
+                prog, tr, manifest, files_prep.placed_plan, ci,
+                files_prep.renamed[ci * 2], files_prep.renamed[ci * 2 + 1],
+                files_prep.written[ci].packages.view_of(),
+                mut files_prep.chunk_runtimes[ci],
+                files_prep.imports[ci].view_of(),
+                files_prep.exports[ci], files_prep.globals[ci], files_prep.aliases,
+                files_prep.terse, files_prep.module_units, files_prep.has_table, files_prep.table, files_prep.prefix
+            )
+            let final_rt = std.mem.replace(mut files_prep.chunk_runtimes[ci], light_cljs.runtime_slice.ChunkRuntime.empty())
+            let final_consts = std.mem.replace(mut files_prep.chunk_consts[ci], [])
+            files.push(EmittedChunk {
+                source: move src
+                imports: move imp_ids
+                runtime: move final_rt
+                constants: move final_consts
+            })
+        }
+    }
+    .Some((move files_prep.placed_plan, move files))
+}
+
+priv fn merge_chunk_task_meta(
+    task_outs: [ChunkTaskOut]
+    count0: u64
+    slice: bool
+) -> (
+    Vec<(Vec<u64>, Vec<(u64, bool)>)>,
+    u64,
+    Vec<(str, light_cljs.runtime_slice.RuntimeName)>,
+    Vec<(light_cljs.chunks.ChunkId, str)>,
+    bool,
+    bool,
+    bool,
+    Vec<ChunkConstantMeta>,
+    std.bytes.Bytes
+) {
+    let _ = count0
     let core_cells: Vec<(str, light_cljs.runtime_slice.RuntimeName)> = []
     let targets: Vec<(light_cljs.chunks.ChunkId, str)> = []
     let chunks_lazy = false
@@ -1179,10 +1391,20 @@ pub fn emit_chunked_with_slots(
                 }
                 let start = canon_decls.len()
                 if ent.is_lazy {
-                    canon_decls.push_str("  let c$cid; const k$cid = () => c$cid ??= $val;\n")
+                    canon_decls.push_str("  let c")
+                    canon_decls.push_u64(cid)
+                    canon_decls.push_str("; const k")
+                    canon_decls.push_u64(cid)
+                    canon_decls.push_str(" = () => c")
+                    canon_decls.push_u64(cid)
+                    canon_decls.push_str(" ??= ")
                 } else {
-                    canon_decls.push_str("  const k$cid = $val;\n")
+                    canon_decls.push_str("  const k")
+                    canon_decls.push_u64(cid)
+                    canon_decls.push_str(" = ")
                 }
+                canon_decls.push_str(val)
+                canon_decls.push_str(";\n")
                 canon_constants[cid].decl_start = start
                 canon_constants[cid].decl_end = canon_decls.len()
             }
@@ -1192,38 +1414,51 @@ pub fn emit_chunked_with_slots(
         }
         base_reads += t.constant_reads
     }
-    let bodies: Vec<ChunkBody> = Vec.with_capacity(count0)
-    let max_ops: Vec<u64> = Vec.with_capacity(count0)
-    for _ in 0..count0 {
-        bodies.push(ChunkBody { forms: "", raw: [], packages: [] })
-        max_ops.push(0)
-    }
-    for tid in 0..task_outs.len() {
-        let t = task_outs[tid]
-        let (remap, changed) = remaps[tid]
-        let t_out = t.output.clone()
-        let t_raw: Vec<ByteRange> = Vec.with_capacity(t.raw_segments.len())
-        for ri in 0..t.raw_segments.len() { t_raw.push(t.raw_segments[ri]) }
-        if slice && !remap.is_empty() {
-            let (rw, anc) = rewrite_slice_k_names(t_out, t_raw.view_of(), "k${tid}_", remap.view_of(), changed.view_of())
-            for rng in mut t_raw {
-                let ln = rng.end - rng.start
-                let ns = light_cljs.terse.renamed_offset(anc.view_of(), rng.start)
-                rng = ByteRange { start: ns, end: ns + ln }
-            }
-            t_out = move rw
-        }
-        let ch_i = t.chunk.index
-        if t.operands_declared > max_ops[ch_i] { max_ops[ch_i] = t.operands_declared }
-        let base = bodies[ch_i].forms.len()
-        bodies[ch_i].forms.push(t_out)
-        for ri in 0..t_raw.len() {
-            bodies[ch_i].raw.push(ByteRange { start: t_raw[ri].start + base, end: t_raw[ri].end + base })
-        }
-        for pi in 0..t.imports.len() {
-            insert_pkg_import(mut bodies[ch_i].packages, t.imports[pi])
-        }
-    }
+    (move remaps, base_reads, move core_cells, move targets, chunks_lazy, has_raw_js, needs_runtime, move canon_constants, move canon_decls)
+}
+
+priv struct ChunkFilesPrep {
+    placed_plan: light_cljs.chunks.ChunkPlan
+    count: u64
+    written: Vec<WrittenChunk>
+    renamed: Vec<str>
+    chunk_runtimes: Vec<light_cljs.runtime_slice.ChunkRuntime>
+    chunk_consts: Vec<Vec<light_cljs.runtime_slice.ChunkConstantInput>>
+    imports: Vec<Vec<(light_cljs.chunks.ChunkId, Set<str>)>>
+    exports: Vec<Set<str>>
+    globals: Vec<Set<str>>
+    aliases: Map<str, str>
+    terse: bool
+    module_units: bool
+    has_table: bool
+    table: Map<str, str>
+    prefix: str
+}
+
+priv fn finish_chunk_plan_and_write(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    app: Application
+    plan_in: light_cljs.chunks.ChunkPlan
+    loaded: [Vec<bool>]
+    shared: SharedTables
+    count0: u64
+    slice: bool
+    reg_ns: bool
+    move merged_rt: light_cljs.runtime_slice.RuntimeRoots
+    move chunks_rt: Vec<light_cljs.runtime_slice.RuntimeRoots>
+    mut core_cells: Vec<(str, light_cljs.runtime_slice.RuntimeName)>
+    mut targets: Vec<(light_cljs.chunks.ChunkId, str)>
+    chunks_lazy: bool
+    has_raw_js: bool
+    needs_runtime: bool
+    canon_constants: Vec<ChunkConstantMeta>
+    canon_decls: std.bytes.Bytes
+    mut bodies: Vec<ChunkBody>
+    max_ops: Vec<u64>
+) -> ChunkFilesPrep {
+    let terse = slice && app.terse
     for ci in 0..count0 {
         let decl_n = max_ops[ci]
         if decl_n > 0 {
@@ -1231,10 +1466,11 @@ pub fn emit_chunked_with_slots(
             db.push_str("  let ")
             for oi in 0..decl_n {
                 if oi > 0 { db.push_str(", ") }
-                db.push_str("operand$oi")
+                db.push_str("operand")
+                db.push_u64(oi)
             }
             db.push_str(";\n")
-            let dstr = db.to_str() ?? ""
+            let dstr = std.bytes.Bytes.into_str(move db) ?? ""
             let dlen = dstr.len()
             dstr.push(bodies[ci].forms)
             bodies[ci].forms = move dstr
@@ -1273,7 +1509,7 @@ pub fn emit_chunked_with_slots(
             re.chunks = ChunkState {
                 plan: clone_chunk_plan(plan_in)
                 current: light_cljs.chunks.STARTUP
-                loaded: clone_loaded(loaded.view_of())
+                loaded: clone_loaded(loaded)
                 task_mode: false
                 constants: []
                 has_initializer: false
@@ -1402,10 +1638,13 @@ pub fn emit_chunked_with_slots(
     for ci in 0..count0 {
         let dest = renumbered[ci].index
         placed_has[dest] = true
+        let pf = std.mem.replace(mut bodies[ci].forms, "")
+        let pr = std.mem.replace(mut bodies[ci].raw, [])
+        let pp = std.mem.replace(mut bodies[ci].packages, [])
         placed_bodies[dest] = ChunkBody {
-            forms: bodies[ci].forms.clone()
-            raw: bodies[ci].raw.clone()
-            packages: clone_packages(bodies[ci].packages.view_of())
+            forms: move pf
+            raw: move pr
+            packages: move pp
         }
     }
     for t in mut targets {
@@ -1414,22 +1653,25 @@ pub fn emit_chunked_with_slots(
     let written: Vec<WrittenChunk> = Vec.with_capacity(count)
     for ci in 0..count {
         let head = if ci == light_cljs.chunks.STARTUP.index {
-            startup_head_b.to_str() ?? ""
+            let sh = std.mem.replace(mut startup_head_b, std.bytes.Bytes.new())
+            std.bytes.Bytes.into_str(move sh) ?? ""
         } else {
-            tables[ci].to_str() ?? ""
+            let tb = std.mem.replace(mut tables[ci], std.bytes.Bytes.new())
+            std.bytes.Bytes.into_str(move tb) ?? ""
         }
         if !placed_has[ci] {
             written.push(WrittenChunk { head, has_runtime: false, rt_start: 0, rt_end: 0, run: "", raw: [], packages: [] })
         } else {
             let open = if ci == light_cljs.chunks.STARTUP.index { "$PRELUDE_OPEN$reg_text" } else { PRELUDE_OPEN }
             let olen = open.len()
-            let r_raw: Vec<ByteRange> = Vec.with_capacity(placed_bodies[ci].raw.len())
-            for ri in 0..placed_bodies[ci].raw.len() {
-                let r = placed_bodies[ci].raw[ri]
-                r_raw.push(ByteRange { start: r.start + olen, end: r.end + olen })
+            let r_raw = std.mem.replace(mut placed_bodies[ci].raw, [])
+            for rr in mut r_raw {
+                rr = ByteRange { start: rr.start + olen, end: rr.end + olen }
             }
-            let run_s = "$open${placed_bodies[ci].forms}"
+            let pforms = std.mem.replace(mut placed_bodies[ci].forms, "")
+            let run_s = "$open$pforms"
             run_s.push("})()")
+            let ppkgs = std.mem.replace(mut placed_bodies[ci].packages, [])
             written.push(WrittenChunk {
                 head
                 has_runtime: false
@@ -1437,7 +1679,7 @@ pub fn emit_chunked_with_slots(
                 rt_end: 0
                 run: move run_s
                 raw: move r_raw
-                packages: clone_packages(placed_bodies[ci].packages.view_of())
+                packages: move ppkgs
             })
         }
     }
@@ -1537,7 +1779,7 @@ pub fn emit_chunked_with_slots(
                 for ri in 0..slices[ci].returned.len() { rp.push("rt$$${slices[ci].returned[ri]}") }
                 "  const [${join_strs(rp.view_of(), ", ")}] = "
             }
-            let prev_head = written[ci].head.clone()
+            let prev_head = std.mem.replace(mut written[ci].head, "")
             written[ci].head = "$open$fac$args_s;\n$prev_head"
             written[ci].has_runtime = true
             written[ci].rt_start = open.len()
@@ -1559,7 +1801,7 @@ pub fn emit_chunked_with_slots(
         written[light_cljs.chunks.STARTUP.index].has_runtime = true
         written[light_cljs.chunks.STARTUP.index].rt_start = fac
         written[light_cljs.chunks.STARTUP.index].rt_end = stmt.len() - 2
-        let prev_h = written[light_cljs.chunks.STARTUP.index].head.clone()
+        let prev_h = std.mem.replace(mut written[light_cljs.chunks.STARTUP.index].head, "")
         written[light_cljs.chunks.STARTUP.index].head = "$stmt$prev_h"
     }
     for ci in 0..count {
@@ -1568,10 +1810,10 @@ pub fn emit_chunked_with_slots(
         if ns.contains("truth") { hb.push_str(PRELUDE_TRUTH) }
         hb.push_str(helpers_text(HelperFlags { host: ns.contains("host"), package: ns.contains("pkg") }))
         if ci == light_cljs.chunks.STARTUP.index && chunks_lazy { hb.push_str(LAZY_HELPER) }
-        let hs = hb.to_str() ?? ""
+        let hs = std.bytes.Bytes.into_str(move hb) ?? ""
         if !hs.is_empty() {
             let hlen = hs.len()
-            let prev = written[ci].head.clone()
+            let prev = std.mem.replace(mut written[ci].head, "")
             written[ci].head = "$hs$prev"
             if written[ci].has_runtime {
                 written[ci].rt_start += hlen
@@ -1656,7 +1898,7 @@ pub fn emit_chunked_with_slots(
                 }
             }
         }
-        let sstr = sb.to_str() ?? ""
+        let sstr = std.bytes.Bytes.into_str(move sb) ?? ""
         if !sstr.is_empty() { written[ci].head.push(sstr) }
     }
     let renamed: Vec<str> = []
@@ -1669,20 +1911,21 @@ pub fn emit_chunked_with_slots(
             let rt_range = light_cljs.terse.ByteRange { start: written[ci].rt_start, end: written[ci].rt_end }
             let has_u = module_units && !chunk_runtimes[ci].kept.is_empty()
             texts.push(light_cljs.terse.TerseTextInput {
-                source: written[ci].head.clone()
+                source: std.mem.replace(mut written[ci].head, "")
                 raw: []
                 has_rt: written[ci].has_runtime
                 rt_range
                 has_units: has_u
                 units: if has_u { clone_bools(chunk_runtimes[ci].kept.view_of()) } else { [] }
             })
-            let r_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(written[ci].raw.len())
-            for ri in 0..written[ci].raw.len() {
-                r_raw.push(light_cljs.terse.ByteRange { start: written[ci].raw[ri].start, end: written[ci].raw[ri].end })
+            let r_raw = std.mem.replace(mut written[ci].raw, [])
+            let tr_raw: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(r_raw.len())
+            for ri in 0..r_raw.len() {
+                tr_raw.push(light_cljs.terse.ByteRange { start: r_raw[ri].start, end: r_raw[ri].end })
             }
             texts.push(light_cljs.terse.TerseTextInput {
-                source: written[ci].run.clone()
-                raw: move r_raw
+                source: std.mem.replace(mut written[ci].run, "")
+                raw: move tr_raw
                 has_rt: false
                 rt_range: light_cljs.terse.ByteRange { start: 0, end: 0 }
                 has_units: false
@@ -1722,8 +1965,8 @@ pub fn emit_chunked_with_slots(
         }
     } else {
         for ci in 0..count {
-            renamed.push(written[ci].head.clone())
-            renamed.push(written[ci].run.clone())
+            renamed.push(std.mem.replace(mut written[ci].head, ""))
+            renamed.push(std.mem.replace(mut written[ci].run, ""))
         }
     }
     let aliases: Map<str, str> = Map.new()
@@ -1752,27 +1995,23 @@ pub fn emit_chunked_with_slots(
             }
         }
     }
-    let files: Vec<EmittedChunk> = Vec.with_capacity(count)
-    for ci in 0..count {
-        let (src, imp_ids) = emit_chunk_file_source(
-            prog, tr, manifest, placed_plan, ci,
-            renamed[ci * 2], renamed[ci * 2 + 1],
-            written[ci].packages.view_of(),
-            mut chunk_runtimes[ci],
-            imports[ci].view_of(),
-            exports[ci], globals[ci], aliases,
-            terse, module_units, has_table, table, prefix
-        )
-        let final_rt = std.mem.replace(mut chunk_runtimes[ci], light_cljs.runtime_slice.ChunkRuntime.empty())
-        let final_consts = std.mem.replace(mut chunk_consts[ci], [])
-        files.push(EmittedChunk {
-            source: move src
-            imports: move imp_ids
-            runtime: move final_rt
-            constants: move final_consts
-        })
+    ChunkFilesPrep {
+        placed_plan
+        count
+        written
+        renamed
+        chunk_runtimes
+        chunk_consts
+        imports
+        exports
+        globals
+        aliases
+        terse
+        module_units
+        has_table
+        table
+        prefix
     }
-    .Some((move placed_plan, move files))
 }
 
 test "names_resolve_to_globals_and_constant_entries" {

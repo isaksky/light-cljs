@@ -730,19 +730,42 @@ priv fn Inert.changes(
     inert.advanced && (ops[row].value == light_cljs.core_operations.ANY || inert.replaced[row])
 }
 
+priv fn Inert.core_call_summary(
+    inert: Inert
+    ops: [light_cljs.core_operations.Operation]
+    core: light_cljs.core_fn_id.CoreFnId
+    arguments: [Shape]
+) -> Option<light_cljs.core_operations.CallSummary> {
+    let row = core.table_row()
+    if !inert.core_calls || inert.replaced[row] {
+        return .None
+    }
+    let n = arguments.len()
+    if n <= 8 {
+        let arr: [light_cljs.core_operations.Type; 8] = [
+            if n > 0 { arguments[0].ty } else { light_cljs.core_operations.NEVER },
+            if n > 1 { arguments[1].ty } else { light_cljs.core_operations.NEVER },
+            if n > 2 { arguments[2].ty } else { light_cljs.core_operations.NEVER },
+            if n > 3 { arguments[3].ty } else { light_cljs.core_operations.NEVER },
+            if n > 4 { arguments[4].ty } else { light_cljs.core_operations.NEVER },
+            if n > 5 { arguments[5].ty } else { light_cljs.core_operations.NEVER },
+            if n > 6 { arguments[6].ty } else { light_cljs.core_operations.NEVER },
+            if n > 7 { arguments[7].ty } else { light_cljs.core_operations.NEVER }
+        ]
+        return .Some(ops[row].call(arr[0..n]))
+    }
+    let types: Vec<light_cljs.core_operations.Type> = Vec.with_capacity(n)
+    for i in 0..n { types.push(arguments[i].ty) }
+    .Some(ops[row].call(types.view_of()))
+}
+
 priv fn Inert.core_call(
     inert: Inert
     ops: [light_cljs.core_operations.Operation]
     core: light_cljs.core_fn_id.CoreFnId
     arguments: [Shape]
 ) -> Option<light_cljs.core_operations.Type> {
-    let row = core.table_row()
-    if !inert.core_calls || inert.replaced[row] {
-        return .None
-    }
-    let types: Vec<light_cljs.core_operations.Type> = Vec.with_capacity(arguments.len())
-    for i in 0..arguments.len() { types.push(arguments[i].ty) }
-    let summary = ops[row].call(types.view_of())
+    let .Some(summary) = inert.core_call_summary(ops, core, arguments) else { return .None }
     let runs_no_code = match summary.calls {
         .None => true
         .Dispatch => {
@@ -1046,13 +1069,25 @@ priv fn Inert.invoke(
 ) -> Option<Shape> {
     match prog.exprs[function.index].kind {
         .CoreFn(core) => {
-            let types: Vec<light_cljs.core_operations.Type> = Vec.with_capacity(arguments.len())
-            for i in 0..arguments.len() { types.push(arguments[i].ty) }
-            if ops[core.table_row()].call(types.view_of()).calls == .Invoke {
+            let .Some(summary) = inert.core_call_summary(ops, core, arguments) else { return .None }
+            if summary.calls == .Invoke {
                 return .None
             }
-            let .Some(ret) = inert.core_call(ops, core, arguments) else { return .None }
-            .Some(Shape.of(ret))
+            let runs_no_code = match summary.calls {
+                .None => true
+                .Dispatch => {
+                    for i in 0..arguments.len() {
+                        if !arguments[i].plain { break false }
+                    } else { true }
+                }
+                .Invoke => false
+            }
+            let is_inert_purity = summary.purity == .Pure || summary.purity == .Allocates
+            if is_inert_purity && runs_no_code {
+                .Some(Shape.of(summary.returns))
+            } else {
+                .None
+            }
         }
         .Fn { .. } => inert.invoke_fn(prog, ops, function, arguments)
         _ => .None
@@ -1070,12 +1105,20 @@ priv fn Inert.core_call_shape(
     if core == .RePattern {
         return inert.valid_re_pattern(prog, args)
     }
-    let row = core.table_row()
-    let types: Vec<light_cljs.core_operations.Type> = Vec.with_capacity(arguments.len())
-    for i in 0..arguments.len() { types.push(arguments[i].ty) }
-    let summary = ops[row].call(types.view_of())
+    let .Some(summary) = inert.core_call_summary(ops, core, arguments) else { return .None }
+    let is_inert_purity = summary.purity == .Pure || summary.purity == .Allocates
     if summary.calls != .Invoke {
-        let .Some(returns) = inert.core_call(ops, core, arguments) else { return .None }
+        let runs_no_code = match summary.calls {
+            .None => true
+            .Dispatch => {
+                for i in 0..arguments.len() {
+                    if !arguments[i].plain { break false }
+                } else { true }
+            }
+            .Invoke => false
+        }
+        if !is_inert_purity || !runs_no_code { return .None }
+        let returns = summary.returns
         let constant: KnownConst = .None
         if summary.purity == .Pure && !((core == .Equal || core == .NotEqual) && inert.equiv_by_name) {
             let fconsts: Vec<light_cljs.folding_eval.Constant> = Vec.with_capacity(arguments.len())
@@ -1103,8 +1146,7 @@ priv fn Inert.core_call_shape(
         .Mapv | .Filterv | .Every | .NotEvery | .NotAny | .Some | .GroupBy | .Run => true
         _ => false
     }
-    let is_inert_purity = summary.purity == .Pure || summary.purity == .Allocates
-    if !element_wise || !inert.core_calls || inert.replaced[row] || !is_inert_purity {
+    if !element_wise || !is_inert_purity {
         return .None
     }
     if arguments.len() <= 1 {
