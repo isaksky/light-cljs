@@ -179,11 +179,11 @@ fn node_command() -> Command {
 }
 
 fn node(script: &str) -> String {
-    let output = run(
-        node_command(),
-        script.as_bytes().to_vec(),
-        Duration::from_secs(30),
-    );
+    node_with_timeout(script, Duration::from_secs(30))
+}
+
+fn node_with_timeout(script: &str, timeout: Duration) -> String {
+    let output = run(node_command(), script.as_bytes().to_vec(), timeout);
     String::from_utf8(output.stdout).unwrap()
 }
 
@@ -1104,7 +1104,13 @@ fn reference_results_policy(
                 loader + driver
             };
             fs::write(dir.join("driver.js"), &script).unwrap();
-            let output = node(&script);
+            // The full suite starts a fresh Node process per mutation case.
+            // isolated_execution.js still limits each child to 30 seconds.
+            let output = if label == "cases" {
+                node_with_timeout(&script, Duration::from_secs(180))
+            } else {
+                node(&script)
+            };
             fs::write(dir.join("results.txt"), &output).unwrap();
             if observed_program {
                 let fresh_output = node(&script);
