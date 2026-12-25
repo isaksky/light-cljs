@@ -1446,6 +1446,14 @@ pub fn DevSession.forget_registrations(mut s: DevSession) {
     s.registered = Map.new()
 }
 
+pub fn DevSession.analyze_unit(
+    mut s: DevSession
+    read: light_cljs.eval_compiler.ReadFormResult
+) -> Result<Unit, light_cljs.eval_compiler.EvalDiagnostic> {
+    let (unit, _, _, _, _) = s.analyze_one(read)?
+    .Ok(move unit)
+}
+
 pub fn DevSession.last_defined_pairs(s: DevSession) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = Vec.with_capacity(s.pending_defined.len())
     for i in 0..s.pending_defined.len() {
