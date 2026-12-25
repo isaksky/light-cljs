@@ -775,6 +775,7 @@ pub fn ParallelTopLevel.is_fresh(
     if done.snap_data_readers != data_readers_now { return false }
     if done.snap_macro_version != macro_version_now { return false }
     if done.entered_engine && done.snap_env_bundles != env_bundles_now { return false }
+    if done.entered_engine && analysis.uses_classify() && done.snap_globals_len != analysis.globals_len() { return false }
     if analysis.has_global_in_namespace_since(done.snap_globals_len, ns_name) { return false }
     if analysis.has_any_global_key_since(done.snap_globals_len, done.publication.added_global_keys.view_of()) {
         return false
@@ -935,13 +936,13 @@ pub fn execute_engine_top_level_work(
     } = move item
     item_engine_snap.release()
     let inp = std.Box.take(mut item_input)
-    let (res, mh_back, bail) = item_job.analyze_overlay_with_host(move inp, item_is_entry, move core_bindings, move mh)
+    let (res, mh_back, bail, poison) = item_job.analyze_overlay_with_host(move inp, item_is_entry, move core_bindings, move mh)
     if bail {
         return (
             TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
             light_cljs.compiler_reader.CoreBindings.new(),
             move mh_back,
-            true
+            poison
         )
     }
     match res {
@@ -971,7 +972,7 @@ pub fn execute_engine_top_level_work(
                 TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
                 light_cljs.compiler_reader.CoreBindings.new(),
                 move mh_back,
-                true
+                poison
             )
         }
     }

@@ -37,6 +37,7 @@ pub struct MacroHost {
     base_bbps_cache: Option<Vec<u8>>
     resource_files: Map<str, str>
     resources_oid: u32
+    pub registration_version: u64
 }
 
 pub struct MacroHostSnapshot {
@@ -74,6 +75,7 @@ pub fn MacroHost.new() -> MacroHost {
         base_bbps_cache: .None
         resource_files: Map.new()
         resources_oid: 0
+        registration_version: 0
     }
 }
 
@@ -147,6 +149,7 @@ priv fn MacroHost.ensure_emit_assets(mut mh: MacroHost) {
 
 pub fn MacroHost.set_config(mut mh: MacroHost, k: str, v: str) {
     mh.config_entries.insert(k.clone(), v.clone())
+    mh.registration_version += 1
     if mh.booted {
         mh.ensure_handles()
         let sv = mh.vm.heap.intern_str(v)
@@ -162,6 +165,7 @@ pub fn MacroHost.set_base_bbps(mut mh: MacroHost, bytes: [u8]) {
 
 pub fn MacroHost.set_resource(mut mh: MacroHost, path: str, content: str) {
     mh.resource_files.insert(path.clone(), content.clone())
+    mh.registration_version += 1
     if mh.booted {
         mh.ensure_handles()
         if mh.resources_oid != 0 {
@@ -296,6 +300,43 @@ pub fn MacroHost.uses_classify(mh: MacroHost) -> bool {
     mh.uses_classify
 }
 
+pub fn MacroHost.set_uses_classify(mut mh: MacroHost, v: bool) {
+    mh.uses_classify = v
+}
+
+pub fn MacroHost.is_macro_dep_ns(mh: MacroHost, ns: str) -> bool {
+    mh.macro_dep_ns.contains(ns)
+}
+
+pub fn MacroHost.add_macro_dep_ns(mut mh: MacroHost, ns: str) {
+    let _ = mh.macro_dep_ns.insert(ns.clone())
+}
+
+pub fn MacroHost.clone_macro_dep_ns(mh: MacroHost) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let items = mh.macro_dep_ns.items_view()
+    for i in 0..items.len() {
+        let _ = out.insert(items[i].clone())
+    }
+    out
+}
+
+pub fn MacroHost.resource_pairs(mh: MacroHost) -> Vec<(str, str)> {
+    let ks = mh.resource_files.keys_view()
+    let out: Vec<(str, str)> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if mh.resource_files.get_view(k) is .Some(v) {
+            out.push((k.clone(), v.to_owned()))
+        }
+    }
+    out
+}
+
+pub fn MacroHost.refresh_macro_dep_ns(mut mh: MacroHost, prog: light_cljs.ir.Program) {
+    mh.recompute_macro_dep_ns(prog)
+}
+
 pub fn MacroHost.has_macro(mh: MacroHost, ns: str, name: str) -> bool {
     mh.macros.contains("$ns/$name")
 }
@@ -327,6 +368,8 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     let bridge_b = std.bytes.Bytes.new()
     bridge_b.push_str(r"const r = globalThis.__lightRt; ")
     bridge_b.push_str(r"const mh = { macros: Object.create(null), configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new WeakMap() }; ")
+    bridge_b.push_str(r"mh.mapFrom = function(a) { const n = a.length, o = new Array(n); for (let i = 0; i < n; i++) o[i] = mh.fromDesc(a[i]); return o; }; ")
+    bridge_b.push_str(r"mh.mapTo = function(a, d) { const n = a.length, o = new Array(n); for (let i = 0; i < n; i++) o[i] = mh.toDesc(a[i], d); return o; }; ")
     bridge_b.push_str(r"mh.fromDesc = function(d) { ")
     bridge_b.push_str(r"const t = d[0]; ")
     bridge_b.push_str(r"if (t === 12) { const obj = mh.fromDesc(d[2]); if (obj && typeof obj === 'object') mh.ids.set(obj, d[1]); return obj; } ")
@@ -334,10 +377,10 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"if (t === 1 || t === 2 || t === 3) return d[1]; ")
     bridge_b.push_str(r"if (t === 4) return r.symbol(d[1], d[2]); ")
     bridge_b.push_str(r"if (t === 5) return r.keyword(d[1], d[2]); ")
-    bridge_b.push_str(r"if (t === 6) return r.listFromArray(d[1].map(x => mh.fromDesc(x))); ")
-    bridge_b.push_str(r"if (t === 7) return r.vectorFromArray(d[1].map(x => mh.fromDesc(x))); ")
-    bridge_b.push_str(r"if (t === 8) return r.mapFromArray(d[1].map(x => mh.fromDesc(x))); ")
-    bridge_b.push_str(r"if (t === 9) return r.setFromArray(d[1].map(x => mh.fromDesc(x))); ")
+    bridge_b.push_str(r"if (t === 6) return r.listFromArray(mh.mapFrom(d[1])); ")
+    bridge_b.push_str(r"if (t === 7) return r.vectorFromArray(mh.mapFrom(d[1])); ")
+    bridge_b.push_str(r"if (t === 8) return r.mapFromArray(mh.mapFrom(d[1])); ")
+    bridge_b.push_str(r"if (t === 9) return r.setFromArray(mh.mapFrom(d[1])); ")
     bridge_b.push_str(r"if (t === 10) return r.core.withMeta(mh.fromDesc(d[2]), mh.fromDesc(d[1])); ")
     bridge_b.push_str(r"if (t === 11) return r.core.rePattern(d[1]); ")
     bridge_b.push_str(r"throw new Error('unknown macro descriptor tag: ' + t); }; ")
@@ -355,10 +398,10 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"let inner; ")
     bridge_b.push_str(r"if (info.kind === 'symbol') inner = [4, info.namespace, info.name]; ")
     bridge_b.push_str(r"else if (info.kind === 'keyword') inner = [5, info.namespace, info.name]; ")
-    bridge_b.push_str(r"else if (info.kind === 'list' || info.kind === 'seq') inner = [6, info.items.map(x => mh.toDesc(x, depth + 1))]; ")
-    bridge_b.push_str(r"else if (info.kind === 'vector') inner = [7, info.items.map(x => mh.toDesc(x, depth + 1))]; ")
-    bridge_b.push_str(r"else if (info.kind === 'map') { const flat = []; for (const p of info.entries) { flat.push(mh.toDesc(p[0], depth + 1), mh.toDesc(p[1], depth + 1)); } inner = [8, flat]; } ")
-    bridge_b.push_str(r"else if (info.kind === 'set') inner = [9, info.items.map(x => mh.toDesc(x, depth + 1))]; ")
+    bridge_b.push_str(r"else if (info.kind === 'list' || info.kind === 'seq') inner = [6, mh.mapTo(info.items, depth + 1)]; ")
+    bridge_b.push_str(r"else if (info.kind === 'vector') inner = [7, mh.mapTo(info.items, depth + 1)]; ")
+    bridge_b.push_str(r"else if (info.kind === 'map') { const es = info.entries, en = es.length, flat = new Array(en * 2); for (let i = 0; i < en; i++) { const p = es[i]; flat[i * 2] = mh.toDesc(p[0], depth + 1); flat[i * 2 + 1] = mh.toDesc(p[1], depth + 1); } inner = [8, flat]; } ")
+    bridge_b.push_str(r"else if (info.kind === 'set') inner = [9, mh.mapTo(info.items, depth + 1)]; ")
     bridge_b.push_str(r"else throw new Error('unsupported macro result kind: ' + info.kind); ")
     bridge_b.push_str(r"if (info.kind !== 'keyword') { const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1), inner]; } ")
     bridge_b.push_str(r"return oid !== undefined ? [12, oid, inner] : inner; }; ")
@@ -494,6 +537,32 @@ pub fn MacroHost.fork_from_snapshot(snap: MacroHostSnapshot) -> Result<MacroHost
     .Ok(finalize_macro_host(move vm))
 }
 
+pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapshot) -> Result<(), str> {
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    if !bbp.vm.snapshot.restore_into(snap.snap, mut mh.vm, mut ctrl) {
+        return .Err("macro host snapshot restore failed: ${ctrl.error}")
+    }
+    mh.macros.clear()
+    mh.macro_units.clear()
+    mh.macro_sites.clear()
+    mh.pending_macros.clear()
+    mh.side_effect_exprs.clear()
+    mh.config_entries.clear()
+    mh.synced_defs.clear()
+    mh.pending_units.clear()
+    mh.macro_dep_ns.clear()
+    mh.resource_files.clear()
+    mh.uses_classify = false
+    mh.macro_dep_ns_count = 0
+    mh.macro_dep_rc_count = 0
+    mh.synced_expr_cursor = 0
+    mh.registration_version = 0
+    mh.rebind_handles()
+    mh.ensure_emit_assets()
+    mh.booted = true
+    .Ok(())
+}
+
 pub fn MacroHost.from_bbps_bytes(bytes: [u8]) -> Result<MacroHost, str> {
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     let .Some(vm) = bbp.vm.service_image.install_image(bytes, mut ctrl) else {
@@ -517,8 +586,8 @@ priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.F
 
 pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v3", rt_src, "bridge-v3")
-    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v3", key))
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v4", rt_src, "bridge-v4")
+    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v4", key))
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             if !bytes.is_empty() {
@@ -544,8 +613,8 @@ pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs {
 
 pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v3", rt_src, "bridge-v3")
-    if bbp.vm.runtime_cache.load_cached_image("mh-v3", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v4", rt_src, "bridge-v4")
+    if bbp.vm.runtime_cache.load_cached_image("mh-v4", key) is .Some(bytes) {
         if MacroHost.from_bbps_bytes(bytes) is .Ok(mh) {
             return .Ok(move mh)
         }
@@ -554,7 +623,7 @@ pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, st
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
         let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v3", key, img)
+        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v4", key, img)
     }
     .Ok(finalize_macro_host(move vm))
 }
@@ -616,6 +685,7 @@ pub fn MacroHost.fork_worker(mh: MacroHost) -> Result<MacroHost, str> {
     child.macro_dep_ns_count = mh.macro_dep_ns_count
     child.macro_dep_rc_count = mh.macro_dep_rc_count
     child.synced_expr_cursor = mh.synced_expr_cursor
+    child.registration_version = mh.registration_version
     child.base_bbps_cache = match mh.base_bbps_cache {
         .Some(bs) => {
             let c: Vec<u8> = Vec.with_capacity(bs.len())
@@ -966,6 +1036,7 @@ pub fn MacroHost.sync_definitions(mut mh: MacroHost, prog: light_cljs.ir.Program
     mh.flush_pending_units()?
     let .Some(manifest) = mh.manifest else { return .Err("macro host not booted") }
     let .Some(terse) = mh.terse else { return .Err("macro host not booted") }
+    if prog.exprs.is_empty() { return .Ok(()) }
     mh.recompute_macro_dep_ns(prog)
     let start: u64 = if mh.synced_expr_cursor <= prog.exprs.len() { mh.synced_expr_cursor } else { 0 }
     for ei in start..prog.exprs.len() {
@@ -1139,6 +1210,7 @@ pub fn MacroHost.register_macro_at(
     mh.macro_units.insert(key.clone(), unit.clone())
     mh.macro_sites.insert(key.clone(), (site_path.clone(), span_start, span_end))
     mh.pending_macros.insert(key.clone(), move unit)
+    mh.registration_version += 1
     .Ok(())
 }
 
@@ -1167,6 +1239,7 @@ pub fn MacroHost.register_cached_macro(
     mh.macro_units.insert(key.clone(), unit_js.clone())
     mh.macro_sites.insert(key.clone(), (site_path.clone(), span_start, span_end))
     mh.pending_macros.insert(key.clone(), unit_js.clone())
+    mh.registration_version += 1
 }
 
 pub fn MacroHost.expand_macro(

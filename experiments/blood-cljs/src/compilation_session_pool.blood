@@ -19,6 +19,9 @@ pub struct EngineSnapshot {
     pub macro_version: u64
     pub known_macros: Set<str>
     pub config_entries: Vec<(str, str)>
+    pub resource_files: Vec<(str, str)>
+    pub uses_classify: bool
+    pub macro_dep_ns: Set<str>
     pub prefix_cursor: u64
     pub prefix_bundles: u64
     pub prefix_env_bundles: u64
@@ -31,6 +34,9 @@ pub fn EngineSnapshot.empty(macro_version: u64) -> EngineSnapshot {
         macro_version
         known_macros: Set.new()
         config_entries: []
+        resource_files: []
+        uses_classify: false
+        macro_dep_ns: Set.new()
         prefix_cursor: 0
         prefix_bundles: 0
         prefix_env_bundles: 0
@@ -47,12 +53,18 @@ pub fn EngineSnapshot.from_macro_host(
     let live_snap = mh.capture_live_snapshot()?
     let known_macros = mh.clone_known_macros()
     let config_entries = mh.config_pairs()
+    let resource_files = mh.resource_pairs()
+    let uses_classify = mh.uses_classify()
+    let macro_dep_ns = mh.clone_macro_dep_ns()
     .Ok(EngineSnapshot {
         bbps_image: []
         vm_snap: .Some(move live_snap)
         macro_version
         known_macros: move known_macros
         config_entries: move config_entries
+        resource_files: move resource_files
+        uses_classify
+        macro_dep_ns: move macro_dep_ns
         prefix_cursor
         prefix_bundles
         prefix_env_bundles
@@ -109,7 +121,18 @@ pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: Eng
         return false
     }
     let host_res: Result<light_cljs.macro_host.MacroHost, str> = match snap.vm_snap {
-        .Some(ms) => light_cljs.macro_host.MacroHost.fork_from_snapshot(ms)
+        .Some(ms) => {
+            match std.mem.replace(mut slot.host, .None) {
+                .Some(existing) => {
+                    if existing.restore_from_snapshot(ms) is .Ok(_) {
+                        .Ok(move existing)
+                    } else {
+                        light_cljs.macro_host.MacroHost.fork_from_snapshot(ms)
+                    }
+                }
+                .None => light_cljs.macro_host.MacroHost.fork_from_snapshot(ms)
+            }
+        }
         .None => {
             if snap.bbps_image.is_empty() {
                 return false
@@ -123,9 +146,17 @@ pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: Eng
     for i in 0..snap.config_entries.len() {
         host.set_config(snap.config_entries[i].0, snap.config_entries[i].1)
     }
+    for i in 0..snap.resource_files.len() {
+        host.set_resource(snap.resource_files[i].0, snap.resource_files[i].1)
+    }
     let items = snap.known_macros.items_view()
     for i in 0..items.len() {
         let _ = host.macros.insert(items[i].clone())
+    }
+    host.set_uses_classify(snap.uses_classify)
+    let dep_items = snap.macro_dep_ns.items_view()
+    for i in 0..dep_items.len() {
+        host.add_macro_dep_ns(dep_items[i])
     }
     slot.host = .Some(move host)
     slot.active = true
@@ -340,9 +371,61 @@ pub fn run_pool_worker(
                 }
             }
             .DeferredUnit(du_job) => {
-                let (dres, cb2) = light_cljs.analyzer.analyze_deferred_unit_job(move du_job, move cb)
-                cb = move cb2
-                let _ = done_ch.send(.DeferredUnit(move dres))
+                if du_job.needs_engine {
+                    if !caps.bbps_fork_available {
+                        let pidx = du_job.pending_index
+                        let uidx = du_job.unit_index
+                        du_job.release()
+                        let _ = done_ch.send(.DeferredUnit(light_cljs.analyzer.DeferredUnitResult {
+                            pending_index: pidx
+                            unit_index: uidx
+                            publication: .None
+                        }))
+                        continue
+                    }
+                    let ready = eng_slot.can_run_engine()
+                        && eng_slot.macro_version == du_job.snap_macro_version
+                        && eng_slot.prefix_cursor == du_job.eng_cursor
+                    if !ready {
+                        let forked = du_job.engine_snap.try_fork_slot(mut eng_slot)
+                        if !forked {
+                            let pidx = du_job.pending_index
+                            let uidx = du_job.unit_index
+                            du_job.release()
+                            let _ = done_ch.send(.DeferredUnit(light_cljs.analyzer.DeferredUnitResult {
+                                pending_index: pidx
+                                unit_index: uidx
+                                publication: .None
+                            }))
+                            continue
+                        }
+                    }
+                    let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                        let pidx = du_job.pending_index
+                        let uidx = du_job.unit_index
+                        du_job.release()
+                        let _ = done_ch.send(.DeferredUnit(light_cljs.analyzer.DeferredUnitResult {
+                            pending_index: pidx
+                            unit_index: uidx
+                            publication: .None
+                        }))
+                        continue
+                    }
+                    let (dres, cb2, mh_back, poison) = light_cljs.analyzer.analyze_deferred_unit_job_with_host(
+                        move du_job, move cb, move mh
+                    )
+                    cb = move cb2
+                    if poison {
+                        eng_slot.retire()
+                    } else {
+                        eng_slot.host = .Some(move mh_back)
+                    }
+                    let _ = done_ch.send(.DeferredUnit(move dres))
+                } else {
+                    let (dres, cb2) = light_cljs.analyzer.analyze_deferred_unit_job(move du_job, move cb)
+                    cb = move cb2
+                    let _ = done_ch.send(.DeferredUnit(move dres))
+                }
             }
         }
     }

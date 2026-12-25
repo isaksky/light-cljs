@@ -1019,6 +1019,10 @@ pub fn NamespaceAnalysis.macro_version(na: NamespaceAnalysis) -> u64 {
     na.macro_version
 }
 
+pub fn NamespaceAnalysis.uses_classify(na: NamespaceAnalysis) -> bool {
+    na.macro_host.uses_classify()
+}
+
 pub fn NamespaceAnalysis.has_macros(na: NamespaceAnalysis) -> bool {
     !na.macro_host.macros.is_empty()
 }
@@ -1211,6 +1215,7 @@ pub fn NamespaceAnalysis.analyze_one(
     let ns_root: light_cljs.ir.ExprId = light_cljs.ir.ExprId { index: 0 }
     let fname = inp.resolution.source_name.clone() ?? inp.name.clone()
     let err_out: Option<LocatedAnalysisError> = .None
+    let reg_before = na.macro_host.registration_version
 
     let a_opt: Option<Analyzer> = match inp.compile_half {
         .Some(cljc) => {
@@ -1428,6 +1433,10 @@ pub fn NamespaceAnalysis.analyze_one(
     na.globals = a.globals
     na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     na.macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
+    if na.macro_host.registration_version != reg_before {
+        na.macro_host.refresh_macro_dep_ns(na.program)
+        na.macro_version += 1
+    }
     na.record_field_counts = std.mem.replace(mut a.record_field_counts, Map.new())
     na.global_mutations = std.mem.replace(mut a.global_mutations, [])
     na.active_snapshot_watermark = a.active_snapshot_watermark
@@ -1459,6 +1468,14 @@ pub fn NamespaceAnalysis.drain_front(
     let .Some(pn) = slot else {
         return .None
     }
+    let reg_before = na.macro_host.registration_version
+    let pn_ns = pn.analyzer.ns.clone()
+    let pn_had_ch = pn.analyzer.compile_half || pn.analyzer.two_file_active
+    let had_macro_unit = for ui in 0..pn.analyzer.deferred.len() {
+        if pn.analyzer.deferred[ui].is_macro || pn.analyzer.deferred[ui].compile_half {
+            break true
+        }
+    } else { false }
     let prog_in = std.mem.replace(mut na.program, light_cljs.ir.Program.new())
     let store_in = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
     let cb_in = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
@@ -1495,7 +1512,13 @@ pub fn NamespaceAnalysis.drain_front(
         na.global_mutations.clear()
         na.active_snapshot_watermark = 0
     }
-    if na.macro_host.macros.len() != 0 {
+    if na.macro_host.registration_version != reg_before {
+        na.macro_host.refresh_macro_dep_ns(na.program)
+    }
+    if na.macro_host.registration_version != reg_before
+        || pn_had_ch
+        || had_macro_unit
+        || na.macro_host.is_macro_dep_ns(pn_ns) {
         na.macro_version += 1
     }
     .Some(lazy_refs_since(na.program, first_lazy))
@@ -1668,6 +1691,7 @@ pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
     na.roots.push(outcome.root)
     na.ns_requires.push(move outcome.reqs)
     if !saved_macros.is_empty() {
+        na.macro_host.refresh_macro_dep_ns(na.program)
         na.macro_version += 1
     }
     .Ok(outcome.warnings_added)
@@ -1712,6 +1736,7 @@ pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
     na.roots.push(outcome.root)
     na.ns_requires.push(move outcome.reqs)
     if !saved_macros.is_empty() {
+        na.macro_host.refresh_macro_dep_ns(na.program)
         na.macro_version += 1
     }
     .Ok(outcome.warnings_added)

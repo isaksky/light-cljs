@@ -264,3 +264,128 @@ test "trackb task5 with_bbps_engine parallel macro callers and local-def coordin
         }
     }
 }
+
+test "stage8g macro_version stays stable across non-macro consumer drains" {
+    provide { std.sys.Host } {
+        let opts = light_cljs.analyzer.default_options()
+        let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .Some(173), true)
+        let .Ok(i0) = mk_ns_input(
+            "s8g.mac",
+            "s8g/mac.cljs",
+            "(ns s8g.mac)\n(defmacro wrap-inc [x] (list '+ x 1))\n",
+            0,
+            [],
+            []
+        ) else { assert false; return }
+        let _ = na.analyze_one(i0, false)?
+        while na.pending_merges() > 0 {
+            let _ = na.drain_front()?
+        }
+        let ver_after_mac = na.macro_version()
+        assert ver_after_mac >= 1
+
+        let c_names: [str] = ["s8g.c1", "s8g.c2", "s8g.c3"]
+        let c_paths: [str] = ["s8g/c1.cljs", "s8g/c2.cljs", "s8g/c3.cljs"]
+        let c_srcs: [str] = [
+            "(ns s8g.c1 (:require [s8g.mac :as m]))\n(defn f1 [x] (m/wrap-inc x))\n",
+            "(ns s8g.c2 (:require [s8g.mac :as m]))\n(defn f2 [x] (m/wrap-inc (+ x 2)))\n",
+            "(ns s8g.c3 (:require [s8g.mac :as m]))\n(defn f3 [x] (m/wrap-inc (+ x 3)))\n"
+        ]
+        for ci in 0..3 {
+            let .Ok(ic) = mk_ns_input(
+                c_names[ci],
+                c_paths[ci],
+                c_srcs[ci],
+                ci + 1,
+                [light_cljs.analyzer.AliasPair { alias: "m", target: "s8g.mac" }],
+                ["s8g.mac"]
+            ) else { assert false; return }
+            let _ = na.analyze_one(ic, ci == 2)?
+            while na.pending_merges() > 0 {
+                let _ = na.drain_front()?
+            }
+            assert na.macro_version() == ver_after_mac
+        }
+        let fin = na.finish(3, true)?
+        assert fin.program.namespaces.len() == 4
+    }
+}
+
+test "stage8g local defs before macro run on engine overlay without bail" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let opts = light_cljs.analyzer.default_options()
+            let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .Some(191), false)
+            let .Ok(imac) = mk_ns_input(
+                "s8gb.mac",
+                "s8gb/mac.cljs",
+                "(ns s8gb.mac)\n(defmacro wrap [x] (list '+ x 10))\n",
+                0,
+                [],
+                []
+            ) else { assert false; return }
+            let _ = na.analyze_one(imac, false)?
+            while na.pending_merges() > 0 { let _ = na.drain_front()? }
+            let .Ok(esnap) = na.capture_engine_snapshot() else { assert false; return }
+            let slot = light_cljs.compilation_session.EngineWorkerSlot.inactive(
+                0,
+                light_cljs.compilation_session.EngineWorkerCapabilities.with_bbps_fork(
+                    light_cljs.compilation_session.PoolPolicy.plain_only(2),
+                    1
+                )
+            )
+            assert slot.fork_from_snapshot(esnap)
+            let .Some(mh) = std.mem.replace(mut slot.host, .None) else { assert false; return }
+            let wave = na.shared_wave_snapshot()
+            let job = wave.job(1)
+            let .Ok(icons) = mk_ns_input(
+                "s8gb.cons",
+                "s8gb/cons.cljs",
+                "(ns s8gb.cons (:require [s8gb.mac :as m]))\n(def a 5)\n(def b (m/wrap a))\n",
+                1,
+                [light_cljs.analyzer.AliasPair { alias: "m", target: "s8gb.mac" }],
+                ["s8gb.mac"]
+            ) else {
+                job.release()
+                wave.release()
+                assert false
+                return
+            }
+            let (ov_res, _mh_back, bail, poison) = job.analyze_overlay_with_host(
+                move icons,
+                true,
+                light_cljs.compiler_reader.CoreBindings.new(),
+                move mh
+            )
+            wave.release()
+            assert !bail
+            assert !poison
+            let .Ok((pub_ns, _cb)) = ov_res else { assert false; return }
+            let _ = na.publish_overlay_namespace(move pub_ns, light_cljs.analyzer.LOCAL_UNIT_BASE_ID)
+            while na.pending_merges() > 0 { let _ = na.drain_front()? }
+            let fin = na.finish(1, true)?
+            assert fin.program.namespaces.len() == 2
+        }
+    }
+}
+
+test "stage8g macro-calling deferred units fan out deterministically across jobs 1 2 4" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let files: Vec<(str, str)> = [
+                ("s8gc/mac.cljs", "(ns s8gc.mac)\n(defmacro calc [a b] (list '+ (list '* a 3) b))\n"),
+                ("s8gc/a.cljs", "(ns s8gc.a (:require [s8gc.mac :as m]))\n(defn a0 [x] (m/calc x 1))\n(defn a1 [x] (m/calc x 2))\n(defn a2 [x] (m/calc x 3))\n(defn a3 [x] (m/calc x 4))\n"),
+                ("s8gc/b.cljs", "(ns s8gc.b (:require [s8gc.mac :as m]))\n(defn b0 [x] (m/calc x 5))\n(defn b1 [x] (m/calc x 6))\n(defn b2 [x] (m/calc x 7))\n(defn b3 [x] (m/calc x 8))\n"),
+                ("s8gc/c.cljs", "(ns s8gc.c (:require [s8gc.mac :as m]))\n(defn c0 [x] (m/calc x 9))\n(defn c1 [x] (m/calc x 10))\n(defn c2 [x] (m/calc x 11))\n(defn c3 [x] (m/calc x 12))\n"),
+                ("s8gc/main.cljs", "(ns s8gc.main (:require [s8gc.a :as a] [s8gc.b :as b] [s8gc.c :as c]))\n(+ (a/a0 1) (a/a3 2) (b/b1 3) (b/b2 4) (c/c0 5) (c/c3 6))\n")
+            ]
+            let (js1, w1) = compile_mem(files.view_of(), "s8gc.main", 1, false)?
+            let (js2, w2) = compile_mem(files.view_of(), "s8gc.main", 2, false)?
+            let (js4, w4) = compile_mem(files.view_of(), "s8gc.main", 4, false)?
+            assert js1 == js2
+            assert js1 == js4
+            assert w1.len() == w2.len()
+            assert w1.len() == w4.len()
+        }
+    }
+}

@@ -1042,7 +1042,7 @@ priv fn an_expand_quoted_source(
             }
             let (env_arena, env_id) = an_build_macro_env(mut a, sp, .Value)
             let exp_res = if a.base_active {
-                if a.local_defs_dirty {
+                if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
                     a.needs_coordinator_bail = true
                     fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: sp }
                 }
@@ -1147,7 +1147,7 @@ priv fn an_expand_macro(
         }
         let (env_arena, env_id) = an_build_macro_env(mut a, call_sp, context)
         let exp_res = if a.base_active {
-            if a.local_defs_dirty {
+            if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
                 a.needs_coordinator_bail = true
                 fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: call_sp }
             }

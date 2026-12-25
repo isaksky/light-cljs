@@ -2589,11 +2589,15 @@ priv fn submit_pending_deferred_batch(
     mut cached_wave_globals: u64
     mut cached_wave_macro_ver: u64
     mut cached_wave_epoch: u64
+    cached_eng: light_cljs.parallel_top_level.EngineSnapOpt
+    cached_eng_cursor: u64
+    engine_ready: bool
 ) -> SharedWaveOpt {
     let end_pending = na.pending_len()
     if from_pending >= end_pending { return move cached_wave }
     let any_eligible = for pi in from_pending..end_pending {
-        if na.has_eligible_deferred_units(pi) {
+        let (elig, _) = na.has_eligible_deferred_units_info(pi, engine_ready)
+        if elig {
             break true
         }
     } else { false }
@@ -2617,7 +2621,7 @@ priv fn submit_pending_deferred_batch(
     let out_wave: SharedWaveOpt = match cur_wave {
         .Some(w) => {
             for pi in from_pending..end_pending {
-                let jobs = na.prepare_deferred_jobs_shared(pi, foreign_epoch, w)
+                let jobs = na.prepare_deferred_jobs_shared(pi, foreign_epoch, w, cached_eng, cached_eng_cursor, engine_ready)
                 let jcount = jobs.len()
                 if jcount > 0 {
                     let prev = deferred_in_flight.lookup(pi) ?? 0
@@ -2697,9 +2701,11 @@ priv fn analyze_entry_with_backend_config_parallel(
                 drain_head += 1
                 let pidx = na.pending_head()
                 if pidx >= deferred_submitted_up_to {
+                    let eng_ready = max_eng > 0 && !cached_eng.is_none() && cached_eng_macro_ver == na.macro_version() && cached_eng_epoch == pt.foreign_mutation_epoch
                     cached_wave = submit_pending_deferred_batch(
                         mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
-                        move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch
+                        move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                        cached_eng, cached_eng_cursor, eng_ready
                     )
                 }
                 wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
@@ -2737,7 +2743,8 @@ priv fn analyze_entry_with_backend_config_parallel(
                 known_macros_init = true
             }
             if max_eng > 0 && na.has_macros() {
-                if pt.has_ready_engine_candidate(index, ld.ordered.len(), file_descs.view_of(), known_macros, macro_ver, 0, cfg.options.warning_mode, empty_skips) {
+                if pt.has_ready_engine_candidate(index, ld.ordered.len(), file_descs.view_of(), known_macros, macro_ver, 0, cfg.options.warning_mode, empty_skips)
+                    || (!na.uses_classify() && (cached_eng.is_none() || cached_eng_macro_ver != macro_ver || cached_eng_epoch != pt.foreign_mutation_epoch)) {
                     let eng_cursor = na.engine_cursor()
                     let eng_stale = cached_eng.is_none() || cached_eng_macro_ver != macro_ver || cached_eng_cursor != eng_cursor || cached_eng_epoch != pt.foreign_mutation_epoch
                     if eng_stale {
@@ -2752,9 +2759,11 @@ priv fn analyze_entry_with_backend_config_parallel(
                                 }
                                 let pidx = na.pending_head()
                                 if pidx >= deferred_submitted_up_to {
+                                    let eng_ready = max_eng > 0 && !cached_eng.is_none() && cached_eng_macro_ver == na.macro_version() && cached_eng_epoch == pt.foreign_mutation_epoch
                                     cached_wave = submit_pending_deferred_batch(
                                         mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
-                                        move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch
+                                        move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                                        cached_eng, cached_eng_cursor, eng_ready
                                     )
                                 }
                                 wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
@@ -2912,9 +2921,11 @@ priv fn analyze_entry_with_backend_config_parallel(
                             drain_head += 1
                             let pidx = na.pending_head()
                             if pidx >= deferred_submitted_up_to {
+                                let eng_ready = max_eng > 0 && !cached_eng.is_none() && cached_eng_macro_ver == na.macro_version() && cached_eng_epoch == pt.foreign_mutation_epoch
                                 cached_wave = submit_pending_deferred_batch(
                                     mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
-                                    move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch
+                                    move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                                    cached_eng, cached_eng_cursor, eng_ready
                                 )
                             }
                             wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
@@ -2965,10 +2976,13 @@ priv fn analyze_entry_with_backend_config_parallel(
 
             pt.note_published(index, cur_name, mutated_foreign)
             session.note_top_level_published(cur_name, pub_units)
-            if pt.in_flight < worker_n && na.pending_len() - deferred_submitted_up_to >= 2 && index + 1 < ld.ordered.len() {
+            let pending_unsubmitted = na.pending_len() - deferred_submitted_up_to
+            if ((pt.in_flight < worker_n && pending_unsubmitted >= 1) || (pt.in_flight < worker_n * 2 && pending_unsubmitted >= 4)) && index + 1 < ld.ordered.len() {
+                let eng_ready = max_eng > 0 && !cached_eng.is_none() && cached_eng_macro_ver == na.macro_version() && cached_eng_epoch == pt.foreign_mutation_epoch
                 cached_wave = submit_pending_deferred_batch(
                     mut na, mut deferred_submitted_up_to, index + 1, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
-                    move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch
+                    move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                    cached_eng, cached_eng_cursor, eng_ready
                 )
             }
             drain_indices.push(index)
@@ -2984,9 +2998,11 @@ priv fn analyze_entry_with_backend_config_parallel(
                 drain_head += 1
                 let pidx = na.pending_head()
                 if pidx >= deferred_submitted_up_to {
+                    let eng_ready = max_eng > 0 && !cached_eng.is_none() && cached_eng_macro_ver == na.macro_version() && cached_eng_epoch == pt.foreign_mutation_epoch
                     cached_wave = submit_pending_deferred_batch(
                         mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
-                        move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch
+                        move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                        cached_eng, cached_eng_cursor, eng_ready
                     )
                 }
                 wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
@@ -3579,7 +3595,8 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 known_macros_init = true
             }
             if max_eng > 0 && na.has_macros() {
-                if pt.has_ready_engine_candidate(index, ld.ordered.len(), file_descs.view_of(), known_macros, macro_ver, 0, cfg.options.warning_mode, skip_names) {
+                if pt.has_ready_engine_candidate(index, ld.ordered.len(), file_descs.view_of(), known_macros, macro_ver, 0, cfg.options.warning_mode, skip_names)
+                    || (!na.uses_classify() && index >= first_miss_idx) {
                     let eng_cursor = na.engine_cursor()
                     let eng_stale = cached_eng.is_none() || cached_eng_macro_ver != macro_ver || cached_eng_cursor != eng_cursor || cached_eng_epoch != pt.foreign_mutation_epoch
                     if eng_stale && na.pending_merges() == 0 {
@@ -3764,9 +3781,11 @@ priv fn analyze_entry_with_backend_cached_parallel(
 
             // Dispatch & drain `index`'s deferred units in parallel before capture so artifacts are self-contained.
             let sub_from = na.pending_len() - 1
+            let eng_ready = max_eng > 0 && !cached_eng.is_none() && cached_eng_macro_ver == na.macro_version() && cached_eng_epoch == pt.foreign_mutation_epoch
             cached_wave = submit_pending_deferred_batch(
                 mut na, mut sub_from, index + 1, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
-                move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch
+                move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                cached_eng, cached_eng_cursor, eng_ready
             )
             while na.pending_merges() > 0 {
                 let pidx = na.pending_head()

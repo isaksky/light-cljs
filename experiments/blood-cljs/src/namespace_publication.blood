@@ -308,7 +308,7 @@ priv fn analyze_overlay_impl(
     is_entry_result: bool
     move core_bindings: light_cljs.compiler_reader.CoreBindings
     move mh_opt: Option<light_cljs.macro_host.MacroHost>
-) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, Option<light_cljs.macro_host.MacroHost>, bool) {
+) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, Option<light_cljs.macro_host.MacroHost>, bool, bool) {
     let NamespaceJob {
         source_index: _job_src_idx
         base: base_shared
@@ -377,7 +377,7 @@ priv fn analyze_overlay_impl(
     }
     if refer_err is .Some(le) {
         release_compact_snap(move base_shared)
-        return (.Err(move le), move mh_opt, false)
+        return (.Err(move le), move mh_opt, false, false)
     }
 
     let combined_disc = match inp.compile_half {
@@ -435,7 +435,7 @@ priv fn analyze_overlay_impl(
                         kind: .MacroExpansion(e.message)
                         span: light_cljs.tokenizer.Span { start: e.span.start, end: e.span.end }
                     }
-                }), move mh_opt, false)
+                }), move mh_opt, false, false)
             }
         }
         rt_prepared = CompilerSyntaxOut {
@@ -624,24 +624,26 @@ priv fn analyze_overlay_impl(
             half: .Runtime
             error: light_cljs.ir.AnalysisError { kind: .InvalidForm("missing worker analyzer"), span: default_err_sp }
         }
-        return (.Err(move le), move mh_back, false)
+        return (.Err(move le), move mh_back, false, false)
     }
     let bail = a.needs_coordinator_bail
+    let entered_engine = a.entered_engine
     let cb_out = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     let mh_out = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
     let side_items_v = mh_out.side_effect_exprs.items_view()
     let side_effect_exprs: Vec<u64> = Vec.with_capacity(side_items_v.len())
     for si in 0..side_items_v.len() { side_effect_exprs.push(side_items_v[si]) }
+    if had_mh { mh_out.side_effect_exprs.clear() }
     let mh_back: Option<light_cljs.macro_host.MacroHost> = if had_mh { .Some(move mh_out) } else { .None }
     if err_out is .Some(le) {
-        return (.Err(move le), move mh_back, bail)
+        return (.Err(move le), move mh_back, bail, entered_engine)
     }
     if bail {
         return (.Err(LocatedAnalysisError {
             source_index: src_index
             half: .Runtime
             error: light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail to coordinator"), span: default_err_sp }
-        }), move mh_back, true)
+        }), move mh_back, true, entered_engine)
     }
 
     a.program.namespace_entries.insert(ns_root, ns_name.clone())
@@ -677,7 +679,6 @@ priv fn analyze_overlay_impl(
     }
     let local_unit_count = a.deferred.len()
     let first_expr = a.first_expr
-    let entered_engine = a.entered_engine
     let reflected_namespaces = std.mem.take(mut a.reflected_namespaces)
     let removed_rc = std.mem.take(mut a.removed_record_constructors)
     let gmuts = std.mem.take(mut a.global_mutations)
@@ -709,7 +710,8 @@ priv fn analyze_overlay_impl(
             reflected_namespaces: move reflected_namespaces
         }, move cb_out)),
         move mh_back,
-        false
+        false,
+        entered_engine
     )
 }
 
@@ -719,7 +721,7 @@ pub fn NamespaceJob.analyze_overlay_owned(
     is_entry_result: bool
     move core_bindings: light_cljs.compiler_reader.CoreBindings
 ) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, bool) {
-    let (res, _, bail) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .None)
+    let (res, _, bail, _) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .None)
     (res, bail)
 }
 
@@ -729,11 +731,12 @@ pub fn NamespaceJob.analyze_overlay_with_host(
     is_entry_result: bool
     move core_bindings: light_cljs.compiler_reader.CoreBindings
     move mh: light_cljs.macro_host.MacroHost
-) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool) {
-    let (res, mh_back, bail) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .Some(move mh))
+) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool, bool) {
+    let (res, mh_back, bail, entered_engine) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .Some(move mh))
     let out_mh = mh_back ?? light_cljs.macro_host.MacroHost.new()
     out_mh.reset_sync_cursor()
-    (res, move out_mh, bail)
+    let poison = (bail && entered_engine) || (!bail && res.is_err())
+    (res, move out_mh, bail, poison)
 }
 
 pub fn NamespaceAnalysis.publish_overlay_namespace(
@@ -882,10 +885,13 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
 pub linear struct DeferredUnitJob {
     pub pending_index: u64
     pub unit_index: u64
+    pub needs_engine: bool
+    pub eng_cursor: u64
     pub snap_globals_len: u64
     pub snap_macro_version: u64
     pub snap_foreign_epoch: u64
     base: std.sync.Shared<CompactResolutionSnapshot>
+    pub engine_snap: light_cljs.parallel_top_level.EngineSnapOpt
     hidden_globals_start: u64
     hidden_globals_end: u64
     extra_hidden_globals: Vec<u64>
@@ -916,8 +922,9 @@ pub linear struct DeferredUnitJob {
 }
 
 pub fn DeferredUnitJob.release(move job: DeferredUnitJob) {
-    let DeferredUnitJob { base, .. } = move job
+    let DeferredUnitJob { base, engine_snap, .. } = move job
     release_compact_snap(move base)
+    engine_snap.release()
 }
 
 pub struct DeferredUnitPublication {
@@ -1095,27 +1102,36 @@ priv fn has_any_key_since_idx(
 
 priv const MIN_PARALLEL_UNIT_NODES: u64 = 24
 
-pub fn NamespaceAnalysis.has_eligible_deferred_units(
+pub fn NamespaceAnalysis.has_eligible_deferred_units_info(
     na: NamespaceAnalysis
     pending_index: u64
-) -> bool {
-    if pending_index >= na.pending.len() { return false }
-    let .Some(pn) = na.pending[pending_index] else { return false }
-    if pn.analyzer.deferred.is_empty() { return false }
+    allow_engine: bool
+) -> (bool, bool) {
+    if pending_index >= na.pending.len() { return (false, false) }
+    let .Some(pn) = na.pending[pending_index] else { return (false, false) }
+    if pn.analyzer.deferred.is_empty() { return (false, false) }
     let known_macros = na.macro_host.macros
+    let can_eng = allow_engine && !na.macro_host.uses_classify() && !na.macro_host.is_macro_dep_ns(pn.analyzer.ns)
+    let any_elig = false
     for ui in 0..pn.analyzer.deferred.len() {
         let u = pn.analyzer.deferred[ui]
-        if !u.is_macro && u.form.nodes.len() >= MIN_PARALLEL_UNIT_NODES && light_cljs.compilation_session.is_deferred_unit_macro_free(
+        if u.is_macro { continue }
+        let mfree = light_cljs.compilation_session.is_deferred_unit_macro_free(
             u.form,
             known_macros,
             pn.analyzer.aliases.view_of(),
             pn.analyzer.resolution.refers.view_of(),
             pn.analyzer.ns
-        ) {
-            return true
+        )
+        if mfree {
+            if u.form.nodes.len() >= MIN_PARALLEL_UNIT_NODES {
+                any_elig = true
+            }
+        } else if can_eng && !u.compile_half && u.form.nodes.len() >= 1 {
+            return (true, true)
         }
     }
-    false
+    (any_elig, false)
 }
 
 pub fn NamespaceAnalysis.prepare_deferred_jobs_shared(
@@ -1123,6 +1139,9 @@ pub fn NamespaceAnalysis.prepare_deferred_jobs_shared(
     pending_index: u64
     foreign_epoch: u64
     wave: SharedWaveSnapshot
+    eng_snap: light_cljs.parallel_top_level.EngineSnapOpt
+    eng_cursor: u64
+    engine_ready: bool
 ) -> Vec<DeferredUnitJob> {
     let jobs: Vec<DeferredUnitJob> = Vec.new_linear()
     if pending_index >= na.pending.len() { return move jobs }
@@ -1131,18 +1150,24 @@ pub fn NamespaceAnalysis.prepare_deferred_jobs_shared(
     let known_macros = na.macro_host.macros
     let macro_ver = na.macro_version()
     let snap_globals_len = wave.snap_globals_len
+    let can_eng = engine_ready && !eng_snap.is_none() && !na.macro_host.uses_classify() && !na.macro_host.is_macro_dep_ns(pn.analyzer.ns)
 
     for ui in 0..pn.analyzer.deferred.len() {
         let u = pn.analyzer.deferred[ui]
-        if u.is_macro || u.form.nodes.len() < MIN_PARALLEL_UNIT_NODES { continue }
-        if !light_cljs.compilation_session.is_deferred_unit_macro_free(
+        if u.is_macro { continue }
+        let mfree = light_cljs.compilation_session.is_deferred_unit_macro_free(
             u.form,
             known_macros,
             pn.analyzer.aliases.view_of(),
             pn.analyzer.resolution.refers.view_of(),
             pn.analyzer.ns
-        ) {
-            continue
+        )
+        let needs_engine = false
+        if mfree {
+            if u.form.nodes.len() < MIN_PARALLEL_UNIT_NODES { continue }
+        } else {
+            if !can_eng || u.compile_half || u.form.nodes.len() < 1 { continue }
+            needs_engine = true
         }
         let unit_overrides: Vec<(u64, Option<light_cljs.ir.ExprId>, bool, GlobalFlags, Option<str>)> = []
         let h_start: u64 = 0
@@ -1199,13 +1224,21 @@ pub fn NamespaceAnalysis.prepare_deferred_jobs_shared(
                 rfc.insert(rfc_ks[ri], v)
             }
         }
+        let esnap_for_job: light_cljs.parallel_top_level.EngineSnapOpt = if needs_engine {
+            eng_snap.share_opt()
+        } else {
+            light_cljs.parallel_top_level.EngineSnapOpt.none()
+        }
         jobs.push_linear(DeferredUnitJob {
             pending_index
             unit_index: ui
+            needs_engine
+            eng_cursor: if needs_engine { eng_cursor } else { 0 }
             snap_globals_len
             snap_macro_version: macro_ver
             snap_foreign_epoch: foreign_epoch
             base: wave.base.share()
+            engine_snap: move esnap_for_job
             hidden_globals_start: h_start
             hidden_globals_end: h_end
             extra_hidden_globals: move extra_h
@@ -1238,17 +1271,21 @@ pub fn NamespaceAnalysis.prepare_deferred_jobs_shared(
     move jobs
 }
 
-pub fn analyze_deferred_unit_job(
+priv fn analyze_deferred_unit_job_impl(
     move job: DeferredUnitJob
     move core_bindings: light_cljs.compiler_reader.CoreBindings
-) -> (DeferredUnitResult, light_cljs.compiler_reader.CoreBindings) {
+    move mh_opt: Option<light_cljs.macro_host.MacroHost>
+) -> (DeferredUnitResult, light_cljs.compiler_reader.CoreBindings, Option<light_cljs.macro_host.MacroHost>, bool) {
     let DeferredUnitJob {
         pending_index: job_pending_index
         unit_index: job_unit_index
+        needs_engine: _job_needs_engine
+        eng_cursor: _job_eng_cursor
         snap_globals_len: job_snap_globals_len
         snap_macro_version: job_snap_macro_version
         snap_foreign_epoch: job_snap_foreign_epoch
         base: base_shared
+        engine_snap: job_engine_snap
         hidden_globals_start: job_h_start
         hidden_globals_end: job_h_end
         extra_hidden_globals: job_extra_hidden
@@ -1298,6 +1335,12 @@ pub fn analyze_deferred_unit_job(
         s_lazy_ns = b.shared_lazy_ns
     }
 
+    job_engine_snap.release()
+    let had_mh = mh_opt.is_some()
+    let init_macros: u64 = match mh_opt {
+        .Some(m) => m.macros.len()
+        .None => 0
+    }
     let a = new_analyzer(
         job_source,
         [],
@@ -1315,6 +1358,9 @@ pub fn analyze_deferred_unit_job(
         job_scope_override
     )
     configure_delta_analyzer(mut a, s_exprs, s_locals, s_recurs, s_strings, s_named, s_globals, s_js, s_ns, s_lazy_ns)
+    if move mh_opt is .Some(mh) {
+        a.macro_host = move mh
+    }
     a.deferred_unit = true
     a.top_level = false
     a.recur_target = .None
@@ -1395,14 +1441,26 @@ pub fn analyze_deferred_unit_job(
     release_compact_snap(move base_shared)
 
     let cb_out = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
-    if res.is_err() || a.macro_host.macros.len() != 0 || a.base_unit_mutated_existing || a.needs_coordinator_bail || !a.base_mutated_globals.is_empty() {
+    let mh_out = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
+    if had_mh {
+        mh_out.reset_sync_cursor()
+    }
+    let failed = res.is_err() || mh_out.macros.len() != init_macros || a.base_unit_mutated_existing || a.needs_coordinator_bail || !a.base_mutated_globals.is_empty()
+    let poison = res.is_err() && !a.needs_coordinator_bail
+    if failed {
+        if had_mh {
+            mh_out.side_effect_exprs.clear()
+        }
+        let mh_back: Option<light_cljs.macro_host.MacroHost> = if had_mh { .Some(move mh_out) } else { .None }
         return (
             DeferredUnitResult {
                 pending_index: job_pending_index
                 unit_index: job_unit_index
                 publication: .None
             },
-            move cb_out
+            move cb_out,
+            move mh_back,
+            poison
         )
     }
     let added_keys: Vec<(str, str)> = Vec.with_capacity(a.program.globals.len())
@@ -1414,16 +1472,19 @@ pub fn analyze_deferred_unit_job(
     let c_items = a.checked_array_exprs.items_view()
     for ci in 0..c_items.len() { checked_vec.push(c_items[ci]) }
     let se_vec: Vec<u64> = []
-    let se_items = a.macro_host.side_effect_exprs.items_view()
+    let se_items = mh_out.side_effect_exprs.items_view()
     for si in 0..se_items.len() {
         if se_items[si] >= first_expr {
             se_vec.push(se_items[si])
         }
     }
+    if had_mh {
+        mh_out.side_effect_exprs.clear()
+    }
+    let mh_back: Option<light_cljs.macro_host.MacroHost> = if had_mh { .Some(move mh_out) } else { .None }
     let warnings_out = std.mem.take(mut a.warnings)
     let frag_prog = std.mem.replace(mut a.program, light_cljs.ir.Program.new())
     a.globals_store = light_cljs.name_index.NameIndexStore.new()
-    a.macro_host = light_cljs.macro_host.MacroHost.new()
     let shared_pref = empty_shared_prefix(s_exprs, s_locals, s_recurs, s_strings, s_named, s_globals, s_js, s_ns)
 
     let pub_u = DeferredUnitPublication {
@@ -1450,8 +1511,28 @@ pub fn analyze_deferred_unit_job(
             unit_index: job_unit_index
             publication: .Some(std.Box.new(move pub_u))
         },
-        move cb_out
+        move cb_out,
+        move mh_back,
+        false
     )
+}
+
+pub fn analyze_deferred_unit_job(
+    move job: DeferredUnitJob
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+) -> (DeferredUnitResult, light_cljs.compiler_reader.CoreBindings) {
+    let (res, cb_out, _, _) = analyze_deferred_unit_job_impl(move job, move core_bindings, .None)
+    (move res, move cb_out)
+}
+
+pub fn analyze_deferred_unit_job_with_host(
+    move job: DeferredUnitJob
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    move mh: light_cljs.macro_host.MacroHost
+) -> (DeferredUnitResult, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, bool) {
+    let (res, cb_out, mh_back, poison) = analyze_deferred_unit_job_impl(move job, move core_bindings, .Some(move mh))
+    let out_mh = mh_back ?? light_cljs.macro_host.MacroHost.new()
+    (move res, move cb_out, move out_mh, poison)
 }
 
 pub fn NamespaceAnalysis.drain_front_with_results(
@@ -1468,6 +1549,14 @@ pub fn NamespaceAnalysis.drain_front_with_results(
     let .Some(pn) = slot else {
         return .Ok((.None, 0, 0))
     }
+    let reg_before = na.macro_host.registration_version
+    let pn_ns = pn.analyzer.ns.clone()
+    let pn_had_ch = pn.analyzer.compile_half || pn.analyzer.two_file_active
+    let had_macro_unit = for ui in 0..pn.analyzer.deferred.len() {
+        if pn.analyzer.deferred[ui].is_macro || pn.analyzer.deferred[ui].compile_half {
+            break true
+        }
+    } else { false }
     pn.analyzer.program = std.mem.replace(mut na.program, light_cljs.ir.Program.new())
     pn.analyzer.globals_store = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
     pn.analyzer.globals = na.globals
@@ -1693,7 +1782,13 @@ pub fn NamespaceAnalysis.drain_front_with_results(
         na.global_mutations.clear()
         na.active_snapshot_watermark = 0
     }
-    if na.macro_host.macros.len() != 0 {
+    if na.macro_host.registration_version != reg_before {
+        na.macro_host.refresh_macro_dep_ns(na.program)
+    }
+    if na.macro_host.registration_version != reg_before
+        || pn_had_ch
+        || had_macro_unit
+        || na.macro_host.is_macro_dep_ns(pn_ns) {
         na.macro_version += 1
     }
     .Ok((.Some(lazy_refs_since(na.program, first_lazy)), merged, fallbacks))
