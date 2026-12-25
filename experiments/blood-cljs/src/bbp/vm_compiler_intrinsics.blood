@@ -1,0 +1,674 @@
+namespace bbp.vm.compiler_intrinsics
+
+// Pure-Blood port of `crates/bbp-vm/src/compiler_intrinsics.rs` and
+// `compiler_hash.rs` Murmur3 primitives (matching ClojureScript runtime hashes
+// and `bbp-vm` bit-for-bit). All enums are flat scalars (`0 needs`).
+
+pub const RUNTIME_CLASS_VECTOR: i64 = 1
+pub const RUNTIME_CLASS_ENTRY: i64 = 3
+pub const RUNTIME_CLASS_TRANSIENT_VECTOR: i64 = 4
+pub const RUNTIME_CLASS_INDEXED_SEQ: i64 = 5
+pub const RUNTIME_CLASS_CHUNKED_SEQ: i64 = 6
+pub const RUNTIME_CLASS_LAST_VIEW: i64 = 11
+pub const RUNTIME_CLASS_LIST: i64 = 12
+pub const RUNTIME_CLASS_EMPTY_LIST: i64 = 13
+pub const RUNTIME_CLASS_CONS: i64 = 14
+pub const RUNTIME_CLASS_LAZY: i64 = 16
+pub const RUNTIME_CLASS_CHUNKED_CONS: i64 = 17
+pub const RUNTIME_CLASS_CHUNK: i64 = 18
+pub const RUNTIME_CLASS_KEYWORD: i64 = 20
+pub const RUNTIME_CLASS_SYMBOL: i64 = 21
+pub const RUNTIME_CLASS_ARRAY_MAP: i64 = 28
+pub const RUNTIME_CLASS_HASH_MAP: i64 = 29
+pub const RUNTIME_CLASS_TREE_MAP: i64 = 30
+pub const RUNTIME_CLASS_TRANSIENT_ARRAY_MAP: i64 = 31
+pub const RUNTIME_CLASS_TRANSIENT_HASH_MAP: i64 = 32
+pub const RUNTIME_CLASS_SET: i64 = 33
+pub const RUNTIME_CLASS_TRANSIENT_SET: i64 = 34
+pub const RUNTIME_CLASS_REDUCED: i64 = 35
+pub const RUNTIME_CLASS_QUEUE: i64 = 36
+pub const RUNTIME_CLASS_ATOM: i64 = 38
+pub const RUNTIME_CLASS_PROGRAM: i64 = 64
+pub const RUNTIME_CLASS_RECORD: i64 = 65
+pub const MAX_INTRINSIC_ARGS: u64 = 9
+
+@derive(Copy, Eq, Show)
+pub enum Intrinsic {
+    None
+    Equal
+    TestCounted
+    TestSequential
+    TestSeq
+    TestMap
+    TestSet
+    TestVector
+    TestList
+    TestColl
+    TestMapEntry
+    TestChunkedSeq
+    EqualPair
+    AppendOne
+    ReaderCopy
+    NotStructural
+    Hash
+    HashOrdered
+    HashPath
+    HashChars
+    HashNamed
+    HashInt
+    MixCollectionHash
+    DirectCount
+    Deref
+    ResetAtom
+    Meta
+    MetaOf
+    IsReduced
+    VectorNth
+    Str
+    Seq
+    First
+    Rest
+    Next
+    Get
+    Keyword
+    KeywordOf
+    SymbolOf
+    VectorStore
+    HoldsVector
+    IsEntry
+    MapOf
+    ViewOf
+    IsView
+    LazyOf
+    IsLazy
+    ChunkedConsOf
+    IsChunkedCons
+    ChunkOf
+    IsMapTransient
+    TransientSetOf
+    IsTransientCell
+    IsTransient
+    IsAtomCell
+    QueueHas
+    RecordTypeOf
+    IsTypeValue
+    RuntimeKind
+    OwnedKind
+    KindIn
+    SlotWrites
+    CellOf
+    IsCell
+}
+
+@derive(Copy, Eq)
+pub struct RuntimeKindSite {
+    pub oid: u32
+    pub reclaim: u32
+    pub rt_kind: i8
+    pub pad0: u8
+    pub pad1: u16
+}
+
+pub struct IntrinsicTable {
+    pub entries: Vec<Intrinsic>
+    pub runtime_kind_cache: Vec<RuntimeKindSite>
+    pub owned_mask: u64
+    pub kind_key: str
+    pub count_key: str
+    pub array_key: str
+    pub meta_key: str
+    pub fqn_key: str
+    pub name_key: str
+    pub ns_key: str
+    pub first_key: str
+    pub rest_key: str
+    pub atom_state_key: str
+    pub reduced_key: str
+    pub lazy_fn_key: str
+    pub chunk_key: str
+    pub state_key: str
+}
+
+pub fn IntrinsicTable.new() -> IntrinsicTable {
+    let cache: Vec<RuntimeKindSite> = Vec.with_capacity(256)
+    for _ in 0..256u64 {
+        cache.push(RuntimeKindSite { oid: 4294967295, reclaim: 0, rt_kind: -2, pad0: 0, pad1: 0 })
+    }
+    IntrinsicTable {
+        entries: []
+        runtime_kind_cache: move cache
+        owned_mask: 0xffffffffffffffff
+        kind_key: "cljs$$kind"
+        count_key: "cnt"
+        array_key: "arr"
+        meta_key: "meta"
+        fqn_key: "fqn"
+        name_key: "name"
+        ns_key: "ns"
+        first_key: "first"
+        rest_key: "rest"
+        atom_state_key: "state"
+        reduced_key: "val"
+        lazy_fn_key: "fn"
+        chunk_key: "chunk"
+        state_key: "state"
+    }
+}
+
+pub fn IntrinsicTable.register(mut reg: IntrinsicTable, oid: u32, op: Intrinsic) {
+    let u = oid.to_u64()
+    if reg.entries.len() <= u {
+        reg.entries.reserve(u + 1 - reg.entries.len())
+        while reg.entries.len() <= u {
+            reg.entries.push(.None)
+        }
+    }
+    reg.entries[u] = op
+}
+
+pub fn IntrinsicTable.lookup(reg: IntrinsicTable, callee: bbp.vm.value.Value) -> Intrinsic {
+    if !bbp.vm.value.is_object(callee) { return .None }
+    let u = bbp.vm.value.id(callee).to_u64()
+    if u >= reg.entries.len() { return .None }
+    reg.entries[u]
+}
+
+// ============================================================================
+// Exact Murmur3 hashing helpers matching `crates/bbp-vm/src/source_vm.rs`
+// ============================================================================
+
+@overflow(wrap)
+pub fn imul32(a: u32, b: u32) -> u32 { a * b }
+
+@overflow(wrap)
+pub fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+pub fn mix_k1(v: u32) -> u32 {
+    imul32(rotl32(imul32(v, 3432918353u32), 15u32), 461845907u32)
+}
+
+@overflow(wrap)
+pub fn mix_h1(h: u32, v: u32) -> u32 {
+    imul32(rotl32(h ^ v, 13u32), 5u32) + 3864292196u32
+}
+
+@overflow(wrap)
+pub fn fmix(h0: u32, length: u32) -> u32 {
+    let h = h0 ^ length
+    h = imul32(h ^ (h >> 16u32), 2246822507u32)
+    h = imul32(h ^ (h >> 13u32), 3266489909u32)
+    h ^ (h >> 16u32)
+}
+
+pub fn hash_int(v: u32) -> u32 {
+    if v == 0u32 { 0u32 } else { fmix(mix_h1(0u32, mix_k1(v)), 4u32) }
+}
+
+pub fn mix_collection_hash(basis: u32, count: i64) -> u32 {
+    fmix(mix_h1(0u32, mix_k1(basis)), (count.to_u64() & 0xffffffff).to_u32())
+}
+
+@overflow(wrap)
+pub fn hash_units(units: [u16]) -> u32 {
+    let n = units.len()
+    let h: u32 = 0
+    let i: u64 = 0
+    while i + 1 < n {
+        let a = units[i].to_u32()
+        let b = units[i + 1].to_u32()
+        h = mix_h1(h, mix_k1(a | (b << 16u32)))
+        i += 2
+    }
+    if i < n {
+        h = h ^ mix_k1(units[i].to_u32())
+    }
+    fmix(h, ((n * 2) & 0xffffffff).to_u32())
+}
+
+@overflow(wrap)
+pub fn hash_str_chars(s: str) -> u32 {
+    let bytes = std.bytes.of_str(s)
+    let units: Vec<u16> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b0 = bytes[i].to_u32()
+        if b0 < 0x80 {
+            units.push(b0.to_u16())
+            i += 1
+        } else if (b0 & 0xe0) == 0xc0 && i + 1 < bytes.len() {
+            let cp = ((b0 & 0x1f) << 6) | (bytes[i + 1].to_u32() & 0x3f)
+            units.push(cp.to_u16())
+            i += 2
+        } else if (b0 & 0xf0) == 0xe0 && i + 2 < bytes.len() {
+            let cp = ((b0 & 0x0f) << 12) | ((bytes[i + 1].to_u32() & 0x3f) << 6) | (bytes[i + 2].to_u32() & 0x3f)
+            units.push(cp.to_u16())
+            i += 3
+        } else if (b0 & 0xf8) == 0xf0 && i + 3 < bytes.len() {
+            let cp = ((b0 & 0x07) << 18) | ((bytes[i + 1].to_u32() & 0x3f) << 12)
+                | ((bytes[i + 2].to_u32() & 0x3f) << 6) | (bytes[i + 3].to_u32() & 0x3f)
+            let adj = cp - 0x10000
+            units.push((0xd800 | (adj >> 10)).to_u16())
+            units.push((0xdc00 | (adj & 0x3ff)).to_u16())
+            i += 4
+        } else {
+            units.push(0xfffd)
+            i += 1
+        }
+    }
+    hash_units(units)
+}
+
+@overflow(wrap)
+pub fn hash_chars(h: bbp.vm.eval_core.VmHeap, s: bbp.vm.value.Value) -> u32 {
+    if !bbp.vm.value.is_string(s) { return 0 }
+    let sid = bbp.vm.value.sid(s).to_u64()
+    if sid >= h.strings.len() { return 0 }
+    let e = h.strings[sid]
+    let n = e.len
+    let st = e.start
+    let acc: u32 = 0
+    let i: u64 = 0
+    while i + 1 < n {
+        let a = h.units[st + i].to_u32()
+        let b = h.units[st + i + 1].to_u32()
+        acc = mix_h1(acc, mix_k1(a | (b << 16u32)))
+        i += 2
+    }
+    if i < n {
+        acc = acc ^ mix_k1(h.units[st + i].to_u32())
+    }
+    fmix(acc, ((n * 2) & 0xffffffff).to_u32())
+}
+
+@overflow(wrap)
+pub fn string_java_hash_units(h: bbp.vm.eval_core.VmHeap, s: bbp.vm.value.Value) -> u32 {
+    if !bbp.vm.value.is_string(s) { return 0 }
+    let sid = bbp.vm.value.sid(s).to_u64()
+    if sid >= h.strings.len() { return 0 }
+    let e = h.strings[sid]
+    let acc: u32 = 0
+    for i in 0..e.len {
+        acc = imul32(acc, 31u32) + h.units[e.start + i].to_u32()
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn string_java_hash_str(s: str) -> u32 {
+    let acc: u32 = 0
+    for b in std.bytes.of_str(s) {
+        acc = imul32(acc, 31u32) + b.to_u32()
+    }
+    acc
+}
+
+@overflow(wrap)
+pub fn hash_named_raw(name_hash: u32, ns_str_hash: u32) -> u32 {
+    let shifted: u32 = (name_hash >> 2u32) | (if name_hash >= 2147483648u32 { 3221225472u32 } else { 0u32 })
+    name_hash ^ (ns_str_hash + 2654435769u32 + (name_hash << 6u32) + shifted)
+}
+
+pub fn hash_named(h: bbp.vm.eval_core.VmHeap, name: bbp.vm.value.Value, ns: bbp.vm.value.Value) -> u32 {
+    let seed = hash_chars(h, name)
+    let space = if bbp.vm.value.is_string(ns) { string_java_hash_units(h, ns) } else { 0u32 }
+    hash_named_raw(seed, space)
+}
+
+@overflow(wrap)
+pub fn hash_ordered_words(items: [u32]) -> u32 {
+    let acc: u32 = 1
+    for hv in items {
+        acc = imul32(acc, 31u32) + hv
+    }
+    mix_collection_hash(acc, items.len().to_i64())
+}
+
+@overflow(wrap)
+pub fn hash_unordered_words(items: [u32]) -> u32 {
+    let acc: u32 = 0
+    for hv in items {
+        acc = acc + hv
+    }
+    mix_collection_hash(acc, items.len().to_i64())
+}
+
+// ============================================================================
+// Slot accessors & runtime class classification
+// ============================================================================
+
+pub fn dense_slot(h: bbp.vm.eval_core.VmHeap, a: bbp.vm.value.Value, i: i64) -> bbp.vm.value.Value {
+    if i < 0 || !bbp.vm.value.is_object(a) { return bbp.vm.value.js_hole() }
+    let oid = bbp.vm.value.id(a).to_u64()
+    if oid >= h.objs.len() { return bbp.vm.value.js_hole() }
+    if !(h.objs[oid].kind is .Array) { return bbp.vm.value.js_hole() }
+    let idx = i.to_u64()
+    if idx >= h.objs[oid].elems.len() { return bbp.vm.value.js_hole() }
+    h.objs[oid].elems[idx]
+}
+
+pub fn data_slot(h: bbp.vm.eval_core.VmHeap, receiver: bbp.vm.value.Value, key: str) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_object(receiver) { return bbp.vm.value.js_hole() }
+    let oid = bbp.vm.value.id(receiver).to_u64()
+    if oid >= h.objs.len() { return bbp.vm.value.js_hole() }
+    let cur: Option<u32> = .Some(oid.to_u32())
+    let depth: u64 = 0
+    while cur is .Some(cid) && depth < 16 {
+        depth += 1
+        let u = cid.to_u64()
+        if u >= h.objs.len() { break }
+        match h.get_prop_own_idx(u, key) {
+            .Some(pi) => {
+                let p = h.objs[u].props[pi]
+                if !bbp.vm.value.is_hole(p.getter) || !bbp.vm.value.is_hole(p.setter) {
+                    return bbp.vm.value.js_hole()
+                }
+                return p.value
+            }
+            .None => cur = h.objs[u].proto
+        }
+    }
+    bbp.vm.value.js_undefined()
+}
+
+pub fn class_index(v: bbp.vm.value.Value) -> i64 {
+    if !bbp.vm.value.is_number(v) { return -1 }
+    let n = bbp.vm.value.num(v)
+    if n < 0.0f64 || n > 65.0f64 || bbp.rt.math.trunc_f64(n) != n { return -1 }
+    n.to_i64()
+}
+
+pub fn fast_class_index(mut reg: IntrinsicTable, h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> i64 {
+    if bbp.vm.value.is_object(v) && reg.runtime_kind_cache.len() == 256 {
+        let oid = bbp.vm.value.id(v)
+        let idx = ((oid.to_u64() * 1619) & 255)
+        let site = reg.runtime_kind_cache[idx]
+        if site.oid == oid && site.reclaim == h.gc_collections.to_u32() && site.rt_kind != -2 {
+            return site.rt_kind.to_i64()
+        }
+        let kv = data_slot(h, v, reg.kind_key)
+        let k = class_index(kv)
+        let rk: i8 = if k >= 0 && k <= 65 { k.to_i8() } else { -1 }
+        reg.runtime_kind_cache[idx] = RuntimeKindSite {
+            oid
+            reclaim: h.gc_collections.to_u32()
+            rt_kind: rk
+            pad0: 0
+            pad1: 0
+        }
+        return k
+    }
+    if !bbp.vm.value.is_object(v) { return -1 }
+    class_index(data_slot(h, v, reg.kind_key))
+}
+
+priv fn kind_owned(reg: IntrinsicTable, k: i64) -> bool {
+    if k < 0 || k >= 64 { return false }
+    (reg.owned_mask & (1u64 << k.to_u64())) != 0
+}
+
+pub fn runtime_value(
+    mut reg: IntrinsicTable,
+    h: bbp.vm.eval_core.VmHeap,
+    op: Intrinsic,
+    v: bbp.vm.value.Value
+) -> bbp.vm.value.Value {
+    let k = fast_class_index(mut reg, h, v)
+    match op {
+        .RuntimeKind => bbp.vm.value.number(if kind_owned(reg, k) { k.to_f64() } else { 0.0f64 })
+        .SlotWrites => bbp.vm.value.boolean(k > 0 && kind_owned(reg, k))
+        .IsTypeValue => bbp.vm.value.boolean(k >= 64)
+        .KeywordOf => if k == RUNTIME_CLASS_KEYWORD { v } else { bbp.vm.value.js_undefined() }
+        .SymbolOf => if k == RUNTIME_CLASS_SYMBOL { v } else { bbp.vm.value.js_undefined() }
+        .IsEntry => bbp.vm.value.boolean(k == RUNTIME_CLASS_ENTRY)
+        .VectorStore => if k >= RUNTIME_CLASS_VECTOR && k <= RUNTIME_CLASS_ENTRY { v } else { bbp.vm.value.js_undefined() }
+        .HoldsVector => bbp.vm.value.boolean(k >= RUNTIME_CLASS_VECTOR && k <= RUNTIME_CLASS_ENTRY)
+        .MapOf => if k == RUNTIME_CLASS_ARRAY_MAP || k == RUNTIME_CLASS_HASH_MAP || k == RUNTIME_CLASS_TREE_MAP { v } else { bbp.vm.value.js_undefined() }
+        .IsView => bbp.vm.value.boolean(k >= RUNTIME_CLASS_INDEXED_SEQ && k <= RUNTIME_CLASS_LAST_VIEW)
+        .ViewOf => if k >= RUNTIME_CLASS_INDEXED_SEQ && k <= RUNTIME_CLASS_LAST_VIEW { v } else { bbp.vm.value.js_undefined() }
+        .IsLazy => bbp.vm.value.boolean(k == RUNTIME_CLASS_LAZY)
+        .LazyOf => if k == RUNTIME_CLASS_LAZY { v } else { bbp.vm.value.js_undefined() }
+        .IsChunkedCons => bbp.vm.value.boolean(k == RUNTIME_CLASS_CHUNKED_CONS)
+        .ChunkedConsOf => if k == RUNTIME_CLASS_CHUNKED_CONS { v } else { bbp.vm.value.js_undefined() }
+        .ChunkOf => if k == RUNTIME_CLASS_CHUNK { v } else { bbp.vm.value.js_undefined() }
+        .IsMapTransient => bbp.vm.value.boolean(k == RUNTIME_CLASS_TRANSIENT_ARRAY_MAP || k == RUNTIME_CLASS_TRANSIENT_HASH_MAP)
+        .IsTransientCell => bbp.vm.value.boolean(k == RUNTIME_CLASS_TRANSIENT_VECTOR)
+        .TransientSetOf => if k == RUNTIME_CLASS_TRANSIENT_SET { v } else { bbp.vm.value.js_undefined() }
+        .IsTransient => bbp.vm.value.boolean(k == RUNTIME_CLASS_TRANSIENT_VECTOR || k == RUNTIME_CLASS_TRANSIENT_ARRAY_MAP || k == RUNTIME_CLASS_TRANSIENT_HASH_MAP || k == RUNTIME_CLASS_TRANSIENT_SET)
+        .IsAtomCell => bbp.vm.value.boolean(k == RUNTIME_CLASS_ATOM)
+        .QueueHas => bbp.vm.value.boolean(k == RUNTIME_CLASS_QUEUE)
+        .RecordTypeOf => if k == RUNTIME_CLASS_RECORD { data_slot(h, v, reg.kind_key) } else { bbp.vm.value.js_undefined() }
+        .CellOf => if k == RUNTIME_CLASS_LAZY || k == RUNTIME_CLASS_ATOM || k == RUNTIME_CLASS_REDUCED { v } else { bbp.vm.value.js_undefined() }
+        .IsCell => bbp.vm.value.boolean(k == RUNTIME_CLASS_LAZY || k == RUNTIME_CLASS_ATOM || k == RUNTIME_CLASS_REDUCED)
+        _ => bbp.vm.value.js_hole()
+    }
+}
+
+pub fn test_predicate(
+    mut reg: IntrinsicTable,
+    h: bbp.vm.eval_core.VmHeap,
+    op: Intrinsic,
+    v: bbp.vm.value.Value
+) -> bbp.vm.value.Value {
+    let k = fast_class_index(mut reg, h, v)
+    let matched = match op {
+        .TestVector => k == RUNTIME_CLASS_VECTOR || k == RUNTIME_CLASS_ENTRY
+        .TestList => k == RUNTIME_CLASS_LIST || k == RUNTIME_CLASS_EMPTY_LIST
+        .TestMap => k == RUNTIME_CLASS_ARRAY_MAP || k == RUNTIME_CLASS_HASH_MAP || k == RUNTIME_CLASS_TREE_MAP || k == RUNTIME_CLASS_RECORD
+        .TestSet => k == RUNTIME_CLASS_SET
+        .TestMapEntry => k == RUNTIME_CLASS_ENTRY
+        .TestChunkedSeq => k == RUNTIME_CLASS_CHUNKED_SEQ || k == RUNTIME_CLASS_CHUNKED_CONS
+        .TestSeq => k == RUNTIME_CLASS_LIST || k == RUNTIME_CLASS_CONS || k == RUNTIME_CLASS_INDEXED_SEQ || k == RUNTIME_CLASS_CHUNKED_SEQ || k == RUNTIME_CLASS_CHUNKED_CONS || k == RUNTIME_CLASS_LAZY
+        .TestSequential => k == RUNTIME_CLASS_VECTOR || k == RUNTIME_CLASS_ENTRY || k == RUNTIME_CLASS_LIST || k == RUNTIME_CLASS_EMPTY_LIST || k == RUNTIME_CLASS_CONS || k == RUNTIME_CLASS_INDEXED_SEQ || k == RUNTIME_CLASS_CHUNKED_SEQ || k == RUNTIME_CLASS_CHUNKED_CONS || k == RUNTIME_CLASS_QUEUE
+        .TestCounted => k == RUNTIME_CLASS_VECTOR || k == RUNTIME_CLASS_ENTRY || k == RUNTIME_CLASS_LIST || k == RUNTIME_CLASS_EMPTY_LIST || k == RUNTIME_CLASS_ARRAY_MAP || k == RUNTIME_CLASS_HASH_MAP || k == RUNTIME_CLASS_TREE_MAP || k == RUNTIME_CLASS_SET || k == RUNTIME_CLASS_QUEUE || k == RUNTIME_CLASS_RECORD
+        .TestColl => k == RUNTIME_CLASS_VECTOR || k == RUNTIME_CLASS_ENTRY || k == RUNTIME_CLASS_LIST || k == RUNTIME_CLASS_EMPTY_LIST || k == RUNTIME_CLASS_CONS || k == RUNTIME_CLASS_ARRAY_MAP || k == RUNTIME_CLASS_HASH_MAP || k == RUNTIME_CLASS_TREE_MAP || k == RUNTIME_CLASS_SET || k == RUNTIME_CLASS_QUEUE || k == RUNTIME_CLASS_RECORD
+        _ => return bbp.vm.value.js_hole()
+    }
+    bbp.vm.value.boolean(matched)
+}
+
+pub fn direct_count(mut reg: IntrinsicTable, h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    if bbp.vm.value.is_null(v) || bbp.vm.value.is_undefined(v) {
+        return bbp.vm.value.number(0.0f64)
+    }
+    if bbp.vm.value.is_string(v) {
+        return bbp.vm.value.number(h.str_len(v).to_f64())
+    }
+    if bbp.vm.value.is_object(v) {
+        let oid = bbp.vm.value.id(v).to_u64()
+        if oid < h.objs.len() && (h.objs[oid].kind is .Array) {
+            return bbp.vm.value.number(h.objs[oid].elems.len().to_f64())
+        }
+        let k = fast_class_index(mut reg, h, v)
+        if k == RUNTIME_CLASS_EMPTY_LIST { return bbp.vm.value.number(0.0f64) }
+        if k == RUNTIME_CLASS_ENTRY { return bbp.vm.value.number(2.0f64) }
+        let c = data_slot(h, v, reg.count_key)
+        if bbp.vm.value.is_number(c) { return c }
+    }
+    bbp.vm.value.js_hole()
+}
+
+pub fn vector_nth(reg: IntrinsicTable, h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, idx_v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_number(idx_v) { return bbp.vm.value.js_hole() }
+    let idx_f = bbp.vm.value.num(idx_v)
+    if idx_f < 0.0f64 || bbp.rt.math.trunc_f64(idx_f) != idx_f { return bbp.vm.value.js_hole() }
+    let arr = data_slot(h, v, reg.array_key)
+    dense_slot(h, arr, idx_f.to_i64())
+}
+
+pub fn deref_atom(reg: IntrinsicTable, h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    let val = data_slot(h, v, reg.atom_state_key)
+    if bbp.vm.value.is_hole(val) { bbp.vm.value.js_hole() } else { val }
+}
+
+pub fn reset_atom(reg: IntrinsicTable, mut h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, next_v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_object(v) { return bbp.vm.value.js_hole() }
+    let oid = bbp.vm.value.id(v).to_u64()
+    if oid >= h.objs.len() { return bbp.vm.value.js_hole() }
+    h.set_prop_own(oid, reg.atom_state_key, next_v)
+    next_v
+}
+
+pub fn meta_of(reg: IntrinsicTable, h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_object(v) { return bbp.vm.value.js_null() }
+    let m = data_slot(h, v, reg.meta_key)
+    if bbp.vm.value.is_hole(m) || bbp.vm.value.is_undefined(m) { bbp.vm.value.js_null() } else { m }
+}
+
+pub fn is_reduced(mut reg: IntrinsicTable, h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    bbp.vm.value.boolean(fast_class_index(mut reg, h, v) == RUNTIME_CLASS_REDUCED)
+}
+
+pub fn not_structural(h: bbp.vm.eval_core.VmHeap, a: bbp.vm.value.Value, b: bbp.vm.value.Value) -> bool {
+    if a.word == b.word { return false }
+    if bbp.vm.value.is_null(a) || bbp.vm.value.is_undefined(a) || bbp.vm.value.is_null(b) || bbp.vm.value.is_undefined(b) {
+        return true
+    }
+    if bbp.vm.value.is_number(a) && bbp.vm.value.is_number(b) {
+        return bbp.vm.value.num(a) != bbp.vm.value.num(b)
+    }
+    if bbp.vm.value.is_string(a) && bbp.vm.value.is_string(b) {
+        return !bbp.vm.eval_core.strict_eq(h, a, b)
+    }
+    false
+}
+
+pub fn string_parts(mut h: bbp.vm.eval_core.VmHeap, args: [bbp.vm.value.Value]) -> bbp.vm.value.Value {
+    if args.is_empty() { return h.intern_str("") }
+    if args.len() > MAX_INTRINSIC_ARGS { return bbp.vm.value.js_hole() }
+    if args.len() == 1 {
+        let v = args[0]
+        if bbp.vm.value.is_string(v) { return v }
+        if bbp.vm.value.is_null(v) || bbp.vm.value.is_undefined(v) { return h.intern_str("") }
+        if bbp.vm.value.is_number(v) || bbp.vm.value.is_bool(v) {
+            return h.intern_str(bbp.vm.eval_core.to_str_utf8(h, v))
+        }
+        return bbp.vm.value.js_hole()
+    }
+    let out = std.bytes.Bytes.new()
+    for v in args {
+        if bbp.vm.value.is_string(v) {
+            out.push_str(h.str_as_utf8(v))
+        } else if bbp.vm.value.is_number(v) || bbp.vm.value.is_bool(v) {
+            out.push_str(bbp.vm.eval_core.to_str_utf8(h, v))
+        } else if bbp.vm.value.is_null(v) || bbp.vm.value.is_undefined(v) {
+            ()
+        } else {
+            return bbp.vm.value.js_hole()
+        }
+    }
+    h.intern_str(out.to_str() ?? "")
+}
+
+pub fn copy_reader_row(mut h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, depth: i64) -> bbp.vm.value.Value {
+    if bbp.vm.value.is_string(v) { return v }
+    if depth == 0 || !bbp.vm.value.is_object(v) { return bbp.vm.value.js_hole() }
+    let oid = bbp.vm.value.id(v).to_u64()
+    if oid >= h.objs.len() || !(h.objs[oid].kind is .Array) { return bbp.vm.value.js_hole() }
+    let n = h.objs[oid].elems.len()
+    let copied: Vec<bbp.vm.value.Value> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = h.objs[oid].elems[i]
+        let c = if bbp.vm.value.is_string(item) { item } else { copy_reader_row(mut h, item, depth - 1) }
+        if bbp.vm.value.is_hole(c) { return bbp.vm.value.js_hole() }
+        copied.push(c)
+    }
+    let noid = h.alloc_obj(.Array, .Some(h.arr_proto))
+    for cv in copied { h.objs[noid.to_u64()].elems.push(cv) }
+    bbp.vm.value.object(noid.to_i64())
+}
+
+pub fn kind_in(args: [bbp.vm.value.Value]) -> bbp.vm.value.Value {
+    if args.len() < 2 || !bbp.vm.value.is_number(args[0]) || !bbp.vm.value.is_number(args[1]) {
+        return bbp.vm.value.js_hole()
+    }
+    let k = class_index(args[0])
+    if k < 0 || k >= 32 { return bbp.vm.value.boolean(false) }
+    let mask = bbp.vm.eval_core.to_uint32(bbp.vm.value.num(args[1]))
+    bbp.vm.value.boolean((mask & (1i64 << k)) != 0)
+}
+
+pub fn install_intrinsics(mut reg: IntrinsicTable, h: bbp.vm.eval_core.VmHeap, table_val: bbp.vm.value.Value) -> u64 {
+    if !bbp.vm.value.is_object(table_val) { return 0 }
+    let oid = bbp.vm.value.id(table_val).to_u64()
+    if oid >= h.objs.len() { return 0 }
+    let installed: u64 = 0
+    for prop in h.objs[oid].props {
+        if !bbp.vm.value.is_object(prop.value) { continue }
+        let fn_oid = bbp.vm.value.id(prop.value)
+        let op: Intrinsic = match prop.key {
+            "hashChars" => .HashChars
+            "hashNamed" => .HashNamed
+            "hashInt" => .HashInt
+            "mixCollectionHash" => .MixCollectionHash
+            "str" => .Str
+            "count" => .DirectCount
+            "deref" => .Deref
+            "resetAtom" => .ResetAtom
+            "meta" => .MetaOf
+            "isReduced" => .IsReduced
+            "vectorNth" => .VectorNth
+            "runtimeKind" => .RuntimeKind
+            "ownedKind" => .OwnedKind
+            "kindIn" => .KindIn
+            "readerCopy" => .ReaderCopy
+            _ => .None
+        }
+        if !(op is .None) {
+            reg.register(fn_oid, op)
+            installed += 1
+        }
+    }
+    installed
+}
+
+pub fn try_intrinsic(
+    mut reg: IntrinsicTable,
+    mut h: bbp.vm.eval_core.VmHeap,
+    callee: bbp.vm.value.Value,
+    args: [bbp.vm.value.Value]
+) -> Option<bbp.vm.value.Value> {
+    let op = reg.lookup(callee)
+    if op is .None { return .None }
+    let v = if args.is_empty() { bbp.vm.value.js_undefined() } else { args[0] }
+    let res: bbp.vm.value.Value = match op {
+        .Str => string_parts(mut h, args)
+        .ReaderCopy => copy_reader_row(mut h, v, 3)
+        .DirectCount => direct_count(mut reg, h, v)
+        .Deref => deref_atom(reg, h, v)
+        .ResetAtom => if args.len() >= 2 { reset_atom(reg, mut h, v, args[1]) } else { bbp.vm.value.js_hole() }
+        .Meta | .MetaOf => meta_of(reg, h, v)
+        .IsReduced => is_reduced(mut reg, h, v)
+        .VectorNth => if args.len() >= 2 { vector_nth(reg, h, v, args[1]) } else { bbp.vm.value.js_hole() }
+        .NotStructural => if args.len() >= 2 { bbp.vm.value.boolean(not_structural(h, v, args[1])) } else { bbp.vm.value.js_hole() }
+        .HashChars => bbp.vm.value.number(bbp.vm.eval_core.signed32(hash_chars(h, v).to_i64()).to_f64())
+        .HashNamed => {
+            let name = data_slot(h, v, reg.name_key)
+            let ns = data_slot(h, v, reg.ns_key)
+            bbp.vm.value.number(bbp.vm.eval_core.signed32(hash_named(h, name, ns).to_i64()).to_f64())
+        }
+        .HashInt => {
+            if !bbp.vm.value.is_number(v) { return .None }
+            let u = bbp.vm.eval_core.to_uint32(bbp.vm.value.num(v)).to_u32()
+            bbp.vm.value.number(bbp.vm.eval_core.signed32(hash_int(u).to_i64()).to_f64())
+        }
+        .MixCollectionHash => {
+            if args.len() < 2 || !bbp.vm.value.is_number(v) || !bbp.vm.value.is_number(args[1]) { return .None }
+            let b = bbp.vm.eval_core.to_uint32(bbp.vm.value.num(v)).to_u32()
+            let cnt = bbp.vm.eval_core.to_uint32(bbp.vm.value.num(args[1]))
+            bbp.vm.value.number(bbp.vm.eval_core.signed32(mix_collection_hash(b, cnt).to_i64()).to_f64())
+        }
+        .OwnedKind => bbp.vm.value.boolean(kind_owned(reg, class_index(v)))
+        .KindIn => kind_in(args)
+        .TestCounted | .TestSequential | .TestSeq | .TestMap | .TestSet | .TestVector | .TestList | .TestColl | .TestMapEntry | .TestChunkedSeq => {
+            test_predicate(mut reg, h, op, v)
+        }
+        .RuntimeKind | .SlotWrites | .IsTypeValue | .KeywordOf | .SymbolOf | .IsEntry | .VectorStore | .HoldsVector
+        | .MapOf | .IsView | .ViewOf | .IsLazy | .LazyOf | .IsChunkedCons | .ChunkedConsOf | .ChunkOf
+        | .IsMapTransient | .IsTransientCell | .TransientSetOf | .IsTransient | .IsAtomCell | .QueueHas
+        | .RecordTypeOf | .CellOf | .IsCell => runtime_value(mut reg, h, op, v)
+        _ => bbp.vm.value.js_hole()
+    }
+    if bbp.vm.value.is_hole(res) { .None } else { .Some(res) }
+}

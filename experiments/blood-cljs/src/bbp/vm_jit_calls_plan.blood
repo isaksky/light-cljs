@@ -1,0 +1,894 @@
+namespace bbp.vm.jit_calls_plan
+
+// Pure-Blood port of `crates/bbp-vm/src/jit_calls_plan.rs`.
+// Whole-function and inline call-shape planner adapted to `bbp.vm.eval_core.VmHeap`
+// and `bbp.vm.code.Code`. All enums are flat scalars.
+
+pub const MAX_ROWS: u64 = 128
+pub const MAX_STEPS: u64 = 192
+pub const MAX_ARGS: u64 = 6
+pub const MAX_FRAMES: u64 = 6
+pub const MAX_SLOTS: u64 = 128
+
+@derive(Copy, Eq, Show)
+pub enum Type {
+    Any
+    Literal
+    Number
+    Boolean
+    Constant
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Literal
+    Constant
+    CheckNumber
+    CheckWord
+    CheckObject
+    CheckClosure
+    CheckKind
+    CheckCall
+    Capture
+    Cell
+    Field
+    ArrayLength
+    Element
+    Indexed
+    Identical
+    Nullish
+    Invert
+    Arithmetic
+    Compare
+    IsNumber
+    IsKind
+}
+
+@derive(Copy, Eq, Show)
+pub enum TraceMode {
+    Whole
+    Inline
+}
+
+@derive(Copy, Eq)
+pub struct TypeWork {
+    pub input: u8
+    pub count: u8
+}
+
+@derive(Copy, Eq)
+pub struct Row {
+    pub value: bbp.vm.value.Value
+    pub kind: Type
+}
+
+@derive(Copy, Eq)
+pub struct Step {
+    pub action: Action
+    pub out: i64
+    pub left: i64
+    pub right: i64
+    pub index: i64
+    pub word: u64
+}
+
+@derive(Copy, Eq)
+pub struct Activation {
+    pub callee: i64
+    pub receiver: i64
+    pub fid: u64
+    pub pc: i64
+    pub base: i64
+    pub operands: i64
+    pub count: i64
+    pub arguments: i64
+}
+
+pub struct Plan {
+    pub types: TypeWork
+    pub variable_work: i64
+    pub rows: Vec<Row>
+    pub code: Vec<Step>
+    pub prop_keys: Vec<str>
+    pub result: i64
+    pub cost: i64
+    pub work: i64
+    pub calls: i64
+    pub reads: i64
+    pub dense: bool
+    pub cold_callee: i64
+    pub input_count: u64
+}
+
+pub fn Plan.new() -> Plan {
+    Plan {
+        types: TypeWork { input: 0, count: 0 }
+        variable_work: 0
+        rows: []
+        code: []
+        prop_keys: []
+        result: -1
+        cost: 0
+        work: 0
+        calls: 0
+        reads: 0
+        dense: false
+        cold_callee: -1
+        input_count: 0
+    }
+}
+
+pub struct State {
+    pub frames: Vec<Activation>
+    pub slots: Vec<i64>
+    pub stack: Vec<i64>
+    pub missing: i64
+}
+
+pub fn State.new() -> State {
+    State {
+        frames: []
+        slots: []
+        stack: []
+        missing: -1
+    }
+}
+
+pub fn input(mut plan: Plan, value: bbp.vm.value.Value) -> i64 {
+    let n = plan.rows.len().to_i64()
+    plan.rows.push(Row { value, kind: .Any })
+    plan.input_count += 1
+    n
+}
+
+pub fn emit(
+    mut plan: Plan,
+    value: bbp.vm.value.Value,
+    kind: Type,
+    action: Action,
+    left: i64,
+    right: i64,
+    index: i64,
+    word: u64
+) -> i64 {
+    let n = plan.rows.len().to_i64()
+    plan.rows.push(Row { value, kind })
+    plan.code.push(Step { action, out: n, left, right, index, word })
+    n
+}
+
+pub fn literal(mut plan: Plan, value: bbp.vm.value.Value) -> i64 {
+    emit(mut plan, value, .Literal, .Literal, -1, -1, 0, value.word)
+}
+
+priv fn push_check(mut plan: Plan, action: Action, left: i64, right: i64, index: i64, word: u64) {
+    plan.code.push(Step { action, out: -1, left, right, index, word })
+}
+
+priv fn pop_i64(mut xs: Vec<i64>) -> i64 {
+    xs.pop() catch { std.NotFound { .. } => -1 }
+}
+
+priv fn pop_act(mut xs: Vec<Activation>) {
+    let _ = xs.pop() catch { std.NotFound { .. } => return }
+}
+
+priv fn type_spelling_str(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> str {
+    if bbp.vm.value.is_number(v) { return "number" }
+    if bbp.vm.value.is_string(v) { return "string" }
+    if bbp.vm.value.is_bool(v) { return "boolean" }
+    if bbp.vm.value.is_undefined(v) { return "undefined" }
+    if bbp.vm.value.is_null(v) { return "object" }
+    if bbp.vm.value.is_symbol(v) { return "symbol" }
+    if bbp.vm.value.is_bigint(v) { return "bigint" }
+    if bbp.vm.value.is_object(v) {
+        let oid = bbp.vm.value.id(v).to_u64()
+        if oid < h.objs.len() {
+            match h.objs[oid].kind {
+                .Closure | .Builtin | .BoundFn | .PromiseClosure | .NativeIterNext | .ProxyRevoke => return "function"
+                _ => return "object"
+            }
+        }
+    }
+    "undefined"
+}
+
+pub fn closure(h: bbp.vm.eval_core.VmHeap, code: bbp.vm.code.Code, v: bbp.vm.value.Value) -> i64 {
+    if !bbp.vm.value.is_object(v) { return -1 }
+    let oid = bbp.vm.value.id(v).to_u64()
+    if oid >= h.objs.len() { return -1 }
+    if !(h.objs[oid].kind is .Closure) { return -1 }
+    let fid = h.objs[oid].func_id.to_u64()
+    if fid >= code.functions.len() { return -1 }
+    let f = code.functions[fid]
+    if f.kind >= 2 || f.generator || f.asynchronous || f.eval {
+        return -1
+    }
+    fid.to_i64()
+}
+
+pub fn numeric(mut plan: Plan, i: i64) -> bool {
+    if i < 0 || i.to_u64() >= plan.rows.len() { return false }
+    if !bbp.vm.value.is_number(plan.rows[i.to_u64()].value) { return false }
+    if plan.rows[i.to_u64()].kind is .Any {
+        push_check(mut plan, .CheckNumber, i, -1, 0, 0)
+        plan.rows[i.to_u64()].kind = .Number
+    }
+    true
+}
+
+pub fn guard_truth(mut plan: Plan, i: i64) -> bool {
+    if i < 0 || i.to_u64() >= plan.rows.len() { return false }
+    let r = plan.rows[i.to_u64()]
+    if (r.kind is .Literal) || (r.kind is .Constant) {
+        return true
+    }
+    if bbp.vm.value.is_bool(r.value) || bbp.vm.value.is_null(r.value) || bbp.vm.value.is_undefined(r.value) {
+        push_check(mut plan, .CheckWord, i, -1, 0, r.value.word)
+        return true
+    }
+    if bbp.vm.value.is_object(r.value) {
+        push_check(mut plan, .CheckObject, i, -1, 0, 0)
+        return true
+    }
+    false
+}
+
+priv fn primitive_test(mut plan: Plan, h: bbp.vm.eval_core.VmHeap, x: i64, name: bbp.vm.value.Value) -> i64 {
+    let key = h.str_as_utf8(name)
+    let v = plan.rows[x.to_u64()].value
+    if key == "number" {
+        return emit(mut plan, bbp.vm.value.boolean(bbp.vm.value.is_number(v)), .Boolean, .IsNumber, x, -1, 0, 0)
+    }
+    let kind: i64 = if key == "string" {
+        bbp.vm.value.HIGH_WORD_STRING.to_i64()
+    } else if key == "boolean" {
+        bbp.vm.value.HIGH_WORD_BOOL.to_i64()
+    } else if key == "undefined" {
+        bbp.vm.value.HIGH_WORD_UNDEFINED.to_i64()
+    } else if key == "symbol" {
+        bbp.vm.value.HIGH_WORD_SYMBOL.to_i64()
+    } else if key == "bigint" {
+        bbp.vm.value.HIGH_WORD_BIGINT.to_i64()
+    } else {
+        return -1
+    }
+    let matched = (v.word >> 32).to_i64() == kind
+    emit(mut plan, bbp.vm.value.boolean(matched), .Boolean, .IsKind, x, -1, kind, 0)
+}
+
+pub fn type_test(mut plan: Plan, h: bbp.vm.eval_core.VmHeap, x: i64, name: bbp.vm.value.Value, inputs: i64) -> i64 {
+    if x < 0 || !bbp.vm.value.is_string(name) { return -1 }
+    let v = plan.rows[x.to_u64()].value
+    if x >= 2 && x < inputs && (plan.types.count == 0 || plan.types.input.to_i64() == x) {
+        let extra = (type_spelling_str(h, v).len() * 2).to_i64()
+        let res = primitive_test(mut plan, h, x, name)
+        if res >= 0 {
+            if plan.types.count == 0 {
+                plan.types.input = x.to_u8()
+            }
+            plan.types.count += 1
+            plan.variable_work += extra
+            plan.work += extra + 1 + h.str_as_utf8(name).len().to_i64()
+            return res
+        }
+    }
+    if bbp.vm.value.is_number(v) {
+        if !numeric(mut plan, x) { return -1 }
+    } else if bbp.vm.value.is_object(v) {
+        let oid = bbp.vm.value.id(v).to_u64()
+        if oid >= h.objs.len() { return -1 }
+        push_check(mut plan, .CheckObject, x, -1, 0, 0)
+    } else {
+        if bbp.vm.value.is_hole(v) || bbp.vm.value.is_accessor(v) { return -1 }
+        push_check(mut plan, .CheckKind, x, -1, (v.word >> 32).to_i64(), 0)
+    }
+    let actual = type_spelling_str(h, v)
+    let want = h.str_as_utf8(name)
+    plan.work += (actual.len() * 2 + 1 + want.len()).to_i64()
+    literal(mut plan, bbp.vm.value.boolean(actual == want))
+}
+
+pub fn element(h: bbp.vm.eval_core.VmHeap, array: bbp.vm.value.Value, index: i64) -> bbp.vm.value.Value {
+    if !bbp.vm.value.is_object(array) || index < 0 { return bbp.vm.value.js_hole() }
+    let oid = bbp.vm.value.id(array).to_u64()
+    if oid >= h.objs.len() { return bbp.vm.value.js_hole() }
+    let obj = h.objs[oid]
+    if !(obj.kind is .Array) { return bbp.vm.value.js_hole() }
+    let idx = index.to_u64()
+    if idx >= obj.elems.len() { return bbp.vm.value.js_hole() }
+    obj.elems[idx]
+}
+
+priv fn number_index(v: bbp.vm.value.Value) -> i64 {
+    if !bbp.vm.value.is_number(v) { return -1 }
+    let n = bbp.vm.value.num(v)
+    if n < 0.0f64 || n > 2147483647.0f64 || bbp.rt.math.trunc_f64(n) != n { return -1 }
+    n.to_i64()
+}
+
+pub fn field(mut plan: Plan, h: bbp.vm.eval_core.VmHeap, source_row: i64, name: bbp.vm.value.Value) -> i64 {
+    if source_row < 0 || source_row.to_u64() >= plan.rows.len() { return -1 }
+    let receiver = plan.rows[source_row.to_u64()].value
+    if !bbp.vm.value.is_object(receiver) { return -1 }
+    let oid = bbp.vm.value.id(receiver).to_u64()
+    if oid >= h.objs.len() { return -1 }
+    if h.objs[oid].kind is .Array {
+        if bbp.vm.value.is_string(name) && h.str_as_utf8(name) == "length" {
+            plan.reads += 1
+            plan.work += 6
+            let len_v = bbp.vm.value.number(h.objs[oid].elems.len().to_f64())
+            return emit(mut plan, len_v, .Number, .ArrayLength, source_row, -1, 0, 0)
+        }
+        let offset = number_index(name)
+        if offset < 0 || offset >= 4096 { return -1 }
+        let v = element(h, receiver, offset)
+        if bbp.vm.value.is_hole(v) || bbp.vm.value.is_accessor(v) { return -1 }
+        plan.dense = true
+        plan.reads += 1
+        return emit(mut plan, v, .Any, .Element, source_row, -1, offset, 0)
+    }
+    if !(h.objs[oid].kind is .Plain) || !bbp.vm.value.is_string(name) {
+        return -1
+    }
+    let key = h.str_as_utf8(name)
+    match h.get_prop_own_idx(oid, key) {
+        .Some(pi) => {
+            let prop = h.objs[oid].props[pi]
+            if !bbp.vm.value.is_hole(prop.getter) || !bbp.vm.value.is_hole(prop.setter) {
+                return -1
+            }
+            if bbp.vm.value.is_hole(prop.value) || bbp.vm.value.is_accessor(prop.value) {
+                return -1
+            }
+            let kidx = plan.prop_keys.len().to_i64()
+            plan.prop_keys.push(move key)
+            plan.reads += 1
+            emit(mut plan, prop.value, .Any, .Field, source_row, -1, kidx, 0)
+        }
+        .None => -1
+    }
+}
+
+pub fn binary_step(mut plan: Plan, code: u8, x: i64, y: i64) -> i64 {
+    if x < 0 || y < 0 || x.to_u64() >= plan.rows.len() || y.to_u64() >= plan.rows.len() {
+        return -1
+    }
+    let a = plan.rows[x.to_u64()]
+    let b = plan.rows[y.to_u64()]
+    if code == 11 || code == 41 {
+        let i = if a.kind is .Literal { x } else { y }
+        let j = if i == x { y } else { x }
+        let marker = plan.rows[i.to_u64()]
+        let v = plan.rows[j.to_u64()].value
+        if marker.kind is .Literal {
+            if code == 41 && (bbp.vm.value.is_undefined(marker.value) || bbp.vm.value.is_null(marker.value)) {
+                let res = bbp.vm.value.is_undefined(v) || bbp.vm.value.is_null(v)
+                return emit(mut plan, bbp.vm.value.boolean(res), .Boolean, .Nullish, j, -1, 0, 0)
+            }
+            if code == 11 && (bbp.vm.value.is_bool(marker.value) || bbp.vm.value.is_null(marker.value) || bbp.vm.value.is_undefined(marker.value)) {
+                return emit(mut plan, bbp.vm.value.boolean(marker.value == v), .Boolean, .Identical, x, y, 0, 0)
+            }
+        }
+        if (a.kind is .Boolean) && (b.kind is .Boolean) {
+            return emit(mut plan, bbp.vm.value.boolean(a.value == b.value), .Boolean, .Identical, x, y, 0, 0)
+        }
+    }
+    if !numeric(mut plan, x) || !numeric(mut plan, y) {
+        return -1
+    }
+    let l = bbp.vm.value.num(a.value)
+    let r = bbp.vm.value.num(b.value)
+    if code == 7 || code == 73 || code == 8 || code == 9 || code == 33 {
+        let n = match code {
+            7 | 73 => l + r
+            8 => l - r
+            9 => l * r
+            _ => l / r
+        }
+        return emit(mut plan, bbp.vm.value.number(n), .Number, .Arithmetic, x, y, code.to_i64(), 0)
+    }
+    let hit = match code {
+        11 | 41 => l == r
+        74 | 10 => l < r
+        76 | 39 => l <= r
+        75 | 38 => l > r
+        77 | 40 => l >= r
+        _ => return -1
+    }
+    emit(mut plan, bbp.vm.value.boolean(hit), .Boolean, .Compare, x, y, code.to_i64(), 0)
+}
+
+pub fn push_frame(
+    mut plan: Plan,
+    mut s: State,
+    h: bbp.vm.eval_core.VmHeap,
+    code: bbp.vm.code.Code,
+    callee: i64,
+    receiver: i64,
+    args: [i64],
+    depth: i64
+) -> bool {
+    let fid_i = closure(h, code, plan.rows[callee.to_u64()].value)
+    if fid_i < 0 || s.frames.len() >= MAX_FRAMES {
+        return false
+    }
+    let fid = fid_i.to_u64()
+    if fid < code.cold.len() && code.cold[fid] != 0 {
+        plan.cold_callee = fid_i
+        return false
+    }
+    let row = code.functions[fid]
+    if row.locals.to_u64() + s.slots.len() > MAX_SLOTS {
+        return false
+    }
+    if !s.frames.is_empty() {
+        let cid = bbp.vm.value.id(plan.rows[callee.to_u64()].value).to_i64()
+        push_check(mut plan, .CheckClosure, callee, cid, fid_i, 0)
+    }
+    s.frames.push(Activation {
+        callee
+        receiver
+        fid
+        pc: row.start.to_i64()
+        base: s.slots.len().to_i64()
+        operands: depth
+        count: args.len().to_i64()
+        arguments: -1
+    })
+    for i in 0..row.locals {
+        let idx = i.to_u64()
+        let v = if i < row.params && idx < args.len() { args[idx] } else { s.missing }
+        s.slots.push(v)
+    }
+    plan.calls += 1
+    plan.work += (row.locals.to_u64() + args.len()).to_i64()
+    true
+}
+
+priv fn stop_before(mut plan: Plan, mut s: State, root: bool) -> bool {
+    if !root { return false }
+    s.frames[0].pc -= 1
+    plan.cost -= 1
+    true
+}
+
+pub fn trace(
+    mut plan: Plan,
+    h: bbp.vm.eval_core.VmHeap,
+    code: bbp.vm.code.Code,
+    mut s: State,
+    mode: TraceMode,
+    exit_pc: i64,
+    exit_steps: i64
+) -> bool {
+    let origin = s.frames[0].pc
+    let crossed = false
+    while plan.cost < MAX_STEPS.to_i64()
+        && plan.rows.len() + 3 < MAX_ROWS
+        && plan.code.len() + 4 < MAX_STEPS
+        && s.stack.len() < MAX_SLOTS {
+        let top = s.frames.len() - 1
+        let frame = s.frames[top]
+        let f = code.functions[frame.fid]
+        let pc = frame.pc
+        if pc < f.start.to_i64() || pc >= (f.start + f.count).to_i64() {
+            return false
+        }
+        let d_exp = bbp.vm.code.op_depth(code, pc)
+        if d_exp != s.stack.len().to_i64() - frame.operands {
+            return false
+        }
+        let root = !(mode is .Whole) && top == 0
+        if root && ((pc == exit_pc && (exit_steps < 0 || plan.cost == exit_steps)) || (crossed && pc >= origin)) {
+            return true
+        }
+        s.frames[top].pc = pc + 1
+        plan.cost += 1
+        let ins = code.ins[pc.to_u64()]
+        match ins {
+            .Const { k } | .ConstTest { k, .. } => {
+                let at = f.constants.to_u64() + k.to_u64()
+                if at >= h.consts.len() { return false }
+                let v = h.consts[at]
+                if bbp.vm.value.is_undefined(v) || bbp.vm.value.is_null(v) || bbp.vm.value.is_bool(v) || bbp.vm.value.is_number(v) {
+                    s.stack.push(literal(mut plan, v))
+                } else if bbp.vm.value.is_string(v) || bbp.vm.value.is_symbol(v) || bbp.vm.value.is_bigint(v) {
+                    s.stack.push(emit(mut plan, v, .Constant, .Constant, -1, -1, at.to_i64(), 0))
+                } else {
+                    return false
+                }
+            }
+            .Undefined => {
+                s.stack.push(s.missing)
+            }
+            .Callee => {
+                s.stack.push(frame.callee)
+            }
+            .This { .. } => {
+                s.stack.push(frame.receiver)
+            }
+            .Load { slot } | .LoadGetNamed { slot, .. } => {
+                s.stack.push(s.slots[(frame.base + slot.to_i64()).to_u64()])
+            }
+            .LoadGetNamedStore { slot, .. } => {
+                s.stack.push(s.slots[(frame.base + slot.to_i64()).to_u64()])
+            }
+            .LoadLoad { a, b } => {
+                s.stack.push(s.slots[(frame.base + a.to_i64()).to_u64()])
+            }
+            .LoadConst { slot, .. } => {
+                s.stack.push(s.slots[(frame.base + slot.to_i64()).to_u64()])
+            }
+            .LoadJumpUnless { slot, .. } => {
+                s.stack.push(s.slots[(frame.base + slot.to_i64()).to_u64()])
+            }
+            .Store { slot } => {
+                let v = pop_i64(mut s.stack)
+                s.slots[(frame.base + slot.to_i64()).to_u64()] = v
+            }
+            .Pop => {
+                let _ = pop_i64(mut s.stack)
+            }
+            .Dup
+            | .DupGetNamed { .. }
+            | .DupGetNamedLoad { .. }
+            | .DupStorePop { .. }
+            | .DupAnd { .. }
+            | .DupOr { .. }
+            | .DupPresent { .. }
+            | .DupNullish { .. } => {
+                let last = s.stack[s.stack.len() - 1]
+                s.stack.push(last)
+            }
+            .Capture { slot }
+            | .CaptureRead { slot }
+            | .CaptureReadLoad { slot, .. }
+            | .CaptureReadConst { slot, .. } => {
+                let cid = bbp.vm.value.id(plan.rows[frame.callee.to_u64()].value).to_u64()
+                if cid >= h.objs.len() || slot.to_u64() >= h.objs[cid].captures_len { return false }
+                let v = h.captures[h.objs[cid].captures_start + slot.to_u64()]
+                if bbp.vm.value.is_hole(v) || bbp.vm.value.is_accessor(v) { return false }
+                s.stack.push(emit(mut plan, v, .Any, .Capture, frame.callee, -1, slot.to_i64(), 0))
+            }
+            .CapturePair { a, .. } => {
+                let cid = bbp.vm.value.id(plan.rows[frame.callee.to_u64()].value).to_u64()
+                if cid >= h.objs.len() || a.to_u64() >= h.objs[cid].captures_len { return false }
+                let v = h.captures[h.objs[cid].captures_start + a.to_u64()]
+                if bbp.vm.value.is_hole(v) || bbp.vm.value.is_accessor(v) { return false }
+                s.stack.push(emit(mut plan, v, .Any, .Capture, frame.callee, -1, a.to_i64(), 0))
+            }
+            .ReadCell => {
+                let x = pop_i64(mut s.stack)
+                let binding = plan.rows[x.to_u64()].value
+                if !bbp.vm.value.is_object(binding) { return false }
+                let oid = bbp.vm.value.id(binding).to_u64()
+                if oid >= h.objs.len() || !(h.objs[oid].kind is .Cell) || !h.objs[oid].cell_init {
+                    return false
+                }
+                let cv = h.objs[oid].cell_val
+                if bbp.vm.value.is_hole(cv) || bbp.vm.value.is_accessor(cv) { return false }
+                s.stack.push(emit(mut plan, cv, .Any, .Cell, x, -1, 0, 0))
+            }
+            .GetNamed { k } => {
+                let obj = pop_i64(mut s.stack)
+                let name = h.consts[f.constants.to_u64() + k.to_u64()]
+                let id = field(mut plan, h, obj, name)
+                if id < 0 { return false }
+                s.stack.push(id)
+            }
+            .GetIndexed => {
+                let slot = pop_i64(mut s.stack)
+                let obj = pop_i64(mut s.stack)
+                let key = plan.rows[slot.to_u64()]
+                if bbp.vm.value.is_number(key.value) {
+                    if !(key.kind is .Literal) {
+                        if root {
+                            let offset = number_index(key.value)
+                            let v = element(h, plan.rows[obj.to_u64()].value, offset)
+                            if bbp.vm.value.is_hole(v) || bbp.vm.value.is_accessor(v) { return false }
+                            plan.reads += 1
+                            plan.dense = true
+                            s.stack.push(emit(mut plan, v, .Any, .Indexed, obj, slot, 0, 0))
+                            continue
+                        }
+                        push_check(mut plan, .CheckWord, slot, -1, 0, key.value.word)
+                    }
+                } else if !(key.kind is .Constant) || !bbp.vm.value.is_string(key.value) {
+                    return false
+                }
+                let id = field(mut plan, h, obj, key.value)
+                if id < 0 { return false }
+                s.stack.push(id)
+            }
+            .TypeOf => {
+                if pc + 2 >= (f.start + f.count).to_i64() { return false }
+                let next_k: i64 = match code.ins[(pc + 1).to_u64()] {
+                    .Const { k } | .ConstTest { k, .. } => k.to_i64()
+                    _ => return false
+                }
+                if !(code.ins[(pc + 2).to_u64()] is .StrictEq) { return false }
+                let x = pop_i64(mut s.stack)
+                let name = h.consts[f.constants.to_u64() + next_k.to_u64()]
+                let n = type_test(mut plan, h, x, name, s.missing)
+                if n < 0 { return false }
+                s.stack.push(n)
+                s.frames[top].pc = pc + 3
+                plan.cost += 2
+            }
+            .Numeric2 => {
+                let n = s.stack.len()
+                if !numeric(mut plan, s.stack[n - 1]) || !numeric(mut plan, s.stack[n - 2]) {
+                    return false
+                }
+            }
+            .Unary { op } => {
+                if op == 36 || op == 112 {
+                    if !numeric(mut plan, s.stack[s.stack.len() - 1]) { return false }
+                } else if op == 113 || op == 114 {
+                    if !root { return false }
+                    let x = pop_i64(mut s.stack)
+                    let one = literal(mut plan, bbp.vm.value.number(1.0f64))
+                    let z = binary_step(mut plan, if op == 113 { 7 } else { 8 }, x, one)
+                    if z < 0 { return false }
+                    s.stack.push(z)
+                } else {
+                    return stop_before(mut plan, mut s, root)
+                }
+            }
+            .Binary { op } => {
+                let y = pop_i64(mut s.stack)
+                let x = pop_i64(mut s.stack)
+                let z = binary_step(mut plan, op, x, y)
+                if z < 0 { return false }
+                s.stack.push(z)
+            }
+            .StrictEq | .StrictEqJumpUnless { .. } | .StrictEqNot | .StrictEqNotBranch { .. } => {
+                let y = pop_i64(mut s.stack)
+                let x = pop_i64(mut s.stack)
+                let z = binary_step(mut plan, 11, x, y)
+                if z < 0 { return false }
+                s.stack.push(z)
+            }
+            .Not | .NotBranch { .. } => {
+                let i = pop_i64(mut s.stack)
+                let v = bbp.vm.value.boolean(!bbp.vm.eval_core.to_bool(h, plan.rows[i.to_u64()].value))
+                if plan.rows[i.to_u64()].kind is .Boolean {
+                    s.stack.push(emit(mut plan, v, .Boolean, .Invert, i, -1, 0, 0))
+                } else {
+                    if !guard_truth(mut plan, i) { return false }
+                    s.stack.push(literal(mut plan, v))
+                }
+            }
+            .JumpUnless { to } => {
+                let i = pop_i64(mut s.stack)
+                if !guard_truth(mut plan, i) { return false }
+                if !bbp.vm.eval_core.to_bool(h, plan.rows[i.to_u64()].value) {
+                    if to.to_i64() <= pc { return false }
+                    s.frames[top].pc = to.to_i64()
+                }
+            }
+            .Jump { to } => {
+                let tgt = to.to_i64()
+                if tgt <= pc {
+                    if !root || crossed || tgt >= origin {
+                        return stop_before(mut plan, mut s, root)
+                    }
+                    crossed = true
+                }
+                s.frames[top].pc = tgt
+            }
+            .Call { argc } => {
+                let n = argc.to_u64()
+                if n > MAX_ARGS { return stop_before(mut plan, mut s, root) }
+                let first = s.stack.len() - n
+                let base = first - 1
+                if base.to_i64() < frame.operands { return false }
+                let target_row = s.stack[first - 1]
+                let args: Vec<i64> = Vec.with_capacity(n)
+                for j in 0..n { args.push(s.stack[first + j]) }
+                if !push_frame(mut plan, mut s, h, code, target_row, s.missing, args, base.to_i64()) {
+                    return stop_before(mut plan, mut s, root)
+                }
+                while s.stack.len() > base { let _ = pop_i64(mut s.stack) }
+            }
+            .CallMethod { argc } => {
+                let n = argc.to_u64()
+                if n > MAX_ARGS { return stop_before(mut plan, mut s, root) }
+                let first = s.stack.len() - n
+                let base = first - 2
+                if base.to_i64() < frame.operands { return false }
+                let this_row = s.stack[base]
+                let target_row = s.stack[first - 1]
+                let args: Vec<i64> = Vec.with_capacity(n)
+                for j in 0..n { args.push(s.stack[first + j]) }
+                if !push_frame(mut plan, mut s, h, code, target_row, this_row, args, base.to_i64()) {
+                    return stop_before(mut plan, mut s, root)
+                }
+                while s.stack.len() > base { let _ = pop_i64(mut s.stack) }
+            }
+            .Return => {
+                if root { return stop_before(mut plan, mut s, root) }
+                if s.stack.len().to_i64() != frame.operands + 1 { return false }
+                if top == 0 {
+                    plan.result = pop_i64(mut s.stack)
+                    return true
+                }
+                let ret = pop_i64(mut s.stack)
+                while s.slots.len().to_i64() > frame.base { let _ = pop_i64(mut s.slots) }
+                pop_act(mut s.frames)
+                s.stack.push(ret)
+            }
+            _ => {
+                return stop_before(mut plan, mut s, root)
+            }
+        }
+    }
+    false
+}
+
+pub fn record(
+    mut plan: Plan,
+    h: bbp.vm.eval_core.VmHeap,
+    code: bbp.vm.code.Code,
+    target: bbp.vm.value.Value,
+    receiver: bbp.vm.value.Value,
+    args: [bbp.vm.value.Value]
+) -> bool {
+    if args.len() > MAX_ARGS { return false }
+    let s = State.new()
+    let callee = input(mut plan, target)
+    let this_val = input(mut plan, receiver)
+    let initial: Vec<i64> = Vec.with_capacity(args.len())
+    for v in args {
+        initial.push(input(mut plan, v))
+    }
+    s.missing = literal(mut plan, bbp.vm.value.js_undefined())
+    if !push_frame(mut plan, mut s, h, code, callee, this_val, initial, 0) {
+        return false
+    }
+    trace(mut plan, h, code, mut s, .Whole, -1, -1)
+}
+
+/// Executes a recorded `Plan` on new runtime inputs, verifying every guard.
+/// Returns `None` on any guard miss (deopt to interpreter/JIT fallback).
+pub fn execute_plan(
+    plan: Plan,
+    h: bbp.vm.eval_core.VmHeap,
+    target: bbp.vm.value.Value,
+    receiver: bbp.vm.value.Value,
+    args: [bbp.vm.value.Value]
+) -> Option<bbp.vm.value.Value> {
+    if plan.result < 0 || args.len() + 2 != plan.input_count {
+        return .None
+    }
+    let vals: Vec<bbp.vm.value.Value> = Vec.with_capacity(plan.rows.len())
+    vals.push(target)
+    vals.push(receiver)
+    for v in args { vals.push(v) }
+    while vals.len() < plan.rows.len() { vals.push(bbp.vm.value.js_undefined()) }
+
+    for st in plan.code {
+        match st.action {
+            .Literal => {
+                vals[st.out.to_u64()] = bbp.vm.value.Value { word: st.word }
+            }
+            .Constant => {
+                let ci = st.index.to_u64()
+                if ci >= h.consts.len() { return .None }
+                vals[st.out.to_u64()] = h.consts[ci]
+            }
+            .CheckNumber => {
+                if !bbp.vm.value.is_number(vals[st.left.to_u64()]) { return .None }
+            }
+            .CheckWord => {
+                if vals[st.left.to_u64()].word != st.word { return .None }
+            }
+            .CheckObject => {
+                if !bbp.vm.value.is_object(vals[st.left.to_u64()]) { return .None }
+            }
+            .CheckClosure => {
+                let cv = vals[st.left.to_u64()]
+                if !bbp.vm.value.is_object(cv) { return .None }
+                let oid = bbp.vm.value.id(cv).to_u64()
+                if oid >= h.objs.len() || !(h.objs[oid].kind is .Closure) || h.objs[oid].func_id.to_i64() != st.index {
+                    return .None
+                }
+            }
+            .CheckKind => {
+                if (vals[st.left.to_u64()].word >> 32).to_i64() != st.index { return .None }
+            }
+            .CheckCall => {
+                if vals[st.left.to_u64()].word != st.word { return .None }
+            }
+            .Capture => {
+                let cv = vals[st.left.to_u64()]
+                if !bbp.vm.value.is_object(cv) { return .None }
+                let oid = bbp.vm.value.id(cv).to_u64()
+                if oid >= h.objs.len() || st.index.to_u64() >= h.objs[oid].captures_len { return .None }
+                vals[st.out.to_u64()] = h.captures[h.objs[oid].captures_start + st.index.to_u64()]
+            }
+            .Cell => {
+                let cv = vals[st.left.to_u64()]
+                if !bbp.vm.value.is_object(cv) { return .None }
+                let oid = bbp.vm.value.id(cv).to_u64()
+                if oid >= h.objs.len() || !(h.objs[oid].kind is .Cell) || !h.objs[oid].cell_init { return .None }
+                vals[st.out.to_u64()] = h.objs[oid].cell_val
+            }
+            .Field => {
+                let ov = vals[st.left.to_u64()]
+                if !bbp.vm.value.is_object(ov) { return .None }
+                let oid = bbp.vm.value.id(ov).to_u64()
+                if oid >= h.objs.len() || !(h.objs[oid].kind is .Plain) { return .None }
+                let k = plan.prop_keys[st.index.to_u64()]
+                match h.get_prop_own_idx(oid, k) {
+                    .Some(pi) => {
+                        let prop = h.objs[oid].props[pi]
+                        if !bbp.vm.value.is_hole(prop.getter) || !bbp.vm.value.is_hole(prop.setter) { return .None }
+                        vals[st.out.to_u64()] = prop.value
+                    }
+                    .None => return .None
+                }
+            }
+            .ArrayLength => {
+                let ov = vals[st.left.to_u64()]
+                if !bbp.vm.value.is_object(ov) { return .None }
+                let oid = bbp.vm.value.id(ov).to_u64()
+                if oid >= h.objs.len() || !(h.objs[oid].kind is .Array) { return .None }
+                vals[st.out.to_u64()] = bbp.vm.value.number(h.objs[oid].elems.len().to_f64())
+            }
+            .Element => {
+                let ev = element(h, vals[st.left.to_u64()], st.index)
+                if bbp.vm.value.is_hole(ev) || bbp.vm.value.is_accessor(ev) { return .None }
+                vals[st.out.to_u64()] = ev
+            }
+            .Indexed => {
+                let idx = number_index(vals[st.right.to_u64()])
+                let ev = element(h, vals[st.left.to_u64()], idx)
+                if bbp.vm.value.is_hole(ev) || bbp.vm.value.is_accessor(ev) { return .None }
+                vals[st.out.to_u64()] = ev
+            }
+            .Identical => {
+                vals[st.out.to_u64()] = bbp.vm.value.boolean(vals[st.left.to_u64()].word == vals[st.right.to_u64()].word)
+            }
+            .Nullish => {
+                let v = vals[st.left.to_u64()]
+                vals[st.out.to_u64()] = bbp.vm.value.boolean(bbp.vm.value.is_undefined(v) || bbp.vm.value.is_null(v))
+            }
+            .Invert => {
+                vals[st.out.to_u64()] = bbp.vm.value.boolean(!bbp.vm.value.flag(vals[st.left.to_u64()]))
+            }
+            .Arithmetic => {
+                let l = bbp.vm.value.num(vals[st.left.to_u64()])
+                let r = bbp.vm.value.num(vals[st.right.to_u64()])
+                let n = match st.index {
+                    7 | 73 => l + r
+                    8 => l - r
+                    9 => l * r
+                    _ => l / r
+                }
+                vals[st.out.to_u64()] = bbp.vm.value.number(n)
+            }
+            .Compare => {
+                let l = bbp.vm.value.num(vals[st.left.to_u64()])
+                let r = bbp.vm.value.num(vals[st.right.to_u64()])
+                let hit = match st.index {
+                    11 | 41 => l == r
+                    74 | 10 => l < r
+                    76 | 39 => l <= r
+                    75 | 38 => l > r
+                    77 | 40 => l >= r
+                    _ => return .None
+                }
+                vals[st.out.to_u64()] = bbp.vm.value.boolean(hit)
+            }
+            .IsNumber => {
+                vals[st.out.to_u64()] = bbp.vm.value.boolean(bbp.vm.value.is_number(vals[st.left.to_u64()]))
+            }
+            .IsKind => {
+                vals[st.out.to_u64()] = bbp.vm.value.boolean((vals[st.left.to_u64()].word >> 32).to_i64() == st.index)
+            }
+        }
+    }
+    .Some(vals[plan.result.to_u64()])
+}

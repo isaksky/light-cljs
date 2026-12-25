@@ -1,0 +1,768 @@
+namespace bbp.vm.numeric_loop
+
+// Pure-Blood (`0 needs`) numeric-loop recorder and unboxed f64 trace runner.
+// Mirrors `crates/bbp-vm/src/numeric_loop.rs` and feeds directly into Stage 7F's
+// `bbp.vm.jit_plan` + `bbp.vm.jit_arm64` / `bbp.vm.jit_x64`.
+// Extends Rust's `LoopMember` support to script-level numeric globals (`let`/`var`)
+// and typed-array/array `.length` + `ViewRead`/`Index` reads.
+
+pub const HOT_THRESHOLD: u32 = 16
+pub const MAX_TRACE_STEPS: i64 = 128
+pub const MAX_ARRAY_TABLE: u64 = 256
+pub const MAX_VIEW_TABLE: u64 = 16384
+
+@overflow(wrap)
+priv fn u32_shl(a: u32, b: u32) -> u32 { a << (b & 31) }
+@overflow(wrap)
+priv fn i32_shr(a: i32, b: u32) -> i32 { a >> (b & 31).to_i32() }
+@overflow(wrap)
+priv fn u32_shr(a: u32, b: u32) -> u32 { a >> (b & 31) }
+
+@derive(Copy, Eq)
+priv struct RecReg {
+    kind: bbp.vm.numeric_loop_types.LoopType
+    obj: bbp.vm.value.Value
+}
+
+priv struct MemberTrack {
+    key: str
+    owner: u32
+    prop_idx: u64
+    init_reg: i64
+    cur_reg: i64
+}
+
+pub struct LoopCache {
+    pub fid: u64
+    pub header: i64
+    pub base: i64
+    pub reclaims: u64
+    pub hot_hits: u32
+    pub visited: bool
+    pub active: bool
+    pub native_ready: bool
+    pub native_attempted: bool
+    pub native_failed: bool
+    pub native_page: i64
+    pub method_enabled: bool
+    pub method_ready: bool
+    pub method_state: Vec<u8>
+    pub method_hot: Vec<u16>
+    pub trace: bbp.vm.numeric_loop_types.NumericTrace
+    pub member_keys: Vec<str>
+    pub table_oids: Vec<u32>
+}
+
+pub fn LoopCache.new() -> LoopCache {
+    LoopCache {
+        fid: 0
+        header: -1
+        base: -1
+        reclaims: 0
+        hot_hits: 0
+        visited: false
+        active: false
+        native_ready: false
+        native_attempted: false
+        native_failed: false
+        native_page: -1
+        method_enabled: false
+        method_ready: false
+        method_state: []
+        method_hot: []
+        trace: bbp.vm.numeric_loop_types.NumericTrace.new()
+        member_keys: []
+        table_oids: []
+    }
+}
+
+pub fn LoopCache.enable_method_jit(mut c: LoopCache, num_fns: u64) {
+    c.method_enabled = true
+    c.method_ready = false
+    while c.method_state.len() < num_fns {
+        c.method_state.push(0)
+        c.method_hot.push(0)
+    }
+}
+
+pub fn LoopCache.reset_for(mut c: LoopCache, fid: u64, header: i64, base: i64, reclaims: u64) {
+    c.fid = fid
+    c.header = header
+    c.base = base
+    c.reclaims = reclaims
+    c.hot_hits = 1
+    c.visited = false
+    c.active = false
+    c.native_ready = false
+    c.native_attempted = false
+    c.native_failed = false
+    c.native_page = -1
+    c.trace = bbp.vm.numeric_loop_types.NumericTrace.new()
+    c.member_keys.clear()
+    c.table_oids.clear()
+}
+
+pub fn LoopCache.invalidate(mut c: LoopCache) {
+    c.header = -1
+    c.base = -1
+    c.hot_hits = 0
+    c.visited = false
+    c.active = false
+    c.native_ready = false
+    c.native_attempted = false
+    c.native_failed = false
+    c.native_page = -1
+    c.method_ready = false
+    c.trace.reads.clear()
+    c.trace.writes.clear()
+    c.trace.cycles.clear()
+    c.trace.code.clear()
+    c.trace.regs.clear()
+    c.trace.data.clear()
+    c.trace.members.clear()
+    c.trace.steps = 0
+    c.trace.extra = 0
+    c.member_keys.clear()
+    c.table_oids.clear()
+}
+
+priv fn safe_integer(n: f64) -> bool {
+    n >= -9007199254740991.0f64
+        && n <= 9007199254740991.0f64
+        && bbp.rt.math.trunc_f64(n) == n
+}
+
+priv fn loop_bitwise(op: i64, a: f64, b: f64) -> f64 {
+    let ua = bbp.vm.eval_core.to_uint32(a).to_u32()
+    let ub = bbp.vm.eval_core.to_uint32(b).to_u32()
+    if op == 63 { return bbp.vm.eval_core.signed32((ua & ub).to_i64()).to_f64() }
+    if op == 64 { return bbp.vm.eval_core.signed32((ua | ub).to_i64()).to_f64() }
+    if op == 65 { return bbp.vm.eval_core.signed32((ua ^ ub).to_i64()).to_f64() }
+    if op == 66 { return bbp.vm.eval_core.signed32(u32_shl(ua, ub & 31).to_i64()).to_f64() }
+    if op == 67 { return i32_shr(ua.to_i32(), ub & 31).to_i64().to_f64() }
+    if op == 68 { return u32_shr(ua, ub & 31).to_u64().to_f64() }
+    0.0f64
+}
+
+pub fn loop_math(op: bbp.vm.numeric_loop_types.LoopOp, a: f64, b: f64, selector: i64) -> f64 {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => a / b
+        .Rem => a % b
+        .Inc => a + 1.0f64
+        .Dec => a - 1.0f64
+        .Neg => -a
+        .Bitwise => loop_bitwise(selector, a, b)
+        .NaN => if a != a { 1.0f64 } else { 0.0f64 }
+        .Finite => if (a - a) == 0.0f64 { 1.0f64 } else { 0.0f64 }
+        .Integer => if (a - a) == 0.0f64 && bbp.rt.math.trunc_f64(a) == a { 1.0f64 } else { 0.0f64 }
+        .SafeInteger => if safe_integer(a) { 1.0f64 } else { 0.0f64 }
+        .Decimal | .ParseDecimal => if a == 0.0f64 { 0.0f64 } else { a }
+        .Eq => if a == b { 1.0f64 } else { 0.0f64 }
+        .Lt => if a < b { 1.0f64 } else { 0.0f64 }
+        .Le => if a <= b { 1.0f64 } else { 0.0f64 }
+        .Gt => if a > b { 1.0f64 } else { 0.0f64 }
+        .Ge => if a >= b { 1.0f64 } else { 0.0f64 }
+        _ => 0.0f64
+    }
+}
+
+priv fn push_reg(
+    mut t: bbp.vm.numeric_loop_types.NumericTrace,
+    mut types: Vec<RecReg>,
+    n: f64,
+    kind: bbp.vm.numeric_loop_types.LoopType,
+    obj: bbp.vm.value.Value
+) -> i64 {
+    if t.regs.len() >= 127 { return -1 }
+    let i = t.regs.len().to_i64()
+    t.regs.push(n)
+    types.push(RecReg { kind, obj })
+    i
+}
+
+priv fn rec_value(
+    mut t: bbp.vm.numeric_loop_types.NumericTrace,
+    mut types: Vec<RecReg>,
+    h: bbp.vm.eval_core.VmHeap,
+    v: bbp.vm.value.Value
+) -> i64 {
+    if bbp.vm.value.is_number(v) {
+        return push_reg(mut t, mut types, bbp.vm.value.num(v), .Number, bbp.vm.value.js_undefined())
+    }
+    if bbp.vm.value.is_bool(v) {
+        return push_reg(mut t, mut types, if bbp.vm.value.flag(v) { 1.0f64 } else { 0.0f64 }, .Bool, bbp.vm.value.js_undefined())
+    }
+    if bbp.vm.value.is_object(v) {
+        let oid = bbp.vm.value.id(v).to_u64()
+        if oid < h.objs.len() {
+            match h.objs[oid].kind {
+                .Array => return push_reg(mut t, mut types, h.objs[oid].elems.len().to_f64(), .Collection, v)
+                .JsTypedArray => {
+                    let ta = h.typed_arrays[h.objs[oid].func_id.to_u64()]
+                    if ta.elem_kind < 9 {
+                        return push_reg(mut t, mut types, ta.length.to_f64(), .Collection, v)
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    -1
+}
+
+priv fn rec_binary(
+    mut t: bbp.vm.numeric_loop_types.NumericTrace,
+    mut types: Vec<RecReg>,
+    mut stack: Vec<i64>,
+    op: i64
+) -> bool {
+    if stack.len() < 2 || t.code.len() >= 127 { return false }
+    let b = stack.pop() catch { std.NotFound { .. } => return false }
+    let a = stack.pop() catch { std.NotFound { .. } => return false }
+    if !(types[a.to_u64()].kind is .Number) || !(types[b.to_u64()].kind is .Number) {
+        return false
+    }
+    let is_flag = false
+    let action: bbp.vm.numeric_loop_types.LoopOp = match op {
+        7 | 73 => .Add
+        8 => .Sub
+        9 => .Mul
+        33 => .Div
+        34 => .Rem
+        63 | 64 | 65 | 66 | 67 | 68 => .Bitwise
+        11 | 41 => { is_flag = true; .Eq }
+        10 | 74 => { is_flag = true; .Lt }
+        38 | 75 => { is_flag = true; .Gt }
+        39 | 76 => { is_flag = true; .Le }
+        40 | 77 => { is_flag = true; .Ge }
+        _ => return false
+    }
+    let val = loop_math(action, t.regs[a.to_u64()], t.regs[b.to_u64()], op)
+    let r = push_reg(mut t, mut types, val, if is_flag { .Bool } else { .Number }, bbp.vm.value.js_undefined())
+    if r < 0 { return false }
+    t.code.push(bbp.vm.numeric_loop_types.LoopIns { op: action, a, b, out: r, bound: op })
+    stack.push(r)
+    true
+}
+
+priv fn rec_unary(
+    mut t: bbp.vm.numeric_loop_types.NumericTrace,
+    mut types: Vec<RecReg>,
+    mut stack: Vec<i64>,
+    op: u8
+) -> bool {
+    if stack.is_empty() || t.code.len() >= 127 { return false }
+    let top_r = stack[stack.len() - 1]
+    if !(types[top_r.to_u64()].kind is .Number) { return false }
+    let action: bbp.vm.numeric_loop_types.LoopOp = match op {
+        35 => .Neg
+        113 => .Inc
+        114 => .Dec
+        36 | 112 => return true
+        _ => return false
+    }
+    let a = stack.pop() catch { std.NotFound { .. } => return false }
+    let val = loop_math(action, t.regs[a.to_u64()], 0.0f64, 0)
+    let r = push_reg(mut t, mut types, val, .Number, bbp.vm.value.js_undefined())
+    if r < 0 { return false }
+    t.code.push(bbp.vm.numeric_loop_types.LoopIns { op: action, a, b: a, out: r, bound: 0 })
+    stack.push(r)
+    true
+}
+
+priv fn rec_local_load(
+    mut t: bbp.vm.numeric_loop_types.NumericTrace,
+    mut types: Vec<RecReg>,
+    mut stack: Vec<i64>,
+    mut slots: Vec<i64>,
+    mut initial: Vec<i64>,
+    h: bbp.vm.eval_core.VmHeap,
+    lb: u64,
+    n_locals: u64,
+    slot: u64
+) -> bool {
+    if slot >= n_locals { return false }
+    if slots[slot] < 0 {
+        let v = h.locals[lb + slot]
+        let reg = rec_value(mut t, mut types, h, v)
+        if reg < 0 { return false }
+        t.reads.push(bbp.vm.numeric_loop_types.LoopRead {
+            slot: (lb + slot).to_i64()
+            reg
+            original: v
+        })
+        slots[slot] = reg
+        initial[slot] = reg
+    }
+    stack.push(slots[slot])
+    true
+}
+
+priv fn find_member(members: [MemberTrack], key: str) -> Option<u64> {
+    for i in 0..members.len() {
+        if members[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rec_global_read(
+    mut t: bbp.vm.numeric_loop_types.NumericTrace,
+    mut types: Vec<RecReg>,
+    mut stack: Vec<i64>,
+    mut members: Vec<MemberTrack>,
+    h: bbp.vm.eval_core.VmHeap,
+    key_val: bbp.vm.value.Value
+) -> bool {
+    let key = bbp.vm.eval_core.to_str_utf8(h, key_val)
+    if find_member(members, key) is .Some(mi) {
+        stack.push(members[mi].cur_reg)
+        return true
+    }
+    if members.len() >= 16 { return false }
+    let gid = h.global_id.to_u64()
+    if gid >= h.objs.len() || h.objs[gid].frozen { return false }
+    let .Some(pi) = h.get_prop_own_idx(gid, key) else { return false }
+    let pr = h.objs[gid].props[pi]
+    if !pr.writable || !bbp.vm.value.is_hole(pr.getter) || !bbp.vm.value.is_hole(pr.setter) {
+        return false
+    }
+    if !bbp.vm.value.is_number(pr.value) { return false }
+    let reg = push_reg(mut t, mut types, bbp.vm.value.num(pr.value), .Number, bbp.vm.value.js_undefined())
+    if reg < 0 { return false }
+    members.push(MemberTrack { key: move key, owner: h.global_id, prop_idx: pi, init_reg: reg, cur_reg: reg })
+    stack.push(reg)
+    true
+}
+
+priv fn rec_get_indexed(
+    mut t: bbp.vm.numeric_loop_types.NumericTrace,
+    mut types: Vec<RecReg>,
+    mut stack: Vec<i64>,
+    mut table_oids: Vec<u32>,
+    h: bbp.vm.eval_core.VmHeap
+) -> bool {
+    if stack.len() < 2 || t.code.len() >= 127 { return false }
+    let k = stack.pop() catch { std.NotFound { .. } => return false }
+    let a = stack.pop() catch { std.NotFound { .. } => return false }
+    if !(types[a.to_u64()].kind is .Collection) || !(types[k.to_u64()].kind is .Number) {
+        return false
+    }
+    let arr_val = types[a.to_u64()].obj
+    if !bbp.vm.value.is_object(arr_val) { return false }
+    let oid = bbp.vm.value.id(arr_val)
+    let oid_u = oid.to_u64()
+    if oid_u >= h.objs.len() { return false }
+    let n = t.regs[k.to_u64()]
+    match h.objs[oid_u].kind {
+        .JsTypedArray => {
+            let ta = h.typed_arrays[h.objs[oid_u].func_id.to_u64()]
+            if ta.elem_kind >= 9 || ta.length == 0 || ta.length > MAX_VIEW_TABLE { return false }
+            if n < 0.0f64 || n >= ta.length.to_f64() || n != bbp.rt.math.trunc_f64(n) { return false }
+            let val = ta_read_f64(h, ta, n.to_u64())
+            let r = push_reg(mut t, mut types, val, .Number, bbp.vm.value.js_undefined())
+            if r < 0 { return false }
+            table_oids.push(oid)
+            t.code.push(bbp.vm.numeric_loop_types.LoopIns {
+                op: .ViewRead
+                a: k
+                b: oid.to_i64()
+                out: r
+                bound: ta.length.to_i64()
+            })
+            stack.push(r)
+            true
+        }
+        .Array => {
+            let alen = h.objs[oid_u].elems.len()
+            if alen == 0 || alen > MAX_ARRAY_TABLE || alen > 256 - t.data.len() { return false }
+            if n < 0.0f64 || n >= alen.to_f64() || n != bbp.rt.math.trunc_f64(n) { return false }
+            let start = t.data.len().to_i64()
+            for i in 0..alen {
+                let ev = h.objs[oid_u].elems[i]
+                if !bbp.vm.value.is_number(ev) { return false }
+                t.data.push(bbp.vm.numeric_loop_types.LoopEntry { value: bbp.vm.value.num(ev), cost: 0 })
+            }
+            let val = t.data[start.to_u64() + n.to_u64()].value
+            let r = push_reg(mut t, mut types, val, .Number, bbp.vm.value.js_undefined())
+            if r < 0 { return false }
+            table_oids.push(oid)
+            t.code.push(bbp.vm.numeric_loop_types.LoopIns {
+                op: .Index
+                a: k
+                b: start
+                out: r
+                bound: alen.to_i64()
+            })
+            stack.push(r)
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn finish_loop(
+    mut t: bbp.vm.numeric_loop_types.NumericTrace,
+    mut member_keys: Vec<str>,
+    types: [RecReg],
+    slots: [i64],
+    initial: [i64],
+    members: Vec<MemberTrack>,
+    lb: u64,
+    n_locals: u64
+) -> bool {
+    for i in 0..n_locals {
+        let dst = initial[i]
+        let src = slots[i]
+        if src == dst { continue }
+        if src < 0 || !(types[src.to_u64()].kind is .Number) { return false }
+        t.writes.push(bbp.vm.numeric_loop_types.LoopWrite { slot: (lb + i).to_i64(), reg: src })
+        if dst >= 0 {
+            if !(types[dst.to_u64()].kind is .Number) { return false }
+            t.cycles.push(bbp.vm.numeric_loop_types.LoopWrite { slot: (lb + i).to_i64(), reg: dst })
+        }
+    }
+    for m in members {
+        if m.cur_reg < 0 || !(types[m.cur_reg.to_u64()].kind is .Number) { return false }
+        t.members.push(bbp.vm.numeric_loop_types.LoopMember {
+            owner: m.owner.to_i64()
+            slot: m.prop_idx.to_i64()
+            initial: m.init_reg
+            reg: m.cur_reg
+        })
+        member_keys.push(m.key.clone())
+    }
+    t.steps > 0 && !t.code.is_empty() && (t.writes.len() + t.members.len()) > 0
+}
+
+pub fn record_loop(
+    mut lc: LoopCache,
+    h: bbp.vm.eval_core.VmHeap,
+    code: bbp.vm.code.Code,
+    lb: u64,
+    f: bbp.vm.code.Function,
+    header: u64
+) -> bool {
+    let n_locals = f.locals.to_u64()
+    if n_locals > 128 || lb + n_locals > h.locals.len() { return false }
+    let t = bbp.vm.numeric_loop_types.NumericTrace.new()
+    let mkeys: Vec<str> = []
+    let toids: Vec<u32> = []
+    let types: Vec<RecReg> = []
+    let stack: Vec<i64> = []
+    let slots: Vec<i64> = Vec.filled(n_locals, -1)
+    let initial: Vec<i64> = Vec.filled(n_locals, -1)
+    let members: Vec<MemberTrack> = []
+    let cbase = f.constants.to_u64()
+    let f_end = f.start.to_u64() + f.count.to_u64()
+    let pc = header
+    while t.steps < MAX_TRACE_STEPS && pc >= header && pc < f_end {
+        t.steps += 1
+        let ins = code.ins[pc]
+        pc += 1
+        match ins {
+            .Const { k } | .ConstTest { k, .. } => {
+                let r = rec_value(mut t, mut types, h, h.consts[cbase + k.to_u64()])
+                if r < 0 { return false }
+                stack.push(r)
+            }
+            .Load { slot }
+            | .LoadGetNamed { slot, .. }
+            | .LoadJumpUnless { slot, .. }
+            | .LoadConst { slot, .. } => {
+                if !rec_local_load(mut t, mut types, mut stack, mut slots, mut initial, h, lb, n_locals, slot.to_u64()) {
+                    return false
+                }
+            }
+            .LoadGetNamedStore { slot, .. } => {
+                if !rec_local_load(mut t, mut types, mut stack, mut slots, mut initial, h, lb, n_locals, slot.to_u64()) {
+                    return false
+                }
+            }
+            .LoadLoad { a, .. } => {
+                if !rec_local_load(mut t, mut types, mut stack, mut slots, mut initial, h, lb, n_locals, a.to_u64()) {
+                    return false
+                }
+            }
+            .Store { slot } => {
+                let su = slot.to_u64()
+                if su >= n_locals || stack.is_empty() { return false }
+                let v = stack.pop() catch { std.NotFound { .. } => return false }
+                slots[su] = v
+            }
+            .Dup
+            | .DupGetNamed { .. }
+            | .DupGetNamedLoad { .. }
+            | .DupStorePop { .. }
+            | .DupAnd { .. }
+            | .DupOr { .. }
+            | .DupPresent { .. }
+            | .DupNullish { .. } => {
+                if stack.is_empty() { return false }
+                let v = stack[stack.len() - 1]
+                stack.push(v)
+            }
+            .Pop => {
+                if stack.is_empty() { return false }
+                let _ = stack.pop() catch { std.NotFound { .. } => return false }
+            }
+            .Numeric2 => {
+                if stack.len() < 2 { return false }
+                let b = stack[stack.len() - 1]
+                let a = stack[stack.len() - 2]
+                if !(types[a.to_u64()].kind is .Number) || !(types[b.to_u64()].kind is .Number) {
+                    return false
+                }
+            }
+            .Binary { op } => {
+                if !rec_binary(mut t, mut types, mut stack, op.to_i64()) { return false }
+            }
+            .StrictEq | .StrictEqJumpUnless { .. } | .StrictEqNot | .StrictEqNotBranch { .. } => {
+                if !rec_binary(mut t, mut types, mut stack, 11) { return false }
+            }
+            .Not | .NotBranch { .. } => {
+                if stack.is_empty() || t.code.len() >= 127 { return false }
+                let a = stack.pop() catch { std.NotFound { .. } => return false }
+                if !(types[a.to_u64()].kind is .Bool) { return false }
+                let val = 1.0f64 - t.regs[a.to_u64()]
+                let r = push_reg(mut t, mut types, val, .Bool, bbp.vm.value.js_undefined())
+                if r < 0 { return false }
+                t.code.push(bbp.vm.numeric_loop_types.LoopIns { op: .Not, a, b: 0, out: r, bound: 0 })
+                stack.push(r)
+            }
+            .Unary { op } => {
+                if !rec_unary(mut t, mut types, mut stack, op) { return false }
+            }
+            .GetGlobal { k, .. } => {
+                if !rec_global_read(mut t, mut types, mut stack, mut members, h, h.consts[cbase + k.to_u64()]) {
+                    return false
+                }
+            }
+            .GlobalOp { op, k } => {
+                if op != 108 && op != 150 { return false }
+                if stack.is_empty() { return false }
+                let top_r = stack[stack.len() - 1]
+                if !(types[top_r.to_u64()].kind is .Number) { return false }
+                let key = bbp.vm.eval_core.to_str_utf8(h, h.consts[cbase + k.to_u64()])
+                if find_member(members, key) is .Some(mi) {
+                    members[mi].cur_reg = top_r
+                } else {
+                    if members.len() >= 16 { return false }
+                    let gid = h.global_id.to_u64()
+                    if gid >= h.objs.len() || h.objs[gid].frozen { return false }
+                    let .Some(pi) = h.get_prop_own_idx(gid, key) else { return false }
+                    let pr = h.objs[gid].props[pi]
+                    if !pr.writable || !bbp.vm.value.is_hole(pr.getter) || !bbp.vm.value.is_hole(pr.setter) || !bbp.vm.value.is_number(pr.value) {
+                        return false
+                    }
+                    let ir = push_reg(mut t, mut types, bbp.vm.value.num(pr.value), .Number, bbp.vm.value.js_undefined())
+                    if ir < 0 { return false }
+                    members.push(MemberTrack { key: move key, owner: h.global_id, prop_idx: pi, init_reg: ir, cur_reg: top_r })
+                }
+            }
+            .GetNamed { k } => {
+                if stack.is_empty() { return false }
+                let top_r = stack[stack.len() - 1]
+                if !(types[top_r.to_u64()].kind is .Collection) { return false }
+                let key = bbp.vm.eval_core.to_str_utf8(h, h.consts[cbase + k.to_u64()])
+                if key != "length" { return false }
+                let _ = stack.pop() catch { std.NotFound { .. } => return false }
+                let len_val = t.regs[top_r.to_u64()]
+                let r = push_reg(mut t, mut types, len_val, .Number, bbp.vm.value.js_undefined())
+                if r < 0 { return false }
+                stack.push(r)
+            }
+            .GetIndexed => {
+                if !rec_get_indexed(mut t, mut types, mut stack, mut toids, h) { return false }
+            }
+            .JumpUnless { to } => {
+                if stack.is_empty() || t.code.len() >= 127 { return false }
+                let a = stack.pop() catch { std.NotFound { .. } => return false }
+                if !(types[a.to_u64()].kind is .Bool) { return false }
+                let yes = t.regs[a.to_u64()] != 0.0f64
+                t.code.push(bbp.vm.numeric_loop_types.LoopIns {
+                    op: if yes { .GuardTrue } else { .GuardFalse }
+                    a
+                    b: 0
+                    out: 0
+                    bound: 0
+                })
+                if !yes {
+                    let tgt = to.to_u64()
+                    if tgt < pc { return false }
+                    pc = tgt
+                }
+            }
+            .Jump { to } => {
+                let tgt = to.to_u64()
+                if tgt == header {
+                    if !stack.is_empty() { return false }
+                    if !finish_loop(mut t, mut mkeys, types, slots, initial, members, lb, n_locals) {
+                        return false
+                    }
+                    lc.trace = move t
+                    lc.member_keys = move mkeys
+                    lc.table_oids = move toids
+                    lc.active = true
+                    return true
+                }
+                if tgt < pc { return false }
+                pc = tgt
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn rd_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1].to_u16() << 8)
+}
+
+@overflow(wrap)
+priv fn rd_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() | (buf[off + 1].to_u32() << 8) | (buf[off + 2].to_u32() << 16) | (buf[off + 3].to_u32() << 24)
+}
+
+@overflow(wrap)
+priv fn rd_u64_le(buf: [u8], off: u64) -> u64 {
+    rd_u32_le(buf, off).to_u64() | (rd_u32_le(buf, off + 4).to_u64() << 32)
+}
+
+@overflow(wrap)
+priv fn f32_bits_to_f64_fast(bits: u32) -> f64 {
+    let sign = ((bits >> 31) & 1).to_u64() << 63
+    let exp = ((bits >> 23) & 0xFF).to_i64()
+    let frac = (bits & 0x7FFFFF).to_u64()
+    if exp == 0 {
+        if frac == 0 { return bbp.vm.value.bits_f64(sign) }
+        let e: i64 = -126
+        let m = frac
+        while (m & 0x800000) == 0 {
+            m = m << 1
+            e -= 1
+        }
+        m = m & 0x7FFFFF
+        return bbp.vm.value.bits_f64(sign | ((e + 1023).to_u64() << 52) | (m << 29))
+    }
+    if exp == 255 {
+        let q: u64 = if frac != 0 { 0x0008000000000000 } else { 0 }
+        return bbp.vm.value.bits_f64(sign | 0x7FF0000000000000 | q)
+    }
+    bbp.vm.value.bits_f64(sign | ((exp - 127 + 1023).to_u64() << 52) | (frac << 29))
+}
+
+pub fn ta_read_f64(h: bbp.vm.eval_core.VmHeap, ta: bbp.vm.eval_core.TypedArrayState, idx: u64) -> f64 {
+    let sz = bbp.vm.eval_core.ta_elem_size(ta.elem_kind)
+    let off = ta.byte_offset + idx * sz
+    let bidx = ta.buf_idx.to_u64()
+    if bidx >= h.buffers.len() || off + sz > h.buffers[bidx].len() { return 0.0f64 }
+    let buf = h.buffers[bidx].view_of()
+    match ta.elem_kind {
+        0 => buf[off].to_i8().to_f64()
+        1 | 2 => buf[off].to_f64()
+        3 => rd_u16_le(buf, off).to_i16().to_f64()
+        4 => rd_u16_le(buf, off).to_f64()
+        5 => rd_u32_le(buf, off).to_i32().to_f64()
+        6 => rd_u32_le(buf, off).to_f64()
+        7 => f32_bits_to_f64_fast(rd_u32_le(buf, off))
+        8 => bbp.vm.value.bits_f64(rd_u64_le(buf, off))
+        _ => 0.0f64
+    }
+}
+
+pub fn load_loop(mut t: bbp.vm.numeric_loop_types.NumericTrace, member_keys: [str], h: bbp.vm.eval_core.VmHeap) -> bool {
+    for rd in t.reads {
+        let sl = rd.slot.to_u64()
+        if sl >= h.locals.len() { return false }
+        let v = h.locals[sl]
+        if bbp.vm.value.is_number(rd.original) {
+            if !bbp.vm.value.is_number(v) { return false }
+            t.regs[rd.reg.to_u64()] = bbp.vm.value.num(v)
+        } else if v.word != rd.original.word {
+            return false
+        }
+    }
+    for i in 0..t.members.len() {
+        let m = t.members[i]
+        let oid = m.owner.to_u64()
+        let sl = m.slot.to_u64()
+        if oid >= h.objs.len() || h.objs[oid].frozen || sl >= h.objs[oid].props.len() {
+            return false
+        }
+        let pr = h.objs[oid].props[sl]
+        if pr.sym >= 0 || pr.key != member_keys[i] || !pr.writable
+            || !bbp.vm.value.is_hole(pr.getter) || !bbp.vm.value.is_hole(pr.setter)
+            || !bbp.vm.value.is_number(pr.value) {
+            return false
+        }
+        t.regs[m.initial.to_u64()] = bbp.vm.value.num(pr.value)
+    }
+    true
+}
+
+pub fn run_numeric_loop(mut lc: LoopCache, mut h: bbp.vm.eval_core.VmHeap, step_budget: i64) -> i64 {
+    if !lc.active || lc.trace.steps <= 0 || step_budget < lc.trace.steps { return 0 }
+    if !load_loop(mut lc.trace, lc.member_keys, h) {
+        lc.active = false
+        return 0
+    }
+    let steps = lc.trace.steps
+    let max_iters = step_budget / steps
+    let ran: i64 = 0
+    let ok = true
+    while ran < max_iters && ok {
+        for op in lc.trace.code {
+            let x = lc.trace.regs[op.a.to_u64()]
+            match op.op {
+                .GuardTrue => {
+                    if x == 0.0f64 { ok = false; break }
+                }
+                .GuardFalse => {
+                    if x != 0.0f64 { ok = false; break }
+                }
+                .Not => lc.trace.regs[op.out.to_u64()] = 1.0f64 - x
+                .ViewRead => {
+                    if x < 0.0f64 || x >= op.bound.to_f64() || x != bbp.rt.math.trunc_f64(x) {
+                        ok = false; break
+                    }
+                    let oid = op.b.to_u64()
+                    if oid >= h.objs.len() || !(h.objs[oid].kind is .JsTypedArray) {
+                        ok = false; break
+                    }
+                    let ta = h.typed_arrays[h.objs[oid].func_id.to_u64()]
+                    if x.to_u64() >= ta.length { ok = false; break }
+                    lc.trace.regs[op.out.to_u64()] = ta_read_f64(h, ta, x.to_u64())
+                }
+                .Index => {
+                    if x < 0.0f64 || x >= op.bound.to_f64() || x != bbp.rt.math.trunc_f64(x) {
+                        ok = false; break
+                    }
+                    lc.trace.regs[op.out.to_u64()] = lc.trace.data[op.b.to_u64() + x.to_u64()].value
+                }
+                _ => {
+                    let y = lc.trace.regs[op.b.to_u64()]
+                    lc.trace.regs[op.out.to_u64()] = loop_math(op.op, x, y, op.bound)
+                }
+            }
+        }
+        if !ok { break }
+        for w in lc.trace.writes {
+            h.locals[w.slot.to_u64()] = bbp.vm.value.number(lc.trace.regs[w.reg.to_u64()])
+        }
+        for m in lc.trace.members {
+            let v = lc.trace.regs[m.reg.to_u64()]
+            h.objs[m.owner.to_u64()].props[m.slot.to_u64()].value = bbp.vm.value.number(v)
+            lc.trace.regs[m.initial.to_u64()] = v
+        }
+        for cy in lc.trace.cycles {
+            lc.trace.regs[cy.reg.to_u64()] = bbp.vm.value.num(h.locals[cy.slot.to_u64()])
+        }
+        ran += 1
+    }
+    h.steps += ran * steps
+    ran
+}

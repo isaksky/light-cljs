@@ -1,0 +1,290 @@
+namespace bbp.vm.stage7u_tests
+
+test "stage7u snapshot and fork parity and isolation across JS kinds" {
+    let setup = r"
+        globalThis.count = 10;
+        const makeCounter = (n) => ({
+            inc() { let cur = n; n = cur + 1; return cur; },
+            get() { return n; }
+        });
+        globalThis.ctr = makeCounter(5);
+        globalThis.dense = [1, 2, 3];
+        const sp = [];
+        sp[0] = 'a';
+        sp[3] = 'd';
+        globalThis.sparse = sp;
+        const acc = { _x: 7 };
+        Object.defineProperty(acc, 'x', {
+            get() { return this._x; },
+            set(v) { this._x = v * 2; },
+            enumerable: true,
+            configurable: true
+        });
+        globalThis.acc = acc;
+        globalThis.frz = Object.freeze({ k: 42 });
+        globalThis.sld = Object.seal({ m: 1 });
+        class Box {
+            #v;
+            constructor(v) { this.#v = v; }
+            get() { return this.#v; }
+            set(v) { this.#v = v; }
+        }
+        globalThis.box = new Box(9);
+        globalThis.mp = new Map([['a', 1]]);
+        globalThis.st = new Set([10]);
+        globalThis.dt = new Date(1700000000000);
+        globalThis.re = /a/g;
+        globalThis.re.lastIndex = 1;
+        function add(a, b) { return this.base + a + b; }
+        globalThis.bfn = add.bind({ base: 100 }, 20);
+        const rev = Proxy.revocable({ p: 77 }, { get(t, k) { return t[k] + 1; } });
+        globalThis.pxy = rev.proxy;
+        globalThis.revFn = rev.revoke;
+        const ab = new ArrayBuffer(8);
+        globalThis.dv = new DataView(ab);
+        globalThis.dv.setInt32(0, 12345, true);
+        globalThis.ta = new Int32Array(ab);
+        globalThis.big = 9007199254740993n;
+        globalThis.sym = Symbol.for('bbp.snap.sym');
+        function tag(strs) { return strs; }
+        globalThis.getTag = () => tag`hi${1}ok`;
+        globalThis.tpl1 = globalThis.getTag();
+        globalThis.promOk = Promise.resolve(55);
+        globalThis.promPend = new Promise(() => {});
+        function* genFn() { let i = 1; yield i; i += 10; yield i; return i + 1; }
+        globalThis.g = genFn();
+        globalThis.gFirst = globalThis.g.next().value;
+        async function* agenFn() { yield 101; yield 202; }
+        globalThis.ag = agenFn();
+        globalThis.dynAdd = new Function('a', 'b', 'return a + b');
+        'ready';
+    "
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let r0 = s.eval_script(setup, 20000000)
+    assert r0.status == .Returned && s.heap.str_as_utf8(r0.value) == "ready"
+
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(s, mut ctrl) else {
+        assert false
+        return
+    }
+    assert snap.validated && ctrl.error == .None
+
+    let fctrl1 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(fa) = bbp.vm.snapshot.fork(snap, mut fctrl1) else {
+        assert false
+        return
+    }
+    let fctrl2 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(fb) = bbp.vm.snapshot.fork(snap, mut fctrl2) else {
+        assert false
+        return
+    }
+
+    let mutate_a = r"
+        globalThis.count = 999;
+        globalThis.ctr.inc();
+        globalThis.dense.push(4);
+        globalThis.acc.x = 25;
+        globalThis.sld.m = 8;
+        globalThis.box.set(90);
+        globalThis.mp.set('b', 2);
+        globalThis.st.add(20);
+        globalThis.dt = new Date(1700000005000);
+        globalThis.re.exec('aba');
+        globalThis.revFn();
+        globalThis.ta[0] = 77777;
+        globalThis.g.next();
+        'mutated';
+    "
+    let ra = fa.eval_script(mutate_a, 10000000)
+    assert ra.status == .Returned && fa.heap.str_as_utf8(ra.value) == "mutated"
+
+    let check_b = r"
+        const revoked = (() => { try { return globalThis.pxy.p; } catch (e) { return 'revoked'; } })();
+        [
+            globalThis.count,
+            globalThis.ctr.get(),
+            globalThis.dense.length,
+            globalThis.sparse.length,
+            globalThis.sparse[3],
+            globalThis.acc.x,
+            Object.isFrozen(globalThis.frz),
+            Object.isSealed(globalThis.sld),
+            globalThis.sld.m,
+            globalThis.box.get(),
+            globalThis.mp.size,
+            globalThis.st.size,
+            globalThis.dt.getTime(),
+            globalThis.re.lastIndex,
+            globalThis.bfn(3),
+            revoked,
+            globalThis.dv.getInt32(0, true),
+            globalThis.ta[0],
+            (globalThis.big + 1n).toString(),
+            Symbol.keyFor(globalThis.sym),
+            globalThis.getTag() === globalThis.tpl1,
+            globalThis.gFirst,
+            globalThis.g.next().value,
+            eval('globalThis.count + 5'),
+            globalThis.dynAdd(6, 7)
+        ].join('|');
+    "
+    let rb = fb.eval_script(check_b, 10000000)
+    assert rb.status == .Returned
+    let got_b = fb.heap.str_as_utf8(rb.value)
+    assert got_b == "10|5|3|4|d|7|true|true|1|9|1|1|1700000000000|1|123|78|12345|12345|9007199254740994|bbp.snap.sym|true|1|11|15|13"
+    let check_a = r"
+        let pxyMsg = 'ok';
+        try { pxyMsg = String(globalThis.pxy.p); } catch (e) { pxyMsg = 'revoked'; }
+        [
+            globalThis.count,
+            globalThis.ctr.get(),
+            globalThis.dense.length,
+            globalThis.acc.x,
+            globalThis.sld.m,
+            globalThis.box.get(),
+            globalThis.mp.size,
+            globalThis.st.size,
+            globalThis.dt.getTime(),
+            pxyMsg,
+            globalThis.ta[0]
+        ].join('|');
+    "
+    let ra2 = fa.eval_script(check_a, 10000000)
+    assert ra2.status == .Returned
+    assert fa.heap.str_as_utf8(ra2.value) == "999|6|4|50|8|90|2|2|1700000005000|revoked|77777"
+}
+
+test "stage7u service_image binary round-trip and corruption rejection" {
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(img) = bbp.vm.service_image.freeze_js("globalThis.x = 21; globalThis.double = v => v * 2; 'ok';", 10000000, mut ctrl) else {
+        assert false
+        return
+    }
+    let ictrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(vm) = bbp.vm.service_image.install_image(img, mut ictrl) else {
+        assert false
+        return
+    }
+    let r = vm.eval_script("globalThis.double(globalThis.x);", 1000000)
+    assert r.status == .Returned && bbp.vm.value.num(r.value).to_i64() == 42
+
+    // Reject empty, bad magic, bad version, bit-flip, truncated, trailing byte
+    let ec = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.service_image.decode([], mut ec).is_none() && ec.error == .Length
+
+    let bad_magic = Vec.with_capacity(img.len())
+    bad_magic.append_copy(img)
+    bad_magic[0] = 'X'
+    let mc = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.service_image.decode(bad_magic, mut mc).is_none() && mc.error == .Version
+
+    let bad_ver = Vec.with_capacity(img.len())
+    bad_ver.append_copy(img)
+    bad_ver[4] = 99
+    let vc = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.service_image.decode(bad_ver, mut vc).is_none() && vc.error == .Version
+
+    let flipped = Vec.with_capacity(img.len())
+    flipped.append_copy(img)
+    flipped[20] ^= 0x01
+    let fc = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.service_image.decode(flipped, mut fc).is_none() && fc.error == .Checksum
+
+    let trunc = img[0..(img.len() - 1)].to_vec()
+    let tc = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.service_image.decode(trunc, mut tc).is_none() && tc.error == .Checksum
+
+    let trail = Vec.with_capacity(img.len() + 1)
+    trail.append_copy(img)
+    trail.push(0)
+    let trc = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.service_image.decode(trail, mut trc).is_none() && trc.error == .Checksum
+
+    // Direct validate rejection on bad SnapHeader and out-of-bounds link
+    let dctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(bad_snap) = bbp.vm.service_image.decode(img, mut dctrl) else {
+        assert false
+        return
+    }
+    bad_snap.header.version = 19
+    let hvc = bbp.vm.snapshot.SnapControl.default()
+    assert !bbp.vm.snapshot.validate(bad_snap, mut hvc) && hvc.error == .Version
+    bad_snap.header.version = bbp.vm.snapshot.SNAPSHOT_VERSION
+    bad_snap.header.global_id = 999999
+    let lc = bbp.vm.snapshot.SnapControl.default()
+    assert !bbp.vm.snapshot.validate(bad_snap, mut lc) && lc.error == .Link
+}
+
+test "stage7u restore_into in-place reset and boundary rejection" {
+    let empty_vm = bbp.vm.eval_core.SessionVm.new()
+    let bc = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.snapshot.capture(empty_vm, mut bc).is_none() && bc.error == .Boundary
+
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = s.eval_script("globalThis.items = [1, 2]; globalThis.n = 7;", 10000000)
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(s, mut ctrl) else {
+        assert false
+        return
+    }
+    let _ = s.eval_script("globalThis.items.push(3, 4, 5); globalThis.n = 999;", 10000000)
+    let rctrl = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.snapshot.restore_into(snap, mut s, mut rctrl)
+    let r1 = s.eval_script("globalThis.items.join(',') + ':' + globalThis.n;", 10000000)
+    assert r1.status == .Returned && s.heap.str_as_utf8(r1.value) == "1,2:7"
+
+    let _ = s.eval_script("globalThis.n = 55;", 10000000)
+    let rctrl2 = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.snapshot.restore_into(snap, mut s, mut rctrl2)
+    let r2 = s.eval_script("globalThis.n;", 10000000)
+    assert r2.status == .Returned && bbp.vm.value.num(r2.value).to_i64() == 7
+
+    // Reject faulted VM
+    s.heap.fault = .InstructionLimit
+    let fc = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.snapshot.capture(s, mut fc).is_none() && fc.error == .Boundary
+}
+
+test "stage7u full 929KB dev_runtime_source snapshot fork and service_image" {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let r0 = s.eval_script("globalThis.__lightRt = $rt_src; 'ok';", 200000000)
+    assert r0.status == .Returned
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(s, mut ctrl) else {
+        assert false
+        return
+    }
+    let img = bbp.vm.service_image.encode(snap)
+    let fc1 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(fa) = bbp.vm.snapshot.fork(snap, mut fc1) else {
+        assert false
+        return
+    }
+    let fc2 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(fb) = bbp.vm.service_image.install_image(img, mut fc2) else {
+        assert false
+        return
+    }
+    let check_js = r"
+        const rt = globalThis.__lightRt;
+        const c = rt.core;
+        const a = c.atom(10);
+        c.swap(a, x => x + 5);
+        const hm = rt.mapFromArray([rt.keyword(null, 'a'), c.deref(a)]);
+        [
+            c.prStr(rt.vector(1, 2, 3)),
+            typeof c.hash(3.14),
+            JSON.stringify(c.cljToJs(hm)),
+            c.prStr(c.reSeq(/\d+/, 'a1b22c333'))
+        ].join('|');
+    "
+    let ra = fa.eval_script(check_js, 10000000)
+    let rb = fb.eval_script(check_js, 10000000)
+    assert ra.status == .Returned && rb.status == .Returned
+    let expected = "[1 2 3]|number|{\"a\":15}|(\"1\" \"22\" \"333\")"
+    assert fa.heap.str_as_utf8(ra.value) == expected
+    assert fb.heap.str_as_utf8(rb.value) == expected
+}

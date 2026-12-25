@@ -1,0 +1,373 @@
+namespace light_cljs.bbp.stage7y_tests
+
+test "stage7y compiler intrinsics and murmur3 parity" {
+    let h = bbp.vm.eval_core.empty_heap_pub(.None)
+    let reg = bbp.vm.compiler_intrinsics.IntrinsicTable.new()
+
+    // Murmur3 primitive checks
+    assert bbp.vm.compiler_intrinsics.imul32(65536u32, 65536u32) == 0u32
+    assert bbp.vm.compiler_intrinsics.rotl32(1u32, 4u32) == 16u32
+    assert bbp.vm.compiler_intrinsics.mix_k1(0u32) == 0u32
+    assert bbp.vm.compiler_intrinsics.mix_h1(0u32, 0u32) == 3864292196u32
+    assert bbp.vm.compiler_intrinsics.fmix(0u32, 0u32) == 0u32
+    let hi0 = bbp.vm.compiler_intrinsics.hash_int(0u32)
+    let hi42 = bbp.vm.compiler_intrinsics.hash_int(42u32)
+    assert hi0 == 0u32
+    assert hi42 != 0u32
+    assert bbp.vm.compiler_intrinsics.mix_collection_hash(hi42, 3) != 0u32
+
+    let s_hello = h.intern_str("hello")
+    let s_smile = h.intern_str("😀")
+    let s_user = h.intern_str("user")
+    let s_bar = h.intern_str("bar")
+    assert bbp.vm.compiler_intrinsics.hash_chars(h, s_hello) == bbp.vm.compiler_intrinsics.hash_str_chars("hello")
+    assert bbp.vm.compiler_intrinsics.hash_chars(h, s_smile) == bbp.vm.compiler_intrinsics.hash_str_chars("😀")
+    assert bbp.vm.compiler_intrinsics.string_java_hash_units(h, s_user) == bbp.vm.compiler_intrinsics.string_java_hash_str("user")
+    assert bbp.vm.compiler_intrinsics.hash_named(h, s_bar, s_user) == bbp.vm.compiler_intrinsics.hash_named_raw(
+        bbp.vm.compiler_intrinsics.hash_chars(h, s_bar),
+        bbp.vm.compiler_intrinsics.string_java_hash_units(h, s_user)
+    )
+    let words: [u32] = [1u32, 2u32, 3u32]
+    assert bbp.vm.compiler_intrinsics.hash_ordered_words(words) != 0u32
+    assert bbp.vm.compiler_intrinsics.hash_unordered_words(words) != 0u32
+    let u16s: [u16] = [97u16, 98u16, 99u16]
+    assert bbp.vm.compiler_intrinsics.hash_units(u16s) == bbp.vm.compiler_intrinsics.hash_str_chars("abc")
+
+    // Synthetic CLJS runtime object inspection
+    let vec_oid = h.alloc_obj(.Plain, .None)
+    let vec_v = bbp.vm.value.object(vec_oid.to_i64())
+    let arr_oid = h.alloc_obj(.Array, .None)
+    h.objs[arr_oid.to_u64()].elems.push(bbp.vm.value.number(10.0f64))
+    h.objs[arr_oid.to_u64()].elems.push(bbp.vm.value.number(20.0f64))
+    let arr_v = bbp.vm.value.object(arr_oid.to_i64())
+    h.set_prop_own(vec_oid.to_u64(), "cljs$$kind", bbp.vm.value.number(1.0f64))
+    h.set_prop_own(vec_oid.to_u64(), "cnt", bbp.vm.value.number(2.0f64))
+    h.set_prop_own(vec_oid.to_u64(), "arr", arr_v)
+    let meta_oid = h.alloc_obj(.Plain, .None)
+    let meta_v = bbp.vm.value.object(meta_oid.to_i64())
+    h.set_prop_own(vec_oid.to_u64(), "meta", meta_v)
+
+    assert bbp.vm.value.num(bbp.vm.compiler_intrinsics.dense_slot(h, arr_v, 1)).to_i64() == 20
+    assert bbp.vm.value.num(bbp.vm.compiler_intrinsics.data_slot(h, vec_v, "cnt")).to_i64() == 2
+    assert bbp.vm.compiler_intrinsics.class_index(bbp.vm.value.number(1.0f64)) == 1
+    assert bbp.vm.compiler_intrinsics.fast_class_index(mut reg, h, vec_v) == 1
+    assert bbp.vm.value.num(bbp.vm.compiler_intrinsics.runtime_value(mut reg, h, .RuntimeKind, vec_v)).to_i64() == 1
+    assert bbp.vm.value.is_bool(bbp.vm.compiler_intrinsics.test_predicate(mut reg, h, .TestVector, vec_v))
+    assert bbp.vm.value.flag(bbp.vm.compiler_intrinsics.test_predicate(mut reg, h, .TestVector, vec_v))
+    assert bbp.vm.value.num(bbp.vm.compiler_intrinsics.direct_count(mut reg, h, vec_v)).to_i64() == 2
+    assert bbp.vm.value.num(bbp.vm.compiler_intrinsics.vector_nth(reg, h, vec_v, bbp.vm.value.number(1.0f64))).to_i64() == 20
+    assert bbp.vm.value.id(bbp.vm.compiler_intrinsics.meta_of(reg, h, vec_v)) == meta_oid
+    assert !bbp.vm.value.flag(bbp.vm.compiler_intrinsics.is_reduced(mut reg, h, vec_v))
+
+    // Atom deref + reset
+    let atom_oid = h.alloc_obj(.Plain, .None)
+    let atom_v = bbp.vm.value.object(atom_oid.to_i64())
+    h.set_prop_own(atom_oid.to_u64(), "cljs$$kind", bbp.vm.value.number(38.0f64))
+    h.set_prop_own(atom_oid.to_u64(), "state", bbp.vm.value.number(7.0f64))
+    assert bbp.vm.value.num(bbp.vm.compiler_intrinsics.deref_atom(reg, h, atom_v)).to_i64() == 7
+    let _ = bbp.vm.compiler_intrinsics.reset_atom(reg, mut h, atom_v, bbp.vm.value.number(99.0f64))
+    assert bbp.vm.value.num(bbp.vm.compiler_intrinsics.deref_atom(reg, h, atom_v)).to_i64() == 99
+
+    // string_parts, copy_reader_row, not_structural, kind_in, install_intrinsics, try_intrinsic
+    let sp_args: [bbp.vm.value.Value] = [h.intern_str("a"), bbp.vm.value.number(42.0f64), h.intern_str("b")]
+    let joined = bbp.vm.compiler_intrinsics.string_parts(mut h, sp_args)
+    assert h.str_as_utf8(joined) == "a42b"
+    let sarr_oid = h.alloc_obj(.Array, .None)
+    h.objs[sarr_oid.to_u64()].elems.push(h.intern_str("foo"))
+    h.objs[sarr_oid.to_u64()].elems.push(h.intern_str("bar"))
+    let copied = bbp.vm.compiler_intrinsics.copy_reader_row(mut h, bbp.vm.value.object(sarr_oid.to_i64()), 3)
+    assert h.objs[bbp.vm.value.id(copied).to_u64()].elems.len() == 2
+    assert bbp.vm.compiler_intrinsics.not_structural(h, bbp.vm.value.number(1.0f64), bbp.vm.value.number(2.0f64))
+    let ki_args: [bbp.vm.value.Value] = [bbp.vm.value.number(1.0f64), bbp.vm.value.number(2.0f64)]
+    assert bbp.vm.value.flag(bbp.vm.compiler_intrinsics.kind_in(ki_args))
+
+    let tbl_oid = h.alloc_obj(.Plain, .None)
+    let fn_cnt_oid = h.alloc_obj(.Plain, .None)
+    let fn_cnt = bbp.vm.value.object(fn_cnt_oid.to_i64())
+    h.set_prop_own(tbl_oid.to_u64(), "count", fn_cnt)
+    assert bbp.vm.compiler_intrinsics.install_intrinsics(mut reg, h, bbp.vm.value.object(tbl_oid.to_i64())) == 1
+    let cargs: [bbp.vm.value.Value] = [vec_v]
+    let .Some(cres) = bbp.vm.compiler_intrinsics.try_intrinsic(mut reg, mut h, fn_cnt, cargs) else { assert false; return }
+    assert bbp.vm.value.num(cres).to_i64() == 2
+}
+
+test "stage7y form ops collections records structs and sealing" {
+    let h = bbp.vm.eval_core.empty_heap_pub(.None)
+    let fs = bbp.vm.form_ops.FormStore.new()
+    let _rj = bbp.vm.form_ops.Rejected.empty()
+
+    let k_a = fs.make_keyword(bbp.vm.value.js_null(), h.intern_str("a"))
+    let k_b = fs.make_keyword(bbp.vm.value.js_null(), h.intern_str("b"))
+    let sym = fs.make_symbol(h.intern_str("user"), h.intern_str("bar"))
+    assert bbp.vm.form_ops.is_form_ref(k_a)
+    assert bbp.vm.form_ops.form_id(k_a) < fs.nodes.len()
+    assert fs.node_kind(k_a) is .Keyword
+    assert fs.node_kind(sym) is .Symbol
+    assert bbp.vm.form_ops.form_predicate(fs, 58, bbp.vm.value.number(0.0f64))
+    assert bbp.vm.form_ops.form_predicate(fs, 59, bbp.vm.value.boolean(false))
+
+    let l_items: [bbp.vm.value.Value] = [bbp.vm.value.number(1.0f64), bbp.vm.value.number(2.0f64)]
+    let lst = fs.make_list(l_items)
+    let vec = fs.make_vector(l_items)
+    let ent = fs.make_entry(k_a, bbp.vm.value.number(10.0f64))
+    let q = fs.make_queue(l_items)
+    let s_items: [bbp.vm.value.Value] = [k_a, k_b]
+    let fset = fs.make_set(s_items)
+    let m_pairs: [bbp.vm.value.Value] = [k_a, bbp.vm.value.number(10.0f64), k_b, bbp.vm.value.number(20.0f64)]
+    let fmap = fs.make_map(m_pairs)
+    assert bbp.vm.form_ops.entry_value(fs, ent)
+    assert fs.form_count(lst) == 2
+    assert fs.form_count(vec) == 2
+    assert fs.form_count(q) == 2
+    assert fs.form_count(fset) == 2
+    assert fs.form_count(fmap) == 2
+    assert bbp.vm.value.num(fs.form_get(h, fmap, k_a, bbp.vm.value.js_null())).to_i64() == 10
+    assert fs.form_contains(h, fmap, k_b)
+    let fmap2 = fs.form_assoc(h, fmap, k_a, bbp.vm.value.number(99.0f64))
+    assert bbp.vm.value.num(fs.form_get(h, fmap2, k_a, bbp.vm.value.js_null())).to_i64() == 99
+    assert bbp.vm.value.num(fs.form_get(h, fmap, k_a, bbp.vm.value.js_null())).to_i64() == 10
+    let fmap3 = fs.form_remove(h, fmap2, k_b, false)
+    assert fs.form_count(fmap3) == 1
+    let vec2 = fs.form_conj(h, vec, bbp.vm.value.number(3.0f64))
+    assert fs.form_count(vec2) == 3
+    assert fs.form_count(fs.form_empty(vec2)) == 0
+    assert fs.form_count(fs.form_keys(fmap)) == 2
+    let meta = fs.make_map(m_pairs)
+    let lst_m = fs.exported_meta(lst, meta)
+    assert bbp.vm.form_ops.form_equal(fs, h, fs.form_meta(lst_m), meta, 0)
+
+    // Record & mutable struct
+    let fields: [str] = ["x", "y"]
+    let members: [str] = ["x", "y"]
+    let rty = fs.struct_type("user/Point", fields, members, 1, -1)
+    let rvals: [bbp.vm.value.Value] = [bbp.vm.value.number(3.0f64), bbp.vm.value.number(4.0f64)]
+    let rec = fs.new_struct(rty, rvals, bbp.vm.value.js_null(), bbp.vm.value.js_null())
+    assert bbp.vm.form_ops.record_value(fs, rec)
+    assert bbp.vm.form_ops.struct_value(fs, rec)
+    assert bbp.vm.form_ops.struct_type_of(fs, rec) == 0
+    assert fs.record_count(rec) == 2
+    assert fs.type_print_name(rec) == "user.Point"
+    assert bbp.vm.value.num(fs.struct_member(h, rec, "x")).to_i64() == 3
+    let rkeys = fs.struct_keys(rec)
+    assert rkeys.len() == 5 && rkeys[0] == "x" && rkeys[2] == "__meta"
+    let rmap = fs.record_as_map(mut h, rec)
+    assert fs.form_count(rmap) == 2
+
+    let mty = fs.struct_type("user/Box", fields, members, 2, -1)
+    let mbox = fs.new_struct(mty, rvals, bbp.vm.value.js_null(), bbp.vm.value.js_null())
+    assert bbp.vm.form_ops.struct_state(fs, mbox) == 1.0f64
+    assert fs.struct_set(mbox, "x", bbp.vm.value.number(42.0f64))
+    assert bbp.vm.value.num(fs.struct_member(h, mbox, "x")).to_i64() == 42
+
+    // Equal, hash, compare, initializer_slot, seal
+    let rec2 = fs.new_struct(rty, rvals, bbp.vm.value.js_null(), bbp.vm.value.js_null())
+    assert bbp.vm.form_ops.struct_equal(fs, h, rec, rec2, 0)
+    assert bbp.vm.form_ops.form_equal(fs, h, lst, vec, 0)
+    let (h1, ok1) = bbp.vm.form_ops.form_hash(fs, h, lst, 0)
+    let (h2, ok2) = bbp.vm.form_ops.form_hash(fs, h, vec, 0)
+    assert ok1 && ok2 && h1 == h2
+    let (sh, sok) = bbp.vm.form_ops.struct_hash(fs, h, rec, 0)
+    assert sok && sh != 0u32
+    assert bbp.vm.form_ops.hash_value(fs, h, k_a) is .Some(_)
+    assert bbp.vm.value.is_number(bbp.vm.form_ops.identity_hash(rec))
+    assert bbp.vm.form_ops.signed_word(0xffffffffu32) == -1.0f64
+    let (cmp_v, cmp_e) = bbp.vm.form_ops.compare_values(fs, h, bbp.vm.value.number(1.0f64), bbp.vm.value.number(2.0f64), mut _rj, 0)
+    assert cmp_v < 0 && cmp_e is .None
+
+    let ia: [bbp.vm.value.Value] = [bbp.vm.value.number(0.0f64), bbp.vm.value.number(55.0f64)]
+    let slot = fs.initializer_slot(77, ia)
+    let ia_get: [bbp.vm.value.Value] = [slot, bbp.vm.value.number(1.0f64)]
+    assert bbp.vm.value.num(fs.initializer_slot(78, ia_get)).to_i64() == 55
+    let ia_set: [bbp.vm.value.Value] = [slot, bbp.vm.value.number(3.0f64), bbp.vm.value.number(77.0f64)]
+    let _ = fs.initializer_slot(79, ia_set)
+    let ia_get3: [bbp.vm.value.Value] = [slot, bbp.vm.value.number(3.0f64)]
+    assert bbp.vm.value.num(fs.initializer_slot(78, ia_get3)).to_i64() == 77
+
+    let o_root = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    let o_child = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    h.set_prop_own(o_root.to_u64(), "child", bbp.vm.value.object(o_child.to_i64()))
+    let rv = bbp.vm.value.object(o_root.to_i64())
+    let _ = bbp.vm.form_ops.seal_value(mut h, rv)
+    let sealed_cnt = bbp.vm.form_ops.seal_reachable(mut h, rv, false)
+    assert sealed_cnt == 1 && h.objs[o_root.to_u64()].frozen && h.objs[o_child.to_u64()].frozen
+}
+
+test "stage7y aot runtime ICs object ops and deopt resume" {
+    let sv0 = bbp.vm.eval_core.SessionVm.new()
+    let r0 = sv0.eval_script("0;", 10000)
+    assert r0.status == .Returned
+    let code = sv0.code
+    let h = sv0.heap
+    let rt = bbp.vm.aot_runtime.AotRuntime.new(16)
+
+    let oid = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    let obj = bbp.vm.value.object(oid.to_i64())
+    let kx = h.intern_str("x")
+    let _ = bbp.vm.aot_runtime.aot_set_named(mut rt, mut h, mut code, obj, "x", bbp.vm.value.number(123.0f64))
+    let v_miss = bbp.vm.aot_runtime.aot_get_named(mut rt, mut h, mut code, 0, obj, "x")
+    let v_hit = bbp.vm.aot_runtime.aot_get_named(mut rt, mut h, mut code, 0, obj, "x")
+    assert bbp.vm.value.num(v_miss).to_i64() == 123
+    assert bbp.vm.value.num(v_hit).to_i64() == 123
+    assert rt.ic_misses >= 1 && rt.ic_hits >= 1
+
+    // Global miss captures ReferenceError
+    let _ = bbp.vm.aot_runtime.aot_get_global_miss(mut rt, mut h, "doesNotExist7y", true)
+    assert rt.status == bbp.vm.aot_runtime.AOT_STATUS_THROW
+    rt.status = bbp.vm.aot_runtime.AOT_STATUS_OK
+
+    // Array / elem / append / hole / proto / delete / in / instanceof / keys / copy / iter
+    let aoid = h.alloc_obj(.Array, .Some(h.arr_proto))
+    let arr = bbp.vm.value.object(aoid.to_i64())
+    let _ = bbp.vm.aot_runtime.aot_append(mut rt, mut h, arr, bbp.vm.value.number(11.0f64))
+    let _ = bbp.vm.aot_runtime.aot_append_hole(mut rt, mut h, arr)
+    let _ = bbp.vm.aot_runtime.aot_set_elem(mut rt, mut h, mut code, arr, bbp.vm.value.number(1.0f64), bbp.vm.value.number(22.0f64))
+    assert bbp.vm.value.num(bbp.vm.aot_runtime.aot_get_elem(mut rt, mut h, mut code, arr, bbp.vm.value.number(1.0f64))).to_i64() == 22
+
+    let sub_oid = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    let sub = bbp.vm.value.object(sub_oid.to_i64())
+    let _ = bbp.vm.aot_runtime.aot_set_proto(mut rt, mut h, sub, obj)
+    assert bbp.vm.value.flag(bbp.vm.aot_runtime.aot_in(mut rt, mut h, mut code, kx, sub))
+    let _ = bbp.vm.aot_runtime.aot_instanceof(h, sub, obj)
+    assert h.str_as_utf8(bbp.vm.aot_runtime.aot_to_string(mut h, bbp.vm.value.number(9.0f64))) == "9"
+    assert h.str_as_utf8(bbp.vm.aot_runtime.aot_to_property_key(mut h, bbp.vm.value.number(3.0f64))) == "3"
+    assert bbp.vm.value.is_object(bbp.vm.aot_runtime.aot_this(h, bbp.vm.value.js_undefined(), .Sloppy))
+    assert bbp.vm.aot_runtime.aot_require_object(mut rt, mut h, obj)
+    assert bbp.vm.aot_runtime.aot_require_coercible(mut rt, mut h, obj)
+    assert bbp.vm.aot_runtime.aot_check_spread(mut rt, mut h, arr)
+    let keys_v = bbp.vm.aot_runtime.aot_own_keys(mut h, obj)
+    assert h.objs[bbp.vm.value.id(keys_v).to_u64()].elems.len() == 1
+    assert bbp.vm.value.flag(bbp.vm.aot_runtime.aot_is_enumerable(h, obj, kx))
+    let dst_oid = h.alloc_obj(.Plain, .Some(h.obj_proto))
+    let dst = bbp.vm.value.object(dst_oid.to_i64())
+    let _ = bbp.vm.aot_runtime.aot_copy_data(mut h, dst, obj)
+    assert bbp.vm.value.num(h.get_prop(dst, "x")).to_i64() == 123
+    assert bbp.vm.value.flag(bbp.vm.aot_runtime.aot_delete(mut rt, mut h, mut code, obj, kx, false))
+    assert !bbp.vm.value.flag(bbp.vm.aot_runtime.aot_in(mut rt, mut h, mut code, kx, obj))
+
+    let cur_oid = h.alloc_obj(.ArrayIter, .Some(h.obj_proto))
+    let cur = bbp.vm.value.object(cur_oid.to_i64())
+    h.objs[cur_oid.to_u64()].elems.push(bbp.vm.value.number(11.0f64))
+    h.objs[cur_oid.to_u64()].elems.push(bbp.vm.value.number(22.0f64))
+    h.objs[cur_oid.to_u64()].iter_idx = 0
+    let (has0, iv0) = bbp.vm.aot_runtime.aot_array_iter_step(mut h, cur)
+    assert has0 == 1 && bbp.vm.value.num(iv0).to_i64() == 11
+
+    // Deopt frame record & resume
+    let sv = bbp.vm.eval_core.SessionVm.new()
+    let dr = sv.eval_script("function add1(n) { return n + 1; } add1(4);", 100000)
+    assert dr.status == .Returned
+    let add1 = sv.heap.get_prop(bbp.vm.value.object(sv.heap.global_id.to_i64()), "add1")
+    let locs: [bbp.vm.value.Value] = [bbp.vm.value.number(41.0f64)]
+    let no_args: [bbp.vm.value.Value] = []
+    let no_ops: [bbp.vm.value.Value] = []
+    let no_h: [bbp.vm.eval_core.ExHandler] = []
+    sv.heap.frames.clear()
+    sv.heap.locals.clear()
+    sv.heap.operands.clear()
+    bbp.vm.aot_runtime.aot_capture_fault(mut rt, mut sv.heap)
+    bbp.vm.aot_runtime.aot_record_deopt_frame(mut rt, 1, 0, add1, bbp.vm.value.js_undefined(), locs, no_args, no_ops, no_h)
+    let restored_frames = bbp.vm.aot_runtime.aot_finish_deopt(mut rt, mut sv.heap, sv.code)
+    assert restored_frames == 1 && sv.heap.frames.len() == 1
+    assert bbp.vm.value.num(sv.heap.locals[0]).to_i64() == 41
+}
+
+test "stage7y direct session json binary host fork restore and preemption" {
+    let boot = r"
+        globalThis.acc = 0;
+        function entry(req) {
+            if (typeof req === 'number') {
+                globalThis.acc += req;
+                return { sum: globalThis.acc, twice: req * 2 };
+            }
+            if (Array.isArray(req) && req[0] === 'host') {
+                const r = __bbpHostCall(['ping', req[1]]);
+                const b = __bbpHostCall(['objectBytes']);
+                __bbpHostCall(['collect']);
+                return r + (b > 0 ? 1 : 0);
+            }
+            if (Array.isArray(req) && req[0] === 'spin') {
+                let s = 0;
+                for (let i = 0; i < req[1]; i++) s = (s + i) | 0;
+                return s;
+            }
+            if (Array.isArray(req) && req[0] === 'call') {
+                return req[1] + ':' + req[2].length;
+            }
+            return null;
+        }
+        'ok';
+    "
+    let (s, m0) = bbp.vm.direct_session.DirectSession.from_script(boot, "entry", 67108864, 16777216, .Json)
+    assert m0.tag == bbp.vm.direct_session.TAG_OK
+    assert !s.is_closed()
+    assert !s.is_export_continuation()
+    s.set_defer_jobs(false)
+    s.clear_drops()
+    assert s.heap_used_bytes() > 0
+
+    // JSON call
+    let m1 = s.step("5", 64)
+    assert m1.tag == bbp.vm.direct_session.TAG_OK
+    let r1_s = std.text.from_utf8_slice(s.reply_buf) catch { std.Malformed { .. } => "<malformed-utf8>" }
+    assert r1_s == "{\"sum\":5,\"twice\":10}"
+
+    // Host callback + self-handled objectBytes/collect
+    let mh = s.step("[\"host\",40]", 64)
+    assert mh.tag == bbp.vm.direct_session.TAG_HOST
+    let mh2 = s.step("41", 64)
+    assert mh2.tag == bbp.vm.direct_session.TAG_OK
+    assert bbp.vm.value.num(s.last_result).to_i64() == 42
+
+    // Preemption + step_continue_direct
+    let mp = s.step("[\"spin\",20000]", 1)
+    if mp.timed_out {
+        let mc = s.step_continue_direct(200)
+        assert mc.tag == bbp.vm.direct_session.TAG_OK
+    } else {
+        assert mp.tag == bbp.vm.direct_session.TAG_OK
+    }
+
+    // FORK & RESTORE + from_service_image
+    let mf = s.step("FORK 67108864", 64)
+    assert mf.tag == bbp.vm.direct_session.TAG_FORK
+    let snap_img = s.reply_buf.clone()
+    let m_after = s.step("10", 64)
+    assert m_after.tag == bbp.vm.direct_session.TAG_OK
+    let r_after = std.text.from_utf8_slice(s.reply_buf) catch { std.Malformed { .. } => "<malformed-utf8>" }
+    assert r_after == "{\"sum\":15,\"twice\":20}"
+
+    let (sf, mf0) = bbp.vm.direct_session.DirectSession.from_service_image(snap_img, "entry", 67108864, 16777216, .Binary)
+    assert mf0.tag == bbp.vm.direct_session.TAG_OK
+    let .Some(is_host) = sf.prepare_direct() else { assert false; return }
+    assert !is_host
+    let env_args: [bbp.vm.value.Value] = [bbp.vm.value.number(1.0f64), bbp.vm.value.number(2.0f64)]
+    let env_v = sf.call_envelope("foo", env_args)
+    let md = sf.run_direct(env_v, false, 64)
+    assert md.tag == bbp.vm.direct_session.TAG_OK
+    assert sf.vm.heap.str_as_utf8(sf.last_result) == "foo:2"
+
+    // JSON/Binary encode+decode round-trip
+    let jb = std.bytes.Bytes.new()
+    assert bbp.vm.direct_session.encode_json(sf.vm.heap, env_v, mut jb, 0)
+    assert bbp.vm.direct_session.decode_json(mut sf.vm.heap, jb.view_of()) is .Some(_)
+    let bb: Vec<u8> = []
+    assert bbp.vm.direct_session.encode_bin(sf.vm.heap, env_v, mut bb, 0)
+    assert bbp.vm.direct_session.decode_bin(mut sf.vm.heap, bb) is .Some(_)
+
+    let _gs = sf.collect_gc()
+    sf.close()
+    assert sf.is_closed()
+    s.close()
+}
+
+test "stage7y direct session boots full 929KB dev_runtime_source" {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let boot = "globalThis.__lightRt = $rt_src; function rtEntry(req) { const rt = globalThis.__lightRt; return rt.core.prStr(rt.vector(req, req + 1)); } 'ok';"
+    let (s, m0) = bbp.vm.direct_session.DirectSession.from_script(boot, "rtEntry", 134217728, 16777216, .Json)
+    assert m0.tag == bbp.vm.direct_session.TAG_OK
+    let m1 = s.step("7", 128)
+    assert m1.tag == bbp.vm.direct_session.TAG_OK
+    let out = std.text.from_utf8_slice(s.reply_buf) catch { std.Malformed { .. } => "<malformed-utf8>" }
+    assert out == "\"[7 8]\""
+    s.close()
+}

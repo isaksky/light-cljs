@@ -1,0 +1,335 @@
+namespace bbp.vm.stage7v_tests
+
+// Unit tests for Stage 7V: compacting mark-sweep GC, ephemerons, cell handles,
+// bounded heap growth across repeated evals, and snapshot/GC interoperability.
+
+priv fn eval_str(mut s: bbp.vm.eval_core.SessionVm, src: str, limit: i64) -> str {
+    let r = s.eval_script(src, limit)
+    assert r.status == .Returned
+    s.heap.str_as_utf8(r.value)
+}
+
+test "stage7v temp alloc stress and bounded heap" {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let init = eval_str(mut s, "'ok';", 100000)
+    assert init == "ok"
+    // Aggressive thresholds so automatic GC triggers repeatedly mid-loop.
+    s.set_gc_thresholds(2048, 16384, 65536)
+
+    let src = r"
+        let acc = 0;
+        let lastStr = '';
+        for (let i = 0; i < 40000; i++) {
+            const o = { a: i, b: i + 1, c: [i, i * 2] };
+            const fn = (x) => x + o.a;
+            acc += fn(o.b) - o.c[0];
+            if ((i & 7) === 0) {
+                lastStr = 'k' + i + ':' + (i * 3);
+            }
+            if ((i & 63) === 0) {
+                const m = new Map([['x', i]]);
+                const st = new Set([i, i + 1]);
+                const dt = new Date(1700000000000 + i);
+                const re = /abc/g;
+                const bg = BigInt(i) + 9007199254740993n;
+                const ab = new ArrayBuffer(256);
+                const u8 = new Uint8Array(ab);
+                const dv = new DataView(ab);
+                u8[0] = i & 255;
+                dv.setInt32(4, i, true);
+                acc += m.get('x') + (st.has(i) ? 1 : 0) + (dt.getTime() > 0 ? 1 : 0)
+                    + (re.global ? 1 : 0) + (bg > 0n ? 1 : 0) + u8[0] + dv.getInt32(4, true);
+            }
+        }
+        acc + '|' + lastStr;
+    "
+    let got = eval_str(mut s, src, 200000000)
+    let st = s.collect_gc()
+    let m = s.heap_metrics()
+    assert m.collections >= 10
+    assert st.objs_after < 4096
+    assert st.units_after < 32768
+    assert st.buf_bytes_after < 16384
+    assert m.total_reclaimed_objs > 100000
+
+    // Verify exact parity with GC disabled on a second fresh VM.
+    let s2 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s2, "'ok';", 100000)
+    s2.heap.gc_enabled = false
+    let expected = eval_str(mut s2, src, 200000000)
+    assert got == expected
+}
+
+test "stage7v cycles closures and complex objects survive GC" {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s, "'ok';", 100000)
+    s.set_gc_thresholds(768, 8192, 32768)
+
+    let boot = r"
+        // Unreachable cycles should be reclaimed.
+        for (let i = 0; i < 600; i++) {
+            const a = { n: i };
+            const b = { n: i + 1, peer: a };
+            a.peer = b;
+        }
+        // Reachable cycle must survive.
+        const r1 = { tag: 'root1' };
+        const r2 = { tag: 'root2', back: r1 };
+        r1.next = r2;
+        globalThis.cyc = r1;
+
+        // Closure capturing mutated Cell + super home_val + MappedCell arguments.
+        class Base {
+            constructor(v) { this.v = v; }
+            val() { return this.v * 2; }
+        }
+        class Sub extends Base {
+            #secret = 10;
+            constructor(v) { super(v); this.#secret = v + 5; }
+            read() { return super.val() + this.#secret; }
+        }
+        globalThis.sub = new Sub(11);
+
+        function makeArgs(x, y) {
+            x = x + 3;
+            return [arguments[0], arguments[1], y];
+        }
+        globalThis.argsRes = makeArgs(4, 9);
+
+        function add(a, b) { return this.base + a + b; }
+        globalThis.bfn = add.bind({ base: 100 }, 20);
+
+        // Proxy + revocable.
+        globalThis.prx = new Proxy({ k: 7 }, {
+            get(t, p) { return p === 'k' ? t.k * 3 : t[p]; }
+        });
+        globalThis.rev = Proxy.revocable({ z: 99 }, {});
+
+        // Tagged template identity.
+        function tag(strings) { return strings; }
+        globalThis.tpl = () => tag`hello ${1} world`;
+        globalThis.tplRef = globalThis.tpl();
+
+        // TypedArray + ArrayBuffer + DataView sharing backing buffer.
+        const ab = new ArrayBuffer(16);
+        const ta = new Int32Array(ab, 4, 2);
+        ta[0] = 12345;
+        ta[1] = -678;
+        const dv = new DataView(ab, 4, 8);
+        globalThis.taPack = [ta, dv, ab];
+
+        // Suspended generator.
+        function* genFn(start) {
+            let x = start;
+            const d = yield x;
+            x += d;
+            yield x;
+            return x * 2;
+        }
+        globalThis.gen = genFn(10);
+        globalThis.g1 = globalThis.gen.next().value;
+
+        // Async function + Promise + unhandled rejection.
+        globalThis.asyncBox = { val: 0 };
+        async function runAsync() {
+            const a = await Promise.resolve(20);
+            const b = await 22;
+            globalThis.asyncBox.val = a + b;
+            return globalThis.asyncBox.val;
+        }
+        globalThis.ap = runAsync();
+        Promise.reject('keep-unhandled');
+
+        // Async generator.
+        async function* agenFn() {
+            const v = await Promise.resolve(5);
+            yield v;
+            yield v + 10;
+        }
+        globalThis.agen = agenFn();
+        globalThis.agenVals = [];
+        globalThis.agen.next().then(r => {
+            globalThis.agenVals.push(r.value);
+            return globalThis.agen.next();
+        }).then(r => {
+            globalThis.agenVals.push(r.value);
+        });
+
+        'booted';
+    "
+    let b = eval_str(mut s, boot, 50000000)
+    assert b == "booted"
+    let st1 = s.collect_gc()
+    assert s.heap_metrics().total_reclaimed_objs > 500
+    let st2 = s.collect_gc()
+    assert st2.objs_after == st1.objs_after
+
+    let jr = s.run_jobs(10000000)
+    assert jr.status == .Returned
+    let _ = s.collect_gc()
+
+    let chk = r"
+        const g2 = globalThis.gen.next(5).value;
+        const g3 = globalThis.gen.next().value;
+        const [ta, dv] = globalThis.taPack;
+        const unrev = globalThis.rev.proxy.z;
+        globalThis.rev.revoke();
+        let revThrew = false;
+        try { void globalThis.rev.proxy.z; } catch (e) { revThrew = true; }
+        [
+            globalThis.cyc.next.back.tag,
+            globalThis.sub.read(),
+            globalThis.argsRes.join(','),
+            globalThis.bfn(3),
+            globalThis.prx.k,
+            unrev,
+            revThrew,
+            globalThis.tpl() === globalThis.tplRef,
+            ta[0],
+            dv.getInt32(4, true),
+            globalThis.g1,
+            g2,
+            g3,
+            globalThis.asyncBox.val,
+            globalThis.agenVals.join(',')
+        ].join('|');
+    "
+    let got = eval_str(mut s, chk, 10000000)
+    assert got == "root1|38|7,9,9|123|21|99|true|true|12345|-678|10|15|30|42|5,15"
+
+    let rejs = s.unhandled_rejections()
+    assert rejs.len() == 1 && rejs[0] == "\"keep-unhandled\""
+}
+
+test "stage7v WeakMap and WeakSet ephemerons" {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s, "'ok';", 100000)
+    // Disable auto-GC so we measure exact weak sweep counts deterministically.
+    s.heap.gc_enabled = false
+
+    let setup = r"
+        (() => {
+            globalThis.wm = new WeakMap();
+            globalThis.ws = new WeakSet();
+            // Multi-hop ephemeron chain in reverse order: only k1 is rooted!
+            const k1 = { id: 1 };
+            const k2 = { id: 2 };
+            const k3 = { id: 3 };
+            const leaf = { ans: 42 };
+            globalThis.wm.set(k3, leaf);
+            globalThis.wm.set(k2, k3);
+            globalThis.wm.set(k1, k2);
+            globalThis.k1 = k1;
+            globalThis.ws.add(k1);
+
+            // Unreachable weak keys including key <-> value cycle.
+            for (let i = 0; i < 40; i++) {
+                const deadK = { i };
+                const deadV = { back: deadK, pad: [1, 2, 3] };
+                globalThis.wm.set(deadK, deadV);
+                globalThis.ws.add(deadK);
+            }
+            return 'ready';
+        })();
+    "
+    assert eval_str(mut s, setup, 10000000) == "ready"
+    let st1 = s.collect_gc()
+    assert st1.weak_swept == 80
+    assert st1.ephemeron_rounds >= 3
+
+    let check = r"
+        (() => {
+            const v1 = globalThis.wm.get(globalThis.k1);
+            const v2 = globalThis.wm.get(v1);
+            const v3 = globalThis.wm.get(v2);
+            return (v3.ans === 42 && globalThis.ws.has(globalThis.k1)) ? 'alive' : 'lost';
+        })();
+    "
+    assert eval_str(mut s, check, 10000000) == "alive"
+
+    // Drop root k1: entire 3-hop chain and WeakSet entry must be swept and reclaimed.
+    assert eval_str(mut s, "globalThis.k1 = null; 'dropped';", 1000000) == "dropped"
+    let st2 = s.collect_gc()
+    assert st2.weak_swept == 4
+    assert st2.objs_reclaimed >= 4
+}
+
+test "stage7v CellTable handles and snapshot interop" {
+    // 1. CellTable handles survive sliding compaction and reuse freed slots.
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s, "'ok';", 100000)
+    s.heap.gc_enabled = false
+    let _ = eval_str(mut s, "for (let i = 0; i < 500; i++) { ({ trash: i }); } 't';", 10000000)
+    let obj_v = s.eval_script("({ cellKey: 'survive', n: 99 });", 1000000).value
+    let str_v = s.eval_script("'delayed-value-string';", 1000000).value
+
+    let ct = bbp.vm.cells.CellTable.new()
+    let a1 = ct.alloc_atom(obj_v)
+    let v1 = ct.alloc_volatile(bbp.vm.value.number(7.0f64))
+    let d1 = ct.alloc_delay(bbp.vm.value.js_undefined())
+    assert !ct.delay_realized(d1)
+    assert ct.settle_delay(d1, str_v, .Realized)
+    assert ct.delay_realized(d1)
+    assert ct.live_count() == 3
+
+    let cst = bbp.vm.cells.collect_with_cells(mut s.heap, mut ct)
+    assert cst.objs_reclaimed >= 500
+    let .Some(reloc_obj) = ct.deref(a1) else { assert false; return }
+    assert s.heap.str_as_utf8(s.heap.get_prop(reloc_obj, "cellKey")) == "survive"
+    assert bbp.vm.value.num(s.heap.get_prop(reloc_obj, "n")).to_i64() == 99
+    let .Some(reloc_str) = ct.deref(d1) else { assert false; return }
+    assert s.heap.str_as_utf8(reloc_str) == "delayed-value-string"
+
+    assert ct.compare_and_set(s.heap, a1, reloc_obj, bbp.vm.value.number(123.0f64))
+    assert !ct.compare_and_set(s.heap, a1, reloc_obj, bbp.vm.value.number(456.0f64))
+    let .Some((old_v, new_v)) = ct.reset_vals(a1, bbp.vm.value.number(456.0f64)) else { assert false; return }
+    assert bbp.vm.value.num(old_v).to_i64() == 123 && bbp.vm.value.num(new_v).to_i64() == 456
+    assert ct.reset(v1, bbp.vm.value.number(8.0f64)) is .Some(_)
+    ct.release(v1)
+    assert ct.live_count() == 2
+    let v2 = ct.alloc_volatile(bbp.vm.value.number(11.0f64))
+    assert v2 == v1
+    assert ct.live_count() == 3
+
+    // 2. Full 929 KB dev_runtime_source() bounded growth + snapshot-after-GC + GC-after-fork.
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let rt_vm = bbp.vm.eval_core.SessionVm.new()
+    assert eval_str(mut rt_vm, "globalThis.__lightRt = $rt_src; 'ok';", 200000000) == "ok"
+    let base_st = rt_vm.collect_gc()
+    let base_objs = base_st.objs_after
+
+    let round_src = r"
+        (() => {
+            const rt = globalThis.__lightRt;
+            const c = rt.core;
+            let acc = 0;
+            for (let i = 0; i < 40; i++) {
+                const v = rt.vector(i, i + 1, i + 2);
+                const m = rt.mapFromArray([rt.keyword(null, 'k'), v]);
+                acc += c.prStr(m).length;
+            }
+            return String(acc);
+        })();
+    "
+    let r10_objs: u64 = 0
+    for round in 0..40u64 {
+        let _ = eval_str(mut rt_vm, round_src, 50000000)
+        if round == 9 {
+            r10_objs = rt_vm.collect_gc().objs_after
+        }
+    }
+    let r40_objs = rt_vm.collect_gc().objs_after
+    assert r40_objs <= r10_objs + 64
+    assert r40_objs <= base_objs + 512
+
+    // Capture snapshot after GC, validate, fork, run GC in fork.
+    let sc = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(rt_vm, mut sc) else { assert false; return }
+    assert snap.validated
+    let fc = bbp.vm.snapshot.SnapControl.default()
+    let .Some(forked) = bbp.vm.snapshot.fork(snap, mut fc) else { assert false; return }
+    let _ = eval_str(mut forked, "for (let i = 0; i < 200; i++) ({ g: i }); 'ok';", 10000000)
+    let _ = forked.collect_gc()
+    let rt_out = eval_str(mut forked, "const rt = globalThis.__lightRt; rt.core.prStr(rt.vector(7, 8, 9));", 10000000)
+    assert rt_out == "[7 8 9]"
+}

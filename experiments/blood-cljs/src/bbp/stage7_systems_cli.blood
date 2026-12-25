@@ -1,0 +1,1586 @@
+namespace light_cljs.bbp.stage7_systems_cli
+
+// Dedicated CLI driver for Stage 7U+ BBP systems layers.
+// Build via:
+//   cd experiments/blood-cljs && blood build light_cljs.bbp.stage7_systems_cli.main -o target/blood_bbp_systems
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn js_fixture_boot() -> str {
+    r"
+        globalThis.count = 10;
+        const makeCounter = (n) => ({
+            inc() { let cur = n; n = cur + 1; return cur; },
+            get() { return n; }
+        });
+        globalThis.ctr = makeCounter(5);
+        globalThis.dense = [1, 2, 3];
+        const sp = [];
+        sp[0] = 'a';
+        sp[3] = 'd';
+        globalThis.sparse = sp;
+        const acc = { _x: 7 };
+        Object.defineProperty(acc, 'x', {
+            get() { return this._x; },
+            set(v) { this._x = v * 2; },
+            enumerable: true,
+            configurable: true
+        });
+        globalThis.acc = acc;
+        globalThis.frz = Object.freeze({ k: 42 });
+        globalThis.sld = Object.seal({ m: 1 });
+        globalThis.mp = new Map([['a', 1]]);
+        globalThis.st = new Set([10]);
+        globalThis.dt = new Date(1700000000000);
+        globalThis.re = /a/g;
+        globalThis.re.lastIndex = 1;
+        function add(a, b) { return this.base + a + b; }
+        globalThis.bfn = add.bind({ base: 100 }, 20);
+        globalThis.big = 9007199254740993n;
+        globalThis.sym = Symbol.for('bbp.snap.sym');
+        globalThis.genFn = function*() { let i = 1; yield i; i += 10; yield i; return i + 1; };
+        globalThis.dynAdd = new Function('a', 'b', 'return a + b');
+        'ready';
+    "
+}
+
+priv fn js_fixture_check() -> str {
+    r"
+        const g = globalThis.genFn();
+        [
+            globalThis.count,
+            globalThis.ctr.get(),
+            globalThis.dense.length,
+            globalThis.sparse.length,
+            globalThis.sparse[3],
+            globalThis.acc.x,
+            Object.isFrozen(globalThis.frz),
+            Object.isSealed(globalThis.sld),
+            globalThis.sld.m,
+            globalThis.mp.size,
+            globalThis.st.size,
+            globalThis.dt.getTime(),
+            globalThis.re.lastIndex,
+            globalThis.bfn(3),
+            (globalThis.big + 1n).toString(),
+            Symbol.keyFor(globalThis.sym),
+            g.next().value,
+            g.next().value,
+            globalThis.dynAdd(6, 7)
+        ].join('|');
+    "
+}
+
+priv fn js_fixture_mutate() -> str {
+    r"
+        globalThis.count = 999;
+        globalThis.ctr.inc();
+        globalThis.dense.push(4, 5);
+        globalThis.acc.x = 25;
+        globalThis.sld.m = 8;
+        globalThis.mp.set('b', 2);
+        globalThis.st.add(20);
+        globalThis.dt = new Date(1700000005000);
+        [
+            globalThis.count,
+            globalThis.ctr.get(),
+            globalThis.dense.length,
+            globalThis.acc.x,
+            globalThis.sld.m,
+            globalThis.mp.size,
+            globalThis.st.size,
+            globalThis.dt.getTime()
+        ].join('|');
+    "
+}
+
+priv fn rt_check_js() -> str {
+    r"
+        const rt = globalThis.__lightRt;
+        const c = rt.core;
+        const hm = rt.mapFromArray([rt.keyword(null, 'a'), 42]);
+        [
+            c.prStr(rt.vector(1, 2, 3)),
+            typeof c.hash(3.14),
+            JSON.stringify(c.cljToJs(hm)),
+            c.prStr(c.reSeq(/\d+/, 'a1b22c333'))
+        ].join('|');
+    "
+}
+
+priv fn rt_mutate_js() -> str {
+    r"
+        const rt = globalThis.__lightRt;
+        const c = rt.core;
+        if (!globalThis.__snapAtom) { globalThis.__snapAtom = c.atom(10); }
+        c.swap(globalThis.__snapAtom, x => x + 7);
+        String(c.deref(globalThis.__snapAtom));
+    "
+}
+
+priv fn eval_str(mut s: bbp.vm.eval_core.SessionVm, src: str, limit: i64) -> Option<str> {
+    let r = s.eval_script(src, limit)
+    if r.status != .Returned { return .None }
+    .Some(s.heap.str_as_utf8(r.value))
+}
+
+priv fn cmd_stage7u_parity() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let boot = js_fixture_boot()
+    let check = js_fixture_check()
+    let mutate = js_fixture_mutate()
+
+    // 1. Fresh JS VM baseline
+    let fresh_js = bbp.vm.eval_core.SessionVm.new()
+    if eval_str(mut fresh_js, boot, 20000000) is .None {
+        std.sys.Stdio.eprintln("js fresh boot failed")
+        return 1
+    }
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(js_snap) = bbp.vm.snapshot.capture(fresh_js, mut ctrl) else {
+        std.sys.Stdio.eprintln("js capture failed: ${ctrl.error}")
+        return 1
+    }
+    let js_img = bbp.vm.service_image.encode(js_snap)
+    let .Some(js_fresh_val) = eval_str(mut fresh_js, check, 10000000) else {
+        std.sys.Stdio.eprintln("js fresh check failed")
+        return 1
+    }
+    let fc1 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(js_fa) = bbp.vm.snapshot.fork(js_snap, mut fc1) else { return 1 }
+    let fc2 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(js_fb) = bbp.vm.service_image.install_image(js_img, mut fc2) else { return 1 }
+    let .Some(js_mut_a) = eval_str(mut js_fa, mutate, 10000000) else { return 1 }
+    let .Some(js_chk_b) = eval_str(mut js_fb, check, 10000000) else { return 1 }
+    let rc = bbp.vm.snapshot.SnapControl.default()
+    if !bbp.vm.snapshot.restore_into(js_snap, mut js_fa, mut rc) { return 1 }
+    let .Some(js_restored) = eval_str(mut js_fa, check, 10000000) else { return 1 }
+    assert js_fresh_val == js_chk_b && js_fresh_val == js_restored
+
+    out.push_str("js-check\t$js_fresh_val\n")
+    out.push_str("js-mutate-a\t$js_mut_a\n")
+    out.push_str("js-isolated-b\t$js_chk_b\n")
+    out.push_str("js-restored-a\t$js_restored\n")
+
+    // 2. Full 929 KB dev_runtime_source()
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let rt_boot = "globalThis.__lightRt = $rt_src; 'ok';"
+    let rt_vm = bbp.vm.eval_core.SessionVm.new()
+    if eval_str(mut rt_vm, rt_boot, 200000000) is .None {
+        std.sys.Stdio.eprintln("rt boot failed")
+        return 1
+    }
+    let rt_ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(rt_snap) = bbp.vm.snapshot.capture(rt_vm, mut rt_ctrl) else {
+        std.sys.Stdio.eprintln("rt capture failed: ${rt_ctrl.error}")
+        return 1
+    }
+    let rt_img = bbp.vm.service_image.encode(rt_snap)
+    let rfc1 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(rt_fa) = bbp.vm.snapshot.fork(rt_snap, mut rfc1) else { return 1 }
+    let rfc2 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(rt_fb) = bbp.vm.service_image.install_image(rt_img, mut rfc2) else { return 1 }
+    let .Some(rt_fresh_val) = eval_str(mut rt_vm, rt_check_js(), 10000000) else { return 1 }
+    let .Some(rt_chk_a) = eval_str(mut rt_fa, rt_check_js(), 10000000) else { return 1 }
+    let .Some(rt_chk_b) = eval_str(mut rt_fb, rt_check_js(), 10000000) else { return 1 }
+    let .Some(rt_mut_a) = eval_str(mut rt_fa, rt_mutate_js(), 10000000) else { return 1 }
+    let .Some(rt_mut_b) = eval_str(mut rt_fb, rt_mutate_js(), 10000000) else { return 1 }
+    let rrc = bbp.vm.snapshot.SnapControl.default()
+    if !bbp.vm.snapshot.restore_into(rt_snap, mut rt_fa, mut rrc) { return 1 }
+    let .Some(rt_after_rst) = eval_str(mut rt_fa, rt_mutate_js(), 10000000) else { return 1 }
+    assert rt_fresh_val == rt_chk_a && rt_fresh_val == rt_chk_b
+    assert rt_mut_a == "17" && rt_mut_b == "17" && rt_after_rst == "17"
+
+    out.push_str("rt-check\t$rt_fresh_val\n")
+    out.push_str("rt-fork-a\t$rt_chk_a\n")
+    out.push_str("rt-img-b\t$rt_chk_b\n")
+    out.push_str("rt-atom-a\t$rt_mut_a\n")
+    out.push_str("rt-atom-b\t$rt_mut_b\n")
+    out.push_str("rt-atom-restored\t$rt_after_rst\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7u_bench() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let boot = js_fixture_boot()
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let rt_boot = "globalThis.__lightRt = $rt_src; 'ok';"
+
+    // Warmup + capture JS snapshot
+    let js_vm = bbp.vm.eval_core.SessionVm.new()
+    if eval_str(mut js_vm, boot, 20000000) is .None { return 1 }
+    let jc = bbp.vm.snapshot.SnapControl.default()
+    let .Some(js_snap) = bbp.vm.snapshot.capture(js_vm, mut jc) else { return 1 }
+
+    // js-cold-boot (10 iters)
+    let js_cold_sum: u64 = 0
+    let t0 = std.sys.Clock.now()
+    for _ in 0..10u64 {
+        let v = bbp.vm.eval_core.SessionVm.new()
+        let r = v.eval_script(boot, 20000000)
+        assert r.status == .Returned
+        js_cold_sum += v.heap.objs.len()
+    }
+    let d_js_cold = std.sys.Clock.now() - t0
+
+    // js-snap-fork (100 iters)
+    let js_fork_sum: u64 = 0
+    let t1 = std.sys.Clock.now()
+    for _ in 0..100u64 {
+        let fc = bbp.vm.snapshot.SnapControl.default()
+        let .Some(v) = bbp.vm.snapshot.fork(js_snap, mut fc) else { return 1 }
+        js_fork_sum += v.heap.objs.len()
+    }
+    let d_js_fork = std.sys.Clock.now() - t1
+
+    // Boot full 929 KB DEV_RUNTIME
+    let rt_vm = bbp.vm.eval_core.SessionVm.new()
+    if eval_str(mut rt_vm, rt_boot, 200000000) is .None { return 1 }
+    let rtc = bbp.vm.snapshot.SnapControl.default()
+    let .Some(rt_snap) = bbp.vm.snapshot.capture(rt_vm, mut rtc) else { return 1 }
+    let rt_st = bbp.vm.snapshot.stats(rt_snap)
+    let rt_img = bbp.vm.service_image.encode(rt_snap)
+
+    // Warmup fork + restore + install
+    let wfc = bbp.vm.snapshot.SnapControl.default()
+    let .Some(wvm) = bbp.vm.snapshot.fork(rt_snap, mut wfc) else { return 1 }
+    let wrc = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.snapshot.restore_into(rt_snap, mut wvm, mut wrc)
+    let wic = bbp.vm.snapshot.SnapControl.default()
+    let .Some(wim) = bbp.vm.service_image.install_image(rt_img, mut wic) else { return 1 }
+    assert wim.heap.objs.len() == rt_st.objs
+
+    // rt-cold-boot (3 iters)
+    let rt_cold_sum: u64 = 0
+    let t2 = std.sys.Clock.now()
+    for _ in 0..3u64 {
+        let v = bbp.vm.eval_core.SessionVm.new()
+        let r = v.eval_script(rt_boot, 200000000)
+        assert r.status == .Returned
+        let r2 = v.eval_script("globalThis.__lightRt.core.prStr(globalThis.__lightRt.vector(1,2,3));", 10000000)
+        assert r2.status == .Returned
+        rt_cold_sum += v.heap.str_len(r2.value)
+    }
+    let d_rt_cold = std.sys.Clock.now() - t2
+
+    // rt-snap-capture (5 iters)
+    let rt_cap_sum: u64 = 0
+    let t3 = std.sys.Clock.now()
+    for _ in 0..5u64 {
+        let cc = bbp.vm.snapshot.SnapControl.default()
+        let .Some(sn) = bbp.vm.snapshot.capture(rt_vm, mut cc) else { return 1 }
+        rt_cap_sum += sn.objs.len()
+    }
+    let d_rt_cap = std.sys.Clock.now() - t3
+
+    // rt-snap-fork (20 iters) + breakdown
+    let rt_fork_sum: u64 = 0
+    let sum_code_ns: u64 = 0
+    let sum_objs_ns: u64 = 0
+    let sum_heap_ns: u64 = 0
+    let t4 = std.sys.Clock.now()
+    for _ in 0..20u64 {
+        let fc = bbp.vm.snapshot.SnapControl.default()
+        let .Some((v, cns, ons, hns)) = bbp.vm.snapshot.fork_timed(rt_snap, mut fc) else { return 1 }
+        sum_code_ns += cns
+        sum_objs_ns += ons
+        sum_heap_ns += hns
+        let r2 = v.eval_script("globalThis.__lightRt.core.prStr(globalThis.__lightRt.vector(1,2,3));", 10000000)
+        assert r2.status == .Returned
+        rt_fork_sum += v.heap.str_len(r2.value)
+    }
+    let d_rt_fork_eval = std.sys.Clock.now() - t4
+
+    // Pure rt-snap-fork (20 iters, no eval)
+    let rt_pure_sum: u64 = 0
+    let t4b = std.sys.Clock.now()
+    for _ in 0..20u64 {
+        let fc = bbp.vm.snapshot.SnapControl.default()
+        let .Some(v) = bbp.vm.snapshot.fork(rt_snap, mut fc) else { return 1 }
+        rt_pure_sum += v.heap.objs.len()
+    }
+    let d_rt_pure = std.sys.Clock.now() - t4b
+
+    // rt-snap-restore (20 iters)
+    let rt_rst_sum: u64 = 0
+    let t5 = std.sys.Clock.now()
+    for _ in 0..20u64 {
+        let rc = bbp.vm.snapshot.SnapControl.default()
+        assert bbp.vm.snapshot.restore_into(rt_snap, mut wvm, mut rc)
+        rt_rst_sum += wvm.heap.objs.len()
+    }
+    let d_rt_rst = std.sys.Clock.now() - t5
+
+    // rt-img-install (5 iters)
+    let rt_img_sum: u64 = 0
+    let t6 = std.sys.Clock.now()
+    for _ in 0..5u64 {
+        let ic = bbp.vm.snapshot.SnapControl.default()
+        let .Some(v) = bbp.vm.service_image.install_image(rt_img, mut ic) else { return 1 }
+        let r2 = v.eval_script("globalThis.__lightRt.core.prStr(globalThis.__lightRt.vector(1,2,3));", 10000000)
+        assert r2.status == .Returned
+        rt_img_sum += v.heap.str_len(r2.value)
+    }
+    let d_rt_img = std.sys.Clock.now() - t6
+
+    out.push_str("INFO objs=${rt_st.objs} props=${rt_st.props} elems=${rt_st.elems} strings=${rt_st.strings} units=${rt_st.units} consts=${rt_st.consts} captures=${rt_st.captures} fns=${rt_st.functions} ins=${rt_st.ins} footprint_bytes=${rt_st.footprint_bytes} image_bytes=${rt_img.len()}\n")
+    out.push_str("INFO rt_fork_per_iter code_ms=")
+    push_ms(mut out, sum_code_ns / 20)
+    out.push_str(" objs_ms=")
+    push_ms(mut out, sum_objs_ns / 20)
+    out.push_str(" heap_pod_ms=")
+    push_ms(mut out, sum_heap_ns / 20)
+    out.push_str(" pure_fork_ms=")
+    push_ms(mut out, d_rt_pure / 20)
+    out.push_str(" fork_plus_eval_ms=")
+    push_ms(mut out, d_rt_fork_eval / 20)
+    out.push_str(" restore_ms=")
+    push_ms(mut out, d_rt_rst / 20)
+    out.push_byte('\n')
+
+    out.push_str("BENCH js-cold-boot ")
+    push_ms(mut out, d_js_cold)
+    out.push_str(" ${js_cold_sum}\n")
+    out.push_str("BENCH js-snap-fork ")
+    push_ms(mut out, d_js_fork)
+    out.push_str(" ${js_fork_sum}\n")
+    out.push_str("BENCH rt-cold-boot ")
+    push_ms(mut out, d_rt_cold)
+    out.push_str(" ${rt_cold_sum}\n")
+    out.push_str("BENCH rt-snap-capture ")
+    push_ms(mut out, d_rt_cap)
+    out.push_str(" ${rt_cap_sum}\n")
+    out.push_str("BENCH rt-snap-fork ")
+    push_ms(mut out, d_rt_fork_eval)
+    out.push_str(" ${rt_fork_sum}\n")
+    out.push_str("BENCH rt-snap-fork-pure ")
+    push_ms(mut out, d_rt_pure)
+    out.push_str(" ${rt_pure_sum}\n")
+    out.push_str("BENCH rt-snap-restore ")
+    push_ms(mut out, d_rt_rst)
+    out.push_str(" ${rt_rst_sum}\n")
+    out.push_str("BENCH rt-img-install ")
+    push_ms(mut out, d_rt_img)
+    out.push_str(" ${rt_img_sum}\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7u_smoke() -> u8 needs { std.sys.Stdio } {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let r = s.eval_script("globalThis.v = 123; 'smoke';", 1000000)
+    if r.status != .Returned { return 1 }
+    let opts = bbp.vm.snapshot.SnapOptions { include_debug_code: true, checkpoint: 7 }
+    let c1 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture_with_options(s, opts, mut c1) else { return 1 }
+    let st = bbp.vm.snapshot.stats(snap)
+    assert st.objs > 0 && st.footprint_bytes > 0 && snap.header.checkpoint == 7
+    let img = bbp.vm.service_image.encode(snap)
+    let c2 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(dec) = bbp.vm.service_image.decode(img, mut c2) else { return 1 }
+    assert dec.validated && dec.source_bytes.len() == snap.source_bytes.len()
+    let c3 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(frz) = bbp.vm.service_image.freeze_js("globalThis.k = 9; 'ok';", 1000000, mut c3) else { return 1 }
+    let c4 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(vm2) = bbp.vm.service_image.install_image(frz, mut c4) else { return 1 }
+    let r2 = vm2.eval_script("globalThis.k * 2;", 1000000)
+    assert r2.status == .Returned && bbp.vm.value.num(r2.value).to_i64() == 18
+    // Exercise validate failure path
+    dec.header.version = 1
+    let c5 = bbp.vm.snapshot.SnapControl.default()
+    assert !bbp.vm.snapshot.validate(dec, mut c5) && c5.error == .Version
+    let out = std.bytes.Bytes.new()
+    out.push_str("stage7u-smoke ok objs=${st.objs} bytes=${st.footprint_bytes} img=${img.len()}\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7v_parity() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+
+    // 1. temp-obj-closure-churn
+    let s1 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s1, "'ok';", 100000)
+    s1.set_gc_thresholds(2048, 16384, 65536)
+    let .Some(v1) = eval_str(mut s1, r"
+        let acc = 0;
+        for (let i = 0; i < 20000; i++) {
+            const o = { a: i, b: i + 1, c: [i, i * 2] };
+            const f = (x) => x + o.a;
+            acc += f(o.b) - o.c[0];
+        }
+        String(acc);
+    ", 200000000) else { return 1 }
+    out.push_str("temp-obj-closure-churn\t$v1\n")
+
+    // 2. temp-string-churn
+    let s2 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s2, "'ok';", 100000)
+    s2.set_gc_thresholds(2048, 16384, 65536)
+    let .Some(v2) = eval_str(mut s2, r"
+        let last = '';
+        let total = 0;
+        for (let i = 0; i < 10000; i++) {
+            const s = 'item-' + i + '-' + (i * 7);
+            total += s.length;
+            if (i === 9999) last = s;
+        }
+        total + '|' + last;
+    ", 200000000) else { return 1 }
+    out.push_str("temp-string-churn\t$v2\n")
+
+    // 3. temp-bigint-churn
+    let s3 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s3, "'ok';", 100000)
+    s3.set_gc_thresholds(2048, 16384, 65536)
+    let .Some(v3) = eval_str(mut s3, r"
+        let sum = 0n;
+        const base = 9007199254740993n;
+        for (let i = 0n; i < 3000n; i++) {
+            sum += (base + i) - base;
+        }
+        sum.toString();
+    ", 200000000) else { return 1 }
+    out.push_str("temp-bigint-churn\t$v3\n")
+
+    // 4. temp-buffer-ta-churn
+    let s4 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s4, "'ok';", 100000)
+    s4.set_gc_thresholds(2048, 16384, 65536)
+    let .Some(v4) = eval_str(mut s4, r"
+        let sum = 0;
+        for (let i = 0; i < 120; i++) {
+            const ab = new ArrayBuffer(2048);
+            const ta = new Int32Array(ab);
+            const dv = new DataView(ab);
+            ta[0] = i;
+            ta[1] = i * 3;
+            dv.setInt32(8, i * 5, true);
+            sum += ta[0] + ta[1] + dv.getInt32(8, true);
+        }
+        String(sum);
+    ", 200000000) else { return 1 }
+    out.push_str("temp-buffer-ta-churn\t$v4\n")
+
+    // 5. cycles-and-survive
+    let s5 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s5, "'ok';", 100000)
+    s5.set_gc_thresholds(1024, 8192, 32768)
+    let .Some(v5) = eval_str(mut s5, r"
+        for (let i = 0; i < 800; i++) {
+            const a = { i };
+            const b = { peer: a };
+            a.peer = b;
+        }
+        const r1 = { tag: 'alpha' };
+        const r2 = { tag: 'beta', back: r1 };
+        r1.next = r2;
+        r1.next.back.tag + ':' + r1.next.tag;
+    ", 50000000) else { return 1 }
+    let _ = s5.collect_gc()
+    out.push_str("cycles-and-survive\t$v5\n")
+
+    // 6. complex-objects-survive
+    let s6 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s6, "'ok';", 100000)
+    s6.set_gc_thresholds(768, 8192, 32768)
+    let .Some(v6) = eval_str(mut s6, r"
+        class Base { constructor(x) { this.x = x; } val() { return this.x * 2; } }
+        class Sub extends Base {
+            #s = 0;
+            constructor(x) { super(x); this.#s = x + 5; }
+            read() { return super.val() + this.#s; }
+        }
+        const sub = new Sub(11);
+        function mkArgs(a, b) { a = a + 3; return [arguments[0], arguments[1], b]; }
+        const ar = mkArgs(4, 9);
+        const prx = new Proxy({ k: 7 }, { get(t, p) { return p === 'k' ? t.k * 3 : t[p]; } });
+        const rev = Proxy.revocable({ z: 99 }, {});
+        function add(a, b) { return this.base + a + b; }
+        const bfn = add.bind({ base: 100 }, 20);
+        for (let i = 0; i < 600; i++) { ({ pad: i }); }
+        const zv = rev.proxy.z;
+        rev.revoke();
+        let threw = false;
+        try { void rev.proxy.z; } catch (e) { threw = true; }
+        [sub.read(), ar.join(','), prx.k, zv, threw, bfn(3)].join('|');
+    ", 50000000) else { return 1 }
+    out.push_str("complex-objects-survive\t$v6\n")
+
+    // 7. weakmap-weakset-ephemeron
+    let s7 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s7, "'ok';", 100000)
+    s7.set_gc_thresholds(1024, 8192, 32768)
+    let .Some(_) = eval_str(mut s7, r"
+        globalThis.wm = new WeakMap();
+        globalThis.ws = new WeakSet();
+        const k1 = { id: 1 }, k2 = { id: 2 }, k3 = { id: 3 };
+        globalThis.wm.set(k1, k2);
+        globalThis.wm.set(k2, k3);
+        globalThis.wm.set(k3, { ans: 42 });
+        globalThis.ws.add(k1);
+        globalThis.k1 = k1;
+        for (let i = 0; i < 500; i++) {
+            const dk = { i };
+            globalThis.wm.set(dk, { back: dk });
+            globalThis.ws.add(dk);
+        }
+        'ok';
+    ", 50000000) else { return 1 }
+    let _ = s7.collect_gc()
+    let .Some(v7) = eval_str(mut s7, r"
+        const a = globalThis.wm.get(globalThis.k1);
+        const b = globalThis.wm.get(a);
+        const c = globalThis.wm.get(b);
+        c.ans + '|' + globalThis.ws.has(globalThis.k1) + '|' + globalThis.wm.has(globalThis.k1);
+    ", 10000000) else { return 1 }
+    out.push_str("weakmap-weakset-ephemeron\t$v7\n")
+
+    // 8. generator-survive
+    let s8 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s8, "'ok';", 100000)
+    s8.set_gc_thresholds(768, 8192, 32768)
+    let .Some(_) = eval_str(mut s8, r"
+        function* gen(n) {
+            let x = n;
+            const d = yield x;
+            x += d;
+            yield x;
+            return x * 2;
+        }
+        globalThis.g = gen(10);
+        globalThis.g0 = globalThis.g.next().value;
+        for (let i = 0; i < 600; i++) { ({ g: i }); }
+        'ok';
+    ", 50000000) else { return 1 }
+    let _ = s8.collect_gc()
+    let .Some(v8) = eval_str(mut s8, r"
+        const a = globalThis.g.next(5).value;
+        const b = globalThis.g.next().value;
+        globalThis.g0 + '|' + a + '|' + b;
+    ", 10000000) else { return 1 }
+    out.push_str("generator-survive\t$v8\n")
+
+    // 9. promise-async-gc
+    let s9 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s9, "'ok';", 100000)
+    s9.set_gc_thresholds(1024, 8192, 32768)
+    let .Some(_) = eval_str(mut s9, r"
+        globalThis.pSum = 0;
+        async function chain(n) {
+            let acc = 0;
+            for (let i = 0; i < n; i++) {
+                const o = { v: await Promise.resolve(i) };
+                acc += o.v;
+            }
+            globalThis.pSum = acc;
+        }
+        chain(100);
+        'ok';
+    ", 50000000) else { return 1 }
+    let jr9 = s9.run_jobs(50000000)
+    if jr9.status != .Returned { return 1 }
+    let _ = s9.collect_gc()
+    let .Some(v9) = eval_str(mut s9, "String(globalThis.pSum);", 1000000) else { return 1 }
+    out.push_str("promise-async-gc\t$v9\n")
+
+    // 10. rt-repeated-eval-gc
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let s10 = bbp.vm.eval_core.SessionVm.new()
+    let .Some(_) = eval_str(mut s10, "globalThis.__lightRt = $rt_src; 'ok';", 200000000) else { return 1 }
+    let _ = s10.collect_gc()
+    let round_src = r"
+        (() => {
+            const rt = globalThis.__lightRt;
+            const c = rt.core;
+            let acc = 0;
+            for (let i = 0; i < 20; i++) {
+                const v = rt.vector(i, i + 1, i + 2);
+                const m = rt.mapFromArray([rt.keyword(null, 'k'), v]);
+                acc += c.prStr(m).length;
+            }
+            return String(acc);
+        })();
+    "
+    let last_rt = ""
+    for _ in 0..20u64 {
+        let .Some(rv) = eval_str(mut s10, round_src, 50000000) else { return 1 }
+        last_rt = move rv
+        let _ = s10.collect_gc()
+    }
+    out.push_str("rt-repeated-eval-gc\t$last_rt\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7v_bench() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+
+    // 1. gc-obj-closure-100k
+    let s1 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s1, "'ok';", 100000)
+    s1.set_gc_thresholds(32768, 262144, 16777216)
+    let t0 = std.sys.Clock.now()
+    let .Some(r1) = eval_str(mut s1, r"
+        let acc = 0;
+        for (let i = 0; i < 50000; i++) {
+            const o = { a: i, b: i + 1 };
+            const f = (x) => x + o.a;
+            acc += f(o.b) - i;
+        }
+        String(acc);
+    ", 200000000) else { return 1 }
+    let d1 = std.sys.Clock.now() - t0
+    let _ = s1.collect_gc()
+    let m1 = s1.heap_metrics()
+
+    // 2. gc-string-50k
+    let s2 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s2, "'ok';", 100000)
+    s2.set_gc_thresholds(32768, 262144, 16777216)
+    let t1 = std.sys.Clock.now()
+    let .Some(r2) = eval_str(mut s2, r"
+        let total = 0;
+        for (let i = 0; i < 50000; i++) {
+            const s = 'item-' + i + '-' + (i * 3);
+            total += s.length;
+        }
+        String(total);
+    ", 200000000) else { return 1 }
+    let d2 = std.sys.Clock.now() - t1
+    let _ = s2.collect_gc()
+    let m2 = s2.heap_metrics()
+
+    // 3. gc-buffer-200x16k
+    let s3 = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s3, "'ok';", 100000)
+    s3.set_gc_thresholds(32768, 262144, 524288)
+    let t2 = std.sys.Clock.now()
+    let .Some(r3) = eval_str(mut s3, r"
+        let sum = 0;
+        for (let i = 0; i < 200; i++) {
+            const ab = new ArrayBuffer(16384);
+            const u8 = new Uint8Array(ab);
+            u8[0] = i & 255;
+            u8[16383] = (i * 3) & 255;
+            sum += u8[0] + u8[16383];
+        }
+        String(sum);
+    ", 200000000) else { return 1 }
+    let d3 = std.sys.Clock.now() - t2
+    let _ = s3.collect_gc()
+    let m3 = s3.heap_metrics()
+
+    // 4. gc-rt-50-rounds
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let s4 = bbp.vm.eval_core.SessionVm.new()
+    let .Some(_) = eval_str(mut s4, "globalThis.__lightRt = $rt_src; 'ok';", 200000000) else { return 1 }
+    let _ = s4.collect_gc()
+    let round_src = r"
+        (() => {
+            const rt = globalThis.__lightRt;
+            const c = rt.core;
+            let acc = 0;
+            for (let i = 0; i < 40; i++) {
+                const v = rt.vector(i, i + 1, i + 2);
+                const m = rt.mapFromArray([rt.keyword(null, 'k'), v]);
+                acc += c.prStr(m).length;
+            }
+            return String(acc);
+        })();
+    "
+    let t3 = std.sys.Clock.now()
+    let sum4: i64 = 0
+    for _ in 0..50u64 {
+        let .Some(rv) = eval_str(mut s4, round_src, 50000000) else { return 1 }
+        sum4 += (try std.num.parse_i64(rv)).ok() ?? 0
+    }
+    let _ = s4.collect_gc()
+    let d4 = std.sys.Clock.now() - t3
+    let m4 = s4.heap_metrics()
+
+    out.push_str("INFO gc-obj-closure-50k cols=${m1.collections} final_objs=${m1.objs} reclaimed_objs=${m1.total_reclaimed_objs}\n")
+    out.push_str("INFO gc-string-50k cols=${m2.collections} final_strs=${m2.strings} reclaimed_units=${m2.total_reclaimed_units}\n")
+    out.push_str("INFO gc-buffer-200x16k cols=${m3.collections} final_buf_bytes=${m3.buf_bytes} reclaimed_objs=${m3.total_reclaimed_objs}\n")
+    out.push_str("INFO gc-rt-50-rounds cols=${m4.collections} final_objs=${m4.objs} reclaimed_objs=${m4.total_reclaimed_objs}\n")
+
+    out.push_str("BENCH gc-obj-closure-50k ")
+    push_ms(mut out, d1)
+    out.push_str(" $r1\n")
+    out.push_str("BENCH gc-string-50k ")
+    push_ms(mut out, d2)
+    out.push_str(" $r2\n")
+    out.push_str("BENCH gc-buffer-200x16k ")
+    push_ms(mut out, d3)
+    out.push_str(" $r3\n")
+    out.push_str("BENCH gc-rt-50-rounds ")
+    push_ms(mut out, d4)
+    out.push_str(" $sum4\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7v_smoke() -> u8 needs { std.sys.Stdio } {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s, "for (let i = 0; i < 500; i++) ({ x: i }); 'ok';", 1000000)
+    let kept = s.eval_script("({ pin: 42 });", 100000).value
+    let ct = bbp.vm.cells.CellTable.new()
+    let a = ct.alloc_atom(kept)
+    let v = ct.alloc_volatile(bbp.vm.value.number(1.0f64))
+    let d = ct.alloc_delay(bbp.vm.value.js_undefined())
+    assert !ct.delay_realized(d)
+    assert ct.settle_delay(d, bbp.vm.value.number(7.0f64), .Realized)
+    assert ct.delay_realized(d)
+    assert ct.live_count() == 3
+    let st = bbp.vm.cells.collect_with_cells(mut s.heap, mut ct)
+    assert st.objs_reclaimed >= 490
+    let .Some(reloc) = ct.deref(a) else { return 1 }
+    assert bbp.vm.value.num(s.heap.get_prop(reloc, "pin")).to_i64() == 42
+    assert ct.compare_and_set(s.heap, a, reloc, bbp.vm.value.number(9.0f64))
+    assert ct.reset_vals(a, bbp.vm.value.number(10.0f64)) is .Some(_)
+    assert ct.reset(v, bbp.vm.value.number(2.0f64)) is .Some(_)
+    ct.release(v)
+    assert ct.live_count() == 2
+    let out = std.bytes.Bytes.new()
+    out.push_str("stage7v-smoke ok reclaimed=${st.objs_reclaimed} after=${st.objs_after}\n")
+    write_stdout(out)
+}
+
+priv fn stage7w_cases() -> Vec<(str, str)> {
+    [
+        ("sum-global-50k", "let s = 0; for (let i = 0; i < 50000; i++) { s = (s + i) | 0; } String(s);")
+        ("sum-local-50k", "function f(n) { let s = 0; for (let i = 0; i < n; i++) { s = s + i; } return s; } String(f(50000));")
+        ("bitwise-loop", "function f(n) { let x = 1; for (let i = 0; i < n; i++) { x = (x ^ (i << 1)) | 0; } return x; } String(f(10000));")
+        ("f64-math-loop", "function f(n) { let s = 1.5; for (let i = 1; i < n; i++) { s = s + (i * 0.25) - (i % 3); } return s; } String(f(4000));")
+        ("nested-loops", "function f() { let s = 0; for (let i = 0; i < 50; i++) { for (let j = 0; j < 200; j++) { s = (s + i + j) | 0; } } return s; } String(f());")
+        ("mid-loop-break", "function f(n) { let s = 0; for (let i = 0; i < n; i++) { if (i === 1234) { s += 7; break; } s += i; } return s; } String(f(5000));")
+        ("overflow-widen", "function f() { let s = 562949953421310; for (let i = 0; i < 5000; i++) { s = s + 1000000000000; } return s; } String(f());")
+        ("arr-elem-read", "function f() { const a = []; for (let i = 0; i < 64; i++) a.push(i + 1); let s = 0; for (let r = 0; r < 100; r++) { for (let i = 0; i < a.length; i++) s = (s + a[i]) | 0; } return s; } String(f());")
+        ("ta-i32-read", "function f() { const a = new Int32Array(512); for (let i = 0; i < 512; i++) a[i] = i * 3 + 1; let s = 0; for (let i = 0; i < a.length; i++) s = (s + a[i]) | 0; return s; } String(f());")
+        ("ta-f64-read", "function f() { const a = new Float64Array(128); for (let i = 0; i < 128; i++) a[i] = i + 0.5; let s = 0; for (let i = 0; i < a.length; i++) s += a[i]; return s; } String(f());")
+        ("vm-typed-array", "const a = new Int32Array(2048); let total = 0; for (let r = 0; r < 10; r++) { a.fill(r + 1); for (let i = 1; i < a.length; i++) a[i] = (a[i] + a[i - 1]) | 0; total = (total + a[a.length - 1]) | 0; } String(total);")
+        ("vm-fib-rec", "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } String(fib(21));")
+    ]
+}
+
+priv fn eval_pure_str(src: str, jit_on: bool) -> Option<str> {
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = .Script
+    p.inherited_strict = false
+    let gsp: Vec<u8> = []
+    if !bbp.vm.js_lower.compile(mut p, src, mut gsp) { return .None }
+    let code = bbp.vm.code.Code.default()
+    if !bbp.vm.code.load_bytes(mut code, gsp) { return .None }
+    let (h, ok) = bbp.vm.eval_core.prepare_run_code(mut code, 200000000)
+    if !ok { return .None }
+    h.jit_enabled = jit_on
+    let res = match bbp.vm.eval_core.run_until_depth(mut h, mut code, 200000000, 0) {
+        .Some(er) => er
+        .None => {
+            let rv = h.operands.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+            bbp.vm.eval_core.EvalResult { status: .Returned, value: rv, fault: .None, steps: h.steps }
+        }
+    }
+    if res.status != .Returned { return .None }
+    .Some(h.str_as_utf8(res.value))
+}
+
+priv fn copy_to_buf(src: [u8], mut dst: [u8]) -> i64 {
+    let n = if src.len() < dst.len() { src.len() } else { dst.len() }
+    for i in 0..n { dst[i] = src[i] }
+    n.to_i64()
+}
+
+priv fn stage7w_parity_inner(mut out: std.bytes.Bytes) -> bool needs { std.Unsafe, bbp.host.sys.BbpHostSys } {
+    let jc = bbp.vm.numeric_jit.JitCache.new()
+    let cases = stage7w_cases()
+    for (name, src) in cases {
+        let .Some(interp_v) = eval_pure_str(src, false) else { jc.destroy(); return false }
+        let .Some(pure_v) = eval_pure_str(src, true) else { jc.destroy(); return false }
+        let (hj, rj) = bbp.vm.numeric_jit.eval_js_jit(src, 200000000, mut jc)
+        if rj.status != .Returned { jc.destroy(); return false }
+        let jit_v = hj.str_as_utf8(rj.value)
+        if interp_v != pure_v || interp_v != jit_v {
+            out.push_str("stage7w mismatch on $name: interp=$interp_v pure=$pure_v jit=$jit_v\n")
+            jc.destroy()
+            return false
+        }
+        out.push_str("$name\t$jit_v\n")
+    }
+    jc.destroy()
+    true
+}
+
+priv fn stage7w_smoke_inner(mut out: std.bytes.Bytes) -> bool needs { std.Unsafe, bbp.host.sys.BbpHostSys } {
+    let jc = bbp.vm.numeric_jit.JitCache.new()
+    let (_h, r) = bbp.vm.numeric_jit.eval_js_jit("let s = 0; for (let i = 0; i < 5000; i++) s = (s + i) | 0; s;", 10000000, mut jc)
+    assert r.status == .Returned && bbp.vm.value.num(r.value).to_i64() == 12497500
+    let sv = bbp.vm.eval_core.SessionVm.new()
+    let rs = bbp.vm.numeric_jit.eval_script_jit(mut sv, "let a = 0; for (let i = 0; i < 2000; i++) a = (a + i) | 0; a;", 10000000, mut jc)
+    assert rs.status == .Returned && bbp.vm.value.num(rs.value).to_i64() == 1999000
+    let lc = bbp.vm.numeric_loop.LoopCache.new()
+    lc.invalidate()
+    out.push_str("stage7w-smoke ok compiled=${jc.stats.compiled} iters=${jc.stats.iterations} int_plans=${jc.stats.integer_plans}\n")
+    jc.destroy()
+    true
+}
+
+@export("blood_bbp_stage7w_run")
+pub fn stage7w_ffi_run(mode: u32, mut out_buf: [u8]) -> i64 {
+    let out = std.bytes.Bytes.new()
+    let ok = provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if mode == 0 {
+                stage7w_parity_inner(mut out)
+            } else {
+                stage7w_smoke_inner(mut out)
+            }
+        }
+    }
+    let n = copy_to_buf(out.view_of(), mut out_buf)
+    if ok { n } else { -1 }
+}
+
+@export("blood_bbp_stage7w_compile")
+pub fn stage7w_ffi_compile(case_id: u32, mut out_buf: [u8]) -> i64 {
+    let src: str = match case_id {
+        0 => "let s = 0; for (let i = 0; i < 50000; i++) { s = (s + i) | 0; } s;"
+        1 => "function sum1m(n) { let s = 0; for (let i = 0; i < n; i++) { s = (s + i) | 0; } return s; } sum1m(1000000);"
+        2 => "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(21);"
+        3 => "const a = new Int32Array(2048); let total = 0; for (let r = 0; r < 10; r++) { a.fill(r + 1); for (let i = 1; i < a.length; i++) a[i] = (a[i] + a[i - 1]) | 0; total = (total + a[a.length - 1]) | 0; } total;"
+        _ => "function rd() { const a = new Int32Array(4096); for (let i = 0; i < 4096; i++) a[i] = (i & 255) + 1; let s = 0; for (let r = 0; r < 50; r++) { for (let i = 0; i < 4096; i++) s = (s + a[i]) | 0; } return s; } rd();"
+    }
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = .Script
+    p.inherited_strict = false
+    let gsp: Vec<u8> = []
+    if !bbp.vm.js_lower.compile(mut p, src, mut gsp) { return -1 }
+    copy_to_buf(gsp, mut out_buf)
+}
+
+@export("blood_bbp_stage7w_bench_one")
+pub fn stage7w_ffi_bench_one(gsp: [u8], mut out_buf: [u8]) -> i64 {
+    let out = std.bytes.Bytes.new()
+    let ok = provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let jc = bbp.vm.numeric_jit.JitCache.new()
+            let code = bbp.vm.code.Code.default()
+            if !bbp.vm.code.load_bytes(mut code, gsp) {
+                jc.destroy()
+                false
+            } else {
+                let (_h, res) = bbp.vm.numeric_jit.run_code_jit(mut code, 200000000, mut jc)
+                if res.status != .Returned {
+                    jc.destroy()
+                    false
+                } else {
+                    let chk = bbp.vm.value.num(res.value).to_i64()
+                    out.push_str("$chk ${jc.stats.compiled} ${jc.stats.reused} ${jc.stats.integer_plans} ${jc.stats.float_plans} ${jc.stats.iterations} ${jc.stats.exits} ${jc.stats.retries} ${jc.stats.skipped}")
+                    jc.destroy()
+                    true
+                }
+            }
+        }
+    }
+    let n = copy_to_buf(out.view_of(), mut out_buf)
+    if ok { n } else { -1 }
+}
+
+priv fn compile_gsp_w(src: str) -> Vec<u8> {
+    let p = bbp.vm.js_syntax.Tree.new()
+    p.mode = .Script
+    p.inherited_strict = false
+    let out: Vec<u8> = []
+    assert bbp.vm.js_lower.compile(mut p, src, mut out)
+    move out
+}
+
+priv fn bench_pure_5(src: str) -> (u64, i64) needs { std.sys.Clock } {
+    let gsp = compile_gsp_w(src)
+    let best: u64 = std.u64.MAX
+    let chk: i64 = 0
+    for _ in 0..5 {
+        let code = bbp.vm.code.Code.default()
+        assert bbp.vm.code.load_bytes(mut code, gsp)
+        let t0 = std.sys.Clock.now()
+        let (_h, res) = bbp.vm.eval_core.run_code(mut code, 100000000)
+        let dt = std.sys.Clock.now() - t0
+        assert res.status == .Returned
+        chk = bbp.vm.value.num(res.value).to_i64()
+        if dt < best { best = dt }
+    }
+    (best, chk)
+}
+
+priv fn cmd_stage7w_pure_bench() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let (d_sum, c_sum) = bench_pure_5("let s = 0; for (let i = 0; i < 50000; i++) { s = (s + i) | 0; } s;")
+    let (d_fib, c_fib) = bench_pure_5("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(21);")
+    let (d_ta, c_ta) = bench_pure_5("const a = new Int32Array(2048); let total = 0; for (let r = 0; r < 10; r++) { a.fill(r + 1); for (let i = 1; i < a.length; i++) a[i] = (a[i] + a[i - 1]) | 0; total = (total + a[a.length - 1]) | 0; } total;")
+    out.push_str("BENCH vm-loop-sum-pure ")
+    push_ms(mut out, d_sum)
+    out.push_str(" $c_sum\n")
+    out.push_str("BENCH vm-fib-rec-pure ")
+    push_ms(mut out, d_fib)
+    out.push_str(" $c_fib\n")
+    out.push_str("BENCH vm-typed-array-pure ")
+    push_ms(mut out, d_ta)
+    out.push_str(" $c_ta\n")
+    write_stdout(out)
+}
+
+priv fn stage7x_cases() -> Vec<(str, str)> {
+    [
+        ("fib-21", "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } String(fib(21));")
+        ("fib-closure-20", "const fib = function f(n) { return n < 2 ? n : f(n - 1) + f(n - 2); }; String(fib(20));")
+        ("mutual-rec-even-odd", "function even(n) { return n === 0 ? true : odd(n - 1); } function odd(n) { return n === 0 ? false : even(n - 1); } String(even(120) + ':' + odd(121) + ':' + even(121));")
+        ("tak-14-10-6", "function tak(x, y, z) { return y < x ? tak(tak(x - 1, y, z), tak(y - 1, z, x), tak(z - 1, x, y)) : z; } String(tak(14, 10, 6));")
+        ("ack-3-6", "function ack(m, n) { return m === 0 ? n + 1 : n === 0 ? ack(m - 1, 1) : ack(m - 1, ack(m, n - 1)); } String(ack(3, 6));")
+        ("multi-arg-6", "function sum6(a, b, c, d, e, f) { return a + b + c + d + e + f; } let acc = 0; for (let i = 0; i < 100; i++) acc += sum6(i, i + 1, i + 2, i + 3, i + 4, i + 5); String(acc);")
+        ("higher-order-fn", "function inc(x) { return x + 1; } function dbl(x) { return x * 2; } function apply(fn, x) { return fn(x); } let s = 0; for (let i = 0; i < 50; i++) s += apply(i % 2 === 0 ? inc : dbl, i); String(s);")
+        ("loop-in-fn", "function sumLoop(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i) | 0; return s; } let t = 0; for (let r = 0; r < 25; r++) t = (t + sumLoop(1000 + r)) | 0; String(t);")
+        ("bitwise-in-fn", "function mix(x, y) { return ((x ^ y) + ((x & y) << 1) - (y >>> 1)) | 0; } let s = 17; for (let i = 0; i < 200; i++) s = mix(s, i * 3 + 1); String(s);")
+        ("mixed-type-deopt", "function add(a, b) { return a + b; } let s = 0; for (let i = 0; i < 40; i++) s = add(s, i); String(s) + ':' + add('ab', 'cd') + ':' + add(10, 20);")
+        ("nan-negzero-cmp", "function f(a, b) { return (a < b ? 1 : 0) + (a <= b ? 2 : 0) + (a === b ? 4 : 0) + (a % b === 0 ? 8 : 0); } String(f(NaN, 1) + ':' + f(1, NaN) + ':' + f(-4, 2) + ':' + f(7, 3) + ':' + (1 / (-4 % 2) < 0));")
+        ("global-reassign", "globalThis.g = 1; function addG(x) { return x + globalThis.g; } let s = 0; for (let i = 0; i < 30; i++) s += addG(i); globalThis.g = 10; for (let i = 0; i < 30; i++) s += addG(i); String(s);")
+        ("method-call-this", "const box = { v: 7, add(n) { return n <= 0 ? 0 : n + this.add(n - 1); }, getV(x) { return typeof x; } }; function run(b) { let s = 0; for (let i = 0; i < 40; i++) s += b.add(5); return s + ':' + b.getV(1) + ':' + b.getV('a') + ':' + b.getV(true) + ':' + b.getV(undefined) + ':' + b.getV(null); } String(run(box));")
+        ("combined-loop-and-method", "function helper(x) { return (x * 3 + 1) | 0; } let total = 0; for (let i = 0; i < 500; i++) total = (total + helper(i)) | 0; String(total);")
+    ]
+}
+
+priv fn stage7x_parity_inner(mut out: std.bytes.Bytes) -> bool needs { std.Unsafe, bbp.host.sys.BbpHostSys } {
+    let mc = bbp.vm.jit_method_rt.MethodCache.new()
+    let cases = stage7x_cases()
+    for (name, src) in cases {
+        let .Some(interp_v) = eval_pure_str(src, false) else { mc.destroy(); return false }
+        let (hm, rm) = bbp.vm.jit_method_rt.eval_js_method_jit(src, 200000000, mut mc)
+        if rm.status != .Returned {
+            out.push_str("stage7x method-jit failed on $name: status=${rm.status} fault=${rm.fault}\n")
+            mc.destroy()
+            return false
+        }
+        let m_v = hm.str_as_utf8(rm.value)
+        if interp_v != m_v {
+            out.push_str("stage7x mismatch on $name: interp=$interp_v mjit=$m_v\n")
+            mc.destroy()
+            return false
+        }
+        out.push_str("$name\t$m_v\n")
+    }
+    mc.destroy()
+    true
+}
+
+priv fn stage7x_smoke_inner(mut out: std.bytes.Bytes) -> bool needs { std.Unsafe, bbp.host.sys.BbpHostSys } {
+    // Exercise call-shape planner + both ARM64 & x64 encoders + live MAP_JIT.
+    let p_gsp = compile_gsp_w("function add(a, b) { return a + b; } add(2, 3);")
+    let p_code = bbp.vm.code.Code.default()
+    assert bbp.vm.code.load_bytes(mut p_code, p_gsp)
+    let (ph, pres) = bbp.vm.eval_core.run_code(mut p_code, 100000)
+    assert pres.status == .Returned
+    let add_fn = ph.get_prop(bbp.vm.value.object(ph.global_id.to_i64()), "add")
+    let plan = bbp.vm.jit_calls_plan.Plan.new()
+    let args: [bbp.vm.value.Value] = [bbp.vm.value.number(2.0f64), bbp.vm.value.number(3.0f64)]
+    assert bbp.vm.jit_calls_plan.record(mut plan, ph, p_code, add_fn, bbp.vm.value.js_undefined(), args)
+    let .Some(prv) = bbp.vm.jit_calls_plan.execute_plan(plan, ph, add_fn, bbp.vm.value.js_undefined(), args) else { return false }
+    assert bbp.vm.value.num(prv) == 5.0f64
+
+    let g_x64 = bbp.vm.jit_method.GlobalNameTable.new()
+    let x_buf: Vec<u8> = []
+    bbp.vm.jit_method.emit_trampoline_x64(mut x_buf)
+    let mx = bbp.vm.jit_method.compile_method_x64(p_code, 1, mut g_x64, mut x_buf)
+    assert mx.ok && mx.code_bytes > 0
+
+    let mc = bbp.vm.jit_method_rt.MethodCache.new()
+    let (_h, r) = bbp.vm.jit_method_rt.eval_js_method_jit(
+        "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(21);",
+        50000000,
+        mut mc
+    )
+    assert r.status == .Returned && bbp.vm.value.num(r.value).to_i64() == 10946
+    let sv = bbp.vm.eval_core.SessionVm.new()
+    let rs = bbp.vm.jit_method_rt.eval_script_method_jit(
+        mut sv,
+        "function sq(n) { return n * n; } let a = 0; for (let i = 0; i < 20; i++) a += sq(i); a;",
+        5000000,
+        mut mc
+    )
+    assert rs.status == .Returned && bbp.vm.value.num(rs.value).to_i64() == 2470
+    out.push_str("stage7x-smoke ok compiled=${mc.stats.compiled} entries=${mc.stats.entries} native_steps=${mc.stats.native_steps} x64_bytes=${mx.code_bytes}\n")
+    mc.destroy()
+    true
+}
+
+@export("blood_bbp_stage7x_run")
+pub fn stage7x_ffi_run(mode: u32, mut out_buf: [u8]) -> i64 {
+    let out = std.bytes.Bytes.new()
+    let ok = provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if mode == 0 {
+                stage7x_parity_inner(mut out)
+            } else {
+                stage7x_smoke_inner(mut out)
+            }
+        }
+    }
+    let n = copy_to_buf(out.view_of(), mut out_buf)
+    if ok { n } else { -1 }
+}
+
+@export("blood_bbp_stage7x_compile")
+pub fn stage7x_ffi_compile(case_id: u32, mut out_buf: [u8]) -> i64 {
+    let src: str = match case_id {
+        0 => "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(21);"
+        1 => "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(28);"
+        2 => "function tak(x, y, z) { return y < x ? tak(tak(x - 1, y, z), tak(y - 1, z, x), tak(z - 1, x, y)) : z; } tak(18, 12, 6);"
+        3 => "function even(n) { return n === 0 ? 1 : odd(n - 1); } function odd(n) { return n === 0 ? 0 : even(n - 1); } let s = 0; for (let i = 0; i < 100; i++) s += even(400); s;"
+        4 => "function f1(x) { return x + 1; } function f2(x) { return f1(x) * 2; } function f3(x) { return f2(x) - 3; } function f4(x) { return f3(x) ^ x; } let s = 0; for (let i = 0; i < 10000; i++) s = (s + f4(i)) | 0; s;"
+        _ => "function sumLoop(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i) | 0; return s; } let t = 0; for (let r = 0; r < 100; r++) t = (t + sumLoop(1000)) | 0; t;"
+    }
+    let gsp = compile_gsp_w(src)
+    copy_to_buf(gsp, mut out_buf)
+}
+
+@export("blood_bbp_stage7x_bench_one")
+pub fn stage7x_ffi_bench_one(gsp: [u8], mut out_buf: [u8]) -> i64 {
+    let out = std.bytes.Bytes.new()
+    let ok = provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let mc = bbp.vm.jit_method_rt.MethodCache.new()
+            let code = bbp.vm.code.Code.default()
+            if !bbp.vm.code.load_bytes(mut code, gsp) {
+                mc.destroy()
+                false
+            } else {
+                let (_h, res) = bbp.vm.jit_method_rt.run_code_method_jit(mut code, 200000000, mut mc)
+                if res.status != .Returned {
+                    mc.destroy()
+                    false
+                } else {
+                    let chk = bbp.vm.value.num(res.value).to_i64()
+                    out.push_str("$chk ${mc.stats.compiled} ${mc.stats.entries} ${mc.stats.retries} ${mc.stats.deopts} ${mc.stats.skipped} ${mc.stats.native_steps} ${mc.stats.cache_hits}")
+                    mc.destroy()
+                    true
+                }
+            }
+        }
+    }
+    let n = copy_to_buf(out.view_of(), mut out_buf)
+    if ok { n } else { -1 }
+}
+
+priv fn direct_boot_src_7y() -> str {
+    r"
+        globalThis.counter = 0;
+        function entry(req) {
+            if (typeof req === 'number') {
+                globalThis.counter += req;
+                return [globalThis.counter, req * 2];
+            }
+            if (Array.isArray(req) && req[0] === 'add') {
+                return req[1] + req[2];
+            }
+            if (Array.isArray(req) && req[0] === 'echo') {
+                return [true, req[1], [1, true, null, 'hi']];
+            }
+            if (Array.isArray(req) && req[0] === 'host') {
+                return req[1] * 3 + 1;
+            }
+            return null;
+        }
+        'ok';
+    "
+}
+
+priv fn cmd_stage7y_smoke() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    // 1. Compiler intrinsics & Murmur3
+    let h = bbp.vm.eval_core.empty_heap_pub(.None)
+    let reg = bbp.vm.compiler_intrinsics.IntrinsicTable.new()
+    let _im = bbp.vm.compiler_intrinsics.imul32(7u32, 9u32)
+    let _rl = bbp.vm.compiler_intrinsics.rotl32(1u32, 3u32)
+    let _mk = bbp.vm.compiler_intrinsics.mix_k1(42u32)
+    let _mh = bbp.vm.compiler_intrinsics.mix_h1(1u32, 2u32)
+    let _fm = bbp.vm.compiler_intrinsics.fmix(3u32, 4u32)
+    let _hi = bbp.vm.compiler_intrinsics.hash_int(42u32)
+    let _mc = bbp.vm.compiler_intrinsics.mix_collection_hash(_hi, 1)
+    let u16s: [u16] = [97u16]
+    let _hu = bbp.vm.compiler_intrinsics.hash_units(u16s)
+    let _hsc = bbp.vm.compiler_intrinsics.hash_str_chars("a")
+    let _sj = bbp.vm.compiler_intrinsics.string_java_hash_str("a")
+    let _hnr = bbp.vm.compiler_intrinsics.hash_named_raw(_hi, _sj)
+    let ws: [u32] = [1u32, 2u32]
+    let _ho = bbp.vm.compiler_intrinsics.hash_ordered_words(ws)
+    let _hun = bbp.vm.compiler_intrinsics.hash_unordered_words(ws)
+    let sa = h.intern_str("a")
+    let _hc = bbp.vm.compiler_intrinsics.hash_chars(h, sa)
+    let _sju = bbp.vm.compiler_intrinsics.string_java_hash_units(h, sa)
+    let _hn = bbp.vm.compiler_intrinsics.hash_named(h, sa, bbp.vm.value.js_null())
+
+    let vec_oid = h.alloc_obj(.Plain, .None)
+    let vec_v = bbp.vm.value.object(vec_oid.to_i64())
+    let arr_oid = h.alloc_obj(.Array, .None)
+    h.objs[arr_oid.to_u64()].elems.push(bbp.vm.value.number(5.0f64))
+    let arr_v = bbp.vm.value.object(arr_oid.to_i64())
+    h.set_prop_own(vec_oid.to_u64(), "cljs$$kind", bbp.vm.value.number(1.0f64))
+    h.set_prop_own(vec_oid.to_u64(), "cnt", bbp.vm.value.number(1.0f64))
+    h.set_prop_own(vec_oid.to_u64(), "arr", arr_v)
+    let _ds = bbp.vm.compiler_intrinsics.dense_slot(h, arr_v, 0)
+    let _das = bbp.vm.compiler_intrinsics.data_slot(h, vec_v, "cnt")
+    let _ci = bbp.vm.compiler_intrinsics.class_index(bbp.vm.value.number(1.0f64))
+    let _fci = bbp.vm.compiler_intrinsics.fast_class_index(mut reg, h, vec_v)
+    let _rv = bbp.vm.compiler_intrinsics.runtime_value(mut reg, h, .RuntimeKind, vec_v)
+    let _tp = bbp.vm.compiler_intrinsics.test_predicate(mut reg, h, .TestVector, vec_v)
+    let _dc = bbp.vm.compiler_intrinsics.direct_count(mut reg, h, vec_v)
+    let _vn = bbp.vm.compiler_intrinsics.vector_nth(reg, h, vec_v, bbp.vm.value.number(0.0f64))
+    let _mo = bbp.vm.compiler_intrinsics.meta_of(reg, h, vec_v)
+    let _ir = bbp.vm.compiler_intrinsics.is_reduced(mut reg, h, vec_v)
+    let _ns = bbp.vm.compiler_intrinsics.not_structural(h, bbp.vm.value.number(1.0f64), bbp.vm.value.number(2.0f64))
+    let atom_oid = h.alloc_obj(.Plain, .None)
+    let atom_v = bbp.vm.value.object(atom_oid.to_i64())
+    h.set_prop_own(atom_oid.to_u64(), "cljs$$kind", bbp.vm.value.number(38.0f64))
+    h.set_prop_own(atom_oid.to_u64(), "state", bbp.vm.value.number(1.0f64))
+    let _da = bbp.vm.compiler_intrinsics.deref_atom(reg, h, atom_v)
+    let _ra = bbp.vm.compiler_intrinsics.reset_atom(reg, mut h, atom_v, bbp.vm.value.number(2.0f64))
+    let sp_a: [bbp.vm.value.Value] = [sa]
+    let _sp = bbp.vm.compiler_intrinsics.string_parts(mut h, sp_a)
+    let _cr = bbp.vm.compiler_intrinsics.copy_reader_row(mut h, arr_v, 2)
+    let ki_a: [bbp.vm.value.Value] = [bbp.vm.value.number(1.0f64), bbp.vm.value.number(2.0f64)]
+    let _ki = bbp.vm.compiler_intrinsics.kind_in(ki_a)
+    let tbl_oid = h.alloc_obj(.Plain, .None)
+    let fn_oid = h.alloc_obj(.Plain, .None)
+    let fn_v = bbp.vm.value.object(fn_oid.to_i64())
+    h.set_prop_own(tbl_oid.to_u64(), "count", fn_v)
+    let inst = bbp.vm.compiler_intrinsics.install_intrinsics(mut reg, h, bbp.vm.value.object(tbl_oid.to_i64()))
+    let ta: [bbp.vm.value.Value] = [vec_v]
+    let _ti = bbp.vm.compiler_intrinsics.try_intrinsic(mut reg, mut h, fn_v, ta)
+    assert inst == 1
+
+    // 2. Form ops
+    let fs = bbp.vm.form_ops.FormStore.new()
+    let _rj = bbp.vm.form_ops.Rejected.empty()
+    let kw = fs.make_keyword(bbp.vm.value.js_null(), sa)
+    let sy = fs.make_symbol(bbp.vm.value.js_null(), sa)
+    let _irf = bbp.vm.form_ops.is_form_ref(kw)
+    let _fid = bbp.vm.form_ops.form_id(kw)
+    let _nk = fs.node_kind(kw)
+    let vs: [bbp.vm.value.Value] = [bbp.vm.value.number(1.0f64)]
+    let ps: [bbp.vm.value.Value] = [kw, bbp.vm.value.number(1.0f64)]
+    let lst = fs.make_list(vs)
+    let vec = fs.make_vector(vs)
+    let ent = fs.make_entry(kw, bbp.vm.value.number(1.0f64))
+    let mp = fs.make_map(ps)
+    let st = fs.make_set(vs)
+    let qu = fs.make_queue(vs)
+    let flds: [str] = ["x"]
+    let rty = fs.struct_type("u/P", flds, flds, 1, -1)
+    let rec = fs.new_struct(rty, vs, bbp.vm.value.js_null(), bbp.vm.value.js_null())
+    let _sv = bbp.vm.form_ops.struct_value(fs, rec)
+    let _rcv = bbp.vm.form_ops.record_value(fs, rec)
+    let _ev = bbp.vm.form_ops.entry_value(fs, ent)
+    let _sto = bbp.vm.form_ops.struct_type_of(fs, rec)
+    let _sst = bbp.vm.form_ops.struct_state(fs, rec)
+    let _rcn = fs.record_count(rec)
+    let _smb = fs.struct_member(h, rec, "x")
+    let _sset = fs.struct_set(rec, "x", bbp.vm.value.number(2.0f64))
+    let _sk = fs.struct_keys(rec)
+    let _tpn = fs.type_print_name(rec)
+    let _fp = bbp.vm.form_ops.form_predicate(fs, 58, kw)
+    let _sw = bbp.vm.form_ops.signed_word(1u32)
+    let _fe = bbp.vm.form_ops.form_equal(fs, h, lst, vec, 0)
+    let _se = bbp.vm.form_ops.struct_equal(fs, h, rec, rec, 0)
+    let _fh = bbp.vm.form_ops.form_hash(fs, h, sy, 0)
+    let _sh = bbp.vm.form_ops.struct_hash(fs, h, rec, 0)
+    let _hv = bbp.vm.form_ops.hash_value(fs, h, kw)
+    let _ih = bbp.vm.form_ops.identity_hash(rec)
+    let _fc = fs.form_count(st)
+    let _fg = fs.form_get(h, mp, kw, bbp.vm.value.js_null())
+    let _fco = fs.form_contains(h, mp, kw)
+    let _fa = fs.form_assoc(h, mp, kw, bbp.vm.value.number(2.0f64))
+    let _ram = fs.record_as_map(mut h, rec)
+    let _frm = fs.form_remove(h, mp, kw, false)
+    let _fcj = fs.form_conj(h, qu, bbp.vm.value.number(2.0f64))
+    let _fem = fs.form_empty(vec)
+    let _fks = fs.form_keys(mp)
+    let _exm = fs.exported_meta(lst, mp)
+    let _fm0 = fs.form_meta(lst)
+    let ia0: [bbp.vm.value.Value] = [bbp.vm.value.number(0.0f64), bbp.vm.value.number(1.0f64)]
+    let _is0 = fs.initializer_slot(77, ia0)
+    let _cmp = bbp.vm.form_ops.compare_values(fs, h, bbp.vm.value.number(1.0f64), bbp.vm.value.number(2.0f64), mut _rj, 0)
+    let _slv = bbp.vm.form_ops.seal_value(mut h, vec_v)
+    let _slr = bbp.vm.form_ops.seal_reachable(mut h, vec_v, false)
+
+    // 3. AOT runtime
+    let sv_a = bbp.vm.eval_core.SessionVm.new()
+    let _ = sv_a.eval_script("function f(x) { return x + 1; } f(1);", 100000)
+    let rt = bbp.vm.aot_runtime.AotRuntime.new(8)
+    let o_oid = sv_a.heap.alloc_obj(.Plain, .Some(sv_a.heap.obj_proto))
+    let o_v = bbp.vm.value.object(o_oid.to_i64())
+    let kx = sv_a.heap.intern_str("x")
+    let _sn = bbp.vm.aot_runtime.aot_set_named(mut rt, mut sv_a.heap, mut sv_a.code, o_v, "x", bbp.vm.value.number(7.0f64))
+    let _gn = bbp.vm.aot_runtime.aot_get_named(mut rt, mut sv_a.heap, mut sv_a.code, 0, o_v, "x")
+    let _ggm = bbp.vm.aot_runtime.aot_get_global_miss(mut rt, mut sv_a.heap, "x", false)
+    let ao_oid = sv_a.heap.alloc_obj(.Array, .Some(sv_a.heap.arr_proto))
+    let ao_v = bbp.vm.value.object(ao_oid.to_i64())
+    let _ap = bbp.vm.aot_runtime.aot_append(mut rt, mut sv_a.heap, ao_v, bbp.vm.value.number(1.0f64))
+    let _aph = bbp.vm.aot_runtime.aot_append_hole(mut rt, mut sv_a.heap, ao_v)
+    let _sel = bbp.vm.aot_runtime.aot_set_elem(mut rt, mut sv_a.heap, mut sv_a.code, ao_v, bbp.vm.value.number(1.0f64), bbp.vm.value.number(2.0f64))
+    let _gel = bbp.vm.aot_runtime.aot_get_elem(mut rt, mut sv_a.heap, mut sv_a.code, ao_v, bbp.vm.value.number(1.0f64))
+    let _sp0 = bbp.vm.aot_runtime.aot_set_proto(mut rt, mut sv_a.heap, o_v, bbp.vm.value.object(sv_a.heap.obj_proto.to_i64()))
+    let _in0 = bbp.vm.aot_runtime.aot_in(mut rt, mut sv_a.heap, mut sv_a.code, kx, o_v)
+    let _io0 = bbp.vm.aot_runtime.aot_instanceof(sv_a.heap, o_v, o_v)
+    let _ts0 = bbp.vm.aot_runtime.aot_to_string(mut sv_a.heap, bbp.vm.value.number(1.0f64))
+    let _tk0 = bbp.vm.aot_runtime.aot_to_property_key(mut sv_a.heap, bbp.vm.value.number(1.0f64))
+    let _th0 = bbp.vm.aot_runtime.aot_this(sv_a.heap, bbp.vm.value.js_undefined(), .Sloppy)
+    let _ro0 = bbp.vm.aot_runtime.aot_require_object(mut rt, mut sv_a.heap, o_v)
+    let _rc0 = bbp.vm.aot_runtime.aot_require_coercible(mut rt, mut sv_a.heap, o_v)
+    let _cs0 = bbp.vm.aot_runtime.aot_check_spread(mut rt, mut sv_a.heap, ao_v)
+    let _ok0 = bbp.vm.aot_runtime.aot_own_keys(mut sv_a.heap, o_v)
+    let _ie0 = bbp.vm.aot_runtime.aot_is_enumerable(sv_a.heap, o_v, kx)
+    let _cd0 = bbp.vm.aot_runtime.aot_copy_data(mut sv_a.heap, o_v, o_v)
+    let _dl0 = bbp.vm.aot_runtime.aot_delete(mut rt, mut sv_a.heap, mut sv_a.code, o_v, kx, false)
+    let cur_oid = sv_a.heap.alloc_obj(.Plain, .Some(sv_a.heap.obj_proto))
+    sv_a.heap.set_prop_own(cur_oid.to_u64(), "arr", ao_v)
+    sv_a.heap.set_prop_own(cur_oid.to_u64(), "idx", bbp.vm.value.number(0.0f64))
+    let _it0 = bbp.vm.aot_runtime.aot_array_iter_step(mut sv_a.heap, bbp.vm.value.object(cur_oid.to_i64()))
+    let f_fn = sv_a.heap.get_prop(bbp.vm.value.object(sv_a.heap.global_id.to_i64()), "f")
+    let e_vals: [bbp.vm.value.Value] = []
+    let e_hs: [bbp.vm.eval_core.ExHandler] = []
+    bbp.vm.aot_runtime.aot_capture_fault(mut rt, mut sv_a.heap)
+    bbp.vm.aot_runtime.aot_record_deopt_frame(mut rt, 1, 0, f_fn, bbp.vm.value.js_undefined(), e_vals, e_vals, e_vals, e_hs)
+    let _fd = bbp.vm.aot_runtime.aot_finish_deopt(mut rt, mut sv_a.heap, sv_a.code)
+
+    // 4. DirectSession
+    let (ds, dm0) = bbp.vm.direct_session.DirectSession.from_script(direct_boot_src_7y(), "entry", 67108864, 16777216, .Json)
+    assert dm0.tag == bbp.vm.direct_session.TAG_OK
+    let _ic = ds.is_closed()
+    let _ie = ds.is_export_continuation()
+    ds.set_defer_jobs(false)
+    ds.clear_drops()
+    let _hu0 = ds.heap_used_bytes()
+    let dm1 = ds.step("5", 64)
+    assert dm1.tag == bbp.vm.direct_session.TAG_OK
+    let mf = ds.step("FORK 67108864", 64)
+    assert mf.tag == bbp.vm.direct_session.TAG_FORK
+    let img = ds.reply_buf.clone()
+    let (ds2, dm2) = bbp.vm.direct_session.DirectSession.from_service_image(img, "entry", 67108864, 16777216, .Binary)
+    assert dm2.tag == bbp.vm.direct_session.TAG_OK
+    let _pd = ds2.prepare_direct()
+    let env_a: [bbp.vm.value.Value] = [bbp.vm.value.number(1.0f64)]
+    let ev = ds2.call_envelope("x", env_a)
+    let _rd = ds2.run_direct(ev, false, 64)
+    let _sg = ds2.step_grow_direct(67108864, 1)
+    let _sc = ds2.step_continue_direct(1)
+    let jb = std.bytes.Bytes.new()
+    let _ej = bbp.vm.direct_session.encode_json(ds2.vm.heap, ev, mut jb, 0)
+    let _dj = bbp.vm.direct_session.decode_json(mut ds2.vm.heap, jb.view_of())
+    let bb: Vec<u8> = []
+    let _eb = bbp.vm.direct_session.encode_bin(ds2.vm.heap, ev, mut bb, 0)
+    let _db = bbp.vm.direct_session.decode_bin(mut ds2.vm.heap, bb)
+    let _gc = ds2.collect_gc()
+    ds2.close()
+    ds.close()
+    out.push_str("stage7y-smoke ok intrinsics=$inst forms=${fs.nodes.len()} aot_hits=${rt.ic_hits} direct_fork_bytes=${img.len()}\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7y_parity() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let sv = bbp.vm.eval_core.SessionVm.new()
+
+    // 1. Murmur3 & Java-style hashing parity
+    let h0 = bbp.vm.compiler_intrinsics.hash_int(0u32)
+    let h42 = bbp.vm.compiler_intrinsics.hash_int(42u32)
+    let hm1 = bbp.vm.compiler_intrinsics.hash_int(4294967295u32)
+    let hmax = bbp.vm.compiler_intrinsics.hash_int(2147483647u32)
+    out.push_str("hash-int\t$h0|$h42|$hm1|$hmax\n")
+
+    let mix = bbp.vm.compiler_intrinsics.mix_collection_hash(12345u32, 3)
+    out.push_str("hash-mix-coll\t$mix\n")
+
+    let strs: [str] = ["", "a", "ab", "abc", "hello", "cljs$$kind", "é", "😀"]
+    out.push_str("hash-chars\t")
+    for i in 0..strs.len() {
+        if i > 0 { out.push_byte('|') }
+        let v = sv.heap.intern_str(strs[i])
+        out.push_u64(bbp.vm.compiler_intrinsics.hash_chars(sv.heap, v).to_u64())
+    }
+    out.push_byte('\n')
+
+    let js_names: [str] = ["foo", "user", "core"]
+    out.push_str("string-java-hash\t")
+    for i in 0..js_names.len() {
+        if i > 0 { out.push_byte('|') }
+        let v = sv.heap.intern_str(js_names[i])
+        out.push_u64(bbp.vm.compiler_intrinsics.string_java_hash_units(sv.heap, v).to_u64())
+    }
+    out.push_byte('\n')
+
+    let bar = sv.heap.intern_str("bar")
+    let user = sv.heap.intern_str("user")
+    let smile = sv.heap.intern_str("😀")
+    let ns = sv.heap.intern_str("ns")
+    let n0 = bbp.vm.compiler_intrinsics.hash_named(sv.heap, bar, bbp.vm.value.js_null())
+    let n1 = bbp.vm.compiler_intrinsics.hash_named(sv.heap, bar, user)
+    let n2 = bbp.vm.compiler_intrinsics.hash_named(sv.heap, smile, ns)
+    let fs = bbp.vm.form_ops.FormStore.new()
+    let kw0_v = fs.make_keyword(bbp.vm.value.js_null(), bar)
+    let kw1_v = fs.make_keyword(user, bar)
+    let (kw0, _ok0) = bbp.vm.form_ops.form_hash(fs, sv.heap, kw0_v, 0)
+    let (kw1, _ok1) = bbp.vm.form_ops.form_hash(fs, sv.heap, kw1_v, 0)
+    out.push_str("hash-named-sym\t$n0|$n1|$n2\n")
+    out.push_str("hash-named-kw\t$kw0|$kw1\n")
+
+    // 2. AOT object/IC parity
+    let aot_js = r"
+        const o = { a: 10, b: 20 };
+        o.c = 30;
+        const arr = [1, 2];
+        arr.push(3);
+        const sub = Object.create(o);
+        sub.d = 40;
+        delete o.b;
+        const keys = Object.keys(sub).join(',');
+        const copy = Object.assign({}, o);
+        [
+            o.a, o.c, ('b' in o), ('a' in sub),
+            sub.a, sub.d, arr.length, arr[2],
+            keys, copy.a, copy.c,
+            Object.getOwnPropertyDescriptor(o, 'a').enumerable
+        ].join('|');
+    "
+    let .Some(aot_v) = eval_str(mut sv, aot_js, 10000000) else {
+        std.sys.Stdio.eprintln("stage7y-parity: aot_js failed")
+        return 1
+    }
+    out.push_str("aot-obj-ops\t$aot_v\n")
+
+    // 3. DirectSession JSON & Binary wire parity
+    let (dj, meta0) = bbp.vm.direct_session.DirectSession.from_script(direct_boot_src_7y(), "entry", 67108864, 16777216, .Json)
+    assert meta0.tag == bbp.vm.direct_session.TAG_OK
+    let m1 = dj.step("5", 64)
+    let r1 = std.text.from_utf8_slice(dj.reply_buf) catch { std.Malformed { .. } => "<malformed-utf8>" }
+    let m2 = dj.step("[\"add\",19,23]", 64)
+    let r2 = std.text.from_utf8_slice(dj.reply_buf) catch { std.Malformed { .. } => "<malformed-utf8>" }
+    let m3 = dj.step("[\"echo\",\"hi\"]", 64)
+    let r3 = std.text.from_utf8_slice(dj.reply_buf) catch { std.Malformed { .. } => "<malformed-utf8>" }
+    out.push_str("direct-json-num\t${m1.tag}|$r1\n")
+    out.push_str("direct-json-add\t${m2.tag}|$r2\n")
+    out.push_str("direct-json-echo\t${m3.tag}|$r3\n")
+    let mf = dj.step("FORK 67108864", 64)
+    assert mf.tag == bbp.vm.direct_session.TAG_FORK
+    let fork_img = dj.reply_buf.clone()
+    let _ = dj.step("10", 64)
+    let r_after = std.text.from_utf8_slice(dj.reply_buf) catch { std.Malformed { .. } => "<malformed-utf8>" }
+    let (dj2, _) = bbp.vm.direct_session.DirectSession.from_script(direct_boot_src_7y(), "entry", 67108864, 16777216, .Json)
+    let rst_req: Vec<u8> = Vec.with_capacity(7 + fork_img.len())
+    for rb in std.bytes.of_str("RESTORE") { rst_req.push(rb) }
+    for fb in fork_img { rst_req.push(fb) }
+    let mr = dj2.step(rst_req, 64)
+    assert mr.tag == bbp.vm.direct_session.TAG_OK
+    let _ = dj2.step("1", 64)
+    let r_fork = std.text.from_utf8_slice(dj2.reply_buf) catch { std.Malformed { .. } => "<malformed-utf8>" }
+    out.push_str("direct-fork-after\t$r_after\n")
+    out.push_str("direct-fork-iso\t$r_fork\n")
+    dj.close()
+    dj2.close()
+
+    let (db, mb0) = bbp.vm.direct_session.DirectSession.from_script(direct_boot_src_7y(), "entry", 67108864, 16777216, .Binary)
+    assert mb0.tag == bbp.vm.direct_session.TAG_OK
+    let req_bin: [u8] = [3, 7, 0, 0, 0]
+    let mb1 = db.step(req_bin, 64)
+    out.push_str("direct-bin-tag\t${mb1.tag}|${db.reply_buf.len()}|")
+    for b in db.reply_buf {
+        let hex_chars: [u8] = "0123456789abcdef"
+        out.push_byte(hex_chars[(b >> 4).to_u64()])
+        out.push_byte(hex_chars[(b & 15).to_u64()])
+    }
+    out.push_byte('\n')
+    db.close()
+
+    // 4. Full 929 KB DEV_RUNTIME CLJS hash + DirectSession parity
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let rt_boot = "globalThis.__lightRt = $rt_src; function rtEntry(req) { const rt = globalThis.__lightRt; const c = rt.core; if (req === 'vec') return c.prStr(rt.vector(1, 2, 3)); if (req === 'kw') return String(c.hash(rt.keyword('user', 'bar'))); if (req === 'sym') return String(c.hash(rt.symbol('ns', '😀'))); return c.prStr(rt.mapFromArray([rt.keyword(null, 'a'), 42])); } 'ok';"
+    let (ds, dm0) = bbp.vm.direct_session.DirectSession.from_script(rt_boot, "rtEntry", 134217728, 16777216, .Json)
+    assert dm0.tag == bbp.vm.direct_session.TAG_OK
+    let .Some(cljs_hashes) = eval_str(mut ds.vm, "const rt = globalThis.__lightRt; const c = rt.core; [c.hash(42), c.hash('hello'), c.hash(rt.symbol('user', 'bar')), c.hash(rt.keyword('user', 'bar'))].join('|');", 10000000) else {
+        std.sys.Stdio.eprintln("stage7y-parity: cljs_hashes failed")
+        return 1
+    }
+    out.push_str("cljs-rt-hashes\t$cljs_hashes\n")
+    let _ = ds.step("\"vec\"", 64)
+    let rv = std.text.from_utf8_slice(ds.reply_buf) catch { std.Malformed { .. } => "<malformed-utf8>" }
+    let _ = ds.step("\"map\"", 64)
+    let rm = std.text.from_utf8_slice(ds.reply_buf) catch { std.Malformed { .. } => "<malformed-utf8>" }
+    out.push_str("direct-rt-vec\t$rv\n")
+    out.push_str("direct-rt-map\t$rm\n")
+    ds.close()
+    write_stdout(out)
+}
+
+priv fn cmd_stage7y_bench() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+
+    // 1. direct-1000-calls
+    let boot_c = "function entry(x) { return (x * 3 + 1) | 0; } 'ok';"
+    let d_calls: u64 = 18446744073709551615
+    let chk_calls: i64 = 0
+    for _ in 0..5u64 {
+        let (ds, _) = bbp.vm.direct_session.DirectSession.from_script(boot_c, "entry", 67108864, 16777216, .Binary)
+        let t0 = std.sys.Clock.now()
+        let acc: i64 = 0
+        for i in 0..1000u64 {
+            let req: [u8] = [3, (i & 255).to_u8(), ((i >> 8) & 255).to_u8(), 0, 0]
+            let m = ds.step(req, 64)
+            assert m.tag == bbp.vm.direct_session.TAG_OK
+            acc += bbp.vm.value.num(ds.last_result).to_i64()
+        }
+        let dt = std.sys.Clock.now() - t0
+        if dt < d_calls { d_calls = dt }
+        chk_calls = acc
+        ds.close()
+    }
+    out.push_str("BENCH direct-1000-calls ")
+    push_ms(mut out, d_calls)
+    out.push_str(" $chk_calls\n")
+
+    // 2. direct-host-200-rt
+    let d_host: u64 = 18446744073709551615
+    let chk_host: i64 = 0
+    for _ in 0..5u64 {
+        let (ds, _) = bbp.vm.direct_session.DirectSession.from_script(direct_boot_src_7y(), "entry", 67108864, 16777216, .Json)
+        let t0 = std.sys.Clock.now()
+        let acc: i64 = 0
+        for i in 0..200u64 {
+            let req = "[\"host\",$i]"
+            let m = ds.step(req, 64)
+            assert m.tag == bbp.vm.direct_session.TAG_OK
+            acc += bbp.vm.value.num(ds.last_result).to_i64()
+        }
+        let dt = std.sys.Clock.now() - t0
+        if dt < d_host { d_host = dt }
+        chk_host = acc
+        ds.close()
+    }
+    out.push_str("BENCH direct-host-200-rt ")
+    push_ms(mut out, d_host)
+    out.push_str(" $chk_host\n")
+
+    // 3. form-ops-10k
+    let sv = bbp.vm.eval_core.SessionVm.new()
+    let kname = sv.heap.intern_str("alpha")
+    let kns = sv.heap.intern_str("user")
+    let d_form: u64 = 18446744073709551615
+    let chk_form: u32 = 0
+    for _ in 0..5u64 {
+        let t0 = std.sys.Clock.now()
+        let acc: u32 = 0
+        for i in 0..10000u64 {
+            let a = bbp.vm.compiler_intrinsics.hash_int(i.to_u32())
+            let b = bbp.vm.compiler_intrinsics.hash_named(sv.heap, kname, kns)
+            acc = bbp.vm.compiler_intrinsics.imul32(1u32, acc)
+            let mixed = bbp.vm.compiler_intrinsics.mix_collection_hash(a ^ b, 2)
+            acc = wrap_add_u32(acc, mixed)
+        }
+        let dt = std.sys.Clock.now() - t0
+        if dt < d_form { d_form = dt }
+        chk_form = acc
+    }
+    out.push_str("BENCH form-ops-10k ")
+    push_ms(mut out, d_form)
+    out.push_str(" ${chk_form.to_u64()}\n")
+
+    // 4. aot-ic-50k (monomorphic property reads via AotRuntime IC cache)
+    let rt = bbp.vm.aot_runtime.AotRuntime.new(16)
+    let o_oid = sv.heap.alloc_obj(.Plain, .Some(sv.heap.obj_proto))
+    let o_v = bbp.vm.value.object(o_oid.to_i64())
+    let _ = bbp.vm.aot_runtime.aot_set_named(mut rt, mut sv.heap, mut sv.code, o_v, "x", bbp.vm.value.number(7.0f64))
+    let _ = bbp.vm.aot_runtime.aot_get_named(mut rt, mut sv.heap, mut sv.code, 0, o_v, "x")
+    let d_ic: u64 = 18446744073709551615
+    let chk_ic: i64 = 0
+    for _ in 0..5u64 {
+        let t0 = std.sys.Clock.now()
+        let acc: i64 = 0
+        for _ in 0..50000u64 {
+            let v = bbp.vm.aot_runtime.aot_get_named(mut rt, mut sv.heap, mut sv.code, 0, o_v, "x")
+            acc += bbp.vm.value.num(v).to_i64()
+        }
+        let dt = std.sys.Clock.now() - t0
+        if dt < d_ic { d_ic = dt }
+        chk_ic = acc
+    }
+    out.push_str("BENCH aot-ic-50k ")
+    push_ms(mut out, d_ic)
+    out.push_str(" $chk_ic\n")
+
+    // 5. direct-rt-fork-eval
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let rt_boot = "globalThis.__lightRt = $rt_src; function rtEntry(req) { return globalThis.__lightRt.core.prStr(globalThis.__lightRt.vector(1, 2, 3)); } 'ok';"
+    let (base_s, bm0) = bbp.vm.direct_session.DirectSession.from_script(rt_boot, "rtEntry", 134217728, 16777216, .Json)
+    assert bm0.tag == bbp.vm.direct_session.TAG_OK
+    let mf = base_s.step("FORK 134217728", 64)
+    assert mf.tag == bbp.vm.direct_session.TAG_FORK
+    let rt_img = base_s.reply_buf.clone()
+    base_s.close()
+    out.push_str("INFO direct_rt_image_bytes=${rt_img.len()}\n")
+    let d_rt: u64 = 18446744073709551615
+    let chk_rt: u64 = 0
+    for _ in 0..5u64 {
+        let t0 = std.sys.Clock.now()
+        let sum: u64 = 0
+        for _ in 0..10u64 {
+            let (ds, _) = bbp.vm.direct_session.DirectSession.from_service_image(rt_img, "rtEntry", 134217728, 16777216, .Json)
+            let m = ds.step("\"go\"", 64)
+            assert m.tag == bbp.vm.direct_session.TAG_OK
+            sum += ds.reply_buf.len()
+            ds.close()
+        }
+        let dt = std.sys.Clock.now() - t0
+        if dt < d_rt { d_rt = dt }
+        chk_rt = sum
+    }
+    out.push_str("BENCH direct-rt-fork-eval ")
+    push_ms(mut out, d_rt)
+    out.push_str(" $chk_rt\n")
+    write_stdout(out)
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: blood_bbp_systems <stage7u-parity|stage7u-bench|stage7u-smoke|stage7v-parity|stage7v-bench|stage7v-smoke|stage7w-pure-bench|stage7y-smoke|stage7y-parity|stage7y-bench>")
+        return 2
+    }
+    let cmd = args[0]
+    provide { std.sys.Clock.Live } {
+        if cmd == "stage7u-parity" { return cmd_stage7u_parity() }
+        if cmd == "stage7u-bench" { return cmd_stage7u_bench() }
+        if cmd == "stage7u-smoke" { return cmd_stage7u_smoke() }
+        if cmd == "stage7v-parity" { return cmd_stage7v_parity() }
+        if cmd == "stage7v-bench" { return cmd_stage7v_bench() }
+        if cmd == "stage7v-smoke" { return cmd_stage7v_smoke() }
+        if cmd == "stage7w-pure-bench" { return cmd_stage7w_pure_bench() }
+        if cmd == "stage7y-smoke" { return cmd_stage7y_smoke() }
+        if cmd == "stage7y-parity" { return cmd_stage7y_parity() }
+        if cmd == "stage7y-bench" { return cmd_stage7y_bench() }
+    }
+    std.sys.Stdio.eprintln("unknown command: $cmd")
+    2
+}

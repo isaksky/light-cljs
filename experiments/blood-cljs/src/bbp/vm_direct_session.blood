@@ -1,0 +1,938 @@
+namespace bbp.vm.direct_session
+
+// Pure-Blood port of `crates/bbp-vm/src/direct_session.rs` and the zero-wire
+// bridge primitives from `src/goose/direct_bridge.rs`.
+// Supports JSON & compact binary wire codecs, zero-wire direct calls,
+// re-entrant host callbacks (with fast self-handled `objectBytes`/`collect`),
+// cooperative tick preemption, memory grant growth (`TAG_GROW`), and
+// `FORK`/`RESTORE` snapshot isolation via Stage 7U (`vm_service_image`).
+// Strictly pure (`0 needs`). All enums are flat scalars.
+
+pub const TAG_OK: i32 = 1
+pub const TAG_EXPORT: i32 = 2
+pub const TAG_ERROR: i32 = 3
+pub const TAG_HOST: i32 = 4
+pub const TAG_GROW: i32 = 5
+pub const TAG_MEMORY: i32 = 6
+pub const TAG_FAULT: i32 = 7
+pub const TAG_FORK: i32 = 8
+pub const TAG_REFUSE: i32 = 9
+pub const TAG_EXITED: i32 = -1
+
+@derive(Copy, Eq, Show)
+pub enum SessionState {
+    Ready
+    Running
+    WaitingGrow
+    WaitingHost
+    ExportContinuation
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireMode {
+    Json
+    Binary
+}
+
+@derive(Copy, Eq, Show)
+pub struct DirectReplyMeta {
+    pub tag: i32
+    pub used: i64
+    pub timed_out: bool
+}
+
+// ============================================================================
+// Wire codecs (JSON + compact binary tagged format)
+// Binary tags: 0=null, 1=false, 2=true, 3=i32le, 4=f64le, 5=str, 6=array, 7=object
+// ============================================================================
+
+pub fn encode_json(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, mut out: std.bytes.Bytes, depth: i64) -> bool {
+    if depth >= 64 { return false }
+    if bbp.vm.value.is_null(v) || bbp.vm.value.is_undefined(v) {
+        out.push_str("null")
+        return true
+    }
+    if bbp.vm.value.is_bool(v) {
+        out.push_str(if bbp.vm.value.flag(v) { "true" } else { "false" })
+        return true
+    }
+    if bbp.vm.value.is_number(v) {
+        let n = bbp.vm.value.num(v)
+        if n != n || n == std.f64.INFINITY || n == std.f64.NEG_INFINITY {
+            out.push_str("null")
+        } else {
+            out.push_str(bbp.vm.eval_core.fmt_js_number(n))
+        }
+        return true
+    }
+    if bbp.vm.value.is_string(v) {
+        light_cljs.source_map.json_string_into(mut out, h.str_as_utf8(v))
+        return true
+    }
+    if bbp.vm.value.is_object(v) {
+        let oid = bbp.vm.value.id(v).to_u64()
+        if oid >= h.objs.len() { out.push_str("null"); return true }
+        if h.objs[oid].kind is .Array {
+            out.push_byte(91) // '['
+            for i in 0..h.objs[oid].elems.len() {
+                if i > 0 { out.push_byte(44) }
+                if !encode_json(h, h.objs[oid].elems[i], mut out, depth + 1) { return false }
+            }
+            out.push_byte(93) // ']'
+            return true
+        }
+        if h.objs[oid].kind is .Plain {
+            out.push_byte(123) // '{'
+            let first = true
+            for p in h.objs[oid].props {
+                if p.sym >= 0 || !p.enumerable { continue }
+                if !first { out.push_byte(44) }
+                first = false
+                light_cljs.source_map.json_string_into(mut out, p.key)
+                out.push_byte(58) // ':'
+                if !encode_json(h, p.value, mut out, depth + 1) { return false }
+            }
+            out.push_byte(125) // '}'
+            return true
+        }
+    }
+    out.push_str("null")
+    true
+}
+
+@derive(Copy)
+priv struct JsonCursor {
+    pos: u64
+}
+
+priv fn skip_ws(src: [u8], mut c: JsonCursor) {
+    while c.pos < src.len() {
+        let b = src[c.pos]
+        if b == 32 || b == 9 || b == 10 || b == 13 { c.pos += 1 } else { break }
+    }
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else { -1 }
+}
+
+priv fn parse_json_str(src: [u8], mut c: JsonCursor) -> Option<str> {
+    if c.pos >= src.len() || src[c.pos] != 34 { return .None }
+    c.pos += 1
+    let out = std.bytes.Bytes.new()
+    while c.pos < src.len() {
+        let b = src[c.pos]
+        c.pos += 1
+        if b == 34 {
+            return try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+        }
+        if b == 92 {
+            if c.pos >= src.len() { return .None }
+            let e = src[c.pos]
+            c.pos += 1
+            match e {
+                34 => out.push_byte(34)
+                92 => out.push_byte(92)
+                47 => out.push_byte(47)
+                98 => out.push_byte(8)
+                102 => out.push_byte(12)
+                110 => out.push_byte(10)
+                114 => out.push_byte(13)
+                116 => out.push_byte(9)
+                117 => {
+                    if c.pos + 4 > src.len() { return .None }
+                    let cp: i64 = 0
+                    for _ in 0..4u64 {
+                        let hv = hex_val(src[c.pos])
+                        if hv < 0 { return .None }
+                        cp = (cp << 4) | hv
+                        c.pos += 1
+                    }
+                    if cp < 128 {
+                        out.push_byte(cp.to_u8())
+                    } else if cp < 2048 {
+                        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+                        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+                    } else {
+                        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+                        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+                        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+                    }
+                }
+                _ => return .None
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    .None
+}
+
+priv fn match_lit(src: [u8], mut c: JsonCursor, lit: [u8]) -> bool {
+    if c.pos + lit.len() > src.len() { return false }
+    for i in 0..lit.len() {
+        if src[c.pos + i] != lit[i] { return false }
+    }
+    c.pos += lit.len()
+    true
+}
+
+priv fn parse_json_val(mut h: bbp.vm.eval_core.VmHeap, src: [u8], mut c: JsonCursor, depth: i64) -> Option<bbp.vm.value.Value> {
+    if depth >= 64 { return .None }
+    skip_ws(src, mut c)
+    if c.pos >= src.len() { return .None }
+    let b = src[c.pos]
+    if b == 110 { // null
+        if match_lit(src, mut c, "null") { return .Some(bbp.vm.value.js_null()) }
+        return .None
+    }
+    if b == 116 { // true
+        if match_lit(src, mut c, "true") { return .Some(bbp.vm.value.boolean(true)) }
+        return .None
+    }
+    if b == 102 { // false
+        if match_lit(src, mut c, "false") { return .Some(bbp.vm.value.boolean(false)) }
+        return .None
+    }
+    if b == 34 { // string
+        let .Some(s) = parse_json_str(src, mut c) else { return .None }
+        return .Some(h.intern_str(s))
+    }
+    if b == 91 { // array
+        c.pos += 1
+        let aoid = h.alloc_obj(.Array, .Some(h.arr_proto))
+        skip_ws(src, mut c)
+        if c.pos < src.len() && src[c.pos] == 93 {
+            c.pos += 1
+            return .Some(bbp.vm.value.object(aoid.to_i64()))
+        }
+        loop {
+            let .Some(item) = parse_json_val(mut h, src, mut c, depth + 1) else { return .None }
+            h.objs[aoid.to_u64()].elems.push(item)
+            skip_ws(src, mut c)
+            if c.pos >= src.len() { return .None }
+            let sep = src[c.pos]
+            c.pos += 1
+            if sep == 93 { return .Some(bbp.vm.value.object(aoid.to_i64())) }
+            if sep != 44 { return .None }
+        }
+    }
+    if b == 123 { // object
+        c.pos += 1
+        let oid = h.alloc_obj(.Plain, .Some(h.obj_proto))
+        skip_ws(src, mut c)
+        if c.pos < src.len() && src[c.pos] == 125 {
+            c.pos += 1
+            return .Some(bbp.vm.value.object(oid.to_i64()))
+        }
+        loop {
+            skip_ws(src, mut c)
+            let .Some(key) = parse_json_str(src, mut c) else { return .None }
+            skip_ws(src, mut c)
+            if c.pos >= src.len() || src[c.pos] != 58 { return .None }
+            c.pos += 1
+            let .Some(val) = parse_json_val(mut h, src, mut c, depth + 1) else { return .None }
+            h.set_prop_own(oid.to_u64(), key, val)
+            skip_ws(src, mut c)
+            if c.pos >= src.len() { return .None }
+            let sep = src[c.pos]
+            c.pos += 1
+            if sep == 125 { return .Some(bbp.vm.value.object(oid.to_i64())) }
+            if sep != 44 { return .None }
+        }
+    }
+    // Number
+    let st = c.pos
+    if src[c.pos] == 45 { c.pos += 1 }
+    while c.pos < src.len() && src[c.pos] >= 48 && src[c.pos] <= 57 { c.pos += 1 }
+    if c.pos < src.len() && src[c.pos] == 46 {
+        c.pos += 1
+        while c.pos < src.len() && src[c.pos] >= 48 && src[c.pos] <= 57 { c.pos += 1 }
+    }
+    if c.pos < src.len() && (src[c.pos] == 101 || src[c.pos] == 69) {
+        c.pos += 1
+        if c.pos < src.len() && (src[c.pos] == 43 || src[c.pos] == 45) { c.pos += 1 }
+        while c.pos < src.len() && src[c.pos] >= 48 && src[c.pos] <= 57 { c.pos += 1 }
+    }
+    if c.pos == st { return .None }
+    let nb = std.bytes.Bytes.new()
+    for i in st..c.pos { nb.push_byte(src[i]) }
+    let ns = try { nb.to_str()? } catch { std.Malformed { .. } => return .None }
+    let nv = try { std.num.parse_f64(ns)? } catch { std.Malformed { .. } => return .None }
+    .Some(bbp.vm.value.number(nv))
+}
+
+pub fn decode_json(mut h: bbp.vm.eval_core.VmHeap, src: [u8]) -> Option<bbp.vm.value.Value> {
+    let c = JsonCursor { pos: 0 }
+    let .Some(v) = parse_json_val(mut h, src, mut c, 0) else { return .None }
+    skip_ws(src, mut c)
+    if c.pos != src.len() { return .None }
+    .Some(v)
+}
+
+pub fn encode_bin(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, mut out: Vec<u8>, depth: i64) -> bool {
+    if depth >= 64 { return false }
+    if bbp.vm.value.is_null(v) || bbp.vm.value.is_undefined(v) {
+        out.push(0)
+        return true
+    }
+    if bbp.vm.value.is_bool(v) {
+        out.push(if bbp.vm.value.flag(v) { 2 } else { 1 })
+        return true
+    }
+    if bbp.vm.value.is_number(v) {
+        let n = bbp.vm.value.num(v)
+        if bbp.rt.math.trunc_f64(n) == n && n >= -2147483648.0f64 && n <= 2147483647.0f64 && !(n == 0.0f64 && n.to_bits() != 0) {
+            out.push(3)
+            bbp.vm.gs_std_binary.write_u32le(mut out, n.to_i32().to_u32())
+        } else {
+            out.push(4)
+            let bits = n.to_bits()
+            bbp.vm.gs_std_binary.write_u32le(mut out, (bits & 0xffffffff).to_u32())
+            bbp.vm.gs_std_binary.write_u32le(mut out, (bits >> 32).to_u32())
+        }
+        return true
+    }
+    if bbp.vm.value.is_string(v) {
+        let bs = std.bytes.of_str(h.str_as_utf8(v))
+        out.push(5)
+        bbp.vm.gs_std_binary.write_u32le(mut out, bs.len().to_u32())
+        for b in bs { out.push(b) }
+        return true
+    }
+    if bbp.vm.value.is_object(v) {
+        let oid = bbp.vm.value.id(v).to_u64()
+        if oid >= h.objs.len() { out.push(0); return true }
+        if h.objs[oid].kind is .Array {
+            out.push(8)
+            bbp.vm.gs_std_binary.write_u32le(mut out, h.objs[oid].elems.len().to_u32())
+            for ev in h.objs[oid].elems {
+                if !encode_bin(h, ev, mut out, depth + 1) { return false }
+            }
+            return true
+        }
+        if h.objs[oid].kind is .Plain {
+            let cnt: u32 = 0
+            for p in h.objs[oid].props { if p.sym < 0 && p.enumerable { cnt += 1 } }
+            out.push(9)
+            bbp.vm.gs_std_binary.write_u32le(mut out, cnt)
+            for p in h.objs[oid].props {
+                if p.sym >= 0 || !p.enumerable { continue }
+                let kb = std.bytes.of_str(p.key)
+                bbp.vm.gs_std_binary.write_u32le(mut out, kb.len().to_u32())
+                for b in kb { out.push(b) }
+                if !encode_bin(h, p.value, mut out, depth + 1) { return false }
+            }
+            return true
+        }
+    }
+    out.push(0)
+    true
+}
+
+priv fn read_u32_cur(src: [u8], mut c: JsonCursor) -> Option<u32> {
+    if c.pos + 4 > src.len() { return .None }
+    let v = src[c.pos].to_u32()
+        | (src[c.pos + 1].to_u32() << 8)
+        | (src[c.pos + 2].to_u32() << 16)
+        | (src[c.pos + 3].to_u32() << 24)
+    c.pos += 4
+    .Some(v)
+}
+
+priv fn decode_bin_inner(mut h: bbp.vm.eval_core.VmHeap, src: [u8], mut c: JsonCursor, depth: i64) -> Option<bbp.vm.value.Value> {
+    if depth >= 64 || c.pos >= src.len() { return .None }
+    let tag = src[c.pos]
+    c.pos += 1
+    match tag {
+        0 => .Some(bbp.vm.value.js_null())
+        1 => .Some(bbp.vm.value.boolean(false))
+        2 => .Some(bbp.vm.value.boolean(true))
+        3 => {
+            let .Some(u) = read_u32_cur(src, mut c) else { return .None }
+            .Some(bbp.vm.value.number(u.to_i32().to_f64()))
+        }
+        4 => {
+            let .Some(lo) = read_u32_cur(src, mut c) else { return .None }
+            let .Some(hi) = read_u32_cur(src, mut c) else { return .None }
+            .Some(bbp.vm.value.number(std.f64.from_bits(lo.to_u64() | (hi.to_u64() << 32))))
+        }
+        5 => {
+            let .Some(ln) = read_u32_cur(src, mut c) else { return .None }
+            let n = ln.to_u64()
+            if c.pos + n > src.len() { return .None }
+            let out = std.bytes.Bytes.new()
+            for i in 0..n { out.push_byte(src[c.pos + i]) }
+            c.pos += n
+            let s = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+            .Some(h.intern_str(s))
+        }
+        6 => {
+            let .Some(ln) = read_u32_cur(src, mut c) else { return .None }
+            let n = ln.to_u64()
+            if c.pos + n * 2 > src.len() { return .None }
+            let units: Vec<u16> = Vec.with_capacity(n)
+            for i in 0..n {
+                let lo = src[c.pos + i * 2].to_u16()
+                let hi = src[c.pos + i * 2 + 1].to_u16()
+                units.push(lo | (hi << 8))
+            }
+            c.pos += n * 2
+            .Some(h.intern_u16(units))
+        }
+        8 => {
+            let .Some(cnt) = read_u32_cur(src, mut c) else { return .None }
+            let aoid = h.alloc_obj(.Array, .Some(h.arr_proto))
+            for _ in 0..cnt.to_u64() {
+                let .Some(ev) = decode_bin_inner(mut h, src, mut c, depth + 1) else { return .None }
+                h.objs[aoid.to_u64()].elems.push(ev)
+            }
+            .Some(bbp.vm.value.object(aoid.to_i64()))
+        }
+        9 => {
+            let .Some(cnt) = read_u32_cur(src, mut c) else { return .None }
+            let oid = h.alloc_obj(.Plain, .Some(h.obj_proto))
+            for _ in 0..cnt.to_u64() {
+                let .Some(klen) = read_u32_cur(src, mut c) else { return .None }
+                let kn = klen.to_u64()
+                if c.pos + kn > src.len() { return .None }
+                let kb = std.bytes.Bytes.new()
+                for i in 0..kn { kb.push_byte(src[c.pos + i]) }
+                c.pos += kn
+                let ks = try { kb.to_str()? } catch { std.Malformed { .. } => return .None }
+                let .Some(pv) = decode_bin_inner(mut h, src, mut c, depth + 1) else { return .None }
+                h.set_prop_own(oid.to_u64(), ks, pv)
+            }
+            .Some(bbp.vm.value.object(oid.to_i64()))
+        }
+        _ => .None
+    }
+}
+
+pub fn decode_bin(mut h: bbp.vm.eval_core.VmHeap, src: [u8]) -> Option<bbp.vm.value.Value> {
+    let c = JsonCursor { pos: 0 }
+    let .Some(v) = decode_bin_inner(mut h, src, mut c, 0) else { return .None }
+    if c.pos != src.len() { return .None }
+    .Some(v)
+}
+
+// ============================================================================
+// DirectSession state machine
+// ============================================================================
+
+pub struct DirectSession {
+    pub vm: bbp.vm.eval_core.SessionVm
+    pub intrinsics: bbp.vm.compiler_intrinsics.IntrinsicTable
+    pub forms: bbp.vm.form_ops.FormStore
+    pub aot: bbp.vm.aot_runtime.AotRuntime
+    pub cells: bbp.vm.cells.CellTable
+    pub entry: bbp.vm.value.Value
+    pub entry_name: str
+    pub state: SessionState
+    pub wire_mode: WireMode
+    pub limit: i64
+    pub grant: i64
+    pub stack_limit: i64
+    pub available: i64
+    pub next_collection: i64
+    pub waiting_needed: i64
+    pub last_result: bbp.vm.value.Value
+    pub reply_buf: Vec<u8>
+    pub drop_buf: Vec<u32>
+    pub pending_export_id: i64
+    pub defer_jobs: bool
+    pub skip_encode: bool
+    pub clean: bool
+    pub restored: bool
+    pub step_budget_per_tick: i64
+}
+
+priv fn approx_heap_bytes(h: bbp.vm.eval_core.VmHeap) -> i64 {
+    let obj_b = (h.objs.len() * 128).to_i64()
+    let unit_b = (h.units.len() * 2).to_i64()
+    let cap_b = (h.captures.len() * 8).to_i64()
+    let const_b = (h.consts.len() * 8).to_i64()
+    obj_b + unit_b + cap_b + const_b + h.gc_buf_bytes.to_i64()
+}
+
+priv fn set_reply_bytes(mut s: DirectSession, tag: i32, data: [u8], used: i64) -> DirectReplyMeta {
+    s.reply_buf.clear()
+    for b in data { s.reply_buf.push(b) }
+    DirectReplyMeta { tag, used, timed_out: false }
+}
+
+priv fn empty_session(limit: i64, stack_limit: i64, wire_mode: WireMode) -> DirectSession {
+    DirectSession {
+        vm: bbp.vm.eval_core.SessionVm.new()
+        intrinsics: bbp.vm.compiler_intrinsics.IntrinsicTable.new()
+        forms: bbp.vm.form_ops.FormStore.new()
+        aot: bbp.vm.aot_runtime.AotRuntime.new(256)
+        cells: bbp.vm.cells.CellTable.new()
+        entry: bbp.vm.value.js_undefined()
+        entry_name: ""
+        state: .Closed
+        wire_mode
+        limit
+        grant: limit
+        stack_limit
+        available: limit
+        next_collection: 6291456
+        waiting_needed: 0
+        last_result: bbp.vm.value.js_undefined()
+        reply_buf: []
+        drop_buf: []
+        pending_export_id: -1
+        defer_jobs: false
+        skip_encode: false
+        clean: true
+        restored: false
+        step_budget_per_tick: 8192
+    }
+}
+
+pub fn DirectSession.from_script(
+    boot_src: [u8],
+    entry_name: str,
+    limit: i64,
+    stack_limit: i64,
+    wire_mode: WireMode
+) -> (DirectSession, DirectReplyMeta) {
+    let s = empty_session(limit, stack_limit, wire_mode)
+    if limit < 1 || stack_limit < 1 {
+        let m = set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP session limits", 0)
+        return (move s, m)
+    }
+    let br = s.vm.eval_script(boot_src, 200000000)
+    if br.status != .Returned {
+        let m = set_reply_bytes(mut s, TAG_FAULT, "Boot script failed", 0)
+        return (move s, m)
+    }
+    bbp.vm.eval_core.install_host_call_builtin(mut s.vm.heap)
+    let gv = bbp.vm.value.object(s.vm.heap.global_id.to_i64())
+    let entry = s.vm.heap.get_prop(gv, entry_name)
+    if !bbp.vm.value.is_object(entry) {
+        let m = set_reply_bytes(mut s, TAG_FAULT, "Entry function missing", 0)
+        return (move s, m)
+    }
+    s.entry = entry
+    s.entry_name = entry_name.clone()
+    let used = approx_heap_bytes(s.vm.heap)
+    s.available = if limit > used { limit - used } else { 0 }
+    s.next_collection = used + 6291456
+    s.state = .Ready
+    let ok_lit: [u8] = if wire_mode is .Binary { "\u{0000}" } else { "null" }
+    let m = set_reply_bytes(mut s, TAG_OK, ok_lit, used)
+    (move s, m)
+}
+
+pub fn DirectSession.from_service_image(
+    image_bytes: [u8],
+    entry_name: str,
+    limit: i64,
+    stack_limit: i64,
+    wire_mode: WireMode
+) -> (DirectSession, DirectReplyMeta) {
+    let s = empty_session(limit, stack_limit, wire_mode)
+    if limit < 1 || stack_limit < 1 {
+        let m = set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP session limits", 0)
+        return (move s, m)
+    }
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.service_image.decode(image_bytes, mut ctrl) else {
+        let m = set_reply_bytes(mut s, TAG_FAULT, "Invalid service image", 0)
+        return (move s, m)
+    }
+    if !bbp.vm.snapshot.restore_into(snap, mut s.vm, mut ctrl) {
+        let m = set_reply_bytes(mut s, TAG_FAULT, "Service image restore failed", 0)
+        return (move s, m)
+    }
+    bbp.vm.eval_core.install_host_call_builtin(mut s.vm.heap)
+    let gv = bbp.vm.value.object(s.vm.heap.global_id.to_i64())
+    let entry = s.vm.heap.get_prop(gv, entry_name)
+    if !bbp.vm.value.is_object(entry) {
+        let m = set_reply_bytes(mut s, TAG_FAULT, "Entry function missing", 0)
+        return (move s, m)
+    }
+    s.entry = entry
+    s.entry_name = entry_name.clone()
+    let used = approx_heap_bytes(s.vm.heap)
+    s.available = if limit > used { limit - used } else { 0 }
+    s.next_collection = used + 6291456
+    s.state = .Ready
+    let ok_lit: [u8] = if wire_mode is .Binary { "\u{0000}" } else { "null" }
+    let m = set_reply_bytes(mut s, TAG_OK, ok_lit, used)
+    (move s, m)
+}
+
+priv fn encode_value_into(mut s: DirectSession, v: bbp.vm.value.Value) -> bool {
+    s.reply_buf.clear()
+    if s.wire_mode is .Binary {
+        encode_bin(s.vm.heap, v, mut s.reply_buf, 0)
+    } else {
+        let b = std.bytes.Bytes.new()
+        if !encode_json(s.vm.heap, v, mut b, 0) { return false }
+        for ch in b.view_of() { s.reply_buf.push(ch) }
+        true
+    }
+}
+
+priv fn decode_value(mut s: DirectSession, req: [u8]) -> Option<bbp.vm.value.Value> {
+    if s.wire_mode is .Binary {
+        decode_bin(mut s.vm.heap, req)
+    } else {
+        decode_json(mut s.vm.heap, req)
+    }
+}
+
+priv fn collect_session_gc(mut s: DirectSession) -> bbp.vm.reclaim.GcStats {
+    let roots: Vec<bbp.vm.value.Value> = Vec.with_capacity(s.cells.rows.len() * 2 + 3)
+    for r in s.cells.rows {
+        if r.alive {
+            roots.push(r.value)
+            roots.push(r.realized_val)
+        }
+    }
+    let idx_entry = roots.len()
+    roots.push(s.entry)
+    roots.push(s.last_result)
+    roots.push(s.vm.heap.effect_arg)
+    let stats = bbp.vm.reclaim.collect_with_roots(mut s.vm.heap, mut roots)
+    let ri: u64 = 0
+    for i in 0..s.cells.rows.len() {
+        if s.cells.rows[i].alive {
+            s.cells.rows[i].value = roots[ri]
+            s.cells.rows[i].realized_val = roots[ri + 1]
+            ri += 2
+        }
+    }
+    s.entry = roots[idx_entry]
+    s.last_result = roots[idx_entry + 1]
+    s.vm.heap.effect_arg = roots[idx_entry + 2]
+    stats
+}
+
+priv fn handle_pending_effect(mut s: DirectSession) -> Option<DirectReplyMeta> {
+    let req = s.vm.heap.effect_arg
+    // Fast self-handled host commands matching `direct_session.rs:422-442`.
+    if bbp.vm.value.is_object(req) {
+        let oid = bbp.vm.value.id(req).to_u64()
+        if oid < s.vm.heap.objs.len() && (s.vm.heap.objs[oid].kind is .Array) && s.vm.heap.objs[oid].elems.len() == 1 {
+            let tag_v = s.vm.heap.objs[oid].elems[0]
+            if bbp.vm.value.is_string(tag_v) {
+                let tag = s.vm.heap.str_as_utf8(tag_v)
+                if tag == "objectBytes" {
+                    let bytes = approx_heap_bytes(s.vm.heap)
+                    let _ = s.vm.heap.deliver_effect_reply(bbp.vm.value.number(bytes.to_f64()))
+                    return .None
+                }
+                if tag == "collect" {
+                    let _ = collect_session_gc(mut s)
+                    let _ = s.vm.heap.deliver_effect_reply(bbp.vm.value.js_null())
+                    return .None
+                }
+            }
+        }
+    }
+    s.last_result = req
+    if !s.skip_encode && !encode_value_into(mut s, req) {
+        s.state = .Closed
+        return .Some(set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP callback frame", 0))
+    }
+    s.state = .WaitingHost
+    .Some(DirectReplyMeta { tag: TAG_HOST, used: approx_heap_bytes(s.vm.heap), timed_out: false })
+}
+
+priv fn run_ticks(mut s: DirectSession, max_ticks: i64) -> DirectReplyMeta {
+    let ticks: i64 = 0
+    let budget = if max_ticks <= 0 { 1 } else { max_ticks }
+    let step_limit = s.vm.heap.steps + 50000000
+    loop {
+        let res_opt = bbp.vm.eval_core.run_eval_slice(
+            mut s.vm.heap,
+            mut s.vm.code,
+            step_limit,
+            s.step_budget_per_tick
+        )
+        let used = approx_heap_bytes(s.vm.heap)
+        if used > s.grant && used <= s.limit {
+            s.waiting_needed = used
+            s.state = .WaitingGrow
+            return DirectReplyMeta { tag: TAG_GROW, used, timed_out: false }
+        }
+        if used > s.limit {
+            s.state = .Closed
+            return set_reply_bytes(mut s, TAG_MEMORY, "JavaScript memory limit exceeded", used)
+        }
+        if s.vm.heap.effect_pending {
+            if handle_pending_effect(mut s) is .Some(meta) {
+                return meta
+            }
+            continue
+        }
+        match res_opt {
+            .Some(er) => {
+                s.vm.heap.frames.clear()
+                s.vm.heap.locals.clear()
+                s.vm.heap.operands.clear()
+                s.vm.heap.handlers.clear()
+                s.vm.heap.threw = false
+                s.vm.heap.fault = .None
+                if er.status == .Returned {
+                    s.last_result = er.value
+                    if !s.skip_encode && !encode_value_into(mut s, er.value) {
+                        s.state = .Closed
+                        return set_reply_bytes(mut s, TAG_FAULT, "Unsupported BBP service result", used)
+                    }
+                    s.available = if s.grant > used { s.grant - used } else { 0 }
+                    s.state = .Ready
+                    return DirectReplyMeta { tag: TAG_OK, used, timed_out: false }
+                }
+                if er.status == .Thrown {
+                    s.last_result = er.value
+                    s.state = .Ready
+                    let msg = bbp.vm.eval_core.to_str_utf8(s.vm.heap, er.value)
+                    return set_reply_bytes(mut s, TAG_ERROR, msg, used)
+                }
+                s.state = .Closed
+                return set_reply_bytes(mut s, TAG_FAULT, "Evaluation fault", used)
+            }
+            .None => {
+                if s.vm.heap.frames.is_empty() {
+                    let rv = if !s.vm.heap.operands.is_empty() {
+                        s.vm.heap.operands.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
+                    } else {
+                        bbp.vm.value.js_undefined()
+                    }
+                    s.last_result = rv
+                    if !s.skip_encode && !encode_value_into(mut s, rv) {
+                        s.state = .Closed
+                        return set_reply_bytes(mut s, TAG_FAULT, "Unsupported BBP service result", used)
+                    }
+                    s.available = if s.grant > used { s.grant - used } else { 0 }
+                    s.state = .Ready
+                    return DirectReplyMeta { tag: TAG_OK, used, timed_out: false }
+                }
+                ticks += 1
+                if ticks >= budget {
+                    s.state = .Running
+                    return DirectReplyMeta { tag: 0, used, timed_out: true }
+                }
+            }
+        }
+    }
+}
+
+priv fn starts_with(buf: [u8], prefix: [u8]) -> bool {
+    if buf.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if buf[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn parse_i64_bytes(buf: [u8]) -> Option<i64> {
+    let b = std.bytes.Bytes.new()
+    for ch in buf { b.push_byte(ch) }
+    let s = try { b.to_str()? } catch { std.Malformed { .. } => return .None }
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn slice_bytes(buf: [u8], start: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(buf.len() - start)
+    for i in start..buf.len() { out.push(buf[i]) }
+    move out
+}
+
+pub fn DirectSession.step(mut s: DirectSession, req: [u8], max_ticks: i64) -> DirectReplyMeta {
+    s.skip_encode = false
+    match s.state {
+        .Closed => DirectReplyMeta { tag: TAG_EXITED, used: 0, timed_out: false }
+        .Running => run_ticks(mut s, max_ticks)
+        .WaitingGrow => {
+            let .Some(offered) = parse_i64_bytes(req) else {
+                s.state = .Closed
+                return set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP heap grant", 0)
+            }
+            if offered < s.grant || offered > s.limit {
+                s.state = .Closed
+                return set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP heap grant", 0)
+            }
+            s.grant = offered
+            if s.waiting_needed > s.grant {
+                s.state = .Closed
+                return set_reply_bytes(mut s, TAG_MEMORY, "JavaScript memory limit exceeded", s.waiting_needed)
+            }
+            if s.vm.heap.effect_pending {
+                if handle_pending_effect(mut s) is .Some(meta) { return meta }
+            }
+            run_ticks(mut s, max_ticks)
+        }
+        .WaitingHost => {
+            let .Some(rv) = decode_value(mut s, req) else {
+                s.state = .Closed
+                return set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP callback reply", 0)
+            }
+            if !s.vm.heap.deliver_effect_reply(rv) {
+                s.state = .Closed
+                return set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP callback frame", 0)
+            }
+            run_ticks(mut s, max_ticks)
+        }
+        .ExportContinuation => {
+            s.state = .Ready
+            DirectReplyMeta { tag: TAG_OK, used: approx_heap_bytes(s.vm.heap), timed_out: false }
+        }
+        .Ready => {
+            if req.is_empty() {
+                s.state = .Closed
+                return set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP request frame", 0)
+            }
+            if starts_with(req, "FORK ") {
+                let cap_bytes = slice_bytes(req, 5)
+                let .Some(cap) = parse_i64_bytes(cap_bytes) else {
+                    return set_reply_bytes(mut s, TAG_REFUSE, "Invalid fork capacity", approx_heap_bytes(s.vm.heap))
+                }
+                if !s.clean || cap <= 0 {
+                    return set_reply_bytes(mut s, TAG_REFUSE, "Invalid fork boundary", approx_heap_bytes(s.vm.heap))
+                }
+                let ctrl = bbp.vm.snapshot.SnapControl.default()
+                let .Some(snap) = bbp.vm.snapshot.capture(s.vm, mut ctrl) else {
+                    return set_reply_bytes(mut s, TAG_REFUSE, "Snapshot capture failed", approx_heap_bytes(s.vm.heap))
+                }
+                let img = bbp.vm.service_image.encode(snap)
+                if img.len().to_i64() > cap {
+                    return set_reply_bytes(mut s, TAG_REFUSE, "Snapshot exceeds capacity", approx_heap_bytes(s.vm.heap))
+                }
+                s.reply_buf = move img
+                return DirectReplyMeta { tag: TAG_FORK, used: approx_heap_bytes(s.vm.heap), timed_out: false }
+            }
+            if starts_with(req, "RESTORE") {
+                if !s.clean || s.restored {
+                    s.state = .Closed
+                    return set_reply_bytes(mut s, TAG_FAULT, "Unsafe BBP restore boundary", 0)
+                }
+                let payload = slice_bytes(req, 7)
+                let ctrl = bbp.vm.snapshot.SnapControl.default()
+                let .Some(snap) = bbp.vm.service_image.decode(payload, mut ctrl) else {
+                    s.state = .Closed
+                    return set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP project snapshot", 0)
+                }
+                if !bbp.vm.snapshot.restore_into(snap, mut s.vm, mut ctrl) {
+                    s.state = .Closed
+                    return set_reply_bytes(mut s, TAG_FAULT, "Restore failed", 0)
+                }
+                bbp.vm.eval_core.install_host_call_builtin(mut s.vm.heap)
+                let gv = bbp.vm.value.object(s.vm.heap.global_id.to_i64())
+                s.entry = s.vm.heap.get_prop(gv, s.entry_name)
+                s.restored = true
+                let used = approx_heap_bytes(s.vm.heap)
+                s.available = if s.grant > used { s.grant - used } else { 0 }
+                let ok_lit: [u8] = if s.wire_mode is .Binary { "\u{0000}" } else { "null" }
+                return set_reply_bytes(mut s, TAG_OK, ok_lit, used)
+            }
+            let .Some(rv) = decode_value(mut s, req) else {
+                s.state = .Closed
+                return set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP request", 0)
+            }
+            let args: [bbp.vm.value.Value] = [rv]
+            if !bbp.vm.eval_core.start_call_frame(mut s.vm.heap, mut s.vm.code, s.vm.heap.steps + 50000000, s.entry, bbp.vm.value.js_undefined(), args) {
+                s.state = .Closed
+                return set_reply_bytes(mut s, TAG_FAULT, "Entry call failed", 0)
+            }
+            run_ticks(mut s, max_ticks)
+        }
+    }
+}
+
+pub fn DirectSession.prepare_direct(mut s: DirectSession) -> Option<bool> {
+    s.skip_encode = true
+    match s.state {
+        .Ready => {
+            s.reply_buf.clear()
+            .Some(false)
+        }
+        .WaitingHost => {
+            s.reply_buf.clear()
+            .Some(true)
+        }
+        _ => .None
+    }
+}
+
+pub fn DirectSession.run_direct(
+    mut s: DirectSession,
+    req_val: bbp.vm.value.Value,
+    is_host_reply: bool,
+    max_ticks: i64
+) -> DirectReplyMeta {
+    s.skip_encode = true
+    if is_host_reply {
+        if !s.vm.heap.deliver_effect_reply(req_val) {
+            s.state = .Closed
+            return set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP callback frame", 0)
+        }
+        return run_ticks(mut s, max_ticks)
+    }
+    let args: [bbp.vm.value.Value] = [req_val]
+    if !bbp.vm.eval_core.start_call_frame(mut s.vm.heap, mut s.vm.code, s.vm.heap.steps + 50000000, s.entry, bbp.vm.value.js_undefined(), args) {
+        s.state = .Closed
+        return set_reply_bytes(mut s, TAG_FAULT, "Entry call failed", 0)
+    }
+    run_ticks(mut s, max_ticks)
+}
+
+pub fn DirectSession.step_grow_direct(mut s: DirectSession, offered: i64, max_ticks: i64) -> DirectReplyMeta {
+    s.skip_encode = true
+    if !(s.state is .WaitingGrow) || offered < s.grant || offered > s.limit {
+        s.state = .Closed
+        return set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP grow state", 0)
+    }
+    s.grant = offered
+    if s.waiting_needed > s.grant {
+        s.state = .Closed
+        return set_reply_bytes(mut s, TAG_MEMORY, "JavaScript memory limit exceeded", s.waiting_needed)
+    }
+    if s.vm.heap.effect_pending {
+        if handle_pending_effect(mut s) is .Some(meta) { return meta }
+    }
+    run_ticks(mut s, max_ticks)
+}
+
+pub fn DirectSession.step_continue_direct(mut s: DirectSession, max_ticks: i64) -> DirectReplyMeta {
+    s.skip_encode = true
+    match s.state {
+        .Running => run_ticks(mut s, max_ticks)
+        .Closed => DirectReplyMeta { tag: TAG_EXITED, used: 0, timed_out: false }
+        _ => set_reply_bytes(mut s, TAG_FAULT, "Invalid BBP direct continue state", 0)
+    }
+}
+
+pub fn DirectSession.call_envelope(mut s: DirectSession, name: str, args: [bbp.vm.value.Value]) -> bbp.vm.value.Value {
+    let aoid = s.vm.heap.alloc_obj(.Array, .Some(s.vm.heap.arr_proto))
+    let call_s = s.vm.heap.intern_str("call")
+    let name_s = s.vm.heap.intern_str(name)
+    let args_oid = s.vm.heap.alloc_obj(.Array, .Some(s.vm.heap.arr_proto))
+    for a in args { s.vm.heap.objs[args_oid.to_u64()].elems.push(a) }
+    s.vm.heap.objs[aoid.to_u64()].elems.push(call_s)
+    s.vm.heap.objs[aoid.to_u64()].elems.push(name_s)
+    s.vm.heap.objs[aoid.to_u64()].elems.push(bbp.vm.value.object(args_oid.to_i64()))
+    bbp.vm.value.object(aoid.to_i64())
+}
+
+pub fn DirectSession.heap_used_bytes(s: DirectSession) -> i64 { approx_heap_bytes(s.vm.heap) }
+pub fn DirectSession.is_closed(s: DirectSession) -> bool { s.state is .Closed }
+pub fn DirectSession.is_export_continuation(s: DirectSession) -> bool { s.state is .ExportContinuation }
+pub fn DirectSession.set_defer_jobs(mut s: DirectSession, defer: bool) { s.defer_jobs = defer }
+pub fn DirectSession.clear_drops(mut s: DirectSession) { s.drop_buf.clear() }
+pub fn DirectSession.collect_gc(mut s: DirectSession) -> bbp.vm.reclaim.GcStats {
+    collect_session_gc(mut s)
+}
+pub fn DirectSession.close(mut s: DirectSession) {
+    s.state = .Closed
+    s.reply_buf.clear()
+    s.drop_buf.clear()
+}

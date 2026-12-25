@@ -1293,6 +1293,7 @@ priv fn alloc_ta_backing(mut h: bbp.vm.eval_core.VmHeap, elem_kind: u8, length: 
     let buf: Vec<u8> = Vec.with_capacity(blen)
     for _ in 0..blen { buf.push(0) }
     let bidx = h.buffers.len().to_u32()
+    h.gc_buf_bytes += blen
     h.buffers.push(move buf)
     let buf_oid = h.alloc_obj(.JsArrayBuffer, .Some(h.ab_proto))
     h.objs[buf_oid.to_u64()].func_id = bidx
@@ -1590,6 +1591,7 @@ pub fn call_builtin(
             h.map_entries.push([])
             let oid = h.alloc_obj(.JsMap, .Some(h.map_proto))
             h.objs[oid.to_u64()].func_id = mid
+            h.objs[oid.to_u64()].cell_immutable = bid == B_WEAK_MAP
             if !bbp.vm.value.is_undefined(a0) && !bbp.vm.value.is_null(a0) {
                 let pairs = arr_copy_elems(h, a0)
                 for pair in pairs {
@@ -1611,6 +1613,7 @@ pub fn call_builtin(
             h.map_entries.push([])
             let oid = h.alloc_obj(.JsSet, .Some(h.set_proto))
             h.objs[oid.to_u64()].func_id = mid
+            h.objs[oid.to_u64()].cell_immutable = bid == B_WEAK_SET
             if !bbp.vm.value.is_undefined(a0) && !bbp.vm.value.is_null(a0) {
                 let items = arr_copy_elems(h, a0)
                 for it in items {
@@ -3403,6 +3406,7 @@ pub fn call_builtin(
             let buf: Vec<u8> = Vec.with_capacity(len)
             for _ in 0..len { buf.push(0) }
             let bidx = h.buffers.len().to_u32()
+            h.gc_buf_bytes += len
             h.buffers.push(move buf)
             let oid = h.alloc_obj(.JsArrayBuffer, .Some(h.ab_proto))
             h.objs[oid.to_u64()].func_id = bidx
@@ -4126,6 +4130,11 @@ pub fn call_builtin(
             bbp.vm.value.object(it_id.to_i64())
         }
 
+        900 => {
+            h.effect_pending = true
+            h.effect_arg = if args.len() > 0 { args[0] } else { bbp.vm.value.js_undefined() }
+            bbp.vm.value.js_undefined()
+        }
         _ => bbp.vm.value.js_undefined()
     }
 }

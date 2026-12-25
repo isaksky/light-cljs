@@ -1,0 +1,178 @@
+namespace bbp.vm.cells
+
+// GC-safe cell/reference handle layer mirroring `crates/bbp-vm/src/cells.rs`.
+// Holds pinned Atom, Volatile, and Delay references whose values are traced
+// and relocated across `bbp.vm.reclaim.collect_with_roots`.
+
+@derive(Copy, Eq, Show)
+pub enum CellFlavor {
+    Atom
+    Volatile
+    Delay
+}
+
+@derive(Copy, Eq, Show)
+pub enum DelayState {
+    Pending
+    Realized
+    Failed
+}
+
+// 40 bytes (<= 64 B) flat POD record.
+@derive(Copy, Eq)
+pub struct CellRow {
+    pub cell_id: u32
+    pub flavor: CellFlavor
+    pub delay_state: DelayState
+    pub alive: bool
+    pub value: bbp.vm.value.Value
+    pub realized_val: bbp.vm.value.Value
+}
+
+pub struct CellTable {
+    pub rows: Vec<CellRow>
+    pub free_list: Vec<u32>
+}
+
+pub fn CellTable.new() -> CellTable {
+    CellTable {
+        rows: []
+        free_list: []
+    }
+}
+
+priv fn alloc_slot(mut t: CellTable, flavor: CellFlavor, val: bbp.vm.value.Value) -> u32 {
+    if !t.free_list.is_empty() {
+        let id = t.free_list.pop() catch { std.NotFound { .. } => 0 }
+        t.rows[id.to_u64()] = CellRow {
+            cell_id: id
+            flavor
+            delay_state: .Pending
+            alive: true
+            value: val
+            realized_val: bbp.vm.value.js_undefined()
+        }
+        return id
+    }
+    let id = t.rows.len().to_u32()
+    t.rows.push(CellRow {
+        cell_id: id
+        flavor
+        delay_state: .Pending
+        alive: true
+        value: val
+        realized_val: bbp.vm.value.js_undefined()
+    })
+    id
+}
+
+pub fn CellTable.alloc_atom(mut t: CellTable, init: bbp.vm.value.Value) -> u32 {
+    alloc_slot(mut t, .Atom, init)
+}
+
+pub fn CellTable.alloc_volatile(mut t: CellTable, init: bbp.vm.value.Value) -> u32 {
+    alloc_slot(mut t, .Volatile, init)
+}
+
+pub fn CellTable.alloc_delay(mut t: CellTable, producer: bbp.vm.value.Value) -> u32 {
+    alloc_slot(mut t, .Delay, producer)
+}
+
+pub fn CellTable.deref(t: CellTable, id: u32) -> Option<bbp.vm.value.Value> {
+    let idx = id.to_u64()
+    if idx >= t.rows.len() || !t.rows[idx].alive { return .None }
+    let r = t.rows[idx]
+    if r.flavor is .Delay {
+        if r.delay_state is .Realized { return .Some(r.realized_val) }
+        return .None
+    }
+    .Some(r.value)
+}
+
+pub fn CellTable.reset(mut t: CellTable, id: u32, next: bbp.vm.value.Value) -> Option<bbp.vm.value.Value> {
+    let idx = id.to_u64()
+    if idx >= t.rows.len() || !t.rows[idx].alive { return .None }
+    if t.rows[idx].flavor is .Delay { return .None }
+    t.rows[idx].value = next
+    .Some(next)
+}
+
+pub fn CellTable.reset_vals(mut t: CellTable, id: u32, next: bbp.vm.value.Value) -> Option<(bbp.vm.value.Value, bbp.vm.value.Value)> {
+    let idx = id.to_u64()
+    if idx >= t.rows.len() || !t.rows[idx].alive { return .None }
+    if !(t.rows[idx].flavor is .Atom) { return .None }
+    let old = t.rows[idx].value
+    t.rows[idx].value = next
+    .Some((old, next))
+}
+
+pub fn CellTable.compare_and_set(
+    mut t: CellTable,
+    h: bbp.vm.eval_core.VmHeap,
+    id: u32,
+    expected: bbp.vm.value.Value,
+    next: bbp.vm.value.Value
+) -> bool {
+    let idx = id.to_u64()
+    if idx >= t.rows.len() || !t.rows[idx].alive { return false }
+    if !(t.rows[idx].flavor is .Atom) { return false }
+    if !bbp.vm.eval_core.same_value(h, t.rows[idx].value, expected) {
+        return false
+    }
+    t.rows[idx].value = next
+    true
+}
+
+pub fn CellTable.settle_delay(mut t: CellTable, id: u32, val: bbp.vm.value.Value, outcome: DelayState) -> bool {
+    let idx = id.to_u64()
+    if idx >= t.rows.len() || !t.rows[idx].alive { return false }
+    if !(t.rows[idx].flavor is .Delay) || !(t.rows[idx].delay_state is .Pending) { return false }
+    if outcome is .Pending { return false }
+    t.rows[idx].delay_state = outcome
+    t.rows[idx].realized_val = val
+    t.rows[idx].value = bbp.vm.value.js_undefined()
+    true
+}
+
+pub fn CellTable.delay_realized(t: CellTable, id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= t.rows.len() || !t.rows[idx].alive { return false }
+    (t.rows[idx].flavor is .Delay) && !(t.rows[idx].delay_state is .Pending)
+}
+
+pub fn CellTable.release(mut t: CellTable, id: u32) {
+    let idx = id.to_u64()
+    if idx >= t.rows.len() || !t.rows[idx].alive { return }
+    t.rows[idx].alive = false
+    t.rows[idx].value = bbp.vm.value.js_undefined()
+    t.rows[idx].realized_val = bbp.vm.value.js_undefined()
+    t.free_list.push(id)
+}
+
+pub fn CellTable.live_count(t: CellTable) -> u64 {
+    let n: u64 = 0
+    for r in t.rows {
+        if r.alive { n += 1 }
+    }
+    n
+}
+
+pub fn collect_with_cells(mut h: bbp.vm.eval_core.VmHeap, mut t: CellTable) -> bbp.vm.reclaim.GcStats {
+    let roots: Vec<bbp.vm.value.Value> = Vec.with_capacity(t.rows.len() * 2)
+    for r in t.rows {
+        if r.alive {
+            roots.push(r.value)
+            roots.push(r.realized_val)
+        }
+    }
+    let stats = bbp.vm.reclaim.collect_with_roots(mut h, mut roots)
+    let ri: u64 = 0
+    for i in 0..t.rows.len() {
+        if t.rows[i].alive {
+            t.rows[i].value = roots[ri]
+            t.rows[i].realized_val = roots[ri + 1]
+            ri += 2
+        }
+    }
+    stats
+}
