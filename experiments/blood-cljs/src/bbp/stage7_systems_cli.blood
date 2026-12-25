@@ -1,0 +1,428 @@
+namespace light_cljs.bbp.stage7_systems_cli
+
+// Dedicated CLI driver for Stage 7U+ BBP systems layers.
+// Build via:
+//   cd experiments/blood-cljs && blood build light_cljs.bbp.stage7_systems_cli.main -o target/blood_bbp_systems
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn js_fixture_boot() -> str {
+    r"
+        globalThis.count = 10;
+        const makeCounter = (n) => ({
+            inc() { let cur = n; n = cur + 1; return cur; },
+            get() { return n; }
+        });
+        globalThis.ctr = makeCounter(5);
+        globalThis.dense = [1, 2, 3];
+        const sp = [];
+        sp[0] = 'a';
+        sp[3] = 'd';
+        globalThis.sparse = sp;
+        const acc = { _x: 7 };
+        Object.defineProperty(acc, 'x', {
+            get() { return this._x; },
+            set(v) { this._x = v * 2; },
+            enumerable: true,
+            configurable: true
+        });
+        globalThis.acc = acc;
+        globalThis.frz = Object.freeze({ k: 42 });
+        globalThis.sld = Object.seal({ m: 1 });
+        globalThis.mp = new Map([['a', 1]]);
+        globalThis.st = new Set([10]);
+        globalThis.dt = new Date(1700000000000);
+        globalThis.re = /a/g;
+        globalThis.re.lastIndex = 1;
+        function add(a, b) { return this.base + a + b; }
+        globalThis.bfn = add.bind({ base: 100 }, 20);
+        globalThis.big = 9007199254740993n;
+        globalThis.sym = Symbol.for('bbp.snap.sym');
+        globalThis.genFn = function*() { let i = 1; yield i; i += 10; yield i; return i + 1; };
+        globalThis.dynAdd = new Function('a', 'b', 'return a + b');
+        'ready';
+    "
+}
+
+priv fn js_fixture_check() -> str {
+    r"
+        const g = globalThis.genFn();
+        [
+            globalThis.count,
+            globalThis.ctr.get(),
+            globalThis.dense.length,
+            globalThis.sparse.length,
+            globalThis.sparse[3],
+            globalThis.acc.x,
+            Object.isFrozen(globalThis.frz),
+            Object.isSealed(globalThis.sld),
+            globalThis.sld.m,
+            globalThis.mp.size,
+            globalThis.st.size,
+            globalThis.dt.getTime(),
+            globalThis.re.lastIndex,
+            globalThis.bfn(3),
+            (globalThis.big + 1n).toString(),
+            Symbol.keyFor(globalThis.sym),
+            g.next().value,
+            g.next().value,
+            globalThis.dynAdd(6, 7)
+        ].join('|');
+    "
+}
+
+priv fn js_fixture_mutate() -> str {
+    r"
+        globalThis.count = 999;
+        globalThis.ctr.inc();
+        globalThis.dense.push(4, 5);
+        globalThis.acc.x = 25;
+        globalThis.sld.m = 8;
+        globalThis.mp.set('b', 2);
+        globalThis.st.add(20);
+        globalThis.dt = new Date(1700000005000);
+        [
+            globalThis.count,
+            globalThis.ctr.get(),
+            globalThis.dense.length,
+            globalThis.acc.x,
+            globalThis.sld.m,
+            globalThis.mp.size,
+            globalThis.st.size,
+            globalThis.dt.getTime()
+        ].join('|');
+    "
+}
+
+priv fn rt_check_js() -> str {
+    r"
+        const rt = globalThis.__lightRt;
+        const c = rt.core;
+        const hm = rt.mapFromArray([rt.keyword(null, 'a'), 42]);
+        [
+            c.prStr(rt.vector(1, 2, 3)),
+            typeof c.hash(3.14),
+            JSON.stringify(c.cljToJs(hm)),
+            c.prStr(c.reSeq(/\d+/, 'a1b22c333'))
+        ].join('|');
+    "
+}
+
+priv fn rt_mutate_js() -> str {
+    r"
+        const rt = globalThis.__lightRt;
+        const c = rt.core;
+        if (!globalThis.__snapAtom) { globalThis.__snapAtom = c.atom(10); }
+        c.swap(globalThis.__snapAtom, x => x + 7);
+        String(c.deref(globalThis.__snapAtom));
+    "
+}
+
+priv fn eval_str(mut s: bbp.vm.eval_core.SessionVm, src: str, limit: i64) -> Option<str> {
+    let r = s.eval_script(src, limit)
+    if r.status != .Returned { return .None }
+    .Some(s.heap.str_as_utf8(r.value))
+}
+
+priv fn cmd_stage7u_parity() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let boot = js_fixture_boot()
+    let check = js_fixture_check()
+    let mutate = js_fixture_mutate()
+
+    // 1. Fresh JS VM baseline
+    let fresh_js = bbp.vm.eval_core.SessionVm.new()
+    if eval_str(mut fresh_js, boot, 20000000) is .None {
+        std.sys.Stdio.eprintln("js fresh boot failed")
+        return 1
+    }
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(js_snap) = bbp.vm.snapshot.capture(fresh_js, mut ctrl) else {
+        std.sys.Stdio.eprintln("js capture failed: ${ctrl.error}")
+        return 1
+    }
+    let js_img = bbp.vm.service_image.encode(js_snap)
+    let .Some(js_fresh_val) = eval_str(mut fresh_js, check, 10000000) else {
+        std.sys.Stdio.eprintln("js fresh check failed")
+        return 1
+    }
+    let fc1 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(js_fa) = bbp.vm.snapshot.fork(js_snap, mut fc1) else { return 1 }
+    let fc2 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(js_fb) = bbp.vm.service_image.install_image(js_img, mut fc2) else { return 1 }
+    let .Some(js_mut_a) = eval_str(mut js_fa, mutate, 10000000) else { return 1 }
+    let .Some(js_chk_b) = eval_str(mut js_fb, check, 10000000) else { return 1 }
+    let rc = bbp.vm.snapshot.SnapControl.default()
+    if !bbp.vm.snapshot.restore_into(js_snap, mut js_fa, mut rc) { return 1 }
+    let .Some(js_restored) = eval_str(mut js_fa, check, 10000000) else { return 1 }
+    assert js_fresh_val == js_chk_b && js_fresh_val == js_restored
+
+    out.push_str("js-check\t$js_fresh_val\n")
+    out.push_str("js-mutate-a\t$js_mut_a\n")
+    out.push_str("js-isolated-b\t$js_chk_b\n")
+    out.push_str("js-restored-a\t$js_restored\n")
+
+    // 2. Full 929 KB dev_runtime_source()
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let rt_boot = "globalThis.__lightRt = $rt_src; 'ok';"
+    let rt_vm = bbp.vm.eval_core.SessionVm.new()
+    if eval_str(mut rt_vm, rt_boot, 200000000) is .None {
+        std.sys.Stdio.eprintln("rt boot failed")
+        return 1
+    }
+    let rt_ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(rt_snap) = bbp.vm.snapshot.capture(rt_vm, mut rt_ctrl) else {
+        std.sys.Stdio.eprintln("rt capture failed: ${rt_ctrl.error}")
+        return 1
+    }
+    let rt_img = bbp.vm.service_image.encode(rt_snap)
+    let rfc1 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(rt_fa) = bbp.vm.snapshot.fork(rt_snap, mut rfc1) else { return 1 }
+    let rfc2 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(rt_fb) = bbp.vm.service_image.install_image(rt_img, mut rfc2) else { return 1 }
+    let .Some(rt_fresh_val) = eval_str(mut rt_vm, rt_check_js(), 10000000) else { return 1 }
+    let .Some(rt_chk_a) = eval_str(mut rt_fa, rt_check_js(), 10000000) else { return 1 }
+    let .Some(rt_chk_b) = eval_str(mut rt_fb, rt_check_js(), 10000000) else { return 1 }
+    let .Some(rt_mut_a) = eval_str(mut rt_fa, rt_mutate_js(), 10000000) else { return 1 }
+    let .Some(rt_mut_b) = eval_str(mut rt_fb, rt_mutate_js(), 10000000) else { return 1 }
+    let rrc = bbp.vm.snapshot.SnapControl.default()
+    if !bbp.vm.snapshot.restore_into(rt_snap, mut rt_fa, mut rrc) { return 1 }
+    let .Some(rt_after_rst) = eval_str(mut rt_fa, rt_mutate_js(), 10000000) else { return 1 }
+    assert rt_fresh_val == rt_chk_a && rt_fresh_val == rt_chk_b
+    assert rt_mut_a == "17" && rt_mut_b == "17" && rt_after_rst == "17"
+
+    out.push_str("rt-check\t$rt_fresh_val\n")
+    out.push_str("rt-fork-a\t$rt_chk_a\n")
+    out.push_str("rt-img-b\t$rt_chk_b\n")
+    out.push_str("rt-atom-a\t$rt_mut_a\n")
+    out.push_str("rt-atom-b\t$rt_mut_b\n")
+    out.push_str("rt-atom-restored\t$rt_after_rst\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7u_bench() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let boot = js_fixture_boot()
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let rt_boot = "globalThis.__lightRt = $rt_src; 'ok';"
+
+    // Warmup + capture JS snapshot
+    let js_vm = bbp.vm.eval_core.SessionVm.new()
+    if eval_str(mut js_vm, boot, 20000000) is .None { return 1 }
+    let jc = bbp.vm.snapshot.SnapControl.default()
+    let .Some(js_snap) = bbp.vm.snapshot.capture(js_vm, mut jc) else { return 1 }
+
+    // js-cold-boot (10 iters)
+    let js_cold_sum: u64 = 0
+    let t0 = std.sys.Clock.now()
+    for _ in 0..10u64 {
+        let v = bbp.vm.eval_core.SessionVm.new()
+        let r = v.eval_script(boot, 20000000)
+        assert r.status == .Returned
+        js_cold_sum += v.heap.objs.len()
+    }
+    let d_js_cold = std.sys.Clock.now() - t0
+
+    // js-snap-fork (100 iters)
+    let js_fork_sum: u64 = 0
+    let t1 = std.sys.Clock.now()
+    for _ in 0..100u64 {
+        let fc = bbp.vm.snapshot.SnapControl.default()
+        let .Some(v) = bbp.vm.snapshot.fork(js_snap, mut fc) else { return 1 }
+        js_fork_sum += v.heap.objs.len()
+    }
+    let d_js_fork = std.sys.Clock.now() - t1
+
+    // Boot full 929 KB DEV_RUNTIME
+    let rt_vm = bbp.vm.eval_core.SessionVm.new()
+    if eval_str(mut rt_vm, rt_boot, 200000000) is .None { return 1 }
+    let rtc = bbp.vm.snapshot.SnapControl.default()
+    let .Some(rt_snap) = bbp.vm.snapshot.capture(rt_vm, mut rtc) else { return 1 }
+    let rt_st = bbp.vm.snapshot.stats(rt_snap)
+    let rt_img = bbp.vm.service_image.encode(rt_snap)
+
+    // Warmup fork + restore + install
+    let wfc = bbp.vm.snapshot.SnapControl.default()
+    let .Some(wvm) = bbp.vm.snapshot.fork(rt_snap, mut wfc) else { return 1 }
+    let wrc = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.snapshot.restore_into(rt_snap, mut wvm, mut wrc)
+    let wic = bbp.vm.snapshot.SnapControl.default()
+    let .Some(wim) = bbp.vm.service_image.install_image(rt_img, mut wic) else { return 1 }
+    assert wim.heap.objs.len() == rt_st.objs
+
+    // rt-cold-boot (3 iters)
+    let rt_cold_sum: u64 = 0
+    let t2 = std.sys.Clock.now()
+    for _ in 0..3u64 {
+        let v = bbp.vm.eval_core.SessionVm.new()
+        let r = v.eval_script(rt_boot, 200000000)
+        assert r.status == .Returned
+        let r2 = v.eval_script("globalThis.__lightRt.core.prStr(globalThis.__lightRt.vector(1,2,3));", 10000000)
+        assert r2.status == .Returned
+        rt_cold_sum += v.heap.str_len(r2.value)
+    }
+    let d_rt_cold = std.sys.Clock.now() - t2
+
+    // rt-snap-capture (5 iters)
+    let rt_cap_sum: u64 = 0
+    let t3 = std.sys.Clock.now()
+    for _ in 0..5u64 {
+        let cc = bbp.vm.snapshot.SnapControl.default()
+        let .Some(sn) = bbp.vm.snapshot.capture(rt_vm, mut cc) else { return 1 }
+        rt_cap_sum += sn.objs.len()
+    }
+    let d_rt_cap = std.sys.Clock.now() - t3
+
+    // rt-snap-fork (20 iters) + breakdown
+    let rt_fork_sum: u64 = 0
+    let sum_code_ns: u64 = 0
+    let sum_objs_ns: u64 = 0
+    let sum_heap_ns: u64 = 0
+    let t4 = std.sys.Clock.now()
+    for _ in 0..20u64 {
+        let fc = bbp.vm.snapshot.SnapControl.default()
+        let .Some((v, cns, ons, hns)) = bbp.vm.snapshot.fork_timed(rt_snap, mut fc) else { return 1 }
+        sum_code_ns += cns
+        sum_objs_ns += ons
+        sum_heap_ns += hns
+        let r2 = v.eval_script("globalThis.__lightRt.core.prStr(globalThis.__lightRt.vector(1,2,3));", 10000000)
+        assert r2.status == .Returned
+        rt_fork_sum += v.heap.str_len(r2.value)
+    }
+    let d_rt_fork_eval = std.sys.Clock.now() - t4
+
+    // Pure rt-snap-fork (20 iters, no eval)
+    let rt_pure_sum: u64 = 0
+    let t4b = std.sys.Clock.now()
+    for _ in 0..20u64 {
+        let fc = bbp.vm.snapshot.SnapControl.default()
+        let .Some(v) = bbp.vm.snapshot.fork(rt_snap, mut fc) else { return 1 }
+        rt_pure_sum += v.heap.objs.len()
+    }
+    let d_rt_pure = std.sys.Clock.now() - t4b
+
+    // rt-snap-restore (20 iters)
+    let rt_rst_sum: u64 = 0
+    let t5 = std.sys.Clock.now()
+    for _ in 0..20u64 {
+        let rc = bbp.vm.snapshot.SnapControl.default()
+        assert bbp.vm.snapshot.restore_into(rt_snap, mut wvm, mut rc)
+        rt_rst_sum += wvm.heap.objs.len()
+    }
+    let d_rt_rst = std.sys.Clock.now() - t5
+
+    // rt-img-install (5 iters)
+    let rt_img_sum: u64 = 0
+    let t6 = std.sys.Clock.now()
+    for _ in 0..5u64 {
+        let ic = bbp.vm.snapshot.SnapControl.default()
+        let .Some(v) = bbp.vm.service_image.install_image(rt_img, mut ic) else { return 1 }
+        let r2 = v.eval_script("globalThis.__lightRt.core.prStr(globalThis.__lightRt.vector(1,2,3));", 10000000)
+        assert r2.status == .Returned
+        rt_img_sum += v.heap.str_len(r2.value)
+    }
+    let d_rt_img = std.sys.Clock.now() - t6
+
+    out.push_str("INFO objs=${rt_st.objs} props=${rt_st.props} elems=${rt_st.elems} strings=${rt_st.strings} units=${rt_st.units} consts=${rt_st.consts} captures=${rt_st.captures} fns=${rt_st.functions} ins=${rt_st.ins} footprint_bytes=${rt_st.footprint_bytes} image_bytes=${rt_img.len()}\n")
+    out.push_str("INFO rt_fork_per_iter code_ms=")
+    push_ms(mut out, sum_code_ns / 20)
+    out.push_str(" objs_ms=")
+    push_ms(mut out, sum_objs_ns / 20)
+    out.push_str(" heap_pod_ms=")
+    push_ms(mut out, sum_heap_ns / 20)
+    out.push_str(" pure_fork_ms=")
+    push_ms(mut out, d_rt_pure / 20)
+    out.push_str(" fork_plus_eval_ms=")
+    push_ms(mut out, d_rt_fork_eval / 20)
+    out.push_str(" restore_ms=")
+    push_ms(mut out, d_rt_rst / 20)
+    out.push_byte('\n')
+
+    out.push_str("BENCH js-cold-boot ")
+    push_ms(mut out, d_js_cold)
+    out.push_str(" ${js_cold_sum}\n")
+    out.push_str("BENCH js-snap-fork ")
+    push_ms(mut out, d_js_fork)
+    out.push_str(" ${js_fork_sum}\n")
+    out.push_str("BENCH rt-cold-boot ")
+    push_ms(mut out, d_rt_cold)
+    out.push_str(" ${rt_cold_sum}\n")
+    out.push_str("BENCH rt-snap-capture ")
+    push_ms(mut out, d_rt_cap)
+    out.push_str(" ${rt_cap_sum}\n")
+    out.push_str("BENCH rt-snap-fork ")
+    push_ms(mut out, d_rt_fork_eval)
+    out.push_str(" ${rt_fork_sum}\n")
+    out.push_str("BENCH rt-snap-fork-pure ")
+    push_ms(mut out, d_rt_pure)
+    out.push_str(" ${rt_pure_sum}\n")
+    out.push_str("BENCH rt-snap-restore ")
+    push_ms(mut out, d_rt_rst)
+    out.push_str(" ${rt_rst_sum}\n")
+    out.push_str("BENCH rt-img-install ")
+    push_ms(mut out, d_rt_img)
+    out.push_str(" ${rt_img_sum}\n")
+    write_stdout(out)
+}
+
+priv fn cmd_stage7u_smoke() -> u8 needs { std.sys.Stdio } {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let r = s.eval_script("globalThis.v = 123; 'smoke';", 1000000)
+    if r.status != .Returned { return 1 }
+    let opts = bbp.vm.snapshot.SnapOptions { include_debug_code: true, checkpoint: 7 }
+    let c1 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture_with_options(s, opts, mut c1) else { return 1 }
+    let st = bbp.vm.snapshot.stats(snap)
+    assert st.objs > 0 && st.footprint_bytes > 0 && snap.header.checkpoint == 7
+    let img = bbp.vm.service_image.encode(snap)
+    let c2 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(dec) = bbp.vm.service_image.decode(img, mut c2) else { return 1 }
+    assert dec.validated && dec.source_bytes.len() == snap.source_bytes.len()
+    let c3 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(frz) = bbp.vm.service_image.freeze_js("globalThis.k = 9; 'ok';", 1000000, mut c3) else { return 1 }
+    let c4 = bbp.vm.snapshot.SnapControl.default()
+    let .Some(vm2) = bbp.vm.service_image.install_image(frz, mut c4) else { return 1 }
+    let r2 = vm2.eval_script("globalThis.k * 2;", 1000000)
+    assert r2.status == .Returned && bbp.vm.value.num(r2.value).to_i64() == 18
+    // Exercise validate failure path
+    dec.header.version = 1
+    let c5 = bbp.vm.snapshot.SnapControl.default()
+    assert !bbp.vm.snapshot.validate(dec, mut c5) && c5.error == .Version
+    let out = std.bytes.Bytes.new()
+    out.push_str("stage7u-smoke ok objs=${st.objs} bytes=${st.footprint_bytes} img=${img.len()}\n")
+    write_stdout(out)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: blood_bbp_systems <stage7u-parity|stage7u-bench|stage7u-smoke>")
+        return 2
+    }
+    let cmd = args[0]
+    provide { std.sys.Clock.Live } {
+        if cmd == "stage7u-parity" { return cmd_stage7u_parity() }
+        if cmd == "stage7u-bench" { return cmd_stage7u_bench() }
+        if cmd == "stage7u-smoke" { return cmd_stage7u_smoke() }
+    }
+    std.sys.Stdio.eprintln("unknown command: $cmd")
+    2
+}

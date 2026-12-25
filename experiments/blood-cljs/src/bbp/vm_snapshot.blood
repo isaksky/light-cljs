@@ -1,0 +1,1480 @@
+namespace bbp.vm.snapshot
+
+// Validated heap+code snapshot capture, fast sub-ms fork, and in-place restore
+// for `bbp.vm.eval_core.SessionVm` / `VmHeap`.
+// Mirrors `crates/bbp-vm/src/snapshot.rs` (version 20) with flat scalar enums
+// and cache-line packed POD records (`SnapObj` <= 64 B) for single-memcpy fork.
+
+pub const SNAPSHOT_VERSION: i64 = 20
+pub const DEFAULT_BYTE_LIMIT: u64 = 67108864
+pub const DEFAULT_WORK_LIMIT: u64 = 10000000
+
+@derive(Copy, Eq, Show)
+pub enum SnapError {
+    None
+    Boundary
+    Version
+    Identity
+    Length
+    Link
+    Code
+    Unsupported
+    Bytes
+    Work
+    Destination
+    Checksum
+}
+
+@derive(Copy, Eq)
+pub struct SnapOptions {
+    pub include_debug_code: bool
+    pub checkpoint: i64
+}
+
+pub fn SnapOptions.default() -> SnapOptions {
+    SnapOptions {
+        include_debug_code: false
+        checkpoint: 0
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SnapControl {
+    pub bytes_limit: u64
+    pub work_limit: u64
+    pub visited: u64
+    pub error: SnapError
+    pub snapshot_bytes: u64
+    pub copied_bytes: u64
+}
+
+pub fn SnapControl.default() -> SnapControl {
+    SnapControl {
+        bytes_limit: DEFAULT_BYTE_LIMIT
+        work_limit: DEFAULT_WORK_LIMIT
+        visited: 0
+        error: .None
+        snapshot_bytes: 0
+        copied_bytes: 0
+    }
+}
+
+@derive(Eq)
+pub struct SnapHeader {
+    pub version: i64
+    pub checkpoint: i64
+    pub include_debug_code: bool
+    pub code_valid: bool
+    pub code_decoded: i64
+    pub code_aot_enabled: bool
+    pub obj_count: u64
+    pub elem_count: u64
+    pub prop_count: u64
+    pub priv_prop_count: u64
+    pub string_count: u64
+    pub unit_count: u64
+    pub const_count: u64
+    pub capture_count: u64
+    pub fn_count: u64
+    pub ins_count: u64
+    pub code_unit_count: u64
+    pub child_count: u64
+    pub site_count: u64
+    pub site_src_count: u64
+    pub site_rec_count: u64
+    pub prng_state: u64
+    pub clock_ms_bits: u64
+    pub steps: i64
+    pub microtask_head: u64
+    pub global_id: u32
+    pub obj_proto: u32
+    pub arr_proto: u32
+    pub fn_proto: u32
+    pub str_proto: u32
+    pub num_proto: u32
+    pub bool_proto: u32
+    pub sym_proto: u32
+    pub map_proto: u32
+    pub set_proto: u32
+    pub date_proto: u32
+    pub regexp_proto: u32
+    pub bigint_proto: u32
+    pub ab_proto: u32
+    pub dv_proto: u32
+    pub promise_proto: u32
+    pub gen_proto: u32
+    pub async_iter_proto: u32
+    pub async_gen_proto: u32
+    pub ta_proto: u32
+    pub err_proto: u32
+    pub type_err_proto: u32
+    pub range_err_proto: u32
+    pub syntax_err_proto: u32
+    pub ref_err_proto: u32
+    pub uri_err_proto: u32
+    pub eval_err_proto: u32
+    pub eval_fn_oid: u32
+}
+
+// 56 bytes (<= 64 B) packed POD record for bulk `Vec.append_copy`.
+@derive(Copy, Eq)
+pub struct SnapObj {
+    pub kind: bbp.vm.eval_core.ObjKind
+    pub flags: u8
+    pub proto: u32
+    pub func_id: u32
+    pub captures_start: u32
+    pub captures_len: u32
+    pub iter_idx: u32
+    pub elems_start: u32
+    pub elems_len: u32
+    pub props_start: u32
+    pub props_len: u32
+    pub priv_start: u32
+    pub priv_len: u32
+    pub cell_val: bbp.vm.value.Value
+}
+
+@derive(Copy, Eq)
+pub struct SnapRange {
+    pub start: u32
+    pub len: u32
+}
+
+@derive(Copy, Eq)
+pub struct SnapPromise {
+    pub state: u8
+    pub handled: bool
+    pub result: bbp.vm.value.Value
+    pub react_start: u32
+    pub react_len: u32
+}
+
+@derive(Copy, Eq)
+pub struct SnapBoundFn {
+    pub target: bbp.vm.value.Value
+    pub bound_this: bbp.vm.value.Value
+    pub args_start: u32
+    pub args_len: u32
+}
+
+@derive(Eq)
+pub struct SnapStats {
+    pub objs: u64
+    pub props: u64
+    pub elems: u64
+    pub strings: u64
+    pub units: u64
+    pub consts: u64
+    pub captures: u64
+    pub functions: u64
+    pub ins: u64
+    pub footprint_bytes: u64
+}
+
+pub struct VmSnapshot {
+    pub header: SnapHeader
+    pub validated: bool
+    pub objs: Vec<SnapObj>
+    pub elems: Vec<bbp.vm.value.Value>
+    pub props: Vec<bbp.vm.eval_core.Prop>
+    pub priv_props: Vec<bbp.vm.eval_core.Prop>
+    pub strings: Vec<bbp.vm.eval_core.StrEntry>
+    pub units: Vec<u16>
+    pub consts: Vec<bbp.vm.value.Value>
+    pub captures: Vec<bbp.vm.value.Value>
+    pub symbols: Vec<str>
+    pub sym_for_keys: Vec<str>
+    pub sym_for_vals: Vec<u32>
+    pub map_ranges: Vec<SnapRange>
+    pub map_pairs: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)>
+    pub dates: Vec<f64>
+    pub regexps: Vec<bbp.vm.eval_core.RegExpState>
+    pub bound_fns: Vec<SnapBoundFn>
+    pub bound_args: Vec<bbp.vm.value.Value>
+    pub proxies: Vec<bbp.vm.eval_core.ProxyState>
+    pub buffer_ranges: Vec<SnapRange>
+    pub buffer_bytes: Vec<u8>
+    pub templates: Vec<(u64, u32)>
+    pub promises: Vec<SnapPromise>
+    pub promise_reactions: Vec<bbp.vm.eval_core.PromiseReaction>
+    pub promise_closures: Vec<bbp.vm.eval_core.PromiseClosure>
+    pub promise_settled_flags: Vec<bool>
+    pub promise_counters: Vec<u64>
+    pub microtasks: Vec<bbp.vm.eval_core.Microtask>
+    pub suspended_asyncs: Vec<bbp.vm.eval_core.SuspendedAsync>
+    pub generators: Vec<bbp.vm.eval_core.GeneratorState>
+    pub async_gens: Vec<bbp.vm.eval_core.AsyncGenState>
+    pub typed_arrays: Vec<bbp.vm.eval_core.TypedArrayState>
+    pub ta_protos: Vec<u32>
+    // Live execution Code tables (always captured).
+    pub functions: Vec<bbp.vm.code.Function>
+    pub ins: Vec<bbp.vm.code.Ins>
+    pub children: Vec<u32>
+    pub code_units: Vec<u16>
+    pub sites: Vec<bbp.vm.code.Site>
+    pub site_sources: Vec<bbp.vm.code.SiteSource>
+    pub site_records: Vec<u8>
+    // Optional debug/compile-only Code tables (empty unless include_debug_code).
+    pub source_bytes: Vec<u8>
+    pub code_constants: Vec<bbp.vm.value.Value>
+    pub code_strings: Vec<bbp.vm.code.Str>
+    pub depths: Vec<u8>
+    pub deep_depths: Vec<bbp.vm.code.DeepDepth>
+    pub spans: Vec<u8>
+    pub span_meta: Vec<bbp.vm.code.SpanMeta>
+    pub image: Vec<u8>
+    pub cold: Vec<u32>
+    pub heights: Vec<u32>
+    pub patterns: Vec<bbp.vm.program.Pattern>
+    pub pattern_ops: Vec<bbp.vm.program.PatternOp>
+}
+
+pub const FLAG_HAS_PROTO: u8 = 1
+pub const FLAG_CELL_INIT: u8 = 2
+pub const FLAG_CELL_IMMUTABLE: u8 = 4
+pub const FLAG_EXTENSIBLE: u8 = 8
+pub const FLAG_FROZEN: u8 = 16
+pub const FLAG_SEALED: u8 = 32
+
+priv fn copy_vec<T: std.Copy>(src: Vec<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(src.len())
+    out.append_copy(src)
+    move out
+}
+
+priv fn replace_vec_copy<T: std.Copy>(mut dst: Vec<T>, src: Vec<T>) {
+    dst.clear()
+    dst.append_copy(src)
+}
+
+priv fn clone_prop(p: bbp.vm.eval_core.Prop) -> bbp.vm.eval_core.Prop {
+    bbp.vm.eval_core.Prop {
+        key: p.key.clone()
+        sym: p.sym
+        value: p.value
+        getter: p.getter
+        setter: p.setter
+        writable: p.writable
+        enumerable: p.enumerable
+        configurable: p.configurable
+    }
+}
+
+priv fn clone_call_frame(f: bbp.vm.eval_core.CallFrame) -> bbp.vm.eval_core.CallFrame {
+    bbp.vm.eval_core.CallFrame {
+        fid: f.fid
+        pc: f.pc
+        local_base: f.local_base
+        operand_base: f.operand_base
+        callee: f.callee
+        receiver: f.receiver
+        argc: f.argc
+        constructing: f.constructing
+        new_obj: f.new_obj
+        new_target: f.new_target
+    }
+}
+
+priv fn clone_regexp(r: bbp.vm.eval_core.RegExpState) -> bbp.vm.eval_core.RegExpState {
+    bbp.vm.eval_core.RegExpState {
+        pattern: r.pattern.clone()
+        flags: r.flags.clone()
+        global: r.global
+        ignore_case: r.ignore_case
+        multiline: r.multiline
+        dot_all: r.dot_all
+        unicode: r.unicode
+        sticky: r.sticky
+        last_index: r.last_index
+    }
+}
+
+priv fn clone_suspended_async(s: bbp.vm.eval_core.SuspendedAsync) -> bbp.vm.eval_core.SuspendedAsync {
+    bbp.vm.eval_core.SuspendedAsync {
+        promise_oid: s.promise_oid
+        frame: clone_call_frame(s.frame)
+        locals: copy_vec(s.locals)
+        operands: copy_vec(s.operands)
+        handlers: copy_vec(s.handlers)
+        active: s.active
+    }
+}
+
+priv fn clone_generator(g: bbp.vm.eval_core.GeneratorState) -> bbp.vm.eval_core.GeneratorState {
+    bbp.vm.eval_core.GeneratorState {
+        state: g.state
+        delegated_yield: g.delegated_yield
+        frame: clone_call_frame(g.frame)
+        locals: copy_vec(g.locals)
+        operands: copy_vec(g.operands)
+        handlers: copy_vec(g.handlers)
+    }
+}
+
+priv fn clone_async_gen(g: bbp.vm.eval_core.AsyncGenState) -> bbp.vm.eval_core.AsyncGenState {
+    bbp.vm.eval_core.AsyncGenState {
+        state: g.state
+        waiting_await: g.waiting_await
+        frame: clone_call_frame(g.frame)
+        locals: copy_vec(g.locals)
+        operands: copy_vec(g.operands)
+        handlers: copy_vec(g.handlers)
+        queue: copy_vec(g.queue)
+        queue_head: g.queue_head
+    }
+}
+
+priv fn reject(mut ctrl: SnapControl, err: SnapError) -> bool {
+    if ctrl.error == .None {
+        ctrl.error = err
+    }
+    false
+}
+
+priv fn poll(mut ctrl: SnapControl, n: u64) -> bool {
+    if ctrl.error != .None {
+        return false
+    }
+    if n > ctrl.work_limit - ctrl.visited {
+        return reject(mut ctrl, .Work)
+    }
+    ctrl.visited += n
+    true
+}
+
+priv fn range_in_bounds(start: u64, len: u64, total: u64) -> bool {
+    start <= total && len <= total - start
+}
+
+priv fn validate_val(snap: VmSnapshot, v: bbp.vm.value.Value, allow_hole: bool) -> bool {
+    if bbp.vm.value.is_hole(v) {
+        return allow_hole
+    }
+    if bbp.vm.value.is_object(v) {
+        return bbp.vm.value.id(v).to_u64() < snap.objs.len()
+    }
+    if bbp.vm.value.is_string(v) {
+        return bbp.vm.value.sid(v).to_u64() < snap.strings.len()
+    }
+    if bbp.vm.value.is_bigint(v) {
+        return bbp.vm.value.big_id(v).to_u64() < snap.strings.len()
+    }
+    if bbp.vm.value.is_symbol(v) {
+        return bbp.vm.value.symbol_index(v).to_u64() < snap.symbols.len()
+    }
+    true
+}
+
+priv fn validate_prop_vec(snap: VmSnapshot, props: Vec<bbp.vm.eval_core.Prop>, mut ctrl: SnapControl) -> bool {
+    for p in props {
+        if !poll(mut ctrl, 1) { return false }
+        if p.sym >= 0 && p.sym.to_u64() >= snap.symbols.len() {
+            return reject(mut ctrl, .Link)
+        }
+        if !validate_val(snap, p.value, true)
+            || !validate_val(snap, p.getter, true)
+            || !validate_val(snap, p.setter, true) {
+            return reject(mut ctrl, .Link)
+        }
+    }
+    true
+}
+
+priv fn validate_frame(snap: VmSnapshot, f: bbp.vm.eval_core.CallFrame) -> bool {
+    if f.fid >= snap.functions.len() { return false }
+    let fn_rec = snap.functions[f.fid]
+    let f_start = fn_rec.start.to_u64()
+    let f_end = f_start + fn_rec.count.to_u64()
+    if f.pc < f_start || f.pc > f_end { return false }
+    validate_val(snap, f.callee, true)
+        && validate_val(snap, f.receiver, true)
+        && validate_val(snap, f.new_obj, true)
+        && validate_val(snap, f.new_target, true)
+}
+
+priv fn validate_handlers(snap: VmSnapshot, hs: Vec<bbp.vm.eval_core.ExHandler>) -> bool {
+    for hd in hs {
+        if hd.target_pc > snap.ins.len() { return false }
+        if !validate_val(snap, hd.value, true) { return false }
+    }
+    true
+}
+
+priv fn props_payload_bytes(props: Vec<bbp.vm.eval_core.Prop>) -> u64 {
+    let total = props.len() * std.mem.size_of<bbp.vm.eval_core.Prop>()
+    for p in props {
+        total += p.key.len()
+    }
+    total
+}
+
+pub fn footprint_bytes(snap: VmSnapshot) -> u64 {
+    let total = std.mem.size_of<SnapHeader>()
+    total += snap.objs.len() * std.mem.size_of<SnapObj>()
+    total += snap.elems.len() * std.mem.size_of<bbp.vm.value.Value>()
+    total += props_payload_bytes(snap.props)
+    total += props_payload_bytes(snap.priv_props)
+    total += snap.strings.len() * std.mem.size_of<bbp.vm.eval_core.StrEntry>()
+    total += snap.units.len() * 2
+    total += snap.consts.len() * std.mem.size_of<bbp.vm.value.Value>()
+    total += snap.captures.len() * std.mem.size_of<bbp.vm.value.Value>()
+    for s in snap.symbols { total += s.len() }
+    for k in snap.sym_for_keys { total += k.len() }
+    total += snap.sym_for_vals.len() * 4
+    total += snap.map_ranges.len() * std.mem.size_of<SnapRange>()
+    total += snap.map_pairs.len() * 16
+    total += snap.dates.len() * 8
+    for r in snap.regexps { total += r.pattern.len() + r.flags.len() + 16 }
+    total += snap.bound_fns.len() * std.mem.size_of<SnapBoundFn>()
+    total += snap.bound_args.len() * 8
+    total += snap.proxies.len() * std.mem.size_of<bbp.vm.eval_core.ProxyState>()
+    total += snap.buffer_ranges.len() * std.mem.size_of<SnapRange>()
+    total += snap.buffer_bytes.len()
+    total += snap.templates.len() * 16
+    total += snap.promises.len() * std.mem.size_of<SnapPromise>()
+    total += snap.promise_reactions.len() * std.mem.size_of<bbp.vm.eval_core.PromiseReaction>()
+    total += snap.promise_closures.len() * std.mem.size_of<bbp.vm.eval_core.PromiseClosure>()
+    total += snap.promise_settled_flags.len()
+    total += snap.promise_counters.len() * 8
+    total += snap.microtasks.len() * std.mem.size_of<bbp.vm.eval_core.Microtask>()
+    for sa in snap.suspended_asyncs {
+        total += std.mem.size_of<bbp.vm.eval_core.CallFrame>()
+            + (sa.locals.len() + sa.operands.len()) * 8
+            + sa.handlers.len() * std.mem.size_of<bbp.vm.eval_core.ExHandler>()
+    }
+    for g in snap.generators {
+        total += std.mem.size_of<bbp.vm.eval_core.CallFrame>()
+            + (g.locals.len() + g.operands.len()) * 8
+            + g.handlers.len() * std.mem.size_of<bbp.vm.eval_core.ExHandler>()
+    }
+    for ag in snap.async_gens {
+        total += std.mem.size_of<bbp.vm.eval_core.CallFrame>()
+            + (ag.locals.len() + ag.operands.len()) * 8
+            + ag.handlers.len() * std.mem.size_of<bbp.vm.eval_core.ExHandler>()
+            + ag.queue.len() * std.mem.size_of<bbp.vm.eval_core.AsyncGenRequest>()
+    }
+    total += snap.typed_arrays.len() * std.mem.size_of<bbp.vm.eval_core.TypedArrayState>()
+    total += snap.ta_protos.len() * 4
+    total += snap.functions.len() * std.mem.size_of<bbp.vm.code.Function>()
+    total += snap.ins.len() * std.mem.size_of<bbp.vm.code.Ins>()
+    total += snap.children.len() * 4
+    total += snap.code_units.len() * 2
+    total += snap.sites.len() * std.mem.size_of<bbp.vm.code.Site>()
+    total += snap.site_sources.len() * std.mem.size_of<bbp.vm.code.SiteSource>()
+    total += snap.site_records.len()
+    total += snap.source_bytes.len()
+    total += snap.code_constants.len() * 8
+    total += snap.code_strings.len() * std.mem.size_of<bbp.vm.code.Str>()
+    total += snap.depths.len()
+    total += snap.deep_depths.len() * std.mem.size_of<bbp.vm.code.DeepDepth>()
+    total += snap.spans.len()
+    total += snap.span_meta.len() * std.mem.size_of<bbp.vm.code.SpanMeta>()
+    total += snap.image.len()
+    total += snap.cold.len() * 4
+    total += snap.heights.len() * 4
+    total += snap.patterns.len() * std.mem.size_of<bbp.vm.program.Pattern>()
+    total += snap.pattern_ops.len() * std.mem.size_of<bbp.vm.program.PatternOp>()
+    total
+}
+
+pub fn stats(snap: VmSnapshot) -> SnapStats {
+    SnapStats {
+        objs: snap.objs.len()
+        props: snap.props.len() + snap.priv_props.len()
+        elems: snap.elems.len()
+        strings: snap.strings.len()
+        units: snap.units.len()
+        consts: snap.consts.len()
+        captures: snap.captures.len()
+        functions: snap.functions.len()
+        ins: snap.ins.len()
+        footprint_bytes: footprint_bytes(snap)
+    }
+}
+
+priv fn validate_header_counts(snap: VmSnapshot) -> bool {
+    let hd = snap.header
+    hd.obj_count == snap.objs.len()
+        && hd.elem_count == snap.elems.len()
+        && hd.prop_count == snap.props.len()
+        && hd.priv_prop_count == snap.priv_props.len()
+        && hd.string_count == snap.strings.len()
+        && hd.unit_count == snap.units.len()
+        && hd.const_count == snap.consts.len()
+        && hd.capture_count == snap.captures.len()
+        && hd.fn_count == snap.functions.len()
+        && hd.ins_count == snap.ins.len()
+        && hd.code_unit_count == snap.code_units.len()
+        && hd.child_count == snap.children.len()
+        && hd.site_count == snap.sites.len()
+        && hd.site_src_count == snap.site_sources.len()
+        && hd.site_rec_count == snap.site_records.len()
+}
+
+priv fn validate_realm_ids(snap: VmSnapshot) -> bool {
+    let n = snap.objs.len()
+    let hd = snap.header
+    if hd.global_id.to_u64() >= n { return false }
+    if !(snap.objs[hd.global_id.to_u64()].kind is .Plain) { return false }
+    if hd.obj_proto.to_u64() >= n || hd.arr_proto.to_u64() >= n || hd.fn_proto.to_u64() >= n { return false }
+    if hd.str_proto.to_u64() >= n || hd.num_proto.to_u64() >= n || hd.bool_proto.to_u64() >= n { return false }
+    if hd.sym_proto.to_u64() >= n || hd.map_proto.to_u64() >= n || hd.set_proto.to_u64() >= n { return false }
+    if hd.date_proto.to_u64() >= n || hd.regexp_proto.to_u64() >= n || hd.bigint_proto.to_u64() >= n { return false }
+    if hd.ab_proto.to_u64() >= n || hd.dv_proto.to_u64() >= n || hd.promise_proto.to_u64() >= n { return false }
+    if hd.gen_proto.to_u64() >= n || hd.async_iter_proto.to_u64() >= n || hd.async_gen_proto.to_u64() >= n { return false }
+    if hd.ta_proto.to_u64() >= n || hd.err_proto.to_u64() >= n || hd.type_err_proto.to_u64() >= n { return false }
+    if hd.range_err_proto.to_u64() >= n || hd.syntax_err_proto.to_u64() >= n || hd.ref_err_proto.to_u64() >= n { return false }
+    if hd.uri_err_proto.to_u64() >= n || hd.eval_err_proto.to_u64() >= n || hd.eval_fn_oid.to_u64() >= n { return false }
+    if snap.ta_protos.len() != 11 { return false }
+    for tp in snap.ta_protos {
+        if tp.to_u64() >= n { return false }
+    }
+    true
+}
+
+priv fn validate_obj_entry(snap: VmSnapshot, o: SnapObj) -> bool {
+    let n_objs = snap.objs.len()
+    if (o.flags & FLAG_HAS_PROTO) != 0 && o.proto.to_u64() >= n_objs { return false }
+    if !range_in_bounds(o.elems_start.to_u64(), o.elems_len.to_u64(), snap.elems.len()) { return false }
+    if !range_in_bounds(o.props_start.to_u64(), o.props_len.to_u64(), snap.props.len()) { return false }
+    if !range_in_bounds(o.priv_start.to_u64(), o.priv_len.to_u64(), snap.priv_props.len()) { return false }
+    if !validate_val(snap, o.cell_val, true) { return false }
+    match o.kind {
+        .Closure => {
+            if o.func_id.to_u64() >= snap.functions.len() { return false }
+            if !range_in_bounds(o.captures_start.to_u64(), o.captures_len.to_u64(), snap.captures.len()) { return false }
+        }
+        .JsDataView => {
+            let bidx = o.func_id.to_u64()
+            if bidx >= snap.buffer_ranges.len() { return false }
+            let br = snap.buffer_ranges[bidx]
+            if !range_in_bounds(o.captures_start.to_u64(), o.captures_len.to_u64(), br.len.to_u64()) { return false }
+        }
+        .ArrayIter => {
+            if (o.flags & FLAG_CELL_INIT) != 0 && o.func_id.to_u64() >= n_objs { return false }
+        }
+        .MappedCell => {
+            if o.func_id.to_u64() >= n_objs { return false }
+        }
+        .JsMap | .JsSet => {
+            if o.func_id.to_u64() >= snap.map_ranges.len() { return false }
+        }
+        .JsDate => {
+            if o.func_id.to_u64() >= snap.dates.len() { return false }
+        }
+        .JsRegExp => {
+            if o.func_id.to_u64() >= snap.regexps.len() { return false }
+        }
+        .BoundFn => {
+            if o.func_id.to_u64() >= snap.bound_fns.len() { return false }
+        }
+        .JsProxy | .ProxyRevoke => {
+            if o.func_id.to_u64() >= snap.proxies.len() { return false }
+        }
+        .JsArrayBuffer => {
+            if o.func_id.to_u64() >= snap.buffer_ranges.len() { return false }
+        }
+        .JsTypedArray => {
+            if o.func_id.to_u64() >= snap.typed_arrays.len() { return false }
+        }
+        .JsPromise => {
+            if o.func_id.to_u64() >= snap.promises.len() { return false }
+        }
+        .PromiseClosure => {
+            if o.func_id.to_u64() >= snap.promise_closures.len() { return false }
+        }
+        .JsGenerator => {
+            if o.func_id.to_u64() >= snap.generators.len() { return false }
+        }
+        .JsAsyncGenerator => {
+            if o.func_id.to_u64() >= snap.async_gens.len() { return false }
+        }
+        _ => ()
+    }
+    true
+}
+
+pub fn validate(snap: VmSnapshot, mut ctrl: SnapControl) -> bool {
+    if !poll(mut ctrl, 1) { return false }
+    let hd = snap.header
+    if hd.version != SNAPSHOT_VERSION { return reject(mut ctrl, .Version) }
+    if hd.checkpoint <= 0 { return reject(mut ctrl, .Identity) }
+    if !hd.code_valid { return reject(mut ctrl, .Code) }
+    if !validate_header_counts(snap) { return reject(mut ctrl, .Length) }
+    if snap.sym_for_keys.len() != snap.sym_for_vals.len() { return reject(mut ctrl, .Length) }
+    if hd.microtask_head > snap.microtasks.len() { return reject(mut ctrl, .Length) }
+    let bytes = footprint_bytes(snap)
+    ctrl.snapshot_bytes = bytes
+    if bytes > ctrl.bytes_limit { return reject(mut ctrl, .Bytes) }
+    if !validate_realm_ids(snap) { return reject(mut ctrl, .Link) }
+
+    for se in snap.strings {
+        if !poll(mut ctrl, 1) { return false }
+        if !range_in_bounds(se.start, se.len, snap.units.len()) { return reject(mut ctrl, .Link) }
+    }
+    for fn_rec in snap.functions {
+        if !poll(mut ctrl, 1) { return false }
+        if !range_in_bounds(fn_rec.start.to_u64(), fn_rec.count.to_u64(), snap.ins.len()) { return reject(mut ctrl, .Code) }
+        if fn_rec.constants.to_u64() > snap.consts.len() { return reject(mut ctrl, .Code) }
+        if fn_rec.children.to_u64() > snap.children.len() { return reject(mut ctrl, .Code) }
+        if fn_rec.name_len > 0 && !range_in_bounds(fn_rec.name_start.to_u64(), fn_rec.name_len.to_u64(), snap.code_units.len()) {
+            return reject(mut ctrl, .Code)
+        }
+    }
+    for ch in snap.children {
+        if !poll(mut ctrl, 1) { return false }
+        if ch.to_u64() >= snap.functions.len() { return reject(mut ctrl, .Code) }
+    }
+    for st in snap.sites {
+        if !poll(mut ctrl, 1) { return false }
+        if st.op.to_u64() >= snap.ins.len() { return reject(mut ctrl, .Code) }
+        if !range_in_bounds(st.sources.to_u64(), st.count.to_u64(), snap.site_sources.len()) { return reject(mut ctrl, .Code) }
+        if !range_in_bounds(st.record.to_u64(), st.length.to_u64(), snap.site_records.len()) { return reject(mut ctrl, .Code) }
+    }
+    for sv in snap.sym_for_vals {
+        if sv.to_u64() >= snap.symbols.len() { return reject(mut ctrl, .Link) }
+    }
+    for o in snap.objs {
+        if !poll(mut ctrl, 1) { return false }
+        if !validate_obj_entry(snap, o) { return reject(mut ctrl, .Link) }
+    }
+    for v in snap.consts {
+        if !poll(mut ctrl, 1) { return false }
+        if !validate_val(snap, v, true) { return reject(mut ctrl, .Link) }
+    }
+    for v in snap.captures {
+        if !poll(mut ctrl, 1) { return false }
+        if !validate_val(snap, v, true) { return reject(mut ctrl, .Link) }
+    }
+    for v in snap.elems {
+        if !poll(mut ctrl, 1) { return false }
+        if !validate_val(snap, v, true) { return reject(mut ctrl, .Link) }
+    }
+    if !validate_prop_vec(snap, snap.props, mut ctrl) { return false }
+    if !validate_prop_vec(snap, snap.priv_props, mut ctrl) { return false }
+
+    for mr in snap.map_ranges {
+        if !poll(mut ctrl, 1) { return false }
+        if !range_in_bounds(mr.start.to_u64(), mr.len.to_u64(), snap.map_pairs.len()) { return reject(mut ctrl, .Link) }
+    }
+    for (k, v) in snap.map_pairs {
+        if !poll(mut ctrl, 1) { return false }
+        if !validate_val(snap, k, true) || !validate_val(snap, v, true) { return reject(mut ctrl, .Link) }
+    }
+    for bf in snap.bound_fns {
+        if !poll(mut ctrl, 1) { return false }
+        if !range_in_bounds(bf.args_start.to_u64(), bf.args_len.to_u64(), snap.bound_args.len()) { return reject(mut ctrl, .Link) }
+        if !validate_val(snap, bf.target, true) || !validate_val(snap, bf.bound_this, true) { return reject(mut ctrl, .Link) }
+    }
+    for ba in snap.bound_args {
+        if !poll(mut ctrl, 1) { return false }
+        if !validate_val(snap, ba, true) { return reject(mut ctrl, .Link) }
+    }
+    for px in snap.proxies {
+        if !validate_val(snap, px.target, true) || !validate_val(snap, px.handler, true) { return reject(mut ctrl, .Link) }
+    }
+    for br in snap.buffer_ranges {
+        if !range_in_bounds(br.start.to_u64(), br.len.to_u64(), snap.buffer_bytes.len()) { return reject(mut ctrl, .Link) }
+    }
+    for (_, oid) in snap.templates {
+        if oid.to_u64() >= snap.objs.len() { return reject(mut ctrl, .Link) }
+    }
+    for pr in snap.promises {
+        if !poll(mut ctrl, 1) { return false }
+        if !range_in_bounds(pr.react_start.to_u64(), pr.react_len.to_u64(), snap.promise_reactions.len()) { return reject(mut ctrl, .Link) }
+        if !validate_val(snap, pr.result, true) { return reject(mut ctrl, .Link) }
+    }
+    for r in snap.promise_reactions {
+        if !validate_val(snap, r.on_fulfilled, true) || !validate_val(snap, r.on_rejected, true) { return reject(mut ctrl, .Link) }
+    }
+    for pc in snap.promise_closures {
+        if !validate_val(snap, pc.val, true) { return reject(mut ctrl, .Link) }
+    }
+    for mt in snap.microtasks {
+        if !validate_val(snap, mt.value, true)
+            || !validate_val(snap, mt.fn_val, true)
+            || !validate_val(snap, mt.reaction.on_fulfilled, true)
+            || !validate_val(snap, mt.reaction.on_rejected, true) {
+            return reject(mut ctrl, .Link)
+        }
+    }
+    for sa in snap.suspended_asyncs {
+        if sa.promise_oid.to_u64() >= snap.objs.len() || !validate_frame(snap, sa.frame) || !validate_handlers(snap, sa.handlers) {
+            return reject(mut ctrl, .Link)
+        }
+        for v in sa.locals { if !validate_val(snap, v, true) { return reject(mut ctrl, .Link) } }
+        for v in sa.operands { if !validate_val(snap, v, true) { return reject(mut ctrl, .Link) } }
+    }
+    for g in snap.generators {
+        if !validate_frame(snap, g.frame) || !validate_handlers(snap, g.handlers) { return reject(mut ctrl, .Link) }
+        for v in g.locals { if !validate_val(snap, v, true) { return reject(mut ctrl, .Link) } }
+        for v in g.operands { if !validate_val(snap, v, true) { return reject(mut ctrl, .Link) } }
+    }
+    for ag in snap.async_gens {
+        if !validate_frame(snap, ag.frame) || !validate_handlers(snap, ag.handlers) { return reject(mut ctrl, .Link) }
+        for v in ag.locals { if !validate_val(snap, v, true) { return reject(mut ctrl, .Link) } }
+        for v in ag.operands { if !validate_val(snap, v, true) { return reject(mut ctrl, .Link) } }
+        for req in ag.queue {
+            if req.promise_oid.to_u64() >= snap.objs.len() || !validate_val(snap, req.arg, true) {
+                return reject(mut ctrl, .Link)
+            }
+        }
+    }
+    for ta in snap.typed_arrays {
+        if ta.elem_kind >= 11 || ta.buf_oid.to_u64() >= snap.objs.len() || ta.buf_idx.to_u64() >= snap.buffer_ranges.len() {
+            return reject(mut ctrl, .Link)
+        }
+    }
+    true
+}
+
+pub fn capture_with_options(
+    s: bbp.vm.eval_core.SessionVm
+    opts: SnapOptions
+    mut ctrl: SnapControl
+) -> Option<VmSnapshot> {
+    if !s.initialized || !s.code.valid || !s.heap.frames.is_empty() || s.heap.fault != .None || s.heap.threw {
+        let _ = reject(mut ctrl, .Boundary)
+        return .None
+    }
+    let checkpoint = if opts.checkpoint == 0 { 1 } else { opts.checkpoint }
+    if checkpoint <= 0 {
+        let _ = reject(mut ctrl, .Identity)
+        return .None
+    }
+    let h = s.heap
+    let total_elems: u64 = 0
+    let total_props: u64 = 0
+    let total_priv: u64 = 0
+    for o in h.objs {
+        total_elems += o.elems.len()
+        total_props += o.props.len()
+        total_priv += o.priv_props.len()
+    }
+    let objs: Vec<SnapObj> = Vec.with_capacity(h.objs.len())
+    let elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(total_elems)
+    let props: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(total_props)
+    let priv_props: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(total_priv)
+    for o in h.objs {
+        let flags: u8 = 0
+        let proto_id: u32 = match o.proto {
+            .Some(pid) => {
+                flags |= FLAG_HAS_PROTO
+                pid
+            }
+            .None => 0
+        }
+        if o.cell_init { flags |= FLAG_CELL_INIT }
+        if o.cell_immutable { flags |= FLAG_CELL_IMMUTABLE }
+        if o.extensible { flags |= FLAG_EXTENSIBLE }
+        if o.frozen { flags |= FLAG_FROZEN }
+        if o.sealed { flags |= FLAG_SEALED }
+        let es = elems.len().to_u32()
+        let el = o.elems.len().to_u32()
+        elems.append_copy(o.elems)
+        let ps = props.len().to_u32()
+        let pl = o.props.len().to_u32()
+        for p in o.props { props.push(clone_prop(p)) }
+        let prs = priv_props.len().to_u32()
+        let prl = o.priv_props.len().to_u32()
+        for p in o.priv_props { priv_props.push(clone_prop(p)) }
+        objs.push(SnapObj {
+            kind: o.kind
+            flags
+            proto: proto_id
+            func_id: o.func_id
+            captures_start: o.captures_start.to_u32()
+            captures_len: o.captures_len.to_u32()
+            iter_idx: o.iter_idx.to_u32()
+            elems_start: es
+            elems_len: el
+            props_start: ps
+            props_len: pl
+            priv_start: prs
+            priv_len: prl
+            cell_val: o.cell_val
+        })
+    }
+
+    let symbols: Vec<str> = Vec.with_capacity(h.symbols.len())
+    for sym in h.symbols { symbols.push(sym.clone()) }
+    let sym_for_keys: Vec<str> = Vec.with_capacity(h.sym_for.len())
+    let sym_for_vals: Vec<u32> = Vec.with_capacity(h.sym_for.len())
+    h.sym_for.for_each { k, v =>
+        sym_for_keys.push(k.clone())
+        sym_for_vals.push(v)
+    }
+
+    let total_map_pairs: u64 = 0
+    for m in h.map_entries { total_map_pairs += m.len() }
+    let map_ranges: Vec<SnapRange> = Vec.with_capacity(h.map_entries.len())
+    let map_pairs: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = Vec.with_capacity(total_map_pairs)
+    for m in h.map_entries {
+        let st = map_pairs.len().to_u32()
+        let ln = m.len().to_u32()
+        map_pairs.append_copy(m)
+        map_ranges.push(SnapRange { start: st, len: ln })
+    }
+
+    let regexps: Vec<bbp.vm.eval_core.RegExpState> = Vec.with_capacity(h.regexps.len())
+    for r in h.regexps { regexps.push(clone_regexp(r)) }
+
+    let total_bound_args: u64 = 0
+    for bf in h.bound_fns { total_bound_args += bf.bound_args.len() }
+    let bound_fns: Vec<SnapBoundFn> = Vec.with_capacity(h.bound_fns.len())
+    let bound_args: Vec<bbp.vm.value.Value> = Vec.with_capacity(total_bound_args)
+    for bf in h.bound_fns {
+        let st = bound_args.len().to_u32()
+        let ln = bf.bound_args.len().to_u32()
+        bound_args.append_copy(bf.bound_args)
+        bound_fns.push(SnapBoundFn { target: bf.target, bound_this: bf.bound_this, args_start: st, args_len: ln })
+    }
+
+    let total_buf_bytes: u64 = 0
+    for b in h.buffers { total_buf_bytes += b.len() }
+    let buffer_ranges: Vec<SnapRange> = Vec.with_capacity(h.buffers.len())
+    let buffer_bytes: Vec<u8> = Vec.with_capacity(total_buf_bytes)
+    for b in h.buffers {
+        let st = buffer_bytes.len().to_u32()
+        let ln = b.len().to_u32()
+        buffer_bytes.append_copy(b)
+        buffer_ranges.push(SnapRange { start: st, len: ln })
+    }
+
+    let total_reacts: u64 = 0
+    for pr in h.promises { total_reacts += pr.reactions.len() }
+    let promises: Vec<SnapPromise> = Vec.with_capacity(h.promises.len())
+    let promise_reactions: Vec<bbp.vm.eval_core.PromiseReaction> = Vec.with_capacity(total_reacts)
+    for pr in h.promises {
+        let st = promise_reactions.len().to_u32()
+        let ln = pr.reactions.len().to_u32()
+        promise_reactions.append_copy(pr.reactions)
+        promises.push(SnapPromise { state: pr.state, handled: pr.handled, result: pr.result, react_start: st, react_len: ln })
+    }
+
+    let suspended_asyncs: Vec<bbp.vm.eval_core.SuspendedAsync> = Vec.with_capacity(h.suspended_asyncs.len())
+    for sa in h.suspended_asyncs { suspended_asyncs.push(clone_suspended_async(sa)) }
+    let generators: Vec<bbp.vm.eval_core.GeneratorState> = Vec.with_capacity(h.generators.len())
+    for g in h.generators { generators.push(clone_generator(g)) }
+    let async_gens: Vec<bbp.vm.eval_core.AsyncGenState> = Vec.with_capacity(h.async_gens.len())
+    for ag in h.async_gens { async_gens.push(clone_async_gen(ag)) }
+
+    let c = s.code
+    let header = SnapHeader {
+        version: SNAPSHOT_VERSION
+        checkpoint
+        include_debug_code: opts.include_debug_code
+        code_valid: c.valid
+        code_decoded: c.decoded
+        code_aot_enabled: c.aot_enabled
+        obj_count: objs.len()
+        elem_count: elems.len()
+        prop_count: props.len()
+        priv_prop_count: priv_props.len()
+        string_count: h.strings.len()
+        unit_count: h.units.len()
+        const_count: h.consts.len()
+        capture_count: h.captures.len()
+        fn_count: c.functions.len()
+        ins_count: c.ins.len()
+        code_unit_count: c.units.len()
+        child_count: c.children.len()
+        site_count: c.sites.len()
+        site_src_count: c.site_sources.len()
+        site_rec_count: c.site_records.len()
+        prng_state: h.prng_state
+        clock_ms_bits: h.clock_ms.to_bits()
+        steps: h.steps
+        microtask_head: h.microtask_head
+        global_id: h.global_id
+        obj_proto: h.obj_proto
+        arr_proto: h.arr_proto
+        fn_proto: h.fn_proto
+        str_proto: h.str_proto
+        num_proto: h.num_proto
+        bool_proto: h.bool_proto
+        sym_proto: h.sym_proto
+        map_proto: h.map_proto
+        set_proto: h.set_proto
+        date_proto: h.date_proto
+        regexp_proto: h.regexp_proto
+        bigint_proto: h.bigint_proto
+        ab_proto: h.ab_proto
+        dv_proto: h.dv_proto
+        promise_proto: h.promise_proto
+        gen_proto: h.gen_proto
+        async_iter_proto: h.async_iter_proto
+        async_gen_proto: h.async_gen_proto
+        ta_proto: h.ta_proto
+        err_proto: h.err_proto
+        type_err_proto: h.type_err_proto
+        range_err_proto: h.range_err_proto
+        syntax_err_proto: h.syntax_err_proto
+        ref_err_proto: h.ref_err_proto
+        uri_err_proto: h.uri_err_proto
+        eval_err_proto: h.eval_err_proto
+        eval_fn_oid: h.eval_fn_oid
+    }
+
+    let inc = opts.include_debug_code
+    let snap = VmSnapshot {
+        header: move header
+        validated: false
+        objs: move objs
+        elems: move elems
+        props: move props
+        priv_props: move priv_props
+        strings: copy_vec(h.strings)
+        units: copy_vec(h.units)
+        consts: copy_vec(h.consts)
+        captures: copy_vec(h.captures)
+        symbols: move symbols
+        sym_for_keys: move sym_for_keys
+        sym_for_vals: move sym_for_vals
+        map_ranges: move map_ranges
+        map_pairs: move map_pairs
+        dates: copy_vec(h.dates)
+        regexps: move regexps
+        bound_fns: move bound_fns
+        bound_args: move bound_args
+        proxies: copy_vec(h.proxies)
+        buffer_ranges: move buffer_ranges
+        buffer_bytes: move buffer_bytes
+        templates: copy_vec(h.templates)
+        promises: move promises
+        promise_reactions: move promise_reactions
+        promise_closures: copy_vec(h.promise_closures)
+        promise_settled_flags: copy_vec(h.promise_settled_flags)
+        promise_counters: copy_vec(h.promise_counters)
+        microtasks: copy_vec(h.microtasks)
+        suspended_asyncs: move suspended_asyncs
+        generators: move generators
+        async_gens: move async_gens
+        typed_arrays: copy_vec(h.typed_arrays)
+        ta_protos: copy_vec(h.ta_protos)
+        functions: copy_vec(c.functions)
+        ins: copy_vec(c.ins)
+        children: copy_vec(c.children)
+        code_units: copy_vec(c.units)
+        sites: copy_vec(c.sites)
+        site_sources: copy_vec(c.site_sources)
+        site_records: copy_vec(c.site_records)
+        source_bytes: if inc { copy_vec(c.source_bytes) } else { [] }
+        code_constants: if inc { copy_vec(c.constants) } else { [] }
+        code_strings: if inc { copy_vec(c.strings) } else { [] }
+        depths: if inc { copy_vec(c.depths) } else { [] }
+        deep_depths: if inc { copy_vec(c.deep_depths) } else { [] }
+        spans: if inc { copy_vec(c.spans) } else { [] }
+        span_meta: if inc { copy_vec(c.span_meta) } else { [] }
+        image: if inc { copy_vec(c.image) } else { [] }
+        cold: if inc { copy_vec(c.cold) } else { [] }
+        heights: if inc { copy_vec(c.heights) } else { [] }
+        patterns: if inc { copy_vec(c.patterns) } else { [] }
+        pattern_ops: if inc { copy_vec(c.pattern_ops) } else { [] }
+    }
+    if !validate(snap, mut ctrl) {
+        return .None
+    }
+    snap.validated = true
+    ctrl.copied_bytes = ctrl.snapshot_bytes
+    .Some(move snap)
+}
+
+pub fn capture(s: bbp.vm.eval_core.SessionVm, mut ctrl: SnapControl) -> Option<VmSnapshot> {
+    capture_with_options(s, SnapOptions.default(), mut ctrl)
+}
+
+priv fn build_code_from_snap(snap: VmSnapshot) -> bbp.vm.code.Code {
+    let hd = snap.header
+    let inc = hd.include_debug_code
+    bbp.vm.code.Code {
+        source_bytes: if inc { copy_vec(snap.source_bytes) } else { [] }
+        functions: copy_vec(snap.functions)
+        constants: if inc { copy_vec(snap.code_constants) } else { [] }
+        children: copy_vec(snap.children)
+        units: copy_vec(snap.code_units)
+        strings: if inc { copy_vec(snap.code_strings) } else { [] }
+        valid: hd.code_valid
+        error: .None
+        error_pc: -1
+        ins: copy_vec(snap.ins)
+        decoded: hd.code_decoded
+        depths: if inc { copy_vec(snap.depths) } else { [] }
+        deep_depths: if inc { copy_vec(snap.deep_depths) } else { [] }
+        spans: if inc { copy_vec(snap.spans) } else { [] }
+        span_meta: if inc { copy_vec(snap.span_meta) } else { [] }
+        image: if inc { copy_vec(snap.image) } else { [] }
+        cold: if inc { copy_vec(snap.cold) } else { [] }
+        aot_enabled: hd.code_aot_enabled
+        heights: if inc { copy_vec(snap.heights) } else { [] }
+        sites: copy_vec(snap.sites)
+        site_sources: copy_vec(snap.site_sources)
+        site_records: copy_vec(snap.site_records)
+        patterns: if inc { copy_vec(snap.patterns) } else { [] }
+        pattern_ops: if inc { copy_vec(snap.pattern_ops) } else { [] }
+    }
+}
+
+priv fn rebuild_objs_from_snap(snap: VmSnapshot) -> Vec<bbp.vm.eval_core.Obj> {
+    let objs: Vec<bbp.vm.eval_core.Obj> = Vec.with_capacity(snap.objs.len())
+    for so in snap.objs {
+        let proto: Option<u32> = if (so.flags & FLAG_HAS_PROTO) != 0 { .Some(so.proto) } else { .None }
+        let elems: Vec<bbp.vm.value.Value> = if so.elems_len == 0 {
+            []
+        } else {
+            let st = so.elems_start.to_u64()
+            let ln = so.elems_len.to_u64()
+            let v: Vec<bbp.vm.value.Value> = Vec.with_capacity(ln)
+            for i in st..(st + ln) { v.push(snap.elems[i]) }
+            move v
+        }
+        let props: Vec<bbp.vm.eval_core.Prop> = if so.props_len == 0 {
+            []
+        } else {
+            let st = so.props_start.to_u64()
+            let ln = so.props_len.to_u64()
+            let v: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(ln)
+            for i in st..(st + ln) { v.push(clone_prop(snap.props[i])) }
+            move v
+        }
+        let priv_props: Vec<bbp.vm.eval_core.Prop> = if so.priv_len == 0 {
+            []
+        } else {
+            let st = so.priv_start.to_u64()
+            let ln = so.priv_len.to_u64()
+            let v: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(ln)
+            for i in st..(st + ln) { v.push(clone_prop(snap.priv_props[i])) }
+            move v
+        }
+        objs.push(bbp.vm.eval_core.Obj {
+            kind: so.kind
+            proto
+            func_id: so.func_id
+            captures_start: so.captures_start.to_u64()
+            captures_len: so.captures_len.to_u64()
+            cell_val: so.cell_val
+            cell_init: (so.flags & FLAG_CELL_INIT) != 0
+            cell_immutable: (so.flags & FLAG_CELL_IMMUTABLE) != 0
+            extensible: (so.flags & FLAG_EXTENSIBLE) != 0
+            frozen: (so.flags & FLAG_FROZEN) != 0
+            sealed: (so.flags & FLAG_SEALED) != 0
+            iter_idx: so.iter_idx.to_u64()
+            elems: move elems
+            props: move props
+            priv_props: move priv_props
+        })
+    }
+    move objs
+}
+
+priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.Obj>) -> bbp.vm.eval_core.VmHeap {
+    let hd = snap.header
+    let symbols: Vec<str> = Vec.with_capacity(snap.symbols.len())
+    for sym in snap.symbols { symbols.push(sym.clone()) }
+    let sym_for: Map<str, u32> = Map.new()
+    for i in 0..snap.sym_for_keys.len() {
+        sym_for.insert(snap.sym_for_keys[i].clone(), snap.sym_for_vals[i])
+    }
+    let map_entries: Vec<Vec<(bbp.vm.value.Value, bbp.vm.value.Value)>> = Vec.with_capacity(snap.map_ranges.len())
+    for mr in snap.map_ranges {
+        let st = mr.start.to_u64()
+        let ln = mr.len.to_u64()
+        let v: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = Vec.with_capacity(ln)
+        for i in st..(st + ln) { v.push(snap.map_pairs[i]) }
+        map_entries.push(move v)
+    }
+    let regexps: Vec<bbp.vm.eval_core.RegExpState> = Vec.with_capacity(snap.regexps.len())
+    for r in snap.regexps { regexps.push(clone_regexp(r)) }
+    let bound_fns: Vec<bbp.vm.eval_core.BoundFnState> = Vec.with_capacity(snap.bound_fns.len())
+    for bf in snap.bound_fns {
+        let st = bf.args_start.to_u64()
+        let ln = bf.args_len.to_u64()
+        let args: Vec<bbp.vm.value.Value> = Vec.with_capacity(ln)
+        for i in st..(st + ln) { args.push(snap.bound_args[i]) }
+        bound_fns.push(bbp.vm.eval_core.BoundFnState { target: bf.target, bound_this: bf.bound_this, bound_args: move args })
+    }
+    let buffers: Vec<Vec<u8>> = Vec.with_capacity(snap.buffer_ranges.len())
+    for br in snap.buffer_ranges {
+        let st = br.start.to_u64()
+        let ln = br.len.to_u64()
+        let v: Vec<u8> = Vec.with_capacity(ln)
+        for i in st..(st + ln) { v.push(snap.buffer_bytes[i]) }
+        buffers.push(move v)
+    }
+    let promises: Vec<bbp.vm.eval_core.PromiseState> = Vec.with_capacity(snap.promises.len())
+    for pr in snap.promises {
+        let st = pr.react_start.to_u64()
+        let ln = pr.react_len.to_u64()
+        let rs: Vec<bbp.vm.eval_core.PromiseReaction> = Vec.with_capacity(ln)
+        for i in st..(st + ln) { rs.push(snap.promise_reactions[i]) }
+        promises.push(bbp.vm.eval_core.PromiseState { state: pr.state, result: pr.result, handled: pr.handled, reactions: move rs })
+    }
+    let suspended_asyncs: Vec<bbp.vm.eval_core.SuspendedAsync> = Vec.with_capacity(snap.suspended_asyncs.len())
+    for sa in snap.suspended_asyncs { suspended_asyncs.push(clone_suspended_async(sa)) }
+    let generators: Vec<bbp.vm.eval_core.GeneratorState> = Vec.with_capacity(snap.generators.len())
+    for g in snap.generators { generators.push(clone_generator(g)) }
+    let async_gens: Vec<bbp.vm.eval_core.AsyncGenState> = Vec.with_capacity(snap.async_gens.len())
+    for ag in snap.async_gens { async_gens.push(clone_async_gen(ag)) }
+    bbp.vm.eval_core.VmHeap {
+        strings: copy_vec(snap.strings)
+        units: copy_vec(snap.units)
+        consts: copy_vec(snap.consts)
+        objs: move objs
+        captures: copy_vec(snap.captures)
+        symbols: move symbols
+        sym_for: move sym_for
+        map_entries: move map_entries
+        dates: copy_vec(snap.dates)
+        regexps: move regexps
+        bound_fns: move bound_fns
+        proxies: copy_vec(snap.proxies)
+        buffers: move buffers
+        templates: copy_vec(snap.templates)
+        promises: move promises
+        promise_closures: copy_vec(snap.promise_closures)
+        promise_settled_flags: copy_vec(snap.promise_settled_flags)
+        promise_counters: copy_vec(snap.promise_counters)
+        microtasks: copy_vec(snap.microtasks)
+        microtask_head: hd.microtask_head
+        suspended_asyncs: move suspended_asyncs
+        generators: move generators
+        async_gens: move async_gens
+        typed_arrays: copy_vec(snap.typed_arrays)
+        stdout_buf: []
+        stderr_buf: []
+        prng_state: hd.prng_state
+        clock_ms: std.f64.from_bits(hd.clock_ms_bits)
+        global_id: hd.global_id
+        obj_proto: hd.obj_proto
+        arr_proto: hd.arr_proto
+        fn_proto: hd.fn_proto
+        str_proto: hd.str_proto
+        num_proto: hd.num_proto
+        bool_proto: hd.bool_proto
+        sym_proto: hd.sym_proto
+        map_proto: hd.map_proto
+        set_proto: hd.set_proto
+        date_proto: hd.date_proto
+        regexp_proto: hd.regexp_proto
+        bigint_proto: hd.bigint_proto
+        ab_proto: hd.ab_proto
+        dv_proto: hd.dv_proto
+        promise_proto: hd.promise_proto
+        gen_proto: hd.gen_proto
+        async_iter_proto: hd.async_iter_proto
+        async_gen_proto: hd.async_gen_proto
+        ta_proto: hd.ta_proto
+        ta_protos: copy_vec(snap.ta_protos)
+        err_proto: hd.err_proto
+        type_err_proto: hd.type_err_proto
+        range_err_proto: hd.range_err_proto
+        syntax_err_proto: hd.syntax_err_proto
+        ref_err_proto: hd.ref_err_proto
+        uri_err_proto: hd.uri_err_proto
+        eval_err_proto: hd.eval_err_proto
+        eval_fn_oid: hd.eval_fn_oid
+        locals: []
+        operands: []
+        frames: []
+        handlers: []
+        steps: hd.steps
+        fault: .None
+        threw: false
+        thrown_val: bbp.vm.value.js_undefined()
+    }
+}
+
+pub fn fork(snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.vm.eval_core.SessionVm> {
+    if !snap.validated && !validate(snap, mut ctrl) {
+        return .None
+    }
+    let code = build_code_from_snap(snap)
+    let objs = rebuild_objs_from_snap(snap)
+    let heap = build_heap_from_snap(snap, move objs)
+    ctrl.copied_bytes = footprint_bytes(snap)
+    .Some(bbp.vm.eval_core.SessionVm {
+        heap: move heap
+        code: move code
+        initialized: true
+    })
+}
+
+pub fn fork_timed(snap: VmSnapshot, mut ctrl: SnapControl) -> Option<(bbp.vm.eval_core.SessionVm, u64, u64, u64)> needs { std.sys.Clock } {
+    if !snap.validated && !validate(snap, mut ctrl) {
+        return .None
+    }
+    let t0 = std.sys.Clock.now()
+    let code = build_code_from_snap(snap)
+    let t1 = std.sys.Clock.now()
+    let objs = rebuild_objs_from_snap(snap)
+    let t2 = std.sys.Clock.now()
+    let heap = build_heap_from_snap(snap, move objs)
+    let t3 = std.sys.Clock.now()
+    ctrl.copied_bytes = footprint_bytes(snap)
+    .Some((
+        bbp.vm.eval_core.SessionVm {
+            heap: move heap
+            code: move code
+            initialized: true
+        },
+        t1 - t0,
+        t2 - t1,
+        t3 - t2
+    ))
+}
+
+pub fn restore_into(snap: VmSnapshot, mut dst: bbp.vm.eval_core.SessionVm, mut ctrl: SnapControl) -> bool {
+    if !snap.validated && !validate(snap, mut ctrl) {
+        return false
+    }
+    let hd = snap.header
+    let inc = hd.include_debug_code
+
+    // Restore Code in place reusing vector capacities.
+    if inc {
+        replace_vec_copy(mut dst.code.source_bytes, snap.source_bytes)
+        replace_vec_copy(mut dst.code.constants, snap.code_constants)
+        replace_vec_copy(mut dst.code.strings, snap.code_strings)
+        replace_vec_copy(mut dst.code.depths, snap.depths)
+        replace_vec_copy(mut dst.code.deep_depths, snap.deep_depths)
+        replace_vec_copy(mut dst.code.spans, snap.spans)
+        replace_vec_copy(mut dst.code.span_meta, snap.span_meta)
+        replace_vec_copy(mut dst.code.image, snap.image)
+        replace_vec_copy(mut dst.code.cold, snap.cold)
+        replace_vec_copy(mut dst.code.heights, snap.heights)
+        replace_vec_copy(mut dst.code.patterns, snap.patterns)
+        replace_vec_copy(mut dst.code.pattern_ops, snap.pattern_ops)
+    } else {
+        dst.code.source_bytes.clear()
+        dst.code.constants.clear()
+        dst.code.strings.clear()
+        dst.code.depths.clear()
+        dst.code.deep_depths.clear()
+        dst.code.spans.clear()
+        dst.code.span_meta.clear()
+        dst.code.image.clear()
+        dst.code.cold.clear()
+        dst.code.heights.clear()
+        dst.code.patterns.clear()
+        dst.code.pattern_ops.clear()
+    }
+    replace_vec_copy(mut dst.code.functions, snap.functions)
+    replace_vec_copy(mut dst.code.ins, snap.ins)
+    replace_vec_copy(mut dst.code.children, snap.children)
+    replace_vec_copy(mut dst.code.units, snap.code_units)
+    replace_vec_copy(mut dst.code.sites, snap.sites)
+    replace_vec_copy(mut dst.code.site_sources, snap.site_sources)
+    replace_vec_copy(mut dst.code.site_records, snap.site_records)
+    dst.code.valid = hd.code_valid
+    dst.code.error = .None
+    dst.code.error_pc = -1
+    dst.code.decoded = hd.code_decoded
+    dst.code.aot_enabled = hd.code_aot_enabled
+
+    // Restore VmHeap in place reusing existing Vec allocations.
+    restore_heap_into(snap, mut dst.heap)
+    dst.initialized = true
+    ctrl.copied_bytes = footprint_bytes(snap)
+    true
+}
+
+priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
+    let hd = snap.header
+    replace_vec_copy(mut h.strings, snap.strings)
+    replace_vec_copy(mut h.units, snap.units)
+    replace_vec_copy(mut h.consts, snap.consts)
+    replace_vec_copy(mut h.captures, snap.captures)
+
+    let n_objs = snap.objs.len()
+    if h.objs.len() > n_objs {
+        h.objs.truncate(n_objs)
+    }
+    let reuse_n = h.objs.len()
+    for i in 0..reuse_n {
+        let so = snap.objs[i]
+        let proto: Option<u32> = if (so.flags & FLAG_HAS_PROTO) != 0 { .Some(so.proto) } else { .None }
+        h.objs[i].kind = so.kind
+        h.objs[i].proto = proto
+        h.objs[i].func_id = so.func_id
+        h.objs[i].captures_start = so.captures_start.to_u64()
+        h.objs[i].captures_len = so.captures_len.to_u64()
+        h.objs[i].cell_val = so.cell_val
+        h.objs[i].cell_init = (so.flags & FLAG_CELL_INIT) != 0
+        h.objs[i].cell_immutable = (so.flags & FLAG_CELL_IMMUTABLE) != 0
+        h.objs[i].extensible = (so.flags & FLAG_EXTENSIBLE) != 0
+        h.objs[i].frozen = (so.flags & FLAG_FROZEN) != 0
+        h.objs[i].sealed = (so.flags & FLAG_SEALED) != 0
+        h.objs[i].iter_idx = so.iter_idx.to_u64()
+        h.objs[i].elems.clear()
+        if so.elems_len > 0 {
+            let st = so.elems_start.to_u64()
+            let ln = so.elems_len.to_u64()
+            h.objs[i].elems.reserve(ln)
+            for j in st..(st + ln) { h.objs[i].elems.push(snap.elems[j]) }
+        }
+        h.objs[i].props.clear()
+        if so.props_len > 0 {
+            let st = so.props_start.to_u64()
+            let ln = so.props_len.to_u64()
+            h.objs[i].props.reserve(ln)
+            for j in st..(st + ln) { h.objs[i].props.push(clone_prop(snap.props[j])) }
+        }
+        h.objs[i].priv_props.clear()
+        if so.priv_len > 0 {
+            let st = so.priv_start.to_u64()
+            let ln = so.priv_len.to_u64()
+            h.objs[i].priv_props.reserve(ln)
+            for j in st..(st + ln) { h.objs[i].priv_props.push(clone_prop(snap.priv_props[j])) }
+        }
+    }
+    if n_objs > reuse_n {
+        h.objs.reserve(n_objs - reuse_n)
+        for i in reuse_n..n_objs {
+            let so = snap.objs[i]
+            let proto: Option<u32> = if (so.flags & FLAG_HAS_PROTO) != 0 { .Some(so.proto) } else { .None }
+            let elems: Vec<bbp.vm.value.Value> = if so.elems_len == 0 {
+                []
+            } else {
+                let st = so.elems_start.to_u64()
+                let ln = so.elems_len.to_u64()
+                let v: Vec<bbp.vm.value.Value> = Vec.with_capacity(ln)
+                for j in st..(st + ln) { v.push(snap.elems[j]) }
+                move v
+            }
+            let props: Vec<bbp.vm.eval_core.Prop> = if so.props_len == 0 {
+                []
+            } else {
+                let st = so.props_start.to_u64()
+                let ln = so.props_len.to_u64()
+                let v: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(ln)
+                for j in st..(st + ln) { v.push(clone_prop(snap.props[j])) }
+                move v
+            }
+            let priv_props: Vec<bbp.vm.eval_core.Prop> = if so.priv_len == 0 {
+                []
+            } else {
+                let st = so.priv_start.to_u64()
+                let ln = so.priv_len.to_u64()
+                let v: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(ln)
+                for j in st..(st + ln) { v.push(clone_prop(snap.priv_props[j])) }
+                move v
+            }
+            h.objs.push(bbp.vm.eval_core.Obj {
+                kind: so.kind
+                proto
+                func_id: so.func_id
+                captures_start: so.captures_start.to_u64()
+                captures_len: so.captures_len.to_u64()
+                cell_val: so.cell_val
+                cell_init: (so.flags & FLAG_CELL_INIT) != 0
+                cell_immutable: (so.flags & FLAG_CELL_IMMUTABLE) != 0
+                extensible: (so.flags & FLAG_EXTENSIBLE) != 0
+                frozen: (so.flags & FLAG_FROZEN) != 0
+                sealed: (so.flags & FLAG_SEALED) != 0
+                iter_idx: so.iter_idx.to_u64()
+                elems: move elems
+                props: move props
+                priv_props: move priv_props
+            })
+        }
+    }
+
+    h.symbols.clear()
+    for sym in snap.symbols { h.symbols.push(sym.clone()) }
+    h.sym_for = Map.new()
+    for i in 0..snap.sym_for_keys.len() {
+        h.sym_for.insert(snap.sym_for_keys[i].clone(), snap.sym_for_vals[i])
+    }
+    h.map_entries.clear()
+    for mr in snap.map_ranges {
+        let st = mr.start.to_u64()
+        let ln = mr.len.to_u64()
+        let v: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = Vec.with_capacity(ln)
+        for j in st..(st + ln) { v.push(snap.map_pairs[j]) }
+        h.map_entries.push(move v)
+    }
+    replace_vec_copy(mut h.dates, snap.dates)
+    h.regexps.clear()
+    for r in snap.regexps { h.regexps.push(clone_regexp(r)) }
+    h.bound_fns.clear()
+    for bf in snap.bound_fns {
+        let st = bf.args_start.to_u64()
+        let ln = bf.args_len.to_u64()
+        let args: Vec<bbp.vm.value.Value> = Vec.with_capacity(ln)
+        for j in st..(st + ln) { args.push(snap.bound_args[j]) }
+        h.bound_fns.push(bbp.vm.eval_core.BoundFnState { target: bf.target, bound_this: bf.bound_this, bound_args: move args })
+    }
+    replace_vec_copy(mut h.proxies, snap.proxies)
+    h.buffers.clear()
+    for br in snap.buffer_ranges {
+        let st = br.start.to_u64()
+        let ln = br.len.to_u64()
+        let v: Vec<u8> = Vec.with_capacity(ln)
+        for j in st..(st + ln) { v.push(snap.buffer_bytes[j]) }
+        h.buffers.push(move v)
+    }
+    replace_vec_copy(mut h.templates, snap.templates)
+    h.promises.clear()
+    for pr in snap.promises {
+        let st = pr.react_start.to_u64()
+        let ln = pr.react_len.to_u64()
+        let rs: Vec<bbp.vm.eval_core.PromiseReaction> = Vec.with_capacity(ln)
+        for j in st..(st + ln) { rs.push(snap.promise_reactions[j]) }
+        h.promises.push(bbp.vm.eval_core.PromiseState { state: pr.state, result: pr.result, handled: pr.handled, reactions: move rs })
+    }
+    replace_vec_copy(mut h.promise_closures, snap.promise_closures)
+    replace_vec_copy(mut h.promise_settled_flags, snap.promise_settled_flags)
+    replace_vec_copy(mut h.promise_counters, snap.promise_counters)
+    replace_vec_copy(mut h.microtasks, snap.microtasks)
+    h.microtask_head = hd.microtask_head
+    h.suspended_asyncs.clear()
+    for sa in snap.suspended_asyncs { h.suspended_asyncs.push(clone_suspended_async(sa)) }
+    h.generators.clear()
+    for g in snap.generators { h.generators.push(clone_generator(g)) }
+    h.async_gens.clear()
+    for ag in snap.async_gens { h.async_gens.push(clone_async_gen(ag)) }
+    replace_vec_copy(mut h.typed_arrays, snap.typed_arrays)
+    replace_vec_copy(mut h.ta_protos, snap.ta_protos)
+
+    h.stdout_buf.clear()
+    h.stderr_buf.clear()
+    h.prng_state = hd.prng_state
+    h.clock_ms = std.f64.from_bits(hd.clock_ms_bits)
+    h.global_id = hd.global_id
+    h.obj_proto = hd.obj_proto
+    h.arr_proto = hd.arr_proto
+    h.fn_proto = hd.fn_proto
+    h.str_proto = hd.str_proto
+    h.num_proto = hd.num_proto
+    h.bool_proto = hd.bool_proto
+    h.sym_proto = hd.sym_proto
+    h.map_proto = hd.map_proto
+    h.set_proto = hd.set_proto
+    h.date_proto = hd.date_proto
+    h.regexp_proto = hd.regexp_proto
+    h.bigint_proto = hd.bigint_proto
+    h.ab_proto = hd.ab_proto
+    h.dv_proto = hd.dv_proto
+    h.promise_proto = hd.promise_proto
+    h.gen_proto = hd.gen_proto
+    h.async_iter_proto = hd.async_iter_proto
+    h.async_gen_proto = hd.async_gen_proto
+    h.ta_proto = hd.ta_proto
+    h.err_proto = hd.err_proto
+    h.type_err_proto = hd.type_err_proto
+    h.range_err_proto = hd.range_err_proto
+    h.syntax_err_proto = hd.syntax_err_proto
+    h.ref_err_proto = hd.ref_err_proto
+    h.uri_err_proto = hd.uri_err_proto
+    h.eval_err_proto = hd.eval_err_proto
+    h.eval_fn_oid = hd.eval_fn_oid
+    h.locals.clear()
+    h.operands.clear()
+    h.frames.clear()
+    h.handlers.clear()
+    h.steps = hd.steps
+    h.fault = .None
+    h.threw = false
+    h.thrown_val = bbp.vm.value.js_undefined()
+}
