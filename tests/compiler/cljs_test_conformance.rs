@@ -6,6 +6,7 @@
 //! the persistent cache of test namespaces, and `--optimize advanced`
 //! removing tests nothing runs. Every program runs in Node at `none` and
 //! `advanced` and, where it needs no timers, in the embedded V8 of `-e`.
+use crate::diagnostic_paths::relative;
 use crate::temp_dir::TempDir;
 use std::{
     fs,
@@ -34,32 +35,6 @@ fn write(root: &Path, path: &str, source: &str) {
     let path = root.join(path);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, source).unwrap();
-}
-
-/// `text` with the source root `root` written as `SRC`.
-fn relative(text: String, root: &Path) -> String {
-    let canonical = light_cljs::canonical_path::canonicalize(root).unwrap();
-    let out = text
-        .replace(canonical.to_str().unwrap(), "SRC")
-        .replace(root.to_str().unwrap(), "SRC");
-    #[cfg(windows)]
-    {
-        let mut normalized = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while let Some(pos) = rest.find("SRC\\") {
-            normalized.push_str(&rest[..pos]);
-            rest = &rest[pos..];
-            let end = rest
-                .find(|c: char| matches!(c, ':' | ')' | '"' | '\n' | ' '))
-                .unwrap_or(rest.len());
-            normalized.push_str(&rest[..end].replace('\\', "/"));
-            rest = &rest[end..];
-        }
-        normalized.push_str(rest);
-        normalized
-    }
-    #[cfg(not(windows))]
-    out
 }
 
 /// The JavaScript of an uncached build of `entry` at `level`.

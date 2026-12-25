@@ -3,6 +3,7 @@
 //! `^:async` tests, `test-ns-hook` and `run-all-tests`, in `compile --entry`
 //! builds at every optimization level (uncached and cached), `-e` and
 //! `repl`, with custom `assert-expr` methods and the macros' errors.
+use crate::diagnostic_paths::relative;
 use crate::temp_dir::TempDir;
 use std::{
     fs,
@@ -53,33 +54,6 @@ fn write(root: &Path, path: &str, source: &str) {
 /// written as `SRC`.
 fn run_node(js: &str, root: &Path) -> String {
     relative(crate::canonical_json::node_stdout(js), root)
-}
-
-/// `text` with the source root `root` written as `SRC`.
-fn relative(text: String, root: &Path) -> String {
-    let canonical = light_cljs::canonical_path::canonicalize(root).unwrap();
-    let out = text
-        .replace(canonical.to_str().unwrap(), "SRC")
-        .replace(root.to_str().unwrap(), "SRC");
-    #[cfg(windows)]
-    {
-        // Normalize Windows separators inside replaced `SRC\...` source paths.
-        let mut normalized = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while let Some(pos) = rest.find("SRC\\") {
-            normalized.push_str(&rest[..pos]);
-            rest = &rest[pos..];
-            let end = rest
-                .find(|c: char| matches!(c, ':' | ')' | '"' | '\n' | ' '))
-                .unwrap_or(rest.len());
-            normalized.push_str(&rest[..end].replace('\\', "/"));
-            rest = &rest[end..];
-        }
-        normalized.push_str(rest);
-        normalized
-    }
-    #[cfg(not(windows))]
-    out
 }
 
 /// Four test namespaces, two requiring `cljs.test` and two `clojure.test`,
