@@ -104,7 +104,7 @@ priv fn compile_overlay_ns(
         }
         let _ = na.analyze_one(inp, i + 1 == n) catch { _ => { assert false; return ("", []) } }
     }
-    let snap = na.wave_snapshot()
+    let snap = na.shared_wave_snapshot()
     let pubs: Vec<light_cljs.analyzer.NamespacePublication> = []
     let cb = light_cljs.compiler_reader.CoreBindings.new()
     for i in wave_start..n {
@@ -114,10 +114,10 @@ priv fn compile_overlay_ns(
         let ch_opt = inputs[i].3
         let aliases = clone_aliases(inputs[i].4.view_of())
         let reqs = clone_strs(inputs[i].5.view_of())
-        let tree = light_cljs.parser.parse(src) catch { _ => { assert false; return ("", []) } }
+        let tree = light_cljs.parser.parse(src) catch { _ => { snap.release(); assert false; return ("", []) } }
         let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match ch_opt {
             .Some((cp, cs)) => {
-                let ctree = light_cljs.parser.parse(cs) catch { _ => { assert false; return ("", []) } }
+                let ctree = light_cljs.parser.parse(cs) catch { _ => { snap.release(); assert false; return ("", []) } }
                 .Some(light_cljs.analyzer.CompileHalfInput { path: cp.clone(), source: cs.clone(), syntax: move ctree })
             }
             .None => .None
@@ -137,11 +137,13 @@ priv fn compile_overlay_ns(
             drain_before: false
         }
         let job = snap.job(i)
-        let (p, cb2) = job.analyze_overlay(inp, i + 1 == n, move cb) catch { _ => { assert false; return ("", []) } }
+        let (ov_res, _) = job.analyze_overlay_owned(move inp, i + 1 == n, move cb)
+        let .Ok((p, cb2)) = ov_res else { snap.release(); assert false; return ("", []) }
         cb = move cb2
         pubs.push(move p)
     }
-    // Publish in canonical order (after all siblings ran from the same WaveSnapshot!).
+    snap.release()
+    // Publish in canonical order (after all siblings ran from the same SharedWaveSnapshot!).
     let rev: Vec<light_cljs.analyzer.NamespacePublication> = []
     while !pubs.is_empty() {
         let p = pubs.pop() catch { std.NotFound { .. } => break }
@@ -212,26 +214,29 @@ test "stage6_par1 overlay detects foreign global mutation and added keys" {
         name: "app.a", source: "(ns app.a) (declare x) (defn f [] x)", syntax: move t0,
         compile_half: .None, aliases: [], r#requires: [], resolution: move r0, source_index: 0, drain_before: false
     }, false)?
-    let snap = na.wave_snapshot()
-    assert snap.snap_globals_len == na.globals_len()
     let t1 = light_cljs.parser.parse("(ns app.b) (def y 42) (def z (+ y 1))")?
     let r1 = light_cljs.analyzer.NamespaceResolution.empty()
     r1.source_name = .Some("app/b.cljs")
     let cb = light_cljs.compiler_reader.CoreBindings.new()
-    let (pub_b, _) = snap.job(1).analyze_overlay(light_cljs.analyzer.NamespaceInput {
+    let snap = na.shared_wave_snapshot()
+    let snap_globals_len = snap.snap_globals_len
+    assert snap_globals_len == na.globals_len()
+    let (ov_res, _) = snap.job(1).analyze_overlay_owned(light_cljs.analyzer.NamespaceInput {
         name: "app.b", source: "(ns app.b) (def y 42) (def z (+ y 1))", syntax: move t1,
         compile_half: .None, aliases: [], r#requires: [], resolution: move r1, source_index: 1, drain_before: false
-    }, false, move cb)?
+    }, false, move cb)
+    snap.release()
+    let (pub_b, _) = ov_res?
     assert !pub_b.mutated_foreign_ns
     assert pub_b.added_global_keys.len() >= 2
-    assert !na.has_global_in_namespace_since(snap.snap_globals_len, "app.b")
+    assert !na.has_global_in_namespace_since(snap_globals_len, "app.b")
     let _ = na.publish_overlay_namespace(move pub_b, light_cljs.analyzer.LOCAL_UNIT_BASE_ID)
-    assert na.has_global_in_namespace_since(snap.snap_globals_len, "app.b")
-    assert na.has_any_global_key_since(snap.snap_globals_len, [("app.b", "y")])
-    assert !na.has_any_global_key_since(snap.snap_globals_len, [("app.b", "missing")])
+    assert na.has_global_in_namespace_since(snap_globals_len, "app.b")
+    assert na.has_any_global_key_since(snap_globals_len, [("app.b", "y")])
+    assert !na.has_any_global_key_since(snap_globals_len, [("app.b", "missing")])
 }
 
-test "stage6_par1 append_published propagates changed_globals and protocols" {
+test "stage6_par1 append_delta_published propagates changed_globals and protocols" {
     let prog = light_cljs.ir.Program.new()
     let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
     prog.namespaces.push("app.a")
@@ -239,22 +244,43 @@ test "stage6_par1 append_published propagates changed_globals and protocols" {
         type_descriptor: false, declared: false, unbound: true, constant: false, define: false, boolean_tag: false
         metadata: .None, ns: "app.a", name: "p", span: sp, source_index: 0
     })
-    let (frag, shared) = light_cljs.program_fragment.compact_resolution_snapshot(prog)
+    let shared = light_cljs.program_fragment.SharedPrefix {
+        exprs: prog.exprs.len()
+        strings: prog.strings.len()
+        named_literals: prog.named_literals.len()
+        locals: prog.locals.len()
+        recur_targets: prog.recur_targets.len()
+        globals: prog.globals.len()
+        js_globals: prog.js_globals.len()
+        namespaces: prog.namespaces.len()
+        reader_contexts: prog.reader_contexts.len()
+        origin_exprs: []
+        origin_strings: []
+        origin_named: []
+        publication: .None
+    }
     let store = light_cljs.name_index.NameIndexStore.new()
     let names = light_cljs.name_index.NameIndex.new()
     let ir0 = store.insert(names, "app.a", "p", light_cljs.ir.GlobalId { index: 0 })
     names = ir0.index
-    let meta_id = light_cljs.ir.ExprId { index: frag.exprs.len() }
+    let frag = light_cljs.ir.Program.new()
+    let meta_id = light_cljs.ir.ExprId { index: shared.exprs + frag.exprs.len() }
     frag.exprs.push(light_cljs.ir.Expr { kind: .Map([]), span: sp, context: .Value, source_index: 0, compile_half: false })
-    frag.globals[0].declared = true
-    frag.globals[0].unbound = false
-    frag.globals[0].metadata = .Some(meta_id)
-    frag.protocols.insert(light_cljs.ir.GlobalId { index: 0 }, [
-        light_cljs.ir.ProtocolMethod { global: light_cljs.ir.GlobalId { index: 0 }, key: "m", arities: [1], variadic: .None }
-    ])
     frag.root = meta_id
-    let (root, pub_ids, _next) = light_cljs.program_fragment.append_published(
-        mut prog, move frag, shared, "app.a", mut store, names, [0]
+    let gb = light_cljs.program_fragment.clone_global_binding(prog.globals[0])
+    gb.declared = true
+    gb.unbound = false
+    gb.metadata = .Some(meta_id)
+    let proto_ms: Vec<light_cljs.ir.ProtocolMethod> = [
+        light_cljs.ir.ProtocolMethod { global: light_cljs.ir.GlobalId { index: 0 }, key: "m", arities: [1], variadic: .None }
+    ]
+    let changed: Vec<(u64, light_cljs.ir.GlobalBinding, Option<Vec<light_cljs.ir.ProtocolMethod>>, bool)> = [
+        (0, move gb, .Some(move proto_ms), false)
+    ]
+    let js_idx: Map<str, u64> = Map.new()
+    let js_n: u64 = 0
+    let (root, pub_ids, _next) = light_cljs.program_fragment.append_delta_published(
+        mut prog, move frag, shared, "app.a", mut store, names, prog.lazy_namespaces.len(), changed.view_of(), [], mut js_idx, mut js_n
     )
     assert prog.globals[0].declared
     assert !prog.globals[0].unbound

@@ -7,15 +7,6 @@ namespace light_cljs.analyzer
 
 pub const LOCAL_UNIT_BASE_ID: u64 = 1u64 << 30
 
-pub struct WaveSnapshot {
-    base: CompactResolutionSnapshot
-    pub snap_globals_len: u64
-    pub snap_mutation_len: u64
-    options: light_cljs.ir.AnalysisOptions
-    scope_override: Option<u64>
-    assertions_enabled: bool
-}
-
 pub linear struct SharedWaveSnapshot {
     base: std.sync.Shared<CompactResolutionSnapshot>
     pub snap_globals_len: u64
@@ -252,30 +243,6 @@ priv fn build_compact_snapshot(mut na: NamespaceAnalysis) -> CompactResolutionSn
     }
 }
 
-pub fn NamespaceAnalysis.wave_snapshot(mut na: NamespaceAnalysis) -> WaveSnapshot {
-    let base = build_compact_snapshot(mut na)
-    let snap_globals_len = base.shared_globals
-    let snap_mutation_len = na.global_mutations.len()
-    WaveSnapshot {
-        base: move base
-        snap_globals_len
-        snap_mutation_len
-        options: na.options
-        scope_override: na.scope_override
-        assertions_enabled: na.assertions_enabled
-    }
-}
-
-pub fn WaveSnapshot.job(snap: WaveSnapshot, source_index: u64) -> NamespaceJob {
-    NamespaceJob {
-        source_index
-        base: std.sync.Shared.new(clone_compact_snapshot(snap.base))
-        options: snap.options
-        scope_override: snap.scope_override
-        assertions_enabled: snap.assertions_enabled
-    }
-}
-
 pub fn NamespaceAnalysis.shared_wave_snapshot(mut na: NamespaceAnalysis) -> SharedWaveSnapshot {
     let base_val = build_compact_snapshot(mut na)
     let snap_globals_len = base_val.shared_globals
@@ -308,38 +275,6 @@ pub fn SharedWaveSnapshot.release(move snap: SharedWaveSnapshot) {
 pub fn NamespaceJob.release(move job: NamespaceJob) {
     let NamespaceJob { base, .. } = move job
     release_compact_snap(move base)
-}
-
-priv fn clone_input_owned(inp: NamespaceInput) -> NamespaceInput {
-    let ch: Option<CompileHalfInput> = match inp.compile_half {
-        .Some(c) => .Some(CompileHalfInput {
-            path: c.path.clone()
-            source: c.source.clone()
-            syntax: light_cljs.parser.SyntaxTree {
-                nodes: clone_nodes(c.syntax.nodes.view_of())
-                roots: clone_node_ids(c.syntax.roots.view_of())
-            }
-        })
-        .None => .None
-    }
-    let aliases: Vec<AliasPair> = Vec.with_capacity(inp.aliases.len())
-    for i in 0..inp.aliases.len() {
-        aliases.push(AliasPair { alias: inp.aliases[i].alias.clone(), target: inp.aliases[i].target.clone() })
-    }
-    NamespaceInput {
-        name: inp.name.clone()
-        source: inp.source.clone()
-        syntax: light_cljs.parser.SyntaxTree {
-            nodes: clone_nodes(inp.syntax.nodes.view_of())
-            roots: clone_node_ids(inp.syntax.roots.view_of())
-        }
-        compile_half: move ch
-        aliases: move aliases
-        r#requires: clone_str_vec(inp.r#requires.view_of())
-        resolution: inp.resolution.duplicate()
-        source_index: inp.source_index
-        drain_before: inp.drain_before
-    }
 }
 
 priv fn configure_delta_analyzer(
@@ -776,16 +711,6 @@ priv fn analyze_overlay_impl(
         move mh_back,
         false
     )
-}
-
-pub fn NamespaceJob.analyze_overlay(
-    move job: NamespaceJob
-    inp: NamespaceInput
-    is_entry_result: bool
-    move core_bindings: light_cljs.compiler_reader.CoreBindings
-) -> Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError> {
-    let (res, _, _) = analyze_overlay_impl(move job, clone_input_owned(inp), is_entry_result, move core_bindings, .None)
-    res
 }
 
 pub fn NamespaceJob.analyze_overlay_owned(
