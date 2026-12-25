@@ -681,6 +681,7 @@ fn build_in(
     let control = evaluator.control();
     let _names = crate::generated_names::enter_namespace(crate::generated_names::BOOTSTRAP_SCOPE);
     let _unlogged = crate::generated_names::unlogged();
+    let _unrecorded = crate::macro_host::MacroFreeUnit::suspend();
     let mut bootstrap = Bootstrap {
         evaluator,
         functions: HashMap::new(),

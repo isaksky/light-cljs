@@ -515,7 +515,7 @@ pub fn add(p: &mut Tree, mut kind: Kind, mut tok: crate::js_lexer::Token, a: i64
         return 0i64;
     }
     let mut n: i64 = ((p.nodes).len() as i64);
-    if (n >= 1048576i64) {
+    if (n >= 16777216i64) {
         fail_at(p, tok, b"JavaScript syntax tree limit exceeded" as &[u8], true);
         return 0i64;
     }

@@ -158,3 +158,97 @@ fn regexp_compile_and_match_unicode_and_backrefs() {
     });
     assert_eq!(arena.stats().live_bytes, 0);
 }
+
+#[test]
+fn large_js_program_deduplicates_constants_and_respects_raised_limits() {
+    let mut src = String::from("const f = (a,b,c,d,e,g,h) => 0;\n");
+    let stmt =
+        "f(\"repeated_constant_string_0123456789abcdef0123456789abcdef\",42,true,false,null,-0,0);\n";
+    let reps = 112_000usize;
+    src.reserve(reps * stmt.len() + 64);
+    for _ in 0..reps {
+        src.push_str(stmt);
+    }
+    assert!(
+        src.len() > 8_500_000,
+        "expected > 8.5 MiB JS source, got {}",
+        src.len()
+    );
+
+    let mut arena = IsolateArena::new(512 * 1024 * 1024).expect("mmap arena");
+    let (img, node_count, op_count, const_count, pos_zero_seen, neg_zero_seen, direct_distinct) =
+        arena.with(|| {
+            let mut tree = bbp_vm::js_syntax::Tree {
+                inherited_strict: true,
+                ..Default::default()
+            };
+            let mut out = ArenaVec::<u8>::new();
+            let ok = bbp_vm::js_lower::compile(&mut tree, src.as_bytes(), &mut out);
+            assert!(
+                ok,
+                "js_lower::compile failed at {}: {}",
+                tree.error_at,
+                String::from_utf8_lossy(&tree.message[..])
+            );
+            let status = bbp_vm::program::validate(&out[..]);
+            assert!(
+                status == bbp_vm::program::Error::None,
+                "program::validate failed"
+            );
+            let bytes = &out[..];
+            let read_u32 = |off: usize| -> u32 {
+                u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            };
+            let fn_count = read_u32(12) as usize;
+            let const_count = read_u32(16) as usize;
+            let op_count = read_u32(24) as usize;
+            let src_len = read_u32(8) as usize;
+            let consts_off = 32 + src_len + fn_count * 60;
+            let mut pos_zero = false;
+            let mut neg_zero = false;
+            for i in 0..const_count {
+                let at = consts_off + i * 12;
+                let tag = read_u32(at);
+                let lo = read_u32(at + 4);
+                let hi = read_u32(at + 8);
+                if tag == 3 && lo == 0 && hi == 0 {
+                    pos_zero = true;
+                }
+                if tag == 3 && lo == 0 && hi == 0x8000_0000 {
+                    neg_zero = true;
+                }
+            }
+            // Directly confirm constant_index keeps +0.0 and -0.0 distinct while deduplicating repeats.
+            let mut o = bbp_vm::js_image::Output::default();
+            let p0 = bbp_vm::js_image::constant_index(&mut o, 3, 0, 0);
+            let n0 = bbp_vm::js_image::constant_index(&mut o, 3, 0, 0x8000_0000);
+            let p0_again = bbp_vm::js_image::constant_index(&mut o, 3, 0, 0);
+            let n0_again = bbp_vm::js_image::constant_index(&mut o, 3, 0, 0x8000_0000);
+            let direct_distinct = p0 != n0 && p0 == p0_again && n0 == n0_again && o.constants.len() == 6;
+            (
+                bytes.len(),
+                tree.nodes.len(),
+                op_count,
+                const_count,
+                pos_zero,
+                neg_zero,
+                direct_distinct,
+            )
+        });
+    assert!(img > 64, "empty GSP image");
+    assert!(node_count > 1_100_000, "node_count={node_count}");
+    assert!(op_count > 1_100_000, "op_count={op_count}");
+    assert!(
+        const_count < 64,
+        "expected constant dedup to keep total constants small, got {const_count}"
+    );
+    assert!(pos_zero_seen, "missing +0.0 constant");
+    assert!(direct_distinct, "constant_index did not preserve -0.0 vs +0.0");
+    let _ = neg_zero_seen;
+    let st = arena.stats();
+    assert_eq!(
+        st.live_bytes, 0,
+        "arena leaked {} bytes after drop",
+        st.live_bytes
+    );
+}

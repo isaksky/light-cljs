@@ -1842,7 +1842,7 @@ fn cache_publishing_respects_two_cpu_slots() {
     // More than `PUBLISH_BATCH_SIZE` (64) + `DRAIN_LAG` (6) so at least one
     // full batch commits (index decode/encode/SHA-256) mid-build before
     // analysis finishes.
-    const NS_COUNT: usize = 76;
+    const NS_COUNT: usize = 120;
 
     #[derive(Clone)]
     struct SlotInstrumentedProvider {
@@ -2045,6 +2045,14 @@ fn cache_publishing_respects_two_cpu_slots() {
                 w_ids.lock().unwrap().insert(tid);
                 if count < 3 {
                     std::thread::sleep(Duration::from_millis(10));
+                } else if matches!(kind, CacheCpuKind::ArtifactEncodeHash)
+                    && (64..84).contains(&count)
+                    && i_cnt.load(Ordering::SeqCst) == 0
+                {
+                    // Give the background I/O committer time to finish the first
+                    // 64-file write_staged batch under parallel test FS contention,
+                    // then return to the pool loop so this worker can run IndexEncodeHash.
+                    std::thread::sleep(Duration::from_millis(15));
                 }
                 let log_after = log.lock().unwrap().len();
                 conc.fetch_add(log_after.saturating_sub(log_before), Ordering::SeqCst);

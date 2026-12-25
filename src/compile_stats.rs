@@ -177,6 +177,8 @@ pub struct MemoryCounts {
     /// ([`live_counts`]): set by the caller that reports the compilation, as
     /// the CLI does once the build's macro host is dropped.
     pub live: Option<LiveCounts>,
+    pub child_peak_rss: Option<u64>,
+    pub peak_children: usize,
 }
 
 /// The most parsed syntax trees the loader held at once: their files, and
@@ -683,6 +685,10 @@ impl CompileStats {
             line("memory.live.engine-handles", &live.engine_handles);
             line("memory.live.bridge-payloads", &live.bridge_payloads);
         }
+        if let Some(bytes) = memory.child_peak_rss {
+            line("memory.child-peak-rss-bytes", &bytes);
+            line("memory.peak-children", &memory.peak_children);
+        }
         out.push_str("[macro-calls-by-namespace]\n");
         let mut order = (0..self.namespaces.len()).collect::<Vec<_>>();
         // Most calls first; ties in source order.
@@ -756,6 +762,8 @@ mod tests {
                     units: 7,
                 },
                 live: None,
+                child_peak_rss: None,
+                peak_children: 0,
             },
             ..CompileStats::default()
         };

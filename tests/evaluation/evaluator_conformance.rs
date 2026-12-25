@@ -288,11 +288,13 @@ fn quoted_macro_diagnostic_receipts_preserve_exact_historical_gap_bodies() {
 // JavaScript or the observe callback reaches the limit first depend on native
 // frame sizes. Compare the shape of the recorded and current observations.
 const STACK_DEPTH_DEPENDENT: &[&str] = &["sci-deferred-lazy-reentry"];
-const STACK_EXHAUSTED: [&str; 4] = [
+const STACK_EXHAUSTED: [&str; 6] = [
     "Error: Maximum call stack size exceeded",
     "Error: user/observe: Error: Maximum call stack size exceeded",
     "RangeError: Maximum call stack size exceeded",
     "Error: user/observe: RangeError: Maximum call stack size exceeded",
+    "InternalError: stack overflow",
+    "Error: user/observe: InternalError: stack overflow",
 ];
 const REALIZING: &str = " (bool false)";
 
@@ -807,9 +809,9 @@ fn with_v8_macro_location<'a>(id: &str, expected: &'a str) -> std::borrow::Cow<'
     ))
 }
 
-/// Preserve the recorded effects and output while checking V8's exact wording
-/// for the historical cases that fail in a JavaScript intrinsic.
-#[cfg(light_native)]
+/// Preserve the recorded effects and output while checking the engine's exact
+/// wording for the historical cases that fail in a JavaScript intrinsic.
+#[cfg(light_v8)]
 fn with_v8_runtime_diagnostic<'a>(id: &str, expected: &'a str) -> std::borrow::Cow<'a, str> {
     use std::borrow::Cow;
     let message = match id {
@@ -849,6 +851,54 @@ fn with_v8_runtime_diagnostic<'a>(id: &str, expected: &'a str) -> std::borrow::C
         }
         "sci-string-subs-type" => "value.substring is not a function",
         "sci-xf-bounds-bad-while" => "pred.call is not a function",
+        _ => return Cow::Borrowed(expected),
+    };
+    let (_, rest) = expected
+        .strip_prefix("(diagnostic ")
+        .and_then(|fields| fields.split_once(")\t"))
+        .expect("recorded runtime diagnostic and observation fields");
+    Cow::Owned(format!(
+        "(diagnostic {})\t{rest}",
+        wire(&format!("TypeError: {message}"))
+    ))
+}
+
+#[cfg(light_bbp)]
+fn with_v8_runtime_diagnostic<'a>(id: &str, expected: &'a str) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let message = match id {
+        "sci-control-case-map"
+        | "sci-control-case-set"
+        | "sci-coll-merge-with-invalid"
+        | "sci-coll-update-invalid"
+        | "sci-into-xf-bad-return-empty"
+        | "sci-into-xf-bad-xf"
+        | "sci-lazy-probe-map-invalid-demand"
+        | "sci-lazy-probe-mapcat-invalid-construction"
+        | "sci-transduce-bad-xf-return-empty"
+        | "sci-xf-cat-bad-mapper"
+        | "sci-into-xf-bad-return"
+        | "sci-transduce-bad-xf-return"
+        | "sci-xf-basic-bad-downstream"
+        | "sci-xf-bounds-bad-downstream"
+        | "sci-xf-cat-bad-downstream"
+        | "sci-xf-partition-bad-downstream"
+        | "sci-state-watch-invalid"
+        | "sci-string-case-coercion"
+        | "sci-string-reverse-type"
+        | "sci-string-trim-type"
+        | "sci-string-subs-type"
+        | "sci-xf-bounds-bad-while" => "not a function",
+        "sci-io-read-string-type" | "sci-io-with-in-type" => {
+            "Expected input string and source name"
+        }
+        "sci-state-swap-arity" => "cannot read property 'cljs$lang$applyTo' of undefined",
+        "sci-state-validator-get-arity" => "cannot read property 'validator' of undefined",
+        "sci-state-watch-nil" => "cannot read property 'call' of null",
+        "sci-string-escape-arity" => "cannot read property 'call' of undefined",
+        "sci-string-replace-arity" | "sci-string-replace-callable-type" => {
+            "literal replacement requires a string"
+        }
         _ => return Cow::Borrowed(expected),
     };
     let (_, rest) = expected

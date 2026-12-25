@@ -681,6 +681,9 @@ mod inprocess {
     pub(super) unsafe fn bbp_chan_cancel(handle: u64) {
         bbp_host::direct::cancel(handle);
     }
+    pub(super) unsafe fn bbp_chan_set_defer_jobs(handle: u64, defer: bool) {
+        bbp_host::direct::set_defer_jobs(handle, defer);
+    }
     pub(super) unsafe fn bbp_chan_close(handle: u64, wait_ms: i32, cancel_now: i32) {
         bbp_host::direct::close(handle, wait_ms, cancel_now);
     }
@@ -2297,6 +2300,11 @@ impl HostEvaluator {
         }
         Self::open_bbp(Rc::new(child), control, true)
     }
+    pub(crate) fn enable_deferred_jobs(&self) {
+        if let Some(host) = self.0.application.transport.get().and_then(Weak::upgrade) {
+            unsafe { inprocess::bbp_chan_set_defer_jobs(host.channel, true) };
+        }
+    }
     pub fn control(&self) -> ExecutionControl {
         self.0.control.clone()
     }
@@ -2348,7 +2356,8 @@ impl HostEvaluator {
         string(&self.item("print", id)?)
     }
     pub fn string(&self, id: ValueId) -> Result<String, EvalError> {
-        string(&self.item("string", id)?)
+        String::from_utf16(self.item("string", id)?.text()?)
+            .map_err(|_| error("invalid Unicode string"))
     }
     pub fn number(&self, id: ValueId) -> Result<f64, EvalError> {
         match self.item("number", id)? {
@@ -2559,7 +2568,9 @@ impl crate::evaluator::SessionEvaluator for HostEvaluator {
         Ok(self.value(self.service("lastError", "[]")?.id()?))
     }
     fn run_jobs(&self, keep: bool) -> Result<(), EvalError> {
-        self.service("runJobs", &format!("[{keep}]")).map(drop)
+        self.service("holdError", "[]")?;
+        self.service("drainJobs", "[]")?;
+        self.service("finishJobs", &format!("[{keep}]")).map(drop)
     }
     fn unhandled_rejections(&self, limit: u32, raise: bool) -> Result<Vec<String>, EvalError> {
         self.service("takeRejections", &format!("[{limit},{raise}]"))?

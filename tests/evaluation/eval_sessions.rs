@@ -839,7 +839,7 @@ fn promise_jobs_stay_within_the_session_limits() {
                 timeout: std::time::Duration::from_millis(200),
                 ..Default::default()
             },
-            "(defn again [_] (.then (js/Promise.resolve) again)) (again nil)",
+            "(defn again [_] (.then (js/Promise.resolve) again) nil) (again nil)",
             "deadline exceeded",
         ),
         (

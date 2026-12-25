@@ -4288,6 +4288,9 @@ fn analyze_entry_with_loader(
                         .map_or(0, |cljc| cljc.source.len());
                 crate::compile_trace::namespace(index, &file.name, source_len, &file.requires);
                 macros.observe(|log| log.window = index as u32);
+                if let Some(session) = macros.session_handle() {
+                    session.set_namespace_source(index);
+                }
                 build.analyze(index, &file.name, file.path.to_str());
                 // A cancelled compilation stops at the next namespace.
                 if let Some(reason) = control.and_then(|control| control.check().err()) {

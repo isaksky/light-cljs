@@ -10,7 +10,7 @@ pub fn build_scopes(p: &mut crate::js_syntax::Tree) -> bool {
 }
 
 pub fn enter_function(p: &mut crate::js_syntax::Tree, n: i64, outer: i64, mut name: crate::js_lexer::Token) {
-    if (((p.functions).len() as i64) >= 65536i64) {
+    if (((p.functions).len() as i64) >= 1048576i64) {
         { let _a0 = p.nodes[(n) as usize].tok; crate::js_syntax::fail_at(p, _a0, b"Too many functions" as &[u8], true) };
         return;
     }
