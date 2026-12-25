@@ -866,10 +866,22 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         return light_cljs.stage5c_cli.run_stage5c_cmd(args)
     }
     if cmd == "compile" {
-        return provide { std.tasks.PoolTasks } { light_cljs.compile_cli.run_compile_cmd(args) }
+        return provide { std.os.Libc } {
+            provide { std.sys.SystemProcess } {
+                provide { std.sys.Clock.Live } {
+                    provide { std.tasks.PoolTasks } { light_cljs.compile_cli.run_compile_cmd(args) }
+                }
+            }
+        }
     }
     if cmd == "release" {
-        return provide { std.tasks.PoolTasks } { light_cljs.compile_cli.run_release_cmd(args) }
+        return provide { std.os.Libc } {
+            provide { std.sys.SystemProcess } {
+                provide { std.sys.Clock.Live } {
+                    provide { std.tasks.PoolTasks } { light_cljs.compile_cli.run_release_cmd(args) }
+                }
+            }
+        }
     }
     if cmd == "debug" {
         return light_cljs.compile_cli.run_debug_command(args)
@@ -889,7 +901,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         return provide { std.tasks.PoolTasks } { light_cljs.stage6b_cli.run_stage6b_cmd(args) }
     }
     if cmd == "deps" {
-        return light_cljs.deps_cli.run_deps_cmd(args)
+        return provide { std.os.Libc } {
+            provide { std.sys.SystemProcess } {
+                provide { std.sys.Clock.Live } {
+                    light_cljs.deps_cli.run_deps_cmd(args)
+                }
+            }
+        }
     }
     if cmd.starts_with("stage6c-config-") {
         return light_cljs.stage6c_config_cli.run_stage6c_config_cmd(args)
@@ -930,6 +948,15 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             provide { std.sys.SystemProcess } {
                 provide { std.sys.Clock.Live } {
                     light_cljs.stage6e2_cli.run_stage6e2_cmd(args)
+                }
+            }
+        }
+    }
+    if cmd.starts_with("stage6f-") {
+        return provide { std.os.Libc } {
+            provide { std.sys.SystemProcess } {
+                provide { std.sys.Clock.Live } {
+                    light_cljs.stage6f_cli.run_stage6f_cmd(args)
                 }
             }
         }

@@ -779,7 +779,7 @@ priv fn run_one_build(
     release: bool,
     f: CmdFlags,
     cmd: str
-) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CmdError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } fails { CmdError } {
     let words = "$cmd ${s.name}"
     let is_test = validate_test_target(s, f, words)?
     if is_test {
@@ -927,7 +927,7 @@ priv fn run_one_build(
     eprintln("[:${s.name}] Build completed in $ms ms: $out_dir")
 }
 
-pub fn run_config_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_config_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
     let typed: Vec<str> = []
     let i: u64 = 1
     while i < args.len() && !args[i].starts_with("-") {

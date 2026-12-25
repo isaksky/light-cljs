@@ -180,7 +180,7 @@ priv fn resolve_report(
     activation: light_cljs.source_deps.Activation,
     inactive_hint: Option<str>,
     missing_default_manifest_hint: bool
-) -> light_cljs.deps_tree.DepsInspectionReport needs { std.sys.Fs } fails { DepsCliError } {
+) -> light_cljs.deps_tree.DepsInspectionReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { DepsCliError } {
     let resolved_opt: Option<light_cljs.source_deps.ResolvedDependencies> = .None
     let resolved_entries: Vec<light_cljs.source_deps.SourceRootEntry> = []
     match activation {
@@ -192,7 +192,7 @@ priv fn resolve_report(
                     fail DepsCliError { msg: "no ${light_cljs.library_manifest.FILE_NAME} found at $manifest; create a ${light_cljs.library_manifest.FILE_NAME} or pass --deps-file PATH" }
                 }
             }
-            let opts = light_cljs.source_deps.ResolveOptions { aliases: aliases.clone() }
+            let opts = light_cljs.source_deps.ResolveOptions.new().with_aliases(aliases.view_of())
             let resolved = light_cljs.source_deps.resolve_manifest_with_options(manifest, opts) catch {
                 err => fail DepsCliError { msg: err.format() }
             }
@@ -222,7 +222,7 @@ priv fn resolve_report(
     }
 }
 
-priv fn run_deps_inner(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { DepsCliError } {
+priv fn run_deps_inner(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DepsCliError } {
     let .Some(flags) = parse_flags(args)? else { return 0 }
     let cwd = std.sys.Fs.resolve(".") catch {
         err => fail DepsCliError { msg: light_cljs.config_file.format_io_kind(err.kind) }
@@ -350,7 +350,7 @@ priv fn run_deps_inner(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     write_stdout_str(report.render())
 }
 
-pub fn run_deps_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn run_deps_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
     let rest: Vec<str> = []
     for i in 1..args.len() { rest.push(args[i].clone()) }
     match try run_deps_inner(rest.view_of()) {

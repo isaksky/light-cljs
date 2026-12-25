@@ -1,0 +1,51 @@
+namespace light_cljs.stage6f_tests
+
+test "ResolveOptions defaults and cache mode" {
+    let opts = light_cljs.source_deps.ResolveOptions.new()
+    assert opts.git_cache_dir.is_none()
+    assert opts.git_program.is_none()
+    assert opts.maven_resolver.is_none()
+    assert opts.aliases.is_empty()
+    assert opts.resolution_cache is .Auto
+
+    let with_a = opts.with_aliases(["dev", "test"])
+    assert with_a.aliases.len() == 2
+    assert with_a.aliases[0] == "dev"
+    assert with_a.aliases[1] == "test"
+
+    let with_g = with_a.with_git_cache_dir("/tmp/git-cache").with_git_program("/usr/bin/git")
+    assert with_g.git_cache_dir is .Some(gc) && gc == "/tmp/git-cache"
+    assert with_g.git_program is .Some(gp) && gp == "/usr/bin/git"
+
+    let with_m = with_g.with_maven_resolver(light_cljs.maven_resolver.MavenResolver.new("/tmp/mvn-cache"))
+    assert with_m.maven_resolver.is_some()
+
+    let disabled = with_m.without_resolution_cache()
+    assert disabled.resolution_cache is .Disabled
+
+    let explicit = with_m.with_resolution_cache_dir("/tmp/res-cache")
+    assert explicit.resolution_cache is .Dir(d) && d == "/tmp/res-cache"
+}
+
+test "ResolveOptions effective_resolution_cache_dir" {
+    provide { std.sys.Env.Empty } {
+        let base = light_cljs.source_deps.ResolveOptions.new()
+        assert base.effective_resolution_cache_dir().is_some()
+        assert base.without_resolution_cache().effective_resolution_cache_dir().is_none()
+        let dir_opt = base.with_resolution_cache_dir("/custom/res")
+        assert dir_opt.effective_resolution_cache_dir() is .Some(d) && d == "/custom/res"
+        // Custom git cache disables Auto resolution cache so tests stay isolated.
+        let iso_git = base.with_git_cache_dir("/custom/git")
+        assert iso_git.effective_resolution_cache_dir().is_none()
+        // Explicit Dir overrides custom git cache isolation.
+        let override_dir = iso_git.with_resolution_cache_dir("/custom/res")
+        assert override_dir.effective_resolution_cache_dir() is .Some(d) && d == "/custom/res"
+    }
+}
+
+test "ResolutionCacheStatus names and ResolveError formatting" {
+    assert light_cljs.source_deps.ResolutionCacheStatus.Hit.name() == "Hit"
+    assert light_cljs.source_deps.ResolutionCacheStatus.Resolved.name() == "Resolved"
+    let err: light_cljs.source_deps.ResolveError = .Msg("boom")
+    assert err.format() == "boom"
+}

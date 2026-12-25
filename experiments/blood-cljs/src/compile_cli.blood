@@ -417,7 +417,7 @@ pub fn write_chunk_files(out_dir: str, chunks: light_cljs.chunks.ChunkedOutput) 
     }
 }
 
-priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
     let f = CliCompileFlags.empty()
     let i: u64 = 1
     let parse_res = try {
@@ -726,7 +726,7 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     rc
 }
 
-pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
     if args.len() > 1 && !args[1].starts_with("-") {
         return light_cljs.config_cli.run_config_cmd("compile", args.view_of(), false)
     }
@@ -739,7 +739,7 @@ pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
     run_build_cmd("compile", args.view_of(), false)
 }
 
-pub fn run_release_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_release_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
     if args.len() > 1 && !args[1].starts_with("-") {
         return light_cljs.config_cli.run_config_cmd("release", args.view_of(), true)
     }
