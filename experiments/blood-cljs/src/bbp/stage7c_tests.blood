@@ -1,0 +1,112 @@
+namespace bbp.stage7c_tests
+
+priv fn utf8_to_u16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let b: [u8] = s
+    let i: i64 = 0
+    let slen = b.len().to_i64()
+    while i < slen {
+        let cp = bbp.vm.js_lexer.code_point(b, mut i)
+        bbp.vm.js_lexer.append_point(mut out, cp)
+    }
+    out
+}
+
+priv fn run_match_u16(pat: str, flags: str, text: str, from: i64) -> (i64, Vec<i64>) {
+    let p_u16 = utf8_to_u16(pat)
+    let f_u16 = utf8_to_u16(flags)
+    let t_u16 = utf8_to_u16(text)
+    let bytes: Vec<u8> = []
+    let _ = bbp.vm.regexp_compile.compile_runtime_budgeted(mut bytes, p_u16.view_of(), f_u16.view_of(), 1000000)
+    let bs = bytes.view_of()
+    let pl = bbp.vm.program.pattern_layout(bs, 0)
+    assert bbp.vm.program.validate_patterns(bs, pl, 0, false) == .None
+    let p = bbp.vm.program.pattern_at(bs, pl, 0)
+    assert p.failure == 0
+    let total = ((p.instructions + p.members) + p.names).to_i64()
+    let ops: Vec<bbp.vm.program.PatternOp> = Vec.with_capacity<bbp.vm.program.PatternOp>(total.to_u64())
+    for i in 0..total {
+        ops.push(bbp.vm.program.pattern_op(bs, pl, i))
+    }
+    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+    let st = bbp.vm.regexp_match.search_u16(mut m, ops.view_of(), p, t_u16.view_of(), from)
+    (st, move m.caps)
+}
+
+test "regexp backreferences and named groups" {
+    let (st1, caps1) = run_match_u16("(?<w>[a-z]+)-\\k<w>", "i", "foo-FOO", 0)
+    assert st1 == 1 && caps1[0] == 0 && caps1[1] == 7 && caps1[2] == 0 && caps1[3] == 3
+    let (st2, _) = run_match_u16("(?<w>[a-z]+)-\\k<w>", "", "foo-bar", 0)
+    assert st2 == 0
+}
+
+test "regexp unicode properties and v-mode emoji sets" {
+    let (st1, c1) = run_match_u16("\\p{Script=Greek}+", "u", "123 αβγ 456", 0)
+    assert st1 == 1 && c1[0] == 4 && c1[1] == 7
+    let (st2, _) = run_match_u16("\\p{Script=Greek}+", "u", "123 abc 456", 0)
+    assert st2 == 0
+    let (st3, _) = run_match_u16("\\p{RGI_Emoji}", "v", "hello 👨‍👩‍👧‍👦 world", 0)
+    assert st3 == 1
+    let (st4, c4) = run_match_u16("[\\q{ab|a|}]x", "v", "abx", 0)
+    assert st4 == 1 && c4[0] == 0 && c4[1] == 3
+}
+
+test "regexp lookbehind and inline modifiers" {
+    let (st1, c1) = run_match_u16("(?<=\\$$)\\d+", "", "cost $$42", 0)
+    assert st1 == 1 && c1[0] == 6 && c1[1] == 8
+    let (st2, _) = run_match_u16("(?<=\\$$)\\d+", "", "cost €42", 0)
+    assert st2 == 0
+    let (st3, _) = run_match_u16("(?i:abc)def", "", "ABCdef", 0)
+    assert st3 == 1
+    let (st4, _) = run_match_u16("(?i:abc)def", "", "ABCDEF", 0)
+    assert st4 == 0
+}
+
+test "regexp literal into js_image and errors" {
+    let tree = bbp.vm.js_syntax.Tree.new()
+    let src: [u8] = "/[a-z]+/gi"
+    for b in src { tree.source.push(b) }
+    tree.cur = bbp.vm.js_lexer.scan_regexp(tree.source.view_of(), 0)
+    let cur = tree.cur
+    let root = bbp.vm.js_syntax.add(mut tree, .Script, cur, 0, 0, 0, 0, 0)
+    let fn0 = bbp.vm.js_syntax.Function.default()
+    fn0.node = root
+    fn0.strict = true
+    fn0.simple = true
+    tree.functions.push(move fn0)
+
+    let o = bbp.vm.js_image.Output.new()
+    bbp.vm.js_image.begin_function(tree, mut o, 0)
+    let tok = tree.cur
+    bbp.vm.regexp_compile.literal(mut tree, mut o, tok)
+    let _ = bbp.vm.js_image.emit(mut o, bbp.tables.export_schema.OPCODE_RETURN, 0)
+    bbp.vm.js_image.finish_function(mut tree, mut o)
+    let img: Vec<u8> = []
+    bbp.vm.js_image.write_image(mut img, tree, o)
+    assert bbp.vm.program.validate(img.view_of()) == .None
+
+    let bad: Vec<u8> = []
+    let p_u = utf8_to_u16("a")
+    let f_uv = utf8_to_u16("uv")
+    let _ = bbp.vm.regexp_compile.compile_runtime_budgeted(mut bad, p_u.view_of(), f_uv.view_of(), 100000)
+    let bpl = bbp.vm.program.pattern_layout(bad.view_of(), 0)
+    assert bbp.vm.program.pattern_at(bad.view_of(), bpl, 0).failure == 1
+}
+
+test "regexp search_u8 matches ASCII and flags" {
+    let p_u = utf8_to_u16("(?<k>[a-z]+)=(\\d+)")
+    let f_u = utf8_to_u16("i")
+    let bytes: Vec<u8> = []
+    let _ = bbp.vm.regexp_compile.compile_runtime_budgeted(mut bytes, p_u.view_of(), f_u.view_of(), 1000000)
+    let bs = bytes.view_of()
+    let pl = bbp.vm.program.pattern_layout(bs, 0)
+    let p = bbp.vm.program.pattern_at(bs, pl, 0)
+    let total = ((p.instructions + p.members) + p.names).to_i64()
+    let ops: Vec<bbp.vm.program.PatternOp> = Vec.with_capacity<bbp.vm.program.PatternOp>(total.to_u64())
+    for i in 0..total {
+        ops.push(bbp.vm.program.pattern_op(bs, pl, i))
+    }
+    let m = bbp.vm.regexp_match.Matcher.with_allowance(1000000)
+    let st = bbp.vm.regexp_match.search_u8(mut m, ops.view_of(), p, "FOO=42", 0)
+    assert st == 1 && m.caps[0] == 0 && m.caps[1] == 6 && m.caps[2] == 0 && m.caps[3] == 3 && m.caps[4] == 4 && m.caps[5] == 6
+}
