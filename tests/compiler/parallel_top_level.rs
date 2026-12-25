@@ -360,7 +360,8 @@ fn earlier_namespace_top_level_error_wins_over_later_parallel_siblings() {
         let serial = assert_identical_across_all_slots(&sources, "app.main", warning_mode);
         let err = serial.output.unwrap_err();
         assert!(
-            err.contains("earlier top-level failure") && err.contains("app/n0.cljs"),
+            err.contains("earlier top-level failure")
+                && err.replace('\\', "/").contains("app/n0.cljs"),
             "warning_mode={warning_mode}: {err}"
         );
     }
