@@ -954,6 +954,15 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             }
         }
     }
+    if cmd.starts_with("stage7f-") {
+        return provide { std.sys.Clock.Live } {
+            provide { std.Unsafe } {
+                provide { bbp.host.sys.BbpHostSys } {
+                    light_cljs.stage7f_cli.run_stage7f_cmd(args)
+                }
+            }
+        }
+    }
     if cmd.starts_with("stage6e1-") {
         return provide { std.os.Libc } {
             provide { std.sys.SystemProcess } {

@@ -29,14 +29,15 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6H-1 | `generated_names`, `artifact_store` (`LCLJSIDX`/`LCLJSOUT` codecs, locking, `trim`, `snapshot_all`) | Done | 2 core + `stage6h1_tests` + `stage6h1_cli` + `cli` | 1,445 (incl. tests + cli) | ~3,308 | 3 suites (names 14, outputs 5, real-cache index cross 3/3) | 0 | `5992eb6e4` |
 | 6H-2 | Infrastructure leaves (`canonical_path`, `shared`, `packages`, `environment_cache`, `init_cli`, `wait_timeline`) | Done | 6 core + `stage6h2_tests` + `stage6h2_cli` + `cli` | 884 (+111 `bb` oracle) | ~1,300 | 3 suites (init-help, init-cli 5/5, infra-smoke 5 modules) | 0 | `9d7746913` |
 | 6H-3 | `namespace_artifact`, `artifact_codec` (byte-for-byte `LCLJSART` v16 codec) | Done | 3 core + `stage6h3_tests` + `stage6h3_cli` + `cli` | 5,650 (incl. tests + cli) | ~5,871 | 3 suites (errors 16, synthetic 59 ExprKinds raw=2,661 B, real-cache 3/3 byte-for-byte) | 0 | `a2b4143ce` |
-| 6H-4 | `arena`, `layered`, `compile_trace` (`LCLJS` trace v2 TSV, `--stats`, explicit `Recorder`) | Done | 3 core + `stage6h4_tests` + `stage6h4_cli` + `cli` | 1,384 (incl. tests + cli) | 4,286 | 4 suites (arena 4, trace-tsv 32+40 stat, layered-smoke, recorder-smoke) | 0 | (this commit) |
+| 6H-4 | `arena`, `layered`, `compile_trace` (`LCLJS` trace v2 TSV, `--stats`, explicit `Recorder`) | Done | 3 core + `stage6h4_tests` + `stage6h4_cli` + `cli` | 1,384 (incl. tests + cli) | 4,286 | 4 suites (arena 4, trace-tsv 32+40 stat, layered-smoke, recorder-smoke) | 0 | `6639eae63` |
 | 6I+ | `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, `form_bridge`, `build_services`, watch/server/REPL | Pending | 0 / 10+ | 0 | ~22,000+ | — | — | — |
 | 7A | `bbp-tables`, `bbp-rt`, `bbp-host` (arena + `MAP_JIT`), core `bbp-vm` leaves (`value`, `integer`, `regexp_case`) | Done | 16 new `src/bbp/` + `stage7a_cli` + `gen_bbp_tables.bb` | 14,231 (11,148 gen + 3,083 hand) | 12,869 | 36 table SHA-256 + 842 rt + 7 host (885 lines, 38.4 KB) | 0 | `8cd932a8a` |
 | 7B | `bbp-vm` Layer 1 (`parse_flt`, `number_text`, `program`, `language_tag`, `readiness`, `vm`, `js_identifiers`, `js_lexer`, `js_syntax`, `js_image`) | Done | 12 new `src/bbp/` + `stage7b_cli` + `gen_bbp_tables.bb` | 5,781 (397 gen + 5,384 hand) | ~3,950 | 391 num + 76 lang + 89 lex + 18 img (574 lines, 15.3 KB) | 0 | `2d20bd93d` |
 | 7C | Complete RegExp engine (`regexp_parse`, `regexp_sets`, `regexp_compile`, `regexp_match`, `regexp_set_match`) | Done | 6 new `src/bbp/` + `stage7c_cli` | 3,601 | 2,950 | 76 compile + 71 match (147 lines, 3.9 KB) | 0 | `8c2c1dc03` |
 | 7D | Complete BBP JS compiler (`js_parser`, `js_bind`, `js_ops`, `js_eval`, `js_expr`, `js_lower`) | Done | 7 new `src/bbp/` + `stage7d_cli` (+ `kind_name`) | 5,552 (incl. tests + cli) | 4,358 | 26 repo + 79 corpus (105 lines, 11.25 KB) | 0 | `8609cf453` |
 | 7E | Remaining non-SCC `bbp-vm` leaves (`gs_std_slice_pool_internal`, `gs_std_slice_pool`, `gs_std_binary`, `gs_std_math`, `gs_std_os`, `cell_owner`) | Done | 6 core + `stage7e_tests` + `stage7e_cli` + `cli` + `package.blood` | 1,496 (incl. tests + cli) | 1,023 | 5 suites (binary 13, math 886, cell-owner 5, slice-pool 1, os-smoke) | 0 | `c86a5d8ab` |
-| 7F+ | Remaining `crates/bbp-vm` (bytecode VM, builtins, GC, ARM64 JIT, snapshot, direct session) | Pending | 47 / 116 | 0 | ~101,500 | — | — | — |
+| 7F | Numeric-loop JIT backend (`numeric_loop` POD types, `jit_plan`, `jit_arm64`, `jit_x64`) + live `MAP_JIT` execution | Done | 4 core + `stage7f_tests` + `stage7f_cli` + `cli` | 2,260 (incl. tests + cli) | ~1,800 | 3 suites (matrix 65/12,921 B, edges 6, jit-run 4 live ARM64 loops) | 0 | (this commit) |
+| 7G+ | Remaining `crates/bbp-vm` (bytecode VM, builtins, GC, snapshot, direct session) | Pending | 51 / 116 | 0 | ~99,700 | — | — | — |
 
 ## Codebase Dependency Map Summary
 
@@ -102,6 +103,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
 | 6H-3 | `artifact-encode` (3 real `LCLJSART` objects × 20 rounds, 5 iters) | 5.028 ms | **1.825 ms** | 0.36× (`checksum=13523398390840092488`) |
 | 6H-4 | `arena-ops` (2k push + freeze + 2k push + 4k read + set × 20 rounds, 5 iters) | **0.183 ms** | 0.334 ms | **1.83× faster** (`checksum=159960000`) |
 | 6H-4 | `trace-tsv` (rich 2-ns/3-unit trace TSV serialize × 200 rounds, 5 iters) | **0.461 ms** | 0.485 ms | **1.05× faster** (`checksum=239800`) |
+| 7F | `jit-plan-emit` (9 traces planned + ARM64 & x86-64 encoded × 200 rounds, 5 iters) | **1.896 ms** | 1.830 ms | **0.97×** (parity; `checksum=16627872048385886464`) |
 
 ## Stage 1 Details & Verification (`7b810efa1`)
 
@@ -917,7 +919,7 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `real-cache`: **3/3 real Rust `light-cljs compile --cache-dir` `LCLJSART` objects** (protocols, `defrecord`, `deftype`, `reify`, `defmacro`, `try`/`catch`/`finally`, `loop`/`recur`, `assert`, `case`) decoded, validated, described, **re-encoded byte-for-byte identically**, AND re-decoded cleanly by Rust, 0 diffs.
 - **Benchmarks**: `artifact-decode` 5.001 ms vs Rust 1.519 ms (0.30×, `checksum=2720`); `artifact-encode` 5.028 ms vs Rust 1.825 ms (0.36×, `checksum=13523398390840092488`).
 
-## Stage 6H-4 Details & Verification
+## Stage 6H-4 Details & Verification (`6639eae63`)
 
 - **Files** (1,384 Blood LOC + 86 `bb` + 227 Rust oracle): `arena.blood` (231), `layered.blood` (173), `compile_trace.blood` (655), `stage6h4_tests.blood` (80), `stage6h4_cli.blood` (245), `cli.blood` (+5: wired `stage6h4-`), `scripts/stage6h4_oracle.bb` (86), `examples/blood_stage6h4_oracle.rs` (227). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
 - **Design**: Zero `std.Storable` bounds on `Arena<T>` or `Layered<K, V>` (`Arena.freeze`/`Arena.unfreeze` drain directly via `pop` with hoisted `e_rev` buffer; `Layered.compact` extracts via `entries()` + `clear()` keeping map allocations warm). Explicit deterministic `Recorder` (no thread-local global).
@@ -934,9 +936,23 @@ Generated via `bb experiments/blood-cljs/scripts/migration_map.bb` (5 crates, 24
   - `recorder-smoke`: `recorder wall=6000 entries=1 ns=1`
 - **Benchmarks**: `arena-ops` **0.183 ms** vs Rust 0.334 ms (**1.83× faster**, `checksum=159960000`); `trace-tsv` **0.461 ms** vs Rust 0.485 ms (**1.05× faster**, `checksum=239800`).
 
+## Stage 7F Details & Verification
+
+- **Files** (2,260 Blood LOC + 65 `bb` + 477 Rust oracle): `src/bbp/vm_numeric_loop_types.blood` (127), `src/bbp/vm_jit_plan.blood` (757), `src/bbp/vm_jit_arm64.blood` (374), `src/bbp/vm_jit_x64.blood` (486), `src/bbp/stage7f_tests.blood` (75), `src/stage7f_cli.blood` (441), `src/cli.blood` (+9: wired `stage7f-`), `scripts/stage7f_oracle.bb` (65), `examples/blood_stage7f_oracle.rs` (477). Zero Rust `src/` or `crates/` edits (`git diff --stat src/ crates/` empty).
+- **Fixes during verification**: `vm_jit_x64.{xmm, gp}` used `AVAILABLE` (`13`) instead of `SCRATCH` (`21`); `separate = true` (`spare_outputs = true`) is only valid for x64 word-mode `word_plan`.
+- **Checks**: `blood check --all-errors` ok, `blood test` 149/149 passed (incl. live `MAP_JIT` ARM64 sum loop), `blood lint` 0 findings, `cargo check --quiet` ok.
+- **Static profiles (0 nested-enum traps)**:
+  - `bbp.vm.jit_plan.plan`: 256 B / 64 insns / frame=48 B / spills=0 / traps=0
+  - `bbp.vm.jit_arm64.encode`: 2,092 B / 549 insns / frame=224 B / spills=5 / traps=5
+  - `bbp.vm.jit_x64.encode`: 3,668 B / 933 insns / frame=208 B / spills=15 / traps=6
+- **Oracle (`stage7f_oracle.bb`)**: **3/3 PASS, 0 diffs**:
+  - `matrix`: 65 lines, **12,921 B byte-for-byte ARM64 + x86-64 machine code hex match** (11 workloads, f64 + w64, all bitwise/arith/cmp/guard/table/swap/members/reload paths), 0 diffs.
+  - `edges`: 6 lines, 171 B (`fits_integer`, empty/output/count rejections, `sum_feedback`, `word_ranges`), 0 diffs.
+  - `jit-run`: 4 lines, 278 B (**live `MAP_JIT` ARM64 execution** via `SharedCodePool` + `enter_f64_loop` on `sum-f64`, `sum-w64`, `masked-f64`, `masked-w64`), exact step count & IEEE-754 output bits vs Rust `bbp_jit_enter`, 0 diffs.
+- **Benchmark**: `jit-plan-emit` **1.896 ms** vs Rust 1.830 ms (**0.97× parity**, `checksum=16627872048385886464`).
+
 ## Remaining Work
 
-- Stage 7F: Numeric-loop JIT backend (`numeric_loop` types, `jit_plan`, `jit_arm64`, `jit_x64`) + live `MAP_JIT` execution.
 - Stage 6I: `form_bridge` & `build_services` (`light.build` protocol).
 - Stage 6J+: `artifact_capture`, `artifact_install`, `compile_cache`, `parallel_top_level`, `compilation_session`, watch/server/REPL/test modes.
-- Stage 7G+: Remaining `crates/bbp-vm` (bytecode interpreter, builtins, GC, snapshot/fork, direct session — ~100k Rust LOC), replacing any temporary Stage 6 FFI bridge.
+- Stage 7G+: Remaining `crates/bbp-vm` (bytecode interpreter, builtins, GC, snapshot/fork, direct session — ~99.7k Rust LOC), replacing any temporary Stage 6 FFI bridge.

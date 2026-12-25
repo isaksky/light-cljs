@@ -1,0 +1,127 @@
+namespace bbp.vm.numeric_loop_types
+
+// POD types ported from `crates/bbp-vm/src/numeric_loop.rs` needed by
+// `jit_plan`, `jit_arm64`, and `jit_x64`.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LoopOp {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    Eq
+    Lt
+    Le
+    Gt
+    Ge
+    GuardTrue
+    GuardFalse
+    Index
+    Element
+    ViewRead
+    Not
+    Inc
+    Dec
+    Neg
+    Bitwise
+    NaN
+    Finite
+    Integer
+    SafeInteger
+    Decimal
+    ParseDecimal
+    Select
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LoopType {
+    Number
+    Bool
+    Box
+    Collection
+    Constant
+    Arguments
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoopIns {
+    pub op: LoopOp
+    pub a: i64
+    pub b: i64
+    pub out: i64
+    pub bound: i64
+}
+
+pub fn LoopIns.default() -> LoopIns {
+    LoopIns { op: .Add, a: 0, b: 0, out: 0, bound: 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoopRead {
+    pub slot: i64
+    pub reg: i64
+    pub original: bbp.vm.value.Value
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoopWrite {
+    pub slot: i64
+    pub reg: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoopMember {
+    pub owner: i64
+    pub slot: i64
+    pub initial: i64
+    pub reg: i64
+}
+
+@derive(Copy, Show)
+pub struct LoopEntry {
+    pub value: f64
+    pub cost: i64
+}
+
+pub struct NumericTrace {
+    pub calls: bool
+    pub steps: i64
+    pub extra: i64
+    pub committed: i64
+    pub reads: Vec<LoopRead>
+    pub writes: Vec<LoopWrite>
+    pub cycles: Vec<LoopWrite>
+    pub code: Vec<LoopIns>
+    pub regs: Vec<f64>
+    pub data: Vec<LoopEntry>
+    pub output: i64
+    pub append_reg: i64
+    pub append_if: i64
+    pub output_index: i64
+    pub members: Vec<LoopMember>
+}
+
+pub fn NumericTrace.new() -> NumericTrace {
+    NumericTrace {
+        calls: false
+        steps: 0
+        extra: 0
+        committed: 0
+        reads: []
+        writes: []
+        cycles: []
+        code: []
+        regs: []
+        data: []
+        output: -1
+        append_reg: 0
+        append_if: -1
+        output_index: -1
+        members: []
+    }
+}
+
+pub fn ctz(x: u64) -> i64 {
+    bbp.rt.ops.ctz(x)
+}

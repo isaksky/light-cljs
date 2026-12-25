@@ -1,0 +1,486 @@
+namespace bbp.vm.jit_x64
+
+// Port of `crates/bbp-vm/src/jit_x64.rs`: x86-64 native loop code emitter.
+
+pub const AVAILABLE: i64 = 13
+pub const TEMPORARY: i64 = 13
+pub const ZERO: i64 = 14
+pub const ONE: i64 = 15
+pub const SCALAR: u8 = 242
+pub const PACKED: u8 = 102
+pub const LOAD: u8 = 16
+pub const STORE: u8 = 17
+pub const MOVAPD: u8 = 40
+pub const UCOMISD: u8 = 46
+pub const ANDPD: u8 = 84
+pub const XORPD: u8 = 87
+pub const ADDSD: u8 = 88
+pub const MULSD: u8 = 89
+pub const SUBSD: u8 = 92
+pub const DIVSD: u8 = 94
+pub const CMPSD: u8 = 194
+pub const BELOW: u8 = 130
+pub const ABOVE_EQUAL: u8 = 131
+pub const EQUAL: u8 = 132
+pub const UNEQUAL: u8 = 133
+pub const ABOVE: u8 = 135
+pub const PARITY: u8 = 138
+pub const R10: i64 = 10
+pub const RET: u8 = 195
+pub const CVTTSD2SI: u8 = 44
+pub const CVTSI2SD: u8 = 42
+pub const OVERFLOW: u8 = 128
+pub const RCX: i64 = 1
+pub const RDX: i64 = 2
+pub const R8: i64 = 8
+pub const WORD_REGISTERS: i64 = 5
+
+@overflow(wrap)
+priv fn wadd(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn wsub(a: i64, b: i64) -> i64 { a - b }
+
+@overflow(wrap)
+priv fn wmul(a: i64, b: i64) -> i64 { a * b }
+
+@overflow(wrap)
+priv fn wshl(a: i64, s: i64) -> i64 { a << (s & 63) }
+
+@overflow(wrap)
+priv fn wshr(a: i64, s: i64) -> i64 { a >> (s & 63) }
+
+priv fn push_bytes(mut out: Vec<u8>, bs: [u8]) {
+    for b in bs {
+        out.push(b)
+    }
+}
+
+priv fn xmm(r: i64) -> i64 {
+    assert r >= 0 && (r < 13 || r == bbp.vm.jit_plan.SCRATCH)
+    if r == bbp.vm.jit_plan.SCRATCH { 13 } else { r }
+}
+
+priv fn gp(r: i64) -> i64 {
+    assert r >= 0 && (r < WORD_REGISTERS || r == bbp.vm.jit_plan.SCRATCH)
+    if r == bbp.vm.jit_plan.SCRATCH { return 1 }
+    if r == 0 { 2 } else { wadd(r, 7) }
+}
+
+priv fn register(mut out: Vec<u8>, prefix: u8, opcode: u8, dst: i64, src: i64, wide: bool) {
+    out.push(prefix)
+    if wide || dst >= 8 || src >= 8 {
+        let rex_base: i64 = if wide { 72 } else { 64 }
+        let rex = rex_base | wshl(wshr(dst, 3), 2) | wshr(src, 3)
+        out.push(rex.to_u8())
+    }
+    out.push(15)
+    out.push(opcode)
+    out.push((192 | wshl(dst & 7, 3) | (src & 7)).to_u8())
+}
+
+priv fn access(mut out: Vec<u8>, opcode: u8, r: i64, slot: i64) {
+    out.push(SCALAR)
+    if r >= 8 {
+        out.push(68)
+    }
+    out.push(15)
+    out.push(opcode)
+    out.push((135 | wshl(r & 7, 3)).to_u8())
+    bbp.vm.gs_std_binary.write_u32le(mut out, wmul(slot, 8).to_u32())
+}
+
+priv fn input_load(mut out: Vec<u8>, r: i64, slot: i64, words: bool) {
+    if !words {
+        access(mut out, LOAD, xmm(r), slot)
+        return
+    }
+    if slot >= 128 {
+        return
+    }
+    let dst = gp(r)
+    out.push(SCALAR)
+    out.push(if dst >= 8 { 76 } else { 72 })
+    out.push(15)
+    out.push(CVTTSD2SI)
+    out.push((135 | wshl(dst & 7, 3)).to_u8())
+    bbp.vm.gs_std_binary.write_u32le(mut out, wmul(slot, 8).to_u32())
+}
+
+priv fn branch(mut out: Vec<u8>, cond: u8) -> i64 {
+    out.push(15)
+    out.push(cond)
+    let pos = out.len().to_i64()
+    bbp.vm.gs_std_binary.write_u32le(mut out, 0)
+    pos
+}
+
+priv fn resolve(mut out: Vec<u8>, pos: i64, target: i64) {
+    let delta = wsub(wsub(target, pos), 4).to_i32()
+    for i in 0..4u64 {
+        let shift = (i * 8).to_u32()
+        out[wadd(pos, i.to_i64()).to_u64()] = (delta.to_u32() >> shift).to_u8()
+    }
+}
+
+priv fn exact_word(mut out: Vec<u8>, mut retries: Vec<i64>, dst: i64, src: i64) {
+    register(mut out, SCALAR, CVTTSD2SI, dst, src, false)
+    register(mut out, SCALAR, CVTSI2SD, TEMPORARY, dst, false)
+    register(mut out, PACKED, UCOMISD, TEMPORARY, src, false)
+    retries.push(branch(mut out, UNEQUAL))
+    retries.push(branch(mut out, PARITY))
+}
+
+priv fn word_register(mut out: Vec<u8>, opcode: u8, dst: i64, src: i64, wide: bool) {
+    if wide || src >= 8 || dst >= 8 {
+        let rex_base: i64 = if wide { 72 } else { 64 }
+        let rex = rex_base | wshl(wshr(src, 3), 2) | wshr(dst, 3)
+        out.push(rex.to_u8())
+    }
+    out.push(opcode)
+    out.push((192 | wshl(src & 7, 3) | (dst & 7)).to_u8())
+}
+
+priv fn word_copy(mut out: Vec<u8>, dst: i64, src: i64) {
+    if dst != src {
+        word_register(mut out, 137, dst, src, true)
+    }
+}
+
+priv fn copy(mut out: Vec<u8>, dst: i64, src: i64) {
+    if src != dst {
+        register(mut out, PACKED, MOVAPD, dst, src, false)
+    }
+}
+
+priv fn arithmetic(mut out: Vec<u8>, opcode: u8, dst: i64, a: i64, b: i64) {
+    let target = if dst == b && a != b { TEMPORARY } else { dst }
+    copy(mut out, target, a)
+    register(mut out, SCALAR, opcode, target, b, false)
+    copy(mut out, dst, target)
+}
+
+priv fn truncate_word(mut out: Vec<u8>, mut retries: Vec<i64>, dst: i64, src: i64) {
+    register(mut out, SCALAR, CVTTSD2SI, dst, src, true)
+    out.push(72)
+    out.push(131)
+    out.push((248 | dst).to_u8())
+    out.push(1)
+    retries.push(branch(mut out, OVERFLOW))
+}
+
+priv fn logical(mut out: Vec<u8>, mut retries: Vec<i64>, op: i64, dst: i64, a: i64, b: i64) -> bool {
+    truncate_word(mut out, mut retries, RDX, a)
+    truncate_word(mut out, mut retries, RCX, b)
+    match op {
+        63 => { out.push(33); out.push(202) }
+        64 => { out.push(9); out.push(202) }
+        65 => { out.push(49); out.push(202) }
+        66 => { out.push(211); out.push(226) }
+        67 => { out.push(211); out.push(250) }
+        68 => { out.push(137); out.push(210); out.push(211); out.push(234) }
+        _ => return false
+    }
+    register(mut out, SCALAR, CVTSI2SD, dst, RDX, op == 68)
+    true
+}
+
+priv fn remainder(mut out: Vec<u8>, mut retries: Vec<i64>, dst: i64, a: i64, b: i64) {
+    exact_word(mut out, mut retries, R8, a)
+    exact_word(mut out, mut retries, RCX, b)
+    out.push(133)
+    out.push(201)
+    retries.push(branch(mut out, EQUAL))
+    push_bytes(mut out, [73, 137, 193, 73, 99, 192, 72, 99, 201])
+    push_bytes(mut out, [72, 153, 72, 247, 249, 76, 137, 200])
+    register(mut out, SCALAR, CVTSI2SD, TEMPORARY, RDX, false)
+    out.push(133)
+    out.push(210)
+    let nonzero = branch(mut out, UNEQUAL)
+    copy(mut out, TEMPORARY, a)
+    register(mut out, SCALAR, MULSD, TEMPORARY, ZERO, false)
+    resolve(mut out, nonzero, out.len().to_i64())
+    copy(mut out, dst, TEMPORARY)
+}
+
+priv fn compare(mut out: Vec<u8>, mut exits: Vec<i64>, inst: bbp.vm.jit_plan.Operation) {
+    if inst.use_ is .Value {
+        let swap = inst.op is .Gt || inst.op is .Ge
+        copy(mut out, TEMPORARY, if swap { inst.b } else { inst.a })
+        register(mut out, SCALAR, CMPSD, TEMPORARY, if swap { inst.a } else { inst.b }, false)
+        let pred: u8 = match inst.op {
+            .Eq => 0
+            .Lt | .Gt => 1
+            _ => 2
+        }
+        out.push(pred)
+        register(mut out, PACKED, ANDPD, TEMPORARY, ONE, false)
+        copy(mut out, inst.result, TEMPORARY)
+        return
+    }
+    let reverse = inst.op is .Lt || inst.op is .Le
+    register(mut out, PACKED, UCOMISD, if reverse { inst.b } else { inst.a }, if reverse { inst.a } else { inst.b }, false)
+    let skip: i64 = -1
+    if inst.op is .Eq {
+        let unordered = branch(mut out, PARITY)
+        if inst.use_ is .Require {
+            exits.push(unordered)
+        } else {
+            skip = unordered
+        }
+    }
+    let cond: u8 = match inst.op {
+        .Eq => EQUAL
+        .Gt | .Lt => ABOVE
+        _ => ABOVE_EQUAL
+    }
+    exits.push(branch(mut out, if inst.use_ is .Require { cond ^ 1 } else { cond }))
+    if skip >= 0 {
+        resolve(mut out, skip, out.len().to_i64())
+    }
+}
+
+priv fn word_op(mut out: Vec<u8>, mut exits: Vec<i64>, op: bbp.vm.jit_plan.Operation) -> bool {
+    let dst = gp(op.result)
+    let a = gp(op.a)
+    let b = gp(op.b)
+    match op.op {
+        .Inc | .Dec => {
+            word_copy(mut out, dst, a)
+            word_register(mut out, 131, dst, if op.op is .Inc { 0 } else { 5 }, true)
+            out.push(1)
+        }
+        .Element | .Index => {
+            if op.masked {
+                word_register(mut out, 137, RCX, a, false)
+                out.push(129)
+                out.push(225)
+                bbp.vm.gs_std_binary.write_u32le(mut out, wsub(op.selector, 1).to_u32())
+            } else {
+                word_register(mut out, 129, a, 7, true)
+                bbp.vm.gs_std_binary.write_u32le(mut out, op.selector.to_u32())
+                exits.push(branch(mut out, ABOVE_EQUAL))
+                word_copy(mut out, RCX, a)
+            }
+            out.push(SCALAR)
+            out.push(if dst >= 8 { 76 } else { 72 })
+            out.push(15)
+            out.push(CVTTSD2SI)
+            out.push((132 | wshl(dst & 7, 3)).to_u8())
+            out.push(207)
+            bbp.vm.gs_std_binary.write_u32le(mut out, wmul(op.offset, 8).to_u32())
+        }
+        .Add | .Sub | .Bitwise => {
+            let bits = op.op is .Bitwise
+            let shift: i64 = if !bits {
+                0
+            } else {
+                match op.selector {
+                    66 => 4
+                    68 => 5
+                    67 => 7
+                    _ => 0
+                }
+            }
+            if shift != 0 {
+                word_register(mut out, 137, RCX, b, false)
+                if op.selector == 68 {
+                    word_register(mut out, 137, dst, a, false)
+                } else {
+                    word_copy(mut out, dst, a)
+                }
+                word_register(mut out, 211, dst, shift, false)
+            } else {
+                let code: u8 = if !bits {
+                    if op.op is .Add { 1 } else { 41 }
+                } else {
+                    match op.selector {
+                        63 => 33
+                        64 => 9
+                        65 => 49
+                        _ => 0
+                    }
+                }
+                if code == 0 {
+                    return false
+                }
+                let tmp = if dst == b && dst != a { RCX } else { dst }
+                word_copy(mut out, tmp, a)
+                word_register(mut out, code, tmp, b, !bits)
+                word_copy(mut out, dst, tmp)
+            }
+            if bits && op.selector != 68 {
+                word_register(mut out, 99, dst, dst, true)
+            }
+        }
+        .Eq | .Lt | .Le | .Gt | .Ge => {
+            word_register(mut out, 57, a, b, true)
+            let cond: u8 = match op.op {
+                .Eq => EQUAL
+                .Lt => 140
+                .Le => 142
+                .Gt => 143
+                _ => 141
+            }
+            exits.push(branch(mut out, if op.use_ is .Require { cond ^ 1 } else { cond }))
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn body_op(mut out: Vec<u8>, mut exits: Vec<i64>, mut retries: Vec<i64>, inst: bbp.vm.jit_plan.Operation, counter: i64) -> bool {
+    let a = xmm(inst.a)
+    let b = xmm(inst.b)
+    let dst = xmm(inst.result)
+    match inst.op {
+        .Add => arithmetic(mut out, ADDSD, dst, a, b)
+        .Sub => arithmetic(mut out, SUBSD, dst, a, b)
+        .Mul => arithmetic(mut out, MULSD, dst, a, b)
+        .Div => arithmetic(mut out, DIVSD, dst, a, b)
+        .Bitwise => return logical(mut out, mut retries, inst.selector, dst, a, b)
+        .Rem => remainder(mut out, mut retries, dst, a, b)
+        .Element | .Index => {
+            if inst.selector <= 0 || inst.offset < 274 || wadd(inst.offset, inst.selector) > 65535 {
+                return false
+            }
+            if inst.a == counter {
+                push_bytes(mut out, [68, 137, 209])
+            }
+            if inst.masked {
+                if inst.a != counter {
+                    truncate_word(mut out, mut retries, RCX, a)
+                }
+                out.push(129)
+                out.push(225)
+                bbp.vm.gs_std_binary.write_u32le(mut out, wsub(inst.selector, 1).to_u32())
+            } else {
+                if inst.a != counter {
+                    exact_word(mut out, mut retries, RCX, a)
+                }
+                out.push(129)
+                out.push(249)
+                bbp.vm.gs_std_binary.write_u32le(mut out, inst.selector.to_u32())
+                exits.push(branch(mut out, ABOVE_EQUAL))
+            }
+            out.push(SCALAR)
+            if dst >= 8 {
+                out.push(68)
+            }
+            out.push(15)
+            out.push(LOAD)
+            out.push((132 | wshl(dst & 7, 3)).to_u8())
+            out.push(207)
+            bbp.vm.gs_std_binary.write_u32le(mut out, wmul(inst.offset, 8).to_u32())
+        }
+        .Inc => arithmetic(mut out, ADDSD, dst, a, ONE)
+        .Dec => arithmetic(mut out, SUBSD, dst, a, ONE)
+        .Not => arithmetic(mut out, SUBSD, dst, ONE, a)
+        .Neg => {
+            access(mut out, LOAD, TEMPORARY, 273)
+            copy(mut out, dst, a)
+            register(mut out, PACKED, XORPD, dst, TEMPORARY, false)
+        }
+        .Select => {
+            register(mut out, PACKED, UCOMISD, xmm(inst.selector), ZERO, false)
+            copy(mut out, TEMPORARY, a)
+            let skip = branch(mut out, UNEQUAL)
+            copy(mut out, TEMPORARY, b)
+            resolve(mut out, skip, out.len().to_i64())
+            copy(mut out, dst, TEMPORARY)
+        }
+        .GuardTrue | .GuardFalse => {
+            register(mut out, PACKED, UCOMISD, a, ZERO, false)
+            exits.push(branch(mut out, if inst.op is .GuardTrue { EQUAL } else { UNEQUAL }))
+        }
+        .Eq | .Lt | .Le | .Gt | .Ge => compare(mut out, mut exits, inst)
+        _ => return false
+    }
+    true
+}
+
+pub fn encode(body: bbp.vm.jit_plan.Body, mut out: Vec<u8>, words: bool) -> bool {
+    let exits: Vec<i64> = []
+    let retries: Vec<i64> = []
+    push_bytes(mut out, [243, 15, 30, 250])
+    push_bytes(mut out, [49, 192])
+    if !words {
+        register(mut out, PACKED, XORPD, ZERO, ZERO, false)
+        access(mut out, LOAD, ONE, 272)
+    }
+    for i in 0..body.loads.len() {
+        let input = body.loads[i]
+        input_load(mut out, input.reg, input.slot, words)
+    }
+    if body.counter >= 0 {
+        exact_word(mut out, mut retries, R10, xmm(body.counter))
+    }
+    let header = out.len().to_i64()
+    let next: u64 = 0
+    for idx in 0..body.ops.len() {
+        let i = idx.to_i64()
+        while next < body.reloads.len() && body.reloads[next].at == i {
+            let input = body.reloads[next]
+            input_load(mut out, input.reg, input.slot, words)
+            next += 1
+        }
+        let op = body.ops[idx]
+        if words {
+            if !word_op(mut out, mut exits, op) {
+                return false
+            }
+        } else if !body_op(mut out, mut exits, mut retries, op, body.counter) {
+            return false
+        }
+    }
+    for idx in 0..body.outputs.len() {
+        let output = body.outputs[idx]
+        register(mut out, PACKED, 110, wadd(idx.to_i64(), 1), gp(output.reg), true)
+    }
+    for i in 0..body.moves.len() {
+        let mv = body.moves[i]
+        if words {
+            word_copy(mut out, gp(mv.dst), gp(mv.src))
+        } else {
+            copy(mut out, xmm(mv.dst), xmm(mv.src))
+        }
+    }
+    if body.counter >= 0 {
+        if body.descending {
+            push_bytes(mut out, [65, 255, 202])
+        } else {
+            push_bytes(mut out, [65, 255, 194])
+        }
+    }
+    push_bytes(mut out, [72, 255, 192])
+    push_bytes(mut out, [72, 57, 240])
+    let back = branch(mut out, BELOW)
+    resolve(mut out, back, header)
+    if !retries.is_empty() {
+        push_bytes(mut out, [235, 3])
+        for i in 0..retries.len() {
+            resolve(mut out, retries[i], out.len().to_i64())
+        }
+        push_bytes(mut out, [72, 247, 208])
+    }
+    for i in 0..exits.len() {
+        resolve(mut out, exits[i], out.len().to_i64())
+    }
+    for i in 0..body.saves.len() {
+        let save = body.saves[i]
+        if words {
+            register(mut out, SCALAR, CVTSI2SD, 0, gp(save.reg), true)
+            access(mut out, STORE, 0, save.slot)
+        } else {
+            access(mut out, STORE, xmm(save.reg), save.slot)
+        }
+    }
+    for idx in 0..body.outputs.len() {
+        let output = body.outputs[idx]
+        register(mut out, PACKED, 126, wadd(idx.to_i64(), 1), RDX, true)
+        register(mut out, SCALAR, CVTSI2SD, 0, RDX, true)
+        access(mut out, STORE, 0, output.slot)
+    }
+    out.push(RET)
+    out.len().to_i64() <= bbp.vm.jit_plan.MAX_CODE_BYTES
+}

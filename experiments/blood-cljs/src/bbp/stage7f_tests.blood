@@ -1,0 +1,75 @@
+namespace bbp.stage7f_tests
+
+priv fn make_sum_trace(limit_val: f64) -> bbp.vm.numeric_loop_types.NumericTrace {
+    let t = bbp.vm.numeric_loop_types.NumericTrace.new()
+    t.steps = 10
+    t.regs = [0.0f64, 0.0f64, 0.0f64, 0.0f64, limit_val, 0.0f64]
+    t.code = [
+        bbp.vm.numeric_loop_types.LoopIns { op: .Add, a: 0, b: 1, out: 2, bound: 0 }
+        bbp.vm.numeric_loop_types.LoopIns { op: .Inc, a: 1, b: 0, out: 3, bound: 0 }
+        bbp.vm.numeric_loop_types.LoopIns { op: .Lt, a: 3, b: 4, out: 5, bound: 0 }
+        bbp.vm.numeric_loop_types.LoopIns { op: .GuardTrue, a: 5, b: 0, out: 0, bound: 0 }
+    ]
+    t.cycles = [
+        bbp.vm.numeric_loop_types.LoopWrite { slot: 0, reg: 0 }
+        bbp.vm.numeric_loop_types.LoopWrite { slot: 1, reg: 1 }
+    ]
+    t.writes = [
+        bbp.vm.numeric_loop_types.LoopWrite { slot: 0, reg: 2 }
+        bbp.vm.numeric_loop_types.LoopWrite { slot: 1, reg: 3 }
+    ]
+    t
+}
+
+test "jit_plan fits_integer and word_path" {
+    assert bbp.vm.jit_plan.fits_integer(0.0f64, 1)
+    assert !bbp.vm.jit_plan.fits_integer(-0.0f64, 1)
+    assert !bbp.vm.jit_plan.fits_integer(1.5f64, 10)
+    assert bbp.vm.jit_plan.fits_integer(bbp.vm.jit_plan.ENTRY_BOUND.to_f64(), bbp.vm.jit_plan.ENTRY_BOUND)
+    let t = make_sum_trace(1000.0f64)
+    assert bbp.vm.jit_plan.word_path(t)
+    let body = bbp.vm.jit_plan.Body.new()
+    assert bbp.vm.jit_plan.plan(t, 12, mut body, false)
+    assert body.ops.len() == 3
+    let arm: Vec<u8> = []
+    let x64: Vec<u8> = []
+    assert bbp.vm.jit_arm64.encode(body, mut arm, false)
+    assert bbp.vm.jit_x64.encode(body, mut x64, false)
+    assert !arm.is_empty() && arm.len() % 4 == 0
+    assert !x64.is_empty()
+}
+
+test "jit_arm64 live MAP_JIT sum loop" {
+    if !(std.os.target() is .MacOs) { return }
+    let t = make_sum_trace(1000.0f64)
+    let body = bbp.vm.jit_plan.Body.new()
+    assert bbp.vm.jit_plan.plan(t, 12, mut body, false)
+    let code: Vec<u8> = []
+    assert bbp.vm.jit_arm64.encode(body, mut code, false)
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let pool = bbp.host.jit.SharedCodePool.new()
+            let addr = pool.publish_code(code)
+            assert addr != 0
+            let bank_bytes: u64 = 4096
+            let prot = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
+            let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag()
+            let bank = bbp.host.sys.BbpHostSys.mmap(0, bank_bytes, prot, flags, -1, 0)
+            assert bank != 0 && bank != bbp.host.sys.MAP_FAILED
+            let ptr = std.ffi.MutPtr.from_raw<u64>(bank)
+            for i in 0..t.regs.len() {
+                ptr.write_at(i, t.regs[i].to_bits())
+            }
+            ptr.write_at(272, (1.0f64).to_bits())
+            ptr.write_at(273, (-0.0f64).to_bits())
+            let steps = bbp.host.jit.enter_f64_loop(addr, bank, 5000)
+            let s = std.f64.from_bits(ptr.read_at(128))
+            let idx = std.f64.from_bits(ptr.read_at(129))
+            bbp.host.jit.drop_page(bank, bank_bytes.to_i64())
+            pool.destroy()
+            assert steps == 999
+            assert s == 498501.0f64 || s == 499500.0f64
+            assert idx == 999.0f64 || idx == 1000.0f64
+        }
+    }
+}
