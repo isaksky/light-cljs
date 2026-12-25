@@ -3,23 +3,17 @@ namespace light_cljs.emitter
 // Whole-program, unit, interactive, namespace-registration, and parallel-slice
 // emission (`src/emitter.rs` lines 1400–2036, 13099–13300 + `src/emitter/parallel.rs`).
 
-priv fn find_sub_str(haystack: str, needle: str) -> Option<u64> {
-    try {
-        .Some(haystack.find(needle)?)
-    } catch {
-        std.NotFound { .. } => .None
-    }
+priv fn find_factory_start_bytes(text: [u8]) -> u64 {
+    let n1: [u8] = "(() =>"
+    let p1 = std.bytes.find(text, 0, text.len(), n1)
+    if p1 < text.len() { return p1 }
+    let n2: [u8] = "(()=>"
+    let p2 = std.bytes.find(text, 0, text.len(), n2)
+    if p2 < text.len() { p2 } else { 0 }
 }
 
-priv fn find_factory_start(text: str) -> u64 {
-    match find_sub_str(text, "(() =>") {
-        .Some(p) => p
-        .None => find_sub_str(text, "(()=>") ?? 0
-    }
-}
-
-priv fn bytes_to_str_owned(b: std.bytes.Bytes) -> str {
-    b.to_str() ?? ""
+priv fn bytes_to_str_owned(move b: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str(move b) ?? ""
 }
 
 priv fn shift_mark_list(mut marks: Vec<light_cljs.source_map.Mark>, start: u64, delta: i64) {
@@ -51,6 +45,7 @@ priv fn emit_body_once(
     native_forms: bool
     register_namespaces: bool
     is_unit_runtime: bool
+    track_runtime: bool
 ) -> (Emitter, u64) {
     let setup = Setup {
         demand_roots
@@ -62,9 +57,10 @@ priv fn emit_body_once(
         use_shared_tables: false
         has_function_names: mapped
         has_shared_exposed
-        shared_exposed: clone_bools(shared_exposed)
+        shared_exposed: if has_shared_exposed { clone_bools(shared_exposed) } else { [] }
         unit_root: if has_unit_root { .Some(unit_root) } else { .None }
         constant_slice: .None
+        track_runtime
     }
     let e = Emitter.new(prog, app, shared, setup, register_namespaces)
     e.native_forms = native_forms
@@ -103,7 +99,9 @@ priv fn emit_body_once(
                         if dispatcher {
                             let nm = "g$gid"
                             if !e.declared_in_place.contains(nm) {
-                                decls.push_str("  let $nm;\n")
+                                decls.push_str("  let g")
+                                decls.push_u64(gid)
+                                decls.push_str(";\n")
                             }
                         }
                         let .Fn { methods, .. } = prog.exprs[function.index].kind else { assert false; continue }
@@ -111,7 +109,11 @@ priv fn emit_body_once(
                             if app.shapes.entry_used(light_cljs.ir.GlobalId { index: gid }, mi) {
                                 let nm = "g${gid}_$mi"
                                 if !e.declared_in_place.contains(nm) {
-                                    decls.push_str("  let $nm;\n")
+                                    decls.push_str("  let g")
+                                    decls.push_u64(gid)
+                                    decls.push_byte('_')
+                                    decls.push_u64(mi)
+                                    decls.push_str(";\n")
                                 }
                             }
                         }
@@ -122,7 +124,9 @@ priv fn emit_body_once(
             if !shape_handled {
                 let nm = "g$gid"
                 if !e.declared_in_place.contains(nm) {
-                    decls.push_str("  let $nm;\n")
+                    decls.push_str("  let g")
+                    decls.push_u64(gid)
+                    decls.push_str(";\n")
                 }
             }
         }
@@ -166,14 +170,16 @@ priv fn emit_js_mode(
     has_detached: bool
     mut detached: NamespaceRegistration
     native_forms: bool
+    track_runtime: bool
 ) -> (str, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) {
     let empty_fns = FunctionNames.empty()
     let empty_globals: Map<str, Vec<light_cljs.ir.GlobalId>> = Map.new()
     let empty_pos: Map<str, u64> = Map.new()
+    let empty_shared = SharedTables.empty()
     emit_js_mode_inner(
-        prog, manifest, tr, app, has_shared_param, shared_param, demand_roots,
-        has_interactive, inter, has_app, module, mapped, has_detached, mut detached, native_forms,
-        empty_fns, false, empty_globals, empty_pos
+        prog, manifest, tr, app, empty_shared, has_shared_param, shared_param, demand_roots,
+        has_interactive, inter, inter.shared_exposed.view_of(), has_app, module, mapped, has_detached, mut detached, native_forms,
+        empty_fns, false, empty_globals, empty_pos, track_runtime
     )
 }
 
@@ -182,11 +188,13 @@ priv fn emit_js_mode_inner(
     manifest: light_cljs.runtime_manifest.RuntimeManifest
     tr: light_cljs.terse.TerseRuntime
     app: Application
+    shared_tables: SharedTables
     has_shared_param: bool
     shared_param: str
     demand_roots: bool
     has_interactive: bool
     inter: Interactive
+    shared_exposed_arg: [bool]
     has_app: bool
     module: bool
     mapped: bool
@@ -197,12 +205,12 @@ priv fn emit_js_mode_inner(
     has_shared_ns: bool
     shared_ns_globals: Map<str, Vec<light_cljs.ir.GlobalId>>
     shared_ns_positions: Map<str, u64>
+    track_runtime: bool
 ) -> (str, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) {
     let application_roots = has_interactive
     let root = if has_interactive { inter.entry ?? prog.root } else { prog.root }
     let has_direct = has_app && app.has_direct && !has_shared_param
     let terse = has_direct && app.terse
-    let shared_tables = SharedTables.empty()
     let use_shared_fns = mapped && has_interactive && inter.has_shared_names
     let owned_fns = if mapped && !use_shared_fns {
         FunctionNames.new(prog, if has_interactive { inter.first_expr } else { 0 })
@@ -213,19 +221,19 @@ priv fn emit_js_mode_inner(
     let (e1, p1) = emit_body_once(
         prog, manifest, app, shared_tables, if use_shared_fns { shared_fns } else { owned_fns }, root,
         demand_roots, application_roots, module, mapped, has_app, has_direct,
-        has_interactive && inter.has_shared_exposed, inter.shared_exposed.view_of(),
+        has_interactive && inter.has_shared_exposed, shared_exposed_arg,
         has_shared_param, root,
         has_interactive && inter.compiler_collections, native_forms,
-        !slice, has_shared_param && shared_param == UNIT_RUNTIME
+        !slice, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
     )
     let (e, prelude_end) = if slice && e1.runtime.reach_reflection(manifest) {
         emit_body_once(
             prog, manifest, app, shared_tables, if use_shared_fns { shared_fns } else { owned_fns }, root,
             demand_roots, application_roots, module, mapped, has_app, has_direct,
-            has_interactive && inter.has_shared_exposed, inter.shared_exposed.view_of(),
+            has_interactive && inter.has_shared_exposed, shared_exposed_arg,
             has_shared_param, root,
             has_interactive && inter.compiler_collections, native_forms,
-            true, has_shared_param && shared_param == UNIT_RUNTIME
+            true, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
         )
     } else {
         (e1, p1)
@@ -341,8 +349,7 @@ priv fn emit_js_mode_inner(
             }
         }
         let source_length = rt_buf.len()
-        let rt_so_far = rt_buf.to_str() ?? ""
-        let factory_off = find_factory_start(rt_so_far)
+        let factory_off = if !has_shared_param { find_factory_start_bytes(rt_buf.view_of()) } else { 0 }
         for ci in 0..e.core_cells.len() {
             let (cn, init_rn) = e.core_cells[ci]
             rt_buf.push_str("  let core$$$cn = ${init_rn.format()};\n")
@@ -408,7 +415,7 @@ priv fn emit_js_mode_inner(
     }
 
     let raw_js = e.has_raw_js
-    let out_str = bytes_to_str_owned(e.output)
+    let out_str = bytes_to_str_owned(move e.output)
     if e.has_marks {
         let skipped: Vec<light_cljs.terse.ByteRange> = Vec.with_capacity(e.raw_segments.len() + 1)
         for i in 0..e.raw_segments.len() {
@@ -441,7 +448,7 @@ priv fn emit_js_mode_inner(
             out_str = "$out_str; })()"
         }
         ob.push_str("($UNIT_RUNTIME) => ")
-        let open_s = ob.to_str() ?? ""
+        let open_s = std.bytes.Bytes.into_str(move ob) ?? ""
         let open_len = open_s.len()
         for r in mut e.raw_segments {
             r.start += open_len
@@ -546,7 +553,7 @@ pub fn emit_application(
     opts: EmitOptions
 ) -> (str, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) {
     let det = NamespaceRegistration.new()
-    emit_js_mode(prog, manifest, tr, app, false, "", false, false, Interactive.empty(), true, opts.module, opts.mapped, false, mut det, false)
+    emit_js_mode(prog, manifest, tr, app, false, "", false, false, Interactive.empty(), true, opts.module, opts.mapped, false, mut det, false, true)
 }
 
 pub fn emit_unit_mode(
@@ -556,7 +563,7 @@ pub fn emit_unit_mode(
     demand_roots: bool
 ) -> str {
     let det = NamespaceRegistration.new()
-    let (out, _, _) = emit_js_mode(prog, manifest, tr, Application.empty(prog), true, UNIT_RUNTIME, demand_roots, false, Interactive.empty(), false, false, false, false, mut det, false)
+    let (out, _, _) = emit_js_mode(prog, manifest, tr, Application.empty(prog), true, UNIT_RUNTIME, demand_roots, false, Interactive.empty(), false, false, false, false, mut det, false, false)
     out
 }
 
@@ -566,7 +573,7 @@ pub fn emit_interactive_unit(
     tr: light_cljs.terse.TerseRuntime
 ) -> str {
     let det = NamespaceRegistration.new()
-    let (out, _, _) = emit_js_mode(prog, manifest, tr, Application.empty(prog), true, "__lightInteractiveRuntime", false, true, Interactive.empty(), false, false, false, false, mut det, false)
+    let (out, _, _) = emit_js_mode(prog, manifest, tr, Application.empty(prog), true, "__lightInteractiveRuntime", false, true, Interactive.empty(), false, false, false, false, mut det, false, false)
     out
 }
 
@@ -579,7 +586,7 @@ pub fn emit_interactive_unit_mapped(
     let (out, _, mapping_opt) = emit_js_mode(
         prog, manifest, tr, Application.empty(prog),
         true, "__lightInteractiveRuntime", false, true,
-        Interactive.empty(), false, false, true, false, mut det, false
+        Interactive.empty(), false, false, true, false, mut det, false, false
     )
     let mapping = match move mapping_opt {
         .Some(m) => move m
@@ -597,7 +604,7 @@ pub fn emit_interactive_expr(
     let det = NamespaceRegistration.new()
     let inter = Interactive.empty()
     inter.entry = .Some(entry)
-    let (out, _, _) = emit_js_mode(prog, manifest, tr, Application.empty(prog), true, "__lightInteractiveRuntime", false, true, inter, false, false, false, false, mut det, false)
+    let (out, _, _) = emit_js_mode(prog, manifest, tr, Application.empty(prog), true, "__lightInteractiveRuntime", false, true, inter, false, false, false, false, mut det, false, false)
     out
 }
 
@@ -622,6 +629,7 @@ pub fn emit_namespace_registration(
         shared_exposed: []
         unit_root: .None
         constant_slice: .None
+        track_runtime: false
     }
     let e = Emitter.new(prog, app, shared, setup, true)
     let empty_added: [(str, u64); 0] = []
@@ -636,15 +644,33 @@ pub struct NamespaceUnits {
     pub js_exposed_locals: Vec<bool>
     pub namespace_globals: Map<str, Vec<light_cljs.ir.GlobalId>>
     pub namespace_positions: Map<str, u64>
+    pub empty_app: Application
+    pub empty_shared: SharedTables
 }
 
 pub fn NamespaceUnits.new(prog: light_cljs.ir.Program) -> NamespaceUnits {
-    let ns_globals: Map<str, Vec<light_cljs.ir.GlobalId>> = Map.new()
+    let ns_idx: Map<str, u64> = Map.new()
+    let groups: Vec<Vec<light_cljs.ir.GlobalId>> = []
+    let keys: Vec<str> = []
     for gid in 0..prog.globals.len() {
         let g = prog.globals[gid]
-        let list = ns_globals.lookup(g.ns) ?? []
-        list.push(light_cljs.ir.GlobalId { index: gid })
-        ns_globals.insert(g.ns.clone(), move list)
+        let id = light_cljs.ir.GlobalId { index: gid }
+        match ns_idx.lookup(g.ns) {
+            .Some(idx) => groups[idx].push(id)
+            .None => {
+                let idx = groups.len()
+                let k = g.ns.clone()
+                ns_idx.insert(k.clone(), idx)
+                keys.push(move k)
+                groups.push([id])
+            }
+        }
+    }
+    let ns_globals: Map<str, Vec<light_cljs.ir.GlobalId>> = Map.new()
+    for i in 0..keys.len() {
+        let k = std.mem.replace(mut keys[i], "")
+        let g = std.mem.replace(mut groups[i], [])
+        ns_globals.insert(move k, move g)
     }
     let ns_positions: Map<str, u64> = Map.new()
     for pos in 0..prog.namespaces.len() {
@@ -659,6 +685,8 @@ pub fn NamespaceUnits.new(prog: light_cljs.ir.Program) -> NamespaceUnits {
         js_exposed_locals: move exposed
         namespace_globals: move ns_globals
         namespace_positions: move ns_positions
+        empty_app: Application.empty(prog)
+        empty_shared: SharedTables.empty()
     }
 }
 
@@ -708,15 +736,15 @@ pub fn NamespaceUnits.emit(
         namespace_positions: Map.new()
         has_shared_names: true
         has_shared_exposed: true
-        shared_exposed: clone_bools(u.js_exposed_locals.view_of())
+        shared_exposed: []
     }
     let det = NamespaceRegistration.new()
     let (unit, _, mapping_opt) = emit_js_mode_inner(
-        prog, manifest, tr, Application.empty(prog),
+        prog, manifest, tr, u.empty_app, u.empty_shared,
         true, "__lightInteractiveRuntime", false,
-        true, inter, false, false, true,
+        true, inter, u.js_exposed_locals.view_of(), false, false, true,
         false, mut det, false,
-        u.function_names, true, u.namespace_globals, u.namespace_positions
+        u.function_names, true, u.namespace_globals, u.namespace_positions, false
     )
     let .Some(mapping) = mapping_opt else {
         assert false
@@ -752,7 +780,6 @@ priv fn isqrt_u64(n: u64) -> u64 {
 
 pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direct: bool) -> SharedTables {
     let (exposed, assignable) = scan_local_flags(prog, LocalScanFlags { compute_exposed: true, compute_assignable: has_direct })
-    let ops: Vec<light_cljs.core_operations.Operation> = light_cljs.core_operations.load_operations() catch { light_cljs.core_operations.TableError { .. } => { assert false; [] } }
     if !has_direct {
         return SharedTables {
             js_exposed_locals: move exposed
@@ -761,7 +788,7 @@ pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direc
             dispatchers: Map.new()
             scope_flags: []
             constant_classes: []
-            ops: move ops
+            ops: []
         }
     }
     let dispatchers: Map<str, light_cljs.ir.GlobalId> = Map.new()
@@ -777,7 +804,7 @@ pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direc
         dispatchers: move dispatchers
         scope_flags: move sf
         constant_classes: move cc
-        ops: move ops
+        ops: []
     }
 }
 
@@ -978,7 +1005,7 @@ pub fn rewrite_slice_k_names(
         }
     }
     out.push_bytes(tb[at..tb.len()])
-    (out.to_str() ?? "", anchors)
+    (std.bytes.Bytes.into_str(move out) ?? "", anchors)
 }
 
 @derive(Copy, Eq, Show)
@@ -1062,6 +1089,7 @@ priv fn run_parallel_stage1(
             shared_exposed: []
             unit_root: .None
             constant_slice: if slice { .Some(sidx) } else { .None }
+            track_runtime: true
         }
         let e = Emitter.new(prog, app, shared, setup, register_namespaces)
         if slice { e.has_declared_in_place = true }
@@ -1359,6 +1387,7 @@ pub fn emit_application_parallel(
                 shared_exposed: []
                 unit_root: .None
                 constant_slice: .None
+                track_runtime: true
             }
             let re = Emitter.new(prog, app, SharedTables.empty(), setup, true)
             re.runtime = move merged_rt
@@ -1407,8 +1436,7 @@ pub fn emit_application_parallel(
                     stmt.push_str("rt$$${bindings[bi]}")
                 }
                 stmt.push_str("] = $ftrim;\n")
-                let stmt_s = stmt.to_str() ?? ""
-                let foff = find_factory_start(stmt_s)
+                let foff = find_factory_start_bytes(stmt.view_of())
                 if mapped {
                     let fb: [u8] = factory
                     let at = stmt.len() - 2 - trim_end_bytes(fb).len()
@@ -1427,7 +1455,8 @@ pub fn emit_application_parallel(
             let whole = light_cljs.runtime_source_data.runtime_source().trim()
             runtime_bytes = light_cljs.runtime_key.written_len(whole)
             let stmt = "  const rt = $whole;\n"
-            let foff = find_factory_start(stmt)
+            let sb: [u8] = stmt
+            let foff = find_factory_start_bytes(sb)
             if mapped {
                 let rmk = light_cljs.source_map.Marks.new()
                 rmk.whole_runtime(13)
@@ -1485,7 +1514,7 @@ pub fn emit_application_parallel(
         }
         header.push_str(";\n")
     }
-    let header_s = header.to_str() ?? ""
+    let header_s = std.bytes.Bytes.into_str(move header) ?? ""
     if mapped {
         header_marks.absorb(move canon_marks, constants_at)
         header_marks.unmapped(after_rt)
@@ -1503,7 +1532,8 @@ pub fn emit_application_parallel(
     }
     let s_texts: Vec<str> = Vec.with_capacity(outs.len())
     for si in 0..outs.len() {
-        let stxt = outs[si].output.to_str() ?? ""
+        let out_b = std.mem.replace(mut outs[si].output, std.bytes.Bytes.new())
+        let stxt = std.bytes.Bytes.into_str(move out_b) ?? ""
         if call_changes.get_view(si) is .Some(ch) {
             let (rw, anc) = rewrite_slice_k_names(stxt, outs[si].raw_segments.view_of(), "k${si}_", remaps[si].view_of(), ch.view_of())
             for ri in 0..outs[si].raw_segments.len() {
@@ -1543,7 +1573,7 @@ pub fn emit_application_parallel(
     let exp_prefix = if module && prog.has_module {
         let epb = std.bytes.Bytes.new()
         light_cljs.module.export_prefix(prog, mut epb)
-        epb.to_str() ?? ""
+        std.bytes.Bytes.into_str(move epb) ?? ""
     } else {
         ""
     }
@@ -1590,7 +1620,7 @@ pub fn emit_application_parallel(
         if mapped {
             let jb = std.bytes.Bytes.with_capacity(tout.total_len)
             for pi in 0..tout.pieces.len() { jb.push_str(tout.pieces[pi]) }
-            let joined = jb.to_str() ?? ""
+            let joined = std.bytes.Bytes.into_str(move jb) ?? ""
             let mp: Option<light_cljs.source_map.SourceMapping> = if tout.has_marks { .Some(tout.marks.finish(joined)) } else { .None }
             return (.Single(move joined), move rt_rep, move mp)
         }
@@ -1670,7 +1700,7 @@ pub fn emit_application_parallel(
             jb.push_str(fb.0)
         }
         jb.push_str(close_suffix)
-        let joined = jb.to_str() ?? ""
+        let joined = std.bytes.Bytes.into_str(move jb) ?? ""
         let mapping = am.finish(joined)
         (.Single(move joined), move rt_rep, .Some(move mapping))
     } else {

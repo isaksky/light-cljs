@@ -81,9 +81,13 @@ priv fn Emitter.clojure_truth_fallback(
         let op = e.operands.live
         e.operands.live = op + 1
         if op + 1 > e.operands.declared { e.operands.declared = op + 1 }
-        e.output.push_str("((operand$op = ")
+        e.output.push_str("((operand")
+        e.output.push_u64(op)
+        e.output.push_str(" = ")
         e.value(prog, manifest, app, shared, fns, id)
-        e.output.push_str(") != null && operand$op !== false)")
+        e.output.push_str(") != null && operand")
+        e.output.push_u64(op)
+        e.output.push_str(" !== false)")
         e.operands.live = op
     } else {
         e.truth_open()
@@ -255,7 +259,9 @@ pub fn Emitter.direct_method_call(
         if next > e.operands.declared { e.operands.declared = next }
         let receiver_only = next == base + 1 && held[0].is_some()
         if receiver_only {
-            e.output.push_str("(operand$base = ")
+            e.output.push_str("(operand")
+            e.output.push_u64(base)
+            e.output.push_str(" = ")
             e.value(prog, manifest, app, shared, fns, receiver)
             e.output.push_byte(')')
         } else {
@@ -263,14 +269,16 @@ pub fn Emitter.direct_method_call(
             for i in 0..args.len() {
                 if held[i] is .Some(op) {
                     e.operands.live = op
-                    e.output.push_str("operand$op = ")
+                    e.output.push_str("operand")
+                    e.output.push_u64(op)
+                    e.output.push_str(" = ")
                     e.value(prog, manifest, app, shared, fns, args[i])
                     e.output.push_str(", ")
                 }
             }
             e.operands.live = base
             match held[0] {
-                .Some(op) => e.output.push_str("operand$op")
+                .Some(op) => { e.output.push_str("operand"); e.output.push_u64(op) }
                 .None => {
                     e.output.push_byte('(')
                     e.value(prog, manifest, app, shared, fns, receiver)
@@ -283,7 +291,7 @@ pub fn Emitter.direct_method_call(
         for i in 0..args.len() {
             if i > 0 { e.output.push_str(", ") }
             match held[i] {
-                .Some(op) => e.output.push_str("operand$op")
+                .Some(op) => { e.output.push_str("operand"); e.output.push_u64(op) }
                 .None => e.value(prog, manifest, app, shared, fns, args[i])
             }
         }
@@ -296,7 +304,7 @@ pub fn Emitter.direct_method_call(
         if i > 0 { nb.push_str(", ") }
         if i == 0 { nb.push_str("r0") } else { nb.push_byte('a'); nb.push_u64(i) }
     }
-    let names = nb.to_str() ?? ""
+    let names = std.bytes.Bytes.into_str(move nb) ?? ""
     e.output.push_str("(($names) => r0")
     e.member(slot)
     e.output.push_str("($names))(")
@@ -833,20 +841,6 @@ priv fn Emitter.lowered_core_call(
         .BitShiftLeft => if n == 2 { e.infix(prog, manifest, app, shared, fns, " << ", args) } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
         .BitShiftRight => if n == 2 { e.infix(prog, manifest, app, shared, fns, " >> ", args) } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
         .UnsignedBitShiftRight | .BitShiftRightZeroFill => if n == 2 { e.infix(prog, manifest, app, shared, fns, " >>> ", args) } else { return e.site_call(prog, manifest, app, shared, fns, core, args) }
-        .BitClear | .BitFlip | .BitSet | .BitTest => {
-            if n != 2 { return e.site_call(prog, manifest, app, shared, fns, core, args) }
-            let (bef, op, aft) = match core {
-                .BitClear => ("(", " & ~(1 << ", "))")
-                .BitFlip => ("(", " ^ (1 << ", "))")
-                .BitSet => ("(", " | (1 << ", "))")
-                _ => ("((", " & (1 << ", ")) !== 0)")
-            }
-            e.output.push_str(bef)
-            e.value(prog, manifest, app, shared, fns, args[0])
-            e.output.push_str(op)
-            e.value(prog, manifest, app, shared, fns, args[1])
-            e.output.push_str(aft)
-        }
         .Array => {
             e.output.push_byte('[')
             e.arguments(prog, manifest, app, shared, fns, args)
@@ -888,6 +882,61 @@ priv fn Emitter.lowered_core_call(
                 return e.site_call(prog, manifest, app, shared, fns, core, args)
             }
         }
+        .Str => return e.str_call(prog, manifest, app, shared, fns, args)
+        .Count => {
+            if n == 1 {
+                if e.count(prog, manifest, app, shared, fns, args[0]) { return true }
+            }
+            return e.site_call(prog, manifest, app, shared, fns, core, args)
+        }
+        .Nth => {
+            if n == 2 || n == 3 {
+                let has_nf = n == 3
+                let nf = if has_nf { args[2] } else { args[0] }
+                if e.nth(prog, manifest, app, shared, fns, args[0], args[1], has_nf, nf) { return true }
+            }
+            return e.site_call(prog, manifest, app, shared, fns, core, args)
+        }
+        .Get => {
+            if n == 2 {
+                if prog.exprs[args[1].index].kind is .Keyword(lit) {
+                    if e.field_read(prog, manifest, app, shared, fns, args[0], lit) { return true }
+                }
+            }
+            return e.site_call(prog, manifest, app, shared, fns, core, args)
+        }
+        _ => return e.lowered_core_call_rare(prog, manifest, app, shared, fns, core, args)
+    }
+    true
+}
+
+@cold
+priv fn Emitter.lowered_core_call_rare(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    shared: SharedTables
+    fns: FunctionNames
+    core: light_cljs.core_fn_id.CoreFnId
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    let n = args.len()
+    match core {
+        .BitClear | .BitFlip | .BitSet | .BitTest => {
+            if n != 2 { return e.site_call(prog, manifest, app, shared, fns, core, args) }
+            let (bef, op, aft) = match core {
+                .BitClear => ("(", " & ~(1 << ", "))")
+                .BitFlip => ("(", " ^ (1 << ", "))")
+                .BitSet => ("(", " | (1 << ", "))")
+                _ => ("((", " & (1 << ", ")) !== 0)")
+            }
+            e.output.push_str(bef)
+            e.value(prog, manifest, app, shared, fns, args[0])
+            e.output.push_str(op)
+            e.value(prog, manifest, app, shared, fns, args[1])
+            e.output.push_str(aft)
+        }
         .Atom => {
             if n == 1 && !e.replaced(app, light_cljs.core_fn_id.CoreFnId.AtomType.runtime_name()) {
                 e.output.push_str("new ")
@@ -899,13 +948,6 @@ priv fn Emitter.lowered_core_call(
                 return e.site_call(prog, manifest, app, shared, fns, core, args)
             }
         }
-        .Str => return e.str_call(prog, manifest, app, shared, fns, args)
-        .Count => {
-            if n == 1 {
-                if e.count(prog, manifest, app, shared, fns, args[0]) { return true }
-            }
-            return e.site_call(prog, manifest, app, shared, fns, core, args)
-        }
         .AddMethod => {
             if e.lean_multi {
                 e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("addMethodDirect", .None))
@@ -916,18 +958,11 @@ priv fn Emitter.lowered_core_call(
                 return e.site_call(prog, manifest, app, shared, fns, core, args)
             }
         }
-        .Nth => {
-            if n == 2 || n == 3 {
-                let has_nf = n == 3
-                let nf = if has_nf { args[2] } else { args[0] }
-                if e.nth(prog, manifest, app, shared, fns, args[0], args[1], has_nf, nf) { return true }
-            }
-            return e.site_call(prog, manifest, app, shared, fns, core, args)
-        }
         .WithMeta => {
             if n == 2 && e.non_function_with_meta(prog, app, args[0]) {
                 let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("collectionWithMeta", .None), e.site, .Call)
-                e.output.push_str("$text(")
+                e.output.push_str(text)
+                e.output.push_byte('(')
                 e.value(prog, manifest, app, shared, fns, args[0])
                 e.output.push_str(", ")
                 e.value(prog, manifest, app, shared, fns, args[1])
@@ -939,7 +974,8 @@ priv fn Emitter.lowered_core_call(
         .Vec => {
             if n == 1 && e.direct_vec(app) {
                 let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("vecDirect", .None), e.site, .Call)
-                e.output.push_str("$text(")
+                e.output.push_str(text)
+                e.output.push_byte('(')
                 e.value(prog, manifest, app, shared, fns, args[0])
                 e.output.push_byte(')')
             } else {
@@ -949,7 +985,8 @@ priv fn Emitter.lowered_core_call(
         .Filter => {
             if n == 2 && e.has_direct && !e.keeps_full_filter {
                 let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("filterSeq", .None), e.site, .Call)
-                e.output.push_str("$text(")
+                e.output.push_str(text)
+                e.output.push_byte('(')
                 e.value(prog, manifest, app, shared, fns, args[0])
                 e.output.push_str(", ")
                 e.value(prog, manifest, app, shared, fns, args[1])
@@ -961,7 +998,8 @@ priv fn Emitter.lowered_core_call(
         .Remove => {
             if n == 2 && e.has_direct && !e.keeps_full_remove {
                 let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("removeSeq", .None), e.site, .Call)
-                e.output.push_str("$text(")
+                e.output.push_str(text)
+                e.output.push_byte('(')
                 e.value(prog, manifest, app, shared, fns, args[0])
                 e.output.push_str(", ")
                 e.value(prog, manifest, app, shared, fns, args[1])
@@ -988,7 +1026,8 @@ priv fn Emitter.lowered_core_call(
                         }
                         if !entry.is_empty() {
                             let text = e.runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(entry, .None), e.site, .Call)
-                            e.output.push_str("$text(")
+                            e.output.push_str(text)
+                            e.output.push_byte('(')
                             e.value(prog, manifest, app, shared, fns, args[1])
                             e.output.push_byte(')')
                             return true
@@ -997,14 +1036,6 @@ priv fn Emitter.lowered_core_call(
                 }
             }
             return false
-        }
-        .Get => {
-            if n == 2 {
-                if prog.exprs[args[1].index].kind is .Keyword(lit) {
-                    if e.field_read(prog, manifest, app, shared, fns, args[0], lit) { return true }
-                }
-            }
-            return e.site_call(prog, manifest, app, shared, fns, core, args)
         }
         _ => return e.site_call(prog, manifest, app, shared, fns, core, args)
     }

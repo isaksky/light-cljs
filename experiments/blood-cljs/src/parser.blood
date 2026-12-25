@@ -221,11 +221,10 @@ pub fn LineIndex.line_column(idx: LineIndex, offset: u64) -> Option<(u64, u64)> 
     .Some((line + 1, offset - idx.starts[line] + 1))
 }
 
-/// Recursive descent over a borrowing scanner with at most one cached token.
+/// Recursive descent over a borrowing scanner.
 /// Siblings use loops; only nested forms recurse. An error terminates the parser.
 pub struct Parser {
     lexer: light_cljs.tokenizer.Tokenizer
-    lookahead: Option<light_cljs.tokenizer.Token>
     pub nodes: Vec<Node>
     nesting_limit: u64
     in_anonymous_fn: bool
@@ -243,7 +242,6 @@ pub fn Parser.with_nesting_limit(limit: u64) -> Parser {
     let clamped = if limit > 128 { 128 } else { limit }
     Parser {
         lexer: light_cljs.tokenizer.Tokenizer.new()
-        lookahead: .None
         nodes: []
         nesting_limit: clamped
         in_anonymous_fn: false
@@ -261,10 +259,7 @@ pub fn Parser.at_offset(offset: u64) -> Parser {
 }
 
 pub fn Parser.position(p: Parser) -> u64 {
-    match p.lookahead {
-        .Some(tok) => tok.span.start
-        .None => p.lexer.cursor
-    }
+    p.lexer.cursor
 }
 
 pub fn Parser.retaining_discards(move p: Parser) -> Parser {
@@ -284,11 +279,9 @@ pub fn Parser.read_form(mut p: Parser, bytes: [u8]) -> Option<NodeId> fails { Pa
     let mark = p.nodes.len()
     let discarded_mark = p.discarded.len()
     let form = try {
-        skip_discarded(mut p, bytes, 0, false)?
-        if peek(mut p, bytes).is_none() {
-            .None
-        } else {
-            .Some(read_one(mut p, bytes, 0, false)?)
+        match next_non_discard(mut p, bytes, 0, false)? {
+            .None => .None
+            .Some(tok) => .Some(read_token_hot(mut p, bytes, tok, 0, false)?)
         }
     } catch {
         err => {
@@ -305,29 +298,55 @@ pub fn Parser.read_form(mut p: Parser, bytes: [u8]) -> Option<NodeId> fails { Pa
 }
 
 @inline(always)
-priv fn peek(mut p: Parser, bytes: [u8]) -> Option<light_cljs.tokenizer.Token> {
-    if p.lookahead.is_none() {
-        while p.lexer.next(bytes) is .Some(tok) {
-            if tok.kind != light_cljs.tokenizer.TokenKind.Comment {
-                p.lookahead = .Some(tok)
-                break
-            }
+priv fn take(mut p: Parser, bytes: [u8]) -> Option<light_cljs.tokenizer.Token> {
+    while p.lexer.next(bytes) is .Some(tok) {
+        if tok.kind != light_cljs.tokenizer.TokenKind.Comment {
+            return .Some(tok)
         }
     }
-    p.lookahead
-}
-
-@inline(always)
-priv fn take(mut p: Parser, bytes: [u8]) -> Option<light_cljs.tokenizer.Token> {
-    let _ = peek(mut p, bytes)
-    let tok = p.lookahead
-    p.lookahead = .None
-    tok
+    .None
 }
 
 @cold
 priv fn make_error(kind: ErrorKind, span: light_cljs.tokenizer.Span) -> ParseError {
     ParseError { kind, span, related: .None }
+}
+
+@cold
+priv fn eof_error(len: u64, expected: ExpectedEof, related: Option<light_cljs.tokenizer.Span>) -> ParseError {
+    ParseError {
+        kind: .UnexpectedEof(expected)
+        span: light_cljs.tokenizer.Span { start: len, end: len }
+        related
+    }
+}
+
+@cold
+priv fn mismatched_delimiter_error(
+    expected: u8,
+    found: u8,
+    span: light_cljs.tokenizer.Span,
+    related: light_cljs.tokenizer.Span
+) -> ParseError {
+    ParseError {
+        kind: .MismatchedDelimiter { expected, found }
+        span
+        related: .Some(related)
+    }
+}
+
+@cold
+priv fn check_odd_map(p: Parser, children: [NodeId], span: light_cljs.tokenizer.Span) fails { ParseError } {
+    let has_cond = for i in 0..children.len() {
+        if p.nodes[children[i].index].kind is .Conditional { .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_cond {
+        fail make_error(.OddMap, span)
+    }
 }
 
 @inline(always)
@@ -338,17 +357,31 @@ priv fn add_node(mut p: Parser, move kind: NodeKind, span: light_cljs.tokenizer.
 }
 
 @inline(always)
-priv fn skip_discarded(mut p: Parser, bytes: [u8], depth: u64, in_collection: bool) fails { ParseError } {
-    if peek(mut p, bytes) is .Some(tok) && tok.kind == light_cljs.tokenizer.TokenKind.Discard {
-        skip_discarded_slow(mut p, bytes, depth, in_collection)?
+priv fn next_non_discard(
+    mut p: Parser,
+    bytes: [u8],
+    depth: u64,
+    in_collection: bool
+) -> Option<light_cljs.tokenizer.Token> fails { ParseError } {
+    let .Some(tok) = take(mut p, bytes) else {
+        return .None
     }
+    if tok.kind == light_cljs.tokenizer.TokenKind.Discard {
+        return skip_discarded_slow(mut p, bytes, tok, depth, in_collection)?
+    }
+    .Some(tok)
 }
 
 @cold
-priv fn skip_discarded_slow(mut p: Parser, bytes: [u8], depth: u64, in_collection: bool) fails { ParseError } {
-    while peek(mut p, bytes) is .Some(tok) && tok.kind == light_cljs.tokenizer.TokenKind.Discard {
-        let prefix = take(mut p, bytes)
-        let .Some(pref) = prefix else { break }
+priv fn skip_discarded_slow(
+    mut p: Parser,
+    bytes: [u8],
+    first_prefix: light_cljs.tokenizer.Token,
+    depth: u64,
+    in_collection: bool
+) -> Option<light_cljs.tokenizer.Token> fails { ParseError } {
+    let pref = first_prefix
+    loop {
         if depth >= p.nesting_limit {
             fail make_error(.NestingLimit, pref.span)
         }
@@ -362,7 +395,15 @@ priv fn skip_discarded_slow(mut p: Parser, bytes: [u8], depth: u64, in_collectio
         } else {
             p.nodes.truncate(mark)
         }
+        let .Some(next) = take(mut p, bytes) else {
+            return .None
+        }
+        if next.kind != light_cljs.tokenizer.TokenKind.Discard {
+            return .Some(next)
+        }
+        pref = next
     }
+    .None
 }
 
 priv fn required(
@@ -382,13 +423,22 @@ priv fn required(
     }
 }
 
-@overflow(wrap)
 priv fn read_one(mut p: Parser, bytes: [u8], depth: u64, in_collection: bool) -> NodeId fails { ParseError } {
-    skip_discarded(mut p, bytes, depth, in_collection)?
-    let .Some(token) = take(mut p, bytes) else {
-        let eof = light_cljs.tokenizer.Span { start: bytes.len(), end: bytes.len() }
-        fail make_error(.UnexpectedEof(.Form), eof)
+    let .Some(token) = next_non_discard(mut p, bytes, depth, in_collection)? else {
+        fail eof_error(bytes.len(), .Form, .None)
     }
+    read_token(mut p, bytes, token, depth, in_collection)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_token_hot(
+    mut p: Parser,
+    bytes: [u8],
+    token: light_cljs.tokenizer.Token,
+    depth: u64,
+    in_collection: bool
+) -> NodeId fails { ParseError } {
     if depth >= p.nesting_limit {
         fail make_error(.NestingLimit, token.span)
     }
@@ -425,10 +475,33 @@ priv fn read_one(mut p: Parser, bytes: [u8], depth: u64, in_collection: bool) ->
     {
         return read_collection(mut p, bytes, token, depth)?
     }
-    read_one_other(mut p, bytes, token, depth, in_collection)?
+    if token.kind == light_cljs.tokenizer.TokenKind.String {
+        let span = token.span
+        let inner = light_cljs.tokenizer.Span { start: span.start + 1, end: span.end - 1 }
+        let sv = try {
+            light_cljs.literals.string(bytes, inner)?
+        } catch {
+            light_cljs.literals.InvalidEscapeSpan { span: err_span } => {
+                fail make_error(.InvalidEscape, err_span)
+            }
+        }
+        return add_node(mut p, NodeKind.String(move sv), span)
+    }
+    read_token_rare(mut p, bytes, token, depth, in_collection)?
 }
 
-priv fn read_one_other(
+priv fn read_token(
+    mut p: Parser,
+    bytes: [u8],
+    token: light_cljs.tokenizer.Token,
+    depth: u64,
+    in_collection: bool
+) -> NodeId fails { ParseError } {
+    read_token_hot(mut p, bytes, token, depth, in_collection)?
+}
+
+@cold
+priv fn read_token_rare(
     mut p: Parser,
     bytes: [u8],
     token: light_cljs.tokenizer.Token,
@@ -447,17 +520,6 @@ priv fn read_one_other(
         .CloseParen => fail make_error(.UnexpectedDelimiter(')'), token.span)
         .CloseBracket => fail make_error(.UnexpectedDelimiter(']'), token.span)
         .CloseBrace => fail make_error(.UnexpectedDelimiter('}'), token.span)
-        .String => {
-            let inner = light_cljs.tokenizer.Span { start: start + 1, end: end - 1 }
-            let sv = try {
-                light_cljs.literals.string(bytes, inner)?
-            } catch {
-                light_cljs.literals.InvalidEscapeSpan { span } => {
-                    fail make_error(.InvalidEscape, span)
-                }
-            }
-            return add_node(mut p, NodeKind.String(move sv), token.span)
-        }
         .Regex => return add_node(mut p, NodeKind.Regex, token.span)
         .Character => {
             let .Some(ch) = light_cljs.literals.character(bytes, start + 1, end) else {
@@ -574,6 +636,7 @@ priv fn close_byte(kind: light_cljs.tokenizer.TokenKind) -> Option<u8> {
     }
 }
 
+@inline(never)
 @overflow(wrap)
 priv fn read_collection(
     mut p: Parser,
@@ -603,48 +666,32 @@ priv fn read_collection(
         p.in_anonymous_fn = true
     }
     let children: Vec<NodeId> = []
+    let child_depth = depth + 1
     loop {
-        skip_discarded(mut p, bytes, depth + 1, true)?
-        let .Some(next_tok) = peek(mut p, bytes) else {
-            let eof = light_cljs.tokenizer.Span { start: bytes.len(), end: bytes.len() }
-            fail ParseError {
-                kind: .UnexpectedEof(.ClosingDelimiter)
-                span: eof
-                related: .Some(token.span)
-            }
+        let .Some(next_tok) = next_non_discard(mut p, bytes, child_depth, true)? else {
+            fail eof_error(bytes.len(), .ClosingDelimiter, .Some(token.span))
         }
         if close_byte(next_tok.kind) is .Some(found) {
-            let .Some(close_tok) = take(mut p, bytes) else { break }
             if found != expected {
-                fail ParseError {
-                    kind: .MismatchedDelimiter { expected, found }
-                    span: close_tok.span
-                    related: .Some(token.span)
-                }
+                fail mismatched_delimiter_error(expected, found, next_tok.span, token.span)
             }
-            let span = light_cljs.tokenizer.Span { start: token.span.start, end: close_tok.span.end }
-            if kind == CollectionKind.Map && (children.len() % 2) != 0 {
-                let has_cond = for cid in children {
-                    if p.nodes[cid.index].kind is .Conditional { .. } {
-                        break true
-                    }
-                } else {
-                    false
-                }
-                if !has_cond {
-                    fail make_error(.OddMap, span)
-                }
+            let span = light_cljs.tokenizer.Span { start: token.span.start, end: next_tok.span.end }
+            if kind == CollectionKind.Map && (children.len() & 1) != 0 {
+                check_odd_map(p, children.view_of(), span)?
             }
             p.in_anonymous_fn = previous_fn
             return add_node(mut p, NodeKind.Collection { kind, children: move children }, span)
         }
-        let child = read_one(mut p, bytes, depth + 1, true)?
+        let child = read_token_hot(mut p, bytes, next_tok, child_depth, true)?
+        if children.is_empty() {
+            children.reserve(8)
+        }
         children.push(child)
     }
-    let eof = light_cljs.tokenizer.Span { start: bytes.len(), end: bytes.len() }
-    fail make_error(.UnexpectedEof(.ClosingDelimiter), eof)
+    fail eof_error(bytes.len(), .ClosingDelimiter, .None)
 }
 
+@cold
 priv fn read_argument(
     mut p: Parser,
     bytes: [u8],
@@ -693,6 +740,7 @@ priv fn reserved_conditional_feature(bytes: [u8], span: light_cljs.tokenizer.Spa
     .None
 }
 
+@cold
 priv fn read_conditional(
     mut p: Parser,
     bytes: [u8],
@@ -725,6 +773,7 @@ priv fn read_conditional(
     add_node(mut p, NodeKind.Conditional { splicing, branches }, span)
 }
 
+@cold
 priv fn read_conditional_branches(
     mut p: Parser,
     bytes: [u8],
@@ -732,22 +781,19 @@ priv fn read_conditional_branches(
     depth: u64,
     in_collection: bool
 ) -> NodeId fails { ParseError } {
-    skip_discarded(mut p, bytes, depth, in_collection)?
-    let .Some(next_tok) = peek(mut p, bytes) else {
-        let eof = light_cljs.tokenizer.Span { start: bytes.len(), end: bytes.len() }
-        fail ParseError {
-            kind: .UnexpectedEof(.Form)
-            span: eof
-            related: .Some(prefix)
+    let .Some(open) = next_non_discard(mut p, bytes, depth, in_collection)? else {
+        fail eof_error(bytes.len(), .Form, .Some(prefix))
+    }
+    if open.kind != light_cljs.tokenizer.TokenKind.OpenParen {
+        let bad = try {
+            read_token(mut p, bytes, open, depth, in_collection)?
+        } catch {
+            err => {
+                let related = if err.related.is_none() { Option.Some(prefix) } else { err.related }
+                fail ParseError { kind: err.kind, span: err.span, related }
+            }
         }
-    }
-    if next_tok.kind != light_cljs.tokenizer.TokenKind.OpenParen {
-        let bad = required(mut p, bytes, depth, in_collection, prefix)?
         fail make_error(.InvalidConditional, p.nodes[bad.index].span)
-    }
-    let .Some(open) = take(mut p, bytes) else {
-        let eof = light_cljs.tokenizer.Span { start: bytes.len(), end: bytes.len() }
-        fail make_error(.UnexpectedEof(.Form), eof)
     }
     if depth >= p.nesting_limit {
         fail make_error(.NestingLimit, open.span)
@@ -758,8 +804,8 @@ priv fn read_conditional_branches(
     loop {
         let suppress_feature = matched || p.suppressed_conditionals > 0
         if suppress_feature { p.suppressed_conditionals += 1 }
-        try {
-            skip_discarded(mut p, bytes, elem_depth, true)?
+        let next_feat_opt = try {
+            next_non_discard(mut p, bytes, elem_depth, true)?
         } catch {
             err => {
                 if suppress_feature { p.suppressed_conditionals -= 1 }
@@ -768,24 +814,14 @@ priv fn read_conditional_branches(
         }
         if suppress_feature { p.suppressed_conditionals -= 1 }
 
-        let .Some(nt) = peek(mut p, bytes) else {
-            let eof = light_cljs.tokenizer.Span { start: bytes.len(), end: bytes.len() }
-            fail ParseError {
-                kind: .UnexpectedEof(.ClosingDelimiter)
-                span: eof
-                related: .Some(open.span)
-            }
+        let .Some(nt) = next_feat_opt else {
+            fail eof_error(bytes.len(), .ClosingDelimiter, .Some(open.span))
         }
         if close_byte(nt.kind) is .Some(found) {
-            let .Some(close_tok) = take(mut p, bytes) else { break }
             if found != ')' {
-                fail ParseError {
-                    kind: .MismatchedDelimiter { expected: ')', found }
-                    span: close_tok.span
-                    related: .Some(open.span)
-                }
+                fail mismatched_delimiter_error(')', found, nt.span, open.span)
             }
-            let span = light_cljs.tokenizer.Span { start: open.span.start, end: close_tok.span.end }
+            let span = light_cljs.tokenizer.Span { start: open.span.start, end: nt.span.end }
             return add_node(
                 mut p,
                 NodeKind.Collection { kind: .List, children: move children },
@@ -795,7 +831,7 @@ priv fn read_conditional_branches(
 
         if suppress_feature { p.suppressed_conditionals += 1 }
         let feature = try {
-            read_one(mut p, bytes, elem_depth, true)?
+            read_token(mut p, bytes, nt, elem_depth, true)?
         } catch {
             err => {
                 if suppress_feature { p.suppressed_conditionals -= 1 }
@@ -822,8 +858,8 @@ priv fn read_conditional_branches(
 
         let suppress_value = !selected_branch
         if suppress_value { p.suppressed_conditionals += 1 }
-        try {
-            skip_discarded(mut p, bytes, elem_depth, true)?
+        let next_val_opt = try {
+            next_non_discard(mut p, bytes, elem_depth, true)?
         } catch {
             err => {
                 if suppress_value { p.suppressed_conditionals -= 1 }
@@ -832,30 +868,20 @@ priv fn read_conditional_branches(
         }
         if suppress_value { p.suppressed_conditionals -= 1 }
 
-        let .Some(vt) = peek(mut p, bytes) else {
-            let eof = light_cljs.tokenizer.Span { start: bytes.len(), end: bytes.len() }
-            fail ParseError {
-                kind: .UnexpectedEof(.ClosingDelimiter)
-                span: eof
-                related: .Some(open.span)
-            }
+        let .Some(vt) = next_val_opt else {
+            fail eof_error(bytes.len(), .ClosingDelimiter, .Some(open.span))
         }
         if close_byte(vt.kind) is .Some(found) {
-            let .Some(close_tok) = take(mut p, bytes) else { break }
             if found != ')' {
-                fail ParseError {
-                    kind: .MismatchedDelimiter { expected: ')', found }
-                    span: close_tok.span
-                    related: .Some(open.span)
-                }
+                fail mismatched_delimiter_error(')', found, vt.span, open.span)
             }
-            let span = light_cljs.tokenizer.Span { start: open.span.start, end: close_tok.span.end }
+            let span = light_cljs.tokenizer.Span { start: open.span.start, end: vt.span.end }
             fail make_error(.InvalidConditional, span)
         }
 
         if suppress_value { p.suppressed_conditionals += 1 }
         let value = try {
-            read_one(mut p, bytes, elem_depth, true)?
+            read_token(mut p, bytes, vt, elem_depth, true)?
         } catch {
             err => {
                 if suppress_value { p.suppressed_conditionals -= 1 }
@@ -869,8 +895,7 @@ priv fn read_conditional_branches(
             matched = true
         }
     }
-    let eof = light_cljs.tokenizer.Span { start: bytes.len(), end: bytes.len() }
-    fail make_error(.UnexpectedEof(.ClosingDelimiter), eof)
+    fail eof_error(bytes.len(), .ClosingDelimiter, .None)
 }
 
 pub fn parse_bytes(bytes: [u8]) -> SyntaxTree fails { ParseError } {

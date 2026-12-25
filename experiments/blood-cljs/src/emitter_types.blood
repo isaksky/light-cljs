@@ -99,11 +99,37 @@ pub struct Application {
     pub terse: bool
 }
 
-pub fn empty_inference(prog: light_cljs.ir.Program) -> light_cljs.inference.Inference {
-    let ops: Vec<light_cljs.core_operations.Operation> = light_cljs.core_operations.load_operations() catch { light_cljs.core_operations.TableError { .. } => { assert false; [] } }
-    let facts = light_cljs.program_facts.ProgramFacts.new(prog, [])
-    let cf = light_cljs.call_shapes_scan.closed_functions(prog, ops.view_of(), [])
-    light_cljs.inference.Inference.new(prog, ops.view_of(), move facts, cf)
+priv const CORE_FN_VALUE_BITS: [u64; 12] = [
+    0xfffffffffc000000u64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0xffffffffffffffffu64, 0x000000000001ffffu64
+]
+
+@inline(always)
+@overflow(wrap)
+pub fn core_value_is_fn(row: u64) -> bool {
+    let word = row >> 6
+    if word >= 12 { return false }
+    ((CORE_FN_VALUE_BITS[word] >> (row & 63)) & 1u64) != 0
+}
+
+pub fn empty_inference(_prog: light_cljs.ir.Program) -> light_cljs.inference.Inference {
+    let dummy = light_cljs.ir.Program.new()
+    dummy.exprs.push(light_cljs.ir.Expr {
+        kind: .Nil
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Return
+        source_index: 0
+        compile_half: false
+    })
+    let empty_ops: [light_cljs.core_operations.Operation; 0] = []
+    let empty_top: [light_cljs.ir.ExprId; 0] = []
+    let empty_exp: [light_cljs.ir.GlobalId; 0] = []
+    let facts = light_cljs.program_facts.ProgramFacts.new_light(dummy, empty_top)
+    let cf = light_cljs.call_shapes_scan.closed_functions(dummy, empty_ops, empty_exp)
+    light_cljs.inference.Inference.new(dummy, empty_ops, move facts, cf)
 }
 
 pub fn empty_call_shapes() -> light_cljs.call_shapes.CallShapes {
@@ -658,6 +684,7 @@ pub enum EntrySlots {
 pub struct DevKeywordPool {
     pub declarations: std.bytes.Bytes
     pub numbers: Map<NamedKwKey, u64>
+    pub by_id: Map<light_cljs.ir.NamedLiteralId, u64>
 }
 
 @derive(Eq, Hash, Show)
@@ -668,7 +695,7 @@ pub struct NamedKwKey {
 }
 
 pub fn DevKeywordPool.new() -> DevKeywordPool {
-    DevKeywordPool { declarations: std.bytes.Bytes.new(), numbers: Map.new() }
+    DevKeywordPool { declarations: std.bytes.Bytes.new(), numbers: Map.new(), by_id: Map.new() }
 }
 
 pub struct SharedTables {
@@ -689,7 +716,7 @@ pub fn SharedTables.empty() -> SharedTables {
         dispatchers: Map.new()
         scope_flags: []
         constant_classes: []
-        ops: light_cljs.core_operations.load_operations() catch { light_cljs.core_operations.TableError { .. } => { assert false; [] } }
+        ops: []
     }
 }
 
@@ -832,6 +859,7 @@ pub struct Setup {
     pub shared_exposed: Vec<bool>
     pub unit_root: Option<light_cljs.ir.ExprId>
     pub constant_slice: Option<u64>
+    pub track_runtime: bool
 }
 
 pub struct Emitter {
@@ -894,6 +922,7 @@ pub struct Emitter {
     pub owned_dispatchers: Map<str, light_cljs.ir.GlobalId>
     pub raw_segments: Vec<ByteRange>
     pub runtime: light_cljs.runtime_slice.RuntimeRoots
+    pub track_runtime: bool
     pub cell_callee: Option<light_cljs.ir.ExprId>
     pub site: Option<light_cljs.ir.ExprId>
     pub protocol_operand: Option<light_cljs.ir.ExprId>
@@ -1025,26 +1054,42 @@ pub fn helpers_text(flags: HelperFlags) -> str {
         let reg = light_cljs.ir.PACKAGE_REGISTRY
         b.push_str("  const pkg = (name) => { const registry = globalThis.$reg; if (registry == null || !(name in Object(registry))) throw new ReferenceError(\"JavaScript package \\\"\" + name + \"\\\" is not provided by globalThis.$reg\"); return registry[name]; };\n")
     }
-    b.to_str() ?? ""
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+@inline(always)
+pub fn write_runtime_name(mut out: std.bytes.Bytes, rn: light_cljs.runtime_slice.RuntimeName) {
+    out.push_str(if rn.direct { "rt$$" } else { "rt." })
+    out.push_str(rn.binding)
+    if rn.member is .Some(m) {
+        out.push_byte('.')
+        out.push_str(m)
+    }
 }
 
 pub fn interactive_prelude() -> str {
     "$INTERACTIVE_OPEN$PRELUDE_OPEN$PRELUDE_TRUTH  const rt = __lightInteractiveRuntime;\n"
 }
 
+@overflow(wrap)
 pub fn original_name(prog: light_cljs.ir.Program, word: str) -> Option<str> {
     let bs: [u8] = word
-    if bs.len() < 2 { return .None }
-    let is_local = if bs[0] == 'l' { true } else if bs[0] == 'g' { false } else { return .None }
+    let len = bs.len()
+    if len < 2 { return .None }
+    let first = bs[0]
+    let is_local = if first == 'l' { true } else if first == 'g' { false } else { return .None }
+    let idx: u64 = 0
     let end: u64 = 1
-    while end < bs.len() && bs[end] != '_' {
-        if bs[end] < '0' || bs[end] > '9' { return .None }
+    let max_div10 = std.u64.MAX / 10
+    while end < len && bs[end] != '_' {
+        let b = bs[end]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if idx > max_div10 || (idx == max_div10 && d > 5) { return .None }
+        idx = idx * 10 + d
         end += 1
     }
     if end == 1 { return .None }
-    let num_str = std.text.from_utf8_slice(bs[1..end]) catch { std.Malformed { .. } => return .None }
-    let num: Option<u64> = try std.num.parse_u64(num_str)
-    let .Some(idx) = num else { return .None }
     if is_local {
         if idx < prog.locals.len() { .Some(prog.locals[idx].name.clone()) } else { .None }
     } else {
@@ -1264,10 +1309,12 @@ priv fn replace_byte_with_u0024(mut out: std.bytes.Bytes, at: u64) {
     out = move nb
 }
 
+@overflow(wrap)
 pub fn write_string_units(mut out: std.bytes.Bytes, units: [u16], values: bool) {
     let key_b: [u8] = light_cljs.runtime_key.KEY_PLACEHOLDER
     let hash_b: [u8] = light_cljs.runtime_key.HASH_PLACEHOLDER
     let names_b: [u8] = light_cljs.runtime_key.NAMES_PLACEHOLDER
+    out.reserve(units.len() + 2)
     out.push_byte('"')
     let start = out.len()
     for i in 0..units.len() {
@@ -1317,25 +1364,90 @@ pub fn str_to_utf16(s: str) -> Vec<u16> {
     out
 }
 
+@overflow(wrap)
+priv fn write_string_body(mut out: std.bytes.Bytes, text: str, start: u64, values: bool) {
+    let bs: [u8] = text
+    let n = bs.len()
+    let key_b: [u8] = light_cljs.runtime_key.KEY_PLACEHOLDER
+    let hash_b: [u8] = light_cljs.runtime_key.HASH_PLACEHOLDER
+    let names_b: [u8] = light_cljs.runtime_key.NAMES_PLACEHOLDER
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b >= 0x20 && b <= 0x7e && b != '"' && b != '\\' && !(values && (b == 'Y' || b == 'H' || b == 'S')) {
+            i += 1
+            continue
+        }
+        if i > run_start {
+            out.push_bytes(bs[run_start..i])
+        }
+        if b == '"' {
+            out.push_str("\\\"")
+            i += 1
+        } else if b == '\\' {
+            out.push_str("\\\\")
+            i += 1
+        } else if b >= 0x20 && b <= 0x7e {
+            out.push_byte(b)
+            if values {
+                let plen: u64 = if ends_with_bytes(out, start, key_b) {
+                    key_b.len()
+                } else if ends_with_bytes(out, start, hash_b) {
+                    hash_b.len()
+                } else if ends_with_bytes(out, start, names_b) {
+                    names_b.len()
+                } else {
+                    0
+                }
+                if plen > 0 {
+                    replace_byte_with_u0024(mut out, out.len() - plen)
+                }
+            }
+            i += 1
+        } else if b < 0x80 {
+            push_hex4(mut out, b.to_u16())
+            i += 1
+        } else {
+            let (cp, step) = light_cljs.tokenizer.decode_utf8(bs, i)
+            if cp <= 0xFFFF {
+                push_hex4(mut out, cp.to_u16())
+            } else {
+                let v = cp - 0x10000
+                push_hex4(mut out, (0xD800 + (v >> 10)).to_u16())
+                push_hex4(mut out, (0xDC00 + (v & 0x3FF)).to_u16())
+            }
+            i += step
+        }
+        run_start = i
+    }
+    if n > run_start {
+        out.push_bytes(bs[run_start..n])
+    }
+}
+
 pub fn write_string_str(mut out: std.bytes.Bytes, text: str, values: bool) {
-    let us = str_to_utf16(text)
-    write_string_units(mut out, us.view_of(), values)
+    out.reserve(text.len() + 2)
+    out.push_byte('"')
+    let start = out.len()
+    write_string_body(mut out, text, start, values)
+    out.push_byte('"')
 }
 
 pub fn quoted(text: str) -> str {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
     write_string_str(mut out, text, true)
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 pub fn write_root_name(mut out: std.bytes.Bytes, ns: str, name: str) {
-    let a = str_to_utf16(ns)
-    let b = str_to_utf16(name)
-    let joined: Vec<u16> = Vec.with_capacity(a.len() + 1 + b.len())
-    for i in 0..a.len() { joined.push(a[i]) }
-    joined.push('/')
-    for i in 0..b.len() { joined.push(b[i]) }
-    write_string_units(mut out, joined.view_of(), true)
+    out.reserve(ns.len() + name.len() + 3)
+    out.push_byte('"')
+    let start = out.len()
+    write_string_body(mut out, ns, start, true)
+    out.push_byte('/')
+    write_string_body(mut out, name, start, true)
+    out.push_byte('"')
 }
 
 pub fn write_member_into(mut out: std.bytes.Bytes, name: str) {
@@ -1626,7 +1738,7 @@ pub fn import_identifier_part(text: str) -> str {
             out.push_byte(hex[(b & 0xF).to_u64()])
         }
     }
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 pub fn namespace_import_binding(pkg: str) -> str {
@@ -1711,7 +1823,7 @@ pub fn module_source(prog: light_cljs.ir.Program, imports: [PackageImport], expr
     }
     out.push_bytes(bs[0..end])
     out.push_str(";\n")
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 pub fn recurs_outward(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
@@ -1862,6 +1974,13 @@ pub fn js_number_into(mut out: std.bytes.Bytes, value: f64) {
     } else if value == 0.0 {
         out.push_byte('0')
     } else {
+        if value >= -9007199254740991.0 && value <= 9007199254740991.0 {
+            let iv = value.to_i64()
+            if iv.to_f64() == value {
+                out.push_i64(iv)
+                return
+            }
+        }
         let neg = value < 0.0
         let mag = if neg { -value } else { value }
         let (digits, exp) = decode_shortest_f64(mag)
@@ -1917,6 +2036,13 @@ pub fn rust_f64_into(mut out: std.bytes.Bytes, value: f64) {
     if value == 0.0 {
         if neg { out.push_str("-0") } else { out.push_byte('0') }
         return
+    }
+    if value >= -9007199254740991.0 && value <= 9007199254740991.0 {
+        let iv = value.to_i64()
+        if iv.to_f64() == value {
+            out.push_i64(iv)
+            return
+        }
     }
     let mag = if neg { -value } else { value }
     let (digits, exp) = decode_shortest_f64(mag)

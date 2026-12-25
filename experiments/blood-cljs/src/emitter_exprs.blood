@@ -56,7 +56,7 @@ pub fn Emitter.hoisted_method(
     e.captures = move saved_caps
     e.indent = saved_indent
     let val_bytes = std.mem.replace(mut e.output, move saved_out)
-    let val_str = val_bytes.to_str() ?? ""
+    let val_str = std.bytes.Bytes.into_str(move val_bytes) ?? ""
     let hoisted_sites = std.mem.replace(mut e.record_kit_sites, move saved_rk)
     if slice_mode {
         let entry_marks: Vec<light_cljs.source_map.Mark> = if e.has_marks {
@@ -854,7 +854,7 @@ priv fn Emitter.native_def_type(
     let tidx = e.native_types.len()
     let intr = if layout.mutable && !mutable { "mutableStructType" } else { "structType" }
     let rflag = if record { "true" } else { "false" }
-    e.native_types.push("__rt.$intr(${quoted(full_name)}, __rt.formVector(${nb.to_str() ?? ""}), $rflag, __rt.formVector(${mb.to_str() ?? ""}))")
+    e.native_types.push("__rt.$intr(${quoted(full_name)}, __rt.formVector(${std.bytes.Bytes.into_str(move nb) ?? ""}), $rflag, __rt.formVector(${std.bytes.Bytes.into_str(move mb) ?? ""}))")
     let mflag = if mutable { "true" } else { "false" }
     e.output.push_str(" }, $mflag, __lightUnitType$tidx, ")
     e.type_field_names(members[0..layout.fields.len()])
@@ -939,7 +939,7 @@ pub fn Emitter.defined_type(
             joined.push_byte(' ')
             joined.push_str(lv.fields[i])
         }
-        write_string_str(mut e.output, joined.to_str() ?? "", true)
+        write_string_str(mut e.output, std.bytes.Bytes.into_str(move joined) ?? "", true)
     }
     e.output.push_str(", ")
     e.object_methods(prog, manifest, app, shared, fns, methods.view_of(), true, id, .InPlaceOfKey)
@@ -2958,7 +2958,7 @@ priv fn Emitter.call_value(
     }
     if prog.exprs[callee.index].kind is .CoreFn(core) {
         if e.known_unit(manifest, app, shared.ops.view_of(), core)
-            || (e.native_forms && shared.ops[core.table_row()].value == light_cljs.core_operations.FN && !e.replaced(app, core.runtime_name())) {
+            || (e.native_forms && core_value_is_fn(core.table_row()) && !e.replaced(app, core.runtime_name())) {
             let saved_site = e.site
             e.site = .Some(callee)
             if !e.has_direct { e.needs_runtime = true }
