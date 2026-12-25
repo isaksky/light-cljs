@@ -117,7 +117,7 @@ priv fn extend_arities(
         match program.exprs[idx].kind {
             .DefType { layout, .. } => {
                 if layout.view().constructor is .Some(g) {
-                    let list = arities.get_cloned(g) ?? []
+                    let list = arities.remove(g) ?? []
                     list.push(AritySpec { fixed: layout.view().fields.len(), variadic: false })
                     arities.insert(g, move list)
                 }
@@ -132,7 +132,7 @@ priv fn extend_arities(
                 }
                 match program.exprs[init.index].kind {
                     .Fn { methods, .. } => {
-                        let list = arities.get_cloned(global) ?? []
+                        let list = arities.remove(global) ?? []
                         for mi in 0..methods.len() {
                             list.push(AritySpec {
                                 fixed: methods[mi].params.len(),

@@ -133,9 +133,24 @@ pub fn EngineWorkerSlot.retire(mut slot: EngineWorkerSlot) {
     slot.prefix_cursor = 0
 }
 
-pub enum PoolWorkItem {
-    TopLevel(Box<light_cljs.parallel_top_level.TopLevelWorkItem>)
-    DeferredUnit(Box<light_cljs.analyzer.DeferredUnitJob>)
+pub linear enum PoolWorkItem {
+    TopLevel(light_cljs.parallel_top_level.TopLevelWorkItem)
+    DeferredUnit(light_cljs.analyzer.DeferredUnitJob)
+}
+
+pub fn PoolWorkItem.top_level(move tl: light_cljs.parallel_top_level.TopLevelWorkItem) -> PoolWorkItem {
+    .TopLevel(move tl)
+}
+
+pub fn PoolWorkItem.deferred_unit(move du: light_cljs.analyzer.DeferredUnitJob) -> PoolWorkItem {
+    .DeferredUnit(move du)
+}
+
+pub fn PoolWorkItem.release(move item: PoolWorkItem) {
+    match item {
+        .TopLevel(tl) => tl.release()
+        .DeferredUnit(du) => du.release()
+    }
 }
 
 pub enum PoolOutcome {
@@ -248,8 +263,8 @@ pub fn is_deferred_unit_macro_free(
     true
 }
 
-/// Unified persistent worker loop servicing both parallel top-level Plain
-/// namespaces and macro-free deferred-unit jobs while reusing one `CoreBindings`.
+/// Unified persistent worker loop servicing parallel top-level Plain and
+/// BBPS-isolated Engine namespaces plus zero-clone deferred-unit jobs.
 pub fn run_pool_worker(
     slot_id: u64
     caps: EngineWorkerCapabilities
@@ -261,15 +276,49 @@ pub fn run_pool_worker(
     loop {
         let item = work_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
         match item {
-            .TopLevel(tl_box) => {
-                let tl_item = std.Box.take(mut tl_box)
-                if tl_item.needs_engine && !eng_slot.can_run_engine() {
-                    if caps.bbps_fork_available {
-                        let _ = eng_slot.fork_from_snapshot(EngineSnapshot.empty(tl_item.snap_macro_version))
+            .TopLevel(tl_item) => {
+                if tl_item.needs_engine {
+                    if !caps.bbps_fork_available {
+                        let src_idx = tl_item.source_index
+                        tl_item.release()
+                        let _ = done_ch.send(.TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg {
+                            source_index: src_idx
+                            outcome: .NeedsEngine
+                        }))
+                        continue
                     }
-                    let msg = light_cljs.parallel_top_level.TopLevelResultMsg {
-                        source_index: tl_item.source_index
-                        outcome: .NeedsEngine
+                    let ready = eng_slot.can_run_engine()
+                        && eng_slot.macro_version == tl_item.snap_macro_version
+                        && eng_slot.prefix_cursor == tl_item.snap_globals_len
+                    if !ready {
+                        let forked = tl_item.engine_snap.try_fork_slot(mut eng_slot)
+                        if !forked {
+                            let src_idx = tl_item.source_index
+                            tl_item.release()
+                            let _ = done_ch.send(.TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg {
+                                source_index: src_idx
+                                outcome: .NeedsEngine
+                            }))
+                            continue
+                        }
+                    }
+                    let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                        let src_idx = tl_item.source_index
+                        tl_item.release()
+                        let _ = done_ch.send(.TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg {
+                            source_index: src_idx
+                            outcome: .NeedsEngine
+                        }))
+                        continue
+                    }
+                    let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work(
+                        move tl_item, move cb, move mh
+                    )
+                    cb = move cb2
+                    if poison {
+                        eng_slot.retire()
+                    } else {
+                        eng_slot.host = .Some(move mh_back)
                     }
                     let _ = done_ch.send(.TopLevel(move msg))
                 } else {
@@ -278,8 +327,7 @@ pub fn run_pool_worker(
                     let _ = done_ch.send(.TopLevel(move msg))
                 }
             }
-            .DeferredUnit(du_box) => {
-                let du_job = std.Box.take(mut du_box)
+            .DeferredUnit(du_job) => {
                 let (dres, cb2) = light_cljs.analyzer.analyze_deferred_unit_job(move du_job, move cb)
                 cb = move cb2
                 let _ = done_ch.send(.DeferredUnit(move dres))

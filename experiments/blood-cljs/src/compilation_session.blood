@@ -23,9 +23,12 @@ pub fn CompilationSession.new(slots: light_cljs.scheduler.Slots) -> CompilationS
 }
 
 pub fn CompilationSession.with_bbps_engine(slots: light_cljs.scheduler.Slots, max_engine_workers: u64) -> CompilationSession {
+    if max_engine_workers == 0 {
+        return CompilationSession.new(slots)
+    }
     let policy = PoolPolicy {
         workers: slots.workers()
-        engines: if max_engine_workers == 0 { .None } else { .Capped(max_engine_workers) }
+        engines: .Capped(max_engine_workers)
         memory_limit_bytes: 256u64 << 20
     }
     let caps = EngineWorkerCapabilities.with_bbps_fork(policy, max_engine_workers)

@@ -512,7 +512,7 @@ pub struct PublishedIds {
     pub suffix: Vec<u64>
 }
 
-pub fn PublishedIds.identity(shared: u64) -> PublishedIds {
+priv fn PublishedIds.identity(shared: u64) -> PublishedIds {
     PublishedIds { shared, suffix: [] }
 }
 
@@ -1826,38 +1826,8 @@ pub fn compact_resolution_snapshot(prog: light_cljs.ir.Program) -> (light_cljs.i
         snap.exprs.push(move ex)
     }
 
-    // Add stub .DefType entries for record constructors so analyzer_forms.blood:2923
-    // finds exact record field counts when issuing fn-arity warnings.
-    if !prog.record_constructors.is_empty() {
-        for ei in 0..prog.exprs.len() {
-            if prog.exprs[ei].kind is .DefType { record: true, global, layout, .. } {
-                if prog.record_constructors.contains(global) && !kept.contains(ei) {
-                    let lv = layout.view()
-                    let stub_layout = light_cljs.ir.TypeLayout {
-                        constructor: .None
-                        body: .None
-                        masks: .None
-                        map_constructor: .None
-                        fields: clone_strs(lv.fields.view_of())
-                        mutable: lv.mutable
-                    }
-                    origins.push(std.u64.MAX)
-                    snap.exprs.push(light_cljs.ir.Expr {
-                        kind: .DefType {
-                            record: true
-                            global
-                            methods: []
-                            layout: std.Box.new(move stub_layout)
-                        }
-                        span: prog.exprs[ei].span
-                        context: .Value
-                        source_index: prog.exprs[ei].source_index
-                        compile_half: prog.exprs[ei].compile_half
-                    })
-                }
-            }
-        }
-    }
+    // Record constructor field counts are now carried directly on
+    // CompactResolutionSnapshot; no O(E) stub .DefType scan needed.
 
     if !all_data {
         snap.locals = Vec.with_capacity(prog.locals.len())
@@ -2414,4 +2384,308 @@ pub fn append_published(
         }
     }
     (root, move pub_ids, next_names)
+}
+
+/// Append a delta-only `Program` fragment whose local vectors start at index 0
+/// while representing logical indices starting at `shared.*`. Eliminates prefix
+/// copying and cloning for zero-clone `Shared<CompactResolutionSnapshot>` workers.
+pub fn append_delta_published(
+    mut target: light_cljs.ir.Program
+    move fragment: light_cljs.ir.Program
+    shared: SharedPrefix
+    own_namespace: str
+    mut store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    base_lazy_ns: u64
+    changed_globals: [(u64, light_cljs.ir.GlobalBinding, Option<Vec<light_cljs.ir.ProtocolMethod>>, bool)]
+    removed_record_constructors: [light_cljs.ir.GlobalId]
+    mut target_js_index: Map<str, u64>
+    mut target_js_indexed: u64
+) -> (light_cljs.ir.ExprId, Publication, light_cljs.name_index.NameIndex) {
+    assert(shared.globals <= target.globals.len())
+    assert(shared.js_globals <= target.js_globals.len())
+    assert(shared.namespaces <= target.namespaces.len())
+    assert(base_lazy_ns <= target.lazy_namespaces.len())
+
+    let pub_copy: Option<Box<Publication>> = match shared.publication {
+        .Some(pb) => .Some(std.Box.new(pb.view().clone_pub()))
+        .None => .None
+    }
+    let expr_start = target.exprs.len()
+    let local_start = target.locals.len()
+    let recur_start = target.recur_targets.len()
+    let string_start = target.strings.len()
+    let named_start = target.named_literals.len()
+
+    let remap = FullRemap {
+        expr_shared: shared.exprs
+        expr_start
+        expr_origins: []
+        local_shared: shared.locals
+        local_start
+        recur_shared: shared.recur_targets
+        recur_start
+        string_shared: shared.strings
+        string_start
+        string_origins: []
+        named_shared: shared.named_literals
+        named_start
+        named_origins: []
+        first_global: shared.globals
+        globals: Vec.with_capacity(fragment.globals.len())
+        js: Vec.with_capacity(shared.js_globals + fragment.js_globals.len())
+        lazy: Vec.with_capacity(fragment.lazy_targets.len())
+        pub_opt: move pub_copy
+    }
+
+    // 1. Namespaces (delta only)
+    for ni in 0..fragment.namespaces.len() {
+        let ns_name = fragment.namespaces[ni]
+        if !target.namespaces.contains(ns_name) {
+            target.namespaces.push(ns_name.clone())
+        }
+    }
+
+    // 2. Reader context & namespace imports for `own_namespace`
+    if fragment.reader_contexts.get_view(own_namespace) is .Some(ctx) {
+        let replace = match target.reader_contexts.get_view(own_namespace) {
+            .Some(cur) => cur != ctx
+            .None => true
+        }
+        if replace {
+            target.reader_contexts.insert(own_namespace.clone(), clone_reader_ctx(ctx))
+        }
+    }
+    if fragment.namespace_imports.get_view(own_namespace) is .Some(imps) {
+        let copy: Vec<(str, str)> = Vec.with_capacity(imps.len())
+        for ii in 0..imps.len() {
+            copy.push((imps[ii].0.clone(), imps[ii].1.clone()))
+        }
+        target.namespace_imports.insert(own_namespace.clone(), move copy)
+    }
+
+    // 3. Newly added globals (delta only)
+    let cur_names = names
+    for gi in 0..fragment.globals.len() {
+        let g = fragment.globals[gi]
+        let existing: Option<u64> = match store.get_str(cur_names, g.ns, g.name) {
+            .Some(id) => .Some(id.index)
+            .None => .None
+        }
+        let gid: light_cljs.ir.GlobalId = match existing {
+            .Some(idx) => {
+                if g.declared {
+                    target.globals[idx].declared = true
+                    target.globals[idx].unbound = false
+                    target.globals[idx].type_descriptor = g.type_descriptor
+                    target.globals[idx].constant = g.constant
+                    target.globals[idx].define = g.define
+                    target.globals[idx].boolean_tag = g.boolean_tag
+                }
+                if g.metadata is .Some(mid) {
+                    target.globals[idx].metadata = .Some(fr_expr(remap, mid))
+                }
+                light_cljs.ir.GlobalId { index: idx }
+            }
+            .None => {
+                let id = light_cljs.ir.GlobalId { index: target.globals.len() }
+                let ng = clone_global_binding(g)
+                ng.metadata = fr_opt_expr(remap, ng.metadata)
+                let ir = store.insert(cur_names, ng.ns, ng.name, id)
+                cur_names = ir.index
+                target.globals.push(move ng)
+                id
+            }
+        }
+        remap.globals.push(gid)
+    }
+
+    // 4. JS globals: identity for [0..shared.js_globals), deduped via index for delta.
+    for ji in 0..shared.js_globals {
+        let mapped = match remap.pub_opt {
+            .Some(pb) => pb.view().js.map(ji)
+            .None => ji
+        }
+        remap.js.push(light_cljs.ir.JsGlobalId { index: mapped })
+    }
+    if !fragment.js_globals.is_empty() {
+        while target_js_indexed < target.js_globals.len() {
+            let b = std.bytes.Bytes.new()
+            let tp = target.js_globals[target_js_indexed].path
+            for pi in 0..tp.len() {
+                b.push_u64(tp[pi].len())
+                b.push_byte(':')
+                b.push_str(tp[pi])
+                b.push_byte('|')
+            }
+            let k = b.to_str() ?? ""
+            if !target_js_index.contains(k) {
+                target_js_index.insert(move k, target_js_indexed)
+            }
+            target_js_indexed += 1
+        }
+        for di in 0..fragment.js_globals.len() {
+            let jg = fragment.js_globals[di]
+            let b = std.bytes.Bytes.new()
+            for pi in 0..jg.path.len() {
+                b.push_u64(jg.path[pi].len())
+                b.push_byte(':')
+                b.push_str(jg.path[pi])
+                b.push_byte('|')
+            }
+            let k = b.to_str() ?? ""
+            let jid: light_cljs.ir.JsGlobalId = match target_js_index.lookup(k) {
+                .Some(idx) => light_cljs.ir.JsGlobalId { index: idx }
+                .None => {
+                    let id = light_cljs.ir.JsGlobalId { index: target.js_globals.len() }
+                    target.js_globals.push(light_cljs.ir.JsGlobal { path: clone_strs(jg.path.view_of()) })
+                    target_js_index.insert(move k, id.index)
+                    target_js_indexed = target.js_globals.len()
+                    id
+                }
+            }
+            remap.js.push(jid)
+        }
+    }
+
+    // 5. Lazy targets (delta only; ns_index < base_lazy_ns refers to target.lazy_namespaces)
+    for li in 0..fragment.lazy_targets.len() {
+        let lt = fragment.lazy_targets[li]
+        let lns_idx: u64 = if lt.ns_index < base_lazy_ns {
+            lt.ns_index
+        } else {
+            let lns_name = fragment.lazy_namespaces[lt.ns_index - base_lazy_ns]
+            for ti in 0..target.lazy_namespaces.len() {
+                if target.lazy_namespaces[ti] == lns_name { break ti }
+            } else {
+                let next = target.lazy_namespaces.len()
+                target.lazy_namespaces.push(lns_name.clone())
+                next
+            }
+        }
+        let next_idx = target.lazy_targets.len()
+        target.lazy_targets.push(light_cljs.ir.LazyTarget {
+            site: fr_expr(remap, lt.site)
+            ns_index: lns_idx
+            global: fr_opt_global(remap, lt.global)
+        })
+        remap.lazy.push(light_cljs.ir.LazyTargetId { index: next_idx })
+    }
+
+    // 6. Namespace entries
+    let ne_keys = fragment.namespace_entries.keys_view()
+    for ki in 0..ne_keys.len() {
+        let eid = ne_keys[ki]
+        if fragment.namespace_entries.get_view(eid) is .Some(nm) {
+            target.namespace_entries.insert(fr_expr(remap, eid), nm.to_owned())
+        }
+    }
+
+    // 7. Strings, NamedLiterals, Locals, RecurTargets (delta only)
+    for si in 0..fragment.strings.len() {
+        target.strings.push(clone_u16s(fragment.strings[si].view_of()))
+    }
+    for ni in 0..fragment.named_literals.len() {
+        target.named_literals.push(clone_named_literal(fragment.named_literals[ni]))
+    }
+    for li in 0..fragment.locals.len() {
+        target.locals.push(clone_local_binding(fragment.locals[li]))
+    }
+    for ri in 0..fragment.recur_targets.len() {
+        let rt = clone_recur_target(fragment.recur_targets[ri])
+        fr_locals(remap, mut rt.params)
+        target.recur_targets.push(move rt)
+    }
+
+    // 8. Protocols, record_constructors, field_bindings, type_methods, macro_functions
+    let p_keys = fragment.protocols.keys_view()
+    for pi in 0..p_keys.len() {
+        let gid = p_keys[pi]
+        if fragment.protocols.get_view(gid) is .Some(ms) {
+            let copy = clone_protocol_methods(ms.view_of())
+            for pm in mut copy { pm.global = fr_global(remap, pm.global) }
+            target.protocols.insert(fr_global(remap, gid), move copy)
+        }
+    }
+    let rci = fragment.record_constructors.items_view()
+    for ri in 0..rci.len() {
+        let _ = target.record_constructors.insert(fr_global(remap, rci[ri]))
+    }
+    for ri in 0..removed_record_constructors.len() {
+        let _ = target.record_constructors.remove(fr_global(remap, removed_record_constructors[ri]))
+    }
+    let fbk = fragment.field_bindings.keys_view()
+    for fi in 0..fbk.len() {
+        let lid = fbk[fi]
+        if fragment.field_bindings.get_view(lid) is .Some(info) {
+            target.field_bindings.insert(
+                fr_local(remap, lid),
+                light_cljs.ir.FieldBindingInfo {
+                    target: fr_recur(remap, info.target)
+                    mutable: info.mutable
+                }
+            )
+        }
+    }
+    let tmi = fragment.type_methods.items_view()
+    for ti in 0..tmi.len() {
+        let _ = target.type_methods.insert(fr_recur(remap, tmi[ti]))
+    }
+    let mfi = fragment.macro_functions.items_view()
+    for mi in 0..mfi.len() {
+        let _ = target.macro_functions.insert(fr_expr(remap, mfi[mi]))
+    }
+
+    // 9. Expressions (move ALL delta expressions with full 8-domain remap)
+    let frag_exprs_len = fragment.exprs.len()
+    let frag_locals_len = fragment.locals.len()
+    let frag_recurs_len = fragment.recur_targets.len()
+    let frag_strings_len = fragment.strings.len()
+    let frag_named_len = fragment.named_literals.len()
+    let frag_globals_len = fragment.globals.len()
+    let frag_js_len = fragment.js_globals.len()
+    let frag_root = fragment.root
+    for ei in 0..frag_exprs_len {
+        let ex = std.mem.replace(mut fragment.exprs[ei], dummy_nil_expr())
+        fr_expr_kind(remap, mut ex.kind)
+        target.exprs.push(move ex)
+    }
+
+    let root = fr_expr(remap, frag_root)
+    let prev_expr_s = match remap.pub_opt { .Some(pb) => pb.view().exprs.shared, .None => shared.exprs }
+    let prev_local_s = match remap.pub_opt { .Some(pb) => pb.view().locals.shared, .None => shared.locals }
+    let prev_recur_s = match remap.pub_opt { .Some(pb) => pb.view().recur_targets.shared, .None => shared.recur_targets }
+    let prev_str_s = match remap.pub_opt { .Some(pb) => pb.view().strings.shared, .None => shared.strings }
+    let prev_named_s = match remap.pub_opt { .Some(pb) => pb.view().named.shared, .None => shared.named_literals }
+    let prev_global_s = match remap.pub_opt { .Some(pb) => pb.view().globals.shared, .None => shared.globals }
+    let prev_js_s = match remap.pub_opt { .Some(pb) => pb.view().js.shared, .None => shared.js_globals }
+    let pub_ids = Publication {
+        exprs: capture_pub_ids(shared.exprs, shared.exprs + frag_exprs_len, prev_expr_s) { id => fr_expr(remap, light_cljs.ir.ExprId { index: id }).index }
+        locals: capture_pub_ids(shared.locals, shared.locals + frag_locals_len, prev_local_s) { id => fr_local(remap, light_cljs.ir.LocalId { index: id }).index }
+        recur_targets: capture_pub_ids(shared.recur_targets, shared.recur_targets + frag_recurs_len, prev_recur_s) { id => fr_recur(remap, light_cljs.ir.RecurTargetId { index: id }).index }
+        strings: capture_pub_ids(shared.strings, shared.strings + frag_strings_len, prev_str_s) { id => fr_string(remap, light_cljs.ir.StringId { index: id }).index }
+        named: capture_pub_ids(shared.named_literals, shared.named_literals + frag_named_len, prev_named_s) { id => fr_named(remap, light_cljs.ir.NamedLiteralId { index: id }).index }
+        globals: capture_pub_ids(shared.globals, shared.globals + frag_globals_len, prev_global_s) { id => fr_global(remap, light_cljs.ir.GlobalId { index: id }).index }
+        js: capture_pub_ids(shared.js_globals, shared.js_globals + frag_js_len, prev_js_s) { id => fr_js(remap, light_cljs.ir.JsGlobalId { index: id }).index }
+    }
+
+    // 10. Apply sparse base-global overrides
+    for ci in 0..changed_globals.len() {
+        let (idx, binding, protos, is_rec) = changed_globals[ci]
+        let g = pub_ids.global(light_cljs.ir.GlobalId { index: idx })
+        let b = clone_global_binding(binding)
+        b.metadata = pub_ids.opt_expr(b.metadata)
+        target.globals[g.index] = move b
+        if protos is .Some(ms) {
+            let remapped_ms = clone_protocol_methods(ms.view_of())
+            for pm in mut remapped_ms {
+                pm.global = pub_ids.global(pm.global)
+            }
+            target.protocols.insert(g, move remapped_ms)
+        }
+        if is_rec {
+            let _ = target.record_constructors.insert(g)
+        }
+    }
+    (root, move pub_ids, cur_names)
 }

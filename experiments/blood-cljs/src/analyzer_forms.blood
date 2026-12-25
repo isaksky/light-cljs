@@ -7,7 +7,7 @@ priv fn an_form(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if an_generated_nesting_exceeded(a) {
         fail an_error(a, id, .MacroExpansion("generated runtime form nesting limit exceeded"))
     }
@@ -62,7 +62,7 @@ priv fn an_catalog_definition_group(mut a: Analyzer, expr: light_cljs.ir.ExprId)
     let found = false
     while !pending.is_empty() {
         let value = pending.pop() catch { std.NotFound { .. } => break }
-        let kind = a.program.exprs[value.index].kind
+        let kind = a.program.exprs[an_expr_idx(a, value)].kind
         match kind {
             .Fn { .. } | .Reify { .. } | .DefType { .. } | .ExtendType { .. } => continue
             .Def { init, .. } => {
@@ -86,7 +86,7 @@ priv fn an_non_tail_form(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let prev = a.recur_target
     a.recur_target = .None
     let res = try an_form(mut a, id, context)
@@ -98,7 +98,7 @@ priv fn an_form_inner(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
     if !an_has_generated(a, id) {
         an_read_discards_before(mut a, sp.start)?
@@ -120,7 +120,7 @@ priv fn an_form_inner(
         .Collection { kind: .List, children } => {
             let cs = clone_node_ids(children)
             let val = an_list(mut a, id, cs, context)?
-            let wants_meta = match a.program.exprs[val.index].kind {
+            let wants_meta = match a.program.exprs[an_expr_idx(a, val)].kind {
                 .Fn { .. } | .Reify { .. } => true
                 _ => false
             }
@@ -138,7 +138,7 @@ priv fn an_value_form(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
     let nk = a.nodes[id.index].kind.clone()
     let attach_coll_meta = false
@@ -225,7 +225,7 @@ priv fn an_value_form(
             let name = an_spelling(a, id)
             let resolved = an_resolve(mut a, id, name)?
             let hinted_global = match resolved {
-                .Global(g) => a.program.globals[g.index].boolean_tag
+                .Global(g) => an_global_flags(a, g.index).boolean_tag
                 _ => false
             }
             if hinted_global || an_metadata_is(a, id, "tag", "boolean") {
@@ -260,7 +260,7 @@ priv fn an_list(
     id: light_cljs.parser.NodeId,
     children: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
     if children.len() == 0 {
         return an_push(mut a, .List([]), sp, context)
@@ -402,7 +402,7 @@ priv fn an_catalog_bundle(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
     expr: light_cljs.ir.ExprId
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if !a.top_level || !an_defers(a) {
         return expr
     }
@@ -410,7 +410,7 @@ priv fn an_catalog_bundle(
         .Ok(f) => f
         .Err(e) => fail an_error(a, id, .MacroExpansion(e.message))
     }
-    a.program.exprs[expr.index].kind = .Nil
+    a.program.exprs[an_expr_idx(a, expr)].kind = .Nil
     let sub = a.reader_gen.next_binding()
     a.deferred.push(DeferredUnit {
         placeholder: expr,
@@ -422,8 +422,9 @@ priv fn an_catalog_bundle(
         compile_half: a.compile_half,
         sub,
         warnings_at: .None,
-        meta_snapshot: [],
-        declared_snapshot: []
+        snap_globals_len: 0,
+        snap_mutation_len: 0,
+        extra_hidden_globals: []
     })
     expr
 }
@@ -433,7 +434,7 @@ priv fn an_multimethod_declaration_stub(
     expanded: light_cljs.parser.NodeId,
     context: light_cljs.ir.ExprContext,
     definition: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let children: Vec<light_cljs.parser.NodeId> = match a.nodes[expanded.index].kind {
         .Collection { children: cs, .. } => clone_node_ids(cs)
         _ => fail an_error(a, expanded, .InvalidForm("invalid multimethod expansion"))
@@ -441,13 +442,14 @@ priv fn an_multimethod_declaration_stub(
     let target = children[1]
     if definition {
         let expr = an_definition(mut a, expanded, [target], .Discard, false)?
-        match a.program.exprs[expr.index].kind {
+        let eidx = an_expr_idx(a, expr)
+        match a.program.exprs[eidx].kind {
             .Def { global, init, test_expr, .. } => {
-                a.program.exprs[expr.index].kind = .Def { global, init, test_expr, once: true }
+                a.program.exprs[eidx].kind = .Def { global, init, test_expr, once: true }
             }
             _ => ()
         }
-        a.program.exprs[expr.index].context = context
+        a.program.exprs[eidx].context = context
         expr
     } else {
         let sp = a.nodes[expanded.index].span
@@ -470,7 +472,7 @@ priv fn an_intrinsic_form(
     context: light_cljs.ir.ExprContext,
     intrinsic: str,
     op_name: str
-) -> Option<light_cljs.ir.ExprId> fails { light_cljs.ir.AnalysisError } {
+) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
     match intrinsic {
         "defmacro" => .Some(an_defmacro_form(mut a, id, context)?),
@@ -594,26 +596,18 @@ priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
     if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
 }
 
-priv fn an_global_is_private(a: Analyzer, g: light_cljs.ir.GlobalBinding) -> bool {
-    if g.metadata is .Some(m) {
-        if an_metadata_value(a, m, "private") is .Some(vid) {
-            return match a.program.exprs[vid.index].kind {
-                .Bool(true) => true
-                _ => false
-            }
-        }
-    }
-    false
+priv fn an_global_is_private(a: Analyzer, gi: u64) -> bool needs { ResolutionBase } {
+    an_global_flags(a, gi).meta_private
 }
 
 priv fn an_expand_namespace_reflection(
-    a: Analyzer,
+    mut a: Analyzer,
     form: light_cljs.compiler_data.Form,
     op: str,
     name_obj: light_cljs.compiler_data.Name,
     parts: [light_cljs.compiler_data.DatumId],
     sp: light_cljs.tokenizer.Span
-) -> light_cljs.compiler_data.Form fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.compiler_data.Form needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let quoted_opt: Option<Vec<light_cljs.compiler_data.DatumId>> = if parts.len() == 2 {
         form.arena.elements(parts[1])
     } else {
@@ -636,8 +630,18 @@ priv fn an_expand_namespace_reflection(
         .Symbol(sn) => light_cljs.compiler_data.utf16_to_utf8_lossy(sn.name)
         _ => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("Argument to $op must be a quoted symbol"), span: sp }
     }
+    if a.base_active {
+        a.reflected_namespaces.push(ns_name.clone())
+    }
     let decls: Vec<(str, str)> = []
     if op == "ns-refers" {
+        if a.base_active {
+            if ResolutionBase.get_reader_refers(ns_name) is .Some(rs) {
+                for i in 0..rs.len() {
+                    decls.push((rs[i].0.clone(), "${rs[i].1}/${rs[i].2}"))
+                }
+            }
+        }
         if a.program.reader_contexts.get_view(ns_name) is .Some(rc) {
             for i in 0..rc.refers.len() {
                 let r = rc.refers[i]
@@ -645,16 +649,38 @@ priv fn an_expand_namespace_reflection(
             }
         }
     } else if op == "ns-imports" {
+        if a.base_active {
+            if ResolutionBase.get_ns_imports(ns_name) is .Some(imps) {
+                for i in 0..imps.len() {
+                    decls.push((imps[i].0.clone(), imps[i].1.clone()))
+                }
+            }
+        }
         if a.program.namespace_imports.get_view(ns_name) is .Some(imps) {
             for i in 0..imps.len() {
                 decls.push((imps[i].0.clone(), imps[i].1.clone()))
             }
         }
     } else {
-        for gi in 0..a.program.globals.len() {
-            let g = a.program.globals[gi]
-            if g.declared && g.ns == ns_name && (op == "ns-interns" || !an_global_is_private(a, g)) {
-                decls.push((g.name.clone(), "$ns_name/${g.name}"))
+        if a.base_active {
+            if ResolutionBase.get_ns_globals(ns_name) is .Some(gis) {
+                for k in 0..gis.len() {
+                    let gi = gis[k]
+                    if an_is_global_declared(a, gi) && (op == "ns-interns" || !an_global_is_private(a, gi)) {
+                        let gnm = an_global_name(a, gi)
+                        decls.push((gnm.clone(), "$ns_name/$gnm"))
+                    }
+                }
+            }
+        }
+        an_sync_ns_globals(mut a)
+        if a.ns_globals.get_view(ns_name) is .Some(gidxs) {
+            for k in 0..gidxs.len() {
+                let gi = gidxs[k]
+                if an_is_global_declared(a, gi) && (op == "ns-interns" || !an_global_is_private(a, gi)) {
+                    let gnm = an_global_name(a, gi)
+                    decls.push((gnm.clone(), "$ns_name/$gnm"))
+                }
             }
         }
         if ns_name == "cljs.core" || ns_name == "clojure.core" {
@@ -707,7 +733,7 @@ priv fn an_expand_seed_macro(
     mut a: Analyzer,
     form: light_cljs.compiler_data.Form,
     core_name: str
-) -> Option<light_cljs.compiler_data.Form> fails { light_cljs.ir.AnalysisError } {
+) -> Option<light_cljs.compiler_data.Form> needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let sp = light_cljs.tokenizer.Span { start: form.spans[form.root.index].start, end: form.spans[form.root.index].end }
     let name_obj = light_cljs.compiler_data.Name.new(.Some("cljs.core"), core_name)
     if core_name == "ns-publics" || core_name == "ns-interns" || core_name == "ns-imports" || core_name == "ns-refers" {
@@ -715,7 +741,7 @@ priv fn an_expand_seed_macro(
         let .Some(parts) = form.arena.elements(root_d) else {
             fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("expected collection"), span: sp }
         }
-        return .Some(an_expand_namespace_reflection(a, form, core_name, name_obj, parts.view_of(), sp)?)
+        return .Some(an_expand_namespace_reflection(mut a, form, core_name, name_obj, parts.view_of(), sp)?)
     }
     let ext_opt: Option<light_cljs.compiler_data.Form> = match try light_cljs.compiler_destructuring.expand(form, name_obj, mut a.reader_gen) {
         .Ok(o) => o
@@ -817,7 +843,7 @@ priv fn an_build_macro_env(
     for si in 0..a.scopes.len() {
         for li in 0..a.scopes[si].len() {
             let lid = a.scopes[si][li]
-            let nm = a.program.locals[lid.index].name
+            let nm = a.program.locals[an_local_idx(a, lid)].name
             if !seen.contains(nm) {
                 seen.insert(nm.clone(), true)
                 let sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, nm))
@@ -902,7 +928,11 @@ priv fn an_defmacro_form(
     mut a: Analyzer
     id: light_cljs.parser.NodeId
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+    if a.base_active {
+        a.needs_coordinator_bail = true
+        fail an_error(a, id, .MacroExpansion("worker bail: defmacro"))
+    }
     if !a.top_level {
         fail an_error(a, id, .InvalidForm("defmacro declarations must appear at top level"))
     }
@@ -946,7 +976,7 @@ priv fn an_expand_quoted_source(
     mut a: Analyzer,
     call: light_cljs.parser.NodeId,
     op: str
-) -> Option<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
+) -> Option<light_cljs.parser.NodeId> needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let orig = match try an_compiler_read_form(mut a, call) {
         .Ok(f) => f
         .Err(e) => fail an_error(a, call, .MacroExpansion("while expanding $op: ${e.message}"))
@@ -1011,7 +1041,17 @@ priv fn an_expand_quoted_source(
                 }
             }
             let (env_arena, env_id) = an_build_macro_env(mut a, sp, .Value)
-            match a.macro_host.expand_macro("$m_ns/$m_name", a.program, cur, env_arena, env_id) {
+            let exp_res = if a.base_active {
+                if a.local_defs_dirty {
+                    a.needs_coordinator_bail = true
+                    fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: sp }
+                }
+                a.entered_engine = true
+                a.macro_host.expand_macro("$m_ns/$m_name", light_cljs.ir.Program.new(), cur, env_arena, env_id)
+            } else {
+                a.macro_host.expand_macro("$m_ns/$m_name", a.program, cur, env_arena, env_id)
+            }
+            match exp_res {
                 .Ok(exp) => .Some(move exp)
                 .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $hname: $msg"), span: sp }
             }
@@ -1057,7 +1097,7 @@ priv fn an_expand_macro(
     call: light_cljs.parser.NodeId,
     op_nid: light_cljs.parser.NodeId,
     context: light_cljs.ir.ExprContext
-) -> Option<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
+) -> Option<light_cljs.parser.NodeId> needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     match a.nodes[op_nid.index].kind {
         .Symbol => ()
         _ => return .None
@@ -1106,7 +1146,17 @@ priv fn an_expand_macro(
             .Err(e) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: ${e.message}"), span: call_sp }
         }
         let (env_arena, env_id) = an_build_macro_env(mut a, call_sp, context)
-        let expanded = match a.macro_host.expand_macro("$m_ns/$m_name", a.program, form, env_arena, env_id) {
+        let exp_res = if a.base_active {
+            if a.local_defs_dirty {
+                a.needs_coordinator_bail = true
+                fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: call_sp }
+            }
+            a.entered_engine = true
+            a.macro_host.expand_macro("$m_ns/$m_name", light_cljs.ir.Program.new(), form, env_arena, env_id)
+        } else {
+            a.macro_host.expand_macro("$m_ns/$m_name", a.program, form, env_arena, env_id)
+        }
+        let expanded = match exp_res {
             .Ok(f) => move f
             .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: $msg"), span: call_sp }
         }
@@ -1165,7 +1215,7 @@ priv fn an_call_form(
     op_nid: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if an_expand_macro(mut a, id, op_nid, context)? is .Some(expanded) {
         a.macro_depth += 1
         let res = try an_form(mut a, expanded, context)
@@ -1183,7 +1233,8 @@ priv fn an_call_form(
     }
     let sp = a.nodes[id.index].span
     let callee = an_non_tail_form(mut a, op_nid, .Value)?
-    let pos_ctor: Option<bool> = match a.program.exprs[callee.index].kind {
+    let callee_idx = an_expr_idx(a, callee)
+    let pos_ctor: Option<bool> = match a.program.exprs[callee_idx].kind {
         .CoreFn(.ArrayMap) => {
             if (args.len() % 2) == 0 && an_source_constant_collision(mut a, args, 2, false)? {
                 .Some(true)
@@ -1203,7 +1254,7 @@ priv fn an_call_form(
     }
     let is_op_sym = match a.nodes[op_nid.index].kind { .Symbol => true, _ => false }
     if is_op_sym {
-        match a.program.exprs[callee.index].kind {
+        match a.program.exprs[callee_idx].kind {
             .CoreFn(core) => {
                 if !core.accepts_direct_arity(args.len()) {
                     let label = if core == .PrimSeq { "prim-seq" } else { "core numeric/predicate macro" }
@@ -1213,7 +1264,7 @@ priv fn an_call_form(
             _ => ()
         }
     }
-    match a.program.exprs[callee.index].kind {
+    match a.program.exprs[callee_idx].kind {
         .CoreFn(core) => {
             let is_arr_op = match core {
                 .AGet | .ASet | .UncheckedGet | .UncheckedSet | .JsDelete => true
@@ -1255,7 +1306,7 @@ priv fn an_call_form(
         }
         _ => ()
     }
-    let inline_instance = match a.program.exprs[callee.index].kind {
+    let inline_instance = match a.program.exprs[callee_idx].kind {
         .CoreFn(.IsInstance) => args.len() == 2 && match a.nodes[args[0].index].kind { .Symbol => true, _ => false }
         _ => false
     }
@@ -1271,7 +1322,7 @@ priv fn an_resolve(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
     name: str
-) -> light_cljs.ir.ExprKind fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprKind needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if name == "js/-Infinity" {
         return .Number(std.f64.NEG_INFINITY)
     }
@@ -1388,9 +1439,7 @@ priv fn an_resolve(
                     .None => fail an_error(a, id, .UnresolvedSymbol(name.clone()))
                 }
             }
-            let loaded = for i in 0..a.program.namespaces.len() {
-                if a.program.namespaces[i] == eff_ns { break true }
-            } else { false }
+            let loaded = an_has_loaded_namespace(mut a, eff_ns)
             if eff_ns != a.ns && !an_required(a, eff_ns) && !loaded {
                 if an_metadata_is(a, id, "cljs.analyzer/no-resolve", "true") {
                     return an_resolve(mut a, id, "js/$eff_ns.$sym_s")?
@@ -1416,7 +1465,7 @@ priv fn an_resolve(
                     }
                     match an_globals_get(a, r.ns, r.original) {
                         .Some(g) => {
-                            if a.program.globals[g.index].declared {
+                            if an_is_global_declared(a, g.index) {
                                 return .Global(g)
                             }
                         }
@@ -1430,7 +1479,7 @@ priv fn an_resolve(
         }
     }
     if an_globals_get(a, target_ns, target_sym) is .Some(g) {
-        if a.program.globals[g.index].declared {
+        if an_is_global_declared(a, g.index) {
             an_check_private_var(mut a, id, g)
             return .Global(g)
         }
@@ -1443,9 +1492,7 @@ priv fn an_resolve(
     if qualified.is_none() && name.contains(".") {
         if an_rsplit_once_byte(name, '.') is .Some((prefix, member)) {
             if member.len() > 0 {
-                let loaded = prefix == a.ns || for i in 0..a.program.namespaces.len() {
-                    if a.program.namespaces[i] == prefix { break true }
-                } else { false }
+                let loaded = prefix == a.ns || an_has_loaded_namespace(mut a, prefix)
                 if loaded {
                     return an_resolve(mut a, id, "$prefix/$member")?
                 }
@@ -1473,7 +1520,7 @@ priv fn an_body(
     forms: [light_cljs.parser.NodeId],
     span: light_cljs.tokenizer.Span,
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let exprs: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(forms.len())
     for i in 0..forms.len() {
         if i + 1 == forms.len() {
@@ -1496,7 +1543,7 @@ priv fn an_if_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() < 2 || args.len() > 3 {
         fail an_error(a, id, .InvalidForm("if requires a test, a then branch, and an optional else branch"))
     }
@@ -1517,7 +1564,7 @@ priv fn an_let_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     is_loop: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("let* requires a binding vector"))
     }
@@ -1565,7 +1612,7 @@ priv fn an_letfn_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("letfn* requires a binding vector"))
     }
@@ -1583,7 +1630,7 @@ priv fn an_letfn_form(
         for i in 0..pc {
             let nm = an_binding_name(a, pairs[i * 2])?
             let found_idx: Option<u64> = for j in 0..decl_locals.len() {
-                if a.program.locals[decl_locals[j].index].name == nm {
+                if a.program.locals[an_local_idx(a, decl_locals[j])].name == nm {
                     break .Some(j)
                 }
             } else { .None }
@@ -1603,12 +1650,12 @@ priv fn an_letfn_form(
             let init = an_non_tail_form(mut a, init_nid, .Value)?
             let cur = init
             loop {
-                match a.program.exprs[cur.index].kind {
+                match a.program.exprs[an_expr_idx(a, cur)].kind {
                     .WithMeta { value, .. } => cur = value
                     _ => break
                 }
             }
-            let is_fn = match a.program.exprs[cur.index].kind { .Fn { .. } => true, _ => false }
+            let is_fn = match a.program.exprs[an_expr_idx(a, cur)].kind { .Fn { .. } => true, _ => false }
             if !is_fn {
                 fail an_error(a, init_nid, .InvalidForm("letfn* initializers must be functions"))
             }
@@ -1628,12 +1675,13 @@ priv fn an_recur_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let .Some(target) = a.recur_target else {
         fail an_error(a, id, .InvalidForm("Can't recur here"))
     }
-    let frame_params_len = a.program.recur_targets[target.index].params.len()
-    let implicit_recv = a.program.recur_targets[target.index].protocol_impl && args.len() + 1 == frame_params_len
+    let ridx = an_recur_idx(a, target)
+    let frame_params_len = a.program.recur_targets[ridx].params.len()
+    let implicit_recv = a.program.recur_targets[ridx].protocol_impl && args.len() + 1 == frame_params_len
     let extra: u64 = if implicit_recv { 1 } else { 0 }
     if args.len() + extra != frame_params_len {
         fail an_error(a, id, .InvalidForm("recur argument count mismatch"))
@@ -1646,7 +1694,7 @@ priv fn an_recur_form(
     for i in 0..args.len() {
         vals.push(an_non_tail_form(mut a, args[i], .Value)?)
     }
-    a.program.recur_targets[target.index].used = true
+    a.program.recur_targets[ridx].used = true
     an_push(mut a, .Recur { target, args: move vals }, sp, context)
 }
 
@@ -1655,7 +1703,7 @@ priv fn an_throw_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 1 {
         fail an_error(a, id, .InvalidForm("throw requires one argument"))
     }
@@ -1668,7 +1716,7 @@ priv fn an_try_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let prev = a.recur_target
     a.recur_target = .None
     let res = try {
@@ -1750,20 +1798,10 @@ priv fn an_try_form(
     res?
 }
 
-priv fn an_case_constant(a: Analyzer, value: light_cljs.ir.ExprId) -> bool {
-    match a.program.exprs[value.index].kind {
+priv fn an_case_constant(a: Analyzer, value: light_cljs.ir.ExprId) -> bool needs { ResolutionBase } {
+    match a.program.exprs[an_expr_idx(a, value)].kind {
         .Number(_) | .String(_) => true
-        .Global(g) => {
-            if a.program.globals[g.index].metadata is .Some(m) {
-                if an_metadata_value(a, m, "const") is .Some(vid) {
-                    return match a.program.exprs[vid.index].kind {
-                        .Nil | .Bool(false) => false
-                        _ => true
-                    }
-                }
-            }
-            false
-        }
+        .Global(g) => an_global_flags(a, g.index).meta_const
         _ => false
     }
 }
@@ -1774,7 +1812,7 @@ priv fn an_case_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     compiler_macro: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() < 3 || args.len() > 4 {
         fail an_error(a, id, .InvalidForm("case* requires a selector, grouped tests, branches and optional default"))
     }
@@ -1938,7 +1976,7 @@ priv fn an_deferred_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     delay: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
     let params_nid = light_cljs.parser.NodeId { index: a.nodes.len() }
     a.nodes.push(light_cljs.parser.Node { kind: .Collection { kind: .Vector, children: [] }, span: sp })
@@ -1958,7 +1996,7 @@ priv fn an_fn_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let name_opt: Option<light_cljs.parser.NodeId> = .None
     let start: u64 = 0
     if args.len() > 0 {
@@ -2050,7 +2088,7 @@ priv fn an_check_fn_overloads(
     methods: [light_cljs.ir.FnMethod]
 ) fails { light_cljs.ir.AnalysisError } {
     let diag_name: str = match name {
-        .Some(lid) => a.program.locals[lid.index].name.clone()
+        .Some(lid) => a.program.locals[an_local_idx(a, lid)].name.clone()
         .None => a.definition_name.clone() ?? ""
     }
     let fixed: Set<u64> = Set.new()
@@ -2099,7 +2137,7 @@ priv fn an_fn_method_with_fields(
     method_kind: MethodKind,
     fields: [TypeField],
     asynchronous: bool
-) -> light_cljs.ir.FnMethod fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.FnMethod needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if method.len() == 0 {
         fail an_error(a, id, .InvalidForm("fn* requires a parameter vector"))
     }
@@ -2119,7 +2157,7 @@ priv fn an_fn_method_with_fields(
         let field_muts: Vec<bool> = Vec.with_capacity(fields.len())
         let sp = a.nodes[id.index].span
         for fi in 0..fields.len() {
-            let lid = light_cljs.ir.LocalId { index: a.program.locals.len() }
+            let lid = light_cljs.ir.LocalId { index: a.base_locals + a.program.locals.len() }
             a.program.locals.push(light_cljs.ir.LocalBinding {
                 name: fields[fi].name.clone(),
                 span: sp,
@@ -2174,13 +2212,13 @@ priv fn an_fn_method_with_fields(
         if rest is .Some(rl) { arguments.push(rl) }
         let slots: Vec<Option<u64>> = []
         for idx in skip..arguments.len() {
-            let nm = a.program.locals[arguments[idx].index].name
+            let nm = a.program.locals[an_local_idx(a, arguments[idx])].name
             let shadowed = for later in (idx + 1)..arguments.len() {
-                if a.program.locals[arguments[later].index].name == nm { break true }
+                if a.program.locals[an_local_idx(a, arguments[later])].name == nm { break true }
             } else { false }
             slots.push(if shadowed { .None } else { .Some(idx) })
         }
-        a.program.recur_targets[target.index].argument_slots = move slots
+        a.program.recur_targets[an_recur_idx(a, target)].argument_slots = move slots
         if a.type_fields.is_some() && !a.raw_type && method_kind != .Function {
             let _ = a.program.type_methods.insert(target)
         }
@@ -2225,7 +2263,7 @@ priv fn an_goog_define(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 2 {
         fail an_error(a, id, .InvalidForm("goog-define requires a name and a default value"))
     }
@@ -2243,8 +2281,8 @@ priv fn an_goog_define(
         .None => raw
     }
     if an_globals_get(a, a.ns, local) is .Some(g) {
-        a.program.globals[g.index].constant = true
-        a.program.globals[g.index].define = true
+        an_set_global_constant(mut a, g.index, true)
+        an_set_global_define(mut a, g.index, true)
     }
     expr
 }
@@ -2255,7 +2293,7 @@ priv fn an_definition(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     once: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     an_definition_inner(mut a, id, args, context, once)?
 }
 
@@ -2265,7 +2303,8 @@ priv fn an_definition_inner(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     once: bool
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+    if a.base_active { a.local_defs_dirty = true }
     let valid_doc = if args.len() == 3 {
         match a.nodes[args[1].index].kind { .String(_) => true, _ => false }
     } else { true }
@@ -2300,9 +2339,12 @@ priv fn an_definition_inner(
     }
     let global = an_bind_declared_global(mut a, name, args[0], true)?
     let def_is_macro = an_metadata_is(a, args[0], "macro", "true")
+    if def_is_macro && a.base_active {
+        a.needs_coordinator_bail = true
+    }
     an_record_or_check_two_file_binding(mut a, args[0], name, if def_is_macro { 1u8 } else { 0u8 })?
-    a.program.globals[global.index].constant = an_metadata_is(a, args[0], "const", "true")
-    a.program.globals[global.index].boolean_tag = an_metadata_is(a, args[0], "tag", "boolean")
+    an_set_global_constant(mut a, global.index, an_metadata_is(a, args[0], "const", "true"))
+    an_set_global_boolean_tag(mut a, global.index, an_metadata_is(a, args[0], "tag", "boolean"))
     let test_form = an_metadata_ref(a, args[0], "test")
     let entries: Vec<light_cljs.ir.ExprId> = []
     if an_generated_ref(a, args[0]) is .Some(gref) {
@@ -2361,22 +2403,20 @@ priv fn an_definition_inner(
     an_definition_provenance(mut a, id, mut entries)
     let sp = a.nodes[id.index].span
     let metadata = an_push(mut a, .Map(move entries), sp, .Value)
-    if a.program.globals[global.index].metadata is .Some(prev) {
-        if an_metadata_value(a, prev, "declared").is_some() {
-            match (an_metadata_value(a, prev, "arglists"), an_metadata_value(a, metadata, "arglists")) {
-                (.Some(decl_al), .Some(def_al)) => {
-                    let ds = an_datum_text(a, decl_al)
-                    let fs = an_datum_text(a, def_al)
-                    if ds != fs {
-                        an_warn(mut a, args[0], "declared-arglists-mismatch", "${a.ns}/${a.program.globals[global.index].name} declared arglists $ds mismatch defined arglists $fs")
-                    }
+    let gname = an_global_name(a, global.index)
+    if an_global_flags(a, global.index).meta_declared {
+        match (an_global_declared_arglists(a, global.index), an_metadata_value(a, metadata, "arglists")) {
+            (.Some(ds), .Some(def_al)) => {
+                let fs = an_datum_text(a, def_al)
+                if ds != fs {
+                    an_warn(mut a, args[0], "declared-arglists-mismatch", "${a.ns}/$gname declared arglists $ds mismatch defined arglists $fs")
                 }
-                _ => ()
             }
+            _ => ()
         }
     }
-    a.program.globals[global.index].metadata = .Some(metadata)
-    let prev_def = std.mem.replace(mut a.definition_name, .Some(a.program.globals[global.index].name.clone()))
+    an_set_global_metadata(mut a, global.index, .Some(metadata))
+    let prev_def = std.mem.replace(mut a.definition_name, .Some(gname.clone()))
     let init_opt: Option<light_cljs.parser.NodeId> = if args.len() == 3 {
         .Some(args[2])
     } else if args.len() == 2 {
@@ -2397,7 +2437,7 @@ priv fn an_definition_inner(
             }
             _ => ()
         }
-        a.program.globals[global.index].type_descriptor = false
+        an_set_global_type_descriptor(mut a, global.index, false)
     }
     let prev_top = a.top_level
     a.top_level = false
@@ -2410,24 +2450,23 @@ priv fn an_definition_inner(
                     .Ok(form) => {
                         let placeholder = an_push(mut a, .Nil, a.nodes[inid.index].span, .Value)
                         let sub = a.reader_gen.next_binding()
-                        let meta_snap: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(a.program.globals.len())
-                        let decl_snap: Vec<bool> = Vec.with_capacity(a.program.globals.len())
-                        for gi in 0..a.program.globals.len() {
-                            meta_snap.push(a.program.globals[gi].metadata)
-                            decl_snap.push(a.program.globals[gi].declared)
+                        let g_len = an_globals_len(a)
+                        if g_len > a.active_snapshot_watermark {
+                            a.active_snapshot_watermark = g_len
                         }
                         a.deferred.push(DeferredUnit {
                             placeholder,
                             form: move form,
-                            def_name: .Some(a.program.globals[global.index].name.clone()),
+                            def_name: .Some(gname.clone()),
                             test_form,
                             is_def_init: true,
                             is_macro,
                             compile_half: a.compile_half,
                             sub,
                             warnings_at: .None,
-                            meta_snapshot: move meta_snap,
-                            declared_snapshot: move decl_snap
+                            snap_globals_len: g_len,
+                            snap_mutation_len: a.global_mutations.len(),
+                            extra_hidden_globals: []
                         })
                         .Ok(.Some(placeholder))
                     }
@@ -2453,7 +2492,7 @@ priv fn an_definition_inner(
     let init_e = init_res?
     if is_macro && !defer_init {
         if init_e is .Some(ie) {
-            match a.program.exprs[ie.index].kind {
+            match a.program.exprs[an_expr_idx(a, ie)].kind {
                 .Fn { .. } => { let _ = a.program.macro_functions.insert(ie) }
                 _ => ()
             }
@@ -2478,7 +2517,7 @@ priv fn an_declare_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let last: Option<light_cljs.ir.GlobalId> = .None
     for i in 0..args.len() {
         let nm_nid = args[i]
@@ -2491,7 +2530,7 @@ priv fn an_declare_form(
             .None => an_binding_name(a, nm_nid)?
         }
         let has_meta = match an_globals_get(a, a.ns, local_name) {
-            .Some(g) => a.program.globals[g.index].metadata.is_some()
+            .Some(g) => an_global_flags(a, g.index).has_metadata
             .None => false
         }
         if !has_meta {
@@ -2499,16 +2538,22 @@ priv fn an_declare_form(
             if an_globals_get(a, a.ns, local_name) is .Some(g) {
                 let marker = an_data_source(mut a, ":declared")?
                 let yes = an_data_source(mut a, "true")?
-                if a.program.globals[g.index].metadata is .Some(mid) {
-                    match a.program.exprs[mid.index].kind {
-                        .Map(existing) => {
-                            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(existing.len() + 2)
-                            for k in 0..existing.len() { out.push(existing[k]) }
-                            out.push(marker)
-                            out.push(yes)
-                            a.program.exprs[mid.index].kind = .Map(move out)
+                if an_global_meta(a, g.index) is .Some(mid) {
+                    if a.base_active && mid.index < a.base_exprs {
+                        a.needs_coordinator_bail = true
+                    } else {
+                        let midx = an_expr_idx(a, mid)
+                        match a.program.exprs[midx].kind {
+                            .Map(existing) => {
+                                let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(existing.len() + 2)
+                                for k in 0..existing.len() { out.push(existing[k]) }
+                                out.push(marker)
+                                out.push(yes)
+                                a.program.exprs[midx].kind = .Map(move out)
+                                an_mark_global_meta_declared(mut a, g.index)
+                            }
+                            _ => ()
                         }
-                        _ => ()
                     }
                 }
             }
@@ -2527,7 +2572,7 @@ priv fn an_var_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 1 {
         fail an_error(a, id, .InvalidForm("var requires one global symbol"))
     }
@@ -2545,8 +2590,9 @@ priv fn an_var_form(
     let resolved = res?
     let (ns_s, bname, meta_opt): (str, str, Option<light_cljs.ir.ExprId>) = match resolved {
         .Global(g) => {
-            let b = a.program.globals[g.index]
-            match an_rsplit_once_byte(b.name, '.') {
+            let (b_ns, b_name) = an_global_ns_name(a, g.index)
+            let b_meta = an_global_meta(a, g.index)
+            match an_rsplit_once_byte(b_name, '.') {
                 .Some((hns, hnm)) => {
                     for _ in 0..2 {
                         if hns != a.ns && !an_required(a, hns) {
@@ -2559,7 +2605,7 @@ priv fn an_var_form(
                     }
                     (hns, hnm, .None)
                 }
-                .None => (b.ns.clone(), b.name.clone(), b.metadata)
+                .None => (b_ns, b_name, b_meta)
             }
         }
         .CoreFn(core) => {
@@ -2597,7 +2643,7 @@ priv fn an_var_form(
     let value = an_push(mut a, move resolved, a.nodes[args[0].index].span, .Value)
     let ns_u16 = light_cljs.compiler_data.utf8_to_utf16(ns_s)
     let nm_u16 = light_cljs.compiler_data.utf8_to_utf16(bname)
-    let sym_id = light_cljs.ir.NamedLiteralId { index: a.program.named_literals.len() }
+    let sym_id = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
     a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .Some(move ns_u16), name: move nm_u16 })
     an_push(mut a, .Var { definition: true, value, symbol: sym_id, metadata: meta_opt }, sp, context)
 }
@@ -2607,7 +2653,7 @@ priv fn an_resolve_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let sym_opt: Option<light_cljs.parser.NodeId> = if args.len() == 1 {
         match a.nodes[args[0].index].kind {
             .Prefix { kind: .Quote, form } => .Some(form)
@@ -2635,26 +2681,27 @@ priv fn an_resolve_form(
     let resolved = res?
     let val_expr: light_cljs.ir.ExprId = match resolved {
         .Local(lid) => {
-            let (ln, col) = an_source_line_column(mut a, a.program.locals[lid.index].span.start) ?? (1, 1)
+            let (ln, col) = an_source_line_column(mut a, a.program.locals[an_local_idx(a, lid)].span.start) ?? (1, 1)
             let meta_e = an_data_source(mut a, "{:ns nil :name $name :doc nil :file nil :line $ln :column $col :test nil :arglists ()}")?
             let v = an_push(mut a, .Local(lid), a.nodes[sym_nid.index].span, .Value)
-            let nid = light_cljs.ir.NamedLiteralId { index: a.program.named_literals.len() }
+            let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
             a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: light_cljs.compiler_data.utf8_to_utf16(name) })
             an_push(mut a, .Var { definition: false, value: v, symbol: nid, metadata: .Some(meta_e) }, sp, context)
         }
         .Global(g) => {
-            let b = a.program.globals[g.index]
+            let (b_ns, b_name) = an_global_ns_name(a, g.index)
+            let b_meta = an_global_meta(a, g.index)
             let v = an_push(mut a, .Global(g), a.nodes[sym_nid.index].span, .Value)
-            let nid = light_cljs.ir.NamedLiteralId { index: a.program.named_literals.len() }
+            let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
             a.program.named_literals.push(light_cljs.ir.NamedLiteral {
-                ns: .Some(light_cljs.compiler_data.utf8_to_utf16(b.ns)),
-                name: light_cljs.compiler_data.utf8_to_utf16(b.name)
+                ns: .Some(light_cljs.compiler_data.utf8_to_utf16(b_ns)),
+                name: light_cljs.compiler_data.utf8_to_utf16(b_name)
             })
-            an_push(mut a, .Var { definition: b.metadata.is_some(), value: v, symbol: nid, metadata: b.metadata }, sp, context)
+            an_push(mut a, .Var { definition: b_meta.is_some(), value: v, symbol: nid, metadata: b_meta }, sp, context)
         }
         _ => an_var_form(mut a, id, [sym_nid], context)?
     }
-    let root_e = match a.program.exprs[val_expr.index].kind {
+    let root_e = match a.program.exprs[an_expr_idx(a, val_expr)].kind {
         .Var { value: r, .. } => r
         _ => val_expr
     }
@@ -2666,7 +2713,7 @@ priv fn an_resolve_form(
 priv fn an_existence_target(
     mut a: Analyzer,
     node: light_cljs.parser.NodeId
-) -> light_cljs.ir.ExprKind fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprKind needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let name = an_spelling(a, node)
     let warn_len = a.warnings.len()
     let resolved: light_cljs.ir.ExprKind = match try an_resolve(mut a, node, name) {
@@ -2699,7 +2746,7 @@ priv fn an_exists_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 1 {
         fail an_error(a, id, .InvalidForm("exists? requires one argument"))
     }
@@ -2721,7 +2768,7 @@ priv fn an_loadable_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 1 {
         fail an_error(a, id, .LazyTarget("light.lazy/loadable requires one literal symbol naming a Var or a namespace"))
     }
@@ -2749,13 +2796,23 @@ priv fn an_loadable_form(
     let sp = a.nodes[id.index].span
     let lt = an_reserve_global(mut a, lazy_namespace(), "Loadable", id)
     let class_e = an_push(mut a, .Global(lt), sp, .Value)
-    let ns_idx_opt: Option<u64> = for i in 0..a.program.lazy_namespaces.len() {
-        if a.program.lazy_namespaces[i] == ns_s { break .Some(i) }
-    } else { .None }
+    let ns_idx_opt: Option<u64> = if a.base_active {
+        ResolutionBase.find_lazy_namespace(ns_s)
+    } else {
+        .None
+    }
+    if ns_idx_opt.is_none() {
+        for i in 0..a.program.lazy_namespaces.len() {
+            if a.program.lazy_namespaces[i] == ns_s {
+                ns_idx_opt = .Some(a.base_lazy_ns + i)
+                break
+            }
+        }
+    }
     let ns_index: u64 = match ns_idx_opt {
         .Some(i) => i
         .None => {
-            let i = a.program.lazy_namespaces.len()
+            let i = a.base_lazy_ns + a.program.lazy_namespaces.len()
             a.program.lazy_namespaces.push(ns_s)
             i
         }
@@ -2769,15 +2826,15 @@ priv fn an_loadable_form(
 priv fn an_assignment_target(
     mut a: Analyzer,
     node: light_cljs.parser.NodeId
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let raw = an_non_tail_form(mut a, node, .Value)?
-    let target = match a.program.exprs[raw.index].kind {
+    let target = match a.program.exprs[an_expr_idx(a, raw)].kind {
         .BooleanHint(inner) => inner
         _ => raw
     }
-    match a.program.exprs[target.index].kind {
+    match a.program.exprs[an_expr_idx(a, target)].kind {
         .Global(g) => {
-            if a.program.globals[g.index].constant {
+            if an_global_flags(a, g.index).constant {
                 fail an_error(a, node, .InvalidForm("Can't set! a constant"))
             }
         }
@@ -2801,7 +2858,7 @@ priv fn an_set_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() < 2 || args.len() > 3 {
         fail an_error(a, id, .InvalidForm("set! requires a target and value, or object, property and value"))
     }
@@ -2824,7 +2881,7 @@ priv fn an_set_form(
     }
     let target: light_cljs.ir.ExprId = if args.len() == 3 {
         let t = an_dot_form(mut a, id, [args[0], args[1]], .Value)?
-        match a.program.exprs[t.index].kind {
+        match a.program.exprs[an_expr_idx(a, t)].kind {
             .Property { .. } => t
             _ => fail an_error(a, args[1], .InvalidForm("set! requires a property target"))
         }
@@ -2840,7 +2897,7 @@ priv fn an_binding_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("binding requires a vector"))
     }
@@ -2877,7 +2934,7 @@ priv fn an_await_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if !a.asynchronous {
         fail an_error(a, id, .MacroExpansion("Assert failed: await can only be used in async contexts\n(:async &env)"))
     }
@@ -2893,7 +2950,7 @@ priv fn an_this_as(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("this-as requires a binding"))
     }
@@ -2916,21 +2973,14 @@ priv fn an_record_constructor_args(
     node: light_cljs.parser.NodeId,
     callee: light_cljs.ir.ExprId,
     move args: Vec<light_cljs.ir.ExprId>
-) -> Vec<light_cljs.ir.ExprId> {
-    match a.program.exprs[callee.index].kind {
+) -> Vec<light_cljs.ir.ExprId> needs { ResolutionBase } {
+    match a.program.exprs[an_expr_idx(a, callee)].kind {
         .Global(g) => {
-            if a.program.record_constructors.contains(g) && an_metadata_ref(a, node, "internal-ctor").is_none() {
-                let fc_opt: Option<u64> = for i in 0..a.program.exprs.len() {
-                    match a.program.exprs[i].kind {
-                        .DefType { global: tg, layout, .. } => {
-                            if tg == g { break .Some(layout.view().fields.len()) }
-                        }
-                        _ => ()
-                    }
-                } else { .None }
+            if an_is_record_constructor(a, g) && an_metadata_ref(a, node, "internal-ctor").is_none() {
+                let fc_opt: Option<u64> = an_record_field_count(a, g)
                 if fc_opt is .Some(fc) {
                     if args.len() != fc && args.len() != fc + 2 {
-                        an_warn(mut a, node, "fn-arity", "Wrong number of args (${args.len()}) passed to ${a.program.globals[g.index].name}")
+                        an_warn(mut a, node, "fn-arity", "Wrong number of args (${args.len()}) passed to ${an_global_name(a, g.index)}")
                     }
                 }
                 for _ in 0..3 {
@@ -2948,7 +2998,7 @@ priv fn an_new_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("new requires a constructor"))
     }
@@ -2964,7 +3014,7 @@ priv fn an_dot_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() < 2 {
         fail an_error(a, id, .InvalidForm("dot requires a receiver and member"))
     }
@@ -2997,7 +3047,7 @@ priv fn an_js_template(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("js* requires a string template"))
     }
@@ -3007,11 +3057,11 @@ priv fn an_js_template(
         _ => fail an_error(a, tmpl_nid, .InvalidForm("js* requires a string template"))
     }
     let tmpl_expr = an_non_tail_form(mut a, tmpl_nid, .Value)?
-    let sid = match a.program.exprs[tmpl_expr.index].kind {
+    let sid = match a.program.exprs[an_expr_idx(a, tmpl_expr)].kind {
         .String(s) => s
         _ => fail an_error(a, tmpl_nid, .InvalidForm("js* requires a string template"))
     }
-    let .Some(source) = light_cljs.compiler_data.utf16_to_utf8_strict(a.program.strings[sid.index]) else {
+    let .Some(source) = light_cljs.compiler_data.utf16_to_utf8_strict(a.program.strings[an_string_idx(a, sid)]) else {
         fail an_error(a, tmpl_nid, .InvalidForm("js* template contains an unpaired surrogate"))
     }
     let segments: Vec<str> = []
@@ -3060,7 +3110,7 @@ priv fn an_interop(
     op: str,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     let field = op.starts_with(".-") && !op.contains("/")
     let prop_raw = if field { op[2..].clone() } else { op[1..].clone() }
     if prop_raw.len() == 0 {
@@ -3100,7 +3150,7 @@ priv fn an_assert_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
     if args.len() < 1 || args.len() > 2 {
         fail an_error(a, id, .InvalidForm("assert requires a condition and optional message"))
     }
