@@ -1082,7 +1082,10 @@ pub fn InteractiveCompiler.with_config(
     for i in 0..entries.len() {
         cloned_entries.push((entries[i].0.clone(), entries[i].1.clone()))
     }
-    let cfg_copy = light_cljs.build_config.BuildConfiguration { entries: move cloned_entries }
+    let cfg_copy = light_cljs.build_config.BuildConfiguration {
+        entries: move cloned_entries
+        bbps_cache_dir: build_cfg.bbps_cache_dir.clone()
+    }
     InteractiveCompiler {
         state: move state
         program: .None

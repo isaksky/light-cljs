@@ -395,8 +395,9 @@ priv fn emit_single_output(
     prepared: light_cljs.application.PreparedApplication,
     ctx: light_cljs.application.PrepareContext,
     esm: bool,
-    sources: [light_cljs.compiler.SourceFileEntry]
-) -> (str, Option<str>) needs { std.sys.Fs } fails { CliError } {
+    sources: [light_cljs.compiler.SourceFileEntry],
+    slots: light_cljs.scheduler.Slots
+) -> (str, Option<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
     if f.source_map.is_some() && f.source_map_inline {
         fail CliError { msg: "--source-map and --source-map-inline exclude each other" }
     }
@@ -404,13 +405,13 @@ priv fn emit_single_output(
         if f.include_sources {
             fail CliError { msg: "--source-map-include-sources requires --source-map PATH or --source-map-inline" }
         }
-        let code = if esm { prepared.emit_esm_ctx(ctx) } else { prepared.emit_js_ctx(ctx) }
+        let code = if esm { prepared.emit_esm_with_slots(ctx, slots) } else { prepared.emit_js_with_slots(ctx, slots) }
         return (move code, .None)
     }
     let (code, mapping) = if esm {
-        prepared.emit_esm_mapped_ctx(ctx)
+        prepared.emit_esm_mapped_with_slots(ctx, slots)
     } else {
-        prepared.emit_js_mapped_ctx(ctx)
+        prepared.emit_js_mapped_with_slots(ctx, slots)
     }
     let base_raw = match f.source_map {
         .Some(mp) => parent_dir_or_dot(mp)
@@ -617,6 +618,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             }
         }
     }
+    f.configuration.bbps_cache_dir = .Some(bbp.vm.runtime_cache.temp_cache_dir())
     let cfg = light_cljs.compiler.CompileConfig {
         options: f.options,
         slots: f.jobs,
@@ -825,11 +827,11 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
     }
     let ctx = light_cljs.application.PrepareContext.for_level(app_opts.optimize, f.size_report)
     let tp0 = std.perf.now_ns()
-    let prepared = light_cljs.application.prepare_owned_application_ctx(move compiled.program, app_opts, ctx)
+    let prepared = light_cljs.application.prepare_owned_application_with_slots(move compiled.program, app_opts, ctx, f.jobs)
     prepare_ns = std.perf.now_ns() - tp0
     if f.out_dir is .Some(out_dir) {
         let te0 = std.perf.now_ns()
-        let (chunks, report_opt) = prepared.emit_chunks_reported_ctx(ctx)
+        let (chunks, report_opt) = prepared.emit_chunks_reported_with_slots(ctx, f.jobs)
         emission_ns = std.perf.now_ns() - te0
         let manifest = chunks.manifest()
         let files: Vec<(str, str)> = Vec.with_capacity(chunks.files.len() + 1)
@@ -859,7 +861,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             if report_opt is .Some(rep) {
                 std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => return 1 }
             } else {
-                let rep = prepared.retention_ctx(ctx)
+                let rep = prepared.retention_with_slots(ctx, f.jobs)
                 std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => return 1 }
             }
         }
@@ -888,7 +890,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         return 0
     }
     let te0 = std.perf.now_ns()
-    let out_res = try emit_single_output(f, prepared, ctx, esm, compiled.files.view_of())
+    let out_res = try emit_single_output(f, prepared, ctx, esm, compiled.files.view_of(), f.jobs)
     emission_ns = std.perf.now_ns() - te0
     let (code, map_opt) = match out_res {
         .Ok(pair) => pair
@@ -918,7 +920,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         }
     }
     if f.size_report {
-        let rep = prepared.retention_ctx(ctx)
+        let rep = prepared.retention_with_slots(ctx, f.jobs)
         std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => return 1 }
     }
     if f.stats {
@@ -1080,10 +1082,17 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         CliError { msg } => { eprintln_err("light-cljs: $msg"); return 1 }
     }
     let ctx = light_cljs.application.PrepareContext.for_level(app_opts.optimize, f.size_report)
-    let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, app_opts, ctx)
-    let sf = [light_cljs.compiler.SourceFileEntry { path: source_name, source }]
-    let (code, map_opt) = emit_single_output(f, prepared, ctx, false, sf) catch {
-        CliError { msg } => { eprintln_err("light-cljs: $msg"); return 1 }
+    let (code, map_opt, rep_opt) = provide { light_cljs.program_facts.SerialTasks } {
+        let prepared = light_cljs.application.prepare_owned_application_with_slots(move ares.program, app_opts, ctx, light_cljs.scheduler.SLOTS_ONE)
+        let sf = [light_cljs.compiler.SourceFileEntry { path: source_name, source }]
+        let e_res = try emit_single_output(f, prepared, ctx, false, sf, light_cljs.scheduler.SLOTS_ONE)
+        match e_res {
+            .Ok((c, m)) => {
+                let r_opt: Option<light_cljs.runtime_slice.RetentionReport> = if f.size_report { .Some(prepared.retention_with_slots(ctx, light_cljs.scheduler.SLOTS_ONE)) } else { .None }
+                (move c, move m, move r_opt)
+            }
+            .Err(CliError { msg }) => { eprintln_err("light-cljs: $msg"); return 1 }
+        }
     }
     if f.source_map is .Some(mp) {
         if map_opt is .Some(json) {
@@ -1093,8 +1102,7 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
     }
     let rc = write_stdout_str(code)
-    if f.size_report {
-        let rep = prepared.retention_ctx(ctx)
+    if rep_opt is .Some(rep) {
         std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => return 1 }
     }
     rc

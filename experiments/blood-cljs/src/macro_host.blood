@@ -496,6 +496,46 @@ pub fn MacroHost.from_bbps_bytes(bytes: [u8]) -> Result<MacroHost, str> {
     .Ok(finalize_macro_host(move vm))
 }
 
+pub fn MacroHost.reset_sync_cursor(mut mh: MacroHost) {
+    mh.synced_expr_cursor = 0
+}
+
+priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v3", rt_src, "bridge-v3")
+    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v3", key))
+    if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
+        if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+            if !bytes.is_empty() {
+                return .Some(move bytes)
+            }
+        }
+    }
+    let .Ok(vm) = boot_base_macro_vm() else { return .None }
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(vm, mut ctrl) else { return .None }
+    let img = bbp.vm.service_image.encode(snap)
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if mk_ok {
+        let _ = write_base_bbps_atomic(path, img.view_of())
+    }
+    .Some(move img)
+}
+
 pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
     let key = bbp.vm.runtime_cache.cache_key_hex("mh-v3", rt_src, "bridge-v3")

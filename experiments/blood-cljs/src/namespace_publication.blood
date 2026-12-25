@@ -732,6 +732,7 @@ pub fn NamespaceJob.analyze_overlay_with_host(
 ) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool) {
     let (res, mh_back, bail) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .Some(move mh))
     let out_mh = mh_back ?? light_cljs.macro_host.MacroHost.new()
+    out_mh.reset_sync_cursor()
     (res, move out_mh, bail)
 }
 

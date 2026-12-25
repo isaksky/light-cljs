@@ -931,8 +931,9 @@ priv fn build_configuration_from_settings(
     release: bool,
     has_test: bool,
     words: str
-) -> light_cljs.build_config.BuildConfiguration fails { CmdError } {
+) -> light_cljs.build_config.BuildConfiguration needs { std.sys.Env } fails { CmdError } {
     let bcfg = light_cljs.build_config.BuildConfiguration.new()
+    bcfg.bbps_cache_dir = .Some(bbp.vm.runtime_cache.temp_cache_dir())
     if s.get(.Config) is .Some(cv) {
         if cv.kind is .Map(entries) {
             for ei in 0..entries.len() {
@@ -1255,10 +1256,10 @@ priv fn run_one_build(
         if !reused {
             let ctx = light_cljs.application.PrepareContext.for_level(level, f.size_report)
             let tp0 = std.perf.now_ns()
-            let prepared = light_cljs.application.prepare_owned_application_ctx(move compiled.program, app_opts, ctx)
+            let prepared = light_cljs.application.prepare_owned_application_with_slots(move compiled.program, app_opts, ctx, slots)
             prepare_ns = std.perf.now_ns() - tp0
             let te0 = std.perf.now_ns()
-            let (chunks, report_opt) = prepared.emit_chunks_reported_ctx(ctx)
+            let (chunks, report_opt) = prepared.emit_chunks_reported_with_slots(ctx, slots)
             emission_ns = std.perf.now_ns() - te0
             let manifest = chunks.manifest()
             let files: Vec<(str, str)> = Vec.with_capacity(chunks.files.len() + 1)
@@ -1284,7 +1285,7 @@ priv fn run_one_build(
                 if report_opt is .Some(rep) {
                     std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => fail fail_words(words, "stderr write failed") }
                 } else {
-                    let rep = prepared.retention_ctx(ctx)
+                    let rep = prepared.retention_with_slots(ctx, slots)
                     std.sys.Stdio.write_err_bytes(rep.format()) catch { std.sys.IoError { .. } => fail fail_words(words, "stderr write failed") }
                 }
             }

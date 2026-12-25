@@ -972,6 +972,10 @@ priv fn na_sync_global_meta_flags(mut na: NamespaceAnalysis) {
     }
 }
 
+pub fn NamespaceAnalysis.set_macro_base_bbps(mut na: NamespaceAnalysis, bytes: [u8]) {
+    na.macro_host.set_base_bbps(bytes)
+}
+
 pub fn NamespaceAnalysis.capture_engine_snapshot(
     mut na: NamespaceAnalysis
 ) -> Result<light_cljs.compilation_session.EngineSnapshot, str> {

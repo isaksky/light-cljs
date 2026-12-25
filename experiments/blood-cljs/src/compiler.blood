@@ -3083,6 +3083,7 @@ pub fn analyze_entry_with_backend_config(
     }
     let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
     na.set_build_config(build_cfg)
+    maybe_preload_macro_bbps(mut na, ld.ordered.view_of(), build_cfg, .None)
     let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
     source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
     na.add_warnings(init_sw.view_of())
@@ -3206,6 +3207,34 @@ priv fn tree_has_defmacro(syntax: light_cljs.parser.SyntaxTree, source: str) -> 
         }
     }
     false
+}
+
+priv fn any_file_has_defmacro(ordered: [NamespaceSource]) -> bool {
+    for i in 0..ordered.len() {
+        if file_has_defmacro(ordered[i]) { return true }
+    }
+    false
+}
+
+priv fn maybe_preload_macro_bbps(
+    mut na: light_cljs.analyzer.NamespaceAnalysis
+    ordered: [NamespaceSource]
+    build_cfg: light_cljs.build_config.BuildConfiguration
+    fallback_dir: Option<str>
+) needs { std.sys.Fs } {
+    if !any_file_has_defmacro(ordered) { return }
+    let dir_opt: Option<str> = match build_cfg.bbps_cache_dir {
+        .Some(d) => .Some(d.clone())
+        .None => match fallback_dir {
+            .Some(d) => .Some(d.clone())
+            .None => .None
+        }
+    }
+    if dir_opt is .Some(bdir) {
+        if light_cljs.macro_host.MacroHost.load_or_build_base_bbps_in(bdir) is .Some(bytes) {
+            na.set_macro_base_bbps(bytes.view_of())
+        }
+    }
 }
 
 priv fn file_has_defmacro(f: NamespaceSource) -> bool {
@@ -3807,6 +3836,7 @@ pub fn analyze_entry_with_backend_cached_config(
     let is_single_eval = module_opt.is_none()
     let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
     na.set_build_config(build_cfg)
+    maybe_preload_macro_bbps(mut na, ld.ordered.view_of(), build_cfg, .Some(std.path.join(cache_opts.dir, "bbps")))
     let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
     source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
     na.add_warnings(init_sw.view_of())

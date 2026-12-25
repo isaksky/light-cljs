@@ -81,7 +81,10 @@ priv fn clone_config(c: light_cljs.build_config.BuildConfiguration) -> light_clj
     let es = c.entries_view()
     let out: Vec<(str, str)> = Vec.with_capacity(es.len())
     for i in 0..es.len() { out.push((es[i].0.clone(), es[i].1.clone())) }
-    light_cljs.build_config.BuildConfiguration { entries: move out }
+    light_cljs.build_config.BuildConfiguration {
+        entries: move out
+        bbps_cache_dir: c.bbps_cache_dir.clone()
+    }
 }
 
 pub fn EvalOptions.default_options() -> EvalOptions {

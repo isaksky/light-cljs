@@ -12,10 +12,11 @@ pub fn BuildConfigError.new(msg: str) -> BuildConfigError {
 
 pub struct BuildConfiguration {
     pub entries: Vec<(str, str)>
+    pub bbps_cache_dir: Option<str>
 }
 
 pub fn BuildConfiguration.new() -> BuildConfiguration {
-    BuildConfiguration { entries: [] }
+    BuildConfiguration { entries: [], bbps_cache_dir: .None }
 }
 
 pub fn BuildConfiguration.is_empty(c: BuildConfiguration) -> bool {

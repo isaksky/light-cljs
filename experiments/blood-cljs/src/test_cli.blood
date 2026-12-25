@@ -411,6 +411,7 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
         .None => light_cljs.scheduler.SLOTS_ONE
     }
     let bcfg = light_cljs.build_config.BuildConfiguration.new()
+    bcfg.bbps_cache_dir = .Some(bbp.vm.runtime_cache.temp_cache_dir())
     for ci in 0..opts.configs.len() {
         let c = opts.configs[ci]
         bcfg.insert_text(c) catch {
@@ -465,14 +466,15 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
     }
     let ctx = light_cljs.application.PrepareContext.for_level(.Prepare, false)
     let tp0 = std.perf.now_ns()
-    let prepared = light_cljs.application.prepare_owned_application_ctx(
+    let prepared = light_cljs.application.prepare_owned_application_with_slots(
         move compiled.program,
         light_cljs.application.ApplicationOptions.new(.Prepare),
-        ctx
+        ctx,
+        slots
     )
     let prepare_ns = std.perf.now_ns() - tp0
     let te0 = std.perf.now_ns()
-    let js = prepared.emit_js_ctx(ctx)
+    let js = prepared.emit_js_with_slots(ctx, slots)
     let emission_ns = std.perf.now_ns() - te0
     if opts.stats {
         let st = light_cljs.compile_stats.CompileStats.new()
