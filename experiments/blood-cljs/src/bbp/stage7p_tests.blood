@@ -18,8 +18,8 @@ test "stage7p MacroHost datum_to_vm_desc roundtrip" {
 
     let vm_v = light_cljs.macro_host.datum_to_vm_desc(mut h, a, root_id, false)
     let a2 = light_cljs.compiler_data.DatumArena.new()
-    let orig_map: Map<u64, u64> = Map.new()
-    let .Ok(out_id) = light_cljs.macro_host.vm_desc_to_datum(h, vm_v, mut a2, mut orig_map) else {
+    let orig_ids: Vec<u64> = []
+    let .Ok(out_id) = light_cljs.macro_host.vm_desc_to_datum(h, vm_v, mut a2, mut orig_ids) else {
         assert false
         return
     }

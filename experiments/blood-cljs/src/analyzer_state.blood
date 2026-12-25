@@ -798,6 +798,7 @@ priv struct Analyzer {
     macro_names: Set<str>
     source_values: Set<str>
     macro_host: light_cljs.macro_host.MacroHost
+    env_static: Option<light_cljs.macro_host.MacroEnvStatic>
     bootstrap_seed: bool
     compile_half: bool
     two_file_active: bool
@@ -1012,6 +1013,7 @@ priv fn new_analyzer(
         macro_names: Set.new(),
         source_values: Set.new(),
         macro_host: light_cljs.macro_host.MacroHost.new(),
+        env_static: .None,
         bootstrap_seed: false,
         compile_half: false,
         two_file_active: false,
@@ -2110,31 +2112,274 @@ priv fn an_metadata_ref(a: Analyzer, node: light_cljs.parser.NodeId, key: str) -
     }
 }
 
-priv fn subform_clone(form: light_cljs.compiler_data.Form, root: light_cljs.compiler_data.FormId) -> light_cljs.compiler_data.Form {
-    light_cljs.compiler_data.Form {
-        arena: form.arena.clone(),
-        nodes: clone_form_nodes(form.nodes),
-        data: clone_datum_ids(form.data),
-        spans: clone_span_refs(form.spans),
-        expansions: [],
-        root
+priv struct DatumRemap {
+    flat: Vec<u64>
+    sparse: Map<u64, u64>
+    use_flat: bool
+}
+
+priv fn DatumRemap.new(arena_len: u64) -> DatumRemap {
+    if arena_len <= 512 {
+        let flat: Vec<u64> = Vec.with_capacity(arena_len)
+        for _ in 0..arena_len { flat.push(std.u64.MAX) }
+        DatumRemap { flat: move flat, sparse: Map.new(), use_flat: true }
+    } else {
+        DatumRemap { flat: [], sparse: Map.new(), use_flat: false }
     }
 }
 
-priv fn clone_form_nodes(src: [light_cljs.compiler_data.FormNode]) -> Vec<light_cljs.compiler_data.FormNode> {
-    let out: Vec<light_cljs.compiler_data.FormNode> = Vec.with_capacity(src.len())
-    for i in 0..src.len() { out.push(src[i].clone()) }
-    out
+priv fn remap_get(r: DatumRemap, old_idx: u64) -> Option<u64> {
+    if r.use_flat {
+        if old_idx < r.flat.len() {
+            let v = r.flat[old_idx]
+            if v != std.u64.MAX { return .Some(v) }
+        }
+        .None
+    } else {
+        r.sparse.lookup(old_idx)
+    }
+}
+
+priv fn remap_set(mut r: DatumRemap, old_idx: u64, new_idx: u64) {
+    if r.use_flat {
+        if old_idx < r.flat.len() {
+            r.flat[old_idx] = new_idx
+        }
+    } else {
+        r.sparse.insert(old_idx, new_idx)
+    }
+}
+
+priv fn copy_datum_only(
+    src: light_cljs.compiler_data.DatumArena,
+    did: light_cljs.compiler_data.DatumId,
+    mut dst: light_cljs.compiler_data.DatumArena,
+    mut remap: DatumRemap
+) -> light_cljs.compiler_data.DatumId {
+    if remap_get(remap, did.index) is .Some(m) {
+        return light_cljs.compiler_data.DatumId { index: m }
+    }
+    let meta_opt: Option<light_cljs.compiler_data.DatumId> = match src.entries[did.index].metadata {
+        .Some(mdid) => .Some(copy_datum_only(src, mdid, mut dst, mut remap))
+        .None => .None
+    }
+    let kind: light_cljs.compiler_data.DatumKind = match src.entries[did.index].kind {
+        .Nil => .Nil
+        .Boolean(v) => .Boolean(v)
+        .Integer(v) => .Integer(v)
+        .Double(v) => .Double(v)
+        .Ratio { numerator, denominator } => .Ratio { numerator, denominator }
+        .Character(c) => .Character(c)
+        .String(u) => .String(light_cljs.compiler_data.u16_slice_clone(u))
+        .Symbol(n) => {
+            let ns_c: Option<Vec<u16>> = match n.ns {
+                .Some(u) => .Some(light_cljs.compiler_data.u16_slice_clone(u))
+                .None => .None
+            }
+            .Symbol(light_cljs.compiler_data.Name.from_utf16(move ns_c, light_cljs.compiler_data.u16_slice_clone(n.name)))
+        }
+        .Keyword(n) => {
+            let ns_c: Option<Vec<u16>> = match n.ns {
+                .Some(u) => .Some(light_cljs.compiler_data.u16_slice_clone(u))
+                .None => .None
+            }
+            .Keyword(light_cljs.compiler_data.Name.from_utf16(move ns_c, light_cljs.compiler_data.u16_slice_clone(n.name)))
+        }
+        .List(cs) => {
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(copy_datum_only(src, cs[i], mut dst, mut remap)) }
+            .List(move out)
+        }
+        .Vector(cs) => {
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(copy_datum_only(src, cs[i], mut dst, mut remap)) }
+            .Vector(move out)
+        }
+        .Map(cs) => {
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(copy_datum_only(src, cs[i], mut dst, mut remap)) }
+            .Map(move out)
+        }
+        .Set(cs) => {
+            let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { out.push(copy_datum_only(src, cs[i], mut dst, mut remap)) }
+            .Set(move out)
+        }
+        .CompilerLiteral { kind, payload } => {
+            let np = copy_datum_only(src, payload, mut dst, mut remap)
+            .CompilerLiteral { kind, payload: np }
+        }
+    }
+    let out_id = light_cljs.compiler_data.DatumId { index: dst.entries.len() }
+    dst.entries.push(light_cljs.compiler_data.DatumEntry { kind: move kind, metadata: meta_opt })
+    remap_set(mut remap, did.index, out_id.index)
+    out_id
+}
+
+priv fn copy_subform_node(
+    form: light_cljs.compiler_data.Form,
+    fid: light_cljs.compiler_data.FormId,
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut nodes: Vec<light_cljs.compiler_data.FormNode>,
+    mut data: Vec<light_cljs.compiler_data.DatumId>,
+    mut spans: Vec<light_cljs.compiler_data.SpanRef>,
+    mut remap: DatumRemap
+) -> (light_cljs.compiler_data.FormId, light_cljs.compiler_data.DatumId) {
+    let old_did = form.data[fid.index]
+    let (new_mfid, new_mdid): (Option<light_cljs.compiler_data.FormId>, Option<light_cljs.compiler_data.DatumId>) = match form.nodes[fid.index].metadata {
+        .Some(mfid) => {
+            let (nmf, nmd) = copy_subform_node(form, mfid, mut arena, mut nodes, mut data, mut spans, mut remap)
+            (.Some(nmf), .Some(nmd))
+        }
+        .None => match form.arena.entries[old_did.index].metadata {
+            .Some(mdid) => (.None, .Some(copy_datum_only(form.arena, mdid, mut arena, mut remap)))
+            .None => (.None, .None)
+        }
+    }
+    let new_pfid: Option<light_cljs.compiler_data.FormId> = .None
+    let (new_kind, new_did): (light_cljs.compiler_data.FormKind, light_cljs.compiler_data.DatumId) = match form.nodes[fid.index].kind {
+        .List(cs) => {
+            let fids: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(cs.len())
+            let dids: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                let (nf, nd) = copy_subform_node(form, cs[i], mut arena, mut nodes, mut data, mut spans, mut remap)
+                fids.push(nf)
+                dids.push(nd)
+            }
+            let nd = match remap_get(remap, old_did.index) {
+                .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                .None => {
+                    let id = light_cljs.compiler_data.DatumId { index: arena.entries.len() }
+                    arena.entries.push(light_cljs.compiler_data.DatumEntry { kind: .List(move dids), metadata: new_mdid })
+                    remap_set(mut remap, old_did.index, id.index)
+                    id
+                }
+            }
+            (.List(move fids), nd)
+        }
+        .Vector(cs) => {
+            let fids: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(cs.len())
+            let dids: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                let (nf, nd) = copy_subform_node(form, cs[i], mut arena, mut nodes, mut data, mut spans, mut remap)
+                fids.push(nf)
+                dids.push(nd)
+            }
+            let nd = match remap_get(remap, old_did.index) {
+                .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                .None => {
+                    let id = light_cljs.compiler_data.DatumId { index: arena.entries.len() }
+                    arena.entries.push(light_cljs.compiler_data.DatumEntry { kind: .Vector(move dids), metadata: new_mdid })
+                    remap_set(mut remap, old_did.index, id.index)
+                    id
+                }
+            }
+            (.Vector(move fids), nd)
+        }
+        .Map(cs) => {
+            let fids: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(cs.len())
+            let dids: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                let (nf, nd) = copy_subform_node(form, cs[i], mut arena, mut nodes, mut data, mut spans, mut remap)
+                fids.push(nf)
+                dids.push(nd)
+            }
+            let nd = match remap_get(remap, old_did.index) {
+                .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                .None => {
+                    let id = light_cljs.compiler_data.DatumId { index: arena.entries.len() }
+                    arena.entries.push(light_cljs.compiler_data.DatumEntry { kind: .Map(move dids), metadata: new_mdid })
+                    remap_set(mut remap, old_did.index, id.index)
+                    id
+                }
+            }
+            (.Map(move fids), nd)
+        }
+        .Set(cs) => {
+            let fids: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(cs.len())
+            let dids: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                let (nf, nd) = copy_subform_node(form, cs[i], mut arena, mut nodes, mut data, mut spans, mut remap)
+                fids.push(nf)
+                dids.push(nd)
+            }
+            let nd = match remap_get(remap, old_did.index) {
+                .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                .None => {
+                    let id = light_cljs.compiler_data.DatumId { index: arena.entries.len() }
+                    arena.entries.push(light_cljs.compiler_data.DatumEntry { kind: .Set(move dids), metadata: new_mdid })
+                    remap_set(mut remap, old_did.index, id.index)
+                    id
+                }
+            }
+            (.Set(move fids), nd)
+        }
+        .Scalar => {
+            let payload_opt = form.nodes[fid.index].compiler_payload
+            match (payload_opt, form.arena.entries[old_did.index].kind) {
+                (.Some(pfid), .CompilerLiteral { kind: lit_kind, .. }) => {
+                    let (npf, npd) = copy_subform_node(form, pfid, mut arena, mut nodes, mut data, mut spans, mut remap)
+                    new_pfid = .Some(npf)
+                    let nd = match remap_get(remap, old_did.index) {
+                        .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                        .None => {
+                            let id = light_cljs.compiler_data.DatumId { index: arena.entries.len() }
+                            arena.entries.push(light_cljs.compiler_data.DatumEntry { kind: .CompilerLiteral { kind: lit_kind, payload: npd }, metadata: new_mdid })
+                            remap_set(mut remap, old_did.index, id.index)
+                            id
+                        }
+                    }
+                    (.Scalar, nd)
+                }
+                _ => {
+                    if payload_opt is .Some(pfid) {
+                        let (npf, _) = copy_subform_node(form, pfid, mut arena, mut nodes, mut data, mut spans, mut remap)
+                        new_pfid = .Some(npf)
+                    }
+                    let nd = match remap_get(remap, old_did.index) {
+                        .Some(m) => light_cljs.compiler_data.DatumId { index: m }
+                        .None => {
+                            let id = copy_datum_only(form.arena, old_did, mut arena, mut remap)
+                            arena.entries[id.index].metadata = new_mdid
+                            id
+                        }
+                    }
+                    (.Scalar, nd)
+                }
+            }
+        }
+    }
+    let new_fid = light_cljs.compiler_data.FormId { index: nodes.len() }
+    nodes.push(light_cljs.compiler_data.FormNode {
+        kind: move new_kind,
+        metadata: new_mfid,
+        compiler_payload: new_pfid,
+        origin: form.nodes[fid.index].origin.clone()
+    })
+    data.push(new_did)
+    spans.push(form.spans[fid.index])
+    (new_fid, new_did)
+}
+
+priv fn subform_clone(form: light_cljs.compiler_data.Form, root: light_cljs.compiler_data.FormId) -> light_cljs.compiler_data.Form {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let nodes: Vec<light_cljs.compiler_data.FormNode> = []
+    let data: Vec<light_cljs.compiler_data.DatumId> = []
+    let spans: Vec<light_cljs.compiler_data.SpanRef> = []
+    let remap = DatumRemap.new(form.arena.entries.len())
+    let (new_root, _) = copy_subform_node(form, root, mut arena, mut nodes, mut data, mut spans, mut remap)
+    light_cljs.compiler_data.Form {
+        arena: move arena,
+        nodes: move nodes,
+        data: move data,
+        spans: move spans,
+        expansions: [],
+        root: new_root
+    }
 }
 
 priv fn clone_datum_ids(src: [light_cljs.compiler_data.DatumId]) -> Vec<light_cljs.compiler_data.DatumId> {
     let out: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(src.len())
-    for i in 0..src.len() { out.push(src[i]) }
-    out
-}
-
-priv fn clone_span_refs(src: [light_cljs.compiler_data.SpanRef]) -> Vec<light_cljs.compiler_data.SpanRef> {
-    let out: Vec<light_cljs.compiler_data.SpanRef> = Vec.with_capacity(src.len())
     for i in 0..src.len() { out.push(src[i]) }
     out
 }
@@ -2381,14 +2626,37 @@ priv fn an_expand_reader(mut a: Analyzer, id: light_cljs.parser.NodeId) -> light
     an_import_form(mut a, move form)?
 }
 
+priv fn an_pad_import_tables(mut a: Analyzer) {
+    let n = a.nodes.len()
+    if a.generated.len() < n {
+        a.generated.reserve(n - a.generated.len())
+        while a.generated.len() < n { a.generated.push(.None) }
+    }
+    if a.spellings.len() < n {
+        a.spellings.reserve(n - a.spellings.len())
+        while a.spellings.len() < n { a.spellings.push(.None) }
+    }
+    if a.numbers.len() < n {
+        a.numbers.reserve(n - a.numbers.len())
+        while a.numbers.len() < n { a.numbers.push(.None) }
+    }
+}
+
 priv fn an_import_form(
     mut a: Analyzer,
     move form: light_cljs.compiler_data.Form
 ) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
     let root = form.root
+    let count = form.nodes.len()
     let form_idx = a.generated_forms.len()
     a.generated_forms.push(move form)
-    an_import_form_at(mut a, form_idx, root)?
+    an_pad_import_tables(mut a)
+    a.nodes.reserve(count)
+    a.generated.reserve(count)
+    a.spellings.reserve(count)
+    a.numbers.reserve(count)
+    let scratch: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(if count < 64 { count } else { 64 })
+    an_import_form_at_scratch(mut a, form_idx, root, mut scratch)?
 }
 
 priv fn an_import_form_at(
@@ -2396,34 +2664,54 @@ priv fn an_import_form_at(
     form_idx: u64,
     fid: light_cljs.compiler_data.FormId
 ) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
+    an_pad_import_tables(mut a)
+    let scratch: Vec<light_cljs.compiler_data.FormId> = []
+    an_import_form_at_scratch(mut a, form_idx, fid, mut scratch)?
+}
+
+priv fn an_import_form_at_scratch(
+    mut a: Analyzer,
+    form_idx: u64,
+    fid: light_cljs.compiler_data.FormId,
+    mut scratch: Vec<light_cljs.compiler_data.FormId>
+) -> light_cljs.parser.NodeId fails { light_cljs.ir.AnalysisError } {
     let fspan = a.generated_forms[form_idx].spans[fid.index]
     let sp = light_cljs.tokenizer.Span { start: fspan.start, end: fspan.end }
     let spelling: Option<str> = .None
     let numeric: Option<Option<f64>> = .None
     let list_tag: u8 = 0
-    let child_fids: Vec<light_cljs.compiler_data.FormId> = []
+    let base = scratch.len()
     match a.generated_forms[form_idx].nodes[fid.index].kind {
         .List(cs) => {
             list_tag = 1
-            for i in 0..cs.len() { child_fids.push(cs[i]) }
+            scratch.reserve(cs.len())
+            for i in 0..cs.len() { scratch.push(cs[i]) }
         }
         .Vector(cs) => {
             list_tag = 2
-            for i in 0..cs.len() { child_fids.push(cs[i]) }
+            scratch.reserve(cs.len())
+            for i in 0..cs.len() { scratch.push(cs[i]) }
         }
         .Map(cs) => {
             list_tag = 3
-            for i in 0..cs.len() { child_fids.push(cs[i]) }
+            scratch.reserve(cs.len())
+            for i in 0..cs.len() { scratch.push(cs[i]) }
         }
         .Set(cs) => {
             list_tag = 4
-            for i in 0..cs.len() { child_fids.push(cs[i]) }
+            scratch.reserve(cs.len())
+            for i in 0..cs.len() { scratch.push(cs[i]) }
         }
         .Scalar => ()
     }
     let kind: light_cljs.parser.NodeKind = if list_tag != 0 {
-        let kids: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(child_fids.len())
-        for i in 0..child_fids.len() { kids.push(an_import_form_at(mut a, form_idx, child_fids[i])?) }
+        let end = scratch.len()
+        let kids: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(end - base)
+        for i in base..end {
+            let cfid = scratch[i]
+            kids.push(an_import_form_at_scratch(mut a, form_idx, cfid, mut scratch)?)
+        }
+        scratch.truncate(base)
         match list_tag {
             1 => .Collection { kind: .List, children: move kids }
             2 => .Collection { kind: .Vector, children: move kids }
@@ -2459,17 +2747,8 @@ priv fn an_import_form_at(
             .Character(c) => .String(.Decoded([c]))
             .String(u) => .String(.Decoded(light_cljs.compiler_data.u16_slice_clone(u)))
             .Symbol(n) => {
-                let s: str = match light_cljs.compiler_data.utf16_to_utf8_strict(n.name) {
-                    .Some(local) => match n.ns {
-                        .Some(nsu) => match light_cljs.compiler_data.utf16_to_utf8_strict(nsu) {
-                            .Some(ns_s) => "$ns_s/$local"
-                            .None => ""
-                        }
-                        .None => local
-                    }
-                    .None => ""
-                }
-                spelling = .Some(s)
+                let s = light_cljs.compiler_data.utf16_name_to_str_strict(n) ?? ""
+                spelling = .Some(move s)
                 .Symbol
             }
             _ => fail light_cljs.ir.AnalysisError {
@@ -2480,18 +2759,6 @@ priv fn an_import_form_at(
     }
     let id = light_cljs.parser.NodeId { index: a.nodes.len() }
     a.nodes.push(light_cljs.parser.Node { kind: move kind, span: sp })
-    if a.generated.len() < id.index {
-        a.generated.reserve(id.index - a.generated.len())
-        while a.generated.len() < id.index { a.generated.push(.None) }
-    }
-    if a.spellings.len() < id.index {
-        a.spellings.reserve(id.index - a.spellings.len())
-        while a.spellings.len() < id.index { a.spellings.push(.None) }
-    }
-    if a.numbers.len() < id.index {
-        a.numbers.reserve(id.index - a.numbers.len())
-        while a.numbers.len() < id.index { a.numbers.push(.None) }
-    }
     a.generated.push(.Some(GeneratedRef { form_idx, root: fid }))
     a.spellings.push(spelling)
     a.numbers.push(numeric)

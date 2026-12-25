@@ -240,6 +240,20 @@ pub struct EvalResult {
     pub steps: i64
 }
 
+@derive(Copy)
+pub struct PropIc {
+    pub oid: u32
+    pub holder: u32
+    pub prop_idx: u32
+    pub prop_len: u32
+    pub epoch: u32
+    pub mode: u8
+}
+
+priv fn empty_prop_ic() -> PropIc {
+    PropIc { oid: 0, holder: 0, prop_idx: 0, prop_len: 0, epoch: 0, mode: 0 }
+}
+
 pub struct JsMapIndex {
     pub words: Map<u64, u64>
     pub strs: Map<str, u64>
@@ -334,6 +348,8 @@ pub struct VmHeap {
     pub slice_limit: i64
     pub effect_pending: bool
     pub effect_arg: bbp.vm.value.Value
+    pub prop_ics: Vec<PropIc>
+    pub prop_ic_epoch: u32
 }
 
 @derive(Copy, Eq)
@@ -899,13 +915,14 @@ pub fn VmHeap.proto_of_val(h: VmHeap, obj: bbp.vm.value.Value) -> Option<u32> {
 
 @overflow(wrap)
 pub fn VmHeap.get_prop_own_idx(h: VmHeap, oid: u64, key: str) -> Option<u64> {
+    if h.objs[oid].props.is_empty() { return .None }
     if !h.objs[oid].prop_idx.is_empty() {
         return h.objs[oid].prop_idx.lookup(key)
     }
     let ps = h.objs[oid].props.view_of()
     let klen = key.len()
     for i in 0..ps.len() {
-        if ps[i].sym < 0 && ps[i].key.len() == klen && ps[i].key == key {
+        if ps[i].key.len() == klen && ps[i].sym < 0 && ps[i].key == key {
             return .Some(i)
         }
     }
@@ -1264,6 +1281,17 @@ pub fn VmHeap.set_prop_sym(mut h: VmHeap, oid: u64, sym_id: i64, val: bbp.vm.val
     }
 }
 
+@overflow(wrap)
+pub fn VmHeap.invalidate_prop_ics(mut h: VmHeap) {
+    let next = h.prop_ic_epoch + 1
+    if next == 0 {
+        h.prop_ics.clear()
+        h.prop_ic_epoch = 1
+    } else {
+        h.prop_ic_epoch = next
+    }
+}
+
 pub fn VmHeap.define_accessor_prop_flags(mut h: VmHeap, oid: u64, key: str, sym_id: i64, getter: bbp.vm.value.Value, setter: bbp.vm.value.Value, enumerable: bool) {
     if oid >= h.objs.len() { return }
     let idx_opt = if sym_id >= 0 { h.get_prop_own_sym_idx(oid, sym_id) } else { h.get_prop_own_idx(oid, key) }
@@ -1276,6 +1304,7 @@ pub fn VmHeap.define_accessor_prop_flags(mut h: VmHeap, oid: u64, key: str, sym_
         p.setter = setter
         h.obj_push_prop(oid, move p)
     }
+    h.invalidate_prop_ics()
 }
 
 pub fn VmHeap.define_accessor_prop(mut h: VmHeap, oid: u64, key: str, sym_id: i64, getter: bbp.vm.value.Value, setter: bbp.vm.value.Value) {
@@ -1389,6 +1418,7 @@ pub fn VmHeap.delete_prop(mut h: VmHeap, obj: bbp.vm.value.Value, key: str) -> b
         if !h.objs[oid].prop_idx.is_empty() {
             h.objs[oid].rebuild_prop_idx()
         }
+        h.invalidate_prop_ics()
     }
     true
 }
@@ -1422,6 +1452,7 @@ pub fn VmHeap.delete_prop_sym(mut h: VmHeap, obj: bbp.vm.value.Value, sym_id: i6
         if !h.objs[oid].prop_idx.is_empty() {
             h.objs[oid].rebuild_prop_idx()
         }
+        h.invalidate_prop_ics()
     }
     true
 }
@@ -1631,6 +1662,8 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
         slice_limit: 0
         effect_pending: false
         effect_arg: bbp.vm.value.js_undefined()
+        prop_ics: []
+        prop_ic_epoch: 1
     }
     h.units.reserve(code.units.len())
     for u in code.units { h.units.push(u) }
@@ -2162,6 +2195,7 @@ priv fn push_call_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64,
             let tp = h.get_prop(new_target, "prototype")
             if bbp.vm.value.is_object(tp) {
                 h.objs[bbp.vm.value.id(rv).to_u64()].proto = .Some(bbp.vm.value.id(tp))
+                h.invalidate_prop_ics()
             }
         }
         h.operands.push(rv)
@@ -2682,6 +2716,7 @@ priv fn exec_cold_ins(
                 } else {
                     .None
                 }
+                h.invalidate_prop_ics()
             }
         }
         .Delete { .. } => {
@@ -2777,6 +2812,7 @@ priv fn exec_cold_ins(
                 let cid = bbp.vm.value.id(cls).to_u64()
                 if bbp.vm.value.is_object(parent) {
                     h.objs[cid].proto = .Some(bbp.vm.value.id(parent))
+                    h.invalidate_prop_ics()
                 }
                 if h.get_prop_own_idx(cid, "prototype") is .Some(pi) {
                     let cp = h.objs[cid].props[pi].value
@@ -2786,6 +2822,7 @@ priv fn exec_cold_ins(
                         } else {
                             .None
                         }
+                        h.invalidate_prop_ics()
                     }
                 }
             }
@@ -4835,17 +4872,27 @@ priv fn is_str_length_key(h: VmHeap, kv: bbp.vm.value.Value) -> bool {
         && h.units[s + 3] == 103 && h.units[s + 4] == 116 && h.units[s + 5] == 104
 }
 
-priv fn fast_get_named(h: VmHeap, obj: bbp.vm.value.Value, cidx: u64) -> Option<bbp.vm.value.Value> {
-    if !bbp.vm.value.is_object(obj) { return .None }
-    let oid = bbp.vm.value.id(obj).to_u64()
-    if oid >= h.objs.len() { return .None }
-    let okind = h.objs[oid].kind
-    let kv = h.consts[cidx]
-    if is_str_length_key(h, kv) {
-        if okind is .Array {
-            return .Some(bbp.vm.value.number(h.objs[oid].elems.len().to_f64()))
+@overflow(wrap)
+priv fn record_prop_ic(mut h: VmHeap, pc: u64, ic: PropIc) {
+    if pc >= h.prop_ics.len() {
+        let target = pc + 64
+        h.prop_ics.reserve(target - h.prop_ics.len())
+        while h.prop_ics.len() <= pc {
+            h.prop_ics.push(empty_prop_ic())
         }
-        if okind is .JsTypedArray {
+    }
+    h.prop_ics[pc] = ic
+}
+
+priv fn fast_get_named_ic_slow(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, oid: u64, cidx: u64) -> Option<bbp.vm.value.Value> {
+    let okind = h.objs[oid].kind
+    if okind is .Array || okind is .JsTypedArray {
+        let kv = h.consts[cidx]
+        if is_str_length_key(h, kv) {
+            if okind is .Array {
+                record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), holder: oid.to_u32(), prop_idx: 0, prop_len: 0, epoch: h.prop_ic_epoch, mode: 3 })
+                return .Some(bbp.vm.value.number(h.objs[oid].elems.len().to_f64()))
+            }
             return .Some(bbp.vm.value.number(h.typed_arrays[h.objs[oid].func_id.to_u64()].length.to_f64()))
         }
     }
@@ -4856,7 +4903,22 @@ priv fn fast_get_named(h: VmHeap, obj: bbp.vm.value.Value, cidx: u64) -> Option<
                 match find_prop_chain(h, obj, ck, -1) {
                     .Some((foid, pi)) => {
                         if bbp.vm.value.is_hole(h.objs[foid].props[pi].getter) {
-                            return .Some(h.objs[foid].props[pi].value)
+                            let val = h.objs[foid].props[pi].value
+                            if foid == oid {
+                                let promote_poly = pc < h.prop_ics.len()
+                                    && h.prop_ics[pc].epoch == h.prop_ic_epoch
+                                    && (h.prop_ics[pc].mode == 1 || h.prop_ics[pc].mode == 2)
+                                    && h.prop_ics[pc].oid.to_u64() != oid
+                                    && (okind is .Plain)
+                                if promote_poly {
+                                    record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), holder: oid.to_u32(), prop_idx: pi.to_u32(), prop_len: h.objs[oid].props.len().to_u32(), epoch: h.prop_ic_epoch, mode: 2 })
+                                } else {
+                                    record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), holder: oid.to_u32(), prop_idx: pi.to_u32(), prop_len: h.objs[oid].props.len().to_u32(), epoch: h.prop_ic_epoch, mode: 1 })
+                                }
+                            } else if (okind is .Plain) && (h.objs[oid].proto is .Some(poid)) && poid.to_u64() == foid {
+                                record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), holder: poid, prop_idx: pi.to_u32(), prop_len: h.objs[foid].props.len().to_u32(), epoch: h.prop_ic_epoch, mode: 4 })
+                            }
+                            return .Some(val)
                         }
                     }
                     .None => return .Some(bbp.vm.value.js_undefined())
@@ -4865,6 +4927,43 @@ priv fn fast_get_named(h: VmHeap, obj: bbp.vm.value.Value, cidx: u64) -> Option<
         }
     }
     .None
+}
+
+priv fn fast_get_named_ic(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, cidx: u64) -> Option<bbp.vm.value.Value> {
+    if !bbp.vm.value.is_object(obj) { return .None }
+    let oid = bbp.vm.value.id(obj).to_u64()
+    if oid >= h.objs.len() { return .None }
+    if pc < h.prop_ics.len() {
+        let ic = h.prop_ics[pc]
+        if ic.epoch == h.prop_ic_epoch && ic.mode != 0 {
+            if ic.mode == 1 {
+                if oid == ic.oid.to_u64() && h.objs[oid].props.len().to_u32() == ic.prop_len {
+                    return .Some(h.objs[oid].props[ic.prop_idx.to_u64()].value)
+                }
+            } else if ic.mode == 3 {
+                if h.objs[oid].kind is .Array {
+                    return .Some(bbp.vm.value.number(h.objs[oid].elems.len().to_f64()))
+                }
+            } else if ic.mode == 2 {
+                let pi = ic.prop_idx.to_u64()
+                if (h.objs[oid].kind is .Plain) && pi < h.objs[oid].props.len() && cidx < h.const_keys.len() {
+                    if h.objs[oid].props[pi].sym < 0 && h.objs[oid].props[pi].key == h.const_keys[cidx] && bbp.vm.value.is_hole(h.objs[oid].props[pi].getter) {
+                        return .Some(h.objs[oid].props[pi].value)
+                    }
+                }
+            } else if ic.mode == 4 {
+                if (h.objs[oid].kind is .Plain) && (h.objs[oid].proto is .Some(poid)) && poid == ic.holder {
+                    let hoid = ic.holder.to_u64()
+                    if hoid < h.objs.len() && h.objs[hoid].props.len().to_u32() == ic.prop_len {
+                        if h.objs[oid].props.is_empty() || (cidx < h.const_keys.len() && h.get_prop_own_idx(oid, h.const_keys[cidx]).is_none()) {
+                            return .Some(h.objs[hoid].props[ic.prop_idx.to_u64()].value)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fast_get_named_ic_slow(mut h, pc, obj, oid, cidx)
 }
 
 priv fn fast_call_closure_from_stack(mut h: VmHeap, mut code: bbp.vm.code.Code, base: u64, n: u64, callee: bbp.vm.value.Value) -> bool {
@@ -5075,7 +5174,7 @@ priv fn run_until_depth_inner(
             }
             .LoadGetNamed { slot, k } => {
                 let obj = h.locals[lb + slot.to_u64()]
-                if fast_get_named(h, obj, cbase + k.to_u64()) is .Some(v) {
+                if fast_get_named_ic(mut h, pc, obj, cbase + k.to_u64()) is .Some(v) {
                     h.operands.push(v)
                     h.frames[top].pc = pc + 2
                     h.steps += 1
@@ -5085,7 +5184,7 @@ priv fn run_until_depth_inner(
             }
             .LoadGetNamedStore { slot, dst, k } => {
                 let obj = h.locals[lb + slot.to_u64()]
-                if fast_get_named(h, obj, cbase + k.to_u64()) is .Some(v) {
+                if fast_get_named_ic(mut h, pc, obj, cbase + k.to_u64()) is .Some(v) {
                     h.locals[lb + dst.to_u64()] = v
                     h.frames[top].pc = pc + 3
                     h.steps += 2
@@ -5127,7 +5226,7 @@ priv fn run_until_depth_inner(
             }
             .DupGetNamed { k } => {
                 let obj = h.operands[h.operands.len() - 1]
-                if fast_get_named(h, obj, cbase + k.to_u64()) is .Some(v) {
+                if fast_get_named_ic(mut h, pc, obj, cbase + k.to_u64()) is .Some(v) {
                     h.operands.push(v)
                     h.frames[top].pc = pc + 2
                     h.steps += 1
@@ -5137,7 +5236,7 @@ priv fn run_until_depth_inner(
             }
             .DupGetNamedLoad { k, slot } => {
                 let obj = h.operands[h.operands.len() - 1]
-                if fast_get_named(h, obj, cbase + k.to_u64()) is .Some(v) {
+                if fast_get_named_ic(mut h, pc, obj, cbase + k.to_u64()) is .Some(v) {
                     h.operands.push(v)
                     h.operands.push(h.locals[lb + slot.to_u64()])
                     h.frames[top].pc = pc + 3
@@ -5434,7 +5533,7 @@ priv fn run_until_depth_inner(
             .GetNamed { k } => {
                 let obj = pop_op(mut h)
                 let cidx = cbase + k.to_u64()
-                if fast_get_named(h, obj, cidx) is .Some(v) {
+                if fast_get_named_ic(mut h, pc, obj, cidx) is .Some(v) {
                     h.operands.push(v)
                     continue
                 }
@@ -5645,6 +5744,8 @@ priv fn empty_heap(fault: bbp.vm.code.Fault) -> VmHeap {
         slice_limit: 0
         effect_pending: false
         effect_arg: bbp.vm.value.js_undefined()
+        prop_ics: []
+        prop_ic_epoch: 1
     }
 }
 

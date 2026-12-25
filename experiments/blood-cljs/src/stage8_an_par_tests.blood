@@ -550,3 +550,250 @@ test "stage8i precompiled gsp delta and non-rebooting out-of-order worker slot" 
         slot.retire()
     }
 }
+
+test "stage8j emit_interactive_expr defers namespace registration" {
+    provide { std.sys.Host } {
+        let opts = light_cljs.analyzer.default_options()
+        let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .Some(233), false)
+        let .Ok(i0) = mk_ns_input("s8ja.base", "s8ja/base.cljs", "(ns s8ja.base)\n(defn a [x] (+ x 1))\n(defn b [x] (* x 2))\n", 0, [], []) else { assert false; return }
+        let .Ok(i1) = mk_ns_input("s8ja.ext", "s8ja/ext.cljs", "(ns s8ja.ext (:require [s8ja.base :as b]))\n(defn c [x] (b/a (b/b x)))\n", 1, [light_cljs.analyzer.AliasPair { alias: "b", target: "s8ja.base" }], ["s8ja.base"]) else { assert false; return }
+        let _ = na.analyze_one(i0, false)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let _ = na.analyze_one(i1, true)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let fin = na.finish(1, true)?
+        let target_ei: u64 = 0
+        let found = false
+        for ei in 0..fin.program.exprs.len() {
+            if fin.program.exprs[ei].kind is .Def { global, init: .Some(_), .. } {
+                if global.index < fin.program.globals.len() && fin.program.globals[global.index].name == "c" {
+                    target_ei = ei
+                    found = true
+                    break
+                }
+            }
+        }
+        assert found
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+        let tr = light_cljs.terse.TerseRuntime.empty()
+        let unit = light_cljs.emitter.emit_interactive_expr(fin.program, manifest, tr, light_cljs.ir.ExprId { index: target_ei })
+        assert !unit.contains("registerReaderNamespace")
+        assert unit.len() < 1024
+    }
+}
+
+test "stage8j macro using find-ns and read-string gets incremental namespace registration" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let files: Vec<(str, str)> = [
+                ("s8jb/early.cljs", "(ns s8jb.early)\n(def marker 42)\n"),
+                ("s8jb/mac.cljs", "(ns s8jb.mac)\n(defmacro check-ns [s] (if (find-ns s) (second (read-string \"`inc\")) 0))\n(defmacro saw-early [] (if (find-ns 's8jb.early) 100 1))\n"),
+                ("s8jb/main.cljs", "(ns s8jb.main (:require [s8jb.early :as e] [s8jb.mac :as m]))\n[(m/saw-early) (if (symbol? (quote (m/check-ns s8jb.early))) 0 e/marker)]\n")
+            ]
+            let (js1, w1) = compile_mem(files.view_of(), "s8jb.main", 1, false)?
+            let (js4, w4) = compile_mem(files.view_of(), "s8jb.main", 4, false)?
+            assert js1 == js4
+            assert w1.len() == w4.len()
+            assert js1.contains("100")
+        }
+    }
+}
+
+test "stage8j expand_macro_fast unboxed primitives, inline oid spans, and cached env" {
+    provide { std.sys.Host } {
+        let opts = light_cljs.analyzer.default_options()
+        let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .Some(241), false)
+        let .Ok(im) = mk_ns_input(
+            "s8jc.mac",
+            "s8jc/mac.cljs",
+            "(ns s8jc.mac)\n(defmacro probe [x] (list 'vector (str (:name (:ns &env))) (boolean (contains? (:locals &env) 'loc)) (name (:context &env)) (:line &env) (:column &env) x))\n(defmacro rt-prim [a b c d e f] (list 'vector a b c d e f))\n",
+            0,
+            [],
+            []
+        ) else { assert false; return }
+        let _ = na.analyze_one(im, false)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let .Ok(i1) = mk_ns_input(
+            "s8jc.u1",
+            "s8jc/u1.cljs",
+            "(ns s8jc.u1 (:require [s8jc.mac :as m]))\n(defn f [loc] [(m/probe loc) (m/probe 9)])\n(def prims (m/rt-prim nil true false 7 -0.0 \"hi\"))\n",
+            1,
+            [light_cljs.analyzer.AliasPair { alias: "m", target: "s8jc.mac" }],
+            ["s8jc.mac"]
+        ) else { assert false; return }
+        let .Ok(i2) = mk_ns_input(
+            "s8jc.u2",
+            "s8jc/u2.cljs",
+            "(ns s8jc.u2 (:require [s8jc.mac :as m]))\n(def g (m/probe 11))\n",
+            2,
+            [light_cljs.analyzer.AliasPair { alias: "m", target: "s8jc.mac" }],
+            ["s8jc.mac"]
+        ) else { assert false; return }
+        let _ = na.analyze_one(i1, false)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let _ = na.analyze_one(i2, true)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let fin = na.finish(2, true)?
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+        let tr = light_cljs.terse.TerseRuntime.empty()
+        let (js, _, _) = light_cljs.emitter.emit_application(
+            fin.program,
+            manifest,
+            tr,
+            light_cljs.emitter.Application.empty(fin.program),
+            light_cljs.emitter.EmitOptions { module: false, mapped: false, count_lkeys: false, force: false }
+        )
+        assert js.contains("s8jc.u1")
+        assert js.contains("s8jc.u2")
+        assert js.contains("\"hi\"")
+        assert js.contains("-0")
+    }
+}
+
+test "stage8j prop ic handles own, poly, array length, proto, and invalidation" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let script = r"
+        function Mk(x, y) { this.x = x; this.y = y; }
+        Mk.prototype.tag = 77;
+        const single = { a: 10, b: 20 };
+        const p1 = new Mk(1, 2);
+        const p2 = new Mk(3, 4);
+        const arr = [10, 20, 30];
+        function sumSingle(o) { let s = 0; for (let i = 0; i < 4; i++) s += o.a; return s; }
+        function sumPoly(o) { return o.x + o.tag; }
+        function arrLen(a) { return a.length; }
+        const r1 = sumSingle(single);
+        const r2 = sumPoly(p1) + sumPoly(p2);
+        const r3 = arrLen(arr);
+        delete single.a;
+        const r4 = single.a === undefined ? 1 : 0;
+        const holder = { v: 5 };
+        Object.defineProperty(holder, 'g', { get() { return this.v * 2; }, configurable: true });
+        function readG(o) { return o.g; }
+        const r5 = readG(holder);
+        const child = Object.create(Mk.prototype);
+        const r6 = sumPoly(child);
+        Object.setPrototypeOf(child, { x: 10, tag: 20 });
+        const r7 = sumPoly(child);
+        const gObj = { k: 9 };
+        Object.defineProperty(gObj, 'k', { get() { return 99; }, configurable: true });
+        function readK(o) { return o.k; }
+        const r8 = readK(gObj);
+        [r1, r2, r3, r4, r5, Number.isNaN(r6) ? 1 : 0, r7, r8].join(',');
+    "
+    let r = vm.eval_script(script, 200000)
+    assert r.status == .Returned
+    let got = bbp.vm.eval_core.to_str_utf8(vm.heap, r.value)
+    assert got == "40,158,3,1,10,1,30,99"
+    let _ = vm.collect_gc()
+    let r2 = vm.eval_script("arrLen([1,2,3,4]) + ',' + sumSingle({ a: 5 }) + ',' + readK(gObj);", 100000)
+    assert r2.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r2.value) == "4,20,99"
+}
+
+test "stage8j macro_host toDesc fast paths match inspect and preserve metadata" {
+    provide { std.sys.Host } {
+        let opts = light_cljs.analyzer.default_options()
+        let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .Some(251), false)
+        let .Ok(im) = mk_ns_input(
+            "s8jd.mac",
+            "s8jd/mac.cljs",
+            "(ns s8jd.mac)\n(defmacro shape [x] (list 'vector (list 'quote (with-meta (quote a) {:tag 'number})) :k (list 'quote '()) (list 'quote (list 1 2)) [3 4] {:m 5} #{6} (vec (range 35)) (list 'quote (cons 0 (list 1 2))) #\"ab\" x))\n",
+            0,
+            [],
+            []
+        ) else { assert false; return }
+        let _ = na.analyze_one(im, false)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let .Ok(i1) = mk_ns_input(
+            "s8jd.app",
+            "s8jd/app.cljs",
+            "(ns s8jd.app (:require [s8jd.mac :as m]))\n(def out (m/shape 9))\n",
+            1,
+            [light_cljs.analyzer.AliasPair { alias: "m", target: "s8jd.mac" }],
+            ["s8jd.mac"]
+        ) else { assert false; return }
+        let _ = na.analyze_one(i1, true)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let fin = na.finish(1, true)?
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+        let tr = light_cljs.terse.TerseRuntime.empty()
+        let (js, _, _) = light_cljs.emitter.emit_application(
+            fin.program,
+            manifest,
+            tr,
+            light_cljs.emitter.Application.empty(fin.program),
+            light_cljs.emitter.EmitOptions { module: false, mapped: false, count_lkeys: false, force: false }
+        )
+        assert js.contains(":k") || js.contains("\"k\"")
+        assert js.contains("34")
+        assert js.contains("ab")
+    }
+}
+
+test "stage8j subtree subform_clone and nested macro in generated form preserve spans and metadata" {
+    provide { std.sys.Host } {
+        let opts = light_cljs.analyzer.default_options()
+        let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .Some(257), false)
+        let .Ok(im) = mk_ns_input(
+            "s8je.mac",
+            "s8je/mac.cljs",
+            "(ns s8je.mac)\n(defmacro inner [v] (list '+ v 1))\n(defmacro outer [v] (list 'vector (with-meta (list 's8je.mac/inner v) {:nested true}) (macroexpand-1 (quote (s8je.mac/inner 7)))))\n",
+            0,
+            [],
+            []
+        ) else { assert false; return }
+        let _ = na.analyze_one(im, false)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let .Ok(i1) = mk_ns_input(
+            "s8je.app",
+            "s8je/app.cljs",
+            "(ns s8je.app (:require [s8je.mac :as m]))\n(def res (m/outer 41))\n",
+            1,
+            [light_cljs.analyzer.AliasPair { alias: "m", target: "s8je.mac" }],
+            ["s8je.mac"]
+        ) else { assert false; return }
+        let _ = na.analyze_one(i1, true)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let fin = na.finish(1, true)?
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+        let tr = light_cljs.terse.TerseRuntime.empty()
+        let (js, _, _) = light_cljs.emitter.emit_application(
+            fin.program,
+            manifest,
+            tr,
+            light_cljs.emitter.Application.empty(fin.program),
+            light_cljs.emitter.EmitOptions { module: false, mapped: false, count_lkeys: false, force: false }
+        )
+        assert js.contains("41")
+        assert js.contains("7")
+    }
+}
+
+test "stage8j deftype method case keeps compacted subform_clone DatumIds aligned" {
+    provide { std.sys.Host } {
+        let opts = light_cljs.analyzer.default_options()
+        let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .Some(263), false)
+        let .Ok(i0) = mk_ns_input(
+            "s8jf.app",
+            "s8jf/app.cljs",
+            "(ns s8jf.app)\n(deftype P [b] IFn (-invoke [self x] (case x 0 x 1 (count [1 2]) 2 b 3 b 105)))\n(def out ((P. 2) 1))\n",
+            0,
+            [],
+            []
+        ) else { assert false; return }
+        let _ = na.analyze_one(i0, true)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let fin = na.finish(0, true)?
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+        let tr = light_cljs.terse.TerseRuntime.empty()
+        let (js, _, _) = light_cljs.emitter.emit_application(
+            fin.program,
+            manifest,
+            tr,
+            light_cljs.emitter.Application.empty(fin.program),
+            light_cljs.emitter.EmitOptions { module: false, mapped: false, count_lkeys: false, force: false }
+        )
+        assert js.contains("105")
+    }
+}

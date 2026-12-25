@@ -832,96 +832,92 @@ priv fn an_resolve_user_macro(a: Analyzer, op_name: str) -> Option<(str, str)> {
     }
 }
 
-priv fn an_build_macro_env(
-    mut a: Analyzer
-    call_sp: light_cljs.tokenizer.Span
-    context: light_cljs.ir.ExprContext
-) -> (light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId) {
-    let arena = light_cljs.compiler_data.DatumArena.new()
-    let seen: Map<str, bool> = Map.new()
-    let local_pairs: Vec<light_cljs.compiler_data.DatumId> = []
-    for si in 0..a.scopes.len() {
-        for li in 0..a.scopes[si].len() {
-            let lid = a.scopes[si][li]
-            let nm = a.program.locals[an_local_idx(a, lid)].name
-            if !seen.contains(nm) {
-                seen.insert(nm.clone(), true)
-                let sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, nm))
-                let name_kw = arena.keyword(light_cljs.compiler_data.Name.new(.None, "name"))
-                let val_sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, nm))
-                let info_map = arena.map([name_kw, val_sym])
-                local_pairs.push(sym)
-                local_pairs.push(info_map)
-            }
-        }
+@overflow(wrap)
+priv fn fnv1a_feed_str(h: u64, s: str) -> u64 {
+    let cur = h
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        cur = (cur ^ bs[i].to_u64()) * 1099511628211u64
     }
-    let locals_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "locals"))
-    let locals_m = arena.map(move local_pairs)
+    (cur ^ 0xffu64) * 1099511628211u64
+}
+
+priv fn ctx_to_tag(context: light_cljs.ir.ExprContext) -> u8 {
+    match context {
+        .Value => 0
+        .Discard => 1
+        .Return => 2
+    }
+}
+
+priv fn an_ensure_env_static(mut a: Analyzer) {
+    if a.env_static.is_some() { return }
     let seen_reqs: Set<str> = Set.new()
-    let req_pairs: Vec<light_cljs.compiler_data.DatumId> = []
+    let req_pairs: Vec<(str, str)> = []
     for ai in 0..a.aliases.len() {
         let ap = a.aliases[ai]
         if seen_reqs.insert(ap.alias.clone()) {
-            req_pairs.push(arena.symbol(light_cljs.compiler_data.Name.new(.None, ap.alias)))
-            req_pairs.push(arena.symbol(light_cljs.compiler_data.Name.new(.None, ap.target)))
+            req_pairs.push((ap.alias.clone(), ap.target.clone()))
         }
     }
     for ri in 0..a.r#requires.len() {
         let rn = a.r#requires[ri]
         if seen_reqs.insert(rn.clone()) {
-            req_pairs.push(arena.symbol(light_cljs.compiler_data.Name.new(.None, rn)))
-            req_pairs.push(arena.symbol(light_cljs.compiler_data.Name.new(.None, rn)))
+            req_pairs.push((rn.clone(), rn.clone()))
         }
     }
-    let reqs_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "requires"))
-    let reqs_m = arena.map(move req_pairs)
-    let ns_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "ns"))
-    let name_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "name"))
-    let ns_sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, a.ns))
-    let ns_m = arena.map([name_k, ns_sym, reqs_k, reqs_m])
-    let ctx_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "context"))
-    let ctx_name = match context {
-        .Value => "expr"
-        .Discard => "statement"
-        .Return => "return"
-    }
-    let ctx_v = arena.keyword(light_cljs.compiler_data.Name.new(.None, ctx_name))
-    let (ln, col) = an_source_line_column(mut a, call_sp.start) ?? (1, 1)
-    let file_str = a.resolution.source_name.clone() ?? a.ns.clone()
-    let file_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "file"))
-    let file_v = arena.string(light_cljs.compiler_data.utf8_to_utf16(file_str))
-    let line_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "line"))
-    let line_v = arena.integer(ln.to_i64())
-    let col_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "column"))
-    let col_v = arena.integer(col.to_i64())
-    let refer_vecs: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(a.resolution.refers.len())
+    let refers: Vec<(str, str, str)> = Vec.with_capacity(a.resolution.refers.len())
     for i in 0..a.resolution.refers.len() {
         let rf = a.resolution.refers[i]
-        let s0 = arena.string(light_cljs.compiler_data.utf8_to_utf16(rf.local))
-        let s1 = arena.string(light_cljs.compiler_data.utf8_to_utf16(rf.ns))
-        let s2 = arena.string(light_cljs.compiler_data.utf8_to_utf16(rf.original))
-        refer_vecs.push(arena.vector([s0, s1, s2]))
+        refers.push((rf.local.clone(), rf.ns.clone(), rf.original.clone()))
     }
-    let excl_vecs: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(a.resolution.excludes.len())
+    let excludes: Vec<str> = Vec.with_capacity(a.resolution.excludes.len())
     for i in 0..a.resolution.excludes.len() {
-        excl_vecs.push(arena.string(light_cljs.compiler_data.utf8_to_utf16(a.resolution.excludes[i])))
+        excludes.push(a.resolution.excludes[i].clone())
     }
-    let rctx_k = arena.keyword(light_cljs.compiler_data.Name.new(.Some("light-cljs"), "reader-context"))
-    let refers_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "refers"))
-    let refers_v = arena.vector(move refer_vecs)
-    let excl_k = arena.keyword(light_cljs.compiler_data.Name.new(.None, "excludes"))
-    let excl_v = arena.vector(move excl_vecs)
-    let rctx_m = arena.map([refers_k, refers_v, excl_k, excl_v])
-    let env_id = arena.map([
-        locals_k, locals_m,
-        ns_k, ns_m,
-        ctx_k, ctx_v,
-        file_k, file_v,
-        line_k, line_v,
-        col_k, col_v,
-        rctx_k, rctx_m
-    ])
-    (move arena, env_id)
+    let file_str = a.resolution.source_name.clone() ?? a.ns.clone()
+    let h: u64 = 14695981039346656037u64
+    h = fnv1a_feed_str(h, a.ns)
+    h = fnv1a_feed_str(h, file_str)
+    for i in 0..req_pairs.len() {
+        h = fnv1a_feed_str(h, req_pairs[i].0)
+        h = fnv1a_feed_str(h, req_pairs[i].1)
+    }
+    h = fnv1a_feed_str(h, "#ref")
+    for i in 0..refers.len() {
+        h = fnv1a_feed_str(h, refers[i].0)
+        h = fnv1a_feed_str(h, refers[i].1)
+        h = fnv1a_feed_str(h, refers[i].2)
+    }
+    h = fnv1a_feed_str(h, "#exc")
+    for i in 0..excludes.len() {
+        h = fnv1a_feed_str(h, excludes[i])
+    }
+    let sig = if h == 0 { 1u64 } else { h }
+    a.env_static = .Some(light_cljs.macro_host.MacroEnvStatic {
+        ns: a.ns.clone()
+        file: move file_str
+        req_pairs: move req_pairs
+        refers: move refers
+        excludes: move excludes
+        sig
+    })
+}
+
+priv fn an_collect_macro_locals(a: Analyzer) -> Vec<str> {
+    if a.scopes.is_empty() { return [] }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for si in 0..a.scopes.len() {
+        for li in 0..a.scopes[si].len() {
+            let lid = a.scopes[si][li]
+            let nm = a.program.locals[an_local_idx(a, lid)].name
+            if seen.insert(nm.clone()) {
+                out.push(nm.clone())
+            }
+        }
+    }
+    out
 }
 
 priv fn an_defmacro_form(
@@ -1040,17 +1036,24 @@ priv fn an_expand_quoted_source(
                     .Err(le) => fail le.error
                 }
             }
-            let (env_arena, env_id) = an_build_macro_env(mut a, sp, .Value)
+            an_ensure_env_static(mut a)
+            let locals = an_collect_macro_locals(a)
+            let (ln, col) = an_source_line_column(mut a, sp.start) ?? (1, 1)
+            let .Some(env_st) = std.mem.replace(mut a.env_static, .None) else {
+                fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("missing macro env"), span: sp }
+            }
             let exp_res = if a.base_active {
                 if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
+                    a.env_static = .Some(move env_st)
                     a.needs_coordinator_bail = true
                     fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: sp }
                 }
                 a.entered_engine = true
-                a.macro_host.expand_macro("$m_ns/$m_name", light_cljs.ir.Program.new(), cur, env_arena, env_id)
+                a.macro_host.expand_macro_fast("$m_ns/$m_name", light_cljs.ir.Program.new(), cur, env_st, locals.view_of(), 0, ln, col)
             } else {
-                a.macro_host.expand_macro("$m_ns/$m_name", a.program, cur, env_arena, env_id)
+                a.macro_host.expand_macro_fast("$m_ns/$m_name", a.program, cur, env_st, locals.view_of(), 0, ln, col)
             }
+            a.env_static = .Some(move env_st)
             match exp_res {
                 .Ok(exp) => .Some(move exp)
                 .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $hname: $msg"), span: sp }
@@ -1142,21 +1145,51 @@ priv fn an_expand_macro(
             }
         }
         an_check_compiler_sets(mut a, call)?
-        let form = match try an_compiler_read_form(mut a, call) {
-            .Ok(f) => f
-            .Err(e) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: ${e.message}"), span: call_sp }
+        an_ensure_env_static(mut a)
+        let locals = an_collect_macro_locals(a)
+        let (ln, col) = an_source_line_column(mut a, call_sp.start) ?? (1, 1)
+        let .Some(env_st) = std.mem.replace(mut a.env_static, .None) else {
+            fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("missing macro env"), span: call_sp }
         }
-        let (env_arena, env_id) = an_build_macro_env(mut a, call_sp, context)
-        let exp_res = if a.base_active {
-            if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
-                a.needs_coordinator_bail = true
-                fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: call_sp }
+        let exp_res = if an_generated_ref(a, call) is .Some(gref) {
+            if a.base_active {
+                if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
+                    a.env_static = .Some(move env_st)
+                    a.needs_coordinator_bail = true
+                    fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: call_sp }
+                }
+                a.entered_engine = true
+                let gfs = std.mem.replace(mut a.generated_forms, [])
+                let r = a.macro_host.expand_macro_fast_at("$m_ns/$m_name", light_cljs.ir.Program.new(), gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+                a.generated_forms = move gfs
+                move r
+            } else {
+                let gfs = std.mem.replace(mut a.generated_forms, [])
+                let r = a.macro_host.expand_macro_fast_at("$m_ns/$m_name", a.program, gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+                a.generated_forms = move gfs
+                move r
             }
-            a.entered_engine = true
-            a.macro_host.expand_macro("$m_ns/$m_name", light_cljs.ir.Program.new(), form, env_arena, env_id)
         } else {
-            a.macro_host.expand_macro("$m_ns/$m_name", a.program, form, env_arena, env_id)
+            let form = match try an_compiler_read_form(mut a, call) {
+                .Ok(f) => f
+                .Err(e) => {
+                    a.env_static = .Some(move env_st)
+                    fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: ${e.message}"), span: call_sp }
+                }
+            }
+            if a.base_active {
+                if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
+                    a.env_static = .Some(move env_st)
+                    a.needs_coordinator_bail = true
+                    fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: call_sp }
+                }
+                a.entered_engine = true
+                a.macro_host.expand_macro_fast_at("$m_ns/$m_name", light_cljs.ir.Program.new(), form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+            } else {
+                a.macro_host.expand_macro_fast_at("$m_ns/$m_name", a.program, form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+            }
         }
+        a.env_static = .Some(move env_st)
         let expanded = match exp_res {
             .Ok(f) => move f
             .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: $msg"), span: call_sp }

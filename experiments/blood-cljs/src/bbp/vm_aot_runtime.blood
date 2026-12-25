@@ -318,8 +318,10 @@ pub fn aot_set_proto(mut rt: AotRuntime, mut h: bbp.vm.eval_core.VmHeap, obj: bb
     if oid >= h.objs.len() { return obj }
     if bbp.vm.value.is_null(proto) {
         h.objs[oid].proto = .None
+        h.invalidate_prop_ics()
     } else if bbp.vm.value.is_object(proto) {
         h.objs[oid].proto = .Some(bbp.vm.value.id(proto))
+        h.invalidate_prop_ics()
     } else {
         rt.exc = h.make_error_obj(h.type_err_proto, "TypeError", "Object prototype must be an Object or null")
         rt.status = AOT_STATUS_THROW

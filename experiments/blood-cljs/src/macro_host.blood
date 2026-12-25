@@ -31,6 +31,36 @@ priv fn clone_delta_op(op: MacroDeltaOp) -> MacroDeltaOp {
     }
 }
 
+pub struct MacroEnvStatic {
+    pub ns: str
+    pub file: str
+    pub req_pairs: Vec<(str, str)>
+    pub refers: Vec<(str, str, str)>
+    pub excludes: Vec<str>
+    pub sig: u64
+}
+
+priv fn unit_uses_ns_reg(unit: str) -> bool {
+    unit.contains("findNs")
+        || unit.contains("allNs")
+        || unit.contains("theNs")
+        || unit.contains("currentNs")
+        || unit.contains("readString")
+        || unit.contains("ReadString")
+        || unit.contains("TagParser")
+        || unit.contains("registerReaderNamespace")
+        || unit.contains("macroReaderFunction")
+        || unit.contains("nsResolve")
+        || unit.contains("nsPublics")
+        || unit.contains("nsInterns")
+        || unit.contains("nsMap")
+        || unit.contains("nsAliases")
+        || unit.contains("nsRefers")
+        || unit.contains("nsImports")
+        || unit.contains("inNs")
+        || unit.contains("createNs")
+}
+
 pub struct MacroHost {
     booted: bool
     vm: bbp.vm.eval_core.SessionVm
@@ -42,6 +72,9 @@ pub struct MacroHost {
     pending_macros: Map<str, str>
     pending_macro_gsp: Map<str, Vec<u8>>
     uses_classify: bool
+    uses_ns_reg: bool
+    synced_ns_reg_ns: u64
+    synced_ns_reg_globals: u64
     has_macro_redef: bool
     pub side_effect_exprs: Set<u64>
     config_entries: Map<str, str>
@@ -51,7 +84,11 @@ pub struct MacroHost {
     rt_val: bbp.vm.value.Value
     mh_val: bbp.vm.value.Value
     invoke_fn: bbp.vm.value.Value
+    set_env_base_fn: bbp.vm.value.Value
+    invoke_fast_fn: bbp.vm.value.Value
     err_fmt_fn: bbp.vm.value.Value
+    cached_env_ns: str
+    cached_env_sig: u64
     macros_oid: u32
     handles_gc_gen: u64
     synced_defs: Map<str, u64>
@@ -86,6 +123,9 @@ pub fn MacroHost.new() -> MacroHost {
         pending_macros: Map.new()
         pending_macro_gsp: Map.new()
         uses_classify: false
+        uses_ns_reg: false
+        synced_ns_reg_ns: 0
+        synced_ns_reg_globals: 0
         has_macro_redef: false
         side_effect_exprs: Set.new()
         config_entries: Map.new()
@@ -95,7 +135,11 @@ pub fn MacroHost.new() -> MacroHost {
         rt_val: bbp.vm.value.js_undefined()
         mh_val: bbp.vm.value.js_undefined()
         invoke_fn: bbp.vm.value.js_undefined()
+        set_env_base_fn: bbp.vm.value.js_undefined()
+        invoke_fast_fn: bbp.vm.value.js_undefined()
         err_fmt_fn: bbp.vm.value.js_undefined()
+        cached_env_ns: ""
+        cached_env_sig: 0
         macros_oid: 0
         handles_gc_gen: 0
         synced_defs: Map.new()
@@ -121,6 +165,8 @@ priv fn MacroHost.rebind_handles(mut mh: MacroHost) {
     mh.rt_val = rt
     mh.mh_val = mh_v
     mh.invoke_fn = mh.vm.heap.get_prop(mh_v, "invoke")
+    mh.set_env_base_fn = mh.vm.heap.get_prop(mh_v, "setEnvBase")
+    mh.invoke_fast_fn = mh.vm.heap.get_prop(mh_v, "invokeFast")
     mh.err_fmt_fn = mh.vm.heap.get_prop(mh_v, "formatErr")
     mh.macros_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "macros"))
     mh.core_kinds_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "coreKinds"))
@@ -367,6 +413,18 @@ priv fn set_prog_kind(mut mh: MacroHost, key: str, kind: str) {
     }
 }
 
+priv fn MacroHost.note_unit_ns_reg(mut mh: MacroHost, unit: str) {
+    if !mh.uses_ns_reg && unit_uses_ns_reg(unit) {
+        mh.uses_ns_reg = true
+        mh.synced_ns_reg_ns = 0
+        mh.synced_ns_reg_globals = 0
+        if !mh.uses_classify {
+            mh.uses_classify = true
+            mh.synced_expr_cursor = 0
+        }
+    }
+}
+
 pub fn MacroHost.queue_program_defs(
     mut mh: MacroHost
     prog: light_cljs.ir.Program
@@ -385,6 +443,7 @@ pub fn MacroHost.queue_program_defs(
                 let g = prog.globals[gid.index]
                 if g.name != "<entry value>" && !g.name.contains(".") {
                     let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: ei })
+                    mh.note_unit_ns_reg(unit)
                     mh.pending_units.push((move unit, false))
                 }
             }
@@ -392,6 +451,7 @@ pub fn MacroHost.queue_program_defs(
         }
         if mh.side_effect_exprs.contains(ei) && is_ready_side_effect(prog, ei) {
             let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: ei })
+            mh.note_unit_ns_reg(unit)
             mh.pending_units.push((move unit, false))
         }
     }
@@ -487,32 +547,42 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     }
     let bridge_b = std.bytes.Bytes.new()
     bridge_b.push_str(r"const r = globalThis.__lightRt; ")
-    bridge_b.push_str(r"const mh = { macros: Object.create(null), configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new WeakMap() }; ")
+    bridge_b.push_str(r"const mh = { macros: Object.create(null), configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), envBase: null, emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return') }; ")
     bridge_b.push_str(r"mh.mapFrom = function(a) { const n = a.length, o = new Array(n); for (let i = 0; i < n; i++) o[i] = mh.fromDesc(a[i]); return o; }; ")
+    bridge_b.push_str(r"mh.mapFromInPlace = function(a) { for (let i = 0, n = a.length; i < n; i++) a[i] = mh.fromDesc(a[i]); return a; }; ")
     bridge_b.push_str(r"mh.mapTo = function(a, d) { const n = a.length, o = new Array(n); for (let i = 0; i < n; i++) o[i] = mh.toDesc(a[i], d); return o; }; ")
     bridge_b.push_str(r"mh.fromDesc = function(d) { ")
+    bridge_b.push_str(r"if (d === null || typeof d !== 'object') return d; ")
     bridge_b.push_str(r"const t = d[0]; ")
     bridge_b.push_str(r"if (t === 12) { const obj = mh.fromDesc(d[2]); if (obj && typeof obj === 'object') mh.ids.set(obj, d[1]); return obj; } ")
     bridge_b.push_str(r"if (t === 0) return null; ")
     bridge_b.push_str(r"if (t === 1 || t === 2 || t === 3) return d[1]; ")
-    bridge_b.push_str(r"if (t === 4) return r.symbol(d[1], d[2]); ")
-    bridge_b.push_str(r"if (t === 5) return r.keyword(d[1], d[2]); ")
-    bridge_b.push_str(r"if (t === 6) return r.listFromArray(mh.mapFrom(d[1])); ")
-    bridge_b.push_str(r"if (t === 7) return r.vectorFromArray(mh.mapFrom(d[1])); ")
-    bridge_b.push_str(r"if (t === 8) return r.mapFromArray(mh.mapFrom(d[1])); ")
-    bridge_b.push_str(r"if (t === 9) return r.setFromArray(mh.mapFrom(d[1])); ")
-    bridge_b.push_str(r"if (t === 10) return r.core.withMeta(mh.fromDesc(d[2]), mh.fromDesc(d[1])); ")
-    bridge_b.push_str(r"if (t === 11) return r.core.rePattern(d[1]); ")
-    bridge_b.push_str(r"throw new Error('unknown macro descriptor tag: ' + t); }; ")
+    bridge_b.push_str(r"let obj, oid; ")
+    bridge_b.push_str(r"if (t === 4) { obj = r.symbol(d[1], d[2]); oid = d.length > 3 ? d[3] : undefined; } ")
+    bridge_b.push_str(r"else if (t === 5) { obj = r.keyword(d[1], d[2]); oid = d.length > 3 ? d[3] : undefined; } ")
+    bridge_b.push_str(r"else if (t === 6) { obj = r.listFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } ")
+    bridge_b.push_str(r"else if (t === 7) { obj = r.vectorFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } ")
+    bridge_b.push_str(r"else if (t === 8) { obj = r.mapFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } ")
+    bridge_b.push_str(r"else if (t === 9) { obj = r.setFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } ")
+    bridge_b.push_str(r"else if (t === 10) { obj = r.core.withMeta(mh.fromDesc(d[2]), mh.fromDesc(d[1])); oid = d.length > 3 ? d[3] : undefined; } ")
+    bridge_b.push_str(r"else if (t === 11) { obj = r.core.rePattern(d[1]); oid = d.length > 2 ? d[2] : undefined; } ")
+    bridge_b.push_str(r"else throw new Error('unknown macro descriptor tag: ' + t); ")
+    bridge_b.push_str(r"if (oid !== undefined && obj && typeof obj === 'object') mh.ids.set(obj, oid); ")
+    bridge_b.push_str(r"return obj; }; ")
     bridge_b.push_str(r"mh.toDesc = function(v, depth) { ")
     bridge_b.push_str(r"if (depth > 256) throw new Error('macro output nesting limit exceeded'); ")
-    bridge_b.push_str(r"if (v == null) return [0]; ")
+    bridge_b.push_str(r"if (v == null) return null; ")
     bridge_b.push_str(r"const tv = typeof v; ")
-    bridge_b.push_str(r"if (tv === 'boolean') return [1, v]; ")
-    bridge_b.push_str(r"if (tv === 'number') return [2, v]; ")
-    bridge_b.push_str(r"if (tv === 'string') return [3, v]; ")
-    bridge_b.push_str(r"const oid = (tv === 'object') ? mh.ids.get(v) : undefined; ")
-    bridge_b.push_str(r"if (v instanceof RegExp) { const re = [11, v.source]; return oid !== undefined ? [12, oid, re] : re; } ")
+    bridge_b.push_str(r"if (tv === 'boolean' || tv === 'number' || tv === 'string') return v; ")
+    bridge_b.push_str(r"const oid = (tv === 'object' && mh.ids.size > 0) ? mh.ids.get(v) : undefined; ")
+    bridge_b.push_str(r"if (v instanceof RegExp) return oid !== undefined ? [11, v.source, oid] : [11, v.source]; ")
+    bridge_b.push_str(r"const k = v.cljs$$lang$$kind$$$$LKEY; ")
+    bridge_b.push_str(r"if (k === 20 && v.fqn$$LKEY !== undefined) return oid !== undefined ? [5, v.ns$$LKEY, v.name$$LKEY, oid] : [5, v.ns$$LKEY, v.name$$LKEY]; ")
+    bridge_b.push_str(r"if (k === 21 && v.str$$LKEY !== undefined) { let inner = [4, v.ns$$LKEY, v.name$$LKEY]; const m = v.meta$$LKEY; if (m != null) inner = [10, mh.toDesc(m, depth + 1), inner]; if (oid !== undefined) inner.push(oid); return inner; } ")
+    bridge_b.push_str(r"if (k === 13 && v.cell$$LKEY === 'list') { let inner = [6, []]; const m = v.meta$$LKEY; if (m != null) inner = [10, mh.toDesc(m, depth + 1), inner]; if (oid !== undefined) inner.push(oid); return inner; } ")
+    bridge_b.push_str(r"if (k === 12 && v.cell$$LKEY === 'list') { let cur = v; const out = []; while (cur != null && cur.cljs$$lang$$kind$$$$LKEY === 12 && cur.cell$$LKEY === 'list') { out.push(mh.toDesc(cur.first$$LKEY, depth + 1)); cur = cur.rest$$LKEY; } if (cur == null || (cur.cljs$$lang$$kind$$$$LKEY === 13 && cur.cell$$LKEY === 'list')) { let inner = [6, out]; const m = v.meta$$LKEY; if (m != null) inner = [10, mh.toDesc(m, depth + 1), inner]; if (oid !== undefined) inner.push(oid); return inner; } } ")
+    bridge_b.push_str(r"if (k === 1 && v.tail$$LKEY !== undefined && v.cnt$$LKEY <= 32 && v.tail$$LKEY.length === v.cnt$$LKEY) { const t = v.tail$$LKEY, tn = t.length, out = new Array(tn); for (let i = 0; i < tn; i++) out[i] = mh.toDesc(t[i], depth + 1); let inner = [7, out]; const m = v.meta$$LKEY; if (m != null) inner = [10, mh.toDesc(m, depth + 1), inner]; if (oid !== undefined) inner.push(oid); return inner; } ")
+    bridge_b.push_str(r"if (k === 28 && v.arr$$LKEY !== undefined && !v.slots$$LKEY) { const a = v.arr$$LKEY, an = a.length, flat = new Array(an); for (let i = 0; i < an; i++) flat[i] = mh.toDesc(a[i], depth + 1); let inner = [8, flat]; const m = v.meta$$LKEY; if (m != null) inner = [10, mh.toDesc(m, depth + 1), inner]; if (oid !== undefined) inner.push(oid); return inner; } ")
     bridge_b.push_str(r"const info = r.inspect(v); ")
     bridge_b.push_str(r"if (!info) throw new Error('unsupported macro result: ' + String(v)); ")
     bridge_b.push_str(r"let inner; ")
@@ -524,16 +594,41 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"else if (info.kind === 'set') inner = [9, mh.mapTo(info.items, depth + 1)]; ")
     bridge_b.push_str(r"else throw new Error('unsupported macro result kind: ' + info.kind); ")
     bridge_b.push_str(r"if (info.kind !== 'keyword') { const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1), inner]; } ")
-    bridge_b.push_str(r"return oid !== undefined ? [12, oid, inner] : inner; }; ")
+    bridge_b.push_str(r"if (oid !== undefined) inner.push(oid); ")
+    bridge_b.push_str(r"return inner; }; ")
+    bridge_b.push_str(r"mh.setEnvBase = function(nsName, fileStr, reqFlat, refersFlat, excludesArr) { ")
+    bridge_b.push_str(r"const reqPairs = new Array(reqFlat.length); for (let i = 0; i < reqFlat.length; i += 2) { reqPairs[i] = r.symbol(null, reqFlat[i]); reqPairs[i + 1] = r.symbol(null, reqFlat[i + 1]); } ")
+    bridge_b.push_str(r"const nsMap = r.mapFromArray([mh.kwName, r.symbol(null, nsName), mh.kwReqs, r.mapFromArray(reqPairs)]); ")
+    bridge_b.push_str(r"const refN = (refersFlat.length / 3) | 0; const refVecs = new Array(refN); for (let i = 0; i < refN; i++) { const o = i * 3; refVecs[i] = r.vectorFromArray([refersFlat[o], refersFlat[o + 1], refersFlat[o + 2]]); } ")
+    bridge_b.push_str(r"const rctxMap = r.mapFromArray([mh.kwRefers, r.vectorFromArray(refVecs), mh.kwExcl, r.vectorFromArray(excludesArr)]); ")
+    bridge_b.push_str(r"mh.envBase = { ns: nsMap, file: fileStr, rctx: rctxMap }; return null; }; ")
+    bridge_b.push_str(r"mh.invokeFast = function(key, formDesc, localsArr, ctxTag, line, col) { ")
+    bridge_b.push_str(r"const f = mh.macros[key]; if (!f) throw new Error('missing macro: ' + key); ")
+    bridge_b.push_str(r"mh.ids.clear(); ")
+    bridge_b.push_str(r"try { ")
+    bridge_b.push_str(r"let localsMap = mh.emptyMap; ")
+    bridge_b.push_str(r"if (localsArr !== null) { const ln = localsArr.length; const lp = new Array(ln * 2); for (let i = 0; i < ln; i++) { const sym = r.symbol(null, localsArr[i]); lp[i * 2] = sym; lp[i * 2 + 1] = r.mapFromArray([mh.kwName, sym]); } localsMap = r.mapFromArray(lp); } ")
+    bridge_b.push_str(r"const ctxKw = ctxTag === 0 ? mh.kwExpr : (ctxTag === 1 ? mh.kwStmt : mh.kwRet); ")
+    bridge_b.push_str(r"const eb = mh.envBase; ")
+    bridge_b.push_str(r"const envVal = r.mapFromArray([mh.kwLocals, localsMap, mh.kwNs, eb.ns, mh.kwCtx, ctxKw, mh.kwFile, eb.file, mh.kwLine, line, mh.kwCol, col, mh.kwRctx, eb.rctx]); ")
+    bridge_b.push_str(r"let formVal, items; ")
+    bridge_b.push_str(r"if (Array.isArray(formDesc) && formDesc[0] === 6) { items = mh.mapFromInPlace(formDesc[1]); formVal = r.listFromArray(items); if (formDesc.length > 2) mh.ids.set(formVal, formDesc[2]); } ")
+    bridge_b.push_str(r"else { formVal = mh.fromDesc(formDesc); items = r.inspect(formVal).items; } ")
+    bridge_b.push_str(r"const args = new Array(items.length < 1 ? 2 : items.length + 1); args[0] = formVal; args[1] = envVal; for (let i = 1; i < items.length; i++) args[i + 1] = items[i]; ")
+    bridge_b.push_str(r"const out = f.apply(null, args); ")
+    bridge_b.push_str(r"return mh.toDesc(out, 0); ")
+    bridge_b.push_str(r"} finally { mh.ids.clear(); } }; ")
     bridge_b.push_str(r"mh.invoke = function(key, formDesc, envDesc) { ")
     bridge_b.push_str(r"const f = mh.macros[key]; if (!f) throw new Error('missing macro: ' + key); ")
-    bridge_b.push_str(r"mh.ids = new WeakMap(); ")
+    bridge_b.push_str(r"mh.ids.clear(); ")
+    bridge_b.push_str(r"try { ")
     bridge_b.push_str(r"const formVal = mh.fromDesc(formDesc); ")
     bridge_b.push_str(r"const envVal = mh.fromDesc(envDesc); ")
     bridge_b.push_str(r"const items = r.inspect(formVal).items; ")
     bridge_b.push_str(r"const args = [formVal, envVal]; for (let i = 1; i < items.length; i++) args.push(items[i]); ")
     bridge_b.push_str(r"const out = f.apply(null, args); ")
-    bridge_b.push_str(r"return mh.toDesc(out, 0); }; ")
+    bridge_b.push_str(r"return mh.toDesc(out, 0); ")
+    bridge_b.push_str(r"} finally { mh.ids.clear(); } }; ")
     bridge_b.push_str(r"mh.formatErr = function(e) { return (r.compilerExceptionMessage && r.compilerExceptionMessage(e)) || String(e); }; ")
     bridge_b.push_str(r"globalThis.__lightMacroHost = mh; ")
     bridge_b.push_str(r"globalThis.lightCljsBuild = Object.freeze({ ")
@@ -686,6 +781,11 @@ pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapsho
     mh.macro_dep_ns.clear()
     mh.resource_files.clear()
     mh.uses_classify = false
+    mh.uses_ns_reg = false
+    mh.synced_ns_reg_ns = 0
+    mh.synced_ns_reg_globals = 0
+    mh.cached_env_ns = ""
+    mh.cached_env_sig = 0
     mh.has_macro_redef = false
     mh.macro_dep_ns_count = 0
     mh.macro_dep_rc_count = 0
@@ -720,8 +820,8 @@ priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.F
 
 pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v4", rt_src, "bridge-v4")
-    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v4", key))
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v6", rt_src, "bridge-v6")
+    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v6", key))
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             if !bytes.is_empty() {
@@ -747,8 +847,8 @@ pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs {
 
 pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v4", rt_src, "bridge-v4")
-    if bbp.vm.runtime_cache.load_cached_image("mh-v4", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v6", rt_src, "bridge-v6")
+    if bbp.vm.runtime_cache.load_cached_image("mh-v6", key) is .Some(bytes) {
         if MacroHost.from_bbps_bytes(bytes) is .Ok(mh) {
             return .Ok(move mh)
         }
@@ -757,7 +857,7 @@ pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, st
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
         let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v4", key, img)
+        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v6", key, img)
     }
     .Ok(finalize_macro_host(move vm))
 }
@@ -808,6 +908,11 @@ pub fn MacroHost.fork_worker(mh: MacroHost) -> Result<MacroHost, str> {
         }
     }
     child.uses_classify = mh.uses_classify
+    child.uses_ns_reg = mh.uses_ns_reg
+    child.synced_ns_reg_ns = mh.synced_ns_reg_ns
+    child.synced_ns_reg_globals = mh.synced_ns_reg_globals
+    child.cached_env_ns = mh.cached_env_ns.clone()
+    child.cached_env_sig = mh.cached_env_sig
     child.has_macro_redef = mh.has_macro_redef
     let se_keys = mh.side_effect_exprs.items_view()
     for i in 0..se_keys.len() { let _ = child.side_effect_exprs.insert(se_keys[i]) }
@@ -931,64 +1036,85 @@ pub fn datum_to_vm_desc(
     track_ids: bool
 ) -> bbp.vm.value.Value {
     let entry = arena.entries[id.index]
+    let attach_oid = track_ids && entry.metadata.is_none()
+    let oid_val = bbp.vm.value.number(id.index.to_f64())
     let trackable = false
     let inner = match entry.kind {
-        .Nil => push_arr(mut h, [bbp.vm.value.number(0.0f64)])
-        .Boolean(b) => push_arr(mut h, [bbp.vm.value.number(1.0f64), bbp.vm.value.boolean(b)])
-        .Integer(n) => push_arr(mut h, [bbp.vm.value.number(2.0f64), bbp.vm.value.number(n.to_f64())])
-        .Double(x) => push_arr(mut h, [bbp.vm.value.number(2.0f64), bbp.vm.value.number(x)])
+        .Nil => bbp.vm.value.js_null()
+        .Boolean(b) => bbp.vm.value.boolean(b)
+        .Integer(n) => bbp.vm.value.number(n.to_f64())
+        .Double(x) => bbp.vm.value.number(x)
         .Ratio { numerator, denominator } => {
-            let v = numerator.to_f64() / denominator.to_f64()
-            push_arr(mut h, [bbp.vm.value.number(2.0f64), bbp.vm.value.number(v)])
+            bbp.vm.value.number(numerator.to_f64() / denominator.to_f64())
         }
         .Character(c) => {
             let ch: [u16] = [c]
-            let sv = h.intern_u16(ch)
-            push_arr(mut h, [bbp.vm.value.number(3.0f64), sv])
+            h.intern_u16(ch)
         }
-        .String(u) => {
-            let sv = h.intern_u16(u)
-            push_arr(mut h, [bbp.vm.value.number(3.0f64), sv])
-        }
+        .String(u) => h.intern_u16(u)
         .Symbol(n) => {
             trackable = true
             let ns_v = opt_u16_to_vm(mut h, n.ns)
             let nm_v = h.intern_u16(n.name)
-            push_arr(mut h, [bbp.vm.value.number(4.0f64), ns_v, nm_v])
+            if attach_oid {
+                push_arr(mut h, [bbp.vm.value.number(4.0f64), ns_v, nm_v, oid_val])
+            } else {
+                push_arr(mut h, [bbp.vm.value.number(4.0f64), ns_v, nm_v])
+            }
         }
         .Keyword(n) => {
             trackable = true
             let ns_v = opt_u16_to_vm(mut h, n.ns)
             let nm_v = h.intern_u16(n.name)
-            push_arr(mut h, [bbp.vm.value.number(5.0f64), ns_v, nm_v])
+            if attach_oid {
+                push_arr(mut h, [bbp.vm.value.number(5.0f64), ns_v, nm_v, oid_val])
+            } else {
+                push_arr(mut h, [bbp.vm.value.number(5.0f64), ns_v, nm_v])
+            }
         }
         .List(cs) => {
             trackable = true
             let items: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
             for i in 0..cs.len() { items.push(datum_to_vm_desc(mut h, arena, cs[i], track_ids)) }
             let av = push_arr(mut h, move items)
-            push_arr(mut h, [bbp.vm.value.number(6.0f64), av])
+            if attach_oid {
+                push_arr(mut h, [bbp.vm.value.number(6.0f64), av, oid_val])
+            } else {
+                push_arr(mut h, [bbp.vm.value.number(6.0f64), av])
+            }
         }
         .Vector(cs) => {
             trackable = true
             let items: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
             for i in 0..cs.len() { items.push(datum_to_vm_desc(mut h, arena, cs[i], track_ids)) }
             let av = push_arr(mut h, move items)
-            push_arr(mut h, [bbp.vm.value.number(7.0f64), av])
+            if attach_oid {
+                push_arr(mut h, [bbp.vm.value.number(7.0f64), av, oid_val])
+            } else {
+                push_arr(mut h, [bbp.vm.value.number(7.0f64), av])
+            }
         }
         .Map(cs) => {
             trackable = true
             let items: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
             for i in 0..cs.len() { items.push(datum_to_vm_desc(mut h, arena, cs[i], track_ids)) }
             let av = push_arr(mut h, move items)
-            push_arr(mut h, [bbp.vm.value.number(8.0f64), av])
+            if attach_oid {
+                push_arr(mut h, [bbp.vm.value.number(8.0f64), av, oid_val])
+            } else {
+                push_arr(mut h, [bbp.vm.value.number(8.0f64), av])
+            }
         }
         .Set(cs) => {
             trackable = true
             let items: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
             for i in 0..cs.len() { items.push(datum_to_vm_desc(mut h, arena, cs[i], track_ids)) }
             let av = push_arr(mut h, move items)
-            push_arr(mut h, [bbp.vm.value.number(9.0f64), av])
+            if attach_oid {
+                push_arr(mut h, [bbp.vm.value.number(9.0f64), av, oid_val])
+            } else {
+                push_arr(mut h, [bbp.vm.value.number(9.0f64), av])
+            }
         }
         .CompilerLiteral { kind, payload } => match kind {
             .Regex => {
@@ -997,22 +1123,25 @@ pub fn datum_to_vm_desc(
                     .String(u) => h.intern_u16(u)
                     _ => h.intern_str("")
                 }
-                push_arr(mut h, [bbp.vm.value.number(11.0f64), ps])
+                if attach_oid {
+                    push_arr(mut h, [bbp.vm.value.number(11.0f64), ps, oid_val])
+                } else {
+                    push_arr(mut h, [bbp.vm.value.number(11.0f64), ps])
+                }
             }
             _ => datum_to_vm_desc(mut h, arena, payload, track_ids)
         }
     }
-    let wrapped = match entry.metadata {
+    match entry.metadata {
         .Some(mid) => {
             let mv = datum_to_vm_desc(mut h, arena, mid, track_ids)
-            push_arr(mut h, [bbp.vm.value.number(10.0f64), mv, inner])
+            if track_ids && trackable {
+                push_arr(mut h, [bbp.vm.value.number(10.0f64), mv, inner, oid_val])
+            } else {
+                push_arr(mut h, [bbp.vm.value.number(10.0f64), mv, inner])
+            }
         }
         .None => inner
-    }
-    if track_ids && trackable {
-        push_arr(mut h, [bbp.vm.value.number(12.0f64), bbp.vm.value.number(id.index.to_f64()), wrapped])
-    } else {
-        wrapped
     }
 }
 
@@ -1033,12 +1162,41 @@ priv fn vm_opt_u16(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> Option<
     .None
 }
 
+priv fn set_orig_id(mut orig_ids: Vec<u64>, did_idx: u64, oid: u64) {
+    if did_idx >= orig_ids.len() {
+        let need = did_idx + 1 - orig_ids.len()
+        orig_ids.reserve(need)
+        while orig_ids.len() <= did_idx {
+            orig_ids.push(std.u64.MAX)
+        }
+    }
+    orig_ids[did_idx] = oid
+}
+
 pub fn vm_desc_to_datum(
     h: bbp.vm.eval_core.VmHeap
     v: bbp.vm.value.Value
     mut arena: light_cljs.compiler_data.DatumArena
-    mut orig_map: Map<u64, u64>
+    mut orig_ids: Vec<u64>
 ) -> Result<light_cljs.compiler_data.DatumId, str> {
+    if bbp.vm.value.is_null(v) || bbp.vm.value.is_undefined(v) {
+        return .Ok(arena.nil())
+    }
+    if bbp.vm.value.is_bool(v) {
+        return .Ok(arena.boolean(bbp.vm.value.flag(v)))
+    }
+    if bbp.vm.value.is_number(v) {
+        let x = bbp.vm.value.num(v)
+        let neg_zero = x == 0.0f64 && (x.to_bits() >> 63) == 1
+        if bbp.rt.math.is_finite(x) && bbp.rt.math.trunc_f64(x) == x && !neg_zero
+            && x >= -9007199254740991.0f64 && x <= 9007199254740991.0f64 {
+            return .Ok(arena.integer(x.to_i64()))
+        }
+        return .Ok(arena.double(x))
+    }
+    if bbp.vm.value.is_string(v) {
+        return .Ok(arena.string(h.str_u16_vec(v)))
+    }
     let .Some(n) = vm_arr_len(h, v) else {
         return .Err("invalid macro descriptor (expected array)")
     }
@@ -1047,8 +1205,8 @@ pub fn vm_desc_to_datum(
     if tag == 12 {
         if n < 3 { return .Err("truncated tracked descriptor") }
         let oid = bbp.vm.value.num(vm_arr_at(h, v, 1)).to_u64()
-        let inner_id = vm_desc_to_datum(h, vm_arr_at(h, v, 2), mut arena, mut orig_map)?
-        orig_map.insert(inner_id.index, oid)
+        let inner_id = vm_desc_to_datum(h, vm_arr_at(h, v, 2), mut arena, mut orig_ids)?
+        set_orig_id(mut orig_ids, inner_id.index, oid)
         return .Ok(inner_id)
     }
     if tag == 0 { return .Ok(arena.nil()) }
@@ -1075,7 +1233,11 @@ pub fn vm_desc_to_datum(
         let ns_opt = vm_opt_u16(h, vm_arr_at(h, v, 1))
         let nm = h.str_u16_vec(vm_arr_at(h, v, 2))
         let name = light_cljs.compiler_data.Name.from_utf16(move ns_opt, move nm)
-        return .Ok(if tag == 4 { arena.symbol(move name) } else { arena.keyword(move name) })
+        let res_id = if tag == 4 { arena.symbol(move name) } else { arena.keyword(move name) }
+        if n >= 4 {
+            set_orig_id(mut orig_ids, res_id.index, bbp.vm.value.num(vm_arr_at(h, v, 3)).to_u64())
+        }
+        return .Ok(res_id)
     }
     if tag >= 6 && tag <= 9 {
         if n < 2 { return .Err("truncated collection descriptor") }
@@ -1085,10 +1247,10 @@ pub fn vm_desc_to_datum(
         }
         let items: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(cn)
         for i in 0..cn {
-            let child = vm_desc_to_datum(h, vm_arr_at(h, cv, i), mut arena, mut orig_map)?
+            let child = vm_desc_to_datum(h, vm_arr_at(h, cv, i), mut arena, mut orig_ids)?
             items.push(child)
         }
-        return .Ok(if tag == 6 {
+        let res_id = if tag == 6 {
             arena.list(move items)
         } else if tag == 7 {
             arena.vector(move items)
@@ -1096,18 +1258,30 @@ pub fn vm_desc_to_datum(
             arena.map(move items)
         } else {
             arena.set(move items)
-        })
+        }
+        if n >= 3 {
+            set_orig_id(mut orig_ids, res_id.index, bbp.vm.value.num(vm_arr_at(h, v, 2)).to_u64())
+        }
+        return .Ok(res_id)
     }
     if tag == 10 {
         if n < 3 { return .Err("truncated metadata descriptor") }
-        let meta_id = vm_desc_to_datum(h, vm_arr_at(h, v, 1), mut arena, mut orig_map)?
-        let inner_id = vm_desc_to_datum(h, vm_arr_at(h, v, 2), mut arena, mut orig_map)?
-        return .Ok(arena.with_meta(inner_id, meta_id) ?? inner_id)
+        let meta_id = vm_desc_to_datum(h, vm_arr_at(h, v, 1), mut arena, mut orig_ids)?
+        let inner_id = vm_desc_to_datum(h, vm_arr_at(h, v, 2), mut arena, mut orig_ids)?
+        let res_id = arena.with_meta(inner_id, meta_id) ?? inner_id
+        if n >= 4 {
+            set_orig_id(mut orig_ids, res_id.index, bbp.vm.value.num(vm_arr_at(h, v, 3)).to_u64())
+        }
+        return .Ok(res_id)
     }
     if tag == 11 {
         if n < 2 { return .Err("truncated regex descriptor") }
         let p = arena.string(h.str_u16_vec(vm_arr_at(h, v, 1)))
-        return .Ok(arena.compiler_literal(.Regex, p))
+        let res_id = arena.compiler_literal(.Regex, p)
+        if n >= 3 {
+            set_orig_id(mut orig_ids, res_id.index, bbp.vm.value.num(vm_arr_at(h, v, 2)).to_u64())
+        }
+        return .Ok(res_id)
     }
     .Err("unknown macro descriptor tag: $tag")
 }
@@ -1184,109 +1358,148 @@ priv fn MacroHost.recompute_macro_dep_ns(mut mh: MacroHost, prog: light_cljs.ir.
     }
 }
 
+priv fn MacroHost.sync_ns_registration(
+    mut mh: MacroHost
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    booted_eval: bool
+) -> Result<(), str> {
+    if !mh.uses_ns_reg { return .Ok(()) }
+    if prog.namespaces.len() == mh.synced_ns_reg_ns && prog.globals.len() == mh.synced_ns_reg_globals {
+        return .Ok(())
+    }
+    let empty_reg: [str; 0] = []
+    let reg = light_cljs.emitter.emit_namespace_registration(prog, manifest, false, empty_reg)
+    if !reg.is_empty() {
+        let unit = "(__lightInteractiveRuntime) => { const rt = __lightInteractiveRuntime;\n${reg}return null; }"
+        if booted_eval {
+            mh.ensure_handles()
+            let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+            if res.status != .Returned {
+                return .Err(format_vm_err(mut mh, res, "macro namespace sync fault"))
+            }
+            if mh.record_deltas {
+                mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
+            }
+        } else {
+            mh.pending_units.push((unit.clone(), true))
+            if mh.record_deltas {
+                mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
+            }
+        }
+    }
+    mh.synced_ns_reg_ns = prog.namespaces.len()
+    mh.synced_ns_reg_globals = prog.globals.len()
+    .Ok(())
+}
+
 pub fn MacroHost.sync_definitions(mut mh: MacroHost, prog: light_cljs.ir.Program) -> Result<(), str> {
     mh.flush_pending_units()?
     let .Some(manifest) = mh.manifest else { return .Err("macro host not booted") }
     let .Some(terse) = mh.terse else { return .Err("macro host not booted") }
-    if prog.exprs.is_empty() { return .Ok(()) }
-    mh.recompute_macro_dep_ns(prog)
-    let start: u64 = if mh.synced_expr_cursor <= prog.exprs.len() { mh.synced_expr_cursor } else { 0 }
-    for ei in start..prog.exprs.len() {
-        let is_ch = prog.exprs[ei].compile_half
-        let kind_tag: u8 = 0
-        let sync_gid: Option<light_cljs.ir.GlobalId> = match prog.exprs[ei].kind {
-            .Def { global, init: .Some(init_id), .. } => {
-                if mh.uses_classify {
-                    kind_tag = if expr_is_function(prog, init_id) { 2 } else { 1 }
-                }
-                .Some(global)
-            }
-            .Def { global, init: .None, .. } => {
-                if mh.uses_classify && global.index < prog.globals.len() {
-                    let g0 = prog.globals[global.index]
-                    if g0.name != "<entry value>" && !g0.name.contains(".") {
-                        let k0 = "${g0.ns}/${g0.name}"
-                        if !mh.synced_defs.contains(k0) {
-                            set_prog_kind(mut mh, k0, "var")
-                        }
+    if !prog.exprs.is_empty() {
+        mh.recompute_macro_dep_ns(prog)
+        let start: u64 = if mh.synced_expr_cursor <= prog.exprs.len() { mh.synced_expr_cursor } else { 0 }
+        for ei in start..prog.exprs.len() {
+            let is_ch = prog.exprs[ei].compile_half
+            let kind_tag: u8 = 0
+            let sync_gid: Option<light_cljs.ir.GlobalId> = match prog.exprs[ei].kind {
+                .Def { global, init: .Some(init_id), .. } => {
+                    if mh.uses_classify {
+                        kind_tag = if expr_is_function(prog, init_id) { 2 } else { 1 }
                     }
+                    .Some(global)
                 }
-                .None
-            }
-            .DefType { global, .. } => {
-                kind_tag = 1
-                .Some(global)
-            }
-            .DefProtocol { global, methods, .. } => {
-                kind_tag = 3
-                if mh.uses_classify {
-                    for mi in 0..methods.len() {
-                        let mgid = methods[mi].global
-                        if mgid.index < prog.globals.len() {
-                            let mg = prog.globals[mgid.index]
-                            if mg.name != "<entry value>" && !mg.name.contains(".") {
-                                set_prog_kind(mut mh, "${mg.ns}/${mg.name}", "fn-var")
+                .Def { global, init: .None, .. } => {
+                    if mh.uses_classify && global.index < prog.globals.len() {
+                        let g0 = prog.globals[global.index]
+                        if g0.name != "<entry value>" && !g0.name.contains(".") {
+                            let k0 = "${g0.ns}/${g0.name}"
+                            if !mh.synced_defs.contains(k0) {
+                                set_prog_kind(mut mh, k0, "var")
                             }
                         }
                     }
+                    .None
                 }
-                .Some(global)
+                .DefType { global, .. } => {
+                    kind_tag = 1
+                    .Some(global)
+                }
+                .DefProtocol { global, methods, .. } => {
+                    kind_tag = 3
+                    if mh.uses_classify {
+                        for mi in 0..methods.len() {
+                            let mgid = methods[mi].global
+                            if mgid.index < prog.globals.len() {
+                                let mg = prog.globals[mgid.index]
+                                if mg.name != "<entry value>" && !mg.name.contains(".") {
+                                    set_prog_kind(mut mh, "${mg.ns}/${mg.name}", "fn-var")
+                                }
+                            }
+                        }
+                    }
+                    .Some(global)
+                }
+                _ => .None
             }
-            _ => .None
-        }
-        if sync_gid is .Some(gid) {
-            if gid.index >= prog.globals.len() { continue }
-            let g = prog.globals[gid.index]
-            if g.name == "<entry value>" || g.name.contains(".") { continue }
-            if !mh.uses_classify && !is_ch && !mh.macro_dep_ns.contains(g.ns) {
-                continue
-            }
-            let key = "${g.ns}/${g.name}"
-            if mh.uses_classify {
-                let kstr: str = if kind_tag == 2 { "fn-var" } else { "var" }
-                set_prog_kind(mut mh, key, kstr)
-                if !is_ch && !mh.macro_dep_ns.contains(g.ns) {
+            if sync_gid is .Some(gid) {
+                if gid.index >= prog.globals.len() { continue }
+                let g = prog.globals[gid.index]
+                if g.name == "<entry value>" || g.name.contains(".") { continue }
+                if !mh.uses_classify && !is_ch && !mh.macro_dep_ns.contains(g.ns) {
                     continue
                 }
+                let key = "${g.ns}/${g.name}"
+                if mh.uses_classify {
+                    let kstr: str = if kind_tag == 2 { "fn-var" } else { "var" }
+                    set_prog_kind(mut mh, key, kstr)
+                    if !is_ch && !mh.macro_dep_ns.contains(g.ns) {
+                        continue
+                    }
+                }
+                if mh.synced_defs.lookup(key) is .Some(prev_ei) {
+                    if prev_ei == ei { continue }
+                }
+                let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
+                mh.note_unit_ns_reg(unit)
+                let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+                if res.status != .Returned {
+                    return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+                }
+                if mh.record_deltas {
+                    mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
+                }
+                mh.synced_defs.insert(move key, ei)
+                continue
             }
-            if mh.synced_defs.lookup(key) is .Some(prev_ei) {
-                if prev_ei == ei { continue }
+            if mh.side_effect_exprs.contains(ei) && is_ready_side_effect(prog, ei) {
+                let si = prog.exprs[ei].source_index
+                let need_se = is_ch || if si < prog.namespaces.len() {
+                    mh.macro_dep_ns.contains(prog.namespaces[si])
+                } else {
+                    true
+                }
+                if !need_se { continue }
+                let key = "__top__:$ei"
+                if mh.synced_defs.contains(key) { continue }
+                let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
+                mh.note_unit_ns_reg(unit)
+                let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+                if res.status != .Returned {
+                    return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+                }
+                if mh.record_deltas {
+                    mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
+                }
+                if mh.uses_classify {
+                    record_do_kinds(mut mh, prog, ei)
+                }
+                mh.synced_defs.insert(move key, ei)
             }
-            let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
-            let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
-            if res.status != .Returned {
-                return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
-            }
-            if mh.record_deltas {
-                mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
-            }
-            mh.synced_defs.insert(move key, ei)
-            continue
-        }
-        if mh.side_effect_exprs.contains(ei) && is_ready_side_effect(prog, ei) {
-            let si = prog.exprs[ei].source_index
-            let need_se = is_ch || if si < prog.namespaces.len() {
-                mh.macro_dep_ns.contains(prog.namespaces[si])
-            } else {
-                true
-            }
-            if !need_se { continue }
-            let key = "__top__:$ei"
-            if mh.synced_defs.contains(key) { continue }
-            let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
-            let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
-            if res.status != .Returned {
-                return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
-            }
-            if mh.record_deltas {
-                mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
-            }
-            if mh.uses_classify {
-                record_do_kinds(mut mh, prog, ei)
-            }
-            mh.synced_defs.insert(move key, ei)
         }
     }
+    mh.sync_ns_registration(prog, manifest, true)?
     mh.synced_expr_cursor = prog.exprs.len()
     .Ok(())
 }
@@ -1304,101 +1517,105 @@ pub fn MacroHost.sync_definitions_delta(mut mh: MacroHost, prog: light_cljs.ir.P
             mh.pending_units[i].1 = true
         }
     }
-    if prog.exprs.is_empty() { return .Ok(()) }
     let .Some(manifest) = mh.manifest else { return .Err("macro host assets unavailable") }
     let .Some(terse) = mh.terse else { return .Err("macro host assets unavailable") }
-    mh.recompute_macro_dep_ns(prog)
-    let start: u64 = if mh.synced_expr_cursor <= prog.exprs.len() { mh.synced_expr_cursor } else { 0 }
-    for ei in start..prog.exprs.len() {
-        let is_ch = prog.exprs[ei].compile_half
-        let kind_tag: u8 = 0
-        let sync_gid: Option<light_cljs.ir.GlobalId> = match prog.exprs[ei].kind {
-            .Def { global, init: .Some(init_id), .. } => {
-                if mh.uses_classify {
-                    kind_tag = if expr_is_function(prog, init_id) { 2 } else { 1 }
-                }
-                .Some(global)
-            }
-            .Def { global, init: .None, .. } => {
-                if mh.uses_classify && global.index < prog.globals.len() {
-                    let g0 = prog.globals[global.index]
-                    if g0.name != "<entry value>" && !g0.name.contains(".") {
-                        let k0 = "${g0.ns}/${g0.name}"
-                        if !mh.synced_defs.contains(k0) {
-                            set_prog_kind(mut mh, k0, "var")
-                        }
+    if !prog.exprs.is_empty() {
+        mh.recompute_macro_dep_ns(prog)
+        let start: u64 = if mh.synced_expr_cursor <= prog.exprs.len() { mh.synced_expr_cursor } else { 0 }
+        for ei in start..prog.exprs.len() {
+            let is_ch = prog.exprs[ei].compile_half
+            let kind_tag: u8 = 0
+            let sync_gid: Option<light_cljs.ir.GlobalId> = match prog.exprs[ei].kind {
+                .Def { global, init: .Some(init_id), .. } => {
+                    if mh.uses_classify {
+                        kind_tag = if expr_is_function(prog, init_id) { 2 } else { 1 }
                     }
+                    .Some(global)
                 }
-                .None
-            }
-            .DefType { global, .. } => {
-                kind_tag = 1
-                .Some(global)
-            }
-            .DefProtocol { global, methods, .. } => {
-                kind_tag = 3
-                if mh.uses_classify {
-                    for mi in 0..methods.len() {
-                        let mgid = methods[mi].global
-                        if mgid.index < prog.globals.len() {
-                            let mg = prog.globals[mgid.index]
-                            if mg.name != "<entry value>" && !mg.name.contains(".") {
-                                set_prog_kind(mut mh, "${mg.ns}/${mg.name}", "fn-var")
+                .Def { global, init: .None, .. } => {
+                    if mh.uses_classify && global.index < prog.globals.len() {
+                        let g0 = prog.globals[global.index]
+                        if g0.name != "<entry value>" && !g0.name.contains(".") {
+                            let k0 = "${g0.ns}/${g0.name}"
+                            if !mh.synced_defs.contains(k0) {
+                                set_prog_kind(mut mh, k0, "var")
                             }
                         }
                     }
+                    .None
                 }
-                .Some(global)
+                .DefType { global, .. } => {
+                    kind_tag = 1
+                    .Some(global)
+                }
+                .DefProtocol { global, methods, .. } => {
+                    kind_tag = 3
+                    if mh.uses_classify {
+                        for mi in 0..methods.len() {
+                            let mgid = methods[mi].global
+                            if mgid.index < prog.globals.len() {
+                                let mg = prog.globals[mgid.index]
+                                if mg.name != "<entry value>" && !mg.name.contains(".") {
+                                    set_prog_kind(mut mh, "${mg.ns}/${mg.name}", "fn-var")
+                                }
+                            }
+                        }
+                    }
+                    .Some(global)
+                }
+                _ => .None
             }
-            _ => .None
-        }
-        if sync_gid is .Some(gid) {
-            if gid.index >= prog.globals.len() { continue }
-            let g = prog.globals[gid.index]
-            if g.name == "<entry value>" || g.name.contains(".") { continue }
-            if !mh.uses_classify && !is_ch && !mh.macro_dep_ns.contains(g.ns) {
-                continue
-            }
-            let key = "${g.ns}/${g.name}"
-            if mh.uses_classify {
-                let kstr: str = if kind_tag == 2 { "fn-var" } else { "var" }
-                set_prog_kind(mut mh, key, kstr)
-                if !is_ch && !mh.macro_dep_ns.contains(g.ns) {
+            if sync_gid is .Some(gid) {
+                if gid.index >= prog.globals.len() { continue }
+                let g = prog.globals[gid.index]
+                if g.name == "<entry value>" || g.name.contains(".") { continue }
+                if !mh.uses_classify && !is_ch && !mh.macro_dep_ns.contains(g.ns) {
                     continue
                 }
+                let key = "${g.ns}/${g.name}"
+                if mh.uses_classify {
+                    let kstr: str = if kind_tag == 2 { "fn-var" } else { "var" }
+                    set_prog_kind(mut mh, key, kstr)
+                    if !is_ch && !mh.macro_dep_ns.contains(g.ns) {
+                        continue
+                    }
+                }
+                if mh.synced_defs.lookup(key) is .Some(prev_ei) {
+                    if prev_ei == ei { continue }
+                }
+                let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
+                mh.note_unit_ns_reg(unit)
+                mh.pending_units.push((unit.clone(), true))
+                if mh.record_deltas {
+                    mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
+                }
+                mh.synced_defs.insert(move key, ei)
+                continue
             }
-            if mh.synced_defs.lookup(key) is .Some(prev_ei) {
-                if prev_ei == ei { continue }
+            if mh.side_effect_exprs.contains(ei) && is_ready_side_effect(prog, ei) {
+                let si = prog.exprs[ei].source_index
+                let need_se = is_ch || if si < prog.namespaces.len() {
+                    mh.macro_dep_ns.contains(prog.namespaces[si])
+                } else {
+                    true
+                }
+                if !need_se { continue }
+                let key = "__top__:$ei"
+                if mh.synced_defs.contains(key) { continue }
+                let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
+                mh.note_unit_ns_reg(unit)
+                mh.pending_units.push((unit.clone(), true))
+                if mh.record_deltas {
+                    mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
+                }
+                if mh.uses_classify {
+                    record_do_kinds(mut mh, prog, ei)
+                }
+                mh.synced_defs.insert(move key, ei)
             }
-            let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
-            mh.pending_units.push((unit.clone(), true))
-            if mh.record_deltas {
-                mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
-            }
-            mh.synced_defs.insert(move key, ei)
-            continue
-        }
-        if mh.side_effect_exprs.contains(ei) && is_ready_side_effect(prog, ei) {
-            let si = prog.exprs[ei].source_index
-            let need_se = is_ch || if si < prog.namespaces.len() {
-                mh.macro_dep_ns.contains(prog.namespaces[si])
-            } else {
-                true
-            }
-            if !need_se { continue }
-            let key = "__top__:$ei"
-            if mh.synced_defs.contains(key) { continue }
-            let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
-            mh.pending_units.push((unit.clone(), true))
-            if mh.record_deltas {
-                mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
-            }
-            if mh.uses_classify {
-                record_do_kinds(mut mh, prog, ei)
-            }
-            mh.synced_defs.insert(move key, ei)
         }
     }
+    mh.sync_ns_registration(prog, manifest, false)?
     mh.synced_expr_cursor = prog.exprs.len()
     .Ok(())
 }
@@ -1574,6 +1791,7 @@ pub fn MacroHost.register_macro_at(
         mh.uses_classify = true
         mh.synced_expr_cursor = 0
     }
+    mh.note_unit_ns_reg(unit)
     if !mh.macros.insert(key.clone()) {
         mh.has_macro_redef = true
     }
@@ -1609,6 +1827,7 @@ pub fn MacroHost.register_cached_macro(
         mh.uses_classify = true
         mh.synced_expr_cursor = 0
     }
+    mh.note_unit_ns_reg(unit_js)
     if !mh.macros.insert(key.clone()) {
         mh.has_macro_redef = true
     }
@@ -1620,6 +1839,102 @@ pub fn MacroHost.register_cached_macro(
     }
     mh.pending_macros.insert(key.clone(), unit_js.clone())
     mh.registration_version += 1
+}
+
+pub fn MacroHost.expand_macro_fast_at(
+    mut mh: MacroHost
+    key: str
+    prog: light_cljs.ir.Program
+    form: light_cljs.compiler_data.Form
+    form_root: light_cljs.compiler_data.FormId
+    env_static: MacroEnvStatic
+    locals: [str]
+    ctx_tag: u8
+    line: u64
+    col: u64
+) -> Result<light_cljs.compiler_data.Form, str> {
+    mh.ensure_booted()?
+    mh.sync_definitions(prog)?
+    mh.ensure_macro_installed(key)?
+    mh.ensure_handles()
+    if mh.cached_env_sig != env_static.sig || mh.cached_env_ns != env_static.ns {
+        mh.vm.heap.gc_inhibit += 1
+        let ns_v = mh.vm.heap.intern_str(env_static.ns)
+        let file_v = mh.vm.heap.intern_str(env_static.file)
+        let req_elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(env_static.req_pairs.len() * 2)
+        for i in 0..env_static.req_pairs.len() {
+            req_elems.push(mh.vm.heap.intern_str(env_static.req_pairs[i].0))
+            req_elems.push(mh.vm.heap.intern_str(env_static.req_pairs[i].1))
+        }
+        let req_arr = push_arr(mut mh.vm.heap, move req_elems)
+        let ref_elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(env_static.refers.len() * 3)
+        for i in 0..env_static.refers.len() {
+            ref_elems.push(mh.vm.heap.intern_str(env_static.refers[i].0))
+            ref_elems.push(mh.vm.heap.intern_str(env_static.refers[i].1))
+            ref_elems.push(mh.vm.heap.intern_str(env_static.refers[i].2))
+        }
+        let ref_arr = push_arr(mut mh.vm.heap, move ref_elems)
+        let excl_elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(env_static.excludes.len())
+        for i in 0..env_static.excludes.len() {
+            excl_elems.push(mh.vm.heap.intern_str(env_static.excludes[i]))
+        }
+        let excl_arr = push_arr(mut mh.vm.heap, move excl_elems)
+        mh.vm.heap.gc_inhibit -= 1
+        let env_args: [bbp.vm.value.Value] = [ns_v, file_v, req_arr, ref_arr, excl_arr]
+        let env_res = mh.vm.call_fn(mh.set_env_base_fn, mh.mh_val, env_args, MACRO_STEP_LIMIT)
+        if env_res.status != .Returned {
+            return .Err(format_vm_err(mut mh, env_res, "macro env init fault"))
+        }
+        mh.ensure_handles()
+        mh.cached_env_ns = env_static.ns.clone()
+        mh.cached_env_sig = env_static.sig
+    }
+    mh.vm.heap.gc_inhibit += 1
+    let key_val = mh.vm.heap.intern_str(key)
+    let form_desc = datum_to_vm_desc(mut mh.vm.heap, form.arena, form.data[form_root.index], true)
+    let locals_val = if locals.is_empty() {
+        bbp.vm.value.js_null()
+    } else {
+        let lv: Vec<bbp.vm.value.Value> = Vec.with_capacity(locals.len())
+        for i in 0..locals.len() {
+            lv.push(mh.vm.heap.intern_str(locals[i]))
+        }
+        push_arr(mut mh.vm.heap, move lv)
+    }
+    mh.vm.heap.gc_inhibit -= 1
+    let args: [bbp.vm.value.Value] = [
+        key_val,
+        form_desc,
+        locals_val,
+        bbp.vm.value.number(ctx_tag.to_f64()),
+        bbp.vm.value.number(line.to_f64()),
+        bbp.vm.value.number(col.to_f64())
+    ]
+    let res = mh.vm.call_fn(mh.invoke_fast_fn, mh.mh_val, args, MACRO_STEP_LIMIT)
+    if res.status != .Returned {
+        return .Err(format_vm_err(mut mh, res, "macro expansion fault"))
+    }
+    let out_arena = light_cljs.compiler_data.DatumArena.new()
+    let orig_ids: Vec<u64> = []
+    let out_id = vm_desc_to_datum(mh.vm.heap, res.value, mut out_arena, mut orig_ids)?
+    let has_orig = !orig_ids.is_empty()
+    let (m_ns, m_name) = split_macro_key(key)
+    let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
+    .Ok(light_cljs.compiler_data.Form.from_bridge_expansion_at(move out_arena, out_id, form, form_root, origin, orig_ids.view_of(), has_orig))
+}
+
+pub fn MacroHost.expand_macro_fast(
+    mut mh: MacroHost
+    key: str
+    prog: light_cljs.ir.Program
+    form: light_cljs.compiler_data.Form
+    env_static: MacroEnvStatic
+    locals: [str]
+    ctx_tag: u8
+    line: u64
+    col: u64
+) -> Result<light_cljs.compiler_data.Form, str> {
+    mh.expand_macro_fast_at(key, prog, form, form.root, env_static, locals, ctx_tag, line, col)
 }
 
 pub fn MacroHost.expand_macro(
@@ -1645,9 +1960,10 @@ pub fn MacroHost.expand_macro(
         return .Err(format_vm_err(mut mh, res, "macro expansion fault"))
     }
     let out_arena = light_cljs.compiler_data.DatumArena.new()
-    let orig_map: Map<u64, u64> = Map.new()
-    let out_id = vm_desc_to_datum(mh.vm.heap, res.value, mut out_arena, mut orig_map)?
+    let orig_ids: Vec<u64> = []
+    let out_id = vm_desc_to_datum(mh.vm.heap, res.value, mut out_arena, mut orig_ids)?
+    let has_orig = !orig_ids.is_empty()
     let (m_ns, m_name) = split_macro_key(key)
     let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
-    .Ok(light_cljs.compiler_data.Form.from_bridge_expansion(move out_arena, out_id, form, origin, orig_map))
+    .Ok(light_cljs.compiler_data.Form.from_bridge_expansion_at(move out_arena, out_id, form, form.root, origin, orig_ids.view_of(), has_orig))
 }

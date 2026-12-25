@@ -353,8 +353,9 @@ priv fn an_source_method(
         fail an_error(a, id, .InvalidForm("missing method form"))
     }
     let orig_form = a.generated_forms[gref.form_idx]
-    let arena = orig_form.arena.clone()
-    let root_d = orig_form.data[gref.root.index]
+    let method_form = subform_clone(orig_form, gref.root)
+    let arena = method_form.arena.clone()
+    let root_d = method_form.data[method_form.root.index]
     let .Some(vals) = arena.elements(root_d) else {
         fail an_error(a, id, .InvalidForm("method must be a list"))
     }
@@ -376,7 +377,6 @@ priv fn an_source_method(
         }
     }
     let list_d = arena.list(move items)
-    let method_form = subform_clone(orig_form, gref.root)
     let fn_form = light_cljs.compiler_data.Form.from_expansion(
         move arena,
         list_d,

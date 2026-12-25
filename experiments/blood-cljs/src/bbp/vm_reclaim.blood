@@ -1300,6 +1300,7 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     h.gc_collections += 1
     h.gc_reclaimed_objs += objs_reclaimed
     h.gc_reclaimed_units += units_reclaimed
+    h.invalidate_prop_ics()
 
     GcStats {
         objs_before

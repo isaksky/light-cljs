@@ -2667,8 +2667,9 @@ priv fn analyze_entry_with_backend_config_parallel(
     let loop_err: Option<NamespaceCompileError> = .None
     let drain_failed = false
 
-    let worker_n = cfg.slots.workers()
-    let max_eng: u64 = if worker_n > 1 {
+    let raw_workers = cfg.slots.workers()
+    let worker_n: u64 = if raw_workers > 4 { 4 } else { raw_workers }
+    let max_eng: u64 = if worker_n >= 1 {
         if worker_n > 8 { 8 } else { worker_n }
     } else { 0 }
     let session = light_cljs.compilation_session.CompilationSession.with_bbps_engine(cfg.slots, max_eng)
@@ -3534,8 +3535,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
     }
 
     // Phase 2: Mixed/Cold parallel analysis + deferred unit pool + batched parallel cache encode/decode.
-    let worker_n = cfg.slots.workers()
-    let max_eng: u64 = if worker_n > 1 {
+    let raw_workers = cfg.slots.workers()
+    let worker_n: u64 = if raw_workers > 4 { 4 } else { raw_workers }
+    let max_eng: u64 = if worker_n >= 1 {
         if worker_n > 8 { 8 } else { worker_n }
     } else { 0 }
     let session = light_cljs.compilation_session.CompilationSession.with_bbps_engine(cfg.slots, max_eng)

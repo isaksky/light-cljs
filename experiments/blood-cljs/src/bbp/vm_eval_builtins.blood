@@ -1955,6 +1955,7 @@ pub fn call_builtin(
                     p.setter = s
                     h.obj_push_prop(oid, move p)
                 }
+                h.invalidate_prop_ics()
             } else {
                 let v = if h.has_prop(a2, "value") { h.get_prop(a2, "value") } else { bbp.vm.value.js_undefined() }
                 let w = if h.has_prop(a2, "writable") { bbp.vm.eval_core.to_bool(h, h.get_prop(a2, "writable")) } else { false }
@@ -2070,6 +2071,7 @@ pub fn call_builtin(
                     return a0
                 }
                 h.objs[bbp.vm.value.id(a0).to_u64()].proto = if bbp.vm.value.is_object(a1) { .Some(bbp.vm.value.id(a1)) } else { .None }
+                h.invalidate_prop_ics()
             }
             a0
         }

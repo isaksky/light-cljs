@@ -1255,6 +1255,8 @@ priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.O
         slice_limit: 0
         effect_pending: false
         effect_arg: bbp.vm.value.js_undefined()
+        prop_ics: []
+        prop_ic_epoch: 1
     }
     heap.sync_const_keys()
     move heap
@@ -1540,6 +1542,8 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
         slice_limit: 0
         effect_pending: false
         effect_arg: bbp.vm.value.js_undefined()
+        prop_ics: []
+        prop_ic_epoch: 1
     }
     heap.sync_const_keys()
     ctrl.copied_bytes = 0
@@ -1639,6 +1643,7 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
     replace_vec_copy(mut h.consts, snap.consts)
     h.const_keys.clear()
     h.sync_const_keys()
+    h.invalidate_prop_ics()
     replace_vec_copy(mut h.captures, snap.captures)
 
     let n_objs = snap.objs.len()

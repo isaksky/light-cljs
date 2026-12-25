@@ -601,10 +601,10 @@ pub fn emit_interactive_expr(
     tr: light_cljs.terse.TerseRuntime
     entry: light_cljs.ir.ExprId
 ) -> str {
-    let det = NamespaceRegistration.new()
+    let det = NamespaceRegistration { deferred: true, source: "", chunks: [] }
     let inter = Interactive.empty()
     inter.entry = .Some(entry)
-    let (out, _, _) = emit_js_mode(prog, manifest, tr, Application.empty(prog), true, "__lightInteractiveRuntime", false, true, inter, false, false, false, false, mut det, false, false)
+    let (out, _, _) = emit_js_mode(prog, manifest, tr, Application.empty(prog), true, "__lightInteractiveRuntime", false, true, inter, false, false, false, true, mut det, false, false)
     out
 }
 
