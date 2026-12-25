@@ -1,4 +1,4 @@
-(ns pprint-bench.prn)
+(ns pprint-bench.prn-baseline)
 
 (enable-console-print!)
 

@@ -243,19 +243,19 @@ fn cljs_repl(dir: &Path, id: &str, light_cljs: &str) -> Repl {
 /// A terminal client, `light-cljs ARGS`, its command set up by `setup`.
 fn client(args: &[&str], setup: impl FnOnce(&mut Command)) -> Repl {
     // One pipe for stdout and stderr keeps the client's lines in order.
-    let mut command = Command::new("sh");
-    command
-        .args(["-c", "exec \"$0\" \"$@\" 2>&1"])
-        .arg(env!("CARGO_BIN_EXE_light-cljs"))
-        .args(args);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let stderr_writer = writer.try_clone().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_light-cljs"));
+    command.args(args);
     setup(&mut command);
     let mut child = command
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::from(stderr_writer))
         .spawn()
         .unwrap();
     let stdin = child.stdin.take().unwrap();
-    let lines = lines(child.stdout.take().unwrap());
+    let lines = lines(reader);
     Repl {
         _process: Process(child),
         stdin,

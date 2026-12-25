@@ -6,7 +6,7 @@ Reproducible programs and measurement scripts for the bundled `cljs.pprint` libr
 
 Measured with [`benchmarks/cljs-pprint/size.bb`](cljs-pprint/size.bb), which builds four equivalent ClojureScript programs with both compilers at maximum optimization (`light-cljs release <id>` at `--optimize advanced`, and `clojure -M:shadow release <id>` with shadow-cljs 3.5.3), verifies that both outputs print identical standard output in Node.js, and records raw bytes and `gzip -9` bytes as absolute sizes and as the delta each program adds over its own `prn` baseline:
 
-- `prn` ([`prn.cljs`](cljs-pprint/src/pprint_bench/prn.cljs)): prints `{:a 1 :b (vec (range 20)) :c #{:x :y :z} :d '(foo bar baz)}` with `prn` (does not require `cljs.pprint`).
+- `prn` ([`prn_baseline.cljs`](cljs-pprint/src/pprint_bench/prn_baseline.cljs)): prints `{:a 1 :b (vec (range 20)) :c #{:x :y :z} :d '(foo bar baz)}` with `prn` (does not require `cljs.pprint`).
 - `pprint-only` ([`pprint_only.cljs`](cljs-pprint/src/pprint_bench/pprint_only.cljs)): prints the same value with `cljs.pprint/pprint`.
 - `cl-format-only` ([`cl_format_only.cljs`](cljs-pprint/src/pprint_bench/cl_format_only.cljs)): formats `"~a is ~:r: ~{~d~^, ~}~%"` with `cljs.pprint/cl-format`.
 - `code-dispatch` ([`code_dispatch.cljs`](cljs-pprint/src/pprint_bench/code_dispatch.cljs)): pretty-prints a `defn` form with `with-pprint-dispatch` and `cljs.pprint/code-dispatch`.

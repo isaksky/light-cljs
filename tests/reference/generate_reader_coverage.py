@@ -65,7 +65,7 @@ def generated(sources):
 
 
 def stored_sources():
-    rows = [line.split("\t") for line in CORPUS.read_text().splitlines() if not line.startswith("#")]
+    rows = [line.split("\t") for line in CORPUS.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
     assert tuple(row[0] for row in rows) == FILES
     sources = {}
     for path, digest, locations, hex_source in rows:
@@ -76,7 +76,7 @@ def stored_sources():
     # The older complete reader execution fixture must retain every original
     # non-namespace setup/test form, not only a subset of assertion expressions.
     text, forms = bodies(sources[FILES[0]])
-    fixture = (ROOT / "tests/fixtures/compiler-reader-upstream.cljs").read_text()
+    fixture = (ROOT / "tests/fixtures/compiler-reader-upstream.cljs").read_text(encoding="utf-8")
     for form in forms:
         if short_head(form) != "ns":
             assert text[form.start:form.end] in fixture, text[form.start:form.end][:80]

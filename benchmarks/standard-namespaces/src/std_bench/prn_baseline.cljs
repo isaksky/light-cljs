@@ -1,4 +1,4 @@
-(ns std-bench.prn)
+(ns std-bench.prn-baseline)
 
 (enable-console-print!)
 

@@ -5,7 +5,9 @@ use light_cljs::parse;
 #[test]
 fn pinned_reader_sources_accept_syntax_with_exact_body_byte_spans() {
     use light_cljs::{Parser, Tokenizer};
-    let output = std::process::Command::new("python3")
+    let python = std::env::var_os("PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let output = std::process::Command::new(python)
         .args([
             "-B",
             "tests/reference/generate_reader_coverage.py",
