@@ -502,3 +502,51 @@ test "stage8h JsMapIndex O(1) map set weakmap parity across delete clear and gc"
     assert r2.status == .Returned
     assert bbp.vm.eval_core.to_str_utf8(vm.heap, r2.value) == "ok"
 }
+
+test "stage8i precompiled gsp delta and non-rebooting out-of-order worker slot" {
+    provide { std.sys.Host } {
+        let opts = light_cljs.analyzer.default_options()
+        let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .Some(223), false)
+        let .Ok(im1) = mk_ns_input("s8i.m1", "s8i/m1.cljs", "(ns s8i.m1)\n(defmacro a [x] (list '+ x 1))\n", 0, [], []) else { assert false; return }
+        let _ = na.analyze_one(im1, false)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let .Ok(esnap1) = na.capture_engine_snapshot() else { assert false; return }
+        assert esnap1.use_delta_mode
+        assert !esnap1.has_macro_redef
+        let dlen1 = esnap1.delta_ops.len()
+        assert dlen1 > 0
+        let saw_gsp = false
+        for i in 0..dlen1 {
+            match esnap1.delta_ops[i] {
+                .RegisterMacro { gsp, .. } => if !gsp.is_empty() { saw_gsp = true }
+                .EvalUnit { gsp, .. } => if !gsp.is_empty() { saw_gsp = true }
+                _ => ()
+            }
+        }
+        assert saw_gsp
+
+        let .Ok(im2) = mk_ns_input("s8i.m2", "s8i/m2.cljs", "(ns s8i.m2)\n(defmacro b [x] (list '* x 3))\n", 1, [], []) else { assert false; return }
+        let _ = na.analyze_one(im2, false)?
+        while na.pending_merges() > 0 { let _ = na.drain_front()? }
+        let .Ok(esnap2) = na.capture_engine_snapshot() else { assert false; return }
+        let dlen2 = esnap2.delta_ops.len()
+        assert dlen2 > dlen1
+
+        let slot = light_cljs.compilation_session.EngineWorkerSlot.inactive(
+            0,
+            light_cljs.compilation_session.EngineWorkerCapabilities.with_bbps_fork(
+                light_cljs.compilation_session.PoolPolicy.plain_only(2),
+                1
+            )
+        )
+        assert slot.fork_from_snapshot(esnap2)
+        assert slot.delta_mode
+        assert slot.applied_deltas == dlen2
+
+        // Feeding an earlier append-only snapshot must NOT reboot or regress applied_deltas.
+        assert slot.fork_from_snapshot(esnap1)
+        assert slot.delta_mode
+        assert slot.applied_deltas == dlen2
+        slot.retire()
+    }
+}

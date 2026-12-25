@@ -12,8 +12,8 @@ namespace light_cljs.parallel_top_level
 // `light_cljs.compilation_session.EngineWorkerSlot`.
 
 pub const LOOKAHEAD: u64 = 256
-pub const MAX_BUFFERED: u64 = 64
-pub const NEAR_LOOKAHEAD: u64 = 32
+pub const MAX_BUFFERED: u64 = 16
+pub const NEAR_LOOKAHEAD: u64 = 16
 pub const MAX_RETRIES: u8 = 2
 
 @derive(Copy, Eq, Show)

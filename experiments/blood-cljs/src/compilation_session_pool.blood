@@ -27,6 +27,7 @@ pub struct EngineSnapshot {
     pub prefix_env_bundles: u64
     pub delta_ops: Vec<light_cljs.macro_host.MacroDeltaOp>
     pub use_delta_mode: bool
+    pub has_macro_redef: bool
 }
 
 pub fn EngineSnapshot.empty(macro_version: u64) -> EngineSnapshot {
@@ -44,6 +45,7 @@ pub fn EngineSnapshot.empty(macro_version: u64) -> EngineSnapshot {
         prefix_env_bundles: 0
         delta_ops: []
         use_delta_mode: false
+        has_macro_redef: false
     }
 }
 
@@ -74,6 +76,7 @@ pub fn EngineSnapshot.from_macro_host(
         prefix_env_bundles
         delta_ops: []
         use_delta_mode: false
+        has_macro_redef: false
     })
 }
 
@@ -85,9 +88,11 @@ pub fn EngineSnapshot.from_macro_host_delta(
     prefix_env_bundles: u64
 ) -> Result<EngineSnapshot, str> {
     let base_bbps = mh.ensure_base_bbps()?
+    mh.compile_delta_gsp()
     let delta_ops = mh.clone_delta_log()
     let known_macros = mh.clone_known_macros()
     let uses_classify = mh.uses_classify()
+    let has_macro_redef = mh.has_macro_redef()
     let macro_dep_ns = mh.clone_macro_dep_ns()
     .Ok(EngineSnapshot {
         bbps_image: move base_bbps
@@ -103,6 +108,7 @@ pub fn EngineSnapshot.from_macro_host_delta(
         prefix_env_bundles
         delta_ops: move delta_ops
         use_delta_mode: true
+        has_macro_redef
     })
 }
 
@@ -136,6 +142,8 @@ pub struct EngineWorkerSlot {
     pub prefix_cursor: u64
     pub delta_mode: bool
     pub applied_deltas: u64
+    pub uses_classify: bool
+    pub has_macro_redef: bool
     pub capabilities: EngineWorkerCapabilities
     pub host: Option<light_cljs.macro_host.MacroHost>
 }
@@ -148,6 +156,8 @@ pub fn EngineWorkerSlot.inactive(slot_id: u64, caps: EngineWorkerCapabilities) -
         prefix_cursor: 0
         delta_mode: false
         applied_deltas: 0
+        uses_classify: false
+        has_macro_redef: false
         capabilities: caps
         host: .None
     }
@@ -163,7 +173,17 @@ pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: Eng
         if snap.bbps_image.is_empty() {
             return false
         }
-        let need_boot = slot.host.is_none() || !slot.delta_mode || slot.applied_deltas > snap.delta_ops.len()
+        let need_boot = slot.host.is_none()
+            || !slot.delta_mode
+            || (slot.applied_deltas > snap.delta_ops.len() && (snap.uses_classify || snap.has_macro_redef))
+        if !need_boot && slot.applied_deltas >= snap.delta_ops.len() {
+            slot.active = true
+            slot.uses_classify = snap.uses_classify
+            slot.has_macro_redef = snap.has_macro_redef
+            if snap.macro_version > slot.macro_version { slot.macro_version = snap.macro_version }
+            if snap.prefix_cursor > slot.prefix_cursor { slot.prefix_cursor = snap.prefix_cursor }
+            return true
+        }
         if need_boot {
             let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(snap.bbps_image) else {
                 return false
@@ -190,6 +210,8 @@ pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: Eng
         }
         slot.host = .Some(move host)
         slot.active = true
+        slot.uses_classify = snap.uses_classify
+        slot.has_macro_redef = snap.has_macro_redef
         slot.macro_version = snap.macro_version
         slot.prefix_cursor = snap.prefix_cursor
         return true
@@ -252,6 +274,8 @@ pub fn EngineWorkerSlot.retire(mut slot: EngineWorkerSlot) {
     slot.prefix_cursor = 0
     slot.delta_mode = false
     slot.applied_deltas = 0
+    slot.uses_classify = false
+    slot.has_macro_redef = false
 }
 
 pub linear enum PoolWorkItem {
@@ -409,8 +433,8 @@ pub fn run_pool_worker(
                         continue
                     }
                     let ready = eng_slot.can_run_engine()
-                        && eng_slot.macro_version == tl_item.snap_macro_version
-                        && eng_slot.prefix_cursor == tl_item.eng_cursor
+                        && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= tl_item.eng_cursor)
+                            || (eng_slot.macro_version == tl_item.snap_macro_version && eng_slot.prefix_cursor == tl_item.eng_cursor))
                     if !ready {
                         let forked = tl_item.engine_snap.try_fork_slot(mut eng_slot)
                         if !forked {
@@ -462,8 +486,8 @@ pub fn run_pool_worker(
                         continue
                     }
                     let ready = eng_slot.can_run_engine()
-                        && eng_slot.macro_version == du_job.snap_macro_version
-                        && eng_slot.prefix_cursor == du_job.eng_cursor
+                        && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= du_job.eng_cursor)
+                            || (eng_slot.macro_version == du_job.snap_macro_version && eng_slot.prefix_cursor == du_job.eng_cursor))
                     if !ready {
                         let forked = du_job.engine_snap.try_fork_slot(mut eng_slot)
                         if !forked {

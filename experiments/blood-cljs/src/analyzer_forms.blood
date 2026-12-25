@@ -1134,7 +1134,8 @@ priv fn an_expand_macro(
         if an_expansion_depth_exceeded(a, a.macro_depth) {
             fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: compiler macro expansion depth limit exceeded"), span: call_sp }
         }
-        if !a.deferred.is_empty() && !a.deferred_unit {
+        if !a.deferred.is_empty() && !a.deferred_unit
+            && (a.compile_half || m_ns == a.ns || a.macro_host.uses_classify() || a.macro_host.is_macro_dep_ns(a.ns)) {
             match try an_drain_deferred(mut a) {
                 .Ok(_) => ()
                 .Err(le) => fail le.error

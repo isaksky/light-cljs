@@ -5705,12 +5705,8 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
     let child_off = dst.children.len()
     let site_src_off = dst.site_sources.len().to_u32()
     let site_rec_off = dst.site_records.len().to_u32()
-    h.units.reserve(src.units.len())
-    dst.units.reserve(src.units.len())
-    for u in src.units {
-        h.units.push(u)
-        dst.units.push(u)
-    }
+    h.units.append_copy(src.units)
+    dst.units.append_copy(src.units)
     h.strings.reserve(src.strings.len())
     for st in src.strings {
         h.strings.push(StrEntry { start: st.start.to_u64() + unit_off, len: st.len.to_u64() })
@@ -5773,14 +5769,10 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
             length: st.length
         })
     }
-    dst.site_sources.reserve(src.site_sources.len())
-    for ss in src.site_sources { dst.site_sources.push(ss) }
-    dst.site_records.reserve(src.site_records.len())
-    for sr in src.site_records { dst.site_records.push(sr) }
-    dst.heights.reserve(src.heights.len())
-    for ht in src.heights { dst.heights.push(ht) }
-    dst.depths.reserve(src.depths.len())
-    for dp in src.depths { dst.depths.push(dp) }
+    dst.site_sources.append_copy(src.site_sources)
+    dst.site_records.append_copy(src.site_records)
+    dst.heights.append_copy(src.heights)
+    dst.depths.append_copy(src.depths)
     if !src.deep_depths.is_empty() {
         dst.deep_depths.reserve(src.deep_depths.len())
         for dd in src.deep_depths {
@@ -5796,14 +5788,18 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
     fn_off
 }
 
-pub fn SessionVm.eval_script(mut s: SessionVm, source: [u8], step_limit: i64) -> EvalResult {
+pub fn compile_script_gsp(source: [u8]) -> Option<Vec<u8>> {
     let p = bbp.vm.js_syntax.Tree.new()
     p.mode = .Script
     p.inherited_strict = false
     let gsp: Vec<u8> = []
     if !bbp.vm.js_lower.compile(mut p, source, mut gsp) {
-        return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .SyntaxError, steps: s.heap.steps }
+        return .None
     }
+    .Some(move gsp)
+}
+
+pub fn SessionVm.eval_gsp(mut s: SessionVm, gsp: [u8], step_limit: i64) -> EvalResult {
     let new_code = bbp.vm.code.Code.default()
     if !bbp.vm.code.load_bytes(mut new_code, gsp) || !new_code.valid || new_code.functions.is_empty() {
         return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: s.heap.steps }
@@ -5843,6 +5839,13 @@ pub fn SessionVm.eval_script(mut s: SessionVm, source: [u8], step_limit: i64) ->
             EvalResult { status: .Returned, value: v, fault: .None, steps: st }
         }
     }
+}
+
+pub fn SessionVm.eval_script(mut s: SessionVm, source: [u8], step_limit: i64) -> EvalResult {
+    let .Some(gsp) = compile_script_gsp(source) else {
+        return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .SyntaxError, steps: s.heap.steps }
+    }
+    s.eval_gsp(gsp.view_of(), step_limit)
 }
 
 pub fn SessionVm.call_fn(
