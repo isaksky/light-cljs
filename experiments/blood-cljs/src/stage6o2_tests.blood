@@ -1,0 +1,215 @@
+namespace light_cljs.stage6o2_tests
+
+priv fn build_cached(
+    root: str,
+    cache_dir: str,
+    move blockers: Vec<str>
+) -> Result<(str, light_cljs.compile_stats.CacheCounts), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let m = light_cljs.module.Module { entries: ["app.main"], has_init_fn: false, init_fn: "", exports: [] }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.SLOTS_ONE
+        assertions_enabled: false
+        scope_override: .None
+    }
+    let copts = light_cljs.compile_cache.CacheOptions {
+        dir: cache_dir.clone()
+        blockers
+        retention: light_cljs.artifact_store.Retention.default_retention()
+    }
+    let res = match try light_cljs.compiler.analyze_module_from_roots_cached(m, [root.clone()], cfg, copts) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let js = light_cljs.application.prepare_owned_application_ctx(
+        move res.compiled.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx
+    ).emit_js_ctx(ctx)
+    .Ok((move js, move res.cache_counts))
+}
+
+priv fn write_proj(base: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let src_dir = "$base/src"
+    let app_dir = "$src_dir/app"
+    let cache_dir = "$base/cache"
+    try {
+        std.sys.Fs.make_dir_all(app_dir)?
+        std.sys.write_text("$app_dir/leaf.cljs", "(ns app.leaf)\n(defn k [] 10)\n")?
+        std.sys.write_text("$app_dir/indep.cljs", "(ns app.indep)\n(defn tag [] \"ok\")\n")?
+        std.sys.write_text("$app_dir/main.cljs", "(ns app.main (:require [app.leaf :as l] [app.indep :as i]))\n(println (i/tag) (l/k))\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("write proj: ${kind.message()}")
+    }
+    .Ok((src_dir, cache_dir))
+}
+
+priv fn run_cold_warm_edit() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("s6o2-cw-") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let base = tmp.path()
+    let (src_dir, cache_dir) = match write_proj(base) {
+        .Ok(p) => p
+        .Err(e) => {
+            tmp.close_quiet()
+            return .Err(move e)
+        }
+    }
+
+    // Cold build: 3 misses, 3 published
+    let (js1, c1) = match build_cached(src_dir, cache_dir, []) {
+        .Ok(p) => move p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if c1.hits != 0 || c1.published != 3 {
+        tmp.close_quiet()
+        return .Err("cold expected hits=0 pub=3, got hits=${c1.hits} pub=${c1.published}")
+    }
+    // Warm build: 3 hits, 0 published, identical JS
+    let (js2, c2) = match build_cached(src_dir, cache_dir, []) {
+        .Ok(p) => move p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if c2.hits != 3 || c2.published != 0 || js2 != js1 {
+        tmp.close_quiet()
+        return .Err("warm expected hits=3 pub=0 eq=true, got hits=${c2.hits} pub=${c2.published}")
+    }
+    // Edit leaf only: indep hits, leaf + main miss & republish
+    try {
+        std.sys.write_text("$src_dir/app/leaf.cljs", "(ns app.leaf)\n(defn k [] 99)\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            tmp.close_quiet()
+            return .Err("edit leaf: ${kind.message()}")
+        }
+    }
+    let (js3, c3) = match build_cached(src_dir, cache_dir, []) {
+        .Ok(p) => move p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if c3.hits != 1 || c3.published != 2 || js3 == js1 {
+        tmp.close_quiet()
+        return .Err("edit expected hits=1 pub=2 changed=true, got hits=${c3.hits} pub=${c3.published}")
+    }
+    // Fresh uncached check matches updated JS byte-for-byte
+    let m_u = light_cljs.module.Module { entries: ["app.main"], has_init_fn: false, init_fn: "", exports: [] }
+    let cfg_u = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options(), slots: light_cljs.scheduler.SLOTS_ONE,
+        assertions_enabled: false, scope_override: .None
+    }
+    let fresh = match try light_cljs.compiler.analyze_module_from_roots(m_u, [src_dir], cfg_u) {
+        .Ok(r) => move r
+        .Err(e) => {
+            tmp.close_quiet()
+            return .Err("fresh: ${e.format()}")
+        }
+    }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let fresh_js = light_cljs.application.prepare_owned_application_ctx(
+        move fresh.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx
+    ).emit_js_ctx(ctx)
+    tmp.close_quiet()
+    if js3 != fresh_js { return .Err("partial rebuild JS != fresh JS") }
+    .Ok(())
+}
+
+test "compile cache cold warm and partial leaf invalidation" {
+    let r = provide { std.sys.Host } {
+        provide { std.sys.Clock.Live } {
+            provide { std.tasks.PoolTasks } {
+                run_cold_warm_edit()
+            }
+        }
+    }
+    assert r is .Ok(_)
+}
+
+priv fn run_blocker_check() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("s6o2-blk-") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let base = tmp.path()
+    let (src_dir, cache_dir) = match write_proj(base) {
+        .Ok(p) => p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    let (js1, _) = match build_cached(src_dir, cache_dir, []) {
+        .Ok(p) => move p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    let (js2, cb) = match build_cached(src_dir, cache_dir, ["app.leaf"]) {
+        .Ok(p) => move p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    tmp.close_quiet()
+    // indep hits (1), leaf + main bypassed (2), 0 published
+    if cb.hits != 1 || cb.bypasses.len() != 2 || cb.published != 0 || js2 != js1 {
+        return .Err("blocker expected hits=1 bypass=2 pub=0, got hits=${cb.hits} bypass=${cb.bypasses.len()} pub=${cb.published}")
+    }
+    .Ok(())
+}
+
+test "compile cache propagates --cache-blocker to dependents" {
+    let r = provide { std.sys.Host } {
+        provide { std.sys.Clock.Live } {
+            provide { std.tasks.PoolTasks } {
+                run_blocker_check()
+            }
+        }
+    }
+    assert r is .Ok(_)
+}
+
+priv fn run_corrupt_recovery() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("s6o2-cor-") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
+    }
+    let base = tmp.path()
+    let (src_dir, cache_dir) = match write_proj(base) {
+        .Ok(p) => p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    let (js1, _) = match build_cached(src_dir, cache_dir, []) {
+        .Ok(p) => move p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    // Corrupt every object file under v1/objects
+    let objs = "$cache_dir/v1/objects"
+    let entries = std.sys.Fs.list(objs) catch {
+        std.sys.IoError { kind, .. } => {
+            tmp.close_quiet()
+            return .Err("list objs: ${kind.message()}")
+        }
+    }
+    for i in 0..entries.len() {
+        let p = "$objs/${entries[i].name}"
+        let _ = try std.sys.Fs.write(p, [1u8, 2u8, 3u8, 4u8])
+    }
+    let (js2, cr) = match build_cached(src_dir, cache_dir, []) {
+        .Ok(p) => move p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    let (js3, cw) = match build_cached(src_dir, cache_dir, []) {
+        .Ok(p) => move p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    tmp.close_quiet()
+    if cr.hits != 0 || cr.published != 3 || js2 != js1 {
+        return .Err("corrupt expected hits=0 pub=3, got hits=${cr.hits} pub=${cr.published}")
+    }
+    if cw.hits != 3 || cw.published != 0 || js3 != js1 {
+        return .Err("post-heal expected hits=3 pub=0, got hits=${cw.hits} pub=${cw.published}")
+    }
+    .Ok(())
+}
+
+test "compile cache recovers from corrupted objects and heals" {
+    let r = provide { std.sys.Host } {
+        provide { std.sys.Clock.Live } {
+            provide { std.tasks.PoolTasks } {
+                run_corrupt_recovery()
+            }
+        }
+    }
+    assert r is .Ok(_)
+}

@@ -2446,6 +2446,376 @@ pub fn analyze_module_from_roots(
     analyze_entry_with_backend(entry, .Some(move m_copy), .Files(move prov), cfg)?
 }
 
+pub struct CachedCompileResult {
+    pub compiled: CompiledProgram
+    pub cache_counts: light_cljs.compile_stats.CacheCounts
+}
+
+priv fn append_loader_source(
+    mut rec: light_cljs.dependency_manifest.LoaderRecord,
+    f: NamespaceSource
+) {
+    let ch_found: Option<str> = match f.compile_half {
+        .Some(ch) => .Some(ch.path.clone())
+        .None => .None
+    }
+    let lk_id = light_cljs.dependency_manifest.LookupId { index: rec.lookups.len().to_u32() }
+    rec.lookups.push(light_cljs.dependency_manifest.Lookup {
+        ns_name: f.name.clone()
+        requester: ""
+        candidates: [light_cljs.dependency_manifest.Candidate { path: f.path.clone(), present: true }]
+        found: .Some(f.path.clone())
+        compile_half_found: ch_found
+    })
+    let ch_id: Option<light_cljs.dependency_manifest.CompileHalfIdentity> = match f.compile_half {
+        .Some(ch) => .Some(light_cljs.dependency_manifest.CompileHalfIdentity {
+            file: ch.path.clone()
+            kind: light_cljs.dependency_manifest.SourceKind.from_name(ch.path)
+        })
+        .None => .None
+    }
+    let lreqs: Vec<light_cljs.dependency_manifest.LoadedRequire> = Vec.with_capacity(f.reqs.len())
+    for ri in 0..f.reqs.len() {
+        lreqs.push(light_cljs.dependency_manifest.LoadedRequire {
+            written: f.reqs[ri].clone()
+            target: f.reqs[ri].clone()
+            form: .Declared
+            lookups: []
+        })
+    }
+    let origin: light_cljs.dependency_manifest.SourceOrigin = if f.resolution.bundled { .Bundled } else { .Provider }
+    rec.sources.push(light_cljs.dependency_manifest.LoadedSource {
+        name: f.name.clone()
+        file: f.path.clone()
+        kind: light_cljs.dependency_manifest.SourceKind.from_name(f.path)
+        origin
+        lookup: lk_id
+        compile_half: ch_id
+        reqs: move lreqs
+    })
+}
+
+priv fn tree_has_defmacro(syntax: light_cljs.parser.SyntaxTree, source: str) -> bool {
+    for ri in 0..syntax.roots.len() {
+        if syntax.nodes[syntax.roots[ri].index].kind is .Collection { kind: .List, children } {
+            if children.len() > 0 {
+                let sp = syntax.nodes[children[0].index].span
+                if sp.end <= source.len() {
+                    let head: view str = source[sp.start..sp.end]
+                    if head == "defmacro" { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn file_has_defmacro(f: NamespaceSource) -> bool {
+    if tree_has_defmacro(f.syntax, f.source) { return true }
+    if f.compile_half is .Some(ch) {
+        if tree_has_defmacro(ch.syntax, ch.source) { return true }
+    }
+    false
+}
+
+pub fn analyze_entry_with_backend_cached(
+    entry: str,
+    module_opt: Option<light_cljs.module.Module>,
+    move backend: light_cljs.source_provider.SourceBackend,
+    cfg: CompileConfig,
+    cache_opts: light_cljs.compile_cache.CacheOptions
+) -> CachedCompileResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NamespaceCompileError } {
+    if !light_cljs.source_provider.valid_namespace(entry) {
+        fail NamespaceCompileError.new("invalid entry namespace: use dot-separated ASCII names; js is reserved")
+    }
+    let ld = Loader {
+        backend: move backend,
+        states: Map.new(),
+        stack: [],
+        ordered: [],
+        warning_mode: cfg.options.warning_mode,
+        slots: cfg.slots,
+        raw_cache: Map.new(),
+        raw_err_cache: Map.new(),
+        parses: Map.new()
+    }
+    if module_opt is .Some(m) {
+        let m_entry = m.entry() catch {
+            light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
+        }
+        if m_entry != entry {
+            fail NamespaceCompileError.new("module entry mismatch")
+        }
+        let roots = m.roots()
+        for ri in 0..roots.len() {
+            ld.load(roots[ri])?
+        }
+    } else {
+        ld.load(entry)?
+    }
+    if ld.ordered.is_empty() {
+        fail NamespaceCompileError.new("no source for namespace $entry")
+    }
+    let eager_end = ld.ordered.len() - 1
+    let is_single_eval = module_opt.is_none()
+    let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
+    let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
+    source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
+    na.add_warnings(init_sw.view_of())
+
+    let cache = light_cljs.compile_cache.CompileCache.open(cache_opts, cfg.options, entry)
+    let install_idx = light_cljs.artifact_install.InstallIndex.new()
+    let loader_rec = light_cljs.dependency_manifest.LoaderRecord.empty()
+    let index: u64 = 0
+    let loop_err: Option<NamespaceCompileError> = .None
+
+    while index < ld.ordered.len() {
+        // Flush deferred units before capture/install so each artifact is self-contained.
+        while true {
+            match try na.drain_front() {
+                .Ok(.Some(lrefs)) => {
+                    let vres = try visit_lazy_batch(mut ld, lrefs.view_of(), index, cfg.options, mut na)
+                    if vres is .Err(e) {
+                        loop_err = .Some(move e)
+                        break
+                    }
+                }
+                .Ok(.None) => break
+                .Err(le) => {
+                    loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                    break
+                }
+            }
+        }
+        if loop_err.is_some() { break }
+
+        let f_view = ld.ordered[index]
+        let has_macros = file_has_defmacro(f_view)
+        append_loader_source(mut loader_rec, f_view)
+        let ch_text: Option<str> = match f_view.compile_half {
+            .Some(ch) => .Some(ch.source.clone())
+            .None => .None
+        }
+        let ch_install: Option<(str, str)> = match f_view.compile_half {
+            .Some(ch) => .Some((ch.path.clone(), ch.source.clone()))
+            .None => .None
+        }
+        let is_entry = is_single_eval && index == eager_end
+
+        let installed_hit = false
+        if !has_macros {
+            let lout = cache.lookup_namespace(loader_rec, f_view.source, ch_text)
+            if lout is .Hit(art) {
+                let isrc = light_cljs.artifact_install.InstallSource {
+                    ns_name: f_view.name.clone()
+                    path: f_view.path.clone()
+                    text: f_view.source.clone()
+                    compile_half: ch_install
+                    entry: is_entry
+                    options: cfg.options
+                }
+                match na.install_cached_namespace_ir_only(art, isrc, index, mut install_idx) {
+                    .Ok(_) => {
+                        cache.record_hit(false)
+                        installed_hit = true
+                    }
+                    .Err(reason) => {
+                        cache.install_refused(reason)
+                    }
+                }
+            }
+        }
+        if installed_hit {
+            index += 1
+            continue
+        }
+
+        let res_res = try prepare_source(ld.ordered[index])
+        let resolution = match res_res {
+            .Ok(r) => move r
+            .Err(e) => {
+                loop_err = .Some(move e)
+                break
+            }
+        }
+        let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match ld.ordered[index].compile_half {
+            .Some(ch) => .Some(light_cljs.analyzer.CompileHalfInput {
+                path: ch.path.clone(),
+                source: ch.source.clone(),
+                syntax: light_cljs.parser.SyntaxTree {
+                    nodes: clone_parser_nodes(ch.syntax.nodes.view_of()),
+                    roots: clone_node_ids(ch.syntax.roots.view_of())
+                }
+            })
+            .None => .None
+        }
+        let ch_cap: Option<(str, u64)> = match ld.ordered[index].compile_half {
+            .Some(ch) => .Some((ch.path.clone(), ch.source.len()))
+            .None => .None
+        }
+        let aliases_c: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(ld.ordered[index].aliases.len())
+        let aliases_cap: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(ld.ordered[index].aliases.len())
+        for ai in 0..ld.ordered[index].aliases.len() {
+            let ap = ld.ordered[index].aliases[ai]
+            aliases_c.push(light_cljs.analyzer.AliasPair { alias: ap.alias.clone(), target: ap.target.clone() })
+            aliases_cap.push(light_cljs.analyzer.AliasPair { alias: ap.alias.clone(), target: ap.target.clone() })
+        }
+        let cap_in = light_cljs.artifact_capture.CaptureInput {
+            ns_name: ld.ordered[index].name.clone()
+            path: ld.ordered[index].path.clone()
+            source_length: ld.ordered[index].source.len()
+            compile_half: ch_cap
+            entry: is_entry
+            resolution: resolution.duplicate()
+            aliases: move aliases_cap
+            names_from: light_cljs.generated_names.Counters.zero()
+            names_to: light_cljs.generated_names.Counters.zero()
+            reqs: clone_strs(ld.ordered[index].reqs.view_of())
+            options: cfg.options
+            accounting: .Some(light_cljs.artifact_capture.default_accounting())
+        }
+        let inp = light_cljs.analyzer.NamespaceInput {
+            name: ld.ordered[index].name.clone(),
+            source: ld.ordered[index].source.clone(),
+            syntax: light_cljs.parser.SyntaxTree {
+                nodes: clone_parser_nodes(ld.ordered[index].syntax.nodes.view_of()),
+                roots: clone_node_ids(ld.ordered[index].syntax.roots.view_of())
+            },
+            compile_half: move ch_in,
+            aliases: move aliases_c,
+            r#requires: clone_strs(ld.ordered[index].reqs.view_of()),
+            resolution: move resolution,
+            source_index: index,
+            drain_before: false
+        }
+        let cap_start = na.begin_capture(index)
+        let ares = try na.analyze_one(inp, is_entry)
+        match ares {
+            .Err(le) => {
+                loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                break
+            }
+            .Ok(lrefs) => {
+                let vres = try visit_lazy_batch(mut ld, lrefs.view_of(), index, cfg.options, mut na)
+                if vres is .Err(e) {
+                    loop_err = .Some(move e)
+                    break
+                }
+                // Drain this namespace's deferred units before capture.
+                while true {
+                    match try na.drain_front() {
+                        .Ok(.Some(dlrefs)) => {
+                            let vres2 = try visit_lazy_batch(mut ld, dlrefs.view_of(), index, cfg.options, mut na)
+                            if vres2 is .Err(e) {
+                                loop_err = .Some(move e)
+                                break
+                            }
+                        }
+                        .Ok(.None) => break
+                        .Err(le) => {
+                            loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                            break
+                        }
+                    }
+                }
+                if loop_err.is_some() { break }
+                let art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str> = if has_macros {
+                    .Err("macro namespace is not cached")
+                } else {
+                    na.capture_namespace(cap_start, index, cap_in)
+                }
+                let cht_pub: Option<str> = match ld.ordered[index].compile_half {
+                    .Some(ch) => .Some(ch.source.clone())
+                    .None => .None
+                }
+                cache.publish_namespace(
+                    loader_rec,
+                    ld.ordered[index].source,
+                    cht_pub,
+                    na.program.namespaces.view_of(),
+                    has_macros,
+                    move art_res
+                )
+                install_idx.extend(na.program)
+                index += 1
+            }
+        }
+    }
+
+    if loop_err is .Some(err) {
+        fail err
+    }
+
+    let finished = na.finish(eager_end, is_single_eval) catch {
+        le => fail format_located_err(ld.ordered.view_of(), le)
+    }
+    let prog = move finished.program
+    let warnings = move finished.warnings
+    locate_warnings(ld.ordered.view_of(), mut warnings)
+
+    if module_opt is .Some(m) {
+        m.link(mut prog) catch {
+            light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
+        }
+    }
+
+    let pkgs: Vec<light_cljs.ir.ProgramPackage> = []
+    let files: Vec<SourceFileEntry> = Vec.with_capacity(ld.ordered.len())
+    let ch_entries: Vec<(u64, str, str)> = []
+    for i in 0..ld.ordered.len() {
+        let f = ld.ordered[i]
+        for pi in 0..f.resolution.packages.len() {
+            let p = f.resolution.packages[pi]
+            pkgs.push(light_cljs.ir.ProgramPackage { source_index: i, name: p.name.clone(), side_effect: p.side_effect })
+        }
+        files.push(SourceFileEntry { path: f.path.clone(), source: f.source.clone() })
+        if f.compile_half is .Some(ch) {
+            ch_entries.push((i, ch.path.clone(), ch.source.clone()))
+        }
+    }
+    prog.packages = move pkgs
+    if !ch_entries.is_empty() {
+        let ch_idxs: Vec<Option<u64>> = Vec.with_capacity(files.len())
+        for _ in 0..files.len() { ch_idxs.push(.None) }
+        for ci in 0..ch_entries.len() {
+            let (si, cp, cs) = ch_entries[ci]
+            let extra = files.len()
+            files.push(SourceFileEntry { path: move cp, source: move cs })
+            ch_idxs[si] = .Some(extra)
+        }
+        prog.compile_half_sources = move ch_idxs
+    }
+    let cache_counts = cache.finish()
+    CachedCompileResult {
+        compiled: CompiledProgram { program: move prog, files: move files, warnings: move warnings }
+        cache_counts: move cache_counts
+    }
+}
+
+pub fn analyze_module_from_roots_cached(
+    module: light_cljs.module.Module,
+    roots: [str],
+    cfg: CompileConfig,
+    cache_opts: light_cljs.compile_cache.CacheOptions
+) -> CachedCompileResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NamespaceCompileError } {
+    let entry = module.entry() catch {
+        light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
+    }
+    let prov = light_cljs.source_provider.FileSourceProvider.from_roots(roots) catch {
+        le => fail NamespaceCompileError.new(le.message())
+    }
+    let m_copy = light_cljs.module.Module {
+        entries: clone_strs(module.entries.view_of()),
+        has_init_fn: module.has_init_fn,
+        init_fn: module.init_fn.clone(),
+        exports: []
+    }
+    for i in 0..module.exports.len() {
+        m_copy.exports.push((module.exports[i].0.clone(), module.exports[i].1.clone()))
+    }
+    analyze_entry_with_backend_cached(entry, .Some(move m_copy), .Files(move prov), cfg, cache_opts)?
+}
+
 pub fn compile_namespace(entry: str, roots: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
     let compiled = analyze_namespace_entry_from_roots(entry, roots, CompileConfig.default_cfg())?
     let ctx = light_cljs.application.PrepareContext.embedded()

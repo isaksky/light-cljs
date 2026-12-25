@@ -189,6 +189,10 @@ priv struct CliCompileFlags {
     deps: light_cljs.source_deps.DepsFlag
     module: light_cljs.module.Module
     options: light_cljs.ir.AnalysisOptions
+    cache_dir: Option<str>
+    no_cache: bool
+    cache_blockers: Vec<str>
+    cache_retention: Option<u64>
 }
 
 priv fn CliCompileFlags.empty() -> CliCompileFlags {
@@ -209,7 +213,11 @@ priv fn CliCompileFlags.empty() -> CliCompileFlags {
         roots: [],
         deps: light_cljs.source_deps.DepsFlag.unset(),
         module: light_cljs.module.Module.empty(),
-        options: light_cljs.analyzer.default_options()
+        options: light_cljs.analyzer.default_options(),
+        cache_dir: .None,
+        no_cache: false,
+        cache_blockers: [],
+        cache_retention: .None
     }
 }
 
@@ -246,10 +254,31 @@ priv fn parse_common_flag(mut f: CliCompileFlags, args: [str], mut i: u64, flag:
     }
     if flag == "--elide-asserts" { f.elide_asserts = .Some(true); return true }
     if flag == "--no-elide-asserts" { f.elide_asserts = .Some(false); return true }
-    if flag == "--load-tests" || flag == "--no-load-tests" || flag == "--no-cache" {
+    if flag == "--load-tests" || flag == "--no-load-tests" {
         return true
     }
-    if flag == "--config" || flag == "--cache-dir" || flag == "--cache-blocker" || flag == "--cache-retention" || flag == "--macro-memory-limit" {
+    if flag == "--no-cache" {
+        f.no_cache = true
+        return true
+    }
+    if flag == "--cache-dir" {
+        f.cache_dir = .Some(next_arg(args, mut i, "--cache-dir")?)
+        return true
+    }
+    if flag == "--cache-blocker" {
+        f.cache_blockers.push(next_arg(args, mut i, "--cache-blocker")?)
+        return true
+    }
+    if flag == "--cache-retention" {
+        let raw = next_arg(args, mut i, "--cache-retention")?
+        let n = std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => fail CliError { msg: "--cache-retention requires a nonnegative integer, got $raw" }
+            std.Overflow { .. } => fail CliError { msg: "--cache-retention requires a nonnegative integer, got $raw" }
+        }
+        f.cache_retention = .Some(n)
+        return true
+    }
+    if flag == "--config" || flag == "--macro-memory-limit" {
         let _ = next_arg(args, mut i, flag)?
         return true
     }
@@ -486,7 +515,27 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         assertions_enabled: !(f.elide_asserts ?? false),
         scope_override: .None
     }
-    let compiled_res = try light_cljs.compiler.analyze_module_from_roots(f.module, eff_roots.view_of(), cfg)
+    let compiled_res: Result<light_cljs.compiler.CompiledProgram, light_cljs.compiler.NamespaceCompileError> = if !f.no_cache && f.cache_dir is .Some(cdir) {
+        let ret = light_cljs.artifact_store.Retention.default_retention()
+        if f.cache_retention is .Some(n) {
+            ret.per_namespace = n
+        }
+        let copts = light_cljs.compile_cache.CacheOptions {
+            dir: cdir.clone()
+            blockers: {
+                let bs: Vec<str> = []
+                for bi in 0..f.cache_blockers.len() { bs.push(f.cache_blockers[bi].clone()) }
+                move bs
+            }
+            retention: ret
+        }
+        match try light_cljs.compiler.analyze_module_from_roots_cached(f.module, eff_roots.view_of(), cfg, copts) {
+            .Ok(cc) => .Ok(move cc.compiled)
+            .Err(err) => .Err(move err)
+        }
+    } else {
+        try light_cljs.compiler.analyze_module_from_roots(f.module, eff_roots.view_of(), cfg)
+    }
     let compiled = match compiled_res {
         .Ok(c) => move c
         .Err(err) => {
