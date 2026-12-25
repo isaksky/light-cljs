@@ -1,0 +1,63 @@
+namespace light_cljs.stage6l_tests
+
+test "dev_server_util served_prefix, loopback_host, percent_decode, sse" {
+    assert light_cljs.dev_server_util.served_prefix("/work/app/src", "/work/app/dev") == .Some(["src"])
+    assert light_cljs.dev_server_util.served_prefix("/work", "/work/dev") == .Some([])
+    assert light_cljs.dev_server_util.served_prefix("/other/lib", "/work/dev") == .Some(["other", "lib"])
+    assert light_cljs.dev_server_util.loopback_host("localhost:9630")
+    assert light_cljs.dev_server_util.loopback_host("127.0.0.1:9630")
+    assert light_cljs.dev_server_util.loopback_host("[::1]:9630")
+    assert light_cljs.dev_server_util.loopback_host("app.localhost")
+    assert !light_cljs.dev_server_util.loopback_host("example.com:9630")
+    assert !light_cljs.dev_server_util.loopback_host("192.168.1.2:9630")
+    assert light_cljs.dev_server_util.percent_decode("a%20b") == .Some("a b")
+    assert light_cljs.dev_server_util.percent_decode("a%2").is_none()
+    assert light_cljs.dev_server_util.format_sse("{}") == "data: {}\n\n"
+    assert light_cljs.dev_server_util.format_sse_named("ping", "1") == "event: ping\ndata: 1\n\n"
+    assert light_cljs.dev_server_util.parse_http_request_line("GET /events HTTP/1.1\r\n") == .Some(("GET", "/events"))
+    let mid = light_cljs.dev_server_util.MountId { id: 1 }
+    let diag = light_cljs.dev_server_util.Diagnostic { message: "err", file: .None, line: .None, column: .None }
+    let unit = light_cljs.dev_server_util.LoadUnit { ns_name: "app", file: "app.js", js: "", reqs: [] }
+    assert mid.id == 1 && diag.message == "err" && unit.file == "app.js"
+}
+
+test "repl_connect next_forms and request builders" {
+    assert light_cljs.repl_connect.FILE == "<stdin>.cljc"
+    assert light_cljs.repl_connect.next_forms("  ;; comment\n") == .Empty
+    assert light_cljs.repl_connect.next_forms("(+ 1 2)") is .Forms(_)
+    assert light_cljs.repl_connect.next_forms("(+ 1 2) (+ 3") is .Forms(_)
+    assert light_cljs.repl_connect.next_forms("(+ 1 2") == .Incomplete
+    assert light_cljs.repl_connect.next_forms("\"unterminated") == .Incomplete
+    assert light_cljs.repl_connect.next_forms(")") is .Error(_)
+    let open = light_cljs.repl_connect.build_open_request(.Some("app"))
+    assert open == "{\"op\":\"open\",\"build\":\"app\"}"
+    let ev = light_cljs.repl_connect.build_eval_request("s1", "(+ 1 2)", "<stdin>.cljc", 1, 1)
+    assert ev.contains("\"op\":\"eval\"") && ev.contains("\"session\":\"s1\"")
+}
+
+test "test_cli parse_args flags and exclusions" {
+    let r = light_cljs.test_cli.parse_args([
+        "--source-paths", "src", "--source-paths", "test",
+        "--ns-regexp", "-spec$", "--deps-alias", "dev",
+        "--cache-dir", ".c", "--cache-retention", "5",
+        "--memory-limit", "1024", "--macro-memory-limit", "2048",
+        "--config", "a=1", "--elide-asserts", "--jobs", "2", "--stats",
+        "app.a-test"
+    ])
+    if r is .Ok(opts) {
+        assert opts.roots == ["src", "test"]
+        assert opts.ns_regexp == .Some("-spec$")
+        assert opts.deps_mode is .Enabled
+        assert opts.deps_aliases == ["dev"]
+        assert opts.cache_retention == .Some(5)
+        assert opts.memory_limit == .Some(1024)
+        assert opts.elide_asserts && opts.stats && opts.jobs == .Some(2)
+        assert opts.names == ["app.a-test"]
+    } else {
+        assert false
+    }
+    assert light_cljs.test_cli.parse_args(["--no-cache", "--cache-dir", "x"]).is_err()
+    assert light_cljs.test_cli.parse_args(["--deps", "--no-deps"]).is_err()
+    assert light_cljs.test_cli.parse_args(["--ns-regexp", "a", "--ns-regexp", "b"]).is_err()
+    assert light_cljs.test_cli.parse_args(["--bogus"]).is_err()
+}

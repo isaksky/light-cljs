@@ -1,0 +1,102 @@
+namespace light_cljs.repl_connect
+
+// Pure REPL form framing and JSON request builders ported from `src/repl_connect.rs`.
+
+pub const FILE: str = "<stdin>.cljc"
+
+@derive(Eq, Show)
+pub enum NextKind {
+    Forms(u64)
+    Empty
+    Incomplete
+    Error(str)
+}
+
+priv fn is_incomplete_error(err: light_cljs.parser.ParseError) -> bool {
+    match err.kind {
+        .UnexpectedEof(_) => true
+        .Lexical(lex) => lex is .UnterminatedString || lex is .UnterminatedRegex
+        _ => false
+    }
+}
+
+pub fn next_forms(text: str) -> NextKind {
+    let bytes: [u8] = text
+    let parser = light_cljs.parser.Parser.new().retaining_discards()
+    let end: Option<u64> = .None
+    loop {
+        let step = try parser.read_form(bytes)
+        match step {
+            .Ok(.Some(id)) => {
+                end = .Some(parser.nodes[id.index].span.end)
+            }
+            .Ok(.None) => {
+                return match end {
+                    .Some(e) => .Forms(e)
+                    .None => .Empty
+                }
+            }
+            .Err(err) => {
+                return match end {
+                    .Some(e) => .Forms(e)
+                    .None => {
+                        if is_incomplete_error(err) {
+                            .Incomplete
+                        } else {
+                            .Error(err.message())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn build_open_request(build: Option<str>) -> str {
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let op_k: str = "op"
+    let op_v = doc.nodes.len()
+    doc.nodes.push(.String("open"))
+    let members: Vec<light_cljs.dev_json.JsonMember> = [
+        light_cljs.dev_json.JsonMember { key: op_k, value: light_cljs.dev_json.JsonId { index: op_v } }
+    ]
+    if build is .Some(b) {
+        let bv = doc.nodes.len()
+        doc.nodes.push(.String(b.clone()))
+        members.push(light_cljs.dev_json.JsonMember { key: "build", value: light_cljs.dev_json.JsonId { index: bv } })
+    }
+    let root = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.Object(move members))
+    let out = std.bytes.Bytes.new()
+    doc.write(root, mut out)
+    out.to_str() ?? "{}"
+}
+
+pub fn build_eval_request(session: str, code: str, file: str, line: u64, column: u64) -> str {
+    let doc = light_cljs.dev_json.JsonDoc.new()
+    let op_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.String("eval"))
+    let sess_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.String(session.clone()))
+    let code_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.String(code.clone()))
+    let file_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.String(file.clone()))
+    let line_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.Number(line.to_f64()))
+    let col_id = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.Number(column.to_f64()))
+    let members: Vec<light_cljs.dev_json.JsonMember> = [
+        light_cljs.dev_json.JsonMember { key: "op", value: op_id }
+        light_cljs.dev_json.JsonMember { key: "session", value: sess_id }
+        light_cljs.dev_json.JsonMember { key: "code", value: code_id }
+        light_cljs.dev_json.JsonMember { key: "file", value: file_id }
+        light_cljs.dev_json.JsonMember { key: "line", value: line_id }
+        light_cljs.dev_json.JsonMember { key: "column", value: col_id }
+    ]
+    let root = light_cljs.dev_json.JsonId { index: doc.nodes.len() }
+    doc.nodes.push(.Object(move members))
+    let out = std.bytes.Bytes.new()
+    doc.write(root, mut out)
+    out.to_str() ?? "{}"
+}

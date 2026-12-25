@@ -978,6 +978,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             light_cljs.stage6k_cli.run_stage6k_cmd(args)
         }
     }
+    if cmd.starts_with("stage6l-") {
+        return provide { std.sys.Clock.Live } {
+            light_cljs.stage6l_cli.run_stage6l_cmd(args)
+        }
+    }
     if cmd.starts_with("stage6i-") {
         return provide { std.sys.Clock.Live } {
             light_cljs.stage6i_cli.run_stage6i_cmd(args)
@@ -1018,6 +1023,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     }
     if cmd == "init" {
         return light_cljs.init_cli.run_init_cmd(args)
+    }
+    if cmd == "test" {
+        return light_cljs.test_cli.run_test_cli(args)
     }
     if cmd.starts_with("stage6h2-") {
         return provide { std.sys.SystemProcess } {

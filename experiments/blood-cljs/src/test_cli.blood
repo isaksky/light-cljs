@@ -1,0 +1,220 @@
+namespace light_cljs.test_cli
+
+// Port of `USAGE` and flag parsing from `src/test_cli.rs`.
+
+pub const USAGE: str = "light-cljs test [NAMESPACE ...] [--ns-regexp REGEX] [--source-paths DIR ...] [--deps | --deps-file PATH | --deps-alias ALIAS ... | --no-deps] [FLAGS]\n\nDiscover the cljs.test namespaces of the source roots, compile a runner of them\nwith the persistent compiler cache, and run it in the embedded JavaScript engine. Test\noutput goes to stdout; the exit status is 0 only when every test passed.\n\n  NAMESPACE           Run this namespace (repeatable); it must be under a root\n  --ns-regexp REGEX   Also run each namespace whose name REGEX, a JavaScript\n                      regular expression, finds a match in; -test$ when\n                      neither this nor a NAMESPACE is given\n  --source-paths DIR  Source root, repeatable; without one, the :source-paths\n                      (and :deps) of light-cljs.edn, whose :cache-root,\n                      :cache-retention and :cache-blockers apply too\n  --deps              Resolve source roots from deps.edn (next to light-cljs.edn\n                      when configured, or in the current directory otherwise)\n  --deps-file PATH    Resolve source roots from PATH instead of deps.edn\n  --deps-alias ALIAS  Apply root alias ALIAS (:extra-paths, :extra-deps,\n                      :override-deps) from deps.edn (repeatable, in order;\n                      implies --deps and replaces :deps :aliases)\n  --no-deps           Disable :deps from light-cljs.edn\n  --cache-dir DIR | --no-cache, --cache-blocker NS, --cache-retention N,\n  --macro-memory-limit N, --config KEY=EDN, --elide-asserts, --jobs N,\n  --stats             As for compile --entry\n  --memory-limit N    JavaScript heap bytes of the run (67108864)\n\nSynchronous tests and promise-based tests (^:async deftest, async with a\npromise) run; the heap is ECMAScript only, with console but no timers, DOM or\nNode APIs, so tests that need them belong in a :node-test or :browser-test\nbuild of light-cljs.edn."
+
+@derive(Copy, Eq, Show)
+pub enum DepsMode {
+    Default
+    Enabled
+    Disabled
+}
+
+pub struct TestCliOptions {
+    pub show_help: bool
+    pub names: Vec<str>
+    pub ns_regexp: Option<str>
+    pub roots: Vec<str>
+    pub deps_mode: DepsMode
+    pub deps_file: Option<str>
+    pub deps_aliases: Vec<str>
+    pub cache_dir: Option<str>
+    pub no_cache: bool
+    pub cache_blockers: Vec<str>
+    pub cache_retention: Option<u64>
+    pub macro_memory_limit: Option<u64>
+    pub memory_limit: Option<u64>
+    pub configs: Vec<str>
+    pub elide_asserts: bool
+    pub jobs: Option<u64>
+    pub stats: bool
+}
+
+pub fn TestCliOptions.default() -> TestCliOptions {
+    TestCliOptions {
+        show_help: false
+        names: []
+        ns_regexp: .None
+        roots: []
+        deps_mode: .Default
+        deps_file: .None
+        deps_aliases: []
+        cache_dir: .None
+        no_cache: false
+        cache_blockers: []
+        cache_retention: .None
+        macro_memory_limit: .None
+        memory_limit: .None
+        configs: []
+        elide_asserts: false
+        jobs: .None
+        stats: false
+    }
+}
+
+priv fn parse_u64_flag(flag: str, val: str) -> Result<u64, str> {
+    let opt: Option<u64> = try std.num.parse_u64(val)
+    match opt {
+        .Some(n) => .Ok(n)
+        .None => .Err("$flag expects a non-negative integer, got $val")
+    }
+}
+
+pub fn parse_args(args: [str]) -> Result<TestCliOptions, str> {
+    let opts = TestCliOptions.default()
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--help" || flag == "-h" {
+            opts.show_help = true
+            return .Ok(move opts)
+        }
+        if flag == "--ns-regexp" {
+            if opts.ns_regexp.is_some() {
+                return .Err("--ns-regexp may only be given once")
+            }
+            if i >= args.len() { return .Err("--ns-regexp requires a regular expression") }
+            opts.ns_regexp = .Some(args[i].clone())
+            i += 1
+            continue
+        }
+        if flag == "--source-paths" {
+            if i >= args.len() { return .Err("--source-paths requires a directory") }
+            opts.roots.push(args[i].clone())
+            i += 1
+            continue
+        }
+        if flag == "--deps" {
+            if opts.deps_mode is .Disabled { return .Err("--deps and --no-deps exclude each other") }
+            opts.deps_mode = .Enabled
+            continue
+        }
+        if flag == "--no-deps" {
+            if opts.deps_mode is .Enabled || opts.deps_file.is_some() || !opts.deps_aliases.is_empty() {
+                return .Err("--no-deps excludes --deps, --deps-file and --deps-alias")
+            }
+            opts.deps_mode = .Disabled
+            continue
+        }
+        if flag == "--deps-file" {
+            if opts.deps_mode is .Disabled { return .Err("--deps-file and --no-deps exclude each other") }
+            if i >= args.len() { return .Err("--deps-file requires a path") }
+            opts.deps_mode = .Enabled
+            opts.deps_file = .Some(args[i].clone())
+            i += 1
+            continue
+        }
+        if flag == "--deps-alias" {
+            if opts.deps_mode is .Disabled { return .Err("--deps-alias and --no-deps exclude each other") }
+            if i >= args.len() { return .Err("--deps-alias requires an alias") }
+            opts.deps_mode = .Enabled
+            opts.deps_aliases.push(args[i].clone())
+            i += 1
+            continue
+        }
+        if flag == "--cache-dir" {
+            if i >= args.len() { return .Err("--cache-dir requires a directory") }
+            opts.cache_dir = .Some(args[i].clone())
+            i += 1
+            continue
+        }
+        if flag == "--no-cache" {
+            opts.no_cache = true
+            continue
+        }
+        if flag == "--cache-blocker" {
+            if i >= args.len() { return .Err("--cache-blocker requires a namespace") }
+            opts.cache_blockers.push(args[i].clone())
+            i += 1
+            continue
+        }
+        if flag == "--cache-retention" {
+            if i >= args.len() { return .Err("--cache-retention requires a count") }
+            match parse_u64_flag(flag, args[i]) {
+                .Ok(n) => opts.cache_retention = .Some(n)
+                .Err(e) => return .Err(e)
+            }
+            i += 1
+            continue
+        }
+        if flag == "--macro-memory-limit" {
+            if i >= args.len() { return .Err("--macro-memory-limit requires a count") }
+            match parse_u64_flag(flag, args[i]) {
+                .Ok(n) => opts.macro_memory_limit = .Some(n)
+                .Err(e) => return .Err(e)
+            }
+            i += 1
+            continue
+        }
+        if flag == "--memory-limit" {
+            if i >= args.len() { return .Err("--memory-limit requires a count") }
+            match parse_u64_flag(flag, args[i]) {
+                .Ok(n) => opts.memory_limit = .Some(n)
+                .Err(e) => return .Err(e)
+            }
+            i += 1
+            continue
+        }
+        if flag == "--config" {
+            if i >= args.len() { return .Err("--config requires KEY=EDN") }
+            opts.configs.push(args[i].clone())
+            i += 1
+            continue
+        }
+        if flag == "--elide-asserts" {
+            opts.elide_asserts = true
+            continue
+        }
+        if flag == "--jobs" {
+            if i >= args.len() { return .Err("--jobs requires a count") }
+            match parse_u64_flag(flag, args[i]) {
+                .Ok(n) => opts.jobs = .Some(n)
+                .Err(e) => return .Err(e)
+            }
+            i += 1
+            continue
+        }
+        if flag == "--stats" {
+            opts.stats = true
+            continue
+        }
+        if flag.starts_with("-") {
+            return .Err("$flag is not a flag of test\n\n$USAGE")
+        }
+        opts.names.push(flag.clone())
+    }
+    if opts.no_cache && opts.cache_dir.is_some() {
+        return .Err("--no-cache and --cache-dir exclude each other")
+    }
+    .Ok(move opts)
+}
+
+pub fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    match parse_args(rest) {
+        .Ok(opts) => {
+            if opts.show_help {
+                let out = std.bytes.Bytes.new()
+                out.push_str(USAGE)
+                out.push_byte('\n')
+                return try {
+                    std.sys.Stdio.write_out(out)?
+                    0
+                } catch {
+                    std.sys.IoError { .. } => 1
+                }
+            }
+            std.sys.Stdio.eprintln("light-cljs test execution requires the full Blood JS runtime (Stage 7H+)")
+            2
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}

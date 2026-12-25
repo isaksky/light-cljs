@@ -1,0 +1,97 @@
+namespace light_cljs.stage6l_cli
+
+@overflow(wrap)
+priv fn add_wrap(a: u64, b: u64) -> u64 { a + b }
+
+priv fn write_stdout(out: std.bytes.Bytes) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 100 { out.push_byte('0') }
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn cmd_smoke() -> u8 needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    let p1 = light_cljs.dev_server_util.served_prefix("/work/app/src", "/work/app/dev").is_some()
+    let l1 = light_cljs.dev_server_util.loopback_host("[::1]:9630")
+    let l2 = light_cljs.dev_server_util.loopback_host("example.com:9630")
+    let d1 = light_cljs.dev_server_util.percent_decode("a%20b") ?? ""
+    let s1 = light_cljs.dev_server_util.format_sse("ok")
+    let s2 = light_cljs.dev_server_util.format_sse_named("reload", "1")
+    let req = light_cljs.dev_server_util.parse_http_request_line("GET /events HTTP/1.1\r\n")
+    let req_ok = req == .Some(("GET", "/events"))
+    out.push_str("dev p1=$p1 l1=$l1 l2=$l2 d1=$d1 req=$req_ok sse=${s1.len()},${s2.len()}\n")
+
+    let n1 = light_cljs.repl_connect.next_forms("(+ 1 2)")
+    let n2 = light_cljs.repl_connect.next_forms("(+ 1")
+    let n3 = light_cljs.repl_connect.next_forms("  ;; hi\n")
+    let n4 = light_cljs.repl_connect.next_forms(")")
+    let op = light_cljs.repl_connect.build_open_request(.Some("dev"))
+    let ev = light_cljs.repl_connect.build_eval_request("s1", "(+ 1 2)", light_cljs.repl_connect.FILE, 1, 1)
+    let n_str = "forms=${n1 is .Forms(_)} inc=${n2 == .Incomplete} emp=${n3 == .Empty} err=${n4 is .Error(_)}"
+    out.push_str("repl $n_str open=$op ev_len=${ev.len()}\n")
+
+    let parsed = light_cljs.test_cli.parse_args(["--source-paths", "src", "--elide-asserts", "app.core-test"])
+    out.push_str("test_cli ok=${parsed.is_ok()}\n")
+    write_stdout(out)
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let best_d: u64 = std.u64.MAX
+    let chk_d: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let acc: u64 = 0
+        for _ in 0..5000u64 {
+            if light_cljs.dev_server_util.loopback_host("127.0.0.1:9630") { acc = add_wrap(acc, 1) }
+            if light_cljs.dev_server_util.percent_decode("foo%20bar%2Fbaz") is .Some(s) { acc = add_wrap(acc, s.len()) }
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk_d = acc
+        if dt < best_d { best_d = dt }
+    }
+
+    let sample = "(ns app.core (:require [app.util :as u]))\n(defn f [x] (+ x 1))\n"
+    let best_r: u64 = std.u64.MAX
+    let chk_r: u64 = 0
+    for _ in 0..5 {
+        let t0 = std.sys.Clock.now()
+        let acc: u64 = 0
+        for _ in 0..1000u64 {
+            if light_cljs.repl_connect.next_forms(sample) is .Forms(end) { acc = add_wrap(acc, end) }
+        }
+        let dt = std.sys.Clock.now() - t0
+        chk_r = acc
+        if dt < best_r { best_r = dt }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("bench dev-util-ops ms=")
+    push_ms(mut out, best_d)
+    out.push_str(" checksum=$chk_d\n")
+    out.push_str("bench repl-next-forms ms=")
+    push_ms(mut out, best_r)
+    out.push_str(" checksum=$chk_r\n")
+    write_stdout(out)
+}
+
+pub fn run_stage6l_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let cmd = args[0].clone()
+    if cmd == "stage6l-smoke" { return cmd_smoke() }
+    if cmd == "stage6l-bench" { return cmd_bench() }
+    std.sys.Stdio.eprintln("unknown stage6l command: $cmd")
+    2
+}
