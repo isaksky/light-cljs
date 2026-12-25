@@ -963,6 +963,7 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
     while h.map_entries.len() > mw {
         let _ = h.map_entries.pop() catch { std.NotFound { .. } => break }
     }
+    h.map_indices.clear()
 
     compact_dates(g.date_map, mut h.dates)
 
@@ -1254,6 +1255,7 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     mark_roots(mut g, h, extra_roots)
     let ephemeron_rounds = resolve_ephemerons(mut g, h)
     let weak_swept = sweep_weak_collections(g, mut h)
+    h.map_indices.clear()
 
     let _ = assign_dense(mut g.obj_map)
     let live_strs = assign_dense(mut g.str_map)

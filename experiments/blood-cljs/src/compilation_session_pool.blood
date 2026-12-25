@@ -25,6 +25,8 @@ pub struct EngineSnapshot {
     pub prefix_cursor: u64
     pub prefix_bundles: u64
     pub prefix_env_bundles: u64
+    pub delta_ops: Vec<light_cljs.macro_host.MacroDeltaOp>
+    pub use_delta_mode: bool
 }
 
 pub fn EngineSnapshot.empty(macro_version: u64) -> EngineSnapshot {
@@ -40,6 +42,8 @@ pub fn EngineSnapshot.empty(macro_version: u64) -> EngineSnapshot {
         prefix_cursor: 0
         prefix_bundles: 0
         prefix_env_bundles: 0
+        delta_ops: []
+        use_delta_mode: false
     }
 }
 
@@ -68,6 +72,37 @@ pub fn EngineSnapshot.from_macro_host(
         prefix_cursor
         prefix_bundles
         prefix_env_bundles
+        delta_ops: []
+        use_delta_mode: false
+    })
+}
+
+pub fn EngineSnapshot.from_macro_host_delta(
+    mut mh: light_cljs.macro_host.MacroHost
+    macro_version: u64
+    prefix_cursor: u64
+    prefix_bundles: u64
+    prefix_env_bundles: u64
+) -> Result<EngineSnapshot, str> {
+    let base_bbps = mh.ensure_base_bbps()?
+    let delta_ops = mh.clone_delta_log()
+    let known_macros = mh.clone_known_macros()
+    let uses_classify = mh.uses_classify()
+    let macro_dep_ns = mh.clone_macro_dep_ns()
+    .Ok(EngineSnapshot {
+        bbps_image: move base_bbps
+        vm_snap: .None
+        macro_version
+        known_macros: move known_macros
+        config_entries: []
+        resource_files: []
+        uses_classify
+        macro_dep_ns: move macro_dep_ns
+        prefix_cursor
+        prefix_bundles
+        prefix_env_bundles
+        delta_ops: move delta_ops
+        use_delta_mode: true
     })
 }
 
@@ -99,6 +134,8 @@ pub struct EngineWorkerSlot {
     pub active: bool
     pub macro_version: u64
     pub prefix_cursor: u64
+    pub delta_mode: bool
+    pub applied_deltas: u64
     pub capabilities: EngineWorkerCapabilities
     pub host: Option<light_cljs.macro_host.MacroHost>
 }
@@ -109,6 +146,8 @@ pub fn EngineWorkerSlot.inactive(slot_id: u64, caps: EngineWorkerCapabilities) -
         active: false
         macro_version: 0
         prefix_cursor: 0
+        delta_mode: false
+        applied_deltas: 0
         capabilities: caps
         host: .None
     }
@@ -119,6 +158,41 @@ pub fn EngineWorkerSlot.inactive(slot_id: u64, caps: EngineWorkerCapabilities) -
 pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool {
     if !slot.capabilities.bbps_fork_available {
         return false
+    }
+    if snap.use_delta_mode {
+        if snap.bbps_image.is_empty() {
+            return false
+        }
+        let need_boot = slot.host.is_none() || !slot.delta_mode || slot.applied_deltas > snap.delta_ops.len()
+        if need_boot {
+            let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(snap.bbps_image) else {
+                return false
+            }
+            host0.set_record_deltas(false)
+            slot.host = .Some(move host0)
+            slot.delta_mode = true
+            slot.applied_deltas = 0
+        }
+        let .Some(host) = std.mem.replace(mut slot.host, .None) else {
+            return false
+        }
+        if slot.applied_deltas < snap.delta_ops.len() {
+            if host.apply_delta_slice(snap.delta_ops[slot.applied_deltas..snap.delta_ops.len()]) is .Err(_) {
+                slot.retire()
+                return false
+            }
+            slot.applied_deltas = snap.delta_ops.len()
+        }
+        host.set_uses_classify(snap.uses_classify)
+        let dep_items = snap.macro_dep_ns.items_view()
+        for i in 0..dep_items.len() {
+            host.add_macro_dep_ns(dep_items[i])
+        }
+        slot.host = .Some(move host)
+        slot.active = true
+        slot.macro_version = snap.macro_version
+        slot.prefix_cursor = snap.prefix_cursor
+        return true
     }
     let host_res: Result<light_cljs.macro_host.MacroHost, str> = match snap.vm_snap {
         .Some(ms) => {
@@ -160,6 +234,8 @@ pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: Eng
     }
     slot.host = .Some(move host)
     slot.active = true
+    slot.delta_mode = false
+    slot.applied_deltas = 0
     slot.macro_version = snap.macro_version
     slot.prefix_cursor = snap.prefix_cursor
     true
@@ -174,6 +250,8 @@ pub fn EngineWorkerSlot.retire(mut slot: EngineWorkerSlot) {
     slot.active = false
     slot.macro_version = 0
     slot.prefix_cursor = 0
+    slot.delta_mode = false
+    slot.applied_deltas = 0
 }
 
 pub linear enum PoolWorkItem {

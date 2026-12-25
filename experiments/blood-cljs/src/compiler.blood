@@ -2642,6 +2642,17 @@ priv fn submit_pending_deferred_batch(
     move out_wave
 }
 
+priv fn has_at_least_uncached(ordered: [NamespaceSource], start: u64, skip_names: Set<str>, need: u64) -> bool {
+    let cnt: u64 = 0
+    for i in start..ordered.len() {
+        if !skip_names.contains(ordered[i].name) {
+            cnt += 1
+            if cnt >= need { return true }
+        }
+    }
+    false
+}
+
 priv fn analyze_entry_with_backend_config_parallel(
     mut ld: Loader
     module_opt: Option<light_cljs.module.Module>
@@ -2681,6 +2692,7 @@ priv fn analyze_entry_with_backend_config_parallel(
     let cached_eng: light_cljs.parallel_top_level.EngineSnapOpt = light_cljs.parallel_top_level.EngineSnapOpt.none()
     let cached_eng_cursor: u64 = 0
     let cached_eng_macro_ver: u64 = 0
+    let cached_eng_globals: u64 = 0
     let cached_eng_epoch: u64 = 0
     let deferred_submitted_up_to: u64 = 0
     let known_macros: Set<str> = Set.new()
@@ -2745,8 +2757,10 @@ priv fn analyze_entry_with_backend_config_parallel(
             if max_eng > 0 && na.has_macros() {
                 if pt.has_ready_engine_candidate(index, ld.ordered.len(), file_descs.view_of(), known_macros, macro_ver, 0, cfg.options.warning_mode, empty_skips)
                     || (!na.uses_classify() && (cached_eng.is_none() || cached_eng_macro_ver != macro_ver || cached_eng_epoch != pt.foreign_mutation_epoch)) {
-                    let eng_cursor = na.engine_cursor()
-                    let eng_stale = cached_eng.is_none() || cached_eng_macro_ver != macro_ver || cached_eng_cursor != eng_cursor || cached_eng_epoch != pt.foreign_mutation_epoch
+                    let eng_stale = cached_eng.is_none()
+                        || cached_eng_macro_ver != macro_ver
+                        || cached_eng_epoch != pt.foreign_mutation_epoch
+                        || (na.uses_classify() && cached_eng_globals != na.globals_len())
                     if eng_stale {
                         if na.pending_merges() > 0 {
                             while na.pending_merges() > 0 {
@@ -2790,18 +2804,25 @@ priv fn analyze_entry_with_backend_config_parallel(
                             if loop_err.is_some() { break }
                         }
                         if na.pending_merges() == 0 {
-                            let eng_cursor2 = na.engine_cursor()
                             if na.capture_engine_snapshot() is .Ok(esnap) {
+                                let esnap_cursor = esnap.prefix_cursor
                                 let old_e = std.mem.replace(mut cached_eng, light_cljs.parallel_top_level.EngineSnapOpt.some(std.sync.Shared.new(move esnap)))
                                 old_e.release()
-                                cached_eng_cursor = eng_cursor2
+                                cached_eng_cursor = esnap_cursor
                                 cached_eng_macro_ver = na.macro_version()
+                                cached_eng_globals = na.globals_len()
                                 cached_eng_epoch = pt.foreign_mutation_epoch
                                 pt.admit_engine_workers(max_eng)
                             }
                         }
                     }
                 }
+            }
+            macro_ver = na.macro_version()
+            if !known_macros_init || known_macros_ver != macro_ver {
+                known_macros = if na.has_macros() { na.known_macros() } else { Set.new() }
+                known_macros_ver = macro_ver
+                known_macros_init = true
             }
 
             // Dispatch ready lookahead namespaces sharing one immutable CompactResolutionSnapshot.
@@ -3506,6 +3527,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
     let cached_eng: light_cljs.parallel_top_level.EngineSnapOpt = light_cljs.parallel_top_level.EngineSnapOpt.none()
     let cached_eng_cursor: u64 = 0
     let cached_eng_macro_ver: u64 = 0
+    let cached_eng_globals: u64 = 0
     let cached_eng_epoch: u64 = 0
     let known_macros: Set<str> = Set.new()
     let known_macros_ver: u64 = 0
@@ -3596,15 +3618,19 @@ priv fn analyze_entry_with_backend_cached_parallel(
             }
             if max_eng > 0 && na.has_macros() {
                 if pt.has_ready_engine_candidate(index, ld.ordered.len(), file_descs.view_of(), known_macros, macro_ver, 0, cfg.options.warning_mode, skip_names)
-                    || (!na.uses_classify() && index >= first_miss_idx) {
-                    let eng_cursor = na.engine_cursor()
-                    let eng_stale = cached_eng.is_none() || cached_eng_macro_ver != macro_ver || cached_eng_cursor != eng_cursor || cached_eng_epoch != pt.foreign_mutation_epoch
+                    || (!na.uses_classify() && has_at_least_uncached(ld.ordered.view_of(), index, skip_names, 4)) {
+                    let eng_stale = cached_eng.is_none()
+                        || cached_eng_macro_ver != macro_ver
+                        || cached_eng_epoch != pt.foreign_mutation_epoch
+                        || (na.uses_classify() && cached_eng_globals != na.globals_len())
                     if eng_stale && na.pending_merges() == 0 {
                         if na.capture_engine_snapshot() is .Ok(esnap) {
+                            let esnap_cursor = esnap.prefix_cursor
                             let old_e = std.mem.replace(mut cached_eng, light_cljs.parallel_top_level.EngineSnapOpt.some(std.sync.Shared.new(move esnap)))
                             old_e.release()
-                            cached_eng_cursor = eng_cursor
-                            cached_eng_macro_ver = macro_ver
+                            cached_eng_cursor = esnap_cursor
+                            cached_eng_macro_ver = na.macro_version()
+                            cached_eng_globals = na.globals_len()
                             cached_eng_epoch = pt.foreign_mutation_epoch
                             pt.admit_engine_workers(max_eng)
                         }

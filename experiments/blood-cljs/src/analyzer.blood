@@ -977,31 +977,18 @@ pub fn NamespaceAnalysis.set_macro_base_bbps(mut na: NamespaceAnalysis, bytes: [
 }
 
 pub fn NamespaceAnalysis.engine_cursor(na: NamespaceAnalysis) -> u64 {
-    if na.macro_host.uses_classify() {
-        na.program.globals.len()
-    } else {
-        na.macro_version
-    }
+    na.macro_host.delta_len()
 }
 
 pub fn NamespaceAnalysis.capture_engine_snapshot(
     mut na: NamespaceAnalysis
 ) -> Result<light_cljs.compilation_session.EngineSnapshot, str> {
-    match na.macro_host.sync_definitions(na.program) {
-        .Ok(_) => ()
-        .Err(msg) => {
-            if msg == "macro host not booted" {
-                let _ = na.macro_host.snapshot_bbps()?
-                na.macro_host.sync_definitions(na.program)?
-            } else {
-                return .Err(move msg)
-            }
-        }
-    }
-    light_cljs.compilation_session.EngineSnapshot.from_macro_host(
+    na.macro_host.sync_definitions_delta(na.program)?
+    let cursor = na.macro_host.delta_len()
+    light_cljs.compilation_session.EngineSnapshot.from_macro_host_delta(
         mut na.macro_host,
         na.macro_version,
-        na.engine_cursor(),
+        cursor,
         0,
         0
     )

@@ -1233,12 +1233,75 @@ priv fn clz32(x: u32) -> i64 {
     n
 }
 
-priv fn map_find(h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.value.Value) -> Option<u64> {
-    for i in 0..h.map_entries[mid].len() {
-        let (ek, _) = h.map_entries[mid][i]
-        if bbp.vm.eval_core.same_value_zero(h, ek, key) { return .Some(i) }
+priv fn map_norm_word(key: bbp.vm.value.Value) -> u64 {
+    if bbp.vm.value.is_number(key) {
+        let n = bbp.vm.value.num(key)
+        if n == 0.0f64 { return 0.0f64.to_bits() }
+        if n.is_nan() { return 0x7ff8000000000000 }
+        return n.to_bits()
     }
-    .None
+    key.word
+}
+
+priv fn map_index_insert(mut h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.value.Value, idx: u64) {
+    if bbp.vm.value.is_bigint(key) { return }
+    if bbp.vm.value.is_string(key) {
+        let ks = h.str_as_utf8(key)
+        h.map_indices[mid].strs.insert(move ks, idx)
+    } else {
+        h.map_indices[mid].words.insert(map_norm_word(key), idx)
+    }
+}
+
+priv fn map_ensure_index(mut h: bbp.vm.eval_core.VmHeap, mid: u64) {
+    while h.map_indices.len() <= mid {
+        h.map_indices.push(bbp.vm.eval_core.JsMapIndex.empty())
+    }
+    if h.map_indices[mid].active { return }
+    h.map_indices[mid].words.clear()
+    h.map_indices[mid].strs.clear()
+    let n = h.map_entries[mid].len()
+    for i in 0..n {
+        let ek = h.map_entries[mid][i].0
+        map_index_insert(mut h, mid, ek, i)
+    }
+    h.map_indices[mid].active = true
+}
+
+priv fn map_invalidate_index(mut h: bbp.vm.eval_core.VmHeap, mid: u64) {
+    if mid < h.map_indices.len() && h.map_indices[mid].active {
+        h.map_indices[mid].active = false
+        h.map_indices[mid].words.clear()
+        h.map_indices[mid].strs.clear()
+    }
+}
+
+priv fn map_find_indexed(mut h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.value.Value) -> Option<u64> {
+    if h.map_entries[mid].len() < 16 || bbp.vm.value.is_bigint(key) {
+        for i in 0..h.map_entries[mid].len() {
+            let (ek, _) = h.map_entries[mid][i]
+            if bbp.vm.eval_core.same_value_zero(h, ek, key) { return .Some(i) }
+        }
+        return .None
+    }
+    map_ensure_index(mut h, mid)
+    if bbp.vm.value.is_string(key) {
+        return h.map_indices[mid].strs.lookup(h.str_as_utf8(key))
+    }
+    h.map_indices[mid].words.lookup(map_norm_word(key))
+}
+
+priv fn map_set_indexed(mut h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.value.Value, val: bbp.vm.value.Value) {
+    match map_find_indexed(mut h, mid, key) {
+        .Some(idx) => h.map_entries[mid][idx] = (key, val)
+        .None => {
+            let idx = h.map_entries[mid].len()
+            h.map_entries[mid].push((key, val))
+            if mid < h.map_indices.len() && h.map_indices[mid].active {
+                map_index_insert(mut h, mid, key, idx)
+            }
+        }
+    }
 }
 
 priv fn arr_copy_elems(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> Vec<bbp.vm.value.Value> {
@@ -1598,11 +1661,7 @@ pub fn call_builtin(
                     if bbp.vm.value.is_object(pair) {
                         let pk = h.get_prop(pair, "0")
                         let pv = h.get_prop(pair, "1")
-                        if map_find(h, mid.to_u64(), pk) is .Some(idx) {
-                            h.map_entries[mid.to_u64()][idx] = (pk, pv)
-                        } else {
-                            h.map_entries[mid.to_u64()].push((pk, pv))
-                        }
+                        map_set_indexed(mut h, mid.to_u64(), pk, pv)
                     }
                 }
             }
@@ -1617,8 +1676,12 @@ pub fn call_builtin(
             if !bbp.vm.value.is_undefined(a0) && !bbp.vm.value.is_null(a0) {
                 let items = arr_copy_elems(h, a0)
                 for it in items {
-                    if map_find(h, mid.to_u64(), it).is_none() {
+                    if map_find_indexed(mut h, mid.to_u64(), it).is_none() {
+                        let idx = h.map_entries[mid.to_u64()].len()
                         h.map_entries[mid.to_u64()].push((it, bbp.vm.value.js_undefined()))
+                        if mid.to_u64() < h.map_indices.len() && h.map_indices[mid.to_u64()].active {
+                            map_index_insert(mut h, mid.to_u64(), it, idx)
+                        }
                     }
                 }
             }
@@ -3281,26 +3344,23 @@ pub fn call_builtin(
         // --- Map / Set ---
         B_MAP_P_GET => {
             let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
-            match map_find(h, mid, a0) {
+            match map_find_indexed(mut h, mid, a0) {
                 .Some(idx) => h.map_entries[mid][idx].1
                 .None => bbp.vm.value.js_undefined()
             }
         }
         B_MAP_P_SET => {
             let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
-            match map_find(h, mid, a0) {
-                .Some(idx) => h.map_entries[mid][idx] = (a0, a1)
-                .None => h.map_entries[mid].push((a0, a1))
-            }
+            map_set_indexed(mut h, mid, a0, a1)
             recv
         }
         B_MAP_P_HAS | B_SET_P_HAS => {
             let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
-            bbp.vm.value.boolean(map_find(h, mid, a0).is_some())
+            bbp.vm.value.boolean(map_find_indexed(mut h, mid, a0).is_some())
         }
         B_MAP_P_DELETE | B_SET_P_DELETE => {
             let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
-            let .Some(idx) = map_find(h, mid, a0) else { return bbp.vm.value.boolean(false) }
+            let .Some(idx) = map_find_indexed(mut h, mid, a0) else { return bbp.vm.value.boolean(false) }
             let last = h.map_entries[mid].len() - 1
             let i = idx
             while i < last {
@@ -3308,11 +3368,13 @@ pub fn call_builtin(
                 i += 1
             }
             let _ = h.map_entries[mid].pop() catch { std.NotFound { .. } => (bbp.vm.value.js_undefined(), bbp.vm.value.js_undefined()) }
+            map_invalidate_index(mut h, mid)
             bbp.vm.value.boolean(true)
         }
         B_MAP_P_CLEAR | B_SET_P_CLEAR => {
             let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
             h.map_entries[mid].clear()
+            map_invalidate_index(mut h, mid)
             bbp.vm.value.js_undefined()
         }
         B_MAP_P_FOR_EACH => {
@@ -3330,7 +3392,13 @@ pub fn call_builtin(
         }
         B_SET_P_ADD => {
             let mid = h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()
-            if map_find(h, mid, a0).is_none() { h.map_entries[mid].push((a0, bbp.vm.value.js_undefined())) }
+            if map_find_indexed(mut h, mid, a0).is_none() {
+                let idx = h.map_entries[mid].len()
+                h.map_entries[mid].push((a0, bbp.vm.value.js_undefined()))
+                if mid < h.map_indices.len() && h.map_indices[mid].active {
+                    map_index_insert(mut h, mid, a0, idx)
+                }
+            }
             recv
         }
         B_SET_P_FOR_EACH => {

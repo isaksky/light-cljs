@@ -1597,7 +1597,7 @@ pub fn NamespaceAnalysis.drain_front_with_results(
                 let used_pre = false
                 if precomputed.remove(ui) is .Some(du_pub) {
                     let glen = pn.analyzer.program.globals.len()
-                    let fresh = du_pub.snap_macro_version == na.macro_version
+                    let fresh = (!pn.analyzer.macro_host.uses_classify() || du_pub.snap_globals_len == glen)
                         && du_pub.snap_foreign_epoch == foreign_epoch
                         && !du_pub.mutated_existing_globals
                         && !has_global_in_ns_since(pn.analyzer.program.globals.view_of(), du_pub.snap_globals_len, pn.analyzer.ns)

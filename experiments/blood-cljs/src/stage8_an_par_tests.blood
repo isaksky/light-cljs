@@ -389,3 +389,116 @@ test "stage8g macro-calling deferred units fan out deterministically across jobs
         }
     }
 }
+
+test "stage8h interleaved multi-macro parallel parity and incremental delta worker sync" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let files: Vec<(str, str)> = [
+                ("s8h/m1.cljs", "(ns s8h.m1)\n(defmacro inc1 [x] (list '+ x 1))\n"),
+                ("s8h/c1.cljs", "(ns s8h.c1 (:require [s8h.m1 :as m]))\n(defn f1 [x] (m/inc1 x))\n(defn g1 [x] (m/inc1 (* x 2)))\n"),
+                ("s8h/c2.cljs", "(ns s8h.c2 (:require [s8h.m1 :as m]))\n(defn f2 [x] (m/inc1 (+ x 3)))\n"),
+                ("s8h/m2.cljs", "(ns s8h.m2)\n(defmacro mul2 [x] (list '* x 2))\n"),
+                ("s8h/c3.cljs", "(ns s8h.c3 (:require [s8h.m1 :as m1] [s8h.m2 :as m2]))\n(defn f3 [x] (m2/mul2 (m1/inc1 x)))\n"),
+                ("s8h/c4.cljs", "(ns s8h.c4 (:require [s8h.m2 :as m2]))\n(defn f4 [x] (m2/mul2 (+ x 5)))\n"),
+                ("s8h/m3.cljs", "(ns s8h.m3)\n(defmacro add7 [x] (list '+ x 7))\n"),
+                ("s8h/c5.cljs", "(ns s8h.c5 (:require [s8h.m3 :as m3]))\n(defn f5 [x] (m3/add7 x))\n"),
+                ("s8h/c6.cljs", "(ns s8h.c6 (:require [s8h.m1 :as m1] [s8h.m3 :as m3]))\n(defn f6 [x] (m3/add7 (m1/inc1 x)))\n"),
+                ("s8h/main.cljs", "(ns s8h.main (:require [s8h.c1 :as c1] [s8h.c2 :as c2] [s8h.c3 :as c3] [s8h.c4 :as c4] [s8h.c5 :as c5] [s8h.c6 :as c6]))\n(+ (c1/f1 1) (c1/g1 2) (c2/f2 3) (c3/f3 4) (c4/f4 5) (c5/f5 6) (c6/f6 7))\n")
+            ]
+            let (js1, w1) = compile_mem(files.view_of(), "s8h.main", 1, false)?
+            let (js2, w2) = compile_mem(files.view_of(), "s8h.main", 2, false)?
+            let (js4, w4) = compile_mem(files.view_of(), "s8h.main", 4, false)?
+            let (js8, w8) = compile_mem(files.view_of(), "s8h.main", 8, false)?
+            assert js1 == js2
+            assert js1 == js4
+            assert js1 == js8
+            assert w1.len() == w2.len()
+            assert w1.len() == w4.len()
+            assert w1.len() == w8.len()
+
+            // Verify EngineWorkerSlot advances applied_deltas incrementally across two snapshots.
+            let opts = light_cljs.analyzer.default_options()
+            let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .Some(211), false)
+            let .Ok(im1) = mk_ns_input("s8hd.m1", "s8hd/m1.cljs", "(ns s8hd.m1)\n(defmacro a [x] (list '+ x 1))\n", 0, [], []) else { assert false; return }
+            let _ = na.analyze_one(im1, false)?
+            while na.pending_merges() > 0 { let _ = na.drain_front()? }
+            let .Ok(esnap1) = na.capture_engine_snapshot() else { assert false; return }
+            assert esnap1.use_delta_mode
+            let dlen1 = esnap1.delta_ops.len()
+            assert dlen1 > 0
+            let slot = light_cljs.compilation_session.EngineWorkerSlot.inactive(
+                0,
+                light_cljs.compilation_session.EngineWorkerCapabilities.with_bbps_fork(
+                    light_cljs.compilation_session.PoolPolicy.plain_only(2),
+                    1
+                )
+            )
+            assert slot.fork_from_snapshot(esnap1)
+            assert slot.delta_mode
+            assert slot.applied_deltas == dlen1
+
+            let .Ok(im2) = mk_ns_input("s8hd.m2", "s8hd/m2.cljs", "(ns s8hd.m2)\n(defmacro b [x] (list '* x 3))\n", 1, [], []) else { assert false; return }
+            let _ = na.analyze_one(im2, false)?
+            while na.pending_merges() > 0 { let _ = na.drain_front()? }
+            let .Ok(esnap2) = na.capture_engine_snapshot() else { assert false; return }
+            assert esnap2.use_delta_mode
+            let dlen2 = esnap2.delta_ops.len()
+            assert dlen2 > dlen1
+            assert slot.fork_from_snapshot(esnap2)
+            assert slot.delta_mode
+            assert slot.applied_deltas == dlen2
+            slot.retire()
+        }
+    }
+}
+
+test "stage8h JsMapIndex O(1) map set weakmap parity across delete clear and gc" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let setup = """
+        globalThis.__m = new Map();
+        globalThis.__s = new Set();
+        globalThis.__wm = new WeakMap();
+        globalThis.__objs = [];
+        for (let i = 0; i < 45; i++) {
+            __m.set('k' + i, i * 2);
+            __s.add('s' + i);
+        }
+        __m.set('k10', 999);
+        __m.set(-0, 'zero');
+        __m.set(NaN, 'nan');
+        __s.add(-0);
+        __s.add(NaN);
+        for (let i = 0; i < 25; i++) {
+            const o = { id: i };
+            __objs.push(o);
+            __wm.set(o, i + 100);
+        }
+        __m.delete('k5');
+        __s.delete('s5');
+        __wm.delete(__objs[3]);
+        'setup';
+    """
+    let r1 = vm.eval_script(setup, 5000000)
+    assert r1.status == .Returned
+    let _ = vm.collect_gc()
+    let check = """
+        let ok = true;
+        if (__m.get('k0') !== 0) ok = false;
+        if (__m.get('k10') !== 999) ok = false;
+        if (__m.get('k44') !== 88) ok = false;
+        if (__m.has('k5')) ok = false;
+        if (__m.get(0) !== 'zero') ok = false;
+        if (__m.get(NaN) !== 'nan') ok = false;
+        if (!__s.has('s0') || !__s.has('s44') || __s.has('s5')) ok = false;
+        if (!__s.has(0) || !__s.has(NaN)) ok = false;
+        if (__wm.get(__objs[0]) !== 100 || __wm.get(__objs[24]) !== 124 || __wm.has(__objs[3])) ok = false;
+        __m.set('after_gc', 77);
+        if (__m.get('after_gc') !== 77) ok = false;
+        __m.clear();
+        if (__m.has('k0') || __m.size !== 0) ok = false;
+        ok ? 'ok' : 'fail';
+    """
+    let r2 = vm.eval_script(check, 5000000)
+    assert r2.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r2.value) == "ok"
+}

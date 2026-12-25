@@ -240,6 +240,16 @@ pub struct EvalResult {
     pub steps: i64
 }
 
+pub struct JsMapIndex {
+    pub words: Map<u64, u64>
+    pub strs: Map<str, u64>
+    pub active: bool
+}
+
+pub fn JsMapIndex.empty() -> JsMapIndex {
+    JsMapIndex { words: Map.new(), strs: Map.new(), active: false }
+}
+
 pub struct VmHeap {
     pub strings: Vec<StrEntry>
     pub units: Vec<u16>
@@ -250,6 +260,7 @@ pub struct VmHeap {
     pub symbols: Vec<str>
     pub sym_for: Map<str, u32>
     pub map_entries: Vec<Vec<(bbp.vm.value.Value, bbp.vm.value.Value)>>
+    pub map_indices: Vec<JsMapIndex>
     pub dates: Vec<f64>
     pub regexps: Vec<RegExpState>
     pub bound_fns: Vec<BoundFnState>
@@ -758,16 +769,22 @@ pub fn typeof_str(h: VmHeap, v: bbp.vm.value.Value) -> str {
 }
 
 pub fn strict_eq(h: VmHeap, a: bbp.vm.value.Value, b: bbp.vm.value.Value) -> bool {
-    if bbp.vm.value.is_number(a) && bbp.vm.value.is_number(b) {
-        return bbp.vm.value.num(a) == bbp.vm.value.num(b)
+    if a.word == b.word {
+        if bbp.vm.value.is_number(a) {
+            return !bbp.vm.value.num(a).is_nan()
+        }
+        return true
     }
-    if bbp.vm.value.is_string(a) && bbp.vm.value.is_string(b) {
-        return str_eq(h, a, b)
+    if bbp.vm.value.is_number(a) {
+        return bbp.vm.value.is_number(b) && bbp.vm.value.num(a) == bbp.vm.value.num(b)
     }
-    if bbp.vm.value.is_bigint(a) && bbp.vm.value.is_bigint(b) {
-        return bbp.vm.integer.compare(h.read_bigint(a), h.read_bigint(b)) == 0
+    if bbp.vm.value.is_string(a) {
+        return bbp.vm.value.is_string(b) && str_eq(h, a, b)
     }
-    a.word == b.word
+    if bbp.vm.value.is_bigint(a) {
+        return bbp.vm.value.is_bigint(b) && bbp.vm.integer.compare(h.read_bigint(a), h.read_bigint(b)) == 0
+    }
+    false
 }
 
 pub fn same_value_zero(h: VmHeap, a: bbp.vm.value.Value, b: bbp.vm.value.Value) -> bool {
@@ -886,8 +903,9 @@ pub fn VmHeap.get_prop_own_idx(h: VmHeap, oid: u64, key: str) -> Option<u64> {
         return h.objs[oid].prop_idx.lookup(key)
     }
     let ps = h.objs[oid].props.view_of()
+    let klen = key.len()
     for i in 0..ps.len() {
-        if ps[i].sym < 0 && ps[i].key == key {
+        if ps[i].sym < 0 && ps[i].key.len() == klen && ps[i].key == key {
             return .Some(i)
         }
     }
@@ -1539,6 +1557,7 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
         symbols: []
         sym_for: Map.new()
         map_entries: []
+        map_indices: []
         dates: []
         regexps: []
         bound_fns: []
@@ -5599,7 +5618,7 @@ pub fn run_code(mut code: bbp.vm.code.Code, step_limit: i64) -> (VmHeap, EvalRes
 priv fn empty_heap(fault: bbp.vm.code.Fault) -> VmHeap {
     VmHeap {
         strings: [], units: [], consts: [], const_keys: [], objs: [], captures: []
-        symbols: [], sym_for: Map.new(), map_entries: [], dates: [], regexps: [], bound_fns: []
+        symbols: [], sym_for: Map.new(), map_entries: [], map_indices: [], dates: [], regexps: [], bound_fns: []
         proxies: [], buffers: [], templates: []
         promises: [], promise_closures: [], promise_settled_flags: [], promise_counters: []
         microtasks: [], microtask_head: 0, suspended_asyncs: []

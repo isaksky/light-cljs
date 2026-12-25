@@ -1181,6 +1181,7 @@ priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.O
         symbols: move symbols
         sym_for: move sym_for
         map_entries: move map_entries
+        map_indices: []
         dates: copy_vec(snap.dates)
         regexps: move regexps
         bound_fns: move bound_fns
@@ -1465,6 +1466,7 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
         symbols: std.mem.replace(mut snap.symbols, [])
         sym_for: move sym_for
         map_entries: move map_entries
+        map_indices: []
         dates: std.mem.replace(mut snap.dates, [])
         regexps: std.mem.replace(mut snap.regexps, [])
         bound_fns: move bound_fns
@@ -1747,6 +1749,7 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
         h.sym_for.insert(snap.sym_for_keys[i].clone(), snap.sym_for_vals[i])
     }
     h.map_entries.clear()
+    h.map_indices.clear()
     for mr in snap.map_ranges {
         let st = mr.start.to_u64()
         let ln = mr.len.to_u64()

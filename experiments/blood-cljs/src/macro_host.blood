@@ -7,6 +7,24 @@ namespace light_cljs.macro_host
 const BOOT_STEP_LIMIT: i64 = 200000000
 const MACRO_STEP_LIMIT: i64 = 100000000
 
+pub enum MacroDeltaOp {
+    SetConfig { key: str, val: str }
+    SetResource { path: str, content: str }
+    SetProgKind { key: str, kind: str }
+    EvalUnit { unit_js: str }
+    RegisterMacro { key: str, unit_js: str }
+}
+
+priv fn clone_delta_op(op: MacroDeltaOp) -> MacroDeltaOp {
+    match op {
+        .SetConfig { key, val } => .SetConfig { key: key.clone(), val: val.clone() }
+        .SetResource { path, content } => .SetResource { path: path.clone(), content: content.clone() }
+        .SetProgKind { key, kind } => .SetProgKind { key: key.clone(), kind: kind.clone() }
+        .EvalUnit { unit_js } => .EvalUnit { unit_js: unit_js.clone() }
+        .RegisterMacro { key, unit_js } => .RegisterMacro { key: key.clone(), unit_js: unit_js.clone() }
+    }
+}
+
 pub struct MacroHost {
     booted: bool
     vm: bbp.vm.eval_core.SessionVm
@@ -29,7 +47,10 @@ pub struct MacroHost {
     macros_oid: u32
     handles_gc_gen: u64
     synced_defs: Map<str, u64>
-    pending_units: Vec<str>
+    pending_units: Vec<(str, bool)>
+    pending_prog_kinds: Vec<(str, str)>
+    delta_log: Vec<MacroDeltaOp>
+    record_deltas: bool
     macro_dep_ns: Set<str>
     macro_dep_ns_count: u64
     macro_dep_rc_count: u64
@@ -68,6 +89,9 @@ pub fn MacroHost.new() -> MacroHost {
         handles_gc_gen: 0
         synced_defs: Map.new()
         pending_units: []
+        pending_prog_kinds: []
+        delta_log: []
+        record_deltas: true
         macro_dep_ns: Set.new()
         macro_dep_ns_count: 0
         macro_dep_rc_count: 0
@@ -147,8 +171,45 @@ priv fn MacroHost.ensure_emit_assets(mut mh: MacroHost) {
     }
 }
 
+pub fn MacroHost.set_record_deltas(mut mh: MacroHost, v: bool) {
+    mh.record_deltas = v
+}
+
+pub fn MacroHost.delta_len(mh: MacroHost) -> u64 {
+    mh.delta_log.len()
+}
+
+pub fn MacroHost.clone_delta_log(mh: MacroHost) -> Vec<MacroDeltaOp> {
+    let out: Vec<MacroDeltaOp> = Vec.with_capacity(mh.delta_log.len())
+    for i in 0..mh.delta_log.len() {
+        out.push(clone_delta_op(mh.delta_log[i]))
+    }
+    out
+}
+
+pub fn MacroHost.ensure_base_bbps(mut mh: MacroHost) -> Result<Vec<u8>, str> {
+    if mh.base_bbps_cache is .Some(bs) {
+        let copy: Vec<u8> = Vec.with_capacity(bs.len())
+        for b in bs { copy.push(b) }
+        return .Ok(move copy)
+    }
+    let vm = boot_base_macro_vm()?
+    let ctrl = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(vm, mut ctrl) else {
+        return .Err("macro host base BBPS capture failed: ${ctrl.error}")
+    }
+    let img = bbp.vm.service_image.encode(snap)
+    let ret: Vec<u8> = Vec.with_capacity(img.len())
+    for b in img { ret.push(b) }
+    mh.base_bbps_cache = .Some(move img)
+    .Ok(move ret)
+}
+
 pub fn MacroHost.set_config(mut mh: MacroHost, k: str, v: str) {
     mh.config_entries.insert(k.clone(), v.clone())
+    if mh.record_deltas {
+        mh.delta_log.push(.SetConfig { key: k.clone(), val: v.clone() })
+    }
     mh.registration_version += 1
     if mh.booted {
         mh.ensure_handles()
@@ -165,6 +226,9 @@ pub fn MacroHost.set_base_bbps(mut mh: MacroHost, bytes: [u8]) {
 
 pub fn MacroHost.set_resource(mut mh: MacroHost, path: str, content: str) {
     mh.resource_files.insert(path.clone(), content.clone())
+    if mh.record_deltas {
+        mh.delta_log.push(.SetResource { path: path.clone(), content: content.clone() })
+    }
     mh.registration_version += 1
     if mh.booted {
         mh.ensure_handles()
@@ -247,6 +311,11 @@ priv fn set_prog_kind(mut mh: MacroHost, key: str, kind: str) {
         mh.ensure_handles()
         let sv = mh.vm.heap.intern_str(kind)
         mh.vm.heap.set_prop_own_flags(mh.prog_kinds_oid.to_u64(), key, sv, true)
+    } else {
+        mh.pending_prog_kinds.push((key.clone(), kind.clone()))
+    }
+    if mh.record_deltas {
+        mh.delta_log.push(.SetProgKind { key: key.clone(), kind: kind.clone() })
     }
 }
 
@@ -268,14 +337,14 @@ pub fn MacroHost.queue_program_defs(
                 let g = prog.globals[gid.index]
                 if g.name != "<entry value>" && !g.name.contains(".") {
                     let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: ei })
-                    mh.pending_units.push(move unit)
+                    mh.pending_units.push((move unit, false))
                 }
             }
             continue
         }
         if mh.side_effect_exprs.contains(ei) && is_ready_side_effect(prog, ei) {
             let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: ei })
-            mh.pending_units.push(move unit)
+            mh.pending_units.push((move unit, false))
         }
     }
 }
@@ -287,10 +356,13 @@ priv fn MacroHost.flush_pending_units(mut mh: MacroHost) -> Result<(), str> {
     mh.ensure_handles()
     let units = std.mem.replace(mut mh.pending_units, [])
     for i in 0..units.len() {
-        let unit = units[i]
+        let (unit, logged) = units[i]
         let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
         if res.status != .Returned {
             return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+        }
+        if !logged && mh.record_deltas {
+            mh.delta_log.push(.EvalUnit { unit_js: unit.clone() })
         }
     }
     .Ok(())
@@ -515,6 +587,14 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
             }
         }
     }
+    if mh.prog_kinds_oid != 0 && !mh.pending_prog_kinds.is_empty() {
+        let pk_oid = mh.prog_kinds_oid.to_u64()
+        let pks = std.mem.replace(mut mh.pending_prog_kinds, [])
+        for pi in 0..pks.len() {
+            let sv = mh.vm.heap.intern_str(pks[pi].1)
+            mh.vm.heap.set_prop_own_flags(pk_oid, pks[pi].0, sv, true)
+        }
+    }
     mh.ensure_emit_assets()
     mh.booted = true
     .Ok(())
@@ -550,6 +630,9 @@ pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapsho
     mh.config_entries.clear()
     mh.synced_defs.clear()
     mh.pending_units.clear()
+    mh.pending_prog_kinds.clear()
+    mh.delta_log.clear()
+    mh.record_deltas = true
     mh.macro_dep_ns.clear()
     mh.resource_files.clear()
     mh.uses_classify = false
@@ -679,7 +762,16 @@ pub fn MacroHost.fork_worker(mh: MacroHost) -> Result<MacroHost, str> {
         let k = dkeys[i]
         if mh.synced_defs.lookup(k) is .Some(v) { child.synced_defs.insert(k.clone(), v) }
     }
-    for i in 0..mh.pending_units.len() { child.pending_units.push(mh.pending_units[i].clone()) }
+    for i in 0..mh.pending_units.len() {
+        child.pending_units.push((mh.pending_units[i].0.clone(), mh.pending_units[i].1))
+    }
+    for i in 0..mh.pending_prog_kinds.len() {
+        child.pending_prog_kinds.push((mh.pending_prog_kinds[i].0.clone(), mh.pending_prog_kinds[i].1.clone()))
+    }
+    for i in 0..mh.delta_log.len() {
+        child.delta_log.push(clone_delta_op(mh.delta_log[i]))
+    }
+    child.record_deltas = mh.record_deltas
     let md_keys = mh.macro_dep_ns.items_view()
     for i in 0..md_keys.len() { let _ = child.macro_dep_ns.insert(md_keys[i].clone()) }
     child.macro_dep_ns_count = mh.macro_dep_ns_count
@@ -1105,6 +1197,9 @@ pub fn MacroHost.sync_definitions(mut mh: MacroHost, prog: light_cljs.ir.Program
             if res.status != .Returned {
                 return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
             }
+            if mh.record_deltas {
+                mh.delta_log.push(.EvalUnit { unit_js: move unit })
+            }
             mh.synced_defs.insert(move key, ei)
             continue
         }
@@ -1123,6 +1218,9 @@ pub fn MacroHost.sync_definitions(mut mh: MacroHost, prog: light_cljs.ir.Program
             if res.status != .Returned {
                 return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
             }
+            if mh.record_deltas {
+                mh.delta_log.push(.EvalUnit { unit_js: move unit })
+            }
             if mh.uses_classify {
                 record_do_kinds(mut mh, prog, ei)
             }
@@ -1131,6 +1229,198 @@ pub fn MacroHost.sync_definitions(mut mh: MacroHost, prog: light_cljs.ir.Program
     }
     mh.synced_expr_cursor = prog.exprs.len()
     .Ok(())
+}
+
+pub fn MacroHost.sync_definitions_delta(mut mh: MacroHost, prog: light_cljs.ir.Program) -> Result<(), str> {
+    if mh.booted {
+        return mh.sync_definitions(prog)
+    }
+    mh.ensure_emit_assets()
+    for i in 0..mh.pending_units.len() {
+        if !mh.pending_units[i].1 {
+            if mh.record_deltas {
+                mh.delta_log.push(.EvalUnit { unit_js: mh.pending_units[i].0.clone() })
+            }
+            mh.pending_units[i].1 = true
+        }
+    }
+    if prog.exprs.is_empty() { return .Ok(()) }
+    let .Some(manifest) = mh.manifest else { return .Err("macro host assets unavailable") }
+    let .Some(terse) = mh.terse else { return .Err("macro host assets unavailable") }
+    mh.recompute_macro_dep_ns(prog)
+    let start: u64 = if mh.synced_expr_cursor <= prog.exprs.len() { mh.synced_expr_cursor } else { 0 }
+    for ei in start..prog.exprs.len() {
+        let is_ch = prog.exprs[ei].compile_half
+        let kind_tag: u8 = 0
+        let sync_gid: Option<light_cljs.ir.GlobalId> = match prog.exprs[ei].kind {
+            .Def { global, init: .Some(init_id), .. } => {
+                if mh.uses_classify {
+                    kind_tag = if expr_is_function(prog, init_id) { 2 } else { 1 }
+                }
+                .Some(global)
+            }
+            .Def { global, init: .None, .. } => {
+                if mh.uses_classify && global.index < prog.globals.len() {
+                    let g0 = prog.globals[global.index]
+                    if g0.name != "<entry value>" && !g0.name.contains(".") {
+                        let k0 = "${g0.ns}/${g0.name}"
+                        if !mh.synced_defs.contains(k0) {
+                            set_prog_kind(mut mh, k0, "var")
+                        }
+                    }
+                }
+                .None
+            }
+            .DefType { global, .. } => {
+                kind_tag = 1
+                .Some(global)
+            }
+            .DefProtocol { global, methods, .. } => {
+                kind_tag = 3
+                if mh.uses_classify {
+                    for mi in 0..methods.len() {
+                        let mgid = methods[mi].global
+                        if mgid.index < prog.globals.len() {
+                            let mg = prog.globals[mgid.index]
+                            if mg.name != "<entry value>" && !mg.name.contains(".") {
+                                set_prog_kind(mut mh, "${mg.ns}/${mg.name}", "fn-var")
+                            }
+                        }
+                    }
+                }
+                .Some(global)
+            }
+            _ => .None
+        }
+        if sync_gid is .Some(gid) {
+            if gid.index >= prog.globals.len() { continue }
+            let g = prog.globals[gid.index]
+            if g.name == "<entry value>" || g.name.contains(".") { continue }
+            if !mh.uses_classify && !is_ch && !mh.macro_dep_ns.contains(g.ns) {
+                continue
+            }
+            let key = "${g.ns}/${g.name}"
+            if mh.uses_classify {
+                let kstr: str = if kind_tag == 2 { "fn-var" } else { "var" }
+                set_prog_kind(mut mh, key, kstr)
+                if !is_ch && !mh.macro_dep_ns.contains(g.ns) {
+                    continue
+                }
+            }
+            if mh.synced_defs.lookup(key) is .Some(prev_ei) {
+                if prev_ei == ei { continue }
+            }
+            let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
+            mh.pending_units.push((unit.clone(), true))
+            if mh.record_deltas {
+                mh.delta_log.push(.EvalUnit { unit_js: move unit })
+            }
+            mh.synced_defs.insert(move key, ei)
+            continue
+        }
+        if mh.side_effect_exprs.contains(ei) && is_ready_side_effect(prog, ei) {
+            let si = prog.exprs[ei].source_index
+            let need_se = is_ch || if si < prog.namespaces.len() {
+                mh.macro_dep_ns.contains(prog.namespaces[si])
+            } else {
+                true
+            }
+            if !need_se { continue }
+            let key = "__top__:$ei"
+            if mh.synced_defs.contains(key) { continue }
+            let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
+            mh.pending_units.push((unit.clone(), true))
+            if mh.record_deltas {
+                mh.delta_log.push(.EvalUnit { unit_js: move unit })
+            }
+            if mh.uses_classify {
+                record_do_kinds(mut mh, prog, ei)
+            }
+            mh.synced_defs.insert(move key, ei)
+        }
+    }
+    mh.synced_expr_cursor = prog.exprs.len()
+    .Ok(())
+}
+
+priv fn flush_eval_batch(mut mh: MacroHost, mut batch_units: Vec<str>) -> Result<(), str> {
+    if batch_units.is_empty() { return .Ok(()) }
+    let units = std.mem.replace(mut batch_units, [])
+    if units.len() == 1 {
+        let u = units[0]
+        mh.ensure_handles()
+        let res = mh.vm.eval_script("($u)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+        if res.status != .Returned {
+            return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+        }
+        return .Ok(())
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("(function(){const _r=globalThis.__lightRt;")
+    for i in 0..units.len() {
+        b.push_str("(")
+        b.push_str(units[i])
+        b.push_str(")(_r);")
+    }
+    b.push_str("})(); null;")
+    let src = b.to_str() ?? ""
+    if !src.is_empty() {
+        mh.ensure_handles()
+        let br = mh.vm.eval_script(src, MACRO_STEP_LIMIT)
+        if br.status == .Returned {
+            mh.ensure_handles()
+            return .Ok(())
+        }
+    }
+    for i in 0..units.len() {
+        let u = units[i]
+        mh.ensure_handles()
+        let res = mh.vm.eval_script("($u)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+        if res.status != .Returned {
+            return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn MacroHost.apply_delta_slice(mut mh: MacroHost, ops: [MacroDeltaOp]) -> Result<(), str> {
+    if ops.is_empty() { return .Ok(()) }
+    mh.ensure_booted()?
+    mh.ensure_handles()
+    let batch: Vec<str> = []
+    for i in 0..ops.len() {
+        match ops[i] {
+            .EvalUnit { unit_js } => {
+                batch.push(unit_js.clone())
+            }
+            .SetConfig { key, val } => {
+                flush_eval_batch(mut mh, mut batch)?
+                mh.config_entries.insert(key.clone(), val.clone())
+                let sv = mh.vm.heap.intern_str(val)
+                mh.vm.heap.set_prop_own_flags(mh.config_map_oid.to_u64(), key, sv, true)
+            }
+            .SetResource { path, content } => {
+                flush_eval_batch(mut mh, mut batch)?
+                mh.resource_files.insert(path.clone(), content.clone())
+                if mh.resources_oid != 0 {
+                    let sv = mh.vm.heap.intern_str(content)
+                    mh.vm.heap.set_prop_own_flags(mh.resources_oid.to_u64(), path, sv, true)
+                }
+            }
+            .SetProgKind { key, kind } => {
+                flush_eval_batch(mut mh, mut batch)?
+                let sv = mh.vm.heap.intern_str(kind)
+                mh.vm.heap.set_prop_own_flags(mh.prog_kinds_oid.to_u64(), key, sv, true)
+            }
+            .RegisterMacro { key, unit_js } => {
+                flush_eval_batch(mut mh, mut batch)?
+                let _ = mh.macros.insert(key.clone())
+                mh.macro_units.insert(key.clone(), unit_js.clone())
+                mh.pending_macros.insert(key.clone(), unit_js.clone())
+            }
+        }
+    }
+    flush_eval_batch(mut mh, mut batch)
 }
 
 priv fn MacroHost.ensure_macro_installed(mut mh: MacroHost, key: str) -> Result<(), str> {
@@ -1209,6 +1499,9 @@ pub fn MacroHost.register_macro_at(
     let _ = mh.macros.insert(key.clone())
     mh.macro_units.insert(key.clone(), unit.clone())
     mh.macro_sites.insert(key.clone(), (site_path.clone(), span_start, span_end))
+    if mh.record_deltas {
+        mh.delta_log.push(.RegisterMacro { key: key.clone(), unit_js: unit.clone() })
+    }
     mh.pending_macros.insert(key.clone(), move unit)
     mh.registration_version += 1
     .Ok(())
@@ -1238,6 +1531,9 @@ pub fn MacroHost.register_cached_macro(
     let _ = mh.macros.insert(key.clone())
     mh.macro_units.insert(key.clone(), unit_js.clone())
     mh.macro_sites.insert(key.clone(), (site_path.clone(), span_start, span_end))
+    if mh.record_deltas {
+        mh.delta_log.push(.RegisterMacro { key: key.clone(), unit_js: unit_js.clone() })
+    }
     mh.pending_macros.insert(key.clone(), unit_js.clone())
     mh.registration_version += 1
 }
