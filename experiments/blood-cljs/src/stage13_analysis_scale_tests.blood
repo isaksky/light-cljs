@@ -1,0 +1,547 @@
+namespace light_cljs.stage13_analysis_scale_tests
+
+// Wave 5 analysis scale & soundness tests:
+// 1. Top-level dependency pruning unlocks parallel dispatch on keyword-only / deferred-body
+//    requires (`subs`/`views`/`events`) while preserving hard edges on top-level `def` refs
+//    and bailing safely when a worker references an unpublished foreign namespace.
+// 2. Chunked incremental `EngineSnapOpt` determinism across j=1, 4, 8, 16, 24 with interleaved
+//    `.cljc` macro files.
+// 3. `NameIndexStore.insert_mut_since` snapshot persistence (200+ transient inserts leave
+//    prior snapshots 100% untouched).
+// 4. Parallel batch cache install (4+ cached namespaces exercising multi-chunk ordered splice),
+//    `Store.trim_with_slots` parity with `Store.trim`, oversized index `.Err(.Damaged)`,
+//    and leaf edit calling a cached macro (verifying lazy macro hydration soundness).
+// 5. Canonical error precedence (`ep12`) with parallel dispatch and `current_index` overlap.
+
+priv fn write_text_err(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("write $path: ${kind.message()}")
+    }
+}
+
+priv fn mkdir_err(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("mkdir $path: ${kind.message()}")
+    }
+}
+
+priv fn emit_js_level(
+    move prog: light_cljs.ir.Program
+    level: light_cljs.opt_level.OptimizationLevel
+) -> str {
+    let ctx = light_cljs.application.PrepareContext.for_level(level, false)
+    let app_opts = light_cljs.application.ApplicationOptions.new(level)
+    let prep = light_cljs.application.prepare_owned_application_ctx(move prog, app_opts, ctx)
+    prep.emit_js_ctx(ctx)
+}
+
+priv fn compile_mem_adv(
+    entry: str
+    files: [(str, str)]
+    jobs: u64
+    warn_mode: bool
+) -> Result<(Vec<light_cljs.ir.AnalysisWarning>, str), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let opts = light_cljs.analyzer.default_options()
+    opts.warning_mode = warn_mode
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: opts
+        scope_override: .Some(1313)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let compiled = match try light_cljs.compiler.analyze_entry_with_backend(entry, .None, .Memory(move prov), cfg) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    let js = emit_js_level(move compiled.program, .Advanced)
+    .Ok((move compiled.warnings, move js))
+}
+
+priv fn compile_cached_dir(
+    root: str
+    cache_dir: str
+    entry: str
+    jobs: u64
+    warn_mode: bool
+) -> Result<(str, light_cljs.compile_stats.CacheCounts), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let opts = light_cljs.analyzer.default_options()
+    opts.warning_mode = warn_mode
+    let cc = light_cljs.compiler.CompileConfig {
+        options: opts
+        scope_override: .Some(1313)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let copts = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+    let res = match try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        entry, .None, .Files(move prov), cc, copts, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    let js = emit_js_level(move res.compiled.program, .Advanced)
+    .Ok((move js, move res.cache_counts))
+}
+
+priv fn mk_desc(
+    name: str
+    src: str
+    move reqs: Vec<str>
+    move aliases: Vec<light_cljs.analyzer.AliasPair>
+) -> light_cljs.parallel_top_level.TopLevelFileDesc fails { light_cljs.parser.ParseError } {
+    let tree = light_cljs.parser.parse(src)?
+    light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax(
+        name, src, tree, move aliases, move reqs, [], [], []
+    )
+}
+
+test "stage13 top-level dep pruning unlocks keyword-only and deferred requires" {
+    let subs_src = "(ns app.subs)\n(defn read-val [x] (+ x 10))\n"
+    let views_src = "(ns app.views (:require [app.subs :as subs]))\n(def k ::subs/item)\n(defn render [x] [k (subs/read-val x)])\n"
+    let events_src = "(ns app.events (:require [app.subs :as subs]))\n(def ek ::subs/evt)\n(def top-val (subs/read-val 5))\n"
+    let d_subs = mk_desc("app.subs", subs_src, [], [])?
+    let d_views = mk_desc("app.views", views_src, ["app.subs"], [light_cljs.analyzer.AliasPair { alias: "subs", target: "app.subs" }])?
+    let d_events = mk_desc("app.events", events_src, ["app.subs"], [light_cljs.analyzer.AliasPair { alias: "subs", target: "app.subs" }])?
+    let pt = light_cljs.parallel_top_level.ParallelTopLevel.new(4, 0)
+    pt.extend_graph([d_subs, d_views, d_events])
+    let empty: Set<str> = Set.new()
+    let files = [
+        mk_desc("app.subs", subs_src, [], [])?,
+        mk_desc("app.views", views_src, ["app.subs"], [light_cljs.analyzer.AliasPair { alias: "subs", target: "app.subs" }])?,
+        mk_desc("app.events", events_src, ["app.subs"], [light_cljs.analyzer.AliasPair { alias: "subs", target: "app.subs" }])?
+    ]
+    let ready = pt.select_dispatch_indices(0, 3, files, empty, 0, 0, false, empty)
+    // `app.views` only uses `::subs/item` and `subs/read-val` inside `defn`, so it unlocks at index 0.
+    // `app.events` calls `subs/read-val` in a top-level `def`, so it stays blocked on `app.subs`.
+    assert ready.len() == 1
+    assert ready[0].0 == 1
+
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let mfiles: Vec<(str, str)> = [
+            ("app/subs.cljs", subs_src),
+            ("app/views.cljs", views_src),
+            ("app/events.cljs", events_src),
+            ("app/main.cljs", "(ns app.main (:require [app.views :as v] [app.events :as e]))\n(js/console.log (v/render e/top-val))\n")
+        ]
+        let .Ok((_, js1)) = compile_mem_adv("app.main", mfiles.view_of(), 1, false) else { assert false; return }
+        for jobs in [4u64, 8u64] {
+            let .Ok((_, js_p)) = compile_mem_adv("app.main", mfiles.view_of(), jobs, false) else { assert false; return }
+            assert js_p == js1
+        }
+    }
+}
+
+test "stage13 chunked EngineSnapOpt interleaved cljc macros deterministic across j=1..24" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let mfiles: Vec<(str, str)> = [
+            ("w5/m1.cljc", "(ns w5.m1)\n(defmacro add1 [x] (list '+ x 1))\n(defn base1 [x] (* x 2))\n"),
+            ("w5/u1.cljs", "(ns w5.u1 (:require [w5.m1 :as m1]))\n(def v1 (m1/add1 10))\n(defn f1 [x] (m1/add1 (m1/base1 x)))\n"),
+            ("w5/m2.cljc", "(ns w5.m2)\n(defmacro mul3 [x] (list '* x 3))\n(defn base2 [x] (+ x 5))\n"),
+            ("w5/u2.cljs", "(ns w5.u2 (:require [w5.m2 :as m2] [w5.u1 :as u1]))\n(def v2 (m2/mul3 u1/v1))\n(defn f2 [x] (m2/mul3 (m2/base2 (u1/f1 x))))\n"),
+            ("w5/m3.cljc", "(ns w5.m3)\n(defmacro pair-sum [a b] (list '+ a b))\n"),
+            ("w5/u3.cljs", "(ns w5.u3 (:require [w5.m3 :as m3] [w5.u2 :as u2]))\n(defn f3 [x] (m3/pair-sum u2/v2 (u2/f2 x)))\n"),
+            ("w5/main.cljs", "(ns w5.main (:require [w5.u3 :as u3] [w5.u1 :as u1]))\n(js/console.log (+ (u3/f3 7) (u1/f1 3)))\n")
+        ]
+        let .Ok((w1, js1)) = compile_mem_adv("w5.main", mfiles.view_of(), 1, true) else { assert false; return }
+        for jobs in [4u64, 8u64, 16u64, 24u64] {
+            let .Ok((wp, jsp)) = compile_mem_adv("w5.main", mfiles.view_of(), jobs, true) else { assert false; return }
+            assert jsp == js1
+            assert wp.len() == w1.len()
+        }
+    }
+}
+
+test "stage13 NameIndexStore insert_mut_since preserves prior snapshots" {
+    let store_p = light_cljs.name_index.NameIndexStore.new()
+    let store_t = light_cljs.name_index.NameIndexStore.new()
+    let idx_p = light_cljs.name_index.NameIndex.new()
+    let idx_t = light_cljs.name_index.NameIndex.new()
+    // Seed initial snapshot shared before transient batch.
+    for i in 0..80 {
+        let ns = "base${i % 7}"
+        let nm = "g$i"
+        let gid = light_cljs.ir.GlobalId { index: i }
+        idx_p = store_p.insert(idx_p, ns, nm, gid).index
+        idx_t = store_t.insert(idx_t, ns, nm, gid).index
+    }
+    let snap0 = idx_t
+    let min_mut = store_t.node_count()
+    // Transient batch inserts + overwrites 240 entries across new & existing namespaces.
+    for i in 0..240 {
+        let ns = "ns${i % 11}"
+        let nm = "v${i % 53}"
+        let gid = light_cljs.ir.GlobalId { index: 1000 + i }
+        let rp = store_p.insert(idx_p, ns, nm, gid)
+        let rt = store_t.insert_mut_since(idx_t, min_mut, ns, nm, gid)
+        assert rt.previous == rp.previous
+        idx_p = rp.index
+        idx_t = rt.index
+    }
+    // Also overwrite some base snapshot keys via insert_mut_since.
+    for i in 0..20 {
+        let ns = "base${i % 7}"
+        let nm = "g$i"
+        let gid = light_cljs.ir.GlobalId { index: 5000 + i }
+        let rp = store_p.insert(idx_p, ns, nm, gid)
+        let rt = store_t.insert_mut_since(idx_t, min_mut, ns, nm, gid)
+        assert rt.previous == rp.previous
+        idx_p = rp.index
+        idx_t = rt.index
+    }
+    // Prior snapshot `snap0` must be 100% untouched.
+    for i in 0..80 {
+        let ns = "base${i % 7}"
+        let nm = "g$i"
+        assert store_t.get_str(snap0, ns, nm) == .Some(light_cljs.ir.GlobalId { index: i })
+    }
+    for i in 0..240 {
+        let ns = "ns${i % 11}"
+        let nm = "v${i % 53}"
+        assert store_t.get_str(snap0, ns, nm) == .None
+        assert store_t.get_str(idx_t, ns, nm) == store_p.get_str(idx_p, ns, nm)
+    }
+    for i in 0..20 {
+        let ns = "base${i % 7}"
+        let nm = "g$i"
+        assert store_t.get_str(idx_t, ns, nm) == .Some(light_cljs.ir.GlobalId { index: 5000 + i })
+    }
+}
+
+priv fn run_cache_and_trim_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "c13"))?
+    write_text_err(std.path.join_in(flavor, root, "c13/mac.cljc"), "(ns c13.mac)\n(defmacro twice [x] (list '+ x x))\n")?
+    write_text_err(std.path.join_in(flavor, root, "c13/a.cljs"), "(ns c13.a)\n(defn fa [x] (+ x 1))\n")?
+    write_text_err(std.path.join_in(flavor, root, "c13/b.cljs"), "(ns c13.b (:require [c13.a :as a]))\n(defn fb [x] (* (a/fa x) 2))\n")?
+    write_text_err(std.path.join_in(flavor, root, "c13/c.cljs"), "(ns c13.c (:require [c13.b :as b]))\n(defn fc [x] (+ (b/fb x) 3))\n")?
+    write_text_err(std.path.join_in(flavor, root, "c13/d.cljs"), "(ns c13.d (:require [c13.c :as c]))\n(defn fd [x] (+ (c/fc x) 4))\n")?
+    write_text_err(std.path.join_in(flavor, root, "c13/main.cljs"), "(ns c13.main (:require [c13.d :as d] [c13.mac :as m]))\n(js/console.log (d/fd 5))\n")?
+
+    let (js_cold, c_cold) = compile_cached_dir(root, cache_dir, "c13.main", 1, false)?
+    if c_cold.hits != 0 { return .Err("expected 0 hits cold") }
+
+    // Warm0 across j=8 and j=16 exercises multi-chunk ordered parallel batch install.
+    for jobs in [8u64, 16u64] {
+        let (js_w, c_w) = compile_cached_dir(root, cache_dir, "c13.main", jobs, false)?
+        if c_w.hits != 6 || !c_w.misses.is_empty() { return .Err("expected 6 hits warm") }
+        if js_w != js_cold { return .Err("warm js mismatch") }
+    }
+
+    // Leaf edit that starts calling a macro from cached `c13.mac` tests lazy macro hydration soundness.
+    write_text_err(
+        std.path.join_in(flavor, root, "c13/main.cljs"),
+        "(ns c13.main (:require [c13.d :as d] [c13.mac :as m]))\n(js/console.log (m/twice (d/fd 5)))\n"
+    )?
+    let (js_inc1, c_inc1) = compile_cached_dir(root, cache_dir, "c13.main", 16, false)?
+    if c_inc1.hits != 5 || c_inc1.misses.len() != 1 { return .Err("expected 5 hits 1 miss inc1") }
+    let (js_inc_ref, _) = compile_cached_dir(root, std.path.join_in(flavor, base, "cache_ref"), "c13.main", 1, false)?
+    if js_inc1 != js_inc_ref { return .Err("inc1 macro leaf edit mismatch vs cold j=1") }
+
+    // Store.trim_with_slots preserves retention matching Store.trim and returns Err(.Damaged) on oversized index.
+    let st = light_cljs.artifact_store.Store.open(cache_dir)
+    let ret = light_cljs.artifact_store.Retention { per_namespace: 1, max_bytes: 100000000, grace_ns: 0 }
+    let t1 = st.trim_with_slots(ret, [], light_cljs.scheduler.Slots { count: 8 }) catch { _ => return .Err("trim_with_slots failed") }
+    let t2 = st.trim(ret, []) catch { _ => return .Err("trim failed") }
+    if t1.retained != t2.retained || t1.retained_bytes != t2.retained_bytes {
+        return .Err("trim_with_slots mismatch vs trim")
+    }
+    let bad_bytes = std.bytes.Bytes.with_capacity(64)
+    for _ in 0..64 { bad_bytes.push_byte(65) }
+    std.sys.Fs.write_atomic(st.index_path("c13.damaged"), bad_bytes.view_of()) catch { _ => return .Err("write bad") }
+    match st.read_index("c13.damaged") {
+        .Err(.Damaged) => ()
+        _ => return .Err("expected Damaged on corrupt index")
+    }
+    .Ok(())
+}
+
+test "stage13 parallel batch cache install trim_with_slots and macro leaf edit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lcljs_s13_cache_") catch { _ => { assert false; return } }
+        let res = run_cache_and_trim_case(td.path())
+        let closed = try td.close()
+        assert closed.is_ok()
+        assert res.is_ok()
+    }
+}
+
+test "stage13 canonical error precedence ep12 with parallel overlap" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let mfiles: Vec<(str, str)> = [
+            ("ep/base.cljs", "(ns ep.base)\n(defn ok [x] (+ x 1))\n"),
+            ("ep/e1.cljs", "(ns ep.e1 (:require [ep.base :as b]))\n(defn first-err [] (recur 1))\n"),
+            ("ep/e2.cljs", "(ns ep.e2 (:require [ep.base :as b]))\n(defn second-err [] (recur 2))\n"),
+            ("ep/main.cljs", "(ns ep.main (:require [ep.e1 :as e1] [ep.e2 :as e2]))\n(js/console.log (+ (e1/first-err) (e2/second-err)))\n")
+        ]
+        let .Err(err1) = compile_mem_adv("ep.main", mfiles.view_of(), 1, false) else {
+            assert false
+            return
+        }
+        assert err1.contains("ep/e1.cljs")
+        for jobs in [4u64, 8u64, 16u64] {
+            let .Err(errp) = compile_mem_adv("ep.main", mfiles.view_of(), jobs, false) else {
+                assert false
+                return
+            }
+            assert errp == err1
+        }
+    }
+}
+
+priv fn compile_mem_level(
+    entry: str
+    files: [(str, str)]
+    jobs: u64
+    level: light_cljs.opt_level.OptimizationLevel
+) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let opts = light_cljs.analyzer.default_options()
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: opts
+        scope_override: .Some(1313)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let compiled = match try light_cljs.compiler.analyze_entry_with_backend(entry, .None, .Memory(move prov), cfg) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    .Ok(emit_js_level(move compiled.program, level))
+}
+
+test "stage13 precompiled independent cljc macro providers deterministic across levels" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let mfiles: Vec<(str, str)> = [
+            ("pm/m1.cljc", "(ns pm.m1)\n(defn helper1 [form] (list '+ form 11))\n(defmacro wrap1 [x] (helper1 (list '* x 2)))\n(defn rt1 [x] (+ x 100))\n"),
+            ("pm/u1.cljs", "(ns pm.u1 (:require [pm.m1 :as m1]))\n(def a1 (m1/wrap1 3))\n(defn f1 [x] (+ (m1/wrap1 x) (m1/rt1 x)))\n"),
+            ("pm/m2.cljc", "(ns pm.m2)\n(defn helper2 [x] (list '* x 3))\n(defmacro wrap2 [x] (let [v (gensym \"v\")] (list 'let [v x] (list '+ v (helper2 v)))))\n(defn rt2 [x] (* x 5))\n"),
+            ("pm/u2.cljs", "(ns pm.u2 (:require [pm.m2 :as m2] [pm.u1 :as u1]))\n(def a2 (m2/wrap2 u1/a1))\n(defn f2 [x] (+ (m2/wrap2 (u1/f1 x)) (m2/rt2 x)))\n"),
+            ("pm/m3.cljc", "(ns pm.m3)\n(defmacro add3 [a b c] (list '+ a b c))\n(defn rt3 [x] (- x 7))\n"),
+            ("pm/u3.cljs", "(ns pm.u3 (:require [pm.m3 :as m3] [pm.u2 :as u2] [pm.m1 :as m1]))\n(defn f3 [x] (m3/add3 (u2/f2 x) (m1/rt1 x) (m3/rt3 x)))\n"),
+            ("pm/main.cljs", "(ns pm.main (:require [pm.u3 :as u3] [pm.u2 :as u2] [pm.u1 :as u1]))\n(js/console.log (+ (u3/f3 4) u2/a2 u1/a1))\n")
+        ]
+        for lvl in [light_cljs.opt_level.OptimizationLevel.Advanced, light_cljs.opt_level.OptimizationLevel.Prepare, light_cljs.opt_level.OptimizationLevel.None] {
+            let .Ok(js1) = compile_mem_level("pm.main", mfiles.view_of(), 1, lvl) else { assert false; return }
+            for jobs in [4u64, 8u64] {
+                let .Ok(jsp) = compile_mem_level("pm.main", mfiles.view_of(), jobs, lvl) else { assert false; return }
+                assert jsp == js1
+            }
+        }
+    }
+}
+
+priv fn run_corrupt_body_shell_rollback_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "cb13"))?
+    let src_a = "(ns cb13.a)\n(defn fa [x] (+ x 1))\n"
+    let src_b = "(ns cb13.b (:require [cb13.a :as a]))\n(defn fb [x] (* (a/fa x) 2))\n"
+    let src_c = "(ns cb13.c (:require [cb13.b :as b]))\n(defn fc [x] (+ (b/fb x) 3))\n"
+    let src_d = "(ns cb13.d (:require [cb13.c :as c]))\n(defn fd [x] (+ (c/fc x) 4))\n"
+    let src_m = "(ns cb13.main (:require [cb13.d :as d]))\n(js/console.log (d/fd 9))\n"
+    write_text_err(std.path.join_in(flavor, root, "cb13/a.cljs"), src_a)?
+    write_text_err(std.path.join_in(flavor, root, "cb13/b.cljs"), src_b)?
+    write_text_err(std.path.join_in(flavor, root, "cb13/c.cljs"), src_c)?
+    write_text_err(std.path.join_in(flavor, root, "cb13/d.cljs"), src_d)?
+    write_text_err(std.path.join_in(flavor, root, "cb13/main.cljs"), src_m)?
+
+    let (js_cold, _) = compile_cached_dir(root, cache_dir, "cb13.main", 8, false)?
+    let st = light_cljs.artifact_store.Store.open(cache_dir)
+    let snap = st.snapshot_all()
+    let cands_a = match snap.candidates("cb13.a") { .Ok(v) => v, .Err(_) => return .Err("candidates a") }
+    let cands_b = match snap.candidates("cb13.b") { .Ok(v) => v, .Err(_) => return .Err("candidates b") }
+    let cands_c = match snap.candidates("cb13.c") { .Ok(v) => v, .Err(_) => return .Err("candidates c") }
+    if cands_a.is_empty() || cands_b.is_empty() || cands_c.is_empty() { return .Err("missing cached candidates") }
+
+    // 1. Directly test transactional rollback in `install_owned_batch_shells_with_macros`
+    //    when item 1 (`cb13.b`) has corrupted Section 2 body bytes after item 0 (`cb13.a`) passed Step 1.
+    let lim = light_cljs.artifact_codec.DecodeLimits.default()
+    let ba = match st.read_object(cands_a[0], lim.max_bytes) { .Ok(v) => move v, .Err(_) => return .Err("read a") }
+    let bb = match st.read_object(cands_b[0], lim.max_bytes) { .Ok(v) => move v, .Err(_) => return .Err("read b") }
+    let ma = light_cljs.artifact_codec_decode.read_manifest(ba.view_of(), lim) catch { _ => return .Err("manifest a") }
+    let mb = light_cljs.artifact_codec_decode.read_manifest(bb.view_of(), lim) catch { _ => return .Err("manifest b") }
+    let sa = light_cljs.artifact_codec_decode.decode_shell_from_manifest_owned(move ba, ma, lim, false) catch { _ => return .Err("shell a") }
+    let sb = light_cljs.artifact_codec_decode.decode_shell_from_manifest_owned(move bb, mb, lim, false) catch { _ => return .Err("shell b") }
+    if sb.body_shell is .Some(bs_box) {
+        let bv = bs_box.view()
+        if bv.expr_count > 0 && bv.exprs_pos + bv.s2_start < sb.raw_bytes.len() {
+            sb.raw_bytes[bv.s2_start + bv.exprs_pos] = 0xfe
+        } else {
+            return .Err("expected non-empty body expr stream for cb13.b")
+        }
+    } else {
+        return .Err("expected body_shell for cb13.b")
+    }
+    let opts = light_cljs.analyzer.default_options()
+    let na = light_cljs.analyzer.NamespaceAnalysis.new(opts, .Some(1313), true)
+    let idx = light_cljs.artifact_install.InstallIndex.new()
+    let path_a = sa.artifact.header.path.clone()
+    let path_b = sb.artifact.header.path.clone()
+    let items: Vec<Option<(light_cljs.artifact_codec_decode.DecodedArtifactShell, light_cljs.artifact_install.BatchInstallSource, u64)>> = [
+        .Some((move sa, light_cljs.artifact_install.BatchInstallSource {
+            ns_name: "cb13.a"
+            path: move path_a
+            source_len: src_a.len()
+            compile_half: .None
+            entry: false
+            options: opts
+        }, 0)),
+        .Some((move sb, light_cljs.artifact_install.BatchInstallSource {
+            ns_name: "cb13.b"
+            path: move path_b
+            source_len: src_b.len()
+            compile_half: .None
+            entry: false
+            options: opts
+        }, 1))
+    ]
+    let (adm, ref_opt, _) = na.install_owned_cached_shells_with_macros(
+        move items,
+        [false, false],
+        mut idx,
+        light_cljs.analyzer.CachedBatchInstallFlags { record_fn_vars: false, hydrate_for_eval: false, defer_name_index: false, skip_post_expr_scans: false, skip_macro_scans: false },
+        light_cljs.scheduler.Slots { count: 8 }
+    )
+    if adm != 0 { return .Err("expected 0 admitted after corrupt body rollback") }
+    if !(ref_opt is .Some((1, _))) { return .Err("expected refused error at item 1 after corrupt body rollback") }
+    if !na.program.namespaces.is_empty() || !na.program.globals.is_empty() || !na.program.exprs.is_empty() {
+        return .Err("expected program fully rolled back after corrupt body decode failure")
+    }
+
+    // 2. Corrupt Section 2 body bytes on disk for `cb13.c` and verify end-to-end compile recovers cleanly.
+    let bc = match st.read_object(cands_c[0], lim.max_bytes) { .Ok(v) => move v, .Err(_) => return .Err("read c") }
+    let mc = light_cljs.artifact_codec_decode.read_manifest(bc.view_of(), lim) catch { _ => return .Err("manifest c") }
+    let s2 = mc.sections[2]
+    let corrupt_off = s2.offset.to_u64() + s2.length.to_u64() - 1
+    bc[corrupt_off] = bc[corrupt_off] ^ 0xff
+    std.sys.Fs.write_atomic(st.object_path(cands_c[0].artifact), bc.view_of()) catch { _ => return .Err("write corrupt c") }
+    let (js_rec, c_rec) = compile_cached_dir(root, cache_dir, "cb13.main", 16, false)?
+    if js_rec != js_cold { return .Err("recovered output mismatch after corrupt on-disk Section 2") }
+    if c_rec.hits >= 5 { return .Err("expected cache miss/fallback on corrupt cb13.c") }
+    .Ok(())
+}
+
+test "stage13 fused shell decode rollback on corrupt Section 2 body bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lcljs_s13_corrupt_") catch { _ => { assert false; return } }
+        let res = run_corrupt_body_shell_rollback_case(td.path())
+        let closed = try td.close()
+        assert closed.is_ok()
+        assert res.is_ok()
+    }
+}
+
+test "stage13 InstallIndex take_globals_base into NameIndexStore seed_base preserves snapshots" {
+    let idx = light_cljs.artifact_install.InstallIndex.new()
+    let prog = light_cljs.ir.Program.new()
+    prog.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false, declared: true, unbound: false, constant: false, define: false, boolean_tag: false,
+        metadata: .None, ns: "core.a", name: "alpha",
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0
+    })
+    prog.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false, declared: true, unbound: false, constant: false, define: false, boolean_tag: false,
+        metadata: .None, ns: "app.b", name: "beta",
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 1
+    })
+    idx.extend_globals(prog)
+    assert idx.indexed_globals_len() == 2
+    let (ns_slot, tables, taken) = idx.take_globals_base()
+    assert taken == 2
+    assert idx.indexed_globals_len() == 0
+
+    let store = light_cljs.name_index.NameIndexStore.new()
+    let snap0 = store.seed_base(move ns_slot, move tables)
+    assert store.get_str(snap0, "core.a", "alpha") == .Some(light_cljs.ir.GlobalId { index: 0 })
+    assert store.get_str(snap0, "app.b", "beta") == .Some(light_cljs.ir.GlobalId { index: 1 })
+    assert store.get_str(snap0, "app.b", "missing") == .None
+
+    let mm = store.node_count()
+    let r1 = store.insert_mut_since(snap0, mm, "app.b", "beta", light_cljs.ir.GlobalId { index: 77 })
+    assert r1.previous == .Some(light_cljs.ir.GlobalId { index: 1 })
+    assert store.get_str(snap0, "app.b", "beta") == .Some(light_cljs.ir.GlobalId { index: 1 })
+    assert store.get_str(r1.index, "app.b", "beta") == .Some(light_cljs.ir.GlobalId { index: 77 })
+
+    let r2 = store.insert(r1.index, "app.c", "gamma", light_cljs.ir.GlobalId { index: 88 })
+    assert r2.previous.is_none()
+    assert store.get_str(r1.index, "app.c", "gamma").is_none()
+    assert store.get_str(r2.index, "app.c", "gamma") == .Some(light_cljs.ir.GlobalId { index: 88 })
+    assert store.get_str(r2.index, "core.a", "alpha") == .Some(light_cljs.ir.GlobalId { index: 0 })
+}
+
+test "stage13 next_on_prefix_with_precomputed_fast matches next_on_prefix_with_src_digest" {
+    let loader = light_cljs.dependency_manifest.LoaderRecord.empty()
+    loader.lookups.push(light_cljs.dependency_manifest.Lookup {
+        ns_name: "p.a", requester: "", candidates: [], found: .Some("p/a.cljs"), compile_half_found: .None
+    })
+    loader.lookups.push(light_cljs.dependency_manifest.Lookup {
+        ns_name: "p.b", requester: "", candidates: [], found: .Some("p/b.cljs"), compile_half_found: .None
+    })
+    loader.sources.push(light_cljs.dependency_manifest.LoadedSource {
+        name: "p.a", file: "p/a.cljs", kind: .Cljs, origin: .Provider,
+        lookup: light_cljs.dependency_manifest.LookupId { index: 0 },
+        compile_half: .None,
+        reqs: [
+            light_cljs.dependency_manifest.LoadedRequire { written: "cljs.core", target: "cljs.core", form: .Declared, lookups: [] }
+        ]
+    })
+    loader.sources.push(light_cljs.dependency_manifest.LoadedSource {
+        name: "p.b", file: "p/b.cljs", kind: .Cljs, origin: .Provider,
+        lookup: light_cljs.dependency_manifest.LookupId { index: 1 },
+        compile_half: .None,
+        reqs: [
+            light_cljs.dependency_manifest.LoadedRequire { written: "p.a", target: "p.a", form: .Declared, lookups: [] },
+            light_cljs.dependency_manifest.LoadedRequire { written: "host.ext", target: "host.ext", form: .Declared, lookups: [] }
+        ]
+    })
+    let env = light_cljs.cache_key.KeyEnvironment {
+        compiler: light_cljs.sha256.digest_str("c")
+        options: light_cljs.sha256.digest_str("o")
+        config: light_cljs.sha256.digest_str("g")
+    }
+    let empty_f = light_cljs.manifest_prefix.ManifestFields {
+        dependencies: [], coarse: false, declarations: .None, absent: [], inputs: []
+    }
+    let p_ref = light_cljs.manifest_prefix.ManifestPrefix.new()
+    let p_fast = light_cljs.manifest_prefix.ManifestPrefix.new()
+    let nk_ref = light_cljs.cache_key.NamespaceKeys.new()
+    let nk_fast = light_cljs.cache_key.NamespaceKeys.new()
+    let seen_pos: Map<str, u64> = Map.new()
+    let srcs: [str; 2] = ["(ns p.a) (defmacro m [x] x)", "(ns p.b (:require [p.a :as a])) (def y 1)"]
+    let hms: [bool; 2] = [true, false]
+    for i in 0..2 {
+        seen_pos.insert(loader.sources[i].name.clone(), i)
+        let id_r = p_ref.push_stored(loader, light_cljs.manifest_prefix.ManifestFields {
+            dependencies: [], coarse: false, declarations: .None, absent: [], inputs: []
+        }, hms[i])
+        let id_f = p_fast.push_stored(loader, light_cljs.manifest_prefix.ManifestFields {
+            dependencies: [], coarse: false, declarations: .None, absent: [], inputs: []
+        }, hms[i])
+        let srec = loader.sources[i]
+        let src_d = light_cljs.cache_key.source_digest_loaded_borrowed(srec, srcs[i], false, "", "p.b")
+        let res_d = light_cljs.cache_key.resolution_digest_loaded(loader, i, seen_pos)
+        let kr = nk_ref.next_on_prefix_with_src_digest(env, p_ref, id_r, src_d)
+        let kf = nk_fast.next_on_prefix_with_precomputed_fast(env, p_fast, id_f, src_d, res_d)
+        assert kf.digest == kr.digest
+        for ci in 0..8 {
+            assert kf.component(light_cljs.cache_key.Component.from_index(ci)) == kr.component(light_cljs.cache_key.Component.from_index(ci))
+        }
+        nk_ref.append(p_ref.record_view(id_r), move kr)
+        nk_fast.append(p_fast.record_view(id_f), move kf)
+    }
+    let _ = empty_f
+}

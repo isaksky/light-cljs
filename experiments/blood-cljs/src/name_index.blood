@@ -24,6 +24,9 @@ priv enum NameNode {
         bitmap: u32
         children: Vec<u64>
     }
+    Overlay {
+        inner: Option<u64>
+    }
 }
 
 @derive(Copy, Eq, Show)
@@ -37,10 +40,39 @@ pub fn NameIndex.new() -> NameIndex {
 
 pub struct NameIndexStore {
     priv nodes: Vec<NameNode>
+    priv base_ns_slot: Map<str, u64>
+    priv base_tables: Vec<Map<str, light_cljs.ir.GlobalId>>
 }
 
 pub fn NameIndexStore.new() -> NameIndexStore {
-    NameIndexStore { nodes: [] }
+    NameIndexStore { nodes: [], base_ns_slot: Map.new(), base_tables: [] }
+}
+
+pub fn NameIndexStore.seed_base(
+    mut store: NameIndexStore
+    move ns_slot: Map<str, u64>
+    move tables: Vec<Map<str, light_cljs.ir.GlobalId>>
+) -> NameIndex {
+    assert store.nodes.is_empty()
+    store.base_ns_slot = move ns_slot
+    store.base_tables = move tables
+    let id = alloc_node(mut store, .Overlay { inner: .None })
+    NameIndex { root: .Some(id) }
+}
+
+priv fn lookup_base(
+    store: NameIndexStore
+    ns: str
+    name: str
+) -> Option<light_cljs.ir.GlobalId> {
+    match store.base_ns_slot.lookup(ns) {
+        .Some(slot) => store.base_tables[slot].lookup(name)
+        .None => .None
+    }
+}
+
+pub fn NameIndexStore.reserve_nodes(mut store: NameIndexStore, extra: u64) {
+    if extra > 0 { store.nodes.reserve(extra) }
 }
 
 @overflow(wrap)
@@ -90,17 +122,18 @@ priv fn alloc_node(mut store: NameIndexStore, move node: NameNode) -> u64 {
     id
 }
 
-pub fn NameIndexStore.get_str(
+pub fn NameIndexStore.node_count(store: NameIndexStore) -> u64 {
+    store.nodes.len()
+}
+
+priv fn get_str_node(
     store: NameIndexStore,
-    idx: NameIndex,
+    start_node: u64,
+    hash: u64,
     ns: str,
     name: str
 ) -> Option<light_cljs.ir.GlobalId> {
-    let .Some(cur_in) = idx.root else {
-        return .None
-    }
-    let hash = hash_pair(ns, name)
-    let cur = cur_in
+    let cur = start_node
     let shift: u32 = 0
     loop {
         match store.nodes[cur] {
@@ -124,7 +157,32 @@ pub fn NameIndexStore.get_str(
                 cur = children[hamt_pos(bitmap, bit)]
                 shift += 5
             }
+            .Overlay { .. } => {
+                break .None
+            }
         }
+    }
+}
+
+pub fn NameIndexStore.get_str(
+    store: NameIndexStore,
+    idx: NameIndex,
+    ns: str,
+    name: str
+) -> Option<light_cljs.ir.GlobalId> {
+    let .Some(cur_in) = idx.root else {
+        return .None
+    }
+    let hash = hash_pair(ns, name)
+    match store.nodes[cur_in] {
+        .Overlay { inner } => {
+            if inner is .Some(hr) {
+                let hit = get_str_node(store, hr, hash, ns, name)
+                if hit.is_some() { return hit }
+            }
+            lookup_base(store, ns, name)
+        }
+        _ => get_str_node(store, cur_in, hash, ns, name)
     }
 }
 
@@ -225,6 +283,9 @@ priv fn insert_at(
                 action = 5
             }
         }
+        .Overlay { .. } => {
+            return InsertOut { node_id, prev: .None }
+        }
     }
     if action == 1 {
         let new_leaf = alloc_node(mut store, .Leaf {
@@ -275,8 +336,277 @@ pub fn NameIndexStore.insert(
     let hash = hash_pair(ns, name)
     match idx.root {
         .Some(r) => {
-            let res = insert_at(mut store, r, hash, ns, name, value, 0)
-            InsertResult { index: NameIndex { root: .Some(res.node_id) }, previous: res.prev }
+            let is_ov = false
+            let ov_inner: Option<u64> = .None
+            if store.nodes[r] is .Overlay { inner } {
+                is_ov = true
+                ov_inner = inner
+            }
+            if is_ov {
+                let sub = match ov_inner {
+                    .Some(hr) => insert_at(mut store, hr, hash, ns, name, value, 0)
+                    .None => {
+                        let leaf = alloc_node(mut store, .Leaf {
+                            hash,
+                            entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
+                        })
+                        InsertOut { node_id: leaf, prev: .None }
+                    }
+                }
+                let prev = if sub.prev.is_some() { sub.prev } else { lookup_base(store, ns, name) }
+                let new_r = alloc_node(mut store, .Overlay { inner: .Some(sub.node_id) })
+                InsertResult { index: NameIndex { root: .Some(new_r) }, previous: prev }
+            } else {
+                let res = insert_at(mut store, r, hash, ns, name, value, 0)
+                InsertResult { index: NameIndex { root: .Some(res.node_id) }, previous: res.prev }
+            }
+        }
+        .None => {
+            let leaf = alloc_node(mut store, .Leaf {
+                hash,
+                entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
+            })
+            InsertResult { index: NameIndex { root: .Some(leaf) }, previous: .None }
+        }
+    }
+}
+
+priv fn insert_at_mut_since(
+    mut store: NameIndexStore,
+    node_id: u64,
+    min_mut_node: u64,
+    hash: u64,
+    ns: str,
+    name: str,
+    value: light_cljs.ir.GlobalId,
+    shift: u32
+) -> InsertOut {
+    let is_mutable = node_id >= min_mut_node
+    let action: u8 = 0
+    let old_hash: u64 = 0
+    let hit_idx: u64 = 0
+    let hit_val = value
+    let branch_bitmap: u32 = 0
+    let branch_child: u64 = 0
+    let branch_pos: u64 = 0
+    let branch_bit: u32 = 0
+    let copied_entries: Vec<NameEntry> = []
+    let copied_children: Vec<u64> = []
+    match store.nodes[node_id] {
+        .Leaf { hash: oh, entries } => {
+            old_hash = oh
+            if oh != hash {
+                action = 1
+            } else {
+                let found = false
+                for i in 0..entries.len() {
+                    if entries[i].key.ns == ns && entries[i].key.name == name {
+                        found = true
+                        hit_idx = i
+                        hit_val = entries[i].value
+                        break
+                    }
+                }
+                if found {
+                    if hit_val == value {
+                        return InsertOut { node_id, prev: .Some(value) }
+                    }
+                    if is_mutable {
+                        action = 12
+                    } else {
+                        copied_entries = clone_entries(entries)
+                        action = 2
+                    }
+                } else if is_mutable {
+                    action = 13
+                } else {
+                    copied_entries = Vec.with_capacity(entries.len() + 1)
+                    for i in 0..entries.len() { copied_entries.push(entries[i].clone()) }
+                    action = 3
+                }
+            }
+        }
+        .Branch { bitmap, children } => {
+            branch_bitmap = bitmap
+            branch_bit = hamt_bit(hash, shift)
+            branch_pos = hamt_pos(bitmap, branch_bit)
+            if (bitmap & branch_bit) == 0 {
+                if is_mutable {
+                    action = 14
+                } else {
+                    copied_children = Vec.with_capacity(children.len() + 1)
+                    for i in 0..branch_pos { copied_children.push(children[i]) }
+                    copied_children.push(0)
+                    for i in branch_pos..children.len() { copied_children.push(children[i]) }
+                    action = 4
+                }
+            } else {
+                branch_child = children[branch_pos]
+                if is_mutable {
+                    action = 15
+                } else {
+                    copied_children = clone_u64s(children)
+                    action = 5
+                }
+            }
+        }
+        .Overlay { .. } => {
+            return InsertOut { node_id, prev: .None }
+        }
+    }
+    if action == 1 {
+        let new_leaf = alloc_node(mut store, .Leaf {
+            hash,
+            entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
+        })
+        let branch = join_nodes(mut store, node_id, old_hash, new_leaf, hash, shift)
+        return InsertOut { node_id: branch, prev: .None }
+    }
+    if action == 12 {
+        let node = std.mem.replace(mut store.nodes[node_id], .Branch { bitmap: 0, children: [] })
+        match move node {
+            .Leaf { hash: lh, entries } => {
+                entries[hit_idx].value = value
+                store.nodes[node_id] = .Leaf { hash: lh, entries: move entries }
+            }
+            .Branch { bitmap, children } => {
+                store.nodes[node_id] = .Branch { bitmap, children: move children }
+            }
+            .Overlay { inner } => {
+                store.nodes[node_id] = .Overlay { inner }
+            }
+        }
+        return InsertOut { node_id, prev: .Some(hit_val) }
+    }
+    if action == 2 {
+        copied_entries[hit_idx].value = value
+        let updated = alloc_node(mut store, .Leaf { hash: old_hash, entries: move copied_entries })
+        return InsertOut { node_id: updated, prev: .Some(hit_val) }
+    }
+    if action == 13 {
+        let node = std.mem.replace(mut store.nodes[node_id], .Branch { bitmap: 0, children: [] })
+        match move node {
+            .Leaf { hash: lh, entries } => {
+                entries.push(NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value })
+                store.nodes[node_id] = .Leaf { hash: lh, entries: move entries }
+            }
+            .Branch { bitmap, children } => {
+                store.nodes[node_id] = .Branch { bitmap, children: move children }
+            }
+            .Overlay { inner } => {
+                store.nodes[node_id] = .Overlay { inner }
+            }
+        }
+        return InsertOut { node_id, prev: .None }
+    }
+    if action == 3 {
+        copied_entries.push(NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value })
+        let updated = alloc_node(mut store, .Leaf { hash: old_hash, entries: move copied_entries })
+        return InsertOut { node_id: updated, prev: .None }
+    }
+    if action == 14 {
+        let leaf = alloc_node(mut store, .Leaf {
+            hash,
+            entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
+        })
+        let node = std.mem.replace(mut store.nodes[node_id], .Branch { bitmap: 0, children: [] })
+        match move node {
+            .Branch { bitmap, children } => {
+                let old_len = children.len()
+                children.push(0)
+                let i = old_len
+                while i > branch_pos {
+                    children[i] = children[i - 1]
+                    i -= 1
+                }
+                children[branch_pos] = leaf
+                store.nodes[node_id] = .Branch { bitmap: bitmap | branch_bit, children: move children }
+            }
+            .Leaf { hash: lh, entries } => {
+                store.nodes[node_id] = .Leaf { hash: lh, entries: move entries }
+            }
+            .Overlay { inner } => {
+                store.nodes[node_id] = .Overlay { inner }
+            }
+        }
+        return InsertOut { node_id, prev: .None }
+    }
+    if action == 4 {
+        let leaf = alloc_node(mut store, .Leaf {
+            hash,
+            entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
+        })
+        copied_children[branch_pos] = leaf
+        let updated = alloc_node(mut store, .Branch { bitmap: branch_bitmap | branch_bit, children: move copied_children })
+        return InsertOut { node_id: updated, prev: .None }
+    }
+    if action == 15 {
+        let sub = insert_at_mut_since(mut store, branch_child, min_mut_node, hash, ns, name, value, shift + 5)
+        if sub.node_id != branch_child {
+            let node = std.mem.replace(mut store.nodes[node_id], .Branch { bitmap: 0, children: [] })
+            match move node {
+                .Branch { bitmap, children } => {
+                    children[branch_pos] = sub.node_id
+                    store.nodes[node_id] = .Branch { bitmap, children: move children }
+                }
+                .Leaf { hash: lh, entries } => {
+                    store.nodes[node_id] = .Leaf { hash: lh, entries: move entries }
+                }
+                .Overlay { inner } => {
+                    store.nodes[node_id] = .Overlay { inner }
+                }
+            }
+        }
+        return InsertOut { node_id, prev: sub.prev }
+    }
+    let sub = insert_at_mut_since(mut store, branch_child, min_mut_node, hash, ns, name, value, shift + 5)
+    copied_children[branch_pos] = sub.node_id
+    let updated = alloc_node(mut store, .Branch { bitmap: branch_bitmap, children: move copied_children })
+    InsertOut { node_id: updated, prev: sub.prev }
+}
+
+/// Snapshot-safe transient insert: mutates nodes allocated at or after
+/// `min_mut_node` in place while copy-on-writing any older node (`< min_mut_node`).
+pub fn NameIndexStore.insert_mut_since(
+    mut store: NameIndexStore,
+    idx: NameIndex,
+    min_mut_node: u64,
+    ns: str,
+    name: str,
+    value: light_cljs.ir.GlobalId
+) -> InsertResult {
+    let hash = hash_pair(ns, name)
+    match idx.root {
+        .Some(r) => {
+            let is_ov = false
+            let ov_inner: Option<u64> = .None
+            if store.nodes[r] is .Overlay { inner } {
+                is_ov = true
+                ov_inner = inner
+            }
+            if is_ov {
+                let sub = match ov_inner {
+                    .Some(hr) => insert_at_mut_since(mut store, hr, min_mut_node, hash, ns, name, value, 0)
+                    .None => {
+                        let leaf = alloc_node(mut store, .Leaf {
+                            hash,
+                            entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
+                        })
+                        InsertOut { node_id: leaf, prev: .None }
+                    }
+                }
+                let prev = if sub.prev.is_some() { sub.prev } else { lookup_base(store, ns, name) }
+                if r >= min_mut_node {
+                    store.nodes[r] = .Overlay { inner: .Some(sub.node_id) }
+                    InsertResult { index: NameIndex { root: .Some(r) }, previous: prev }
+                } else {
+                    let new_r = alloc_node(mut store, .Overlay { inner: .Some(sub.node_id) })
+                    InsertResult { index: NameIndex { root: .Some(new_r) }, previous: prev }
+                }
+            } else {
+                let res = insert_at_mut_since(mut store, r, min_mut_node, hash, ns, name, value, 0)
+                InsertResult { index: NameIndex { root: .Some(res.node_id) }, previous: res.prev }
+            }
         }
         .None => {
             let leaf = alloc_node(mut store, .Leaf {
@@ -359,7 +689,7 @@ test "collision leaves and last hash bits preserve every key" {
     assert upd.prev == .Some(light_cljs.ir.GlobalId { index: 4 })
     match store.nodes[old_root] {
         .Leaf { entries, .. } => assert entries[4].value == light_cljs.ir.GlobalId { index: 4 }
-        .Branch { .. } => assert false
+        .Branch { .. } | .Overlay { .. } => assert false
     }
     let hi_bit: u64 = 1u64 << 63
     let hi_res = insert_at(mut store, upd.node_id, hi_bit, "ns", "k8", light_cljs.ir.GlobalId { index: 8 }, 0)
@@ -375,6 +705,47 @@ test "collision leaves and last hash bits preserve every key" {
                 assert entries.len() == 1 && entries[0].value == light_cljs.ir.GlobalId { index: 8 }
                 break
             }
+            .Overlay { .. } => {
+                assert false
+                break
+            }
         }
     }
+}
+
+test "seed_base overlay preserves snapshots across insert and insert_mut_since" {
+    let store = NameIndexStore.new()
+    let ns_slot: Map<str, u64> = Map.new()
+    let tbl_core: Map<str, light_cljs.ir.GlobalId> = Map.new()
+    tbl_core.insert("map", light_cljs.ir.GlobalId { index: 1 })
+    tbl_core.insert("inc", light_cljs.ir.GlobalId { index: 2 })
+    ns_slot.insert("cljs.core", 0)
+    let tbl_app: Map<str, light_cljs.ir.GlobalId> = Map.new()
+    tbl_app.insert("x", light_cljs.ir.GlobalId { index: 10 })
+    ns_slot.insert("app.a", 1)
+    let base_idx = store.seed_base(move ns_slot, [move tbl_core, move tbl_app])
+    assert store.get_str(base_idx, "cljs.core", "map") == .Some(light_cljs.ir.GlobalId { index: 1 })
+    assert store.get_str(base_idx, "app.a", "x") == .Some(light_cljs.ir.GlobalId { index: 10 })
+    assert store.get_str(base_idx, "app.a", "missing") == .None
+    assert store.get_str(NameIndex.new(), "cljs.core", "map") == .None
+
+    let min_mut = store.node_count()
+    let r1 = store.insert_mut_since(base_idx, min_mut, "app.a", "x", light_cljs.ir.GlobalId { index: 99 })
+    assert r1.previous == .Some(light_cljs.ir.GlobalId { index: 10 })
+    assert store.get_str(base_idx, "app.a", "x") == .Some(light_cljs.ir.GlobalId { index: 10 })
+    assert store.get_str(r1.index, "app.a", "x") == .Some(light_cljs.ir.GlobalId { index: 99 })
+    assert store.get_str(r1.index, "cljs.core", "inc") == .Some(light_cljs.ir.GlobalId { index: 2 })
+
+    let r2 = store.insert(r1.index, "cljs.core", "map", light_cljs.ir.GlobalId { index: 77 })
+    assert r2.previous == .Some(light_cljs.ir.GlobalId { index: 1 })
+    assert store.get_str(r1.index, "cljs.core", "map") == .Some(light_cljs.ir.GlobalId { index: 1 })
+    assert store.get_str(r2.index, "cljs.core", "map") == .Some(light_cljs.ir.GlobalId { index: 77 })
+
+    let mm2 = store.node_count()
+    let r3 = store.insert_mut_since(r2.index, mm2, "app.b", "y", light_cljs.ir.GlobalId { index: 42 })
+    assert r3.previous == .None
+    let r4 = store.insert_mut_since(r3.index, mm2, "app.b", "y", light_cljs.ir.GlobalId { index: 43 })
+    assert r4.previous == .Some(light_cljs.ir.GlobalId { index: 42 })
+    assert store.get_str(r2.index, "app.b", "y") == .None
+    assert store.get_str(r4.index, "app.b", "y") == .Some(light_cljs.ir.GlobalId { index: 43 })
 }

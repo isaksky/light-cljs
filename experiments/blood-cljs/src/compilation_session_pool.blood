@@ -130,6 +130,41 @@ pub fn EngineSnapshot.from_macro_host_delta(
     })
 }
 
+pub fn EngineSnapshot.from_macro_host_meta(
+    mh: light_cljs.macro_host.MacroHost
+    macro_version: u64
+    prefix_cursor: u64
+    prefix_bundles: u64
+    prefix_env_bundles: u64
+) -> EngineSnapshot {
+    let known_macros = mh.clone_known_macros()
+    let uses_classify = mh.uses_classify()
+    let has_macro_redef = mh.has_macro_redef()
+    let macro_dep_ns = mh.clone_macro_dep_ns()
+    let build_ctx = mh.clone_build_ctx()
+    let data_readers = mh.data_reader_entries()
+    let default_data_reader = mh.default_data_reader_unit()
+    EngineSnapshot {
+        bbps_image: []
+        vm_snap: .None
+        macro_version
+        known_macros: move known_macros
+        config_entries: []
+        resource_files: []
+        uses_classify
+        macro_dep_ns: move macro_dep_ns
+        prefix_cursor
+        prefix_bundles
+        prefix_env_bundles
+        delta_ops: []
+        use_delta_mode: true
+        has_macro_redef
+        build_ctx: move build_ctx
+        data_readers: move data_readers
+        default_data_reader: move default_data_reader
+    }
+}
+
 pub fn EngineSnapshot.from_macro_host_delta_light(
     mut mh: light_cljs.macro_host.MacroHost
     macro_version: u64
@@ -228,6 +263,199 @@ pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: Eng
 
 pub fn EngineWorkerSlot.fork_from_snapshot_io(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool needs { light_cljs.build_services.ResourceIo } {
     slot.fork_from_snapshot_with_base_io(snap, [])
+}
+
+pub fn EngineWorkerSlot.fork_from_chunked_with_base_locked_io(
+    mut slot: EngineWorkerSlot
+    meta: EngineSnapshot
+    chunks: [std.sync.Shared<Vec<light_cljs.macro_host.MacroDeltaOp>>]
+    total_deltas: u64
+    base_bbps: [u8]
+    boot_lock: view std.sync.Shared<std.sync.Mutex<u8>>
+) -> bool needs { light_cljs.build_services.ResourceIo } {
+    if !slot.capabilities.bbps_fork_available {
+        return false
+    }
+    let need_boot = slot.host.is_none()
+        || !slot.delta_mode
+        || (slot.applied_deltas > total_deltas && (meta.uses_classify || meta.has_macro_redef))
+    if need_boot && meta.bbps_image.is_empty() && base_bbps.is_empty() {
+        return false
+    }
+    if !need_boot && slot.applied_deltas >= total_deltas {
+        if std.mem.replace(mut slot.host, .None) is .Some(h_cur) {
+            h_cur.set_build_ctx(meta.build_ctx.clone_ctx())
+            h_cur.set_uses_classify(meta.uses_classify || meta.macro_dep_ns.contains("light.build"))
+            slot.host = .Some(move h_cur)
+        }
+        slot.active = true
+        slot.uses_classify = meta.uses_classify
+        slot.has_macro_redef = meta.has_macro_redef
+        if slot.applied_deltas == total_deltas {
+            slot.macro_version = meta.macro_version
+            slot.prefix_cursor = meta.prefix_cursor
+        } else {
+            if meta.macro_version > slot.macro_version { slot.macro_version = meta.macro_version }
+            if meta.prefix_cursor > slot.prefix_cursor { slot.prefix_cursor = meta.prefix_cursor }
+        }
+        return true
+    }
+    if need_boot {
+        let img: [u8] = if !meta.bbps_image.is_empty() { meta.bbps_image } else { base_bbps }
+        let boot_res: Result<light_cljs.macro_host.MacroHost, str> = .Err("uninitialized")
+        std.sync.Shared.with_mutex(boot_lock) { _ =>
+            boot_res = light_cljs.macro_host.MacroHost.from_bbps_bytes(img)
+        }
+        let .Ok(host0) = boot_res else { return false }
+        host0.set_record_deltas(false)
+        light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
+        slot.host = .Some(move host0)
+        slot.delta_mode = true
+        slot.applied_deltas = 0
+    }
+    let .Some(host) = std.mem.replace(mut slot.host, .None) else {
+        return false
+    }
+    host.set_build_ctx(meta.build_ctx.clone_ctx())
+    for di in 0..meta.data_readers.len() {
+        host.register_compiler_data_reader_unit(meta.data_readers[di].0, meta.data_readers[di].1)
+    }
+    if meta.default_data_reader is .Some(du) {
+        host.register_compiler_default_data_reader_unit(du)
+    }
+    if slot.applied_deltas < total_deltas {
+        let off: u64 = 0
+        for ci in 0..chunks.len() {
+            let chunk_err = false
+            let c_len: u64 = 0
+            std.sync.Shared.with(chunks[ci]) { ops =>
+                c_len = ops.len()
+                let c_end = off + c_len
+                if c_end > slot.applied_deltas && off < total_deltas {
+                    let lo = if slot.applied_deltas > off { slot.applied_deltas - off } else { 0 }
+                    let hi = if total_deltas < c_end { total_deltas - off } else { c_len }
+                    if lo < hi {
+                        if host.apply_delta_slice_io(ops[lo..hi]) is .Err(_) {
+                            chunk_err = true
+                        }
+                    }
+                }
+            }
+            if chunk_err {
+                slot.retire()
+                return false
+            }
+            off += c_len
+        }
+        slot.applied_deltas = total_deltas
+    }
+    host.set_uses_classify(meta.uses_classify || meta.macro_dep_ns.contains("light.build"))
+    let dep_items = meta.macro_dep_ns.items_view()
+    for i in 0..dep_items.len() {
+        host.add_macro_dep_ns(dep_items[i])
+    }
+    slot.host = .Some(move host)
+    slot.active = true
+    slot.uses_classify = meta.uses_classify
+    slot.has_macro_redef = meta.has_macro_redef
+    slot.macro_version = meta.macro_version
+    slot.prefix_cursor = meta.prefix_cursor
+    true
+}
+
+pub fn EngineWorkerSlot.fork_from_chunked_with_base_io(
+    mut slot: EngineWorkerSlot
+    meta: EngineSnapshot
+    chunks: [std.sync.Shared<Vec<light_cljs.macro_host.MacroDeltaOp>>]
+    total_deltas: u64
+    base_bbps: [u8]
+) -> bool needs { light_cljs.build_services.ResourceIo } {
+    if !slot.capabilities.bbps_fork_available {
+        return false
+    }
+    let need_boot = slot.host.is_none()
+        || !slot.delta_mode
+        || (slot.applied_deltas > total_deltas && (meta.uses_classify || meta.has_macro_redef))
+    if need_boot && meta.bbps_image.is_empty() && base_bbps.is_empty() {
+        return false
+    }
+    if !need_boot && slot.applied_deltas >= total_deltas {
+        if std.mem.replace(mut slot.host, .None) is .Some(h_cur) {
+            h_cur.set_build_ctx(meta.build_ctx.clone_ctx())
+            h_cur.set_uses_classify(meta.uses_classify || meta.macro_dep_ns.contains("light.build"))
+            slot.host = .Some(move h_cur)
+        }
+        slot.active = true
+        slot.uses_classify = meta.uses_classify
+        slot.has_macro_redef = meta.has_macro_redef
+        if slot.applied_deltas == total_deltas {
+            slot.macro_version = meta.macro_version
+            slot.prefix_cursor = meta.prefix_cursor
+        } else {
+            if meta.macro_version > slot.macro_version { slot.macro_version = meta.macro_version }
+            if meta.prefix_cursor > slot.prefix_cursor { slot.prefix_cursor = meta.prefix_cursor }
+        }
+        return true
+    }
+    if need_boot {
+        let img: [u8] = if !meta.bbps_image.is_empty() { meta.bbps_image } else { base_bbps }
+        let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(img) else {
+            return false
+        }
+        host0.set_record_deltas(false)
+        light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
+        slot.host = .Some(move host0)
+        slot.delta_mode = true
+        slot.applied_deltas = 0
+    }
+    let .Some(host) = std.mem.replace(mut slot.host, .None) else {
+        return false
+    }
+    host.set_build_ctx(meta.build_ctx.clone_ctx())
+    for di in 0..meta.data_readers.len() {
+        host.register_compiler_data_reader_unit(meta.data_readers[di].0, meta.data_readers[di].1)
+    }
+    if meta.default_data_reader is .Some(du) {
+        host.register_compiler_default_data_reader_unit(du)
+    }
+    if slot.applied_deltas < total_deltas {
+        let off: u64 = 0
+        for ci in 0..chunks.len() {
+            let chunk_err = false
+            let c_len: u64 = 0
+            std.sync.Shared.with(chunks[ci]) { ops =>
+                c_len = ops.len()
+                let c_end = off + c_len
+                if c_end > slot.applied_deltas && off < total_deltas {
+                    let lo = if slot.applied_deltas > off { slot.applied_deltas - off } else { 0 }
+                    let hi = if total_deltas < c_end { total_deltas - off } else { c_len }
+                    if lo < hi {
+                        if host.apply_delta_slice_io(ops[lo..hi]) is .Err(_) {
+                            chunk_err = true
+                        }
+                    }
+                }
+            }
+            if chunk_err {
+                slot.retire()
+                return false
+            }
+            off += c_len
+        }
+        slot.applied_deltas = total_deltas
+    }
+    host.set_uses_classify(meta.uses_classify || meta.macro_dep_ns.contains("light.build"))
+    let dep_items = meta.macro_dep_ns.items_view()
+    for i in 0..dep_items.len() {
+        host.add_macro_dep_ns(dep_items[i])
+    }
+    slot.host = .Some(move host)
+    slot.active = true
+    slot.uses_classify = meta.uses_classify
+    slot.has_macro_redef = meta.has_macro_redef
+    slot.macro_version = meta.macro_version
+    slot.prefix_cursor = meta.prefix_cursor
+    true
 }
 
 pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSlot, snap: EngineSnapshot, base_bbps: [u8]) -> bool needs { light_cljs.build_services.ResourceIo } {
@@ -685,6 +913,36 @@ pub struct MacroFilterBase {
     pub q_non_ascii: bool
     pub q_len_mask: u64
     pub q_any_long: bool
+}
+
+pub fn MacroFilterBase.clone_base(m: MacroFilterBase) -> MacroFilterBase {
+    let qsn: Set<str> = Set.new()
+    let q_items = m.qual_short_names.items_view()
+    for i in 0..q_items.len() {
+        let _ = qsn.insert(q_items[i].clone())
+    }
+    let bn: Map<str, Vec<str>> = Map.new()
+    let b_keys = m.by_ns.keys_view()
+    for i in 0..b_keys.len() {
+        let k = b_keys[i]
+        if m.by_ns.get_view(k) is .Some(vs) {
+            let vc: Vec<str> = Vec.with_capacity(vs.len())
+            for j in 0..vs.len() {
+                vc.push(vs[j].clone())
+            }
+            bn.insert(k.clone(), move vc)
+        }
+    }
+    MacroFilterBase {
+        has_known: m.has_known
+        qual_short_names: move qsn
+        by_ns: move bn
+        q_first_lo: m.q_first_lo
+        q_first_hi: m.q_first_hi
+        q_non_ascii: m.q_non_ascii
+        q_len_mask: m.q_len_mask
+        q_any_long: m.q_any_long
+    }
 }
 
 pub fn MacroFilterBase.build(known_macros: Set<str>) -> MacroFilterBase {
@@ -1547,6 +1805,36 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
             let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, 0, 0))
             continue
         }
+        // Two-stage bounded hybrid spin before kernel park to eliminate ulock wake storms during bursts.
+        let woke_early = for _ in 0..16 {
+            if du_mfree_ch.len() > 0 || tl_plain_ch.len() > 0
+                || (can_eng && (du_eng_ch.len() > 0 || tl_eng_ch.len() > 0)) {
+                break true
+            }
+            if eng_wake.len() > 0 || plain_wake.len() > 0 { break false }
+            std.tasks.fiber_yield()
+        } else { false }
+        if !woke_early && eng_wake.len() == 0 && plain_wake.len() == 0 {
+            let spin_t0 = std.perf.now_ns()
+            let spin_limit_ns: u64 = if can_eng { 150000 } else { 20000 }
+            let spin_iters: u64 = 0
+            loop {
+                if du_mfree_ch.len() > 0 || tl_plain_ch.len() > 0
+                    || (can_eng && (du_eng_ch.len() > 0 || tl_eng_ch.len() > 0)) {
+                    woke_early = true
+                    break
+                }
+                if eng_wake.len() > 0 || plain_wake.len() > 0 {
+                    break
+                }
+                if (spin_iters & 7u64) == 0 && std.perf.now_ns() - spin_t0 >= spin_limit_ns {
+                    break
+                }
+                spin_iters += 1
+                std.tasks.fiber_yield()
+            }
+        }
+        if woke_early { continue }
         let should_break = false
         let parked = false
         std.sync.Shared.with_mutex(wake_state) { st =>
