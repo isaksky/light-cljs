@@ -121,6 +121,7 @@ priv struct Retained {
     raw: bool
     removed: u64
     facts: Option<light_cljs.program_facts.ProgramFacts>
+    live: Option<light_cljs.bitset.BitSet>
 }
 
 priv fn top_expr_ids(top: [(light_cljs.ir.ExprId, bool)]) -> Vec<light_cljs.ir.ExprId> {
@@ -223,7 +224,7 @@ priv fn retain_collect_global_hits(kind: light_cljs.ir.ExprKind, mut hits: Vec<u
 
 priv struct RetainWaveSlot {
     saw_jt: bool
-    dirty: light_cljs.bitset.DirtyBitSet
+    dirty: light_cljs.bitset.PagedBitSet
     hit_globals: Vec<u32>
 }
 
@@ -245,13 +246,14 @@ priv fn retain_run_wave_with_slots(
 ) -> bool needs { std.tasks.Tasks } {
     let e_len = prog.exprs.len()
     let wave = std.mem.replace(mut pending, [])
-    let num_s = light_cljs.scheduler.slice_count(slots, wave.len(), 32, 16)
+    let max_ws: u64 = if slots.count < 8 { slots.count } else { 8 }
+    let num_s = light_cljs.scheduler.slice_count(slots, wave.len(), 64, max_ws)
     let chunk = (wave.len() + num_s - 1) / num_s
     let actual = (wave.len() + chunk - 1) / chunk
     while wave_slots.len() < actual {
         wave_slots.push(RetainWaveSlot {
             saw_jt: false,
-            dirty: light_cljs.bitset.DirtyBitSet.new(e_len),
+            dirty: light_cljs.bitset.PagedBitSet.new(e_len),
             hit_globals: []
         })
     }
@@ -328,7 +330,7 @@ priv fn retain_finalize_removed_with_slots(
     if removed > 0 {
         stats.removed_definitions += removed
         if slots.count > 1 && e_len >= 8192 && removed >= 64 {
-            let chunk_len = light_cljs.scheduler.par_chunk_size(slots, e_len, 2048)
+            let chunk_len = light_cljs.scheduler.uniform_chunk_size(slots, e_len, 4096)
             std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, e_len), chunk_len) { chunk_idx, mut ch =>
                 let base = chunk_idx * chunk_len
                 for j in 0..ch.len() {
@@ -392,7 +394,7 @@ priv fn retain_with_slots(
     }
     let inert: Inert = match std.mem.replace(mut facts_opt, .None) {
         .Some(f) => {
-            let built = Inert.new(prog, true, f)
+            let built = Inert.new_with_slots(prog, true, f, slots)
             f.discard_tables()
             facts_opt = .Some(move f)
             move built
@@ -432,14 +434,7 @@ priv fn retain_with_slots(
                 if fd != 0xFFFFFFFFu32 && !extra_defs.contains(g.index) {
                     let def_id = light_cljs.ir.ExprId { index: fd.to_u64() }
                     if candidates[def_id.index] && builds_multimethod(prog, def_id) {
-                        match methods_map.get_view(g.index) {
-                            .Some(_) => {
-                                let list = methods_map.get(g.index) catch { std.NotFound { .. } => [] }
-                                list.push(id)
-                                methods_map.insert(g.index, move list)
-                            }
-                            .None => methods_map.insert(g.index, [id])
-                        }
+                        methods_map.push_entry(g.index, id)
                         continue
                     }
                 }
@@ -481,7 +476,7 @@ priv fn retain_with_slots(
     let check_raw = !level.is_advanced()
     let wave_slots: Vec<RetainWaveSlot> = []
     while pending.len() > 0 {
-        if can_par && pending.len() >= 32 {
+        if can_par && pending.len() >= 256 {
             raw = retain_run_wave_with_slots(
                 prog, top.view_of(), first_def.view_of(), extra_defs, methods_map,
                 check_raw, raw, mut retained_g, mut visited, mut pending, mut wave_slots, slots
@@ -557,13 +552,13 @@ priv fn retain_with_slots(
             push_children_retain(kind, mut visited, mut pending)
         }
     }
-    if wave_slots.len() >= 8 {
+    if wave_slots.len() >= 8 && e_len >= 262144 {
         let ws_len = wave_slots.len()
         std.tasks.par_for_chunks_mut(mut wave_slots.items.slice_mut(0, ws_len), 1) { _, mut ch =>
             for elem in mut ch {
                 elem = RetainWaveSlot {
                     saw_jt: false
-                    dirty: light_cljs.bitset.DirtyBitSet { words: [], dirty: [], len: 0 }
+                    dirty: light_cljs.bitset.PagedBitSet.empty()
                     hit_globals: []
                 }
             }
@@ -587,6 +582,12 @@ priv fn retain_with_slots(
         }
     }
 
+    let out_live: Option<light_cljs.bitset.BitSet> = if level.is_advanced() && removed > 0 {
+        .Some(move visited)
+    } else {
+        .None
+    }
+
     (
         Retained {
             top
@@ -595,6 +596,7 @@ priv fn retain_with_slots(
             raw
             removed
             facts: move facts_opt
+            live: move out_live
         },
         retained_g
     )
@@ -811,7 +813,8 @@ pub fn prepare_owned_application_with_slots(
     if level.is_advanced() {
         let facts = take_facts(mut retained)
         let growth = light_cljs.inlining.growth_budget(prog.exprs.len())
-        if light_cljs.program_fragment.compact_expressions_with_slots(mut prog, slots) is .Some(origins) {
+        let pre_live = std.mem.replace(mut retained.live, .None)
+        if light_cljs.program_fragment.compact_expressions_with_live_with_slots(mut prog, move pre_live, slots) is .Some(origins) {
             let old_len = retained.candidates.len()
             let ids = std.Vec.filled(old_len, light_cljs.ir.ExprId { index: std.u64.MAX })
             for new_i in 0..origins.len() {
@@ -889,7 +892,7 @@ pub fn prepare_owned_application_with_slots(
                 break
             }
         }
-        light_cljs.folding.keep_built(mut prog, built.view_of())
+        light_cljs.folding.keep_built_with_slots(mut prog, built.view_of(), slots)
         resize_false(mut retained.candidates, prog.exprs.len())
     }
 

@@ -2726,7 +2726,7 @@ priv fn solve_once_with_slots(
     let r1_local_read_stamp: Vec<u32> = []
 
     if slots.count > 1 && e_len >= 32768 && form_count >= 128 {
-        let num_s = light_cljs.scheduler.slice_count(slots, form_count, 32, 10)
+        let num_s = light_cljs.scheduler.slice_count(slots, form_count, 32, slots.count)
         let chunk = (form_count + num_s - 1) / num_s
         let actual = (form_count + chunk - 1) / chunk
         let r1_outs = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -3032,65 +3032,60 @@ priv fn solve_once_with_slots(
         total_nodes += meta.form_nodes[pos].to_u64()
     }
     if slots.count > 1 && total_nodes >= PARALLEL_FINAL_MIN_NODES && slots.count <= form_count / 2 {
-        let batches: u64 = if total_nodes >= 200000 { FINAL_PASS_BATCHES } else { 1 }
-        let batch_ranges = partition_node_ranges(meta.form_nodes, 0, form_count, total_nodes, batches)
-        for bi in 0..batch_ranges.len() {
-            let br = batch_ranges[bi]
-            let slice_ranges = partition_node_ranges(meta.form_nodes, br.lo, br.hi, br.weight, slots.count)
-            let slice_vals = std.tasks.for_n_bounded(slice_ranges.len(), slots.count) { sidx =>
-                let sr = slice_ranges[sidx]
-                let dummy_state = SolverState.empty()
-                let s_env = SolverEnv {
-                    phase: .FinalDirect,
-                    position: sr.lo,
-                    slice_lo: 0,
-                    slice_hi: 0,
-                    reverse: false,
-                    changed: false,
-                    form_local_changed: false,
-                    uses: [],
-                    narrowed: [],
-                    dep_seen_stamp: [],
-                    last_changed_pos: [],
-                    dep_edges: [],
-                    local_read_stamp: [],
-                    local_owner: [],
-                    local_in_form: [],
-                    form_locals_flat: [],
-                    form_locals_offsets: [],
-                    cur_form_locals: 0,
-                    cur_form_nodes: 0,
-                    form_nodes: [],
-                    self_dirty: [],
-                    subs: env_empty_subs(),
-                    cur_dirty: light_cljs.bitset.BitSet.new(0),
-                    next_dirty: light_cljs.bitset.BitSet.new(0),
-                    touched: light_cljs.bitset.BitSet.new(0),
-                    dep_deltas: Map.new(),
-                    cur_locals: [],
-                    cur_local_read: [],
-                    local_deltas: [],
-                    extra_local_deltas: Map.new(),
-                    new_deps: [],
-                    values: [],
-                    record_pairs: true,
-                    value_pairs: Vec.with_capacity(sr.weight),
-                    r1_uses_hits: [],
-                    r1_local_decls: [],
-                    r1_read_locals: []
-                }
-                for pos in sr.lo..sr.hi {
-                    s_env.position = pos
-                    let _ = walk_expr(prog, facts, closed, ops, ctx, mut dummy_state, state, empty_subs, empty_meta, mut s_env, ctx.forms[pos])
-                }
-                move s_env.value_pairs
+        let slice_ranges = partition_node_ranges(meta.form_nodes, 0, form_count, total_nodes, slots.count)
+        let slice_vals = std.tasks.for_n_bounded(slice_ranges.len(), slots.count) { sidx =>
+            let sr = slice_ranges[sidx]
+            let dummy_state = SolverState.empty()
+            let s_env = SolverEnv {
+                phase: .FinalDirect,
+                position: sr.lo,
+                slice_lo: 0,
+                slice_hi: 0,
+                reverse: false,
+                changed: false,
+                form_local_changed: false,
+                uses: [],
+                narrowed: [],
+                dep_seen_stamp: [],
+                last_changed_pos: [],
+                dep_edges: [],
+                local_read_stamp: [],
+                local_owner: [],
+                local_in_form: [],
+                form_locals_flat: [],
+                form_locals_offsets: [],
+                cur_form_locals: 0,
+                cur_form_nodes: 0,
+                form_nodes: [],
+                self_dirty: [],
+                subs: env_empty_subs(),
+                cur_dirty: light_cljs.bitset.BitSet.new(0),
+                next_dirty: light_cljs.bitset.BitSet.new(0),
+                touched: light_cljs.bitset.BitSet.new(0),
+                dep_deltas: Map.new(),
+                cur_locals: [],
+                cur_local_read: [],
+                local_deltas: [],
+                extra_local_deltas: Map.new(),
+                new_deps: [],
+                values: [],
+                record_pairs: true,
+                value_pairs: Vec.with_capacity(sr.weight),
+                r1_uses_hits: [],
+                r1_local_decls: [],
+                r1_read_locals: []
             }
-            for sidx in 0..slice_vals.len() {
-                let pairs = slice_vals[sidx]
-                for pi in 0..pairs.len() {
-                    let (idx_u, cv) = pairs[pi]
-                    record_value(mut values, light_cljs.ir.ExprId { index: idx_u.to_u64() }, cv)
-                }
+            for pos in sr.lo..sr.hi {
+                s_env.position = pos
+                let _ = walk_expr(prog, facts, closed, ops, ctx, mut dummy_state, state, empty_subs, empty_meta, mut s_env, ctx.forms[pos])
+            }
+            move s_env.value_pairs
+        }
+        for sidx in 0..slice_vals.len() {
+            let pairs = slice_vals[sidx]
+            for pi in 0..pairs.len() {
+                let (idx_u, cv) = pairs[pi]
+                record_value(mut values, light_cljs.ir.ExprId { index: idx_u.to_u64() }, cv)
             }
         }
         env.values = move values

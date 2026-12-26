@@ -5,6 +5,7 @@ namespace light_cljs.compiler_data
 pub fn utf8_to_utf16(text: str) -> Vec<u16> {
     let bytes: [u8] = text
     let n = bytes.len()
+    if n == 0 { return [] }
     let out: Vec<u16> = Vec.with_capacity(n)
     let i: u64 = 0
     while i < n {
@@ -53,6 +54,50 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
 pub fn utf16_to_utf8_lossy(units: [u16]) -> str {
     let n = units.len()
     if n == 0 { return "" }
+    if n <= 64 {
+        let buf: [u8; 64] = [0; 64]
+        let i: u64 = 0
+        while i < n {
+            let u = units[i]
+            if u < 0x80 {
+                buf[i] = u.to_u8()
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i == n {
+            return std.text.from_utf8_slice(buf[..n]) ?? ""
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        if i > 0 { out.push_bytes(buf[..i]) }
+        while i < n {
+            let u = units[i]
+            if u < 0x80 {
+                out.push_byte(u.to_u8())
+                i += 1
+            } else if u >= 0xD800 && u <= 0xDBFF {
+                if i + 1 < n {
+                    let lo = units[i + 1]
+                    if lo >= 0xDC00 && lo <= 0xDFFF {
+                        let cp: u32 = 0x10000 + ((u.to_u32() - 0xD800) << 10) + (lo.to_u32() - 0xDC00)
+                        push_utf8_cp(mut out, cp)
+                        i += 2
+                        continue
+                    }
+                }
+                push_utf8_cp(mut out, 0xFFFD)
+                i += 1
+            } else if u >= 0xDC00 && u <= 0xDFFF {
+                push_utf8_cp(mut out, 0xFFFD)
+                i += 1
+            } else {
+                push_utf8_cp(mut out, u.to_u32())
+                i += 1
+            }
+        }
+        return std.bytes.Bytes.into_str(move out) ?? ""
+    }
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
@@ -97,6 +142,48 @@ pub fn utf16_to_utf8_lossy(units: [u16]) -> str {
 pub fn utf16_to_utf8_strict(units: [u16]) -> Option<str> {
     let n = units.len()
     if n == 0 { return .Some("") }
+    if n <= 64 {
+        let buf: [u8; 64] = [0; 64]
+        let i: u64 = 0
+        while i < n {
+            let u = units[i]
+            if u < 0x80 {
+                buf[i] = u.to_u8()
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i == n {
+            return (try std.text.from_utf8_slice(buf[..n])).ok()
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        if i > 0 { out.push_bytes(buf[..i]) }
+        while i < n {
+            let u = units[i]
+            if u < 0x80 {
+                out.push_byte(u.to_u8())
+                i += 1
+            } else if u >= 0xD800 && u <= 0xDBFF {
+                if i + 1 >= n {
+                    return .None
+                }
+                let lo = units[i + 1]
+                if lo < 0xDC00 || lo > 0xDFFF {
+                    return .None
+                }
+                let cp: u32 = 0x10000 + ((u.to_u32() - 0xD800) << 10) + (lo.to_u32() - 0xDC00)
+                push_utf8_cp(mut out, cp)
+                i += 2
+            } else if u >= 0xDC00 && u <= 0xDFFF {
+                return .None
+            } else {
+                push_utf8_cp(mut out, u.to_u32())
+                i += 1
+            }
+        }
+        return (try std.bytes.Bytes.into_str(move out)).ok()
+    }
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
@@ -172,6 +259,43 @@ priv fn push_utf16_strict_into(units: [u16], mut out: std.bytes.Bytes) -> bool {
 @overflow(wrap)
 pub fn utf16_name_to_str_strict(n: Name) -> Option<str> {
     let cap = n.name.len() + match n.ns { .Some(nsu) => nsu.len() + 1, .None => 0 }
+    if cap == 0 { return .Some("") }
+    if cap <= 64 {
+        let buf: [u8; 64] = [0; 64]
+        let pos: u64 = 0
+        let all_ascii = true
+        if n.ns is .Some(nsu) {
+            for j in 0..nsu.len() {
+                let u = nsu[j]
+                if u < 0x80 {
+                    buf[pos] = u.to_u8()
+                    pos += 1
+                } else {
+                    all_ascii = false
+                    break
+                }
+            }
+            if all_ascii {
+                buf[pos] = '/'
+                pos += 1
+            }
+        }
+        if all_ascii {
+            for j in 0..n.name.len() {
+                let u = n.name[j]
+                if u < 0x80 {
+                    buf[pos] = u.to_u8()
+                    pos += 1
+                } else {
+                    all_ascii = false
+                    break
+                }
+            }
+        }
+        if all_ascii {
+            return (try std.text.from_utf8_slice(buf[..pos])).ok()
+        }
+    }
     let out = std.bytes.Bytes.with_capacity(cap)
     if n.ns is .Some(nsu) {
         if !push_utf16_strict_into(nsu, mut out) { return .None }
@@ -1211,8 +1335,7 @@ priv fn add_form_expansion(
 
 pub fn Form.from_expansion(move arena: DatumArena, datum: DatumId, original: Form, macro_name: Name) -> Form {
     let orig_len = original.arena.entries.len()
-    let orig_by_datum: Vec<u64> = Vec.with_capacity(orig_len)
-    for _ in 0..orig_len { orig_by_datum.push(std.u64.MAX) }
+    let orig_by_datum = std.Vec.filled(orig_len, std.u64.MAX)
     collect_originals_flat(original, original.root, mut orig_by_datum)
     let cap = arena.entries.len()
     let nodes: Vec<FormNode> = Vec.with_capacity(cap)
@@ -1242,12 +1365,13 @@ pub fn Form.from_bridge_expansion_at(
     orig_ids: [u64],
     has_orig: bool
 ) -> Form {
-    let orig_by_datum: Vec<u64> = []
-    if has_orig {
+    let orig_by_datum: Vec<u64> = if has_orig {
         let orig_len = original.arena.entries.len()
-        orig_by_datum.reserve(orig_len)
-        for _ in 0..orig_len { orig_by_datum.push(std.u64.MAX) }
-        collect_originals_flat(original, orig_root, mut orig_by_datum)
+        let filled = std.Vec.filled(orig_len, std.u64.MAX)
+        collect_originals_flat(original, orig_root, mut filled)
+        move filled
+    } else {
+        []
     }
     let cap = arena.entries.len()
     let nodes: Vec<FormNode> = Vec.with_capacity(cap)

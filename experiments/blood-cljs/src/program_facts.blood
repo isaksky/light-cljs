@@ -1387,17 +1387,30 @@ priv fn pf_chunk_escapes_with_slots(
     if slots.count <= 1 || prog.exprs.len() < 8192 {
         return chunk_escapes(prog, emitted)
     }
+    let no_id: u32 = 0xFFFFFFFFu32
+    let bad_dest: u32 = 0xFFFFFFFEu32
     let e_len = prog.exprs.len()
+    let l_len = prog.locals.len()
+    let rt_len = prog.recur_targets.len()
     let nw = emitted.words.len()
-    let num_s = light_cljs.scheduler.slice_count(slots, nw, 64, 16)
+    let num_s = light_cljs.scheduler.slice_count(slots, nw, 64, slots.count)
     let wchunk = (nw + num_s - 1) / num_s
     let actual = (nw + wchunk - 1) / wchunk
+
+    // Pass 1: sparse parallel collection (zero e_len-sized allocations).
     let slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
         let ws = sidx * wchunk
         let we = ws + wchunk
         if we > nw { we = nw }
         let chunk_exprs: Vec<u32> = []
         let chunk_first_exprs: Vec<u32> = []
+        let chunk_calls: Vec<(u32, u32)> = []
+        let safe_chunk_calls: Vec<u32> = []
+        let safe_local_exprs: Vec<u32> = []
+        let cf_lets: Vec<(u32, u32)> = []
+        let local_lets: Vec<(u32, u32)> = []
+        let loop_headers: Vec<(u32, Vec<u32>)> = []
+        let recur_local_args: Vec<(u32, u32, u32)> = []
         for wi in ws..we {
             let w = emitted.words[wi]
             if w == 0 { continue }
@@ -1410,17 +1423,188 @@ priv fn pf_chunk_escapes_with_slots(
                 match prog.exprs[index].kind {
                     .CoreFn(.Chunk) => chunk_exprs.push(index.to_u32())
                     .CoreFn(.ChunkFirst) => chunk_first_exprs.push(index.to_u32())
+                    .Call { callee, args } => {
+                        if prog.exprs[callee.index].kind is .CoreFn(core) {
+                            match core {
+                                .Chunk | .ChunkFirst => chunk_calls.push((callee.index.to_u32(), index.to_u32()))
+                                .ChunkCons => {
+                                    if args.len() > 0 { safe_chunk_calls.push(args[0].index.to_u32()) }
+                                }
+                                .Count | .CountProtocol | .Nth | .NthProtocol => {
+                                    if args.len() > 0 { safe_local_exprs.push(args[0].index.to_u32()) }
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                    .Loop { target, bindings, .. } => {
+                        let params: Vec<u32> = Vec.with_capacity(bindings.len())
+                        for bi in 0..bindings.len() {
+                            let b = bindings[bi]
+                            let loc_u = b.local.index.to_u32()
+                            params.push(loc_u)
+                            match prog.exprs[b.init.index].kind {
+                                .Local(_) => local_lets.push((b.init.index.to_u32(), loc_u))
+                                .Call { callee, .. } => {
+                                    if prog.exprs[callee.index].kind is .CoreFn(.ChunkFirst) {
+                                        cf_lets.push((b.init.index.to_u32(), loc_u))
+                                    }
+                                }
+                                _ => ()
+                            }
+                        }
+                        loop_headers.push((target.index.to_u32(), move params))
+                    }
+                    .Let { bindings, .. } => {
+                        for bi in 0..bindings.len() {
+                            let b = bindings[bi]
+                            let loc_u = b.local.index.to_u32()
+                            match prog.exprs[b.init.index].kind {
+                                .Local(_) => local_lets.push((b.init.index.to_u32(), loc_u))
+                                .Call { callee, .. } => {
+                                    if prog.exprs[callee.index].kind is .CoreFn(.ChunkFirst) {
+                                        cf_lets.push((b.init.index.to_u32(), loc_u))
+                                    }
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                    .Recur { target, args } => {
+                        for slot in 0..args.len() {
+                            if prog.exprs[args[slot].index].kind is .Local(_) {
+                                recur_local_args.push((args[slot].index.to_u32(), target.index.to_u32(), slot.to_u32()))
+                            }
+                        }
+                    }
                     _ => ()
                 }
             }
         }
-        (!chunk_exprs.is_empty() || !chunk_first_exprs.is_empty())
+        (move chunk_exprs, move chunk_first_exprs, move chunk_calls, move safe_chunk_calls, move safe_local_exprs, move cf_lets, move local_lets, move loop_headers, move recur_local_args)
     }
-    let any_chunk = for sidx in 0..slices.len() {
-        if slices[sidx] { break true }
-    } else { false }
-    if !any_chunk { return false }
-    chunk_escapes(prog, emitted)
+
+    let any_chunk = false
+    let any_cf = false
+    for sidx in 0..slices.len() {
+        if !slices[sidx].0.is_empty() { any_chunk = true }
+        if !slices[sidx].1.is_empty() { any_cf = true }
+    }
+    if !any_chunk && !any_cf { return false }
+
+    // Merge sparse maps in ascending expression order (preserving last-write-wins).
+    let call_of_callee: Map<u32, u32> = Map.new()
+    let safe_chunk_set: Set<u32> = Set.new()
+    let safe_local_set: Set<u32> = Set.new()
+    let cf_let_map: Map<u32, u32> = Map.new()
+    let local_let_map: Map<u32, u32> = Map.new()
+    let loop_param_map: Map<u32, Vec<u32>> = Map.new()
+    for sidx in 0..slices.len() {
+        let ccs = slices[sidx].2
+        for i in 0..ccs.len() { call_of_callee.insert(ccs[i].0, ccs[i].1) }
+        let scc = slices[sidx].3
+        for i in 0..scc.len() { let _ = safe_chunk_set.insert(scc[i]) }
+        let sle = slices[sidx].4
+        for i in 0..sle.len() { let _ = safe_local_set.insert(sle[i]) }
+        let cfl = slices[sidx].5
+        for i in 0..cfl.len() { cf_let_map.insert(cfl[i].0, cfl[i].1) }
+        let llt = slices[sidx].6
+        for i in 0..llt.len() { local_let_map.insert(llt[i].0, llt[i].1) }
+        let lhs = slices[sidx].7
+        for i in 0..lhs.len() {
+            let params_copy: Vec<u32> = Vec.with_capacity(lhs[i].1.len())
+            for pi in 0..lhs[i].1.len() { params_copy.push(lhs[i].1[pi]) }
+            loop_param_map.insert(lhs[i].0, move params_copy)
+        }
+    }
+
+    for sidx in 0..slices.len() {
+        let ces = slices[sidx].0
+        for i in 0..ces.len() {
+            let .Some(call_expr) = call_of_callee.get_cloned(ces[i]) else { return true }
+            if !safe_chunk_set.contains(call_expr) { return true }
+        }
+    }
+
+    let chunk_locals = light_cljs.bitset.BitSet.new(l_len)
+    let worklist: Vec<u32> = []
+    for sidx in 0..slices.len() {
+        let cfes = slices[sidx].1
+        for i in 0..cfes.len() {
+            let .Some(call_expr) = call_of_callee.get_cloned(cfes[i]) else { return true }
+            let .Some(loc_u) = cf_let_map.get_cloned(call_expr) else { return true }
+            if !chunk_locals.set(loc_u.to_u64()) { worklist.push(loc_u) }
+        }
+    }
+    if worklist.is_empty() { return false }
+
+    // Build recur_edge_dest map in ascending order for Local arg expressions only.
+    let recur_edge_map: Map<u32, u32> = Map.new()
+    for sidx in 0..slices.len() {
+        let ras = slices[sidx].8
+        for i in 0..ras.len() {
+            let (arg_u, tgt_u, slot_u) = ras[i]
+            let dest = match loop_param_map.get_view(tgt_u) {
+                .Some(ps) => {
+                    let s = slot_u.to_u64()
+                    if s < ps.len() { ps[s] } else { bad_dest }
+                }
+                .None => bad_dest
+            }
+            recur_edge_map.insert(arg_u, dest)
+        }
+    }
+    let _ = no_id
+    let _ = rt_len
+
+    // Pass 2: collect sparse .Local(l) uses and propagate chunk_locals until fixed-point.
+    // Repeat only if a new local is discovered (typically 1 pass).
+    loop {
+        let cur_locals = chunk_locals.clone_bits()
+        let hit_slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+            let ws = sidx * wchunk
+            let we = ws + wchunk
+            if we > nw { we = nw }
+            let hits: Vec<u32> = []
+            for wi in ws..we {
+                let w = emitted.words[wi]
+                if w == 0 { continue }
+                let base = wi << 6
+                while w != 0 {
+                    let bit = light_cljs.bitset.ctz_u64(w)
+                    w = w & (w - 1)
+                    let index = base | bit
+                    if index >= e_len { break }
+                    if prog.exprs[index].kind is .Local(local) {
+                        if cur_locals.contains(local.index) {
+                            hits.push(index.to_u32())
+                        }
+                    }
+                }
+            }
+            move hits
+        }
+        let added = false
+        for sidx in 0..hit_slices.len() {
+            let hs = hit_slices[sidx]
+            for i in 0..hs.len() {
+                let use_u = hs[i]
+                if safe_local_set.contains(use_u) { continue }
+                if recur_edge_map.get_cloned(use_u) is .Some(rdest) {
+                    if rdest == bad_dest { return true }
+                    if !chunk_locals.set(rdest.to_u64()) { added = true }
+                    continue
+                }
+                if local_let_map.get_cloned(use_u) is .Some(ldest) {
+                    if !chunk_locals.set(ldest.to_u64()) { added = true }
+                    continue
+                }
+                return true
+            }
+        }
+        if !added { break }
+    }
+    false
 }
 
 @inline(never)
@@ -1438,24 +1622,32 @@ priv fn pf_mark_emitted_with_slots(
         can_par_reach = top_items.len() >= 64
     }
     if can_par_reach {
-        let num_r = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 16)
+        let num_r = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, slots.count)
         let chunk_r = (top_items.len() + num_r - 1) / num_r
         let actual_r = (top_items.len() + chunk_r - 1) / chunk_r
         let parts = std.tasks.for_n_bounded(actual_r, slots.count) { sidx =>
             let st = sidx * chunk_r
             let en = st + chunk_r
             if en > top_items.len() { en = top_items.len() }
-            let local_em = light_cljs.bitset.BitSet.new(e_len)
+            let local_em = light_cljs.bitset.PagedBitSet.new(e_len)
             let pending: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(en - st + 64)
+            let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
             for ti in st..en {
                 let id = top_items[ti]
                 if !local_em.set(id.index) { pending.push(id) }
             }
-            light_cljs.program_fragment.mark_reachable_from_pending(prog, mut local_em, mut pending)
+            while pending.len() > 0 {
+                let id = pending.pop() catch { std.NotFound { .. } => break }
+                kids.clear()
+                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut kids)
+                for ki in 0..kids.len() {
+                    let cid = kids[ki]
+                    if !local_em.set(cid.index) { pending.push(cid) }
+                }
+            }
             move local_em
         }
-        light_cljs.bitset.union_bitsets_with_slots(mut merged, parts.view_of(), slots)
-        light_cljs.bitset.drop_bitsets_with_slots(mut parts, slots)
+        light_cljs.bitset.union_paged_bitsets(mut merged, parts.view_of())
         move merged
     } else if e_len > 0 {
         let s_em = light_cljs.bitset.BitSet.new(e_len)
@@ -2075,6 +2267,15 @@ pub fn ProgramFacts.new_light_all_emitted_with_slots(
     build_facts_with_emitted_with_slots(prog, top, false, .Some(move all_em), slots)
 }
 
+pub fn ProgramFacts.new_light_with_emitted_with_slots(
+    prog: light_cljs.ir.Program,
+    top: [light_cljs.ir.ExprId],
+    move emitted_opt: Option<light_cljs.bitset.BitSet>,
+    slots: light_cljs.scheduler.Slots
+) -> ProgramFacts needs { std.tasks.Tasks } {
+    build_facts_with_emitted_with_slots(prog, top, false, move emitted_opt, slots)
+}
+
 pub fn ProgramFacts.new(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId]) -> ProgramFacts {
     provide { SerialTasks } {
         build_facts_with_emitted_with_slots(prog, top, true, .None, light_cljs.scheduler.SLOTS_ONE)
@@ -2085,6 +2286,16 @@ pub fn ProgramFacts.new_light(prog: light_cljs.ir.Program, top: [light_cljs.ir.E
     provide { SerialTasks } {
         build_facts_with_emitted_with_slots(prog, top, false, .None, light_cljs.scheduler.SLOTS_ONE)
     }
+}
+
+pub fn chunk_escapes_par_check_for_test(
+    prog: light_cljs.ir.Program,
+    emitted: light_cljs.bitset.BitSet,
+    slots: light_cljs.scheduler.Slots
+) -> (bool, bool) needs { std.tasks.Tasks } {
+    let ser = chunk_escapes(prog, emitted)
+    let par = pf_chunk_escapes_with_slots(prog, emitted, slots)
+    (ser, par)
 }
 
 pub fn ProgramFacts.discard_tables(mut f: ProgramFacts) {

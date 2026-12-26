@@ -2619,22 +2619,26 @@ priv fn mef_scan_candidates_with_slots(
     if top.len() < 32 {
         return (true, top)
     }
-    let num_s = light_cljs.scheduler.slice_count(slots, top.len(), 16, 16)
+    let num_s = light_cljs.scheduler.slice_count(slots, top.len(), 32, slots.count)
     let chunk = (top.len() + num_s - 1) / num_s
     let actual = (top.len() + chunk - 1) / chunk
     let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
         let st = sidx * chunk
         let en = st + chunk
         if en > top.len() { en = top.len() }
-        let local_seen = light_cljs.bitset.BitSet.new(e_len)
         let cands: Vec<u32> = []
         let any_edit = false
-        let pending: Vec<light_cljs.ir.ExprId> = []
+        let saw_shared = false
+        let local_seen = light_cljs.bitset.PagedBitSet.new(e_len)
+        let pending: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(64)
+        let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
         for ti in st..en {
             let form = top[ti]
             pending.clear()
             if !local_seen.set(form.index) {
                 pending.push(form)
+            } else {
+                saw_shared = true
             }
             let form_hit = false
             while pending.len() > 0 {
@@ -2665,33 +2669,55 @@ priv fn mef_scan_candidates_with_slots(
                     }
                     _ => ()
                 }
-                light_cljs.program_fragment.push_children_bitset(kind, mut local_seen, mut pending)
+                if !is_leaf_mef_kind(kind) {
+                    kids.clear()
+                    light_cljs.program_fragment.push_children_fast(kind, mut kids)
+                    for ki in 0..kids.len() {
+                        let c = kids[ki]
+                        if !local_seen.set(c.index) {
+                            pending.push(c)
+                        }
+                    }
+                }
             }
             if form_hit { cands.push(form.index.to_u32()) }
         }
-        (any_edit, move local_seen, move cands)
+        (any_edit, saw_shared, move local_seen, move cands)
     }
-    let vis_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(parts.len())
-    for p in mut parts {
-        vis_parts.push(std.mem.replace(mut p.1, light_cljs.bitset.BitSet { words: [], len: 0 }))
+    let any_edit = for sidx in 0..parts.len() {
+        if parts[sidx].0 { break true }
+    } else { false }
+    if !any_edit {
+        return (false, [])
     }
     let all_seen = light_cljs.bitset.BitSet.new(e_len)
     let _ = all_seen.set(prog.root.index)
-    let overlaps = light_cljs.bitset.check_disjoint_and_union_with_slots(mut all_seen, vis_parts.view_of(), slots)
-    light_cljs.bitset.drop_bitsets_with_slots(mut vis_parts, slots)
+    let vis_parts: Vec<light_cljs.bitset.PagedBitSet> = Vec.with_capacity(parts.len())
+    for p in mut parts {
+        vis_parts.push(std.mem.replace(mut p.2, light_cljs.bitset.PagedBitSet.empty()))
+    }
+    let overlaps = light_cljs.bitset.check_disjoint_and_union_paged(mut all_seen, vis_parts.view_of())
     if overlaps {
         return (true, [])
     }
-    let any_edit = false
     let cands: Vec<light_cljs.ir.ExprId> = []
     for sidx in 0..parts.len() {
-        if parts[sidx].0 { any_edit = true }
-        let ps = parts[sidx].2
+        let ps = parts[sidx].3
         for i in 0..ps.len() {
             cands.push(light_cljs.ir.ExprId { index: ps[i].to_u64() })
         }
     }
-    (any_edit, move cands)
+    (true, move cands)
+}
+
+@inline
+priv fn is_leaf_mef_kind(kind: light_cljs.ir.ExprKind) -> bool {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+        | .LoadableType | .DefProtocol { .. } => true
+        _ => false
+    }
 }
 
 /// Parallel-prefiltered variant of `fuse_mixed_map_edits`.

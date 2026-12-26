@@ -1203,8 +1203,9 @@ priv fn mark_live_seeds(
 }
 
 @overflow(wrap)
-pub fn compact_expressions_with_slots(
+pub fn compact_expressions_with_live_with_slots(
     mut prog: light_cljs.ir.Program,
+    move pre_live: Option<light_cljs.bitset.BitSet>,
     slots: light_cljs.scheduler.Slots
 ) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
     let total = prog.exprs.len()
@@ -1226,42 +1227,93 @@ pub fn compact_expressions_with_slots(
         side_seeds.push(prog.lazy_targets[li].site)
     }
 
-    let top_items: Vec<light_cljs.ir.ExprId> = []
-    let merged = light_cljs.bitset.BitSet.new(total)
-    let can_par_mark = false
-    if slots.count > 1 && total >= 8192 {
-        collect_top_marking_spine(prog, mut merged, mut top_items)
-        can_par_mark = top_items.len() >= 64
-    }
-    let live: light_cljs.bitset.BitSet = if can_par_mark {
-        let num_slices = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 16)
-        let chunk = (top_items.len() + num_slices - 1) / num_slices
-        let actual = (top_items.len() + chunk - 1) / chunk
-        let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
-            let st = sidx * chunk
-            let en = st + chunk
-            if en > top_items.len() { en = top_items.len() }
-            let local_live = light_cljs.bitset.BitSet.new(total)
-            mark_live_seeds(prog, top_items.view_of()[st..en], mut local_live)
-            move local_live
+    let live: light_cljs.bitset.BitSet = match pre_live {
+        .Some(l) => {
+            let rem_seeds: Vec<light_cljs.ir.ExprId> = []
+            for si in 0..side_seeds.len() {
+                if !l.contains(side_seeds[si].index) {
+                    rem_seeds.push(side_seeds[si])
+                }
+            }
+            if !l.contains(prog.root.index) {
+                rem_seeds.push(prog.root)
+            }
+            if !rem_seeds.is_empty() {
+                if slots.count > 1 && total >= 32768 && rem_seeds.len() >= 128 {
+                    let schunk = light_cljs.scheduler.uniform_chunk_size(slots, rem_seeds.len(), 64)
+                    let sactual = (rem_seeds.len() + schunk - 1) / schunk
+                    let parts = std.tasks.for_n_bounded(sactual, slots.count) { sidx =>
+                        let st = sidx * schunk
+                        let en = st + schunk
+                        if en > rem_seeds.len() { en = rem_seeds.len() }
+                        let local_p = light_cljs.bitset.PagedBitSet.new(total)
+                        let pending: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(en - st + 64)
+                        let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
+                        for si in st..en {
+                            let s = rem_seeds[si]
+                            if !l.contains(s.index) && !local_p.set(s.index) {
+                                pending.push(s)
+                            }
+                        }
+                        while pending.len() > 0 {
+                            let id = pending.pop() catch { std.NotFound { .. } => break }
+                            kids.clear()
+                            push_children_fast(prog.exprs[id.index].kind, mut kids)
+                            for ki in 0..kids.len() {
+                                let c = kids[ki]
+                                if !l.contains(c.index) && !local_p.set(c.index) {
+                                    pending.push(c)
+                                }
+                            }
+                        }
+                        move local_p
+                    }
+                    light_cljs.bitset.union_paged_bitsets(mut l, parts.view_of())
+                } else {
+                    mark_live_seeds(prog, rem_seeds.view_of(), mut l)
+                }
+            }
+            move l
         }
-        light_cljs.bitset.union_bitsets_with_slots(mut merged, parts.view_of(), slots)
-        light_cljs.bitset.drop_bitsets_with_slots(mut parts, slots)
-        let rem_seeds: Vec<light_cljs.ir.ExprId> = []
-        for si in 0..side_seeds.len() {
-            if !merged.contains(side_seeds[si].index) {
-                rem_seeds.push(side_seeds[si])
+        .None => {
+            let top_items: Vec<light_cljs.ir.ExprId> = []
+            let merged = light_cljs.bitset.BitSet.new(total)
+            let can_par_mark = false
+            if slots.count > 1 && total >= 8192 {
+                collect_top_marking_spine(prog, mut merged, mut top_items)
+                can_par_mark = top_items.len() >= 64
+            }
+            if can_par_mark {
+                let num_slices = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, slots.count)
+                let chunk = (top_items.len() + num_slices - 1) / num_slices
+                let actual = (top_items.len() + chunk - 1) / chunk
+                let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+                    let st = sidx * chunk
+                    let en = st + chunk
+                    if en > top_items.len() { en = top_items.len() }
+                    let local_live = light_cljs.bitset.BitSet.new(total)
+                    mark_live_seeds(prog, top_items.view_of()[st..en], mut local_live)
+                    move local_live
+                }
+                light_cljs.bitset.union_bitsets_with_slots(mut merged, parts.view_of(), slots)
+                light_cljs.bitset.drop_bitsets_with_slots(mut parts, slots)
+                let rem_seeds: Vec<light_cljs.ir.ExprId> = []
+                for si in 0..side_seeds.len() {
+                    if !merged.contains(side_seeds[si].index) {
+                        rem_seeds.push(side_seeds[si])
+                    }
+                }
+                if !rem_seeds.is_empty() {
+                    mark_live_seeds(prog, rem_seeds.view_of(), mut merged)
+                }
+                move merged
+            } else {
+                let s_live = light_cljs.bitset.BitSet.new(total)
+                side_seeds.push(prog.root)
+                mark_live_seeds(prog, side_seeds.view_of(), mut s_live)
+                move s_live
             }
         }
-        if !rem_seeds.is_empty() {
-            mark_live_seeds(prog, rem_seeds.view_of(), mut merged)
-        }
-        move merged
-    } else {
-        let s_live = light_cljs.bitset.BitSet.new(total)
-        side_seeds.push(prog.root)
-        mark_live_seeds(prog, side_seeds.view_of(), mut s_live)
-        move s_live
     }
 
     let live_count = live.count_ones()
@@ -1272,26 +1324,72 @@ pub fn compact_expressions_with_slots(
     let origins: Vec<u64> = Vec.with_capacity(live_count)
     let ids = std.Vec.filled(total, light_cljs.ir.ExprId { index: std.u64.MAX })
     let nw = live.words.len()
-    for wi in 0..nw {
-        let w = live.words[wi]
-        if w == 0 { continue }
-        let base = wi << 6
-        while w != 0 {
-            let bit = light_cljs.bitset.ctz_u64(w)
-            w = w & (w - 1)
-            let old = base | bit
-            if old < total {
-                ids[old] = light_cljs.ir.ExprId { index: origins.len() }
+    if slots.count > 1 && total >= 32768 && nw >= 512 {
+        let wchunk = light_cljs.scheduler.uniform_chunk_size(slots, nw, 256)
+        let wactual = (nw + wchunk - 1) / wchunk
+        let wcounts = std.tasks.for_n_bounded(wactual, slots.count) { ci =>
+            let st = ci * wchunk
+            let en = st + wchunk
+            if en > nw { en = nw }
+            let c: u64 = 0
+            for wi in st..en { c += light_cljs.bitset.popcount_u64(live.words[wi]) }
+            c
+        }
+        let woffs: Vec<u64> = Vec.with_capacity(wactual)
+        let acc: u64 = 0
+        for ci in 0..wactual {
+            woffs.push(acc)
+            acc += wcounts[ci]
+        }
+        let orig_chunks = std.tasks.for_n_bounded(wactual, slots.count) { ci =>
+            let st = ci * wchunk
+            let en = st + wchunk
+            if en > nw { en = nw }
+            let local_o: Vec<u64> = Vec.with_capacity(wcounts[ci])
+            for wi in st..en {
+                let w = live.words[wi]
+                if w == 0 { continue }
+                let base = wi << 6
+                while w != 0 {
+                    let bit = light_cljs.bitset.ctz_u64(w)
+                    w = w & (w - 1)
+                    let old = base | bit
+                    if old < total { local_o.push(old) }
+                }
+            }
+            move local_o
+        }
+        for ci in 0..wactual {
+            let lo = orig_chunks[ci]
+            let base_new = woffs[ci]
+            for j in 0..lo.len() {
+                let old = lo[j]
+                ids[old] = light_cljs.ir.ExprId { index: base_new + j }
                 origins.push(old)
+            }
+        }
+    } else {
+        for wi in 0..nw {
+            let w = live.words[wi]
+            if w == 0 { continue }
+            let base = wi << 6
+            while w != 0 {
+                let bit = light_cljs.bitset.ctz_u64(w)
+                w = w & (w - 1)
+                let old = base | bit
+                if old < total {
+                    ids[old] = light_cljs.ir.ExprId { index: origins.len() }
+                    origins.push(old)
+                }
             }
         }
     }
 
     let n_comp = origins.len()
     let dropped_early = false
-    if slots.count > 1 && total - n_comp >= 4096 {
+    if slots.count > 1 && total - n_comp >= 8192 {
         dropped_early = true
-        let drop_chunk = light_cljs.scheduler.par_chunk_size(slots, total, 2048)
+        let drop_chunk = light_cljs.scheduler.uniform_chunk_size(slots, total, 4096)
         std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, total), drop_chunk) { chunk_idx, mut ch =>
             let base = chunk_idx * drop_chunk
             for j in 0..ch.len() {
@@ -1301,14 +1399,18 @@ pub fn compact_expressions_with_slots(
             }
         }
     }
-    for ni in 0..n_comp {
+    let first_gap: u64 = 0
+    while first_gap < n_comp && origins[first_gap] == first_gap {
+        first_gap += 1
+    }
+    for ni in first_gap..n_comp {
         let old = origins[ni]
         if old != ni {
             prog.exprs[ni] = std.mem.replace(mut prog.exprs[old], dummy_nil_expr())
         }
     }
-    if !dropped_early && slots.count > 1 && total - n_comp >= 4096 {
-        let drop_chunk = light_cljs.scheduler.par_chunk_size(slots, total - n_comp, 1024)
+    if !dropped_early && slots.count > 1 && total - n_comp >= 8192 {
+        let drop_chunk = light_cljs.scheduler.uniform_chunk_size(slots, total - n_comp, 2048)
         std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(n_comp, total), drop_chunk) { _, mut ch =>
             for elem in mut ch {
                 elem = dummy_nil_expr()
@@ -1318,7 +1420,7 @@ pub fn compact_expressions_with_slots(
     prog.exprs.truncate(n_comp)
     let do_par_remap = slots.count > 1 && n_comp >= 8192
     if do_par_remap {
-        let chunk_len = light_cljs.scheduler.par_chunk_size(slots, n_comp, 2048)
+        let chunk_len = light_cljs.scheduler.uniform_chunk_size(slots, n_comp, 2048)
         std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, n_comp), chunk_len) { _, mut ch =>
             for elem in mut ch {
                 remap_expr_kind(mut elem.kind, ids.view_of())
@@ -1331,6 +1433,13 @@ pub fn compact_expressions_with_slots(
     }
     remap_program_side_tables(mut prog, ids.view_of())
     .Some(origins)
+}
+
+pub fn compact_expressions_with_slots(
+    mut prog: light_cljs.ir.Program,
+    slots: light_cljs.scheduler.Slots
+) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    compact_expressions_with_live_with_slots(mut prog, .None, slots)
 }
 
 test "compact_expressions drops dead exprs and remaps side tables" {
