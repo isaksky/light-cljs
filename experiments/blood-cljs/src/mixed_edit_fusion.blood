@@ -964,7 +964,7 @@ priv fn build_program_index_with_slots(
         }
         _ => ()
     }
-    let num_s = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 8)
+    let num_s = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 16)
     let chunk = (top_items.len() + num_s - 1) / num_s
     let actual = (top_items.len() + chunk - 1) / chunk
     let slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -1102,284 +1102,267 @@ priv fn build_program_index_with_slots(
 }
 
 @overflow(wrap)
-priv fn build_program_index(
+priv fn mef_push_expr_children_serial(
     prog: light_cljs.ir.Program,
-    facts: light_cljs.program_facts.ProgramFacts
-) -> Option<ProgramIndex> {
-    let expr_len = prog.exprs.len()
-    let local_len = prog.locals.len()
-    let local_mutated = std.Vec.filled(local_len, false)
-    let local_js_mutated = std.Vec.filled(local_len, false)
-    let local_uses = std.Vec.filled(local_len, 0u32)
-    let local_def_frame = std.Vec.filled(local_len, NO_FRAME)
-    let local_same_frame_use = std.Vec.filled(local_len, true)
-    let local_inits: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(local_len, .None)
-    let fb_keys = prog.field_bindings.keys_view()
-    for i in 0..fb_keys.len() {
-        let idx = fb_keys[i].index
-        if idx < local_len {
-            local_mutated[idx] = true
-            local_js_mutated[idx] = true
+    id: light_cljs.ir.ExprId,
+    frame: u32,
+    visited: light_cljs.bitset.BitSet,
+    mut stack: Vec<(light_cljs.ir.ExprId, u32)>,
+    mut local_uses: Vec<u32>,
+    mut local_def_frame: Vec<u32>,
+    mut local_same_frame_use: Vec<bool>,
+    mut local_inits: Vec<Option<light_cljs.ir.ExprId>>,
+    mut local_mutated: Vec<bool>,
+    mut local_js_mutated: Vec<bool>,
+    mut loop_bindings: Vec<(light_cljs.ir.RecurTargetId, light_cljs.ir.ExprId)>,
+    mut recur_exprs: Map<light_cljs.ir.RecurTargetId, Vec<light_cljs.ir.ExprId>>,
+    mut next_frame: u32
+) {
+    match prog.exprs[id.index].kind {
+        .Local(local) => {
+            record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, frame)
         }
-    }
-
-    let visited = light_cljs.bitset.BitSet.new(expr_len)
-    let stack: Vec<(light_cljs.ir.ExprId, u32)> = [(prog.root, 0)]
-    let loop_bindings: Vec<(light_cljs.ir.RecurTargetId, light_cljs.ir.ExprId)> = []
-    let recur_exprs: Map<light_cljs.ir.RecurTargetId, Vec<light_cljs.ir.ExprId>> = Map.new()
-    let seen_maps: Set<u64> = Set.new()
-    let exposed_maps: Set<u64> = Set.new()
-    let candidate_bases: Vec<light_cljs.ir.ExprId> = []
-    let next_frame: u32 = 1
-
-    while stack.len() > 0 {
-        let (id, frame) = stack.pop() ?? break
-        if visited.set(id.index) {
-            if prog.exprs[id.index].kind is .Local(local) {
-                record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, frame)
-            }
-            continue
-        }
-        if prog.exprs[id.index].kind is .Call { args, .. } {
-            if is_map_edit_call(prog, id) && !is_map_edit_call(prog, args[0]) {
-                candidate_bases.push(args[0])
-            }
-        }
-        if map_literal_fingerprint(prog, prog.exprs[id.index].kind) is .Some(key) {
-            if !seen_maps.insert(key) {
-                let _ = exposed_maps.insert(key)
-            }
-        }
-        match prog.exprs[id.index].kind {
-            .Local(local) => {
-                record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, frame)
-            }
-            .Let { bindings, body } => {
-                for i in 0..bindings.len() {
-                    let local = bindings[i].local
-                    let init = bindings[i].init
-                    if local.index < local_inits.len() {
-                        local_inits[local.index] = .Some(init)
-                    }
-                    if local.index < local_def_frame.len() {
-                        local_def_frame[local.index] = frame
-                    }
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, init, frame)
+        .Let { bindings, body } => {
+            for i in 0..bindings.len() {
+                let local = bindings[i].local
+                let init = bindings[i].init
+                if local.index < local_inits.len() {
+                    local_inits[local.index] = .Some(init)
                 }
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
-            }
-            .Loop { target, bindings, body } => {
-                loop_bindings.push((target, id))
-                for i in 0..bindings.len() {
-                    let idx = bindings[i].local.index
-                    if idx < local_mutated.len() {
-                        local_mutated[idx] = true
-                    }
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, bindings[i].init, frame)
+                if local.index < local_def_frame.len() {
+                    local_def_frame[local.index] = frame
                 }
-                let body_frame = next_frame
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, init, frame)
+            }
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+        }
+        .Loop { target, bindings, body } => {
+            loop_bindings.push((target, id))
+            for i in 0..bindings.len() {
+                let idx = bindings[i].local.index
+                if idx < local_mutated.len() {
+                    local_mutated[idx] = true
+                }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, bindings[i].init, frame)
+            }
+            let body_frame = next_frame
+            if next_frame < NO_FRAME {
+                next_frame += 1
+            }
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, body_frame)
+        }
+        .Fn { methods, .. } => {
+            for i in 0..methods.len() {
+                mark_captures(mut local_uses, mut local_same_frame_use, methods[i].captures)
+                let fn_frame = next_frame
                 if next_frame < NO_FRAME {
                     next_frame += 1
                 }
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, body_frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].body, fn_frame)
             }
-            .Fn { methods, .. } => {
-                for i in 0..methods.len() {
-                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].captures)
-                    let fn_frame = next_frame
-                    if next_frame < NO_FRAME {
-                        next_frame += 1
-                    }
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].body, fn_frame)
+        }
+        .ExtendType { target, methods, .. } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
+            for i in 0..methods.len() {
+                mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+                let m_frame = next_frame
+                if next_frame < NO_FRAME {
+                    next_frame += 1
                 }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
             }
-            .ExtendType { target, methods, .. } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
-                for i in 0..methods.len() {
-                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
-                    let m_frame = next_frame
-                    if next_frame < NO_FRAME {
-                        next_frame += 1
-                    }
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
-                }
+        }
+        .Reify { metadata, captures, methods } => {
+            mark_captures(mut local_uses, mut local_same_frame_use, captures)
+            if metadata is .Some(meta) {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, meta, frame)
             }
-            .Reify { metadata, captures, methods } => {
-                mark_captures(mut local_uses, mut local_same_frame_use, captures)
-                if metadata is .Some(meta) {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, meta, frame)
+            for i in 0..methods.len() {
+                mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+                let m_frame = next_frame
+                if next_frame < NO_FRAME {
+                    next_frame += 1
                 }
-                for i in 0..methods.len() {
-                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
-                    let m_frame = next_frame
-                    if next_frame < NO_FRAME {
-                        next_frame += 1
-                    }
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
-                }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
             }
-            .DefType { layout, methods, .. } => {
-                let lv = layout.view()
-                if lv.body is .Some(lb) {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, lb, frame)
-                }
-                if lv.masks is .Some(lm) {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, lm, frame)
-                }
-                for i in 0..methods.len() {
-                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
-                    let m_frame = next_frame
-                    if next_frame < NO_FRAME {
-                        next_frame += 1
-                    }
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
-                }
+        }
+        .DefType { layout, methods, .. } => {
+            let lv = layout.view()
+            if lv.body is .Some(lb) {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, lb, frame)
             }
-            .Recur { target, args } => {
-                let list: Vec<light_cljs.ir.ExprId> = recur_exprs.remove(target) ?? []
-                list.push(id)
-                recur_exprs.insert(target, move list)
-                for i in 0..args.len() {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
-                }
+            if lv.masks is .Some(lm) {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, lm, frame)
             }
-            .SetGlobal { target, value } => {
+            for i in 0..methods.len() {
+                mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+                let m_frame = next_frame
+                if next_frame < NO_FRAME {
+                    next_frame += 1
+                }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
+            }
+        }
+        .Recur { target, args } => {
+            let list: Vec<light_cljs.ir.ExprId> = recur_exprs.remove(target) ?? []
+            list.push(id)
+            recur_exprs.insert(target, move list)
+            for i in 0..args.len() {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
+            }
+        }
+        .SetGlobal { target, value } => {
+            mark_target_local(prog, target, mut local_mutated)
+            mark_target_local(prog, target, mut local_js_mutated)
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+        }
+        .JsDelete { receiver, key } => {
+            mark_target_local(prog, receiver, mut local_mutated)
+            mark_target_local(prog, receiver, mut local_js_mutated)
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, key, frame)
+        }
+        .Binding { bindings, body } => {
+            for i in 0..bindings.len() {
+                let target = bindings[i].first
+                let value = bindings[i].second
                 mark_target_local(prog, target, mut local_mutated)
                 mark_target_local(prog, target, mut local_js_mutated)
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
             }
-            .JsDelete { receiver, key } => {
-                mark_target_local(prog, receiver, mut local_mutated)
-                mark_target_local(prog, receiver, mut local_js_mutated)
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, key, frame)
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+        }
+        .JsTemplate { args, .. } => {
+            for i in 0..args.len() {
+                mark_target_local(prog, args[i], mut local_mutated)
+                mark_target_local(prog, args[i], mut local_js_mutated)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
             }
-            .Binding { bindings, body } => {
-                for i in 0..bindings.len() {
-                    let target = bindings[i].first
-                    let value = bindings[i].second
-                    mark_target_local(prog, target, mut local_mutated)
-                    mark_target_local(prog, target, mut local_js_mutated)
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
-                }
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+        }
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType
+        | .DefProtocol { .. } => ()
+        .Do(items) | .Vector(items) | .List(items) | .Map(items) | .Set(items)
+        | .LiteralMap(items) | .LiteralSet(items) => {
+            for i in 0..items.len() {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, items[i], frame)
             }
-            .JsTemplate { args, .. } => {
-                for i in 0..args.len() {
-                    mark_target_local(prog, args[i], mut local_mutated)
-                    mark_target_local(prog, args[i], mut local_js_mutated)
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
-                }
+        }
+        .ReaderLiteral { items, .. } => {
+            for i in 0..items.len() {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, items[i], frame)
             }
-            .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
-            | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType
-            | .DefProtocol { .. } => ()
-            .Do(items) | .Vector(items) | .List(items) | .Map(items) | .Set(items)
-            | .LiteralMap(items) | .LiteralSet(items) => {
-                for i in 0..items.len() {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, items[i], frame)
-                }
+        }
+        .WithMeta { value, metadata } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, metadata, frame)
+        }
+        .Var { value, metadata, .. } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+            if metadata is .Some(m) {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, m, frame)
             }
-            .ReaderLiteral { items, .. } => {
-                for i in 0..items.len() {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, items[i], frame)
-                }
+        }
+        .Call { callee, args } | .Construct { callee, args } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, callee, frame)
+            for i in 0..args.len() {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
             }
-            .WithMeta { value, metadata } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, metadata, frame)
+        }
+        .If { test_expr, yes, no } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, test_expr, frame)
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, yes, frame)
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, no, frame)
+        }
+        .LetFn { bindings, body } => {
+            for i in 0..bindings.len() {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, bindings[i].init, frame)
             }
-            .Var { value, metadata, .. } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
-                if metadata is .Some(m) {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, m, frame)
-                }
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+        }
+        .Def { init, test_expr, .. } => {
+            if init is .Some(c) {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, c, frame)
             }
-            .Call { callee, args } | .Construct { callee, args } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, callee, frame)
-                for i in 0..args.len() {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
-                }
+            if test_expr is .Some(c) {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, c, frame)
             }
-            .If { test_expr, yes, no } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, test_expr, frame)
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, yes, frame)
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, no, frame)
+        }
+        .Throw(v) | .Await(v) | .WithOutStr(v) | .Exists(v) | .BindingExists(v)
+        | .BooleanHint(v) | .CopyArguments(v) | .ThisAs { body: v, .. }
+        | .DefinitionTest { value: v, .. } | .NamespaceView { value: v, .. }
+        | .Loadable { class: v, .. } | .Property { receiver: v, .. }
+        | .QualifiedMethod { class: v, .. } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, v, frame)
+        }
+        .MethodCall { receiver, args, .. } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
+            for i in 0..args.len() {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
             }
-            .LetFn { bindings, body } => {
-                for i in 0..bindings.len() {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, bindings[i].init, frame)
-                }
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+        }
+        .JsIndex { receiver, indices } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
+            for i in 0..indices.len() {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, indices[i], frame)
             }
-            .Def { init, test_expr, .. } => {
-                if init is .Some(c) {
+        }
+        .InstanceOf { class, value } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, class, frame)
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+        }
+        .ProtocolPredicate { protocol, value, .. } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, protocol, frame)
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+        }
+        .Assert { test_expr, message, .. } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, test_expr, frame)
+            if message is .Some(m) {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, m, frame)
+            }
+        }
+        .Try { body, catches, finally_expr } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+            for i in 0..catches.len() {
+                if catches[i].class is .Some(c) {
                     push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, c, frame)
                 }
-                if test_expr is .Some(c) {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, c, frame)
-                }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, catches[i].body, frame)
             }
-            .Throw(v) | .Await(v) | .WithOutStr(v) | .Exists(v) | .BindingExists(v)
-            | .BooleanHint(v) | .CopyArguments(v) | .ThisAs { body: v, .. }
-            | .DefinitionTest { value: v, .. } | .NamespaceView { value: v, .. }
-            | .Loadable { class: v, .. } | .Property { receiver: v, .. }
-            | .QualifiedMethod { class: v, .. } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, v, frame)
+            if finally_expr is .Some(f) {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, f, frame)
             }
-            .MethodCall { receiver, args, .. } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
-                for i in 0..args.len() {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
-                }
+        }
+        .Case { test_expr, branches, default_branch, .. } => {
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, test_expr, frame)
+            for i in 0..branches.len() {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, branches[i].first, frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, branches[i].second, frame)
             }
-            .JsIndex { receiver, indices } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
-                for i in 0..indices.len() {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, indices[i], frame)
-                }
-            }
-            .InstanceOf { class, value } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, class, frame)
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
-            }
-            .ProtocolPredicate { protocol, value, .. } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, protocol, frame)
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
-            }
-            .Assert { test_expr, message, .. } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, test_expr, frame)
-                if message is .Some(m) {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, m, frame)
-                }
-            }
-            .Try { body, catches, finally_expr } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
-                for i in 0..catches.len() {
-                    if catches[i].class is .Some(c) {
-                        push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, c, frame)
-                    }
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, catches[i].body, frame)
-                }
-                if finally_expr is .Some(f) {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, f, frame)
-                }
-            }
-            .Case { test_expr, branches, default_branch, .. } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, test_expr, frame)
-                for i in 0..branches.len() {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, branches[i].first, frame)
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, branches[i].second, frame)
-                }
-                if default_branch is .Some(d) {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, d, frame)
-                }
+            if default_branch is .Some(d) {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, d, frame)
             }
         }
     }
+}
 
+@overflow(wrap)
+priv fn mef_finalize_program_index(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    local_len: u64,
+    local_js_mutated: Vec<bool>,
+    loop_bindings: Vec<(light_cljs.ir.RecurTargetId, light_cljs.ir.ExprId)>,
+    recur_exprs: Map<light_cljs.ir.RecurTargetId, Vec<light_cljs.ir.ExprId>>,
+    candidate_bases: Vec<light_cljs.ir.ExprId>,
+    move exposed_maps: Set<u64>,
+    move local_uses: Vec<u32>,
+    move local_mutated: Vec<bool>,
+    move local_same_frame_use: Vec<bool>,
+    move local_inits: Vec<Option<light_cljs.ir.ExprId>>
+) -> Option<ProgramIndex> {
     let numeric_locals = std.Vec.filled(local_len, false)
     for lb_i in 0..loop_bindings.len() {
         let target = loop_bindings[lb_i].0
@@ -1438,6 +1421,68 @@ priv fn build_program_index(
     } else {
         .None
     }
+}
+
+@overflow(wrap)
+priv fn build_program_index(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts
+) -> Option<ProgramIndex> {
+    let expr_len = prog.exprs.len()
+    let local_len = prog.locals.len()
+    let local_mutated = std.Vec.filled(local_len, false)
+    let local_js_mutated = std.Vec.filled(local_len, false)
+    let local_uses = std.Vec.filled(local_len, 0u32)
+    let local_def_frame = std.Vec.filled(local_len, NO_FRAME)
+    let local_same_frame_use = std.Vec.filled(local_len, true)
+    let local_inits: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(local_len, .None)
+    let fb_keys = prog.field_bindings.keys_view()
+    for i in 0..fb_keys.len() {
+        let idx = fb_keys[i].index
+        if idx < local_len {
+            local_mutated[idx] = true
+            local_js_mutated[idx] = true
+        }
+    }
+
+    let visited = light_cljs.bitset.BitSet.new(expr_len)
+    let stack: Vec<(light_cljs.ir.ExprId, u32)> = [(prog.root, 0)]
+    let loop_bindings: Vec<(light_cljs.ir.RecurTargetId, light_cljs.ir.ExprId)> = []
+    let recur_exprs: Map<light_cljs.ir.RecurTargetId, Vec<light_cljs.ir.ExprId>> = Map.new()
+    let seen_maps: Set<u64> = Set.new()
+    let exposed_maps: Set<u64> = Set.new()
+    let candidate_bases: Vec<light_cljs.ir.ExprId> = []
+    let next_frame: u32 = 1
+
+    while stack.len() > 0 {
+        let (id, frame) = stack.pop() ?? break
+        if visited.set(id.index) {
+            if prog.exprs[id.index].kind is .Local(local) {
+                record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, frame)
+            }
+            continue
+        }
+        if prog.exprs[id.index].kind is .Call { args, .. } {
+            if is_map_edit_call(prog, id) && !is_map_edit_call(prog, args[0]) {
+                candidate_bases.push(args[0])
+            }
+        }
+        if map_literal_fingerprint(prog, prog.exprs[id.index].kind) is .Some(key) {
+            if !seen_maps.insert(key) {
+                let _ = exposed_maps.insert(key)
+            }
+        }
+        mef_push_expr_children_serial(
+            prog, id, frame, visited, mut stack, mut local_uses, mut local_def_frame,
+            mut local_same_frame_use, mut local_inits, mut local_mutated, mut local_js_mutated,
+            mut loop_bindings, mut recur_exprs, mut next_frame
+        )
+    }
+
+    mef_finalize_program_index(
+        prog, facts, local_len, local_js_mutated, loop_bindings, recur_exprs, candidate_bases,
+        move exposed_maps, move local_uses, move local_mutated, move local_same_frame_use, move local_inits
+    )
 }
 
 @derive(Copy, Eq, Show)
@@ -2574,7 +2619,7 @@ priv fn mef_scan_candidates_with_slots(
     if top.len() < 32 {
         return (true, top)
     }
-    let num_s = light_cljs.scheduler.slice_count(slots, top.len(), 16, 12)
+    let num_s = light_cljs.scheduler.slice_count(slots, top.len(), 16, 16)
     let chunk = (top.len() + num_s - 1) / num_s
     let actual = (top.len() + chunk - 1) / chunk
     let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -2627,8 +2672,8 @@ priv fn mef_scan_candidates_with_slots(
         (any_edit, move local_seen, move cands)
     }
     let vis_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(parts.len())
-    for sidx in 0..parts.len() {
-        vis_parts.push(std.mem.replace(mut parts[sidx].1, light_cljs.bitset.BitSet { words: [], len: 0 }))
+    for p in mut parts {
+        vis_parts.push(std.mem.replace(mut p.1, light_cljs.bitset.BitSet { words: [], len: 0 }))
     }
     let all_seen = light_cljs.bitset.BitSet.new(e_len)
     let _ = all_seen.set(prog.root.index)

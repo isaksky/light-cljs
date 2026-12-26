@@ -84,10 +84,11 @@ priv fn an_defprotocol_form(
     let global = an_declare_global(mut a, name_node, false)?
     an_set_global_type_descriptor(mut a, global.index, false)
     let _ = an_definition(mut a, id, [name_node], .Discard, false)?
-    let proto_name = "${a.ns}/${an_global_name(a, global.index)}"
+    let proto_local_name = an_global_name(a, global.index)
+    let proto_name = "${a.ns}/$proto_local_name"
     let metadata: Vec<light_cljs.ir.ExprId> = [
-        an_data_source(mut a, ":protocol-symbol")?,
-        an_data_source(mut a, "true")?
+        an_ir_kw(mut a, .None, "protocol-symbol"),
+        an_ir_bool(mut a, true)
     ]
     let methods: Vec<light_cljs.ir.ProtocolMethod> = []
     let sigs: Vec<light_cljs.ir.ExprId> = []
@@ -98,7 +99,7 @@ priv fn an_defprotocol_form(
         si += 1
         match a.nodes[spec.index].kind {
             .String(_) => {
-                metadata.push(an_data_source(mut a, ":doc")?)
+                metadata.push(an_ir_kw(mut a, .None, "doc"))
                 metadata.push(an_datum(mut a, spec, .Value)?)
                 continue
             }
@@ -127,7 +128,7 @@ priv fn an_defprotocol_form(
                 let arities: Vec<u64> = []
                 let variadic: Option<u64> = .None
                 let arglists: Vec<light_cljs.ir.ExprId> = []
-                let doc = an_data_source(mut a, "nil")?
+                let doc = an_ir_nil(mut a)
                 for i in 1..cs.len() {
                     let sig = cs[i]
                     let is_doc = match a.nodes[sig.index].kind {
@@ -166,43 +167,51 @@ priv fn an_defprotocol_form(
                 let sp = a.nodes[spec.index].span
                 let al_expr = an_push(mut a, .List(move arglists), sp, .Value)
                 let mmeta: Vec<light_cljs.ir.ExprId> = [
-                    an_data_source(mut a, ":protocol")?,
-                    an_data_source(mut a, proto_name)?,
-                    an_data_source(mut a, ":doc")?,
+                    an_ir_kw(mut a, .None, "protocol"),
+                    an_ir_sym(mut a, .Some(a.ns.clone()), proto_local_name),
+                    an_ir_kw(mut a, .None, "doc"),
                     doc,
-                    an_data_source(mut a, ":arglists")?,
+                    an_ir_kw(mut a, .None, "arglists"),
                     al_expr
                 ]
                 an_protocol_metadata(mut a, method, mmeta)
                 let method_name = an_global_name(a, method.index)
-                sigs.push(an_data_source(mut a, ":$method_name")?)
+                sigs.push(an_ir_kw(mut a, .None, method_name))
                 let s_entries: Vec<light_cljs.ir.ExprId> = [
-                    an_data_source(mut a, ":name")?,
+                    an_ir_kw(mut a, .None, "name"),
                     an_datum(mut a, mnode, .Value)?,
-                    an_data_source(mut a, ":arglists")?,
+                    an_ir_kw(mut a, .None, "arglists"),
                     al_expr,
-                    an_data_source(mut a, ":doc")?,
+                    an_ir_kw(mut a, .None, "doc"),
                     doc
                 ]
                 sigs.push(an_push(mut a, .Map(move s_entries), sp, .Value))
-                let kept_m: Vec<light_cljs.ir.ProtocolMethod> = []
-                for mi in 0..methods.len() {
-                    if methods[mi].global != method {
-                        kept_m.push(methods[mi].clone())
-                    }
-                }
-                kept_m.push(light_cljs.ir.ProtocolMethod {
+                let new_pm = light_cljs.ir.ProtocolMethod {
                     global: method,
                     key: "$proto_name/$method_name",
                     arities: move arities,
                     variadic
-                })
-                methods = move kept_m
+                }
+                let dup_m = for mi in 0..methods.len() {
+                    if methods[mi].global == method { break true }
+                } else { false }
+                if dup_m {
+                    let kept_m: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(methods.len())
+                    for mi in 0..methods.len() {
+                        if methods[mi].global != method {
+                            kept_m.push(methods[mi].clone())
+                        }
+                    }
+                    kept_m.push(move new_pm)
+                    methods = move kept_m
+                } else {
+                    methods.push(move new_pm)
+                }
             }
             _ => fail an_error(a, spec, .InvalidForm("protocol methods require a name and parameter vectors"))
         }
     }
-    metadata.push(an_data_source(mut a, ":sigs")?)
+    metadata.push(an_ir_kw(mut a, .None, "sigs"))
     metadata.push(an_push(mut a, .Map(move sigs), a.nodes[id.index].span, .Value))
     an_protocol_metadata(mut a, global, metadata)
     let methods_copy: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(methods.len())
@@ -337,12 +346,72 @@ priv fn dispatch_eq(a: light_cljs.ir.MethodDispatch, b: light_cljs.ir.MethodDisp
     }
 }
 
+priv fn an_plain_method_kids(a: Analyzer, id: light_cljs.parser.NodeId) -> Option<Vec<light_cljs.parser.NodeId>> {
+    if an_has_node_meta(a, id) || an_needs_reader(a, id) {
+        return .None
+    }
+    let children: Vec<light_cljs.parser.NodeId> = match a.nodes[id.index].kind {
+        .Collection { kind: .List, children: cs } => clone_node_ids(cs)
+        _ => return .None
+    }
+    let start: u64 = 0
+    if children.len() > 0 {
+        if a.nodes[children[0].index].kind is .Symbol {
+            start = 1
+        }
+    }
+    if children.len() <= start {
+        return .None
+    }
+    let p_nid = children[start]
+    if an_has_node_meta(a, p_nid) || an_needs_reader(a, p_nid) {
+        return .None
+    }
+    let params_ok = match a.nodes[p_nid.index].kind {
+        .Collection { kind: .Vector, children: pks } => {
+            for i in 0..pks.len() {
+                let pk = pks[i]
+                if an_has_node_meta(a, pk) || an_needs_reader(a, pk) {
+                    break false
+                }
+                match a.nodes[pk.index].kind {
+                    .Symbol => {
+                        let sp = an_spelling(a, pk)
+                        if sp == "&" || sp.contains("/") || sp.contains(".") { break false }
+                    }
+                    _ => break false
+                }
+            } else { true }
+        }
+        _ => false
+    }
+    if !params_ok {
+        return .None
+    }
+    // Fall back if a non-type method starts with a pre/post condition map.
+    if a.type_fields.is_none() && children.len() > start + 2 {
+        match a.nodes[children[start + 1].index].kind {
+            .Collection { kind: .Map, .. } => return .None
+            _ => ()
+        }
+    }
+    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len() - start)
+    for i in start..children.len() {
+        out.push(children[i])
+    }
+    .Some(move out)
+}
+
 priv fn an_source_method(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
     kind: MethodKind,
     fields: [TypeField]
 ) -> light_cljs.ir.FnMethod needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    if an_plain_method_kids(a, id) is .Some(method_kids) {
+        let wrap_first = a.type_fields.is_some()
+        return an_fn_method_with_fields_wrap(mut a, id, method_kids, kind, fields, false, wrap_first)?
+    }
     let orig_nid = if an_has_generated(a, id) {
         id
     } else {
@@ -459,14 +528,20 @@ priv fn an_object_methods(
             }
             if !strict {
                 let prefix = "$key/"
-                let kept: Vec<light_cljs.ir.DispatchMethod> = []
-                for mi in 0..methods.len() {
+                let any_dup = for mi in 0..methods.len() {
                     let existing = dispatch_key(methods[mi].dispatch)
-                    if existing != key && !existing.starts_with(prefix) {
-                        kept.push(methods[mi].clone())
+                    if existing == key || existing.starts_with(prefix) { break true }
+                } else { false }
+                if any_dup {
+                    let kept: Vec<light_cljs.ir.DispatchMethod> = Vec.with_capacity(methods.len())
+                    for mi in 0..methods.len() {
+                        let existing = dispatch_key(methods[mi].dispatch)
+                        if existing != key && !existing.starts_with(prefix) {
+                            kept.push(methods[mi].clone())
+                        }
                     }
+                    methods = move kept
                 }
-                methods = move kept
             }
             let body = an_push(mut a, .Bool(true), a.nodes[arg.index].span, .Return)
             let target = an_new_recur_target(mut a, [], false)
@@ -549,13 +624,18 @@ priv fn an_object_methods(
             }
         }
         if native {
-            let kept: Vec<light_cljs.ir.DispatchMethod> = []
-            for mi in 0..methods.len() {
-                if !dispatch_eq(methods[mi].dispatch, dispatch) {
-                    kept.push(methods[mi].clone())
+            let any_dup = for mi in 0..methods.len() {
+                if dispatch_eq(methods[mi].dispatch, dispatch) { break true }
+            } else { false }
+            if any_dup {
+                let kept: Vec<light_cljs.ir.DispatchMethod> = Vec.with_capacity(methods.len())
+                for mi in 0..methods.len() {
+                    if !dispatch_eq(methods[mi].dispatch, dispatch) {
+                        kept.push(methods[mi].clone())
+                    }
                 }
+                methods = move kept
             }
-            methods = move kept
         }
         let is_grouped = if decl_len > 0 {
             match a.nodes[children[1].index].kind {
@@ -592,24 +672,28 @@ priv fn an_object_methods(
                 fail an_error(a, sub_arg, .InvalidForm("protocol method arity mismatch"))
             }
             if strict {
-                if is_object_m {
-                    for mi in 0..methods.len() {
-                        let m = methods[mi].method
-                        let ma = m.params.len() + if m.rest.is_some() { 2 } else { 0 }
-                        if dispatch_eq(methods[mi].dispatch, dispatch) && ma == slot_arity {
-                            fail an_error(a, sub_arg, .InvalidForm("duplicate protocol method arity"))
-                        }
-                    }
-                }
-                let kept: Vec<light_cljs.ir.DispatchMethod> = []
+                let dup_idx = false
                 for mi in 0..methods.len() {
                     let m = methods[mi].method
                     let ma = m.params.len() + if m.rest.is_some() { 2 } else { 0 }
-                    if !(dispatch_eq(methods[mi].dispatch, dispatch) && ma == slot_arity) {
-                        kept.push(methods[mi].clone())
+                    if dispatch_eq(methods[mi].dispatch, dispatch) && ma == slot_arity {
+                        if is_object_m {
+                            fail an_error(a, sub_arg, .InvalidForm("duplicate protocol method arity"))
+                        }
+                        dup_idx = true
                     }
                 }
-                methods = move kept
+                if dup_idx {
+                    let kept: Vec<light_cljs.ir.DispatchMethod> = Vec.with_capacity(methods.len())
+                    for mi in 0..methods.len() {
+                        let m = methods[mi].method
+                        let ma = m.params.len() + if m.rest.is_some() { 2 } else { 0 }
+                        if !(dispatch_eq(methods[mi].dispatch, dispatch) && ma == slot_arity) {
+                            kept.push(methods[mi].clone())
+                        }
+                    }
+                    methods = move kept
+                }
             }
             methods.push(light_cljs.ir.DispatchMethod { dispatch: dispatch.clone(), method: move parsed })
         }
@@ -807,17 +891,53 @@ priv fn an_type_form(
         let prefix = if is_map_f { "Factory function for " } else { "Positional factory function for " }
         let suffix = if is_map_f { ", taking a map of keywords to field values." } else { "." }
         let doc = "$prefix${a.ns}/$name$suffix"
-        let params_b = std.bytes.Bytes.new()
-        if is_map_f {
-            params_b.push_byte('m')
+        // Match exact spans and ExprId push order of `an_data_source("{:doc \"$doc\" :arglists ([$params_s])}")`.
+        // Offsets inside `{:doc "<doc>" :arglists ([<p0> <p1>])}`:
+        let doc_start: u64 = 6
+        let doc_end = doc_start + doc.len() + 2
+        let al_kw_start = doc_end + 1
+        let al_kw_end = al_kw_start + 9
+        let list_start = al_kw_end + 1
+        let vec_start = list_start + 1
+        let k_doc_nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+        a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: light_cljs.compiler_data.utf8_to_utf16("doc") })
+        let k_doc = an_push(mut a, .Keyword(k_doc_nid), light_cljs.tokenizer.Span { start: 1, end: 5 }, .Value)
+        let doc_sid = an_own_string(mut a, light_cljs.compiler_data.utf8_to_utf16(doc))
+        let v_doc = an_push(mut a, .String(doc_sid), light_cljs.tokenizer.Span { start: doc_start, end: doc_end }, .Value)
+        let k_al_nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+        a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: light_cljs.compiler_data.utf8_to_utf16("arglists") })
+        let k_al = an_push(mut a, .Keyword(k_al_nid), light_cljs.tokenizer.Span { start: al_kw_start, end: al_kw_end }, .Value)
+        let p_cur = vec_start + 1
+        let param_syms: Vec<light_cljs.ir.ExprId> = if is_map_f {
+            let m_nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+            a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: light_cljs.compiler_data.utf8_to_utf16("m") })
+            let me = an_push(mut a, .Symbol(m_nid), light_cljs.tokenizer.Span { start: p_cur, end: p_cur + 1 }, .Value)
+            p_cur += 1
+            [me]
         } else {
+            let ps: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(fields.len())
             for pi in 0..fields.len() {
-                if pi > 0 { params_b.push_byte(' ') }
-                params_b.push_str(fields[pi].name)
+                if pi > 0 { p_cur += 1 }
+                let fnm = fields[pi].name
+                let pe_end = p_cur + fnm.len()
+                let p_nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+                a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: light_cljs.compiler_data.utf8_to_utf16(fnm) })
+                ps.push(an_push(mut a, .Symbol(p_nid), light_cljs.tokenizer.Span { start: p_cur, end: pe_end }, .Value))
+                p_cur = pe_end
             }
+            ps
         }
-        let params_s = params_b.to_str() ?? ""
-        let meta_expr = an_data_source(mut a, "{:doc \"$doc\" :arglists ([$params_s])}")?
+        let vec_end = p_cur + 1
+        let list_end = vec_end + 1
+        let map_end = list_end + 1
+        let arg_vec = an_push(mut a, .Vector(move param_syms), light_cljs.tokenizer.Span { start: vec_start, end: vec_end }, .Value)
+        let arg_list = an_push(mut a, .List([arg_vec]), light_cljs.tokenizer.Span { start: list_start, end: list_end }, .Value)
+        let meta_entries: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(4)
+        meta_entries.push(k_doc)
+        meta_entries.push(v_doc)
+        meta_entries.push(k_al)
+        meta_entries.push(arg_list)
+        let meta_expr = an_push(mut a, .Map(move meta_entries), light_cljs.tokenizer.Span { start: 0, end: map_end }, .Value)
         let prov: Vec<light_cljs.ir.ExprId> = []
         an_definition_provenance(mut a, id, mut prov)
         let midx = an_expr_idx(a, meta_expr)

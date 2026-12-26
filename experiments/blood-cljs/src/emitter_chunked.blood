@@ -2167,6 +2167,35 @@ priv fn expr_weight_fast_seen(
     memo[root.index].to_u64()
 }
 
+@overflow(wrap)
+priv fn expr_weight_fast_tree(
+    prog: light_cljs.ir.Program
+    root: light_cljs.ir.ExprId
+    mut seen: light_cljs.bitset.BitSet
+    mut stack: Vec<light_cljs.ir.ExprId>
+    mut kids: Vec<light_cljs.ir.ExprId>
+) -> (u64, bool) {
+    if seen.set(root.index) { return (0, true) }
+    if is_leaf_expr_kind_fast(prog.exprs[root.index].kind) { return (1, false) }
+    stack.clear()
+    stack.push(root)
+    let w: u64 = 0
+    while stack.len() > 0 {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        w += 1
+        let kind = prog.exprs[id.index].kind
+        if is_leaf_expr_kind_fast(kind) { continue }
+        kids.clear()
+        light_cljs.program_fragment.push_children_fast(kind, mut kids)
+        for ki in 0..kids.len() {
+            let k = kids[ki]
+            if seen.set(k.index) { return (0, true) }
+            stack.push(k)
+        }
+    }
+    (w, false)
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn plan_parallel_application_fast_with_slots(
@@ -2187,19 +2216,18 @@ priv fn plan_parallel_application_fast_with_slots(
     let weights: Vec<u64> = []
     let used_par = false
     if slots.count > 1 && items.len() >= 128 && n >= 8192 {
-        let num_s = light_cljs.scheduler.slice_count(slots, items.len(), 64, 8)
+        let num_s = light_cljs.scheduler.slice_count(slots, items.len(), 64, 12)
         let chunk = (items.len() + num_s - 1) / num_s
         let actual = (items.len() + chunk - 1) / chunk
         let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
             let st = sidx * chunk
             let en = st + chunk
             if en > items.len() { en = items.len() }
-            let memo = std.Vec.filled(n, 0u32)
             let seen = light_cljs.bitset.BitSet.new(n)
-            let stack: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(64)
+            let stack: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(64)
             let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
             let ws: Vec<u64> = Vec.with_capacity(en - st)
-            for i in st..en {
+            let has_dag = for i in st..en {
                 let it = items[i]
                 let w: u64 = match it.kind {
                     .NamespaceEntry | .ReturnNull => 1
@@ -2209,19 +2237,26 @@ priv fn plan_parallel_application_fast_with_slots(
                             .Def { init, test_expr, once, .. } => init.is_none() && test_expr.is_none() && !once
                             _ => false
                         }
-                        if discard_nil_def { 0 } else { expr_weight_fast_seen(prog, it.id, mut memo, mut seen, mut stack, mut kids) }
+                        if discard_nil_def { 0 } else {
+                            let (tw, dag) = expr_weight_fast_tree(prog, it.id, mut seen, mut stack, mut kids)
+                            if dag { break true }
+                            tw
+                        }
                     }
                 }
                 ws.push(w)
-            }
-            (move seen, move ws)
+            } else { false }
+            (move seen, move ws, has_dag)
         }
+        let any_dag = for sidx in 0..parts.len() {
+            if parts[sidx].2 { break true }
+        } else { false }
         let vis_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(parts.len())
         for part_elem in mut parts {
             vis_parts.push(std.mem.replace(mut part_elem.0, light_cljs.bitset.BitSet { words: [], len: 0 }))
         }
         let merged = light_cljs.bitset.BitSet.new(n)
-        let overlaps = light_cljs.bitset.check_disjoint_and_union_with_slots(mut merged, vis_parts.view_of(), slots)
+        let overlaps = any_dag || light_cljs.bitset.check_disjoint_and_union_with_slots(mut merged, vis_parts.view_of(), slots)
         light_cljs.bitset.drop_bitsets_with_slots(mut vis_parts, slots)
         if !overlaps {
             used_par = true
@@ -2325,19 +2360,13 @@ priv fn compute_scope_flags_fast_with_slots(
     let flags = std.Vec.zeroed_u8(n)
     let pending: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(64)
     let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
-    let can_par = slots.count > 1 && n >= 8192 && match prog.exprs[prog.root.index].kind {
-        .Do(top_items) => top_items.len() >= 64
-        _ => false
+    let top_items: Vec<light_cljs.ir.ExprId> = []
+    let can_par = false
+    if slots.count > 1 && n >= 8192 {
+        light_cljs.ir.flatten_top_level(prog, prog.root, mut top_items)
+        can_par = top_items.len() >= 64
     }
     if can_par {
-        let top_items: Vec<light_cljs.ir.ExprId> = []
-        match prog.exprs[prog.root.index].kind {
-            .Do(items) => {
-                top_items.reserve(items.len())
-                for i in 0..items.len() { top_items.push(items[i]) }
-            }
-            _ => ()
-        }
         let num_s = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 8)
         let chunk = (top_items.len() + num_s - 1) / num_s
         let actual = (top_items.len() + chunk - 1) / chunk
@@ -2364,11 +2393,14 @@ priv fn compute_scope_flags_fast_with_slots(
                 ch[j] = acc
             }
         }
-    }
-    for root in 0..n {
-        if (flags[root] & SCOPE_DONE) == 0 {
-            scope_flags_dfs_fast(prog, light_cljs.ir.ExprId { index: root }, mut flags, mut pending, mut kids)
+        if np >= 4 && n >= 8192 {
+            std.tasks.par_for_chunks_mut(mut parts.items.slice_mut(0, np), 1) { _, mut ch =>
+                for elem in mut ch { elem = [] }
+            }
         }
+    }
+    if n > 0 {
+        scope_flags_dfs_fast(prog, prog.root, mut flags, mut pending, mut kids)
     }
     flags
 }
@@ -3586,10 +3618,18 @@ priv fn terse_program_slices_fast_with_slots(
                 .None => gstats.insert(w.clone(), st)
             }
         })
-        for x in sl.excluded.items_view() { let _ = excluded.insert(x.clone()) }
-        for x in sl.top_decls.items_view() { let _ = top_decls.insert(x.clone()) }
-        for x in sl.disqualified.items_view() { let _ = disqualified.insert(x.clone()) }
-        for x in sl.occ_words.items_view() { let _ = occ_words.insert(x.clone()) }
+        for x in sl.excluded.items_view() {
+            if !excluded.contains(x) { let _ = excluded.insert(x.clone()) }
+        }
+        for x in sl.top_decls.items_view() {
+            if !top_decls.contains(x) { let _ = top_decls.insert(x.clone()) }
+        }
+        for x in sl.disqualified.items_view() {
+            if !disqualified.contains(x) { let _ = disqualified.insert(x.clone()) }
+        }
+        for x in sl.occ_words.items_view() {
+            if !occ_words.contains(x) { let _ = occ_words.insert(x.clone()) }
+        }
     }
     let use_nested = has_runtime && runtime.can_nest && !any_captured && all_resolved
         && !(for sp in spelled.items_view() { if excluded.contains(sp.clone()) { break true } } else { false })
@@ -3632,8 +3672,8 @@ priv fn terse_program_slices_fast_with_slots(
     let non_top_names_for_rooted: Vec<str> = []
     if all_resolved {
         let non_top_stats: Map<str, FtWordStat> = Map.new()
-        let top_words: Vec<str> = []
-        let top_stats: Vec<FtWordStat> = []
+        let top_words: Vec<str> = Vec.with_capacity(top_decls.len())
+        let top_stats: Vec<FtWordStat> = Vec.with_capacity(top_decls.len())
         gstats.for_each({ w, st =>
             if top_decls.contains(w) && !disqualified.contains(w) {
                 top_words.push(w.clone())
@@ -3861,7 +3901,7 @@ priv fn terse_program_slices_fast_with_slots(
         acc
     }
 
-    if slots.count > 1 && lexed_slices.len() >= 16 {
+    if slots.count > 1 && lexed_slices.len() >= 4 {
         std.tasks.par_for_chunks_mut(mut lexed_slices.items.slice_mut(0, lexed_slices.len()), 1) { _, mut ch =>
             for elem in mut ch { elem = FtSliceLexed.empty() }
         }
@@ -3993,6 +4033,21 @@ priv fn terse_program_slices_fast_with_slots(
     }
     total_len += suffix_exact.len()
     pieces.push(suffix_exact)
+    if slots.count > 1 && slices.len() >= 4 {
+        std.tasks.par_for_chunks_mut(mut slices.items.slice_mut(0, slices.len()), 1) { _, mut ch =>
+            for elem in mut ch {
+                elem = light_cljs.terse.TerseSlice {
+                    source: ""
+                    raw: []
+                    has_marks: false
+                    marks: light_cljs.source_map.Marks.new()
+                    has_k_prefix: false
+                    k_prefix: ""
+                    remap: []
+                }
+            }
+        }
+    }
     light_cljs.terse.ParallelTerseOutput {
         pieces
         total_len

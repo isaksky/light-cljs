@@ -821,14 +821,15 @@ priv fn cs_scan_slice_worker(
     st: u64,
     en: u64,
     track_callbacks: bool,
-    track_inferred: bool
+    track_inferred: bool,
+    est_nodes: u64
 ) -> ScanSlice {
     let multi_parent_val = light_cljs.call_shapes_scan.MULTI_PARENT
     let visited = light_cljs.bitset.BitSet.new(count)
     let multi_par = light_cljs.bitset.BitSet.new(count)
-    let nodes: Vec<(u32, u32)> = []
-    let pending: Vec<(light_cljs.ir.ExprId, u32)> = []
-    let children_buf: Vec<light_cljs.ir.ExprId> = []
+    let nodes: Vec<(u32, u32)> = Vec.with_capacity(est_nodes)
+    let pending: Vec<(light_cljs.ir.ExprId, u32)> = Vec.with_capacity(64)
+    let children_buf: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
     let touched_spine = false
     for fi in st..en {
         let form = top_forms[fi]
@@ -1266,13 +1267,14 @@ priv fn parallel_scan_with_slots(
     let slice_len = (top_forms.len() + num_slices - 1) / num_slices
     let actual = (top_forms.len() + slice_len - 1) / slice_len
 
+    let est_nodes = count / actual + 64
     let slices = std.tasks.for_n_bounded(actual, worker_slots.count) { sidx =>
         let st = sidx * slice_len
         let en = st + slice_len
         if en > top_forms.len() { en = top_forms.len() }
         cs_scan_slice_worker(
             prog, ops, top_forms.view_of(), spine_parent.view_of(), spine_seen, count, st, en,
-            track_callbacks, track_inferred
+            track_callbacks, track_inferred, est_nodes
         )
     }
 
@@ -1355,20 +1357,20 @@ priv fn parallel_scan_with_slots(
         for i in 0..sl.local_calls.len() {
             let (lu, cu) = sl.local_calls[i]
             let cid = light_cljs.ir.ExprId { index: cu.to_u64() }
-            match local_calls_map.get_view(lu) {
-                .Some(_) => {
-                    let list = local_calls_map.get(lu) catch { std.NotFound { .. } => [] }
-                    list.push(cid)
-                    local_calls_map.insert(lu, move list)
-                }
-                .None => local_calls_map.insert(lu, [cid])
-            }
+            let list = local_calls_map.remove(lu) ?? []
+            list.push(cid)
+            local_calls_map.insert(lu, move list)
         }
         for i in 0..sl.local_escapes.len() { local_escapes[sl.local_escapes[i].to_u64()] = true }
         for i in 0..sl.object_captures.len() { object_captures[sl.object_captures[i].to_u64()] = true }
         for i in 0..sl.sites.len() { sites.push(sl.sites[i]) }
         if track_inferred {
             for i in 0..sl.inferred_sites.len() { inferred_sites.push(sl.inferred_sites[i]) }
+        }
+    }
+    if worker_slots.count > 1 && slices.len() >= 4 {
+        std.tasks.par_for_chunks_mut(mut slices.items.slice_mut(0, slices.len()), 1) { _, mut ch =>
+            for elem in mut ch { elem = ScanSlice.empty() }
         }
     }
     if keep_order {

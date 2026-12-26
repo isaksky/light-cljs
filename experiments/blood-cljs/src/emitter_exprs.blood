@@ -202,7 +202,9 @@ pub fn Emitter.scope_flags(
     id: light_cljs.ir.ExprId
 ) -> u8 {
     if e.scope_flags_mode == FLAG_SHARED {
-        return shared.scope_flags[id.index]
+        let v = shared.scope_flags[id.index]
+        if (v & SCOPE_DONE) != 0 { return v }
+        e.scope_flags_mode = FLAG_SPARSE
     }
     if e.scope_flags_mode == FLAG_PENDING && e.unit_root.is_some() {
         e.scope_flags_mode = FLAG_SPARSE

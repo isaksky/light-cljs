@@ -1556,6 +1556,25 @@ pub fn scoped_ov(
     ov: FoldOverlay,
     id_in: light_cljs.ir.ExprId
 ) -> bool {
+    match overlay_kind(prog, ov, id_in) {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .LoadableType
+        | .DefProtocol { .. } | .Fn { .. } => return false
+        .JsArguments | .CopyArguments(_) | .JsTemplate { .. } => return true
+        .Def { init, test_expr, .. } => {
+            if test_expr.is_some() { return true }
+            match init {
+                .None => return false
+                .Some(inid) => match overlay_kind(prog, ov, inid) {
+                    .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                    | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .LoadableType
+                    | .DefProtocol { .. } | .Fn { .. } => return false
+                    _ => ()
+                }
+            }
+        }
+        _ => ()
+    }
     let pending: Vec<light_cljs.ir.ExprId> = [id_in]
     while pending.len() > 0 {
         let id = pending.pop() catch { std.NotFound { .. } => break }

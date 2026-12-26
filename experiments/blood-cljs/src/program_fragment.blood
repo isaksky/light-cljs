@@ -1076,6 +1076,116 @@ priv fn push_children_live(kind: light_cljs.ir.ExprKind, mut live: light_cljs.bi
     }
 }
 
+/// Collect flattened non-`Do` top-level items while marking every `Do` spine node in `seen`.
+@overflow(wrap)
+pub fn collect_top_marking_spine(
+    prog: light_cljs.ir.Program,
+    mut seen: light_cljs.bitset.BitSet,
+    mut out: Vec<light_cljs.ir.ExprId>
+) {
+    let stack: Vec<light_cljs.ir.ExprId> = [prog.root]
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { std.NotFound { .. } => break }
+        if prog.exprs[cur.index].kind is .Do(items) {
+            if seen.set(cur.index) { continue }
+            let i = items.len()
+            while i > 0 {
+                i -= 1
+                stack.push(items[i])
+            }
+        } else {
+            out.push(cur)
+        }
+    }
+}
+
+/// Drain `pending` marking all transitively reachable expressions in `seen`.
+@inline(never)
+@overflow(wrap)
+pub fn mark_reachable_from_pending(
+    prog: light_cljs.ir.Program,
+    mut seen: light_cljs.bitset.BitSet,
+    mut pending: Vec<light_cljs.ir.ExprId>
+) {
+    while pending.len() > 0 {
+        let id = pending.pop() catch { std.NotFound { .. } => break }
+        match prog.exprs[id.index].kind {
+            .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+            | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+            | .LoadableType | .DefProtocol { .. } => continue
+            .Loadable { class: v, .. }
+            | .DefinitionTest { value: v, .. }
+            | .NamespaceView { value: v, .. }
+            | .ThisAs { body: v, .. }
+            | .QualifiedMethod { class: v, .. }
+            | .Property { receiver: v, .. }
+            | .CopyArguments(v)
+            | .WithOutStr(v)
+            | .Exists(v)
+            | .BindingExists(v)
+            | .BooleanHint(v)
+            | .Throw(v)
+            | .Await(v) => {
+                if !seen.set(v.index) { pending.push(v) }
+            }
+            .List(items) | .Vector(items) | .Map(items) | .Set(items) | .Do(items) => {
+                for i in 0..items.len() {
+                    let c = items[i]
+                    if !seen.set(c.index) { pending.push(c) }
+                }
+            }
+            .WithMeta { value: a, metadata: b }
+            | .SetGlobal { target: a, value: b }
+            | .InstanceOf { class: a, value: b } => {
+                if !seen.set(a.index) { pending.push(a) }
+                if !seen.set(b.index) { pending.push(b) }
+            }
+            .Var { value, metadata, .. } => {
+                if !seen.set(value.index) { pending.push(value) }
+                if metadata is .Some(m) {
+                    if !seen.set(m.index) { pending.push(m) }
+                }
+            }
+            .MethodCall { receiver, args, .. }
+            | .Construct { callee: receiver, args }
+            | .Call { callee: receiver, args } => {
+                if !seen.set(receiver.index) { pending.push(receiver) }
+                for i in 0..args.len() {
+                    let c = args[i]
+                    if !seen.set(c.index) { pending.push(c) }
+                }
+            }
+            .If { test_expr, yes, no } => {
+                if !seen.set(test_expr.index) { pending.push(test_expr) }
+                if !seen.set(yes.index) { pending.push(yes) }
+                if !seen.set(no.index) { pending.push(no) }
+            }
+            .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+                for i in 0..bindings.len() {
+                    let c = bindings[i].init
+                    if !seen.set(c.index) { pending.push(c) }
+                }
+                if !seen.set(body.index) { pending.push(body) }
+            }
+            .Fn { methods, .. } => {
+                for i in 0..methods.len() {
+                    let c = methods[i].body
+                    if !seen.set(c.index) { pending.push(c) }
+                }
+            }
+            .Def { init, test_expr, .. } => {
+                if init is .Some(c) {
+                    if !seen.set(c.index) { pending.push(c) }
+                }
+                if test_expr is .Some(c) {
+                    if !seen.set(c.index) { pending.push(c) }
+                }
+            }
+            _ => push_children_bitset_rare(prog.exprs[id.index].kind, mut seen, mut pending)
+        }
+    }
+}
+
 @overflow(wrap)
 priv fn mark_live_seeds(
     prog: light_cljs.ir.Program,
@@ -1089,10 +1199,7 @@ priv fn mark_live_seeds(
             pending.push(s)
         }
     }
-    while pending.len() > 0 {
-        let id = pending.pop() catch { std.NotFound { .. } => break }
-        push_children_bitset(prog.exprs[id.index].kind, mut live, mut pending)
-    }
+    mark_reachable_from_pending(prog, mut live, mut pending)
 }
 
 @overflow(wrap)
@@ -1119,22 +1226,15 @@ pub fn compact_expressions_with_slots(
         side_seeds.push(prog.lazy_targets[li].site)
     }
 
-    let can_par_mark = slots.count > 1 && total >= 8192 && match prog.exprs[prog.root.index].kind {
-        .Do(top_items) => top_items.len() >= 64
-        _ => false
+    let top_items: Vec<light_cljs.ir.ExprId> = []
+    let merged = light_cljs.bitset.BitSet.new(total)
+    let can_par_mark = false
+    if slots.count > 1 && total >= 8192 {
+        collect_top_marking_spine(prog, mut merged, mut top_items)
+        can_par_mark = top_items.len() >= 64
     }
     let live: light_cljs.bitset.BitSet = if can_par_mark {
-        let top_items: Vec<light_cljs.ir.ExprId> = []
-        match prog.exprs[prog.root.index].kind {
-            .Do(items) => {
-                top_items.reserve(items.len())
-                for i in 0..items.len() { top_items.push(items[i]) }
-            }
-            _ => ()
-        }
-        let merged = light_cljs.bitset.BitSet.new(total)
-        let _ = merged.set(prog.root.index)
-        let num_slices = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 8)
+        let num_slices = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 16)
         let chunk = (top_items.len() + num_slices - 1) / num_slices
         let actual = (top_items.len() + chunk - 1) / chunk
         let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>

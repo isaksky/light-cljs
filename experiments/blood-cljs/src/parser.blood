@@ -138,9 +138,62 @@ pub struct ParseError {
     pub related: Option<light_cljs.tokenizer.Span>
 }
 
+priv fn show_lex_error(e: light_cljs.tokenizer.LexError) -> str {
+    match e {
+        .UnterminatedString => "UnterminatedString"
+        .UnterminatedRegex => "UnterminatedRegex"
+        .MissingCharacter => "MissingCharacter"
+        .MissingDispatch => "MissingDispatch"
+        .UnreadableForm => "UnreadableForm"
+    }
+}
+
+priv fn show_error_kind(k: ErrorKind) -> str {
+    match k {
+        .Lexical(e) => {
+            let s = show_lex_error(e)
+            "Lexical($s)"
+        }
+        .UnexpectedDelimiter(found) => {
+            let ch = delim_str(found)
+            "UnexpectedDelimiter('$ch')"
+        }
+        .MismatchedDelimiter { expected, found } => {
+            let exp = delim_str(expected)
+            let fnd = delim_str(found)
+            "MismatchedDelimiter { expected: '$exp', found: '$fnd' }"
+        }
+        .UnexpectedEof(expected) => match expected {
+            .Form => "UnexpectedEof(\"a form\")"
+            .ClosingDelimiter => "UnexpectedEof(\"a closing delimiter\")"
+        }
+        .NestingLimit => "NestingLimit"
+        .OddMap => "OddMap"
+        .InvalidNumber => "InvalidNumber"
+        .InvalidSymbol => "InvalidSymbol"
+        .InvalidKeyword => "InvalidKeyword"
+        .InvalidEscape => "InvalidEscape"
+        .InvalidCharacter => "InvalidCharacter"
+        .InvalidMetadata => "InvalidMetadata"
+        .InvalidTag => "InvalidTag"
+        .InvalidConditional => "InvalidConditional"
+        .ReservedConditionalFeature(feat) => match feat {
+            .Else => "ReservedConditionalFeature(\":else\")"
+            .NoneFeature => "ReservedConditionalFeature(\":none\")"
+        }
+        .InvalidNamespace => "InvalidNamespace"
+        .InvalidSymbolicValue => "InvalidSymbolicValue"
+        .InvalidArgument => "InvalidArgument"
+        .NestedAnonymousFunction => "NestedAnonymousFunction"
+    }
+}
+
 pub fn ParseError.message(err: ParseError) -> str {
     match err.kind {
-        .Lexical(e) => "lexical error: $e"
+        .Lexical(e) => {
+            let s = show_lex_error(e)
+            "lexical error: $s"
+        }
         .UnexpectedDelimiter(found) => {
             let ch = delim_str(found)
             "unexpected closing delimiter $ch"
@@ -164,7 +217,10 @@ pub fn ParseError.message(err: ParseError) -> str {
             "reader conditional feature $f is reserved; use :default for a fallback branch"
         }
         .NestedAnonymousFunction => "nested #() forms are not allowed"
-        other => "invalid reader form: $other"
+        other => {
+            let s = show_error_kind(other)
+            "invalid reader form: $s"
+        }
     }
 }
 

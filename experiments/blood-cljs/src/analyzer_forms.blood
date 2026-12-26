@@ -146,9 +146,8 @@ priv fn an_value_form(
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
-    let nk = a.nodes[id.index].kind.clone()
     let attach_coll_meta = false
-    let kind: light_cljs.ir.ExprKind = match nk {
+    let kind: light_cljs.ir.ExprKind = match a.nodes[id.index].kind {
         .Nil => .Nil
         .Boolean(v) => .Bool(v)
         .Number(kind) => {
@@ -191,18 +190,18 @@ priv fn an_value_form(
         .Keyword { auto_resolve } => an_keyword(mut a, id, auto_resolve)?
         .Collection { kind: .Vector, children } => {
             attach_coll_meta = true
-            let items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(children.len())
-            for i in 0..children.len() {
-                items.push(an_non_tail_form(mut a, children[i], .Value)?)
+            let cs = clone_node_ids(children)
+            let items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                items.push(an_non_tail_form(mut a, cs[i], .Value)?)
             }
             .Vector(move items)
         }
         .Collection { kind: .Map, children } => {
             attach_coll_meta = true
             let cs = clone_node_ids(children)
-            an_check_map_keys(mut a, cs)?
+            let ordered = an_check_and_order_map_keys(mut a, id, cs)?
             let direct = cs.len() <= 16 && an_source_constant_collision(mut a, cs, 2, false)?
-            let ordered = an_source_map_order(mut a, id, cs)?
             let items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(ordered.len())
             if ordered.len() > 16 {
                 let pc = ordered.len() / 2
@@ -1803,6 +1802,818 @@ priv fn an_expand_macro(
     .None
 }
 
+priv fn an_resolve_direct_core_name(
+    a: Analyzer,
+    op_nid: light_cljs.parser.NodeId
+) -> Option<str> needs { ResolutionBase } {
+    match a.nodes[op_nid.index].kind {
+        .Symbol => ()
+        _ => return .None
+    }
+    let name = an_spelling(a, op_nid)
+    if an_lookup(a, name).is_some() {
+        return .None
+    }
+    let core_alias: Option<str> = match an_split_once_byte(name, '/') {
+        .Some((q, m)) => if an_is_core_alias(a, q) { .Some("cljs.core/$m") } else { .None }
+        .None => match an_find_refer(a, name) {
+            .Some(r) => if r.ns == "cljs.core" { .Some("cljs.core/${r.original}") } else { .None }
+            .None => .None
+        }
+    }
+    let shadow_core = a.source_values.contains(name)
+        || an_global_declared(a, a.ns, name)
+        || an_excluded(a, name)
+        || an_find_refer(a, name).is_some()
+    if an_resolve_user_macro(a, name).is_some() {
+        return .None
+    }
+    let target: str = core_alias ?? name
+    an_core_macro_name(a, target, shadow_core)
+}
+
+priv fn an_is_plain_source_sym(a: Analyzer, nid: light_cljs.parser.NodeId) -> bool {
+    if an_has_node_meta(a, nid) || an_needs_reader(a, nid) { return false }
+    match a.nodes[nid.index].kind {
+        .Symbol => {
+            let sp = an_spelling(a, nid)
+            sp != "&" && !sp.contains("/") && !sp.contains(".")
+        }
+        _ => false
+    }
+}
+
+priv fn an_is_plain_param_vec(a: Analyzer, nid: light_cljs.parser.NodeId) -> bool {
+    if an_has_node_meta(a, nid) || an_needs_reader(a, nid) { return false }
+    match a.nodes[nid.index].kind {
+        .Collection { kind: .Vector, children } => {
+            let n = children.len()
+            for i in 0..n {
+                let ch = children[i]
+                if an_has_node_meta(a, ch) || an_needs_reader(a, ch) { return false }
+                match a.nodes[ch.index].kind {
+                    .Symbol => {
+                        let sp = an_spelling(a, ch)
+                        if sp == "&" {
+                            if i + 2 != n { return false }
+                        } else if sp.contains("/") || sp.contains(".") {
+                            return false
+                        }
+                    }
+                    _ => return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn an_has_pre_post_map(a: Analyzer, method_nodes: [light_cljs.parser.NodeId], body_start: u64) -> bool {
+    if method_nodes.len() > body_start + 1 {
+        match a.nodes[method_nodes[body_start].index].kind {
+            .Collection { kind: .Map, .. } => true
+            _ => false
+        }
+    } else {
+        false
+    }
+}
+
+priv fn an_is_plain_fn_args(a: Analyzer, args: [light_cljs.parser.NodeId]) -> bool {
+    if args.len() == 0 { return false }
+    let start: u64 = 0
+    match a.nodes[args[0].index].kind {
+        .Symbol => {
+            if !an_is_plain_source_sym(a, args[0]) { return false }
+            start = 1
+        }
+        _ => ()
+    }
+    if start >= args.len() { return false }
+    match a.nodes[args[start].index].kind {
+        .Collection { kind: .Vector, .. } => {
+            if !an_is_plain_param_vec(a, args[start]) { return false }
+            !an_has_pre_post_map(a, args, start + 1)
+        }
+        .Collection { kind: .List, .. } => {
+            for i in start..args.len() {
+                let m = args[i]
+                if an_has_node_meta(a, m) || an_needs_reader(a, m) { return false }
+                match a.nodes[m.index].kind {
+                    .Collection { kind: .List, children } => {
+                        if children.len() == 0 || !an_is_plain_param_vec(a, children[0]) {
+                            return false
+                        }
+                        if an_has_pre_post_map(a, children, 1) {
+                            return false
+                        }
+                    }
+                    _ => return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn an_push_temp_local(mut a: Analyzer, name: str, sp: light_cljs.tokenizer.Span) -> light_cljs.ir.LocalId {
+    let lid = light_cljs.ir.LocalId { index: a.base_locals + a.program.locals.len() }
+    a.program.locals.push(light_cljs.ir.LocalBinding {
+        name: name.clone(),
+        span: sp,
+        source_index: a.source_index
+    })
+    let si = a.scopes.len() - 1
+    a.scopes[si].push(lid)
+    lid
+}
+
+priv fn an_direct_cond(
+    mut a: Analyzer,
+    sp: light_cljs.tokenizer.Span,
+    args: [light_cljs.parser.NodeId],
+    idx: u64,
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    if idx >= args.len() {
+        return an_push(mut a, .Nil, sp, context)
+    }
+    let test_e = an_non_tail_form(mut a, args[idx], .Value)?
+    let yes_e = an_form(mut a, args[idx + 1], context)?
+    let no_e = an_direct_cond(mut a, sp, args, idx + 2, context)?
+    an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: no_e }, sp, context)
+}
+
+priv fn an_direct_short_circuit(
+    mut a: Analyzer,
+    sp: light_cljs.tokenizer.Span,
+    args: [light_cljs.parser.NodeId],
+    names: [str],
+    idx: u64,
+    is_or: bool,
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    let init_len = args.len() - 1
+    if idx >= init_len {
+        return an_form(mut a, args[idx], context)?
+    }
+    // Match `short_circuit` in `native_core_macros.blood`: outermost uses highest gensym ID.
+    let temp_name = names[init_len - 1 - idx].clone()
+    let body_ctx: light_cljs.ir.ExprContext = if context == .Value { .Return } else { context }
+    a.scopes.push([])
+    let res = try {
+        let init_e = an_non_tail_form(mut a, args[idx], .Value)?
+        let temp_lid = an_push_temp_local(mut a, temp_name, sp)
+        let test_e = an_push(mut a, .Local(temp_lid), sp, .Value)
+        let (yes_e, no_e): (light_cljs.ir.ExprId, light_cljs.ir.ExprId) = if is_or {
+            let y = an_push(mut a, .Local(temp_lid), sp, body_ctx)
+            let n = an_direct_short_circuit(mut a, sp, args, names, idx + 1, true, body_ctx)?
+            (y, n)
+        } else {
+            let y = an_direct_short_circuit(mut a, sp, args, names, idx + 1, false, body_ctx)?
+            let n = an_push(mut a, .Local(temp_lid), sp, body_ctx)
+            (y, n)
+        }
+        let if_e = an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: no_e }, sp, body_ctx)
+        let do_e = an_push(mut a, .Do([if_e]), sp, body_ctx)
+        an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: temp_lid, init: init_e }], body: do_e }, sp, context)
+    }
+    a.scopes.pop() catch { std.NotFound { .. } => [] }
+    res?
+}
+
+priv fn an_direct_cond_binding_yes(
+    mut a: Analyzer,
+    sp: light_cljs.tokenizer.Span,
+    temp_lid: light_cljs.ir.LocalId,
+    sym_nid: light_cljs.parser.NodeId,
+    then_nodes: [light_cljs.parser.NodeId],
+    body_ctx: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    a.scopes.push([])
+    let yres = try {
+        let _ = an_binding_name(a, sym_nid)?
+        let inner_init = an_push(mut a, .Local(temp_lid), sp, .Value)
+        let sym_lid = an_bind(mut a, sym_nid)?
+        let inner_body = an_body(mut a, then_nodes, sp, body_ctx)?
+        an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: sym_lid, init: inner_init }], body: inner_body }, sp, body_ctx)
+    }
+    a.scopes.pop() catch { std.NotFound { .. } => [] }
+    yres?
+}
+
+priv fn an_direct_cond_binding(
+    mut a: Analyzer,
+    sp: light_cljs.tokenizer.Span,
+    sym_nid: light_cljs.parser.NodeId,
+    val_nid: light_cljs.parser.NodeId,
+    then_nodes: [light_cljs.parser.NodeId],
+    else_opt: Option<light_cljs.parser.NodeId>,
+    is_some: bool,
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    let temp_name = a.native_gs.alloc("binding")
+    let body_ctx: light_cljs.ir.ExprContext = if context == .Value { .Return } else { context }
+    a.scopes.push([])
+    let res = try {
+        let init_e = an_non_tail_form(mut a, val_nid, .Value)?
+        let temp_lid = an_push_temp_local(mut a, temp_name, sp)
+        let test_e: light_cljs.ir.ExprId = if is_some {
+            let callee = an_push(mut a, .CoreFn(.IsNil), sp, .Value)
+            let arg0 = an_push(mut a, .Local(temp_lid), sp, .Value)
+            an_push(mut a, .Call { callee, args: [arg0] }, sp, .Value)
+        } else {
+            an_push(mut a, .Local(temp_lid), sp, .Value)
+        }
+        let (yes_e, no_e): (light_cljs.ir.ExprId, light_cljs.ir.ExprId) = if is_some {
+            let y = match else_opt {
+                .Some(en) => an_form(mut a, en, body_ctx)?
+                .None => an_push(mut a, .Nil, sp, body_ctx)
+            }
+            let n = an_direct_cond_binding_yes(mut a, sp, temp_lid, sym_nid, then_nodes, body_ctx)?
+            (y, n)
+        } else {
+            let y = an_direct_cond_binding_yes(mut a, sp, temp_lid, sym_nid, then_nodes, body_ctx)?
+            let n = match else_opt {
+                .Some(en) => an_form(mut a, en, body_ctx)?
+                .None => an_push(mut a, .Nil, sp, body_ctx)
+            }
+            (y, n)
+        }
+        let if_e = an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: no_e }, sp, body_ctx)
+        let do_e = an_push(mut a, .Do([if_e]), sp, body_ctx)
+        an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: temp_lid, init: init_e }], body: do_e }, sp, context)
+    }
+    a.scopes.pop() catch { std.NotFound { .. } => [] }
+    res?
+}
+
+priv fn an_is_blocked_some_thread_sym(sp: str) -> bool {
+    sp == "array-map"
+        || sp == "hash-set"
+        || sp.ends_with("/array-map")
+        || sp.ends_with("/hash-set")
+        || sp.ends_with(".array-map")
+        || sp.ends_with(".hash-set")
+        || sp.ends_with("/macroexpand")
+        || sp.ends_with("/macroexpand-1")
+}
+
+priv fn an_is_plain_some_thread_step(a: Analyzer, step: light_cljs.parser.NodeId) -> bool needs { ResolutionBase } {
+    if an_has_node_meta(a, step) || an_needs_reader(a, step) { return false }
+    match a.nodes[step.index].kind {
+        .Keyword { .. } => true
+        .Symbol => {
+            let sp = an_spelling(a, step)
+            if sp.starts_with(".") || sp.ends_with(".") || an_is_blocked_some_thread_sym(sp) || an_resolve_direct_core_name(a, step).is_some() || an_resolve_user_macro(a, sp).is_some() {
+                false
+            } else {
+                !an_is_special_head(sp)
+            }
+        }
+        .Collection { kind: .List, children } => {
+            if children.len() == 0 { return false }
+            let hd = children[0]
+            if an_has_node_meta(a, hd) || an_needs_reader(a, hd) { return false }
+            match a.nodes[hd.index].kind {
+                .Keyword { .. } => true
+                .Symbol => {
+                    let sp = an_spelling(a, hd)
+                    if sp.starts_with(".") || sp.ends_with(".") || an_is_blocked_some_thread_sym(sp) || an_resolve_direct_core_name(a, hd).is_some() || an_resolve_user_macro(a, sp).is_some() {
+                        false
+                    } else {
+                        !an_is_special_head(sp)
+                    }
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn an_is_special_head(sp: str) -> bool {
+    match sp {
+        "quote" | "if" | "do" | "let*" | "letfn*" | "loop*" | "recur" | "try" | "throw"
+        | "compiler-assert*" | "compiler-namespace-view*" | "case*" | "compiler-case*"
+        | "fn*" | "def" | "set!" | "new" | "." | "js*" | "var" | "deftype*" | "defrecord*"
+        | "ns" | "ns*" | "defmacro" | "delay" | "lazy-seq" | "defonce" | "goog-define"
+        | "declare" | "binding" | "with-redefs" | "resolve" | "require-macros" | "use-macros"
+        | "require" | "exists?" | "with-out-str" | "this-as" | "await" | "js-arguments"
+        | "copy-arguments" | "reify" | "satisfies?" | "implements?" | "defmulti" | "defmethod"
+        | "defprotocol" | "extend-type" | "extend-protocol" | "specify!" | "specify"
+        | "deftype" | "defrecord" | "assert" | "macroexpand" | "macroexpand-1" => true
+        _ => false
+    }
+}
+
+priv fn an_direct_some_thread(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    sp: light_cljs.tokenizer.Span,
+    args: [light_cljs.parser.NodeId],
+    last: bool,
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    // Match `conditional_thread` in `native_core_macros.blood`:
+    // `let*` has `max(1, args.len() - 1)` bindings; the final step's `if` is the `let*` body.
+    let temp_name = a.native_gs.alloc("thread")
+    let body_ctx: light_cljs.ir.ExprContext = if context == .Value { .Return } else { context }
+    a.scopes.push([])
+    let res = try {
+        let count = args.len() - 1
+        let bindings: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(if count == 0 { 1 } else { count })
+        let init0 = an_non_tail_form(mut a, args[0], .Value)?
+        let prev_lid = an_push_temp_local(mut a, temp_name, sp)
+        bindings.push(light_cljs.ir.LocalInit { local: prev_lid, init: init0 })
+        if count == 0 {
+            let ret_e = an_push(mut a, .Local(prev_lid), sp, body_ctx)
+            let do_e = an_push(mut a, .Do([ret_e]), sp, body_ctx)
+            an_push(mut a, .Let { bindings: move bindings, body: do_e }, sp, context)
+        } else {
+            let body_e = light_cljs.ir.ExprId { index: 0 }
+            for si in 1..args.len() {
+                let is_last = si + 1 == args.len()
+                let expr_ctx: light_cljs.ir.ExprContext = if is_last { body_ctx } else { .Value }
+                let step = args[si]
+                let nil_callee = an_push(mut a, .CoreFn(.IsNil), sp, .Value)
+                let nil_arg = an_push(mut a, .Local(prev_lid), sp, .Value)
+                let test_e = an_push(mut a, .Call { callee: nil_callee, args: [nil_arg] }, sp, .Value)
+                let yes_e = an_push(mut a, .Nil, sp, expr_ctx)
+                let call_e: light_cljs.ir.ExprId = match a.nodes[step.index].kind {
+                    .Collection { kind: .List, children } => {
+                        let cs = clone_node_ids(children)
+                        let op_nid = cs[0]
+                        let is_op_sym = match a.nodes[op_nid.index].kind { .Symbol => true, _ => false }
+                        let callee = an_non_tail_form(mut a, op_nid, .Value)?
+                        let callee_idx = an_expr_idx(a, callee)
+                        an_check_direct_arity(a, id, callee_idx, is_op_sym, cs.len())?
+                        let call_args: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(cs.len())
+                        let first_arg_is_sym = if last {
+                            cs.len() >= 2 && match a.nodes[cs[1].index].kind { .Symbol => true, _ => false }
+                        } else {
+                            true
+                        }
+                        if last {
+                            for ci in 1..cs.len() { call_args.push(an_non_tail_form(mut a, cs[ci], .Value)?) }
+                            call_args.push(an_push(mut a, .Local(prev_lid), sp, .Value))
+                        } else {
+                            call_args.push(an_push(mut a, .Local(prev_lid), sp, .Value))
+                            for ci in 1..cs.len() { call_args.push(an_non_tail_form(mut a, cs[ci], .Value)?) }
+                        }
+                        an_finish_evaluated_call(mut a, op_nid, sp, callee, move call_args, first_arg_is_sym, expr_ctx)
+                    }
+                    _ => {
+                        let is_op_sym = match a.nodes[step.index].kind { .Symbol => true, _ => false }
+                        let callee = an_non_tail_form(mut a, step, .Value)?
+                        let callee_idx = an_expr_idx(a, callee)
+                        an_check_direct_arity(a, id, callee_idx, is_op_sym, 1)?
+                        let threaded_v = an_push(mut a, .Local(prev_lid), sp, .Value)
+                        an_finish_evaluated_call(mut a, step, sp, callee, [threaded_v], false, expr_ctx)
+                    }
+                }
+                let if_e = an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: call_e }, sp, expr_ctx)
+                if is_last {
+                    body_e = if_e
+                } else {
+                    let next_lid = an_push_temp_local(mut a, temp_name, sp)
+                    bindings.push(light_cljs.ir.LocalInit { local: next_lid, init: if_e })
+                    prev_lid = next_lid
+                }
+            }
+            let do_e = an_push(mut a, .Do([body_e]), sp, body_ctx)
+            an_push(mut a, .Let { bindings: move bindings, body: do_e }, sp, context)
+        }
+    }
+    a.scopes.pop() catch { std.NotFound { .. } => [] }
+    res?
+}
+
+priv fn an_direct_defn(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    context: light_cljs.ir.ExprContext,
+    is_private: bool
+) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    if a.top_level && an_defers(a) { return .None }
+    if args.len() < 2 { return .None }
+    let name_nid = args[0]
+    if !an_is_plain_source_sym(a, name_nid) { return .None }
+    let start: u64 = 1
+    let doc_opt: Option<light_cljs.parser.NodeId> = .None
+    if start < args.len() {
+        match a.nodes[args[start].index].kind {
+            .String(_) => {
+                doc_opt = .Some(args[start])
+                start += 1
+            }
+            _ => ()
+        }
+    }
+    if start >= args.len() { return .None }
+    // Fall back on attr-map.
+    match a.nodes[args[start].index].kind {
+        .Collection { kind: .Map, .. } => return .None
+        _ => ()
+    }
+    let fn_args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - start)
+    for i in start..args.len() { fn_args.push(args[i]) }
+    // Fall back on trailing attr-map in multi-arity defn.
+    let first_is_vec = match a.nodes[fn_args[0].index].kind {
+        .Collection { kind: .Vector, .. } => true
+        _ => false
+    }
+    if !first_is_vec {
+        match a.nodes[fn_args[fn_args.len() - 1].index].kind {
+            .Collection { kind: .Map, .. } => return .None
+            _ => ()
+        }
+    }
+    if !an_is_plain_fn_args(a, fn_args) { return .None }
+    // Build exact metadata matching `compiler_binding_macros.definition` -> `an_definition`.
+    if a.base_active { a.local_defs_dirty = true }
+    let name = an_spelling(a, name_nid)
+    if name.len() > 1 && name.starts_with("*") && name.ends_with("*") {
+        an_warn(mut a, name_nid, "non-dynamic-earmuffed-var", "$name not declared dynamic and thus is not dynamically rebindable, but its name suggests otherwise. Please either indicate ^:dynamic $name or change the name")
+    }
+    an_validate_symbol(a, name_nid)?
+    let global = an_bind_declared_global(mut a, name, name_nid, true)?
+    an_record_or_check_two_file_binding(mut a, name_nid, name, 0u8)?
+    an_set_global_constant(mut a, global.index, false)
+    an_set_global_boolean_tag(mut a, global.index, false)
+    let entries: Vec<light_cljs.ir.ExprId> = []
+    if is_private {
+        entries.push(an_ir_kw(mut a, .None, "private"))
+        entries.push(an_ir_bool(mut a, true))
+    }
+    if doc_opt is .Some(dnid) {
+        entries.push(an_ir_kw(mut a, .None, "doc"))
+        entries.push(an_datum(mut a, dnid, .Value)?)
+    }
+    entries.push(an_ir_kw(mut a, .None, "arglists"))
+    let al_items: Vec<light_cljs.ir.ExprId> = []
+    if first_is_vec {
+        al_items.push(an_datum(mut a, fn_args[0], .Value)?)
+    } else {
+        for fi in 0..fn_args.len() {
+            let p_nid_opt: Option<light_cljs.parser.NodeId> = match a.nodes[fn_args[fi].index].kind {
+                .Collection { kind: .List, children } => {
+                    if children.len() > 0 { .Some(children[0]) } else { .None }
+                }
+                _ => .None
+            }
+            if p_nid_opt is .Some(p_nid) {
+                al_items.push(an_datum(mut a, p_nid, .Value)?)
+            }
+        }
+    }
+    let sp = a.nodes[id.index].span
+    entries.push(an_push(mut a, .List(move al_items), sp, .Value))
+    an_definition_provenance(mut a, id, mut entries)
+    let metadata = an_push(mut a, .Map(move entries), sp, .Value)
+    let gname = an_global_name(a, global.index)
+    if an_global_flags(a, global.index).meta_declared {
+        match (an_global_declared_arglists(a, global.index), an_metadata_value(a, metadata, "arglists")) {
+            (.Some(ds), .Some(def_al)) => {
+                let fs = an_datum_text(a, def_al)
+                if ds != fs {
+                    an_warn(mut a, name_nid, "declared-arglists-mismatch", "${a.ns}/$gname declared arglists $ds mismatch defined arglists $fs")
+                }
+            }
+            _ => ()
+        }
+    }
+    an_set_global_metadata(mut a, global.index, .Some(metadata))
+    let prev_def = std.mem.replace(mut a.definition_name, .Some(gname))
+    an_set_global_type_descriptor(mut a, global.index, false)
+    let prev_top = a.top_level
+    a.top_level = false
+    let prev_r = a.recur_target
+    a.recur_target = .None
+    let fn_res = try an_fn_form(mut a, id, fn_args, .Value)
+    a.recur_target = prev_r
+    a.top_level = prev_top
+    a.definition_name = move prev_def
+    let init_e = fn_res?
+    .Some(an_push(mut a, .Def { global, init: .Some(init_e), test_expr: .None, once: false }, sp, context))
+}
+
+priv fn an_try_direct_core_macro(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    op_nid: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    context: light_cljs.ir.ExprContext
+) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    if an_needs_reader(a, id) || an_expansion_depth_exceeded(a, a.macro_depth) {
+        return .None
+    }
+    let .Some(core_name) = an_resolve_direct_core_name(a, op_nid) else {
+        return .None
+    }
+    a.macro_depth += 1
+    let prev_top = a.top_level
+    // Match `an_form` calling `allows_decl` on the expanded form (`let*`, `if`, `fn*`, `nil`, etc.):
+    // only `->`, `->>`, `defn`, and `defn-` can keep `top_level` true across expansion.
+    let keeps_top = core_name == "->" || core_name == "->>" || core_name == "defn" || core_name == "defn-"
+    if !keeps_top {
+        a.top_level = false
+    }
+    let res = try an_try_direct_core_macro_inner(mut a, id, op_nid, args, context, core_name)
+    a.top_level = prev_top
+    a.macro_depth -= 1
+    match res {
+        .Ok(opt) => opt
+        .Err(err) => {
+            let kind: light_cljs.ir.AnalysisErrorKind = match err.kind {
+                .MacroExpansion(_) | .DuplicateDefinition(_) => err.kind
+                _ => .MacroExpansion("generated by ${an_spelling(a, op_nid)}: ${err.message()}")
+            }
+            fail light_cljs.ir.AnalysisError { kind: move kind, span: err.span }
+        }
+    }
+}
+
+priv fn an_try_direct_core_macro_inner(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    op_nid: light_cljs.parser.NodeId,
+    args: [light_cljs.parser.NodeId],
+    context: light_cljs.ir.ExprContext,
+    core_name: str
+) -> Option<light_cljs.ir.ExprId> needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    let sp = a.nodes[id.index].span
+    let n = args.len()
+    match core_name {
+        "comment" => {
+            an_check_compiler_sets(mut a, id)?
+            .Some(an_push(mut a, .Nil, sp, context))
+        }
+        "when" => {
+            if n == 0 { return .None }
+            let test_e = an_non_tail_form(mut a, args[0], .Value)?
+            let body: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(n - 1)
+            for i in 1..n { body.push(args[i]) }
+            let yes_ctx: light_cljs.ir.ExprContext = if context == .Value && body.len() > 1 { .Return } else { context }
+            let yes_e = an_body(mut a, body, sp, yes_ctx)?
+            let no_e = an_push(mut a, .Nil, sp, context)
+            .Some(an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: no_e }, sp, context))
+        }
+        "when-not" => {
+            if n == 0 { return .None }
+            let test_e = an_non_tail_form(mut a, args[0], .Value)?
+            let yes_e = an_push(mut a, .Nil, sp, context)
+            let body: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(n - 1)
+            for i in 1..n { body.push(args[i]) }
+            let no_ctx: light_cljs.ir.ExprContext = if context == .Value && body.len() > 1 { .Return } else { context }
+            let no_e = an_body(mut a, body, sp, no_ctx)?
+            .Some(an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: no_e }, sp, context))
+        }
+        "if-not" => {
+            if n != 2 && n != 3 { return .None }
+            let not_callee = an_push(mut a, .CoreFn(.Not), sp, .Value)
+            let t_arg = an_non_tail_form(mut a, args[0], .Value)?
+            let test_e = an_push(mut a, .Call { callee: not_callee, args: [t_arg] }, sp, .Value)
+            let yes_e = an_form(mut a, args[1], context)?
+            let no_e = if n == 3 {
+                an_form(mut a, args[2], context)?
+            } else {
+                an_push(mut a, .Nil, sp, context)
+            }
+            .Some(an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: no_e }, sp, context))
+        }
+        "cond" => {
+            if n == 0 { return .Some(an_push(mut a, .Nil, sp, context)) }
+            if (n % 2) != 0 { return .None }
+            .Some(an_direct_cond(mut a, sp, args, 0, context)?)
+        }
+        "and" | "or" => {
+            let is_or = core_name == "or"
+            if n == 0 {
+                let kind: light_cljs.ir.ExprKind = if is_or { .Nil } else { .Bool(true) }
+                return .Some(an_push(mut a, move kind, sp, context))
+            }
+            if n == 1 {
+                return .Some(an_form(mut a, args[0], context)?)
+            }
+            let init_len = n - 1
+            let names: Vec<str> = Vec.with_capacity(init_len)
+            for _ in 0..init_len {
+                names.push(a.native_gs.alloc("logic"))
+            }
+            .Some(an_direct_short_circuit(mut a, sp, args, names, 0, is_or, context)?)
+        }
+        "if-let" | "if-some" | "when-let" | "when-some" => {
+            let when_form = core_name == "when-let" || core_name == "when-some"
+            let is_some = core_name == "if-some" || core_name == "when-some"
+            if when_form {
+                if n == 0 { return .None }
+            } else if n != 2 && n != 3 {
+                return .None
+            }
+            let (sym_nid, val_nid): (light_cljs.parser.NodeId, light_cljs.parser.NodeId) = match a.nodes[args[0].index].kind {
+                .Collection { kind: .Vector, children } => {
+                    if children.len() != 2 || !an_is_plain_source_sym(a, children[0]) {
+                        return .None
+                    }
+                    (children[0], children[1])
+                }
+                _ => return .None
+            }
+            let then_nodes: Vec<light_cljs.parser.NodeId> = if when_form {
+                let bs: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(n - 1)
+                for i in 1..n { bs.push(args[i]) }
+                bs
+            } else {
+                [args[1]]
+            }
+            let else_opt: Option<light_cljs.parser.NodeId> = if !when_form && n == 3 {
+                .Some(args[2])
+            } else {
+                .None
+            }
+            .Some(an_direct_cond_binding(mut a, sp, sym_nid, val_nid, then_nodes, else_opt, is_some, context)?)
+        }
+        "->" | "->>" => {
+            if n == 0 { return .None }
+            let is_gen = an_has_generated(a, id)
+            if is_gen {
+                if a.discards.len() > a.next_discard && a.nodes[a.discards[a.next_discard].index].span.start < sp.end {
+                    return .None
+                }
+                for si in 1..n {
+                    if !an_is_plain_some_thread_step(a, args[si]) {
+                        return .None
+                    }
+                }
+            }
+            for si in 1..n {
+                let step = args[si]
+                if an_has_node_meta(a, step) { return .None }
+                match a.nodes[step.index].kind {
+                    .Metadata { .. } => return .None
+                    _ => ()
+                }
+            }
+            let last = core_name == "->>"
+            let acc = args[0]
+            for si in 1..n {
+                let step = args[si]
+                let step_sp = a.nodes[step.index].span
+                let new_kids: Vec<light_cljs.parser.NodeId> = match a.nodes[step.index].kind {
+                    .Collection { kind: .List, children } => {
+                        let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len() + 1)
+                        if children.len() == 0 {
+                            let nil_id = light_cljs.parser.NodeId { index: a.nodes.len() }
+                            a.nodes.push(light_cljs.parser.Node { kind: .Nil, span: step_sp })
+                            out.push(nil_id)
+                            out.push(acc)
+                        } else if last {
+                            for ci in 0..children.len() { out.push(children[ci]) }
+                            out.push(acc)
+                        } else {
+                            out.push(children[0])
+                            out.push(acc)
+                            for ci in 1..children.len() { out.push(children[ci]) }
+                        }
+                        out
+                    }
+                    _ => [step, acc]
+                }
+                let next_id = light_cljs.parser.NodeId { index: a.nodes.len() }
+                a.nodes.push(light_cljs.parser.Node {
+                    kind: .Collection { kind: .List, children: move new_kids },
+                    span: sp
+                })
+                acc = next_id
+            }
+            .Some(an_form(mut a, acc, context)?)
+        }
+        "some->" | "some->>" => {
+            if n == 0 { return .None }
+            for si in 1..n {
+                if !an_is_plain_some_thread_step(a, args[si]) {
+                    return .None
+                }
+            }
+            .Some(an_direct_some_thread(mut a, id, sp, args, core_name == "some->>", context)?)
+        }
+        "let" | "loop" => {
+            if n < 1 { return .None }
+            let ok_binds = match a.nodes[args[0].index].kind {
+                .Collection { kind: .Vector, children } => {
+                    if (children.len() % 2) != 0 {
+                        false
+                    } else {
+                        let pc = children.len() / 2
+                        for bi in 0..pc {
+                            if !an_is_plain_source_sym(a, children[bi * 2]) {
+                                break false
+                            }
+                        } else { true }
+                    }
+                }
+                _ => false
+            }
+            if !ok_binds { return .None }
+            .Some(an_let_form(mut a, id, args, context, core_name == "loop")?)
+        }
+        "fn" => {
+            if an_has_node_meta(a, id) || an_has_node_meta(a, op_nid) { return .None }
+            if !an_is_plain_fn_args(a, args) { return .None }
+            .Some(an_fn_form(mut a, id, args, context)?)
+        }
+        "defn" | "defn-" => {
+            if an_has_node_meta(a, id) { return .None }
+            an_direct_defn(mut a, id, args, context, core_name == "defn-")?
+        }
+        _ => .None
+    }
+}
+
+priv fn an_check_direct_arity(
+    a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    callee_idx: u64,
+    is_op_sym: bool,
+    argc: u64
+) fails { light_cljs.ir.AnalysisError } {
+    if is_op_sym {
+        match a.program.exprs[callee_idx].kind {
+            .CoreFn(core) => {
+                if !core.accepts_direct_arity(argc) {
+                    let label = if core == .PrimSeq { "prim-seq" } else { "core numeric/predicate macro" }
+                    fail an_error(a, id, .MacroExpansion("invalid arity for $label: $argc arguments"))
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn an_finish_evaluated_call(
+    mut a: Analyzer,
+    op_nid: light_cljs.parser.NodeId,
+    sp: light_cljs.tokenizer.Span,
+    callee: light_cljs.ir.ExprId,
+    move eval_args: Vec<light_cljs.ir.ExprId>,
+    first_arg_is_sym: bool,
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId {
+    let callee_idx = an_expr_idx(a, callee)
+    match a.program.exprs[callee_idx].kind {
+        .CoreFn(core) => {
+            let is_arr_op = match core {
+                .AGet | .ASet | .UncheckedGet | .UncheckedSet | .JsDelete => true
+                _ => false
+            }
+            if is_arr_op {
+                let checks: light_cljs.ir.CheckedArrays = if a.unchecked_arrays { .Off } else { a.options.array_checks }
+                if (core == .AGet || core == .ASet) && checks != .Off {
+                    let checked: light_cljs.core_fn_id.CoreFnId = match (core, checks) {
+                        (.AGet, .Warn) => .CheckedAGet
+                        (.AGet, _) => .CheckedAGetStrict
+                        (.ASet, .Warn) => .CheckedASet
+                        _ => .CheckedASetStrict
+                    }
+                    let c_expr = an_push(mut a, .CoreFn(checked), a.nodes[op_nid.index].span, .Value)
+                    let call_id = an_push(mut a, .Call { callee: c_expr, args: move eval_args }, sp, context)
+                    let _ = a.checked_array_exprs.insert(call_id)
+                    return call_id
+                }
+                let receiver = eval_args[0]
+                if core == .JsDelete {
+                    return an_push(mut a, .JsDelete { receiver, key: eval_args[1] }, sp, context)
+                }
+                let is_set = core == .ASet || core == .UncheckedSet
+                let end_idx = if is_set { eval_args.len() - 1 } else { eval_args.len() }
+                let idxs: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(end_idx - 1)
+                for i in 1..end_idx { idxs.push(eval_args[i]) }
+                if is_set {
+                    let set_val = eval_args[eval_args.len() - 1]
+                    let target = an_push(mut a, .JsIndex { receiver, indices: move idxs }, sp, .Value)
+                    return an_push(mut a, .SetGlobal { target, value: set_val }, sp, context)
+                }
+                let idxs2 = idxs.slice(0, idxs.len())
+                let _target = an_push(mut a, .JsIndex { receiver, indices: move idxs }, sp, .Value)
+                return an_push(mut a, .JsIndex { receiver, indices: move idxs2 }, sp, context)
+            }
+        }
+        _ => ()
+    }
+    let inline_instance = match a.program.exprs[callee_idx].kind {
+        .CoreFn(.IsInstance) => eval_args.len() == 2 && first_arg_is_sym
+        _ => false
+    }
+    if inline_instance {
+        return an_push(mut a, .InstanceOf { class: eval_args[0], value: eval_args[1] }, sp, context)
+    }
+    an_push(mut a, .Call { callee, args: move eval_args }, sp, context)
+}
+
 priv fn an_call_form(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
@@ -1810,6 +2621,9 @@ priv fn an_call_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    if an_try_direct_core_macro(mut a, id, op_nid, args, context)? is .Some(direct_expr) {
+        return direct_expr
+    }
     if an_expand_macro(mut a, id, op_nid, context)? is .Some(expanded) {
         a.macro_depth += 1
         let res = try an_form(mut a, expanded, context)
@@ -1847,69 +2661,11 @@ priv fn an_call_form(
         return an_push(mut a, if is_map { .LiteralMap(move items) } else { .LiteralSet(move items) }, sp, context)
     }
     let is_op_sym = match a.nodes[op_nid.index].kind { .Symbol => true, _ => false }
-    if is_op_sym {
-        match a.program.exprs[callee_idx].kind {
-            .CoreFn(core) => {
-                if !core.accepts_direct_arity(args.len()) {
-                    let label = if core == .PrimSeq { "prim-seq" } else { "core numeric/predicate macro" }
-                    fail an_error(a, id, .MacroExpansion("invalid arity for $label: ${args.len()} arguments"))
-                }
-            }
-            _ => ()
-        }
-    }
-    match a.program.exprs[callee_idx].kind {
-        .CoreFn(core) => {
-            let is_arr_op = match core {
-                .AGet | .ASet | .UncheckedGet | .UncheckedSet | .JsDelete => true
-                _ => false
-            }
-            if is_arr_op {
-                let checks: light_cljs.ir.CheckedArrays = if a.unchecked_arrays { .Off } else { a.options.array_checks }
-                let values: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(args.len())
-                for i in 0..args.len() { values.push(an_non_tail_form(mut a, args[i], .Value)?) }
-                if (core == .AGet || core == .ASet) && checks != .Off {
-                    let checked: light_cljs.core_fn_id.CoreFnId = match (core, checks) {
-                        (.AGet, .Warn) => .CheckedAGet
-                        (.AGet, _) => .CheckedAGetStrict
-                        (.ASet, .Warn) => .CheckedASet
-                        _ => .CheckedASetStrict
-                    }
-                    let c_expr = an_push(mut a, .CoreFn(checked), a.nodes[op_nid.index].span, .Value)
-                    let call_id = an_push(mut a, .Call { callee: c_expr, args: move values }, sp, context)
-                    let _ = a.checked_array_exprs.insert(call_id)
-                    return call_id
-                }
-                let receiver = values[0]
-                if core == .JsDelete {
-                    return an_push(mut a, .JsDelete { receiver, key: values[1] }, sp, context)
-                }
-                let is_set = core == .ASet || core == .UncheckedSet
-                let end_idx = if is_set { values.len() - 1 } else { values.len() }
-                let idxs: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(end_idx - 1)
-                for i in 1..end_idx { idxs.push(values[i]) }
-                if is_set {
-                    let set_val = values[values.len() - 1]
-                    let target = an_push(mut a, .JsIndex { receiver, indices: move idxs }, sp, .Value)
-                    return an_push(mut a, .SetGlobal { target, value: set_val }, sp, context)
-                }
-                let idxs2 = idxs.slice(0, idxs.len())
-                let _target = an_push(mut a, .JsIndex { receiver, indices: move idxs }, sp, .Value)
-                return an_push(mut a, .JsIndex { receiver, indices: move idxs2 }, sp, context)
-            }
-        }
-        _ => ()
-    }
-    let inline_instance = match a.program.exprs[callee_idx].kind {
-        .CoreFn(.IsInstance) => args.len() == 2 && match a.nodes[args[0].index].kind { .Symbol => true, _ => false }
-        _ => false
-    }
+    an_check_direct_arity(a, id, callee_idx, is_op_sym, args.len())?
+    let first_arg_is_sym = args.len() == 2 && match a.nodes[args[0].index].kind { .Symbol => true, _ => false }
     let eval_args: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(args.len())
     for i in 0..args.len() { eval_args.push(an_non_tail_form(mut a, args[i], .Value)?) }
-    if inline_instance {
-        return an_push(mut a, .InstanceOf { class: eval_args[0], value: eval_args[1] }, sp, context)
-    }
-    an_push(mut a, .Call { callee, args: move eval_args }, sp, context)
+    an_finish_evaluated_call(mut a, op_nid, sp, callee, move eval_args, first_arg_is_sym, context)
 }
 
 priv fn an_resolve(
@@ -2109,19 +2865,25 @@ priv fn an_resolve(
 // Special forms & control flow
 // =============================================================================
 
-priv fn an_body(
+priv fn an_body_wrap(
     mut a: Analyzer,
     forms: [light_cljs.parser.NodeId],
     span: light_cljs.tokenizer.Span,
-    context: light_cljs.ir.ExprContext
+    context: light_cljs.ir.ExprContext,
+    wrap_first_do: bool
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let exprs: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(forms.len())
     for i in 0..forms.len() {
-        if i + 1 == forms.len() {
-            exprs.push(an_form(mut a, forms[i], context)?)
+        let f_ctx = if i + 1 == forms.len() { context } else { light_cljs.ir.ExprContext.Discard }
+        let e = if i + 1 == forms.len() {
+            an_form(mut a, forms[i], f_ctx)?
         } else {
-            exprs.push(an_non_tail_form(mut a, forms[i], .Discard)?)
+            an_non_tail_form(mut a, forms[i], f_ctx)?
         }
+        if i == 0 && wrap_first_do {
+            e = an_push(mut a, .Do([e]), span, f_ctx)
+        }
+        exprs.push(e)
         if a.top_level && a.options.warning_mode && !a.in_namespace_analysis && a.deferred.len() > 0 {
             match try an_drain_deferred(mut a) {
                 .Ok(_) => ()
@@ -2130,6 +2892,15 @@ priv fn an_body(
         }
     }
     an_push(mut a, .Do(move exprs), span, context)
+}
+
+priv fn an_body(
+    mut a: Analyzer,
+    forms: [light_cljs.parser.NodeId],
+    span: light_cljs.tokenizer.Span,
+    context: light_cljs.ir.ExprContext
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    an_body_wrap(mut a, forms, span, context, false)?
 }
 
 priv fn an_if_form(
@@ -2514,14 +3285,14 @@ priv fn an_case_form(
         }
     }
     let branches: Vec<light_cljs.ir.ExprPair> = Vec.with_capacity(pair_tests.len())
-    let seen: Vec<ReaderDatum> = []
+    let seen = reader_set_with_capacity(pair_tests.len())
     let analyzed_branches: Map<light_cljs.parser.NodeId, light_cljs.ir.ExprId> = Map.new()
     for i in 0..pair_tests.len() {
         let tnid = pair_tests[i]
         let br_nid = pair_thens[i]
         if compiler_macro {
             if an_reader_identity(mut a, tnid, true)? is .Some(data) {
-                if !reader_set_insert(mut seen, move data) {
+                if !reader_set_put(mut seen, move data) {
                     fail an_error(a, tnid, .InvalidForm("duplicate case test constant"))
                 }
             }
@@ -2732,6 +3503,18 @@ priv fn an_fn_method_with_fields(
     fields: [TypeField],
     asynchronous: bool
 ) -> light_cljs.ir.FnMethod needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    an_fn_method_with_fields_wrap(mut a, id, method, method_kind, fields, asynchronous, false)?
+}
+
+priv fn an_fn_method_with_fields_wrap(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    method: [light_cljs.parser.NodeId],
+    method_kind: MethodKind,
+    fields: [TypeField],
+    asynchronous: bool,
+    wrap_first_do: bool
+) -> light_cljs.ir.FnMethod needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     if method.len() == 0 {
         fail an_error(a, id, .InvalidForm("fn* requires a parameter vector"))
     }
@@ -2826,7 +3609,7 @@ priv fn an_fn_method_with_fields(
         a.recur_target = .Some(target)
         let prev_async = a.asynchronous
         a.asynchronous = asynchronous
-        let body_res = try an_body(mut a, body_nodes, sp, .Return)
+        let body_res = try an_body_wrap(mut a, body_nodes, sp, .Return, wrap_first_do)
         a.asynchronous = prev_async
         a.recur_target = prev_t
         let body = body_res?
@@ -3139,8 +3922,8 @@ priv fn an_declare_form(
         if !has_meta {
             let _ = an_definition_inner(mut a, id, [nm_nid], .Discard, false)?
             if an_globals_get(a, a.ns, local_name) is .Some(g) {
-                let marker = an_data_source(mut a, ":declared")?
-                let yes = an_data_source(mut a, "true")?
+                let marker = an_ir_kw(mut a, .None, "declared")
+                let yes = an_ir_bool(mut a, true)
                 if an_global_meta(a, g.index) is .Some(mid) {
                     if a.base_active && mid.index < a.base_exprs {
                         a.needs_coordinator_bail = true
@@ -3220,8 +4003,8 @@ priv fn an_var_form(
     let name = an_spelling(a, args[0])
     if an_reflected_macro(a, name) is .Some((m_ns, m_local)) {
         let sp = a.nodes[id.index].span
-        let sym_expr = an_data_source(mut a, "$m_ns/$m_local")?
-        let meta_expr = an_data_source(mut a, "{:macro true}")?
+        let sym_expr = an_ir_sym(mut a, .Some(m_ns), m_local)
+        let meta_expr = an_push(mut a, .Map([an_ir_kw(mut a, .None, "macro"), an_ir_bool(mut a, true)]), light_cljs.tokenizer.Span { start: 0, end: 0 }, .Value)
         let callee = an_push(mut a, .CoreFn(.CompilerMacroVar), sp, .Value)
         return an_push(mut a, .Call { callee, args: [sym_expr, meta_expr] }, sp, context)
     }

@@ -2103,6 +2103,102 @@ priv struct Lexed {
     joins: Vec<light_cljs.js_syntax.Join>
 }
 
+priv fn is_tok_punct(source: str, tok: light_cljs.js_syntax.Token, p: str) -> bool {
+    tok.kind == .Punct && tok.text(source) == p
+}
+
+pub fn resolve_unwrapping_iife(
+    source: str
+    tokens: [light_cljs.js_syntax.Token]
+    partners: [u32]
+) -> light_cljs.js_syntax.Resolution fails { light_cljs.js_syntax.ParseError } {
+    let n = tokens.len()
+    // Match optional leading directive strings ("use strict";) followed by `(() => { <body> })();`.
+    let start: u64 = 0
+    while start < n && tokens[start].kind == .Str {
+        start += 1
+        if start < n && is_tok_punct(source, tokens[start], ";") {
+            start += 1
+        }
+    }
+    let end = n
+    if end > start && is_tok_punct(source, tokens[end - 1], ";") {
+        end -= 1
+    }
+    // Need at least: ( ( ) => { } ) ( ) -> 9 tokens.
+    let can_unwrap = end >= start + 9
+        && is_tok_punct(source, tokens[start], "(")
+        && is_tok_punct(source, tokens[start + 1], "(")
+        && is_tok_punct(source, tokens[start + 2], ")")
+        && is_tok_punct(source, tokens[start + 3], "=>")
+        && is_tok_punct(source, tokens[start + 4], "{")
+        && is_tok_punct(source, tokens[end - 4], "}")
+        && is_tok_punct(source, tokens[end - 3], ")")
+        && is_tok_punct(source, tokens[end - 2], "(")
+        && is_tok_punct(source, tokens[end - 1], ")")
+        && partners[start].to_u64() == end - 3
+        && partners[start + 4].to_u64() == end - 4
+    if !can_unwrap {
+        return light_cljs.js_syntax.resolve(source, tokens)?
+    }
+    let inner_start = start + 5
+    let inner_end = end - 4
+    // Only unwrap when the inner body is large enough for scope-0 Map lookup to pay off.
+    if inner_end - inner_start < 128 {
+        return light_cljs.js_syntax.resolve(source, tokens)?
+    }
+    let inner_res = light_cljs.js_syntax.resolve(source, tokens[inner_start..inner_end])?
+    let no_sc = light_cljs.js_syntax.NO_SCOPE
+    let parents: Vec<u64> = Vec.with_capacity(inner_res.parents.len() + 1)
+    parents.push(no_sc)
+    for pi in 0..inner_res.parents.len() {
+        let p = inner_res.parents[pi]
+        parents.push(if p == no_sc { 0 } else { p + 1 })
+    }
+    let declarations: Vec<light_cljs.js_syntax.Declaration> = Vec.with_capacity(inner_res.declarations.len())
+    for di in 0..inner_res.declarations.len() {
+        let d = inner_res.declarations[di]
+        declarations.push(light_cljs.js_syntax.Declaration {
+            name: d.name.clone()
+            scope: d.scope + 1
+            token: match d.token {
+                .Some(t) => .Some(t + inner_start)
+                .None => .None
+            }
+        })
+    }
+    let occurrences: Vec<Option<light_cljs.js_syntax.Occurrence>> = Vec.with_capacity(n)
+    for _ in 0..n { occurrences.push(.None) }
+    for oi in 0..inner_res.occurrences.len() {
+        if inner_res.occurrences[oi] is .Some(occ) {
+            occurrences[oi + inner_start] = .Some(light_cljs.js_syntax.Occurrence {
+                declaration: occ.declaration
+                scope: occ.scope + 1
+                shorthand: occ.shorthand
+            })
+        }
+    }
+    let statements: Vec<light_cljs.js_syntax.StatementRange> = Vec.with_capacity(inner_res.statements.len())
+    for si in 0..inner_res.statements.len() {
+        let st = inner_res.statements[si]
+        statements.push(light_cljs.js_syntax.StatementRange {
+            keyword: st.keyword + inner_start
+            semi: st.semi + inner_start
+        })
+    }
+    let parameter_expressions: Vec<u64> = Vec.with_capacity(inner_res.parameter_expressions.len())
+    for pe in inner_res.parameter_expressions {
+        parameter_expressions.push(pe + 1)
+    }
+    light_cljs.js_syntax.Resolution {
+        parents
+        declarations
+        occurrences
+        statements
+        parameter_expressions
+    }
+}
+
 priv fn lex_program(
     source: str
     has_rt: bool
@@ -2134,7 +2230,7 @@ priv fn lex_program(
     if tokens.len() >= 0xFFFFFFFF { return .None }
     let part = light_cljs.js_syntax.partners(source, tokens.view_of())
     let (in_raw, comments) = raw_tokens(source, tokens.view_of(), part.view_of(), raw, has_rt, rt_range)?
-    let res_try = try light_cljs.js_syntax.resolve(source, tokens.view_of())
+    let res_try = try resolve_unwrapping_iife(source, tokens.view_of(), part.view_of())
     let (locals, joins) = match res_try {
         .Ok(res) => {
             let loc = Locals.build(source, tokens.view_of(), in_raw.view_of(), res, eligible, { w => w.clone() })

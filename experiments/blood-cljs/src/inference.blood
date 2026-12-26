@@ -512,7 +512,7 @@ priv fn build_ctx_and_state_with_slots(
     let has_js_arguments = false
 
     if slots.count > 1 && e_len >= 8192 {
-        let num_s = light_cljs.scheduler.slice_count(slots, e_len, 2048, 12)
+        let num_s = light_cljs.scheduler.slice_count(slots, e_len, 2048, 20)
         let chunk = (e_len + num_s - 1) / num_s
         let actual = (e_len + chunk - 1) / chunk
         let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -1939,7 +1939,6 @@ priv fn walk_expr_call(
 }
 
 @inline(never)
-@overflow(wrap)
 priv fn walk_expr_if(
     prog: light_cljs.ir.Program,
     facts: light_cljs.program_facts.ProgramFacts,
@@ -2727,7 +2726,7 @@ priv fn solve_once_with_slots(
     let r1_local_read_stamp: Vec<u32> = []
 
     if slots.count > 1 && e_len >= 32768 && form_count >= 128 {
-        let num_s = light_cljs.scheduler.slice_count(slots, form_count, 32, 8)
+        let num_s = light_cljs.scheduler.slice_count(slots, form_count, 32, 10)
         let chunk = (form_count + num_s - 1) / num_s
         let actual = (form_count + chunk - 1) / chunk
         let r1_outs = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
