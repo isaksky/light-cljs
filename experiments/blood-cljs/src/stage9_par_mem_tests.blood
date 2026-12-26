@@ -112,7 +112,8 @@ test "stage9 stats counters populated for j1 and j4 and formatted in report" {
         assert c1.stats.deferred_units.macro_free > 0
         assert c1.stats.deferred_units_ns > 0
         assert c1.stats.peak_macro_nodes > 0
-        assert c1.stats.total_macro_calls > 2
+        // `base_macro_fixture()` expands `wrap` twice; core forms (`defn`, `let`, `defmulti`) now lower directly without invoking macros.
+        assert c1.stats.total_macro_calls >= 2
         assert c1.stats.parsed_trees.bytes > 0
         assert c1.stats.parsed_trees.files > 0
         assert c1.stats.queued_ir.bytes > 0

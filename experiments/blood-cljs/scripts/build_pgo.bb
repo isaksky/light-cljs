@@ -103,7 +103,7 @@
       :else [])))
 
 (defn ensure-gen-project! [preferred-path fallback-dir lines label]
-  (if (fs/regular-file? (fs/path preferred-path "light-cljs.edn"))
+  (if (and preferred-path (fs/regular-file? (fs/path preferred-path "light-cljs.edn")))
     (fs/path preferred-path)
     (do
       (when (fs/exists? fallback-dir) (fs/delete-tree fallback-dir))
@@ -139,7 +139,7 @@
                "-o" (str gen-bin))
 
           ;; 1. Generated 50k (j=1 and j=<jobs>)
-          (let [proj50 (ensure-gen-project! "/tmp/track3_50k" (fs/path tmp "proj50") "50k" "50k")]
+          (let [proj50 (ensure-gen-project! (System/getenv "PGO_50K_DIR") (fs/path tmp "proj50") "50k" "50k")]
             (sh! {:dir proj50 :env train-env :label "Train: 50k (j=1)"}
                  (str gen-bin) "release" "bench" "--jobs" "1" "--no-cache"
                  "--out-dir" (str (fs/path tmp "out50_j1")))
@@ -149,7 +149,7 @@
 
           ;; 2. Generated 200k cold + 1-file incremental (on a temp copy)
           (when-not skip-200k
-            (let [proj200 (ensure-gen-project! "/tmp/track3_200k" (fs/path tmp "proj200") "200k" "200k")
+            (let [proj200 (ensure-gen-project! (System/getenv "PGO_200K_DIR") (fs/path tmp "proj200") "200k" "200k")
                   inc-proj (fs/path tmp "inc_proj")
                   inc-cache (fs/path tmp "inc_cache")]
               (sh! {:dir proj200 :env train-env :label (str "Train: 200k cold (j=" jobs ")")}
