@@ -154,6 +154,8 @@ pub struct DevSessionOptions {
     pub policy: light_cljs.eval_compiler.NamePolicy
     pub configuration: light_cljs.build_config.BuildConfiguration
     pub opaque_packages: bool
+    pub data_readers: Vec<(light_cljs.compiler_data.Name, str)>
+    pub default_data_reader: Option<str>
 }
 
 pub fn DevSessionOptions.default_options() -> DevSessionOptions {
@@ -168,6 +170,8 @@ pub fn DevSessionOptions.default_options() -> DevSessionOptions {
         policy: light_cljs.eval_compiler.NamePolicy.default_policy()
         configuration: light_cljs.build_config.BuildConfiguration.new()
         opaque_packages: false
+        data_readers: []
+        default_data_reader: .None
     }
 }
 
@@ -449,6 +453,12 @@ pub fn DevSession.new(move opts: DevSessionOptions) -> DevSession {
     for i in 0..opts.aliases.len() {
         compiler.set_alias(opts.aliases[i].0, opts.aliases[i].1)
     }
+    for i in 0..opts.data_readers.len() {
+        let _ = compiler.register_compiler_data_reader(opts.data_readers[i].0, opts.data_readers[i].1)
+    }
+    if opts.default_data_reader is .Some(dr_src) {
+        let _ = compiler.register_compiler_default_data_reader(dr_src)
+    }
     let provider: Option<light_cljs.source_provider.FileSourceProvider> = if opts.has_provider || !opts.roots.is_empty() {
         .Some(light_cljs.source_provider.FileSourceProvider.new(move opts.roots))
     } else {
@@ -688,6 +698,16 @@ priv fn DevSession.unbind_unit(
     }
 }
 
+pub fn DevSession.install_macro_units(
+    mut s: DevSession
+    units: [(str, str, str, u64, u64)]
+) {
+    for i in 0..units.len() {
+        let (k, u, sp, s0, s1) = units[i]
+        s.compiler.state.macro_host.register_cached_macro(k, u, sp, s0, s1)
+    }
+}
+
 pub fn DevSession.install_compiled(
     mut s: DevSession
     prog: light_cljs.ir.Program
@@ -772,6 +792,10 @@ pub fn DevSession.check_source(s: DevSession, src: light_cljs.source_provider.So
     .Ok(())
 }
 
+pub fn DevSession.take_observation_log(mut s: DevSession) -> light_cljs.dependency_manifest.ObservationLog {
+    s.compiler.take_observation_log()
+}
+
 pub fn DevSession.next_form(
     mut s: DevSession
     src: light_cljs.source_provider.SourceInput
@@ -779,6 +803,23 @@ pub fn DevSession.next_form(
 ) -> Result<Option<light_cljs.eval_compiler.ReadFormResult>, light_cljs.eval_compiler.EvalDiagnostic> {
     let wm = s.compiler.options.warning_mode
     s.compiler.next_form_with_warnings(src, mut cursor, wm)
+}
+
+pub fn DevSession.next_form_io(
+    mut s: DevSession
+    src: light_cljs.source_provider.SourceInput
+    mut cursor: u64
+) -> Result<Option<light_cljs.eval_compiler.ReadFormResult>, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    let wm = s.compiler.options.warning_mode
+    match s.provider {
+        .Some(p) => {
+            let p_copy = p.clone_provider()
+            provide { light_cljs.source_provider.FileResourceIo(p_copy) } {
+                s.compiler.next_form_with_warnings_io(src, mut cursor, wm)
+            }
+        }
+        .None => s.compiler.next_form_with_warnings(src, mut cursor, wm)
+    }
 }
 
 pub fn DevSession.read_form(
@@ -923,11 +964,39 @@ priv fn DevSession.analyze_one(
     mut s: DevSession
     read: light_cljs.eval_compiler.ReadFormResult
 ) -> Result<(Unit, light_cljs.ir.Program, Vec<ChangedReg>, Vec<(str, str)>, Vec<(str, str)>), light_cljs.eval_compiler.EvalDiagnostic> {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        s.analyze_one_with_io(read)
+    }
+}
+
+priv fn DevSession.analyze_one_io(
+    mut s: DevSession
+    read: light_cljs.eval_compiler.ReadFormResult
+) -> Result<(Unit, light_cljs.ir.Program, Vec<ChangedReg>, Vec<(str, str)>, Vec<(str, str)>), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    match s.provider {
+        .Some(p) => {
+            let p_copy = p.clone_provider()
+            provide { light_cljs.source_provider.FileResourceIo(p_copy) } {
+                s.analyze_one_with_io(read)
+            }
+        }
+        .None => {
+            provide { light_cljs.build_services.ResourceIo.Absent } {
+                s.analyze_one_with_io(read)
+            }
+        }
+    }
+}
+
+priv fn DevSession.analyze_one_with_io(
+    mut s: DevSession
+    read: light_cljs.eval_compiler.ReadFormResult
+) -> Result<(Unit, light_cljs.ir.Program, Vec<ChangedReg>, Vec<(str, str)>, Vec<(str, str)>), light_cljs.eval_compiler.EvalDiagnostic> needs { light_cljs.build_services.ResourceIo } {
     let f_name = read.file_name.clone()
     let f_text = read.source_text.clone()
     let sp_start = read.span_start
     let sp_end = read.span_end
-    let prog = s.compiler.analyze_form(read)?
+    let prog = s.compiler.analyze_form_io(read)?
     let defined = s.compiler.take_last_defined()
     let defined_macros = s.compiler.take_last_defined_macros()
     if !s.compiler.in_file_load() && !defined.is_empty() {
@@ -1055,7 +1124,7 @@ priv fn DevSession.run_file_into(
     let cursor: u64 = 0
     let result: Result<(), light_cljs.eval_compiler.EvalDiagnostic> = .Ok(())
     loop {
-        let next = match s.next_form(src, mut cursor) {
+        let next = match s.next_form_io(src, mut cursor) {
             .Ok(.Some(r)) => move r
             .Ok(.None) => break
             .Err(e) => {
@@ -1163,7 +1232,7 @@ priv fn DevSession.compile_form_into(
         }
         return s.drain_lazy(mut actions)
     }
-    let (unit, prog, regs, defined, defined_macros) = s.analyze_one(analysis_read)?
+    let (unit, prog, regs, defined, defined_macros) = s.analyze_one_io(analysis_read)?
     if s.loading.is_empty() && s.has_provisional {
         for i in 0..defined.len() {
             if defined[i].0 == s.provisional_ns {

@@ -72,12 +72,23 @@ pub struct MacroHost {
     pending_macros: Map<str, str>
     pending_macro_gsp: Map<str, Vec<u8>>
     uses_classify: bool
+    uses_build_services: bool
     uses_ns_reg: bool
     synced_ns_reg_ns: u64
     synced_ns_reg_globals: u64
     has_macro_redef: bool
     pub side_effect_exprs: Set<u64>
     config_entries: Map<str, str>
+    prog_kinds_map: Map<str, str>
+    build_ctx: light_cljs.build_services.BuildContext
+    obs_log: light_cljs.dependency_manifest.ObservationLog
+    analyzing_ns: str
+    in_macro_expansion: bool
+    data_reader_units: Map<light_cljs.compiler_data.Name, str>
+    default_data_reader_unit: Option<str>
+    pending_data_readers: Map<str, str>
+    default_data_reader_pending: bool
+    data_reader_version: u64
     core_kinds_oid: u32
     prog_kinds_oid: u32
     config_map_oid: u32
@@ -86,10 +97,12 @@ pub struct MacroHost {
     invoke_fn: bbp.vm.value.Value
     set_env_base_fn: bbp.vm.value.Value
     invoke_fast_fn: bbp.vm.value.Value
+    invoke_data_reader_fn: bbp.vm.value.Value
     err_fmt_fn: bbp.vm.value.Value
     cached_env_ns: str
     cached_env_sig: u64
     macros_oid: u32
+    data_readers_oid: u32
     handles_gc_gen: u64
     synced_defs: Map<str, u64>
     pending_units: Vec<(str, bool)>
@@ -123,12 +136,23 @@ pub fn MacroHost.new() -> MacroHost {
         pending_macros: Map.new()
         pending_macro_gsp: Map.new()
         uses_classify: false
+        uses_build_services: false
         uses_ns_reg: false
         synced_ns_reg_ns: 0
         synced_ns_reg_globals: 0
         has_macro_redef: false
         side_effect_exprs: Set.new()
         config_entries: Map.new()
+        prog_kinds_map: Map.new()
+        build_ctx: light_cljs.build_services.BuildContext.new(.Absent, light_cljs.build_config.BuildConfiguration.new())
+        obs_log: light_cljs.dependency_manifest.ObservationLog.empty()
+        analyzing_ns: ""
+        in_macro_expansion: false
+        data_reader_units: Map.new()
+        default_data_reader_unit: .None
+        pending_data_readers: Map.new()
+        default_data_reader_pending: false
+        data_reader_version: 0
         core_kinds_oid: 0
         prog_kinds_oid: 0
         config_map_oid: 0
@@ -137,10 +161,12 @@ pub fn MacroHost.new() -> MacroHost {
         invoke_fn: bbp.vm.value.js_undefined()
         set_env_base_fn: bbp.vm.value.js_undefined()
         invoke_fast_fn: bbp.vm.value.js_undefined()
+        invoke_data_reader_fn: bbp.vm.value.js_undefined()
         err_fmt_fn: bbp.vm.value.js_undefined()
         cached_env_ns: ""
         cached_env_sig: 0
         macros_oid: 0
+        data_readers_oid: 0
         handles_gc_gen: 0
         synced_defs: Map.new()
         pending_units: []
@@ -167,8 +193,11 @@ priv fn MacroHost.rebind_handles(mut mh: MacroHost) {
     mh.invoke_fn = mh.vm.heap.get_prop(mh_v, "invoke")
     mh.set_env_base_fn = mh.vm.heap.get_prop(mh_v, "setEnvBase")
     mh.invoke_fast_fn = mh.vm.heap.get_prop(mh_v, "invokeFast")
+    mh.invoke_data_reader_fn = mh.vm.heap.get_prop(mh_v, "invokeDataReader")
     mh.err_fmt_fn = mh.vm.heap.get_prop(mh_v, "formatErr")
     mh.macros_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "macros"))
+    let dr_v = mh.vm.heap.get_prop(mh_v, "dataReaders")
+    mh.data_readers_oid = if bbp.vm.value.is_object(dr_v) { bbp.vm.value.id(dr_v) } else { 0 }
     mh.core_kinds_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "coreKinds"))
     mh.prog_kinds_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "progKinds"))
     mh.config_map_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "configMap"))
@@ -301,6 +330,8 @@ pub fn MacroHost.ensure_base_bbps(mut mh: MacroHost) -> Result<Vec<u8>, str> {
 
 pub fn MacroHost.set_config(mut mh: MacroHost, k: str, v: str) {
     mh.config_entries.insert(k.clone(), v.clone())
+    mh.build_ctx.set_config_entry(k, v)
+    mh.uses_build_services = true
     if mh.record_deltas {
         mh.delta_log.push(.SetConfig { key: k.clone(), val: v.clone() })
     }
@@ -312,6 +343,61 @@ pub fn MacroHost.set_config(mut mh: MacroHost, k: str, v: str) {
     }
 }
 
+pub fn MacroHost.set_build_configuration(mut mh: MacroHost, cfg: light_cljs.build_config.BuildConfiguration) {
+    let es = cfg.entries_view()
+    for i in 0..es.len() {
+        mh.set_config(es[i].0, es[i].1)
+    }
+    mh.obs_log.configuration = .Some(cfg.fingerprint())
+}
+
+pub fn MacroHost.set_analyzing_site(mut mh: MacroHost, index: u64, ns_name: str, file: Option<str>) {
+    mh.build_ctx.analyze(index, ns_name, file)
+    mh.obs_log.window = index.to_u32()
+    mh.analyzing_ns = ns_name.clone()
+}
+
+pub fn MacroHost.register_source_site(mut mh: MacroHost, index: u64, ns_name: str, file: Option<str>) {
+    mh.build_ctx.register_source(index, ns_name, file)
+}
+
+pub fn MacroHost.clone_build_ctx(mh: MacroHost) -> light_cljs.build_services.BuildContext {
+    mh.build_ctx.clone_ctx()
+}
+
+pub fn MacroHost.set_build_ctx(mut mh: MacroHost, move ctx: light_cljs.build_services.BuildContext) {
+    mh.build_ctx = move ctx
+}
+
+pub fn MacroHost.take_observation_log(mut mh: MacroHost) -> light_cljs.dependency_manifest.ObservationLog {
+    let cfg = mh.obs_log.configuration
+    let win = mh.obs_log.window
+    let out = std.mem.replace(mut mh.obs_log, light_cljs.dependency_manifest.ObservationLog.empty())
+    mh.obs_log.configuration = cfg
+    mh.obs_log.window = win
+    move out
+}
+
+pub fn MacroHost.clone_observation_log(mh: MacroHost) -> light_cljs.dependency_manifest.ObservationLog {
+    mh.obs_log.clone_log()
+}
+
+pub fn MacroHost.merge_observation_log(mut mh: MacroHost, src: light_cljs.dependency_manifest.ObservationLog) {
+    mh.obs_log.merge_from(src)
+}
+
+pub fn MacroHost.is_fn_var(mh: MacroHost, key: str) -> bool {
+    match mh.prog_kinds_map.get_view(key) {
+        .Some(v) => v == "fn-var"
+        .None => false
+    }
+}
+
+pub fn MacroHost.set_runtime_var_kind(mut mh: MacroHost, key: str, is_fn: bool) {
+    let kind: str = if is_fn { "fn-var" } else { "var" }
+    set_prog_kind(mut mh, key, kind)
+}
+
 pub fn MacroHost.set_base_bbps(mut mh: MacroHost, bytes: [u8]) {
     let copy: Vec<u8> = Vec.with_capacity(bytes.len())
     for b in bytes { copy.push(b) }
@@ -320,6 +406,7 @@ pub fn MacroHost.set_base_bbps(mut mh: MacroHost, bytes: [u8]) {
 
 pub fn MacroHost.set_resource(mut mh: MacroHost, path: str, content: str) {
     mh.resource_files.insert(path.clone(), content.clone())
+    mh.uses_build_services = true
     if mh.record_deltas {
         mh.delta_log.push(.SetResource { path: path.clone(), content: content.clone() })
     }
@@ -335,14 +422,21 @@ pub fn MacroHost.set_resource(mut mh: MacroHost, path: str, content: str) {
 
 priv fn expr_is_function(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
     let cur = id
-    loop {
+    for _ in 0..32 {
         if cur.index >= prog.exprs.len() { return false }
         match prog.exprs[cur.index].kind {
             .WithMeta { value, .. } => { cur = value }
+            .Let { body, .. } => { cur = body }
+            .LetFn { body, .. } => { cur = body }
+            .Do(items) => {
+                if items.is_empty() { return false }
+                cur = items[items.len() - 1]
+            }
             .Fn { .. } => return true
             _ => return false
         }
     }
+    false
 }
 
 priv fn is_ready_side_effect(prog: light_cljs.ir.Program, ei: u64) -> bool {
@@ -401,6 +495,7 @@ priv fn record_do_kinds(mut mh: MacroHost, prog: light_cljs.ir.Program, ei: u64)
 }
 
 priv fn set_prog_kind(mut mh: MacroHost, key: str, kind: str) {
+    mh.prog_kinds_map.insert(key.clone(), kind.clone())
     if mh.booted {
         mh.ensure_handles()
         let sv = mh.vm.heap.intern_str(kind)
@@ -457,7 +552,7 @@ pub fn MacroHost.queue_program_defs(
     }
 }
 
-priv fn MacroHost.flush_pending_units(mut mh: MacroHost) -> Result<(), str> {
+priv fn MacroHost.flush_pending_units_io(mut mh: MacroHost) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
     if mh.pending_units.is_empty() {
         return .Ok(())
     }
@@ -465,7 +560,7 @@ priv fn MacroHost.flush_pending_units(mut mh: MacroHost) -> Result<(), str> {
     let units = std.mem.replace(mut mh.pending_units, [])
     for i in 0..units.len() {
         let (unit, logged) = units[i]
-        let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+        let res = mh.eval_unit_script_io("globalThis.__lightMacroHost.initDepth++; try { ($unit)(globalThis.__lightRt); } finally { globalThis.__lightMacroHost.initDepth--; } null;")
         if res.status != .Returned {
             return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
         }
@@ -474,6 +569,12 @@ priv fn MacroHost.flush_pending_units(mut mh: MacroHost) -> Result<(), str> {
         }
     }
     .Ok(())
+}
+
+priv fn MacroHost.flush_pending_units(mut mh: MacroHost) -> Result<(), str> {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        mh.flush_pending_units_io()
+    }
 }
 
 pub fn MacroHost.uses_classify(mh: MacroHost) -> bool {
@@ -545,9 +646,10 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
         }
         return .Err(move msg)
     }
+    bbp.vm.eval_core.install_host_call_builtin(mut vm.heap)
     let bridge_b = std.bytes.Bytes.new()
     bridge_b.push_str(r"const r = globalThis.__lightRt; ")
-    bridge_b.push_str(r"const mh = { macros: Object.create(null), configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), envBase: null, emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return') }; ")
+    bridge_b.push_str(r"const mh = { macros: Object.create(null), dataReaders: Object.create(null), defaultDataReader: null, initDepth: 0, readerMode: false, configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), envBase: null, emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return') }; ")
     bridge_b.push_str(r"mh.mapFrom = function(a) { const n = a.length, o = new Array(n); for (let i = 0; i < n; i++) o[i] = mh.fromDesc(a[i]); return o; }; ")
     bridge_b.push_str(r"mh.mapFromInPlace = function(a) { for (let i = 0, n = a.length; i < n; i++) a[i] = mh.fromDesc(a[i]); return a; }; ")
     bridge_b.push_str(r"mh.mapTo = function(a, d) { const n = a.length, o = new Array(n); for (let i = 0; i < n; i++) o[i] = mh.toDesc(a[i], d); return o; }; ")
@@ -629,24 +731,20 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"const out = f.apply(null, args); ")
     bridge_b.push_str(r"return mh.toDesc(out, 0); ")
     bridge_b.push_str(r"} finally { mh.ids.clear(); } }; ")
+    bridge_b.push_str(r"mh.invokeDataReader = function(tagKey, valDesc, isDefault, tagSymDesc) { ")
+    bridge_b.push_str(r"const f = isDefault ? mh.defaultDataReader : mh.dataReaders[tagKey]; ")
+    bridge_b.push_str(r"if (!f) throw new Error('missing data reader: ' + tagKey); ")
+    bridge_b.push_str(r"const prev = mh.readerMode; mh.readerMode = true; mh.ids.clear(); ")
+    bridge_b.push_str(r"try { ")
+    bridge_b.push_str(r"const val = mh.fromDesc(valDesc); ")
+    bridge_b.push_str(r"const out = isDefault ? f(mh.fromDesc(tagSymDesc), val) : f(val); ")
+    bridge_b.push_str(r"return mh.toDesc(out, 0); ")
+    bridge_b.push_str(r"} finally { mh.readerMode = prev; mh.ids.clear(); } }; ")
     bridge_b.push_str(r"mh.formatErr = function(e) { return (r.compilerExceptionMessage && r.compilerExceptionMessage(e)) || String(e); }; ")
     bridge_b.push_str(r"globalThis.__lightMacroHost = mh; ")
-    bridge_b.push_str(r"globalThis.lightCljsBuild = Object.freeze({ ")
-    bridge_b.push_str(r"config: function(k) { return Object.prototype.hasOwnProperty.call(mh.configMap, k) ? mh.configMap[k] : null; }, ")
-    bridge_b.push_str(r"dependOn: function(v) { return null; }, ")
-    bridge_b.push_str(r"dependResource: function(p) { return null; }, ")
-    bridge_b.push_str(r"dependNamespace: function(n) { return null; }, ")
-    bridge_b.push_str(r"dependProvider: function(t, f) { return null; }, ")
-    bridge_b.push_str(r"classify: function(target) { ")
-    bridge_b.push_str(r"const slash = target.indexOf('/'); ")
-    bridge_b.push_str(r"if (slash <= 0 || slash === target.length - 1) throw new Error('light.build/classify: expected a qualified name, got ' + target); ")
-    bridge_b.push_str(r"const ns = target.slice(0, slash); const nm = target.slice(slash + 1); ")
-    bridge_b.push_str(r"if (ns === 'cljs.core' || ns === 'clojure.core') { return Object.prototype.hasOwnProperty.call(mh.coreKinds, nm) ? mh.coreKinds[nm] : 'unresolved'; } ")
-    bridge_b.push_str(r"if (Object.prototype.hasOwnProperty.call(mh.macros, target)) return 'macro'; ")
-    bridge_b.push_str(r"if (Object.prototype.hasOwnProperty.call(mh.progKinds, target)) return mh.progKinds[target]; ")
-    bridge_b.push_str(r"return 'unresolved'; }, ")
-    bridge_b.push_str(r"resource: function(p) { if (Object.prototype.hasOwnProperty.call(mh.resources, p)) return mh.resources[p]; throw new Error('light.build/resource: unavailable for ' + p); }, ")
-    bridge_b.push_str(r"optionalResource: function(p) { return Object.prototype.hasOwnProperty.call(mh.resources, p) ? mh.resources[p] : null; } }); null;")
+    bridge_b.push_str(r"globalThis.lightCljsBuild = (")
+    bridge_b.push_str(light_cljs.build_services.BUILD_OBJECT)
+    bridge_b.push_str(r")(req => __bbpHostCall(req), () => mh.readerMode ? 'r\u0000' : (mh.initDepth > 0 ? 'i\u0000' : 'e\u0000')); null;")
     let bridge_js = bridge_b.to_str() ?? "null;"
     let r1 = vm.eval_script(bridge_js, MACRO_STEP_LIMIT)
     if r1.status != .Returned {
@@ -772,6 +870,16 @@ pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapsho
     mh.pending_macro_gsp.clear()
     mh.side_effect_exprs.clear()
     mh.config_entries.clear()
+    mh.prog_kinds_map.clear()
+    mh.build_ctx = light_cljs.build_services.BuildContext.new(.Absent, light_cljs.build_config.BuildConfiguration.new())
+    mh.obs_log = light_cljs.dependency_manifest.ObservationLog.empty()
+    mh.analyzing_ns = ""
+    mh.in_macro_expansion = false
+    mh.data_reader_units.clear()
+    mh.default_data_reader_unit = .None
+    mh.pending_data_readers.clear()
+    mh.default_data_reader_pending = false
+    mh.data_reader_version = 0
     mh.synced_defs.clear()
     mh.pending_units.clear()
     mh.pending_prog_kinds.clear()
@@ -781,6 +889,7 @@ pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapsho
     mh.macro_dep_ns.clear()
     mh.resource_files.clear()
     mh.uses_classify = false
+    mh.uses_build_services = false
     mh.uses_ns_reg = false
     mh.synced_ns_reg_ns = 0
     mh.synced_ns_reg_globals = 0
@@ -820,8 +929,8 @@ priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.F
 
 pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v6", rt_src, "bridge-v6")
-    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v6", key))
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v7", rt_src, "bridge-v7")
+    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v7", key))
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             if !bytes.is_empty() {
@@ -847,8 +956,8 @@ pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs {
 
 pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v6", rt_src, "bridge-v6")
-    if bbp.vm.runtime_cache.load_cached_image("mh-v6", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v7", rt_src, "bridge-v7")
+    if bbp.vm.runtime_cache.load_cached_image("mh-v7", key) is .Some(bytes) {
         if MacroHost.from_bbps_bytes(bytes) is .Ok(mh) {
             return .Ok(move mh)
         }
@@ -857,7 +966,7 @@ pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, st
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
         let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v6", key, img)
+        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v7", key, img)
     }
     .Ok(finalize_macro_host(move vm))
 }
@@ -908,6 +1017,31 @@ pub fn MacroHost.fork_worker(mh: MacroHost) -> Result<MacroHost, str> {
         }
     }
     child.uses_classify = mh.uses_classify
+    child.uses_build_services = mh.uses_build_services
+    child.build_ctx = mh.build_ctx.clone_ctx()
+    child.obs_log = mh.obs_log.clone_log()
+    child.analyzing_ns = mh.analyzing_ns.clone()
+    let pkkeys = mh.prog_kinds_map.keys_view()
+    for i in 0..pkkeys.len() {
+        let k = pkkeys[i]
+        if mh.prog_kinds_map.get_view(k) is .Some(v) { child.prog_kinds_map.insert(k.clone(), v.to_owned()) }
+    }
+    let drkeys = mh.data_reader_units.keys_view()
+    for i in 0..drkeys.len() {
+        let k = drkeys[i]
+        if mh.data_reader_units.get_view(k) is .Some(v) {
+            child.data_reader_units.insert(k.clone(), v.to_owned())
+            child.pending_data_readers.insert(name_key_str(k), v.to_owned())
+        }
+    }
+    child.default_data_reader_unit = match mh.default_data_reader_unit {
+        .Some(u) => {
+            child.default_data_reader_pending = true
+            .Some(u.clone())
+        }
+        .None => .None
+    }
+    child.data_reader_version = mh.data_reader_version
     child.uses_ns_reg = mh.uses_ns_reg
     child.synced_ns_reg_ns = mh.synced_ns_reg_ns
     child.synced_ns_reg_globals = mh.synced_ns_reg_globals
@@ -1393,8 +1527,356 @@ priv fn MacroHost.sync_ns_registration(
     .Ok(())
 }
 
+priv fn name_key_str(n: light_cljs.compiler_data.Name) -> str {
+    let nm = light_cljs.compiler_data.utf16_to_utf8_lossy(n.name)
+    match n.ns {
+        .Some(ns_u) => "${light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u)}/$nm"
+        .None => move nm
+    }
+}
+
+priv fn core_kind_name(bname: str) -> str {
+    let provided = light_cljs.core_fn_id.CoreFnId.resolve(bname).is_some()
+    let is_fn = provided && match light_cljs.core_tables.core_metadata(bname) {
+        .Some(m) => m.contains(":arglists ([")
+        .None => false
+    }
+    if is_fn { return "fn-var" }
+    let is_mac = light_cljs.compiler_names.core_macro(bname)
+        || light_cljs.compiler_names.is_declaration_macro(bname)
+        || light_cljs.compiler_names.is_definition_macro("cljs.core", bname)
+    if is_mac { return "macro" }
+    if provided { return "var" }
+    "unresolved"
+}
+
+priv fn split_req_5(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..bs.len() {
+        if out.len() >= 4 { break }
+        if bs[i] == 0 {
+            out.push((try std.text.from_utf8_slice(bs[start..i])).ok() ?? "")
+            start = i + 1
+        }
+    }
+    out.push((try std.text.from_utf8_slice(bs[start..bs.len()])).ok() ?? "")
+    out
+}
+
+priv struct BuildBridgeState {
+    ctx: light_cljs.build_services.BuildContext
+    log: Option<light_cljs.dependency_manifest.ObservationLog>
+    preloaded_resources: Map<str, str>
+    macros: Set<str>
+    prog_kinds: Map<str, str>
+    analyzing_ns: str
+    in_macro_expansion: bool
+}
+
+priv fn BuildBridgeState.empty() -> BuildBridgeState {
+    BuildBridgeState {
+        ctx: light_cljs.build_services.BuildContext.inactive()
+        log: .None
+        preloaded_resources: Map.new()
+        macros: Set.new()
+        prog_kinds: Map.new()
+        analyzing_ns: ""
+        in_macro_expansion: false
+    }
+}
+
+priv fn classify_in_bridge(mut st: BuildBridgeState, target: str) -> Result<str, str> {
+    let bs: [u8] = target
+    let slash: Option<u64> = for i in 0..bs.len() {
+        if bs[i] == '/' { break .Some(i) }
+    } else { .None }
+    let .Some(pos) = slash else {
+        return .Err("light.build/classify: expected a qualified name, got $target")
+    }
+    if pos == 0 || pos + 1 >= bs.len() {
+        return .Err("light.build/classify: expected a qualified name, got $target")
+    }
+    if !st.in_macro_expansion {
+        return .Err("light.build/classify is only available while a macro expands: call it from a macro or the helper code it runs")
+    }
+    let ns_part = target[0..pos].clone()
+    let nm_part = target[(pos + 1)..target.len()].clone()
+    if ns_part == "cljs.core" || ns_part == "clojure.core" {
+        return .Ok(core_kind_name(nm_part))
+    }
+    let kind: str = if st.macros.contains(target) {
+        "macro"
+    } else if st.prog_kinds.get_view(target) is .Some(pk) {
+        pk.to_owned()
+    } else {
+        "unresolved"
+    }
+    if !st.analyzing_ns.is_empty() && ns_part != st.analyzing_ns {
+        match std.mem.replace(mut st.log, .None) {
+            .Some(l) => {
+                l.named_ns(ns_part, light_cljs.dependency_manifest.EdgeKinds.observed())
+                st.log = .Some(move l)
+            }
+            .None => ()
+        }
+    }
+    .Ok(move kind)
+}
+
+priv fn serve_bridge_with_prefetched(
+    mut st: BuildBridgeState,
+    io_supply: light_cljs.build_services.ResourceSupply,
+    req: str,
+    move prefetched: Option<light_cljs.build_services.ResourceAnswer>,
+    pdir_opt: Option<str>
+) -> str {
+    if light_cljs.build_services.serve_local(req, { target => classify_in_bridge(mut st, target) }) is .Some(ans) {
+        return ans
+    }
+    st.ctx.set_resources(io_supply)
+    let empty_a: [u32; 0] = []
+    light_cljs.build_services.serve_request(
+        st.ctx,
+        mut st.log,
+        req,
+        { _u => .None },
+        empty_a,
+        { _p =>
+            match std.mem.replace(mut prefetched, .None) {
+                .Some(a) => move a
+                .None => light_cljs.build_services.ResourceAnswer { outcome: .NotFound, candidates: [] }
+            }
+        },
+        { _f =>
+            match pdir_opt {
+                .Some(d) => .Some(d.clone())
+                .None => .None
+            }
+        },
+        { _t => .Err("unexpected classify") }
+    )
+}
+
+priv fn serve_bridge_preloaded(mut st: BuildBridgeState, req: str) -> str {
+    if light_cljs.build_services.serve_local(req, { target => classify_in_bridge(mut st, target) }) is .Some(ans) {
+        return ans
+    }
+    if !st.preloaded_resources.is_empty() {
+        st.ctx.set_resources(.Stable)
+    } else {
+        st.ctx.set_resources(.Absent)
+    }
+    let log = std.mem.replace(mut st.log, .None)
+    let empty_a: [u32; 0] = []
+    let ans = light_cljs.build_services.serve_request(
+        st.ctx,
+        mut log,
+        req,
+        { _u => .None },
+        empty_a,
+        { p =>
+            match st.preloaded_resources.get_view(p) {
+                .Some(txt) => light_cljs.build_services.ResourceAnswer {
+                    outcome: .Found(light_cljs.build_services.ResourceInput {
+                        file: p.clone()
+                        identity: .Some(p.clone())
+                        text: txt.to_owned()
+                    })
+                    candidates: [light_cljs.dependency_manifest.Candidate { path: p.clone(), present: true }]
+                }
+                .None => light_cljs.build_services.ResourceAnswer {
+                    outcome: .NotFound
+                    candidates: [light_cljs.dependency_manifest.Candidate { path: p.clone(), present: false }]
+                }
+            }
+        },
+        { _f => .None },
+        { _t => .Err("unexpected classify") }
+    )
+    st.log = move log
+    move ans
+}
+
+priv fn serve_bridge_non_resource(mut st: BuildBridgeState, req: str) -> str {
+    if light_cljs.build_services.serve_local(req, { target => classify_in_bridge(mut st, target) }) is .Some(ans) {
+        return ans
+    }
+    let empty_a: [u32; 0] = []
+    light_cljs.build_services.serve_request(
+        st.ctx,
+        mut st.log,
+        req,
+        { _u => .None },
+        empty_a,
+        { _p => light_cljs.build_services.ResourceAnswer { outcome: .NotFound, candidates: [] } },
+        { _f => .None },
+        { _t => .Err("unexpected classify") }
+    )
+}
+
+priv layer BuildHostBridge(
+    state: view std.sync.Shared<std.sync.Mutex<BuildBridgeState>>
+): bbp.vm.eval_core.HostStringBridge needs { light_cljs.build_services.ResourceIo } {
+    fn call(req: str) -> Option<str> {
+        let parts = split_req_5(req)
+        let op: str = if parts.len() >= 3 { parts[2].clone() } else { "" }
+        if op == "resource" || op == "resource?" || op == "depend-resource" {
+            let io_supply = light_cljs.build_services.ResourceIo.supply()
+            if !(io_supply is .Absent) {
+                let initializing = parts.len() >= 1 && parts[0] == "i"
+                let first_arg: str = if parts.len() >= 4 { parts[3].clone() } else { "" }
+                let (site_opt, active) = state.with_mutex { mut st =>
+                    let s_opt: Option<light_cljs.build_services.Site> = if initializing {
+                        .None
+                    } else if st.ctx.window < st.ctx.sources.len() {
+                        match st.ctx.sources[st.ctx.window] {
+                            .Some(s) => .Some(s.clone_site())
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    (move s_opt, st.ctx.active)
+                }
+                let pdir_opt: Option<str> = if active {
+                    match site_opt {
+                        .Some(s) => match s.file {
+                            .Some(f) => light_cljs.build_services.ResourceIo.provider_dir(f)
+                            .None => .None
+                        }
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                let resolved_opt: Option<str> = if active {
+                    let dir_opt: Option<Vec<str>> = match site_opt {
+                        .Some(s) => .Some(light_cljs.build_services.site_directory(s, pdir_opt))
+                        .None => .None
+                    }
+                    match light_cljs.build_services.resolve_path(first_arg, dir_opt) {
+                        .Ok(rp) => .Some(move rp)
+                        .Err(_) => .None
+                    }
+                } else {
+                    .None
+                }
+                let prefetched: Option<light_cljs.build_services.ResourceAnswer> = match resolved_opt {
+                    .Some(rp) => .Some(light_cljs.build_services.ResourceIo.load_resource(rp))
+                    .None => .None
+                }
+                let ans = state.with_mutex { mut st =>
+                    serve_bridge_with_prefetched(mut st, io_supply, req, move prefetched, pdir_opt)
+                }
+                return .Some(move ans)
+            }
+            let ans = state.with_mutex { mut st =>
+                serve_bridge_preloaded(mut st, req)
+            }
+            return .Some(move ans)
+        }
+        let ans = state.with_mutex { mut st =>
+            serve_bridge_non_resource(mut st, req)
+        }
+        .Some(move ans)
+    }
+}
+
+priv fn MacroHost.needs_bridge(mh: MacroHost) -> bool {
+    mh.uses_build_services
+        || mh.uses_classify
+        || !mh.config_entries.is_empty()
+        || !mh.resource_files.is_empty()
+        || !mh.data_reader_units.is_empty()
+        || mh.default_data_reader_unit.is_some()
+}
+
+priv fn MacroHost.take_bridge_state(mut mh: MacroHost) -> std.sync.Shared<std.sync.Mutex<BuildBridgeState>> {
+    let st = BuildBridgeState {
+        ctx: std.mem.replace(mut mh.build_ctx, light_cljs.build_services.BuildContext.inactive())
+        log: .Some(std.mem.replace(mut mh.obs_log, light_cljs.dependency_manifest.ObservationLog.empty()))
+        preloaded_resources: std.mem.replace(mut mh.resource_files, Map.new())
+        macros: std.mem.replace(mut mh.macros, Set.new())
+        prog_kinds: std.mem.replace(mut mh.prog_kinds_map, Map.new())
+        analyzing_ns: std.mem.replace(mut mh.analyzing_ns, "")
+        in_macro_expansion: mh.in_macro_expansion
+    }
+    std.sync.Shared.new_mutex(move st)
+}
+
+priv fn MacroHost.restore_bridge_state(
+    mut mh: MacroHost,
+    move shared: std.sync.Shared<std.sync.Mutex<BuildBridgeState>>
+) {
+    match std.sync.Shared.try_unwrap_mutex(move shared) {
+        .Ok(st) => {
+            mh.build_ctx = move st.ctx
+            mh.obs_log = match move st.log {
+                .Some(l) => move l
+                .None => light_cljs.dependency_manifest.ObservationLog.empty()
+            }
+            mh.resource_files = move st.preloaded_resources
+            mh.macros = move st.macros
+            mh.prog_kinds_map = move st.prog_kinds
+            mh.analyzing_ns = move st.analyzing_ns
+        }
+        .Err(rem) => {
+            std.sync.Shared.release_mutex(move rem)
+        }
+    }
+}
+
+priv fn MacroHost.eval_unit_script_io(mut mh: MacroHost, src: str) -> bbp.vm.eval_core.EvalResult needs { light_cljs.build_services.ResourceIo } {
+    if !mh.needs_bridge() {
+        return mh.vm.eval_script(src, MACRO_STEP_LIMIT)
+    }
+    let shared = mh.take_bridge_state()
+    let res = provide { BuildHostBridge(shared) } {
+        mh.vm.eval_script_bridged(src, MACRO_STEP_LIMIT)
+    }
+    mh.restore_bridge_state(move shared)
+    res
+}
+
+priv fn MacroHost.eval_unit_gsp_io(mut mh: MacroHost, gsp: [u8]) -> bbp.vm.eval_core.EvalResult needs { light_cljs.build_services.ResourceIo } {
+    if !mh.needs_bridge() {
+        return mh.vm.eval_gsp(gsp, MACRO_STEP_LIMIT)
+    }
+    let shared = mh.take_bridge_state()
+    let res = provide { BuildHostBridge(shared) } {
+        mh.vm.eval_gsp_bridged(gsp, MACRO_STEP_LIMIT)
+    }
+    mh.restore_bridge_state(move shared)
+    res
+}
+
+priv fn MacroHost.call_fn_io(
+    mut mh: MacroHost,
+    callee: bbp.vm.value.Value,
+    recv: bbp.vm.value.Value,
+    args: [bbp.vm.value.Value]
+) -> bbp.vm.eval_core.EvalResult needs { light_cljs.build_services.ResourceIo } {
+    if !mh.needs_bridge() {
+        return mh.vm.call_fn(callee, recv, args, MACRO_STEP_LIMIT)
+    }
+    let shared = mh.take_bridge_state()
+    let res = provide { BuildHostBridge(shared) } {
+        mh.vm.call_fn_bridged(callee, recv, args, MACRO_STEP_LIMIT)
+    }
+    mh.restore_bridge_state(move shared)
+    res
+}
+
 pub fn MacroHost.sync_definitions(mut mh: MacroHost, prog: light_cljs.ir.Program) -> Result<(), str> {
-    mh.flush_pending_units()?
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        mh.sync_definitions_io(prog)
+    }
+}
+
+pub fn MacroHost.sync_definitions_io(mut mh: MacroHost, prog: light_cljs.ir.Program) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+    mh.flush_pending_units_io()?
     let .Some(manifest) = mh.manifest else { return .Err("macro host not booted") }
     let .Some(terse) = mh.terse else { return .Err("macro host not booted") }
     if !prog.exprs.is_empty() {
@@ -1462,8 +1944,11 @@ pub fn MacroHost.sync_definitions(mut mh: MacroHost, prog: light_cljs.ir.Program
                     if prev_ei == ei { continue }
                 }
                 let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
+                if !mh.uses_build_services && (unit.contains("lightCljsBuild") || g.ns == "light.build") {
+                    mh.uses_build_services = true
+                }
                 mh.note_unit_ns_reg(unit)
-                let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+                let res = mh.eval_unit_script_io("globalThis.__lightMacroHost.initDepth++; try { ($unit)(globalThis.__lightRt); } finally { globalThis.__lightMacroHost.initDepth--; } null;")
                 if res.status != .Returned {
                     return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
                 }
@@ -1484,8 +1969,11 @@ pub fn MacroHost.sync_definitions(mut mh: MacroHost, prog: light_cljs.ir.Program
                 let key = "__top__:$ei"
                 if mh.synced_defs.contains(key) { continue }
                 let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: ei })
+                if !mh.uses_build_services && unit.contains("lightCljsBuild") {
+                    mh.uses_build_services = true
+                }
                 mh.note_unit_ns_reg(unit)
-                let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+                let res = mh.eval_unit_script_io("globalThis.__lightMacroHost.initDepth++; try { ($unit)(globalThis.__lightRt); } finally { globalThis.__lightMacroHost.initDepth--; } null;")
                 if res.status != .Returned {
                     return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
                 }
@@ -1505,8 +1993,14 @@ pub fn MacroHost.sync_definitions(mut mh: MacroHost, prog: light_cljs.ir.Program
 }
 
 pub fn MacroHost.sync_definitions_delta(mut mh: MacroHost, prog: light_cljs.ir.Program) -> Result<(), str> {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        mh.sync_definitions_delta_io(prog)
+    }
+}
+
+pub fn MacroHost.sync_definitions_delta_io(mut mh: MacroHost, prog: light_cljs.ir.Program) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
     if mh.booted {
-        return mh.sync_definitions(prog)
+        return mh.sync_definitions_io(prog)
     }
     mh.ensure_emit_assets()
     for i in 0..mh.pending_units.len() {
@@ -1620,30 +2114,30 @@ pub fn MacroHost.sync_definitions_delta(mut mh: MacroHost, prog: light_cljs.ir.P
     .Ok(())
 }
 
-priv fn flush_eval_batch(mut mh: MacroHost, mut batch_units: Vec<str>) -> Result<(), str> {
+priv fn flush_eval_batch_io(mut mh: MacroHost, mut batch_units: Vec<str>) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
     if batch_units.is_empty() { return .Ok(()) }
     let units = std.mem.replace(mut batch_units, [])
     if units.len() == 1 {
         let u = units[0]
         mh.ensure_handles()
-        let res = mh.vm.eval_script("($u)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+        let res = mh.eval_unit_script_io("globalThis.__lightMacroHost.initDepth++; try { ($u)(globalThis.__lightRt); } finally { globalThis.__lightMacroHost.initDepth--; } null;")
         if res.status != .Returned {
             return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
         }
         return .Ok(())
     }
     let b = std.bytes.Bytes.new()
-    b.push_str("(function(){const _r=globalThis.__lightRt;")
+    b.push_str("(function(){const _r=globalThis.__lightRt;globalThis.__lightMacroHost.initDepth++;try{")
     for i in 0..units.len() {
         b.push_str("(")
         b.push_str(units[i])
         b.push_str(")(_r);")
     }
-    b.push_str("})(); null;")
+    b.push_str("}finally{globalThis.__lightMacroHost.initDepth--;}})(); null;")
     let src = b.to_str() ?? ""
     if !src.is_empty() {
         mh.ensure_handles()
-        let br = mh.vm.eval_script(src, MACRO_STEP_LIMIT)
+        let br = mh.eval_unit_script_io(src)
         if br.status == .Returned {
             mh.ensure_handles()
             return .Ok(())
@@ -1652,7 +2146,7 @@ priv fn flush_eval_batch(mut mh: MacroHost, mut batch_units: Vec<str>) -> Result
     for i in 0..units.len() {
         let u = units[i]
         mh.ensure_handles()
-        let res = mh.vm.eval_script("($u)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
+        let res = mh.eval_unit_script_io("globalThis.__lightMacroHost.initDepth++; try { ($u)(globalThis.__lightRt); } finally { globalThis.__lightMacroHost.initDepth--; } null;")
         if res.status != .Returned {
             return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
         }
@@ -1661,6 +2155,12 @@ priv fn flush_eval_batch(mut mh: MacroHost, mut batch_units: Vec<str>) -> Result
 }
 
 pub fn MacroHost.apply_delta_slice(mut mh: MacroHost, ops: [MacroDeltaOp]) -> Result<(), str> {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        mh.apply_delta_slice_io(ops)
+    }
+}
+
+pub fn MacroHost.apply_delta_slice_io(mut mh: MacroHost, ops: [MacroDeltaOp]) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
     if ops.is_empty() { return .Ok(()) }
     mh.ensure_booted()?
     mh.ensure_handles()
@@ -1668,10 +2168,13 @@ pub fn MacroHost.apply_delta_slice(mut mh: MacroHost, ops: [MacroDeltaOp]) -> Re
     for i in 0..ops.len() {
         match ops[i] {
             .EvalUnit { unit_js, gsp } => {
+                if !mh.uses_build_services && unit_js.contains("lightCljsBuild") {
+                    mh.uses_build_services = true
+                }
                 if !gsp.is_empty() {
-                    flush_eval_batch(mut mh, mut batch)?
+                    flush_eval_batch_io(mut mh, mut batch)?
                     mh.ensure_handles()
-                    let res = mh.vm.eval_gsp(gsp.view_of(), MACRO_STEP_LIMIT)
+                    let res = mh.eval_unit_gsp_io(gsp.view_of())
                     if res.status != .Returned {
                         return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
                     }
@@ -1680,26 +2183,33 @@ pub fn MacroHost.apply_delta_slice(mut mh: MacroHost, ops: [MacroDeltaOp]) -> Re
                 }
             }
             .SetConfig { key, val } => {
-                flush_eval_batch(mut mh, mut batch)?
+                flush_eval_batch_io(mut mh, mut batch)?
                 mh.config_entries.insert(key.clone(), val.clone())
+                mh.build_ctx.set_config_entry(key, val)
+                mh.uses_build_services = true
                 let sv = mh.vm.heap.intern_str(val)
                 mh.vm.heap.set_prop_own_flags(mh.config_map_oid.to_u64(), key, sv, true)
             }
             .SetResource { path, content } => {
-                flush_eval_batch(mut mh, mut batch)?
+                flush_eval_batch_io(mut mh, mut batch)?
                 mh.resource_files.insert(path.clone(), content.clone())
+                mh.uses_build_services = true
                 if mh.resources_oid != 0 {
                     let sv = mh.vm.heap.intern_str(content)
                     mh.vm.heap.set_prop_own_flags(mh.resources_oid.to_u64(), path, sv, true)
                 }
             }
             .SetProgKind { key, kind } => {
-                flush_eval_batch(mut mh, mut batch)?
+                flush_eval_batch_io(mut mh, mut batch)?
+                mh.prog_kinds_map.insert(key.clone(), kind.clone())
                 let sv = mh.vm.heap.intern_str(kind)
                 mh.vm.heap.set_prop_own_flags(mh.prog_kinds_oid.to_u64(), key, sv, true)
             }
             .RegisterMacro { key, unit_js, gsp } => {
-                flush_eval_batch(mut mh, mut batch)?
+                flush_eval_batch_io(mut mh, mut batch)?
+                if !mh.uses_build_services && (unit_js.contains("lightCljsBuild") || unit_js.contains("light_build") || unit_js.contains("light$$build")) {
+                    mh.uses_build_services = true
+                }
                 let _ = mh.macros.insert(key.clone())
                 mh.macro_units.insert(key.clone(), unit_js.clone())
                 mh.pending_macros.insert(key.clone(), unit_js.clone())
@@ -1711,16 +2221,16 @@ pub fn MacroHost.apply_delta_slice(mut mh: MacroHost, ops: [MacroDeltaOp]) -> Re
             }
         }
     }
-    flush_eval_batch(mut mh, mut batch)
+    flush_eval_batch_io(mut mh, mut batch)
 }
 
-priv fn MacroHost.ensure_macro_installed(mut mh: MacroHost, key: str) -> Result<(), str> {
+priv fn MacroHost.ensure_macro_installed_io(mut mh: MacroHost, key: str) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
     let gsp_opt = mh.pending_macro_gsp.remove(key)
     if mh.pending_macros.remove(key) is .Some(unit) {
         mh.ensure_handles()
         let res = match gsp_opt {
-            .Some(gsp) if !gsp.is_empty() => mh.vm.eval_gsp(gsp.view_of(), MACRO_STEP_LIMIT)
-            _ => mh.vm.eval_script("($unit)(globalThis.__lightRt);", MACRO_STEP_LIMIT)
+            .Some(gsp) if !gsp.is_empty() => mh.eval_unit_gsp_io(gsp.view_of())
+            _ => mh.eval_unit_script_io("($unit)(globalThis.__lightRt);")
         }
         if res.status != .Returned {
             return .Err(format_vm_err(mut mh, res, "macro registration fault"))
@@ -1787,8 +2297,12 @@ pub fn MacroHost.register_macro_at(
     let .Some(manifest) = mh.manifest else { return .Err("macro host assets unavailable") }
     let .Some(terse) = mh.terse else { return .Err("macro host assets unavailable") }
     let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, fn_expr)
+    if !mh.uses_build_services && (unit.contains("lightCljsBuild") || unit.contains("light.build") || unit.contains("light_build") || unit.contains("light$$build")) {
+        mh.uses_build_services = true
+    }
     if !mh.uses_classify && (unit.contains("classify") || unit.contains("lightCljsBuild")) {
         mh.uses_classify = true
+        mh.uses_build_services = true
         mh.synced_expr_cursor = 0
     }
     mh.note_unit_ns_reg(unit)
@@ -1815,6 +2329,21 @@ pub fn MacroHost.register_macro(
     mh.register_macro_at(key, prog, fn_expr, "", 0, 0)
 }
 
+pub fn MacroHost.export_macro_units(mh: MacroHost) -> Vec<(str, str, str, u64, u64)> {
+    let ks = mh.macro_units.keys_view()
+    let out: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        let k = ks[i]
+        let .Some(u) = mh.macro_units.get_view(k) else { continue }
+        let (sp_path, sp0, sp1): (str, u64, u64) = match mh.macro_sites.get_view(k) {
+            .Some(site) => (site.0.clone(), site.1, site.2)
+            .None => ("", 0, 0)
+        }
+        out.push((k.clone(), u.to_owned(), move sp_path, sp0, sp1))
+    }
+    out
+}
+
 pub fn MacroHost.register_cached_macro(
     mut mh: MacroHost
     key: str
@@ -1823,8 +2352,12 @@ pub fn MacroHost.register_cached_macro(
     span_start: u64
     span_end: u64
 ) {
+    if !mh.uses_build_services && (unit_js.contains("lightCljsBuild") || unit_js.contains("light.build") || unit_js.contains("light_build") || unit_js.contains("light$$build")) {
+        mh.uses_build_services = true
+    }
     if !mh.uses_classify && (unit_js.contains("classify") || unit_js.contains("lightCljsBuild")) {
         mh.uses_classify = true
+        mh.uses_build_services = true
         mh.synced_expr_cursor = 0
     }
     mh.note_unit_ns_reg(unit_js)
@@ -1853,9 +2386,26 @@ pub fn MacroHost.expand_macro_fast_at(
     line: u64
     col: u64
 ) -> Result<light_cljs.compiler_data.Form, str> {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        mh.expand_macro_fast_at_io(key, prog, form, form_root, env_static, locals, ctx_tag, line, col)
+    }
+}
+
+pub fn MacroHost.expand_macro_fast_at_io(
+    mut mh: MacroHost
+    key: str
+    prog: light_cljs.ir.Program
+    form: light_cljs.compiler_data.Form
+    form_root: light_cljs.compiler_data.FormId
+    env_static: MacroEnvStatic
+    locals: [str]
+    ctx_tag: u8
+    line: u64
+    col: u64
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo } {
     mh.ensure_booted()?
-    mh.sync_definitions(prog)?
-    mh.ensure_macro_installed(key)?
+    mh.sync_definitions_io(prog)?
+    mh.ensure_macro_installed_io(key)?
     mh.ensure_handles()
     if mh.cached_env_sig != env_static.sig || mh.cached_env_ns != env_static.ns {
         mh.vm.heap.gc_inhibit += 1
@@ -1910,7 +2460,15 @@ pub fn MacroHost.expand_macro_fast_at(
         bbp.vm.value.number(line.to_f64()),
         bbp.vm.value.number(col.to_f64())
     ]
-    let res = mh.vm.call_fn(mh.invoke_fast_fn, mh.mh_val, args, MACRO_STEP_LIMIT)
+    let prev_exp = mh.in_macro_expansion
+    let prev_ns = mh.analyzing_ns.clone()
+    mh.in_macro_expansion = true
+    if mh.analyzing_ns.is_empty() && !env_static.ns.is_empty() {
+        mh.analyzing_ns = env_static.ns.clone()
+    }
+    let res = mh.call_fn_io(mh.invoke_fast_fn, mh.mh_val, args)
+    mh.in_macro_expansion = prev_exp
+    mh.analyzing_ns = move prev_ns
     if res.status != .Returned {
         return .Err(format_vm_err(mut mh, res, "macro expansion fault"))
     }
@@ -1937,6 +2495,20 @@ pub fn MacroHost.expand_macro_fast(
     mh.expand_macro_fast_at(key, prog, form, form.root, env_static, locals, ctx_tag, line, col)
 }
 
+pub fn MacroHost.expand_macro_fast_io(
+    mut mh: MacroHost
+    key: str
+    prog: light_cljs.ir.Program
+    form: light_cljs.compiler_data.Form
+    env_static: MacroEnvStatic
+    locals: [str]
+    ctx_tag: u8
+    line: u64
+    col: u64
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo } {
+    mh.expand_macro_fast_at_io(key, prog, form, form.root, env_static, locals, ctx_tag, line, col)
+}
+
 pub fn MacroHost.expand_macro(
     mut mh: MacroHost
     key: str
@@ -1945,9 +2517,22 @@ pub fn MacroHost.expand_macro(
     env_arena: light_cljs.compiler_data.DatumArena
     env_id: light_cljs.compiler_data.DatumId
 ) -> Result<light_cljs.compiler_data.Form, str> {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        mh.expand_macro_io(key, prog, form, env_arena, env_id)
+    }
+}
+
+pub fn MacroHost.expand_macro_io(
+    mut mh: MacroHost
+    key: str
+    prog: light_cljs.ir.Program
+    form: light_cljs.compiler_data.Form
+    env_arena: light_cljs.compiler_data.DatumArena
+    env_id: light_cljs.compiler_data.DatumId
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo } {
     mh.ensure_booted()?
-    mh.sync_definitions(prog)?
-    mh.ensure_macro_installed(key)?
+    mh.sync_definitions_io(prog)?
+    mh.ensure_macro_installed_io(key)?
     mh.ensure_handles()
     mh.vm.heap.gc_inhibit += 1
     let key_val = mh.vm.heap.intern_str(key)
@@ -1955,7 +2540,10 @@ pub fn MacroHost.expand_macro(
     let env_desc = datum_to_vm_desc(mut mh.vm.heap, env_arena, env_id, false)
     mh.vm.heap.gc_inhibit -= 1
     let args: [bbp.vm.value.Value] = [key_val, form_desc, env_desc]
-    let res = mh.vm.call_fn(mh.invoke_fn, mh.mh_val, args, MACRO_STEP_LIMIT)
+    let prev_exp = mh.in_macro_expansion
+    mh.in_macro_expansion = true
+    let res = mh.call_fn_io(mh.invoke_fn, mh.mh_val, args)
+    mh.in_macro_expansion = prev_exp
     if res.status != .Returned {
         return .Err(format_vm_err(mut mh, res, "macro expansion fault"))
     }
@@ -1966,4 +2554,243 @@ pub fn MacroHost.expand_macro(
     let (m_ns, m_name) = split_macro_key(key)
     let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
     .Ok(light_cljs.compiler_data.Form.from_bridge_expansion_at(move out_arena, out_id, form, form.root, origin, orig_ids.view_of(), has_orig))
+}
+
+priv fn compile_data_reader_unit(function_source: str) -> Result<str, str> {
+    let tree = match try light_cljs.parser.parse(function_source) {
+        .Ok(t) => move t
+        .Err(e) => return .Err(e.message())
+    }
+    let prog = match try light_cljs.analyzer.analyze(function_source, tree) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let manifest = light_cljs.runtime_manifest.RuntimeManifest.empty()
+    let terse = light_cljs.terse.TerseRuntime.empty()
+    .Ok(light_cljs.emitter.emit_interactive_unit(prog, manifest, terse))
+}
+
+pub fn MacroHost.register_compiler_data_reader(
+    mut mh: MacroHost
+    tag: light_cljs.compiler_data.Name
+    function_source: str
+) -> Result<(), str> {
+    let unit = compile_data_reader_unit(function_source)?
+    mh.register_compiler_data_reader_unit(tag, unit)
+    .Ok(())
+}
+
+pub fn MacroHost.register_compiler_data_reader_unit(
+    mut mh: MacroHost
+    tag: light_cljs.compiler_data.Name
+    unit_js: str
+) {
+    let key = name_key_str(tag)
+    mh.data_reader_units.insert(tag.clone(), unit_js.clone())
+    mh.pending_data_readers.insert(move key, unit_js.clone())
+    mh.uses_build_services = true
+    mh.data_reader_version += 1
+}
+
+pub fn MacroHost.register_compiler_default_data_reader(
+    mut mh: MacroHost
+    function_source: str
+) -> Result<(), str> {
+    let unit = compile_data_reader_unit(function_source)?
+    mh.register_compiler_default_data_reader_unit(unit)
+    .Ok(())
+}
+
+pub fn MacroHost.register_compiler_default_data_reader_unit(mut mh: MacroHost, unit_js: str) {
+    mh.default_data_reader_unit = .Some(unit_js.clone())
+    mh.default_data_reader_pending = true
+    mh.uses_build_services = true
+    mh.data_reader_version += 1
+}
+
+pub fn MacroHost.data_reader_count(mh: MacroHost) -> u64 {
+    let extra: u64 = if mh.default_data_reader_unit.is_some() { 1 } else { 0 }
+    mh.data_reader_units.len() + extra
+}
+
+pub fn MacroHost.data_reader_entries(mh: MacroHost) -> Vec<(light_cljs.compiler_data.Name, str)> {
+    let ks = mh.data_reader_units.keys_view()
+    let out: Vec<(light_cljs.compiler_data.Name, str)> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if mh.data_reader_units.get_view(k) is .Some(v) {
+            out.push((k.clone(), v.to_owned()))
+        }
+    }
+    out
+}
+
+pub fn MacroHost.default_data_reader_unit(mh: MacroHost) -> Option<str> {
+    match mh.default_data_reader_unit {
+        .Some(u) => .Some(u.clone())
+        .None => .None
+    }
+}
+
+pub fn MacroHost.fingerprint_data_readers(mh: MacroHost, mut fp: light_cljs.sha256.Fingerprint) {
+    let entries = mh.data_reader_entries()
+    light_cljs.cache_key.fingerprint_data_readers(mut fp, entries.view_of(), mh.default_data_reader_unit)
+}
+
+priv fn MacroHost.ensure_data_reader_installed_io(mut mh: MacroHost, tag_key: str, is_default: bool) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+    if is_default {
+        if mh.default_data_reader_pending {
+            let .Some(unit) = mh.default_data_reader_unit else { return .Ok(()) }
+            mh.ensure_handles()
+            let res = mh.eval_unit_script_io("($unit)(globalThis.__lightRt);")
+            if res.status != .Returned {
+                return .Err(format_vm_err(mut mh, res, "default data reader registration fault"))
+            }
+            mh.ensure_handles()
+            mh.vm.heap.set_prop_own_flags(bbp.vm.value.id(mh.mh_val).to_u64(), "defaultDataReader", res.value, true)
+            mh.default_data_reader_pending = false
+        }
+        return .Ok(())
+    }
+    if mh.pending_data_readers.remove(tag_key) is .Some(unit) {
+        mh.ensure_handles()
+        let res = mh.eval_unit_script_io("($unit)(globalThis.__lightRt);")
+        if res.status != .Returned {
+            return .Err(format_vm_err(mut mh, res, "data reader registration fault"))
+        }
+        mh.ensure_handles()
+        mh.vm.heap.set_prop_own_flags(mh.data_readers_oid.to_u64(), tag_key, res.value, true)
+    }
+    .Ok(())
+}
+
+pub fn MacroHost.call_compiler_data_reader(
+    mut mh: MacroHost
+    tag: light_cljs.compiler_data.Name
+    arena: light_cljs.compiler_data.DatumArena
+    val_id: light_cljs.compiler_data.DatumId
+) -> Result<Option<(light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId)>, str> {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        mh.call_compiler_data_reader_io(tag, arena, val_id)
+    }
+}
+
+pub fn MacroHost.call_compiler_data_reader_io(
+    mut mh: MacroHost
+    tag: light_cljs.compiler_data.Name
+    arena: light_cljs.compiler_data.DatumArena
+    val_id: light_cljs.compiler_data.DatumId
+) -> Result<Option<(light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId)>, str> needs { light_cljs.build_services.ResourceIo } {
+    let has_named = mh.data_reader_units.contains(tag)
+    let is_default = !has_named
+    if is_default {
+        if tag.ns.is_none() {
+            let nm = light_cljs.compiler_data.utf16_to_utf8_lossy(tag.name)
+            if nm == "inst" || nm == "uuid" || nm == "js" || nm == "queue" {
+                return .Ok(.None)
+            }
+        }
+        if mh.default_data_reader_unit.is_none() {
+            return .Ok(.None)
+        }
+    }
+    mh.ensure_booted()?
+    let tag_key = name_key_str(tag)
+    mh.ensure_data_reader_installed_io(tag_key, is_default)?
+    mh.ensure_handles()
+    mh.vm.heap.gc_inhibit += 1
+    let key_val = mh.vm.heap.intern_str(tag_key)
+    let val_desc = datum_to_vm_desc(mut mh.vm.heap, arena, val_id, false)
+    let tag_sym_desc = if is_default {
+        let tmp_a = light_cljs.compiler_data.DatumArena.new()
+        let sym_id = tmp_a.symbol(tag.clone())
+        datum_to_vm_desc(mut mh.vm.heap, tmp_a, sym_id, false)
+    } else {
+        bbp.vm.value.js_null()
+    }
+    mh.vm.heap.gc_inhibit -= 1
+    let args: [bbp.vm.value.Value] = [key_val, val_desc, bbp.vm.value.boolean(is_default), tag_sym_desc]
+    let res = mh.call_fn_io(mh.invoke_data_reader_fn, mh.mh_val, args)
+    if res.status != .Returned {
+        return .Err(format_vm_err(mut mh, res, "data reader fault"))
+    }
+    let out_arena = light_cljs.compiler_data.DatumArena.new()
+    let orig_ids: Vec<u64> = []
+    let out_id = vm_desc_to_datum(mh.vm.heap, res.value, mut out_arena, mut orig_ids)?
+    .Ok(.Some((move out_arena, out_id)))
+}
+
+pub layer MacroHostTagReader(
+    mh_shared: view std.sync.Shared<std.sync.Mutex<MacroHost>>
+): light_cljs.compiler_reader.TagReader needs { light_cljs.build_services.ResourceIo } {
+    fn read_tag(
+        tag: light_cljs.compiler_data.Name,
+        arena: light_cljs.compiler_data.DatumArena,
+        val_id: light_cljs.compiler_data.DatumId,
+        _span: light_cljs.compiler_data.SpanRef
+    ) -> Result<Option<(light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId)>, str> {
+        let mh = mh_shared.with_mutex { mut slot =>
+            std.mem.replace(mut slot, MacroHost.new())
+        }
+        let res = mh.call_compiler_data_reader_io(tag, arena, val_id)
+        mh_shared.with_mutex { mut slot =>
+            slot = move mh
+        }
+        move res
+    }
+}
+
+priv fn parse_data_readers_cljc(source: str) -> Result<Vec<(light_cljs.compiler_data.Name, light_cljs.compiler_data.Name)>, str> {
+    let bytes: [u8] = source
+    let parsed = match try light_cljs.compiler_reader.parse_retaining_discards(bytes) {
+        .Ok(p) => move p
+        .Err(e) => return .Err("failed to parse data_readers.cljc: ${e.message()}")
+    }
+    let warns: Vec<light_cljs.compiler_reader.ReaderWarning> = []
+    if (try light_cljs.compiler_reader.select_cljs_with_warnings(source, mut parsed.tree, mut parsed.discards, mut warns)) is .Err(e) {
+        return .Err("failed to select CLJS branches in data_readers.cljc: ${e.message}")
+    }
+    if parsed.tree.roots.len() != 1 {
+        return .Err("data_readers.cljc must contain a single map")
+    }
+    let src = light_cljs.compiler_data.Source.new(0, "data_readers.cljc", source)
+    let view_ns = light_cljs.compiler_reader.NamespaceView.new("cljs.user", src.id)
+    let core = light_cljs.compiler_reader.CoreBindings.new()
+    let gen = light_cljs.compiler_reader.NameGen.new()
+    let form = match try light_cljs.compiler_reader.lower_form(src, parsed.tree, parsed.tree.roots[0], view_ns, core, parsed.discards.view_of(), mut gen) {
+        .Ok(f) => move f
+        .Err(e) => return .Err("failed to read data_readers.cljc: ${e.message}")
+    }
+    let root_d = form.data[form.root.index]
+    let .Map(items) = form.arena.entries[root_d.index].kind else {
+        return .Err("data_readers.cljc root must be a map")
+    }
+    let out: Vec<(light_cljs.compiler_data.Name, light_cljs.compiler_data.Name)> = []
+    let pairs = items.len() / 2
+    for pi in 0..pairs {
+        let k = items[pi * 2]
+        let v = items[pi * 2 + 1]
+        let .Symbol(tag_name) = form.arena.entries[k.index].kind else {
+            return .Err("data_readers.cljc keys must be symbols")
+        }
+        let .Symbol(fn_name) = form.arena.entries[v.index].kind else {
+            return .Err("data_readers.cljc values must be symbols")
+        }
+        out.push((tag_name.clone(), fn_name.clone()))
+    }
+    .Ok(move out)
+}
+
+test "parse_data_readers_cljc selects lcljs reader conditionals" {
+    let entries: Vec<(light_cljs.compiler_data.Name, light_cljs.compiler_data.Name)> = match parse_data_readers_cljc(
+        "{my/upper app.readers/upper #?@(:lcljs [my/lcljs-only app.readers/l] :cljs [my/cljs-only app.readers/c] :default [my/def app.readers/d])}"
+    ) {
+        .Ok(es) => move es
+        .Err(m) => { dbg(m); assert false; [] }
+    }
+    assert entries.len() == 2
+    assert light_cljs.compiler_data.utf16_to_utf8_lossy(entries[0].0.name.view_of()) == "upper"
+    assert light_cljs.compiler_data.utf16_to_utf8_lossy(entries[0].1.name.view_of()) == "upper"
+    assert light_cljs.compiler_data.utf16_to_utf8_lossy(entries[1].0.name.view_of()) == "lcljs-only"
+    assert light_cljs.compiler_data.utf16_to_utf8_lossy(entries[1].1.name.view_of()) == "l"
 }

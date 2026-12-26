@@ -216,7 +216,9 @@ pub fn aot_get_named(
         }
     }
     let kv = h.intern_str(name)
-    let v = h.get_prop_val(mut code, h.steps + 100000, receiver, kv)
+    let v = provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.get_prop_val(mut code, h.steps + 100000, receiver, kv)
+    }
     if h.threw || h.fault != .None {
         aot_capture_fault(mut rt, mut h)
         return bbp.vm.value.js_undefined()
@@ -233,7 +235,9 @@ pub fn aot_set_named(
     val: bbp.vm.value.Value
 ) -> bbp.vm.value.Value {
     let kv = h.intern_str(name)
-    h.set_prop_val(mut code, h.steps + 100000, obj, kv, val)
+    provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.set_prop_val(mut code, h.steps + 100000, obj, kv, val)
+    }
     if h.threw || h.fault != .None {
         aot_capture_fault(mut rt, mut h)
         return bbp.vm.value.js_undefined()
@@ -264,7 +268,9 @@ pub fn aot_get_elem(
     obj: bbp.vm.value.Value,
     key_v: bbp.vm.value.Value
 ) -> bbp.vm.value.Value {
-    let v = h.get_prop_val(mut code, h.steps + 100000, obj, key_v)
+    let v = provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.get_prop_val(mut code, h.steps + 100000, obj, key_v)
+    }
     if h.threw || h.fault != .None {
         aot_capture_fault(mut rt, mut h)
         return bbp.vm.value.js_undefined()
@@ -280,7 +286,9 @@ pub fn aot_set_elem(
     key_v: bbp.vm.value.Value,
     val: bbp.vm.value.Value
 ) -> bbp.vm.value.Value {
-    h.set_prop_val(mut code, h.steps + 100000, obj, key_v, val)
+    provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.set_prop_val(mut code, h.steps + 100000, obj, key_v, val)
+    }
     if h.threw || h.fault != .None {
         aot_capture_fault(mut rt, mut h)
         return bbp.vm.value.js_undefined()
@@ -338,7 +346,9 @@ pub fn aot_delete(
     key_v: bbp.vm.value.Value,
     strict: bool
 ) -> bbp.vm.value.Value {
-    let ok = h.delete_prop_val(mut code, h.steps + 100000, obj, key_v)
+    let ok = provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.delete_prop_val(mut code, h.steps + 100000, obj, key_v)
+    }
     if h.threw || h.fault != .None {
         aot_capture_fault(mut rt, mut h)
         return bbp.vm.value.js_undefined()
@@ -365,7 +375,9 @@ pub fn aot_in(
         rt.throws += 1
         return bbp.vm.value.js_undefined()
     }
-    let found = h.has_prop_val(mut code, h.steps + 100000, obj, key_v)
+    let found = provide { bbp.vm.eval_core.HostStringBridge.None } {
+        h.has_prop_val(mut code, h.steps + 100000, obj, key_v)
+    }
     if h.threw || h.fault != .None {
         aot_capture_fault(mut rt, mut h)
         return bbp.vm.value.js_undefined()

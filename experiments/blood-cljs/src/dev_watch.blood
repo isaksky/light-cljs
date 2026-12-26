@@ -330,6 +330,120 @@ pub struct WatchBuildState {
     unpushed: Vec<str>
     pub dependents: bool
     pub index: light_cljs.dev_nrepl.NreplIndex
+    ns_resources: Map<str, Vec<light_cljs.dependency_manifest.ResourceDependency>>
+    resource_stamps: Map<str, Option<FileStamp>>
+    stale_resources: Vec<str>
+    resource_consumers: Map<str, Vec<str>>
+}
+
+priv fn stat_file_stamp(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => {
+            if st.kind == .File {
+                .Some(FileStamp {
+                    len: st.len
+                    mtime_ns: st.modified.ns
+                    ctime_ns: st.changed.ns
+                    inode: st.inode
+                })
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn extract_resource_deps(log: light_cljs.dependency_manifest.ObservationLog) -> Vec<light_cljs.dependency_manifest.ResourceDependency> {
+    let out: Vec<light_cljs.dependency_manifest.ResourceDependency> = []
+    for i in 0..log.inputs.len() {
+        if log.inputs[i].input is .Resource(dep) {
+            out.push(dep.clone_dep())
+        }
+    }
+    out
+}
+
+priv fn WatchBuildState.watch_resources(mut w: WatchBuildState) needs { std.sys.Fs } {
+    let consumers: Map<str, Vec<str>> = Map.new()
+    let rec_present: Map<str, bool> = Map.new()
+    let rec_sha: Map<str, Option<light_cljs.sha256.Digest>> = Map.new()
+    let ns_keys = w.ns_resources.keys_view()
+    for ni in 0..ns_keys.len() {
+        let ns_name = ns_keys[ni]
+        let .Some(deps) = w.ns_resources.get_view(ns_name) else { continue }
+        for di in 0..deps.len() {
+            let dep = deps[di]
+            for ci in 0..dep.candidates.len() {
+                let cand = dep.candidates[ci]
+                let readers = consumers.remove(cand.path) ?? []
+                push_unique(mut readers, ns_name)
+                consumers.insert(cand.path.clone(), move readers)
+                if !rec_present.contains(cand.path) {
+                    rec_present.insert(cand.path.clone(), cand.present)
+                    let found_sha: Option<light_cljs.sha256.Digest> = if cand.present {
+                        match dep.found {
+                            .Some(f) => .Some(f.sha256)
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    rec_sha.insert(cand.path.clone(), found_sha)
+                }
+            }
+        }
+    }
+    let next_stamps: Map<str, Option<FileStamp>> = Map.new()
+    let pkeys = rec_present.keys_view()
+    for pi in 0..pkeys.len() {
+        let path = pkeys[pi]
+        let present = rec_present.lookup(path) ?? false
+        let sha_opt = rec_sha.lookup(path) ?? .None
+        let stamp_val: Option<FileStamp> = match w.resource_stamps.remove(path) {
+            .Some(prev_s) => prev_s
+            .None => {
+                let s = stat_file_stamp(path)
+                let stale = if present && s.is_some() {
+                    match sha_opt {
+                        .Some(expected_sha) => {
+                            match try std.sys.Fs.read(path) {
+                                .Ok(bytes) => !(light_cljs.sha256.digest(bytes.view_of()) == expected_sha)
+                                .Err(_) => true
+                            }
+                        }
+                        .None => false
+                    }
+                } else {
+                    present != s.is_some()
+                }
+                if stale {
+                    push_unique(mut w.stale_resources, path)
+                }
+                s
+            }
+        }
+        next_stamps.insert(path.clone(), stamp_val)
+    }
+    w.resource_stamps = move next_stamps
+    w.resource_consumers = move consumers
+}
+
+pub fn WatchBuildState.poll_resources(mut w: WatchBuildState) -> Vec<str> needs { std.sys.Fs } {
+    let changed = std.mem.take(mut w.stale_resources)
+    let ks = w.resource_stamps.keys_view()
+    let keys: Vec<str> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() { keys.push(ks[i].clone()) }
+    for i in 0..keys.len() {
+        let path = keys[i]
+        let before = w.resource_stamps.lookup(path) ?? .None
+        let now = stat_file_stamp(path)
+        if now != before {
+            w.resource_stamps.insert(path.clone(), now)
+            push_unique(mut changed, path)
+        }
+    }
+    changed
 }
 
 priv fn ns_from_relative(rel: str) -> Option<str> {
@@ -500,6 +614,7 @@ pub fn WatchBuildState.init(
     if install_res is .Err(e) {
         return .Err("failed to install initial build into watch session: ${e.format()}")
     }
+    session.install_macro_units(compiled.macro_units.view_of())
     let session_load_ns = std.perf.now_ns() - t_s0
     if opts.stats {
         let st = light_cljs.compile_stats.CompileStats.new()
@@ -543,6 +658,19 @@ pub fn WatchBuildState.init(
         .Some(mv) => .Some(mv.clone())
         .None => .None
     }
+    let ns_resources: Map<str, Vec<light_cljs.dependency_manifest.ResourceDependency>> = Map.new()
+    for ii in 0..compiled.observations.inputs.len() {
+        let ir = compiled.observations.inputs[ii]
+        if ir.input is .Resource(dep) {
+            let own_idx = ir.own.to_u64()
+            if own_idx < compiled.program.namespaces.len() {
+                let owner_ns = compiled.program.namespaces[own_idx]
+                let list = ns_resources.remove(owner_ns) ?? []
+                list.push(dep.clone_dep())
+                ns_resources.insert(owner_ns.clone(), move list)
+            }
+        }
+    }
     let ws = WatchBuildState {
         out_dir: opts.out_dir.clone()
         base_dir: move base_dir
@@ -570,8 +698,13 @@ pub fn WatchBuildState.init(
         unpushed: []
         dependents: opts.reload_dependents
         index: light_cljs.dev_nrepl.NreplIndex.clone_index(init_out.index)
+        ns_resources: move ns_resources
+        resource_stamps: Map.new()
+        stale_resources: []
+        resource_consumers: Map.new()
     }
     ws.refresh_flags(ws.session)
+    ws.watch_resources()
     .Ok((move ws, move init_out))
 }
 
@@ -616,8 +749,18 @@ priv fn WatchBuildState.step_with_session(
     let queue = std.mem.take(mut w.pending)
     for i in 0..recompile_deleted.len() { push_unique(mut queue, recompile_deleted[i]) }
     for i in 0..changed.len() {
-        if w.namespace_of(changed[i]) is .Some(ns) {
+        let cp = changed[i]
+        if w.namespace_of(cp) is .Some(ns) {
             push_unique(mut queue, ns)
+        }
+        if w.resource_consumers.get_view(cp) is .Some(readers) {
+            for ri in 0..readers.len() { push_unique(mut queue, readers[ri]) }
+        }
+        let cp_canon = canonical_or_self(cp)
+        if cp_canon != cp {
+            if w.resource_consumers.get_view(cp_canon) is .Some(readers) {
+                for ri in 0..readers.len() { push_unique(mut queue, readers[ri]) }
+            }
         }
     }
     if queue.is_empty() {
@@ -667,7 +810,9 @@ priv fn WatchBuildState.step_with_session(
             break
         }
         let src_file_canon = canonical_or_self(src.file)
+        let _ = session.take_observation_log()
         let actions = session.load_namespace_file(ns_name, src)
+        let ns_obs = session.take_observation_log()
         let step_err: Option<str> = .None
         let grouped_ns: Vec<str> = []
         let grouped_units: Vec<Vec<light_cljs.dev_session.Unit>> = []
@@ -703,6 +848,12 @@ priv fn WatchBuildState.step_with_session(
             break
         }
         w.path_to_ns.insert(src_file_canon, ns_name.clone())
+        let rdeps = extract_resource_deps(ns_obs)
+        if rdeps.is_empty() {
+            let _ = w.ns_resources.remove(ns_name)
+        } else {
+            w.ns_resources.insert(ns_name.clone(), move rdeps)
+        }
         // Write an empty unit if the file contained only `(ns ...)`.
         if grouped_ns.is_empty() {
             grouped_ns.push(ns_name.clone())
@@ -773,6 +924,7 @@ priv fn WatchBuildState.step_with_session(
         w.macro_namespaces = session.macro_namespaces()
     }
     w.refresh_flags(session)
+    w.watch_resources()
     let reload_page = false
     if failed_msg.is_none() {
         let new_pkg_entry = session.packages_module(w.ns_order.view_of())
@@ -1115,6 +1267,10 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                 for bi in 0..opts_list.len() {
                     let curr = scan_roots(eff_roots_all[bi].view_of())
                     let (changed, deleted) = diff_stamps(stamps_all[bi], curr)
+                    let res_changed = watch_states[bi].poll_resources()
+                    for rci in 0..res_changed.len() {
+                        push_unique(mut changed, res_changed[rci])
+                    }
                     if !changed.is_empty() || !deleted.is_empty() {
                         stamps_all[bi] = move curr
                         let opt_b = opts_list[bi]
@@ -1199,6 +1355,10 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
         for bi in 0..opts_list.len() {
             let curr = scan_roots(eff_roots_all[bi].view_of())
             let (changed, deleted) = diff_stamps(stamps_all[bi], curr)
+            let res_changed = watch_states[bi].poll_resources()
+            for rci in 0..res_changed.len() {
+                push_unique(mut changed, res_changed[rci])
+            }
             if !changed.is_empty() || !deleted.is_empty() {
                 stamps_all[bi] = move curr
                 let t1 = std.sys.Clock.now()

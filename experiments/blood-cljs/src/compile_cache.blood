@@ -437,11 +437,38 @@ priv fn CompileCache.bypass_path(
     out.to_str() ?? ""
 }
 
+priv fn has_resource_input(inputs: [light_cljs.dependency_manifest.ExternalInput]) -> bool {
+    for i in 0..inputs.len() {
+        if inputs[i] is .Resource(_) { return true }
+    }
+    false
+}
+
 pub fn CompileCache.lookup_namespace(
     mut c: CompileCache
     loader: light_cljs.dependency_manifest.LoaderRecord
     text: str
     compile_half_text: Option<str>
+) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock } {
+    c.lookup_namespace_inner(loader, text, compile_half_text, .None)
+}
+
+pub fn CompileCache.lookup_namespace_with_backend(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    backend: light_cljs.source_provider.SourceBackend
+) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock } {
+    c.lookup_namespace_inner(loader, text, compile_half_text, .Some(backend.clone_backend()))
+}
+
+priv fn CompileCache.lookup_namespace_inner(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    backend_opt: Option<light_cljs.source_provider.SourceBackend>
 ) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock } {
     c.pending_kind = 0
     c.pending_key = .None
@@ -484,6 +511,16 @@ pub fn CompileCache.lookup_namespace(
         if manifest.ns_name != name {
             c.note_miss("undecodable", "the artifact is ${manifest.ns_name}'s")
             continue
+        }
+        if has_resource_input(manifest.fields.inputs.view_of()) {
+            let inputs_ok = match backend_opt {
+                .Some(b) => light_cljs.cache_key.inputs_unchanged(manifest.fields.inputs.view_of(), b).is_ok()
+                .None => false
+            }
+            if !inputs_ok {
+                c.note_miss("inputs", light_cljs.cache_key.Mismatch.Inputs.format())
+                continue
+            }
         }
         let no_cache = manifest.fields.no_cache
         let always = manifest.fields.always
@@ -569,9 +606,29 @@ pub fn CompileCache.lookup_batched(
     window: [LookupWindowItem]
     cur_idx: u64
 ) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    c.lookup_batched_inner(loader, window, cur_idx, .None)
+}
+
+pub fn CompileCache.lookup_batched_with_backend(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    window: [LookupWindowItem]
+    cur_idx: u64
+    backend: light_cljs.source_provider.SourceBackend
+) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    c.lookup_batched_inner(loader, window, cur_idx, .Some(backend.clone_backend()))
+}
+
+priv fn CompileCache.lookup_batched_inner(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    window: [LookupWindowItem]
+    cur_idx: u64
+    backend_opt: Option<light_cljs.source_provider.SourceBackend>
+) -> LookupOutcome needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if window.is_empty() { return .Miss }
     if c.slots.count <= 1 || window.len() <= 1 {
-        return c.lookup_namespace(loader, window[0].text, window[0].compile_half_text)
+        return c.lookup_namespace_inner(loader, window[0].text, window[0].compile_half_text, backend_opt)
     }
     // O(1) delivery from already-decoded prefetch buffer.
     if cur_idx >= c.prefetch_base && cur_idx < c.prefetch_base + c.prefetched.len() && cur_idx == c.prefix.len() {
@@ -621,7 +678,7 @@ pub fn CompileCache.lookup_batched(
     }
     if active_win == 0 || specs.is_empty() {
         c.counts.validate_time_ns += std.sys.Clock.now() - t0
-        return c.lookup_namespace(loader, window[0].text, window[0].compile_half_text)
+        return c.lookup_namespace_inner(loader, window[0].text, window[0].compile_half_text, backend_opt)
     }
 
     // Stage A2: Parallel object read + SHA-256 verify + manifest parse across PoolTasks.
@@ -667,6 +724,13 @@ pub fn CompileCache.lookup_batched(
             match parsed_manifests[ri] {
                 .Some(m) => {
                     if m.ns_name != name { continue }
+                    if has_resource_input(m.fields.inputs.view_of()) {
+                        let inputs_ok = match backend_opt {
+                            .Some(b) => light_cljs.cache_key.inputs_unchanged(m.fields.inputs.view_of(), b).is_ok()
+                            .None => false
+                        }
+                        if !inputs_ok { continue }
+                    }
                     let no_cache = m.fields.no_cache
                     let always = m.fields.always
                     let pf = to_prefix_fields(m.fields)
@@ -707,7 +771,7 @@ pub fn CompileCache.lookup_batched(
     c.counts.validate_time_ns += std.sys.Clock.now() - t0
 
     if validated.is_empty() {
-        return c.lookup_namespace(loader, window[0].text, window[0].compile_half_text)
+        return c.lookup_namespace_inner(loader, window[0].text, window[0].compile_half_text, backend_opt)
     }
 
     // Stage C: Parallel verified decode across all validated hits.
@@ -792,10 +856,30 @@ pub fn CompileCache.publish_namespace(
     has_macros: bool
     move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
 ) needs { std.sys.Fs, std.sys.Clock } {
+    c.publish_namespace_with_log(
+        loader,
+        text,
+        compile_half_text,
+        program_namespaces,
+        has_macros,
+        light_cljs.dependency_manifest.ObservationLog.empty(),
+        move artifact_res
+    )
+}
+
+pub fn CompileCache.publish_namespace_with_log(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    log: light_cljs.dependency_manifest.ObservationLog
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock } {
     c.clear_prefetch()
     let t0 = std.sys.Clock.now()
     let name = loader.sources[c.prefix.len()].name.clone()
-    let log = light_cljs.dependency_manifest.ObservationLog.empty()
     let id = c.prefix.push_analyzed(loader, log, program_namespaces, has_macros)
     let cht: Option<str> = match compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
     c.keys.push_on_prefix(c.environment, c.prefix, id, text, cht, c.entry)
@@ -955,14 +1039,34 @@ pub fn CompileCache.publish_namespace_deferred(
     has_macros: bool
     move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
 ) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    c.publish_namespace_deferred_with_log(
+        loader,
+        text,
+        compile_half_text,
+        program_namespaces,
+        has_macros,
+        light_cljs.dependency_manifest.ObservationLog.empty(),
+        move artifact_res
+    )
+}
+
+pub fn CompileCache.publish_namespace_deferred_with_log(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    log: light_cljs.dependency_manifest.ObservationLog
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if c.slots.count <= 1 {
-        c.publish_namespace(loader, text, compile_half_text, program_namespaces, has_macros, move artifact_res)
+        c.publish_namespace_with_log(loader, text, compile_half_text, program_namespaces, has_macros, log, move artifact_res)
         return
     }
     c.clear_prefetch()
     let t0 = std.sys.Clock.now()
     let name = loader.sources[c.prefix.len()].name.clone()
-    let log = light_cljs.dependency_manifest.ObservationLog.empty()
     let id = c.prefix.push_analyzed(loader, log, program_namespaces, has_macros)
     let cht: Option<str> = match compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
     c.keys.push_on_prefix(c.environment, c.prefix, id, text, cht, c.entry)
@@ -1110,6 +1214,24 @@ priv fn CompileCache.build_output_cache(c: CompileCache) -> OutputCache {
             time_ns: 0
         }
     }
+}
+
+pub fn CompileCache.collect_observations(c: CompileCache) -> light_cljs.dependency_manifest.ObservationLog {
+    let out = light_cljs.dependency_manifest.ObservationLog.empty()
+    for i in 0..c.prefix.len() {
+        let id = light_cljs.dependency_manifest.NamespaceId { index: i.to_u32() }
+        let rec = c.prefix.record_view(id)
+        for ii in 0..rec.external_inputs.len() {
+            let inp = c.prefix.input_view(rec.external_inputs[ii])
+            out.inputs.push(light_cljs.dependency_manifest.InputRecord {
+                own: i.to_u32()
+                helpers: []
+                initializer: false
+                input: inp.clone_input()
+            })
+        }
+    }
+    move out
 }
 
 pub fn CompileCache.finish_parallel_with_output(mut c: CompileCache) -> (light_cljs.compile_stats.CacheCounts, OutputCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {

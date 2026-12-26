@@ -327,6 +327,60 @@ struct Converter {
     js_table: Vec<Vec<str>>
     deferred_units: Vec<light_cljs.namespace_artifact.Unit>
     deferred_regs: Vec<light_cljs.namespace_artifact.Registration>
+    fn_globals: Set<u64>
+}
+
+priv fn expr_is_fn_init(program: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    let cur = id
+    for _ in 0..32 {
+        if cur.index >= program.exprs.len() { return false }
+        match program.exprs[cur.index].kind {
+            .Fn { .. } => return true
+            .WithMeta { value, .. } => { cur = value }
+            .Let { body, .. } => { cur = body }
+            .LetFn { body, .. } => { cur = body }
+            .Do(items) => {
+                if items.is_empty() { return false }
+                cur = items[items.len() - 1]
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn collect_fn_globals(program: light_cljs.ir.Program) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let rkeys = program.record_constructors.items_view()
+    for i in 0..rkeys.len() {
+        let _ = out.insert(rkeys[i].index)
+    }
+    let pkeys = program.protocols.keys_view()
+    for i in 0..pkeys.len() {
+        if program.protocols.get_view(pkeys[i]) is .Some(ms) {
+            for mi in 0..ms.len() {
+                let _ = out.insert(ms[mi].global.index)
+            }
+        }
+    }
+    for ei in 0..program.exprs.len() {
+        match program.exprs[ei].kind {
+            .Def { global, init: .Some(init_id), .. } => {
+                if expr_is_fn_init(program, init_id) {
+                    let _ = out.insert(global.index)
+                } else {
+                    let _ = out.remove(global.index)
+                }
+            }
+            .DefType { layout, .. } => {
+                let lv = layout.view()
+                if lv.constructor is .Some(cid) { let _ = out.insert(cid.index) }
+                if lv.map_constructor is .Some(mcid) { let _ = out.insert(mcid.index) }
+            }
+            _ => ()
+        }
+    }
+    out
 }
 
 priv fn c_source(
@@ -487,7 +541,7 @@ priv fn c_global(
         name: b.name.clone()
         declared: b.declared
         priv_flag: .None
-        function: false
+        function: c.fn_globals.contains(id.index)
     })
     c.ext_globals.insert(id.index, idx)
     .Ok(.External(idx))
@@ -889,7 +943,7 @@ priv fn c_tables(
             span: to_bytes(g.span)
             source: c_source(mut c, program, g.source_index)
             priv_flag: .None
-            function: false
+            function: c.fn_globals.contains(gi)
             binding: .None
         })
     }
@@ -1117,6 +1171,7 @@ pub fn finish_with_macros(
         js_table: []
         deferred_units: []
         deferred_regs: []
+        fn_globals: collect_fn_globals(program)
     }
     // Copy own strings first so string indices match `start_strings..program.strings.len()`.
     for si in start.strings..program.strings.len() {

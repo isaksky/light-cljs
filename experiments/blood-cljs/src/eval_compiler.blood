@@ -1584,12 +1584,42 @@ priv fn clone_node_ids(src: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser
     out
 }
 
+pub fn InteractiveCompiler.register_compiler_data_reader(
+    mut c: InteractiveCompiler
+    tag: light_cljs.compiler_data.Name
+    function_source: str
+) -> Result<(), str> {
+    c.state.macro_host.register_compiler_data_reader(tag, function_source)
+}
+
+pub fn InteractiveCompiler.register_compiler_default_data_reader(
+    mut c: InteractiveCompiler
+    function_source: str
+) -> Result<(), str> {
+    c.state.macro_host.register_compiler_default_data_reader(function_source)
+}
+
+pub fn InteractiveCompiler.take_observation_log(mut c: InteractiveCompiler) -> light_cljs.dependency_manifest.ObservationLog {
+    c.state.macro_host.take_observation_log()
+}
+
 pub fn InteractiveCompiler.next_form_with_warnings(
     mut c: InteractiveCompiler
     input: light_cljs.source_provider.SourceInput
     mut cursor: u64
     collect_warnings: bool
 ) -> Result<Option<ReadFormResult>, EvalDiagnostic> {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        c.next_form_with_warnings_io(input, mut cursor, collect_warnings)
+    }
+}
+
+pub fn InteractiveCompiler.next_form_with_warnings_io(
+    mut c: InteractiveCompiler
+    input: light_cljs.source_provider.SourceInput
+    mut cursor: u64
+    collect_warnings: bool
+) -> Result<Option<ReadFormResult>, EvalDiagnostic> needs { light_cljs.build_services.ResourceIo } {
     let bytes: [u8] = input.source
     let sid = c.source_counter
     c.source_counter += 1
@@ -1672,7 +1702,22 @@ pub fn InteractiveCompiler.next_form_with_warnings(
         let chosen = sel_tree.roots[0]
         let view_ns = c.build_reader_view(src.id)
         let ngen = light_cljs.compiler_reader.NameGen.new()
-        let form = match try light_cljs.compiler_reader.lower_form(src, sel_tree, chosen, view_ns, c.state.core_bindings, sel_disc.view_of(), mut ngen) {
+        let lower_res = if c.state.macro_host.data_reader_count() > 0 {
+            c.state.macro_host.set_analyzing_site(0, c.ns_name.clone(), .Some(input.file.clone()))
+            let mh = std.mem.replace(mut c.state.macro_host, light_cljs.macro_host.MacroHost.new())
+            let mh_shared = std.sync.Shared.new_mutex(move mh)
+            let r = provide { light_cljs.macro_host.MacroHostTagReader(mh_shared) } {
+                try light_cljs.compiler_reader.lower_form_with_tag_reader(src, sel_tree, chosen, view_ns, c.state.core_bindings, sel_disc.view_of(), mut ngen)
+            }
+            match std.sync.Shared.try_unwrap_mutex(move mh_shared) {
+                .Ok(mh_back) => { c.state.macro_host = move mh_back }
+                .Err(rem) => { std.sync.Shared.release_mutex(move rem) }
+            }
+            move r
+        } else {
+            try light_cljs.compiler_reader.lower_form(src, sel_tree, chosen, view_ns, c.state.core_bindings, sel_disc.view_of(), mut ngen)
+        }
+        let form = match move lower_res {
             .Ok(f) => move f
             .Err(re) => return .Err(EvalDiagnostic.from_read_error(re, input.file, input.source))
         }
@@ -2558,6 +2603,15 @@ pub fn InteractiveCompiler.analyze_form(
     mut c: InteractiveCompiler
     read: ReadFormResult
 ) -> Result<light_cljs.ir.Program, EvalDiagnostic> {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        c.analyze_form_io(read)
+    }
+}
+
+pub fn InteractiveCompiler.analyze_form_io(
+    mut c: InteractiveCompiler
+    read: ReadFormResult
+) -> Result<light_cljs.ir.Program, EvalDiagnostic> needs { light_cljs.build_services.ResourceIo } {
     let record_macros = c.in_file_load()
     let macros_before: Set<str> = Set.new()
     if record_macros {
@@ -2568,7 +2622,8 @@ pub fn InteractiveCompiler.analyze_form(
         nodes: clone_parser_nodes(read.syntax.nodes.view_of())
         roots: [read.root]
     }
-    let ares = match try light_cljs.analyzer.analyze_interactive_step(
+    c.state.macro_host.set_analyzing_site(0, c.ns_name.clone(), .Some(read.file_name.clone()))
+    let ares = match try light_cljs.analyzer.analyze_interactive_step_io(
         mut c.state,
         read.file_name,
         read.source_text,
@@ -2959,6 +3014,16 @@ pub fn InteractiveCompiler.macroexpand(
     move form: light_cljs.compiler_data.Form
     once: bool
 ) -> Result<light_cljs.compiler_data.Form, str> {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        c.macroexpand_io(move form, once)
+    }
+}
+
+pub fn InteractiveCompiler.macroexpand_io(
+    mut c: InteractiveCompiler
+    move form: light_cljs.compiler_data.Form
+    once: bool
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo } {
     let cur = form
     let env_arena = light_cljs.compiler_data.DatumArena.new()
     let env_id = env_arena.map([])
@@ -2998,7 +3063,7 @@ pub fn InteractiveCompiler.macroexpand(
             if !c.policy.permits(.Some(target_ns), target_name, false) {
                 return .Err("name policy denies $fq_key")
             }
-            .Some(c.state.macro_host.expand_macro(fq_key, empty_prog, cur, env_arena, env_id)?)
+            .Some(c.state.macro_host.expand_macro_io(fq_key, empty_prog, cur, env_arena, env_id)?)
         } else if (target_ns == "cljs.core" || target_ns == "clojure.core") && light_cljs.native_core_macros.is_native(target_name) {
             let exp_arena = cur.arena.clone()
             let gs = light_cljs.native_core_macros.MacroGensym.new(.None, 1)

@@ -326,7 +326,7 @@ test "stage8g local defs before macro run on engine overlay without bail" {
             ) else { assert false; return }
             let _ = na.analyze_one(imac, false)?
             while na.pending_merges() > 0 { let _ = na.drain_front()? }
-            let .Ok(esnap) = na.capture_engine_snapshot() else { assert false; return }
+            let .Ok(esnap) = (provide { light_cljs.build_services.ResourceIo.Absent } { na.capture_engine_snapshot_io() }) else { assert false; return }
             let slot = light_cljs.compilation_session.EngineWorkerSlot.inactive(
                 0,
                 light_cljs.compilation_session.EngineWorkerCapabilities.with_bbps_fork(
@@ -351,12 +351,14 @@ test "stage8g local defs before macro run on engine overlay without bail" {
                 assert false
                 return
             }
-            let (ov_res, _mh_back, bail, poison) = job.analyze_overlay_with_host(
-                move icons,
-                true,
-                light_cljs.compiler_reader.CoreBindings.new(),
-                move mh
-            )
+            let (ov_res, _mh_back, bail, poison) = provide { light_cljs.build_services.ResourceIo.Absent } {
+                job.analyze_overlay_with_host_io(
+                    move icons,
+                    true,
+                    light_cljs.compiler_reader.CoreBindings.new(),
+                    move mh
+                )
+            }
             wave.release()
             assert !bail
             assert !poison
@@ -422,7 +424,7 @@ test "stage8h interleaved multi-macro parallel parity and incremental delta work
             let .Ok(im1) = mk_ns_input("s8hd.m1", "s8hd/m1.cljs", "(ns s8hd.m1)\n(defmacro a [x] (list '+ x 1))\n", 0, [], []) else { assert false; return }
             let _ = na.analyze_one(im1, false)?
             while na.pending_merges() > 0 { let _ = na.drain_front()? }
-            let .Ok(esnap1) = na.capture_engine_snapshot() else { assert false; return }
+            let .Ok(esnap1) = (provide { light_cljs.build_services.ResourceIo.Absent } { na.capture_engine_snapshot_io() }) else { assert false; return }
             assert esnap1.use_delta_mode
             let dlen1 = esnap1.delta_ops.len()
             assert dlen1 > 0
@@ -440,7 +442,7 @@ test "stage8h interleaved multi-macro parallel parity and incremental delta work
             let .Ok(im2) = mk_ns_input("s8hd.m2", "s8hd/m2.cljs", "(ns s8hd.m2)\n(defmacro b [x] (list '* x 3))\n", 1, [], []) else { assert false; return }
             let _ = na.analyze_one(im2, false)?
             while na.pending_merges() > 0 { let _ = na.drain_front()? }
-            let .Ok(esnap2) = na.capture_engine_snapshot() else { assert false; return }
+            let .Ok(esnap2) = (provide { light_cljs.build_services.ResourceIo.Absent } { na.capture_engine_snapshot_io() }) else { assert false; return }
             assert esnap2.use_delta_mode
             let dlen2 = esnap2.delta_ops.len()
             assert dlen2 > dlen1
@@ -510,7 +512,7 @@ test "stage8i precompiled gsp delta and non-rebooting out-of-order worker slot" 
         let .Ok(im1) = mk_ns_input("s8i.m1", "s8i/m1.cljs", "(ns s8i.m1)\n(defmacro a [x] (list '+ x 1))\n", 0, [], []) else { assert false; return }
         let _ = na.analyze_one(im1, false)?
         while na.pending_merges() > 0 { let _ = na.drain_front()? }
-        let .Ok(esnap1) = na.capture_engine_snapshot() else { assert false; return }
+        let .Ok(esnap1) = (provide { light_cljs.build_services.ResourceIo.Absent } { na.capture_engine_snapshot_io() }) else { assert false; return }
         assert esnap1.use_delta_mode
         assert !esnap1.has_macro_redef
         let dlen1 = esnap1.delta_ops.len()
@@ -528,7 +530,7 @@ test "stage8i precompiled gsp delta and non-rebooting out-of-order worker slot" 
         let .Ok(im2) = mk_ns_input("s8i.m2", "s8i/m2.cljs", "(ns s8i.m2)\n(defmacro b [x] (list '* x 3))\n", 1, [], []) else { assert false; return }
         let _ = na.analyze_one(im2, false)?
         while na.pending_merges() > 0 { let _ = na.drain_front()? }
-        let .Ok(esnap2) = na.capture_engine_snapshot() else { assert false; return }
+        let .Ok(esnap2) = (provide { light_cljs.build_services.ResourceIo.Absent } { na.capture_engine_snapshot_io() }) else { assert false; return }
         let dlen2 = esnap2.delta_ops.len()
         assert dlen2 > dlen1
 

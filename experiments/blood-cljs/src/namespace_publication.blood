@@ -45,6 +45,7 @@ pub struct NamespacePublication {
     pub local_unit_count: u64
     pub entered_engine: bool
     pub reflected_namespaces: Vec<str>
+    pub observations: light_cljs.dependency_manifest.ObservationLog
 }
 
 priv fn clone_str_set(src: Set<str>) -> Set<str> {
@@ -308,7 +309,7 @@ priv fn analyze_overlay_impl(
     is_entry_result: bool
     move core_bindings: light_cljs.compiler_reader.CoreBindings
     move mh_opt: Option<light_cljs.macro_host.MacroHost>
-) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, Option<light_cljs.macro_host.MacroHost>, bool, bool) {
+) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, Option<light_cljs.macro_host.MacroHost>, bool, bool) needs { light_cljs.build_services.ResourceIo } {
     let NamespaceJob {
         source_index: _job_src_idx
         base: base_shared
@@ -632,6 +633,7 @@ priv fn analyze_overlay_impl(
     let mh_out = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
     let side_items_v = mh_out.side_effect_exprs.items_view()
     let side_effect_exprs: Vec<u64> = Vec.with_capacity(side_items_v.len())
+    let obs_out = mh_out.take_observation_log()
     for si in 0..side_items_v.len() { side_effect_exprs.push(side_items_v[si]) }
     if had_mh { mh_out.side_effect_exprs.clear() }
     let mh_back: Option<light_cljs.macro_host.MacroHost> = if had_mh { .Some(move mh_out) } else { .None }
@@ -708,6 +710,7 @@ priv fn analyze_overlay_impl(
             local_unit_count
             entered_engine
             reflected_namespaces: move reflected_namespaces
+            observations: move obs_out
         }, move cb_out)),
         move mh_back,
         false,
@@ -721,17 +724,20 @@ pub fn NamespaceJob.analyze_overlay_owned(
     is_entry_result: bool
     move core_bindings: light_cljs.compiler_reader.CoreBindings
 ) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, bool) {
-    let (res, _, bail, _) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .None)
-    (res, bail)
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        let (res, _, bail, _) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .None)
+        (res, bail)
+    }
 }
 
-pub fn NamespaceJob.analyze_overlay_with_host(
+pub fn NamespaceJob.analyze_overlay_with_host_io(
     move job: NamespaceJob
     move inp: NamespaceInput
     is_entry_result: bool
     move core_bindings: light_cljs.compiler_reader.CoreBindings
     move mh: light_cljs.macro_host.MacroHost
-) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool, bool) {
+) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool, bool) needs { light_cljs.build_services.ResourceIo } {
+    mh.set_analyzing_site(inp.source_index, inp.name, inp.resolution.source_name)
     let (res, mh_back, bail, entered_engine) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .Some(move mh))
     let out_mh = mh_back ?? light_cljs.macro_host.MacroHost.new()
     out_mh.reset_sync_cursor()
@@ -825,6 +831,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     }
     a.checked_array_exprs = move new_checked
 
+    na.macro_host.merge_observation_log(published.observations)
     for si in 0..published.side_effect_exprs.len() {
         let se = published.side_effect_exprs[si]
         if se >= published.first_expr {
@@ -944,6 +951,7 @@ pub struct DeferredUnitPublication {
     side_effect_exprs: Vec<u64>
     macro_function_expr: Option<light_cljs.ir.ExprId>
     pub added_global_keys: Vec<(str, str)>
+    pub observations: light_cljs.dependency_manifest.ObservationLog
 }
 
 pub struct DeferredUnitResult {
@@ -1275,7 +1283,7 @@ priv fn analyze_deferred_unit_job_impl(
     move job: DeferredUnitJob
     move core_bindings: light_cljs.compiler_reader.CoreBindings
     move mh_opt: Option<light_cljs.macro_host.MacroHost>
-) -> (DeferredUnitResult, light_cljs.compiler_reader.CoreBindings, Option<light_cljs.macro_host.MacroHost>, bool) {
+) -> (DeferredUnitResult, light_cljs.compiler_reader.CoreBindings, Option<light_cljs.macro_host.MacroHost>, bool) needs { light_cljs.build_services.ResourceIo } {
     let DeferredUnitJob {
         pending_index: job_pending_index
         unit_index: job_unit_index
@@ -1478,6 +1486,7 @@ priv fn analyze_deferred_unit_job_impl(
             se_vec.push(se_items[si])
         }
     }
+    let obs_out = mh_out.take_observation_log()
     if had_mh {
         mh_out.side_effect_exprs.clear()
     }
@@ -1504,6 +1513,7 @@ priv fn analyze_deferred_unit_job_impl(
         side_effect_exprs: move se_vec
         macro_function_expr: macro_fn_expr
         added_global_keys: move added_keys
+        observations: move obs_out
     }
     (
         DeferredUnitResult {
@@ -1521,8 +1531,10 @@ pub fn analyze_deferred_unit_job(
     move job: DeferredUnitJob
     move core_bindings: light_cljs.compiler_reader.CoreBindings
 ) -> (DeferredUnitResult, light_cljs.compiler_reader.CoreBindings) {
-    let (res, cb_out, _, _) = analyze_deferred_unit_job_impl(move job, move core_bindings, .None)
-    (move res, move cb_out)
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        let (res, cb_out, _, _) = analyze_deferred_unit_job_impl(move job, move core_bindings, .None)
+        (move res, move cb_out)
+    }
 }
 
 pub fn analyze_deferred_unit_job_with_host(
@@ -1530,6 +1542,17 @@ pub fn analyze_deferred_unit_job_with_host(
     move core_bindings: light_cljs.compiler_reader.CoreBindings
     move mh: light_cljs.macro_host.MacroHost
 ) -> (DeferredUnitResult, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, bool) {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        analyze_deferred_unit_job_with_host_io(move job, move core_bindings, move mh)
+    }
+}
+
+pub fn analyze_deferred_unit_job_with_host_io(
+    move job: DeferredUnitJob
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    move mh: light_cljs.macro_host.MacroHost
+) -> (DeferredUnitResult, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, bool) needs { light_cljs.build_services.ResourceIo } {
+    mh.set_analyzing_site(job.source_index, job.ns, job.resolution.source_name)
     let (res, cb_out, mh_back, poison) = analyze_deferred_unit_job_impl(move job, move core_bindings, .Some(move mh))
     let out_mh = mh_back ?? light_cljs.macro_host.MacroHost.new()
     (move res, move cb_out, move out_mh, poison)
@@ -1540,6 +1563,16 @@ pub fn NamespaceAnalysis.drain_front_with_results(
     mut precomputed: Map<u64, DeferredUnitPublication>
     foreign_epoch: u64
 ) -> Result<(Option<Vec<LazySiteRef>>, u64, u64), LocatedAnalysisError> {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        na.drain_front_with_results_io(mut precomputed, foreign_epoch)
+    }
+}
+
+pub fn NamespaceAnalysis.drain_front_with_results_io(
+    mut na: NamespaceAnalysis
+    mut precomputed: Map<u64, DeferredUnitPublication>
+    foreign_epoch: u64
+) -> Result<(Option<Vec<LazySiteRef>>, u64, u64), LocatedAnalysisError> needs { light_cljs.build_services.ResourceIo } {
     if na.pending_head >= na.pending.len() {
         return .Ok((.None, 0, 0))
     }
@@ -1633,6 +1666,7 @@ pub fn NamespaceAnalysis.drain_front_with_results(
                         for ci in 0..du_pub.checked_array_exprs.len() {
                             let _ = pn.analyzer.checked_array_exprs.insert(ids.expr(du_pub.checked_array_exprs[ci]))
                         }
+                        pn.analyzer.macro_host.merge_observation_log(du_pub.observations)
                         for si in 0..du_pub.side_effect_exprs.len() {
                             let _ = pn.analyzer.macro_host.side_effect_exprs.insert(
                                 ids.expr(light_cljs.ir.ExprId { index: du_pub.side_effect_exprs[si] }).index

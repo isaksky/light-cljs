@@ -6,6 +6,14 @@ namespace bbp.vm.eval_core
 // Fused instructions in `vm_code.Ins` preserve their unfused suffix ops in
 // `code.ins`, so falling through to the unfused prefix (`pc + 1`) is exact.
 
+pub service HostStringBridge {
+    fn call(req: str) -> Option<str>
+}
+
+pub layer HostStringBridge.None: HostStringBridge {
+    fn call(_req: str) -> Option<str> { .None }
+}
+
 @overflow(wrap)
 priv fn i64_add(a: i64, b: i64) -> i64 { a + b }
 @overflow(wrap)
@@ -732,7 +740,7 @@ pub fn to_str_val(mut h: VmHeap, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
     h.intern_str(s)
 }
 
-pub fn VmHeap.to_str_val_call(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+pub fn VmHeap.to_str_val_call(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, v: bbp.vm.value.Value) -> bbp.vm.value.Value needs { HostStringBridge } {
     if bbp.vm.value.is_string(v) { return v }
     if bbp.vm.value.is_object(v) {
         let oid = bbp.vm.value.id(v).to_u64()
@@ -1016,7 +1024,7 @@ pub fn VmHeap.get_prop_sym(h: VmHeap, obj: bbp.vm.value.Value, sym_id: i64) -> b
     bbp.vm.value.js_undefined()
 }
 
-pub fn VmHeap.get_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bbp.vm.value.Value {
+pub fn VmHeap.get_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bbp.vm.value.Value needs { HostStringBridge } {
     if bbp.vm.value.is_object(obj) {
         let poid = bbp.vm.value.id(obj).to_u64()
         if poid < h.objs.len() && h.objs[poid].kind is .JsProxy {
@@ -1171,7 +1179,7 @@ pub fn VmHeap.has_prop_sym(h: VmHeap, obj: bbp.vm.value.Value, sym_id: i64) -> b
     find_prop_chain(h, obj, "", sym_id).is_some()
 }
 
-pub fn VmHeap.has_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bool {
+pub fn VmHeap.has_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bool needs { HostStringBridge } {
     if bbp.vm.value.is_object(obj) {
         let poid = bbp.vm.value.id(obj).to_u64()
         if poid < h.objs.len() && h.objs[poid].kind is .JsProxy {
@@ -1201,7 +1209,7 @@ pub fn VmHeap.has_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit
     }
 }
 
-pub fn VmHeap.delete_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bool {
+pub fn VmHeap.delete_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bool needs { HostStringBridge } {
     if bbp.vm.value.is_object(obj) {
         let poid = bbp.vm.value.id(obj).to_u64()
         if poid < h.objs.len() && h.objs[poid].kind is .JsProxy {
@@ -1311,7 +1319,7 @@ pub fn VmHeap.define_accessor_prop(mut h: VmHeap, oid: u64, key: str, sym_id: i6
     h.define_accessor_prop_flags(oid, key, sym_id, getter, setter, true)
 }
 
-pub fn VmHeap.set_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value, val: bbp.vm.value.Value) {
+pub fn VmHeap.set_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value, val: bbp.vm.value.Value) needs { HostStringBridge } {
     if !bbp.vm.value.is_object(obj) { return }
     let oid = bbp.vm.value.id(obj).to_u64()
     if oid >= h.objs.len() { return }
@@ -1745,14 +1753,14 @@ priv fn make_closure(mut h: VmHeap, code: bbp.vm.code.Code, fid: u64, caps: [bbp
     bbp.vm.value.object(oid.to_i64())
 }
 
-pub fn VmHeap.call_sync_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> Result<bbp.vm.value.Value, EvalResult> {
+pub fn VmHeap.call_sync_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> Result<bbp.vm.value.Value, EvalResult> needs { HostStringBridge } {
     h.gc_inhibit += 1
     let r = call_sync_nt_inner(mut h, mut code, step_limit, callee, recv, args, constructing, new_target)
     h.gc_inhibit -= 1
     r
 }
 
-priv fn call_sync_nt_inner(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> Result<bbp.vm.value.Value, EvalResult> {
+priv fn call_sync_nt_inner(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> Result<bbp.vm.value.Value, EvalResult> needs { HostStringBridge } {
     let stop_depth = h.frames.len()
     let saved_loc_len = h.locals.len()
     let saved_op_len = h.operands.len()
@@ -1766,7 +1774,7 @@ priv fn call_sync_nt_inner(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit
         return .Err(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps })
     }
     if h.frames.len() > stop_depth {
-        if run_until_depth(mut h, mut code, step_limit, stop_depth) is .Some(er) {
+        if run_until_depth_b(mut h, mut code, step_limit, stop_depth) is .Some(er) {
             while h.frames.len() > stop_depth {
                 let _ = h.frames.pop() catch { std.NotFound { .. } => break }
             }
@@ -1793,7 +1801,7 @@ priv fn call_sync_nt_inner(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit
     .Ok(bbp.vm.value.js_undefined())
 }
 
-pub fn VmHeap.call_sync(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool) -> Result<bbp.vm.value.Value, EvalResult> {
+pub fn VmHeap.call_sync(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool) -> Result<bbp.vm.value.Value, EvalResult> needs { HostStringBridge } {
     let nt = if constructing { callee } else { bbp.vm.value.js_undefined() }
     h.call_sync_nt(mut code, step_limit, callee, recv, args, constructing, nt)
 }
@@ -1920,7 +1928,7 @@ pub fn promise_reject(mut h: VmHeap, pid: u32, reason: bbp.vm.value.Value) {
     }
 }
 
-pub fn promise_resolve_with(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, pid: u32, resolution: bbp.vm.value.Value) {
+pub fn promise_resolve_with(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, pid: u32, resolution: bbp.vm.value.Value) needs { HostStringBridge } {
     if bbp.vm.value.is_object(resolution) {
         let roid = bbp.vm.value.id(resolution).to_u64()
         if roid < h.objs.len() && (h.objs[roid].kind is .JsPromise) && h.objs[roid].func_id == pid {
@@ -1991,7 +1999,7 @@ pub fn make_resolving_pair(mut h: VmHeap, pid: u32) -> (bbp.vm.value.Value, bbp.
     (res_fn, rej_fn)
 }
 
-priv fn invoke_promise_closure(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, cid: u64, args: [bbp.vm.value.Value]) -> bool {
+priv fn invoke_promise_closure(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, cid: u64, args: [bbp.vm.value.Value]) -> bool needs { HostStringBridge } {
     let cidx = h.objs[cid].func_id.to_u64()
     let c = h.promise_closures[cidx]
     let arg0 = if args.is_empty() { bbp.vm.value.js_undefined() } else { args[0] }
@@ -2115,12 +2123,12 @@ priv fn invoke_promise_closure(mut h: VmHeap, mut code: bbp.vm.code.Code, step_l
     true
 }
 
-priv fn push_call(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool) -> bool {
+priv fn push_call(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool) -> bool needs { HostStringBridge } {
     let nt = if constructing { callee } else { bbp.vm.value.js_undefined() }
     push_call_nt(mut h, mut code, step_limit, callee, recv, args, constructing, nt)
 }
 
-priv fn push_call_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> bool {
+priv fn push_call_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, callee: bbp.vm.value.Value, recv: bbp.vm.value.Value, args: [bbp.vm.value.Value], constructing: bool, new_target: bbp.vm.value.Value) -> bool needs { HostStringBridge } {
     if !bbp.vm.value.is_object(callee) {
         h.fault = .TypeError
         return false
@@ -2391,7 +2399,7 @@ priv fn raise_val(mut h: VmHeap, exc: bbp.vm.value.Value, stop_depth: u64) -> Op
     }
 }
 
-priv fn return_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, val: bbp.vm.value.Value, stop_depth: u64) -> Option<EvalResult> {
+priv fn return_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, val: bbp.vm.value.Value, stop_depth: u64) -> Option<EvalResult> needs { HostStringBridge } {
     let top = h.frames.len() - 1
     let async_outer: Option<bbp.vm.value.Value> = .None
     let gen_outer: Option<bbp.vm.value.Value> = .None
@@ -2521,7 +2529,7 @@ priv fn exec_cold_ins(
     f: bbp.vm.code.Function,
     pc: u64,
     ins: bbp.vm.code.Ins
-) -> Option<EvalResult> {
+) -> Option<EvalResult> needs { HostStringBridge } {
     match ins {
         .NewTarget => {
             h.operands.push(h.frames[top].new_target)
@@ -3602,7 +3610,7 @@ pub fn eval_indirect(
     mut code: bbp.vm.code.Code,
     step_limit: i64,
     src_val: bbp.vm.value.Value
-) -> bbp.vm.value.Value {
+) -> bbp.vm.value.Value needs { HostStringBridge } {
     if !bbp.vm.value.is_string(src_val) {
         return src_val
     }
@@ -3638,7 +3646,7 @@ pub fn construct_dynamic_function(
     mut code: bbp.vm.code.Code,
     step_limit: i64,
     args: [bbp.vm.value.Value]
-) -> bbp.vm.value.Value {
+) -> bbp.vm.value.Value needs { HostStringBridge } {
     let n = args.len()
     let arg_units: Vec<Vec<u16>> = Vec.with_capacity(n)
     for i in 0..n {
@@ -3688,7 +3696,7 @@ priv fn exec_direct_eval(
     argc_u16: u16,
     method: bool,
     spread: bool
-) -> Option<EvalResult> {
+) -> Option<EvalResult> needs { HostStringBridge } {
     let args: Vec<bbp.vm.value.Value> = []
     let callee = bbp.vm.value.js_undefined()
     let recv = bbp.vm.value.js_undefined()
@@ -3805,7 +3813,7 @@ priv fn get_sync_iterator_record(
     stop_depth: u64,
     iterable: bbp.vm.value.Value,
     set_sync_flag: bool
-) -> Option<EvalResult> {
+) -> Option<EvalResult> needs { HostStringBridge } {
     if bbp.vm.value.is_null(iterable) || bbp.vm.value.is_undefined(iterable) {
         let _ = h.throw_error(h.type_err_proto, "TypeError", "value is not iterable")
         return handle_call_fail(mut h, stop_depth)
@@ -3922,7 +3930,7 @@ priv fn get_sync_iterator_record(
     .None
 }
 
-priv fn await_suspended(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, stop_depth: u64, top: u64) -> Option<EvalResult> {
+priv fn await_suspended(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, stop_depth: u64, top: u64) -> Option<EvalResult> needs { HostStringBridge } {
     let awaited = pop_op(mut h)
     let hi = h.handlers.len()
     let found_ah: Option<u64> = .None
@@ -4032,6 +4040,12 @@ priv fn await_suspended(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i
 }
 
 pub fn run_jobs(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64) -> EvalResult {
+    provide { HostStringBridge.None } {
+        run_jobs_b(mut h, mut code, step_limit)
+    }
+}
+
+priv fn run_jobs_b(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64) -> EvalResult needs { HostStringBridge } {
     let limit = h.steps + step_limit
     while h.microtask_head < h.microtasks.len() {
         if h.steps >= limit {
@@ -4066,7 +4080,7 @@ pub fn run_jobs(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64) -> E
                 } else {
                     h.operands.push(task.value)
                 }
-                let _ = run_until_depth(mut h, mut code, limit, 0)
+                let _ = run_until_depth_b(mut h, mut code, limit, 0)
                 if h.fault != .None {
                     return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps }
                 }
@@ -4526,7 +4540,7 @@ priv fn async_gen_run_step(
     is_await_resume: bool,
     resume_val: bbp.vm.value.Value,
     resume_kind: u8
-) {
+) needs { HostStringBridge } {
     h.gc_inhibit += 1
     async_gen_run_step_inner(mut h, mut code, step_limit, agid, gen_val, is_await_resume, resume_val, resume_kind)
     h.gc_inhibit -= 1
@@ -4541,7 +4555,7 @@ priv fn async_gen_run_step_inner(
     is_await_resume: bool,
     resume_val: bbp.vm.value.Value,
     resume_kind: u8
-) {
+) needs { HostStringBridge } {
     let stop_depth = h.frames.len()
     let lb = h.locals.len()
     let ob = h.operands.len()
@@ -4579,18 +4593,18 @@ priv fn async_gen_run_step_inner(
         if resume_kind == 2 {
             match raise_val(mut h, resume_val, stop_depth) {
                 .Some(er) => .Some(er)
-                .None => run_until_depth(mut h, mut code, step_limit, stop_depth)
+                .None => run_until_depth_b(mut h, mut code, step_limit, stop_depth)
             }
         } else {
             h.operands.push(resume_val)
-            run_until_depth(mut h, mut code, step_limit, stop_depth)
+            run_until_depth_b(mut h, mut code, step_limit, stop_depth)
         }
     } else {
         if prev_state == 1 {
             h.operands.push(resume_val)
             h.operands.push(bbp.vm.value.number(resume_kind.to_f64()))
         }
-        run_until_depth(mut h, mut code, step_limit, stop_depth)
+        run_until_depth_b(mut h, mut code, step_limit, stop_depth)
     }
     while h.frames.len() > stop_depth {
         let _ = h.frames.pop() catch { std.NotFound { .. } => break }
@@ -4638,7 +4652,7 @@ priv fn async_gen_drain(
     step_limit: i64,
     agid: u64,
     gen_val: bbp.vm.value.Value
-) {
+) needs { HostStringBridge } {
     while h.async_gens[agid].queue_head < h.async_gens[agid].queue.len()
         && !h.async_gens[agid].waiting_await
         && h.fault == .None {
@@ -4692,7 +4706,7 @@ pub fn async_gen_enqueue(
     recv: bbp.vm.value.Value,
     kind: u8,
     arg: bbp.vm.value.Value
-) -> bbp.vm.value.Value {
+) -> bbp.vm.value.Value needs { HostStringBridge } {
     let p = alloc_promise(mut h)
     let pid = h.objs[bbp.vm.value.id(p).to_u64()].func_id
     if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsAsyncGenerator) {
@@ -4716,7 +4730,7 @@ pub fn gen_resume(
     gen_val: bbp.vm.value.Value,
     kind: u8,
     arg: bbp.vm.value.Value
-) -> bbp.vm.value.Value {
+) -> bbp.vm.value.Value needs { HostStringBridge } {
     h.gc_inhibit += 1
     let r = gen_resume_inner(mut h, mut code, step_limit, gen_val, kind, arg)
     h.gc_inhibit -= 1
@@ -4730,7 +4744,7 @@ priv fn gen_resume_inner(
     gen_val: bbp.vm.value.Value,
     kind: u8,
     arg: bbp.vm.value.Value
-) -> bbp.vm.value.Value {
+) -> bbp.vm.value.Value needs { HostStringBridge } {
     if !bbp.vm.value.is_object(gen_val) || !(h.objs[bbp.vm.value.id(gen_val).to_u64()].kind is .JsGenerator) {
         return h.throw_error(h.type_err_proto, "TypeError", "Method Generator.prototype called on incompatible receiver")
     }
@@ -4789,7 +4803,7 @@ priv fn gen_resume_inner(
         h.operands.push(arg)
         h.operands.push(bbp.vm.value.number(kind.to_f64()))
     }
-    let raw_val = match run_until_depth(mut h, mut code, step_limit, stop_depth) {
+    let raw_val = match run_until_depth_b(mut h, mut code, step_limit, stop_depth) {
         .Some(er) => {
             while h.frames.len() > stop_depth {
                 let _ = h.frames.pop() catch { std.NotFound { .. } => break }
@@ -5120,6 +5134,12 @@ priv fn note_method_call(mut lc: bbp.vm.numeric_loop.LoopCache, fid: u64) -> boo
 }
 
 pub fn run_until_depth(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, stop_depth: u64) -> Option<EvalResult> {
+    provide { HostStringBridge.None } {
+        run_until_depth_b(mut h, mut code, step_limit, stop_depth)
+    }
+}
+
+priv fn run_until_depth_b(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, stop_depth: u64) -> Option<EvalResult> needs { HostStringBridge } {
     let lc = bbp.vm.numeric_loop.LoopCache.new()
     run_until_depth_inner(mut h, mut code, step_limit, stop_depth, mut lc, false)
 }
@@ -5131,7 +5151,9 @@ pub fn run_until_depth_jit_step(
     stop_depth: u64,
     mut lc: bbp.vm.numeric_loop.LoopCache
 ) -> Option<EvalResult> {
-    run_until_depth_inner(mut h, mut code, step_limit, stop_depth, mut lc, true)
+    provide { HostStringBridge.None } {
+        run_until_depth_inner(mut h, mut code, step_limit, stop_depth, mut lc, true)
+    }
 }
 
 priv fn run_until_depth_inner(
@@ -5141,7 +5163,7 @@ priv fn run_until_depth_inner(
     stop_depth: u64,
     mut lc: bbp.vm.numeric_loop.LoopCache,
     jit_yield: bool
-) -> Option<EvalResult> {
+) -> Option<EvalResult> needs { HostStringBridge } {
     loop {
         if h.frames.len() <= stop_depth {
             return .None
@@ -5650,13 +5672,15 @@ priv fn run_until_depth_inner(
 }
 
 pub fn prepare_run_code(mut code: bbp.vm.code.Code, step_limit: i64) -> (VmHeap, bool) {
-    let h = init_heap(code)
-    if !code.valid || code.functions.is_empty() {
-        return (move h, false)
+    provide { HostStringBridge.None } {
+        let h = init_heap(code)
+        if !code.valid || code.functions.is_empty() {
+            return (move h, false)
+        }
+        let entry = make_closure(mut h, code, 0, [])
+        let _ = push_call(mut h, mut code, step_limit, entry, bbp.vm.value.js_undefined(), [], false)
+        (move h, true)
     }
-    let entry = make_closure(mut h, code, 0, [])
-    let _ = push_call(mut h, mut code, step_limit, entry, bbp.vm.value.js_undefined(), [], false)
-    (move h, true)
 }
 
 pub fn empty_heap_pub(fault: bbp.vm.code.Fault) -> VmHeap {
@@ -5664,52 +5688,56 @@ pub fn empty_heap_pub(fault: bbp.vm.code.Fault) -> VmHeap {
 }
 
 pub fn prepare_session_script(mut s: SessionVm, source: [u8], step_limit: i64) -> (bool, i64) {
-    let p = bbp.vm.js_syntax.Tree.new()
-    p.mode = .Script
-    p.inherited_strict = false
-    let gsp: Vec<u8> = []
-    if !bbp.vm.js_lower.compile(mut p, source, mut gsp) {
-        s.heap.fault = .SyntaxError
-        return (false, s.heap.steps)
+    provide { HostStringBridge.None } {
+        let p = bbp.vm.js_syntax.Tree.new()
+        p.mode = .Script
+        p.inherited_strict = false
+        let gsp: Vec<u8> = []
+        if !bbp.vm.js_lower.compile(mut p, source, mut gsp) {
+            s.heap.fault = .SyntaxError
+            return (false, s.heap.steps)
+        }
+        let new_code = bbp.vm.code.Code.default()
+        if !bbp.vm.code.load_bytes(mut new_code, gsp) || !new_code.valid || new_code.functions.is_empty() {
+            s.heap.fault = .InvalidState
+            return (false, s.heap.steps)
+        }
+        let entry_fid: u64 = if !s.initialized {
+            s.heap = init_heap(new_code)
+            s.code = move new_code
+            s.initialized = true
+            0
+        } else {
+            append_session_code(mut s.heap, mut s.code, new_code)
+        }
+        s.heap.threw = false
+        s.heap.fault = .None
+        s.heap.frames.clear()
+        s.heap.locals.clear()
+        s.heap.operands.clear()
+        s.heap.handlers.clear()
+        let entry = make_closure(mut s.heap, s.code, entry_fid, [])
+        let limit = s.heap.steps + step_limit
+        let _ = push_call(mut s.heap, mut s.code, limit, entry, bbp.vm.value.js_undefined(), [], false)
+        (true, limit)
     }
-    let new_code = bbp.vm.code.Code.default()
-    if !bbp.vm.code.load_bytes(mut new_code, gsp) || !new_code.valid || new_code.functions.is_empty() {
-        s.heap.fault = .InvalidState
-        return (false, s.heap.steps)
-    }
-    let entry_fid: u64 = if !s.initialized {
-        s.heap = init_heap(new_code)
-        s.code = move new_code
-        s.initialized = true
-        0
-    } else {
-        append_session_code(mut s.heap, mut s.code, new_code)
-    }
-    s.heap.threw = false
-    s.heap.fault = .None
-    s.heap.frames.clear()
-    s.heap.locals.clear()
-    s.heap.operands.clear()
-    s.heap.handlers.clear()
-    let entry = make_closure(mut s.heap, s.code, entry_fid, [])
-    let limit = s.heap.steps + step_limit
-    let _ = push_call(mut s.heap, mut s.code, limit, entry, bbp.vm.value.js_undefined(), [], false)
-    (true, limit)
 }
 
 pub fn run_code(mut code: bbp.vm.code.Code, step_limit: i64) -> (VmHeap, EvalResult) {
-    let h = init_heap(code)
-    if !code.valid || code.functions.is_empty() {
-        return (move h, EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: 0 })
-    }
-    let entry = make_closure(mut h, code, 0, [])
-    let _ = push_call(mut h, mut code, step_limit, entry, bbp.vm.value.js_undefined(), [], false)
-    match run_until_depth(mut h, mut code, step_limit, 0) {
-        .Some(res) => (move h, res)
-        .None => {
-            let v = pop_op(mut h)
-            let st = h.steps
-            (move h, EvalResult { status: .Returned, value: v, fault: .None, steps: st })
+    provide { HostStringBridge.None } {
+        let h = init_heap(code)
+        if !code.valid || code.functions.is_empty() {
+            return (move h, EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: 0 })
+        }
+        let entry = make_closure(mut h, code, 0, [])
+        let _ = push_call(mut h, mut code, step_limit, entry, bbp.vm.value.js_undefined(), [], false)
+        match run_until_depth_b(mut h, mut code, step_limit, 0) {
+            .Some(res) => (move h, res)
+            .None => {
+                let v = pop_op(mut h)
+                let st = h.steps
+                (move h, EvalResult { status: .Returned, value: v, fault: .None, steps: st })
+            }
         }
     }
 }
@@ -5901,6 +5929,12 @@ pub fn compile_script_gsp(source: [u8]) -> Option<Vec<u8>> {
 }
 
 pub fn SessionVm.eval_gsp(mut s: SessionVm, gsp: [u8], step_limit: i64) -> EvalResult {
+    provide { HostStringBridge.None } {
+        s.eval_gsp_bridged(gsp, step_limit)
+    }
+}
+
+pub fn SessionVm.eval_gsp_bridged(mut s: SessionVm, gsp: [u8], step_limit: i64) -> EvalResult needs { HostStringBridge } {
     let new_code = bbp.vm.code.Code.default()
     if !bbp.vm.code.load_bytes(mut new_code, gsp) || !new_code.valid || new_code.functions.is_empty() {
         return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: s.heap.steps }
@@ -5922,7 +5956,7 @@ pub fn SessionVm.eval_gsp(mut s: SessionVm, gsp: [u8], step_limit: i64) -> EvalR
     let entry = make_closure(mut s.heap, s.code, entry_fid, [])
     let limit = s.heap.steps + step_limit
     let _ = push_call(mut s.heap, mut s.code, limit, entry, bbp.vm.value.js_undefined(), [], false)
-    match run_until_depth(mut s.heap, mut s.code, limit, 0) {
+    match run_until_depth_b(mut s.heap, mut s.code, limit, 0) {
         .Some(res) => {
             if res.status != .Returned {
                 s.heap.frames.clear()
@@ -5943,10 +5977,16 @@ pub fn SessionVm.eval_gsp(mut s: SessionVm, gsp: [u8], step_limit: i64) -> EvalR
 }
 
 pub fn SessionVm.eval_script(mut s: SessionVm, source: [u8], step_limit: i64) -> EvalResult {
+    provide { HostStringBridge.None } {
+        s.eval_script_bridged(source, step_limit)
+    }
+}
+
+pub fn SessionVm.eval_script_bridged(mut s: SessionVm, source: [u8], step_limit: i64) -> EvalResult needs { HostStringBridge } {
     let .Some(gsp) = compile_script_gsp(source) else {
         return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .SyntaxError, steps: s.heap.steps }
     }
-    s.eval_gsp(gsp.view_of(), step_limit)
+    s.eval_gsp_bridged(gsp.view_of(), step_limit)
 }
 
 pub fn SessionVm.call_fn(
@@ -5956,6 +5996,18 @@ pub fn SessionVm.call_fn(
     args: [bbp.vm.value.Value]
     step_limit: i64
 ) -> EvalResult {
+    provide { HostStringBridge.None } {
+        s.call_fn_bridged(callee, recv, args, step_limit)
+    }
+}
+
+pub fn SessionVm.call_fn_bridged(
+    mut s: SessionVm
+    callee: bbp.vm.value.Value
+    recv: bbp.vm.value.Value
+    args: [bbp.vm.value.Value]
+    step_limit: i64
+) -> EvalResult needs { HostStringBridge } {
     if !s.initialized {
         return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: s.heap.steps }
     }
@@ -5989,7 +6041,7 @@ pub fn SessionVm.call_fn(
         }
         return EvalResult { status: .Returned, value: v, fault: .None, steps: s.heap.steps }
     }
-    match run_until_depth(mut s.heap, mut s.code, limit, 0) {
+    match run_until_depth_b(mut s.heap, mut s.code, limit, 0) {
         .Some(res) => {
             if res.status != .Returned {
                 s.heap.frames.clear()
@@ -6144,7 +6196,9 @@ pub fn start_call_frame(
     h.locals.clear()
     h.operands.clear()
     h.handlers.clear()
-    push_call(mut h, mut code, step_limit, callee, recv, args, false)
+    provide { HostStringBridge.None } {
+        push_call(mut h, mut code, step_limit, callee, recv, args, false)
+    }
 }
 
 pub fn run_eval_slice(

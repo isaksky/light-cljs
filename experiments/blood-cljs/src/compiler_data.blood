@@ -934,7 +934,53 @@ pub struct DiagnosticLocation {
     pub text: str
 }
 
-priv fn add_form_from_data(
+pub fn DatumArena.import_from(mut dst: DatumArena, src: DatumArena, id: DatumId) -> DatumId {
+    let e = src.entries[id.index]
+    let inner = match e.kind {
+        .Nil => dst.nil()
+        .Boolean(b) => dst.boolean(b)
+        .Integer(n) => dst.integer(n)
+        .Double(x) => dst.double(x)
+        .Ratio { numerator, denominator } => dst.ratio(numerator, denominator)
+        .Character(c) => dst.character(c)
+        .String(u) => dst.string(u16_slice_clone(u.view_of()))
+        .Symbol(n) => dst.symbol(n.clone())
+        .Keyword(n) => dst.keyword(n.clone())
+        .List(cs) => {
+            let items: Vec<DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { items.push(dst.import_from(src, cs[i])) }
+            dst.list(move items)
+        }
+        .Vector(cs) => {
+            let items: Vec<DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { items.push(dst.import_from(src, cs[i])) }
+            dst.vector(move items)
+        }
+        .Map(cs) => {
+            let items: Vec<DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { items.push(dst.import_from(src, cs[i])) }
+            dst.map(move items)
+        }
+        .Set(cs) => {
+            let items: Vec<DatumId> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() { items.push(dst.import_from(src, cs[i])) }
+            dst.set(move items)
+        }
+        .CompilerLiteral { kind, payload } => {
+            let p = dst.import_from(src, payload)
+            dst.compiler_literal(kind, p)
+        }
+    }
+    match e.metadata {
+        .Some(mid) => {
+            let m = dst.import_from(src, mid)
+            dst.with_meta(inner, m) ?? inner
+        }
+        .None => inner
+    }
+}
+
+pub fn add_form_from_data(
     arena: DatumArena,
     datum: DatumId,
     span: SpanRef,

@@ -529,6 +529,74 @@ pub fn ObservationLog.executes_ns(mut log: ObservationLog, source: u64) {
     log.executes.push(s)
 }
 
+pub fn InputRecord.clone_rec(r: InputRecord) -> InputRecord {
+    let hs: Vec<u32> = Vec.with_capacity(r.helpers.len())
+    hs.append_copy(r.helpers)
+    InputRecord {
+        own: r.own
+        helpers: move hs
+        initializer: r.initializer
+        input: r.input.clone_input()
+    }
+}
+
+pub fn ObservationLog.clone_log(log: ObservationLog) -> ObservationLog {
+    let loaded: Vec<(u32, u32)> = Vec.with_capacity(log.loaded.len())
+    loaded.append_copy(log.loaded)
+    let named: Vec<(u32, str, EdgeKinds)> = Vec.with_capacity(log.named.len())
+    for i in 0..log.named.len() {
+        named.push((log.named[i].0, log.named[i].1.clone(), log.named[i].2))
+    }
+    let absent: Vec<(u32, str)> = Vec.with_capacity(log.absent.len())
+    for i in 0..log.absent.len() {
+        absent.push((log.absent[i].0, log.absent[i].1.clone()))
+    }
+    let executes: Vec<u32> = Vec.with_capacity(log.executes.len())
+    executes.append_copy(log.executes)
+    let inputs: Vec<InputRecord> = Vec.with_capacity(log.inputs.len())
+    for i in 0..log.inputs.len() {
+        inputs.push(log.inputs[i].clone_rec())
+    }
+    ObservationLog {
+        loaded: move loaded
+        window: log.window
+        named: move named
+        absent: move absent
+        executes: move executes
+        inputs: move inputs
+        configuration: log.configuration
+    }
+}
+
+pub fn ObservationLog.merge_from(mut dst: ObservationLog, src: ObservationLog) {
+    for i in 0..src.loaded.len() {
+        dst.loaded_ns(src.loaded[i].0.to_u64(), src.loaded[i].1.to_u64())
+    }
+    for i in 0..src.named.len() {
+        dst.named_for(src.named[i].0, src.named[i].1, src.named[i].2)
+    }
+    for i in 0..src.absent.len() {
+        dst.absent_ns(src.absent[i].0.to_u64(), src.absent[i].1)
+    }
+    for i in 0..src.executes.len() {
+        dst.executes_ns(src.executes[i].to_u64())
+    }
+    for i in 0..src.inputs.len() {
+        dst.inputs.push(src.inputs[i].clone_rec())
+    }
+    if dst.configuration.is_none() && src.configuration.is_some() {
+        dst.configuration = src.configuration
+    }
+}
+
+pub fn ObservationLog.clear(mut log: ObservationLog) {
+    log.loaded.clear()
+    log.named.clear()
+    log.absent.clear()
+    log.executes.clear()
+    log.inputs.clear()
+}
+
 pub struct LoadedRequire {
     pub written: str
     pub target: str

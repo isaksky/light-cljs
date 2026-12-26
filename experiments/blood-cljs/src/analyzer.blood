@@ -117,7 +117,7 @@ priv fn register_namespace_context(mut a: Analyzer) needs { ResolutionBase } {
     }
 }
 
-priv fn an_drain_deferred(mut a: Analyzer) needs { ResolutionBase } fails { LocatedAnalysisError } {
+priv fn an_drain_deferred(mut a: Analyzer) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
     if a.deferred.len() == 0 {
         return
     }
@@ -259,7 +259,7 @@ priv fn run_single_analysis_core(
         scope
     )
     a.assertions_enabled = assertions_enabled
-    provide { ResolutionBase.Empty } {
+    provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent } {
         register_namespace_context(mut a)
         let root_res: Result<light_cljs.ir.ExprId, light_cljs.ir.AnalysisError> = try {
             let root = an_body(mut a, prepared.roots, light_cljs.tokenizer.Span { start: 0, end: source.len() }, .Return)?
@@ -343,7 +343,7 @@ pub fn analyze_compiler_form(
         move core_bindings,
         scope
     )
-    provide { ResolutionBase.Empty } {
+    provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent } {
         let nid = an_import_form(mut a, move form)?
         register_namespace_context(mut a)
         let root = an_body(mut a, [nid], light_cljs.tokenizer.Span { start: 0, end: source_text.len() }, .Return)?
@@ -392,7 +392,7 @@ priv fn drain_one_pending_located(
     mut js_globals_index: Map<str, u64>
     mut js_globals_indexed: u64
     mut dirty_meta_globals: Vec<u64>
-) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) needs { ResolutionBase } fails { LocatedAnalysisError } {
+) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
     p.analyzer.program = move program
     p.analyzer.globals_store = move store
     p.analyzer.globals = globals
@@ -461,7 +461,7 @@ priv fn drain_one_pending(
     mut loaded_namespaces_indexed: u64
     mut js_globals_index: Map<str, u64>
     mut js_globals_indexed: u64
-) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let dummy_dirty: Vec<u64> = []
     match try drain_one_pending_located(
         move p, move program, move store, globals, move core_bindings, move macro_host,
@@ -980,10 +980,10 @@ pub fn NamespaceAnalysis.engine_cursor(na: NamespaceAnalysis) -> u64 {
     na.macro_host.delta_len()
 }
 
-pub fn NamespaceAnalysis.capture_engine_snapshot(
+pub fn NamespaceAnalysis.capture_engine_snapshot_io(
     mut na: NamespaceAnalysis
-) -> Result<light_cljs.compilation_session.EngineSnapshot, str> {
-    na.macro_host.sync_definitions_delta(na.program)?
+) -> Result<light_cljs.compilation_session.EngineSnapshot, str> needs { light_cljs.build_services.ResourceIo } {
+    na.macro_host.sync_definitions_delta_io(na.program)?
     let cursor = na.macro_host.delta_len()
     light_cljs.compilation_session.EngineSnapshot.from_macro_host_delta(
         mut na.macro_host,
@@ -992,6 +992,66 @@ pub fn NamespaceAnalysis.capture_engine_snapshot(
         0,
         0
     )
+}
+
+pub fn NamespaceAnalysis.set_analyzing_site(
+    mut na: NamespaceAnalysis,
+    index: u64,
+    ns_name: str,
+    file: Option<str>
+) {
+    na.macro_host.set_analyzing_site(index, ns_name, file)
+}
+
+pub fn NamespaceAnalysis.register_source_site(
+    mut na: NamespaceAnalysis,
+    index: u64,
+    ns_name: str,
+    file: Option<str>
+) {
+    na.macro_host.register_source_site(index, ns_name, file)
+}
+
+pub fn NamespaceAnalysis.export_macro_units(na: NamespaceAnalysis) -> Vec<(str, str, str, u64, u64)> {
+    na.macro_host.export_macro_units()
+}
+
+pub fn NamespaceAnalysis.take_observation_log(
+    mut na: NamespaceAnalysis
+) -> light_cljs.dependency_manifest.ObservationLog {
+    na.macro_host.take_observation_log()
+}
+
+pub fn NamespaceAnalysis.clone_observation_log(
+    na: NamespaceAnalysis
+) -> light_cljs.dependency_manifest.ObservationLog {
+    na.macro_host.clone_observation_log()
+}
+
+pub fn NamespaceAnalysis.merge_observation_log(
+    mut na: NamespaceAnalysis,
+    src: light_cljs.dependency_manifest.ObservationLog
+) {
+    na.macro_host.merge_observation_log(src)
+}
+
+pub fn NamespaceAnalysis.data_reader_count(na: NamespaceAnalysis) -> u64 {
+    na.macro_host.data_reader_count()
+}
+
+pub fn NamespaceAnalysis.register_compiler_data_reader(
+    mut na: NamespaceAnalysis,
+    tag: light_cljs.compiler_data.Name,
+    function_source: str
+) -> Result<(), str> {
+    na.macro_host.register_compiler_data_reader(tag, function_source)
+}
+
+pub fn NamespaceAnalysis.register_compiler_default_data_reader(
+    mut na: NamespaceAnalysis,
+    function_source: str
+) -> Result<(), str> {
+    na.macro_host.register_compiler_default_data_reader(function_source)
 }
 
 pub fn NamespaceAnalysis.pending_merges(na: NamespaceAnalysis) -> u64 {
@@ -1081,6 +1141,17 @@ pub fn NamespaceAnalysis.analyze_one(
     inp: NamespaceInput,
     is_entry_result: bool
 ) -> Vec<LazySiteRef> fails { LocatedAnalysisError } {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        na.analyze_one_io(inp, is_entry_result)?
+    }
+}
+
+pub fn NamespaceAnalysis.analyze_one_io(
+    mut na: NamespaceAnalysis,
+    inp: NamespaceInput,
+    is_entry_result: bool
+) -> Vec<LazySiteRef> needs { light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
+    na.macro_host.set_analyzing_site(inp.source_index, inp.name, inp.resolution.source_name)
     let first_lazy = na.program.lazy_targets.len()
     if na.pending_merges() > 0 && inp_needs_macro_drain(inp, na.macro_host.macros) {
         while na.drain_front()? is .Some(_) {}
@@ -1446,6 +1517,14 @@ pub fn NamespaceAnalysis.analyze_one(
 pub fn NamespaceAnalysis.drain_front(
     mut na: NamespaceAnalysis
 ) -> Option<Vec<LazySiteRef>> fails { LocatedAnalysisError } {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        na.drain_front_io()?
+    }
+}
+
+pub fn NamespaceAnalysis.drain_front_io(
+    mut na: NamespaceAnalysis
+) -> Option<Vec<LazySiteRef>> needs { light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
     if na.pending_head >= na.pending.len() {
         return .None
     }
@@ -1515,10 +1594,7 @@ pub fn NamespaceAnalysis.set_build_config(
     mut na: NamespaceAnalysis
     cfg: light_cljs.build_config.BuildConfiguration
 ) {
-    let entries = cfg.entries_view()
-    for i in 0..entries.len() {
-        na.macro_host.set_config(entries[i].0, entries[i].1)
-    }
+    na.macro_host.set_build_configuration(cfg)
 }
 
 pub fn NamespaceAnalysis.begin_capture(
@@ -1657,6 +1733,13 @@ pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
             m.definition.bytes.end.to_u64()
         ))
     }
+    let saved_fn_vars: Vec<(str, bool)> = Vec.with_capacity(artifact.declarations.globals.len())
+    for gi in 0..artifact.declarations.globals.len() {
+        let g = artifact.declarations.globals[gi]
+        if g.name != "<entry value>" && !g.name.contains(".") {
+            saved_fn_vars.push(("${g.ns_name}/${g.name}", g.function))
+        }
+    }
     let ns_name = source.ns_name.clone()
     let exprs_before = na.program.exprs.len()
     let outcome = light_cljs.artifact_install.install_with_macros(
@@ -1670,6 +1753,9 @@ pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
         mut na.warnings
     )?
     index_deftypes_range(na.program, exprs_before, mut na.record_field_counts)
+    for fi in 0..saved_fn_vars.len() {
+        na.macro_host.set_runtime_var_kind(saved_fn_vars[fi].0, saved_fn_vars[fi].1)
+    }
     for mi in 0..saved_macros.len() {
         let (mname, unit_js, site_src, s0, s1) = saved_macros[mi]
         na.macro_host.register_cached_macro("$ns_name/$mname", unit_js, site_src, s0, s1)
@@ -1702,6 +1788,13 @@ pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
             m.definition.bytes.end.to_u64()
         ))
     }
+    let saved_fn_vars: Vec<(str, bool)> = Vec.with_capacity(artifact.declarations.globals.len())
+    for gi in 0..artifact.declarations.globals.len() {
+        let g = artifact.declarations.globals[gi]
+        if g.name != "<entry value>" && !g.name.contains(".") {
+            saved_fn_vars.push(("${g.ns_name}/${g.name}", g.function))
+        }
+    }
     let ns_name = source.ns_name.clone()
     let exprs_before = na.program.exprs.len()
     let outcome = light_cljs.artifact_install.install_validated_with_macros(
@@ -1715,6 +1808,9 @@ pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
         mut na.warnings
     )?
     index_deftypes_range(na.program, exprs_before, mut na.record_field_counts)
+    for fi in 0..saved_fn_vars.len() {
+        na.macro_host.set_runtime_var_kind(saved_fn_vars[fi].0, saved_fn_vars[fi].1)
+    }
     for mi in 0..saved_macros.len() {
         let (mname, unit_js, site_src, s0, s1) = saved_macros[mi]
         na.macro_host.register_cached_macro("$ns_name/$mname", unit_js, site_src, s0, s1)
@@ -1872,7 +1968,7 @@ pub fn analyze_namespaces(
     let js_globals_index: Map<str, u64> = Map.new()
     let js_globals_indexed: u64 = 0
 
-    provide { ResolutionBase.Empty } {
+    provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent } {
         for ii in 0..inputs.len() {
         let inp = inputs[ii]
         if pending_head < pending.len() && inp_needs_macro_drain(inp, macro_host.macros) {
@@ -2197,6 +2293,25 @@ pub fn analyze_interactive_step(
     options: light_cljs.ir.AnalysisOptions
     assertions_enabled: bool
 ) -> AnalyzeResult fails { light_cljs.ir.AnalysisError } {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        analyze_interactive_step_io(
+            mut state, name, source, syntax, ns, aliases, r#requires, resolution, options, assertions_enabled
+        )?
+    }
+}
+
+pub fn analyze_interactive_step_io(
+    mut state: InteractiveState
+    name: str
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    ns: str
+    aliases: [AliasPair]
+    r#requires: [str]
+    resolution: NamespaceResolution
+    options: light_cljs.ir.AnalysisOptions
+    assertions_enabled: bool
+) -> AnalyzeResult needs { light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let prepared = compiler_syntax(source, syntax)
     let prog = light_cljs.ir.Program.new()
     for i in 0..state.namespaces.len() {

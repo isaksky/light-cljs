@@ -32,7 +32,7 @@ priv fn an_protocol_predicate_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     direct: bool
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     if args.len() != 2 {
         fail an_error(a, id, .InvalidForm("protocol predicate requires a protocol symbol and value"))
     }
@@ -75,7 +75,7 @@ priv fn an_defprotocol_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     if a.base_active { a.local_defs_dirty = true }
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("defprotocol requires a name"))
@@ -342,7 +342,7 @@ priv fn an_source_method(
     id: light_cljs.parser.NodeId,
     kind: MethodKind,
     fields: [TypeField]
-) -> light_cljs.ir.FnMethod needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.FnMethod needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let orig_nid = if an_has_generated(a, id) {
         id
     } else {
@@ -413,7 +413,7 @@ priv fn an_object_methods(
     fields: [TypeField],
     strict: bool,
     native: bool
-) -> Vec<light_cljs.ir.DispatchMethod> needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> Vec<light_cljs.ir.DispatchMethod> needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let has_proto = false
     let proto_is_builtin = false
     let proto_global = light_cljs.ir.GlobalId { index: 0 }
@@ -622,7 +622,7 @@ priv fn an_extend_type_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     if a.base_active { a.local_defs_dirty = true }
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("extend-type requires a type"))
@@ -676,7 +676,7 @@ priv fn an_specify_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     copy: bool
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("specify requires a value"))
     }
@@ -697,7 +697,7 @@ priv fn an_extend_protocol_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     if args.len() == 0 {
         fail an_error(a, id, .InvalidForm("extend-protocol requires a protocol"))
     }
@@ -737,7 +737,7 @@ priv fn an_extend_protocol_form(
 priv fn an_type_field_names(
     mut a: Analyzer,
     node_in: light_cljs.parser.NodeId
-) -> Vec<TypeField> needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> Vec<TypeField> needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let node = if an_has_generated(a, node_in) {
         node_in
     } else {
@@ -771,7 +771,7 @@ priv fn an_type_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     record: bool
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     if a.base_active { a.local_defs_dirty = true }
     if args.len() < 2 {
         fail an_error(a, id, .InvalidForm("type requires a name and field vector"))
@@ -871,7 +871,7 @@ priv fn an_raw_type_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext,
     record: bool
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     if a.base_active { a.local_defs_dirty = true }
     if args.len() < 3 || args.len() > 4 {
         fail an_error(a, id, .InvalidForm("deftype* requires a name, fields, protocol masks and optional body"))
@@ -930,7 +930,7 @@ priv fn an_reify_form(
     id: light_cljs.parser.NodeId,
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let captures: Vec<light_cljs.ir.LocalId> = []
     let seen_names: Set<str> = Set.new()
     let si = a.scopes.len()

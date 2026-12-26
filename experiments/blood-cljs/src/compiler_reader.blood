@@ -1160,6 +1160,26 @@ priv fn source_scalar(
     }
 }
 
+pub service TagReader {
+    fn read_tag(
+        tag: light_cljs.compiler_data.Name,
+        arena: light_cljs.compiler_data.DatumArena,
+        val_id: light_cljs.compiler_data.DatumId,
+        span: light_cljs.compiler_data.SpanRef
+    ) -> Result<Option<(light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId)>, str>
+}
+
+pub layer TagReader.None: TagReader {
+    fn read_tag(
+        _tag: light_cljs.compiler_data.Name,
+        _arena: light_cljs.compiler_data.DatumArena,
+        _val_id: light_cljs.compiler_data.DatumId,
+        _span: light_cljs.compiler_data.SpanRef
+    ) -> Result<Option<(light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId)>, str> {
+        .Ok(.None)
+    }
+}
+
 priv fn discard_before_input(
     mut st: LowererState,
     source: light_cljs.compiler_data.Source,
@@ -1170,7 +1190,7 @@ priv fn discard_before_input(
     end: u64,
     depth: u64,
     mut input: Vec<light_cljs.parser.NodeId>
-) fails { light_cljs.compiler_data.ReadError } {
+) needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     while st.next_discard < st.discarded.len() {
         let id = st.discarded[st.next_discard]
         let d_span = syntax.nodes[id.index].span
@@ -1210,7 +1230,7 @@ priv fn lower_read_next(
     mut name_gen: NameGen,
     mut input: Vec<light_cljs.parser.NodeId>,
     depth: u64
-) -> Option<light_cljs.compiler_data.FormId> fails { light_cljs.compiler_data.ReadError } {
+) -> Option<light_cljs.compiler_data.FormId> needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     loop {
         if input.len() == 0 {
             break .None
@@ -1247,7 +1267,7 @@ priv fn lower_required(
     mut input: Vec<light_cljs.parser.NodeId>,
     depth: u64,
     span: light_cljs.tokenizer.Span
-) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
+) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     match lower_read_next(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth)? {
         .Some(fid) => fid
         .None => fail lower_err(source, span.start, span.end, "Lower(MissingReaderForm)")
@@ -1263,7 +1283,7 @@ priv fn lower_children(
     mut name_gen: NameGen,
     children: [light_cljs.parser.NodeId],
     depth: u64
-) -> Vec<light_cljs.compiler_data.FormId> fails { light_cljs.compiler_data.ReadError } {
+) -> Vec<light_cljs.compiler_data.FormId> needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     let input = init_rev_stack(children)
     let out: Vec<light_cljs.compiler_data.FormId> = []
     while lower_read_next(mut st, source, syntax, view_ns, core, mut name_gen, mut input, depth)? is .Some(fid) {
@@ -1771,7 +1791,7 @@ priv fn lower_namespaced_map(
     map_id: light_cljs.parser.NodeId,
     span: light_cljs.tokenizer.Span,
     depth: u64
-) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
+) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     let .Some(spelling) = slice_eq_range(source.text, ns_span.start, ns_span.end) else {
         fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
     }
@@ -1862,7 +1882,7 @@ priv fn lower_tagged(
     span_in: light_cljs.tokenizer.Span,
     depth: u64,
     mut input: Vec<light_cljs.parser.NodeId>
-) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
+) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     let tag_sp = syntax.nodes[tag_id.index].span
     let .Some(tag_text) = slice_eq_range(source.text, tag_sp.start, tag_sp.end) else {
         fail lower_err(source, span_in.start, span_in.end, "Lower(InvalidSyntax)")
@@ -1874,6 +1894,29 @@ priv fn lower_tagged(
     let span = light_cljs.tokenizer.Span {
         start: span_in.start,
         end: if span_in.end > d_end { span_in.end } else { d_end }
+    }
+    let loc_span = make_span_ref(source.id, span.start, span.end)
+    match TagReader.read_tag(tag, st.arena, st.values[data.index], loc_span) {
+        .Err(msg) => {
+            fail light_cljs.compiler_data.ReadError {
+                message: "while reading #$tag_text: $msg"
+                span: loc_span
+                related: .None
+            }
+        }
+        .Ok(.Some((out_arena, out_id))) => {
+            let copied = st.arena.import_from(out_arena, out_id)
+            return light_cljs.compiler_data.add_form_from_data(
+                st.arena,
+                copied,
+                loc_span,
+                .DataReader(tag.clone()),
+                mut st.nodes,
+                mut st.values,
+                mut st.spans
+            )
+        }
+        .Ok(.None) => ()
     }
     if tag.ns.is_none() {
         let tag_name = light_cljs.compiler_data.utf16_to_utf8_lossy(tag.name)
@@ -1945,7 +1988,7 @@ priv fn lower_anonymous(
     children: [light_cljs.parser.NodeId],
     span: light_cljs.tokenizer.Span,
     depth: u64
-) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
+) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     if st.anonymous.is_some() {
         fail lower_err(source, span.start, span.end, "Lower(InvalidSyntax)")
     }
@@ -2084,7 +2127,7 @@ priv fn lower_node(
     id: light_cljs.parser.NodeId,
     depth: u64,
     mut input: Vec<light_cljs.parser.NodeId>
-) -> light_cljs.compiler_data.FormId fails { light_cljs.compiler_data.ReadError } {
+) -> light_cljs.compiler_data.FormId needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     if id.index >= syntax.nodes.len() {
         fail lower_err(source, 0, 0, "Lower(InvalidSyntax)")
     }
@@ -2199,6 +2242,20 @@ pub fn lower_form(
     discards: [light_cljs.parser.NodeId],
     mut name_gen: NameGen
 ) -> light_cljs.compiler_data.Form fails { light_cljs.compiler_data.ReadError } {
+    provide { TagReader.None } {
+        lower_form_with_tag_reader(source, syntax, root, view_ns, core, discards, mut name_gen)?
+    }
+}
+
+pub fn lower_form_with_tag_reader(
+    source: light_cljs.compiler_data.Source,
+    syntax: light_cljs.parser.SyntaxTree,
+    root: light_cljs.parser.NodeId,
+    view_ns: NamespaceView,
+    core: CoreBindings,
+    discards: [light_cljs.parser.NodeId],
+    mut name_gen: NameGen
+) -> light_cljs.compiler_data.Form needs { TagReader } fails { light_cljs.compiler_data.ReadError } {
     let rspan = syntax.nodes[root.index].span
     let filtered: Vec<light_cljs.parser.NodeId> = []
     for i in 0..discards.len() {

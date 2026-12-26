@@ -1089,3 +1089,92 @@ pub fn output_key(
     emission_fields(mut fp, opts)
     fp.finish()
 }
+
+priv fn candidates_eq(
+    a: [light_cljs.dependency_manifest.Candidate],
+    b: [light_cljs.dependency_manifest.Candidate]
+) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].path != b[i].path || a[i].present != b[i].present {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+pub fn inputs_unchanged(
+    inputs: [light_cljs.dependency_manifest.ExternalInput],
+    backend: light_cljs.source_provider.SourceBackend
+) -> Result<(), Mismatch> needs { std.sys.Fs } {
+    for i in 0..inputs.len() {
+        match inputs[i] {
+            .Resource(res) => {
+                if backend.resource_supply() is .Absent {
+                    return .Err(.Inputs)
+                }
+                let ans = backend.load_resource(res.path)
+                if !candidates_eq(ans.candidates.view_of(), res.candidates.view_of()) {
+                    return .Err(.Inputs)
+                }
+                let ok = match (ans.outcome, res.found) {
+                    (.NotFound, .None) => true
+                    (.Found(now), .Some(then_res)) => {
+                        let nb: [u8] = now.text
+                        opt_str_eq(now.identity, then_res.identity)
+                            && nb.len() == then_res.bytes
+                            && light_cljs.sha256.digest(nb) == then_res.sha256
+                    }
+                    (.Ambiguous(_), .None) => true
+                    _ => false
+                }
+                if !ok {
+                    return .Err(.Inputs)
+                }
+            }
+            _ => ()
+        }
+    }
+    .Ok(())
+}
+
+pub fn fingerprint_data_readers(
+    mut fp: light_cljs.sha256.Fingerprint,
+    units: [(light_cljs.compiler_data.Name, str)],
+    default_unit: Option<str>
+) {
+    let sorted: Vec<(Option<str>, str, str)> = Vec.with_capacity(units.len())
+    for i in 0..units.len() {
+        let (tag, u) = units[i]
+        let ns_s: Option<str> = match tag.ns {
+            .Some(u16s) => .Some(light_cljs.compiler_data.utf16_to_utf8_lossy(u16s))
+            .None => .None
+        }
+        let nm_s = light_cljs.compiler_data.utf16_to_utf8_lossy(tag.name)
+        sorted.push((move ns_s, move nm_s, u.clone()))
+    }
+    sorted.sort_by { a, b =>
+        let ns_ord = match (a.0, b.0) {
+            (.None, .None) => Ordering.Equal
+            (.None, .Some(_)) => Ordering.Less
+            (.Some(_), .None) => Ordering.Greater
+            (.Some(x), .Some(y)) => light_cljs.build_config.cmp_str_bytes(x, y)
+        }
+        if ns_ord != .Equal { ns_ord } else { light_cljs.build_config.cmp_str_bytes(a.1, b.1) }
+    }
+    fp.count(sorted.len())
+    for i in 0..sorted.len() {
+        fp.optional_text(sorted[i].0)
+        fp.text(sorted[i].1)
+        fp.text(sorted[i].2)
+    }
+    fp.optional_text(default_unit)
+}

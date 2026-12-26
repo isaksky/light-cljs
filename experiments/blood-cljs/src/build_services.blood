@@ -54,12 +54,68 @@ pub enum ResourceSupply {
     Stable
 }
 
+pub service ResourceIo {
+    fn supply() -> ResourceSupply
+    fn load_resource(path: str) -> ResourceAnswer
+    fn provider_dir(file: str) -> Option<str>
+}
+
+pub layer ResourceIo.Absent: ResourceIo {
+    fn supply() -> ResourceSupply { .Absent }
+    fn load_resource(_path: str) -> ResourceAnswer {
+        ResourceAnswer { outcome: .NotFound, candidates: [] }
+    }
+    fn provider_dir(_file: str) -> Option<str> { .None }
+}
+
 pub struct BuildContext {
     pub active: bool
     pub supply: ResourceSupply
     pub configuration: light_cljs.build_config.BuildConfiguration
     pub sources: Vec<Option<Site>>
     pub window: u64
+}
+
+pub fn BuildContext.clone_ctx(ctx: BuildContext) -> BuildContext {
+    let entries: Vec<(str, str)> = Vec.with_capacity(ctx.configuration.entries.len())
+    for i in 0..ctx.configuration.entries.len() {
+        entries.push((ctx.configuration.entries[i].0.clone(), ctx.configuration.entries[i].1.clone()))
+    }
+    let bdir: Option<str> = match ctx.configuration.bbps_cache_dir {
+        .Some(d) => .Some(d.clone())
+        .None => .None
+    }
+    let sources: Vec<Option<Site>> = Vec.with_capacity(ctx.sources.len())
+    for i in 0..ctx.sources.len() {
+        match ctx.sources[i] {
+            .Some(s) => sources.push(.Some(s.clone_site()))
+            .None => sources.push(.None)
+        }
+    }
+    BuildContext {
+        active: ctx.active
+        supply: ctx.supply
+        configuration: light_cljs.build_config.BuildConfiguration {
+            entries: move entries
+            bbps_cache_dir: move bdir
+        }
+        sources: move sources
+        window: ctx.window
+    }
+}
+
+pub fn BuildContext.set_configuration(mut ctx: BuildContext, move cfg: light_cljs.build_config.BuildConfiguration) {
+    ctx.configuration = move cfg
+}
+
+pub fn BuildContext.set_config_entry(mut ctx: BuildContext, key: str, val: str) {
+    for i in 0..ctx.configuration.entries.len() {
+        if ctx.configuration.entries[i].0 == key {
+            ctx.configuration.entries[i] = (key.clone(), val.clone())
+            return
+        }
+    }
+    ctx.configuration.entries.push((key.clone(), val.clone()))
 }
 
 pub fn BuildContext.new(

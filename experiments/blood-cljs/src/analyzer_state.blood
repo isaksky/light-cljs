@@ -2522,7 +2522,7 @@ priv fn an_ensure_reader_view(mut a: Analyzer) -> light_cljs.compiler_reader.Nam
 priv fn an_compiler_read_form(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId
-) -> light_cljs.compiler_data.Form needs { ResolutionBase } fails { light_cljs.compiler_data.ReadError } {
+) -> light_cljs.compiler_data.Form needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.compiler_data.ReadError } {
     if an_generated_form_at(a, id) is .Some(f) {
         return f
     }
@@ -2530,7 +2530,20 @@ priv fn an_compiler_read_form(
     let view = an_ensure_reader_view(mut a)
     let nodes = std.mem.replace(mut a.nodes, [])
     let tree = light_cljs.parser.SyntaxTree { nodes, roots: [] }
-    let res = try light_cljs.compiler_reader.lower_form(src, tree, id, view, a.core_bindings, a.discards, mut a.reader_gen)
+    let res = if a.macro_host.data_reader_count() > 0 {
+        let mh = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
+        let mh_shared = std.sync.Shared.new_mutex(move mh)
+        let r = provide { light_cljs.macro_host.MacroHostTagReader(mh_shared) } {
+            try light_cljs.compiler_reader.lower_form_with_tag_reader(src, tree, id, view, a.core_bindings, a.discards, mut a.reader_gen)
+        }
+        match std.sync.Shared.try_unwrap_mutex(move mh_shared) {
+            .Ok(mh_back) => { a.macro_host = move mh_back }
+            .Err(rem) => { std.sync.Shared.release_mutex(move rem) }
+        }
+        move r
+    } else {
+        try light_cljs.compiler_reader.lower_form(src, tree, id, view, a.core_bindings, a.discards, mut a.reader_gen)
+    }
     a.nodes = move tree.nodes
     a.reader_view = .Some(move view)
     res?
@@ -2564,7 +2577,7 @@ priv fn an_needs_reader(a: Analyzer, root: light_cljs.parser.NodeId) -> bool {
     false
 }
 
-priv fn an_read_discards_before(mut a: Analyzer, end: u64) needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+priv fn an_read_discards_before(mut a: Analyzer, end: u64) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     while a.next_discard < a.discards.len() {
         let id = a.discards[a.next_discard]
         if a.nodes[id.index].span.start >= end {
@@ -2575,7 +2588,7 @@ priv fn an_read_discards_before(mut a: Analyzer, end: u64) needs { ResolutionBas
     }
 }
 
-priv fn an_read_discard(mut a: Analyzer, id: light_cljs.parser.NodeId) needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+priv fn an_read_discard(mut a: Analyzer, id: light_cljs.parser.NodeId) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     if a.resolution.reader_conditionals {
         let inner = match a.nodes[id.index].kind {
             .Discard { form } => form
@@ -2607,7 +2620,7 @@ priv fn an_read_discard(mut a: Analyzer, id: light_cljs.parser.NodeId) needs { R
     }
 }
 
-priv fn an_expand_reader(mut a: Analyzer, id: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+priv fn an_expand_reader(mut a: Analyzer, id: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     an_check_compiler_sets(mut a, id)?
     let form = match try an_compiler_read_form(mut a, id) {
         .Ok(f) => f
@@ -2765,7 +2778,7 @@ priv fn an_import_form_at_scratch(
     id
 }
 
-priv fn an_data_source(mut a: Analyzer, text: str) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+priv fn an_data_source(mut a: Analyzer, text: str) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let bytes: [u8] = text
     let p = light_cljs.parser.Parser.new()
     let parsed = try p.read_form(bytes)
@@ -3385,7 +3398,7 @@ priv fn an_attach_metadata(
     value: light_cljs.ir.ExprId,
     context: light_cljs.ir.ExprContext,
     quoted: bool
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let .Some(gref) = an_generated_ref(a, id) else { return value }
     let .Some(meta_fid) = a.generated_forms[gref.form_idx].nodes[gref.root.index].metadata else { return value }
     let meta_nid = an_import_form_at(mut a, gref.form_idx, meta_fid)?
@@ -3459,7 +3472,7 @@ priv fn an_reader_literal(
     kind: light_cljs.compiler_data.CompilerLiteralKind,
     context: light_cljs.ir.ExprContext,
     quoted: bool
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let fspan = a.generated_forms[gref.form_idx].spans[gref.root.index]
     let sp = light_cljs.tokenizer.Span { start: fspan.start, end: fspan.end }
     let did = a.generated_forms[gref.form_idx].data[gref.root.index]
@@ -3527,7 +3540,7 @@ priv fn an_datum(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     if an_generated_nesting_exceeded(a) {
         fail an_error(a, id, .MacroExpansion("generated runtime form nesting limit exceeded"))
     }
@@ -3541,7 +3554,7 @@ priv fn an_datum_inner(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
     context: light_cljs.ir.ExprContext
-) -> light_cljs.ir.ExprId needs { ResolutionBase } fails { light_cljs.ir.AnalysisError } {
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     if an_needs_reader(a, id) {
         let expanded = an_expand_reader(mut a, id)?
         return an_datum(mut a, expanded, context)?

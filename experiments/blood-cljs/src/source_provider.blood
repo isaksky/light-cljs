@@ -472,6 +472,254 @@ pub fn SourceBackend.load(
     }
 }
 
+priv fn strip_root_dir(parent: str, root: str) -> Option<str> {
+    let p_norm = std.path.normalize(parent)
+    let r_norm = std.path.normalize(root)
+    if p_norm == r_norm {
+        return .Some("")
+    }
+    let prefix = if r_norm.ends_with("/") { r_norm.clone() } else { "$r_norm/" }
+    if p_norm.starts_with(prefix) {
+        return .Some(p_norm[prefix.len()..p_norm.len()].clone())
+    }
+    .None
+}
+
+pub fn FileSourceProvider.load_resource(
+    p: FileSourceProvider
+    path: str
+) -> light_cljs.build_services.ResourceAnswer needs { std.sys.Fs } {
+    let tried: Vec<light_cljs.dependency_manifest.Candidate> = []
+    let found: Vec<str> = []
+    let flavor = std.path.host_flavor()
+    for i in 0..p.roots.len() {
+        let cand_path = std.path.join_in(flavor, p.roots[i], path)
+        let inspected = try stat_follow_symlink(cand_path)
+        match inspected {
+            .Err(err) => {
+                tried.push(light_cljs.dependency_manifest.Candidate { path: cand_path.clone(), present: false })
+                return light_cljs.build_services.ResourceAnswer {
+                    outcome: .ProviderErr(err.message())
+                    candidates: move tried
+                }
+            }
+            .Ok(.None) => {
+                tried.push(light_cljs.dependency_manifest.Candidate { path: move cand_path, present: false })
+            }
+            .Ok(.Some((kind, resolved_sym))) => {
+                if kind == .File {
+                    tried.push(light_cljs.dependency_manifest.Candidate { path: cand_path.clone(), present: true })
+                    let canonical = if !resolved_sym.is_empty() {
+                        move resolved_sym
+                    } else {
+                        std.sys.Fs.resolve(cand_path) catch {
+                            err => {
+                                return light_cljs.build_services.ResourceAnswer {
+                                    outcome: .ProviderErr("cannot resolve $cand_path: ${io_err_msg(err)}")
+                                    candidates: move tried
+                                }
+                            }
+                        }
+                    }
+                    if !found.contains(canonical) {
+                        found.push(move canonical)
+                    }
+                } else {
+                    tried.push(light_cljs.dependency_manifest.Candidate { path: cand_path.clone(), present: false })
+                    return light_cljs.build_services.ResourceAnswer {
+                        outcome: .ProviderErr("resource is not a file: $cand_path")
+                        candidates: move tried
+                    }
+                }
+            }
+        }
+    }
+    if found.len() > 1 {
+        return light_cljs.build_services.ResourceAnswer {
+            outcome: .Ambiguous(move found)
+            candidates: move tried
+        }
+    }
+    if found.is_empty() {
+        return light_cljs.build_services.ResourceAnswer {
+            outcome: .NotFound
+            candidates: move tried
+        }
+    }
+    let file = found[0].clone()
+    let text = match try read_utf8_file(file) {
+        .Ok(t) => move t
+        .Err(err) => {
+            return light_cljs.build_services.ResourceAnswer {
+                outcome: .ProviderErr(err.message())
+                candidates: move tried
+            }
+        }
+    }
+    light_cljs.build_services.ResourceAnswer {
+        outcome: .Found(light_cljs.build_services.ResourceInput {
+            file: file.clone()
+            identity: .Some(move file)
+            text: move text
+        })
+        candidates: move tried
+    }
+}
+
+pub fn FileSourceProvider.directory(
+    p: FileSourceProvider
+    file: str
+) -> Option<str> needs { std.sys.Fs } {
+    let parent = (try std.path.parent(file)).ok() ?? return .None
+    for i in 0..p.roots.len() {
+        if strip_root_dir(parent, p.roots[i]) is .Some(rel) {
+            return .Some(move rel)
+        }
+    }
+    let canon_parent = (try std.sys.Fs.resolve(parent)).ok() ?? return .None
+    for i in 0..p.roots.len() {
+        if (try std.sys.Fs.resolve(p.roots[i])).ok() is .Some(canon_root) {
+            if strip_root_dir(canon_parent, canon_root) is .Some(rel) {
+                return .Some(move rel)
+            }
+        }
+    }
+    .None
+}
+
+pub fn MemorySourceProvider.load_resource(
+    p: MemorySourceProvider
+    path: str
+) -> light_cljs.build_services.ResourceAnswer {
+    match p.index.get_view(path) {
+        .None => light_cljs.build_services.ResourceAnswer {
+            outcome: .NotFound
+            candidates: [light_cljs.dependency_manifest.Candidate { path: path.clone(), present: false }]
+        }
+        .Some(idxs) => {
+            if idxs.len() > 1 {
+                let files: Vec<str> = Vec.with_capacity(idxs.len())
+                let cands: Vec<light_cljs.dependency_manifest.Candidate> = Vec.with_capacity(idxs.len())
+                for i in 0..idxs.len() {
+                    let fp = p.files[idxs[i]].0
+                    files.push(fp.clone())
+                    cands.push(light_cljs.dependency_manifest.Candidate { path: fp.clone(), present: true })
+                }
+                return light_cljs.build_services.ResourceAnswer {
+                    outcome: .Ambiguous(move files)
+                    candidates: move cands
+                }
+            }
+            let idx = idxs[0]
+            let fp = p.files[idx].0
+            let text = p.files[idx].1
+            light_cljs.build_services.ResourceAnswer {
+                outcome: .Found(light_cljs.build_services.ResourceInput {
+                    file: fp.clone()
+                    identity: .Some(fp.clone())
+                    text: text.clone()
+                })
+                candidates: [light_cljs.dependency_manifest.Candidate { path: fp.clone(), present: true }]
+            }
+        }
+    }
+}
+
+pub fn MemorySourceProvider.directory(p: MemorySourceProvider, file: str) -> Option<str> {
+    if !p.index.contains(file) {
+        return .None
+    }
+    let bs: [u8] = file
+    let last_slash: Option<u64> = .None
+    for i in 0..bs.len() {
+        if bs[i] == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(pos) => .Some(file[0..pos].clone())
+        .None => .Some("")
+    }
+}
+
+pub fn FileSourceProvider.clone_provider(p: FileSourceProvider) -> FileSourceProvider {
+    let rs: Vec<str> = Vec.with_capacity(p.roots.len())
+    for i in 0..p.roots.len() { rs.push(p.roots[i].clone()) }
+    FileSourceProvider { roots: move rs }
+}
+
+pub fn SourceBackend.clone_backend(b: SourceBackend) -> SourceBackend {
+    match b {
+        .Files(p) => .Files(p.clone_provider())
+        .Memory(p) => .Memory(MemorySourceProvider.new(p.files.view_of()))
+        .Overlay { entry_ns, entry_input, base } => {
+            let ch: Option<CompileHalfText> = match entry_input.compile_half {
+                .Some(c) => .Some(CompileHalfText { file: c.file.clone(), source: c.source.clone() })
+                .None => .None
+            }
+            .Overlay {
+                entry_ns: entry_ns.clone()
+                entry_input: SourceInput {
+                    file: entry_input.file.clone()
+                    source: entry_input.source.clone()
+                    compile_half: move ch
+                }
+                base: base.clone_provider()
+            }
+        }
+    }
+}
+
+pub fn SourceBackend.resource_supply(b: SourceBackend) -> light_cljs.build_services.ResourceSupply {
+    match b {
+        .Files(_) => .Stable
+        .Memory(_) => .Stable
+        .Overlay { .. } => .Stable
+    }
+}
+
+pub fn SourceBackend.load_resource(
+    b: SourceBackend
+    path: str
+) -> light_cljs.build_services.ResourceAnswer needs { std.sys.Fs } {
+    match b {
+        .Files(p) => p.load_resource(path)
+        .Memory(p) => p.load_resource(path)
+        .Overlay { base, .. } => base.load_resource(path)
+    }
+}
+
+pub fn SourceBackend.directory(
+    b: SourceBackend
+    file: str
+) -> Option<str> needs { std.sys.Fs } {
+    match b {
+        .Files(p) => p.directory(file)
+        .Memory(p) => p.directory(file)
+        .Overlay { base, .. } => base.directory(file)
+    }
+}
+
+pub layer FileResourceIo(provider: view FileSourceProvider): light_cljs.build_services.ResourceIo needs { std.sys.Fs } {
+    fn supply() -> light_cljs.build_services.ResourceSupply { .Stable }
+    fn load_resource(path: str) -> light_cljs.build_services.ResourceAnswer {
+        provider.load_resource(path)
+    }
+    fn provider_dir(file: str) -> Option<str> {
+        provider.directory(file)
+    }
+}
+
+pub layer BackendResourceIo(backend: view SourceBackend): light_cljs.build_services.ResourceIo needs { std.sys.Fs } {
+    fn supply() -> light_cljs.build_services.ResourceSupply {
+        backend.resource_supply()
+    }
+    fn load_resource(path: str) -> light_cljs.build_services.ResourceAnswer {
+        backend.load_resource(path)
+    }
+    fn provider_dir(file: str) -> Option<str> {
+        backend.directory(file)
+    }
+}
+
 test "memory source provider matches file source provider precedence and ambiguity" {
     let files: [(str, str); 18] = [
         ("app/only_lcljs.lcljs", "(ns app.only-lcljs)"),

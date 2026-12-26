@@ -52,6 +52,18 @@ pub struct EvalOptions {
     pub warning_mode: bool
     pub configuration: light_cljs.build_config.BuildConfiguration
     pub files: Map<str, str>
+    pub data_readers: Vec<(light_cljs.compiler_data.Name, str)>
+    pub default_data_reader: Option<str>
+}
+
+priv fn clone_data_readers(src: [(light_cljs.compiler_data.Name, str)]) -> Vec<(light_cljs.compiler_data.Name, str)> {
+    let out: Vec<(light_cljs.compiler_data.Name, str)> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push((src[i].0.clone(), src[i].1.clone())) }
+    out
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o { .Some(s) => .Some(s.clone()), .None => .None }
 }
 
 priv fn clone_str_pairs(src: [(str, str)]) -> Vec<(str, str)> {
@@ -103,6 +115,8 @@ pub fn EvalOptions.default_options() -> EvalOptions {
         warning_mode: false
         configuration: light_cljs.build_config.BuildConfiguration.new()
         files: Map.new()
+        data_readers: []
+        default_data_reader: .None
     }
 }
 
@@ -122,6 +136,8 @@ pub fn EvalOptions.clone_options(o: EvalOptions) -> EvalOptions {
         warning_mode: o.warning_mode
         configuration: clone_config(o.configuration)
         files: clone_str_map(o.files)
+        data_readers: clone_data_readers(o.data_readers.view_of())
+        default_data_reader: clone_opt_str(o.default_data_reader)
     }
 }
 
@@ -396,9 +412,13 @@ priv fn finalize_eval_session(
         policy: opts.policy.clone_policy()
         configuration: clone_config(opts.configuration)
         opaque_packages: false
+        data_readers: []
+        default_data_reader: .None
     }
     let dev = light_cljs.dev_session.DevSession.new(move sopts)
-    .Ok(EvalSession {
+    let drs = clone_data_readers(opts.data_readers.view_of())
+    let def_dr = clone_opt_str(opts.default_data_reader)
+    let sess = EvalSession {
         vm: move vm
         dev: move dev
         options: move opts
@@ -409,7 +429,67 @@ priv fn finalize_eval_session(
         output_bytes: 0
         stdout_buf: []
         stderr_buf: []
-    })
+    }
+    for i in 0..drs.len() {
+        sess.register_data_reader(drs[i].0, drs[i].1)?
+    }
+    if def_dr is .Some(src) {
+        sess.register_default_data_reader(src)?
+    }
+    .Ok(move sess)
+}
+
+priv fn EvalSession.eval_data_reader_js(
+    mut s: EvalSession
+    function_source: str
+) -> Result<str, light_cljs.eval_compiler.EvalDiagnostic> {
+    let tree = match try light_cljs.parser.parse(function_source) {
+        .Ok(t) => move t
+        .Err(e) => return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(e.message()))
+    }
+    let prog = match try light_cljs.analyzer.analyze(function_source, tree) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(e.message()))
+    }
+    .Ok(light_cljs.emitter.emit_interactive_unit(prog, s.dev.compiler.manifest, s.dev.compiler.terse))
+}
+
+pub fn EvalSession.register_data_reader(
+    mut s: EvalSession
+    tag: light_cljs.compiler_data.Name
+    function_source: str
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
+    if s.dev.compiler.register_compiler_data_reader(tag, function_source) is .Err(msg) {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(msg))
+    }
+    let unit_js = s.eval_data_reader_js(function_source)?
+    let ns_js = match tag.ns {
+        .Some(nu) => js_str(light_cljs.compiler_data.utf16_to_utf8_lossy(nu.view_of()))
+        .None => "null"
+    }
+    let name_js = js_str(light_cljs.compiler_data.utf16_to_utf8_lossy(tag.name.view_of()))
+    let script = "(() => { const rt = globalThis.__lightRt; const fn = ($unit_js)(rt); rt.core.readerRegisterTagParser(rt.symbol($ns_js, $name_js), fn); return null; })();"
+    let r = s.vm.eval_script(script, FORM_STEP_LIMIT)
+    if r.status != .Returned {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(r)))
+    }
+    .Ok(())
+}
+
+pub fn EvalSession.register_default_data_reader(
+    mut s: EvalSession
+    function_source: str
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
+    if s.dev.compiler.register_compiler_default_data_reader(function_source) is .Err(msg) {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(msg))
+    }
+    let unit_js = s.eval_data_reader_js(function_source)?
+    let script = "(() => { const rt = globalThis.__lightRt; const fn = ($unit_js)(rt); rt.core.readerRegisterDefaultTagParser(fn); return null; })();"
+    let r = s.vm.eval_script(script, FORM_STEP_LIMIT)
+    if r.status != .Returned {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(r)))
+    }
+    .Ok(())
 }
 
 pub fn EvalSession.new_with_id(
@@ -912,7 +992,7 @@ pub fn EvalSession.eval_source(
     let last = s.value_nil()?
     let has_last = true
     loop {
-        let form_opt = match s.dev.next_form(src, mut cursor) {
+        let form_opt = match s.dev.next_form_io(src, mut cursor) {
             .Ok(opt) => move opt
             .Err(err) => {
                 if has_last { let _ = s.release(last) }

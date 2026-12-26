@@ -28,6 +28,9 @@ pub struct EngineSnapshot {
     pub delta_ops: Vec<light_cljs.macro_host.MacroDeltaOp>
     pub use_delta_mode: bool
     pub has_macro_redef: bool
+    pub build_ctx: light_cljs.build_services.BuildContext
+    pub data_readers: Vec<(light_cljs.compiler_data.Name, str)>
+    pub default_data_reader: Option<str>
 }
 
 pub fn EngineSnapshot.empty(macro_version: u64) -> EngineSnapshot {
@@ -46,6 +49,9 @@ pub fn EngineSnapshot.empty(macro_version: u64) -> EngineSnapshot {
         delta_ops: []
         use_delta_mode: false
         has_macro_redef: false
+        build_ctx: light_cljs.build_services.BuildContext.new(.Absent, light_cljs.build_config.BuildConfiguration.new())
+        data_readers: []
+        default_data_reader: .None
     }
 }
 
@@ -62,6 +68,9 @@ pub fn EngineSnapshot.from_macro_host(
     let resource_files = mh.resource_pairs()
     let uses_classify = mh.uses_classify()
     let macro_dep_ns = mh.clone_macro_dep_ns()
+    let build_ctx = mh.clone_build_ctx()
+    let data_readers = mh.data_reader_entries()
+    let default_data_reader = mh.default_data_reader_unit()
     .Ok(EngineSnapshot {
         bbps_image: []
         vm_snap: .Some(move live_snap)
@@ -77,6 +86,9 @@ pub fn EngineSnapshot.from_macro_host(
         delta_ops: []
         use_delta_mode: false
         has_macro_redef: false
+        build_ctx: move build_ctx
+        data_readers: move data_readers
+        default_data_reader: move default_data_reader
     })
 }
 
@@ -94,6 +106,9 @@ pub fn EngineSnapshot.from_macro_host_delta(
     let uses_classify = mh.uses_classify()
     let has_macro_redef = mh.has_macro_redef()
     let macro_dep_ns = mh.clone_macro_dep_ns()
+    let build_ctx = mh.clone_build_ctx()
+    let data_readers = mh.data_reader_entries()
+    let default_data_reader = mh.default_data_reader_unit()
     .Ok(EngineSnapshot {
         bbps_image: move base_bbps
         vm_snap: .None
@@ -109,6 +124,9 @@ pub fn EngineSnapshot.from_macro_host_delta(
         delta_ops: move delta_ops
         use_delta_mode: true
         has_macro_redef
+        build_ctx: move build_ctx
+        data_readers: move data_readers
+        default_data_reader: move default_data_reader
     })
 }
 
@@ -166,6 +184,12 @@ pub fn EngineWorkerSlot.inactive(slot_id: u64, caps: EngineWorkerCapabilities) -
 /// Activate an engine worker isolate by forking a `MacroHost` from `snap.bbps_image`.
 /// Returns `false` cleanly while `!slot.capabilities.bbps_fork_available` or on invalid image.
 pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        slot.fork_from_snapshot_io(snap)
+    }
+}
+
+pub fn EngineWorkerSlot.fork_from_snapshot_io(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool needs { light_cljs.build_services.ResourceIo } {
     if !slot.capabilities.bbps_fork_available {
         return false
     }
@@ -177,6 +201,10 @@ pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: Eng
             || !slot.delta_mode
             || (slot.applied_deltas > snap.delta_ops.len() && (snap.uses_classify || snap.has_macro_redef))
         if !need_boot && slot.applied_deltas >= snap.delta_ops.len() {
+            if std.mem.replace(mut slot.host, .None) is .Some(h_cur) {
+                h_cur.set_build_ctx(snap.build_ctx.clone_ctx())
+                slot.host = .Some(move h_cur)
+            }
             slot.active = true
             slot.uses_classify = snap.uses_classify
             slot.has_macro_redef = snap.has_macro_redef
@@ -196,8 +224,15 @@ pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: Eng
         let .Some(host) = std.mem.replace(mut slot.host, .None) else {
             return false
         }
+        host.set_build_ctx(snap.build_ctx.clone_ctx())
+        for di in 0..snap.data_readers.len() {
+            host.register_compiler_data_reader_unit(snap.data_readers[di].0, snap.data_readers[di].1)
+        }
+        if snap.default_data_reader is .Some(du) {
+            host.register_compiler_default_data_reader_unit(du)
+        }
         if slot.applied_deltas < snap.delta_ops.len() {
-            if host.apply_delta_slice(snap.delta_ops[slot.applied_deltas..snap.delta_ops.len()]) is .Err(_) {
+            if host.apply_delta_slice_io(snap.delta_ops[slot.applied_deltas..snap.delta_ops.len()]) is .Err(_) {
                 slot.retire()
                 return false
             }
@@ -239,11 +274,18 @@ pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: Eng
     let .Ok(host) = host_res else {
         return false
     }
+    host.set_build_ctx(snap.build_ctx.clone_ctx())
     for i in 0..snap.config_entries.len() {
         host.set_config(snap.config_entries[i].0, snap.config_entries[i].1)
     }
     for i in 0..snap.resource_files.len() {
         host.set_resource(snap.resource_files[i].0, snap.resource_files[i].1)
+    }
+    for di in 0..snap.data_readers.len() {
+        host.register_compiler_data_reader_unit(snap.data_readers[di].0, snap.data_readers[di].1)
+    }
+    if snap.default_data_reader is .Some(du) {
+        host.register_compiler_default_data_reader_unit(du)
     }
     let items = snap.known_macros.items_view()
     for i in 0..items.len() {
@@ -416,6 +458,17 @@ pub fn run_pool_worker(
     work_ch: std.sync.Channel<PoolWorkItem>
     done_ch: std.sync.Channel<PoolOutcome>
 ) {
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        run_pool_worker_io(slot_id, caps, work_ch, done_ch)
+    }
+}
+
+pub fn run_pool_worker_io(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    work_ch: std.sync.Channel<PoolWorkItem>
+    done_ch: std.sync.Channel<PoolOutcome>
+) needs { light_cljs.build_services.ResourceIo } {
     let cb = light_cljs.compiler_reader.CoreBindings.new()
     let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
     loop {
@@ -436,7 +489,7 @@ pub fn run_pool_worker(
                         && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= tl_item.eng_cursor)
                             || (eng_slot.macro_version == tl_item.snap_macro_version && eng_slot.prefix_cursor == tl_item.eng_cursor))
                     if !ready {
-                        let forked = tl_item.engine_snap.try_fork_slot(mut eng_slot)
+                        let forked = tl_item.engine_snap.try_fork_slot_io(mut eng_slot)
                         if !forked {
                             let src_idx = tl_item.source_index
                             tl_item.release()
@@ -456,7 +509,7 @@ pub fn run_pool_worker(
                         }))
                         continue
                     }
-                    let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work(
+                    let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io(
                         move tl_item, move cb, move mh
                     )
                     cb = move cb2
@@ -489,7 +542,7 @@ pub fn run_pool_worker(
                         && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= du_job.eng_cursor)
                             || (eng_slot.macro_version == du_job.snap_macro_version && eng_slot.prefix_cursor == du_job.eng_cursor))
                     if !ready {
-                        let forked = du_job.engine_snap.try_fork_slot(mut eng_slot)
+                        let forked = du_job.engine_snap.try_fork_slot_io(mut eng_slot)
                         if !forked {
                             let pidx = du_job.pending_index
                             let uidx = du_job.unit_index
@@ -513,7 +566,7 @@ pub fn run_pool_worker(
                         }))
                         continue
                     }
-                    let (dres, cb2, mh_back, poison) = light_cljs.analyzer.analyze_deferred_unit_job_with_host(
+                    let (dres, cb2, mh_back, poison) = light_cljs.analyzer.analyze_deferred_unit_job_with_host_io(
                         move du_job, move cb, move mh
                     )
                     cb = move cb2

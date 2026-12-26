@@ -1487,7 +1487,7 @@ priv fn array_sort_impl(
     recv: bbp.vm.value.Value,
     cmp_fn: bbp.vm.value.Value,
     copying: bool
-) -> bbp.vm.value.Value {
+) -> bbp.vm.value.Value needs { bbp.vm.eval_core.HostStringBridge } {
     let has_cmp = !bbp.vm.value.is_undefined(cmp_fn)
     if has_cmp && !is_callable(h, cmp_fn) {
         return h.throw_error(h.type_err_proto, "TypeError", "The comparison function must be either a function or undefined")
@@ -1575,7 +1575,7 @@ pub fn call_builtin(
     recv: bbp.vm.value.Value,
     args: [bbp.vm.value.Value],
     constructing: bool
-) -> bbp.vm.value.Value {
+) -> bbp.vm.value.Value needs { bbp.vm.eval_core.HostStringBridge } {
     let a0 = arg_at(args, 0)
     let a1 = arg_at(args, 1)
     let a2 = arg_at(args, 2)
@@ -1656,12 +1656,29 @@ pub fn call_builtin(
             h.objs[oid.to_u64()].func_id = mid
             h.objs[oid.to_u64()].cell_immutable = bid == B_WEAK_MAP
             if !bbp.vm.value.is_undefined(a0) && !bbp.vm.value.is_null(a0) {
-                let pairs = arr_copy_elems(h, a0)
-                for pair in pairs {
-                    if bbp.vm.value.is_object(pair) {
-                        let pk = h.get_prop(pair, "0")
-                        let pv = h.get_prop(pair, "1")
-                        map_set_indexed(mut h, mid.to_u64(), pk, pv)
+                if bbp.vm.value.is_object(a0) {
+                    let a0_id = bbp.vm.value.id(a0).to_u64()
+                    if a0_id < h.objs.len() && h.objs[a0_id].kind == .JsMap {
+                        let src_mid = h.objs[a0_id].func_id.to_u64()
+                        if src_mid < h.map_entries.len() {
+                            let n = h.map_entries[src_mid].len()
+                            let copied: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = Vec.with_capacity(n)
+                            for ci in 0..n {
+                                copied.push(h.map_entries[src_mid][ci])
+                            }
+                            for ci in 0..copied.len() {
+                                map_set_indexed(mut h, mid.to_u64(), copied[ci].0, copied[ci].1)
+                            }
+                        }
+                    } else {
+                        let pairs = arr_copy_elems(h, a0)
+                        for pair in pairs {
+                            if bbp.vm.value.is_object(pair) {
+                                let pk = h.get_prop(pair, "0")
+                                let pv = h.get_prop(pair, "1")
+                                map_set_indexed(mut h, mid.to_u64(), pk, pv)
+                            }
+                        }
                     }
                 }
             }
@@ -1674,7 +1691,23 @@ pub fn call_builtin(
             h.objs[oid.to_u64()].func_id = mid
             h.objs[oid.to_u64()].cell_immutable = bid == B_WEAK_SET
             if !bbp.vm.value.is_undefined(a0) && !bbp.vm.value.is_null(a0) {
-                let items = arr_copy_elems(h, a0)
+                let items: Vec<bbp.vm.value.Value> = if bbp.vm.value.is_object(a0) {
+                    let a0_id = bbp.vm.value.id(a0).to_u64()
+                    if a0_id < h.objs.len() && h.objs[a0_id].kind == .JsSet {
+                        let src_mid = h.objs[a0_id].func_id.to_u64()
+                        let out_s: Vec<bbp.vm.value.Value> = []
+                        if src_mid < h.map_entries.len() {
+                            for ci in 0..h.map_entries[src_mid].len() {
+                                out_s.push(h.map_entries[src_mid][ci].0)
+                            }
+                        }
+                        move out_s
+                    } else {
+                        arr_copy_elems(h, a0)
+                    }
+                } else {
+                    arr_copy_elems(h, a0)
+                }
                 for it in items {
                     if map_find_indexed(mut h, mid.to_u64(), it).is_none() {
                         let idx = h.map_entries[mid.to_u64()].len()
@@ -4201,6 +4234,12 @@ pub fn call_builtin(
         }
 
         900 => {
+            if args.len() > 0 && bbp.vm.value.is_string(args[0]) {
+                let req = h.str_as_utf8(args[0])
+                if bbp.vm.eval_core.HostStringBridge.call(req) is .Some(reply) {
+                    return h.intern_str(reply)
+                }
+            }
             h.effect_pending = true
             h.effect_arg = if args.len() > 0 { args[0] } else { bbp.vm.value.js_undefined() }
             bbp.vm.value.js_undefined()
