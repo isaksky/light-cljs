@@ -164,7 +164,83 @@ priv struct NamespaceSource {
     inert_packages: Vec<(str, light_cljs.tokenizer.Span)>
     reader_warnings: Vec<light_cljs.compiler_reader.ReaderWarning>
     two_file_origins: Option<HeaderOrigins>
+    has_defmacro: bool
+    tree_bytes: u64
+    tree_released: bool
 }
+
+priv struct ParsedTrees {
+    bytes: Vec<u64>
+    held: u64
+    files: u64
+    peak: light_cljs.compile_stats.ParsedTreePeak
+}
+
+priv fn ParsedTrees.new() -> ParsedTrees {
+    ParsedTrees {
+        bytes: []
+        held: 0
+        files: 0
+        peak: light_cljs.compile_stats.ParsedTreePeak { bytes: 0, files: 0 }
+    }
+}
+
+priv fn tree_bytes_one(source: str, syntax: light_cljs.parser.SyntaxTree) -> u64 {
+    let owned: u64 = 0
+    for i in 0..syntax.nodes.len() {
+        match syntax.nodes[i].kind {
+            .Collection { children, .. } => { owned += children.len() * 8 }
+            .String(.Decoded(units)) => { owned += units.len() * 2 }
+            _ => ()
+        }
+    }
+    source.len() + syntax.nodes.len() * 48 + syntax.roots.len() * 8 + owned
+}
+
+priv fn tree_bytes(f: NamespaceSource) -> u64 {
+    let b = tree_bytes_one(f.source, f.syntax)
+    if f.compile_half is .Some(ch) {
+        b + tree_bytes_one(ch.source, ch.syntax)
+    } else {
+        b
+    }
+}
+
+priv fn ParsedTrees.loaded(mut p: ParsedTrees, ordered: [NamespaceSource]) {
+    while p.bytes.len() < ordered.len() {
+        let i = p.bytes.len()
+        let b = if ordered[i].tree_bytes > 0 { ordered[i].tree_bytes } else { tree_bytes(ordered[i]) }
+        p.bytes.push(b)
+        p.held += b
+        p.files += 1
+    }
+    if p.held > p.peak.bytes { p.peak.bytes = p.held }
+    if p.files > p.peak.files { p.peak.files = p.files }
+}
+
+priv fn ParsedTrees.released(mut p: ParsedTrees, index: u64) {
+    if index < p.bytes.len() && p.bytes[index] > 0 {
+        let b = p.bytes[index]
+        p.bytes[index] = 0
+        if b <= p.held { p.held -= b } else { p.held = 0 }
+        if p.files > 0 { p.files -= 1 }
+    }
+}
+
+priv fn release_namespace_tree(mut ordered: [NamespaceSource], index: u64, mut parsed_trees: ParsedTrees) {
+    if index >= ordered.len() { return }
+    if ordered[index].tree_released { return }
+    ordered[index].syntax = light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
+    if std.mem.replace(mut ordered[index].compile_half, .None) is .Some(ch) {
+        ch.syntax = light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
+        ordered[index].compile_half = .Some(move ch)
+    }
+    ordered[index].tree_released = true
+    parsed_trees.released(index)
+}
+
+priv const MAX_ANALYSIS_WORKERS: u64 = 6
+priv const DEFERRED_BATCH_MIN_PENDING: u64 = 1
 
 priv fn core_namespace(name: str) -> bool {
     name == "cljs.core" || name == "clojure.core"
@@ -524,6 +600,9 @@ priv fn decode_package_string(
     half: light_cljs.analyzer.SourceHalf,
     node: light_cljs.parser.NodeId
 ) -> Option<str> fails { NamespaceCompileError } {
+    if !f.half_is_string(half, node) {
+        return .None
+    }
     let (sv_opt, src): (Option<light_cljs.literals.StringValue>, str) = if half == .CompileTime {
         if f.compile_half is .Some(ch) {
             let k: Option<light_cljs.literals.StringValue> = match ch.syntax.nodes[node.index].kind {
@@ -1614,6 +1693,17 @@ priv fn parse_loaded_source(item: RawLoadedSource) -> Result<NamespaceSource, Na
         res.source_name = .Some(item.path.clone())
         res.reader_conditionals = rc
         res.bundled = item.bundled
+        let has_dm = tree_has_defmacro(syntax, item.source)
+        let tb = tree_bytes_one(item.source, syntax)
+        match compile_half {
+            .Some(ch) => {
+                if !has_dm && tree_has_defmacro(ch.syntax, ch.source) {
+                    has_dm = true
+                }
+                tb += tree_bytes_one(ch.source, ch.syntax)
+            }
+            .None => ()
+        }
         let file = NamespaceSource {
             name: item.name.clone(),
             name_span: light_cljs.tokenizer.Span { start: 0, end: 0 },
@@ -1629,7 +1719,10 @@ priv fn parse_loaded_source(item: RawLoadedSource) -> Result<NamespaceSource, Na
             warning_mode: item.warning_mode,
             inert_packages: [],
             reader_warnings: move reader_warnings,
-            two_file_origins: .None
+            two_file_origins: .None,
+            has_defmacro: has_dm,
+            tree_bytes: tb,
+            tree_released: false
         }
         file.read_header()?
         move file
@@ -1953,6 +2046,7 @@ priv fn Loader.load(mut ld: Loader, name: str) needs { std.sys.Fs, std.tasks.Tas
     }
     let res = try ld.visit(name)
     ld.parses = Map.new()
+    ld.raw_cache = Map.new()
     let t1 = std.perf.now_ns()
     if t1 > t0 { ld.resolve_parse_ns += t1 - t0 }
     res?
@@ -2347,6 +2441,8 @@ priv fn analyze_entry_with_backend_config_serial(
     let res_backend = ld.backend.clone_backend()
     let sites_synced: u64 = 0
     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+    let parsed_trees = ParsedTrees.new()
+    parsed_trees.loaded(ld.ordered.view_of())
     let eager_end = ld.ordered.len() - 1
     let is_single_eval = module_opt.is_none()
     let drain_indices: Vec<u64> = []
@@ -2378,6 +2474,7 @@ priv fn analyze_entry_with_backend_config_serial(
                             break
                         }
                         sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                        parsed_trees.loaded(ld.ordered.view_of())
                     }
                     .Ok(.None) => break
                 }
@@ -2391,7 +2488,8 @@ priv fn analyze_entry_with_backend_config_serial(
                     break
                 }
             }
-            let inp = build_namespace_input_for(ld.ordered[index], index, move resolution)
+            let inp = build_namespace_input_owned(mut ld.ordered[index], index, move resolution)
+            parsed_trees.released(index)
             let is_entry = is_single_eval && index == eager_end
             if na.needs_macro_drain(inp) {
                 while drain_head < drain_indices.len() && na.pending_merges() > 0 {
@@ -2414,6 +2512,7 @@ priv fn analyze_entry_with_backend_config_serial(
                                 break
                             }
                             sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                            parsed_trees.loaded(ld.ordered.view_of())
                         }
                         .Ok(.None) => break
                     }
@@ -2421,7 +2520,7 @@ priv fn analyze_entry_with_backend_config_serial(
                 if loop_err.is_some() { break }
             }
             na.set_analyzing_site(index, ld.ordered[index].name.clone(), .Some(ld.ordered[index].path.clone()))
-            let ares = try na.analyze_one_io(inp, is_entry)
+            let ares = try na.analyze_one_owned_io(move inp, is_entry)
             match ares {
                 .Err(le) => {
                     loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
@@ -2435,8 +2534,10 @@ priv fn analyze_entry_with_backend_config_serial(
                         break
                     }
                     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                    parsed_trees.loaded(ld.ordered.view_of())
                     index += 1
-                    while na.pending_merges() > 6 && drain_head < drain_indices.len() {
+                    let drain_limit: u64 = if na.has_pending_macro_relevant() { 0 } else { 6 }
+                    while na.pending_merges() > drain_limit && drain_head < drain_indices.len() {
                         let src_idx = drain_indices[drain_head]
                         drain_head += 1
                         let t_du0 = std.perf.now_ns()
@@ -2456,6 +2557,7 @@ priv fn analyze_entry_with_backend_config_serial(
                                     break
                                 }
                                 sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                                parsed_trees.loaded(ld.ordered.view_of())
                             }
                             .Ok(.None) => break
                         }
@@ -2486,6 +2588,9 @@ priv fn analyze_entry_with_backend_config_serial(
     let observations = na.take_observation_log()
     let macro_units = na.export_macro_units()
     let (mc_by_ns, mc_total) = na.macro_calls_summary(ld.ordered.len())
+    let peak_mn = na.peak_macro_nodes()
+    let du_counts = na.deferred_unit_counts()
+    let qir_peak = na.queued_ir_peak()
     let finished = na.finish(eager_end, is_single_eval) catch {
         le => fail format_located_err(ld.ordered.view_of(), le)
     }
@@ -2535,9 +2640,104 @@ priv fn analyze_entry_with_backend_config_serial(
         deferred_units_ns
         macro_calls_by_ns: move mc_by_ns
         total_macro_calls: mc_total
+        peak_macro_nodes: peak_mn
+        deferred_units: move du_counts
+        parsed_trees: parsed_trees.peak
+        queued_ir: qir_peak
         live: light_cljs.compile_stats.LiveCounts.zero()
     }
     CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units, stats: move stats }
+}
+
+@derive(Copy)
+priv struct PoolTelemetry {
+    pooled: u64
+    worker_unit_time_ns: u64
+    engine_less_units: u64
+    worker_isolate_startup_ns: u64
+    worker_initializations: u64
+    jobs_started: u64
+    macro_free_ns: u64
+}
+
+priv fn PoolTelemetry.zero() -> PoolTelemetry {
+    PoolTelemetry {
+        pooled: 0
+        worker_unit_time_ns: 0
+        engine_less_units: 0
+        worker_isolate_startup_ns: 0
+        worker_initializations: 0
+        jobs_started: 0
+        macro_free_ns: 0
+    }
+}
+
+priv fn drain_retired_shared(
+    mut retire_bases: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionSnapshot>>
+    mut retire_deltas: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionDelta>>
+    mut retire_eng_snaps: Vec<std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>>
+    mut retire_ns_ctxs: Vec<std.sync.Shared<light_cljs.analyzer.DeferredNsContext>>
+    force_all: bool
+) {
+    let keep_b: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionSnapshot>> = Vec.new_linear()
+    std.Vec.drain_with(move retire_bases) { move s =>
+        if force_all || std.sync.Shared.strong_count(s) == 1 {
+            light_cljs.analyzer.release_compact_snap(move s)
+        } else {
+            keep_b.push_linear(move s)
+        }
+    }
+    retire_bases = move keep_b
+
+    let keep_d: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionDelta>> = Vec.new_linear()
+    std.Vec.drain_with(move retire_deltas) { move s =>
+        if force_all || std.sync.Shared.strong_count(s) == 1 {
+            light_cljs.analyzer.release_compact_delta(move s)
+        } else {
+            keep_d.push_linear(move s)
+        }
+    }
+    retire_deltas = move keep_d
+
+    let keep_e: Vec<std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>> = Vec.new_linear()
+    std.Vec.drain_with(move retire_eng_snaps) { move s =>
+        if force_all || std.sync.Shared.strong_count(s) == 1 {
+            std.sync.Shared.release(move s)
+        } else {
+            keep_e.push_linear(move s)
+        }
+    }
+    retire_eng_snaps = move keep_e
+
+    let keep_c: Vec<std.sync.Shared<light_cljs.analyzer.DeferredNsContext>> = Vec.new_linear()
+    std.Vec.drain_with(move retire_ns_ctxs) { move s =>
+        if force_all || std.sync.Shared.strong_count(s) == 1 {
+            light_cljs.analyzer.release_deferred_ns_ctx(move s)
+        } else {
+            keep_c.push_linear(move s)
+        }
+    }
+    retire_ns_ctxs = move keep_c
+}
+
+priv fn release_retired_shared(
+    move retire_bases: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionSnapshot>>
+    move retire_deltas: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionDelta>>
+    move retire_eng_snaps: Vec<std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>>
+    move retire_ns_ctxs: Vec<std.sync.Shared<light_cljs.analyzer.DeferredNsContext>>
+) {
+    std.Vec.drain_with(move retire_bases) { move s =>
+        light_cljs.analyzer.release_compact_snap(move s)
+    }
+    std.Vec.drain_with(move retire_deltas) { move s =>
+        light_cljs.analyzer.release_compact_delta(move s)
+    }
+    std.Vec.drain_with(move retire_eng_snaps) { move s =>
+        std.sync.Shared.release(move s)
+    }
+    std.Vec.drain_with(move retire_ns_ctxs) { move s =>
+        light_cljs.analyzer.release_deferred_ns_ctx(move s)
+    }
 }
 
 priv fn route_pool_outcome(
@@ -2546,12 +2746,16 @@ priv fn route_pool_outcome(
     mut pt: light_cljs.parallel_top_level.ParallelTopLevel
     mut deferred_in_flight: Map<u64, u64>
     mut deferred_results: Map<u64, Map<u64, light_cljs.analyzer.DeferredUnitPublication>>
+    mut na: light_cljs.analyzer.NamespaceAnalysis
+    mut tel: PoolTelemetry
 ) {
     match out {
         .TopLevel(msg) => {
+            tel.jobs_started += 1
             pt.reap_one(current_index, move msg)
         }
         .DeferredUnit(dres) => {
+            tel.jobs_started += 1
             let pidx = dres.pending_index
             let rem = deferred_in_flight.lookup(pidx) ?? 0
             if rem > 1 {
@@ -2559,9 +2763,13 @@ priv fn route_pool_outcome(
             } else {
                 let _ = deferred_in_flight.remove(pidx)
             }
+            if move dres.orig_form is .Some(of_box) {
+                na.restore_deferred_form(pidx, dres.unit_index, std.Box.take(mut of_box))
+            }
             match move dres.publication {
                 .Some(pub_box) => {
                     let du_pub = std.Box.take(mut pub_box)
+                    na.queued_ir_add(du_pub.added_bytes, 0)
                     let unit_map: Map<u64, light_cljs.analyzer.DeferredUnitPublication> = match deferred_results.remove(pidx) {
                         .Some(m) => move m
                         .None => Map.new()
@@ -2570,6 +2778,41 @@ priv fn route_pool_outcome(
                     deferred_results.insert(pidx, move unit_map)
                 }
                 .None => ()
+            }
+        }
+        .DeferredUnitBatch(bres) => {
+            tel.jobs_started += 1
+            tel.worker_unit_time_ns += bres.elapsed_ns
+            tel.macro_free_ns += bres.macro_free_ns
+            tel.engine_less_units += bres.engine_less_count
+            tel.worker_isolate_startup_ns += bres.isolate_startup_ns
+            tel.worker_initializations += bres.isolate_inits
+            let pidx = bres.pending_index
+            let nres = bres.results.len()
+            let rem = deferred_in_flight.lookup(pidx) ?? 0
+            if rem > nres {
+                deferred_in_flight.insert(pidx, rem - nres)
+            } else {
+                let _ = deferred_in_flight.remove(pidx)
+            }
+            for ri in 0..nres {
+                let uidx = bres.results[ri].unit_index
+                if std.mem.replace(mut bres.results[ri].orig_form, .None) is .Some(of_box) {
+                    na.restore_deferred_form(pidx, uidx, std.Box.take(mut of_box))
+                }
+                match std.mem.replace(mut bres.results[ri].publication, .None) {
+                    .Some(pub_box) => {
+                        let du_pub = std.Box.take(mut pub_box)
+                        na.queued_ir_add(du_pub.added_bytes, 0)
+                        let unit_map: Map<u64, light_cljs.analyzer.DeferredUnitPublication> = match deferred_results.remove(pidx) {
+                            .Some(m) => move m
+                            .None => Map.new()
+                        }
+                        unit_map.insert(uidx, move du_pub)
+                        deferred_results.insert(pidx, move unit_map)
+                    }
+                    .None => ()
+                }
             }
         }
     }
@@ -2582,11 +2825,13 @@ priv fn drain_pool_nonblocking(
     mut pt: light_cljs.parallel_top_level.ParallelTopLevel
     mut deferred_in_flight: Map<u64, u64>
     mut deferred_results: Map<u64, Map<u64, light_cljs.analyzer.DeferredUnitPublication>>
+    mut na: light_cljs.analyzer.NamespaceAnalysis
+    mut tel: PoolTelemetry
 ) {
     let _ = std.sync.Channel.drain(done_ch, mut drained)
     while !drained.is_empty() {
         let out = drained.pop() catch { std.NotFound { .. } => break }
-        route_pool_outcome(move out, current_index, mut pt, mut deferred_in_flight, mut deferred_results)
+        route_pool_outcome(move out, current_index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
     }
 }
 
@@ -2597,10 +2842,12 @@ priv fn wait_deferred_for_pending(
     mut pt: light_cljs.parallel_top_level.ParallelTopLevel
     mut deferred_in_flight: Map<u64, u64>
     mut deferred_results: Map<u64, Map<u64, light_cljs.analyzer.DeferredUnitPublication>>
+    mut na: light_cljs.analyzer.NamespaceAnalysis
+    mut tel: PoolTelemetry
 ) {
     while (deferred_in_flight.lookup(pending_idx) ?? 0) > 0 {
         match try done_ch.recv() {
-            .Ok(out) => route_pool_outcome(move out, current_index, mut pt, mut deferred_in_flight, mut deferred_results)
+            .Ok(out) => route_pool_outcome(move out, current_index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
             .Err(_) => break
         }
     }
@@ -2619,6 +2866,17 @@ priv fn release_wave_opt(move w: SharedWaveOpt) {
     match w {
         .None => ()
         .Some(s) => s.release()
+    }
+}
+
+priv fn retire_wave_opt(
+    move w: SharedWaveOpt
+    mut retire_bases: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionSnapshot>>
+    mut retire_deltas: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionDelta>>
+) {
+    match w {
+        .None => ()
+        .Some(s) => s.retire_into(mut retire_bases, mut retire_deltas)
     }
 }
 
@@ -2649,8 +2907,14 @@ priv fn submit_pending_deferred_batch(
     cached_eng: light_cljs.parallel_top_level.EngineSnapOpt
     cached_eng_cursor: u64
     engine_ready: bool
+    mut retire_bases: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionSnapshot>>
+    mut retire_deltas: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionDelta>>
+    mut retire_ns_ctxs: Vec<std.sync.Shared<light_cljs.analyzer.DeferredNsContext>>
+    mut tel: PoolTelemetry
 ) -> SharedWaveOpt {
-    let end_pending = na.pending_len()
+    let total_pending = na.pending_len()
+    let cap_end = na.pending_head() + 4
+    let end_pending = if cap_end < total_pending { cap_end } else { total_pending }
     if from_pending >= end_pending { return move cached_wave }
     let any_eligible = for pi in from_pending..end_pending {
         let (elig, _) = na.has_eligible_deferred_units_info(pi, engine_ready)
@@ -2666,26 +2930,28 @@ priv fn submit_pending_deferred_batch(
     let mver = na.macro_version()
     let need_refresh = cached_wave.is_none() || cached_wave_globals != glen || cached_wave_macro_ver != mver || cached_wave_epoch != foreign_epoch
     let cur_wave: SharedWaveOpt = if need_refresh {
-        release_wave_opt(move cached_wave)
         cached_wave_index = published_count
         cached_wave_globals = glen
         cached_wave_macro_ver = mver
         cached_wave_epoch = foreign_epoch
-        .Some(na.shared_wave_snapshot())
+        match cached_wave {
+            .Some(prev) => .Some(na.refresh_wave_snapshot(move prev, mut retire_bases, mut retire_deltas))
+            .None => .Some(na.shared_wave_snapshot())
+        }
     } else {
         move cached_wave
     }
     let out_wave: SharedWaveOpt = match cur_wave {
         .Some(w) => {
             for pi in from_pending..end_pending {
-                let jobs = na.prepare_deferred_jobs_shared(pi, foreign_epoch, w, cached_eng, cached_eng_cursor, engine_ready)
-                let jcount = jobs.len()
-                if jcount > 0 {
+                let (jobs, ucount) = na.prepare_deferred_batches_shared(pi, foreign_epoch, w, cached_eng, cached_eng_cursor, engine_ready, mut retire_ns_ctxs)
+                if ucount > 0 {
                     let prev = deferred_in_flight.lookup(pi) ?? 0
-                    deferred_in_flight.insert(pi, prev + jcount)
-                    session.note_deferred_dispatched(jcount)
+                    deferred_in_flight.insert(pi, prev + ucount)
+                    tel.pooled += ucount
+                    session.note_deferred_dispatched(ucount)
                     std.Vec.drain_with(move jobs) { move job =>
-                        send_pool_work(work_sink, light_cljs.compilation_session.PoolWorkItem.deferred_unit(move job))
+                        send_pool_work(work_sink, light_cljs.compilation_session.PoolWorkItem.deferred_unit_batch(move job))
                     }
                 } else {
                     std.Vec.drain_with(move jobs) { move job => job.release() }
@@ -2717,6 +2983,7 @@ priv fn run_pool_worker_with_shared_backend(
     done_ch: std.sync.Channel<light_cljs.compilation_session.PoolOutcome>
     move shared_backend: std.sync.Shared<light_cljs.source_provider.SourceBackend>
     move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+    move base_bbps: std.sync.Shared<Vec<u8>>
 ) needs { std.sys.Fs } {
     let backend_opt: Option<light_cljs.source_provider.SourceBackend> = .None
     std.sync.Shared.with(shared_backend) { b =>
@@ -2726,10 +2993,11 @@ priv fn run_pool_worker_with_shared_backend(
     match move backend_opt {
         .Some(backend) => {
             provide { light_cljs.source_provider.BackendResourceIo(backend) } {
-                light_cljs.compilation_session.run_pool_worker_io_tracked(slot_id, caps, work_ch, done_ch, move live)
+                light_cljs.compilation_session.run_pool_worker_io_tracked_with_base(slot_id, caps, work_ch, done_ch, move live, move base_bbps)
             }
         }
         .None => {
+            std.sync.Shared.release(move base_bbps)
             std.sync.Shared.release(move live)
             light_cljs.compilation_session.run_pool_worker(slot_id, caps, work_ch, done_ch)
         }
@@ -2748,6 +3016,8 @@ priv fn analyze_entry_with_backend_config_parallel(
     let res_backend = ld.backend.clone_backend()
     let sites_synced: u64 = 0
     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+    let parsed_trees = ParsedTrees.new()
+    parsed_trees.loaded(ld.ordered.view_of())
     let eager_end = ld.ordered.len() - 1
     let is_single_eval = module_opt.is_none()
     let drain_indices: Vec<u64> = []
@@ -2757,7 +3027,7 @@ priv fn analyze_entry_with_backend_config_parallel(
     let drain_failed = false
 
     let raw_workers = cfg.slots.workers()
-    let worker_n: u64 = if raw_workers > 4 { 4 } else { raw_workers }
+    let worker_n: u64 = if raw_workers > MAX_ANALYSIS_WORKERS { MAX_ANALYSIS_WORKERS } else { raw_workers }
     let max_eng: u64 = if worker_n >= 1 {
         if worker_n > 8 { 8 } else { worker_n }
     } else { 0 }
@@ -2788,15 +3058,31 @@ priv fn analyze_entry_with_backend_config_parallel(
     let known_macros: Set<str> = Set.new()
     let known_macros_ver: u64 = 0
     let known_macros_init = false
+    let tel = PoolTelemetry.zero()
+    let t_pool_start = std.perf.now_ns()
+    let base_bbps_bytes: Vec<u8> = if max_eng > 0 && any_file_has_defmacro(ld.ordered.view_of()) {
+        match na.macro_host.ensure_base_bbps() {
+            .Ok(bytes) => move bytes
+            .Err(_) => []
+        }
+    } else {
+        []
+    }
+    let has_shared_base_bbps = !base_bbps_bytes.is_empty()
+    let shared_base_bbps = std.sync.Shared.new(move base_bbps_bytes)
 
     let shared_backend = std.sync.Shared.new(res_backend.clone_backend())
     let shared_live = session.live_share()
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for wi in 0..worker_n {
-            let t = fork { run_pool_worker_with_shared_backend(wi, session_caps, work_ch, done_ch, shared_backend.share(), shared_live.share()) }
+            let t = fork { run_pool_worker_with_shared_backend(wi, session_caps, work_ch, done_ch, shared_backend.share(), shared_live.share(), shared_base_bbps.share()) }
             tasks.push_linear(move t)
         }
+        let retire_bases: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionSnapshot>> = Vec.new_linear()
+        let retire_deltas: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionDelta>> = Vec.new_linear()
+        let retire_eng_snaps: Vec<std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>> = Vec.new_linear()
+        let retire_ns_ctxs: Vec<std.sync.Shared<light_cljs.analyzer.DeferredNsContext>> = Vec.new_linear()
 
         provide { light_cljs.source_provider.BackendResourceIo(res_backend) } {
             while true {
@@ -2805,6 +3091,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                     let src_idx = drain_indices[drain_head]
                     drain_head += 1
                     let pidx = na.pending_head()
+                    let t_du0 = std.perf.now_ns()
                     if pidx >= deferred_submitted_up_to {
                         let eng_ready = max_eng > 0
                             && !cached_eng.is_none()
@@ -2813,15 +3100,16 @@ priv fn analyze_entry_with_backend_config_parallel(
                         cached_wave = submit_pending_deferred_batch(
                             mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
                             move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
-                            cached_eng, cached_eng_cursor, eng_ready
+                            cached_eng, cached_eng_cursor, eng_ready,
+                            mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
                         )
                     }
-                    let t_du0 = std.perf.now_ns()
-                    wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                    wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
                     let pre = deferred_results.remove(pidx) ?? Map.new()
                     let dres = na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch)
                     let t_du1 = std.perf.now_ns()
                     if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
+                    drain_retired_shared(mut retire_bases, mut retire_deltas, mut retire_eng_snaps, mut retire_ns_ctxs, false)
                     match dres {
                         .Err(le) => {
                             drain_failed = true
@@ -2837,6 +3125,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                                 break
                             }
                             sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                            parsed_trees.loaded(ld.ordered.view_of())
                             sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
                         }
                         .Ok((.None, _, _)) => break
@@ -2845,7 +3134,8 @@ priv fn analyze_entry_with_backend_config_parallel(
                 }
 
                 // Reap completed worker results without blocking.
-                drain_pool_nonblocking(done_ch, mut drained, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                drain_pool_nonblocking(done_ch, mut drained, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
+                drain_retired_shared(mut retire_bases, mut retire_deltas, mut retire_eng_snaps, mut retire_ns_ctxs, false)
 
                 // Lazily capture BBPS EngineSnapshot only when macros exist AND an Engine ns is ready.
                 let macro_ver = na.macro_version()
@@ -2863,7 +3153,8 @@ priv fn analyze_entry_with_backend_config_parallel(
                             || cached_eng_epoch != pt.foreign_mutation_epoch
                             || (na.uses_classify() && cached_eng_globals != na.globals_len())
                         if eng_stale {
-                            if na.pending_merges() > 0 {
+                            if na.has_pending_macro_relevant() {
+                                let t_du0 = std.perf.now_ns()
                                 if na.pending_len() > deferred_submitted_up_to {
                                     let eng_ready = max_eng > 0
                                         && !cached_eng.is_none()
@@ -2872,7 +3163,8 @@ priv fn analyze_entry_with_backend_config_parallel(
                                     cached_wave = submit_pending_deferred_batch(
                                         mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
                                         move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
-                                        cached_eng, cached_eng_cursor, eng_ready
+                                        cached_eng, cached_eng_cursor, eng_ready,
+                                        mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
                                     )
                                 }
                                 while na.pending_merges() > 0 {
@@ -2892,10 +3184,11 @@ priv fn analyze_entry_with_backend_config_parallel(
                                         cached_wave = submit_pending_deferred_batch(
                                             mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
                                             move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
-                                            cached_eng, cached_eng_cursor, eng_ready
+                                            cached_eng, cached_eng_cursor, eng_ready,
+                                            mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
                                         )
                                     }
-                                    wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                                    wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
                                     let pre = deferred_results.remove(pidx) ?? Map.new()
                                     match na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch) {
                                         .Err(le) => {
@@ -2912,18 +3205,26 @@ priv fn analyze_entry_with_backend_config_parallel(
                                                 break
                                             }
                                             sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                                            parsed_trees.loaded(ld.ordered.view_of())
                                             sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
                                         }
                                         .Ok((.None, _, _)) => break
                                     }
                                 }
+                                let t_du1 = std.perf.now_ns()
+                                if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                                 if loop_err.is_some() { break }
                             }
-                            if na.pending_merges() == 0 {
-                                if na.capture_engine_snapshot_io() is .Ok(esnap) {
+                            if !na.has_pending_macro_relevant() {
+                                let esnap_res = if has_shared_base_bbps {
+                                    na.capture_engine_snapshot_light_io()
+                                } else {
+                                    na.capture_engine_snapshot_io()
+                                }
+                                if esnap_res is .Ok(esnap) {
                                     let esnap_cursor = esnap.prefix_cursor
                                     let old_e = std.mem.replace(mut cached_eng, light_cljs.parallel_top_level.EngineSnapOpt.some(std.sync.Shared.new(move esnap)))
-                                    old_e.release()
+                                    old_e.retire_into(mut retire_eng_snaps)
                                     cached_eng_cursor = esnap_cursor
                                     cached_eng_macro_ver = na.macro_version()
                                     cached_eng_globals = na.globals_len()
@@ -2942,7 +3243,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                     known_macros_init = true
                 }
 
-                // Dispatch ready lookahead namespaces sharing one immutable CompactResolutionSnapshot.
+                // Dispatch ready lookahead namespaces sharing one 2-tier snapshot.
                 let chosen = pt.select_dispatch_indices(
                     index,
                     ld.ordered.len(),
@@ -2965,8 +3266,12 @@ priv fn analyze_entry_with_backend_config_parallel(
                     let snap_epoch = pt.foreign_mutation_epoch
                     let reuse_ok = !any_retry && !cached_wave.is_none() && cached_wave_index >= max_dep && cached_wave_macro_ver == macro_ver && cached_wave_epoch == snap_epoch
                     if !reuse_ok {
-                        let old_w = std.mem.replace(mut cached_wave, .Some(na.shared_wave_snapshot()))
-                        release_wave_opt(move old_w)
+                        let next_w: SharedWaveOpt = match std.mem.replace(mut cached_wave, .None) {
+                            .Some(prev) => .Some(na.refresh_wave_snapshot(move prev, mut retire_bases, mut retire_deltas))
+                            .None => .Some(na.shared_wave_snapshot())
+                        }
+                        let old_none = std.mem.replace(mut cached_wave, move next_w)
+                        retire_wave_opt(move old_none, mut retire_bases, mut retire_deltas)
                         cached_wave_index = index
                         cached_wave_globals = na.globals_len()
                         cached_wave_macro_ver = macro_ver
@@ -3018,7 +3323,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                                 }
                             }
                             let old_n = std.mem.replace(mut cached_wave, .Some(move cur_wave_val))
-                            release_wave_opt(move old_n)
+                            retire_wave_opt(move old_n, mut retire_bases, mut retire_deltas)
                         }
                         .None => ()
                     }
@@ -3028,12 +3333,95 @@ priv fn analyze_entry_with_backend_config_parallel(
                 // Wait for canonical `index` if already running on a worker.
                 while pt.is_running(index) {
                     match try done_ch.recv() {
-                        .Ok(out) => route_pool_outcome(move out, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                        .Ok(out) => route_pool_outcome(move out, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
                         .Err(_) => break
                     }
                 }
 
                 let cur_name = ld.ordered[index].name.clone()
+                if na.pending_merges() > 0 {
+                    let f_cur = ld.ordered[index]
+                    let pre_drain = match f_cur.compile_half {
+                        .Some(ch) => na.tree_needs_macro_drain_raw(
+                            f_cur.name,
+                            f_cur.source,
+                            f_cur.syntax,
+                            true,
+                            ch.source,
+                            ch.syntax,
+                            f_cur.aliases.view_of(),
+                            f_cur.resolution.refers.view_of()
+                        )
+                        .None => na.tree_needs_macro_drain_raw(
+                            f_cur.name,
+                            f_cur.source,
+                            f_cur.syntax,
+                            false,
+                            "",
+                            light_cljs.parser.SyntaxTree { nodes: [], roots: [] },
+                            f_cur.aliases.view_of(),
+                            f_cur.resolution.refers.view_of()
+                        )
+                    }
+                    if pre_drain {
+                        let t_du0 = std.perf.now_ns()
+                        if na.pending_len() > deferred_submitted_up_to {
+                            let eng_ready = max_eng > 0
+                                && !cached_eng.is_none()
+                                && cached_eng_epoch == pt.foreign_mutation_epoch
+                                && (!na.uses_classify() || cached_eng_macro_ver == na.macro_version())
+                            cached_wave = submit_pending_deferred_batch(
+                                mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
+                                move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                                cached_eng, cached_eng_cursor, eng_ready,
+                                mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
+                            )
+                        }
+                        while na.pending_merges() > 0 && drain_head < drain_indices.len() {
+                            let src_idx = drain_indices[drain_head]
+                            drain_head += 1
+                            let pidx = na.pending_head()
+                            if pidx >= deferred_submitted_up_to {
+                                let eng_ready = max_eng > 0
+                                    && !cached_eng.is_none()
+                                    && cached_eng_epoch == pt.foreign_mutation_epoch
+                                    && (!na.uses_classify() || cached_eng_macro_ver == na.macro_version())
+                                cached_wave = submit_pending_deferred_batch(
+                                    mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
+                                    move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                                    cached_eng, cached_eng_cursor, eng_ready,
+                                    mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
+                                )
+                            }
+                            wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
+                            let pre = deferred_results.remove(pidx) ?? Map.new()
+                            let dres = na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch)
+                            match dres {
+                                .Err(le) => {
+                                    drain_failed = true
+                                    loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
+                                    break
+                                }
+                                .Ok((.Some(dlrefs), merged, fallbacks)) => {
+                                    session.note_deferred_merged(merged, fallbacks)
+                                    known_macros_init = false
+                                    let vres = try visit_lazy_batch(mut ld, dlrefs.view_of(), src_idx, cfg.options, mut na)
+                                    if vres is .Err(e) {
+                                        loop_err = .Some(move e)
+                                        break
+                                    }
+                                    sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                                    parsed_trees.loaded(ld.ordered.view_of())
+                                    sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+                                }
+                                .Ok((.None, _, _)) => break
+                            }
+                        }
+                        let t_du1 = std.perf.now_ns()
+                        if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
+                        if loop_err.is_some() { break }
+                    }
+                }
                 let ready_pub = pt.take_ready(index, cur_name, na, na.macro_version(), 0, na.data_reader_count())
                 let mutated_foreign = false
                 let pub_units: u64 = 0
@@ -3052,8 +3440,10 @@ priv fn analyze_entry_with_backend_config_parallel(
                                 break
                             }
                         }
-                        let inp = build_namespace_input_for(ld.ordered[index], index, move resolution)
+                        let inp = build_namespace_input_owned(mut ld.ordered[index], index, move resolution)
+                        parsed_trees.released(index)
                         if na.needs_macro_drain(inp) {
+                            let t_du0 = std.perf.now_ns()
                             if na.pending_merges() > 0 && na.pending_len() > deferred_submitted_up_to {
                                 let eng_ready = max_eng > 0
                                     && !cached_eng.is_none()
@@ -3062,7 +3452,8 @@ priv fn analyze_entry_with_backend_config_parallel(
                                 cached_wave = submit_pending_deferred_batch(
                                     mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
                                     move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
-                                    cached_eng, cached_eng_cursor, eng_ready
+                                    cached_eng, cached_eng_cursor, eng_ready,
+                                    mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
                                 )
                             }
                             while na.pending_merges() > 0 && drain_head < drain_indices.len() {
@@ -3077,10 +3468,11 @@ priv fn analyze_entry_with_backend_config_parallel(
                                     cached_wave = submit_pending_deferred_batch(
                                         mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
                                         move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
-                                        cached_eng, cached_eng_cursor, eng_ready
+                                        cached_eng, cached_eng_cursor, eng_ready,
+                                        mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
                                     )
                                 }
-                                wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                                wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
                                 let pre = deferred_results.remove(pidx) ?? Map.new()
                                 let dres = na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch)
                                 match dres {
@@ -3098,17 +3490,20 @@ priv fn analyze_entry_with_backend_config_parallel(
                                             break
                                         }
                                         sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                                        parsed_trees.loaded(ld.ordered.view_of())
                                         sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
                                     }
                                     .Ok((.None, _, _)) => break
                                 }
                             }
+                            let t_du1 = std.perf.now_ns()
+                            if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                             if loop_err.is_some() { break }
                         }
                         let is_entry = is_single_eval && index == eager_end
                         let globals_before = na.globals_len()
                         na.set_analyzing_site(index, cur_name, .Some(ld.ordered[index].path.clone()))
-                        let ares = try na.analyze_one_io(inp, is_entry)
+                        let ares = try na.analyze_one_owned_io(move inp, is_entry)
                         known_macros_init = false
                         match ares {
                             .Err(le) => {
@@ -3128,10 +3523,13 @@ priv fn analyze_entry_with_backend_config_parallel(
                     }
                 }
 
+                release_namespace_tree(mut ld.ordered, index, mut parsed_trees)
+                ld.ordered[index].reqs = []
+                ld.ordered[index].aliases = []
                 pt.note_published(index, cur_name, mutated_foreign)
                 session.note_top_level_published(cur_name, pub_units)
                 let pending_unsubmitted = na.pending_len() - deferred_submitted_up_to
-                if pending_unsubmitted >= 1 && index + 1 < ld.ordered.len() {
+                if pending_unsubmitted >= DEFERRED_BATCH_MIN_PENDING && index + 1 < ld.ordered.len() {
                     let eng_ready = max_eng > 0
                         && !cached_eng.is_none()
                         && cached_eng_epoch == pt.foreign_mutation_epoch
@@ -3139,7 +3537,8 @@ priv fn analyze_entry_with_backend_config_parallel(
                     cached_wave = submit_pending_deferred_batch(
                         mut na, mut deferred_submitted_up_to, index + 1, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
                         move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
-                        cached_eng, cached_eng_cursor, eng_ready
+                        cached_eng, cached_eng_cursor, eng_ready,
+                        mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
                     )
                 }
                 drain_indices.push(index)
@@ -3149,12 +3548,15 @@ priv fn analyze_entry_with_backend_config_parallel(
                     break
                 }
                 sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                parsed_trees.loaded(ld.ordered.view_of())
                 sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
                 index += 1
-                while na.pending_merges() > 6 && drain_head < drain_indices.len() {
+                let drain_limit: u64 = if na.has_pending_macro_relevant() { 0 } else { 6 }
+                while na.pending_merges() > drain_limit && drain_head < drain_indices.len() {
                     let src_idx = drain_indices[drain_head]
                     drain_head += 1
                     let pidx = na.pending_head()
+                    let t_du0 = std.perf.now_ns()
                     if pidx >= deferred_submitted_up_to {
                         let eng_ready = max_eng > 0
                             && !cached_eng.is_none()
@@ -3163,12 +3565,15 @@ priv fn analyze_entry_with_backend_config_parallel(
                         cached_wave = submit_pending_deferred_batch(
                             mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
                             move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
-                            cached_eng, cached_eng_cursor, eng_ready
+                            cached_eng, cached_eng_cursor, eng_ready,
+                            mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
                         )
                     }
-                    wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                    wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
                     let pre = deferred_results.remove(pidx) ?? Map.new()
                     let dres = na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch)
+                    let t_du1 = std.perf.now_ns()
+                    if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                     match dres {
                         .Err(le) => {
                             drain_failed = true
@@ -3184,6 +3589,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                                 break
                             }
                             sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                            parsed_trees.loaded(ld.ordered.view_of())
                             sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
                         }
                         .Ok((.None, _, _)) => break
@@ -3197,11 +3603,17 @@ priv fn analyze_entry_with_backend_config_parallel(
         std.sync.Sink.close(work_sink)
         std.sync.Channel.close(work_ch)
         std.Vec.drain_with(move tasks) { move t => t.join_ok() }
+        match move cached_wave {
+            .Some(w) => w.release()
+            .None => ()
+        }
+        cached_eng.retire_into(mut retire_eng_snaps)
+        release_retired_shared(move retire_bases, move retire_deltas, move retire_eng_snaps, move retire_ns_ctxs)
     }
+    let t_pool_end = std.perf.now_ns()
+    std.sync.Shared.release(move shared_base_bbps)
     std.sync.Shared.release(move shared_backend)
     std.sync.Shared.release(move shared_live)
-    release_wave_opt(move cached_wave)
-    cached_eng.release()
     let _ = session.counters()
     let live_after = session.live_counts()
     std.sync.Sink.release(move work_sink)
@@ -3231,6 +3643,23 @@ priv fn analyze_entry_with_backend_config_parallel(
     let observations = na.take_observation_log()
     let macro_units = na.export_macro_units()
     let (mc_by_ns, mc_total) = na.macro_calls_summary(ld.ordered.len())
+    let peak_mn = na.peak_macro_nodes()
+    let du_counts = na.deferred_unit_counts()
+    let qir_peak = na.queued_ir_peak()
+    du_counts.pooled = tel.pooled
+    du_counts.pool_workers = worker_n
+    du_counts.pool_engine_workers = max_eng
+    du_counts.pool_engine_participants = max_eng
+    du_counts.worker_isolates = tel.worker_initializations
+    du_counts.worker_initializations = tel.worker_initializations
+    du_counts.worker_isolate_startup_ns = tel.worker_isolate_startup_ns
+    du_counts.worker_unit_time_ns = tel.worker_unit_time_ns
+    du_counts.engine_less_units = tel.engine_less_units
+    du_counts.pool_time_ns = if t_pool_end > t_pool_start { t_pool_end - t_pool_start } else { 0 }
+    du_counts.pool.started = tel.jobs_started
+    if tel.macro_free_ns > 0 {
+        du_counts.macro_free_time_ns += tel.macro_free_ns
+    }
     let finished = na.finish(eager_end, is_single_eval) catch {
         le => fail format_located_err(ld.ordered.view_of(), le)
     }
@@ -3280,6 +3709,10 @@ priv fn analyze_entry_with_backend_config_parallel(
         deferred_units_ns
         macro_calls_by_ns: move mc_by_ns
         total_macro_calls: mc_total
+        peak_macro_nodes: peak_mn
+        deferred_units: move du_counts
+        parsed_trees: parsed_trees.peak
+        queued_ir: qir_peak
         live: live_after
     }
     CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units, stats: move stats }
@@ -3480,12 +3913,48 @@ priv fn maybe_preload_macro_bbps(
     }
 }
 
-priv fn file_has_defmacro(f: NamespaceSource) -> bool {
-    if tree_has_defmacro(f.syntax, f.source) { return true }
-    if f.compile_half is .Some(ch) {
-        if tree_has_defmacro(ch.syntax, ch.source) { return true }
+priv fn build_namespace_input_owned(
+    mut f: NamespaceSource
+    index: u64
+    move resolution: light_cljs.analyzer.NamespaceResolution
+) -> light_cljs.analyzer.NamespaceInput {
+    let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match std.mem.replace(mut f.compile_half, .None) {
+        .Some(ch) => {
+            let ch_syn = std.mem.replace(mut ch.syntax, light_cljs.parser.SyntaxTree { nodes: [], roots: [] })
+            let out = light_cljs.analyzer.CompileHalfInput {
+                path: ch.path.clone()
+                source: ch.source.clone()
+                syntax: move ch_syn
+            }
+            f.compile_half = .Some(move ch)
+            .Some(move out)
+        }
+        .None => .None
     }
-    false
+    let aliases_c: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(f.aliases.len())
+    for ai in 0..f.aliases.len() {
+        aliases_c.push(light_cljs.analyzer.AliasPair {
+            alias: f.aliases[ai].alias.clone()
+            target: f.aliases[ai].target.clone()
+        })
+    }
+    let rt_syntax = std.mem.replace(mut f.syntax, light_cljs.parser.SyntaxTree { nodes: [], roots: [] })
+    f.tree_released = true
+    light_cljs.analyzer.NamespaceInput {
+        name: f.name.clone()
+        source: f.source.clone()
+        syntax: move rt_syntax
+        compile_half: move ch_in
+        aliases: move aliases_c
+        r#requires: clone_strs(f.reqs.view_of())
+        resolution: move resolution
+        source_index: index
+        drain_before: false
+    }
+}
+
+priv fn file_has_defmacro(f: NamespaceSource) -> bool {
+    f.has_defmacro
 }
 
 pub fn analyze_entry_with_backend_cached(
@@ -3617,6 +4086,8 @@ priv fn analyze_entry_with_backend_cached_parallel(
     let res_backend = ld.backend.clone_backend()
     let sites_synced: u64 = 0
     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+    let parsed_trees = ParsedTrees.new()
+    parsed_trees.loaded(ld.ordered.view_of())
     let eager_end = ld.ordered.len() - 1
     let is_single_eval = module_opt.is_none()
     let install_idx = light_cljs.artifact_install.InstallIndex.new()
@@ -3651,6 +4122,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
             match na.install_cached_namespace_validated_with_macros(art, isrc, index, mut install_idx) {
                 .Ok(_) => {
                     cache.record_hit(has_macros || na.program.declares_macros(f_view.name))
+                    release_namespace_tree(mut ld.ordered, index, mut parsed_trees)
                     index += 1
                     continue
                 }
@@ -3676,6 +4148,10 @@ priv fn analyze_entry_with_backend_cached_parallel(
             deferred_units_ns: 0
             macro_calls_by_ns: []
             total_macro_calls: 0
+            peak_macro_nodes: 0
+            deferred_units: light_cljs.compile_stats.DeferredUnitCounts.zero()
+            parsed_trees: parsed_trees.peak
+            queued_ir: na.queued_ir_peak()
             live: light_cljs.compile_stats.LiveCounts.zero()
         }
         return finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts, move output_cache, move obs, move fast_stats)?
@@ -3683,7 +4159,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
 
     // Phase 2: Mixed/Cold parallel analysis + deferred unit pool + batched parallel cache encode/decode.
     let raw_workers = cfg.slots.workers()
-    let worker_n: u64 = if raw_workers > 4 { 4 } else { raw_workers }
+    let worker_n: u64 = if raw_workers > MAX_ANALYSIS_WORKERS { MAX_ANALYSIS_WORKERS } else { raw_workers }
     let max_eng: u64 = if worker_n >= 1 {
         if worker_n > 8 { 8 } else { worker_n }
     } else { 0 }
@@ -3718,20 +4194,37 @@ priv fn analyze_entry_with_backend_cached_parallel(
     let known_macros: Set<str> = Set.new()
     let known_macros_ver: u64 = 0
     let known_macros_init = false
+    let tel = PoolTelemetry.zero()
+    let t_pool_start = std.perf.now_ns()
+    let base_bbps_bytes: Vec<u8> = if max_eng > 0 && any_file_has_defmacro(ld.ordered.view_of()) {
+        match na.macro_host.ensure_base_bbps() {
+            .Ok(bytes) => move bytes
+            .Err(_) => []
+        }
+    } else {
+        []
+    }
+    let has_shared_base_bbps = !base_bbps_bytes.is_empty()
+    let shared_base_bbps = std.sync.Shared.new(move base_bbps_bytes)
 
     let shared_backend = std.sync.Shared.new(res_backend.clone_backend())
     let shared_live = session.live_share()
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for wi in 0..worker_n {
-            let t = fork { run_pool_worker_with_shared_backend(wi, session_caps, work_ch, done_ch, shared_backend.share(), shared_live.share()) }
+            let t = fork { run_pool_worker_with_shared_backend(wi, session_caps, work_ch, done_ch, shared_backend.share(), shared_live.share(), shared_base_bbps.share()) }
             tasks.push_linear(move t)
         }
+        let retire_bases: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionSnapshot>> = Vec.new_linear()
+        let retire_deltas: Vec<std.sync.Shared<light_cljs.analyzer.CompactResolutionDelta>> = Vec.new_linear()
+        let retire_eng_snaps: Vec<std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>> = Vec.new_linear()
+        let retire_ns_ctxs: Vec<std.sync.Shared<light_cljs.analyzer.DeferredNsContext>> = Vec.new_linear()
 
         provide { light_cljs.source_provider.BackendResourceIo(res_backend) } {
             while index < ld.ordered.len() {
                 // Reap completed worker results without blocking.
-                drain_pool_nonblocking(done_ch, mut drained, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                drain_pool_nonblocking(done_ch, mut drained, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
+                drain_retired_shared(mut retire_bases, mut retire_deltas, mut retire_eng_snaps, mut retire_ns_ctxs, false)
 
                 let cur_name = ld.ordered[index].name.clone()
                 let has_macros = file_has_defmacro(ld.ordered[index])
@@ -3742,9 +4235,13 @@ priv fn analyze_entry_with_backend_cached_parallel(
                     // Soundness barrier: flush pending drains and publishes before lookup.
                     while na.pending_merges() > 0 {
                         let pidx = na.pending_head()
-                        wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                        let t_du0 = std.perf.now_ns()
+                        wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
                         let pre = deferred_results.remove(pidx) ?? Map.new()
-                        match na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch) {
+                        let dres = na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch)
+                        let t_du1 = std.perf.now_ns()
+                        if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
+                        match dres {
                             .Ok((.Some(dlrefs), merged, fallbacks)) => {
                                 session.note_deferred_merged(merged, fallbacks)
                                 known_macros_init = false
@@ -3754,6 +4251,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                     break
                                 }
                                 sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                                parsed_trees.loaded(ld.ordered.view_of())
                                 sync_loader_rec(mut loader_rec, ld.ordered.view_of())
                                 sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
                                 sync_skip_names(cache, ld.ordered.view_of(), skip_synced_len, mut skip_names)
@@ -3788,6 +4286,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                             .Ok(_) => {
                                 cache.record_hit(has_macros || na.program.declares_macros(cur_name))
                                 known_macros_init = false
+                                release_namespace_tree(mut ld.ordered, index, mut parsed_trees)
                                 pt.note_published(index, cur_name, false)
                                 index += 1
                                 continue
@@ -3815,10 +4314,15 @@ priv fn analyze_entry_with_backend_cached_parallel(
                             || cached_eng_epoch != pt.foreign_mutation_epoch
                             || (na.uses_classify() && cached_eng_globals != na.globals_len())
                         if eng_stale && na.pending_merges() == 0 {
-                            if na.capture_engine_snapshot_io() is .Ok(esnap) {
+                            let esnap_res = if has_shared_base_bbps {
+                                na.capture_engine_snapshot_light_io()
+                            } else {
+                                na.capture_engine_snapshot_io()
+                            }
+                            if esnap_res is .Ok(esnap) {
                                 let esnap_cursor = esnap.prefix_cursor
                                 let old_e = std.mem.replace(mut cached_eng, light_cljs.parallel_top_level.EngineSnapOpt.some(std.sync.Shared.new(move esnap)))
-                                old_e.release()
+                                old_e.retire_into(mut retire_eng_snaps)
                                 cached_eng_cursor = esnap_cursor
                                 cached_eng_macro_ver = na.macro_version()
                                 cached_eng_globals = na.globals_len()
@@ -3829,7 +4333,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                     }
                 }
 
-                // Dispatch ready lookahead namespaces sharing one immutable CompactResolutionSnapshot.
+                // Dispatch ready lookahead namespaces sharing one 2-tier snapshot.
                 let chosen = pt.select_dispatch_indices(
                     index,
                     ld.ordered.len(),
@@ -3852,8 +4356,12 @@ priv fn analyze_entry_with_backend_cached_parallel(
                     let snap_epoch = pt.foreign_mutation_epoch
                     let reuse_ok = !any_retry && !cached_wave.is_none() && cached_wave_index >= max_dep && cached_wave_macro_ver == macro_ver && cached_wave_epoch == snap_epoch
                     if !reuse_ok {
-                        let old_w = std.mem.replace(mut cached_wave, .Some(na.shared_wave_snapshot()))
-                        release_wave_opt(move old_w)
+                        let next_w: SharedWaveOpt = match std.mem.replace(mut cached_wave, .None) {
+                            .Some(prev) => .Some(na.refresh_wave_snapshot(move prev, mut retire_bases, mut retire_deltas))
+                            .None => .Some(na.shared_wave_snapshot())
+                        }
+                        let old_none = std.mem.replace(mut cached_wave, move next_w)
+                        retire_wave_opt(move old_none, mut retire_bases, mut retire_deltas)
                         cached_wave_index = index
                         cached_wave_globals = na.globals_len()
                         cached_wave_macro_ver = macro_ver
@@ -3905,7 +4413,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                 }
                             }
                             let old_n = std.mem.replace(mut cached_wave, .Some(move cur_wave_val))
-                            release_wave_opt(move old_n)
+                            retire_wave_opt(move old_n, mut retire_bases, mut retire_deltas)
                         }
                         .None => ()
                     }
@@ -3915,7 +4423,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 // Wait for canonical `index` if running on a worker.
                 while pt.is_running(index) {
                     match try done_ch.recv() {
-                        .Ok(out) => route_pool_outcome(move out, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                        .Ok(out) => route_pool_outcome(move out, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
                         .Err(_) => break
                     }
                 }
@@ -3965,10 +4473,11 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         na.publish_overlay_namespace(move pub_ns, light_cljs.analyzer.LOCAL_UNIT_BASE_ID)
                     }
                     .None => {
-                        let inp = build_namespace_input_for(ld.ordered[index], index, move resolution)
+                        let inp = build_namespace_input_owned(mut ld.ordered[index], index, move resolution)
+                        parsed_trees.released(index)
                         let globals_before = na.globals_len()
                         na.set_analyzing_site(index, cur_name, .Some(ld.ordered[index].path.clone()))
-                        let ares = try na.analyze_one_io(inp, is_entry)
+                        let ares = try na.analyze_one_owned_io(move inp, is_entry)
                         known_macros_init = false
                         match ares {
                             .Err(le) => {
@@ -3988,12 +4497,16 @@ priv fn analyze_entry_with_backend_cached_parallel(
                     }
                 }
 
+                release_namespace_tree(mut ld.ordered, index, mut parsed_trees)
+                ld.ordered[index].reqs = []
+                ld.ordered[index].aliases = []
                 let vres = try visit_lazy_batch(mut ld, lazy_refs.view_of(), index, cfg.options, mut na)
                 if vres is .Err(e) {
                     loop_err = .Some(move e)
                     break
                 }
                 sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                parsed_trees.loaded(ld.ordered.view_of())
                 sync_loader_rec(mut loader_rec, ld.ordered.view_of())
                 sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
                 sync_skip_names(cache, ld.ordered.view_of(), skip_synced_len, mut skip_names)
@@ -4001,6 +4514,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
 
                 // Dispatch & drain `index`'s deferred units in parallel before capture so artifacts are self-contained.
                 let sub_from = na.pending_len() - 1
+                let t_du0 = std.perf.now_ns()
                 let eng_ready = max_eng > 0
                     && !cached_eng.is_none()
                     && cached_eng_epoch == pt.foreign_mutation_epoch
@@ -4008,16 +4522,14 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 cached_wave = submit_pending_deferred_batch(
                     mut na, mut sub_from, index + 1, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
                     move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
-                    cached_eng, cached_eng_cursor, eng_ready
+                    cached_eng, cached_eng_cursor, eng_ready,
+                    mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
                 )
                 while na.pending_merges() > 0 {
                     let pidx = na.pending_head()
-                    let t_du0 = std.perf.now_ns()
-                    wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
+                    wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
                     let pre = deferred_results.remove(pidx) ?? Map.new()
                     let dres = na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch)
-                    let t_du1 = std.perf.now_ns()
-                    if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                     match dres {
                         .Ok((.Some(dlrefs), merged, fallbacks)) => {
                             session.note_deferred_merged(merged, fallbacks)
@@ -4028,6 +4540,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                 break
                             }
                             sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                            parsed_trees.loaded(ld.ordered.view_of())
                             sync_loader_rec(mut loader_rec, ld.ordered.view_of())
                             sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
                             sync_skip_names(cache, ld.ordered.view_of(), skip_synced_len, mut skip_names)
@@ -4040,6 +4553,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         }
                     }
                 }
+                let t_du1 = std.perf.now_ns()
+                if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
+                drain_retired_shared(mut retire_bases, mut retire_deltas, mut retire_eng_snaps, mut retire_ns_ctxs, false)
                 if loop_err.is_some() { break }
 
                 let ns_has_macros = has_macros || na.program.declares_macros(cur_name)
@@ -4069,11 +4585,17 @@ priv fn analyze_entry_with_backend_cached_parallel(
         std.sync.Sink.close(work_sink)
         std.sync.Channel.close(work_ch)
         std.Vec.drain_with(move tasks) { move t => t.join_ok() }
+        match move cached_wave {
+            .Some(w) => w.release()
+            .None => ()
+        }
+        cached_eng.retire_into(mut retire_eng_snaps)
+        release_retired_shared(move retire_bases, move retire_deltas, move retire_eng_snaps, move retire_ns_ctxs)
     }
+    let t_pool_end = std.perf.now_ns()
+    std.sync.Shared.release(move shared_base_bbps)
     std.sync.Shared.release(move shared_backend)
     std.sync.Shared.release(move shared_live)
-    release_wave_opt(move cached_wave)
-    cached_eng.release()
     let _ = session.counters()
     let live_after = session.live_counts()
     std.sync.Sink.release(move work_sink)
@@ -4088,16 +4610,36 @@ priv fn analyze_entry_with_backend_cached_parallel(
 
     let obs = cache.collect_observations()
     let (counts, output_cache) = cache.finish_parallel_with_output()
+    let du_counts = na.deferred_unit_counts()
+    du_counts.pooled = tel.pooled
+    du_counts.pool_workers = worker_n
+    du_counts.pool_engine_workers = max_eng
+    du_counts.pool_engine_participants = max_eng
+    du_counts.worker_isolates = tel.worker_initializations
+    du_counts.worker_initializations = tel.worker_initializations
+    du_counts.worker_isolate_startup_ns = tel.worker_isolate_startup_ns
+    du_counts.worker_unit_time_ns = tel.worker_unit_time_ns
+    du_counts.engine_less_units = tel.engine_less_units
+    du_counts.pool_time_ns = if t_pool_end > t_pool_start { t_pool_end - t_pool_start } else { 0 }
+    du_counts.pool.started = tel.jobs_started
+    if tel.macro_free_ns > 0 {
+        du_counts.macro_free_time_ns += tel.macro_free_ns
+    }
     let t_an_end = std.perf.now_ns()
     let total_an_ns = if t_an_end > t_an_start { t_an_end - t_an_start } else { 0 }
     let lazy_rp_ns = if ld.resolve_parse_ns > rp_before { ld.resolve_parse_ns - rp_before } else { 0 }
     let excl_an_ns = if total_an_ns > deferred_units_ns + lazy_rp_ns { total_an_ns - deferred_units_ns - lazy_rp_ns } else { 0 }
+    let (mc_by_ns, mc_total) = na.macro_calls_summary(ld.ordered.len())
     let par_stats = light_cljs.compile_stats.CompilerPhaseStats {
         resolve_parse_ns: ld.resolve_parse_ns
         analysis_ns: excl_an_ns
         deferred_units_ns
-        macro_calls_by_ns: []
-        total_macro_calls: 0
+        macro_calls_by_ns: move mc_by_ns
+        total_macro_calls: mc_total
+        peak_macro_nodes: na.peak_macro_nodes()
+        deferred_units: move du_counts
+        parsed_trees: parsed_trees.peak
+        queued_ir: na.queued_ir_peak()
         live: live_after
     }
     finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts, move output_cache, move obs, move par_stats)?
@@ -4162,6 +4704,8 @@ pub fn analyze_entry_with_backend_cached_config(
     let res_backend = ld.backend.clone_backend()
     let sites_synced: u64 = 0
     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+    let parsed_trees = ParsedTrees.new()
+    parsed_trees.loaded(ld.ordered.view_of())
     let install_idx = light_cljs.artifact_install.InstallIndex.new()
     let loader_rec = light_cljs.dependency_manifest.LoaderRecord.empty()
     let index: u64 = 0
@@ -4183,6 +4727,7 @@ pub fn analyze_entry_with_backend_cached_config(
                             break
                         }
                         sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                        parsed_trees.loaded(ld.ordered.view_of())
                     }
                     .Ok(.None) => break
                     .Err(le) => {
@@ -4228,6 +4773,7 @@ pub fn analyze_entry_with_backend_cached_config(
                 }
             }
             if installed_hit {
+                release_namespace_tree(mut ld.ordered, index, mut parsed_trees)
                 index += 1
                 continue
             }
@@ -4240,26 +4786,13 @@ pub fn analyze_entry_with_backend_cached_config(
                     break
                 }
             }
-            let ch_in: Option<light_cljs.analyzer.CompileHalfInput> = match ld.ordered[index].compile_half {
-                .Some(ch) => .Some(light_cljs.analyzer.CompileHalfInput {
-                    path: ch.path.clone(),
-                    source: ch.source.clone(),
-                    syntax: light_cljs.parser.SyntaxTree {
-                        nodes: clone_parser_nodes(ch.syntax.nodes.view_of()),
-                        roots: clone_node_ids(ch.syntax.roots.view_of())
-                    }
-                })
-                .None => .None
-            }
             let ch_cap: Option<(str, u64)> = match ld.ordered[index].compile_half {
                 .Some(ch) => .Some((ch.path.clone(), ch.source.len()))
                 .None => .None
             }
-            let aliases_c: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(ld.ordered[index].aliases.len())
             let aliases_cap: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(ld.ordered[index].aliases.len())
             for ai in 0..ld.ordered[index].aliases.len() {
                 let ap = ld.ordered[index].aliases[ai]
-                aliases_c.push(light_cljs.analyzer.AliasPair { alias: ap.alias.clone(), target: ap.target.clone() })
                 aliases_cap.push(light_cljs.analyzer.AliasPair { alias: ap.alias.clone(), target: ap.target.clone() })
             }
             let cap_in = light_cljs.artifact_capture.CaptureInput {
@@ -4276,24 +4809,12 @@ pub fn analyze_entry_with_backend_cached_config(
                 options: cfg.options
                 accounting: .Some(light_cljs.artifact_capture.default_accounting())
             }
-            let inp = light_cljs.analyzer.NamespaceInput {
-                name: ld.ordered[index].name.clone(),
-                source: ld.ordered[index].source.clone(),
-                syntax: light_cljs.parser.SyntaxTree {
-                    nodes: clone_parser_nodes(ld.ordered[index].syntax.nodes.view_of()),
-                    roots: clone_node_ids(ld.ordered[index].syntax.roots.view_of())
-                },
-                compile_half: move ch_in,
-                aliases: move aliases_c,
-                r#requires: clone_strs(ld.ordered[index].reqs.view_of()),
-                resolution: move resolution,
-                source_index: index,
-                drain_before: false
-            }
+            let inp = build_namespace_input_owned(mut ld.ordered[index], index, move resolution)
+            parsed_trees.released(index)
             let _ = na.take_observation_log()
             let cap_start = na.begin_capture(index)
             na.set_analyzing_site(index, ld.ordered[index].name.clone(), .Some(ld.ordered[index].path.clone()))
-            let ares = try na.analyze_one_io(inp, is_entry)
+            let ares = try na.analyze_one_owned_io(move inp, is_entry)
             match ares {
                 .Err(le) => {
                     loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
@@ -4306,6 +4827,7 @@ pub fn analyze_entry_with_backend_cached_config(
                         break
                     }
                     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                    parsed_trees.loaded(ld.ordered.view_of())
                     // Drain this namespace's deferred units before capture.
                     while true {
                         let t_du0 = std.perf.now_ns()
@@ -4320,6 +4842,7 @@ pub fn analyze_entry_with_backend_cached_config(
                                     break
                                 }
                                 sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+                                parsed_trees.loaded(ld.ordered.view_of())
                             }
                             .Ok(.None) => break
                             .Err(le) => {
@@ -4359,6 +4882,9 @@ pub fn analyze_entry_with_backend_cached_config(
 
     let macro_units = na.export_macro_units()
     let (mc_by_ns, mc_total) = na.macro_calls_summary(ld.ordered.len())
+    let peak_mn = na.peak_macro_nodes()
+    let du_counts = na.deferred_unit_counts()
+    let qir_peak = na.queued_ir_peak()
     let finished = na.finish(eager_end, is_single_eval) catch {
         le => fail format_located_err(ld.ordered.view_of(), le)
     }
@@ -4410,6 +4936,10 @@ pub fn analyze_entry_with_backend_cached_config(
         deferred_units_ns
         macro_calls_by_ns: move mc_by_ns
         total_macro_calls: mc_total
+        peak_macro_nodes: peak_mn
+        deferred_units: move du_counts
+        parsed_trees: parsed_trees.peak
+        queued_ir: qir_peak
         live: light_cljs.compile_stats.LiveCounts.zero()
     }
     CachedCompileResult {

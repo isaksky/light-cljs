@@ -13,8 +13,8 @@ namespace light_cljs.parallel_top_level
 // workers with incremental macro GSP deltas.
 
 pub const LOOKAHEAD: u64 = 256
-pub const MAX_BUFFERED: u64 = 16
-pub const NEAR_LOOKAHEAD: u64 = 16
+pub const MAX_BUFFERED: u64 = 8
+pub const NEAR_LOOKAHEAD: u64 = 12
 pub const MAX_RETRIES: u8 = 2
 
 @derive(Copy, Eq, Show)
@@ -107,11 +107,19 @@ pub fn EngineSnapOpt.try_fork_slot_io(
     e: EngineSnapOpt
     mut slot: light_cljs.compilation_session.EngineWorkerSlot
 ) -> bool needs { light_cljs.build_services.ResourceIo } {
+    e.try_fork_slot_with_base_io(mut slot, [])
+}
+
+pub fn EngineSnapOpt.try_fork_slot_with_base_io(
+    e: EngineSnapOpt
+    mut slot: light_cljs.compilation_session.EngineWorkerSlot
+    base_bbps: [u8]
+) -> bool needs { light_cljs.build_services.ResourceIo } {
     match e {
         .Some(es) => {
             let ok = false
             std.sync.Shared.with(es) { snap =>
-                ok = slot.fork_from_snapshot_io(snap)
+                ok = slot.fork_from_snapshot_with_base_io(snap, base_bbps)
             }
             ok
         }
@@ -123,6 +131,16 @@ pub fn EngineSnapOpt.release(move e: EngineSnapOpt) {
     match e {
         .None => ()
         .Some(s) => std.sync.Shared.release(move s)
+    }
+}
+
+pub fn EngineSnapOpt.retire_into(
+    move e: EngineSnapOpt
+    mut out: Vec<std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>>
+) {
+    match move e {
+        .Some(es) => out.push_linear(move es)
+        .None => ()
     }
 }
 
@@ -1005,6 +1023,72 @@ pub fn execute_plain_top_level_work(
     }
 }
 
+pub fn execute_plain_top_level_work_with_scratch(
+    move item: TopLevelWorkItem
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    mut ws: light_cljs.analyzer.WorkerScratch
+) -> (TopLevelResultMsg, light_cljs.compiler_reader.CoreBindings) {
+    let TopLevelWorkItem {
+        source_index: item_src_idx
+        needs_engine: item_needs_engine
+        is_entry: item_is_entry
+        snap_index: item_snap_index
+        snap_globals_len: item_snap_globals_len
+        eng_cursor: _item_eng_cursor
+        snap_macro_version: item_snap_macro_version
+        snap_env_bundles: item_snap_env_bundles
+        snap_data_readers: item_snap_data_readers
+        snap_foreign_epoch: item_snap_foreign_epoch
+        job: item_job
+        input: item_input
+        engine_snap: item_engine_snap
+    } = move item
+    if item_needs_engine {
+        item_job.release()
+        item_engine_snap.release()
+        return (
+            TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedsEngine },
+            move core_bindings
+        )
+    }
+    item_engine_snap.release()
+    let inp = std.Box.take(mut item_input)
+    let (res, bail) = item_job.analyze_overlay_owned_with_scratch(move inp, item_is_entry, move core_bindings, mut ws)
+    if bail {
+        return (
+            TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
+            light_cljs.compiler_reader.CoreBindings.new()
+        )
+    }
+    match res {
+        .Ok((publication, cb_out)) => {
+            let entered_engine = publication.entered_engine
+            let reflected = std.mem.take(mut publication.reflected_namespaces)
+            let done = CompletedNamespace {
+                publication: move publication
+                snap_index: item_snap_index
+                snap_globals_len: item_snap_globals_len
+                snap_macro_version: item_snap_macro_version
+                snap_env_bundles: item_snap_env_bundles
+                snap_data_readers: item_snap_data_readers
+                snap_foreign_epoch: item_snap_foreign_epoch
+                entered_engine
+                reflected_namespaces: move reflected
+            }
+            (
+                TopLevelResultMsg { source_index: item_src_idx, outcome: .Ready(std.Box.new(move done)) },
+                move cb_out
+            )
+        }
+        .Err(_) => {
+            (
+                TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
+                light_cljs.compiler_reader.CoreBindings.new()
+            )
+        }
+    }
+}
+
 pub fn execute_engine_top_level_work(
     move item: TopLevelWorkItem
     move core_bindings: light_cljs.compiler_reader.CoreBindings
@@ -1038,6 +1122,71 @@ pub fn execute_engine_top_level_work_io(
     item_engine_snap.release()
     let inp = std.Box.take(mut item_input)
     let (res, mh_back, bail, poison) = item_job.analyze_overlay_with_host_io(move inp, item_is_entry, move core_bindings, move mh)
+    if bail {
+        return (
+            TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
+            light_cljs.compiler_reader.CoreBindings.new(),
+            move mh_back,
+            poison
+        )
+    }
+    match res {
+        .Ok((publication, cb_out)) => {
+            let entered_engine = publication.entered_engine
+            let reflected = std.mem.take(mut publication.reflected_namespaces)
+            let done = CompletedNamespace {
+                publication: move publication
+                snap_index: item_snap_index
+                snap_globals_len: item_snap_globals_len
+                snap_macro_version: item_snap_macro_version
+                snap_env_bundles: item_snap_env_bundles
+                snap_data_readers: item_snap_data_readers
+                snap_foreign_epoch: item_snap_foreign_epoch
+                entered_engine
+                reflected_namespaces: move reflected
+            }
+            (
+                TopLevelResultMsg { source_index: item_src_idx, outcome: .Ready(std.Box.new(move done)) },
+                move cb_out,
+                move mh_back,
+                false
+            )
+        }
+        .Err(_) => {
+            (
+                TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
+                light_cljs.compiler_reader.CoreBindings.new(),
+                move mh_back,
+                poison
+            )
+        }
+    }
+}
+
+pub fn execute_engine_top_level_work_io_with_scratch(
+    move item: TopLevelWorkItem
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    move mh: light_cljs.macro_host.MacroHost
+    mut ws: light_cljs.analyzer.WorkerScratch
+) -> (TopLevelResultMsg, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, bool) needs { light_cljs.build_services.ResourceIo } {
+    let TopLevelWorkItem {
+        source_index: item_src_idx
+        needs_engine: _item_needs_engine
+        is_entry: item_is_entry
+        snap_index: item_snap_index
+        snap_globals_len: item_snap_globals_len
+        eng_cursor: _item_eng_cursor
+        snap_macro_version: item_snap_macro_version
+        snap_env_bundles: item_snap_env_bundles
+        snap_data_readers: item_snap_data_readers
+        snap_foreign_epoch: item_snap_foreign_epoch
+        job: item_job
+        input: item_input
+        engine_snap: item_engine_snap
+    } = move item
+    item_engine_snap.release()
+    let inp = std.Box.take(mut item_input)
+    let (res, mh_back, bail, poison) = item_job.analyze_overlay_with_host_io_scratch(move inp, item_is_entry, move core_bindings, move mh, mut ws)
     if bail {
         return (
             TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
