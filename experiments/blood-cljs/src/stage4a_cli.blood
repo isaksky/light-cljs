@@ -330,7 +330,7 @@ priv fn dump_program_stage4a(
                 }
                 push_opt_u64(mut out, cid)
             }
-            .Fn { .. } => {
+            .Fn(_) => {
                 let r = inf.returns(prog, eid)
                 out.push_str(" ret="); out.push_u64(r.ty.bits.to_u64())
                 out.push_byte('/'); push_known(mut out, r.known)
@@ -355,7 +355,7 @@ priv fn dump_program_stage4a(
     }
     for i in 0..prog.exprs.len() {
         if prog.exprs[i].kind is .Let { bindings, body } {
-            if light_cljs.inference_types.short_circuit(prog, bindings, body) is .Some((tmp, init, other, is_and)) {
+            if light_cljs.inference_types.short_circuit(prog, prog.local_init_slice(bindings), body) is .Some((tmp, init, other, is_and)) {
                 out.push_str("SC "); out.push_u64(i)
                 out.push_byte(' '); out.push_u64(tmp.index)
                 out.push_byte(':'); out.push_u64(init.index)

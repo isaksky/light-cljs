@@ -567,7 +567,7 @@ test "stage8j emit_interactive_expr defers namespace registration" {
         let target_ei: u64 = 0
         let found = false
         for ei in 0..fin.program.exprs.len() {
-            if fin.program.exprs[ei].kind is .Def { global, init: .Some(_), .. } {
+            if fin.program.exprs[ei].kind is .Def { global, init, .. } && init.is_some() {
                 if global.index < fin.program.globals.len() && fin.program.globals[global.index].name == "c" {
                     target_ei = ei
                     found = true

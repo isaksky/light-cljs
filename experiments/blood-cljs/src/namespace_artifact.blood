@@ -452,27 +452,27 @@ pub enum ExprKind {
     Bool(bool)
     Number(f64)
     String(StringRef)
-    ReaderLiteral { kind: light_cljs.compiler_data.CompilerLiteralKind, items: Vec<ExprRef>, quoted: bool }
+    ReaderLiteral { kind: light_cljs.compiler_data.CompilerLiteralKind, items: light_cljs.ir.ExprSpan, quoted: bool }
     DefinitionTest { value: ExprRef, unit: UnitRef }
     NamespaceView { ns_ref: StringRef, value: ExprRef }
     WithMeta { value: ExprRef, metadata: ExprRef }
     Var { definition: bool, value: ExprRef, symbol: NamedRef, metadata: VarMeta }
     Keyword(NamedRef)
     Symbol(NamedRef)
-    List(Vec<ExprRef>)
-    Vector(Vec<ExprRef>)
-    Map(Vec<ExprRef>)
-    Set(Vec<ExprRef>)
-    LiteralMap(Vec<ExprRef>)
-    LiteralSet(Vec<ExprRef>)
+    List(light_cljs.ir.ExprSpan)
+    Vector(light_cljs.ir.ExprSpan)
+    Map(light_cljs.ir.ExprSpan)
+    Set(light_cljs.ir.ExprSpan)
+    LiteralMap(light_cljs.ir.ExprSpan)
+    LiteralSet(light_cljs.ir.ExprSpan)
     CoreFn(light_cljs.core_fn_id.CoreFnId)
     Local(LocalRef)
     Global(GlobalRef)
     JsGlobal(JsGlobalRef)
     ThisAs { binding: LocalRef, body: ExprRef }
     JsArguments
-    JsTemplate { segments: Vec<str>, args: Vec<ExprRef> }
-    JsIndex { receiver: ExprRef, indices: Vec<ExprRef> }
+    JsTemplate { segments: Vec<str>, args: light_cljs.ir.ExprSpan }
+    JsIndex { receiver: ExprRef, indices: light_cljs.ir.ExprSpan }
     JsDelete { receiver: ExprRef, key: ExprRef }
     QualifiedMethod { class: ExprRef, method: Option<str> }
     CopyArguments(ExprRef)
@@ -481,11 +481,11 @@ pub enum ExprKind {
     ExtendType { instance: bool, return_target: bool, target: ExprRef, methods: Vec<DispatchMethod> }
     Reify { metadata: Option<ExprRef>, captures: Vec<LocalRef>, methods: Vec<DispatchMethod> }
     DefType { record: bool, global: GlobalRef, methods: Vec<DispatchMethod>, layout: Box<TypeLayout> }
-    Construct { callee: ExprRef, args: Vec<ExprRef> }
+    Construct { callee: ExprRef, args: light_cljs.ir.ExprSpan }
     Assert { test_expr: ExprRef, message: Option<ExprRef>, form: StringRef }
     Def { global: GlobalRef, init: Option<ExprRef>, test_expr: Option<ExprRef>, once: bool }
     SetGlobal { target: ExprRef, value: ExprRef }
-    Binding { bindings: Vec<ExprPair>, body: ExprRef }
+    Binding { bindings: light_cljs.ir.ExprPairSpan, body: ExprRef }
     WithOutStr(ExprRef)
     Exists(ExprRef)
     Loadable { target: LazyRef, class: ExprRef }
@@ -493,19 +493,19 @@ pub enum ExprKind {
     BindingExists(ExprRef)
     BooleanHint(ExprRef)
     Property { receiver: ExprRef, property: str }
-    MethodCall { receiver: ExprRef, method: str, args: Vec<ExprRef> }
+    MethodCall { receiver: ExprRef, method: str, args: light_cljs.ir.ExprSpan }
     If { test_expr: ExprRef, yes: ExprRef, no: ExprRef }
-    Do(Vec<ExprRef>)
-    Let { bindings: Vec<LocalExpr>, body: ExprRef }
-    LetFn { bindings: Vec<LocalExpr>, body: ExprRef }
-    Loop { target: RecurRef, bindings: Vec<LocalExpr>, body: ExprRef }
-    Recur { target: RecurRef, args: Vec<ExprRef> }
+    Do(light_cljs.ir.ExprSpan)
+    Let { bindings: light_cljs.ir.LocalInitSpan, body: ExprRef }
+    LetFn { bindings: light_cljs.ir.LocalInitSpan, body: ExprRef }
+    Loop { target: RecurRef, bindings: light_cljs.ir.LocalInitSpan, body: ExprRef }
+    Recur { target: RecurRef, args: light_cljs.ir.ExprSpan }
     Throw(ExprRef)
     Await(ExprRef)
     Try { body: ExprRef, catches: Vec<CatchClause>, finally: Option<ExprRef> }
-    Case { strict: bool, keyword_tests: bool, test_expr: ExprRef, branches: Vec<ExprPair>, default: Option<ExprRef> }
+    Case { strict: bool, keyword_tests: bool, test_expr: ExprRef, branches: light_cljs.ir.ExprPairSpan, default: Option<ExprRef> }
     Fn { name: Option<LocalRef>, methods: Vec<FnMethod> }
-    Call { callee: ExprRef, args: Vec<ExprRef> }
+    Call { callee: ExprRef, args: light_cljs.ir.ExprSpan }
     InstanceOf { class: ExprRef, value: ExprRef }
 }
 
@@ -521,6 +521,9 @@ pub struct Expr {
 @derive(Eq, Show)
 pub struct SemanticIr {
     pub exprs: Vec<Expr>
+    pub extra_exprs: Vec<ExprRef>
+    pub extra_local_exprs: Vec<LocalExpr>
+    pub extra_expr_pairs: Vec<ExprPair>
     pub locals: Vec<LocalBinding>
     pub recur_targets: Vec<RecurTarget>
     pub strings: Vec<Vec<u16>>
@@ -531,12 +534,48 @@ pub struct SemanticIr {
 pub fn SemanticIr.empty() -> SemanticIr {
     SemanticIr {
         exprs: []
+        extra_exprs: []
+        extra_local_exprs: []
+        extra_expr_pairs: []
         locals: []
         recur_targets: []
         strings: []
         named_literals: []
         js_globals: []
     }
+}
+
+pub fn SemanticIr.expr_span_slice(sir: SemanticIr, sp: light_cljs.ir.ExprSpan) -> [ExprRef] {
+    let s = sp.start.to_u64()
+    sir.extra_exprs.view_of()[s..s + sp.len.to_u64()]
+}
+
+pub fn SemanticIr.local_init_slice(sir: SemanticIr, sp: light_cljs.ir.LocalInitSpan) -> [LocalExpr] {
+    let s = sp.start.to_u64()
+    sir.extra_local_exprs.view_of()[s..s + sp.len.to_u64()]
+}
+
+pub fn SemanticIr.expr_pair_slice(sir: SemanticIr, sp: light_cljs.ir.ExprPairSpan) -> [ExprPair] {
+    let s = sp.start.to_u64()
+    sir.extra_expr_pairs.view_of()[s..s + sp.len.to_u64()]
+}
+
+pub fn SemanticIr.push_expr_refs(mut sir: SemanticIr, items: [ExprRef]) -> light_cljs.ir.ExprSpan {
+    let start = sir.extra_exprs.len().to_u32()
+    for it in items { sir.extra_exprs.push(it) }
+    light_cljs.ir.ExprSpan { start, len: items.len().to_u32() }
+}
+
+pub fn SemanticIr.push_local_exprs(mut sir: SemanticIr, items: [LocalExpr]) -> light_cljs.ir.LocalInitSpan {
+    let start = sir.extra_local_exprs.len().to_u32()
+    for it in items { sir.extra_local_exprs.push(it) }
+    light_cljs.ir.LocalInitSpan { start, len: items.len().to_u32() }
+}
+
+pub fn SemanticIr.push_expr_pairs(mut sir: SemanticIr, items: [ExprPair]) -> light_cljs.ir.ExprPairSpan {
+    let start = sir.extra_expr_pairs.len().to_u32()
+    for it in items { sir.extra_expr_pairs.push(it) }
+    light_cljs.ir.ExprPairSpan { start, len: items.len().to_u32() }
 }
 
 @derive(Eq, Show)
@@ -738,6 +777,9 @@ priv fn check_global(g: GlobalRef, own_len: u64, ext_len: u64) fails { ArtifactE
 
 struct TableLens {
     exprs: u64
+    extra_exprs: u64
+    extra_local_exprs: u64
+    extra_expr_pairs: u64
     locals: u64
     recurs: u64
     strings: u64
@@ -776,9 +818,40 @@ priv fn check_global_id(lens: TableLens, expr_idx: u64, g: GlobalRef) fails { Ar
     }
 }
 
-priv fn check_expr_ids(lens: TableLens, expr_idx: u64, ids: [ExprRef]) fails { ArtifactError } {
-    for id in ids {
-        check_expr_id(lens, expr_idx, id)?
+priv fn check_expr_span(sir: SemanticIr, lens: TableLens, expr_idx: u64, sp: light_cljs.ir.ExprSpan) fails { ArtifactError } {
+    let s = sp.start.to_u64()
+    let l = sp.len.to_u64()
+    if s > lens.extra_exprs || l > lens.extra_exprs - s {
+        fail ArtifactError { msg: "expression $expr_idx: expression span $s..+${l} is outside its table of ${lens.extra_exprs}" }
+    }
+    for i in s..(s + l) {
+        check_expr_id(lens, expr_idx, sir.extra_exprs[i])?
+    }
+}
+
+priv fn check_local_expr_span(sir: SemanticIr, lens: TableLens, expr_idx: u64, sp: light_cljs.ir.LocalInitSpan) fails { ArtifactError } {
+    let s = sp.start.to_u64()
+    let l = sp.len.to_u64()
+    if s > lens.extra_local_exprs || l > lens.extra_local_exprs - s {
+        fail ArtifactError { msg: "expression $expr_idx: binding span $s..+${l} is outside its table of ${lens.extra_local_exprs}" }
+    }
+    for i in s..(s + l) {
+        let b = sir.extra_local_exprs[i]
+        check_local_id(lens, expr_idx, b.local)?
+        check_expr_id(lens, expr_idx, b.expr)?
+    }
+}
+
+priv fn check_expr_pair_span(sir: SemanticIr, lens: TableLens, expr_idx: u64, sp: light_cljs.ir.ExprPairSpan) fails { ArtifactError } {
+    let s = sp.start.to_u64()
+    let l = sp.len.to_u64()
+    if s > lens.extra_expr_pairs || l > lens.extra_expr_pairs - s {
+        fail ArtifactError { msg: "expression $expr_idx: pair span $s..+${l} is outside its table of ${lens.extra_expr_pairs}" }
+    }
+    for i in s..(s + l) {
+        let p = sir.extra_expr_pairs[i]
+        check_expr_id(lens, expr_idx, p.first)?
+        check_expr_id(lens, expr_idx, p.second)?
     }
 }
 
@@ -790,7 +863,7 @@ priv fn check_method_refs(lens: TableLens, expr_idx: u64, m: FnMethod) fails { A
     check_recur_id(lens, expr_idx, m.target)?
 }
 
-priv fn check_kind_refs(lens: TableLens, expr_idx: u64, kind: ExprKind) fails { ArtifactError } {
+priv fn check_kind_refs(sir: SemanticIr, lens: TableLens, expr_idx: u64, kind: ExprKind) fails { ArtifactError } {
     match kind {
         .Nil | .Bool(_) | .Number(_) | .CoreFn(_) | .JsArguments | .LoadableType => ()
         .String(s) => check_expr_ref(lens, expr_idx, "string", s.index, lens.strings)?
@@ -804,7 +877,7 @@ priv fn check_kind_refs(lens: TableLens, expr_idx: u64, kind: ExprKind) fails { 
         }
         .ReaderLiteral { items, .. }
         | .List(items) | .Vector(items) | .Map(items) | .Set(items)
-        | .LiteralMap(items) | .LiteralSet(items) | .Do(items) => check_expr_ids(lens, expr_idx, items)?
+        | .LiteralMap(items) | .LiteralSet(items) | .Do(items) => check_expr_span(sir, lens, expr_idx, items)?
         .DefinitionTest { value, unit } => {
             check_expr_id(lens, expr_idx, value)?
             check_expr_ref(lens, expr_idx, "unit", unit.index, lens.units)?
@@ -831,10 +904,10 @@ priv fn check_kind_refs(lens: TableLens, expr_idx: u64, kind: ExprKind) fails { 
             check_local_id(lens, expr_idx, binding)?
             check_expr_id(lens, expr_idx, body)?
         }
-        .JsTemplate { args, .. } => check_expr_ids(lens, expr_idx, args)?
+        .JsTemplate { args, .. } => check_expr_span(sir, lens, expr_idx, args)?
         .JsIndex { receiver, indices } => {
             check_expr_id(lens, expr_idx, receiver)?
-            check_expr_ids(lens, expr_idx, indices)?
+            check_expr_span(sir, lens, expr_idx, indices)?
         }
         .JsDelete { receiver, key } => {
             check_expr_id(lens, expr_idx, receiver)?
@@ -873,7 +946,7 @@ priv fn check_kind_refs(lens: TableLens, expr_idx: u64, kind: ExprKind) fails { 
         }
         .Construct { callee, args } | .Call { callee, args } => {
             check_expr_id(lens, expr_idx, callee)?
-            check_expr_ids(lens, expr_idx, args)?
+            check_expr_span(sir, lens, expr_idx, args)?
         }
         .Assert { test_expr, message, form } => {
             check_expr_id(lens, expr_idx, test_expr)?
@@ -890,16 +963,13 @@ priv fn check_kind_refs(lens: TableLens, expr_idx: u64, kind: ExprKind) fails { 
             check_expr_id(lens, expr_idx, value)?
         }
         .Binding { bindings, body } => {
-            for p in bindings {
-                check_expr_id(lens, expr_idx, p.first)?
-                check_expr_id(lens, expr_idx, p.second)?
-            }
+            check_expr_pair_span(sir, lens, expr_idx, bindings)?
             check_expr_id(lens, expr_idx, body)?
         }
         .Property { receiver, .. } => check_expr_id(lens, expr_idx, receiver)?
         .MethodCall { receiver, args, .. } => {
             check_expr_id(lens, expr_idx, receiver)?
-            check_expr_ids(lens, expr_idx, args)?
+            check_expr_span(sir, lens, expr_idx, args)?
         }
         .If { test_expr, yes, no } => {
             check_expr_id(lens, expr_idx, test_expr)?
@@ -907,23 +977,17 @@ priv fn check_kind_refs(lens: TableLens, expr_idx: u64, kind: ExprKind) fails { 
             check_expr_id(lens, expr_idx, no)?
         }
         .Let { bindings, body } | .LetFn { bindings, body } => {
-            for b in bindings {
-                check_local_id(lens, expr_idx, b.local)?
-                check_expr_id(lens, expr_idx, b.expr)?
-            }
+            check_local_expr_span(sir, lens, expr_idx, bindings)?
             check_expr_id(lens, expr_idx, body)?
         }
         .Loop { target, bindings, body } => {
             check_recur_id(lens, expr_idx, target)?
-            for b in bindings {
-                check_local_id(lens, expr_idx, b.local)?
-                check_expr_id(lens, expr_idx, b.expr)?
-            }
+            check_local_expr_span(sir, lens, expr_idx, bindings)?
             check_expr_id(lens, expr_idx, body)?
         }
         .Recur { target, args } => {
             check_recur_id(lens, expr_idx, target)?
-            check_expr_ids(lens, expr_idx, args)?
+            check_expr_span(sir, lens, expr_idx, args)?
         }
         .Try { body, catches, finally } => {
             check_expr_id(lens, expr_idx, body)?
@@ -936,10 +1000,7 @@ priv fn check_kind_refs(lens: TableLens, expr_idx: u64, kind: ExprKind) fails { 
         }
         .Case { test_expr, branches, default, .. } => {
             check_expr_id(lens, expr_idx, test_expr)?
-            for b in branches {
-                check_expr_id(lens, expr_idx, b.first)?
-                check_expr_id(lens, expr_idx, b.second)?
-            }
+            check_expr_pair_span(sir, lens, expr_idx, branches)?
             if default is .Some(d) { check_expr_id(lens, expr_idx, d)? }
         }
         .Fn { name, methods } => {
@@ -960,20 +1021,22 @@ priv fn push_child(mut targets: Vec<u32>, expr_idx: u64, count: u64, child: Expr
     targets.push(child.index)
 }
 
-priv fn push_children(mut targets: Vec<u32>, expr_idx: u64, count: u64, ids: [ExprRef]) fails { ArtifactError } {
-    for id in ids {
-        push_child(mut targets, expr_idx, count, id)?
+priv fn push_children_span(sir: SemanticIr, mut targets: Vec<u32>, expr_idx: u64, count: u64, sp: light_cljs.ir.ExprSpan) fails { ArtifactError } {
+    let s = sp.start.to_u64()
+    let end = s + sp.len.to_u64()
+    for i in s..end {
+        push_child(mut targets, expr_idx, count, sir.extra_exprs[i])?
     }
 }
 
-priv fn collect_expr_children(mut targets: Vec<u32>, expr_idx: u64, count: u64, kind: ExprKind) fails { ArtifactError } {
+priv fn collect_expr_children(sir: SemanticIr, mut targets: Vec<u32>, expr_idx: u64, count: u64, kind: ExprKind) fails { ArtifactError } {
     match kind {
         .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
         | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments | .LoadableType => ()
         .Loadable { class, .. } => push_child(mut targets, expr_idx, count, class)?
         .ReaderLiteral { items, .. }
         | .List(items) | .Vector(items) | .Map(items) | .Set(items)
-        | .LiteralMap(items) | .LiteralSet(items) | .Do(items) => push_children(mut targets, expr_idx, count, items)?
+        | .LiteralMap(items) | .LiteralSet(items) | .Do(items) => push_children_span(sir, mut targets, expr_idx, count, items)?
         .DefinitionTest { value, .. } => push_child(mut targets, expr_idx, count, value)?
         .NamespaceView { value, .. } => push_child(mut targets, expr_idx, count, value)?
         .WithMeta { value, metadata } => {
@@ -987,10 +1050,10 @@ priv fn collect_expr_children(mut targets: Vec<u32>, expr_idx: u64, count: u64, 
             }
         }
         .ThisAs { body, .. } => push_child(mut targets, expr_idx, count, body)?
-        .JsTemplate { args, .. } => push_children(mut targets, expr_idx, count, args)?
+        .JsTemplate { args, .. } => push_children_span(sir, mut targets, expr_idx, count, args)?
         .JsIndex { receiver, indices } => {
             push_child(mut targets, expr_idx, count, receiver)?
-            push_children(mut targets, expr_idx, count, indices)?
+            push_children_span(sir, mut targets, expr_idx, count, indices)?
         }
         .JsDelete { receiver, key } => {
             push_child(mut targets, expr_idx, count, receiver)?
@@ -1020,7 +1083,7 @@ priv fn collect_expr_children(mut targets: Vec<u32>, expr_idx: u64, count: u64, 
         }
         .Construct { callee, args } | .Call { callee, args } => {
             push_child(mut targets, expr_idx, count, callee)?
-            push_children(mut targets, expr_idx, count, args)?
+            push_children_span(sir, mut targets, expr_idx, count, args)?
         }
         .Assert { test_expr, message, .. } => {
             push_child(mut targets, expr_idx, count, test_expr)?
@@ -1035,7 +1098,10 @@ priv fn collect_expr_children(mut targets: Vec<u32>, expr_idx: u64, count: u64, 
             push_child(mut targets, expr_idx, count, value)?
         }
         .Binding { bindings, body } => {
-            for p in bindings {
+            let s = bindings.start.to_u64()
+            let end = s + bindings.len.to_u64()
+            for i in s..end {
+                let p = sir.extra_expr_pairs[i]
                 push_child(mut targets, expr_idx, count, p.first)?
                 push_child(mut targets, expr_idx, count, p.second)?
             }
@@ -1044,7 +1110,7 @@ priv fn collect_expr_children(mut targets: Vec<u32>, expr_idx: u64, count: u64, 
         .Property { receiver, .. } => push_child(mut targets, expr_idx, count, receiver)?
         .MethodCall { receiver, args, .. } => {
             push_child(mut targets, expr_idx, count, receiver)?
-            push_children(mut targets, expr_idx, count, args)?
+            push_children_span(sir, mut targets, expr_idx, count, args)?
         }
         .If { test_expr, yes, no } => {
             push_child(mut targets, expr_idx, count, test_expr)?
@@ -1052,10 +1118,14 @@ priv fn collect_expr_children(mut targets: Vec<u32>, expr_idx: u64, count: u64, 
             push_child(mut targets, expr_idx, count, no)?
         }
         .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
-            for b in bindings { push_child(mut targets, expr_idx, count, b.expr)? }
+            let s = bindings.start.to_u64()
+            let end = s + bindings.len.to_u64()
+            for i in s..end {
+                push_child(mut targets, expr_idx, count, sir.extra_local_exprs[i].expr)?
+            }
             push_child(mut targets, expr_idx, count, body)?
         }
-        .Recur { args, .. } => push_children(mut targets, expr_idx, count, args)?
+        .Recur { args, .. } => push_children_span(sir, mut targets, expr_idx, count, args)?
         .Try { body, catches, finally } => {
             push_child(mut targets, expr_idx, count, body)?
             for c in catches {
@@ -1066,7 +1136,10 @@ priv fn collect_expr_children(mut targets: Vec<u32>, expr_idx: u64, count: u64, 
         }
         .Case { test_expr, branches, default, .. } => {
             push_child(mut targets, expr_idx, count, test_expr)?
-            for b in branches {
+            let s = branches.start.to_u64()
+            let end = s + branches.len.to_u64()
+            for i in s..end {
+                let b = sir.extra_expr_pairs[i]
                 push_child(mut targets, expr_idx, count, b.first)?
                 push_child(mut targets, expr_idx, count, b.second)?
             }
@@ -1082,13 +1155,14 @@ priv fn collect_expr_children(mut targets: Vec<u32>, expr_idx: u64, count: u64, 
     }
 }
 
-priv fn ir_depth_exprs(exprs: [Expr]) -> u32 fails { ArtifactError } {
+priv fn ir_depth_exprs(sir: SemanticIr) -> u32 fails { ArtifactError } {
+    let exprs = sir.exprs
     let count = exprs.len()
     let offsets: Vec<u32> = Vec.with_capacity(count + 1)
     let targets: Vec<u32> = []
     offsets.push(0)
     for i in 0..count {
-        collect_expr_children(mut targets, i, count, exprs[i].kind)?
+        collect_expr_children(sir, mut targets, i, count, exprs[i].kind)?
         offsets.push(targets.len().to_u32())
     }
     let open_mark: u32 = std.u32.MAX
@@ -1148,6 +1222,9 @@ priv fn validate_tables(
 ) -> u32 fails { ArtifactError } {
     let lens = TableLens {
         exprs: ir.exprs.len()
+        extra_exprs: ir.extra_exprs.len()
+        extra_local_exprs: ir.extra_local_exprs.len()
+        extra_expr_pairs: ir.extra_expr_pairs.len()
         locals: ir.locals.len()
         recurs: ir.recur_targets.len()
         strings: ir.strings.len()
@@ -1165,7 +1242,7 @@ priv fn validate_tables(
         if entry.compile_half && (!has_compile_half || !(entry.source is .Own)) {
             fail ArtifactError { msg: "expression $i names a compile-time half the artifact lacks" }
         }
-        check_kind_refs(lens, i, entry.kind)?
+        check_kind_refs(ir, lens, i, entry.kind)?
     }
     for b in ir.locals { check_source(b.source, lens.namespaces)? }
     for t in ir.recur_targets {
@@ -1176,7 +1253,7 @@ priv fn validate_tables(
         check_fit("string", lit.name.index, lens.strings)?
     }
     for root in roots { check_fit("expression", root.index, lens.exprs)? }
-    let depth = ir_depth_exprs(ir.exprs)?
+    let depth = ir_depth_exprs(ir)?
     for g in decls.globals {
         check_source(g.source, lens.namespaces)?
         if g.metadata is .Some(m) { check_fit("expression", m.index, lens.exprs)? }
@@ -1251,10 +1328,10 @@ priv fn check_datum_depth_rec(d: Datum, depth: u64) fails { ArtifactError } {
 }
 
 pub fn NamespaceArtifact.ir_depth(a: NamespaceArtifact) -> u32 fails { ArtifactError } {
-    let top = ir_depth_exprs(a.ir.exprs)?
+    let top = ir_depth_exprs(a.ir)?
     match a.bodies {
         .Some(b) => {
-            let bd = ir_depth_exprs(b.view().ir.exprs)?
+            let bd = ir_depth_exprs(b.view().ir)?
             let sum = top.to_u64() + bd.to_u64()
             if sum > std.u32.MAX.to_u64() { std.u32.MAX } else { sum.to_u32() }
         }

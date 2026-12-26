@@ -31,7 +31,8 @@ pub fn Emitter.hoisted_method(
         })
     }
     e.constants.numbers.insert(move key, number)
-    let .Fn { methods, .. } = prog.exprs[function.index].kind else { assert false; return 0 }
+    let .Fn(fid) = prog.exprs[function.index].kind else { assert false; return 0 }
+    let methods = prog.fn_data(fid).methods
     let saved_out = std.mem.replace(mut e.output, std.bytes.Bytes.new())
     let saved_rk = std.mem.replace(mut e.record_kit_sites, [])
     let saved_indent = e.indent
@@ -175,21 +176,21 @@ pub fn Emitter.plain_local(e: Emitter, prog: light_cljs.ir.Program, id: light_cl
 
 priv fn own_scope_flag(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> u8 {
     match prog.exprs[id.index].kind {
-        .JsArguments | .CopyArguments(_) | .JsTemplate { .. } | .ThisAs { .. } => SCOPE_READ
+        .JsArguments | .CopyArguments(_) | .JsTemplate(_) | .ThisAs { .. } => SCOPE_READ
         .Def { test_expr, .. } => {
             if test_expr.is_some() { SCOPE_READ }
             else if prog.namespace_entries.contains(id) { SCOPE_READ }
             else { 0 }
         }
-        .Fn { .. } | .Reify { .. } => SCOPE_CLOSURE
-        .DefType { .. } | .ExtendType { .. } => SCOPE_READ | SCOPE_CLOSURE
+        .Fn(_) | .Reify(_) => SCOPE_CLOSURE
+        .DefType(_) | .ExtendType(_) => SCOPE_READ | SCOPE_CLOSURE
         _ => if prog.namespace_entries.contains(id) { SCOPE_READ } else { 0 }
     }
 }
 
 priv fn stmt_scope_flag(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> u8 {
     match prog.exprs[id.index].kind {
-        .Loop { .. } | .Throw(_) | .Binding { .. } | .WithOutStr(_) | .Try { .. } => SCOPE_STATEMENT
+        .Loop { .. } | .Throw(_) | .Binding { .. } | .WithOutStr(_) | .Try(_) => SCOPE_STATEMENT
         .Case { default_branch, .. } => if default_branch.is_none() { SCOPE_STATEMENT } else { 0 }
         _ => 0
     }
@@ -224,7 +225,7 @@ pub fn Emitter.scope_flags(
             if expanded {
                 let comp = SCOPE_DONE | stmt_scope_flag(prog, cur)
                 kids.clear()
-                light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut kids)
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut kids)
                 for ki in 0..kids.len() {
                     comp = comp | (e.owned_scope_flags.lookup(kids[ki]) ?? 0)
                 }
@@ -232,7 +233,7 @@ pub fn Emitter.scope_flags(
             } else {
                 pending.push((cur, true))
                 kids.clear()
-                light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut kids)
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut kids)
                 for ki in 0..kids.len() {
                     if !e.owned_scope_flags.contains(kids[ki]) {
                         pending.push((kids[ki], false))
@@ -257,7 +258,7 @@ pub fn Emitter.scope_flags(
         if expanded {
             let comp = SCOPE_DONE | stmt_scope_flag(prog, cur)
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut kids)
             for ki in 0..kids.len() {
                 comp = comp | (e.owned_scope_flags.lookup(kids[ki]) ?? 0)
             }
@@ -265,7 +266,7 @@ pub fn Emitter.scope_flags(
         } else {
             pending.push((cur, true))
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut kids)
             for ki in 0..kids.len() {
                 if !e.owned_scope_flags.contains(kids[ki]) {
                     pending.push((kids[ki], false))
@@ -373,7 +374,10 @@ pub fn Emitter.lifts(
     match prog.exprs[id.index].kind {
         .Loop { .. } | .Throw(_) | .Binding { .. } | .WithOutStr(_) => true
         .Case { default_branch, .. } => default_branch.is_none()
-        .Try { catches, finally_expr, .. } => !catches.is_empty() || finally_expr.is_some()
+        .Try(tid) => {
+            let td = prog.try_data(tid)
+            !td.catches.is_empty() || td.finally_expr.is_some()
+        }
         .Let { .. } => (flags & SCOPE_STATEMENT) != 0 && e.short_circuit(prog, app, id, true).is_none()
         .LetFn { .. } | .If { .. } => (flags & SCOPE_STATEMENT) != 0
         _ => false
@@ -445,7 +449,8 @@ priv fn Emitter.head(
     while true {
         if e.lifts(prog, app, shared, node) { return .Some(node) }
         match prog.exprs[node.index].kind {
-            .Call { callee, args } => {
+            .Call { callee, args: args_sp } => {
+                let args = prog.expr_slice(args_sp)
                 let pure = match prog.exprs[callee.index].kind {
                     .CoreFn(c) => !e.replaced(app, c.runtime_name())
                     .Local(loc) => e.stable_local(prog, shared, loc)
@@ -466,13 +471,16 @@ priv fn Emitter.head(
                     _ => test_expr
                 }
             }
-            .Let { bindings, .. } => {
+            .Let { bindings: bindings_sp, .. } => {
                 if e.short_circuit(prog, app, node, true).is_some() || !e.hoists(prog, app, shared, node) { return .None }
-                if bindings.is_empty() || e.has_local_function(app, bindings[0].local) { return .None }
-                node = bindings[0].init
+                if bindings_sp.is_empty() { return .None }
+                let b0 = prog.local_init_at(bindings_sp, 0)
+                if e.has_local_function(app, b0.local) { return .None }
+                node = b0.init
             }
-            .Do(items) => {
+            .Do(items_sp) => {
                 if !e.sequence_keeps_scope(prog, node) { return .None }
+                let items = prog.expr_slice(items_sp)
                 let found: Option<light_cljs.ir.ExprId> = for i in 0..items.len() {
                     if !e.pure_operand(prog, app, shared, items[i]) { break .Some(items[i]) }
                 } else { .None }
@@ -623,7 +631,8 @@ pub fn Emitter.hoist(mut e: Emitter, local: light_cljs.ir.LocalId, entry: Option
 }
 
 priv fn Emitter.sequence_keeps_scope(e: Emitter, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
-    let .Do(items) = prog.exprs[id.index].kind else { return false }
+    let .Do(items_sp) = prog.exprs[id.index].kind else { return false }
+    let items = prog.expr_slice(items_sp)
     for i in 0..items.len() {
         if prog.namespace_entries.contains(items[i]) { return false }
     }
@@ -631,10 +640,10 @@ priv fn Emitter.sequence_keeps_scope(e: Emitter, prog: light_cljs.ir.Program, id
     while pending.len() > 0 {
         let cur = pending.pop() ?? id
         match prog.exprs[cur.index].kind {
-            .JsArguments | .CopyArguments(_) | .JsTemplate { .. } => return false
+            .JsArguments | .CopyArguments(_) | .JsTemplate(_) => return false
             .Def { test_expr, .. } => if test_expr.is_some() { return false }
-            .Fn { .. } => ()
-            _ => light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut pending)
+            .Fn(_) => ()
+            _ => light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut pending)
         }
     }
     true
@@ -705,12 +714,14 @@ priv fn Emitter.struct_fields(mut e: Emitter, prog: light_cljs.ir.Program, targe
     if e.struct_targets.lookup(target) is .Some(v) { return v }
     let owner: Option<bool> = for ei in 0..prog.exprs.len() {
         match prog.exprs[ei].kind {
-            .DefType { record, layout, methods, .. } => {
+            .DefType(dtid) => {
+                let dt = prog.def_type_data(dtid)
+                let methods = dt.methods
                 let has_t = for mi in 0..methods.len() {
                     if methods[mi].method.target == target { break true }
                 } else { false }
                 if has_t {
-                    break .Some(!mutable_type_flag(record, layout.view()))
+                    break .Some(!mutable_type_flag(dt.record, dt.layout.view()))
                 }
             }
             _ => ()
@@ -934,8 +945,12 @@ pub fn Emitter.defined_type(
     fns: FunctionNames
     id: light_cljs.ir.ExprId
 ) {
-    let .DefType { record, global, layout, methods } = prog.exprs[id.index].kind else { assert false; return }
-    let lv = layout.view()
+    let .DefType(dtid) = prog.exprs[id.index].kind else { assert false; return }
+    let dt = prog.def_type_data(dtid)
+    let record = dt.record
+    let global = dt.global
+    let methods = dt.methods
+    let lv = dt.layout.view()
     let .Some(ctor) = lv.constructor else { assert false; return }
     let declare = e.declaring_type
     e.declaring_type = false
@@ -1029,8 +1044,8 @@ pub fn Emitter.splice_record_kits(
         for i in 0..e.constant_record_kit_sites.len() { all_sites.push(e.constant_record_kit_sites[i].expr) }
         for si in 0..all_sites.len() {
             let expr = all_sites[si]
-            let .DefType { layout, .. } = prog.exprs[expr.index].kind else { assert false; continue }
-            let lv = layout.view()
+            let .DefType(dtid) = prog.exprs[expr.index].kind else { assert false; continue }
+            let lv = prog.def_type_data(dtid).layout.view()
             for fi in 0..lv.fields.len() {
                 let field = lv.fields[fi]
                 if field_keywords.contains(field) { continue }
@@ -1072,8 +1087,8 @@ pub fn Emitter.splice_record_kits(
 }
 
 pub fn Emitter.defined_type_value(mut e: Emitter, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) {
-    let .DefType { global, .. } = prog.exprs[id.index].kind else { assert false; return }
-    e.product(prog, global)
+    let .DefType(dtid) = prog.exprs[id.index].kind else { assert false; return }
+    e.product(prog, prog.def_type_data(dtid).global)
 }
 
 priv fn Emitter.sole_type(e: Emitter, app: Application, global: light_cljs.ir.GlobalId) -> bool {
@@ -1086,8 +1101,8 @@ priv fn Emitter.sole_type(e: Emitter, app: Application, global: light_cljs.ir.Gl
 }
 
 pub fn Emitter.defines_constructor(e: Emitter, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
-    let .DefType { layout, .. } = prog.exprs[id.index].kind else { return false }
-    let lv = layout.view()
+    let .DefType(dtid) = prog.exprs[id.index].kind else { return false }
+    let lv = prog.def_type_data(dtid).layout.view()
     if lv.constructor.is_none() || !e.has_direct { return false }
     for i in 0..lv.fields.len() {
         let m = light_cljs.analyzer.munge_js_member(lv.fields[i])
@@ -1126,7 +1141,8 @@ priv fn Emitter.defined_dispatcher(
     }
     let .Some(global) = gid_opt else { return .None }
     let .Protocol(protocol) = facts.definition(global) else { return .None }
-    let .DefProtocol { methods, .. } = prog.exprs[protocol.index].kind else { return .None }
+    let .DefProtocol(dpid) = prog.exprs[protocol.index].kind else { return .None }
+    let methods = prog.def_protocol_data(dpid).methods
     let has_g = for i in 0..methods.len() { if methods[i].global == global { break true } } else { false }
     if !has_g { return .None }
     let .Some(ppos) = facts.top_position(protocol) else { return .None }
@@ -1162,7 +1178,8 @@ priv fn Emitter.names_program_slots(e: Emitter) -> bool {
 priv fn Emitter.declared_arity(e: Emitter, prog: light_cljs.ir.Program, app: Application, disp: light_cljs.ir.GlobalId, arity: u64) -> bool {
     if !app.has_inference { return false }
     let .Protocol(protocol) = app.inference.facts().definition(disp) else { return false }
-    let .DefProtocol { methods, .. } = prog.exprs[protocol.index].kind else { return false }
+    let .DefProtocol(dpid) = prog.exprs[protocol.index].kind else { return false }
+    let methods = prog.def_protocol_data(dpid).methods
     for i in 0..methods.len() {
         if methods[i].global == disp {
             let has_a = methods[i].arities.contains(arity)
@@ -1277,7 +1294,7 @@ priv fn is_core_method_name(name: str) -> bool {
 pub fn Emitter.note_core_method_write(mut e: Emitter, prog: light_cljs.ir.Program, target: light_cljs.ir.ExprId) {
     if !e.application_roots || e.core_method_write { return }
     match prog.exprs[target.index].kind {
-        .Property { property, .. } => if is_core_method_name(property) { e.core_method_write = true }
+        .Property { property, .. } => if is_core_method_name(prog.extra_str(property)) { e.core_method_write = true }
         .JsGlobal(g) => {
             let path = prog.js_globals[g.index].path
             for i in 0..path.len() {
@@ -1367,23 +1384,25 @@ priv fn Emitter.native_form_arguments(
     id: light_cljs.ir.ExprId
 ) -> Option<Vec<light_cljs.ir.ExprId>> {
     match prog.exprs[id.index].kind {
-        .ReaderLiteral { kind, items, quoted: q } => {
+        .ReaderLiteral { kind, items: items_sp, quoted: q } => {
             if q {
-                if kind == .JsArray { return .Some(clone_expr_ids(items.view_of())) }
-                if kind == .JsObject { return .Some(e.native_literal_object_items(prog, items.view_of())) }
+                let items = prog.expr_slice(items_sp)
+                if kind == .JsArray { return .Some(clone_expr_ids(items)) }
+                if kind == .JsObject { return .Some(e.native_literal_object_items(prog, items)) }
             }
             .None
         }
-        .Call { callee, args } => {
+        .Call { callee, args: args_sp } => {
             let .CoreFn(core) = prog.exprs[callee.index].kind else { return .None }
+            let args = prog.expr_slice(args_sp)
             if e.replaced(app, core.runtime_name()) {
-                return if args.len() <= NATIVE_CONSTRUCTOR_LIMIT { .Some(clone_expr_ids(args.view_of())) } else { .None }
+                return if args.len() <= NATIVE_CONSTRUCTOR_LIMIT { .Some(clone_expr_ids(args)) } else { .None }
             }
             let n = args.len()
             match core {
-                .Seq | .Sequence => if n == 1 { .Some(clone_expr_ids(args.view_of())) } else { .None }
-                .WithMeta | .Cons => if n == 2 { .Some(clone_expr_ids(args.view_of())) } else { .None }
-                .List | .Vector | .Concat => if n <= NATIVE_CONSTRUCTOR_LIMIT { .Some(clone_expr_ids(args.view_of())) } else { .None }
+                .Seq | .Sequence => if n == 1 { .Some(clone_expr_ids(args)) } else { .None }
+                .WithMeta | .Cons => if n == 2 { .Some(clone_expr_ids(args)) } else { .None }
+                .List | .Vector | .Concat => if n <= NATIVE_CONSTRUCTOR_LIMIT { .Some(clone_expr_ids(args)) } else { .None }
                 _ => .None
             }
         }
@@ -1462,7 +1481,7 @@ priv fn Emitter.native_form_statements(
         if prepared is .Some(slot) {
             let args = match args_opt { .Some(a) => a, .None => [] }
             e.output.push_str("temporary${tmp}_0[$slot](")
-            e.arguments(prog, manifest, app, shared, fns, args.view_of())
+            e.arguments(prog, manifest, app, shared, fns, args)
             e.output.push_byte(')')
         } else if args_opt.is_some() {
             let saved_site = e.site
@@ -1553,7 +1572,7 @@ priv fn Emitter.value_expr(
     fns: FunctionNames
     id: light_cljs.ir.ExprId
 ) {
-    e.note_runtime_expr(prog.exprs[id.index].kind)
+    e.note_runtime_expr(prog, prog.exprs[id.index].kind)
     if e.has_substitute && e.substitute_expr == id {
         e.substituted = true
         e.output.push_str("operand")
@@ -1584,13 +1603,13 @@ priv fn Emitter.value_expr(
         .LoadableType => e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("Loadable"))
         .Construct { .. } => e.construct_value(prog, manifest, app, shared, fns, id)
         .Assert { .. } => e.assert_value(prog, manifest, app, shared, fns, id)
-        .Reify { .. } => e.reify_value(prog, manifest, app, shared, fns, id)
-        .DefType { .. } => e.def_type_value(prog, manifest, app, shared, fns, id)
+        .Reify(_) => e.reify_value(prog, manifest, app, shared, fns, id)
+        .DefType(_) => e.def_type_value(prog, manifest, app, shared, fns, id)
         .JsArguments => e.output.push_str("arguments")
-        .JsTemplate { .. } | .JsIndex { .. } | .JsDelete { .. } | .QualifiedMethod { .. } | .CopyArguments(_) => {
+        .JsTemplate(_) | .JsIndex { .. } | .JsDelete { .. } | .QualifiedMethod { .. } | .CopyArguments(_) => {
             e.js_form_value(prog, manifest, app, shared, fns, id)
         }
-        .DefProtocol { .. } | .ProtocolPredicate { .. } | .ExtendType { .. } => {
+        .DefProtocol(_) | .ProtocolPredicate { .. } | .ExtendType(_) => {
             e.protocol_form(prog, manifest, app, shared, fns, id, false)
         }
         .Bool(v) => e.output.push_str(if v { "true" } else { "false" })
@@ -1651,15 +1670,16 @@ priv fn Emitter.value_expr(
         .ThisAs { .. } => {
             e.wrap_iife(prog, manifest, app, shared, fns, id)
         }
-        .Try { body, catches, finally_expr } => {
-            if catches.is_empty() && finally_expr.is_none() {
-                match prog.exprs[body.index].kind {
+        .Try(tid) => {
+            let td = prog.try_data(tid)
+            if td.catches.is_empty() && td.finally_expr.is_none() {
+                match prog.exprs[td.body.index].kind {
                     .Do(forms) => {
                         if forms.is_empty() { e.output.push_str("null") }
-                        else if forms.len() == 1 { e.value(prog, manifest, app, shared, fns, forms[0]) }
-                        else { e.value(prog, manifest, app, shared, fns, body) }
+                        else if forms.len == 1 { e.value(prog, manifest, app, shared, fns, prog.expr_at(forms, 0)) }
+                        else { e.value(prog, manifest, app, shared, fns, td.body) }
                     }
-                    _ => e.value(prog, manifest, app, shared, fns, body)
+                    _ => e.value(prog, manifest, app, shared, fns, td.body)
                 }
             } else {
                 e.wrap_iife(prog, manifest, app, shared, fns, id)
@@ -1667,24 +1687,24 @@ priv fn Emitter.value_expr(
         }
         .Do(items) => {
             if ((app.has_shapes && e.has_direct) || e.compile_time_opt()) && e.sequence_keeps_scope(prog, id) {
-                e.sequence(prog, manifest, app, shared, fns, items.view_of())
+                e.sequence(prog, manifest, app, shared, fns, prog.expr_slice(items))
             } else {
                 e.wrap_iife(prog, manifest, app, shared, fns, id)
             }
         }
         .Let { bindings, body } | .LetFn { bindings, body } => {
             if e.hoists(prog, app, shared, id) {
-                e.hoisted_let(prog, manifest, app, shared, fns, id, bindings.view_of(), body)
+                e.hoisted_let(prog, manifest, app, shared, fns, id, prog.local_init_slice(bindings), body)
             } else {
                 e.wrap_iife(prog, manifest, app, shared, fns, id)
             }
         }
         .Case { strict, keyword_tests, test_expr, branches, default_branch } => {
-            if default_branch is .Some(def_b) {
+            if default_branch.to_opt() is .Some(def_b) {
                 let can_val = ((app.has_shapes && e.has_direct) || (e.compile_time_opt() && (strict || keyword_tests)))
                     && e.has_operands && (e.scope_flags(prog, shared, id) & SCOPE_READ) == 0
                 if can_val {
-                    e.case_value(prog, manifest, app, shared, fns, strict, keyword_tests, test_expr, branches.view_of(), def_b)
+                    e.case_value(prog, manifest, app, shared, fns, strict, keyword_tests, test_expr, prog.expr_pair_slice(branches), def_b)
                 } else {
                     e.wrap_iife(prog, manifest, app, shared, fns, id)
                 }
@@ -1700,13 +1720,14 @@ priv fn Emitter.value_expr(
             e.value(prog, manifest, app, shared, fns, v)
             e.output.push_byte(')')
         }
-        .Fn { name, methods } => {
+        .Fn(fid) => {
+            let fd = prog.fn_data(fid)
             let is_macro = prog.macro_functions.contains(id)
             if is_macro {
                 e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("macroReaderFunction"))
                 e.output.push_byte('(')
             }
-            e.function(prog, manifest, app, shared, fns, name, methods.view_of(), is_macro)
+            e.function(prog, manifest, app, shared, fns, fd.name, fd.methods.view_of(), is_macro)
             if is_macro { e.output.push_byte(')') }
         }
         .Recur { .. } => { assert false; return }
@@ -1741,7 +1762,8 @@ priv fn Emitter.construct_value(
     fns: FunctionNames
     id: light_cljs.ir.ExprId
 ) {
-    let .Construct { callee, args } = prog.exprs[id.index].kind else { assert false; return }
+    let .Construct { callee, args: args_sp } = prog.exprs[id.index].kind else { assert false; return }
+    let args = prog.expr_slice(args_sp)
     if e.native_forms && prog.exprs[callee.index].kind is .CoreFn(.LazySeq) && args.len() == 4 {
         let n0 = prog.exprs[args[0].index].kind is .Nil
         let n2 = prog.exprs[args[2].index].kind is .Nil
@@ -1781,7 +1803,7 @@ priv fn Emitter.construct_value(
         e.output.push_byte('(')
         e.value(prog, manifest, app, shared, fns, callee)
         e.output.push_str(")(")
-        e.interop_arguments(prog, manifest, app, shared, fns, args.view_of(), false, "")
+        e.interop_arguments(prog, manifest, app, shared, fns, args, false, "")
         e.output.push_byte(')')
         return
     }
@@ -1819,7 +1841,7 @@ priv fn Emitter.assert_value(
         e.value(prog, manifest, app, shared, fns, test_expr)
     }
     e.output.push_str(")) throw new Error(\"Assert failed: \" + ")
-    if message is .Some(msg) {
+    if message.to_opt() is .Some(msg) {
         e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("displayStr"))
         e.output.push_byte('(')
         e.value(prog, manifest, app, shared, fns, msg)
@@ -1843,7 +1865,11 @@ priv fn Emitter.reify_value(
     fns: FunctionNames
     id: light_cljs.ir.ExprId
 ) {
-    let .Reify { metadata, captures, methods } = prog.exprs[id.index].kind else { assert false; return }
+    let .Reify(rid) = prog.exprs[id.index].kind else { assert false; return }
+    let rd = prog.reify_data(rid)
+    let metadata = rd.metadata
+    let captures = rd.captures
+    let methods = rd.methods
     e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("reify"))
     if e.has_unit_reify_sites {
         let site = match e.unit_reify_sites.lookup(id) {
@@ -1916,8 +1942,12 @@ priv fn Emitter.def_type_value(
         e.iife_close(w)
         return
     }
-    let .DefType { record, global, layout, methods } = prog.exprs[id.index].kind else { assert false; return }
-    let lv = layout.view()
+    let .DefType(dtid) = prog.exprs[id.index].kind else { assert false; return }
+    let dt = prog.def_type_data(dtid)
+    let record = dt.record
+    let global = dt.global
+    let methods = dt.methods
+    let lv = dt.layout.view()
     if e.native_forms {
         e.native_def_type(prog, manifest, app, shared, fns, id, record, global, lv, methods.view_of())
         return
@@ -2001,12 +2031,14 @@ priv fn Emitter.js_form_value(
     id: light_cljs.ir.ExprId
 ) {
     match prog.exprs[id.index].kind {
-        .JsTemplate { segments, args } => {
+        .JsTemplate(tid) => {
+            let jt = prog.js_template_data(tid)
             e.output.push_byte('(')
-            e.js_template(prog, manifest, app, shared, fns, segments.view_of(), args.view_of())
+            e.js_template(prog, manifest, app, shared, fns, jt.segments.view_of(), prog.expr_slice(jt.args))
             e.output.push_byte(')')
         }
-        .JsIndex { receiver, indices } => {
+        .JsIndex { receiver, indices: indices_sp } => {
+            let indices = prog.expr_slice(indices_sp)
             e.output.push_byte('(')
             e.interop_value(prog, manifest, app, shared, fns, receiver)
             e.output.push_byte(')')
@@ -2034,7 +2066,7 @@ priv fn Emitter.js_form_value(
         .QualifiedMethod { class, method } => {
             let outer_this = e.this_target
             e.this_target = .None
-            match method {
+            match prog.opt_extra_str(method) {
                 .Some(m) => {
                     e.output.push_str("(function (x, ...args) { return Reflect.apply(")
                     let (no_has, no_ops) = e.enter_no_operands()
@@ -2064,7 +2096,10 @@ priv fn Emitter.js_form_value(
 }
 
 pub fn Emitter.declares_protocol(e: Emitter, prog: light_cljs.ir.Program, app: Application, id: light_cljs.ir.ExprId) -> bool {
-    let .DefProtocol { global, methods, .. } = prog.exprs[id.index].kind else { return false }
+    let .DefProtocol(dpid) = prog.exprs[id.index].kind else { return false }
+    let dp = prog.def_protocol_data(dpid)
+    let global = dp.global
+    let methods = dp.methods
     e.has_declared_in_place && app.has_shapes && e.has_direct
         && (!methods.is_empty() || !e.has_app || global.index >= app.globals.len() || app.globals[global.index])
 }
@@ -2126,7 +2161,11 @@ pub fn Emitter.protocol_form(
     declared: bool
 ) {
     match prog.exprs[id.index].kind {
-        .DefProtocol { global, methods, via_metadata } => {
+        .DefProtocol(dpid) => {
+            let dp = prog.def_protocol_data(dpid)
+            let global = dp.global
+            let methods = dp.methods
+            let via_metadata = dp.via_metadata
             let comma = app.has_shapes && e.has_direct
             let sep = if comma { ", " } else { "; " }
             e.output.push_str(if declared { "var " } else if comma { "(" } else { "(() => { " })
@@ -2199,7 +2238,8 @@ pub fn Emitter.protocol_form(
             }
             e.output.push_str(if declared { ";\n" } else if comma { "undefined)" } else { "return undefined; })()" })
         }
-        .ProtocolPredicate { protocol, value, key, direct } => {
+        .ProtocolPredicate { protocol, value, key: key_id, direct } => {
+            let key = prog.extra_str(key_id)
             let adv = e.has_direct
             let stable = adv && !direct && !e.application_roots && !e.demand_roots && app.has_inference && {
                 match prog.exprs[protocol.index].kind {
@@ -2208,7 +2248,7 @@ pub fn Emitter.protocol_form(
                         else {
                             match app.inference.facts().definition(g) {
                                 .Protocol(def_id) => match prog.exprs[def_id.index].kind {
-                                    .DefProtocol { global: dec, .. } => g == dec
+                                    .DefProtocol(dpid) => g == prog.def_protocol_data(dpid).global
                                     _ => false
                                 }
                                 _ => false
@@ -2246,7 +2286,12 @@ pub fn Emitter.protocol_form(
                 e.output.push_str(if direct { ", true)" } else { ", false)" })
             }
         }
-        .ExtendType { instance, return_target, target, methods } => {
+        .ExtendType(etid) => {
+            let et = prog.extend_type_data(etid)
+            let instance = et.instance
+            let return_target = et.return_target
+            let target = et.target
+            let methods = et.methods
             let user_only = e.has_direct && for i in 0..methods.len() {
                 match methods[i].dispatch {
                     .Protocol(_) => ()
@@ -2319,13 +2364,14 @@ priv fn Emitter.reader_literal_value(
     fns: FunctionNames
     id: light_cljs.ir.ExprId
 ) {
-    let .ReaderLiteral { kind, items, quoted: q } = prog.exprs[id.index].kind else { assert false; return }
+    let .ReaderLiteral { kind, items: items_sp, quoted: q } = prog.exprs[id.index].kind else { assert false; return }
+    let items = prog.expr_slice(items_sp)
     if e.native_forms && q && (kind == .JsArray || kind == .JsObject) {
         let is_obj = kind == .JsObject
         let canon: Vec<light_cljs.ir.ExprId> = if is_obj {
-            e.native_literal_object_items(prog, items.view_of())
+            e.native_literal_object_items(prog, items)
         } else {
-            clone_expr_ids(items.view_of())
+            clone_expr_ids(items)
         }
         e.output.push_str(if is_obj { "__rt.formCompilerLiteral(\"js-object\", " } else { "__rt.formCompilerLiteral(\"js-array\", " })
         e.construct_exprs(prog, manifest, app, shared, fns, if is_obj { .LiteralMap } else { .Vector }, canon.view_of(), .None)
@@ -2342,9 +2388,9 @@ priv fn Emitter.reader_literal_value(
         }
         e.output.push_str("__rt.formCompilerLiteral(\"$tag\", ")
         if kind == .Queue {
-            e.construct_exprs(prog, manifest, app, shared, fns, .Vector, items.view_of(), .None)
+            e.construct_exprs(prog, manifest, app, shared, fns, .Vector, items, .None)
         } else {
-            e.arguments(prog, manifest, app, shared, fns, items.view_of())
+            e.arguments(prog, manifest, app, shared, fns, items)
         }
         e.output.push_byte(')')
         return
@@ -2352,47 +2398,47 @@ priv fn Emitter.reader_literal_value(
     if q && kind == .JsArray {
         e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.compiler_forms("jsArray"))
         e.output.push_str("([")
-        e.arguments(prog, manifest, app, shared, fns, items.view_of())
+        e.arguments(prog, manifest, app, shared, fns, items)
         e.output.push_str("])")
     } else if q && kind == .JsObject {
         e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.compiler_forms("jsObject"))
         e.output.push_str("([")
-        e.arguments(prog, manifest, app, shared, fns, items.view_of())
+        e.arguments(prog, manifest, app, shared, fns, items)
         e.output.push_str("])")
     } else {
         match kind {
             .Regex => {
                 e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("rePattern"))
                 e.output.push_byte('(')
-                e.arguments(prog, manifest, app, shared, fns, items.view_of())
+                e.arguments(prog, manifest, app, shared, fns, items)
                 e.output.push_byte(')')
             }
             .Instant => {
                 e.output.push_str("new Date(")
-                e.arguments(prog, manifest, app, shared, fns, items.view_of())
+                e.arguments(prog, manifest, app, shared, fns, items)
                 e.output.push_byte(')')
             }
             .Uuid => {
                 e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.core("uuid"))
                 e.output.push_byte('(')
-                e.arguments(prog, manifest, app, shared, fns, items.view_of())
+                e.arguments(prog, manifest, app, shared, fns, items)
                 e.output.push_byte(')')
             }
             .JsArray => {
                 e.output.push_byte('[')
-                e.arguments(prog, manifest, app, shared, fns, items.view_of())
+                e.arguments(prog, manifest, app, shared, fns, items)
                 e.output.push_byte(']')
             }
             .JsObject => {
                 e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("jsObject"))
                 e.output.push_str("([")
-                e.arguments(prog, manifest, app, shared, fns, items.view_of())
+                e.arguments(prog, manifest, app, shared, fns, items)
                 e.output.push_str("])")
             }
             .Queue => {
                 e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("queueFromArray"))
                 e.output.push_str("([")
-                e.arguments(prog, manifest, app, shared, fns, items.view_of())
+                e.arguments(prog, manifest, app, shared, fns, items)
                 e.output.push_str("])")
             }
             .BigInteger => { assert false; return }
@@ -2473,7 +2519,7 @@ priv fn Emitter.var_value(
     } else {
         e.construct_named(prog, manifest, app, symbol, true)
     }
-    if metadata is .Some(md) {
+    if metadata.to_opt() is .Some(md) {
         e.output.push_str(", ")
         e.value(prog, manifest, app, shared, fns, md)
     }
@@ -2510,10 +2556,10 @@ priv fn Emitter.collection_value(
     if e.shaped(prog, manifest, app, shared, fns, id) { return }
     match kind {
         .Vector(items) => {
-            if e.has_direct && items.len() <= 32 {
+            if e.has_direct && items.len <= 32 {
                 e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("vectorOfTail", .None), .Call)
                 e.output.push_str("([")
-                e.arguments(prog, manifest, app, shared, fns, items.view_of())
+                e.arguments(prog, manifest, app, shared, fns, prog.expr_slice(items))
                 e.output.push_str("])")
                 return
             }
@@ -2635,7 +2681,8 @@ priv fn Emitter.set_global_value(
         return
     }
     if e.native_forms {
-        if prog.exprs[target.index].kind is .Property { receiver, property } {
+        if prog.exprs[target.index].kind is .Property { receiver, property: property_id } {
+            let property = prog.extra_str(property_id)
             e.output.push_str("((__lightStoreReceiver, __lightStoreValue) => __lightStoreReceiver")
             e.member(property)
             e.output.push_str(" = ")
@@ -2678,7 +2725,8 @@ pub fn Emitter.declares_in_place(e: Emitter, prog: light_cljs.ir.Program, app: A
     if app.has_shapes && e.has_direct {
         match app.shapes.function(global) {
             .Entries { function, dispatcher, .. } => {
-                let .Fn { methods, .. } = prog.exprs[function.index].kind else { assert false; return false }
+                let .Fn(fid) = prog.exprs[function.index].kind else { assert false; return false }
+                let methods = prog.fn_data(fid).methods
                 if dispatcher { return true }
                 for i in 0..methods.len() {
                     if app.shapes.entry_used(global, i) { return true }
@@ -2701,7 +2749,7 @@ pub fn Emitter.declared_def(
     id: light_cljs.ir.ExprId
 ) {
     let .Def { global, init, once, .. } = prog.exprs[id.index].kind else { assert false; return }
-    let .Some(init_id) = init else { assert false; return }
+    let .Some(init_id) = init.to_opt() else { assert false; return }
     e.indentation()
     if app.has_shapes && e.has_direct {
         match app.shapes.function(global) {
@@ -2738,7 +2786,9 @@ priv fn Emitter.def_value(
     fns: FunctionNames
     id: light_cljs.ir.ExprId
 ) {
-    let .Def { global, init, test_expr, once } = prog.exprs[id.index].kind else { assert false; return }
+    let .Def { global, init: init_opt, test_expr: test_opt, once } = prog.exprs[id.index].kind else { assert false; return }
+    let init = init_opt.to_opt()
+    let test_expr = test_opt.to_opt()
     if e.demand_roots && !prog.globals[global.index].name.contains(".") {
         let g = prog.globals[global.index]
         let awaits_init = e.asynchronous && match init { .Some(i) => light_cljs.program_fragment.awaits(prog, i), .None => false }
@@ -2872,7 +2922,8 @@ priv fn Emitter.member_value(
     id: light_cljs.ir.ExprId
 ) {
     match prog.exprs[id.index].kind {
-        .Property { receiver, property } => {
+        .Property { receiver, property: property_id } => {
+            let property = prog.extra_str(property_id)
             if e.demand_roots {
                 e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("declarationReceiver"))
             }
@@ -2881,7 +2932,8 @@ priv fn Emitter.member_value(
             e.output.push_byte(')')
             e.member(property)
         }
-        .MethodCall { receiver, method, args } => {
+        .MethodCall { receiver, method: method_id, args } => {
+            let method = prog.extra_str(method_id)
             if e.demand_roots {
                 e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("declarationReceiver"))
             }
@@ -2890,7 +2942,7 @@ priv fn Emitter.member_value(
             e.output.push_byte(')')
             e.member(method)
             e.output.push_byte('(')
-            e.interop_arguments(prog, manifest, app, shared, fns, args.view_of(), true, method)
+            e.interop_arguments(prog, manifest, app, shared, fns, prog.expr_slice(args), true, method)
             e.output.push_byte(')')
         }
         _ => { assert false; return }
@@ -2906,8 +2958,9 @@ priv fn Emitter.call_value(
     fns: FunctionNames
     id: light_cljs.ir.ExprId
 ) {
-    let .Call { callee, args } = prog.exprs[id.index].kind else { assert false; return }
-    if e.compiler_collections && e.compiler_collection(prog, manifest, app, shared, fns, id, callee, args.view_of()) {
+    let .Call { callee, args: args_sp } = prog.exprs[id.index].kind else { assert false; return }
+    let args = prog.expr_slice(args_sp)
+    if e.compiler_collections && e.compiler_collection(prog, manifest, app, shared, fns, id, callee, args) {
         return
     }
     if prog.exprs[callee.index].kind is .CoreFn(core) {
@@ -2936,7 +2989,7 @@ priv fn Emitter.call_value(
             let .Map(items) = prog.exprs[run.base.index].kind else { assert false; return }
             e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("repeatUpdateLiteral", .None), .Call)
             e.output.push_str("([")
-            e.arguments(prog, manifest, app, shared, fns, items.view_of())
+            e.arguments(prog, manifest, app, shared, fns, prog.expr_slice(items))
             e.output.push_str("], ")
             e.output.push_u64(run.slot)
             e.output.push_str(", ")
@@ -2960,7 +3013,7 @@ priv fn Emitter.call_value(
         if app.cond_edits.lookup(id) is .Some(entry) {
             e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(entry, .None), .Call)
             e.output.push_byte('(')
-            e.arguments(prog, manifest, app, shared, fns, args.view_of())
+            e.arguments(prog, manifest, app, shared, fns, args)
             e.output.push_byte(')')
             return
         }
@@ -2970,19 +3023,19 @@ priv fn Emitter.call_value(
         e.output.push_byte('(')
         e.value(prog, manifest, app, shared, fns, callee)
         e.output.push_str(")(")
-        e.interop_arguments(prog, manifest, app, shared, fns, args.view_of(), false, "")
+        e.interop_arguments(prog, manifest, app, shared, fns, args, false, "")
         e.output.push_byte(')')
         return
     }
-    if e.native_forms && e.native_call(prog, manifest, app, shared, fns, callee, args.view_of()) {
+    if e.native_forms && e.native_call(prog, manifest, app, shared, fns, callee, args) {
         return
     }
-    if e.lowered_call(prog, manifest, app, shared, fns, callee, args.view_of()) {
+    if e.lowered_call(prog, manifest, app, shared, fns, callee, args) {
         return
     }
     if e.has_direct && app.has_methods {
         if app.methods.lookup(id) is .Some(slot) {
-            e.direct_method_call(prog, manifest, app, shared, fns, slot, args.view_of())
+            e.direct_method_call(prog, manifest, app, shared, fns, slot, args)
             return
         }
     }
@@ -3001,14 +3054,14 @@ priv fn Emitter.call_value(
             e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.core(core.runtime_name()), .Call)
             e.site = saved_site
             e.output.push_byte('(')
-            e.arguments(prog, manifest, app, shared, fns, args.view_of())
+            e.arguments(prog, manifest, app, shared, fns, args)
             e.output.push_byte(')')
             return
         }
     }
     if e.has_direct && app.has_shapes {
         if app.shapes.call(id) is .Some(dc) {
-            e.direct_call(prog, manifest, app, shared, fns, callee, args.view_of(), dc)
+            e.direct_call(prog, manifest, app, shared, fns, callee, args, dc)
             return
         }
     }
@@ -3016,17 +3069,17 @@ priv fn Emitter.call_value(
     if spec_opt.is_none() && e.this_free_global(prog, app, callee) {
         e.value(prog, manifest, app, shared, fns, callee)
         e.output.push_byte('(')
-        e.arguments(prog, manifest, app, shared, fns, args.view_of())
+        e.arguments(prog, manifest, app, shared, fns, args)
         e.output.push_byte(')')
         return
     }
     if e.native_forms && spec_opt.is_none() && !(prog.exprs[callee.index].kind is .JsGlobal(_)) {
-        if e.native_fixed_invoke(prog, manifest, app, shared, fns, callee, args.view_of()) { return }
+        if e.native_fixed_invoke(prog, manifest, app, shared, fns, callee, args) { return }
         e.native_prepare_invoke()
         e.output.push_byte('(')
         e.value(prog, manifest, app, shared, fns, callee)
         e.output.push_str(")(")
-        e.arguments(prog, manifest, app, shared, fns, args.view_of())
+        e.arguments(prog, manifest, app, shared, fns, args)
         e.output.push_byte(')')
         return
     }
@@ -3045,11 +3098,11 @@ priv fn Emitter.call_value(
     }
     if prog.exprs[callee.index].kind is .JsGlobal(_) {
         e.output.push_str(")(")
-        e.interop_arguments(prog, manifest, app, shared, fns, args.view_of(), false, "")
+        e.interop_arguments(prog, manifest, app, shared, fns, args, false, "")
     } else {
         e.output.push_str(").call(null")
         if !args.is_empty() { e.output.push_str(", ") }
-        e.arguments(prog, manifest, app, shared, fns, args.view_of())
+        e.arguments(prog, manifest, app, shared, fns, args)
     }
     e.output.push_byte(')')
 }

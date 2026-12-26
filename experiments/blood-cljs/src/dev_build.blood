@@ -186,7 +186,8 @@ priv fn entry_namespace(prog: light_cljs.ir.Program) -> str {
 
 priv fn hook_phases(prog: light_cljs.ir.Program, metadata: light_cljs.ir.ExprId) -> (Option<bool>, Option<bool>) {
     match prog.exprs[metadata.index].kind {
-        .Map(entries) => {
+        .Map(entries_sp) => {
+            let entries = prog.expr_slice(entries_sp)
             let m0 = false
             let m1 = false
             let m2 = false

@@ -16,7 +16,7 @@ priv fn Emitter.short_circuit_condition(
     id: light_cljs.ir.ExprId
 ) -> Option<(light_cljs.ir.ExprId, light_cljs.ir.ExprId, bool)> {
     let .Let { bindings, body } = prog.exprs[id.index].kind else { return .None }
-    let .Some((tmp, init, other, is_and)) = light_cljs.inference_types.short_circuit(prog, bindings.view_of(), body) else {
+    let .Some((tmp, init, other, is_and)) = light_cljs.inference_types.short_circuit(prog, prog.local_init_slice(bindings), body) else {
         return .None
     }
     if recurs_outward(prog, other) { return .None }
@@ -25,10 +25,10 @@ priv fn Emitter.short_circuit_condition(
         let node = pending.pop() ?? light_cljs.ir.ExprId { index: 0 }
         match prog.exprs[node.index].kind {
             .Local(loc) => { if loc == tmp { return .None } }
-            .Reify { captures, .. } => { if captures.contains(tmp) { return .None } }
+            .Reify(rid) => { if prog.reify_data(rid).captures.contains(tmp) { return .None } }
             _ => ()
         }
-        light_cljs.program_fragment.push_children_fast(prog.exprs[node.index].kind, mut pending)
+        light_cljs.program_fragment.push_children_fast(prog, prog.exprs[node.index].kind, mut pending)
     }
     if (e.scope_flags(prog, shared, id) & SCOPE_READ) != 0 { return .None }
     .Some((init, other, is_and))
@@ -138,7 +138,7 @@ pub fn Emitter.short_circuit(
 ) -> Option<(light_cljs.ir.ExprId, light_cljs.ir.ExprId, bool)> {
     if !app.has_inference || !e.has_direct { return .None }
     let .Let { bindings, body } = prog.exprs[id.index].kind else { return .None }
-    let .Some((tmp, init, other, is_and)) = light_cljs.inference_types.short_circuit(prog, bindings.view_of(), body) else {
+    let .Some((tmp, init, other, is_and)) = light_cljs.inference_types.short_circuit(prog, prog.local_init_slice(bindings), body) else {
         return .None
     }
     if recurs_outward(prog, other) { return .None }
@@ -1223,7 +1223,8 @@ pub fn Emitter.membership(
     if !app.has_inference || !e.has_direct { return .None }
     let facts = app.inference.facts()
     if !facts.core_protocols_intact() || facts.implements_equiv() { return .None }
-    let .Call { callee, args } = prog.exprs[test_expr.index].kind else { return .None }
+    let .Call { callee, args: args_sp } = prog.exprs[test_expr.index].kind else { return .None }
+    let args = prog.expr_slice(args_sp)
     let (set_id, val_id, contains): (light_cljs.ir.ExprId, light_cljs.ir.ExprId, bool) = match prog.exprs[callee.index].kind {
         .CoreFn(core) => {
             if (core == .Contains || core == .Get) && args.len() == 2 && !e.replaced(app, core.runtime_name()) {
@@ -1238,7 +1239,7 @@ pub fn Emitter.membership(
         _ => return .None
     }
     let members: Vec<light_cljs.ir.ExprId> = match prog.exprs[set_id.index].kind {
-        .Set(ms) | .LiteralSet(ms) => clone_expr_ids(ms.view_of())
+        .Set(ms) | .LiteralSet(ms) => clone_expr_ids(prog.expr_slice(ms))
         _ => return .None
     }
     let .Some(mk) = light_cljs.folding_eval.members(prog, members.view_of()) else { return .None }
@@ -1449,7 +1450,8 @@ priv fn Emitter.field_read(
         return false
     }
     let .Some((def_id, true)) = facts.program_type(g) else { return false }
-    let .DefType { layout, .. } = prog.exprs[def_id.index].kind else { return false }
+    let .DefType(dtid) = prog.exprs[def_id.index].kind else { return false }
+    let layout = prog.def_type_data(dtid).layout
     let nl = prog.named_literals[lit.index]
     if nl.ns.is_some() { return false }
     let .Some(spelling) = light_cljs.compiler_data.utf16_to_utf8_strict(nl.name) else { return false }

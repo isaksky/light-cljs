@@ -159,7 +159,7 @@ priv fn Emitter.emit_expr(
     id: light_cljs.ir.ExprId
     context: light_cljs.ir.ExprContext
 ) {
-    e.note_runtime_expr(prog.exprs[id.index].kind)
+    e.note_runtime_expr(prog, prog.exprs[id.index].kind)
     let top = e.top_statement
     e.top_statement = false
     if context == .Value {
@@ -185,25 +185,31 @@ priv fn Emitter.emit_expr(
         return
     }
     match prog.exprs[id.index].kind {
-        .JsTemplate { segments, args } => {
+        .JsTemplate(tid) => {
+            let jtd = prog.js_template_data(tid)
+            let segments = jtd.segments
+            let args = jtd.args
             e.indentation()
             if context == .Return { e.return_open() }
-            e.js_template(prog, manifest, app, shared, fns, segments.view_of(), args.view_of())
+            e.js_template(prog, manifest, app, shared, fns, segments.view_of(), prog.expr_slice(args))
             if context == .Return { e.return_close() }
             e.output.push_str(";\n")
         }
         .WithOutStr(body) => e.emit_with_out_str(prog, manifest, app, shared, fns, body, context)
-        .Binding { bindings, body } => e.emit_binding(prog, manifest, app, shared, fns, bindings.view_of(), body, context)
-        .Loop { target, bindings, body } => e.emit_loop(prog, manifest, app, shared, fns, target, bindings.view_of(), body, context)
-        .Recur { target, args } => e.emit_recur(prog, manifest, app, shared, fns, target, args.view_of())
+        .Binding { bindings, body } => e.emit_binding(prog, manifest, app, shared, fns, prog.expr_pair_slice(bindings), body, context)
+        .Loop { target, bindings, body } => e.emit_loop(prog, manifest, app, shared, fns, target, prog.local_init_slice(bindings), body, context)
+        .Recur { target, args } => e.emit_recur(prog, manifest, app, shared, fns, target, prog.expr_slice(args))
         .Throw(val) => {
             e.indentation()
             e.output.push_str("throw ")
             e.value(prog, manifest, app, shared, fns, val)
             e.output.push_str(";\n")
         }
-        .Try { body, catches, finally_expr } => e.emit_try(prog, manifest, app, shared, fns, body, catches.view_of(), finally_expr, context)
-        .Case { strict, keyword_tests, test_expr, branches, default_branch } => e.emit_case(prog, manifest, app, shared, fns, strict, keyword_tests, test_expr, branches.view_of(), default_branch, context)
+        .Try(tid) => {
+            let d = prog.try_data(tid)
+            e.emit_try(prog, manifest, app, shared, fns, d.body, d.catches.view_of(), d.finally_expr, context)
+        }
+        .Case { strict, keyword_tests, test_expr, branches, default_branch } => e.emit_case(prog, manifest, app, shared, fns, strict, keyword_tests, test_expr, prog.expr_pair_slice(branches), default_branch.to_opt(), context)
         .If { test_expr, yes, no } => {
             // Share a single return when neither branch needs statements or
             // lifted operands. Preserve the switch lowering for membership.
@@ -217,7 +223,8 @@ priv fn Emitter.emit_expr(
                 e.emit_if(prog, manifest, app, shared, fns, test_expr, yes, no, context)
             }
         }
-        .Do(exprs) => {
+        .Do(exprs_sp) => {
+            let exprs = prog.expr_slice(exprs_sp)
             if exprs.is_empty() && context == .Return {
                 e.indentation()
                 e.return_open()
@@ -245,8 +252,8 @@ priv fn Emitter.emit_expr(
             e.indentation()
             e.output.push_str("}\n")
         }
-        .Let { bindings, body } => e.emit_let(prog, manifest, app, shared, fns, bindings.view_of(), body, context, top)
-        .LetFn { bindings, body } => e.emit_let_fn(prog, manifest, app, shared, fns, bindings.view_of(), body, context, top)
+        .Let { bindings, body } => e.emit_let(prog, manifest, app, shared, fns, prog.local_init_slice(bindings), body, context, top)
+        .LetFn { bindings, body } => e.emit_let_fn(prog, manifest, app, shared, fns, prog.local_init_slice(bindings), body, context, top)
         .Def { .. } => {
             if top && context == .Discard && e.declares_in_place(prog, app, id) {
                 e.declared_def(prog, manifest, app, shared, fns, id)
@@ -254,7 +261,7 @@ priv fn Emitter.emit_expr(
                 e.emit_value_stmt(prog, manifest, app, shared, fns, id, context)
             }
         }
-        .DefProtocol { .. } => {
+        .DefProtocol(_) => {
             if top && context == .Discard && e.declares_protocol(prog, app, id) {
                 e.indentation()
                 e.protocol_form(prog, manifest, app, shared, fns, id, true)
@@ -262,7 +269,7 @@ priv fn Emitter.emit_expr(
                 e.emit_value_stmt(prog, manifest, app, shared, fns, id, context)
             }
         }
-        .DefType { .. } => {
+        .DefType(_) => {
             if e.defines_constructor(prog, id) {
                 e.indentation()
                 e.declaring_type = top && e.has_declared_in_place
@@ -1352,11 +1359,11 @@ pub fn Emitter.function_value(e: Emitter, prog: light_cljs.ir.Program, id_in: li
     while true {
         match prog.exprs[id.index].kind {
             .Do(items) => {
-                if !items.is_empty() { id = items[items.len() - 1] } else { return false }
+                if !items.is_empty() { id = prog.expr_at(items, items.count() - 1) } else { return false }
             }
             .WithMeta { value, .. } => id = value
             .Let { body, .. } | .LetFn { body, .. } => id = body
-            .Fn { .. } => return !prog.macro_functions.contains(id)
+            .Fn(_) => return !prog.macro_functions.contains(id)
             _ => return false
         }
     }
@@ -1617,7 +1624,8 @@ pub fn Emitter.method_entries(
     let has_disp = flags.has_disp
     let disp_dynamic = flags.disp_dynamic
     let declared = flags.declared
-    let .Fn { methods, .. } = prog.exprs[func_id.index].kind else { assert false; return }
+    let .Fn(fid) = prog.exprs[func_id.index].kind else { assert false; return }
+    let methods = prog.fn_data(fid).methods
     let saved_site = e.site
     e.site = .Some(func_id)
     let entries: Vec<str> = Vec.with_capacity(methods.len())
@@ -1688,7 +1696,8 @@ pub fn Emitter.local_entries(
 ) {
     let .Some(lf_idx) = app.shapes.local_function_index(loc) else { return }
     let lf = app.shapes.local_functions()[lf_idx]
-    let .Fn { methods, .. } = prog.exprs[lf.function.index].kind else { assert false; return }
+    let .Fn(fid) = prog.exprs[lf.function.index].kind else { assert false; return }
+    let methods = prog.fn_data(fid).methods
     let saved_site = e.site
     e.site = .Some(lf.function)
     for i in 0..methods.len() {

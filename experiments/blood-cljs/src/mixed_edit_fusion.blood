@@ -129,15 +129,16 @@ priv fn may_be_constant_pooled(
 ) -> bool {
     match prog.exprs[id.index].kind {
         .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) => true
-        .Vector(items)
-        | .List(items)
-        | .Map(items)
-        | .Set(items)
-        | .LiteralMap(items)
-        | .LiteralSet(items) => {
+        .Vector(items_sp)
+        | .List(items_sp)
+        | .Map(items_sp)
+        | .Set(items_sp)
+        | .LiteralMap(items_sp)
+        | .LiteralSet(items_sp) => {
             if depth == 0 {
                 return true
             }
+            let items = prog.expr_slice(items_sp)
             for i in 0..items.len() {
                 if !may_be_constant_pooled(prog, items[i], depth - 1) {
                     return false
@@ -152,10 +153,11 @@ priv fn may_be_constant_pooled(
             may_be_constant_pooled(prog, value, depth - 1)
                 && may_be_constant_pooled(prog, metadata, depth - 1)
         }
-        .ReaderLiteral { items, .. } => {
+        .ReaderLiteral { items: items_sp, .. } => {
             if depth == 0 {
                 return true
             }
+            let items = prog.expr_slice(items_sp)
             for i in 0..items.len() {
                 if !may_be_constant_pooled(prog, items[i], depth - 1) {
                     return false
@@ -171,7 +173,8 @@ priv fn map_literal_fingerprint(
     prog: light_cljs.ir.Program,
     kind: light_cljs.ir.ExprKind
 ) -> Option<u64> {
-    let .Map(items) = kind else { return .None }
+    let .Map(items_sp) = kind else { return .None }
+    let items = prog.expr_slice(items_sp)
     if items.is_empty() || items.len() > 16 || items.len() % 2 != 0 {
         return .None
     }
@@ -192,9 +195,9 @@ priv fn map_literal_fingerprint(
 priv fn is_map_edit_call(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
     let .Call { callee, args } = prog.exprs[id.index].kind else { return false }
     match prog.exprs[callee.index].kind {
-        .CoreFn(.Assoc) => args.len() >= 3 && args.len() % 2 == 1
-        .CoreFn(.Dissoc) => args.len() >= 2
-        .CoreFn(.Update) => args.len() >= 3
+        .CoreFn(.Assoc) => args.len >= 3 && args.len % 2 == 1
+        .CoreFn(.Dissoc) => args.len >= 2
+        .CoreFn(.Update) => args.len >= 3
         _ => false
     }
 }
@@ -293,7 +296,7 @@ priv fn is_simple_numeric_update(
     match prog.exprs[id.index].kind {
         .Number(_) => true
         .Local(local) => local == self_local
-        .Call { callee, args } => {
+        .Call { callee, args: a_sp } => {
             if depth == 0 {
                 return false
             }
@@ -301,6 +304,7 @@ priv fn is_simple_numeric_update(
             if facts.replaced(core) {
                 return false
             }
+            let args = prog.expr_slice(a_sp)
             match core {
                 .Inc | .Dec => {
                     args.len() == 1
@@ -330,7 +334,7 @@ priv fn is_private_map_literal(
     id: light_cljs.ir.ExprId
 ) -> bool {
     let .Map(items) = prog.exprs[id.index].kind else { return false }
-    if items.is_empty() || items.len() > 16 || items.len() % 2 != 0 {
+    if items.len == 0 || items.len > 16 || items.len % 2 != 0 {
         return false
     }
     match map_literal_fingerprint(prog, prog.exprs[id.index].kind) {
@@ -383,7 +387,7 @@ priv fn is_known_numeric_pure(
                 false
             }
         }
-        .Call { callee, args } => {
+        .Call { callee, args: a_sp } => {
             if depth == 0 {
                 return false
             }
@@ -391,6 +395,7 @@ priv fn is_known_numeric_pure(
             if facts.replaced(core) {
                 return false
             }
+            let args = prog.expr_slice(a_sp)
             match core {
                 .Inc | .Dec => {
                     args.len() == 1 && is_known_numeric_pure(prog, facts, index, args[0], depth - 1)
@@ -443,7 +448,7 @@ priv fn is_pure_value_expr(
     depth: u8
 ) -> bool {
     match prog.exprs[id.index].kind {
-        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) | .Fn { .. } => true
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) | .Fn(_) => true
         .Local(local) => {
             let idx = local.index
             let mutated = if idx < index.local_mutated.len() { index.local_mutated[idx] } else { true }
@@ -451,10 +456,11 @@ priv fn is_pure_value_expr(
             !mutated || numeric
         }
         .CoreFn(core) => !facts.replaced(core)
-        .Vector(items) | .List(items) => {
+        .Vector(items_sp) | .List(items_sp) => {
             if depth == 0 {
                 return false
             }
+            let items = prog.expr_slice(items_sp)
             for i in 0..items.len() {
                 if !is_pure_value_expr(prog, facts, index, items[i], depth - 1) {
                     return false
@@ -462,10 +468,11 @@ priv fn is_pure_value_expr(
             }
             true
         }
-        .Map(items) => {
-            if depth == 0 || items.len() % 2 != 0 || items.len() > 16 {
+        .Map(items_sp) => {
+            if depth == 0 || items_sp.len % 2 != 0 || items_sp.len > 16 {
                 return false
             }
+            let items = prog.expr_slice(items_sp)
             let seen: Set<PathKey> = Set.new()
             let p: u64 = 0
             while p + 1 < items.len() {
@@ -626,11 +633,11 @@ priv fn inspect_base(
                     meta_is_reader: false
                 }
             }
-            .Map(items) => {
+            .Map(items_sp) => {
                 if !is_private_map_literal(index, prog, cur) {
                     return unknown_base()
                 }
-                let .Some(entries) = collect_base_entries(prog, items) else {
+                let .Some(entries) = collect_base_entries(prog, prog.expr_slice(items_sp)) else {
                     return unknown_base()
                 }
                 return BaseProvenance {
@@ -649,7 +656,8 @@ priv fn inspect_base(
                 meta_is_reader = true
                 cur = value
             }
-            .Call { callee, args } => {
+            .Call { callee, args: a_sp } => {
+                let args = prog.expr_slice(a_sp)
                 match prog.exprs[callee.index].kind {
                     .CoreFn(.WithMeta) => {
                         if meta_expr.is_some() || args.len() != 2 || facts.replaced(.WithMeta) {
@@ -692,8 +700,8 @@ priv fn inspect_base(
                 }
             }
             .Do(items) => {
-                if items.len() == 1 {
-                    cur = items[0]
+                if items.len == 1 {
+                    cur = prog.expr_at(items, 0)
                 } else {
                     return unknown_base()
                 }
@@ -775,12 +783,13 @@ priv fn mef_index_slice_worker(
         match kind {
             .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
             | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType
-            | .DefProtocol { .. } => continue
+            | .DefProtocol(_) => continue
             .Local(local) => {
                 use_hits.push((local.index.to_u32(), frame))
                 continue
             }
-            .Call { callee, args } => {
+            .Call { callee, args: a_sp } => {
+                let args = prog.expr_slice(a_sp)
                 if is_map_edit_call(prog, id) && !is_map_edit_call(prog, args[0]) {
                     candidate_bases.push(args[0].index.to_u32())
                 }
@@ -793,11 +802,12 @@ priv fn mef_index_slice_worker(
                 }
                 continue
             }
-            .Map(items) | .LiteralMap(items) => {
+            .Map(items_sp) | .LiteralMap(items_sp) => {
                 if map_literal_fingerprint(prog, kind) is .Some(key) {
                     if seen_set.insert(key) { seen_maps.push(key) }
                     else { exposed_maps.push(key) }
                 }
+                let items = prog.expr_slice(items_sp)
                 for i in 0..items.len() {
                     let c = items[i]
                     if !visited.contains(c.index) { stack.push((c, frame)) }
@@ -805,7 +815,8 @@ priv fn mef_index_slice_worker(
                 }
                 continue
             }
-            .Let { bindings, body } => {
+            .Let { bindings: b_sp, body } => {
+                let bindings = prog.local_init_slice(b_sp)
                 for i in 0..bindings.len() {
                     let l = bindings[i].local
                     let init = bindings[i].init
@@ -817,8 +828,9 @@ priv fn mef_index_slice_worker(
                 else if prog.exprs[body.index].kind is .Local(ll) { use_hits.push((ll.index.to_u32(), frame)) }
                 continue
             }
-            .Loop { target, bindings, body } => {
+            .Loop { target, bindings: b_sp, body } => {
                 loop_bindings.push((target.index.to_u32(), id.index.to_u32()))
+                let bindings = prog.local_init_slice(b_sp)
                 for i in 0..bindings.len() {
                     mutated.push(bindings[i].local.index.to_u32())
                     let c = bindings[i].init
@@ -831,7 +843,8 @@ priv fn mef_index_slice_worker(
                 else if prog.exprs[body.index].kind is .Local(ll) { use_hits.push((ll.index.to_u32(), bf)) }
                 continue
             }
-            .Fn { methods, .. } => {
+            .Fn(fid) => {
+                let methods = prog.fn_data(fid).methods
                 for i in 0..methods.len() {
                     let caps = methods[i].captures
                     for ci in 0..caps.len() { captures.push(caps[ci].index.to_u32()) }
@@ -843,7 +856,10 @@ priv fn mef_index_slice_worker(
                 }
                 continue
             }
-            .ExtendType { target, methods, .. } => {
+            .ExtendType(etid) => {
+                let et = prog.extend_type_data(etid)
+                let target = et.target
+                let methods = et.methods
                 if !visited.contains(target.index) { stack.push((target, frame)) }
                 else if prog.exprs[target.index].kind is .Local(ll) { use_hits.push((ll.index.to_u32(), frame)) }
                 for i in 0..methods.len() {
@@ -857,9 +873,12 @@ priv fn mef_index_slice_worker(
                 }
                 continue
             }
-            .Reify { metadata, captures: rcaps, methods } => {
+            .Reify(rid) => {
+                let rd = prog.reify_data(rid)
+                let rcaps = rd.captures
+                let methods = rd.methods
                 for ci in 0..rcaps.len() { captures.push(rcaps[ci].index.to_u32()) }
-                if metadata is .Some(m) {
+                if rd.metadata is .Some(m) {
                     if !visited.contains(m.index) { stack.push((m, frame)) }
                     else if prog.exprs[m.index].kind is .Local(ll) { use_hits.push((ll.index.to_u32(), frame)) }
                 }
@@ -874,8 +893,10 @@ priv fn mef_index_slice_worker(
                 }
                 continue
             }
-            .DefType { layout, methods, .. } => {
-                let lv = layout.view()
+            .DefType(dtid) => {
+                let dt = prog.def_type_data(dtid)
+                let lv = dt.layout.view()
+                let methods = dt.methods
                 if lv.body is .Some(lb) {
                     if !visited.contains(lb.index) { stack.push((lb, frame)) }
                     else if prog.exprs[lb.index].kind is .Local(ll) { use_hits.push((ll.index.to_u32(), frame)) }
@@ -895,8 +916,9 @@ priv fn mef_index_slice_worker(
                 }
                 continue
             }
-            .Recur { target, args } => {
+            .Recur { target, args: a_sp } => {
                 recur_exprs.push((target.index.to_u32(), id.index.to_u32()))
+                let args = prog.expr_slice(a_sp)
                 for i in 0..args.len() {
                     let c = args[i]
                     if !visited.contains(c.index) { stack.push((c, frame)) }
@@ -912,13 +934,15 @@ priv fn mef_index_slice_worker(
                 mef_mark_target_u32(prog, receiver, mut mutated)
                 mef_mark_target_u32(prog, receiver, mut js_mutated)
             }
-            .Binding { bindings, .. } => {
+            .Binding { bindings: b_sp, .. } => {
+                let bindings = prog.expr_pair_slice(b_sp)
                 for i in 0..bindings.len() {
                     mef_mark_target_u32(prog, bindings[i].first, mut mutated)
                     mef_mark_target_u32(prog, bindings[i].first, mut js_mutated)
                 }
             }
-            .JsTemplate { args, .. } => {
+            .JsTemplate(tid) => {
+                let args = prog.expr_slice(prog.js_template_data(tid).args)
                 for i in 0..args.len() {
                     mef_mark_target_u32(prog, args[i], mut mutated)
                     mef_mark_target_u32(prog, args[i], mut js_mutated)
@@ -927,7 +951,7 @@ priv fn mef_index_slice_worker(
             _ => ()
         }
         children_buf.clear()
-        light_cljs.program_fragment.push_children_fast(kind, mut children_buf)
+        light_cljs.program_fragment.push_children_fast(prog, kind, mut children_buf)
         for i in 0..children_buf.len() {
             let c = children_buf[i]
             if !visited.contains(c.index) { stack.push((c, frame)) }
@@ -950,7 +974,7 @@ priv fn build_program_index_with_slots(
     let expr_len = prog.exprs.len()
     let local_len = prog.locals.len()
     let can_par = slots.count > 1 && expr_len >= 8192 && match prog.exprs[prog.root.index].kind {
-        .Do(items) => items.len() >= 64
+        .Do(items) => items.len >= 64
         _ => false
     }
     if !can_par {
@@ -958,7 +982,8 @@ priv fn build_program_index_with_slots(
     }
     let top_items: Vec<light_cljs.ir.ExprId> = []
     match prog.exprs[prog.root.index].kind {
-        .Do(items) => {
+        .Do(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             top_items.reserve(items.len())
             for i in 0..items.len() { top_items.push(items[i]) }
         }
@@ -1067,7 +1092,8 @@ priv fn build_program_index_with_slots(
     for lb_i in 0..loop_bindings.len() {
         let target = loop_bindings[lb_i].0
         let loop_id = loop_bindings[lb_i].1
-        let .Loop { bindings, .. } = prog.exprs[loop_id.index].kind else { continue }
+        let .Loop { bindings: b_sp, .. } = prog.exprs[loop_id.index].kind else { continue }
+        let bindings = prog.local_init_slice(b_sp)
         let calls_opt = recur_exprs.get_view(target)
         for pos in 0..bindings.len() {
             let local = bindings[pos].local
@@ -1077,7 +1103,8 @@ priv fn build_program_index_with_slots(
             let all_numeric = true
             if calls_opt is .Some(calls) {
                 for ci in 0..calls.len() {
-                    let .Recur { args, .. } = prog.exprs[calls[ci].index].kind else { all_numeric = false; break }
+                    let .Recur { args: a_sp, .. } = prog.exprs[calls[ci].index].kind else { all_numeric = false; break }
+                    let args = prog.expr_slice(a_sp)
                     if pos >= args.len() || !is_simple_numeric_update(prog, facts, local, args[pos], 4) {
                         all_numeric = false; break
                     }
@@ -1122,7 +1149,8 @@ priv fn mef_push_expr_children_serial(
         .Local(local) => {
             record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, frame)
         }
-        .Let { bindings, body } => {
+        .Let { bindings: b_sp, body } => {
+            let bindings = prog.local_init_slice(b_sp)
             for i in 0..bindings.len() {
                 let local = bindings[i].local
                 let init = bindings[i].init
@@ -1136,8 +1164,9 @@ priv fn mef_push_expr_children_serial(
             }
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
         }
-        .Loop { target, bindings, body } => {
+        .Loop { target, bindings: b_sp, body } => {
             loop_bindings.push((target, id))
+            let bindings = prog.local_init_slice(b_sp)
             for i in 0..bindings.len() {
                 let idx = bindings[i].local.index
                 if idx < local_mutated.len() {
@@ -1151,7 +1180,8 @@ priv fn mef_push_expr_children_serial(
             }
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, body_frame)
         }
-        .Fn { methods, .. } => {
+        .Fn(fid) => {
+            let methods = prog.fn_data(fid).methods
             for i in 0..methods.len() {
                 mark_captures(mut local_uses, mut local_same_frame_use, methods[i].captures)
                 let fn_frame = next_frame
@@ -1161,8 +1191,10 @@ priv fn mef_push_expr_children_serial(
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].body, fn_frame)
             }
         }
-        .ExtendType { target, methods, .. } => {
-            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
+        .ExtendType(etid) => {
+            let et = prog.extend_type_data(etid)
+            let methods = et.methods
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, et.target, frame)
             for i in 0..methods.len() {
                 mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
                 let m_frame = next_frame
@@ -1172,9 +1204,11 @@ priv fn mef_push_expr_children_serial(
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
             }
         }
-        .Reify { metadata, captures, methods } => {
-            mark_captures(mut local_uses, mut local_same_frame_use, captures)
-            if metadata is .Some(meta) {
+        .Reify(rid) => {
+            let rd = prog.reify_data(rid)
+            let methods = rd.methods
+            mark_captures(mut local_uses, mut local_same_frame_use, rd.captures)
+            if rd.metadata is .Some(meta) {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, meta, frame)
             }
             for i in 0..methods.len() {
@@ -1186,8 +1220,10 @@ priv fn mef_push_expr_children_serial(
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
             }
         }
-        .DefType { layout, methods, .. } => {
-            let lv = layout.view()
+        .DefType(dtid) => {
+            let dt = prog.def_type_data(dtid)
+            let lv = dt.layout.view()
+            let methods = dt.methods
             if lv.body is .Some(lb) {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, lb, frame)
             }
@@ -1203,10 +1239,11 @@ priv fn mef_push_expr_children_serial(
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
             }
         }
-        .Recur { target, args } => {
+        .Recur { target, args: a_sp } => {
             let list: Vec<light_cljs.ir.ExprId> = recur_exprs.remove(target) ?? []
             list.push(id)
             recur_exprs.insert(target, move list)
+            let args = prog.expr_slice(a_sp)
             for i in 0..args.len() {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
             }
@@ -1223,7 +1260,8 @@ priv fn mef_push_expr_children_serial(
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, key, frame)
         }
-        .Binding { bindings, body } => {
+        .Binding { bindings: b_sp, body } => {
+            let bindings = prog.expr_pair_slice(b_sp)
             for i in 0..bindings.len() {
                 let target = bindings[i].first
                 let value = bindings[i].second
@@ -1234,7 +1272,8 @@ priv fn mef_push_expr_children_serial(
             }
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
         }
-        .JsTemplate { args, .. } => {
+        .JsTemplate(tid) => {
+            let args = prog.expr_slice(prog.js_template_data(tid).args)
             for i in 0..args.len() {
                 mark_target_local(prog, args[i], mut local_mutated)
                 mark_target_local(prog, args[i], mut local_js_mutated)
@@ -1243,14 +1282,16 @@ priv fn mef_push_expr_children_serial(
         }
         .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
         | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType
-        | .DefProtocol { .. } => ()
-        .Do(items) | .Vector(items) | .List(items) | .Map(items) | .Set(items)
-        | .LiteralMap(items) | .LiteralSet(items) => {
+        | .DefProtocol(_) => ()
+        .Do(items_sp) | .Vector(items_sp) | .List(items_sp) | .Map(items_sp) | .Set(items_sp)
+        | .LiteralMap(items_sp) | .LiteralSet(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             for i in 0..items.len() {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, items[i], frame)
             }
         }
-        .ReaderLiteral { items, .. } => {
+        .ReaderLiteral { items: items_sp, .. } => {
+            let items = prog.expr_slice(items_sp)
             for i in 0..items.len() {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, items[i], frame)
             }
@@ -1261,12 +1302,13 @@ priv fn mef_push_expr_children_serial(
         }
         .Var { value, metadata, .. } => {
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
-            if metadata is .Some(m) {
+            if metadata.to_opt() is .Some(m) {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, m, frame)
             }
         }
-        .Call { callee, args } | .Construct { callee, args } => {
+        .Call { callee, args: a_sp } | .Construct { callee, args: a_sp } => {
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, callee, frame)
+            let args = prog.expr_slice(a_sp)
             for i in 0..args.len() {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
             }
@@ -1276,17 +1318,18 @@ priv fn mef_push_expr_children_serial(
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, yes, frame)
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, no, frame)
         }
-        .LetFn { bindings, body } => {
+        .LetFn { bindings: b_sp, body } => {
+            let bindings = prog.local_init_slice(b_sp)
             for i in 0..bindings.len() {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, bindings[i].init, frame)
             }
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
         }
         .Def { init, test_expr, .. } => {
-            if init is .Some(c) {
+            if init.to_opt() is .Some(c) {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, c, frame)
             }
-            if test_expr is .Some(c) {
+            if test_expr.to_opt() is .Some(c) {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, c, frame)
             }
         }
@@ -1297,14 +1340,16 @@ priv fn mef_push_expr_children_serial(
         | .QualifiedMethod { class: v, .. } => {
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, v, frame)
         }
-        .MethodCall { receiver, args, .. } => {
+        .MethodCall { receiver, args: a_sp, .. } => {
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
+            let args = prog.expr_slice(a_sp)
             for i in 0..args.len() {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
             }
         }
-        .JsIndex { receiver, indices } => {
+        .JsIndex { receiver, indices: i_sp } => {
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
+            let indices = prog.expr_slice(i_sp)
             for i in 0..indices.len() {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, indices[i], frame)
             }
@@ -1319,29 +1364,31 @@ priv fn mef_push_expr_children_serial(
         }
         .Assert { test_expr, message, .. } => {
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, test_expr, frame)
-            if message is .Some(m) {
+            if message.to_opt() is .Some(m) {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, m, frame)
             }
         }
-        .Try { body, catches, finally_expr } => {
-            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
-            for i in 0..catches.len() {
-                if catches[i].class is .Some(c) {
+        .Try(tid) => {
+            let td = prog.try_data(tid)
+            push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, td.body, frame)
+            for i in 0..td.catches.len() {
+                if td.catches[i].class is .Some(c) {
                     push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, c, frame)
                 }
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, catches[i].body, frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, td.catches[i].body, frame)
             }
-            if finally_expr is .Some(f) {
+            if td.finally_expr is .Some(f) {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, f, frame)
             }
         }
-        .Case { test_expr, branches, default_branch, .. } => {
+        .Case { test_expr, branches: b_sp, default_branch, .. } => {
             push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, test_expr, frame)
+            let branches = prog.expr_pair_slice(b_sp)
             for i in 0..branches.len() {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, branches[i].first, frame)
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, branches[i].second, frame)
             }
-            if default_branch is .Some(d) {
+            if default_branch.to_opt() is .Some(d) {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, d, frame)
             }
         }
@@ -1367,7 +1414,8 @@ priv fn mef_finalize_program_index(
     for lb_i in 0..loop_bindings.len() {
         let target = loop_bindings[lb_i].0
         let loop_id = loop_bindings[lb_i].1
-        let .Loop { bindings, .. } = prog.exprs[loop_id.index].kind else { continue }
+        let .Loop { bindings: b_sp, .. } = prog.exprs[loop_id.index].kind else { continue }
+        let bindings = prog.local_init_slice(b_sp)
         let calls_opt = recur_exprs.get_view(target)
         for pos in 0..bindings.len() {
             let local = bindings[pos].local
@@ -1381,10 +1429,11 @@ priv fn mef_finalize_program_index(
             let all_numeric = true
             if calls_opt is .Some(calls) {
                 for ci in 0..calls.len() {
-                    let .Recur { args, .. } = prog.exprs[calls[ci].index].kind else {
+                    let .Recur { args: a_sp, .. } = prog.exprs[calls[ci].index].kind else {
                         all_numeric = false
                         break
                     }
+                    let args = prog.expr_slice(a_sp)
                     if pos >= args.len()
                         || !is_simple_numeric_update(prog, facts, local, args[pos], 4)
                     {
@@ -1462,9 +1511,9 @@ priv fn build_program_index(
             }
             continue
         }
-        if prog.exprs[id.index].kind is .Call { args, .. } {
-            if is_map_edit_call(prog, id) && !is_map_edit_call(prog, args[0]) {
-                candidate_bases.push(args[0])
+        if prog.exprs[id.index].kind is .Call { args: a_sp, .. } {
+            if is_map_edit_call(prog, id) && a_sp.len > 0 && !is_map_edit_call(prog, prog.expr_at(a_sp, 0)) {
+                candidate_bases.push(prog.expr_at(a_sp, 0))
             }
         }
         if map_literal_fingerprint(prog, prog.exprs[id.index].kind) is .Some(key) {
@@ -1507,7 +1556,8 @@ priv fn unwind_nested_edits(
     }
     let steps: Vec<EditStep> = []
     let cur = id
-    while prog.exprs[cur.index].kind is .Call { callee, args } {
+    while prog.exprs[cur.index].kind is .Call { callee, args: a_sp } {
+        let args = prog.expr_slice(a_sp)
         let kind: StepKind = match prog.exprs[callee.index].kind {
             .CoreFn(.Assoc) => {
                 if args.len() >= 3 && args.len() % 2 == 1 { .Assoc } else { break }
@@ -1855,8 +1905,8 @@ priv fn clone_simple(
     meta: BuilderMeta,
     id: light_cljs.ir.ExprId
 ) -> light_cljs.ir.ExprId {
-    let kind = prog.exprs[id.index].kind.clone()
-    push_val(mut prog, meta, move kind)
+    let kind = prog.exprs[id.index].kind
+    push_val(mut prog, meta, kind)
 }
 
 priv fn handle_to_expr(
@@ -1881,7 +1931,7 @@ priv fn is_guaranteed_non_null_pure_callee(
         .CoreFn(core) => {
             ops[core.table_row()].value == light_cljs.core_operations.FN && !facts.replaced(core)
         }
-        .Keyword(_) | .Fn { .. } => true
+        .Keyword(_) | .Fn(_) => true
         _ => false
     }
 }
@@ -2089,25 +2139,26 @@ priv fn lower_plan(
                     }
                     let tail_arr = push_val(mut prog, meta, .ReaderLiteral {
                         kind: .JsArray,
-                        items: move tail_items,
+                        items: prog.push_expr_slice(tail_items.view_of()),
                         quoted: false
                     })
                     let array_seq_callee = push_val(mut prog, meta, .CoreFn(.ArraySeq))
                     let tail_seq = push_val(mut prog, meta, .Call {
                         callee: array_seq_callee,
-                        args: [tail_arr]
+                        args: prog.push_expr1(tail_arr)
                     })
                     let apply_callee = push_val(mut prog, meta, .CoreFn(.Apply))
+                    let app_sp = prog.push_expr_slice([
+                        step_infos[si].fn_expr,
+                        old_expr,
+                        step_infos[si].extra_apply[0],
+                        step_infos[si].extra_apply[1],
+                        step_infos[si].extra_apply[2],
+                        tail_seq
+                    ])
                     let call = push_val(mut prog, meta, .Call {
                         callee: apply_callee,
-                        args: [
-                            step_infos[si].fn_expr,
-                            old_expr,
-                            step_infos[si].extra_apply[0],
-                            step_infos[si].extra_apply[1],
-                            step_infos[si].extra_apply[2],
-                            tail_seq
-                        ]
+                        args: app_sp
                     })
                     let u_loc = push_local(mut prog, meta, "me_u")
                     outer_bindings.push(light_cljs.ir.LocalInit { local: u_loc, init: call })
@@ -2136,8 +2187,8 @@ priv fn lower_plan(
                     }
                     let call = push_val(mut prog, meta, .MethodCall {
                         receiver: callee,
-                        method: "call",
-                        args: move call_args
+                        method: prog.push_extra_str("call"),
+                        args: prog.push_expr_slice(call_args.view_of())
                     })
                     let u_loc = push_local(mut prog, meta, "me_u")
                     outer_bindings.push(light_cljs.ir.LocalInit { local: u_loc, init: call })
@@ -2151,7 +2202,7 @@ priv fn lower_plan(
         push_val(mut prog, meta, .Nil)
     } else if plan.final_entries.is_empty() {
         let callee = push_val(mut prog, meta, .CoreFn(.ArrayMap))
-        push_val(mut prog, meta, .Call { callee, args: [] })
+        push_val(mut prog, meta, .Call { callee, args: light_cljs.ir.ExprSpan.empty() })
     } else {
         let items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(plan.final_entries.len() * 2)
         let all_const_poolable = true
@@ -2170,7 +2221,7 @@ priv fn lower_plan(
             outer_bindings.push(light_cljs.ir.LocalInit { local: fresh_loc, init: items[1] })
             items[1] = local_ref(mut prog, meta, fresh_loc)
         }
-        push_val(mut prog, meta, .Map(move items))
+        push_val(mut prog, meta, .Map(prog.push_expr_slice(items.view_of())))
     }
 
     if meta_handle is .Some(mh) {
@@ -2193,13 +2244,13 @@ priv fn lower_plan(
         for ri in 0..rest.len() {
             args.push(rest[ri])
         }
-        map_expr = push_val(mut prog, meta, .Call { callee, args: move args })
+        map_expr = push_val(mut prog, meta, .Call { callee, args: prog.push_expr_slice(args.view_of()) })
     }
 
     if outer_bindings.is_empty() {
         map_expr
     } else {
-        push_val(mut prog, meta, .Let { bindings: move outer_bindings, body: map_expr })
+        push_val(mut prog, meta, .Let { bindings: prog.push_local_inits(outer_bindings.view_of()), body: map_expr })
     }
 }
 
@@ -2232,11 +2283,11 @@ priv fn repeated_update(
     }
     let prior = base
     for i in 0..steps.len() {
-        let .Call { args, .. } = prog.exprs[steps[i].call_id.index].kind else { return .None }
-        if args[0] != prior || args.len() != 3 {
+        let .Call { args: a_sp, .. } = prog.exprs[steps[i].call_id.index].kind else { return .None }
+        if a_sp.len != 3 || prog.expr_at(a_sp, 0) != prior {
             return .None
         }
-        match prog.exprs[args[2].index].kind {
+        match prog.exprs[prog.expr_at(a_sp, 2).index].kind {
             .CoreFn(f) => {
                 if f != core {
                     return .None
@@ -2338,7 +2389,7 @@ priv fn rewriter_visit(
     match kind {
         .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
         | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
-        | .LoadableType | .DefProtocol { .. } => return
+        | .LoadableType | .DefProtocol(_) => return
         .Let { .. } => {
             rewriter_visit_let(mut state, mut repeats, mut prog, facts, ops, index, id)
             return
@@ -2361,7 +2412,7 @@ priv fn rewriter_visit(
                 if rewrite_chain(mut repeats, mut prog, facts, ops, index, base_expr, steps, id)
                     is .Some(new_expr)
                 {
-                    let new_kind = prog.exprs[new_expr.index].kind.clone()
+                    let new_kind = prog.clone_expr_kind(new_expr)
                     prog.exprs[id.index].kind = move new_kind
                     state.rewritten_chains += 1
                 }
@@ -2371,7 +2422,7 @@ priv fn rewriter_visit(
         _ => ()
     }
     let c_start = state.child_buf.len()
-    light_cljs.program_fragment.push_children_fast(kind, mut state.child_buf)
+    light_cljs.program_fragment.push_children_fast(prog, kind, mut state.child_buf)
     let c_end = state.child_buf.len()
     for i in c_start..c_end {
         let ch = state.child_buf[i]
@@ -2395,8 +2446,9 @@ priv fn rewriter_visit_let(
     let bindings_copy: Vec<light_cljs.ir.LocalInit> = []
     let body = light_cljs.ir.ExprId { index: 0 }
     match prog.exprs[id.index].kind {
-        .Let { bindings, body: b } => {
+        .Let { bindings: b_sp, body: b } => {
             body = b
+            let bindings = prog.local_init_slice(b_sp)
             if is_map_edit_call(prog, b) {
                 has_edit = true
             } else {
@@ -2408,7 +2460,8 @@ priv fn rewriter_visit_let(
                 }
             }
             if has_edit {
-                bindings_copy = bindings.clone()
+                bindings_copy.reserve(bindings.len())
+                for bi in 0..bindings.len() { bindings_copy.push(bindings[bi]) }
             }
         }
         _ => return
@@ -2416,7 +2469,7 @@ priv fn rewriter_visit_let(
 
     if !has_edit {
         let c_start = state.child_buf.len()
-        light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut state.child_buf)
+        light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut state.child_buf)
         let c_end = state.child_buf.len()
         for i in c_start..c_end {
             let ch = state.child_buf[i]
@@ -2600,10 +2653,10 @@ priv fn rewriter_visit_let(
             }
         }
         if kept.is_empty() {
-            let body_kind = prog.exprs[body.index].kind.clone()
+            let body_kind = prog.clone_expr_kind(body)
             prog.exprs[id.index].kind = move body_kind
         } else {
-            prog.exprs[id.index].kind = .Let { bindings: move kept, body }
+            prog.exprs[id.index].kind = .Let { bindings: prog.push_local_inits(kept.view_of()), body }
         }
     }
 }
@@ -2645,15 +2698,16 @@ priv fn mef_scan_candidates_with_slots(
                 let id = pending.pop() catch { std.NotFound { .. } => break }
                 let kind = prog.exprs[id.index].kind
                 match kind {
-                    .Call { args, .. } => {
+                    .Call { args: a_sp, .. } => {
                         if is_map_edit_call(prog, id) {
                             form_hit = true
-                            if args.len() > 0 && is_map_edit_call(prog, args[0]) {
+                            if a_sp.len > 0 && is_map_edit_call(prog, prog.expr_at(a_sp, 0)) {
                                 any_edit = true
                             }
                         }
                     }
-                    .Let { bindings, body } => {
+                    .Let { bindings: b_sp, body } => {
+                        let bindings = prog.local_init_slice(b_sp)
                         if is_map_edit_call(prog, body) {
                             form_hit = true
                             any_edit = true
@@ -2671,7 +2725,7 @@ priv fn mef_scan_candidates_with_slots(
                 }
                 if !is_leaf_mef_kind(kind) {
                     kids.clear()
-                    light_cljs.program_fragment.push_children_fast(kind, mut kids)
+                    light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
                     for ki in 0..kids.len() {
                         let c = kids[ki]
                         if !local_seen.set(c.index) {
@@ -2715,7 +2769,7 @@ priv fn is_leaf_mef_kind(kind: light_cljs.ir.ExprKind) -> bool {
     match kind {
         .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
         | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
-        | .LoadableType | .DefProtocol { .. } => true
+        | .LoadableType | .DefProtocol(_) => true
         _ => false
     }
 }
@@ -2736,17 +2790,18 @@ priv fn mef_has_any_edit_linear(
         let found = false
         for idx in st..en {
             match prog.exprs[idx].kind {
-                .Call { args, .. } => {
-                    if args.len() > 0 && is_map_edit_call(prog, light_cljs.ir.ExprId { index: idx }) && is_map_edit_call(prog, args[0]) {
+                .Call { args: a_sp, .. } => {
+                    if a_sp.len > 0 && is_map_edit_call(prog, light_cljs.ir.ExprId { index: idx }) && is_map_edit_call(prog, prog.expr_at(a_sp, 0)) {
                         found = true
                         break
                     }
                 }
-                .Let { bindings, body } => {
+                .Let { bindings: b_sp, body } => {
                     if is_map_edit_call(prog, body) {
                         found = true
                         break
                     }
+                    let bindings = prog.local_init_slice(b_sp)
                     for bi in 0..bindings.len() {
                         if is_map_edit_call(prog, bindings[bi].init) {
                             found = true
@@ -2824,12 +2879,13 @@ priv fn mef_fused_scan_slice(
             match kind {
                 .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
                 | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType
-                | .DefProtocol { .. } => continue
+                | .DefProtocol(_) => continue
                 .Local(local) => {
                     f_use_hits.push((local.index.to_u32(), frame))
                     continue
                 }
-                .Call { callee, args } => {
+                .Call { callee, args: a_sp } => {
+                    let args = prog.expr_slice(a_sp)
                     if is_map_edit_call(prog, id) {
                         form_hit = true
                         if args.len() > 0 && is_map_edit_call(prog, args[0]) {
@@ -2847,11 +2903,12 @@ priv fn mef_fused_scan_slice(
                     }
                     continue
                 }
-                .Map(items) | .LiteralMap(items) => {
+                .Map(items_sp) | .LiteralMap(items_sp) => {
                     if map_literal_fingerprint(prog, kind) is .Some(key) {
                         if seen_set.insert(key) { seen_maps.push(key) }
                         else { exposed_maps.push(key) }
                     }
+                    let items = prog.expr_slice(items_sp)
                     for i in 0..items.len() {
                         let c = items[i]
                         if !visited.set(c.index) { stack.push((c, frame)) }
@@ -2859,11 +2916,12 @@ priv fn mef_fused_scan_slice(
                     }
                     continue
                 }
-                .Let { bindings, body } => {
+                .Let { bindings: b_sp, body } => {
                     if is_map_edit_call(prog, body) {
                         form_hit = true
                         any_edit = true
                     }
+                    let bindings = prog.local_init_slice(b_sp)
                     for i in 0..bindings.len() {
                         let l = bindings[i].local
                         let init = bindings[i].init
@@ -2879,8 +2937,9 @@ priv fn mef_fused_scan_slice(
                     else if prog.exprs[body.index].kind is .Local(ll) { f_use_hits.push((ll.index.to_u32(), frame)) }
                     continue
                 }
-                .Loop { target, bindings, body } => {
+                .Loop { target, bindings: b_sp, body } => {
                     f_loop_bindings.push((target.index.to_u32(), id.index.to_u32()))
+                    let bindings = prog.local_init_slice(b_sp)
                     for i in 0..bindings.len() {
                         f_mutated.push(bindings[i].local.index.to_u32())
                         let c = bindings[i].init
@@ -2893,7 +2952,8 @@ priv fn mef_fused_scan_slice(
                     else if prog.exprs[body.index].kind is .Local(ll) { f_use_hits.push((ll.index.to_u32(), bf)) }
                     continue
                 }
-                .Fn { methods, .. } => {
+                .Fn(fid) => {
+                    let methods = prog.fn_data(fid).methods
                     for i in 0..methods.len() {
                         let caps = methods[i].captures
                         for ci in 0..caps.len() { f_captures.push(caps[ci].index.to_u32()) }
@@ -2905,7 +2965,10 @@ priv fn mef_fused_scan_slice(
                     }
                     continue
                 }
-                .ExtendType { target, methods, .. } => {
+                .ExtendType(etid) => {
+                    let et = prog.extend_type_data(etid)
+                    let target = et.target
+                    let methods = et.methods
                     if !visited.set(target.index) { stack.push((target, frame)) }
                     else if prog.exprs[target.index].kind is .Local(ll) { f_use_hits.push((ll.index.to_u32(), frame)) }
                     for i in 0..methods.len() {
@@ -2919,9 +2982,12 @@ priv fn mef_fused_scan_slice(
                     }
                     continue
                 }
-                .Reify { metadata, captures: rcaps, methods } => {
+                .Reify(rid) => {
+                    let rd = prog.reify_data(rid)
+                    let rcaps = rd.captures
+                    let methods = rd.methods
                     for ci in 0..rcaps.len() { f_captures.push(rcaps[ci].index.to_u32()) }
-                    if metadata is .Some(m) {
+                    if rd.metadata is .Some(m) {
                         if !visited.set(m.index) { stack.push((m, frame)) }
                         else if prog.exprs[m.index].kind is .Local(ll) { f_use_hits.push((ll.index.to_u32(), frame)) }
                     }
@@ -2936,8 +3002,10 @@ priv fn mef_fused_scan_slice(
                     }
                     continue
                 }
-                .DefType { layout, methods, .. } => {
-                    let lv = layout.view()
+                .DefType(dtid) => {
+                    let dt = prog.def_type_data(dtid)
+                    let lv = dt.layout.view()
+                    let methods = dt.methods
                     if lv.body is .Some(lb) {
                         if !visited.set(lb.index) { stack.push((lb, frame)) }
                         else if prog.exprs[lb.index].kind is .Local(ll) { f_use_hits.push((ll.index.to_u32(), frame)) }
@@ -2957,8 +3025,9 @@ priv fn mef_fused_scan_slice(
                     }
                     continue
                 }
-                .Recur { target, args } => {
+                .Recur { target, args: a_sp } => {
                     f_recur_exprs.push((target.index.to_u32(), id.index.to_u32()))
+                    let args = prog.expr_slice(a_sp)
                     for i in 0..args.len() {
                         let c = args[i]
                         if !visited.set(c.index) { stack.push((c, frame)) }
@@ -2974,13 +3043,15 @@ priv fn mef_fused_scan_slice(
                     mef_mark_target_u32(prog, receiver, mut f_mutated)
                     mef_mark_target_u32(prog, receiver, mut f_js_mutated)
                 }
-                .Binding { bindings, .. } => {
+                .Binding { bindings: b_sp, .. } => {
+                    let bindings = prog.expr_pair_slice(b_sp)
                     for i in 0..bindings.len() {
                         mef_mark_target_u32(prog, bindings[i].first, mut f_mutated)
                         mef_mark_target_u32(prog, bindings[i].first, mut f_js_mutated)
                     }
                 }
-                .JsTemplate { args, .. } => {
+                .JsTemplate(tid) => {
+                    let args = prog.expr_slice(prog.js_template_data(tid).args)
                     for i in 0..args.len() {
                         mef_mark_target_u32(prog, args[i], mut f_mutated)
                         mef_mark_target_u32(prog, args[i], mut f_js_mutated)
@@ -2989,7 +3060,7 @@ priv fn mef_fused_scan_slice(
                 _ => ()
             }
             children_buf.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut children_buf)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut children_buf)
             for i in 0..children_buf.len() {
                 let c = children_buf[i]
                 if !visited.set(c.index) { stack.push((c, frame)) }
@@ -3174,7 +3245,8 @@ pub fn fuse_mixed_map_edits_with_slots(
     for lb_i in 0..loop_bindings.len() {
         let target = loop_bindings[lb_i].0
         let loop_id = loop_bindings[lb_i].1
-        let .Loop { bindings, .. } = prog.exprs[loop_id.index].kind else { continue }
+        let .Loop { bindings: b_sp, .. } = prog.exprs[loop_id.index].kind else { continue }
+        let bindings = prog.local_init_slice(b_sp)
         let calls_opt = recur_exprs.get_view(target)
         for pos in 0..bindings.len() {
             let local = bindings[pos].local
@@ -3184,7 +3256,8 @@ pub fn fuse_mixed_map_edits_with_slots(
             let all_numeric = true
             if calls_opt is .Some(calls) {
                 for ci in 0..calls.len() {
-                    let .Recur { args, .. } = prog.exprs[calls[ci].index].kind else { all_numeric = false; break }
+                    let .Recur { args: a_sp, .. } = prog.exprs[calls[ci].index].kind else { all_numeric = false; break }
+                    let args = prog.expr_slice(a_sp)
                     if pos >= args.len() || !is_simple_numeric_update(prog, facts, local, args[pos], 4) {
                         all_numeric = false; break
                     }
@@ -3297,7 +3370,8 @@ test "mixed_edit_fusion extracts canonical keys and rejects NaN and -0.0" {
         true
     ) else { assert false; return }
     let root_id = light_cljs.ir.unwrap_do(ar.program, ar.program.root)
-    let .Vector(items) = ar.program.exprs[root_id.index].kind else { assert false; return }
+    let .Vector(items_sp) = ar.program.exprs[root_id.index].kind else { assert false; return }
+    let items = ar.program.expr_slice(items_sp)
     assert extract_path_key(ar.program, items[0]) is .Some(.Nil)
     assert extract_path_key(ar.program, items[1]) is .Some(.Bool(true))
     assert extract_path_key(ar.program, items[2]) is .Some(.Number(_))

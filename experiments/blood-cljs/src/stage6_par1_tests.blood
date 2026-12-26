@@ -246,6 +246,17 @@ test "stage6_par1 append_delta_published propagates changed_globals and protocol
     })
     let shared = light_cljs.program_fragment.SharedPrefix {
         exprs: prog.exprs.len()
+        extra_exprs: prog.extra_exprs.len()
+        extra_local_inits: prog.extra_local_inits.len()
+        extra_expr_pairs: prog.extra_expr_pairs.len()
+        extra_strs: prog.extra_strs.len()
+        extra_fns: prog.extra_fns.len()
+        extra_tries: prog.extra_tries.len()
+        extra_js_templates: prog.extra_js_templates.len()
+        extra_def_protocols: prog.extra_def_protocols.len()
+        extra_extend_types: prog.extra_extend_types.len()
+        extra_reifies: prog.extra_reifies.len()
+        extra_def_types: prog.extra_def_types.len()
         strings: prog.strings.len()
         named_literals: prog.named_literals.len()
         locals: prog.locals.len()
@@ -265,7 +276,7 @@ test "stage6_par1 append_delta_published propagates changed_globals and protocol
     names = ir0.index
     let frag = light_cljs.ir.Program.new()
     let meta_id = light_cljs.ir.ExprId { index: shared.exprs + frag.exprs.len() }
-    frag.exprs.push(light_cljs.ir.Expr { kind: .Map([]), span: sp, context: .Value, source_index: 0, compile_half: false })
+    frag.exprs.push(light_cljs.ir.Expr { kind: .Map(light_cljs.ir.ExprSpan.empty()), span: sp, context: .Value, source_index: 0, compile_half: false })
     frag.root = meta_id
     let gb = light_cljs.program_fragment.clone_global_binding(prog.globals[0])
     gb.declared = true

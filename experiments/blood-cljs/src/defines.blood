@@ -112,8 +112,9 @@ priv fn find_define(program: light_cljs.ir.Program, name: str) -> Option<FoundDe
         }
         visited[id.index] = true
         match program.exprs[id.index].kind {
-            .Def { global: defined, init: .Some(init_id), .. } => {
+            .Def { global: defined, init: init_opt, .. } => {
                 if defined == global {
+                    let .Some(init_id) = init_opt.to_opt() else { continue }
                     let literal = light_cljs.ir.unwrap_do(program, init_id)
                     let is_lit = match program.exprs[literal.index].kind {
                         .Bool(_) | .Number(_) | .String(_) => true
@@ -127,7 +128,7 @@ priv fn find_define(program: light_cljs.ir.Program, name: str) -> Option<FoundDe
             }
             _ => ()
         }
-        light_cljs.ir.push_children(program.exprs[id.index].kind, mut pending)
+        light_cljs.ir.push_children(program, program.exprs[id.index].kind, mut pending)
     }
     .None
 }
@@ -224,8 +225,8 @@ test "defines parse and apply bool, number, string, and errors" {
     prog.exprs.push(light_cljs.ir.Expr {
         kind: .Def {
             global: light_cljs.ir.GlobalId { index: 0 },
-            init: .Some(light_cljs.ir.ExprId { index: 0 }),
-            test_expr: .None,
+            init: light_cljs.ir.OptExprId.some(light_cljs.ir.ExprId { index: 0 }),
+            test_expr: light_cljs.ir.OptExprId.none(),
             once: false
         },
         span: sp,

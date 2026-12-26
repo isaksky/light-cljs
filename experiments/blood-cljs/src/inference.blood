@@ -464,7 +464,7 @@ priv fn reads_arguments(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -
             return true
         }
         children_buf.clear()
-        light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut children_buf)
+        light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut children_buf)
         for ci in 0..children_buf.len() {
             pending.push(children_buf[ci])
         }
@@ -529,19 +529,24 @@ priv fn build_ctx_and_state_with_slots(
             let saw_args = false
             for idx in st..en {
                 match prog.exprs[idx].kind {
-                    .Let { bindings, .. } => {
+                    .Let { bindings: bindings_sp, .. } => {
+                        let bindings = prog.local_init_slice(bindings_sp)
                         for bi in 0..bindings.len() {
                             let lu = bindings[bi].local.index.to_u32()
                             bound_l.push(lu)
                             init_l.push((lu, bindings[bi].init.index.to_u32()))
                         }
                     }
-                    .Loop { bindings, .. } | .LetFn { bindings, .. } => {
+                    .Loop { bindings: bindings_sp, .. } | .LetFn { bindings: bindings_sp, .. } => {
+                        let bindings = prog.local_init_slice(bindings_sp)
                         for bi in 0..bindings.len() {
                             bound_l.push(bindings[bi].local.index.to_u32())
                         }
                     }
-                    .Fn { name, methods } => {
+                    .Fn(fid) => {
+                        let d = prog.fn_data(fid)
+                        let name = d.name
+                        let methods = d.methods
                         if name is .Some(n) { bound_l.push(n.index.to_u32()) }
                         let any_async = for mi in 0..methods.len() {
                             if methods[mi].asynchronous { break true }
@@ -552,14 +557,16 @@ priv fn build_ctx_and_state_with_slots(
                     .SetGlobal { target, .. } => {
                         if prog.exprs[target.index].kind is .Local(l) { pin_l.push(l.index.to_u32()) }
                     }
-                    .Binding { bindings, .. } => {
+                    .Binding { bindings: bindings_sp, .. } => {
+                        let bindings = prog.expr_pair_slice(bindings_sp)
                         for bi in 0..bindings.len() {
                             if prog.exprs[bindings[bi].first.index].kind is .Local(l) {
                                 pin_l.push(l.index.to_u32())
                             }
                         }
                     }
-                    .JsTemplate { args, .. } => {
+                    .JsTemplate(tid) => {
+                        let args = prog.expr_slice(prog.js_template_data(tid).args)
                         for ai in 0..args.len() {
                             if prog.exprs[args[ai].index].kind is .Local(l) {
                                 pin_l.push(l.index.to_u32())
@@ -598,19 +605,24 @@ priv fn build_ctx_and_state_with_slots(
     } else {
         for idx in 0..e_len {
             match prog.exprs[idx].kind {
-                .Let { bindings, .. } => {
+                .Let { bindings: bindings_sp, .. } => {
+                    let bindings = prog.local_init_slice(bindings_sp)
                     for bi in 0..bindings.len() {
                         let li = bindings[bi].local.index
                         bound[li] = true
                         initializers[li] = bindings[bi].init.index.to_u32()
                     }
                 }
-                .Loop { bindings, .. } | .LetFn { bindings, .. } => {
+                .Loop { bindings: bindings_sp, .. } | .LetFn { bindings: bindings_sp, .. } => {
+                    let bindings = prog.local_init_slice(bindings_sp)
                     for bi in 0..bindings.len() {
                         bound[bindings[bi].local.index] = true
                     }
                 }
-                .Fn { name, methods } => {
+                .Fn(fid) => {
+                    let d = prog.fn_data(fid)
+                    let name = d.name
+                    let methods = d.methods
                     if name is .Some(n) { bound[n.index] = true }
                     let slot = fn_returns.len().to_u32()
                     fn_slot[idx] = slot
@@ -625,14 +637,16 @@ priv fn build_ctx_and_state_with_slots(
                 .SetGlobal { target, .. } => {
                     if prog.exprs[target.index].kind is .Local(l) { pinned[l.index] = true }
                 }
-                .Binding { bindings, .. } => {
+                .Binding { bindings: bindings_sp, .. } => {
+                    let bindings = prog.expr_pair_slice(bindings_sp)
                     for bi in 0..bindings.len() {
                         if prog.exprs[bindings[bi].first.index].kind is .Local(l) {
                             pinned[l.index] = true
                         }
                     }
                 }
-                .JsTemplate { args, .. } => {
+                .JsTemplate(tid) => {
+                    let args = prog.expr_slice(prog.js_template_data(tid).args)
                     for ai in 0..args.len() {
                         if prog.exprs[args[ai].index].kind is .Local(l) {
                             pinned[l.index] = true
@@ -648,7 +662,8 @@ priv fn build_ctx_and_state_with_slots(
     if has_js_arguments {
         for idx in 0..e_len {
             match prog.exprs[idx].kind {
-                .Fn { methods, .. } => {
+                .Fn(fid) => {
+                    let methods = prog.fn_data(fid).methods
                     for mi in 0..methods.len() {
                         if reads_arguments(prog, methods[mi].body) {
                             let ps = methods[mi].params
@@ -657,7 +672,28 @@ priv fn build_ctx_and_state_with_slots(
                         }
                     }
                 }
-                .DefType { methods, .. } | .Reify { methods, .. } | .ExtendType { methods, .. } => {
+                .DefType(dtid) => {
+                    let methods = prog.def_type_data(dtid).methods
+                    for mi in 0..methods.len() {
+                        if reads_arguments(prog, methods[mi].method.body) {
+                            let ps = methods[mi].method.params
+                            for pi in 0..ps.len() { pinned[ps[pi].index] = true }
+                            if methods[mi].method.rest is .Some(r) { pinned[r.index] = true }
+                        }
+                    }
+                }
+                .Reify(rid) => {
+                    let methods = prog.reify_data(rid).methods
+                    for mi in 0..methods.len() {
+                        if reads_arguments(prog, methods[mi].method.body) {
+                            let ps = methods[mi].method.params
+                            for pi in 0..ps.len() { pinned[ps[pi].index] = true }
+                            if methods[mi].method.rest is .Some(r) { pinned[r.index] = true }
+                        }
+                    }
+                }
+                .ExtendType(etid) => {
+                    let methods = prog.extend_type_data(etid).methods
                     for mi in 0..methods.len() {
                         if reads_arguments(prog, methods[mi].method.body) {
                             let ps = methods[mi].method.params
@@ -678,7 +714,8 @@ priv fn build_ctx_and_state_with_slots(
 
     let parameters: Vec<light_cljs.ir.LocalId> = []
     for fi in 0..closed_fns.len() {
-        if prog.exprs[closed_fns[fi].index].kind is .Fn { methods, .. } {
+        if prog.exprs[closed_fns[fi].index].kind is .Fn(fid) {
+            let methods = prog.fn_data(fid).methods
             for mi in 0..methods.len() {
                 let ps = methods[mi].params
                 for pi in 0..ps.len() {
@@ -706,11 +743,15 @@ priv fn build_ctx_and_state_with_slots(
         let imp = imps[ii]
         let recv: Option<Receivers> = if facts.definition(imp.global) is .Protocol(_) {
             match prog.exprs[imp.owner.index].kind {
-                .DefType { global, record, .. } => {
-                    .Some(.Type { global: global.index.to_u32(), class: if record { light_cljs.core_operations.RECORD } else { light_cljs.core_operations.OBJECT } })
+                .DefType(dtid) => {
+                    let d = prog.def_type_data(dtid)
+                    .Some(.Type { global: d.global.index.to_u32(), class: if d.record { light_cljs.core_operations.RECORD } else { light_cljs.core_operations.OBJECT } })
                 }
-                .Reify { .. } => .Some(.Reify)
-                .ExtendType { instance, target, .. } => {
+                .Reify(_) => .Some(.Reify)
+                .ExtendType(etid) => {
+                    let d = prog.extend_type_data(etid)
+                    let instance = d.instance
+                    let target = d.target
                     if instance {
                         .Some(.Any)
                     } else {
@@ -759,10 +800,11 @@ priv fn build_ctx_and_state_with_slots(
         while pending.len() > 0 {
             let (id, expanded) = pending.pop() catch { std.NotFound { .. } => break }
             match prog.exprs[id.index].kind {
-                .Do(items) => {
+                .Do(items_sp) => {
                     if expanded {
                         dos.push(id)
                     } else {
+                        let items = prog.expr_slice(items_sp)
                         pending.push((id, true))
                         let idx = items.len()
                         while idx > 0 {
@@ -1259,7 +1301,7 @@ priv fn read_global_value(
             let .Def { init, once, .. } = prog.exprs[definition.index].kind else {
                 return light_cljs.inference_types.lv_any()
             }
-            let v = match init {
+            let v = match init.to_opt() {
                 .Some(_) => env_read_def(ctx, state, snapshot, mut env, global)
                 .None => light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.NIL)
             }
@@ -1272,9 +1314,10 @@ priv fn read_global_value(
         | .TypeFactory { definition, .. }
         | .TypeMapFactory { definition, .. } => (definition, light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.FN))
         .Protocol(definition) => {
-            let .DefProtocol { global: protocol, .. } = prog.exprs[definition.index].kind else {
+            let .DefProtocol(dpid) = prog.exprs[definition.index].kind else {
                 return light_cljs.inference_types.lv_any()
             }
+            let protocol = prog.def_protocol_data(dpid).global
             if protocol.index == global.index {
                 return light_cljs.inference_types.lv_any()
             }
@@ -1599,7 +1642,8 @@ priv fn pass_to_fn(
     method_idx: u64,
     arguments: [light_cljs.inference_types.LatticeValue]
 ) {
-    let .Fn { methods, .. } = prog.exprs[function.index].kind else { return }
+    let .Fn(fid) = prog.exprs[function.index].kind else { return }
+    let methods = prog.fn_data(fid).methods
     if method_idx >= methods.len() { return }
     let m = methods[method_idx]
     for i in 0..m.params.len() {
@@ -1660,7 +1704,8 @@ priv fn pass_callback(
     index: u64,
     function: light_cljs.ir.ExprId
 ) {
-    let .Fn { methods, .. } = prog.exprs[function.index].kind else { return }
+    let .Fn(fid) = prog.exprs[function.index].kind else { return }
+    let methods = prog.fn_data(fid).methods
     let n = arguments.len()
     let program_types = light_cljs.core_operations.RECORD.union(light_cljs.core_operations.OBJECT)
     let op = ops[core.table_row()]
@@ -1766,14 +1811,15 @@ priv fn compute_narrowing(
         .BooleanHint(inner) | .DefinitionTest { value: inner, .. } | .NamespaceView { value: inner, .. } => {
             compute_narrowing(prog, facts, ctx, inner, depth + 1)
         }
-        .Do(items) => {
-            if items.len() == 1 {
-                compute_narrowing(prog, facts, ctx, items[0], depth + 1)
+        .Do(items_sp) => {
+            if items_sp.len == 1 {
+                compute_narrowing(prog, facts, ctx, prog.expr_at(items_sp, 0), depth + 1)
             } else {
                 narrowing_empty()
             }
         }
-        .Call { callee, args } => {
+        .Call { callee, args: args_sp } => {
+            let args = prog.expr_slice(args_sp)
             let .CoreFn(core) = prog.exprs[callee.index].kind else {
                 return narrowing_empty()
             }
@@ -1828,9 +1874,9 @@ priv fn compute_narrowing(
                 .None => narrowing_empty()
             }
         }
-        .ProtocolPredicate { value, key, .. } => {
+        .ProtocolPredicate { value, key: key_id, .. } => {
             let .Local(local) = prog.exprs[value.index].kind else { return narrowing_empty() }
-            match facts.implementors(key) {
+            match facts.implementors(prog.extra_str(key_id)) {
                 .Some(light_cljs.program_facts.Implementors { sole: .Some(global), classes }) => Narrowing {
                     yes: [FilterEntry { local, filter: .Instance { global: global.index.to_u32(), class: classes } }],
                     no: []
@@ -1843,7 +1889,7 @@ priv fn compute_narrowing(
             }
         }
         .Let { bindings, body } => {
-            let .Some((_, init, other, is_and)) = light_cljs.inference_types.short_circuit(prog, bindings, body) else {
+            let .Some((_, init, other, is_and)) = light_cljs.inference_types.short_circuit(prog, prog.local_init_slice(bindings), body) else {
                 return narrowing_empty()
             }
             let first = compute_narrowing(prog, facts, ctx, init, depth + 1)
@@ -2027,7 +2073,8 @@ priv fn walk_expr_rare(
                 _ => light_cljs.inference_types.lv_any()
             }
         }
-        .ReaderLiteral { kind: rkind, items, quoted } => {
+        .ReaderLiteral { kind: rkind, items: items_sp, quoted } => {
+            let items = prog.expr_slice(items_sp)
             for i in 0..items.len() {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, items[i])
             }
@@ -2049,18 +2096,20 @@ priv fn walk_expr_rare(
         }
         .Var { value, metadata, .. } => {
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, value)
-            if metadata is .Some(m) {
+            if metadata.to_opt() is .Some(m) {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, m)
             }
             light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.OBJECT)
         }
-        .JsTemplate { args, .. } => {
+        .JsTemplate(tid) => {
+            let args = prog.expr_slice(prog.js_template_data(tid).args)
             for i in 0..args.len() {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, args[i])
             }
             light_cljs.inference_types.lv_any()
         }
-        .JsIndex { receiver, indices } => {
+        .JsIndex { receiver, indices: indices_sp } => {
+            let indices = prog.expr_slice(indices_sp)
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, receiver)
             for i in 0..indices.len() {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, indices[i])
@@ -2086,36 +2135,40 @@ priv fn walk_expr_rare(
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, value)
             light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.BOOLEAN)
         }
-        .ExtendType { target, methods, .. } => {
-            let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, target)
-            for i in 0..methods.len() {
-                let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, methods[i].method.body)
+        .ExtendType(etid) => {
+            let d = prog.extend_type_data(etid)
+            let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, d.target)
+            for i in 0..d.methods.len() {
+                let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, d.methods[i].method.body)
             }
             light_cljs.inference_types.lv_any()
         }
-        .Reify { metadata, methods, .. } => {
-            if metadata is .Some(m) {
+        .Reify(rid) => {
+            let d = prog.reify_data(rid)
+            if d.metadata is .Some(m) {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, m)
             }
-            for i in 0..methods.len() {
-                let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, methods[i].method.body)
+            for i in 0..d.methods.len() {
+                let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, d.methods[i].method.body)
             }
             light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.OBJECT)
         }
-        .DefType { layout, methods, .. } => {
-            let lv = layout.view()
+        .DefType(dtid) => {
+            let d = prog.def_type_data(dtid)
+            let lv = d.layout.view()
             if lv.masks is .Some(m) {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, m)
             }
-            for i in 0..methods.len() {
-                let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, methods[i].method.body)
+            for i in 0..d.methods.len() {
+                let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, d.methods[i].method.body)
             }
             match lv.body {
                 .Some(b) => walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, b)
                 .None => light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.FN)
             }
         }
-        .Construct { callee, args } => {
+        .Construct { callee, args: args_sp } => {
+            let args = prog.expr_slice(args_sp)
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, callee)
             for i in 0..args.len() {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, args[i])
@@ -2127,7 +2180,7 @@ priv fn walk_expr_rare(
         }
         .Assert { test_expr, message, .. } => {
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, test_expr)
-            if message is .Some(m) {
+            if message.to_opt() is .Some(m) {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, m)
             }
             light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.NIL)
@@ -2136,7 +2189,8 @@ priv fn walk_expr_rare(
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, target)
             walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, value)
         }
-        .Binding { bindings, body } => {
+        .Binding { bindings: bindings_sp, body } => {
+            let bindings = prog.expr_pair_slice(bindings_sp)
             for i in 0..bindings.len() {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, bindings[i].first)
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, bindings[i].second)
@@ -2151,7 +2205,8 @@ priv fn walk_expr_rare(
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, v)
             light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.BOOLEAN)
         }
-        .LetFn { bindings, body } => {
+        .LetFn { bindings: bindings_sp, body } => {
+            let bindings = prog.local_init_slice(bindings_sp)
             if env.phase is .Round1 || env.phase is .Round1Parallel {
                 for i in 0..bindings.len() {
                     env_declare_local(ctx, mut env, bindings[i].local)
@@ -2174,27 +2229,29 @@ priv fn walk_expr_rare(
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, v)
             light_cljs.inference_types.lv_any()
         }
-        .Try { body, catches, finally_expr } => {
-            let v = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, body)
-            for ci in 0..catches.len() {
-                if catches[ci].class is .Some(c) {
+        .Try(tid) => {
+            let d = prog.try_data(tid)
+            let v = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, d.body)
+            for ci in 0..d.catches.len() {
+                if d.catches[ci].class is .Some(c) {
                     let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, c)
                 }
-                v = v.union(walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, catches[ci].body))
+                v = v.union(walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, d.catches[ci].body))
             }
-            if finally_expr is .Some(f) {
+            if d.finally_expr is .Some(f) {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, f)
             }
             v
         }
-        .Case { test_expr, branches, default_branch, .. } => {
+        .Case { test_expr, branches: branches_sp, default_branch, .. } => {
+            let branches = prog.expr_pair_slice(branches_sp)
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, test_expr)
             let v = light_cljs.inference_types.lv_never()
             for bi in 0..branches.len() {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, branches[bi].first)
                 v = v.union(walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, branches[bi].second))
             }
-            if default_branch is .Some(d) {
+            if default_branch.to_opt() is .Some(d) {
                 v = v.union(walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, d))
             }
             v
@@ -2238,7 +2295,7 @@ priv fn walk_expr(
         .Symbol(_) => light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.SYMBOL)
         .JsGlobal(_) => light_cljs.inference_types.lv_any()
         .JsArguments => light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.HOST)
-        .DefProtocol { .. } => light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.NIL)
+        .DefProtocol(_) => light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.NIL)
         .CoreFn(core) => {
             if facts.replaced(core) { light_cljs.inference_types.lv_any() } else { light_cljs.inference_types.LatticeValue.of(ops[core.table_row()].value) }
         }
@@ -2258,14 +2315,16 @@ priv fn walk_expr(
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, receiver)
             light_cljs.inference_types.lv_any()
         }
-        .MethodCall { receiver, args, .. } => {
+        .MethodCall { receiver, args: args_sp, .. } => {
+            let args = prog.expr_slice(args_sp)
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, receiver)
             for i in 0..args.len() {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, args[i])
             }
             light_cljs.inference_types.lv_any()
         }
-        .Recur { target, args } => {
+        .Recur { target, args: args_sp } => {
+            let args = prog.expr_slice(args_sp)
             let params = prog.recur_targets[target.index].params
             for i in 0..args.len() {
                 let v = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, args[i])
@@ -2279,27 +2338,31 @@ priv fn walk_expr(
             let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, v)
             light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.BOOLEAN)
         }
-        .List(items) => {
+        .List(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             let elem = light_cljs.inference_types.lv_never()
             for i in 0..items.len() {
                 elem = elem.union(walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, items[i]))
             }
             light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.LIST).with_elements(elem)
         }
-        .Vector(items) => {
+        .Vector(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             let elem = light_cljs.inference_types.lv_never()
             for i in 0..items.len() {
                 elem = elem.union(walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, items[i]))
             }
             light_cljs.inference_types.LatticeValue.known_vector(light_cljs.core_operations.VECTOR).with_elements(elem)
         }
-        .Map(items) | .LiteralMap(items) => {
+        .Map(items_sp) | .LiteralMap(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             for i in 0..items.len() {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, items[i])
             }
             light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.MAP)
         }
-        .Set(items) | .LiteralSet(items) => {
+        .Set(items_sp) | .LiteralSet(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             let elem = light_cljs.inference_types.lv_never()
             for i in 0..items.len() {
                 elem = elem.union(walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, items[i]))
@@ -2307,7 +2370,7 @@ priv fn walk_expr(
             light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.SET).with_elements(elem)
         }
         .Def { global, init, test_expr, once } => {
-            let v = match init {
+            let v = match init.to_opt() {
                 .Some(init_id) => {
                     let iv = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, init_id)
                     if !is_final {
@@ -2321,7 +2384,7 @@ priv fn walk_expr(
                 }
                 .None => light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.NIL)
             }
-            if test_expr is .Some(t) {
+            if test_expr.to_opt() is .Some(t) {
                 let _ = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, t)
             }
             if once { v.union(light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.NIL)) } else { v }
@@ -2329,14 +2392,16 @@ priv fn walk_expr(
         .If { test_expr, yes, no } => {
             walk_expr_if(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, test_expr, yes, no)
         }
-        .Do(items) => {
+        .Do(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             let last = light_cljs.inference_types.LatticeValue.of(light_cljs.core_operations.NIL)
             for i in 0..items.len() {
                 last = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, items[i])
             }
             last
         }
-        .Let { bindings, body } | .Loop { bindings, body, .. } => {
+        .Let { bindings: bindings_sp, body } | .Loop { bindings: bindings_sp, body, .. } => {
+            let bindings = prog.local_init_slice(bindings_sp)
             for i in 0..bindings.len() {
                 let v = walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, bindings[i].init)
                 if !is_final {
@@ -2345,7 +2410,10 @@ priv fn walk_expr(
             }
             walk_expr(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, body)
         }
-        .Fn { name, methods } => {
+        .Fn(fid) => {
+            let d = prog.fn_data(fid)
+            let name = d.name
+            let methods = d.methods
             let func_v = light_cljs.inference_types.LatticeValue.known_function(id)
             if !is_final {
                 if name is .Some(n) {
@@ -2368,7 +2436,7 @@ priv fn walk_expr(
             if prog.macro_functions.contains(id) { light_cljs.inference_types.lv_any() } else { func_v }
         }
         .Call { callee, args } => {
-            walk_expr_call(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, id, callee, args, is_final)
+            walk_expr_call(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, id, callee, prog.expr_slice(args), is_final)
         }
         _ => walk_expr_rare(prog, facts, closed, ops, ctx, mut state, snapshot, subs_ro, meta, mut env, kind)
     }
@@ -3193,7 +3261,8 @@ priv fn solve_once_seeded_with_slots(
     }
     for di in 0..ctx.dos.len() {
         let id = ctx.dos[di]
-        if prog.exprs[id.index].kind is .Do(items) {
+        if prog.exprs[id.index].kind is .Do(items_sp) {
+            let items = prog.expr_slice(items_sp)
             let v = if items.len() == 0 {
                 light_cljs.inference_types.CompactInferred.of(light_cljs.core_operations.NIL)
             } else {
@@ -3288,16 +3357,18 @@ pub fn Inference.global_type_bits(inf: Inference, prog: light_cljs.ir.Program) -
         }
         let bits = match inf.facts_data.definition(gid) {
             .Def(def_id) => match prog.exprs[def_id.index].kind {
-                .Def { init: .Some(init_id), once, .. } => {
-                    let b = inf.value(init_id).ty.bits.to_u32()
-                    if once { b | nil_bits } else { b }
+                .Def { init, once, .. } => match init.to_opt() {
+                    .Some(init_id) => {
+                        let b = inf.value(init_id).ty.bits.to_u32()
+                        if once { b | nil_bits } else { b }
+                    }
+                    .None => nil_bits
                 }
-                .Def { init: .None, .. } => nil_bits
                 _ => any_bits
             }
             .TypeConstructor { .. } | .TypeFactory { .. } | .TypeMapFactory { .. } => fn_bits
             .Protocol(def_id) => match prog.exprs[def_id.index].kind {
-                .DefProtocol { global: proto_g, .. } => if proto_g.index == g { any_bits } else { fn_bits }
+                .DefProtocol(dpid) => if prog.def_protocol_data(dpid).global.index == g { any_bits } else { fn_bits }
                 _ => any_bits
             }
             .Unknown => any_bits
@@ -3406,7 +3477,8 @@ pub fn Inference.uses(inf: Inference, local: light_cljs.ir.LocalId) -> u64 {
 
 pub fn Inference.returns(inf: Inference, prog: light_cljs.ir.Program, function: light_cljs.ir.ExprId) -> light_cljs.inference_types.Inferred {
     match prog.exprs[function.index].kind {
-        .Fn { methods, .. } => {
+        .Fn(fid) => {
+            let methods = prog.fn_data(fid).methods
             let acc = light_cljs.inference_types.compact_never()
             for mi in 0..methods.len() {
                 let m = methods[mi]

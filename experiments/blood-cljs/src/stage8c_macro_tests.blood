@@ -51,14 +51,14 @@ test "stage8c MacroHost.sync_definitions skips non-macro runtime namespaces and 
         })
         let boom = light_cljs.ir.ExprId { index: prog.exprs.len() }
         prog.exprs.push(light_cljs.ir.Expr {
-            kind: .Call { callee: light_cljs.ir.ExprId { index: 0 }, args: [] }
+            kind: .Call { callee: light_cljs.ir.ExprId { index: 0 }, args: light_cljs.ir.ExprSpan.empty() }
             context: .Value
             source_index: 2
             span: sp
             compile_half: false
         })
         prog.exprs.push(light_cljs.ir.Expr {
-            kind: .Def { global: gid, init: .Some(boom), test_expr: .None, once: false }
+            kind: .Def { global: gid, init: light_cljs.ir.OptExprId.some(boom), test_expr: light_cljs.ir.OptExprId.none(), once: false }
             context: .Value
             source_index: 2
             span: sp

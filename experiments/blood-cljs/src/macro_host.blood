@@ -1447,9 +1447,9 @@ priv fn expr_is_function_with_base(prog: light_cljs.ir.Program, id: light_cljs.i
             .LetFn { body, .. } => { cur = body }
             .Do(items) => {
                 if items.is_empty() { return false }
-                cur = items[items.len() - 1]
+                cur = prog.extra_exprs[items.start.to_u64() + items.len.to_u64() - 1]
             }
-            .Fn { .. } => return true
+            .Fn(_) => return true
             _ => return false
         }
     }
@@ -1468,10 +1468,10 @@ priv fn unwrap_do_overlay(prog: light_cljs.ir.Program, id_in: light_cljs.ir.Expr
         if li >= prog.exprs.len() { return .None }
         match prog.exprs[li].kind {
             .Do(items) => {
-                if items.len() != 1 {
+                if items.len != 1 {
                     return .Some(li)
                 }
-                cur = items[0]
+                cur = prog.extra_exprs[items.start.to_u64()]
             }
             _ => return .Some(li)
         }
@@ -1483,11 +1483,11 @@ priv fn is_ready_side_effect(prog: light_cljs.ir.Program, ei: u64) -> bool {
     if ei >= prog.exprs.len() { return false }
     match prog.exprs[ei].kind {
         .Call { callee, args } => {
-            args.len() >= 3
+            args.len >= 3
                 && callee.index < prog.exprs.len()
                 && (prog.exprs[callee.index].kind is .CoreFn(.AddMethod))
         }
-        .ExtendType { .. } => true
+        .ExtendType(_) => true
         .Do(xs) => !xs.is_empty()
         _ => false
     }
@@ -1496,7 +1496,8 @@ priv fn is_ready_side_effect(prog: light_cljs.ir.Program, ei: u64) -> bool {
 priv fn record_do_kinds(mut mh: MacroHost, prog: light_cljs.ir.Program, ei: u64) {
     let .Some(cur_idx) = unwrap_do_overlay(prog, light_cljs.ir.ExprId { index: ei }, 0) else { return }
     match prog.exprs[cur_idx].kind {
-        .Def { global, init: .Some(init_id), .. } => {
+        .Def { global, init: init_opt, .. } => {
+            let .Some(init_id) = init_opt.to_opt() else { return }
             if global.index < prog.globals.len() {
                 let g = prog.globals[global.index]
                 if g.name != "<entry value>" && !g.name.contains(".") {
@@ -1504,7 +1505,8 @@ priv fn record_do_kinds(mut mh: MacroHost, prog: light_cljs.ir.Program, ei: u64)
                 }
             }
         }
-        .DefType { global, .. } => {
+        .DefType(dtid) => {
+            let global = prog.def_type_data(dtid).global
             if global.index < prog.globals.len() {
                 let g = prog.globals[global.index]
                 if g.name != "<entry value>" && !g.name.contains(".") {
@@ -1512,15 +1514,16 @@ priv fn record_do_kinds(mut mh: MacroHost, prog: light_cljs.ir.Program, ei: u64)
                 }
             }
         }
-        .DefProtocol { global, methods, .. } => {
-            if global.index < prog.globals.len() {
-                let g = prog.globals[global.index]
+        .DefProtocol(dpid) => {
+            let d = prog.def_protocol_data(dpid)
+            if d.global.index < prog.globals.len() {
+                let g = prog.globals[d.global.index]
                 if g.name != "<entry value>" && !g.name.contains(".") {
                     set_prog_kind(mut mh, "${g.ns}/${g.name}", "var")
                 }
             }
-            for mi in 0..methods.len() {
-                let mgid = methods[mi].global
+            for mi in 0..d.methods.len() {
+                let mgid = d.methods[mi].global
                 if mgid.index < prog.globals.len() {
                     let mg = prog.globals[mgid.index]
                     if mg.name != "<entry value>" && !mg.name.contains(".") {
@@ -1643,17 +1646,19 @@ priv fn find_undrained_placeholder(prog: light_cljs.ir.Program, ei: u64, placeho
             return .Some(cur)
         }
         match prog.exprs[cur].kind {
-            .Def { init: .Some(init_id), .. } => {
-                if init_id.index < prog.exprs.len()
-                    && placeholders.contains(init_id.index)
-                    && (prog.exprs[init_id.index].kind is .Nil) {
-                    return .Some(init_id.index)
+            .Def { init: init_opt, .. } => {
+                if init_opt.to_opt() is .Some(init_id) {
+                    if init_id.index < prog.exprs.len()
+                        && placeholders.contains(init_id.index)
+                        && (prog.exprs[init_id.index].kind is .Nil) {
+                        return .Some(init_id.index)
+                    }
                 }
                 return .None
             }
             .Do(xs) => {
-                if xs.len() == 1 {
-                    cur = xs[0].index
+                if xs.len == 1 {
+                    cur = prog.extra_exprs[xs.start.to_u64()].index
                     continue
                 }
                 return .None
@@ -1816,7 +1821,7 @@ priv fn collect_top_level_form_info_with_base(
         if cur >= prog.exprs.len() { continue }
         match prog.exprs[cur].kind {
             .Def { global, init, once, .. } => {
-                if init.is_some() {
+                if init.to_opt() is .Some(iid) {
                     if global.index >= base_globals {
                         let lgi = global.index - base_globals
                         if lgi < prog.globals.len() {
@@ -1824,10 +1829,7 @@ priv fn collect_top_level_form_info_with_base(
                             if g.name != "<entry value>" && !g.name.contains(".") {
                                 let k = "${g.ns}/${g.name}"
                                 push_unique_str(mut info.names, k)
-                                let kind_str: str = match init {
-                                    .Some(iid) => if expr_is_function_with_base(prog, iid, base_exprs) { "fn-var" } else { "var" }
-                                    .None => "var"
-                                }
+                                let kind_str: str = if expr_is_function_with_base(prog, iid, base_exprs) { "fn-var" } else { "var" }
                                 info.kinds.push((move k, kind_str))
                                 if info.ns.is_empty() { info.ns = g.ns.clone() }
                                 def_count += 1
@@ -1835,9 +1837,7 @@ priv fn collect_top_level_form_info_with_base(
                             }
                         }
                     }
-                    if init is .Some(iid) {
-                        push_overlay_expr(mut stack, prog, iid, base_exprs)
-                    }
+                    push_overlay_expr(mut stack, prog, iid, base_exprs)
                 } else {
                     if global.index >= base_globals {
                         let lgi = global.index - base_globals
@@ -1851,7 +1851,9 @@ priv fn collect_top_level_form_info_with_base(
                     }
                 }
             }
-            .DefType { global, layout, .. } => {
+            .DefType(dtid) => {
+                let d = prog.def_type_data(dtid)
+                let global = d.global
                 if global.index >= base_globals {
                     let lgi = global.index - base_globals
                     if lgi < prog.globals.len() {
@@ -1864,7 +1866,7 @@ priv fn collect_top_level_form_info_with_base(
                         }
                     }
                 }
-                let lv = layout.view()
+                let lv = d.layout.view()
                 if lv.constructor is .Some(cgid) {
                     if cgid.index >= base_globals {
                         let lcgi = cgid.index - base_globals
@@ -1893,7 +1895,9 @@ priv fn collect_top_level_form_info_with_base(
                 }
                 info.has_side_effect = true
             }
-            .DefProtocol { global, methods, .. } => {
+            .DefProtocol(dpid) => {
+                let d = prog.def_protocol_data(dpid)
+                let global = d.global
                 if global.index >= base_globals {
                     let lgi = global.index - base_globals
                     if lgi < prog.globals.len() {
@@ -1906,8 +1910,8 @@ priv fn collect_top_level_form_info_with_base(
                         }
                     }
                 }
-                for mi in 0..methods.len() {
-                    let mgid = methods[mi].global
+                for mi in 0..d.methods.len() {
+                    let mgid = d.methods[mi].global
                     if mgid.index >= base_globals {
                         let lmgi = mgid.index - base_globals
                         if lmgi < prog.globals.len() {
@@ -1922,7 +1926,10 @@ priv fn collect_top_level_form_info_with_base(
                 }
                 info.has_side_effect = true
             }
-            .ExtendType { target, methods, .. } => {
+            .ExtendType(etid) => {
+                let et = prog.extend_type_data(etid)
+                let target = et.target
+                let methods = et.methods
                 info.has_side_effect = true
                 if unwrap_do_overlay(prog, target, base_exprs) is .Some(t_li) {
                     match prog.exprs[t_li].kind {
@@ -1962,11 +1969,11 @@ priv fn collect_top_level_form_info_with_base(
                 }
             }
             .Call { callee, args } => {
-                if args.len() >= 3 && callee.index >= base_exprs {
+                if args.len >= 3 && callee.index >= base_exprs {
                     let c_li = callee.index - base_exprs
                     if c_li < prog.exprs.len() && (prog.exprs[c_li].kind is .CoreFn(.AddMethod)) {
                         info.has_side_effect = true
-                        if unwrap_do_overlay(prog, args[0], base_exprs) is .Some(m_li) {
+                        if unwrap_do_overlay(prog, prog.extra_exprs[args.start.to_u64()], base_exprs) is .Some(m_li) {
                             match prog.exprs[m_li].kind {
                                 .Global(gid) => {
                                     if gid.index >= base_globals {
@@ -1986,11 +1993,15 @@ priv fn collect_top_level_form_info_with_base(
                 }
             }
             .Do(xs) => {
-                for i in 0..xs.len() { push_overlay_expr(mut stack, prog, xs[xs.len() - 1 - i], base_exprs) }
+                let s = xs.start.to_u64()
+                let n = xs.len.to_u64()
+                for i in 0..n { push_overlay_expr(mut stack, prog, prog.extra_exprs[s + n - 1 - i], base_exprs) }
             }
             .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
                 push_overlay_expr(mut stack, prog, body, base_exprs)
-                for i in 0..bindings.len() { push_overlay_expr(mut stack, prog, bindings[bindings.len() - 1 - i].init, base_exprs) }
+                let s = bindings.start.to_u64()
+                let n = bindings.len.to_u64()
+                for i in 0..n { push_overlay_expr(mut stack, prog, prog.extra_local_inits[s + n - 1 - i].init, base_exprs) }
             }
             .If { test_expr, yes, no } => {
                 push_overlay_expr(mut stack, prog, no, base_exprs)
@@ -1999,18 +2010,22 @@ priv fn collect_top_level_form_info_with_base(
             }
             .Binding { bindings, body } => {
                 push_overlay_expr(mut stack, prog, body, base_exprs)
-                for i in 0..bindings.len() {
-                    push_overlay_expr(mut stack, prog, bindings[bindings.len() - 1 - i].second, base_exprs)
-                    push_overlay_expr(mut stack, prog, bindings[bindings.len() - 1 - i].first, base_exprs)
+                let s = bindings.start.to_u64()
+                let n = bindings.len.to_u64()
+                for i in 0..n {
+                    let p = prog.extra_expr_pairs[s + n - 1 - i]
+                    push_overlay_expr(mut stack, prog, p.second, base_exprs)
+                    push_overlay_expr(mut stack, prog, p.first, base_exprs)
                 }
             }
-            .Try { body, catches, finally_expr } => {
-                if finally_expr is .Some(fe) { push_overlay_expr(mut stack, prog, fe, base_exprs) }
-                for i in 0..catches.len() { push_overlay_expr(mut stack, prog, catches[catches.len() - 1 - i].body, base_exprs) }
-                push_overlay_expr(mut stack, prog, body, base_exprs)
+            .Try(tid) => {
+                let d = prog.try_data(tid)
+                if d.finally_expr is .Some(fe) { push_overlay_expr(mut stack, prog, fe, base_exprs) }
+                for i in 0..d.catches.len() { push_overlay_expr(mut stack, prog, d.catches[d.catches.len() - 1 - i].body, base_exprs) }
+                push_overlay_expr(mut stack, prog, d.body, base_exprs)
             }
             .WithMeta { value, .. } | .NamespaceView { value, .. } => push_overlay_expr(mut stack, prog, value, base_exprs)
-            .Fn { .. } | .Reify { .. } => ()
+            .Fn(_) | .Reify(_) => ()
             _ => ()
         }
     }
@@ -2594,7 +2609,8 @@ pub fn MacroHost.queue_program_defs(
         if !mh.deferred_placeholders.contains(cur_ei) && !mh.side_effect_exprs.contains(cur_ei) {
             match prog.exprs[cur_ei].kind {
                 .Do(xs) => {
-                    for i in 0..xs.len() { work.push((cur_ns.clone(), xs[i].index)) }
+                    let s = xs.start.to_u64()
+                    for i in 0..xs.len.to_u64() { work.push((cur_ns.clone(), prog.extra_exprs[s + i].index)) }
                     continue
                 }
                 _ => ()
@@ -5655,7 +5671,7 @@ priv fn collect_expr_global_ns_deps(
             continue
         }
         gbuf.clear()
-        light_cljs.ir.push_globals(prog.exprs[cur.index].kind, mut gbuf)
+        light_cljs.ir.push_globals(prog, prog.exprs[cur.index].kind, mut gbuf)
         for gi in 0..gbuf.len() {
             let gid = gbuf[gi]
             if gid.index < prog.globals.len() {
@@ -5667,7 +5683,7 @@ priv fn collect_expr_global_ns_deps(
                 }
             }
         }
-        light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut stack)
+        light_cljs.ir.push_children(prog, prog.exprs[cur.index].kind, mut stack)
     }
     (move out, move undrained)
 }
@@ -6508,26 +6524,24 @@ priv fn MacroHost.scan_prog_kinds_metadata(mut mh: MacroHost, prog: light_cljs.i
     let start: u64 = if mh.synced_expr_cursor <= prog.exprs.len() { mh.synced_expr_cursor } else { 0 }
     for ei in start..prog.exprs.len() {
         match prog.exprs[ei].kind {
-            .Def { global, init: .Some(init_id), .. } => {
+            .Def { global, init: init_opt, .. } => {
                 if global.index < prog.globals.len() {
                     let g = prog.globals[global.index]
                     if g.name != "<entry value>" && !g.name.contains(".") {
-                        set_prog_kind(mut mh, "${g.ns}/${g.name}", if expr_is_function(prog, init_id) { "fn-var" } else { "var" })
-                    }
-                }
-            }
-            .Def { global, init: .None, .. } => {
-                if global.index < prog.globals.len() {
-                    let g = prog.globals[global.index]
-                    if g.name != "<entry value>" && !g.name.contains(".") {
-                        let k0 = "${g.ns}/${g.name}"
-                        if !mh.synced_defs.contains(k0) {
-                            set_prog_kind(mut mh, k0, "var")
+                        match init_opt.to_opt() {
+                            .Some(init_id) => set_prog_kind(mut mh, "${g.ns}/${g.name}", if expr_is_function(prog, init_id) { "fn-var" } else { "var" })
+                            .None => {
+                                let k0 = "${g.ns}/${g.name}"
+                                if !mh.synced_defs.contains(k0) {
+                                    set_prog_kind(mut mh, k0, "var")
+                                }
+                            }
                         }
                     }
                 }
             }
-            .DefType { global, .. } => {
+            .DefType(dtid) => {
+                let global = prog.def_type_data(dtid).global
                 if global.index < prog.globals.len() {
                     let g = prog.globals[global.index]
                     if g.name != "<entry value>" && !g.name.contains(".") {
@@ -6535,15 +6549,16 @@ priv fn MacroHost.scan_prog_kinds_metadata(mut mh: MacroHost, prog: light_cljs.i
                     }
                 }
             }
-            .DefProtocol { global, methods, .. } => {
-                if global.index < prog.globals.len() {
-                    let g = prog.globals[global.index]
+            .DefProtocol(dpid) => {
+                let d = prog.def_protocol_data(dpid)
+                if d.global.index < prog.globals.len() {
+                    let g = prog.globals[d.global.index]
                     if g.name != "<entry value>" && !g.name.contains(".") {
                         set_prog_kind(mut mh, "${g.ns}/${g.name}", "var")
                     }
                 }
-                for mi in 0..methods.len() {
-                    let mgid = methods[mi].global
+                for mi in 0..d.methods.len() {
+                    let mgid = d.methods[mi].global
                     if mgid.index < prog.globals.len() {
                         let mg = prog.globals[mgid.index]
                         if mg.name != "<entry value>" && !mg.name.contains(".") {
@@ -6826,8 +6841,10 @@ priv fn MacroHost.sync_definitions_impl_io(
                 if !mh.deferred_placeholders.contains(cur_ei) && !mh.side_effect_exprs.contains(cur_ei) {
                     match prog.exprs[cur_ei].kind {
                         .Do(xs) => {
-                            for i in 0..xs.len() {
-                                work.push((cur_ns.clone(), xs[xs.len() - 1 - i].index))
+                            let s = xs.start.to_u64()
+                            let n = xs.len.to_u64()
+                            for i in 0..n {
+                                work.push((cur_ns.clone(), prog.extra_exprs[s + n - 1 - i].index))
                             }
                             continue
                         }
@@ -6908,23 +6925,25 @@ priv fn MacroHost.sync_definitions_impl_io(
                 }
                 if mh.deferred_placeholders.contains(cur_ei) {
                     match prog.exprs[cur_ei].kind {
-                        .Do(outer) if outer.len() == 1 => {
-                            let inner_id = outer[0].index
+                        .Do(outer) if outer.len == 1 => {
+                            let inner_id = prog.extra_exprs[outer.start.to_u64()].index
                             if inner_id < prog.exprs.len() {
                                 match prog.exprs[inner_id].kind {
-                                    .Do(inner_xs) if inner_xs.len() > 1 => {
-                                        let all_se = for ii in 0..inner_xs.len() {
-                                            let cid = inner_xs[ii].index
+                                    .Do(inner_xs) if inner_xs.len > 1 => {
+                                        let is = inner_xs.start.to_u64()
+                                        let in_len = inner_xs.len.to_u64()
+                                        let all_se = for ii in 0..in_len {
+                                            let cid = prog.extra_exprs[is + ii].index
                                             if cid >= prog.exprs.len() { break false }
                                             let ok_item = match prog.exprs[cid].kind {
-                                                .ExtendType { .. } | .DefProtocol { .. } | .DefType { .. } | .Def { .. } => true
+                                                .ExtendType(_) | .DefProtocol(_) | .DefType(_) | .Def { .. } => true
                                                 _ => false
                                             }
                                             if !ok_item { break false }
                                         } else { true }
                                         if all_se {
-                                            for ii in 0..inner_xs.len() {
-                                                work.push((cur_ns.clone(), inner_xs[inner_xs.len() - 1 - ii].index))
+                                            for ii in 0..in_len {
+                                                work.push((cur_ns.clone(), prog.extra_exprs[is + in_len - 1 - ii].index))
                                             }
                                             let _ = mh.synced_unit_eis.insert(cur_ei)
                                             continue

@@ -195,12 +195,12 @@ priv fn parse_cases(stdin: str) -> Vec<CaseSpec> {
 
 priv fn apply_entry_value(mut prog: light_cljs.ir.Program, entry: u64) {
     let root_idx = prog.root.index
-    let .Do(root_items) = prog.exprs[root_idx].kind else { return }
-    if entry >= root_items.len() { return }
-    let body_id = root_items[entry]
+    let .Do(root_items_sp) = prog.exprs[root_idx].kind else { return }
+    if entry >= root_items_sp.count() { return }
+    let body_id = prog.expr_at(root_items_sp, entry)
     while prog.exprs[body_id.index].kind is .Do(items) {
         if items.is_empty() { break }
-        let last = items[items.len() - 1]
+        let last = prog.expr_at(items, items.count() - 1)
         if prog.exprs[last.index].kind is .Do(inner) {
             if !inner.is_empty() { body_id = last; continue }
         }
@@ -218,12 +218,16 @@ priv fn apply_entry_value(mut prog: light_cljs.ir.Program, entry: u64) {
         })
         let r_old = std.mem.replace(mut prog.exprs[root_idx].kind, .Nil)
         if r_old is .Do(rs) {
-            rs.push(nil_id)
-            prog.exprs[root_idx].kind = .Do(rs)
+            let rn = rs.count()
+            let rst = rs.start.to_u64()
+            let new_rs: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(rn + 1)
+            for i in 0..rn { new_rs.push(prog.extra_exprs[rst + i]) }
+            new_rs.push(nil_id)
+            prog.exprs[root_idx].kind = .Do(prog.replace_expr_slice(rs, new_rs.view_of()))
         }
         return
     }
-    let last_id = body_items[body_items.len() - 1]
+    let last_id = prog.expr_at(body_items, body_items.count() - 1)
     let sp = prog.exprs[last_id.index].span
     let gid = light_cljs.ir.GlobalId { index: prog.globals.len() }
     prog.globals.push(light_cljs.ir.GlobalBinding {
@@ -265,13 +269,17 @@ priv fn apply_entry_value(mut prog: light_cljs.ir.Program, entry: u64) {
     })
     let b_old = std.mem.replace(mut prog.exprs[body_id.index].kind, .Nil)
     if b_old is .Do(bs) {
-        bs[bs.len() - 1] = store
+        prog.extra_exprs[bs.start.to_u64() + bs.count() - 1] = store
         prog.exprs[body_id.index].kind = .Do(bs)
     }
     let r_old = std.mem.replace(mut prog.exprs[root_idx].kind, .Nil)
     if r_old is .Do(rs) {
-        rs.push(ret)
-        prog.exprs[root_idx].kind = .Do(rs)
+        let rn = rs.count()
+        let rst = rs.start.to_u64()
+        let new_rs: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(rn + 1)
+        for i in 0..rn { new_rs.push(prog.extra_exprs[rst + i]) }
+        new_rs.push(ret)
+        prog.exprs[root_idx].kind = .Do(prog.replace_expr_slice(rs, new_rs.view_of()))
     }
 }
 
@@ -475,7 +483,8 @@ priv fn build_adv_app(
 priv fn can_use_short_names(prog: light_cljs.ir.Program, terse: bool) -> bool {
     if !terse { return false }
     for i in 0..prog.exprs.len() {
-        if prog.exprs[i].kind is .JsTemplate { segments, .. } {
+        if prog.exprs[i].kind is .JsTemplate(tid) {
+            let segments = prog.js_template_data(tid).segments
             for si in 0..segments.len() {
                 if !light_cljs.runtime_key.keyed_by_member(segments[si]) { return false }
             }

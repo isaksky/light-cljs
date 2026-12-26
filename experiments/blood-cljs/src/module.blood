@@ -204,7 +204,7 @@ pub fn Module.link(m: Module, mut prog: light_cljs.ir.Program) fails { ModuleErr
         })
         let call_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
         prog.exprs.push(light_cljs.ir.Expr {
-            kind: .Call { callee, args: [] }
+            kind: .Call { callee, args: light_cljs.ir.ExprSpan.empty() }
             context: .Discard
             source_index
             span: light_cljs.tokenizer.Span { start: 0, end: 0 }
@@ -229,7 +229,8 @@ pub fn Module.link(m: Module, mut prog: light_cljs.ir.Program) fails { ModuleErr
             })
             items.push(gid)
         }
-        .ReaderLiteral { kind: .JsArray, items, quoted: false }
+        let items_sp = prog.push_expr_slice(items.view_of())
+        .ReaderLiteral { kind: .JsArray, items: items_sp, quoted: false }
     }
     let result_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
     prog.exprs.push(light_cljs.ir.Expr {
@@ -243,9 +244,13 @@ pub fn Module.link(m: Module, mut prog: light_cljs.ir.Program) fails { ModuleErr
     let root_idx = prog.root.index
     let root_expr = std.mem.replace(mut prog.exprs[root_idx].kind, .Nil)
     match root_expr {
-        .Do(body) => {
-            for i in 0..end.len() { body.push(end[i]) }
-            prog.exprs[root_idx].kind = .Do(body)
+        .Do(body_sp) => {
+            let old_b = prog.expr_slice(body_sp)
+            let merged: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(old_b.len() + end.len())
+            for i in 0..old_b.len() { merged.push(old_b[i]) }
+            for i in 0..end.len() { merged.push(end[i]) }
+            let new_sp = prog.replace_expr_slice(body_sp, merged.view_of())
+            prog.exprs[root_idx].kind = .Do(new_sp)
         }
         _ => {
             assert false

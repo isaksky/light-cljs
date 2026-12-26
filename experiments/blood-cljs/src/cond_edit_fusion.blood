@@ -22,7 +22,8 @@ priv fn edit_call(
     facts: light_cljs.program_facts.ProgramFacts
 ) -> Option<(light_cljs.ir.ExprId, str)> {
     match prog.exprs[id.index].kind {
-        .Call { callee, args } => {
+        .Call { callee, args: a_sp } => {
+            let args = prog.expr_slice(a_sp)
             match prog.exprs[callee.index].kind {
                 .CoreFn(core) => {
                     let len = args.len()
@@ -193,7 +194,8 @@ priv fn build_use_index(prog: light_cljs.ir.Program) -> Option<UseIndex> {
             .Local(local) => {
                 record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, frame)
             }
-            .Let { bindings, body } => {
+            .Let { bindings: b_sp, body } => {
+                let bindings = prog.local_init_slice(b_sp)
                 let has_cond_edit = is_candidate(prog, body)
                 for i in 0..bindings.len() {
                     let local = bindings[i].local
@@ -214,7 +216,8 @@ priv fn build_use_index(prog: light_cljs.ir.Program) -> Option<UseIndex> {
                 }
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
             }
-            .Loop { bindings, body, .. } => {
+            .Loop { bindings: b_sp, body, .. } => {
+                let bindings = prog.local_init_slice(b_sp)
                 for i in 0..bindings.len() {
                     let idx = bindings[i].local.index
                     if idx < local_mutated.len() {
@@ -228,7 +231,8 @@ priv fn build_use_index(prog: light_cljs.ir.Program) -> Option<UseIndex> {
                 }
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, body_frame)
             }
-            .Fn { methods, .. } => {
+            .Fn(fid) => {
+                let methods = prog.fn_data(fid).methods
                 for i in 0..methods.len() {
                     mark_captures(mut local_uses, mut local_same_frame_use, methods[i].captures)
                     let fn_frame = next_frame
@@ -238,46 +242,49 @@ priv fn build_use_index(prog: light_cljs.ir.Program) -> Option<UseIndex> {
                     push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].body, fn_frame)
                 }
             }
-            .ExtendType { target, methods, .. } => {
-                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, target, frame)
-                for i in 0..methods.len() {
-                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+            .ExtendType(etid) => {
+                let d = prog.extend_type_data(etid)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, d.target, frame)
+                for i in 0..d.methods.len() {
+                    mark_captures(mut local_uses, mut local_same_frame_use, d.methods[i].method.captures)
                     let m_frame = next_frame
                     if next_frame < NO_FRAME {
                         next_frame += 1
                     }
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, d.methods[i].method.body, m_frame)
                 }
             }
-            .Reify { metadata, captures, methods } => {
-                mark_captures(mut local_uses, mut local_same_frame_use, captures)
-                if metadata is .Some(meta) {
+            .Reify(rid) => {
+                let d = prog.reify_data(rid)
+                mark_captures(mut local_uses, mut local_same_frame_use, d.captures)
+                if d.metadata is .Some(meta) {
                     push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, meta, frame)
                 }
-                for i in 0..methods.len() {
-                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+                for i in 0..d.methods.len() {
+                    mark_captures(mut local_uses, mut local_same_frame_use, d.methods[i].method.captures)
                     let m_frame = next_frame
                     if next_frame < NO_FRAME {
                         next_frame += 1
                     }
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, d.methods[i].method.body, m_frame)
                 }
             }
-            .DefType { layout, methods, .. } => {
-                let lv = layout.view()
+            .DefType(dtid) => {
+                let d = prog.def_type_data(dtid)
+                let lv = d.layout.view()
                 if lv.body is .Some(lb) {
                     push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, lb, frame)
                 }
                 if lv.masks is .Some(lm) {
                     push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, lm, frame)
                 }
-                for i in 0..methods.len() {
-                    mark_captures(mut local_uses, mut local_same_frame_use, methods[i].method.captures)
+                for i in 0..d.methods.len() {
+                    mark_captures(mut local_uses, mut local_same_frame_use, d.methods[i].method.captures)
                     let m_frame = next_frame
                     if next_frame < NO_FRAME {
                         next_frame += 1
                     }
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, methods[i].method.body, m_frame)
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, d.methods[i].method.body, m_frame)
                 }
             }
             .SetGlobal { target, value } => {
@@ -290,7 +297,8 @@ priv fn build_use_index(prog: light_cljs.ir.Program) -> Option<UseIndex> {
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, key, frame)
             }
-            .Binding { bindings, body } => {
+            .Binding { bindings: b_sp, body } => {
+                let bindings = prog.expr_pair_slice(b_sp)
                 for i in 0..bindings.len() {
                     let target = bindings[i].first
                     let value = bindings[i].second
@@ -300,7 +308,8 @@ priv fn build_use_index(prog: light_cljs.ir.Program) -> Option<UseIndex> {
                 }
                 push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
             }
-            .JsTemplate { args, .. } => {
+            .JsTemplate(tid) => {
+                let args = prog.expr_slice(prog.js_template_data(tid).args)
                 for i in 0..args.len() {
                     mark_target_local(prog, args[i], mut local_mutated)
                     push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
@@ -308,7 +317,7 @@ priv fn build_use_index(prog: light_cljs.ir.Program) -> Option<UseIndex> {
             }
             _ => {
                 children.clear()
-                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut children)
                 for i in 0..children.len() {
                     push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, children[i], frame)
                 }
@@ -386,15 +395,16 @@ priv fn private_base(
                 }
                 return false
             }
-            .Call { callee, args } => {
+            .Call { callee, args: a_sp } => {
                 if prog.exprs[callee.index].kind is .CoreFn(.ArrayMap)
                     && !facts.replaced(.ArrayMap)
                 {
-                    return check_private_items(prog, args)
+                    return check_private_items(prog, prog.expr_slice(a_sp))
                 }
                 return false
             }
-            .Map(items) => {
+            .Map(items_sp) => {
+                let items = prog.expr_slice(items_sp)
                 if items.len() <= 16 && has_dynamic_map_item(prog, items) {
                     return check_private_items(prog, items)
                 }
@@ -503,9 +513,10 @@ priv fn plan_let(
     id: light_cljs.ir.ExprId,
     mut result: Map<light_cljs.ir.ExprId, str>
 ) {
-    let .Let { bindings, body } = prog.exprs[id.index].kind else {
+    let .Let { bindings: b_sp, body } = prog.exprs[id.index].kind else {
         return
     }
+    let bindings = prog.local_init_slice(b_sp)
     let chains: Vec<Chain> = []
     let tails: Map<light_cljs.ir.LocalId, u64> = Map.new()
     for i in 0..bindings.len() {

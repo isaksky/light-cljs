@@ -199,9 +199,9 @@ priv fn push_strs_copy(src: [str]) -> Vec<str> {
     out
 }
 
-priv fn first_global_of(kind: light_cljs.ir.ExprKind) -> Option<light_cljs.ir.GlobalId> {
+priv fn first_global_of(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> Option<light_cljs.ir.GlobalId> {
     let gs: Vec<light_cljs.ir.GlobalId> = []
-    light_cljs.ir.push_globals(kind, mut gs)
+    light_cljs.ir.push_globals(prog, kind, mut gs)
     if gs.is_empty() { .None } else { .Some(gs[0]) }
 }
 
@@ -296,7 +296,7 @@ pub fn ChunkedOutput.from_owned(
         let definitions: Vec<str> = Vec.with_capacity(moved.len())
         for mi in 0..moved.len() {
             let item = moved[mi]
-            let .Some(fg) = first_global_of(prog.exprs[item.expr.index].kind) else {
+            let .Some(fg) = first_global_of(prog, prog.exprs[item.expr.index].kind) else {
                 assert false
                 continue
             }
@@ -586,12 +586,13 @@ priv fn build_item_graph(prog: light_cljs.ir.Program, items: [(light_cljs.ir.Exp
                 .Global(g) => reads[pos].push(g)
                 .Def { init, .. } => {
                     if init.is_some() {
-                        light_cljs.ir.push_globals(kind, mut defines[pos])
+                        light_cljs.ir.push_globals(prog, kind, mut defines[pos])
                     }
                 }
-                .DefProtocol { .. } => light_cljs.ir.push_globals(kind, mut defines[pos])
-                .DefType { methods, .. } => {
-                    light_cljs.ir.push_globals(kind, mut defines[pos])
+                .DefProtocol(_) => light_cljs.ir.push_globals(prog, kind, mut defines[pos])
+                .DefType(dtid) => {
+                    let methods = prog.def_type_data(dtid).methods
+                    light_cljs.ir.push_globals(prog, kind, mut defines[pos])
                     for mi in 0..methods.len() {
                         if methods[mi].dispatch is .Protocol(key) {
                             if dispatchers.lookup(key) is .Some(d) {
@@ -600,7 +601,18 @@ priv fn build_item_graph(prog: light_cljs.ir.Program, items: [(light_cljs.ir.Exp
                         }
                     }
                 }
-                .ExtendType { methods, .. } | .Reify { methods, .. } => {
+                .ExtendType(etid) => {
+                    let methods = prog.extend_type_data(etid).methods
+                    for mi in 0..methods.len() {
+                        if methods[mi].dispatch is .Protocol(key) {
+                            if dispatchers.lookup(key) is .Some(d) {
+                                reads[pos].push(d)
+                            }
+                        }
+                    }
+                }
+                .Reify(rid) => {
+                    let methods = prog.reify_data(rid).methods
                     for mi in 0..methods.len() {
                         if methods[mi].dispatch is .Protocol(key) {
                             if dispatchers.lookup(key) is .Some(d) {
@@ -614,7 +626,8 @@ priv fn build_item_graph(prog: light_cljs.ir.Program, items: [(light_cljs.ir.Exp
                         assigns[pos].push(g)
                     }
                 }
-                .Binding { bindings, .. } => {
+                .Binding { bindings: b_sp, .. } => {
+                    let bindings = prog.expr_pair_slice(b_sp)
                     for bi in 0..bindings.len() {
                         if global_of(prog, bindings[bi].first) is .Some(g) {
                             assigns[pos].push(g)
@@ -624,7 +637,7 @@ priv fn build_item_graph(prog: light_cljs.ir.Program, items: [(light_cljs.ir.Exp
                 .Loadable { target, .. } => sites[pos].push((id, target))
                 _ => ()
             }
-            light_cljs.ir.push_children(kind, mut pending)
+            light_cljs.ir.push_children(prog, kind, mut pending)
         }
         sort_dedup_globals(mut reads[pos])
         sort_dedup_globals(mut defines[pos])
@@ -825,7 +838,8 @@ pub fn plan_with(
             .None => fns
         }
         match emitted.exprs[fid.index].kind {
-            .Do(body) => {
+            .Do(body_sp) => {
+                let body = emitted.expr_slice(body_sp)
                 let bi = body.len()
                 while bi > 0 {
                     bi -= 1
@@ -891,8 +905,8 @@ pub fn plan_with(
         let id = forms[pos].0
         let flag_mov = id.index < movable_flags.len() && movable_flags[id.index]
         let kind_mov = match emitted.exprs[id.index].kind {
-            .DefProtocol { .. } => true
-            .DefType { layout, .. } => layout.view().body.is_none()
+            .DefProtocol(_) => true
+            .DefType(dtid) => emitted.def_type_data(dtid).layout.view().body.is_none()
             _ => false
         }
         let defs = graph.defines[pos].view_of()

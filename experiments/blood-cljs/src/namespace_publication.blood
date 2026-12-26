@@ -320,6 +320,17 @@ priv fn empty_shared_prefix(
 ) -> light_cljs.program_fragment.SharedPrefix {
     light_cljs.program_fragment.SharedPrefix {
         exprs: shared_exprs
+        extra_exprs: 0
+        extra_local_inits: 0
+        extra_expr_pairs: 0
+        extra_strs: 0
+        extra_fns: 0
+        extra_tries: 0
+        extra_js_templates: 0
+        extra_def_protocols: 0
+        extra_extend_types: 0
+        extra_reifies: 0
+        extra_def_types: 0
         strings: shared_strings
         named_literals: shared_named
         locals: shared_locals
@@ -1960,7 +1971,8 @@ priv fn analyze_overlay_impl(
                                     }
                                     .Ok(rt_root) => {
                                         ns_root = if has_cljc_forms {
-                                            an_push(mut a, .Do([cljc_root, rt_root]), light_cljs.tokenizer.Span { start: 0, end: rt_source.len() }, ctx)
+                                            let do_sp = an_push_expr2(mut a, cljc_root, rt_root)
+                                            an_push(mut a, .Do(do_sp), light_cljs.tokenizer.Span { start: 0, end: rt_source.len() }, ctx)
                                         } else {
                                             rt_root
                                         }
@@ -2296,6 +2308,17 @@ pub fn NamespaceJob.analyze_overlay_with_host_io_scratch_gs(
 priv struct FastDeltaRemap {
     expr_shared: u64
     expr_start: u64
+    ee_base: u32
+    li_base: u32
+    ep_base: u32
+    es_base: u32
+    fn_base: u32
+    try_base: u32
+    jt_base: u32
+    dp_base: u32
+    et_base: u32
+    re_base: u32
+    dt_base: u32
     local_shared: u64
     local_start: u64
     recur_shared: u64
@@ -2320,6 +2343,7 @@ priv struct FastDeltaRemap {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn fdr_expr(r: FastDeltaRemap, id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
     if id.index >= r.expr_shared {
         light_cljs.ir.ExprId { index: r.expr_start + (id.index - r.expr_shared) }
@@ -2331,11 +2355,31 @@ priv fn fdr_expr(r: FastDeltaRemap, id: light_cljs.ir.ExprId) -> light_cljs.ir.E
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn fdr_opt_expr(r: FastDeltaRemap, id: Option<light_cljs.ir.ExprId>) -> Option<light_cljs.ir.ExprId> {
     match id { .Some(v) => .Some(fdr_expr(r, v)), .None => .None }
 }
 
 @inline(always)
+@overflow(wrap)
+priv fn fdr_opt_eid(r: FastDeltaRemap, id: light_cljs.ir.OptExprId) -> light_cljs.ir.OptExprId {
+    if id.is_some() { light_cljs.ir.OptExprId.some(fdr_expr(r, light_cljs.ir.ExprId { index: id.raw.to_u64() })) } else { id }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fdr_estr(r: FastDeltaRemap, id: light_cljs.ir.ExtraStrId) -> light_cljs.ir.ExtraStrId {
+    light_cljs.ir.ExtraStrId { index: id.index + r.es_base }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fdr_opt_estr(r: FastDeltaRemap, id: light_cljs.ir.OptExtraStrId) -> light_cljs.ir.OptExtraStrId {
+    if id.is_some() { light_cljs.ir.OptExtraStrId { raw: id.raw + r.es_base } } else { id }
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn fdr_local(r: FastDeltaRemap, id: light_cljs.ir.LocalId) -> light_cljs.ir.LocalId {
     if id.index >= r.local_shared {
         light_cljs.ir.LocalId { index: r.local_start + (id.index - r.local_shared) }
@@ -2347,11 +2391,13 @@ priv fn fdr_local(r: FastDeltaRemap, id: light_cljs.ir.LocalId) -> light_cljs.ir
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn fdr_opt_local(r: FastDeltaRemap, id: Option<light_cljs.ir.LocalId>) -> Option<light_cljs.ir.LocalId> {
     match id { .Some(v) => .Some(fdr_local(r, v)), .None => .None }
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn fdr_recur(r: FastDeltaRemap, id: light_cljs.ir.RecurTargetId) -> light_cljs.ir.RecurTargetId {
     if id.index >= r.recur_shared {
         light_cljs.ir.RecurTargetId { index: r.recur_start + (id.index - r.recur_shared) }
@@ -2363,6 +2409,7 @@ priv fn fdr_recur(r: FastDeltaRemap, id: light_cljs.ir.RecurTargetId) -> light_c
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn fdr_string(r: FastDeltaRemap, id: light_cljs.ir.StringId) -> light_cljs.ir.StringId {
     if id.index >= r.string_shared {
         light_cljs.ir.StringId { index: r.string_start + (id.index - r.string_shared) }
@@ -2374,6 +2421,7 @@ priv fn fdr_string(r: FastDeltaRemap, id: light_cljs.ir.StringId) -> light_cljs.
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn fdr_named(r: FastDeltaRemap, id: light_cljs.ir.NamedLiteralId) -> light_cljs.ir.NamedLiteralId {
     if id.index >= r.named_shared {
         light_cljs.ir.NamedLiteralId { index: r.named_start + (id.index - r.named_shared) }
@@ -2385,6 +2433,7 @@ priv fn fdr_named(r: FastDeltaRemap, id: light_cljs.ir.NamedLiteralId) -> light_
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn fdr_global(r: FastDeltaRemap, id: light_cljs.ir.GlobalId) -> light_cljs.ir.GlobalId {
     if id.index >= r.first_global {
         r.globals[id.index - r.first_global]
@@ -2396,11 +2445,13 @@ priv fn fdr_global(r: FastDeltaRemap, id: light_cljs.ir.GlobalId) -> light_cljs.
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn fdr_opt_global(r: FastDeltaRemap, id: Option<light_cljs.ir.GlobalId>) -> Option<light_cljs.ir.GlobalId> {
     match id { .Some(v) => .Some(fdr_global(r, v)), .None => .None }
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn fdr_js(r: FastDeltaRemap, id: light_cljs.ir.JsGlobalId) -> light_cljs.ir.JsGlobalId {
     if id.index >= r.js_shared && !r.js.is_empty() {
         r.js[id.index - r.js_shared]
@@ -2412,27 +2463,45 @@ priv fn fdr_js(r: FastDeltaRemap, id: light_cljs.ir.JsGlobalId) -> light_cljs.ir
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn fdr_lazy(r: FastDeltaRemap, id: light_cljs.ir.LazyTargetId) -> light_cljs.ir.LazyTargetId {
     if id.index < r.lazy.len() { r.lazy[id.index] } else { id }
 }
 
-priv fn fdr_exprs(r: FastDeltaRemap, mut xs: [light_cljs.ir.ExprId]) {
-    for x in mut xs { x = fdr_expr(r, x) }
+@inline(always)
+@overflow(wrap)
+priv fn fdr_es(r: FastDeltaRemap, sp: light_cljs.ir.ExprSpan) -> light_cljs.ir.ExprSpan {
+    if sp.len == 0 || r.ee_base == 0 { sp } else { light_cljs.ir.ExprSpan { start: sp.start + r.ee_base, len: sp.len } }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fdr_ls(r: FastDeltaRemap, sp: light_cljs.ir.LocalInitSpan) -> light_cljs.ir.LocalInitSpan {
+    if sp.len == 0 || r.li_base == 0 { sp } else { light_cljs.ir.LocalInitSpan { start: sp.start + r.li_base, len: sp.len } }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fdr_ps(r: FastDeltaRemap, sp: light_cljs.ir.ExprPairSpan) -> light_cljs.ir.ExprPairSpan {
+    if sp.len == 0 || r.ep_base == 0 { sp } else { light_cljs.ir.ExprPairSpan { start: sp.start + r.ep_base, len: sp.len } }
 }
 
 priv fn fdr_locals(r: FastDeltaRemap, mut xs: [light_cljs.ir.LocalId]) {
     for x in mut xs { x = fdr_local(r, x) }
 }
 
-priv fn fdr_pairs(r: FastDeltaRemap, mut xs: [light_cljs.ir.ExprPair]) {
-    for p in mut xs {
-        p = light_cljs.ir.ExprPair { first: fdr_expr(r, p.first), second: fdr_expr(r, p.second) }
+priv fn fdr_extra_pools(
+    r: FastDeltaRemap
+    mut ee: [light_cljs.ir.ExprId]
+    mut li: [light_cljs.ir.LocalInit]
+    mut ep: [light_cljs.ir.ExprPair]
+) {
+    for x in mut ee { x = fdr_expr(r, x) }
+    for b in mut li {
+        b = light_cljs.ir.LocalInit { local: fdr_local(r, b.local), init: fdr_expr(r, b.init) }
     }
-}
-
-priv fn fdr_inits(r: FastDeltaRemap, mut xs: [light_cljs.ir.LocalInit]) {
-    for li in mut xs {
-        li = light_cljs.ir.LocalInit { local: fdr_local(r, li.local), init: fdr_expr(r, li.init) }
+    for p in mut ep {
+        p = light_cljs.ir.ExprPair { first: fdr_expr(r, p.first), second: fdr_expr(r, p.second) }
     }
 }
 
@@ -2456,6 +2525,56 @@ priv fn fdr_dispatch_methods(r: FastDeltaRemap, mut ms: [light_cljs.ir.DispatchM
     }
 }
 
+priv fn fdr_complex_pools(
+    r: FastDeltaRemap
+    mut fns: [light_cljs.ir.FnData]
+    mut tries: [light_cljs.ir.TryData]
+    mut jts: [light_cljs.ir.JsTemplateData]
+    mut dps: [light_cljs.ir.DefProtocolData]
+    mut ets: [light_cljs.ir.ExtendTypeData]
+    mut res: [light_cljs.ir.ReifyData]
+    mut dts: [light_cljs.ir.DefTypeData]
+) {
+    for d in mut fns {
+        d.name = fdr_opt_local(r, d.name)
+        fdr_methods(r, mut d.methods)
+    }
+    for d in mut tries {
+        d.body = fdr_expr(r, d.body)
+        for c in mut d.catches {
+            c = light_cljs.ir.CatchClause { class: fdr_opt_expr(r, c.class), binding: fdr_local(r, c.binding), body: fdr_expr(r, c.body) }
+        }
+        d.finally_expr = fdr_opt_expr(r, d.finally_expr)
+    }
+    for d in mut jts {
+        d.args = fdr_es(r, d.args)
+    }
+    for d in mut dps {
+        d.global = fdr_global(r, d.global)
+        for pm in mut d.methods { pm.global = fdr_global(r, pm.global) }
+    }
+    for d in mut ets {
+        d.target = fdr_expr(r, d.target)
+        fdr_dispatch_methods(r, mut d.methods)
+    }
+    for d in mut res {
+        d.metadata = fdr_opt_expr(r, d.metadata)
+        fdr_locals(r, mut d.captures)
+        fdr_dispatch_methods(r, mut d.methods)
+    }
+    for d in mut dts {
+        d.global = fdr_global(r, d.global)
+        fdr_dispatch_methods(r, mut d.methods)
+        let lv = std.Box.take(mut d.layout)
+        lv.constructor = fdr_opt_global(r, lv.constructor)
+        lv.body = fdr_opt_expr(r, lv.body)
+        lv.masks = fdr_opt_expr(r, lv.masks)
+        lv.map_constructor = fdr_opt_global(r, lv.map_constructor)
+        d.layout = std.Box.new(move lv)
+    }
+}
+
+@overflow(wrap)
 priv fn fdr_expr_kind(r: FastDeltaRemap, mut kind: light_cljs.ir.ExprKind) {
     match kind {
         .Nil | .Bool(_) | .Number(_) | .JsArguments | .LoadableType | .CoreFn(_) => ()
@@ -2477,9 +2596,8 @@ priv fn fdr_expr_kind(r: FastDeltaRemap, mut kind: light_cljs.ir.ExprKind) {
         .ThisAs { binding, body } => {
             kind = .ThisAs { binding: fdr_local(r, binding), body: fdr_expr(r, body) }
         }
-        .QualifiedMethod { .. } => {
-            let .QualifiedMethod { class, method } = std.mem.replace(mut kind, .Nil) else { return }
-            kind = .QualifiedMethod { class: fdr_expr(r, class), method: move method }
+        .QualifiedMethod { class, method } => {
+            kind = .QualifiedMethod { class: fdr_expr(r, class), method: fdr_opt_estr(r, method) }
         }
         .CopyArguments(id) => { kind = .CopyArguments(fdr_expr(r, id)) }
         .WithOutStr(id) => { kind = .WithOutStr(fdr_expr(r, id)) }
@@ -2488,9 +2606,8 @@ priv fn fdr_expr_kind(r: FastDeltaRemap, mut kind: light_cljs.ir.ExprKind) {
         .BooleanHint(id) => { kind = .BooleanHint(fdr_expr(r, id)) }
         .Throw(id) => { kind = .Throw(fdr_expr(r, id)) }
         .Await(id) => { kind = .Await(fdr_expr(r, id)) }
-        .Property { .. } => {
-            let .Property { receiver, property } = std.mem.replace(mut kind, .Nil) else { return }
-            kind = .Property { receiver: fdr_expr(r, receiver), property: move property }
+        .Property { receiver, property } => {
+            kind = .Property { receiver: fdr_expr(r, receiver), property: fdr_estr(r, property) }
         }
         .WithMeta { value, metadata } => {
             kind = .WithMeta { value: fdr_expr(r, value), metadata: fdr_expr(r, metadata) }
@@ -2500,18 +2617,17 @@ priv fn fdr_expr_kind(r: FastDeltaRemap, mut kind: light_cljs.ir.ExprKind) {
                 definition
                 value: fdr_expr(r, value)
                 symbol: fdr_named(r, symbol)
-                metadata: fdr_opt_expr(r, metadata)
+                metadata: fdr_opt_eid(r, metadata)
             }
         }
         .JsDelete { receiver, key } => {
             kind = .JsDelete { receiver: fdr_expr(r, receiver), key: fdr_expr(r, key) }
         }
-        .ProtocolPredicate { .. } => {
-            let .ProtocolPredicate { protocol, value, key, direct } = std.mem.replace(mut kind, .Nil) else { return }
+        .ProtocolPredicate { protocol, value, key, direct } => {
             kind = .ProtocolPredicate {
                 protocol: fdr_expr(r, protocol)
                 value: fdr_expr(r, value)
-                key: move key
+                key: fdr_estr(r, key)
                 direct
             }
         }
@@ -2524,183 +2640,87 @@ priv fn fdr_expr_kind(r: FastDeltaRemap, mut kind: light_cljs.ir.ExprKind) {
         .InstanceOf { class, value } => {
             kind = .InstanceOf { class: fdr_expr(r, class), value: fdr_expr(r, value) }
         }
-        .DefProtocol { .. } => {
-            let .DefProtocol { global, methods, via_metadata } = std.mem.replace(mut kind, .Nil) else { return }
-            for pm in mut methods { pm.global = fdr_global(r, pm.global) }
-            kind = .DefProtocol { global: fdr_global(r, global), methods: move methods, via_metadata }
+        .DefProtocol(id) => {
+            kind = .DefProtocol(light_cljs.ir.DefProtocolDataId { index: id.index + r.dp_base })
         }
-        .ReaderLiteral { .. } => {
-            let .ReaderLiteral { kind: rkind, items, quoted } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut items)
-            kind = .ReaderLiteral { kind: rkind, items: move items, quoted }
+        .ReaderLiteral { kind: rkind, items, quoted } => {
+            kind = .ReaderLiteral { kind: rkind, items: fdr_es(r, items), quoted }
         }
-        .List(_) => {
-            let .List(items) = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut items)
-            kind = .List(move items)
+        .List(items) => { kind = .List(fdr_es(r, items)) }
+        .Vector(items) => { kind = .Vector(fdr_es(r, items)) }
+        .Map(items) => { kind = .Map(fdr_es(r, items)) }
+        .Set(items) => { kind = .Set(fdr_es(r, items)) }
+        .LiteralMap(items) => { kind = .LiteralMap(fdr_es(r, items)) }
+        .LiteralSet(items) => { kind = .LiteralSet(fdr_es(r, items)) }
+        .Do(items) => { kind = .Do(fdr_es(r, items)) }
+        .JsTemplate(id) => {
+            kind = .JsTemplate(light_cljs.ir.JsTemplateDataId { index: id.index + r.jt_base })
         }
-        .Vector(_) => {
-            let .Vector(items) = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut items)
-            kind = .Vector(move items)
+        .Recur { target, args } => {
+            kind = .Recur { target: fdr_recur(r, target), args: fdr_es(r, args) }
         }
-        .Map(_) => {
-            let .Map(items) = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut items)
-            kind = .Map(move items)
+        .JsIndex { receiver, indices } => {
+            kind = .JsIndex { receiver: fdr_expr(r, receiver), indices: fdr_es(r, indices) }
         }
-        .Set(_) => {
-            let .Set(items) = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut items)
-            kind = .Set(move items)
+        .MethodCall { receiver, args, method } => {
+            kind = .MethodCall { receiver: fdr_expr(r, receiver), args: fdr_es(r, args), method: fdr_estr(r, method) }
         }
-        .LiteralMap(_) => {
-            let .LiteralMap(items) = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut items)
-            kind = .LiteralMap(move items)
+        .Construct { callee, args } => {
+            kind = .Construct { callee: fdr_expr(r, callee), args: fdr_es(r, args) }
         }
-        .LiteralSet(_) => {
-            let .LiteralSet(items) = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut items)
-            kind = .LiteralSet(move items)
+        .Call { callee, args } => {
+            kind = .Call { callee: fdr_expr(r, callee), args: fdr_es(r, args) }
         }
-        .Do(_) => {
-            let .Do(items) = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut items)
-            kind = .Do(move items)
-        }
-        .JsTemplate { .. } => {
-            let .JsTemplate { segments, args } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut args)
-            kind = .JsTemplate { segments: move segments, args: move args }
-        }
-        .Recur { .. } => {
-            let .Recur { target, args } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut args)
-            kind = .Recur { target: fdr_recur(r, target), args: move args }
-        }
-        .JsIndex { .. } => {
-            let .JsIndex { receiver, indices } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut indices)
-            kind = .JsIndex { receiver: fdr_expr(r, receiver), indices: move indices }
-        }
-        .MethodCall { .. } => {
-            let .MethodCall { receiver, method, args } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut args)
-            kind = .MethodCall { receiver: fdr_expr(r, receiver), method: move method, args: move args }
-        }
-        .Construct { .. } => {
-            let .Construct { callee, args } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut args)
-            kind = .Construct { callee: fdr_expr(r, callee), args: move args }
-        }
-        .Call { .. } => {
-            let .Call { callee, args } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_exprs(r, mut args)
-            kind = .Call { callee: fdr_expr(r, callee), args: move args }
-        }
-        .Assert { .. } => {
-            let .Assert { test_expr, message, form } = std.mem.replace(mut kind, .Nil) else { return }
+        .Assert { test_expr, form, message } => {
             kind = .Assert {
                 test_expr: fdr_expr(r, test_expr)
-                message: fdr_opt_expr(r, message)
                 form: fdr_string(r, form)
+                message: fdr_opt_eid(r, message)
             }
         }
-        .Def { .. } => {
-            let .Def { global, init, test_expr, once } = std.mem.replace(mut kind, .Nil) else { return }
+        .Def { global, init, test_expr, once } => {
             kind = .Def {
                 global: fdr_global(r, global)
-                init: fdr_opt_expr(r, init)
-                test_expr: fdr_opt_expr(r, test_expr)
+                init: fdr_opt_eid(r, init)
+                test_expr: fdr_opt_eid(r, test_expr)
                 once
             }
         }
-        .Binding { .. } => {
-            let .Binding { bindings, body } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_pairs(r, mut bindings)
-            kind = .Binding { bindings: move bindings, body: fdr_expr(r, body) }
+        .Binding { bindings, body } => {
+            kind = .Binding { bindings: fdr_ps(r, bindings), body: fdr_expr(r, body) }
         }
-        .Let { .. } => {
-            let .Let { bindings, body } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_inits(r, mut bindings)
-            kind = .Let { bindings: move bindings, body: fdr_expr(r, body) }
+        .Let { bindings, body } => {
+            kind = .Let { bindings: fdr_ls(r, bindings), body: fdr_expr(r, body) }
         }
-        .LetFn { .. } => {
-            let .LetFn { bindings, body } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_inits(r, mut bindings)
-            kind = .LetFn { bindings: move bindings, body: fdr_expr(r, body) }
+        .LetFn { bindings, body } => {
+            kind = .LetFn { bindings: fdr_ls(r, bindings), body: fdr_expr(r, body) }
         }
-        .Loop { .. } => {
-            let .Loop { target, bindings, body } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_inits(r, mut bindings)
-            kind = .Loop { target: fdr_recur(r, target), bindings: move bindings, body: fdr_expr(r, body) }
+        .Loop { target, bindings, body } => {
+            kind = .Loop { target: fdr_recur(r, target), bindings: fdr_ls(r, bindings), body: fdr_expr(r, body) }
         }
-        .Try { .. } => {
-            let .Try { body, catches, finally_expr } = std.mem.replace(mut kind, .Nil) else { return }
-            for c in mut catches {
-                c = light_cljs.ir.CatchClause {
-                    class: fdr_opt_expr(r, c.class)
-                    binding: fdr_local(r, c.binding)
-                    body: fdr_expr(r, c.body)
-                }
-            }
-            kind = .Try {
-                body: fdr_expr(r, body)
-                catches: move catches
-                finally_expr: fdr_opt_expr(r, finally_expr)
-            }
+        .Try(id) => {
+            kind = .Try(light_cljs.ir.TryDataId { index: id.index + r.try_base })
         }
-        .Case { .. } => {
-            let .Case { strict, keyword_tests, test_expr, branches, default_branch } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_pairs(r, mut branches)
+        .Case { test_expr, branches, default_branch, strict, keyword_tests } => {
             kind = .Case {
+                test_expr: fdr_expr(r, test_expr)
+                branches: fdr_ps(r, branches)
+                default_branch: fdr_opt_eid(r, default_branch)
                 strict
                 keyword_tests
-                test_expr: fdr_expr(r, test_expr)
-                branches: move branches
-                default_branch: fdr_opt_expr(r, default_branch)
             }
         }
-        .Fn { .. } => {
-            let .Fn { name, methods } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_methods(r, mut methods)
-            kind = .Fn { name: fdr_opt_local(r, name), methods: move methods }
+        .Fn(id) => {
+            kind = .Fn(light_cljs.ir.FnDataId { index: id.index + r.fn_base })
         }
-        .ExtendType { .. } => {
-            let .ExtendType { instance, return_target, target, methods } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_dispatch_methods(r, mut methods)
-            kind = .ExtendType {
-                instance
-                return_target
-                target: fdr_expr(r, target)
-                methods: move methods
-            }
+        .ExtendType(id) => {
+            kind = .ExtendType(light_cljs.ir.ExtendTypeDataId { index: id.index + r.et_base })
         }
-        .Reify { .. } => {
-            let .Reify { metadata, captures, methods } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_locals(r, mut captures)
-            fdr_dispatch_methods(r, mut methods)
-            kind = .Reify {
-                metadata: fdr_opt_expr(r, metadata)
-                captures: move captures
-                methods: move methods
-            }
+        .Reify(id) => {
+            kind = .Reify(light_cljs.ir.ReifyDataId { index: id.index + r.re_base })
         }
-        .DefType { .. } => {
-            let .DefType { record, global, methods, layout } = std.mem.replace(mut kind, .Nil) else { return }
-            fdr_dispatch_methods(r, mut methods)
-            let lv = std.Box.take(mut layout)
-            lv.constructor = fdr_opt_global(r, lv.constructor)
-            lv.body = fdr_opt_expr(r, lv.body)
-            lv.masks = fdr_opt_expr(r, lv.masks)
-            lv.map_constructor = fdr_opt_global(r, lv.map_constructor)
-            kind = .DefType {
-                record
-                global: fdr_global(r, global)
-                methods: move methods
-                layout: std.Box.new(move lv)
-            }
+        .DefType(id) => {
+            kind = .DefType(light_cljs.ir.DefTypeDataId { index: id.index + r.dt_base })
         }
     }
 }
@@ -2733,6 +2753,17 @@ priv fn append_delta_owned_fast(
     let r = FastDeltaRemap {
         expr_shared: shared.exprs
         expr_start: target.exprs.len()
+        ee_base: target.extra_exprs.len().to_u32()
+        li_base: target.extra_local_inits.len().to_u32()
+        ep_base: target.extra_expr_pairs.len().to_u32()
+        es_base: target.extra_strs.len().to_u32()
+        fn_base: target.extra_fns.len().to_u32()
+        try_base: target.extra_tries.len().to_u32()
+        jt_base: target.extra_js_templates.len().to_u32()
+        dp_base: target.extra_def_protocols.len().to_u32()
+        et_base: target.extra_extend_types.len().to_u32()
+        re_base: target.extra_reifies.len().to_u32()
+        dt_base: target.extra_def_types.len().to_u32()
         local_shared: shared.locals
         local_start: target.locals.len()
         recur_shared: shared.recur_targets
@@ -2915,7 +2946,7 @@ priv fn append_delta_owned_fast(
     let g_identity = for gi in 0..r.globals.len() {
         if r.globals[gi].index != r.first_global + gi { break false }
     } else { true }
-    let is_identity = !r.top_shift_active
+    let refs_identity = !r.top_shift_active
         && r.expr_start == r.expr_shared
         && r.local_start == r.local_shared
         && r.recur_start == r.recur_shared
@@ -2924,12 +2955,48 @@ priv fn append_delta_owned_fast(
         && r.js.is_empty()
         && r.lazy.is_empty()
         && g_identity
+    if !refs_identity {
+        fdr_extra_pools(
+            r,
+            mut fragment.extra_exprs.items.slice_mut(0, fragment.extra_exprs.len()),
+            mut fragment.extra_local_inits.items.slice_mut(0, fragment.extra_local_inits.len()),
+            mut fragment.extra_expr_pairs.items.slice_mut(0, fragment.extra_expr_pairs.len())
+        )
+    }
+    if !refs_identity || r.ee_base != 0 {
+        fdr_complex_pools(
+            r,
+            mut fragment.extra_fns.items.slice_mut(0, fragment.extra_fns.len()),
+            mut fragment.extra_tries.items.slice_mut(0, fragment.extra_tries.len()),
+            mut fragment.extra_js_templates.items.slice_mut(0, fragment.extra_js_templates.len()),
+            mut fragment.extra_def_protocols.items.slice_mut(0, fragment.extra_def_protocols.len()),
+            mut fragment.extra_extend_types.items.slice_mut(0, fragment.extra_extend_types.len()),
+            mut fragment.extra_reifies.items.slice_mut(0, fragment.extra_reifies.len()),
+            mut fragment.extra_def_types.items.slice_mut(0, fragment.extra_def_types.len())
+        )
+    }
+    let is_identity = refs_identity
+        && r.ee_base == 0 && r.li_base == 0 && r.ep_base == 0
+        && r.es_base == 0 && r.fn_base == 0 && r.try_base == 0
+        && r.jt_base == 0 && r.dp_base == 0 && r.et_base == 0
+        && r.re_base == 0 && r.dt_base == 0
     if !is_identity {
         for ex in mut fragment.exprs {
             fdr_expr_kind(r, mut ex.kind)
         }
     }
     let frag_root = fragment.root
+    if !fragment.extra_exprs.is_empty() { std.Vec.append_move(mut target.extra_exprs, move fragment.extra_exprs) }
+    if !fragment.extra_local_inits.is_empty() { std.Vec.append_move(mut target.extra_local_inits, move fragment.extra_local_inits) }
+    if !fragment.extra_expr_pairs.is_empty() { std.Vec.append_move(mut target.extra_expr_pairs, move fragment.extra_expr_pairs) }
+    if !fragment.extra_strs.is_empty() { std.Vec.append_move(mut target.extra_strs, move fragment.extra_strs) }
+    if !fragment.extra_fns.is_empty() { std.Vec.append_move(mut target.extra_fns, move fragment.extra_fns) }
+    if !fragment.extra_tries.is_empty() { std.Vec.append_move(mut target.extra_tries, move fragment.extra_tries) }
+    if !fragment.extra_js_templates.is_empty() { std.Vec.append_move(mut target.extra_js_templates, move fragment.extra_js_templates) }
+    if !fragment.extra_def_protocols.is_empty() { std.Vec.append_move(mut target.extra_def_protocols, move fragment.extra_def_protocols) }
+    if !fragment.extra_extend_types.is_empty() { std.Vec.append_move(mut target.extra_extend_types, move fragment.extra_extend_types) }
+    if !fragment.extra_reifies.is_empty() { std.Vec.append_move(mut target.extra_reifies, move fragment.extra_reifies) }
+    if !fragment.extra_def_types.is_empty() { std.Vec.append_move(mut target.extra_def_types, move fragment.extra_def_types) }
     std.Vec.append_move(mut target.exprs, move fragment.exprs)
 
     for ci in 0..changed_globals.len() {
@@ -2961,6 +3028,17 @@ priv fn append_delta_batch_fast(
     let r = FastDeltaRemap {
         expr_shared: shared.exprs
         expr_start: target.exprs.len()
+        ee_base: target.extra_exprs.len().to_u32()
+        li_base: target.extra_local_inits.len().to_u32()
+        ep_base: target.extra_expr_pairs.len().to_u32()
+        es_base: target.extra_strs.len().to_u32()
+        fn_base: target.extra_fns.len().to_u32()
+        try_base: target.extra_tries.len().to_u32()
+        jt_base: target.extra_js_templates.len().to_u32()
+        dp_base: target.extra_def_protocols.len().to_u32()
+        et_base: target.extra_extend_types.len().to_u32()
+        re_base: target.extra_reifies.len().to_u32()
+        dt_base: target.extra_def_types.len().to_u32()
         local_shared: shared.locals
         local_start: target.locals.len()
         recur_shared: shared.recur_targets
@@ -3050,7 +3128,7 @@ priv fn append_delta_batch_fast(
     for mi in 0..mfi.len() {
         let _ = target.macro_functions.insert(fdr_expr(r, mfi[mi]))
     }
-    let is_identity = !r.top_shift_active
+    let refs_identity = !r.top_shift_active
         && r.expr_start == r.expr_shared
         && r.local_start == r.local_shared
         && r.recur_start == r.recur_shared
@@ -3059,11 +3137,47 @@ priv fn append_delta_batch_fast(
         && r.js.is_empty()
         && r.globals.is_empty()
         && r.lazy.is_empty()
+    if !refs_identity {
+        fdr_extra_pools(
+            r,
+            mut fragment.extra_exprs.items.slice_mut(0, fragment.extra_exprs.len()),
+            mut fragment.extra_local_inits.items.slice_mut(0, fragment.extra_local_inits.len()),
+            mut fragment.extra_expr_pairs.items.slice_mut(0, fragment.extra_expr_pairs.len())
+        )
+    }
+    if !refs_identity || r.ee_base != 0 {
+        fdr_complex_pools(
+            r,
+            mut fragment.extra_fns.items.slice_mut(0, fragment.extra_fns.len()),
+            mut fragment.extra_tries.items.slice_mut(0, fragment.extra_tries.len()),
+            mut fragment.extra_js_templates.items.slice_mut(0, fragment.extra_js_templates.len()),
+            mut fragment.extra_def_protocols.items.slice_mut(0, fragment.extra_def_protocols.len()),
+            mut fragment.extra_extend_types.items.slice_mut(0, fragment.extra_extend_types.len()),
+            mut fragment.extra_reifies.items.slice_mut(0, fragment.extra_reifies.len()),
+            mut fragment.extra_def_types.items.slice_mut(0, fragment.extra_def_types.len())
+        )
+    }
+    let is_identity = refs_identity
+        && r.ee_base == 0 && r.li_base == 0 && r.ep_base == 0
+        && r.es_base == 0 && r.fn_base == 0 && r.try_base == 0
+        && r.jt_base == 0 && r.dp_base == 0 && r.et_base == 0
+        && r.re_base == 0 && r.dt_base == 0
     if !is_identity {
         for ex in mut fragment.exprs {
             fdr_expr_kind(r, mut ex.kind)
         }
     }
+    if !fragment.extra_exprs.is_empty() { std.Vec.append_move(mut target.extra_exprs, move fragment.extra_exprs) }
+    if !fragment.extra_local_inits.is_empty() { std.Vec.append_move(mut target.extra_local_inits, move fragment.extra_local_inits) }
+    if !fragment.extra_expr_pairs.is_empty() { std.Vec.append_move(mut target.extra_expr_pairs, move fragment.extra_expr_pairs) }
+    if !fragment.extra_strs.is_empty() { std.Vec.append_move(mut target.extra_strs, move fragment.extra_strs) }
+    if !fragment.extra_fns.is_empty() { std.Vec.append_move(mut target.extra_fns, move fragment.extra_fns) }
+    if !fragment.extra_tries.is_empty() { std.Vec.append_move(mut target.extra_tries, move fragment.extra_tries) }
+    if !fragment.extra_js_templates.is_empty() { std.Vec.append_move(mut target.extra_js_templates, move fragment.extra_js_templates) }
+    if !fragment.extra_def_protocols.is_empty() { std.Vec.append_move(mut target.extra_def_protocols, move fragment.extra_def_protocols) }
+    if !fragment.extra_extend_types.is_empty() { std.Vec.append_move(mut target.extra_extend_types, move fragment.extra_extend_types) }
+    if !fragment.extra_reifies.is_empty() { std.Vec.append_move(mut target.extra_reifies, move fragment.extra_reifies) }
+    if !fragment.extra_def_types.is_empty() { std.Vec.append_move(mut target.extra_def_types, move fragment.extra_def_types) }
     std.Vec.append_move(mut target.exprs, move fragment.exprs)
 }
 
@@ -3091,18 +3205,227 @@ pub struct PreCompiledMacroProvider {
     pub observations: light_cljs.dependency_manifest.ObservationLog
 }
 
+priv fn copy_expr_spans_into_out(
+    kind: light_cljs.ir.ExprKind
+    shared: light_cljs.program_fragment.SharedPrefix
+    mut full: light_cljs.ir.Program
+    mut dst_ee: Vec<light_cljs.ir.ExprId>
+    mut dst_li: Vec<light_cljs.ir.LocalInit>
+    mut dst_ep: Vec<light_cljs.ir.ExprPair>
+    mut out: light_cljs.ir.Program
+) -> light_cljs.ir.ExprKind {
+    match kind {
+        .ReaderLiteral { kind: lk, items, quoted } => {
+            let s = items.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + items.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .ReaderLiteral { kind: lk, items: light_cljs.ir.ExprSpan { start: ns, len: items.len }, quoted }
+        }
+        .List(items) => {
+            let s = items.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + items.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .List(light_cljs.ir.ExprSpan { start: ns, len: items.len })
+        }
+        .Vector(items) => {
+            let s = items.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + items.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .Vector(light_cljs.ir.ExprSpan { start: ns, len: items.len })
+        }
+        .Map(items) => {
+            let s = items.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + items.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .Map(light_cljs.ir.ExprSpan { start: ns, len: items.len })
+        }
+        .Set(items) => {
+            let s = items.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + items.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .Set(light_cljs.ir.ExprSpan { start: ns, len: items.len })
+        }
+        .LiteralMap(items) => {
+            let s = items.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + items.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .LiteralMap(light_cljs.ir.ExprSpan { start: ns, len: items.len })
+        }
+        .LiteralSet(items) => {
+            let s = items.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + items.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .LiteralSet(light_cljs.ir.ExprSpan { start: ns, len: items.len })
+        }
+        .JsTemplate(tid) => {
+            let idx = tid.index.to_u64()
+            let s = full.extra_js_templates[idx].args.start.to_u64()
+            let alen = full.extra_js_templates[idx].args.len
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + alen.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            let segs: Vec<str> = if idx >= shared.extra_js_templates {
+                std.mem.take(mut full.extra_js_templates[idx].segments)
+            } else {
+                let src = full.extra_js_templates[idx].segments
+                let cp: Vec<str> = Vec.with_capacity(src.len())
+                for si in 0..src.len() { cp.push(src[si].clone()) }
+                move cp
+            }
+            .JsTemplate(out.push_js_template_data(light_cljs.ir.JsTemplateData { segments: move segs, args: light_cljs.ir.ExprSpan { start: ns, len: alen } }))
+        }
+        .JsIndex { receiver, indices } => {
+            let s = indices.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + indices.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .JsIndex { receiver, indices: light_cljs.ir.ExprSpan { start: ns, len: indices.len } }
+        }
+        .Construct { callee, args } => {
+            let s = args.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + args.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .Construct { callee, args: light_cljs.ir.ExprSpan { start: ns, len: args.len } }
+        }
+        .Binding { bindings, body } => {
+            let s = bindings.start.to_u64()
+            let ns = dst_ep.len().to_u32()
+            for k in s..(s + bindings.len.to_u64()) { dst_ep.push(full.extra_expr_pairs[k]) }
+            .Binding { bindings: light_cljs.ir.ExprPairSpan { start: ns, len: bindings.len }, body }
+        }
+        .MethodCall { receiver, args, method } => {
+            let s = args.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + args.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .MethodCall { receiver, args: light_cljs.ir.ExprSpan { start: ns, len: args.len }, method: out.push_extra_str(full.extra_strs[method.index.to_u64()].clone()) }
+        }
+        .Property { receiver, property } => {
+            .Property { receiver, property: out.push_extra_str(full.extra_strs[property.index.to_u64()].clone()) }
+        }
+        .QualifiedMethod { class, method } => {
+            let m: Option<str> = if method.is_some() { .Some(full.extra_strs[method.raw.to_u64()].clone()) } else { .None }
+            .QualifiedMethod { class, method: out.push_opt_extra_str(move m) }
+        }
+        .ProtocolPredicate { protocol, value, key, direct } => {
+            .ProtocolPredicate { protocol, value, key: out.push_extra_str(full.extra_strs[key.index.to_u64()].clone()), direct }
+        }
+        .Fn(id) => {
+            let idx = id.index.to_u64()
+            let d = if idx >= shared.extra_fns {
+                std.mem.replace(mut full.extra_fns[idx], light_cljs.ir.FnData { name: .None, methods: [] })
+            } else {
+                light_cljs.program_fragment.clone_fn_data(full.extra_fns[idx])
+            }
+            .Fn(out.push_fn_data(move d))
+        }
+        .Try(id) => {
+            let idx = id.index.to_u64()
+            let d = if idx >= shared.extra_tries {
+                std.mem.replace(mut full.extra_tries[idx], light_cljs.ir.TryData { body: light_cljs.ir.ExprId { index: 0 }, catches: [], finally_expr: .None })
+            } else {
+                light_cljs.program_fragment.clone_try_data(full.extra_tries[idx])
+            }
+            .Try(out.push_try_data(move d))
+        }
+        .DefProtocol(id) => {
+            let idx = id.index.to_u64()
+            let d = if idx >= shared.extra_def_protocols {
+                std.mem.replace(mut full.extra_def_protocols[idx], light_cljs.ir.DefProtocolData { global: light_cljs.ir.GlobalId { index: 0 }, methods: [], via_metadata: false })
+            } else {
+                light_cljs.program_fragment.clone_def_protocol_data(full.extra_def_protocols[idx])
+            }
+            .DefProtocol(out.push_def_protocol_data(move d))
+        }
+        .ExtendType(id) => {
+            let idx = id.index.to_u64()
+            let d = if idx >= shared.extra_extend_types {
+                std.mem.replace(mut full.extra_extend_types[idx], light_cljs.ir.ExtendTypeData { instance: false, return_target: false, target: light_cljs.ir.ExprId { index: 0 }, methods: [] })
+            } else {
+                light_cljs.program_fragment.clone_extend_type_data(full.extra_extend_types[idx])
+            }
+            .ExtendType(out.push_extend_type_data(move d))
+        }
+        .Reify(id) => {
+            let idx = id.index.to_u64()
+            let d = if idx >= shared.extra_reifies {
+                std.mem.replace(mut full.extra_reifies[idx], light_cljs.ir.ReifyData { metadata: .None, captures: [], methods: [] })
+            } else {
+                light_cljs.program_fragment.clone_reify_data(full.extra_reifies[idx])
+            }
+            .Reify(out.push_reify_data(move d))
+        }
+        .DefType(id) => {
+            let idx = id.index.to_u64()
+            let d = if idx >= shared.extra_def_types {
+                let empty_lay = light_cljs.ir.TypeLayout { constructor: .None, body: .None, masks: .None, map_constructor: .None, fields: [], mutable: false }
+                std.mem.replace(mut full.extra_def_types[idx], light_cljs.ir.DefTypeData { record: false, global: light_cljs.ir.GlobalId { index: 0 }, methods: [], layout: std.Box.new(move empty_lay) })
+            } else {
+                light_cljs.program_fragment.clone_def_type_data(full.extra_def_types[idx])
+            }
+            .DefType(out.push_def_type_data(move d))
+        }
+        .Do(items) => {
+            let s = items.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + items.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .Do(light_cljs.ir.ExprSpan { start: ns, len: items.len })
+        }
+        .Let { bindings, body } => {
+            let s = bindings.start.to_u64()
+            let ns = dst_li.len().to_u32()
+            for k in s..(s + bindings.len.to_u64()) { dst_li.push(full.extra_local_inits[k]) }
+            .Let { bindings: light_cljs.ir.LocalInitSpan { start: ns, len: bindings.len }, body }
+        }
+        .LetFn { bindings, body } => {
+            let s = bindings.start.to_u64()
+            let ns = dst_li.len().to_u32()
+            for k in s..(s + bindings.len.to_u64()) { dst_li.push(full.extra_local_inits[k]) }
+            .LetFn { bindings: light_cljs.ir.LocalInitSpan { start: ns, len: bindings.len }, body }
+        }
+        .Loop { target, bindings, body } => {
+            let s = bindings.start.to_u64()
+            let ns = dst_li.len().to_u32()
+            for k in s..(s + bindings.len.to_u64()) { dst_li.push(full.extra_local_inits[k]) }
+            .Loop { target, bindings: light_cljs.ir.LocalInitSpan { start: ns, len: bindings.len }, body }
+        }
+        .Recur { target, args } => {
+            let s = args.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + args.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .Recur { target, args: light_cljs.ir.ExprSpan { start: ns, len: args.len } }
+        }
+        .Case { test_expr, branches, default_branch, strict, keyword_tests } => {
+            let s = branches.start.to_u64()
+            let ns = dst_ep.len().to_u32()
+            for k in s..(s + branches.len.to_u64()) { dst_ep.push(full.extra_expr_pairs[k]) }
+            .Case { test_expr, branches: light_cljs.ir.ExprPairSpan { start: ns, len: branches.len }, default_branch, strict, keyword_tests }
+        }
+        .Call { callee, args } => {
+            let s = args.start.to_u64()
+            let ns = dst_ee.len().to_u32()
+            for k in s..(s + args.len.to_u64()) { dst_ee.push(full.extra_exprs[k]) }
+            .Call { callee, args: light_cljs.ir.ExprSpan { start: ns, len: args.len } }
+        }
+        other => move other
+    }
+}
+
 priv fn extract_body_delta_program(
     move full: light_cljs.ir.Program
     shared: light_cljs.program_fragment.SharedPrefix
 ) -> light_cljs.ir.Program {
     let out = light_cljs.ir.Program.new()
     if shared.exprs < full.exprs.len() {
+        let dst_ee: Vec<light_cljs.ir.ExprId> = []
+        let dst_li: Vec<light_cljs.ir.LocalInit> = []
+        let dst_ep: Vec<light_cljs.ir.ExprPair> = []
         out.exprs = Vec.with_capacity(full.exprs.len() - shared.exprs)
-        let i: u64 = 0
-        std.Vec.drain_with(move full.exprs) { move e =>
-            if i >= shared.exprs { out.exprs.push(move e) }
-            i += 1
+        for i in shared.exprs..full.exprs.len() {
+            let e = full.exprs[i]
+            e.kind = copy_expr_spans_into_out(e.kind, shared, mut full, mut dst_ee, mut dst_li, mut dst_ep, mut out)
+            out.exprs.push(e)
         }
+        out.extra_exprs = move dst_ee
+        out.extra_local_inits = move dst_li
+        out.extra_expr_pairs = move dst_ep
     }
     if shared.locals < full.locals.len() {
         out.locals = Vec.with_capacity(full.locals.len() - shared.locals)
@@ -3326,6 +3649,17 @@ pub fn NamespaceAnalysis.apply_precompiled_body(
     let r = FastDeltaRemap {
         expr_shared: shared.exprs
         expr_start: na.program.exprs.len()
+        ee_base: na.program.extra_exprs.len().to_u32()
+        li_base: na.program.extra_local_inits.len().to_u32()
+        ep_base: na.program.extra_expr_pairs.len().to_u32()
+        es_base: na.program.extra_strs.len().to_u32()
+        fn_base: na.program.extra_fns.len().to_u32()
+        try_base: na.program.extra_tries.len().to_u32()
+        jt_base: na.program.extra_js_templates.len().to_u32()
+        dp_base: na.program.extra_def_protocols.len().to_u32()
+        et_base: na.program.extra_extend_types.len().to_u32()
+        re_base: na.program.extra_reifies.len().to_u32()
+        dt_base: na.program.extra_def_types.len().to_u32()
         local_shared: shared.locals
         local_start: na.program.locals.len()
         recur_shared: shared.recur_targets
@@ -3422,16 +3756,44 @@ pub fn NamespaceAnalysis.apply_precompiled_body(
     for mi in 0..mfi.len() {
         let _ = na.program.macro_functions.insert(fdr_expr(r, mfi[mi]))
     }
+    fdr_extra_pools(
+        r,
+        mut fragment.extra_exprs.items.slice_mut(0, fragment.extra_exprs.len()),
+        mut fragment.extra_local_inits.items.slice_mut(0, fragment.extra_local_inits.len()),
+        mut fragment.extra_expr_pairs.items.slice_mut(0, fragment.extra_expr_pairs.len())
+    )
+    fdr_complex_pools(
+        r,
+        mut fragment.extra_fns.items.slice_mut(0, fragment.extra_fns.len()),
+        mut fragment.extra_tries.items.slice_mut(0, fragment.extra_tries.len()),
+        mut fragment.extra_js_templates.items.slice_mut(0, fragment.extra_js_templates.len()),
+        mut fragment.extra_def_protocols.items.slice_mut(0, fragment.extra_def_protocols.len()),
+        mut fragment.extra_extend_types.items.slice_mut(0, fragment.extra_extend_types.len()),
+        mut fragment.extra_reifies.items.slice_mut(0, fragment.extra_reifies.len()),
+        mut fragment.extra_def_types.items.slice_mut(0, fragment.extra_def_types.len())
+    )
     for ex in mut fragment.exprs {
         fdr_expr_kind(r, mut ex.kind)
     }
+    if !fragment.extra_exprs.is_empty() { std.Vec.append_move(mut na.program.extra_exprs, move fragment.extra_exprs) }
+    if !fragment.extra_local_inits.is_empty() { std.Vec.append_move(mut na.program.extra_local_inits, move fragment.extra_local_inits) }
+    if !fragment.extra_expr_pairs.is_empty() { std.Vec.append_move(mut na.program.extra_expr_pairs, move fragment.extra_expr_pairs) }
+    if !fragment.extra_strs.is_empty() { std.Vec.append_move(mut na.program.extra_strs, move fragment.extra_strs) }
+    if !fragment.extra_fns.is_empty() { std.Vec.append_move(mut na.program.extra_fns, move fragment.extra_fns) }
+    if !fragment.extra_tries.is_empty() { std.Vec.append_move(mut na.program.extra_tries, move fragment.extra_tries) }
+    if !fragment.extra_js_templates.is_empty() { std.Vec.append_move(mut na.program.extra_js_templates, move fragment.extra_js_templates) }
+    if !fragment.extra_def_protocols.is_empty() { std.Vec.append_move(mut na.program.extra_def_protocols, move fragment.extra_def_protocols) }
+    if !fragment.extra_extend_types.is_empty() { std.Vec.append_move(mut na.program.extra_extend_types, move fragment.extra_extend_types) }
+    if !fragment.extra_reifies.is_empty() { std.Vec.append_move(mut na.program.extra_reifies, move fragment.extra_reifies) }
+    if !fragment.extra_def_types.is_empty() { std.Vec.append_move(mut na.program.extra_def_types, move fragment.extra_def_types) }
     std.Vec.append_move(mut na.program.exprs, move fragment.exprs)
 
     for pi in 0..placeholders.len() {
         let (ph_idx, root_idx) = placeholders[pi]
         let mapped_ph = fdr_expr(r, light_cljs.ir.ExprId { index: ph_idx })
         let mapped_root = fdr_expr(r, light_cljs.ir.ExprId { index: root_idx })
-        na.program.exprs[mapped_ph.index].kind = .Do([mapped_root])
+        let sp = na.program.push_expr1(mapped_root)
+        na.program.exprs[mapped_ph.index].kind = .Do(sp)
         na.last_drained_placeholders.push((mapped_ph.index, mapped_root.index))
     }
 }
@@ -4993,15 +5355,17 @@ priv fn analyze_deferred_unit_job_impl(
                     source_index: a.source_index
                 })
                 let val_ref = an_push(mut a, .Local(local), bspan, .Value)
-                let target = an_push(mut a, .Property { receiver: val_ref, property: "cljs$$lang$$test" }, bspan, .Value)
+                let target = an_push(mut a, .Property { receiver: val_ref, property: a.program.push_extra_str("cljs$$lang$$test") }, bspan, .Value)
                 let assignment = an_push(mut a, .SetGlobal { target, value: test_expr }, bspan, .Discard)
-                let do_body = an_push(mut a, .Do([assignment, val_ref]), bspan, .Return)
-                br = an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local, init: br }], body: do_body }, bspan, .Return)
+                let do_sp = an_push_expr2(mut a, assignment, val_ref)
+                let do_body = an_push(mut a, .Do(do_sp), bspan, .Return)
+                let li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local, init: br })
+                br = an_push(mut a, .Let { bindings: li_sp, body: do_body }, bspan, .Return)
             }
             if job_is_def_init && job_is_macro {
                 let unwrapped = an_unwrap_do(a, br)
                 match a.program.exprs[an_expr_idx(a, unwrapped)].kind {
-                    .Fn { .. } => { macro_fn_expr = .Some(unwrapped) }
+                    .Fn(_) => { macro_fn_expr = .Some(unwrapped) }
                     _ => ()
                 }
             }
@@ -5424,15 +5788,17 @@ pub fn analyze_deferred_batch_with_scratch(
                         source_index: a.source_index
                     })
                     let val_ref = an_push(mut a, .Local(local), bspan, .Value)
-                    let target = an_push(mut a, .Property { receiver: val_ref, property: "cljs$$lang$$test" }, bspan, .Value)
+                    let target = an_push(mut a, .Property { receiver: val_ref, property: a.program.push_extra_str("cljs$$lang$$test") }, bspan, .Value)
                     let assignment = an_push(mut a, .SetGlobal { target, value: test_expr }, bspan, .Discard)
-                    let do_body = an_push(mut a, .Do([assignment, val_ref]), bspan, .Return)
-                    br = an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local, init: br }], body: do_body }, bspan, .Return)
+                    let do_sp = an_push_expr2(mut a, assignment, val_ref)
+                    let do_body = an_push(mut a, .Do(do_sp), bspan, .Return)
+                    let li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local, init: br })
+                    br = an_push(mut a, .Let { bindings: li_sp, body: do_body }, bspan, .Return)
                 }
                 if item_is_def_init && item_is_macro {
                     let unwrapped = an_unwrap_do(a, br)
                     match a.program.exprs[an_expr_idx(a, unwrapped)].kind {
-                        .Fn { .. } => { macro_fn_expr = .Some(unwrapped) }
+                        .Fn(_) => { macro_fn_expr = .Some(unwrapped) }
                         _ => ()
                     }
                 }
@@ -6061,7 +6427,8 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                         let mapped_root = light_cljs.ir.ExprId {
                             index: if um.root.index >= b_sh { b_es + (um.root.index - b_sh) } else { um.root.index }
                         }
-                        pn.analyzer.program.exprs[u_placeholder.index].kind = .Do([mapped_root])
+                        let ph_sp = pn.analyzer.program.push_expr1(mapped_root)
+                        pn.analyzer.program.exprs[u_placeholder.index].kind = .Do(ph_sp)
                         na.last_drained_placeholders.push((u_placeholder.index, mapped_root.index))
                         for wi in um.warn_start..um.warn_end {
                             pn.analyzer.warnings.push(batch_pubs[bpos].warnings[wi].clone())
@@ -6181,7 +6548,8 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                                 new_declared: m.new_declared
                             })
                         }
-                        pn.analyzer.program.exprs[u_placeholder.index].kind = .Do([body_root])
+                        let ph_sp = pn.analyzer.program.push_expr1(body_root)
+                        pn.analyzer.program.exprs[u_placeholder.index].kind = .Do(ph_sp)
                         na.last_drained_placeholders.push((u_placeholder.index, body_root.index))
                         for wi in 0..du_pub.warnings.len() {
                             pn.analyzer.warnings.push(du_pub.warnings[wi].clone())
@@ -6288,19 +6656,22 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                             source_index: pn.analyzer.source_index
                         })
                         let val_ref = an_push(mut pn.analyzer, .Local(local), bspan, .Value)
-                        let target = an_push(mut pn.analyzer, .Property { receiver: val_ref, property: "cljs$$lang$$test" }, bspan, .Value)
+                        let target = an_push(mut pn.analyzer, .Property { receiver: val_ref, property: pn.analyzer.program.push_extra_str("cljs$$lang$$test") }, bspan, .Value)
                         let assignment = an_push(mut pn.analyzer, .SetGlobal { target, value: test_expr }, bspan, .Discard)
-                        let do_body = an_push(mut pn.analyzer, .Do([assignment, val_ref]), bspan, .Return)
-                        body_root = an_push(mut pn.analyzer, .Let { bindings: [light_cljs.ir.LocalInit { local, init: body_root }], body: do_body }, bspan, .Return)
+                        let do_sp = an_push_expr2(mut pn.analyzer, assignment, val_ref)
+                        let do_body = an_push(mut pn.analyzer, .Do(do_sp), bspan, .Return)
+                        let li_sp = an_push_local_init1(mut pn.analyzer, light_cljs.ir.LocalInit { local, init: body_root })
+                        body_root = an_push(mut pn.analyzer, .Let { bindings: li_sp, body: do_body }, bspan, .Return)
                     }
                     if u_is_def_init && u_is_macro {
                         let unwrapped = an_unwrap_do(pn.analyzer, body_root)
                         match pn.analyzer.program.exprs[an_expr_idx(pn.analyzer, unwrapped)].kind {
-                            .Fn { .. } => { let _ = pn.analyzer.program.macro_functions.insert(unwrapped) }
+                            .Fn(_) => { let _ = pn.analyzer.program.macro_functions.insert(unwrapped) }
                             _ => ()
                         }
                     }
-                    pn.analyzer.program.exprs[an_expr_idx(pn.analyzer, u_placeholder)].kind = .Do([body_root])
+                    let ph_sp = pn.analyzer.program.push_expr1(body_root)
+                    pn.analyzer.program.exprs[an_expr_idx(pn.analyzer, u_placeholder)].kind = .Do(ph_sp)
                     na.last_drained_placeholders.push((an_expr_idx(pn.analyzer, u_placeholder), body_root.index))
                 }
                 for mi in m_pre..pn.analyzer.global_mutations.len() {

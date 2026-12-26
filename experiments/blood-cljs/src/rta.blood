@@ -269,9 +269,12 @@ priv fn str_contains_dollar(s: str) -> bool {
 
 priv fn walker_has_dollar(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> bool {
     match kind {
-        .Property { property: name, .. }
-        | .MethodCall { method: name, .. }
-        | .QualifiedMethod { method: .Some(name), .. } => str_contains_dollar(name)
+        .Property { property: name_id, .. } => str_contains_dollar(prog.extra_str(name_id))
+        .MethodCall { method: name_id, .. } => str_contains_dollar(prog.extra_str(name_id))
+        .QualifiedMethod { method: name_id, .. } => match prog.opt_extra_str(name_id) {
+            .Some(name) => str_contains_dollar(name)
+            .None => false
+        }
         .JsGlobal(global) => {
             let path = prog.js_globals[global.index].path
             for i in 0..path.len() {
@@ -279,7 +282,8 @@ priv fn walker_has_dollar(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprK
             }
             false
         }
-        .JsTemplate { segments, .. } => {
+        .JsTemplate(tid) => {
+            let segments = prog.js_template_data(tid).segments
             for i in 0..segments.len() {
                 if str_contains_dollar(segments[i]) { return true }
             }
@@ -298,10 +302,18 @@ priv fn walker_has_dollar(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprK
 
 priv fn texts_with_dollar_collect(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind, mut out: Vec<str>) {
     match kind {
-        .Property { property: name, .. }
-        | .MethodCall { method: name, .. }
-        | .QualifiedMethod { method: .Some(name), .. } => {
-            if str_contains_dollar(name) { out.push(name.clone()) }
+        .Property { property: name_id, .. } => {
+            let name = prog.extra_str(name_id)
+            if str_contains_dollar(name) { out.push(name.to_owned()) }
+        }
+        .MethodCall { method: name_id, .. } => {
+            let name = prog.extra_str(name_id)
+            if str_contains_dollar(name) { out.push(name.to_owned()) }
+        }
+        .QualifiedMethod { method: name_id, .. } => {
+            if prog.opt_extra_str(name_id) is .Some(name) {
+                if str_contains_dollar(name) { out.push(name.to_owned()) }
+            }
         }
         .JsGlobal(global) => {
             let path = prog.js_globals[global.index].path
@@ -309,7 +321,8 @@ priv fn texts_with_dollar_collect(prog: light_cljs.ir.Program, kind: light_cljs.
                 if str_contains_dollar(path[i]) { out.push(path[i].clone()) }
             }
         }
-        .JsTemplate { segments, .. } => {
+        .JsTemplate(tid) => {
+            let segments = prog.js_template_data(tid).segments
             for i in 0..segments.len() {
                 if str_contains_dollar(segments[i]) { out.push(segments[i].clone()) }
             }
@@ -343,10 +356,12 @@ priv fn walker_ensure_kept(mut w: Walker, owner: light_cljs.ir.ExprId, len: u64)
 
 priv fn walker_activate(prog: light_cljs.ir.Program, mut w: Walker, entry: RtaEntry) {
     let (methods, quiet_target): ([light_cljs.ir.DispatchMethod], Option<light_cljs.ir.ExprId>) = match prog.exprs[entry.owner.index].kind {
-        .DefType { methods, .. } | .Reify { methods, .. } => (methods, .None)
-        .ExtendType { target, methods, .. } => {
-            let qt: Option<light_cljs.ir.ExprId> = if w.quiet.contains(entry.owner.index.to_u32()) { .Some(target) } else { .None }
-            (methods, qt)
+        .DefType(dtid) => (prog.def_type_data(dtid).methods, .None)
+        .Reify(rid) => (prog.reify_data(rid).methods, .None)
+        .ExtendType(etid) => {
+            let d = prog.extend_type_data(etid)
+            let qt: Option<light_cljs.ir.ExprId> = if w.quiet.contains(entry.owner.index.to_u32()) { .Some(d.target) } else { .None }
+            (d.methods, qt)
         }
         _ => return
     }
@@ -533,7 +548,7 @@ priv fn quiet_extension(prog: light_cljs.ir.Program, inf: light_cljs.inference.I
         return false
     }
     let has_ctor = match prog.exprs[definition.index].kind {
-        .DefType { layout, .. } => layout.view().constructor.is_some()
+        .DefType(dtid) => prog.def_type_data(dtid).layout.view().constructor.is_some()
         _ => false
     }
     if !has_ctor { return false }
@@ -570,14 +585,19 @@ priv fn devirtualize(
     w: Walker,
     call_id: light_cljs.ir.ExprId
 ) -> Option<(u64, str)> {
-    let .Call { callee, args } = prog.exprs[call_id.index].kind else { return .None }
+    let .Call { callee, args: args_sp } = prog.exprs[call_id.index].kind else { return .None }
+    let args = prog.expr_slice(args_sp)
     let .Global(global) = prog.exprs[callee.index].kind else { return .None }
     let .Some(method_id) = w.method_of[global.index] else { return .None }
     let facts = inf.facts()
     let .Protocol(protocol) = facts.definition(global) else { return .None }
-    let .DefProtocol { global: proto_global, methods, via_metadata } = prog.exprs[protocol.index].kind else {
+    let .DefProtocol(dpid) = prog.exprs[protocol.index].kind else {
         return .None
     }
+    let pd = prog.def_protocol_data(dpid)
+    let proto_global = pd.global
+    let methods = pd.methods
+    let via_metadata = pd.via_metadata
     if via_metadata || proto_global.index == global.index {
         return .None
     }
@@ -598,9 +618,10 @@ priv fn devirtualize(
         return .None
     }
     let .Some((definition, _)) = facts.program_type(program_type) else { return .None }
-    let .DefType { methods: implementations, .. } = prog.exprs[definition.index].kind else {
+    let .DefType(dtid) = prog.exprs[definition.index].kind else {
         return .None
     }
+    let implementations = prog.def_type_data(dtid).methods
     let implemented = for i in 0..implementations.len() {
         let dm = implementations[i]
         let key_match = match dm.dispatch {
@@ -654,8 +675,9 @@ priv fn walker_visit(
             if c == .MultiFn { w.has_multifn = true }
             return
         }
-        .DefType { record, layout, .. } => {
-            if record && layout.view().constructor.is_some() {
+        .DefType(dtid) => {
+            let d = prog.def_type_data(dtid)
+            if d.record && d.layout.view().constructor.is_some() {
                 w.has_records = true
             }
         }
@@ -667,20 +689,27 @@ priv fn walker_visit(
     }
     walker_named_slots(prog, mut w, kind)
     match kind {
-        .DefType { global, layout, methods, .. } => {
-            let lv = layout.view()
+        .DefType(dtid) => {
+            let d = prog.def_type_data(dtid)
+            let lv = d.layout.view()
             if lv.body is .Some(b) { w.pending.push(b) }
             if lv.masks is .Some(m) { w.pending.push(m) }
             if !w.discarded.contains(id.index) {
-                walker_read_global_ctx(prog, mut w, global, false)
+                walker_read_global_ctx(prog, mut w, d.global, false)
             }
-            walker_entries(prog, mut w, id, methods, .Some(global), true)
+            walker_entries(prog, mut w, id, d.methods, .Some(d.global), true)
         }
-        .Reify { metadata, methods, .. } => {
-            if metadata is .Some(m) { w.pending.push(m) }
-            walker_entries(prog, mut w, id, methods, .None, true)
+        .Reify(rid) => {
+            let d = prog.reify_data(rid)
+            if d.metadata is .Some(m) { w.pending.push(m) }
+            walker_entries(prog, mut w, id, d.methods, .None, true)
         }
-        .ExtendType { instance, return_target, target, methods } => {
+        .ExtendType(etid) => {
+            let d = prog.extend_type_data(etid)
+            let instance = d.instance
+            let return_target = d.return_target
+            let target = d.target
+            let methods = d.methods
             let all = !w.discarded.contains(id.index) && !return_target
             let program_type: Option<light_cljs.ir.GlobalId> = if !instance {
                 match prog.exprs[target.index].kind {
@@ -739,8 +768,8 @@ priv fn walker_visit(
             }
             w.pending.push(value)
         }
-        .ProtocolPredicate { protocol, value, key, direct } => {
-            if w.protocol_ids.get_cloned(key) is .Some(pid) {
+        .ProtocolPredicate { protocol, value, key: key_id, direct } => {
+            if w.protocol_ids.get_cloned(prog.extra_str(key_id)) is .Some(pid) {
                 walker_observe_ctx(prog, mut w, pid)
             }
             if !direct {
@@ -748,7 +777,8 @@ priv fn walker_visit(
             }
             w.pending.push(value)
         }
-        .Call { callee, args } => {
+        .Call { callee, args: args_sp } => {
+            let args = prog.expr_slice(args_sp)
             match devirtualize(prog, inf, w, id) {
                 .Some((method, slot)) => {
                     walker_call_ctx(prog, mut w, method)
@@ -764,10 +794,10 @@ priv fn walker_visit(
             match kind {
                 .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
                 | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments
-                | .LoadableType | .DefProtocol { .. } => ()
+                | .LoadableType | .DefProtocol(_) => ()
                 _ => {
                     children_buf.clear()
-                    light_cljs.program_fragment.push_children_fast(kind, mut children_buf)
+                    light_cljs.program_fragment.push_children_fast(prog, kind, mut children_buf)
                     for ci in 0..children_buf.len() {
                         w.pending.push(children_buf[ci])
                     }
@@ -778,11 +808,12 @@ priv fn walker_visit(
 }
 
 priv fn is_fresh_atom(prog: light_cljs.ir.Program, facts: light_cljs.program_facts.ProgramFacts, id: light_cljs.ir.ExprId, empty_map: bool) -> bool {
-    let .Call { callee, args } = prog.exprs[id.index].kind else { return false }
+    let .Call { callee, args: args_sp } = prog.exprs[id.index].kind else { return false }
+    let args = prog.expr_slice(args_sp)
     if args.len() != 1 { return false }
     if !(prog.exprs[callee.index].kind is .CoreFn(.Atom)) || facts.replaced(.Atom) { return false }
     match prog.exprs[args[0].index].kind {
-        .Map(items) | .LiteralMap(items) => empty_map && items.len() == 0
+        .Map(items) | .LiteralMap(items) => empty_map && items.len == 0
         .Nil => !empty_map
         _ => false
     }
@@ -790,7 +821,7 @@ priv fn is_fresh_atom(prog: light_cljs.ir.Program, facts: light_cljs.program_fac
 
 priv fn is_hierarchy_call(prog: light_cljs.ir.Program, facts: light_cljs.program_facts.ProgramFacts, id: light_cljs.ir.ExprId) -> Option<light_cljs.ir.ExprId> {
     let .Call { callee, args } = prog.exprs[id.index].kind else { return .None }
-    if args.len() != 0 { return .None }
+    if args.len != 0 { return .None }
     if prog.exprs[callee.index].kind is .CoreFn(.GetGlobalHierarchy) && !facts.replaced(.GetGlobalHierarchy) {
         .Some(callee)
     } else {
@@ -1016,7 +1047,7 @@ priv fn rta_post_scan_range(
                 }
             }
             .Call { callee, args } => {
-                if args.len() == 2 && live.contains(callee.index) {
+                if args.len == 2 && live.contains(callee.index) {
                     match prog.exprs[callee.index].kind {
                         .CoreFn(.Filter) => direct2_filter += 1
                         .CoreFn(.Remove) => direct2_remove += 1
@@ -1024,7 +1055,8 @@ priv fn rta_post_scan_range(
                     }
                 }
             }
-            .Construct { callee, args } => {
+            .Construct { callee, args: args_sp } => {
+                let args = prog.expr_slice(args_sp)
                 if has_multifn
                     && args.len() == 8
                     && prog.exprs[callee.index].kind is .CoreFn(.MultiFn)
@@ -1042,25 +1074,43 @@ priv fn rta_post_scan_range(
                     }
                 }
             }
-            .ExtendType { target, methods, .. } => {
+            .ExtendType(etid) => {
                 if has_multifn && multi_direct_site.is_none() {
-                    let core_tgt = prog.exprs[target.index].kind is .CoreFn(_) && live.contains(target.index)
-                    if core_tgt || has_own_multi_methods(methods) {
+                    let d = prog.extend_type_data(etid)
+                    let core_tgt = prog.exprs[d.target.index].kind is .CoreFn(_) && live.contains(d.target.index)
+                    if core_tgt || has_own_multi_methods(d.methods) {
                         multi_direct_site = .Some(site)
                     }
                 }
             }
-            .DefType { methods, .. } | .Reify { methods, .. } => {
-                if has_multifn && multi_direct_site.is_none() && has_own_multi_methods(methods) {
+            .DefType(dtid) => {
+                if has_multifn && multi_direct_site.is_none() && has_own_multi_methods(prog.def_type_data(dtid).methods) {
                     multi_direct_site = .Some(site)
                 }
             }
-            .Property { property: name, .. }
-            | .MethodCall { method: name, .. }
-            | .QualifiedMethod { method: .Some(name), .. } => {
+            .Reify(rid) => {
+                if has_multifn && multi_direct_site.is_none() && has_own_multi_methods(prog.reify_data(rid).methods) {
+                    multi_direct_site = .Some(site)
+                }
+            }
+            .Property { property: name_id, .. } => {
+                let name = prog.extra_str(name_id)
                 let (b2, s2, bm2, md2) = check_prop(name, site, has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
                 basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
                 multi_direct_site = check_cljs_text(name, site, has_records, has_loadable, has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
+            }
+            .MethodCall { method: name_id, .. } => {
+                let name = prog.extra_str(name_id)
+                let (b2, s2, bm2, md2) = check_prop(name, site, has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
+                multi_direct_site = check_cljs_text(name, site, has_records, has_loadable, has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
+            }
+            .QualifiedMethod { method: name_id, .. } => {
+                if prog.opt_extra_str(name_id) is .Some(name) {
+                    let (b2, s2, bm2, md2) = check_prop(name, site, has_multifn, basis, statics, mut member_units, blocks_multi_names, multi_direct_site)
+                    basis = b2; statics = s2; blocks_multi_names = bm2; multi_direct_site = md2
+                    multi_direct_site = check_cljs_text(name, site, has_records, has_loadable, has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
+                }
             }
             .JsGlobal(global) => {
                 let path = prog.js_globals[global.index].path
@@ -1071,7 +1121,8 @@ priv fn rta_post_scan_range(
                     multi_direct_site = check_cljs_text(name, site, has_records, has_loadable, has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
                 }
             }
-            .JsTemplate { segments, .. } => {
+            .JsTemplate(tid) => {
+                let segments = prog.js_template_data(tid).segments
                 for si in 0..segments.len() {
                     let seg = segments[si]
                     multi_direct_site = check_cljs_text(seg, site, has_records, has_loadable, has_multifn, rec_slots, markers, mut record_first, mut decl_first, mut loadable_first, multi_direct_site)
@@ -1191,9 +1242,10 @@ priv fn rta_init_tables_with_slots(
             let disc_items: Vec<u32> = []
             for ei in st..en {
                 match prog.exprs[ei].kind {
-                    .DefProtocol { .. } => def_protos.push(ei.to_u32())
-                    .DefType { .. } => def_types.push(ei.to_u32())
-                    .Do(items) => {
+                    .DefProtocol(_) => def_protos.push(ei.to_u32())
+                    .DefType(_) => def_types.push(ei.to_u32())
+                    .Do(items_sp) => {
+                        let items = prog.expr_slice(items_sp)
                         if items.len() > 1 {
                             for ii in 0..(items.len() - 1) {
                                 disc_items.push(items[ii].index.to_u32())
@@ -1210,7 +1262,10 @@ priv fn rta_init_tables_with_slots(
             let dps = init_parts[sidx].0
             for pi in 0..dps.len() {
                 let ei = dps[pi].to_u64()
-                if prog.exprs[ei].kind is .DefProtocol { global, methods, .. } {
+                if prog.exprs[ei].kind is .DefProtocol(dpid) {
+                    let d = prog.def_protocol_data(dpid)
+                    let global = d.global
+                    let methods = d.methods
                     let b = prog.globals[global.index]
                     let marker = "${b.ns}/${b.name}"
                     let next_pid = protocol_ids.len()
@@ -1242,7 +1297,10 @@ priv fn rta_init_tables_with_slots(
         }
         for ti in 0..type_indices.len() {
             let ei = type_indices[ti].to_u64()
-            if prog.exprs[ei].kind is .DefType { global, layout, .. } {
+            if prog.exprs[ei].kind is .DefType(dtid) {
+                let d = prog.def_type_data(dtid)
+                let global = d.global
+                let layout = d.layout
                 type_of[global.index] = .Some(global)
                 let lv = layout.view()
                 if lv.constructor is .Some(c) { type_of[c.index] = .Some(global) }
@@ -1255,7 +1313,10 @@ priv fn rta_init_tables_with_slots(
     } else {
         for ei in 0..e_len {
             match prog.exprs[ei].kind {
-                .DefProtocol { global, methods, .. } => {
+                .DefProtocol(dpid) => {
+                    let d = prog.def_protocol_data(dpid)
+                    let global = d.global
+                    let methods = d.methods
                     let b = prog.globals[global.index]
                     let marker = "${b.ns}/${b.name}"
                     let next_pid = protocol_ids.len()
@@ -1275,7 +1336,10 @@ priv fn rta_init_tables_with_slots(
                         slots_map.push_entry(pref_v.to_owned(), SlotTarget { method: .Some(mid), protocol: proto_id })
                     }
                 }
-                .DefType { global, layout, .. } => {
+                .DefType(dtid) => {
+                    let d = prog.def_type_data(dtid)
+                    let global = d.global
+                    let layout = d.layout
                     type_of[global.index] = .Some(global)
                     let lv = layout.view()
                     if lv.constructor is .Some(c) { type_of[c.index] = .Some(global) }
@@ -1284,7 +1348,8 @@ priv fn rta_init_tables_with_slots(
                         raw_types.push(global)
                     }
                 }
-                .Do(items) => {
+                .Do(items_sp) => {
+                    let items = prog.expr_slice(items_sp)
                     if items.len() > 1 {
                         for ii in 0..(items.len() - 1) {
                             let _ = discarded.set(items[ii].index)
@@ -1310,7 +1375,8 @@ priv fn rta_init_tables_with_slots(
 
     while discarded_dos.len() > 0 {
         let id = discarded_dos.pop() catch { std.NotFound { .. } => break }
-        if prog.exprs[id.index].kind is .Do(items) {
+        if prog.exprs[id.index].kind is .Do(items_sp) {
+            let items = prog.expr_slice(items_sp)
             if items.len() > 0 {
                 let last = items[items.len() - 1]
                 if !discarded.set(last.index) {
@@ -1465,7 +1531,8 @@ priv fn rta_post_analyze_with_slots(
         while top_level.len() > 0 {
             let id = top_level.pop() catch { std.NotFound { .. } => break }
             match prog.exprs[id.index].kind {
-                .Do(items) => {
+                .Do(items_sp) => {
+                    let items = prog.expr_slice(items_sp)
                     for ii in 0..items.len() {
                         top_level.push(items[ii])
                     }
@@ -1610,8 +1677,9 @@ pub fn analyze_with_slots(
         let sp_stack: Vec<light_cljs.ir.ExprId> = [root_id]
         while sp_stack.len() > 0 {
             let sid = sp_stack.pop() catch { std.NotFound { .. } => break }
-            if prog.exprs[sid.index].kind is .Do(items) {
+            if prog.exprs[sid.index].kind is .Do(items_sp) {
                 if !walker.live.set(sid.index) {
+                    let items = prog.expr_slice(items_sp)
                     let ii = items.len()
                     while ii > 0 {
                         ii -= 1
@@ -1653,7 +1721,7 @@ pub fn analyze_with_slots(
                         continue
                     }
                     let must_defer = match kind {
-                        .DefType { .. } | .Reify { .. } | .ExtendType { .. }
+                        .DefType(_) | .Reify(_) | .ExtendType(_)
                         | .InstanceOf { .. } | .ProtocolPredicate { .. } | .LoadableType => true
                         .CoreFn(c) => c == .MultiFn
                         .Def { .. } => idx < candidates.len() && candidates[idx]
@@ -1670,11 +1738,11 @@ pub fn analyze_with_slots(
                     let _ = local_live.set(idx)
                     match kind {
                         .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
-                        | .Local(_) | .JsArguments | .CoreFn(_) | .DefProtocol { .. } => continue
+                        | .Local(_) | .JsArguments | .CoreFn(_) | .DefProtocol(_) => continue
                         _ => ()
                     }
                     kids.clear()
-                    light_cljs.program_fragment.push_children_fast(kind, mut kids)
+                    light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
                     for ki in 0..kids.len() {
                         let cid = kids[ki]
                         if !walker.live.contains(cid.index) && !local_live.contains(cid.index) {
@@ -1833,8 +1901,8 @@ priv fn name_multimethods(mut prog: light_cljs.ir.Program, live: [bool]) {
     for i in 0..prog.exprs.len() {
         if i < live.len() && live[i] {
             if prog.exprs[i].kind is .Construct { callee, args } {
-                if args.len() > 0 && prog.exprs[callee.index].kind is .CoreFn(.MultiFn) {
-                    names.push(args[0])
+                if args.len > 0 && prog.exprs[callee.index].kind is .CoreFn(.MultiFn) {
+                    names.push(prog.expr_at(args, 0))
                 }
             }
         }
@@ -1863,8 +1931,9 @@ priv fn unbind_multimethod_tables(mut prog: light_cljs.ir.Program, live: [bool])
     let unread: Vec<light_cljs.ir.ExprId> = []
     for i in 0..prog.exprs.len() {
         if i < live.len() && live[i] {
-            if prog.exprs[i].kind is .Construct { callee, args } {
-                if args.len() == 8 && prog.exprs[callee.index].kind is .CoreFn(.MultiFn) {
+            if prog.exprs[i].kind is .Construct { callee, args: args_sp } {
+                if args_sp.len == 8 && prog.exprs[callee.index].kind is .CoreFn(.MultiFn) {
+                    let args = prog.expr_slice(args_sp)
                     for ai in 3..8 {
                         unread.push(args[ai])
                     }
@@ -1925,7 +1994,7 @@ pub fn TypeAnalysis.apply_with_slots(
                         special.push(idx.to_u32())
                     }
                 }
-                .DefType { .. } | .Reify { .. } | .ExtendType { .. } | .DefProtocol { .. } => {
+                .DefType(_) | .Reify(_) | .ExtendType(_) | .DefProtocol(_) => {
                     special.push(idx.to_u32())
                 }
                 _ => ()
@@ -1949,95 +2018,100 @@ pub fn TypeAnalysis.apply_with_slots(
             let idx = sps[i].to_u64()
             let discard = ta.discarded.contains(idx)
             match prog.exprs[idx].kind {
-                .Construct { callee, args } => {
+                .Construct { callee, args: args_sp } => {
                     if (do_name_multi || do_unbind_multi) && prog.exprs[callee.index].kind is .CoreFn(.MultiFn) {
-                        if do_name_multi && args.len() > 0 { multi_names.push(args[0]) }
-                        if do_unbind_multi && args.len() == 8 {
+                        if do_name_multi && args_sp.len > 0 { multi_names.push(prog.expr_at(args_sp, 0)) }
+                        if do_unbind_multi && args_sp.len == 8 {
+                            let args = prog.expr_slice(args_sp)
                             for ai in 3..8 { multi_unread.push(args[ai]) }
                         }
                     }
                 }
-                .DefType { .. } => {
-                    let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
-                    let .DefType { record, global, methods, layout } = prev else { continue }
-                    let lv = layout.view()
-                    let ctor = lv.constructor
-                    let body = lv.body
-                    let masks = lv.masks
-                    let map_ctor = lv.map_constructor
-                    let fields: Vec<str> = Vec.with_capacity(lv.fields.len())
-                    for fi in 0..lv.fields.len() { fields.push(lv.fields[fi].clone()) }
-                    let mutable = lv.mutable
-                    let next_record = record
-                    let next_ctor = ctor
-                    let next_map_ctor = map_ctor
-                    let next_methods: Vec<light_cljs.ir.DispatchMethod> = []
+                .DefType(dtid) => {
+                    let di = dtid.index.to_u64()
+                    let ctor = prog.extra_def_types[di].layout.view().constructor
+                    let body = prog.extra_def_types[di].layout.view().body
+                    let masks = prog.extra_def_types[di].layout.view().masks
+                    let global = prog.extra_def_types[di].global
                     if ctor.is_some() && !ta.instantiated[global.index] {
                         uninstantiated_types += 1
-                        dropped_methods += methods.len()
-                        if !ta.read[global.index] && discard && body.is_none() && masks.is_none() { continue }
-                        next_record = false
-                        next_ctor = .None
-                        next_map_ctor = .None
+                        dropped_methods += prog.extra_def_types[di].methods.len()
+                        if !ta.read[global.index] && discard && body.is_none() && masks.is_none() {
+                            prog.exprs[idx].kind = .Nil
+                            continue
+                        }
+                        prog.extra_def_types[di].record = false
+                        let lv = prog.extra_def_types[di].layout.view()
+                        let fields: Vec<str> = Vec.with_capacity(lv.fields.len())
+                        for fi in 0..lv.fields.len() { fields.push(lv.fields[fi].clone()) }
+                        let mutable = lv.mutable
+                        prog.extra_def_types[di].methods = []
+                        prog.extra_def_types[di].layout = Box.new(light_cljs.ir.TypeLayout {
+                            constructor: .None, body, masks, map_constructor: .None, fields, mutable
+                        })
                     } else {
+                        let old_m = std.mem.take(mut prog.extra_def_types[di].methods)
                         let (rm, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
-                            retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                            retain_dispatch_methods(mut old_m, ta.kept_vecs[slot.to_u64()])
                         } else {
                             let empty_k: [bool; 0] = []
-                            retain_dispatch_methods(mut methods, empty_k)
+                            retain_dispatch_methods(mut old_m, empty_k)
                         }
-                        next_methods = move rm
+                        prog.extra_def_types[di].methods = move rm
                         dropped_methods += dropped
-                        if next_map_ctor is .Some(f) {
-                            if !ta.read[f.index] { next_map_ctor = .None }
+                        let lv = prog.extra_def_types[di].layout.view()
+                        if lv.map_constructor is .Some(f) {
+                            if !ta.read[f.index] {
+                                let fields: Vec<str> = Vec.with_capacity(lv.fields.len())
+                                for fi in 0..lv.fields.len() { fields.push(lv.fields[fi].clone()) }
+                                let mutable = lv.mutable
+                                prog.extra_def_types[di].layout = Box.new(light_cljs.ir.TypeLayout {
+                                    constructor: ctor, body, masks, map_constructor: .None, fields, mutable
+                                })
+                            }
                         }
                     }
                     keep[global.index] = true
-                    let next_layout = Box.new(light_cljs.ir.TypeLayout {
-                        constructor: next_ctor, body, masks, map_constructor: next_map_ctor, fields, mutable
-                    })
-                    prog.exprs[idx].kind = .DefType {
-                        record: next_record, global, methods: move next_methods, layout: move next_layout
-                    }
                 }
-                .Reify { .. } => {
-                    let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
-                    let .Reify { metadata, captures, methods } = prev else { continue }
+                .Reify(rid) => {
+                    let ri = rid.index.to_u64()
+                    let old_m = std.mem.take(mut prog.extra_reifies[ri].methods)
                     let (next_methods, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
-                        retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                        retain_dispatch_methods(mut old_m, ta.kept_vecs[slot.to_u64()])
                     } else {
                         let empty_k: [bool; 0] = []
-                        retain_dispatch_methods(mut methods, empty_k)
+                        retain_dispatch_methods(mut old_m, empty_k)
                     }
                     dropped_methods += dropped
-                    prog.exprs[idx].kind = .Reify { metadata, captures: move captures, methods: move next_methods }
+                    prog.extra_reifies[ri].methods = move next_methods
                 }
-                .ExtendType { .. } => {
-                    let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
-                    let .ExtendType { instance, return_target, target, methods } = prev else { continue }
+                .ExtendType(etid) => {
+                    let ei = etid.index.to_u64()
+                    let old_m = std.mem.take(mut prog.extra_extend_types[ei].methods)
                     let (next_methods, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
-                        retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                        retain_dispatch_methods(mut old_m, ta.kept_vecs[slot.to_u64()])
                     } else {
                         let empty_k: [bool; 0] = []
-                        retain_dispatch_methods(mut methods, empty_k)
+                        retain_dispatch_methods(mut old_m, empty_k)
                     }
                     dropped_methods += dropped
                     if next_methods.len() == 0 && discard && ta.quiet.contains(idx.to_u32()) {
                         prog.exprs[idx].kind = .Nil
                     } else {
-                        prog.exprs[idx].kind = .ExtendType { instance, return_target, target, methods: move next_methods }
+                        prog.extra_extend_types[ei].methods = move next_methods
                     }
                 }
-                .DefProtocol { .. } => {
-                    let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
-                    let .DefProtocol { global, methods, via_metadata } = prev else { continue }
-                    let next_methods = retain_protocol_methods(mut methods, ta.dispatched)
+                .DefProtocol(dpid) => {
+                    let pi = dpid.index.to_u64()
+                    let global = prog.extra_def_protocols[pi].global
+                    let old_m = std.mem.take(mut prog.extra_def_protocols[pi].methods)
+                    let next_methods = retain_protocol_methods(mut old_m, ta.dispatched)
                     for mi in 0..next_methods.len() { keep[next_methods[mi].global.index] = true }
                     let unread = !ta.read[global.index]
                     if unread && next_methods.len() == 0 && discard {
                         prog.exprs[idx].kind = .Nil
                     } else {
-                        prog.exprs[idx].kind = .DefProtocol { global, methods: move next_methods, via_metadata }
+                        prog.extra_def_protocols[pi].methods = move next_methods
                     }
                 }
                 _ => ()
@@ -2105,103 +2179,96 @@ pub fn TypeAnalysis.apply(
             .Def { global, .. } => {
                 keep[global.index] = true
             }
-            .Construct { callee, args } => {
+            .Construct { callee, args: args_sp } => {
                 if (do_name_multi || do_unbind_multi) && prog.exprs[callee.index].kind is .CoreFn(.MultiFn) {
-                    if do_name_multi && args.len() > 0 {
-                        multi_names.push(args[0])
+                    if do_name_multi && args_sp.len > 0 {
+                        multi_names.push(prog.expr_at(args_sp, 0))
                     }
-                    if do_unbind_multi && args.len() == 8 {
+                    if do_unbind_multi && args_sp.len == 8 {
+                        let args = prog.expr_slice(args_sp)
                         for ai in 3..8 { multi_unread.push(args[ai]) }
                     }
                 }
             }
-            .DefType { .. } => {
-                let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
-                let .DefType { record, global, methods, layout } = prev else { continue }
-                let lv = layout.view()
-                let ctor = lv.constructor
-                let body = lv.body
-                let masks = lv.masks
-                let map_ctor = lv.map_constructor
-                let fields: Vec<str> = Vec.with_capacity(lv.fields.len())
-                for fi in 0..lv.fields.len() { fields.push(lv.fields[fi].clone()) }
-                let mutable = lv.mutable
-                let next_record = record
-                let next_ctor = ctor
-                let next_map_ctor = map_ctor
-                let next_methods: Vec<light_cljs.ir.DispatchMethod> = []
+            .DefType(dtid) => {
+                let di = dtid.index.to_u64()
+                let ctor = prog.extra_def_types[di].layout.view().constructor
+                let body = prog.extra_def_types[di].layout.view().body
+                let masks = prog.extra_def_types[di].layout.view().masks
+                let global = prog.extra_def_types[di].global
                 if ctor.is_some() && !ta.instantiated[global.index] {
                     uninstantiated_types += 1
-                    dropped_methods += methods.len()
+                    dropped_methods += prog.extra_def_types[di].methods.len()
                     if !ta.read[global.index] && discard && body.is_none() && masks.is_none() {
+                        prog.exprs[idx].kind = .Nil
                         continue
                     }
-                    next_record = false
-                    next_ctor = .None
-                    next_map_ctor = .None
+                    prog.extra_def_types[di].record = false
+                    let lv = prog.extra_def_types[di].layout.view()
+                    let fields: Vec<str> = Vec.with_capacity(lv.fields.len())
+                    for fi in 0..lv.fields.len() { fields.push(lv.fields[fi].clone()) }
+                    let mutable = lv.mutable
+                    prog.extra_def_types[di].methods = []
+                    prog.extra_def_types[di].layout = Box.new(light_cljs.ir.TypeLayout {
+                        constructor: .None, body, masks, map_constructor: .None, fields, mutable
+                    })
                 } else {
+                    let old_m = std.mem.take(mut prog.extra_def_types[di].methods)
                     let (rm, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
-                        retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                        retain_dispatch_methods(mut old_m, ta.kept_vecs[slot.to_u64()])
                     } else {
                         let empty_k: [bool; 0] = []
-                        retain_dispatch_methods(mut methods, empty_k)
+                        retain_dispatch_methods(mut old_m, empty_k)
                     }
-                    next_methods = move rm
+                    prog.extra_def_types[di].methods = move rm
                     dropped_methods += dropped
-                    if next_map_ctor is .Some(f) {
+                    let lv = prog.extra_def_types[di].layout.view()
+                    if lv.map_constructor is .Some(f) {
                         if !ta.read[f.index] {
-                            next_map_ctor = .None
+                            let fields: Vec<str> = Vec.with_capacity(lv.fields.len())
+                            for fi in 0..lv.fields.len() { fields.push(lv.fields[fi].clone()) }
+                            let mutable = lv.mutable
+                            prog.extra_def_types[di].layout = Box.new(light_cljs.ir.TypeLayout {
+                                constructor: ctor, body, masks, map_constructor: .None, fields, mutable
+                            })
                         }
                     }
                 }
                 keep[global.index] = true
-                let next_layout = Box.new(light_cljs.ir.TypeLayout {
-                    constructor: next_ctor,
-                    body,
-                    masks,
-                    map_constructor: next_map_ctor,
-                    fields,
-                    mutable
-                })
-                prog.exprs[idx].kind = .DefType {
-                    record: next_record,
-                    global,
-                    methods: move next_methods,
-                    layout: move next_layout
-                }
             }
-            .Reify { .. } => {
-                let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
-                let .Reify { metadata, captures, methods } = prev else { continue }
+            .Reify(rid) => {
+                let ri = rid.index.to_u64()
+                let old_m = std.mem.take(mut prog.extra_reifies[ri].methods)
                 let (next_methods, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
-                    retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                    retain_dispatch_methods(mut old_m, ta.kept_vecs[slot.to_u64()])
                 } else {
                     let empty_k: [bool; 0] = []
-                    retain_dispatch_methods(mut methods, empty_k)
+                    retain_dispatch_methods(mut old_m, empty_k)
                 }
                 dropped_methods += dropped
-                prog.exprs[idx].kind = .Reify { metadata, captures: move captures, methods: move next_methods }
+                prog.extra_reifies[ri].methods = move next_methods
             }
-            .ExtendType { .. } => {
-                let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
-                let .ExtendType { instance, return_target, target, methods } = prev else { continue }
+            .ExtendType(etid) => {
+                let ei = etid.index.to_u64()
+                let old_m = std.mem.take(mut prog.extra_extend_types[ei].methods)
                 let (next_methods, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
-                    retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                    retain_dispatch_methods(mut old_m, ta.kept_vecs[slot.to_u64()])
                 } else {
                     let empty_k: [bool; 0] = []
-                    retain_dispatch_methods(mut methods, empty_k)
+                    retain_dispatch_methods(mut old_m, empty_k)
                 }
                 dropped_methods += dropped
                 if next_methods.len() == 0 && discard && ta.quiet.contains(idx.to_u32()) {
                     prog.exprs[idx].kind = .Nil
                 } else {
-                    prog.exprs[idx].kind = .ExtendType { instance, return_target, target, methods: move next_methods }
+                    prog.extra_extend_types[ei].methods = move next_methods
                 }
             }
-            .DefProtocol { .. } => {
-                let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
-                let .DefProtocol { global, methods, via_metadata } = prev else { continue }
-                let next_methods = retain_protocol_methods(mut methods, ta.dispatched)
+            .DefProtocol(dpid) => {
+                let pi = dpid.index.to_u64()
+                let global = prog.extra_def_protocols[pi].global
+                let old_m = std.mem.take(mut prog.extra_def_protocols[pi].methods)
+                let next_methods = retain_protocol_methods(mut old_m, ta.dispatched)
                 for mi in 0..next_methods.len() {
                     keep[next_methods[mi].global.index] = true
                 }
@@ -2209,7 +2276,7 @@ pub fn TypeAnalysis.apply(
                 if unread && next_methods.len() == 0 && discard {
                     prog.exprs[idx].kind = .Nil
                 } else {
-                    prog.exprs[idx].kind = .DefProtocol { global, methods: move next_methods, via_metadata }
+                    prog.extra_def_protocols[pi].methods = move next_methods
                 }
             }
             _ => ()

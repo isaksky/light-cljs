@@ -74,45 +74,49 @@ pub struct Implementation {
 }
 
 pub fn Implementation.method_of(imp: Implementation, prog: light_cljs.ir.Program) -> Option<u64> {
-    match prog.exprs[imp.owner.index].kind {
-        .DefType { methods, .. } | .Reify { methods, .. } | .ExtendType { methods, .. } => {
-            if imp.method < methods.len() { .Some(imp.method) } else { .None }
-        }
-        _ => .None
+    let n = match prog.exprs[imp.owner.index].kind {
+        .DefType(dtid) => prog.def_type_data(dtid).methods.len()
+        .Reify(rid) => prog.reify_data(rid).methods.len()
+        .ExtendType(etid) => prog.extend_type_data(etid).methods.len()
+        _ => return .None
     }
+    if imp.method < n { .Some(imp.method) } else { .None }
 }
 
 pub fn Implementation.params_len(imp: Implementation, prog: light_cljs.ir.Program) -> u64 {
-    match prog.exprs[imp.owner.index].kind {
-        .DefType { methods, .. } | .Reify { methods, .. } | .ExtendType { methods, .. } => {
-            if imp.method < methods.len() { methods[imp.method].method.params.len() } else { 0 }
-        }
-        _ => 0
+    let methods: [light_cljs.ir.DispatchMethod] = match prog.exprs[imp.owner.index].kind {
+        .DefType(dtid) => prog.def_type_data(dtid).methods
+        .Reify(rid) => prog.reify_data(rid).methods
+        .ExtendType(etid) => prog.extend_type_data(etid).methods
+        _ => return 0
     }
+    if imp.method < methods.len() { methods[imp.method].method.params.len() } else { 0 }
 }
 
 pub fn Implementation.body_of(imp: Implementation, prog: light_cljs.ir.Program) -> Option<light_cljs.ir.ExprId> {
-    match prog.exprs[imp.owner.index].kind {
-        .DefType { methods, .. } | .Reify { methods, .. } | .ExtendType { methods, .. } => {
-            if imp.method < methods.len() { .Some(methods[imp.method].method.body) } else { .None }
-        }
-        _ => .None
+    let methods: [light_cljs.ir.DispatchMethod] = match prog.exprs[imp.owner.index].kind {
+        .DefType(dtid) => prog.def_type_data(dtid).methods
+        .Reify(rid) => prog.reify_data(rid).methods
+        .ExtendType(etid) => prog.extend_type_data(etid).methods
+        _ => return .None
     }
+    if imp.method < methods.len() { .Some(methods[imp.method].method.body) } else { .None }
 }
 
 pub fn Implementation.params_of(imp: Implementation, prog: light_cljs.ir.Program) -> Option<Vec<light_cljs.ir.LocalId>> {
-    match prog.exprs[imp.owner.index].kind {
-        .DefType { methods, .. } | .Reify { methods, .. } | .ExtendType { methods, .. } => {
-            if imp.method < methods.len() {
-                let ps = methods[imp.method].method.params
-                let out: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(ps.len())
-                for i in 0..ps.len() { out.push(ps[i]) }
-                .Some(move out)
-            } else {
-                .None
-            }
-        }
-        _ => .None
+    let methods: [light_cljs.ir.DispatchMethod] = match prog.exprs[imp.owner.index].kind {
+        .DefType(dtid) => prog.def_type_data(dtid).methods
+        .Reify(rid) => prog.reify_data(rid).methods
+        .ExtendType(etid) => prog.extend_type_data(etid).methods
+        _ => return .None
+    }
+    if imp.method < methods.len() {
+        let ps = methods[imp.method].method.params
+        let out: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(ps.len())
+        for i in 0..ps.len() { out.push(ps[i]) }
+        .Some(move out)
+    } else {
+        .None
     }
 }
 
@@ -292,9 +296,10 @@ pub fn dispatched_method(methods: [light_cljs.ir.FnMethod], arguments: u64) -> O
 }
 
 priv fn callback_index(prog: light_cljs.ir.Program, ops: [light_cljs.core_operations.Operation], call: light_cljs.ir.ExprId, argument: light_cljs.ir.ExprId) -> Option<u64> {
-    let .Call { callee, args } = prog.exprs[call.index].kind else {
+    let .Call { callee, args: args_sp } = prog.exprs[call.index].kind else {
         return .None
     }
+    let args = prog.expr_slice(args_sp)
     let .CoreFn(core) = prog.exprs[callee.index].kind else {
         return .None
     }
@@ -339,7 +344,7 @@ pub fn Scan.sole_use(s: Scan, prog: light_cljs.ir.Program, id: light_cljs.ir.Exp
         }
         match prog.exprs[parent.index].kind {
             .Do(items) => {
-                if items.len() == 1 {
+                if items.len == 1 {
                     child = parent
                 } else {
                     return .Some((parent, child))
@@ -372,36 +377,39 @@ priv fn is_discarded(prog: light_cljs.ir.Program, s_parent: [u32], id_in: light_
     while s_parent[id.index] < MULTI_PARENT {
         let parent = light_cljs.ir.ExprId { index: s_parent[id.index].to_u64() }
         let passes = match prog.exprs[parent.index].kind {
-            .Do(items) => {
+            .Do(items_sp) => {
+                let items = prog.expr_slice(items_sp)
                 if items.len() == 0 || items[items.len() - 1].index != id.index {
                     return true
                 }
                 true
             }
             .WithOutStr(_) => return true
-            .Try { body, catches, finally_expr } => {
-                if finally_expr is .Some(f) {
+            .Try(tid) => {
+                let d = prog.try_data(tid)
+                if d.finally_expr is .Some(f) {
                     if f.index == id.index { return true }
                 }
-                if body.index == id.index {
+                if d.body.index == id.index {
                     true
                 } else {
-                    for ci in 0..catches.len() {
-                        if catches[ci].body.index == id.index { break true }
+                    for ci in 0..d.catches.len() {
+                        if d.catches[ci].body.index == id.index { break true }
                     } else { false }
                 }
             }
             .Let { body, .. } | .LetFn { body, .. } | .Loop { body, .. }
             | .Binding { body, .. } | .ThisAs { body, .. } => body.index == id.index
             .If { yes, no, .. } => yes.index == id.index || no.index == id.index
-            .Case { branches, default_branch, .. } => {
-                let d_hit = match default_branch {
+            .Case { branches: branches_sp, default_branch, .. } => {
+                let d_hit = match default_branch.to_opt() {
                     .Some(d) => d.index == id.index
                     .None => false
                 }
                 if d_hit {
                     true
                 } else {
+                    let branches = prog.expr_pair_slice(branches_sp)
                     for bi in 0..branches.len() {
                         if branches[bi].second.index == id.index { break true }
                     } else { false }
@@ -489,14 +497,24 @@ priv fn build_scan_from_order(
         }
 
         match kind {
-            .Reify { captures, methods, .. } => {
-                for ci in 0..captures.len() {
-                    let loc = captures[ci].index
+            .Reify(rid) => {
+                let d = prog.reify_data(rid)
+                for ci in 0..d.captures.len() {
+                    let loc = d.captures[ci].index
                     local_escapes[loc] = true
                     if track_callbacks {
                         local_values_escape[loc] = true
                     }
                 }
+                for mi in 0..d.methods.len() {
+                    let caps = d.methods[mi].method.captures
+                    for ci in 0..caps.len() {
+                        object_captures[caps[ci].index] = true
+                    }
+                }
+            }
+            .DefType(dtid) => {
+                let methods = prog.def_type_data(dtid).methods
                 for mi in 0..methods.len() {
                     let caps = methods[mi].method.captures
                     for ci in 0..caps.len() {
@@ -504,7 +522,8 @@ priv fn build_scan_from_order(
                     }
                 }
             }
-            .DefType { methods, .. } | .ExtendType { methods, .. } => {
+            .ExtendType(etid) => {
+                let methods = prog.extend_type_data(etid).methods
                 for mi in 0..methods.len() {
                     let caps = methods[mi].method.captures
                     for ci in 0..caps.len() {
@@ -530,14 +549,16 @@ priv fn build_scan_from_order(
                     fixed[g.index] = false
                 }
             }
-            .Binding { bindings, .. } => {
+            .Binding { bindings: bindings_sp, .. } => {
+                let bindings = prog.expr_pair_slice(bindings_sp)
                 for bi in 0..bindings.len() {
                     if prog.exprs[bindings[bi].first.index].kind is .Global(g) {
                         fixed[g.index] = false
                     }
                 }
             }
-            .JsTemplate { args, .. } => {
+            .JsTemplate(tid) => {
+                let args = prog.expr_slice(prog.js_template_data(tid).args)
                 for ai in 0..args.len() {
                     if prog.exprs[args[ai].index].kind is .Global(g) {
                         fixed[g.index] = false
@@ -585,18 +606,20 @@ priv fn build_scan_from_order(
             }
             .Call { callee, args } => {
                 match prog.exprs[callee.index].kind {
-                    .Global(global) => sites.push(CallSite { call: id, global, arity: args.len() })
-                    .Local(_) | .Fn { .. } => if track_inferred { inferred_sites.push(id) }
+                    .Global(global) => sites.push(CallSite { call: id, global, arity: args.count() })
+                    .Local(_) | .Fn(_) => if track_inferred { inferred_sites.push(id) }
                     _ => ()
                 }
             }
-            .DefProtocol { global, methods, .. } => {
-                fixed[global.index] = false
-                for mi in 0..methods.len() { fixed[methods[mi].global.index] = false }
+            .DefProtocol(dpid) => {
+                let d = prog.def_protocol_data(dpid)
+                fixed[d.global.index] = false
+                for mi in 0..d.methods.len() { fixed[d.methods[mi].global.index] = false }
             }
-            .DefType { global, layout, .. } => {
-                fixed[global.index] = false
-                let lv = layout.view()
+            .DefType(dtid) => {
+                let d = prog.def_type_data(dtid)
+                fixed[d.global.index] = false
+                let lv = d.layout.view()
                 if lv.constructor is .Some(c) { fixed[c.index] = false }
                 if lv.map_constructor is .Some(mc) { fixed[mc.index] = false }
             }
@@ -646,9 +669,13 @@ priv fn build_scan_from_order(
 
     for g in 0..g_len {
         let .Some(def) = sole_definitions[g] else { continue }
-        let .Def { init: .Some(init), .. } = prog.exprs[def.index].kind else { continue }
+        let .Def { init: init_opt, .. } = prog.exprs[def.index].kind else { continue }
+        let .Some(init) = init_opt.to_opt() else { continue }
         let function = light_cljs.ir.unwrap_do(prog, init)
-        let .Fn { name, methods } = prog.exprs[function.index].kind else { continue }
+        let .Fn(fid) = prog.exprs[function.index].kind else { continue }
+        let fdata = prog.fn_data(fid)
+        let name = fdata.name
+        let methods = fdata.methods
         if prog.macro_functions.contains(function) { continue }
         if !is_single_fixed(methods) {
             if name is .Some(n) {
@@ -658,7 +685,7 @@ priv fn build_scan_from_order(
                         for ci in 0..nc.len() {
                             let call = nc[ci]
                             match prog.exprs[call.index].kind {
-                                .Call { args, .. } => match method_for_arity(methods, args.len()) {
+                                .Call { args, .. } => match method_for_arity(methods, args.count()) {
                                     .Some(m) => resolved_name.push(ResolvedCall { call, global: light_cljs.ir.GlobalId { index: g }, method: m })
                                     .None => break false
                                 }
@@ -675,7 +702,7 @@ priv fn build_scan_from_order(
                         if p_raw >= MULTI_PARENT { break false }
                         let par = light_cljs.ir.ExprId { index: p_raw.to_u64() }
                         match prog.exprs[par.index].kind {
-                            .Do(items) => if items.len() == 1 { child = par } else { break par.index == def.index }
+                            .Do(items) => if items.len == 1 { child = par } else { break par.index == def.index }
                             _ => break par.index == def.index
                         }
                     }
@@ -717,7 +744,8 @@ priv fn build_scan_from_order(
     for si in 0..sites.len() {
         let site = sites[si]
         let .Some(function) = known[site.global.index] else { continue }
-        let .Fn { methods, .. } = prog.exprs[function.index].kind else { continue }
+        let .Fn(fid) = prog.exprs[function.index].kind else { continue }
+        let methods = prog.fn_data(fid).methods
         match method_for_arity(methods, site.arity) {
             .Some(method) => resolved.push(ResolvedCall { call: site.call, global: site.global, method })
             .None => {
@@ -731,7 +759,10 @@ priv fn build_scan_from_order(
 
     for g in 0..g_len {
         let .Some(function) = known[g] else { continue }
-        let .Fn { name, methods } = prog.exprs[function.index].kind else { continue }
+        let .Fn(fid) = prog.exprs[function.index].kind else { continue }
+        let fdata = prog.fn_data(fid)
+        let name = fdata.name
+        let methods = fdata.methods
         let n_closed = match name {
             .Some(n) => !local_escapes[n.index]
             .None => true
@@ -744,7 +775,7 @@ priv fn build_scan_from_order(
                 if p_raw >= MULTI_PARENT { break false }
                 let par = light_cljs.ir.ExprId { index: p_raw.to_u64() }
                 match prog.exprs[par.index].kind {
-                    .Do(items) => if items.len() == 1 {
+                    .Do(items) => if items.len == 1 {
                         child = par
                     } else {
                         break match target_def {
@@ -821,11 +852,11 @@ pub fn Scan.new_serial(prog: light_cljs.ir.Program, ops: [light_cljs.core_operat
             match ek {
                 .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
                 | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
-                | .LoadableType | .DefProtocol { .. } => continue
+                | .LoadableType | .DefProtocol(_) => continue
                 _ => ()
             }
             children_buf.clear()
-            light_cljs.program_fragment.push_children_fast(ek, mut children_buf)
+            light_cljs.program_fragment.push_children_fast(prog, ek, mut children_buf)
             for ci in 0..children_buf.len() {
                 let child = children_buf[ci]
                 let prev = parent[child.index]
@@ -847,7 +878,8 @@ pub fn Scan.new_serial(prog: light_cljs.ir.Program, ops: [light_cljs.core_operat
         while forms.len() > 0 {
             let id = forms.pop() catch { std.NotFound { .. } => break }
             match prog.exprs[id.index].kind {
-                .Do(items) => {
+                .Do(items_sp) => {
+                    let items = prog.expr_slice(items_sp)
                     for ii in 0..items.len() {
                         forms.push(items[ii])
                     }
@@ -880,7 +912,8 @@ pub fn Scan.new_with_slots(
     let stack: Vec<light_cljs.ir.ExprId> = [prog.root]
     while stack.len() > 0 {
         let id = stack.pop() catch { std.NotFound { .. } => break }
-        if prog.exprs[id.index].kind is .Do(items) {
+        if prog.exprs[id.index].kind is .Do(items_sp) {
+            let items = prog.expr_slice(items_sp)
             spine_dos.push((top_forms.len(), id.index.to_u32()))
             for ci in 0..items.len() {
                 let child = items[ci]
@@ -927,7 +960,7 @@ pub fn Scan.new_with_slots(
                 let (id, par_raw) = pending.pop() catch { std.NotFound { .. } => break }
                 nodes.push((id.index.to_u32(), par_raw))
                 children_buf.clear()
-                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children_buf)
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut children_buf)
                 for ci in 0..children_buf.len() {
                     let child = children_buf[ci]
                     if spine_seen.contains(child.index) {
@@ -1018,10 +1051,12 @@ priv fn scan_closed_texts(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprK
     let proto_inherits = false
     let has_arity = false
     match kind {
-        .Property { property: name, .. }
-        | .MethodCall { method: name, .. }
-        | .QualifiedMethod { method: .Some(name), .. } => {
-            return check_proto_str(name)
+        .Property { property: prop_id, .. } => return check_proto_str(prog.extra_str(prop_id))
+        .MethodCall { method: meth_id, .. } => return check_proto_str(prog.extra_str(meth_id))
+        .QualifiedMethod { method: meth_id, .. } => {
+            if prog.opt_extra_str(meth_id) is .Some(name) {
+                return check_proto_str(name)
+            }
         }
         .JsGlobal(global) => {
             let path = prog.js_globals[global.index].path
@@ -1032,7 +1067,8 @@ priv fn scan_closed_texts(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprK
                 if c { has_arity = true }
             }
         }
-        .JsTemplate { segments, .. } => {
+        .JsTemplate(tid) => {
+            let segments = prog.js_template_data(tid).segments
             for i in 0..segments.len() {
                 let (a, b, c) = check_proto_str(segments[i])
                 if a { atom_proto = true }
@@ -1065,20 +1101,21 @@ priv fn scan_closed_texts(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprK
 }
 
 priv fn atom_use(prog: light_cljs.ir.Program, call: light_cljs.ir.ExprId, read: light_cljs.ir.ExprId) -> bool {
-    let .Call { callee, args } = prog.exprs[call.index].kind else {
+    let .Call { callee, args: args_sp } = prog.exprs[call.index].kind else {
         return false
     }
     let .CoreFn(core) = prog.exprs[callee.index].kind else {
         return false
     }
-    if args.len() == 0 || args[0].index != read.index {
+    let args_len = args_sp.count()
+    if args_len == 0 || prog.expr_at(args_sp, 0).index != read.index {
         return false
     }
     match core {
-        .Deref => args.len() == 1
-        .Reset | .ResetVals => args.len() == 2
-        .CompareAndSet => args.len() == 3
-        .Swap | .SwapVals => args.len() >= 2
+        .Deref => args_len == 1
+        .Reset | .ResetVals => args_len == 2
+        .CompareAndSet => args_len == 3
+        .Swap | .SwapVals => args_len >= 2
         _ => false
     }
 }
@@ -1218,7 +1255,8 @@ priv fn finish_protocol_methods(
     let any_declared = false
     for di in 0..def_protocols.len() {
         let id = def_protocols[di]
-        let .DefProtocol { methods, .. } = prog.exprs[id.index].kind else { continue }
+        let .DefProtocol(dpid) = prog.exprs[id.index].kind else { continue }
+        let methods = prog.def_protocol_data(dpid).methods
         for mi in 0..methods.len() {
             any_declared = true
             let mg = methods[mi].global
@@ -1238,8 +1276,8 @@ priv fn finish_protocol_methods(
     for g in 0..g_len {
         let is_open = match declared_owner[g] {
             .Some((def_idx, mi)) => match prog.exprs[def_idx].kind {
-                .DefProtocol { methods, .. } => {
-                    let m = methods[mi]
+                .DefProtocol(dpid) => {
+                    let m = prog.def_protocol_data(dpid).methods[mi]
                     declarations[g] != 1
                         || m.variadic.is_some()
                         || scan.global_reads[g]
@@ -1256,8 +1294,8 @@ priv fn finish_protocol_methods(
     let prefix_lists: Vec<Vec<light_cljs.ir.GlobalId>> = []
     for g in 0..g_len {
         if declared_owner[g] is .Some((def_idx, mi)) {
-            if prog.exprs[def_idx].kind is .DefProtocol { methods, .. } {
-                let m = methods[mi]
+            if prog.exprs[def_idx].kind is .DefProtocol(dpid) {
+                let m = prog.def_protocol_data(dpid).methods[mi]
                 let stem = light_cljs.analyzer.protocol_slot_stem(m.key, 1)
                 let prefix_v: view str = stem[..(stem.len() - 1)]
                 let prefix = prefix_v.to_owned()
@@ -1306,11 +1344,23 @@ priv fn finish_protocol_methods(
         for ci in 0..proto_arity_candidates.len() {
             let cid = proto_arity_candidates[ci]
             match prog.exprs[cid.index].kind {
-                .Property { property: name, .. }
-                | .MethodCall { method: name, .. }
-                | .QualifiedMethod { method: .Some(name), .. } => {
+                .Property { property: name_id, .. } => {
+                    let name = prog.extra_str(name_id)
                     if name.contains("$$arity$$") {
                         open_slots_in_text(name, dedup_lens, flat_prefixes, mut open)
+                    }
+                }
+                .MethodCall { method: name_id, .. } => {
+                    let name = prog.extra_str(name_id)
+                    if name.contains("$$arity$$") {
+                        open_slots_in_text(name, dedup_lens, flat_prefixes, mut open)
+                    }
+                }
+                .QualifiedMethod { method: name_id, .. } => {
+                    if prog.opt_extra_str(name_id) is .Some(name) {
+                        if name.contains("$$arity$$") {
+                            open_slots_in_text(name, dedup_lens, flat_prefixes, mut open)
+                        }
                     }
                 }
                 .JsGlobal(jg) => {
@@ -1321,7 +1371,8 @@ priv fn finish_protocol_methods(
                         }
                     }
                 }
-                .JsTemplate { segments, .. } => {
+                .JsTemplate(tid) => {
+                    let segments = prog.js_template_data(tid).segments
                     for si in 0..segments.len() {
                         if segments[si].contains("$$arity$$") {
                             open_slots_in_text(segments[si], dedup_lens, flat_prefixes, mut open)
@@ -1345,7 +1396,9 @@ priv fn finish_protocol_methods(
     for oi in 0..proto_owners.len() {
         let oid = proto_owners[oi]
         let meths: [light_cljs.ir.DispatchMethod] = match prog.exprs[oid.index].kind {
-            .DefType { methods, .. } | .Reify { methods, .. } | .ExtendType { methods, .. } => methods
+            .DefType(dtid) => prog.def_type_data(dtid).methods
+            .Reify(rid) => prog.reify_data(rid).methods
+            .ExtendType(etid) => prog.extend_type_data(etid).methods
             _ => continue
         }
         for mi in 0..meths.len() {
@@ -1371,7 +1424,8 @@ priv fn finish_protocol_methods(
         let cs = scan.call_sites[si]
         if open[cs.global.index] { continue }
         let .Some((def_idx, mi)) = declared_owner[cs.global.index] else { continue }
-        let .DefProtocol { methods, .. } = prog.exprs[def_idx].kind else { continue }
+        let .DefProtocol(dpid) = prog.exprs[def_idx].kind else { continue }
+        let methods = prog.def_protocol_data(dpid).methods
         let .Some(arity) = dispatched_arity(methods[mi].arities, cs.arity) else { continue }
         let start = impl_lower_bound(prog, implementations, cs.global.index, arity)
         let end = impl_upper_bound(prog, implementations, cs.global.index, arity)
@@ -1408,7 +1462,8 @@ priv fn finish_closed_atoms(
         let id = atom_calls[ai]
         let .Some((user, value)) = scan.sole_use(prog, id) else { continue }
         match prog.exprs[user.index].kind {
-            .Let { bindings, .. } => {
+            .Let { bindings: bindings_sp, .. } => {
+                let bindings = prog.local_init_slice(bindings_sp)
                 let bound_loc: Option<light_cljs.ir.LocalId> = for bi in 0..bindings.len() {
                     if bindings[bi].init.index == value.index {
                         break .Some(bindings[bi].local)
@@ -1426,7 +1481,8 @@ priv fn finish_closed_atoms(
                 closed.atom_slots[id.index] = atom
                 closed.atoms_count += 1
             }
-            .Def { global, init: .Some(init), .. } => {
+            .Def { global, init: init_opt, .. } => {
+                let .Some(init) = init_opt.to_opt() else { continue }
                 if init.index != value.index { continue }
                 let sd = scan.sole_definitions[global.index]
                 let sd_matches = match sd {
@@ -1511,16 +1567,18 @@ pub fn closed_functions_with_slots(
         if has_arity { proto_arity_candidates.push(id) }
 
         match kind {
-            .DefProtocol { .. } => def_protocols.push(id)
-            .DefType { .. } => proto_owners.push(id)
-            .Reify { captures, .. } => {
+            .DefProtocol(_) => def_protocols.push(id)
+            .DefType(_) => proto_owners.push(id)
+            .Reify(rid) => {
                 proto_owners.push(id)
+                let captures = prog.reify_data(rid).captures
                 for ci in 0..captures.len() {
                     let _ = atom_local_escapes.set(captures[ci].index)
                 }
             }
-            .ExtendType { instance, return_target, .. } => {
-                if (instance && return_target) || is_discarded(prog, scan.parent, id) {
+            .ExtendType(etid) => {
+                let et = prog.extend_type_data(etid)
+                if (et.instance && et.return_target) || is_discarded(prog, scan.parent, id) {
                     proto_owners.push(id)
                 }
             }
@@ -1543,11 +1601,14 @@ pub fn closed_functions_with_slots(
                 }
             }
             .Call { callee, args } => {
-                if args.len() == 1 && prog.exprs[callee.index].kind is .CoreFn(.Atom) {
+                if args.len == 1 && prog.exprs[callee.index].kind is .CoreFn(.Atom) {
                     atom_calls.push(id)
                 }
             }
-            .Fn { name, methods } => {
+            .Fn(fid) => {
+                let fd = prog.fn_data(fid)
+                let name = fd.name
+                let methods = fd.methods
                 if prog.macro_functions.contains(id) || !scan.name_closed(name) {
                     continue
                 }
@@ -1571,7 +1632,8 @@ pub fn closed_functions_with_slots(
                             }
                         }
                     }
-                    .Let { bindings, .. } | .LetFn { bindings, .. } => {
+                    .Let { bindings: bindings_sp, .. } | .LetFn { bindings: bindings_sp, .. } => {
+                        let bindings = prog.local_init_slice(bindings_sp)
                         let bound_loc: Option<light_cljs.ir.LocalId> = for bi in 0..bindings.len() {
                             if bindings[bi].init.index == value.index {
                                 break .Some(bindings[bi].local)
@@ -1592,7 +1654,8 @@ pub fn closed_functions_with_slots(
                             .None => false
                         }
                     }
-                    .Def { global, init: .Some(init), .. } => {
+                    .Def { global, init: init_opt, .. } => {
+                        let .Some(init) = init_opt.to_opt() else { continue }
                         let fn_match = match scan.functions[global.index].function() {
                             .Some(f) => f.index == id.index
                             .None => false
@@ -1621,7 +1684,7 @@ pub fn closed_functions_with_slots(
                 for ci in 0..calls.len() {
                     let call = calls[ci]
                     if prog.exprs[call.index].kind is .Call { args, .. } {
-                        if dispatched_method(methods, args.len()) is .Some(method) {
+                        if dispatched_method(methods, args.count()) is .Some(method) {
                             let slot = closed.calls.len().to_u32()
                             closed.slots[call.index] = slot
                             closed.calls.push(ClosedCall { call, function: id, method })
