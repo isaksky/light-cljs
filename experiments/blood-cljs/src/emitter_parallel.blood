@@ -47,6 +47,7 @@ priv fn emit_body_once(
     is_unit_runtime: bool
     track_runtime: bool
 ) -> (Emitter, u64) {
+    let use_st = !shared.scope_flags.is_empty() || !shared.js_exposed_locals.is_empty() || !shared.assignable_locals.is_empty()
     let setup = Setup {
         demand_roots
         application_roots
@@ -54,10 +55,10 @@ priv fn emit_body_once(
         mapped
         has_app
         has_direct
-        use_shared_tables: false
+        use_shared_tables: use_st
         has_function_names: mapped
-        has_shared_exposed
-        shared_exposed: if has_shared_exposed { clone_bools(shared_exposed) } else { [] }
+        has_shared_exposed: if use_st { false } else { has_shared_exposed }
+        shared_exposed: if !use_st && has_shared_exposed { clone_bools(shared_exposed) } else { [] }
         unit_root: if has_unit_root { .Some(unit_root) } else { .None }
         constant_slice: .None
         track_runtime
@@ -218,30 +219,56 @@ priv fn emit_js_mode_inner(
         FunctionNames.empty()
     }
     let slice = has_direct
-    let (e1, p1) = emit_body_once(
-        prog, manifest, app, shared_tables, if use_shared_fns { shared_fns } else { owned_fns }, root,
-        demand_roots, application_roots, module, mapped, has_app, has_direct,
-        has_interactive && inter.has_shared_exposed, shared_exposed_arg,
-        has_shared_param, root,
-        has_interactive && inter.compiler_collections, native_forms,
-        !slice, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
-    )
-    let (e, prelude_end) = if slice && e1.runtime.reach_reflection(manifest) {
+    let (e1, p1) = if use_shared_fns {
         emit_body_once(
-            prog, manifest, app, shared_tables, if use_shared_fns { shared_fns } else { owned_fns }, root,
+            prog, manifest, app, shared_tables, shared_fns, root,
             demand_roots, application_roots, module, mapped, has_app, has_direct,
             has_interactive && inter.has_shared_exposed, shared_exposed_arg,
             has_shared_param, root,
             has_interactive && inter.compiler_collections, native_forms,
-            true, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
+            !slice, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
         )
+    } else {
+        emit_body_once(
+            prog, manifest, app, shared_tables, owned_fns, root,
+            demand_roots, application_roots, module, mapped, has_app, has_direct,
+            has_interactive && inter.has_shared_exposed, shared_exposed_arg,
+            has_shared_param, root,
+            has_interactive && inter.compiler_collections, native_forms,
+            !slice, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
+        )
+    }
+    let (e, prelude_end) = if slice && e1.runtime.reach_reflection(manifest) {
+        if use_shared_fns {
+            emit_body_once(
+                prog, manifest, app, shared_tables, shared_fns, root,
+                demand_roots, application_roots, module, mapped, has_app, has_direct,
+                has_interactive && inter.has_shared_exposed, shared_exposed_arg,
+                has_shared_param, root,
+                has_interactive && inter.compiler_collections, native_forms,
+                true, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
+            )
+        } else {
+            emit_body_once(
+                prog, manifest, app, shared_tables, owned_fns, root,
+                demand_roots, application_roots, module, mapped, has_app, has_direct,
+                has_interactive && inter.has_shared_exposed, shared_exposed_arg,
+                has_shared_param, root,
+                has_interactive && inter.compiler_collections, native_forms,
+                true, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
+            )
+        }
     } else {
         (e1, p1)
     }
-    let inlined = inline_lazy_literals(
-        e.constants.lazy_literals.view_of(), e.constants.lazy_reads,
-        mut e.constants.declarations, mut e.constant_marks, mut e.constant_record_kit_sites
-    )
+    let inlined: u64 = if app.terse {
+        inline_lazy_literals(
+            e.constants.lazy_literals.view_of(), e.constants.lazy_reads,
+            mut e.constants.declarations, mut e.constant_marks, mut e.constant_record_kit_sites
+        )
+    } else {
+        0
+    }
     if slice && (!e.record_kit_sites.is_empty() || !e.constant_record_kit_sites.is_empty()) {
         let rk = e.runtime.record_kits(manifest)
         if rk.any() { e.splice_record_kits(prog, manifest, app, rk) }
@@ -285,6 +312,19 @@ priv fn emit_js_mode_inner(
         if slice { e.keep_runtime(RUNTIME_KEY_UNIT) }
         let reg_text = if has_detached && detached.deferred {
             ""
+        } else if has_shared_ns {
+            e.registration(
+                prog, manifest, app,
+                RegFlags {
+                    has_registered: has_interactive && inter.has_registered
+                    current: !has_shared_param
+                    filter_retained: slice && has_app
+                    has_indexes: has_interactive && inter.has_indexes
+                },
+                inter.registered.view_of(), inter.added.view_of(),
+                shared_ns_globals,
+                shared_ns_positions
+            )
         } else {
             e.registration(
                 prog, manifest, app,
@@ -295,8 +335,8 @@ priv fn emit_js_mode_inner(
                     has_indexes: has_interactive && inter.has_indexes
                 },
                 inter.registered.view_of(), inter.added.view_of(),
-                if has_shared_ns { shared_ns_globals } else { inter.namespace_globals },
-                if has_shared_ns { shared_ns_positions } else { inter.namespace_positions }
+                inter.namespace_globals,
+                inter.namespace_positions
             )
         }
         let rt_marks = light_cljs.source_map.Marks.new()
@@ -687,14 +727,23 @@ pub fn NamespaceUnits.new(prog: light_cljs.ir.Program) -> NamespaceUnits {
             ns_positions.insert(ns.clone(), pos)
         }
     }
-    let (exposed, _) = scan_local_flags(prog, LocalScanFlags { compute_exposed: true, compute_assignable: false })
+    let (exposed, assignable) = scan_local_flags(prog, LocalScanFlags { compute_exposed: true, compute_assignable: true })
+    let sf = compute_scope_flags(prog)
     NamespaceUnits {
         function_names: FunctionNames.new(prog, 0)
-        js_exposed_locals: move exposed
+        js_exposed_locals: []
         namespace_globals: move ns_globals
         namespace_positions: move ns_positions
         empty_app: Application.empty(prog)
-        empty_shared: SharedTables.empty()
+        empty_shared: SharedTables {
+            js_exposed_locals: move exposed
+            assignable_locals: move assignable
+            has_dispatchers: false
+            dispatchers: Map.new()
+            scope_flags: move sf
+            constant_classes: []
+            ops: []
+        }
     }
 }
 

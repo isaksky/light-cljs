@@ -6,7 +6,7 @@ namespace light_cljs.analyzer
 // `append_delta_published` for both top-level namespaces and deferred units.
 
 pub const LOCAL_UNIT_BASE_ID: u64 = 1u64 << 30
-pub const BASE_COMPACT_THRESHOLD: u64 = 1024
+pub const BASE_COMPACT_THRESHOLD: u64 = 2048
 
 pub linear struct SharedWaveSnapshot {
     base: std.sync.Shared<CompactResolutionSnapshot>
@@ -420,7 +420,6 @@ priv fn build_compact_delta(
     let added_len = if glen > base_globals_len { glen - base_globals_len } else { 0 }
     let added_globals: Vec<CompactGlobal> = Vec.with_capacity(added_len)
     let added_global_lookup: Map<str, Map<str, u64>> = Map.new()
-    let touched_ns: Set<str> = Set.new()
     let added_declared_arglists: Map<u64, str> = Map.new()
     let added_protocols: Map<u64, Vec<light_cljs.ir.ProtocolMethod>> = Map.new()
     let added_record_constructors: Set<u64> = Set.new()
@@ -452,21 +451,27 @@ priv fn build_compact_delta(
         if na.record_field_counts.lookup(gi) is .Some(fc) {
             added_record_field_counts.insert(gi, fc)
         }
-        let _ = touched_ns.insert(g.ns.clone())
     }
-    let t_items = touched_ns.items_view()
-    for ti in 0..t_items.len() {
-        let ns_k = t_items[ti]
-        let inner: Map<str, u64> = Map.new()
-        for off in 0..added_globals.len() {
+    // Single O(added_globals) pass grouping contiguous namespace runs.
+    let run_i: u64 = 0
+    while run_i < added_globals.len() {
+        let ns_k = added_globals[run_i].ns.clone()
+        let run_start = run_i
+        run_i += 1
+        while run_i < added_globals.len() && added_globals[run_i].ns == ns_k {
+            run_i += 1
+        }
+        let inner: Map<str, u64> = match added_global_lookup.remove(ns_k) {
+            .Some(existing) => move existing
+            .None => Map.new()
+        }
+        for off in run_start..run_i {
             let ag = added_globals[off]
-            if ag.ns == ns_k && !inner.contains(ag.name) {
+            if !inner.contains(ag.name) {
                 inner.insert(ag.name.clone(), base_globals_len + off)
             }
         }
-        if inner.len() > 0 {
-            added_global_lookup.insert(ns_k.clone(), move inner)
-        }
+        added_global_lookup.insert(move ns_k, move inner)
     }
 
     let mutated_globals: Map<u64, CompactGlobal> = Map.new()
@@ -1135,6 +1140,9 @@ priv fn analyze_overlay_impl(
     let side_items_v = mh_out.side_effect_exprs.items_view()
     let side_effect_exprs: Vec<u64> = Vec.with_capacity(side_items_v.len())
     let obs_out = mh_out.take_observation_log()
+    if entered_engine {
+        obs_out.executes_ns(src_index)
+    }
     for si in 0..side_items_v.len() { side_effect_exprs.push(side_items_v[si]) }
     if had_mh { mh_out.clear_worker_overlay_state() }
     let mh_back: Option<light_cljs.macro_host.MacroHost> = if had_mh { .Some(move mh_out) } else { .None }
@@ -1186,6 +1194,18 @@ priv fn analyze_overlay_impl(
     let removed_rc = std.mem.take(mut a.removed_record_constructors)
     let gmuts = std.mem.take(mut a.global_mutations)
     an_release_top_level_scratch(mut a)
+    a.ns_globals.clear()
+    a.loaded_namespaces.clear()
+    a.js_globals_index.clear()
+    a.extra_hidden_set.clear()
+    a.hidden_declared_overrides.clear()
+    a.dirty_meta_globals.clear()
+    a.source_values.clear()
+    a.macro_names.clear()
+    a.two_file_bindings.clear()
+    if a.deferred.is_empty() && a.warnings.is_empty() {
+        a.source = ""
+    }
     let frag_prog = std.mem.replace(mut a.program, light_cljs.ir.Program.new())
     a.globals_store = light_cljs.name_index.NameIndexStore.new()
     let shared_pref = empty_shared_prefix(s_exprs, s_locals, s_recurs, s_strings, s_named, s_globals, s_js, s_ns)
@@ -1328,6 +1348,9 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
         let gi = ids.global(light_cljs.ir.GlobalId { index: published.changed_globals[ci].0 }).index
         na.dirty_meta_globals.push(gi)
         na.mutated_base_globals.push(gi)
+        if na.capture_active && gi < na.capture_globals_start {
+            na.capture_touched_globals.push(gi)
+        }
     }
 
     // Remap and append worker global mutations.
@@ -1717,6 +1740,17 @@ pub fn NamespaceAnalysis.pending_len(na: NamespaceAnalysis) -> u64 {
 
 pub fn NamespaceAnalysis.pending_head(na: NamespaceAnalysis) -> u64 {
     na.pending_head
+}
+
+pub fn NamespaceAnalysis.pending_unit_stats(na: NamespaceAnalysis, pending_index: u64) -> (u64, u64) {
+    if pending_index >= na.pending.len() { return (0, 0) }
+    let .Some(pn) = na.pending[pending_index] else { return (0, 0) }
+    let units = pn.analyzer.deferred.len()
+    let nodes: u64 = 0
+    for ui in 0..units {
+        nodes += pn.analyzer.deferred[ui].form.nodes.len()
+    }
+    (units, nodes)
 }
 
 priv fn has_global_in_ns_since(
@@ -2222,6 +2256,10 @@ priv fn analyze_deferred_unit_job_impl(
         .Some(m) => m.macros.len()
         .None => 0
     }
+    let init_macro_calls: u64 = match mh_opt {
+        .Some(m) => m.macro_call_count
+        .None => 0
+    }
     let a = new_analyzer(
         job_source,
         [],
@@ -2362,6 +2400,9 @@ priv fn analyze_deferred_unit_job_impl(
         }
     }
     let obs_out = mh_out.take_observation_log()
+    if had_mh && (mh_out.macro_call_count > init_macro_calls || a.entered_engine) {
+        obs_out.executes_ns(job_source_index)
+    }
     let mc_delta = a.macro_calls
     let mn_delta = a.macro_nodes
     if had_mh {
@@ -2627,6 +2668,7 @@ pub fn analyze_deferred_batch_with_scratch(
                 }
             }
             let first_expr = a.first_expr
+            let unit_mc_before: u64 = if had_mh { a.macro_host.macro_call_count } else { 0 }
             let body_root = light_cljs.ir.ExprId { index: s_exprs }
             let macro_fn_expr: Option<light_cljs.ir.ExprId> = .None
             let res: Result<(), light_cljs.ir.AnalysisError> = try {
@@ -2712,7 +2754,11 @@ pub fn analyze_deferred_batch_with_scratch(
                 for si in 0..se_items.len() {
                     if se_items[si] >= first_expr { se_vec.push(se_items[si]) }
                 }
-                a.macro_host.take_observation_log()
+                let l_out = a.macro_host.take_observation_log()
+                if a.macro_host.macro_call_count > unit_mc_before || a.entered_engine {
+                    l_out.executes_ns(ctx_source_index)
+                }
+                move l_out
             } else {
                 light_cljs.dependency_manifest.ObservationLog.empty()
             }
@@ -2834,6 +2880,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_io(
     if na.pending_head >= na.pending.len() {
         return .Ok((.None, 0, 0))
     }
+    na.last_drained_placeholders.clear()
     let first_lazy = na.program.lazy_targets.len()
     let slot = std.mem.replace(mut na.pending[na.pending_head], .None)
     na.pending_head += 1
@@ -2863,6 +2910,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_io(
     pn.analyzer.globals = na.globals
     pn.analyzer.core_bindings = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     pn.analyzer.macro_host = std.mem.replace(mut na.macro_host, light_cljs.macro_host.MacroHost.new())
+    pn.analyzer.macro_host.set_analyzing_site(pn_src_idx, pn_ns, pn.analyzer.resolution.source_name)
     pn.analyzer.record_field_counts = std.mem.replace(mut na.record_field_counts, Map.new())
     pn.analyzer.global_mutations = std.mem.replace(mut na.global_mutations, [])
     pn.analyzer.active_snapshot_watermark = na.active_snapshot_watermark
@@ -2946,6 +2994,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_io(
                         pn.analyzer.js_globals_index = move js_idx_in
                         pn.analyzer.js_globals_indexed = js_indexed_in
                         pn.analyzer.program.exprs[u_placeholder.index].kind = .Do([body_root])
+                        na.last_drained_placeholders.push((u_placeholder.index, body_root.index))
                         for wi in 0..du_pub.warnings.len() {
                             pn.analyzer.warnings.push(du_pub.warnings[wi].clone())
                         }
@@ -3034,6 +3083,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_io(
                         }
                     }
                     pn.analyzer.program.exprs[an_expr_idx(pn.analyzer, u_placeholder)].kind = .Do([body_root])
+                    na.last_drained_placeholders.push((an_expr_idx(pn.analyzer, u_placeholder), body_root.index))
                 }
                 an_restore_globals_after_unit(
                     mut pn.analyzer,
@@ -3133,6 +3183,14 @@ pub fn NamespaceAnalysis.drain_front_with_results_io(
     na.js_globals_indexed = pn.analyzer.js_globals_indexed
     na.dirty_meta_globals = std.mem.replace(mut pn.analyzer.dirty_meta_globals, [])
     if na.pending_head >= na.pending.len() {
+        if na.capture_active {
+            for mi in 0..na.global_mutations.len() {
+                let gi = na.global_mutations[mi].global_idx
+                if gi < na.capture_globals_start {
+                    na.capture_touched_globals.push(gi)
+                }
+            }
+        }
         na.global_mutations.clear()
         na.active_snapshot_watermark = 0
     }
