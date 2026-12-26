@@ -9,6 +9,12 @@ pub const LOCAL_UNIT_BASE_ID: u64 = 1u64 << 30
 pub const BASE_COMPACT_THRESHOLD: u64 = 4096
 pub const CHUNK_COMPACT_THRESHOLD: u64 = 448
 
+pub struct SharedMacroFilter {
+    pub version: u64
+    pub base: light_cljs.compilation_session.MacroFilterBase
+    pub known_macros: Set<str>
+}
+
 pub linear struct SharedWaveSnapshot {
     base: std.sync.Shared<CompactResolutionSnapshot>
     d0: std.sync.Shared<CompactResolutionDelta>
@@ -18,6 +24,8 @@ pub linear struct SharedWaveSnapshot {
     d4: std.sync.Shared<CompactResolutionDelta>
     d5: std.sync.Shared<CompactResolutionDelta>
     delta: std.sync.Shared<CompactResolutionDelta>
+    macro_filter: std.sync.Shared<SharedMacroFilter>
+    macro_filter_ver: u64
     slot_count: u64
     pub snap_globals_len: u64
     pub snap_mutation_len: u64
@@ -54,6 +62,7 @@ pub linear struct NamespaceJob {
     d4: std.sync.Shared<CompactResolutionDelta>
     d5: std.sync.Shared<CompactResolutionDelta>
     delta: std.sync.Shared<CompactResolutionDelta>
+    macro_filter: std.sync.Shared<SharedMacroFilter>
     options: light_cljs.ir.AnalysisOptions
     scope_override: Option<u64>
     assertions_enabled: bool
@@ -286,6 +295,8 @@ pub struct NamespacePublication {
     pub observations: light_cljs.dependency_manifest.ObservationLog
     pub macro_calls: u64
     pub macro_nodes: u64
+    pub mfree_ver: u64
+    pub mfree_flags: Vec<bool>
 }
 
 priv fn clone_str_set(src: Set<str>) -> Set<str> {
@@ -1114,7 +1125,7 @@ pub layer ResolutionBase.SharedOverlayChunked(
 priv fn build_compact_delta_range(
     mut na: NamespaceAnalysis
     base_globals_len: u64
-    _base_mutation_len: u64
+    base_mutation_len: u64
     base_mutated_base_len: u64
     base_js_len: u64
     base_namespaces_len: u64
@@ -1247,7 +1258,8 @@ priv fn build_compact_delta_range(
             }
         }
     }
-    for mi in 0..na.global_mutations.len() {
+    let m_start = if base_mutation_len <= na.global_mutations.len() { base_mutation_len } else { 0 }
+    for mi in m_start..na.global_mutations.len() {
         let gi = na.global_mutations[mi].global_idx
         if gi < base_globals_len {
             let g = na.program.globals[gi]
@@ -1356,6 +1368,12 @@ pub fn NamespaceAnalysis.shared_wave_snapshot(mut na: NamespaceAnalysis) -> Shar
     let base_lazy_ns_len = base_val.shared_lazy_ns
     let km_len = na.macro_host.macros.len()
     let base_macro_version = na.macro_version()
+    na.refresh_macro_filter_base()
+    let mf_shared = std.sync.Shared.new(SharedMacroFilter {
+        version: base_macro_version
+        base: na.macro_filter_base.clone_base()
+        known_macros: na.known_macros()
+    })
     SharedWaveSnapshot {
         base: std.sync.Shared.new(move base_val)
         d0: sentinel.share()
@@ -1365,6 +1383,8 @@ pub fn NamespaceAnalysis.shared_wave_snapshot(mut na: NamespaceAnalysis) -> Shar
         d4: sentinel.share()
         d5: move sentinel
         delta: std.sync.Shared.new(move delta_val)
+        macro_filter: move mf_shared
+        macro_filter_ver: base_macro_version
         slot_count: 0
         snap_globals_len
         snap_mutation_len
@@ -1407,6 +1427,8 @@ pub fn NamespaceAnalysis.refresh_wave_snapshot(
         d4
         d5
         delta: old_delta
+        macro_filter: old_mf
+        macro_filter_ver: old_mf_ver
         slot_count
         snap_globals_len: prev_snap_globals
         snap_mutation_len: prev_snap_mutation
@@ -1452,6 +1474,7 @@ pub fn NamespaceAnalysis.refresh_wave_snapshot(
         retire_deltas.push_linear(move d4)
         retire_deltas.push_linear(move d5)
         retire_deltas.push_linear(move old_delta)
+        std.sync.Shared.release(move old_mf)
         return na.shared_wave_snapshot()
     }
     let promote = prev_snap_globals > tail_globals_len
@@ -1500,6 +1523,19 @@ pub fn NamespaceAnalysis.refresh_wave_snapshot(
         tail_lazy_ns_len,
         move delta_macros
     )
+    let cur_mver = na.macro_version()
+    let (new_mf, new_mf_ver): (std.sync.Shared<SharedMacroFilter>, u64) = if old_mf_ver == cur_mver {
+        (move old_mf, old_mf_ver)
+    } else {
+        std.sync.Shared.release(move old_mf)
+        na.refresh_macro_filter_base()
+        let mf = std.sync.Shared.new(SharedMacroFilter {
+            version: cur_mver
+            base: na.macro_filter_base.clone_base()
+            known_macros: na.known_macros()
+        })
+        (move mf, cur_mver)
+    }
     SharedWaveSnapshot {
         base: move old_base
         d0: move out_d0
@@ -1509,6 +1545,8 @@ pub fn NamespaceAnalysis.refresh_wave_snapshot(
         d4: move out_d4
         d5: move out_d5
         delta: std.sync.Shared.new(move delta_val)
+        macro_filter: move new_mf
+        macro_filter_ver: new_mf_ver
         slot_count
         snap_globals_len: glen
         snap_mutation_len: na.global_mutations.len()
@@ -1547,6 +1585,7 @@ pub fn SharedWaveSnapshot.job(snap: SharedWaveSnapshot, source_index: u64) -> Na
         d4: snap.d4.share()
         d5: snap.d5.share()
         delta: snap.delta.share()
+        macro_filter: snap.macro_filter.share()
         options: snap.options
         scope_override: snap.scope_override
         assertions_enabled: snap.assertions_enabled
@@ -1558,7 +1597,7 @@ pub fn release_compact_delta(move delta: std.sync.Shared<CompactResolutionDelta>
 }
 
 pub fn SharedWaveSnapshot.release(move snap: SharedWaveSnapshot) {
-    let SharedWaveSnapshot { base, d0, d1, d2, d3, d4, d5, delta, .. } = move snap
+    let SharedWaveSnapshot { base, d0, d1, d2, d3, d4, d5, delta, macro_filter, .. } = move snap
     release_compact_snap(move base)
     release_compact_delta(move d0)
     release_compact_delta(move d1)
@@ -1567,6 +1606,7 @@ pub fn SharedWaveSnapshot.release(move snap: SharedWaveSnapshot) {
     release_compact_delta(move d4)
     release_compact_delta(move d5)
     release_compact_delta(move delta)
+    std.sync.Shared.release(move macro_filter)
 }
 
 pub fn SharedWaveSnapshot.retire_into(
@@ -1574,7 +1614,7 @@ pub fn SharedWaveSnapshot.retire_into(
     mut retire_bases: Vec<std.sync.Shared<CompactResolutionSnapshot>>
     mut retire_deltas: Vec<std.sync.Shared<CompactResolutionDelta>>
 ) {
-    let SharedWaveSnapshot { base, d0, d1, d2, d3, d4, d5, delta, .. } = move snap
+    let SharedWaveSnapshot { base, d0, d1, d2, d3, d4, d5, delta, macro_filter, .. } = move snap
     retire_bases.push_linear(move base)
     retire_deltas.push_linear(move d0)
     retire_deltas.push_linear(move d1)
@@ -1583,10 +1623,11 @@ pub fn SharedWaveSnapshot.retire_into(
     retire_deltas.push_linear(move d4)
     retire_deltas.push_linear(move d5)
     retire_deltas.push_linear(move delta)
+    std.sync.Shared.release(move macro_filter)
 }
 
 pub fn NamespaceJob.release(move job: NamespaceJob) {
-    let NamespaceJob { base, d0, d1, d2, d3, d4, d5, delta, .. } = move job
+    let NamespaceJob { base, d0, d1, d2, d3, d4, d5, delta, macro_filter, .. } = move job
     release_compact_snap(move base)
     release_compact_delta(move d0)
     release_compact_delta(move d1)
@@ -1595,6 +1636,7 @@ pub fn NamespaceJob.release(move job: NamespaceJob) {
     release_compact_delta(move d4)
     release_compact_delta(move d5)
     release_compact_delta(move delta)
+    std.sync.Shared.release(move macro_filter)
 }
 
 priv fn configure_delta_analyzer(
@@ -1641,6 +1683,7 @@ priv fn analyze_overlay_impl(
         d4: d4_s
         d5: d5_s
         delta: delta_shared
+        macro_filter: mf_shared
         options: job_options
         scope_override: job_scope
         assertions_enabled: job_assertions
@@ -1720,6 +1763,7 @@ priv fn analyze_overlay_impl(
         release_compact_delta(move d4_s)
         release_compact_delta(move d5_s)
         release_compact_delta(move delta_shared)
+        std.sync.Shared.release(move mf_shared)
         return (.Err(move le), move mh_opt, false, false)
     }
 
@@ -1778,6 +1822,7 @@ priv fn analyze_overlay_impl(
                 release_compact_delta(move d4_s)
                 release_compact_delta(move d5_s)
                 release_compact_delta(move delta_shared)
+                std.sync.Shared.release(move mf_shared)
                 return (.Err(LocatedAnalysisError {
                     source_index: src_index
                     half: .Runtime
@@ -1985,6 +2030,15 @@ priv fn analyze_overlay_impl(
                         ns_root = r
                     }
                 }
+                if !a.needs_coordinator_bail && err_out.is_none() {
+                    for gi in 0..a.program.globals.len() {
+                        let g = a.program.globals[gi]
+                        if g.ns != ns_name && g.ns != "js" && g.ns != "cljs.core" && !ResolutionBase.has_namespace(g.ns) {
+                            a.needs_coordinator_bail = true
+                            break
+                        }
+                    }
+                }
                 a_opt = .Some(move a)
             }
         }
@@ -1999,6 +2053,7 @@ priv fn analyze_overlay_impl(
     release_compact_delta(move delta_shared)
 
     let .Some(a) = a_opt else {
+        std.sync.Shared.release(move mf_shared)
         let mh_back: Option<light_cljs.macro_host.MacroHost> = if had_mh { move mh_slot } else { .None }
         let le = err_out ?? LocatedAnalysisError {
             source_index: src_index
@@ -2029,10 +2084,12 @@ priv fn analyze_overlay_impl(
     if had_mh { mh_out.clear_worker_overlay_state() }
     let mh_back: Option<light_cljs.macro_host.MacroHost> = if had_mh { .Some(move mh_out) } else { .None }
     if err_out is .Some(le) {
+        std.sync.Shared.release(move mf_shared)
         ws_reclaim_worker_maps(mut ws, mut a)
         return (.Err(move le), move mh_back, bail, entered_engine)
     }
     if bail {
+        std.sync.Shared.release(move mf_shared)
         ws_reclaim_worker_maps(mut ws, mut a)
         return (.Err(LocatedAnalysisError {
             source_index: src_index
@@ -2040,6 +2097,45 @@ priv fn analyze_overlay_impl(
             error: light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail to coordinator"), span: default_err_sp }
         }), move mh_back, true, entered_engine)
     }
+
+    let mfree_ver: u64 = std.u64.MAX
+    let mfree_flags: Vec<bool> = []
+    if !a.deferred.is_empty() {
+        std.sync.Shared.with(mf_shared) { mf =>
+            mfree_ver = mf.version
+            let (u_macs, u_flo, u_fhi, u_na, u_lm, u_al) = light_cljs.compilation_session.NsMacroFilter.build_unqual_with_base(
+                mf.base,
+                mf.known_macros,
+                a.resolution.refers.view_of(),
+                a.ns
+            )
+            let fstack: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(64)
+            mfree_flags = Vec.with_capacity(a.deferred.len())
+            for ui in 0..a.deferred.len() {
+                if a.deferred[ui].is_macro {
+                    mfree_flags.push(false)
+                } else {
+                    let is_mf = light_cljs.compilation_session.is_deferred_unit_macro_free_with_base(
+                        a.deferred[ui].form,
+                        mf.base,
+                        u_macs,
+                        u_flo,
+                        u_fhi,
+                        u_na,
+                        u_lm,
+                        u_al,
+                        mf.known_macros,
+                        a.aliases.view_of(),
+                        a.resolution.refers.view_of(),
+                        a.ns,
+                        mut fstack
+                    )
+                    mfree_flags.push(is_mf)
+                }
+            }
+        }
+    }
+    std.sync.Shared.release(move mf_shared)
 
     a.program.namespace_entries.insert(ns_root, ns_name.clone())
     let changed_globals: Vec<(u64, light_cljs.ir.GlobalBinding, Option<Vec<light_cljs.ir.ProtocolMethod>>, bool)> = []
@@ -2111,6 +2207,8 @@ priv fn analyze_overlay_impl(
             observations: move obs_out
             macro_calls: mc_delta
             macro_nodes: a_macro_nodes
+            mfree_ver
+            mfree_flags: move mfree_flags
         }, move cb_out)),
         move mh_back,
         false,
@@ -2195,6 +2293,1218 @@ pub fn NamespaceJob.analyze_overlay_with_host_io_scratch_gs(
     (res, move out_mh, bail, poison)
 }
 
+priv struct FastDeltaRemap {
+    expr_shared: u64
+    expr_start: u64
+    local_shared: u64
+    local_start: u64
+    recur_shared: u64
+    recur_start: u64
+    string_shared: u64
+    string_start: u64
+    named_shared: u64
+    named_start: u64
+    first_global: u64
+    js_shared: u64
+    globals: Vec<light_cljs.ir.GlobalId>
+    js: Vec<light_cljs.ir.JsGlobalId>
+    lazy: Vec<light_cljs.ir.LazyTargetId>
+    top_shift_active: bool
+    top_expr_start: u64
+    top_local_start: u64
+    top_recur_start: u64
+    top_string_start: u64
+    top_named_start: u64
+    top_globals: Vec<light_cljs.ir.GlobalId>
+    top_js: Vec<light_cljs.ir.JsGlobalId>
+}
+
+@inline(always)
+priv fn fdr_expr(r: FastDeltaRemap, id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+    if id.index >= r.expr_shared {
+        light_cljs.ir.ExprId { index: r.expr_start + (id.index - r.expr_shared) }
+    } else if r.top_shift_active {
+        light_cljs.ir.ExprId { index: r.top_expr_start + id.index }
+    } else {
+        id
+    }
+}
+
+@inline(always)
+priv fn fdr_opt_expr(r: FastDeltaRemap, id: Option<light_cljs.ir.ExprId>) -> Option<light_cljs.ir.ExprId> {
+    match id { .Some(v) => .Some(fdr_expr(r, v)), .None => .None }
+}
+
+@inline(always)
+priv fn fdr_local(r: FastDeltaRemap, id: light_cljs.ir.LocalId) -> light_cljs.ir.LocalId {
+    if id.index >= r.local_shared {
+        light_cljs.ir.LocalId { index: r.local_start + (id.index - r.local_shared) }
+    } else if r.top_shift_active {
+        light_cljs.ir.LocalId { index: r.top_local_start + id.index }
+    } else {
+        id
+    }
+}
+
+@inline(always)
+priv fn fdr_opt_local(r: FastDeltaRemap, id: Option<light_cljs.ir.LocalId>) -> Option<light_cljs.ir.LocalId> {
+    match id { .Some(v) => .Some(fdr_local(r, v)), .None => .None }
+}
+
+@inline(always)
+priv fn fdr_recur(r: FastDeltaRemap, id: light_cljs.ir.RecurTargetId) -> light_cljs.ir.RecurTargetId {
+    if id.index >= r.recur_shared {
+        light_cljs.ir.RecurTargetId { index: r.recur_start + (id.index - r.recur_shared) }
+    } else if r.top_shift_active {
+        light_cljs.ir.RecurTargetId { index: r.top_recur_start + id.index }
+    } else {
+        id
+    }
+}
+
+@inline(always)
+priv fn fdr_string(r: FastDeltaRemap, id: light_cljs.ir.StringId) -> light_cljs.ir.StringId {
+    if id.index >= r.string_shared {
+        light_cljs.ir.StringId { index: r.string_start + (id.index - r.string_shared) }
+    } else if r.top_shift_active {
+        light_cljs.ir.StringId { index: r.top_string_start + id.index }
+    } else {
+        id
+    }
+}
+
+@inline(always)
+priv fn fdr_named(r: FastDeltaRemap, id: light_cljs.ir.NamedLiteralId) -> light_cljs.ir.NamedLiteralId {
+    if id.index >= r.named_shared {
+        light_cljs.ir.NamedLiteralId { index: r.named_start + (id.index - r.named_shared) }
+    } else if r.top_shift_active {
+        light_cljs.ir.NamedLiteralId { index: r.top_named_start + id.index }
+    } else {
+        id
+    }
+}
+
+@inline(always)
+priv fn fdr_global(r: FastDeltaRemap, id: light_cljs.ir.GlobalId) -> light_cljs.ir.GlobalId {
+    if id.index >= r.first_global {
+        r.globals[id.index - r.first_global]
+    } else if r.top_shift_active {
+        r.top_globals[id.index]
+    } else {
+        id
+    }
+}
+
+@inline(always)
+priv fn fdr_opt_global(r: FastDeltaRemap, id: Option<light_cljs.ir.GlobalId>) -> Option<light_cljs.ir.GlobalId> {
+    match id { .Some(v) => .Some(fdr_global(r, v)), .None => .None }
+}
+
+@inline(always)
+priv fn fdr_js(r: FastDeltaRemap, id: light_cljs.ir.JsGlobalId) -> light_cljs.ir.JsGlobalId {
+    if id.index >= r.js_shared && !r.js.is_empty() {
+        r.js[id.index - r.js_shared]
+    } else if r.top_shift_active && id.index < r.top_js.len() {
+        r.top_js[id.index]
+    } else {
+        id
+    }
+}
+
+@inline(always)
+priv fn fdr_lazy(r: FastDeltaRemap, id: light_cljs.ir.LazyTargetId) -> light_cljs.ir.LazyTargetId {
+    if id.index < r.lazy.len() { r.lazy[id.index] } else { id }
+}
+
+priv fn fdr_exprs(r: FastDeltaRemap, mut xs: [light_cljs.ir.ExprId]) {
+    for x in mut xs { x = fdr_expr(r, x) }
+}
+
+priv fn fdr_locals(r: FastDeltaRemap, mut xs: [light_cljs.ir.LocalId]) {
+    for x in mut xs { x = fdr_local(r, x) }
+}
+
+priv fn fdr_pairs(r: FastDeltaRemap, mut xs: [light_cljs.ir.ExprPair]) {
+    for p in mut xs {
+        p = light_cljs.ir.ExprPair { first: fdr_expr(r, p.first), second: fdr_expr(r, p.second) }
+    }
+}
+
+priv fn fdr_inits(r: FastDeltaRemap, mut xs: [light_cljs.ir.LocalInit]) {
+    for li in mut xs {
+        li = light_cljs.ir.LocalInit { local: fdr_local(r, li.local), init: fdr_expr(r, li.init) }
+    }
+}
+
+priv fn fdr_methods(r: FastDeltaRemap, mut ms: [light_cljs.ir.FnMethod]) {
+    for m in mut ms {
+        fdr_locals(r, mut m.params)
+        fdr_locals(r, mut m.captures)
+        m.rest = fdr_opt_local(r, m.rest)
+        m.body = fdr_expr(r, m.body)
+        m.target = fdr_recur(r, m.target)
+    }
+}
+
+priv fn fdr_dispatch_methods(r: FastDeltaRemap, mut ms: [light_cljs.ir.DispatchMethod]) {
+    for dm in mut ms {
+        fdr_locals(r, mut dm.method.params)
+        fdr_locals(r, mut dm.method.captures)
+        dm.method.rest = fdr_opt_local(r, dm.method.rest)
+        dm.method.body = fdr_expr(r, dm.method.body)
+        dm.method.target = fdr_recur(r, dm.method.target)
+    }
+}
+
+priv fn fdr_expr_kind(r: FastDeltaRemap, mut kind: light_cljs.ir.ExprKind) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .JsArguments | .LoadableType | .CoreFn(_) => ()
+        .String(sid) => { kind = .String(fdr_string(r, sid)) }
+        .Keyword(nid) => { kind = .Keyword(fdr_named(r, nid)) }
+        .Symbol(nid) => { kind = .Symbol(fdr_named(r, nid)) }
+        .Local(lid) => { kind = .Local(fdr_local(r, lid)) }
+        .Global(gid) => { kind = .Global(fdr_global(r, gid)) }
+        .JsGlobal(jid) => { kind = .JsGlobal(fdr_js(r, jid)) }
+        .Loadable { target, class } => {
+            kind = .Loadable { target: fdr_lazy(r, target), class: fdr_expr(r, class) }
+        }
+        .DefinitionTest { value, unit } => {
+            kind = .DefinitionTest { value: fdr_expr(r, value), unit }
+        }
+        .NamespaceView { ns, value } => {
+            kind = .NamespaceView { ns: fdr_string(r, ns), value: fdr_expr(r, value) }
+        }
+        .ThisAs { binding, body } => {
+            kind = .ThisAs { binding: fdr_local(r, binding), body: fdr_expr(r, body) }
+        }
+        .QualifiedMethod { .. } => {
+            let .QualifiedMethod { class, method } = std.mem.replace(mut kind, .Nil) else { return }
+            kind = .QualifiedMethod { class: fdr_expr(r, class), method: move method }
+        }
+        .CopyArguments(id) => { kind = .CopyArguments(fdr_expr(r, id)) }
+        .WithOutStr(id) => { kind = .WithOutStr(fdr_expr(r, id)) }
+        .Exists(id) => { kind = .Exists(fdr_expr(r, id)) }
+        .BindingExists(id) => { kind = .BindingExists(fdr_expr(r, id)) }
+        .BooleanHint(id) => { kind = .BooleanHint(fdr_expr(r, id)) }
+        .Throw(id) => { kind = .Throw(fdr_expr(r, id)) }
+        .Await(id) => { kind = .Await(fdr_expr(r, id)) }
+        .Property { .. } => {
+            let .Property { receiver, property } = std.mem.replace(mut kind, .Nil) else { return }
+            kind = .Property { receiver: fdr_expr(r, receiver), property: move property }
+        }
+        .WithMeta { value, metadata } => {
+            kind = .WithMeta { value: fdr_expr(r, value), metadata: fdr_expr(r, metadata) }
+        }
+        .Var { definition, value, symbol, metadata } => {
+            kind = .Var {
+                definition
+                value: fdr_expr(r, value)
+                symbol: fdr_named(r, symbol)
+                metadata: fdr_opt_expr(r, metadata)
+            }
+        }
+        .JsDelete { receiver, key } => {
+            kind = .JsDelete { receiver: fdr_expr(r, receiver), key: fdr_expr(r, key) }
+        }
+        .ProtocolPredicate { .. } => {
+            let .ProtocolPredicate { protocol, value, key, direct } = std.mem.replace(mut kind, .Nil) else { return }
+            kind = .ProtocolPredicate {
+                protocol: fdr_expr(r, protocol)
+                value: fdr_expr(r, value)
+                key: move key
+                direct
+            }
+        }
+        .SetGlobal { target, value } => {
+            kind = .SetGlobal { target: fdr_expr(r, target), value: fdr_expr(r, value) }
+        }
+        .If { test_expr, yes, no } => {
+            kind = .If { test_expr: fdr_expr(r, test_expr), yes: fdr_expr(r, yes), no: fdr_expr(r, no) }
+        }
+        .InstanceOf { class, value } => {
+            kind = .InstanceOf { class: fdr_expr(r, class), value: fdr_expr(r, value) }
+        }
+        .DefProtocol { .. } => {
+            let .DefProtocol { global, methods, via_metadata } = std.mem.replace(mut kind, .Nil) else { return }
+            for pm in mut methods { pm.global = fdr_global(r, pm.global) }
+            kind = .DefProtocol { global: fdr_global(r, global), methods: move methods, via_metadata }
+        }
+        .ReaderLiteral { .. } => {
+            let .ReaderLiteral { kind: rkind, items, quoted } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut items)
+            kind = .ReaderLiteral { kind: rkind, items: move items, quoted }
+        }
+        .List(_) => {
+            let .List(items) = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut items)
+            kind = .List(move items)
+        }
+        .Vector(_) => {
+            let .Vector(items) = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut items)
+            kind = .Vector(move items)
+        }
+        .Map(_) => {
+            let .Map(items) = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut items)
+            kind = .Map(move items)
+        }
+        .Set(_) => {
+            let .Set(items) = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut items)
+            kind = .Set(move items)
+        }
+        .LiteralMap(_) => {
+            let .LiteralMap(items) = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut items)
+            kind = .LiteralMap(move items)
+        }
+        .LiteralSet(_) => {
+            let .LiteralSet(items) = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut items)
+            kind = .LiteralSet(move items)
+        }
+        .Do(_) => {
+            let .Do(items) = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut items)
+            kind = .Do(move items)
+        }
+        .JsTemplate { .. } => {
+            let .JsTemplate { segments, args } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut args)
+            kind = .JsTemplate { segments: move segments, args: move args }
+        }
+        .Recur { .. } => {
+            let .Recur { target, args } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut args)
+            kind = .Recur { target: fdr_recur(r, target), args: move args }
+        }
+        .JsIndex { .. } => {
+            let .JsIndex { receiver, indices } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut indices)
+            kind = .JsIndex { receiver: fdr_expr(r, receiver), indices: move indices }
+        }
+        .MethodCall { .. } => {
+            let .MethodCall { receiver, method, args } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut args)
+            kind = .MethodCall { receiver: fdr_expr(r, receiver), method: move method, args: move args }
+        }
+        .Construct { .. } => {
+            let .Construct { callee, args } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut args)
+            kind = .Construct { callee: fdr_expr(r, callee), args: move args }
+        }
+        .Call { .. } => {
+            let .Call { callee, args } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_exprs(r, mut args)
+            kind = .Call { callee: fdr_expr(r, callee), args: move args }
+        }
+        .Assert { .. } => {
+            let .Assert { test_expr, message, form } = std.mem.replace(mut kind, .Nil) else { return }
+            kind = .Assert {
+                test_expr: fdr_expr(r, test_expr)
+                message: fdr_opt_expr(r, message)
+                form: fdr_string(r, form)
+            }
+        }
+        .Def { .. } => {
+            let .Def { global, init, test_expr, once } = std.mem.replace(mut kind, .Nil) else { return }
+            kind = .Def {
+                global: fdr_global(r, global)
+                init: fdr_opt_expr(r, init)
+                test_expr: fdr_opt_expr(r, test_expr)
+                once
+            }
+        }
+        .Binding { .. } => {
+            let .Binding { bindings, body } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_pairs(r, mut bindings)
+            kind = .Binding { bindings: move bindings, body: fdr_expr(r, body) }
+        }
+        .Let { .. } => {
+            let .Let { bindings, body } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_inits(r, mut bindings)
+            kind = .Let { bindings: move bindings, body: fdr_expr(r, body) }
+        }
+        .LetFn { .. } => {
+            let .LetFn { bindings, body } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_inits(r, mut bindings)
+            kind = .LetFn { bindings: move bindings, body: fdr_expr(r, body) }
+        }
+        .Loop { .. } => {
+            let .Loop { target, bindings, body } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_inits(r, mut bindings)
+            kind = .Loop { target: fdr_recur(r, target), bindings: move bindings, body: fdr_expr(r, body) }
+        }
+        .Try { .. } => {
+            let .Try { body, catches, finally_expr } = std.mem.replace(mut kind, .Nil) else { return }
+            for c in mut catches {
+                c = light_cljs.ir.CatchClause {
+                    class: fdr_opt_expr(r, c.class)
+                    binding: fdr_local(r, c.binding)
+                    body: fdr_expr(r, c.body)
+                }
+            }
+            kind = .Try {
+                body: fdr_expr(r, body)
+                catches: move catches
+                finally_expr: fdr_opt_expr(r, finally_expr)
+            }
+        }
+        .Case { .. } => {
+            let .Case { strict, keyword_tests, test_expr, branches, default_branch } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_pairs(r, mut branches)
+            kind = .Case {
+                strict
+                keyword_tests
+                test_expr: fdr_expr(r, test_expr)
+                branches: move branches
+                default_branch: fdr_opt_expr(r, default_branch)
+            }
+        }
+        .Fn { .. } => {
+            let .Fn { name, methods } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_methods(r, mut methods)
+            kind = .Fn { name: fdr_opt_local(r, name), methods: move methods }
+        }
+        .ExtendType { .. } => {
+            let .ExtendType { instance, return_target, target, methods } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_dispatch_methods(r, mut methods)
+            kind = .ExtendType {
+                instance
+                return_target
+                target: fdr_expr(r, target)
+                methods: move methods
+            }
+        }
+        .Reify { .. } => {
+            let .Reify { metadata, captures, methods } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_locals(r, mut captures)
+            fdr_dispatch_methods(r, mut methods)
+            kind = .Reify {
+                metadata: fdr_opt_expr(r, metadata)
+                captures: move captures
+                methods: move methods
+            }
+        }
+        .DefType { .. } => {
+            let .DefType { record, global, methods, layout } = std.mem.replace(mut kind, .Nil) else { return }
+            fdr_dispatch_methods(r, mut methods)
+            let lv = std.Box.take(mut layout)
+            lv.constructor = fdr_opt_global(r, lv.constructor)
+            lv.body = fdr_opt_expr(r, lv.body)
+            lv.masks = fdr_opt_expr(r, lv.masks)
+            lv.map_constructor = fdr_opt_global(r, lv.map_constructor)
+            kind = .DefType {
+                record
+                global: fdr_global(r, global)
+                methods: move methods
+                layout: std.Box.new(move lv)
+            }
+        }
+    }
+}
+
+priv fn clone_reader_ctx_local(ctx: light_cljs.ir.RuntimeReaderNamespace) -> light_cljs.ir.RuntimeReaderNamespace {
+    let aliases: Vec<(str, str)> = Vec.with_capacity(ctx.aliases.len())
+    for i in 0..ctx.aliases.len() { aliases.push((ctx.aliases[i].0.clone(), ctx.aliases[i].1.clone())) }
+    let refers: Vec<(str, str, str)> = Vec.with_capacity(ctx.refers.len())
+    for i in 0..ctx.refers.len() { refers.push((ctx.refers[i].0.clone(), ctx.refers[i].1.clone(), ctx.refers[i].2.clone())) }
+    let excludes: Vec<str> = Vec.with_capacity(ctx.excludes.len())
+    for i in 0..ctx.excludes.len() { excludes.push(ctx.excludes[i].clone()) }
+    let macros: Vec<str> = Vec.with_capacity(ctx.macros.len())
+    for i in 0..ctx.macros.len() { macros.push(ctx.macros[i].clone()) }
+    light_cljs.ir.RuntimeReaderNamespace { aliases, refers, excludes, macros }
+}
+
+priv fn append_delta_owned_fast(
+    mut target: light_cljs.ir.Program
+    move fragment: light_cljs.ir.Program
+    shared: light_cljs.program_fragment.SharedPrefix
+    own_namespace: str
+    mut store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    base_lazy_ns: u64
+    changed_globals: [(u64, light_cljs.ir.GlobalBinding, Option<Vec<light_cljs.ir.ProtocolMethod>>, bool)]
+    removed_record_constructors: [light_cljs.ir.GlobalId]
+    mut target_js_index: Map<str, u64>
+    mut target_js_indexed: u64
+) -> (light_cljs.ir.ExprId, FastDeltaRemap, light_cljs.name_index.NameIndex) {
+    let r = FastDeltaRemap {
+        expr_shared: shared.exprs
+        expr_start: target.exprs.len()
+        local_shared: shared.locals
+        local_start: target.locals.len()
+        recur_shared: shared.recur_targets
+        recur_start: target.recur_targets.len()
+        string_shared: shared.strings
+        string_start: target.strings.len()
+        named_shared: shared.named_literals
+        named_start: target.named_literals.len()
+        first_global: shared.globals
+        js_shared: shared.js_globals
+        globals: Vec.with_capacity(fragment.globals.len())
+        js: Vec.with_capacity(fragment.js_globals.len())
+        lazy: Vec.with_capacity(fragment.lazy_targets.len())
+        top_shift_active: false
+        top_expr_start: 0
+        top_local_start: 0
+        top_recur_start: 0
+        top_string_start: 0
+        top_named_start: 0
+        top_globals: []
+        top_js: []
+    }
+    for ni in 0..fragment.namespaces.len() {
+        let nm = fragment.namespaces[ni]
+        if !target.namespaces.contains(nm) {
+            target.namespaces.push(nm.clone())
+        }
+    }
+    if fragment.reader_contexts.get_view(own_namespace) is .Some(ctx) {
+        let replace = match target.reader_contexts.get_view(own_namespace) {
+            .Some(cur) => cur != ctx
+            .None => true
+        }
+        if replace {
+            target.reader_contexts.insert(own_namespace.clone(), clone_reader_ctx_local(ctx))
+        }
+    }
+    if fragment.namespace_imports.get_view(own_namespace) is .Some(imps) {
+        let copy: Vec<(str, str)> = Vec.with_capacity(imps.len())
+        for ii in 0..imps.len() {
+            copy.push((imps[ii].0.clone(), imps[ii].1.clone()))
+        }
+        target.namespace_imports.insert(own_namespace.clone(), move copy)
+    }
+
+    let cur_names = names
+    let min_mut_node = store.node_count()
+    std.Vec.drain_with(move fragment.globals) { move ng =>
+        let existing: Option<u64> = match store.get_str(cur_names, ng.ns, ng.name) {
+            .Some(id) => .Some(id.index)
+            .None => .None
+        }
+        let gid: light_cljs.ir.GlobalId = match existing {
+            .Some(idx) => {
+                if ng.declared {
+                    target.globals[idx].declared = true
+                    target.globals[idx].unbound = false
+                    target.globals[idx].type_descriptor = ng.type_descriptor
+                    target.globals[idx].constant = ng.constant
+                    target.globals[idx].define = ng.define
+                    target.globals[idx].boolean_tag = ng.boolean_tag
+                }
+                if ng.metadata is .Some(mid) {
+                    target.globals[idx].metadata = .Some(fdr_expr(r, mid))
+                }
+                light_cljs.ir.GlobalId { index: idx }
+            }
+            .None => {
+                let id = light_cljs.ir.GlobalId { index: target.globals.len() }
+                ng.metadata = fdr_opt_expr(r, ng.metadata)
+                let ir = store.insert_mut_since(cur_names, min_mut_node, ng.ns, ng.name, id)
+                cur_names = ir.index
+                target.globals.push(move ng)
+                id
+            }
+        }
+        r.globals.push(gid)
+    }
+
+    if !fragment.js_globals.is_empty() {
+        while target_js_indexed < target.js_globals.len() {
+            let k = an_js_path_key(target.js_globals[target_js_indexed].path.view_of())
+            if !target_js_index.contains(k) {
+                target_js_index.insert(move k, target_js_indexed)
+            }
+            target_js_indexed += 1
+        }
+        std.Vec.drain_with(move fragment.js_globals) { move jg =>
+            let k = an_js_path_key(jg.path.view_of())
+            let jid: light_cljs.ir.JsGlobalId = match target_js_index.lookup(k) {
+                .Some(idx) => light_cljs.ir.JsGlobalId { index: idx }
+                .None => {
+                    let id = light_cljs.ir.JsGlobalId { index: target.js_globals.len() }
+                    target.js_globals.push(move jg)
+                    target_js_index.insert(move k, id.index)
+                    target_js_indexed = target.js_globals.len()
+                    id
+                }
+            }
+            r.js.push(jid)
+        }
+    }
+
+    std.Vec.drain_with(move fragment.lazy_targets) { move lt =>
+        let lns_idx: u64 = if lt.ns_index < base_lazy_ns {
+            lt.ns_index
+        } else {
+            let lns_name = fragment.lazy_namespaces[lt.ns_index - base_lazy_ns]
+            for ti in 0..target.lazy_namespaces.len() {
+                if target.lazy_namespaces[ti] == lns_name { break ti }
+            } else {
+                let next = target.lazy_namespaces.len()
+                target.lazy_namespaces.push(lns_name.clone())
+                next
+            }
+        }
+        let next_idx = target.lazy_targets.len()
+        target.lazy_targets.push(light_cljs.ir.LazyTarget {
+            site: fdr_expr(r, lt.site)
+            ns_index: lns_idx
+            global: fdr_opt_global(r, lt.global)
+        })
+        r.lazy.push(light_cljs.ir.LazyTargetId { index: next_idx })
+    }
+
+    let ne_keys = fragment.namespace_entries.keys_view()
+    for ki in 0..ne_keys.len() {
+        let eid = ne_keys[ki]
+        if fragment.namespace_entries.get_view(eid) is .Some(nm) {
+            target.namespace_entries.insert(fdr_expr(r, eid), nm.to_owned())
+        }
+    }
+
+    for rt in mut fragment.recur_targets {
+        fdr_locals(r, mut rt.params)
+    }
+    std.Vec.append_move(mut target.strings, move fragment.strings)
+    std.Vec.append_move(mut target.named_literals, move fragment.named_literals)
+    std.Vec.append_move(mut target.locals, move fragment.locals)
+    std.Vec.append_move(mut target.recur_targets, move fragment.recur_targets)
+
+    let p_keys = fragment.protocols.keys_view()
+    for pi in 0..p_keys.len() {
+        let gid = p_keys[pi]
+        if fragment.protocols.get_view(gid) is .Some(ms) {
+            let copy = clone_protocol_methods(ms.view_of())
+            for pm in mut copy { pm.global = fdr_global(r, pm.global) }
+            target.protocols.insert(fdr_global(r, gid), move copy)
+        }
+    }
+    let rci = fragment.record_constructors.items_view()
+    for ri in 0..rci.len() {
+        let _ = target.record_constructors.insert(fdr_global(r, rci[ri]))
+    }
+    for ri in 0..removed_record_constructors.len() {
+        let _ = target.record_constructors.remove(fdr_global(r, removed_record_constructors[ri]))
+    }
+    let fbk = fragment.field_bindings.keys_view()
+    for fi in 0..fbk.len() {
+        let lid = fbk[fi]
+        if fragment.field_bindings.get_view(lid) is .Some(info) {
+            target.field_bindings.insert(
+                fdr_local(r, lid),
+                light_cljs.ir.FieldBindingInfo {
+                    target: fdr_recur(r, info.target)
+                    mutable: info.mutable
+                }
+            )
+        }
+    }
+    let tmi = fragment.type_methods.items_view()
+    for ti in 0..tmi.len() {
+        let _ = target.type_methods.insert(fdr_recur(r, tmi[ti]))
+    }
+    let mfi = fragment.macro_functions.items_view()
+    for mi in 0..mfi.len() {
+        let _ = target.macro_functions.insert(fdr_expr(r, mfi[mi]))
+    }
+
+    let g_identity = for gi in 0..r.globals.len() {
+        if r.globals[gi].index != r.first_global + gi { break false }
+    } else { true }
+    let is_identity = !r.top_shift_active
+        && r.expr_start == r.expr_shared
+        && r.local_start == r.local_shared
+        && r.recur_start == r.recur_shared
+        && r.string_start == r.string_shared
+        && r.named_start == r.named_shared
+        && r.js.is_empty()
+        && r.lazy.is_empty()
+        && g_identity
+    if !is_identity {
+        for ex in mut fragment.exprs {
+            fdr_expr_kind(r, mut ex.kind)
+        }
+    }
+    let frag_root = fragment.root
+    std.Vec.append_move(mut target.exprs, move fragment.exprs)
+
+    for ci in 0..changed_globals.len() {
+        let (idx, binding, protos, is_rec) = changed_globals[ci]
+        let g = fdr_global(r, light_cljs.ir.GlobalId { index: idx })
+        let b = light_cljs.program_fragment.clone_global_binding(binding)
+        b.metadata = fdr_opt_expr(r, b.metadata)
+        target.globals[g.index] = move b
+        if protos is .Some(ms) {
+            let remapped_ms = clone_protocol_methods(ms.view_of())
+            for pm in mut remapped_ms { pm.global = fdr_global(r, pm.global) }
+            target.protocols.insert(g, move remapped_ms)
+        }
+        if is_rec {
+            let _ = target.record_constructors.insert(g)
+        }
+    }
+    (fdr_expr(r, frag_root), move r, cur_names)
+}
+
+priv fn append_delta_batch_fast(
+    mut target: light_cljs.ir.Program
+    move fragment: light_cljs.ir.Program
+    shared: light_cljs.program_fragment.SharedPrefix
+    own_namespace: str
+    mut target_js_index: Map<str, u64>
+    mut target_js_indexed: u64
+) {
+    let r = FastDeltaRemap {
+        expr_shared: shared.exprs
+        expr_start: target.exprs.len()
+        local_shared: shared.locals
+        local_start: target.locals.len()
+        recur_shared: shared.recur_targets
+        recur_start: target.recur_targets.len()
+        string_shared: shared.strings
+        string_start: target.strings.len()
+        named_shared: shared.named_literals
+        named_start: target.named_literals.len()
+        first_global: shared.globals
+        js_shared: shared.js_globals
+        globals: []
+        js: Vec.with_capacity(fragment.js_globals.len())
+        lazy: []
+        top_shift_active: false
+        top_expr_start: 0
+        top_local_start: 0
+        top_recur_start: 0
+        top_string_start: 0
+        top_named_start: 0
+        top_globals: []
+        top_js: []
+    }
+    if fragment.reader_contexts.get_view(own_namespace) is .Some(ctx) {
+        let replace = match target.reader_contexts.get_view(own_namespace) {
+            .Some(cur) => cur != ctx
+            .None => true
+        }
+        if replace {
+            target.reader_contexts.insert(own_namespace.clone(), clone_reader_ctx_local(ctx))
+        }
+    }
+    if fragment.namespace_imports.get_view(own_namespace) is .Some(imps) {
+        let copy: Vec<(str, str)> = Vec.with_capacity(imps.len())
+        for ii in 0..imps.len() {
+            copy.push((imps[ii].0.clone(), imps[ii].1.clone()))
+        }
+        target.namespace_imports.insert(own_namespace.clone(), move copy)
+    }
+    if !fragment.js_globals.is_empty() {
+        while target_js_indexed < target.js_globals.len() {
+            let k = an_js_path_key(target.js_globals[target_js_indexed].path.view_of())
+            if !target_js_index.contains(k) {
+                target_js_index.insert(move k, target_js_indexed)
+            }
+            target_js_indexed += 1
+        }
+        std.Vec.drain_with(move fragment.js_globals) { move jg =>
+            let k = an_js_path_key(jg.path.view_of())
+            let jid: light_cljs.ir.JsGlobalId = match target_js_index.lookup(k) {
+                .Some(idx) => light_cljs.ir.JsGlobalId { index: idx }
+                .None => {
+                    let id = light_cljs.ir.JsGlobalId { index: target.js_globals.len() }
+                    target.js_globals.push(move jg)
+                    target_js_index.insert(move k, id.index)
+                    target_js_indexed = target.js_globals.len()
+                    id
+                }
+            }
+            r.js.push(jid)
+        }
+    }
+    for rt in mut fragment.recur_targets {
+        fdr_locals(r, mut rt.params)
+    }
+    std.Vec.append_move(mut target.strings, move fragment.strings)
+    std.Vec.append_move(mut target.named_literals, move fragment.named_literals)
+    std.Vec.append_move(mut target.locals, move fragment.locals)
+    std.Vec.append_move(mut target.recur_targets, move fragment.recur_targets)
+    let fbk = fragment.field_bindings.keys_view()
+    for fi in 0..fbk.len() {
+        let lid = fbk[fi]
+        if fragment.field_bindings.get_view(lid) is .Some(info) {
+            target.field_bindings.insert(
+                fdr_local(r, lid),
+                light_cljs.ir.FieldBindingInfo {
+                    target: fdr_recur(r, info.target)
+                    mutable: info.mutable
+                }
+            )
+        }
+    }
+    let tmi = fragment.type_methods.items_view()
+    for ti in 0..tmi.len() {
+        let _ = target.type_methods.insert(fdr_recur(r, tmi[ti]))
+    }
+    let mfi = fragment.macro_functions.items_view()
+    for mi in 0..mfi.len() {
+        let _ = target.macro_functions.insert(fdr_expr(r, mfi[mi]))
+    }
+    let is_identity = !r.top_shift_active
+        && r.expr_start == r.expr_shared
+        && r.local_start == r.local_shared
+        && r.recur_start == r.recur_shared
+        && r.string_start == r.string_shared
+        && r.named_start == r.named_shared
+        && r.js.is_empty()
+        && r.globals.is_empty()
+        && r.lazy.is_empty()
+    if !is_identity {
+        for ex in mut fragment.exprs {
+            fdr_expr_kind(r, mut ex.kind)
+        }
+    }
+    std.Vec.append_move(mut target.exprs, move fragment.exprs)
+}
+
+priv struct PreCompiledBody {
+    program: light_cljs.ir.Program
+    shared: light_cljs.program_fragment.SharedPrefix
+    top_ids: FastDeltaRemap
+    placeholders: Vec<(u64, u64)>
+    had_deferred: bool
+}
+
+pub struct PreCompiledMacroProvider {
+    pub source_index: u64
+    pub ns_name: str
+    pub fname: str
+    pub r#requires: Vec<str>
+    top_prog: light_cljs.ir.Program
+    top_root: light_cljs.ir.ExprId
+    body_prog: light_cljs.ir.Program
+    body_shared: light_cljs.program_fragment.SharedPrefix
+    body_placeholders: Vec<(u64, u64)>
+    pub has_deferred: bool
+    pub macros: Vec<(str, str, str, u64, u64)>
+    pub delta_ops: Vec<light_cljs.macro_host.MacroDeltaOp>
+    pub observations: light_cljs.dependency_manifest.ObservationLog
+}
+
+priv fn extract_body_delta_program(
+    move full: light_cljs.ir.Program
+    shared: light_cljs.program_fragment.SharedPrefix
+) -> light_cljs.ir.Program {
+    let out = light_cljs.ir.Program.new()
+    if shared.exprs < full.exprs.len() {
+        out.exprs = Vec.with_capacity(full.exprs.len() - shared.exprs)
+        let i: u64 = 0
+        std.Vec.drain_with(move full.exprs) { move e =>
+            if i >= shared.exprs { out.exprs.push(move e) }
+            i += 1
+        }
+    }
+    if shared.locals < full.locals.len() {
+        out.locals = Vec.with_capacity(full.locals.len() - shared.locals)
+        let i: u64 = 0
+        std.Vec.drain_with(move full.locals) { move x =>
+            if i >= shared.locals { out.locals.push(move x) }
+            i += 1
+        }
+    }
+    if shared.recur_targets < full.recur_targets.len() {
+        out.recur_targets = Vec.with_capacity(full.recur_targets.len() - shared.recur_targets)
+        let i: u64 = 0
+        std.Vec.drain_with(move full.recur_targets) { move x =>
+            if i >= shared.recur_targets { out.recur_targets.push(move x) }
+            i += 1
+        }
+    }
+    if shared.strings < full.strings.len() {
+        out.strings = Vec.with_capacity(full.strings.len() - shared.strings)
+        let i: u64 = 0
+        std.Vec.drain_with(move full.strings) { move x =>
+            if i >= shared.strings { out.strings.push(move x) }
+            i += 1
+        }
+    }
+    if shared.named_literals < full.named_literals.len() {
+        out.named_literals = Vec.with_capacity(full.named_literals.len() - shared.named_literals)
+        let i: u64 = 0
+        std.Vec.drain_with(move full.named_literals) { move x =>
+            if i >= shared.named_literals { out.named_literals.push(move x) }
+            i += 1
+        }
+    }
+    if shared.globals < full.globals.len() {
+        out.globals = Vec.with_capacity(full.globals.len() - shared.globals)
+        let i: u64 = 0
+        std.Vec.drain_with(move full.globals) { move x =>
+            if i >= shared.globals { out.globals.push(move x) }
+            i += 1
+        }
+    }
+    if shared.js_globals < full.js_globals.len() {
+        out.js_globals = Vec.with_capacity(full.js_globals.len() - shared.js_globals)
+        let i: u64 = 0
+        std.Vec.drain_with(move full.js_globals) { move x =>
+            if i >= shared.js_globals { out.js_globals.push(move x) }
+            i += 1
+        }
+    }
+    let fbk = full.field_bindings.keys_view()
+    for i in 0..fbk.len() {
+        if full.field_bindings.get_view(fbk[i]) is .Some(info) {
+            out.field_bindings.insert(fbk[i], light_cljs.ir.FieldBindingInfo { target: info.target, mutable: info.mutable })
+        }
+    }
+    let tmi = full.type_methods.items_view()
+    for i in 0..tmi.len() {
+        if tmi[i].index >= shared.recur_targets {
+            let _ = out.type_methods.insert(tmi[i])
+        }
+    }
+    let mfi = full.macro_functions.items_view()
+    for i in 0..mfi.len() {
+        if mfi[i].index >= shared.exprs {
+            let _ = out.macro_functions.insert(mfi[i])
+        }
+    }
+    move out
+}
+
+pub fn precompile_independent_macro_ns_io(
+    move inp: NamespaceInput
+    opts: light_cljs.ir.AnalysisOptions
+    scope_override: Option<u64>
+    assertions_enabled: bool
+    path: str
+) -> Option<PreCompiledMacroProvider> needs { light_cljs.build_services.ResourceIo } {
+    let ns_name = inp.name.clone()
+    let src_idx = inp.source_index
+    let fname = inp.resolution.source_name.clone() ?? ns_name.clone()
+    let reqs = light_cljs.emitter.clone_strs(inp.r#requires.view_of())
+    let local_na = NamespaceAnalysis.new(opts, scope_override, assertions_enabled)
+    local_na.macro_host.set_record_deltas(true)
+    local_na.register_source_site(src_idx, ns_name, .Some(path.clone()))
+    local_na.set_analyzing_site(src_idx, ns_name, .Some(path.clone()))
+    let lrefs = match try local_na.analyze_one_owned_io_prechecked(move inp, false, true) {
+        .Ok(r) => move r
+        .Err(_) => return .None
+    }
+    if !lrefs.is_empty()
+        || !local_na.warnings.is_empty()
+        || local_na.macro_host.uses_classify()
+        || local_na.data_reader_count() > 0
+        || !local_na.program.lazy_targets.is_empty()
+        || !local_na.program.protocols.is_empty()
+        || !local_na.program.record_constructors.is_empty() {
+        return .None
+    }
+    for gi in 0..local_na.program.globals.len() {
+        if local_na.program.globals[gi].declared && local_na.program.globals[gi].ns != ns_name {
+            return .None
+        }
+    }
+    let has_deferred = local_na.pending_unit_stats(0).0 > 0
+    let top_root = local_na.roots[0]
+    let top_prog = light_cljs.program_fragment.clone_program(local_na.program)
+    let ne_keys = local_na.program.namespace_entries.keys_view()
+    for ki in 0..ne_keys.len() {
+        let eid = ne_keys[ki]
+        if local_na.program.namespace_entries.get_view(eid) is .Some(nm) {
+            top_prog.namespace_entries.insert(eid, nm.to_owned())
+        }
+    }
+    let mfi_top = local_na.program.macro_functions.items_view()
+    for mi in 0..mfi_top.len() {
+        let _ = top_prog.macro_functions.insert(mfi_top[mi])
+    }
+    let body_shared = empty_shared_prefix(
+        local_na.program.exprs.len(),
+        local_na.program.locals.len(),
+        local_na.program.recur_targets.len(),
+        local_na.program.strings.len(),
+        local_na.program.named_literals.len(),
+        local_na.program.globals.len(),
+        local_na.program.js_globals.len(),
+        local_na.program.namespaces.len()
+    )
+    let body_placeholders: Vec<(u64, u64)> = []
+    if has_deferred {
+        let dlrefs = match try local_na.drain_front_io() {
+            .Ok(.Some(r)) => move r
+            .Ok(.None) => []
+            .Err(_) => return .None
+        }
+        if !dlrefs.is_empty()
+            || !local_na.warnings.is_empty()
+            || local_na.macro_host.uses_classify()
+            || local_na.data_reader_count() > 0
+            || !local_na.program.lazy_targets.is_empty()
+            || !local_na.program.protocols.is_empty()
+            || !local_na.program.record_constructors.is_empty() {
+            return .None
+        }
+        for gi in 0..body_shared.globals {
+            if local_na.program.globals[gi] != top_prog.globals[gi] {
+                return .None
+            }
+        }
+        for gi in body_shared.globals..local_na.program.globals.len() {
+            if local_na.program.globals[gi].declared && local_na.program.globals[gi].ns != ns_name {
+                return .None
+            }
+        }
+        if local_na.program.field_bindings.len() != top_prog.field_bindings.len() {
+            return .None
+        }
+        body_placeholders = std.mem.take(mut local_na.last_drained_placeholders)
+    }
+    if local_na.macro_host.sync_definitions_delta_io(local_na.program) is .Err(_) {
+        return .None
+    }
+    if local_na.macro_host.uses_classify() || local_na.data_reader_count() > 0 {
+        return .None
+    }
+    let delta_ops = local_na.macro_host.clone_delta_log()
+    for i in 0..delta_ops.len() {
+        let gsp_opt: Option<Vec<u8>> = match delta_ops[i] {
+            .EvalUnit { unit_js, gsp } if gsp.is_empty() => {
+                bbp.vm.eval_core.compile_script_gsp("($unit_js)(globalThis.__lightRt); null;")
+            }
+            .RegisterMacro { unit_js, gsp, .. } if gsp.is_empty() => {
+                bbp.vm.eval_core.compile_script_gsp("($unit_js)(globalThis.__lightRt);")
+            }
+            _ => .None
+        }
+        if move gsp_opt is .Some(bytes) {
+            let prev = std.mem.replace(mut delta_ops[i], .SetAssertions { enabled: true })
+            match move prev {
+                .EvalUnit { unit_js, .. } => {
+                    delta_ops[i] = .EvalUnit { unit_js: move unit_js, gsp: move bytes }
+                }
+                .RegisterMacro { key, unit_js, .. } => {
+                    delta_ops[i] = .RegisterMacro { key: move key, unit_js: move unit_js, gsp: move bytes }
+                }
+                other => {
+                    delta_ops[i] = move other
+                }
+            }
+        }
+    }
+    let macros = local_na.macro_host.export_macro_units()
+    let obs = local_na.macro_host.take_observation_log()
+    let body_prog = if has_deferred {
+        extract_body_delta_program(move local_na.program, body_shared)
+    } else {
+        light_cljs.ir.Program.new()
+    }
+    .Some(PreCompiledMacroProvider {
+        source_index: src_idx
+        ns_name
+        fname
+        r#requires: move reqs
+        top_prog: move top_prog
+        top_root
+        body_prog: move body_prog
+        body_shared: move body_shared
+        body_placeholders: move body_placeholders
+        has_deferred
+        macros: move macros
+        delta_ops: move delta_ops
+        observations: move obs
+    })
+}
+
+pub fn NamespaceAnalysis.apply_precompiled_body(
+    mut na: NamespaceAnalysis
+    move pb: PreCompiledBody
+) {
+    let PreCompiledBody { program: fragment, shared, top_ids, placeholders, had_deferred } = move pb
+    if !had_deferred { return }
+    let r = FastDeltaRemap {
+        expr_shared: shared.exprs
+        expr_start: na.program.exprs.len()
+        local_shared: shared.locals
+        local_start: na.program.locals.len()
+        recur_shared: shared.recur_targets
+        recur_start: na.program.recur_targets.len()
+        string_shared: shared.strings
+        string_start: na.program.strings.len()
+        named_shared: shared.named_literals
+        named_start: na.program.named_literals.len()
+        first_global: shared.globals
+        js_shared: shared.js_globals
+        globals: Vec.with_capacity(fragment.globals.len())
+        js: Vec.with_capacity(fragment.js_globals.len())
+        lazy: []
+        top_shift_active: true
+        top_expr_start: top_ids.expr_start
+        top_local_start: top_ids.local_start
+        top_recur_start: top_ids.recur_start
+        top_string_start: top_ids.string_start
+        top_named_start: top_ids.named_start
+        top_globals: move top_ids.globals
+        top_js: move top_ids.js
+    }
+    let cur_names = na.globals
+    let min_mut_node = na.store.node_count()
+    std.Vec.drain_with(move fragment.globals) { move ng =>
+        let existing: Option<u64> = match na.store.get_str(cur_names, ng.ns, ng.name) {
+            .Some(id) => .Some(id.index)
+            .None => .None
+        }
+        let gid: light_cljs.ir.GlobalId = match existing {
+            .Some(idx) => {
+                if ng.declared {
+                    na.program.globals[idx].declared = true
+                    na.program.globals[idx].unbound = false
+                    na.program.globals[idx].type_descriptor = ng.type_descriptor
+                    na.program.globals[idx].constant = ng.constant
+                    na.program.globals[idx].define = ng.define
+                    na.program.globals[idx].boolean_tag = ng.boolean_tag
+                }
+                if ng.metadata is .Some(mid) {
+                    na.program.globals[idx].metadata = .Some(fdr_expr(r, mid))
+                }
+                light_cljs.ir.GlobalId { index: idx }
+            }
+            .None => {
+                let id = light_cljs.ir.GlobalId { index: na.program.globals.len() }
+                ng.metadata = fdr_opt_expr(r, ng.metadata)
+                let ir = na.store.insert_mut_since(cur_names, min_mut_node, ng.ns, ng.name, id)
+                cur_names = ir.index
+                na.program.globals.push(move ng)
+                id
+            }
+        }
+        r.globals.push(gid)
+    }
+    na.globals = cur_names
+
+    if !fragment.js_globals.is_empty() {
+        while na.js_globals_indexed < na.program.js_globals.len() {
+            let k = an_js_path_key(na.program.js_globals[na.js_globals_indexed].path.view_of())
+            if !na.js_globals_index.contains(k) {
+                na.js_globals_index.insert(move k, na.js_globals_indexed)
+            }
+            na.js_globals_indexed += 1
+        }
+        std.Vec.drain_with(move fragment.js_globals) { move jg =>
+            let k = an_js_path_key(jg.path.view_of())
+            let jid: light_cljs.ir.JsGlobalId = match na.js_globals_index.lookup(k) {
+                .Some(idx) => light_cljs.ir.JsGlobalId { index: idx }
+                .None => {
+                    let id = light_cljs.ir.JsGlobalId { index: na.program.js_globals.len() }
+                    na.program.js_globals.push(move jg)
+                    na.js_globals_index.insert(move k, id.index)
+                    na.js_globals_indexed = na.program.js_globals.len()
+                    id
+                }
+            }
+            r.js.push(jid)
+        }
+    }
+
+    for rt in mut fragment.recur_targets {
+        fdr_locals(r, mut rt.params)
+    }
+    std.Vec.append_move(mut na.program.strings, move fragment.strings)
+    std.Vec.append_move(mut na.program.named_literals, move fragment.named_literals)
+    std.Vec.append_move(mut na.program.locals, move fragment.locals)
+    std.Vec.append_move(mut na.program.recur_targets, move fragment.recur_targets)
+    let tmi = fragment.type_methods.items_view()
+    for ti in 0..tmi.len() {
+        let _ = na.program.type_methods.insert(fdr_recur(r, tmi[ti]))
+    }
+    let mfi = fragment.macro_functions.items_view()
+    for mi in 0..mfi.len() {
+        let _ = na.program.macro_functions.insert(fdr_expr(r, mfi[mi]))
+    }
+    for ex in mut fragment.exprs {
+        fdr_expr_kind(r, mut ex.kind)
+    }
+    std.Vec.append_move(mut na.program.exprs, move fragment.exprs)
+
+    for pi in 0..placeholders.len() {
+        let (ph_idx, root_idx) = placeholders[pi]
+        let mapped_ph = fdr_expr(r, light_cljs.ir.ExprId { index: ph_idx })
+        let mapped_root = fdr_expr(r, light_cljs.ir.ExprId { index: root_idx })
+        na.program.exprs[mapped_ph.index].kind = .Do([mapped_root])
+        na.last_drained_placeholders.push((mapped_ph.index, mapped_root.index))
+    }
+}
+
+pub fn NamespaceAnalysis.publish_precompiled_macro_top(
+    mut na: NamespaceAnalysis
+    move pre: PreCompiledMacroProvider
+) {
+    let start = na.program.exprs.len()
+    let PreCompiledMacroProvider {
+        source_index: _src_idx
+        ns_name
+        fname
+        r#requires
+        top_prog
+        top_root
+        body_prog
+        body_shared
+        body_placeholders
+        has_deferred
+        macros: _macros
+        delta_ops: _delta_ops
+        observations
+    } = move pre
+    top_prog.root = top_root
+    let top_shared = empty_shared_prefix(0, 0, 0, 0, 0, 0, 0, 0)
+    let prog_in = std.mem.replace(mut na.program, light_cljs.ir.Program.new())
+    let store_in = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
+    let js_idx_in = std.mem.replace(mut na.js_globals_index, Map.new())
+    let js_indexed_in = na.js_globals_indexed
+    let (root, top_ids, next_globals) = append_delta_owned_fast(
+        mut prog_in,
+        move top_prog,
+        top_shared,
+        ns_name,
+        mut store_in,
+        na.globals,
+        0,
+        [],
+        [],
+        mut js_idx_in,
+        mut js_indexed_in
+    )
+    na.program = move prog_in
+    na.store = move store_in
+    na.globals = next_globals
+    na.js_globals_index = move js_idx_in
+    na.js_globals_indexed = js_indexed_in
+    let end = na.program.exprs.len()
+    na.macro_host.merge_observation_log(observations)
+    na.macro_host.record_ns_requires(ns_name, r#requires.view_of())
+    index_deftypes_range(na.program, start, mut na.record_field_counts)
+    na.roots.push(root)
+    na.ns_requires.push(move r#requires)
+    let dummy_a = new_analyzer("", [], [], ns_name, [], [], NamespaceResolution.empty(), _src_idx, na.options, light_cljs.ir.Program.new(), light_cljs.name_index.NameIndexStore.new(), light_cljs.name_index.NameIndex.new(), light_cljs.compiler_reader.CoreBindings.empty(), na.scope_override)
+    let pre_b: Option<PreCompiledBody> = .Some(PreCompiledBody {
+        program: move body_prog
+        shared: move body_shared
+        top_ids: move top_ids
+        placeholders: move body_placeholders
+        had_deferred: has_deferred
+    })
+    na.pending.push(.Some(PendingNs {
+        analyzer: move dummy_a
+        range: ExprRange { start, end }
+        fname
+        pre_body: move pre_b
+        pre_body_macro_relevant: has_deferred
+        mfree_ver: std.u64.MAX
+        mfree_flags: []
+    }))
+}
+
 pub fn NamespaceAnalysis.publish_overlay_namespace(
     mut na: NamespaceAnalysis
     move published: NamespacePublication
@@ -2212,7 +3522,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     let store_in = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
     let js_idx_in = std.mem.replace(mut na.js_globals_index, Map.new())
     let js_indexed_in = na.js_globals_indexed
-    let (root, ids, next_globals) = light_cljs.program_fragment.append_delta_published(
+    let (root, ids, next_globals) = append_delta_owned_fast(
         mut prog_in,
         move published.program,
         published.shared,
@@ -2245,7 +3555,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
 
     // Track dirty metadata globals for changed base globals so na_sync_global_meta_flags stays O(delta).
     for ci in 0..published.changed_globals.len() {
-        let gi = ids.global(light_cljs.ir.GlobalId { index: published.changed_globals[ci].0 }).index
+        let gi = fdr_global(ids, light_cljs.ir.GlobalId { index: published.changed_globals[ci].0 }).index
         na.dirty_meta_globals.push(gi)
         na.mutated_base_globals.push(gi)
         if na.capture_active && gi < na.capture_globals_start {
@@ -2257,10 +3567,10 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     for mi in 0..published.global_mutations.len() {
         let m = published.global_mutations[mi]
         na.global_mutations.push(GlobalMutation {
-            global_idx: ids.global(light_cljs.ir.GlobalId { index: m.global_idx }).index
-            old_metadata: ids.opt_expr(m.old_metadata)
+            global_idx: fdr_global(ids, light_cljs.ir.GlobalId { index: m.global_idx }).index
+            old_metadata: fdr_opt_expr(ids, m.old_metadata)
             old_declared: m.old_declared
-            new_metadata: ids.opt_expr(m.new_metadata)
+            new_metadata: fdr_opt_expr(ids, m.new_metadata)
             new_declared: m.new_declared
         })
     }
@@ -2282,7 +3592,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     let new_checked: Set<light_cljs.ir.ExprId> = Set.new()
     let c_items = old_checked.items_view()
     for ci in 0..c_items.len() {
-        let _ = new_checked.insert(ids.expr(c_items[ci]))
+        let _ = new_checked.insert(fdr_expr(ids, c_items[ci]))
     }
     a.checked_array_exprs = move new_checked
 
@@ -2295,7 +3605,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     for si in 0..published.side_effect_exprs.len() {
         let se = published.side_effect_exprs[si]
         if se >= published.first_expr {
-            let _ = na.macro_host.side_effect_exprs.insert(ids.expr(light_cljs.ir.ExprId { index: se }).index)
+            let _ = na.macro_host.side_effect_exprs.insert(fdr_expr(ids, light_cljs.ir.ExprId { index: se }).index)
         }
     }
 
@@ -2303,7 +3613,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     // Earlier siblings' published globals in [shared_globals..canonical_globals_len) stay visible
     // at drain time (matching --jobs 1 and stage6_par1 diamond semantics).
     for u in mut a.deferred {
-        u.placeholder = ids.expr(u.placeholder)
+        u.placeholder = fdr_expr(ids, u.placeholder)
         na.macro_host.mark_deferred_placeholder(u.placeholder.index)
         if u.is_def_init {
             let local_g = if u.snap_globals_len > shared_globals {
@@ -2321,7 +3631,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     for ki in 0..rfc_keys.len() {
         let wg = rfc_keys[ki]
         if a.record_field_counts.lookup(wg) is .Some(fc) {
-            let cg = ids.global(light_cljs.ir.GlobalId { index: wg }).index
+            let cg = fdr_global(ids, light_cljs.ir.GlobalId { index: wg }).index
             if !na.record_field_counts.contains(cg) {
                 na.record_field_counts.insert(cg, fc)
             }
@@ -2346,6 +3656,10 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
         analyzer: move a
         range
         fname: move published.fname
+        pre_body: .None
+        pre_body_macro_relevant: false
+        mfree_ver: published.mfree_ver
+        mfree_flags: move published.mfree_flags
     }))
     if du_count > 0 {
         na.note_pending_queued_ir(pidx, du_bytes, du_count)
@@ -2603,6 +3917,17 @@ pub struct DeferredUnitPublication {
     pub macro_nodes: u64
     pub added_bytes: u64
     pub macro_free: bool
+    pub orig_form: Option<light_cljs.compiler_data.Form>
+}
+
+pub fn restore_unit_pub_form(
+    mut up: DeferredUnitPublication
+    pending_index: u64
+    mut na: NamespaceAnalysis
+) {
+    if std.mem.replace(mut up.orig_form, .None) is .Some(of_val) {
+        na.restore_deferred_form(pending_index, up.unit_index, move of_val)
+    }
 }
 
 pub struct DeferredUnitResult {
@@ -3032,15 +4357,21 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
         (Set.new(), 0u64, 0u64, false, 0u64, false)
     }
 
-    na.refresh_macro_filter_base()
+    let use_cached_mfree = pn.mfree_ver == macro_ver && pn.mfree_flags.len() == pn.analyzer.deferred.len()
     let ns_ctx_shared = std.sync.Shared.new(build_deferred_ns_context(pn, na.scope_override))
-    let (unqual_macros, u_first_lo, u_first_hi, u_non_ascii, u_len_mask, u_any_long) = light_cljs.compilation_session.NsMacroFilter.build_unqual_with_base(
-        na.macro_filter_base,
-        known_macros,
-        pn.analyzer.resolution.refers.view_of(),
-        pn.analyzer.ns
-    )
-    let filter_stack: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(64)
+    let (unqual_macros, u_first_lo, u_first_hi, u_non_ascii, u_len_mask, u_any_long): (Set<str>, u64, u64, bool, u64, bool) = if !use_cached_mfree {
+        na.refresh_macro_filter_base()
+        light_cljs.compilation_session.NsMacroFilter.build_unqual_with_base(
+            na.macro_filter_base,
+            known_macros,
+            pn.analyzer.resolution.refers.view_of(),
+            pn.analyzer.ns
+        )
+    } else {
+        (Set.new(), 0u64, 0u64, false, 0u64, false)
+    }
+    let filter_stack: Vec<light_cljs.compiler_data.FormId> = if !use_cached_mfree || narrow_gs { Vec.with_capacity(64) } else { [] }
+    let new_mfree_flags: Vec<bool> = if use_cached_mfree { [] } else { Vec.with_capacity(pn.analyzer.deferred.len()) }
     let cur_items: Vec<DeferredUnitItem> = []
     let cur_nodes: u64 = 0
     let cur_needs_engine = false
@@ -3053,22 +4384,30 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
         let skip = is_mac
         let needs_engine = false
         let unit_needs_gs = false
-        if !skip {
-            let mfree = light_cljs.compilation_session.is_deferred_unit_macro_free_with_base(
-                pn.analyzer.deferred[ui].form,
-                na.macro_filter_base,
-                unqual_macros,
-                u_first_lo,
-                u_first_hi,
-                u_non_ascii,
-                u_len_mask,
-                u_any_long,
-                known_macros,
-                pn.analyzer.aliases.view_of(),
-                pn.analyzer.resolution.refers.view_of(),
-                pn.analyzer.ns,
-                mut filter_stack
-            )
+        if skip {
+            if !use_cached_mfree { new_mfree_flags.push(false) }
+        } else {
+            let mfree = if use_cached_mfree {
+                pn.mfree_flags[ui]
+            } else {
+                let mf = light_cljs.compilation_session.is_deferred_unit_macro_free_with_base(
+                    pn.analyzer.deferred[ui].form,
+                    na.macro_filter_base,
+                    unqual_macros,
+                    u_first_lo,
+                    u_first_hi,
+                    u_non_ascii,
+                    u_len_mask,
+                    u_any_long,
+                    known_macros,
+                    pn.analyzer.aliases.view_of(),
+                    pn.analyzer.resolution.refers.view_of(),
+                    pn.analyzer.ns,
+                    mut filter_stack
+                )
+                new_mfree_flags.push(mf)
+                mf
+            }
             if mfree {
                 if !include_mfree || u_nodes < MIN_PARALLEL_UNIT_NODES { skip = true }
             } else {
@@ -3235,6 +4574,10 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
         })
     }
 
+    if !use_cached_mfree && new_mfree_flags.len() == pn.analyzer.deferred.len() {
+        pn.mfree_flags = move new_mfree_flags
+        pn.mfree_ver = macro_ver
+    }
     if submitted_units > 0 {
         retire_ns_ctxs.push_linear(move ns_ctx_shared)
     } else {
@@ -3254,6 +4597,19 @@ pub fn NamespaceAnalysis.has_eligible_deferred_units_info(
     if pn.analyzer.deferred.is_empty() { return (false, false) }
     let known_macros = na.macro_host.macros
     let can_eng = allow_engine && !na.macro_host.uses_classify() && !na.macro_host.is_macro_dep_ns(pn.analyzer.ns)
+    if pn.mfree_ver == na.macro_version && pn.mfree_flags.len() == pn.analyzer.deferred.len() {
+        let any_e = false
+        for ui in 0..pn.analyzer.deferred.len() {
+            let u = pn.analyzer.deferred[ui]
+            if u.is_macro { continue }
+            if pn.mfree_flags[ui] {
+                if u.form.nodes.len() >= MIN_PARALLEL_UNIT_NODES { any_e = true }
+            } else if can_eng && !u.compile_half && u.form.nodes.len() >= 1 {
+                return (true, true)
+            }
+        }
+        return (any_e, false)
+    }
     let any_elig = false
     let filter_stack: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(64)
     if na.macro_filter_init && na.macro_filter_ver == na.macro_version {
@@ -3745,6 +5101,7 @@ priv fn analyze_deferred_unit_job_impl(
         macro_nodes: mn_delta
         added_bytes: add_bytes
         macro_free: !_job_needs_engine
+        orig_form: .None
     }
     (
         DeferredUnitResult {
@@ -4191,8 +5548,9 @@ pub fn analyze_deferred_batch_with_scratch(
                         macro_nodes: a.macro_nodes
                         added_bytes: add_bytes
                         macro_free: !job_needs_engine
+                        orig_form: move orig_form_back
                     })
-                    orig_form: move orig_form_back
+                    orig_form: .None
                 })
                 continue
             }
@@ -4459,6 +5817,17 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
     mut batch_pubs: Vec<DeferredBatchPublication>
     foreign_epoch: u64
 ) -> Result<(Option<Vec<LazySiteRef>>, u64, u64), LocatedAnalysisError> needs { light_cljs.build_services.ResourceIo } {
+    let df: Vec<light_cljs.compiler_data.Form> = []
+    na.drain_front_with_results_batch_offload_io(mut precomputed, mut batch_pubs, foreign_epoch, mut df)
+}
+
+pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
+    mut na: NamespaceAnalysis
+    mut precomputed: Map<u64, DeferredUnitPublication>
+    mut batch_pubs: Vec<DeferredBatchPublication>
+    foreign_epoch: u64
+    mut dropped_forms: Vec<light_cljs.compiler_data.Form>
+) -> Result<(Option<Vec<LazySiteRef>>, u64, u64), LocatedAnalysisError> needs { light_cljs.build_services.ResourceIo } {
     if na.pending_head >= na.pending.len() {
         return .Ok((.None, 0, 0))
     }
@@ -4468,6 +5837,12 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
     na.pending_head += 1
     let .Some(pn) = slot else {
         return .Ok((.None, 0, 0))
+    }
+    if std.mem.replace(mut pn.pre_body, .None) is .Some(pb) {
+        let pn_idx = na.pending_head - 1
+        na.apply_precompiled_body(move pb)
+        na.release_pending_queued_ir(pn_idx)
+        return .Ok((.Some([]), 0, 0))
     }
     let reg_before = na.macro_host.registration_version
     let pn_idx = na.pending_head - 1
@@ -4616,25 +5991,42 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
                             let bp_lazy = batch_pubs[bpos].base_lazy_ns
                             let b_expr_start = pn.analyzer.program.exprs.len()
                             let prog_in = std.mem.replace(mut pn.analyzer.program, light_cljs.ir.Program.new())
-                            let store_in = std.mem.replace(mut pn.analyzer.globals_store, light_cljs.name_index.NameIndexStore.new())
                             let js_idx_in = std.mem.replace(mut pn.analyzer.js_globals_index, Map.new())
                             let js_indexed_in = pn.analyzer.js_globals_indexed
-                            let (_, _, next_g) = light_cljs.program_fragment.append_delta_published(
-                                mut prog_in,
-                                move bp_prog,
-                                bp_shared,
-                                pn.analyzer.ns,
-                                mut store_in,
-                                pn.analyzer.globals,
-                                bp_lazy,
-                                [],
-                                [],
-                                mut js_idx_in,
-                                mut js_indexed_in
-                            )
+                            let is_clean_batch = bp_prog.globals.is_empty()
+                                && bp_prog.protocols.is_empty()
+                                && bp_prog.lazy_targets.is_empty()
+                                && bp_prog.record_constructors.is_empty()
+                                && bp_prog.namespaces.is_empty()
+                                && bp_prog.namespace_entries.is_empty()
+                            if is_clean_batch {
+                                append_delta_batch_fast(
+                                    mut prog_in,
+                                    move bp_prog,
+                                    bp_shared,
+                                    pn.analyzer.ns,
+                                    mut js_idx_in,
+                                    mut js_indexed_in
+                                )
+                            } else {
+                                let store_in = std.mem.replace(mut pn.analyzer.globals_store, light_cljs.name_index.NameIndexStore.new())
+                                let (_, _, next_g) = append_delta_owned_fast(
+                                    mut prog_in,
+                                    move bp_prog,
+                                    bp_shared,
+                                    pn.analyzer.ns,
+                                    mut store_in,
+                                    pn.analyzer.globals,
+                                    bp_lazy,
+                                    [],
+                                    [],
+                                    mut js_idx_in,
+                                    mut js_indexed_in
+                                )
+                                pn.analyzer.globals_store = move store_in
+                                pn.analyzer.globals = next_g
+                            }
                             pn.analyzer.program = move prog_in
-                            pn.analyzer.globals_store = move store_in
-                            pn.analyzer.globals = next_g
                             pn.analyzer.js_globals_index = move js_idx_in
                             pn.analyzer.js_globals_indexed = js_indexed_in
                             let bp_obs = std.mem.replace(mut batch_pubs[bpos].observations, light_cljs.dependency_manifest.ObservationLog.empty())
@@ -4749,7 +6141,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
                         let store_in = std.mem.replace(mut pn.analyzer.globals_store, light_cljs.name_index.NameIndexStore.new())
                         let js_idx_in = std.mem.replace(mut pn.analyzer.js_globals_index, Map.new())
                         let js_indexed_in = pn.analyzer.js_globals_indexed
-                        let (body_root, ids, next_g) = light_cljs.program_fragment.append_delta_published(
+                        let (body_root, ids, next_g) = append_delta_owned_fast(
                             mut prog_in,
                             move du_pub.program,
                             du_pub.shared,
@@ -4770,7 +6162,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
                         if !du_pub.changed_globals.is_empty() || du_has_recs {
                             index_deftypes_range(pn.analyzer.program, unit_expr_start, mut pn.analyzer.record_field_counts)
                             for ci in 0..du_pub.changed_globals.len() {
-                                let gi = ids.global(light_cljs.ir.GlobalId { index: du_pub.changed_globals[ci].0 }).index
+                                let gi = fdr_global(ids, light_cljs.ir.GlobalId { index: du_pub.changed_globals[ci].0 }).index
                                 let _ = mutated_in_ns.insert(gi)
                                 pn.analyzer.dirty_meta_globals.push(gi)
                                 na.mutated_base_globals.push(gi)
@@ -4782,10 +6174,10 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
                         for mi in 0..du_pub.global_mutations.len() {
                             let m = du_pub.global_mutations[mi]
                             pn.analyzer.global_mutations.push(GlobalMutation {
-                                global_idx: ids.global(light_cljs.ir.GlobalId { index: m.global_idx }).index
-                                old_metadata: ids.opt_expr(m.old_metadata)
+                                global_idx: fdr_global(ids, light_cljs.ir.GlobalId { index: m.global_idx }).index
+                                old_metadata: fdr_opt_expr(ids, m.old_metadata)
                                 old_declared: m.old_declared
-                                new_metadata: ids.opt_expr(m.new_metadata)
+                                new_metadata: fdr_opt_expr(ids, m.new_metadata)
                                 new_declared: m.new_declared
                             })
                         }
@@ -4795,7 +6187,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
                             pn.analyzer.warnings.push(du_pub.warnings[wi].clone())
                         }
                         for ci in 0..du_pub.checked_array_exprs.len() {
-                            let _ = pn.analyzer.checked_array_exprs.insert(ids.expr(du_pub.checked_array_exprs[ci]))
+                            let _ = pn.analyzer.checked_array_exprs.insert(fdr_expr(ids, du_pub.checked_array_exprs[ci]))
                         }
                         pn.analyzer.macro_host.merge_observation_log(du_pub.observations)
                         if du_pub.macro_calls > 0 {
@@ -4811,17 +6203,29 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
                         }
                         for si in 0..du_pub.side_effect_exprs.len() {
                             let _ = pn.analyzer.macro_host.side_effect_exprs.insert(
-                                ids.expr(light_cljs.ir.ExprId { index: du_pub.side_effect_exprs[si] }).index
+                                fdr_expr(ids, light_cljs.ir.ExprId { index: du_pub.side_effect_exprs[si] }).index
                             )
                         }
                         if du_pub.macro_function_expr is .Some(mfe) {
-                            let _ = pn.analyzer.program.macro_functions.insert(ids.expr(mfe))
+                            let _ = pn.analyzer.program.macro_functions.insert(fdr_expr(ids, mfe))
+                        }
+                        if move du_pub.orig_form is .Some(of_val) {
+                            if !of_val.nodes.is_empty() {
+                                dropped_forms.push(move of_val)
+                            }
                         }
                         merged += 1
                         used_pre = true
+                    } else if move du_pub.orig_form is .Some(of_val) {
+                        u_form = move of_val
                     }
                 }
-                if used_pre { continue }
+                if used_pre {
+                    if !u_form.nodes.is_empty() {
+                        dropped_forms.push(move u_form)
+                    }
+                    continue
+                }
 
                 fallbacks += 1
                 let fb_t0 = std.perf.now_ns()
@@ -4966,7 +6370,9 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
         return .Err(move le)
     }
 
-    an_refresh_reader_macros(mut pn.analyzer)
+    if pn.analyzer.macro_host.registration_version != reg_before {
+        an_refresh_reader_macros(mut pn.analyzer)
+    }
     let drained_range = ExprRange { start: bodies_start, end: pn.analyzer.program.exprs.len() }
     let prior_w = na.warnings.len()
     let w_start = na.warnings.len()

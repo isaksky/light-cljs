@@ -71,6 +71,9 @@ pub struct InstallIndex {
     indexed_js_globals: u64
     lazy_namespaces: Map<str, u64>
     indexed_lazy_namespaces: u64
+    globals_ns_slot: Map<str, u64>
+    globals_tables: Vec<Map<str, light_cljs.ir.GlobalId>>
+    indexed_globals: u64
     pub taken: light_cljs.generated_names.Taken
     pub fresh_from: Option<light_cljs.generated_names.Counters>
     pub gensyms: Set<str>
@@ -84,10 +87,63 @@ pub fn InstallIndex.new() -> InstallIndex {
         indexed_js_globals: 0
         lazy_namespaces: Map.new()
         indexed_lazy_namespaces: 0
+        globals_ns_slot: Map.new()
+        globals_tables: []
+        indexed_globals: 0
         taken: light_cljs.generated_names.Taken.new()
         fresh_from: .None
         gensyms: Set.new()
     }
+}
+
+pub fn InstallIndex.insert_global(
+    mut idx: InstallIndex
+    ns_name: str
+    name: str
+    gid: light_cljs.ir.GlobalId
+) {
+    let slot = match idx.globals_ns_slot.lookup(ns_name) {
+        .Some(s) => s
+        .None => {
+            let s = idx.globals_tables.len()
+            idx.globals_tables.push(Map.new())
+            idx.globals_ns_slot.insert(ns_name.clone(), s)
+            s
+        }
+    }
+    idx.globals_tables[slot].insert(name.clone(), gid)
+}
+
+pub fn InstallIndex.remove_global(
+    mut idx: InstallIndex
+    ns_name: str
+    name: str
+) {
+    if idx.globals_ns_slot.lookup(ns_name) is .Some(slot) {
+        let _ = idx.globals_tables[slot].remove(name)
+    }
+}
+
+pub fn InstallIndex.indexed_globals_len(idx: InstallIndex) -> u64 {
+    idx.indexed_globals
+}
+
+pub fn InstallIndex.take_globals_base(
+    mut idx: InstallIndex
+) -> (Map<str, u64>, Vec<Map<str, light_cljs.ir.GlobalId>>, u64) {
+    let n = idx.indexed_globals
+    let ns_slot = std.mem.replace(mut idx.globals_ns_slot, Map.new())
+    let tables = std.mem.take(mut idx.globals_tables)
+    idx.indexed_globals = 0
+    (move ns_slot, move tables, n)
+}
+
+pub fn InstallIndex.extend_globals(mut idx: InstallIndex, program: light_cljs.ir.Program) {
+    for i in idx.indexed_globals..program.globals.len() {
+        let g = program.globals[i]
+        idx.insert_global(g.ns, g.name, light_cljs.ir.GlobalId { index: i })
+    }
+    idx.indexed_globals = program.globals.len()
 }
 
 pub fn InstallIndex.begin_generated_names(
@@ -195,6 +251,15 @@ priv fn admit(accounting: Option<light_cljs.namespace_artifact.Accounting>) -> R
     .Ok(())
 }
 
+pub struct BatchInstallSource {
+    pub ns_name: str
+    pub path: str
+    pub source_len: u64
+    pub compile_half: Option<(str, u64)>
+    pub entry: bool
+    pub options: light_cljs.ir.AnalysisOptions
+}
+
 priv fn resolve_artifact(
     program: light_cljs.ir.Program
     store: light_cljs.name_index.NameIndexStore
@@ -205,6 +270,95 @@ priv fn resolve_artifact(
     source: InstallSource
     validated: bool
     mode: InstallMode
+) -> Result<Resolved, str> {
+    let ch_len: Option<(str, u64)> = match source.compile_half {
+        .Some((cp, ct)) => .Some((cp.clone(), ct.len()))
+        .None => .None
+    }
+    let bsrc = BatchInstallSource {
+        ns_name: source.ns_name.clone()
+        path: source.path.clone()
+        source_len: source.text.len()
+        compile_half: move ch_len
+        entry: source.entry
+        options: source.options
+    }
+    resolve_artifact_len(program, store, names, index, source_index, artifact, bsrc, validated, mode, false)
+}
+
+priv fn resolve_artifact_len(
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    index: InstallIndex
+    source_index: u64
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact
+    source: BatchInstallSource
+    validated: bool
+    mode: InstallMode
+    defer_name_index: bool
+) -> Result<Resolved, str> {
+    resolve_artifact_len_inner(program, store, names, index, source_index, artifact, source, validated, mode, defer_name_index, true)
+}
+
+priv fn lookup_global_cached(
+    index: InstallIndex
+    ns_name: str
+    name: str
+    mut cache_ns: str
+    mut cache_slot: u64
+) -> Option<light_cljs.ir.GlobalId> {
+    if cache_slot != std.u64.MAX && ns_name == cache_ns {
+        return index.globals_tables[cache_slot].lookup(name)
+    }
+    match index.globals_ns_slot.lookup(ns_name) {
+        .Some(slot) => {
+            cache_ns = ns_name.clone()
+            cache_slot = slot
+            index.globals_tables[slot].lookup(name)
+        }
+        .None => .None
+    }
+}
+
+priv fn insert_global_cached(
+    mut index: InstallIndex
+    ns_name: str
+    name: str
+    gid: light_cljs.ir.GlobalId
+    mut cache_ns: str
+    mut cache_slot: u64
+) {
+    if cache_slot != std.u64.MAX && ns_name == cache_ns {
+        index.globals_tables[cache_slot].insert(name.clone(), gid)
+        return
+    }
+    let slot = match index.globals_ns_slot.lookup(ns_name) {
+        .Some(s) => s
+        .None => {
+            let s = index.globals_tables.len()
+            index.globals_tables.push(Map.new())
+            index.globals_ns_slot.insert(ns_name.clone(), s)
+            s
+        }
+    }
+    cache_ns = ns_name.clone()
+    cache_slot = slot
+    index.globals_tables[slot].insert(name.clone(), gid)
+}
+
+priv fn resolve_artifact_len_inner(
+    program: light_cljs.ir.Program
+    store: light_cljs.name_index.NameIndexStore
+    names: light_cljs.name_index.NameIndex
+    index: InstallIndex
+    source_index: u64
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact
+    source: BatchInstallSource
+    validated: bool
+    mode: InstallMode
+    defer_name_index: bool
+    check_gensyms: bool
 ) -> Result<Resolved, str> {
     if !validated {
         artifact.validate() catch {
@@ -219,11 +373,13 @@ priv fn resolve_artifact(
     if index.taken.overlap(artifact.names.from, artifact.names.to) is .Some(alloc_name) {
         return .Err("its $alloc_name names overlap ones the compilation already holds")
     }
-    for gi in 0..artifact.names.gensyms.len() {
-        let gk = u16_key(artifact.names.gensyms[gi].view_of())
-        if index.gensyms.contains(gk) {
-            let spelled = light_cljs.compiler_data.utf16_to_utf8_lossy(artifact.names.gensyms[gi].view_of())
-            return .Err("its gensym $spelled is an installed namespace's")
+    if check_gensyms {
+        for gi in 0..artifact.names.gensyms.len() {
+            let gk = u16_key(artifact.names.gensyms[gi].view_of())
+            if index.gensyms.contains(gk) {
+                let spelled = light_cljs.compiler_data.utf16_to_utf8_lossy(artifact.names.gensyms[gi].view_of())
+                return .Err("its gensym $spelled is an installed namespace's")
+            }
         }
     }
     let h = artifact.header
@@ -233,7 +389,7 @@ priv fn resolve_artifact(
     let expected_ext = light_cljs.namespace_artifact.SourceExtension.from_path(source.path)
     let expected_rc = expected_ext is .Cljc || expected_ext is .Lcljs
     if h.path != source.path
-        || h.source_length.to_u64() != source.text.len()
+        || h.source_length.to_u64() != source.source_len
         || h.extension != expected_ext
         || h.reader_conditionals != expected_rc {
         return .Err("the artifact describes another source file")
@@ -246,11 +402,11 @@ priv fn resolve_artifact(
         }
         .Some(half_b) => {
             let hf = half_b.view()
-            let .Some((cp, ct)) = source.compile_half else {
+            let .Some((cp, ct_len)) = source.compile_half else {
                 return .Err("the artifact describes another compile-time half")
             }
             if hf.path != cp
-                || hf.source_length.to_u64() != ct.len()
+                || hf.source_length.to_u64() != ct_len
                 || hf.extension != light_cljs.namespace_artifact.SourceExtension.from_path(cp) {
                 return .Err("the artifact describes another compile-time half")
             }
@@ -287,9 +443,16 @@ priv fn resolve_artifact(
     let g_ids: Vec<light_cljs.ir.GlobalId> = Vec.with_capacity(artifact.references.globals.len())
     let g_meta: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(artifact.references.globals.len())
     let g_decl: Vec<bool> = Vec.with_capacity(artifact.references.globals.len())
+    let cache_ns: str = ""
+    let cache_slot: u64 = std.u64.MAX
     for i in 0..artifact.references.globals.len() {
         let ext = artifact.references.globals[i]
-        let .Some(gid) = store.get_str(names, ext.ns_name, ext.name) else {
+        let gid_opt: Option<light_cljs.ir.GlobalId> = if defer_name_index {
+            lookup_global_cached(index, ext.ns_name, ext.name, mut cache_ns, mut cache_slot)
+        } else {
+            store.get_str(names, ext.ns_name, ext.name)
+        }
+        let .Some(gid) = gid_opt else {
             return .Err("${ext.ns_name}/${ext.name} is not declared")
         }
         g_ids.push(gid)
@@ -313,7 +476,12 @@ priv fn resolve_artifact(
     }
     for i in 0..artifact.declarations.globals.len() {
         let g = artifact.declarations.globals[i]
-        if store.get_str(names, g.ns_name, g.name).is_some() {
+        let exists = if defer_name_index {
+            lookup_global_cached(index, g.ns_name, g.name, mut cache_ns, mut cache_slot).is_some()
+        } else {
+            store.get_str(names, g.ns_name, g.name).is_some()
+        }
+        if exists {
             return .Err("${g.ns_name}/${g.name} is already a global of the program")
         }
     }
@@ -355,11 +523,11 @@ priv fn resolve_artifact(
             return .Err("a registration view names globals the namespace lacks")
         }
         let def_len: u64 = if m.definition.source == source.path {
-            source.text.len()
+            source.source_len
         } else {
             match source.compile_half {
-                .Some((cp, ct)) => {
-                    if m.definition.source == cp { ct.len() }
+                .Some((cp, ct_len)) => {
+                    if m.definition.source == cp { ct_len }
                     else { return .Err("macro ${m.name} was defined in another source") }
                 }
                 .None => return .Err("macro ${m.name} was defined in another source")
@@ -1450,12 +1618,12 @@ priv fn install_semantic_ir_owned(
         let nm_u16 = clone_u16s(sir.strings[lit.name.index.to_u64()].view_of())
         program.named_literals.push(light_cljs.ir.NamedLiteral { ns: move ns_u16, name: move nm_u16 })
     }
-    for si in 0..sir.strings.len() {
-        program.strings.push(std.mem.take(mut sir.strings[si]))
+    for s in mut sir.strings {
+        program.strings.push(std.mem.take(mut s))
     }
     let jsg_ids: Vec<light_cljs.ir.JsGlobalId> = Vec.with_capacity(sir.js_globals.len())
-    for ji in 0..sir.js_globals.len() {
-        let p = std.mem.take(mut sir.js_globals[ji])
+    for jg in mut sir.js_globals {
+        let p = std.mem.take(mut jg)
         let k = js_path_key(p.view_of())
         let id = match index.js_globals.lookup(k) {
             .Some(existing) => existing
@@ -1497,12 +1665,12 @@ priv fn install_semantic_ir_owned(
             argument_slots: move slots
         })
     }
-    for ei in 0..sir.exprs.len() {
-        let kind_in = std.mem.replace(mut sir.exprs[ei].kind, .Nil)
-        let ex_span = sir.exprs[ei].span
-        let ex_ctx = sir.exprs[ei].context
-        let ex_src = sir.exprs[ei].source
-        let ex_ch = sir.exprs[ei].compile_half
+    for ex in mut sir.exprs {
+        let kind_in = std.mem.replace(mut ex.kind, .Nil)
+        let ex_span = ex.span
+        let ex_ctx = ex.context
+        let ex_src = ex.source
+        let ex_ch = ex.compile_half
         program.exprs.push(light_cljs.ir.Expr {
             kind: r_kind_owned(res, b, move kind_in)
             span: to_span(ex_span)
@@ -1580,15 +1748,15 @@ priv fn install_side_tables_owned(
     }
     let ctx_in = decls.reader_context
     let aliases: Vec<(str, str)> = Vec.with_capacity(ctx_in.aliases.len())
-    for i in 0..ctx_in.aliases.len() {
-        aliases.push((std.mem.replace(mut ctx_in.aliases[i].first, ""), std.mem.replace(mut ctx_in.aliases[i].second, "")))
+    for al in mut ctx_in.aliases {
+        aliases.push((std.mem.replace(mut al.first, ""), std.mem.replace(mut al.second, "")))
     }
     let refers: Vec<(str, str, str)> = Vec.with_capacity(ctx_in.refers.len())
-    for i in 0..ctx_in.refers.len() {
+    for rf in mut ctx_in.refers {
         refers.push((
-            std.mem.replace(mut ctx_in.refers[i].first, ""),
-            std.mem.replace(mut ctx_in.refers[i].second, ""),
-            std.mem.replace(mut ctx_in.refers[i].third, "")
+            std.mem.replace(mut rf.first, ""),
+            std.mem.replace(mut rf.second, ""),
+            std.mem.replace(mut rf.third, "")
         ))
     }
     let next_ctx = light_cljs.ir.RuntimeReaderNamespace {
@@ -1610,10 +1778,10 @@ priv fn install_side_tables_owned(
     }
     if !decls.namespace_imports.is_empty() {
         let imps: Vec<(str, str)> = Vec.with_capacity(decls.namespace_imports.len())
-        for i in 0..decls.namespace_imports.len() {
+        for imp in mut decls.namespace_imports {
             imps.push((
-                std.mem.replace(mut decls.namespace_imports[i].first, ""),
-                std.mem.replace(mut decls.namespace_imports[i].second, "")
+                std.mem.replace(mut imp.first, ""),
+                std.mem.replace(mut imp.second, "")
             ))
         }
         program.namespace_imports.insert(ns_name.clone(), move imps)
@@ -1863,6 +2031,7 @@ pub struct BatchInstallResult {
     pub total_exprs_after: u64
     pub total_globals_after: u64
     pub patch_names: Vec<(str, str)>
+    pub name_index_built: bool
 }
 
 priv struct PreparedBatchItem {
@@ -1958,8 +2127,8 @@ priv fn remap_semantic_into(
         let nm_u16 = clone_u16s(sir.strings[lit.name.index.to_u64()].view_of())
         named_out.push(light_cljs.ir.NamedLiteral { ns: move ns_u16, name: move nm_u16 })
     }
-    for si in 0..sir.strings.len() {
-        strings_out.push(std.mem.take(mut sir.strings[si]))
+    for s in mut sir.strings {
+        strings_out.push(std.mem.take(mut s))
     }
     for li in 0..sir.locals.len() {
         let loc = sir.locals[li]
@@ -1988,12 +2157,12 @@ priv fn remap_semantic_into(
             argument_slots: move slots
         })
     }
-    for ei in 0..sir.exprs.len() {
-        let kind_in = std.mem.replace(mut sir.exprs[ei].kind, .Nil)
-        let ex_span = sir.exprs[ei].span
-        let ex_ctx = sir.exprs[ei].context
-        let ex_src = sir.exprs[ei].source
-        let ex_ch = sir.exprs[ei].compile_half
+    for ex in mut sir.exprs {
+        let kind_in = std.mem.replace(mut ex.kind, .Nil)
+        let ex_span = ex.span
+        let ex_ctx = ex.context
+        let ex_src = ex.source
+        let ex_ch = ex.compile_half
         exprs_out.push(light_cljs.ir.Expr {
             kind: r_kind_owned(res, b, move kind_in)
             span: to_span(ex_span)
@@ -2051,15 +2220,15 @@ priv fn remap_side_tables_into(
     }
     let ctx_in = decls.reader_context
     let aliases: Vec<(str, str)> = Vec.with_capacity(ctx_in.aliases.len())
-    for i in 0..ctx_in.aliases.len() {
-        aliases.push((std.mem.replace(mut ctx_in.aliases[i].first, ""), std.mem.replace(mut ctx_in.aliases[i].second, "")))
+    for al in mut ctx_in.aliases {
+        aliases.push((std.mem.replace(mut al.first, ""), std.mem.replace(mut al.second, "")))
     }
     let refers: Vec<(str, str, str)> = Vec.with_capacity(ctx_in.refers.len())
-    for i in 0..ctx_in.refers.len() {
+    for rf in mut ctx_in.refers {
         refers.push((
-            std.mem.replace(mut ctx_in.refers[i].first, ""),
-            std.mem.replace(mut ctx_in.refers[i].second, ""),
-            std.mem.replace(mut ctx_in.refers[i].third, "")
+            std.mem.replace(mut rf.first, ""),
+            std.mem.replace(mut rf.second, ""),
+            std.mem.replace(mut rf.third, "")
         ))
     }
     let rctx = light_cljs.ir.RuntimeReaderNamespace {
@@ -2070,10 +2239,10 @@ priv fn remap_side_tables_into(
     }
     let imps_opt: Option<Vec<(str, str)>> = if !decls.namespace_imports.is_empty() {
         let imps: Vec<(str, str)> = Vec.with_capacity(decls.namespace_imports.len())
-        for i in 0..decls.namespace_imports.len() {
+        for imp in mut decls.namespace_imports {
             imps.push((
-                std.mem.replace(mut decls.namespace_imports[i].first, ""),
-                std.mem.replace(mut decls.namespace_imports[i].second, "")
+                std.mem.replace(mut imp.first, ""),
+                std.mem.replace(mut imp.second, "")
             ))
         }
         .Some(move imps)
@@ -2083,210 +2252,299 @@ priv fn remap_side_tables_into(
     (move rctx, move imps_opt)
 }
 
-priv fn remap_prepared_item(move item: PreparedBatchItem) -> RemappedBatchItem {
-    let PreparedBatchItem {
-        ns_name
-        source_index
-        has_macros
-        artifact
-        top_res
-        top_bases
-        top_lazy_ns_ids
-        body_opt
-        record_fn_vars
-        collect_patch_names
-    } = move item
-    let saved_macros: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(artifact.declarations.macros.len())
-    for mi in 0..artifact.declarations.macros.len() {
-        let m = artifact.declarations.macros[mi]
-        saved_macros.push((
-            m.name.clone(),
-            m.code.text.clone(),
-            m.definition.source.clone(),
-            m.definition.bytes.start.to_u64(),
-            m.definition.bytes.end.to_u64()
-        ))
-    }
-    let want_fn_vars = record_fn_vars || !saved_macros.is_empty()
-    let saved_fn_vars: Vec<(str, bool)> = if want_fn_vars {
-        let out: Vec<(str, bool)> = Vec.with_capacity(artifact.declarations.globals.len())
-        for gi in 0..artifact.declarations.globals.len() {
-            let g = artifact.declarations.globals[gi]
-            if g.name != "<entry value>" && !g.name.contains(".") {
-                out.push(("${g.ns_name}/${g.name}", g.function))
-            }
-        }
-        move out
-    } else {
-        []
-    }
-    let patch_names: Vec<(str, str)> = []
-    if collect_patch_names && !artifact.patches.is_empty() {
-        for pi in 0..artifact.patches.len() {
-            match artifact.patches[pi].global {
-                .External(idx) => {
-                    let i = idx.to_u64()
-                    if i < artifact.references.globals.len() {
-                        let eg = artifact.references.globals[i]
-                        patch_names.push((eg.ns_name.clone(), eg.name.clone()))
-                    }
-                }
-                .Own(_) => ()
-            }
-        }
-    }
+priv struct RemappedItemMeta {
+    ns_name: str
+    source_index: u64
+    root: light_cljs.ir.ExprId
+    reqs: Vec<str>
+    has_macros: bool
+    top_reader_ctx: light_cljs.ir.RuntimeReaderNamespace
+    body_reader_ctx: Option<light_cljs.ir.RuntimeReaderNamespace>
+    top_ns_imports: Option<Vec<(str, str)>>
+    body_ns_imports: Option<Vec<(str, str)>>
+    warnings_added: u64
+    deftype_fields: Vec<(u64, u64)>
+    fn_globals: Vec<(u64, bool)>
+    side_effect_exprs: Vec<u64>
+    saved_macros: Vec<(str, str, str, u64, u64)>
+    saved_fn_vars: Vec<(str, bool)>
+}
 
-    let extra_str: u64 = 0
-    let extra_named: u64 = 0
-    let extra_loc: u64 = 0
-    let extra_rec: u64 = 0
-    let extra_exp: u64 = 0
-    let extra_lazy: u64 = 0
-    if artifact.bodies is .Some(b_box) {
-        let bv = b_box.view()
-        extra_str = bv.ir.strings.len()
-        extra_named = bv.ir.named_literals.len()
-        extra_loc = bv.ir.locals.len()
-        extra_rec = bv.ir.recur_targets.len()
-        extra_exp = bv.ir.exprs.len()
-        extra_lazy = bv.declarations.lazy_targets.len()
+priv struct RemappedChunk {
+    strings: Vec<Vec<u16>>
+    named_literals: Vec<light_cljs.ir.NamedLiteral>
+    locals: Vec<light_cljs.ir.LocalBinding>
+    recur_targets: Vec<light_cljs.ir.RecurTarget>
+    exprs: Vec<light_cljs.ir.Expr>
+    lazy_targets: Vec<light_cljs.ir.LazyTarget>
+    protocols: Vec<(light_cljs.ir.GlobalId, Vec<light_cljs.ir.ProtocolMethod>)>
+    record_constructors: Vec<light_cljs.ir.GlobalId>
+    field_bindings: Vec<(light_cljs.ir.LocalId, light_cljs.ir.FieldBindingInfo)>
+    type_methods: Vec<light_cljs.ir.RecurTargetId>
+    macro_functions: Vec<light_cljs.ir.ExprId>
+    warnings: Vec<light_cljs.ir.AnalysisWarning>
+    patch_names: Vec<(str, str)>
+    items: Vec<RemappedItemMeta>
+}
+
+priv fn expr_is_fn_init_at(
+    exprs: [light_cljs.ir.Expr]
+    item_base_exprs: u64
+    item_expr_off: u64
+    id: light_cljs.ir.ExprId
+) -> bool {
+    let cur = id
+    for _ in 0..32 {
+        if cur.index < item_base_exprs { return false }
+        let li = item_expr_off + (cur.index - item_base_exprs)
+        if li >= exprs.len() { return false }
+        match exprs[li].kind {
+            .Fn { .. } => return true
+            .WithMeta { value, .. } => { cur = value }
+            .Let { body, .. } => { cur = body }
+            .LetFn { body, .. } => { cur = body }
+            .Do(items) => {
+                if items.is_empty() { return false }
+                cur = items[items.len() - 1]
+            }
+            _ => return false
+        }
     }
-    let strings_out: Vec<Vec<u16>> = Vec.with_capacity(artifact.ir.strings.len() + extra_str)
-    let named_out: Vec<light_cljs.ir.NamedLiteral> = Vec.with_capacity(artifact.ir.named_literals.len() + extra_named)
-    let locals_out: Vec<light_cljs.ir.LocalBinding> = Vec.with_capacity(artifact.ir.locals.len() + extra_loc)
-    let recurs_out: Vec<light_cljs.ir.RecurTarget> = Vec.with_capacity(artifact.ir.recur_targets.len() + extra_rec)
-    let exprs_out: Vec<light_cljs.ir.Expr> = Vec.with_capacity(artifact.ir.exprs.len() + extra_exp)
-    let lazy_targets_out: Vec<light_cljs.ir.LazyTarget> = Vec.with_capacity(artifact.declarations.lazy_targets.len() + extra_lazy)
+    false
+}
+
+priv fn remap_prepared_chunk(move chunk: Vec<PreparedBatchItem>) -> RemappedChunk {
+    let tot_str: u64 = 0
+    let tot_named: u64 = 0
+    let tot_loc: u64 = 0
+    let tot_rec: u64 = 0
+    let tot_exp: u64 = 0
+    let tot_lazy: u64 = 0
+    let tot_warn: u64 = 0
+    for i in 0..chunk.len() {
+        let a = chunk[i].artifact
+        tot_str += a.ir.strings.len()
+        tot_named += a.ir.named_literals.len()
+        tot_loc += a.ir.locals.len()
+        tot_rec += a.ir.recur_targets.len()
+        tot_exp += a.ir.exprs.len()
+        tot_lazy += a.declarations.lazy_targets.len()
+        tot_warn += a.diagnostics.warnings.len()
+        if a.bodies is .Some(b_box) {
+            let bv = b_box.view()
+            tot_str += bv.ir.strings.len()
+            tot_named += bv.ir.named_literals.len()
+            tot_loc += bv.ir.locals.len()
+            tot_rec += bv.ir.recur_targets.len()
+            tot_exp += bv.ir.exprs.len()
+            tot_lazy += bv.declarations.lazy_targets.len()
+        }
+    }
+    let strings_out: Vec<Vec<u16>> = Vec.with_capacity(tot_str)
+    let named_out: Vec<light_cljs.ir.NamedLiteral> = Vec.with_capacity(tot_named)
+    let locals_out: Vec<light_cljs.ir.LocalBinding> = Vec.with_capacity(tot_loc)
+    let recurs_out: Vec<light_cljs.ir.RecurTarget> = Vec.with_capacity(tot_rec)
+    let exprs_out: Vec<light_cljs.ir.Expr> = Vec.with_capacity(tot_exp)
+    let lazy_targets_out: Vec<light_cljs.ir.LazyTarget> = Vec.with_capacity(tot_lazy)
     let protocols_out: Vec<(light_cljs.ir.GlobalId, Vec<light_cljs.ir.ProtocolMethod>)> = []
     let record_ctors_out: Vec<light_cljs.ir.GlobalId> = []
-    let record_ctors_set: Set<u64> = Set.new()
     let field_bindings_out: Vec<(light_cljs.ir.LocalId, light_cljs.ir.FieldBindingInfo)> = []
     let type_methods_out: Vec<light_cljs.ir.RecurTargetId> = []
     let macro_fns_out: Vec<light_cljs.ir.ExprId> = []
+    let warnings_out: Vec<light_cljs.ir.AnalysisWarning> = Vec.with_capacity(tot_warn)
+    let patch_names_out: Vec<(str, str)> = []
+    let items_out: Vec<RemappedItemMeta> = Vec.with_capacity(chunk.len())
 
-    let reqs_out = std.mem.take(mut artifact.declarations.reqs)
-    let root = r_expr(top_bases, artifact.header.root)
-    let base_exprs = top_bases.exprs
-
-    remap_semantic_into(top_res, top_bases, move artifact.ir, mut strings_out, mut named_out, mut locals_out, mut recurs_out, mut exprs_out)
-    let (top_rctx, top_imps) = remap_side_tables_into(
-        top_res,
-        top_bases,
-        move artifact.declarations,
-        top_lazy_ns_ids.view_of(),
-        mut lazy_targets_out,
-        mut protocols_out,
-        mut record_ctors_out,
-        mut record_ctors_set,
-        mut field_bindings_out,
-        mut type_methods_out,
-        mut macro_fns_out
-    )
-
-    let body_rctx: Option<light_cljs.ir.RuntimeReaderNamespace> = .None
-    let body_imps: Option<Vec<(str, str)>> = .None
-    if move artifact.bodies is .Some(b_box) {
-        if move body_opt is .Some(pb) {
-            let bval = std.Box.take(mut b_box)
-            remap_semantic_into(pb.res, pb.bases, move bval.ir, mut strings_out, mut named_out, mut locals_out, mut recurs_out, mut exprs_out)
-            let (brctx, bimps) = remap_side_tables_into(
-                pb.res,
-                pb.bases,
-                move bval.declarations,
-                pb.lazy_ns_ids.view_of(),
-                mut lazy_targets_out,
-                mut protocols_out,
-                mut record_ctors_out,
-                mut record_ctors_set,
-                mut field_bindings_out,
-                mut type_methods_out,
-                mut macro_fns_out
-            )
-            body_rctx = .Some(move brctx)
-            body_imps = move bimps
-            for phi in 0..bval.placeholders.len() {
-                let pair = bval.placeholders[phi]
-                let root_id = r_expr(pb.bases, pair.root)
-                exprs_out[pair.placeholder.index.to_u64()].kind = .Do([root_id])
+    std.Vec.drain_with(move chunk) { move item =>
+        let PreparedBatchItem {
+            ns_name
+            source_index
+            has_macros
+            artifact
+            top_res
+            top_bases
+            top_lazy_ns_ids
+            body_opt
+            record_fn_vars
+            collect_patch_names
+        } = move item
+        let saved_macros: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(artifact.declarations.macros.len())
+        for mi in 0..artifact.declarations.macros.len() {
+            let m = artifact.declarations.macros[mi]
+            saved_macros.push((
+                m.name.clone(),
+                m.code.text.clone(),
+                m.definition.source.clone(),
+                m.definition.bytes.start.to_u64(),
+                m.definition.bytes.end.to_u64()
+            ))
+        }
+        let want_fn_vars = record_fn_vars || !saved_macros.is_empty()
+        let saved_fn_vars: Vec<(str, bool)> = if want_fn_vars {
+            let out: Vec<(str, bool)> = Vec.with_capacity(artifact.declarations.globals.len())
+            for gi in 0..artifact.declarations.globals.len() {
+                let g = artifact.declarations.globals[gi]
+                if g.name != "<entry value>" && !g.name.contains(".") {
+                    out.push(("${g.ns_name}/${g.name}", g.function))
+                }
+            }
+            move out
+        } else {
+            []
+        }
+        if collect_patch_names && !artifact.patches.is_empty() {
+            for pi in 0..artifact.patches.len() {
+                match artifact.patches[pi].global {
+                    .External(idx) => {
+                        let i = idx.to_u64()
+                        if i < artifact.references.globals.len() {
+                            let eg = artifact.references.globals[i]
+                            patch_names_out.push((eg.ns_name.clone(), eg.name.clone()))
+                        }
+                    }
+                    .Own(_) => ()
+                }
             }
         }
-    }
+        let reqs_out = std.mem.take(mut artifact.declarations.reqs)
+        let root = r_expr(top_bases, artifact.header.root)
+        let base_exprs = top_bases.exprs
+        let item_expr_off = exprs_out.len()
+        let record_ctors_set: Set<u64> = Set.new()
 
-    let warnings_out: Vec<light_cljs.ir.AnalysisWarning> = Vec.with_capacity(artifact.diagnostics.warnings.len())
-    for wi in 0..artifact.diagnostics.warnings.len() {
-        let w = artifact.diagnostics.warnings[wi]
-        let wkind = std.mem.replace(mut top_res.warning_kinds[wi], "")
-        let wmsg = std.mem.replace(mut w.message, "")
-        warnings_out.push(light_cljs.ir.AnalysisWarning {
-            kind: move wkind
-            message: move wmsg
-            span: to_span(w.span)
-            source_index: top_res.source_index
-            file: .None
-            line: 0
-            col: 0
-            has_line_col: false
-            compile_half: w.compile_half
+        remap_semantic_into(top_res, top_bases, move artifact.ir, mut strings_out, mut named_out, mut locals_out, mut recurs_out, mut exprs_out)
+        let (top_rctx, top_imps) = remap_side_tables_into(
+            top_res,
+            top_bases,
+            move artifact.declarations,
+            top_lazy_ns_ids.view_of(),
+            mut lazy_targets_out,
+            mut protocols_out,
+            mut record_ctors_out,
+            mut record_ctors_set,
+            mut field_bindings_out,
+            mut type_methods_out,
+            mut macro_fns_out
+        )
+        let body_rctx: Option<light_cljs.ir.RuntimeReaderNamespace> = .None
+        let body_imps: Option<Vec<(str, str)>> = .None
+        if move artifact.bodies is .Some(b_box) {
+            if move body_opt is .Some(pb) {
+                let bval = std.Box.take(mut b_box)
+                remap_semantic_into(pb.res, pb.bases, move bval.ir, mut strings_out, mut named_out, mut locals_out, mut recurs_out, mut exprs_out)
+                let (brctx, bimps) = remap_side_tables_into(
+                    pb.res,
+                    pb.bases,
+                    move bval.declarations,
+                    pb.lazy_ns_ids.view_of(),
+                    mut lazy_targets_out,
+                    mut protocols_out,
+                    mut record_ctors_out,
+                    mut record_ctors_set,
+                    mut field_bindings_out,
+                    mut type_methods_out,
+                    mut macro_fns_out
+                )
+                body_rctx = .Some(move brctx)
+                body_imps = move bimps
+                for phi in 0..bval.placeholders.len() {
+                    let pair = bval.placeholders[phi]
+                    let root_id = r_expr(pb.bases, pair.root)
+                    exprs_out[item_expr_off + pair.placeholder.index.to_u64()].kind = .Do([root_id])
+                }
+            }
+        }
+        let item_expr_end = exprs_out.len()
+
+        let w_added = artifact.diagnostics.warnings.len()
+        for wi in 0..w_added {
+            let w = artifact.diagnostics.warnings[wi]
+            let wkind = std.mem.replace(mut top_res.warning_kinds[wi], "")
+            let wmsg = std.mem.replace(mut w.message, "")
+            warnings_out.push(light_cljs.ir.AnalysisWarning {
+                kind: move wkind
+                message: move wmsg
+                span: to_span(w.span)
+                source_index: top_res.source_index
+                file: .None
+                line: 0
+                col: 0
+                has_line_col: false
+                compile_half: w.compile_half
+            })
+        }
+
+        let deftype_fields: Vec<(u64, u64)> = []
+        let fn_globals: Vec<(u64, bool)> = []
+        for ei in item_expr_off..item_expr_end {
+            match exprs_out[ei].kind {
+                .Def { global, init: .Some(init_id), .. } => {
+                    fn_globals.push((global.index, expr_is_fn_init_at(exprs_out.view_of(), base_exprs, item_expr_off, init_id)))
+                }
+                .DefProtocol { methods, .. } => {
+                    for mi in 0..methods.len() {
+                        fn_globals.push((methods[mi].global.index, true))
+                    }
+                }
+                .DefType { record, global, layout, .. } => {
+                    let lv = layout.view()
+                    deftype_fields.push((global.index, lv.fields.len()))
+                    if record && record_ctors_set.contains(global.index) {
+                        fn_globals.push((global.index, true))
+                    }
+                    if lv.constructor is .Some(cid) { fn_globals.push((cid.index, true)) }
+                    if lv.map_constructor is .Some(mcid) { fn_globals.push((mcid.index, true)) }
+                }
+                _ => ()
+            }
+        }
+
+        let side_effect_exprs: Vec<u64> = []
+        let stack: Vec<light_cljs.ir.ExprId> = [root]
+        while !stack.is_empty() {
+            let cur = stack.pop() catch { std.NotFound { .. } => break }
+            if cur.index < base_exprs { continue }
+            let li = item_expr_off + (cur.index - base_exprs)
+            if li >= item_expr_end { continue }
+            match exprs_out[li].kind {
+                .Do(xs) => {
+                    for i in 0..xs.len() { stack.push(xs[i]) }
+                }
+                .ExtendType { .. } => {
+                    side_effect_exprs.push(cur.index)
+                }
+                .Call { callee, args } => {
+                    if args.len() >= 3 && callee.index >= base_exprs {
+                        let cli = item_expr_off + (callee.index - base_exprs)
+                        if cli < item_expr_end && exprs_out[cli].kind is .CoreFn(.AddMethod) {
+                            side_effect_exprs.push(cur.index)
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        items_out.push(RemappedItemMeta {
+            ns_name
+            source_index
+            root
+            reqs: move reqs_out
+            has_macros
+            top_reader_ctx: move top_rctx
+            body_reader_ctx: move body_rctx
+            top_ns_imports: move top_imps
+            body_ns_imports: move body_imps
+            warnings_added: w_added
+            deftype_fields: move deftype_fields
+            fn_globals: move fn_globals
+            side_effect_exprs: move side_effect_exprs
+            saved_macros: move saved_macros
+            saved_fn_vars: move saved_fn_vars
         })
     }
 
-    let deftype_fields: Vec<(u64, u64)> = []
-    let fn_globals: Vec<(u64, bool)> = []
-    for ei in 0..exprs_out.len() {
-        match exprs_out[ei].kind {
-            .Def { global, init: .Some(init_id), .. } => {
-                fn_globals.push((global.index, expr_is_fn_init_local(exprs_out.view_of(), base_exprs, init_id)))
-            }
-            .DefProtocol { methods, .. } => {
-                for mi in 0..methods.len() {
-                    fn_globals.push((methods[mi].global.index, true))
-                }
-            }
-            .DefType { record, global, layout, .. } => {
-                let lv = layout.view()
-                deftype_fields.push((global.index, lv.fields.len()))
-                if record && record_ctors_set.contains(global.index) {
-                    fn_globals.push((global.index, true))
-                }
-                if lv.constructor is .Some(cid) { fn_globals.push((cid.index, true)) }
-                if lv.map_constructor is .Some(mcid) { fn_globals.push((mcid.index, true)) }
-            }
-            _ => ()
-        }
-    }
-
-    let side_effect_exprs: Vec<u64> = []
-    let stack: Vec<light_cljs.ir.ExprId> = [root]
-    while !stack.is_empty() {
-        let cur = stack.pop() catch { std.NotFound { .. } => break }
-        if cur.index < base_exprs { continue }
-        let li = cur.index - base_exprs
-        if li >= exprs_out.len() { continue }
-        match exprs_out[li].kind {
-            .Do(xs) => {
-                for i in 0..xs.len() { stack.push(xs[i]) }
-            }
-            .ExtendType { .. } => {
-                side_effect_exprs.push(cur.index)
-            }
-            .Call { callee, args } => {
-                if args.len() >= 3 && callee.index >= base_exprs {
-                    let cli = callee.index - base_exprs
-                    if cli < exprs_out.len() && exprs_out[cli].kind is .CoreFn(.AddMethod) {
-                        side_effect_exprs.push(cur.index)
-                    }
-                }
-            }
-            _ => ()
-        }
-    }
-
-    RemappedBatchItem {
-        ns_name
-        source_index
-        root
-        reqs: move reqs_out
-        has_macros
+    RemappedChunk {
         strings: move strings_out
         named_literals: move named_out
         locals: move locals_out
@@ -2298,39 +2556,25 @@ priv fn remap_prepared_item(move item: PreparedBatchItem) -> RemappedBatchItem {
         field_bindings: move field_bindings_out
         type_methods: move type_methods_out
         macro_functions: move macro_fns_out
-        top_reader_ctx: move top_rctx
-        body_reader_ctx: move body_rctx
-        top_ns_imports: move top_imps
-        body_ns_imports: move body_imps
         warnings: move warnings_out
-        deftype_fields: move deftype_fields
-        fn_globals: move fn_globals
-        side_effect_exprs: move side_effect_exprs
-        saved_macros: move saved_macros
-        saved_fn_vars: move saved_fn_vars
-        patch_names: move patch_names
+        patch_names: move patch_names_out
+        items: move items_out
     }
 }
 
-priv fn run_remap_worker(
-    in_ch: std.sync.Channel<(u64, Vec<PreparedBatchItem>)>
-    out_sink: std.sync.Sink<(u64, Vec<RemappedBatchItem>)>
-) {
-    loop {
-        let (start_idx, chunk) = in_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
-        let rems: Vec<RemappedBatchItem> = Vec.with_capacity(chunk.len())
-        std.Vec.drain_with(move chunk) { move pitem =>
-            rems.push(remap_prepared_item(move pitem))
-        }
-        let _ = out_sink.send((start_idx, move rems))
-    }
+@derive(Copy, Eq, Show)
+pub struct BatchInstallFlags {
+    pub record_fn_vars: bool
+    pub collect_patch_names: bool
+    pub defer_name_index: bool
+    pub skip_post_expr_scans: bool
+    pub skip_macro_scans: bool
 }
 
-pub fn install_owned_batch_validated_with_macros(
-    move items: Vec<Option<(light_cljs.namespace_artifact.NamespaceArtifact, InstallSource, u64)>>
+pub fn install_owned_batch_validated_len_with_macros(
+    move items: Vec<Option<(light_cljs.namespace_artifact.NamespaceArtifact, BatchInstallSource, u64)>>
     expected_has_macros: [bool]
-    record_fn_vars: bool
-    collect_patch_names: bool
+    flags: BatchInstallFlags
     slots: light_cljs.scheduler.Slots
     mut program: light_cljs.ir.Program
     mut store: light_cljs.name_index.NameIndexStore
@@ -2338,6 +2582,8 @@ pub fn install_owned_batch_validated_with_macros(
     mut index: InstallIndex
     mut warnings: Vec<light_cljs.ir.AnalysisWarning>
 ) -> BatchInstallResult needs { std.tasks.Tasks } {
+    let record_fn_vars = flags.record_fn_vars
+    let collect_patch_names = flags.collect_patch_names
     index.extend(program)
     let cur_exprs = program.exprs.len()
     let cur_locals = program.locals.len()
@@ -2345,6 +2591,7 @@ pub fn install_owned_batch_validated_with_macros(
     let cur_strings = program.strings.len()
     let cur_named = program.named_literals.len()
     let cur_lazy = program.lazy_targets.len()
+    let min_mut_node = store.node_count()
 
     let est_globals: u64 = 0
     for k in 0..items.len() {
@@ -2358,23 +2605,24 @@ pub fn install_owned_batch_validated_with_macros(
     if est_globals > 0 { program.globals.reserve(est_globals) }
 
     let prepared: Vec<PreparedBatchItem> = Vec.with_capacity(items.len())
+    let item_expr_lens: Vec<u64> = Vec.with_capacity(items.len())
+    let total_item_exprs: u64 = 0
     let refused: Option<(u64, str)> = .None
     let seen_macros = record_fn_vars
 
-    // Step 1: Serial transactional validation, global/ns/js_global registration, patching, and offset assignment.
+    // Step 1: Serial transactional validation, transient snapshot-safe global registration, patching, and offset assignment.
     for k in 0..items.len() {
         let .Some(slot) = std.mem.replace(mut items[k], .None) else {
             break
         }
         let (art, src, src_idx) = move slot
-        let top_res = match resolve_artifact(program, store, names, index, src_idx, art, src, true, .WithMacros) {
+        let top_res = match resolve_artifact_len(program, store, names, index, src_idx, art, src, true, .WithMacros, false) {
             .Ok(r) => move r
             .Err(reason) => {
                 refused = .Some((k, move reason))
                 break
             }
         }
-        // Pre-validate body namespace references before committing anything for `k`.
         let body_ns_err: Option<str> = .None
         if art.bodies is .Some(b_box) {
             let bv = b_box.view()
@@ -2392,7 +2640,6 @@ pub fn install_owned_batch_validated_with_macros(
             break
         }
 
-        // Commit Step 1 metadata for `k` (infallible from here).
         index.taken.take(art.names.from, art.names.to)
         for gi in 0..art.names.gensyms.len() {
             let _ = index.gensyms.insert(u16_key(art.names.gensyms[gi].view_of()))
@@ -2420,7 +2667,7 @@ pub fn install_owned_batch_validated_with_macros(
             let gid = light_cljs.ir.GlobalId { index: program.globals.len() }
             let gns = std.mem.replace(mut g.ns_name, "")
             let gnm = std.mem.replace(mut g.name, "")
-            let ir = store.insert(names, gns, gnm, gid)
+            let ir = store.insert_mut_since(names, min_mut_node, gns, gnm, gid)
             names = ir.index
             program.globals.push(light_cljs.ir.GlobalBinding {
                 type_descriptor: g.flags.type_descriptor
@@ -2437,8 +2684,8 @@ pub fn install_owned_batch_validated_with_macros(
             })
         }
         let top_jsg: Vec<light_cljs.ir.JsGlobalId> = Vec.with_capacity(art.ir.js_globals.len())
-        for ji in 0..art.ir.js_globals.len() {
-            let p = std.mem.take(mut art.ir.js_globals[ji])
+        for jg in mut art.ir.js_globals {
+            let p = std.mem.take(mut jg)
             let jk = js_path_key(p.view_of())
             let id = match index.js_globals.lookup(jk) {
                 .Some(existing) => existing
@@ -2485,6 +2732,7 @@ pub fn install_owned_batch_validated_with_macros(
             }
         }
 
+        let item_ex = art.ir.exprs.len()
         cur_exprs += art.ir.exprs.len()
         cur_locals += art.ir.locals.len()
         cur_recurs += art.ir.recur_targets.len()
@@ -2511,7 +2759,7 @@ pub fn install_owned_batch_validated_with_macros(
                         let next = light_cljs.ir.GlobalId { index: program.globals.len() }
                         let gns = std.mem.replace(mut ext.ns_name, "")
                         let gnm = std.mem.replace(mut ext.name, "")
-                        let ir = store.insert(names, gns, gnm, next)
+                        let ir = store.insert_mut_since(names, min_mut_node, gns, gnm, next)
                         names = ir.index
                         program.globals.push(light_cljs.ir.GlobalBinding {
                             type_descriptor: false
@@ -2573,7 +2821,7 @@ pub fn install_owned_batch_validated_with_macros(
                         let next = light_cljs.ir.GlobalId { index: program.globals.len() }
                         let gns = std.mem.replace(mut g.ns_name, "")
                         let gnm = std.mem.replace(mut g.name, "")
-                        let ir = store.insert(names, gns, gnm, next)
+                        let ir = store.insert_mut_since(names, min_mut_node, gns, gnm, next)
                         names = ir.index
                         program.globals.push(light_cljs.ir.GlobalBinding {
                             type_descriptor: g.flags.type_descriptor
@@ -2641,6 +2889,7 @@ pub fn install_owned_batch_validated_with_macros(
                 }
             }
 
+            item_ex += bv.ir.exprs.len()
             cur_exprs += bv.ir.exprs.len()
             cur_locals += bv.ir.locals.len()
             cur_recurs += bv.ir.recur_targets.len()
@@ -2669,6 +2918,8 @@ pub fn install_owned_batch_validated_with_macros(
             record_fn_vars: seen_macros
             collect_patch_names
         })
+        item_expr_lens.push(item_ex)
+        total_item_exprs += item_ex
         if hint_mismatch {
             break
         }
@@ -2683,137 +2934,183 @@ pub fn install_owned_batch_validated_with_macros(
             total_exprs_after: program.exprs.len()
             total_globals_after: program.globals.len()
             patch_names: []
+            name_index_built: false
         }
     }
 
-    // Step 2: Parallel IR remapping + in-place placeholder patching + fn_globals collection (capped at 8 chunked workers).
-    let remapped: Vec<RemappedBatchItem> = if slots.count > 1 && admitted >= 4 {
-        let cap_w = if slots.count > 8 { 8 } else { slots.count }
-        let nw = if cap_w < admitted { cap_w } else { admitted }
-        let chunk_sz = (admitted + nw - 1) / nw
-        let in_ch = std.sync.Channel.unbounded<(u64, Vec<PreparedBatchItem>)>()
-        let in_sink = in_ch.sink()
-        let out_ch = std.sync.Channel.unbounded<(u64, Vec<RemappedBatchItem>)>()
-        let out_sink = out_ch.sink()
-        let cur_chunk: Vec<PreparedBatchItem> = Vec.with_capacity(chunk_sz)
-        let cur_start: u64 = 0
-        let sent_chunks: u64 = 0
-        let pi_seq: u64 = 0
+    // Step 2: Balanced chunk-fused parallel remap (up to 16 workers, Thread 0 participates directly).
+    let chunks_out: Vec<RemappedChunk> = if slots.count > 1 && admitted >= 4 {
+        let cap_w = if slots.count > 16 { 16 } else { slots.count }
+        let num_chunks = if cap_w < admitted { cap_w } else { admitted }
+        let target_per_chunk = (total_item_exprs + num_chunks - 1) / num_chunks
+        let raw_chunks: Vec<Vec<PreparedBatchItem>> = Vec.with_capacity(num_chunks)
+        let cur_bucket: Vec<PreparedBatchItem> = []
+        let cur_expr_acc: u64 = 0
+        let remaining_items = admitted
+        let pi_i: u64 = 0
         std.Vec.drain_with(move prepared) { move p =>
-            if cur_chunk.is_empty() {
-                cur_start = pi_seq
-            }
-            cur_chunk.push(move p)
-            pi_seq += 1
-            if cur_chunk.len() >= chunk_sz {
-                let _ = in_sink.send((cur_start, std.mem.take(mut cur_chunk)))
-                sent_chunks += 1
+            let e_len = item_expr_lens[pi_i]
+            cur_bucket.push(move p)
+            cur_expr_acc += e_len
+            pi_i += 1
+            remaining_items -= 1
+            let chunks_left = if num_chunks > raw_chunks.len() { num_chunks - raw_chunks.len() } else { 1 }
+            if chunks_left > 1 && (cur_expr_acc >= target_per_chunk || remaining_items < chunks_left) {
+                raw_chunks.push(std.mem.take(mut cur_bucket))
+                cur_expr_acc = 0
             }
         }
-        if !cur_chunk.is_empty() {
-            let _ = in_sink.send((cur_start, move cur_chunk))
-            sent_chunks += 1
+        if !cur_bucket.is_empty() {
+            raw_chunks.push(move cur_bucket)
         }
-        let out_opts: Vec<Option<RemappedBatchItem>> = Vec.with_capacity(admitted)
-        for _ in 0..admitted { out_opts.push(.None) }
-        scope {
-            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-            for _ in 0..sent_chunks {
-                let t = fork { run_remap_worker(in_ch, out_sink) }
-                tasks.push_linear(move t)
+        let n_actual = raw_chunks.len()
+        if n_actual <= 1 {
+            let one: Vec<RemappedChunk> = Vec.with_capacity(n_actual)
+            std.Vec.drain_with(move raw_chunks) { move ch =>
+                one.push(remap_prepared_chunk(move ch))
             }
-            for _ in 0..sent_chunks {
-                let (start_idx, rems) = out_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
-                let off: u64 = 0
-                std.Vec.drain_with(move rems) { move rem =>
-                    out_opts[start_idx + off] = .Some(move rem)
-                    off += 1
+            move one
+        } else {
+            let chunk0: Vec<PreparedBatchItem> = []
+            let first = true
+            let in_ch = std.sync.Channel.unbounded<(u64, Vec<PreparedBatchItem>)>()
+            let in_sink = in_ch.sink()
+            let send_idx: u64 = 0
+            std.Vec.drain_with(move raw_chunks) { move ch =>
+                if first {
+                    first = false
+                    chunk0 = move ch
+                } else {
+                    let _ = in_sink.send((send_idx, move ch))
                 }
+                send_idx += 1
             }
             std.sync.Sink.close(in_sink)
             std.sync.Channel.close(in_ch)
-            std.Vec.drain_with(move tasks) { move t => t.join_ok() }
-        }
-        std.sync.Sink.release(move in_sink)
-        std.sync.Channel.close_drain(move in_ch) { move _ => () }
-        std.sync.Sink.release(move out_sink)
-        std.sync.Channel.close_drain(move out_ch) { move _ => () }
-        let flat: Vec<RemappedBatchItem> = Vec.with_capacity(admitted)
-        for oslot in mut out_opts {
-            if std.mem.replace(mut oslot, .None) is .Some(ri) {
-                flat.push(move ri)
+            let n_workers = n_actual - 1
+            let forked: Vec<std.tasks.Task<Option<(u64, RemappedChunk)>, std.tasks.NoError>> = Vec.new_linear()
+            let ordered_chunks: Vec<Option<RemappedChunk>> = Vec.with_capacity(n_actual)
+            for _ in 0..n_actual { ordered_chunks.push(.None) }
+            scope {
+                for _ in 0..n_workers {
+                    let t = fork {
+                        let out: Option<(u64, RemappedChunk)> = match try in_ch.recv() {
+                            .Ok((cidx, ch)) => .Some((cidx, remap_prepared_chunk(move ch)))
+                            .Err(_) => .None
+                        }
+                        move out
+                    }
+                    forked.push_linear(move t)
+                }
+                ordered_chunks[0] = .Some(remap_prepared_chunk(move chunk0))
+                std.Vec.drain_with(move forked) { move t =>
+                    if t.join_ok() is .Some((cidx, rc)) {
+                        ordered_chunks[cidx] = .Some(move rc)
+                    }
+                }
             }
+            std.sync.Sink.release(move in_sink)
+            std.sync.Channel.close_drain(move in_ch) { move _ => () }
+            let all_res: Vec<RemappedChunk> = Vec.with_capacity(n_actual)
+            for slot in mut ordered_chunks {
+                if std.mem.replace(mut slot, .None) is .Some(rc) {
+                    all_res.push(move rc)
+                }
+            }
+            move all_res
         }
-        move flat
     } else {
-        let flat: Vec<RemappedBatchItem> = Vec.with_capacity(admitted)
-        std.Vec.drain_with(move prepared) { move p =>
-            flat.push(remap_prepared_item(move p))
-        }
-        move flat
+        [remap_prepared_chunk(move prepared)]
     }
 
-    // Step 3: Serial pre-reserved splice in exact canonical order.
+    // Step 3: Serial pre-reserved `append_move` splice in exact canonical order.
     let add_exprs = cur_exprs - program.exprs.len()
     let add_locals = cur_locals - program.locals.len()
     let add_recurs = cur_recurs - program.recur_targets.len()
     let add_strings = cur_strings - program.strings.len()
     let add_named = cur_named - program.named_literals.len()
     let add_lazy = cur_lazy - program.lazy_targets.len()
-    if add_exprs > 0 { program.exprs.reserve(add_exprs) }
-    if add_locals > 0 { program.locals.reserve(add_locals) }
-    if add_recurs > 0 { program.recur_targets.reserve(add_recurs) }
-    if add_strings > 0 { program.strings.reserve(add_strings) }
-    if add_named > 0 { program.named_literals.reserve(add_named) }
-    if add_lazy > 0 { program.lazy_targets.reserve(add_lazy) }
-
+    let use_steal = program.exprs.is_empty() && program.locals.is_empty() && program.recur_targets.is_empty() && program.strings.is_empty() && program.named_literals.is_empty() && program.lazy_targets.is_empty()
     let outcomes: Vec<BatchItemOutcome> = Vec.with_capacity(admitted)
     let all_patch_names: Vec<(str, str)> = []
-    std.Vec.drain_with(move remapped) { move r =>
-        std.Vec.drain_with(move r.strings) { move s => program.strings.push(move s) }
-        std.Vec.drain_with(move r.named_literals) { move nl => program.named_literals.push(move nl) }
-        std.Vec.drain_with(move r.locals) { move loc => program.locals.push(move loc) }
-        std.Vec.drain_with(move r.recur_targets) { move rt => program.recur_targets.push(move rt) }
-        std.Vec.drain_with(move r.exprs) { move ex => program.exprs.push(move ex) }
-        std.Vec.drain_with(move r.lazy_targets) { move lt => program.lazy_targets.push(move lt) }
-        std.Vec.drain_with(move r.protocols) { move p => program.protocols.insert(p.0, move p.1) }
-        std.Vec.drain_with(move r.record_constructors) { move gid => let _ = program.record_constructors.insert(gid) }
-        std.Vec.drain_with(move r.field_bindings) { move fb => program.field_bindings.insert(fb.0, move fb.1) }
-        std.Vec.drain_with(move r.type_methods) { move tm => let _ = program.type_methods.insert(tm) }
-        std.Vec.drain_with(move r.macro_functions) { move mf => let _ = program.macro_functions.insert(mf) }
-        program.namespace_entries.insert(r.root, r.ns_name.clone())
-        program.reader_contexts.insert(r.ns_name.clone(), move r.top_reader_ctx)
-        if move r.body_reader_ctx is .Some(bctx) {
-            let should_ins = match program.reader_contexts.get_view(r.ns_name) {
-                .Some(existing) => existing != bctx
-                .None => true
+    let first_chunk = true
+    std.Vec.drain_with(move chunks_out) { move rc =>
+        if first_chunk && use_steal {
+            first_chunk = false
+            program.strings = move rc.strings
+            program.named_literals = move rc.named_literals
+            program.locals = move rc.locals
+            program.recur_targets = move rc.recur_targets
+            program.exprs = move rc.exprs
+            program.lazy_targets = move rc.lazy_targets
+            let rem_s = if cur_strings > program.strings.len() { cur_strings - program.strings.len() } else { 0 }
+            let rem_n = if cur_named > program.named_literals.len() { cur_named - program.named_literals.len() } else { 0 }
+            let rem_l = if cur_locals > program.locals.len() { cur_locals - program.locals.len() } else { 0 }
+            let rem_r = if cur_recurs > program.recur_targets.len() { cur_recurs - program.recur_targets.len() } else { 0 }
+            let rem_e = if cur_exprs > program.exprs.len() { cur_exprs - program.exprs.len() } else { 0 }
+            let rem_lz = if cur_lazy > program.lazy_targets.len() { cur_lazy - program.lazy_targets.len() } else { 0 }
+            if rem_s > 0 { program.strings.reserve(rem_s) }
+            if rem_n > 0 { program.named_literals.reserve(rem_n) }
+            if rem_l > 0 { program.locals.reserve(rem_l) }
+            if rem_r > 0 { program.recur_targets.reserve(rem_r) }
+            if rem_e > 0 { program.exprs.reserve(rem_e) }
+            if rem_lz > 0 { program.lazy_targets.reserve(rem_lz) }
+        } else {
+            if first_chunk {
+                first_chunk = false
+                if add_strings > 0 { program.strings.reserve(add_strings) }
+                if add_named > 0 { program.named_literals.reserve(add_named) }
+                if add_locals > 0 { program.locals.reserve(add_locals) }
+                if add_recurs > 0 { program.recur_targets.reserve(add_recurs) }
+                if add_exprs > 0 { program.exprs.reserve(add_exprs) }
+                if add_lazy > 0 { program.lazy_targets.reserve(add_lazy) }
             }
-            if should_ins {
-                program.reader_contexts.insert(r.ns_name.clone(), move bctx)
+            std.Vec.append_move(mut program.strings, move rc.strings)
+            std.Vec.append_move(mut program.named_literals, move rc.named_literals)
+            std.Vec.append_move(mut program.locals, move rc.locals)
+            std.Vec.append_move(mut program.recur_targets, move rc.recur_targets)
+            std.Vec.append_move(mut program.exprs, move rc.exprs)
+            std.Vec.append_move(mut program.lazy_targets, move rc.lazy_targets)
+        }
+        std.Vec.drain_with(move rc.protocols) { move p => program.protocols.insert(p.0, move p.1) }
+        std.Vec.drain_with(move rc.record_constructors) { move gid => let _ = program.record_constructors.insert(gid) }
+        std.Vec.drain_with(move rc.field_bindings) { move fb => program.field_bindings.insert(fb.0, move fb.1) }
+        std.Vec.drain_with(move rc.type_methods) { move tm => let _ = program.type_methods.insert(tm) }
+        std.Vec.drain_with(move rc.macro_functions) { move mf => let _ = program.macro_functions.insert(mf) }
+        std.Vec.append_move(mut warnings, move rc.warnings)
+        std.Vec.append_move(mut all_patch_names, move rc.patch_names)
+        std.Vec.drain_with(move rc.items) { move r =>
+            program.namespace_entries.insert(r.root, r.ns_name.clone())
+            program.reader_contexts.insert(r.ns_name.clone(), move r.top_reader_ctx)
+            if move r.body_reader_ctx is .Some(bctx) {
+                let should_ins = match program.reader_contexts.get_view(r.ns_name) {
+                    .Some(existing) => existing != bctx
+                    .None => true
+                }
+                if should_ins {
+                    program.reader_contexts.insert(r.ns_name.clone(), move bctx)
+                }
             }
+            if move r.top_ns_imports is .Some(imps) {
+                program.namespace_imports.insert(r.ns_name.clone(), move imps)
+            }
+            if move r.body_ns_imports is .Some(imps) {
+                program.namespace_imports.insert(r.ns_name.clone(), move imps)
+            }
+            outcomes.push(BatchItemOutcome {
+                ns_name: move r.ns_name
+                source_index: r.source_index
+                root: r.root
+                reqs: move r.reqs
+                warnings_added: r.warnings_added
+                has_macros: r.has_macros
+                deftype_fields: move r.deftype_fields
+                fn_globals: move r.fn_globals
+                side_effect_exprs: move r.side_effect_exprs
+                saved_macros: move r.saved_macros
+                saved_fn_vars: move r.saved_fn_vars
+            })
         }
-        if move r.top_ns_imports is .Some(imps) {
-            program.namespace_imports.insert(r.ns_name.clone(), move imps)
-        }
-        if move r.body_ns_imports is .Some(imps) {
-            program.namespace_imports.insert(r.ns_name.clone(), move imps)
-        }
-        let w_added = r.warnings.len()
-        std.Vec.drain_with(move r.warnings) { move w => warnings.push(move w) }
-        std.Vec.drain_with(move r.patch_names) { move pn => all_patch_names.push(move pn) }
-        outcomes.push(BatchItemOutcome {
-            ns_name: move r.ns_name
-            source_index: r.source_index
-            root: r.root
-            reqs: move r.reqs
-            warnings_added: w_added
-            has_macros: r.has_macros
-            deftype_fields: move r.deftype_fields
-            fn_globals: move r.fn_globals
-            side_effect_exprs: move r.side_effect_exprs
-            saved_macros: move r.saved_macros
-            saved_fn_vars: move r.saved_fn_vars
-        })
     }
 
     BatchInstallResult {
@@ -2823,5 +3120,1413 @@ pub fn install_owned_batch_validated_with_macros(
         total_exprs_after: program.exprs.len()
         total_globals_after: program.globals.len()
         patch_names: move all_patch_names
+        name_index_built: false
     }
+}
+
+// =========================================================================
+// Direct fused decode-to-IR batch shell installer (rollback-safe).
+// =========================================================================
+
+@derive(Copy)
+priv struct MinChunkCaps {
+    strings: u64
+    named: u64
+    locals: u64
+    recurs: u64
+    exprs: u64
+    lazy: u64
+}
+
+priv struct PreparedShellBody {
+    res: Resolved
+    bases: Bases
+    lazy_ns_ids: Vec<u64>
+}
+
+priv struct PreparedShellBatchItem {
+    batch_idx: u64
+    ns_name: str
+    source_index: u64
+    has_macros: bool
+    shell: light_cljs.artifact_codec_decode.DecodedArtifactShell
+    top_res: Resolved
+    top_bases: Bases
+    top_lazy_ns_ids: Vec<u64>
+    body_opt: Option<PreparedShellBody>
+    record_fn_vars: bool
+    collect_patch_names: bool
+    skip_post_expr_scans: bool
+    skip_macro_scans: bool
+}
+
+priv fn sum_shell_chunk_caps(chunk: [PreparedShellBatchItem]) -> MinChunkCaps {
+    let c = MinChunkCaps { strings: 0, named: 0, locals: 0, recurs: 0, exprs: 0, lazy: 0 }
+    for i in 0..chunk.len() {
+        let a = chunk[i].shell.artifact
+        c.strings += a.ir.strings.len()
+        c.named += a.ir.named_literals.len()
+        c.locals += a.ir.locals.len()
+        c.recurs += a.ir.recur_targets.len()
+        c.exprs += a.ir.exprs.len()
+        c.lazy += a.declarations.lazy_targets.len()
+        if chunk[i].shell.body_shell is .Some(b_box) {
+            let bv = b_box.view()
+            c.strings += bv.strings.len()
+            c.named += bv.named_literals.len()
+            c.locals += bv.locals.len()
+            c.recurs += bv.recur_targets.len()
+            c.exprs += bv.expr_count
+            c.lazy += bv.declarations.lazy_targets.len()
+        }
+    }
+    c
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn decode_and_remap_shell_chunk(
+    move chunk: Vec<PreparedShellBatchItem>
+    min_caps: MinChunkCaps
+) -> Result<RemappedChunk, (u64, str)> {
+    let own = sum_shell_chunk_caps(chunk.view_of())
+    let tot_warn: u64 = 0
+    for i in 0..chunk.len() {
+        tot_warn += chunk[i].shell.artifact.diagnostics.warnings.len()
+    }
+    let strings_out: Vec<Vec<u16>> = Vec.with_capacity(max_u64(own.strings, min_caps.strings))
+    let named_out: Vec<light_cljs.ir.NamedLiteral> = Vec.with_capacity(max_u64(own.named, min_caps.named))
+    let locals_out: Vec<light_cljs.ir.LocalBinding> = Vec.with_capacity(max_u64(own.locals, min_caps.locals))
+    let recurs_out: Vec<light_cljs.ir.RecurTarget> = Vec.with_capacity(max_u64(own.recurs, min_caps.recurs))
+    let exprs_out: Vec<light_cljs.ir.Expr> = Vec.with_capacity(max_u64(own.exprs, min_caps.exprs))
+    let lazy_targets_out: Vec<light_cljs.ir.LazyTarget> = Vec.with_capacity(max_u64(own.lazy, min_caps.lazy))
+    let protocols_out: Vec<(light_cljs.ir.GlobalId, Vec<light_cljs.ir.ProtocolMethod>)> = []
+    let record_ctors_out: Vec<light_cljs.ir.GlobalId> = []
+    let field_bindings_out: Vec<(light_cljs.ir.LocalId, light_cljs.ir.FieldBindingInfo)> = []
+    let type_methods_out: Vec<light_cljs.ir.RecurTargetId> = []
+    let macro_fns_out: Vec<light_cljs.ir.ExprId> = []
+    let warnings_out: Vec<light_cljs.ir.AnalysisWarning> = Vec.with_capacity(tot_warn)
+    let patch_names_out: Vec<(str, str)> = []
+    let items_out: Vec<RemappedItemMeta> = Vec.with_capacity(chunk.len())
+    let err_out: Option<(u64, str)> = .None
+
+    std.Vec.drain_with(move chunk) { move item =>
+        if err_out.is_some() { return }
+        let PreparedShellBatchItem {
+            batch_idx
+            ns_name
+            source_index
+            has_macros
+            shell
+            top_res
+            top_bases
+            top_lazy_ns_ids
+            body_opt
+            record_fn_vars
+            collect_patch_names
+            skip_post_expr_scans
+            skip_macro_scans
+        } = move item
+        let saved_macros: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(shell.artifact.declarations.macros.len())
+        for mi in 0..shell.artifact.declarations.macros.len() {
+            let m = shell.artifact.declarations.macros[mi]
+            saved_macros.push((
+                m.name.clone(),
+                m.code.text.clone(),
+                m.definition.source.clone(),
+                m.definition.bytes.start.to_u64(),
+                m.definition.bytes.end.to_u64()
+            ))
+        }
+        let want_fn_vars = !skip_post_expr_scans && !skip_macro_scans && (record_fn_vars || !saved_macros.is_empty())
+        let saved_fn_vars: Vec<(str, bool)> = if want_fn_vars {
+            let out: Vec<(str, bool)> = Vec.with_capacity(shell.artifact.declarations.globals.len())
+            for gi in 0..shell.artifact.declarations.globals.len() {
+                let g = shell.artifact.declarations.globals[gi]
+                if g.name != "<entry value>" && !g.name.contains(".") {
+                    out.push(("${g.ns_name}/${g.name}", g.function))
+                }
+            }
+            move out
+        } else {
+            []
+        }
+        if collect_patch_names && !shell.artifact.patches.is_empty() {
+            for pi in 0..shell.artifact.patches.len() {
+                match shell.artifact.patches[pi].global {
+                    .External(idx) => {
+                        let i = idx.to_u64()
+                        if i < shell.artifact.references.globals.len() {
+                            let eg = shell.artifact.references.globals[i]
+                            patch_names_out.push((eg.ns_name.clone(), eg.name.clone()))
+                        }
+                    }
+                    .Own(_) => ()
+                }
+            }
+        }
+        let reqs_out = std.mem.take(mut shell.artifact.declarations.reqs)
+        let root = r_expr(top_bases, shell.artifact.header.root)
+        let base_exprs = top_bases.exprs
+        let item_expr_off = exprs_out.len()
+        let record_ctors_set: Set<u64> = Set.new()
+
+        let top_ir = std.mem.replace(mut shell.artifact.ir, light_cljs.namespace_artifact.SemanticIr {
+            exprs: [], locals: [], recur_targets: [], strings: [], named_literals: [], js_globals: []
+        })
+        let top_decls = std.mem.replace(mut shell.artifact.declarations, light_cljs.namespace_artifact.Declarations {
+            globals: [], protocols: [], record_constructors: [], field_bindings: [], type_methods: [],
+            macro_functions: [], macros: [], aliases: [], reqs: [], refers: [], excludes: [], js_refers: [],
+            reader_context: light_cljs.namespace_artifact.ReaderContext { aliases: [], refers: [], excludes: [], macros: [] },
+            imports: [], renames: [], namespace_imports: [], namespace_symbol: .None, namespace_doc: .None, lazy_targets: []
+        })
+        remap_semantic_into(top_res, top_bases, move top_ir, mut strings_out, mut named_out, mut locals_out, mut recurs_out, mut exprs_out)
+        let top_expr_count = exprs_out.len() - item_expr_off
+        let (top_rctx, top_imps) = remap_side_tables_into(
+            top_res,
+            top_bases,
+            move top_decls,
+            top_lazy_ns_ids.view_of(),
+            mut lazy_targets_out,
+            mut protocols_out,
+            mut record_ctors_out,
+            mut record_ctors_set,
+            mut field_bindings_out,
+            mut type_methods_out,
+            mut macro_fns_out
+        )
+        let body_rctx: Option<light_cljs.ir.RuntimeReaderNamespace> = .None
+        let body_imps: Option<Vec<(str, str)>> = .None
+        if move body_opt is .Some(pb) {
+            if std.mem.replace(mut shell.body_shell, .None) is .Some(bs_box) {
+                let bs_val = std.Box.take(mut bs_box)
+                let b_strs = move bs_val.strings
+                let b_named = move bs_val.named_literals
+                let b_locs = move bs_val.locals
+                let b_recs = move bs_val.recur_targets
+                let b_ec = bs_val.expr_count
+                let b_decls = move bs_val.declarations
+                shell.body_shell = .Some(Box.new(light_cljs.artifact_codec_decode.DecodedBodyShell {
+                    declarations: light_cljs.namespace_artifact.Declarations {
+                        globals: [], protocols: [], record_constructors: [], field_bindings: [], type_methods: [],
+                        macro_functions: [], macros: [], aliases: [], reqs: [], refers: [], excludes: [], js_refers: [],
+                        reader_context: light_cljs.namespace_artifact.ReaderContext { aliases: [], refers: [], excludes: [], macros: [] },
+                        imports: [], renames: [], namespace_imports: [], namespace_symbol: .None, namespace_doc: .None, lazy_targets: []
+                    }
+                    patches: []
+                    references: light_cljs.namespace_artifact.References { namespaces: [], globals: [] }
+                    charges: []
+                    strings: []
+                    named_literals: []
+                    js_globals: []
+                    locals: []
+                    recur_targets: []
+                    expr_count: b_ec
+                    exprs_pos: bs_val.exprs_pos
+                    s2_start: bs_val.s2_start
+                    s2_end: bs_val.s2_end
+                }))
+                let b_str_cnt = b_strs.len()
+                let b_named_cnt = b_named.len()
+                let b_loc_cnt = b_locs.len()
+                let b_rec_cnt = b_recs.len()
+                let b_lazy_cnt = b_decls.lazy_targets.len()
+
+                for ni in 0..b_named.len() {
+                    let lit = b_named[ni]
+                    let ns_u16: Option<Vec<u16>> = match lit.ns_ref {
+                        .Some(sr) => .Some(clone_u16s(b_strs[sr.index.to_u64()].view_of()))
+                        .None => .None
+                    }
+                    let nm_u16 = clone_u16s(b_strs[lit.name.index.to_u64()].view_of())
+                    named_out.push(light_cljs.ir.NamedLiteral { ns: move ns_u16, name: move nm_u16 })
+                }
+                std.Vec.append_move(mut strings_out, move b_strs)
+                for li in 0..b_locs.len() {
+                    let loc = b_locs[li]
+                    let lname = std.mem.replace(mut loc.name, "")
+                    locals_out.push(light_cljs.ir.LocalBinding {
+                        name: move lname
+                        span: to_span(loc.span)
+                        source_index: r_source(pb.res, loc.source)
+                    })
+                }
+                for ri in 0..b_recs.len() {
+                    let rt = b_recs[ri]
+                    let slots: Vec<Option<u64>> = Vec.with_capacity(rt.argument_slots.len())
+                    for si in 0..rt.argument_slots.len() {
+                        let sopt: Option<u64> = match rt.argument_slots[si] {
+                            .Some(v) => .Some(v.to_u64())
+                            .None => .None
+                        }
+                        slots.push(sopt)
+                    }
+                    recurs_out.push(light_cljs.ir.RecurTarget {
+                        params: r_locals(pb.bases, rt.params.view_of())
+                        protocol_impl: rt.protocol_impl
+                        receiver_from_this: rt.receiver_from_this
+                        used: rt.used
+                        argument_slots: move slots
+                    })
+                }
+                let (brctx, bimps) = remap_side_tables_into(
+                    pb.res,
+                    pb.bases,
+                    move b_decls,
+                    pb.lazy_ns_ids.view_of(),
+                    mut lazy_targets_out,
+                    mut protocols_out,
+                    mut record_ctors_out,
+                    mut record_ctors_set,
+                    mut field_bindings_out,
+                    mut type_methods_out,
+                    mut macro_fns_out
+                )
+                let d_remap = light_cljs.artifact_codec_decode.DirectIrRemap {
+                    source_index: pb.res.source_index
+                    namespaces: move pb.res.namespaces
+                    ext_globals: move pb.res.globals
+                    ext_metadata: move pb.res.metadata
+                    own_globals: move pb.bases.own_globals
+                    globals_base: pb.bases.globals
+                    js_globals: move pb.bases.js_globals
+                    expr_base: pb.bases.exprs
+                    expr_count: b_ec
+                    local_base: pb.bases.locals
+                    local_count: b_loc_cnt
+                    recur_base: pb.bases.recur_targets
+                    recur_count: b_rec_cnt
+                    str_base: pb.bases.strings
+                    str_count: b_str_cnt
+                    named_base: pb.bases.named_literals
+                    named_count: b_named_cnt
+                    lazy_base: pb.bases.lazy_targets
+                    lazy_count: b_lazy_cnt
+                    first_unit: pb.res.first_unit
+                }
+                let dec_res = try light_cljs.artifact_codec_decode.decode_body_exprs_direct_into(
+                    mut shell,
+                    d_remap,
+                    top_expr_count,
+                    mut exprs_out
+                )
+                match move dec_res {
+                    .Ok(phs) => {
+                        for phi in 0..phs.len() {
+                            let (ph_idx, root_idx) = phs[phi]
+                            exprs_out[item_expr_off + ph_idx].kind = .Do([light_cljs.ir.ExprId { index: root_idx }])
+                        }
+                        body_rctx = .Some(move brctx)
+                        body_imps = move bimps
+                    }
+                    .Err(derr) => {
+                        err_out = .Some((batch_idx, derr.display()))
+                        return
+                    }
+                }
+            } else {
+                shell.raw_bytes = []
+            }
+        } else {
+            shell.raw_bytes = []
+        }
+        let item_expr_end = exprs_out.len()
+
+        let w_added = shell.artifact.diagnostics.warnings.len()
+        for wi in 0..w_added {
+            let w = shell.artifact.diagnostics.warnings[wi]
+            let wkind = std.mem.replace(mut top_res.warning_kinds[wi], "")
+            let wmsg = std.mem.replace(mut w.message, "")
+            warnings_out.push(light_cljs.ir.AnalysisWarning {
+                kind: move wkind
+                message: move wmsg
+                span: to_span(w.span)
+                source_index: top_res.source_index
+                file: .None
+                line: 0
+                col: 0
+                has_line_col: false
+                compile_half: w.compile_half
+            })
+        }
+
+        let deftype_fields: Vec<(u64, u64)> = []
+        let fn_globals: Vec<(u64, bool)> = []
+        let side_effect_exprs: Vec<u64> = []
+        if !skip_post_expr_scans {
+            if skip_macro_scans {
+                for ei in item_expr_off..item_expr_end {
+                    if exprs_out[ei].kind is .DefType { global, layout, .. } {
+                        deftype_fields.push((global.index, layout.view().fields.len()))
+                    }
+                }
+            } else {
+                for ei in item_expr_off..item_expr_end {
+                    match exprs_out[ei].kind {
+                        .Def { global, init: .Some(init_id), .. } => {
+                            fn_globals.push((global.index, expr_is_fn_init_at(exprs_out.view_of(), base_exprs, item_expr_off, init_id)))
+                        }
+                        .DefProtocol { methods, .. } => {
+                            for mi in 0..methods.len() {
+                                fn_globals.push((methods[mi].global.index, true))
+                            }
+                        }
+                        .DefType { record, global, layout, .. } => {
+                            let lv = layout.view()
+                            deftype_fields.push((global.index, lv.fields.len()))
+                            if record && record_ctors_set.contains(global.index) {
+                                fn_globals.push((global.index, true))
+                            }
+                            if lv.constructor is .Some(cid) { fn_globals.push((cid.index, true)) }
+                            if lv.map_constructor is .Some(mcid) { fn_globals.push((mcid.index, true)) }
+                        }
+                        _ => ()
+                    }
+                }
+
+                let stack: Vec<light_cljs.ir.ExprId> = [root]
+                while !stack.is_empty() {
+                    let cur = stack.pop() catch { std.NotFound { .. } => break }
+                    if cur.index < base_exprs { continue }
+                    let li = item_expr_off + (cur.index - base_exprs)
+                    if li >= item_expr_end { continue }
+                    match exprs_out[li].kind {
+                        .Do(xs) => {
+                            for i in 0..xs.len() { stack.push(xs[i]) }
+                        }
+                        .ExtendType { .. } => {
+                            side_effect_exprs.push(cur.index)
+                        }
+                        .Call { callee, args } => {
+                            if args.len() >= 3 && callee.index >= base_exprs {
+                                let cli = item_expr_off + (callee.index - base_exprs)
+                                if cli < item_expr_end && exprs_out[cli].kind is .CoreFn(.AddMethod) {
+                                    side_effect_exprs.push(cur.index)
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+
+        items_out.push(RemappedItemMeta {
+            ns_name
+            source_index
+            root
+            reqs: move reqs_out
+            has_macros
+            top_reader_ctx: move top_rctx
+            body_reader_ctx: move body_rctx
+            top_ns_imports: move top_imps
+            body_ns_imports: move body_imps
+            warnings_added: w_added
+            deftype_fields: move deftype_fields
+            fn_globals: move fn_globals
+            side_effect_exprs: move side_effect_exprs
+            saved_macros: move saved_macros
+            saved_fn_vars: move saved_fn_vars
+        })
+    }
+
+    if move err_out is .Some(e) {
+        return .Err(move e)
+    }
+    .Ok(RemappedChunk {
+        strings: move strings_out
+        named_literals: move named_out
+        locals: move locals_out
+        recur_targets: move recurs_out
+        exprs: move exprs_out
+        lazy_targets: move lazy_targets_out
+        protocols: move protocols_out
+        record_constructors: move record_ctors_out
+        field_bindings: move field_bindings_out
+        type_methods: move type_methods_out
+        macro_functions: move macro_fns_out
+        warnings: move warnings_out
+        patch_names: move patch_names_out
+        items: move items_out
+    })
+}
+
+priv fn splice_vec_chunks<T: std.Storable>(
+    move dst: Vec<T>
+    move chunks: Vec<Vec<T>>
+    use_steal: bool
+    total_hint: u64
+) -> Vec<T> {
+    let first = true
+    for ch in mut chunks {
+        let v = std.mem.take(mut ch)
+        if first && use_steal {
+            first = false
+            dst = move v
+            if total_hint > dst.len() {
+                dst.reserve(total_hint - dst.len())
+            }
+        } else {
+            if first {
+                first = false
+                if total_hint > 0 { dst.reserve(total_hint) }
+            }
+            std.Vec.append_move(mut dst, move v)
+        }
+    }
+    move dst
+}
+
+priv fn snapshot_existing_global(
+    idx: u64
+    orig_globals_len: u64
+    globals: [light_cljs.ir.GlobalBinding]
+    mut seen: Set<u64>
+    mut saved: Vec<(u64, light_cljs.ir.GlobalBinding)>
+) {
+    if idx < orig_globals_len && seen.insert(idx) {
+        saved.push((idx, light_cljs.program_fragment.clone_global_binding(globals[idx])))
+    }
+}
+
+pub fn install_owned_batch_shells_with_macros(
+    move items: Vec<Option<(light_cljs.artifact_codec_decode.DecodedArtifactShell, BatchInstallSource, u64)>>
+    expected_has_macros: [bool]
+    flags: BatchInstallFlags
+    slots: light_cljs.scheduler.Slots
+    mut program: light_cljs.ir.Program
+    mut store: light_cljs.name_index.NameIndexStore
+    mut names: light_cljs.name_index.NameIndex
+    mut index: InstallIndex
+    mut warnings: Vec<light_cljs.ir.AnalysisWarning>
+) -> BatchInstallResult needs { std.tasks.Tasks } {
+    let record_fn_vars = flags.record_fn_vars
+    let collect_patch_names = flags.collect_patch_names
+    let defer_name_index = flags.defer_name_index
+    index.extend(program)
+    if defer_name_index {
+        index.extend_globals(program)
+    }
+    let orig_ns_len = program.namespaces.len()
+    let orig_globals_len = program.globals.len()
+    let orig_js_len = program.js_globals.len()
+    let orig_lazy_ns_len = program.lazy_namespaces.len()
+    let orig_names = names
+    let orig_idx_ns = index.indexed_namespaces
+    let orig_idx_js = index.indexed_js_globals
+    let orig_idx_lazy = index.indexed_lazy_namespaces
+    let orig_idx_globals = index.indexed_globals
+    let added_js_keys: Vec<str> = []
+    let saved_existing_globals: Vec<(u64, light_cljs.ir.GlobalBinding)> = []
+    let saved_existing_set: Set<u64> = Set.new()
+    let batch_taken = light_cljs.generated_names.Taken.new()
+    let batch_taken_ranges: Vec<(light_cljs.generated_names.Counters, light_cljs.generated_names.Counters)> = []
+    let batch_gensyms: Set<str> = Set.new()
+    let batch_gensyms_list: Vec<str> = []
+
+    let cur_exprs = program.exprs.len()
+    let cur_locals = program.locals.len()
+    let cur_recurs = program.recur_targets.len()
+    let cur_strings = program.strings.len()
+    let cur_named = program.named_literals.len()
+    let cur_lazy = program.lazy_targets.len()
+    let min_mut_node = store.node_count()
+
+    let tot_str: u64 = 0
+    let tot_named: u64 = 0
+    let tot_loc: u64 = 0
+    let tot_rec: u64 = 0
+    let tot_exp: u64 = 0
+    let tot_lazy: u64 = 0
+    let est_globals: u64 = 0
+    for k in 0..items.len() {
+        if items[k] is .Some((sh_v, _, _)) {
+            est_globals += sh_v.artifact.declarations.globals.len()
+            if sh_v.body_shell is .Some(b_box) {
+                est_globals += b_box.view().declarations.globals.len()
+            }
+        }
+    }
+    if est_globals > 0 { program.globals.reserve(est_globals) }
+
+    let prepared: Vec<PreparedShellBatchItem> = Vec.with_capacity(items.len())
+    let item_expr_lens: Vec<u64> = Vec.with_capacity(items.len())
+    let total_item_exprs: u64 = 0
+    let refused: Option<(u64, str)> = .None
+    let seen_macros = record_fn_vars
+    let cache_ns: str = ""
+    let cache_slot: u64 = std.u64.MAX
+
+    // Step 1: Serial rollback-safe validation & global registration (defers `index.taken`/`index.gensyms` commit to Step 3).
+    for k in 0..items.len() {
+        let .Some(slot) = std.mem.replace(mut items[k], .None) else {
+            break
+        }
+        let (shell, src, src_idx) = move slot
+        let top_res = match resolve_artifact_len_inner(program, store, names, index, src_idx, shell.artifact, src, true, .WithMacros, defer_name_index, false) {
+            .Ok(r) => move r
+            .Err(reason) => {
+                refused = .Some((k, move reason))
+                break
+            }
+        }
+        if batch_taken.overlap(shell.artifact.names.from, shell.artifact.names.to) is .Some(alloc_name) {
+            refused = .Some((k, "its $alloc_name names overlap ones the compilation already holds"))
+            break
+        }
+        let gs_err: Option<str> = .None
+        let item_gks: Vec<str> = if shell.artifact.names.gensyms.is_empty() { [] } else { Vec.with_capacity(shell.artifact.names.gensyms.len()) }
+        for gi in 0..shell.artifact.names.gensyms.len() {
+            let gk = u16_key(shell.artifact.names.gensyms[gi].view_of())
+            if index.gensyms.contains(gk) || batch_gensyms.contains(gk) {
+                let spelled = light_cljs.compiler_data.utf16_to_utf8_lossy(shell.artifact.names.gensyms[gi].view_of())
+                gs_err = .Some("its gensym $spelled is an installed namespace's")
+                break
+            }
+            item_gks.push(move gk)
+        }
+        if gs_err is .Some(reason) {
+            refused = .Some((k, move reason))
+            break
+        }
+        let body_ns_err: Option<str> = .None
+        if shell.body_shell is .Some(b_box) {
+            let bv = b_box.view()
+            for ni in 0..bv.references.namespaces.len() {
+                let nm = bv.references.namespaces[ni]
+                let found = index.namespaces.contains(nm) || (top_res.new_namespace && nm == shell.artifact.header.ns_name)
+                if !found {
+                    body_ns_err = .Some("namespace $nm is not loaded before its bodies")
+                    break
+                }
+            }
+        }
+        if body_ns_err is .Some(reason) {
+            refused = .Some((k, move reason))
+            break
+        }
+
+        batch_taken.take(shell.artifact.names.from, shell.artifact.names.to)
+        batch_taken_ranges.push((shell.artifact.names.from, shell.artifact.names.to))
+        std.Vec.drain_with(move item_gks) { move gk =>
+            if batch_gensyms.insert(gk.clone()) {
+                batch_gensyms_list.push(move gk)
+            }
+        }
+        let ns_name = shell.artifact.header.ns_name.clone()
+        if top_res.new_namespace {
+            let pos = program.namespaces.len()
+            program.namespaces.push(ns_name.clone())
+            index.namespaces.insert(ns_name.clone(), pos)
+            index.indexed_namespaces = program.namespaces.len()
+        }
+        let top_b = Bases {
+            exprs: cur_exprs
+            locals: cur_locals
+            recur_targets: cur_recurs
+            strings: cur_strings
+            named_literals: cur_named
+            globals: program.globals.len()
+            lazy_targets: cur_lazy
+            js_globals: []
+            own_globals: []
+        }
+        for gi in 0..shell.artifact.declarations.globals.len() {
+            let g = shell.artifact.declarations.globals[gi]
+            let gid = light_cljs.ir.GlobalId { index: program.globals.len() }
+            let gns = std.mem.replace(mut g.ns_name, "")
+            let gnm = std.mem.replace(mut g.name, "")
+            if defer_name_index {
+                insert_global_cached(mut index, gns, gnm, gid, mut cache_ns, mut cache_slot)
+            } else {
+                let ir = store.insert_mut_since(names, min_mut_node, gns, gnm, gid)
+                names = ir.index
+            }
+            program.globals.push(light_cljs.ir.GlobalBinding {
+                type_descriptor: g.flags.type_descriptor
+                declared: g.flags.declared
+                unbound: false
+                constant: g.flags.constant
+                define: g.flags.define
+                boolean_tag: g.flags.boolean_tag
+                metadata: r_opt_expr(top_b, g.metadata)
+                ns: move gns
+                name: move gnm
+                span: to_span(g.span)
+                source_index: r_source(top_res, g.source)
+            })
+        }
+        let top_jsg: Vec<light_cljs.ir.JsGlobalId> = Vec.with_capacity(shell.artifact.ir.js_globals.len())
+        for jg in mut shell.artifact.ir.js_globals {
+            let p = std.mem.take(mut jg)
+            let jk = js_path_key(p.view_of())
+            let id = match index.js_globals.lookup(jk) {
+                .Some(existing) => existing
+                .None => {
+                    let next = program.js_globals.len()
+                    program.js_globals.push(light_cljs.ir.JsGlobal { path: move p })
+                    index.js_globals.insert(jk.clone(), next)
+                    added_js_keys.push(move jk)
+                    next
+                }
+            }
+            top_jsg.push(light_cljs.ir.JsGlobalId { index: id })
+        }
+        index.indexed_js_globals = program.js_globals.len()
+        top_b.js_globals = move top_jsg
+
+        let top_lazy_ids: Vec<u64> = Vec.with_capacity(shell.artifact.declarations.lazy_targets.len())
+        for li in 0..shell.artifact.declarations.lazy_targets.len() {
+            let lt = shell.artifact.declarations.lazy_targets[li]
+            let lns_idx = match index.lazy_namespaces.lookup(lt.ns_name) {
+                .Some(existing) => existing
+                .None => {
+                    let next = program.lazy_namespaces.len()
+                    let lnm = std.mem.replace(mut lt.ns_name, "")
+                    program.lazy_namespaces.push(lnm.clone())
+                    index.lazy_namespaces.insert(move lnm, next)
+                    next
+                }
+            }
+            top_lazy_ids.push(lns_idx)
+        }
+        index.indexed_lazy_namespaces = program.lazy_namespaces.len()
+
+        for pi in 0..shell.artifact.patches.len() {
+            let p = shell.artifact.patches[pi]
+            let gid = r_global(top_res, top_b, p.global)
+            snapshot_existing_global(gid.index, orig_globals_len, program.globals.view_of(), mut saved_existing_set, mut saved_existing_globals)
+            let meta = r_opt_expr(top_b, p.metadata)
+            program.globals[gid.index].type_descriptor = p.flags.type_descriptor
+            program.globals[gid.index].declared = p.flags.declared
+            program.globals[gid.index].constant = p.flags.constant
+            program.globals[gid.index].define = p.flags.define
+            program.globals[gid.index].boolean_tag = p.flags.boolean_tag
+            if meta.is_some() {
+                program.globals[gid.index].metadata = meta
+            }
+        }
+
+        let item_ex = shell.artifact.ir.exprs.len()
+        tot_str += shell.artifact.ir.strings.len()
+        tot_named += shell.artifact.ir.named_literals.len()
+        tot_loc += shell.artifact.ir.locals.len()
+        tot_rec += shell.artifact.ir.recur_targets.len()
+        tot_exp += shell.artifact.ir.exprs.len()
+        tot_lazy += shell.artifact.declarations.lazy_targets.len()
+        cur_exprs += shell.artifact.ir.exprs.len()
+        cur_locals += shell.artifact.ir.locals.len()
+        cur_recurs += shell.artifact.ir.recur_targets.len()
+        cur_strings += shell.artifact.ir.strings.len()
+        cur_named += shell.artifact.ir.named_literals.len()
+        cur_lazy += shell.artifact.declarations.lazy_targets.len()
+
+        let body_opt: Option<PreparedShellBody> = .None
+        if shell.body_shell is .Some(b_box) {
+            let bv = b_box.view()
+            let b_ns_ids: Vec<u64> = Vec.with_capacity(bv.references.namespaces.len())
+            for ni in 0..bv.references.namespaces.len() {
+                let nm = bv.references.namespaces[ni]
+                let pos = index.namespaces.lookup(nm) ?? 0
+                b_ns_ids.push(pos)
+            }
+            let b_ext_gids: Vec<light_cljs.ir.GlobalId> = Vec.with_capacity(bv.references.globals.len())
+            let b_ext_meta: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(bv.references.globals.len())
+            for gi in 0..bv.references.globals.len() {
+                let ext = bv.references.globals[gi]
+                let ext_opt: Option<light_cljs.ir.GlobalId> = if defer_name_index {
+                    lookup_global_cached(index, ext.ns_name, ext.name, mut cache_ns, mut cache_slot)
+                } else {
+                    store.get_str(names, ext.ns_name, ext.name)
+                }
+                let gid = match ext_opt {
+                    .Some(existing) => existing
+                    .None => {
+                        let next = light_cljs.ir.GlobalId { index: program.globals.len() }
+                        let gns = std.mem.replace(mut ext.ns_name, "")
+                        let gnm = std.mem.replace(mut ext.name, "")
+                        if defer_name_index {
+                            insert_global_cached(mut index, gns, gnm, next, mut cache_ns, mut cache_slot)
+                        } else {
+                            let ir = store.insert_mut_since(names, min_mut_node, gns, gnm, next)
+                            names = ir.index
+                        }
+                        program.globals.push(light_cljs.ir.GlobalBinding {
+                            type_descriptor: false
+                            declared: false
+                            unbound: false
+                            constant: false
+                            define: false
+                            boolean_tag: false
+                            metadata: .None
+                            ns: move gns
+                            name: move gnm
+                            span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+                            source_index: src_idx
+                        })
+                        next
+                    }
+                }
+                b_ext_gids.push(gid)
+                b_ext_meta.push(program.globals[gid.index].metadata)
+            }
+            let body_res = Resolved {
+                source_index: src_idx
+                namespaces: move b_ns_ids
+                globals: move b_ext_gids
+                metadata: move b_ext_meta
+                new_namespace: false
+                first_unit: 0
+                warning_kinds: []
+            }
+            let body_b = Bases {
+                exprs: cur_exprs
+                locals: cur_locals
+                recur_targets: cur_recurs
+                strings: cur_strings
+                named_literals: cur_named
+                globals: program.globals.len()
+                lazy_targets: cur_lazy
+                js_globals: []
+                own_globals: []
+            }
+            for gi in 0..bv.declarations.globals.len() {
+                let g = bv.declarations.globals[gi]
+                let g_opt: Option<light_cljs.ir.GlobalId> = if defer_name_index {
+                    lookup_global_cached(index, g.ns_name, g.name, mut cache_ns, mut cache_slot)
+                } else {
+                    store.get_str(names, g.ns_name, g.name)
+                }
+                match g_opt {
+                    .Some(existing) => {
+                        snapshot_existing_global(existing.index, orig_globals_len, program.globals.view_of(), mut saved_existing_set, mut saved_existing_globals)
+                        let meta = r_opt_expr(body_b, g.metadata)
+                        if g.flags.declared {
+                            program.globals[existing.index].declared = true
+                            program.globals[existing.index].type_descriptor = g.flags.type_descriptor
+                            program.globals[existing.index].constant = g.flags.constant
+                            program.globals[existing.index].define = g.flags.define
+                            program.globals[existing.index].boolean_tag = g.flags.boolean_tag
+                        }
+                        if meta.is_some() {
+                            program.globals[existing.index].metadata = meta
+                        }
+                        body_b.own_globals.push(existing)
+                    }
+                    .None => {
+                        let next = light_cljs.ir.GlobalId { index: program.globals.len() }
+                        let gns = std.mem.replace(mut g.ns_name, "")
+                        let gnm = std.mem.replace(mut g.name, "")
+                        if defer_name_index {
+                            insert_global_cached(mut index, gns, gnm, next, mut cache_ns, mut cache_slot)
+                        } else {
+                            let ir = store.insert_mut_since(names, min_mut_node, gns, gnm, next)
+                            names = ir.index
+                        }
+                        program.globals.push(light_cljs.ir.GlobalBinding {
+                            type_descriptor: g.flags.type_descriptor
+                            declared: g.flags.declared
+                            unbound: false
+                            constant: g.flags.constant
+                            define: g.flags.define
+                            boolean_tag: g.flags.boolean_tag
+                            metadata: r_opt_expr(body_b, g.metadata)
+                            ns: move gns
+                            name: move gnm
+                            span: to_span(g.span)
+                            source_index: r_source(body_res, g.source)
+                        })
+                        body_b.own_globals.push(next)
+                    }
+                }
+            }
+            let b_jsg: Vec<light_cljs.ir.JsGlobalId> = Vec.with_capacity(bv.js_globals.len())
+            for ji in 0..bv.js_globals.len() {
+                let p_v = bv.js_globals[ji].view_of()
+                let jk = js_path_key(p_v)
+                let id = match index.js_globals.lookup(jk) {
+                    .Some(existing) => existing
+                    .None => {
+                        let next = program.js_globals.len()
+                        program.js_globals.push(light_cljs.ir.JsGlobal { path: clone_strs(p_v) })
+                        index.js_globals.insert(jk.clone(), next)
+                        added_js_keys.push(move jk)
+                        next
+                    }
+                }
+                b_jsg.push(light_cljs.ir.JsGlobalId { index: id })
+            }
+            index.indexed_js_globals = program.js_globals.len()
+            body_b.js_globals = move b_jsg
+
+            let b_lazy_ids: Vec<u64> = Vec.with_capacity(bv.declarations.lazy_targets.len())
+            for li in 0..bv.declarations.lazy_targets.len() {
+                let lt = bv.declarations.lazy_targets[li]
+                let lns_idx = match index.lazy_namespaces.lookup(lt.ns_name) {
+                    .Some(existing) => existing
+                    .None => {
+                        let next = program.lazy_namespaces.len()
+                        let lnm = lt.ns_name.clone()
+                        program.lazy_namespaces.push(lnm.clone())
+                        index.lazy_namespaces.insert(move lnm, next)
+                        next
+                    }
+                }
+                b_lazy_ids.push(lns_idx)
+            }
+            index.indexed_lazy_namespaces = program.lazy_namespaces.len()
+
+            for pi in 0..bv.patches.len() {
+                let p = bv.patches[pi]
+                let gid = r_global(body_res, body_b, p.global)
+                snapshot_existing_global(gid.index, orig_globals_len, program.globals.view_of(), mut saved_existing_set, mut saved_existing_globals)
+                let meta = r_opt_expr(body_b, p.metadata)
+                program.globals[gid.index].type_descriptor = p.flags.type_descriptor
+                program.globals[gid.index].declared = p.flags.declared
+                program.globals[gid.index].constant = p.flags.constant
+                program.globals[gid.index].define = p.flags.define
+                program.globals[gid.index].boolean_tag = p.flags.boolean_tag
+                if meta.is_some() {
+                    program.globals[gid.index].metadata = meta
+                }
+            }
+
+            item_ex += bv.expr_count
+            tot_str += bv.strings.len()
+            tot_named += bv.named_literals.len()
+            tot_loc += bv.locals.len()
+            tot_rec += bv.recur_targets.len()
+            tot_exp += bv.expr_count
+            tot_lazy += bv.declarations.lazy_targets.len()
+            cur_exprs += bv.expr_count
+            cur_locals += bv.locals.len()
+            cur_recurs += bv.recur_targets.len()
+            cur_strings += bv.strings.len()
+            cur_named += bv.named_literals.len()
+            cur_lazy += bv.declarations.lazy_targets.len()
+            body_opt = .Some(PreparedShellBody {
+                res: move body_res
+                bases: move body_b
+                lazy_ns_ids: move b_lazy_ids
+            })
+        }
+
+        let actual_hm = !shell.artifact.declarations.macros.is_empty()
+        if actual_hm { seen_macros = true }
+        let hint_mismatch = k < expected_has_macros.len() && expected_has_macros[k] != actual_hm
+        prepared.push(PreparedShellBatchItem {
+            batch_idx: k
+            ns_name
+            source_index: src_idx
+            has_macros: actual_hm
+            shell: move shell
+            top_res: move top_res
+            top_bases: move top_b
+            top_lazy_ns_ids: move top_lazy_ids
+            body_opt: move body_opt
+            record_fn_vars: seen_macros
+            collect_patch_names
+            skip_post_expr_scans: flags.skip_post_expr_scans
+            skip_macro_scans: flags.skip_macro_scans
+        })
+        item_expr_lens.push(item_ex)
+        total_item_exprs += item_ex
+        if hint_mismatch {
+            break
+        }
+    }
+
+    let admitted = prepared.len()
+    if admitted == 0 {
+        return BatchInstallResult {
+            admitted: 0
+            refused: move refused
+            outcomes: []
+            total_exprs_after: program.exprs.len()
+            total_globals_after: program.globals.len()
+            patch_names: []
+            name_index_built: false
+        }
+    }
+    if defer_name_index {
+        index.indexed_globals = program.globals.len()
+    }
+    let partial_batch = refused.is_some() || admitted < items.len()
+    if partial_batch && (flags.skip_post_expr_scans || flags.skip_macro_scans) {
+        for p in mut prepared {
+            p.skip_post_expr_scans = false
+            p.skip_macro_scans = false
+        }
+    }
+    let use_steal = program.exprs.is_empty()
+        && program.locals.is_empty()
+        && program.recur_targets.is_empty()
+        && program.strings.is_empty()
+        && program.named_literals.is_empty()
+        && program.lazy_targets.is_empty()
+    let zero_caps = MinChunkCaps { strings: 0, named: 0, locals: 0, recurs: 0, exprs: 0, lazy: 0 }
+    let steal_caps = if use_steal {
+        MinChunkCaps { strings: tot_str, named: tot_named, locals: tot_loc, recurs: tot_rec, exprs: tot_exp, lazy: tot_lazy }
+    } else {
+        zero_caps
+    }
+
+    // Step 2: Parallel fused decode-to-IR (chunk 0 pre-sized to full batch totals when stealing).
+    let chunk_err: Option<(u64, str)> = .None
+    let chunks_out: Vec<RemappedChunk> = if slots.count > 1 && admitted >= 4 {
+        let cap_w = if slots.count > 16 { 16 } else { slots.count }
+        let num_chunks = if cap_w < admitted { cap_w } else { admitted }
+        let rem_exprs = total_item_exprs
+        let target_per_chunk = (rem_exprs + num_chunks - 1) / num_chunks
+        let raw_chunks: Vec<Vec<PreparedShellBatchItem>> = Vec.with_capacity(num_chunks)
+        let cur_bucket: Vec<PreparedShellBatchItem> = []
+        let cur_expr_acc: u64 = 0
+        let remaining_items = admitted
+        let pi_i: u64 = 0
+        std.Vec.drain_with(move prepared) { move p =>
+            let e_len = item_expr_lens[pi_i]
+            cur_bucket.push(move p)
+            cur_expr_acc += e_len
+            if e_len <= rem_exprs { rem_exprs -= e_len } else { rem_exprs = 0 }
+            pi_i += 1
+            remaining_items -= 1
+            let chunks_left = if num_chunks > raw_chunks.len() { num_chunks - raw_chunks.len() } else { 1 }
+            if chunks_left > 1 && (cur_expr_acc >= target_per_chunk || remaining_items < chunks_left) {
+                raw_chunks.push(std.mem.take(mut cur_bucket))
+                cur_expr_acc = 0
+                let next_left = chunks_left - 1
+                target_per_chunk = if next_left > 0 { (rem_exprs + next_left - 1) / next_left } else { rem_exprs }
+            }
+        }
+        if !cur_bucket.is_empty() {
+            raw_chunks.push(move cur_bucket)
+        }
+        let n_actual = raw_chunks.len()
+        if n_actual <= 1 {
+            let one: Vec<RemappedChunk> = Vec.with_capacity(n_actual)
+            std.Vec.drain_with(move raw_chunks) { move ch =>
+                match decode_and_remap_shell_chunk(move ch, steal_caps) {
+                    .Ok(rc) => one.push(move rc)
+                    .Err(e) => {
+                        if chunk_err.is_none() { chunk_err = .Some(move e) }
+                    }
+                }
+            }
+            move one
+        } else {
+            let chunk0: Vec<PreparedShellBatchItem> = []
+            let first = true
+            let in_ch = std.sync.Channel.unbounded<(u64, Vec<PreparedShellBatchItem>)>()
+            let in_sink = in_ch.sink()
+            let send_idx: u64 = 0
+            std.Vec.drain_with(move raw_chunks) { move ch =>
+                if first {
+                    first = false
+                    chunk0 = move ch
+                } else {
+                    let _ = in_sink.send((send_idx, move ch))
+                }
+                send_idx += 1
+            }
+            std.sync.Sink.close(in_sink)
+            std.sync.Channel.close(in_ch)
+            let n_workers = n_actual - 1
+            let forked: Vec<std.tasks.Task<Option<(u64, Result<RemappedChunk, (u64, str)>)>, std.tasks.NoError>> = Vec.new_linear()
+            let ordered_chunks: Vec<Option<RemappedChunk>> = Vec.with_capacity(n_actual)
+            for _ in 0..n_actual { ordered_chunks.push(.None) }
+            scope {
+                for _ in 0..n_workers {
+                    let t = fork {
+                        let out: Option<(u64, Result<RemappedChunk, (u64, str)>)> = match try in_ch.recv() {
+                            .Ok((cidx, ch)) => .Some((cidx, decode_and_remap_shell_chunk(move ch, zero_caps)))
+                            .Err(_) => .None
+                        }
+                        move out
+                    }
+                    forked.push_linear(move t)
+                }
+                match decode_and_remap_shell_chunk(move chunk0, steal_caps) {
+                    .Ok(rc0) => { ordered_chunks[0] = .Some(move rc0) }
+                    .Err(e) => { chunk_err = .Some(move e) }
+                }
+                std.Vec.drain_with(move forked) { move t =>
+                    if t.join_ok() is .Some((cidx, res_c)) {
+                        match move res_c {
+                            .Ok(rc) => { ordered_chunks[cidx] = .Some(move rc) }
+                            .Err(e) => {
+                                if chunk_err.is_none() || e.0 < (chunk_err ?? (std.u64.MAX, "")).0 {
+                                    chunk_err = .Some(move e)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            std.sync.Sink.release(move in_sink)
+            std.sync.Channel.close_drain(move in_ch) { move _ => () }
+            let all_res: Vec<RemappedChunk> = Vec.with_capacity(n_actual)
+            for slot in mut ordered_chunks {
+                if std.mem.replace(mut slot, .None) is .Some(rc) {
+                    all_res.push(move rc)
+                }
+            }
+            move all_res
+        }
+    } else {
+        match decode_and_remap_shell_chunk(move prepared, steal_caps) {
+            .Ok(rc) => [move rc]
+            .Err(e) => {
+                chunk_err = .Some(move e)
+                []
+            }
+        }
+    }
+
+    if move chunk_err is .Some(err_pair) {
+        // Full transactional rollback of all Step 1 mutations (zero-clone from program tails).
+        for ki in orig_ns_len..program.namespaces.len() { let _ = index.namespaces.remove(program.namespaces[ki]) }
+        for ki in 0..added_js_keys.len() { let _ = index.js_globals.remove(added_js_keys[ki]) }
+        for ki in orig_lazy_ns_len..program.lazy_namespaces.len() { let _ = index.lazy_namespaces.remove(program.lazy_namespaces[ki]) }
+        if defer_name_index {
+            for ki in orig_globals_len..program.globals.len() {
+                index.remove_global(program.globals[ki].ns, program.globals[ki].name)
+            }
+            index.indexed_globals = orig_idx_globals
+        }
+        index.indexed_namespaces = orig_idx_ns
+        index.indexed_js_globals = orig_idx_js
+        index.indexed_lazy_namespaces = orig_idx_lazy
+        while program.namespaces.len() > orig_ns_len { if (try program.namespaces.pop()) is .Err(_) { break } }
+        while program.globals.len() > orig_globals_len { if (try program.globals.pop()) is .Err(_) { break } }
+        while program.js_globals.len() > orig_js_len { if (try program.js_globals.pop()) is .Err(_) { break } }
+        while program.lazy_namespaces.len() > orig_lazy_ns_len { if (try program.lazy_namespaces.pop()) is .Err(_) { break } }
+        std.Vec.drain_with(move saved_existing_globals) { move pair =>
+            program.globals[pair.0] = move pair.1
+        }
+        names = orig_names
+        return BatchInstallResult {
+            admitted: 0
+            refused: .Some(move err_pair)
+            outcomes: []
+            total_exprs_after: program.exprs.len()
+            total_globals_after: program.globals.len()
+            patch_names: []
+            name_index_built: false
+        }
+    }
+    let name_index_built = false
+
+    // Commit deferred generated-name reservations only after every chunk succeeded.
+    for ri in 0..batch_taken_ranges.len() {
+        index.taken.take(batch_taken_ranges[ri].0, batch_taken_ranges[ri].1)
+    }
+    std.Vec.drain_with(move batch_gensyms_list) { move gk =>
+        let _ = index.gensyms.insert(move gk)
+    }
+
+    // Step 3: Parallel 5-vector `append_move` splice, then serial side-table merge in canonical order.
+    let add_exprs = cur_exprs - program.exprs.len()
+    let add_locals = cur_locals - program.locals.len()
+    let add_recurs = cur_recurs - program.recur_targets.len()
+    let add_strings = cur_strings - program.strings.len()
+    let add_named = cur_named - program.named_literals.len()
+    let add_lazy = cur_lazy - program.lazy_targets.len()
+
+    let str_chunks: Vec<Vec<Vec<u16>>> = Vec.with_capacity(chunks_out.len())
+    let named_chunks: Vec<Vec<light_cljs.ir.NamedLiteral>> = Vec.with_capacity(chunks_out.len())
+    let loc_chunks: Vec<Vec<light_cljs.ir.LocalBinding>> = Vec.with_capacity(chunks_out.len())
+    let rec_chunks: Vec<Vec<light_cljs.ir.RecurTarget>> = Vec.with_capacity(chunks_out.len())
+    let exp_chunks: Vec<Vec<light_cljs.ir.Expr>> = Vec.with_capacity(chunks_out.len())
+    for rc in mut chunks_out {
+        str_chunks.push(std.mem.take(mut rc.strings))
+        named_chunks.push(std.mem.take(mut rc.named_literals))
+        loc_chunks.push(std.mem.take(mut rc.locals))
+        rec_chunks.push(std.mem.take(mut rc.recur_targets))
+        exp_chunks.push(std.mem.take(mut rc.exprs))
+    }
+
+    let dst_s = std.mem.take(mut program.strings)
+    let dst_n = std.mem.take(mut program.named_literals)
+    let dst_l = std.mem.take(mut program.locals)
+    let dst_r = std.mem.take(mut program.recur_targets)
+    let dst_e = std.mem.take(mut program.exprs)
+    if chunks_out.len() > 1 {
+        let cs = std.sync.Channel.unbounded<(Vec<Vec<u16>>, Vec<Vec<Vec<u16>>>)>()
+        let css = cs.sink()
+        let _ = css.send((move dst_s, move str_chunks))
+        std.sync.Sink.close(css)
+        let cn = std.sync.Channel.unbounded<(Vec<light_cljs.ir.NamedLiteral>, Vec<Vec<light_cljs.ir.NamedLiteral>>)>()
+        let cns = cn.sink()
+        let _ = cns.send((move dst_n, move named_chunks))
+        std.sync.Sink.close(cns)
+        let cl = std.sync.Channel.unbounded<(Vec<light_cljs.ir.LocalBinding>, Vec<Vec<light_cljs.ir.LocalBinding>>)>()
+        let cls = cl.sink()
+        let _ = cls.send((move dst_l, move loc_chunks))
+        std.sync.Sink.close(cls)
+        let cr = std.sync.Channel.unbounded<(Vec<light_cljs.ir.RecurTarget>, Vec<Vec<light_cljs.ir.RecurTarget>>)>()
+        let crs = cr.sink()
+        let _ = crs.send((move dst_r, move rec_chunks))
+        std.sync.Sink.close(crs)
+        let init_side = SideTablesBundle {
+            lazy_targets: std.mem.take(mut program.lazy_targets)
+            protocols: std.mem.replace(mut program.protocols, Map.new())
+            record_constructors: std.mem.replace(mut program.record_constructors, Set.new())
+            field_bindings: std.mem.replace(mut program.field_bindings, Map.new())
+            type_methods: std.mem.replace(mut program.type_methods, Set.new())
+            macro_functions: std.mem.replace(mut program.macro_functions, Set.new())
+            namespace_entries: std.mem.replace(mut program.namespace_entries, Map.new())
+            reader_contexts: std.mem.replace(mut program.reader_contexts, Map.new())
+            namespace_imports: std.mem.replace(mut program.namespace_imports, Map.new())
+            warnings: std.mem.take(mut warnings)
+        }
+        let cm = std.sync.Channel.unbounded<(Vec<RemappedChunk>, SideTablesBundle)>()
+        let cms = cm.sink()
+        let _ = cms.send((move chunks_out, move init_side))
+        std.sync.Sink.close(cms)
+        let out_s: Vec<Vec<u16>> = []
+        let out_n: Vec<light_cljs.ir.NamedLiteral> = []
+        let out_l: Vec<light_cljs.ir.LocalBinding> = []
+        let out_r: Vec<light_cljs.ir.RecurTarget> = []
+        let out_m: (SideTablesBundle, Vec<BatchItemOutcome>, Vec<(str, str)>) = (
+            SideTablesBundle {
+                lazy_targets: [], protocols: Map.new(), record_constructors: Set.new(),
+                field_bindings: Map.new(), type_methods: Set.new(), macro_functions: Set.new(),
+                namespace_entries: Map.new(), reader_contexts: Map.new(), namespace_imports: Map.new(),
+                warnings: []
+            },
+            [],
+            []
+        )
+        scope {
+            let ts = fork {
+                match try cs.recv() {
+                    .Ok((d, ch)) => splice_vec_chunks(move d, move ch, use_steal, add_strings)
+                    .Err(_) => []
+                }
+            }
+            let tn = fork {
+                match try cn.recv() {
+                    .Ok((d, ch)) => splice_vec_chunks(move d, move ch, use_steal, add_named)
+                    .Err(_) => []
+                }
+            }
+            let tl = fork {
+                match try cl.recv() {
+                    .Ok((d, ch)) => splice_vec_chunks(move d, move ch, use_steal, add_locals)
+                    .Err(_) => []
+                }
+            }
+            let tr = fork {
+                match try cr.recv() {
+                    .Ok((d, ch)) => splice_vec_chunks(move d, move ch, use_steal, add_recurs)
+                    .Err(_) => []
+                }
+            }
+            let tm = fork {
+                match try cm.recv() {
+                    .Ok((ch, sb)) => merge_remapped_side_tables(move ch, move sb, add_lazy, admitted)
+                    .Err(_) => {
+                        let empty_res: (SideTablesBundle, Vec<BatchItemOutcome>, Vec<(str, str)>) = (
+                            SideTablesBundle {
+                                lazy_targets: [], protocols: Map.new(), record_constructors: Set.new(),
+                                field_bindings: Map.new(), type_methods: Set.new(), macro_functions: Set.new(),
+                                namespace_entries: Map.new(), reader_contexts: Map.new(), namespace_imports: Map.new(),
+                                warnings: []
+                            },
+                            [],
+                            []
+                        )
+                        move empty_res
+                    }
+                }
+            }
+            dst_e = splice_vec_chunks(move dst_e, move exp_chunks, use_steal, add_exprs)
+            out_s = ts.join_ok()
+            out_n = tn.join_ok()
+            out_l = tl.join_ok()
+            out_r = tr.join_ok()
+            out_m = tm.join_ok()
+        }
+        std.sync.Sink.release(move css)
+        std.sync.Channel.close_drain(move cs) { move _ => () }
+        std.sync.Sink.release(move cns)
+        std.sync.Channel.close_drain(move cn) { move _ => () }
+        std.sync.Sink.release(move cls)
+        std.sync.Channel.close_drain(move cl) { move _ => () }
+        std.sync.Sink.release(move crs)
+        std.sync.Channel.close_drain(move cr) { move _ => () }
+        std.sync.Sink.release(move cms)
+        std.sync.Channel.close_drain(move cm) { move _ => () }
+        program.strings = move out_s
+        program.named_literals = move out_n
+        program.locals = move out_l
+        program.recur_targets = move out_r
+        program.exprs = move dst_e
+        let (sb_out, outcomes, all_patch_names) = move out_m
+        program.lazy_targets = move sb_out.lazy_targets
+        program.protocols = move sb_out.protocols
+        program.record_constructors = move sb_out.record_constructors
+        program.field_bindings = move sb_out.field_bindings
+        program.type_methods = move sb_out.type_methods
+        program.macro_functions = move sb_out.macro_functions
+        program.namespace_entries = move sb_out.namespace_entries
+        program.reader_contexts = move sb_out.reader_contexts
+        program.namespace_imports = move sb_out.namespace_imports
+        warnings = move sb_out.warnings
+        return BatchInstallResult {
+            admitted
+            refused: move refused
+            outcomes: move outcomes
+            total_exprs_after: program.exprs.len()
+            total_globals_after: program.globals.len()
+            patch_names: move all_patch_names
+            name_index_built
+        }
+    }
+    program.strings = splice_vec_chunks(move dst_s, move str_chunks, use_steal, add_strings)
+    program.named_literals = splice_vec_chunks(move dst_n, move named_chunks, use_steal, add_named)
+    program.locals = splice_vec_chunks(move dst_l, move loc_chunks, use_steal, add_locals)
+    program.recur_targets = splice_vec_chunks(move dst_r, move rec_chunks, use_steal, add_recurs)
+    program.exprs = splice_vec_chunks(move dst_e, move exp_chunks, use_steal, add_exprs)
+    let init_side = SideTablesBundle {
+        lazy_targets: std.mem.take(mut program.lazy_targets)
+        protocols: std.mem.replace(mut program.protocols, Map.new())
+        record_constructors: std.mem.replace(mut program.record_constructors, Set.new())
+        field_bindings: std.mem.replace(mut program.field_bindings, Map.new())
+        type_methods: std.mem.replace(mut program.type_methods, Set.new())
+        macro_functions: std.mem.replace(mut program.macro_functions, Set.new())
+        namespace_entries: std.mem.replace(mut program.namespace_entries, Map.new())
+        reader_contexts: std.mem.replace(mut program.reader_contexts, Map.new())
+        namespace_imports: std.mem.replace(mut program.namespace_imports, Map.new())
+        warnings: std.mem.take(mut warnings)
+    }
+    let (sb_out, outcomes, all_patch_names) = merge_remapped_side_tables(move chunks_out, move init_side, add_lazy, admitted)
+    program.lazy_targets = move sb_out.lazy_targets
+    program.protocols = move sb_out.protocols
+    program.record_constructors = move sb_out.record_constructors
+    program.field_bindings = move sb_out.field_bindings
+    program.type_methods = move sb_out.type_methods
+    program.macro_functions = move sb_out.macro_functions
+    program.namespace_entries = move sb_out.namespace_entries
+    program.reader_contexts = move sb_out.reader_contexts
+    program.namespace_imports = move sb_out.namespace_imports
+    warnings = move sb_out.warnings
+
+    BatchInstallResult {
+        admitted
+        refused: move refused
+        outcomes: move outcomes
+        total_exprs_after: program.exprs.len()
+        total_globals_after: program.globals.len()
+        patch_names: move all_patch_names
+        name_index_built
+    }
+}
+
+priv struct SideTablesBundle {
+    lazy_targets: Vec<light_cljs.ir.LazyTarget>
+    protocols: Map<light_cljs.ir.GlobalId, Vec<light_cljs.ir.ProtocolMethod>>
+    record_constructors: Set<light_cljs.ir.GlobalId>
+    field_bindings: Map<light_cljs.ir.LocalId, light_cljs.ir.FieldBindingInfo>
+    type_methods: Set<light_cljs.ir.RecurTargetId>
+    macro_functions: Set<light_cljs.ir.ExprId>
+    namespace_entries: Map<light_cljs.ir.ExprId, str>
+    reader_contexts: Map<str, light_cljs.ir.RuntimeReaderNamespace>
+    namespace_imports: Map<str, Vec<(str, str)>>
+    warnings: Vec<light_cljs.ir.AnalysisWarning>
+}
+
+priv fn merge_remapped_side_tables(
+    move chunks_out: Vec<RemappedChunk>
+    move sb: SideTablesBundle
+    add_lazy: u64
+    admitted: u64
+) -> (SideTablesBundle, Vec<BatchItemOutcome>, Vec<(str, str)>) {
+    if add_lazy > 0 { sb.lazy_targets.reserve(add_lazy) }
+    let outcomes: Vec<BatchItemOutcome> = Vec.with_capacity(admitted)
+    let all_patch_names: Vec<(str, str)> = []
+    std.Vec.drain_with(move chunks_out) { move rc =>
+        std.Vec.append_move(mut sb.lazy_targets, move rc.lazy_targets)
+        std.Vec.drain_with(move rc.protocols) { move p => sb.protocols.insert(p.0, move p.1) }
+        std.Vec.drain_with(move rc.record_constructors) { move gid => let _ = sb.record_constructors.insert(gid) }
+        std.Vec.drain_with(move rc.field_bindings) { move fb => sb.field_bindings.insert(fb.0, move fb.1) }
+        std.Vec.drain_with(move rc.type_methods) { move tm => let _ = sb.type_methods.insert(tm) }
+        std.Vec.drain_with(move rc.macro_functions) { move mf => let _ = sb.macro_functions.insert(mf) }
+        std.Vec.append_move(mut sb.warnings, move rc.warnings)
+        std.Vec.append_move(mut all_patch_names, move rc.patch_names)
+        std.Vec.drain_with(move rc.items) { move r =>
+            sb.namespace_entries.insert(r.root, r.ns_name.clone())
+            if move r.body_reader_ctx is .Some(bctx) {
+                sb.reader_contexts.insert(r.ns_name.clone(), move bctx)
+            } else {
+                sb.reader_contexts.insert(r.ns_name.clone(), move r.top_reader_ctx)
+            }
+            if move r.body_ns_imports is .Some(imps) {
+                sb.namespace_imports.insert(r.ns_name.clone(), move imps)
+            } else if move r.top_ns_imports is .Some(imps) {
+                sb.namespace_imports.insert(r.ns_name.clone(), move imps)
+            }
+            outcomes.push(BatchItemOutcome {
+                ns_name: move r.ns_name
+                source_index: r.source_index
+                root: r.root
+                reqs: move r.reqs
+                warnings_added: r.warnings_added
+                has_macros: r.has_macros
+                deftype_fields: move r.deftype_fields
+                fn_globals: move r.fn_globals
+                side_effect_exprs: move r.side_effect_exprs
+                saved_macros: move r.saved_macros
+                saved_fn_vars: move r.saved_fn_vars
+            })
+        }
+    }
+    (move sb, move outcomes, move all_patch_names)
+}
+
+pub fn install_owned_batch_validated_with_macros(
+    move items: Vec<Option<(light_cljs.namespace_artifact.NamespaceArtifact, InstallSource, u64)>>
+    expected_has_macros: [bool]
+    record_fn_vars: bool
+    collect_patch_names: bool
+    slots: light_cljs.scheduler.Slots
+    mut program: light_cljs.ir.Program
+    mut store: light_cljs.name_index.NameIndexStore
+    mut names: light_cljs.name_index.NameIndex
+    mut index: InstallIndex
+    mut warnings: Vec<light_cljs.ir.AnalysisWarning>
+) -> BatchInstallResult needs { std.tasks.Tasks } {
+    let len_items: Vec<Option<(light_cljs.namespace_artifact.NamespaceArtifact, BatchInstallSource, u64)>> = Vec.with_capacity(items.len())
+    std.Vec.drain_with(move items) { move opt =>
+        match move opt {
+            .Some((art, src, idx)) => {
+                let ch_len: Option<(str, u64)> = match src.compile_half {
+                    .Some((cp, ct)) => .Some((move cp, ct.len()))
+                    .None => .None
+                }
+                len_items.push(.Some((move art, BatchInstallSource {
+                    ns_name: move src.ns_name
+                    path: move src.path
+                    source_len: src.text.len()
+                    compile_half: move ch_len
+                    entry: src.entry
+                    options: src.options
+                }, idx)))
+            }
+            .None => len_items.push(.None)
+        }
+    }
+    install_owned_batch_validated_len_with_macros(
+        move len_items,
+        expected_has_macros,
+        BatchInstallFlags { record_fn_vars, collect_patch_names, defer_name_index: false, skip_post_expr_scans: false, skip_macro_scans: false },
+        slots,
+        mut program,
+        mut store,
+        mut names,
+        mut index,
+        mut warnings
+    )
 }

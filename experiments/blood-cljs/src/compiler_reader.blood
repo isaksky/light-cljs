@@ -509,6 +509,10 @@ pub struct CoreBindings {
     pub entries: Map<light_cljs.compiler_data.Name, ResolvedBinding>
 }
 
+pub fn CoreBindings.empty() -> CoreBindings {
+    CoreBindings { entries: Map.new() }
+}
+
 pub fn CoreBindings.new() -> CoreBindings {
     let raw = light_cljs.core_tables.core_public_bindings()
     let entries: Map<light_cljs.compiler_data.Name, ResolvedBinding> = Map.new()

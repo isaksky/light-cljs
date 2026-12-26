@@ -47,6 +47,7 @@ pub struct TopLevelFileDesc {
     pub refers: Vec<TopLevelReferSpec>
     pub runtime_refers: Vec<TopLevelReferSpec>
     pub syntax_dep_prefixes: Vec<str>
+    pub top_level_hard_deps: Vec<str>
     pub has_tagged: bool
     pub has_coordinator_form: bool
     pub has_deferred_coordinator_form: bool
@@ -75,23 +76,43 @@ pub enum TopLevelOutcome {
 pub linear enum EngineSnapOpt {
     None
     Some(std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>)
+    Chunked {
+        meta: std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>
+        chunks: Vec<std.sync.Shared<Vec<light_cljs.macro_host.MacroDeltaOp>>>
+        total_deltas: u64
+    }
 }
 
 pub fn EngineSnapOpt.none() -> EngineSnapOpt { .None }
 
 pub fn EngineSnapOpt.is_none(e: EngineSnapOpt) -> bool {
-    match e { .None => true, .Some(_) => false }
+    match e { .None => true, _ => false }
 }
 
 pub fn EngineSnapOpt.share_opt(e: EngineSnapOpt) -> EngineSnapOpt {
     match e {
         .Some(es) => .Some(es.share())
+        .Chunked { meta, chunks, total_deltas } => {
+            let cs: Vec<std.sync.Shared<Vec<light_cljs.macro_host.MacroDeltaOp>>> = Vec.new_linear()
+            for i in 0..chunks.len() {
+                cs.push_linear(chunks[i].share())
+            }
+            .Chunked { meta: meta.share(), chunks: move cs, total_deltas }
+        }
         .None => .None
     }
 }
 
 pub fn EngineSnapOpt.some(move s: std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>) -> EngineSnapOpt {
     .Some(move s)
+}
+
+pub fn EngineSnapOpt.chunked(
+    move meta: std.sync.Shared<light_cljs.compilation_session.EngineSnapshot>
+    move chunks: Vec<std.sync.Shared<Vec<light_cljs.macro_host.MacroDeltaOp>>>
+    total_deltas: u64
+) -> EngineSnapOpt {
+    .Chunked { meta: move meta, chunks: move chunks, total_deltas }
 }
 
 pub fn EngineSnapOpt.try_fork_slot(
@@ -124,6 +145,13 @@ pub fn EngineSnapOpt.try_fork_slot_with_base_locked_io(
             }
             ok
         }
+        .Chunked { meta, chunks, total_deltas } => {
+            let ok = false
+            std.sync.Shared.with(meta) { m =>
+                ok = slot.fork_from_chunked_with_base_locked_io(m, chunks.view_of(), total_deltas, base_bbps, boot_lock)
+            }
+            ok
+        }
         .None => false
     }
 }
@@ -141,14 +169,25 @@ pub fn EngineSnapOpt.try_fork_slot_with_base_io(
             }
             ok
         }
+        .Chunked { meta, chunks, total_deltas } => {
+            let ok = false
+            std.sync.Shared.with(meta) { m =>
+                ok = slot.fork_from_chunked_with_base_io(m, chunks.view_of(), total_deltas, base_bbps)
+            }
+            ok
+        }
         .None => false
     }
 }
 
 pub fn EngineSnapOpt.release(move e: EngineSnapOpt) {
-    match e {
+    match move e {
         .None => ()
         .Some(s) => std.sync.Shared.release(move s)
+        .Chunked { meta, chunks, .. } => {
+            std.sync.Shared.release(move meta)
+            std.Vec.drain_with(move chunks) { move c => std.sync.Shared.release(move c) }
+        }
     }
 }
 
@@ -158,6 +197,10 @@ pub fn EngineSnapOpt.retire_into(
 ) {
     match move e {
         .Some(es) => out.push_linear(move es)
+        .Chunked { meta, chunks, .. } => {
+            out.push_linear(move meta)
+            std.Vec.drain_with(move chunks) { move c => std.sync.Shared.release(move c) }
+        }
         .None => ()
     }
 }
@@ -238,6 +281,8 @@ pub struct ParallelTopLevel {
     dependents: Vec<Vec<u64>>
     unmet_deps: Vec<u64>
     max_dep_index: Vec<u64>
+    ns_is_barrier: Vec<bool>
+    pre_registered_barriers: Set<u64>
     pub states: Vec<SlotState>
     force_engine: Vec<bool>
     retries: Vec<u8>
@@ -270,6 +315,8 @@ pub fn ParallelTopLevel.new(workers: u64, engine_workers: u64) -> ParallelTopLev
         dependents: []
         unmet_deps: []
         max_dep_index: []
+        ns_is_barrier: []
+        pre_registered_barriers: Set.new()
         states: []
         force_engine: []
         retries: []
@@ -288,6 +335,26 @@ pub fn ParallelTopLevel.new(workers: u64, engine_workers: u64) -> ParallelTopLev
         published_parallel_count: 0
         fallback_count: 0
         invalidation_count: 0
+    }
+}
+
+pub fn ParallelTopLevel.set_pre_registered_barriers(mut p: ParallelTopLevel, indices: [u64]) {
+    for i in 0..indices.len() {
+        let _ = p.pre_registered_barriers.insert(indices[i])
+    }
+}
+
+pub fn ParallelTopLevel.clear_barrier(mut p: ParallelTopLevel, m_idx: u64) {
+    let _ = p.pre_registered_barriers.insert(m_idx)
+    if m_idx < p.ns_is_barrier.len() && p.ns_is_barrier[m_idx] {
+        p.ns_is_barrier[m_idx] = false
+        for di in 0..p.dependents[m_idx].len() {
+            let dep = p.dependents[m_idx][di]
+            if p.unmet_deps[dep] > 0 {
+                p.unmet_deps[dep] -= 1
+            }
+        }
+        p.dependents[m_idx].clear()
     }
 }
 
@@ -429,8 +496,57 @@ priv fn collect_syntax_dep_prefixes(
     }
 }
 
+priv fn record_dep_prefix(text: str, mut seen_prefixes: Set<str>, mut out: Vec<str>) {
+    if split_once_byte(text, '/') is .Some((prefix, _)) {
+        if !prefix.is_empty() && !seen_prefixes.contains(prefix) {
+            let _ = seen_prefixes.insert(prefix.clone())
+            out.push(move prefix)
+        }
+    } else if rsplit_once_byte(text, '.') is .Some((prefix, member)) {
+        if !prefix.is_empty() && !member.is_empty() && !seen_prefixes.contains(prefix) {
+            let _ = seen_prefixes.insert(prefix.clone())
+            out.push(move prefix)
+        }
+    }
+}
+
+priv fn build_hard_deps(
+    aliases: [light_cljs.analyzer.AliasPair]
+    namespace_imports: [(str, str)]
+    refers: [TopLevelReferSpec]
+    runtime_refers: [TopLevelReferSpec]
+    top_dep_prefixes: [str]
+) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..namespace_imports.len() {
+        let nm = namespace_imports[i].1
+        if seen.insert(nm.clone()) { out.push(nm.clone()) }
+    }
+    for i in 0..refers.len() {
+        let nm = refers[i].ns_name
+        if seen.insert(nm.clone()) { out.push(nm.clone()) }
+    }
+    for i in 0..runtime_refers.len() {
+        let nm = runtime_refers[i].ns_name
+        if seen.insert(nm.clone()) { out.push(nm.clone()) }
+    }
+    for i in 0..top_dep_prefixes.len() {
+        let pref = top_dep_prefixes[i]
+        let resolved: str = for ai in 0..aliases.len() {
+            if aliases[ai].alias == pref { break aliases[ai].target.clone() }
+        } else { pref.clone() }
+        let diff = resolved != pref
+        if seen.insert(resolved.clone()) { out.push(move resolved) }
+        if diff && seen.insert(pref.clone()) { out.push(pref.clone()) }
+    }
+    move out
+}
+
 /// Incrementally index newly loaded namespaces into the strict forward DAG
 /// (`dep < j`). Cycles preserve exact `--jobs 1` DFS postorder automatically.
+/// Non-macro namespaces only wait on dependencies referenced at top-level
+/// (or via `:refer`/`:import`), plus any required macro/coordinator namespace.
 pub fn ParallelTopLevel.extend_graph(mut p: ParallelTopLevel, new_files: [TopLevelFileDesc]) {
     if new_files.is_empty() { return }
     let old_len = p.indexed_len
@@ -439,6 +555,7 @@ pub fn ParallelTopLevel.extend_graph(mut p: ParallelTopLevel, new_files: [TopLev
         p.dependents.push([])
         p.unmet_deps.push(0)
         p.max_dep_index.push(0)
+        p.ns_is_barrier.push(false)
         p.states.push(.Pending)
         p.force_engine.push(false)
         p.retries.push(0)
@@ -449,7 +566,9 @@ pub fn ParallelTopLevel.extend_graph(mut p: ParallelTopLevel, new_files: [TopLev
     }
     for off in 0..new_files.len() {
         let j = old_len + off
-        p.ns_index.insert(new_files[off].name.clone(), j)
+        let f = new_files[off]
+        p.ns_index.insert(f.name.clone(), j)
+        p.ns_is_barrier[j] = f.has_coordinator_form || f.has_deferred_coordinator_form
     }
     let published_count = p.published_names.len()
     let seen: Set<u64> = Set.new()
@@ -457,17 +576,43 @@ pub fn ParallelTopLevel.extend_graph(mut p: ParallelTopLevel, new_files: [TopLev
         let j = old_len + off
         let f = new_files[off]
         seen.clear()
-        for ri in 0..f.r#requires.len() {
-            add_dep_edge(f.r#requires[ri], j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
-        }
-        for ai in 0..f.aliases.len() {
-            add_dep_edge(f.aliases[ai].target, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
-        }
-        for ii in 0..f.namespace_imports.len() {
-            add_dep_edge(f.namespace_imports[ii].1, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
-        }
-        for pi in 0..f.syntax_dep_prefixes.len() {
-            add_dep_edge(f.syntax_dep_prefixes[pi], j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
+        if f.has_coordinator_form || f.has_deferred_coordinator_form {
+            for ri in 0..f.r#requires.len() {
+                add_dep_edge(f.r#requires[ri], j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
+            }
+            for ai in 0..f.aliases.len() {
+                add_dep_edge(f.aliases[ai].target, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
+            }
+            for ii in 0..f.namespace_imports.len() {
+                add_dep_edge(f.namespace_imports[ii].1, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
+            }
+            for pi in 0..f.syntax_dep_prefixes.len() {
+                add_dep_edge(f.syntax_dep_prefixes[pi], j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
+            }
+        } else {
+            for hi in 0..f.top_level_hard_deps.len() {
+                let hns = f.top_level_hard_deps[hi]
+                if p.ns_index.lookup(hns) is .Some(dep) {
+                    if p.pre_registered_barriers.contains(dep) { continue }
+                }
+                add_dep_edge(hns, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
+            }
+            for ri in 0..f.r#requires.len() {
+                let rns = f.r#requires[ri]
+                if p.ns_index.lookup(rns) is .Some(dep) {
+                    if dep < j && p.ns_is_barrier[dep] && !p.pre_registered_barriers.contains(dep) {
+                        add_dep_edge(rns, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
+                    }
+                }
+            }
+            for ai in 0..f.aliases.len() {
+                let ans = f.aliases[ai].target
+                if p.ns_index.lookup(ans) is .Some(dep) {
+                    if dep < j && p.ns_is_barrier[dep] && !p.pre_registered_barriers.contains(dep) {
+                        add_dep_edge(ans, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
+                    }
+                }
+            }
         }
     }
     p.indexed_len = new_len
@@ -533,6 +678,29 @@ priv fn is_deferred_def_op(op: str) -> bool {
         || op == "extend-type" || op == "extend-protocol" || op == "defmulti" || op == "defmethod"
 }
 
+priv fn is_fn_literal(source: str, syntax: light_cljs.parser.SyntaxTree, node_in: light_cljs.parser.NodeId) -> bool {
+    let node = unwrap_meta(syntax, node_in)
+    match syntax.nodes[node.index].kind {
+        .Collection { kind: .List, children } => {
+            if children.is_empty() { return false }
+            let head = unwrap_meta(syntax, children[0])
+            if !(syntax.nodes[head.index].kind is .Symbol) { return false }
+            let hsp = syntax.nodes[head.index].span
+            if hsp.end > source.len() { return false }
+            let op_v: view str = source[hsp.start..hsp.end]
+            let unqualified: view str = if op_v.starts_with("cljs.core/") {
+                op_v[10..op_v.len()]
+            } else if op_v.starts_with("clojure.core/") {
+                op_v[13..op_v.len()]
+            } else {
+                op_v
+            }
+            unqualified == "fn" || unqualified == "fn*"
+        }
+        _ => false
+    }
+}
+
 priv fn scan_form_summary(
     source: str
     syntax: light_cljs.parser.SyntaxTree
@@ -544,6 +712,8 @@ priv fn scan_form_summary(
     mut top_ops: Vec<str>
     mut seen_def: Set<str>
     mut deferred_ops: Vec<str>
+    mut seen_top_pref: Set<str>
+    mut top_dep_prefixes: Vec<str>
 ) {
     let node = node_in
     while syntax.nodes[node.index].kind is .Metadata { metadata, target } {
@@ -551,16 +721,25 @@ priv fn scan_form_summary(
             if in_deferred { has_def_coord = true } else { has_coord = true }
             return
         }
-        scan_form_summary(source, syntax, metadata, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+        scan_form_summary(source, syntax, metadata, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
         node = target
     }
     match syntax.nodes[node.index].kind {
+        .Symbol => {
+            if !in_deferred {
+                let sp = syntax.nodes[node.index].span
+                if sp.end <= source.len() {
+                    let txt: view str = source[sp.start..sp.end]
+                    record_dep_prefix(txt, mut seen_top_pref, mut top_dep_prefixes)
+                }
+            }
+        }
         .Collection { kind: .List, children } => {
             if children.is_empty() { return }
             let head = unwrap_meta(syntax, children[0])
             if !(syntax.nodes[head.index].kind is .Symbol) {
                 for ci in 0..children.len() {
-                    scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+                    scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
                 }
                 return
             }
@@ -579,12 +758,18 @@ priv fn scan_form_summary(
             }
             if unqualified == "do" {
                 for ci in 1..children.len() {
-                    scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+                    scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
                 }
                 return
             }
             if unqualified == "defmacro" {
                 if in_deferred { has_def_coord = true } else { has_coord = true }
+                return
+            }
+            if unqualified == "fn" || unqualified == "fn*" {
+                for ci in 1..children.len() {
+                    scan_form_summary(source, syntax, children[ci], true, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
+                }
                 return
             }
             if is_deferred_def_op(unqualified) {
@@ -595,13 +780,38 @@ priv fn scan_form_summary(
                             if in_deferred { has_def_coord = true } else { has_coord = true }
                             return
                         }
-                        scan_form_summary(source, syntax, metadata, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+                        scan_form_summary(source, syntax, metadata, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
                     }
                 }
+                if unqualified == "def" || unqualified == "defonce" {
+                    for ci in 2..children.len() {
+                        let init_is_fn = is_fn_literal(source, syntax, children[ci])
+                        scan_form_summary(source, syntax, children[ci], in_deferred || init_is_fn, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
+                    }
+                    return
+                }
+                if unqualified == "defrecord" || unqualified == "deftype" || unqualified == "extend-type" || unqualified == "extend-protocol" {
+                    for ci in 1..children.len() {
+                        let ch_node = unwrap_meta(syntax, children[ci])
+                        let is_method = syntax.nodes[ch_node.index].kind is .Collection { kind: .List, .. }
+                        scan_form_summary(source, syntax, children[ci], in_deferred || is_method, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
+                    }
+                    return
+                }
+                if unqualified == "defmethod" {
+                    for ci in 1..children.len() {
+                        let child_def = in_deferred || ci >= 3
+                        scan_form_summary(source, syntax, children[ci], child_def, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
+                    }
+                    return
+                }
                 for ci in 1..children.len() {
-                    scan_form_summary(source, syntax, children[ci], true, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+                    scan_form_summary(source, syntax, children[ci], true, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
                 }
                 return
+            }
+            if !in_deferred {
+                record_dep_prefix(op_v, mut seen_top_pref, mut top_dep_prefixes)
             }
             if in_deferred {
                 if !seen_def.contains(op_v) {
@@ -617,21 +827,21 @@ priv fn scan_form_summary(
                 }
             }
             for ci in 1..children.len() {
-                scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+                scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
             }
         }
         .Collection { children, .. } => {
             for ci in 0..children.len() {
-                scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+                scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
             }
         }
         .Prefix { kind, form } => {
             if kind != .Quote {
-                scan_form_summary(source, syntax, form, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+                scan_form_summary(source, syntax, form, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
             }
         }
-        .Tagged { form, .. } => scan_form_summary(source, syntax, form, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
-        .NamespacedMap { map, .. } => scan_form_summary(source, syntax, map, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+        .Tagged { form, .. } => scan_form_summary(source, syntax, form, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
+        .NamespacedMap { map, .. } => scan_form_summary(source, syntax, map, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
         _ => ()
     }
 }
@@ -648,6 +858,8 @@ priv fn scan_half_summary(
     mut top_ops: Vec<str>
     mut seen_def: Set<str>
     mut deferred_ops: Vec<str>
+    mut seen_top_pref: Set<str>
+    mut top_dep_prefixes: Vec<str>
 ) {
     collect_syntax_dep_prefixes(source, syntax, mut seen_prefixes, mut dep_prefixes)
     if !has_tagged {
@@ -659,7 +871,7 @@ priv fn scan_half_summary(
         }
     }
     for ri in 0..syntax.roots.len() {
-        scan_form_summary(source, syntax, syntax.roots[ri], false, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+        scan_form_summary(source, syntax, syntax.roots[ri], false, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
     }
 }
 
@@ -682,7 +894,10 @@ pub fn TopLevelFileDesc.from_syntax(
     let top_ops: Vec<str> = []
     let seen_def: Set<str> = Set.new()
     let deferred_ops: Vec<str> = []
-    scan_half_summary(source, syntax, mut seen_prefixes, mut dep_prefixes, mut has_tagged, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+    let seen_top_pref: Set<str> = Set.new()
+    let top_dep_prefixes: Vec<str> = []
+    scan_half_summary(source, syntax, mut seen_prefixes, mut dep_prefixes, mut has_tagged, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
+    let top_level_hard_deps = build_hard_deps(aliases.view_of(), namespace_imports.view_of(), refers.view_of(), runtime_refers.view_of(), top_dep_prefixes.view_of())
     TopLevelFileDesc {
         name: name.clone()
         aliases: move aliases
@@ -691,6 +906,7 @@ pub fn TopLevelFileDesc.from_syntax(
         refers: move refers
         runtime_refers: move runtime_refers
         syntax_dep_prefixes: move dep_prefixes
+        top_level_hard_deps: move top_level_hard_deps
         has_tagged
         has_coordinator_form: has_coord
         has_deferred_coordinator_form: has_def_coord
@@ -720,8 +936,11 @@ pub fn TopLevelFileDesc.from_syntax_two_half(
     let top_ops: Vec<str> = []
     let seen_def: Set<str> = Set.new()
     let deferred_ops: Vec<str> = []
-    scan_half_summary(ch_source, ch_syntax, mut seen_prefixes, mut dep_prefixes, mut has_tagged, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
-    scan_half_summary(source, syntax, mut seen_prefixes, mut dep_prefixes, mut has_tagged, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+    let seen_top_pref: Set<str> = Set.new()
+    let top_dep_prefixes: Vec<str> = []
+    scan_half_summary(ch_source, ch_syntax, mut seen_prefixes, mut dep_prefixes, mut has_tagged, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
+    scan_half_summary(source, syntax, mut seen_prefixes, mut dep_prefixes, mut has_tagged, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops, mut seen_top_pref, mut top_dep_prefixes)
+    let top_level_hard_deps = build_hard_deps(aliases.view_of(), namespace_imports.view_of(), refers.view_of(), runtime_refers.view_of(), top_dep_prefixes.view_of())
     TopLevelFileDesc {
         name: name.clone()
         aliases: move aliases
@@ -730,6 +949,7 @@ pub fn TopLevelFileDesc.from_syntax_two_half(
         refers: move refers
         runtime_refers: move runtime_refers
         syntax_dep_prefixes: move dep_prefixes
+        top_level_hard_deps: move top_level_hard_deps
         has_tagged
         has_coordinator_form: has_coord
         has_deferred_coordinator_form: has_def_coord
@@ -808,6 +1028,20 @@ pub fn ParallelTopLevel.reap_one(
     }
 }
 
+pub fn ParallelTopLevel.select_dispatch_indices_including_current(
+    mut p: ParallelTopLevel
+    current_index: u64
+    total_len: u64
+    files: [TopLevelFileDesc]
+    known_macros: Set<str>
+    macro_version: u64
+    data_readers_now: u64
+    warning_mode: bool
+    skip_names: Set<str>
+) -> Vec<(u64, bool)> {
+    select_dispatch_indices_inner(mut p, current_index, total_len, files, known_macros, macro_version, data_readers_now, warning_mode, skip_names, true)
+}
+
 pub fn ParallelTopLevel.select_dispatch_indices(
     mut p: ParallelTopLevel
     current_index: u64
@@ -819,20 +1053,36 @@ pub fn ParallelTopLevel.select_dispatch_indices(
     warning_mode: bool
     skip_names: Set<str>
 ) -> Vec<(u64, bool)> {
+    select_dispatch_indices_inner(mut p, current_index, total_len, files, known_macros, macro_version, data_readers_now, warning_mode, skip_names, false)
+}
+
+priv fn select_dispatch_indices_inner(
+    mut p: ParallelTopLevel
+    current_index: u64
+    total_len: u64
+    files: [TopLevelFileDesc]
+    known_macros: Set<str>
+    macro_version: u64
+    data_readers_now: u64
+    warning_mode: bool
+    skip_names: Set<str>
+    include_current: bool
+) -> Vec<(u64, bool)> {
     if p.in_flight >= p.max_in_flight {
         return []
     }
     let buffered_full = p.ready.len() >= MAX_BUFFERED
     let has_engine_room = p.in_flight_engine < p.max_in_flight_engine
     let win = if buffered_full && !has_engine_room { NEAR_LOOKAHEAD } else { LOOKAHEAD }
+    let start = if include_current { current_index } else { current_index + 1 }
     let end = if current_index + 1 + win < total_len { current_index + 1 + win } else { total_len }
-    if current_index + 1 >= end {
+    if start >= end {
         return []
     }
     let chosen: Vec<(u64, bool)> = []
     let planned_flight = p.in_flight
     let planned_eng = p.in_flight_engine
-    for j in (current_index + 1)..end {
+    for j in start..end {
         if planned_flight >= p.max_in_flight { break }
         if p.states[j] != .Pending || p.unmet_deps[j] != 0 { continue }
         let file = files[j]

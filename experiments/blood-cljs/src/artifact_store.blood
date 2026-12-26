@@ -130,6 +130,17 @@ priv fn fast_sha256_str(s: str) -> light_cljs.sha256.Digest {
     fast_sha256(bs)
 }
 
+priv fn is_lower_hex_64(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() != 64 { return false }
+    for i in 0..64 {
+        let b = bs[i]
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
 pub fn parse_hex(name: str) -> Option<light_cljs.sha256.Digest> {
     let .Some(d) = light_cljs.cache_key.parse_hex_digest(name) else {
         return .None
@@ -398,6 +409,9 @@ pub fn Store.open(dir: str) -> Store {
 
 pub fn Store.objects_dir(s: Store) -> str { join_path(s.root, "objects") }
 pub fn Store.indexes_dir(s: Store) -> str { join_path(s.root, "index") }
+pub fn Store.has_indexes_dir(s: Store) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(s.indexes_dir()) catch { std.sys.IoError { .. } => false }
+}
 pub fn Store.outputs_dir(s: Store) -> str { join_path(s.root, "outputs") }
 pub fn Store.lock_path(s: Store) -> str { join_path(s.root, "lock") }
 
@@ -482,16 +496,13 @@ pub fn Store.write_output(
 }
 
 priv fn read_index_file(path: str) -> Result<Index, IndexError> needs { std.sys.Fs } {
-    let st = std.sys.Fs.lstat(path) catch {
-        err => {
-            if err.kind == .NotFound { return .Err(.Missing) }
-            return .Err(.Io(light_cljs.config_file.format_io_kind(err.kind)))
-        }
-    }
-    if st.len > MAX_INDEX_BYTES { return .Err(.Damaged) }
     let bytes = std.sys.Fs.read_regular_bounded(path, MAX_INDEX_BYTES) catch {
         err => {
             if err.kind == .NotFound { return .Err(.Missing) }
+            let st_res = try std.sys.Fs.lstat(path)
+            if st_res is .Ok(st) {
+                if st.len > MAX_INDEX_BYTES { return .Err(.Damaged) }
+            }
             return .Err(.Io(light_cljs.config_file.format_io_kind(err.kind)))
         }
     }
@@ -820,6 +831,191 @@ pub fn Store.trim(s: Store, retention: Retention, in_use: [light_cljs.sha256.Dig
     trimmed
 }
 
+pub fn Store.trim_with_slots(
+    s: Store,
+    retention: Retention,
+    in_use: [light_cljs.sha256.Digest],
+    slots: light_cljs.scheduler.Slots
+) -> Trimmed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if slots.count <= 1 {
+        return s.trim(retention, in_use)?
+    }
+    let exists = std.sys.Fs.exists(s.root) catch { std.sys.IoError { .. } => false }
+    if !exists { return Trimmed.zero() }
+    std.sys.Fs.make_dir_all(s.objects_dir())?
+    std.sys.Fs.make_dir_all(s.indexes_dir())?
+    let trimmed = Trimmed.zero()
+    let used_set: Set<light_cljs.sha256.Digest> = Set.new()
+    for i in 0..in_use.len() { let _ = used_set.insert(in_use[i]) }
+    let io_w = if slots.count > 16 { 16 } else { slots.count }
+    let obj_dir = s.objects_dir()
+    let idx_dir = s.indexes_dir()
+
+    std.sys.Fs.with_lock(s.lock_path(), .Exclusive) {
+        let obj_list = std.sys.Fs.list(obj_dir)?
+        let obj_names: Vec<str> = Vec.with_capacity(obj_list.len())
+        let obj_digs: Vec<light_cljs.sha256.Digest> = Vec.with_capacity(obj_list.len())
+        for i in 0..obj_list.len() {
+            let name = obj_list[i].name
+            if name.starts_with(TEMP_PREFIX) { continue }
+            if parse_hex(name) is .Some(d) {
+                obj_names.push(name.clone())
+                obj_digs.push(d)
+            }
+        }
+        let obj_sizes = std.tasks.for_n_bounded(obj_names.len(), io_w) { i =>
+            let sz: u64 = match try std.sys.Fs.lstat(join_path(obj_dir, obj_names[i])) {
+                .Ok(st) => st.len
+                .Err(_) => 0
+            }
+            sz
+        }
+        let objects: Map<light_cljs.sha256.Digest, u64> = Map.new()
+        for i in 0..obj_digs.len() {
+            objects.insert(obj_digs[i], obj_sizes[i])
+        }
+
+        let idx_list = std.sys.Fs.list(idx_dir)?
+        let idx_names: Vec<str> = Vec.with_capacity(idx_list.len())
+        for i in 0..idx_list.len() {
+            let name = idx_list[i].name
+            if name.starts_with(TEMP_PREFIX) { continue }
+            if parse_hex(name).is_none() { continue }
+            idx_names.push(name.clone())
+        }
+        let loaded_idxs = std.tasks.for_n_bounded(idx_names.len(), io_w) { i =>
+            let nm = idx_names[i]
+            let ip = join_path(idx_dir, nm)
+            let res: Option<Index> = match read_index_file(ip) {
+                .Ok(idx) => {
+                    if light_cljs.sha256.hex(fast_sha256_str(idx.ns_name)) == nm {
+                        .Some(move idx)
+                    } else {
+                        .None
+                    }
+                }
+                .Err(_) => .None
+            }
+            move res
+        }
+        let before_indexes: Vec<Index> = Vec.with_capacity(idx_names.len())
+        let after_indexes: Vec<Index> = Vec.with_capacity(idx_names.len())
+        for i in 0..idx_names.len() {
+            match std.mem.replace(mut loaded_idxs[i], .None) {
+                .Some(idx) => {
+                    before_indexes.push(idx.clone_index())
+                    after_indexes.push(move idx)
+                }
+                .None => {
+                    let _ = try_remove_file(join_path(idx_dir, idx_names[i]))
+                }
+            }
+        }
+
+        for idx_mut in mut after_indexes {
+            let live: Vec<Entry> = []
+            let es = std.mem.take(mut idx_mut.entries)
+            for ei in 0..es.len() {
+                let e = es[ei]
+                if objects.lookup(e.artifact) is .Some(sz) {
+                    if sz == e.bytes { live.push(e.clone_entry()) }
+                }
+            }
+            live.sort_by({ a, b =>
+                if a.published > b.published { .Less }
+                else if a.published < b.published { .Greater }
+                else {
+                    let ha = light_cljs.sha256.hex(a.artifact)
+                    let hb = light_cljs.sha256.hex(b.artifact)
+                    light_cljs.build_config.cmp_str_bytes(hb, ha)
+                }
+            })
+            let used_cnt: u64 = 0
+            for ei in 0..live.len() {
+                if used_set.contains(live[ei].artifact) { used_cnt += 1 }
+            }
+            let room: u64 = if retention.per_namespace > used_cnt { retention.per_namespace - used_cnt } else { 0 }
+            let kept: Vec<Entry> = []
+            for ei in 0..live.len() {
+                let e = live[ei]
+                if used_set.contains(e.artifact) {
+                    kept.push(e.clone_entry())
+                } else if room > 0 {
+                    room -= 1
+                    kept.push(e.clone_entry())
+                }
+            }
+            idx_mut.entries = move kept
+        }
+
+        let total: u64 = 0
+        let age_rows: Vec<(bool, u64, str, u64, light_cljs.sha256.Digest)> = []
+        for ii in 0..after_indexes.len() {
+            let es = after_indexes[ii].entries
+            for ei in 0..es.len() {
+                let e = es[ei]
+                total += e.bytes
+                age_rows.push((used_set.contains(e.artifact), e.published, light_cljs.sha256.hex(e.artifact), ii, e.artifact))
+            }
+        }
+        age_rows.sort_by({ a, b =>
+            if a.0 != b.0 { if a.0 { .Greater } else { .Less } }
+            else if a.1 < b.1 { .Less }
+            else if a.1 > b.1 { .Greater }
+            else { light_cljs.build_config.cmp_str_bytes(a.2, b.2) }
+        })
+        for ri in 0..age_rows.len() {
+            if total <= retention.max_bytes { break }
+            let ii = age_rows[ri].3
+            let art = age_rows[ri].4
+            let es = after_indexes[ii].entries
+            let next_es: Vec<Entry> = []
+            for ei in 0..es.len() {
+                if es[ei].artifact == art {
+                    total -= es[ei].bytes
+                } else {
+                    next_es.push(es[ei].clone_entry())
+                }
+            }
+            after_indexes[ii].entries = move next_es
+        }
+
+        let referenced: Set<light_cljs.sha256.Digest> = Set.new()
+        let evicted_set: Set<light_cljs.sha256.Digest> = Set.new()
+        for ii in 0..after_indexes.len() {
+            let bef = before_indexes[ii]
+            let aft = after_indexes[ii]
+            for ei in 0..bef.entries.len() { let _ = evicted_set.insert(bef.entries[ei].artifact) }
+            for ei in 0..aft.entries.len() { let _ = referenced.insert(aft.entries[ei].artifact) }
+            if aft.entries.is_empty() {
+                if !try_remove_file(s.index_path(aft.ns_name)) { continue }
+            } else if bef != aft {
+                s.write_index_unlocked(aft)?
+            }
+        }
+        let okv = objects.keys_view()
+        for ki in 0..okv.len() {
+            let art = okv[ki]
+            let sz = objects.lookup(art) ?? 0
+            if referenced.contains(art) {
+                trimmed.retained += 1
+                trimmed.retained_bytes += sz
+            } else {
+                let rm = try std.sys.Fs.remove(s.object_path(art))
+                if rm is .Ok(_) {
+                    if evicted_set.contains(art) {
+                        trimmed.evicted += 1
+                        trimmed.evicted_bytes += sz
+                    } else {
+                        trimmed.orphans += 1
+                    }
+                }
+            }
+        }
+    }?
+    trimmed
+}
+
 pub struct Snapshot {
     pub indexes: Vec<Index>
     by_name: Map<str, u64>
@@ -834,6 +1030,18 @@ pub fn Snapshot.candidate_names(sn: Snapshot) -> Set<str> {
         }
     }
     out
+}
+
+pub fn Snapshot.candidate_count_and_bytes(sn: Snapshot, ns_name: str) -> (u64, u64) {
+    match sn.by_name.lookup(ns_name) {
+        .Some(i) => {
+            let es = sn.indexes[i].entries
+            let total: u64 = 0
+            for j in 0..es.len() { total += es[j].bytes }
+            (es.len(), total)
+        }
+        .None => (0, 0)
+    }
 }
 
 pub fn Snapshot.candidates(sn: Snapshot, ns_name: str) -> Result<Vec<Entry>, IndexError> {
@@ -930,7 +1138,7 @@ pub fn Store.snapshot_all_with_slots(s: Store, slots: light_cljs.scheduler.Slots
         let reservation = light_cljs.generated_names.Reservation.of(all_gen.view_of())
         return Snapshot { indexes, by_name, reservation }
     }
-    let io_w = if slots.count > 8 { 8 } else { slots.count }
+    let io_w = if slots.count > 16 { 16 } else { slots.count }
     let parsed = std.tasks.for_n_bounded(names.len(), io_w) { i =>
         let nm = names[i]
         let p = join_path(idx_dir, nm)
@@ -960,4 +1168,175 @@ pub fn Store.snapshot_all_with_slots(s: Store, slots: light_cljs.scheduler.Slots
     }
     let reservation = light_cljs.generated_names.Reservation.of(all_gen.view_of())
     Snapshot { indexes, by_name, reservation }
+}
+
+pub fn Store.snapshot_fast_with_slots(s: Store, slots: light_cljs.scheduler.Slots) -> (Snapshot, u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let idx_dir = s.indexes_dir()
+    let entries = std.sys.Fs.list(idx_dir) catch {
+        std.sys.IoError { .. } => return (Snapshot { indexes: [], by_name: Map.new(), reservation: light_cljs.generated_names.Reservation.empty() }, 0)
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.starts_with(TEMP_PREFIX) && is_lower_hex_64(name) {
+            names.push(name.clone())
+        }
+    }
+    let total_bytes: u64 = 0
+    if slots.count <= 1 || names.len() < 8 {
+        let indexes: Vec<Index> = Vec.with_capacity(names.len())
+        let by_name: Map<str, u64> = Map.new()
+        for i in 0..names.len() {
+            let p = join_path(idx_dir, names[i])
+            if read_index_file(p) is .Ok(idx) {
+                if light_cljs.sha256.hex(fast_sha256_str(idx.ns_name)) == names[i] {
+                    for j in 0..idx.entries.len() {
+                        total_bytes += idx.entries[j].bytes
+                    }
+                    by_name.insert(idx.ns_name.clone(), indexes.len())
+                    indexes.push(move idx)
+                }
+            }
+        }
+        return (Snapshot { indexes, by_name, reservation: light_cljs.generated_names.Reservation.empty() }, total_bytes)
+    }
+    let io_w = if slots.count > 6 { 6 } else { slots.count }
+    let n_names = names.len()
+    let num_chunks = if io_w < n_names { io_w } else { n_names }
+    let chunk_sz = (n_names + num_chunks - 1) / num_chunks
+    let chunk_outs = std.tasks.for_n_bounded(num_chunks, io_w) { ci =>
+        let c_start = ci * chunk_sz
+        let c_end = if c_start + chunk_sz < n_names { c_start + chunk_sz } else { n_names }
+        let out_v: Vec<Index> = if c_start < c_end { Vec.with_capacity(c_end - c_start) } else { [] }
+        for i in c_start..c_end {
+            let nm = names[i]
+            let p = join_path(idx_dir, nm)
+            if read_index_file(p) is .Ok(idx) {
+                if light_cljs.sha256.hex(fast_sha256_str(idx.ns_name)) == nm {
+                    out_v.push(move idx)
+                }
+            }
+        }
+        move out_v
+    }
+    let indexes: Vec<Index> = Vec.with_capacity(n_names)
+    let by_name: Map<str, u64> = Map.new()
+    for ch in mut chunk_outs {
+        let ch_v = std.mem.take(mut ch)
+        std.Vec.drain_with(move ch_v) { move idx =>
+            for j in 0..idx.entries.len() {
+                total_bytes += idx.entries[j].bytes
+            }
+            by_name.insert(idx.ns_name.clone(), indexes.len())
+            indexes.push(move idx)
+        }
+    }
+    (Snapshot { indexes, by_name, reservation: light_cljs.generated_names.Reservation.empty() }, total_bytes)
+}
+
+pub fn Store.trim_namespaces(
+    s: Store,
+    retention: Retention,
+    in_use: [light_cljs.sha256.Digest],
+    ns_names: [str]
+) -> Trimmed needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ns_names.is_empty() { return Trimmed.zero() }
+    let exists = std.sys.Fs.exists(s.root) catch { std.sys.IoError { .. } => false }
+    if !exists { return Trimmed.zero() }
+    let trimmed = Trimmed.zero()
+    let used_set: Set<light_cljs.sha256.Digest> = Set.new()
+    for i in 0..in_use.len() { let _ = used_set.insert(in_use[i]) }
+    let seen_ns: Set<str> = Set.new()
+    let unique_ns: Vec<str> = []
+    for i in 0..ns_names.len() {
+        if seen_ns.insert(ns_names[i].clone()) {
+            unique_ns.push(ns_names[i].clone())
+        }
+    }
+    std.sys.Fs.with_lock(s.lock_path(), .Exclusive) {
+        let checked_sizes: Map<light_cljs.sha256.Digest, u64> = Map.new()
+        let referenced: Set<light_cljs.sha256.Digest> = Set.new()
+        let evicted_set: Set<light_cljs.sha256.Digest> = Set.new()
+        for ni in 0..unique_ns.len() {
+            let nm = unique_ns[ni]
+            let ip = s.index_path(nm)
+            match read_index_file(ip) {
+                .Ok(idx) => {
+                    if idx.ns_name == nm {
+                        let bef = idx.clone_index()
+                        let live: Vec<Entry> = []
+                        for ei in 0..idx.entries.len() {
+                            let e = idx.entries[ei]
+                            let art = e.artifact
+                            if !checked_sizes.contains(art) {
+                                let sz: u64 = match try std.sys.Fs.lstat(s.object_path(art)) {
+                                    .Ok(st) => st.len
+                                    .Err(_) => 0
+                                }
+                                checked_sizes.insert(art, sz)
+                            }
+                            if checked_sizes.lookup(art) is .Some(sz) {
+                                if sz == e.bytes { live.push(e.clone_entry()) }
+                            }
+                            let _ = evicted_set.insert(art)
+                        }
+                        live.sort_by({ a, b =>
+                            if a.published > b.published { .Less }
+                            else if a.published < b.published { .Greater }
+                            else {
+                                let ha = light_cljs.sha256.hex(a.artifact)
+                                let hb = light_cljs.sha256.hex(b.artifact)
+                                light_cljs.build_config.cmp_str_bytes(hb, ha)
+                            }
+                        })
+                        let used_cnt: u64 = 0
+                        for ei in 0..live.len() {
+                            if used_set.contains(live[ei].artifact) { used_cnt += 1 }
+                        }
+                        let room: u64 = if retention.per_namespace > used_cnt { retention.per_namespace - used_cnt } else { 0 }
+                        let kept: Vec<Entry> = []
+                        for ei in 0..live.len() {
+                            let e = live[ei]
+                            if used_set.contains(e.artifact) {
+                                let _ = referenced.insert(e.artifact)
+                                kept.push(e.clone_entry())
+                            } else if room > 0 {
+                                room -= 1
+                                let _ = referenced.insert(e.artifact)
+                                kept.push(e.clone_entry())
+                            }
+                        }
+                        let aft = Index { ns_name: idx.ns_name.clone(), entries: move kept }
+                        if aft.entries.is_empty() {
+                            let _ = try_remove_file(ip)
+                        } else if bef != aft {
+                            s.write_index_unlocked(aft)?
+                        }
+                    } else {
+                        let _ = try_remove_file(ip)
+                    }
+                }
+                .Err(.Missing) => ()
+                .Err(_) => {
+                    let _ = try_remove_file(ip)
+                }
+            }
+        }
+        let ev_items = evicted_set.items_view()
+        for ki in 0..ev_items.len() {
+            let art = ev_items[ki]
+            let sz = checked_sizes.lookup(art) ?? 0
+            if referenced.contains(art) || used_set.contains(art) {
+                trimmed.retained += 1
+                trimmed.retained_bytes += sz
+            } else if sz > 0 {
+                let rm = try std.sys.Fs.remove(s.object_path(art))
+                if rm is .Ok(_) {
+                    trimmed.evicted += 1
+                    trimmed.evicted_bytes += sz
+                }
+            }
+        }
+    }?
+    trimmed
 }
