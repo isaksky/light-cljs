@@ -47,7 +47,7 @@ priv fn an_form(
         _ => false
     }
     a.top_level = a.top_level && allows_decl
-    if prev_top && !a.deferred_unit && !a.base_active {
+    if prev_top && !a.deferred_unit && !a.base_active && !a.r#requires.is_empty() {
         a.macro_host.record_ns_requires(a.ns, a.r#requires.view_of())
     }
     let res = try an_form_inner(mut a, id, context)
@@ -117,7 +117,7 @@ priv fn an_form_inner(
         let did = a.generated_forms[gref.form_idx].data[gref.root.index]
         match a.generated_forms[gref.form_idx].arena.entries[did.index].kind {
             .CompilerLiteral { kind: lk, .. } => {
-                return an_reader_literal(mut a, gref, lk, context, false)?
+                return an_reader_literal_fast(mut a, gref, lk, context, false)?
             }
             _ => ()
         }
@@ -259,6 +259,86 @@ priv fn an_value_form(
     } else {
         val
     }
+}
+
+priv fn an_reader_literal_fast(
+    mut a: Analyzer,
+    gref: GeneratedRef,
+    kind: light_cljs.compiler_data.CompilerLiteralKind,
+    context: light_cljs.ir.ExprContext,
+    quoted: bool
+) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    let fspan = a.generated_forms[gref.form_idx].spans[gref.root.index]
+    let sp = light_cljs.tokenizer.Span { start: fspan.start, end: fspan.end }
+    let did = a.generated_forms[gref.form_idx].data[gref.root.index]
+    let payload_id = match a.generated_forms[gref.form_idx].arena.compiler_literal_data(did) {
+        .Some(p) => p
+        .None => fail light_cljs.ir.AnalysisError { kind: .InvalidForm("missing compiler literal payload"), span: sp }
+    }
+    if kind == .BigInteger {
+        let val = match a.generated_forms[gref.form_idx].arena.entries[payload_id.index].kind {
+            .String(u) => light_cljs.reader_literals.parse_f64_compat(light_cljs.compiler_data.utf16_to_utf8_lossy(u)) ?? std.f64.NAN
+            _ => std.f64.NAN
+        }
+        return an_push(mut a, .Number(val), sp, context)
+    }
+    let payload_nid = match a.generated_forms[gref.form_idx].nodes[gref.root.index].compiler_payload {
+        .Some(pfid) => an_import_form_at(mut a, gref.form_idx, pfid)?
+        .None => {
+            let origin = a.generated_forms[gref.form_idx].nodes[gref.root.index].origin.clone()
+            let nodes = std.mem.take(mut a.generated_forms[gref.form_idx].nodes)
+            let data = std.mem.take(mut a.generated_forms[gref.form_idx].data)
+            let spans = std.mem.take(mut a.generated_forms[gref.form_idx].spans)
+            let pfid = light_cljs.compiler_data.add_form_from_data(
+                a.generated_forms[gref.form_idx].arena,
+                payload_id,
+                fspan,
+                origin,
+                mut nodes,
+                mut data,
+                mut spans
+            )
+            nodes[gref.root.index].compiler_payload = .Some(pfid)
+            a.generated_forms[gref.form_idx].nodes = move nodes
+            a.generated_forms[gref.form_idx].data = move data
+            a.generated_forms[gref.form_idx].spans = move spans
+            an_import_form_at(mut a, gref.form_idx, pfid)?
+        }
+    }
+    let items: Vec<light_cljs.ir.ExprId> = []
+    if kind == .JsArray || kind == .JsObject || kind == .Queue {
+        let children: Vec<light_cljs.parser.NodeId> = match a.nodes[payload_nid.index].kind {
+            .Collection { children: cs, .. } => clone_node_ids(cs)
+            _ => []
+        }
+        for i in 0..children.len() {
+            let child = children[i]
+            if kind == .JsObject && (i % 2) == 0 {
+                let s_units: Vec<u16> = match an_generated_ref(a, child) {
+                    .Some(cgref) => {
+                        let cd = a.generated_forms[cgref.form_idx].data[cgref.root.index]
+                        match a.generated_forms[cgref.form_idx].arena.entries[cd.index].kind {
+                            .Keyword(n) => light_cljs.compiler_data.u16_slice_clone(n.name)
+                            .String(u) => light_cljs.compiler_data.u16_slice_clone(u)
+                            _ => []
+                        }
+                    }
+                    .None => []
+                }
+                let sid = an_own_string(mut a, move s_units)
+                items.push(an_push(mut a, .String(sid), sp, .Value))
+            } else {
+                items.push(if quoted {
+                    an_datum(mut a, child, .Value)?
+                } else {
+                    an_non_tail_form(mut a, child, .Value)?
+                })
+            }
+        }
+    } else {
+        items.push(an_datum(mut a, payload_nid, .Value)?)
+    }
+    an_push(mut a, .ReaderLiteral { kind, items: move items, quoted }, sp, context)
 }
 
 priv fn an_list(
@@ -417,23 +497,22 @@ priv fn an_catalog_bundle(
         .Err(e) => fail an_error(a, id, .MacroExpansion(e.message))
     }
     if !a.base_active {
-        let (bnames, tkeys, _) = light_cljs.macro_host.collect_bundle_names_and_triggers_overlay(a.program, an_expr_idx(a, expr), a.ns, a.base_exprs, a.base_globals)
+        let (bnames, tkeys, _) = a.macro_host.collect_bundle_names_and_triggers_overlay(a.program, an_expr_idx(a, expr), a.ns, a.base_exprs, a.base_globals)
         a.macro_host.mark_deferred_placeholder(expr.index)
-        if !bnames.is_empty() {
-            a.macro_host.mark_deferred_bundle_names(expr.index, move bnames)
-        } else if !tkeys.is_empty() {
-            a.macro_host.mark_deferred_bundle_triggers(expr.index, move tkeys)
-        }
         if !a.macro_names.is_empty() {
-            let bnames2: Vec<str> = a.macro_host.deferred_bundle_names_for(expr.index) ?? []
-            if !bnames2.is_empty() {
-                a.macro_host.mark_deferred_bundle(a.ns, expr.index, bnames2.view_of(), subform_clone(form, form.root))
-            } else if a.macro_host.deferred_bundle_triggers_for(expr.index) is .Some(tks) {
-                a.macro_host.mark_deferred_triggered_side_effect(a.ns, expr.index, tks.view_of(), subform_clone(form, form.root))
+            if !bnames.is_empty() {
+                a.macro_host.mark_deferred_bundle(a.ns, expr.index, bnames.view_of(), subform_clone(form, form.root))
+            } else if !tkeys.is_empty() {
+                a.macro_host.mark_deferred_triggered_side_effect(a.ns, expr.index, tkeys.view_of(), subform_clone(form, form.root))
             } else {
                 let empty_bn: [str; 0] = []
                 a.macro_host.mark_deferred_bundle(a.ns, expr.index, empty_bn, subform_clone(form, form.root))
             }
+        }
+        if !bnames.is_empty() {
+            a.macro_host.mark_deferred_bundle_names(expr.index, move bnames)
+        } else if !tkeys.is_empty() {
+            a.macro_host.mark_deferred_bundle_triggers(expr.index, move tkeys)
         }
     }
     a.program.exprs[an_expr_idx(a, expr)].kind = .Nil
@@ -719,6 +798,13 @@ priv fn an_expand_namespace_reflection(
                 {
                     decls.push((local.clone(), "cljs.core/$local"))
                 }
+            }
+        }
+        let user_macros = a.macro_host.source_macro_names(ns_name)
+        for mi in 0..user_macros.len() {
+            let mname = user_macros[mi]
+            if op == "ns-interns" || !an_is_private_macro(a, ns_name, mname) {
+                decls.push((mname.clone(), "$ns_name/$mname"))
             }
         }
     }
@@ -1185,7 +1271,7 @@ priv fn an_compile_deferred_bundle_form_io(
             .Ok(nid) => match try an_form(mut a, nid, .Discard) {
                 .Err(e) => .Err(e.message())
                 .Ok(expr) => {
-                    let (bnames, tkeys, is_se) = light_cljs.macro_host.collect_bundle_names_and_triggers_overlay(a.program, an_expr_idx(a, expr), a.ns, a.base_exprs, a.base_globals)
+                    let (bnames, tkeys, is_se) = a.macro_host.collect_bundle_names_and_triggers_overlay(a.program, an_expr_idx(a, expr), a.ns, a.base_exprs, a.base_globals)
                     match a.macro_host.emit_expr_js(a.program, expr) {
                         .Ok(ujs) => .Ok((move bnames, move tkeys, is_se, move ujs))
                         .Err(m) => .Err(move m)
@@ -1255,7 +1341,7 @@ priv fn an_compile_deferred_key_io(
                         .Err(e) => .Err(e.message())
                         .Ok(expr) => {
                             let (bn, tk, is_se): (Vec<str>, Vec<str>, bool) = if d_is_bundle {
-                                light_cljs.macro_host.collect_bundle_names_and_triggers_overlay(a.program, an_expr_idx(a, expr), d_ns, a.base_exprs, a.base_globals)
+                                a.macro_host.collect_bundle_names_and_triggers_overlay(a.program, an_expr_idx(a, expr), d_ns, a.base_exprs, a.base_globals)
                             } else {
                                 ([], [], false)
                             }
@@ -3084,6 +3170,40 @@ priv fn an_declare_form(
     an_push(mut a, move kind, a.nodes[id.index].span, context)
 }
 
+priv fn an_is_private_macro(a: Analyzer, ns_name: str, local: str) -> bool {
+    if a.program.reader_contexts.get_view(ns_name) is .Some(rc) {
+        let fq = "$ns_name/$local"
+        for i in 0..rc.macros.len() {
+            if rc.macros[i] == fq {
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn an_reflected_macro(a: Analyzer, requested: str) -> Option<(str, str)> needs { ResolutionBase } {
+    let has_slash = requested.contains("/")
+    let shadowed_unqual = !has_slash && (a.source_values.contains(requested) || an_global_declared(a, a.ns, requested))
+    if !shadowed_unqual {
+        if an_resolve_user_macro(a, requested) is .Some((mns, mname)) {
+            return .Some((move mns, move mname))
+        }
+    }
+    let (req_ns, req_local): (str, str) = match an_split_once_byte(requested, '/') {
+        .Some((ns_p, nm_p)) => (move ns_p, move nm_p)
+        .None => ("cljs.core", requested.clone())
+    }
+    if (req_ns == "cljs.core" || req_ns == "clojure.core")
+        && (has_slash || (!shadowed_unqual && !an_excluded(a, requested) && an_find_refer(a, requested).is_none()))
+        && light_cljs.core_fn_id.CoreFnId.resolve(req_local).is_none()
+        && (light_cljs.compiler_names.core_macro(req_local) || light_cljs.compiler_names.is_definition_macro("cljs.core", req_local))
+    {
+        return .Some(("cljs.core", move req_local))
+    }
+    .None
+}
+
 priv fn an_var_form(
     mut a: Analyzer,
     id: light_cljs.parser.NodeId,
@@ -3098,6 +3218,13 @@ priv fn an_var_form(
         _ => fail an_error(a, id, .InvalidForm("var requires one global symbol"))
     }
     let name = an_spelling(a, args[0])
+    if an_reflected_macro(a, name) is .Some((m_ns, m_local)) {
+        let sp = a.nodes[id.index].span
+        let sym_expr = an_data_source(mut a, "$m_ns/$m_local")?
+        let meta_expr = an_data_source(mut a, "{:macro true}")?
+        let callee = an_push(mut a, .CoreFn(.CompilerMacroVar), sp, .Value)
+        return an_push(mut a, .Call { callee, args: [sym_expr, meta_expr] }, sp, context)
+    }
     let saved_scopes = std.mem.take(mut a.scopes)
     let prev_var = a.resolving_var
     a.resolving_var = true

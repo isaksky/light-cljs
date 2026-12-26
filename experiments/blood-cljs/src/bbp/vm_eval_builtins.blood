@@ -1106,14 +1106,16 @@ priv fn strip_gy_flags(flags: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn re_exec_at(mut h: bbp.vm.eval_core.VmHeap, re_oid: u64, input_v: bbp.vm.value.Value, advance: bool) -> bbp.vm.value.Value {
+priv fn re_exec_compiled_u16(
+    mut h: bbp.vm.eval_core.VmHeap,
+    re_oid: u64,
+    p: bbp.vm.program.Pattern,
+    ops: [bbp.vm.program.PatternOp],
+    input_v: bbp.vm.value.Value,
+    inp_u: [u16],
+    advance: bool
+) -> bbp.vm.value.Value {
     let rid = h.objs[re_oid].func_id.to_u64()
-    let pat = h.regexps[rid].pattern.clone()
-    let fl = h.regexps[rid].flags.clone()
-    let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, fl) else {
-        return bbp.vm.value.js_undefined()
-    }
-    let inp_u = h.str_u16_vec(input_v)
     let use_last = h.regexps[rid].global || h.regexps[rid].sticky
     let from: i64 = if use_last && h.regexps[rid].last_index > 0 { h.regexps[rid].last_index } else { 0 }
     let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
@@ -1143,6 +1145,17 @@ priv fn re_exec_at(mut h: bbp.vm.eval_core.VmHeap, re_oid: u64, input_v: bbp.vm.
     h.set_prop_own_flags(arr_id.to_u64(), "index", bbp.vm.value.number(match_start.to_f64()), true)
     h.set_prop_own_flags(arr_id.to_u64(), "input", input_v, true)
     bbp.vm.value.object(arr_id.to_i64())
+}
+
+priv fn re_exec_at(mut h: bbp.vm.eval_core.VmHeap, re_oid: u64, input_v: bbp.vm.value.Value, advance: bool) -> bbp.vm.value.Value {
+    let rid = h.objs[re_oid].func_id.to_u64()
+    let pat = h.regexps[rid].pattern.clone()
+    let fl = h.regexps[rid].flags.clone()
+    let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, fl) else {
+        return bbp.vm.value.js_undefined()
+    }
+    let inp_u = h.str_u16_vec(input_v)
+    re_exec_compiled_u16(mut h, re_oid, p, ops, input_v, inp_u, advance)
 }
 
 // --- Small helpers ---
@@ -3102,9 +3115,14 @@ pub fn call_builtin(
                     return h.throw_error(h.type_err_proto, "TypeError", "String.prototype.replaceAll called with a non-global RegExp argument")
                 }
                 if is_global { h.regexps[rid].last_index = 0 }
+                let pat = h.regexps[rid].pattern.clone()
+                let fl = h.regexps[rid].flags.clone()
+                let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, fl) else {
+                    return bbp.vm.value.js_undefined()
+                }
                 let prev: u64 = 0
                 loop {
-                    let m = re_exec_at(mut h, re_oid, hay_val, true)
+                    let m = re_exec_compiled_u16(mut h, re_oid, p, ops, hay_val, hay, true)
                     if h.threw { return bbp.vm.value.js_undefined() }
                     if bbp.vm.value.is_null(m) { break }
                     let m_idx = bbp.vm.eval_core.to_number(h, h.get_prop(m, "index")).to_i64().to_u64()
@@ -3199,10 +3217,15 @@ pub fn call_builtin(
             }
             let unicode = h.regexps[rid].unicode
             let hay = h.str_u16_vec(sv)
+            let pat = h.regexps[rid].pattern.clone()
+            let fl = h.regexps[rid].flags.clone()
+            let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, fl) else {
+                return bbp.vm.value.js_undefined()
+            }
             h.regexps[rid].last_index = 0
             let out_id = new_arr(mut h)
             loop {
-                let m = re_exec_at(mut h, re_oid, sv, true)
+                let m = re_exec_compiled_u16(mut h, re_oid, p, ops, sv, hay, true)
                 if h.threw { return bbp.vm.value.js_undefined() }
                 if bbp.vm.value.is_null(m) { break }
                 let m_oid = bbp.vm.value.id(m).to_u64()

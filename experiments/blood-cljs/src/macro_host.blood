@@ -14,11 +14,22 @@ pub enum MacroDeltaOp {
     SetAssertions { enabled: bool }
     EvalUnit { unit_js: str, gsp: Vec<u8> }
     RegisterMacro { key: str, unit_js: str, gsp: Vec<u8> }
+    DefineLazy { ns: str, names: Vec<str>, triggers: Vec<str>, unit_js: str, once: bool }
+    DefineDemand { key: str, triggers: Vec<str> }
+    AddTrigger { triggers: Vec<str>, unit_js: str }
+    AddNsSideEffect { ns: str, unit_js: str }
+    SyncReaderNs { ns: str, aliases: Vec<str>, refers: Vec<str>, excludes: Vec<str>, bindings: Vec<str>, added: bool }
 }
 
 priv fn clone_u8_vec(src: Vec<u8>) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(src.len())
     out.append_copy(src)
+    move out
+}
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone()) }
     move out
 }
 
@@ -30,6 +41,26 @@ priv fn clone_delta_op(op: MacroDeltaOp) -> MacroDeltaOp {
         .SetAssertions { enabled } => .SetAssertions { enabled }
         .EvalUnit { unit_js, gsp } => .EvalUnit { unit_js: unit_js.clone(), gsp: clone_u8_vec(gsp) }
         .RegisterMacro { key, unit_js, gsp } => .RegisterMacro { key: key.clone(), unit_js: unit_js.clone(), gsp: clone_u8_vec(gsp) }
+        .DefineLazy { ns, names, triggers, unit_js, once } => .DefineLazy {
+            ns: ns.clone(), names: clone_str_vec(names.view_of()), triggers: clone_str_vec(triggers.view_of()), unit_js: unit_js.clone(), once
+        }
+        .DefineDemand { key, triggers } => .DefineDemand {
+            key: key.clone(), triggers: clone_str_vec(triggers.view_of())
+        }
+        .AddTrigger { triggers, unit_js } => .AddTrigger {
+            triggers: clone_str_vec(triggers.view_of()), unit_js: unit_js.clone()
+        }
+        .AddNsSideEffect { ns, unit_js } => .AddNsSideEffect {
+            ns: ns.clone(), unit_js: unit_js.clone()
+        }
+        .SyncReaderNs { ns, aliases, refers, excludes, bindings, added } => .SyncReaderNs {
+            ns: ns.clone(),
+            aliases: clone_str_vec(aliases.view_of()),
+            refers: clone_str_vec(refers.view_of()),
+            excludes: clone_str_vec(excludes.view_of()),
+            bindings: clone_str_vec(bindings.view_of()),
+            added
+        }
     }
 }
 
@@ -89,6 +120,9 @@ pub struct MacroHost {
     uses_ns_reg: bool
     synced_ns_reg_ns: u64
     synced_ns_reg_globals: u64
+    synced_ns_reg_rc: u64
+    synced_ns_reg_macros: u64
+    ns_reg_dirty_ns: Vec<str>
     has_macro_redef: bool
     pub side_effect_exprs: Set<u64>
     config_entries: Map<str, str>
@@ -112,6 +146,13 @@ pub struct MacroHost {
     invoke_fast_fn: bbp.vm.value.Value
     invoke_data_reader_fn: bbp.vm.value.Value
     err_fmt_fn: bbp.vm.value.Value
+    define_lazy_fn: bbp.vm.value.Value
+    define_lazy_triggers_fn: bbp.vm.value.Value
+    define_demand_fn: bbp.vm.value.Value
+    define_demand_triggers_fn: bbp.vm.value.Value
+    add_trigger_src_fn: bbp.vm.value.Value
+    add_ns_se_fn: bbp.vm.value.Value
+    sync_reader_ns_fn: bbp.vm.value.Value
     cached_env_ns: str
     cached_env_sig: u64
     macros_oid: u32
@@ -119,6 +160,7 @@ pub struct MacroHost {
     handles_gc_gen: u64
     synced_defs: Map<str, u64>
     pending_units: Vec<(str, bool)>
+    pending_delta_ops: Vec<(MacroDeltaOp, bool)>
     pending_prog_kinds: Vec<(str, str)>
     delta_log: Vec<MacroDeltaOp>
     delta_compiled_up_to: u64
@@ -127,7 +169,23 @@ pub struct MacroHost {
     macro_dep_ns_count: u64
     macro_dep_rc_count: u64
     macro_dep_req_count: u64
+    macro_dep_req_ver: u64
     macro_dep_ne_count: u64
+    ns_requires_version: u64
+    dirty_req_ns: Vec<str>
+    ns_index_map: Map<str, u64>
+    ns_index_watermark: u64
+    ns_req_lens: Vec<u64>
+    ns_req_edges_wm: u64
+    ns_entry_eids_by_ns: Map<str, Vec<u64>>
+    indexed_ne_count: u64
+    scanned_ne_eids: Set<u64>
+    undrained_ne_watchers: Map<u64, (str, Vec<u64>)>
+    dirty_dep_ns: Vec<str>
+    newly_added_dep_ns: Vec<str>
+    proto_key_map_cache: Map<str, Vec<str>>
+    proto_key_map_watermark: u64
+    proto_key_map_globals_wm: u64
     synced_expr_cursor: u64
     deferred_placeholders: Set<u64>
     deferred_once_placeholders: Set<u64>
@@ -142,9 +200,15 @@ pub struct MacroHost {
     last_needed_def: Option<str>
     top_level_exprs: Vec<(str, u64)>
     synced_top_cursor: u64
+    ne_sync_cursor: u64
     synced_ns_roots: Set<u64>
     synced_unit_eis: Set<u64>
-    pending_deferred_eis: Vec<(str, u64)>
+    parked_ns_roots_by_ns: Map<str, Vec<u64>>
+    parked_top_by_ns: Map<str, Vec<u64>>
+    active_undrained_eis: Vec<(str, u64, u64)>
+    inspected_undrained_eis: Set<u64>
+    recheck_undrained_ns: Vec<str>
+    uses_classify_unparked: bool
     ns_requires_map: Map<str, Vec<str>>
     ns_global_deps_cache: Map<str, Vec<str>>
     emitted_unit_js: Map<str, str>
@@ -179,6 +243,9 @@ pub fn MacroHost.new() -> MacroHost {
         uses_ns_reg: false
         synced_ns_reg_ns: 0
         synced_ns_reg_globals: 0
+        synced_ns_reg_rc: 0
+        synced_ns_reg_macros: 0
+        ns_reg_dirty_ns: []
         has_macro_redef: false
         side_effect_exprs: Set.new()
         config_entries: Map.new()
@@ -202,6 +269,13 @@ pub fn MacroHost.new() -> MacroHost {
         invoke_fast_fn: bbp.vm.value.js_undefined()
         invoke_data_reader_fn: bbp.vm.value.js_undefined()
         err_fmt_fn: bbp.vm.value.js_undefined()
+        define_lazy_fn: bbp.vm.value.js_undefined()
+        define_lazy_triggers_fn: bbp.vm.value.js_undefined()
+        define_demand_fn: bbp.vm.value.js_undefined()
+        define_demand_triggers_fn: bbp.vm.value.js_undefined()
+        add_trigger_src_fn: bbp.vm.value.js_undefined()
+        add_ns_se_fn: bbp.vm.value.js_undefined()
+        sync_reader_ns_fn: bbp.vm.value.js_undefined()
         cached_env_ns: ""
         cached_env_sig: 0
         macros_oid: 0
@@ -209,6 +283,7 @@ pub fn MacroHost.new() -> MacroHost {
         handles_gc_gen: 0
         synced_defs: Map.new()
         pending_units: []
+        pending_delta_ops: []
         pending_prog_kinds: []
         delta_log: []
         delta_compiled_up_to: 0
@@ -217,7 +292,23 @@ pub fn MacroHost.new() -> MacroHost {
         macro_dep_ns_count: 0
         macro_dep_rc_count: 0
         macro_dep_req_count: 0
+        macro_dep_req_ver: 0
         macro_dep_ne_count: 0
+        ns_requires_version: 0
+        dirty_req_ns: []
+        ns_index_map: Map.new()
+        ns_index_watermark: 0
+        ns_req_lens: []
+        ns_req_edges_wm: 0
+        ns_entry_eids_by_ns: Map.new()
+        indexed_ne_count: 0
+        scanned_ne_eids: Set.new()
+        undrained_ne_watchers: Map.new()
+        dirty_dep_ns: []
+        newly_added_dep_ns: []
+        proto_key_map_cache: Map.new()
+        proto_key_map_watermark: 0
+        proto_key_map_globals_wm: 0
         synced_expr_cursor: 0
         deferred_placeholders: Set.new()
         deferred_once_placeholders: Set.new()
@@ -232,9 +323,15 @@ pub fn MacroHost.new() -> MacroHost {
         last_needed_def: .None
         top_level_exprs: []
         synced_top_cursor: 0
+        ne_sync_cursor: 0
         synced_ns_roots: Set.new()
         synced_unit_eis: Set.new()
-        pending_deferred_eis: []
+        parked_ns_roots_by_ns: Map.new()
+        parked_top_by_ns: Map.new()
+        active_undrained_eis: []
+        inspected_undrained_eis: Set.new()
+        recheck_undrained_ns: []
+        uses_classify_unparked: false
         ns_requires_map: Map.new()
         ns_global_deps_cache: Map.new()
         emitted_unit_js: Map.new()
@@ -297,6 +394,13 @@ priv fn MacroHost.rebind_handles(mut mh: MacroHost) {
     mh.invoke_fast_fn = mh.vm.heap.get_prop(mh_v, "invokeFast")
     mh.invoke_data_reader_fn = mh.vm.heap.get_prop(mh_v, "invokeDataReader")
     mh.err_fmt_fn = mh.vm.heap.get_prop(mh_v, "formatErr")
+    mh.define_lazy_fn = mh.vm.heap.get_prop(mh_v, "defineLazy")
+    mh.define_lazy_triggers_fn = mh.vm.heap.get_prop(mh_v, "defineLazyWithTriggers")
+    mh.define_demand_fn = mh.vm.heap.get_prop(mh_v, "defineDemand")
+    mh.define_demand_triggers_fn = mh.vm.heap.get_prop(mh_v, "defineDemandWithTriggers")
+    mh.add_trigger_src_fn = mh.vm.heap.get_prop(mh_v, "addTriggerSrc")
+    mh.add_ns_se_fn = mh.vm.heap.get_prop(mh_v, "addNsSideEffect")
+    mh.sync_reader_ns_fn = mh.vm.heap.get_prop(mh_v, "syncReaderNs")
     mh.macros_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "macros"))
     let dr_v = mh.vm.heap.get_prop(mh_v, "dataReaders")
     mh.data_readers_oid = if bbp.vm.value.is_object(dr_v) { bbp.vm.value.id(dr_v) } else { 0 }
@@ -647,16 +751,27 @@ priv fn set_prog_kind(mut mh: MacroHost, key: str, kind: str) {
     }
 }
 
+priv fn MacroHost.enable_classify(mut mh: MacroHost) {
+    if !mh.uses_classify {
+        mh.uses_classify = true
+        mh.uses_classify_unparked = false
+        mh.synced_expr_cursor = 0
+        mh.ne_sync_cursor = 0
+        mh.synced_top_cursor = 0
+        mh.synced_ns_roots.clear()
+        mh.synced_unit_eis.clear()
+    }
+}
+
 priv fn MacroHost.note_unit_ns_reg(mut mh: MacroHost, unit: str) {
     if !mh.uses_ns_reg && unit_uses_ns_reg(unit) {
         mh.uses_ns_reg = true
         mh.synced_ns_reg_ns = 0
         mh.synced_ns_reg_globals = 0
-        if !mh.uses_classify {
-            mh.uses_classify = true
-            mh.synced_expr_cursor = 0
-    mh.jit_loops = bbp.vm.numeric_loop.LoopCache.new()
-        }
+        mh.synced_ns_reg_rc = 0
+        mh.synced_ns_reg_macros = 0
+        mh.ns_reg_dirty_ns.clear()
+        mh.enable_classify()
     }
 }
 
@@ -718,70 +833,97 @@ priv fn wrap_eval_unit_demand_with_triggers(key: str, trigger_keys: [str]) -> st
     "(__lightInteractiveRuntime) => { const _mh = globalThis.__lightMacroHost; _mh.defineDemand($kq); const _tk = $tkq; for (let _i = 0; _i < _tk.length; _i++) _mh.addTrigger(_tk[_i], () => _mh.roots[$kq]); return null; }"
 }
 
-priv fn is_expr_undrained(prog: light_cljs.ir.Program, ei: u64, placeholders: Set<u64>) -> bool {
+priv fn find_undrained_placeholder(prog: light_cljs.ir.Program, ei: u64, placeholders: Set<u64>) -> Option<u64> {
     let cur = ei
     for _ in 0..32 {
-        if cur >= prog.exprs.len() { return false }
+        if cur >= prog.exprs.len() { return .None }
         if placeholders.contains(cur) && (prog.exprs[cur].kind is .Nil) {
-            return true
+            return .Some(cur)
         }
         match prog.exprs[cur].kind {
             .Def { init: .Some(init_id), .. } => {
                 if init_id.index < prog.exprs.len()
                     && placeholders.contains(init_id.index)
                     && (prog.exprs[init_id.index].kind is .Nil) {
-                    return true
+                    return .Some(init_id.index)
                 }
-                return false
+                return .None
             }
             .Do(xs) => {
                 if xs.len() == 1 {
                     cur = xs[0].index
                     continue
                 }
-                return false
+                return .None
             }
-            _ => return false
+            _ => return .None
         }
     }
-    false
+    .None
+}
+
+priv fn is_expr_undrained(prog: light_cljs.ir.Program, ei: u64, placeholders: Set<u64>) -> bool {
+    find_undrained_placeholder(prog, ei, placeholders).is_some()
+}
+
+priv fn index_proto_entry(prog: light_cljs.ir.Program, gid: light_cljs.ir.GlobalId, mut out: Map<str, Vec<str>>) {
+    let pname_opt: Option<str> = if gid.index < prog.globals.len() {
+        let pg = prog.globals[gid.index]
+        if pg.name != "<entry value>" && !pg.name.contains(".") {
+            .Some("${pg.ns}/${pg.name}")
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if prog.protocols.get_view(gid) is .Some(methods) {
+        for mi in 0..methods.len() {
+            let pm = methods[mi]
+            let mkeys: Vec<str> = []
+            if pname_opt is .Some(pn) {
+                mkeys.push(pn.clone())
+            }
+            if pm.global.index < prog.globals.len() {
+                let mg = prog.globals[pm.global.index]
+                if mg.name != "<entry value>" && !mg.name.contains(".") {
+                    mkeys.push("${mg.ns}/${mg.name}")
+                }
+            }
+            if !mkeys.is_empty() {
+                out.insert(pm.key.clone(), move mkeys)
+            }
+        }
+    }
 }
 
 priv fn build_proto_key_map(prog: light_cljs.ir.Program) -> Map<str, Vec<str>> {
     let out: Map<str, Vec<str>> = Map.new()
     let gids = prog.protocols.keys_view()
     for i in 0..gids.len() {
-        let gid = gids[i]
-        let pname_opt: Option<str> = if gid.index < prog.globals.len() {
-            let pg = prog.globals[gid.index]
-            if pg.name != "<entry value>" && !pg.name.contains(".") {
-                .Some("${pg.ns}/${pg.name}")
-            } else {
-                .None
-            }
-        } else {
-            .None
-        }
-        if prog.protocols.get_view(gid) is .Some(methods) {
-            for mi in 0..methods.len() {
-                let pm = methods[mi]
-                let mkeys: Vec<str> = []
-                if pname_opt is .Some(pn) {
-                    mkeys.push(pn.clone())
-                }
-                if pm.global.index < prog.globals.len() {
-                    let mg = prog.globals[pm.global.index]
-                    if mg.name != "<entry value>" && !mg.name.contains(".") {
-                        mkeys.push("${mg.ns}/${mg.name}")
-                    }
-                }
-                if !mkeys.is_empty() {
-                    out.insert(pm.key.clone(), move mkeys)
-                }
-            }
-        }
+        index_proto_entry(prog, gids[i], mut out)
     }
     out
+}
+
+priv fn MacroHost.ensure_proto_key_map(mut mh: MacroHost, prog: light_cljs.ir.Program) {
+    let plen = prog.protocols.len()
+    let glen = prog.globals.len()
+    if plen < mh.proto_key_map_watermark || glen < mh.proto_key_map_globals_wm {
+        mh.proto_key_map_cache.clear()
+        mh.proto_key_map_watermark = 0
+        mh.proto_key_map_globals_wm = 0
+    }
+    if plen == mh.proto_key_map_watermark {
+        mh.proto_key_map_globals_wm = glen
+        return
+    }
+    let gids = prog.protocols.keys_view()
+    for i in mh.proto_key_map_watermark..gids.len() {
+        index_proto_entry(prog, gids[i], mut mh.proto_key_map_cache)
+    }
+    mh.proto_key_map_watermark = gids.len()
+    mh.proto_key_map_globals_wm = glen
 }
 
 priv fn push_unique_str(mut dst: Vec<str>, s: str) {
@@ -796,8 +938,40 @@ priv struct TopLevelFormInfo {
     names: Vec<str>
     kinds: Vec<(str, str)>
     trigger_keys: Vec<str>
+    required_js_globals: Vec<str>
     once: bool
     has_side_effect: bool
+}
+
+priv fn is_standard_js_global(name: str) -> bool {
+    match name {
+        "Object" | "Array" | "String" | "Number" | "Boolean" | "Function"
+        | "Symbol" | "BigInt" | "Map" | "Set" | "WeakMap" | "WeakSet"
+        | "Date" | "RegExp" | "Error" | "TypeError" | "RangeError"
+        | "SyntaxError" | "ReferenceError" | "URIError" | "EvalError"
+        | "Promise" | "Proxy" | "Reflect" | "ArrayBuffer" | "DataView"
+        | "Int8Array" | "Uint8Array" | "Uint8ClampedArray" | "Int16Array"
+        | "Uint16Array" | "Int32Array" | "Uint32Array" | "Float32Array"
+        | "Float64Array" | "BigInt64Array" | "BigUint64Array"
+        | "Math" | "JSON" | "console" | "globalThis" => true
+        _ => false
+    }
+}
+
+priv fn guard_unit_js_globals(unit: str, reqs: [str]) -> str {
+    if reqs.is_empty() { return unit.clone() }
+    let b = std.bytes.Bytes.new()
+    b.push_str("(__lightInteractiveRuntime) => { if (")
+    for i in 0..reqs.len() {
+        if i > 0 { b.push_str(" || ") }
+        b.push_str("typeof globalThis[")
+        light_cljs.source_map.json_string_into(mut b, reqs[i])
+        b.push_str("] === 'undefined'")
+    }
+    b.push_str(") return null; return (")
+    b.push_str(unit)
+    b.push_str(")(__lightInteractiveRuntime); }")
+    b.to_str() ?? unit.clone()
 }
 
 priv fn push_overlay_expr(mut stack: Vec<u64>, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId, base_exprs: u64) {
@@ -823,6 +997,7 @@ priv fn collect_top_level_form_info_with_base(
         names: []
         kinds: []
         trigger_keys: []
+        required_js_globals: []
         once: false
         has_side_effect: side_effect_exprs.contains(ei)
     }
@@ -960,6 +1135,14 @@ priv fn collect_top_level_form_info_with_base(
                                 }
                             }
                         }
+                        .JsGlobal(jgid) => {
+                            if jgid.index < prog.js_globals.len() && !prog.js_globals[jgid.index].path.is_empty() {
+                                let root_js = prog.js_globals[jgid.index].path[0]
+                                if !is_standard_js_global(root_js) {
+                                    push_unique_str(mut info.required_js_globals, root_js)
+                                }
+                            }
+                        }
                         _ => ()
                     }
                 }
@@ -1045,6 +1228,25 @@ priv fn collect_top_level_form_info(
     collect_top_level_form_info_with_base(prog, ei, fallback_ns, proto_key_map, side_effect_exprs, 0, 0)
 }
 
+pub fn MacroHost.collect_bundle_names_and_triggers_overlay(
+    mut mh: MacroHost
+    prog: light_cljs.ir.Program
+    ei: u64
+    fallback_ns: str
+    base_exprs: u64
+    base_globals: u64
+) -> (Vec<str>, Vec<str>, bool) {
+    let empty_se: Set<u64> = Set.new()
+    if base_exprs > 0 || base_globals > 0 {
+        let pkm: Map<str, Vec<str>> = if prog.protocols.is_empty() { Map.new() } else { build_proto_key_map(prog) }
+        let info = collect_top_level_form_info_with_base(prog, ei, fallback_ns, pkm, empty_se, base_exprs, base_globals)
+        return (move info.names, move info.trigger_keys, info.has_side_effect)
+    }
+    mh.ensure_proto_key_map(prog)
+    let info = collect_top_level_form_info_with_base(prog, ei, fallback_ns, mh.proto_key_map_cache, empty_se, base_exprs, base_globals)
+    (move info.names, move info.trigger_keys, info.has_side_effect)
+}
+
 pub fn collect_bundle_names_and_triggers_overlay(
     prog: light_cljs.ir.Program
     ei: u64
@@ -1052,7 +1254,7 @@ pub fn collect_bundle_names_and_triggers_overlay(
     base_exprs: u64
     base_globals: u64
 ) -> (Vec<str>, Vec<str>, bool) {
-    let pkm = build_proto_key_map(prog)
+    let pkm: Map<str, Vec<str>> = if prog.protocols.is_empty() { Map.new() } else { build_proto_key_map(prog) }
     let empty_se: Set<u64> = Set.new()
     let info = collect_top_level_form_info_with_base(prog, ei, fallback_ns, pkm, empty_se, base_exprs, base_globals)
     (move info.names, move info.trigger_keys, info.has_side_effect)
@@ -1067,15 +1269,81 @@ pub fn collect_bundle_names_and_triggers(
 }
 
 pub fn MacroHost.record_ns_requires(mut mh: MacroHost, ns: str, reqs: [str]) {
-    if ns.is_empty() { return }
+    if ns.is_empty() || reqs.is_empty() { return }
+    let need_update = false
+    match mh.ns_requires_map.get_view(ns) {
+        .Some(existing) => {
+            if existing.len() == reqs.len() {
+                let exact = for i in 0..reqs.len() {
+                    if existing[i] != reqs[i] { break false }
+                } else { true }
+                if exact { return }
+            }
+            if existing.len() <= 16 {
+                for i in 0..reqs.len() {
+                    let r = reqs[i]
+                    let found = for j in 0..existing.len() {
+                        if existing[j] == r { break true }
+                    } else { false }
+                    if !found {
+                        need_update = true
+                        break
+                    }
+                }
+            } else {
+                let es: Set<str> = Set.new()
+                for j in 0..existing.len() { let _ = es.insert(existing[j].clone()) }
+                for i in 0..reqs.len() {
+                    if !es.contains(reqs[i]) {
+                        need_update = true
+                        break
+                    }
+                }
+            }
+            if !need_update { return }
+        }
+        .None => {
+            let list: Vec<str> = Vec.with_capacity(reqs.len())
+            if reqs.len() <= 16 {
+                for i in 0..reqs.len() {
+                    push_unique_str(mut list, reqs[i].clone())
+                }
+            } else {
+                let seen: Set<str> = Set.new()
+                for i in 0..reqs.len() {
+                    if seen.insert(reqs[i].clone()) {
+                        list.push(reqs[i].clone())
+                    }
+                }
+            }
+            mh.ns_requires_map.insert(ns.clone(), move list)
+            mh.dirty_req_ns.push(ns.clone())
+            if mh.uses_ns_reg { mh.ns_reg_dirty_ns.push(ns.clone()) }
+            mh.ns_requires_version += 1
+            return
+        }
+    }
     let list: Vec<str> = match mh.ns_requires_map.remove(ns) {
         .Some(v) => move v
         .None => []
     }
-    for i in 0..reqs.len() {
-        push_unique_str(mut list, reqs[i].clone())
+    if list.len() + reqs.len() <= 16 {
+        for i in 0..reqs.len() {
+            push_unique_str(mut list, reqs[i].clone())
+        }
+    } else {
+        let seen: Set<str> = Set.new()
+        for j in 0..list.len() { let _ = seen.insert(list[j].clone()) }
+        for i in 0..reqs.len() {
+            if seen.insert(reqs[i].clone()) {
+                list.push(reqs[i].clone())
+            }
+        }
     }
     mh.ns_requires_map.insert(ns.clone(), move list)
+    mh.dirty_req_ns.push(ns.clone())
+    if mh.uses_ns_reg { mh.ns_reg_dirty_ns.push(ns.clone()) }
+    mh.ns_requires_version += 1
 }
 
 pub fn MacroHost.record_top_level_expr(mut mh: MacroHost, ns: str, ei: u64) {
@@ -1149,7 +1417,11 @@ pub fn MacroHost.mark_deferred_triggered_side_effect(
 }
 
 pub fn MacroHost.mark_ns_promoted(mut mh: MacroHost, ns: str) -> bool {
-    mh.promoted_macro_ns.insert(ns.clone())
+    let added = mh.promoted_macro_ns.insert(ns.clone())
+    if added {
+        mh.recheck_undrained_ns.push(ns.clone())
+    }
+    added
 }
 
 pub fn MacroHost.mark_deferred_def(
@@ -1399,7 +1671,7 @@ pub fn MacroHost.queue_program_defs(
     manifest: light_cljs.runtime_manifest.RuntimeManifest
     tr: light_cljs.terse.TerseRuntime
 ) {
-    let pkm = build_proto_key_map(prog)
+    mh.ensure_proto_key_map(prog)
     let work: Vec<(str, u64)> = []
     let ne_keys = prog.namespace_entries.keys_view()
     if !ne_keys.is_empty() {
@@ -1433,30 +1705,47 @@ pub fn MacroHost.queue_program_defs(
             }
         }
         if is_expr_undrained(prog, cur_ei, mh.deferred_placeholders) { continue }
-        let info = collect_top_level_form_info(prog, cur_ei, cur_ns, pkm, mh.side_effect_exprs)
+        let info = collect_top_level_form_info(prog, cur_ei, cur_ns, mh.proto_key_map_cache, mh.side_effect_exprs)
         if !info.names.is_empty() {
             let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: cur_ei })
             mh.note_unit_ns_reg(unit)
-            let wrapped = if !info.trigger_keys.is_empty() {
-                wrap_eval_unit_lazy_with_triggers(info.ns, info.names.view_of(), info.trigger_keys.view_of(), unit, info.once)
-            } else {
-                wrap_eval_unit_lazy(info.ns, info.names.view_of(), unit, info.once)
-            }
-            mh.pending_units.push((move wrapped, false))
+            mh.pending_delta_ops.push((.DefineLazy {
+                ns: info.ns.clone()
+                names: move info.names
+                triggers: move info.trigger_keys
+                unit_js: move unit
+                once: info.once
+            }, false))
         } else if info.has_side_effect {
-            let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: cur_ei })
+            let raw_unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: cur_ei })
+            let unit = guard_unit_js_globals(raw_unit, info.required_js_globals.view_of())
             mh.note_unit_ns_reg(unit)
-            let wrapped = if !info.trigger_keys.is_empty() {
-                wrap_eval_unit_trigger(info.trigger_keys.view_of(), unit)
+            if !info.trigger_keys.is_empty() {
+                mh.pending_delta_ops.push((.AddTrigger {
+                    triggers: move info.trigger_keys
+                    unit_js: move unit
+                }, false))
             } else {
-                wrap_eval_unit_ns_side_effect(info.ns, unit)
+                mh.pending_delta_ops.push((.AddNsSideEffect {
+                    ns: info.ns.clone()
+                    unit_js: move unit
+                }, false))
             }
-            mh.pending_units.push((move wrapped, false))
         }
     }
 }
 
 priv fn MacroHost.flush_pending_units_io(mut mh: MacroHost) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+    if !mh.pending_delta_ops.is_empty() {
+        mh.ensure_handles()
+        let ops = std.mem.replace(mut mh.pending_delta_ops, [])
+        for i in 0..ops.len() {
+            mh.apply_helper_op_io(ops[i].0)?
+            if !ops[i].1 && mh.record_deltas {
+                mh.delta_log.push(clone_delta_op(ops[i].0))
+            }
+        }
+    }
     if mh.pending_units.is_empty() {
         return .Ok(())
     }
@@ -1494,7 +1783,10 @@ pub fn MacroHost.is_macro_dep_ns(mh: MacroHost, ns: str) -> bool {
 }
 
 pub fn MacroHost.add_macro_dep_ns(mut mh: MacroHost, ns: str) {
-    let _ = mh.macro_dep_ns.insert(ns.clone())
+    if mh.macro_dep_ns.insert(ns.clone()) {
+        mh.dirty_dep_ns.push(ns.clone())
+        mh.recheck_undrained_ns.push(ns.clone())
+    }
 }
 
 pub fn MacroHost.clone_macro_dep_ns(mh: MacroHost) -> Set<str> {
@@ -1557,15 +1849,18 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r" = Object.create(null); ")
     bridge_b.push_str(r"const mh = { roots: ")
     bridge_b.push_str(light_cljs.emitter.APPLICATION_ROOTS)
-    bridge_b.push_str(r", nsSideEffects: Object.create(null), nsSideEffectsDone: Object.create(null), triggers: Object.create(null), dirtyTriggerKeys: [], forcedKeys: Object.create(null), neededDef: null, macros: Object.create(null), dataReaders: Object.create(null), defaultDataReader: null, initDepth: 0, readerMode: false, configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), literals: new Map(), envBase: null, emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return') }; ")
+    bridge_b.push_str(r", nsSideEffects: Object.create(null), nsSideEffectsDone: Object.create(null), pendingNsSeCount: 0, triggers: Object.create(null), dirtyTriggerKeys: [], forcedKeys: Object.create(null), neededDef: null, macros: Object.create(null), dataReaders: Object.create(null), defaultDataReader: null, initDepth: 0, readerMode: false, configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), literals: new Map(), envBase: null, emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return') }; ")
     bridge_b.push_str(r"mh.runSrc = function(s) { return (0, eval)('(' + s + ')')(globalThis.__lightRt); }; ")
     bridge_b.push_str(r"mh.retryDirtyTriggers = function() { if (mh.dirtyTriggerKeys.length === 0) return; const ks = mh.dirtyTriggerKeys.slice(); mh.dirtyTriggerKeys.length = 0; for (let i = 0; i < ks.length; i++) mh.runTriggers(ks[i]); }; ")
-    bridge_b.push_str(r"mh.runNsSideEffects = function(ns) { if (!ns || mh.nsSideEffectsDone[ns]) return; const list = mh.nsSideEffects[ns]; if (!list || list.length === 0) return; mh.nsSideEffectsDone[ns] = true; for (let i = 0; i < list.length; i++) { const e = list[i]; if (e.done) continue; e.done = true; try { e.fn(); } catch (err) { if (mh.neededDef !== null) { e.done = false; mh.nsSideEffectsDone[ns] = false; } throw err; } } }; ")
-    bridge_b.push_str(r"mh.addNsSideEffect = function(ns, fn) { let list = mh.nsSideEffects[ns]; if (!list) { list = []; mh.nsSideEffects[ns] = list; } const _f = typeof fn === 'string' ? (() => { mh.initDepth++; try { mh.runSrc(fn); } finally { mh.initDepth--; } }) : fn; list.push({ fn: _f, done: false }); mh.nsSideEffectsDone[ns] = false; }; ")
+    bridge_b.push_str(r"mh.runNsSideEffects = function(ns) { if (!ns || mh.nsSideEffectsDone[ns]) return; const list = mh.nsSideEffects[ns]; if (!list || list.length === 0) return; mh.nsSideEffectsDone[ns] = true; mh.pendingNsSeCount--; for (let i = 0; i < list.length; i++) { const e = list[i]; if (e.done) continue; e.done = true; try { e.fn(); } catch (err) { if (mh.neededDef !== null) { e.done = false; if (mh.nsSideEffectsDone[ns] !== false) { mh.nsSideEffectsDone[ns] = false; mh.pendingNsSeCount++; } } throw err; } } }; ")
+    bridge_b.push_str(r"mh.addNsSideEffect = function(ns, fn) { let list = mh.nsSideEffects[ns]; if (!list) { list = []; mh.nsSideEffects[ns] = list; } const _f = typeof fn === 'string' ? (() => { mh.initDepth++; try { mh.runSrc(fn); } finally { mh.initDepth--; } }) : fn; list.push({ fn: _f, done: false }); if (mh.nsSideEffectsDone[ns] !== false) { mh.nsSideEffectsDone[ns] = false; mh.pendingNsSeCount++; } }; ")
     bridge_b.push_str(r"mh.runTriggers = function(key) { const list = mh.triggers[key]; if (!list || list.length === 0) return; for (let i = 0; i < list.length; i++) { const e = list[i]; if (e.done) continue; e.done = true; try { e.fn(); } catch (err) { if (mh.neededDef !== null) { e.done = false; if (mh.dirtyTriggerKeys.indexOf(key) < 0) mh.dirtyTriggerKeys.push(key); } throw err; } } }; ")
     bridge_b.push_str(r"mh.addTrigger = function(key, fn) { let list = mh.triggers[key]; if (!list) { list = []; mh.triggers[key] = list; } const _f = typeof fn === 'string' ? (() => { mh.initDepth++; try { mh.runSrc(fn); } finally { mh.initDepth--; } }) : fn; list.push({ fn: _f, done: false }); if (mh.forcedKeys[key] && mh.dirtyTriggerKeys.indexOf(key) < 0) mh.dirtyTriggerKeys.push(key); }; ")
     bridge_b.push_str(r"mh.defineLazy = function(ns, names, fn, once) { const roots = mh.roots; let ran = false; const active = []; for (let i = 0; i < names.length; i++) { const n = names[i]; if (once && Object.prototype.hasOwnProperty.call(roots, n)) { const desc = Object.getOwnPropertyDescriptor(roots, n); if (desc && !desc.get) continue; } active.push(n); } if (active.length === 0) return; const _run = typeof fn === 'string' ? (() => mh.runSrc(fn)) : fn; const install = function(n) { Object.defineProperty(roots, n, { configurable: true, enumerable: true, get: function() { force(); return roots[n]; }, set: function(v) { Object.defineProperty(roots, n, { value: v, writable: true, configurable: true, enumerable: true }); mh.forcedKeys[n] = true; mh.runTriggers(n); } }); }; const force = function() { if (ran) return; ran = true; const pf = new Array(active.length); for (let i = 0; i < active.length; i++) { const n = active[i]; pf[i] = !!mh.forcedKeys[n]; mh.forcedKeys[n] = true; delete roots[n]; } try { mh.initDepth++; try { _run(); } finally { mh.initDepth--; } } catch (err) { if (mh.neededDef !== null) { ran = false; for (let i = 0; i < active.length; i++) { const n = active[i]; if (!pf[i]) delete mh.forcedKeys[n]; install(n); } } throw err; } if (ns) mh.runNsSideEffects(ns); for (let i = 0; i < active.length; i++) mh.runTriggers(active[i]); }; for (let i = 0; i < active.length; i++) install(active[i]); }; ")
+    bridge_b.push_str(r"mh.defineLazyWithTriggers = function(ns, names, triggers, src, once) { mh.defineLazy(ns, names, src, once); const first = names[0]; for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], () => mh.roots[first]); }; ")
     bridge_b.push_str(r"mh.defineDemand = function(key) { const roots = mh.roots; Object.defineProperty(roots, key, { configurable: true, enumerable: true, get: function() { mh.neededDef = key; throw { __lightNeedDef: key }; }, set: function(v) { Object.defineProperty(roots, key, { value: v, writable: true, configurable: true, enumerable: true }); mh.forcedKeys[key] = true; mh.runTriggers(key); } }); }; ")
+    bridge_b.push_str(r"mh.defineDemandWithTriggers = function(key, triggers) { mh.defineDemand(key); for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], () => mh.roots[key]); }; ")
+    bridge_b.push_str(r"mh.addTriggerSrc = function(triggers, src) { let _done = false; const _fn = () => { if (_done) return; _done = true; mh.initDepth++; try { mh.runSrc(src); } catch (_e) { if (mh.neededDef !== null) _done = false; throw _e; } finally { mh.initDepth--; } }; for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], _fn); }; ")
     bridge_b.push_str(r"mh.mapFrom = function(a) { const n = a.length, o = new Array(n); for (let i = 0; i < n; i++) o[i] = mh.fromDesc(a[i]); return o; }; ")
     bridge_b.push_str(r"mh.mapFromInPlace = function(a) { for (let i = 0, n = a.length; i < n; i++) a[i] = mh.fromDesc(a[i]); return a; }; ")
     bridge_b.push_str(r"mh.mapTo = function(a, d) { const n = a.length, o = new Array(n); for (let i = 0; i < n; i++) o[i] = mh.toDesc(a[i], d); return o; }; ")
@@ -1595,8 +1890,8 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"const tv = typeof v; ")
     bridge_b.push_str(r"if (tv === 'boolean' || tv === 'number' || tv === 'string') return v; ")
     bridge_b.push_str(r"const oid = (tv === 'object' && mh.ids.size > 0) ? mh.ids.get(v) : undefined; ")
-    bridge_b.push_str(r"if (v instanceof RegExp) return oid !== undefined ? [11, v.source, oid] : [11, v.source]; ")
     bridge_b.push_str(r"const k = v.cljs$$lang$$kind$$$$LKEY; ")
+    bridge_b.push_str(r"if (k === undefined && v instanceof RegExp) return oid !== undefined ? [11, v.source, oid] : [11, v.source]; ")
     bridge_b.push_str(r"if (k === 20 && v.fqn$$LKEY !== undefined) return oid !== undefined ? [5, v.ns$$LKEY, v.name$$LKEY, oid] : [5, v.ns$$LKEY, v.name$$LKEY]; ")
     bridge_b.push_str(r"if (k === 21 && v.str$$LKEY !== undefined) { let inner = [4, v.ns$$LKEY, v.name$$LKEY]; const m = v.meta$$LKEY; if (m != null) inner = [10, mh.toDesc(m, depth + 1), inner]; if (oid !== undefined) inner.push(oid); return inner; } ")
     bridge_b.push_str(r"if (k === 13 && v.cell$$LKEY === 'list') { let inner = [6, []]; const m = v.meta$$LKEY; if (m != null) inner = [10, mh.toDesc(m, depth + 1), inner]; if (oid !== undefined) inner.push(oid); return inner; } ")
@@ -1621,15 +1916,15 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"const nsMap = r.mapFromArray([mh.kwName, r.symbol(null, nsName), mh.kwReqs, r.mapFromArray(reqPairs)]); ")
     bridge_b.push_str(r"const refN = (refersFlat.length / 3) | 0; const refVecs = new Array(refN); for (let i = 0; i < refN; i++) { const o = i * 3; refVecs[i] = r.vectorFromArray([refersFlat[o], refersFlat[o + 1], refersFlat[o + 2]]); } ")
     bridge_b.push_str(r"const rctxMap = r.mapFromArray([mh.kwRefers, r.vectorFromArray(refVecs), mh.kwExcl, r.vectorFromArray(excludesArr)]); ")
-    bridge_b.push_str(r"mh.envBase = { ns: nsMap, nsName: nsName, file: fileStr, rctx: rctxMap }; return null; }; ")
+    bridge_b.push_str(r"mh.envBase = { ns: nsMap, nsName: nsName, nsObj: nsName ? r.core.createNs(r.symbol(null, nsName)) : null, file: fileStr, rctx: rctxMap }; return null; }; ")
+    bridge_b.push_str(r"mh.syncReaderNs = function(ns, aliasFlat, referFlat, excludes, bindings, added) { if (added) { r.core.registerReaderNamespace(ns, { bindings: bindings }, true); return null; } const existing = r.core.findNs(r.symbol(null, ns)); const prevB = (existing && existing.readerContext) ? existing.readerContext.bindings : null; const merged = prevB ? Array.from(prevB).concat(bindings) : bindings; const aliases = new Array((aliasFlat.length / 2) | 0); for (let i = 0; i < aliases.length; i++) aliases[i] = [aliasFlat[i * 2], aliasFlat[i * 2 + 1]]; const refers = new Array((referFlat.length / 3) | 0); for (let i = 0; i < refers.length; i++) refers[i] = [referFlat[i * 3], referFlat[i * 3 + 1], referFlat[i * 3 + 2]]; r.core.registerReaderNamespace(ns, { aliases: aliases, refers: refers, excludes: excludes, bindings: merged }, false); return null; }; ")
     bridge_b.push_str(r"mh.invokeFast = function(key, formDesc, localsArr, ctxTag, line, col) { ")
     bridge_b.push_str(r"const f = mh.macros[key]; if (!f) throw new Error('missing macro: ' + key); ")
-    bridge_b.push_str(r"const _sl = key.indexOf('/'); const _mNs = _sl >= 0 ? key.slice(0, _sl) : ''; ")
     bridge_b.push_str(r"const eb = mh.envBase; const prevNs = r.core.currentNs; ")
-    bridge_b.push_str(r"mh.neededDef = null; mh.ids.clear(); mh.literals.clear(); ")
+    bridge_b.push_str(r"mh.neededDef = null; if (mh.ids.size > 0) mh.ids.clear(); if (mh.literals.size > 0) mh.literals.clear(); ")
     bridge_b.push_str(r"try { ")
-    bridge_b.push_str(r"if (eb && eb.nsName) r.core.currentNs = r.core.createNs(r.symbol(null, eb.nsName)); ")
-    bridge_b.push_str(r"mh.retryDirtyTriggers(); if (_mNs) mh.runNsSideEffects(_mNs); ")
+    bridge_b.push_str(r"if (eb && eb.nsObj) r.core.currentNs = eb.nsObj; ")
+    bridge_b.push_str(r"if (mh.dirtyTriggerKeys.length > 0) mh.retryDirtyTriggers(); if (mh.pendingNsSeCount > 0) { const _sl = key.indexOf('/'); if (_sl >= 0) mh.runNsSideEffects(key.slice(0, _sl)); } ")
     bridge_b.push_str(r"let localsMap = mh.emptyMap; ")
     bridge_b.push_str(r"if (localsArr !== null) { const ln = localsArr.length; const lp = new Array(ln * 2); for (let i = 0; i < ln; i++) { const sym = r.symbol(null, localsArr[i]); lp[i * 2] = sym; lp[i * 2 + 1] = r.mapFromArray([mh.kwName, sym]); } localsMap = r.mapFromArray(lp); } ")
     bridge_b.push_str(r"const ctxKw = ctxTag === 0 ? mh.kwExpr : (ctxTag === 1 ? mh.kwStmt : mh.kwRet); ")
@@ -1641,7 +1936,7 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"const out = f.apply(null, args); ")
     bridge_b.push_str(r"if (mh.neededDef !== null) throw { __lightNeedDef: mh.neededDef }; ")
     bridge_b.push_str(r"return mh.toDesc(out, 0); ")
-    bridge_b.push_str(r"} finally { r.core.currentNs = prevNs; mh.ids.clear(); mh.literals.clear(); } }; ")
+    bridge_b.push_str(r"} finally { r.core.currentNs = prevNs; if (mh.ids.size > 0) mh.ids.clear(); if (mh.literals.size > 0) mh.literals.clear(); } }; ")
     bridge_b.push_str(r"mh.invoke = function(key, formDesc, envDesc) { ")
     bridge_b.push_str(r"const f = mh.macros[key]; if (!f) throw new Error('missing macro: ' + key); ")
     bridge_b.push_str(r"const _sl = key.indexOf('/'); const _mNs = _sl >= 0 ? key.slice(0, _sl) : ''; ")
@@ -1667,10 +1962,11 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"const out = isDefault ? f(mh.fromDesc(tagSymDesc), val) : f(val); ")
     bridge_b.push_str(r"return mh.toDesc(out, 0); ")
     bridge_b.push_str(r"} finally { mh.readerMode = prev; mh.ids.clear(); mh.literals.clear(); } }; ")
-    bridge_b.push_str(r"mh.formatErr = function(e) { return (r.compilerExceptionMessage && r.compilerExceptionMessage(e)) || String(e); }; ")
+    bridge_b.push_str(r"mh.formatErr = function(e) { if (e instanceof Error) { const n = e.name || 'Error'; const m = e.message || ''; return m ? (n + ': ' + m) : n; } return (r.compilerExceptionMessage && r.compilerExceptionMessage(e)) || String(e); }; ")
     bridge_b.push_str(r"mh.coreJsObj = function(_form, _env) { const rawPairs = []; for (let i = 2; i + 1 < arguments.length; i += 2) rawPairs.push([arguments[i], arguments[i + 1]]); let pairs; if (rawPairs.length <= 8) { pairs = []; for (let i = 0; i < rawPairs.length; i++) { const p = rawPairs[i]; let found = -1; for (let j = 0; j < pairs.length; j++) { if (r.core.equal(pairs[j][0], p[0])) { found = j; break; } } if (found >= 0) pairs[found] = p; else pairs.push(p); } } else { let m = r.mapFromArray([]); for (let i = 0; i < rawPairs.length; i++) m = r.core.assoc(m, rawPairs[i][0], rawPairs[i][1]); pairs = r.inspect(m).entries; } const strings = [], symbols = [], expressions = []; for (let i = 0; i < pairs.length; i++) { const p = pairs[i], k = p[0]; if (typeof k === 'string') strings.push(p); else if (r.core.isSymbol(k)) symbols.push(p); else expressions.push(p); } const bound = expressions.map(p => [r.core.gensym('key'), p[0], p[1]]); const obj = r.core.gensym('object'); const bindings = []; for (let i = 0; i < bound.length; i++) { bindings.push(bound[i][0]); bindings.push(bound[i][1]); } const tmpl = '({' + strings.map(() => '~{}:~{}').join(',') + '})'; const jsArgs = [r.symbol(null, 'js*'), tmpl]; for (let i = 0; i < strings.length; i++) { jsArgs.push(strings[i][0]); jsArgs.push(strings[i][1]); } bindings.push(obj); bindings.push(r.listFromArray(jsArgs)); const body = []; for (let i = 0; i < symbols.length; i++) body.push(r.listFromArray([r.symbol('cljs.core', 'unchecked-set'), obj, symbols[i][0], symbols[i][1]])); for (let i = 0; i < bound.length; i++) body.push(r.listFromArray([r.symbol('cljs.core', 'unchecked-set'), obj, bound[i][0], bound[i][2]])); body.push(obj); return r.listFromArray([r.symbol('cljs.core', 'let'), r.vectorFromArray(bindings)].concat(body)); }; ")
     bridge_b.push_str(r"mh.macros['cljs.core/js-obj'] = mh.coreJsObj; ")
     bridge_b.push_str(r"globalThis.__lightMacroHost = mh; ")
+    bridge_b.push_str(r"if (typeof globalThis.lightCljsPackages === 'undefined') { const _pkgStub = () => { const _t = function lightCljsPackageStub() {}; return new Proxy(_t, { get: (t, p) => { if (p === 'prototype') return t.prototype; if (p === Symbol.toPrimitive || p === 'toString' || p === 'valueOf') return () => '[light-cljs compile-time package stub]'; if (typeof p === 'symbol') return undefined; return _pkgStub(); }, apply: () => _pkgStub(), construct: () => _pkgStub(), has: () => true }); }; globalThis.lightCljsPackages = new Proxy({}, { get: (t, p) => typeof p === 'symbol' ? undefined : _pkgStub(), has: () => true }); } ")
     bridge_b.push_str(r"globalThis.lightCljsBuild = (")
     bridge_b.push_str(light_cljs.build_services.BUILD_OBJECT)
     bridge_b.push_str(r")(req => __bbpHostCall(req), () => mh.readerMode ? 'r\u0000' : (mh.initDepth > 0 ? 'i\u0000' : 'e\u0000')); null;")
@@ -1711,7 +2007,31 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     .Ok(move vm)
 }
 
+priv fn configure_macro_gc(mut vm: bbp.vm.eval_core.SessionVm) {
+    vm.heap.gc_min_objs = 524288
+    vm.heap.gc_min_units = 4194304
+    vm.heap.gc_min_buf_bytes = 67108864
+    if vm.heap.gc_threshold < 524288 { vm.heap.gc_threshold = 524288 }
+    if vm.heap.gc_units_threshold < 4194304 { vm.heap.gc_units_threshold = 4194304 }
+    if vm.heap.gc_buf_bytes_threshold < 67108864 { vm.heap.gc_buf_bytes_threshold = 67108864 }
+}
+
+priv fn configure_worker_macro_gc(mut vm: bbp.vm.eval_core.SessionVm) {
+    vm.heap.gc_min_objs = 65536
+    vm.heap.gc_min_units = 524288
+    vm.heap.gc_min_buf_bytes = 16777216
+    let want_objs = vm.heap.objs.len() * 2
+    let want_strs = vm.heap.strings.len() * 2
+    let want_ent = if want_objs > want_strs { want_objs } else { want_strs }
+    let want_units = vm.heap.units.len() * 2
+    let want_bufs = vm.heap.gc_buf_bytes * 2
+    vm.heap.gc_threshold = if want_ent > 65536 { want_ent } else { 65536 }
+    vm.heap.gc_units_threshold = if want_units > 524288 { want_units } else { 524288 }
+    vm.heap.gc_buf_bytes_threshold = if want_bufs > 16777216 { want_bufs } else { 16777216 }
+}
+
 priv fn finalize_macro_host(move vm: bbp.vm.eval_core.SessionVm) -> MacroHost {
+    configure_macro_gc(mut vm)
     let mh = MacroHost.new()
     mh.vm = move vm
     mh.rebind_handles()
@@ -1736,6 +2056,7 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
         .None => boot_base_macro_vm()?
     }
     mh.vm = move vm
+    configure_macro_gc(mut mh.vm)
     mh.rebind_handles()
     let cfg_oid = mh.config_map_oid.to_u64()
     let ckeys = mh.config_entries.keys_view()
@@ -1814,6 +2135,7 @@ pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapsho
     mh.data_reader_version = 0
     mh.synced_defs.clear()
     mh.pending_units.clear()
+    mh.pending_delta_ops.clear()
     mh.pending_prog_kinds.clear()
     mh.delta_log.clear()
     mh.delta_compiled_up_to = 0
@@ -1826,13 +2148,33 @@ pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapsho
     mh.uses_ns_reg = false
     mh.synced_ns_reg_ns = 0
     mh.synced_ns_reg_globals = 0
+    mh.synced_ns_reg_rc = 0
+    mh.synced_ns_reg_macros = 0
+    mh.ns_reg_dirty_ns.clear()
     mh.cached_env_ns = ""
+    configure_macro_gc(mut mh.vm)
     mh.cached_env_sig = 0
     mh.has_macro_redef = false
     mh.macro_dep_ns_count = 0
     mh.macro_dep_rc_count = 0
     mh.macro_dep_req_count = 0
+    mh.macro_dep_req_ver = 0
     mh.macro_dep_ne_count = 0
+    mh.ns_requires_version = 0
+    mh.dirty_req_ns.clear()
+    mh.ns_index_map.clear()
+    mh.ns_index_watermark = 0
+    mh.ns_req_lens.clear()
+    mh.ns_req_edges_wm = 0
+    mh.ns_entry_eids_by_ns.clear()
+    mh.indexed_ne_count = 0
+    mh.scanned_ne_eids.clear()
+    mh.undrained_ne_watchers.clear()
+    mh.dirty_dep_ns.clear()
+    mh.newly_added_dep_ns.clear()
+    mh.proto_key_map_cache.clear()
+    mh.proto_key_map_watermark = 0
+    mh.proto_key_map_globals_wm = 0
     mh.synced_expr_cursor = 0
     mh.jit_loops = bbp.vm.numeric_loop.LoopCache.new()
     mh.deferred_placeholders.clear()
@@ -1848,9 +2190,15 @@ pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapsho
     mh.last_needed_def = .None
     mh.top_level_exprs.clear()
     mh.synced_top_cursor = 0
+    mh.ne_sync_cursor = 0
     mh.synced_ns_roots.clear()
     mh.synced_unit_eis.clear()
-    mh.pending_deferred_eis.clear()
+    mh.parked_ns_roots_by_ns.clear()
+    mh.parked_top_by_ns.clear()
+    mh.active_undrained_eis.clear()
+    mh.inspected_undrained_eis.clear()
+    mh.recheck_undrained_ns.clear()
+    mh.uses_classify_unparked = false
     mh.ns_requires_map.clear()
     mh.ns_global_deps_cache.clear()
     mh.emitted_unit_js.clear()
@@ -1881,18 +2229,41 @@ pub fn MacroHost.clear_worker_overlay_state(mut mh: MacroHost) {
     mh.deferred_placeholder_triggers.clear()
     mh.top_level_exprs.clear()
     mh.synced_top_cursor = 0
+    mh.ne_sync_cursor = 0
     mh.synced_ns_roots.clear()
     mh.synced_unit_eis.clear()
-    mh.pending_deferred_eis.clear()
+    mh.parked_ns_roots_by_ns.clear()
+    mh.parked_top_by_ns.clear()
+    mh.active_undrained_eis.clear()
+    mh.inspected_undrained_eis.clear()
+    mh.recheck_undrained_ns.clear()
+    mh.uses_classify_unparked = false
+    mh.ns_index_map.clear()
+    mh.ns_index_watermark = 0
+    mh.ns_req_lens.clear()
+    mh.ns_req_edges_wm = 0
+    mh.ns_entry_eids_by_ns.clear()
+    mh.indexed_ne_count = 0
+    mh.scanned_ne_eids.clear()
+    mh.undrained_ne_watchers.clear()
+    mh.proto_key_map_cache.clear()
+    mh.proto_key_map_watermark = 0
+    mh.proto_key_map_globals_wm = 0
 }
 
 pub fn MacroHost.reset_sync_cursor(mut mh: MacroHost) {
     mh.synced_expr_cursor = 0
     mh.jit_loops = bbp.vm.numeric_loop.LoopCache.new()
     mh.synced_top_cursor = 0
+    mh.ne_sync_cursor = 0
     mh.synced_ns_roots.clear()
     mh.synced_unit_eis.clear()
     mh.top_level_exprs.clear()
+    mh.parked_ns_roots_by_ns.clear()
+    mh.parked_top_by_ns.clear()
+    mh.active_undrained_eis.clear()
+    mh.inspected_undrained_eis.clear()
+    mh.uses_classify_unparked = false
 }
 
 priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
@@ -1906,8 +2277,8 @@ priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.F
 
 pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v14", rt_src, "bridge-v14")
-    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v14", key))
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v19", rt_src, "bridge-v19")
+    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v19", key))
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             if !bytes.is_empty() {
@@ -1933,8 +2304,8 @@ pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs {
 
 pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v14", rt_src, "bridge-v14")
-    if bbp.vm.runtime_cache.load_cached_image("mh-v14", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v19", rt_src, "bridge-v19")
+    if bbp.vm.runtime_cache.load_cached_image("mh-v19", key) is .Some(bytes) {
         if MacroHost.from_bbps_bytes(bytes) is .Ok(mh) {
             return .Ok(move mh)
         }
@@ -1943,7 +2314,7 @@ pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, st
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
         let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v7", key, img)
+        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v19", key, img)
     }
     .Ok(finalize_macro_host(move vm))
 }
@@ -2023,6 +2394,12 @@ pub fn MacroHost.fork_worker(mh: MacroHost) -> Result<MacroHost, str> {
     child.uses_ns_reg = mh.uses_ns_reg
     child.synced_ns_reg_ns = mh.synced_ns_reg_ns
     child.synced_ns_reg_globals = mh.synced_ns_reg_globals
+    child.synced_ns_reg_rc = mh.synced_ns_reg_rc
+    child.synced_ns_reg_macros = mh.synced_ns_reg_macros
+    for i in 0..mh.ns_reg_dirty_ns.len() {
+        child.ns_reg_dirty_ns.push(mh.ns_reg_dirty_ns[i].clone())
+    }
+    configure_worker_macro_gc(mut child.vm)
     child.cached_env_ns = mh.cached_env_ns.clone()
     child.cached_env_sig = mh.cached_env_sig
     child.has_macro_redef = mh.has_macro_redef
@@ -2041,6 +2418,9 @@ pub fn MacroHost.fork_worker(mh: MacroHost) -> Result<MacroHost, str> {
     for i in 0..mh.pending_units.len() {
         child.pending_units.push((mh.pending_units[i].0.clone(), mh.pending_units[i].1))
     }
+    for i in 0..mh.pending_delta_ops.len() {
+        child.pending_delta_ops.push((clone_delta_op(mh.pending_delta_ops[i].0), mh.pending_delta_ops[i].1))
+    }
     for i in 0..mh.pending_prog_kinds.len() {
         child.pending_prog_kinds.push((mh.pending_prog_kinds[i].0.clone(), mh.pending_prog_kinds[i].1.clone()))
     }
@@ -2054,9 +2434,12 @@ pub fn MacroHost.fork_worker(mh: MacroHost) -> Result<MacroHost, str> {
     child.macro_dep_ns_count = mh.macro_dep_ns_count
     child.macro_dep_rc_count = mh.macro_dep_rc_count
     child.macro_dep_req_count = mh.macro_dep_req_count
-    child.macro_dep_ne_count = mh.macro_dep_ne_count
+    child.macro_dep_req_ver = 0
+    child.macro_dep_ne_count = 0
+    child.ns_requires_version = 0
     child.synced_expr_cursor = mh.synced_expr_cursor
-    child.synced_top_cursor = mh.synced_top_cursor
+    child.synced_top_cursor = 0
+    child.ne_sync_cursor = 0
     let dp_keys = mh.deferred_placeholders.items_view()
     for i in 0..dp_keys.len() { let _ = child.deferred_placeholders.insert(dp_keys[i]) }
     let do_keys = mh.deferred_once_placeholders.items_view()
@@ -2488,15 +2871,25 @@ priv fn format_vm_err(mut mh: MacroHost, res: bbp.vm.eval_core.EvalResult, prefi
     "$prefix: ${res.fault}"
 }
 
-priv fn collect_expr_global_ns_deps(prog: light_cljs.ir.Program, root_ei: u64, own_ns: str) -> Vec<str> {
+priv fn collect_expr_global_ns_deps(
+    prog: light_cljs.ir.Program
+    root_ei: u64
+    own_ns: str
+    placeholders: Set<u64>
+) -> (Vec<str>, Vec<u64>) {
     let seen_ns: Set<str> = Set.new()
     let out: Vec<str> = []
-    if root_ei >= prog.exprs.len() { return move out }
+    let undrained: Vec<u64> = []
+    if root_ei >= prog.exprs.len() { return (move out, move undrained) }
     let stack: Vec<light_cljs.ir.ExprId> = [light_cljs.ir.ExprId { index: root_ei }]
     let gbuf: Vec<light_cljs.ir.GlobalId> = []
     while !stack.is_empty() {
         let cur = stack.pop() catch { std.NotFound { .. } => break }
         if cur.index >= prog.exprs.len() { continue }
+        if placeholders.contains(cur.index) && (prog.exprs[cur.index].kind is .Nil) {
+            undrained.push(cur.index)
+            continue
+        }
         gbuf.clear()
         light_cljs.ir.push_globals(prog.exprs[cur.index].kind, mut gbuf)
         for gi in 0..gbuf.len() {
@@ -2512,66 +2905,243 @@ priv fn collect_expr_global_ns_deps(prog: light_cljs.ir.Program, root_ei: u64, o
         }
         light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut stack)
     }
-    move out
+    (move out, move undrained)
 }
 
 priv fn MacroHost.recompute_macro_dep_ns(mut mh: MacroHost, prog: light_cljs.ir.Program) {
-    if mh.macro_dep_ns_count == mh.macros.len()
-        && mh.macro_dep_rc_count == prog.reader_contexts.len()
-        && mh.macro_dep_req_count == mh.ns_requires_map.len()
-        && mh.macro_dep_ne_count == prog.namespace_entries.len() {
+    let macros_len = mh.macros.len()
+    let rc_len = prog.reader_contexts.len()
+    let ne_len = prog.namespace_entries.len()
+    let ns_len = prog.namespaces.len()
+    let nr_len = prog.namespace_requires.len()
+    let total_req_edges: u64 = 0
+    for si in 0..nr_len {
+        total_req_edges += prog.namespace_requires[si].len()
+    }
+    if mh.macro_dep_ns_count == macros_len
+        && mh.macro_dep_rc_count == rc_len
+        && mh.macro_dep_req_ver == mh.ns_requires_version
+        && mh.indexed_ne_count == ne_len
+        && mh.ns_index_watermark == ns_len
+        && mh.ns_req_edges_wm == total_req_edges
+        && mh.dirty_dep_ns.is_empty()
+        && mh.dirty_req_ns.is_empty()
+        && mh.undrained_ne_watchers.is_empty() {
         return
     }
-    let ne_keys = prog.namespace_entries.keys_view()
-    for i in 0..ne_keys.len() {
-        let eid = ne_keys[i]
-        let ns_opt: Option<str> = match prog.namespace_entries.get_view(eid) {
-            .Some(s) => .Some(s.to_owned())
-            .None => .None
+    let full_reseed = false
+    if rc_len < mh.macro_dep_rc_count || ne_len < mh.indexed_ne_count || ns_len < mh.ns_index_watermark || total_req_edges < mh.ns_req_edges_wm {
+        mh.ns_index_map.clear()
+        mh.ns_index_watermark = 0
+        mh.ns_req_lens.clear()
+        mh.ns_req_edges_wm = 0
+        mh.ns_entry_eids_by_ns.clear()
+        mh.indexed_ne_count = 0
+        mh.scanned_ne_eids.clear()
+        mh.undrained_ne_watchers.clear()
+        mh.ns_global_deps_cache.clear()
+        mh.macro_dep_rc_count = 0
+        full_reseed = true
+    }
+    // 1. Incrementally index prog.namespaces -> slot index (O(1) lookups).
+    for si in mh.ns_index_watermark..ns_len {
+        let nm = prog.namespaces[si]
+        if !mh.ns_index_map.contains(nm) {
+            mh.ns_index_map.insert(nm.clone(), si)
         }
-        if ns_opt is .Some(ns) {
-            let deps = collect_expr_global_ns_deps(prog, eid.index, ns)
+    }
+    mh.ns_index_watermark = ns_len
+
+    let work: Vec<str> = []
+    let queued: Set<str> = Set.new()
+
+    // 1b. Track growth in prog.namespace_requires edges per namespace.
+    if total_req_edges != mh.ns_req_edges_wm || mh.ns_req_lens.len() < nr_len {
+        if mh.ns_req_lens.len() < nr_len {
+            mh.ns_req_lens.reserve(nr_len - mh.ns_req_lens.len())
+            while mh.ns_req_lens.len() < nr_len {
+                mh.ns_req_lens.push(0)
+            }
+        }
+        for si in 0..nr_len {
+            let cur_len = prog.namespace_requires[si].len()
+            if cur_len > mh.ns_req_lens[si] {
+                mh.ns_req_lens[si] = cur_len
+                if si < ns_len {
+                    let rns = prog.namespaces[si]
+                    if mh.macro_dep_ns.contains(rns) && queued.insert(rns.clone()) {
+                        work.push(rns.clone())
+                    }
+                }
+            }
+        }
+        mh.ns_req_edges_wm = total_req_edges
+    }
+
+    // 2. Incrementally index prog.namespace_entries by namespace (no IR walk yet).
+    if mh.indexed_ne_count < ne_len {
+        let ne_keys = prog.namespace_entries.keys_view()
+        for i in mh.indexed_ne_count..ne_keys.len() {
+            let eid = ne_keys[i]
+            if prog.namespace_entries.get_view(eid) is .Some(ns_v) {
+                let ns = ns_v.to_owned()
+                let list: Vec<u64> = match mh.ns_entry_eids_by_ns.remove(ns) {
+                    .Some(v) => move v
+                    .None => []
+                }
+                list.push(eid.index)
+                mh.ns_entry_eids_by_ns.insert(ns.clone(), move list)
+                if mh.macro_dep_ns.contains(ns) && queued.insert(ns.clone()) {
+                    work.push(move ns)
+                }
+            }
+        }
+        mh.indexed_ne_count = ne_keys.len()
+    }
+
+    // 3. Seed work queue from newly added macro namespaces, dirty deps, dirty requires, new reader contexts, and unblocked watchers.
+    if full_reseed {
+        let mkeys = mh.macros.items_view()
+        for i in 0..mkeys.len() {
+            let (mns, _) = split_macro_key(mkeys[i])
+            if mh.macro_dep_ns.insert(mns.clone()) {
+                mh.newly_added_dep_ns.push(mns.clone())
+            }
+            if queued.insert(mns.clone()) {
+                work.push(move mns)
+            }
+        }
+        let existing = mh.macro_dep_ns.items_view()
+        for i in 0..existing.len() {
+            let ens = existing[i]
+            if queued.insert(ens.clone()) {
+                work.push(ens.clone())
+            }
+        }
+    } else if macros_len != mh.macro_dep_ns_count {
+        let mkeys = mh.macros.items_view()
+        for i in 0..mkeys.len() {
+            let (mns, _) = split_macro_key(mkeys[i])
+            if mh.macro_dep_ns.insert(mns.clone()) {
+                mh.newly_added_dep_ns.push(mns.clone())
+                if queued.insert(mns.clone()) {
+                    work.push(move mns)
+                }
+            }
+        }
+    }
+    if !mh.dirty_dep_ns.is_empty() {
+        let dds = std.mem.replace(mut mh.dirty_dep_ns, [])
+        for i in 0..dds.len() {
+            let dns = dds[i]
+            mh.newly_added_dep_ns.push(dns.clone())
+            if queued.insert(dns.clone()) {
+                work.push(dns.clone())
+            }
+        }
+    }
+    if !mh.dirty_req_ns.is_empty() {
+        let drs = std.mem.replace(mut mh.dirty_req_ns, [])
+        for i in 0..drs.len() {
+            let rns = drs[i]
+            if mh.macro_dep_ns.contains(rns) && queued.insert(rns.clone()) {
+                work.push(rns.clone())
+            }
+        }
+    }
+    if mh.macro_dep_rc_count < rc_len {
+        let rc_keys = prog.reader_contexts.keys_view()
+        for i in mh.macro_dep_rc_count..rc_keys.len() {
+            let rns = rc_keys[i]
+            if mh.macro_dep_ns.contains(rns) && queued.insert(rns.clone()) {
+                work.push(rns.clone())
+            }
+        }
+    }
+    if !mh.undrained_ne_watchers.is_empty() {
+        let wkeys = mh.undrained_ne_watchers.keys_view()
+        let ready: Vec<u64> = []
+        for wi in 0..wkeys.len() {
+            let weid = wkeys[wi]
+            if mh.undrained_ne_watchers.get_view(weid) is .Some(entry) {
+                let phs = entry.1
+                let any_ready = for pi in 0..phs.len() {
+                    let p = phs[pi]
+                    if p < prog.exprs.len() && !(prog.exprs[p].kind is .Nil) {
+                        break true
+                    }
+                } else { false }
+                if any_ready {
+                    ready.push(weid)
+                }
+            }
+        }
+        for ri in 0..ready.len() {
+            if mh.undrained_ne_watchers.remove(ready[ri]) is .Some((wns, _)) {
+                if queued.insert(wns.clone()) {
+                    work.push(move wns)
+                }
+            }
+        }
+    }
+
+    mh.macro_dep_ns_count = macros_len
+    mh.macro_dep_rc_count = rc_len
+    mh.macro_dep_req_count = mh.ns_requires_map.len()
+    mh.macro_dep_req_ver = mh.ns_requires_version
+    mh.macro_dep_ne_count = ne_len
+
+    if work.is_empty() {
+        return
+    }
+
+    // 4. BFS over macro_dep_ns only; IR walks happen lazily only for popped macro-dep namespaces.
+    let wi: u64 = 0
+    while wi < work.len() {
+        let ns = work[wi].clone()
+        wi += 1
+        // Lazily scan unscanned namespace_entries belonging to `ns`.
+        let eids_to_scan: Vec<u64> = []
+        if mh.ns_entry_eids_by_ns.get_view(ns) is .Some(eids) {
+            for ei in 0..eids.len() {
+                let eid = eids[ei]
+                if !mh.scanned_ne_eids.contains(eid) && !mh.undrained_ne_watchers.contains(eid) {
+                    eids_to_scan.push(eid)
+                }
+            }
+        }
+        for ei in 0..eids_to_scan.len() {
+            let eid = eids_to_scan[ei]
+            let (deps, undrained) = collect_expr_global_ns_deps(prog, eid, ns, mh.deferred_placeholders)
             if !deps.is_empty() {
                 let prev: Vec<str> = match mh.ns_global_deps_cache.remove(ns) {
                     .Some(v) => move v
                     .None => []
                 }
                 for di in 0..deps.len() { push_unique_str(mut prev, deps[di].clone()) }
-                mh.ns_global_deps_cache.insert(move ns, move prev)
+                mh.ns_global_deps_cache.insert(ns.clone(), move prev)
+            }
+            if undrained.is_empty() {
+                let _ = mh.scanned_ne_eids.insert(eid)
+            } else {
+                mh.undrained_ne_watchers.insert(eid, (ns.clone(), move undrained))
             }
         }
-    }
-    let added = false
-    let work: Vec<str> = []
-    let mkeys = mh.macros.items_view()
-    for i in 0..mkeys.len() {
-        let (mns, _) = split_macro_key(mkeys[i])
-        if mh.macro_dep_ns.insert(mns.clone()) {
-            added = true
-            work.push(move mns)
-        }
-    }
-    let existing = mh.macro_dep_ns.items_view()
-    for i in 0..existing.len() {
-        work.push(existing[i].clone())
-    }
-    let wi: u64 = 0
-    while wi < work.len() {
-        let ns = work[wi].clone()
-        wi += 1
         if prog.reader_contexts.get_view(ns) is .Some(rc) {
             for ai in 0..rc.aliases.len() {
                 let target = rc.aliases[ai].1
                 if mh.macro_dep_ns.insert(target.clone()) {
-                    added = true
-                    work.push(target.clone())
+                    mh.newly_added_dep_ns.push(target.clone())
+                    mh.recheck_undrained_ns.push(target.clone())
+                    if queued.insert(target.clone()) { work.push(target.clone()) }
                 }
             }
             for ri in 0..rc.refers.len() {
                 let target = rc.refers[ri].1
                 if mh.macro_dep_ns.insert(target.clone()) {
-                    added = true
-                    work.push(target.clone())
+                    mh.newly_added_dep_ns.push(target.clone())
+                    mh.recheck_undrained_ns.push(target.clone())
+                    if queued.insert(target.clone()) { work.push(target.clone()) }
                 }
             }
             for mi in 0..rc.macros.len() {
@@ -2579,8 +3149,9 @@ priv fn MacroHost.recompute_macro_dep_ns(mut mh: MacroHost, prog: light_cljs.ir.
                 if mk.contains("/") {
                     let (mns, _) = split_macro_key(mk)
                     if mh.macro_dep_ns.insert(mns.clone()) {
-                        added = true
-                        work.push(move mns)
+                        mh.newly_added_dep_ns.push(mns.clone())
+                        mh.recheck_undrained_ns.push(mns.clone())
+                        if queued.insert(mns.clone()) { work.push(move mns) }
                     }
                 }
             }
@@ -2589,46 +3160,38 @@ priv fn MacroHost.recompute_macro_dep_ns(mut mh: MacroHost, prog: light_cljs.ir.
             for ri in 0..reqs.len() {
                 let target = reqs[ri]
                 if mh.macro_dep_ns.insert(target.clone()) {
-                    added = true
-                    work.push(target.clone())
+                    mh.newly_added_dep_ns.push(target.clone())
+                    mh.recheck_undrained_ns.push(target.clone())
+                    if queued.insert(target.clone()) { work.push(target.clone()) }
                 }
             }
         }
-        for si in 0..prog.namespaces.len() {
-            if prog.namespaces[si] == ns && si < prog.namespace_requires.len() {
+        if mh.ns_index_map.lookup(ns) is .Some(si) {
+            if si < prog.namespace_requires.len() {
                 let rids = prog.namespace_requires[si]
                 for ri in 0..rids.len() {
                     let tsi = rids[ri]
                     if tsi < prog.namespaces.len() {
                         let target = prog.namespaces[tsi]
                         if mh.macro_dep_ns.insert(target.clone()) {
-                            added = true
-                            work.push(target.clone())
+                            mh.newly_added_dep_ns.push(target.clone())
+                            mh.recheck_undrained_ns.push(target.clone())
+                            if queued.insert(target.clone()) { work.push(target.clone()) }
                         }
                     }
                 }
-                break
             }
         }
         if mh.ns_global_deps_cache.get_view(ns) is .Some(gdeps) {
             for gi in 0..gdeps.len() {
                 let target = gdeps[gi]
                 if mh.macro_dep_ns.insert(target.clone()) {
-                    added = true
-                    work.push(target.clone())
+                    mh.newly_added_dep_ns.push(target.clone())
+                    mh.recheck_undrained_ns.push(target.clone())
+                    if queued.insert(target.clone()) { work.push(target.clone()) }
                 }
             }
         }
-    }
-    mh.macro_dep_ns_count = mh.macros.len()
-    mh.macro_dep_rc_count = prog.reader_contexts.len()
-    mh.macro_dep_req_count = mh.ns_requires_map.len()
-    mh.macro_dep_ne_count = prog.namespace_entries.len()
-    if added {
-        mh.synced_expr_cursor = 0
-    mh.jit_loops = bbp.vm.numeric_loop.LoopCache.new()
-        mh.synced_top_cursor = 0
-        mh.synced_ns_roots.clear()
     }
 }
 
@@ -2637,33 +3200,149 @@ priv fn MacroHost.sync_ns_registration(
     prog: light_cljs.ir.Program
     manifest: light_cljs.runtime_manifest.RuntimeManifest
     booted_eval: bool
-) -> Result<(), str> {
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+    let _ = manifest
     if !mh.uses_ns_reg { return .Ok(()) }
-    if prog.namespaces.len() == mh.synced_ns_reg_ns && prog.globals.len() == mh.synced_ns_reg_globals {
+    let ns_len = prog.namespaces.len()
+    let g_len = prog.globals.len()
+    let rc_len = prog.reader_contexts.len()
+    let m_len = mh.macros.len()
+    if ns_len < mh.synced_ns_reg_ns || g_len < mh.synced_ns_reg_globals || rc_len < mh.synced_ns_reg_rc || m_len < mh.synced_ns_reg_macros {
+        mh.synced_ns_reg_ns = 0
+        mh.synced_ns_reg_globals = 0
+        mh.synced_ns_reg_rc = 0
+        mh.synced_ns_reg_macros = 0
+    }
+    if ns_len == mh.synced_ns_reg_ns && g_len == mh.synced_ns_reg_globals && rc_len == mh.synced_ns_reg_rc && m_len == mh.synced_ns_reg_macros && mh.ns_reg_dirty_ns.is_empty() {
         return .Ok(())
     }
-    let empty_reg: [str; 0] = []
-    let reg = light_cljs.emitter.emit_namespace_registration(prog, manifest, false, empty_reg)
-    if !reg.is_empty() {
-        let unit = "(__lightInteractiveRuntime) => { const rt = __lightInteractiveRuntime;\n${reg}return null; }"
-        if booted_eval {
-            mh.ensure_handles()
-            let res = mh.vm.eval_script("($unit)(globalThis.__lightRt); null;", MACRO_STEP_LIMIT)
-            if res.status != .Returned {
-                return .Err(format_vm_err(mut mh, res, "macro namespace sync fault"))
-            }
-            if mh.record_deltas {
-                mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
-            }
-        } else {
-            mh.pending_units.push((unit.clone(), true))
-            if mh.record_deltas {
-                mh.delta_log.push(.EvalUnit { unit_js: move unit, gsp: [] })
+    let ns_idx: Map<str, u64> = Map.new()
+    let b_keys: Vec<str> = []
+    let b_groups: Vec<Vec<str>> = []
+    for gi in mh.synced_ns_reg_globals..g_len {
+        let g = prog.globals[gi]
+        if !g.unbound {
+            match ns_idx.lookup(g.ns) {
+                .Some(idx) => b_groups[idx].push(g.name.clone())
+                .None => {
+                    let idx = b_groups.len()
+                    let list: Vec<str> = [g.name.clone()]
+                    b_groups.push(move list)
+                    b_keys.push(g.ns.clone())
+                    ns_idx.insert(g.ns.clone(), idx)
+                }
             }
         }
     }
-    mh.synced_ns_reg_ns = prog.namespaces.len()
-    mh.synced_ns_reg_globals = prog.globals.len()
+    let full_ns: Set<str> = Set.new()
+    let full_order: Vec<str> = []
+    for ni in mh.synced_ns_reg_ns..ns_len {
+        let nm = prog.namespaces[ni]
+        if full_ns.insert(nm.clone()) {
+            full_order.push(nm.clone())
+        }
+    }
+    if rc_len > mh.synced_ns_reg_rc {
+        let rc_keys = prog.reader_contexts.keys_view()
+        for ri in mh.synced_ns_reg_rc..rc_keys.len() {
+            let nm = rc_keys[ri]
+            if full_ns.insert(nm.clone()) {
+                full_order.push(nm.clone())
+            }
+        }
+    }
+    if m_len > mh.synced_ns_reg_macros {
+        let m_items = mh.macros.items_view()
+        for mi in mh.synced_ns_reg_macros..m_items.len() {
+            let mk = m_items[mi]
+            if mk.contains("/") {
+                let (mns, _) = split_macro_key(mk)
+                if full_ns.insert(mns.clone()) {
+                    full_order.push(move mns)
+                }
+            }
+        }
+    }
+    if !mh.ns_reg_dirty_ns.is_empty() {
+        let dirty = std.mem.take(mut mh.ns_reg_dirty_ns)
+        for di in 0..dirty.len() {
+            if full_ns.insert(dirty[di].clone()) {
+                full_order.push(dirty[di].clone())
+            }
+        }
+    }
+    for fi in 0..full_order.len() {
+        let nm = full_order[fi]
+        let aliases: Vec<str> = []
+        let refers: Vec<str> = []
+        let excludes: Vec<str> = []
+        let bindings: Vec<str> = match ns_idx.lookup(nm) {
+            .Some(idx) => std.mem.replace(mut b_groups[idx], [])
+            .None => []
+        }
+        if prog.reader_contexts.get_view(nm) is .Some(ctx) {
+            aliases.reserve(ctx.aliases.len() * 2)
+            for ai in 0..ctx.aliases.len() {
+                aliases.push(ctx.aliases[ai].0.clone())
+                aliases.push(ctx.aliases[ai].1.clone())
+            }
+            refers.reserve(ctx.refers.len() * 3)
+            for ri in 0..ctx.refers.len() {
+                refers.push(ctx.refers[ri].0.clone())
+                refers.push(ctx.refers[ri].1.clone())
+                refers.push(ctx.refers[ri].2.clone())
+            }
+            excludes.reserve(ctx.excludes.len())
+            for ei in 0..ctx.excludes.len() {
+                excludes.push(ctx.excludes[ei].clone())
+            }
+            bindings.reserve(ctx.macros.len())
+            for mi in 0..ctx.macros.len() {
+                bindings.push(ctx.macros[mi].clone())
+            }
+        }
+        let op = MacroDeltaOp.SyncReaderNs {
+            ns: nm.clone()
+            aliases: move aliases
+            refers: move refers
+            excludes: move excludes
+            bindings: move bindings
+            added: false
+        }
+        if booted_eval {
+            mh.apply_helper_op_io(op)?
+        } else {
+            mh.pending_delta_ops.push((clone_delta_op(op), true))
+        }
+        if mh.record_deltas {
+            mh.delta_log.push(move op)
+        }
+    }
+    for ki in 0..b_keys.len() {
+        if full_ns.contains(b_keys[ki]) { continue }
+        if b_groups[ki].is_empty() { continue }
+        let bindings = std.mem.replace(mut b_groups[ki], [])
+        let op = MacroDeltaOp.SyncReaderNs {
+            ns: b_keys[ki].clone()
+            aliases: []
+            refers: []
+            excludes: []
+            bindings: move bindings
+            added: true
+        }
+        if booted_eval {
+            mh.apply_helper_op_io(op)?
+        } else {
+            mh.pending_delta_ops.push((clone_delta_op(op), true))
+        }
+        if mh.record_deltas {
+            mh.delta_log.push(move op)
+        }
+    }
+    mh.synced_ns_reg_ns = ns_len
+    mh.synced_ns_reg_globals = g_len
+    mh.synced_ns_reg_rc = rc_len
+    mh.synced_ns_reg_macros = m_len
     .Ok(())
 }
 
@@ -3098,6 +3777,130 @@ priv fn MacroHost.scan_prog_kinds_metadata(mut mh: MacroHost, prog: light_cljs.i
     }
 }
 
+priv fn intern_str_arr(mut h: bbp.vm.eval_core.VmHeap, xs: [str]) -> bbp.vm.value.Value {
+    let elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        elems.push(h.intern_str(xs[i]))
+    }
+    push_arr(mut h, move elems)
+}
+
+priv fn MacroHost.apply_helper_op_io(
+    mut mh: MacroHost
+    op: MacroDeltaOp
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+    mh.ensure_handles()
+    match op {
+        .DefineLazy { ns, names, triggers, unit_js, once } => {
+            if triggers.is_empty() {
+                mh.vm.heap.gc_inhibit += 1
+                let ns_v = mh.vm.heap.intern_str(ns)
+                let names_v = intern_str_arr(mut mh.vm.heap, names.view_of())
+                let src_v = mh.vm.heap.intern_str(unit_js)
+                mh.vm.heap.gc_inhibit -= 1
+                let args: [bbp.vm.value.Value] = [ns_v, names_v, src_v, bbp.vm.value.boolean(once)]
+                let res = mh.call_fn_io(mh.define_lazy_fn, mh.mh_val, args)
+                if res.status != .Returned {
+                    return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+                }
+            } else {
+                mh.vm.heap.gc_inhibit += 1
+                let ns_v = mh.vm.heap.intern_str(ns)
+                let names_v = intern_str_arr(mut mh.vm.heap, names.view_of())
+                let trig_v = intern_str_arr(mut mh.vm.heap, triggers.view_of())
+                let src_v = mh.vm.heap.intern_str(unit_js)
+                mh.vm.heap.gc_inhibit -= 1
+                let args: [bbp.vm.value.Value] = [ns_v, names_v, trig_v, src_v, bbp.vm.value.boolean(once)]
+                let res = mh.call_fn_io(mh.define_lazy_triggers_fn, mh.mh_val, args)
+                if res.status != .Returned {
+                    return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+                }
+            }
+            .Ok(())
+        }
+        .DefineDemand { key, triggers } => {
+            if triggers.is_empty() {
+                mh.vm.heap.gc_inhibit += 1
+                let k_v = mh.vm.heap.intern_str(key)
+                mh.vm.heap.gc_inhibit -= 1
+                let args: [bbp.vm.value.Value] = [k_v]
+                let res = mh.call_fn_io(mh.define_demand_fn, mh.mh_val, args)
+                if res.status != .Returned {
+                    return .Err(format_vm_err(mut mh, res, "macro demand stub fault"))
+                }
+            } else {
+                mh.vm.heap.gc_inhibit += 1
+                let k_v = mh.vm.heap.intern_str(key)
+                let trig_v = intern_str_arr(mut mh.vm.heap, triggers.view_of())
+                mh.vm.heap.gc_inhibit -= 1
+                let args: [bbp.vm.value.Value] = [k_v, trig_v]
+                let res = mh.call_fn_io(mh.define_demand_triggers_fn, mh.mh_val, args)
+                if res.status != .Returned {
+                    return .Err(format_vm_err(mut mh, res, "macro side-effect demand stub fault"))
+                }
+            }
+            .Ok(())
+        }
+        .AddTrigger { triggers, unit_js } => {
+            mh.vm.heap.gc_inhibit += 1
+            let trig_v = intern_str_arr(mut mh.vm.heap, triggers.view_of())
+            let src_v = mh.vm.heap.intern_str(unit_js)
+            mh.vm.heap.gc_inhibit -= 1
+            let args: [bbp.vm.value.Value] = [trig_v, src_v]
+            let res = mh.call_fn_io(mh.add_trigger_src_fn, mh.mh_val, args)
+            if res.status != .Returned {
+                return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+            }
+            .Ok(())
+        }
+        .AddNsSideEffect { ns, unit_js } => {
+            mh.vm.heap.gc_inhibit += 1
+            let ns_v = mh.vm.heap.intern_str(ns)
+            let src_v = mh.vm.heap.intern_str(unit_js)
+            mh.vm.heap.gc_inhibit -= 1
+            let args: [bbp.vm.value.Value] = [ns_v, src_v]
+            let res = mh.call_fn_io(mh.add_ns_se_fn, mh.mh_val, args)
+            if res.status != .Returned {
+                return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+            }
+            .Ok(())
+        }
+        .SyncReaderNs { ns, aliases, refers, excludes, bindings, added } => {
+            mh.vm.heap.gc_inhibit += 1
+            let ns_v = mh.vm.heap.intern_str(ns)
+            let al_v = intern_str_arr(mut mh.vm.heap, aliases.view_of())
+            let ref_v = intern_str_arr(mut mh.vm.heap, refers.view_of())
+            let ex_v = intern_str_arr(mut mh.vm.heap, excludes.view_of())
+            let b_v = intern_str_arr(mut mh.vm.heap, bindings.view_of())
+            mh.vm.heap.gc_inhibit -= 1
+            let args: [bbp.vm.value.Value] = [ns_v, al_v, ref_v, ex_v, b_v, bbp.vm.value.boolean(added)]
+            let res = mh.call_fn_io(mh.sync_reader_ns_fn, mh.mh_val, args)
+            if res.status != .Returned {
+                return .Err(format_vm_err(mut mh, res, "macro namespace sync fault"))
+            }
+            .Ok(())
+        }
+        _ => .Ok(())
+    }
+}
+
+priv fn park_ei(mut map: Map<str, Vec<u64>>, ns: str, ei: u64) {
+    let list: Vec<u64> = match map.remove(ns) {
+        .Some(v) => move v
+        .None => []
+    }
+    list.push(ei)
+    map.insert(ns.clone(), move list)
+}
+
+priv fn unpark_ns(mut map: Map<str, Vec<u64>>, ns: str, mut dst: Vec<(str, u64)>) {
+    if map.remove(ns) is .Some(eis) {
+        for i in 0..eis.len() {
+            dst.push((ns.clone(), eis[i]))
+        }
+    }
+}
+
 priv fn MacroHost.sync_definitions_impl_io(
     mut mh: MacroHost
     prog: light_cljs.ir.Program
@@ -3120,9 +3923,61 @@ priv fn MacroHost.sync_definitions_impl_io(
     let .Some(terse) = mh.terse else { return .Err("macro host not booted") }
     if !prog.exprs.is_empty() {
         mh.recompute_macro_dep_ns(prog)
+        if prog.namespace_entries.len() < mh.ne_sync_cursor {
+            mh.ne_sync_cursor = 0
+            mh.synced_ns_roots.clear()
+            mh.synced_unit_eis.clear()
+            mh.parked_ns_roots_by_ns.clear()
+            mh.parked_top_by_ns.clear()
+            mh.active_undrained_eis.clear()
+            mh.inspected_undrained_eis.clear()
+        }
         let stack: Vec<(str, u64)> = []
-        let prev_pending = std.mem.replace(mut mh.pending_deferred_eis, [])
-        let has_structured = !prog.namespace_entries.is_empty() || !mh.top_level_exprs.is_empty() || !prev_pending.is_empty()
+        if mh.uses_classify && !mh.uses_classify_unparked {
+            let p1 = std.mem.replace(mut mh.parked_ns_roots_by_ns, Map.new())
+            let k1 = p1.keys_view()
+            for ki in 0..k1.len() {
+                let ns_s = k1[ki]
+                if p1.get_view(ns_s) is .Some(eis) {
+                    for ei in 0..eis.len() {
+                        let _ = mh.synced_ns_roots.insert(eis[ei])
+                        stack.push((ns_s.clone(), eis[ei]))
+                    }
+                }
+            }
+            let p2 = std.mem.replace(mut mh.parked_top_by_ns, Map.new())
+            let k2 = p2.keys_view()
+            for ki in 0..k2.len() {
+                let ns_s = k2[ki]
+                if p2.get_view(ns_s) is .Some(eis) {
+                    for ei in 0..eis.len() {
+                        stack.push((ns_s.clone(), eis[ei]))
+                    }
+                }
+            }
+            mh.uses_classify_unparked = true
+        }
+        if !mh.newly_added_dep_ns.is_empty() {
+            let newly = std.mem.replace(mut mh.newly_added_dep_ns, [])
+            for ni in 0..newly.len() {
+                let dns = newly[ni]
+                if mh.parked_ns_roots_by_ns.remove(dns) is .Some(eis) {
+                    for ei in 0..eis.len() {
+                        let _ = mh.synced_ns_roots.insert(eis[ei])
+                        stack.push((dns.clone(), eis[ei]))
+                    }
+                }
+                unpark_ns(mut mh.parked_top_by_ns, dns, mut stack)
+            }
+        }
+        let prev_active = std.mem.replace(mut mh.active_undrained_eis, [])
+        let next_active: Vec<(str, u64, u64)> = []
+        let recheck_set: Set<str> = Set.new()
+        if !mh.recheck_undrained_ns.is_empty() {
+            let rns = std.mem.replace(mut mh.recheck_undrained_ns, [])
+            for ri in 0..rns.len() { let _ = recheck_set.insert(rns[ri].clone()) }
+        }
+        let has_structured = !prog.namespace_entries.is_empty() || !mh.top_level_exprs.is_empty() || !prev_active.is_empty() || !stack.is_empty()
         if !has_structured {
             let root_is_do = prog.root.index < prog.exprs.len() && (prog.exprs[prog.root.index].kind is .Do(_))
             if root_is_do {
@@ -3131,282 +3986,304 @@ priv fn MacroHost.sync_definitions_impl_io(
                 mh.scan_prog_kinds_metadata(prog)
             }
         } else {
-            let ne_keys = prog.namespace_entries.keys_view()
-            for i in 0..ne_keys.len() {
-                let eid = ne_keys[i]
-                if mh.synced_ns_roots.contains(eid.index) { continue }
-                let ns_s: str = match prog.namespace_entries.get_view(eid) {
-                    .Some(s) => s.to_owned()
-                    .None => ""
+            if mh.ne_sync_cursor < prog.namespace_entries.len() {
+                let ne_keys = prog.namespace_entries.keys_view()
+                for i in mh.ne_sync_cursor..ne_keys.len() {
+                    let eid = ne_keys[i]
+                    if mh.synced_ns_roots.contains(eid.index) { continue }
+                    let ns_s: str = match prog.namespace_entries.get_view(eid) {
+                        .Some(s) => s.to_owned()
+                        .None => ""
+                    }
+                    let is_ch = eid.index < prog.exprs.len() && prog.exprs[eid.index].compile_half
+                    if mh.uses_classify || ns_s.is_empty() || is_ch || mh.macro_dep_ns.contains(ns_s) {
+                        let _ = mh.synced_ns_roots.insert(eid.index)
+                        stack.push((move ns_s, eid.index))
+                    } else {
+                        park_ei(mut mh.parked_ns_roots_by_ns, ns_s, eid.index)
+                    }
                 }
-                let _ = mh.synced_ns_roots.insert(eid.index)
-                stack.push((move ns_s, eid.index))
+                mh.ne_sync_cursor = ne_keys.len()
             }
             let tstart: u64 = if mh.synced_top_cursor <= mh.top_level_exprs.len() { mh.synced_top_cursor } else { 0 }
             for i in tstart..mh.top_level_exprs.len() {
-                stack.push((mh.top_level_exprs[i].0.clone(), mh.top_level_exprs[i].1))
+                let tns = mh.top_level_exprs[i].0
+                let tei = mh.top_level_exprs[i].1
+                let is_ch = tei < prog.exprs.len() && prog.exprs[tei].compile_half
+                if mh.uses_classify || tns.is_empty() || is_ch || mh.macro_dep_ns.contains(tns) {
+                    stack.push((tns.clone(), tei))
+                } else {
+                    park_ei(mut mh.parked_top_by_ns, tns, tei)
+                }
             }
             mh.synced_top_cursor = mh.top_level_exprs.len()
-            for i in 0..prev_pending.len() {
-                stack.push((prev_pending[i].0.clone(), prev_pending[i].1))
-            }
-        }
-        let next_pending: Vec<(str, u64)> = []
-        let pkm = build_proto_key_map(prog)
-        // Reverse so DFS pop preserves source order (and handle .Do flattening in-order).
-        let work: Vec<(str, u64)> = []
-        for i in 0..stack.len() {
-            let idx = stack.len() - 1 - i
-            work.push((stack[idx].0.clone(), stack[idx].1))
-        }
-        while !work.is_empty() {
-            let (cur_ns, cur_ei) = work.pop() catch { std.NotFound { .. } => break }
-            if cur_ei >= prog.exprs.len() { continue }
-            if mh.synced_unit_eis.contains(cur_ei) { continue }
-            let is_ch = prog.exprs[cur_ei].compile_half
-            if !mh.deferred_placeholders.contains(cur_ei) && !mh.side_effect_exprs.contains(cur_ei) {
-                match prog.exprs[cur_ei].kind {
-                    .Do(xs) => {
-                        for i in 0..xs.len() {
-                            work.push((cur_ns.clone(), xs[xs.len() - 1 - i].index))
-                        }
-                        continue
-                    }
-                    _ => ()
+            for i in 0..prev_active.len() {
+                let (uns, uei, ph_ei) = (prev_active[i].0.clone(), prev_active[i].1, prev_active[i].2)
+                if !recheck_set.is_empty() && (uns.is_empty() || recheck_set.contains(uns)) {
+                    let _ = mh.inspected_undrained_eis.remove(uei)
+                    stack.push((move uns, uei))
+                } else if ph_ei < prog.exprs.len() && (prog.exprs[ph_ei].kind is .Nil) {
+                    next_active.push((move uns, uei, ph_ei))
+                } else {
+                    let _ = mh.inspected_undrained_eis.remove(uei)
+                    stack.push((move uns, uei))
                 }
             }
-            if is_expr_undrained(prog, cur_ei, mh.deferred_placeholders) {
-                let dnames: Vec<str> = []
-                let d_ns = cur_ns.clone()
-                match prog.exprs[cur_ei].kind {
-                    .Def { global, .. } => {
-                        if global.index < prog.globals.len() {
-                            let g = prog.globals[global.index]
-                            if g.name != "<entry value>" && !g.name.contains(".") {
-                                let k = "${g.ns}/${g.name}"
-                                if mh.uses_classify { set_prog_kind(mut mh, k, "var") }
-                                if d_ns.is_empty() { d_ns = g.ns.clone() }
-                                dnames.push(move k)
+        }
+        if !stack.is_empty() {
+            mh.ensure_proto_key_map(prog)
+            // Reverse so DFS pop preserves source order (and handle .Do flattening in-order).
+            let work: Vec<(str, u64)> = []
+            for i in 0..stack.len() {
+                let idx = stack.len() - 1 - i
+                work.push((stack[idx].0.clone(), stack[idx].1))
+            }
+            while !work.is_empty() {
+                let (cur_ns, cur_ei) = work.pop() catch { std.NotFound { .. } => break }
+                if cur_ei >= prog.exprs.len() { continue }
+                if mh.synced_unit_eis.contains(cur_ei) { continue }
+                let is_ch = prog.exprs[cur_ei].compile_half
+                if !mh.deferred_placeholders.contains(cur_ei) && !mh.side_effect_exprs.contains(cur_ei) {
+                    match prog.exprs[cur_ei].kind {
+                        .Do(xs) => {
+                            for i in 0..xs.len() {
+                                work.push((cur_ns.clone(), xs[xs.len() - 1 - i].index))
                             }
+                            continue
                         }
-                    }
-                    _ => {
-                        if mh.deferred_placeholder_names.get_view(cur_ei) is .Some(bns) {
-                            for bi in 0..bns.len() { dnames.push(bns[bi].clone()) }
-                        }
-                    }
-                }
-                for di in 0..dnames.len() {
-                    let dk = dnames[di]
-                    if mh.deferred_form_by_name.contains(dk) && !mh.on_demand_compiled.contains(dk) && !mh.demanded_keys.contains(dk) {
-                        let (dk_ns, _) = split_macro_key(dk)
-                        if is_ch || mh.macro_dep_ns.contains(dk_ns) || (!d_ns.is_empty() && mh.macro_dep_ns.contains(d_ns)) {
-                            let demand_unit = wrap_eval_unit_demand(dk)
-                            if eval_now {
-                                mh.ensure_handles()
-                                let res = mh.eval_unit_script_io("($demand_unit)(globalThis.__lightRt); null;")
-                                if res.status != .Returned {
-                                    return .Err(format_vm_err(mut mh, res, "macro demand stub fault"))
-                                }
-                                if mh.record_deltas {
-                                    mh.delta_log.push(.EvalUnit { unit_js: move demand_unit, gsp: [] })
-                                }
-                            } else {
-                                mh.pending_units.push((demand_unit.clone(), true))
-                                if mh.record_deltas {
-                                    mh.delta_log.push(.EvalUnit { unit_js: move demand_unit, gsp: [] })
-                                }
-                            }
-                            let _ = mh.demanded_keys.insert(dk.clone())
-                        }
+                        _ => ()
                     }
                 }
-                if dnames.is_empty() {
-                    if mh.deferred_se_triggers.get_view(cur_ei) is .Some(tkeys) {
-                        if !tkeys.is_empty() {
-                            let se_ns: str = if !d_ns.is_empty() {
-                                d_ns.clone()
-                            } else {
-                                let si = prog.exprs[cur_ei].source_index
-                                if si < prog.namespaces.len() { prog.namespaces[si].clone() } else { "" }
+                if find_undrained_placeholder(prog, cur_ei, mh.deferred_placeholders) is .Some(ph_ei) {
+                    if !mh.inspected_undrained_eis.contains(cur_ei) {
+                        let dnames: Vec<str> = []
+                        let d_ns = cur_ns.clone()
+                        match prog.exprs[cur_ei].kind {
+                            .Def { global, .. } => {
+                                if global.index < prog.globals.len() {
+                                    let g = prog.globals[global.index]
+                                    if g.name != "<entry value>" && !g.name.contains(".") {
+                                        let k = "${g.ns}/${g.name}"
+                                        if mh.uses_classify { set_prog_kind(mut mh, k, "var") }
+                                        if d_ns.is_empty() { d_ns = g.ns.clone() }
+                                        dnames.push(move k)
+                                    }
+                                }
                             }
-                            let dk = "__se__:$se_ns:$cur_ei"
+                            _ => {
+                                if mh.deferred_placeholder_names.get_view(cur_ei) is .Some(bns) {
+                                    for bi in 0..bns.len() { dnames.push(bns[bi].clone()) }
+                                }
+                            }
+                        }
+                        for di in 0..dnames.len() {
+                            let dk = dnames[di]
                             if mh.deferred_form_by_name.contains(dk) && !mh.on_demand_compiled.contains(dk) && !mh.demanded_keys.contains(dk) {
-                                if is_ch || (!se_ns.is_empty() && mh.macro_dep_ns.contains(se_ns)) {
-                                    let demand_unit = wrap_eval_unit_demand_with_triggers(dk, tkeys.view_of())
+                                let (dk_ns, _) = split_macro_key(dk)
+                                if is_ch || mh.macro_dep_ns.contains(dk_ns) || (!d_ns.is_empty() && mh.macro_dep_ns.contains(d_ns)) {
+                                    let op = MacroDeltaOp.DefineDemand { key: dk.clone(), triggers: [] }
                                     if eval_now {
-                                        mh.ensure_handles()
-                                        let res = mh.eval_unit_script_io("($demand_unit)(globalThis.__lightRt); null;")
-                                        if res.status != .Returned {
-                                            return .Err(format_vm_err(mut mh, res, "macro side-effect demand stub fault"))
-                                        }
-                                        if mh.record_deltas {
-                                            mh.delta_log.push(.EvalUnit { unit_js: move demand_unit, gsp: [] })
-                                        }
+                                        mh.apply_helper_op_io(op)?
                                     } else {
-                                        mh.pending_units.push((demand_unit.clone(), true))
-                                        if mh.record_deltas {
-                                            mh.delta_log.push(.EvalUnit { unit_js: move demand_unit, gsp: [] })
-                                        }
+                                        mh.pending_delta_ops.push((clone_delta_op(op), true))
                                     }
-                                    let _ = mh.demanded_keys.insert(move dk)
+                                    if mh.record_deltas {
+                                        mh.delta_log.push(move op)
+                                    }
+                                    let _ = mh.demanded_keys.insert(dk.clone())
                                 }
                             }
                         }
-                    }
-                }
-                next_pending.push((cur_ns.clone(), cur_ei))
-                continue
-            }
-            if mh.deferred_placeholders.contains(cur_ei) {
-                match prog.exprs[cur_ei].kind {
-                    .Do(outer) if outer.len() == 1 => {
-                        let inner_id = outer[0].index
-                        if inner_id < prog.exprs.len() {
-                            match prog.exprs[inner_id].kind {
-                                .Do(inner_xs) if inner_xs.len() > 1 => {
-                                    let all_se = for ii in 0..inner_xs.len() {
-                                        let cid = inner_xs[ii].index
-                                        if cid >= prog.exprs.len() { break false }
-                                        let ok_item = match prog.exprs[cid].kind {
-                                            .ExtendType { .. } | .DefProtocol { .. } | .DefType { .. } | .Def { .. } => true
-                                            _ => false
+                        if dnames.is_empty() {
+                            if mh.deferred_se_triggers.get_view(cur_ei) is .Some(tkeys) {
+                                if !tkeys.is_empty() {
+                                    let se_ns: str = if !d_ns.is_empty() {
+                                        d_ns.clone()
+                                    } else {
+                                        let si = prog.exprs[cur_ei].source_index
+                                        if si < prog.namespaces.len() { prog.namespaces[si].clone() } else { "" }
+                                    }
+                                    let dk = "__se__:$se_ns:$cur_ei"
+                                    if mh.deferred_form_by_name.contains(dk) && !mh.on_demand_compiled.contains(dk) && !mh.demanded_keys.contains(dk) {
+                                        if is_ch || (!se_ns.is_empty() && mh.macro_dep_ns.contains(se_ns)) {
+                                            let op = MacroDeltaOp.DefineDemand { key: dk.clone(), triggers: clone_str_vec(tkeys.view_of()) }
+                                            if eval_now {
+                                                mh.apply_helper_op_io(op)?
+                                            } else {
+                                                mh.pending_delta_ops.push((clone_delta_op(op), true))
+                                            }
+                                            if mh.record_deltas {
+                                                mh.delta_log.push(move op)
+                                            }
+                                            let _ = mh.demanded_keys.insert(move dk)
                                         }
-                                        if !ok_item { break false }
-                                    } else { true }
-                                    if all_se {
-                                        for ii in 0..inner_xs.len() {
-                                            work.push((cur_ns.clone(), inner_xs[inner_xs.len() - 1 - ii].index))
-                                        }
-                                        let _ = mh.synced_unit_eis.insert(cur_ei)
-                                        continue
                                     }
                                 }
-                                _ => ()
                             }
                         }
+                        let _ = mh.inspected_undrained_eis.insert(cur_ei)
                     }
-                    _ => ()
+                    next_active.push((cur_ns.clone(), cur_ei, ph_ei))
+                    continue
                 }
-            }
-            let info = collect_top_level_form_info(prog, cur_ei, cur_ns, pkm, mh.side_effect_exprs)
-            if mh.uses_classify {
-                for ki in 0..info.kinds.len() {
-                    set_prog_kind(mut mh, info.kinds[ki].0, info.kinds[ki].1)
-                }
-            }
-            let need_ns = is_ch || (!info.ns.is_empty() && mh.macro_dep_ns.contains(info.ns))
-            if !need_ns {
-                for ni in 0..info.names.len() {
-                    let (n_ns, _) = split_macro_key(info.names[ni])
-                    if mh.macro_dep_ns.contains(n_ns) {
-                        need_ns = true
-                        break
+                if mh.deferred_placeholders.contains(cur_ei) {
+                    match prog.exprs[cur_ei].kind {
+                        .Do(outer) if outer.len() == 1 => {
+                            let inner_id = outer[0].index
+                            if inner_id < prog.exprs.len() {
+                                match prog.exprs[inner_id].kind {
+                                    .Do(inner_xs) if inner_xs.len() > 1 => {
+                                        let all_se = for ii in 0..inner_xs.len() {
+                                            let cid = inner_xs[ii].index
+                                            if cid >= prog.exprs.len() { break false }
+                                            let ok_item = match prog.exprs[cid].kind {
+                                                .ExtendType { .. } | .DefProtocol { .. } | .DefType { .. } | .Def { .. } => true
+                                                _ => false
+                                            }
+                                            if !ok_item { break false }
+                                        } else { true }
+                                        if all_se {
+                                            for ii in 0..inner_xs.len() {
+                                                work.push((cur_ns.clone(), inner_xs[inner_xs.len() - 1 - ii].index))
+                                            }
+                                            let _ = mh.synced_unit_eis.insert(cur_ei)
+                                            continue
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                        }
+                        _ => ()
                     }
                 }
-            }
-            if !need_ns && info.ns.is_empty() && info.has_side_effect {
-                need_ns = is_ch
-            }
-            if !need_ns { continue }
-            if info.names.is_empty() && !info.has_side_effect {
-                let _ = mh.synced_unit_eis.insert(cur_ei)
-                continue
-            }
-            if !info.names.is_empty() {
-                let active_names: Vec<str> = []
-                for ni in 0..info.names.len() {
-                    let nm = info.names[ni]
-                    if !mh.on_demand_compiled.contains(nm) {
-                        active_names.push(nm.clone())
+                let info = collect_top_level_form_info(prog, cur_ei, cur_ns, mh.proto_key_map_cache, mh.side_effect_exprs)
+                if mh.uses_classify {
+                    for ki in 0..info.kinds.len() {
+                        set_prog_kind(mut mh, info.kinds[ki].0, info.kinds[ki].1)
                     }
                 }
-                if active_names.is_empty() && !info.has_side_effect {
+                let need_ns = is_ch || (!info.ns.is_empty() && mh.macro_dep_ns.contains(info.ns))
+                if !need_ns {
+                    for ni in 0..info.names.len() {
+                        let (n_ns, _) = split_macro_key(info.names[ni])
+                        if mh.macro_dep_ns.contains(n_ns) {
+                            need_ns = true
+                            break
+                        }
+                    }
+                }
+                if !need_ns && info.ns.is_empty() && info.has_side_effect {
+                    need_ns = is_ch
+                }
+                if !need_ns {
+                    if !info.names.is_empty() || info.has_side_effect {
+                        let parked_any = false
+                        if !info.ns.is_empty() {
+                            park_ei(mut mh.parked_top_by_ns, info.ns, cur_ei)
+                            parked_any = true
+                        }
+                        for ni in 0..info.names.len() {
+                            let (n_ns, _) = split_macro_key(info.names[ni])
+                            if !n_ns.is_empty() && n_ns != info.ns {
+                                park_ei(mut mh.parked_top_by_ns, n_ns, cur_ei)
+                                parked_any = true
+                            }
+                        }
+                        if !parked_any && !cur_ns.is_empty() {
+                            park_ei(mut mh.parked_top_by_ns, cur_ns, cur_ei)
+                        }
+                    }
+                    continue
+                }
+                if info.names.is_empty() && !info.has_side_effect {
                     let _ = mh.synced_unit_eis.insert(cur_ei)
                     continue
                 }
-                if !active_names.is_empty() {
-                    let all_same = for ni in 0..active_names.len() {
-                        match mh.synced_defs.lookup(active_names[ni]) {
-                            .Some(prev_ei) if prev_ei == cur_ei => ()
-                            _ => break false
+                if !info.names.is_empty() {
+                    let active_names: Vec<str> = []
+                    for ni in 0..info.names.len() {
+                        let nm = info.names[ni]
+                        if !mh.on_demand_compiled.contains(nm) {
+                            active_names.push(nm.clone())
                         }
-                    } else { true }
-                    if all_same {
+                    }
+                    if active_names.is_empty() && !info.has_side_effect {
                         let _ = mh.synced_unit_eis.insert(cur_ei)
                         continue
                     }
-                    let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: cur_ei })
-                    if !mh.uses_build_services && (unit.contains("lightCljsBuild") || info.ns == "light.build") {
+                    if !active_names.is_empty() {
+                        let all_same = for ni in 0..active_names.len() {
+                            match mh.synced_defs.lookup(active_names[ni]) {
+                                .Some(prev_ei) if prev_ei == cur_ei => ()
+                                _ => break false
+                            }
+                        } else { true }
+                        if all_same {
+                            let _ = mh.synced_unit_eis.insert(cur_ei)
+                            continue
+                        }
+                        let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: cur_ei })
+                        if !mh.uses_build_services && (unit.contains("lightCljsBuild") || info.ns == "light.build") {
+                            mh.uses_build_services = true
+                        }
+                        mh.note_unit_ns_reg(unit)
+                        for ni in 0..active_names.len() {
+                            mh.emitted_unit_js.insert(active_names[ni].clone(), unit.clone())
+                        }
+                        let op = MacroDeltaOp.DefineLazy {
+                            ns: info.ns.clone()
+                            names: clone_str_vec(active_names.view_of())
+                            triggers: move info.trigger_keys
+                            unit_js: move unit
+                            once: info.once
+                        }
+                        if eval_now {
+                            mh.apply_helper_op_io(op)?
+                        } else {
+                            mh.pending_delta_ops.push((clone_delta_op(op), true))
+                        }
+                        if mh.record_deltas {
+                            mh.delta_log.push(move op)
+                        }
+                        for ni in 0..active_names.len() {
+                            mh.synced_defs.insert(active_names[ni].clone(), cur_ei)
+                        }
+                        let _ = mh.synced_unit_eis.insert(cur_ei)
+                        continue
+                    }
+                }
+                if info.has_side_effect {
+                    let se_key = "__top__:$cur_ei"
+                    if mh.synced_defs.contains(se_key) {
+                        let _ = mh.synced_unit_eis.insert(cur_ei)
+                        continue
+                    }
+                    let raw_unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: cur_ei })
+                    let unit = guard_unit_js_globals(raw_unit, info.required_js_globals.view_of())
+                    if !mh.uses_build_services && unit.contains("lightCljsBuild") {
                         mh.uses_build_services = true
                     }
                     mh.note_unit_ns_reg(unit)
-                    for ni in 0..active_names.len() {
-                        mh.emitted_unit_js.insert(active_names[ni].clone(), unit.clone())
-                    }
-                    let wrapped = if !info.trigger_keys.is_empty() {
-                        wrap_eval_unit_lazy_with_triggers(info.ns, active_names.view_of(), info.trigger_keys.view_of(), unit, info.once)
+                    let op: MacroDeltaOp = if !info.trigger_keys.is_empty() {
+                        .AddTrigger { triggers: move info.trigger_keys, unit_js: move unit }
                     } else {
-                        wrap_eval_unit_lazy(info.ns, active_names.view_of(), unit, info.once)
+                        .AddNsSideEffect { ns: info.ns.clone(), unit_js: move unit }
                     }
                     if eval_now {
-                        mh.ensure_handles()
-                        let res = mh.eval_unit_script_io("($wrapped)(globalThis.__lightRt); null;")
-                        if res.status != .Returned {
-                            return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
-                        }
-                        if mh.record_deltas {
-                            mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
-                        }
+                        mh.apply_helper_op_io(op)?
                     } else {
-                        mh.pending_units.push((wrapped.clone(), true))
-                        if mh.record_deltas {
-                            mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
-                        }
-                    }
-                    for ni in 0..active_names.len() {
-                        mh.synced_defs.insert(active_names[ni].clone(), cur_ei)
-                    }
-                    let _ = mh.synced_unit_eis.insert(cur_ei)
-                    continue
-                }
-            }
-            if info.has_side_effect {
-                let se_key = "__top__:$cur_ei"
-                if mh.synced_defs.contains(se_key) {
-                    let _ = mh.synced_unit_eis.insert(cur_ei)
-                    continue
-                }
-                let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, terse, light_cljs.ir.ExprId { index: cur_ei })
-                if !mh.uses_build_services && unit.contains("lightCljsBuild") {
-                    mh.uses_build_services = true
-                }
-                mh.note_unit_ns_reg(unit)
-                let wrapped = if !info.trigger_keys.is_empty() {
-                    wrap_eval_unit_trigger(info.trigger_keys.view_of(), unit)
-                } else {
-                    wrap_eval_unit_ns_side_effect(info.ns, unit)
-                }
-                if eval_now {
-                    mh.ensure_handles()
-                    let res = mh.eval_unit_script_io("($wrapped)(globalThis.__lightRt); null;")
-                    if res.status != .Returned {
-                        return .Err(format_vm_err(mut mh, res, "macro helper sync fault"))
+                        mh.pending_delta_ops.push((clone_delta_op(op), true))
                     }
                     if mh.record_deltas {
-                        mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
+                        mh.delta_log.push(move op)
                     }
-                } else {
-                    mh.pending_units.push((wrapped.clone(), true))
-                    if mh.record_deltas {
-                        mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
-                    }
+                    mh.synced_defs.insert(move se_key, cur_ei)
+                    let _ = mh.synced_unit_eis.insert(cur_ei)
                 }
-                mh.synced_defs.insert(move se_key, cur_ei)
-                let _ = mh.synced_unit_eis.insert(cur_ei)
             }
         }
-        mh.pending_deferred_eis = move next_pending
+        mh.active_undrained_eis = move next_active
     }
     mh.sync_ns_registration(prog, manifest, eval_now)?
     mh.synced_expr_cursor = prog.exprs.len()
@@ -3547,6 +4424,53 @@ pub fn MacroHost.apply_delta_slice_io(mut mh: MacroHost, ops: [MacroDeltaOp]) ->
                     let _ = mh.pending_macro_gsp.remove(key)
                 }
             }
+            .DefineLazy { ns, names, triggers, unit_js, once } => {
+                flush_eval_batch_io(mut mh, mut batch)?
+                if !mh.uses_build_services && (unit_js.contains("lightCljsBuild") || ns == "light.build") {
+                    mh.uses_build_services = true
+                }
+                mh.note_unit_ns_reg(unit_js)
+                mh.apply_helper_op_io(.DefineLazy {
+                    ns: ns.clone(), names: clone_str_vec(names.view_of()), triggers: clone_str_vec(triggers.view_of()), unit_js: unit_js.clone(), once
+                })?
+            }
+            .DefineDemand { key, triggers } => {
+                flush_eval_batch_io(mut mh, mut batch)?
+                mh.apply_helper_op_io(.DefineDemand {
+                    key: key.clone(), triggers: clone_str_vec(triggers.view_of())
+                })?
+            }
+            .AddTrigger { triggers, unit_js } => {
+                flush_eval_batch_io(mut mh, mut batch)?
+                if !mh.uses_build_services && unit_js.contains("lightCljsBuild") {
+                    mh.uses_build_services = true
+                }
+                mh.note_unit_ns_reg(unit_js)
+                mh.apply_helper_op_io(.AddTrigger {
+                    triggers: clone_str_vec(triggers.view_of()), unit_js: unit_js.clone()
+                })?
+            }
+            .AddNsSideEffect { ns, unit_js } => {
+                flush_eval_batch_io(mut mh, mut batch)?
+                if !mh.uses_build_services && unit_js.contains("lightCljsBuild") {
+                    mh.uses_build_services = true
+                }
+                mh.note_unit_ns_reg(unit_js)
+                mh.apply_helper_op_io(.AddNsSideEffect {
+                    ns: ns.clone(), unit_js: unit_js.clone()
+                })?
+            }
+            .SyncReaderNs { ns, aliases, refers, excludes, bindings, added } => {
+                flush_eval_batch_io(mut mh, mut batch)?
+                mh.apply_helper_op_io(.SyncReaderNs {
+                    ns: ns.clone(),
+                    aliases: clone_str_vec(aliases.view_of()),
+                    refers: clone_str_vec(refers.view_of()),
+                    excludes: clone_str_vec(excludes.view_of()),
+                    bindings: clone_str_vec(bindings.view_of()),
+                    added
+                })?
+            }
         }
     }
     flush_eval_batch_io(mut mh, mut batch)
@@ -3629,10 +4553,8 @@ pub fn MacroHost.register_macro_at(
         mh.uses_build_services = true
     }
     if !mh.uses_classify && (unit.contains("classify") || unit.contains("lightCljsBuild")) {
-        mh.uses_classify = true
         mh.uses_build_services = true
-        mh.synced_expr_cursor = 0
-    mh.jit_loops = bbp.vm.numeric_loop.LoopCache.new()
+        mh.enable_classify()
     }
     mh.note_unit_ns_reg(unit)
     if !mh.macros.insert(key.clone()) {
@@ -3685,10 +4607,8 @@ pub fn MacroHost.register_cached_macro(
         mh.uses_build_services = true
     }
     if !mh.uses_classify && (unit_js.contains("classify") || unit_js.contains("lightCljsBuild")) {
-        mh.uses_classify = true
         mh.uses_build_services = true
-        mh.synced_expr_cursor = 0
-    mh.jit_loops = bbp.vm.numeric_loop.LoopCache.new()
+        mh.enable_classify()
     }
     mh.note_unit_ns_reg(unit_js)
     if !mh.macros.insert(key.clone()) {
