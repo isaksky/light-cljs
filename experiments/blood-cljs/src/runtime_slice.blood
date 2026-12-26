@@ -677,7 +677,7 @@ priv fn first_references(program: light_cljs.ir.Program, form: light_cljs.ir.Exp
                 }
             }
         }
-        light_cljs.ir.push_children(kind, mut pending)
+        light_cljs.ir.push_children(program, kind, mut pending)
     }
     first
 }
@@ -685,7 +685,7 @@ priv fn first_references(program: light_cljs.ir.Program, form: light_cljs.ir.Exp
 priv fn is_report_def(kind: light_cljs.ir.ExprKind) -> bool {
     match kind {
         .Def { init, .. } => init.is_some()
-        .DefProtocol { .. } | .DefType { .. } => true
+        .DefProtocol(_) | .DefType(_) => true
         _ => false
     }
 }
@@ -725,7 +725,7 @@ pub fn ChunkedRetention.new(
             let kind = program.exprs[item.expr.index].kind
             if !is_report_def(kind) { continue }
             let defined: Vec<light_cljs.ir.GlobalId> = []
-            light_cljs.ir.push_globals(kind, mut defined)
+            light_cljs.ir.push_globals(program, kind, mut defined)
             if defined.is_empty() { assert false; continue }
             let g = program.globals[defined[0].index]
             let root_idx: u64 = 0

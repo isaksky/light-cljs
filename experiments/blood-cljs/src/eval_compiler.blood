@@ -419,8 +419,8 @@ priv fn hook_phases(prog: light_cljs.ir.Program, metadata: light_cljs.ir.ExprId)
     }
     if metadata.index >= prog.exprs.len() { return def }
     let entries: [light_cljs.ir.ExprId] = match prog.exprs[metadata.index].kind {
-        .Map(es) => es.view_of()
-        .LiteralMap(es) => es.view_of()
+        .Map(es) => prog.expr_slice(es)
+        .LiteralMap(es) => prog.expr_slice(es)
         _ => return def
     }
     let m0 = false
@@ -658,34 +658,40 @@ priv fn clone_expr_data(
             .Symbol(nlid)
         }
         .List(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(clone_expr_data(src, items[i], mut dst, mut memo)) }
-            .List(move out)
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.count())
+            let n = items.count()
+            for i in 0..n { out.push(clone_expr_data(src, src.expr_at(items, i), mut dst, mut memo)) }
+            .List(dst.push_expr_slice(out.view_of()))
         }
         .Vector(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(clone_expr_data(src, items[i], mut dst, mut memo)) }
-            .Vector(move out)
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.count())
+            let n = items.count()
+            for i in 0..n { out.push(clone_expr_data(src, src.expr_at(items, i), mut dst, mut memo)) }
+            .Vector(dst.push_expr_slice(out.view_of()))
         }
         .Map(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(clone_expr_data(src, items[i], mut dst, mut memo)) }
-            .Map(move out)
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.count())
+            let n = items.count()
+            for i in 0..n { out.push(clone_expr_data(src, src.expr_at(items, i), mut dst, mut memo)) }
+            .Map(dst.push_expr_slice(out.view_of()))
         }
         .LiteralMap(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(clone_expr_data(src, items[i], mut dst, mut memo)) }
-            .LiteralMap(move out)
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.count())
+            let n = items.count()
+            for i in 0..n { out.push(clone_expr_data(src, src.expr_at(items, i), mut dst, mut memo)) }
+            .LiteralMap(dst.push_expr_slice(out.view_of()))
         }
         .Set(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(clone_expr_data(src, items[i], mut dst, mut memo)) }
-            .Set(move out)
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.count())
+            let n = items.count()
+            for i in 0..n { out.push(clone_expr_data(src, src.expr_at(items, i), mut dst, mut memo)) }
+            .Set(dst.push_expr_slice(out.view_of()))
         }
         .LiteralSet(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(clone_expr_data(src, items[i], mut dst, mut memo)) }
-            .LiteralSet(move out)
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.count())
+            let n = items.count()
+            for i in 0..n { out.push(clone_expr_data(src, src.expr_at(items, i), mut dst, mut memo)) }
+            .LiteralSet(dst.push_expr_slice(out.view_of()))
         }
         .WithMeta { value, metadata } => {
             let nv = clone_expr_data(src, value, mut dst, mut memo)
@@ -752,16 +758,18 @@ priv fn collect_defined_globals(prog: light_cljs.ir.Program, from_expr: u64, mut
     for ei in from_expr..prog.exprs.len() {
         match prog.exprs[ei].kind {
             .Def { global, .. } => push_defined_global(prog, global, mut out)
-            .DefType { global, layout, .. } => {
-                push_defined_global(prog, global, mut out)
-                let lv = layout.view()
+            .DefType(dtid) => {
+                let dt = prog.extra_def_types[dtid.index.to_u64()]
+                push_defined_global(prog, dt.global, mut out)
+                let lv = dt.layout.view()
                 if lv.constructor is .Some(c) { push_defined_global(prog, c, mut out) }
                 if lv.map_constructor is .Some(mc) { push_defined_global(prog, mc, mut out) }
             }
-            .DefProtocol { global, methods, .. } => {
-                push_defined_global(prog, global, mut out)
-                for mi in 0..methods.len() {
-                    push_defined_global(prog, methods[mi].global, mut out)
+            .DefProtocol(dpid) => {
+                let dp = prog.extra_def_protocols[dpid.index.to_u64()]
+                push_defined_global(prog, dp.global, mut out)
+                for mi in 0..dp.methods.len() {
+                    push_defined_global(prog, dp.methods[mi].global, mut out)
                 }
             }
             _ => ()
@@ -781,8 +789,8 @@ priv fn meta_is_private(prog: light_cljs.ir.Program, meta_opt: Option<light_cljs
     let .Some(mid) = meta_opt else { return false }
     if mid.index >= prog.exprs.len() { return false }
     let entries: [light_cljs.ir.ExprId] = match prog.exprs[mid.index].kind {
-        .Map(es) => es.view_of()
-        .LiteralMap(es) => es.view_of()
+        .Map(es) => prog.expr_slice(es)
+        .LiteralMap(es) => prog.expr_slice(es)
         _ => return false
     }
     let pairs = entries.len() / 2
@@ -1396,18 +1404,21 @@ pub fn InteractiveCompiler.adopt_program(mut c: InteractiveCompiler, prog: light
     }
     let rec_fields: Map<light_cljs.ir.GlobalId, u64> = Map.new()
     for ei in 0..prog.exprs.len() {
-        if prog.exprs[ei].kind is .DefType { global, layout, .. } {
-            let lv = layout.view()
+        if prog.exprs[ei].kind is .DefType(dtid) {
+            let dt = prog.extra_def_types[dtid.index.to_u64()]
+            let lv = dt.layout.view()
             if lv.map_constructor.is_some() {
-                rec_fields.insert(global, lv.fields.len())
+                rec_fields.insert(dt.global, lv.fields.len())
             }
         }
-        if prog.exprs[ei].kind is .Def { global, init: .Some(init_id), .. } {
-            let unwrapped = light_cljs.ir.unwrap_do(prog, init_id)
-            if prog.macro_functions.contains(unwrapped) && global.index < prog.globals.len() {
-                let g = prog.globals[global.index]
-                let key = "${g.ns}/${g.name}"
-                let _ = c.state.macro_host.register_macro_at(key, prog, unwrapped, "", g.span.start, g.span.end)
+        if prog.exprs[ei].kind is .Def { global, init: init_opt, .. } {
+            if init_opt.to_opt() is .Some(init_id) {
+                let unwrapped = light_cljs.ir.unwrap_do(prog, init_id)
+                if prog.macro_functions.contains(unwrapped) && global.index < prog.globals.len() {
+                    let g = prog.globals[global.index]
+                    let key = "${g.ns}/${g.name}"
+                    let _ = c.state.macro_host.register_macro_at(key, prog, unwrapped, "", g.span.start, g.span.end)
+                }
             }
         }
     }
@@ -1695,6 +1706,17 @@ priv fn InteractiveCompiler.compact_retained_metadata(mut c: InteractiveCompiler
     if taken is .Some(p) {
         let tmp = light_cljs.ir.Program.new()
         tmp.exprs = std.mem.replace(mut p.exprs, [])
+        tmp.extra_exprs = std.mem.replace(mut p.extra_exprs, [])
+        tmp.extra_local_inits = std.mem.replace(mut p.extra_local_inits, [])
+        tmp.extra_expr_pairs = std.mem.replace(mut p.extra_expr_pairs, [])
+        tmp.extra_strs = std.mem.replace(mut p.extra_strs, [])
+        tmp.extra_fns = std.mem.replace(mut p.extra_fns, [])
+        tmp.extra_tries = std.mem.replace(mut p.extra_tries, [])
+        tmp.extra_js_templates = std.mem.replace(mut p.extra_js_templates, [])
+        tmp.extra_def_protocols = std.mem.replace(mut p.extra_def_protocols, [])
+        tmp.extra_extend_types = std.mem.replace(mut p.extra_extend_types, [])
+        tmp.extra_reifies = std.mem.replace(mut p.extra_reifies, [])
+        tmp.extra_def_types = std.mem.replace(mut p.extra_def_types, [])
         tmp.strings = std.mem.replace(mut p.strings, [])
         tmp.named_literals = std.mem.replace(mut p.named_literals, [])
         let memo: Map<u64, light_cljs.ir.ExprId> = Map.new()

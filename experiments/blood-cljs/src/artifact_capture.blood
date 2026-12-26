@@ -60,23 +60,27 @@ priv fn update_fn_globals_range(
 ) {
     for ei in from_expr..program.exprs.len() {
         match program.exprs[ei].kind {
-            .Def { global, init: .Some(init_id), .. } => {
-                if expr_is_fn_init(program, init_id) {
-                    let _ = fn_globals.insert(global.index)
-                } else {
-                    let _ = fn_globals.remove(global.index)
+            .Def { global, init, .. } => {
+                if init.to_opt() is .Some(init_id) {
+                    if expr_is_fn_init(program, init_id) {
+                        let _ = fn_globals.insert(global.index)
+                    } else {
+                        let _ = fn_globals.remove(global.index)
+                    }
                 }
             }
-            .DefProtocol { methods, .. } => {
-                for mi in 0..methods.len() {
-                    let _ = fn_globals.insert(methods[mi].global.index)
+            .DefProtocol(dpid) => {
+                let d = program.def_protocol_data(dpid)
+                for mi in 0..d.methods.len() {
+                    let _ = fn_globals.insert(d.methods[mi].global.index)
                 }
             }
-            .DefType { record, global, layout, .. } => {
-                if record && program.record_constructors.contains(global) {
-                    let _ = fn_globals.insert(global.index)
+            .DefType(dtid) => {
+                let d = program.def_type_data(dtid)
+                if d.record && program.record_constructors.contains(d.global) {
+                    let _ = fn_globals.insert(d.global.index)
                 }
-                let lv = layout.view()
+                let lv = d.layout.view()
                 if lv.constructor is .Some(cid) { let _ = fn_globals.insert(cid.index) }
                 if lv.map_constructor is .Some(mcid) { let _ = fn_globals.insert(mcid.index) }
             }
@@ -122,10 +126,11 @@ pub fn CaptureTracker.sync_range(
         t.known_protocols_len = pkeys.len()
     }
     for ei in from_expr..program.exprs.len() {
-        if program.exprs[ei].kind is .DefType { record, global, .. } {
-            if record && program.record_constructors.contains(global) {
-                let _ = t.known_record_constructors.insert(global.index)
-                let _ = t.fn_globals.insert(global.index)
+        if program.exprs[ei].kind is .DefType(dtid) {
+            let d = program.def_type_data(dtid)
+            if d.record && program.record_constructors.contains(d.global) {
+                let _ = t.known_record_constructors.insert(d.global.index)
+                let _ = t.fn_globals.insert(d.global.index)
             }
         }
     }
@@ -231,9 +236,10 @@ pub fn CaptureTracker.sync_up_to(mut t: CaptureTracker, program: light_cljs.ir.P
     }
     if program.exprs.len() > t.fn_exprs_indexed {
         for ei in t.fn_exprs_indexed..program.exprs.len() {
-            if program.exprs[ei].kind is .DefType { record, global, .. } {
-                if record && program.record_constructors.contains(global) {
-                    let _ = t.known_record_constructors.insert(global.index)
+            if program.exprs[ei].kind is .DefType(dtid) {
+                let d = program.def_type_data(dtid)
+                if d.record && program.record_constructors.contains(d.global) {
+                    let _ = t.known_record_constructors.insert(d.global.index)
                 }
             }
         }
@@ -643,6 +649,9 @@ struct Converter {
     deferred_units: Vec<light_cljs.namespace_artifact.Unit>
     deferred_regs: Vec<light_cljs.namespace_artifact.Registration>
     fn_globals: Set<u64>
+    extra_exprs: Vec<light_cljs.namespace_artifact.ExprRef>
+    extra_local_exprs: Vec<light_cljs.namespace_artifact.LocalExpr>
+    extra_expr_pairs: Vec<light_cljs.namespace_artifact.ExprPair>
 }
 
 priv fn expr_is_fn_init(program: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
@@ -650,13 +659,13 @@ priv fn expr_is_fn_init(program: light_cljs.ir.Program, id: light_cljs.ir.ExprId
     for _ in 0..32 {
         if cur.index >= program.exprs.len() { return false }
         match program.exprs[cur.index].kind {
-            .Fn { .. } => return true
+            .Fn(_) => return true
             .WithMeta { value, .. } => { cur = value }
             .Let { body, .. } => { cur = body }
             .LetFn { body, .. } => { cur = body }
             .Do(items) => {
                 if items.is_empty() { return false }
-                cur = items[items.len() - 1]
+                cur = program.extra_exprs[items.start.to_u64() + items.len.to_u64() - 1]
             }
             _ => return false
         }
@@ -680,15 +689,17 @@ priv fn collect_fn_globals(program: light_cljs.ir.Program) -> Set<u64> {
     }
     for ei in 0..program.exprs.len() {
         match program.exprs[ei].kind {
-            .Def { global, init: .Some(init_id), .. } => {
-                if expr_is_fn_init(program, init_id) {
-                    let _ = out.insert(global.index)
-                } else {
-                    let _ = out.remove(global.index)
+            .Def { global, init, .. } => {
+                if init.to_opt() is .Some(init_id) {
+                    if expr_is_fn_init(program, init_id) {
+                        let _ = out.insert(global.index)
+                    } else {
+                        let _ = out.remove(global.index)
+                    }
                 }
             }
-            .DefType { layout, .. } => {
-                let lv = layout.view()
+            .DefType(dtid) => {
+                let lv = program.def_type_data(dtid).layout.view()
                 if lv.constructor is .Some(cid) { let _ = out.insert(cid.index) }
                 if lv.map_constructor is .Some(mcid) { let _ = out.insert(mcid.index) }
             }
@@ -721,12 +732,18 @@ priv fn c_expr(c: Converter, id: light_cljs.ir.ExprId) -> Result<light_cljs.name
     .Ok(light_cljs.namespace_artifact.ExprRef { index: (id.index - c.start_exprs).to_u32() })
 }
 
-priv fn c_exprs(c: Converter, ids: [light_cljs.ir.ExprId]) -> Result<Vec<light_cljs.namespace_artifact.ExprRef>, str> {
-    let out: Vec<light_cljs.namespace_artifact.ExprRef> = Vec.with_capacity(ids.len())
-    for i in 0..ids.len() {
-        out.push(c_expr(c, ids[i])?)
+priv fn c_exprs_span(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    sp: light_cljs.ir.ExprSpan
+) -> Result<light_cljs.ir.ExprSpan, str> {
+    let start = c.extra_exprs.len().to_u32()
+    let s = sp.start.to_u64()
+    let end = s + sp.len.to_u64()
+    for i in s..end {
+        c.extra_exprs.push(c_expr(c, program.extra_exprs[i])?)
     }
-    .Ok(move out)
+    .Ok(light_cljs.ir.ExprSpan { start, len: sp.len })
 }
 
 priv fn c_opt_expr(c: Converter, id: Option<light_cljs.ir.ExprId>) -> Result<Option<light_cljs.namespace_artifact.ExprRef>, str> {
@@ -957,32 +974,40 @@ priv fn c_methods(
     .Ok(move out)
 }
 
-priv fn c_bindings(
-    c: Converter
-    bindings: [light_cljs.ir.LocalInit]
-) -> Result<Vec<light_cljs.namespace_artifact.LocalExpr>, str> {
-    let out: Vec<light_cljs.namespace_artifact.LocalExpr> = Vec.with_capacity(bindings.len())
-    for i in 0..bindings.len() {
-        out.push(light_cljs.namespace_artifact.LocalExpr {
-            local: c_local(c, bindings[i].local)?
-            expr: c_expr(c, bindings[i].init)?
+priv fn c_bindings_span(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    sp: light_cljs.ir.LocalInitSpan
+) -> Result<light_cljs.ir.LocalInitSpan, str> {
+    let start = c.extra_local_exprs.len().to_u32()
+    let s = sp.start.to_u64()
+    let end = s + sp.len.to_u64()
+    for i in s..end {
+        let b = program.extra_local_inits[i]
+        c.extra_local_exprs.push(light_cljs.namespace_artifact.LocalExpr {
+            local: c_local(c, b.local)?
+            expr: c_expr(c, b.init)?
         })
     }
-    .Ok(move out)
+    .Ok(light_cljs.ir.LocalInitSpan { start, len: sp.len })
 }
 
-priv fn c_pairs(
-    c: Converter
-    pairs: [light_cljs.ir.ExprPair]
-) -> Result<Vec<light_cljs.namespace_artifact.ExprPair>, str> {
-    let out: Vec<light_cljs.namespace_artifact.ExprPair> = Vec.with_capacity(pairs.len())
-    for i in 0..pairs.len() {
-        out.push(light_cljs.namespace_artifact.ExprPair {
-            first: c_expr(c, pairs[i].first)?
-            second: c_expr(c, pairs[i].second)?
+priv fn c_pairs_span(
+    mut c: Converter
+    program: light_cljs.ir.Program
+    sp: light_cljs.ir.ExprPairSpan
+) -> Result<light_cljs.ir.ExprPairSpan, str> {
+    let start = c.extra_expr_pairs.len().to_u32()
+    let s = sp.start.to_u64()
+    let end = s + sp.len.to_u64()
+    for i in s..end {
+        let p = program.extra_expr_pairs[i]
+        c.extra_expr_pairs.push(light_cljs.namespace_artifact.ExprPair {
+            first: c_expr(c, p.first)?
+            second: c_expr(c, p.second)?
         })
     }
-    .Ok(move out)
+    .Ok(light_cljs.ir.ExprPairSpan { start, len: sp.len })
 }
 
 priv fn c_var_meta(
@@ -1033,7 +1058,7 @@ priv fn c_kind(
         .String(id) => .Ok(.String(c_string(mut c, program, id)))
         .ReaderLiteral { kind: lk, items, quoted } => .Ok(.ReaderLiteral {
             kind: lk
-            items: c_exprs(c, items.view_of())?
+            items: c_exprs_span(mut c, program, items)?
             quoted
         })
         .DefinitionTest { value, unit } => {
@@ -1072,16 +1097,16 @@ priv fn c_kind(
             definition
             value: c_expr(c, value)?
             symbol: c_named(mut c, program, symbol)
-            metadata: c_var_meta(mut c, start, program, store, names, tracker, value, metadata)?
+            metadata: c_var_meta(mut c, start, program, store, names, tracker, value, metadata.to_opt())?
         })
         .Keyword(id) => .Ok(.Keyword(c_named(mut c, program, id)))
         .Symbol(id) => .Ok(.Symbol(c_named(mut c, program, id)))
-        .List(items) => .Ok(.List(c_exprs(c, items.view_of())?))
-        .Vector(items) => .Ok(.Vector(c_exprs(c, items.view_of())?))
-        .Map(items) => .Ok(.Map(c_exprs(c, items.view_of())?))
-        .Set(items) => .Ok(.Set(c_exprs(c, items.view_of())?))
-        .LiteralMap(items) => .Ok(.LiteralMap(c_exprs(c, items.view_of())?))
-        .LiteralSet(items) => .Ok(.LiteralSet(c_exprs(c, items.view_of())?))
+        .List(items) => .Ok(.List(c_exprs_span(mut c, program, items)?))
+        .Vector(items) => .Ok(.Vector(c_exprs_span(mut c, program, items)?))
+        .Map(items) => .Ok(.Map(c_exprs_span(mut c, program, items)?))
+        .Set(items) => .Ok(.Set(c_exprs_span(mut c, program, items)?))
+        .LiteralMap(items) => .Ok(.LiteralMap(c_exprs_span(mut c, program, items)?))
+        .LiteralSet(items) => .Ok(.LiteralSet(c_exprs_span(mut c, program, items)?))
         .CoreFn(id) => .Ok(.CoreFn(id))
         .Local(id) => .Ok(.Local(c_local(c, id)?))
         .Global(id) => .Ok(.Global(c_global(mut c, program, store, names, tracker, start.fast, id)?))
@@ -1091,51 +1116,68 @@ priv fn c_kind(
             body: c_expr(c, body)?
         })
         .JsArguments => .Ok(.JsArguments)
-        .JsTemplate { segments, args } => .Ok(.JsTemplate {
-            segments: clone_strs(segments.view_of())
-            args: c_exprs(c, args.view_of())?
-        })
+        .JsTemplate(tid) => {
+            let d = program.js_template_data(tid)
+            .Ok(.JsTemplate {
+                segments: clone_strs(d.segments.view_of())
+                args: c_exprs_span(mut c, program, d.args)?
+            })
+        }
         .JsIndex { receiver, indices } => .Ok(.JsIndex {
             receiver: c_expr(c, receiver)?
-            indices: c_exprs(c, indices.view_of())?
+            indices: c_exprs_span(mut c, program, indices)?
         })
         .JsDelete { receiver, key } => .Ok(.JsDelete {
             receiver: c_expr(c, receiver)?
             key: c_expr(c, key)?
         })
-        .QualifiedMethod { class, method } => .Ok(.QualifiedMethod {
-            class: c_expr(c, class)?
-            method: method.clone()
-        })
-        .CopyArguments(id) => .Ok(.CopyArguments(c_expr(c, id)?))
-        .DefProtocol { global, methods, via_metadata } => {
-            let mg = c_global(mut c, program, store, names, tracker, start.fast, global)?
-            let pms: Vec<light_cljs.namespace_artifact.ProtocolMethod> = Vec.with_capacity(methods.len())
-            for i in 0..methods.len() {
-                pms.push(c_proto_method(mut c, program, store, names, tracker, start.fast, methods[i])?)
+        .QualifiedMethod { class, method } => {
+            let mopt: Option<str> = match program.opt_extra_str(method) {
+                .Some(s) => .Some(s.to_owned())
+                .None => .None
             }
-            .Ok(.DefProtocol { global: mg, methods: move pms, via_metadata })
+            .Ok(.QualifiedMethod {
+                class: c_expr(c, class)?
+                method: move mopt
+            })
+        }
+        .CopyArguments(id) => .Ok(.CopyArguments(c_expr(c, id)?))
+        .DefProtocol(dpid) => {
+            let d = program.def_protocol_data(dpid)
+            let mg = c_global(mut c, program, store, names, tracker, start.fast, d.global)?
+            let pms: Vec<light_cljs.namespace_artifact.ProtocolMethod> = Vec.with_capacity(d.methods.len())
+            for i in 0..d.methods.len() {
+                pms.push(c_proto_method(mut c, program, store, names, tracker, start.fast, d.methods[i])?)
+            }
+            .Ok(.DefProtocol { global: mg, methods: move pms, via_metadata: d.via_metadata })
         }
         .ProtocolPredicate { protocol, value, key, direct } => .Ok(.ProtocolPredicate {
             protocol: c_expr(c, protocol)?
             value: c_expr(c, value)?
-            key: key.clone()
+            key: program.extra_str(key).to_owned()
             direct
         })
-        .ExtendType { instance, return_target, target, methods } => .Ok(.ExtendType {
-            instance
-            return_target
-            target: c_expr(c, target)?
-            methods: c_methods(c, methods.view_of())?
-        })
-        .Reify { metadata, captures, methods } => .Ok(.Reify {
-            metadata: c_opt_expr(c, metadata)?
-            captures: c_locals(c, captures.view_of())?
-            methods: c_methods(c, methods.view_of())?
-        })
-        .DefType { record, global, methods, layout } => {
-            let lv = layout.view()
-            let mg = c_global(mut c, program, store, names, tracker, start.fast, global)?
+        .ExtendType(etid) => {
+            let d = program.extend_type_data(etid)
+            .Ok(.ExtendType {
+                instance: d.instance
+                return_target: d.return_target
+                target: c_expr(c, d.target)?
+                methods: c_methods(c, d.methods.view_of())?
+            })
+        }
+        .Reify(rid) => {
+            let d = program.reify_data(rid)
+            .Ok(.Reify {
+                metadata: c_opt_expr(c, d.metadata)?
+                captures: c_locals(c, d.captures.view_of())?
+                methods: c_methods(c, d.methods.view_of())?
+            })
+        }
+        .DefType(dtid) => {
+            let d = program.def_type_data(dtid)
+            let lv = d.layout.view()
+            let mg = c_global(mut c, program, store, names, tracker, start.fast, d.global)?
             let ctor = c_opt_global(mut c, program, store, names, tracker, start.fast, lv.constructor)?
             let mctor = c_opt_global(mut c, program, store, names, tracker, start.fast, lv.map_constructor)?
             let body = c_opt_expr(c, lv.body)?
@@ -1149,25 +1191,25 @@ priv fn c_kind(
                 is_mut: lv.mutable
             }
             .Ok(.DefType {
-                record
+                record: d.record
                 global: mg
-                methods: c_methods(c, methods.view_of())?
+                methods: c_methods(c, d.methods.view_of())?
                 layout: Box.new(move lay)
             })
         }
         .Construct { callee, args } => .Ok(.Construct {
             callee: c_expr(c, callee)?
-            args: c_exprs(c, args.view_of())?
+            args: c_exprs_span(mut c, program, args)?
         })
         .Assert { test_expr, message, form } => .Ok(.Assert {
             test_expr: c_expr(c, test_expr)?
-            message: c_opt_expr(c, message)?
+            message: c_opt_expr(c, message.to_opt())?
             form: c_string(mut c, program, form)
         })
         .Def { global, init, test_expr, once } => .Ok(.Def {
             global: c_global(mut c, program, store, names, tracker, start.fast, global)?
-            init: c_opt_expr(c, init)?
-            test_expr: c_opt_expr(c, test_expr)?
+            init: c_opt_expr(c, init.to_opt())?
+            test_expr: c_opt_expr(c, test_expr.to_opt())?
             once
         })
         .SetGlobal { target, value } => .Ok(.SetGlobal {
@@ -1175,7 +1217,7 @@ priv fn c_kind(
             value: c_expr(c, value)?
         })
         .Binding { bindings, body } => .Ok(.Binding {
-            bindings: c_pairs(c, bindings.view_of())?
+            bindings: c_pairs_span(mut c, program, bindings)?
             body: c_expr(c, body)?
         })
         .WithOutStr(id) => .Ok(.WithOutStr(c_expr(c, id)?))
@@ -1194,74 +1236,76 @@ priv fn c_kind(
         .BooleanHint(id) => .Ok(.BooleanHint(c_expr(c, id)?))
         .Property { receiver, property } => .Ok(.Property {
             receiver: c_expr(c, receiver)?
-            property: property.clone()
+            property: program.extra_str(property).to_owned()
         })
         .MethodCall { receiver, method, args } => .Ok(.MethodCall {
             receiver: c_expr(c, receiver)?
-            method: method.clone()
-            args: c_exprs(c, args.view_of())?
+            method: program.extra_str(method).to_owned()
+            args: c_exprs_span(mut c, program, args)?
         })
         .If { test_expr, yes, no } => .Ok(.If {
             test_expr: c_expr(c, test_expr)?
             yes: c_expr(c, yes)?
             no: c_expr(c, no)?
         })
-        .Do(items) => .Ok(.Do(c_exprs(c, items.view_of())?))
+        .Do(items) => .Ok(.Do(c_exprs_span(mut c, program, items)?))
         .Let { bindings, body } => .Ok(.Let {
-            bindings: c_bindings(c, bindings.view_of())?
+            bindings: c_bindings_span(mut c, program, bindings)?
             body: c_expr(c, body)?
         })
         .LetFn { bindings, body } => .Ok(.LetFn {
-            bindings: c_bindings(c, bindings.view_of())?
+            bindings: c_bindings_span(mut c, program, bindings)?
             body: c_expr(c, body)?
         })
         .Loop { target, bindings, body } => .Ok(.Loop {
             target: c_recur(c, target)?
-            bindings: c_bindings(c, bindings.view_of())?
+            bindings: c_bindings_span(mut c, program, bindings)?
             body: c_expr(c, body)?
         })
         .Recur { target, args } => .Ok(.Recur {
             target: c_recur(c, target)?
-            args: c_exprs(c, args.view_of())?
+            args: c_exprs_span(mut c, program, args)?
         })
         .Throw(id) => .Ok(.Throw(c_expr(c, id)?))
         .Await(id) => .Ok(.Await(c_expr(c, id)?))
-        .Try { body, catches, finally_expr } => {
-            let cs: Vec<light_cljs.namespace_artifact.CatchClause> = Vec.with_capacity(catches.len())
-            for i in 0..catches.len() {
+        .Try(tid) => {
+            let d = program.try_data(tid)
+            let cs: Vec<light_cljs.namespace_artifact.CatchClause> = Vec.with_capacity(d.catches.len())
+            for i in 0..d.catches.len() {
                 cs.push(light_cljs.namespace_artifact.CatchClause {
-                    class: c_opt_expr(c, catches[i].class)?
-                    binding: c_local(c, catches[i].binding)?
-                    body: c_expr(c, catches[i].body)?
+                    class: c_opt_expr(c, d.catches[i].class)?
+                    binding: c_local(c, d.catches[i].binding)?
+                    body: c_expr(c, d.catches[i].body)?
                 })
             }
             .Ok(.Try {
-                body: c_expr(c, body)?
+                body: c_expr(c, d.body)?
                 catches: move cs
-                finally: c_opt_expr(c, finally_expr)?
+                finally: c_opt_expr(c, d.finally_expr)?
             })
         }
         .Case { strict, keyword_tests, test_expr, branches, default_branch } => .Ok(.Case {
             strict
             keyword_tests
             test_expr: c_expr(c, test_expr)?
-            branches: c_pairs(c, branches.view_of())?
-            default: c_opt_expr(c, default_branch)?
+            branches: c_pairs_span(mut c, program, branches)?
+            default: c_opt_expr(c, default_branch.to_opt())?
         })
-        .Fn { name, methods } => {
-            let nopt: Option<light_cljs.namespace_artifact.LocalRef> = match name {
+        .Fn(fid) => {
+            let d = program.fn_data(fid)
+            let nopt: Option<light_cljs.namespace_artifact.LocalRef> = match d.name {
                 .Some(nid) => .Some(c_local(c, nid)?)
                 .None => .None
             }
-            let ms: Vec<light_cljs.namespace_artifact.FnMethod> = Vec.with_capacity(methods.len())
-            for i in 0..methods.len() {
-                ms.push(c_method(c, methods[i])?)
+            let ms: Vec<light_cljs.namespace_artifact.FnMethod> = Vec.with_capacity(d.methods.len())
+            for i in 0..d.methods.len() {
+                ms.push(c_method(c, d.methods[i])?)
             }
             .Ok(.Fn { name: nopt, methods: move ms })
         }
         .Call { callee, args } => .Ok(.Call {
             callee: c_expr(c, callee)?
-            args: c_exprs(c, args.view_of())?
+            args: c_exprs_span(mut c, program, args)?
         })
         .InstanceOf { class, value } => .Ok(.InstanceOf {
             class: c_expr(c, class)?
@@ -1330,7 +1374,8 @@ priv fn c_tables(
         }
         tracker.known_protocols_len = pkeys.len()
         for ei in start.exprs..program.exprs.len() {
-            if program.exprs[ei].kind is .DefProtocol { global, .. } {
+            if program.exprs[ei].kind is .DefProtocol(dpid) {
+                let global = program.def_protocol_data(dpid).global
                 if global.index < start.globals {
                     if program.protocols.get_view(global) is .Some(now_ms) {
                         match tracker.known_protocols.get_view(global.index) {
@@ -1357,7 +1402,8 @@ priv fn c_tables(
 
         let rc_cands: Vec<u64> = []
         for ei in start.exprs..program.exprs.len() {
-            if program.exprs[ei].kind is .DefType { global, .. } {
+            if program.exprs[ei].kind is .DefType(dtid) {
+                let global = program.def_type_data(dtid).global
                 rc_cands.push(global.index)
             }
         }
@@ -1594,17 +1640,19 @@ priv fn c_patches(
                 .Def { global, .. } => {
                     if global.index < start.globals { cands.push(global.index) }
                 }
-                .DefProtocol { global, methods, .. } => {
-                    if global.index < start.globals { cands.push(global.index) }
-                    for mi in 0..methods.len() {
-                        if methods[mi].global.index < start.globals {
-                            cands.push(methods[mi].global.index)
+                .DefProtocol(dpid) => {
+                    let d = program.def_protocol_data(dpid)
+                    if d.global.index < start.globals { cands.push(d.global.index) }
+                    for mi in 0..d.methods.len() {
+                        if d.methods[mi].global.index < start.globals {
+                            cands.push(d.methods[mi].global.index)
                         }
                     }
                 }
-                .DefType { global, layout, .. } => {
-                    if global.index < start.globals { cands.push(global.index) }
-                    let lv = layout.view()
+                .DefType(dtid) => {
+                    let d = program.def_type_data(dtid)
+                    if d.global.index < start.globals { cands.push(d.global.index) }
+                    let lv = d.layout.view()
                     if lv.constructor is .Some(cid) {
                         if cid.index < start.globals { cands.push(cid.index) }
                     }
@@ -1811,6 +1859,9 @@ priv fn finish_bodies_impl(
         deferred_units: []
         deferred_regs: []
         fn_globals: if use_t { Set.new() } else { collect_fn_globals(program) }
+        extra_exprs: []
+        extra_local_exprs: []
+        extra_expr_pairs: []
     }
     let own_str_count = program.strings.len() - start.strings
     if own_str_count > 0 {
@@ -1905,6 +1956,9 @@ priv fn finish_bodies_impl(
     .Ok(light_cljs.namespace_artifact.Bodies {
         ir: light_cljs.namespace_artifact.SemanticIr {
             exprs
+            extra_exprs: move c.extra_exprs
+            extra_local_exprs: move c.extra_local_exprs
+            extra_expr_pairs: move c.extra_expr_pairs
             locals
             recur_targets
             strings: move c.strings
@@ -2009,6 +2063,9 @@ priv fn finish_impl(
         deferred_units: []
         deferred_regs: []
         fn_globals: if use_t { Set.new() } else { collect_fn_globals(program) }
+        extra_exprs: []
+        extra_local_exprs: []
+        extra_expr_pairs: []
     }
     // Copy own strings first so string indices match `start_strings..program.strings.len()`.
     let own_str_count = program.strings.len() - start.strings
@@ -2160,6 +2217,9 @@ priv fn finish_impl(
         declarations: move decls
         ir: light_cljs.namespace_artifact.SemanticIr {
             exprs
+            extra_exprs: move c.extra_exprs
+            extra_local_exprs: move c.extra_local_exprs
+            extra_expr_pairs: move c.extra_expr_pairs
             locals
             recur_targets
             strings: move c.strings

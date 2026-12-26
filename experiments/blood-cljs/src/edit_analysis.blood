@@ -292,7 +292,7 @@ priv fn may_change_collection_runtime(
     kind: light_cljs.ir.ExprKind
 ) -> bool {
     match kind {
-        .JsTemplate { .. } | .JsDelete { .. } => true
+        .JsTemplate(_) | .JsDelete { .. } => true
         .CoreFn(core) => {
             match core {
                 .AGet
@@ -309,7 +309,8 @@ priv fn may_change_collection_runtime(
             }
         }
         .SetGlobal { target, .. } => is_member_target(prog, target)
-        .Binding { bindings, .. } => {
+        .Binding { bindings: bindings_sp, .. } => {
+            let bindings = prog.expr_pair_slice(bindings_sp)
             for i in 0..bindings.len() {
                 if is_member_target(prog, bindings[i].first) {
                     return true
@@ -317,7 +318,8 @@ priv fn may_change_collection_runtime(
             }
             false
         }
-        .JsIndex { indices, .. } => {
+        .JsIndex { indices: indices_sp, .. } => {
+            let indices = prog.expr_slice(indices_sp)
             for i in 0..indices.len() {
                 if !(prog.exprs[indices[i].index].kind is .Number(_)) {
                     return true
@@ -334,10 +336,10 @@ priv fn may_change_collection_runtime(
             }
             false
         }
-        .Property { property, .. } => is_reflective(property)
-        .MethodCall { method, .. } => is_reflective(method)
+        .Property { property, .. } => is_reflective(prog.extra_str(property))
+        .MethodCall { method, .. } => is_reflective(prog.extra_str(method))
         .QualifiedMethod { method, .. } => {
-            if method is .Some(name) { is_reflective(name) } else { false }
+            if prog.opt_extra_str(method) is .Some(name) { is_reflective(name) } else { false }
         }
         _ => false
     }
@@ -391,7 +393,8 @@ priv fn index_uses(
         let step = stack.pop() ?? break
         match step.kind {
             .EnterFields => {
-                if prog.exprs[step.id.index].kind is .Reify { captures, .. } {
+                if prog.exprs[step.id.index].kind is .Reify(rid) {
+                    let captures = prog.reify_data(rid).captures
                     for i in 0..captures.len() {
                         fields[captures[i].index] += 1
                     }
@@ -399,7 +402,8 @@ priv fn index_uses(
                 continue
             }
             .LeaveFields => {
-                if prog.exprs[step.id.index].kind is .Reify { captures, .. } {
+                if prog.exprs[step.id.index].kind is .Reify(rid) {
+                    let captures = prog.reify_data(rid).captures
                     for i in 0..captures.len() {
                         fields[captures[i].index] -= 1
                     }
@@ -458,17 +462,19 @@ priv fn index_uses(
         let boundary = Scope { frame: scope.frame, region_id: id.index + 1 }
 
         match prog.exprs[id.index].kind {
-            .Loop { bindings, .. } => {
+            .Loop { bindings: bindings_sp, .. } => {
+                let bindings = prog.local_init_slice(bindings_sp)
                 for i in 0..bindings.len() {
                     ea.locals[bindings[i].local.index].loop_binding = true
                 }
                 children.clear()
-                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut children)
                 for i in 0..children.len() {
                     stack.push(step_enter(children[i], boundary, role_observe()))
                 }
             }
-            .Let { bindings, body } => {
+            .Let { bindings: bindings_sp, body } => {
+                let bindings = prog.local_init_slice(bindings_sp)
                 for i in 0..bindings.len() {
                     let local = bindings[i].local
                     let init = bindings[i].init
@@ -478,7 +484,8 @@ priv fn index_uses(
                 }
                 stack.push(step_enter(body, scope, role_observe()))
             }
-            .Call { callee, args } => {
+            .Call { callee, args: args_sp } => {
+                let args = prog.expr_slice(args_sp)
                 let core_opt = resolved_core(prog, facts, callee)
                 let is_edit = false
                 if core_opt is .Some(op) {
@@ -496,7 +503,8 @@ priv fn index_uses(
                     stack.push(step_enter(args[i], scope, arg_role))
                 }
             }
-            .Construct { callee, args } => {
+            .Construct { callee, args: args_sp } => {
+                let args = prog.expr_slice(args_sp)
                 let core_opt = resolved_core(prog, facts, callee)
                 stack.push(step_enter(callee, boundary, role_observe()))
                 for i in 0..args.len() {
@@ -508,7 +516,8 @@ priv fn index_uses(
                     stack.push(step_enter(args[i], boundary, arg_role))
                 }
             }
-            .Fn { methods, .. } => {
+            .Fn(fid) => {
+                let methods = prog.fn_data(fid).methods
                 for i in 0..methods.len() {
                     record_captures(mut ea, methods[i].captures)
                     let frame = methods[i].body.index + 1
@@ -519,29 +528,47 @@ priv fn index_uses(
                     ))
                 }
             }
-            .Reify { metadata, captures, methods } => {
-                record_captures(mut ea, captures)
-                if metadata is .Some(meta) {
+            .Reify(rid) => {
+                let d = prog.reify_data(rid)
+                record_captures(mut ea, d.captures)
+                if d.metadata is .Some(meta) {
                     stack.push(step_enter(meta, boundary, role_store()))
                 }
                 stack.push(step_enter_fields(id))
-                for i in 0..methods.len() {
-                    record_captures(mut ea, methods[i].method.captures)
-                    let frame = methods[i].method.body.index + 1
+                for i in 0..d.methods.len() {
+                    record_captures(mut ea, d.methods[i].method.captures)
+                    let frame = d.methods[i].method.body.index + 1
                     stack.push(step_enter(
-                        methods[i].method.body,
+                        d.methods[i].method.body,
                         Scope { frame, region_id: boundary.region_id },
                         role_observe()
                     ))
                 }
                 stack.push(step_leave_fields(id))
             }
-            .ExtendType { methods, .. } | .DefType { methods, .. } => {
+            .ExtendType(etid) => {
+                let methods = prog.extend_type_data(etid).methods
                 for i in 0..methods.len() {
                     record_captures(mut ea, methods[i].method.captures)
                 }
                 children.clear()
-                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut children)
+                for i in 0..children.len() {
+                    let ch = children[i]
+                    stack.push(step_enter(
+                        ch,
+                        Scope { frame: ch.index + 1, region_id: boundary.region_id },
+                        role_observe()
+                    ))
+                }
+            }
+            .DefType(dtid) => {
+                let methods = prog.def_type_data(dtid).methods
+                for i in 0..methods.len() {
+                    record_captures(mut ea, methods[i].method.captures)
+                }
+                children.clear()
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut children)
                 for i in 0..children.len() {
                     let ch = children[i]
                     stack.push(step_enter(
@@ -554,7 +581,8 @@ priv fn index_uses(
             _ => {
                 let is_store = false
                 match prog.exprs[id.index].kind {
-                    .JsTemplate { segments, .. } => {
+                    .JsTemplate(tid) => {
+                        let segments = prog.js_template_data(tid).segments
                         if !segments.is_empty()
                             && segments[0] == "({"
                             && segments[segments.len() - 1] == "})"
@@ -585,7 +613,7 @@ priv fn index_uses(
                     _ => boundary
                 }
                 children.clear()
-                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut children)
                 for i in 0..children.len() {
                     stack.push(step_enter(children[i], child_scope, child_role))
                 }
@@ -602,7 +630,7 @@ priv fn index_uses(
             ea.exprs[id.index].uses.crosses_boundary = true
             ea.exprs[id.index].may_have_effects = true
             children.clear()
-            light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
+            light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut children)
             for ci in 0..children.len() {
                 seen[children[ci].index] = 2
             }
@@ -904,7 +932,8 @@ priv fn evaluate(
                 }
             }
         }
-        .Map(items) => {
+        .Map(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             let has_dyn = for i in 0..items.len() {
                 match prog.exprs[items[i].index].kind {
                     .Local(_) | .Call { .. } | .Global(_) => break true
@@ -918,7 +947,8 @@ priv fn evaluate(
                 eval_constructor(ea, prog, mut value, origin, items)
             }
         }
-        .Vector(items) => {
+        .Vector(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             let has_dyn = for i in 0..items.len() {
                 match prog.exprs[items[i].index].kind {
                     .Local(_) | .Call { .. } | .Global(_) => break true
@@ -931,7 +961,8 @@ priv fn evaluate(
                 eval_constructor(ea, prog, mut value, .Vector, items)
             }
         }
-        .Set(items) => {
+        .Set(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             let has_dyn = for i in 0..items.len() {
                 match prog.exprs[items[i].index].kind {
                     .Local(_) | .Call { .. } | .Global(_) => break true
@@ -944,7 +975,8 @@ priv fn evaluate(
                 eval_constructor(ea, prog, mut value, .Set, items)
             }
         }
-        .Call { callee, args } => {
+        .Call { callee, args: args_sp } => {
+            let args = prog.expr_slice(args_sp)
             if resolved_core(prog, facts, callee) is .Some(core) {
                 match core {
                     .ArrayMap | .HashMap => {
@@ -1019,7 +1051,7 @@ pub fn EditAnalysis.local(ea: EditAnalysis, local: light_cljs.ir.LocalId) -> Loc
 priv fn is_assoc_valid(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
     match prog.exprs[id.index].kind {
         .Call { callee, args } => {
-            prog.exprs[callee.index].kind is .CoreFn(.Assoc) && valid_edit(.Assoc, args.len())
+            prog.exprs[callee.index].kind is .CoreFn(.Assoc) && valid_edit(.Assoc, args.count())
         }
         _ => false
     }
@@ -1075,7 +1107,8 @@ priv fn keyword_batch(
         if !is_assoc_valid(prog, call) {
             return .None
         }
-        let .Call { args: call_args, .. } = prog.exprs[call.index].kind else { return .None }
+        let .Call { args: call_args_sp, .. } = prog.exprs[call.index].kind else { return .None }
+        let call_args = prog.expr_slice(call_args_sp)
         let pairs_len = call_args.len() - 1
         if args.len() + pairs_len > 1 + 2 * 128 {
             return .None
@@ -1108,7 +1141,8 @@ priv fn keyword_batch(
         let .Some(next) = value.uses.sole_receiver() else { break }
         let next_ok = false
         if is_assoc_valid(prog, next) {
-            if prog.exprs[next.index].kind is .Call { args: next_args, .. } {
+            if prog.exprs[next.index].kind is .Call { args: next_args_sp, .. } {
+                let next_args = prog.expr_slice(next_args_sp)
                 next_ok = next_args[0] == call
             }
         }
@@ -1162,11 +1196,13 @@ pub fn keyword_assocs(
         if !is_assoc_valid(prog, id) {
             continue
         }
-        let .Call { args: outer, .. } = prog.exprs[id.index].kind else { continue }
+        let .Call { args: outer_sp, .. } = prog.exprs[id.index].kind else { continue }
+        let outer = prog.expr_slice(outer_sp)
         if !is_assoc_valid(prog, outer[0]) {
             continue
         }
-        let .Call { args: inner, .. } = prog.exprs[outer[0].index].kind else { continue }
+        let .Call { args: inner_sp, .. } = prog.exprs[outer[0].index].kind else { continue }
+        let inner = prog.expr_slice(inner_sp)
         if !(prog.exprs[inner[1].index].kind is .Keyword(_))
             || !simple_item(prog, inner[2])
             || !(prog.exprs[outer[1].index].kind is .Keyword(_))
@@ -1198,9 +1234,9 @@ pub fn keyword_assocs(
             break
         }
         let res: Option<(light_cljs.ir.ExprId, Vec<light_cljs.ir.ExprId>)> = match prog.exprs[base.index].kind {
-            .Nil => keyword_batch(idx_ea, prog, inf, outer[0], base, empty_items)
-            .Map(items) => keyword_batch(idx_ea, prog, inf, outer[0], base, items)
-            .Call { args, .. } => keyword_batch(idx_ea, prog, inf, outer[0], base, args)
+            .Nil => keyword_batch(idx_ea, prog, inf, outer[0], base, empty_items.view_of())
+            .Map(items) => keyword_batch(idx_ea, prog, inf, outer[0], base, prog.expr_slice(items))
+            .Call { args, .. } => keyword_batch(idx_ea, prog, inf, outer[0], base, prog.expr_slice(args))
             _ => .None
         }
         if res is .Some((last, batch_args)) {

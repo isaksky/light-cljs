@@ -179,7 +179,7 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_str(",q=")
             out.push_byte(if quoted { '1' } else { '0' })
             out.push_byte(',')
-            push_eid_list(mut out, items)
+            push_eid_list(mut out, p.expr_slice(items))
             out.push_byte(')')
         }
         .DefinitionTest { value, unit } => {
@@ -211,7 +211,7 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_str(",sym=")
             push_named_lit(mut out, p, symbol)
             out.push_str(",meta=")
-            match metadata {
+            match metadata.to_opt() {
                 .Some(m) => out.push_u64(m.index)
                 .None => out.push_byte('-')
             }
@@ -227,12 +227,12 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             push_named_lit(mut out, p, nid)
             out.push_byte(')')
         }
-        .List(items) => { out.push_str("List"); push_eid_list(mut out, items) }
-        .Vector(items) => { out.push_str("Vec"); push_eid_list(mut out, items) }
-        .Map(items) => { out.push_str("Map"); push_eid_list(mut out, items) }
-        .Set(items) => { out.push_str("Set"); push_eid_list(mut out, items) }
-        .LiteralMap(items) => { out.push_str("LitMap"); push_eid_list(mut out, items) }
-        .LiteralSet(items) => { out.push_str("LitSet"); push_eid_list(mut out, items) }
+        .List(items) => { out.push_str("List"); push_eid_list(mut out, p.expr_slice(items)) }
+        .Vector(items) => { out.push_str("Vec"); push_eid_list(mut out, p.expr_slice(items)) }
+        .Map(items) => { out.push_str("Map"); push_eid_list(mut out, p.expr_slice(items)) }
+        .Set(items) => { out.push_str("Set"); push_eid_list(mut out, p.expr_slice(items)) }
+        .LiteralMap(items) => { out.push_str("LitMap"); push_eid_list(mut out, p.expr_slice(items)) }
+        .LiteralSet(items) => { out.push_str("LitSet"); push_eid_list(mut out, p.expr_slice(items)) }
         .CoreFn(cid) => {
             out.push_str("CoreFn(")
             out.push_str(cid.runtime_name())
@@ -249,7 +249,10 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_byte(')')
         }
         .JsArguments => out.push_str("JsArgs")
-        .JsTemplate { segments, args } => {
+        .JsTemplate(tid) => {
+            let jt = p.js_template_data(tid)
+            let segments = jt.segments
+            let args = jt.args
             out.push_str("JsTmpl([")
             for i in 0..segments.len() {
                 if i > 0 { out.push_byte(',') }
@@ -258,14 +261,14 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
                 out.push_byte('"')
             }
             out.push_str("],")
-            push_eid_list(mut out, args)
+            push_eid_list(mut out, p.expr_slice(args))
             out.push_byte(')')
         }
         .JsIndex { receiver, indices } => {
             out.push_str("JsIdx(r=")
             out.push_u64(receiver.index)
             out.push_byte(',')
-            push_eid_list(mut out, indices)
+            push_eid_list(mut out, p.expr_slice(indices))
             out.push_byte(')')
         }
         .JsDelete { receiver, key } => {
@@ -279,14 +282,18 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_str("QualMethod(c=")
             out.push_u64(class.index)
             out.push_str(",m=")
-            match method {
+            match p.opt_extra_str(method) {
                 .Some(m) => push_sanitized(mut out, m)
                 .None => out.push_byte('-')
             }
             out.push_byte(')')
         }
         .CopyArguments(e) => { out.push_str("CopyArgs("); out.push_u64(e.index); out.push_byte(')') }
-        .DefProtocol { global, methods, via_metadata } => {
+        .DefProtocol(dpid) => {
+            let dp = p.def_protocol_data(dpid)
+            let global = dp.global
+            let methods = dp.methods
+            let via_metadata = dp.via_metadata
             out.push_str("DefProto(g=")
             out.push_u64(global.index)
             out.push_str(",via=")
@@ -301,12 +308,17 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_str(",v=")
             out.push_u64(value.index)
             out.push_str(",k=")
-            push_sanitized(mut out, key)
+            push_sanitized(mut out, p.extra_str(key))
             out.push_str(",d=")
             out.push_byte(if direct { '1' } else { '0' })
             out.push_byte(')')
         }
-        .ExtendType { instance, return_target, target, methods } => {
+        .ExtendType(etid) => {
+            let et = p.extend_type_data(etid)
+            let instance = et.instance
+            let return_target = et.return_target
+            let target = et.target
+            let methods = et.methods
             out.push_str("ExtendType(inst=")
             out.push_byte(if instance { '1' } else { '0' })
             out.push_str(",ret=")
@@ -317,7 +329,11 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             push_dispatch_methods(mut out, methods)
             out.push_byte(')')
         }
-        .Reify { metadata, captures, methods } => {
+        .Reify(rid) => {
+            let rd = p.reify_data(rid)
+            let metadata = rd.metadata
+            let captures = rd.captures
+            let methods = rd.methods
             out.push_str("Reify(meta=")
             match metadata {
                 .Some(m) => out.push_u64(m.index)
@@ -329,8 +345,12 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             push_dispatch_methods(mut out, methods)
             out.push_byte(')')
         }
-        .DefType { record, global, methods, layout } => {
-            let lv = layout.view()
+        .DefType(dtid) => {
+            let dt = p.def_type_data(dtid)
+            let record = dt.record
+            let global = dt.global
+            let methods = dt.methods
+            let lv = dt.layout.view()
             out.push_str("DefType(rec=")
             out.push_byte(if record { '1' } else { '0' })
             out.push_str(",g=")
@@ -370,14 +390,14 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_str("Construct(c=")
             out.push_u64(callee.index)
             out.push_byte(',')
-            push_eid_list(mut out, args)
+            push_eid_list(mut out, p.expr_slice(args))
             out.push_byte(')')
         }
         .Assert { test_expr, message, form } => {
             out.push_str("Assert(t=")
             out.push_u64(test_expr.index)
             out.push_str(",m=")
-            match message {
+            match message.to_opt() {
                 .Some(m) => out.push_u64(m.index)
                 .None => out.push_byte('-')
             }
@@ -389,12 +409,12 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_str("Def(g=")
             out.push_u64(global.index)
             out.push_str(",init=")
-            match init {
+            match init.to_opt() {
                 .Some(i) => out.push_u64(i.index)
                 .None => out.push_byte('-')
             }
             out.push_str(",test=")
-            match test_expr {
+            match test_expr.to_opt() {
                 .Some(t) => out.push_u64(t.index)
                 .None => out.push_byte('-')
             }
@@ -409,7 +429,8 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_u64(value.index)
             out.push_byte(')')
         }
-        .Binding { bindings, body } => {
+        .Binding { bindings: bindings_sp, body } => {
+            let bindings = p.expr_pair_slice(bindings_sp)
             out.push_str("Binding([")
             for i in 0..bindings.len() {
                 if i > 0 { out.push_byte(',') }
@@ -437,16 +458,16 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_str("Prop(r=")
             out.push_u64(receiver.index)
             out.push_str(",p=")
-            push_sanitized(mut out, property)
+            push_sanitized(mut out, p.extra_str(property))
             out.push_byte(')')
         }
         .MethodCall { receiver, method, args } => {
             out.push_str("MethodCall(r=")
             out.push_u64(receiver.index)
             out.push_str(",m=")
-            push_sanitized(mut out, method)
+            push_sanitized(mut out, p.extra_str(method))
             out.push_byte(',')
-            push_eid_list(mut out, args)
+            push_eid_list(mut out, p.expr_slice(args))
             out.push_byte(')')
         }
         .If { test_expr, yes, no } => {
@@ -458,8 +479,9 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_u64(no.index)
             out.push_byte(')')
         }
-        .Do(items) => { out.push_str("Do"); push_eid_list(mut out, items) }
-        .Let { bindings, body } => {
+        .Do(items) => { out.push_str("Do"); push_eid_list(mut out, p.expr_slice(items)) }
+        .Let { bindings: bindings_sp, body } => {
+            let bindings = p.local_init_slice(bindings_sp)
             out.push_str("Let([")
             for i in 0..bindings.len() {
                 if i > 0 { out.push_byte(',') }
@@ -471,7 +493,8 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_u64(body.index)
             out.push_byte(')')
         }
-        .LetFn { bindings, body } => {
+        .LetFn { bindings: bindings_sp, body } => {
+            let bindings = p.local_init_slice(bindings_sp)
             out.push_str("LetFn([")
             for i in 0..bindings.len() {
                 if i > 0 { out.push_byte(',') }
@@ -483,7 +506,8 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_u64(body.index)
             out.push_byte(')')
         }
-        .Loop { target, bindings, body } => {
+        .Loop { target, bindings: bindings_sp, body } => {
+            let bindings = p.local_init_slice(bindings_sp)
             out.push_str("Loop(t=")
             out.push_u64(target.index)
             out.push_str(",[")
@@ -501,12 +525,16 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_str("Recur(t=")
             out.push_u64(target.index)
             out.push_byte(',')
-            push_eid_list(mut out, args)
+            push_eid_list(mut out, p.expr_slice(args))
             out.push_byte(')')
         }
         .Throw(e) => { out.push_str("Throw("); out.push_u64(e.index); out.push_byte(')') }
         .Await(e) => { out.push_str("Await("); out.push_u64(e.index); out.push_byte(')') }
-        .Try { body, catches, finally_expr } => {
+        .Try(tid) => {
+            let td = p.try_data(tid)
+            let body = td.body
+            let catches = td.catches
+            let finally_expr = td.finally_expr
             out.push_str("Try(body=")
             out.push_u64(body.index)
             out.push_str(",catches=[")
@@ -530,7 +558,8 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             }
             out.push_byte(')')
         }
-        .Case { strict, keyword_tests, test_expr, branches, default_branch } => {
+        .Case { strict, keyword_tests, test_expr, branches: branches_sp, default_branch } => {
+            let branches = p.expr_pair_slice(branches_sp)
             out.push_str("Case(strict=")
             out.push_byte(if strict { '1' } else { '0' })
             out.push_str(",kw=")
@@ -545,13 +574,16 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
                 out.push_u64(branches[i].second.index)
             }
             out.push_str("],def=")
-            match default_branch {
+            match default_branch.to_opt() {
                 .Some(d) => out.push_u64(d.index)
                 .None => out.push_byte('-')
             }
             out.push_byte(')')
         }
-        .Fn { name, methods } => {
+        .Fn(fid) => {
+            let fd = p.fn_data(fid)
+            let name = fd.name
+            let methods = fd.methods
             out.push_str("Fn(name=")
             match name {
                 .Some(n) => out.push_u64(n.index)
@@ -568,7 +600,7 @@ priv fn push_expr_kind(mut out: std.bytes.Bytes, p: light_cljs.ir.Program, kind:
             out.push_str("Call(c=")
             out.push_u64(callee.index)
             out.push_byte(',')
-            push_eid_list(mut out, args)
+            push_eid_list(mut out, p.expr_slice(args))
             out.push_byte(')')
         }
         .InstanceOf { class, value } => {

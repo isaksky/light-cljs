@@ -430,21 +430,22 @@ pub fn composite_of(
     kind: light_cljs.ir.ExprKind
 ) -> Option<(light_cljs.value_hash.Composite, Vec<light_cljs.ir.ExprId>)> {
     match kind {
-        .Vector(items) => .Some((.Vector, clone_expr_ids(items.view_of())))
-        .List(items) => .Some((.List, clone_expr_ids(items.view_of())))
+        .Vector(items) => .Some((.Vector, clone_expr_ids(prog.expr_slice(items))))
+        .List(items) => .Some((.List, clone_expr_ids(prog.expr_slice(items))))
         .Map(items) => {
-            let c: light_cljs.value_hash.Composite = if items.len() > 16 { .HashMap } else { .ArrayMap }
-            .Some((c, clone_expr_ids(items.view_of())))
+            let c: light_cljs.value_hash.Composite = if items.len > 16 { .HashMap } else { .ArrayMap }
+            .Some((c, clone_expr_ids(prog.expr_slice(items))))
         }
-        .Set(items) => {
+        .Set(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             let all_scalar = for i in 0..items.len() {
                 if !scalar_constant(prog.exprs[items[i].index].kind) { break false }
             } else { true }
             let c: light_cljs.value_hash.Composite = if all_scalar { .Set } else { .CheckedSet }
-            .Some((c, clone_expr_ids(items.view_of())))
+            .Some((c, clone_expr_ids(items)))
         }
-        .LiteralMap(items) => .Some((.LiteralMap, clone_expr_ids(items.view_of())))
-        .LiteralSet(items) => .Some((.LiteralSet, clone_expr_ids(items.view_of())))
+        .LiteralMap(items) => .Some((.LiteralMap, clone_expr_ids(prog.expr_slice(items))))
+        .LiteralSet(items) => .Some((.LiteralSet, clone_expr_ids(prog.expr_slice(items))))
         .WithMeta { value, metadata } => {
             match prog.exprs[value.index].kind {
                 .ReaderLiteral { kind: k, quoted: q, .. } => {
@@ -457,7 +458,7 @@ pub fn composite_of(
             .Some((.WithMeta, [value, metadata]))
         }
         .ReaderLiteral { kind: k, items, .. } => {
-            if k == .Uuid { .Some((.Uuid, clone_expr_ids(items.view_of()))) } else { .None }
+            if k == .Uuid { .Some((.Uuid, clone_expr_ids(prog.expr_slice(items)))) } else { .None }
         }
         _ => .None
     }
@@ -508,14 +509,15 @@ pub fn constant_nodes_fn(
     } else {
         match kind {
             .Vector(items) | .List(items) | .Map(items) | .LiteralMap(items) | .LiteralSet(items) => {
-                sum_child_nodes(prog, replaced, mut classes, items.view_of())
+                sum_child_nodes(prog, replaced, mut classes, prog.expr_slice(items))
             }
-            .Set(items) => {
+            .Set(items_sp) => {
+                let items = prog.expr_slice(items_sp)
                 let all_scalar = for i in 0..items.len() {
                     if !scalar_constant(prog.exprs[items[i].index].kind) { break false }
                 } else { true }
                 if all_scalar {
-                    sum_child_nodes(prog, replaced, mut classes, items.view_of())
+                    sum_child_nodes(prog, replaced, mut classes, items)
                 } else {
                     .None
                 }
@@ -542,7 +544,7 @@ pub fn constant_nodes_fn(
             }
             .ReaderLiteral { kind: k, items, .. } => {
                 if k == .Uuid && !str_bsearch(replaced, "uuid") {
-                    sum_child_nodes(prog, replaced, mut classes, items.view_of())
+                    sum_child_nodes(prog, replaced, mut classes, prog.expr_slice(items))
                 } else {
                     .None
                 }
@@ -771,11 +773,11 @@ priv fn fn_expr_of(prog: light_cljs.ir.Program, id_in: light_cljs.ir.ExprId) -> 
         match prog.exprs[id.index].kind {
             .Do(items) => {
                 if items.is_empty() { return .None }
-                id = items[items.len() - 1]
+                id = prog.expr_at(items, items.count() - 1)
             }
             .WithMeta { value, .. } => id = value
-            .Fn { name, .. } => {
-                return if name.is_none() { .Some(id) } else { .None }
+            .Fn(fid) => {
+                return if prog.fn_data(fid).name.is_none() { .Some(id) } else { .None }
             }
             _ => return .None
         }
@@ -791,19 +793,20 @@ priv fn scan_fn_names(
 ) {
     for index in start..end {
         match prog.exprs[index].kind {
-            .Fn { name, .. } => {
-                if name is .Some(loc) {
+            .Fn(fid) => {
+                if prog.fn_data(fid).name is .Some(loc) {
                     record(index, FunctionName { is_global: false, index: loc.index }, true)
                 }
             }
             .Def { global, init, .. } => {
-                if init is .Some(init_id) {
+                if init.to_opt() is .Some(init_id) {
                     if fn_expr_of(prog, init_id) is .Some(fid) {
                         record(fid.index, FunctionName { is_global: true, index: global.index }, true)
                     }
                 }
             }
-            .Let { bindings, .. } | .LetFn { bindings, .. } | .Loop { bindings, .. } => {
+            .Let { bindings: bindings_sp, .. } | .LetFn { bindings: bindings_sp, .. } | .Loop { bindings: bindings_sp, .. } => {
+                let bindings = prog.local_init_slice(bindings_sp)
                 for bi in 0..bindings.len() {
                     if fn_expr_of(prog, bindings[bi].init) is .Some(fid) {
                         record(fid.index, FunctionName { is_global: false, index: bindings[bi].local.index }, false)
@@ -1124,16 +1127,17 @@ pub fn original_name(prog: light_cljs.ir.Program, word: str) -> Option<str> {
     }
 }
 
-pub fn expr_reads_runtime(kind: light_cljs.ir.ExprKind) -> bool {
+pub fn expr_reads_runtime(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> bool {
     match kind {
         .Keyword(_) | .Symbol(_) | .List(_) | .Vector(_) | .Map(_) | .Set(_)
         | .LiteralMap(_) | .LiteralSet(_) | .CoreFn(_) | .ReaderLiteral { .. }
-        | .WithMeta { .. } | .Var { .. } | .WithOutStr(_) | .DefProtocol { .. }
-        | .ExtendType { .. } | .ProtocolPredicate { .. } | .Reify { .. }
-        | .DefType { .. } | .LoadableType => true
+        | .WithMeta { .. } | .Var { .. } | .WithOutStr(_) | .DefProtocol(_)
+        | .ExtendType(_) | .ProtocolPredicate { .. } | .Reify(_)
+        | .DefType(_) | .LoadableType => true
         .Assert { message, .. } => message.is_some()
         .Case { strict, keyword_tests, default_branch, .. } => !strict || keyword_tests || default_branch.is_none()
-        .Fn { methods, .. } => {
+        .Fn(fid) => {
+            let methods = prog.fn_data(fid).methods
             for i in 0..methods.len() {
                 if methods[i].rest.is_some() { return true }
             }
@@ -1200,7 +1204,8 @@ pub fn scan_local_flags_with_slots(
         let asg_hits: Vec<u32> = []
         for ei in st..en {
             match prog.exprs[ei].kind {
-                .JsTemplate { args, .. } => {
+                .JsTemplate(tid) => {
+                    let args = prog.expr_slice(prog.js_template_data(tid).args)
                     for ai in 0..args.len() {
                         if prog.exprs[args[ai].index].kind is .Local(loc) {
                             if compute_exposed { exp_hits.push(loc.index.to_u32()) }
@@ -1208,8 +1213,9 @@ pub fn scan_local_flags_with_slots(
                         }
                     }
                 }
-                .Fn { methods, .. } => {
+                .Fn(fid) => {
                     if compute_assignable {
+                        let methods = prog.fn_data(fid).methods
                         for mi in 0..methods.len() {
                             let m = methods[mi]
                             for pi in 0..m.params.len() { asg_hits.push(m.params[pi].index.to_u32()) }
@@ -1217,8 +1223,29 @@ pub fn scan_local_flags_with_slots(
                         }
                     }
                 }
-                .Reify { methods, .. } | .DefType { methods, .. } | .ExtendType { methods, .. } => {
+                .Reify(rid) => {
                     if compute_assignable {
+                        let methods = prog.reify_data(rid).methods
+                        for mi in 0..methods.len() {
+                            let m = methods[mi].method
+                            for pi in 0..m.params.len() { asg_hits.push(m.params[pi].index.to_u32()) }
+                            if m.rest is .Some(r) { asg_hits.push(r.index.to_u32()) }
+                        }
+                    }
+                }
+                .DefType(dtid) => {
+                    if compute_assignable {
+                        let methods = prog.def_type_data(dtid).methods
+                        for mi in 0..methods.len() {
+                            let m = methods[mi].method
+                            for pi in 0..m.params.len() { asg_hits.push(m.params[pi].index.to_u32()) }
+                            if m.rest is .Some(r) { asg_hits.push(r.index.to_u32()) }
+                        }
+                    }
+                }
+                .ExtendType(etid) => {
+                    if compute_assignable {
+                        let methods = prog.extend_type_data(etid).methods
                         for mi in 0..methods.len() {
                             let m = methods[mi].method
                             for pi in 0..m.params.len() { asg_hits.push(m.params[pi].index.to_u32()) }
@@ -1280,7 +1307,8 @@ pub fn scan_local_flags(
     }
     for ei in 0..prog.exprs.len() {
         match prog.exprs[ei].kind {
-            .JsTemplate { args, .. } => {
+            .JsTemplate(tid) => {
+                let args = prog.expr_slice(prog.js_template_data(tid).args)
                 for ai in 0..args.len() {
                     if prog.exprs[args[ai].index].kind is .Local(loc) {
                         if compute_exposed {
@@ -1296,8 +1324,9 @@ pub fn scan_local_flags(
                     }
                 }
             }
-            .Fn { methods, .. } => {
+            .Fn(fid) => {
                 if compute_assignable {
+                    let methods = prog.fn_data(fid).methods
                     for mi in 0..methods.len() {
                         let m = methods[mi]
                         for pi in 0..m.params.len() { assignable[m.params[pi].index] = true }
@@ -1305,8 +1334,29 @@ pub fn scan_local_flags(
                     }
                 }
             }
-            .Reify { methods, .. } | .DefType { methods, .. } | .ExtendType { methods, .. } => {
+            .Reify(rid) => {
                 if compute_assignable {
+                    let methods = prog.reify_data(rid).methods
+                    for mi in 0..methods.len() {
+                        let m = methods[mi].method
+                        for pi in 0..m.params.len() { assignable[m.params[pi].index] = true }
+                        if m.rest is .Some(r) { assignable[r.index] = true }
+                    }
+                }
+            }
+            .DefType(dtid) => {
+                if compute_assignable {
+                    let methods = prog.def_type_data(dtid).methods
+                    for mi in 0..methods.len() {
+                        let m = methods[mi].method
+                        for pi in 0..m.params.len() { assignable[m.params[pi].index] = true }
+                        if m.rest is .Some(r) { assignable[r.index] = true }
+                    }
+                }
+            }
+            .ExtendType(etid) => {
+                if compute_assignable {
+                    let methods = prog.extend_type_data(etid).methods
                     for mi in 0..methods.len() {
                         let m = methods[mi].method
                         for pi in 0..m.params.len() { assignable[m.params[pi].index] = true }
@@ -1333,7 +1383,8 @@ pub fn scan_unit_js_exposed_locals(prog: light_cljs.ir.Program, root: light_cljs
         let id = pending.pop() ?? light_cljs.ir.ExprId { index: 0 }
         if !seen.insert(id) { continue }
         match prog.exprs[id.index].kind {
-            .JsTemplate { args, .. } => {
+            .JsTemplate(tid) => {
+                let args = prog.expr_slice(prog.js_template_data(tid).args)
                 for ai in 0..args.len() {
                     if prog.exprs[args[ai].index].kind is .Local(loc) {
                         let _ = exposed.insert(loc)
@@ -1342,7 +1393,7 @@ pub fn scan_unit_js_exposed_locals(prog: light_cljs.ir.Program, root: light_cljs
             }
             _ => ()
         }
-        light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut pending)
+        light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut pending)
     }
     exposed
 }
@@ -1632,11 +1683,13 @@ pub fn write_record_kit_into(
     field_keywords: Map<str, u64>
     mut runtime: light_cljs.runtime_slice.RuntimeRoots
 ) {
-    let .DefType { global, layout, .. } = prog.exprs[expr.index].kind else {
+    let .DefType(dtid) = prog.exprs[expr.index].kind else {
         assert false
         return
     }
-    let lv = layout.view()
+    let dt = prog.def_type_data(dtid)
+    let global = dt.global
+    let lv = dt.layout.view()
     let binding = prog.globals[global.index]
     let members: Vec<str> = Vec.with_capacity(lv.fields.len())
     for i in 0..lv.fields.len() {
@@ -1946,8 +1999,8 @@ pub fn recurs_outward(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> 
         let cur = pending.pop() ?? light_cljs.ir.ExprId { index: 0 }
         match prog.exprs[cur.index].kind {
             .Recur { .. } => return true
-            .Fn { .. } | .Loop { .. } => ()
-            _ => light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut pending)
+            .Fn(_) | .Loop { .. } => ()
+            _ => light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut pending)
         }
     }
     false
@@ -1958,9 +2011,9 @@ pub fn reads_function_scope(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprI
     while pending.len() > 0 {
         let cur = pending.pop() ?? light_cljs.ir.ExprId { index: 0 }
         match prog.exprs[cur.index].kind {
-            .JsArguments | .CopyArguments(_) | .JsTemplate { .. } => return true
-            .Fn { .. } => ()
-            _ => light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut pending)
+            .JsArguments | .CopyArguments(_) | .JsTemplate(_) => return true
+            .Fn(_) => ()
+            _ => light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut pending)
         }
     }
     false
@@ -2225,9 +2278,10 @@ pub fn implements_with_meta_local(
                 t = inner
             }
             .Do(items) => {
-                if items.len() == 1 { t = items[0] } else { return .None }
+                if items.len == 1 { t = prog.expr_at(items, 0) } else { return .None }
             }
-            .Call { callee, args } => {
+            .Call { callee, args: args_sp } => {
+                let args = prog.expr_slice(args_sp)
                 if args.len() == 1 && !not_replaced {
                     if prog.exprs[callee.index].kind is .CoreFn(.Not) {
                         negated = !negated
@@ -2269,7 +2323,7 @@ pub fn is_non_fn_with_meta_target(
     match prog.exprs[id.index].kind {
         .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
         | .Vector(_) | .Map(_) | .Set(_) | .List(_) | .LiteralMap(_) | .LiteralSet(_)
-        | .ReaderLiteral { .. } | .Reify { .. } => true
+        | .ReaderLiteral { .. } | .Reify(_) => true
         .Construct { callee, .. } => {
             if prog.exprs[callee.index].kind is .Global(g) {
                 facts.definition(g).type_role().is_some()
@@ -2294,7 +2348,7 @@ pub fn is_non_fn_with_meta_target(
                     if facts.top_position(def_id).is_none() { return false }
                     match prog.exprs[def_id.index].kind {
                         .Def { init, .. } => {
-                            if init is .Some(init_id) {
+                            if init.to_opt() is .Some(init_id) {
                                 let empty_nfl: [light_cljs.ir.LocalId; 0] = []
                                 is_non_fn_with_meta_target(prog, facts, mutable_locals, empty_nfl, init_id, depth - 1)
                             } else {
@@ -2307,7 +2361,8 @@ pub fn is_non_fn_with_meta_target(
                 _ => false
             }
         }
-        .Call { callee, args } => {
+        .Call { callee, args: args_sp } => {
+            let args = prog.expr_slice(args_sp)
             match prog.exprs[callee.index].kind {
                 .CoreFn(.VaryMeta) => {
                     if args.is_empty() || !facts.core_slots_runtime_only() { return false }
@@ -2341,14 +2396,15 @@ pub fn is_non_fn_with_meta_target(
             if items.is_empty() {
                 true
             } else {
-                is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, items[items.len() - 1], depth - 1)
+                is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, prog.expr_at(items, items.count() - 1), depth - 1)
             }
         }
         .If { yes, no, .. } => {
             is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, yes, depth - 1)
                 && is_non_fn_with_meta_target(prog, facts, mutable_locals, non_fn_locals, no, depth - 1)
         }
-        .Let { bindings, body } => {
+        .Let { bindings: bindings_sp, body } => {
+            let bindings = prog.local_init_slice(bindings_sp)
             let scoped: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(non_fn_locals.len() + bindings.len())
             for i in 0..non_fn_locals.len() {
                 scoped.push(non_fn_locals[i])

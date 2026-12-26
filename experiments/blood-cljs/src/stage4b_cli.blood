@@ -110,7 +110,8 @@ priv fn dump_shapes(
                 out.push_byte(','); out.push_u64(b01(dispatcher))
                 out.push_byte(','); out.push_u64(b01(rerun))
                 out.push_str(") u=")
-                if prog.exprs[function.index].kind is .Fn { methods, .. } {
+                if prog.exprs[function.index].kind is .Fn(fid) {
+                    let methods = prog.fn_data(fid).methods
                     for m in 0..methods.len() {
                         out.push_byte(if cs.entry_used(gid, m) { '1' } else { '0' })
                     }
@@ -192,8 +193,12 @@ priv fn push_post_expr(mut out: std.bytes.Bytes, prog: light_cljs.ir.Program, id
             out.push_str("POST "); out.push_u64(idx); out.push_str(" Nil\n")
             true
         }
-        .DefType { record, global, layout, methods } => {
-            let lv = layout.view()
+        .DefType(dtid) => {
+            let dt = prog.def_type_data(dtid)
+            let record = dt.record
+            let global = dt.global
+            let methods = dt.methods
+            let lv = dt.layout.view()
             out.push_str("POST "); out.push_u64(idx)
             out.push_str(" DefType(r="); out.push_u64(b01(record))
             out.push_str(",g="); out.push_u64(global.index)
@@ -205,17 +210,22 @@ priv fn push_post_expr(mut out: std.bytes.Bytes, prog: light_cljs.ir.Program, id
             out.push_str(")\n")
             true
         }
-        .Reify { methods, .. } => {
+        .Reify(rid) => {
+            let methods = prog.reify_data(rid).methods
             out.push_str("POST "); out.push_u64(idx)
             out.push_str(" Reify(m="); out.push_u64(methods.len()); out.push_str(")\n")
             true
         }
-        .ExtendType { methods, .. } => {
+        .ExtendType(etid) => {
+            let methods = prog.extend_type_data(etid).methods
             out.push_str("POST "); out.push_u64(idx)
             out.push_str(" ExtendType(m="); out.push_u64(methods.len()); out.push_str(")\n")
             true
         }
-        .DefProtocol { global, methods, .. } => {
+        .DefProtocol(dpid) => {
+            let dp = prog.def_protocol_data(dpid)
+            let global = dp.global
+            let methods = dp.methods
             out.push_str("POST "); out.push_u64(idx)
             out.push_str(" DefProtocol(g="); out.push_u64(global.index)
             out.push_str(",m="); out.push_u64(methods.len()); out.push_str(")\n")

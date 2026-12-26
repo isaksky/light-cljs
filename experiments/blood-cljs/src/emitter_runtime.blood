@@ -174,8 +174,8 @@ pub fn Emitter.new(
     }
 }
 
-pub fn Emitter.note_runtime_expr(mut e: Emitter, kind: light_cljs.ir.ExprKind) {
-    if !e.needs_runtime && !e.has_direct && expr_reads_runtime(kind) {
+pub fn Emitter.note_runtime_expr(mut e: Emitter, prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) {
+    if !e.needs_runtime && !e.has_direct && expr_reads_runtime(prog, kind) {
         e.needs_runtime = true
     }
 }
@@ -244,34 +244,37 @@ pub fn Emitter.index_native_unit(mut e: Emitter, prog: light_cljs.ir.Program, ro
         let id = pending.pop() ?? light_cljs.ir.ExprId { index: 0 }
         if !seen.insert(id) { continue }
         match prog.exprs[id.index].kind {
-            .Call { callee, args } => {
-                if args.len() == 3 {
+            .Call { callee, args: args_sp } => {
+                if args_sp.len == 3 {
                     if prog.exprs[callee.index].kind is .CoreFn(.AddMethod) {
-                        let _ = e.native_multimethod_arguments.insert(args[2])
+                        let _ = e.native_multimethod_arguments.insert(prog.expr_at(args_sp, 2))
                     }
                 }
             }
             .SetGlobal { target, .. } => e.index_native_core_target(prog, target)
-            .Binding { bindings, .. } => {
+            .Binding { bindings: bindings_sp, .. } => {
+                let bindings = prog.expr_pair_slice(bindings_sp)
                 for bi in 0..bindings.len() {
                     e.index_native_core_target(prog, bindings[bi].first)
                 }
             }
-            .DefType { record, layout, methods, .. } => {
-                let lv = layout.view()
-                let is_native = !mutable_type_flag(record, lv)
-                for mi in 0..methods.len() {
-                    e.struct_targets.insert(methods[mi].method.target, is_native)
+            .DefType(dtid) => {
+                let dt = prog.def_type_data(dtid)
+                let lv = dt.layout.view()
+                let is_native = !mutable_type_flag(dt.record, lv)
+                for mi in 0..dt.methods.len() {
+                    e.struct_targets.insert(dt.methods[mi].method.target, is_native)
                 }
             }
-            .Reify { methods, .. } => {
-                for mi in 0..methods.len() {
-                    e.struct_targets.insert(methods[mi].method.target, false)
+            .Reify(rid) => {
+                let rd = prog.reify_data(rid)
+                for mi in 0..rd.methods.len() {
+                    e.struct_targets.insert(rd.methods[mi].method.target, false)
                 }
             }
             _ => ()
         }
-        light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut pending)
+        light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut pending)
     }
 }
 
@@ -998,9 +1001,10 @@ pub fn Emitter.this_free_global(
         .TypeFactory { .. } | .TypeMapFactory { .. } => true
         .Protocol(def_id) => {
             match prog.exprs[def_id.index].kind {
-                .DefProtocol { methods, .. } => {
-                    for i in 0..methods.len() {
-                        if methods[i].global == global { return true }
+                .DefProtocol(dpid) => {
+                    let dp = prog.def_protocol_data(dpid)
+                    for i in 0..dp.methods.len() {
+                        if dp.methods[i].global == global { return true }
                     }
                     false
                 }
@@ -1397,8 +1401,8 @@ pub fn Emitter.shaped(
 ) -> bool {
     if !e.has_constants || !e.constants.has_hashes { return false }
     match prog.exprs[id.index].kind {
-        .Map(items) => e.shaped_map(prog, manifest, app, shared, fns, items.view_of())
-        .Set(items) => e.shaped_set(prog, manifest, app, shared, fns, items.view_of())
+        .Map(items) => e.shaped_map(prog, manifest, app, shared, fns, prog.expr_slice(items))
+        .Set(items) => e.shaped_set(prog, manifest, app, shared, fns, prog.expr_slice(items))
         _ => false
     }
 }

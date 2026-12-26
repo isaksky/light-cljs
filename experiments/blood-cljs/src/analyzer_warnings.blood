@@ -68,20 +68,21 @@ priv fn diagnostic_type(
             diagnostic_type(program, body, locals, depth + 1)
         }
         .Do(items) => {
-            if items.len() == 0 {
+            if items.len == 0 {
                 diag_nil()
             } else {
-                diagnostic_type(program, items[items.len() - 1], locals, depth + 1)
+                diagnostic_type(program, program.extra_exprs[items.start.to_u64() + items.len.to_u64() - 1], locals, depth + 1)
             }
         }
         .If { yes, no, .. } => {
             diagnostic_type(program, yes, locals, depth + 1) | diagnostic_type(program, no, locals, depth + 1)
         }
         .Throw(_) | .Recur { .. } => 0
-        .Try { body, catches, .. } => {
-            let acc = diagnostic_type(program, body, locals, depth + 1)
-            for i in 0..catches.len() {
-                acc |= diagnostic_type(program, catches[i].body, locals, depth + 1)
+        .Try(tid) => {
+            let d = program.try_data(tid)
+            let acc = diagnostic_type(program, d.body, locals, depth + 1)
+            for i in 0..d.catches.len() {
+                acc |= diagnostic_type(program, d.catches[i].body, locals, depth + 1)
             }
             acc
         }
@@ -94,7 +95,8 @@ priv fn diagnostic_type(
             }
             _ => diag_any()
         }
-        .JsTemplate { segments, .. } => {
+        .JsTemplate(tid) => {
+            let segments = program.js_template_data(tid).segments
             if segments.len() == 1 && segments[0] == "({})" {
                 diag_object()
             } else if segments.len() > 0 && segments[0] == "({" && segments[segments.len() - 1] == "})" {
@@ -115,14 +117,16 @@ priv fn extend_arities(
 ) {
     for idx in start..end {
         match program.exprs[idx].kind {
-            .DefType { layout, .. } => {
-                if layout.view().constructor is .Some(g) {
+            .DefType(dtid) => {
+                let lv = program.def_type_data(dtid).layout.view()
+                if lv.constructor is .Some(g) {
                     let list = arities.remove(g) ?? []
-                    list.push(AritySpec { fixed: layout.view().fields.len(), variadic: false })
+                    list.push(AritySpec { fixed: lv.fields.len(), variadic: false })
                     arities.insert(g, move list)
                 }
             }
-            .Def { global, init: .Some(init_in), .. } => {
+            .Def { global, init: init_opt, .. } => {
+                let .Some(init_in) = init_opt.to_opt() else { continue }
                 let init = init_in
                 loop {
                     match program.exprs[init.index].kind {
@@ -131,7 +135,8 @@ priv fn extend_arities(
                     }
                 }
                 match program.exprs[init.index].kind {
-                    .Fn { methods, .. } => {
+                    .Fn(fid) => {
+                        let methods = program.fn_data(fid).methods
                         let list = arities.remove(global) ?? []
                         for mi in 0..methods.len() {
                             list.push(AritySpec {
@@ -228,18 +233,22 @@ priv fn expression_warnings(
             for ei in r.start..r.end {
                 match program.exprs[ei].kind {
                     .Let { bindings, .. } | .Loop { bindings, .. } => {
-                        for bi in 0..bindings.len() {
-                            let kind = diagnostic_type(program, bindings[bi].init, locals, 0)
-                            if record_local_kind(mut locals, bindings[bi].local, kind) {
+                        let s = bindings.start.to_u64()
+                        for bi in 0..bindings.len.to_u64() {
+                            let b = program.extra_local_inits[s + bi]
+                            let kind = diagnostic_type(program, b.init, locals, 0)
+                            if record_local_kind(mut locals, b.local, kind) {
                                 changed = true
                             }
                         }
                     }
                     .Recur { target, args } => {
                         let params = program.recur_targets[target.index].params
-                        let n = if params.len() < args.len() { params.len() } else { args.len() }
+                        let alen = args.len.to_u64()
+                        let n = if params.len() < alen { params.len() } else { alen }
+                        let s = args.start.to_u64()
                         for pi in 0..n {
-                            let kind = diagnostic_type(program, args[pi], locals, 0)
+                            let kind = diagnostic_type(program, program.extra_exprs[s + pi], locals, 0)
                             if record_local_kind(mut locals, params[pi], kind) {
                                 changed = true
                             }
@@ -283,15 +292,16 @@ priv fn expression_warnings(
             let warn_msg: str = ""
             match expr.kind {
                 .Call { callee, args } => {
+                    let arg_slice = program.expr_slice(args)
                     match program.exprs[callee.index].kind {
                         .CoreFn(core) => match core {
                             .Add | .Subtract | .Multiply | .Divide => {
-                                let types: Vec<u8> = Vec.with_capacity(args.len() + 1)
-                                if core == .Divide && args.len() == 1 {
+                                let types: Vec<u8> = Vec.with_capacity(arg_slice.len() + 1)
+                                if core == .Divide && arg_slice.len() == 1 {
                                     types.push(diag_number())
                                 }
-                                for ai in 0..args.len() {
-                                    types.push(diagnostic_type(program, args[ai], locals, 0))
+                                for ai in 0..arg_slice.len() {
+                                    types.push(diagnostic_type(program, arg_slice[ai], locals, 0))
                                 }
                                 let op_str = match core {
                                     .Add => "+"
@@ -331,14 +341,14 @@ priv fn expression_warnings(
                                 if alist.len() > 0 {
                                     let ok = for ai in 0..alist.len() {
                                         let spec = alist[ai]
-                                        if args.len() == spec.fixed || (spec.variadic && args.len() >= spec.fixed) {
+                                        if arg_slice.len() == spec.fixed || (spec.variadic && arg_slice.len() >= spec.fixed) {
                                             break true
                                         }
                                     } else { false }
                                     if !ok {
                                         let b = program.globals[global.index]
                                         warn_kind = .Some("fn-arity")
-                                        warn_msg = "Wrong number of args (${args.len()}) passed to ${b.ns}/${b.name}"
+                                        warn_msg = "Wrong number of args (${arg_slice.len()}) passed to ${b.ns}/${b.name}"
                                     }
                                 }
                             }
@@ -358,34 +368,37 @@ priv fn expression_warnings(
                     .JsIndex { receiver: recv, indices: idxs } => {
                         has_indexed = true
                         receiver = recv
-                        for k in 0..idxs.len() { indices.push(idxs[k]) }
+                        let s = idxs.start.to_u64()
+                        for k in 0..idxs.len.to_u64() { indices.push(program.extra_exprs[s + k]) }
                     }
                     .SetGlobal { target, value } => {
                         match program.exprs[target.index].kind {
                             .JsIndex { receiver: recv, indices: idxs } => {
                                 has_indexed = true
                                 receiver = recv
-                                for k in 0..idxs.len() { indices.push(idxs[k]) }
+                                let s = idxs.start.to_u64()
+                                for k in 0..idxs.len.to_u64() { indices.push(program.extra_exprs[s + k]) }
                                 val_opt = .Some(value)
                             }
                             _ => ()
                         }
                     }
                     .Call { callee, args } => {
+                        let arg_slice = program.expr_slice(args)
                         match program.exprs[callee.index].kind {
                             .CoreFn(.CheckedAGet) | .CoreFn(.CheckedAGetStrict) => {
-                                if args.len() >= 1 {
+                                if arg_slice.len() >= 1 {
                                     has_indexed = true
-                                    receiver = args[0]
-                                    for k in 1..args.len() { indices.push(args[k]) }
+                                    receiver = arg_slice[0]
+                                    for k in 1..arg_slice.len() { indices.push(arg_slice[k]) }
                                 }
                             }
                             .CoreFn(.CheckedASet) | .CoreFn(.CheckedASetStrict) => {
-                                if args.len() >= 2 {
+                                if arg_slice.len() >= 2 {
                                     has_indexed = true
-                                    receiver = args[0]
-                                    for k in 1..(args.len() - 1) { indices.push(args[k]) }
-                                    val_opt = .Some(args[args.len() - 1])
+                                    receiver = arg_slice[0]
+                                    for k in 1..(arg_slice.len() - 1) { indices.push(arg_slice[k]) }
+                                    val_opt = .Some(arg_slice[arg_slice.len() - 1])
                                 }
                             }
                             _ => ()

@@ -105,7 +105,8 @@ priv fn emit_body_once(
                                 decls.push_str(";\n")
                             }
                         }
-                        let .Fn { methods, .. } = prog.exprs[function.index].kind else { assert false; continue }
+                        let .Fn(fid) = prog.exprs[function.index].kind else { assert false; continue }
+                        let methods = prog.fn_data(fid).methods
                         for mi in 0..methods.len() {
                             if app.shapes.entry_used(light_cljs.ir.GlobalId { index: gid }, mi) {
                                 let nm = "g${gid}_$mi"
@@ -931,13 +932,13 @@ priv fn compute_scope_flags(prog: light_cljs.ir.Program) -> Vec<u8> {
             if expanded {
                 let comp = SCOPE_DONE | stmt_scope_flag(prog, id)
                 kids.clear()
-                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut kids)
+                light_cljs.ir.push_children(prog, prog.exprs[id.index].kind, mut kids)
                 for ki in 0..kids.len() { comp = comp | flags[kids[ki].index] }
                 flags[id.index] = comp
             } else {
                 pending.push((id, true))
                 kids.clear()
-                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut kids)
+                light_cljs.ir.push_children(prog, prog.exprs[id.index].kind, mut kids)
                 for ki in 0..kids.len() {
                     if (flags[kids[ki].index] & SCOPE_DONE) == 0 {
                         pending.push((kids[ki], false))
@@ -971,7 +972,7 @@ pub fn expr_weight(prog: light_cljs.ir.Program, root: light_cljs.ir.ExprId, mut 
         if expanded {
             let sum: u32 = 1
             kids.clear()
-            light_cljs.ir.push_children(prog.exprs[id.index].kind, mut kids)
+            light_cljs.ir.push_children(prog, prog.exprs[id.index].kind, mut kids)
             let mx: u32 = 0xFFFFFFFF
             for ki in 0..kids.len() {
                 let c = memo[kids[ki].index]
@@ -981,7 +982,7 @@ pub fn expr_weight(prog: light_cljs.ir.Program, root: light_cljs.ir.ExprId, mut 
         } else {
             stack.push((id, true))
             kids.clear()
-            light_cljs.ir.push_children(prog.exprs[id.index].kind, mut kids)
+            light_cljs.ir.push_children(prog, prog.exprs[id.index].kind, mut kids)
             for ki in 0..kids.len() {
                 if memo[kids[ki].index] == 0 { stack.push((kids[ki], false)) }
             }
@@ -1128,7 +1129,8 @@ priv struct TopItem {
 
 priv fn flatten_top(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId, context: light_cljs.ir.ExprContext, mut out: Vec<TopItem>) {
     match prog.exprs[id.index].kind {
-        .Do(body) => {
+        .Do(body_sp) => {
+            let body = prog.expr_slice(body_sp)
             if prog.namespace_entries.contains(id) {
                 out.push(TopItem { kind: .NamespaceEntry, id, context })
             }
@@ -1528,8 +1530,8 @@ priv fn collect_field_keywords(
     for ri in 0..canon_rk.len() { all_exprs.push(canon_rk[ri].expr) }
     for ei in 0..all_exprs.len() {
         let expr = all_exprs[ei]
-        let .DefType { layout, .. } = prog.exprs[expr.index].kind else { assert false; continue }
-        let lv = layout.view()
+        let .DefType(dtid) = prog.exprs[expr.index].kind else { assert false; continue }
+        let lv = prog.def_type_data(dtid).layout.view()
         for fi in 0..lv.fields.len() {
             let field = lv.fields[fi]
             if fkw.contains(field) { continue }
@@ -1814,7 +1816,8 @@ priv fn build_parallel_header(
                             header.push_str(";\n")
                         }
                     }
-                    let .Fn { methods, .. } = prog.exprs[function.index].kind else { assert false; continue }
+                    let .Fn(fid) = prog.exprs[function.index].kind else { assert false; continue }
+                    let methods = prog.fn_data(fid).methods
                     for mi in 0..methods.len() {
                         if app.shapes.entry_used(light_cljs.ir.GlobalId { index: gid }, mi) {
                             nm_buf.clear()

@@ -974,7 +974,7 @@ priv fn w_bindings(mut w: Writer, bindings: [light_cljs.namespace_artifact.Local
     }
 }
 
-priv fn w_kind(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artifact.ExprKind) {
+priv fn w_kind(mut w: Writer, mut it: Interner, ir: light_cljs.namespace_artifact.SemanticIr, kind: light_cljs.namespace_artifact.ExprKind) {
     match kind {
         .Nil => w_u8(mut w, 0)
         .Bool(v) => { w_u8(mut w, 1); w_bool(mut w, v) }
@@ -982,12 +982,12 @@ priv fn w_kind(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artif
         .String(s) => { w_u8(mut w, 3); w_index(mut w, s.index) }
         .Keyword(n) => { w_u8(mut w, 8); w_index(mut w, n.index) }
         .Symbol(n) => { w_u8(mut w, 9); w_index(mut w, n.index) }
-        .List(items) => { w_u8(mut w, 10); w_exprs(mut w, items) }
-        .Vector(items) => { w_u8(mut w, 11); w_exprs(mut w, items) }
-        .Map(items) => { w_u8(mut w, 12); w_exprs(mut w, items) }
-        .Set(items) => { w_u8(mut w, 13); w_exprs(mut w, items) }
-        .LiteralMap(items) => { w_u8(mut w, 14); w_exprs(mut w, items) }
-        .LiteralSet(items) => { w_u8(mut w, 15); w_exprs(mut w, items) }
+        .List(items) => { w_u8(mut w, 10); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .Vector(items) => { w_u8(mut w, 11); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .Map(items) => { w_u8(mut w, 12); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .Set(items) => { w_u8(mut w, 13); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .LiteralMap(items) => { w_u8(mut w, 14); w_exprs(mut w, ir.expr_span_slice(items)) }
+        .LiteralSet(items) => { w_u8(mut w, 15); w_exprs(mut w, ir.expr_span_slice(items)) }
         .CoreFn(id) => { w_u8(mut w, 16); w_uint(mut w, id.table_row()) }
         .Local(l) => { w_u8(mut w, 17); w_index(mut w, l.index) }
         .Global(g) => { w_u8(mut w, 18); w_global(mut w, g) }
@@ -1011,7 +1011,7 @@ priv fn w_kind(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artif
             w_u8(mut w, 44)
             w_index(mut w, receiver.index)
             w_str(mut w, mut it, method)
-            w_exprs(mut w, args)
+            w_exprs(mut w, ir.expr_span_slice(args))
         }
         .If { test_expr, yes, no } => {
             w_u8(mut w, 45)
@@ -1019,22 +1019,22 @@ priv fn w_kind(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artif
             w_index(mut w, yes.index)
             w_index(mut w, no.index)
         }
-        .Do(items) => { w_u8(mut w, 46); w_exprs(mut w, items) }
+        .Do(items) => { w_u8(mut w, 46); w_exprs(mut w, ir.expr_span_slice(items)) }
         .Let { bindings, body } => {
             w_u8(mut w, 47)
-            w_bindings(mut w, bindings)
+            w_bindings(mut w, ir.local_init_slice(bindings))
             w_index(mut w, body.index)
         }
         .Loop { target, bindings, body } => {
             w_u8(mut w, 49)
             w_index(mut w, target.index)
-            w_bindings(mut w, bindings)
+            w_bindings(mut w, ir.local_init_slice(bindings))
             w_index(mut w, body.index)
         }
         .Recur { target, args } => {
             w_u8(mut w, 50)
             w_index(mut w, target.index)
-            w_exprs(mut w, args)
+            w_exprs(mut w, ir.expr_span_slice(args))
         }
         .Fn { name, methods } => {
             w_u8(mut w, 55)
@@ -1046,19 +1046,19 @@ priv fn w_kind(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artif
         .Call { callee, args } => {
             w_u8(mut w, 56)
             w_index(mut w, callee.index)
-            w_exprs(mut w, args)
+            w_exprs(mut w, ir.expr_span_slice(args))
         }
-        other => w_kind_rare(mut w, mut it, other)
+        other => w_kind_rare(mut w, mut it, ir, other)
     }
 }
 
 @cold
-priv fn w_kind_rare(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_artifact.ExprKind) {
+priv fn w_kind_rare(mut w: Writer, mut it: Interner, ir: light_cljs.namespace_artifact.SemanticIr, kind: light_cljs.namespace_artifact.ExprKind) {
     match kind {
         .ReaderLiteral { kind: lk, items, quoted } => {
             w_u8(mut w, 4)
             w_u8(mut w, literal_tag(lk))
-            w_exprs(mut w, items)
+            w_exprs(mut w, ir.expr_span_slice(items))
             w_bool(mut w, quoted)
         }
         .DefinitionTest { value, unit } => {
@@ -1092,12 +1092,12 @@ priv fn w_kind_rare(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_
         .JsTemplate { segments, args } => {
             w_u8(mut w, 22)
             w_strs(mut w, mut it, segments)
-            w_exprs(mut w, args)
+            w_exprs(mut w, ir.expr_span_slice(args))
         }
         .JsIndex { receiver, indices } => {
             w_u8(mut w, 23)
             w_index(mut w, receiver.index)
-            w_exprs(mut w, indices)
+            w_exprs(mut w, ir.expr_span_slice(indices))
         }
         .JsDelete { receiver, key } => {
             w_u8(mut w, 24)
@@ -1156,7 +1156,7 @@ priv fn w_kind_rare(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_
         .Construct { callee, args } => {
             w_u8(mut w, 32)
             w_index(mut w, callee.index)
-            w_exprs(mut w, args)
+            w_exprs(mut w, ir.expr_span_slice(args))
         }
         .Assert { test_expr, message, form } => {
             w_u8(mut w, 33)
@@ -1172,8 +1172,9 @@ priv fn w_kind_rare(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_
         }
         .Binding { bindings, body } => {
             w_u8(mut w, 36)
-            w_uint(mut w, bindings.len())
-            for p in bindings {
+            let bslice = ir.expr_pair_slice(bindings)
+            w_uint(mut w, bslice.len())
+            for p in bslice {
                 w_index(mut w, p.first.index)
                 w_index(mut w, p.second.index)
             }
@@ -1190,7 +1191,7 @@ priv fn w_kind_rare(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_
         .BindingExists(v) => { w_u8(mut w, 41); w_index(mut w, v.index) }
         .LetFn { bindings, body } => {
             w_u8(mut w, 48)
-            w_bindings(mut w, bindings)
+            w_bindings(mut w, ir.local_init_slice(bindings))
             w_index(mut w, body.index)
         }
         .Throw(v) => { w_u8(mut w, 51); w_index(mut w, v.index) }
@@ -1213,8 +1214,9 @@ priv fn w_kind_rare(mut w: Writer, mut it: Interner, kind: light_cljs.namespace_
             w_bool(mut w, strict)
             w_bool(mut w, keyword_tests)
             w_index(mut w, test_expr.index)
-            w_uint(mut w, branches.len())
-            for b in branches {
+            let brslice = ir.expr_pair_slice(branches)
+            w_uint(mut w, brslice.len())
+            for b in brslice {
                 w_index(mut w, b.first.index)
                 w_index(mut w, b.second.index)
             }
@@ -1272,7 +1274,7 @@ priv fn w_ir(mut w: Writer, mut it: Interner, ir: light_cljs.namespace_artifact.
         w_u8(mut w, ctx_tag | (if e.compile_half { 4u8 } else { 0u8 }))
         w_bytes(mut w, e.span)
         w_source(mut w, e.source)
-        w_kind(mut w, mut it, e.kind)
+        w_kind(mut w, mut it, ir, e.kind)
     }
 }
 

@@ -83,7 +83,8 @@ test "stage12 direct for populates FnMethod captures for outer locals" {
     }
     let captured_count: u64 = 0
     for ei in 0..prog.exprs.len() {
-        if prog.exprs[ei].kind is .Fn { methods, .. } {
+        if prog.exprs[ei].kind is .Fn(fid) {
+            let methods = prog.fn_data(fid).methods
             for mi in 0..methods.len() {
                 for ci in 0..methods[mi].captures.len() {
                     if methods[mi].captures[ci].index == oidx {

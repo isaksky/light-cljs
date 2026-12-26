@@ -16,10 +16,12 @@ priv fn an_protocol_metadata(
     let midx = an_expr_idx(a, meta_id)
     match a.program.exprs[midx].kind {
         .Map(existing) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(existing.len() + entries.len())
-            for i in 0..existing.len() { out.push(existing[i]) }
+            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(existing.len.to_u64() + entries.len())
+            let s = existing.start.to_u64()
+            for i in 0..existing.len.to_u64() { out.push(a.program.extra_exprs[s + i]) }
             for i in 0..entries.len() { out.push(entries[i]) }
-            a.program.exprs[midx].kind = .Map(move out)
+            let next_sp = a.program.replace_expr_slice(existing, out.view_of())
+            a.program.exprs[midx].kind = .Map(next_sp)
             a.dirty_meta_globals.push(global.index)
         }
         _ => ()
@@ -51,7 +53,8 @@ priv fn an_protocol_predicate_form(
         .Ok(.CoreFn(_)) => {
             let cid: light_cljs.core_fn_id.CoreFnId = if direct { .Implements } else { .Satisfies }
             let callee = an_push(mut a, .CoreFn(cid), sp, .Value)
-            .Call { callee, args: [proto_expr, val_expr] }
+            let args_sp = an_push_expr2(mut a, proto_expr, val_expr)
+            .Call { callee, args: args_sp }
         }
         _ => {
             let key: str = match res {
@@ -64,7 +67,8 @@ priv fn an_protocol_predicate_form(
                     .None => "${a.ns}/$spelling"
                 }
             }
-            .ProtocolPredicate { protocol: proto_expr, value: val_expr, key, direct }
+            let key_id = a.program.push_extra_str(move key)
+            .ProtocolPredicate { protocol: proto_expr, value: val_expr, key: key_id, direct }
         }
     }
     an_push(mut a, move kind, sp, context)
@@ -165,7 +169,8 @@ priv fn an_defprotocol_form(
                     fail an_error(a, spec, .InvalidForm("protocol method requires a signature"))
                 }
                 let sp = a.nodes[spec.index].span
-                let al_expr = an_push(mut a, .List(move arglists), sp, .Value)
+                let al_sp = an_push_exprs(mut a, arglists.view_of())
+                let al_expr = an_push(mut a, .List(al_sp), sp, .Value)
                 let mmeta: Vec<light_cljs.ir.ExprId> = [
                     an_ir_kw(mut a, .None, "protocol"),
                     an_ir_sym(mut a, .Some(a.ns.clone()), proto_local_name),
@@ -185,7 +190,8 @@ priv fn an_defprotocol_form(
                     an_ir_kw(mut a, .None, "doc"),
                     doc
                 ]
-                sigs.push(an_push(mut a, .Map(move s_entries), sp, .Value))
+                let se_sp = an_push_exprs(mut a, s_entries.view_of())
+                sigs.push(an_push(mut a, .Map(se_sp), sp, .Value))
                 let new_pm = light_cljs.ir.ProtocolMethod {
                     global: method,
                     key: "$proto_name/$method_name",
@@ -212,12 +218,14 @@ priv fn an_defprotocol_form(
         }
     }
     metadata.push(an_ir_kw(mut a, .None, "sigs"))
-    metadata.push(an_push(mut a, .Map(move sigs), a.nodes[id.index].span, .Value))
+    let sigs_sp = an_push_exprs(mut a, sigs.view_of())
+    metadata.push(an_push(mut a, .Map(sigs_sp), a.nodes[id.index].span, .Value))
     an_protocol_metadata(mut a, global, metadata)
     let methods_copy: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(methods.len())
     for i in 0..methods.len() { methods_copy.push(methods[i].clone()) }
     a.program.protocols.insert(global, move methods_copy)
-    an_push(mut a, .DefProtocol { global, methods: move methods, via_metadata }, a.nodes[id.index].span, context)
+    let dpid = a.program.push_def_protocol_data(light_cljs.ir.DefProtocolData { global, methods: move methods, via_metadata })
+    an_push(mut a, .DefProtocol(dpid), a.nodes[id.index].span, context)
 }
 
 priv fn is_builtin_protocol(name: str) -> bool {
@@ -745,7 +753,8 @@ priv fn an_extend_type_form(
     let method_args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - 1)
     for i in 1..args.len() { method_args.push(args[i]) }
     let methods = an_object_methods(mut a, id, method_args, fields, false, is_native_target)?
-    an_push(mut a, .ExtendType { instance, return_target: false, target: target_expr, methods: move methods }, a.nodes[id.index].span, context)
+    let etid = a.program.push_extend_type_data(light_cljs.ir.ExtendTypeData { instance, return_target: false, target: target_expr, methods: move methods })
+    an_push(mut a, .ExtendType(etid), a.nodes[id.index].span, context)
 }
 
 priv fn clone_type_fields(src: [TypeField]) -> Vec<TypeField> {
@@ -768,12 +777,14 @@ priv fn an_specify_form(
     let target = an_non_tail_form(mut a, args[0], .Value)?
     if copy {
         let callee = an_push(mut a, .CoreFn(.Clone), sp, .Value)
-        target = an_push(mut a, .Call { callee, args: [target] }, sp, .Value)
+        let args_sp = an_push_expr1(mut a, target)
+        target = an_push(mut a, .Call { callee, args: args_sp }, sp, .Value)
     }
     let method_args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(args.len() - 1)
     for i in 1..args.len() { method_args.push(args[i]) }
     let methods = an_object_methods(mut a, id, method_args, [], false, false)?
-    an_push(mut a, .ExtendType { instance: true, return_target: true, target, methods: move methods }, sp, context)
+    let etid = a.program.push_extend_type_data(light_cljs.ir.ExtendTypeData { instance: true, return_target: true, target, methods: move methods })
+    an_push(mut a, .ExtendType(etid), sp, context)
 }
 
 priv fn an_extend_protocol_form(
@@ -815,7 +826,8 @@ priv fn an_extend_protocol_form(
     for si in 0..specs.len() {
         forms.push(an_extend_type_form(mut a, id, specs[si], .Discard)?)
     }
-    an_push(mut a, .Do(move forms), a.nodes[id.index].span, context)
+    let forms_sp = an_push_exprs(mut a, forms.view_of())
+    an_push(mut a, .Do(forms_sp), a.nodes[id.index].span, context)
 }
 
 priv fn an_type_field_names(
@@ -930,23 +942,28 @@ priv fn an_type_form(
         let vec_end = p_cur + 1
         let list_end = vec_end + 1
         let map_end = list_end + 1
-        let arg_vec = an_push(mut a, .Vector(move param_syms), light_cljs.tokenizer.Span { start: vec_start, end: vec_end }, .Value)
-        let arg_list = an_push(mut a, .List([arg_vec]), light_cljs.tokenizer.Span { start: list_start, end: list_end }, .Value)
+        let ps_sp = an_push_exprs(mut a, param_syms.view_of())
+        let arg_vec = an_push(mut a, .Vector(ps_sp), light_cljs.tokenizer.Span { start: vec_start, end: vec_end }, .Value)
+        let av_sp = an_push_expr1(mut a, arg_vec)
+        let arg_list = an_push(mut a, .List(av_sp), light_cljs.tokenizer.Span { start: list_start, end: list_end }, .Value)
         let meta_entries: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(4)
         meta_entries.push(k_doc)
         meta_entries.push(v_doc)
         meta_entries.push(k_al)
         meta_entries.push(arg_list)
-        let meta_expr = an_push(mut a, .Map(move meta_entries), light_cljs.tokenizer.Span { start: 0, end: map_end }, .Value)
+        let me_sp = an_push_exprs(mut a, meta_entries.view_of())
+        let meta_expr = an_push(mut a, .Map(me_sp), light_cljs.tokenizer.Span { start: 0, end: map_end }, .Value)
         let prov: Vec<light_cljs.ir.ExprId> = []
         an_definition_provenance(mut a, id, mut prov)
         let midx = an_expr_idx(a, meta_expr)
         match a.program.exprs[midx].kind {
             .Map(existing) => {
-                let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(existing.len() + prov.len())
-                for ei in 0..existing.len() { out.push(existing[ei]) }
+                let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(existing.len.to_u64() + prov.len())
+                let s = existing.start.to_u64()
+                for ei in 0..existing.len.to_u64() { out.push(a.program.extra_exprs[s + ei]) }
                 for pi in 0..prov.len() { out.push(prov[pi]) }
-                a.program.exprs[midx].kind = .Map(move out)
+                let next_sp = a.program.replace_expr_slice(existing, out.view_of())
+                a.program.exprs[midx].kind = .Map(next_sp)
             }
             _ => ()
         }
@@ -982,7 +999,8 @@ priv fn an_type_form(
     if an_record_field_count(a, global).is_none() {
         a.record_field_counts.insert(global.index, fields.len())
     }
-    an_push(mut a, .DefType { record, global, methods: move methods, layout: move layout }, a.nodes[id.index].span, context)
+    let dtid = a.program.push_def_type_data(light_cljs.ir.DefTypeData { record, global, methods: move methods, layout: move layout })
+    an_push(mut a, .DefType(dtid), a.nodes[id.index].span, context)
 }
 
 priv fn an_raw_type_form(
@@ -1042,7 +1060,8 @@ priv fn an_raw_type_form(
     if an_record_field_count(a, global).is_none() {
         a.record_field_counts.insert(global.index, fields.len())
     }
-    an_push(mut a, .DefType { record, global, methods: [], layout: move layout }, a.nodes[id.index].span, context)
+    let dtid = a.program.push_def_type_data(light_cljs.ir.DefTypeData { record, global, methods: [], layout: move layout })
+    an_push(mut a, .DefType(dtid), a.nodes[id.index].span, context)
 }
 
 priv fn an_reify_form(
@@ -1087,5 +1106,6 @@ priv fn an_reify_form(
         }
     }
     let methods = an_object_methods(mut a, id, args, [], true, false)?
-    an_push(mut a, .Reify { metadata: .None, captures: move rev_caps, methods: move methods }, a.nodes[id.index].span, context)
+    let rid = a.program.push_reify_data(light_cljs.ir.ReifyData { metadata: .None, captures: move rev_caps, methods: move methods })
+    an_push(mut a, .Reify(rid), a.nodes[id.index].span, context)
 }

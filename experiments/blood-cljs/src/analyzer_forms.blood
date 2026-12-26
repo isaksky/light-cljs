@@ -74,7 +74,7 @@ priv fn an_catalog_definition_group(mut a: Analyzer, expr: light_cljs.ir.ExprId)
         let value = pending.pop() catch { std.NotFound { .. } => break }
         let kind = a.program.exprs[an_expr_idx(a, value)].kind
         match kind {
-            .Fn { .. } | .Reify { .. } | .DefType { .. } | .ExtendType { .. } => continue
+            .Fn(_) | .Reify(_) | .DefType(_) | .ExtendType(_) => continue
             .Def { init, .. } => {
                 if init.is_some() {
                     found = true
@@ -83,7 +83,7 @@ priv fn an_catalog_definition_group(mut a: Analyzer, expr: light_cljs.ir.ExprId)
             }
             _ => ()
         }
-        light_cljs.program_fragment.visit_children(kind, { child =>
+        light_cljs.program_fragment.visit_children(a.program, kind, { child =>
             pending.push(child)
         })
     }
@@ -131,7 +131,7 @@ priv fn an_form_inner(
             let cs = clone_node_ids(children)
             let val = an_list(mut a, id, cs, context)?
             let wants_meta = match a.program.exprs[an_expr_idx(a, val)].kind {
-                .Fn { .. } | .Reify { .. } => true
+                .Fn(_) | .Reify(_) => true
                 _ => false
             }
             if wants_meta {
@@ -199,7 +199,8 @@ priv fn an_value_form(
             for i in 0..cs.len() {
                 items.push(an_non_tail_form(mut a, cs[i], .Value)?)
             }
-            .Vector(move items)
+            let items_sp = an_push_exprs(mut a, items.view_of())
+            .Vector(items_sp)
         }
         .Collection { kind: .Map, children } => {
             attach_coll_meta = true
@@ -217,7 +218,8 @@ priv fn an_value_form(
             } else {
                 for i in 0..ordered.len() { items.push(an_non_tail_form(mut a, ordered[i], .Value)?) }
             }
-            if direct { .LiteralMap(move items) } else { .Map(move items) }
+            let items_sp = an_push_exprs(mut a, items.view_of())
+            if direct { .LiteralMap(items_sp) } else { .Map(items_sp) }
         }
         .Collection { kind: .Set, children } => {
             attach_coll_meta = true
@@ -227,7 +229,8 @@ priv fn an_value_form(
             let ordered = an_source_set_order(mut a, id, cs)?
             let items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(ordered.len())
             for i in 0..ordered.len() { items.push(an_non_tail_form(mut a, ordered[i], .Value)?) }
-            if direct { .LiteralSet(move items) } else { .Set(move items) }
+            let items_sp = an_push_exprs(mut a, items.view_of())
+            if direct { .LiteralSet(items_sp) } else { .Set(items_sp) }
         }
         .Symbol => {
             an_validate_symbol(a, id)?
@@ -341,7 +344,8 @@ priv fn an_reader_literal_fast(
     } else {
         items.push(an_datum(mut a, payload_nid, .Value)?)
     }
-    an_push(mut a, .ReaderLiteral { kind, items: move items, quoted }, sp, context)
+    let items_sp = an_push_exprs(mut a, items.view_of())
+    an_push(mut a, .ReaderLiteral { kind, items: items_sp, quoted }, sp, context)
 }
 
 priv fn an_list(
@@ -352,7 +356,7 @@ priv fn an_list(
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let sp = a.nodes[id.index].span
     if children.len() == 0 {
-        return an_push(mut a, .List([]), sp, context)
+        return an_push(mut a, .List(light_cljs.ir.ExprSpan.empty()), sp, context)
     }
     let op_nid = children[0]
     let args: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len() - 1)
@@ -419,7 +423,8 @@ priv fn an_list(
                     let cargs: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(args.len())
                     for i in 0..args.len() { cargs.push(an_non_tail_form(mut a, args[i], .Value)?) }
                     let final_args = an_record_constructor_args(mut a, op_nid, callee, move cargs)
-                    return an_push(mut a, .Construct { callee, args: move final_args }, sp, context)
+                    let args_sp = an_push_exprs(mut a, final_args.view_of())
+                    return an_push(mut a, .Construct { callee, args: args_sp }, sp, context)
                 }
             }
             match op_name {
@@ -589,7 +594,8 @@ priv fn an_multimethod_declaration_stub(
             an_push(mut a, .Nil, sp, .Value)
         }
         let callee = an_push(mut a, .CoreFn(.AddMethod), sp, .Value)
-        an_push(mut a, .Call { callee, args: [t_expr] }, sp, context)
+        let args_sp = an_push_expr1(mut a, t_expr)
+        an_push(mut a, .Call { callee, args: args_sp }, sp, context)
     }
 }
 
@@ -617,7 +623,8 @@ priv fn an_direct_defmethod(
                 an_push(mut a, .Nil, sp, .Value)
             }
             let callee = an_push(mut a, .CoreFn(.AddMethod), sp, .Value)
-            an_push(mut a, .Call { callee, args: [t_expr] }, sp, context)
+            let args_sp = an_push_expr1(mut a, t_expr)
+            an_push(mut a, .Call { callee, args: args_sp }, sp, context)
         }
         a.macro_depth -= 1
         a.top_level = prev_top
@@ -649,7 +656,8 @@ priv fn an_direct_defmethod(
         let mf_e = an_non_tail_form(mut a, args[0], .Value)?
         let dv_e = an_non_tail_form(mut a, args[1], .Value)?
         let fn_e = an_fn_form(mut a, id, fn_args, .Value)?
-        an_push(mut a, .Call { callee, args: [mf_e, dv_e, fn_e] }, sp, context)
+        let args_sp = an_push_expr3(mut a, mf_e, dv_e, fn_e)
+        an_push(mut a, .Call { callee, args: args_sp }, sp, context)
     }
     a.macro_depth -= 1
     a.top_level = prev_top
@@ -743,7 +751,8 @@ priv fn an_direct_defmulti(
             entries.push(an_datum(mut a, dnid, .Value)?)
         }
         an_definition_provenance(mut a, id, mut entries)
-        let metadata = an_push(mut a, .Map(move entries), sp, .Value)
+        let meta_sp = an_push_exprs(mut a, entries.view_of())
+        let metadata = an_push(mut a, .Map(meta_sp), sp, .Value)
         let gname = an_global_name(a, global.index)
         an_set_global_metadata(mut a, global.index, .Some(metadata))
         let prev_def = std.mem.replace(mut a.definition_name, .Some(gname))
@@ -754,24 +763,29 @@ priv fn an_direct_defmulti(
             let dispatch_e = an_non_tail_form(mut a, dispatch_nid, .Value)?
             let def_kw = an_ir_kw_at(mut a, .None, "default", sp)
             let hier_callee = an_push(mut a, .CoreFn(.GetGlobalHierarchy), sp, .Value)
-            let hier_e = an_push(mut a, .Call { callee: hier_callee, args: [] }, sp, .Value)
+            let hier_e = an_push(mut a, .Call { callee: hier_callee, args: light_cljs.ir.ExprSpan.empty() }, sp, .Value)
             let atom1_c = an_push(mut a, .CoreFn(.Atom), sp, .Value)
-            let em1 = an_push(mut a, .Map([]), sp, .Value)
-            let a1 = an_push(mut a, .Call { callee: atom1_c, args: [em1] }, sp, .Value)
+            let em1 = an_push(mut a, .Map(light_cljs.ir.ExprSpan.empty()), sp, .Value)
+            let a1_sp = an_push_expr1(mut a, em1)
+            let a1 = an_push(mut a, .Call { callee: atom1_c, args: a1_sp }, sp, .Value)
             let atom2_c = an_push(mut a, .CoreFn(.Atom), sp, .Value)
-            let em2 = an_push(mut a, .Map([]), sp, .Value)
-            let a2 = an_push(mut a, .Call { callee: atom2_c, args: [em2] }, sp, .Value)
+            let em2 = an_push(mut a, .Map(light_cljs.ir.ExprSpan.empty()), sp, .Value)
+            let a2_sp = an_push_expr1(mut a, em2)
+            let a2 = an_push(mut a, .Call { callee: atom2_c, args: a2_sp }, sp, .Value)
             let atom3_c = an_push(mut a, .CoreFn(.Atom), sp, .Value)
-            let em3 = an_push(mut a, .Map([]), sp, .Value)
-            let a3 = an_push(mut a, .Call { callee: atom3_c, args: [em3] }, sp, .Value)
+            let em3 = an_push(mut a, .Map(light_cljs.ir.ExprSpan.empty()), sp, .Value)
+            let a3_sp = an_push_expr1(mut a, em3)
+            let a3 = an_push(mut a, .Call { callee: atom3_c, args: a3_sp }, sp, .Value)
             let atom4_c = an_push(mut a, .CoreFn(.Atom), sp, .Value)
             let nil_v = an_push(mut a, .Nil, sp, .Value)
-            let a4 = an_push(mut a, .Call { callee: atom4_c, args: [nil_v] }, sp, .Value)
-            an_push(mut a, .Construct { callee: mf_callee, args: [qsym, dispatch_e, def_kw, hier_e, a1, a2, a3, a4] }, sp, .Value)
+            let a4_sp = an_push_expr1(mut a, nil_v)
+            let a4 = an_push(mut a, .Call { callee: atom4_c, args: a4_sp }, sp, .Value)
+            let mf_args_sp = an_push_exprs(mut a, [qsym, dispatch_e, def_kw, hier_e, a1, a2, a3, a4])
+            an_push(mut a, .Construct { callee: mf_callee, args: mf_args_sp }, sp, .Value)
         }
         a.definition_name = move prev_def
         let init_e = init_res?
-        an_push(mut a, .Def { global, init: .Some(init_e), test_expr: .None, once: true }, sp, context)
+        an_push(mut a, .Def { global, init: light_cljs.ir.OptExprId.some(init_e), test_expr: light_cljs.ir.OptExprId.none(), once: true }, sp, context)
     }
     a.macro_depth -= 1
     a.top_level = prev_top
@@ -2225,8 +2239,10 @@ priv fn an_direct_short_circuit(
             (y, n)
         }
         let if_e = an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: no_e }, sp, body_ctx)
-        let do_e = an_push(mut a, .Do([if_e]), sp, body_ctx)
-        an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: temp_lid, init: init_e }], body: do_e }, sp, context)
+        let do_sp = an_push_expr1(mut a, if_e)
+        let do_e = an_push(mut a, .Do(do_sp), sp, body_ctx)
+        let li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: temp_lid, init: init_e })
+        an_push(mut a, .Let { bindings: li_sp, body: do_e }, sp, context)
     }
     a.scopes.pop() catch { std.NotFound { .. } => [] }
     res?
@@ -2246,7 +2262,8 @@ priv fn an_direct_cond_binding_yes(
         let inner_init = an_push(mut a, .Local(temp_lid), sp, .Value)
         let sym_lid = an_bind(mut a, sym_nid)?
         let inner_body = an_body(mut a, then_nodes, sp, body_ctx)?
-        an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: sym_lid, init: inner_init }], body: inner_body }, sp, body_ctx)
+        let li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: sym_lid, init: inner_init })
+        an_push(mut a, .Let { bindings: li_sp, body: inner_body }, sp, body_ctx)
     }
     a.scopes.pop() catch { std.NotFound { .. } => [] }
     yres?
@@ -2271,7 +2288,8 @@ priv fn an_direct_cond_binding(
         let test_e: light_cljs.ir.ExprId = if is_some {
             let callee = an_push(mut a, .CoreFn(.IsNil), sp, .Value)
             let arg0 = an_push(mut a, .Local(temp_lid), sp, .Value)
-            an_push(mut a, .Call { callee, args: [arg0] }, sp, .Value)
+            let args_sp = an_push_expr1(mut a, arg0)
+            an_push(mut a, .Call { callee, args: args_sp }, sp, .Value)
         } else {
             an_push(mut a, .Local(temp_lid), sp, .Value)
         }
@@ -2291,8 +2309,10 @@ priv fn an_direct_cond_binding(
             (y, n)
         }
         let if_e = an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: no_e }, sp, body_ctx)
-        let do_e = an_push(mut a, .Do([if_e]), sp, body_ctx)
-        an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: temp_lid, init: init_e }], body: do_e }, sp, context)
+        let do_sp = an_push_expr1(mut a, if_e)
+        let do_e = an_push(mut a, .Do(do_sp), sp, body_ctx)
+        let li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: temp_lid, init: init_e })
+        an_push(mut a, .Let { bindings: li_sp, body: do_e }, sp, context)
     }
     a.scopes.pop() catch { std.NotFound { .. } => [] }
     res?
@@ -2380,8 +2400,10 @@ priv fn an_direct_cond_thread(
         bindings.push(light_cljs.ir.LocalInit { local: prev_lid, init: init0 })
         if count == 0 {
             let ret_e = an_push(mut a, .Local(prev_lid), sp, body_ctx)
-            let do_e = an_push(mut a, .Do([ret_e]), sp, body_ctx)
-            an_push(mut a, .Let { bindings: move bindings, body: do_e }, sp, context)
+            let do_sp = an_push_expr1(mut a, ret_e)
+            let do_e = an_push(mut a, .Do(do_sp), sp, body_ctx)
+            let b_sp = an_push_local_inits(mut a, bindings.view_of())
+            an_push(mut a, .Let { bindings: b_sp, body: do_e }, sp, context)
         } else {
             let body_e = light_cljs.ir.ExprId { index: 0 }
             for ci in 0..count {
@@ -2392,7 +2414,8 @@ priv fn an_direct_cond_thread(
                 let test_e: light_cljs.ir.ExprId = if some {
                     let nil_callee = an_push(mut a, .CoreFn(.IsNil), sp, .Value)
                     let nil_arg = an_push(mut a, .Local(prev_lid), sp, .Value)
-                    an_push(mut a, .Call { callee: nil_callee, args: [nil_arg] }, sp, .Value)
+                    let args_sp = an_push_expr1(mut a, nil_arg)
+                    an_push(mut a, .Call { callee: nil_callee, args: args_sp }, sp, .Value)
                 } else {
                     an_non_tail_form(mut a, args[base], .Value)?
                 }
@@ -2443,8 +2466,10 @@ priv fn an_direct_cond_thread(
                     prev_lid = next_lid
                 }
             }
-            let do_e = an_push(mut a, .Do([body_e]), sp, body_ctx)
-            an_push(mut a, .Let { bindings: move bindings, body: do_e }, sp, context)
+            let do_sp = an_push_expr1(mut a, body_e)
+            let do_e = an_push(mut a, .Do(do_sp), sp, body_ctx)
+            let b_sp = an_push_local_inits(mut a, bindings.view_of())
+            an_push(mut a, .Let { bindings: b_sp, body: do_e }, sp, context)
         }
     }
     a.scopes.pop() catch { std.NotFound { .. } => [] }
@@ -2678,9 +2703,11 @@ priv fn an_direct_defn(
             }
         }
     }
-    entries.push(an_push(mut a, .List(move al_items), sp, .Value))
+    let al_sp = an_push_exprs(mut a, al_items.view_of())
+    entries.push(an_push(mut a, .List(al_sp), sp, .Value))
     an_definition_provenance(mut a, id, mut entries)
-    let metadata = an_push(mut a, .Map(move entries), sp, .Value)
+    let me_sp = an_push_exprs(mut a, entries.view_of())
+    let metadata = an_push(mut a, .Map(me_sp), sp, .Value)
     let gname = an_global_name(a, global.index)
     if an_global_flags(a, global.index).meta_declared {
         match (an_global_declared_arglists(a, global.index), an_metadata_value(a, metadata, "arglists")) {
@@ -2735,7 +2762,7 @@ priv fn an_direct_defn(
         a.top_level = prev_top
         a.definition_name = move prev_def
         let init_e = init_res?
-        return .Some(an_push(mut a, .Def { global, init: .Some(init_e), test_expr: .None, once: false }, sp, context))
+        return .Some(an_push(mut a, .Def { global, init: light_cljs.ir.OptExprId.some(init_e), test_expr: light_cljs.ir.OptExprId.none(), once: false }, sp, context))
     }
     let prev_r = a.recur_target
     a.recur_target = .None
@@ -2753,7 +2780,7 @@ priv fn an_direct_defn(
             fail light_cljs.ir.AnalysisError { kind: move kind, span: err.span }
         }
     }
-    .Some(an_push(mut a, .Def { global, init: .Some(init_e), test_expr: .None, once: false }, sp, context))
+    .Some(an_push(mut a, .Def { global, init: light_cljs.ir.OptExprId.some(init_e), test_expr: light_cljs.ir.OptExprId.none(), once: false }, sp, context))
 }
 
 priv fn an_prealloc_flat_pattern_temps(
@@ -2918,7 +2945,8 @@ priv fn an_emit_flat_destructure_bindings(
                 let s = an_push_temp_local(mut a, seq_name, sp)
                 let sc = an_push(mut a, .CoreFn(.Seq), sp, .Value)
                 let wa = an_push(mut a, .Local(whole), sp, .Value)
-                let s_init = an_push(mut a, .Call { callee: sc, args: [wa] }, sp, .Value)
+                let s_sp = an_push_expr1(mut a, wa)
+                let s_init = an_push(mut a, .Call { callee: sc, args: s_sp }, sp, .Value)
                 bindings.push(light_cljs.ir.LocalInit { local: s, init: s_init })
                 s
             } else {
@@ -2943,11 +2971,13 @@ priv fn an_emit_flat_destructure_bindings(
                         temp_pos += 1
                         let fc = an_push(mut a, .CoreFn(.First), sp, .Value)
                         let sa1 = an_push(mut a, .Local(seq_lid), sp, .Value)
-                        let fi_e = an_push(mut a, .Call { callee: fc, args: [sa1] }, sp, .Value)
+                        let fi_sp = an_push_expr1(mut a, sa1)
+                        let fi_e = an_push(mut a, .Call { callee: fc, args: fi_sp }, sp, .Value)
                         bindings.push(light_cljs.ir.LocalInit { local: first_v, init: fi_e })
                         let nc = an_push(mut a, .CoreFn(.Next), sp, .Value)
                         let sa2 = an_push(mut a, .Local(seq_lid), sp, .Value)
-                        let ni_e = an_push(mut a, .Call { callee: nc, args: [sa2] }, sp, .Value)
+                        let ni_sp = an_push_expr1(mut a, sa2)
+                        let ni_e = an_push(mut a, .Call { callee: nc, args: ni_sp }, sp, .Value)
                         seq_lid = an_push_temp_local(mut a, seq_name, sp)
                         bindings.push(light_cljs.ir.LocalInit { local: seq_lid, init: ni_e })
                         an_push(mut a, .Local(first_v), sp, .Value)
@@ -2956,7 +2986,8 @@ priv fn an_emit_flat_destructure_bindings(
                         let wa = an_push(mut a, .Local(whole), sp, .Value)
                         let idx_e = an_push(mut a, .Number(idx.to_f64()), sp, .Value)
                         let nil_e = an_push(mut a, .Nil, sp, .Value)
-                        an_push(mut a, .Call { callee: nth_c, args: [wa, idx_e, nil_e] }, sp, .Value)
+                        let nth_sp = an_push_expr3(mut a, wa, idx_e, nil_e)
+                        an_push(mut a, .Call { callee: nth_c, args: nth_sp }, sp, .Value)
                     }
                     let elem_lid = an_bind(mut a, part)?
                     bindings.push(light_cljs.ir.LocalInit { local: elem_lid, init: item_e })
@@ -2993,10 +3024,12 @@ priv fn an_emit_flat_destructure_bindings(
             bindings.push(light_cljs.ir.LocalInit { local: whole, init: init_e })
             let is_seq_c = an_push(mut a, .CoreFn(.IsSeq), sp, .Value)
             let w_arg1 = an_push(mut a, .Local(whole), sp, .Value)
-            let test_e = an_push(mut a, .Call { callee: is_seq_c, args: [w_arg1] }, sp, .Value)
+            let t_sp = an_push_expr1(mut a, w_arg1)
+            let test_e = an_push(mut a, .Call { callee: is_seq_c, args: t_sp }, sp, .Value)
             let s2m_c = an_push(mut a, .CoreFn(.SeqToMap), sp, .Value)
             let w_arg2 = an_push(mut a, .Local(whole), sp, .Value)
-            let yes_e = an_push(mut a, .Call { callee: s2m_c, args: [w_arg2] }, sp, .Value)
+            let y_sp = an_push_expr1(mut a, w_arg2)
+            let yes_e = an_push(mut a, .Call { callee: s2m_c, args: y_sp }, sp, .Value)
             let no_e = an_push(mut a, .Local(whole), sp, .Value)
             let whole_if = an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: no_e }, sp, .Value)
             let whole2 = an_push_temp_local(mut a, whole_name, sp)
@@ -3015,14 +3048,14 @@ priv fn an_emit_flat_destructure_bindings(
                 let get_c = an_push(mut a, .CoreFn(.Get), sp, .Value)
                 let w_arg = an_push(mut a, .Local(whole2), sp, .Value)
                 let kw_e = an_ir_kw_at(mut a, .None, kname, sp)
-                let g_args: Vec<light_cljs.ir.ExprId> = match def_opt {
+                let g_sp: light_cljs.ir.ExprSpan = match def_opt {
                     .Some(ov_nid) => {
                         let def_e = an_non_tail_form(mut a, ov_nid, .Value)?
-                        [w_arg, kw_e, def_e]
+                        an_push_expr3(mut a, w_arg, kw_e, def_e)
                     }
-                    .None => [w_arg, kw_e]
+                    .None => an_push_expr2(mut a, w_arg, kw_e)
                 }
-                let val_e = an_push(mut a, .Call { callee: get_c, args: move g_args }, sp, .Value)
+                let val_e = an_push(mut a, .Call { callee: get_c, args: g_sp }, sp, .Value)
                 let klid = an_bind(mut a, knid)?
                 bindings.push(light_cljs.ir.LocalInit { local: klid, init: val_e })
             }
@@ -3057,7 +3090,8 @@ priv fn an_direct_let_destructured(
             an_emit_flat_destructure_bindings(mut a, sp, pat, init_e, temp_names.view_of(), mut temp_pos, mut bindings)?
         }
         let body = an_body(mut a, body_nodes, sp, body_ctx)?
-        an_push(mut a, .Let { bindings: move bindings, body }, sp, context)
+        let b_sp = an_push_local_inits(mut a, bindings.view_of())
+        an_push(mut a, .Let { bindings: b_sp, body }, sp, context)
     }
     a.scopes.pop() catch { std.NotFound { .. } => [] }
     res?
@@ -3086,7 +3120,8 @@ priv fn an_direct_as_thread(
         }
         let tail_nid = if form_count > 0 { args[n - 1] } else { args[1] }
         let body = an_body(mut a, [tail_nid], sp, body_ctx)?
-        an_push(mut a, .Let { bindings: move bindings, body }, sp, context)
+        let b_sp = an_push_local_inits(mut a, bindings.view_of())
+        an_push(mut a, .Let { bindings: b_sp, body }, sp, context)
     }
     a.scopes.pop() catch { std.NotFound { .. } => [] }
     res?
@@ -3133,8 +3168,10 @@ priv fn an_direct_doto(
             body_exprs.push(call_e)
         }
         body_exprs.push(an_push(mut a, .Local(target_lid), sp, body_ctx))
-        let do_e = an_push(mut a, .Do(move body_exprs), sp, body_ctx)
-        an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: target_lid, init: init0 }], body: do_e }, sp, context)
+        let do_sp = an_push_exprs(mut a, body_exprs.view_of())
+        let do_e = an_push(mut a, .Do(do_sp), sp, body_ctx)
+        let li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: target_lid, init: init0 })
+        an_push(mut a, .Let { bindings: li_sp, body: do_e }, sp, context)
     }
     a.scopes.pop() catch { std.NotFound { .. } => [] }
     res?
@@ -3166,25 +3203,33 @@ priv fn an_direct_dotimes(
             let less_c = an_push(mut a, .CoreFn(.Less), sp, .Value)
             let la = an_push(mut a, .Local(idx_lid), sp, .Value)
             let lb = an_push(mut a, .Local(bound_lid), sp, .Value)
-            let test_e = an_push(mut a, .Call { callee: less_c, args: [la, lb] }, sp, .Value)
+            let lt_sp = an_push_expr2(mut a, la, lb)
+            let test_e = an_push(mut a, .Call { callee: less_c, args: lt_sp }, sp, .Value)
             let yes_items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(body_nodes.len() + 1)
             for bi in 0..body_nodes.len() {
                 yes_items.push(an_non_tail_form(mut a, body_nodes[bi], .Discard)?)
             }
             let inc_c = an_push(mut a, .CoreFn(.Inc), sp, .Value)
             let ia = an_push(mut a, .Local(idx_lid), sp, .Value)
-            let inc_e = an_push(mut a, .Call { callee: inc_c, args: [ia] }, sp, .Value)
-            yes_items.push(an_push(mut a, .Recur { target, args: [inc_e] }, sp, body_ctx))
-            let yes_e = an_push(mut a, .Do(move yes_items), sp, body_ctx)
+            let inc_sp = an_push_expr1(mut a, ia)
+            let inc_e = an_push(mut a, .Call { callee: inc_c, args: inc_sp }, sp, .Value)
+            let rec_sp = an_push_expr1(mut a, inc_e)
+            yes_items.push(an_push(mut a, .Recur { target, args: rec_sp }, sp, body_ctx))
+            let yes_sp = an_push_exprs(mut a, yes_items.view_of())
+            let yes_e = an_push(mut a, .Do(yes_sp), sp, body_ctx)
             let no_e = an_push(mut a, .Nil, sp, body_ctx)
             let if_e = an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: no_e }, sp, body_ctx)
-            let loop_do = an_push(mut a, .Do([if_e]), sp, body_ctx)
-            an_push(mut a, .Loop { target, bindings: [light_cljs.ir.LocalInit { local: idx_lid, init: zero_e }], body: loop_do }, sp, body_ctx)
+            let ld_sp = an_push_expr1(mut a, if_e)
+            let loop_do = an_push(mut a, .Do(ld_sp), sp, body_ctx)
+            let l_li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: idx_lid, init: zero_e })
+            an_push(mut a, .Loop { target, bindings: l_li_sp, body: loop_do }, sp, body_ctx)
         }
         a.scopes.pop() catch { std.NotFound { .. } => [] }
         let loop_e = loop_res?
-        let outer_do = an_push(mut a, .Do([loop_e]), sp, body_ctx)
-        an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: bound_lid, init: limit_e }], body: outer_do }, sp, context)
+        let od_sp = an_push_expr1(mut a, loop_e)
+        let outer_do = an_push(mut a, .Do(od_sp), sp, body_ctx)
+        let o_li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: bound_lid, init: limit_e })
+        an_push(mut a, .Let { bindings: o_li_sp, body: outer_do }, sp, context)
     }
     a.recur_target = prev_target
     a.scopes.pop() catch { std.NotFound { .. } => [] }
@@ -3209,12 +3254,14 @@ priv fn an_direct_while(
         for bi in 1..args.len() {
             yes_items.push(an_non_tail_form(mut a, args[bi], .Discard)?)
         }
-        yes_items.push(an_push(mut a, .Recur { target, args: [] }, sp, body_ctx))
-        let yes_e = an_push(mut a, .Do(move yes_items), sp, body_ctx)
+        yes_items.push(an_push(mut a, .Recur { target, args: light_cljs.ir.ExprSpan.empty() }, sp, body_ctx))
+        let yes_sp = an_push_exprs(mut a, yes_items.view_of())
+        let yes_e = an_push(mut a, .Do(yes_sp), sp, body_ctx)
         let no_e = an_push(mut a, .Nil, sp, body_ctx)
         let if_e = an_push(mut a, .If { test_expr: test_e, yes: yes_e, no: no_e }, sp, body_ctx)
-        let loop_do = an_push(mut a, .Do([if_e]), sp, body_ctx)
-        an_push(mut a, .Loop { target, bindings: [], body: loop_do }, sp, context)
+        let ld_sp = an_push_expr1(mut a, if_e)
+        let loop_do = an_push(mut a, .Do(ld_sp), sp, body_ctx)
+        an_push(mut a, .Loop { target, bindings: light_cljs.ir.LocalInitSpan.empty(), body: loop_do }, sp, context)
     }
     a.recur_target = prev_target
     a.scopes.pop() catch { std.NotFound { .. } => [] }
@@ -3251,12 +3298,14 @@ priv fn an_direct_condp(
         let v_init = an_non_tail_form(mut a, args[1], .Value)?
         let v_lid = an_push_temp_local(mut a, val_name, sp)
         let result = an_direct_condp_chain(mut a, sp, args, starts.view_of(), arrows.view_of(), matched_names.view_of(), 0, at < clauses_len, 2 + at, p_lid, v_lid, body_ctx)?
-        let outer_do = an_push(mut a, .Do([result]), sp, body_ctx)
+        let od_sp = an_push_expr1(mut a, result)
+        let outer_do = an_push(mut a, .Do(od_sp), sp, body_ctx)
+        let o_li_sp = an_push_local_inits(mut a, [
+            light_cljs.ir.LocalInit { local: p_lid, init: p_init },
+            light_cljs.ir.LocalInit { local: v_lid, init: v_init }
+        ])
         an_push(mut a, .Let {
-            bindings: [
-                light_cljs.ir.LocalInit { local: p_lid, init: p_init },
-                light_cljs.ir.LocalInit { local: v_lid, init: v_init }
-            ],
+            bindings: o_li_sp,
             body: outer_do
         }, sp, context)
     }
@@ -3283,14 +3332,15 @@ priv fn an_direct_condp_chain(
             an_form(mut a, args[default_idx], body_ctx)?
         } else {
             let va = an_push(mut a, .Local(v_lid), sp, .Value)
-            an_push(mut a, .Case { strict: true, keyword_tests: false, test_expr: va, branches: [], default_branch: .None }, sp, body_ctx)
+            an_push(mut a, .Case { strict: true, keyword_tests: false, test_expr: va, branches: light_cljs.ir.ExprPairSpan.empty(), default_branch: light_cljs.ir.OptExprId.none() }, sp, body_ctx)
         }
     }
     let st = starts[idx]
     let p_arg = an_push(mut a, .Local(p_lid), sp, .Value)
     let c_arg = an_non_tail_form(mut a, args[st], .Value)?
     let v_arg = an_push(mut a, .Local(v_lid), sp, .Value)
-    let test_e = an_push(mut a, .Call { callee: p_arg, args: [c_arg, v_arg] }, sp, .Value)
+    let t_sp = an_push_expr2(mut a, c_arg, v_arg)
+    let test_e = an_push(mut a, .Call { callee: p_arg, args: t_sp }, sp, .Value)
     if arrows[idx] {
         // Count arrows strictly after `idx` so outermost arrow uses highest gensym ID.
         let after: u64 = 0
@@ -3302,11 +3352,14 @@ priv fn an_direct_condp_chain(
             let mt = an_push(mut a, .Local(m_lid), sp, .Value)
             let fn_e = an_non_tail_form(mut a, args[st + 2], .Value)?
             let ma = an_push(mut a, .Local(m_lid), sp, .Value)
-            let call_rhs = an_push(mut a, .Call { callee: fn_e, args: [ma] }, sp, body_ctx)
+            let cr_sp = an_push_expr1(mut a, ma)
+            let call_rhs = an_push(mut a, .Call { callee: fn_e, args: cr_sp }, sp, body_ctx)
             let no_e = an_direct_condp_chain(mut a, sp, args, starts, arrows, matched_names, idx + 1, has_default, default_idx, p_lid, v_lid, body_ctx)?
             let if_e = an_push(mut a, .If { test_expr: mt, yes: call_rhs, no: no_e }, sp, body_ctx)
-            let inner_do = an_push(mut a, .Do([if_e]), sp, body_ctx)
-            an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: m_lid, init: test_e }], body: inner_do }, sp, body_ctx)
+            let id_sp = an_push_expr1(mut a, if_e)
+            let inner_do = an_push(mut a, .Do(id_sp), sp, body_ctx)
+            let m_li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: m_lid, init: test_e })
+            an_push(mut a, .Let { bindings: m_li_sp, body: inner_do }, sp, body_ctx)
         }
         a.scopes.pop() catch { std.NotFound { .. } => [] }
         m_res?
@@ -3398,7 +3451,9 @@ priv fn an_direct_js_obj(
             }
             segments.push("})")
         }
-        let obj_init = an_push(mut a, .JsTemplate { segments: move segments, args: move jt_args }, sp, .Value)
+        let jt_sp = an_push_exprs(mut a, jt_args.view_of())
+        let jt_id = a.program.push_js_template_data(light_cljs.ir.JsTemplateData { segments: move segments, args: jt_sp })
+        let obj_init = an_push(mut a, .JsTemplate(jt_id), sp, .Value)
         let obj_lid = an_push_temp_local(mut a, obj_name, sp)
         bindings.push(light_cljs.ir.LocalInit { local: obj_lid, init: obj_init })
         let body_exprs: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(symbols_i.len() + exprs_i.len() + 1)
@@ -3407,7 +3462,8 @@ priv fn an_direct_js_obj(
             let oa = an_push(mut a, .Local(obj_lid), sp, .Value)
             let ke = an_non_tail_form(mut a, args[pi * 2], .Value)?
             let ve = an_non_tail_form(mut a, args[pi * 2 + 1], .Value)?
-            let tgt = an_push(mut a, .JsIndex { receiver: oa, indices: [ke] }, sp, .Value)
+            let k_sp = an_push_expr1(mut a, ke)
+            let tgt = an_push(mut a, .JsIndex { receiver: oa, indices: k_sp }, sp, .Value)
             body_exprs.push(an_push(mut a, .SetGlobal { target: tgt, value: ve }, sp, .Discard))
         }
         for ei in 0..exprs_i.len() {
@@ -3415,12 +3471,15 @@ priv fn an_direct_js_obj(
             let oa = an_push(mut a, .Local(obj_lid), sp, .Value)
             let ka = an_push(mut a, .Local(key_lids[ei]), sp, .Value)
             let ve = an_non_tail_form(mut a, args[pi * 2 + 1], .Value)?
-            let tgt = an_push(mut a, .JsIndex { receiver: oa, indices: [ka] }, sp, .Value)
+            let k_sp = an_push_expr1(mut a, ka)
+            let tgt = an_push(mut a, .JsIndex { receiver: oa, indices: k_sp }, sp, .Value)
             body_exprs.push(an_push(mut a, .SetGlobal { target: tgt, value: ve }, sp, .Discard))
         }
         body_exprs.push(an_push(mut a, .Local(obj_lid), sp, body_ctx))
-        let do_e = an_push(mut a, .Do(move body_exprs), sp, body_ctx)
-        an_push(mut a, .Let { bindings: move bindings, body: do_e }, sp, context)
+        let do_sp = an_push_exprs(mut a, body_exprs.view_of())
+        let do_e = an_push(mut a, .Do(do_sp), sp, body_ctx)
+        let b_sp = an_push_local_inits(mut a, bindings.view_of())
+        an_push(mut a, .Let { bindings: b_sp, body: do_e }, sp, context)
     }
     a.scopes.pop() catch { std.NotFound { .. } => [] }
     .Some(res?)
@@ -3507,7 +3566,8 @@ priv fn an_direct_for(
                             let wl_res = try {
                                 let seq_c1 = an_push(mut a, .CoreFn(.Seq), sp, .Value)
                                 let ls_arg = an_push(mut a, .Local(loop_s_lid), sp, .Value)
-                                let sq_e = an_push(mut a, .Call { callee: seq_c1, args: [ls_arg] }, sp, .Value)
+                                let sq_sp = an_push_expr1(mut a, ls_arg)
+                                let sq_e = an_push(mut a, .Call { callee: seq_c1, args: sq_sp }, sp, .Value)
                                 let wl_lid = an_push_temp_local(mut a, wl_temp_name, sp)
                                 let wl_test = an_push(mut a, .Local(wl_lid), sp, .Value)
                                 let wl_yes: light_cljs.ir.ExprId = {
@@ -3517,22 +3577,26 @@ priv fn an_direct_for(
                                         let s_lid = an_push_temp_local(mut a, seq_name, sp)
                                         let cs_c = an_push(mut a, .CoreFn(.IsChunkedSeq), sp, .Value)
                                         let cs_a = an_push(mut a, .Local(s_lid), sp, .Value)
-                                        let cs_test = an_push(mut a, .Call { callee: cs_c, args: [cs_a] }, sp, .Value)
+                                        let cs_sp = an_push_expr1(mut a, cs_a)
+                                        let cs_test = an_push(mut a, .Call { callee: cs_c, args: cs_sp }, sp, .Value)
                                         // Chunk branch
                                         let chunk_branch: light_cljs.ir.ExprId = {
                                             a.scopes.push([])
                                             let cb_res = try {
                                                 let cf_c = an_push(mut a, .CoreFn(.ChunkFirst), sp, .Value)
                                                 let cf_a = an_push(mut a, .Local(s_lid), sp, .Value)
-                                                let cf_e = an_push(mut a, .Call { callee: cf_c, args: [cf_a] }, sp, .Value)
+                                                let cf_sp = an_push_expr1(mut a, cf_a)
+                                                let cf_e = an_push(mut a, .Call { callee: cf_c, args: cf_sp }, sp, .Value)
                                                 let c_lid = an_push_temp_local(mut a, "c__0_3__auto__", sp)
                                                 let cnt_c = an_push(mut a, .CoreFn(.Count), sp, .Value)
                                                 let cnt_a = an_push(mut a, .Local(c_lid), sp, .Value)
-                                                let cnt_e = an_push(mut a, .Call { callee: cnt_c, args: [cnt_a] }, sp, .Value)
+                                                let cnt_sp = an_push_expr1(mut a, cnt_a)
+                                                let cnt_e = an_push(mut a, .Call { callee: cnt_c, args: cnt_sp }, sp, .Value)
                                                 let sz_lid = an_push_temp_local(mut a, "size__0_4__auto__", sp)
                                                 let cbuf_c = an_push(mut a, .CoreFn(.ChunkBuffer), sp, .Value)
                                                 let cbuf_a = an_push(mut a, .Local(sz_lid), sp, .Value)
-                                                let cbuf_e = an_push(mut a, .Call { callee: cbuf_c, args: [cbuf_a] }, sp, .Value)
+                                                let cbuf_sp = an_push_expr1(mut a, cbuf_a)
+                                                let cbuf_e = an_push(mut a, .Call { callee: cbuf_c, args: cbuf_sp }, sp, .Value)
                                                 let buf_lid = an_push_temp_local(mut a, buf_name, sp)
                                                 let bool_c = an_push(mut a, .CoreFn(.Boolean), sp, .Value)
                                                 let inner_loop_e: light_cljs.ir.ExprId = {
@@ -3547,62 +3611,80 @@ priv fn an_direct_for(
                                                         let lt_c = an_push(mut a, .CoreFn(.Less), sp, .Value)
                                                         let lt_a = an_push(mut a, .Local(idx_lid), sp, .Value)
                                                         let lt_b = an_push(mut a, .Local(sz_lid), sp, .Value)
-                                                        let lt_e = an_push(mut a, .Call { callee: lt_c, args: [lt_a, lt_b] }, sp, .Value)
+                                                        let lt_sp = an_push_expr2(mut a, lt_a, lt_b)
+                                                        let lt_e = an_push(mut a, .Call { callee: lt_c, args: lt_sp }, sp, .Value)
                                                         let il_yes: light_cljs.ir.ExprId = {
                                                             a.scopes.push([])
                                                             let iy_res = try {
                                                                 let nth_c = an_push(mut a, .CoreFn(.NthProtocol), sp, .Value)
                                                                 let na = an_push(mut a, .Local(c_lid), sp, .Value)
                                                                 let nb = an_push(mut a, .Local(idx_lid), sp, .Value)
-                                                                let nth_e = an_push(mut a, .Call { callee: nth_c, args: [na, nb] }, sp, .Value)
+                                                                let nth_sp = an_push_expr2(mut a, na, nb)
+                                                                let nth_e = an_push(mut a, .Call { callee: nth_c, args: nth_sp }, sp, .Value)
                                                                 let user_lid = an_bind(mut a, bind_nid)?
                                                                 let ca_c = an_push(mut a, .CoreFn(.ChunkAppend), sp, .Value)
                                                                 let ca_b = an_push(mut a, .Local(buf_lid), sp, .Value)
                                                                 let body_v1 = an_non_tail_form(mut a, body_nid, .Value)?
-                                                                let ca_e = an_push(mut a, .Call { callee: ca_c, args: [ca_b, body_v1] }, sp, .Discard)
+                                                                let ca_sp = an_push_expr2(mut a, ca_b, body_v1)
+                                                                let ca_e = an_push(mut a, .Call { callee: ca_c, args: ca_sp }, sp, .Discard)
                                                                 let inc_c = an_push(mut a, .CoreFn(.Inc), sp, .Value)
                                                                 let inc_a = an_push(mut a, .Local(idx_lid), sp, .Value)
-                                                                let inc_e = an_push(mut a, .Call { callee: inc_c, args: [inc_a] }, sp, .Value)
-                                                                let rec_e = an_push(mut a, .Recur { target: idx_target, args: [inc_e] }, sp, .Return)
-                                                                let do_e = an_push(mut a, .Do([ca_e, rec_e]), sp, .Return)
-                                                                an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: user_lid, init: nth_e }], body: do_e }, sp, .Return)
+                                                                let inc_sp = an_push_expr1(mut a, inc_a)
+                                                                let inc_e = an_push(mut a, .Call { callee: inc_c, args: inc_sp }, sp, .Value)
+                                                                let rec_sp = an_push_expr1(mut a, inc_e)
+                                                                let rec_e = an_push(mut a, .Recur { target: idx_target, args: rec_sp }, sp, .Return)
+                                                                let do_sp = an_push_expr2(mut a, ca_e, rec_e)
+                                                                let do_e = an_push(mut a, .Do(do_sp), sp, .Return)
+                                                                let li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: user_lid, init: nth_e })
+                                                                an_push(mut a, .Let { bindings: li_sp, body: do_e }, sp, .Return)
                                                             }
                                                             a.scopes.pop() catch { std.NotFound { .. } => [] }
                                                             iy_res?
                                                         }
                                                         let il_no = an_push(mut a, .Bool(true), sp, .Return)
                                                         let il_if = an_push(mut a, .If { test_expr: lt_e, yes: il_yes, no: il_no }, sp, .Return)
-                                                        let il_do = an_push(mut a, .Do([il_if]), sp, .Return)
-                                                        an_push(mut a, .Loop { target: idx_target, bindings: [light_cljs.ir.LocalInit { local: idx_lid, init: z_e }], body: il_do }, sp, .Value)
+                                                        let ild_sp = an_push_expr1(mut a, il_if)
+                                                        let il_do = an_push(mut a, .Do(ild_sp), sp, .Return)
+                                                        let il_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: idx_lid, init: z_e })
+                                                        an_push(mut a, .Loop { target: idx_target, bindings: il_li, body: il_do }, sp, .Value)
                                                     }
                                                     a.scopes.pop() catch { std.NotFound { .. } => [] }
                                                     il_res?
                                                 }
-                                                let bool_e = an_push(mut a, .Call { callee: bool_c, args: [inner_loop_e] }, sp, .Value)
+                                                let bool_sp = an_push_expr1(mut a, inner_loop_e)
+                                                let bool_e = an_push(mut a, .Call { callee: bool_c, args: bool_sp }, sp, .Value)
                                                 let cc1_c = an_push(mut a, .CoreFn(.ChunkCons), sp, .Value)
                                                 let ch1_c = an_push(mut a, .CoreFn(.Chunk), sp, .Value)
                                                 let ch1_b = an_push(mut a, .Local(buf_lid), sp, .Value)
-                                                let ch1_e = an_push(mut a, .Call { callee: ch1_c, args: [ch1_b] }, sp, .Value)
+                                                let ch1_sp = an_push_expr1(mut a, ch1_b)
+                                                let ch1_e = an_push(mut a, .Call { callee: ch1_c, args: ch1_sp }, sp, .Value)
                                                 let iter_ca = an_push(mut a, .Local(iter_self_lid), sp, .Value)
                                                 let cr_c = an_push(mut a, .CoreFn(.ChunkRest), sp, .Value)
                                                 let cr_a = an_push(mut a, .Local(s_lid), sp, .Value)
-                                                let cr_e = an_push(mut a, .Call { callee: cr_c, args: [cr_a] }, sp, .Value)
-                                                let iter_call = an_push(mut a, .Call { callee: iter_ca, args: [cr_e] }, sp, .Value)
-                                                let cons_more = an_push(mut a, .Call { callee: cc1_c, args: [ch1_e, iter_call] }, sp, .Return)
+                                                let cr_sp = an_push_expr1(mut a, cr_a)
+                                                let cr_e = an_push(mut a, .Call { callee: cr_c, args: cr_sp }, sp, .Value)
+                                                let ic_sp = an_push_expr1(mut a, cr_e)
+                                                let iter_call = an_push(mut a, .Call { callee: iter_ca, args: ic_sp }, sp, .Value)
+                                                let cm_sp = an_push_expr2(mut a, ch1_e, iter_call)
+                                                let cons_more = an_push(mut a, .Call { callee: cc1_c, args: cm_sp }, sp, .Return)
                                                 let cc2_c = an_push(mut a, .CoreFn(.ChunkCons), sp, .Value)
                                                 let ch2_c = an_push(mut a, .CoreFn(.Chunk), sp, .Value)
                                                 let ch2_b = an_push(mut a, .Local(buf_lid), sp, .Value)
-                                                let ch2_e = an_push(mut a, .Call { callee: ch2_c, args: [ch2_b] }, sp, .Value)
+                                                let ch2_sp = an_push_expr1(mut a, ch2_b)
+                                                let ch2_e = an_push(mut a, .Call { callee: ch2_c, args: ch2_sp }, sp, .Value)
                                                 let nil_end = an_push(mut a, .Nil, sp, .Value)
-                                                let cons_end = an_push(mut a, .Call { callee: cc2_c, args: [ch2_e, nil_end] }, sp, .Return)
+                                                let ce_sp = an_push_expr2(mut a, ch2_e, nil_end)
+                                                let cons_end = an_push(mut a, .Call { callee: cc2_c, args: ce_sp }, sp, .Return)
                                                 let c_if = an_push(mut a, .If { test_expr: bool_e, yes: cons_more, no: cons_end }, sp, .Return)
-                                                let c_do = an_push(mut a, .Do([c_if]), sp, .Return)
+                                                let cd_sp = an_push_expr1(mut a, c_if)
+                                                let c_do = an_push(mut a, .Do(cd_sp), sp, .Return)
+                                                let c_li = an_push_local_inits(mut a, [
+                                                    light_cljs.ir.LocalInit { local: c_lid, init: cf_e },
+                                                    light_cljs.ir.LocalInit { local: sz_lid, init: cnt_e },
+                                                    light_cljs.ir.LocalInit { local: buf_lid, init: cbuf_e }
+                                                ])
                                                 an_push(mut a, .Let {
-                                                    bindings: [
-                                                        light_cljs.ir.LocalInit { local: c_lid, init: cf_e },
-                                                        light_cljs.ir.LocalInit { local: sz_lid, init: cnt_e },
-                                                        light_cljs.ir.LocalInit { local: buf_lid, init: cbuf_e }
-                                                    ],
+                                                    bindings: c_li,
                                                     body: c_do
                                                 }, sp, .Return)
                                             }
@@ -3615,59 +3697,76 @@ priv fn an_direct_for(
                                             let sb_res = try {
                                                 let fst_c = an_push(mut a, .CoreFn(.First), sp, .Value)
                                                 let fst_a = an_push(mut a, .Local(s_lid), sp, .Value)
-                                                let fst_e = an_push(mut a, .Call { callee: fst_c, args: [fst_a] }, sp, .Value)
+                                                let fst_sp = an_push_expr1(mut a, fst_a)
+                                                let fst_e = an_push(mut a, .Call { callee: fst_c, args: fst_sp }, sp, .Value)
                                                 let user_lid2 = an_bind(mut a, bind_nid)?
                                                 let cons_c = an_push(mut a, .CoreFn(.Cons), sp, .Value)
                                                 let body_v2 = an_non_tail_form(mut a, body_nid, .Value)?
                                                 let iter_ca2 = an_push(mut a, .Local(iter_self_lid), sp, .Value)
                                                 let rst_c = an_push(mut a, .CoreFn(.Rest), sp, .Value)
                                                 let rst_a = an_push(mut a, .Local(s_lid), sp, .Value)
-                                                let rst_e = an_push(mut a, .Call { callee: rst_c, args: [rst_a] }, sp, .Value)
-                                                let iter_call2 = an_push(mut a, .Call { callee: iter_ca2, args: [rst_e] }, sp, .Value)
-                                                let cons_e = an_push(mut a, .Call { callee: cons_c, args: [body_v2, iter_call2] }, sp, .Return)
-                                                let s_do = an_push(mut a, .Do([cons_e]), sp, .Return)
-                                                an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: user_lid2, init: fst_e }], body: s_do }, sp, .Return)
+                                                let rst_sp = an_push_expr1(mut a, rst_a)
+                                                let rst_e = an_push(mut a, .Call { callee: rst_c, args: rst_sp }, sp, .Value)
+                                                let ic2_sp = an_push_expr1(mut a, rst_e)
+                                                let iter_call2 = an_push(mut a, .Call { callee: iter_ca2, args: ic2_sp }, sp, .Value)
+                                                let cs2_sp = an_push_expr2(mut a, body_v2, iter_call2)
+                                                let cons_e = an_push(mut a, .Call { callee: cons_c, args: cs2_sp }, sp, .Return)
+                                                let sd_sp = an_push_expr1(mut a, cons_e)
+                                                let s_do = an_push(mut a, .Do(sd_sp), sp, .Return)
+                                                let s_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: user_lid2, init: fst_e })
+                                                an_push(mut a, .Let { bindings: s_li, body: s_do }, sp, .Return)
                                             }
                                             a.scopes.pop() catch { std.NotFound { .. } => [] }
                                             sb_res?
                                         }
                                         let body_if = an_push(mut a, .If { test_expr: cs_test, yes: chunk_branch, no: seq_branch }, sp, .Return)
-                                        let wy_do = an_push(mut a, .Do([body_if]), sp, .Return)
-                                        an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: s_lid, init: wl_init }], body: wy_do }, sp, .Return)
+                                        let wyd_sp = an_push_expr1(mut a, body_if)
+                                        let wy_do = an_push(mut a, .Do(wyd_sp), sp, .Return)
+                                        let wy_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: s_lid, init: wl_init })
+                                        an_push(mut a, .Let { bindings: wy_li, body: wy_do }, sp, .Return)
                                     }
                                     a.scopes.pop() catch { std.NotFound { .. } => [] }
                                     wy_res?
                                 }
                                 let wl_no = an_push(mut a, .Nil, sp, .Return)
                                 let wl_if = an_push(mut a, .If { test_expr: wl_test, yes: wl_yes, no: wl_no }, sp, .Return)
-                                let wl_do = an_push(mut a, .Do([wl_if]), sp, .Return)
-                                an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: wl_lid, init: sq_e }], body: wl_do }, sp, .Return)
+                                let wld_sp = an_push_expr1(mut a, wl_if)
+                                let wl_do = an_push(mut a, .Do(wld_sp), sp, .Return)
+                                let wl_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: wl_lid, init: sq_e })
+                                an_push(mut a, .Let { bindings: wl_li, body: wl_do }, sp, .Return)
                             }
                             a.scopes.pop() catch { std.NotFound { .. } => [] }
                             let wl_e = wl_res?
-                            let loop_do = an_push(mut a, .Do([wl_e]), sp, .Return)
-                            an_push(mut a, .Loop { target: outer_loop_target, bindings: [light_cljs.ir.LocalInit { local: loop_s_lid, init: s_init }], body: loop_do }, sp, .Return)
+                            let ld_sp = an_push_expr1(mut a, wl_e)
+                            let loop_do = an_push(mut a, .Do(ld_sp), sp, .Return)
+                            let l_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: loop_s_lid, init: s_init })
+                            an_push(mut a, .Loop { target: outer_loop_target, bindings: l_li, body: loop_do }, sp, .Return)
                         }
                         a.scopes.pop() catch { std.NotFound { .. } => [] }
                         let loop_e = loop_res?
                         let lz_c = an_push(mut a, .CoreFn(.LazySeq), sp, .Value)
                         let nil1 = an_push(mut a, .Nil, sp, .Value)
-                        let thunk_do = an_push(mut a, .Do([loop_e]), sp, .Return)
+                        let td_sp = an_push_expr1(mut a, loop_e)
+                        let thunk_do = an_push(mut a, .Do(td_sp), sp, .Return)
                         let thunk_captures = an_collect_method_captures(a, outer_thunk, first_expr_thunk)
-                        let thunk_fn = an_push(mut a, .Fn { name: .None, methods: [light_cljs.ir.FnMethod { params: [], rest: .None, body: thunk_do, target: thunk_target, captures: move thunk_captures, asynchronous: false }] }, sp, .Value)
+                        let thunk_fid = a.program.push_fn_data(light_cljs.ir.FnData { name: .None, methods: [light_cljs.ir.FnMethod { params: [], rest: .None, body: thunk_do, target: thunk_target, captures: move thunk_captures, asynchronous: false }] })
+                        let thunk_fn = an_push(mut a, .Fn(thunk_fid), sp, .Value)
                         let nil2 = an_push(mut a, .Nil, sp, .Value)
                         let nil3 = an_push(mut a, .Nil, sp, .Value)
-                        an_push(mut a, .Construct { callee: lz_c, args: [nil1, thunk_fn, nil2, nil3] }, sp, .Return)
+                        let lz_sp = an_push_exprs(mut a, [nil1, thunk_fn, nil2, nil3])
+                        an_push(mut a, .Construct { callee: lz_c, args: lz_sp }, sp, .Return)
                     }
                     a.scopes.pop() catch { std.NotFound { .. } => [] }
                     let lazy_e = thunk_res?
-                    let m_do = an_push(mut a, .Do([lazy_e]), sp, .Return)
+                    let md_sp = an_push_expr1(mut a, lazy_e)
+                    let m_do = an_push(mut a, .Do(md_sp), sp, .Return)
                     let m_captures = an_collect_method_captures(a, outer_m, first_expr_m)
                     light_cljs.ir.FnMethod { params: [param_s_lid], rest: .None, body: m_do, target: fn_target, captures: move m_captures, asynchronous: false }
                 }
                 a.scopes.pop() catch { std.NotFound { .. } => [] }
                 let m = m_res?
-                an_push(mut a, .Fn { name: .Some(iter_self_lid), methods: [m] }, sp, .Value)
+                let iter_fid = a.program.push_fn_data(light_cljs.ir.FnData { name: .Some(iter_self_lid), methods: [m] })
+                an_push(mut a, .Fn(iter_fid), sp, .Value)
             }
             a.scopes.pop() catch { std.NotFound { .. } => [] }
             fn_res?
@@ -3675,9 +3774,12 @@ priv fn an_direct_for(
         let iter_outer_lid = an_push_temp_local(mut a, "iter__0_5__auto__", sp)
         let iter_ref = an_push(mut a, .Local(iter_outer_lid), sp, .Value)
         let coll_e = an_non_tail_form(mut a, coll_nid, .Value)?
-        let call_e = an_push(mut a, .Call { callee: iter_ref, args: [coll_e] }, sp, body_ctx)
-        let outer_do = an_push(mut a, .Do([call_e]), sp, body_ctx)
-        an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: iter_outer_lid, init: fn_expr }], body: outer_do }, sp, context)
+        let ic_sp = an_push_expr1(mut a, coll_e)
+        let call_e = an_push(mut a, .Call { callee: iter_ref, args: ic_sp }, sp, body_ctx)
+        let od_sp = an_push_expr1(mut a, call_e)
+        let outer_do = an_push(mut a, .Do(od_sp), sp, body_ctx)
+        let o_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: iter_outer_lid, init: fn_expr })
+        an_push(mut a, .Let { bindings: o_li, body: outer_do }, sp, context)
     }
     a.asynchronous = prev_async
     a.recur_target = prev_r
@@ -3705,7 +3807,8 @@ priv fn an_direct_doseq(
     let res = try {
         let sq_c0 = an_push(mut a, .CoreFn(.Seq), sp, .Value)
         let coll_e = an_non_tail_form(mut a, coll_nid, .Value)?
-        let sq_init = an_push(mut a, .Call { callee: sq_c0, args: [coll_e] }, sp, .Value)
+        let sq0_sp = an_push_expr1(mut a, coll_e)
+        let sq_init = an_push(mut a, .Call { callee: sq_c0, args: sq0_sp }, sp, .Value)
         let seq_lid = an_push_temp_local(mut a, seq_name, sp)
         let nil_c = an_push(mut a, .Nil, sp, .Value)
         let chunk_lid = an_push_temp_local(mut a, chunk_name, sp)
@@ -3724,8 +3827,10 @@ priv fn an_direct_doseq(
         let lt_c = an_push(mut a, .CoreFn(.Less), sp, .Value)
         let lt_a = an_push(mut a, .Local(i_lid), sp, .Value)
         let lt_b = an_push(mut a, .Local(count_lid), sp, .Value)
-        let lt_e = an_push(mut a, .Call { callee: lt_c, args: [lt_a, lt_b] }, sp, .Value)
-        let bool_cmp = an_push(mut a, .Call { callee: bool_c, args: [lt_e] }, sp, .Value)
+        let lt_sp = an_push_expr2(mut a, lt_a, lt_b)
+        let lt_e = an_push(mut a, .Call { callee: lt_c, args: lt_sp }, sp, .Value)
+        let bc_sp = an_push_expr1(mut a, lt_e)
+        let bool_cmp = an_push(mut a, .Call { callee: bool_c, args: bc_sp }, sp, .Value)
         // Chunk branch
         let chunk_body: light_cljs.ir.ExprId = {
             a.scopes.push([])
@@ -3733,23 +3838,29 @@ priv fn an_direct_doseq(
                 let nth_c = an_push(mut a, .CoreFn(.NthProtocol), sp, .Value)
                 let na = an_push(mut a, .Local(chunk_lid), sp, .Value)
                 let nb = an_push(mut a, .Local(i_lid), sp, .Value)
-                let nth_e = an_push(mut a, .Call { callee: nth_c, args: [na, nb] }, sp, .Value)
+                let nth_sp = an_push_expr2(mut a, na, nb)
+                let nth_e = an_push(mut a, .Call { callee: nth_c, args: nth_sp }, sp, .Value)
                 let user_lid = an_bind(mut a, bind_nid)?
                 let inner_items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(body_nodes.len() + 1)
                 for bi in 0..body_nodes.len() {
                     inner_items.push(an_non_tail_form(mut a, body_nodes[bi], .Discard)?)
                 }
                 inner_items.push(an_push(mut a, .Nil, sp, .Discard))
-                let inner_do = an_push(mut a, .Do(move inner_items), sp, .Discard)
+                let id_sp = an_push_exprs(mut a, inner_items.view_of())
+                let inner_do = an_push(mut a, .Do(id_sp), sp, .Discard)
                 let rs = an_push(mut a, .Local(seq_lid), sp, .Value)
                 let rc = an_push(mut a, .Local(chunk_lid), sp, .Value)
                 let rcnt = an_push(mut a, .Local(count_lid), sp, .Value)
                 let inc_c = an_push(mut a, .CoreFn(.Inc), sp, .Value)
                 let ia = an_push(mut a, .Local(i_lid), sp, .Value)
-                let inc_e = an_push(mut a, .Call { callee: inc_c, args: [ia] }, sp, .Value)
-                let rec_e = an_push(mut a, .Recur { target, args: [rs, rc, rcnt, inc_e] }, sp, body_ctx)
-                let let_do = an_push(mut a, .Do([inner_do, rec_e]), sp, body_ctx)
-                an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: user_lid, init: nth_e }], body: let_do }, sp, body_ctx)
+                let inc_sp = an_push_expr1(mut a, ia)
+                let inc_e = an_push(mut a, .Call { callee: inc_c, args: inc_sp }, sp, .Value)
+                let rec_sp = an_push_exprs(mut a, [rs, rc, rcnt, inc_e])
+                let rec_e = an_push(mut a, .Recur { target, args: rec_sp }, sp, body_ctx)
+                let ld_sp = an_push_expr2(mut a, inner_do, rec_e)
+                let let_do = an_push(mut a, .Do(ld_sp), sp, body_ctx)
+                let li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: user_lid, init: nth_e })
+                an_push(mut a, .Let { bindings: li_sp, body: let_do }, sp, body_ctx)
             }
             a.scopes.pop() catch { std.NotFound { .. } => [] }
             cb_res?
@@ -3760,7 +3871,8 @@ priv fn an_direct_doseq(
             let wl_res = try {
                 let sq_c = an_push(mut a, .CoreFn(.Seq), sp, .Value)
                 let sq_a = an_push(mut a, .Local(seq_lid), sp, .Value)
-                let sq_inner = an_push(mut a, .Call { callee: sq_c, args: [sq_a] }, sp, .Value)
+                let sq_sp = an_push_expr1(mut a, sq_a)
+                let sq_inner = an_push(mut a, .Call { callee: sq_c, args: sq_sp }, sp, .Value)
                 let wl_temp_name = a.native_gs.alloc("binding")
                 let wl_lid = an_push_temp_local(mut a, wl_temp_name, sp)
                 let wl_test = an_push(mut a, .Local(wl_lid), sp, .Value)
@@ -3771,24 +3883,31 @@ priv fn an_direct_doseq(
                         let s2_lid = an_push_temp_local(mut a, seq_name, sp)
                         let cs_c = an_push(mut a, .CoreFn(.IsChunkedSeq), sp, .Value)
                         let cs_a = an_push(mut a, .Local(s2_lid), sp, .Value)
-                        let cs_pred = an_push(mut a, .Call { callee: cs_c, args: [cs_a] }, sp, .Value)
+                        let cs_sp = an_push_expr1(mut a, cs_a)
+                        let cs_pred = an_push(mut a, .Call { callee: cs_c, args: cs_sp }, sp, .Value)
                         let c_let: light_cljs.ir.ExprId = {
                             a.scopes.push([])
                             let cf_c = an_push(mut a, .CoreFn(.ChunkFirst), sp, .Value)
                             let cf_a = an_push(mut a, .Local(s2_lid), sp, .Value)
-                            let cf_e = an_push(mut a, .Call { callee: cf_c, args: [cf_a] }, sp, .Value)
+                            let cf_sp = an_push_expr1(mut a, cf_a)
+                            let cf_e = an_push(mut a, .Call { callee: cf_c, args: cf_sp }, sp, .Value)
                             let dc_lid = an_push_temp_local(mut a, "c__0_6__auto__", sp)
                             let cr_c = an_push(mut a, .CoreFn(.ChunkRest), sp, .Value)
                             let cr_a = an_push(mut a, .Local(s2_lid), sp, .Value)
-                            let cr_e = an_push(mut a, .Call { callee: cr_c, args: [cr_a] }, sp, .Value)
+                            let cr_sp = an_push_expr1(mut a, cr_a)
+                            let cr_e = an_push(mut a, .Call { callee: cr_c, args: cr_sp }, sp, .Value)
                             let dc_r1 = an_push(mut a, .Local(dc_lid), sp, .Value)
                             let cnt_c = an_push(mut a, .CoreFn(.Count), sp, .Value)
                             let dc_r2 = an_push(mut a, .Local(dc_lid), sp, .Value)
-                            let cnt_e = an_push(mut a, .Call { callee: cnt_c, args: [dc_r2] }, sp, .Value)
+                            let cnt_sp = an_push_expr1(mut a, dc_r2)
+                            let cnt_e = an_push(mut a, .Call { callee: cnt_c, args: cnt_sp }, sp, .Value)
                             let z_e = an_push(mut a, .Number(0.0), sp, .Value)
-                            let c_rec = an_push(mut a, .Recur { target, args: [cr_e, dc_r1, cnt_e, z_e] }, sp, body_ctx)
-                            let c_do = an_push(mut a, .Do([c_rec]), sp, body_ctx)
-                            let cl_out = an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: dc_lid, init: cf_e }], body: c_do }, sp, body_ctx)
+                            let cr_rec_sp = an_push_exprs(mut a, [cr_e, dc_r1, cnt_e, z_e])
+                            let c_rec = an_push(mut a, .Recur { target, args: cr_rec_sp }, sp, body_ctx)
+                            let cd_sp = an_push_expr1(mut a, c_rec)
+                            let c_do = an_push(mut a, .Do(cd_sp), sp, body_ctx)
+                            let c_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: dc_lid, init: cf_e })
+                            let cl_out = an_push(mut a, .Let { bindings: c_li, body: c_do }, sp, body_ctx)
                             a.scopes.pop() catch { std.NotFound { .. } => [] }
                             cl_out
                         }
@@ -3797,52 +3916,64 @@ priv fn an_direct_doseq(
                             let sb_res = try {
                                 let fst_c = an_push(mut a, .CoreFn(.First), sp, .Value)
                                 let fst_a = an_push(mut a, .Local(s2_lid), sp, .Value)
-                                let fst_e = an_push(mut a, .Call { callee: fst_c, args: [fst_a] }, sp, .Value)
+                                let fst_sp = an_push_expr1(mut a, fst_a)
+                                let fst_e = an_push(mut a, .Call { callee: fst_c, args: fst_sp }, sp, .Value)
                                 let user_lid2 = an_bind(mut a, bind_nid)?
                                 let inner_items2: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(body_nodes.len() + 1)
                                 for bi in 0..body_nodes.len() {
                                     inner_items2.push(an_non_tail_form(mut a, body_nodes[bi], .Discard)?)
                                 }
                                 inner_items2.push(an_push(mut a, .Nil, sp, .Discard))
-                                let inner_do2 = an_push(mut a, .Do(move inner_items2), sp, .Discard)
+                                let id2_sp = an_push_exprs(mut a, inner_items2.view_of())
+                                let inner_do2 = an_push(mut a, .Do(id2_sp), sp, .Discard)
                                 let nxt_c = an_push(mut a, .CoreFn(.Next), sp, .Value)
                                 let nxt_a = an_push(mut a, .Local(s2_lid), sp, .Value)
-                                let nxt_e = an_push(mut a, .Call { callee: nxt_c, args: [nxt_a] }, sp, .Value)
+                                let nxt_sp = an_push_expr1(mut a, nxt_a)
+                                let nxt_e = an_push(mut a, .Call { callee: nxt_c, args: nxt_sp }, sp, .Value)
                                 let nil_r = an_push(mut a, .Nil, sp, .Value)
                                 let z1 = an_push(mut a, .Number(0.0), sp, .Value)
                                 let z2 = an_push(mut a, .Number(0.0), sp, .Value)
-                                let rec_e2 = an_push(mut a, .Recur { target, args: [nxt_e, nil_r, z1, z2] }, sp, body_ctx)
-                                let let_do2 = an_push(mut a, .Do([inner_do2, rec_e2]), sp, body_ctx)
-                                an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: user_lid2, init: fst_e }], body: let_do2 }, sp, body_ctx)
+                                let r2_sp = an_push_exprs(mut a, [nxt_e, nil_r, z1, z2])
+                                let rec_e2 = an_push(mut a, .Recur { target, args: r2_sp }, sp, body_ctx)
+                                let ld2_sp = an_push_expr2(mut a, inner_do2, rec_e2)
+                                let let_do2 = an_push(mut a, .Do(ld2_sp), sp, body_ctx)
+                                let s_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: user_lid2, init: fst_e })
+                                an_push(mut a, .Let { bindings: s_li, body: let_do2 }, sp, body_ctx)
                             }
                             a.scopes.pop() catch { std.NotFound { .. } => [] }
                             sb_res?
                         }
                         let seq_if = an_push(mut a, .If { test_expr: cs_pred, yes: c_let, no: seq_body }, sp, body_ctx)
-                        let wy_do = an_push(mut a, .Do([seq_if]), sp, body_ctx)
-                        an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: s2_lid, init: wl_init }], body: wy_do }, sp, body_ctx)
+                        let wyd_sp = an_push_expr1(mut a, seq_if)
+                        let wy_do = an_push(mut a, .Do(wyd_sp), sp, body_ctx)
+                        let wy_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: s2_lid, init: wl_init })
+                        an_push(mut a, .Let { bindings: wy_li, body: wy_do }, sp, body_ctx)
                     }
                     a.scopes.pop() catch { std.NotFound { .. } => [] }
                     wy_res?
                 }
                 let wl_no = an_push(mut a, .Nil, sp, body_ctx)
                 let wl_if = an_push(mut a, .If { test_expr: wl_test, yes: wl_yes, no: wl_no }, sp, body_ctx)
-                let wl_do = an_push(mut a, .Do([wl_if]), sp, body_ctx)
-                an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local: wl_lid, init: sq_inner }], body: wl_do }, sp, body_ctx)
+                let wld_sp = an_push_expr1(mut a, wl_if)
+                let wl_do = an_push(mut a, .Do(wld_sp), sp, body_ctx)
+                let wl_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: wl_lid, init: sq_inner })
+                an_push(mut a, .Let { bindings: wl_li, body: wl_do }, sp, body_ctx)
             }
             a.scopes.pop() catch { std.NotFound { .. } => [] }
             wl_res?
         }
         let loop_if = an_push(mut a, .If { test_expr: bool_cmp, yes: chunk_body, no: wl_e }, sp, body_ctx)
-        let loop_do = an_push(mut a, .Do([loop_if]), sp, body_ctx)
+        let ld_sp = an_push_expr1(mut a, loop_if)
+        let loop_do = an_push(mut a, .Do(ld_sp), sp, body_ctx)
+        let loop_li = an_push_local_inits(mut a, [
+            light_cljs.ir.LocalInit { local: seq_lid, init: sq_init },
+            light_cljs.ir.LocalInit { local: chunk_lid, init: nil_c },
+            light_cljs.ir.LocalInit { local: count_lid, init: z_cnt },
+            light_cljs.ir.LocalInit { local: i_lid, init: z_i }
+        ])
         an_push(mut a, .Loop {
             target,
-            bindings: [
-                light_cljs.ir.LocalInit { local: seq_lid, init: sq_init },
-                light_cljs.ir.LocalInit { local: chunk_lid, init: nil_c },
-                light_cljs.ir.LocalInit { local: count_lid, init: z_cnt },
-                light_cljs.ir.LocalInit { local: i_lid, init: z_i }
-            ],
+            bindings: loop_li,
             body: loop_do
         }, sp, context)
     }
@@ -3927,7 +4058,8 @@ priv fn an_try_direct_core_macro_inner(
             if n != 2 && n != 3 { return .None }
             let not_callee = an_push(mut a, .CoreFn(.Not), sp, .Value)
             let t_arg = an_non_tail_form(mut a, args[0], .Value)?
-            let test_e = an_push(mut a, .Call { callee: not_callee, args: [t_arg] }, sp, .Value)
+            let t_sp = an_push_expr1(mut a, t_arg)
+            let test_e = an_push(mut a, .Call { callee: not_callee, args: t_sp }, sp, .Value)
             let yes_e = an_form(mut a, args[1], context)?
             let no_e = if n == 3 {
                 an_form(mut a, args[2], context)?
@@ -4099,14 +4231,16 @@ priv fn an_try_direct_core_macro_inner(
             an_check_direct_arity(a, id, an_expr_idx(a, f_e), f_is_sym, n - 1)?
             let deref_callee = an_push(mut a, .CoreFn(.DerefProtocol), sp, .Value)
             let deref_vol = an_non_tail_form(mut a, args[0], .Value)?
-            let deref_e = an_push(mut a, .Call { callee: deref_callee, args: [deref_vol] }, sp, .Value)
+            let d_sp = an_push_expr1(mut a, deref_vol)
+            let deref_e = an_push(mut a, .Call { callee: deref_callee, args: d_sp }, sp, .Value)
             let fcall_args: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(n - 1)
             fcall_args.push(deref_e)
             for i in 2..n {
                 fcall_args.push(an_non_tail_form(mut a, args[i], .Value)?)
             }
             let fcall_e = an_finish_evaluated_call(mut a, args[1], sp, f_e, move fcall_args, false, .Value)
-            .Some(an_push(mut a, .Call { callee: vreset_callee, args: [vol_e, fcall_e] }, sp, context))
+            let vr_sp = an_push_expr2(mut a, vol_e, fcall_e)
+            .Some(an_push(mut a, .Call { callee: vreset_callee, args: vr_sp }, sp, context))
         }
         "as->" => {
             if n < 2 || !an_is_plain_source_sym(a, args[1]) { return .None }
@@ -4259,7 +4393,8 @@ priv fn an_finish_evaluated_call(
                         _ => .CheckedASetStrict
                     }
                     let c_expr = an_push(mut a, .CoreFn(checked), a.nodes[op_nid.index].span, .Value)
-                    let call_id = an_push(mut a, .Call { callee: c_expr, args: move eval_args }, sp, context)
+                    let ea_sp = an_push_exprs(mut a, eval_args.view_of())
+                    let call_id = an_push(mut a, .Call { callee: c_expr, args: ea_sp }, sp, context)
                     let _ = a.checked_array_exprs.insert(call_id)
                     return call_id
                 }
@@ -4273,12 +4408,14 @@ priv fn an_finish_evaluated_call(
                 for i in 1..end_idx { idxs.push(eval_args[i]) }
                 if is_set {
                     let set_val = eval_args[eval_args.len() - 1]
-                    let target = an_push(mut a, .JsIndex { receiver, indices: move idxs }, sp, .Value)
+                    let idxs_sp = an_push_exprs(mut a, idxs.view_of())
+                    let target = an_push(mut a, .JsIndex { receiver, indices: idxs_sp }, sp, .Value)
                     return an_push(mut a, .SetGlobal { target, value: set_val }, sp, context)
                 }
-                let idxs2 = idxs.slice(0, idxs.len())
-                let _target = an_push(mut a, .JsIndex { receiver, indices: move idxs }, sp, .Value)
-                return an_push(mut a, .JsIndex { receiver, indices: move idxs2 }, sp, context)
+                let idxs_sp1 = an_push_exprs(mut a, idxs.view_of())
+                let _target = an_push(mut a, .JsIndex { receiver, indices: idxs_sp1 }, sp, .Value)
+                let idxs_sp2 = an_push_exprs(mut a, idxs.view_of())
+                return an_push(mut a, .JsIndex { receiver, indices: idxs_sp2 }, sp, context)
             }
         }
         _ => ()
@@ -4290,7 +4427,8 @@ priv fn an_finish_evaluated_call(
     if inline_instance {
         return an_push(mut a, .InstanceOf { class: eval_args[0], value: eval_args[1] }, sp, context)
     }
-    an_push(mut a, .Call { callee, args: move eval_args }, sp, context)
+    let ea_sp = an_push_exprs(mut a, eval_args.view_of())
+    an_push(mut a, .Call { callee, args: ea_sp }, sp, context)
 }
 
 priv fn an_call_form(
@@ -4337,7 +4475,8 @@ priv fn an_call_form(
     if pos_ctor is .Some(is_map) {
         let items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(args.len())
         for i in 0..args.len() { items.push(an_non_tail_form(mut a, args[i], .Value)?) }
-        return an_push(mut a, if is_map { .LiteralMap(move items) } else { .LiteralSet(move items) }, sp, context)
+        let items_sp = an_push_exprs(mut a, items.view_of())
+        return an_push(mut a, if is_map { .LiteralMap(items_sp) } else { .LiteralSet(items_sp) }, sp, context)
     }
     let is_op_sym = match a.nodes[op_nid.index].kind { .Symbol => true, _ => false }
     an_check_direct_arity(a, id, callee_idx, is_op_sym, args.len())?
@@ -4356,7 +4495,7 @@ priv fn an_resolve(
         return .Number(std.f64.NEG_INFINITY)
     }
     if name == "cljs.core.PersistentQueue.EMPTY" || name == "cljs.core/PersistentQueue.EMPTY" {
-        return .ReaderLiteral { kind: .Queue, items: [], quoted: false }
+        return .ReaderLiteral { kind: .Queue, items: light_cljs.ir.ExprSpan.empty(), quoted: false }
     }
     if an_lookup(a, name) is .Some(lid) {
         return .Local(lid)
@@ -4407,7 +4546,8 @@ priv fn an_resolve(
                 let ck = an_resolve(mut a, id, cls)?
                 let c_expr = an_push(mut a, move ck, a.nodes[id.index].span, .Value)
                 let meth: Option<str> = if member.starts_with(".") { .Some(member[1..].clone()) } else { .None }
-                return .QualifiedMethod { class: c_expr, method: meth }
+                let meth_id = a.program.push_opt_extra_str(move meth)
+                return .QualifiedMethod { class: c_expr, method: meth_id }
             }
         }
     }
@@ -4560,7 +4700,8 @@ priv fn an_body_wrap(
             an_non_tail_form(mut a, forms[i], f_ctx)?
         }
         if i == 0 && wrap_first_do {
-            e = an_push(mut a, .Do([e]), span, f_ctx)
+            let e_sp = an_push_expr1(mut a, e)
+            e = an_push(mut a, .Do(e_sp), span, f_ctx)
         }
         exprs.push(e)
         if a.top_level && a.options.warning_mode && !a.in_namespace_analysis && a.deferred.len() > 0 {
@@ -4570,7 +4711,8 @@ priv fn an_body_wrap(
             }
         }
     }
-    an_push(mut a, .Do(move exprs), span, context)
+    let do_sp = an_push_exprs(mut a, exprs.view_of())
+    an_push(mut a, .Do(do_sp), span, context)
 }
 
 priv fn an_body(
@@ -4640,10 +4782,12 @@ priv fn an_let_form(
             let target = an_new_recur_target(mut a, move ps, false)
             a.recur_target = .Some(target)
             let body = an_body(mut a, body_nodes, sp, body_ctx)?
-            an_push(mut a, .Loop { target, bindings: move bindings, body }, sp, context)
+            let b_sp = an_push_local_inits(mut a, bindings.view_of())
+            an_push(mut a, .Loop { target, bindings: b_sp, body }, sp, context)
         } else {
             let body = an_body(mut a, body_nodes, sp, body_ctx)?
-            an_push(mut a, .Let { bindings: move bindings, body }, sp, context)
+            let b_sp = an_push_local_inits(mut a, bindings.view_of())
+            an_push(mut a, .Let { bindings: b_sp, body }, sp, context)
         }
     }
     a.recur_target = prev_target
@@ -4699,7 +4843,7 @@ priv fn an_letfn_form(
                     _ => break
                 }
             }
-            let is_fn = match a.program.exprs[an_expr_idx(a, cur)].kind { .Fn { .. } => true, _ => false }
+            let is_fn = match a.program.exprs[an_expr_idx(a, cur)].kind { .Fn(_) => true, _ => false }
             if !is_fn {
                 fail an_error(a, init_nid, .InvalidForm("letfn* initializers must be functions"))
             }
@@ -4708,7 +4852,8 @@ priv fn an_letfn_form(
         let sp = a.nodes[id.index].span
         let body_ctx: light_cljs.ir.ExprContext = if context == .Value { .Return } else { context }
         let body = an_body(mut a, body_nodes, sp, body_ctx)?
-        an_push(mut a, .LetFn { bindings: move bindings, body }, sp, context)
+        let b_sp = an_push_local_inits(mut a, bindings.view_of())
+        an_push(mut a, .LetFn { bindings: b_sp, body }, sp, context)
     }
     a.scopes.pop() catch { std.NotFound { .. } => [] }
     res?
@@ -4739,7 +4884,8 @@ priv fn an_recur_form(
         vals.push(an_non_tail_form(mut a, args[i], .Value)?)
     }
     a.program.recur_targets[ridx].used = true
-    an_push(mut a, .Recur { target, args: move vals }, sp, context)
+    let v_sp = an_push_exprs(mut a, vals.view_of())
+    an_push(mut a, .Recur { target, args: v_sp }, sp, context)
 }
 
 priv fn an_throw_form(
@@ -4836,7 +4982,8 @@ priv fn an_try_form(
             .Some(b) => b
             .None => an_body(mut a, body_forms, sp, body_ctx)?
         }
-        an_push(mut a, .Try { body, catches: move catches, finally_expr: finally_e }, sp, context)
+        let tr_id = a.program.push_try_data(light_cljs.ir.TryData { body, catches: move catches, finally_expr: finally_e })
+        an_push(mut a, .Try(tr_id), sp, context)
     }
     a.recur_target = prev
     res?
@@ -5021,12 +5168,13 @@ priv fn an_case_build(
             .None
         }
     }
+    let br_sp = an_push_expr_pairs(mut a, branches.view_of())
     an_push(mut a, .Case {
         strict: !compiler_macro || primitive_tests,
         keyword_tests,
         test_expr: test_e,
-        branches: move branches,
-        default_branch: default_e
+        branches: br_sp,
+        default_branch: light_cljs.ir.OptExprId.from_opt(default_e)
     }, sp, context)
 }
 
@@ -5048,7 +5196,8 @@ priv fn an_deferred_form(
     let cid: light_cljs.core_fn_id.CoreFnId = if delay { .Delay } else { .LazySeq }
     let callee = an_push(mut a, .CoreFn(cid), sp, .Value)
     let cargs: Vec<light_cljs.ir.ExprId> = if delay { [thunk, nil_e] } else { [nil_e, thunk, nil_e, nil_e] }
-    an_push(mut a, .Construct { callee, args: move cargs }, sp, context)
+    let c_sp = an_push_exprs(mut a, cargs.view_of())
+    an_push(mut a, .Construct { callee, args: c_sp }, sp, context)
 }
 
 priv fn an_fn_form(
@@ -5135,7 +5284,8 @@ priv fn an_fn_form(
             analyzed.push(an_fn_method_with_fields(mut a, id, methods_nodes[mi], .Function, [], is_async)?)
         }
         an_check_fn_overloads(mut a, id, name_lid, analyzed)?
-        an_push(mut a, .Fn { name: name_lid, methods: move analyzed }, a.nodes[id.index].span, context)
+        let fid = a.program.push_fn_data(light_cljs.ir.FnData { name: name_lid, methods: move analyzed })
+        an_push(mut a, .Fn(fid), a.nodes[id.index].span, context)
     }
     a.scopes.pop() catch { std.NotFound { .. } => [] }
     res?
@@ -5474,7 +5624,8 @@ priv fn an_definition_inner(
     }
     an_definition_provenance(mut a, id, mut entries)
     let sp = a.nodes[id.index].span
-    let metadata = an_push(mut a, .Map(move entries), sp, .Value)
+    let me_sp = an_push_exprs(mut a, entries.view_of())
+    let metadata = an_push(mut a, .Map(me_sp), sp, .Value)
     let gname = an_global_name(a, global.index)
     if an_global_flags(a, global.index).meta_declared {
         match (an_global_declared_arglists(a, global.index), an_metadata_value(a, metadata, "arglists")) {
@@ -5574,7 +5725,7 @@ priv fn an_definition_inner(
     if is_macro && !defer_init {
         if init_e is .Some(ie) {
             match a.program.exprs[an_expr_idx(a, ie)].kind {
-                .Fn { .. } => { let _ = a.program.macro_functions.insert(ie) }
+                .Fn(_) => { let _ = a.program.macro_functions.insert(ie) }
                 _ => ()
             }
         }
@@ -5590,7 +5741,7 @@ priv fn an_definition_inner(
             .None => .None
         }
     }
-    an_push(mut a, .Def { global, init: init_e, test_expr: test_e, once }, sp, context)
+    an_push(mut a, .Def { global, init: light_cljs.ir.OptExprId.from_opt(init_e), test_expr: light_cljs.ir.OptExprId.from_opt(test_e), once }, sp, context)
 }
 
 priv fn an_declare_form(
@@ -5626,11 +5777,13 @@ priv fn an_declare_form(
                         let midx = an_expr_idx(a, mid)
                         match a.program.exprs[midx].kind {
                             .Map(existing) => {
-                                let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(existing.len() + 2)
-                                for k in 0..existing.len() { out.push(existing[k]) }
+                                let es = a.program.expr_slice(existing)
+                                let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(es.len() + 2)
+                                for k in 0..es.len() { out.push(es[k]) }
                                 out.push(marker)
                                 out.push(yes)
-                                a.program.exprs[midx].kind = .Map(move out)
+                                let new_sp = a.program.replace_expr_slice(existing, out.view_of())
+                                a.program.exprs[midx].kind = .Map(new_sp)
                                 an_mark_global_meta_declared(mut a, g.index)
                             }
                             _ => ()
@@ -5642,7 +5795,7 @@ priv fn an_declare_form(
         last = an_globals_get(a, a.ns, local_name)
     }
     let kind: light_cljs.ir.ExprKind = match last {
-        .Some(g) => .Def { global: g, init: .None, test_expr: .None, once: false }
+        .Some(g) => .Def { global: g, init: light_cljs.ir.OptExprId.none(), test_expr: light_cljs.ir.OptExprId.none(), once: false }
         .None => .Nil
     }
     an_push(mut a, move kind, a.nodes[id.index].span, context)
@@ -5699,9 +5852,13 @@ priv fn an_var_form(
     if an_reflected_macro(a, name) is .Some((m_ns, m_local)) {
         let sp = a.nodes[id.index].span
         let sym_expr = an_ir_sym(mut a, .Some(m_ns), m_local)
-        let meta_expr = an_push(mut a, .Map([an_ir_kw(mut a, .None, "macro"), an_ir_bool(mut a, true)]), light_cljs.tokenizer.Span { start: 0, end: 0 }, .Value)
+        let mk = an_ir_kw(mut a, .None, "macro")
+        let mb = an_ir_bool(mut a, true)
+        let me_sp = an_push_expr2(mut a, mk, mb)
+        let meta_expr = an_push(mut a, .Map(me_sp), light_cljs.tokenizer.Span { start: 0, end: 0 }, .Value)
         let callee = an_push(mut a, .CoreFn(.CompilerMacroVar), sp, .Value)
-        return an_push(mut a, .Call { callee, args: [sym_expr, meta_expr] }, sp, context)
+        let c_sp = an_push_expr2(mut a, sym_expr, meta_expr)
+        return an_push(mut a, .Call { callee, args: c_sp }, sp, context)
     }
     let saved_scopes = std.mem.take(mut a.scopes)
     let prev_var = a.resolving_var
@@ -5767,7 +5924,7 @@ priv fn an_var_form(
     let nm_u16 = light_cljs.compiler_data.utf8_to_utf16(bname)
     let sym_id = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
     a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .Some(move ns_u16), name: move nm_u16 })
-    an_push(mut a, .Var { definition: true, value, symbol: sym_id, metadata: meta_opt }, sp, context)
+    an_push(mut a, .Var { definition: true, value, symbol: sym_id, metadata: light_cljs.ir.OptExprId.from_opt(meta_opt) }, sp, context)
 }
 
 priv fn an_resolve_form(
@@ -5808,7 +5965,7 @@ priv fn an_resolve_form(
             let v = an_push(mut a, .Local(lid), a.nodes[sym_nid.index].span, .Value)
             let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
             a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: light_cljs.compiler_data.utf8_to_utf16(name) })
-            an_push(mut a, .Var { definition: false, value: v, symbol: nid, metadata: .Some(meta_e) }, sp, context)
+            an_push(mut a, .Var { definition: false, value: v, symbol: nid, metadata: light_cljs.ir.OptExprId.some(meta_e) }, sp, context)
         }
         .Global(g) => {
             let (b_ns, b_name) = an_global_ns_name(a, g.index)
@@ -5819,7 +5976,7 @@ priv fn an_resolve_form(
                 ns: .Some(light_cljs.compiler_data.utf8_to_utf16(b_ns)),
                 name: light_cljs.compiler_data.utf8_to_utf16(b_name)
             })
-            an_push(mut a, .Var { definition: b_meta.is_some(), value: v, symbol: nid, metadata: b_meta }, sp, context)
+            an_push(mut a, .Var { definition: b_meta.is_some(), value: v, symbol: nid, metadata: light_cljs.ir.OptExprId.from_opt(b_meta) }, sp, context)
         }
         _ => an_var_form(mut a, id, [sym_nid], context)?
     }
@@ -5881,7 +6038,8 @@ priv fn an_exists_form(
     } else {
         let val = an_non_tail_form(mut a, args[0], .Value)?
         let callee = an_push(mut a, .CoreFn(.IsSome), sp, .Value)
-        an_push(mut a, .Call { callee, args: [val] }, sp, context)
+        let a_sp = an_push_expr1(mut a, val)
+        an_push(mut a, .Call { callee, args: a_sp }, sp, context)
     }
 }
 
@@ -6045,7 +6203,8 @@ priv fn an_binding_form(
         }
         let sp = a.nodes[id.index].span
         let body = an_body(mut a, body_nodes, sp, context)?
-        an_push(mut a, .Binding { bindings: move bindings, body }, sp, context)
+        let b_sp = an_push_expr_pairs(mut a, bindings.view_of())
+        an_push(mut a, .Binding { bindings: b_sp, body }, sp, context)
     }
     a.recur_target = prev
     res?
@@ -6128,7 +6287,8 @@ priv fn an_new_form(
     let eval_args: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(args.len() - 1)
     for i in 1..args.len() { eval_args.push(an_non_tail_form(mut a, args[i], .Value)?) }
     let final_args = an_record_constructor_args(mut a, args[0], callee, move eval_args)
-    an_push(mut a, .Construct { callee, args: move final_args }, a.nodes[id.index].span, context)
+    let fa_sp = an_push_exprs(mut a, final_args.view_of())
+    an_push(mut a, .Construct { callee, args: fa_sp }, a.nodes[id.index].span, context)
 }
 
 priv fn an_dot_form(
@@ -6291,7 +6451,9 @@ priv fn an_js_template(
             eval_args = move rebuilt_args
         }
     }
-    an_push(mut a, .JsTemplate { segments: move segments, args: move eval_args }, a.nodes[id.index].span, context)
+    let ea_sp = an_push_exprs(mut a, eval_args.view_of())
+    let jt_id = a.program.push_js_template_data(light_cljs.ir.JsTemplateData { segments: move segments, args: ea_sp })
+    an_push(mut a, .JsTemplate(jt_id), a.nodes[id.index].span, context)
 }
 
 priv fn an_interop(
@@ -6324,14 +6486,18 @@ priv fn an_interop(
     let sp = a.nodes[id.index].span
     let recv = an_non_tail_form(mut a, args[0], .Value)?
     for i in 0..(path.len() - 1) {
-        recv = an_push(mut a, .Property { receiver: recv, property: path[i].clone() }, sp, .Value)
+        let p_id = a.program.push_extra_str(path[i].clone())
+        recv = an_push(mut a, .Property { receiver: recv, property: p_id }, sp, .Value)
     }
     if field {
-        an_push(mut a, .Property { receiver: recv, property: prop }, sp, context)
+        let p_id = a.program.push_extra_str(move prop)
+        an_push(mut a, .Property { receiver: recv, property: p_id }, sp, context)
     } else {
         let margs: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(args.len() - 1)
         for i in 1..args.len() { margs.push(an_non_tail_form(mut a, args[i], .Value)?) }
-        an_push(mut a, .MethodCall { receiver: recv, method: prop, args: move margs }, sp, context)
+        let m_sp = an_push_exprs(mut a, margs.view_of())
+        let m_id = a.program.push_extra_str(move prop)
+        an_push(mut a, .MethodCall { receiver: recv, method: m_id, args: m_sp }, sp, context)
     }
 }
 
@@ -6363,5 +6529,5 @@ priv fn an_assert_form(
     let msg_opt: Option<light_cljs.ir.ExprId> = if args.len() == 2 {
         .Some(an_non_tail_form(mut a, args[1], .Value)?)
     } else { .None }
-    an_push(mut a, .Assert { test_expr: test_e, message: msg_opt, form: form_sid }, sp, context)
+    an_push(mut a, .Assert { test_expr: test_e, message: light_cljs.ir.OptExprId.from_opt(msg_opt), form: form_sid }, sp, context)
 }

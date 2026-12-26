@@ -689,7 +689,7 @@ priv fn CompileCache.count_view(mut c: CompileCache, id: light_cljs.dependency_m
 
 priv fn expr_is_bundle_decl(prog: light_cljs.ir.Program, ei: u64) -> bool {
     match prog.exprs[ei].kind {
-        .DefProtocol { .. } | .DefType { .. } | .ExtendType { .. } => true
+        .DefProtocol(_) | .DefType(_) | .ExtendType(_) => true
         .Call { callee, .. } => {
             if callee.index < prog.exprs.len() {
                 match prog.exprs[callee.index].kind {
@@ -812,7 +812,7 @@ pub fn CompileCache.declaration_view(
                     if ex.source_index != src.source_index { continue }
                     if !ex.compile_half && ex.span.start >= form_end {
                         match ex.kind {
-                            .Def { global, .. } | .DefProtocol { global, .. } | .DefType { global, .. } => {
+                            .Def { global, .. } => {
                                 if global.index < src.start_globals {
                                     break false
                                 }

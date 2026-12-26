@@ -491,7 +491,8 @@ priv fn collect_chunk_forms(
             .None => ns_in
         }
         match prog.exprs[id.index].kind {
-            .Do(body) => {
+            .Do(body_sp) => {
+                let body = prog.expr_slice(body_sp)
                 let target = plan.namespace_chunks[ns]
                 let empty_ret = body.is_empty() && context == .Return
                 if empty_ret { assert target == light_cljs.chunks.STARTUP }
@@ -2094,7 +2095,7 @@ priv fn expr_weight_fast(
         if expanded {
             let sum: u32 = 1
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
             let mx: u32 = 0xFFFFFFFFu32
             for ki in 0..kids.len() {
                 let c = memo[kids[ki].index]
@@ -2106,7 +2107,7 @@ priv fn expr_weight_fast(
         } else {
             stack.push((id, true))
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
             for ki in 0..kids.len() {
                 let k = kids[ki]
                 if memo[k.index] == 0 { stack.push((k, false)) }
@@ -2143,7 +2144,7 @@ priv fn expr_weight_fast_seen(
         if expanded {
             let sum: u32 = 1
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
             let mx: u32 = 0xFFFFFFFFu32
             for ki in 0..kids.len() {
                 let c = memo[kids[ki].index]
@@ -2157,7 +2158,7 @@ priv fn expr_weight_fast_seen(
             let _ = seen.set(id.index)
             stack.push((id, true))
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
             for ki in 0..kids.len() {
                 let k = kids[ki]
                 if memo[k.index] == 0 { stack.push((k, false)) }
@@ -2186,7 +2187,7 @@ priv fn expr_weight_fast_tree(
         let kind = prog.exprs[id.index].kind
         if is_leaf_expr_kind_fast(kind) { continue }
         kids.clear()
-        light_cljs.program_fragment.push_children_fast(kind, mut kids)
+        light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
         for ki in 0..kids.len() {
             let k = kids[ki]
             if seen.set(k.index) { return (0, true) }
@@ -2229,7 +2230,7 @@ priv fn expr_weight_fast_local_memo(
         if expanded {
             let sum: u32 = 1
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
             let mx: u32 = 0xFFFFFFFFu32
             for ki in 0..kids.len() {
                 let ku = kids[ki].index.to_u32()
@@ -2278,7 +2279,7 @@ priv fn expr_weight_fast_local_memo(
             if hit || fallback.contains(idu) { continue }
             stack.push((id, true))
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
             for ki in 0..kids.len() {
                 let k = kids[ki]
                 if is_leaf_expr_kind_fast(prog.exprs[k.index].kind) { continue }
@@ -2471,7 +2472,7 @@ priv fn scope_flags_dfs_fast(
         if expanded {
             let comp = SCOPE_DONE | stmt_scope_flag(prog, id)
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
             for ki in 0..kids.len() { comp = comp | flags[kids[ki].index] }
             flags[id.index] = comp
         } else if is_leaf_expr_kind_fast(kind) {
@@ -2479,7 +2480,7 @@ priv fn scope_flags_dfs_fast(
         } else {
             pending.push((id, true))
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
             for ki in 0..kids.len() {
                 let k = kids[ki]
                 if (flags[k.index] & SCOPE_DONE) == 0 {
@@ -2532,7 +2533,7 @@ priv fn scope_flags_dfs_windowed(
         if expanded {
             let comp = SCOPE_DONE | stmt_scope_flag(prog, id)
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
             for ki in 0..kids.len() {
                 let kidx = kids[ki].index
                 let kf: u8 = if kidx >= win_lo && kidx < win_hi {
@@ -2548,7 +2549,7 @@ priv fn scope_flags_dfs_windowed(
         } else {
             pending.push((id, true))
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
             for ki in 0..kids.len() {
                 let k = kids[ki]
                 let kidx = k.index
@@ -2668,13 +2669,14 @@ priv fn constant_nodes_pure(
     }
     match kind {
         .Vector(items) | .List(items) | .Map(items) | .LiteralMap(items) | .LiteralSet(items) => {
-            sum_child_nodes_pure(prog, replaced, has_replaced, items.view_of())
+            sum_child_nodes_pure(prog, replaced, has_replaced, prog.expr_slice(items))
         }
-        .Set(items) => {
+        .Set(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             let all_scalar = for i in 0..items.len() {
                 if !scalar_constant(prog.exprs[items[i].index].kind) { break false }
             } else { true }
-            if all_scalar { sum_child_nodes_pure(prog, replaced, has_replaced, items.view_of()) } else { .None }
+            if all_scalar { sum_child_nodes_pure(prog, replaced, has_replaced, items) } else { .None }
         }
         .WithMeta { value, metadata } => {
             let is_quoted_js = match prog.exprs[value.index].kind {
@@ -2696,7 +2698,7 @@ priv fn constant_nodes_pure(
         }
         .ReaderLiteral { kind: k, items, .. } => {
             if k == .Uuid && (!has_replaced || !str_bsearch(replaced, "uuid")) {
-                sum_child_nodes_pure(prog, replaced, has_replaced, items.view_of())
+                sum_child_nodes_pure(prog, replaced, has_replaced, prog.expr_slice(items))
             } else { .None }
         }
         _ => .None
@@ -2745,13 +2747,14 @@ priv fn constant_nodes_range_cell(
         } else {
             match kind {
                 .Vector(items) | .List(items) | .Map(items) | .LiteralMap(items) | .LiteralSet(items) => {
-                    sum_child_nodes_range(prog, replaced, has_replaced, base, end, mut ch, items.view_of())
+                    sum_child_nodes_range(prog, replaced, has_replaced, base, end, mut ch, prog.expr_slice(items))
                 }
-                .Set(items) => {
+                .Set(items_sp) => {
+                    let items = prog.expr_slice(items_sp)
                     let all_scalar = for i in 0..items.len() {
                         if !scalar_constant(prog.exprs[items[i].index].kind) { break false }
                     } else { true }
-                    if all_scalar { sum_child_nodes_range(prog, replaced, has_replaced, base, end, mut ch, items.view_of()) } else { .None }
+                    if all_scalar { sum_child_nodes_range(prog, replaced, has_replaced, base, end, mut ch, items) } else { .None }
                 }
                 .WithMeta { value, metadata } => {
                     let is_quoted_js = match prog.exprs[value.index].kind {
@@ -2773,7 +2776,7 @@ priv fn constant_nodes_range_cell(
                 }
                 .ReaderLiteral { kind: k, items, .. } => {
                     if k == .Uuid && (!has_replaced || !str_bsearch(replaced, "uuid")) {
-                        sum_child_nodes_range(prog, replaced, has_replaced, base, end, mut ch, items.view_of())
+                        sum_child_nodes_range(prog, replaced, has_replaced, base, end, mut ch, prog.expr_slice(items))
                     } else { .None }
                 }
                 _ => .None
@@ -2864,7 +2867,8 @@ priv fn shared_tables_fast_with_slots(
             let local_cls: Vec<ConstantClass> = std.Vec.filled(en - st, .Unknown)
             for ei in st..en {
                 match prog.exprs[ei].kind {
-                    .JsTemplate { args, .. } => {
+                    .JsTemplate(tid) => {
+                        let args = prog.expr_slice(prog.js_template_data(tid).args)
                         for ai in 0..args.len() {
                             if prog.exprs[args[ai].index].kind is .Local(loc) {
                                 exp_hits.push(loc.index.to_u32())
@@ -2872,14 +2876,32 @@ priv fn shared_tables_fast_with_slots(
                             }
                         }
                     }
-                    .Fn { methods, .. } => {
+                    .Fn(fid) => {
+                        let methods = prog.fn_data(fid).methods
                         for mi in 0..methods.len() {
                             let m = methods[mi]
                             for pi in 0..m.params.len() { asg_hits.push(m.params[pi].index.to_u32()) }
                             if m.rest is .Some(r) { asg_hits.push(r.index.to_u32()) }
                         }
                     }
-                    .Reify { methods, .. } | .DefType { methods, .. } | .ExtendType { methods, .. } => {
+                    .Reify(rid) => {
+                        let methods = prog.reify_data(rid).methods
+                        for mi in 0..methods.len() {
+                            let m = methods[mi].method
+                            for pi in 0..m.params.len() { asg_hits.push(m.params[pi].index.to_u32()) }
+                            if m.rest is .Some(r) { asg_hits.push(r.index.to_u32()) }
+                        }
+                    }
+                    .DefType(dtid) => {
+                        let methods = prog.def_type_data(dtid).methods
+                        for mi in 0..methods.len() {
+                            let m = methods[mi].method
+                            for pi in 0..m.params.len() { asg_hits.push(m.params[pi].index.to_u32()) }
+                            if m.rest is .Some(r) { asg_hits.push(r.index.to_u32()) }
+                        }
+                    }
+                    .ExtendType(etid) => {
+                        let methods = prog.extend_type_data(etid).methods
                         for mi in 0..methods.len() {
                             let m = methods[mi].method
                             for pi in 0..m.params.len() { asg_hits.push(m.params[pi].index.to_u32()) }
@@ -7838,7 +7860,8 @@ pub fn emit_inc_leaf_slice(
                             raw_b.push_str(";\n")
                         }
                     }
-                    let .Fn { methods, .. } = mini_prog.exprs[function.index].kind else { continue }
+                    let .Fn(fid) = mini_prog.exprs[function.index].kind else { continue }
+                    let methods = mini_prog.fn_data(fid).methods
                     for mi in 0..methods.len() {
                         if mini_app.shapes.entry_used(light_cljs.ir.GlobalId { index: gid }, mi) {
                             nm_buf.clear()

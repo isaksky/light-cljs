@@ -717,7 +717,8 @@ priv fn compute_file_hashes(
 
 priv fn partition_root_by_ns(prog: light_cljs.ir.Program) -> Option<NsPartition> {
     if prog.namespaces.len() < 2 { return .None }
-    let .Do(items) = prog.exprs[prog.root.index].kind else { return .None }
+    let .Do(items_sp) = prog.exprs[prog.root.index].kind else { return .None }
+    let items = prog.expr_slice(items_sp)
     if items.is_empty() { return .None }
     let ns_to_idx: Map<str, u64> = Map.with_capacity(prog.namespaces.len() * 2 + 8)
     for ni in 0..prog.namespaces.len() {
@@ -771,7 +772,8 @@ priv fn partition_root_by_ns(prog: light_cljs.ir.Program) -> Option<NsPartition>
 }
 
 pub fn find_leaf_split_form(prog: light_cljs.ir.Program, leaf_ns: str) -> Option<light_cljs.ir.ExprId> {
-    let .Do(items) = prog.exprs[prog.root.index].kind else { return .None }
+    let .Do(items_sp) = prog.exprs[prog.root.index].kind else { return .None }
+    let items = prog.expr_slice(items_sp)
     let found: Option<light_cljs.ir.ExprId> = .None
     for i in 0..items.len() {
         let id = items[i]
@@ -944,7 +946,7 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
             w.buf.push_byte(5u8)
             hb_num(mut w.buf, lit_kind_tag(kind))
             hb_flag(mut w.buf, quoted)
-            w.expr_list(prog, items.view_of())
+            w.expr_list(prog, prog.expr_slice(items))
         }
         .DefinitionTest { value, unit } => {
             w.buf.push_byte(6u8); hb_num(mut w.buf, unit); w.expr(prog, value)
@@ -960,19 +962,19 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
             hb_flag(mut w.buf, definition)
             hb_named_lit(mut w.buf, prog.named_literals[symbol.index])
             w.expr(prog, value)
-            match metadata {
+            match metadata.to_opt() {
                 .Some(m) => { hb_flag(mut w.buf, true); w.expr(prog, m) }
                 .None => hb_flag(mut w.buf, false)
             }
         }
         .Keyword(k) => { w.buf.push_byte(10u8); hb_named_lit(mut w.buf, prog.named_literals[k.index]) }
         .Symbol(s) => { w.buf.push_byte(11u8); hb_named_lit(mut w.buf, prog.named_literals[s.index]) }
-        .List(xs) => { w.buf.push_byte(12u8); w.expr_list(prog, xs.view_of()) }
-        .Vector(xs) => { w.buf.push_byte(13u8); w.expr_list(prog, xs.view_of()) }
-        .Map(xs) => { w.buf.push_byte(14u8); w.expr_list(prog, xs.view_of()) }
-        .Set(xs) => { w.buf.push_byte(15u8); w.expr_list(prog, xs.view_of()) }
-        .LiteralMap(xs) => { w.buf.push_byte(16u8); w.expr_list(prog, xs.view_of()) }
-        .LiteralSet(xs) => { w.buf.push_byte(17u8); w.expr_list(prog, xs.view_of()) }
+        .List(xs) => { w.buf.push_byte(12u8); w.expr_list(prog, prog.expr_slice(xs)) }
+        .Vector(xs) => { w.buf.push_byte(13u8); w.expr_list(prog, prog.expr_slice(xs)) }
+        .Map(xs) => { w.buf.push_byte(14u8); w.expr_list(prog, prog.expr_slice(xs)) }
+        .Set(xs) => { w.buf.push_byte(15u8); w.expr_list(prog, prog.expr_slice(xs)) }
+        .LiteralMap(xs) => { w.buf.push_byte(16u8); w.expr_list(prog, prog.expr_slice(xs)) }
+        .LiteralSet(xs) => { w.buf.push_byte(17u8); w.expr_list(prog, prog.expr_slice(xs)) }
         .CoreFn(c) => { w.buf.push_byte(18u8); hb_num(mut w.buf, c.table_row()) }
         .Local(l) => { w.buf.push_byte(19u8); w.local_id(prog, l) }
         .Global(g) => { w.buf.push_byte(20u8); w.global_id(prog, g) }
@@ -986,14 +988,17 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
             w.buf.push_byte(22u8); w.local_id(prog, binding); w.expr(prog, body)
         }
         .JsArguments => w.buf.push_byte(23u8)
-        .JsTemplate { segments, args } => {
+        .JsTemplate(tid) => {
+            let jt = prog.js_template_data(tid)
+            let segments = jt.segments
+            let args = jt.args
             w.buf.push_byte(24u8)
             hb_num(mut w.buf, segments.len())
             for i in 0..segments.len() { hb_text(mut w.buf, segments[i]) }
-            w.expr_list(prog, args.view_of())
+            w.expr_list(prog, prog.expr_slice(args))
         }
         .JsIndex { receiver, indices } => {
-            w.buf.push_byte(25u8); w.expr(prog, receiver); w.expr_list(prog, indices.view_of())
+            w.buf.push_byte(25u8); w.expr(prog, receiver); w.expr_list(prog, prog.expr_slice(indices))
         }
         .JsDelete { receiver, key } => {
             w.buf.push_byte(26u8); w.expr(prog, receiver); w.expr(prog, key)
@@ -1001,13 +1006,17 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
         .QualifiedMethod { class, method } => {
             w.buf.push_byte(27u8)
             w.expr(prog, class)
-            match method {
+            match prog.opt_extra_str(method) {
                 .Some(m) => { hb_flag(mut w.buf, true); hb_text(mut w.buf, m) }
                 .None => hb_flag(mut w.buf, false)
             }
         }
         .CopyArguments(v) => { w.buf.push_byte(28u8); w.expr(prog, v) }
-        .DefProtocol { global, methods, via_metadata } => {
+        .DefProtocol(dpid) => {
+            let dp = prog.def_protocol_data(dpid)
+            let global = dp.global
+            let methods = dp.methods
+            let via_metadata = dp.via_metadata
             w.buf.push_byte(29u8)
             w.global_id(prog, global)
             hb_flag(mut w.buf, via_metadata)
@@ -1024,18 +1033,22 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
             }
         }
         .ProtocolPredicate { protocol, value, key, direct } => {
-            w.buf.push_byte(30u8); w.expr(prog, protocol); w.expr(prog, value); hb_text(mut w.buf, key); hb_flag(mut w.buf, direct)
+            w.buf.push_byte(30u8); w.expr(prog, protocol); w.expr(prog, value); hb_text(mut w.buf, prog.extra_str(key)); hb_flag(mut w.buf, direct)
         }
-        .ExtendType { instance, return_target, target, methods } => {
+        .ExtendType(etid) => {
+            let et = prog.extend_type_data(etid)
             w.buf.push_byte(31u8)
-            hb_flag(mut w.buf, instance)
-            hb_flag(mut w.buf, return_target)
-            w.expr(prog, target)
-            w.dispatch_methods(prog, methods.view_of())
+            hb_flag(mut w.buf, et.instance)
+            hb_flag(mut w.buf, et.return_target)
+            w.expr(prog, et.target)
+            w.dispatch_methods(prog, et.methods.view_of())
         }
-        .Reify { metadata, captures, methods } => {
+        .Reify(rid) => {
+            let rd = prog.reify_data(rid)
+            let captures = rd.captures
+            let methods = rd.methods
             w.buf.push_byte(32u8)
-            match metadata {
+            match rd.metadata {
                 .Some(m) => { hb_flag(mut w.buf, true); w.expr(prog, m) }
                 .None => hb_flag(mut w.buf, false)
             }
@@ -1043,11 +1056,15 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
             for i in 0..captures.len() { w.local_id(prog, captures[i]) }
             w.dispatch_methods(prog, methods.view_of())
         }
-        .DefType { record, global, methods, layout } => {
+        .DefType(dtid) => {
+            let dt = prog.def_type_data(dtid)
+            let record = dt.record
+            let global = dt.global
+            let methods = dt.methods
             w.buf.push_byte(33u8)
             hb_flag(mut w.buf, record)
             w.global_id(prog, global)
-            let lv = layout.view()
+            let lv = dt.layout.view()
             match lv.constructor {
                 .Some(g) => { hb_flag(mut w.buf, true); w.global_id(prog, g) }
                 .None => hb_flag(mut w.buf, false)
@@ -1070,12 +1087,12 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
             w.dispatch_methods(prog, methods.view_of())
         }
         .Construct { callee, args } => {
-            w.buf.push_byte(34u8); w.expr(prog, callee); w.expr_list(prog, args.view_of())
+            w.buf.push_byte(34u8); w.expr(prog, callee); w.expr_list(prog, prog.expr_slice(args))
         }
         .Assert { test_expr, message, form } => {
             w.buf.push_byte(35u8)
             w.expr(prog, test_expr)
-            match message {
+            match message.to_opt() {
                 .Some(m) => { hb_flag(mut w.buf, true); w.expr(prog, m) }
                 .None => hb_flag(mut w.buf, false)
             }
@@ -1085,11 +1102,11 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
             w.buf.push_byte(36u8)
             w.global_id(prog, global)
             hb_flag(mut w.buf, once)
-            match init {
+            match init.to_opt() {
                 .Some(i) => { hb_flag(mut w.buf, true); w.expr(prog, i) }
                 .None => hb_flag(mut w.buf, false)
             }
-            match test_expr {
+            match test_expr.to_opt() {
                 .Some(t) => { hb_flag(mut w.buf, true); w.expr(prog, t) }
                 .None => hb_flag(mut w.buf, false)
             }
@@ -1099,10 +1116,11 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
         }
         .Binding { bindings, body } => {
             w.buf.push_byte(38u8)
-            hb_num(mut w.buf, bindings.len())
-            for i in 0..bindings.len() {
-                w.expr(prog, bindings[i].first)
-                w.expr(prog, bindings[i].second)
+            let bs = prog.expr_pair_slice(bindings)
+            hb_num(mut w.buf, bs.len())
+            for i in 0..bs.len() {
+                w.expr(prog, bs[i].first)
+                w.expr(prog, bs[i].second)
             }
             w.expr(prog, body)
         }
@@ -1115,51 +1133,56 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
         .BindingExists(v) => { w.buf.push_byte(43u8); w.expr(prog, v) }
         .BooleanHint(v) => { w.buf.push_byte(44u8); w.expr(prog, v) }
         .Property { receiver, property } => {
-            w.buf.push_byte(45u8); w.expr(prog, receiver); hb_text(mut w.buf, property)
+            w.buf.push_byte(45u8); w.expr(prog, receiver); hb_text(mut w.buf, prog.extra_str(property))
         }
         .MethodCall { receiver, method, args } => {
-            w.buf.push_byte(46u8); w.expr(prog, receiver); hb_text(mut w.buf, method); w.expr_list(prog, args.view_of())
+            w.buf.push_byte(46u8); w.expr(prog, receiver); hb_text(mut w.buf, prog.extra_str(method)); w.expr_list(prog, prog.expr_slice(args))
         }
         .If { test_expr, yes, no } => {
             w.buf.push_byte(47u8); w.expr(prog, test_expr); w.expr(prog, yes); w.expr(prog, no)
         }
-        .Do(xs) => { w.buf.push_byte(48u8); w.expr_list(prog, xs.view_of()) }
+        .Do(xs) => { w.buf.push_byte(48u8); w.expr_list(prog, prog.expr_slice(xs)) }
         .Let { bindings, body } => {
             w.buf.push_byte(49u8)
-            hb_num(mut w.buf, bindings.len())
-            for i in 0..bindings.len() {
-                w.local_id(prog, bindings[i].local)
-                w.expr(prog, bindings[i].init)
+            let bs = prog.local_init_slice(bindings)
+            hb_num(mut w.buf, bs.len())
+            for i in 0..bs.len() {
+                w.local_id(prog, bs[i].local)
+                w.expr(prog, bs[i].init)
             }
             w.expr(prog, body)
         }
         .LetFn { bindings, body } => {
             w.buf.push_byte(50u8)
-            hb_num(mut w.buf, bindings.len())
-            for i in 0..bindings.len() {
-                w.local_id(prog, bindings[i].local)
-                w.expr(prog, bindings[i].init)
+            let bs = prog.local_init_slice(bindings)
+            hb_num(mut w.buf, bs.len())
+            for i in 0..bs.len() {
+                w.local_id(prog, bs[i].local)
+                w.expr(prog, bs[i].init)
             }
             w.expr(prog, body)
         }
         .Loop { target, bindings, body } => {
             w.buf.push_byte(51u8)
             w.recur_id(prog, target)
-            hb_num(mut w.buf, bindings.len())
-            for i in 0..bindings.len() {
-                w.local_id(prog, bindings[i].local)
-                w.expr(prog, bindings[i].init)
+            let bs = prog.local_init_slice(bindings)
+            hb_num(mut w.buf, bs.len())
+            for i in 0..bs.len() {
+                w.local_id(prog, bs[i].local)
+                w.expr(prog, bs[i].init)
             }
             w.expr(prog, body)
         }
         .Recur { target, args } => {
-            w.buf.push_byte(52u8); w.recur_id(prog, target); w.expr_list(prog, args.view_of())
+            w.buf.push_byte(52u8); w.recur_id(prog, target); w.expr_list(prog, prog.expr_slice(args))
         }
         .Throw(v) => { w.buf.push_byte(53u8); w.expr(prog, v) }
         .Await(v) => { w.buf.push_byte(54u8); w.expr(prog, v) }
-        .Try { body, catches, finally_expr } => {
+        .Try(tid) => {
+            let td = prog.try_data(tid)
+            let catches = td.catches
             w.buf.push_byte(55u8)
-            w.expr(prog, body)
+            w.expr(prog, td.body)
             hb_num(mut w.buf, catches.len())
             for i in 0..catches.len() {
                 match catches[i].class {
@@ -1169,7 +1192,7 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
                 w.local_id(prog, catches[i].binding)
                 w.expr(prog, catches[i].body)
             }
-            match finally_expr {
+            match td.finally_expr {
                 .Some(f) => { hb_flag(mut w.buf, true); w.expr(prog, f) }
                 .None => hb_flag(mut w.buf, false)
             }
@@ -1179,19 +1202,22 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
             hb_flag(mut w.buf, strict)
             hb_flag(mut w.buf, keyword_tests)
             w.expr(prog, test_expr)
-            hb_num(mut w.buf, branches.len())
-            for i in 0..branches.len() {
-                w.expr(prog, branches[i].first)
-                w.expr(prog, branches[i].second)
+            let brs = prog.expr_pair_slice(branches)
+            hb_num(mut w.buf, brs.len())
+            for i in 0..brs.len() {
+                w.expr(prog, brs[i].first)
+                w.expr(prog, brs[i].second)
             }
-            match default_branch {
+            match default_branch.to_opt() {
                 .Some(d) => { hb_flag(mut w.buf, true); w.expr(prog, d) }
                 .None => hb_flag(mut w.buf, false)
             }
         }
-        .Fn { name, methods } => {
+        .Fn(fid) => {
+            let fd = prog.fn_data(fid)
+            let methods = fd.methods
             w.buf.push_byte(57u8)
-            match name {
+            match fd.name {
                 .Some(l) => { hb_flag(mut w.buf, true); w.local_id(prog, l) }
                 .None => hb_flag(mut w.buf, false)
             }
@@ -1199,7 +1225,7 @@ priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_
             for i in 0..methods.len() { w.method(prog, methods[i]) }
         }
         .Call { callee, args } => {
-            w.buf.push_byte(58u8); w.expr(prog, callee); w.expr_list(prog, args.view_of())
+            w.buf.push_byte(58u8); w.expr(prog, callee); w.expr_list(prog, prog.expr_slice(args))
         }
         .InstanceOf { class, value } => {
             w.buf.push_byte(59u8); w.expr(prog, class); w.expr(prog, value)
@@ -1390,7 +1416,7 @@ priv fn collect_ext_refs_in_forms(
                     }
                 }
             }
-            _ => light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut stack)
+            _ => light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut stack)
         }
     }
     sort_unique_pairs(mut out)
@@ -1413,7 +1439,7 @@ priv fn check_p1_expr_ok(
             .CoreFn(.Eval) | .CoreFn(.LoadFile) | .CoreFn(.VarClass) => return false
             .Var { definition, metadata, .. } => {
                 if definition || metadata.is_some() { return false }
-                light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut stack)
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut stack)
             }
             .Def { global, init, test_expr, once } => {
                 if !is_pulled_prefix {
@@ -1426,9 +1452,9 @@ priv fn check_p1_expr_ok(
                 } else {
                     if once || test_expr.is_some() || init.is_none() { return false }
                 }
-                light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut stack)
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut stack)
             }
-            _ => light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut stack)
+            _ => light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut stack)
         }
     }
     true
@@ -1609,20 +1635,25 @@ priv fn MiniExtractor.copy_method(mut ex: MiniExtractor, prog: light_cljs.ir.Pro
     }
 }
 
-priv fn MiniExtractor.copy_expr_vec(mut ex: MiniExtractor, prog: light_cljs.ir.Program, xs: [light_cljs.ir.ExprId]) -> Vec<light_cljs.ir.ExprId> {
-    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(xs.len())
-    for i in 0..xs.len() { out.push(ex.copy_expr(prog, xs[i])) }
-    out
+priv fn MiniExtractor.copy_expr_vec(mut ex: MiniExtractor, prog: light_cljs.ir.Program, sp: light_cljs.ir.ExprSpan) -> light_cljs.ir.ExprSpan {
+    let n = sp.count()
+    let st = sp.start.to_u64()
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(n)
+    for i in 0..n { out.push(ex.copy_expr(prog, prog.extra_exprs[st + i])) }
+    ex.mini.push_expr_slice(out.view_of())
 }
 
-priv fn MiniExtractor.copy_local_inits(mut ex: MiniExtractor, prog: light_cljs.ir.Program, xs: [light_cljs.ir.LocalInit]) -> Vec<light_cljs.ir.LocalInit> {
-    let out: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(xs.len())
-    for i in 0..xs.len() {
-        let loc = ex.copy_local(prog, xs[i].local)
-        let init = ex.copy_expr(prog, xs[i].init)
+priv fn MiniExtractor.copy_local_inits(mut ex: MiniExtractor, prog: light_cljs.ir.Program, sp: light_cljs.ir.LocalInitSpan) -> light_cljs.ir.LocalInitSpan {
+    let n = sp.count()
+    let st = sp.start.to_u64()
+    let out: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(n)
+    for i in 0..n {
+        let li = prog.extra_local_inits[st + i]
+        let loc = ex.copy_local(prog, li.local)
+        let init = ex.copy_expr(prog, li.init)
         out.push(light_cljs.ir.LocalInit { local: loc, init })
     }
-    out
+    ex.mini.push_local_inits(out.view_of())
 }
 
 priv fn MiniExtractor.copy_expr(mut ex: MiniExtractor, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
@@ -1634,63 +1665,66 @@ priv fn MiniExtractor.copy_expr(mut ex: MiniExtractor, prog: light_cljs.ir.Progr
         .Bool(b) => .Bool(b)
         .Number(n) => .Number(n)
         .String(s) => .String(ex.copy_string(prog, s))
-        .ReaderLiteral { kind, items, quoted } => .ReaderLiteral { kind, items: ex.copy_expr_vec(prog, items.view_of()), quoted }
+        .ReaderLiteral { kind, items, quoted } => .ReaderLiteral { kind, items: ex.copy_expr_vec(prog, items), quoted }
         .DefinitionTest { value, unit } => .DefinitionTest { value: ex.copy_expr(prog, value), unit }
         .NamespaceView { ns, value } => .NamespaceView { ns: ex.copy_string(prog, ns), value: ex.copy_expr(prog, value) }
         .WithMeta { value, metadata } => .WithMeta { value: ex.copy_expr(prog, value), metadata: ex.copy_expr(prog, metadata) }
         .Var { definition, value, symbol, metadata } => {
             let sym = ex.copy_lit(prog, symbol)
             let val = ex.copy_expr(prog, value)
-            let md: Option<light_cljs.ir.ExprId> = match metadata {
+            let md: Option<light_cljs.ir.ExprId> = match metadata.to_opt() {
                 .Some(m) => .Some(ex.copy_expr(prog, m))
                 .None => .None
             }
-            .Var { definition, value: val, symbol: sym, metadata: md }
+            .Var { definition, value: val, symbol: sym, metadata: light_cljs.ir.OptExprId.from_opt(md) }
         }
         .Keyword(k) => .Keyword(ex.copy_lit(prog, k))
         .Symbol(s) => .Symbol(ex.copy_lit(prog, s))
-        .List(xs) => .List(ex.copy_expr_vec(prog, xs.view_of()))
-        .Vector(xs) => .Vector(ex.copy_expr_vec(prog, xs.view_of()))
-        .Map(xs) => .Map(ex.copy_expr_vec(prog, xs.view_of()))
-        .Set(xs) => .Set(ex.copy_expr_vec(prog, xs.view_of()))
-        .LiteralMap(xs) => .LiteralMap(ex.copy_expr_vec(prog, xs.view_of()))
-        .LiteralSet(xs) => .LiteralSet(ex.copy_expr_vec(prog, xs.view_of()))
+        .List(xs) => .List(ex.copy_expr_vec(prog, xs))
+        .Vector(xs) => .Vector(ex.copy_expr_vec(prog, xs))
+        .Map(xs) => .Map(ex.copy_expr_vec(prog, xs))
+        .Set(xs) => .Set(ex.copy_expr_vec(prog, xs))
+        .LiteralMap(xs) => .LiteralMap(ex.copy_expr_vec(prog, xs))
+        .LiteralSet(xs) => .LiteralSet(ex.copy_expr_vec(prog, xs))
         .CoreFn(c) => .CoreFn(c)
         .Local(l) => .Local(ex.copy_local(prog, l))
         .Global(g) => .Global(ex.copy_global(prog, g))
         .JsGlobal(jg) => .JsGlobal(ex.copy_jsg(prog, jg))
         .ThisAs { binding, body } => .ThisAs { binding: ex.copy_local(prog, binding), body: ex.copy_expr(prog, body) }
         .JsArguments => .JsArguments
-        .JsIndex { receiver, indices } => .JsIndex { receiver: ex.copy_expr(prog, receiver), indices: ex.copy_expr_vec(prog, indices.view_of()) }
+        .JsIndex { receiver, indices } => .JsIndex { receiver: ex.copy_expr(prog, receiver), indices: ex.copy_expr_vec(prog, indices) }
         .JsDelete { receiver, key } => .JsDelete { receiver: ex.copy_expr(prog, receiver), key: ex.copy_expr(prog, key) }
         .QualifiedMethod { class, method } => {
-            let mc: Option<str> = match method { .Some(m) => .Some(m.clone()), .None => .None }
-            .QualifiedMethod { class: ex.copy_expr(prog, class), method: move mc }
+            let mc: Option<str> = match prog.opt_extra_str(method) { .Some(m) => .Some(m.to_owned()), .None => .None }
+            .QualifiedMethod { class: ex.copy_expr(prog, class), method: ex.mini.push_opt_extra_str(move mc) }
         }
         .CopyArguments(v) => .CopyArguments(ex.copy_expr(prog, v))
-        .ProtocolPredicate { protocol, value, key, direct } => .ProtocolPredicate {
-            protocol: ex.copy_expr(prog, protocol), value: ex.copy_expr(prog, value), key: key.clone(), direct
+        .ProtocolPredicate { protocol, value, key, direct } => {
+            let kc = prog.extra_str(key).to_owned()
+            .ProtocolPredicate {
+                protocol: ex.copy_expr(prog, protocol), value: ex.copy_expr(prog, value), key: ex.mini.push_extra_str(move kc), direct
+            }
         }
-        .Construct { callee, args } => .Construct { callee: ex.copy_expr(prog, callee), args: ex.copy_expr_vec(prog, args.view_of()) }
+        .Construct { callee, args } => .Construct { callee: ex.copy_expr(prog, callee), args: ex.copy_expr_vec(prog, args) }
         .Assert { test_expr, message, form } => {
             let te = ex.copy_expr(prog, test_expr)
-            let msg: Option<light_cljs.ir.ExprId> = match message {
+            let msg: Option<light_cljs.ir.ExprId> = match message.to_opt() {
                 .Some(m) => .Some(ex.copy_expr(prog, m))
                 .None => .None
             }
-            .Assert { test_expr: te, message: msg, form: ex.copy_string(prog, form) }
+            .Assert { test_expr: te, message: light_cljs.ir.OptExprId.from_opt(msg), form: ex.copy_string(prog, form) }
         }
         .Def { global, init, test_expr, once } => {
             let g = ex.copy_global(prog, global)
-            let iv: Option<light_cljs.ir.ExprId> = match init {
+            let iv: Option<light_cljs.ir.ExprId> = match init.to_opt() {
                 .Some(i) => .Some(ex.copy_expr(prog, i))
                 .None => .None
             }
-            let tv: Option<light_cljs.ir.ExprId> = match test_expr {
+            let tv: Option<light_cljs.ir.ExprId> = match test_expr.to_opt() {
                 .Some(t) => .Some(ex.copy_expr(prog, t))
                 .None => .None
             }
-            .Def { global: g, init: iv, test_expr: tv, once }
+            .Def { global: g, init: light_cljs.ir.OptExprId.from_opt(iv), test_expr: light_cljs.ir.OptExprId.from_opt(tv), once }
         }
         .WithOutStr(v) => .WithOutStr(ex.copy_expr(prog, v))
         .Exists(v) => .Exists(ex.copy_expr(prog, v))
@@ -1698,67 +1732,79 @@ priv fn MiniExtractor.copy_expr(mut ex: MiniExtractor, prog: light_cljs.ir.Progr
         .LoadableType => .LoadableType
         .BindingExists(v) => .BindingExists(ex.copy_expr(prog, v))
         .BooleanHint(v) => .BooleanHint(ex.copy_expr(prog, v))
-        .Property { receiver, property } => .Property { receiver: ex.copy_expr(prog, receiver), property: property.clone() }
-        .MethodCall { receiver, method, args } => .MethodCall {
-            receiver: ex.copy_expr(prog, receiver), method: method.clone(), args: ex.copy_expr_vec(prog, args.view_of())
+        .Property { receiver, property } => {
+            let pc = prog.extra_str(property).to_owned()
+            .Property { receiver: ex.copy_expr(prog, receiver), property: ex.mini.push_extra_str(move pc) }
+        }
+        .MethodCall { receiver, method, args } => {
+            let mc = prog.extra_str(method).to_owned()
+            .MethodCall {
+                receiver: ex.copy_expr(prog, receiver), method: ex.mini.push_extra_str(move mc), args: ex.copy_expr_vec(prog, args)
+            }
         }
         .If { test_expr, yes, no } => .If {
             test_expr: ex.copy_expr(prog, test_expr), yes: ex.copy_expr(prog, yes), no: ex.copy_expr(prog, no)
         }
-        .Do(xs) => .Do(ex.copy_expr_vec(prog, xs.view_of()))
-        .Let { bindings, body } => .Let { bindings: ex.copy_local_inits(prog, bindings.view_of()), body: ex.copy_expr(prog, body) }
-        .LetFn { bindings, body } => .LetFn { bindings: ex.copy_local_inits(prog, bindings.view_of()), body: ex.copy_expr(prog, body) }
+        .Do(xs) => .Do(ex.copy_expr_vec(prog, xs))
+        .Let { bindings, body } => .Let { bindings: ex.copy_local_inits(prog, bindings), body: ex.copy_expr(prog, body) }
+        .LetFn { bindings, body } => .LetFn { bindings: ex.copy_local_inits(prog, bindings), body: ex.copy_expr(prog, body) }
         .Loop { target, bindings, body } => .Loop {
-            target: ex.copy_recur(prog, target), bindings: ex.copy_local_inits(prog, bindings.view_of()), body: ex.copy_expr(prog, body)
+            target: ex.copy_recur(prog, target), bindings: ex.copy_local_inits(prog, bindings), body: ex.copy_expr(prog, body)
         }
-        .Recur { target, args } => .Recur { target: ex.copy_recur(prog, target), args: ex.copy_expr_vec(prog, args.view_of()) }
+        .Recur { target, args } => .Recur { target: ex.copy_recur(prog, target), args: ex.copy_expr_vec(prog, args) }
         .Throw(v) => .Throw(ex.copy_expr(prog, v))
         .Await(v) => .Await(ex.copy_expr(prog, v))
-        .Try { body, catches, finally_expr } => {
-            let bd = ex.copy_expr(prog, body)
-            let cs: Vec<light_cljs.ir.CatchClause> = Vec.with_capacity(catches.len())
-            for i in 0..catches.len() {
-                let cls: Option<light_cljs.ir.ExprId> = match catches[i].class {
+        .Try(tid) => {
+            let d = prog.try_data(tid)
+            let bd = ex.copy_expr(prog, d.body)
+            let cs: Vec<light_cljs.ir.CatchClause> = Vec.with_capacity(d.catches.len())
+            for i in 0..d.catches.len() {
+                let cls: Option<light_cljs.ir.ExprId> = match d.catches[i].class {
                     .Some(c) => .Some(ex.copy_expr(prog, c))
                     .None => .None
                 }
-                let bind = ex.copy_local(prog, catches[i].binding)
-                let cb = ex.copy_expr(prog, catches[i].body)
+                let bind = ex.copy_local(prog, d.catches[i].binding)
+                let cb = ex.copy_expr(prog, d.catches[i].body)
                 cs.push(light_cljs.ir.CatchClause { class: cls, binding: bind, body: cb })
             }
-            let fin: Option<light_cljs.ir.ExprId> = match finally_expr {
+            let fin: Option<light_cljs.ir.ExprId> = match d.finally_expr {
                 .Some(f) => .Some(ex.copy_expr(prog, f))
                 .None => .None
             }
-            .Try { body: bd, catches: move cs, finally_expr: fin }
+            .Try(ex.mini.push_try_data(light_cljs.ir.TryData { body: bd, catches: move cs, finally_expr: fin }))
         }
         .Case { strict, keyword_tests, test_expr, branches, default_branch } => {
             let te = ex.copy_expr(prog, test_expr)
-            let brs: Vec<light_cljs.ir.ExprPair> = Vec.with_capacity(branches.len())
-            for i in 0..branches.len() {
-                let a = ex.copy_expr(prog, branches[i].first)
-                let b = ex.copy_expr(prog, branches[i].second)
+            let bn = branches.count()
+            let bs = branches.start.to_u64()
+            let brs: Vec<light_cljs.ir.ExprPair> = Vec.with_capacity(bn)
+            for i in 0..bn {
+                let bp = prog.extra_expr_pairs[bs + i]
+                let a = ex.copy_expr(prog, bp.first)
+                let b = ex.copy_expr(prog, bp.second)
                 brs.push(light_cljs.ir.ExprPair { first: a, second: b })
             }
-            let def_b: Option<light_cljs.ir.ExprId> = match default_branch {
+            let brs_span = ex.mini.push_expr_pairs(brs.view_of())
+            let def_b: Option<light_cljs.ir.ExprId> = match default_branch.to_opt() {
                 .Some(d) => .Some(ex.copy_expr(prog, d))
                 .None => .None
             }
-            .Case { strict, keyword_tests, test_expr: te, branches: move brs, default_branch: def_b }
+            .Case { strict, keyword_tests, test_expr: te, branches: brs_span, default_branch: light_cljs.ir.OptExprId.from_opt(def_b) }
         }
-        .Fn { name, methods } => {
-            let nm: Option<light_cljs.ir.LocalId> = match name {
+        .Fn(fid) => {
+            let d = prog.fn_data(fid)
+            let nm: Option<light_cljs.ir.LocalId> = match d.name {
                 .Some(l) => .Some(ex.copy_local(prog, l))
                 .None => .None
             }
-            let ms: Vec<light_cljs.ir.FnMethod> = Vec.with_capacity(methods.len())
-            for i in 0..methods.len() { ms.push(ex.copy_method(prog, methods[i])) }
-            .Fn { name: nm, methods: move ms }
+            let ms: Vec<light_cljs.ir.FnMethod> = Vec.with_capacity(d.methods.len())
+            for i in 0..d.methods.len() { ms.push(ex.copy_method(prog, d.methods[i])) }
+            .Fn(ex.mini.push_fn_data(light_cljs.ir.FnData { name: nm, methods: move ms }))
         }
-        .Call { callee, args } => .Call { callee: ex.copy_expr(prog, callee), args: ex.copy_expr_vec(prog, args.view_of()) }
+        .Call { callee, args } => .Call { callee: ex.copy_expr(prog, callee), args: ex.copy_expr_vec(prog, args) }
         .InstanceOf { class, value } => .InstanceOf { class: ex.copy_expr(prog, class), value: ex.copy_expr(prog, value) }
-        .DefType { .. } | .DefProtocol { .. } | .ExtendType { .. } | .Reify { .. }
-        | .SetGlobal { .. } | .Binding { .. } | .JsTemplate { .. } => {
+        .DefType(_) | .DefProtocol(_) | .ExtendType(_) | .Reify(_)
+        | .SetGlobal { .. } | .Binding { .. } | .JsTemplate(_) => {
             ex.ok = false
             .Nil
         }
@@ -1799,7 +1845,8 @@ priv fn collect_prefix_defs(prog: light_cljs.ir.Program, part: NsPartition, want
                     }
                 }
             }
-            .Do(xs) => {
+            .Do(xs_sp) => {
+                let xs = prog.expr_slice(xs_sp)
                 for i in 0..xs.len() { stack.push(xs[i]) }
             }
             _ => ()
@@ -1844,7 +1891,8 @@ priv fn verify_p2_p3(
                     found_deps.push((em.ns.clone(), em.name.clone()))
                 }
             }
-            .Call { callee, args } => {
+            .Call { callee, args: args_sp } => {
+                let args = mini_prog.expr_slice(args_sp)
                 if mini_prog.exprs[callee.index].kind is .Global(g) {
                     if g.index < is_ext_stub.len() && is_ext_stub[g.index] {
                         let .Some(mi) = ext_meta_idx[g.index] else { return false }
@@ -1868,7 +1916,7 @@ priv fn verify_p2_p3(
             }
             _ => {
                 let kids: Vec<light_cljs.ir.ExprId> = []
-                light_cljs.program_fragment.push_children_fast(mini_prog.exprs[id.index].kind, mut kids)
+                light_cljs.program_fragment.push_children_fast(mini_prog, mini_prog.exprs[id.index].kind, mut kids)
                 for ki in 0..kids.len() { stack.push((kids[ki], false)) }
             }
         }
@@ -1966,7 +2014,8 @@ pub fn save_incremental_snapshot(
     }
     let leaf_forms: Vec<light_cljs.ir.ExprId> = []
     if find_leaf_split_form(prog, pre.leaf_ns) is .Some(split_id) {
-        if prog.exprs[prog.root.index].kind is .Do(items) {
+        if prog.exprs[prog.root.index].kind is .Do(items_sp) {
+            let items = prog.expr_slice(items_sp)
             let started = false
             for i in 0..items.len() {
                 if items[i].index == split_id.index { started = true }
@@ -2026,10 +2075,11 @@ pub fn save_incremental_snapshot(
                     let is_c = closed || fn_closed
                     closed = is_c
                     if is_c {
-                        let .Fn { methods, .. } = prog.exprs[function.index].kind else {
+                        let .Fn(fid) = prog.exprs[function.index].kind else {
                             has_dispatcher = false
                             continue
                         }
+                        let methods = prog.fn_data(fid).methods
                         if methods.len() == 1 && methods[0].rest.is_none() {
                             arity = methods[0].params.len()
                             arg_type_unions = std.Vec.filled(arity, 0u32)
@@ -2038,7 +2088,8 @@ pub fn save_incremental_snapshot(
                                 for ci in 0..cs.len() {
                                     let cid = cs[ci]
                                     match prog.exprs[cid.index].kind {
-                                        .Call { args, .. } if args.len() == arity => {
+                                        .Call { args: args_sp, .. } if args_sp.count() == arity => {
+                                            let args = prog.expr_slice(args_sp)
                                             for ai in 0..arity {
                                                 arg_type_unions[ai] = arg_type_unions[ai] | app.inference.value(args[ai]).ty.bits.to_u32()
                                             }
@@ -2289,9 +2340,10 @@ pub fn try_incremental_release(
         root_items.push(pulled_copied[pi])
     }
     for i in 0..leaf_copied.len() { root_items.push(leaf_copied[i]) }
+    let root_span = ex.mini.push_expr_slice(root_items.view_of())
     let root_id = light_cljs.ir.ExprId { index: ex.mini.exprs.len() }
     ex.mini.exprs.push(light_cljs.ir.Expr {
-        kind: .Do(move root_items)
+        kind: .Do(root_span)
         span: light_cljs.tokenizer.Span { start: 0, end: 0 }
         context: .Return
         source_index: 0

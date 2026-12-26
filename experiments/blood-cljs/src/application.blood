@@ -223,7 +223,8 @@ priv fn can_use_short_names_with_slots(
     let n = prog.exprs.len()
     if slots.count <= 1 || n < 16384 {
         for i in 0..n {
-            if prog.exprs[i].kind is .JsTemplate { segments, .. } {
+            if prog.exprs[i].kind is .JsTemplate(tid) {
+                let segments = prog.js_template_data(tid).segments
                 for si in 0..segments.len() {
                     if !light_cljs.runtime_key.keyed_by_member(segments[si]) {
                         return false
@@ -240,7 +241,8 @@ priv fn can_use_short_names_with_slots(
         let en = st + chunk
         if en > n { en = n }
         for i in st..en {
-            if prog.exprs[i].kind is .JsTemplate { segments, .. } {
+            if prog.exprs[i].kind is .JsTemplate(tid) {
+                let segments = prog.js_template_data(tid).segments
                 for si in 0..segments.len() {
                     if !light_cljs.runtime_key.keyed_by_member(segments[si]) {
                         return false
@@ -275,8 +277,8 @@ priv fn push_def_expr(
     }
 }
 
-priv fn push_children_retain(kind: light_cljs.ir.ExprKind, mut visited: light_cljs.bitset.BitSet, mut pending: Vec<light_cljs.ir.ExprId>) {
-    light_cljs.program_fragment.push_children_bitset(kind, mut visited, mut pending)
+priv fn push_children_retain(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind, mut visited: light_cljs.bitset.BitSet, mut pending: Vec<light_cljs.ir.ExprId>) {
+    light_cljs.program_fragment.push_children_bitset(prog, kind, mut visited, mut pending)
 }
 
 priv fn mark_retained_global_sparse(
@@ -311,18 +313,20 @@ priv fn mark_retained_global_sparse(
     }
 }
 
-priv fn retain_collect_global_hits(kind: light_cljs.ir.ExprKind, mut hits: Vec<u32>) {
+priv fn retain_collect_global_hits(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind, mut hits: Vec<u32>) {
     match kind {
         .Global(g) | .Def { global: g, .. } => hits.push(g.index.to_u32())
-        .DefProtocol { global, methods: pmethods, .. } => {
-            hits.push(global.index.to_u32())
-            for pmi in 0..pmethods.len() {
-                hits.push(pmethods[pmi].global.index.to_u32())
+        .DefProtocol(dpid) => {
+            let d = prog.def_protocol_data(dpid)
+            hits.push(d.global.index.to_u32())
+            for pmi in 0..d.methods.len() {
+                hits.push(d.methods[pmi].global.index.to_u32())
             }
         }
-        .DefType { global, layout, .. } => {
-            hits.push(global.index.to_u32())
-            let lv = layout.view()
+        .DefType(dtid) => {
+            let d = prog.def_type_data(dtid)
+            hits.push(d.global.index.to_u32())
+            let lv = d.layout.view()
             if lv.constructor is .Some(c) { hits.push(c.index.to_u32()) }
             if lv.map_constructor is .Some(mc) { hits.push(mc.index.to_u32()) }
         }
@@ -478,11 +482,11 @@ priv fn retain_run_wave_with_slots(
         while work.len() > 0 {
             let id = work.pop() catch { std.NotFound { .. } => break }
             let kind = prog.exprs[id.index].kind
-            if check_raw && !raw_now && (kind is .JsTemplate { .. }) {
+            if check_raw && !raw_now && (kind is .JsTemplate(_)) {
                 saw_jt = true
             }
             tmp_hits.clear()
-            retain_collect_global_hits(kind, mut tmp_hits)
+            retain_collect_global_hits(prog, kind, mut tmp_hits)
             for ti in 0..tmp_hits.len() {
                 let gu = tmp_hits[ti]
                 let gi = gu.to_u64()
@@ -492,7 +496,7 @@ priv fn retain_run_wave_with_slots(
                 }
             }
             kids.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut kids)
             for ki in 0..kids.len() {
                 let cid = kids[ki]
                 if !visited.contains(cid.index) && !dirty.set(cid.index) {
@@ -648,7 +652,7 @@ priv fn retain_with_slots(
             let inert_init: Option<(Shape, bool)> = if !level.is_prepared() || result || test_expr.is_some() {
                 .None
             } else {
-                match init {
+                match init.to_opt() {
                     .None => .Some((Shape.of_const(light_cljs.core_operations.NIL, .Nil), false))
                     .Some(init_id) => inert.initializer(prog, ops, init_id, pos)
                 }
@@ -722,7 +726,7 @@ priv fn retain_with_slots(
             for li in 0..layer.len() {
                 let id = layer[li]
                 let kind = prog.exprs[id.index].kind
-                if check_raw && !raw && (kind is .JsTemplate { .. }) {
+                if check_raw && !raw && (kind is .JsTemplate(_)) {
                     raw = true
                     for ti in 0..top.len() {
                         let tid = top[ti].0
@@ -733,15 +737,17 @@ priv fn retain_with_slots(
                     .Global(g) | .Def { global: g, .. } => {
                         mark_retained_global_sparse(g, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
                     }
-                    .DefProtocol { global, methods: pmethods, .. } => {
-                        mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
-                        for pmi in 0..pmethods.len() {
-                            mark_retained_global_sparse(pmethods[pmi].global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    .DefProtocol(dpid) => {
+                        let d = prog.def_protocol_data(dpid)
+                        mark_retained_global_sparse(d.global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        for pmi in 0..d.methods.len() {
+                            mark_retained_global_sparse(d.methods[pmi].global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
                         }
                     }
-                    .DefType { global, layout, .. } => {
-                        mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
-                        let lv = layout.view()
+                    .DefType(dtid) => {
+                        let d = prog.def_type_data(dtid)
+                        mark_retained_global_sparse(d.global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        let lv = d.layout.view()
                         if lv.constructor is .Some(c) {
                             mark_retained_global_sparse(c, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
                         }
@@ -751,12 +757,12 @@ priv fn retain_with_slots(
                     }
                     _ => ()
                 }
-                push_children_retain(kind, mut visited, mut pending)
+                push_children_retain(prog, kind, mut visited, mut pending)
             }
         } else {
             let id = pending.pop() catch { std.NotFound { .. } => break }
             let kind = prog.exprs[id.index].kind
-            if check_raw && !raw && (kind is .JsTemplate { .. }) {
+            if check_raw && !raw && (kind is .JsTemplate(_)) {
                 raw = true
                 for ti in 0..top.len() {
                     let tid = top[ti].0
@@ -767,15 +773,17 @@ priv fn retain_with_slots(
                 .Global(g) | .Def { global: g, .. } => {
                     mark_retained_global_sparse(g, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
                 }
-                .DefProtocol { global, methods: pmethods, .. } => {
-                    mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
-                    for pmi in 0..pmethods.len() {
-                        mark_retained_global_sparse(pmethods[pmi].global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                .DefProtocol(dpid) => {
+                    let d = prog.def_protocol_data(dpid)
+                    mark_retained_global_sparse(d.global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    for pmi in 0..d.methods.len() {
+                        mark_retained_global_sparse(d.methods[pmi].global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
                     }
                 }
-                .DefType { global, layout, .. } => {
-                    mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
-                    let lv = layout.view()
+                .DefType(dtid) => {
+                    let d = prog.def_type_data(dtid)
+                    mark_retained_global_sparse(d.global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    let lv = d.layout.view()
                     if lv.constructor is .Some(c) {
                         mark_retained_global_sparse(c, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
                     }
@@ -785,7 +793,7 @@ priv fn retain_with_slots(
                 }
                 _ => ()
             }
-            push_children_retain(kind, mut visited, mut pending)
+            push_children_retain(prog, kind, mut visited, mut pending)
         }
     }
     scratch.wave_slots = move wave_slots
@@ -871,7 +879,7 @@ priv fn specialize_with_slots(
                     .Call { callee, .. } => cal_hits.push(callee.index.to_u32())
                     .Def { global, init, once, test_expr } => {
                         if !once && test_expr.is_none() {
-                            def_hits.push((global.index.to_u32(), init))
+                            def_hits.push((global.index.to_u32(), init.to_opt()))
                         } else {
                             esc_hits.push(global.index.to_u32())
                         }
@@ -917,7 +925,7 @@ priv fn specialize_with_slots(
                     if !once && test_expr.is_none() {
                         def_count[global.index] += 1
                         if def_count[global.index] == 1 {
-                            first_def_init[global.index] = init
+                            first_def_init[global.index] = init.to_opt()
                         }
                     } else {
                         escaped[global.index] = true
@@ -947,16 +955,17 @@ priv fn specialize_with_slots(
         let .Some(init_raw) = first_def_init[g.index] else { continue }
         let init_id = light_cljs.ir.unwrap_do(prog, init_raw)
         match prog.exprs[init_id.index].kind {
-            .Fn { methods, .. } => {
+            .Fn(fid) => {
+                let methods = prog.fn_data(fid).methods
                 if methods.len() > 1 {
                     let matches_n: u64 = 0
                     for mi in 0..methods.len() {
-                        if methods[mi].rest.is_none() && methods[mi].params.len() == args.len() {
+                        if methods[mi].rest.is_none() && methods[mi].params.len() == args.count() {
                             matches_n += 1
                         }
                     }
                     if matches_n == 1 {
-                        calls.insert(id, args.len())
+                        calls.insert(id, args.count())
                     }
                 }
             }
@@ -980,7 +989,7 @@ priv fn specialize_with_slots(
         })
         let prev = std.mem.replace(mut prog.exprs[id.index].kind, .Nil)
         if prev is .Call { args, .. } {
-            prog.exprs[id.index].kind = .Call { callee: new_callee, args: move args }
+            prog.exprs[id.index].kind = .Call { callee: new_callee, args }
         }
         stats.specialized_calls += 1
     }

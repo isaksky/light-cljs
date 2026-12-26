@@ -224,19 +224,23 @@ priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { Resolution
                     source_index: a.source_index
                 })
                 let val_ref = an_push(mut a, .Local(local), bspan, .Value)
-                let target = an_push(mut a, .Property { receiver: val_ref, property: "cljs$$lang$$test" }, bspan, .Value)
+                let prop_id = a.program.push_extra_str("cljs$$lang$$test")
+                let target = an_push(mut a, .Property { receiver: val_ref, property: prop_id }, bspan, .Value)
                 let assignment = an_push(mut a, .SetGlobal { target, value: test_expr }, bspan, .Discard)
-                let do_body = an_push(mut a, .Do([assignment, val_ref]), bspan, .Return)
-                body_root = an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local, init: body_root }], body: do_body }, bspan, .Return)
+                let do_sp = an_push_expr2(mut a, assignment, val_ref)
+                let do_body = an_push(mut a, .Do(do_sp), bspan, .Return)
+                let li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local, init: body_root })
+                body_root = an_push(mut a, .Let { bindings: li_sp, body: do_body }, bspan, .Return)
             }
             if u_is_def_init && u_is_macro {
                 let unwrapped = an_unwrap_do(a, body_root)
                 match a.program.exprs[an_expr_idx(a, unwrapped)].kind {
-                    .Fn { .. } => { let _ = a.program.macro_functions.insert(unwrapped) }
+                    .Fn(_) => { let _ = a.program.macro_functions.insert(unwrapped) }
                     _ => ()
                 }
             }
-            a.program.exprs[an_expr_idx(a, u_placeholder)].kind = .Do([body_root])
+            let ph_sp = a.program.push_expr1(body_root)
+            a.program.exprs[an_expr_idx(a, u_placeholder)].kind = .Do(ph_sp)
         }
         an_restore_globals_after_unit(
             mut a,
@@ -427,9 +431,10 @@ priv struct PendingNs {
 
 priv fn index_deftypes_range(prog: light_cljs.ir.Program, start: u64, mut counts: Map<u64, u64>) {
     for i in start..prog.exprs.len() {
-        if prog.exprs[i].kind is .DefType { global, layout, .. } {
-            if !counts.contains(global.index) {
-                counts.insert(global.index, layout.view().fields.len())
+        if prog.exprs[i].kind is .DefType(dtid) {
+            let d = prog.def_type_data(dtid)
+            if !counts.contains(d.global.index) {
+                counts.insert(d.global.index, d.layout.view().fields.len())
             }
         }
     }
@@ -681,7 +686,7 @@ priv fn apply_entry_value_at(mut prog: light_cljs.ir.Program, entry: u64, entry_
     let body_id = entry_root
     while prog.exprs[body_id.index].kind is .Do(items) {
         if items.is_empty() { break }
-        let last = items[items.len() - 1]
+        let last = prog.extra_exprs[items.start.to_u64() + items.len.to_u64() - 1]
         if prog.exprs[last.index].kind is .Do(inner) {
             if !inner.is_empty() {
                 body_id = last
@@ -704,7 +709,7 @@ priv fn apply_entry_value_at(mut prog: light_cljs.ir.Program, entry: u64, entry_
         })
         return nil_id
     }
-    let last_id = body_items[body_items.len() - 1]
+    let last_id = prog.extra_exprs[body_items.start.to_u64() + body_items.len.to_u64() - 1]
     let sp = prog.exprs[last_id.index].span
     let gid = light_cljs.ir.GlobalId { index: prog.globals.len() }
     prog.globals.push(light_cljs.ir.GlobalBinding {
@@ -739,8 +744,8 @@ priv fn apply_entry_value_at(mut prog: light_cljs.ir.Program, entry: u64, entry_
     prog.exprs[last_id.index].context = .Value
     let b_old = std.mem.replace(mut prog.exprs[body_id.index].kind, .Nil)
     if b_old is .Do(bs) {
-        let last_pos = bs.len() - 1
-        bs[last_pos] = store
+        let last_pos = bs.start.to_u64() + bs.len.to_u64() - 1
+        prog.extra_exprs[last_pos] = store
         prog.exprs[body_id.index].kind = .Do(bs)
     }
     let ret = light_cljs.ir.ExprId { index: prog.exprs.len() }
@@ -1631,10 +1636,11 @@ priv fn compute_meta_flags_fast(
     let al_id_opt: Option<light_cljs.ir.ExprId> = .None
     if mid.index < prog.exprs.len() {
         if prog.exprs[mid.index].kind is .Map(entries) {
-            let pc = entries.len() / 2
+            let es = prog.expr_slice(entries)
+            let pc = es.len() / 2
             for i in 0..pc {
-                let k = entries[i * 2]
-                let v = entries[i * 2 + 1]
+                let k = es[i * 2]
+                let v = es[i * 2 + 1]
                 if k.index >= prog.exprs.len() { continue }
                 if prog.exprs[k.index].kind is .Keyword(nid) {
                     if nid.index >= prog.named_literals.len() { continue }
@@ -2447,7 +2453,8 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
                                 }
                                 .Ok(rt_root) => {
                                     ns_root = if has_cljc_forms {
-                                        an_push(mut a, .Do([cljc_root, rt_root]), light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)
+                                        let do_sp = an_push_expr2(mut a, cljc_root, rt_root)
+                                        an_push(mut a, .Do(do_sp), light_cljs.tokenizer.Span { start: 0, end: inp.source.len() }, ctx)
                                     } else {
                                         rt_root
                                     }
@@ -3028,15 +3035,16 @@ priv fn collect_top_level_side_effects(
         if cur.index >= prog.exprs.len() { continue }
         match prog.exprs[cur.index].kind {
             .Do(xs) => {
-                for i in 0..xs.len() {
-                    stack.push(xs[i])
+                let s = xs.start.to_u64()
+                for i in 0..xs.len.to_u64() {
+                    stack.push(prog.extra_exprs[s + i])
                 }
             }
-            .ExtendType { .. } => {
+            .ExtendType(_) => {
                 let _ = out.insert(cur.index)
             }
             .Call { callee, args } => {
-                if args.len() >= 3 && callee.index < prog.exprs.len() {
+                if args.len >= 3 && callee.index < prog.exprs.len() {
                     if prog.exprs[callee.index].kind is .CoreFn(.AddMethod) {
                         let _ = out.insert(cur.index)
                     }
@@ -3634,8 +3642,9 @@ pub fn NamespaceAnalysis.finish_and_extract_drops(
     sort_warnings(mut na.warnings)
     let total_root = {
         let id = light_cljs.ir.ExprId { index: na.program.exprs.len() }
+        let roots_sp = na.program.push_expr_slice(na.roots.view_of())
         na.program.exprs.push(light_cljs.ir.Expr {
-            kind: .Do(move na.roots),
+            kind: .Do(roots_sp),
             span: light_cljs.tokenizer.Span { start: 0, end: 0 },
             context: .Return,
             source_index: 0,
@@ -3893,8 +3902,9 @@ pub fn analyze_namespaces(
     sort_warnings(mut all_warnings)
     let total_root = {
         let id = light_cljs.ir.ExprId { index: program.exprs.len() }
+        let roots_sp = program.push_expr_slice(root_exprs.view_of())
         program.exprs.push(light_cljs.ir.Expr {
-            kind: .Do(move root_exprs),
+            kind: .Do(roots_sp),
             span: light_cljs.tokenizer.Span { start: 0, end: 0 },
             context: .Return,
             source_index: 0,

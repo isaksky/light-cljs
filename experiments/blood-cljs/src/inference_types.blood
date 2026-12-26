@@ -486,10 +486,10 @@ pub fn short_circuit(
     loop {
         match prog.exprs[body.index].kind {
             .Do(items) => {
-                if items.len() != 1 {
+                if items.len != 1 {
                     return .None
                 }
-                body = items[0]
+                body = prog.expr_at(items, 0)
             }
             _ => break
         }

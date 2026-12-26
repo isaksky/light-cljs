@@ -702,7 +702,7 @@ pub fn exercise_stage3a_helpers() -> u64 {
     let prog = light_cljs.ir.Program.new()
     let kids: Vec<light_cljs.ir.ExprId> = []
     if prog.exprs.len() > 0 {
-        light_cljs.ir.push_children(prog.exprs[0].kind, mut kids)
+        light_cljs.ir.push_children(prog, prog.exprs[0].kind, mut kids)
         acc += light_cljs.ir.unwrap_do(prog, light_cljs.ir.ExprId { index: 0 }).index
     }
     let store = light_cljs.name_index.NameIndexStore.new()

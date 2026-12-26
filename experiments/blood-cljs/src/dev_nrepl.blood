@@ -125,8 +125,8 @@ priv fn u16_eq_ascii(units: [u16], key: str) -> bool {
 
 priv fn meta_entry(program: light_cljs.ir.Program, metadata: light_cljs.ir.ExprId, key: str) -> Option<light_cljs.ir.ExprId> {
     let entries: [light_cljs.ir.ExprId] = match program.exprs[metadata.index].kind {
-        .Map(es) => es.view_of()
-        .LiteralMap(es) => es.view_of()
+        .Map(es) => program.expr_slice(es)
+        .LiteralMap(es) => program.expr_slice(es)
         _ => return .None
     }
     let i: u64 = 0
@@ -187,12 +187,12 @@ priv fn expr_edn(program: light_cljs.ir.Program, id: light_cljs.ir.ExprId, mut o
             push_named_lit(program, lid, mut out)
         }
         .Symbol(lid) => push_named_lit(program, lid, mut out)
-        .List(items) => push_expr_items(program, "(", items.view_of(), ')', mut out)
-        .Vector(items) => push_expr_items(program, "[", items.view_of(), ']', mut out)
-        .Map(items) => push_expr_items(program, "{", items.view_of(), '}', mut out)
-        .LiteralMap(items) => push_expr_items(program, "{", items.view_of(), '}', mut out)
-        .Set(items) => push_expr_items(program, "#{", items.view_of(), '}', mut out)
-        .LiteralSet(items) => push_expr_items(program, "#{", items.view_of(), '}', mut out)
+        .List(items) => push_expr_items(program, "(", program.expr_slice(items), ')', mut out)
+        .Vector(items) => push_expr_items(program, "[", program.expr_slice(items), ']', mut out)
+        .Map(items) => push_expr_items(program, "{", program.expr_slice(items), '}', mut out)
+        .LiteralMap(items) => push_expr_items(program, "{", program.expr_slice(items), '}', mut out)
+        .Set(items) => push_expr_items(program, "#{", program.expr_slice(items), '}', mut out)
+        .LiteralSet(items) => push_expr_items(program, "#{", program.expr_slice(items), '}', mut out)
         .WithMeta { value, .. } => expr_edn(program, value, mut out)
         _ => out.push_byte('_')
     }

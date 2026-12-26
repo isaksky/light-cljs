@@ -113,7 +113,8 @@ priv fn child_roles(
 ) {
     let kind = prog.exprs[id.index].kind
     match kind {
-        .Do(items) => {
+        .Do(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             out.reserve(items.len())
             for i in 0..items.len() {
                 out.push((items[i], block))
@@ -124,14 +125,16 @@ priv fn child_roles(
             out.push((yes, block))
             out.push((no, block))
         }
-        .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+        .Let { bindings: b_sp, body } | .LetFn { bindings: b_sp, body } | .Loop { bindings: b_sp, body, .. } => {
+            let bindings = prog.local_init_slice(b_sp)
             out.reserve(bindings.len() + 1)
             for i in 0..bindings.len() {
                 out.push((bindings[i].init, false))
             }
             out.push((body, true))
         }
-        .Fn { methods, .. } => {
+        .Fn(fid) => {
+            let methods = prog.fn_data(fid).methods
             out.reserve(methods.len())
             for i in 0..methods.len() {
                 out.push((methods[i].body, true))
@@ -139,7 +142,7 @@ priv fn child_roles(
         }
         _ => {
             children.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut children)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut children)
             out.reserve(children.len())
             for i in 0..children.len() {
                 out.push((children[i], false))
@@ -192,21 +195,23 @@ priv fn scan_inline_range(
             match kind {
                 .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
                 | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments
-                | .LoadableType | .DefProtocol { .. } => continue
+                | .LoadableType | .DefProtocol(_) => continue
                 .SetGlobal { target, .. } => record_assign_site_hit(prog, target, mut fact_site_hits)
-                .Binding { bindings, .. } => {
+                .Binding { bindings: b_sp, .. } => {
+                    let bindings = prog.expr_pair_slice(b_sp)
                     for bi in 0..bindings.len() {
                         record_assign_site_hit(prog, bindings[bi].first, mut fact_site_hits)
                     }
                 }
-                .JsTemplate { args, .. } => {
+                .JsTemplate(tid) => {
+                    let args = prog.expr_slice(prog.js_template_data(tid).args)
                     for ai in 0..args.len() {
                         record_assign_site_hit(prog, args[ai], mut fact_site_hits)
                     }
                 }
-                .ExtendType { target, .. } => fact_site_hits.push(target.index.to_u32())
+                .ExtendType(etid) => fact_site_hits.push(prog.extend_type_data(etid).target.index.to_u32())
                 .Def { .. } => { def_pos_pairs.push((id.index.to_u32(), index.to_u32())) }
-                .Fn { .. } => { fn_owner_pairs.push((id.index.to_u32(), cur_owner)) }
+                .Fn(_) => { fn_owner_pairs.push((id.index.to_u32(), cur_owner)) }
                 .Call { .. } => {
                     if shapes.call(id).is_some() {
                         pending.push((id, true, is_block, cur_owner))
@@ -216,7 +221,7 @@ priv fn scan_inline_range(
             }
             roles.clear()
             child_roles(prog, id, is_block, mut roles, mut children_buf)
-            let inner = if kind is .Fn { .. } { id.index.to_u32() } else { cur_owner }
+            let inner = if kind is .Fn(_) { id.index.to_u32() } else { cur_owner }
             let ri = roles.len()
             while ri > 0 {
                 ri -= 1
@@ -400,7 +405,7 @@ priv fn builds(prog: light_cljs.ir.Program, built: [bool], id_in: light_cljs.ir.
             | .LiteralMap(_) | .LiteralSet(_) | .WithMeta { .. }
         {
             children.clear()
-            light_cljs.program_fragment.push_children_fast(kind, mut children)
+            light_cljs.program_fragment.push_children_fast(prog, kind, mut children)
             for ci in 0..children.len() {
                 pending.push(children[ci])
             }
@@ -415,7 +420,8 @@ priv fn is_scalar_expr(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) ->
 
 priv fn pooled(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> bool {
     match kind {
-        .Vector(items) | .List(items) => {
+        .Vector(items_sp) | .List(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             if items.len() == 0 { return false }
             for i in 0..items.len() {
                 let it = items[i]
@@ -425,7 +431,8 @@ priv fn pooled(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> boo
             }
             true
         }
-        .Map(items) | .LiteralMap(items) => {
+        .Map(items_sp) | .LiteralMap(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             if items.len() == 0 { return false }
             let i: u64 = 0
             while i + 1 < items.len() {
@@ -440,7 +447,8 @@ priv fn pooled(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> boo
             }
             true
         }
-        .Set(items) | .LiteralSet(items) => {
+        .Set(items_sp) | .LiteralSet(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             if items.len() == 0 { return false }
             for i in 0..items.len() {
                 if !is_scalar_expr(prog, items[i]) {
@@ -471,8 +479,9 @@ priv fn stable(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> boo
     match kind {
         .Global(_) => false
         .Local(_) => trivial(prog, kind)
-        .Vector(items) | .List(items) | .Map(items) | .LiteralMap(items)
-        | .Set(items) | .LiteralSet(items) => {
+        .Vector(items_sp) | .List(items_sp) | .Map(items_sp) | .LiteralMap(items_sp)
+        | .Set(items_sp) | .LiteralSet(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             for i in 0..items.len() {
                 if !stable(prog, prog.exprs[items[i].index].kind) {
                     return false
@@ -497,14 +506,16 @@ priv fn first_read(
         .Local(local) => if local.index == parameter.index { .Found } else { .Clean }
         .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
         | .Global(_) | .CoreFn(_) => .Clean
-        .Do(items) | .Vector(items) | .List(items) => {
+        .Do(items_sp) | .Vector(items_sp) | .List(items_sp) => {
+            let items = prog.expr_slice(items_sp)
             for i in 0..items.len() {
                 let s = first_read(prog, items[i], parameter)
                 if s != .Clean { return s }
             }
             .Clean
         }
-        .Let { bindings, body } => {
+        .Let { bindings: b_sp, body } => {
+            let bindings = prog.local_init_slice(b_sp)
             for i in 0..bindings.len() {
                 let s = first_read(prog, bindings[i].init, parameter)
                 if s != .Clean { return s }
@@ -513,18 +524,20 @@ priv fn first_read(
         }
         .BooleanHint(inner) => first_read(prog, inner, parameter)
         .If { test_expr, .. } => op_scan(first_read(prog, test_expr, parameter))
-        .Call { callee, args } => {
+        .Call { callee, args: a_sp } => {
             let cs = first_read(prog, callee, parameter)
             if cs != .Clean { return op_scan(cs) }
+            let args = prog.expr_slice(a_sp)
             for i in 0..args.len() {
                 let s = first_read(prog, args[i], parameter)
                 if s != .Clean { return op_scan(s) }
             }
             .Dirty
         }
-        .MethodCall { receiver, args, .. } => {
+        .MethodCall { receiver, args: a_sp, .. } => {
             let rs = first_read(prog, receiver, parameter)
             if rs != .Clean { return op_scan(rs) }
+            let args = prog.expr_slice(a_sp)
             for i in 0..args.len() {
                 let s = first_read(prog, args[i], parameter)
                 if s != .Clean { return op_scan(s) }
@@ -532,9 +545,10 @@ priv fn first_read(
             .Dirty
         }
         .Property { receiver, .. } => op_scan(first_read(prog, receiver, parameter))
-        .Construct { callee, args } => {
+        .Construct { callee, args: a_sp } => {
             let cs = first_read(prog, callee, parameter)
             if cs != .Clean { return op_scan(cs) }
+            let args = prog.expr_slice(a_sp)
             for i in 0..args.len() {
                 let s = first_read(prog, args[i], parameter)
                 if s != .Clean { return op_scan(s) }
@@ -591,7 +605,8 @@ priv fn measure_into(
             .Local(local) => reads.push(local.index.to_u32())
             .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_)
             | .Symbol(_) | .Global(_) | .CoreFn(_) => ()
-            .Do(items) => {
+            .Do(items_sp) => {
+                let items = prog.expr_slice(items_sp)
                 for i in 0..items.len() {
                     pending.push((items[i], produces))
                 }
@@ -601,21 +616,23 @@ priv fn measure_into(
                 pending.push((yes, produces))
                 pending.push((no, produces))
             }
-            .Let { bindings, body: lbody } => {
+            .Let { bindings: b_sp, body: lbody } => {
                 binds = binds || produces
+                let bindings = prog.local_init_slice(b_sp)
                 for i in 0..bindings.len() {
                     pending.push((bindings[i].init, false))
                 }
                 pending.push((lbody, produces))
             }
             .BooleanHint(inner) => pending.push((inner, produces))
-            .List(items) | .Vector(items) | .Map(items) | .Set(items)
-            | .LiteralMap(items) | .LiteralSet(items) => {
+            .List(items_sp) | .Vector(items_sp) | .Map(items_sp) | .Set(items_sp)
+            | .LiteralMap(items_sp) | .LiteralSet(items_sp) => {
+                let items = prog.expr_slice(items_sp)
                 for i in 0..items.len() {
                     pending.push((items[i], false))
                 }
             }
-            .Call { callee, args } => {
+            .Call { callee, args: a_sp } => {
                 let call_pure = match prog.exprs[callee.index].kind {
                     .CoreFn(core) => {
                         let op = ops[core.table_row()]
@@ -628,6 +645,7 @@ priv fn measure_into(
                 }
                 pure = pure && call_pure
                 pending.push((callee, false))
+                let args = prog.expr_slice(a_sp)
                 for i in 0..args.len() {
                     pending.push((args[i], false))
                 }
@@ -636,7 +654,7 @@ priv fn measure_into(
             | .Construct { .. } | .InstanceOf { .. } | .WithMeta { .. } => {
                 pure = false
                 children.clear()
-                light_cljs.program_fragment.push_children_fast(kind, mut children)
+                light_cljs.program_fragment.push_children_fast(prog, kind, mut children)
                 for ci in 0..children.len() {
                     pending.push((children[ci], false))
                 }
@@ -699,44 +717,36 @@ priv fn copier_push(
     copy_id
 }
 
+priv fn copier_duplicate_span(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    sp: light_cljs.ir.ExprSpan
+) -> light_cljs.ir.ExprSpan {
+    let n = sp.len.to_u64()
+    if n == 0 { return light_cljs.ir.ExprSpan.empty() }
+    let st = sp.start.to_u64()
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(n)
+    for i in 0..n {
+        let child = prog.extra_exprs[st + i]
+        out.push(copier_duplicate(mut prog, mut built, child))
+    }
+    prog.push_expr_slice(out.view_of())
+}
+
 priv fn copier_duplicate(
     mut prog: light_cljs.ir.Program,
     mut built: Vec<bool>,
     id: light_cljs.ir.ExprId
 ) -> light_cljs.ir.ExprId {
-    let orig_kind: light_cljs.ir.ExprKind = prog.exprs[id.index].kind.clone()
+    let orig_kind: light_cljs.ir.ExprKind = prog.exprs[id.index].kind
     let dup_kind: light_cljs.ir.ExprKind = match orig_kind {
-        .Vector(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
-            .Vector(move out)
-        }
-        .List(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
-            .List(move out)
-        }
-        .Map(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
-            .Map(move out)
-        }
-        .Set(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
-            .Set(move out)
-        }
-        .LiteralMap(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
-            .LiteralMap(move out)
-        }
-        .LiteralSet(items) => {
-            let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(items.len())
-            for i in 0..items.len() { out.push(copier_duplicate(mut prog, mut built, items[i])) }
-            .LiteralSet(move out)
-        }
-        _ => orig_kind.clone()
+        .Vector(items) => .Vector(copier_duplicate_span(mut prog, mut built, items))
+        .List(items) => .List(copier_duplicate_span(mut prog, mut built, items))
+        .Map(items) => .Map(copier_duplicate_span(mut prog, mut built, items))
+        .Set(items) => .Set(copier_duplicate_span(mut prog, mut built, items))
+        .LiteralMap(items) => .LiteralMap(copier_duplicate_span(mut prog, mut built, items))
+        .LiteralSet(items) => .LiteralSet(copier_duplicate_span(mut prog, mut built, items))
+        _ => prog.clone_expr_kind(id)
     }
     copier_push(mut prog, mut built, id, move dup_kind)
 }
@@ -746,16 +756,20 @@ priv fn copier_all(
     mut built: Vec<bool>,
     call: light_cljs.ir.ExprId,
     mut parameters: Vec<(light_cljs.ir.LocalId, Parameter)>,
-    ids: [light_cljs.ir.ExprId]
-) -> Option<Vec<light_cljs.ir.ExprId>> {
-    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(ids.len())
-    for i in 0..ids.len() {
-        let .Some(c) = copier_copy(mut prog, mut built, call, mut parameters, ids[i]) else {
+    sp: light_cljs.ir.ExprSpan
+) -> Option<light_cljs.ir.ExprSpan> {
+    let n = sp.len.to_u64()
+    if n == 0 { return .Some(light_cljs.ir.ExprSpan.empty()) }
+    let st = sp.start.to_u64()
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(n)
+    for i in 0..n {
+        let child = prog.extra_exprs[st + i]
+        let .Some(c) = copier_copy(mut prog, mut built, call, mut parameters, child) else {
             return .None
         }
         out.push(c)
     }
-    .Some(move out)
+    .Some(prog.push_expr_slice(out.view_of()))
 }
 
 priv fn fenced_keys_became_constant(
@@ -764,9 +778,10 @@ priv fn fenced_keys_became_constant(
     copy_kind: light_cljs.ir.ExprKind
 ) -> bool {
     match copy_kind {
-        .Map(ck) | .LiteralMap(ck) => {
+        .Map(ck_sp) | .LiteralMap(ck_sp) => {
+            let ck = prog.expr_slice(ck_sp)
             let orig_items: [light_cljs.ir.ExprId] = match prog.exprs[orig_id.index].kind {
-                .Map(ok) | .LiteralMap(ok) => ok.view_of()
+                .Map(ok) | .LiteralMap(ok) => prog.expr_slice(ok)
                 _ => return false
             }
             let i: u64 = 0
@@ -780,9 +795,10 @@ priv fn fenced_keys_became_constant(
             }
             false
         }
-        .Set(ck) | .LiteralSet(ck) => {
+        .Set(ck_sp) | .LiteralSet(ck_sp) => {
+            let ck = prog.expr_slice(ck_sp)
             let orig_items: [light_cljs.ir.ExprId] = match prog.exprs[orig_id.index].kind {
-                .Set(ok) | .LiteralSet(ok) => ok.view_of()
+                .Set(ok) | .LiteralSet(ok) => prog.expr_slice(ok)
                 _ => return false
             }
             let i: u64 = 0
@@ -810,7 +826,7 @@ priv fn copier_copy(
     if id.index == call.index {
         return .None
     }
-    let orig_kind: light_cljs.ir.ExprKind = prog.exprs[id.index].kind.clone()
+    let orig_kind: light_cljs.ir.ExprKind = prog.exprs[id.index].kind
     let kind: light_cljs.ir.ExprKind = match orig_kind {
         .Nil => .Nil
         .Bool(b) => .Bool(b)
@@ -830,10 +846,12 @@ priv fn copier_copy(
                 .Unread => return .None
             }
         }
-        .Let { bindings, body } => {
-            let copies: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(bindings.len())
-            for bi in 0..bindings.len() {
-                let b = bindings[bi]
+        .Let { bindings: b_sp, body } => {
+            let b_st = b_sp.start.to_u64()
+            let b_n = b_sp.len.to_u64()
+            let copies: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(b_n)
+            for bi in 0..b_n {
+                let b = prog.extra_local_inits[b_st + bi]
                 let .Some(ci) = copier_copy(mut prog, mut built, call, mut parameters, b.init) else {
                     return .None
                 }
@@ -844,7 +862,7 @@ priv fn copier_copy(
             let .Some(cb) = copier_copy(mut prog, mut built, call, mut parameters, body) else {
                 return .None
             }
-            .Let { bindings: move copies, body: cb }
+            .Let { bindings: prog.push_local_inits(copies.view_of()), body: cb }
         }
         .If { test_expr, yes, no } => {
             let .Some(ct) = copier_copy(mut prog, mut built, call, mut parameters, test_expr) else { return .None }
@@ -854,7 +872,7 @@ priv fn copier_copy(
         }
         .Do(items) => {
             let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
-            .Do(move cs)
+            .Do(cs)
         }
         .BooleanHint(inner) => {
             let .Some(ci) = copier_copy(mut prog, mut built, call, mut parameters, inner) else { return .None }
@@ -862,27 +880,27 @@ priv fn copier_copy(
         }
         .List(items) => {
             let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
-            .List(move cs)
+            .List(cs)
         }
         .Vector(items) => {
             let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
-            .Vector(move cs)
+            .Vector(cs)
         }
         .Map(items) => {
             let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
-            .Map(move cs)
+            .Map(cs)
         }
         .Set(items) => {
             let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
-            .Set(move cs)
+            .Set(cs)
         }
         .LiteralMap(items) => {
             let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
-            .LiteralMap(move cs)
+            .LiteralMap(cs)
         }
         .LiteralSet(items) => {
             let .Some(cs) = copier_all(mut prog, mut built, call, mut parameters, items) else { return .None }
-            .LiteralSet(move cs)
+            .LiteralSet(cs)
         }
         .Call { callee, args } => {
             if prog.exprs[callee.index].kind is .Local(local) {
@@ -903,28 +921,26 @@ priv fn copier_copy(
             }
             let .Some(cc) = copier_copy(mut prog, mut built, call, mut parameters, callee) else { return .None }
             let .Some(ca) = copier_all(mut prog, mut built, call, mut parameters, args) else { return .None }
-            .Call { callee: cc, args: move ca }
+            .Call { callee: cc, args: ca }
         }
         .Property { receiver, property } => {
-            let prop = property.clone()
             let .Some(cr) = copier_copy(mut prog, mut built, call, mut parameters, receiver) else { return .None }
-            .Property { receiver: cr, property: move prop }
+            .Property { receiver: cr, property }
         }
         .MethodCall { receiver, method, args } => {
-            let meth = method.clone()
             let .Some(cr) = copier_copy(mut prog, mut built, call, mut parameters, receiver) else { return .None }
             let .Some(ca) = copier_all(mut prog, mut built, call, mut parameters, args) else { return .None }
-            .MethodCall { receiver: cr, method: move meth, args: move ca }
+            .MethodCall { receiver: cr, method, args: ca }
         }
         .JsIndex { receiver, indices } => {
             let .Some(cr) = copier_copy(mut prog, mut built, call, mut parameters, receiver) else { return .None }
             let .Some(ci) = copier_all(mut prog, mut built, call, mut parameters, indices) else { return .None }
-            .JsIndex { receiver: cr, indices: move ci }
+            .JsIndex { receiver: cr, indices: ci }
         }
         .Construct { callee, args } => {
             let .Some(cc) = copier_copy(mut prog, mut built, call, mut parameters, callee) else { return .None }
             let .Some(ca) = copier_all(mut prog, mut built, call, mut parameters, args) else { return .None }
-            .Construct { callee: cc, args: move ca }
+            .Construct { callee: cc, args: ca }
         }
         .InstanceOf { class, value } => {
             let .Some(cc) = copier_copy(mut prog, mut built, call, mut parameters, class) else { return .None }
@@ -1004,14 +1020,14 @@ priv fn inline_pre_measure_with_slots_dense(
                 }
                 if !inside { continue }
             }
-            let .Fn { methods, .. } = prog.exprs[direct.function.index].kind else { continue }
-            let m = methods[direct.method]
+            let .Fn(fid) = prog.exprs[direct.function.index].kind else { continue }
+            let m = prog.fn_data(fid).methods[direct.method]
             let fixed = m.params.len()
             if m.asynchronous
                 || m.captures.len() > 0
                 || prog.recur_targets[m.target.index].used
-                || (m.rest.is_none() && args.len() != fixed)
-                || args.len() < fixed
+                || (m.rest.is_none() && args.count() != fixed)
+                || args.count() < fixed
             {
                 continue
             }
@@ -1108,9 +1124,10 @@ pub fn inline_with_facts_top_with_slots(
         let global_opt: Option<light_cljs.ir.GlobalId> = .None
         let args: Vec<light_cljs.ir.ExprId> = []
         match prog.exprs[call_id.index].kind {
-            .Call { callee, args: cargs } => {
+            .Call { callee, args: cargs_sp } => {
                 if prog.exprs[callee.index].kind is .Global(g) {
                     global_opt = .Some(g)
+                    let cargs = prog.expr_slice(cargs_sp)
                     args.reserve(cargs.len())
                     for ai in 0..cargs.len() { args.push(cargs[ai]) }
                 }
@@ -1139,8 +1156,8 @@ pub fn inline_with_facts_top_with_slots(
         let m_caps_len: u64 = 0
         let m_async = false
         match prog.exprs[direct.function.index].kind {
-            .Fn { methods, .. } => {
-                let m = methods[direct.method]
+            .Fn(fid) => {
+                let m = prog.fn_data(fid).methods[direct.method]
                 m_params.reserve(m.params.len())
                 for pi in 0..m.params.len() { m_params.push(m.params[pi]) }
                 m_rest = m.rest; m_body = m.body; m_target = m.target; m_caps_len = m.captures.len(); m_async = m.asynchronous
@@ -1360,7 +1377,7 @@ priv fn fused_mark_target_global(
 
 priv fn fused_is_single_do(kind: light_cljs.ir.ExprKind) -> bool {
     match kind {
-        .Do(items) => items.len() == 1
+        .Do(items) => items.len == 1
         _ => false
     }
 }
@@ -1478,7 +1495,7 @@ priv fn fused_inline_range_into(
             }
             let id_u = id.index.to_u32()
             let ek = prog.exprs[id.index].kind
-            if (ek is .Fn { .. }) || fused_is_single_do(ek) {
+            if (ek is .Fn(_)) || fused_is_single_do(ek) {
                 parent_edges.push((id_u, par_raw))
             }
             match ek {
@@ -1508,11 +1525,12 @@ priv fn fused_inline_range_into(
                     }
                     continue
                 }
-                .DefProtocol { global, methods, .. } => {
-                    let _ = unfixed.set(global.index)
-                    let _ = assigned.set(global.index)
-                    for mi in 0..methods.len() {
-                        let mg = methods[mi].global.index
+                .DefProtocol(dpid) => {
+                    let d = prog.def_protocol_data(dpid)
+                    let _ = unfixed.set(d.global.index)
+                    let _ = assigned.set(d.global.index)
+                    for mi in 0..d.methods.len() {
+                        let mg = d.methods[mi].global.index
                         let _ = unfixed.set(mg)
                         let _ = assigned.set(mg)
                     }
@@ -1523,7 +1541,8 @@ priv fn fused_inline_range_into(
                     if prog.exprs[target.index].kind is .Global(g) { let _ = unfixed.set(g.index) }
                     fused_mark_target_global(prog, target, mut assigned)
                 }
-                .Binding { bindings, .. } => {
+                .Binding { bindings: b_sp, .. } => {
+                    let bindings = prog.expr_pair_slice(b_sp)
                     for bi in 0..bindings.len() {
                         let t = bindings[bi].first
                         record_assign_site_hit(prog, t, mut fact_site_hits)
@@ -1531,7 +1550,8 @@ priv fn fused_inline_range_into(
                         fused_mark_target_global(prog, t, mut assigned)
                     }
                 }
-                .JsTemplate { args, .. } => {
+                .JsTemplate(tid) => {
+                    let args = prog.expr_slice(prog.js_template_data(tid).args)
                     for ai in 0..args.len() {
                         let t = args[ai]
                         record_assign_site_hit(prog, t, mut fact_site_hits)
@@ -1545,58 +1565,64 @@ priv fn fused_inline_range_into(
                     }
                     if once || test_expr.is_some() { let _ = unfixed.set(global.index) }
                 }
-                .Fn { .. } => {
+                .Fn(_) => {
                     fn_owner_pairs.push((id_u, cur_owner))
                 }
                 .Call { callee, args } => {
                     if prog.exprs[callee.index].kind is .Global(global) {
-                        cs_sites.push(light_cljs.call_shapes_scan.CallSite { call: id, global, arity: args.len() })
+                        cs_sites.push(light_cljs.call_shapes_scan.CallSite { call: id, global, arity: args.count() })
                         pending.push((id, true, is_block, cur_owner, par_raw, disc))
                     }
                 }
-                .Reify { captures, methods, .. } => {
-                    for ci in 0..captures.len() { let _ = local_escapes.set(captures[ci].index) }
-                    for mi in 0..methods.len() {
-                        let caps = methods[mi].method.captures
+                .Reify(rid) => {
+                    let d = prog.reify_data(rid)
+                    for ci in 0..d.captures.len() { let _ = local_escapes.set(d.captures[ci].index) }
+                    for mi in 0..d.methods.len() {
+                        let caps = d.methods[mi].method.captures
                         for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
                     }
                 }
-                .DefType { global, layout, methods } => {
-                    let _ = unfixed.set(global.index)
-                    let _ = assigned.set(global.index)
-                    let lv = layout.view()
+                .DefType(dtid) => {
+                    let d = prog.def_type_data(dtid)
+                    let _ = unfixed.set(d.global.index)
+                    let _ = assigned.set(d.global.index)
+                    let lv = d.layout.view()
                     if lv.constructor is .Some(c) { let _ = unfixed.set(c.index); let _ = assigned.set(c.index) }
                     if lv.map_constructor is .Some(mc) { let _ = unfixed.set(mc.index); let _ = assigned.set(mc.index) }
-                    for mi in 0..methods.len() {
-                        let caps = methods[mi].method.captures
+                    for mi in 0..d.methods.len() {
+                        let caps = d.methods[mi].method.captures
                         for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
                     }
                 }
-                .ExtendType { target, methods, .. } => {
-                    fact_site_hits.push(target.index.to_u32())
-                    for mi in 0..methods.len() {
-                        let caps = methods[mi].method.captures
+                .ExtendType(etid) => {
+                    let d = prog.extend_type_data(etid)
+                    fact_site_hits.push(d.target.index.to_u32())
+                    for mi in 0..d.methods.len() {
+                        let caps = d.methods[mi].method.captures
                         for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
                     }
                 }
-                .Map(items) | .LiteralMap(items) => {
+                .Map(items_sp) | .LiteralMap(items_sp) => {
+                    let items = prog.expr_slice(items_sp)
                     let i: u64 = 0
                     while i < items.len() {
                         fenced_ids.push(items[i].index.to_u32())
                         i += 2
                     }
                 }
-                .Set(items) | .LiteralSet(items) => {
+                .Set(items_sp) | .LiteralSet(items_sp) => {
+                    let items = prog.expr_slice(items_sp)
                     for i in 0..items.len() {
                         fenced_ids.push(items[i].index.to_u32())
                     }
                 }
                 _ => ()
             }
-            let inner = if ek is .Fn { .. } { id_u } else { cur_owner }
+            let inner = if ek is .Fn(_) { id_u } else { cur_owner }
             child_items.clear()
             match ek {
-                .Do(items) => {
+                .Do(items_sp) => {
+                    let items = prog.expr_slice(items_sp)
                     let n = items.len()
                     for ci in 0..n {
                         child_items.push((items[ci], is_block, if ci + 1 == n { disc } else { true }))
@@ -1607,13 +1633,15 @@ priv fn fused_inline_range_into(
                     child_items.push((yes, is_block, disc))
                     child_items.push((no, is_block, disc))
                 }
-                .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+                .Let { bindings: b_sp, body } | .LetFn { bindings: b_sp, body } | .Loop { bindings: b_sp, body, .. } => {
+                    let bindings = prog.local_init_slice(b_sp)
                     for bi in 0..bindings.len() {
                         child_items.push((bindings[bi].init, false, false))
                     }
                     child_items.push((body, true, disc))
                 }
-                .Binding { bindings, body } => {
+                .Binding { bindings: b_sp, body } => {
+                    let bindings = prog.expr_pair_slice(b_sp)
                     for bi in 0..bindings.len() {
                         child_items.push((bindings[bi].first, false, false))
                         child_items.push((bindings[bi].second, false, false))
@@ -1626,36 +1654,39 @@ priv fn fused_inline_range_into(
                 .WithOutStr(v) => {
                     child_items.push((v, false, true))
                 }
-                .Try { body, catches, finally_expr } => {
-                    child_items.push((body, false, disc))
-                    for ci in 0..catches.len() {
-                        if catches[ci].class is .Some(c) {
+                .Try(tid) => {
+                    let d = prog.try_data(tid)
+                    child_items.push((d.body, false, disc))
+                    for ci in 0..d.catches.len() {
+                        if d.catches[ci].class is .Some(c) {
                             child_items.push((c, false, false))
                         }
-                        child_items.push((catches[ci].body, false, disc))
+                        child_items.push((d.catches[ci].body, false, disc))
                     }
-                    if finally_expr is .Some(f) {
+                    if d.finally_expr is .Some(f) {
                         child_items.push((f, false, true))
                     }
                 }
-                .Case { test_expr, branches, default_branch, .. } => {
+                .Case { test_expr, branches: b_sp, default_branch, .. } => {
+                    let branches = prog.expr_pair_slice(b_sp)
                     child_items.push((test_expr, false, false))
                     for bi in 0..branches.len() {
                         child_items.push((branches[bi].first, false, false))
                         child_items.push((branches[bi].second, false, disc))
                     }
-                    if default_branch is .Some(d) {
+                    if default_branch.to_opt() is .Some(d) {
                         child_items.push((d, false, disc))
                     }
                 }
-                .Fn { methods, .. } => {
+                .Fn(fid) => {
+                    let methods = prog.fn_data(fid).methods
                     for mi in 0..methods.len() {
                         child_items.push((methods[mi].body, true, false))
                     }
                 }
                 _ => {
                     children_buf.clear()
-                    light_cljs.program_fragment.push_children_fast(ek, mut children_buf)
+                    light_cljs.program_fragment.push_children_fast(prog, ek, mut children_buf)
                     for ci in 0..children_buf.len() {
                         child_items.push((children_buf[ci], false, false))
                     }
@@ -1749,34 +1780,40 @@ priv fn fused_scan_unreachable_words(
                     while prog.exprs[t.index].kind is .BooleanHint(inner) { t = inner }
                     if prog.exprs[t.index].kind is .Global(g) { assigned_ids.push(g.index.to_u32()) }
                 }
-                .Binding { bindings, .. } => {
+                .Binding { bindings: b_sp, .. } => {
+                    let bindings = prog.expr_pair_slice(b_sp)
                     for bi in 0..bindings.len() {
                         let t = bindings[bi].first
                         while prog.exprs[t.index].kind is .BooleanHint(inner) { t = inner }
                         if prog.exprs[t.index].kind is .Global(g) { assigned_ids.push(g.index.to_u32()) }
                     }
                 }
-                .JsTemplate { args, .. } => {
+                .JsTemplate(tid) => {
+                    let args = prog.expr_slice(prog.js_template_data(tid).args)
                     for ai in 0..args.len() {
                         let t = args[ai]
                         while prog.exprs[t.index].kind is .BooleanHint(inner) { t = inner }
                         if prog.exprs[t.index].kind is .Global(g) { assigned_ids.push(g.index.to_u32()) }
                     }
                 }
-                .Map(items) | .LiteralMap(items) => {
+                .Map(items_sp) | .LiteralMap(items_sp) => {
+                    let items = prog.expr_slice(items_sp)
                     let i: u64 = 0
                     while i < items.len() { fenced_ids.push(items[i].index.to_u32()); i += 2 }
                 }
-                .Set(items) | .LiteralSet(items) => {
+                .Set(items_sp) | .LiteralSet(items_sp) => {
+                    let items = prog.expr_slice(items_sp)
                     for i in 0..items.len() { fenced_ids.push(items[i].index.to_u32()) }
                 }
-                .DefProtocol { global, methods, .. } => {
-                    assigned_ids.push(global.index.to_u32())
-                    for mi in 0..methods.len() { assigned_ids.push(methods[mi].global.index.to_u32()) }
+                .DefProtocol(dpid) => {
+                    let d = prog.def_protocol_data(dpid)
+                    assigned_ids.push(d.global.index.to_u32())
+                    for mi in 0..d.methods.len() { assigned_ids.push(d.methods[mi].global.index.to_u32()) }
                 }
-                .DefType { global, layout, .. } => {
-                    assigned_ids.push(global.index.to_u32())
-                    let lv = layout.view()
+                .DefType(dtid) => {
+                    let d = prog.def_type_data(dtid)
+                    assigned_ids.push(d.global.index.to_u32())
+                    let lv = d.layout.view()
                     if lv.constructor is .Some(c) { assigned_ids.push(c.index.to_u32()) }
                     if lv.map_constructor is .Some(mc) { assigned_ids.push(mc.index.to_u32()) }
                 }
@@ -1881,14 +1918,14 @@ priv fn inline_pre_measure_fused(
                 }
                 if !inside { continue }
             }
-            let .Fn { methods, .. } = prog.exprs[direct_fn.index].kind else { continue }
-            let m = methods[direct_method]
+            let .Fn(fid) = prog.exprs[direct_fn.index].kind else { continue }
+            let m = prog.fn_data(fid).methods[direct_method]
             let fixed = m.params.len()
             if m.asynchronous
                 || m.captures.len() > 0
                 || prog.recur_targets[m.target.index].used
-                || (m.rest.is_none() && args.len() != fixed)
-                || args.len() < fixed
+                || (m.rest.is_none() && args.count() != fixed)
+                || args.count() < fixed
             {
                 continue
             }
@@ -1995,8 +2032,9 @@ pub fn inline_with_facts_fused_with_slots(
     let spine_ok = true
     while sstack.len() > 0 {
         let (id, disc) = sstack.pop() catch { std.NotFound { .. } => break }
-        if prog.exprs[id.index].kind is .Do(items) {
+        if prog.exprs[id.index].kind is .Do(items_sp) {
             spine_dos.push(id.index.to_u32())
+            let items = prog.expr_slice(items_sp)
             let n = items.len()
             let ci = n
             while ci > 0 {
@@ -2279,9 +2317,10 @@ pub fn inline_with_facts_fused_with_slots(
         let global_opt: Option<light_cljs.ir.GlobalId> = .None
         let args: Vec<light_cljs.ir.ExprId> = []
         match prog.exprs[call_id.index].kind {
-            .Call { callee, args: cargs } => {
+            .Call { callee, args: cargs_sp } => {
                 if prog.exprs[callee.index].kind is .Global(g) {
                     global_opt = .Some(g)
+                    let cargs = prog.expr_slice(cargs_sp)
                     args.reserve(cargs.len())
                     for ai in 0..cargs.len() { args.push(cargs[ai]) }
                 }
@@ -2312,8 +2351,8 @@ pub fn inline_with_facts_fused_with_slots(
         let m_caps_len: u64 = 0
         let m_async = false
         match prog.exprs[direct_fn.index].kind {
-            .Fn { methods, .. } => {
-                let m = methods[direct_method]
+            .Fn(fid) => {
+                let m = prog.fn_data(fid).methods[direct_method]
                 m_params.reserve(m.params.len())
                 for pi in 0..m.params.len() { m_params.push(m.params[pi]) }
                 m_rest = m.rest; m_body = m.body; m_target = m.target; m_caps_len = m.captures.len(); m_async = m.asynchronous
@@ -2476,6 +2515,9 @@ priv fn try_inline_with_body(
     }
 
     let saved_exprs = prog.exprs.len()
+    let saved_extra_exprs = prog.extra_exprs.len()
+    let saved_extra_local_inits = prog.extra_local_inits.len()
+    let saved_extra_expr_pairs = prog.extra_expr_pairs.len()
     let saved_locals = prog.locals.len()
     let parameters: Vec<(light_cljs.ir.LocalId, Parameter)> = Vec.with_capacity(args.len() + 1)
     let bindings: Vec<light_cljs.ir.LocalInit> = []
@@ -2518,6 +2560,9 @@ priv fn try_inline_with_body(
     }
     if !accepted {
         prog.exprs.truncate(saved_exprs)
+        prog.extra_exprs.truncate(saved_extra_exprs)
+        prog.extra_local_inits.truncate(saved_extra_local_inits)
+        prog.extra_expr_pairs.truncate(saved_extra_expr_pairs)
         prog.locals.truncate(saved_locals)
         built.truncate(saved_exprs)
         return false
@@ -2525,11 +2570,12 @@ priv fn try_inline_with_body(
     let .Some(copy_id) = copy_opt else { return false }
     if bindings.len() == 0 {
         built[call_id.index] = built[copy_id.index]
-        let repl = prog.exprs[copy_id.index].kind.clone()
+        let repl = prog.clone_expr_kind(copy_id)
         prog.exprs[call_id.index].kind = move repl
     } else {
         built[call_id.index] = false
-        prog.exprs[call_id.index].kind = .Let { bindings: move bindings, body: copy_id }
+        let b_sp = prog.push_local_inits(bindings.view_of())
+        prog.exprs[call_id.index].kind = .Let { bindings: b_sp, body: copy_id }
     }
     true
 }

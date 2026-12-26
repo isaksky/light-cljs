@@ -3736,7 +3736,7 @@ priv fn push_drop_buf(
     move p: DropPayload
 ) {
     buf.push_linear(move p)
-    if buf.len() >= 32 {
+    if buf.len() >= 16 {
         flush_drop_buf(mut buf, drop_sink)
     }
 }

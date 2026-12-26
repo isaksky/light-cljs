@@ -969,10 +969,11 @@ priv fn metadata_value_in(
     if midx >= prog.exprs.len() { return .None }
     match prog.exprs[midx].kind {
         .Map(entries) => {
-            let pc = entries.len() / 2
+            let es = prog.expr_slice(entries)
+            let pc = es.len() / 2
             for i in 0..pc {
-                let k = entries[i * 2]
-                let v = entries[i * 2 + 1]
+                let k = es[i * 2]
+                let v = es[i * 2 + 1]
                 if k.index < expr_base { continue }
                 match prog.exprs[k.index - expr_base].kind {
                     .Keyword(nid) => {
@@ -1016,11 +1017,12 @@ priv fn datum_text_in(
         }
         .Vector(items) | .List(items) => {
             let is_vec = match prog.exprs[vidx].kind { .Vector(_) => true, _ => false }
+            let is = prog.expr_slice(items)
             let b = std.bytes.Bytes.new()
             b.push_byte(if is_vec { '[' } else { '(' })
-            for i in 0..items.len() {
+            for i in 0..is.len() {
                 if i > 0 { b.push_byte(' ') }
-                b.push_str(datum_text_in(prog, expr_base, named_base, items[i]))
+                b.push_str(datum_text_in(prog, expr_base, named_base, is[i]))
             }
             b.push_byte(if is_vec { ']' } else { ')' })
             b.to_str() ?? "?"
@@ -1556,14 +1558,46 @@ priv fn an_globals_len(a: Analyzer) -> u64 {
     a.base_globals + a.program.globals.len()
 }
 
+priv fn an_push_exprs(mut a: Analyzer, items: [light_cljs.ir.ExprId]) -> light_cljs.ir.ExprSpan {
+    a.program.push_expr_slice(items)
+}
+
+priv fn an_push_expr1(mut a: Analyzer, e0: light_cljs.ir.ExprId) -> light_cljs.ir.ExprSpan {
+    a.program.push_expr1(e0)
+}
+
+priv fn an_push_expr2(mut a: Analyzer, e0: light_cljs.ir.ExprId, e1: light_cljs.ir.ExprId) -> light_cljs.ir.ExprSpan {
+    a.program.push_expr2(e0, e1)
+}
+
+priv fn an_push_expr3(mut a: Analyzer, e0: light_cljs.ir.ExprId, e1: light_cljs.ir.ExprId, e2: light_cljs.ir.ExprId) -> light_cljs.ir.ExprSpan {
+    a.program.push_expr3(e0, e1, e2)
+}
+
+priv fn an_push_local_inits(mut a: Analyzer, items: [light_cljs.ir.LocalInit]) -> light_cljs.ir.LocalInitSpan {
+    a.program.push_local_inits(items)
+}
+
+priv fn an_push_local_init1(mut a: Analyzer, item: light_cljs.ir.LocalInit) -> light_cljs.ir.LocalInitSpan {
+    a.program.push_local_init1(item)
+}
+
+priv fn an_push_expr_pairs(mut a: Analyzer, items: [light_cljs.ir.ExprPair]) -> light_cljs.ir.ExprPairSpan {
+    a.program.push_expr_pairs(items)
+}
+
+priv fn an_expr_slice(a: Analyzer, sp: light_cljs.ir.ExprSpan) -> [light_cljs.ir.ExprId] {
+    a.program.expr_slice(sp)
+}
+
 priv fn an_unwrap_do(a: Analyzer, id_in: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
     let id = id_in
     loop {
         if id.index < a.base_exprs { break id }
         match a.program.exprs[id.index - a.base_exprs].kind {
             .Do(items) => {
-                if items.len() != 1 { break id }
-                id = items[0]
+                if items.len != 1 { break id }
+                id = a.program.extra_exprs[items.start.to_u64()]
             }
             _ => break id
         }
@@ -3685,7 +3719,8 @@ priv fn an_dotted_fields(
             fail an_error(a, id, .InvalidForm("empty JavaScript property"))
         }
         let recv = an_push(mut a, move kind, a.nodes[id.index].span, .Value)
-        kind = .Property { receiver: recv, property: keyed_js_member(parts[i]) }
+        let prop_id = a.program.push_extra_str(keyed_js_member(parts[i]))
+        kind = .Property { receiver: recv, property: prop_id }
     }
     kind
 }
@@ -4174,16 +4209,8 @@ priv fn an_attach_metadata(
     }
     let vidx = an_expr_idx(a, value)
     match a.program.exprs[vidx].kind {
-        .Reify { captures, methods, .. } => {
-            let cs: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(captures.len())
-            for i in 0..captures.len() { cs.push(captures[i]) }
-            let ms: Vec<light_cljs.ir.DispatchMethod> = Vec.with_capacity(methods.len())
-            for i in 0..methods.len() { ms.push(methods[i].clone()) }
-            a.program.exprs[vidx].kind = .Reify {
-                metadata: .Some(meta_expr),
-                captures: move cs,
-                methods: move ms
-            }
+        .Reify(rid) => {
+            a.program.extra_reifies[rid.index.to_u64()].metadata = .Some(meta_expr)
             return value
         }
         _ => ()
@@ -4258,7 +4285,8 @@ priv fn an_reader_literal(
     } else {
         items.push(an_datum(mut a, payload_nid, .Value)?)
     }
-    an_push(mut a, .ReaderLiteral { kind, items: move items, quoted }, sp, context)
+    let items_sp = an_push_exprs(mut a, items.view_of())
+    an_push(mut a, .ReaderLiteral { kind, items: items_sp, quoted }, sp, context)
 }
 
 priv fn an_datum(
@@ -4313,17 +4341,18 @@ priv fn an_datum_inner(
                     for i in 0..ordered.len() {
                         items.push(an_datum(mut a, ordered[i], .Value)?)
                     }
+                    let items_sp = an_push_exprs(mut a, items.view_of())
                     match ck {
-                        .List => .List(move items)
+                        .List => .List(items_sp)
                         .Map => {
                             if cs.len() <= 16 && an_source_constant_collision(mut a, cs, 2, true)? {
-                                .LiteralMap(move items)
+                                .LiteralMap(items_sp)
                             } else {
-                                .Map(move items)
+                                .Map(items_sp)
                             }
                         }
-                        .Set => .LiteralSet(move items)
-                        _ => .Vector(move items)
+                        .Set => .LiteralSet(items_sp)
+                        _ => .Vector(items_sp)
                     }
                 }
                 _ => return an_form(mut a, id, context)?
@@ -4335,7 +4364,7 @@ priv fn an_datum_inner(
             a.program.named_literals.push(light_cljs.ir.NamedLiteral { ns: .None, name: move name_u16 })
             let head = an_push(mut a, .Symbol(nid), sp, .Value)
             let data = an_datum(mut a, inner, .Value)?
-            .List([head, data])
+            .List(an_push_expr2(mut a, head, data))
         }
         _ => return an_form(mut a, id, context)?
     }
