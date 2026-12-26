@@ -106,6 +106,7 @@ priv fn parse_nonneg_u64(val: str, flag: str) -> Result<u64, str> {
 
 pub fn parse_args(repl: bool, args: [str]) -> Result<Option<EvalCliOptions>, str> {
     let opts = EvalCliOptions.new(repl)
+    let saw_deps_flag = false
     let script_args = false
     let dropped_dash_dash = false
     let positional_before_input = false
@@ -160,30 +161,42 @@ pub fn parse_args(repl: bool, args: [str]) -> Result<Option<EvalCliOptions>, str
             }
             if arg == "--deps" {
                 if opts.deps_mode is .Disabled { return .Err("--deps and --no-deps exclude each other") }
+                if opts.deps_file.is_some() { return .Err("--deps and --deps-file exclude each other") }
                 opts.deps_mode = .Enabled
+                saw_deps_flag = true
                 continue
             }
             if arg == "--no-deps" {
-                if opts.deps_mode is .Enabled || opts.deps_file.is_some() || !opts.deps_aliases.is_empty() {
-                    return .Err("--no-deps excludes --deps, --deps-file and --deps-alias")
-                }
+                if saw_deps_flag { return .Err("--deps and --no-deps exclude each other") }
+                if opts.deps_file.is_some() { return .Err("--deps-file and --no-deps exclude each other") }
+                if !opts.deps_aliases.is_empty() { return .Err("--deps-alias and --no-deps exclude each other") }
                 opts.deps_mode = .Disabled
                 continue
             }
             if arg == "--deps-file" {
                 if opts.deps_mode is .Disabled { return .Err("--deps-file and --no-deps exclude each other") }
-                if i >= args.len() { return .Err("--deps-file requires a value") }
-                opts.deps_mode = .Enabled
-                opts.deps_file = .Some(args[i].clone())
+                if saw_deps_flag { return .Err("--deps and --deps-file exclude each other") }
+                if opts.deps_file.is_some() { return .Err("--deps-file may only be given once") }
+                if i >= args.len() { return .Err("--deps-file requires a path") }
+                let val = args[i]
                 i += 1
+                if val.is_empty() { return .Err("--deps-file requires a nonempty path") }
+                opts.deps_mode = .Enabled
+                opts.deps_file = .Some(val.clone())
                 continue
             }
             if arg == "--deps-alias" {
                 if opts.deps_mode is .Disabled { return .Err("--deps-alias and --no-deps exclude each other") }
-                if i >= args.len() { return .Err("--deps-alias requires a value") }
-                opts.deps_mode = .Enabled
-                opts.deps_aliases.push(args[i].clone())
+                if i >= args.len() { return .Err("--deps-alias requires an alias name") }
+                let raw = args[i]
                 i += 1
+                let alias = light_cljs.library_manifest.parse_alias_name(raw) catch {
+                    err => return .Err("--deps-alias: ${err.msg}")
+                }
+                opts.deps_mode = .Enabled
+                if !opts.deps_aliases.contains(alias) {
+                    opts.deps_aliases.push(move alias)
+                }
                 continue
             }
             if arg == "--memory-limit" {
@@ -358,8 +371,8 @@ pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -
     if src.len() > opts.source_limit {
         return .Err("compiler source byte limit exceeded")
     }
-    if src.contains("defmacro") || src.contains("macroexpand") || has_ns_header(src) || src.contains("(require") {
-        let roots = resolve_repl_roots(opts)
+    let roots = resolve_effective_roots(opts)?
+    if !roots.is_empty() || src.contains("defmacro") || src.contains("macroexpand") || has_ns_header(src) || src.contains("(require") || src.contains("(in-ns") || src.contains("(load-file") {
         let eopts = light_cljs.eval_session.EvalOptions.default_options()
         eopts.has_provider = !roots.is_empty()
         eopts.roots = move roots
@@ -377,6 +390,7 @@ pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -
             .Ok(s) => move s
             .Err(e) => return .Err(e.format())
         }
+        sess.set_file(file_name)
         let inp = light_cljs.source_provider.SourceInput.new(file_name.clone(), src.clone())
         let res = sess.eval_source(inp)
         let stdout_bs = sess.take_stdout()
@@ -406,6 +420,9 @@ pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -
 }
 
 pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if (try light_cljs.parser.parse_bytes(src)) is .Err(e) {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(e.message(), file_name, src, e.span.start, e.span.end).format())
+    }
     let plen = match opts.print.length {
         .Some(n) => "$n"
         .None => "nil"
@@ -416,10 +433,11 @@ pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Resul
     }
     let file_lit = edn_str_literal(file_name)
     let args_lit = edn_args_list(opts.arguments.view_of())
-    let wrapped = "(do (enable-console-print!) (binding [*file* $file_lit *command-line-args* $args_lit] (let [__light_eval_res__ (do\n$src\n)] (binding [*print-length* $plen *print-level* $plev] (pr-str __light_eval_res__)))))"
+    let prefix = "(do (enable-console-print!) (binding [*file* $file_lit *command-line-args* $args_lit] (let [__light_eval_res__ (do\n"
+    let wrapped = "$prefix$src\n)] (binding [*print-length* $plen *print-level* $plev] (pr-str __light_eval_res__)))))"
     let tree = match try light_cljs.parser.parse_bytes(wrapped) {
         .Ok(t) => move t
-        .Err(e) => return .Err("parse error: ${e.kind}")
+        .Err(e) => return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(e.message(), file_name, wrapped, e.span.start, e.span.end).format())
     }
     let aopts = light_cljs.ir.AnalysisOptions {
         warning_mode: opts.warning_mode
@@ -428,7 +446,15 @@ pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Resul
     }
     let ares = match try light_cljs.analyzer.analyze_named_with_warnings(file_name, wrapped, tree, aopts, .None, !opts.elide_asserts) {
         .Ok(a) => move a
-        .Err(e) => return .Err("analysis error: ${e.kind}")
+        .Err(e) => {
+            let off = prefix.len()
+            let s0 = if e.span.start >= off { e.span.start - off } else { 0 }
+            let s1 = if e.span.end >= off { e.span.end - off } else { s0 }
+            let slen = src.len()
+            let c0 = if s0 > slen { slen } else { s0 }
+            let c1 = if s1 > slen { slen } else { s1 }
+            return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(e.message(), file_name, src, c0, c1).format())
+        }
     }
     let ctx = light_cljs.application.PrepareContext.embedded()
     let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
@@ -464,40 +490,570 @@ pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Resul
     .Ok((move out_buf, move err_buf, move rendered))
 }
 
-priv fn resolve_eval_roots(opts: EvalCliOptions) -> Vec<str> needs { std.sys.Fs } {
-    if !opts.roots.is_empty() {
-        let out: Vec<str> = []
-        for r in opts.roots { out.push(r.clone()) }
-        return move out
+priv fn deps_flag_of(opts: EvalCliOptions) -> light_cljs.source_deps.DepsFlag {
+    let aliases: Vec<str> = Vec.with_capacity(opts.deps_aliases.len())
+    for i in 0..opts.deps_aliases.len() { aliases.push(opts.deps_aliases[i].clone()) }
+    if opts.deps_mode is .Disabled {
+        return light_cljs.source_deps.DepsFlag.disabled()
     }
-    if light_cljs.config_file.ConfigFile.discover(".") is .Some(cfg_path) {
-        let cf_res = try light_cljs.config_file.ConfigFile.read(cfg_path, { _ => .None })
-        if cf_res is .Ok(cf) {
-            if cf.setting(.SourcePaths) is .Some(sv) {
-                match sv.kind {
-                    .Vector(vs) | .Set(vs) => {
-                        let out: Vec<str> = []
-                        for v in vs {
-                            if v.as_str() is .Some(rs) {
-                                out.push(cf.resolve(rs))
-                            }
-                        }
-                        if !out.is_empty() { return move out }
-                    }
-                    _ => ()
+    if opts.deps_file is .Some(p) {
+        return light_cljs.source_deps.DepsFlag { source: .File(p.clone()), aliases: move aliases }
+    }
+    if opts.deps_mode is .Enabled {
+        return light_cljs.source_deps.DepsFlag { source: .Enabled, aliases: move aliases }
+    }
+    light_cljs.source_deps.DepsFlag { source: .Unset, aliases: move aliases }
+}
+
+priv fn rd_u16_le(bs: [u8], off: u64) -> u16 {
+    bs[off].to_u16() | (bs[off + 1].to_u16() << 8)
+}
+
+priv fn rd_u32_le(bs: [u8], off: u64) -> u32 {
+    bs[off].to_u32()
+        | (bs[off + 1].to_u32() << 8)
+        | (bs[off + 2].to_u32() << 16)
+        | (bs[off + 3].to_u32() << 24)
+}
+
+priv fn rd_u64_le(bs: [u8], off: u64) -> u64 {
+    rd_u32_le(bs, off).to_u64() | (rd_u32_le(bs, off + 4).to_u64() << 32)
+}
+
+priv fn is_dir_fs(path: str) -> bool needs { std.sys.Fs } {
+    match light_cljs.library_manifest.stat_metadata(path) {
+        .Ok(st) => st.kind == .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn is_file_fs(path: str) -> bool needs { std.sys.Fs } {
+    match light_cljs.library_manifest.stat_metadata(path) {
+        .Ok(st) => st.kind == .File
+        .Err(_) => false
+    }
+}
+
+priv fn extract_jar_fs_only(jar_path: str) -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs } {
+    let jar_bytes = match try std.sys.Fs.read(jar_path) {
+        .Ok(b) => move b
+        .Err(e) => return .Err("cannot read JAR $jar_path: ${light_cljs.config_file.format_io_kind(e.kind)}")
+    }
+    let bs = jar_bytes.view_of()
+    let jar_size = bs.len()
+    let jar_sha = light_cljs.sha256.hex(light_cljs.sha256.digest(bs))
+    let ex = light_cljs.jar_extractor.JarExtractor.from_env()
+    let entry_dir = ex.extraction_dir_for(jar_sha, jar_size)
+    let marker_path = ex.marker_path_for(jar_sha, jar_size)
+    let root_dir = std.path.join(entry_dir, "root")
+    if is_file_fs(marker_path) {
+        let mtxt_opt: Option<str> = try std.sys.Fs.read_text(marker_path)
+        if mtxt_opt is .Some(mtxt) {
+            if light_cljs.jar_extractor.parse_marker(mtxt) is .Some(m) {
+                if m.jar_sha256 == jar_sha && m.jar_size == jar_size {
+                    return .Ok(if m.has_sources { .Some(move root_dir) } else { .None })
                 }
             }
         }
     }
-    ["."]
+    if jar_size < 22 {
+        return .Err("corrupt JAR $jar_path: archive too small")
+    }
+    let search_start: u64 = if jar_size > 65557 { jar_size - 65557 } else { 0 }
+    let eocd_off_opt: Option<u64> = .None
+    let pos = jar_size - 22
+    loop {
+        if rd_u32_le(bs, pos) == 0x06054b50 {
+            let clen = rd_u16_le(bs, pos + 20).to_u64()
+            if pos + 22 + clen == jar_size {
+                eocd_off_opt = .Some(pos)
+                break
+            }
+        }
+        if pos == search_start { break }
+        pos -= 1
+    }
+    let .Some(eocd_off) = eocd_off_opt else {
+        return .Err("corrupt JAR $jar_path: end-of-central-directory record not found")
+    }
+    let cd_count = rd_u16_le(bs, eocd_off + 10).to_u64()
+    let cd_size = rd_u32_le(bs, eocd_off + 12).to_u64()
+    let cd_off = rd_u32_le(bs, eocd_off + 16).to_u64()
+    if (cd_count == 0xffff || cd_size == 0xffffffff || cd_off == 0xffffffff) && eocd_off >= 20 {
+        let loc_off = eocd_off - 20
+        if rd_u32_le(bs, loc_off) == 0x07064b50 {
+            let z64_off = rd_u64_le(bs, loc_off + 8)
+            if z64_off + 56 <= jar_size && rd_u32_le(bs, z64_off) == 0x06064b50 {
+                cd_count = rd_u64_le(bs, z64_off + 32)
+                cd_size = rd_u64_le(bs, z64_off + 40)
+                cd_off = rd_u64_le(bs, z64_off + 48)
+            }
+        }
+    }
+    if cd_off > jar_size || cd_size > jar_size - cd_off {
+        return .Err("corrupt JAR $jar_path: central directory out of bounds")
+    }
+    let cd_end = cd_off + cd_size
+    let cur = cd_off
+    let has_sources = false
+    let file_count: u64 = 0
+    let max_entry_bytes: u64 = 0
+    let extracted_bytes: u64 = 0
+    let limits = light_cljs.resolution_cache.ExtractLimits.default()
+    let entry_idx: u64 = 0
+    while entry_idx < cd_count && cur + 46 <= cd_end {
+        if rd_u32_le(bs, cur) != 0x02014b50 {
+            return .Err("corrupt JAR $jar_path: invalid central directory signature")
+        }
+        let version_made = rd_u16_le(bs, cur + 4)
+        let flags = rd_u16_le(bs, cur + 8)
+        let method = rd_u16_le(bs, cur + 10)
+        let expected_crc = rd_u32_le(bs, cur + 16)
+        let comp_size = rd_u32_le(bs, cur + 20).to_u64()
+        let uncomp_size = rd_u32_le(bs, cur + 24).to_u64()
+        let name_len = rd_u16_le(bs, cur + 28).to_u64()
+        let extra_len = rd_u16_le(bs, cur + 30).to_u64()
+        let comment_len = rd_u16_le(bs, cur + 32).to_u64()
+        let ext_attr = rd_u32_le(bs, cur + 38)
+        let local_off = rd_u32_le(bs, cur + 42).to_u64()
+        let next_cur = cur + 46 + name_len + extra_len + comment_len
+        if next_cur > cd_end {
+            return .Err("corrupt JAR $jar_path: truncated central directory entry")
+        }
+        let raw_name = match try std.text.from_utf8_slice(bs[(cur + 46)..(cur + 46 + name_len)]) {
+            .Ok(s) => move s
+            .Err(_) => return .Err("corrupt JAR $jar_path: non-UTF-8 entry name")
+        }
+        let extra = bs[(cur + 46 + name_len)..(cur + 46 + name_len + extra_len)]
+        if uncomp_size == 0xffffffff || comp_size == 0xffffffff || local_off == 0xffffffff {
+            let disk_start = rd_u16_le(bs, cur + 34)
+            match try light_cljs.jar_extractor.resolve_central_zip64_fields(extra, uncomp_size.to_u32(), comp_size.to_u32(), local_off.to_u32(), disk_start) {
+                .Ok((u, c, l, _)) => {
+                    uncomp_size = u
+                    comp_size = c
+                    local_off = l
+                }
+                .Err(te) => return .Err("corrupt JAR $jar_path: ${te.msg}")
+            }
+        }
+        cur = next_cur
+        entry_idx += 1
+        let unix_mode = (ext_attr >> 16).to_u16()
+        let is_unix = (version_made >> 8) == 3
+        let is_dir = is_unix && (unix_mode & 0o170000) == 0o040000
+        let norm = match try light_cljs.jar_extractor.normalize_entry_path(jar_path, raw_name, is_dir) {
+            .Ok(n) => move n
+            .Err(je) => return .Err(je.format())
+        }
+        let rel_path = match norm {
+            .File(p) => move p
+            .RootDir | .Dir(_) => continue
+        }
+        let disp = light_cljs.jar_extractor.classify_jar_entry_path(rel_path)
+        if !disp.is_materialized() { continue }
+        if (flags & 0x0041) != 0 {
+            return .Err("corrupt JAR $jar_path: encrypted entry $rel_path")
+        }
+        if uncomp_size > limits.max_entry_bytes || extracted_bytes + uncomp_size > limits.max_total_bytes {
+            return .Err("JAR $jar_path exceeds extraction size limits")
+        }
+        if local_off + 30 > jar_size || rd_u32_le(bs, local_off) != 0x04034b50 {
+            return .Err("corrupt JAR $jar_path: invalid local file header for $rel_path")
+        }
+        let lf_name_len = rd_u16_le(bs, local_off + 26).to_u64()
+        let lf_extra_len = rd_u16_le(bs, local_off + 28).to_u64()
+        let data_off = local_off + 30 + lf_name_len + lf_extra_len
+        if data_off > jar_size || comp_size > jar_size - data_off {
+            return .Err("corrupt JAR $jar_path: truncated entry payload for $rel_path")
+        }
+        let comp_slice = bs[data_off..(data_off + comp_size)]
+        let payload: Vec<u8> = []
+        if method == 0 {
+            if comp_size != uncomp_size {
+                return .Err("corrupt JAR $jar_path: stored size mismatch for $rel_path")
+            }
+            payload.reserve(comp_size)
+            for b in comp_slice { payload.push(b) }
+        } else if method == 8 {
+            payload.reserve(uncomp_size)
+            let dopts = std.compress.deflate.Options {
+                max_out: uncomp_size
+                max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS
+                size_hint: uncomp_size
+            }
+            match try std.compress.deflate.inflate_into(comp_slice, dopts, mut payload) {
+                .Ok(_) => ()
+                .Err(_) => return .Err("corrupt JAR $jar_path: invalid DEFLATE stream for $rel_path")
+            }
+        } else {
+            return .Err("corrupt JAR $jar_path: unsupported compression method $method for $rel_path")
+        }
+        if std.hash.crc32(payload.view_of()) != expected_crc {
+            return .Err("corrupt JAR $jar_path: CRC mismatch for $rel_path")
+        }
+        let dest_path = std.path.join(root_dir, rel_path)
+        if (try std.path.parent(dest_path)) is .Ok(parent) {
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    e => return .Err("cannot create $parent: ${light_cljs.config_file.format_io_kind(e.kind)}")
+                }
+            }
+        }
+        let plen = payload.len()
+        std.sys.Fs.write(dest_path, payload) catch {
+            e => return .Err("cannot write $dest_path: ${light_cljs.config_file.format_io_kind(e.kind)}")
+        }
+        if disp is .Source { has_sources = true }
+        file_count += 1
+        if plen > max_entry_bytes { max_entry_bytes = plen }
+        extracted_bytes += plen
+    }
+    std.sys.Fs.make_dir_all(entry_dir) catch {
+        e => return .Err("cannot create $entry_dir: ${light_cljs.config_file.format_io_kind(e.kind)}")
+    }
+    if has_sources {
+        std.sys.Fs.make_dir_all(root_dir) catch {
+            e => return .Err("cannot create $root_dir: ${light_cljs.config_file.format_io_kind(e.kind)}")
+        }
+    }
+    let marker = light_cljs.jar_extractor.ExtractMarker {
+        jar_sha256: jar_sha
+        jar_size
+        has_sources
+        entry_count: cd_count
+        file_count
+        max_entry_bytes
+        extracted_bytes
+    }
+    let marker_txt = light_cljs.jar_extractor.format_marker(marker)
+    std.sys.write_text(marker_path, marker_txt) catch {
+        e => return .Err("cannot write $marker_path: ${light_cljs.config_file.format_io_kind(e.kind)}")
+    }
+    .Ok(if has_sources { .Some(move root_dir) } else { .None })
 }
 
-pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Fs, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn find_local_maven_artifact(
+    lib: light_cljs.library_manifest.LibraryName,
+    version: str,
+    kind: light_cljs.maven_resolver.MavenArtifactKind,
+    rel_path: str
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let resolver = light_cljs.maven_resolver.MavenResolver.from_env()
+    if (try resolver.cached_artifact_path(lib, version, kind)) is .Ok(cp) {
+        if is_file_fs(cp) { return .Some(move cp) }
+    }
+    let cache_dir = light_cljs.maven_resolver.default_cache_dir()
+    let c1 = std.path.join(cache_dir, rel_path)
+    if is_file_fs(c1) { return .Some(move c1) }
+    let c2 = std.path.join(std.path.join(cache_dir, "store"), rel_path)
+    if is_file_fs(c2) { return .Some(move c2) }
+    if light_cljs.maven_resolver.default_m2_repo_dir() is .Some(m2) {
+        let mp = std.path.join(m2, rel_path)
+        if is_file_fs(mp) { return .Some(move mp) }
+    }
+    .None
+}
+
+priv fn lookup_pom_prop(raw: light_cljs.maven_pom.RawPom, key: str) -> Option<str> {
+    if key == "project.groupId" || key == "pom.groupId" { return match raw.group_id { .Some(v) => .Some(v.clone()), .None => .None } }
+    if key == "project.artifactId" || key == "pom.artifactId" { return match raw.artifact_id { .Some(v) => .Some(v.clone()), .None => .None } }
+    if key == "project.version" || key == "pom.version" { return match raw.version { .Some(v) => .Some(v.clone()), .None => .None } }
+    for i in 0..raw.properties.len() {
+        if raw.properties[i].0 == key { return .Some(raw.properties[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn expand_pom_str(input: str, raw: light_cljs.maven_pom.RawPom) -> str {
+    let out = input.clone()
+    let open_tok = r"${"
+    for _ in 0..8 {
+        let .Ok(start) = try out.find(open_tok) else { break }
+        let .Ok(end) = try out.find_from("}", start + 2) else { break }
+        let key = out[(start + 2)..end].clone()
+        let .Some(rep) = lookup_pom_prop(raw, key) else { break }
+        let b = std.bytes.Bytes.new()
+        b.push_str(out[0..start])
+        b.push_str(rep)
+        b.push_str(out[(end + 1)..out.len()])
+        out = b.to_str() ?? out
+    }
+    move out
+}
+
+priv fn lookup_dep_mgmt_version(raw: light_cljs.maven_pom.RawPom, gid: str, aid: str) -> Option<str> {
+    for i in 0..raw.dependency_management.len() {
+        let dm = raw.dependency_management[i]
+        let dg = match dm.group_id { .Some(s) => expand_pom_str(s, raw), .None => continue }
+        let da = match dm.artifact_id { .Some(s) => expand_pom_str(s, raw), .None => continue }
+        if dg == gid && da == aid {
+            if dm.version is .Some(v) { return .Some(expand_pom_str(v, raw)) }
+        }
+    }
+    .None
+}
+
+priv fn is_excluded_lib(excl: [light_cljs.library_manifest.Exclusion], lib: light_cljs.library_manifest.LibraryName) -> bool {
+    for i in 0..excl.len() {
+        if excl[i].library.group == lib.group && excl[i].library.artifact == lib.artifact {
+            return true
+        }
+    }
+    false
+}
+
+priv struct FsDepItem {
+    lib: light_cljs.library_manifest.LibraryName
+    coord: light_cljs.library_manifest.Coordinate
+    base_dir: str
+    exclusions: Vec<light_cljs.library_manifest.Exclusion>
+}
+
+priv fn clone_excls(src: [light_cljs.library_manifest.Exclusion]) -> Vec<light_cljs.library_manifest.Exclusion> {
+    let out: Vec<light_cljs.library_manifest.Exclusion> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { out.push(src[i].clone_excl()) }
+    out
+}
+
+priv fn push_unique_root(mut dst: Vec<str>, path: str) {
+    for i in 0..dst.len() {
+        if dst[i] == path { return }
+    }
+    dst.push(path.clone())
+}
+
+priv fn resolve_manifest_fs_only(manifest_path: str, aliases: [str]) -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Fs } {
+    let canonical_manifest = match try light_cljs.library_manifest.canonicalize_path(manifest_path) {
+        .Ok(p) => move p
+        .Err(e) => return .Err("$manifest_path: ${light_cljs.config_file.format_io_kind(e.kind)}")
+    }
+    let root_bytes = match try std.sys.Fs.read(canonical_manifest) {
+        .Ok(b) => move b
+        .Err(e) => return .Err("$canonical_manifest: ${light_cljs.config_file.format_io_kind(e.kind)}")
+    }
+    let root_sha = light_cljs.sha256.digest(root_bytes.view_of())
+    let aliases_vec: Vec<str> = Vec.with_capacity(aliases.len())
+    for i in 0..aliases.len() { aliases_vec.push(aliases[i].clone()) }
+    let slot = light_cljs.resolution_cache.CacheSlotKey {
+        canonical_manifest: canonical_manifest.clone()
+        aliases: move aliases_vec
+        git_cache_dir: light_cljs.git_resolver.default_cache_dir()
+        maven_cache_dir: light_cljs.maven_resolver.default_cache_dir()
+        m2_repo_dir: light_cljs.maven_resolver.default_m2_repo_dir()
+        extract_limits: light_cljs.resolution_cache.ExtractLimits.default()
+    }
+    let cache_dir = light_cljs.resolution_cache.default_cache_dir()
+    if light_cljs.resolution_cache.load_valid(cache_dir, slot, root_sha) is .Some(resolved) {
+        return .Ok(move resolved.source_roots)
+    }
+    let manifest = match try light_cljs.library_manifest.LibraryManifest.read_with_aliases(canonical_manifest, aliases) {
+        .Ok(m) => move m
+        .Err(e) => return .Err(e.format())
+    }
+    let root_dir = match try std.path.parent(canonical_manifest) {
+        .Ok(p) => if p.is_empty() { "." } else { move p }
+        .Err(_) => "."
+    }
+    let dep_roots: Vec<str> = []
+    for i in 0..manifest.paths.len() {
+        let p = light_cljs.source_deps.resolve_under(root_dir, manifest.paths[i].path)
+        if is_dir_fs(p) {
+            push_unique_root(mut dep_roots, p)
+        } else if !manifest.paths_defaulted {
+            return .Err("$canonical_manifest: source path does not exist: $p")
+        }
+    }
+    let overrides: Map<str, light_cljs.library_manifest.Coordinate> = Map.new()
+    for i in 0..manifest.override_deps.len() {
+        let od = manifest.override_deps[i]
+        overrides.insert(od.library.format(), od.coordinate.clone_coord())
+    }
+    let queue: Vec<FsDepItem> = []
+    for i in 0..manifest.deps.len() {
+        let d = manifest.deps[i]
+        let coord = match overrides.get_view(d.library.format()) {
+            .Some(ov) => ov.clone_coord()
+            .None => d.coordinate.clone_coord()
+        }
+        queue.push(FsDepItem {
+            lib: d.library.clone_lib()
+            coord
+            base_dir: root_dir.clone()
+            exclusions: clone_excls(d.exclusions.view_of())
+        })
+    }
+    let visited: Set<str> = Set.new()
+    while !queue.is_empty() {
+        let .Some(item) = std.Vec.try_remove(mut queue, 0) else { break }
+        let lkey = item.lib.format()
+        if !visited.insert(lkey.clone()) { continue }
+        match item.coord {
+            .Local(lc) => {
+                let ldir = light_cljs.source_deps.resolve_under(item.base_dir, lc.root)
+                let sub_manifest_path = std.path.join(ldir, "deps.edn")
+                if is_file_fs(sub_manifest_path) {
+                    let sub_m = match try light_cljs.library_manifest.LibraryManifest.read(sub_manifest_path) {
+                        .Ok(m) => move m
+                        .Err(e) => return .Err(e.format())
+                    }
+                    for pi in 0..sub_m.paths.len() {
+                        let sp = light_cljs.source_deps.resolve_under(ldir, sub_m.paths[pi].path)
+                        if is_dir_fs(sp) {
+                            push_unique_root(mut dep_roots, sp)
+                        } else if !sub_m.paths_defaulted {
+                            return .Err("$sub_manifest_path: source path does not exist: $sp")
+                        }
+                    }
+                    for di in 0..sub_m.deps.len() {
+                        let sd = sub_m.deps[di]
+                        if is_excluded_lib(item.exclusions.view_of(), sd.library) { continue }
+                        let sc = match overrides.get_view(sd.library.format()) {
+                            .Some(ov) => ov.clone_coord()
+                            .None => sd.coordinate.clone_coord()
+                        }
+                        let merged_ex = clone_excls(item.exclusions.view_of())
+                        for ei in 0..sd.exclusions.len() { merged_ex.push(sd.exclusions[ei].clone_excl()) }
+                        queue.push(FsDepItem {
+                            lib: sd.library.clone_lib()
+                            coord: sc
+                            base_dir: ldir.clone()
+                            exclusions: move merged_ex
+                        })
+                    }
+                } else {
+                    let src_sub = std.path.join(ldir, "src")
+                    if is_dir_fs(src_sub) {
+                        push_unique_root(mut dep_roots, src_sub)
+                    } else if is_dir_fs(ldir) {
+                        push_unique_root(mut dep_roots, ldir)
+                    }
+                }
+            }
+            .Maven(mc) => {
+                if (try light_cljs.maven_resolver.validate_maven_coordinate(item.lib, mc.version)) is .Err(me) {
+                    return .Err(me.format())
+                }
+                let jar_rel = match try light_cljs.maven_resolver.maven_jar_relative_path(item.lib, mc.version) {
+                    .Ok(r) => move r
+                    .Err(me) => return .Err(me.format())
+                }
+                let .Some(jar_path) = find_local_maven_artifact(item.lib, mc.version, .Jar, jar_rel) else {
+                    return .Err("Maven artifact $lkey ${mc.version} not found in local cache or ~/.m2/repository; run 'light-cljs deps' to fetch it")
+                }
+                if extract_jar_fs_only(jar_path)? is .Some(extracted_root) {
+                    push_unique_root(mut dep_roots, extracted_root)
+                }
+                if (try light_cljs.maven_resolver.maven_pom_relative_path(item.lib, mc.version)) is .Ok(pom_rel) {
+                    if find_local_maven_artifact(item.lib, mc.version, .Pom, pom_rel) is .Some(pom_path) {
+                        if (try light_cljs.maven_pom.parse_pom_file(pom_path)) is .Ok(raw_pom) {
+                            for di in 0..raw_pom.dependencies.len() {
+                                let rd = raw_pom.dependencies[di]
+                                if rd.optional is .Some(opt_s) && opt_s == "true" { continue }
+                                if rd.scope is .Some(sc_s) {
+                                    if sc_s == "test" || sc_s == "provided" || sc_s == "system" || sc_s == "import" {
+                                        continue
+                                    }
+                                }
+                                if rd.artifact_type is .Some(at_s) {
+                                    if !at_s.is_empty() && at_s != "jar" && at_s != "cljs" { continue }
+                                }
+                                if rd.classifier is .Some(cl_s) && !cl_s.is_empty() { continue }
+                                let .Some(gid_raw) = rd.group_id else { continue }
+                                let .Some(aid_raw) = rd.artifact_id else { continue }
+                                let gid = expand_pom_str(gid_raw, raw_pom)
+                                let aid = expand_pom_str(aid_raw, raw_pom)
+                                let ver_opt: Option<str> = match rd.version {
+                                    .Some(v) => .Some(expand_pom_str(v, raw_pom))
+                                    .None => lookup_dep_mgmt_version(raw_pom, gid, aid)
+                                }
+                                let .Some(ver) = ver_opt else { continue }
+                                let open_tok = r"${"
+                                if gid.contains(open_tok) || aid.contains(open_tok) || ver.contains(open_tok) { continue }
+                                let dlib = light_cljs.library_manifest.LibraryName { group: gid, artifact: aid }
+                                if light_cljs.maven_pom.is_skipped_infrastructure(dlib) { continue }
+                                if is_excluded_lib(item.exclusions.view_of(), dlib) { continue }
+                                let dc: light_cljs.library_manifest.Coordinate = match overrides.get_view(dlib.format()) {
+                                    .Some(ov) => ov.clone_coord()
+                                    .None => .Maven(light_cljs.library_manifest.MavenCoordinate { version: ver })
+                                }
+                                let merged_ex = clone_excls(item.exclusions.view_of())
+                                for ei in 0..rd.exclusions.len() {
+                                    let re = rd.exclusions[ei]
+                                    if re.group_id is .Some(eg) && re.artifact_id is .Some(ea) {
+                                        merged_ex.push(light_cljs.library_manifest.Exclusion {
+                                            library: light_cljs.library_manifest.LibraryName { group: expand_pom_str(eg, raw_pom), artifact: expand_pom_str(ea, raw_pom) }
+                                            span: light_cljs.library_manifest.ManifestSpan { start: 0, end: 0, line: 0, column: 0 }
+                                        })
+                                    }
+                                }
+                                queue.push(FsDepItem {
+                                    lib: move dlib
+                                    coord: dc
+                                    base_dir: root_dir.clone()
+                                    exclusions: move merged_ex
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            .Git(_) => {
+                return .Err("Git dependency $lkey is not in the resolution cache; run 'light-cljs deps' first")
+            }
+        }
+    }
+    .Ok(move dep_roots)
+}
+
+pub fn resolve_effective_roots(opts: EvalCliOptions) -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Fs } {
+    let project_roots: Vec<str> = []
+    let deps_cfg = light_cljs.config_file.DepsConfig.disabled()
+    let base_dir = "."
+    if !opts.roots.is_empty() {
+        for r in opts.roots { project_roots.push(r.clone()) }
+    } else if light_cljs.config_file.ConfigFile.discover(".") is .Some(cfg_path) {
+        let cf = match try light_cljs.config_file.ConfigFile.read(cfg_path, { k => std.sys.Env.var(k) }) {
+            .Ok(c) => move c
+            .Err(e) => return .Err(e.message)
+        }
+        if cf.setting(.SourcePaths) is .Some(sv) {
+            match sv.kind {
+                .Vector(vs) | .Set(vs) => {
+                    for v in vs {
+                        if v.as_str() is .Some(rs) {
+                            project_roots.push(cf.resolve(rs))
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        deps_cfg = cf.deps_config()
+        base_dir = match try std.path.parent(cfg_path) {
+            .Ok(p) => if p.is_empty() { "." } else { move p }
+            .Err(_) => "."
+        }
+    }
+    let activation = light_cljs.source_deps.select_activation(deps_cfg, deps_flag_of(opts), base_dir)
+    match activation {
+        .Off => .Ok(move project_roots)
+        .Manifest { manifest, aliases } => {
+            let dep_roots = resolve_manifest_fs_only(manifest, aliases.view_of())?
+            let merged = light_cljs.source_deps.merge_source_roots(project_roots.view_of(), dep_roots.view_of())
+            .Ok(move merged)
+        }
+    }
+}
+
+pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (ns_name, fn_name) = match parse_main_target(target) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
     }
-    let roots = resolve_eval_roots(opts)
+    let roots = resolve_effective_roots(opts)?
+    if roots.is_empty() && opts.roots.is_empty() && !(opts.deps_mode is .Enabled) && opts.deps_file.is_none() && opts.deps_aliases.is_empty() {
+        roots.push(".")
+    }
     let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots(roots.view_of()) {
         .Ok(p) => move p
         .Err(e) => return .Err(e.message())
@@ -642,16 +1198,47 @@ priv fn advance_line_col(bs: [u8], mut line: u64, mut col: u64) {
     }
 }
 
+priv fn format_repl_diag(diag: light_cljs.eval_compiler.EvalDiagnostic, form_line: u64, form_col: u64) -> (str, u64, u64) {
+    let dline = diag.line ?? 1
+    let dcol = diag.column ?? 1
+    let eff_line = form_line + dline - 1
+    let eff_col = if dline == 1 { dcol + form_col - 1 } else { dcol }
+    let msg = diag.message
+    let old_prefix = "<stdin>.cljc:$dline:$dcol: "
+    let body = if msg.starts_with(old_prefix) {
+        msg[old_prefix.len()..msg.len()].clone()
+    } else {
+        msg.clone()
+    }
+    ("<stdin>.cljc:$eff_line:$eff_col: $body", eff_line, eff_col)
+}
+
 priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bbp.host.sys.BbpHostSys, std.Unsafe } {
-    let roots = resolve_repl_roots(opts)
-    let session = match light_cljs.repl_session.ReplSession.new_cached(opts, roots.view_of()) {
-        .Ok(s) => move s
+    let roots = match resolve_effective_roots(opts) {
+        .Ok(r) => move r
         .Err(msg) => {
             std.sys.Stdio.eprintln(msg)
             return 1
         }
     }
-    let mc = bbp.vm.jit_method_rt.MethodCache.new()
+    let eopts = light_cljs.eval_session.EvalOptions.default_options()
+    eopts.has_provider = !roots.is_empty()
+    eopts.roots = move roots
+    eopts.max_source_bytes = opts.source_limit
+    eopts.max_output_bytes = opts.output_limit
+    eopts.print.length = opts.print.length
+    eopts.print.level = opts.print.level
+    eopts.assertions = !opts.elide_asserts
+    eopts.warning_mode = opts.warning_mode
+    eopts.unhandled_rejections = .Report
+    let session = match light_cljs.eval_session.EvalSession.new_cached(move eopts) {
+        .Ok(s) => move s
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.format())
+            return 1
+        }
+    }
+    session.set_file("<stdin>.cljc")
     let exit_code: u8 = 0
     let buf = std.bytes.Bytes.new()
     let cursor: u64 = 0
@@ -702,20 +1289,50 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
                     }
                     advance_line_col(rest[sp.start..sp.end], mut line, mut col)
                     cursor += sp.end
-                    let step = session.eval_form_text_jit(mut mc, "<stdin>.cljc", form_src, form_line, form_col)
-                    let _ = write_bytes_to(step.stderr_bytes.view_of(), true)
-                    let _ = write_bytes_to(step.stdout_bytes.view_of(), false)
-                    if step.ok {
-                        let out = std.bytes.Bytes.new()
-                        out.push_str(step.printed)
-                        out.push_byte('\n')
-                        if !write_bytes_to(out.view_of(), false) {
-                            exit_code = 1
-                            failed = true
-                            break
+                    let res = session.eval_source(light_cljs.source_provider.SourceInput.new("<stdin>.cljc", form_src))
+                    let err_bs = session.take_stderr()
+                    let out_bs = session.take_stdout()
+                    let _ = write_bytes_to(err_bs.view_of(), true)
+                    let _ = write_bytes_to(out_bs.view_of(), false)
+                    if opts.warning_mode {
+                        let ws = session.take_warnings()
+                        for wi in 0..ws.len() {
+                            let (wmsg, _, _) = format_repl_diag(ws[wi], form_line, form_col)
+                            std.sys.Stdio.eprintln("WARNING: $wmsg")
                         }
-                    } else {
-                        std.sys.Stdio.eprintln("light-cljs: ${step.error}")
+                    }
+                    let rejs = session.take_unhandled_rejections()
+                    for ri in 0..rejs.len() {
+                        std.sys.Stdio.eprintln("light-cljs: ${rejs[ri]}")
+                    }
+                    match res {
+                        .Ok(er) => {
+                            session.remember_repl_result(er.value)
+                            let printed_res = session.print(er.value)
+                            let _ = session.release(er.value)
+                            match printed_res {
+                                .Ok(printed) => {
+                                    let out = std.bytes.Bytes.new()
+                                    out.push_str(printed)
+                                    out.push_byte('\n')
+                                    if !write_bytes_to(out.view_of(), false) {
+                                        exit_code = 1
+                                        failed = true
+                                        break
+                                    }
+                                }
+                                .Err(pe) => {
+                                    std.sys.Stdio.eprintln("light-cljs: ${pe.format()}")
+                                }
+                            }
+                        }
+                        .Err(diag) => {
+                            let (fmsg, eln, ecl) = format_repl_diag(diag, form_line, form_col)
+                            std.sys.Stdio.eprintln("light-cljs: $fmsg")
+                            if !session.has_last_exception() {
+                                session.remember_repl_error(diag.message, "compile", "<stdin>.cljc", eln, ecl)
+                            }
+                        }
                     }
                 }
                 .Ok(.None) => {
@@ -729,7 +1346,7 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
                     }
                     let msg = "<stdin>.cljc:$line:$col: ${err.message()} (bytes ${err.span.start}..${err.span.end})"
                     std.sys.Stdio.eprintln("light-cljs: $msg")
-                    session.remember_synthetic_error(msg, "read", "<stdin>.cljc", line, col)
+                    session.remember_repl_error(msg, "read", "<stdin>.cljc", line, col)
                     let skip = for i in 0..rest.len() {
                         if rest[i] == '\n' { break i + 1 }
                     } else { rest.len() }
@@ -747,7 +1364,6 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
             break
         }
     }
-    mc.destroy()
     exit_code
 }
 

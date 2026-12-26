@@ -322,11 +322,18 @@ priv fn mark_roots(mut g: GcState, h: bbp.vm.eval_core.VmHeap, extra_roots: [bbp
     for rv in extra_roots { mark_val(mut g, rv) }
 }
 
+priv fn is_gc_ref(v: bbp.vm.value.Value) -> bool {
+    bbp.vm.value.is_object(v) || bbp.vm.value.is_string(v) || bbp.vm.value.is_bigint(v)
+}
+
 priv fn mark_props(mut g: GcState, props: [bbp.vm.eval_core.Prop]) {
-    for pr in props {
-        mark_val(mut g, pr.value)
-        mark_val(mut g, pr.getter)
-        mark_val(mut g, pr.setter)
+    for i in 0..props.len() {
+        let v = props[i].value
+        if is_gc_ref(v) { mark_val(mut g, v) }
+        let gt = props[i].getter
+        if !bbp.vm.value.is_hole(gt) { mark_val(mut g, gt) }
+        let st = props[i].setter
+        if !bbp.vm.value.is_hole(st) { mark_val(mut g, st) }
     }
 }
 
@@ -335,10 +342,14 @@ priv fn trace_obj(mut g: GcState, h: bbp.vm.eval_core.VmHeap, oid: u32) {
     if idx >= h.objs.len() { return }
     let obj = h.objs[idx]
     if obj.proto is .Some(p) { mark_obj(mut g, p) }
-    mark_val(mut g, obj.cell_val)
-    for ev in obj.elems { mark_val(mut g, ev) }
-    mark_props(mut g, obj.props)
-    mark_props(mut g, obj.priv_props)
+    if is_gc_ref(obj.cell_val) { mark_val(mut g, obj.cell_val) }
+    if !obj.elems.is_empty() {
+        for ev in obj.elems {
+            if is_gc_ref(ev) { mark_val(mut g, ev) }
+        }
+    }
+    if !obj.props.is_empty() { mark_props(mut g, obj.props) }
+    if !obj.priv_props.is_empty() { mark_props(mut g, obj.priv_props) }
     match obj.kind {
         .Closure => {
             let st = obj.captures_start
@@ -738,9 +749,9 @@ priv fn remap_handlers(g: GcState, mut hds: Vec<bbp.vm.eval_core.ExHandler>) {
 
 priv fn remap_props(g: GcState, mut props: Vec<bbp.vm.eval_core.Prop>) {
     for pr in mut props {
-        pr.value = remap_val(g, pr.value)
-        pr.getter = remap_val(g, pr.getter)
-        pr.setter = remap_val(g, pr.setter)
+        if is_gc_ref(pr.value) { pr.value = remap_val(g, pr.value) }
+        if !bbp.vm.value.is_hole(pr.getter) { pr.getter = remap_val(g, pr.getter) }
+        if !bbp.vm.value.is_hole(pr.setter) { pr.setter = remap_val(g, pr.setter) }
     }
 }
 
@@ -911,10 +922,18 @@ priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
             if h.objs[write].proto is .Some(p) {
                 h.objs[write].proto = .Some(remap_oid(g.obj_map, p))
             }
-            h.objs[write].cell_val = remap_val(g, h.objs[write].cell_val)
-            remap_vals(g, mut h.objs[write].elems)
-            remap_props(g, mut h.objs[write].props)
-            remap_props(g, mut h.objs[write].priv_props)
+            if is_gc_ref(h.objs[write].cell_val) {
+                h.objs[write].cell_val = remap_val(g, h.objs[write].cell_val)
+            }
+            if !h.objs[write].elems.is_empty() {
+                remap_vals(g, mut h.objs[write].elems)
+            }
+            if !h.objs[write].props.is_empty() {
+                remap_props(g, mut h.objs[write].props)
+            }
+            if !h.objs[write].priv_props.is_empty() {
+                remap_props(g, mut h.objs[write].priv_props)
+            }
             let fid = h.objs[write].func_id
             match h.objs[write].kind {
                 .MappedCell => h.objs[write].func_id = remap_oid(g.obj_map, fid)
@@ -939,8 +958,16 @@ priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
             write += 1
         }
     }
-    while h.objs.len() > write {
-        let _ = h.objs.pop() catch { std.NotFound { .. } => break }
+    if (n > 16384 && h.gc_min_objs <= 65536 && write * 3 < n) || (n > 65536 && write * 4 < n) {
+        let shrunk: Vec<bbp.vm.eval_core.Obj> = Vec.with_capacity(write)
+        for i in 0..write {
+            shrunk.push(std.mem.replace(mut h.objs[i], empty_obj()))
+        }
+        h.objs = move shrunk
+    } else {
+        while h.objs.len() > write {
+            let _ = h.objs.pop() catch { std.NotFound { .. } => break }
+        }
     }
 }
 
@@ -960,8 +987,17 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
             mw += 1
         }
     }
-    while h.map_entries.len() > mw {
-        let _ = h.map_entries.pop() catch { std.NotFound { .. } => break }
+    let old_mlen = h.map_entries.len()
+    if old_mlen > 4096 && mw * 4 < old_mlen {
+        let shrunk_m: Vec<Vec<(bbp.vm.value.Value, bbp.vm.value.Value)>> = Vec.with_capacity(mw)
+        for i in 0..mw {
+            shrunk_m.push(std.mem.replace(mut h.map_entries[i], []))
+        }
+        h.map_entries = move shrunk_m
+    } else {
+        while h.map_entries.len() > mw {
+            let _ = h.map_entries.pop() catch { std.NotFound { .. } => break }
+        }
     }
     h.map_indices.clear()
 
@@ -1020,8 +1056,17 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
             bfw += 1
         }
     }
-    while h.buffers.len() > bfw {
-        let _ = h.buffers.pop() catch { std.NotFound { .. } => break }
+    let old_bflen = h.buffers.len()
+    if old_bflen > 4096 && bfw * 4 < old_bflen {
+        let shrunk_b: Vec<Vec<u8>> = Vec.with_capacity(bfw)
+        for i in 0..bfw {
+            shrunk_b.push(std.mem.replace(mut h.buffers[i], []))
+        }
+        h.buffers = move shrunk_b
+    } else {
+        while h.buffers.len() > bfw {
+            let _ = h.buffers.pop() catch { std.NotFound { .. } => break }
+        }
     }
 
     // typed_arrays
@@ -1300,6 +1345,9 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     h.gc_collections += 1
     h.gc_reclaimed_objs += objs_reclaimed
     h.gc_reclaimed_units += units_reclaimed
+    if h.gc_min_objs <= 65536 && h.prop_ics.len() > 131072 {
+        h.prop_ics = []
+    }
     h.invalidate_prop_ics()
 
     GcStats {

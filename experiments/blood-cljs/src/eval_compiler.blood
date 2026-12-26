@@ -1054,6 +1054,7 @@ pub struct InteractiveCompiler {
     pub manifest: light_cljs.runtime_manifest.RuntimeManifest
     pub terse: light_cljs.terse.TerseRuntime
     source_counter: u64
+    retained_meta_overwrites: u64
 }
 
 pub fn InteractiveCompiler.new() -> InteractiveCompiler {
@@ -1074,6 +1075,7 @@ pub fn InteractiveCompiler.with_config(
     build_cfg: light_cljs.build_config.BuildConfiguration
 ) -> InteractiveCompiler {
     let state = light_cljs.analyzer.InteractiveState.new()
+    state.macro_host.set_record_deltas(false)
     let entries = build_cfg.entries_view()
     for i in 0..entries.len() {
         state.macro_host.set_config(entries[i].0, entries[i].1)
@@ -1118,6 +1120,7 @@ pub fn InteractiveCompiler.with_config(
         manifest: light_cljs.runtime_manifest.RuntimeManifest.empty()
         terse: light_cljs.terse.TerseRuntime.empty()
         source_counter: 1
+        retained_meta_overwrites: 0
     }
 }
 
@@ -1445,6 +1448,7 @@ pub fn InteractiveCompiler.adopt_program(mut c: InteractiveCompiler, prog: light
     c.hook_definitions = Map.new()
     c.hook_changes = []
     c.hook_dirty_all = true
+    c.retained_meta_overwrites = 0
     c.index_globals()
 }
 
@@ -1576,6 +1580,134 @@ priv fn clone_parser_nodes(src: [light_cljs.parser.Node]) -> Vec<light_cljs.pars
     let out: Vec<light_cljs.parser.Node> = Vec.with_capacity(src.len())
     for i in 0..src.len() { out.push(src[i].clone()) }
     out
+}
+
+priv fn clone_node_subtree(src: [light_cljs.parser.Node], id: light_cljs.parser.NodeId, mut dst: Vec<light_cljs.parser.Node>) -> light_cljs.parser.NodeId {
+    if id.index >= src.len() {
+        let nid = light_cljs.parser.NodeId { index: dst.len() }
+        dst.push(light_cljs.parser.Node { kind: .Nil, span: light_cljs.tokenizer.Span { start: 0, end: 0 } })
+        return nid
+    }
+    let node = src[id.index]
+    let kind: light_cljs.parser.NodeKind = match node.kind {
+        .Nil => .Nil
+        .Boolean(v) => .Boolean(v)
+        .Symbol => .Symbol
+        .Keyword { auto_resolve } => .Keyword { auto_resolve }
+        .Number(nk) => .Number(nk)
+        .String(sv) => .String(sv.clone())
+        .Regex => .Regex
+        .Character(c) => .Character(c)
+        .SymbolicValue(s) => .SymbolicValue(s)
+        .Collection { kind: ck, children } => {
+            let cs: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len())
+            for i in 0..children.len() {
+                cs.push(clone_node_subtree(src, children[i], mut dst))
+            }
+            .Collection { kind: ck, children: move cs }
+        }
+        .Prefix { kind: pk, form } => .Prefix { kind: pk, form: clone_node_subtree(src, form, mut dst) }
+        .Metadata { metadata, target } => {
+            let nm = clone_node_subtree(src, metadata, mut dst)
+            let nt = clone_node_subtree(src, target, mut dst)
+            .Metadata { metadata: nm, target: nt }
+        }
+        .Discard { form } => .Discard { form: clone_node_subtree(src, form, mut dst) }
+        .ReadEval { form } => .ReadEval { form: clone_node_subtree(src, form, mut dst) }
+        .Tagged { tag, form } => {
+            let nt = clone_node_subtree(src, tag, mut dst)
+            let nf = clone_node_subtree(src, form, mut dst)
+            .Tagged { tag: nt, form: nf }
+        }
+        .Conditional { splicing, branches } => .Conditional { splicing, branches: clone_node_subtree(src, branches, mut dst) }
+        .NamespacedMap { auto_resolve, namespace_span, map } => .NamespacedMap {
+            auto_resolve
+            namespace_span
+            map: clone_node_subtree(src, map, mut dst)
+        }
+        .Argument { rest, index } => {
+            let nidx: Option<light_cljs.parser.NodeId> = match index {
+                .Some(ix) => .Some(clone_node_subtree(src, ix, mut dst))
+                .None => .None
+            }
+            .Argument { rest, index: nidx }
+        }
+    }
+    let nid = light_cljs.parser.NodeId { index: dst.len() }
+    dst.push(light_cljs.parser.Node { kind: move kind, span: node.span })
+    nid
+}
+
+priv fn clone_subtree_syntax(src: [light_cljs.parser.Node], root: light_cljs.parser.NodeId) -> light_cljs.parser.SyntaxTree {
+    let nodes: Vec<light_cljs.parser.Node> = []
+    let new_root = clone_node_subtree(src, root, mut nodes)
+    light_cljs.parser.SyntaxTree { nodes: move nodes, roots: [new_root] }
+}
+
+priv fn mask_discards_for_single_form(source: str, nodes: [light_cljs.parser.Node]) -> str {
+    if !source.contains("#_") {
+        return source.clone()
+    }
+    let slen = source.len()
+    let min_s = slen
+    let max_e: u64 = 0
+    for i in 0..nodes.len() {
+        let sp = nodes[i].span
+        if sp.start <= sp.end && sp.end <= slen {
+            if sp.start < min_s { min_s = sp.start }
+            if sp.end > max_e { max_e = sp.end }
+        }
+    }
+    if min_s > max_e {
+        min_s = 0
+        max_e = 0
+    }
+    let bs: [u8] = source
+    let out: Vec<u8> = Vec.with_capacity(slen)
+    for b in bs { out.push(b) }
+    let i: u64 = 0
+    while i + 1 < out.len() {
+        if i + 1 < min_s || i >= max_e {
+            if out[i] == '#' && out[i + 1] == '_' {
+                out[i] = ' '
+                out[i + 1] = ' '
+                i += 2
+                continue
+            }
+        }
+        i += 1
+    }
+    if max_e > min_s && source[min_s..max_e].contains("#_") {
+        let tok = light_cljs.tokenizer.Tokenizer.new()
+        let sub = bs[min_s..max_e]
+        while tok.next(sub) is .Some(t) {
+            if t.kind == .Discard && t.span.end >= t.span.start + 2 && min_s + t.span.end <= out.len() {
+                out[min_s + t.span.start] = ' '
+                out[min_s + t.span.start + 1] = ' '
+            }
+        }
+    }
+    (try std.text.from_utf8(out)).ok() ?? source.clone()
+}
+
+priv fn InteractiveCompiler.compact_retained_metadata(mut c: InteractiveCompiler) {
+    let taken = std.mem.replace(mut c.program, .None)
+    if taken is .Some(p) {
+        let tmp = light_cljs.ir.Program.new()
+        tmp.exprs = std.mem.replace(mut p.exprs, [])
+        tmp.strings = std.mem.replace(mut p.strings, [])
+        tmp.named_literals = std.mem.replace(mut p.named_literals, [])
+        let memo: Map<u64, light_cljs.ir.ExprId> = Map.new()
+        for gi in 0..p.globals.len() {
+            if p.globals[gi].metadata is .Some(mid) {
+                p.globals[gi].metadata = .Some(clone_expr_data(tmp, mid, mut p, mut memo))
+            }
+        }
+        c.program = .Some(move p)
+        c.hook_dirty_all = true
+        c.hook_changes.clear()
+    }
+    c.retained_meta_overwrites = 0
 }
 
 priv fn clone_node_ids(src: [light_cljs.parser.NodeId]) -> Vec<light_cljs.parser.NodeId> {
@@ -2618,15 +2750,13 @@ pub fn InteractiveCompiler.analyze_form_io(
         let items = c.state.macro_host.macros.items_view()
         for i in 0..items.len() { let _ = macros_before.insert(items[i].clone()) }
     }
-    let single_tree = light_cljs.parser.SyntaxTree {
-        nodes: clone_parser_nodes(read.syntax.nodes.view_of())
-        roots: [read.root]
-    }
+    let single_tree = clone_subtree_syntax(read.syntax.nodes.view_of(), read.root)
+    let analyze_src = mask_discards_for_single_form(read.source_text, single_tree.nodes.view_of())
     c.state.macro_host.set_analyzing_site(0, c.ns_name.clone(), .Some(read.file_name.clone()))
     let ares = match try light_cljs.analyzer.analyze_interactive_step_io(
         mut c.state,
         read.file_name,
-        read.source_text,
+        analyze_src,
         single_tree,
         c.ns_name,
         c.aliases.view_of(),
@@ -2712,6 +2842,9 @@ pub fn InteractiveCompiler.analyze_form_io(
             if old.declared != ng.declared || old.unbound != ng.unbound || ng.metadata.is_some() {
                 let copy = clone_global(ng)
                 if ng.metadata is .Some(mid) {
+                    if old.metadata.is_some() {
+                        c.retained_meta_overwrites += 1
+                    }
                     copy.metadata = .Some(clone_expr_data(ares.program, mid, mut retained, mut memo))
                 } else {
                     copy.metadata = old.metadata
@@ -2732,6 +2865,9 @@ pub fn InteractiveCompiler.analyze_form_io(
         }
     }
     c.program = .Some(move retained)
+    if !c.in_file_load() && c.retained_meta_overwrites >= 64 {
+        c.compact_retained_metadata()
+    }
     c.index_globals()
     if !redeclared.is_empty() {
         let changed_ns: Set<str> = Set.new()
@@ -2825,6 +2961,9 @@ pub fn InteractiveCompiler.take_namespace_vars(
         let g = c.state.globals[gid.index]
         if !g.declared { continue }
         let p_meta: Option<light_cljs.ir.ExprId> = if gid.index < p.globals.len() { p.globals[gid.index].metadata } else { .None }
+        if p_meta.is_some() {
+            c.retained_meta_overwrites += 1
+        }
         let pm_opt: Option<Vec<light_cljs.ir.ProtocolMethod>> = if c.state.protocols.contains(gid) {
             match c.state.protocols.remove(gid) {
                 .Some(ms) => {
@@ -2858,6 +2997,9 @@ pub fn InteractiveCompiler.take_namespace_vars(
         c.state.globals[gid.index].define = false
         c.state.globals[gid.index].boolean_tag = false
         if gid.index < p.globals.len() {
+            if p.globals[gid.index].metadata.is_some() {
+                c.retained_meta_overwrites += 1
+            }
             p.globals[gid.index].declared = false
             p.globals[gid.index].unbound = true
             p.globals[gid.index].type_descriptor = false
@@ -2895,6 +3037,9 @@ pub fn InteractiveCompiler.commit_namespace_vars(
     let _ = saved
     for i in 0..deleted.len() {
         let _ = c.source_privates.remove("$ns_name/${deleted[i]}")
+    }
+    if !c.in_file_load() && c.retained_meta_overwrites >= 128 {
+        c.compact_retained_metadata()
     }
 }
 
@@ -2937,6 +3082,9 @@ pub fn InteractiveCompiler.restore_namespace_vars(
             c.state.globals[gid.index].boolean_tag = false
         }
         if gid.index < p.globals.len() {
+            if p.globals[gid.index].metadata.is_some() {
+                c.retained_meta_overwrites += 1
+            }
             p.globals[gid.index].declared = false
             p.globals[gid.index].unbound = true
             p.globals[gid.index].type_descriptor = false
@@ -2988,6 +3136,9 @@ pub fn InteractiveCompiler.restore_namespace_vars(
         }
     }
     c.program = .Some(move p)
+    if !c.in_file_load() && c.retained_meta_overwrites >= 64 {
+        c.compact_retained_metadata()
+    }
     let merged: Vec<light_cljs.ir.GlobalId> = []
     if c.namespace_globals.get_view(ns_name) is .Some(old_ids) {
         for i in 0..old_ids.len() {

@@ -249,6 +249,28 @@ pub struct EvalResult {
 }
 
 const NONE_OID: u32 = 0xffffffff
+const OWN_MASK_VALID: u64 = 0x80000000
+
+@overflow(wrap)
+priv fn prop_key_bit31(key: str) -> u32 {
+    let h: u64 = 14695981039346656037
+    let bs: [u8] = key
+    for b in bs {
+        h = (h ^ b.to_u64()) * 1099511628211
+    }
+    let one: u32 = 1
+    one << (h % 31).to_u32()
+}
+
+@overflow(wrap)
+priv fn prop_key_bit31_u16_ascii(units: [u16], start: u64, len: u64) -> u32 {
+    let h: u64 = 14695981039346656037
+    for i in 0..len {
+        h = (h ^ units[start + i].to_u8().to_u64()) * 1099511628211
+    }
+    let one: u32 = 1
+    one << (h % 31).to_u32()
+}
 
 @derive(Copy)
 pub struct PropIc {
@@ -263,6 +285,17 @@ pub struct PropIc {
     pub epoch: u32
     pub mode: u8
     pub arr_safe: u8
+    pub key_bit: u32
+    pub oid2: u32
+    pub oid_prop_len2: u32
+    pub holder2: u32
+    pub p_prop_len2: u32
+    pub gp_holder2: u32
+    pub gp_prop_len2: u32
+    pub prop_idx2: u32
+    pub prop_len2: u32
+    pub mode2: u8
+    pub arr_safe2: u8
 }
 
 priv fn empty_prop_ic() -> PropIc {
@@ -278,6 +311,57 @@ priv fn empty_prop_ic() -> PropIc {
         epoch: 0
         mode: 0
         arr_safe: 0
+        key_bit: 0
+        oid2: 0
+        oid_prop_len2: 0
+        holder2: NONE_OID
+        p_prop_len2: 0
+        gp_holder2: NONE_OID
+        gp_prop_len2: 0
+        prop_idx2: 0
+        prop_len2: 0
+        mode2: 0
+        arr_safe2: 0
+    }
+}
+
+priv fn make_prop_ic1(
+    oid: u32,
+    oid_prop_len: u32,
+    holder: u32,
+    p_prop_len: u32,
+    gp_holder: u32,
+    gp_prop_len: u32,
+    prop_idx: u32,
+    prop_len: u32,
+    epoch: u32,
+    mode: u8,
+    arr_safe: u8,
+    key_bit: u32
+) -> PropIc {
+    PropIc {
+        oid
+        oid_prop_len
+        holder
+        p_prop_len
+        gp_holder
+        gp_prop_len
+        prop_idx
+        prop_len
+        epoch
+        mode
+        arr_safe
+        key_bit
+        oid2: 0
+        oid_prop_len2: 0
+        holder2: NONE_OID
+        p_prop_len2: 0
+        gp_holder2: NONE_OID
+        gp_prop_len2: 0
+        prop_idx2: 0
+        prop_len2: 0
+        mode2: 0
+        arr_safe2: 0
     }
 }
 
@@ -400,6 +484,11 @@ pub fn make_prop(move key: str, sym: i64, value: bbp.vm.value.Value, attrs: Prop
 }
 
 priv fn new_obj_rec(kind: ObjKind, proto: Option<u32>) -> Obj {
+    let mask: u64 = if kind is .Plain || kind is .Closure || kind is .Builtin || kind is .BoundFn || kind is .Array {
+        OWN_MASK_VALID
+    } else {
+        0
+    }
     Obj {
         kind
         proto
@@ -412,12 +501,23 @@ priv fn new_obj_rec(kind: ObjKind, proto: Option<u32>) -> Obj {
         extensible: true
         frozen: false
         sealed: false
-        iter_idx: 0
+        iter_idx: mask
         elems: []
         props: []
         prop_idx: Map.new()
         priv_props: []
     }
+}
+
+priv fn Obj.recompute_own_mask(mut o: Obj) {
+    if (o.iter_idx & OWN_MASK_VALID) == 0 { return }
+    let m: u64 = OWN_MASK_VALID
+    for i in 0..o.props.len() {
+        if o.props[i].sym < 0 {
+            m = m | prop_key_bit31(o.props[i].key).to_u64()
+        }
+    }
+    o.iter_idx = m
 }
 
 pub fn Obj.rebuild_prop_idx(mut o: Obj) {
@@ -433,6 +533,9 @@ pub fn Obj.rebuild_prop_idx(mut o: Obj) {
 
 pub fn VmHeap.obj_push_prop(mut h: VmHeap, oid: u64, move p: Prop) {
     let idx = h.objs[oid].props.len()
+    if p.sym < 0 && (h.objs[oid].iter_idx & OWN_MASK_VALID) != 0 {
+        h.objs[oid].iter_idx = h.objs[oid].iter_idx | prop_key_bit31(p.key).to_u64()
+    }
     let k_opt: Option<str> = if p.sym < 0 && !h.objs[oid].prop_idx.is_empty() {
         .Some(p.key.clone())
     } else {
@@ -516,6 +619,29 @@ pub fn VmHeap.str_as_utf8(h: VmHeap, v: bbp.vm.value.Value) -> str {
     let sid = bbp.vm.value.sid(v).to_u64()
     if sid >= h.strings.len() { return "" }
     let e = h.strings[sid]
+    if e.len == 0 { return "" }
+    let all_ascii = for i in 0..e.len {
+        if h.units[e.start + i] >= 128 { break false }
+    } else { true }
+    if all_ascii {
+        if e.len <= 64 {
+            let buf: [u8; 64] = [0u8; 64]
+            for i in 0..e.len {
+                buf[i] = h.units[e.start + i].to_u8()
+            }
+            if (try std.text.from_utf8_slice(buf[0..e.len])) is .Ok(s) {
+                return move s
+            }
+        } else {
+            let b = std.bytes.Bytes.with_capacity(e.len)
+            for i in 0..e.len {
+                b.push_byte(h.units[e.start + i].to_u8())
+            }
+            if (try b.to_str()) is .Ok(s) {
+                return move s
+            }
+        }
+    }
     light_cljs.compiler_data.utf16_to_utf8_lossy(h.units[e.start..(e.start + e.len)])
 }
 
@@ -1087,6 +1213,7 @@ priv fn find_prop_chain_str_val(h: VmHeap, obj: bbp.vm.value.Value, key_val: bbp
     }
     let k0: u8 = if klen > 0 { h.units[start].to_u8() } else { 0u8 }
     let klast: u8 = if klen > 0 { h.units[start + klen - 1].to_u8() } else { 0u8 }
+    let kbit: u64 = prop_key_bit31_u16_ascii(h.units, start, klen).to_u64()
     let cur: Option<u32> = if bbp.vm.value.is_object(obj) {
         .Some(bbp.vm.value.id(obj))
     } else {
@@ -1097,6 +1224,11 @@ priv fn find_prop_chain_str_val(h: VmHeap, obj: bbp.vm.value.Value, key_val: bbp
         depth += 1
         let oid = cid.to_u64()
         if oid >= h.objs.len() { return .Some(.None) }
+        let mask = h.objs[oid].iter_idx
+        if (mask & OWN_MASK_VALID) != 0 && (mask & kbit) == 0 {
+            cur = h.objs[oid].proto
+            continue
+        }
         let ps = h.objs[oid].props.view_of()
         if !ps.is_empty() {
             if !h.objs[oid].prop_idx.is_empty() { return .None }
@@ -1528,6 +1660,9 @@ pub fn VmHeap.define_accessor_prop_flags(mut h: VmHeap, oid: u64, key: str, sym_
     if idx_opt is .Some(pi) {
         if !bbp.vm.value.is_hole(getter) { h.objs[oid].props[pi].getter = getter }
         if !bbp.vm.value.is_hole(setter) { h.objs[oid].props[pi].setter = setter }
+        if !bbp.vm.value.is_hole(getter) || !bbp.vm.value.is_hole(setter) {
+            h.objs[oid].props[pi].value = bbp.vm.value.js_undefined()
+        }
     } else {
         let p = make_prop(if sym_id >= 0 { "" } else { key.clone() }, sym_id, bbp.vm.value.js_undefined(), PropAttrs { writable: true, enumerable, configurable: true })
         p.getter = getter
@@ -1659,6 +1794,7 @@ pub fn VmHeap.delete_prop(mut h: VmHeap, obj: bbp.vm.value.Value, key: str) -> b
         if !h.objs[oid].prop_idx.is_empty() {
             h.objs[oid].rebuild_prop_idx()
         }
+        h.objs[oid].recompute_own_mask()
         h.invalidate_prop_ics()
     }
     true
@@ -1693,6 +1829,7 @@ pub fn VmHeap.delete_prop_sym(mut h: VmHeap, obj: bbp.vm.value.Value, sym_id: i6
         if !h.objs[oid].prop_idx.is_empty() {
             h.objs[oid].rebuild_prop_idx()
         }
+        h.objs[oid].recompute_own_mask()
         h.invalidate_prop_ics()
     }
     true
@@ -1978,8 +2115,7 @@ priv fn make_closure(mut h: VmHeap, code: bbp.vm.code.Code, fid: u64, caps: [bbp
         let ns = nf.name_start.to_u64()
         let nl = nf.name_len.to_u64()
         if nl > 0 && ns + nl <= code.units.len() {
-            let name_str = light_cljs.compiler_data.utf16_to_utf8_lossy(code.units[ns..(ns + nl)])
-            h.set_prop_own_flags(oid.to_u64(), "name", h.intern_str(name_str), false)
+            h.set_prop_own_flags(oid.to_u64(), "name", h.intern_u16(code.units[ns..(ns + nl)]), false)
         }
     }
     bbp.vm.value.object(oid.to_i64())
@@ -3552,7 +3688,7 @@ priv fn exec_cold_ins(
             h.objs[raw_id.to_u64()].frozen = true
             h.objs[raw_id.to_u64()].sealed = true
             h.objs[raw_id.to_u64()].extensible = false
-            h.objs[tpl_id.to_u64()].props.push(make_prop("raw", -1, bbp.vm.value.object(raw_id.to_i64()), PropAttrs { writable: false, enumerable: false, configurable: false }))
+            h.obj_push_prop(tpl_id.to_u64(), make_prop("raw", -1, bbp.vm.value.object(raw_id.to_i64()), PropAttrs { writable: false, enumerable: false, configurable: false }))
             h.objs[tpl_id.to_u64()].frozen = true
             h.objs[tpl_id.to_u64()].sealed = true
             h.objs[tpl_id.to_u64()].extensible = false
@@ -5195,14 +5331,32 @@ priv fn is_str_length_key(h: VmHeap, kv: bbp.vm.value.Value) -> bool {
 
 @overflow(wrap)
 priv fn record_prop_ic(mut h: VmHeap, pc: u64, ic: PropIc) {
+    let next_ic = ic
     if pc >= h.prop_ics.len() {
         let target = pc + 64
         h.prop_ics.reserve(target - h.prop_ics.len())
         while h.prop_ics.len() <= pc {
             h.prop_ics.push(empty_prop_ic())
         }
+    } else {
+        let prev = h.prop_ics[pc]
+        if prev.epoch == h.prop_ic_epoch && prev.mode != 0 {
+            let same = prev.mode == next_ic.mode && prev.holder == next_ic.holder && prev.prop_idx == next_ic.prop_idx && prev.oid == next_ic.oid
+            if !same {
+                next_ic.oid2 = prev.oid
+                next_ic.oid_prop_len2 = prev.oid_prop_len
+                next_ic.holder2 = prev.holder
+                next_ic.p_prop_len2 = prev.p_prop_len
+                next_ic.gp_holder2 = prev.gp_holder
+                next_ic.gp_prop_len2 = prev.gp_prop_len
+                next_ic.prop_idx2 = prev.prop_idx
+                next_ic.prop_len2 = prev.prop_len
+                next_ic.mode2 = prev.mode
+                next_ic.arr_safe2 = prev.arr_safe
+            }
+        }
     }
-    h.prop_ics[pc] = ic
+    h.prop_ics[pc] = next_ic
 }
 
 priv fn fast_get_named_ic_slow(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, oid: u64, cidx: u64) -> Option<bbp.vm.value.Value> {
@@ -5211,7 +5365,7 @@ priv fn fast_get_named_ic_slow(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, 
         let kv = h.consts[cidx]
         if is_str_length_key(h, kv) {
             if okind is .Array {
-                record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: 0, holder: oid.to_u32(), p_prop_len: 0, gp_holder: NONE_OID, gp_prop_len: 0, prop_idx: 0, prop_len: 0, epoch: h.prop_ic_epoch, mode: 3, arr_safe: 0 })
+                record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), 0, oid.to_u32(), 0, NONE_OID, 0, 0, 0, h.prop_ic_epoch, 3, 0, 0))
                 return .Some(bbp.vm.value.number(h.objs[oid].elems.len().to_f64()))
             }
             return .Some(bbp.vm.value.number(h.typed_arrays[h.objs[oid].func_id.to_u64()].length.to_f64()))
@@ -5223,12 +5377,13 @@ priv fn fast_get_named_ic_slow(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, 
             if cidx < h.const_keys.len() {
                 let ck = h.const_keys[cidx]
                 if !ck.is_empty() && !(ck.byte(0) >= '0' && ck.byte(0) <= '9') && no_own_prop(h, oid, ck) {
+                    let kbit = prop_key_bit31(ck)
                     let hoid = poid.to_u64()
                     if hoid < h.objs.len() {
                         if h.get_prop_own_idx(hoid, ck) is .Some(pi) {
                             if bbp.vm.value.is_hole(h.objs[hoid].props[pi].getter) {
                                 let val = h.objs[hoid].props[pi].value
-                                record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: h.objs[oid].props.len().to_u32(), holder: poid, p_prop_len: h.objs[hoid].props.len().to_u32(), gp_holder: NONE_OID, gp_prop_len: 0, prop_idx: pi.to_u32(), prop_len: h.objs[hoid].props.len().to_u32(), epoch: h.prop_ic_epoch, mode: 4, arr_safe: 1 })
+                                record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), h.objs[oid].props.len().to_u32(), poid, h.objs[hoid].props.len().to_u32(), NONE_OID, 0, pi.to_u32(), h.objs[hoid].props.len().to_u32(), h.prop_ic_epoch, 4, 1, kbit))
                                 return .Some(val)
                             }
                         } else if h.objs[hoid].proto is .Some(gpoid) {
@@ -5237,16 +5392,16 @@ priv fn fast_get_named_ic_slow(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, 
                                 if h.get_prop_own_idx(gpid, ck) is .Some(pi) {
                                     if bbp.vm.value.is_hole(h.objs[gpid].props[pi].getter) {
                                         let val = h.objs[gpid].props[pi].value
-                                        record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: h.objs[oid].props.len().to_u32(), holder: poid, p_prop_len: h.objs[hoid].props.len().to_u32(), gp_holder: gpoid, gp_prop_len: h.objs[gpid].props.len().to_u32(), prop_idx: pi.to_u32(), prop_len: 0, epoch: h.prop_ic_epoch, mode: 5, arr_safe: 1 })
+                                        record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), h.objs[oid].props.len().to_u32(), poid, h.objs[hoid].props.len().to_u32(), gpoid, h.objs[gpid].props.len().to_u32(), pi.to_u32(), 0, h.prop_ic_epoch, 5, 1, kbit))
                                         return .Some(val)
                                     }
                                 } else if h.objs[gpid].proto.is_none() {
-                                    record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: h.objs[oid].props.len().to_u32(), holder: poid, p_prop_len: h.objs[hoid].props.len().to_u32(), gp_holder: gpoid, gp_prop_len: h.objs[gpid].props.len().to_u32(), prop_idx: 0, prop_len: 0, epoch: h.prop_ic_epoch, mode: 6, arr_safe: 1 })
+                                    record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), h.objs[oid].props.len().to_u32(), poid, h.objs[hoid].props.len().to_u32(), gpoid, h.objs[gpid].props.len().to_u32(), 0, 0, h.prop_ic_epoch, 6, 1, kbit))
                                     return .Some(bbp.vm.value.js_undefined())
                                 }
                             }
                         } else {
-                            record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: h.objs[oid].props.len().to_u32(), holder: poid, p_prop_len: h.objs[hoid].props.len().to_u32(), gp_holder: NONE_OID, gp_prop_len: 0, prop_idx: 0, prop_len: 0, epoch: h.prop_ic_epoch, mode: 6, arr_safe: 1 })
+                            record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), h.objs[oid].props.len().to_u32(), poid, h.objs[hoid].props.len().to_u32(), NONE_OID, 0, 0, 0, h.prop_ic_epoch, 6, 1, kbit))
                             return .Some(bbp.vm.value.js_undefined())
                         }
                     }
@@ -5261,6 +5416,7 @@ priv fn fast_get_named_ic_slow(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, 
         if cidx < h.const_keys.len() {
             let ck = h.const_keys[cidx]
             if !ck.is_empty() {
+                let kbit = prop_key_bit31(ck)
                 let is_arr_safe: u8 = if ck != "length" && !(ck.byte(0) >= '0' && ck.byte(0) <= '9') { 1 } else { 0 }
                 let can_proto_ic = okind is .Plain || okind is .Closure || okind is .Builtin || okind is .BoundFn
                 match find_prop_chain(h, obj, ck, -1) {
@@ -5274,16 +5430,16 @@ priv fn fast_get_named_ic_slow(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, 
                                     && h.prop_ics[pc].oid.to_u64() != oid
                                     && (okind is .Plain)
                                 if promote_poly {
-                                    record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: 0, holder: oid.to_u32(), p_prop_len: 0, gp_holder: NONE_OID, gp_prop_len: 0, prop_idx: pi.to_u32(), prop_len: h.objs[oid].props.len().to_u32(), epoch: h.prop_ic_epoch, mode: 2, arr_safe: is_arr_safe })
+                                    record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), 0, oid.to_u32(), 0, NONE_OID, 0, pi.to_u32(), h.objs[oid].props.len().to_u32(), h.prop_ic_epoch, 2, is_arr_safe, kbit))
                                 } else {
-                                    record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: 0, holder: oid.to_u32(), p_prop_len: 0, gp_holder: NONE_OID, gp_prop_len: 0, prop_idx: pi.to_u32(), prop_len: h.objs[oid].props.len().to_u32(), epoch: h.prop_ic_epoch, mode: 1, arr_safe: is_arr_safe })
+                                    record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), 0, oid.to_u32(), 0, NONE_OID, 0, pi.to_u32(), h.objs[oid].props.len().to_u32(), h.prop_ic_epoch, 1, is_arr_safe, kbit))
                                 }
                             } else if can_proto_ic && (h.objs[oid].proto is .Some(poid)) {
                                 let hoid = poid.to_u64()
                                 if hoid == foid {
-                                    record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: h.objs[oid].props.len().to_u32(), holder: poid, p_prop_len: h.objs[hoid].props.len().to_u32(), gp_holder: NONE_OID, gp_prop_len: 0, prop_idx: pi.to_u32(), prop_len: h.objs[hoid].props.len().to_u32(), epoch: h.prop_ic_epoch, mode: 4, arr_safe: is_arr_safe })
+                                    record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), h.objs[oid].props.len().to_u32(), poid, h.objs[hoid].props.len().to_u32(), NONE_OID, 0, pi.to_u32(), h.objs[hoid].props.len().to_u32(), h.prop_ic_epoch, 4, is_arr_safe, kbit))
                                 } else if hoid < h.objs.len() && (h.objs[hoid].proto is .Some(gpoid)) && gpoid.to_u64() == foid {
-                                    record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: h.objs[oid].props.len().to_u32(), holder: poid, p_prop_len: h.objs[hoid].props.len().to_u32(), gp_holder: gpoid, gp_prop_len: h.objs[foid].props.len().to_u32(), prop_idx: pi.to_u32(), prop_len: 0, epoch: h.prop_ic_epoch, mode: 5, arr_safe: is_arr_safe })
+                                    record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), h.objs[oid].props.len().to_u32(), poid, h.objs[hoid].props.len().to_u32(), gpoid, h.objs[foid].props.len().to_u32(), pi.to_u32(), 0, h.prop_ic_epoch, 5, is_arr_safe, kbit))
                                 }
                             }
                             return .Some(val)
@@ -5293,19 +5449,19 @@ priv fn fast_get_named_ic_slow(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, 
                         if can_proto_ic {
                             match h.objs[oid].proto {
                                 .None => {
-                                    record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: h.objs[oid].props.len().to_u32(), holder: NONE_OID, p_prop_len: 0, gp_holder: NONE_OID, gp_prop_len: 0, prop_idx: 0, prop_len: 0, epoch: h.prop_ic_epoch, mode: 6, arr_safe: is_arr_safe })
+                                    record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), h.objs[oid].props.len().to_u32(), NONE_OID, 0, NONE_OID, 0, 0, 0, h.prop_ic_epoch, 6, is_arr_safe, kbit))
                                 }
                                 .Some(poid) => {
                                     let hoid = poid.to_u64()
                                     if hoid < h.objs.len() {
                                         match h.objs[hoid].proto {
                                             .None => {
-                                                record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: h.objs[oid].props.len().to_u32(), holder: poid, p_prop_len: h.objs[hoid].props.len().to_u32(), gp_holder: NONE_OID, gp_prop_len: 0, prop_idx: 0, prop_len: 0, epoch: h.prop_ic_epoch, mode: 6, arr_safe: is_arr_safe })
+                                                record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), h.objs[oid].props.len().to_u32(), poid, h.objs[hoid].props.len().to_u32(), NONE_OID, 0, 0, 0, h.prop_ic_epoch, 6, is_arr_safe, kbit))
                                             }
                                             .Some(gpoid) => {
                                                 let gpid = gpoid.to_u64()
                                                 if gpid < h.objs.len() && h.objs[gpid].proto.is_none() {
-                                                    record_prop_ic(mut h, pc, PropIc { oid: oid.to_u32(), oid_prop_len: h.objs[oid].props.len().to_u32(), holder: poid, p_prop_len: h.objs[hoid].props.len().to_u32(), gp_holder: gpoid, gp_prop_len: h.objs[gpid].props.len().to_u32(), prop_idx: 0, prop_len: 0, epoch: h.prop_ic_epoch, mode: 6, arr_safe: is_arr_safe })
+                                                    record_prop_ic(mut h, pc, make_prop_ic1(oid.to_u32(), h.objs[oid].props.len().to_u32(), poid, h.objs[hoid].props.len().to_u32(), gpoid, h.objs[gpid].props.len().to_u32(), 0, 0, h.prop_ic_epoch, 6, is_arr_safe, kbit))
                                                 }
                                             }
                                         }
@@ -5322,6 +5478,96 @@ priv fn fast_get_named_ic_slow(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, 
     .None
 }
 
+priv fn try_prop_ic_slot2(h: VmHeap, oid: u64, cidx: u64, ic: PropIc) -> Option<bbp.vm.value.Value> {
+    let mode = ic.mode2
+    if mode == 1 {
+        if oid == ic.oid2.to_u64() && h.objs[oid].props.len().to_u32() == ic.prop_len2 {
+            return .Some(h.objs[oid].props[ic.prop_idx2.to_u64()].value)
+        }
+    } else if mode == 3 {
+        if h.objs[oid].kind is .Array {
+            return .Some(bbp.vm.value.number(h.objs[oid].elems.len().to_f64()))
+        }
+    } else if mode == 2 {
+        let pi = ic.prop_idx2.to_u64()
+        if (h.objs[oid].kind is .Plain) && pi < h.objs[oid].props.len() && cidx < h.const_keys.len() {
+            if h.objs[oid].props[pi].sym < 0 && h.objs[oid].props[pi].key == h.const_keys[cidx] && bbp.vm.value.is_hole(h.objs[oid].props[pi].getter) {
+                return .Some(h.objs[oid].props[pi].value)
+            }
+        }
+    } else if mode == 4 {
+        let okind = h.objs[oid].kind
+        if (okind is .Plain || okind is .Closure || okind is .Builtin || okind is .BoundFn || (okind is .Array && ic.arr_safe2 != 0))
+            && (h.objs[oid].proto is .Some(poid)) && poid == ic.holder2 {
+            let hoid = ic.holder2.to_u64()
+            if hoid < h.objs.len() && h.objs[hoid].props.len().to_u32() == ic.prop_len2 {
+                let mask = h.objs[oid].iter_idx
+                let own_ok = h.objs[oid].props.is_empty()
+                    || ((mask & OWN_MASK_VALID) != 0 && (mask & ic.key_bit.to_u64()) == 0)
+                    || (oid == ic.oid2.to_u64() && h.objs[oid].props.len().to_u32() == ic.oid_prop_len2)
+                    || (cidx < h.const_keys.len() && no_own_prop(h, oid, h.const_keys[cidx]))
+                if own_ok {
+                    return .Some(h.objs[hoid].props[ic.prop_idx2.to_u64()].value)
+                }
+            }
+        }
+    } else if mode == 5 {
+        let okind = h.objs[oid].kind
+        if (okind is .Plain || okind is .Closure || okind is .Builtin || okind is .BoundFn || (okind is .Array && ic.arr_safe2 != 0))
+            && (h.objs[oid].proto is .Some(poid)) && poid == ic.holder2 {
+            let hoid = ic.holder2.to_u64()
+            if hoid < h.objs.len() && h.objs[hoid].props.len().to_u32() == ic.p_prop_len2
+                && (h.objs[hoid].proto is .Some(gpoid)) && gpoid == ic.gp_holder2 {
+                let gpid = ic.gp_holder2.to_u64()
+                if gpid < h.objs.len() && h.objs[gpid].props.len().to_u32() == ic.gp_prop_len2 {
+                    let mask = h.objs[oid].iter_idx
+                    let own_ok = h.objs[oid].props.is_empty()
+                        || ((mask & OWN_MASK_VALID) != 0 && (mask & ic.key_bit.to_u64()) == 0)
+                        || (oid == ic.oid2.to_u64() && h.objs[oid].props.len().to_u32() == ic.oid_prop_len2)
+                        || (cidx < h.const_keys.len() && no_own_prop(h, oid, h.const_keys[cidx]))
+                    if own_ok {
+                        return .Some(h.objs[gpid].props[ic.prop_idx2.to_u64()].value)
+                    }
+                }
+            }
+        }
+    } else if mode == 6 {
+        let okind = h.objs[oid].kind
+        if okind is .Plain || okind is .Closure || okind is .Builtin || okind is .BoundFn || (okind is .Array && ic.arr_safe2 != 0) {
+            let chain_ok = if ic.holder2 == NONE_OID {
+                h.objs[oid].proto.is_none()
+            } else if h.objs[oid].proto is .Some(poid) && poid == ic.holder2 {
+                let hoid = ic.holder2.to_u64()
+                if hoid < h.objs.len() && h.objs[hoid].props.len().to_u32() == ic.p_prop_len2 {
+                    if ic.gp_holder2 == NONE_OID {
+                        h.objs[hoid].proto.is_none()
+                    } else if h.objs[hoid].proto is .Some(gpoid) && gpoid == ic.gp_holder2 {
+                        let gpid = ic.gp_holder2.to_u64()
+                        gpid < h.objs.len() && h.objs[gpid].props.len().to_u32() == ic.gp_prop_len2 && h.objs[gpid].proto.is_none()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if chain_ok {
+                let mask = h.objs[oid].iter_idx
+                let own_ok = h.objs[oid].props.is_empty()
+                    || ((mask & OWN_MASK_VALID) != 0 && (mask & ic.key_bit.to_u64()) == 0)
+                    || (oid == ic.oid2.to_u64() && h.objs[oid].props.len().to_u32() == ic.oid_prop_len2)
+                    || (cidx < h.const_keys.len() && no_own_prop(h, oid, h.const_keys[cidx]))
+                if own_ok {
+                    return .Some(bbp.vm.value.js_undefined())
+                }
+            }
+        }
+    }
+    .None
+}
+
 priv fn fast_get_named_ic(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, cidx: u64) -> Option<bbp.vm.value.Value> {
     if !bbp.vm.value.is_object(obj) { return .None }
     let oid = bbp.vm.value.id(obj).to_u64()
@@ -5329,28 +5575,31 @@ priv fn fast_get_named_ic(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, cidx:
     if pc < h.prop_ics.len() {
         let ic = h.prop_ics[pc]
         if ic.epoch == h.prop_ic_epoch && ic.mode != 0 {
-            if ic.mode == 1 {
+            let mode = ic.mode
+            if mode == 1 {
                 if oid == ic.oid.to_u64() && h.objs[oid].props.len().to_u32() == ic.prop_len {
                     return .Some(h.objs[oid].props[ic.prop_idx.to_u64()].value)
                 }
-            } else if ic.mode == 3 {
+            } else if mode == 3 {
                 if h.objs[oid].kind is .Array {
                     return .Some(bbp.vm.value.number(h.objs[oid].elems.len().to_f64()))
                 }
-            } else if ic.mode == 2 {
+            } else if mode == 2 {
                 let pi = ic.prop_idx.to_u64()
                 if (h.objs[oid].kind is .Plain) && pi < h.objs[oid].props.len() && cidx < h.const_keys.len() {
                     if h.objs[oid].props[pi].sym < 0 && h.objs[oid].props[pi].key == h.const_keys[cidx] && bbp.vm.value.is_hole(h.objs[oid].props[pi].getter) {
                         return .Some(h.objs[oid].props[pi].value)
                     }
                 }
-            } else if ic.mode == 4 {
+            } else if mode == 4 {
                 let okind = h.objs[oid].kind
                 if (okind is .Plain || okind is .Closure || okind is .Builtin || okind is .BoundFn || (okind is .Array && ic.arr_safe != 0))
                     && (h.objs[oid].proto is .Some(poid)) && poid == ic.holder {
                     let hoid = ic.holder.to_u64()
                     if hoid < h.objs.len() && h.objs[hoid].props.len().to_u32() == ic.prop_len {
+                        let mask = h.objs[oid].iter_idx
                         let own_ok = h.objs[oid].props.is_empty()
+                            || ((mask & OWN_MASK_VALID) != 0 && (mask & ic.key_bit.to_u64()) == 0)
                             || (oid == ic.oid.to_u64() && h.objs[oid].props.len().to_u32() == ic.oid_prop_len)
                             || (cidx < h.const_keys.len() && no_own_prop(h, oid, h.const_keys[cidx]))
                         if own_ok {
@@ -5358,7 +5607,7 @@ priv fn fast_get_named_ic(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, cidx:
                         }
                     }
                 }
-            } else if ic.mode == 5 {
+            } else if mode == 5 {
                 let okind = h.objs[oid].kind
                 if (okind is .Plain || okind is .Closure || okind is .Builtin || okind is .BoundFn || (okind is .Array && ic.arr_safe != 0))
                     && (h.objs[oid].proto is .Some(poid)) && poid == ic.holder {
@@ -5367,7 +5616,9 @@ priv fn fast_get_named_ic(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, cidx:
                         && (h.objs[hoid].proto is .Some(gpoid)) && gpoid == ic.gp_holder {
                         let gpid = ic.gp_holder.to_u64()
                         if gpid < h.objs.len() && h.objs[gpid].props.len().to_u32() == ic.gp_prop_len {
+                            let mask = h.objs[oid].iter_idx
                             let own_ok = h.objs[oid].props.is_empty()
+                                || ((mask & OWN_MASK_VALID) != 0 && (mask & ic.key_bit.to_u64()) == 0)
                                 || (oid == ic.oid.to_u64() && h.objs[oid].props.len().to_u32() == ic.oid_prop_len)
                                 || (cidx < h.const_keys.len() && no_own_prop(h, oid, h.const_keys[cidx]))
                             if own_ok {
@@ -5376,7 +5627,7 @@ priv fn fast_get_named_ic(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, cidx:
                         }
                     }
                 }
-            } else if ic.mode == 6 {
+            } else if mode == 6 {
                 let okind = h.objs[oid].kind
                 if okind is .Plain || okind is .Closure || okind is .Builtin || okind is .BoundFn || (okind is .Array && ic.arr_safe != 0) {
                     let chain_ok = if ic.holder == NONE_OID {
@@ -5399,13 +5650,20 @@ priv fn fast_get_named_ic(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, cidx:
                         false
                     }
                     if chain_ok {
+                        let mask = h.objs[oid].iter_idx
                         let own_ok = h.objs[oid].props.is_empty()
+                            || ((mask & OWN_MASK_VALID) != 0 && (mask & ic.key_bit.to_u64()) == 0)
                             || (oid == ic.oid.to_u64() && h.objs[oid].props.len().to_u32() == ic.oid_prop_len)
                             || (cidx < h.const_keys.len() && no_own_prop(h, oid, h.const_keys[cidx]))
                         if own_ok {
                             return .Some(bbp.vm.value.js_undefined())
                         }
                     }
+                }
+            }
+            if ic.mode2 != 0 {
+                if try_prop_ic_slot2(h, oid, cidx, ic) is .Some(v2) {
+                    return .Some(v2)
                 }
             }
         }
@@ -5702,6 +5960,7 @@ priv fn run_until_depth_inner(
     jit_yield: bool
 ) -> Option<EvalResult> needs { HostStringBridge } {
     let next_check: i64 = 0
+    let next_gc: i64 = ((h.steps >> 12) + 1) << 12
     let cached_flen: u64 = 0
     let top: u64 = 0
     let fid: u64 = 0
@@ -5726,15 +5985,15 @@ priv fn run_until_depth_inner(
             if h.steps >= step_limit {
                 return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InstructionLimit, steps: h.steps })
             }
-            if stop_depth == 0 && (h.steps & 4095) == 0 && h.gc_inhibit == 0 {
-                let _ = bbp.vm.reclaim.maybe_collect(mut h)
+            if stop_depth == 0 && h.steps >= next_gc {
+                if h.gc_inhibit == 0 {
+                    let _ = bbp.vm.reclaim.maybe_collect(mut h)
+                }
+                next_gc = h.steps + 4096
             }
             let nc = step_limit
             if h.slice_limit > 0 && h.slice_limit < nc { nc = h.slice_limit }
-            if stop_depth == 0 {
-                let ngc = ((h.steps >> 12) + 1) << 12
-                if ngc < nc { nc = ngc }
-            }
+            if stop_depth == 0 && next_gc < nc { nc = next_gc }
             next_check = nc
         }
         h.steps += 1
@@ -5863,6 +6122,21 @@ priv fn run_until_depth_inner(
                         continue
                     }
                 }
+                if op == 41 {
+                    if a.word == b.word {
+                        let eq = if bbp.vm.value.is_number(a) { !bbp.vm.value.num(a).is_nan() } else { true }
+                        h.operands.push(bbp.vm.value.boolean(eq))
+                        continue
+                    }
+                    if bbp.vm.value.is_null(a) || bbp.vm.value.is_undefined(a) {
+                        h.operands.push(bbp.vm.value.boolean(bbp.vm.value.is_null(b) || bbp.vm.value.is_undefined(b)))
+                        continue
+                    }
+                    if bbp.vm.value.is_null(b) || bbp.vm.value.is_undefined(b) {
+                        h.operands.push(bbp.vm.value.boolean(false))
+                        continue
+                    }
+                }
                 h.threw = false
                 let r = exec_binary(mut h, op, a, b)
                 if h.threw {
@@ -5947,7 +6221,7 @@ priv fn run_until_depth_inner(
             }
             .Return => {
                 let v = pop_op(mut h)
-                if h.handlers.is_empty() && !h.frames[top].constructing && h.frames.len() > stop_depth + 1 {
+                if (h.handlers.is_empty() || h.handlers[h.handlers.len() - 1].frame < top) && !h.frames[top].constructing && h.frames.len() > stop_depth + 1 {
                     let frame = h.frames.pop() catch { std.NotFound { .. } => return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps }) }
                     h.operands.truncate(frame.operand_base)
                     h.locals.truncate(frame.local_base)
@@ -6211,26 +6485,38 @@ priv fn run_until_depth_inner(
             }
             .Global => h.operands.push(bbp.vm.value.object(h.global_id.to_i64()))
             .GetGlobal { k, throws } => {
+                let gid = h.global_id.to_u64()
+                if pc < h.prop_ics.len() {
+                    let ic = h.prop_ics[pc]
+                    if ic.epoch == h.prop_ic_epoch && ic.mode == 1 && ic.oid == h.global_id && h.objs[gid].props.len().to_u32() == ic.prop_len {
+                        h.operands.push(h.objs[gid].props[ic.prop_idx.to_u64()].value)
+                        continue
+                    }
+                }
                 let cidx = cbase + k.to_u64()
                 let gv = bbp.vm.value.object(h.global_id.to_i64())
                 if cidx >= h.const_keys.len() || h.const_keys[cidx].is_empty() {
                     h.ensure_const_key(cidx)
                 }
-                if cidx < h.const_keys.len() && !h.const_keys[cidx].is_empty() {
-                    let key = h.const_keys[cidx]
-                    if throws && !h.has_prop(gv, key) {
-                        let err = h.make_error_obj(h.ref_err_proto, "ReferenceError", "$key is not defined")
-                        if raise_val(mut h, err, stop_depth) is .Some(res) { return .Some(res) }
-                    } else {
-                        h.operands.push(h.get_prop(gv, key))
-                    }
+                let key = if cidx < h.const_keys.len() && !h.const_keys[cidx].is_empty() {
+                    h.const_keys[cidx].clone()
                 } else {
-                    let key = to_str_utf8(h, h.consts[cidx])
-                    if throws && !h.has_prop(gv, key) {
-                        let err = h.make_error_obj(h.ref_err_proto, "ReferenceError", "$key is not defined")
-                        if raise_val(mut h, err, stop_depth) is .Some(res) { return .Some(res) }
-                    } else {
-                        h.operands.push(h.get_prop(gv, key))
+                    to_str_utf8(h, h.consts[cidx])
+                }
+                match find_prop_chain(h, gv, key, -1) {
+                    .Some((foid, pi)) => {
+                        if foid == gid && bbp.vm.value.is_hole(h.objs[gid].props[pi].getter) {
+                            record_prop_ic(mut h, pc, make_prop_ic1(h.global_id, 0, h.global_id, 0, NONE_OID, 0, pi.to_u32(), h.objs[gid].props.len().to_u32(), h.prop_ic_epoch, 1, 0, 0))
+                        }
+                        h.operands.push(h.objs[foid].props[pi].value)
+                    }
+                    .None => {
+                        if throws {
+                            let err = h.make_error_obj(h.ref_err_proto, "ReferenceError", "$key is not defined")
+                            if raise_val(mut h, err, stop_depth) is .Some(res) { return .Some(res) }
+                        } else {
+                            h.operands.push(bbp.vm.value.js_undefined())
+                        }
                     }
                 }
             }
