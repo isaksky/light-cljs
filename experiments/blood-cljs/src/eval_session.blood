@@ -337,6 +337,7 @@ priv fn boot_base_eval_vm() -> Result<bbp.vm.eval_core.SessionVm, light_cljs.eva
     let init_b = std.bytes.Bytes.new()
     init_b.push_str(r"if (!globalThis.__lightApplicationRoots$LKEY) globalThis.__lightApplicationRoots$LKEY = Object.create(null); ")
     init_b.push_str(r"const rt = globalThis.__lightRt; const c = rt.core; ")
+    init_b.push_str(r"c.printFn = (s) => globalThis.__lightHostWriteOut(s); c.printErrFn = (s) => globalThis.__lightHostWriteErr(s); ")
     init_b.push_str(r"c.printReadably = true; c.printNewline = true; c.printLength = null; c.printLevel = null; ")
     init_b.push_str(r"c.printNamespaceMaps = false; c.printMeta = false; c.printDup = false; c.flushOnNewline = true; ")
     init_b.push_str(r"c.assertions = true; c.commandLineArgs = rt.listFromArray([]); ")
@@ -371,35 +372,52 @@ priv fn boot_base_eval_vm() -> Result<bbp.vm.eval_core.SessionVm, light_cljs.eva
     .Ok(move vm)
 }
 
+priv fn is_default_vm_opts(opts: EvalOptions) -> bool {
+    let p = opts.print
+    p.readably
+        && p.newline
+        && p.length.is_none()
+        && p.level.is_none()
+        && !p.namespace_maps
+        && !p.meta
+        && !p.dup
+        && p.flush_on_newline
+        && opts.assertions
+        && opts.arguments.is_empty()
+        && opts.ns_name == "cljs.user"
+}
+
 priv fn finalize_eval_session(
     move vm: bbp.vm.eval_core.SessionVm
     move opts: EvalOptions
     identity: u64
 ) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> {
     vm.install_repl_io()
-    let p = opts.print
-    let args_js = js_str_array(opts.arguments.view_of())
-    let ns_lit = js_str(opts.ns_name)
-    let cfg_b = std.bytes.Bytes.new()
-    cfg_b.push_str(r"(() => { const rt = globalThis.__lightRt; const c = rt.core; ")
-    cfg_b.push_str(r"c.printFn = globalThis.__lightHostWriteOut; ")
-    cfg_b.push_str(r"c.printErrFn = globalThis.__lightHostWriteErr; ")
-    cfg_b.push_str("c.printReadably = ${bool_js(p.readably)}; ")
-    cfg_b.push_str("c.printNewline = ${bool_js(p.newline)}; ")
-    cfg_b.push_str("c.printLength = ${opt_u64_js(p.length)}; ")
-    cfg_b.push_str("c.printLevel = ${opt_u64_js(p.level)}; ")
-    cfg_b.push_str("c.printNamespaceMaps = ${bool_js(p.namespace_maps)}; ")
-    cfg_b.push_str("c.printMeta = ${bool_js(p.meta)}; ")
-    cfg_b.push_str("c.printDup = ${bool_js(p.dup)}; ")
-    cfg_b.push_str("c.flushOnNewline = ${bool_js(p.flush_on_newline)}; ")
-    cfg_b.push_str("c.assertions = ${bool_js(opts.assertions)}; ")
-    cfg_b.push_str("c.commandLineArgs = rt.listFromArray($args_js); ")
-    cfg_b.push_str("c.currentNs = c.createNs(rt.symbol(null, $ns_lit)); ")
-    cfg_b.push_str("return null; })();")
-    let cfg_js = cfg_b.to_str() ?? "null;"
-    let r1 = vm.eval_script(cfg_js, FORM_STEP_LIMIT)
-    if r1.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(vm, r1)))
+    if !is_default_vm_opts(opts) {
+        let p = opts.print
+        let args_js = js_str_array(opts.arguments.view_of())
+        let ns_lit = js_str(opts.ns_name)
+        let cfg_b = std.bytes.Bytes.new()
+        cfg_b.push_str(r"(() => { const rt = globalThis.__lightRt; const c = rt.core; ")
+        cfg_b.push_str(r"c.printFn = globalThis.__lightHostWriteOut; ")
+        cfg_b.push_str(r"c.printErrFn = globalThis.__lightHostWriteErr; ")
+        cfg_b.push_str("c.printReadably = ${bool_js(p.readably)}; ")
+        cfg_b.push_str("c.printNewline = ${bool_js(p.newline)}; ")
+        cfg_b.push_str("c.printLength = ${opt_u64_js(p.length)}; ")
+        cfg_b.push_str("c.printLevel = ${opt_u64_js(p.level)}; ")
+        cfg_b.push_str("c.printNamespaceMaps = ${bool_js(p.namespace_maps)}; ")
+        cfg_b.push_str("c.printMeta = ${bool_js(p.meta)}; ")
+        cfg_b.push_str("c.printDup = ${bool_js(p.dup)}; ")
+        cfg_b.push_str("c.flushOnNewline = ${bool_js(p.flush_on_newline)}; ")
+        cfg_b.push_str("c.assertions = ${bool_js(opts.assertions)}; ")
+        cfg_b.push_str("c.commandLineArgs = rt.listFromArray($args_js); ")
+        cfg_b.push_str("c.currentNs = c.createNs(rt.symbol(null, $ns_lit)); ")
+        cfg_b.push_str("return null; })();")
+        let cfg_js = cfg_b.to_str() ?? "null;"
+        let r1 = vm.eval_script(cfg_js, FORM_STEP_LIMIT)
+        if r1.status != .Returned {
+            return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(vm, r1)))
+        }
     }
     let sopts = light_cljs.dev_session.DevSessionOptions {
         ns_name: opts.ns_name.clone()
@@ -535,16 +553,16 @@ pub fn EvalSession.from_bbps_bytes(
 
 priv fn load_or_build_eval_snapshot() -> Result<EvalRuntimeSnapshot, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("es-v1", rt_src, "eval-base-v1")
-    if bbp.vm.runtime_cache.load_cached_image("es-v1", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("es-v2", rt_src, "eval-base-v2")
+    if bbp.vm.runtime_cache.load_cached_image("es-v2", key) is .Some(bytes) {
         let ctrl = bbp.vm.snapshot.SnapControl.default()
-        if bbp.vm.service_image.decode(bytes, mut ctrl) is .Some(snap) {
+        if bbp.vm.service_image.decode_lazy(bytes, mut ctrl) is .Some(snap) {
             return .Ok(EvalRuntimeSnapshot { snap: move snap })
         }
     }
     let base = EvalSession.capture_base_snapshot()?
     let img = bbp.vm.service_image.encode(base.snap)
-    let _ = bbp.vm.runtime_cache.save_cached_image("es-v1", key, img)
+    let _ = bbp.vm.runtime_cache.save_cached_image("es-v2", key, img)
     .Ok(move base)
 }
 
@@ -553,20 +571,33 @@ pub fn EvalSession.new_cached_with_id(
     identity: u64
 ) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("es-v1", rt_src, "eval-base-v1")
-    if bbp.vm.runtime_cache.load_cached_image("es-v1", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("es-v2", rt_src, "eval-base-v2")
+    let sess = if bbp.vm.runtime_cache.load_cached_image("es-v2", key) is .Some(bytes) {
         let opts_try = opts.clone_options()
-        if EvalSession.from_bbps_bytes(bytes, move opts_try, identity) is .Ok(s) {
-            return .Ok(move s)
+        match EvalSession.from_bbps_bytes(bytes, move opts_try, identity) {
+            .Ok(s) => move s
+            .Err(_) => {
+                let vm = boot_base_eval_vm()?
+                finalize_eval_session(move vm, move opts, identity)?
+            }
         }
+    } else {
+        let vm = boot_base_eval_vm()?
+        let ctrl = bbp.vm.snapshot.SnapControl.default()
+        if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
+            let img = bbp.vm.service_image.encode(snap)
+            let _ = bbp.vm.runtime_cache.save_cached_image("es-v2", key, img)
+        }
+        finalize_eval_session(move vm, move opts, identity)?
     }
-    let vm = boot_base_eval_vm()?
-    let ctrl = bbp.vm.snapshot.SnapControl.default()
-    if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
-        let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("es-v1", key, img)
+    let cache_dir = match sess.options.configuration.bbps_cache_dir {
+        .Some(d) => d.clone()
+        .None => bbp.vm.runtime_cache.temp_cache_dir()
     }
-    finalize_eval_session(move vm, move opts, identity)
+    if light_cljs.macro_host.MacroHost.load_or_build_base_bbps_in(cache_dir) is .Some(mbytes) {
+        sess.dev.compiler.state.macro_host.set_base_bbps(mbytes.view_of())
+    }
+    .Ok(move sess)
 }
 
 pub fn EvalSession.new_cached(move opts: EvalOptions) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
@@ -1185,6 +1216,7 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, s
         .Ok(b) => move b
         .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
     }
+    let macro_bbps_opt = light_cljs.macro_host.MacroHost.load_or_build_base_bbps_in(bbp.vm.runtime_cache.temp_cache_dir())
 
     let opts = EvalOptions.default_options()
     opts.roots = [case_dir.clone()]
@@ -1192,6 +1224,9 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, s
     let s = match EvalSession.from_snapshot(base_snap, move opts, 1) {
         .Ok(x) => move x
         .Err(e) => { std.sys.Stdio.eprintln(e.format()); return 1 }
+    }
+    if macro_bbps_opt is .Some(mb) {
+        s.dev.compiler.state.macro_host.set_base_bbps(mb.view_of())
     }
 
     // 1. eval_basic

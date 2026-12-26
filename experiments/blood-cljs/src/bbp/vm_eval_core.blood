@@ -473,17 +473,22 @@ pub fn VmHeap.intern_str(mut h: VmHeap, s: str) -> bbp.vm.value.Value {
     h.intern_u16(units)
 }
 
-pub fn VmHeap.sync_const_keys(mut h: VmHeap) {
-    let start = h.const_keys.len()
-    let end = h.consts.len()
-    if start >= end { return }
-    h.const_keys.reserve(end - start)
-    for i in start..end {
-        let cv = h.consts[i]
-        if bbp.vm.value.is_string(cv) {
-            h.const_keys.push(h.str_as_utf8(cv))
-        } else {
+pub fn VmHeap.ensure_const_key(mut h: VmHeap, cidx: u64) {
+    if cidx >= h.consts.len() { return }
+    if cidx >= h.const_keys.len() {
+        let want = cidx + 1
+        h.const_keys.reserve(want - h.const_keys.len())
+        while h.const_keys.len() < want {
             h.const_keys.push("")
+        }
+    }
+    if h.const_keys[cidx].is_empty() {
+        let cv = h.consts[cidx]
+        if bbp.vm.value.is_string(cv) {
+            let sid = bbp.vm.value.sid(cv).to_u64()
+            if sid < h.strings.len() && h.strings[sid].len > 0 {
+                h.const_keys[cidx] = h.str_as_utf8(cv)
+            }
         }
     }
 }
@@ -1681,7 +1686,6 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
     }
     h.consts.reserve(code.constants.len())
     for c in code.constants { h.consts.push(c) }
-    h.sync_const_keys()
     // Pre-seed well-known symbols matching bbp-vm IDs
     let _ = h.intern_symbol("Symbol.iterator")
     let _ = h.intern_symbol("Symbol.asyncIterator")
@@ -4911,6 +4915,9 @@ priv fn fast_get_named_ic_slow(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, 
         }
     }
     if okind is .Plain || okind is .Closure || okind is .Builtin || okind is .BoundFn || okind is .Error {
+        if cidx >= h.const_keys.len() || h.const_keys[cidx].is_empty() {
+            h.ensure_const_key(cidx)
+        }
         if cidx < h.const_keys.len() {
             let ck = h.const_keys[cidx]
             if !ck.is_empty() {
@@ -5592,6 +5599,9 @@ priv fn run_until_depth_inner(
                     if oid < h.objs.len() {
                         let okind = h.objs[oid].kind
                         if !(okind is .JsProxy) && !(okind is .JsRegExp) && !(okind is .Array) && !(okind is .Arguments) {
+                            if cidx >= h.const_keys.len() || h.const_keys[cidx].is_empty() {
+                                h.ensure_const_key(cidx)
+                            }
                             if cidx < h.const_keys.len() {
                                 let ck = h.const_keys[cidx]
                                 if !ck.is_empty() {
@@ -5644,6 +5654,9 @@ priv fn run_until_depth_inner(
             .GetGlobal { k, throws } => {
                 let cidx = cbase + k.to_u64()
                 let gv = bbp.vm.value.object(h.global_id.to_i64())
+                if cidx >= h.const_keys.len() || h.const_keys[cidx].is_empty() {
+                    h.ensure_const_key(cidx)
+                }
                 if cidx < h.const_keys.len() && !h.const_keys[cidx].is_empty() {
                     let key = h.const_keys[cidx]
                     if throws && !h.has_prop(gv, key) {
@@ -5850,7 +5863,6 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
             h.consts.push(cv)
         }
     }
-    h.sync_const_keys()
     dst.children.reserve(src.children.len())
     for ch in src.children {
         dst.children.push(ch + fn_off.to_u32())

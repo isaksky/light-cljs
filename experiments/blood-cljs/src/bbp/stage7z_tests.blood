@@ -190,3 +190,43 @@ test "stage7z ReplSession cached boot, option isolation, and GC rebind" {
         assert sc.eval_form_text("<t>", "(in-ns 's7z.ns)", 1, 1).ok && sc.ns == "s7z.ns"
     }
 }
+
+test "stage8 BBPS v2 decode_lazy fork, run_script_jit, and ReplSession eval_form_text_jit" {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { bbp.host.sys.BbpHostSys } {
+                // 1. decode_lazy + fork preserves cold_ins_bytes and evaluates identically to eager.
+                let boot_js = "function add(a, b) { return a + b; } function unused(x) { return x * 99; } globalThis.add = add; 'ok';"
+                let c0 = bbp.vm.snapshot.SnapControl.default()
+                let .Some(img) = bbp.vm.service_image.freeze_js(boot_js, 1000000, mut c0) else { assert false; return }
+                let c1 = bbp.vm.snapshot.SnapControl.default()
+                let .Some(lazy_snap) = bbp.vm.service_image.decode_lazy(img, mut c1) else { assert false; return }
+                assert !lazy_snap.cold_ins_bytes.is_empty()
+                assert lazy_snap.ins.is_empty()
+                let c2 = bbp.vm.snapshot.SnapControl.default()
+                let .Some(forked) = bbp.vm.snapshot.fork(lazy_snap, mut c2) else { assert false; return }
+                assert !forked.code.cold_ins_bytes.is_empty()
+                let r_fork = forked.eval_script("String(globalThis.add(19, 23));", 1000000)
+                assert r_fork.status == .Returned && forked.heap.str_as_utf8(r_fork.value) == "42"
+
+                // 2. test_runner.run_script_jit executes numeric loop under MAP_JIT.
+                let js_test = "let s = 0; for (let i = 0; i < 50000; i++) s += i; globalThis.lightCljsTestPassed = (s === 1249975000);"
+                let tr = light_cljs.test_runner.run_script_jit(js_test)
+                match tr {
+                    .Ok(res) => assert res.outcome == .Passed
+                    .Err(_) => assert false
+                }
+
+                // 3. ReplSession.eval_form_text_jit executes recursive fn under persistent MethodCache.
+                let opts = light_cljs.eval_cli.EvalCliOptions.new(true)
+                let .Ok(rs) = light_cljs.repl_session.ReplSession.new_cached(opts, []) else { assert false; return }
+                let mc = bbp.vm.jit_method_rt.MethodCache.new()
+                let o1 = rs.eval_form_text_jit(mut mc, "<jit-repl>", "(defn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))", 1, 1)
+                assert o1.ok
+                let o2 = rs.eval_form_text_jit(mut mc, "<jit-repl>", "(fib 15)", 2, 1)
+                assert o2.ok && o2.printed == "610"
+                mc.destroy()
+            }
+        }
+    }
+}

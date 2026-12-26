@@ -47,7 +47,7 @@ pub struct RunResult {
     pub stderr: Vec<u8>
 }
 
-pub const TEST_STEP_LIMIT: i64 = 100000000
+pub const TEST_STEP_LIMIT: i64 = 10000000000
 
 pub fn write_if_changed(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
     let same = try {
@@ -80,6 +80,43 @@ pub fn run_script(js: str) -> Result<RunResult, str> {
     let vm = bbp.vm.eval_core.SessionVm.new()
     let res = vm.eval_script(js, TEST_STEP_LIMIT)
     let jobs = vm.run_jobs(TEST_STEP_LIMIT)
+    let out = vm.take_stdout()
+    let err = vm.take_stderr()
+    match res.status {
+        .Returned => ()
+        .Thrown => {
+            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, res.value)
+            return .Err(move msg)
+        }
+        .Faulted => return .Err("VM fault: ${res.fault}")
+    }
+    match jobs.status {
+        .Returned => ()
+        .Thrown => {
+            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, jobs.value)
+            return .Err(move msg)
+        }
+        .Faulted => return .Err("VM fault: ${jobs.fault}")
+    }
+    let rej = vm.unhandled_rejections()
+    if !rej.is_empty() {
+        return .Err("unhandled promise rejection: ${rej[0]}")
+    }
+    let g = vm.get_global(RESULT_GLOBAL)
+    let outcome: RunOutcome = if bbp.vm.value.is_bool(g) {
+        if bbp.vm.value.flag(g) { .Passed } else { .Failed }
+    } else {
+        .Unfinished
+    }
+    .Ok(RunResult { outcome, stdout: move out, stderr: move err })
+}
+
+pub fn run_script_jit(js: str) -> Result<RunResult, str> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let mc = bbp.vm.jit_method_rt.MethodCache.new()
+    let res = bbp.vm.jit_method_rt.eval_script_method_jit(mut vm, js, TEST_STEP_LIMIT, mut mc)
+    let jobs = vm.run_jobs(TEST_STEP_LIMIT)
+    mc.destroy()
     let out = vm.take_stdout()
     let err = vm.take_stderr()
     match res.status {

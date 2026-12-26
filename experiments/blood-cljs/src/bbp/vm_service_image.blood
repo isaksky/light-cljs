@@ -1653,6 +1653,10 @@ pub fn decode(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.v
     decode_mode(data, false, mut ctrl)
 }
 
+pub fn decode_lazy(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.snapshot.VmSnapshot> {
+    decode_mode(data, true, mut ctrl)
+}
+
 priv fn decode_mode(data: [u8], lazy: bool, mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.snapshot.VmSnapshot> {
     if data.len() < 16 { return fail_ctrl(mut ctrl, .Length) }
     if data[0] != 'B' || data[1] != 'B' || data[2] != 'P' || data[3] != 'S' {

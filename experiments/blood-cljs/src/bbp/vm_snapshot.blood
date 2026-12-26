@@ -1030,6 +1030,14 @@ pub fn capture(s: bbp.vm.eval_core.SessionVm, mut ctrl: SnapControl) -> Option<V
 priv fn build_code_from_snap(snap: VmSnapshot) -> bbp.vm.code.Code {
     let hd = snap.header
     let inc = hd.include_debug_code
+    let lazy_ins = !snap.cold_ins_bytes.is_empty()
+    let ins_vec: Vec<bbp.vm.code.Ins> = if lazy_ins {
+        let v: Vec<bbp.vm.code.Ins> = Vec.with_capacity(hd.ins_count)
+        for _ in 0..hd.ins_count { v.push(.Undefined) }
+        move v
+    } else {
+        copy_vec(snap.ins)
+    }
     bbp.vm.code.Code {
         source_bytes: if inc { copy_vec(snap.source_bytes) } else { [] }
         functions: copy_vec(snap.functions)
@@ -1040,7 +1048,7 @@ priv fn build_code_from_snap(snap: VmSnapshot) -> bbp.vm.code.Code {
         valid: hd.code_valid
         error: .None
         error_pc: -1
-        ins: copy_vec(snap.ins)
+        ins: move ins_vec
         decoded: hd.code_decoded
         depths: if inc { copy_vec(snap.depths) } else { [] }
         deep_depths: if inc { copy_vec(snap.deep_depths) } else { [] }
@@ -1258,7 +1266,6 @@ priv fn build_heap_from_snap(snap: VmSnapshot, move objs: Vec<bbp.vm.eval_core.O
         prop_ics: []
         prop_ic_epoch: 1
     }
-    heap.sync_const_keys()
     move heap
 }
 
@@ -1267,6 +1274,17 @@ pub fn fork(snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.vm.eval_core.
         return .None
     }
     let code = build_code_from_snap(snap)
+    if !snap.cold_ins_bytes.is_empty() {
+        for sa in snap.suspended_asyncs {
+            if !bbp.vm.code.thaw_fn(mut code, sa.frame.fid) { let _ = reject(mut ctrl, .Code); return .None }
+        }
+        for g in snap.generators {
+            if !bbp.vm.code.thaw_fn(mut code, g.frame.fid) { let _ = reject(mut ctrl, .Code); return .None }
+        }
+        for ag in snap.async_gens {
+            if !bbp.vm.code.thaw_fn(mut code, ag.frame.fid) { let _ = reject(mut ctrl, .Code); return .None }
+        }
+    }
     let objs = rebuild_objs_from_snap(snap)
     let heap = build_heap_from_snap(snap, move objs)
     ctrl.copied_bytes = footprint_bytes(snap)
@@ -1545,7 +1563,6 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
         prop_ics: []
         prop_ic_epoch: 1
     }
-    heap.sync_const_keys()
     ctrl.copied_bytes = 0
     .Some(bbp.vm.eval_core.SessionVm {
         heap: move heap
@@ -1642,7 +1659,6 @@ priv fn restore_heap_into(snap: VmSnapshot, mut h: bbp.vm.eval_core.VmHeap) {
     replace_vec_copy(mut h.units, snap.units)
     replace_vec_copy(mut h.consts, snap.consts)
     h.const_keys.clear()
-    h.sync_const_keys()
     h.invalidate_prop_ics()
     replace_vec_copy(mut h.captures, snap.captures)
 

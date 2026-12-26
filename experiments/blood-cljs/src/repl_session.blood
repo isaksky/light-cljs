@@ -256,6 +256,9 @@ pub fn ReplSession.new_cached_in(
     if has_file {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             if ReplSession.from_bbps_bytes(bytes, opts, roots) is .Ok(s) {
+                if light_cljs.macro_host.MacroHost.load_or_build_base_bbps_in(dir) is .Some(mb) {
+                    s.state.macro_host.set_base_bbps(mb.view_of())
+                }
                 return .Ok(move s)
             }
         }
@@ -280,7 +283,11 @@ pub fn ReplSession.new_cached_in(
             let _ = wrote
         }
     }
-    finalize_repl_session(move vm, opts, roots)
+    let sess = finalize_repl_session(move vm, opts, roots)?
+    if light_cljs.macro_host.MacroHost.load_or_build_base_bbps_in(dir) is .Some(mb) {
+        sess.state.macro_host.set_base_bbps(mb.view_of())
+    }
+    .Ok(move sess)
 }
 
 pub fn ReplSession.new_cached(
@@ -808,6 +815,103 @@ pub fn ReplSession.eval_form_text(
     col_no: u64
 ) -> ReplStepOutput needs { std.sys.Fs } {
     s.eval_form_internal(file_name, form_src, line_no, col_no, true)
+}
+
+pub fn ReplSession.eval_form_text_jit(
+    mut s: ReplSession
+    mut mc: bbp.vm.jit_method_rt.MethodCache
+    file_name: str
+    form_src: str
+    line_no: u64
+    col_no: u64
+) -> ReplStepOutput needs { std.sys.Fs, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let out_bytes: Vec<u8> = []
+    let err_bytes: Vec<u8> = []
+    let tree = match try light_cljs.parser.parse_bytes(form_src) {
+        .Ok(t) => move t
+        .Err(e) => {
+            let msg = fmt_diag(file_name, line_no, col_no, e.message(), e.span.start, e.span.end)
+            s.remember_synthetic_error(msg, "read", file_name, line_no, col_no)
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            return ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+    }
+    if tree.roots.is_empty() {
+        return ReplStepOutput { ok: true, printed: "nil", error: "", stdout_bytes: [], stderr_bytes: [] }
+    }
+    let root = tree.roots[0]
+    if list_head_name(tree, root, form_src) is .Some(head) {
+        if head == "ns" || head == "in-ns" || head == "require" || head == "cljs.core/require" || head == "clojure.core/require" || head == "load-file" || head == "defmacro" || head == "macroexpand" || head == "macroexpand-1" {
+            return s.eval_form_internal(file_name, form_src, line_no, col_no, true)
+        }
+    }
+    let ctx = s.current_context()
+    let aopts = light_cljs.ir.AnalysisOptions {
+        warning_mode: s.opts.warning_mode
+        checked_arrays: false
+        array_checks: .Off
+    }
+    let ares = match try light_cljs.analyzer.analyze_interactive_step(
+        mut s.state,
+        file_name,
+        form_src,
+        tree,
+        s.ns,
+        ctx.aliases.view_of(),
+        ctx.r#requires.view_of(),
+        ctx.resolution,
+        aopts,
+        !s.opts.elide_asserts
+    ) {
+        .Ok(a) => move a
+        .Err(e) => {
+            let msg = fmt_diag(file_name, line_no, col_no, e.message(), e.span.start, e.span.end)
+            s.remember_synthetic_error(msg, "analysis", file_name, line_no, col_no)
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            return ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+    }
+    let unit = light_cljs.emitter.emit_interactive_unit(ares.program, s.manifest, s.terse)
+    let call_js = "($unit)(globalThis.__lightRt);"
+    let res = bbp.vm.jit_method_rt.eval_script_method_jit(mut s.vm, call_js, FORM_STEP_LIMIT, mut mc)
+    if res.status == .Returned {
+        let jobs = s.vm.run_jobs(FORM_STEP_LIMIT)
+        if jobs.status != .Returned {
+            res = jobs
+        }
+    }
+    match res.status {
+        .Returned => {
+            s.state.macro_host.queue_program_defs(ares.program, s.manifest, s.terse)
+            let printed = match s.commit_value(res.value) {
+                .Ok(p) => move p
+                .Err(e) => {
+                    drain_out(mut s, mut out_bytes, mut err_bytes)
+                    return ReplStepOutput { ok: false, printed: "", error: move e, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+                }
+            }
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            ReplStepOutput { ok: true, printed: move printed, error: "", stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+        .Thrown => {
+            s.ensure_handles()
+            let args: [bbp.vm.value.Value] = [res.value]
+            let er = s.vm.call_fn(s.set_err_fn, bbp.vm.value.js_undefined(), args, FORM_STEP_LIMIT)
+            let raw_msg = if er.status == .Returned {
+                s.vm.heap.str_as_utf8(er.value)
+            } else {
+                bbp.vm.eval_core.to_str_utf8(s.vm.heap, res.value)
+            }
+            let msg = fmt_diag(file_name, line_no, col_no, raw_msg, 0, form_src.len())
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+        .Faulted => {
+            let msg = fmt_diag(file_name, line_no, col_no, "VM fault: ${res.fault}", 0, form_src.len())
+            drain_out(mut s, mut out_bytes, mut err_bytes)
+            ReplStepOutput { ok: false, printed: "", error: move msg, stdout_bytes: move out_bytes, stderr_bytes: move err_bytes }
+        }
+    }
 }
 
 pub fn ReplSession.set_script_context(mut s: ReplSession, file_name: str, args: [str]) {

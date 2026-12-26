@@ -319,7 +319,7 @@ priv fn write_bytes(bytes: [u8], is_err: bool) -> Result<(), str> needs { std.sy
     .Ok(())
 }
 
-priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let deps_flag = match deps_flag_of(opts) {
         .Ok(d) => move d
         .Err(e) => return .Err(move e)
@@ -390,6 +390,9 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
         }
         return .Err("no test namespaces match $pat under the source roots ${join_str_vec(roots.view_of(), ", ")}")
     }
+    if !opts.no_cache && opts.cache_dir.is_none() {
+        opts.cache_dir = .Some(std.path.join(cache_root, "cache"))
+    }
     let runner_root = std.path.join(cache_root, "test-runner")
     let srcs = light_cljs.test_runner.runner_sources(namespaces.view_of())
     for i in 0..srcs.len() {
@@ -426,6 +429,7 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
     }
     let t_start = std.perf.now_ns()
     let cache_counts_opt: Option<light_cljs.compile_stats.CacheCounts> = .None
+    let output_cache_opt: Option<light_cljs.compile_cache.OutputCache> = .None
     let compiled_res: Result<light_cljs.compiler.CompiledProgram, light_cljs.compiler.NamespaceCompileError> = if !opts.no_cache && opts.cache_dir is .Some(cdir) {
         let ret = light_cljs.artifact_store.Retention.default_retention()
         if opts.cache_retention is .Some(n) {
@@ -443,6 +447,7 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
         match try light_cljs.compiler.analyze_module_from_roots_cached_with_config(m, roots.view_of(), cfg, copts, bcfg) {
             .Ok(cc) => {
                 cache_counts_opt = .Some(move cc.cache_counts)
+                output_cache_opt = .Some(move cc.output_cache)
                 .Ok(move cc.compiled)
             }
             .Err(err) => .Err(move err)
@@ -471,19 +476,61 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
     let total_macro_calls = compiled.stats.total_macro_calls
     let live_after_compile = compiled.stats.live
     let _ = analysis_ns
-    let ctx = light_cljs.application.PrepareContext.for_level(.Prepare, false)
-    let tp0 = std.perf.now_ns()
-    let prepared = light_cljs.application.prepare_owned_application_with_slots(
-        move compiled.program,
-        light_cljs.application.ApplicationOptions.new(.Prepare),
-        ctx,
-        slots
-    )
-    let prepare_ns = std.perf.now_ns() - tp0
-    let te0 = std.perf.now_ns()
-    let js = prepared.emit_js_with_slots(ctx, slots)
-    let emission_ns = std.perf.now_ns() - te0
+    let app_opts = light_cljs.application.ApplicationOptions.new(.Prepare)
+    let out_key_opt: Option<light_cljs.sha256.Digest> = match output_cache_opt {
+        .Some(oc) => oc.key(light_cljs.cache_key.EmissionOptions {
+            application: light_cljs.application.ApplicationOptions.new(.Prepare)
+            layout: .Script
+            source_map: .None
+            include_sources: false
+            modules: .Some(m.fingerprint())
+        })
+        .None => .None
+    }
+    let cached_js: Option<str> = .None
+    if out_key_opt is .Some(okey) {
+        if std.mem.replace(mut output_cache_opt, .None) is .Some(oc) {
+            if oc.load(okey) is .Some(stored) {
+                if stored.len() == 1 && stored[0].0 == "-" {
+                    cached_js = .Some(stored[0].1.clone())
+                }
+            }
+            output_cache_opt = .Some(move oc)
+        }
+    }
+    let prepare_ns: u64 = 0
+    let emission_ns: u64 = 0
+    let js: str = match move cached_js {
+        .Some(reused_js) => move reused_js
+        .None => {
+            let ctx = light_cljs.application.PrepareContext.for_level(.Prepare, false)
+            let tp0 = std.perf.now_ns()
+            let prepared = light_cljs.application.prepare_owned_application_with_slots(
+                move compiled.program,
+                app_opts,
+                ctx,
+                slots
+            )
+            prepare_ns = std.perf.now_ns() - tp0
+            let te0 = std.perf.now_ns()
+            let emitted = prepared.emit_js_with_slots(ctx, slots)
+            emission_ns = std.perf.now_ns() - te0
+            if out_key_opt is .Some(okey) {
+                if std.mem.replace(mut output_cache_opt, .None) is .Some(oc) {
+                    oc.save(okey, [("-", emitted.clone())])
+                    output_cache_opt = .Some(move oc)
+                }
+            }
+            move emitted
+        }
+    }
     if opts.stats {
+        if std.mem.replace(mut cache_counts_opt, .None) is .Some(cc) {
+            if output_cache_opt is .Some(oc) {
+                cc.output = .Some(oc.counts())
+            }
+            cache_counts_opt = .Some(move cc)
+        }
         let st = light_cljs.compile_stats.CompileStats.new()
         st.phases.resolve_parse_ns = total_resolve_parse_ns
         st.phases.analysis_ns = excl_analysis_ns
@@ -499,7 +546,7 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
             light_cljs.compile_cli.CliError { msg } => return .Err(msg)
         }
     }
-    let run_res = match light_cljs.test_runner.run_script(js) {
+    let run_res = match light_cljs.test_runner.run_script_jit(js) {
         .Ok(r) => move r
         .Err(e) => return .Err(move e)
     }
@@ -512,7 +559,7 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
     }
 }
 
-pub fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+pub fn run_test_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let rest: Vec<str> = []
     for i in 1..args.len() {
         rest.push(args[i].clone())

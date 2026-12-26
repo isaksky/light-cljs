@@ -354,7 +354,7 @@ priv fn has_ns_header(src: str) -> bool {
     c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
-pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Env, std.sys.Fs } {
+pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Env, std.sys.Fs, bbp.host.sys.BbpHostSys, std.Unsafe } {
     if src.len() > opts.source_limit {
         return .Err("compiler source byte limit exceeded")
     }
@@ -405,7 +405,7 @@ pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -
     eval_cljs_source(file_name, src, opts)
 }
 
-pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> {
+pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let plen = match opts.print.length {
         .Some(n) => "$n"
         .None => "nil"
@@ -434,8 +434,10 @@ pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Resul
     let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
     let js = prepared.emit_js_ctx(ctx)
     let vm = bbp.vm.eval_core.SessionVm.new()
-    let res = vm.eval_script(js, 100000000)
-    let jobs = vm.run_jobs(100000000)
+    let mc = bbp.vm.jit_method_rt.MethodCache.new()
+    let res = bbp.vm.jit_method_rt.eval_script_method_jit(mut vm, js, 10000000000, mut mc)
+    let jobs = vm.run_jobs(10000000000)
+    mc.destroy()
     let out_buf = vm.take_stdout()
     let err_buf = vm.take_stderr()
     match res.status {
@@ -490,7 +492,7 @@ priv fn resolve_eval_roots(opts: EvalCliOptions) -> Vec<str> needs { std.sys.Fs 
     ["."]
 }
 
-pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Fs, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (ns_name, fn_name) = match parse_main_target(target) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
@@ -526,8 +528,10 @@ pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec
     let prepared = light_cljs.application.prepare_owned_application_ctx(move compiled.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
     let js = prepared.emit_js_ctx(ctx)
     let vm = bbp.vm.eval_core.SessionVm.new()
-    let res = vm.eval_script(js, 100000000)
-    let jobs = vm.run_jobs(100000000)
+    let mc = bbp.vm.jit_method_rt.MethodCache.new()
+    let res = bbp.vm.jit_method_rt.eval_script_method_jit(mut vm, js, 10000000000, mut mc)
+    let jobs = vm.run_jobs(10000000000)
+    mc.destroy()
     let out_buf = vm.take_stdout()
     let err_buf = vm.take_stderr()
     match res.status {
@@ -638,7 +642,7 @@ priv fn advance_line_col(bs: [u8], mut line: u64, mut col: u64) {
     }
 }
 
-priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let roots = resolve_repl_roots(opts)
     let session = match light_cljs.repl_session.ReplSession.new_cached(opts, roots.view_of()) {
         .Ok(s) => move s
@@ -647,6 +651,8 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
             return 1
         }
     }
+    let mc = bbp.vm.jit_method_rt.MethodCache.new()
+    let exit_code: u8 = 0
     let buf = std.bytes.Bytes.new()
     let cursor: u64 = 0
     let line: u64 = 1
@@ -662,16 +668,19 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
                     buf.push_bytes(chunk.view_of())
                     if buf.len() > session.vm.heap.units.len() + 67108864 {
                         std.sys.Stdio.eprintln("compiler source byte limit exceeded")
-                        return 1
+                        exit_code = 1
+                        break
                     }
                 }
                 .None => {
                     std.sys.Stdio.eprintln("failed to read stdin")
-                    return 1
+                    exit_code = 1
+                    break
                 }
             }
         }
         let all_bs = buf.view_of()
+        let failed = false
         loop {
             if cursor >= all_bs.len() { break }
             let rest = all_bs[cursor..all_bs.len()]
@@ -686,19 +695,25 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
                         .Ok(s) => move s
                         .Err(_) => {
                             std.sys.Stdio.eprintln("source must be valid UTF-8")
-                            return 1
+                            exit_code = 1
+                            failed = true
+                            break
                         }
                     }
                     advance_line_col(rest[sp.start..sp.end], mut line, mut col)
                     cursor += sp.end
-                    let step = session.eval_form_text("<stdin>.cljc", form_src, form_line, form_col)
+                    let step = session.eval_form_text_jit(mut mc, "<stdin>.cljc", form_src, form_line, form_col)
                     let _ = write_bytes_to(step.stderr_bytes.view_of(), true)
                     let _ = write_bytes_to(step.stdout_bytes.view_of(), false)
                     if step.ok {
                         let out = std.bytes.Bytes.new()
                         out.push_str(step.printed)
                         out.push_byte('\n')
-                        if !write_bytes_to(out.view_of(), false) { return 1 }
+                        if !write_bytes_to(out.view_of(), false) {
+                            exit_code = 1
+                            failed = true
+                            break
+                        }
                     } else {
                         std.sys.Stdio.eprintln("light-cljs: ${step.error}")
                     }
@@ -723,6 +738,7 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
                 }
             }
         }
+        if failed { break }
         if cursor >= all_bs.len() {
             buf.clear()
             cursor = 0
@@ -731,7 +747,8 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
             break
         }
     }
-    0
+    mc.destroy()
+    exit_code
 }
 
 priv fn print_eval_stats(engine: str, start_ns: u64) -> bool needs { std.sys.Stdio } {
@@ -756,7 +773,7 @@ priv fn print_eval_stats(engine: str, start_ns: u64) -> bool needs { std.sys.Std
     }
 }
 
-priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     if repl {
         return run_repl_cli(opts)
     }
@@ -831,7 +848,7 @@ priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.En
     }
 }
 
-pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev1_oracle" {
         return light_cljs.eval_compiler.run_dev1_oracle_cmd(args.view_of())
     }

@@ -38,7 +38,11 @@ test "parse_main_target and eval_cljs_source *file*/*command-line-args*" {
     let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
     opts.arguments.push("alpha")
     opts.arguments.push("--beta")
-    let r = light_cljs.eval_cli.eval_cljs_source("<unit>.cljc", "[*file* *command-line-args*]", opts)
+    let r = provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            light_cljs.eval_cli.eval_cljs_source("<unit>.cljc", "[*file* *command-line-args*]", opts)
+        }
+    }
     match r {
         .Ok((_, _, rendered)) => assert rendered == "[\"<unit>.cljc\" (\"alpha\" \"--beta\")]"
         .Err(_) => assert false
