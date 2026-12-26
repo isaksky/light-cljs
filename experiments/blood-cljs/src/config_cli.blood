@@ -583,6 +583,30 @@ priv fn check_directories(
     }
 }
 
+priv fn canon_dir_path(p: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => p.clone() }
+}
+
+priv fn check_resolved_output_collision(
+    out_dir: str
+    s: light_cljs.config_file.BuildSettings
+    roots: [str]
+    resolved_deps: Option<light_cljs.source_deps.ResolvedDependencies>
+    words: str
+) needs { std.sys.Fs } fails { CmdError } {
+    if out_dir.is_empty() { return }
+    let canon_out = canon_dir_path(out_dir)
+    for i in 0..roots.len() {
+        if canon_dir_path(roots[i]) == canon_out {
+            let detail = match resolved_deps {
+                .Some(rd) => "a resolved source path from ${rd.root_manifest}"
+                .None => "a resolved source path"
+            }
+            fail fail_words(words, "build :${s.name} writes $out_dir in ${s.mode.name()} mode, $detail; give it a directory of its own")
+        }
+    }
+}
+
 priv fn alias_value_kind(aliases: [str]) -> light_cljs.config_file.ValueKind {
     let vs: Vec<light_cljs.config_file.Value> = Vec.with_capacity(aliases.len())
     for i in 0..aliases.len() {
@@ -1048,13 +1072,19 @@ priv fn run_one_build(
     }
     let t_res0 = std.perf.now_ns()
     let activation = light_cljs.source_deps.select_activation(s.deps_config(), f.deps, cf.project)
-    let (roots, _resolved_deps) = light_cljs.source_deps.resolve_and_merge_roots(project_roots.view_of(), activation) catch {
+    let (roots, resolved_deps) = light_cljs.source_deps.resolve_and_merge_roots(project_roots.view_of(), activation) catch {
         err => fail fail_words(words, err.format())
     }
     let resolve_parse_ns = std.perf.now_ns() - t_res0
     if roots.is_empty() {
         fail fail_words(words, "build :${s.name} has no source paths; add :source-paths or pass --source-paths")
     }
+    let out_raw_pre = match f.out_dir {
+        .Some(d) => d.clone()
+        .None => setting_str(s, .OutputDir) ?? ""
+    }
+    let out_dir_pre = cf.resolve(out_raw_pre)
+    check_resolved_output_collision(out_dir_pre, s, roots.view_of(), resolved_deps, words)?
     let test_opt = build_test_config(cf, s, roots.view_of(), f, words)?
     let packages = resolve_build_packages(cf, s, f, test_opt, words)?
     let mod_plan = module_from_settings(s, f)
@@ -1428,6 +1458,27 @@ pub fn run_config_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                 }
                 let _ = validate_test_target(settings_list[bi], flags, words)?
                 apply_flags(cf, mut settings_list[bi], merges.view_of(), kind, flags, words, true)?
+                let p_roots: Vec<str> = []
+                if flags.roots.is_empty() {
+                    if settings_list[bi].get(.SourcePaths) is .Some(sv) {
+                        if sv.kind is .Vector(ps) {
+                            for pi in 0..ps.len() {
+                                if ps[pi].as_str() is .Some(pt) { p_roots.push(cf.resolve(pt)) }
+                            }
+                        }
+                    }
+                } else {
+                    for pi in 0..flags.roots.len() { p_roots.push(cf.resolve(flags.roots[pi])) }
+                }
+                if p_roots.is_empty() {
+                    let act = light_cljs.source_deps.select_activation(settings_list[bi].deps_config(), flags.deps, cf.project)
+                    let (merged_roots, _) = light_cljs.source_deps.resolve_and_merge_roots(p_roots.view_of(), act) catch {
+                        err => fail fail_words(words, err.format())
+                    }
+                    if merged_roots.is_empty() {
+                        fail fail_words(words, "build :${settings_list[bi].name} has no source paths; add :source-paths or pass --source-paths")
+                    }
+                }
                 if bi > 0 { out.push_byte('\n') }
                 out.push_str(cf.print_config(settings_list[bi], merges.view_of(), false))
             }
@@ -1468,11 +1519,18 @@ priv fn watch_options_from_settings(
         for i in 0..f.roots.len() { project_roots.push(cf.resolve(f.roots[i])) }
     }
     let activation = light_cljs.source_deps.select_activation(s.deps_config(), f.deps, cf.project)
-    let (roots, _resolved_deps) = light_cljs.source_deps.resolve_and_merge_roots(project_roots.view_of(), activation) catch {
+    let (roots, resolved_deps) = light_cljs.source_deps.resolve_and_merge_roots(project_roots.view_of(), activation) catch {
         err => fail fail_words(words, err.format())
     }
     if roots.is_empty() {
         fail fail_words(words, "build :${s.name} has no source paths; add :source-paths or pass --source-paths")
+    }
+    let out_raw_pre = match f.out_dir {
+        .Some(d) => d.clone()
+        .None => setting_str(s, .OutputDir) ?? ""
+    }
+    if !out_raw_pre.is_empty() {
+        check_resolved_output_collision(cf.resolve(out_raw_pre), s, roots.view_of(), resolved_deps, words)?
     }
     let test_opt = build_test_config(cf, s, roots.view_of(), f, words)?
     let mod_plan = module_from_settings(s, f)

@@ -1705,9 +1705,14 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
             retention: ret
         })
     }
-    if copts_opt is .Some(c) && c.dir == out_dir { return .None }
-    for pi in 0..project_roots.len() {
-        if project_roots[pi] == out_dir { return .None }
+    let canon_out = std.sys.Fs.resolve(out_dir) catch { std.sys.IoError { .. } => out_dir.clone() }
+    if copts_opt is .Some(c) {
+        let canon_c = std.sys.Fs.resolve(c.dir) catch { std.sys.IoError { .. } => c.dir.clone() }
+        if canon_c == canon_out { return .None }
+    }
+    for pi in 0..roots.len() {
+        let canon_r = std.sys.Fs.resolve(roots[pi]) catch { std.sys.IoError { .. } => roots[pi].clone() }
+        if canon_r == canon_out { return .None }
     }
     for bi in 0..cf.builds.len() {
         if bi == s.build.index.to_u64() { continue }
