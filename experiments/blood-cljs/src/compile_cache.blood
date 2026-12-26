@@ -207,7 +207,7 @@ priv fn to_codec_fields(
     }
 }
 
-priv fn options_digest(opts: light_cljs.ir.AnalysisOptions) -> light_cljs.sha256.Digest {
+priv fn options_digest(opts: light_cljs.ir.AnalysisOptions, assertions_enabled: bool) -> light_cljs.sha256.Digest {
     let fp = light_cljs.sha256.Fingerprint.new("light-cljs analysis options")
     fp.flag(opts.warning_mode)
     fp.flag(opts.checked_arrays)
@@ -216,6 +216,7 @@ priv fn options_digest(opts: light_cljs.ir.AnalysisOptions) -> light_cljs.sha256
         .Warn => 1
         .Error => 2
     })
+    fp.flag(assertions_enabled)
     fp.finish()
 }
 
@@ -318,7 +319,7 @@ pub fn CompileCache.open_with_config(
     counts.validate_time_ns += std.sys.Clock.now() - t0
     let env = light_cljs.cache_key.KeyEnvironment {
         compiler: blood_compiler_id()
-        options: options_digest(analysis)
+        options: options_digest(analysis, true)
         config: config_digest
     }
     CompileCache {
@@ -359,6 +360,7 @@ pub fn CompileCache.open_with_config(
 pub fn CompileCache.open_with_config_slots(
     opts: CacheOptions
     analysis: light_cljs.ir.AnalysisOptions
+    assertions_enabled: bool
     config_digest: light_cljs.sha256.Digest
     entry: str
     slots: light_cljs.scheduler.Slots
@@ -370,7 +372,7 @@ pub fn CompileCache.open_with_config_slots(
     counts.validate_time_ns += std.sys.Clock.now() - t0
     let env = light_cljs.cache_key.KeyEnvironment {
         compiler: blood_compiler_id()
-        options: options_digest(analysis)
+        options: options_digest(analysis, assertions_enabled)
         config: config_digest
     }
     CompileCache {

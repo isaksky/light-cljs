@@ -8050,11 +8050,12 @@ pub fn analyze_entry_with_backend_cached_config(
         let cfg_dig = build_cfg.fingerprint()
         let entry_c = entry.clone()
         let opts_c = cfg.options
+        let asserts_c = cfg.assertions_enabled
         let slots_c = cfg.slots
         scope {
             let t_cache = fork {
                 light_cljs.compile_cache.CompileCache.open_with_config_slots(
-                    cache_opts, opts_c, cfg_dig, entry_c, slots_c
+                    cache_opts, opts_c, asserts_c, cfg_dig, entry_c, slots_c
                 )
             }
             load_res = try {
@@ -8095,7 +8096,7 @@ pub fn analyze_entry_with_backend_cached_config(
     let cache = match move cache_opt {
         .Some(c) => move c
         .None => light_cljs.compile_cache.CompileCache.open_with_config_slots(
-            cache_opts, cfg.options, build_cfg.fingerprint(), entry, cfg.slots
+            cache_opts, cfg.options, cfg.assertions_enabled, build_cfg.fingerprint(), entry, cfg.slots
         )
     }
     if ld.ordered.is_empty() {

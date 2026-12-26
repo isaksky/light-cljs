@@ -3728,8 +3728,8 @@ priv fn ft_try_flat_decls_slice(
                 ft_meta_bump_gk(mut meta.k_slot, mut meta.k_map, mut meta.k_entries, ki, sidx, i)
             } else {
                 let word = ft_canonical_k_bytes(source, bs, ts, te, has_k_prefix, k_prefix, kpb, remap, canon_k_names)
-                if flag_bit == FT_FLAG_TOP && !meta.top_decls.contains(word) { let _ = meta.top_decls.insert(word.clone()) }
-                else if flag_bit == FT_FLAG_OCC && !meta.occ_words.contains(word) { let _ = meta.occ_words.insert(word.clone()) }
+                if (flag_bit & FT_FLAG_TOP) != 0 && !meta.top_decls.contains(word) { let _ = meta.top_decls.insert(word.clone()) }
+                if (flag_bit & FT_FLAG_OCC) != 0 && !meta.occ_words.contains(word) { let _ = meta.occ_words.insert(word.clone()) }
                 let _ = meta.word_stats.update_or_insert(
                     move word,
                     { => FtStat32 { count: 1, slice_idx: sidx.to_u32(), tok_pos: i.to_u32(), tie: 0 } },
@@ -3834,6 +3834,7 @@ priv struct FastResolver {
     name_tags: Vec<u32>
     name_flags: Vec<u8>
     name_word_num: Vec<u32>
+    name_last_ref_scope: Vec<u32>
     ht_slots: Vec<u32>
     ht_touched: Vec<u32>
     active_decl: Vec<u32>
@@ -3871,6 +3872,7 @@ priv fn fr_new(ntoks: u64) -> FastResolver {
         name_tags: Vec.with_capacity(64),
         name_flags: Vec.with_capacity(64),
         name_word_num: Vec.with_capacity(64),
+        name_last_ref_scope: Vec.with_capacity(64),
         ht_slots: std.Vec.filled(256, FR_NO_ID),
         ht_touched: Vec.with_capacity(64),
         active_decl: Vec.with_capacity(64),
@@ -3908,6 +3910,7 @@ priv fn fr_reset(mut fr: FastResolver, ntoks: u64) {
     fr.name_tags.clear()
     fr.name_flags.clear()
     fr.name_word_num.clear()
+    fr.name_last_ref_scope.clear()
     for si in 0..fr.ht_touched.len() {
         fr.ht_slots[fr.ht_touched[si].to_u64()] = FR_NO_ID
     }
@@ -4042,6 +4045,7 @@ priv fn fr_intern(
             fr.name_tags.push(tag)
             fr.name_flags.push(fl)
             fr.name_word_num.push(FR_NO_ID)
+            fr.name_last_ref_scope.push(FR_NO_ID)
             fr.active_decl.push(FR_NO_ID)
             return nid
         }
@@ -4086,6 +4090,13 @@ priv fn fr_declare(mut fr: FastResolver, bs: [u8], tok_idx: u64, nid: u32, sc: u
             fr.ok = false
         }
         return
+    }
+    if !is_synthetic_args && sc != 0 {
+        let lr = fr.name_last_ref_scope[ni]
+        if lr != FR_NO_ID && lr >= sc {
+            fr.ok = false
+            return
+        }
     }
     let di = fr.decl_scope.len().to_u32()
     fr.decl_scope.push(sc)
@@ -4138,6 +4149,11 @@ priv fn fr_ref(mut fr: FastResolver, tok_idx: u64, nid: u32, sc: u32, is_prop: b
     let prev = fr.active_decl[ni]
     if prev != FR_NO_ID {
         let di = prev.to_u64()
+        let d_sc = fr.decl_scope[di]
+        if d_sc != sc {
+            let lr = fr.name_last_ref_scope[ni]
+            if lr == FR_NO_ID || sc > lr { fr.name_last_ref_scope[ni] = sc }
+        }
         let loc = fr.decl_local[di]
         if loc != FT_NO_LOCAL {
             let lu = loc.to_u64()
@@ -4145,9 +4161,12 @@ priv fn fr_ref(mut fr: FastResolver, tok_idx: u64, nid: u32, sc: u32, is_prop: b
             fr.local_count[lu] += 1
             let iu = tok_idx.to_u32()
             if iu < fr.local_first[lu] { fr.local_first[lu] = iu }
-            fr.occs.push((sc, loc, fr.decl_scope[di]))
+            fr.occs.push((sc, loc, d_sc))
             return
         }
+    } else {
+        let lr = fr.name_last_ref_scope[ni]
+        if lr == FR_NO_ID || sc > lr { fr.name_last_ref_scope[ni] = sc }
     }
     let tag = fr.name_tags[ni]
     if tag != 0 {

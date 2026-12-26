@@ -896,7 +896,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             if inc_cache_dir_opt is .Some(inc_dir) {
                 inc_active_dir = inc_dir.clone()
                 inc_key = light_cljs.incremental_prepare.compute_build_key(
-                    app_opts.optimize, app_opts.pseudo_names, app_opts.runtime_key,
+                    app_opts.optimize, app_opts.pseudo_names, cfg.assertions_enabled, app_opts.runtime_key,
                     app_opts.defines.view_of(), compiled.program, f.module.fingerprint()
                 )
                 let has_cc = false
@@ -1721,7 +1721,7 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
             if inc_cache_dir_opt is .Some(inc_dir) {
                 inc_active_dir = inc_dir.clone()
                 inc_key = light_cljs.incremental_prepare.compute_build_key(
-                    eff_level, app_opts.pseudo_names, app_opts.runtime_key,
+                    eff_level, app_opts.pseudo_names, !elide, app_opts.runtime_key,
                     app_opts.defines.view_of(), compiled.program, mod_plan.fingerprint()
                 )
                 let has_cc = false

@@ -1864,3 +1864,77 @@ All remaining unwired modules, observability gaps, live `MAP_JIT` / BBPS v2 lazy
 | 8 | `clean` | `1.710 s` (`123.7 ms`, `796 MB`, `0.68 s`) | `4.870 s` (`127.4 ms`, `1,286 MB`, `1.32 s`) | `0.35×` |
 | 8 | `warm` | `0.240 s` (`424 MB`, `0.14 s`) | `0.270 s` (`526 MB`, `0.25 s`) | `0.89×` |
 | 8 | `leaf` | `0.880 s` (`118.7 ms`, `747 MB`, `0.24 s`) | `1.080 s` (`106.8 ms`, `816 MB`, `0.50 s`) | `0.81×` |
+
+
+## Waves 1–6 Final Summary & Verified Benchmarks (`feat/blood-close-remaining-gaps`)
+
+Base commit: `89c90594d` | Zero edits to Rust `src/` or `crates/` (`cargo check --quiet` passes; `git diff --stat 89c90594d..HEAD -- src/ crates/` is empty).
+
+### Milestones (Waves 1–6)
+- **Wave 1–2 (Real-world macro compat, output size, parallel prep/emit & dev scaling):** Full compilation parity across 12/12 real-world apps (`cl-format-only`, `code-dispatch`, `pprint-only`, `honeysql`, `malli`, `todomvc`, `abnf`, `penpot-render`, `penpot-main`, `logseq-main`), `perf/advanced-output-size` (`d92e982ec`, `-3.58%` gzip on `200k`), streaming parallel `dev_build`, and `O(N^2)` macro-host cleanup.
+- **Wave 3–4 (Direct `SyntaxTree -> IR`, zero-copy `MacroHost` bridge & PGO):** Direct lowering cut macro calls by >90% (`93k -> ~25k -> ~7k` on `200k`); eliminated `proto-50k`/`edn-big` cliffs; added zero-copy native `Datum <-> CLJS Heap` bridge + `CljsIntrinsics` ops `1..42`; added `scripts/build_pgo.bb`; fixed `rf-100k` engine pooling and `watch --serve` memory leaks.
+- **Wave 5 (BBP VM polish, coordinator wall & incremental release cache):** Fixed P1-1..P2-1 (macro primitive spans, builtin constructor `.name`, lone UTF-16 surrogates, `[:<id>]` watch prefix), added 36 more native `CLJS_OP_*` intrinsics (78 total), cut coordinator analysis wall in half, added `PrepareScratch` reuse, and shipped `incremental_prepare.blood` (Fast Path A/B release cache).
+- **Wave 6 (Flat IR `ExprSpan` pools & final soundness/correctness fixes):**
+  - `ff7b56c4b` (`1f5feaa4b`): Migrated `ir.ExprKind` to flat `ExprSpan`/`LocalInitSpan`/`ExprPairSpan` + compact side pools (`ExprKind <= 32 B`, `Expr <= 64 B`, `@derive(Copy, Show)`), eliminating per-node heap child `Vec`s and synchronous drop overhead.
+  - Final polish fixes (with regression tests in `stage13_inc_prep_tests.blood`):
+    - **P0-1 (`incremental_prepare.blood`):** Guarded Fast Path B prefix pulling with `is_pure_inlineable_prefix_def` (unwrapping `.WithMeta`, `.NamespaceView`, and single-element `.Do(sp)` deferred-unit placeholders; rejecting stateful/side-effecting `def`s) and excluded `prefix_emitted_globals` from `inlined_prefix_globals`.
+    - **P0-2 (`compile_cache.blood`, `compiler.blood`, `compile_cli.blood`, `incremental_prepare.blood`):** Included `assertions_enabled` in `options_digest`, `open_with_config_slots`, and `compute_build_key` (bumped `FORMAT_VERSION = 4`).
+    - **P1-1 (`emitter_chunked.blood:3731-3732`):** Fixed `flag_bit == FT_FLAG_TOP` / `FT_FLAG_OCC` equality checks to bitmask tests `(flag_bit & ...) != 0` inside `ft_try_flat_decls_slice`.
+    - **P0 `FastResolver` forward-ref locals (`emitter_chunked.blood`):** Added `name_last_ref_scope` tracking so forward-referenced local bindings inside self-recursive variadic/multi-arity `(fn ...)` forms fall back cleanly to two-pass `js_syntax.resolve` instead of being misclassified as globals — reclaiming the full `+61,241 B` raw / `+9,815 B` gz on `logseq-main` (`7,307,190 -> 7,245,949 B` raw, `1,808,176 -> 1,798,361 B` gz) and `-3 B` on `penpot-main` (`22,351,143 -> 22,351,140 B`).
+    - **P2-1 (`incremental_prepare.blood`):** Patched `chunks.json` `"bytes"` on Fast Path B to `spliced.len()`.
+
+### Verification Totals
+- `blood check --all-errors`: `ok: check`
+- `blood test --all-reaching`: **`469/469` passed** (`0` failed, `0` skipped, `270` executed, `199` cached)
+- `blood lint`: `0` errors (`NO_NEW_LINT_IN_EDITED_FILES`; 1 advice `bool_param_flag` on `compute_build_key` from adding `assertions_enabled: bool`)
+- **18/18 compatible Babashka oracles PASS** (`stage4a`–`4d`, `stage6g`, `stage6o2`, `stage6t`, `stage6_par1`–`3`, `stage7p`/`w`/`x`/`z`, `stage8_build_services`, `stage8_cli_plumbing`, `stage6c_dev`, `stage9_real_apps`). (`stage6s_oracle.bb` skipped due to intentional minified variable-name differences vs Rust after `d92e982ec`.)
+- `cargo check --quiet`: `ok` | `git diff --stat 89c90594d..HEAD -- src/ crates/`: empty.
+- End-to-end CLI repros verified for P0-1 (`SIDE_ONCE` printed once, matches `--no-cache`), P0-2 (`--elide-asserts` → `--no-elide-asserts` shared `--cache-dir`), and P2-1 (`chunks.json` `"bytes"` exact match).
+- `200k` determinism (`j=1 == j=8 == j=16 == j=24` and `thin == PGO`, SHA-256 `63d8bcad10b4`, `3,593,861 B` raw / `855,835 B` gz vs Rust `3,639,990 B` / `887,641 B`, **`-3.58%` gz**), Node parity (`"530807"`), `check-waste.bb --strict` exit `0` (`0/2815` removable, `0/87` orphan, `0/114` compile-time, `49/204` arity), and `inc-sem` Node parity (`"530814"`) + `chunks.json` `"bytes"` (`3593902` exact match).
+
+### Final Synthetic Benchmark Matrix (`--seed 42`, `/usr/bin/time -l` + `System/nanoTime`, median of 3; `200k j=1` ×1)
+
+| Workload | Blood `thin` (ms / fp) | Blood `PGO` (ms / fp) | Rust `release` (ms / fp) | PGO vs Rust |
+|---|---:|---:|---:|---:|
+| `50k cold j=8` | `173.3` / `322.2M` | **`167.7`** / `330.4M` | `347.8` / `303.6M` | **`2.07×` faster** |
+| `200k cold j=1` | `1,948.9` / `532.2M` | **`1,849.4`** / `533.8M` | `4,255.5` / `552.4M` | **`2.30×` faster** (`-3.4%` fp) |
+| `200k cold j=8` | `606.2` / `576.2M` | **`584.5`** / `564.9M` | `1,428.4` / `699.4M` | **`2.44×` faster** (`-19.2%` fp) |
+| `200k cold j=16` | `519.4` / `580.8M` | **`495.4`** / `587.3M` | `1,434.9` / `730.4M` | **`2.90×` faster** (`-19.6%` fp) |
+| `200k cold j=24` | `518.8` / `596.8M` | **`498.3`** / `587.3M` | `1,518.9` / `756.9M` | **`3.05×` faster** (`-22.4%` fp) |
+| `200k warm0 j=16` | `65.6` / `267.8M` | **`62.3`** / `264.4M` | `249.2` / `418.8M` | **`4.00×` faster** (`-36.9%` fp) |
+| `200k inc-cmt j=16` | `74.2` / `268.8M` | **`71.6`** / `266.5M` | `710.7` / `688.8M` | **`9.93×` faster** (`-61.3%` fp) |
+| `200k inc-sem j=16` | `82.5` / `270.5M` | **`80.1`** / `262.6M` | `711.3` / `710.0M` | **`8.88×` faster** (`-63.0%` fp) |
+| `rf-100k cold j=8` | `549.2` / `372.1M` | **`530.0`** / `378.6M` | `1,176.4` / `437.0M` | **`2.22×` faster** (`-13.4%` fp) |
+| `ms-50k rel j=8` | `175.2` / `333.1M` | **`167.3`** / `332.1M` | `380.2` / `307.8M` | **`2.27×` faster** |
+| `ms-50k dev j=8` | `219.1` / `285.0M` | **`201.1`** / `285.5M` | `881.7` / `158.0M` | **`4.38×` faster** |
+
+Phase breakdown on `200k` (`PGO`):
+- `cold j=16`: `rp=12.2`, `an=146.6`, `du=101.5`, `prep=152.5`, `emit=38.1`, `wr=0.7` (`twall=480.2 ms`).
+- `inc-sem j=16`: `rp=11.7`, `an=36.0`, `du=1.7`, `prep=4.8`, `emit=3.8`, `wr=0.5` (`twall=70.0 ms`, `ch=568/1`).
+
+### 12/12 Real-World Apps (`stage9_real_apps_oracle.bb`, Blood beats Rust 12/12 on `thin` & `PGO`)
+
+| App | Raw Bytes | Blood `thin` | Blood `PGO` | Rust | PGO/Rust | Size Parity |
+|---|---:|---:|---:|---:|---:|---|
+| `cl-format-only` | `183,314` | `56.5 ms` | **`50.9 ms`** | `70.2 ms` | **`0.73×`** | `gz 49,974 <= 50,060` |
+| `code-dispatch` | `183,314` | `57.1 ms` | **`52.3 ms`** | `70.6 ms` | **`0.74×`** | `gz 49,974 <= 50,060` |
+| `pprint-only` | `183,314` | `57.0 ms` | **`53.0 ms`** | `71.9 ms` | **`0.74×`** | `gz 49,974 <= 50,060` |
+| `honeysql-runtime` | `259,895` | `36.3 ms` | **`34.6 ms`** | `58.2 ms` | **`0.59×`** | `gz 75,080 <= 76,378` |
+| `honeysql-compile` | `254,196` | `67.1 ms` | **`60.8 ms`** | `81.1 ms` | **`0.75×`** | `gz 73,170 <= 74,130` |
+| `malli-runtime` | `866,179` | `83.7 ms` | **`78.1 ms`** | `92.9 ms` | **`0.84×`** | structural-parity |
+| `malli-compile` | `766,815` | `125.7 ms` | **`111.5 ms`** | `140.1 ms` | **`0.80×`** | structural-parity |
+| `todomvc` | `1,032,155` | `75.8 ms` | **`73.5 ms`** | `125.0 ms` | **`0.59×`** | structural-parity |
+| `abnf` | `1,548,780` | `761.7 ms` | **`691.7 ms`** | `783.2 ms` | **`0.88×`** | structural-parity |
+| `penpot-render` | `12,477,249` | `856.8 ms` | **`809.0 ms`** | `1,540.7 ms` | **`0.53×`** | structural-parity |
+| `penpot-main` | `22,351,140` | `10,904.6 ms` | **`10,593.8 ms`** | `12,374.2 ms` | **`0.86×`** | structural-parity |
+| `logseq-main` | `7,245,949` | `5,319.1 ms` | **`5,016.9 ms`** | `7,310.6 ms` | **`0.69×`** | `gz 1,798,361 <= 1,813,002` |
+
+*(Thin timings above are from the `task-1080` `stage9_real_apps` run; PGO and Rust timings are from the `task-1101` `stage9_real_apps` run.)*
+
+### 800k LOC Benchmark (Investigator 4 verified on `52ac5f5de`, `j=16`, `--macro-memory-limit 2147483648`)
+
+| Build | Blood Wall / fp / gz | Rust Wall / fp / gz | Blood vs Rust |
+|---|---:|---:|---:|
+| `800k cold` | **`6,453.2 ms`** / `1,775.7 MiB` / `3,165,882 B` | `8,625.9 ms` / `2,583.2 MiB` / `3,290,746 B` | **`1.34×` faster**, `-31.3%` fp, `-3.79%` gz |
+| `800k warm0` | **`479.6 ms`** / `1,083.3 MiB` | `1,181.0 ms` / `1,437.7 MiB` | **`2.46×` faster**, `-24.6%` fp |
+| `800k inc-sem` | **`555.0 ms`** / `1,100.4 MiB` / `3,165,899 B` | `3,387.3 ms` / `2,230.7 MiB` / `3,290,765 B` | **`6.10×` faster**, `-50.7%` fp |

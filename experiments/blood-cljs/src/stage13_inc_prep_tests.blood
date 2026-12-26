@@ -53,6 +53,7 @@ priv struct BuildStep {
     kind: u8
     prepare_ns: u64
     js: str
+    chunks_json: str
     build_key: str
 }
 
@@ -62,11 +63,21 @@ priv fn run_step(
     defines: [light_cljs.defines.Define]
     save_on_miss: bool
 ) -> Result<BuildStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    run_step_asserts(src_dir, cache_dir, defines, false, save_on_miss)
+}
+
+priv fn run_step_asserts(
+    src_dir: str
+    cache_dir: str
+    defines: [light_cljs.defines.Define]
+    assertions_enabled: bool
+    save_on_miss: bool
+) -> Result<BuildStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let m = make_module()
     let cfg = light_cljs.compiler.CompileConfig {
         options: light_cljs.analyzer.default_options()
         slots: light_cljs.scheduler.SLOTS_ONE
-        assertions_enabled: false
+        assertions_enabled
         scope_override: .None
     }
     let copts = light_cljs.compile_cache.CacheOptions {
@@ -88,7 +99,7 @@ priv fn run_step(
         app_opts.defines.push(light_cljs.defines.Define { name: defines[di].name.clone(), value: move dv })
     }
     let inc_key = light_cljs.incremental_prepare.compute_build_key(
-        app_opts.optimize, app_opts.pseudo_names, app_opts.runtime_key,
+        app_opts.optimize, app_opts.pseudo_names, assertions_enabled, app_opts.runtime_key,
         app_opts.defines.view_of(), cc.compiled.program, m.fingerprint()
     )
     let miss_names: Vec<str> = []
@@ -107,12 +118,15 @@ priv fn run_step(
     )
     if inc_out.hit {
         let js = ""
+        let cjson = ""
         for fi in 0..inc_out.files.len() {
             if inc_out.files[fi].0.ends_with(".js") {
                 js = inc_out.files[fi].1.clone()
+            } else if inc_out.files[fi].0 == "chunks.json" {
+                cjson = inc_out.files[fi].1.clone()
             }
         }
-        return .Ok(BuildStep { hit: true, kind: inc_out.kind, prepare_ns: inc_out.prepare_ns, js, build_key: inc_key })
+        return .Ok(BuildStep { hit: true, kind: inc_out.kind, prepare_ns: inc_out.prepare_ns, js, chunks_json: cjson, build_key: inc_key })
     }
     let pre_opt = light_cljs.incremental_prepare.capture_pre_snapshot(
         inc_key, cc.compiled.program, cc.compiled.files.view_of(), app_opts, light_cljs.scheduler.SLOTS_ONE
@@ -151,7 +165,7 @@ priv fn run_step(
             }
         }
     }
-    .Ok(BuildStep { hit: false, kind: 0, prepare_ns: 0, js, build_key: inc_key })
+    .Ok(BuildStep { hit: false, kind: 0, prepare_ns: 0, js, chunks_json: "", build_key: inc_key })
 }
 
 priv fn run_fast_path_a() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
@@ -243,6 +257,12 @@ priv fn run_fast_path_b() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, st
     }
     if !s2.js.contains("737373") || s2.js.contains("424242") || s2.js.contains("987654321") {
         return .Err("edit2 output did not update cleanly")
+    }
+    // P2-1: verify chunks.json `"bytes"` reflects the spliced output length.
+    let expected_bytes = "\"bytes\": ${s2.js.len()}"
+    let expected_bytes_compact = "\"bytes\":${s2.js.len()}"
+    if !s2.chunks_json.contains(expected_bytes) && !s2.chunks_json.contains(expected_bytes_compact) {
+        return .Err("chunks.json bytes mismatch: expected ${s2.js.len()}, got ${s2.chunks_json}")
     }
     .Ok(())
 }
@@ -380,5 +400,119 @@ test "PagedBitSet.drain_into_bool handles multi-page indices and resets cleanly"
     pbs.drain_into_bool(mut dst2)
     for i in 0..n {
         assert dst2[i] == (i == 8193)
+    }
+}
+
+priv fn run_assert_and_side_effect_regressions() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    // P0-2: assertions_enabled toggle must change inc_key and miss cache.
+    let tmp = std.r#test.TempDir.with_prefix("s13-inc-p0-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let base = tmp.path()
+    let lib_src = make_lib_source("(def side-val (do (js/console.log \"SIDE_ONCE\") 7))\n(def counter (atom 10))\n(defn chk-pos [x] (assert (> x 0) \"must-pos\") x)\n")
+    let main_src1 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x) (lib/chk-pos x)))\n(defn main [x] (let [c (if false (do (swap! lib/counter inc) (+ @lib/counter lib/side-val)) 0)] (+ (or (compute x) 0) c)))\n"
+    let (src_dir, cache_dir) = match write_project(base, lib_src, main_src1) {
+        .Ok(p) => p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    let s_elided = match run_step_asserts(src_dir, cache_dir, [], false, true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s_elided.hit { tmp.close_quiet(); return .Err("expected cold miss") }
+    let s_asserts = match run_step_asserts(src_dir, cache_dir, [], true, false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s_asserts.build_key == s_elided.build_key {
+        tmp.close_quiet()
+        return .Err("P0-2: build_key did not change when assertions_enabled toggled")
+    }
+    if s_asserts.hit {
+        tmp.close_quiet()
+        return .Err("P0-2: assertions_enabled toggle must miss inc-prep cache")
+    }
+    if !s_asserts.js.contains("must-pos") {
+        tmp.close_quiet()
+        return .Err("P0-2: assertions_enabled=true build missed assert text")
+    }
+
+    // P0-1: dead-branch stateful/side-effecting prefix def flipped live must NOT clone prefix def.
+    let main_src2 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x) (lib/chk-pos x)))\n(defn main [x] (let [c (if true (do (swap! lib/counter inc) (+ @lib/counter lib/side-val)) 0)] (+ (or (compute x) 0) c)))\n"
+    std.sys.write_text("$src_dir/app/main.cljs", main_src2) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s_flip = match run_step_asserts(src_dir, cache_dir, [], false, false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    tmp.close_quiet()
+    let count_side: u64 = 0
+    let from: u64 = 0
+    while from < s_flip.js.len() {
+        let idx = s_flip.js.find_from("SIDE_ONCE", from) catch { NotFound => break }
+        count_side += 1
+        from = idx + 9
+    }
+    if count_side != 1 {
+        return .Err("P0-1: expected SIDE_ONCE exactly once, found ${count_side}")
+    }
+    .Ok(())
+}
+
+test "inc-prep P0-1 and P0-2 regressions: assertions cache key and no cloned prefix defs" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_assert_and_side_effect_regressions() }
+    assert res is .Ok(_)
+}
+
+priv fn emitted_code_to_str(ec: light_cljs.emitter.EmittedCode) -> str {
+    match ec {
+        .Single(s) => s.clone()
+        .Pieces { pieces, total_len, .. } => {
+            let b = std.bytes.Bytes.with_capacity(total_len)
+            for i in 0..pieces.len() { b.push_str(pieces[i]) }
+            std.bytes.Bytes.into_str(move b) ?? ""
+        }
+    }
+}
+
+test "FastResolver falls back on forward-referenced self-recursive variadic local" {
+    let src = ""
+    for i in 0..40u64 {
+        src.push("(defn pad-${i} [x] (+ x ${i}))\n")
+    }
+    src.push("(defn make-rec [k]\n")
+    src.push("  (fn self-fn [& args]\n")
+    src.push("    (if (seq args) (apply self-fn (rest args)) (+ k 42))))\n")
+    src.push("(defn run [x] (+ ((make-rec x) 1 2 3)")
+    for i in 0..40u64 {
+        src.push(" (pad-${i} x)")
+    }
+    src.push("))\n")
+    src.push("(js/console.log (run 5))\n")
+    let tree = light_cljs.parser.parse(src)?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    provide { std.tasks.PoolTasks } {
+        let s4 = light_cljs.scheduler.Slots { count: 4 }
+        let prepared = light_cljs.application.prepare_owned_application_with_slots(
+            light_cljs.analyzer.analyze(src, tree)?,
+            light_cljs.application.ApplicationOptions.new(.Advanced),
+            ctx,
+            s4
+        )
+        let opts = light_cljs.emitter.EmitOptions {
+            module: true
+            mapped: false
+            count_lkeys: false
+            force: true
+        }
+        let (ref_ec, ref_rt, _) = light_cljs.emitter.emit_application_parallel_with_slots(
+            prepared.program, ctx.manifest, ctx.tr, prepared.app, opts, s4
+        )
+        let (fast_ec, fast_rt, _) = light_cljs.emitter.emit_application_fast_with_slots(
+            prepared.program, ctx.manifest, ctx.tr, prepared.app, opts, s4
+        )
+        assert emitted_code_to_str(fast_ec) == emitted_code_to_str(ref_ec)
+        assert fast_rt.bytes == ref_rt.bytes
     }
 }

@@ -12,7 +12,7 @@ priv const CACHE_SUBDIR: str = "v1/inc-prep"
 priv const STATE_MAGIC: str = "BIS2"
 priv const EXT_MAGIC: str = "BIE2"
 priv const PREFIX_MAGIC: str = "BPP2"
-priv const FORMAT_VERSION: u32 = 3
+priv const FORMAT_VERSION: u32 = 4
 priv const MAX_CACHE_BYTES: u64 = 128u64 << 20
 priv const MAX_PULLED_DEFS: u64 = 64
 priv const MAX_PULLED_EXPRS: u64 = 512
@@ -654,6 +654,7 @@ priv fn is_eligible(prog: light_cljs.ir.Program, app_opts: light_cljs.applicatio
 pub fn compute_build_key(
     level: light_cljs.opt_level.OptimizationLevel
     pseudo_names: bool
+    assertions_enabled: bool
     runtime_key: Option<str>
     defines: [light_cljs.defines.Define]
     _prog: light_cljs.ir.Program
@@ -663,6 +664,7 @@ pub fn compute_build_key(
     fp.number(FORMAT_VERSION.to_u64())
     fp.text(level.name())
     fp.flag(pseudo_names)
+    fp.flag(assertions_enabled)
     match runtime_key {
         .Some(k) => { fp.present(); fp.text(k) }
         .None => fp.absent()
@@ -1554,6 +1556,43 @@ priv fn MiniExtractor.copy_recur(mut ex: MiniExtractor, prog: light_cljs.ir.Prog
     id
 }
 
+priv fn is_pure_inlineable_prefix_def(prog: light_cljs.ir.Program, def_id: light_cljs.ir.ExprId) -> bool {
+    if def_id.index >= prog.exprs.len() { return false }
+    let .Def { init, test_expr, once, .. } = prog.exprs[def_id.index].kind else {
+        return false
+    }
+    let .Some(cur_id) = init.to_opt() else { return false }
+    if test_expr.is_some() || once { return false }
+    let cur = cur_id.index
+    for _ in 0..8u64 {
+        if cur >= prog.exprs.len() { return false }
+        match prog.exprs[cur].kind {
+            .WithMeta { value, .. } => { cur = value.index }
+            .NamespaceView { value, .. } => { cur = value.index }
+            .Do(sp) if sp.count() == 1 => { cur = prog.expr_slice(sp)[0].index }
+            .Fn(_) | .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_) | .CoreFn(_) => return true
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn patch_chunks_json_bytes(chunks_json: str, new_bytes: u64) -> str {
+    let marker = "\"bytes\":"
+    let pos = chunks_json.find(marker) catch { NotFound => return chunks_json.clone() }
+    let i = pos + marker.len()
+    let bs: [u8] = chunks_json
+    while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+    let dstart = i
+    while i < bs.len() && bs[i] >= '0' && bs[i] <= '9' { i += 1 }
+    if i == dstart { return chunks_json.clone() }
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 16)
+    out.push_bytes(bs[0..dstart])
+    out.push_u64(new_bytes)
+    out.push_bytes(bs[i..bs.len()])
+    std.bytes.Bytes.into_str(move out) ?? chunks_json.clone()
+}
+
 priv fn MiniExtractor.copy_global(mut ex: MiniExtractor, prog: light_cljs.ir.Program, g: light_cljs.ir.GlobalId) -> light_cljs.ir.GlobalId {
     if ex.global_map.lookup(g.index) is .Some(id) { return id }
     let src = prog.globals[g.index]
@@ -1583,7 +1622,7 @@ priv fn MiniExtractor.copy_global(mut ex: MiniExtractor, prog: light_cljs.ir.Pro
         let pk = pair_key(src.ns, src.name)
         if ex.inlined_set.contains(pk) {
             if ex.prefix_defs.lookup(pk) is .Some(def_id) {
-                if check_p1_expr_ok(prog, def_id, ex.leaf_ns, false, true) && ex.pulled_seen.insert(g.index) {
+                if is_pure_inlineable_prefix_def(prog, def_id) && check_p1_expr_ok(prog, def_id, ex.leaf_ns, false, true) && ex.pulled_seen.insert(g.index) {
                     ex.pulled_defs += 1
                     ex.pulled_queue.push(g)
                     ex.ext_global_bits.push(0u32)
@@ -2028,10 +2067,18 @@ pub fn save_incremental_snapshot(
     for i in 0..leaf_emitted_ext_deps.len() {
         let _ = emitted_set.insert(pair_key(leaf_emitted_ext_deps[i].0, leaf_emitted_ext_deps[i].1))
     }
+    let prefix_emitted_globals: Set<str> = Set.new()
+    for gi in 0..prog.globals.len() {
+        let g = prog.globals[gi]
+        if g.ns != pre.leaf_ns && gi < cap.g_short.len() && !cap.g_short[gi].is_empty() {
+            let _ = prefix_emitted_globals.insert(pair_key(g.ns, g.name))
+        }
+    }
     let inlined_prefix_globals: Vec<(str, str)> = []
     for i in 0..pre.pre_leaf_ext_refs.len() {
         let p = pre.pre_leaf_ext_refs[i]
-        if !emitted_set.contains(pair_key(p.0, p.1)) {
+        let pk = pair_key(p.0, p.1)
+        if !emitted_set.contains(pk) && !prefix_emitted_globals.contains(pk) {
             inlined_prefix_globals.push((p.0.clone(), p.1.clone()))
         }
     }
@@ -2428,9 +2475,10 @@ pub fn try_incremental_release(
     }
     let .Some((pst, pen)) = decode_prefix_range(raw_prefix.view_of()) else { return IncBuildOutcome.miss() }
     let spliced = splice_prefix_bytes(raw_prefix.view_of()[pst..pen], leaf_keyed, state.suffix)
+    let updated_chunks_json = patch_chunks_json_bytes(state.chunks_json, spliced.len())
     let out_files: Vec<(str, str)> = [
         (state.out_file_name.clone(), move spliced)
-        ("chunks.json", state.chunks_json.clone())
+        ("chunks.json", move updated_chunks_json)
     ]
     state.ns_hashes[dirty_idx] = new_leaf_hash
     state.file_hashes = move cur_file_hashes
