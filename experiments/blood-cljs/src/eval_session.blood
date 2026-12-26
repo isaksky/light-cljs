@@ -4,7 +4,7 @@ namespace light_cljs.eval_session
 // Port of `src/eval_session.rs` (1,096 LOC) using flat Blood `v0.0.22` structs.
 
 const BOOT_STEP_LIMIT: i64 = 200000000
-const FORM_STEP_LIMIT: i64 = 100000000
+const FORM_STEP_LIMIT: i64 = 10000000000
 
 @derive(Copy, Eq)
 pub struct PrintOptions {
@@ -350,11 +350,14 @@ priv fn boot_base_eval_vm() -> Result<bbp.vm.eval_core.SessionVm, light_cljs.eva
     init_b.push_str(r"globalThis.__lightHas = (id) => globalThis.__lightHandles.has(id); ")
     init_b.push_str(r"globalThis.__lightRelease = (id) => globalThis.__lightHandles.delete(id); ")
     init_b.push_str(r"globalThis.__lightSetNs = (name) => { const r = globalThis.__lightRt; r.core.currentNs = r.core.createNs(r.symbol(null, name)); return null; }; ")
-    init_b.push_str(r"globalThis.__lightErrText = ''; ")
-    init_b.push_str(r"globalThis.__lightClearErr = () => { globalThis.__lightRt.core.replError = null; globalThis.__lightErrText = ''; return null; }; ")
-    init_b.push_str(r"globalThis.__lightLastErr = () => { const e = globalThis.__lightRt.core.replError; return globalThis.__lightAlloc(e == null ? null : e); }; ")
+    init_b.push_str(r"globalThis.__lightErrText = ''; globalThis.__lightLastExc = null; ")
+    init_b.push_str(r"globalThis.__lightClearErr = () => { globalThis.__lightLastExc = null; globalThis.__lightErrText = ''; return null; }; ")
+    init_b.push_str(r"globalThis.__lightLastErr = () => { const e = globalThis.__lightLastExc; return globalThis.__lightAlloc(e == null ? null : e); }; ")
     init_b.push_str(r"globalThis.__lightFmtErr = (r, e) => { const cm = r.compilerExceptionMessage ? r.compilerExceptionMessage(e) : undefined; if (cm && cm !== 'Error') return String(cm); if (e instanceof Error) { const n = e.name ? String(e.name) : 'Error'; const m = e.message != null && String(e.message) !== '' ? String(e.message) : ''; return m ? (n + ': ' + m) : n; } return String(e); }; ")
-    init_b.push_str(r"globalThis.__lightRunUnit = (fn) => { const r = globalThis.__lightRt; try { return globalThis.__lightAlloc(fn(r)); } catch (e) { r.core.replError = e; globalThis.__lightErrText = globalThis.__lightFmtErr(r, e); throw new Error(globalThis.__lightErrText); } }; ")
+    init_b.push_str(r"globalThis.__lightReplCommit = (id) => { const c = globalThis.__lightRt.core; const v = globalThis.__lightHandles.get(id); c.replThree = c.replTwo; c.replTwo = c.replOne; c.replOne = v; return null; }; ")
+    init_b.push_str(r"globalThis.__lightReplMakeErr = (msg, phase, file, line, col) => { const r = globalThis.__lightRt; const entries = [r.keyword(null, 'phase'), r.keyword(null, phase)]; if (file != null) { entries.push(r.keyword(null, 'file'), file, r.keyword(null, 'line'), line, r.keyword(null, 'column'), col); } r.core.replError = r.core.exInfo(msg, r.mapFromArray(entries)); return null; }; ")
+    init_b.push_str(r"globalThis.__lightSetFile = (f) => { globalThis.__lightRt.core.sourceFile = f; return null; }; ")
+    init_b.push_str(r"globalThis.__lightRunUnit = (fn) => { const r = globalThis.__lightRt; try { return globalThis.__lightAlloc(fn(r)); } catch (e) { globalThis.__lightLastExc = e; r.core.replError = e; globalThis.__lightErrText = globalThis.__lightFmtErr(r, e); throw new Error(globalThis.__lightErrText); } }; ")
     init_b.push_str(r"globalThis.__lightPrint = (id) => { const r = globalThis.__lightRt; return r.core.printForHost(globalThis.__lightHandles.get(id)); }; ")
     init_b.push_str(r"globalThis.__lightNumber = (id) => { const v = globalThis.__lightHandles.get(id); if (typeof v !== 'number') throw new Error('value is not a number'); return v; }; ")
     init_b.push_str(r"globalThis.__lightString = (id) => { const v = globalThis.__lightHandles.get(id); if (typeof v !== 'string') throw new Error('value is not a string'); return v; }; ")
@@ -363,7 +366,7 @@ priv fn boot_base_eval_vm() -> Result<bbp.vm.eval_core.SessionVm, light_cljs.eva
     init_b.push_str(r"globalThis.__lightHasBinding = (name, isCore) => { const t = isCore ? globalThis.__lightRt.core : globalThis.__lightApplicationRoots$LKEY; return Object.prototype.hasOwnProperty.call(t, name); }; ")
     init_b.push_str(r"globalThis.__lightDeleteBinding = (name, isCore) => { const t = isCore ? globalThis.__lightRt.core : globalThis.__lightApplicationRoots$LKEY; delete t[name]; return null; }; ")
     init_b.push_str(r"globalThis.__lightLookup = (name, isCore) => { const t = isCore ? globalThis.__lightRt.core : globalThis.__lightApplicationRoots$LKEY; if (!Object.prototype.hasOwnProperty.call(t, name)) throw new Error('missing binding: ' + name); return globalThis.__lightAlloc(t[name]); }; ")
-    init_b.push_str(r"globalThis.__lightCall = (fnId, argIds) => { const f = globalThis.__lightHandles.get(fnId); const args = argIds.map(i => globalThis.__lightHandles.get(i)); const r = globalThis.__lightRt; try { return globalThis.__lightAlloc(f.apply(null, args)); } catch (e) { r.core.replError = e; globalThis.__lightErrText = globalThis.__lightFmtErr(r, e); throw new Error(globalThis.__lightErrText); } }; ")
+    init_b.push_str(r"globalThis.__lightCall = (fnId, argIds) => { const f = globalThis.__lightHandles.get(fnId); const args = argIds.map(i => globalThis.__lightHandles.get(i)); const r = globalThis.__lightRt; try { return globalThis.__lightAlloc(f.apply(null, args)); } catch (e) { globalThis.__lightLastExc = e; r.core.replError = e; globalThis.__lightErrText = globalThis.__lightFmtErr(r, e); throw new Error(globalThis.__lightErrText); } }; ")
     init_b.push_str("null;")
     let init_js = init_b.to_str() ?? "null;"
     let r1 = vm.eval_script(init_js, FORM_STEP_LIMIT)
@@ -554,8 +557,8 @@ pub fn EvalSession.from_bbps_bytes(
 
 priv fn load_or_build_eval_snapshot() -> Result<EvalRuntimeSnapshot, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("es-v3", rt_src, "eval-base-v3")
-    if bbp.vm.runtime_cache.load_cached_image("es-v3", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("es-v4", rt_src, "eval-base-v4")
+    if bbp.vm.runtime_cache.load_cached_image("es-v4", key) is .Some(bytes) {
         let ctrl = bbp.vm.snapshot.SnapControl.default()
         if bbp.vm.service_image.decode_lazy(bytes, mut ctrl) is .Some(snap) {
             return .Ok(EvalRuntimeSnapshot { snap: move snap })
@@ -563,7 +566,7 @@ priv fn load_or_build_eval_snapshot() -> Result<EvalRuntimeSnapshot, light_cljs.
     }
     let base = EvalSession.capture_base_snapshot()?
     let img = bbp.vm.service_image.encode(base.snap)
-    let _ = bbp.vm.runtime_cache.save_cached_image("es-v3", key, img)
+    let _ = bbp.vm.runtime_cache.save_cached_image("es-v4", key, img)
     .Ok(move base)
 }
 
@@ -572,8 +575,8 @@ pub fn EvalSession.new_cached_with_id(
     identity: u64
 ) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("es-v3", rt_src, "eval-base-v3")
-    let sess = if bbp.vm.runtime_cache.load_cached_image("es-v3", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("es-v4", rt_src, "eval-base-v4")
+    let sess = if bbp.vm.runtime_cache.load_cached_image("es-v4", key) is .Some(bytes) {
         let opts_try = opts.clone_options()
         match EvalSession.from_bbps_bytes(bytes, move opts_try, identity) {
             .Ok(s) => move s
@@ -587,7 +590,7 @@ pub fn EvalSession.new_cached_with_id(
         let ctrl = bbp.vm.snapshot.SnapControl.default()
         if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
             let img = bbp.vm.service_image.encode(snap)
-            let _ = bbp.vm.runtime_cache.save_cached_image("es-v3", key, img)
+            let _ = bbp.vm.runtime_cache.save_cached_image("es-v4", key, img)
         }
         finalize_eval_session(move vm, move opts, identity)?
     }
@@ -854,6 +857,28 @@ pub fn EvalSession.last_exception(mut s: EvalSession) -> Result<ValueHandle, lig
         return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
     }
     .Ok(ValueHandle { id: bbp.vm.eval_core.to_number(s.vm.heap, r.value).to_u64(), session_id: s.identity })
+}
+
+pub fn EvalSession.has_last_exception(mut s: EvalSession) -> bool {
+    let r = s.vm.eval_script("globalThis.__lightLastExc != null;", FORM_STEP_LIMIT)
+    if r.status != .Returned { return false }
+    bbp.vm.eval_core.to_bool(s.vm.heap, r.value)
+}
+
+pub fn EvalSession.remember_repl_result(mut s: EvalSession, h: ValueHandle) {
+    let _ = s.vm.eval_script("globalThis.__lightReplCommit(${h.id});", FORM_STEP_LIMIT)
+}
+
+pub fn EvalSession.remember_repl_error(mut s: EvalSession, msg: str, phase: str, file: str, line: u64, col: u64) {
+    let mlit = js_str(msg)
+    let plit = js_str(phase)
+    let flit = js_str(file)
+    let _ = s.vm.eval_script("globalThis.__lightReplMakeErr($mlit, $plit, $flit, $line, $col);", FORM_STEP_LIMIT)
+}
+
+pub fn EvalSession.set_file(mut s: EvalSession, file_name: str) {
+    let flit = js_str(file_name)
+    let _ = s.vm.eval_script("globalThis.__lightSetFile($flit);", FORM_STEP_LIMIT)
 }
 
 pub fn EvalSession.bind(

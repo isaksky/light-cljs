@@ -712,6 +712,16 @@ priv fn WatchBuildState.step_with_session(
     changed: [str],
     deleted: [str]
 ) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    w.step_with_session_inner(mut session, changed, deleted, true)
+}
+
+priv fn WatchBuildState.step_with_session_inner(
+    mut w: WatchBuildState,
+    mut session: light_cljs.dev_session.DevSession,
+    changed: [str],
+    deleted: [str],
+    include_server_state: bool
+) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let recompile_deleted: Vec<str> = []
     for i in 0..deleted.len() {
         let dp = deleted[i]
@@ -1018,20 +1028,28 @@ priv fn WatchBuildState.step_with_session(
     for i in 0..w.ns_order.len() {
         let _ = w.published.insert(w.ns_order[i].clone())
     }
-    if session.compiler.program is .Some(p) {
-        w.index = light_cljs.dev_nrepl.build_index(p)
+    let step_index = if include_server_state {
+        if session.compiler.program is .Some(p) {
+            light_cljs.dev_nrepl.build_index(p)
+        } else {
+            light_cljs.dev_nrepl.NreplIndex.empty()
+        }
+    } else {
+        light_cljs.dev_nrepl.NreplIndex.empty()
     }
+    let all_u = if include_server_state { w.all_units_ordered() } else { [] }
+    session.collect_garbage_if_dirty()
     StepResult {
         did_work: true
         recompiled: move recompiled
         delta: move delta
         error: .None
-        all_units: w.all_units_ordered()
+        all_units: move all_u
         before_load: clone_hooks(w.before_load.view_of())
         after_load: clone_hooks(w.after_load.view_of())
         once: clone_strs(w.once.view_of())
         always: clone_strs(w.always.view_of())
-        index: light_cljs.dev_nrepl.NreplIndex.clone_index(w.index)
+        index: move step_index
         reload_page
     }
 }
@@ -1043,6 +1061,17 @@ pub fn WatchBuildState.step(
 ) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let session = w.take_session()
     let res = w.step_with_session(mut session, changed, deleted)
+    w.session = move session
+    move res
+}
+
+priv fn WatchBuildState.step_local(
+    mut w: WatchBuildState,
+    changed: [str],
+    deleted: [str]
+) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let session = w.take_session()
+    let res = w.step_with_session_inner(mut session, changed, deleted, false)
     w.session = move session
     move res
 }
@@ -1304,7 +1333,6 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                                             let acc = light_cljs.compile_stats.LiveCounts.zero()
                                             let vr: u64 = 0
                                             for s_item in mut ss {
-                                                s_item.collect_garbage()
                                                 acc = light_cljs.compile_stats.LiveCounts.add(acc, s_item.live_counts())
                                                 vr += s_item.value_roots()
                                             }
@@ -1366,7 +1394,7 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
             if !changed.is_empty() || !deleted.is_empty() {
                 stamps_all[bi] = move curr
                 let t1 = std.sys.Clock.now()
-                let res = watch_states[bi].step(changed.view_of(), deleted.view_of())
+                let res = watch_states[bi].step_local(changed.view_of(), deleted.view_of())
                 if res.did_work {
                     let ms = (std.sys.Clock.now() - t1) / 1000000
                     let names = if res.recompiled.is_empty() {
@@ -1378,7 +1406,6 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                         .None => {
                             std.sys.Stdio.eprintln("light-cljs: recompiled $names in $ms ms")
                             if opts_list[bi].stats {
-                                watch_states[bi].session.collect_garbage()
                                 let live = watch_states[bi].session.live_counts()
                                 let roots = watch_states[bi].session.value_roots()
                                 std.sys.Stdio.eprintln("light-cljs: live ${live.summary()} value-roots=$roots")

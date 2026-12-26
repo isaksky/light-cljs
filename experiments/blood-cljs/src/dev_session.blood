@@ -800,6 +800,10 @@ pub fn DevSession.collect_garbage(mut s: DevSession) {
     s.compiler.state.macro_host.collect_garbage()
 }
 
+pub fn DevSession.collect_garbage_if_dirty(mut s: DevSession) {
+    s.compiler.state.macro_host.collect_garbage_if_dirty()
+}
+
 pub fn DevSession.live_counts(s: DevSession) -> light_cljs.compile_stats.LiveCounts {
     s.compiler.state.macro_host.live_counts()
 }
@@ -1225,8 +1229,6 @@ priv fn DevSession.compile_form_into(
     let f_text = read.source_text.clone()
     let sp0 = read.span_start
     let sp1 = read.span_end
-    // Keep a re-read copy for `analyze_one` because `directive` borrows/moves `read`.
-    let analysis_read = clone_read_form_with_sub_datum(read, read.form.data[read.form.root.index])
     let loaded_snap = clone_str_set(s.loaded)
     let prov_snap = clone_opt_provider(s.provider)
     let dir_opt = s.compiler.directive(read) { req => hosted_with(loaded_snap, prov_snap, req) }?
@@ -1244,7 +1246,7 @@ priv fn DevSession.compile_form_into(
         }
         return s.drain_lazy(mut actions)
     }
-    let (unit, prog, regs, defined, defined_macros) = s.analyze_one_io(analysis_read)?
+    let (unit, prog, regs, defined, defined_macros) = s.analyze_one_io(read)?
     if s.loading.is_empty() && s.has_provisional {
         for i in 0..defined.len() {
             if defined[i].0 == s.provisional_ns {

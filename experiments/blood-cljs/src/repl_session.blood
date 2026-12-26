@@ -185,13 +185,15 @@ priv fn finalize_repl_session(
         stats: opts.stats
         engine: opts.engine.clone()
     }
+    let st = light_cljs.analyzer.InteractiveState.new()
+    st.macro_host.set_record_deltas(false)
     let s = ReplSession {
         vm: move vm
         manifest: light_cljs.runtime_manifest.RuntimeManifest.empty()
         terse: light_cljs.terse.TerseRuntime.empty()
         ns: "cljs.user"
         ns_contexts: Map.new()
-        state: light_cljs.analyzer.InteractiveState.new()
+        state: move st
         loaded_namespaces: Set.new()
         loading_stack: []
         roots: move root_vec
