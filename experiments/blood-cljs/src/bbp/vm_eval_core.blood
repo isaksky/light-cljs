@@ -52,6 +52,7 @@ pub enum ObjKind {
     JsGenerator
     JsAsyncGenerator
     Error
+    BoxedPrim
 }
 
 @derive(Copy, Eq)
@@ -897,6 +898,11 @@ pub struct VmHeap {
     pub prop_vec_pool: Vec<Vec<Prop>> = []
     pub elem_vec_pool: Vec<Vec<bbp.vm.value.Value>> = []
     pub cljs_intrin: CljsIntrinsics = CljsIntrinsics.empty()
+    pub has_memory_limit: bool = false
+    pub memory_limit: u64 = 0
+    pub has_stack_limit: bool = false
+    pub max_frames: u64 = 0
+    pub max_stack_slots: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -1098,6 +1104,12 @@ pub fn VmHeap.alloc_array_with_elems(mut h: VmHeap, cap: u64) -> u64 {
 
 pub fn VmHeap.alloc_obj(mut h: VmHeap, kind: ObjKind, proto: Option<u32>) -> u32 {
     let id = h.objs.len().to_u32()
+    if h.has_memory_limit && (h.memory_limit < 4194304 || (id & 63) == 0) {
+        let est = h.objs.len() * 64 + h.units.len() * 2 + h.gc_buf_bytes
+        if est > h.memory_limit {
+            h.fault = .MemoryLimit
+        }
+    }
     h.objs.push(new_obj_rec(kind, proto))
     id
 }
@@ -1139,6 +1151,12 @@ pub fn VmHeap.intern_empty_str(mut h: VmHeap) -> bbp.vm.value.Value {
 
 pub fn VmHeap.intern_u16(mut h: VmHeap, src: [u16]) -> bbp.vm.value.Value {
     if src.is_empty() { return h.intern_empty_str() }
+    if h.has_memory_limit && (h.memory_limit < 4194304 || src.len() >= 1024) {
+        let est = h.objs.len() * 64 + (h.units.len() + src.len()) * 2 + h.gc_buf_bytes
+        if est > h.memory_limit {
+            h.fault = .MemoryLimit
+        }
+    }
     let start = h.units.len()
     h.units.reserve(src.len())
     for u in src { h.units.push(u) }
@@ -1494,6 +1512,9 @@ pub fn to_number(h: VmHeap, v: bbp.vm.value.Value) -> f64 {
     }
     if bbp.vm.value.is_object(v) {
         let oid = bbp.vm.value.id(v).to_u64()
+        if oid < h.objs.len() && h.objs[oid].kind is .BoxedPrim {
+            return to_number(h, h.objs[oid].cell_val)
+        }
         if oid < h.objs.len() && h.objs[oid].kind is .JsDate {
             return h.dates[h.objs[oid].func_id.to_u64()]
         }
@@ -1577,6 +1598,7 @@ pub fn to_str_utf8(h: VmHeap, v: bbp.vm.value.Value) -> str {
                     if ms.is_empty() { return ns }
                     return "$ns: $ms"
                 }
+                .BoxedPrim => return to_str_utf8(h, h.objs[oid].cell_val)
                 .Plain => {
                     if is_error_like(h, oid) {
                         let nv = h.get_prop(v, "name")
@@ -1818,6 +1840,18 @@ pub fn abstract_eq(h: VmHeap, a: bbp.vm.value.Value, b: bbp.vm.value.Value) -> b
     if (bbp.vm.value.is_number(a) && bbp.vm.value.is_string(b))
         || (bbp.vm.value.is_string(a) && bbp.vm.value.is_number(b)) {
         return to_number(h, a) == to_number(h, b)
+    }
+    if bbp.vm.value.is_object(a) && !bbp.vm.value.is_object(b) && !bbp.vm.value.is_null(b) && !bbp.vm.value.is_undefined(b) {
+        let oid = bbp.vm.value.id(a).to_u64()
+        if oid < h.objs.len() && h.objs[oid].kind is .BoxedPrim {
+            return abstract_eq(h, h.objs[oid].cell_val, b)
+        }
+    }
+    if bbp.vm.value.is_object(b) && !bbp.vm.value.is_object(a) && !bbp.vm.value.is_null(a) && !bbp.vm.value.is_undefined(a) {
+        let oid = bbp.vm.value.id(b).to_u64()
+        if oid < h.objs.len() && h.objs[oid].kind is .BoxedPrim {
+            return abstract_eq(h, a, h.objs[oid].cell_val)
+        }
     }
     a.word == b.word
 }
@@ -2084,6 +2118,17 @@ pub fn VmHeap.get_prop(h: VmHeap, obj: bbp.vm.value.Value, key: str) -> bbp.vm.v
     if bbp.vm.value.is_object(obj) {
         let oid = bbp.vm.value.id(obj).to_u64()
         if oid < h.objs.len() {
+            if h.objs[oid].kind is .BoxedPrim {
+                let pv = h.objs[oid].cell_val
+                if bbp.vm.value.is_string(pv) {
+                    if key == "length" { return bbp.vm.value.number(h.str_len(pv).to_f64()) }
+                    if parse_array_index(key) is .Some(idx) {
+                        if idx < h.str_len(pv) {
+                            return bbp.vm.value.js_hole()
+                        }
+                    }
+                }
+            }
             if h.objs[oid].kind is .Array || h.objs[oid].kind is .Arguments {
                 if key == "length" {
                     return bbp.vm.value.number(h.objs[oid].elems.len().to_f64())
@@ -2127,6 +2172,11 @@ pub fn VmHeap.get_prop_sym(h: VmHeap, obj: bbp.vm.value.Value, sym_id: i64) -> b
 }
 
 pub fn VmHeap.get_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value) -> bbp.vm.value.Value needs { HostStringBridge } {
+    if bbp.vm.value.is_null(obj) || bbp.vm.value.is_undefined(obj) {
+        let target = if bbp.vm.value.is_null(obj) { "null" } else { "undefined" }
+        let _ = h.throw_error(h.type_err_proto, "TypeError", "Cannot read properties of $target")
+        return bbp.vm.value.js_undefined()
+    }
     if bbp.vm.value.is_object(obj) {
         let poid = bbp.vm.value.id(obj).to_u64()
         if poid < h.objs.len() && h.objs[poid].kind is .JsProxy {
@@ -2174,7 +2224,7 @@ pub fn VmHeap.get_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit
             if ok0 is .Closure && (h.objs[oid0].cell_init || h.objs[oid0].cell_immutable) {
                 maybe_materialize_closure_key(mut h, code, oid0, key_val)
             }
-            if !(ok0 is .Array || ok0 is .Arguments || ok0 is .JsTypedArray || ok0 is .JsRegExp || ok0 is .JsMap || ok0 is .JsSet || ok0 is .JsProxy) {
+            if !(ok0 is .Array || ok0 is .Arguments || ok0 is .JsTypedArray || ok0 is .JsRegExp || ok0 is .JsMap || ok0 is .JsSet || ok0 is .JsProxy || ok0 is .BoxedPrim) {
                 if find_prop_chain_str_val(h, obj, key_val) is .Some(found_opt) {
                     match found_opt {
                         .Some((oid, pi)) => {
@@ -2227,6 +2277,18 @@ pub fn VmHeap.get_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit
     if bbp.vm.value.is_object(obj) {
         let oid = bbp.vm.value.id(obj).to_u64()
         if oid < h.objs.len() {
+            if h.objs[oid].kind is .BoxedPrim {
+                let pv = h.objs[oid].cell_val
+                if bbp.vm.value.is_string(pv) {
+                    if key == "length" { return bbp.vm.value.number(h.str_len(pv).to_f64()) }
+                    if parse_array_index(key) is .Some(idx) {
+                        if idx < h.str_len(pv) {
+                            let ch: [u16] = [h.str_unit(pv, idx)]
+                            return h.intern_u16(ch)
+                        }
+                    }
+                }
+            }
             if h.objs[oid].kind is .Array || h.objs[oid].kind is .Arguments {
                 if key == "length" {
                     return bbp.vm.value.number(h.objs[oid].elems.len().to_f64())
@@ -2362,7 +2424,7 @@ pub fn VmHeap.has_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit
                         return true
                     }
                 }
-                if !(ok0 is .Array || ok0 is .Arguments || ok0 is .JsTypedArray || ok0 is .JsRegExp || ok0 is .JsMap || ok0 is .JsSet || ok0 is .JsProxy) {
+                if !(ok0 is .Array || ok0 is .Arguments || ok0 is .JsTypedArray || ok0 is .JsRegExp || ok0 is .JsMap || ok0 is .JsSet || ok0 is .JsProxy || ok0 is .BoxedPrim) {
                     if find_prop_chain_str_val(h, obj, key_val) is .Some(found_opt) {
                         return found_opt.is_some()
                     }
@@ -2513,6 +2575,11 @@ pub fn VmHeap.define_accessor_prop(mut h: VmHeap, oid: u64, key: str, sym_id: i6
 }
 
 pub fn VmHeap.set_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, obj: bbp.vm.value.Value, key_val: bbp.vm.value.Value, val: bbp.vm.value.Value) needs { HostStringBridge } {
+    if bbp.vm.value.is_null(obj) || bbp.vm.value.is_undefined(obj) {
+        let target = if bbp.vm.value.is_null(obj) { "null" } else { "undefined" }
+        let _ = h.throw_error(h.type_err_proto, "TypeError", "Cannot set properties of $target")
+        return
+    }
     if !bbp.vm.value.is_object(obj) { return }
     let oid = bbp.vm.value.id(obj).to_u64()
     if oid >= h.objs.len() { return }
@@ -3611,8 +3678,12 @@ priv fn push_call_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64,
         return false
     }
     let f = code.functions[fid]
-    let lb = h.locals.len()
     let n_locals = f.locals.to_u64()
+    if h.has_stack_limit && (h.frames.len() >= h.max_frames || h.locals.len() + h.operands.len() + n_locals > h.max_stack_slots) {
+        h.fault = .StackLimit
+        return false
+    }
+    let lb = h.locals.len()
     for _ in 0..n_locals { h.locals.push(bbp.vm.value.js_undefined()) }
     for i in 0..args.len() {
         if i < f.params.to_u64() { h.locals[lb + i] = args[i] }
@@ -3854,7 +3925,8 @@ priv fn handle_call_fail(mut h: VmHeap, stop_depth: u64) -> Option<EvalResult> {
         return raise_val(mut h, ev, stop_depth)
     }
     if !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame >= stop_depth {
-        if fault_to_error_obj(mut h, h.fault) is .Some(err_obj) {
+        let hf = h.fault
+        if fault_to_error_obj(mut h, hf) is .Some(err_obj) {
             h.fault = .None
             return raise_val(mut h, err_obj, stop_depth)
         }
@@ -13463,6 +13535,10 @@ priv fn run_until_depth_inner(
     let cbase: u64 = 0
     let pc: u64 = 0
     loop {
+        if h.fault != .None {
+            h.steps = steps
+            return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps })
+        }
         let cur_flen = h.frames.len()
         if cur_flen != cached_flen {
             if cur_flen <= stop_depth {
@@ -15076,7 +15152,16 @@ pub fn SessionVm.eval_gsp_bridged(mut s: SessionVm, gsp: [u8], step_limit: i64) 
     s.heap.handlers.clear()
     let entry = make_closure(mut s.heap, s.code, entry_fid, [])
     let limit = s.heap.steps + step_limit
-    let _ = push_call(mut s.heap, mut s.code, limit, entry, bbp.vm.value.js_undefined(), [], false)
+    if !push_call(mut s.heap, mut s.code, limit, entry, bbp.vm.value.js_undefined(), [], false) || s.heap.fault != .None {
+        let ft = if s.heap.fault != .None { s.heap.fault } else { bbp.vm.code.Fault.InvalidState }
+        s.heap.frames.clear()
+        s.heap.locals.clear()
+        s.heap.operands.clear()
+        s.heap.handlers.clear()
+        s.heap.threw = false
+        s.heap.fault = .None
+        return EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: ft, steps: s.heap.steps }
+    }
     match run_until_depth_b(mut s.heap, mut s.code, limit, 0) {
         .Some(res) => {
             if res.status != .Returned {
@@ -15265,11 +15350,43 @@ pub fn SessionVm.install_repl_io(mut s: SessionVm) {
     bbp.vm.eval_builtins.install_repl_io_builtins(mut s.heap)
 }
 
+pub fn SessionVm.set_limits(mut s: SessionVm, memory_limit: Option<u64>, stack_limit: Option<u64>) {
+    match memory_limit {
+        .Some(ml) => {
+            s.heap.has_memory_limit = true
+            s.heap.memory_limit = ml
+        }
+        .None => {
+            s.heap.has_memory_limit = false
+            s.heap.memory_limit = 0
+        }
+    }
+    match stack_limit {
+        .Some(sl) => {
+            s.heap.has_stack_limit = true
+            s.heap.max_stack_slots = sl / 8
+            let f: u64 = if sl < 2048 { 1 } else { sl / 128 }
+            s.heap.max_frames = if f > 10000 { 10000 } else { f }
+        }
+        .None => {
+            s.heap.has_stack_limit = false
+            s.heap.max_stack_slots = 0
+            s.heap.max_frames = 0
+        }
+    }
+}
+
 pub fn SessionVm.run_jobs(mut s: SessionVm, step_limit: i64) -> EvalResult {
+    provide { HostStringBridge.None } {
+        s.run_jobs_bridged(step_limit)
+    }
+}
+
+pub fn SessionVm.run_jobs_bridged(mut s: SessionVm, step_limit: i64) -> EvalResult needs { HostStringBridge } {
     if !s.initialized {
         return EvalResult { status: .Returned, value: bbp.vm.value.js_undefined(), fault: .None, steps: s.heap.steps }
     }
-    run_jobs(mut s.heap, mut s.code, step_limit)
+    run_jobs_b(mut s.heap, mut s.code, step_limit)
 }
 
 pub fn SessionVm.unhandled_rejections(s: SessionVm) -> Vec<str> {

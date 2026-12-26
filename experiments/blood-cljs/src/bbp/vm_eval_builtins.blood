@@ -126,6 +126,8 @@ const B_STR_P_CONCAT: u32 = 123
 const B_STR_P_MATCH: u32 = 124
 const B_STR_P_TO_STRING: u32 = 125
 const B_STR_P_SEARCH: u32 = 126
+const B_STR_P_SUBSTR: u32 = 127
+const B_STR_P_VALUE_OF: u32 = 128
 
 // Number statics & proto (130..145)
 const B_NUM_IS_FINITE: u32 = 130
@@ -221,6 +223,7 @@ const B_JSON_STRINGIFY: u32 = 271
 // Error.prototype (280)
 const B_ERR_P_TO_STR: u32 = 280
 const B_BOOL_P_TO_STR: u32 = 281
+const B_BOOL_P_VALUE_OF: u32 = 282
 
 // Proxy / Object extensions / Reflect / Console (290..305)
 const B_PROXY: u32 = 290
@@ -325,11 +328,13 @@ const B_ERR_IS_ERROR: u32 = 399
 const B_EVAL: u32 = 400
 const B_URI_ERROR: u32 = 401
 const B_EVAL_ERROR: u32 = 402
+const B_HOST_READ_IN: u32 = 403
 
 pub fn install_repl_io_builtins(mut h: bbp.vm.eval_core.VmHeap) {
     let gid = h.global_id
     def_method(mut h, gid, "__lightHostWriteOut", B_HOST_WRITE_OUT)
     def_method(mut h, gid, "__lightHostWriteErr", B_HOST_WRITE_ERR)
+    def_method(mut h, gid, "__lightHostReadIn", B_HOST_READ_IN)
 }
 
 priv fn def_getter(mut h: bbp.vm.eval_core.VmHeap, oid: u32, name: str, bid: u32) {
@@ -555,6 +560,8 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     h.set_prop_own_flags(gid.to_u64(), "String", str_ctor, false)
     def_method(mut h, h.str_proto, "slice", B_STR_P_SLICE)
     def_method(mut h, h.str_proto, "substring", B_STR_P_SUBSTRING)
+    def_method(mut h, h.str_proto, "substr", B_STR_P_SUBSTR)
+    def_method(mut h, h.str_proto, "valueOf", B_STR_P_VALUE_OF)
     def_method(mut h, h.str_proto, "charCodeAt", B_STR_P_CHAR_CODE_AT)
     def_method(mut h, h.str_proto, "charAt", B_STR_P_CHAR_AT)
     def_method(mut h, h.str_proto, "codePointAt", B_STR_P_CODE_POINT_AT)
@@ -606,6 +613,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // Boolean.prototype
     def_method(mut h, h.bool_proto, "toString", B_BOOL_P_TO_STR)
+    def_method(mut h, h.bool_proto, "valueOf", B_BOOL_P_VALUE_OF)
 
     // Function.prototype
     def_method(mut h, h.fn_proto, "call", B_FN_P_CALL)
@@ -1360,7 +1368,36 @@ priv fn clamp_index(idx_f: f64, len: i64) -> u64 {
 
 priv fn u16_slice_str(h: bbp.vm.eval_core.VmHeap, s: bbp.vm.value.Value) -> Vec<u16> {
     if bbp.vm.value.is_string(s) { return h.str_u16_vec(s) }
+    if bbp.vm.value.is_object(s) {
+        let oid = bbp.vm.value.id(s).to_u64()
+        if oid < h.objs.len() && h.objs[oid].kind is .BoxedPrim {
+            let pv = h.objs[oid].cell_val
+            if bbp.vm.value.is_string(pv) { return h.str_u16_vec(pv) }
+        }
+    }
     light_cljs.compiler_data.utf8_to_utf16(bbp.vm.eval_core.to_str_utf8(h, s))
+}
+
+priv fn to_int_or_inf_f64(x: f64) -> f64 {
+    if x.is_nan() || x == 0.0f64 { return 0.0f64 }
+    if !bbp.rt.math.is_finite(x) { return x }
+    bbp.rt.math.trunc_f64(x)
+}
+
+priv fn unwrap_prim_val(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    if bbp.vm.value.is_object(v) {
+        let oid = bbp.vm.value.id(v).to_u64()
+        if oid < h.objs.len() && h.objs[oid].kind is .BoxedPrim {
+            return h.objs[oid].cell_val
+        }
+    }
+    v
+}
+
+priv fn alloc_boxed_prim(mut h: bbp.vm.eval_core.VmHeap, proto: u32, pv: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    let oid = h.alloc_obj(.BoxedPrim, .Some(proto))
+    h.objs[oid.to_u64()].cell_val = pv
+    bbp.vm.value.object(oid.to_i64())
 }
 
 priv fn find_u16_sub(hay: [u16], needle: [u16], from: u64) -> i64 {
@@ -1881,18 +1918,37 @@ pub fn call_builtin(
                 .Err(()) => h.throw_error(h.uri_err_proto, "URIError", "URI malformed")
             }
         }
-        B_BOOLEAN => bbp.vm.value.boolean(bbp.vm.eval_core.to_bool(h, a0))
+        B_BOOLEAN => {
+            let pv = bbp.vm.value.boolean(bbp.vm.eval_core.to_bool(h, a0))
+            if constructing { alloc_boxed_prim(mut h, h.bool_proto, pv) } else { pv }
+        }
         B_NUMBER => {
-            if args.is_empty() { return bbp.vm.value.number(0.0f64) }
-            if bbp.vm.value.is_bigint(a0) { return bbp.vm.value.number(bbp.vm.bigint_core.bigint_to_f64(h.read_bigint(a0))) }
-            bbp.vm.value.number(bbp.vm.eval_core.to_number(h, a0))
+            let pv = if args.is_empty() {
+                bbp.vm.value.number(0.0f64)
+            } else if bbp.vm.value.is_bigint(a0) {
+                bbp.vm.value.number(bbp.vm.bigint_core.bigint_to_f64(h.read_bigint(a0)))
+            } else {
+                bbp.vm.value.number(bbp.vm.eval_core.to_number(h, a0))
+            }
+            if constructing { alloc_boxed_prim(mut h, h.num_proto, pv) } else { pv }
         }
         B_STRING => {
-            if args.is_empty() { return h.intern_str("") }
-            h.to_str_val_call(mut code, step_limit, a0)
+            let pv = if args.is_empty() {
+                h.intern_str("")
+            } else if !constructing && bbp.vm.value.is_symbol(a0) {
+                h.intern_str(bbp.vm.eval_core.to_str_utf8(h, a0))
+            } else {
+                let sv = h.to_str_val_call(mut code, step_limit, a0)
+                if h.threw || h.fault != .None { return bbp.vm.value.js_undefined() }
+                sv
+            }
+            if constructing { alloc_boxed_prim(mut h, h.str_proto, pv) } else { pv }
         }
         B_OBJECT => {
             if bbp.vm.value.is_object(a0) { return a0 }
+            if bbp.vm.value.is_bool(a0) { return alloc_boxed_prim(mut h, h.bool_proto, a0) }
+            if bbp.vm.value.is_number(a0) { return alloc_boxed_prim(mut h, h.num_proto, a0) }
+            if bbp.vm.value.is_string(a0) { return alloc_boxed_prim(mut h, h.str_proto, a0) }
             bbp.vm.value.object(new_plain(mut h).to_i64())
         }
         B_EVAL => bbp.vm.eval_core.eval_indirect(mut h, mut code, step_limit, a0)
@@ -2484,6 +2540,13 @@ pub fn call_builtin(
                 .JsPromise => "Promise"
                 .JsTypedArray => ta_kind_name(h.typed_arrays[h.objs[oid].func_id.to_u64()].elem_kind)
                 .Error => "Error"
+                .BoxedPrim => {
+                    let pv = h.objs[oid].cell_val
+                    if bbp.vm.value.is_bool(pv) { "Boolean" }
+                    else if bbp.vm.value.is_number(pv) { "Number" }
+                    else if bbp.vm.value.is_string(pv) { "String" }
+                    else { "Object" }
+                }
                 _ => "Object"
             }
             let tag_val = h.get_prop_val(mut code, step_limit, recv, bbp.vm.value.symbol_value(2))
@@ -3216,7 +3279,62 @@ pub fn call_builtin(
             }
             h.intern_u16(buf)
         }
-        B_STR_P_TO_STRING => bbp.vm.eval_core.to_str_val(mut h, recv)
+        B_STR_P_TO_STRING | B_STR_P_VALUE_OF => {
+            let pv = unwrap_prim_val(h, recv)
+            if !bbp.vm.value.is_string(pv) {
+                return h.throw_error(h.type_err_proto, "TypeError", "String.prototype method requires that 'this' be a String")
+            }
+            pv
+        }
+        B_STR_P_SUBSTR => {
+            let s_val = unwrap_prim_val(h, recv)
+            if bbp.vm.value.is_string(s_val) {
+                let sid = bbp.vm.value.sid(s_val).to_u64()
+                if sid < h.strings.len() {
+                    let e = h.strings[sid]
+                    let len = e.len.to_i64()
+                    let first = to_int_or_inf_f64(bbp.vm.eval_core.to_number(h, a0))
+                    let start: i64 = if first < 0.0f64 {
+                        let v = len.to_f64() + first
+                        (if v < 0.0f64 { 0.0f64 } else { v }).to_i64()
+                    } else {
+                        (if first > len.to_f64() { len.to_f64() } else { first }).to_i64()
+                    }
+                    let second = if bbp.vm.value.is_undefined(a1) {
+                        len.to_f64()
+                    } else {
+                        to_int_or_inf_f64(bbp.vm.eval_core.to_number(h, a1))
+                    }
+                    let rem = (len - start).to_f64()
+                    let cnt_f = if second < 0.0f64 { 0.0f64 } else if second > rem { rem } else { second }
+                    let end = start + cnt_f.to_i64()
+                    if start >= end { return h.intern_empty_str() }
+                    let lo = start.to_u64()
+                    let hi = end.to_u64()
+                    if hi - lo == 1 { return h.intern_ascii_unit(h.units[e.start + lo]) }
+                    return h.intern_u16_range(e.start + lo, hi - lo)
+                }
+            }
+            let u = u16_slice_str(h, recv)
+            let len = u.len().to_i64()
+            let first = to_int_or_inf_f64(bbp.vm.eval_core.to_number(h, a0))
+            let start: i64 = if first < 0.0f64 {
+                let v = len.to_f64() + first
+                (if v < 0.0f64 { 0.0f64 } else { v }).to_i64()
+            } else {
+                (if first > len.to_f64() { len.to_f64() } else { first }).to_i64()
+            }
+            let second = if bbp.vm.value.is_undefined(a1) {
+                len.to_f64()
+            } else {
+                to_int_or_inf_f64(bbp.vm.eval_core.to_number(h, a1))
+            }
+            let rem = (len - start).to_f64()
+            let cnt_f = if second < 0.0f64 { 0.0f64 } else if second > rem { rem } else { second }
+            let end = start + cnt_f.to_i64()
+            if start >= end { return h.intern_empty_str() }
+            h.intern_u16(u[start.to_u64()..end.to_u64()])
+        }
         B_STR_P_SLICE => {
             if bbp.vm.value.is_string(recv) {
                 let sid = bbp.vm.value.sid(recv).to_u64()
@@ -3811,9 +3929,19 @@ pub fn call_builtin(
             let n = bbp.vm.value.num(a0)
             bbp.vm.value.boolean(bbp.rt.math.is_finite(n) && bbp.rt.math.trunc_f64(n) == n && n >= -9007199254740991.0f64 && n <= 9007199254740991.0f64)
         }
-        B_NUM_P_VALUE_OF => recv
+        B_NUM_P_VALUE_OF => {
+            let pv = unwrap_prim_val(h, recv)
+            if !bbp.vm.value.is_number(pv) {
+                return h.throw_error(h.type_err_proto, "TypeError", "Number.prototype.valueOf requires that 'this' be a Number")
+            }
+            pv
+        }
         B_NUM_P_TO_STRING => {
-            let n = bbp.vm.eval_core.to_number(h, recv)
+            let pv = unwrap_prim_val(h, recv)
+            if !bbp.vm.value.is_number(pv) {
+                return h.throw_error(h.type_err_proto, "TypeError", "Number.prototype.toString requires that 'this' be a Number")
+            }
+            let n = bbp.vm.value.num(pv)
             let rad: i64 = if bbp.vm.value.is_undefined(a0) { 10 } else { bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0)) }
             if rad < 2 || rad > 36 { return h.throw_error(h.range_err_proto, "RangeError", "toString() radix must be between 2 and 36") }
             if rad == 10 { return h.intern_str(bbp.vm.eval_core.fmt_js_number(n)) }
@@ -3822,14 +3950,31 @@ pub fn call_builtin(
             h.intern_str((try std.text.from_utf8_slice(buf)).ok() ?? "NaN")
         }
         B_NUM_P_TO_FIXED => {
-            let n = bbp.vm.eval_core.to_number(h, recv)
+            let pv = unwrap_prim_val(h, recv)
+            if !bbp.vm.value.is_number(pv) {
+                return h.throw_error(h.type_err_proto, "TypeError", "Number.prototype.toFixed requires that 'this' be a Number")
+            }
+            let n = bbp.vm.value.num(pv)
             let places: i64 = if bbp.vm.value.is_undefined(a0) { 0 } else { bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a0)) }
             if places < 0 || places > 100 { return h.throw_error(h.range_err_proto, "RangeError", "toFixed() digits argument must be between 0 and 100") }
             let buf: Vec<u8> = []
             let _ = bbp.vm.number_text.append_fixed(mut buf, n, places)
             h.intern_str((try std.text.from_utf8_slice(buf)).ok() ?? "NaN")
         }
-        B_BOOL_P_TO_STR => h.intern_str(if bbp.vm.eval_core.to_bool(h, recv) { "true" } else { "false" })
+        B_BOOL_P_TO_STR => {
+            let pv = unwrap_prim_val(h, recv)
+            if !bbp.vm.value.is_bool(pv) {
+                return h.throw_error(h.type_err_proto, "TypeError", "Boolean.prototype.toString requires that 'this' be a Boolean")
+            }
+            h.intern_str(if bbp.vm.value.flag(pv) { "true" } else { "false" })
+        }
+        B_BOOL_P_VALUE_OF => {
+            let pv = unwrap_prim_val(h, recv)
+            if !bbp.vm.value.is_bool(pv) {
+                return h.throw_error(h.type_err_proto, "TypeError", "Boolean.prototype.valueOf requires that 'this' be a Boolean")
+            }
+            pv
+        }
 
         // --- Math ---
         B_MATH_ABS => {
@@ -4377,6 +4522,12 @@ pub fn call_builtin(
         }
 
         // --- REPL host raw IO ---
+        B_HOST_READ_IN => {
+            match bbp.vm.eval_core.HostStringBridge.call("__lightHostReadIn") {
+                .Some(chunk) => h.intern_str(chunk)
+                .None => bbp.vm.value.js_null()
+            }
+        }
         B_HOST_WRITE_OUT | B_HOST_WRITE_ERR => {
             let sv = h.to_str_val_call(mut code, step_limit, a0)
             if h.threw || h.fault != .None { return bbp.vm.value.js_null() }

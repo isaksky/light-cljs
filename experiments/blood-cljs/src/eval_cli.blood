@@ -367,56 +367,93 @@ priv fn has_ns_header(src: str) -> bool {
     c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
-pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Env, std.sys.Fs, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv layer StdioStdinBridge: bbp.vm.eval_core.HostStringBridge needs { std.sys.Stdio } {
+    fn call(req: str) -> Option<str> {
+        if req != "__lightHostReadIn" { return .None }
+        let b = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut b) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 { return .None }
+        try b.to_str()
+    }
+}
+
+priv fn format_eval_diag_bytes(d: light_cljs.eval_compiler.EvalDiagnostic) -> str {
+    let base = d.format()
+    if d.has_span && !base.contains(" (bytes ") {
+        return "$base (bytes ${d.span_start}..${d.span_end})"
+    }
+    move base
+}
+
+priv fn eval_cljs_source_script_mode(
+    file_name: str
+    src: str
+    opts: EvalCliOptions
+    stdin_eof_only: bool
+) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
     if src.len() > opts.source_limit {
-        return .Err("compiler source byte limit exceeded")
+        return .Err(([], [], "compiler source byte limit exceeded"))
     }
-    let roots = resolve_effective_roots(opts)?
-    if !roots.is_empty() || src.contains("defmacro") || src.contains("macroexpand") || has_ns_header(src) || src.contains("(require") || src.contains("(in-ns") || src.contains("(load-file") {
-        let eopts = light_cljs.eval_session.EvalOptions.default_options()
-        eopts.has_provider = !roots.is_empty()
-        eopts.roots = move roots
-        eopts.max_source_bytes = opts.source_limit
-        eopts.max_output_bytes = opts.output_limit
-        eopts.print.length = opts.print.length
-        eopts.print.level = opts.print.level
-        eopts.assertions = !opts.elide_asserts
-        eopts.warning_mode = opts.warning_mode
-        eopts.unhandled_rejections = .Fail
-        let arg_copy: Vec<str> = Vec.with_capacity(opts.arguments.len())
-        for i in 0..opts.arguments.len() { arg_copy.push(opts.arguments[i].clone()) }
-        eopts.arguments = move arg_copy
-        let sess = match light_cljs.eval_session.EvalSession.new_cached(move eopts) {
-            .Ok(s) => move s
-            .Err(e) => return .Err(e.format())
-        }
-        sess.set_file(file_name)
-        let inp = light_cljs.source_provider.SourceInput.new(file_name.clone(), src.clone())
-        let res = sess.eval_source(inp)
-        let stdout_bs = sess.take_stdout()
-        let stderr_bs = sess.take_stderr()
-        if opts.warning_mode {
-            let ws = sess.take_warnings()
-            if !ws.is_empty() {
-                let wb = std.bytes.Bytes.new()
-                for wi in 0..ws.len() {
-                    wb.push_str("WARNING: ${ws[wi].format()}\n")
-                }
-                let wbytes = std.bytes.Bytes.into_vec(move wb)
-                for b in wbytes { stderr_bs.push(b) }
+    let roots = match resolve_effective_roots(opts) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(([], [], move e))
+    }
+    let eopts = light_cljs.eval_session.EvalOptions.default_options()
+    eopts.has_provider = !roots.is_empty()
+    eopts.roots = move roots
+    eopts.max_source_bytes = opts.source_limit
+    eopts.max_output_bytes = opts.output_limit
+    eopts.print.length = opts.print.length
+    eopts.print.level = opts.print.level
+    eopts.assertions = !opts.elide_asserts
+    eopts.warning_mode = opts.warning_mode
+    eopts.unhandled_rejections = .Fail
+    eopts.memory_limit = .Some(opts.memory_limit)
+    eopts.stack_limit = .Some(opts.stack_limit)
+    let arg_copy: Vec<str> = Vec.with_capacity(opts.arguments.len())
+    for i in 0..opts.arguments.len() { arg_copy.push(opts.arguments[i].clone()) }
+    eopts.arguments = move arg_copy
+    let sess = match light_cljs.eval_session.EvalSession.new_cached(move eopts) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(([], [], e.format()))
+    }
+    sess.set_file(file_name)
+    if sess.install_stdin_provider(stdin_eof_only) is .Err(e) {
+        return .Err(([], [], e.format()))
+    }
+    let inp = light_cljs.source_provider.SourceInput.new(file_name.clone(), src.clone())
+    let res = provide { StdioStdinBridge } { sess.eval_source_bridged(inp) }
+    let stdout_bs = sess.take_stdout()
+    let stderr_bs = sess.take_stderr()
+    if opts.warning_mode {
+        let ws = sess.take_warnings()
+        if !ws.is_empty() {
+            let wb = std.bytes.Bytes.new()
+            for wi in 0..ws.len() {
+                wb.push_str("WARNING: ${format_eval_diag_bytes(ws[wi])}\n")
             }
+            let wbytes = std.bytes.Bytes.into_vec(move wb)
+            for b in wbytes { stderr_bs.push(b) }
         }
-        let er = match res {
-            .Ok(r) => move r
-            .Err(e) => return .Err(e.format())
-        }
-        let rendered = match sess.print(er.value) {
-            .Ok(t) => move t
-            .Err(e) => return .Err(e.format())
-        }
-        return .Ok((move stdout_bs, move stderr_bs, move rendered))
     }
-    eval_cljs_source(file_name, src, opts)
+    let er = match res {
+        .Ok(r) => move r
+        .Err(e) => return .Err((move stdout_bs, move stderr_bs, format_eval_diag_bytes(e)))
+    }
+    let rendered = match sess.print(er.value) {
+        .Ok(t) => move t
+        .Err(e) => return .Err((move stdout_bs, move stderr_bs, e.format()))
+    }
+    .Ok((move stdout_bs, move stderr_bs, move rendered))
+}
+
+pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    match eval_cljs_source_script_mode(file_name, src, opts, false) {
+        .Ok(v) => .Ok(move v)
+        .Err((_, _, msg)) => .Err(move msg)
+    }
 }
 
 pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
@@ -1045,72 +1082,71 @@ pub fn resolve_effective_roots(opts: EvalCliOptions) -> Result<Vec<str>, str> ne
     }
 }
 
-pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn eval_cljs_main_mode(
+    target: str
+    opts: EvalCliOptions
+) -> Result<(Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (ns_name, fn_name) = match parse_main_target(target) {
         .Ok(p) => p
-        .Err(e) => return .Err(e)
+        .Err(e) => return .Err(([], [], move e))
     }
-    let roots = resolve_effective_roots(opts)?
+    let roots = match resolve_effective_roots(opts) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(([], [], move e))
+    }
     if roots.is_empty() && opts.roots.is_empty() && !(opts.deps_mode is .Enabled) && opts.deps_file.is_none() && opts.deps_aliases.is_empty() {
         roots.push(".")
     }
-    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots(roots.view_of()) {
-        .Ok(p) => move p
-        .Err(e) => return .Err(e.message())
+    let eopts = light_cljs.eval_session.EvalOptions.default_options()
+    eopts.has_provider = true
+    eopts.roots = move roots
+    eopts.max_source_bytes = opts.source_limit
+    eopts.max_output_bytes = opts.output_limit
+    eopts.print.length = opts.print.length
+    eopts.print.level = opts.print.level
+    eopts.assertions = !opts.elide_asserts
+    eopts.warning_mode = opts.warning_mode
+    eopts.unhandled_rejections = .Fail
+    eopts.memory_limit = .Some(opts.memory_limit)
+    eopts.stack_limit = .Some(opts.stack_limit)
+    let arg_copy: Vec<str> = Vec.with_capacity(opts.arguments.len())
+    for i in 0..opts.arguments.len() { arg_copy.push(opts.arguments[i].clone()) }
+    eopts.arguments = move arg_copy
+    let sess = match light_cljs.eval_session.EvalSession.new_cached(move eopts) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(([], [], e.format()))
     }
-    let file_lit = edn_str_literal("<main>.cljc")
-    let args_lit = edn_args_list(opts.arguments.view_of())
-    let runner_src = "(ns light.eval.main (:require [$ns_name]))\n(enable-console-print!)\n(binding [*file* $file_lit *command-line-args* $args_lit]\n  (apply $ns_name/$fn_name *command-line-args*)\n  nil)\n"
-    let backend = light_cljs.source_provider.SourceBackend.Overlay {
-        entry_ns: "light.eval.main"
-        entry_input: light_cljs.source_provider.SourceInput.new("<main>.cljc", move runner_src)
-        base: move prov
+    sess.set_file("<main>.cljc")
+    if sess.install_stdin_provider(false) is .Err(e) {
+        return .Err(([], [], e.format()))
     }
-    let cfg = light_cljs.compiler.CompileConfig {
-        options: light_cljs.ir.AnalysisOptions {
-            warning_mode: opts.warning_mode
-            checked_arrays: false
-            array_checks: .Off
+    let runner_src = "(require '$ns_name)\n(apply $ns_name/$fn_name *command-line-args*)\n"
+    let inp = light_cljs.source_provider.SourceInput.new("<main>.cljc", move runner_src)
+    let res = provide { StdioStdinBridge } { sess.eval_source_bridged(inp) }
+    let stdout_bs = sess.take_stdout()
+    let stderr_bs = sess.take_stderr()
+    if opts.warning_mode {
+        let ws = sess.take_warnings()
+        if !ws.is_empty() {
+            let wb = std.bytes.Bytes.new()
+            for wi in 0..ws.len() {
+                wb.push_str("WARNING: ${format_eval_diag_bytes(ws[wi])}\n")
+            }
+            let wbytes = std.bytes.Bytes.into_vec(move wb)
+            for b in wbytes { stderr_bs.push(b) }
         }
-        slots: light_cljs.scheduler.SLOTS_ONE
-        assertions_enabled: !opts.elide_asserts
-        scope_override: .None
     }
-    let compiled = match try light_cljs.compiler.analyze_entry_with_backend("light.eval.main", .None, move backend, cfg) {
-        .Ok(c) => move c
-        .Err(e) => return .Err(e.format())
+    match res {
+        .Ok(_) => .Ok((move stdout_bs, move stderr_bs))
+        .Err(e) => .Err((move stdout_bs, move stderr_bs, format_eval_diag_bytes(e)))
     }
-    let ctx = light_cljs.application.PrepareContext.embedded()
-    let prepared = light_cljs.application.prepare_owned_application_ctx(move compiled.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
-    let js = prepared.emit_js_ctx(ctx)
-    let vm = bbp.vm.eval_core.SessionVm.new()
-    let mc = bbp.vm.jit_method_rt.MethodCache.new()
-    let res = bbp.vm.jit_method_rt.eval_script_method_jit(mut vm, js, 10000000000, mut mc)
-    let jobs = vm.run_jobs(10000000000)
-    mc.destroy()
-    let out_buf = vm.take_stdout()
-    let err_buf = vm.take_stderr()
-    match res.status {
-        .Returned => ()
-        .Thrown => {
-            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, res.value)
-            return .Err(move msg)
-        }
-        .Faulted => return .Err("VM fault: ${res.fault}")
+}
+
+pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    match eval_cljs_main_mode(target, opts) {
+        .Ok(v) => .Ok(move v)
+        .Err((_, _, msg)) => .Err(move msg)
     }
-    match jobs.status {
-        .Returned => ()
-        .Thrown => {
-            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, jobs.value)
-            return .Err(move msg)
-        }
-        .Faulted => return .Err("VM fault: ${jobs.fault}")
-    }
-    let rejs = vm.take_unhandled_rejections()
-    if !rejs.is_empty() {
-        return .Err("light-cljs: unhandled promise rejection: ${rejs[0]}")
-    }
-    .Ok((move out_buf, move err_buf))
 }
 
 priv fn write_bytes_to(out: [u8], is_err: bool) -> bool needs { std.sys.Stdio } {
@@ -1231,6 +1267,8 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
     eopts.assertions = !opts.elide_asserts
     eopts.warning_mode = opts.warning_mode
     eopts.unhandled_rejections = .Report
+    eopts.memory_limit = .Some(opts.memory_limit)
+    eopts.stack_limit = .Some(opts.stack_limit)
     let session = match light_cljs.eval_session.EvalSession.new_cached(move eopts) {
         .Ok(s) => move s
         .Err(e) => {
@@ -1239,60 +1277,20 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
         }
     }
     session.set_file("<stdin>.cljc")
+    if session.install_stdin_provider(false) is .Err(e) {
+        std.sys.Stdio.eprintln(e.format())
+        return 1
+    }
     let exit_code: u8 = 0
-    let buf = std.bytes.Bytes.new()
-    let cursor: u64 = 0
-    let line: u64 = 1
-    let col: u64 = 1
-    let eof = false
-    loop {
-        if !eof {
-            let chunk = std.bytes.Bytes.new()
-            let read_res: Option<u64> = try std.sys.Stdio.read_in(mut chunk)
-            match read_res {
-                .Some(0) => { eof = true }
-                .Some(_) => {
-                    buf.push_bytes(chunk.view_of())
-                    if buf.len() > session.vm.heap.units.len() + 67108864 {
-                        std.sys.Stdio.eprintln("compiler source byte limit exceeded")
-                        exit_code = 1
-                        break
-                    }
-                }
-                .None => {
-                    std.sys.Stdio.eprintln("failed to read stdin")
-                    exit_code = 1
-                    break
-                }
-            }
-        }
-        let all_bs = buf.view_of()
-        let failed = false
+    provide { StdioStdinBridge } {
         loop {
-            if cursor >= all_bs.len() { break }
-            let rest = all_bs[cursor..all_bs.len()]
-            let p = light_cljs.parser.Parser.new().retaining_discards()
-            match try p.read_form(rest) {
-                .Ok(.Some(id)) => {
-                    let sp = p.nodes[id.index].span
-                    advance_line_col(rest[0..sp.start], mut line, mut col)
-                    let form_line = line
-                    let form_col = col
-                    let form_src = match try std.text.from_utf8_slice(rest[sp.start..sp.end]) {
-                        .Ok(s) => move s
-                        .Err(_) => {
-                            std.sys.Stdio.eprintln("source must be valid UTF-8")
-                            exit_code = 1
-                            failed = true
-                            break
-                        }
-                    }
-                    advance_line_col(rest[sp.start..sp.end], mut line, mut col)
-                    cursor += sp.end
-                    let res = session.eval_source(light_cljs.source_provider.SourceInput.new("<stdin>.cljc", form_src))
+            match session.read_input_form_bridged() {
+                .Ok(.None) => break
+                .Ok(.Some((read, form_line, form_col))) => {
+                    let res = session.eval_read_form_bridged(read)
                     let err_bs = session.take_stderr()
                     let out_bs = session.take_stdout()
-                    let _ = write_bytes_to(err_bs.view_of(), true)
+                    flush_stderr_bytes(err_bs.view_of())
                     let _ = write_bytes_to(out_bs.view_of(), false)
                     if opts.warning_mode {
                         let ws = session.take_warnings()
@@ -1317,7 +1315,6 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
                                     out.push_byte('\n')
                                     if !write_bytes_to(out.view_of(), false) {
                                         exit_code = 1
-                                        failed = true
                                         break
                                     }
                                 }
@@ -1329,39 +1326,29 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
                         .Err(diag) => {
                             let (fmsg, eln, ecl) = format_repl_diag(diag, form_line, form_col)
                             std.sys.Stdio.eprintln("light-cljs: $fmsg")
+                            if diag.message.contains("stack overflow") || diag.message.contains("memory limit") {
+                                exit_code = 1
+                                break
+                            }
                             if !session.has_last_exception() {
                                 session.remember_repl_error(diag.message, "compile", "<stdin>.cljc", eln, ecl)
                             }
                         }
                     }
+                    session.recover_input()
                 }
-                .Ok(.None) => {
-                    advance_line_col(rest, mut line, mut col)
-                    cursor = all_bs.len()
-                    break
-                }
-                .Err(err) => {
-                    if !eof && is_incomplete_parse_err(err) {
+                .Err(diag) => {
+                    if !diag.has_span {
+                        std.sys.Stdio.eprintln(diag.format())
+                        exit_code = 1
                         break
                     }
-                    let msg = "<stdin>.cljc:$line:$col: ${err.message()} (bytes ${err.span.start}..${err.span.end})"
+                    let msg = format_eval_diag_bytes(diag)
                     std.sys.Stdio.eprintln("light-cljs: $msg")
-                    session.remember_repl_error(msg, "read", "<stdin>.cljc", line, col)
-                    let skip = for i in 0..rest.len() {
-                        if rest[i] == '\n' { break i + 1 }
-                    } else { rest.len() }
-                    advance_line_col(rest[0..skip], mut line, mut col)
-                    cursor += skip
+                    session.remember_repl_error(msg, "read", "<stdin>.cljc", diag.line ?? 1, diag.column ?? 1)
+                    session.recover_input()
                 }
             }
-        }
-        if failed { break }
-        if cursor >= all_bs.len() {
-            buf.clear()
-            cursor = 0
-        }
-        if eof && cursor == 0 {
-            break
         }
     }
     exit_code
@@ -1389,17 +1376,19 @@ priv fn print_eval_stats(engine: str, start_ns: u64) -> bool needs { std.sys.Std
     }
 }
 
-priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, bbp.host.sys.BbpHostSys, std.Unsafe } {
     if repl {
         return run_repl_cli(opts)
     }
     if opts.input is .Main(target) {
-        return match eval_cljs_main(target, opts) {
+        return match eval_cljs_main_mode(target, opts) {
             .Ok((stdout_bytes, stderr_bytes)) => {
                 flush_stderr_bytes(stderr_bytes)
                 if write_bytes_to(stdout_bytes, false) { 0 } else { 1 }
             }
-            .Err(msg) => {
+            .Err((stdout_bytes, stderr_bytes, msg)) => {
+                flush_stderr_bytes(stderr_bytes)
+                let _ = write_bytes_to(stdout_bytes, false)
                 std.sys.Stdio.eprintln(msg)
                 1
             }
@@ -1407,6 +1396,7 @@ priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.En
     }
     let file_name = "<text>.cljc"
     let src = ""
+    let stdin_eof_only = false
     match opts.input {
         .Text(t) => {
             file_name = "<text>.cljc"
@@ -1426,6 +1416,7 @@ priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.En
             src = move t
         }
         .Stdin => {
+            stdin_eof_only = true
             let b = std.bytes.Bytes.new()
             let ok = try {
                 while std.sys.Stdio.read_in(mut b)? > 0 {}
@@ -1448,7 +1439,7 @@ priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.En
         _ => return 2
     }
     let _ = has_ns_header(src)
-    match eval_cljs_source_script(file_name, src, opts) {
+    match eval_cljs_source_script_mode(file_name, src, opts, stdin_eof_only) {
         .Ok((stdout_bytes, stderr_bytes, rendered)) => {
             flush_stderr_bytes(stderr_bytes)
             let out = std.bytes.Bytes.new()
@@ -1457,7 +1448,9 @@ priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.En
             out.push_byte('\n')
             if write_bytes_to(out, false) { 0 } else { 1 }
         }
-        .Err(msg) => {
+        .Err((stdout_bytes, stderr_bytes, msg)) => {
+            flush_stderr_bytes(stderr_bytes)
+            let _ = write_bytes_to(stdout_bytes, false)
             std.sys.Stdio.eprintln(msg)
             1
         }

@@ -558,7 +558,7 @@ priv fn trace_obj(mut g: GcState, h: bbp.vm.eval_core.VmHeap, oid: u32) {
             }
         }
         .JsAsyncGenerator => mark_agen(mut g, obj.func_id)
-        .Plain | .Array | .Builtin | .Cell | .Arguments | .ForInIter | .NativeIterNext | .Error => ()
+        .Plain | .Array | .Builtin | .Cell | .Arguments | .ForInIter | .NativeIterNext | .Error | .BoxedPrim => ()
     }
 }
 
@@ -1090,7 +1090,7 @@ priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
                 .PromiseClosure => h.objs[write].func_id = remap_oid(g.pclo_map, fid)
                 .JsGenerator => h.objs[write].func_id = remap_oid(g.gen_map, fid)
                 .JsAsyncGenerator => h.objs[write].func_id = remap_oid(g.agen_map, fid)
-                .Plain | .Array | .Closure | .Builtin | .Cell | .Arguments | .ForInIter | .NativeIterNext | .Error => ()
+                .Plain | .Array | .Closure | .Builtin | .Cell | .Arguments | .ForInIter | .NativeIterNext | .Error | .BoxedPrim => ()
             }
             write += 1
         } else {

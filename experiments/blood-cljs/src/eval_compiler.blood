@@ -2421,6 +2421,108 @@ priv fn bind_session_hosts(
     imports = move kept_imports
 }
 
+pub fn InteractiveCompiler.two_file_directive(
+    mut c: InteractiveCompiler
+    expected_ns: str
+    cljc_read: ReadFormResult
+    rt_read: ReadFormResult
+    hosted: (light_cljs.source_provider.LoadRequest) -> bool
+) -> Result<DirectiveResult, EvalDiagnostic> {
+    let cljc_arena = cljc_read.form.arena
+    let cljc_root = cljc_read.form.data[cljc_read.form.root.index]
+    let .Some(cljc_children) = datum_children(cljc_arena, cljc_root) else {
+        return .Err(EvalDiagnostic.at("expected leading ns form in compile-time half", cljc_read.file_name, cljc_read.source_text, cljc_read.span_start, cljc_read.span_end))
+    }
+    if cljc_children.len() < 2 || datum_sym_text(cljc_arena, cljc_children[0]) != .Some("ns") {
+        return .Err(EvalDiagnostic.at("expected leading ns form in compile-time half", cljc_read.file_name, cljc_read.source_text, cljc_read.span_start, cljc_read.span_end))
+    }
+    if datum_sym_text(cljc_arena, cljc_children[1]) != .Some(expected_ns.clone()) {
+        return .Err(EvalDiagnostic.at("compile-time half does not declare namespace $expected_ns", cljc_read.file_name, cljc_read.source_text, cljc_read.span_start, cljc_read.span_end))
+    }
+    let rt_arena = rt_read.form.arena
+    let rt_root = rt_read.form.data[rt_read.form.root.index]
+    let .Some(rt_children) = datum_children(rt_arena, rt_root) else {
+        return .Err(EvalDiagnostic.at("expected leading ns form in runtime half", rt_read.file_name, rt_read.source_text, rt_read.span_start, rt_read.span_end))
+    }
+    if rt_children.len() < 2 || datum_sym_text(rt_arena, rt_children[0]) != .Some("ns") {
+        return .Err(EvalDiagnostic.at("expected leading ns form in runtime half", rt_read.file_name, rt_read.source_text, rt_read.span_start, rt_read.span_end))
+    }
+    if datum_sym_text(rt_arena, rt_children[1]) != .Some(expected_ns.clone()) {
+        return .Err(EvalDiagnostic.at("runtime half does not declare namespace $expected_ns", rt_read.file_name, rt_read.source_text, rt_read.span_start, rt_read.span_end))
+    }
+    let cljc_flags = extract_ns_flags_from_datum(cljc_read.form, cljc_children.view_of())
+    let rt_flags = extract_ns_flags_from_datum(rt_read.form, rt_children.view_of())
+    let merged_flags = NsMetaFlags {
+        dev_once: cljc_flags.dev_once || rt_flags.dev_once
+        dev_always: cljc_flags.dev_always || rt_flags.dev_always
+        no_cache: cljc_flags.no_cache || rt_flags.no_cache
+        doc: match rt_flags.doc {
+            .Some(d) => .Some(move d)
+            .None => cljc_flags.doc
+        }
+    }
+    let aliases: Vec<light_cljs.analyzer.AliasPair> = []
+    let reqs: Vec<str> = []
+    let res = light_cljs.analyzer.NamespaceResolution.empty()
+    let imports: Vec<MacroImport> = []
+    let warnings: Vec<light_cljs.ir.AnalysisWarning> = []
+    let cljc_clauses: Vec<light_cljs.compiler_data.DatumId> = []
+    for ci in 2..cljc_children.len() { cljc_clauses.push(cljc_children[ci]) }
+    let cljc_span = light_cljs.tokenizer.Span { start: cljc_read.span_start, end: cljc_read.span_end }
+    if parse_ns_clauses(cljc_arena, cljc_clauses.view_of(), c.options.warning_mode, cljc_span, mut aliases, mut reqs, mut res, mut imports, mut warnings) is .Err(msg) {
+        return .Err(EvalDiagnostic.at(msg, cljc_read.file_name, cljc_read.source_text, cljc_read.span_start, cljc_read.span_end))
+    }
+    let rt_clauses: Vec<light_cljs.compiler_data.DatumId> = []
+    for ci in 2..rt_children.len() { rt_clauses.push(rt_children[ci]) }
+    let rt_span = light_cljs.tokenizer.Span { start: rt_read.span_start, end: rt_read.span_end }
+    if parse_ns_clauses(rt_arena, rt_clauses.view_of(), c.options.warning_mode, rt_span, mut aliases, mut reqs, mut res, mut imports, mut warnings) is .Err(msg) {
+        return .Err(EvalDiagnostic.at(msg, rt_read.file_name, rt_read.source_text, rt_read.span_start, rt_read.span_end))
+    }
+    // Filter self-require of the namespace itself (runtime half requiring compile-time half).
+    let kept_reqs: Vec<str> = []
+    for ri in 0..reqs.len() {
+        if reqs[ri] != expected_ns { kept_reqs.push(reqs[ri].clone()) }
+    }
+    reqs = move kept_reqs
+    let kept_imports: Vec<MacroImport> = []
+    for ii in 0..imports.len() {
+        if imports[ii].ns_name != expected_ns {
+            kept_imports.push(imports[ii].clone_import())
+        }
+    }
+    imports = move kept_imports
+    c.set_namespace(expected_ns)
+    bind_session_hosts(c.ns_name, rt_read.file_name, mut aliases, mut reqs, mut res, mut imports, hosted)
+    let requests: Vec<light_cljs.source_provider.LoadRequest> = Vec.with_capacity(imports.len())
+    for i in 0..imports.len() {
+        requests.push(light_cljs.source_provider.LoadRequest {
+            ns_name: imports[i].ns_name.clone()
+            requesting_ns: c.ns_name.clone()
+            requesting_file: .Some(rt_read.file_name.clone())
+            reload: .None
+        })
+    }
+    for i in 0..warnings.len() { c.warnings.push(warnings[i].clone()) }
+    let ns_imps: Vec<(str, str)> = Vec.with_capacity(res.namespace_imports.len())
+    for i in 0..res.namespace_imports.len() {
+        ns_imps.push((res.namespace_imports[i].0.clone(), res.namespace_imports[i].1.clone()))
+    }
+    .Ok(DirectiveResult {
+        requests: move requests
+        staged: .Some(StagedDirective {
+            aliases: move aliases
+            r#requires: move reqs
+            resolution: move res
+            imports: move imports
+            namespace_imports: move ns_imps
+            replaces: true
+            warnings: []
+            ns_flags: move merged_flags
+            has_ns_flags: true
+        })
+    })
+}
+
 pub fn InteractiveCompiler.directive(
     mut c: InteractiveCompiler
     read: ReadFormResult

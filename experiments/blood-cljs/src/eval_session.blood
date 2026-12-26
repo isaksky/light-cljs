@@ -54,6 +54,8 @@ pub struct EvalOptions {
     pub files: Map<str, str>
     pub data_readers: Vec<(light_cljs.compiler_data.Name, str)>
     pub default_data_reader: Option<str>
+    pub memory_limit: Option<u64>
+    pub stack_limit: Option<u64>
 }
 
 priv fn clone_data_readers(src: [(light_cljs.compiler_data.Name, str)]) -> Vec<(light_cljs.compiler_data.Name, str)> {
@@ -117,6 +119,8 @@ pub fn EvalOptions.default_options() -> EvalOptions {
         files: Map.new()
         data_readers: []
         default_data_reader: .None
+        memory_limit: .None
+        stack_limit: .None
     }
 }
 
@@ -138,6 +142,8 @@ pub fn EvalOptions.clone_options(o: EvalOptions) -> EvalOptions {
         files: clone_str_map(o.files)
         data_readers: clone_data_readers(o.data_readers.view_of())
         default_data_reader: clone_opt_str(o.default_data_reader)
+        memory_limit: o.memory_limit
+        stack_limit: o.stack_limit
     }
 }
 
@@ -211,7 +217,11 @@ priv fn clone_diags(ds: [light_cljs.eval_compiler.EvalDiagnostic]) -> Vec<light_
 priv fn vm_err_msg(vm: bbp.vm.eval_core.SessionVm, res: bbp.vm.eval_core.EvalResult) -> str {
     match res.status {
         .Thrown => bbp.vm.eval_core.to_str_utf8(vm.heap, res.value)
-        .Faulted => "VM fault: ${res.fault}"
+        .Faulted => match res.fault {
+            .MemoryLimit => "JavaScript session memory limit exhausted"
+            .StackLimit => "InternalError: stack overflow"
+            _ => "VM fault: ${res.fault}"
+        }
         .Returned => ""
     }
 }
@@ -285,7 +295,7 @@ priv fn EvalSession.alloc_handle(mut s: EvalSession, val: bbp.vm.value.Value) ->
 
 priv fn EvalSession.read_thrown_msg(mut s: EvalSession, res: bbp.vm.eval_core.EvalResult) -> str {
     if res.status == .Faulted {
-        return "VM fault: ${res.fault}"
+        return vm_err_msg(s.vm, res)
     }
     let tr = s.vm.eval_script("globalThis.__lightErrText || '';", FORM_STEP_LIMIT)
     if tr.status == .Returned {
@@ -297,12 +307,12 @@ priv fn EvalSession.read_thrown_msg(mut s: EvalSession, res: bbp.vm.eval_core.Ev
     bbp.vm.eval_core.to_str_utf8(s.vm.heap, res.value)
 }
 
-priv fn EvalSession.run_unit_js(
+priv fn EvalSession.run_unit_js_bridged(
     mut s: EvalSession
     unit: light_cljs.dev_session.Unit
-) -> Result<ValueHandle, light_cljs.eval_compiler.EvalDiagnostic> {
+) -> Result<ValueHandle, light_cljs.eval_compiler.EvalDiagnostic> needs { bbp.vm.eval_core.HostStringBridge } {
     let call_js = "globalThis.__lightRunUnit(${unit.js});"
-    let r = s.vm.eval_script(call_js, FORM_STEP_LIMIT)
+    let r = s.vm.eval_script_bridged(call_js, FORM_STEP_LIMIT)
     let io_res = s.drain_io()
     if r.status != .Returned {
         let msg = s.read_thrown_msg(r)
@@ -320,6 +330,15 @@ priv fn EvalSession.run_unit_js(
     io_res?
     let id = bbp.vm.eval_core.to_number(s.vm.heap, r.value).to_u64()
     .Ok(ValueHandle { id, session_id: s.identity })
+}
+
+priv fn EvalSession.run_unit_js(
+    mut s: EvalSession
+    unit: light_cljs.dev_session.Unit
+) -> Result<ValueHandle, light_cljs.eval_compiler.EvalDiagnostic> {
+    provide { bbp.vm.eval_core.HostStringBridge.None } {
+        s.run_unit_js_bridged(unit)
+    }
 }
 
 pub struct EvalRuntimeSnapshot {
@@ -458,6 +477,14 @@ priv fn finalize_eval_session(
     if def_dr is .Some(src) {
         sess.register_default_data_reader(src)?
     }
+    if sess.options.memory_limit is .Some(ml) {
+        if ml == 0 || sess.memory_usage_bytes() > ml {
+            return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("JavaScript session memory limit exhausted"))
+        }
+    }
+    if sess.options.memory_limit.is_some() || sess.options.stack_limit.is_some() {
+        sess.vm.set_limits(sess.options.memory_limit, sess.options.stack_limit)
+    }
     .Ok(move sess)
 }
 
@@ -557,8 +584,8 @@ pub fn EvalSession.from_bbps_bytes(
 
 priv fn load_or_build_eval_snapshot() -> Result<EvalRuntimeSnapshot, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("es-v5", rt_src, "eval-base-v5")
-    if bbp.vm.runtime_cache.load_cached_image("es-v5", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("es-v6", rt_src, "eval-base-v6")
+    if bbp.vm.runtime_cache.load_cached_image("es-v6", key) is .Some(bytes) {
         let ctrl = bbp.vm.snapshot.SnapControl.default()
         if bbp.vm.service_image.decode_lazy(bytes, mut ctrl) is .Some(snap) {
             return .Ok(EvalRuntimeSnapshot { snap: move snap })
@@ -566,7 +593,7 @@ priv fn load_or_build_eval_snapshot() -> Result<EvalRuntimeSnapshot, light_cljs.
     }
     let base = EvalSession.capture_base_snapshot()?
     let img = bbp.vm.service_image.encode(base.snap)
-    let _ = bbp.vm.runtime_cache.save_cached_image("es-v5", key, img)
+    let _ = bbp.vm.runtime_cache.save_cached_image("es-v6", key, img)
     .Ok(move base)
 }
 
@@ -575,12 +602,15 @@ pub fn EvalSession.new_cached_with_id(
     identity: u64
 ) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("es-v5", rt_src, "eval-base-v5")
-    let sess = if bbp.vm.runtime_cache.load_cached_image("es-v5", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("es-v6", rt_src, "eval-base-v6")
+    let sess = if bbp.vm.runtime_cache.load_cached_image("es-v6", key) is .Some(bytes) {
         let opts_try = opts.clone_options()
         match EvalSession.from_bbps_bytes(bytes, move opts_try, identity) {
             .Ok(s) => move s
-            .Err(_) => {
+            .Err(e) => {
+                if e.message.contains("memory limit") || e.message.contains("stack overflow") {
+                    return .Err(move e)
+                }
                 let vm = boot_base_eval_vm()?
                 finalize_eval_session(move vm, move opts, identity)?
             }
@@ -590,7 +620,7 @@ pub fn EvalSession.new_cached_with_id(
         let ctrl = bbp.vm.snapshot.SnapControl.default()
         if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
             let img = bbp.vm.service_image.encode(snap)
-            let _ = bbp.vm.runtime_cache.save_cached_image("es-v5", key, img)
+            let _ = bbp.vm.runtime_cache.save_cached_image("es-v6", key, img)
         }
         finalize_eval_session(move vm, move opts, identity)?
     }
@@ -677,8 +707,8 @@ pub fn EvalSession.take_unhandled_rejections(mut s: EvalSession) -> Vec<str> {
     std.mem.replace(mut s.rejections, [])
 }
 
-priv fn EvalSession.jobs(mut s: EvalSession, keep: bool) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
-    let jres = s.vm.run_jobs(FORM_STEP_LIMIT)
+priv fn EvalSession.jobs_bridged(mut s: EvalSession, keep: bool) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { bbp.vm.eval_core.HostStringBridge } {
+    let jres = s.vm.run_jobs_bridged(FORM_STEP_LIMIT)
     let _ = s.drain_io()
     let report = s.options.unhandled_rejections == .Report
     let rejs = s.vm.take_unhandled_rejections()
@@ -700,12 +730,18 @@ priv fn EvalSession.jobs(mut s: EvalSession, keep: bool) -> Result<(), light_clj
     .Ok(())
 }
 
-priv fn EvalSession.after_jobs(
+priv fn EvalSession.jobs(mut s: EvalSession, keep: bool) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
+    provide { bbp.vm.eval_core.HostStringBridge.None } {
+        s.jobs_bridged(keep)
+    }
+}
+
+priv fn EvalSession.after_jobs_bridged(
     mut s: EvalSession
     move res: Result<EvalResult, light_cljs.eval_compiler.EvalDiagnostic>
-) -> Result<EvalResult, light_cljs.eval_compiler.EvalDiagnostic> {
+) -> Result<EvalResult, light_cljs.eval_compiler.EvalDiagnostic> needs { bbp.vm.eval_core.HostStringBridge } {
     match res {
-        .Ok(val) => match s.jobs(false) {
+        .Ok(val) => match s.jobs_bridged(false) {
             .Ok(()) => .Ok(move val)
             .Err(err) => {
                 let _ = s.release(val.value)
@@ -713,9 +749,18 @@ priv fn EvalSession.after_jobs(
             }
         }
         .Err(err) => {
-            let _ = s.jobs(true)
+            let _ = s.jobs_bridged(true)
             .Err(move err)
         }
+    }
+}
+
+priv fn EvalSession.after_jobs(
+    mut s: EvalSession
+    move res: Result<EvalResult, light_cljs.eval_compiler.EvalDiagnostic>
+) -> Result<EvalResult, light_cljs.eval_compiler.EvalDiagnostic> {
+    provide { bbp.vm.eval_core.HostStringBridge.None } {
+        s.after_jobs_bridged(move res)
     }
 }
 
@@ -724,12 +769,12 @@ pub fn EvalSession.run_jobs(mut s: EvalSession) -> Result<(), light_cljs.eval_co
     s.jobs(false)
 }
 
-pub fn EvalSession.apply_action(
+pub fn EvalSession.apply_action_bridged(
     mut s: EvalSession
     action: light_cljs.dev_session.Action
     mut has_last: bool
     mut last: ValueHandle
-) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { bbp.vm.eval_core.HostStringBridge } {
     match action {
         .Warnings(ws) => {
             let cloned = clone_diags(ws.view_of())
@@ -749,7 +794,7 @@ pub fn EvalSession.apply_action(
         }
         .Load(units) => {
             for i in 0..units.len() {
-                let h = s.run_unit_js(light_cljs.dev_session.Unit.clone_unit(units[i]))?
+                let h = s.run_unit_js_bridged(light_cljs.dev_session.Unit.clone_unit(units[i]))?
                 if has_last {
                     let _ = s.release(last)
                 }
@@ -759,7 +804,7 @@ pub fn EvalSession.apply_action(
             .Ok(())
         }
         .Invoke(u) => {
-            let h = s.run_unit_js(light_cljs.dev_session.Unit.clone_unit(u))?
+            let h = s.run_unit_js_bridged(light_cljs.dev_session.Unit.clone_unit(u))?
             if has_last {
                 let _ = s.release(last)
             }
@@ -767,6 +812,17 @@ pub fn EvalSession.apply_action(
             has_last = true
             .Ok(())
         }
+    }
+}
+
+pub fn EvalSession.apply_action(
+    mut s: EvalSession
+    action: light_cljs.dev_session.Action
+    mut has_last: bool
+    mut last: ValueHandle
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
+    provide { bbp.vm.eval_core.HostStringBridge.None } {
+        s.apply_action_bridged(action, mut has_last, mut last)
     }
 }
 
@@ -1038,10 +1094,178 @@ pub fn EvalSession.macroexpand(
     .Ok(light_cljs.eval_compiler.datum_to_edn(expanded.arena, did))
 }
 
-pub fn EvalSession.eval_source(
+priv fn utf16_offset_to_byte(bs: [u8], target_units: u64) -> u64 {
+    let u: u64 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        if u >= target_units { return i }
+        let b = bs[i]
+        if b < 0x80 { i += 1; u += 1 }
+        else if b < 0xE0 { i += 2; u += 1 }
+        else if b < 0xF0 { i += 3; u += 1 }
+        else { i += 4; u += 2 }
+    }
+    bs.len()
+}
+
+priv fn utf16_len_bytes(bs: [u8]) -> u64 {
+    let u: u64 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b < 0x80 { i += 1; u += 1 }
+        else if b < 0xE0 { i += 2; u += 1 }
+        else if b < 0xF0 { i += 3; u += 1 }
+        else { i += 4; u += 2 }
+    }
+    u
+}
+
+priv fn is_incomplete_parse(err: light_cljs.parser.ParseError) -> bool {
+    match err.kind {
+        .UnexpectedEof(_) => true
+        .Lexical(lex) => lex is .UnterminatedString || lex is .UnterminatedRegex
+        _ => false
+    }
+}
+
+pub fn EvalSession.install_stdin_provider(mut s: EvalSession, eof_only: bool) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
+    let js = if eof_only {
+        "(() => { const c = globalThis.__lightRt.core; c.readerCurrentInputValue = c.readerInputProvider('<host-input>', () => null); return null; })();"
+    } else {
+        "(() => { const c = globalThis.__lightRt.core; let buf = ''; let eof = false; c.readerCurrentInputValue = c.readerInputProvider('<host-input>', () => { while (true) { const nl = buf.indexOf('\\n'); if (nl !== -1) { const line = buf.slice(0, nl + 1); buf = buf.slice(nl + 1); return line; } if (eof) { if (buf.length > 0) { const rest = buf; buf = ''; return rest; } return null; } const chunk = globalThis.__lightHostReadIn(); if (chunk == null || chunk.length === 0) { eof = true; } else { buf += chunk; } } }); return null; })();"
+    }
+    let r = s.vm.eval_script(js, FORM_STEP_LIMIT)
+    if r.status != .Returned {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+    }
+    .Ok(())
+}
+
+pub fn EvalSession.recover_input(mut s: EvalSession) {
+    let _ = s.vm.eval_script("(() => { const c = globalThis.__lightRt.core; c.compilerInputRecover(); c.compilerInputCompact(); return null; })();", FORM_STEP_LIMIT)
+}
+
+pub fn EvalSession.read_input_form_bridged(
+    mut s: EvalSession
+) -> Result<Option<(light_cljs.eval_compiler.ReadFormResult, u64, u64)>, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs, bbp.vm.eval_core.HostStringBridge } {
+    let more = false
+    loop {
+        let more_js = if more { "true" } else { "false" }
+        let wr = s.vm.eval_script_bridged("(() => { const w = globalThis.__lightRt.core.compilerInputWindow($more_js); globalThis.__lightWinText = w[0]; globalThis.__lightWinPos = w[1]; globalThis.__lightWinEof = w[2]; globalThis.__lightWinLine = w[3]; return null; })();", FORM_STEP_LIMIT)
+        if wr.status != .Returned {
+            return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(wr)))
+        }
+        let text = s.vm.heap.str_as_utf8(s.vm.get_global("__lightWinText"))
+        let units = bbp.vm.eval_core.to_number(s.vm.heap, s.vm.get_global("__lightWinPos")).to_u64()
+        let eof = bbp.vm.eval_core.to_bool(s.vm.heap, s.vm.get_global("__lightWinEof"))
+        let base_line = bbp.vm.eval_core.to_number(s.vm.heap, s.vm.get_global("__lightWinLine")).to_u64()
+        if base_line == 0 { base_line = 1 }
+        if text.len() > s.options.max_source_bytes {
+            return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("compiler source byte limit exceeded"))
+        }
+        let tbs: [u8] = text
+        let offset = utf16_offset_to_byte(tbs, units)
+        let rest_bs = tbs[offset..tbs.len()]
+        let p = light_cljs.parser.Parser.new().retaining_discards()
+        match try p.read_form(rest_bs) {
+            .Err(err) => {
+                if !eof && is_incomplete_parse(err) {
+                    more = true
+                    continue
+                }
+                let _ = s.vm.eval_script("globalThis.__lightRt.core.compilerInputDiscard(); null;", FORM_STEP_LIMIT)
+                let idx = light_cljs.parser.LineIndex.new(text)
+                let (ln, cl) = idx.line_column(offset + err.span.start) ?? (1, 1)
+                let eff_ln = base_line + ln - 1
+                let msg = err.message()
+                return .Err(light_cljs.eval_compiler.EvalDiagnostic.at_loc(
+                    msg, .Some("<stdin>.cljc"), .Some(eff_ln), .Some(cl),
+                    offset + err.span.start, offset + err.span.end, true
+                ))
+            }
+            .Ok(.None) => {
+                if !eof {
+                    let consumed_u16 = utf16_len_bytes(rest_bs)
+                    let _ = s.vm.eval_script("(() => { const c = globalThis.__lightRt.core; c.compilerInputConsume($consumed_u16); c.compilerInputCompact(); return null; })();", FORM_STEP_LIMIT)
+                    more = false
+                    continue
+                }
+                return .Ok(.None)
+            }
+            .Ok(.Some(id)) => {
+                let sp = p.nodes[id.index].span
+                let rest_str = (try std.text.from_utf8_slice(rest_bs)).ok() ?? ""
+                let inp = light_cljs.source_provider.SourceInput.new("<stdin>.cljc", rest_str)
+                let cur: u64 = 0
+                match s.dev.next_form_io(inp, mut cur) {
+                    .Ok(.Some(read)) => {
+                        let consumed_u16 = utf16_len_bytes(rest_bs[0..read.next_cursor])
+                        let _ = s.vm.eval_script("globalThis.__lightRt.core.compilerInputConsume($consumed_u16); null;", FORM_STEP_LIMIT)
+                        let idx = light_cljs.parser.LineIndex.new(text)
+                        let (ln, cl) = idx.line_column(offset + sp.start) ?? (1, 1)
+                        let eff_ln = base_line + ln - 1
+                        return .Ok(.Some((move read, eff_ln, cl)))
+                    }
+                    .Ok(.None) => {
+                        if !eof {
+                            let consumed_u16 = utf16_len_bytes(rest_bs[0..cur])
+                            let _ = s.vm.eval_script("(() => { const c = globalThis.__lightRt.core; c.compilerInputConsume($consumed_u16); c.compilerInputCompact(); return null; })();", FORM_STEP_LIMIT)
+                            more = false
+                            continue
+                        }
+                        return .Ok(.None)
+                    }
+                    .Err(diag) => {
+                        let _ = s.vm.eval_script("globalThis.__lightRt.core.compilerInputDiscard(); null;", FORM_STEP_LIMIT)
+                        let dln = diag.line ?? 1
+                        let dcl = diag.column ?? 1
+                        let eff_ln = base_line + dln - 1
+                        return .Err(light_cljs.eval_compiler.EvalDiagnostic.at_loc(
+                            diag.message, .Some("<stdin>.cljc"), .Some(eff_ln), .Some(dcl),
+                            offset + diag.span_start, offset + diag.span_end, diag.has_span
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn EvalSession.eval_read_form_bridged(
+    mut s: EvalSession
+    read: light_cljs.eval_compiler.ReadFormResult
+) -> Result<EvalResult, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs, bbp.vm.eval_core.HostStringBridge } {
+    s.rejections.clear()
+    s.output_bytes = 0
+    let _ = s.vm.eval_script("globalThis.__lightClearErr();", FORM_STEP_LIMIT)
+    let last = s.value_nil()?
+    let has_last = true
+    let actions = s.dev.form_actions(read)
+    let form_err: Option<light_cljs.eval_compiler.EvalDiagnostic> = .None
+    for i in 0..actions.len() {
+        if s.apply_action_bridged(actions[i], mut has_last, mut last) is .Err(e) {
+            form_err = .Some(move e)
+            break
+        }
+    }
+    let step_res: Result<EvalResult, light_cljs.eval_compiler.EvalDiagnostic> = match form_err {
+        .Some(e) => .Err(move e)
+        .None => {
+            if !has_last {
+                last = s.value_nil()?
+                has_last = true
+            }
+            .Ok(EvalResult { value: last, ns_name: s.namespace() })
+        }
+    }
+    s.after_jobs_bridged(step_res)
+}
+
+pub fn EvalSession.eval_source_bridged(
     mut s: EvalSession
     src: light_cljs.source_provider.SourceInput
-) -> Result<EvalResult, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+) -> Result<EvalResult, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs, bbp.vm.eval_core.HostStringBridge } {
     s.rejections.clear()
     s.output_bytes = 0
     s.dev.check_source(src)?
@@ -1062,7 +1286,7 @@ pub fn EvalSession.eval_source(
         let actions = s.dev.form_actions(read)
         let form_err: Option<light_cljs.eval_compiler.EvalDiagnostic> = .None
         for i in 0..actions.len() {
-            if s.apply_action(actions[i], mut has_last, mut last) is .Err(e) {
+            if s.apply_action_bridged(actions[i], mut has_last, mut last) is .Err(e) {
                 form_err = .Some(move e)
                 break
             }
@@ -1077,7 +1301,7 @@ pub fn EvalSession.eval_source(
                 .Ok(EvalResult { value: last, ns_name: s.namespace() })
             }
         }
-        let checked = s.after_jobs(step_res)
+        let checked = s.after_jobs_bridged(step_res)
         match checked {
             .Ok(er) => {
                 last = er.value
@@ -1093,6 +1317,15 @@ pub fn EvalSession.eval_source(
         last = s.value_nil()?
     }
     .Ok(EvalResult { value: last, ns_name: s.namespace() })
+}
+
+pub fn EvalSession.eval_source(
+    mut s: EvalSession
+    src: light_cljs.source_provider.SourceInput
+) -> Result<EvalResult, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    provide { bbp.vm.eval_core.HostStringBridge.None } {
+        s.eval_source_bridged(src)
+    }
 }
 
 pub fn EvalSession.eval_string(

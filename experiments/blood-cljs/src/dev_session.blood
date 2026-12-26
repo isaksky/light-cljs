@@ -1179,11 +1179,91 @@ priv fn DevSession.run_two_file_into(
     let .Some(ch) = src.compile_half else {
         return s.run_file_into(src, .Load, mut actions)
     }
-    let _ = expected_ns
     let cljc_in = light_cljs.source_provider.SourceInput.new(ch.file.clone(), ch.source.clone())
     let rt_in = light_cljs.source_provider.SourceInput.new(src.file.clone(), src.source.clone())
-    s.run_file_into(cljc_in, .Load, mut actions)?
-    s.run_file_into(rt_in, .Load, mut actions)
+    s.check_source(cljc_in)?
+    s.check_source(rt_in)?
+    let cljc_cursor: u64 = 0
+    let rt_cursor: u64 = 0
+    let .Some(cljc_ns_read) = s.next_form_io(cljc_in, mut cljc_cursor)? else {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.at("missing ns form in compile-time half", cljc_in.file, cljc_in.source, 0, 0))
+    }
+    let .Some(rt_ns_read) = s.next_form_io(rt_in, mut rt_cursor)? else {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.at("missing ns form in runtime half", rt_in.file, rt_in.source, 0, 0))
+    }
+    let loaded_snap = clone_str_set(s.loaded)
+    let prov_snap = clone_opt_provider(s.provider)
+    let dir = s.compiler.two_file_directive(expected_ns, cljc_ns_read, rt_ns_read) { req => hosted_with(loaded_snap, prov_snap, req) }?
+    s.flush_warnings(cljc_in.file, cljc_in.source, mut actions)
+    push_action_merging_load(mut actions, .Namespace(expected_ns.clone()))
+    s.load_requests(dir.requests.view_of(), rt_in.file, rt_in.source, rt_ns_read.span_start, rt_ns_read.span_end, false, mut actions)?
+    if s.compiler.finish_directive(move dir.staged) is .Err(msg) {
+        return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(msg, rt_in.file, rt_in.source, rt_ns_read.span_start, rt_ns_read.span_end))
+    }
+    s.drain_lazy(mut actions)?
+    let cljc_defs: Map<str, u64> = Map.new()
+    loop {
+        let next = match s.next_form_io(cljc_in, mut cljc_cursor) {
+            .Ok(.Some(r)) => move r
+            .Ok(.None) => break
+            .Err(e) => return .Err(move e)
+        }
+        let sp0 = next.span_start
+        s.pending_defined = []
+        s.pending_macros = []
+        s.run_form_into(next, .Load, mut actions)?
+        for i in 0..s.pending_defined.len() {
+            if s.pending_defined[i].0 == expected_ns && !cljc_defs.contains(s.pending_defined[i].1) {
+                cljc_defs.insert(s.pending_defined[i].1.clone(), sp0)
+            }
+        }
+        for i in 0..s.pending_macros.len() {
+            if s.pending_macros[i].0 == expected_ns && !cljc_defs.contains(s.pending_macros[i].1) {
+                cljc_defs.insert(s.pending_macros[i].1.clone(), sp0)
+            }
+        }
+    }
+    let cljc_idx = light_cljs.parser.LineIndex.new(cljc_in.source)
+    let rt_idx = light_cljs.parser.LineIndex.new(rt_in.source)
+    loop {
+        let next = match s.next_form_io(rt_in, mut rt_cursor) {
+            .Ok(.Some(r)) => move r
+            .Ok(.None) => break
+            .Err(e) => return .Err(move e)
+        }
+        let sp0 = next.span_start
+        let sp1 = next.span_end
+        s.pending_defined = []
+        s.pending_macros = []
+        s.run_form_into(next, .Load, mut actions)?
+        for i in 0..s.pending_defined.len() {
+            if s.pending_defined[i].0 == expected_ns {
+                let nm = s.pending_defined[i].1
+                if cljc_defs.get_cloned(nm) is .Some(c_off) {
+                    let (cln, ccl) = cljc_idx.line_column(c_off) ?? (1, 1)
+                    let (rln, rcl) = rt_idx.line_column(sp0) ?? (1, 1)
+                    return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(
+                        "$expected_ns/$nm is defined in both halves: ${cljc_in.file}:$cln:$ccl and ${rt_in.file}:$rln:$rcl",
+                        rt_in.file, rt_in.source, sp0, sp1
+                    ))
+                }
+            }
+        }
+        for i in 0..s.pending_macros.len() {
+            if s.pending_macros[i].0 == expected_ns {
+                let nm = s.pending_macros[i].1
+                if cljc_defs.get_cloned(nm) is .Some(c_off) {
+                    let (cln, ccl) = cljc_idx.line_column(c_off) ?? (1, 1)
+                    let (rln, rcl) = rt_idx.line_column(sp0) ?? (1, 1)
+                    return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(
+                        "$expected_ns/$nm is defined in both halves: ${cljc_in.file}:$cln:$ccl and ${rt_in.file}:$rln:$rcl",
+                        rt_in.file, rt_in.source, sp0, sp1
+                    ))
+                }
+            }
+        }
+    }
+    .Ok(())
 }
 
 priv fn DevSession.run_form_into(

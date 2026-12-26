@@ -144,6 +144,7 @@ priv fn obj_kind_tag(k: bbp.vm.eval_core.ObjKind) -> u8 {
         .JsGenerator => 22
         .JsAsyncGenerator => 23
         .Error => 24
+        .BoxedPrim => 25
     }
 }
 
@@ -174,6 +175,7 @@ priv fn tag_to_obj_kind(t: u8) -> Option<bbp.vm.eval_core.ObjKind> {
         22 => .Some(.JsGenerator)
         23 => .Some(.JsAsyncGenerator)
         24 => .Some(.Error)
+        25 => .Some(.BoxedPrim)
         _ => .None
     }
 }

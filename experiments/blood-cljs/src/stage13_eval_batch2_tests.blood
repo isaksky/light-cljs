@@ -1,0 +1,141 @@
+namespace light_cljs.stage13_eval_batch2_tests
+
+priv fn eval_js_str(mut vm: bbp.vm.eval_core.SessionVm, src: str) -> str {
+    let res = vm.eval_script(src, 100000000)
+    assert res.status == .Returned
+    bbp.vm.eval_core.to_str_utf8(vm.heap, res.value)
+}
+
+priv fn write_file_in(dir: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join_in(std.path.host_flavor(), dir, rel)
+    if (try std.path.parent(full)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    light_cljs.fs_write.write_text_atomic(full, content)?
+}
+
+test "stage13 batch2 null and undefined property access throws catchable TypeError" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let out = eval_js_str(mut vm, """
+JSON.stringify([
+  (() => { try { return null[1]; } catch (e) { return e instanceof TypeError ? "caught" : String(e); } })(),
+  (() => { try { null[1] = 5; return "no"; } catch (e) { return e instanceof TypeError ? "caught" : String(e); } })(),
+  (() => { try { return undefined.foo; } catch (e) { return e instanceof TypeError ? "caught" : String(e); } })(),
+  (() => { try { return null.foo; } catch (e) { return e instanceof TypeError ? "caught" : String(e); } })(),
+  (() => { try { undefined.foo = 1; return "no"; } catch (e) { return e instanceof TypeError ? "caught" : String(e); } })()
+]);
+""")
+    assert out == "[\"caught\",\"caught\",\"caught\",\"caught\",\"caught\"]"
+}
+
+test "stage13 batch2 boxed primitive constructors and valueOf/toString/toFixed" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let out = eval_js_str(mut vm, """
+JSON.stringify([
+  new Number(0) instanceof Number,
+  typeof new Number(0),
+  Boolean(new Boolean(false)),
+  new Boolean(false) instanceof Boolean,
+  new String("abc").length,
+  new String("abc")[1],
+  (new Number(5)) + 3,
+  new Number(5).valueOf(),
+  new Number(3.14159).toFixed(2),
+  new String("hi").valueOf(),
+  new Boolean(false).valueOf(),
+  Object.prototype.toString.call(new Number(0)),
+  Object.prototype.toString.call(new String("x")),
+  Object.prototype.toString.call(new Boolean(false)),
+  Object(42) instanceof Number,
+  Object("ab") instanceof String,
+  Object(true) instanceof Boolean,
+  new Number(0) == 0,
+  (() => { try { Number.prototype.valueOf.call("x"); return "no"; } catch (e) { return e instanceof TypeError ? "te" : "other"; } })(),
+  (() => { try { String.prototype.valueOf.call(1); return "no"; } catch (e) { return e instanceof TypeError ? "te" : "other"; } })(),
+  (() => { try { Boolean.prototype.valueOf.call(1); return "no"; } catch (e) { return e instanceof TypeError ? "te" : "other"; } })()
+]);
+""")
+    assert out == "[true,\"object\",true,true,3,\"b\",8,5,\"3.14\",\"hi\",false,\"[object Number]\",\"[object String]\",\"[object Boolean]\",true,true,true,true,\"te\",\"te\",\"te\"]"
+}
+
+test "stage13 batch2 String.prototype.substr Annex B behavior" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let out = eval_js_str(mut vm, """
+JSON.stringify([
+  "abcdef".substr(2, 3),
+  "abcdef".substr(-3, 2),
+  "abcdef".substr(2),
+  "abcdef".substr(2, -1),
+  "abcdef".substr(2, NaN),
+  "abcdef".substr(-100, 2),
+  "abcdef".substr(100, 2),
+  new String("abcdef").substr(1, 3)
+]);
+""")
+    assert out == "[\"cde\",\"de\",\"cdef\",\"\",\"\",\"ab\",\"\",\"bcd\"]"
+}
+
+test "stage13 batch2 EvalSession enforces memory_limit and stack_limit" {
+    provide { std.sys.Host } {
+        let mopts = light_cljs.eval_session.EvalOptions.default_options()
+        mopts.memory_limit = .Some(1)
+        match light_cljs.eval_session.EvalSession.new(move mopts) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("memory")
+        }
+        let sopts = light_cljs.eval_session.EvalOptions.default_options()
+        sopts.stack_limit = .Some(1)
+        match light_cljs.eval_session.EvalSession.new(move sopts) {
+            .Ok(sess) => {
+                match sess.eval_string("[1 2 3]") {
+                    .Ok(_) => assert false
+                    .Err(e) => assert e.message.contains("stack")
+                }
+            }
+            .Err(e) => assert e.message.contains("stack")
+        }
+    }
+}
+
+test "stage13 batch2 DevSession loads two-file namespace and rejects cross-half duplicates" {
+    provide { std.sys.Host } {
+        try {
+            let td = std.r#test.TempDir.with_prefix("stage13-twofile-")?
+            let root = td.path().clone()
+            write_file_in(root, "app/foo.cljc", "(ns app.foo)\n(defmacro twice [x] `(* ~x ~x))\n")?
+            write_file_in(root, "app/foo.cljs", "(ns app.foo (:require-macros [app.foo]))\n(defn compute [x] (+ x (twice x)))\n")?
+            write_file_in(root, "app/dup.cljc", "(ns app.dup)\n(def shared 1)\n")?
+            write_file_in(root, "app/dup.cljs", "(ns app.dup)\n(def shared 2)\n")?
+
+            let eopts = light_cljs.eval_session.EvalOptions.default_options()
+            eopts.roots = [root.clone()]
+            eopts.has_provider = true
+            let sess = match light_cljs.eval_session.EvalSession.new(move eopts) {
+                .Ok(s) => move s
+                .Err(e) => { dbg(e.format()); assert false; return }
+            }
+            match sess.eval_string("(require '[app.foo :refer [twice compute]]) [(twice 3) (compute 4)]") {
+                .Ok(er) => {
+                    match sess.print(er.value) {
+                        .Ok(s) => assert s == "[9 20]"
+                        .Err(e) => { dbg(e.format()); assert false }
+                    }
+                }
+                .Err(e) => { dbg(e.format()); assert false }
+            }
+            match sess.eval_string("(require '[app.dup])") {
+                .Ok(_) => assert false
+                .Err(e) => {
+                    assert e.message.contains("defined in both halves")
+                    assert e.message.contains("app/dup.cljc")
+                    assert e.message.contains("app/dup.cljs")
+                }
+            }
+            td.close()?
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+    }
+}
