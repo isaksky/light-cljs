@@ -45,7 +45,7 @@
           b-cold (:out (run-checked [blood-bin "release" "--entry" "app.main" "--source-paths" "src" "--cache-dir" bcache] {:dir proj}))
           b-warm (:out (run-checked [blood-bin "release" "--entry" "app.main" "--source-paths" "src" "--cache-dir" bcache] {:dir proj}))
           b-blk (:out (run-checked [blood-bin "release" "--entry" "app.main" "--source-paths" "src" "--cache-dir" bcache "--cache-blocker" "app.leaf"] {:dir proj}))
-          b-noc (:out (run-checked [blood-bin "release" "--entry" "app.main" "--source-paths" "src" "--cache-dir" bcache "--no-cache"] {:dir proj}))]
+          b-noc (:out (run-checked [blood-bin "release" "--entry" "app.main" "--source-paths" "src" "--no-cache"] {:dir proj}))]
       (doseq [[label out] [["cold" b-cold] ["warm" b-warm] ["blocker" b-blk] ["no-cache" b-noc]]]
         (when (not= out r-ref)
           (println (format "FAIL cli-cache %s: blood=%d B rust=%d B" label (count (.getBytes out "UTF-8")) (count (.getBytes r-ref "UTF-8"))))

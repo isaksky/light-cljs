@@ -6361,6 +6361,7 @@ pub struct IncEmitCapture {
     pub use_nested: bool
     pub rk_uses_stems: Vec<str>
     pub rk_escaped_stems: Vec<str>
+    pub prefix_const_hashes: Vec<u64>
 }
 
 pub struct IncLeafEmitResult {
@@ -7060,6 +7061,7 @@ priv fn terse_program_slices_fast_cap_with_slots(
             use_nested
             rk_uses_stems: []
             rk_escaped_stems: []
+            prefix_const_hashes: []
         })
     } else {
         .None
@@ -7571,6 +7573,11 @@ pub fn emit_application_fast_with_inc_capture_with_slots(
         if !merged_rt.is_empty() { record_application_roots_into(manifest, mut merged_rt, app) }
     }
     let meta = merge_parallel_slice_meta(mut outs, module)
+    let prefix_const_hashes: Vec<u64> = if split_active && !reg_ns && outs.len() >= 2 {
+        collect_prefix_const_hashes(outs.view_of(), outs.len() - 1)
+    } else {
+        []
+    }
     let mc = merge_parallel_constants_fast_with_slots(prog, manifest, app, mut outs, mut merged_rt, slice, mapped, slots)
     let pool = make_constant_pool(mc)
     let embed = if slice { !merged_rt.is_empty() } else { !prog.namespace_entries.is_empty() || meta.needs_runtime }
@@ -7710,6 +7717,7 @@ pub fn emit_application_fast_with_inc_capture_with_slots(
             cap.prefix_has_host = meta.needs_host
             cap.prefix_has_package = meta.needs_package
             cap.prefix_has_truth = meta.truth_used
+            cap.prefix_const_hashes = move prefix_const_hashes
             cap_opt = .Some(move cap)
         }
         return (move code, move rt_rep, move mp, move cap_opt)
@@ -7727,6 +7735,246 @@ pub fn emit_application_fast_with_inc_capture_with_slots(
         exp_prefix, module, mapped
     )
     (move code, move rt_rep, move mp, .None)
+}
+
+priv fn ft_bsearch_u64(xs: [u64], target: u64) -> bool {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = xs[mid]
+        if v == target { return true }
+        if v < target { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn const_hash_mix(h: u64, x: u64) -> u64 {
+    let z = (h ^ x) * 0x9e3779b97f4a7c15u64
+    (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+}
+
+@overflow(wrap)
+priv fn const_hash_u16s(h: u64, xs: [u16]) -> u64 {
+    let acc = const_hash_mix(h, xs.len())
+    for i in 0..xs.len() {
+        acc = const_hash_mix(acc, xs[i].to_u64())
+    }
+    acc
+}
+
+priv fn const_hash_composite_tag(c: light_cljs.value_hash.Composite) -> u64 {
+    match c {
+        .Vector => 1
+        .List => 2
+        .Set => 3
+        .CheckedSet => 4
+        .LiteralSet => 5
+        .ArrayMap => 6
+        .HashMap => 7
+        .LiteralMap => 8
+        .WithMeta => 9
+        .Uuid => 10
+    }
+}
+
+priv fn const_hash_scalar_part(h: u64, p: light_cljs.value_hash.ConstantPart) -> u64 {
+    match p {
+        .Nil => const_hash_mix(h, 0x101)
+        .Bool(b) => const_hash_mix(h, if b { 0x103 } else { 0x102 })
+        .Number(bits) => const_hash_mix(const_hash_mix(h, 0x104), bits)
+        .String(us) => const_hash_u16s(const_hash_mix(h, 0x105), us.view_of())
+        .EmptyVector => const_hash_mix(h, 0x106)
+        .EmptyList => const_hash_mix(h, 0x107)
+        .EmptyMap => const_hash_mix(h, 0x108)
+        .EmptySet => const_hash_mix(h, 0x109)
+        .Entry(_) => const_hash_mix(h, 0x10a)
+    }
+}
+
+priv fn is_pool_identity_const(k: ConstantKey) -> bool {
+    match k {
+        .Symbol { .. } | .Composite { .. } => true
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn const_key_struct_hash_entries(
+    key: ConstantKey
+    entries: [LocalConstant]
+    hashes: [u64]
+    done_len: u64
+    depth: u64
+) -> u64 {
+    if depth > 16 { return 0xdeadbeefcafebabeu64 }
+    let h: u64 = 0xcbf29ce484222325u64
+    match key {
+        .Keyword { has_ns, ns, name } => {
+            h = const_hash_mix(h, if has_ns { 12 } else { 11 })
+            h = const_hash_u16s(h, ns.view_of())
+            const_hash_u16s(h, name.view_of())
+        }
+        .Symbol { has_ns, ns, name } => {
+            h = const_hash_mix(h, if has_ns { 22 } else { 21 })
+            h = const_hash_u16s(h, ns.view_of())
+            const_hash_u16s(h, name.view_of())
+        }
+        .Composite { constructor, parts } => {
+            h = const_hash_mix(h, 31)
+            h = const_hash_mix(h, const_hash_composite_tag(constructor))
+            h = const_hash_mix(h, parts.len())
+            for i in 0..parts.len() {
+                match parts[i] {
+                    .Entry(idx) => {
+                        let eh = if idx < done_len {
+                            hashes[idx]
+                        } else if idx < entries.len() {
+                            const_key_struct_hash_entries(entries[idx].key, entries, hashes, done_len, depth + 1)
+                        } else {
+                            0xbad00000u64 ^ idx
+                        }
+                        h = const_hash_mix(const_hash_mix(h, 0x10a), eh)
+                    }
+                    other => {
+                        h = const_hash_scalar_part(h, other)
+                    }
+                }
+            }
+            h
+        }
+        .Shape { is_set, keys } => {
+            h = const_hash_mix(h, if is_set { 42 } else { 41 })
+            h = const_hash_mix(h, keys.len())
+            for i in 0..keys.len() {
+                match keys[i] {
+                    .Entry(idx) => {
+                        let eh = if idx < done_len {
+                            hashes[idx]
+                        } else if idx < entries.len() {
+                            const_key_struct_hash_entries(entries[idx].key, entries, hashes, done_len, depth + 1)
+                        } else {
+                            0xbad00000u64 ^ idx
+                        }
+                        h = const_hash_mix(const_hash_mix(h, 0x10a), eh)
+                    }
+                    other => {
+                        h = const_hash_scalar_part(h, other)
+                    }
+                }
+            }
+            h
+        }
+        .Method { function, method } => {
+            const_hash_mix(const_hash_mix(const_hash_mix(h, 51), function.index), method)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn const_key_struct_hash_keys(
+    key: ConstantKey
+    keys: [Option<ConstantKey>]
+    hashes: [u64]
+    done_len: u64
+    depth: u64
+) -> u64 {
+    if depth > 16 { return 0xdeadbeefcafebabeu64 }
+    let h: u64 = 0xcbf29ce484222325u64
+    match key {
+        .Keyword { has_ns, ns, name } => {
+            h = const_hash_mix(h, if has_ns { 12 } else { 11 })
+            h = const_hash_u16s(h, ns.view_of())
+            const_hash_u16s(h, name.view_of())
+        }
+        .Symbol { has_ns, ns, name } => {
+            h = const_hash_mix(h, if has_ns { 22 } else { 21 })
+            h = const_hash_u16s(h, ns.view_of())
+            const_hash_u16s(h, name.view_of())
+        }
+        .Composite { constructor, parts } => {
+            h = const_hash_mix(h, 31)
+            h = const_hash_mix(h, const_hash_composite_tag(constructor))
+            h = const_hash_mix(h, parts.len())
+            for i in 0..parts.len() {
+                match parts[i] {
+                    .Entry(idx) => {
+                        let eh = if idx < done_len {
+                            hashes[idx]
+                        } else if idx < keys.len() {
+                            match keys[idx] {
+                                .Some(dep) => const_key_struct_hash_keys(dep, keys, hashes, done_len, depth + 1)
+                                .None => 0xbad00000u64 ^ idx
+                            }
+                        } else {
+                            0xbad00000u64 ^ idx
+                        }
+                        h = const_hash_mix(const_hash_mix(h, 0x10a), eh)
+                    }
+                    other => {
+                        h = const_hash_scalar_part(h, other)
+                    }
+                }
+            }
+            h
+        }
+        .Shape { is_set, keys: skeys } => {
+            h = const_hash_mix(h, if is_set { 42 } else { 41 })
+            h = const_hash_mix(h, skeys.len())
+            for i in 0..skeys.len() {
+                match skeys[i] {
+                    .Entry(idx) => {
+                        let eh = if idx < done_len {
+                            hashes[idx]
+                        } else if idx < keys.len() {
+                            match keys[idx] {
+                                .Some(dep) => const_key_struct_hash_keys(dep, keys, hashes, done_len, depth + 1)
+                                .None => 0xbad00000u64 ^ idx
+                            }
+                        } else {
+                            0xbad00000u64 ^ idx
+                        }
+                        h = const_hash_mix(const_hash_mix(h, 0x10a), eh)
+                    }
+                    other => {
+                        h = const_hash_scalar_part(h, other)
+                    }
+                }
+            }
+            h
+        }
+        .Method { function, method } => {
+            const_hash_mix(const_hash_mix(const_hash_mix(h, 51), function.index), method)
+        }
+    }
+}
+
+priv fn collect_prefix_const_hashes(outs: [SliceOutput], prefix_slices: u64) -> Vec<u64> {
+    let acc: Vec<u64> = []
+    for sidx in 0..prefix_slices {
+        let entries = outs[sidx].constants.view_of()
+        let hashes: Vec<u64> = Vec.with_capacity(entries.len())
+        for ci in 0..entries.len() {
+            let h = const_key_struct_hash_entries(entries[ci].key, entries, hashes.view_of(), ci, 0)
+            hashes.push(h)
+            if is_pool_identity_const(entries[ci].key) {
+                acc.push(h)
+            }
+        }
+    }
+    if acc.len() > 1 {
+        acc.sort()
+        let w: u64 = 1
+        for i in 1..acc.len() {
+            if acc[i] != acc[w - 1] {
+                acc[w] = acc[i]
+                w += 1
+            }
+        }
+        acc.truncate(w)
+    }
+    acc
 }
 
 priv fn ft_bsearch_str(xs: [str], target: str) -> bool {
@@ -7779,6 +8027,7 @@ pub fn emit_inc_leaf_slice(
     prefix_has_package: bool
     prefix_has_truth: bool
     use_nested: bool
+    prefix_const_hashes: [u64]
 ) -> IncLeafEmitResult {
     let fail_res = IncLeafEmitResult { ok: false, leaf_unkeyed: "" }
     let items: Vec<TopItem> = []
@@ -7846,14 +8095,33 @@ pub fn emit_inc_leaf_slice(
             }
         }
     }
+    let n_consts = e.constants.is_lazy.len()
+    if n_consts > 0 && !prefix_const_hashes.is_empty() {
+        let num_to_key: Vec<Option<ConstantKey>> = Vec.with_capacity(n_consts)
+        for _ in 0..n_consts { num_to_key.push(.None) }
+        e.constants.numbers.for_each({ k, num =>
+            if num < n_consts {
+                num_to_key[num] = .Some(ConstantKey.clone_key(k))
+            }
+        })
+        let leaf_hashes: Vec<u64> = Vec.with_capacity(n_consts)
+        for ci in 0..n_consts {
+            let h = match num_to_key[ci] {
+                .Some(k) => {
+                    let hv = const_key_struct_hash_keys(k, num_to_key.view_of(), leaf_hashes.view_of(), ci, 0)
+                    if is_pool_identity_const(k) && ft_bsearch_u64(prefix_const_hashes, hv) {
+                        return fail_res
+                    }
+                    hv
+                }
+                .None => 0
+            }
+            leaf_hashes.push(h)
+        }
+    }
     let raw_b = std.bytes.Bytes.new()
-    let n_consts = e.constants.entries.len()
     let canon_k: Vec<str> = Vec.with_capacity(n_consts)
     for ci in 0..n_consts {
-        let ent = e.constants.entries[ci]
-        constant_prefix(mut raw_b, mini_app, ci, ent.is_lazy)
-        raw_b.push_str(ent.value)
-        raw_b.push_str(";\n")
         let kb = std.bytes.Bytes.with_capacity(12)
         kb.push_byte('k')
         kb.push_u64(ci)
@@ -7920,6 +8188,9 @@ pub fn emit_inc_leaf_slice(
             raw_b.push_u64(oi)
         }
         raw_b.push_str(";\n")
+    }
+    if !e.constants.declarations.is_empty() {
+        raw_b.push_bytes(e.constants.declarations.view_of())
     }
     raw_b.push_bytes(e.output.view_of())
     let leaf_raw = std.bytes.Bytes.into_str(move raw_b) ?? ""

@@ -570,6 +570,10 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         eprintln_err("light-cljs $cmd: $msg")
         return 1
     }
+    if f.no_cache && f.cache_dir.is_some() {
+        eprintln_err("light-cljs $cmd: --no-cache and --cache-dir exclude each other")
+        return 1
+    }
     let packages: light_cljs.packages.Packages = match f.bundler {
         .Some(bname) => light_cljs.packages.Packages.from_flag(bname) catch {
             light_cljs.packages.PackageError { msg } => {
@@ -648,17 +652,21 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         scope_override: .None
     }
     let t_start = std.perf.now_ns()
-    let inc_cache_dir_opt: Option<str> = if !f.no_cache {
+    let eff_cache_dir_opt: Option<str> = if f.no_cache {
+        .None
+    } else {
         match f.cache_dir {
             .Some(d) => .Some(d.clone())
-            .None => .None
+            .None => .Some(light_cljs.compile_cache.DEFAULT_DIR.clone())
         }
-    } else {
-        .None
+    }
+    let inc_cache_dir_opt: Option<str> = match eff_cache_dir_opt {
+        .Some(d) => .Some(d.clone())
+        .None => .None
     }
     let cache_counts_opt: Option<light_cljs.compile_stats.CacheCounts> = .None
     let output_cache_opt: Option<light_cljs.compile_cache.OutputCache> = .None
-    let compiled_res: Result<light_cljs.compiler.CompiledProgram, light_cljs.compiler.NamespaceCompileError> = if !f.no_cache && f.cache_dir is .Some(cdir) {
+    let compiled_res: Result<light_cljs.compiler.CompiledProgram, light_cljs.compiler.NamespaceCompileError> = if eff_cache_dir_opt is .Some(cdir) {
         let ret = light_cljs.artifact_store.Retention.default_retention()
         if f.cache_retention is .Some(n) {
             ret.per_namespace = n
@@ -892,7 +900,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         let inc_key = ""
         let inc_pre_opt: Option<light_cljs.incremental_prepare.IncPreSnapshot> = .None
         let inc_active_dir = ""
-        if can_cache_out && app_opts.optimize.is_advanced() && !app_opts.pseudo_names {
+        if out_key_opt.is_some() && app_opts.optimize.is_advanced() && !app_opts.pseudo_names {
             if inc_cache_dir_opt is .Some(inc_dir) {
                 inc_active_dir = inc_dir.clone()
                 inc_key = light_cljs.incremental_prepare.compute_build_key(
@@ -907,9 +915,19 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                     bypasses_empty = cc.bypasses.is_empty()
                     for mi in 0..cc.misses.len() { miss_names.push(cc.misses[mi].ns_name.clone()) }
                 }
+                let inc_prefix_digest: Option<light_cljs.sha256.Digest> = .None
+                let inc_prefix_leaf = ""
+                if output_cache_opt is .Some(oc) {
+                    inc_prefix_digest = oc.prefix_artifact_digest()
+                    inc_prefix_leaf = oc.prefix_leaf()
+                }
                 let inc_out = light_cljs.incremental_prepare.try_incremental_release(
                     inc_active_dir, inc_key, compiled.program, compiled.files.view_of(),
-                    light_cljs.incremental_prepare.IncCacheHint { has_counts: has_cc, bypasses_empty, miss_names },
+                    light_cljs.incremental_prepare.IncCacheHint {
+                        has_counts: has_cc, bypasses_empty, miss_names,
+                        prefix_artifact_digest: inc_prefix_digest,
+                        prefix_leaf: inc_prefix_leaf
+                    },
                     app_opts, f.jobs
                 )
                 if inc_out.hit {
@@ -960,7 +978,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                     return 0
                 } else {
                     inc_pre_opt = light_cljs.incremental_prepare.capture_pre_snapshot(
-                        inc_key, compiled.program, compiled.files.view_of(), app_opts, f.jobs
+                        inc_key, compiled.program, compiled.files.view_of(), app_opts, inc_prefix_digest, f.jobs
                     )
                 }
             }
@@ -1021,8 +1039,12 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                 if cap_opt is .Some(cap) {
                     if rk_opt is .Some(rk) {
                         if cap.valid {
+                            let inc_ret = match output_cache_opt {
+                                .Some(oc) => oc.retention()
+                                .None => light_cljs.artifact_store.Retention.default_retention()
+                            }
                             light_cljs.incremental_prepare.save_incremental_snapshot(
-                                inc_active_dir, move pre, prepared, move cap, rk, prefix_keyed, files.view_of()
+                                inc_active_dir, move pre, prepared, move cap, rk, prefix_keyed, files.view_of(), inc_ret
                             )
                         }
                     }
@@ -1517,6 +1539,7 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
             return .None
         }
     }
+    if no_cache && cache_dir_opt.is_some() { return .None }
     let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return .None }
     let .Some(path) = light_cljs.config_file.ConfigFile.discover(cwd) else { return .None }
     let cf_res = try light_cljs.config_file.ConfigFile.read(path, { nm => std.sys.Env.var(nm) })
@@ -1717,7 +1740,7 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
         let inc_active_dir = ""
         let inc_hit_files: Vec<(str, str)> = []
         let inc_hit = false
-        if eff_level.is_advanced() && !app_opts.pseudo_names {
+        if out_key_opt.is_some() && eff_level.is_advanced() && !app_opts.pseudo_names {
             if inc_cache_dir_opt is .Some(inc_dir) {
                 inc_active_dir = inc_dir.clone()
                 inc_key = light_cljs.incremental_prepare.compute_build_key(
@@ -1732,9 +1755,19 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
                     bypasses_empty = cc.bypasses.is_empty()
                     for mi in 0..cc.misses.len() { miss_names.push(cc.misses[mi].ns_name.clone()) }
                 }
+                let inc_prefix_digest: Option<light_cljs.sha256.Digest> = .None
+                let inc_prefix_leaf = ""
+                if output_cache_opt is .Some(oc) {
+                    inc_prefix_digest = oc.prefix_artifact_digest()
+                    inc_prefix_leaf = oc.prefix_leaf()
+                }
                 let inc_out = light_cljs.incremental_prepare.try_incremental_release(
                     inc_active_dir, inc_key, compiled.program, compiled.files.view_of(),
-                    light_cljs.incremental_prepare.IncCacheHint { has_counts: has_cc, bypasses_empty, miss_names },
+                    light_cljs.incremental_prepare.IncCacheHint {
+                        has_counts: has_cc, bypasses_empty, miss_names,
+                        prefix_artifact_digest: inc_prefix_digest,
+                        prefix_leaf: inc_prefix_leaf
+                    },
                     app_opts, slots
                 )
                 if inc_out.hit {
@@ -1745,7 +1778,7 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
                     reused = true
                 } else {
                     inc_pre_opt = light_cljs.incremental_prepare.capture_pre_snapshot(
-                        inc_key, compiled.program, compiled.files.view_of(), app_opts, slots
+                        inc_key, compiled.program, compiled.files.view_of(), app_opts, inc_prefix_digest, slots
                     )
                 }
             }
@@ -1818,8 +1851,12 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
                     if cap_opt is .Some(cap) {
                         if rk_opt is .Some(rk) {
                             if cap.valid {
+                                let inc_ret = match output_cache_opt {
+                                    .Some(oc) => oc.retention()
+                                    .None => light_cljs.artifact_store.Retention.default_retention()
+                                }
                                 light_cljs.incremental_prepare.save_incremental_snapshot(
-                                    inc_active_dir, move pre, prepared, move cap, rk, prefix_keyed, files.view_of()
+                                    inc_active_dir, move pre, prepared, move cap, rk, prefix_keyed, files.view_of(), inc_ret
                                 )
                             }
                         }

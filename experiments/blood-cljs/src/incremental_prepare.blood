@@ -12,7 +12,7 @@ priv const CACHE_SUBDIR: str = "v1/inc-prep"
 priv const STATE_MAGIC: str = "BIS2"
 priv const EXT_MAGIC: str = "BIE2"
 priv const PREFIX_MAGIC: str = "BPP2"
-priv const FORMAT_VERSION: u32 = 4
+priv const FORMAT_VERSION: u32 = 5
 priv const MAX_CACHE_BYTES: u64 = 128u64 << 20
 priv const MAX_PULLED_DEFS: u64 = 64
 priv const MAX_PULLED_EXPRS: u64 = 512
@@ -44,6 +44,7 @@ pub struct ExtGlobalMeta {
 pub struct IncPreSnapshot {
     pub build_key: str
     pub meta_hash: light_cljs.sha256.Digest
+    pub prefix_artifact_digest: Option<light_cljs.sha256.Digest>
     pub ns_names: Vec<str>
     pub ns_hashes: Vec<light_cljs.sha256.Digest>
     pub file_hashes: Vec<(str, u64, u64)>
@@ -54,6 +55,10 @@ pub struct IncPreSnapshot {
 
 priv struct CachedState {
     meta_hash: light_cljs.sha256.Digest
+    prefix_artifact_digest: light_cljs.sha256.Digest
+    prefix_leaf: str
+    prefix_id: light_cljs.sha256.Digest
+    ext_id: light_cljs.sha256.Digest
     ns_names: Vec<str>
     ns_hashes: Vec<light_cljs.sha256.Digest>
     file_hashes: Vec<(str, u64, u64)>
@@ -83,6 +88,7 @@ priv struct CachedExtTables {
     ext_globals: Vec<ExtGlobalMeta>
     prefix_used_short: Vec<str>
     rt_short_names: Vec<(str, str)>
+    prefix_const_hashes: Vec<u64>
 }
 
 priv struct NsPartition {
@@ -295,6 +301,11 @@ priv fn bw_u32_vec(mut b: std.bytes.Bytes, xs: [u32]) {
     for i in 0..xs.len() { bw_u32(mut b, xs[i]) }
 }
 
+priv fn bw_u64_vec(mut b: std.bytes.Bytes, xs: [u64]) {
+    b.push_u64_le(xs.len())
+    for i in 0..xs.len() { bw_u64(mut b, xs[i]) }
+}
+
 priv fn bw_seal(move b: std.bytes.Bytes) -> Vec<u8> {
     let tag = integrity_tag(b.view_of())
     b.push_u64_le(tag)
@@ -461,11 +472,26 @@ priv fn br_u32_vec(mut r: BinReader) -> Vec<u32> {
     out
 }
 
+priv fn br_u64_vec(mut r: BinReader) -> Vec<u64> {
+    let n = br_u64(mut r)
+    if !r.ok || n > (r.data.len() - r.pos) / 8 { r.ok = false; return [] }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(br_u64(mut r))
+        if !r.ok { return [] }
+    }
+    out
+}
+
 priv fn encode_state(s: CachedState) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(16384)
     b.push_str(STATE_MAGIC)
     bw_u32(mut b, FORMAT_VERSION)
     bw_digest(mut b, s.meta_hash)
+    bw_digest(mut b, s.prefix_artifact_digest)
+    bw_str(mut b, s.prefix_leaf)
+    bw_digest(mut b, s.prefix_id)
+    bw_digest(mut b, s.ext_id)
     bw_str_vec(mut b, s.ns_names.view_of())
     bw_u64(mut b, s.ns_hashes.len())
     for i in 0..s.ns_hashes.len() { bw_digest(mut b, s.ns_hashes[i]) }
@@ -502,6 +528,10 @@ priv fn decode_state(data: [u8]) -> Option<CachedState> {
     let ver = br_u32(mut r)
     if !r.ok || ver != FORMAT_VERSION { return .None }
     let meta_hash = br_digest(mut r)
+    let prefix_artifact_digest = br_digest(mut r)
+    let prefix_leaf = br_str(mut r)
+    let prefix_id = br_digest(mut r)
+    let ext_id = br_digest(mut r)
     let ns_names = br_str_vec(mut r)
     let nh = br_u64(mut r)
     if !r.ok || nh != ns_names.len() { return .None }
@@ -533,7 +563,8 @@ priv fn decode_state(data: [u8]) -> Option<CachedState> {
     let leaf_keyed = br_str(mut r)
     if !r.ok || r.pos != r.data.len() { return .None }
     .Some(CachedState {
-        meta_hash, ns_names, ns_hashes, file_hashes,
+        meta_hash, prefix_artifact_digest, prefix_leaf, prefix_id, ext_id,
+        ns_names, ns_hashes, file_hashes,
         rk_key, rk_hash, rk_has_names, rk_codes, rk_table,
         rk_uses_stems, rk_escaped_stems,
         kept_runtime_units, prefix_has_host, prefix_has_package, prefix_has_truth,
@@ -560,6 +591,7 @@ priv fn encode_ext_tables(ext: CachedExtTables) -> Vec<u8> {
     }
     bw_str_vec(mut b, ext.prefix_used_short.view_of())
     bw_pair_vec(mut b, ext.rt_short_names.view_of())
+    bw_u64_vec(mut b, ext.prefix_const_hashes.view_of())
     bw_seal(move b)
 }
 
@@ -587,8 +619,9 @@ priv fn decode_ext_tables(data: [u8]) -> Option<CachedExtTables> {
     }
     let prefix_used_short = br_str_vec(mut r)
     let rt_short_names = br_pair_vec(mut r)
+    let prefix_const_hashes = br_u64_vec(mut r)
     if !r.ok || r.pos != r.data.len() { return .None }
-    .Some(CachedExtTables { ext_globals, prefix_used_short, rt_short_names })
+    .Some(CachedExtTables { ext_globals, prefix_used_short, rt_short_names, prefix_const_hashes })
 }
 
 priv fn encode_prefix(prefix_keyed: str) -> Vec<u8> {
@@ -609,17 +642,62 @@ priv fn decode_prefix_range(data: [u8]) -> Option<(u64, u64)> {
     .Some((st, en))
 }
 
-priv fn write_cache_atomic(path: str, data: [u8]) needs { std.sys.Fs } {
-    let tmp = "${path}.tmp"
-    let wr = try light_cljs.fs_write.write_bytes(tmp, data)
-    if wr is .Err(_) {
-        return
+priv fn write_cache_atomic(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.write_atomic(path, data) {
+        .Ok(_) => true
+        .Err(_) => false
     }
-    match try std.sys.Fs.rename(tmp, path) {
-        .Ok(_) => ()
-        .Err(_) => {
-            match try std.sys.Fs.remove(tmp) {
-                .Ok(_) | .Err(_) => ()
+}
+
+priv fn inc_lock_path(cache_dir: str) -> str {
+    std.path.join_in(std.path.host_flavor(), cache_dir, "v1/inc-prep.lock")
+}
+
+priv fn trim_inc_prep_locked(cache_dir: str, retention: light_cljs.artifact_store.Retention, keep_key: str) needs { std.sys.Fs } {
+    let dir = inc_dir_path(cache_dir)
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    let live_keys: Set<str> = Set.new()
+    let items: Vec<(bool, i64, str)> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".state.bin") {
+            let key = name[0..(name.len() - 10)].clone()
+            let p = std.path.join_in(std.path.host_flavor(), dir, name)
+            let mtime: i64 = match try std.sys.Fs.lstat(p) {
+                .Ok(st) => st.modified.ns
+                .Err(_) => 0
+            }
+            let _ = live_keys.insert(key.clone())
+            items.push((key == keep_key, mtime, move key))
+        }
+    }
+    items.sort_by({ a, b =>
+        if a.0 != b.0 { if a.0 { .Less } else { .Greater } }
+        else if a.1 > b.1 { .Less }
+        else if a.1 < b.1 { .Greater }
+        else { cmp_str(b.2, a.2) }
+    })
+    let keep = if retention.per_namespace > 1 { retention.per_namespace } else { 1 }
+    for i in keep..items.len() {
+        let k = items[i].2
+        let _ = live_keys.remove(k)
+        match try std.sys.Fs.remove(state_path(cache_dir, k)) { .Ok(_) | .Err(_) => () }
+        match try std.sys.Fs.remove(ext_path(cache_dir, k)) { .Ok(_) | .Err(_) => () }
+        match try std.sys.Fs.remove(prefix_path(cache_dir, k)) { .Ok(_) | .Err(_) => () }
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.ends_with(".ext.bin") {
+            let key = name[0..(name.len() - 8)].clone()
+            if !live_keys.contains(key) {
+                match try std.sys.Fs.remove(std.path.join_in(std.path.host_flavor(), dir, name)) { .Ok(_) | .Err(_) => () }
+            }
+        } else if name.ends_with(".prefix.bin") {
+            let key = name[0..(name.len() - 11)].clone()
+            if !live_keys.contains(key) {
+                match try std.sys.Fs.remove(std.path.join_in(std.path.host_flavor(), dir, name)) { .Ok(_) | .Err(_) => () }
             }
         }
     }
@@ -1444,11 +1522,11 @@ priv fn check_p1_expr_ok(
                 light_cljs.program_fragment.push_children_fast(prog, prog.exprs[cur.index].kind, mut stack)
             }
             .Def { global, init, test_expr, once } => {
+                if has_defines && global.index < prog.globals.len() && prog.globals[global.index].define {
+                    return false
+                }
                 if !is_pulled_prefix {
                     if global.index >= prog.globals.len() || prog.globals[global.index].ns != leaf_ns {
-                        return false
-                    }
-                    if has_defines && prog.globals[global.index].define {
                         return false
                     }
                 } else {
@@ -1465,6 +1543,7 @@ priv fn check_p1_expr_ok(
 priv struct MiniExtractor {
     mini: light_cljs.ir.Program
     leaf_ns: str
+    has_defines: bool
     expr_map: Map<u64, light_cljs.ir.ExprId>
     local_map: Map<u64, light_cljs.ir.LocalId>
     recur_map: Map<u64, light_cljs.ir.RecurTargetId>
@@ -1621,8 +1700,16 @@ priv fn MiniExtractor.copy_global(mut ex: MiniExtractor, prog: light_cljs.ir.Pro
     if !ex.inlined_set.is_empty() && ex.pulled_defs < MAX_PULLED_DEFS && ex.mini.exprs.len() < MAX_PULLED_EXPRS {
         let pk = pair_key(src.ns, src.name)
         if ex.inlined_set.contains(pk) {
+            if ex.has_defines && src.define {
+                ex.ok = false
+                ex.ext_global_bits.push(0u32)
+                ex.ext_g_short.push("")
+                ex.ext_meta_idx.push(.None)
+                ex.is_ext_stub.push(true)
+                return id
+            }
             if ex.prefix_defs.lookup(pk) is .Some(def_id) {
-                if is_pure_inlineable_prefix_def(prog, def_id) && check_p1_expr_ok(prog, def_id, ex.leaf_ns, false, true) && ex.pulled_seen.insert(g.index) {
+                if is_pure_inlineable_prefix_def(prog, def_id) && check_p1_expr_ok(prog, def_id, ex.leaf_ns, ex.has_defines, true) && ex.pulled_seen.insert(g.index) {
                     ex.pulled_defs += 1
                     ex.pulled_queue.push(g)
                     ex.ext_global_bits.push(0u32)
@@ -1988,9 +2075,11 @@ pub fn capture_pre_snapshot(
     prog: light_cljs.ir.Program
     files: [light_cljs.compiler.SourceFileEntry]
     app_opts: light_cljs.application.ApplicationOptions
+    prefix_artifact_digest: Option<light_cljs.sha256.Digest>
     slots: light_cljs.scheduler.Slots
 ) -> Option<IncPreSnapshot> needs { std.tasks.Tasks } {
     if !is_eligible(prog, app_opts) { return .None }
+    if prefix_artifact_digest.is_none() { return .None }
     let .Some(part) = partition_root_by_ns(prog) else { return .None }
     let meta_hash = compute_meta_hash(prog, app_opts)
     let ns_hashes = compute_ns_fingerprints(prog, part, slots)
@@ -2003,6 +2092,7 @@ pub fn capture_pre_snapshot(
     .Some(IncPreSnapshot {
         build_key: build_key.clone()
         meta_hash
+        prefix_artifact_digest
         ns_names
         ns_hashes
         file_hashes
@@ -2020,8 +2110,10 @@ pub fn save_incremental_snapshot(
     rk: light_cljs.runtime_key.RuntimeKey
     prefix_keyed: str
     files: [(str, str)]
+    retention: light_cljs.artifact_store.Retention
 ) needs { std.sys.Fs } {
     if !cap.valid || prefix_keyed.is_empty() || files.len() != 2 { return }
+    let .Some(prefix_artifact_digest) = pre.prefix_artifact_digest else { return }
     let out_file_name = ""
     let chunks_json = ""
     if files[0].0 == "chunks.json" {
@@ -2180,8 +2272,25 @@ pub fn save_incremental_snapshot(
     for i in 0..cap.prefix_used_short.len() { used_short.push(cap.prefix_used_short[i].clone()) }
     sort_unique_strs(mut used_short)
     let leaf_keyed = rk.apply(cap.leaf_unkeyed)
+    let prefix_leaf = pre.leaf_ns.clone()
+    let ext = CachedExtTables {
+        ext_globals
+        prefix_used_short: move used_short
+        rt_short_names: move rt_pairs
+        prefix_const_hashes: move cap.prefix_const_hashes
+    }
+    let dir = inc_dir_path(cache_dir)
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return }
+    let prefix_bytes = encode_prefix(prefix_keyed)
+    let ext_bytes = encode_ext_tables(ext)
+    let prefix_id = sha256_bytes(prefix_bytes.view_of())
+    let ext_id = sha256_bytes(ext_bytes.view_of())
     let state = CachedState {
         meta_hash: pre.meta_hash
+        prefix_artifact_digest
+        prefix_leaf
+        prefix_id
+        ext_id
         ns_names: pre.ns_names
         ns_hashes: pre.ns_hashes
         file_hashes: pre.file_hashes
@@ -2206,25 +2315,30 @@ pub fn save_incremental_snapshot(
         suffix: cap.suffix
         leaf_keyed
     }
-    let ext = CachedExtTables {
-        ext_globals
-        prefix_used_short: move used_short
-        rt_short_names: move rt_pairs
-    }
-    let dir = inc_dir_path(cache_dir)
-    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return }
-    let prefix_bytes = encode_prefix(prefix_keyed)
-    let ext_bytes = encode_ext_tables(ext)
     let state_bytes = encode_state(state)
-    write_cache_atomic(prefix_path(cache_dir, pre.build_key), prefix_bytes.view_of())
-    write_cache_atomic(ext_path(cache_dir, pre.build_key), ext_bytes.view_of())
-    write_cache_atomic(state_path(cache_dir, pre.build_key), state_bytes.view_of())
+    let ok = std.sys.Fs.with_lock(inc_lock_path(cache_dir), .Exclusive) {
+        if !write_cache_atomic(prefix_path(cache_dir, pre.build_key), prefix_bytes.view_of()) {
+            false
+        } else if !write_cache_atomic(ext_path(cache_dir, pre.build_key), ext_bytes.view_of()) {
+            false
+        } else if write_cache_atomic(state_path(cache_dir, pre.build_key), state_bytes.view_of()) {
+            trim_inc_prep_locked(cache_dir, retention, pre.build_key)
+            true
+        } else {
+            false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = ok
 }
 
 pub struct IncCacheHint {
     pub has_counts: bool
     pub bypasses_empty: bool
     pub miss_names: Vec<str>
+    pub prefix_artifact_digest: Option<light_cljs.sha256.Digest>
+    pub prefix_leaf: str
 }
 
 pub fn try_incremental_release(
@@ -2249,8 +2363,15 @@ pub fn try_incremental_release(
 
     let leaf_ns = prog.namespaces[part.leaf_ns_idx]
     let cur_file_hashes = compute_file_hashes(files, slots)
+    let prefix_art_ok = state.prefix_leaf == leaf_ns
+        && hint.prefix_leaf == leaf_ns
+        && match hint.prefix_artifact_digest {
+            .Some(pad) => digest_eq(pad, state.prefix_artifact_digest)
+            .None => false
+        }
     let fast_prefix_ok = hint.has_counts
         && hint.bypasses_empty
+        && prefix_art_ok
         && hint.miss_names.len() <= 1
         && (hint.miss_names.is_empty() || hint.miss_names[0] == leaf_ns)
         && cur_file_hashes.len() == state.file_hashes.len()
@@ -2300,16 +2421,18 @@ pub fn try_incremental_release(
         let raw_prefix = std.sys.Fs.read_regular_bounded(prefix_path(cache_dir, build_key), MAX_CACHE_BYTES) catch {
             std.sys.IoError { .. } => return IncBuildOutcome.miss()
         }
+        if !digest_eq(sha256_bytes(raw_prefix.view_of()), state.prefix_id) { return IncBuildOutcome.miss() }
         let .Some((pst, pen)) = decode_prefix_range(raw_prefix.view_of()) else { return IncBuildOutcome.miss() }
         let spliced = splice_prefix_bytes(raw_prefix.view_of()[pst..pen], state.leaf_keyed, state.suffix)
+        let chunks_json = patch_chunks_json_bytes(state.chunks_json, spliced.len())
         let out_files: Vec<(str, str)> = [
             (state.out_file_name.clone(), move spliced)
-            ("chunks.json", state.chunks_json.clone())
+            ("chunks.json", move chunks_json)
         ]
         if !file_hash_vec_eq(cur_file_hashes.view_of(), state.file_hashes.view_of()) {
             state.file_hashes = move cur_file_hashes
             let state_bytes = encode_state(state)
-            write_cache_atomic(state_path(cache_dir, build_key), state_bytes.view_of())
+            let _ = write_cache_atomic(state_path(cache_dir, build_key), state_bytes.view_of())
         }
         let emission_ns = std.perf.now_ns() - te0
         return IncBuildOutcome { hit: true, kind: 1, files: out_files, prepare_ns: 0, emission_ns }
@@ -2334,6 +2457,7 @@ pub fn try_incremental_release(
     let raw_ext = std.sys.Fs.read_regular_bounded(ext_path(cache_dir, build_key), MAX_CACHE_BYTES) catch {
         std.sys.IoError { .. } => return IncBuildOutcome.miss()
     }
+    if !digest_eq(sha256_bytes(raw_ext.view_of()), state.ext_id) { return IncBuildOutcome.miss() }
     let .Some(ext) = decode_ext_tables(raw_ext.view_of()) else { return IncBuildOutcome.miss() }
 
     // Extract mini_prog for the dirty leaf + bounded inlined prefix defs.
@@ -2345,6 +2469,7 @@ pub fn try_incremental_release(
     let ex = MiniExtractor {
         mini: light_cljs.ir.Program.new()
         leaf_ns: leaf_ns.clone()
+        has_defines
         expr_map: Map.new()
         local_map: Map.new()
         recur_map: Map.new()
@@ -2435,7 +2560,7 @@ pub fn try_incremental_release(
         mini_prog, ctx.manifest, ctx.tr, mini_app, ex.ext_g_short.view_of(),
         rt_short_names, ext.prefix_used_short.view_of(), state.kept_runtime_units.view_of(),
         state.prefix_has_host, state.prefix_has_package, state.prefix_has_truth,
-        state.use_nested
+        state.use_nested, ext.prefix_const_hashes.view_of()
     )
     if !emit_res.ok { return IncBuildOutcome.miss() }
     // P5: verify runtime-key short-name stem invariants.
@@ -2473,9 +2598,11 @@ pub fn try_incremental_release(
     let raw_prefix = std.sys.Fs.read_regular_bounded(prefix_path(cache_dir, build_key), MAX_CACHE_BYTES) catch {
         std.sys.IoError { .. } => return IncBuildOutcome.miss()
     }
+    if !digest_eq(sha256_bytes(raw_prefix.view_of()), state.prefix_id) { return IncBuildOutcome.miss() }
     let .Some((pst, pen)) = decode_prefix_range(raw_prefix.view_of()) else { return IncBuildOutcome.miss() }
     let spliced = splice_prefix_bytes(raw_prefix.view_of()[pst..pen], leaf_keyed, state.suffix)
     let updated_chunks_json = patch_chunks_json_bytes(state.chunks_json, spliced.len())
+    state.chunks_json = updated_chunks_json.clone()
     let out_files: Vec<(str, str)> = [
         (state.out_file_name.clone(), move spliced)
         ("chunks.json", move updated_chunks_json)
@@ -2484,7 +2611,7 @@ pub fn try_incremental_release(
     state.file_hashes = move cur_file_hashes
     state.leaf_keyed = move leaf_keyed
     let state_bytes = encode_state(state)
-    write_cache_atomic(state_path(cache_dir, build_key), state_bytes.view_of())
+    let _ = write_cache_atomic(state_path(cache_dir, build_key), state_bytes.view_of())
     let emission_ns = std.perf.now_ns() - te0
     IncBuildOutcome { hit: true, kind: 2, files: out_files, prepare_ns, emission_ns }
 }

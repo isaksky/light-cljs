@@ -2531,6 +2531,8 @@ pub struct OutputCache {
     store: light_cljs.artifact_store.Store
     environment: light_cljs.cache_key.KeyEnvironment
     program: Option<light_cljs.sha256.Digest>
+    prefix_digest: Option<light_cljs.sha256.Digest>
+    prefix_leaf_ns: str
     retention: light_cljs.artifact_store.Retention
     counts: light_cljs.compile_stats.OutputCounts
 }
@@ -2539,6 +2541,22 @@ pub fn OutputCache.key(oc: OutputCache, opts: light_cljs.cache_key.EmissionOptio
     match oc.program {
         .Some(prog) => .Some(light_cljs.cache_key.output_key(oc.environment, prog, opts))
         .None => .None
+    }
+}
+
+pub fn OutputCache.prefix_artifact_digest(oc: OutputCache) -> Option<light_cljs.sha256.Digest> {
+    oc.prefix_digest
+}
+
+pub fn OutputCache.prefix_leaf(oc: OutputCache) -> str {
+    oc.prefix_leaf_ns.clone()
+}
+
+pub fn OutputCache.retention(oc: OutputCache) -> light_cljs.artifact_store.Retention {
+    light_cljs.artifact_store.Retention {
+        per_namespace: oc.retention.per_namespace
+        max_bytes: oc.retention.max_bytes
+        grace_ns: oc.retention.grace_ns
     }
 }
 
@@ -2569,6 +2587,8 @@ pub fn OutputCache.counts(oc: OutputCache) -> light_cljs.compile_stats.OutputCou
 }
 
 priv fn CompileCache.build_output_cache(c: CompileCache) -> OutputCache {
+    let prefix_digest: Option<light_cljs.sha256.Digest> = .None
+    let prefix_leaf_ns = ""
     let program: Option<light_cljs.sha256.Digest> = if c.artifacts.len() == c.prefix.len() && c.keys.keys.len() == c.prefix.len() {
         let fp = light_cljs.sha256.Fingerprint.new("light-cljs program")
         fp.text(c.entry)
@@ -2588,7 +2608,32 @@ priv fn CompileCache.build_output_cache(c: CompileCache) -> OutputCache {
         } else {
             true
         }
-        if complete { .Some(fp.finish()) } else { .None }
+        if complete {
+            if c.artifacts.len() >= 2 {
+                let last_idx = c.artifacts.len() - 1
+                let leaf_id = light_cljs.dependency_manifest.NamespaceId { index: last_idx.to_u32() }
+                let leaf_nm = c.prefix.record_view(leaf_id).name.clone()
+                let pfp = light_cljs.sha256.Fingerprint.new("light-cljs inc-prep prefix artifacts")
+                pfp.digest(c.environment.compiler)
+                pfp.digest(c.environment.options)
+                pfp.digest(c.environment.config)
+                pfp.text(leaf_nm)
+                pfp.count(last_idx)
+                for at in 0..last_idx {
+                    if c.artifacts[at] is .Some(art) {
+                        let id = light_cljs.dependency_manifest.NamespaceId { index: at.to_u32() }
+                        pfp.text(c.prefix.record_view(id).name)
+                        pfp.digest(c.keys.keys[at].digest)
+                        pfp.digest(art)
+                    }
+                }
+                prefix_digest = .Some(pfp.finish())
+                prefix_leaf_ns = move leaf_nm
+            }
+            .Some(fp.finish())
+        } else {
+            .None
+        }
     } else {
         .None
     }
@@ -2600,6 +2645,8 @@ priv fn CompileCache.build_output_cache(c: CompileCache) -> OutputCache {
             config: c.environment.config
         }
         program
+        prefix_digest
+        prefix_leaf_ns
         retention: light_cljs.artifact_store.Retention {
             per_namespace: c.retention.per_namespace
             max_bytes: c.retention.max_bytes

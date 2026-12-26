@@ -63,7 +63,7 @@ priv fn run_step(
     defines: [light_cljs.defines.Define]
     save_on_miss: bool
 ) -> Result<BuildStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    run_step_asserts(src_dir, cache_dir, defines, false, save_on_miss)
+    run_step_full(src_dir, cache_dir, defines, false, .None, .None, save_on_miss)
 }
 
 priv fn run_step_asserts(
@@ -73,6 +73,18 @@ priv fn run_step_asserts(
     assertions_enabled: bool
     save_on_miss: bool
 ) -> Result<BuildStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    run_step_full(src_dir, cache_dir, defines, assertions_enabled, .None, .None, save_on_miss)
+}
+
+priv fn run_step_full(
+    src_dir: str
+    cache_dir: str
+    defines: [light_cljs.defines.Define]
+    assertions_enabled: bool
+    runtime_key: Option<str>
+    retention_override: Option<u64>
+    save_on_miss: bool
+) -> Result<BuildStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let m = make_module()
     let cfg = light_cljs.compiler.CompileConfig {
         options: light_cljs.analyzer.default_options()
@@ -80,16 +92,24 @@ priv fn run_step_asserts(
         assertions_enabled
         scope_override: .None
     }
+    let ret = light_cljs.artifact_store.Retention.default_retention()
+    if retention_override is .Some(n) {
+        ret.per_namespace = n
+    }
     let copts = light_cljs.compile_cache.CacheOptions {
         dir: cache_dir.clone()
         blockers: []
-        retention: light_cljs.artifact_store.Retention.default_retention()
+        retention: ret
     }
     let cc = match try light_cljs.compiler.analyze_module_from_roots_cached(m, [src_dir.clone()], cfg, copts) {
         .Ok(r) => move r
         .Err(e) => return .Err(e.format())
     }
     let app_opts = light_cljs.application.ApplicationOptions.new(.Advanced)
+    app_opts.runtime_key = match runtime_key {
+        .Some(rk) => .Some(rk.clone())
+        .None => .None
+    }
     for di in 0..defines.len() {
         let dv = match defines[di].value {
             .Boolean(bv) => light_cljs.defines.DefineValue.Boolean(bv)
@@ -106,12 +126,17 @@ priv fn run_step_asserts(
     for mi in 0..cc.cache_counts.misses.len() {
         miss_names.push(cc.cache_counts.misses[mi].ns_name.clone())
     }
+    let prefix_digest = cc.output_cache.prefix_artifact_digest()
+    let prefix_leaf = cc.output_cache.prefix_leaf()
+    let inc_ret = cc.output_cache.retention()
     let inc_out = light_cljs.incremental_prepare.try_incremental_release(
         cache_dir, inc_key, cc.compiled.program, cc.compiled.files.view_of(),
         light_cljs.incremental_prepare.IncCacheHint {
             has_counts: true
             bypasses_empty: cc.cache_counts.bypasses.is_empty()
             miss_names
+            prefix_artifact_digest: prefix_digest
+            prefix_leaf
         },
         app_opts,
         light_cljs.scheduler.SLOTS_ONE
@@ -129,7 +154,7 @@ priv fn run_step_asserts(
         return .Ok(BuildStep { hit: true, kind: inc_out.kind, prepare_ns: inc_out.prepare_ns, js, chunks_json: cjson, build_key: inc_key })
     }
     let pre_opt = light_cljs.incremental_prepare.capture_pre_snapshot(
-        inc_key, cc.compiled.program, cc.compiled.files.view_of(), app_opts, light_cljs.scheduler.SLOTS_ONE
+        inc_key, cc.compiled.program, cc.compiled.files.view_of(), app_opts, prefix_digest, light_cljs.scheduler.SLOTS_ONE
     )
     let ctx = light_cljs.application.PrepareContext.for_level_with_slots(.Advanced, false, light_cljs.scheduler.SLOTS_ONE)
     let prepared = light_cljs.application.prepare_owned_application_with_slots(
@@ -158,7 +183,7 @@ priv fn run_step_asserts(
                 if rk_opt is .Some(rk) {
                     if cap.valid {
                         light_cljs.incremental_prepare.save_incremental_snapshot(
-                            cache_dir, move pre, prepared, move cap, rk, prefix_keyed, files.view_of()
+                            cache_dir, move pre, prepared, move cap, rk, prefix_keyed, files.view_of(), inc_ret
                         )
                     }
                 }
@@ -251,18 +276,47 @@ priv fn run_fast_path_b() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, st
         .Ok(s) => move s
         .Err(e) => { tmp.close_quiet(); return .Err(move e) }
     }
-    tmp.close_quiet()
     if !s2.hit || s2.kind != 2 {
+        tmp.close_quiet()
         return .Err("expected Fast Path B on edit2, got hit=${s2.hit} kind=${s2.kind}")
     }
     if !s2.js.contains("737373") || s2.js.contains("424242") || s2.js.contains("987654321") {
+        tmp.close_quiet()
         return .Err("edit2 output did not update cleanly")
     }
     // P2-1: verify chunks.json `"bytes"` reflects the spliced output length.
     let expected_bytes = "\"bytes\": ${s2.js.len()}"
     let expected_bytes_compact = "\"bytes\":${s2.js.len()}"
     if !s2.chunks_json.contains(expected_bytes) && !s2.chunks_json.contains(expected_bytes_compact) {
-        return .Err("chunks.json bytes mismatch: expected ${s2.js.len()}, got ${s2.chunks_json}")
+        tmp.close_quiet()
+        return .Err("chunks.json bytes mismatch on B: expected ${s2.js.len()}, got ${s2.chunks_json}")
+    }
+    // Side review #2: re-run unchanged (Fast Path A) and comment-only (Fast Path A) after B.
+    let s3 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if !s3.hit || s3.kind != 1 || s3.js != s2.js {
+        tmp.close_quiet()
+        return .Err("expected Fast Path A unchanged after B, got hit=${s3.hit} kind=${s3.kind}")
+    }
+    if !s3.chunks_json.contains(expected_bytes) && !s3.chunks_json.contains(expected_bytes_compact) {
+        tmp.close_quiet()
+        return .Err("chunks.json bytes reverted on unchanged A: expected ${s2.js.len()}, got ${s3.chunks_json}")
+    }
+    std.sys.write_text("$src_dir/app/main.cljs", "${ed2}\n;; comment after B\n") catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s4 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    tmp.close_quiet()
+    if !s4.hit || s4.kind != 1 || s4.js != s2.js {
+        return .Err("expected Fast Path A comment after B, got hit=${s4.hit} kind=${s4.kind}")
+    }
+    if !s4.chunks_json.contains(expected_bytes) && !s4.chunks_json.contains(expected_bytes_compact) {
+        return .Err("chunks.json bytes reverted on comment A: expected ${s2.js.len()}, got ${s4.chunks_json}")
     }
     .Ok(())
 }
@@ -515,4 +569,131 @@ test "FastResolver falls back on forward-referenced self-recursive variadic loca
         assert emitted_code_to_str(fast_ec) == emitted_code_to_str(ref_ec)
         assert fast_rt.bytes == ref_rt.bytes
     }
+}
+
+priv fn run_side_review_regressions() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    // Side review #1: overridden goog-define in prefix must not pull original initializer on Fast Path B.
+    let tmp1 = std.r#test.TempDir.with_prefix("s13-sr1-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b1 = tmp1.path()
+    let main_def1 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] (+ v (+ lib/SCALE 0))))\n"
+    let (src1, cache1) = match write_project(b1, make_lib_source("(goog-define SCALE 5)\n"), main_def1) {
+        .Ok(p) => p
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    let defs1: Vec<light_cljs.defines.Define> = [
+        light_cljs.defines.Define { name: "app.lib/SCALE", value: .Number(17.0) }
+    ]
+    let d0 = match run_step(src1, cache1, defs1.view_of(), true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    if d0.hit { tmp1.close_quiet(); return .Err("sr1: expected cold miss") }
+    let main_def2 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] (+ v (+ lib/SCALE 424242))))\n"
+    std.sys.write_text("$src1/app/main.cljs", main_def2) catch {
+        std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) }
+    }
+    let d1 = match run_step(src1, cache1, defs1.view_of(), true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    tmp1.close_quiet()
+    if d1.js.contains("424247") {
+        return .Err("sr1: Fast Path B folded original goog-define 5 instead of override 17")
+    }
+    if !d1.js.contains("424259") {
+        return .Err("sr1: expected folded 424259 with override 17")
+    }
+
+    // Side review #4: swapped prefix.bin or ext.bin fails content-ID verification.
+    let tmp4 = std.r#test.TempDir.with_prefix("s13-sr4-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b4 = tmp4.path()
+    let (src4, cache4) = match write_project(b4, make_lib_source(""), base_main_source()) {
+        .Ok(p) => p
+        .Err(e) => { tmp4.close_quiet(); return .Err(move e) }
+    }
+    let s4a = match run_step(src4, cache4, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp4.close_quiet(); return .Err(move e) }
+    }
+    let (src4b, cache4b) = match write_project("$b4/alt", make_lib_source("(js/console.log \"ALT_PREFIX\")\n"), base_main_source()) {
+        .Ok(p) => p
+        .Err(e) => { tmp4.close_quiet(); return .Err(move e) }
+    }
+    let _ = match run_step(src4b, cache4b, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp4.close_quiet(); return .Err(move e) }
+    }
+    let alt_prefix = std.sys.Fs.read("$cache4b/v1/inc-prep/${s4a.build_key}.prefix.bin") catch {
+        std.sys.IoError { kind, .. } => { tmp4.close_quiet(); return .Err(kind.message()) }
+    }
+    std.sys.Fs.write("$cache4/v1/inc-prep/${s4a.build_key}.prefix.bin", alt_prefix) catch {
+        std.sys.IoError { kind, .. } => { tmp4.close_quiet(); return .Err(kind.message()) }
+    }
+    let s4_chk = match run_step(src4, cache4, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp4.close_quiet(); return .Err(move e) }
+    }
+    tmp4.close_quiet()
+    if s4_chk.hit {
+        return .Err("sr4: swapped prefix.bin with valid framing must miss on content-ID mismatch")
+    }
+
+    // Side review #6: retention pruning keeps only N inc-prep snapshots (3 files each).
+    let tmp6 = std.r#test.TempDir.with_prefix("s13-sr6-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b6 = tmp6.path()
+    let (src6, cache6) = match write_project(b6, make_lib_source(""), base_main_source()) {
+        .Ok(p) => p
+        .Err(e) => { tmp6.close_quiet(); return .Err(move e) }
+    }
+    for ri in 0..5u64 {
+        let rstep = run_step_full(src6, cache6, [], false, .Some("build-$ri"), .Some(1), true)
+        if rstep is .Err(e) { tmp6.close_quiet(); return .Err(move e) }
+    }
+    let inc_entries = std.sys.Fs.list("$cache6/v1/inc-prep") catch {
+        std.sys.IoError { kind, .. } => { tmp6.close_quiet(); return .Err(kind.message()) }
+    }
+    tmp6.close_quiet()
+    if inc_entries.len() != 3 {
+        return .Err("sr6: expected 3 files in v1/inc-prep with retention=1, got ${inc_entries.len()}")
+    }
+
+    // Side review #7: prefix/leaf shared composite constant must fall back so identical? is preserved.
+    let tmp7 = std.r#test.TempDir.with_prefix("s13-sr7-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b7 = tmp7.path()
+    let main_c0 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 0) (identical? lib/shared-vec lib/shared-vec)]))\n"
+    let (src7, cache7) = match write_project(b7, make_lib_source("(def shared-vec [1 2])\n"), main_c0) {
+        .Ok(p) => p
+        .Err(e) => { tmp7.close_quiet(); return .Err(move e) }
+    }
+    let c0 = match run_step(src7, cache7, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp7.close_quiet(); return .Err(move e) }
+    }
+    if c0.hit { tmp7.close_quiet(); return .Err("sr7: expected cold miss") }
+    let main_c1 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 11111) (identical? lib/shared-vec [1 2])]))\n"
+    std.sys.write_text("$src7/app/main.cljs", main_c1) catch {
+        std.sys.IoError { kind, .. } => { tmp7.close_quiet(); return .Err(kind.message()) }
+    }
+    let c1 = match run_step(src7, cache7, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp7.close_quiet(); return .Err(move e) }
+    }
+    tmp7.close_quiet()
+    if c1.hit {
+        return .Err("sr7: shared composite constant between prefix and leaf must fall back to full build")
+    }
+    .Ok(())
+}
+
+test "inc-prep side-review regressions: defines, content-id swap, retention, and shared constants" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_side_review_regressions() }
+    assert res is .Ok(_)
 }
