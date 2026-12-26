@@ -721,10 +721,17 @@ priv fn walker_visit(
             }
         }
         _ => {
-            children_buf.clear()
-            light_cljs.ir.push_children(kind, mut children_buf)
-            for ci in 0..children_buf.len() {
-                w.pending.push(children_buf[ci])
+            match kind {
+                .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments
+                | .LoadableType | .DefProtocol { .. } => ()
+                _ => {
+                    children_buf.clear()
+                    light_cljs.ir.push_children(kind, mut children_buf)
+                    for ci in 0..children_buf.len() {
+                        w.pending.push(children_buf[ci])
+                    }
+                }
             }
         }
     }
@@ -1124,55 +1131,102 @@ pub fn analyze_with_slots(
     }
     let slots_map: Map<str, Vec<SlotTarget>> = Map.new()
     let raw_types: Vec<light_cljs.ir.GlobalId> = []
+    let discarded: Vec<bool> = Vec.with_capacity(e_len)
+    for _ in 0..e_len { discarded.push(false) }
+    let discarded_dos: Vec<light_cljs.ir.ExprId> = []
 
-    for ei in 0..e_len {
-        match prog.exprs[ei].kind {
-            .DefProtocol { global, methods, .. } => {
-                let b = prog.globals[global.index]
-                let marker = "${b.ns}/${b.name}"
-                let proto_id: u64 = match protocol_ids.get_cloned(marker) {
-                    .Some(pid) => pid
-                    .None => {
-                        let next = protocol_ids.len()
-                        protocol_ids.insert(marker.clone(), next)
-                        next
+    if slots.count > 1 && e_len >= 8192 {
+        let num_s = slots.count * 2
+        if num_s > e_len { num_s = e_len }
+        let chunk = (e_len + num_s - 1) / num_s
+        let actual = (e_len + chunk - 1) / chunk
+        let init_parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+            let st = sidx * chunk
+            let en = st + chunk
+            if en > e_len { en = e_len }
+            let def_protos: Vec<u32> = []
+            let def_types: Vec<u32> = []
+            let disc_items: Vec<u32> = []
+            for ei in st..en {
+                match prog.exprs[ei].kind {
+                    .DefProtocol { .. } => def_protos.push(ei.to_u32())
+                    .DefType { .. } => def_types.push(ei.to_u32())
+                    .Do(items) => {
+                        if items.len() > 1 {
+                            for ii in 0..(items.len() - 1) {
+                                disc_items.push(items[ii].index.to_u32())
+                            }
+                        }
                     }
+                    _ => ()
                 }
-                protocol_of[global.index] = .Some(proto_id)
-                let mstem = light_cljs.analyzer.protocol_slot_stem(marker, 0)
-                match slots_map.get_view(mstem) {
-                    .Some(_) => {
-                        let list = slots_map.get(mstem) catch { std.NotFound { .. } => [] }
-                        list.push(SlotTarget { method: .None, protocol: proto_id })
-                        slots_map.insert(mstem, move list)
-                    }
-                    .None => slots_map.insert(mstem, [SlotTarget { method: .None, protocol: proto_id }])
-                }
-                for mi in 0..methods.len() {
-                    let m = methods[mi]
-                    let mid: u64 = match method_ids.get_cloned(m.key) {
-                        .Some(id) => id
+            }
+            (move def_protos, move def_types, move disc_items)
+        }
+        // Merge in ascending order so protocol/method IDs and raw_types match serial exactly.
+        let type_indices: Vec<u32> = []
+        for sidx in 0..init_parts.len() {
+            let dps = init_parts[sidx].0
+            for pi in 0..dps.len() {
+                let ei = dps[pi].to_u64()
+                if prog.exprs[ei].kind is .DefProtocol { global, methods, .. } {
+                    let b = prog.globals[global.index]
+                    let marker = "${b.ns}/${b.name}"
+                    let proto_id: u64 = match protocol_ids.get_cloned(marker) {
+                        .Some(pid) => pid
                         .None => {
-                            let next = method_ids.len()
-                            method_ids.insert(m.key.clone(), next)
+                            let next = protocol_ids.len()
+                            protocol_ids.insert(marker.clone(), next)
                             next
                         }
                     }
-                    method_of[m.global.index] = .Some(mid)
-                    let stem = light_cljs.analyzer.protocol_slot_stem(m.key, 1)
-                    let pref_v: view str = stem[..(stem.len() - 1)]
-                    let pref = pref_v.to_owned()
-                    match slots_map.get_view(pref) {
+                    protocol_of[global.index] = .Some(proto_id)
+                    let mstem = light_cljs.analyzer.protocol_slot_stem(marker, 0)
+                    match slots_map.get_view(mstem) {
                         .Some(_) => {
-                            let list = slots_map.get(pref) catch { std.NotFound { .. } => [] }
-                            list.push(SlotTarget { method: .Some(mid), protocol: proto_id })
-                            slots_map.insert(pref, move list)
+                            let list = slots_map.get(mstem) catch { std.NotFound { .. } => [] }
+                            list.push(SlotTarget { method: .None, protocol: proto_id })
+                            slots_map.insert(mstem, move list)
                         }
-                        .None => slots_map.insert(pref, [SlotTarget { method: .Some(mid), protocol: proto_id }])
+                        .None => slots_map.insert(mstem, [SlotTarget { method: .None, protocol: proto_id }])
+                    }
+                    for mi in 0..methods.len() {
+                        let m = methods[mi]
+                        let mid: u64 = match method_ids.get_cloned(m.key) {
+                            .Some(id) => id
+                            .None => {
+                                let next = method_ids.len()
+                                method_ids.insert(m.key.clone(), next)
+                                next
+                            }
+                        }
+                        method_of[m.global.index] = .Some(mid)
+                        let stem = light_cljs.analyzer.protocol_slot_stem(m.key, 1)
+                        let pref_v: view str = stem[..(stem.len() - 1)]
+                        let pref = pref_v.to_owned()
+                        match slots_map.get_view(pref) {
+                            .Some(_) => {
+                                let list = slots_map.get(pref) catch { std.NotFound { .. } => [] }
+                                list.push(SlotTarget { method: .Some(mid), protocol: proto_id })
+                                slots_map.insert(pref, move list)
+                            }
+                            .None => slots_map.insert(pref, [SlotTarget { method: .Some(mid), protocol: proto_id }])
+                        }
                     }
                 }
             }
-            .DefType { global, layout, .. } => {
+            let dts = init_parts[sidx].1
+            for ti in 0..dts.len() { type_indices.push(dts[ti]) }
+            let dis = init_parts[sidx].2
+            for di in 0..dis.len() {
+                let idx = dis[di].to_u64()
+                discarded[idx] = true
+                discarded_dos.push(light_cljs.ir.ExprId { index: idx })
+            }
+        }
+        for ti in 0..type_indices.len() {
+            let ei = type_indices[ti].to_u64()
+            if prog.exprs[ei].kind is .DefType { global, layout, .. } {
                 type_of[global.index] = .Some(global)
                 let lv = layout.view()
                 if lv.constructor is .Some(c) { type_of[c.index] = .Some(global) }
@@ -1181,7 +1235,75 @@ pub fn analyze_with_slots(
                     raw_types.push(global)
                 }
             }
-            _ => ()
+        }
+        // Re-sort raw_types only if needed? Wait: type_indices is already sorted ascending by ei!
+    } else {
+        for ei in 0..e_len {
+            match prog.exprs[ei].kind {
+                .DefProtocol { global, methods, .. } => {
+                    let b = prog.globals[global.index]
+                    let marker = "${b.ns}/${b.name}"
+                    let proto_id: u64 = match protocol_ids.get_cloned(marker) {
+                        .Some(pid) => pid
+                        .None => {
+                            let next = protocol_ids.len()
+                            protocol_ids.insert(marker.clone(), next)
+                            next
+                        }
+                    }
+                    protocol_of[global.index] = .Some(proto_id)
+                    let mstem = light_cljs.analyzer.protocol_slot_stem(marker, 0)
+                    match slots_map.get_view(mstem) {
+                        .Some(_) => {
+                            let list = slots_map.get(mstem) catch { std.NotFound { .. } => [] }
+                            list.push(SlotTarget { method: .None, protocol: proto_id })
+                            slots_map.insert(mstem, move list)
+                        }
+                        .None => slots_map.insert(mstem, [SlotTarget { method: .None, protocol: proto_id }])
+                    }
+                    for mi in 0..methods.len() {
+                        let m = methods[mi]
+                        let mid: u64 = match method_ids.get_cloned(m.key) {
+                            .Some(id) => id
+                            .None => {
+                                let next = method_ids.len()
+                                method_ids.insert(m.key.clone(), next)
+                                next
+                            }
+                        }
+                        method_of[m.global.index] = .Some(mid)
+                        let stem = light_cljs.analyzer.protocol_slot_stem(m.key, 1)
+                        let pref_v: view str = stem[..(stem.len() - 1)]
+                        let pref = pref_v.to_owned()
+                        match slots_map.get_view(pref) {
+                            .Some(_) => {
+                                let list = slots_map.get(pref) catch { std.NotFound { .. } => [] }
+                                list.push(SlotTarget { method: .Some(mid), protocol: proto_id })
+                                slots_map.insert(pref, move list)
+                            }
+                            .None => slots_map.insert(pref, [SlotTarget { method: .Some(mid), protocol: proto_id }])
+                        }
+                    }
+                }
+                .DefType { global, layout, .. } => {
+                    type_of[global.index] = .Some(global)
+                    let lv = layout.view()
+                    if lv.constructor is .Some(c) { type_of[c.index] = .Some(global) }
+                    if lv.map_constructor is .Some(mc) { type_of[mc.index] = .Some(global) }
+                    if lv.constructor.is_none() {
+                        raw_types.push(global)
+                    }
+                }
+                .Do(items) => {
+                    if items.len() > 1 {
+                        for ii in 0..(items.len() - 1) {
+                            discarded[items[ii].index] = true
+                            discarded_dos.push(items[ii])
+                        }
+                    }
+                }
+                _ => ()
+            }
         }
     }
 
@@ -1196,19 +1318,6 @@ pub fn analyze_with_slots(
         }
     }
 
-    let discarded: Vec<bool> = Vec.with_capacity(e_len)
-    for _ in 0..e_len { discarded.push(false) }
-    let discarded_dos: Vec<light_cljs.ir.ExprId> = []
-    for ei in 0..e_len {
-        if prog.exprs[ei].kind is .Do(items) {
-            if items.len() > 1 {
-                for ii in 0..(items.len() - 1) {
-                    discarded[items[ii].index] = true
-                    discarded_dos.push(items[ii])
-                }
-            }
-        }
-    }
     while discarded_dos.len() > 0 {
         let id = discarded_dos.pop() catch { std.NotFound { .. } => break }
         if prog.exprs[id.index].kind is .Do(items) {

@@ -380,18 +380,39 @@ priv fn Cursor.new() -> Cursor {
 priv fn Cursor.advance(mut c: Cursor, bytes: [u8], to: u64, mut lines: Vec<u32>) -> (u32, u32) {
     let i = c.at
     while i < to {
-        let (cp, len) = decode_utf8(bytes, i)
-        i += len
-        if cp == 0x0a && c.carriage {
-            // LF right after CR completes the same line break.
-        } else if cp == 0x0a || cp == 0x0d || cp == 0x2028 || cp == 0x2029 {
-            c.line += 1
-            c.column = 0
-            lines.push(c.line)
-        } else {
-            c.column += utf16_len(cp)
+        let na = std.bytes.find_non_ascii(bytes, i, to)
+        while i < na {
+            let nl = std.bytes.find_byte2(bytes, i, na, '\n', '\r')
+            if nl > i {
+                c.column += (nl - i).to_u32()
+                c.carriage = false
+                i = nl
+            }
+            if i < na {
+                let b = bytes[i]
+                i += 1
+                if b == '\n' && c.carriage {
+                    // LF right after CR completes the same line break.
+                } else {
+                    c.line += 1
+                    c.column = 0
+                    lines.push(c.line)
+                }
+                c.carriage = b == '\r'
+            }
         }
-        c.carriage = cp == 0x0d
+        if i < to {
+            let (cp, len) = decode_utf8(bytes, i)
+            i += len
+            if cp == 0x2028 || cp == 0x2029 {
+                c.line += 1
+                c.column = 0
+                lines.push(c.line)
+            } else {
+                c.column += utf16_len(cp)
+            }
+            c.carriage = false
+        }
     }
     c.at = to
     (c.line, c.column)
@@ -588,55 +609,60 @@ pub fn SourceMapping.original(m: SourceMapping, line: u32, column: u32) -> Optio
     .None
 }
 
-priv struct Positions {
-    lines: light_cljs.parser.LineIndex
-    has_units: bool
-    units: Vec<u32>
+priv struct LineStarts {
+    starts: Vec<u64>
 }
 
-priv fn is_ascii(bytes: [u8]) -> bool {
-    for b in bytes {
-        if b >= 0x80 { return false }
-    }
-    true
-}
-
-priv fn Positions.new(text: str) -> Positions {
+priv fn LineStarts.new(text: str, upto: u64) -> LineStarts {
     let tb: [u8] = text
-    let ascii = is_ascii(tb)
-    let units: Vec<u32> = []
-    if !ascii {
-        let cap = tb.len() + 1
-        let u = Vec.with_capacity(cap)
-        let count: u32 = 0
-        let i: u64 = 0
-        while i < tb.len() {
+    let n = tb.len()
+    let limit = if upto < n { upto } else { n }
+    let starts: Vec<u64> = Vec.with_capacity(limit / 32 + 2)
+    starts.push(0)
+    let pos: u64 = 0
+    while pos < limit {
+        let hit = std.bytes.find_byte2(tb, pos, limit, '\n', '\r')
+        if hit >= limit {
+            break
+        }
+        let ch = tb[hit]
+        let next = hit + 1
+        if ch == '\r' && next < n && (tb[next] == '\n' || tb[next] == 0x0c) {
+            next += 1
+        }
+        starts.push(next)
+        pos = next
+    }
+    LineStarts { starts }
+}
+
+priv fn LineStarts.at(ls: LineStarts, text: str, byte: u64) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = ls.starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ls.starts[mid] <= byte {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let line = if lo > 0 { lo - 1 } else { 0 }
+    let start = ls.starts[line]
+    let tb: [u8] = text
+    let col = if std.bytes.find_non_ascii(tb, start, byte) == byte {
+        byte - start
+    } else {
+        let count: u64 = 0
+        let i = start
+        while i < byte {
             let (cp, len) = decode_utf8(tb, i)
-            for _ in 0..len {
-                u.push(count)
-            }
-            count += utf16_len(cp)
+            count += utf16_len(cp).to_u64()
             i += len
         }
-        u.push(count)
-        units = u
+        count
     }
-    Positions {
-        lines: light_cljs.parser.LineIndex.new(text)
-        has_units: !ascii
-        units
-    }
-}
-
-priv fn Positions.at(p: Positions, byte: u64) -> (u64, u64) {
-    let (line, col) = p.lines.line_column(byte) ?? (1, 1)
-    let start = byte + 1 - col
-    let column = if p.has_units {
-        (p.units[byte] - p.units[start]).to_u64()
-    } else {
-        byte - start
-    }
-    (line - 1, column)
+    (line, col)
 }
 
 priv fn bsearch_u64(xs: [u64], target: u64) -> Option<u64> {
@@ -705,7 +731,7 @@ pub fn data_url(json: str) -> str {
         }
         i += 3
     }
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 priv fn hex4_digit(nibble: u32) -> u8 {
@@ -719,27 +745,54 @@ pub fn json_string_into(mut out: std.bytes.Bytes, text: str) {
     out.push_byte('"')
     let i: u64 = 0
     while i < n {
-        let (cp, len) = decode_utf8(tb, i)
-        if cp == 0x22 {
-            out.push_str("\\\"")
-        } else if cp == 0x5c {
-            out.push_str("\\\\")
-        } else if cp == 0x0a {
-            out.push_str("\\n")
-        } else if cp == 0x0d {
-            out.push_str("\\r")
-        } else if cp == 0x09 {
-            out.push_str("\\t")
-        } else if cp < 0x20 || cp == 0x2028 || cp == 0x2029 {
-            out.push_str("\\u")
-            out.push_byte(hex4_digit(cp >> 12))
-            out.push_byte(hex4_digit(cp >> 8))
-            out.push_byte(hex4_digit(cp >> 4))
-            out.push_byte(hex4_digit(cp))
-        } else {
-            out.push_bytes(tb[i..(i + len)])
+        let na = std.bytes.find_non_ascii(tb, i, n)
+        let run = i
+        while i < na {
+            let b = tb[i]
+            if b >= 0x20 && b != '"' && b != '\\' {
+                i += 1
+                continue
+            }
+            if i > run {
+                out.push_bytes(tb[run..i])
+            }
+            if b == '"' {
+                out.push_str("\\\"")
+            } else if b == '\\' {
+                out.push_str("\\\\")
+            } else if b == '\n' {
+                out.push_str("\\n")
+            } else if b == '\r' {
+                out.push_str("\\r")
+            } else if b == '\t' {
+                out.push_str("\\t")
+            } else {
+                let cp = b.to_u32()
+                out.push_str("\\u")
+                out.push_byte(hex4_digit(cp >> 12))
+                out.push_byte(hex4_digit(cp >> 8))
+                out.push_byte(hex4_digit(cp >> 4))
+                out.push_byte(hex4_digit(cp))
+            }
+            i += 1
+            run = i
         }
-        i += len
+        if na > run {
+            out.push_bytes(tb[run..na])
+        }
+        if i < n {
+            let (cp, len) = decode_utf8(tb, i)
+            if cp == 0x2028 || cp == 0x2029 {
+                out.push_str("\\u")
+                out.push_byte(hex4_digit(cp >> 12))
+                out.push_byte(hex4_digit(cp >> 8))
+                out.push_byte(hex4_digit(cp >> 4))
+                out.push_byte(hex4_digit(cp))
+            } else {
+                out.push_bytes(tb[i..(i + len)])
+            }
+            i += len
+        }
     }
     out.push_byte('"')
 }
@@ -747,6 +800,9 @@ pub fn json_string_into(mut out: std.bytes.Bytes, text: str) {
 pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [SourceFile], include_sources: bool) -> str {
     let ann_len = light_cljs.runtime_source_data.ANNOTATED_RUNTIME_LEN
     let use_runtime = false
+    let max_rt_byte: u64 = 0
+    let max_src_bytes: Vec<u64> = Vec.with_capacity(sources.len())
+    for _ in 0..sources.len() { max_src_bytes.push(0) }
     let used: Vec<u64> = []
     let seen: Vec<bool> = []
     let has_seen = false
@@ -758,10 +814,17 @@ pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [Sour
         } else if seg.source == RUNTIME {
             if seg.byte <= ann_len {
                 use_runtime = true
+                if seg.byte > max_rt_byte { max_rt_byte = seg.byte }
             }
             continue
         } else if seg.source < sources.len() {
-            if seg.byte > sources[seg.source].text.len() || (has_last && last_src == seg.source) {
+            if seg.byte > sources[seg.source].text.len() {
+                continue
+            }
+            if seg.byte > max_src_bytes[seg.source] {
+                max_src_bytes[seg.source] = seg.byte
+            }
+            if has_last && last_src == seg.source {
                 continue
             }
             has_last = true
@@ -790,13 +853,13 @@ pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [Sour
     }
     used.sort()
     let n_pos = used.len() + if use_runtime { 1 } else { 0 }
-    let positions: Vec<Positions> = Vec.with_capacity(n_pos)
+    let positions: Vec<LineStarts> = Vec.with_capacity(n_pos)
     for u in used {
-        positions.push(Positions.new(sources[u].text))
+        positions.push(LineStarts.new(sources[u].text, max_src_bytes[u]))
     }
     let ann = if use_runtime { light_cljs.runtime_source_data.annotated_runtime() } else { "" }
     if use_runtime {
-        positions.push(Positions.new(ann))
+        positions.push(LineStarts.new(ann, max_rt_byte))
     }
     let ab: [u8] = ann
     let mappings = std.bytes.Bytes.new()
@@ -844,7 +907,11 @@ pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [Sour
             } else {
                 continue
             }
-            let (orig_line, orig_col) = positions[compact].at(byte)
+            let (orig_line, orig_col) = if seg.source == RUNTIME {
+                positions[compact].at(ann, byte)
+            } else {
+                positions[compact].at(sources[seg.source].text, byte)
+            }
             f1 = compact.cast_signed()
             f2 = orig_line.cast_signed()
             f3 = orig_col.cast_signed()
@@ -882,8 +949,7 @@ pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [Sour
     if !first {
         mappings.push_byte(';')
     }
-    let map_str = mappings.to_str() ?? ""
-    let json = std.bytes.Bytes.with_capacity(map_str.len() + 128)
+    let json = std.bytes.Bytes.with_capacity(mappings.len() + 128)
     json.push_str("{\"version\":3")
     if file is .Some(f) {
         json.push_str(",\"file\":")
@@ -920,10 +986,10 @@ pub fn SourceMapping.to_json(m: SourceMapping, file: Option<str>, sources: [Sour
         if ni > 0 { json.push_byte(',') }
         json_string_into(mut json, m.names[ni])
     }
-    json.push_str("],\"mappings\":")
-    json_string_into(mut json, map_str)
-    json.push_str("}\n")
-    json.to_str() ?? ""
+    json.push_str("],\"mappings\":\"")
+    json.push_bytes(mappings.view_of())
+    json.push_str("\"}\n")
+    std.bytes.Bytes.into_str(move json) ?? ""
 }
 
 pub struct MappedText {

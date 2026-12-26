@@ -1795,7 +1795,11 @@ priv fn finish_chunk_plan_and_write(
             }
         }
     } else if embed {
-        let whole = bytes_str_trim(light_cljs.runtime_source_data.runtime_source())
+        let whole = if !manifest.units.is_empty() {
+            manifest.runtime_text_trimmed()
+        } else {
+            bytes_str_trim(light_cljs.runtime_source_data.runtime_source())
+        }
         let stmt = "  const rt = $whole;\n"
         let fac = find_sub_str_ch(stmt, "(() =>")
         written[light_cljs.chunks.STARTUP.index].has_runtime = true

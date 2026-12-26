@@ -133,6 +133,16 @@ priv struct FoldReachData {
     parents: Vec<u8>
     reads: Vec<u32>
     saw_spine_edge: bool
+    item_weights: Vec<u32>
+}
+
+priv fn push_children_fold(kind: light_cljs.ir.ExprKind, mut out: Vec<light_cljs.ir.ExprId>) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType
+        | .DefProtocol { .. } => ()
+        _ => light_cljs.ir.push_children(kind, mut out)
+    }
 }
 
 priv fn scan_fold_reachability_serial(prog: light_cljs.ir.Program, forms: TopForms) -> FoldReachData {
@@ -167,22 +177,27 @@ priv fn scan_fold_reachability_serial(prog: light_cljs.ir.Program, forms: TopFor
         }
     }
 
+    let item_weights: Vec<u32> = Vec.with_capacity(forms.top.len())
     let pending: Vec<light_cljs.ir.ExprId> = []
     let children: Vec<light_cljs.ir.ExprId> = []
     for index in 0..forms.top.len() {
         let form = forms.top[index]
         let pos = index.to_u32()
+        let w: u32 = 0
         if position[form.index] == NOWHERE {
             position[form.index] = pos
             if !reached.set(form.index) {
                 pending.push(form)
                 while pending.len() > 0 {
                     let id = pending.pop() catch { std.NotFound { .. } => break }
-                    if prog.exprs[id.index].kind is .Local(local) {
+                    w += 1
+                    let kind = prog.exprs[id.index].kind
+                    if kind is .Local(local) {
                         reads[local.index] = sat_inc_u32(reads[local.index])
+                        continue
                     }
                     children.clear()
-                    light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                    push_children_fold(kind, mut children)
                     for ci in 0..children.len() {
                         let child = children[ci]
                         parents[child.index] = sat_inc_u8(parents[child.index])
@@ -199,13 +214,152 @@ priv fn scan_fold_reachability_serial(prog: light_cljs.ir.Program, forms: TopFor
                 }
             }
         }
+        item_weights.push(if w == 0 { 1 } else { w })
     }
 
     if saw_spine_edge {
         recompute_first_positions(prog, forms.top, mut position)
     }
 
-    FoldReachData { position, parents, reads, saw_spine_edge }
+    FoldReachData { position, parents, reads, saw_spine_edge, item_weights }
+}
+
+priv struct FoldReachSlice {
+    touched_spine: bool
+    reached: light_cljs.bitset.BitSet
+    pos_entries: Vec<(u32, u32)>
+    parent_edges: Vec<u32>
+    read_hits: Vec<u32>
+    weights: Vec<u32>
+}
+
+priv fn scan_fold_reachability_with_slots(
+    prog: light_cljs.ir.Program,
+    forms: TopForms,
+    slots: light_cljs.scheduler.Slots
+) -> FoldReachData needs { std.tasks.Tasks } {
+    let count = prog.exprs.len()
+    if slots.count <= 1 || !forms.root_is_do || forms.spine_shared || forms.top.len() < 64 || count < 4096 {
+        return scan_fold_reachability_serial(prog, forms)
+    }
+    let num_slices = slots.count * 2
+    if num_slices > forms.top.len() { num_slices = forms.top.len() }
+    let chunk = (forms.top.len() + num_slices - 1) / num_slices
+    let actual = (forms.top.len() + chunk - 1) / chunk
+    let slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > forms.top.len() { en = forms.top.len() }
+        let local_reached = light_cljs.bitset.BitSet.new(count)
+        let pos_entries: Vec<(u32, u32)> = []
+        let parent_edges: Vec<u32> = []
+        let read_hits: Vec<u32> = []
+        let weights: Vec<u32> = Vec.with_capacity(en - st)
+        let pending: Vec<light_cljs.ir.ExprId> = []
+        let children: Vec<light_cljs.ir.ExprId> = []
+        let touched_spine = false
+        for index in st..en {
+            let form = forms.top[index]
+            let pos = index.to_u32()
+            let w: u32 = 0
+            if !forms.spine_bits.contains(form.index) && !local_reached.set(form.index) {
+                pos_entries.push((form.index.to_u32(), pos))
+                pending.push(form)
+                while pending.len() > 0 {
+                    let id = pending.pop() catch { std.NotFound { .. } => break }
+                    w += 1
+                    let kind = prog.exprs[id.index].kind
+                    if kind is .Local(local) {
+                        read_hits.push(local.index.to_u32())
+                        continue
+                    }
+                    children.clear()
+                    push_children_fold(kind, mut children)
+                    for ci in 0..children.len() {
+                        let child = children[ci]
+                        parent_edges.push(child.index.to_u32())
+                        if prog.exprs[child.index].kind is .Do(_) && forms.spine_bits.contains(child.index) {
+                            touched_spine = true
+                            break
+                        }
+                        if !local_reached.set(child.index) {
+                            pos_entries.push((child.index.to_u32(), pos))
+                            pending.push(child)
+                        }
+                    }
+                    if touched_spine { break }
+                }
+            }
+            if touched_spine { break }
+            weights.push(if w == 0 { 1 } else { w })
+        }
+        FoldReachSlice { touched_spine, reached: move local_reached, pos_entries, parent_edges, read_hits, weights }
+    }
+
+    let combined = forms.spine_bits.clone_bits()
+    let overlaps = false
+    for sidx in 0..slices.len() {
+        if slices[sidx].touched_spine {
+            overlaps = true
+            break
+        }
+        let wlen = slices[sidx].reached.words.len()
+        for wi in 0..wlen {
+            if (combined.words[wi] & slices[sidx].reached.words[wi]) != 0 {
+                overlaps = true
+                break
+            }
+        }
+        if overlaps { break }
+        let _ = combined.union_with(slices[sidx].reached)
+    }
+    if overlaps {
+        return scan_fold_reachability_serial(prog, forms)
+    }
+
+    let position: Vec<u32> = Vec.with_capacity(count)
+    let parents: Vec<u8> = Vec.with_capacity(count)
+    for _ in 0..count {
+        position.push(NOWHERE)
+        parents.push(0)
+    }
+    let reads: Vec<u32> = Vec.with_capacity(prog.locals.len())
+    for _ in 0..prog.locals.len() { reads.push(0) }
+    let spine: Vec<light_cljs.ir.ExprId> = [prog.root]
+    let spine_seen = light_cljs.bitset.BitSet.new(count)
+    let _ = spine_seen.set(prog.root.index)
+    while spine.len() > 0 {
+        let d = spine.pop() catch { std.NotFound { .. } => break }
+        if prog.exprs[d.index].kind is .Do(children) {
+            for ci in 0..children.len() {
+                let c = children[ci]
+                parents[c.index] = sat_inc_u8(parents[c.index])
+                if prog.exprs[c.index].kind is .Do(_) && !spine_seen.set(c.index) {
+                    spine.push(c)
+                }
+            }
+        }
+    }
+    let item_weights: Vec<u32> = Vec.with_capacity(forms.top.len())
+    for sidx in 0..slices.len() {
+        let sl = slices[sidx]
+        for i in 0..sl.pos_entries.len() {
+            let (ei, pos) = sl.pos_entries[i]
+            position[ei.to_u64()] = pos
+        }
+        for i in 0..sl.parent_edges.len() {
+            let ci = sl.parent_edges[i].to_u64()
+            parents[ci] = sat_inc_u8(parents[ci])
+        }
+        for i in 0..sl.read_hits.len() {
+            let li = sl.read_hits[i].to_u64()
+            reads[li] = sat_inc_u32(reads[li])
+        }
+        for i in 0..sl.weights.len() {
+            item_weights.push(sl.weights[i])
+        }
+    }
+    FoldReachData { position, parents, reads, saw_spine_edge: false, item_weights }
 }
 
 priv fn mark_target_global(
@@ -365,6 +519,111 @@ priv fn scan_fold_arena(prog: light_cljs.ir.Program, position: [u32]) -> FoldAre
 }
 
 /// Fused single-pass `sole_definitions` + `fenced_positions` for `inlining`.
+pub fn sole_definitions_and_fenced_with_slots(
+    prog: light_cljs.ir.Program,
+    reached: light_cljs.bitset.BitSet,
+    slots: light_cljs.scheduler.Slots
+) -> (Vec<Option<light_cljs.ir.ExprId>>, light_cljs.bitset.BitSet) needs { std.tasks.Tasks } {
+    let count = prog.exprs.len()
+    let globals = prog.globals.len()
+    if slots.count <= 1 || count < 8192 {
+        return sole_definitions_and_fenced(prog, reached)
+    }
+    let num_s = slots.count * 2
+    if num_s > count { num_s = count }
+    let chunk = (count + num_s - 1) / num_s
+    let actual = (count + chunk - 1) / chunk
+    let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > count { en = count }
+        let defs: Vec<(u32, u32)> = []
+        let assigned_ids: Vec<u32> = []
+        let fenced_ids: Vec<u32> = []
+        let gbuf: Vec<light_cljs.ir.GlobalId> = []
+        for index in st..en {
+            let kind = prog.exprs[index].kind
+            match kind {
+                .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType => ()
+                .SetGlobal { target, .. } => {
+                    let t = target
+                    while prog.exprs[t.index].kind is .BooleanHint(inner) { t = inner }
+                    if prog.exprs[t.index].kind is .Global(g) { assigned_ids.push(g.index.to_u32()) }
+                }
+                .Binding { bindings, .. } => {
+                    for bi in 0..bindings.len() {
+                        let t = bindings[bi].first
+                        while prog.exprs[t.index].kind is .BooleanHint(inner) { t = inner }
+                        if prog.exprs[t.index].kind is .Global(g) { assigned_ids.push(g.index.to_u32()) }
+                    }
+                }
+                .JsTemplate { args, .. } => {
+                    for ai in 0..args.len() {
+                        let t = args[ai]
+                        while prog.exprs[t.index].kind is .BooleanHint(inner) { t = inner }
+                        if prog.exprs[t.index].kind is .Global(g) { assigned_ids.push(g.index.to_u32()) }
+                    }
+                }
+                .Def { global, init, once, .. } => {
+                    if reached.contains(index) && (init.is_some() || once) {
+                        defs.push((global.index.to_u32(), index.to_u32()))
+                    }
+                }
+                .Map(items) | .LiteralMap(items) => {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        fenced_ids.push(items[i].index.to_u32())
+                        i += 2
+                    }
+                }
+                .Set(items) | .LiteralSet(items) => {
+                    for i in 0..items.len() {
+                        fenced_ids.push(items[i].index.to_u32())
+                    }
+                }
+                _ => {
+                    gbuf.clear()
+                    light_cljs.ir.push_globals(kind, mut gbuf)
+                    for gi in 0..gbuf.len() {
+                        assigned_ids.push(gbuf[gi].index.to_u32())
+                    }
+                }
+            }
+        }
+        (move defs, move assigned_ids, move fenced_ids)
+    }
+    let def_counts: Vec<u32> = Vec.with_capacity(globals)
+    let def_exprs: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(globals)
+    for _ in 0..globals {
+        def_counts.push(0)
+        def_exprs.push(.None)
+    }
+    let assigned = light_cljs.bitset.BitSet.new(globals)
+    let fenced = light_cljs.bitset.BitSet.new(count)
+    for sidx in 0..parts.len() {
+        let defs = parts[sidx].0
+        for i in 0..defs.len() {
+            let (gu, eu) = defs[i]
+            def_counts[gu.to_u64()] += 1
+            def_exprs[gu.to_u64()] = .Some(light_cljs.ir.ExprId { index: eu.to_u64() })
+        }
+        let aids = parts[sidx].1
+        for i in 0..aids.len() { let _ = assigned.set(aids[i].to_u64()) }
+        let fids = parts[sidx].2
+        for i in 0..fids.len() { let _ = fenced.set(fids[i].to_u64()) }
+    }
+    let definitions: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(globals)
+    for g in 0..globals {
+        if def_counts[g] == 1 && !assigned.contains(g) {
+            definitions.push(def_exprs[g])
+        } else {
+            definitions.push(.None)
+        }
+    }
+    (move definitions, move fenced)
+}
+
 pub fn sole_definitions_and_fenced(
     prog: light_cljs.ir.Program,
     reached: light_cljs.bitset.BitSet
@@ -1994,13 +2253,17 @@ priv fn reachable_reads_and_lets_into(
     pending.push(prog.root)
     while pending.len() > 0 {
         let id = pending.pop() catch { std.NotFound { .. } => break }
-        match prog.exprs[id.index].kind {
-            .Local(local) => { reads[local.index] = sat_inc_u32(reads[local.index]) }
+        let kind = prog.exprs[id.index].kind
+        match kind {
+            .Local(local) => {
+                reads[local.index] = sat_inc_u32(reads[local.index])
+                continue
+            }
             .Let { .. } => lets.push(id.index)
             _ => ()
         }
         children.clear()
-        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+        push_children_fold(kind, mut children)
         for ci in 0..children.len() {
             let child = children[ci]
             if !reached.set(child.index) {
@@ -2010,13 +2273,128 @@ priv fn reachable_reads_and_lets_into(
     }
 }
 
-priv fn sweep(
+priv fn reachable_reads_and_lets_with_slots(
+    prog: light_cljs.ir.Program,
+    mut reached: light_cljs.bitset.BitSet,
+    mut reads: Vec<u32>,
+    mut lets: Vec<u64>,
+    mut pending: Vec<light_cljs.ir.ExprId>,
+    mut children: Vec<light_cljs.ir.ExprId>,
+    slots: light_cljs.scheduler.Slots
+) needs { std.tasks.Tasks } {
+    let count = prog.exprs.len()
+    let can_par = slots.count > 1 && count >= 8192 && match prog.exprs[prog.root.index].kind {
+        .Do(top_items) => top_items.len() >= 64
+        _ => false
+    }
+    if !can_par {
+        reachable_reads_and_lets_into(prog, mut reached, mut reads, mut lets, mut pending, mut children)
+        return
+    }
+    let top_items: Vec<light_cljs.ir.ExprId> = []
+    match prog.exprs[prog.root.index].kind {
+        .Do(items) => {
+            top_items.reserve(items.len())
+            for i in 0..items.len() { top_items.push(items[i]) }
+        }
+        _ => ()
+    }
+    let num_s = slots.count * 2
+    if num_s > top_items.len() { num_s = top_items.len() }
+    let chunk = (top_items.len() + num_s - 1) / num_s
+    let actual = (top_items.len() + chunk - 1) / chunk
+    let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > top_items.len() { en = top_items.len() }
+        let local_reached = light_cljs.bitset.BitSet.new(count)
+        let local_reads: Vec<u32> = []
+        let local_lets: Vec<u64> = []
+        let lpending: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(en - st + 64)
+        let lchildren: Vec<light_cljs.ir.ExprId> = []
+        let hit_root = for ti in st..en {
+            let item = top_items[ti]
+            if item.index == prog.root.index {
+                break true
+            }
+            if !local_reached.set(item.index) {
+                lpending.push(item)
+            }
+        } else { false }
+        if !hit_root {
+            while lpending.len() > 0 {
+                let id = lpending.pop() catch { std.NotFound { .. } => break }
+                let kind = prog.exprs[id.index].kind
+                match kind {
+                    .Local(local) => {
+                        local_reads.push(local.index.to_u32())
+                        continue
+                    }
+                    .Let { .. } => local_lets.push(id.index)
+                    _ => ()
+                }
+                lchildren.clear()
+                push_children_fold(kind, mut lchildren)
+                for ci in 0..lchildren.len() {
+                    let child = lchildren[ci]
+                    if child.index == prog.root.index {
+                        hit_root = true
+                        break
+                    }
+                    if !local_reached.set(child.index) {
+                        lpending.push(child)
+                    }
+                }
+                if hit_root { break }
+            }
+        }
+        (hit_root, move local_reached, move local_reads, move local_lets)
+    }
+    reached.reset_all()
+    let _ = reached.set(prog.root.index)
+    let overlaps = false
+    for sidx in 0..parts.len() {
+        if parts[sidx].0 {
+            overlaps = true
+            break
+        }
+        let wlen = parts[sidx].1.words.len()
+        for wi in 0..wlen {
+            if (reached.words[wi] & parts[sidx].1.words[wi]) != 0 {
+                overlaps = true
+                break
+            }
+        }
+        if overlaps { break }
+        let _ = reached.union_with(parts[sidx].1)
+    }
+    if overlaps {
+        reachable_reads_and_lets_into(prog, mut reached, mut reads, mut lets, mut pending, mut children)
+        return
+    }
+    for r in mut reads { r = 0 }
+    lets.clear()
+    for sidx in 0..parts.len() {
+        let lr = parts[sidx].2
+        for i in 0..lr.len() {
+            let li = lr[i].to_u64()
+            reads[li] = sat_inc_u32(reads[li])
+        }
+        let ll = parts[sidx].3
+        for i in 0..ll.len() {
+            lets.push(ll[i])
+        }
+    }
+}
+
+priv fn sweep_with_slots(
     mut prog: light_cljs.ir.Program,
     mut built: Vec<bool>,
     pinned: light_cljs.bitset.BitSet,
     kept_ids: light_cljs.bitset.BitSet,
-    fenced: light_cljs.bitset.BitSet
-) -> u64 {
+    fenced: light_cljs.bitset.BitSet,
+    slots: light_cljs.scheduler.Slots
+) -> u64 needs { std.tasks.Tasks } {
     let total_folded: u64 = 0
     let reached = light_cljs.bitset.BitSet.new(prog.exprs.len())
     let reads: Vec<u32> = Vec.with_capacity(prog.locals.len())
@@ -2026,7 +2404,7 @@ priv fn sweep(
     let children: Vec<light_cljs.ir.ExprId> = []
     for _ in 0..SWEEPS {
         reached.resize(prog.exprs.len())
-        reachable_reads_and_lets_into(prog, mut reached, mut reads, mut lets, mut pending, mut children)
+        reachable_reads_and_lets_with_slots(prog, mut reached, mut reads, mut lets, mut pending, mut children, slots)
         lets.sort()
         let dropped: u64 = 0
         for li in 0..lets.len() {
@@ -2396,7 +2774,7 @@ pub fn fold_with_facts_with_slots(
             built.push(false)
         }
     }
-    let reach = scan_fold_reachability_serial(prog, forms)
+    let reach = scan_fold_reachability_with_slots(prog, forms, slots)
     let arena = scan_fold_arena_with_slots(prog, reach.position, slots)
     let cg = constant_globals_from_defs(prog, forms.top, reach.position, arena.definitions)
 
@@ -2481,12 +2859,46 @@ pub fn fold_with_facts_with_slots(
             let base_s0 = prog.strings.len()
             let num_slices = slots.count * 2
             if num_slices > forms.top.len() { num_slices = forms.top.len() }
-            let chunk = (forms.top.len() + num_slices - 1) / num_slices
-            let actual = (forms.top.len() + chunk - 1) / chunk
+            // Weight-balance top-level form ranges by reach.item_weights.
+            let slice_bounds: Vec<(u64, u64)> = Vec.with_capacity(num_slices)
+            let total_weight: u64 = 0
+            for wi in 0..reach.item_weights.len() { total_weight += reach.item_weights[wi].to_u64() }
+            if total_weight > 0 && reach.item_weights.len() == forms.top.len() {
+                let target_per = (total_weight + num_slices - 1) / num_slices
+                let cur_start: u64 = 0
+                let cur_w: u64 = 0
+                for wi in 0..forms.top.len() {
+                    cur_w += reach.item_weights[wi].to_u64()
+                    let remaining_slices = num_slices - slice_bounds.len()
+                    if remaining_slices <= 1 {
+                        slice_bounds.push((cur_start, forms.top.len()))
+                        break
+                    }
+                    if cur_w >= target_per {
+                        slice_bounds.push((cur_start, wi + 1))
+                        cur_start = wi + 1
+                        cur_w = 0
+                    }
+                }
+                if slice_bounds.is_empty() || slice_bounds[slice_bounds.len() - 1].1 < forms.top.len() {
+                    let s = if slice_bounds.is_empty() { 0 } else { slice_bounds[slice_bounds.len() - 1].1 }
+                    if s < forms.top.len() {
+                        slice_bounds.push((s, forms.top.len()))
+                    }
+                }
+            } else {
+                let chunk = (forms.top.len() + num_slices - 1) / num_slices
+                let s: u64 = 0
+                while s < forms.top.len() {
+                    let e = s + chunk
+                    if e > forms.top.len() { e = forms.top.len() }
+                    slice_bounds.push((s, e))
+                    s = e
+                }
+            }
+            let actual = slice_bounds.len()
             let slice_outs = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
-                let st = sidx * chunk
-                let en = st + chunk
-                if en > forms.top.len() { en = forms.top.len() }
+                let (st, en) = slice_bounds[sidx]
                 let sv = light_cljs.bitset.BitSet.new(base_e0)
                 let sf = folder_new(prog, move sv)
                 for ti in st..en {
@@ -2599,7 +3011,7 @@ pub fn fold_with_facts_with_slots(
     }
 
     if total_folded > 0 || saw_shared_unread_let {
-        total_folded += sweep(mut prog, mut built, tables.pinned, tables.kept, tables.fenced)
+        total_folded += sweep_with_slots(mut prog, mut built, tables.pinned, tables.kept, tables.fenced, slots)
     }
     total_folded
 }
@@ -2629,23 +3041,77 @@ pub fn fold(
     fold_with_facts(mut prog, mut built, facts, ops)
 }
 
-priv fn reachable_bitset(prog: light_cljs.ir.Program) -> light_cljs.bitset.BitSet {
-    let reached = light_cljs.bitset.BitSet.new(prog.exprs.len())
-    let _ = reached.set(prog.root.index)
-    let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
-    let children: Vec<light_cljs.ir.ExprId> = []
-    while pending.len() > 0 {
-        let id = pending.pop() catch { std.NotFound { .. } => break }
-        children.clear()
-        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
-        for ci in 0..children.len() {
-            let child = children[ci]
-            if !reached.set(child.index) {
-                pending.push(child)
+pub fn reachable_bitset_with_slots(
+    prog: light_cljs.ir.Program,
+    slots: light_cljs.scheduler.Slots
+) -> light_cljs.bitset.BitSet needs { std.tasks.Tasks } {
+    let count = prog.exprs.len()
+    let reached = light_cljs.bitset.BitSet.new(count)
+    if count == 0 { return reached }
+    let can_par = slots.count > 1 && count >= 8192 && match prog.exprs[prog.root.index].kind {
+        .Do(top_items) => top_items.len() >= 64
+        _ => false
+    }
+    if !can_par {
+        let _ = reached.set(prog.root.index)
+        let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
+        let children: Vec<light_cljs.ir.ExprId> = []
+        while pending.len() > 0 {
+            let id = pending.pop() catch { std.NotFound { .. } => break }
+            children.clear()
+            push_children_fold(prog.exprs[id.index].kind, mut children)
+            for ci in 0..children.len() {
+                let child = children[ci]
+                if !reached.set(child.index) { pending.push(child) }
             }
         }
+        return reached
+    }
+    let top_items: Vec<light_cljs.ir.ExprId> = []
+    match prog.exprs[prog.root.index].kind {
+        .Do(items) => {
+            top_items.reserve(items.len())
+            for i in 0..items.len() { top_items.push(items[i]) }
+        }
+        _ => ()
+    }
+    let _ = reached.set(prog.root.index)
+    let num_s = slots.count * 2
+    if num_s > top_items.len() { num_s = top_items.len() }
+    let chunk = (top_items.len() + num_s - 1) / num_s
+    let actual = (top_items.len() + chunk - 1) / chunk
+    let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > top_items.len() { en = top_items.len() }
+        let lr = light_cljs.bitset.BitSet.new(count)
+        let pending: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(en - st + 64)
+        let children: Vec<light_cljs.ir.ExprId> = []
+        for ti in st..en {
+            let item = top_items[ti]
+            if !lr.set(item.index) { pending.push(item) }
+        }
+        while pending.len() > 0 {
+            let id = pending.pop() catch { std.NotFound { .. } => break }
+            children.clear()
+            push_children_fold(prog.exprs[id.index].kind, mut children)
+            for ci in 0..children.len() {
+                let child = children[ci]
+                if !lr.set(child.index) { pending.push(child) }
+            }
+        }
+        move lr
+    }
+    for sidx in 0..parts.len() {
+        let _ = reached.union_with(parts[sidx])
     }
     reached
+}
+
+priv fn reachable_bitset(prog: light_cljs.ir.Program) -> light_cljs.bitset.BitSet {
+    provide { light_cljs.program_facts.SerialTasks } {
+        reachable_bitset_with_slots(prog, light_cljs.scheduler.SLOTS_ONE)
+    }
 }
 
 priv fn resolve_entry_map(
@@ -2802,7 +3268,7 @@ pub fn entry_lookups_with_slots(
     }
     let count = prog.exprs.len()
     let locals_len = prog.locals.len()
-    let reached = reachable_bitset(prog)
+    let reached = reachable_bitset_with_slots(prog, slots)
     let assignable = light_cljs.bitset.BitSet.new(locals_len)
     let fb_keys = prog.field_bindings.keys_view()
     for i in 0..fb_keys.len() {
@@ -2915,6 +3381,37 @@ priv fn pooled_kind(kind: light_cljs.ir.ExprKind) -> bool {
 }
 
 /// By expression: literals that the program builds at each evaluation.
+pub fn built_literals_with_slots(
+    prog: light_cljs.ir.Program,
+    slots: light_cljs.scheduler.Slots
+) -> Vec<bool> needs { std.tasks.Tasks } {
+    let count = prog.exprs.len()
+    if slots.count <= 1 || count < 8192 {
+        return built_literals(prog)
+    }
+    let num_s = slots.count * 2
+    if num_s > count { num_s = count }
+    let chunk = (count + num_s - 1) / num_s
+    let actual = (count + chunk - 1) / chunk
+    let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > count { en = count }
+        let slice: Vec<bool> = Vec.with_capacity(en - st)
+        for i in st..en {
+            let kind = prog.exprs[i].kind
+            slice.push(pooled_kind(kind) && !light_cljs.folding_eval.constant_like(prog, kind))
+        }
+        move slice
+    }
+    let out: Vec<bool> = Vec.with_capacity(count)
+    for p in mut parts {
+        let sl = std.mem.replace(mut p, [])
+        for b in move sl { out.push(b) }
+    }
+    out
+}
+
 pub fn built_literals(prog: light_cljs.ir.Program) -> Vec<bool> {
     let out: Vec<bool> = Vec.with_capacity(prog.exprs.len())
     for i in 0..prog.exprs.len() {

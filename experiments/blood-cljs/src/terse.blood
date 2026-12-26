@@ -18,44 +18,53 @@ pub struct Placeholder {
 
 pub struct TerseRuntime {
     pub bindings: Vec<str>
-    pub binding_ids: Map<str, u64>
-    pub kept: Set<str>
-    pub globals: Set<str>
+    pub kept_list: Vec<str>
+    pub globals_list: Vec<str>
     pub units: Vec<light_cljs.terse_runtime_data.TerseUnit>
 }
 
 pub fn TerseRuntime.empty() -> TerseRuntime {
-    TerseRuntime { bindings: [], binding_ids: Map.new(), kept: Set.new(), globals: Set.new(), units: [] }
+    TerseRuntime { bindings: [], kept_list: [], globals_list: [], units: [] }
 }
 
 pub fn TerseRuntime.embedded() -> TerseRuntime {
     let bindings = light_cljs.terse_runtime_data.terse_bindings()
-    let binding_ids: Map<str, u64> = Map.new()
-    for i in 0..bindings.len() {
-        binding_ids.insert(bindings[i].clone(), i)
-    }
-    let kept: Set<str> = Set.new()
-    for k in light_cljs.terse_runtime_data.terse_kept() {
-        let _ = kept.insert(k.clone())
-    }
-    let globals: Set<str> = Set.new()
-    for g in light_cljs.terse_runtime_data.terse_globals() {
-        let _ = globals.insert(g.clone())
-    }
+    let kept_list = light_cljs.terse_runtime_data.terse_kept()
+    let globals_list = light_cljs.terse_runtime_data.terse_globals()
     let units = light_cljs.terse_runtime_data.terse_units()
-    TerseRuntime { bindings, binding_ids, kept, globals, units }
+    TerseRuntime { bindings, kept_list, globals_list, units }
+}
+
+priv fn bsearch_str_idx(xs: [str], target: str) -> Option<u64> {
+    let tb: [u8] = target
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mb: [u8] = xs[mid]
+        match std.bytes.cmp(mb, tb) {
+            .Equal => return .Some(mid)
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+pub fn TerseRuntime.has_binding(rt: TerseRuntime, name: str) -> bool {
+    bsearch_str_idx(rt.bindings.view_of(), name).is_some()
 }
 
 pub fn TerseRuntime.keeps_name(rt: TerseRuntime, name: str) -> bool {
-    rt.kept.contains(name)
+    bsearch_str_idx(rt.kept_list.view_of(), name).is_some()
 }
 
 pub fn TerseRuntime.binding_index(rt: TerseRuntime, name: str) -> u64 {
-    rt.binding_ids.lookup(name) ?? 0
+    bsearch_str_idx(rt.bindings.view_of(), name) ?? 0
 }
 
 pub fn TerseRuntime.is_global(rt: TerseRuntime, name: str) -> bool {
-    rt.globals.contains(name)
+    bsearch_str_idx(rt.globals_list.view_of(), name).is_some()
 }
 
 priv fn cmp_u64(a: u64, b: u64) -> Ordering {
@@ -149,34 +158,54 @@ priv fn unit_lines_decode(encoded: str) -> Vec<(u64, u64)> {
     out
 }
 
-priv fn placeholders(text: str) -> Vec<Placeholder> {
-    let bs: [u8] = text
+priv fn next_placeholder(bs: [u8], at: u64) -> Option<Placeholder> {
     let n = bs.len()
-    let out: Vec<Placeholder> = []
-    let at: u64 = 0
-    while at < n {
-        let start: Option<u64> = for i in at..n {
-            if bs[i] == 1 { break .Some(i) }
-        } else { .None }
-        let s = match start {
-            .Some(v) => v
-            .None => break
-        }
-        let end_opt: Option<u64> = for i in (s + 1)..n {
-            if bs[i] == 2 { break .Some(i) }
-        } else { .None }
-        let e = match end_opt {
-            .Some(v) => v
-            .None => break
-        }
-        let idx: u64 = 0
-        for i in (s + 1)..e {
-            idx = idx * 10 + (bs[i] - '0').to_u64()
-        }
-        out.push(Placeholder { start: s, end: e + 1, index: idx })
-        at = e + 1
+    if at >= n { return .None }
+    let s = std.bytes.find_byte(bs, at, n, 1)
+    if s >= n || s + 1 >= n { return .None }
+    let e = std.bytes.find_byte(bs, s + 1, n, 2)
+    if e >= n { return .None }
+    let idx: u64 = 0
+    for i in (s + 1)..e {
+        idx = idx * 10 + (bs[i] - '0').to_u64()
     }
-    out
+    .Some(Placeholder { start: s, end: e + 1, index: idx })
+}
+
+priv fn space_list_contains(names: str, target: str) -> bool {
+    let nb: [u8] = names
+    let tb: [u8] = target
+    let n = nb.len()
+    let pos: u64 = 0
+    while pos < n {
+        let sp = std.bytes.find_byte(nb, pos, n, ' ')
+        if sp > pos && std.bytes.eq(nb[pos..sp], tb) {
+            return true
+        }
+        pos = sp + 1
+    }
+    false
+}
+
+priv fn avoid_push(mut lists: Vec<Vec<(u32, u32)>>, mut slot: Vec<u32>, binding: u64, ui: u64, ai: u64) {
+    let cur = slot[binding]
+    if cur == 0xFFFFFFFF {
+        slot[binding] = lists.len().to_u32()
+        lists.push([(ui.to_u32(), ai.to_u32())])
+    } else {
+        lists[cur.to_u64()].push((ui.to_u32(), ai.to_u32()))
+    }
+}
+
+priv fn avoid_contains(rt: TerseRuntime, lists: [Vec<(u32, u32)>], slot: u32, target: str) -> bool {
+    if slot == 0xFFFFFFFF { return false }
+    let entries = lists[slot.to_u64()].view_of()
+    for e in entries {
+        if space_list_contains(rt.units[e.0.to_u64()].avoid[e.1.to_u64()].names, target) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn decl_kw(k: light_cljs.terse_runtime_data.DeclKind) -> str {
@@ -222,16 +251,21 @@ pub fn slice_names(rt: TerseRuntime, kept: [bool], mentioned: [str]) -> SliceNam
     let nbind = rt.bindings.len()
     let count: Vec<u64> = Vec.with_capacity(nbind)
     let first: Vec<u64> = Vec.with_capacity(nbind)
+    let avoid_slot: Vec<u32> = Vec.with_capacity(nbind)
     for _ in 0..nbind {
         count.push(0)
         first.push(0xFFFFFFFFFFFFFFFF)
+        avoid_slot.push(0xFFFFFFFF)
     }
     let seen: u64 = 0
-    let avoid: Map<u64, Set<str>> = Map.new()
+    let avoid_lists: Vec<Vec<(u32, u32)>> = []
     for ui in 0..rt.units.len() {
         if !kept[ui] { continue }
         let unit = rt.units[ui]
-        for ph in placeholders(unit.text) {
+        let ub: [u8] = unit.text
+        let pat: u64 = 0
+        while next_placeholder(ub, pat) is .Some(ph) {
+            pat = ph.end
             let idx = ph.index
             count[idx] += 1
             if first[idx] == 0xFFFFFFFFFFFFFFFF {
@@ -239,10 +273,8 @@ pub fn slice_names(rt: TerseRuntime, kept: [bool], mentioned: [str]) -> SliceNam
                 seen += 1
             }
         }
-        for av in unit.avoid {
-            let cur = avoid.lookup(av.binding) ?? Set.new()
-            split_space_insert(mut cur, av.names)
-            avoid.insert(av.binding, cur)
+        for ai in 0..unit.avoid.len() {
+            avoid_push(mut avoid_lists, mut avoid_slot, unit.avoid[ai].binding, ui, ai)
         }
     }
     for nm in mentioned {
@@ -266,12 +298,16 @@ pub fn slice_names(rt: TerseRuntime, kept: [bool], mentioned: [str]) -> SliceNam
     })
     let gen = light_cljs.js_syntax.NameGenerator.new()
     let generated: Vec<str> = []
-    let taken: Set<u64> = Set.new()
+    let taken: Vec<bool> = []
+    let first_free: u64 = 0
     let names: Vec<Option<u64>> = Vec.with_capacity(nbind)
     for _ in 0..nbind { names.push(.None) }
     for item in order {
-        let has_av = avoid.contains(item.idx)
-        let at: u64 = 0
+        let aslot = avoid_slot[item.idx]
+        while first_free < taken.len() && taken[first_free] {
+            first_free += 1
+        }
+        let at = first_free
         let chosen: u64 = 0
         while true {
             if at == generated.len() {
@@ -284,18 +320,15 @@ pub fn slice_names(rt: TerseRuntime, kept: [bool], mentioned: [str]) -> SliceNam
                     }
                 }
                 generated.push(cand)
+                taken.push(false)
             }
-            let ok = !taken.contains(at) && (!has_av || match avoid.get_view(item.idx) {
-                .Some(s) => !s.contains(generated[at])
-                .None => true
-            })
-            if ok {
+            if !taken[at] && !avoid_contains(rt, avoid_lists.view_of(), aslot, generated[at]) {
                 chosen = at
                 break
             }
             at += 1
         }
-        let _ = taken.insert(chosen)
+        taken[chosen] = true
         names[item.idx] = .Some(chosen)
     }
     SliceNames { names, generated }
@@ -344,9 +377,10 @@ priv fn write_units_with(
         } else {
             .None
         }
-        let phs = placeholders(unit.text)
         let ub: [u8] = unit.text
-        for ph in phs {
+        let pat: u64 = 0
+        while next_placeholder(ub, pat) is .Some(ph) {
+            pat = ph.end
             if ph.start < at { continue }
             if record_marks {
                 while lm_pos < line_marks.len() && line_marks[lm_pos].0 < ph.start {
@@ -435,7 +469,7 @@ priv fn write_factory(
         out.push_byte(']')
     }
     out.push_str(if has_params { "})" } else { "})()" })
-    (out.to_str() ?? "", unit_bytes, marks)
+    (std.bytes.Bytes.into_str(move out) ?? "", unit_bytes, marks)
 }
 
 pub fn terse_slice(rt: TerseRuntime, manifest: light_cljs.runtime_manifest.RuntimeManifest, kept: [bool], returned: [str]) -> (str, Vec<u64>) {
@@ -448,6 +482,12 @@ pub fn terse_slice_marks(rt: TerseRuntime, manifest: light_cljs.runtime_manifest
     let sn = slice_names(rt, kept, returned)
     let (txt, _, marks) = write_factory(rt, manifest, sn, kept, false, [], returned, true)
     (txt, marks)
+}
+
+pub fn terse_slice_marks_with_bytes(rt: TerseRuntime, manifest: light_cljs.runtime_manifest.RuntimeManifest, kept: [bool], returned: [str]) -> (str, Vec<UnitMark>, Vec<u64>) {
+    let sn = slice_names(rt, kept, returned)
+    let (txt, ub, marks) = write_factory(rt, manifest, sn, kept, false, [], returned, true)
+    (txt, marks, ub)
 }
 
 pub fn terse_chunk_factory(rt: TerseRuntime, manifest: light_cljs.runtime_manifest.RuntimeManifest, sn: SliceNames, kept: [bool], params: [str], returned: [str]) -> (str, Vec<u64>) {
@@ -2391,19 +2431,22 @@ pub fn terse_program_nested(
 
     let ucount: Vec<u64> = Vec.with_capacity(nbind)
     let useen: Vec<u64> = Vec.with_capacity(nbind)
-    for _ in 0..nbind { ucount.push(0); useen.push(0xFFFFFFFFFFFFFFFF) }
+    let int_avoid_slot: Vec<u32> = Vec.with_capacity(nbind)
+    for _ in 0..nbind { ucount.push(0); useen.push(0xFFFFFFFFFFFFFFFF); int_avoid_slot.push(0xFFFFFFFF) }
     let seen: u64 = 0
-    let int_avoid: Map<u64, Set<str>> = Map.new()
+    let int_avoid_lists: Vec<Vec<(u32, u32)>> = []
     for ui in 0..rt.units.len() {
         if !kept[ui] { continue }
-        for ph in placeholders(rt.units[ui].text) {
+        let ub: [u8] = rt.units[ui].text
+        let pat: u64 = 0
+        while next_placeholder(ub, pat) is .Some(ph) {
+            pat = ph.end
             ucount[ph.index] += 1
             if useen[ph.index] == 0xFFFFFFFFFFFFFFFF { useen[ph.index] = seen; seen += 1 }
         }
-        for av in rt.units[ui].avoid {
-            let cur = int_avoid.lookup(av.binding) ?? Set.new()
-            split_space_insert(mut cur, av.names)
-            int_avoid.insert(av.binding, cur)
+        let uav = rt.units[ui].avoid.view_of()
+        for ai in 0..uav.len() {
+            avoid_push(mut int_avoid_lists, mut int_avoid_slot, uav[ai].binding, ui, ai)
         }
     }
     let internal: Vec<FreqOrder> = []
@@ -2424,7 +2467,7 @@ pub fn terse_program_nested(
     let uchosen: Vec<Option<u64>> = Vec.with_capacity(nbind)
     for _ in 0..nbind { uchosen.push(.None) }
     for item in internal {
-        let has_av = int_avoid.contains(item.idx)
+        let aslot = int_avoid_slot[item.idx]
         while ufree < utaken.len() && utaken[ufree] { ufree += 1 }
         let at = ufree
         while true {
@@ -2440,11 +2483,7 @@ pub fn terse_program_nested(
                 ugen_list.push(nm)
                 utaken.push(false)
             }
-            let av_hit = has_av && match int_avoid.get_view(item.idx) {
-                .Some(s) => s.contains(ugen_list[at])
-                .None => false
-            }
-            if !utaken[at] && !av_hit { break }
+            if !utaken[at] && !avoid_contains(rt, int_avoid_lists.view_of(), aslot, ugen_list[at]) { break }
             at += 1
         }
         utaken[at] = true
@@ -2614,7 +2653,10 @@ pub fn terse_texts(rt: TerseRuntime, texts: [TerseTextInput]) -> (Vec<str>, Map<
                 if t.has_units {
                     for ui in 0..rt.units.len() {
                         if !t.units[ui] { continue }
-                        for ph in placeholders(rt.units[ui].text) {
+                        let ub: [u8] = rt.units[ui].text
+                        let pat: u64 = 0
+                        while next_placeholder(ub, pat) is .Some(ph) {
+                            pat = ph.end
                             let w = "rt$$${rt.bindings[ph.index]}"
                             match stats.lookup(w) {
                                 .Some(st) => stats.insert(w, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
@@ -2648,7 +2690,7 @@ pub fn terse_texts(rt: TerseRuntime, texts: [TerseTextInput]) -> (Vec<str>, Map<
         if is_mod {
             let kpos: u64 = 0
             for nm in light_cljs.terse_runtime_data.terse_kept() {
-                if rt.binding_ids.contains(nm) {
+                if rt.has_binding(nm) {
                     let w = "rt$$$nm"
                     match stats.lookup(w) {
                         .Some(st) => stats.insert(w, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
@@ -2715,7 +2757,10 @@ pub fn terse_texts(rt: TerseRuntime, texts: [TerseTextInput]) -> (Vec<str>, Map<
         if t.has_units {
             for ui in 0..rt.units.len() {
                 if !t.units[ui] { continue }
-                for ph in placeholders(rt.units[ui].text) {
+                let ub: [u8] = rt.units[ui].text
+                let pat: u64 = 0
+                while next_placeholder(ub, pat) is .Some(ph) {
+                    pat = ph.end
                     let w = "rt$$${rt.bindings[ph.index]}"
                     match fstats.lookup(w) {
                         .Some(st) => fstats.insert(w, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
@@ -2737,7 +2782,7 @@ pub fn terse_texts(rt: TerseRuntime, texts: [TerseTextInput]) -> (Vec<str>, Map<
     if is_mod {
         let kpos: u64 = 0
         for nm in light_cljs.terse_runtime_data.terse_kept() {
-            if rt.binding_ids.contains(nm) {
+            if rt.has_binding(nm) {
                 let w = "rt$$$nm"
                 match fstats.lookup(w) {
                     .Some(st) => fstats.insert(w, WordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
@@ -2999,8 +3044,7 @@ priv fn hygienic_slices(
             prefix_b.push_str("  ")
         }
         let factory_start = prefix_b.len()
-        let (factory, fmarks) = terse_slice_marks(rt, manifest, runtime.kept.view_of(), runtime.bindings.view_of())
-        let (_, raw_ub) = terse_slice(rt, manifest, runtime.kept.view_of(), runtime.bindings.view_of())
+        let (factory, fmarks, raw_ub) = terse_slice_marks_with_bytes(rt, manifest, runtime.kept.view_of(), runtime.bindings.view_of())
         let fb: [u8] = factory
         let lead: u64 = 0
         while lead < fb.len() && (fb[lead] == ' ' || fb[lead] == '\n' || fb[lead] == '\r' || fb[lead] == '\t') { lead += 1 }
@@ -3368,19 +3412,22 @@ pub fn terse_program_slices(
             for s in non_top_names_for_rooted { let _ = rooted.insert(s.clone()) }
             let ucount: Vec<u64> = Vec.with_capacity(nbind)
             let useen: Vec<u64> = Vec.with_capacity(nbind)
-            for _ in 0..nbind { ucount.push(0); useen.push(0xFFFFFFFFFFFFFFFF) }
+            let int_avoid_slot: Vec<u32> = Vec.with_capacity(nbind)
+            for _ in 0..nbind { ucount.push(0); useen.push(0xFFFFFFFFFFFFFFFF); int_avoid_slot.push(0xFFFFFFFF) }
             let seen: u64 = 0
-            let int_avoid: Map<u64, Set<str>> = Map.new()
+            let int_avoid_lists: Vec<Vec<(u32, u32)>> = []
             for ui in 0..rt.units.len() {
                 if !runtime.kept[ui] { continue }
-                for ph in placeholders(rt.units[ui].text) {
+                let ub: [u8] = rt.units[ui].text
+                let pat: u64 = 0
+                while next_placeholder(ub, pat) is .Some(ph) {
+                    pat = ph.end
                     ucount[ph.index] += 1
                     if useen[ph.index] == 0xFFFFFFFFFFFFFFFF { useen[ph.index] = seen; seen += 1 }
                 }
-                for av in rt.units[ui].avoid {
-                    let cur = int_avoid.lookup(av.binding) ?? Set.new()
-                    split_space_insert(mut cur, av.names)
-                    int_avoid.insert(av.binding, cur)
+                let uav = rt.units[ui].avoid.view_of()
+                for ai in 0..uav.len() {
+                    avoid_push(mut int_avoid_lists, mut int_avoid_slot, uav[ai].binding, ui, ai)
                 }
             }
             let internal: Vec<FreqOrder> = []
@@ -3401,7 +3448,7 @@ pub fn terse_program_slices(
             let uchosen: Vec<Option<u64>> = Vec.with_capacity(nbind)
             for _ in 0..nbind { uchosen.push(.None) }
             for item in internal {
-                let has_av = int_avoid.contains(item.idx)
+                let aslot = int_avoid_slot[item.idx]
                 while ufree < utaken.len() && utaken[ufree] { ufree += 1 }
                 let at = ufree
                 while true {
@@ -3417,11 +3464,7 @@ pub fn terse_program_slices(
                         ugen_list.push(nm)
                         utaken.push(false)
                     }
-                    let av_hit = has_av && match int_avoid.get_view(item.idx) {
-                        .Some(s) => s.contains(ugen_list[at])
-                        .None => false
-                    }
-                    if !utaken[at] && !av_hit { break }
+                    if !utaken[at] && !avoid_contains(rt, int_avoid_lists.view_of(), aslot, ugen_list[at]) { break }
                     at += 1
                 }
                 utaken[at] = true
@@ -3493,8 +3536,7 @@ pub fn terse_program_slices(
                 prefix_b.push_str("]=")
             }
             let factory_start = prefix_b.len()
-            let (factory, fmarks) = terse_slice_marks(rt, manifest, runtime.kept.view_of(), runtime.bindings.view_of())
-            let (_, raw_ub) = terse_slice(rt, manifest, runtime.kept.view_of(), runtime.bindings.view_of())
+            let (factory, fmarks, raw_ub) = terse_slice_marks_with_bytes(rt, manifest, runtime.kept.view_of(), runtime.bindings.view_of())
             let fb: [u8] = factory
             let lead: u64 = 0
             while lead < fb.len() && (fb[lead] == ' ' || fb[lead] == '\n' || fb[lead] == '\r' || fb[lead] == '\t') { lead += 1 }

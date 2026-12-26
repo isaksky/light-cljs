@@ -248,7 +248,7 @@ priv fn mark_captures(
 
 priv fn push_child(
     prog: light_cljs.ir.Program,
-    visited: [bool],
+    visited: light_cljs.bitset.BitSet,
     mut stack: Vec<(light_cljs.ir.ExprId, u32)>,
     mut local_uses: Vec<u32>,
     local_def_frame: [u32],
@@ -256,7 +256,7 @@ priv fn push_child(
     child: light_cljs.ir.ExprId,
     child_frame: u32
 ) {
-    if !visited[child.index] {
+    if !visited.contains(child.index) {
         stack.push((child, child_frame))
     } else if prog.exprs[child.index].kind is .Local(local) {
         record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, child_frame)
@@ -733,10 +733,7 @@ priv fn build_program_index(
         }
     }
 
-    let visited: Vec<bool> = Vec.with_capacity(expr_len)
-    for _ in 0..expr_len {
-        visited.push(false)
-    }
+    let visited = light_cljs.bitset.BitSet.new(expr_len)
     let stack: Vec<(light_cljs.ir.ExprId, u32)> = [(prog.root, 0)]
     let loop_bindings: Vec<(light_cljs.ir.RecurTargetId, light_cljs.ir.ExprId)> = []
     let recur_exprs: Map<light_cljs.ir.RecurTargetId, Vec<light_cljs.ir.ExprId>> = Map.new()
@@ -744,11 +741,10 @@ priv fn build_program_index(
     let exposed_maps: Set<u64> = Set.new()
     let candidate_bases: Vec<light_cljs.ir.ExprId> = []
     let next_frame: u32 = 1
-    let children: Vec<light_cljs.ir.ExprId> = []
 
     while stack.len() > 0 {
         let (id, frame) = stack.pop() ?? break
-        if std.mem.replace(mut visited[id.index], true) {
+        if visited.set(id.index) {
             if prog.exprs[id.index].kind is .Local(local) {
                 record_use(mut local_uses, local_def_frame, mut local_same_frame_use, local, frame)
             }
@@ -887,11 +883,108 @@ priv fn build_program_index(
                     push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
                 }
             }
-            _ => {
-                children.clear()
-                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
-                for i in 0..children.len() {
-                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, children[i], frame)
+            .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+            | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType
+            | .DefProtocol { .. } => ()
+            .Do(items) | .Vector(items) | .List(items) | .Map(items) | .Set(items)
+            | .LiteralMap(items) | .LiteralSet(items) => {
+                for i in 0..items.len() {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, items[i], frame)
+                }
+            }
+            .ReaderLiteral { items, .. } => {
+                for i in 0..items.len() {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, items[i], frame)
+                }
+            }
+            .WithMeta { value, metadata } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, metadata, frame)
+            }
+            .Var { value, metadata, .. } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+                if metadata is .Some(m) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, m, frame)
+                }
+            }
+            .Call { callee, args } | .Construct { callee, args } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, callee, frame)
+                for i in 0..args.len() {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
+                }
+            }
+            .If { test_expr, yes, no } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, test_expr, frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, yes, frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, no, frame)
+            }
+            .LetFn { bindings, body } => {
+                for i in 0..bindings.len() {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, bindings[i].init, frame)
+                }
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+            }
+            .Def { init, test_expr, .. } => {
+                if init is .Some(c) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, c, frame)
+                }
+                if test_expr is .Some(c) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, c, frame)
+                }
+            }
+            .Throw(v) | .Await(v) | .WithOutStr(v) | .Exists(v) | .BindingExists(v)
+            | .BooleanHint(v) | .CopyArguments(v) | .ThisAs { body: v, .. }
+            | .DefinitionTest { value: v, .. } | .NamespaceView { value: v, .. }
+            | .Loadable { class: v, .. } | .Property { receiver: v, .. }
+            | .QualifiedMethod { class: v, .. } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, v, frame)
+            }
+            .MethodCall { receiver, args, .. } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
+                for i in 0..args.len() {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, args[i], frame)
+                }
+            }
+            .JsIndex { receiver, indices } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, receiver, frame)
+                for i in 0..indices.len() {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, indices[i], frame)
+                }
+            }
+            .InstanceOf { class, value } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, class, frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+            }
+            .ProtocolPredicate { protocol, value, .. } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, protocol, frame)
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, value, frame)
+            }
+            .Assert { test_expr, message, .. } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, test_expr, frame)
+                if message is .Some(m) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, m, frame)
+                }
+            }
+            .Try { body, catches, finally_expr } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, body, frame)
+                for i in 0..catches.len() {
+                    if catches[i].class is .Some(c) {
+                        push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, c, frame)
+                    }
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, catches[i].body, frame)
+                }
+                if finally_expr is .Some(f) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, f, frame)
+                }
+            }
+            .Case { test_expr, branches, default_branch, .. } => {
+                push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, test_expr, frame)
+                for i in 0..branches.len() {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, branches[i].first, frame)
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, branches[i].second, frame)
+                }
+                if default_branch is .Some(d) {
+                    push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, d, frame)
                 }
             }
         }
