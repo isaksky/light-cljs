@@ -39,6 +39,8 @@ pub fn Emitter.new(
         numbers: Map.new()
         named: move named_map
         is_lazy: []
+        lazy_reads: Map.new()
+        lazy_literals: []
         composites: 0
         functions: 0
         owned_classes: move owned_classes
@@ -1051,8 +1053,26 @@ pub fn Emitter.enter_constant_entry(
     (move saved_out, marks_start, saved_has_ops, move saved_ops)
 }
 
+pub fn constant_prefix(mut out: std.bytes.Bytes, app: Application, number: u64, is_lazy: bool) {
+    if is_lazy {
+        // A shared declaration lets the minifier join adjacent memoized constants.
+        out.push_str("  let c")
+        out.push_u64(number)
+        out.push_str(if app.terse { ", k" } else { "; const k" })
+        out.push_u64(number)
+        out.push_str(" = () => c")
+        out.push_u64(number)
+        out.push_str(" ??= ")
+    } else {
+        out.push_str("  const k")
+        out.push_u64(number)
+        out.push_str(" = ")
+    }
+}
+
 priv fn Emitter.finish_constant_entry(
     mut e: Emitter
+    app: Application
     move key: ConstantKey
     is_lazy: bool
     move saved_out: std.bytes.Bytes
@@ -1084,18 +1104,16 @@ priv fn Emitter.finish_constant_entry(
             record_kit_sites: []
         })
     } else {
-        let decl = if is_lazy {
-            "  let c$number; const k$number = () => c$number ??= "
-        } else {
-            "  const k$number = "
-        }
-        let at = e.constants.declarations.len() + decl.len()
-        e.take_marks(marks_start, at)
         decl_start = e.constants.declarations.len()
-        e.constants.declarations.push_str(decl)
+        constant_prefix(mut e.constants.declarations, app, number, is_lazy)
+        let value = e.constants.declarations.len()
+        e.take_marks(marks_start, value)
         e.constants.declarations.push_str(value_str)
         e.constants.declarations.push_str(";\n")
         decl_end = e.constants.declarations.len()
+        if app.terse && is_lazy && !e.has_chunks && key is .Composite { .. } {
+            e.constants.lazy_literals.push(LazyLiteral { number, start: decl_start, value, end: decl_end })
+        }
     }
     if key is .Composite { .. } { e.constants.composites += 1 }
     e.constants.is_lazy.push(is_lazy)
@@ -1123,7 +1141,13 @@ pub fn Emitter.constant_reference(mut e: Emitter, number: u64) {
         e.output.push_byte('_')
     }
     e.output.push_u64(number)
-    if is_lazy { e.output.push_str("()") }
+    if is_lazy {
+        e.output.push_str("()")
+        if !e.has_chunks {
+            let reads = e.constants.lazy_reads.lookup(number) ?? 0
+            e.constants.lazy_reads.insert(number, reads + 1)
+        }
+    }
 }
 
 pub fn Emitter.construct_named(
@@ -1228,7 +1252,7 @@ pub fn Emitter.named_entry(
         .None => {
             let (ce_out, ce_marks, ce_has, ce_ops) = e.enter_constant_entry(prog, origin)
             e.construct_named(prog, manifest, app, literal, is_symbol)
-            e.finish_constant_entry(move key, false, move ce_out, ce_marks, ce_has, move ce_ops)
+            e.finish_constant_entry(app, move key, false, move ce_out, ce_marks, ce_has, move ce_ops)
         }
     }
     let named_tbl = std.mem.replace(mut e.constants.named, NamedConstantMap.Dense { kw: [], sym: [] })
@@ -1330,7 +1354,15 @@ pub fn Emitter.constant_part(
                     if e.constants.has_hashes {
                         computed_hash = e.constants.hashes.composite_hash(ctor, parts.view_of())
                     }
-                    let seeded: Option<i32> = if ctor == .WithMeta || ctor == .Uuid { .None } else { computed_hash }
+                    // Small collections can memoize their hash on first use. Keep
+                    // the seed for large values to avoid traversing an entire tree.
+                    // Children inherit laziness, so check their own size as well.
+                    let seeded: Option<i32> = if ctor == .WithMeta || ctor == .Uuid {
+                        .None
+                    } else if !app.terse || (is_lazy && computed_hash.is_some()
+                        && (e.constant_nodes(prog, app, shared, id) ?? 0) >= LAZY_CONSTANT_NODES) {
+                        computed_hash
+                    } else { .None }
                     let inline_hash: Option<i32> = if ctor == .Vector { seeded } else { .None }
                     let wrapped_hash: Option<i32> = if ctor != .Vector { seeded } else { .None }
                     if wrapped_hash.is_some() {
@@ -1343,7 +1375,7 @@ pub fn Emitter.constant_part(
                         e.output.push_i64(h.to_i64())
                         e.output.push_byte(')')
                     }
-                    e.finish_constant_entry(move key, is_lazy, move ce_out, ce_marks, ce_has, move ce_ops)
+                    e.finish_constant_entry(app, move key, is_lazy, move ce_out, ce_marks, ce_has, move ce_ops)
                 }
             }
             if created && e.constants.has_hashes {
@@ -1425,7 +1457,7 @@ priv fn Emitter.shaped_map(
                 e.output.push_i64(key_hashes[i].to_i64())
             }
             e.output.push_str("])")
-            e.finish_constant_entry(move shape, any_lazy, move ce_out, ce_marks, ce_has, move ce_ops)
+            e.finish_constant_entry(app, move shape, any_lazy, move ce_out, ce_marks, ce_has, move ce_ops)
         }
     }
     let vals: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(n)
@@ -1462,7 +1494,7 @@ priv fn Emitter.shaped_set(
             e.output.push_byte('(')
             e.emit_parts(prog, manifest, app, members.view_of())
             e.output.push_byte(')')
-            e.finish_constant_entry(move shape, false, move ce_out, ce_marks, ce_has, move ce_ops)
+            e.finish_constant_entry(app, move shape, false, move ce_out, ce_marks, ce_has, move ce_ops)
         }
     }
     e.shaped_site(prog, manifest, app, shared, fns, "setFromShape", number, items[first..items.len()])

@@ -3113,6 +3113,14 @@ pub struct SliceEmitOpts {
     pub count_lkeys: bool
 }
 
+// A common global named 'a' shifts every local in the scopes that read it.
+// Leave the first few names for parameters and locals so repeated code in
+// different functions compresses alike, even when its free variables differ.
+pub fn exclude_slice_global(rt: TerseRuntime, excluded: Set<str>, nested: bool, name: str) -> bool {
+    (name.len() == 1 && name.byte(0) >= 'a' && name.byte(0) <= 'h')
+        || excluded.contains(name) || (nested && (rt.keeps_name(name) || rt.is_global(name)))
+}
+
 pub fn terse_program_slices(
     rt: TerseRuntime
     manifest: light_cljs.runtime_manifest.RuntimeManifest
@@ -3342,7 +3350,7 @@ pub fn terse_program_slices(
         })
         global_names = constrained_short_names_stats(
             non_top_stats
-            { nm: str => excluded.contains(nm) || (use_nested && (rt.keeps_name(nm) || rt.is_global(nm))) }
+            { nm: str => exclude_slice_global(rt, excluded, use_nested, nm) }
             avoid
             { _ => .None }
         )
@@ -3365,7 +3373,7 @@ pub fn terse_program_slices(
             order.view_of()
             top_avoided
             mut cands
-            { nm: str => excluded.contains(nm) || (use_nested && (rt.keeps_name(nm) || rt.is_global(nm))) }
+            { nm: str => exclude_slice_global(rt, excluded, use_nested, nm) }
             { idx => match avoid.get_view(top_words[idx]) { .Some(st) => st.len() > 0, .None => false } }
             { idx, nm => match avoid.get_view(top_words[idx]) { .Some(st) => st.contains(nm), .None => false } }
             { idx => top_stats[idx] }
@@ -3376,7 +3384,7 @@ pub fn terse_program_slices(
     } else {
         global_names = constrained_short_names_stats(
             gstats
-            { nm: str => excluded.contains(nm) || (use_nested && (rt.keeps_name(nm) || rt.is_global(nm))) }
+            { nm: str => exclude_slice_global(rt, excluded, use_nested, nm) }
             avoid
             { _ => .None }
         )

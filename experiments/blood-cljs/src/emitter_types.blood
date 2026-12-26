@@ -619,11 +619,21 @@ pub enum NamedConstantMap {
     }
 }
 
+@derive(Copy)
+pub struct LazyLiteral {
+    pub number: u64
+    pub start: u64
+    pub value: u64
+    pub end: u64
+}
+
 pub struct ConstantTable {
     pub declarations: std.bytes.Bytes
     pub numbers: Map<ConstantKey, u64>
     pub named: NamedConstantMap
     pub is_lazy: Vec<bool>
+    pub lazy_reads: Map<u64, u64>
+    pub lazy_literals: Vec<LazyLiteral>
     pub composites: u64
     pub functions: u64
     pub owned_classes: Vec<ConstantClass>
