@@ -49,15 +49,15 @@ struct MultiCandidate {
 }
 
 pub struct TypeAnalysis {
-    pub live: Vec<bool>
+    pub live: light_cljs.bitset.BitSet
     pub instantiated: Vec<bool>
     pub read: Vec<bool>
     pub dispatched: Vec<bool>
-    pub kept_slots: Vec<u32>
+    pub kept_slots: Map<u32, u32>
     pub kept_vecs: Vec<Vec<bool>>
     pub direct: Map<light_cljs.ir.ExprId, str>
-    pub quiet: Vec<bool>
-    pub discarded: Vec<bool>
+    pub quiet: Set<u32>
+    pub discarded: light_cljs.bitset.BitSet
     pub basis: bool
     pub statics: Option<light_cljs.ir.ExprId>
     pub member_units: Vec<UnitSite>
@@ -81,17 +81,17 @@ struct Walker {
     slots: Map<str, Vec<SlotTarget>>
     slot_lengths: Vec<u64>
     replaced_core_names: Vec<str>
-    live: Vec<bool>
+    live: light_cljs.bitset.BitSet
     instantiated: Vec<bool>
     read: Vec<bool>
     called: Vec<bool>
     dispatched: Vec<bool>
     observed: Vec<bool>
-    kept_slots: Vec<u32>
+    kept_slots: Map<u32, u32>
     kept_vecs: Vec<Vec<bool>>
     direct: Map<light_cljs.ir.ExprId, str>
-    quiet: Vec<bool>
-    discarded: Vec<bool>
+    quiet: Set<u32>
+    discarded: light_cljs.bitset.BitSet
     pending: Vec<light_cljs.ir.ExprId>
     on_instance: Vec<Vec<RtaEntry>>
     on_called: Vec<Vec<RtaEntry>>
@@ -267,6 +267,35 @@ priv fn str_contains_dollar(s: str) -> bool {
     } else { false }
 }
 
+priv fn walker_has_dollar(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) -> bool {
+    match kind {
+        .Property { property: name, .. }
+        | .MethodCall { method: name, .. }
+        | .QualifiedMethod { method: .Some(name), .. } => str_contains_dollar(name)
+        .JsGlobal(global) => {
+            let path = prog.js_globals[global.index].path
+            for i in 0..path.len() {
+                if str_contains_dollar(path[i]) { return true }
+            }
+            false
+        }
+        .JsTemplate { segments, .. } => {
+            for i in 0..segments.len() {
+                if str_contains_dollar(segments[i]) { return true }
+            }
+            false
+        }
+        .String(sid) => {
+            let units = prog.strings[sid.index]
+            for i in 0..units.len() {
+                if units[i] == 36u16 { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn texts_with_dollar_collect(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind, mut out: Vec<str>) {
     match kind {
         .Property { property: name, .. }
@@ -299,16 +328,16 @@ priv fn texts_with_dollar_collect(prog: light_cljs.ir.Program, kind: light_cljs.
 }
 
 priv fn walker_ensure_kept(mut w: Walker, owner: light_cljs.ir.ExprId, len: u64) -> u64 {
-    let slot = w.kept_slots[owner.index]
-    if slot == 0xFFFFFFFFu32 {
+    let key = owner.index.to_u32()
+    if w.kept_slots.get_cloned(key) is .Some(slot) {
+        slot.to_u64()
+    } else {
         let next = w.kept_vecs.len().to_u32()
         let flags: Vec<bool> = Vec.with_capacity(len)
         for _ in 0..len { flags.push(false) }
         w.kept_vecs.push(move flags)
-        w.kept_slots[owner.index] = next
+        w.kept_slots.insert(key, next)
         next.to_u64()
-    } else {
-        slot.to_u64()
     }
 }
 
@@ -316,7 +345,7 @@ priv fn walker_activate(prog: light_cljs.ir.Program, mut w: Walker, entry: RtaEn
     let (methods, quiet_target): ([light_cljs.ir.DispatchMethod], Option<light_cljs.ir.ExprId>) = match prog.exprs[entry.owner.index].kind {
         .DefType { methods, .. } | .Reify { methods, .. } => (methods, .None)
         .ExtendType { target, methods, .. } => {
-            let qt: Option<light_cljs.ir.ExprId> = if w.quiet[entry.owner.index] { .Some(target) } else { .None }
+            let qt: Option<light_cljs.ir.ExprId> = if w.quiet.contains(entry.owner.index.to_u32()) { .Some(target) } else { .None }
             (methods, qt)
         }
         _ => return
@@ -325,7 +354,7 @@ priv fn walker_activate(prog: light_cljs.ir.Program, mut w: Walker, entry: RtaEn
     if !w.kept_vecs[slot][entry.index] {
         w.kept_vecs[slot][entry.index] = true
         if quiet_target is .Some(target) {
-            if !w.live[target.index] {
+            if !w.live.contains(target.index) {
                 w.pending.push(target)
             }
         }
@@ -463,12 +492,7 @@ priv fn prefixes_bytes_check(m: Map<str, Vec<SlotTarget>>, bs: [u8]) -> bool {
 }
 
 priv fn walker_named_slots(prog: light_cljs.ir.Program, mut w: Walker, kind: light_cljs.ir.ExprKind) {
-    if w.slots.len() == 0 { return }
-    match kind {
-        .Property { .. } | .MethodCall { .. } | .QualifiedMethod { .. }
-        | .JsGlobal(_) | .JsTemplate { .. } | .String(_) => ()
-        _ => return
-    }
+    if w.slots.len() == 0 || !walker_has_dollar(prog, kind) { return }
     let texts: Vec<str> = []
     texts_with_dollar_collect(prog, kind, mut texts)
     if texts.len() == 0 { return }
@@ -609,7 +633,7 @@ priv fn walker_visit(
 ) {
     let kind = prog.exprs[id.index].kind
     if kind is .Global(global) {
-        w.live[id.index] = true
+        let _ = w.live.set(id.index)
         walker_read_global_ctx(prog, mut w, global, false)
         return
     }
@@ -620,10 +644,9 @@ priv fn walker_visit(
             return
         }
     }
-    if w.live[id.index] {
+    if w.live.set(id.index) {
         return
     }
-    w.live[id.index] = true
     match kind {
         .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
         | .Local(_) | .JsArguments => return
@@ -648,7 +671,7 @@ priv fn walker_visit(
             let lv = layout.view()
             if lv.body is .Some(b) { w.pending.push(b) }
             if lv.masks is .Some(m) { w.pending.push(m) }
-            if !w.discarded[id.index] {
+            if !w.discarded.contains(id.index) {
                 walker_read_global_ctx(prog, mut w, global, false)
             }
             walker_entries(prog, mut w, id, methods, .Some(global), true)
@@ -658,7 +681,7 @@ priv fn walker_visit(
             walker_entries(prog, mut w, id, methods, .None, true)
         }
         .ExtendType { instance, return_target, target, methods } => {
-            let all = !w.discarded[id.index] && !return_target
+            let all = !w.discarded.contains(id.index) && !return_target
             let program_type: Option<light_cljs.ir.GlobalId> = if !instance {
                 match prog.exprs[target.index].kind {
                     .Global(g) => match w.type_of[g.index] {
@@ -675,16 +698,16 @@ priv fn walker_visit(
             match program_type {
                 .Some(g) => {
                     if !all && quiet_extension(prog, inf, id, g) {
-                        w.live[target.index] = true
-                        w.quiet[id.index] = true
+                        let _ = w.live.set(target.index)
+                        let _ = w.quiet.insert(id.index.to_u32())
                     } else {
-                        w.live[target.index] = true
+                        let _ = w.live.set(target.index)
                         walker_read_global_ctx(prog, mut w, g, true)
                     }
                 }
                 .None => {
                     let q = !all && !instance && quiet_target(prog, w.replaced_core_names, target)
-                    w.quiet[id.index] = q
+                    if q { let _ = w.quiet.insert(id.index.to_u32()) }
                     if !q {
                         w.pending.push(target)
                     }
@@ -704,7 +727,7 @@ priv fn walker_visit(
                 .Global(g) => match w.type_of[g.index] {
                     .Some(t) => {
                         if t.index == g.index {
-                            w.live[class.index] = true
+                            let _ = w.live.set(class.index)
                             walker_read_global_ctx(prog, mut w, g, true)
                         } else {
                             w.pending.push(class)
@@ -919,7 +942,7 @@ priv fn check_segment_words(
 priv fn rta_post_scan_range(
     prog: light_cljs.ir.Program,
     facts: light_cljs.program_facts.ProgramFacts,
-    live: [bool],
+    live: light_cljs.bitset.BitSet,
     has_records: bool,
     has_loadable: bool,
     has_multifn: bool,
@@ -965,7 +988,7 @@ priv fn rta_post_scan_range(
                 }
             }
         }
-        if !live[idx] { continue }
+        if !live.contains(idx) { continue }
         let site = light_cljs.ir.ExprId { index: idx }
         match kind {
             .CoreFn(op) => {
@@ -993,7 +1016,7 @@ priv fn rta_post_scan_range(
                 }
             }
             .Call { callee, args } => {
-                if args.len() == 2 && live[callee.index] {
+                if args.len() == 2 && live.contains(callee.index) {
                     match prog.exprs[callee.index].kind {
                         .CoreFn(.Filter) => direct2_filter += 1
                         .CoreFn(.Remove) => direct2_remove += 1
@@ -1021,7 +1044,7 @@ priv fn rta_post_scan_range(
             }
             .ExtendType { target, methods, .. } => {
                 if has_multifn && multi_direct_site.is_none() {
-                    let core_tgt = prog.exprs[target.index].kind is .CoreFn(_) && live[target.index]
+                    let core_tgt = prog.exprs[target.index].kind is .CoreFn(_) && live.contains(target.index)
                     if core_tgt || has_own_multi_methods(methods) {
                         multi_direct_site = .Some(site)
                     }
@@ -1141,7 +1164,7 @@ priv fn rta_init_tables_with_slots(
     Map<str, Vec<SlotTarget>>,
     Vec<u64>,
     Vec<light_cljs.ir.GlobalId>,
-    Vec<bool>
+    light_cljs.bitset.BitSet
 ) needs { std.tasks.Tasks } {
     let g_len = prog.globals.len()
     let e_len = prog.exprs.len()
@@ -1152,7 +1175,7 @@ priv fn rta_init_tables_with_slots(
     let type_of: Vec<Option<light_cljs.ir.GlobalId>> = std.Vec.filled(g_len, .None)
     let slots_map: Map<str, Vec<SlotTarget>> = Map.new()
     let raw_types: Vec<light_cljs.ir.GlobalId> = []
-    let discarded = std.Vec.filled(e_len, false)
+    let discarded = light_cljs.bitset.BitSet.new(e_len)
     let discarded_dos: Vec<light_cljs.ir.ExprId> = []
 
     if slots.count > 1 && e_len >= 8192 {
@@ -1213,7 +1236,7 @@ priv fn rta_init_tables_with_slots(
             let dis = init_parts[sidx].2
             for di in 0..dis.len() {
                 let idx = dis[di].to_u64()
-                discarded[idx] = true
+                let _ = discarded.set(idx)
                 discarded_dos.push(light_cljs.ir.ExprId { index: idx })
             }
         }
@@ -1264,7 +1287,7 @@ priv fn rta_init_tables_with_slots(
                 .Do(items) => {
                     if items.len() > 1 {
                         for ii in 0..(items.len() - 1) {
-                            discarded[items[ii].index] = true
+                            let _ = discarded.set(items[ii].index)
                             discarded_dos.push(items[ii])
                         }
                     }
@@ -1290,8 +1313,7 @@ priv fn rta_init_tables_with_slots(
         if prog.exprs[id.index].kind is .Do(items) {
             if items.len() > 0 {
                 let last = items[items.len() - 1]
-                if !discarded[last.index] {
-                    discarded[last.index] = true
+                if !discarded.set(last.index) {
                     discarded_dos.push(last)
                 }
             }
@@ -1362,7 +1384,7 @@ priv fn rta_post_analyze_with_slots(
             let en = st + chunk
             if en > e_len { en = e_len }
             rta_post_scan_range(
-                prog, facts, walker.live.view_of(),
+                prog, facts, walker.live,
                 walker.has_records, walker.has_loadable, walker.has_multifn,
                 rec_slots.view_of(), markers.view_of(),
                 rec_units.len(), decl_len, load_units.len(), st, en
@@ -1370,7 +1392,7 @@ priv fn rta_post_analyze_with_slots(
         }
     } else {
         [rta_post_scan_range(
-            prog, facts, walker.live.view_of(),
+            prog, facts, walker.live,
             walker.has_records, walker.has_loadable, walker.has_multifn,
             rec_slots.view_of(), markers.view_of(),
             rec_units.len(), decl_len, load_units.len(), 0, e_len
@@ -1449,7 +1471,7 @@ priv fn rta_post_analyze_with_slots(
                     }
                 }
                 .Call { callee, .. } => {
-                    if walker.live[id.index]
+                    if walker.live.contains(id.index)
                         && prog.exprs[callee.index].kind is .CoreFn(.AddMethod)
                         && !facts.replaced(.AddMethod)
                     {
@@ -1528,9 +1550,9 @@ pub fn analyze_with_slots(
 
     let m_len = method_ids.len()
     let p_len = protocol_ids.len()
-    let live = std.Vec.filled(e_len, false)
-    let quiet = std.Vec.filled(e_len, false)
-    let kept_slots = std.Vec.filled(e_len, 0xFFFFFFFFu32)
+    let live = light_cljs.bitset.BitSet.new(e_len)
+    let quiet: Set<u32> = Set.new()
+    let kept_slots: Map<u32, u32> = Map.new()
     let instantiated = std.Vec.filled(g_len, false)
     let read = std.Vec.filled(g_len, false)
     let on_instance: Vec<Vec<RtaEntry>> = std.Vec.filled(g_len, [])
@@ -1582,9 +1604,113 @@ pub fn analyze_with_slots(
         walker_read_global_ctx(prog, mut walker, exports[i], false)
     }
     let children_buf: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
+    let has_slots = walker.slots.len() > 0
+    if slots.count > 1 && e_len >= 8192 && walker.pending.len() == 1 {
+        let root_id = walker.pending.pop() catch { std.NotFound { .. } => prog.root }
+        let sp_stack: Vec<light_cljs.ir.ExprId> = [root_id]
+        while sp_stack.len() > 0 {
+            let sid = sp_stack.pop() catch { std.NotFound { .. } => break }
+            if prog.exprs[sid.index].kind is .Do(items) {
+                if !walker.live.set(sid.index) {
+                    let ii = items.len()
+                    while ii > 0 {
+                        ii -= 1
+                        sp_stack.push(items[ii])
+                    }
+                }
+            } else {
+                walker.pending.push(sid)
+            }
+        }
+    }
     while walker.pending.len() > 0 {
-        let id = walker.pending.pop() catch { std.NotFound { .. } => break }
-        walker_visit(prog, inf, candidates, mut walker, id, mut children_buf)
+        if slots.count > 1 && e_len >= 8192 && walker.pending.len() >= 128 {
+            let wave = std.mem.replace(mut walker.pending, [])
+            let num_s = light_cljs.scheduler.slice_count(slots, wave.len(), 64, slots.count)
+            let chunk = (wave.len() + num_s - 1) / num_s
+            let actual = (wave.len() + chunk - 1) / chunk
+            let w_outs = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+                let st = sidx * chunk
+                let en = st + chunk
+                if en > wave.len() { en = wave.len() }
+                let local_live = light_cljs.bitset.PagedBitSet.new(e_len)
+                let local_read_g = light_cljs.bitset.BitSet.new(g_len)
+                let local_read_globals: Vec<u32> = []
+                let deferred: Vec<u32> = []
+                let work: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(en - st + 32)
+                let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
+                for wi in st..en { work.push(wave[wi]) }
+                while work.len() > 0 {
+                    let id = work.pop() catch { std.NotFound { .. } => break }
+                    let idx = id.index
+                    if walker.live.contains(idx) || local_live.contains(idx) { continue }
+                    let kind = prog.exprs[idx].kind
+                    if kind is .Global(g) {
+                        let _ = local_live.set(idx)
+                        if !walker.read[g.index] && !local_read_g.set(g.index) {
+                            local_read_globals.push(g.index.to_u32())
+                        }
+                        continue
+                    }
+                    let must_defer = match kind {
+                        .DefType { .. } | .Reify { .. } | .ExtendType { .. }
+                        | .InstanceOf { .. } | .ProtocolPredicate { .. } | .LoadableType => true
+                        .CoreFn(c) => c == .MultiFn
+                        .Def { .. } => idx < candidates.len() && candidates[idx]
+                        .Call { callee, .. } => match prog.exprs[callee.index].kind {
+                            .Global(g) => walker.method_of[g.index].is_some()
+                            _ => false
+                        }
+                        _ => false
+                    }
+                    if must_defer || (has_slots && walker_has_dollar(prog, kind)) {
+                        deferred.push(idx.to_u32())
+                        continue
+                    }
+                    let _ = local_live.set(idx)
+                    match kind {
+                        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                        | .Local(_) | .JsArguments | .CoreFn(_) | .DefProtocol { .. } => continue
+                        _ => ()
+                    }
+                    kids.clear()
+                    light_cljs.program_fragment.push_children_fast(kind, mut kids)
+                    for ki in 0..kids.len() {
+                        let cid = kids[ki]
+                        if !walker.live.contains(cid.index) && !local_live.contains(cid.index) {
+                            work.push(cid)
+                        }
+                    }
+                }
+                (move local_live, move deferred, move local_read_globals)
+            }
+            let live_parts: Vec<light_cljs.bitset.PagedBitSet> = Vec.with_capacity(w_outs.len())
+            for wo in mut w_outs {
+                live_parts.push(std.mem.replace(mut wo.0, light_cljs.bitset.PagedBitSet.empty()))
+            }
+            light_cljs.bitset.union_paged_bitsets(mut walker.live, live_parts.view_of())
+            for wi in 0..w_outs.len() {
+                let rgs = w_outs[wi].2
+                for ri in 0..rgs.len() {
+                    let g = light_cljs.ir.GlobalId { index: rgs[ri].to_u64() }
+                    if !walker.read[g.index] {
+                        walker_read_global_ctx(prog, mut walker, g, false)
+                    }
+                }
+                let df = w_outs[wi].1
+                for di in 0..df.len() {
+                    walker_visit(prog, inf, candidates, mut walker, light_cljs.ir.ExprId { index: df[di].to_u64() }, mut children_buf)
+                }
+            }
+        } else if slots.count > 1 && e_len >= 8192 {
+            let layer = std.mem.replace(mut walker.pending, [])
+            for li in 0..layer.len() {
+                walker_visit(prog, inf, candidates, mut walker, layer[li], mut children_buf)
+            }
+        } else {
+            let id = walker.pending.pop() catch { std.NotFound { .. } => break }
+            walker_visit(prog, inf, candidates, mut walker, id, mut children_buf)
+        }
     }
 
     rta_post_analyze_with_slots(prog, inf, move walker, slots)
@@ -1636,6 +1762,19 @@ pub fn TypeAnalysis.take_protocol_declarations(mut ta: TypeAnalysis) -> Vec<Unit
 
 pub fn TypeAnalysis.take_loadable_members(mut ta: TypeAnalysis) -> Vec<UnitSite> {
     std.mem.replace(mut ta.loadable_members, [])
+}
+
+pub fn TypeAnalysis.take_live(mut ta: TypeAnalysis) -> light_cljs.bitset.BitSet {
+    std.mem.replace(mut ta.live, light_cljs.bitset.BitSet.new(0))
+}
+
+pub fn TypeAnalysis.drop_with_slots(move ta: TypeAnalysis, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
+    if slots.count > 1 && ta.kept_vecs.len() >= 16 {
+        let chunk = light_cljs.scheduler.uniform_chunk_size(slots, ta.kept_vecs.len(), 4)
+        std.tasks.par_for_chunks_mut(mut ta.kept_vecs.items.slice_mut(0, ta.kept_vecs.len()), chunk) { _, mut ch =>
+            for elem in mut ch { elem = [] }
+        }
+    }
 }
 
 pub fn TypeAnalysis.direct_calls_len(ta: TypeAnalysis) -> u64 { ta.direct.len() }
@@ -1738,6 +1877,198 @@ priv fn unbind_multimethod_tables(mut prog: light_cljs.ir.Program, live: [bool])
     }
 }
 
+pub fn TypeAnalysis.apply_with_slots(
+    ta: TypeAnalysis,
+    mut prog: light_cljs.ir.Program,
+    mut retained: Vec<bool>,
+    candidates: [bool],
+    slots: light_cljs.scheduler.Slots
+) -> Rewrite needs { std.tasks.Tasks } {
+    let e_len = prog.exprs.len()
+    if slots.count <= 1 || e_len < 8192 {
+        return ta.apply(mut prog, mut retained, candidates)
+    }
+    let removed_definitions: u64 = 0
+    let uninstantiated_types: u64 = 0
+    let dropped_methods: u64 = 0
+    let devirtualized_calls = ta.direct.len()
+
+    let g_len = prog.globals.len()
+    let keep: Vec<bool> = Vec.with_capacity(g_len)
+    for g in 0..g_len {
+        keep.push(if g < ta.read.len() { ta.read[g] } else { false })
+    }
+    let do_name_multi = ta.names
+    let do_unbind_multi = ta.tables.is_none()
+
+    let num_s = light_cljs.scheduler.slice_count(slots, e_len, 4096, slots.count)
+    let chunk = (e_len + num_s - 1) / num_s
+    let actual = (e_len + chunk - 1) / chunk
+    let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > e_len { en = e_len }
+        let dead_cands: Vec<u32> = []
+        let live_defs: Vec<u32> = []
+        let special: Vec<u32> = []
+        for idx in st..en {
+            let is_cand = if idx < candidates.len() { candidates[idx] } else { false }
+            if is_cand && !ta.live.contains(idx) {
+                if !(prog.exprs[idx].kind is .Nil) { dead_cands.push(idx.to_u32()) }
+                continue
+            }
+            if !ta.live.contains(idx) { continue }
+            match prog.exprs[idx].kind {
+                .Def { global, .. } => live_defs.push(global.index.to_u32())
+                .Construct { callee, .. } => {
+                    if (do_name_multi || do_unbind_multi) && prog.exprs[callee.index].kind is .CoreFn(.MultiFn) {
+                        special.push(idx.to_u32())
+                    }
+                }
+                .DefType { .. } | .Reify { .. } | .ExtendType { .. } | .DefProtocol { .. } => {
+                    special.push(idx.to_u32())
+                }
+                _ => ()
+            }
+        }
+        (move dead_cands, move live_defs, move special)
+    }
+
+    let multi_names: Vec<light_cljs.ir.ExprId> = []
+    let multi_unread: Vec<light_cljs.ir.ExprId> = []
+    for sidx in 0..parts.len() {
+        let dcs = parts[sidx].0
+        for i in 0..dcs.len() {
+            prog.exprs[dcs[i].to_u64()].kind = .Nil
+            removed_definitions += 1
+        }
+        let lds = parts[sidx].1
+        for i in 0..lds.len() { keep[lds[i].to_u64()] = true }
+        let sps = parts[sidx].2
+        for i in 0..sps.len() {
+            let idx = sps[i].to_u64()
+            let discard = ta.discarded.contains(idx)
+            match prog.exprs[idx].kind {
+                .Construct { callee, args } => {
+                    if (do_name_multi || do_unbind_multi) && prog.exprs[callee.index].kind is .CoreFn(.MultiFn) {
+                        if do_name_multi && args.len() > 0 { multi_names.push(args[0]) }
+                        if do_unbind_multi && args.len() == 8 {
+                            for ai in 3..8 { multi_unread.push(args[ai]) }
+                        }
+                    }
+                }
+                .DefType { .. } => {
+                    let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
+                    let .DefType { record, global, methods, layout } = prev else { continue }
+                    let lv = layout.view()
+                    let ctor = lv.constructor
+                    let body = lv.body
+                    let masks = lv.masks
+                    let map_ctor = lv.map_constructor
+                    let fields: Vec<str> = Vec.with_capacity(lv.fields.len())
+                    for fi in 0..lv.fields.len() { fields.push(lv.fields[fi].clone()) }
+                    let mutable = lv.mutable
+                    let next_record = record
+                    let next_ctor = ctor
+                    let next_map_ctor = map_ctor
+                    let next_methods: Vec<light_cljs.ir.DispatchMethod> = []
+                    if ctor.is_some() && !ta.instantiated[global.index] {
+                        uninstantiated_types += 1
+                        dropped_methods += methods.len()
+                        if !ta.read[global.index] && discard && body.is_none() && masks.is_none() { continue }
+                        next_record = false
+                        next_ctor = .None
+                        next_map_ctor = .None
+                    } else {
+                        let (rm, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
+                            retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                        } else {
+                            let empty_k: [bool; 0] = []
+                            retain_dispatch_methods(mut methods, empty_k)
+                        }
+                        next_methods = move rm
+                        dropped_methods += dropped
+                        if next_map_ctor is .Some(f) {
+                            if !ta.read[f.index] { next_map_ctor = .None }
+                        }
+                    }
+                    keep[global.index] = true
+                    let next_layout = Box.new(light_cljs.ir.TypeLayout {
+                        constructor: next_ctor, body, masks, map_constructor: next_map_ctor, fields, mutable
+                    })
+                    prog.exprs[idx].kind = .DefType {
+                        record: next_record, global, methods: move next_methods, layout: move next_layout
+                    }
+                }
+                .Reify { .. } => {
+                    let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
+                    let .Reify { metadata, captures, methods } = prev else { continue }
+                    let (next_methods, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
+                        retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                    } else {
+                        let empty_k: [bool; 0] = []
+                        retain_dispatch_methods(mut methods, empty_k)
+                    }
+                    dropped_methods += dropped
+                    prog.exprs[idx].kind = .Reify { metadata, captures: move captures, methods: move next_methods }
+                }
+                .ExtendType { .. } => {
+                    let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
+                    let .ExtendType { instance, return_target, target, methods } = prev else { continue }
+                    let (next_methods, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
+                        retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
+                    } else {
+                        let empty_k: [bool; 0] = []
+                        retain_dispatch_methods(mut methods, empty_k)
+                    }
+                    dropped_methods += dropped
+                    if next_methods.len() == 0 && discard && ta.quiet.contains(idx.to_u32()) {
+                        prog.exprs[idx].kind = .Nil
+                    } else {
+                        prog.exprs[idx].kind = .ExtendType { instance, return_target, target, methods: move next_methods }
+                    }
+                }
+                .DefProtocol { .. } => {
+                    let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
+                    let .DefProtocol { global, methods, via_metadata } = prev else { continue }
+                    let next_methods = retain_protocol_methods(mut methods, ta.dispatched)
+                    for mi in 0..next_methods.len() { keep[next_methods[mi].global.index] = true }
+                    let unread = !ta.read[global.index]
+                    if unread && next_methods.len() == 0 && discard {
+                        prog.exprs[idx].kind = .Nil
+                    } else {
+                        prog.exprs[idx].kind = .DefProtocol { global, methods: move next_methods, via_metadata }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let r_len = if retained.len() < g_len { retained.len() } else { g_len }
+    for g in 0..r_len { retained[g] = keep[g] }
+    for ni in 0..multi_names.len() {
+        let name_id = multi_names[ni]
+        let sym_opt: Option<light_cljs.ir.NamedLiteralId> = match prog.exprs[name_id.index].kind {
+            .Symbol(s) => .Some(s)
+            _ => .None
+        }
+        let .Some(sid) = sym_opt else { continue }
+        let nl = prog.named_literals[sid.index]
+        let text: Vec<u16> = []
+        if nl.ns is .Some(ns) {
+            for j in 0..ns.len() { text.push(ns[j]) }
+            text.push(47u16)
+        }
+        for j in 0..nl.name.len() { text.push(nl.name[j]) }
+        let str_id = light_cljs.ir.StringId { index: prog.strings.len() }
+        prog.strings.push(move text)
+        prog.exprs[name_id.index].kind = .String(str_id)
+    }
+    for i in 0..multi_unread.len() { prog.exprs[multi_unread[i].index].kind = .Nil }
+    Rewrite { removed_definitions, uninstantiated_types, dropped_methods, devirtualized_calls }
+}
+
 pub fn TypeAnalysis.apply(
     ta: TypeAnalysis,
     mut prog: light_cljs.ir.Program,
@@ -1761,15 +2092,15 @@ pub fn TypeAnalysis.apply(
 
     for idx in 0..prog.exprs.len() {
         let is_cand = if idx < candidates.len() { candidates[idx] } else { false }
-        if is_cand && !ta.live[idx] {
+        if is_cand && !ta.live.contains(idx) {
             if !(prog.exprs[idx].kind is .Nil) {
                 prog.exprs[idx].kind = .Nil
                 removed_definitions += 1
             }
             continue
         }
-        if !ta.live[idx] { continue }
-        let discard = ta.discarded[idx]
+        if !ta.live.contains(idx) { continue }
+        let discard = ta.discarded.contains(idx)
         match prog.exprs[idx].kind {
             .Def { global, .. } => {
                 keep[global.index] = true
@@ -1809,8 +2140,7 @@ pub fn TypeAnalysis.apply(
                     next_ctor = .None
                     next_map_ctor = .None
                 } else {
-                    let slot = ta.kept_slots[idx]
-                    let (rm, dropped) = if slot != 0xFFFFFFFFu32 {
+                    let (rm, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
                         retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
                     } else {
                         let empty_k: [bool; 0] = []
@@ -1843,8 +2173,7 @@ pub fn TypeAnalysis.apply(
             .Reify { .. } => {
                 let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
                 let .Reify { metadata, captures, methods } = prev else { continue }
-                let slot = ta.kept_slots[idx]
-                let (next_methods, dropped) = if slot != 0xFFFFFFFFu32 {
+                let (next_methods, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
                     retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
                 } else {
                     let empty_k: [bool; 0] = []
@@ -1856,15 +2185,14 @@ pub fn TypeAnalysis.apply(
             .ExtendType { .. } => {
                 let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
                 let .ExtendType { instance, return_target, target, methods } = prev else { continue }
-                let slot = ta.kept_slots[idx]
-                let (next_methods, dropped) = if slot != 0xFFFFFFFFu32 {
+                let (next_methods, dropped) = if ta.kept_slots.get_cloned(idx.to_u32()) is .Some(slot) {
                     retain_dispatch_methods(mut methods, ta.kept_vecs[slot.to_u64()])
                 } else {
                     let empty_k: [bool; 0] = []
                     retain_dispatch_methods(mut methods, empty_k)
                 }
                 dropped_methods += dropped
-                if next_methods.len() == 0 && discard && ta.quiet[idx] {
+                if next_methods.len() == 0 && discard && ta.quiet.contains(idx.to_u32()) {
                     prog.exprs[idx].kind = .Nil
                 } else {
                     prog.exprs[idx].kind = .ExtendType { instance, return_target, target, methods: move next_methods }

@@ -956,7 +956,7 @@ priv fn count_reads(reads: [u32], target: u32) -> u64 {
 
 @inline(never)
 @overflow(wrap)
-priv fn inline_pre_measure_with_slots(
+priv fn inline_pre_measure_with_slots_dense(
     prog: light_cljs.ir.Program,
     shapes: light_cljs.call_shapes.CallShapes,
     facts: light_cljs.program_facts.ProgramFacts,
@@ -964,7 +964,7 @@ priv fn inline_pre_measure_with_slots(
     top: [light_cljs.ir.ExprId],
     scan: InlineScan,
     definitions: [Option<light_cljs.ir.ExprId>],
-    sites: Map<u32, u32>,
+    sites: [u32],
     slots: light_cljs.scheduler.Slots
 ) -> Map<u64, CachedBody> needs { std.tasks.Tasks } {
     let measured_bodies: Map<u64, CachedBody> = Map.new()
@@ -1017,7 +1017,7 @@ priv fn inline_pre_measure_with_slots(
             }
             let closed = shapes.closed(global)
             let func32 = direct.function.index.to_u32()
-            let call_count = (sites.get_cloned(func32) ?? 0).to_u64()
+            let call_count = sites[direct.function.index].to_u64()
             let single = closed && call_count == 1
             let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
             let key: u64 = (func32.to_u64() << 32) | direct.method
@@ -1034,11 +1034,6 @@ priv fn inline_pre_measure_with_slots(
             if seen_keys.insert(key) {
                 unique_bodies.push((key, light_cljs.ir.ExprId { index: body_u.to_u64() }, limit))
             }
-        }
-    }
-    if slots.count > 1 && pre_slices.len() >= 4 {
-        std.tasks.par_for_chunks_mut(mut pre_slices.items.slice_mut(0, pre_slices.len()), 1) { _, mut ch =>
-            for elem in mut ch { elem = [] }
         }
     }
     if unique_bodies.len() >= 16 {
@@ -1065,66 +1060,46 @@ priv fn inline_pre_measure_with_slots(
                 measured_bodies.insert(pair.0, CachedBody { version: 0, shared_ver: 0, body: move pair.1 })
             }
         }
-        if slots.count > 1 && m_parts.len() >= 4 {
-            std.tasks.par_for_chunks_mut(mut m_parts.items.slice_mut(0, m_parts.len()), 1) { _, mut ch =>
-                for elem in mut ch { elem = [] }
-            }
-        }
     }
     measured_bodies
 }
 
-/// Inline qualifying calls using precomputed `CallShapes` and `ProgramFacts`,
-/// running the read-only pre-scan across `slots` CPU work slots.
 @overflow(wrap)
-pub fn inline_with_facts_checked_with_slots(
+pub fn inline_with_facts_top_with_slots(
     mut prog: light_cljs.ir.Program,
     shapes: light_cljs.call_shapes.CallShapes,
     mut growth: u64,
     mut built: Vec<bool>,
     facts: light_cljs.program_facts.ProgramFacts,
     ops: [light_cljs.core_operations.Operation],
+    top: [light_cljs.ir.ExprId],
     slots: light_cljs.scheduler.Slots
 ) -> InlineResult needs { std.tasks.Tasks } {
     let count = prog.exprs.len()
-    let top: Vec<light_cljs.ir.ExprId> = []
-    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
-
     let scan = scan_inline_with_slots(prog, shapes, top, slots)
     let (definitions, fenced) = light_cljs.folding.sole_definitions_and_fenced_with_slots(prog, scan.reached, slots)
-
     if built.len() < count {
         built.reserve(count - built.len())
-        while built.len() < count {
-            built.push(false)
-        }
+        while built.len() < count { built.push(false) }
     }
-
-    let sites: Map<u32, u32> = Map.with_capacity(scan.direct_calls.len() / 2 + 16)
+    let sites = std.Vec.filled(count, 0u32)
     let fn_versions: Map<u32, u32> = Map.new()
     for i in 0..scan.direct_calls.len() {
         let cid = light_cljs.ir.ExprId { index: scan.direct_calls[i].id.to_u64() }
         if shapes.call(cid) is .Some(direct) {
-            let fk = direct.function.index.to_u32()
-            let prev = sites.get_cloned(fk) ?? 0
-            sites.insert(fk, prev + 1)
+            sites[direct.function.index] += 1
         }
     }
-
-    // Pre-filter eligible call sites and measure unique candidate bodies in parallel.
-    // Valid even when `scan.has_shared` is true because `prog` is immutable prior to the rewrite loop.
     let measured_bodies: Map<u64, CachedBody> = if slots.count > 1 && count >= 4096 && scan.direct_calls.len() >= 64 {
-        inline_pre_measure_with_slots(prog, shapes, facts, ops, top.view_of(), scan, definitions.view_of(), sites, slots)
+        inline_pre_measure_with_slots_dense(prog, shapes, facts, ops, top, scan, definitions.view_of(), sites.view_of(), slots)
     } else {
         Map.new()
     }
-
     let inlined: u64 = 0
     let invalidated_facts = false
     let shared_ver: u32 = 0
     let measure_pending: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(16)
     let measure_children: Vec<light_cljs.ir.ExprId> = []
-
     for ci in 0..scan.direct_calls.len() {
         let call_info = scan.direct_calls[ci]
         let call_id = light_cljs.ir.ExprId { index: call_info.id.to_u64() }
@@ -1146,27 +1121,17 @@ pub fn inline_with_facts_checked_with_slots(
         if prog.globals[global.index].boolean_tag { continue }
         let .Some(definition) = definitions[global.index] else { continue }
         let defined = scan.def_positions.get_cloned(definition.index.to_u32()) ?? light_cljs.folding.NOWHERE
-        if defined.to_u64() >= top.len()
-            || top[defined.to_u64()].index != definition.index
-            || call_info.top_index == light_cljs.folding.NOWHERE
-            || call_info.top_index < defined
-        {
-            continue
-        }
+        if defined.to_u64() >= top.len() || top[defined.to_u64()].index != definition.index || call_info.top_index == light_cljs.folding.NOWHERE || call_info.top_index < defined { continue }
         if call_info.top_index == defined {
             let inside = false
             let func = call_info.owner
             let target_fn = direct.function.index.to_u32()
             while func != NO_OWNER {
-                if func == target_fn {
-                    inside = true
-                    break
-                }
+                if func == target_fn { inside = true; break }
                 func = scan.fn_owners.get_cloned(func) ?? NO_OWNER
             }
             if !inside { continue }
         }
-
         let m_params: Vec<light_cljs.ir.LocalId> = []
         let m_rest: Option<light_cljs.ir.LocalId> = .None
         let m_body: light_cljs.ir.ExprId = light_cljs.ir.ExprId { index: 0 }
@@ -1178,59 +1143,33 @@ pub fn inline_with_facts_checked_with_slots(
                 let m = methods[direct.method]
                 m_params.reserve(m.params.len())
                 for pi in 0..m.params.len() { m_params.push(m.params[pi]) }
-                m_rest = m.rest
-                m_body = m.body
-                m_target = m.target
-                m_caps_len = m.captures.len()
-                m_async = m.asynchronous
+                m_rest = m.rest; m_body = m.body; m_target = m.target; m_caps_len = m.captures.len(); m_async = m.asynchronous
             }
             _ => continue
         }
         let fixed = m_params.len()
-        if m_async
-            || m_caps_len > 0
-            || prog.recur_targets[m_target.index].used
-            || (m_rest.is_none() && args.len() != fixed)
-            || args.len() < fixed
-        {
-            continue
-        }
-
+        if m_async || m_caps_len > 0 || prog.recur_targets[m_target.index].used || (m_rest.is_none() && args.len() != fixed) || args.len() < fixed { continue }
         let closed = shapes.closed(global)
         let func32 = direct.function.index.to_u32()
-        let call_count = (sites.get_cloned(func32) ?? 0).to_u64()
+        let call_count = sites[direct.function.index].to_u64()
         let single = closed && call_count == 1
         let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
-
         let key: u64 = (func32.to_u64() << 32) | direct.method
         let cur_ver = fn_versions.get_cloned(func32) ?? 0
         let accepted_inline = false
         let inlined_nodes: u64 = 0
         if single {
             let sbody = match measured_bodies.remove(key) {
-                .Some(cb) => {
-                    if cb.version == cur_ver && cb.shared_ver == shared_ver {
-                        move cb.body
-                    } else {
-                        measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
-                    }
-                }
+                .Some(cb) => if cb.version == cur_ver && cb.shared_ver == shared_ver { move cb.body } else { measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children) }
                 .None => measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
             }
             if sbody is .Some(body) {
                 inlined_nodes = body.nodes
-                accepted_inline = try_inline_with_body(
-                    mut prog, mut built, fenced, call_id, call_info, args.view_of(),
-                    m_params.view_of(), m_rest, m_body, fixed, single, closed, call_count, growth, body
-                )
+                accepted_inline = try_inline_with_body(mut prog, mut built, fenced, call_id, call_info, args.view_of(), m_params.view_of(), m_rest, m_body, fixed, single, closed, call_count, growth, body)
             }
         } else {
             let hit = false
-            if measured_bodies.get_view(key) is .Some(cb) {
-                if cb.version == cur_ver && cb.shared_ver == shared_ver {
-                    hit = true
-                }
-            }
+            if measured_bodies.get_view(key) is .Some(cb) { if cb.version == cur_ver && cb.shared_ver == shared_ver { hit = true } }
             if !hit {
                 let fresh_body = measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
                 measured_bodies.insert(key, CachedBody { version: cur_ver, shared_ver, body: move fresh_body })
@@ -1238,34 +1177,1224 @@ pub fn inline_with_facts_checked_with_slots(
             if measured_bodies.get_view(key) is .Some(cbv) {
                 if cbv.body is .Some(body) {
                     inlined_nodes = body.nodes
-                    accepted_inline = try_inline_with_body(
-                        mut prog, mut built, fenced, call_id, call_info, args.view_of(),
-                        m_params.view_of(), m_rest, m_body, fixed, single, closed, call_count, growth, body
-                    )
+                    accepted_inline = try_inline_with_body(mut prog, mut built, fenced, call_id, call_info, args.view_of(), m_params.view_of(), m_rest, m_body, fixed, single, closed, call_count, growth, body)
                 }
             }
         }
         if !accepted_inline { continue }
-
         let enclosing = call_info.owner
         while enclosing != NO_OWNER {
             let pv = fn_versions.get_cloned(enclosing) ?? 0
             fn_versions.insert(enclosing, pv + 1)
             enclosing = scan.fn_owners.get_cloned(enclosing) ?? NO_OWNER
         }
-        if scan.has_shared && scan.in_shared_subtree.contains(call_id.index) {
-            shared_ver += 1
-        }
-        if !single {
-            growth -= inlined_nodes
-        }
-        if scan.fact_sites.contains(call_id.index) {
-            invalidated_facts = true
-        }
+        if scan.has_shared && scan.in_shared_subtree.contains(call_id.index) { shared_ver += 1 }
+        if !single { growth -= inlined_nodes }
+        if scan.fact_sites.contains(call_id.index) { invalidated_facts = true }
         inlined += 1
     }
-
     InlineResult { inlined, invalidated_facts }
+}
+
+pub struct InlineScratch {
+    pub fn_owners: Vec<u32>
+    pub fn_owners_touched: Vec<u32>
+    pub sites: Vec<u32>
+    pub sites_touched: Vec<u32>
+    pub call_slots: Vec<u32>
+    pub call_slots_touched: Vec<u32>
+    pub parent_buf: Vec<u32>
+    pub global_reached: light_cljs.bitset.BitSet
+    pub top_bs: light_cljs.bitset.BitSet
+    pub spine_seen: light_cljs.bitset.BitSet
+    pub assigned: light_cljs.bitset.BitSet
+    pub fenced: light_cljs.bitset.BitSet
+    pub fact_sites: light_cljs.bitset.BitSet
+    pub def_disc: light_cljs.bitset.BitSet
+    slices: Vec<FusedInlineSlice>
+    definitions_count: Vec<u32>
+    definition_expr: Vec<Option<light_cljs.ir.ExprId>>
+    def_pos_by_global: Vec<u32>
+    fixed: Vec<bool>
+    escaped: Vec<bool>
+    local_escapes: Vec<bool>
+    object_captures: Vec<bool>
+}
+
+pub fn InlineScratch.new() -> InlineScratch {
+    InlineScratch {
+        fn_owners: [],
+        fn_owners_touched: [],
+        sites: [],
+        sites_touched: [],
+        call_slots: [],
+        call_slots_touched: [],
+        parent_buf: [],
+        global_reached: light_cljs.bitset.BitSet.new(0),
+        top_bs: light_cljs.bitset.BitSet.new(0),
+        spine_seen: light_cljs.bitset.BitSet.new(0),
+        assigned: light_cljs.bitset.BitSet.new(0),
+        fenced: light_cljs.bitset.BitSet.new(0),
+        fact_sites: light_cljs.bitset.BitSet.new(0),
+        def_disc: light_cljs.bitset.BitSet.new(0),
+        slices: [],
+        definitions_count: [],
+        definition_expr: [],
+        def_pos_by_global: [],
+        fixed: [],
+        escaped: [],
+        local_escapes: [],
+        object_captures: []
+    }
+}
+
+priv fn reset_u32_buf_par(mut v: Vec<u32>, n: u64, fill: u32, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
+    if v.is_empty() {
+        let cap = n + n / 4 + 4096
+        v = std.Vec.filled(cap, 0u32)
+        v.truncate(n)
+        if fill == 0u32 { return }
+    } else if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(fill) }
+    } else if v.len() > n {
+        v.truncate(n)
+    }
+    if slots.count > 1 && n >= 131072 {
+        let pchunk = light_cljs.scheduler.uniform_chunk_size(slots, n, 32768)
+        std.tasks.par_for_chunks_mut(mut v.items.slice_mut(0, n), pchunk) { _, mut ch =>
+            for elem in mut ch { elem = fill }
+        }
+    } else {
+        for i in 0..n { v[i] = fill }
+    }
+}
+
+priv fn reset_sparse_u32_buf(mut v: Vec<u32>, mut touched: Vec<u32>, n: u64, fill: u32, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
+    if v.is_empty() {
+        touched.clear()
+        let cap = n + n / 4 + 4096
+        v = std.Vec.filled(cap, 0u32)
+        v.truncate(n)
+        if fill != 0u32 {
+            if slots.count > 1 && n >= 131072 {
+                let pchunk = light_cljs.scheduler.uniform_chunk_size(slots, n, 32768)
+                std.tasks.par_for_chunks_mut(mut v.items.slice_mut(0, n), pchunk) { _, mut ch =>
+                    for elem in mut ch { elem = fill }
+                }
+            } else {
+                for i in 0..n { v[i] = fill }
+            }
+        }
+        return
+    }
+    if touched.len() * 4 >= n {
+        touched.clear()
+        reset_u32_buf_par(mut v, n, fill, slots)
+        return
+    }
+    clear_touched_u32(mut v, mut touched, fill)
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(fill) }
+    } else if v.len() > n {
+        v.truncate(n)
+    }
+}
+
+priv fn ensure_filled_u32_par(mut v: Vec<u32>, n: u64, fill: u32, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
+    let old = v.len()
+    if old < n {
+        if slots.count > 1 && n - old >= 65536 {
+            v = std.Vec.filled(n, 0u32)
+            let pchunk = light_cljs.scheduler.uniform_chunk_size(slots, n, 16384)
+            std.tasks.par_for_chunks_mut(mut v.items.slice_mut(0, n), pchunk) { _, mut ch =>
+                for elem in mut ch { elem = fill }
+            }
+        } else {
+            v.reserve(n - old)
+            while v.len() < n { v.push(fill) }
+        }
+    }
+}
+
+priv fn clear_touched_u32(mut v: Vec<u32>, mut touched: Vec<u32>, fill: u32) {
+    for i in 0..touched.len() {
+        let idx = touched[i].to_u64()
+        if idx < v.len() { v[idx] = fill }
+    }
+    touched.clear()
+}
+
+priv fn fused_inline_slice_empty() -> FusedInlineSlice {
+    FusedInlineSlice {
+        touched_spine: false,
+        reached: light_cljs.bitset.PagedBitSet.empty(),
+        multi_seeds: [],
+        parent_edges: [],
+        cs_defs: [],
+        unfixed: light_cljs.bitset.BitSet.new(0),
+        assigned: light_cljs.bitset.BitSet.new(0),
+        global_escaped: light_cljs.bitset.BitSet.new(0),
+        local_calls: [],
+        local_escapes: light_cljs.bitset.PagedBitSet.empty(),
+        object_captures: light_cljs.bitset.PagedBitSet.empty(),
+        cs_sites: [],
+        direct_calls: [],
+        fn_owner_pairs: [],
+        fact_site_hits: [],
+        fenced_ids: []
+    }
+}
+
+@inline(always)
+priv fn fused_mark_target_global(
+    prog: light_cljs.ir.Program,
+    target_in: light_cljs.ir.ExprId,
+    mut assigned: light_cljs.bitset.BitSet
+) {
+    let t = target_in
+    while prog.exprs[t.index].kind is .BooleanHint(inner) { t = inner }
+    if prog.exprs[t.index].kind is .Global(g) { let _ = assigned.set(g.index) }
+}
+
+priv fn fused_is_single_do(kind: light_cljs.ir.ExprKind) -> bool {
+    match kind {
+        .Do(items) => items.len() == 1
+        _ => false
+    }
+}
+
+priv struct FusedInlineSlice {
+    touched_spine: bool
+    reached: light_cljs.bitset.PagedBitSet
+    multi_seeds: Vec<u32>
+    parent_edges: Vec<(u32, u32)>
+    cs_defs: Vec<(u32, u32, u32, bool)>
+    unfixed: light_cljs.bitset.BitSet
+    assigned: light_cljs.bitset.BitSet
+    global_escaped: light_cljs.bitset.BitSet
+    local_calls: Vec<(u32, u32)>
+    local_escapes: light_cljs.bitset.PagedBitSet
+    object_captures: light_cljs.bitset.PagedBitSet
+    cs_sites: Vec<light_cljs.call_shapes_scan.CallSite>
+    direct_calls: Vec<DirectCallInfo>
+    fn_owner_pairs: Vec<(u32, u32)>
+    fact_site_hits: Vec<u32>
+    fenced_ids: Vec<u32>
+}
+
+@overflow(wrap)
+priv fn fused_push_edge(
+    child: light_cljs.ir.ExprId,
+    par_u: u32,
+    c_block: bool,
+    c_owner: u32,
+    c_disc: bool,
+    spine_seen: light_cljs.bitset.BitSet,
+    mut visited: light_cljs.bitset.PagedBitSet,
+    mut multi_seeds: Vec<u32>,
+    mut pending: Vec<(light_cljs.ir.ExprId, bool, bool, u32, u32, bool)>
+) -> bool {
+    if spine_seen.contains(child.index) {
+        return true
+    }
+    if visited.set(child.index) {
+        multi_seeds.push(child.index.to_u32())
+    } else {
+        pending.push((child, false, c_block, c_owner, par_u, c_disc))
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn fused_inline_range_into(
+    prog: light_cljs.ir.Program,
+    top: [light_cljs.ir.ExprId],
+    top_discarded: [bool],
+    spine_parent: [u32],
+    spine_seen: light_cljs.bitset.BitSet,
+    count: u64,
+    start: u64,
+    end: u64,
+    mut out: FusedInlineSlice
+) {
+    let g_len = prog.globals.len()
+    let l_len = prog.locals.len()
+    let multi_parent_val = light_cljs.call_shapes_scan.MULTI_PARENT
+    out.touched_spine = false
+    out.reached.reset_for(count)
+    out.multi_seeds.clear()
+    out.parent_edges.clear()
+    out.cs_defs.clear()
+    out.unfixed.reset_or_resize(g_len)
+    out.assigned.reset_or_resize(g_len)
+    out.global_escaped.reset_or_resize(g_len)
+    out.local_calls.clear()
+    out.local_escapes.reset_for(l_len)
+    out.object_captures.reset_for(l_len)
+    out.cs_sites.clear()
+    out.direct_calls.clear()
+    out.fn_owner_pairs.clear()
+    out.fact_site_hits.clear()
+    out.fenced_ids.clear()
+    let visited = std.mem.replace(mut out.reached, light_cljs.bitset.PagedBitSet.empty())
+    let multi_seeds = std.mem.replace(mut out.multi_seeds, [])
+    let parent_edges = std.mem.replace(mut out.parent_edges, [])
+    let cs_defs = std.mem.replace(mut out.cs_defs, [])
+    let unfixed = std.mem.replace(mut out.unfixed, light_cljs.bitset.BitSet.new(0))
+    let assigned = std.mem.replace(mut out.assigned, light_cljs.bitset.BitSet.new(0))
+    let global_escaped = std.mem.replace(mut out.global_escaped, light_cljs.bitset.BitSet.new(0))
+    let local_calls = std.mem.replace(mut out.local_calls, [])
+    let local_escapes = std.mem.replace(mut out.local_escapes, light_cljs.bitset.PagedBitSet.empty())
+    let object_captures = std.mem.replace(mut out.object_captures, light_cljs.bitset.PagedBitSet.empty())
+    let cs_sites = std.mem.replace(mut out.cs_sites, [])
+    let direct_calls = std.mem.replace(mut out.direct_calls, [])
+    let fn_owner_pairs = std.mem.replace(mut out.fn_owner_pairs, [])
+    let fact_site_hits = std.mem.replace(mut out.fact_site_hits, [])
+    let fenced_ids = std.mem.replace(mut out.fenced_ids, [])
+    let pending: Vec<(light_cljs.ir.ExprId, bool, bool, u32, u32, bool)> = Vec.with_capacity(64)
+    let children_buf: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
+    let child_items: Vec<(light_cljs.ir.ExprId, bool, bool)> = Vec.with_capacity(16)
+    let touched_spine = false
+
+    for index in start..end {
+        let form = top[index]
+        if visited.set(form.index) {
+            multi_seeds.push(form.index.to_u32())
+            continue
+        }
+        pending.push((form, false, true, NO_OWNER, spine_parent[form.index], top_discarded[index]))
+        while pending.len() > 0 {
+            let (id, expanded, is_block, cur_owner, par_raw, disc) = pending.pop() catch { std.NotFound { .. } => break }
+            if expanded {
+                direct_calls.push(DirectCallInfo {
+                    id: id.index.to_u32(),
+                    top_index: index.to_u32(),
+                    owner: cur_owner,
+                    flags: if is_block { FLAG_BLOCK } else { 0 }
+                })
+                continue
+            }
+            let id_u = id.index.to_u32()
+            let ek = prog.exprs[id.index].kind
+            if (ek is .Fn { .. }) || fused_is_single_do(ek) {
+                parent_edges.push((id_u, par_raw))
+            }
+            match ek {
+                .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType => continue
+                .Global(global) => {
+                    let is_callee = if par_raw < multi_parent_val {
+                        match prog.exprs[par_raw.to_u64()].kind {
+                            .Call { callee, .. } => callee.index == id.index
+                            _ => false
+                        }
+                    } else { false }
+                    if !is_callee { let _ = global_escaped.set(global.index) }
+                    continue
+                }
+                .Local(local) => {
+                    let li = local.index
+                    let call_opt: Option<u32> = if par_raw < multi_parent_val {
+                        match prog.exprs[par_raw.to_u64()].kind {
+                            .Call { callee, .. } => if callee.index == id.index { .Some(par_raw) } else { .None }
+                            _ => .None
+                        }
+                    } else { .None }
+                    match call_opt {
+                        .Some(cp) => local_calls.push((li.to_u32(), cp))
+                        .None => { let _ = local_escapes.set(li) }
+                    }
+                    continue
+                }
+                .DefProtocol { global, methods, .. } => {
+                    let _ = unfixed.set(global.index)
+                    let _ = assigned.set(global.index)
+                    for mi in 0..methods.len() {
+                        let mg = methods[mi].global.index
+                        let _ = unfixed.set(mg)
+                        let _ = assigned.set(mg)
+                    }
+                    continue
+                }
+                .SetGlobal { target, .. } => {
+                    record_assign_site_hit(prog, target, mut fact_site_hits)
+                    if prog.exprs[target.index].kind is .Global(g) { let _ = unfixed.set(g.index) }
+                    fused_mark_target_global(prog, target, mut assigned)
+                }
+                .Binding { bindings, .. } => {
+                    for bi in 0..bindings.len() {
+                        let t = bindings[bi].first
+                        record_assign_site_hit(prog, t, mut fact_site_hits)
+                        if prog.exprs[t.index].kind is .Global(g) { let _ = unfixed.set(g.index) }
+                        fused_mark_target_global(prog, t, mut assigned)
+                    }
+                }
+                .JsTemplate { args, .. } => {
+                    for ai in 0..args.len() {
+                        let t = args[ai]
+                        record_assign_site_hit(prog, t, mut fact_site_hits)
+                        if prog.exprs[t.index].kind is .Global(g) { let _ = unfixed.set(g.index) }
+                        fused_mark_target_global(prog, t, mut assigned)
+                    }
+                }
+                .Def { global, init, test_expr, once } => {
+                    if init.is_some() || once {
+                        cs_defs.push((global.index.to_u32(), id_u, index.to_u32(), disc))
+                    }
+                    if once || test_expr.is_some() { let _ = unfixed.set(global.index) }
+                }
+                .Fn { .. } => {
+                    fn_owner_pairs.push((id_u, cur_owner))
+                }
+                .Call { callee, args } => {
+                    if prog.exprs[callee.index].kind is .Global(global) {
+                        cs_sites.push(light_cljs.call_shapes_scan.CallSite { call: id, global, arity: args.len() })
+                        pending.push((id, true, is_block, cur_owner, par_raw, disc))
+                    }
+                }
+                .Reify { captures, methods, .. } => {
+                    for ci in 0..captures.len() { let _ = local_escapes.set(captures[ci].index) }
+                    for mi in 0..methods.len() {
+                        let caps = methods[mi].method.captures
+                        for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
+                    }
+                }
+                .DefType { global, layout, methods } => {
+                    let _ = unfixed.set(global.index)
+                    let _ = assigned.set(global.index)
+                    let lv = layout.view()
+                    if lv.constructor is .Some(c) { let _ = unfixed.set(c.index); let _ = assigned.set(c.index) }
+                    if lv.map_constructor is .Some(mc) { let _ = unfixed.set(mc.index); let _ = assigned.set(mc.index) }
+                    for mi in 0..methods.len() {
+                        let caps = methods[mi].method.captures
+                        for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
+                    }
+                }
+                .ExtendType { target, methods, .. } => {
+                    fact_site_hits.push(target.index.to_u32())
+                    for mi in 0..methods.len() {
+                        let caps = methods[mi].method.captures
+                        for ci in 0..caps.len() { let _ = object_captures.set(caps[ci].index) }
+                    }
+                }
+                .Map(items) | .LiteralMap(items) => {
+                    let i: u64 = 0
+                    while i < items.len() {
+                        fenced_ids.push(items[i].index.to_u32())
+                        i += 2
+                    }
+                }
+                .Set(items) | .LiteralSet(items) => {
+                    for i in 0..items.len() {
+                        fenced_ids.push(items[i].index.to_u32())
+                    }
+                }
+                _ => ()
+            }
+            let inner = if ek is .Fn { .. } { id_u } else { cur_owner }
+            child_items.clear()
+            match ek {
+                .Do(items) => {
+                    let n = items.len()
+                    for ci in 0..n {
+                        child_items.push((items[ci], is_block, if ci + 1 == n { disc } else { true }))
+                    }
+                }
+                .If { test_expr, yes, no } => {
+                    child_items.push((test_expr, false, false))
+                    child_items.push((yes, is_block, disc))
+                    child_items.push((no, is_block, disc))
+                }
+                .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+                    for bi in 0..bindings.len() {
+                        child_items.push((bindings[bi].init, false, false))
+                    }
+                    child_items.push((body, true, disc))
+                }
+                .Binding { bindings, body } => {
+                    for bi in 0..bindings.len() {
+                        child_items.push((bindings[bi].first, false, false))
+                        child_items.push((bindings[bi].second, false, false))
+                    }
+                    child_items.push((body, false, disc))
+                }
+                .ThisAs { body, .. } => {
+                    child_items.push((body, false, disc))
+                }
+                .WithOutStr(v) => {
+                    child_items.push((v, false, true))
+                }
+                .Try { body, catches, finally_expr } => {
+                    child_items.push((body, false, disc))
+                    for ci in 0..catches.len() {
+                        if catches[ci].class is .Some(c) {
+                            child_items.push((c, false, false))
+                        }
+                        child_items.push((catches[ci].body, false, disc))
+                    }
+                    if finally_expr is .Some(f) {
+                        child_items.push((f, false, true))
+                    }
+                }
+                .Case { test_expr, branches, default_branch, .. } => {
+                    child_items.push((test_expr, false, false))
+                    for bi in 0..branches.len() {
+                        child_items.push((branches[bi].first, false, false))
+                        child_items.push((branches[bi].second, false, disc))
+                    }
+                    if default_branch is .Some(d) {
+                        child_items.push((d, false, disc))
+                    }
+                }
+                .Fn { methods, .. } => {
+                    for mi in 0..methods.len() {
+                        child_items.push((methods[mi].body, true, false))
+                    }
+                }
+                _ => {
+                    children_buf.clear()
+                    light_cljs.program_fragment.push_children_fast(ek, mut children_buf)
+                    for ci in 0..children_buf.len() {
+                        child_items.push((children_buf[ci], false, false))
+                    }
+                }
+            }
+            let ri = child_items.len()
+            while ri > 0 {
+                ri -= 1
+                let (child, cb, cd) = child_items[ri]
+                if fused_push_edge(child, id_u, cb, inner, cd, spine_seen, mut visited, mut multi_seeds, mut pending) {
+                    touched_spine = true
+                    break
+                }
+            }
+            if touched_spine { break }
+        }
+        if touched_spine { break }
+    }
+
+    if !touched_spine && !multi_seeds.is_empty() {
+        for mi in 0..multi_seeds.len() {
+            let mu = multi_seeds[mi]
+            parent_edges.push((mu, multi_parent_val))
+            match prog.exprs[mu.to_u64()].kind {
+                .Global(g) => { let _ = global_escaped.set(g.index) }
+                .Local(l) => { let _ = local_escapes.set(l.index) }
+                _ => ()
+            }
+        }
+    }
+
+    out = FusedInlineSlice {
+        touched_spine,
+        reached: move visited,
+        multi_seeds: move multi_seeds,
+        parent_edges: move parent_edges,
+        cs_defs: move cs_defs,
+        unfixed: move unfixed,
+        assigned: move assigned,
+        global_escaped: move global_escaped,
+        local_calls: move local_calls,
+        local_escapes: move local_escapes,
+        object_captures: move object_captures,
+        cs_sites: move cs_sites,
+        direct_calls: move direct_calls,
+        fn_owner_pairs: move fn_owner_pairs,
+        fact_site_hits: move fact_site_hits,
+        fenced_ids: move fenced_ids
+    }
+}
+
+priv fn drain_bs_into_bool_local(bs: light_cljs.bitset.BitSet, mut dst: Vec<bool>, val: bool) {
+    let n = dst.len()
+    for wi in 0..bs.words.len() {
+        let w = bs.words[wi]
+        if w == 0 { continue }
+        let base = wi << 6
+        while w != 0 {
+            let bit = light_cljs.bitset.ctz_u64(w)
+            let idx = base + bit
+            if idx < n { dst[idx] = val }
+            w = w & (w - 1)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fused_scan_unreachable_words(
+    prog: light_cljs.ir.Program,
+    reached: light_cljs.bitset.BitSet,
+    w_start: u64,
+    w_end: u64,
+    count: u64
+) -> (Vec<u32>, Vec<u32>) {
+    let assigned_ids: Vec<u32> = []
+    let fenced_ids: Vec<u32> = []
+    for wi in w_start..w_end {
+        let inv = reached.words[wi] ^ 0xFFFFFFFFFFFFFFFFu64
+        if inv == 0 { continue }
+        let base = wi << 6
+        while inv != 0 {
+            let bit = light_cljs.bitset.ctz_u64(inv)
+            inv = inv & (inv - 1)
+            let idx = base + bit
+            if idx >= count { break }
+            match prog.exprs[idx].kind {
+                .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType => ()
+                .SetGlobal { target, .. } => {
+                    let t = target
+                    while prog.exprs[t.index].kind is .BooleanHint(inner) { t = inner }
+                    if prog.exprs[t.index].kind is .Global(g) { assigned_ids.push(g.index.to_u32()) }
+                }
+                .Binding { bindings, .. } => {
+                    for bi in 0..bindings.len() {
+                        let t = bindings[bi].first
+                        while prog.exprs[t.index].kind is .BooleanHint(inner) { t = inner }
+                        if prog.exprs[t.index].kind is .Global(g) { assigned_ids.push(g.index.to_u32()) }
+                    }
+                }
+                .JsTemplate { args, .. } => {
+                    for ai in 0..args.len() {
+                        let t = args[ai]
+                        while prog.exprs[t.index].kind is .BooleanHint(inner) { t = inner }
+                        if prog.exprs[t.index].kind is .Global(g) { assigned_ids.push(g.index.to_u32()) }
+                    }
+                }
+                .Map(items) | .LiteralMap(items) => {
+                    let i: u64 = 0
+                    while i < items.len() { fenced_ids.push(items[i].index.to_u32()); i += 2 }
+                }
+                .Set(items) | .LiteralSet(items) => {
+                    for i in 0..items.len() { fenced_ids.push(items[i].index.to_u32()) }
+                }
+                .DefProtocol { global, methods, .. } => {
+                    assigned_ids.push(global.index.to_u32())
+                    for mi in 0..methods.len() { assigned_ids.push(methods[mi].global.index.to_u32()) }
+                }
+                .DefType { global, layout, .. } => {
+                    assigned_ids.push(global.index.to_u32())
+                    let lv = layout.view()
+                    if lv.constructor is .Some(c) { assigned_ids.push(c.index.to_u32()) }
+                    if lv.map_constructor is .Some(mc) { assigned_ids.push(mc.index.to_u32()) }
+                }
+                _ => ()
+            }
+        }
+    }
+    (move assigned_ids, move fenced_ids)
+}
+
+@overflow(wrap)
+priv fn fused_scan_unreachable_assigned_and_fenced_with_slots(
+    prog: light_cljs.ir.Program,
+    reached: light_cljs.bitset.BitSet,
+    mut assigned: light_cljs.bitset.BitSet,
+    mut fenced: light_cljs.bitset.BitSet,
+    slots: light_cljs.scheduler.Slots
+) needs { std.tasks.Tasks } {
+    let count = prog.exprs.len()
+    let nw = reached.words.len()
+    let unreach_words: u64 = 0
+    for wi in 0..nw {
+        if reached.words[wi] != 0xFFFFFFFFFFFFFFFFu64 { unreach_words += 1 }
+    }
+    if unreach_words == 0 { return }
+    if slots.count > 1 && nw >= 256 && unreach_words >= 512 {
+        let wchunk = light_cljs.scheduler.uniform_chunk_size(slots, nw, 128)
+        let actual = (nw + wchunk - 1) / wchunk
+        let parts = std.tasks.for_n_bounded(actual, slots.count) { ci =>
+            let st = ci * wchunk
+            let en = st + wchunk
+            if en > nw { en = nw }
+            fused_scan_unreachable_words(prog, reached, st, en, count)
+        }
+        for pt in parts {
+            for id in pt.0 { let _ = assigned.set(id.to_u64()) }
+            for id in pt.1 { let _ = fenced.set(id.to_u64()) }
+        }
+    } else {
+        let (a, f) = fused_scan_unreachable_words(prog, reached, 0, nw, count)
+        for id in a { let _ = assigned.set(id.to_u64()) }
+        for id in f { let _ = fenced.set(id.to_u64()) }
+    }
+}
+
+@overflow(wrap)
+priv fn inline_pre_measure_fused(
+    prog: light_cljs.ir.Program,
+    functions: [light_cljs.call_shapes_scan.FunctionShape],
+    closed_bits: [bool],
+    direct_calls: [DirectCallInfo],
+    call_slots: [u32],
+    resolved_directs: [(light_cljs.ir.ExprId, u64)],
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    top: [light_cljs.ir.ExprId],
+    def_pos_by_global: [u32],
+    fn_owners: [u32],
+    definitions: [Option<light_cljs.ir.ExprId>],
+    sites: [u32],
+    multi_set: Set<u32>,
+    has_multi: bool,
+    slots: light_cljs.scheduler.Slots
+) -> (Map<u64, CachedBody>, Vec<(u32, u32, u32)>) needs { std.tasks.Tasks } {
+    let measured_bodies: Map<u64, CachedBody> = Map.new()
+    let dc_len = direct_calls.len()
+    let num_s = light_cljs.scheduler.slice_count(slots, dc_len, 16, slots.count)
+    let chunk = (dc_len + num_s - 1) / num_s
+    let actual = (dc_len + chunk - 1) / chunk
+    let pre_slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > dc_len { en = dc_len }
+        let cands: Vec<(u64, u32, u64)> = []
+        let elig: Vec<(u32, u32, u32)> = []
+        for ci in st..en {
+            let call_info = direct_calls[ci]
+            let ridx = call_slots[call_info.id.to_u64()]
+            if ridx == 0xFFFFFFFFu32 { continue }
+            if has_multi && multi_set.contains(call_info.id) { continue }
+            let (direct_fn, direct_method) = resolved_directs[ridx.to_u64()]
+            let call_id = light_cljs.ir.ExprId { index: call_info.id.to_u64() }
+            let .Call { callee, args } = prog.exprs[call_id.index].kind else { continue }
+            let .Global(global) = prog.exprs[callee.index].kind else { continue }
+            if prog.globals[global.index].boolean_tag { continue }
+            let .Some(definition) = definitions[global.index] else { continue }
+            let defined = def_pos_by_global[global.index]
+            if defined.to_u64() >= top.len()
+                || top[defined.to_u64()].index != definition.index
+                || call_info.top_index == light_cljs.folding.NOWHERE
+                || call_info.top_index < defined
+            {
+                continue
+            }
+            if call_info.top_index == defined {
+                let inside = false
+                let func = call_info.owner
+                let target_fn = direct_fn.index.to_u32()
+                while func != NO_OWNER {
+                    if func == target_fn { inside = true; break }
+                    func = fn_owners[func.to_u64()]
+                }
+                if !inside { continue }
+            }
+            let .Fn { methods, .. } = prog.exprs[direct_fn.index].kind else { continue }
+            let m = methods[direct_method]
+            let fixed = m.params.len()
+            if m.asynchronous
+                || m.captures.len() > 0
+                || prog.recur_targets[m.target.index].used
+                || (m.rest.is_none() && args.len() != fixed)
+                || args.len() < fixed
+            {
+                continue
+            }
+            let closed = global.index < closed_bits.len() && closed_bits[global.index]
+            let func32 = direct_fn.index.to_u32()
+            let call_count_u = sites[func32.to_u64()]
+            let single = closed && call_count_u == 1u32
+            let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
+            let key: u64 = (func32.to_u64() << 32) | direct_method
+            cands.push((key, m.body.index.to_u32(), limit))
+            elig.push((ci.to_u32(), ridx, call_count_u))
+        }
+        (move cands, move elig)
+    }
+    let seen_keys: Set<u64> = Set.new()
+    let unique_bodies: Vec<(u64, light_cljs.ir.ExprId, u64)> = []
+    let eligible_calls: Vec<(u32, u32, u32)> = []
+    for sidx in 0..pre_slices.len() {
+        let cs = pre_slices[sidx].0
+        for i in 0..cs.len() {
+            let (key, body_u, limit) = cs[i]
+            if seen_keys.insert(key) {
+                unique_bodies.push((key, light_cljs.ir.ExprId { index: body_u.to_u64() }, limit))
+            }
+        }
+        let el = pre_slices[sidx].1
+        for i in 0..el.len() {
+            eligible_calls.push(el[i])
+        }
+    }
+    if unique_bodies.len() >= 16 {
+        let ub_len = unique_bodies.len()
+        let ub_s = light_cljs.scheduler.slice_count(slots, ub_len, 4, slots.count)
+        let ub_chunk = (ub_len + ub_s - 1) / ub_s
+        let ub_actual = (ub_len + ub_chunk - 1) / ub_chunk
+        let m_parts = std.tasks.for_n_bounded(ub_actual, slots.count) { sidx =>
+            let st = sidx * ub_chunk
+            let en = st + ub_chunk
+            if en > ub_len { en = ub_len }
+            let out: Vec<(u64, Option<Body>)> = Vec.with_capacity(en - st)
+            let pending: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(16)
+            let children: Vec<light_cljs.ir.ExprId> = []
+            for ui in st..en {
+                let (key, m_body, limit) = unique_bodies[ui]
+                out.push((key, measure_into(prog, facts, ops, m_body, limit, mut pending, mut children)))
+            }
+            move out
+        }
+        measured_bodies = Map.with_capacity(unique_bodies.len() * 2 + 16)
+        for mp in mut m_parts {
+            let items = std.mem.replace(mut mp, [])
+            for pair in move items {
+                measured_bodies.insert(pair.0, CachedBody { version: 0, shared_ver: 0, body: move pair.1 })
+            }
+        }
+    }
+    (move measured_bodies, move eligible_calls)
+}
+
+/// Fused single-pass `analyze_for_inlining` + `scan_inline` + `sole_definitions_and_fenced`
+/// using one parallel post-order DFS walk over `top`, sparse-cleared reusable tables,
+/// and exact serial fallback if top-level forms share subtrees.
+@overflow(wrap)
+pub fn inline_with_facts_fused_with_slots(
+    mut prog: light_cljs.ir.Program,
+    exports: [light_cljs.ir.GlobalId],
+    mut growth: u64,
+    mut built: Vec<bool>,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    slots: light_cljs.scheduler.Slots,
+    mut sc: InlineScratch
+) -> InlineResult needs { std.tasks.Tasks } {
+    let count = prog.exprs.len()
+    let g_len = prog.globals.len()
+    let l_len = prog.locals.len()
+    if slots.count <= 1 || count < 4096 {
+        let shapes = light_cljs.call_shapes.analyze_for_inlining_with_slots(prog, ops, exports, slots)
+        let top_ids: Vec<light_cljs.ir.ExprId> = []
+        light_cljs.ir.flatten_top_level(prog, prog.root, mut top_ids)
+        return inline_with_facts_top_with_slots(mut prog, shapes, mut growth, mut built, facts, ops, top_ids.view_of(), slots)
+    }
+
+    let no_parent_val = light_cljs.call_shapes_scan.NO_PARENT
+    let _multi_parent_val = light_cljs.call_shapes_scan.MULTI_PARENT
+    let spine_dos: Vec<u32> = []
+    let top_forms: Vec<light_cljs.ir.ExprId> = []
+    let top_discarded: Vec<bool> = []
+    let top_bs = std.mem.replace(mut sc.top_bs, light_cljs.bitset.BitSet.new(0))
+    top_bs.reset_or_resize(count)
+    let spine_seen = std.mem.replace(mut sc.spine_seen, light_cljs.bitset.BitSet.new(0))
+    spine_seen.reset_or_resize(count)
+    if sc.parent_buf.is_empty() {
+        reset_u32_buf_par(mut sc.parent_buf, count, no_parent_val, slots)
+    } else if sc.parent_buf.len() < count {
+        sc.parent_buf.reserve(count - sc.parent_buf.len())
+        while sc.parent_buf.len() < count { sc.parent_buf.push(no_parent_val) }
+    } else if sc.parent_buf.len() > count {
+        sc.parent_buf.truncate(count)
+    }
+    sc.parent_buf[prog.root.index] = no_parent_val
+    let _ = spine_seen.set(prog.root.index)
+    let sstack: Vec<(light_cljs.ir.ExprId, bool)> = [(prog.root, false)]
+    let spine_ok = true
+    while sstack.len() > 0 {
+        let (id, disc) = sstack.pop() catch { std.NotFound { .. } => break }
+        if prog.exprs[id.index].kind is .Do(items) {
+            spine_dos.push(id.index.to_u32())
+            let n = items.len()
+            let ci = n
+            while ci > 0 {
+                ci -= 1
+                let child = items[ci]
+                sc.parent_buf[child.index] = id.index.to_u32()
+                if spine_seen.set(child.index) {
+                    spine_ok = false
+                    break
+                }
+                let c_disc = if ci + 1 == n { disc } else { true }
+                sstack.push((child, c_disc))
+            }
+            if !spine_ok { break }
+        } else {
+            let _ = top_bs.set(id.index)
+            top_forms.push(id)
+            top_discarded.push(disc)
+        }
+    }
+    if !spine_ok || top_forms.len() < 64 {
+        sc.top_bs = move top_bs
+        sc.spine_seen = move spine_seen
+        let shapes = light_cljs.call_shapes.analyze_for_inlining_with_slots(prog, ops, exports, slots)
+        let top_ids: Vec<light_cljs.ir.ExprId> = []
+        light_cljs.ir.flatten_top_level(prog, prog.root, mut top_ids)
+        return inline_with_facts_top_with_slots(mut prog, shapes, mut growth, mut built, facts, ops, top_ids.view_of(), slots)
+    }
+
+    let num_slices = light_cljs.scheduler.slice_count(slots, top_forms.len(), 32, slots.count)
+    let chunk = (top_forms.len() + num_slices - 1) / num_slices
+    let actual = (top_forms.len() + chunk - 1) / chunk
+    let slices = std.mem.replace(mut sc.slices, [])
+    while slices.len() < actual {
+        slices.push(fused_inline_slice_empty())
+    }
+    let sl_view = slices.items.slice_mut(0, actual)
+    std.tasks.par_for_chunks_mut(mut sl_view, 1) { sidx, mut ch =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > top_forms.len() { en = top_forms.len() }
+        fused_inline_range_into(prog, top_forms.view_of(), top_discarded.view_of(), sc.parent_buf.view_of(), spine_seen, count, st, en, mut ch[0])
+    }
+    sc.slices = move slices
+
+    let any_spine = for sidx in 0..actual {
+        if sc.slices[sidx].touched_spine { break true }
+    } else { false }
+    let reach_parts: Vec<light_cljs.bitset.PagedBitSet> = Vec.with_capacity(actual)
+    for sidx in 0..actual {
+        reach_parts.push(std.mem.replace(mut sc.slices[sidx].reached, light_cljs.bitset.PagedBitSet.empty()))
+    }
+    let global_reached = std.mem.replace(mut sc.global_reached, light_cljs.bitset.BitSet.new(0))
+    global_reached.reset_or_resize(count)
+    for si in 0..spine_dos.len() {
+        let _ = global_reached.set(spine_dos[si].to_u64())
+    }
+    let overlaps = any_spine || light_cljs.bitset.check_disjoint_and_union_paged(mut global_reached, reach_parts.view_of())
+    for sidx in 0..actual {
+        sc.slices[sidx].reached = std.mem.replace(mut reach_parts[sidx], light_cljs.bitset.PagedBitSet.empty())
+    }
+    if overlaps {
+        sc.top_bs = move top_bs
+        sc.spine_seen = move spine_seen
+        sc.global_reached = move global_reached
+        let shapes = light_cljs.call_shapes.analyze_for_inlining_with_slots(prog, ops, exports, slots)
+        return inline_with_facts_top_with_slots(mut prog, shapes, mut growth, mut built, facts, ops, top_forms.view_of(), slots)
+    }
+
+    let total_cs_sites: u64 = 0
+    for sidx in 0..actual {
+        total_cs_sites += sc.slices[sidx].cs_sites.len()
+    }
+    reset_sparse_u32_buf(mut sc.fn_owners, mut sc.fn_owners_touched, count, NO_OWNER, slots)
+    reset_sparse_u32_buf(mut sc.sites, mut sc.sites_touched, count, 0u32, slots)
+    reset_sparse_u32_buf(mut sc.call_slots, mut sc.call_slots_touched, count, 0xFFFFFFFFu32, slots)
+
+    let any_multi = for sidx in 0..actual {
+        if !sc.slices[sidx].multi_seeds.is_empty() { break true }
+    } else { false }
+    let all_multi_seeds: Vec<u32> = []
+    let multi_set: Set<u32> = Set.new()
+    if any_multi {
+        for sidx in 0..actual {
+            let ms = sc.slices[sidx].multi_seeds
+            for mi in 0..ms.len() {
+                let mu = ms[mi]
+                all_multi_seeds.push(mu)
+                let _ = multi_set.insert(mu)
+            }
+        }
+    }
+
+    if sc.definitions_count.len() < g_len {
+        sc.definitions_count.reserve(g_len - sc.definitions_count.len())
+        while sc.definitions_count.len() < g_len { sc.definitions_count.push(0u32) }
+    } else if sc.definitions_count.len() > g_len { sc.definitions_count.truncate(g_len) }
+    for i in 0..g_len { sc.definitions_count[i] = 0u32 }
+    if sc.definition_expr.len() < g_len {
+        sc.definition_expr.reserve(g_len - sc.definition_expr.len())
+        while sc.definition_expr.len() < g_len { sc.definition_expr.push(.None) }
+    } else if sc.definition_expr.len() > g_len { sc.definition_expr.truncate(g_len) }
+    for i in 0..g_len { sc.definition_expr[i] = .None }
+    if sc.def_pos_by_global.len() < g_len {
+        sc.def_pos_by_global.reserve(g_len - sc.def_pos_by_global.len())
+        while sc.def_pos_by_global.len() < g_len { sc.def_pos_by_global.push(light_cljs.folding.NOWHERE) }
+    } else if sc.def_pos_by_global.len() > g_len { sc.def_pos_by_global.truncate(g_len) }
+    for i in 0..g_len { sc.def_pos_by_global[i] = light_cljs.folding.NOWHERE }
+    if sc.fixed.len() < g_len {
+        sc.fixed.reserve(g_len - sc.fixed.len())
+        while sc.fixed.len() < g_len { sc.fixed.push(true) }
+    } else if sc.fixed.len() > g_len { sc.fixed.truncate(g_len) }
+    for i in 0..g_len { sc.fixed[i] = true }
+    if sc.escaped.len() < g_len {
+        sc.escaped.reserve(g_len - sc.escaped.len())
+        while sc.escaped.len() < g_len { sc.escaped.push(false) }
+    } else if sc.escaped.len() > g_len { sc.escaped.truncate(g_len) }
+    for i in 0..g_len { sc.escaped[i] = false }
+    if sc.local_escapes.len() < l_len {
+        sc.local_escapes.reserve(l_len - sc.local_escapes.len())
+        while sc.local_escapes.len() < l_len { sc.local_escapes.push(false) }
+    } else if sc.local_escapes.len() > l_len { sc.local_escapes.truncate(l_len) }
+    for i in 0..l_len { sc.local_escapes[i] = false }
+    if sc.object_captures.len() < l_len {
+        sc.object_captures.reserve(l_len - sc.object_captures.len())
+        while sc.object_captures.len() < l_len { sc.object_captures.push(false) }
+    } else if sc.object_captures.len() > l_len { sc.object_captures.truncate(l_len) }
+    for i in 0..l_len { sc.object_captures[i] = false }
+
+    let definitions_count = std.mem.replace(mut sc.definitions_count, [])
+    let definition_expr = std.mem.replace(mut sc.definition_expr, [])
+    let def_pos_by_global = std.mem.replace(mut sc.def_pos_by_global, [])
+    let fixed = std.mem.replace(mut sc.fixed, [])
+    let assigned = std.mem.replace(mut sc.assigned, light_cljs.bitset.BitSet.new(0))
+    assigned.reset_or_resize(g_len)
+    let escaped = std.mem.replace(mut sc.escaped, [])
+    let def_disc = std.mem.replace(mut sc.def_disc, light_cljs.bitset.BitSet.new(0))
+    def_disc.reset_or_resize(g_len)
+    let local_escapes = std.mem.replace(mut sc.local_escapes, [])
+    let object_captures = std.mem.replace(mut sc.object_captures, [])
+    let local_calls_map: Map<u32, Vec<light_cljs.ir.ExprId>> = Map.new()
+    let cs_sites: Vec<light_cljs.call_shapes_scan.CallSite> = Vec.with_capacity(total_cs_sites)
+    let direct_calls: Vec<DirectCallInfo> = Vec.with_capacity(total_cs_sites)
+    let fact_sites = std.mem.replace(mut sc.fact_sites, light_cljs.bitset.BitSet.new(0))
+    fact_sites.reset_or_resize(count)
+    let fenced = std.mem.replace(mut sc.fenced, light_cljs.bitset.BitSet.new(0))
+    fenced.reset_or_resize(count)
+
+    for sidx in 0..actual {
+        for pe in 0..sc.slices[sidx].parent_edges.len() {
+            let (id_u, par_raw) = sc.slices[sidx].parent_edges[pe]
+            sc.parent_buf[id_u.to_u64()] = par_raw
+        }
+        for i in 0..sc.slices[sidx].cs_defs.len() {
+            let (gu, eu, dpos, is_disc) = sc.slices[sidx].cs_defs[i]
+            let gi = gu.to_u64()
+            if definitions_count[gi] == 0 && is_disc && (!any_multi || !multi_set.contains(eu)) {
+                let _ = def_disc.set(gi)
+            }
+            definitions_count[gi] += 1
+            definition_expr[gi] = .Some(light_cljs.ir.ExprId { index: eu.to_u64() })
+            def_pos_by_global[gi] = dpos
+        }
+        drain_bs_into_bool_local(sc.slices[sidx].unfixed, mut fixed, false)
+        let _ = assigned.union_with(sc.slices[sidx].assigned)
+        drain_bs_into_bool_local(sc.slices[sidx].global_escaped, mut escaped, true)
+        sc.slices[sidx].local_escapes.drain_into_bool(mut local_escapes)
+        sc.slices[sidx].object_captures.drain_into_bool(mut object_captures)
+        for i in 0..sc.slices[sidx].local_calls.len() {
+            let (lu, cu) = sc.slices[sidx].local_calls[i]
+            local_calls_map.push_entry(lu, light_cljs.ir.ExprId { index: cu.to_u64() })
+        }
+        for i in 0..sc.slices[sidx].cs_sites.len() { cs_sites.push(sc.slices[sidx].cs_sites[i]) }
+        for i in 0..sc.slices[sidx].direct_calls.len() { direct_calls.push(sc.slices[sidx].direct_calls[i]) }
+        for i in 0..sc.slices[sidx].fn_owner_pairs.len() {
+            let (fu, ov) = sc.slices[sidx].fn_owner_pairs[i]
+            sc.fn_owners[fu.to_u64()] = ov
+            sc.fn_owners_touched.push(fu)
+        }
+        for i in 0..sc.slices[sidx].fact_site_hits.len() { let _ = fact_sites.set(sc.slices[sidx].fact_site_hits[i].to_u64()) }
+        for i in 0..sc.slices[sidx].fenced_ids.len() { let _ = fenced.set(sc.slices[sidx].fenced_ids[i].to_u64()) }
+    }
+
+    fused_scan_unreachable_assigned_and_fenced_with_slots(prog, global_reached, mut assigned, mut fenced, slots)
+
+    let definitions: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
+    for g in 0..g_len {
+        if definitions_count[g] == 1 && !assigned.contains(g) {
+            definitions.push(definition_expr[g])
+        } else {
+            definitions.push(.None)
+        }
+    }
+
+    let (functions, closed_bits, resolved, name_resolved) = light_cljs.call_shapes.classify_inlining_from_scan(
+        prog, exports, sc.parent_buf.view_of(), top_bs, def_disc,
+        definitions_count.view_of(), definition_expr.view_of(), fixed.view_of(),
+        mut escaped, local_calls_map, local_escapes.view_of(), object_captures.view_of(), cs_sites.view_of()
+    )
+    sc.definitions_count = move definitions_count
+    sc.definition_expr = move definition_expr
+    sc.fixed = move fixed
+    sc.escaped = move escaped
+    sc.local_escapes = move local_escapes
+    sc.object_captures = move object_captures
+
+    let resolved_directs: Vec<(light_cljs.ir.ExprId, u64)> = Vec.with_capacity(resolved.len() + name_resolved.len())
+    for i in 0..resolved.len() {
+        let rc = resolved[i]
+        let .Some(function) = functions[rc.global.index].function() else { continue }
+        let slot = resolved_directs.len().to_u32()
+        resolved_directs.push((function, rc.method))
+        let ckey = rc.call.index.to_u32()
+        sc.call_slots[ckey.to_u64()] = slot
+        sc.call_slots_touched.push(ckey)
+        let fkey = function.index.to_u32()
+        let prev = sc.sites[fkey.to_u64()]
+        if prev == 0u32 { sc.sites_touched.push(fkey) }
+        sc.sites[fkey.to_u64()] = prev + 1
+    }
+    for i in 0..name_resolved.len() {
+        let rc = name_resolved[i]
+        let .Some(function) = functions[rc.global.index].function() else { continue }
+        let slot = resolved_directs.len().to_u32()
+        resolved_directs.push((function, rc.method))
+        let ckey = rc.call.index.to_u32()
+        sc.call_slots[ckey.to_u64()] = slot
+        sc.call_slots_touched.push(ckey)
+        let fkey = function.index.to_u32()
+        let prev = sc.sites[fkey.to_u64()]
+        if prev == 0u32 { sc.sites_touched.push(fkey) }
+        sc.sites[fkey.to_u64()] = prev + 1
+    }
+
+    let in_shared_subtree = if any_multi { mark_shared_subtrees(prog, all_multi_seeds.view_of(), count) } else { light_cljs.bitset.BitSet { words: [], len: 0 } }
+    if built.len() < count {
+        built.reserve(count - built.len())
+        while built.len() < count { built.push(false) }
+    }
+    let used_pre_measure = slots.count > 1 && count >= 4096 && direct_calls.len() >= 64
+    let (measured_bodies, eligible_calls): (Map<u64, CachedBody>, Vec<(u32, u32, u32)>) = if used_pre_measure {
+        inline_pre_measure_fused(
+            prog, functions.view_of(), closed_bits.view_of(), direct_calls.view_of(),
+            sc.call_slots.view_of(), resolved_directs.view_of(), facts, ops,
+            top_forms.view_of(), def_pos_by_global.view_of(), sc.fn_owners.view_of(),
+            definitions.view_of(), sc.sites.view_of(), multi_set, any_multi, slots
+        )
+    } else {
+        (Map.new(), [])
+    }
+
+    let fn_versions: Map<u32, u32> = Map.new()
+    let inlined: u64 = 0
+    let invalidated_facts = false
+    let shared_ver: u32 = 0
+    let measure_pending: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(16)
+    let measure_children: Vec<light_cljs.ir.ExprId> = []
+    let loop_len = if used_pre_measure { eligible_calls.len() } else { direct_calls.len() }
+    for li in 0..loop_len {
+        let ci: u64 = 0
+        let ridx: u32 = 0
+        let call_count: u64 = 0
+        if used_pre_measure {
+            let (ci_u, r_u, cc_u) = eligible_calls[li]
+            ci = ci_u.to_u64()
+            ridx = r_u
+            call_count = cc_u.to_u64()
+        } else {
+            ci = li
+        }
+        let call_info = direct_calls[ci]
+        if !used_pre_measure {
+            let r_u = sc.call_slots[call_info.id.to_u64()]
+            if r_u == 0xFFFFFFFFu32 { continue }
+            if any_multi && multi_set.contains(call_info.id) { continue }
+            ridx = r_u
+        }
+        let (direct_fn, direct_method) = resolved_directs[ridx.to_u64()]
+        let call_id = light_cljs.ir.ExprId { index: call_info.id.to_u64() }
+        let global_opt: Option<light_cljs.ir.GlobalId> = .None
+        let args: Vec<light_cljs.ir.ExprId> = []
+        match prog.exprs[call_id.index].kind {
+            .Call { callee, args: cargs } => {
+                if prog.exprs[callee.index].kind is .Global(g) {
+                    global_opt = .Some(g)
+                    args.reserve(cargs.len())
+                    for ai in 0..cargs.len() { args.push(cargs[ai]) }
+                }
+            }
+            _ => continue
+        }
+        let .Some(global) = global_opt else { continue }
+        if !used_pre_measure {
+            if prog.globals[global.index].boolean_tag { continue }
+            let .Some(definition) = definitions[global.index] else { continue }
+            let defined = def_pos_by_global[global.index]
+            if defined.to_u64() >= top_forms.len() || top_forms[defined.to_u64()].index != definition.index || call_info.top_index == light_cljs.folding.NOWHERE || call_info.top_index < defined { continue }
+            if call_info.top_index == defined {
+                let inside = false
+                let func = call_info.owner
+                let target_fn = direct_fn.index.to_u32()
+                while func != NO_OWNER {
+                    if func == target_fn { inside = true; break }
+                    func = sc.fn_owners[func.to_u64()]
+                }
+                if !inside { continue }
+            }
+        }
+        let m_params: Vec<light_cljs.ir.LocalId> = []
+        let m_rest: Option<light_cljs.ir.LocalId> = .None
+        let m_body: light_cljs.ir.ExprId = light_cljs.ir.ExprId { index: 0 }
+        let m_target: light_cljs.ir.RecurTargetId = light_cljs.ir.RecurTargetId { index: 0 }
+        let m_caps_len: u64 = 0
+        let m_async = false
+        match prog.exprs[direct_fn.index].kind {
+            .Fn { methods, .. } => {
+                let m = methods[direct_method]
+                m_params.reserve(m.params.len())
+                for pi in 0..m.params.len() { m_params.push(m.params[pi]) }
+                m_rest = m.rest; m_body = m.body; m_target = m.target; m_caps_len = m.captures.len(); m_async = m.asynchronous
+            }
+            _ => continue
+        }
+        let fixed_n = m_params.len()
+        if !used_pre_measure {
+            if m_async || m_caps_len > 0 || prog.recur_targets[m_target.index].used || (m_rest.is_none() && args.len() != fixed_n) || args.len() < fixed_n { continue }
+        }
+        let closed = global.index < closed_bits.len() && closed_bits[global.index]
+        let func32 = direct_fn.index.to_u32()
+        if !used_pre_measure {
+            call_count = sc.sites[func32.to_u64()].to_u64()
+        }
+        let single = closed && call_count == 1
+        let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
+        let key: u64 = (func32.to_u64() << 32) | direct_method
+        let cur_ver = fn_versions.get_cloned(func32) ?? 0
+        let accepted_inline = false
+        let inlined_nodes: u64 = 0
+        if single {
+            let sbody = match measured_bodies.remove(key) {
+                .Some(cb) => if cb.version == cur_ver && cb.shared_ver == shared_ver { move cb.body } else { measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children) }
+                .None => measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
+            }
+            if sbody is .Some(body) {
+                inlined_nodes = body.nodes
+                accepted_inline = try_inline_with_body(mut prog, mut built, fenced, call_id, call_info, args.view_of(), m_params.view_of(), m_rest, m_body, fixed_n, single, closed, call_count, growth, body)
+            }
+        } else {
+            let hit = false
+            if measured_bodies.get_view(key) is .Some(cb) { if cb.version == cur_ver && cb.shared_ver == shared_ver { hit = true } }
+            if !hit {
+                let fresh_body = measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
+                measured_bodies.insert(key, CachedBody { version: cur_ver, shared_ver, body: move fresh_body })
+            }
+            if measured_bodies.get_view(key) is .Some(cbv) {
+                if cbv.body is .Some(body) {
+                    inlined_nodes = body.nodes
+                    accepted_inline = try_inline_with_body(mut prog, mut built, fenced, call_id, call_info, args.view_of(), m_params.view_of(), m_rest, m_body, fixed_n, single, closed, call_count, growth, body)
+                }
+            }
+        }
+        if !accepted_inline { continue }
+        let enclosing = call_info.owner
+        while enclosing != NO_OWNER {
+            let pv = fn_versions.get_cloned(enclosing) ?? 0
+            fn_versions.insert(enclosing, pv + 1)
+            enclosing = sc.fn_owners[enclosing.to_u64()]
+        }
+        if any_multi && in_shared_subtree.contains(call_id.index) { shared_ver += 1 }
+        if !single { growth -= inlined_nodes }
+        if fact_sites.contains(call_id.index) { invalidated_facts = true }
+        inlined += 1
+    }
+    sc.def_pos_by_global = move def_pos_by_global
+    sc.top_bs = move top_bs
+    sc.spine_seen = move spine_seen
+    sc.global_reached = move global_reached
+    sc.assigned = move assigned
+    sc.def_disc = move def_disc
+    sc.fact_sites = move fact_sites
+    sc.fenced = move fenced
+    InlineResult { inlined, invalidated_facts }
+}
+
+/// Inline qualifying calls using precomputed `CallShapes` and `ProgramFacts`,
+/// running the read-only pre-scan across `slots` CPU work slots.
+pub fn inline_with_facts_checked_with_slots(
+    mut prog: light_cljs.ir.Program,
+    shapes: light_cljs.call_shapes.CallShapes,
+    mut growth: u64,
+    mut built: Vec<bool>,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    slots: light_cljs.scheduler.Slots
+) -> InlineResult needs { std.tasks.Tasks } {
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
+    inline_with_facts_top_with_slots(mut prog, shapes, mut growth, mut built, facts, ops, top.view_of(), slots)
 }
 
 priv fn try_inline_with_body(

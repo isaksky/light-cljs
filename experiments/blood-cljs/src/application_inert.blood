@@ -188,7 +188,8 @@ pub fn flatten(
     result: bool
     mut out: Vec<(light_cljs.ir.ExprId, bool)>
 ) {
-    let stack: Vec<(light_cljs.ir.ExprId, bool)> = [(id, result)]
+    let stack: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(256)
+    stack.push((id, result))
     while stack.len() > 0 {
         let (cur, res) = stack.pop() catch { std.NotFound { .. } => break }
         match prog.exprs[cur.index].kind {

@@ -342,6 +342,51 @@ pub fn RuntimeKey.new_raw(key: str, hash: Option<str>) -> RuntimeKey {
     RuntimeKey { key: key.clone(), hash: hash.clone(), names: .None }
 }
 
+pub fn RuntimeKey.raw_key(rk: RuntimeKey) -> str {
+    rk.key.clone()
+}
+
+pub fn RuntimeKey.raw_hash(rk: RuntimeKey) -> Option<str> {
+    match rk.hash {
+        .Some(h) => .Some(h.clone())
+        .None => .None
+    }
+}
+
+pub fn RuntimeKey.has_short_names(rk: RuntimeKey) -> bool {
+    rk.names.is_some()
+}
+
+pub fn RuntimeKey.short_codes_entries(rk: RuntimeKey) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match rk.names {
+        .None => return out
+        .Some(nm) => {
+            nm.codes.for_each({ stem, code =>
+                out.push((stem.clone(), code.clone()))
+            })
+        }
+    }
+    out.sort_by({ a, b => cmp_str(a.0, b.0) })
+    out
+}
+
+pub fn RuntimeKey.short_table(rk: RuntimeKey) -> str {
+    match rk.names {
+        .Some(nm) => nm.table.clone()
+        .None => ""
+    }
+}
+
+pub fn RuntimeKey.from_cached(key: str, hash: Option<str>, move codes: Map<str, str>, table: str, has_names: bool) -> RuntimeKey {
+    let names: Option<ShortNames> = if has_names {
+        .Some(ShortNames { codes, table: table.clone() })
+    } else {
+        .None
+    }
+    RuntimeKey { key: key.clone(), hash: hash.clone(), names }
+}
+
 priv const FIELD_DOMAIN: u8 = 1
 priv const FIELD_TEXT: u8 = 3
 priv const FIELD_DIGEST: u8 = 5

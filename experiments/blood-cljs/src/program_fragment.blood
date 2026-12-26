@@ -1203,11 +1203,12 @@ priv fn mark_live_seeds(
 }
 
 @overflow(wrap)
-pub fn compact_expressions_with_live_with_slots(
+priv fn compact_expressions_with_live_scratch(
     mut prog: light_cljs.ir.Program,
     move pre_live: Option<light_cljs.bitset.BitSet>,
+    move ids_u32: Vec<u32>,
     slots: light_cljs.scheduler.Slots
-) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+) -> Option<(Vec<u64>, Vec<u32>)> needs { std.tasks.Tasks } {
     let total = prog.exprs.len()
     let side_seeds: Vec<light_cljs.ir.ExprId> = []
     for gi in 0..prog.globals.len() {
@@ -1269,6 +1270,12 @@ pub fn compact_expressions_with_live_with_slots(
                         move local_p
                     }
                     light_cljs.bitset.union_paged_bitsets(mut l, parts.view_of())
+                    if slots.count > 1 && parts.len() >= 8 && rem_seeds.len() >= 512 {
+                        let pd_chunk = light_cljs.scheduler.uniform_chunk_size(slots, parts.len(), 1)
+                        std.tasks.par_for_chunks_mut(mut parts.items.slice_mut(0, parts.len()), pd_chunk) { _, mut ch =>
+                            for elem in mut ch { elem = light_cljs.bitset.PagedBitSet.empty() }
+                        }
+                    }
                 } else {
                     mark_live_seeds(prog, rem_seeds.view_of(), mut l)
                 }
@@ -1322,7 +1329,12 @@ pub fn compact_expressions_with_live_with_slots(
     }
 
     let origins: Vec<u64> = Vec.with_capacity(live_count)
-    let ids = std.Vec.filled(total, light_cljs.ir.ExprId { index: std.u64.MAX })
+    if ids_u32.len() < total {
+        ids_u32.reserve(total - ids_u32.len())
+        while ids_u32.len() < total { ids_u32.push(0xFFFFFFFFu32) }
+    } else if ids_u32.len() > total {
+        ids_u32.truncate(total)
+    }
     let nw = live.words.len()
     if slots.count > 1 && total >= 32768 && nw >= 512 {
         let wchunk = light_cljs.scheduler.uniform_chunk_size(slots, nw, 256)
@@ -1341,11 +1353,15 @@ pub fn compact_expressions_with_live_with_slots(
             woffs.push(acc)
             acc += wcounts[ci]
         }
-        let orig_chunks = std.tasks.for_n_bounded(wactual, slots.count) { ci =>
+        origins = std.Vec.filled(live_count, 0u64)
+        let id_chunk = wchunk * 64
+        std.tasks.par_for_chunks_mut(mut ids_u32.items.slice_mut(0, total), id_chunk) { ci, mut ch =>
             let st = ci * wchunk
             let en = st + wchunk
             if en > nw { en = nw }
-            let local_o: Vec<u64> = Vec.with_capacity(wcounts[ci])
+            let base_new = woffs[ci]
+            let off_base = ci * id_chunk
+            let cur: u64 = 0
             for wi in st..en {
                 let w = live.words[wi]
                 if w == 0 { continue }
@@ -1354,18 +1370,31 @@ pub fn compact_expressions_with_live_with_slots(
                     let bit = light_cljs.bitset.ctz_u64(w)
                     w = w & (w - 1)
                     let old = base | bit
-                    if old < total { local_o.push(old) }
+                    if old < total {
+                        ch[old - off_base] = (base_new + cur).to_u32()
+                        cur += 1
+                    }
                 }
             }
-            move local_o
         }
-        for ci in 0..wactual {
-            let lo = orig_chunks[ci]
-            let base_new = woffs[ci]
-            for j in 0..lo.len() {
-                let old = lo[j]
-                ids[old] = light_cljs.ir.ExprId { index: base_new + j }
-                origins.push(old)
+        // Fill origins sequentially from compact word offsets using parallel-built orig_chunks?
+        // Even better: fill origins in parallel using disjoint output slices or word scans.
+        // Wait: Blood forbids mutating disjoint ranges of `origins` by index without chunks_mut,
+        // and chunks are unequal. Instead, fill `origins` in a single fast cache-friendly ctz loop:
+        // No! Even better: collect origins in `orig_chunks`? No, check below:
+        let idx_out: u64 = 0
+        for wi in 0..nw {
+            let w = live.words[wi]
+            if w == 0 { continue }
+            let base = wi << 6
+            while w != 0 {
+                let bit = light_cljs.bitset.ctz_u64(w)
+                w = w & (w - 1)
+                let old = base | bit
+                if old < total {
+                    origins[idx_out] = old
+                    idx_out += 1
+                }
             }
         }
     } else {
@@ -1378,7 +1407,7 @@ pub fn compact_expressions_with_live_with_slots(
                 w = w & (w - 1)
                 let old = base | bit
                 if old < total {
-                    ids[old] = light_cljs.ir.ExprId { index: origins.len() }
+                    ids_u32[old] = origins.len().to_u32()
                     origins.push(old)
                 }
             }
@@ -1423,16 +1452,764 @@ pub fn compact_expressions_with_live_with_slots(
         let chunk_len = light_cljs.scheduler.uniform_chunk_size(slots, n_comp, 2048)
         std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, n_comp), chunk_len) { _, mut ch =>
             for elem in mut ch {
-                remap_expr_kind(mut elem.kind, ids.view_of())
+                remap_expr_kind_u32(mut elem.kind, ids_u32.view_of())
             }
         }
     } else {
         for ni in 0..n_comp {
-            remap_expr_kind(mut prog.exprs[ni].kind, ids.view_of())
+            remap_expr_kind_u32(mut prog.exprs[ni].kind, ids_u32.view_of())
         }
     }
-    remap_program_side_tables(mut prog, ids.view_of())
-    .Some(origins)
+    remap_program_side_tables_u32(mut prog, ids_u32.view_of())
+    .Some((move origins, move ids_u32))
+}
+
+@overflow(wrap)
+pub fn compact_expressions_in_place_scratch(
+    mut prog: light_cljs.ir.Program,
+    mut candidates: Vec<bool>,
+    mut pinned: Vec<bool>,
+    move pre_live: Option<light_cljs.bitset.BitSet>,
+    move ids_u32: Vec<u32>,
+    slots: light_cljs.scheduler.Slots
+) -> Option<Vec<u32>> needs { std.tasks.Tasks } {
+    let total = prog.exprs.len()
+    let side_seeds: Vec<light_cljs.ir.ExprId> = []
+    for gi in 0..prog.globals.len() {
+        if prog.globals[gi].metadata is .Some(mid) {
+            side_seeds.push(mid)
+        }
+    }
+    let ns_keys = prog.namespace_entries.keys_view()
+    for ki in 0..ns_keys.len() {
+        side_seeds.push(ns_keys[ki])
+    }
+    let mf_items = prog.macro_functions.items_view()
+    for mi in 0..mf_items.len() {
+        side_seeds.push(mf_items[mi])
+    }
+    for li in 0..prog.lazy_targets.len() {
+        side_seeds.push(prog.lazy_targets[li].site)
+    }
+
+    let live: light_cljs.bitset.BitSet = match pre_live {
+        .Some(l) => {
+            let rem_seeds: Vec<light_cljs.ir.ExprId> = []
+            for si in 0..side_seeds.len() {
+                if !l.contains(side_seeds[si].index) {
+                    rem_seeds.push(side_seeds[si])
+                }
+            }
+            if !l.contains(prog.root.index) {
+                rem_seeds.push(prog.root)
+            }
+            if !rem_seeds.is_empty() {
+                if slots.count > 1 && total >= 32768 && rem_seeds.len() >= 128 {
+                    let schunk = light_cljs.scheduler.uniform_chunk_size(slots, rem_seeds.len(), 64)
+                    let sactual = (rem_seeds.len() + schunk - 1) / schunk
+                    let parts = std.tasks.for_n_bounded(sactual, slots.count) { sidx =>
+                        let st = sidx * schunk
+                        let en = st + schunk
+                        if en > rem_seeds.len() { en = rem_seeds.len() }
+                        let local_p = light_cljs.bitset.PagedBitSet.new(total)
+                        let pending: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(en - st + 64)
+                        let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
+                        for si in st..en {
+                            let s = rem_seeds[si]
+                            if !l.contains(s.index) && !local_p.set(s.index) {
+                                pending.push(s)
+                            }
+                        }
+                        while pending.len() > 0 {
+                            let id = pending.pop() catch { std.NotFound { .. } => break }
+                            kids.clear()
+                            push_children_fast(prog.exprs[id.index].kind, mut kids)
+                            for ki in 0..kids.len() {
+                                let c = kids[ki]
+                                if !l.contains(c.index) && !local_p.set(c.index) {
+                                    pending.push(c)
+                                }
+                            }
+                        }
+                        move local_p
+                    }
+                    light_cljs.bitset.union_paged_bitsets(mut l, parts.view_of())
+                    if slots.count > 1 && parts.len() >= 8 && rem_seeds.len() >= 512 {
+                        let pd_chunk = light_cljs.scheduler.uniform_chunk_size(slots, parts.len(), 1)
+                        std.tasks.par_for_chunks_mut(mut parts.items.slice_mut(0, parts.len()), pd_chunk) { _, mut ch =>
+                            for elem in mut ch { elem = light_cljs.bitset.PagedBitSet.empty() }
+                        }
+                    }
+                } else {
+                    mark_live_seeds(prog, rem_seeds.view_of(), mut l)
+                }
+            }
+            move l
+        }
+        .None => {
+            let top_items: Vec<light_cljs.ir.ExprId> = []
+            let merged = light_cljs.bitset.BitSet.new(total)
+            let can_par_mark = false
+            if slots.count > 1 && total >= 8192 {
+                collect_top_marking_spine(prog, mut merged, mut top_items)
+                can_par_mark = top_items.len() >= 64
+            }
+            if can_par_mark {
+                let num_slices = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, slots.count)
+                let chunk = (top_items.len() + num_slices - 1) / num_slices
+                let actual = (top_items.len() + chunk - 1) / chunk
+                let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+                    let st = sidx * chunk
+                    let en = st + chunk
+                    if en > top_items.len() { en = top_items.len() }
+                    let local_live = light_cljs.bitset.BitSet.new(total)
+                    mark_live_seeds(prog, top_items.view_of()[st..en], mut local_live)
+                    move local_live
+                }
+                light_cljs.bitset.union_bitsets_with_slots(mut merged, parts.view_of(), slots)
+                light_cljs.bitset.drop_bitsets_with_slots(mut parts, slots)
+                let rem_seeds: Vec<light_cljs.ir.ExprId> = []
+                for si in 0..side_seeds.len() {
+                    if !merged.contains(side_seeds[si].index) {
+                        rem_seeds.push(side_seeds[si])
+                    }
+                }
+                if !rem_seeds.is_empty() {
+                    mark_live_seeds(prog, rem_seeds.view_of(), mut merged)
+                }
+                move merged
+            } else {
+                let s_live = light_cljs.bitset.BitSet.new(total)
+                side_seeds.push(prog.root)
+                mark_live_seeds(prog, side_seeds.view_of(), mut s_live)
+                move s_live
+            }
+        }
+    }
+
+    let live_count = live.count_ones()
+    if live_count == total {
+        return .None
+    }
+
+    if ids_u32.len() < total {
+        ids_u32.reserve(total - ids_u32.len())
+        while ids_u32.len() < total { ids_u32.push(0xFFFFFFFFu32) }
+    } else if ids_u32.len() > total {
+        ids_u32.truncate(total)
+    }
+    let nw = live.words.len()
+    let did_par_compact = false
+    if slots.count > 1 && total >= 65536 && nw >= 512 {
+        let wchunk = light_cljs.scheduler.uniform_chunk_size(slots, nw, 256)
+        let wactual = (nw + wchunk - 1) / wchunk
+        let woffs: Vec<u64> = Vec.with_capacity(wactual)
+        let wcounts: Vec<u64> = Vec.with_capacity(wactual)
+        let acc: u64 = 0
+        for ci in 0..wactual {
+            woffs.push(acc)
+            let st = ci * wchunk
+            let en = st + wchunk
+            if en > nw { en = nw }
+            let cc: u64 = 0
+            for wi in st..en { cc += light_cljs.bitset.popcount_u64(live.words[wi]) }
+            wcounts.push(cc)
+            acc += cc
+        }
+        let id_chunk = wchunk * 64
+        std.tasks.par_for_chunks_mut(mut ids_u32.items.slice_mut(0, total), id_chunk) { ci, mut ch =>
+            for elem in mut ch { elem = 0xFFFFFFFFu32 }
+            let st = ci * wchunk
+            let en = st + wchunk
+            if en > nw { en = nw }
+            let base_new = woffs[ci]
+            let off_base = ci * id_chunk
+            let cur: u64 = 0
+            for wi in st..en {
+                let w = live.words[wi]
+                if w == 0 { continue }
+                let base = wi << 6
+                while w != 0 {
+                    let bit = light_cljs.bitset.ctz_u64(w)
+                    w = w & (w - 1)
+                    let old = base | bit
+                    if old < total {
+                        ch[old - off_base] = (base_new + cur).to_u32()
+                        cur += 1
+                    }
+                }
+            }
+        }
+        std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, total), id_chunk) { ci, mut ch =>
+            let base = ci * id_chunk
+            let clen = ch.len()
+            let off: u64 = 0
+            let dst: u64 = 0
+            while off < clen {
+                let wi = (base + off) >> 6
+                let w = live.words[wi]
+                if off + 64 <= clen {
+                    if w == 0xFFFFFFFFFFFFFFFFu64 {
+                        for k in 0..64 {
+                            let idx = off + k
+                            remap_expr_kind_u32(mut ch[idx].kind, ids_u32.view_of())
+                            if dst != idx {
+                                ch[dst] = std.mem.replace(mut ch[idx], dummy_nil_expr())
+                            }
+                            dst += 1
+                        }
+                    } else if w == 0 {
+                        for k in 0..64 {
+                            ch[off + k] = dummy_nil_expr()
+                        }
+                    } else {
+                        for k in 0..64 {
+                            let idx = off + k
+                            if (w & (1u64 << k)) != 0 {
+                                remap_expr_kind_u32(mut ch[idx].kind, ids_u32.view_of())
+                                if dst != idx {
+                                    ch[dst] = std.mem.replace(mut ch[idx], dummy_nil_expr())
+                                }
+                                dst += 1
+                            } else {
+                                ch[idx] = dummy_nil_expr()
+                            }
+                        }
+                    }
+                    off += 64
+                } else {
+                    let rem = clen - off
+                    for k in 0..rem {
+                        let idx = off + k
+                        if (w & (1u64 << k)) != 0 {
+                            remap_expr_kind_u32(mut ch[idx].kind, ids_u32.view_of())
+                            if dst != idx {
+                                ch[dst] = std.mem.replace(mut ch[idx], dummy_nil_expr())
+                            }
+                            dst += 1
+                        } else {
+                            ch[idx] = dummy_nil_expr()
+                        }
+                    }
+                    off = clen
+                }
+            }
+            assert(dst == wcounts[ci])
+        }
+        for ci in 1..wactual {
+            let dst = woffs[ci]
+            let src = ci * id_chunk
+            let cnt = wcounts[ci]
+            if dst != src && cnt > 0 {
+                for k in 0..cnt {
+                    prog.exprs[dst + k] = std.mem.replace(mut prog.exprs[src + k], dummy_nil_expr())
+                }
+            }
+        }
+        did_par_compact = true
+    } else {
+        let cur: u64 = 0
+        for i in 0..total { ids_u32[i] = 0xFFFFFFFFu32 }
+        for wi in 0..nw {
+            let w = live.words[wi]
+            if w == 0 { continue }
+            let base = wi << 6
+            while w != 0 {
+                let bit = light_cljs.bitset.ctz_u64(w)
+                w = w & (w - 1)
+                let old = base | bit
+                if old < total {
+                    ids_u32[old] = cur.to_u32()
+                    cur += 1
+                }
+            }
+        }
+        if slots.count > 1 && total >= 8192 {
+            let raw_chunk = light_cljs.scheduler.uniform_chunk_size(slots, total, 4096)
+            let fchunk = ((raw_chunk + 63) / 64) * 64
+            if fchunk < 4096 { fchunk = 4096 }
+            std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, total), fchunk) { chunk_idx, mut ch =>
+                let base = chunk_idx * fchunk
+                let clen = ch.len()
+                let off: u64 = 0
+                while off < clen {
+                    let wi = (base + off) >> 6
+                    let w = live.words[wi]
+                    if off + 64 <= clen {
+                        if w == 0xFFFFFFFFFFFFFFFFu64 {
+                            for k in 0..64 {
+                                remap_expr_kind_u32(mut ch[off + k].kind, ids_u32.view_of())
+                            }
+                        } else if w == 0 {
+                            for k in 0..64 {
+                                ch[off + k] = dummy_nil_expr()
+                            }
+                        } else {
+                            for k in 0..64 {
+                                if (w & (1u64 << k)) != 0 {
+                                    remap_expr_kind_u32(mut ch[off + k].kind, ids_u32.view_of())
+                                } else {
+                                    ch[off + k] = dummy_nil_expr()
+                                }
+                            }
+                        }
+                        off += 64
+                    } else {
+                        let rem = clen - off
+                        for k in 0..rem {
+                            if (w & (1u64 << k)) != 0 {
+                                remap_expr_kind_u32(mut ch[off + k].kind, ids_u32.view_of())
+                            } else {
+                                ch[off + k] = dummy_nil_expr()
+                            }
+                        }
+                        off = clen
+                    }
+                }
+            }
+        } else {
+            for i in 0..total {
+                if live.contains(i) {
+                    remap_expr_kind_u32(mut prog.exprs[i].kind, ids_u32.view_of())
+                } else {
+                    prog.exprs[i] = dummy_nil_expr()
+                }
+            }
+        }
+    }
+
+    let first_word: u64 = 0
+    while first_word < nw && live.words[first_word] == 0xFFFFFFFFFFFFFFFFu64 {
+        first_word += 1
+    }
+    if first_word < nw {
+        let first_bit = light_cljs.bitset.ctz_u64(live.words[first_word] ^ 0xFFFFFFFFFFFFFFFFu64)
+        if !did_par_compact {
+            let ni: u64 = (first_word << 6) | first_bit
+            let wi = first_word
+            while wi < nw {
+                let w = live.words[wi]
+                if wi == first_word {
+                    w = w & (0xFFFFFFFFFFFFFFFFu64 << first_bit)
+                } else if w == 0xFFFFFFFFFFFFFFFFu64 {
+                    let base = wi << 6
+                    if base + 64 <= total {
+                        for k in 0..64 {
+                            prog.exprs[ni + k] = std.mem.replace(mut prog.exprs[base + k], dummy_nil_expr())
+                        }
+                        ni += 64
+                        wi += 1
+                        continue
+                    }
+                }
+                if w != 0 {
+                    let base = wi << 6
+                    while w != 0 {
+                        let bit = light_cljs.bitset.ctz_u64(w)
+                        w = w & (w - 1)
+                        let old = base | bit
+                        if old < total {
+                            prog.exprs[ni] = std.mem.replace(mut prog.exprs[old], dummy_nil_expr())
+                            ni += 1
+                        }
+                    }
+                }
+                wi += 1
+            }
+        }
+        let has_cp = candidates.len() >= total && pinned.len() >= total
+        if has_cp {
+            let cp_ni: u64 = (first_word << 6) | first_bit
+            let cwi = first_word
+            while cwi < nw {
+                let w = live.words[cwi]
+                if cwi == first_word {
+                    w = w & (0xFFFFFFFFFFFFFFFFu64 << first_bit)
+                } else if w == 0xFFFFFFFFFFFFFFFFu64 {
+                    let base = cwi << 6
+                    if base + 64 <= total {
+                        for k in 0..64 {
+                            candidates[cp_ni + k] = candidates[base + k]
+                            pinned[cp_ni + k] = pinned[base + k]
+                        }
+                        cp_ni += 64
+                        cwi += 1
+                        continue
+                    }
+                }
+                if w != 0 {
+                    let base = cwi << 6
+                    while w != 0 {
+                        let bit = light_cljs.bitset.ctz_u64(w)
+                        w = w & (w - 1)
+                        let old = base | bit
+                        if old < total {
+                            candidates[cp_ni] = candidates[old]
+                            pinned[cp_ni] = pinned[old]
+                            cp_ni += 1
+                        }
+                    }
+                }
+                cwi += 1
+            }
+        }
+    }
+    prog.exprs.truncate(live_count)
+    if candidates.len() > live_count { candidates.truncate(live_count) }
+    if pinned.len() > live_count { pinned.truncate(live_count) }
+    remap_program_side_tables_u32(mut prog, ids_u32.view_of())
+    .Some(move ids_u32)
+}
+
+@inline
+priv fn remap_id_u32(ids: [u32], id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+    let mapped = ids[id.index]
+    assert(mapped != 0xFFFFFFFFu32)
+    light_cljs.ir.ExprId { index: mapped.to_u64() }
+}
+
+@inline
+priv fn remap_opt_u32(ids: [u32], opt: Option<light_cljs.ir.ExprId>) -> Option<light_cljs.ir.ExprId> {
+    match opt {
+        .Some(id) => .Some(remap_id_u32(ids, id))
+        .None => .None
+    }
+}
+
+priv fn remap_ids_u32(ids: [u32], mut items: Vec<light_cljs.ir.ExprId>) {
+    for item in mut items { item = remap_id_u32(ids, item) }
+}
+
+priv fn remap_pairs_u32(ids: [u32], mut pairs: Vec<light_cljs.ir.ExprPair>) {
+    for p in mut pairs {
+        p = light_cljs.ir.ExprPair { first: remap_id_u32(ids, p.first), second: remap_id_u32(ids, p.second) }
+    }
+}
+
+priv fn remap_inits_u32(ids: [u32], mut bindings: Vec<light_cljs.ir.LocalInit>) {
+    for b in mut bindings {
+        b = light_cljs.ir.LocalInit { local: b.local, init: remap_id_u32(ids, b.init) }
+    }
+}
+
+priv fn remap_methods_u32(ids: [u32], mut methods: Vec<light_cljs.ir.FnMethod>) {
+    for m in mut methods { m.body = remap_id_u32(ids, m.body) }
+}
+
+priv fn remap_dispatch_methods_u32(ids: [u32], mut methods: Vec<light_cljs.ir.DispatchMethod>) {
+    for m in mut methods { m.method.body = remap_id_u32(ids, m.method.body) }
+}
+
+@cold
+@overflow(wrap)
+priv fn remap_expr_kind_u32_rare(mut kind: light_cljs.ir.ExprKind, ids: [u32]) {
+    match kind {
+        .Loadable { target, class } => { kind = .Loadable { target, class: remap_id_u32(ids, class) } }
+        .DefinitionTest { value, unit } => { kind = .DefinitionTest { value: remap_id_u32(ids, value), unit } }
+        .NamespaceView { ns, value } => { kind = .NamespaceView { ns, value: remap_id_u32(ids, value) } }
+        .ThisAs { binding, body } => { kind = .ThisAs { binding, body: remap_id_u32(ids, body) } }
+        .QualifiedMethod { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .QualifiedMethod { class, method } = prev else { return }
+            kind = .QualifiedMethod { class: remap_id_u32(ids, class), method: move method }
+        }
+        .JsDelete { receiver, key } => { kind = .JsDelete { receiver: remap_id_u32(ids, receiver), key: remap_id_u32(ids, key) } }
+        .ProtocolPredicate { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .ProtocolPredicate { protocol, value, key, direct } = prev else { return }
+            kind = .ProtocolPredicate { protocol: remap_id_u32(ids, protocol), value: remap_id_u32(ids, value), key: move key, direct }
+        }
+        .ReaderLiteral { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .ReaderLiteral { kind: rkind, items, quoted } = prev else { return }
+            remap_ids_u32(ids, mut items)
+            kind = .ReaderLiteral { kind: rkind, items: move items, quoted }
+        }
+        .LiteralMap(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .LiteralMap(items) = prev else { return }
+            remap_ids_u32(ids, mut items)
+            kind = .LiteralMap(move items)
+        }
+        .LiteralSet(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .LiteralSet(items) = prev else { return }
+            remap_ids_u32(ids, mut items)
+            kind = .LiteralSet(move items)
+        }
+        .JsTemplate { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .JsTemplate { segments, args } = prev else { return }
+            remap_ids_u32(ids, mut args)
+            kind = .JsTemplate { segments: move segments, args: move args }
+        }
+        .Recur { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Recur { target, args } = prev else { return }
+            remap_ids_u32(ids, mut args)
+            kind = .Recur { target, args: move args }
+        }
+        .JsIndex { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .JsIndex { receiver, indices } = prev else { return }
+            remap_ids_u32(ids, mut indices)
+            kind = .JsIndex { receiver: remap_id_u32(ids, receiver), indices: move indices }
+        }
+        .Assert { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Assert { test_expr, message, form } = prev else { return }
+            kind = .Assert { test_expr: remap_id_u32(ids, test_expr), message: remap_opt_u32(ids, message), form }
+        }
+        .Binding { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Binding { bindings, body } = prev else { return }
+            remap_pairs_u32(ids, mut bindings)
+            kind = .Binding { bindings: move bindings, body: remap_id_u32(ids, body) }
+        }
+        .Try { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Try { body, catches, finally_expr } = prev else { return }
+            for c in mut catches {
+                c = light_cljs.ir.CatchClause { class: remap_opt_u32(ids, c.class), binding: c.binding, body: remap_id_u32(ids, c.body) }
+            }
+            kind = .Try { body: remap_id_u32(ids, body), catches: move catches, finally_expr: remap_opt_u32(ids, finally_expr) }
+        }
+        .Case { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Case { strict, keyword_tests, test_expr, branches, default_branch } = prev else { return }
+            remap_pairs_u32(ids, mut branches)
+            kind = .Case { strict, keyword_tests, test_expr: remap_id_u32(ids, test_expr), branches: move branches, default_branch: remap_opt_u32(ids, default_branch) }
+        }
+        .ExtendType { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .ExtendType { instance, return_target, target, methods } = prev else { return }
+            remap_dispatch_methods_u32(ids, mut methods)
+            kind = .ExtendType { instance, return_target, target: remap_id_u32(ids, target), methods: move methods }
+        }
+        .Reify { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Reify { metadata, captures, methods } = prev else { return }
+            remap_dispatch_methods_u32(ids, mut methods)
+            kind = .Reify { metadata: remap_opt_u32(ids, metadata), captures: move captures, methods: move methods }
+        }
+        .DefType { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .DefType { record, global, methods, layout } = prev else { return }
+            remap_dispatch_methods_u32(ids, mut methods)
+            let lv = layout.view()
+            let new_fields = clone_strs(lv.fields.view_of())
+            let next_layout = std.Box.new(light_cljs.ir.TypeLayout {
+                constructor: lv.constructor
+                body: remap_opt_u32(ids, lv.body)
+                masks: remap_opt_u32(ids, lv.masks)
+                map_constructor: lv.map_constructor
+                fields: move new_fields
+                mutable: lv.mutable
+            })
+            kind = .DefType { record, global, methods: move methods, layout: move next_layout }
+        }
+        _ => ()
+    }
+}
+
+@overflow(wrap)
+priv fn remap_expr_kind_u32(mut kind: light_cljs.ir.ExprKind, ids: [u32]) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+        | .LoadableType | .DefProtocol { .. } => ()
+        .CopyArguments(id) => { kind = .CopyArguments(remap_id_u32(ids, id)) }
+        .WithOutStr(id) => { kind = .WithOutStr(remap_id_u32(ids, id)) }
+        .Exists(id) => { kind = .Exists(remap_id_u32(ids, id)) }
+        .BindingExists(id) => { kind = .BindingExists(remap_id_u32(ids, id)) }
+        .BooleanHint(id) => { kind = .BooleanHint(remap_id_u32(ids, id)) }
+        .Throw(id) => { kind = .Throw(remap_id_u32(ids, id)) }
+        .Await(id) => { kind = .Await(remap_id_u32(ids, id)) }
+        .Property { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Property { receiver, property } = prev else { return }
+            kind = .Property { receiver: remap_id_u32(ids, receiver), property: move property }
+        }
+        .WithMeta { value, metadata } => { kind = .WithMeta { value: remap_id_u32(ids, value), metadata: remap_id_u32(ids, metadata) } }
+        .Var { definition, value, symbol, metadata } => { kind = .Var { definition, value: remap_id_u32(ids, value), symbol, metadata: remap_opt_u32(ids, metadata) } }
+        .SetGlobal { target, value } => { kind = .SetGlobal { target: remap_id_u32(ids, target), value: remap_id_u32(ids, value) } }
+        .If { test_expr, yes, no } => { kind = .If { test_expr: remap_id_u32(ids, test_expr), yes: remap_id_u32(ids, yes), no: remap_id_u32(ids, no) } }
+        .InstanceOf { class, value } => { kind = .InstanceOf { class: remap_id_u32(ids, class), value: remap_id_u32(ids, value) } }
+        .List(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .List(items) = prev else { return }
+            remap_ids_u32(ids, mut items)
+            kind = .List(move items)
+        }
+        .Vector(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Vector(items) = prev else { return }
+            remap_ids_u32(ids, mut items)
+            kind = .Vector(move items)
+        }
+        .Map(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Map(items) = prev else { return }
+            remap_ids_u32(ids, mut items)
+            kind = .Map(move items)
+        }
+        .Set(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Set(items) = prev else { return }
+            remap_ids_u32(ids, mut items)
+            kind = .Set(move items)
+        }
+        .Do(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Do(items) = prev else { return }
+            remap_ids_u32(ids, mut items)
+            kind = .Do(move items)
+        }
+        .MethodCall { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .MethodCall { receiver, method, args } = prev else { return }
+            remap_ids_u32(ids, mut args)
+            kind = .MethodCall { receiver: remap_id_u32(ids, receiver), method, args: move args }
+        }
+        .Construct { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Construct { callee, args } = prev else { return }
+            remap_ids_u32(ids, mut args)
+            kind = .Construct { callee: remap_id_u32(ids, callee), args: move args }
+        }
+        .Call { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Call { callee, args } = prev else { return }
+            remap_ids_u32(ids, mut args)
+            kind = .Call { callee: remap_id_u32(ids, callee), args: move args }
+        }
+        .Def { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Def { global, init, test_expr, once } = prev else { return }
+            kind = .Def { global, init: remap_opt_u32(ids, init), test_expr: remap_opt_u32(ids, test_expr), once }
+        }
+        .Let { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Let { bindings, body } = prev else { return }
+            remap_inits_u32(ids, mut bindings)
+            kind = .Let { bindings: move bindings, body: remap_id_u32(ids, body) }
+        }
+        .LetFn { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .LetFn { bindings, body } = prev else { return }
+            remap_inits_u32(ids, mut bindings)
+            kind = .LetFn { bindings: move bindings, body: remap_id_u32(ids, body) }
+        }
+        .Loop { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Loop { target, bindings, body } = prev else { return }
+            remap_inits_u32(ids, mut bindings)
+            kind = .Loop { target, bindings: move bindings, body: remap_id_u32(ids, body) }
+        }
+        .Fn { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Fn { name, methods } = prev else { return }
+            remap_methods_u32(ids, mut methods)
+            kind = .Fn { name, methods: move methods }
+        }
+        _ => remap_expr_kind_u32_rare(mut kind, ids)
+    }
+}
+
+priv fn remap_program_side_tables_u32(mut prog: light_cljs.ir.Program, ids: [u32]) {
+    prog.root = remap_id_u32(ids, prog.root)
+    for g in mut prog.globals {
+        g.metadata = remap_opt_u32(ids, g.metadata)
+    }
+    let old_ns = std.mem.replace(mut prog.namespace_entries, Map.new())
+    let new_ns: Map<light_cljs.ir.ExprId, str> = Map.new()
+    let old_ns_keys = old_ns.keys_view()
+    for ki in 0..old_ns_keys.len() {
+        let k = old_ns_keys[ki]
+        if old_ns.get_cloned(k) is .Some(v) {
+            new_ns.insert(remap_id_u32(ids, k), move v)
+        }
+    }
+    prog.namespace_entries = move new_ns
+
+    let old_mf = std.mem.replace(mut prog.macro_functions, Set.new())
+    let new_mf: Set<light_cljs.ir.ExprId> = Set.new()
+    let old_mf_items = old_mf.items_view()
+    for mi in 0..old_mf_items.len() {
+        let _ = new_mf.insert(remap_id_u32(ids, old_mf_items[mi]))
+    }
+    prog.macro_functions = move new_mf
+
+    for lt in mut prog.lazy_targets {
+        lt = light_cljs.ir.LazyTarget {
+            site: remap_id_u32(ids, lt.site)
+            ns_index: lt.ns_index
+            global: lt.global
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn drop_program_with_slots(move prog: light_cljs.ir.Program, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
+    let n = prog.exprs.len()
+    if slots.count > 1 && n >= 16384 {
+        let chunk_len = light_cljs.scheduler.uniform_chunk_size(slots, n, 2048)
+        std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, n), chunk_len) { _, mut ch =>
+            for elem in mut ch {
+                elem.kind = .Nil
+            }
+        }
+        let nl = prog.locals.len()
+        if nl >= 4096 {
+            let lc = light_cljs.scheduler.uniform_chunk_size(slots, nl, 2048)
+            std.tasks.par_for_chunks_mut(mut prog.locals.items.slice_mut(0, nl), lc) { _, mut ch =>
+                for elem in mut ch {
+                    elem.name = ""
+                }
+            }
+        }
+        let ng = prog.globals.len()
+        if ng >= 4096 {
+            let gc = light_cljs.scheduler.uniform_chunk_size(slots, ng, 2048)
+            std.tasks.par_for_chunks_mut(mut prog.globals.items.slice_mut(0, ng), gc) { _, mut ch =>
+                for elem in mut ch {
+                    elem.ns = ""
+                    elem.name = ""
+                }
+            }
+        }
+        let ns = prog.strings.len()
+        if ns >= 4096 {
+            let sc = light_cljs.scheduler.uniform_chunk_size(slots, ns, 2048)
+            std.tasks.par_for_chunks_mut(mut prog.strings.items.slice_mut(0, ns), sc) { _, mut ch =>
+                for elem in mut ch {
+                    elem = []
+                }
+            }
+        }
+        let nr = prog.recur_targets.len()
+        if nr >= 4096 {
+            let rc = light_cljs.scheduler.uniform_chunk_size(slots, nr, 2048)
+            std.tasks.par_for_chunks_mut(mut prog.recur_targets.items.slice_mut(0, nr), rc) { _, mut ch =>
+                for elem in mut ch {
+                    elem.params = []
+                    elem.argument_slots = []
+                }
+            }
+        }
+    }
+}
+
+pub fn compact_expressions_with_live_with_slots(
+    mut prog: light_cljs.ir.Program,
+    move pre_live: Option<light_cljs.bitset.BitSet>,
+    slots: light_cljs.scheduler.Slots
+) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    let empty_ids: Vec<u32> = []
+    match compact_expressions_with_live_scratch(mut prog, move pre_live, move empty_ids, slots) {
+        .Some((origins, _)) => .Some(move origins)
+        .None => .None
+    }
 }
 
 pub fn compact_expressions_with_slots(
