@@ -35,6 +35,13 @@ pub fn TerseRuntime.embedded() -> TerseRuntime {
     TerseRuntime { bindings, kept_list, globals_list, units }
 }
 
+pub fn TerseRuntime.embedded_light() -> TerseRuntime {
+    let bindings = light_cljs.terse_runtime_data.terse_bindings()
+    let kept_list = light_cljs.terse_runtime_data.terse_kept()
+    let globals_list = light_cljs.terse_runtime_data.terse_globals()
+    TerseRuntime { bindings, kept_list, globals_list, units: [] }
+}
+
 priv fn bsearch_str_idx(xs: [str], target: str) -> Option<u64> {
     let tb: [u8] = target
     let lo: u64 = 0

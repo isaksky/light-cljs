@@ -1,0 +1,2390 @@
+namespace light_cljs.incremental_prepare
+
+// Sound, deterministic incremental release prepare & emit cache (`BIP2`).
+// Split across 3 files under `<cache_dir>/v1/inc-prep/`:
+// - `<key>.state.bin`: compact mutable state (`meta_hash`, `ns_hashes`,
+//   `file_hashes`, `RuntimeKey`, stem tables, `leaf_keyed`, `chunks.json`).
+// - `<key>.ext.bin`: immutable inter-namespace symbol/shape tables (loaded
+//   only on Fast Path B, never rewritten on leaf edits).
+// - `<key>.prefix.bin`: immutable keyed prefix JS (never rewritten on leaf edits).
+
+priv const CACHE_SUBDIR: str = "v1/inc-prep"
+priv const STATE_MAGIC: str = "BIS2"
+priv const EXT_MAGIC: str = "BIE2"
+priv const PREFIX_MAGIC: str = "BPP2"
+priv const FORMAT_VERSION: u32 = 3
+priv const MAX_CACHE_BYTES: u64 = 128u64 << 20
+priv const MAX_PULLED_DEFS: u64 = 64
+priv const MAX_PULLED_EXPRS: u64 = 512
+
+pub struct IncBuildOutcome {
+    pub hit: bool
+    pub kind: u8
+    pub files: Vec<(str, str)>
+    pub prepare_ns: u64
+    pub emission_ns: u64
+}
+
+pub fn IncBuildOutcome.miss() -> IncBuildOutcome {
+    IncBuildOutcome { hit: false, kind: 0, files: [], prepare_ns: 0, emission_ns: 0 }
+}
+
+@derive(Eq, Show)
+pub struct ExtGlobalMeta {
+    pub ns: str
+    pub name: str
+    pub short_name: str
+    pub type_bits: u32
+    pub closed: bool
+    pub arity: u64
+    pub has_dispatcher: bool
+    pub arg_type_unions: Vec<u32>
+}
+
+pub struct IncPreSnapshot {
+    pub build_key: str
+    pub meta_hash: light_cljs.sha256.Digest
+    pub ns_names: Vec<str>
+    pub ns_hashes: Vec<light_cljs.sha256.Digest>
+    pub file_hashes: Vec<(str, u64, u64)>
+    pub leaf_ns: str
+    pub leaf_exports: Vec<(str, str)>
+    pub pre_leaf_ext_refs: Vec<(str, str)>
+}
+
+priv struct CachedState {
+    meta_hash: light_cljs.sha256.Digest
+    ns_names: Vec<str>
+    ns_hashes: Vec<light_cljs.sha256.Digest>
+    file_hashes: Vec<(str, u64, u64)>
+    rk_key: str
+    rk_hash: Option<str>
+    rk_has_names: bool
+    rk_codes: Vec<(str, str)>
+    rk_table: str
+    rk_uses_stems: Vec<str>
+    rk_escaped_stems: Vec<str>
+    kept_runtime_units: Vec<bool>
+    prefix_has_host: bool
+    prefix_has_package: bool
+    prefix_has_truth: bool
+    use_nested: bool
+    short_names: bool
+    leaf_emitted_ext_deps: Vec<(str, str)>
+    inlined_prefix_globals: Vec<(str, str)>
+    leaf_exports: Vec<(str, str)>
+    out_file_name: str
+    chunks_json: str
+    suffix: str
+    leaf_keyed: str
+}
+
+priv struct CachedExtTables {
+    ext_globals: Vec<ExtGlobalMeta>
+    prefix_used_short: Vec<str>
+    rt_short_names: Vec<(str, str)>
+}
+
+priv struct NsPartition {
+    ns_order: Vec<u64>
+    ns_forms: Vec<Vec<light_cljs.ir.ExprId>>
+    leaf_ns_idx: u64
+    leaf_split_form: light_cljs.ir.ExprId
+}
+
+// -- Ordering & hashing helpers ---------------------------------------------
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    std.bytes.cmp(ab, bb)
+}
+
+priv fn cmp_pair(a: (str, str), b: (str, str)) -> Ordering {
+    let c = cmp_str(a.0, b.0)
+    if c != .Equal { c } else { cmp_str(a.1, b.1) }
+}
+
+priv fn pair_key(ns: str, name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(ns.len() + name.len() + 1)
+    b.push_str(ns)
+    b.push_byte(0u8)
+    b.push_str(name)
+    std.bytes.Bytes.into_str(move b) ?? ""
+}
+
+@overflow(wrap)
+priv fn digest_from_bytes32(b: [u8; 32]) -> light_cljs.sha256.Digest {
+    light_cljs.sha256.Digest {
+        d0: (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
+        d1: (b[4].to_u32() << 24) | (b[5].to_u32() << 16) | (b[6].to_u32() << 8) | b[7].to_u32()
+        d2: (b[8].to_u32() << 24) | (b[9].to_u32() << 16) | (b[10].to_u32() << 8) | b[11].to_u32()
+        d3: (b[12].to_u32() << 24) | (b[13].to_u32() << 16) | (b[14].to_u32() << 8) | b[15].to_u32()
+        d4: (b[16].to_u32() << 24) | (b[17].to_u32() << 16) | (b[18].to_u32() << 8) | b[19].to_u32()
+        d5: (b[20].to_u32() << 24) | (b[21].to_u32() << 16) | (b[22].to_u32() << 8) | b[23].to_u32()
+        d6: (b[24].to_u32() << 24) | (b[25].to_u32() << 16) | (b[26].to_u32() << 8) | b[27].to_u32()
+        d7: (b[28].to_u32() << 24) | (b[29].to_u32() << 16) | (b[30].to_u32() << 8) | b[31].to_u32()
+    }
+}
+
+priv fn sha256_bytes(data: [u8]) -> light_cljs.sha256.Digest {
+    digest_from_bytes32(std.crypto.sha256(data))
+}
+
+// Fast 64-bit chunked word-mix checksum for local cache file framing integrity.
+@overflow(wrap)
+priv fn integrity_tag(data: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64 ^ (data.len() * 0x9e3779b97f4a7c15u64)
+    let n = data.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let w = br_load_u64_le(data, i)
+        h = (h ^ w) * 0xbf58476d1ce4e5b9u64
+        h = h ^ (h >> 30)
+        i += 8
+    }
+    if i < n {
+        let tail: u64 = 0
+        let shift: u32 = 0
+        while i < n {
+            tail = tail | (data[i].to_u64() << shift)
+            shift += 8
+            i += 1
+        }
+        h = (h ^ tail) * 0x94d049bb133111ebu64
+    }
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u64
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebu64
+    h ^ (h >> 31)
+}
+
+priv fn digest_eq(a: light_cljs.sha256.Digest, b: light_cljs.sha256.Digest) -> bool {
+    a.d0 == b.d0 && a.d1 == b.d1 && a.d2 == b.d2 && a.d3 == b.d3
+        && a.d4 == b.d4 && a.d5 == b.d5 && a.d6 == b.d6 && a.d7 == b.d7
+}
+
+priv fn str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn pair_vec_eq(a: [(str, str)], b: [(str, str)]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false }
+    }
+    true
+}
+
+priv fn file_hash_vec_eq(a: [(str, u64, u64)], b: [(str, u64, u64)]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 || a[i].2 != b[i].2 { return false }
+    }
+    true
+}
+
+priv fn sort_unique_pairs(mut xs: Vec<(str, str)>) {
+    if xs.len() <= 1 { return }
+    xs.sort_by({ a, b => cmp_pair(a, b) })
+    let w: u64 = 1
+    for i in 1..xs.len() {
+        if xs[i].0 != xs[w - 1].0 || xs[i].1 != xs[w - 1].1 {
+            if w != i {
+                xs[w] = (xs[i].0.clone(), xs[i].1.clone())
+            }
+            w += 1
+        }
+    }
+    while xs.len() > w {
+        let _ = xs.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn sort_unique_strs(mut xs: Vec<str>) {
+    if xs.len() <= 1 { return }
+    xs.sort_by({ a, b => cmp_str(a, b) })
+    let w: u64 = 1
+    for i in 1..xs.len() {
+        if xs[i] != xs[w - 1] {
+            if w != i {
+                xs[w] = xs[i].clone()
+            }
+            w += 1
+        }
+    }
+    while xs.len() > w {
+        let _ = xs.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn bsearch_ext_global(xs: [ExtGlobalMeta], ns: str, name: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = cmp_str(xs[mid].ns, ns)
+        let ord = if c != .Equal { c } else { cmp_str(xs[mid].name, name) }
+        match ord {
+            .Equal => return .Some(mid)
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+// -- Compact LE binary codec ------------------------------------------------
+
+priv fn bw_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn bw_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+
+priv fn bw_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_le(v)
+}
+
+priv fn bw_str(mut b: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    b.push_u64_le(bs.len())
+    b.push_bytes(bs)
+}
+
+priv fn bw_digest(mut b: std.bytes.Bytes, d: light_cljs.sha256.Digest) {
+    for i in 0..8u64 {
+        b.push_u32_le(d.word(i))
+    }
+}
+
+priv fn bw_str_vec(mut b: std.bytes.Bytes, xs: [str]) {
+    b.push_u64_le(xs.len())
+    for i in 0..xs.len() { bw_str(mut b, xs[i]) }
+}
+
+priv fn bw_pair_vec(mut b: std.bytes.Bytes, xs: [(str, str)]) {
+    b.push_u64_le(xs.len())
+    for i in 0..xs.len() {
+        bw_str(mut b, xs[i].0)
+        bw_str(mut b, xs[i].1)
+    }
+}
+
+priv fn bw_file_hashes(mut b: std.bytes.Bytes, xs: [(str, u64, u64)]) {
+    b.push_u64_le(xs.len())
+    for i in 0..xs.len() {
+        bw_str(mut b, xs[i].0)
+        bw_u64(mut b, xs[i].1)
+        bw_u64(mut b, xs[i].2)
+    }
+}
+
+priv fn bw_bool_vec(mut b: std.bytes.Bytes, xs: [bool]) {
+    b.push_u64_le(xs.len())
+    for i in 0..xs.len() { bw_bool(mut b, xs[i]) }
+}
+
+priv fn bw_u32_vec(mut b: std.bytes.Bytes, xs: [u32]) {
+    b.push_u64_le(xs.len())
+    for i in 0..xs.len() { bw_u32(mut b, xs[i]) }
+}
+
+priv fn bw_seal(move b: std.bytes.Bytes) -> Vec<u8> {
+    let tag = integrity_tag(b.view_of())
+    b.push_u64_le(tag)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@derive(Copy)
+priv struct BinReader {
+    data: [u8]
+    pos: u64
+    ok: bool
+}
+
+priv fn br_new(data: [u8], magic: str) -> BinReader {
+    let r = BinReader { data, pos: 0, ok: true }
+    let mb: [u8] = magic
+    if data.len() < mb.len() + 8 {
+        r.ok = false
+        return r
+    }
+    for i in 0..mb.len() {
+        if data[i] != mb[i] {
+            r.ok = false
+            return r
+        }
+    }
+    let body_len = data.len() - 8
+    let expected = br_load_u64_le(data, body_len)
+    if integrity_tag(data[0..body_len]) != expected {
+        r.ok = false
+        return r
+    }
+    r.data = data[0..body_len]
+    r.pos = mb.len()
+    r
+}
+
+@overflow(wrap)
+priv fn br_load_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+        | (data[off + 4].to_u64() << 32)
+        | (data[off + 5].to_u64() << 40)
+        | (data[off + 6].to_u64() << 48)
+        | (data[off + 7].to_u64() << 56)
+}
+
+@overflow(wrap)
+priv fn br_load_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+priv fn br_u8(mut r: BinReader) -> u8 {
+    if !r.ok || r.pos + 1 > r.data.len() { r.ok = false; return 0u8 }
+    let v = r.data[r.pos]
+    r.pos += 1
+    v
+}
+
+priv fn br_bool(mut r: BinReader) -> bool {
+    let v = br_u8(mut r)
+    if v > 1u8 { r.ok = false; return false }
+    v == 1u8
+}
+
+priv fn br_u32(mut r: BinReader) -> u32 {
+    if !r.ok || r.pos + 4 > r.data.len() { r.ok = false; return 0u32 }
+    let v = br_load_u32_le(r.data, r.pos)
+    r.pos += 4
+    v
+}
+
+priv fn br_u64(mut r: BinReader) -> u64 {
+    if !r.ok || r.pos + 8 > r.data.len() { r.ok = false; return 0 }
+    let v = br_load_u64_le(r.data, r.pos)
+    r.pos += 8
+    v
+}
+
+priv fn br_str(mut r: BinReader) -> str {
+    let n = br_u64(mut r)
+    if !r.ok || n > r.data.len() - r.pos { r.ok = false; return "" }
+    let sl = r.data[r.pos..(r.pos + n)]
+    r.pos += n
+    std.text.from_utf8_slice(sl) catch {
+        std.Malformed { .. } => { r.ok = false; "" }
+    }
+}
+
+priv fn br_digest(mut r: BinReader) -> light_cljs.sha256.Digest {
+    let d0 = br_u32(mut r)
+    let d1 = br_u32(mut r)
+    let d2 = br_u32(mut r)
+    let d3 = br_u32(mut r)
+    let d4 = br_u32(mut r)
+    let d5 = br_u32(mut r)
+    let d6 = br_u32(mut r)
+    let d7 = br_u32(mut r)
+    light_cljs.sha256.Digest { d0, d1, d2, d3, d4, d5, d6, d7 }
+}
+
+priv fn br_str_vec(mut r: BinReader) -> Vec<str> {
+    let n = br_u64(mut r)
+    if !r.ok || n > r.data.len() - r.pos { r.ok = false; return [] }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(br_str(mut r))
+        if !r.ok { return [] }
+    }
+    out
+}
+
+priv fn br_pair_vec(mut r: BinReader) -> Vec<(str, str)> {
+    let n = br_u64(mut r)
+    if !r.ok || n > r.data.len() - r.pos { r.ok = false; return [] }
+    let out: Vec<(str, str)> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let a = br_str(mut r)
+        let b = br_str(mut r)
+        if !r.ok { return [] }
+        out.push((move a, move b))
+    }
+    out
+}
+
+priv fn br_file_hashes(mut r: BinReader) -> Vec<(str, u64, u64)> {
+    let n = br_u64(mut r)
+    if !r.ok || n > r.data.len() - r.pos { r.ok = false; return [] }
+    let out: Vec<(str, u64, u64)> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let p = br_str(mut r)
+        let sz = br_u64(mut r)
+        let tg = br_u64(mut r)
+        if !r.ok { return [] }
+        out.push((move p, sz, tg))
+    }
+    out
+}
+
+priv fn br_bool_vec(mut r: BinReader) -> Vec<bool> {
+    let n = br_u64(mut r)
+    if !r.ok || n > r.data.len() - r.pos { r.ok = false; return [] }
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(br_bool(mut r))
+        if !r.ok { return [] }
+    }
+    out
+}
+
+priv fn br_u32_vec(mut r: BinReader) -> Vec<u32> {
+    let n = br_u64(mut r)
+    if !r.ok || n * 4 > r.data.len() - r.pos { r.ok = false; return [] }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(br_u32(mut r))
+        if !r.ok { return [] }
+    }
+    out
+}
+
+priv fn encode_state(s: CachedState) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16384)
+    b.push_str(STATE_MAGIC)
+    bw_u32(mut b, FORMAT_VERSION)
+    bw_digest(mut b, s.meta_hash)
+    bw_str_vec(mut b, s.ns_names.view_of())
+    bw_u64(mut b, s.ns_hashes.len())
+    for i in 0..s.ns_hashes.len() { bw_digest(mut b, s.ns_hashes[i]) }
+    bw_file_hashes(mut b, s.file_hashes.view_of())
+    bw_str(mut b, s.rk_key)
+    match s.rk_hash {
+        .Some(h) => { bw_bool(mut b, true); bw_str(mut b, h) }
+        .None => bw_bool(mut b, false)
+    }
+    bw_bool(mut b, s.rk_has_names)
+    bw_pair_vec(mut b, s.rk_codes.view_of())
+    bw_str(mut b, s.rk_table)
+    bw_str_vec(mut b, s.rk_uses_stems.view_of())
+    bw_str_vec(mut b, s.rk_escaped_stems.view_of())
+    bw_bool_vec(mut b, s.kept_runtime_units.view_of())
+    bw_bool(mut b, s.prefix_has_host)
+    bw_bool(mut b, s.prefix_has_package)
+    bw_bool(mut b, s.prefix_has_truth)
+    bw_bool(mut b, s.use_nested)
+    bw_bool(mut b, s.short_names)
+    bw_pair_vec(mut b, s.leaf_emitted_ext_deps.view_of())
+    bw_pair_vec(mut b, s.inlined_prefix_globals.view_of())
+    bw_pair_vec(mut b, s.leaf_exports.view_of())
+    bw_str(mut b, s.out_file_name)
+    bw_str(mut b, s.chunks_json)
+    bw_str(mut b, s.suffix)
+    bw_str(mut b, s.leaf_keyed)
+    bw_seal(move b)
+}
+
+priv fn decode_state(data: [u8]) -> Option<CachedState> {
+    let r = br_new(data, STATE_MAGIC)
+    if !r.ok { return .None }
+    let ver = br_u32(mut r)
+    if !r.ok || ver != FORMAT_VERSION { return .None }
+    let meta_hash = br_digest(mut r)
+    let ns_names = br_str_vec(mut r)
+    let nh = br_u64(mut r)
+    if !r.ok || nh != ns_names.len() { return .None }
+    let ns_hashes: Vec<light_cljs.sha256.Digest> = Vec.with_capacity(nh)
+    for _ in 0..nh {
+        ns_hashes.push(br_digest(mut r))
+        if !r.ok { return .None }
+    }
+    let file_hashes = br_file_hashes(mut r)
+    let rk_key = br_str(mut r)
+    let rk_hash: Option<str> = if br_bool(mut r) { .Some(br_str(mut r)) } else { .None }
+    let rk_has_names = br_bool(mut r)
+    let rk_codes = br_pair_vec(mut r)
+    let rk_table = br_str(mut r)
+    let rk_uses_stems = br_str_vec(mut r)
+    let rk_escaped_stems = br_str_vec(mut r)
+    let kept_runtime_units = br_bool_vec(mut r)
+    let prefix_has_host = br_bool(mut r)
+    let prefix_has_package = br_bool(mut r)
+    let prefix_has_truth = br_bool(mut r)
+    let use_nested = br_bool(mut r)
+    let short_names = br_bool(mut r)
+    let leaf_emitted_ext_deps = br_pair_vec(mut r)
+    let inlined_prefix_globals = br_pair_vec(mut r)
+    let leaf_exports = br_pair_vec(mut r)
+    let out_file_name = br_str(mut r)
+    let chunks_json = br_str(mut r)
+    let suffix = br_str(mut r)
+    let leaf_keyed = br_str(mut r)
+    if !r.ok || r.pos != r.data.len() { return .None }
+    .Some(CachedState {
+        meta_hash, ns_names, ns_hashes, file_hashes,
+        rk_key, rk_hash, rk_has_names, rk_codes, rk_table,
+        rk_uses_stems, rk_escaped_stems,
+        kept_runtime_units, prefix_has_host, prefix_has_package, prefix_has_truth,
+        use_nested, short_names, leaf_emitted_ext_deps, inlined_prefix_globals,
+        leaf_exports, out_file_name, chunks_json, suffix, leaf_keyed
+    })
+}
+
+priv fn encode_ext_tables(ext: CachedExtTables) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(65536)
+    b.push_str(EXT_MAGIC)
+    bw_u32(mut b, FORMAT_VERSION)
+    bw_u64(mut b, ext.ext_globals.len())
+    for i in 0..ext.ext_globals.len() {
+        let eg = ext.ext_globals[i]
+        bw_str(mut b, eg.ns)
+        bw_str(mut b, eg.name)
+        bw_str(mut b, eg.short_name)
+        bw_u32(mut b, eg.type_bits)
+        bw_bool(mut b, eg.closed)
+        bw_u64(mut b, eg.arity)
+        bw_bool(mut b, eg.has_dispatcher)
+        bw_u32_vec(mut b, eg.arg_type_unions.view_of())
+    }
+    bw_str_vec(mut b, ext.prefix_used_short.view_of())
+    bw_pair_vec(mut b, ext.rt_short_names.view_of())
+    bw_seal(move b)
+}
+
+priv fn decode_ext_tables(data: [u8]) -> Option<CachedExtTables> {
+    let r = br_new(data, EXT_MAGIC)
+    if !r.ok { return .None }
+    let ver = br_u32(mut r)
+    if !r.ok || ver != FORMAT_VERSION { return .None }
+    let eg_len = br_u64(mut r)
+    if !r.ok || eg_len > r.data.len() - r.pos { return .None }
+    let ext_globals: Vec<ExtGlobalMeta> = Vec.with_capacity(eg_len)
+    for _ in 0..eg_len {
+        let ns = br_str(mut r)
+        let name = br_str(mut r)
+        let short_name = br_str(mut r)
+        let type_bits = br_u32(mut r)
+        let closed = br_bool(mut r)
+        let arity = br_u64(mut r)
+        let has_dispatcher = br_bool(mut r)
+        let arg_type_unions = br_u32_vec(mut r)
+        if !r.ok { return .None }
+        ext_globals.push(ExtGlobalMeta {
+            ns, name, short_name, type_bits, closed, arity, has_dispatcher, arg_type_unions
+        })
+    }
+    let prefix_used_short = br_str_vec(mut r)
+    let rt_short_names = br_pair_vec(mut r)
+    if !r.ok || r.pos != r.data.len() { return .None }
+    .Some(CachedExtTables { ext_globals, prefix_used_short, rt_short_names })
+}
+
+priv fn encode_prefix(prefix_keyed: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(prefix_keyed.len() + 24)
+    b.push_str(PREFIX_MAGIC)
+    bw_str(mut b, prefix_keyed)
+    bw_seal(move b)
+}
+
+priv fn decode_prefix_range(data: [u8]) -> Option<(u64, u64)> {
+    let r = br_new(data, PREFIX_MAGIC)
+    if !r.ok { return .None }
+    let n = br_u64(mut r)
+    if !r.ok || n > r.data.len() - r.pos { return .None }
+    let st = r.pos
+    let en = st + n
+    if en != r.data.len() { return .None }
+    .Some((st, en))
+}
+
+priv fn write_cache_atomic(path: str, data: [u8]) needs { std.sys.Fs } {
+    let tmp = "${path}.tmp"
+    let wr = try light_cljs.fs_write.write_bytes(tmp, data)
+    if wr is .Err(_) {
+        return
+    }
+    match try std.sys.Fs.rename(tmp, path) {
+        .Ok(_) => ()
+        .Err(_) => {
+            match try std.sys.Fs.remove(tmp) {
+                .Ok(_) | .Err(_) => ()
+            }
+        }
+    }
+}
+
+priv fn inc_dir_path(cache_dir: str) -> str {
+    std.path.join_in(std.path.host_flavor(), cache_dir, CACHE_SUBDIR)
+}
+
+priv fn state_path(cache_dir: str, build_key: str) -> str {
+    std.path.join_in(std.path.host_flavor(), inc_dir_path(cache_dir), "${build_key}.state.bin")
+}
+
+priv fn ext_path(cache_dir: str, build_key: str) -> str {
+    std.path.join_in(std.path.host_flavor(), inc_dir_path(cache_dir), "${build_key}.ext.bin")
+}
+
+priv fn prefix_path(cache_dir: str, build_key: str) -> str {
+    std.path.join_in(std.path.host_flavor(), inc_dir_path(cache_dir), "${build_key}.prefix.bin")
+}
+
+// -- Eligibility, build key, partitioning -----------------------------------
+
+priv fn is_eligible(prog: light_cljs.ir.Program, app_opts: light_cljs.application.ApplicationOptions) -> bool {
+    app_opts.optimize.is_advanced()
+        && !app_opts.pseudo_names
+        && prog.has_module
+        && prog.lazy_targets.is_empty()
+        && prog.namespaces.len() >= 2
+}
+
+pub fn compute_build_key(
+    level: light_cljs.opt_level.OptimizationLevel
+    pseudo_names: bool
+    runtime_key: Option<str>
+    defines: [light_cljs.defines.Define]
+    _prog: light_cljs.ir.Program
+    mod_fp: light_cljs.sha256.Digest
+) -> str {
+    let fp = light_cljs.sha256.Fingerprint.new("light-cljs inc-prep build key 2")
+    fp.number(FORMAT_VERSION.to_u64())
+    fp.text(level.name())
+    fp.flag(pseudo_names)
+    match runtime_key {
+        .Some(k) => { fp.present(); fp.text(k) }
+        .None => fp.absent()
+    }
+    fp.digest(mod_fp)
+    let defs: Vec<light_cljs.defines.Define> = Vec.with_capacity(defines.len())
+    for i in 0..defines.len() {
+        let dv = match defines[i].value {
+            .Boolean(b) => light_cljs.defines.DefineValue.Boolean(b)
+            .Number(n) => light_cljs.defines.DefineValue.Number(n)
+            .String(s) => light_cljs.defines.DefineValue.String(s.clone())
+        }
+        defs.push(light_cljs.defines.Define { name: defines[i].name.clone(), value: move dv })
+    }
+    defs.sort_by({ a, b => cmp_str(a.name, b.name) })
+    fp.count(defs.len())
+    for i in 0..defs.len() {
+        fp.text(defs[i].name)
+        match defs[i].value {
+            .Boolean(b) => { fp.number(1); fp.flag(b) }
+            .Number(n) => { fp.number(2); fp.number(canon_f64_bits(n)) }
+            .String(s) => { fp.number(3); fp.text(s) }
+        }
+    }
+    fp.finish().hex()
+}
+
+priv fn compute_file_hashes(
+    files: [light_cljs.compiler.SourceFileEntry]
+    slots: light_cljs.scheduler.Slots
+) -> Vec<(str, u64, u64)> needs { std.tasks.Tasks } {
+    let n = files.len()
+    let out: Vec<(str, u64, u64)> = if slots.count > 1 && n >= 8 {
+        let ds = std.tasks.for_n_bounded(n, slots.count) { i =>
+            let bs: [u8] = files[i].source
+            (bs.len(), integrity_tag(bs))
+        }
+        let v: Vec<(str, u64, u64)> = Vec.with_capacity(n)
+        for i in 0..n { v.push((files[i].path.clone(), ds[i].0, ds[i].1)) }
+        v
+    } else {
+        let v: Vec<(str, u64, u64)> = Vec.with_capacity(n)
+        for i in 0..n {
+            let bs: [u8] = files[i].source
+            v.push((files[i].path.clone(), bs.len(), integrity_tag(bs)))
+        }
+        v
+    }
+    out.sort_by({ a, b => cmp_str(a.0, b.0) })
+    out
+}
+
+priv fn partition_root_by_ns(prog: light_cljs.ir.Program) -> Option<NsPartition> {
+    if prog.namespaces.len() < 2 { return .None }
+    let .Do(items) = prog.exprs[prog.root.index].kind else { return .None }
+    if items.is_empty() { return .None }
+    let ns_to_idx: Map<str, u64> = Map.with_capacity(prog.namespaces.len() * 2 + 8)
+    for ni in 0..prog.namespaces.len() {
+        ns_to_idx.insert(prog.namespaces[ni].clone(), ni)
+    }
+    let ns_forms: Vec<Vec<light_cljs.ir.ExprId>> = Vec.with_capacity(prog.namespaces.len())
+    for _ in 0..prog.namespaces.len() { ns_forms.push([]) }
+    let ns_order: Vec<u64> = []
+    let seen_ns = std.Vec.filled(prog.namespaces.len(), false)
+    let cur_ns: Option<u64> = .None
+    let last_ns_start_item: Option<light_cljs.ir.ExprId> = .None
+    for i in 0..items.len() {
+        let id = items[i]
+        if prog.namespace_entries.get_view(id) is .Some(ns_name) {
+            let .Some(ni) = ns_to_idx.lookup(ns_name) else { return .None }
+            if cur_ns != .Some(ni) {
+                last_ns_start_item = .Some(id)
+                cur_ns = .Some(ni)
+                if !seen_ns[ni] {
+                    seen_ns[ni] = true
+                    ns_order.push(ni)
+                }
+            }
+            ns_forms[ni].push(id)
+        } else {
+            let .Some(ni) = cur_ns else { return .None }
+            ns_forms[ni].push(id)
+        }
+    }
+    let .Some(leaf_ns_idx) = cur_ns else { return .None }
+    let .Some(leaf_split_form) = last_ns_start_item else { return .None }
+    if ns_order.len() < 2 { return .None }
+    let first_seen = ns_order[ns_order.len() - 1]
+    if first_seen != leaf_ns_idx { return .None }
+    let saw_leaf_split = false
+    for i in 0..items.len() {
+        let id = items[i]
+        if id.index == leaf_split_form.index {
+            saw_leaf_split = true
+        }
+        if prog.namespace_entries.get_view(id) is .Some(ns_name) {
+            if ns_name == prog.namespaces[leaf_ns_idx] && !saw_leaf_split {
+                return .None
+            }
+            if ns_name != prog.namespaces[leaf_ns_idx] && saw_leaf_split {
+                return .None
+            }
+        }
+    }
+    .Some(NsPartition { ns_order, ns_forms, leaf_ns_idx, leaf_split_form })
+}
+
+pub fn find_leaf_split_form(prog: light_cljs.ir.Program, leaf_ns: str) -> Option<light_cljs.ir.ExprId> {
+    let .Do(items) = prog.exprs[prog.root.index].kind else { return .None }
+    let found: Option<light_cljs.ir.ExprId> = .None
+    for i in 0..items.len() {
+        let id = items[i]
+        if prog.namespace_entries.get_view(id) is .Some(ns_name) {
+            if ns_name == leaf_ns {
+                if found.is_none() {
+                    found = .Some(id)
+                }
+            } else if found.is_some() {
+                return .None
+            }
+        }
+    }
+    found
+}
+
+// -- Zero-alloc canonical structural IR hashing -----------------------------
+
+priv fn canon_f64_bits(v: f64) -> u64 {
+    if v.is_nan() { 0x7ff8_0000_0000_0000u64 } else { v.to_bits() }
+}
+
+priv fn lit_kind_tag(k: light_cljs.compiler_data.CompilerLiteralKind) -> u64 {
+    match k {
+        .BigInteger => 1
+        .Regex => 2
+        .Instant => 3
+        .Uuid => 4
+        .JsArray => 5
+        .JsObject => 6
+        .Queue => 7
+    }
+}
+
+priv fn hb_num(mut b: std.bytes.Bytes, n: u64) {
+    b.push_byte(4u8)
+    b.push_u64_le(n)
+}
+
+priv fn hb_flag(mut b: std.bytes.Bytes, v: bool) {
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn hb_text(mut b: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    b.push_byte(3u8)
+    b.push_u64_le(bs.len())
+    b.push_bytes(bs)
+}
+
+priv fn hb_u16_vec(mut b: std.bytes.Bytes, us: [u16]) {
+    b.push_byte(2u8)
+    b.push_u64_le(us.len())
+    for i in 0..us.len() {
+        let u = us[i]
+        b.push_byte((u & 0xff).to_u8())
+        b.push_byte((u >> 8).to_u8())
+    }
+}
+
+priv fn hb_named_lit(mut b: std.bytes.Bytes, nl: light_cljs.ir.NamedLiteral) {
+    match nl.ns {
+        .Some(ns) => { hb_flag(mut b, true); hb_u16_vec(mut b, ns.view_of()) }
+        .None => hb_flag(mut b, false)
+    }
+    hb_u16_vec(mut b, nl.name.view_of())
+}
+
+priv struct CanonWalk {
+    buf: std.bytes.Bytes
+    locals: Map<u64, u64>
+    recurs: Map<u64, u64>
+}
+
+priv fn CanonWalk.local_id(mut w: CanonWalk, _prog: light_cljs.ir.Program, l: light_cljs.ir.LocalId) {
+    match w.locals.lookup(l.index) {
+        .Some(cid) => hb_num(mut w.buf, cid)
+        .None => {
+            let cid = w.locals.len()
+            w.locals.insert(l.index, cid)
+            hb_num(mut w.buf, cid)
+        }
+    }
+}
+
+priv fn CanonWalk.recur_id(mut w: CanonWalk, prog: light_cljs.ir.Program, rt: light_cljs.ir.RecurTargetId) {
+    match w.recurs.lookup(rt.index) {
+        .Some(cid) => hb_num(mut w.buf, cid)
+        .None => {
+            let cid = w.recurs.len()
+            w.recurs.insert(rt.index, cid)
+            hb_num(mut w.buf, cid)
+            if rt.index < prog.recur_targets.len() {
+                let t = prog.recur_targets[rt.index]
+                hb_flag(mut w.buf, t.protocol_impl)
+                hb_flag(mut w.buf, t.receiver_from_this)
+                hb_num(mut w.buf, t.params.len())
+                for i in 0..t.params.len() { w.local_id(prog, t.params[i]) }
+                hb_num(mut w.buf, t.argument_slots.len())
+                for i in 0..t.argument_slots.len() {
+                    match t.argument_slots[i] {
+                        .Some(s) => { hb_flag(mut w.buf, true); hb_num(mut w.buf, s) }
+                        .None => hb_flag(mut w.buf, false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn hb_global_binding(mut b: std.bytes.Bytes, g: light_cljs.ir.GlobalBinding) {
+    hb_text(mut b, g.ns)
+    hb_text(mut b, g.name)
+    hb_flag(mut b, g.type_descriptor)
+    hb_flag(mut b, g.declared)
+    hb_flag(mut b, g.unbound)
+    hb_flag(mut b, g.constant)
+    hb_flag(mut b, g.define)
+    hb_flag(mut b, g.boolean_tag)
+    hb_flag(mut b, g.metadata.is_some())
+}
+
+priv fn CanonWalk.global_id(mut w: CanonWalk, prog: light_cljs.ir.Program, g: light_cljs.ir.GlobalId) {
+    if g.index < prog.globals.len() {
+        hb_global_binding(mut w.buf, prog.globals[g.index])
+    } else {
+        hb_num(mut w.buf, g.index)
+    }
+}
+
+priv fn CanonWalk.method(mut w: CanonWalk, prog: light_cljs.ir.Program, m: light_cljs.ir.FnMethod) {
+    hb_num(mut w.buf, m.params.len())
+    for i in 0..m.params.len() { w.local_id(prog, m.params[i]) }
+    match m.rest {
+        .Some(r) => { hb_flag(mut w.buf, true); w.local_id(prog, r) }
+        .None => hb_flag(mut w.buf, false)
+    }
+    w.recur_id(prog, m.target)
+    hb_num(mut w.buf, m.captures.len())
+    for i in 0..m.captures.len() { w.local_id(prog, m.captures[i]) }
+    hb_flag(mut w.buf, m.asynchronous)
+    w.expr(prog, m.body)
+}
+
+priv fn CanonWalk.dispatch_methods(mut w: CanonWalk, prog: light_cljs.ir.Program, ms: [light_cljs.ir.DispatchMethod]) {
+    hb_num(mut w.buf, ms.len())
+    for i in 0..ms.len() {
+        match ms[i].dispatch {
+            .Protocol(p) => { hb_num(mut w.buf, 1); hb_text(mut w.buf, p) }
+            .Builtin(b) => { hb_num(mut w.buf, 2); hb_text(mut w.buf, b) }
+        }
+        w.method(prog, ms[i].method)
+    }
+}
+
+priv fn CanonWalk.expr_list(mut w: CanonWalk, prog: light_cljs.ir.Program, xs: [light_cljs.ir.ExprId]) {
+    hb_num(mut w.buf, xs.len())
+    for i in 0..xs.len() { w.expr(prog, xs[i]) }
+}
+
+priv fn CanonWalk.expr(mut w: CanonWalk, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) {
+    let e = prog.exprs[id.index]
+    hb_num(mut w.buf, match e.context { .Value => 0, .Discard => 1, .Return => 2 })
+    match e.kind {
+        .Nil => w.buf.push_byte(1u8)
+        .Bool(b) => { w.buf.push_byte(2u8); hb_flag(mut w.buf, b) }
+        .Number(n) => { w.buf.push_byte(3u8); hb_num(mut w.buf, canon_f64_bits(n)) }
+        .String(s) => { w.buf.push_byte(4u8); hb_u16_vec(mut w.buf, prog.strings[s.index].view_of()) }
+        .ReaderLiteral { kind, items, quoted } => {
+            w.buf.push_byte(5u8)
+            hb_num(mut w.buf, lit_kind_tag(kind))
+            hb_flag(mut w.buf, quoted)
+            w.expr_list(prog, items.view_of())
+        }
+        .DefinitionTest { value, unit } => {
+            w.buf.push_byte(6u8); hb_num(mut w.buf, unit); w.expr(prog, value)
+        }
+        .NamespaceView { ns, value } => {
+            w.buf.push_byte(7u8); hb_u16_vec(mut w.buf, prog.strings[ns.index].view_of()); w.expr(prog, value)
+        }
+        .WithMeta { value, metadata } => {
+            w.buf.push_byte(8u8); w.expr(prog, value); w.expr(prog, metadata)
+        }
+        .Var { definition, value, symbol, metadata } => {
+            w.buf.push_byte(9u8)
+            hb_flag(mut w.buf, definition)
+            hb_named_lit(mut w.buf, prog.named_literals[symbol.index])
+            w.expr(prog, value)
+            match metadata {
+                .Some(m) => { hb_flag(mut w.buf, true); w.expr(prog, m) }
+                .None => hb_flag(mut w.buf, false)
+            }
+        }
+        .Keyword(k) => { w.buf.push_byte(10u8); hb_named_lit(mut w.buf, prog.named_literals[k.index]) }
+        .Symbol(s) => { w.buf.push_byte(11u8); hb_named_lit(mut w.buf, prog.named_literals[s.index]) }
+        .List(xs) => { w.buf.push_byte(12u8); w.expr_list(prog, xs.view_of()) }
+        .Vector(xs) => { w.buf.push_byte(13u8); w.expr_list(prog, xs.view_of()) }
+        .Map(xs) => { w.buf.push_byte(14u8); w.expr_list(prog, xs.view_of()) }
+        .Set(xs) => { w.buf.push_byte(15u8); w.expr_list(prog, xs.view_of()) }
+        .LiteralMap(xs) => { w.buf.push_byte(16u8); w.expr_list(prog, xs.view_of()) }
+        .LiteralSet(xs) => { w.buf.push_byte(17u8); w.expr_list(prog, xs.view_of()) }
+        .CoreFn(c) => { w.buf.push_byte(18u8); hb_num(mut w.buf, c.table_row()) }
+        .Local(l) => { w.buf.push_byte(19u8); w.local_id(prog, l) }
+        .Global(g) => { w.buf.push_byte(20u8); w.global_id(prog, g) }
+        .JsGlobal(jg) => {
+            w.buf.push_byte(21u8)
+            let p = prog.js_globals[jg.index].path.view_of()
+            hb_num(mut w.buf, p.len())
+            for i in 0..p.len() { hb_text(mut w.buf, p[i]) }
+        }
+        .ThisAs { binding, body } => {
+            w.buf.push_byte(22u8); w.local_id(prog, binding); w.expr(prog, body)
+        }
+        .JsArguments => w.buf.push_byte(23u8)
+        .JsTemplate { segments, args } => {
+            w.buf.push_byte(24u8)
+            hb_num(mut w.buf, segments.len())
+            for i in 0..segments.len() { hb_text(mut w.buf, segments[i]) }
+            w.expr_list(prog, args.view_of())
+        }
+        .JsIndex { receiver, indices } => {
+            w.buf.push_byte(25u8); w.expr(prog, receiver); w.expr_list(prog, indices.view_of())
+        }
+        .JsDelete { receiver, key } => {
+            w.buf.push_byte(26u8); w.expr(prog, receiver); w.expr(prog, key)
+        }
+        .QualifiedMethod { class, method } => {
+            w.buf.push_byte(27u8)
+            w.expr(prog, class)
+            match method {
+                .Some(m) => { hb_flag(mut w.buf, true); hb_text(mut w.buf, m) }
+                .None => hb_flag(mut w.buf, false)
+            }
+        }
+        .CopyArguments(v) => { w.buf.push_byte(28u8); w.expr(prog, v) }
+        .DefProtocol { global, methods, via_metadata } => {
+            w.buf.push_byte(29u8)
+            w.global_id(prog, global)
+            hb_flag(mut w.buf, via_metadata)
+            hb_num(mut w.buf, methods.len())
+            for i in 0..methods.len() {
+                w.global_id(prog, methods[i].global)
+                hb_text(mut w.buf, methods[i].key)
+                hb_num(mut w.buf, methods[i].arities.len())
+                for ai in 0..methods[i].arities.len() { hb_num(mut w.buf, methods[i].arities[ai]) }
+                match methods[i].variadic {
+                    .Some(v) => { hb_flag(mut w.buf, true); hb_num(mut w.buf, v) }
+                    .None => hb_flag(mut w.buf, false)
+                }
+            }
+        }
+        .ProtocolPredicate { protocol, value, key, direct } => {
+            w.buf.push_byte(30u8); w.expr(prog, protocol); w.expr(prog, value); hb_text(mut w.buf, key); hb_flag(mut w.buf, direct)
+        }
+        .ExtendType { instance, return_target, target, methods } => {
+            w.buf.push_byte(31u8)
+            hb_flag(mut w.buf, instance)
+            hb_flag(mut w.buf, return_target)
+            w.expr(prog, target)
+            w.dispatch_methods(prog, methods.view_of())
+        }
+        .Reify { metadata, captures, methods } => {
+            w.buf.push_byte(32u8)
+            match metadata {
+                .Some(m) => { hb_flag(mut w.buf, true); w.expr(prog, m) }
+                .None => hb_flag(mut w.buf, false)
+            }
+            hb_num(mut w.buf, captures.len())
+            for i in 0..captures.len() { w.local_id(prog, captures[i]) }
+            w.dispatch_methods(prog, methods.view_of())
+        }
+        .DefType { record, global, methods, layout } => {
+            w.buf.push_byte(33u8)
+            hb_flag(mut w.buf, record)
+            w.global_id(prog, global)
+            let lv = layout.view()
+            match lv.constructor {
+                .Some(g) => { hb_flag(mut w.buf, true); w.global_id(prog, g) }
+                .None => hb_flag(mut w.buf, false)
+            }
+            match lv.body {
+                .Some(b) => { hb_flag(mut w.buf, true); w.expr(prog, b) }
+                .None => hb_flag(mut w.buf, false)
+            }
+            match lv.masks {
+                .Some(m) => { hb_flag(mut w.buf, true); w.expr(prog, m) }
+                .None => hb_flag(mut w.buf, false)
+            }
+            match lv.map_constructor {
+                .Some(g) => { hb_flag(mut w.buf, true); w.global_id(prog, g) }
+                .None => hb_flag(mut w.buf, false)
+            }
+            hb_num(mut w.buf, lv.fields.len())
+            for i in 0..lv.fields.len() { hb_text(mut w.buf, lv.fields[i]) }
+            hb_flag(mut w.buf, lv.mutable)
+            w.dispatch_methods(prog, methods.view_of())
+        }
+        .Construct { callee, args } => {
+            w.buf.push_byte(34u8); w.expr(prog, callee); w.expr_list(prog, args.view_of())
+        }
+        .Assert { test_expr, message, form } => {
+            w.buf.push_byte(35u8)
+            w.expr(prog, test_expr)
+            match message {
+                .Some(m) => { hb_flag(mut w.buf, true); w.expr(prog, m) }
+                .None => hb_flag(mut w.buf, false)
+            }
+            hb_u16_vec(mut w.buf, prog.strings[form.index].view_of())
+        }
+        .Def { global, init, test_expr, once } => {
+            w.buf.push_byte(36u8)
+            w.global_id(prog, global)
+            hb_flag(mut w.buf, once)
+            match init {
+                .Some(i) => { hb_flag(mut w.buf, true); w.expr(prog, i) }
+                .None => hb_flag(mut w.buf, false)
+            }
+            match test_expr {
+                .Some(t) => { hb_flag(mut w.buf, true); w.expr(prog, t) }
+                .None => hb_flag(mut w.buf, false)
+            }
+        }
+        .SetGlobal { target, value } => {
+            w.buf.push_byte(37u8); w.expr(prog, target); w.expr(prog, value)
+        }
+        .Binding { bindings, body } => {
+            w.buf.push_byte(38u8)
+            hb_num(mut w.buf, bindings.len())
+            for i in 0..bindings.len() {
+                w.expr(prog, bindings[i].first)
+                w.expr(prog, bindings[i].second)
+            }
+            w.expr(prog, body)
+        }
+        .WithOutStr(v) => { w.buf.push_byte(39u8); w.expr(prog, v) }
+        .Exists(v) => { w.buf.push_byte(40u8); w.expr(prog, v) }
+        .Loadable { target, class } => {
+            w.buf.push_byte(41u8); hb_num(mut w.buf, target.index); w.expr(prog, class)
+        }
+        .LoadableType => w.buf.push_byte(42u8)
+        .BindingExists(v) => { w.buf.push_byte(43u8); w.expr(prog, v) }
+        .BooleanHint(v) => { w.buf.push_byte(44u8); w.expr(prog, v) }
+        .Property { receiver, property } => {
+            w.buf.push_byte(45u8); w.expr(prog, receiver); hb_text(mut w.buf, property)
+        }
+        .MethodCall { receiver, method, args } => {
+            w.buf.push_byte(46u8); w.expr(prog, receiver); hb_text(mut w.buf, method); w.expr_list(prog, args.view_of())
+        }
+        .If { test_expr, yes, no } => {
+            w.buf.push_byte(47u8); w.expr(prog, test_expr); w.expr(prog, yes); w.expr(prog, no)
+        }
+        .Do(xs) => { w.buf.push_byte(48u8); w.expr_list(prog, xs.view_of()) }
+        .Let { bindings, body } => {
+            w.buf.push_byte(49u8)
+            hb_num(mut w.buf, bindings.len())
+            for i in 0..bindings.len() {
+                w.local_id(prog, bindings[i].local)
+                w.expr(prog, bindings[i].init)
+            }
+            w.expr(prog, body)
+        }
+        .LetFn { bindings, body } => {
+            w.buf.push_byte(50u8)
+            hb_num(mut w.buf, bindings.len())
+            for i in 0..bindings.len() {
+                w.local_id(prog, bindings[i].local)
+                w.expr(prog, bindings[i].init)
+            }
+            w.expr(prog, body)
+        }
+        .Loop { target, bindings, body } => {
+            w.buf.push_byte(51u8)
+            w.recur_id(prog, target)
+            hb_num(mut w.buf, bindings.len())
+            for i in 0..bindings.len() {
+                w.local_id(prog, bindings[i].local)
+                w.expr(prog, bindings[i].init)
+            }
+            w.expr(prog, body)
+        }
+        .Recur { target, args } => {
+            w.buf.push_byte(52u8); w.recur_id(prog, target); w.expr_list(prog, args.view_of())
+        }
+        .Throw(v) => { w.buf.push_byte(53u8); w.expr(prog, v) }
+        .Await(v) => { w.buf.push_byte(54u8); w.expr(prog, v) }
+        .Try { body, catches, finally_expr } => {
+            w.buf.push_byte(55u8)
+            w.expr(prog, body)
+            hb_num(mut w.buf, catches.len())
+            for i in 0..catches.len() {
+                match catches[i].class {
+                    .Some(c) => { hb_flag(mut w.buf, true); w.expr(prog, c) }
+                    .None => hb_flag(mut w.buf, false)
+                }
+                w.local_id(prog, catches[i].binding)
+                w.expr(prog, catches[i].body)
+            }
+            match finally_expr {
+                .Some(f) => { hb_flag(mut w.buf, true); w.expr(prog, f) }
+                .None => hb_flag(mut w.buf, false)
+            }
+        }
+        .Case { strict, keyword_tests, test_expr, branches, default_branch } => {
+            w.buf.push_byte(56u8)
+            hb_flag(mut w.buf, strict)
+            hb_flag(mut w.buf, keyword_tests)
+            w.expr(prog, test_expr)
+            hb_num(mut w.buf, branches.len())
+            for i in 0..branches.len() {
+                w.expr(prog, branches[i].first)
+                w.expr(prog, branches[i].second)
+            }
+            match default_branch {
+                .Some(d) => { hb_flag(mut w.buf, true); w.expr(prog, d) }
+                .None => hb_flag(mut w.buf, false)
+            }
+        }
+        .Fn { name, methods } => {
+            w.buf.push_byte(57u8)
+            match name {
+                .Some(l) => { hb_flag(mut w.buf, true); w.local_id(prog, l) }
+                .None => hb_flag(mut w.buf, false)
+            }
+            hb_num(mut w.buf, methods.len())
+            for i in 0..methods.len() { w.method(prog, methods[i]) }
+        }
+        .Call { callee, args } => {
+            w.buf.push_byte(58u8); w.expr(prog, callee); w.expr_list(prog, args.view_of())
+        }
+        .InstanceOf { class, value } => {
+            w.buf.push_byte(59u8); w.expr(prog, class); w.expr(prog, value)
+        }
+    }
+}
+
+priv fn hash_ns_forms(prog: light_cljs.ir.Program, forms: [light_cljs.ir.ExprId]) -> light_cljs.sha256.Digest {
+    let w = CanonWalk {
+        buf: std.bytes.Bytes.with_capacity(4096)
+        locals: Map.new()
+        recurs: Map.new()
+    }
+    w.buf.push_str("light-cljs inc-prep ns 2")
+    hb_num(mut w.buf, forms.len())
+    for i in 0..forms.len() {
+        w.expr(prog, forms[i])
+    }
+    sha256_bytes(w.buf.view_of())
+}
+
+priv fn compute_ns_fingerprints(
+    prog: light_cljs.ir.Program
+    part: NsPartition
+    slots: light_cljs.scheduler.Slots
+) -> Vec<light_cljs.sha256.Digest> needs { std.tasks.Tasks } {
+    let n = prog.namespaces.len()
+    if slots.count > 1 && n >= 4 {
+        std.tasks.for_n_bounded(n, slots.count) { ni =>
+            hash_ns_forms(prog, part.ns_forms[ni].view_of())
+        }
+    } else {
+        let out: Vec<light_cljs.sha256.Digest> = Vec.with_capacity(n)
+        for ni in 0..n {
+            out.push(hash_ns_forms(prog, part.ns_forms[ni].view_of()))
+        }
+        out
+    }
+}
+
+priv fn compute_meta_hash(
+    prog: light_cljs.ir.Program
+    app_opts: light_cljs.application.ApplicationOptions
+) -> light_cljs.sha256.Digest {
+    let b = std.bytes.Bytes.with_capacity(16384)
+    b.push_str("light-cljs inc-prep meta 2")
+    hb_text(mut b, app_opts.optimize.name())
+    hb_flag(mut b, app_opts.pseudo_names)
+    match app_opts.runtime_key {
+        .Some(k) => { hb_flag(mut b, true); hb_text(mut b, k) }
+        .None => hb_flag(mut b, false)
+    }
+    let defs: Vec<light_cljs.defines.Define> = Vec.with_capacity(app_opts.defines.len())
+    for i in 0..app_opts.defines.len() {
+        let dv = match app_opts.defines[i].value {
+            .Boolean(bv) => light_cljs.defines.DefineValue.Boolean(bv)
+            .Number(n) => light_cljs.defines.DefineValue.Number(n)
+            .String(s) => light_cljs.defines.DefineValue.String(s.clone())
+        }
+        defs.push(light_cljs.defines.Define { name: app_opts.defines[i].name.clone(), value: move dv })
+    }
+    defs.sort_by({ a, b2 => cmp_str(a.name, b2.name) })
+    hb_num(mut b, defs.len())
+    for i in 0..defs.len() {
+        hb_text(mut b, defs[i].name)
+        match defs[i].value {
+            .Boolean(bv) => { hb_num(mut b, 1); hb_flag(mut b, bv) }
+            .Number(n) => { hb_num(mut b, 2); hb_num(mut b, canon_f64_bits(n)) }
+            .String(s) => { hb_num(mut b, 3); hb_text(mut b, s) }
+        }
+    }
+    hb_num(mut b, prog.namespaces.len())
+    for i in 0..prog.namespaces.len() { hb_text(mut b, prog.namespaces[i]) }
+    hb_num(mut b, prog.namespace_requires.len())
+    for i in 0..prog.namespace_requires.len() {
+        let rq = prog.namespace_requires[i].view_of()
+        hb_num(mut b, rq.len())
+        for j in 0..rq.len() { hb_num(mut b, rq[j]) }
+    }
+    hb_num(mut b, prog.namespace_lazy_only.len())
+    for i in 0..prog.namespace_lazy_only.len() { hb_flag(mut b, prog.namespace_lazy_only[i]) }
+    let imp_keys: Vec<str> = Vec.with_capacity(prog.namespace_imports.len())
+    prog.namespace_imports.for_each({ k, _ => imp_keys.push(k.clone()) })
+    imp_keys.sort_by({ a, b2 => cmp_str(a, b2) })
+    hb_num(mut b, imp_keys.len())
+    for k in imp_keys {
+        hb_text(mut b, k)
+        if prog.namespace_imports.get_view(k) is .Some(ps) {
+            hb_num(mut b, ps.len())
+            for j in 0..ps.len() { hb_text(mut b, ps[j].0); hb_text(mut b, ps[j].1) }
+        }
+    }
+    hb_flag(mut b, prog.has_module)
+    hb_num(mut b, prog.module_entries.len())
+    for i in 0..prog.module_entries.len() { hb_text(mut b, prog.module_entries[i]) }
+    hb_flag(mut b, prog.has_module_init_fn)
+    hb_text(mut b, prog.module_init_fn)
+    hb_num(mut b, prog.module_export_names.len())
+    for i in 0..prog.module_export_names.len() {
+        hb_text(mut b, prog.module_export_names[i].0)
+        hb_text(mut b, prog.module_export_names[i].1)
+    }
+    hb_num(mut b, prog.module_export_globals.len())
+    for i in 0..prog.module_export_globals.len() {
+        let g = prog.module_export_globals[i]
+        hb_text(mut b, prog.globals[g.index].ns)
+        hb_text(mut b, prog.globals[g.index].name)
+    }
+    hb_num(mut b, prog.lazy_namespaces.len())
+    for i in 0..prog.lazy_namespaces.len() { hb_text(mut b, prog.lazy_namespaces[i]) }
+    hb_num(mut b, prog.packages.len())
+    for i in 0..prog.packages.len() {
+        hb_text(mut b, prog.packages[i].name)
+        hb_flag(mut b, prog.packages[i].side_effect)
+    }
+    let proto_pairs: Vec<(str, str)> = Vec.with_capacity(prog.protocols.len())
+    prog.protocols.for_each({ gid, _ =>
+        if gid.index < prog.globals.len() {
+            proto_pairs.push((prog.globals[gid.index].ns.clone(), prog.globals[gid.index].name.clone()))
+        }
+    })
+    sort_unique_pairs(mut proto_pairs)
+    hb_num(mut b, proto_pairs.len())
+    for p in proto_pairs { hb_text(mut b, p.0); hb_text(mut b, p.1) }
+    let rec_pairs: Vec<(str, str)> = Vec.with_capacity(prog.record_constructors.len())
+    for gid in prog.record_constructors.items_view() {
+        if gid.index < prog.globals.len() {
+            rec_pairs.push((prog.globals[gid.index].ns.clone(), prog.globals[gid.index].name.clone()))
+        }
+    }
+    sort_unique_pairs(mut rec_pairs)
+    hb_num(mut b, rec_pairs.len())
+    for p in rec_pairs { hb_text(mut b, p.0); hb_text(mut b, p.1) }
+    let rc_keys: Vec<str> = Vec.with_capacity(prog.reader_contexts.len())
+    prog.reader_contexts.for_each({ k, _ => rc_keys.push(k.clone()) })
+    rc_keys.sort_by({ a, b2 => cmp_str(a, b2) })
+    hb_num(mut b, rc_keys.len())
+    for k in rc_keys {
+        hb_text(mut b, k)
+        if prog.reader_contexts.get_view(k) is .Some(rc) {
+            hb_num(mut b, rc.aliases.len())
+            for j in 0..rc.aliases.len() { hb_text(mut b, rc.aliases[j].0); hb_text(mut b, rc.aliases[j].1) }
+            hb_num(mut b, rc.refers.len())
+            for j in 0..rc.refers.len() { hb_text(mut b, rc.refers[j].0); hb_text(mut b, rc.refers[j].1); hb_text(mut b, rc.refers[j].2) }
+            hb_num(mut b, rc.excludes.len())
+            for j in 0..rc.excludes.len() { hb_text(mut b, rc.excludes[j]) }
+            hb_num(mut b, rc.macros.len())
+            for j in 0..rc.macros.len() { hb_text(mut b, rc.macros[j]) }
+        }
+    }
+    sha256_bytes(b.view_of())
+}
+
+// -- Leaf validation, global collection, mini-program extraction ------------
+
+priv fn collect_leaf_exports(prog: light_cljs.ir.Program, leaf_ns: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..prog.module_export_globals.len() {
+        let g = prog.module_export_globals[i]
+        if g.index < prog.globals.len() && prog.globals[g.index].ns == leaf_ns {
+            out.push((prog.globals[g.index].ns.clone(), prog.globals[g.index].name.clone()))
+        }
+    }
+    sort_unique_pairs(mut out)
+    out
+}
+
+priv fn collect_ext_refs_in_forms(
+    prog: light_cljs.ir.Program
+    forms: [light_cljs.ir.ExprId]
+    leaf_ns: str
+) -> Vec<(str, str)> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<(str, str)> = []
+    let stack: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(forms.len() + 32)
+    for i in 0..forms.len() { stack.push(forms[i]) }
+    let visited = std.Vec.filled(prog.exprs.len(), false)
+    while stack.len() > 0 {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        if visited[id.index] { continue }
+        visited[id.index] = true
+        match prog.exprs[id.index].kind {
+            .Global(g) => {
+                if g.index < prog.globals.len() && prog.globals[g.index].ns != leaf_ns {
+                    let pk = pair_key(prog.globals[g.index].ns, prog.globals[g.index].name)
+                    if seen.insert(pk) {
+                        out.push((prog.globals[g.index].ns.clone(), prog.globals[g.index].name.clone()))
+                    }
+                }
+            }
+            _ => light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut stack)
+        }
+    }
+    sort_unique_pairs(mut out)
+    out
+}
+
+priv fn check_p1_expr_ok(
+    prog: light_cljs.ir.Program
+    id: light_cljs.ir.ExprId
+    leaf_ns: str
+    has_defines: bool
+    is_pulled_prefix: bool
+) -> bool {
+    let stack: Vec<light_cljs.ir.ExprId> = [id]
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { std.NotFound { .. } => break }
+        match prog.exprs[cur.index].kind {
+            .DefType { .. } | .DefProtocol { .. } | .ExtendType { .. } | .Reify { .. }
+            | .SetGlobal { .. } | .Binding { .. } | .JsTemplate { .. } => return false
+            .CoreFn(.Eval) | .CoreFn(.LoadFile) | .CoreFn(.VarClass) => return false
+            .Var { definition, metadata, .. } => {
+                if definition || metadata.is_some() { return false }
+                light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut stack)
+            }
+            .Def { global, init, test_expr, once } => {
+                if !is_pulled_prefix {
+                    if global.index >= prog.globals.len() || prog.globals[global.index].ns != leaf_ns {
+                        return false
+                    }
+                    if has_defines && prog.globals[global.index].define {
+                        return false
+                    }
+                } else {
+                    if once || test_expr.is_some() || init.is_none() { return false }
+                }
+                light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut stack)
+            }
+            _ => light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut stack)
+        }
+    }
+    true
+}
+
+priv struct MiniExtractor {
+    mini: light_cljs.ir.Program
+    leaf_ns: str
+    expr_map: Map<u64, light_cljs.ir.ExprId>
+    local_map: Map<u64, light_cljs.ir.LocalId>
+    recur_map: Map<u64, light_cljs.ir.RecurTargetId>
+    global_map: Map<u64, light_cljs.ir.GlobalId>
+    string_map: Map<u64, light_cljs.ir.StringId>
+    lit_map: Map<u64, light_cljs.ir.NamedLiteralId>
+    jsg_map: Map<u64, light_cljs.ir.JsGlobalId>
+    ext_global_bits: Vec<u32>
+    ext_g_short: Vec<str>
+    ext_meta_idx: Vec<Option<u64>>
+    is_ext_stub: Vec<bool>
+    inlined_set: Set<str>
+    ext_globals: Vec<ExtGlobalMeta>
+    prefix_defs: Map<str, light_cljs.ir.ExprId>
+    pulled_queue: Vec<light_cljs.ir.GlobalId>
+    pulled_seen: Set<u64>
+    pulled_defs: u64
+    ok: bool
+}
+
+priv fn MiniExtractor.copy_string(mut ex: MiniExtractor, prog: light_cljs.ir.Program, s: light_cljs.ir.StringId) -> light_cljs.ir.StringId {
+    if ex.string_map.lookup(s.index) is .Some(id) { return id }
+    let id = light_cljs.ir.StringId { index: ex.mini.strings.len() }
+    let src = prog.strings[s.index].view_of()
+    let dst: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { dst.push(src[i]) }
+    ex.mini.strings.push(move dst)
+    ex.string_map.insert(s.index, id)
+    id
+}
+
+priv fn MiniExtractor.copy_lit(mut ex: MiniExtractor, prog: light_cljs.ir.Program, l: light_cljs.ir.NamedLiteralId) -> light_cljs.ir.NamedLiteralId {
+    if ex.lit_map.lookup(l.index) is .Some(id) { return id }
+    let src = prog.named_literals[l.index]
+    let ns_copy: Option<Vec<u16>> = match src.ns {
+        .Some(nu) => {
+            let v: Vec<u16> = Vec.with_capacity(nu.len())
+            for i in 0..nu.len() { v.push(nu[i]) }
+            .Some(move v)
+        }
+        .None => .None
+    }
+    let nm_copy: Vec<u16> = Vec.with_capacity(src.name.len())
+    for i in 0..src.name.len() { nm_copy.push(src.name[i]) }
+    let id = light_cljs.ir.NamedLiteralId { index: ex.mini.named_literals.len() }
+    ex.mini.named_literals.push(light_cljs.ir.NamedLiteral { ns: move ns_copy, name: move nm_copy })
+    ex.lit_map.insert(l.index, id)
+    id
+}
+
+priv fn MiniExtractor.copy_jsg(mut ex: MiniExtractor, prog: light_cljs.ir.Program, jg: light_cljs.ir.JsGlobalId) -> light_cljs.ir.JsGlobalId {
+    if ex.jsg_map.lookup(jg.index) is .Some(id) { return id }
+    let src = prog.js_globals[jg.index].path.view_of()
+    let p: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() { p.push(src[i].clone()) }
+    let id = light_cljs.ir.JsGlobalId { index: ex.mini.js_globals.len() }
+    ex.mini.js_globals.push(light_cljs.ir.JsGlobal { path: move p })
+    ex.jsg_map.insert(jg.index, id)
+    id
+}
+
+priv fn MiniExtractor.copy_local(mut ex: MiniExtractor, prog: light_cljs.ir.Program, l: light_cljs.ir.LocalId) -> light_cljs.ir.LocalId {
+    if ex.local_map.lookup(l.index) is .Some(id) { return id }
+    let src = prog.locals[l.index]
+    let id = light_cljs.ir.LocalId { index: ex.mini.locals.len() }
+    ex.mini.locals.push(light_cljs.ir.LocalBinding { name: src.name.clone(), span: src.span, source_index: 0 })
+    ex.local_map.insert(l.index, id)
+    id
+}
+
+priv fn MiniExtractor.copy_recur(mut ex: MiniExtractor, prog: light_cljs.ir.Program, rt: light_cljs.ir.RecurTargetId) -> light_cljs.ir.RecurTargetId {
+    if ex.recur_map.lookup(rt.index) is .Some(id) { return id }
+    let src = prog.recur_targets[rt.index]
+    let id = light_cljs.ir.RecurTargetId { index: ex.mini.recur_targets.len() }
+    ex.mini.recur_targets.push(light_cljs.ir.RecurTarget {
+        params: []
+        protocol_impl: src.protocol_impl
+        receiver_from_this: src.receiver_from_this
+        used: src.used
+        argument_slots: []
+    })
+    ex.recur_map.insert(rt.index, id)
+    let ps: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(src.params.len())
+    for i in 0..src.params.len() { ps.push(ex.copy_local(prog, src.params[i])) }
+    let slots: Vec<Option<u64>> = Vec.with_capacity(src.argument_slots.len())
+    for i in 0..src.argument_slots.len() { slots.push(src.argument_slots[i]) }
+    ex.mini.recur_targets[id.index].params = move ps
+    ex.mini.recur_targets[id.index].argument_slots = move slots
+    id
+}
+
+priv fn MiniExtractor.copy_global(mut ex: MiniExtractor, prog: light_cljs.ir.Program, g: light_cljs.ir.GlobalId) -> light_cljs.ir.GlobalId {
+    if ex.global_map.lookup(g.index) is .Some(id) { return id }
+    let src = prog.globals[g.index]
+    let id = light_cljs.ir.GlobalId { index: ex.mini.globals.len() }
+    ex.mini.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: src.type_descriptor
+        declared: src.declared
+        unbound: src.unbound
+        constant: src.constant
+        define: src.define
+        boolean_tag: src.boolean_tag
+        metadata: .None
+        ns: src.ns.clone()
+        name: src.name.clone()
+        span: src.span
+        source_index: 0
+    })
+    ex.global_map.insert(g.index, id)
+    if src.ns == ex.leaf_ns {
+        ex.ext_global_bits.push(0u32)
+        ex.ext_g_short.push("")
+        ex.ext_meta_idx.push(.None)
+        ex.is_ext_stub.push(false)
+        return id
+    }
+    if !ex.inlined_set.is_empty() && ex.pulled_defs < MAX_PULLED_DEFS && ex.mini.exprs.len() < MAX_PULLED_EXPRS {
+        let pk = pair_key(src.ns, src.name)
+        if ex.inlined_set.contains(pk) {
+            if ex.prefix_defs.lookup(pk) is .Some(def_id) {
+                if check_p1_expr_ok(prog, def_id, ex.leaf_ns, false, true) && ex.pulled_seen.insert(g.index) {
+                    ex.pulled_defs += 1
+                    ex.pulled_queue.push(g)
+                    ex.ext_global_bits.push(0u32)
+                    ex.ext_g_short.push("")
+                    ex.ext_meta_idx.push(.None)
+                    ex.is_ext_stub.push(false)
+                    return id
+                }
+            }
+        }
+    }
+    match bsearch_ext_global(ex.ext_globals.view_of(), src.ns, src.name) {
+        .Some(mi) => {
+            let em = ex.ext_globals[mi]
+            ex.ext_global_bits.push(em.type_bits)
+            ex.ext_g_short.push(em.short_name.clone())
+            ex.ext_meta_idx.push(.Some(mi))
+            ex.is_ext_stub.push(true)
+        }
+        .None => {
+            ex.ok = false
+            ex.ext_global_bits.push(0u32)
+            ex.ext_g_short.push("")
+            ex.ext_meta_idx.push(.None)
+            ex.is_ext_stub.push(true)
+        }
+    }
+    id
+}
+
+priv fn MiniExtractor.copy_method(mut ex: MiniExtractor, prog: light_cljs.ir.Program, m: light_cljs.ir.FnMethod) -> light_cljs.ir.FnMethod {
+    let ps: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(m.params.len())
+    for i in 0..m.params.len() { ps.push(ex.copy_local(prog, m.params[i])) }
+    let rest: Option<light_cljs.ir.LocalId> = match m.rest {
+        .Some(r) => .Some(ex.copy_local(prog, r))
+        .None => .None
+    }
+    let caps: Vec<light_cljs.ir.LocalId> = Vec.with_capacity(m.captures.len())
+    for i in 0..m.captures.len() { caps.push(ex.copy_local(prog, m.captures[i])) }
+    let target = ex.copy_recur(prog, m.target)
+    let body = ex.copy_expr(prog, m.body)
+    light_cljs.ir.FnMethod {
+        params: move ps
+        rest
+        body
+        target
+        captures: move caps
+        asynchronous: m.asynchronous
+    }
+}
+
+priv fn MiniExtractor.copy_expr_vec(mut ex: MiniExtractor, prog: light_cljs.ir.Program, xs: [light_cljs.ir.ExprId]) -> Vec<light_cljs.ir.ExprId> {
+    let out: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(ex.copy_expr(prog, xs[i])) }
+    out
+}
+
+priv fn MiniExtractor.copy_local_inits(mut ex: MiniExtractor, prog: light_cljs.ir.Program, xs: [light_cljs.ir.LocalInit]) -> Vec<light_cljs.ir.LocalInit> {
+    let out: Vec<light_cljs.ir.LocalInit> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        let loc = ex.copy_local(prog, xs[i].local)
+        let init = ex.copy_expr(prog, xs[i].init)
+        out.push(light_cljs.ir.LocalInit { local: loc, init })
+    }
+    out
+}
+
+priv fn MiniExtractor.copy_expr(mut ex: MiniExtractor, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+    if !ex.ok { return light_cljs.ir.ExprId { index: 0 } }
+    if ex.expr_map.lookup(id.index) is .Some(mapped) { return mapped }
+    let e = prog.exprs[id.index]
+    let new_kind: light_cljs.ir.ExprKind = match e.kind {
+        .Nil => .Nil
+        .Bool(b) => .Bool(b)
+        .Number(n) => .Number(n)
+        .String(s) => .String(ex.copy_string(prog, s))
+        .ReaderLiteral { kind, items, quoted } => .ReaderLiteral { kind, items: ex.copy_expr_vec(prog, items.view_of()), quoted }
+        .DefinitionTest { value, unit } => .DefinitionTest { value: ex.copy_expr(prog, value), unit }
+        .NamespaceView { ns, value } => .NamespaceView { ns: ex.copy_string(prog, ns), value: ex.copy_expr(prog, value) }
+        .WithMeta { value, metadata } => .WithMeta { value: ex.copy_expr(prog, value), metadata: ex.copy_expr(prog, metadata) }
+        .Var { definition, value, symbol, metadata } => {
+            let sym = ex.copy_lit(prog, symbol)
+            let val = ex.copy_expr(prog, value)
+            let md: Option<light_cljs.ir.ExprId> = match metadata {
+                .Some(m) => .Some(ex.copy_expr(prog, m))
+                .None => .None
+            }
+            .Var { definition, value: val, symbol: sym, metadata: md }
+        }
+        .Keyword(k) => .Keyword(ex.copy_lit(prog, k))
+        .Symbol(s) => .Symbol(ex.copy_lit(prog, s))
+        .List(xs) => .List(ex.copy_expr_vec(prog, xs.view_of()))
+        .Vector(xs) => .Vector(ex.copy_expr_vec(prog, xs.view_of()))
+        .Map(xs) => .Map(ex.copy_expr_vec(prog, xs.view_of()))
+        .Set(xs) => .Set(ex.copy_expr_vec(prog, xs.view_of()))
+        .LiteralMap(xs) => .LiteralMap(ex.copy_expr_vec(prog, xs.view_of()))
+        .LiteralSet(xs) => .LiteralSet(ex.copy_expr_vec(prog, xs.view_of()))
+        .CoreFn(c) => .CoreFn(c)
+        .Local(l) => .Local(ex.copy_local(prog, l))
+        .Global(g) => .Global(ex.copy_global(prog, g))
+        .JsGlobal(jg) => .JsGlobal(ex.copy_jsg(prog, jg))
+        .ThisAs { binding, body } => .ThisAs { binding: ex.copy_local(prog, binding), body: ex.copy_expr(prog, body) }
+        .JsArguments => .JsArguments
+        .JsIndex { receiver, indices } => .JsIndex { receiver: ex.copy_expr(prog, receiver), indices: ex.copy_expr_vec(prog, indices.view_of()) }
+        .JsDelete { receiver, key } => .JsDelete { receiver: ex.copy_expr(prog, receiver), key: ex.copy_expr(prog, key) }
+        .QualifiedMethod { class, method } => {
+            let mc: Option<str> = match method { .Some(m) => .Some(m.clone()), .None => .None }
+            .QualifiedMethod { class: ex.copy_expr(prog, class), method: move mc }
+        }
+        .CopyArguments(v) => .CopyArguments(ex.copy_expr(prog, v))
+        .ProtocolPredicate { protocol, value, key, direct } => .ProtocolPredicate {
+            protocol: ex.copy_expr(prog, protocol), value: ex.copy_expr(prog, value), key: key.clone(), direct
+        }
+        .Construct { callee, args } => .Construct { callee: ex.copy_expr(prog, callee), args: ex.copy_expr_vec(prog, args.view_of()) }
+        .Assert { test_expr, message, form } => {
+            let te = ex.copy_expr(prog, test_expr)
+            let msg: Option<light_cljs.ir.ExprId> = match message {
+                .Some(m) => .Some(ex.copy_expr(prog, m))
+                .None => .None
+            }
+            .Assert { test_expr: te, message: msg, form: ex.copy_string(prog, form) }
+        }
+        .Def { global, init, test_expr, once } => {
+            let g = ex.copy_global(prog, global)
+            let iv: Option<light_cljs.ir.ExprId> = match init {
+                .Some(i) => .Some(ex.copy_expr(prog, i))
+                .None => .None
+            }
+            let tv: Option<light_cljs.ir.ExprId> = match test_expr {
+                .Some(t) => .Some(ex.copy_expr(prog, t))
+                .None => .None
+            }
+            .Def { global: g, init: iv, test_expr: tv, once }
+        }
+        .WithOutStr(v) => .WithOutStr(ex.copy_expr(prog, v))
+        .Exists(v) => .Exists(ex.copy_expr(prog, v))
+        .Loadable { target, class } => { ex.ok = false; .Nil }
+        .LoadableType => .LoadableType
+        .BindingExists(v) => .BindingExists(ex.copy_expr(prog, v))
+        .BooleanHint(v) => .BooleanHint(ex.copy_expr(prog, v))
+        .Property { receiver, property } => .Property { receiver: ex.copy_expr(prog, receiver), property: property.clone() }
+        .MethodCall { receiver, method, args } => .MethodCall {
+            receiver: ex.copy_expr(prog, receiver), method: method.clone(), args: ex.copy_expr_vec(prog, args.view_of())
+        }
+        .If { test_expr, yes, no } => .If {
+            test_expr: ex.copy_expr(prog, test_expr), yes: ex.copy_expr(prog, yes), no: ex.copy_expr(prog, no)
+        }
+        .Do(xs) => .Do(ex.copy_expr_vec(prog, xs.view_of()))
+        .Let { bindings, body } => .Let { bindings: ex.copy_local_inits(prog, bindings.view_of()), body: ex.copy_expr(prog, body) }
+        .LetFn { bindings, body } => .LetFn { bindings: ex.copy_local_inits(prog, bindings.view_of()), body: ex.copy_expr(prog, body) }
+        .Loop { target, bindings, body } => .Loop {
+            target: ex.copy_recur(prog, target), bindings: ex.copy_local_inits(prog, bindings.view_of()), body: ex.copy_expr(prog, body)
+        }
+        .Recur { target, args } => .Recur { target: ex.copy_recur(prog, target), args: ex.copy_expr_vec(prog, args.view_of()) }
+        .Throw(v) => .Throw(ex.copy_expr(prog, v))
+        .Await(v) => .Await(ex.copy_expr(prog, v))
+        .Try { body, catches, finally_expr } => {
+            let bd = ex.copy_expr(prog, body)
+            let cs: Vec<light_cljs.ir.CatchClause> = Vec.with_capacity(catches.len())
+            for i in 0..catches.len() {
+                let cls: Option<light_cljs.ir.ExprId> = match catches[i].class {
+                    .Some(c) => .Some(ex.copy_expr(prog, c))
+                    .None => .None
+                }
+                let bind = ex.copy_local(prog, catches[i].binding)
+                let cb = ex.copy_expr(prog, catches[i].body)
+                cs.push(light_cljs.ir.CatchClause { class: cls, binding: bind, body: cb })
+            }
+            let fin: Option<light_cljs.ir.ExprId> = match finally_expr {
+                .Some(f) => .Some(ex.copy_expr(prog, f))
+                .None => .None
+            }
+            .Try { body: bd, catches: move cs, finally_expr: fin }
+        }
+        .Case { strict, keyword_tests, test_expr, branches, default_branch } => {
+            let te = ex.copy_expr(prog, test_expr)
+            let brs: Vec<light_cljs.ir.ExprPair> = Vec.with_capacity(branches.len())
+            for i in 0..branches.len() {
+                let a = ex.copy_expr(prog, branches[i].first)
+                let b = ex.copy_expr(prog, branches[i].second)
+                brs.push(light_cljs.ir.ExprPair { first: a, second: b })
+            }
+            let def_b: Option<light_cljs.ir.ExprId> = match default_branch {
+                .Some(d) => .Some(ex.copy_expr(prog, d))
+                .None => .None
+            }
+            .Case { strict, keyword_tests, test_expr: te, branches: move brs, default_branch: def_b }
+        }
+        .Fn { name, methods } => {
+            let nm: Option<light_cljs.ir.LocalId> = match name {
+                .Some(l) => .Some(ex.copy_local(prog, l))
+                .None => .None
+            }
+            let ms: Vec<light_cljs.ir.FnMethod> = Vec.with_capacity(methods.len())
+            for i in 0..methods.len() { ms.push(ex.copy_method(prog, methods[i])) }
+            .Fn { name: nm, methods: move ms }
+        }
+        .Call { callee, args } => .Call { callee: ex.copy_expr(prog, callee), args: ex.copy_expr_vec(prog, args.view_of()) }
+        .InstanceOf { class, value } => .InstanceOf { class: ex.copy_expr(prog, class), value: ex.copy_expr(prog, value) }
+        .DefType { .. } | .DefProtocol { .. } | .ExtendType { .. } | .Reify { .. }
+        | .SetGlobal { .. } | .Binding { .. } | .JsTemplate { .. } => {
+            ex.ok = false
+            .Nil
+        }
+    }
+    let out_id = light_cljs.ir.ExprId { index: ex.mini.exprs.len() }
+    ex.mini.exprs.push(light_cljs.ir.Expr {
+        kind: move new_kind
+        span: e.span
+        context: e.context
+        source_index: 0
+        compile_half: false
+    })
+    ex.expr_map.insert(id.index, out_id)
+    out_id
+}
+
+priv fn collect_prefix_defs(prog: light_cljs.ir.Program, part: NsPartition, want: Set<str>) -> Map<str, light_cljs.ir.ExprId> {
+    let out: Map<str, light_cljs.ir.ExprId> = Map.new()
+    if want.is_empty() { return out }
+    let stack: Vec<light_cljs.ir.ExprId> = []
+    for oi in 0..part.ns_order.len() {
+        let ni = part.ns_order[oi]
+        if ni == part.leaf_ns_idx { continue }
+        let fs = part.ns_forms[ni].view_of()
+        for fi in 0..fs.len() { stack.push(fs[fi]) }
+    }
+    let visited = std.Vec.filled(prog.exprs.len(), false)
+    while stack.len() > 0 {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        if visited[id.index] { continue }
+        visited[id.index] = true
+        match prog.exprs[id.index].kind {
+            .Def { global, .. } => {
+                if global.index < prog.globals.len() {
+                    let pk = pair_key(prog.globals[global.index].ns, prog.globals[global.index].name)
+                    if want.contains(pk) && !out.contains(pk) {
+                        out.insert(pk, id)
+                    }
+                }
+            }
+            .Do(xs) => {
+                for i in 0..xs.len() { stack.push(xs[i]) }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+// -- P2 & P3 post-prepare verification on mini_prog -------------------------
+
+priv fn verify_p2_p3(
+    mini_prog: light_cljs.ir.Program
+    mini_app: light_cljs.emitter.Application
+    is_ext_stub: [bool]
+    ext_meta_idx: [Option<u64>]
+    ext_globals: [ExtGlobalMeta]
+    cached_deps: [(str, str)]
+) -> bool {
+    let seen_deps: Set<str> = Set.new()
+    let found_deps: Vec<(str, str)> = []
+    let stack: Vec<(light_cljs.ir.ExprId, bool)> = [(mini_prog.root, false)]
+    let visited_noncall = std.Vec.filled(mini_prog.exprs.len(), false)
+    let visited_call = std.Vec.filled(mini_prog.exprs.len(), false)
+    while stack.len() > 0 {
+        let (id, is_callee) = stack.pop() catch { std.NotFound { .. } => break }
+        if is_callee {
+            if visited_call[id.index] { continue }
+            visited_call[id.index] = true
+        } else {
+            if visited_noncall[id.index] { continue }
+            visited_noncall[id.index] = true
+        }
+        match mini_prog.exprs[id.index].kind {
+            .Global(g) => {
+                if g.index >= is_ext_stub.len() || !is_ext_stub[g.index] { continue }
+                let .Some(mi) = ext_meta_idx[g.index] else { return false }
+                let em = ext_globals[mi]
+                if em.short_name.is_empty() || !em.has_dispatcher { return false }
+                if em.closed && !is_callee { return false }
+                let pk = pair_key(em.ns, em.name)
+                if seen_deps.insert(pk) {
+                    found_deps.push((em.ns.clone(), em.name.clone()))
+                }
+            }
+            .Call { callee, args } => {
+                if mini_prog.exprs[callee.index].kind is .Global(g) {
+                    if g.index < is_ext_stub.len() && is_ext_stub[g.index] {
+                        let .Some(mi) = ext_meta_idx[g.index] else { return false }
+                        let em = ext_globals[mi]
+                        if em.short_name.is_empty() || !em.has_dispatcher { return false }
+                        if em.closed {
+                            if args.len() != em.arity || args.len() != em.arg_type_unions.len() { return false }
+                            if mini_app.calls.lookup(id).is_some() { return false }
+                            for ai in 0..args.len() {
+                                let bits = mini_app.inference.value(args[ai]).ty.bits
+                                if (bits.to_u32() & (em.arg_type_unions[ai] ^ 0xFFFFFFFFu32)) != 0u32 { return false }
+                            }
+                        }
+                        stack.push((callee, true))
+                        for ai in 0..args.len() { stack.push((args[ai], false)) }
+                        continue
+                    }
+                }
+                stack.push((callee, false))
+                for ai in 0..args.len() { stack.push((args[ai], false)) }
+            }
+            _ => {
+                let kids: Vec<light_cljs.ir.ExprId> = []
+                light_cljs.program_fragment.push_children_fast(mini_prog.exprs[id.index].kind, mut kids)
+                for ki in 0..kids.len() { stack.push((kids[ki], false)) }
+            }
+        }
+    }
+    sort_unique_pairs(mut found_deps)
+    pair_vec_eq(found_deps.view_of(), cached_deps)
+}
+
+priv fn splice_prefix_bytes(prefix_raw: [u8], leaf_keyed: str, suffix: str) -> str {
+    let need_semi = false
+    if !leaf_keyed.is_empty() && !prefix_raw.is_empty() {
+        let last = prefix_raw[prefix_raw.len() - 1]
+        if last != ';' && last != ',' && last != '{' && last != '\n' {
+            need_semi = true
+        }
+    }
+    let extra: u64 = if need_semi { 1 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(prefix_raw.len() + extra + leaf_keyed.len() + suffix.len())
+    out.push_bytes(prefix_raw)
+    if need_semi { out.push_byte(';') }
+    out.push_str(leaf_keyed)
+    out.push_str(suffix)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+// -- Public entry points ----------------------------------------------------
+
+pub fn capture_pre_snapshot(
+    build_key: str
+    prog: light_cljs.ir.Program
+    files: [light_cljs.compiler.SourceFileEntry]
+    app_opts: light_cljs.application.ApplicationOptions
+    slots: light_cljs.scheduler.Slots
+) -> Option<IncPreSnapshot> needs { std.tasks.Tasks } {
+    if !is_eligible(prog, app_opts) { return .None }
+    let .Some(part) = partition_root_by_ns(prog) else { return .None }
+    let meta_hash = compute_meta_hash(prog, app_opts)
+    let ns_hashes = compute_ns_fingerprints(prog, part, slots)
+    let file_hashes = compute_file_hashes(files, slots)
+    let ns_names: Vec<str> = Vec.with_capacity(prog.namespaces.len())
+    for i in 0..prog.namespaces.len() { ns_names.push(prog.namespaces[i].clone()) }
+    let leaf_ns = prog.namespaces[part.leaf_ns_idx].clone()
+    let leaf_exports = collect_leaf_exports(prog, leaf_ns)
+    let pre_leaf_ext_refs = collect_ext_refs_in_forms(prog, part.ns_forms[part.leaf_ns_idx].view_of(), leaf_ns)
+    .Some(IncPreSnapshot {
+        build_key: build_key.clone()
+        meta_hash
+        ns_names
+        ns_hashes
+        file_hashes
+        leaf_ns
+        leaf_exports
+        pre_leaf_ext_refs
+    })
+}
+
+pub fn save_incremental_snapshot(
+    cache_dir: str
+    move pre: IncPreSnapshot
+    prepared: light_cljs.application.PreparedApplication
+    move cap: light_cljs.emitter.IncEmitCapture
+    rk: light_cljs.runtime_key.RuntimeKey
+    prefix_keyed: str
+    files: [(str, str)]
+) needs { std.sys.Fs } {
+    if !cap.valid || prefix_keyed.is_empty() || files.len() != 2 { return }
+    let out_file_name = ""
+    let chunks_json = ""
+    if files[0].0 == "chunks.json" {
+        chunks_json = files[0].1.clone()
+        out_file_name = files[1].0.clone()
+    } else if files[1].0 == "chunks.json" {
+        out_file_name = files[0].0.clone()
+        chunks_json = files[1].1.clone()
+    } else {
+        return
+    }
+    let prog = prepared.program
+    let app = prepared.app
+    let global_bits = app.inference.global_type_bits(prog)
+    let calls_by_fn: Map<u64, Vec<light_cljs.ir.ExprId>> = Map.new()
+    if app.has_shapes {
+        let dcs = app.shapes.direct_calls_list.view_of()
+        for i in 0..dcs.len() {
+            let (call_id, dc) = dcs[i]
+            let fid = dc.function.index
+            if calls_by_fn.get_view(fid) is .Some(_) {
+                let v = calls_by_fn.remove(fid) ?? []
+                v.push(call_id)
+                calls_by_fn.insert(fid, move v)
+            } else {
+                calls_by_fn.insert(fid, [call_id])
+            }
+        }
+    }
+    let leaf_forms: Vec<light_cljs.ir.ExprId> = []
+    if find_leaf_split_form(prog, pre.leaf_ns) is .Some(split_id) {
+        if prog.exprs[prog.root.index].kind is .Do(items) {
+            let started = false
+            for i in 0..items.len() {
+                if items[i].index == split_id.index { started = true }
+                if started { leaf_forms.push(items[i]) }
+            }
+        }
+    }
+    let leaf_emitted_ext_deps = collect_ext_refs_in_forms(prog, leaf_forms.view_of(), pre.leaf_ns)
+    let emitted_set: Set<str> = Set.with_capacity(leaf_emitted_ext_deps.len() + 8)
+    for i in 0..leaf_emitted_ext_deps.len() {
+        let _ = emitted_set.insert(pair_key(leaf_emitted_ext_deps[i].0, leaf_emitted_ext_deps[i].1))
+    }
+    let inlined_prefix_globals: Vec<(str, str)> = []
+    for i in 0..pre.pre_leaf_ext_refs.len() {
+        let p = pre.pre_leaf_ext_refs[i]
+        if !emitted_set.contains(pair_key(p.0, p.1)) {
+            inlined_prefix_globals.push((p.0.clone(), p.1.clone()))
+        }
+    }
+    sort_unique_pairs(mut inlined_prefix_globals)
+    // Only persist globals from namespaces reachable directly from the leaf (requires + cljs.core + current ext deps).
+    let allowed_ns: Set<str> = Set.new()
+    let _ = allowed_ns.insert("cljs.core")
+    for ni in 0..prog.namespaces.len() {
+        if prog.namespaces[ni] == pre.leaf_ns && ni < prog.namespace_requires.len() {
+            let reqs = prog.namespace_requires[ni].view_of()
+            for ri in 0..reqs.len() {
+                let ridx = reqs[ri]
+                if ridx < prog.namespaces.len() {
+                    let _ = allowed_ns.insert(prog.namespaces[ridx].clone())
+                }
+            }
+            break
+        }
+    }
+    for i in 0..leaf_emitted_ext_deps.len() { let _ = allowed_ns.insert(leaf_emitted_ext_deps[i].0.clone()) }
+    for i in 0..inlined_prefix_globals.len() { let _ = allowed_ns.insert(inlined_prefix_globals[i].0.clone()) }
+    let ext_globals: Vec<ExtGlobalMeta> = []
+    let seen_eg: Set<str> = Set.new()
+    for gi in 0..prog.globals.len() {
+        let g = prog.globals[gi]
+        if g.ns == pre.leaf_ns || !allowed_ns.contains(g.ns) { continue }
+        let pk = pair_key(g.ns, g.name)
+        if !seen_eg.insert(pk) { continue }
+        let short_name = if gi < cap.g_short.len() { cap.g_short[gi].clone() } else { "" }
+        let type_bits = if gi < global_bits.len() { global_bits[gi] } else { light_cljs.core_operations.ANY.bits.to_u32() }
+        let closed = app.has_shapes && app.shapes.closed(light_cljs.ir.GlobalId { index: gi })
+        let arity: u64 = 0
+        let has_dispatcher = true
+        let arg_type_unions: Vec<u32> = []
+        if app.has_shapes {
+            match app.shapes.function(light_cljs.ir.GlobalId { index: gi }) {
+                .Generic => {
+                    if closed { has_dispatcher = false }
+                }
+                .Single { function, closed: fn_closed } => {
+                    let is_c = closed || fn_closed
+                    closed = is_c
+                    if is_c {
+                        let .Fn { methods, .. } = prog.exprs[function.index].kind else {
+                            has_dispatcher = false
+                            continue
+                        }
+                        if methods.len() == 1 && methods[0].rest.is_none() {
+                            arity = methods[0].params.len()
+                            arg_type_unions = std.Vec.filled(arity, 0u32)
+                            if calls_by_fn.get_view(function.index) is .Some(cs) {
+                                let valid_calls = !cs.is_empty()
+                                for ci in 0..cs.len() {
+                                    let cid = cs[ci]
+                                    match prog.exprs[cid.index].kind {
+                                        .Call { args, .. } if args.len() == arity => {
+                                            for ai in 0..arity {
+                                                arg_type_unions[ai] = arg_type_unions[ai] | app.inference.value(args[ai]).ty.bits.to_u32()
+                                            }
+                                        }
+                                        _ => { valid_calls = false }
+                                    }
+                                }
+                                if !valid_calls { has_dispatcher = false }
+                            } else {
+                                has_dispatcher = false
+                            }
+                        } else {
+                            has_dispatcher = false
+                        }
+                    }
+                }
+                .Entries { dispatcher, .. } => {
+                    has_dispatcher = dispatcher
+                }
+            }
+        }
+        ext_globals.push(ExtGlobalMeta {
+            ns: g.ns.clone()
+            name: g.name.clone()
+            short_name
+            type_bits
+            closed
+            arity
+            has_dispatcher
+            arg_type_unions
+        })
+    }
+    ext_globals.sort_by({ a, b =>
+        let c = cmp_str(a.ns, b.ns)
+        if c != .Equal { c } else { cmp_str(a.name, b.name) }
+    })
+    let rt_pairs: Vec<(str, str)> = Vec.with_capacity(cap.rt_short_names.len())
+    cap.rt_short_names.for_each({ k, v => rt_pairs.push((k.clone(), v.clone())) })
+    rt_pairs.sort_by({ a, b => cmp_pair(a, b) })
+    let used_short: Vec<str> = Vec.with_capacity(cap.prefix_used_short.len())
+    for i in 0..cap.prefix_used_short.len() { used_short.push(cap.prefix_used_short[i].clone()) }
+    sort_unique_strs(mut used_short)
+    let leaf_keyed = rk.apply(cap.leaf_unkeyed)
+    let state = CachedState {
+        meta_hash: pre.meta_hash
+        ns_names: pre.ns_names
+        ns_hashes: pre.ns_hashes
+        file_hashes: pre.file_hashes
+        rk_key: rk.raw_key()
+        rk_hash: rk.raw_hash()
+        rk_has_names: rk.has_short_names()
+        rk_codes: rk.short_codes_entries()
+        rk_table: rk.short_table()
+        rk_uses_stems: cap.rk_uses_stems
+        rk_escaped_stems: cap.rk_escaped_stems
+        kept_runtime_units: cap.kept_runtime_units
+        prefix_has_host: cap.prefix_has_host
+        prefix_has_package: cap.prefix_has_package
+        prefix_has_truth: cap.prefix_has_truth
+        use_nested: cap.use_nested
+        short_names: prepared.short_names
+        leaf_emitted_ext_deps
+        inlined_prefix_globals
+        leaf_exports: pre.leaf_exports
+        out_file_name
+        chunks_json
+        suffix: cap.suffix
+        leaf_keyed
+    }
+    let ext = CachedExtTables {
+        ext_globals
+        prefix_used_short: move used_short
+        rt_short_names: move rt_pairs
+    }
+    let dir = inc_dir_path(cache_dir)
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return }
+    let prefix_bytes = encode_prefix(prefix_keyed)
+    let ext_bytes = encode_ext_tables(ext)
+    let state_bytes = encode_state(state)
+    write_cache_atomic(prefix_path(cache_dir, pre.build_key), prefix_bytes.view_of())
+    write_cache_atomic(ext_path(cache_dir, pre.build_key), ext_bytes.view_of())
+    write_cache_atomic(state_path(cache_dir, pre.build_key), state_bytes.view_of())
+}
+
+pub struct IncCacheHint {
+    pub has_counts: bool
+    pub bypasses_empty: bool
+    pub miss_names: Vec<str>
+}
+
+pub fn try_incremental_release(
+    cache_dir: str
+    build_key: str
+    prog: light_cljs.ir.Program
+    files: [light_cljs.compiler.SourceFileEntry]
+    hint: IncCacheHint
+    app_opts: light_cljs.application.ApplicationOptions
+    slots: light_cljs.scheduler.Slots
+) -> IncBuildOutcome needs { std.sys.Fs, std.tasks.Tasks } {
+    if !is_eligible(prog, app_opts) { return IncBuildOutcome.miss() }
+    let raw_state = std.sys.Fs.read_regular_bounded(state_path(cache_dir, build_key), MAX_CACHE_BYTES) catch {
+        std.sys.IoError { .. } => return IncBuildOutcome.miss()
+    }
+    let .Some(state) = decode_state(raw_state.view_of()) else { return IncBuildOutcome.miss() }
+    let .Some(part) = partition_root_by_ns(prog) else { return IncBuildOutcome.miss() }
+    if prog.namespaces.len() != state.ns_names.len() { return IncBuildOutcome.miss() }
+    if !str_vec_eq(prog.namespaces.view_of(), state.ns_names.view_of()) { return IncBuildOutcome.miss() }
+    let meta_hash = compute_meta_hash(prog, app_opts)
+    if !digest_eq(meta_hash, state.meta_hash) { return IncBuildOutcome.miss() }
+
+    let leaf_ns = prog.namespaces[part.leaf_ns_idx]
+    let cur_file_hashes = compute_file_hashes(files, slots)
+    let fast_prefix_ok = hint.has_counts
+        && hint.bypasses_empty
+        && hint.miss_names.len() <= 1
+        && (hint.miss_names.is_empty() || hint.miss_names[0] == leaf_ns)
+        && cur_file_hashes.len() == state.file_hashes.len()
+        && !state.file_hashes.is_empty()
+    if fast_prefix_ok {
+        let split_si = prog.exprs[part.leaf_split_form.index].source_index
+        let leaf_path = if split_si < files.len() { files[split_si].path } else { "" }
+        if leaf_path.is_empty() {
+            fast_prefix_ok = false
+        } else {
+            for i in 0..cur_file_hashes.len() {
+                if cur_file_hashes[i].0 != state.file_hashes[i].0 {
+                    fast_prefix_ok = false
+                    break
+                }
+                if (cur_file_hashes[i].1 != state.file_hashes[i].1 || cur_file_hashes[i].2 != state.file_hashes[i].2) && cur_file_hashes[i].0 != leaf_path {
+                    fast_prefix_ok = false
+                    break
+                }
+            }
+        }
+    }
+
+    let dirty_count: u64 = 0
+    let dirty_idx: u64 = 0
+    let new_leaf_hash = state.ns_hashes[part.leaf_ns_idx]
+    if fast_prefix_ok {
+        new_leaf_hash = hash_ns_forms(prog, part.ns_forms[part.leaf_ns_idx].view_of())
+        if !digest_eq(new_leaf_hash, state.ns_hashes[part.leaf_ns_idx]) {
+            dirty_count = 1
+            dirty_idx = part.leaf_ns_idx
+        }
+    } else {
+        let ns_hashes = compute_ns_fingerprints(prog, part, slots)
+        for ni in 0..ns_hashes.len() {
+            if !digest_eq(ns_hashes[ni], state.ns_hashes[ni]) {
+                dirty_count += 1
+                dirty_idx = ni
+            }
+        }
+        new_leaf_hash = ns_hashes[part.leaf_ns_idx]
+    }
+
+    // Fast Path A: zero semantic IR changes across every namespace (no PrepareContext needed!).
+    if dirty_count == 0 {
+        let te0 = std.perf.now_ns()
+        let raw_prefix = std.sys.Fs.read_regular_bounded(prefix_path(cache_dir, build_key), MAX_CACHE_BYTES) catch {
+            std.sys.IoError { .. } => return IncBuildOutcome.miss()
+        }
+        let .Some((pst, pen)) = decode_prefix_range(raw_prefix.view_of()) else { return IncBuildOutcome.miss() }
+        let spliced = splice_prefix_bytes(raw_prefix.view_of()[pst..pen], state.leaf_keyed, state.suffix)
+        let out_files: Vec<(str, str)> = [
+            (state.out_file_name.clone(), move spliced)
+            ("chunks.json", state.chunks_json.clone())
+        ]
+        if !file_hash_vec_eq(cur_file_hashes.view_of(), state.file_hashes.view_of()) {
+            state.file_hashes = move cur_file_hashes
+            let state_bytes = encode_state(state)
+            write_cache_atomic(state_path(cache_dir, build_key), state_bytes.view_of())
+        }
+        let emission_ns = std.perf.now_ns() - te0
+        return IncBuildOutcome { hit: true, kind: 1, files: out_files, prepare_ns: 0, emission_ns }
+    }
+
+    // Fast Path B: single dirty trailing leaf namespace.
+    if dirty_count != 1 || dirty_idx != part.leaf_ns_idx { return IncBuildOutcome.miss() }
+    let tp0 = std.perf.now_ns()
+    let leaf_forms = part.ns_forms[dirty_idx].view_of()
+    // P1: reject constructs that alter global/protocol/type/runtime contracts.
+    let has_defines = !app_opts.defines.is_empty()
+    for fi in 0..leaf_forms.len() {
+        if !check_p1_expr_ok(prog, leaf_forms[fi], leaf_ns, has_defines, false) {
+            return IncBuildOutcome.miss()
+        }
+    }
+    let leaf_exports = collect_leaf_exports(prog, leaf_ns)
+    if !pair_vec_eq(leaf_exports.view_of(), state.leaf_exports.view_of()) {
+        return IncBuildOutcome.miss()
+    }
+    // Load immutable external symbol/shape tables only when Fast Path B actually runs.
+    let raw_ext = std.sys.Fs.read_regular_bounded(ext_path(cache_dir, build_key), MAX_CACHE_BYTES) catch {
+        std.sys.IoError { .. } => return IncBuildOutcome.miss()
+    }
+    let .Some(ext) = decode_ext_tables(raw_ext.view_of()) else { return IncBuildOutcome.miss() }
+
+    // Extract mini_prog for the dirty leaf + bounded inlined prefix defs.
+    let inlined_set: Set<str> = Set.with_capacity(state.inlined_prefix_globals.len() + 8)
+    for i in 0..state.inlined_prefix_globals.len() {
+        let _ = inlined_set.insert(pair_key(state.inlined_prefix_globals[i].0, state.inlined_prefix_globals[i].1))
+    }
+    let prefix_defs = collect_prefix_defs(prog, part, inlined_set)
+    let ex = MiniExtractor {
+        mini: light_cljs.ir.Program.new()
+        leaf_ns: leaf_ns.clone()
+        expr_map: Map.new()
+        local_map: Map.new()
+        recur_map: Map.new()
+        global_map: Map.new()
+        string_map: Map.new()
+        lit_map: Map.new()
+        jsg_map: Map.new()
+        ext_global_bits: []
+        ext_g_short: []
+        ext_meta_idx: []
+        is_ext_stub: []
+        inlined_set
+        ext_globals: move ext.ext_globals
+        prefix_defs
+        pulled_queue: []
+        pulled_seen: Set.new()
+        pulled_defs: 0
+        ok: true
+    }
+    let leaf_copied: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(leaf_forms.len())
+    for fi in 0..leaf_forms.len() {
+        leaf_copied.push(ex.copy_expr(prog, leaf_forms[fi]))
+        if !ex.ok { return IncBuildOutcome.miss() }
+    }
+    let pulled_copied: Vec<light_cljs.ir.ExprId> = []
+    let qi: u64 = 0
+    while qi < ex.pulled_queue.len() {
+        let pg = ex.pulled_queue[qi]
+        qi += 1
+        let pk = pair_key(prog.globals[pg.index].ns, prog.globals[pg.index].name)
+        if ex.prefix_defs.lookup(pk) is .Some(def_id) {
+            pulled_copied.push(ex.copy_expr(prog, def_id))
+            if !ex.ok { return IncBuildOutcome.miss() }
+        }
+    }
+    let root_items: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(pulled_copied.len() + leaf_copied.len())
+    let pi = pulled_copied.len()
+    while pi > 0 {
+        pi -= 1
+        root_items.push(pulled_copied[pi])
+    }
+    for i in 0..leaf_copied.len() { root_items.push(leaf_copied[i]) }
+    let root_id = light_cljs.ir.ExprId { index: ex.mini.exprs.len() }
+    ex.mini.exprs.push(light_cljs.ir.Expr {
+        kind: .Do(move root_items)
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Return
+        source_index: 0
+        compile_half: false
+    })
+    ex.mini.root = root_id
+    ex.mini.namespaces.push(leaf_ns.clone())
+    let mini_exports: Vec<light_cljs.ir.GlobalId> = []
+    for i in 0..prog.module_export_globals.len() {
+        let mg = prog.module_export_globals[i]
+        if mg.index < prog.globals.len() && prog.globals[mg.index].ns == leaf_ns {
+            if ex.global_map.lookup(mg.index) is .Some(mapped_g) {
+                mini_exports.push(mapped_g)
+            }
+        }
+    }
+    ex.mini.module_export_globals = {
+        let cp: Vec<light_cljs.ir.GlobalId> = Vec.with_capacity(mini_exports.len())
+        for i in 0..mini_exports.len() { cp.push(mini_exports[i]) }
+        move cp
+    }
+    // Build lightweight parallel PrepareContext only after P1 & extraction succeed.
+    let ctx = light_cljs.application.PrepareContext.for_inc_leaf_with_slots(slots)
+    let (mini_prog, mini_app) = light_cljs.application.prepare_inc_leaf_program(
+        move ex.mini, mini_exports.view_of(), ex.ext_global_bits.view_of(), ctx
+    )
+    // P2 & P3: exact retained external dependency set + closed-call interface check.
+    if !verify_p2_p3(
+        mini_prog, mini_app, ex.is_ext_stub.view_of(), ex.ext_meta_idx.view_of(),
+        ex.ext_globals.view_of(), state.leaf_emitted_ext_deps.view_of()
+    ) {
+        return IncBuildOutcome.miss()
+    }
+    let prepare_ns = std.perf.now_ns() - tp0
+    let te0 = std.perf.now_ns()
+    // P4 & P6: emit and minify only the dirty leaf slice using sorted prefix_used_short binary search.
+    let rt_short_names: Map<str, str> = Map.with_capacity(ext.rt_short_names.len() + 8)
+    for i in 0..ext.rt_short_names.len() {
+        rt_short_names.insert(ext.rt_short_names[i].0.clone(), ext.rt_short_names[i].1.clone())
+    }
+    let emit_res = light_cljs.emitter.emit_inc_leaf_slice(
+        mini_prog, ctx.manifest, ctx.tr, mini_app, ex.ext_g_short.view_of(),
+        rt_short_names, ext.prefix_used_short.view_of(), state.kept_runtime_units.view_of(),
+        state.prefix_has_host, state.prefix_has_package, state.prefix_has_truth,
+        state.use_nested
+    )
+    if !emit_res.ok { return IncBuildOutcome.miss() }
+    // P5: verify runtime-key short-name stem invariants.
+    if state.short_names {
+        if emit_res.leaf_unkeyed.contains("$$LHASH") || emit_res.leaf_unkeyed.contains("$$LNAMES") {
+            return IncBuildOutcome.miss()
+        }
+        let cached_uses: Set<str> = Set.with_capacity(state.rk_uses_stems.len() + 8)
+        for i in 0..state.rk_uses_stems.len() { let _ = cached_uses.insert(state.rk_uses_stems[i].clone()) }
+        let cached_esc: Set<str> = Set.with_capacity(state.rk_escaped_stems.len() + 8)
+        for i in 0..state.rk_escaped_stems.len() { let _ = cached_esc.insert(state.rk_escaped_stems[i].clone()) }
+        let leaf_sc = light_cljs.runtime_key.StemCounts.of(emit_res.leaf_unkeyed)
+        for s in leaf_sc.escaped.items_view() {
+            if cached_uses.contains(s) && !cached_esc.contains(s) {
+                return IncBuildOutcome.miss()
+            }
+        }
+        let stem_bad = false
+        leaf_sc.uses.for_each({ s, _ =>
+            if !cached_uses.contains(s) && !cached_esc.contains(s) {
+                stem_bad = true
+            }
+        })
+        if stem_bad { return IncBuildOutcome.miss() }
+    }
+    // P7: apply cached RuntimeKey, load immutable prefix_keyed, splice, rewrite only tiny .state.bin.
+    let rk_codes_map: Map<str, str> = Map.with_capacity(state.rk_codes.len() + 8)
+    for i in 0..state.rk_codes.len() {
+        rk_codes_map.insert(state.rk_codes[i].0.clone(), state.rk_codes[i].1.clone())
+    }
+    let rk = light_cljs.runtime_key.RuntimeKey.from_cached(
+        state.rk_key, state.rk_hash, move rk_codes_map, state.rk_table, state.rk_has_names
+    )
+    let leaf_keyed = rk.apply(emit_res.leaf_unkeyed)
+    let raw_prefix = std.sys.Fs.read_regular_bounded(prefix_path(cache_dir, build_key), MAX_CACHE_BYTES) catch {
+        std.sys.IoError { .. } => return IncBuildOutcome.miss()
+    }
+    let .Some((pst, pen)) = decode_prefix_range(raw_prefix.view_of()) else { return IncBuildOutcome.miss() }
+    let spliced = splice_prefix_bytes(raw_prefix.view_of()[pst..pen], leaf_keyed, state.suffix)
+    let out_files: Vec<(str, str)> = [
+        (state.out_file_name.clone(), move spliced)
+        ("chunks.json", state.chunks_json.clone())
+    ]
+    state.ns_hashes[dirty_idx] = new_leaf_hash
+    state.file_hashes = move cur_file_hashes
+    state.leaf_keyed = move leaf_keyed
+    let state_bytes = encode_state(state)
+    write_cache_atomic(state_path(cache_dir, build_key), state_bytes.view_of())
+    let emission_ns = std.perf.now_ns() - te0
+    IncBuildOutcome { hit: true, kind: 2, files: out_files, prepare_ns, emission_ns }
+}

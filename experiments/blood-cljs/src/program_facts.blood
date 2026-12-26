@@ -78,6 +78,7 @@ pub struct ProgramFacts {
     top: Vec<u32>
     protocols: Map<str, Implementors>
     pessimistic_exprs: Vec<light_cljs.ir.ExprId>
+    short_names_ok_flag: bool
 }
 
 priv fn predicate_bit(name: str) -> u16 {
@@ -695,6 +696,7 @@ priv struct FactsSlice {
     protocol_impl_exprs: Vec<u64>
     via_metadata: Vec<light_cljs.ir.GlobalId>
     pessimistic_exprs: Vec<light_cljs.ir.ExprId>
+    short_names_ok: bool
 }
 
 priv fn assign_target_slice(
@@ -745,6 +747,7 @@ priv fn scan_facts_light_range(
     let def_exprs: Vec<u64> = []
     let assigned_exprs: Vec<(light_cljs.ir.GlobalId, light_cljs.ir.ExprId)> = []
     let pessimistic_exprs: Vec<light_cljs.ir.ExprId> = []
+    let short_names_ok = true
 
     for index in start..end {
         let kind = prog.exprs[index].kind
@@ -809,6 +812,14 @@ priv fn scan_facts_light_range(
                 if method_w && eq_w {
                     equiv_by_name = true
                     pessimistic = true
+                }
+                if short_names_ok {
+                    for si in 0..segments.len() {
+                        if !light_cljs.runtime_key.keyed_by_member(segments[si]) {
+                            short_names_ok = false
+                            break
+                        }
+                    }
                 }
             }
             .ExtendType { target, methods, .. } => {
@@ -894,7 +905,7 @@ priv fn scan_facts_light_range(
         has_dynamic_eval: true, var_class_exprs: [], var_class_safe: [], var_proto_receivers: [],
         var_ext_targets: [], assigned_exprs,
         core_slots_by_name: false, core_method_write: .None, protocol_members_named: false,
-        equiv_by_name, def_exprs, protocol_impl_exprs: [], via_metadata: [], pessimistic_exprs
+        equiv_by_name, def_exprs, protocol_impl_exprs: [], via_metadata: [], pessimistic_exprs, short_names_ok
     }
 }
 
@@ -947,6 +958,7 @@ priv fn scan_facts_full_range(
     let def_exprs: Vec<u64> = []
     let protocol_impl_exprs: Vec<u64> = []
     let via_metadata: Vec<light_cljs.ir.GlobalId> = []
+    let short_names_ok = true
 
     for index in start..end {
         let kind = prog.exprs[index].kind
@@ -1203,6 +1215,14 @@ priv fn scan_facts_full_range(
                         if spelled(segments[si], false) { core_slots_by_name = true; break }
                     }
                 }
+                if short_names_ok {
+                    for si in 0..segments.len() {
+                        if !light_cljs.runtime_key.keyed_by_member(segments[si]) {
+                            short_names_ok = false
+                            break
+                        }
+                    }
+                }
                 if is_em {
                     track_nested_assocs = false
                     nested_assocs.clear()
@@ -1356,7 +1376,7 @@ priv fn scan_facts_full_range(
         has_dynamic_eval, var_class_exprs, var_class_safe, var_proto_receivers,
         var_ext_targets, assigned_exprs,
         core_slots_by_name, core_method_write, protocol_members_named,
-        equiv_by_name, def_exprs, protocol_impl_exprs, via_metadata, pessimistic_exprs: []
+        equiv_by_name, def_exprs, protocol_impl_exprs, via_metadata, pessimistic_exprs: [], short_names_ok
     }
 }
 
@@ -1374,7 +1394,7 @@ priv fn FactsSlice.empty() -> FactsSlice {
         has_dynamic_eval: false, var_class_exprs: [], var_class_safe: [], var_proto_receivers: [],
         var_ext_targets: [], assigned_exprs: [],
         core_slots_by_name: false, core_method_write: .None, protocol_members_named: false,
-        equiv_by_name: false, def_exprs: [], protocol_impl_exprs: [], via_metadata: [], pessimistic_exprs: []
+        equiv_by_name: false, def_exprs: [], protocol_impl_exprs: [], via_metadata: [], pessimistic_exprs: [], short_names_ok: true
     }
 }
 
@@ -1648,6 +1668,12 @@ priv fn pf_mark_emitted_with_slots(
             move local_em
         }
         light_cljs.bitset.union_paged_bitsets(mut merged, parts.view_of())
+        if slots.count > 1 && parts.len() >= 4 {
+            let pd_chunk = light_cljs.scheduler.uniform_chunk_size(slots, parts.len(), 1)
+            std.tasks.par_for_chunks_mut(mut parts.items.slice_mut(0, parts.len()), pd_chunk) { _, mut ch =>
+                for elem in mut ch { elem = light_cljs.bitset.PagedBitSet.empty() }
+            }
+        }
         move merged
     } else if e_len > 0 {
         let s_em = light_cljs.bitset.BitSet.new(e_len)
@@ -1956,11 +1982,14 @@ priv fn pf_all_emitted_bitset(e_len: u64) -> light_cljs.bitset.BitSet {
 }
 
 @overflow(wrap)
-priv fn build_facts_with_emitted_with_slots(
+priv fn build_facts_with_emitted_with_slots_scratch(
     prog: light_cljs.ir.Program,
     top: [light_cljs.ir.ExprId],
     full: bool,
     move emitted_opt: Option<light_cljs.bitset.BitSet>,
+    move top_positions: Vec<u32>,
+    prev_top_valid: bool,
+    prev_top: [u32],
     slots: light_cljs.scheduler.Slots
 ) -> ProgramFacts needs { std.tasks.Tasks } {
     let g_len = prog.globals.len()
@@ -2004,11 +2033,30 @@ priv fn build_facts_with_emitted_with_slots(
         [scan_facts_light_range(prog, markers, emitted, 0, e_len)]
     }
 
-    let extended: Vec<light_cljs.ir.ExprId> = []
+    let tot_ext: u64 = 0
+    let tot_def_e: u64 = 0
+    let tot_preads: u64 = 0
+    let tot_ltargets: u64 = 0
+    let tot_pimpl: u64 = 0
+    let tot_aexprs: u64 = 0
+    let tot_pess: u64 = 0
+    for si in 0..slices.len() {
+        tot_ext += slices[si].extended.len()
+        tot_def_e += slices[si].def_exprs.len()
+        if full {
+            tot_preads += slices[si].protocol_reads.len()
+            tot_ltargets += slices[si].lookup_targets.len()
+            tot_pimpl += slices[si].protocol_impl_exprs.len()
+        } else {
+            tot_aexprs += slices[si].assigned_exprs.len()
+            tot_pess += slices[si].pessimistic_exprs.len()
+        }
+    }
+    let extended: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(tot_ext)
     let dynamic_predicates: u16 = 0
-    let protocol_reads: Vec<(light_cljs.ir.ExprId, light_cljs.core_fn_id.CoreFnId)> = []
+    let protocol_reads: Vec<(light_cljs.ir.ExprId, light_cljs.core_fn_id.CoreFnId)> = Vec.with_capacity(tot_preads)
     let predicate_operands: Set<light_cljs.ir.ExprId> = Set.new()
-    let lookup_targets: Vec<light_cljs.ir.ExprId> = []
+    let lookup_targets: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(tot_ltargets)
     let equiv = false
     let receives_functions = false
     let implements_vector = !full
@@ -2033,17 +2081,18 @@ priv fn build_facts_with_emitted_with_slots(
     let var_class_safe: Vec<light_cljs.ir.ExprId> = []
     let var_proto_receivers: Vec<light_cljs.ir.ExprId> = []
     let var_ext_targets: Vec<(light_cljs.ir.ExprId, bool, bool)> = []
-    let assigned_exprs: Vec<(light_cljs.ir.GlobalId, light_cljs.ir.ExprId)> = []
+    let assigned_exprs: Vec<(light_cljs.ir.GlobalId, light_cljs.ir.ExprId)> = Vec.with_capacity(tot_aexprs)
     let core_slots_by_name = false
     let core_method_write: Option<light_cljs.ir.ExprId> = .None
     let protocol_members_named = false
     let equiv_by_name = false
-    let def_exprs: Vec<u64> = []
-    let protocol_impl_exprs: Vec<u64> = []
+    let def_exprs: Vec<u64> = Vec.with_capacity(tot_def_e)
+    let protocol_impl_exprs: Vec<u64> = Vec.with_capacity(tot_pimpl)
     let via_metadata: Vec<light_cljs.ir.GlobalId> = []
-    let pessimistic_exprs: Vec<light_cljs.ir.ExprId> = []
+    let pessimistic_exprs: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(tot_pess)
+    let short_names_ok = true
 
-    for sl in slices {
+    for sl in mut slices {
         for i in 0..sl.def_hits.len() { definitions[sl.def_hits[i].to_u64()] += 1 }
         for i in 0..sl.decl_hits.len() { declarations[sl.decl_hits[i].to_u64()] += 1 }
         for i in 0..sl.assigned_hits.len() { assigned[sl.assigned_hits[i].to_u64()] = true }
@@ -2052,6 +2101,7 @@ priv fn build_facts_with_emitted_with_slots(
         dynamic_predicates = dynamic_predicates | sl.dynamic_predicates
         if sl.equiv { equiv = true }
         if sl.equiv_by_name { equiv_by_name = true }
+        if !sl.short_names_ok { short_names_ok = false }
         for i in 0..sl.def_exprs.len() { def_exprs.push(sl.def_exprs[i]) }
         if full {
             for i in 0..sl.protocol_reads.len() { protocol_reads.push(sl.protocol_reads[i]) }
@@ -2094,6 +2144,28 @@ priv fn build_facts_with_emitted_with_slots(
             for i in 0..sl.pessimistic_exprs.len() { pessimistic_exprs.push(sl.pessimistic_exprs[i]) }
         }
     }
+    if full && slots.count > 1 && slices.len() >= 8 {
+        let sd_chunk = light_cljs.scheduler.uniform_chunk_size(slots, slices.len(), 2)
+        std.tasks.par_for_chunks_mut(mut slices.items.slice_mut(0, slices.len()), sd_chunk) { _, mut ch =>
+            for elem in mut ch {
+                elem = FactsSlice {
+                    def_hits: [], decl_hits: [], assigned_hits: [], replaced_hits: [],
+                    extended: [], dynamic_predicates: 0, protocol_reads: [], predicate_operands: [],
+                    lookup_targets: [], equiv: false, receives_functions: false,
+                    implements_vector: false, implements_map_entry: false, implements_set: false,
+                    implements_transient: false, implements_with_meta: false, implements_reduce: false,
+                    has_chunk_op: false, has_vary_meta: false, has_assoc_in: false,
+                    has_dissoc_or_update: false, assoc_count: 0, track_nested_assocs: false,
+                    nested_assocs: [], has_cond_map_edit: false, has_var: false,
+                    var_ifn_extended: false, var_deref_extended: false, has_dynamic_eval: false,
+                    var_class_exprs: [], var_class_safe: [], var_proto_receivers: [],
+                    var_ext_targets: [], assigned_exprs: [], core_slots_by_name: false,
+                    core_method_write: .None, protocol_members_named: false, equiv_by_name: false,
+                    def_exprs: [], protocol_impl_exprs: [], via_metadata: [], pessimistic_exprs: [], short_names_ok: true
+                }
+            }
+        }
+    }
     for ri in 0..protocol_reads.len() {
         let (rid, core) = protocol_reads[ri]
         if !predicate_operands.contains(rid)
@@ -2112,7 +2184,29 @@ priv fn build_facts_with_emitted_with_slots(
         def_exprs.view_of(), lookup_targets.view_of()
     )
 
-    let top_positions = std.Vec.filled(e_len, NO_TOP_POS)
+    let grew_from = top_positions.len()
+    if top_positions.len() < e_len {
+        top_positions.reserve(e_len - top_positions.len())
+        while top_positions.len() < e_len {
+            top_positions.push(NO_TOP_POS)
+        }
+    } else if top_positions.len() > e_len {
+        top_positions.truncate(e_len)
+    }
+    if prev_top_valid {
+        let clear_n = if grew_from < e_len { grew_from } else { e_len }
+        for pi in 0..prev_top.len() {
+            let idx = prev_top[pi].to_u64()
+            if idx < clear_n {
+                top_positions[idx] = NO_TOP_POS
+            }
+        }
+    } else {
+        let clear_n = if grew_from < e_len { grew_from } else { e_len }
+        for pos in 0..clear_n {
+            top_positions[pos] = NO_TOP_POS
+        }
+    }
     for pos in 0..top.len() {
         top_positions[top[pos].index] = pos.to_u32()
     }
@@ -2191,7 +2285,8 @@ priv fn build_facts_with_emitted_with_slots(
         lookups,
         top: top_positions,
         protocols,
-        pessimistic_exprs
+        pessimistic_exprs,
+        short_names_ok_flag: short_names_ok
     }
 }
 
@@ -2230,7 +2325,20 @@ pub fn ProgramFacts.empty() -> ProgramFacts {
         top: []
         protocols: Map.new()
         pessimistic_exprs: []
+        short_names_ok_flag: true
     }
+}
+
+priv fn build_facts_with_emitted_with_slots(
+    prog: light_cljs.ir.Program,
+    top: [light_cljs.ir.ExprId],
+    full: bool,
+    move emitted_opt: Option<light_cljs.bitset.BitSet>,
+    slots: light_cljs.scheduler.Slots
+) -> ProgramFacts needs { std.tasks.Tasks } {
+    let empty_tp: Vec<u32> = []
+    let empty_pt_vec: Vec<u32> = []
+    build_facts_with_emitted_with_slots_scratch(prog, top, full, move emitted_opt, move empty_tp, false, empty_pt_vec.view_of(), slots)
 }
 
 pub fn ProgramFacts.new_with_slots(
@@ -2241,6 +2349,28 @@ pub fn ProgramFacts.new_with_slots(
     build_facts_with_emitted_with_slots(prog, top, true, .None, slots)
 }
 
+pub fn ProgramFacts.new_light_scratch(
+    prog: light_cljs.ir.Program,
+    top: [light_cljs.ir.ExprId],
+    move top_positions: Vec<u32>,
+    slots: light_cljs.scheduler.Slots
+) -> ProgramFacts needs { std.tasks.Tasks } {
+    let empty_pt: Vec<u32> = []
+    build_facts_with_emitted_with_slots_scratch(prog, top, false, .None, move top_positions, false, empty_pt.view_of(), slots)
+}
+
+pub fn ProgramFacts.new_light_with_emitted_scratch(
+    prog: light_cljs.ir.Program,
+    top: [light_cljs.ir.ExprId],
+    move emitted_opt: Option<light_cljs.bitset.BitSet>,
+    move top_positions: Vec<u32>,
+    prev_top_valid: bool,
+    prev_top: [u32],
+    slots: light_cljs.scheduler.Slots
+) -> ProgramFacts needs { std.tasks.Tasks } {
+    build_facts_with_emitted_with_slots_scratch(prog, top, false, move emitted_opt, move top_positions, prev_top_valid, prev_top, slots)
+}
+
 pub fn ProgramFacts.new_with_emitted_with_slots(
     prog: light_cljs.ir.Program,
     top: [light_cljs.ir.ExprId],
@@ -2248,6 +2378,18 @@ pub fn ProgramFacts.new_with_emitted_with_slots(
     slots: light_cljs.scheduler.Slots
 ) -> ProgramFacts needs { std.tasks.Tasks } {
     build_facts_with_emitted_with_slots(prog, top, true, move emitted_opt, slots)
+}
+
+pub fn ProgramFacts.new_with_emitted_with_slots_scratch(
+    prog: light_cljs.ir.Program,
+    top: [light_cljs.ir.ExprId],
+    move emitted_opt: Option<light_cljs.bitset.BitSet>,
+    move top_positions: Vec<u32>,
+    prev_top_valid: bool,
+    prev_top: [u32],
+    slots: light_cljs.scheduler.Slots
+) -> ProgramFacts needs { std.tasks.Tasks } {
+    build_facts_with_emitted_with_slots_scratch(prog, top, true, move emitted_opt, move top_positions, prev_top_valid, prev_top, slots)
 }
 
 pub fn ProgramFacts.new_light_with_slots(
@@ -2305,6 +2447,13 @@ pub fn ProgramFacts.discard_tables(mut f: ProgramFacts) {
     f.protocols = Map.new()
 }
 
+pub fn ProgramFacts.discard_top_table(mut f: ProgramFacts) -> Vec<u32> {
+    f.globals = []
+    f.lookups = []
+    f.protocols = Map.new()
+    std.mem.replace(mut f.top, [])
+}
+
 pub fn ProgramFacts.clear_pessimistic(mut f: ProgramFacts) {
     f.pessimistic_exprs = []
 }
@@ -2326,6 +2475,16 @@ pub fn ProgramFacts.extend_exprs_keeping_vary_meta(mut f: ProgramFacts, expr_cou
             f.top.push(NO_TOP_POS)
         }
     }
+}
+
+pub fn ProgramFacts.any_pessimistic_dropped_u32(f: ProgramFacts, ids: [u32]) -> bool {
+    for i in 0..f.pessimistic_exprs.len() {
+        let old = f.pessimistic_exprs[i].index
+        if old >= ids.len() || ids[old] == 0xFFFFFFFFu32 {
+            return true
+        }
+    }
+    false
 }
 
 pub fn ProgramFacts.any_pessimistic_dropped(f: ProgramFacts, ids: [light_cljs.ir.ExprId]) -> bool {
@@ -2395,6 +2554,7 @@ pub fn ProgramFacts.has_var(f: ProgramFacts) -> bool { f.has_var_flag }
 pub fn ProgramFacts.var_ifn_extended(f: ProgramFacts) -> bool { f.var_ifn_extended_flag }
 pub fn ProgramFacts.var_deref_extended(f: ProgramFacts) -> bool { f.var_deref_extended_flag }
 pub fn ProgramFacts.has_dynamic_eval(f: ProgramFacts) -> bool { f.has_dynamic_eval_flag }
+pub fn ProgramFacts.short_names_ok(f: ProgramFacts) -> bool { f.short_names_ok_flag }
 
 pub fn ProgramFacts.trusted(f: ProgramFacts, core: light_cljs.core_fn_id.CoreFnId, calls: light_cljs.core_operations.Calls) -> bool {
     !f.replaced_bits[core.table_row()] && (calls == .None || f.core_protocols)

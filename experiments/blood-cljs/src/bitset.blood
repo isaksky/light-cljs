@@ -298,6 +298,36 @@ pub fn PagedBitSet.drain_into(mut bs: PagedBitSet, mut dst: BitSet) {
     bs.touched.clear()
 }
 
+/// Set `dst[idx] = true` for every set bit in this `PagedBitSet` and reset it in O(touched pages).
+@overflow(wrap)
+pub fn PagedBitSet.drain_into_bool(mut bs: PagedBitSet, mut dst: Vec<bool>) {
+    let n = dst.len()
+    for ti in 0..bs.touched.len() {
+        let p = bs.touched[ti].to_u64()
+        let base_src = bs.dir[p].to_u64() << 6
+        bs.dir[p] = NO_PAGE
+        let base_bit = p << 12
+        if base_bit < n {
+            let rem_bits = n - base_bit
+            let rem_words = (rem_bits + 63) >> 6
+            let lim = if rem_words < 64 { rem_words } else { 64 }
+            for j in 0..lim {
+                let w = bs.pages[base_src + j]
+                if w == 0 { continue }
+                let word_bit = base_bit + (j << 6)
+                while w != 0 {
+                    let bit = ctz_u64(w)
+                    let idx = word_bit + bit
+                    if idx < n { dst[idx] = true }
+                    w = w & (w - 1)
+                }
+            }
+        }
+    }
+    bs.pages.clear()
+    bs.touched.clear()
+}
+
 /// Check pairwise disjointness across `parts` and union all touched pages into `dst`.
 @overflow(wrap)
 pub fn check_disjoint_and_union_paged(mut dst: BitSet, parts: [PagedBitSet]) -> bool {
@@ -434,6 +464,45 @@ pub fn BitSet.is_empty(bs: BitSet) -> bool {
         }
     }
     true
+}
+
+@overflow(wrap)
+pub fn PagedBitSet.reset_for(mut bs: PagedBitSet, bits: u64) {
+    let npages = (bits + 4095) >> 12
+    for ti in 0..bs.touched.len() {
+        let p = bs.touched[ti].to_u64()
+        if p < bs.dir.len() {
+            bs.dir[p] = NO_PAGE
+        }
+    }
+    bs.touched.clear()
+    bs.pages.clear()
+    if bs.dir.len() < npages {
+        bs.dir.reserve(npages - bs.dir.len())
+        while bs.dir.len() < npages {
+            bs.dir.push(NO_PAGE)
+        }
+    }
+    bs.len = bits
+}
+
+@overflow(wrap)
+pub fn BitSet.reset_or_resize(mut bs: BitSet, bits: u64) {
+    let needed = (bits + 63) / 64
+    let cur = bs.words.len()
+    let clear_n = if cur < needed { cur } else { needed }
+    for i in 0..clear_n {
+        bs.words[i] = 0
+    }
+    if cur < needed {
+        bs.words.reserve(needed - cur)
+        while bs.words.len() < needed {
+            bs.words.push(0)
+        }
+    } else if cur > needed {
+        bs.words.truncate(needed)
+    }
+    bs.len = bits
 }
 
 @overflow(wrap)

@@ -245,9 +245,9 @@ pub struct Scan {
     pub inferred_sites: Vec<light_cljs.ir.ExprId>
     pub local_escapes: Vec<bool>
     pub object_captures: Vec<bool>
-    pub local_calls: Vec<Vec<light_cljs.ir.ExprId>>
+    pub local_calls: Map<u32, Vec<light_cljs.ir.ExprId>>
     pub local_values_escape: Vec<bool>
-    pub local_callbacks: Vec<Vec<CallbackSite>>
+    pub local_callbacks: Map<u32, Vec<CallbackSite>>
     pub global_reads: Vec<bool>
     pub sole_definitions: Vec<Option<light_cljs.ir.ExprId>>
     pub top_definitions: Vec<bool>
@@ -467,9 +467,9 @@ priv fn build_scan_from_order(
     let global_callbacks: Vec<Vec<CallbackSite>> = if track_callbacks { std.Vec.filled(g_len, []) } else { [] }
     let local_escapes = std.Vec.filled(l_len, false)
     let object_captures = std.Vec.filled(l_len, false)
-    let local_calls: Vec<Vec<light_cljs.ir.ExprId>> = std.Vec.filled(l_len, [])
+    let local_calls: Map<u32, Vec<light_cljs.ir.ExprId>> = Map.new()
     let local_values_escape: Vec<bool> = if track_callbacks { std.Vec.filled(l_len, false) } else { [] }
-    let local_callbacks: Vec<Vec<CallbackSite>> = if track_callbacks { std.Vec.filled(l_len, []) } else { [] }
+    let local_callbacks: Map<u32, Vec<CallbackSite>> = Map.new()
 
     let sites: Vec<CallSite> = []
     let inferred_sites: Vec<light_cljs.ir.ExprId> = []
@@ -564,7 +564,7 @@ priv fn build_scan_from_order(
             }
             .Local(local) => {
                 match callee_call {
-                    .Some(call) => local_calls[local.index].push(call)
+                    .Some(call) => local_calls.push_entry(local.index.to_u32(), call)
                     .None => {
                         local_escapes[local.index] = true
                         if track_callbacks {
@@ -576,7 +576,7 @@ priv fn build_scan_from_order(
                                 }
                             } else { .None }
                             match cb {
-                                .Some(site) => local_callbacks[local.index].push(site)
+                                .Some(site) => local_callbacks.push_entry(local.index.to_u32(), site)
                                 .None => local_values_escape[local.index] = true
                             }
                         }
@@ -652,18 +652,22 @@ priv fn build_scan_from_order(
         if prog.macro_functions.contains(function) { continue }
         if !is_single_fixed(methods) {
             if name is .Some(n) {
-                let nc = local_calls[n.index]
                 let resolved_name: Vec<ResolvedCall> = []
-                let all_ok = for ci in 0..nc.len() {
-                    let call = nc[ci]
-                    match prog.exprs[call.index].kind {
-                        .Call { args, .. } => match method_for_arity(methods, args.len()) {
-                            .Some(m) => resolved_name.push(ResolvedCall { call, global: light_cljs.ir.GlobalId { index: g }, method: m })
-                            .None => break false
-                        }
-                        _ => break false
+                let all_ok = match local_calls.get_view(n.index.to_u32()) {
+                    .Some(nc) => {
+                        for ci in 0..nc.len() {
+                            let call = nc[ci]
+                            match prog.exprs[call.index].kind {
+                                .Call { args, .. } => match method_for_arity(methods, args.len()) {
+                                    .Some(m) => resolved_name.push(ResolvedCall { call, global: light_cljs.ir.GlobalId { index: g }, method: m })
+                                    .None => break false
+                                }
+                                _ => break false
+                            }
+                        } else { true }
                     }
-                } else { true }
+                    .None => true
+                }
                 let sole_parent_is_def = {
                     let child = function
                     loop {
@@ -1575,8 +1579,14 @@ pub fn closed_functions_with_slots(
                         } else { .None }
                         match bound_loc {
                             .Some(loc) => if !scan.local_values_escape[loc.index] {
-                                calls = clone_expr_id_vec(scan.local_calls[loc.index])
-                                callbacks = clone_cb_vec(scan.local_callbacks[loc.index])
+                                calls = match scan.local_calls.get_view(loc.index.to_u32()) {
+                                    .Some(lc) => clone_expr_id_vec(lc.view_of())
+                                    .None => []
+                                }
+                                callbacks = match scan.local_callbacks.get_view(loc.index.to_u32()) {
+                                    .Some(lcb) => clone_cb_vec(lcb.view_of())
+                                    .None => []
+                                }
                                 true
                             } else { false }
                             .None => false
@@ -1601,9 +1611,10 @@ pub fn closed_functions_with_slots(
                     closed.callbacks_list.push(ClosedCallback { call: cb.call, arg_index: cb.arg_index, function: id })
                 }
                 if name is .Some(n) {
-                    let nc = scan.local_calls[n.index]
-                    for ni in 0..nc.len() {
-                        calls.push(nc[ni])
+                    if scan.local_calls.get_view(n.index.to_u32()) is .Some(nc) {
+                        for ni in 0..nc.len() {
+                            calls.push(nc[ni])
+                        }
                     }
                 }
                 closed.functions[id.index] = true
