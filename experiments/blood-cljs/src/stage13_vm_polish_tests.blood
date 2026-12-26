@@ -1,0 +1,382 @@
+namespace light_cljs.stage13_vm_polish_tests
+
+priv fn write_file_in(dir: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join_in(std.path.host_flavor(), dir, rel)
+    if (try std.path.parent(full)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    light_cljs.fs_write.write_text_atomic(full, content)?
+}
+
+priv fn actions_has_error(actions: [light_cljs.dev_session.Action]) -> bool {
+    for i in 0..actions.len() {
+        if actions[i] is .Error(_) { return true }
+    }
+    false
+}
+
+priv fn invoke_units_of(actions: [light_cljs.dev_session.Action]) -> Vec<light_cljs.dev_session.Unit> {
+    let out: Vec<light_cljs.dev_session.Unit> = []
+    for i in 0..actions.len() {
+        match actions[i] {
+            .Invoke(u) => out.push(light_cljs.dev_session.Unit.clone_unit(u))
+            .Load(us) => {
+                for j in 0..us.len() {
+                    out.push(light_cljs.dev_session.Unit.clone_unit(us[j]))
+                }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn eval_js_str(mut vm: bbp.vm.eval_core.SessionVm, src: str) -> str {
+    let res = vm.eval_script(src, 100000000)
+    assert res.status == .Returned
+    bbp.vm.eval_core.to_str_utf8(vm.heap, res.value)
+}
+
+test "stage13 P1-1 macro-expanded primitive source-map span and repeated keyword aliasing" {
+    provide { std.sys.Host } {
+        try {
+            let td = std.r#test.TempDir.with_prefix("stage13-sm-")?
+            let root = td.path().clone()
+            let src_dir = std.path.join_in(std.path.host_flavor(), root, "src")
+            let macros_src = "(ns sm.macros)\n(defmacro with-tag [k & body] `{:tag ~k :val (do ~@body)})\n"
+            let mspan_src = "(ns sm.mspan (:require [sm.macros :as m]))\n(defn f [x]\n  (m/with-tag :my-kw\n    (+ 12345 x)))\n"
+            write_file_in(src_dir, "sm/macros.cljc", macros_src)?
+            write_file_in(src_dir, "sm/mspan.cljs", mspan_src)?
+
+            let opts = light_cljs.dev_session.DevSessionOptions.default_options()
+            opts.roots = [src_dir.clone()]
+            opts.has_provider = true
+            let s = light_cljs.dev_session.DevSession.new(move opts)
+            s.set_page_key(light_cljs.dev_build.dev_key(.None, "sm.mspan"))
+
+            let acts_m = s.load_namespace_file("sm.macros", light_cljs.source_provider.SourceInput.new("sm/macros.cljc", macros_src))
+            assert !actions_has_error(acts_m.view_of())
+            let acts = s.load_namespace_file("sm.mspan", light_cljs.source_provider.SourceInput.new("sm/mspan.cljs", mspan_src))
+            assert !actions_has_error(acts.view_of())
+            let units = invoke_units_of(acts.view_of())
+            let reqs_mspan = s.requires("sm.mspan")
+            let (jf, mf) = light_cljs.dev_session.namespace_unit(
+                s, "sm.mspan", reqs_mspan.view_of(), ["sm.mspan"], units.view_of(), false, { p => p.clone() }
+            )
+            assert jf.name == "sm.mspan.js"
+            assert mf.name == "sm.mspan.js.map"
+            let expected_seg = "gBAAC,WAAD,aAAG,KAAH,EAASA,EAAT"
+            if !mf.text.contains(expected_seg) {
+                dbg(mf.text)
+                assert false
+            }
+
+            // Repeated interned keyword in macro call + nested vector with primitive.
+            let kw_macros = "(ns kw.macros)\n(defmacro dup-kw [a b nested] `[~a ~b ~nested])\n"
+            let kw_app = "(ns kw.app (:require [kw.macros :as m]))\n(defn g []\n  (m/dup-kw\n    :k\n    :k\n    [:k 12345]))\n"
+            write_file_in(src_dir, "kw/macros.cljc", kw_macros)?
+            write_file_in(src_dir, "kw/app.cljs", kw_app)?
+            let acts_km = s.load_namespace_file("kw.macros", light_cljs.source_provider.SourceInput.new("kw/macros.cljc", kw_macros))
+            assert !actions_has_error(acts_km.view_of())
+            let acts_ka = s.load_namespace_file("kw.app", light_cljs.source_provider.SourceInput.new("kw/app.cljs", kw_app))
+            assert !actions_has_error(acts_ka.view_of())
+            let ku = invoke_units_of(acts_ka.view_of())
+            let reqs_ka = s.requires("kw.app")
+            let (kj, km) = light_cljs.dev_session.namespace_unit(
+                s, "kw.app", reqs_ka.view_of(), ["kw.app"], ku.view_of(), false, { p => p.clone() }
+            )
+            // Extract mappings and verify 12345 is mapped to original line index 5 (line 6), not line 2 (callsite),
+            // and the first repeated :k does not alias to line 4 or 5.
+            assert km.text.contains("\"mappings\":\"")
+            let marker = "\"mappings\":\""
+            let mpos = km.text.find(marker) catch { std.NotFound { .. } => 0 }
+            assert mpos > 0
+            let rest = km.text[(mpos + marker.len())..km.text.len()]
+            let qpos = rest.find("\"") catch { std.NotFound { .. } => 0 }
+            assert qpos > 0
+            let mappings = rest[0..qpos].clone()
+            let js_lines = kj.text.lines()
+            let found_12345 = false
+            let checked_first_k = false
+            for gl in 0..js_lines.len() {
+                let line = js_lines[gl]
+                if (try line.find("12345")) is .Ok(col_12345) {
+                    if light_cljs.dev_repl_util.lookup(mappings, gl.to_u32(), col_12345.to_u32()) is .Some((_, ol, _)) {
+                        assert ol == 5
+                        found_12345 = true
+                    } else {
+                        assert false
+                    }
+                    if (try line.find("[k0")) is .Ok(col_k) {
+                        if light_cljs.dev_repl_util.lookup(mappings, gl.to_u32(), (col_k + 1).to_u32()) is .Some((_, kol, _)) {
+                            assert kol != 4 && kol != 5
+                            assert kol == 2
+                            checked_first_k = true
+                        } else {
+                            assert false
+                        }
+                    }
+                }
+            }
+            assert found_12345
+            assert checked_first_k
+            td.close()?
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+    }
+}
+
+test "stage13 P1-2 builtin constructor names, Error.name descriptor, and object printing" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let names_json = eval_js_str(mut vm, "JSON.stringify([Error,TypeError,RangeError,SyntaxError,URIError,EvalError,ReferenceError,Map,Set,WeakMap,WeakSet,RegExp,Date,Array,Object,Function,String,Number,Boolean,Promise,Symbol,BigInt,Proxy,Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,Uint32Array,Float32Array,Float64Array,BigInt64Array,BigUint64Array,ArrayBuffer,DataView].map(c => c.name))")
+    assert names_json == "[\"Error\",\"TypeError\",\"RangeError\",\"SyntaxError\",\"URIError\",\"EvalError\",\"ReferenceError\",\"Map\",\"Set\",\"WeakMap\",\"WeakSet\",\"RegExp\",\"Date\",\"Array\",\"Object\",\"Function\",\"String\",\"Number\",\"Boolean\",\"Promise\",\"Symbol\",\"BigInt\",\"Proxy\",\"Int8Array\",\"Uint8Array\",\"Uint8ClampedArray\",\"Int16Array\",\"Uint16Array\",\"Int32Array\",\"Uint32Array\",\"Float32Array\",\"Float64Array\",\"BigInt64Array\",\"BigUint64Array\",\"ArrayBuffer\",\"DataView\"]"
+
+    let desc_json = eval_js_str(mut vm, "(() => { const d = Object.getOwnPropertyDescriptor(Error, 'name'); return JSON.stringify([d.value, d.writable, d.enumerable, d.configurable]); })()")
+    assert desc_json == "[\"Error\",false,false,true]"
+
+    let tags_json = eval_js_str(mut vm, "JSON.stringify([Object.prototype.toString.call(new Map()), Object.prototype.toString.call(new Set()), Object.prototype.toString.call(new WeakMap()), Object.prototype.toString.call(new WeakSet()), Object.prototype.toString.call(new ArrayBuffer(2)), Object.prototype.toString.call(new DataView(new ArrayBuffer(2))), Object.prototype.toString.call(new Uint8Array(2)), Object.prototype.toString.call(Promise.resolve(1))])")
+    assert tags_json == "[\"[object Map]\",\"[object Set]\",\"[object WeakMap]\",\"[object WeakSet]\",\"[object ArrayBuffer]\",\"[object DataView]\",\"[object Uint8Array]\",\"[object Promise]\"]"
+
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
+            match light_cljs.eval_cli.eval_cljs_source("<text>.cljs", "(pr-str [(.-name (.-constructor (js/Error. \"x\"))) (pr-str (js/Error. \"x\")) (pr-str (js/Map.))])", opts) {
+                .Ok((_, _, rendered)) => {
+                    assert rendered == "\"[\\\"Error\\\" \\\"#object[Error Error: x]\\\" \\\"#object[Map [object Map]]\\\"]\""
+                }
+                .Err(e) => {
+                    dbg(e)
+                    assert false
+                }
+            }
+            let obj_tags_expr = "(pr-str [(pr-str (js/Error. \"x\")) (pr-str (js/TypeError. \"x\")) (pr-str (js/Map.)) (pr-str (js/Set.)) (pr-str (js/WeakMap.)) (pr-str (js/WeakSet.)) (pr-str (js/ArrayBuffer. 2)) (pr-str (js/DataView. (js/ArrayBuffer. 2))) (pr-str (js/Uint8Array. 2)) (pr-str (js/Promise.resolve 1))])"
+            match light_cljs.eval_cli.eval_cljs_source("<text>.cljs", obj_tags_expr, opts) {
+                .Ok((_, _, rendered)) => {
+                    assert rendered == "\"[\\\"#object[Error Error: x]\\\" \\\"#object[TypeError TypeError: x]\\\" \\\"#object[Map [object Map]]\\\" \\\"#object[Set [object Set]]\\\" \\\"#object[WeakMap [object WeakMap]]\\\" \\\"#object[WeakSet [object WeakSet]]\\\" \\\"#object[ArrayBuffer [object ArrayBuffer]]\\\" \\\"#object[DataView [object DataView]]\\\" \\\"#object[Uint8Array 0,0]\\\" \\\"#object[Promise [object Promise]]\\\"]\""
+                }
+                .Err(e) => {
+                    dbg(e)
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "stage13 P1-3 lone UTF-16 surrogates escaped in eval, session, and REPL printers" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
+            match light_cljs.eval_cli.eval_cljs_source("<text>.cljs", "(pr-str [(str \"a\" \"\\uDC00\" \"b\") (re-find #\"[\\uD83D\\uDE80]\" \"🚀\")])", opts) {
+                .Ok((_, _, rendered)) => {
+                    assert rendered == "\"[\\\"a\\udc00b\\\" \\\"\\ud83d\\\"]\""
+                }
+                .Err(e) => {
+                    dbg(e)
+                    assert false
+                }
+            }
+            match light_cljs.eval_cli.eval_cljs_source("<text>.cljs", "\"🚀\"", opts) {
+                .Ok((_, _, rendered)) => {
+                    assert rendered == "\"🚀\""
+                }
+                .Err(e) => {
+                    dbg(e)
+                    assert false
+                }
+            }
+            match light_cljs.eval_cli.eval_cljs_source("<text>.cljs", "(println (str \"a\" \"\\uDC00\" \"b\"))", opts) {
+                .Ok((out, _, rendered)) => {
+                    assert rendered == "nil"
+                    assert out.len() == 6
+                    assert out[0] == 97u8
+                    assert out[1] == 239u8
+                    assert out[2] == 191u8
+                    assert out[3] == 189u8
+                    assert out[4] == 98u8
+                    assert out[5] == 10u8
+                }
+                .Err(e) => {
+                    dbg(e)
+                    assert false
+                }
+            }
+        }
+    }
+    provide { std.sys.Host } {
+        let eopts = light_cljs.eval_session.EvalOptions.default_options()
+        match light_cljs.eval_session.EvalSession.new(move eopts) {
+            .Ok(sess) => {
+                match sess.eval_string("[(str \"a\" \"\\uDC00\" \"b\") (str \"\\uD83D\") \"🚀\"]") {
+                    .Ok(er) => {
+                        match sess.print(er.value) {
+                            .Ok(text) => assert text == "[\"a\\udc00b\" \"\\ud83d\" \"🚀\"]"
+                            .Err(e) => {
+                                dbg(e.format())
+                                assert false
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        dbg(e.format())
+                        assert false
+                    }
+                }
+            }
+            .Err(e) => {
+                dbg(e.format())
+                assert false
+            }
+        }
+        let ropts = light_cljs.eval_cli.EvalCliOptions.new(true)
+        match light_cljs.repl_session.ReplSession.new(ropts, []) {
+            .Ok(rs) => {
+                let out = rs.eval_form_text("<repl>", "[(str \"a\" \"\\uDC00\" \"b\") (str \"\\uD83D\") \"🚀\"]", 1, 1)
+                assert out.ok
+                assert out.printed == "[\"a\\udc00b\" \"\\ud83d\" \"🚀\"]"
+            }
+            .Err(e) => {
+                dbg(e)
+                assert false
+            }
+        }
+    }
+}
+
+test "stage13 P2-1 watch_lead stderr prefix" {
+    assert light_cljs.dev_watch.watch_lead(.Some("bench")) == "[:bench] "
+    assert light_cljs.dev_watch.watch_lead(.None) == "light-cljs: "
+    assert light_cljs.dev_watch.watch_lead(.Some("")) == "light-cljs: "
+}
+
+test "stage13 inline IC correctness across mutations and GC" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let script = """
+function makeA(x, y) { const o = { a: x }; o.b = y; return o; }
+function makeB(x, y) { const o = { a: x }; o.b = y; return o; }
+function makeC(x, y, z) { const o = {}; o.b = y; o.a = x; o.c = z; return o; }
+function readAB(o) { return (o.a || 0) + (o.b || 0); }
+function readMissing(o) { return o.missing === undefined ? 1 : 0; }
+let sum = 0;
+const objs = [];
+for (let i = 0; i < 40; i++) {
+  const oa = makeA(i, i + 1);
+  const ob = makeB(i + 2, i + 3);
+  const oc = makeC(i + 4, i + 5, i + 6);
+  objs.push(oa, ob, oc);
+  sum += readAB(oa) + readAB(ob) + readAB(oc) + readMissing(oa) + readMissing(oc);
+}
+const fz = makeA(10, 20);
+Object.freeze(fz);
+fz.a = 99;
+fz.c = 77;
+const sl = makeA(3, 4);
+Object.seal(sl);
+sl.a = 30;
+sl.c = 88;
+const dw = makeA(1, 2);
+Object.defineProperty(dw, 'a', { value: 50, writable: false });
+dw.a = 999;
+const ac = makeA(5, 6);
+let backing = 100;
+Object.defineProperty(ac, 'a', { get() { return backing; }, set(v) { backing = v; }, configurable: true });
+const ac1 = readAB(ac);
+ac.a = 200;
+const ac2 = readAB(ac);
+const sp = makeA(7, 8);
+Object.setPrototypeOf(sp, { missing: 42 });
+const spm = sp.missing;
+const dl = makeA(9, 11);
+delete dl.a;
+const dlm = readAB(dl);
+JSON.stringify([sum, readAB(fz), fz.c === undefined, readAB(sl), sl.c === undefined, readAB(dw), ac1, ac2, spm, dlm]);
+"""
+    let before = eval_js_str(mut vm, script)
+    let expected = eval_js_str(mut vm, "JSON.stringify([(() => { let s = 0; for (let i = 0; i < 40; i++) s += (i + i + 1) + (i + 2 + i + 3) + (i + 4 + i + 5) + 2; return s; })(), 30, true, 34, true, 52, 106, 206, 42, 11])")
+    assert before == expected
+
+    let _ = vm.collect_gc()
+    let after_gc = eval_js_str(mut vm, """
+const p1 = makeA(1, 2);
+const p2 = makeC(3, 4, 5);
+p1.d = 6;
+p2.d = 7;
+const sh = { x: 10, y: 20 };
+const readX = o => o.x;
+const sx0 = readX(sh);
+Object.defineProperty(sh, 'x', { value: 99, writable: false });
+sh.x = 123;
+const sx1 = readX(sh);
+let gx = 300;
+Object.defineProperty(sh, 'x', { get() { return gx; }, set(v) { gx = v; }, configurable: true });
+const sx2 = readX(sh);
+sh.x = 400;
+const sx3 = readX(sh);
+JSON.stringify([readAB(p1), p1.d, readAB(p2), p2.d, readMissing(p1), sx0, sx1, sx2, sx3]);
+""")
+    assert after_gc == "[3,6,7,7,1,10,99,300,400]"
+}
+
+test "stage13 CLJS VM intrinsics: defrecord lookup, peek/pop/swap!, atom, hash-set, predicates" {
+    let checked = false
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
+            let src = "(do (defrecord Pair [a b]) (defrecord Wide16 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15]) (let [p (->Pair 10 20) w (->Wide16 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) f1 (fn [] 1) f2 (fn [] 2) m {:a 1 :b 2} fm {f1 :one f2 :two} s (atom [1 2 3]) hs (conj #{1 2 3 4 5 6 7 8} 9 10 10 nil) c (atom 0)] (swap! s pop) (swap! s conj 99) (swap! c inc) (swap! c inc) (swap! c dec) (pr-str [(:a p) (:b p) (:missing p :fb) (get (assoc p :extra 77) :extra) (:f15 w) (get fm f1) (get fm f2) (not= (hash f1) (hash f2)) (= (hash m) (hash {:b 2 :a 1})) (count hs) (contains? hs 9) (contains? hs nil) (count (conj hs 11)) (peek @s) @s @c (peek (list 7 8)) (pop (list 7 8)) (peek []) (pos? 1) (pos? 0) (zero? 0) (not nil) (not false) (not 0) (identical? :a :a) (counted? [1]) (counted? \"ab\") (sequential? [1]) (sequential? {}) (coll? #{1}) (chunked-seq? (list 1)) (record? p) (record? {})])))"
+            match light_cljs.eval_cli.eval_cljs_source("<text>.cljs", src, opts) {
+                .Ok((_, _, rendered)) => {
+                    let expected = "\"[10 20 :fb 77 15 :one :two true true 11 true true 12 99 [1 2 99] 1 7 (8) nil true false true true true false true true false true false true false true false]\""
+                    if rendered != expected {
+                        dbg(rendered)
+                        assert false
+                    }
+                    checked = true
+                }
+                .Err(e) => {
+                    dbg(e)
+                    assert false
+                }
+            }
+        }
+    }
+    assert checked
+}
+
+test "stage13 shape_arr_map and identity_counter_oid survive GC with stable hashes" {
+    let checked = false
+    provide { std.sys.Host } {
+        match light_cljs.macro_host.MacroHost.boot_cached() {
+            .Ok(mh) => {
+                let sh_am_before = mh.vm.heap.cljs_intrin.shape_arr_map
+                let id_c_before = mh.vm.heap.cljs_intrin.identity_counter_oid
+                assert sh_am_before != 0
+                assert id_c_before != 0
+                let r1 = mh.vm.eval_script("(() => { const c = globalThis.__lightRt.core; globalThis.__s13m = globalThis.__lightRt.mapFromArray([c.keyword(null,'a'), 1, c.keyword(null,'b'), 2]); globalThis.__s13f1 = () => 1; globalThis.__s13f2 = () => 2; globalThis.__s13h = [c.hash(globalThis.__s13m), c.hash(globalThis.__s13f1), c.hash(globalThis.__s13f2)]; return JSON.stringify(globalThis.__s13h); })()", 100000000)
+                assert r1.status == .Returned
+                let h_before = bbp.vm.eval_core.to_str_utf8(mh.vm.heap, r1.value)
+                mh.collect_garbage()
+                assert mh.vm.heap.cljs_intrin.shape_arr_map == sh_am_before
+                assert mh.vm.heap.cljs_intrin.identity_counter_oid != 0
+                let r2 = mh.vm.eval_script("(() => { const c = globalThis.__lightRt.core; const f3 = () => 3; const h2 = [c.hash(globalThis.__s13m), c.hash(globalThis.__s13f1), c.hash(globalThis.__s13f2)]; return JSON.stringify([h2[0] === globalThis.__s13h[0], h2[1] === globalThis.__s13h[1], h2[2] === globalThis.__s13h[2], c.hash(f3) !== h2[2]]); })()", 100000000)
+                assert r2.status == .Returned
+                assert bbp.vm.eval_core.to_str_utf8(mh.vm.heap, r2.value) == "[true,true,true,true]"
+                assert !h_before.is_empty()
+                checked = true
+            }
+            .Err(e) => {
+                dbg(e)
+                assert false
+            }
+        }
+    }
+    assert checked
+}
+
+test "stage13 BBP VM JSON.stringify, Array.join, String.concat preserve lone UTF-16 surrogates" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let res = eval_js_str(mut vm, "(() => { const s = 'a' + '\\uDC00' + 'b'; const c = 'a'.concat('\\uD83D', 'b'); const j = ['a', '\\uDC00', 'b'].join(''); const e = 'a' + ['🚀']; return JSON.stringify([s.charCodeAt(1), c.charCodeAt(1), j.charCodeAt(1), s, '\\uD83D', '🚀', e]); })()")
+    assert res == "[56320,55357,56320,\"a\\udc00b\",\"\\ud83d\",\"🚀\",\"a🚀\"]"
+}

@@ -486,7 +486,7 @@ pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Resul
     if !rejs.is_empty() {
         return .Err("light-cljs: unhandled promise rejection: ${rejs[0]}")
     }
-    let rendered = vm.heap.str_as_utf8(res.value)
+    let rendered = vm.heap.str_as_utf8_escaped_surrogates(res.value)
     .Ok((move out_buf, move err_buf, move rendered))
 }
 

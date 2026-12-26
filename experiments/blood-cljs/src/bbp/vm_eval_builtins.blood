@@ -386,6 +386,29 @@ priv fn make_array_iter_obj(mut h: bbp.vm.eval_core.VmHeap, move elems: Vec<bbp.
     bbp.vm.value.object(it_id.to_i64())
 }
 
+priv fn set_builtin_name(mut h: bbp.vm.eval_core.VmHeap, fn_val: bbp.vm.value.Value, name: str) {
+    let oid = bbp.vm.value.id(fn_val).to_u64()
+    let nv = h.intern_str(name)
+    h.obj_push_prop(oid, bbp.vm.eval_core.make_prop("name", -1, nv, bbp.vm.eval_core.PropAttrs { writable: false, enumerable: false, configurable: true }))
+}
+
+priv fn ta_kind_name(kind: u8) -> str {
+    match kind {
+        0 => "Int8Array"
+        1 => "Uint8Array"
+        2 => "Uint8ClampedArray"
+        3 => "Int16Array"
+        4 => "Uint16Array"
+        5 => "Int32Array"
+        6 => "Uint32Array"
+        7 => "Float32Array"
+        8 => "Float64Array"
+        9 => "BigInt64Array"
+        10 => "BigUint64Array"
+        _ => "TypedArray"
+    }
+}
+
 priv fn def_method(mut h: bbp.vm.eval_core.VmHeap, oid: u32, name: str, bid: u32) {
     let fv = h.alloc_builtin(bid)
     h.set_prop_own_flags(oid.to_u64(), name, fv, false)
@@ -426,18 +449,21 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // Boolean + Boolean.prototype
     let bool_ctor = h.alloc_builtin(B_BOOLEAN)
+    set_builtin_name(mut h, bool_ctor, "Boolean")
     h.set_prop_own_flags(bbp.vm.value.id(bool_ctor).to_u64(), "prototype", bbp.vm.value.object(h.bool_proto.to_i64()), false)
     h.set_prop_own_flags(h.bool_proto.to_u64(), "constructor", bool_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "Boolean", bool_ctor, false)
 
     // Function + Function.prototype
     let fn_ctor = h.alloc_builtin(B_FUNCTION)
+    set_builtin_name(mut h, fn_ctor, "Function")
     h.set_prop_own_flags(bbp.vm.value.id(fn_ctor).to_u64(), "prototype", bbp.vm.value.object(h.fn_proto.to_i64()), false)
     h.set_prop_own_flags(h.fn_proto.to_u64(), "constructor", fn_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "Function", fn_ctor, false)
 
     // Object + Object.prototype
     let obj_ctor = h.alloc_builtin(B_OBJECT)
+    set_builtin_name(mut h, obj_ctor, "Object")
     let ocid = bbp.vm.value.id(obj_ctor)
     h.set_prop_own_flags(ocid.to_u64(), "prototype", bbp.vm.value.object(h.obj_proto.to_i64()), false)
     h.set_prop_own_flags(h.obj_proto.to_u64(), "constructor", obj_ctor, false)
@@ -470,6 +496,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // Array + Array.prototype
     let arr_ctor = h.alloc_builtin(B_ARRAY)
+    set_builtin_name(mut h, arr_ctor, "Array")
     let acid = bbp.vm.value.id(arr_ctor)
     h.set_prop_own_flags(acid.to_u64(), "prototype", bbp.vm.value.object(h.arr_proto.to_i64()), false)
     h.set_prop_own_flags(h.arr_proto.to_u64(), "constructor", arr_ctor, false)
@@ -519,6 +546,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // String + String.prototype
     let str_ctor = h.alloc_builtin(B_STRING)
+    set_builtin_name(mut h, str_ctor, "String")
     let scid = bbp.vm.value.id(str_ctor)
     h.set_prop_own_flags(scid.to_u64(), "prototype", bbp.vm.value.object(h.str_proto.to_i64()), false)
     h.set_prop_own_flags(h.str_proto.to_u64(), "constructor", str_ctor, false)
@@ -553,6 +581,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // Number + Number.prototype
     let num_ctor = h.alloc_builtin(B_NUMBER)
+    set_builtin_name(mut h, num_ctor, "Number")
     let ncid = bbp.vm.value.id(num_ctor)
     h.set_prop_own_flags(ncid.to_u64(), "prototype", bbp.vm.value.object(h.num_proto.to_i64()), false)
     h.set_prop_own_flags(h.num_proto.to_u64(), "constructor", num_ctor, false)
@@ -610,6 +639,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // Date + Date.prototype
     let date_ctor = h.alloc_builtin(B_DATE)
+    set_builtin_name(mut h, date_ctor, "Date")
     let dcid = bbp.vm.value.id(date_ctor)
     h.set_prop_own_flags(dcid.to_u64(), "prototype", bbp.vm.value.object(h.date_proto.to_i64()), false)
     h.set_prop_own_flags(h.date_proto.to_u64(), "constructor", date_ctor, false)
@@ -643,6 +673,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // RegExp + RegExp.prototype
     let re_ctor = h.alloc_builtin(B_REGEXP)
+    set_builtin_name(mut h, re_ctor, "RegExp")
     let rcid = bbp.vm.value.id(re_ctor)
     h.set_prop_own_flags(rcid.to_u64(), "prototype", bbp.vm.value.object(h.regexp_proto.to_i64()), false)
     h.set_prop_own_flags(h.regexp_proto.to_u64(), "constructor", re_ctor, false)
@@ -662,6 +693,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // BigInt + BigInt.prototype
     let bi_ctor = h.alloc_builtin(B_BIGINT)
+    set_builtin_name(mut h, bi_ctor, "BigInt")
     let bcid = bbp.vm.value.id(bi_ctor)
     h.set_prop_own_flags(bcid.to_u64(), "prototype", bbp.vm.value.object(h.bigint_proto.to_i64()), false)
     h.set_prop_own_flags(h.bigint_proto.to_u64(), "constructor", bi_ctor, false)
@@ -673,6 +705,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // Symbol + Symbol.prototype
     let sym_ctor = h.alloc_builtin(B_SYMBOL)
+    set_builtin_name(mut h, sym_ctor, "Symbol")
     let syid = bbp.vm.value.id(sym_ctor)
     h.set_prop_own_flags(syid.to_u64(), "prototype", bbp.vm.value.object(h.sym_proto.to_i64()), false)
     h.set_prop_own_flags(h.sym_proto.to_u64(), "constructor", sym_ctor, false)
@@ -688,6 +721,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // Map / Set / WeakMap / WeakSet
     let map_ctor = h.alloc_builtin(B_MAP)
+    set_builtin_name(mut h, map_ctor, "Map")
     h.set_prop_own_flags(bbp.vm.value.id(map_ctor).to_u64(), "prototype", bbp.vm.value.object(h.map_proto.to_i64()), false)
     h.set_prop_own_flags(h.map_proto.to_u64(), "constructor", map_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "Map", map_ctor, false)
@@ -702,11 +736,15 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, h.map_proto, "entries", B_MAP_P_ENTRIES)
     def_sym_method(mut h, h.map_proto, 0, B_MAP_P_ENTRIES)
 
+    let wm_proto = h.alloc_obj(.Plain, .Some(h.map_proto))
     let wm_ctor = h.alloc_builtin(B_WEAK_MAP)
-    h.set_prop_own_flags(bbp.vm.value.id(wm_ctor).to_u64(), "prototype", bbp.vm.value.object(h.map_proto.to_i64()), false)
+    set_builtin_name(mut h, wm_ctor, "WeakMap")
+    h.set_prop_own_flags(bbp.vm.value.id(wm_ctor).to_u64(), "prototype", bbp.vm.value.object(wm_proto.to_i64()), false)
+    h.set_prop_own_flags(wm_proto.to_u64(), "constructor", wm_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "WeakMap", wm_ctor, false)
 
     let set_ctor = h.alloc_builtin(B_SET)
+    set_builtin_name(mut h, set_ctor, "Set")
     h.set_prop_own_flags(bbp.vm.value.id(set_ctor).to_u64(), "prototype", bbp.vm.value.object(h.set_proto.to_i64()), false)
     h.set_prop_own_flags(h.set_proto.to_u64(), "constructor", set_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "Set", set_ctor, false)
@@ -720,8 +758,11 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, h.set_proto, "entries", B_SET_P_ENTRIES)
     def_sym_method(mut h, h.set_proto, 0, B_SET_P_VALUES)
 
+    let ws_proto = h.alloc_obj(.Plain, .Some(h.set_proto))
     let ws_ctor = h.alloc_builtin(B_WEAK_SET)
-    h.set_prop_own_flags(bbp.vm.value.id(ws_ctor).to_u64(), "prototype", bbp.vm.value.object(h.set_proto.to_i64()), false)
+    set_builtin_name(mut h, ws_ctor, "WeakSet")
+    h.set_prop_own_flags(bbp.vm.value.id(ws_ctor).to_u64(), "prototype", bbp.vm.value.object(ws_proto.to_i64()), false)
+    h.set_prop_own_flags(ws_proto.to_u64(), "constructor", ws_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "WeakSet", ws_ctor, false)
 
     // JSON
@@ -743,6 +784,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // Proxy
     let proxy_ctor = h.alloc_builtin(B_PROXY)
+    set_builtin_name(mut h, proxy_ctor, "Proxy")
     let prcid = bbp.vm.value.id(proxy_ctor)
     def_method(mut h, prcid, "revocable", B_PROXY_REVOCABLE)
     h.set_prop_own_flags(gid.to_u64(), "Proxy", proxy_ctor, false)
@@ -757,6 +799,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // ArrayBuffer + DataView
     let ab_ctor = h.alloc_builtin(B_ARRAY_BUFFER)
+    set_builtin_name(mut h, ab_ctor, "ArrayBuffer")
     h.set_prop_own_flags(bbp.vm.value.id(ab_ctor).to_u64(), "prototype", bbp.vm.value.object(h.ab_proto.to_i64()), false)
     h.set_prop_own_flags(h.ab_proto.to_u64(), "constructor", ab_ctor, false)
     def_getter(mut h, h.ab_proto, "byteLength", B_AB_P_BYTE_LEN)
@@ -764,6 +807,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     h.set_prop_own_flags(gid.to_u64(), "ArrayBuffer", ab_ctor, false)
 
     let dv_ctor = h.alloc_builtin(B_DATA_VIEW)
+    set_builtin_name(mut h, dv_ctor, "DataView")
     h.set_prop_own_flags(bbp.vm.value.id(dv_ctor).to_u64(), "prototype", bbp.vm.value.object(h.dv_proto.to_i64()), false)
     h.set_prop_own_flags(h.dv_proto.to_u64(), "constructor", dv_ctor, false)
     def_getter(mut h, h.dv_proto, "byteLength", B_DV_P_BYTE_LEN)
@@ -779,6 +823,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
 
     // Error hierarchy
     let err_ctor = h.alloc_builtin(B_ERROR)
+    set_builtin_name(mut h, err_ctor, "Error")
     let ecid = bbp.vm.value.id(err_ctor)
     h.set_prop_own_flags(ecid.to_u64(), "prototype", bbp.vm.value.object(h.err_proto.to_i64()), false)
     def_method(mut h, ecid, "isError", B_ERR_IS_ERROR)
@@ -787,37 +832,44 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, h.err_proto, "toString", B_ERR_P_TO_STR)
 
     let te_ctor = h.alloc_builtin(B_TYPE_ERROR)
+    set_builtin_name(mut h, te_ctor, "TypeError")
     h.set_prop_own_flags(bbp.vm.value.id(te_ctor).to_u64(), "prototype", bbp.vm.value.object(h.type_err_proto.to_i64()), false)
     h.set_prop_own_flags(h.type_err_proto.to_u64(), "constructor", te_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "TypeError", te_ctor, false)
 
     let re_err_ctor = h.alloc_builtin(B_RANGE_ERROR)
+    set_builtin_name(mut h, re_err_ctor, "RangeError")
     h.set_prop_own_flags(bbp.vm.value.id(re_err_ctor).to_u64(), "prototype", bbp.vm.value.object(h.range_err_proto.to_i64()), false)
     h.set_prop_own_flags(h.range_err_proto.to_u64(), "constructor", re_err_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "RangeError", re_err_ctor, false)
 
     let se_ctor = h.alloc_builtin(B_SYNTAX_ERROR)
+    set_builtin_name(mut h, se_ctor, "SyntaxError")
     h.set_prop_own_flags(bbp.vm.value.id(se_ctor).to_u64(), "prototype", bbp.vm.value.object(h.syntax_err_proto.to_i64()), false)
     h.set_prop_own_flags(h.syntax_err_proto.to_u64(), "constructor", se_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "SyntaxError", se_ctor, false)
 
     let ref_e_ctor = h.alloc_builtin(B_REF_ERROR)
+    set_builtin_name(mut h, ref_e_ctor, "ReferenceError")
     h.set_prop_own_flags(bbp.vm.value.id(ref_e_ctor).to_u64(), "prototype", bbp.vm.value.object(h.ref_err_proto.to_i64()), false)
     h.set_prop_own_flags(h.ref_err_proto.to_u64(), "constructor", ref_e_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "ReferenceError", ref_e_ctor, false)
 
     let uri_e_ctor = h.alloc_builtin(B_URI_ERROR)
+    set_builtin_name(mut h, uri_e_ctor, "URIError")
     h.set_prop_own_flags(bbp.vm.value.id(uri_e_ctor).to_u64(), "prototype", bbp.vm.value.object(h.uri_err_proto.to_i64()), false)
     h.set_prop_own_flags(h.uri_err_proto.to_u64(), "constructor", uri_e_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "URIError", uri_e_ctor, false)
 
     let eval_e_ctor = h.alloc_builtin(B_EVAL_ERROR)
+    set_builtin_name(mut h, eval_e_ctor, "EvalError")
     h.set_prop_own_flags(bbp.vm.value.id(eval_e_ctor).to_u64(), "prototype", bbp.vm.value.object(h.eval_err_proto.to_i64()), false)
     h.set_prop_own_flags(h.eval_err_proto.to_u64(), "constructor", eval_e_ctor, false)
     h.set_prop_own_flags(gid.to_u64(), "EvalError", eval_e_ctor, false)
 
     // Promise + queueMicrotask
     let prom_ctor = h.alloc_builtin(B_PROMISE_CTOR)
+    set_builtin_name(mut h, prom_ctor, "Promise")
     let prom_cid = bbp.vm.value.id(prom_ctor)
     h.set_prop_own_flags(prom_cid.to_u64(), "prototype", bbp.vm.value.object(h.promise_proto.to_i64()), false)
     h.set_prop_own_flags(h.promise_proto.to_u64(), "constructor", prom_ctor, false)
@@ -869,6 +921,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     ]
     for ti in 0..11u64 {
         let ctor = h.alloc_builtin(B_TA_INT8 + ti.to_u32())
+        set_builtin_name(mut h, ctor, ta_names[ti])
         let cid = bbp.vm.value.id(ctor)
         let proto = h.ta_protos[ti]
         let bpe = bbp.vm.value.number(bbp.vm.eval_core.ta_elem_size(ti.to_u8()).to_f64())
@@ -1015,6 +1068,106 @@ priv fn json_parse_val(mut h: bbp.vm.eval_core.VmHeap, bs: [u8], mut c: JsonCur,
     .Some(bbp.vm.value.number(n))
 }
 
+priv fn json_push_hex_u16_lower(mut out: std.bytes.Bytes, u: u16) {
+    let hex = "0123456789abcdef"
+    out.push_byte(92u8)
+    out.push_byte(117u8)
+    out.push_byte(hex.byte(((u >> 12) & 0xFu16).to_u64()))
+    out.push_byte(hex.byte(((u >> 8) & 0xFu16).to_u64()))
+    out.push_byte(hex.byte(((u >> 4) & 0xFu16).to_u64()))
+    out.push_byte(hex.byte((u & 0xFu16).to_u64()))
+}
+
+priv fn json_stringify_u16_into(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, mut out: std.bytes.Bytes) {
+    out.push_byte(34u8)
+    let sid = bbp.vm.value.sid(v).to_u64()
+    if sid < h.strings.len() {
+        let e = h.strings[sid]
+        let i: u64 = 0
+        while i < e.len {
+            let u = h.units[e.start + i]
+            if u == 34u16 {
+                out.push_byte(92u8)
+                out.push_byte(34u8)
+                i += 1
+            } else if u == 92u16 {
+                out.push_byte(92u8)
+                out.push_byte(92u8)
+                i += 1
+            } else if u == 8u16 {
+                out.push_byte(92u8)
+                out.push_byte(98u8)
+                i += 1
+            } else if u == 12u16 {
+                out.push_byte(92u8)
+                out.push_byte(102u8)
+                i += 1
+            } else if u == 10u16 {
+                out.push_byte(92u8)
+                out.push_byte(110u8)
+                i += 1
+            } else if u == 13u16 {
+                out.push_byte(92u8)
+                out.push_byte(114u8)
+                i += 1
+            } else if u == 9u16 {
+                out.push_byte(92u8)
+                out.push_byte(116u8)
+                i += 1
+            } else if u < 0x20u16 {
+                json_push_hex_u16_lower(mut out, u)
+                i += 1
+            } else if u < 0x80u16 {
+                out.push_byte(u.to_u8())
+                i += 1
+            } else if u < 0x800u16 {
+                out.push_byte((0xC0u16 | (u >> 6)).to_u8())
+                out.push_byte((0x80u16 | (u & 0x3Fu16)).to_u8())
+                i += 1
+            } else if u >= 0xD800u16 && u <= 0xDBFFu16 {
+                if i + 1 < e.len {
+                    let lo = h.units[e.start + i + 1]
+                    if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                        let cp: u32 = 0x10000u32 + ((u - 0xD800u16).to_u32() << 10) + (lo - 0xDC00u16).to_u32()
+                        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+                        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+                        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+                        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                        i += 2
+                        continue
+                    }
+                }
+                json_push_hex_u16_lower(mut out, u)
+                i += 1
+            } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+                json_push_hex_u16_lower(mut out, u)
+                i += 1
+            } else {
+                out.push_byte((0xE0u16 | (u >> 12)).to_u8())
+                out.push_byte((0x80u16 | ((u >> 6) & 0x3Fu16)).to_u8())
+                out.push_byte((0x80u16 | (u & 0x3Fu16)).to_u8())
+                i += 1
+            }
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_val_u16(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, mut out: Vec<u16>) {
+    if bbp.vm.value.is_string(v) {
+        let sid = bbp.vm.value.sid(v).to_u64()
+        if sid < h.strings.len() {
+            let e = h.strings[sid]
+            out.reserve(e.len)
+            for j in 0..e.len { out.push(h.units[e.start + j]) }
+        }
+        return
+    }
+    let us = light_cljs.compiler_data.utf8_to_utf16(bbp.vm.eval_core.to_str_utf8(h, v))
+    out.reserve(us.len())
+    for u in us { out.push(u) }
+}
+
 priv fn json_stringify_into(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, mut out: std.bytes.Bytes, depth: u64) -> bool {
     if depth > 128 { return false }
     if bbp.vm.value.is_null(v) { out.push_str("null"); return true }
@@ -1029,7 +1182,7 @@ priv fn json_stringify_into(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, m
         return true
     }
     if bbp.vm.value.is_string(v) {
-        light_cljs.source_map.json_string_into(mut out, h.str_as_utf8(v))
+        json_stringify_u16_into(h, v, mut out)
         return true
     }
     if bbp.vm.value.is_object(v) {
@@ -1114,7 +1267,7 @@ priv fn strip_gy_flags(flags: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn re_exec_cached(
+priv fn re_exec_cached_inner(
     mut h: bbp.vm.eval_core.VmHeap,
     re_oid: u64,
     ck: str,
@@ -1124,13 +1277,6 @@ priv fn re_exec_cached(
     let rid = h.objs[re_oid].func_id.to_u64()
     let use_last = h.regexps[rid].global || h.regexps[rid].sticky
     let from: i64 = if use_last && h.regexps[rid].last_index > 0 { h.regexps[rid].last_index } else { 0 }
-    if !h.re_cache.contains(ck) {
-        let pat = h.regexps[rid].pattern.clone()
-        let fl = h.regexps[rid].flags.clone()
-        if get_or_compile_regexp(mut h, pat, fl).is_none() {
-            return bbp.vm.value.js_undefined()
-        }
-    }
     let sid = bbp.vm.value.sid(input_v).to_u64()
     let estart: u64 = if sid < h.strings.len() { h.strings[sid].start } else { 0 }
     let elen: u64 = if sid < h.strings.len() { h.strings[sid].len } else { 0 }
@@ -1149,31 +1295,53 @@ priv fn re_exec_cached(
     if !advance {
         return bbp.vm.value.boolean(true)
     }
-    let arr_id = new_arr(mut h)
     let n_caps = m.caps.len() / 2
+    let arr_id = h.alloc_array_with_elems(n_caps)
     for ci in 0..n_caps {
         let cs = m.caps[ci * 2]
         let ce = m.caps[ci * 2 + 1]
         if cs < 0 || ce < 0 {
-            h.objs[arr_id.to_u64()].elems.push(bbp.vm.value.js_undefined())
+            h.objs[arr_id].elems.push(bbp.vm.value.js_undefined())
         } else {
             let sv = h.intern_u16_range(estart + cs.to_u64(), (ce - cs).to_u64())
-            h.objs[arr_id.to_u64()].elems.push(sv)
+            h.objs[arr_id].elems.push(sv)
         }
     }
-    h.set_prop_own_flags(arr_id.to_u64(), "index", bbp.vm.value.number(match_start.to_f64()), true)
-    h.set_prop_own_flags(arr_id.to_u64(), "input", input_v, true)
+    let attr = bbp.vm.eval_core.PropAttrs { writable: true, enumerable: true, configurable: true }
+    h.obj_push_prop(arr_id, bbp.vm.eval_core.make_prop("index", -1, bbp.vm.value.number(match_start.to_f64()), attr))
+    h.obj_push_prop(arr_id, bbp.vm.eval_core.make_prop("input", -1, input_v, attr))
     bbp.vm.value.object(arr_id.to_i64())
+}
+
+priv fn re_exec_cached(
+    mut h: bbp.vm.eval_core.VmHeap,
+    re_oid: u64,
+    ck: str,
+    input_v: bbp.vm.value.Value,
+    advance: bool
+) -> bbp.vm.value.Value {
+    let rid = h.objs[re_oid].func_id.to_u64()
+    if !h.re_cache.contains(ck) {
+        let pat = h.regexps[rid].pattern.clone()
+        let fl = h.regexps[rid].flags.clone()
+        if get_or_compile_regexp(mut h, pat, fl).is_none() {
+            return bbp.vm.value.js_undefined()
+        }
+    }
+    re_exec_cached_inner(mut h, re_oid, ck, input_v, advance)
 }
 
 priv fn re_exec_at(mut h: bbp.vm.eval_core.VmHeap, re_oid: u64, input_v: bbp.vm.value.Value, advance: bool) -> bbp.vm.value.Value {
     let rid = h.objs[re_oid].func_id.to_u64()
-    let pat = h.regexps[rid].pattern.clone()
-    let fl = h.regexps[rid].flags.clone()
-    let .Some(ck) = get_or_compile_regexp(mut h, pat, fl) else {
-        return bbp.vm.value.js_undefined()
+    let ck = "${h.regexps[rid].flags}\0${h.regexps[rid].pattern}"
+    if !h.re_cache.contains(ck) {
+        let pat = h.regexps[rid].pattern.clone()
+        let fl = h.regexps[rid].flags.clone()
+        if get_or_compile_regexp(mut h, pat, fl).is_none() {
+            return bbp.vm.value.js_undefined()
+        }
     }
-    re_exec_cached(mut h, re_oid, ck, input_v, advance)
+    re_exec_cached_inner(mut h, re_oid, ck, input_v, advance)
 }
 
 // --- Small helpers ---
@@ -1753,7 +1921,13 @@ pub fn call_builtin(
         B_MAP | B_WEAK_MAP => {
             let mid = h.map_entries.len().to_u32()
             h.map_entries.push([])
-            let oid = h.alloc_obj(.JsMap, .Some(h.map_proto))
+            let proto = if bid == B_WEAK_MAP {
+                let pv = h.get_prop(h.get_prop(bbp.vm.value.object(h.global_id.to_i64()), "WeakMap"), "prototype")
+                if bbp.vm.value.is_object(pv) { bbp.vm.value.id(pv) } else { h.map_proto }
+            } else {
+                h.map_proto
+            }
+            let oid = h.alloc_obj(.JsMap, .Some(proto))
             h.objs[oid.to_u64()].func_id = mid
             h.objs[oid.to_u64()].cell_immutable = bid == B_WEAK_MAP
             if !bbp.vm.value.is_undefined(a0) && !bbp.vm.value.is_null(a0) {
@@ -1788,7 +1962,13 @@ pub fn call_builtin(
         B_SET | B_WEAK_SET => {
             let mid = h.map_entries.len().to_u32()
             h.map_entries.push([])
-            let oid = h.alloc_obj(.JsSet, .Some(h.set_proto))
+            let proto = if bid == B_WEAK_SET {
+                let pv = h.get_prop(h.get_prop(bbp.vm.value.object(h.global_id.to_i64()), "WeakSet"), "prototype")
+                if bbp.vm.value.is_object(pv) { bbp.vm.value.id(pv) } else { h.set_proto }
+            } else {
+                h.set_proto
+            }
+            let oid = h.alloc_obj(.JsSet, .Some(proto))
             h.objs[oid.to_u64()].func_id = mid
             h.objs[oid.to_u64()].cell_immutable = bid == B_WEAK_SET
             if !bbp.vm.value.is_undefined(a0) && !bbp.vm.value.is_null(a0) {
@@ -2114,6 +2294,7 @@ pub fn call_builtin(
                     if has_set { h.objs[oid].props[pi].setter = s }
                     if has_e { h.objs[oid].props[pi].enumerable = e }
                     if has_c { h.objs[oid].props[pi].configurable = c }
+                    h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
                 } else {
                     let p = bbp.vm.eval_core.make_prop(if is_sym { "" } else { key }, sym_id, bbp.vm.value.js_undefined(), bbp.vm.eval_core.PropAttrs { writable: true, enumerable: e, configurable: c })
                     p.getter = g
@@ -2133,6 +2314,7 @@ pub fn call_builtin(
                     if h.has_prop(a2, "writable") { h.objs[oid].props[pi].writable = w }
                     if h.has_prop(a2, "enumerable") { h.objs[oid].props[pi].enumerable = e }
                     if h.has_prop(a2, "configurable") { h.objs[oid].props[pi].configurable = c }
+                    h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
                 } else {
                     h.obj_push_prop(oid, bbp.vm.eval_core.make_prop(key, sym_id, v, bbp.vm.eval_core.PropAttrs { writable: w, enumerable: e, configurable: c }))
                 }
@@ -2293,12 +2475,14 @@ pub fn call_builtin(
                 .Array => "Array"
                 .Closure | .Builtin | .BoundFn | .NativeIterNext => "Function"
                 .Arguments => "Arguments"
-                .JsMap => "Map"
-                .JsSet => "Set"
+                .JsMap => if h.objs[oid].cell_immutable { "WeakMap" } else { "Map" }
+                .JsSet => if h.objs[oid].cell_immutable { "WeakSet" } else { "Set" }
                 .JsDate => "Date"
                 .JsRegExp => "RegExp"
                 .JsArrayBuffer => "ArrayBuffer"
                 .JsDataView => "DataView"
+                .JsPromise => "Promise"
+                .JsTypedArray => ta_kind_name(h.typed_arrays[h.objs[oid].func_id.to_u64()].elem_kind)
                 .Error => "Error"
                 _ => "Object"
             }
@@ -2507,31 +2691,37 @@ pub fn call_builtin(
             bbp.vm.value.object(out_id.to_i64())
         }
         B_ARR_P_JOIN => {
-            let sep = if bbp.vm.value.is_undefined(a0) { "," } else { bbp.vm.eval_core.to_str_utf8(h, a0) }
-            let out = std.bytes.Bytes.new()
+            let sep_u16: Vec<u16> = if bbp.vm.value.is_undefined(a0) { [44u16] } else { u16_slice_str(h, a0) }
+            let out: Vec<u16> = []
             if bbp.vm.value.is_object(recv) {
                 let roid = bbp.vm.value.id(recv).to_u64()
                 if h.objs[roid].kind is .Array || h.objs[roid].kind is .Arguments {
                     let elen = h.objs[roid].elems.len()
                     for i in 0..elen {
-                        if i > 0 { out.push_str(sep) }
+                        if i > 0 && !sep_u16.is_empty() {
+                            out.reserve(sep_u16.len())
+                            for u in sep_u16 { out.push(u) }
+                        }
                         let ev = h.objs[roid].elems[i]
                         if !bbp.vm.value.is_undefined(ev) && !bbp.vm.value.is_null(ev) && !bbp.vm.value.is_hole(ev) {
-                            out.push_str(bbp.vm.eval_core.to_str_utf8(h, ev))
+                            push_val_u16(h, ev, mut out)
                         }
                     }
-                    return h.intern_str(out.to_str() ?? "")
+                    return h.intern_u16(out)
                 }
             }
             let elems = arr_copy_elems(h, recv)
             for i in 0..elems.len() {
-                if i > 0 { out.push_str(sep) }
+                if i > 0 && !sep_u16.is_empty() {
+                    out.reserve(sep_u16.len())
+                    for u in sep_u16 { out.push(u) }
+                }
                 let ev = elems[i]
                 if !bbp.vm.value.is_undefined(ev) && !bbp.vm.value.is_null(ev) && !bbp.vm.value.is_hole(ev) {
-                    out.push_str(bbp.vm.eval_core.to_str_utf8(h, ev))
+                    push_val_u16(h, ev, mut out)
                 }
             }
-            h.intern_str(out.to_str() ?? "")
+            h.intern_u16(out)
         }
         B_ARR_P_TO_STRING => call_builtin(mut h, mut code, step_limit, B_ARR_P_JOIN, recv, [], false)
         B_ARR_P_INDEX_OF => {
@@ -3035,7 +3225,7 @@ pub fn call_builtin(
                     let len = e.len.to_i64()
                     let s = if bbp.vm.value.is_undefined(a0) { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a0), len) }
                     let end = if bbp.vm.value.is_undefined(a1) { e.len } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), len) }
-                    if s >= end { return h.intern_str("") }
+                    if s >= end { return h.intern_empty_str() }
                     if end - s == 1 { return h.intern_ascii_unit(h.units[e.start + s]) }
                     return h.intern_u16_range(e.start + s, end - s)
                 }
@@ -3044,7 +3234,7 @@ pub fn call_builtin(
             let len = u.len().to_i64()
             let s = if bbp.vm.value.is_undefined(a0) { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a0), len) }
             let e = if bbp.vm.value.is_undefined(a1) { u.len() } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), len) }
-            if s >= e { return h.intern_str("") }
+            if s >= e { return h.intern_empty_str() }
             h.intern_u16(u[s..e])
         }
         B_STR_P_SUBSTRING => {
@@ -3059,7 +3249,7 @@ pub fn call_builtin(
                     let ce = if raw_e < 0 { 0 } else if raw_e > len { len } else { raw_e }
                     let lo = (if cs < ce { cs } else { ce }).to_u64()
                     let hi = (if cs < ce { ce } else { cs }).to_u64()
-                    if lo >= hi { return h.intern_str("") }
+                    if lo >= hi { return h.intern_empty_str() }
                     if hi - lo == 1 { return h.intern_ascii_unit(h.units[e.start + lo]) }
                     return h.intern_u16_range(e.start + lo, hi - lo)
                 }
@@ -3527,10 +3717,10 @@ pub fn call_builtin(
             h.intern_u16(out)
         }
         B_STR_P_CONCAT => {
-            let out = std.bytes.Bytes.new()
-            out.push_str(bbp.vm.eval_core.to_str_utf8(h, recv))
-            for a in args { out.push_str(bbp.vm.eval_core.to_str_utf8(h, a)) }
-            h.intern_str(out.to_str() ?? "")
+            let out: Vec<u16> = []
+            push_val_u16(h, recv, mut out)
+            for a in args { push_val_u16(h, a, mut out) }
+            h.intern_u16(out)
         }
         B_STR_P_MATCH => {
             let re = if bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsRegExp {
@@ -3767,15 +3957,15 @@ pub fn call_builtin(
             if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsRegExp) {
                 return h.intern_str("(?:)")
             }
-            let re = h.regexps[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
-            h.intern_str(if re.pattern.is_empty() { "(?:)" } else { re.pattern.clone() })
+            let pat = h.regexps[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()].pattern
+            if pat.is_empty() { h.intern_str("(?:)") } else { h.intern_str(pat) }
         }
         B_RE_G_FLAGS => {
             if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsRegExp) {
-                return h.intern_str("")
+                return h.intern_empty_str()
             }
-            let re = h.regexps[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()]
-            h.intern_str(re.flags.clone())
+            let fl = h.regexps[h.objs[bbp.vm.value.id(recv).to_u64()].func_id.to_u64()].flags
+            if fl.is_empty() { h.intern_empty_str() } else { h.intern_str(fl) }
         }
         B_RE_G_GLOBAL | B_RE_G_IGNORE_CASE | B_RE_G_MULTILINE | B_RE_G_DOT_ALL | B_RE_G_UNICODE | B_RE_G_STICKY => {
             if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsRegExp) {

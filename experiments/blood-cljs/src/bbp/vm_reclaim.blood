@@ -138,9 +138,7 @@ priv struct GcState {
 }
 
 priv fn make_unmarked(n: u64) -> Vec<u32> {
-    let out: Vec<u32> = Vec.with_capacity(n)
-    for _ in 0..n { out.push(UNMARKED) }
-    move out
+    std.Vec.filled(n, UNMARKED)
 }
 
 priv fn init_gc_state(h: bbp.vm.eval_core.VmHeap) -> GcState {
@@ -285,6 +283,7 @@ priv fn mark_roots(mut g: GcState, h: bbp.vm.eval_core.VmHeap, extra_roots: [bbp
     mark_obj(mut g, h.uri_err_proto)
     mark_obj(mut g, h.eval_err_proto)
     mark_obj(mut g, h.eval_fn_oid)
+    if !bbp.vm.value.is_hole(h.empty_str) { mark_val(mut g, h.empty_str) }
     if h.cljs_intrin.enabled {
         let ci = h.cljs_intrin
         if ci.proto_kw != 0 { mark_obj(mut g, ci.proto_kw) }
@@ -304,6 +303,10 @@ priv fn mark_roots(mut g: GcState, h: bbp.vm.eval_core.VmHeap, extra_roots: [bbp
         if ci.proto_vec_base != 0 { mark_obj(mut g, ci.proto_vec_base) }
         if ci.proto_atom != 0 { mark_obj(mut g, ci.proto_atom) }
         if ci.interned_kw_oid != 0 { mark_obj(mut g, ci.interned_kw_oid) }
+        if ci.identity_hashes_oid != 0 { mark_obj(mut g, ci.identity_hashes_oid) }
+        if ci.identity_counter_oid != 0 { mark_obj(mut g, ci.identity_counter_oid) }
+        if ci.oid_min != 0 { mark_obj(mut g, ci.oid_min) }
+        if ci.oid_max != 0 { mark_obj(mut g, ci.oid_max) }
         mark_val(mut g, ci.empty_list_val)
         mark_val(mut g, ci.str_list_val)
         mark_val(mut g, ci.str_cons_val)
@@ -357,13 +360,52 @@ priv fn is_gc_ref(v: bbp.vm.value.Value) -> bool {
 }
 
 priv fn mark_props(mut g: GcState, props: [bbp.vm.eval_core.Prop]) {
+    let obj_hi = bbp.vm.value.HIGH_WORD_OBJECT
+    let str_hi = bbp.vm.value.HIGH_WORD_STRING
+    let big_hi = bbp.vm.value.HIGH_WORD_BIGINT
     for i in 0..props.len() {
-        let v = props[i].value
-        if v.word >= GC_REF_WORD_MIN { mark_val(mut g, v) }
-        let gt = props[i].getter
-        if gt.word >= GC_REF_WORD_MIN { mark_val(mut g, gt) }
-        let st = props[i].setter
-        if st.word >= GC_REF_WORD_MIN { mark_val(mut g, st) }
+        let vw = props[i].value.word
+        if vw >= GC_REF_WORD_MIN {
+            let hi = vw >> 32
+            if hi == obj_hi {
+                let idx = vw & 0xFFFFFFFF
+                if idx < g.obj_map.len() && g.obj_map[idx] == UNMARKED {
+                    g.obj_map[idx] = MARKED
+                    g.obj_work.push(idx.to_u32())
+                }
+            } else if hi == str_hi || hi == big_hi {
+                let idx = vw & 0xFFFFFFFF
+                if idx < g.str_map.len() { g.str_map[idx] = MARKED }
+            }
+        }
+        let gw = props[i].getter.word
+        if gw >= GC_REF_WORD_MIN {
+            let hi = gw >> 32
+            if hi == obj_hi {
+                let idx = gw & 0xFFFFFFFF
+                if idx < g.obj_map.len() && g.obj_map[idx] == UNMARKED {
+                    g.obj_map[idx] = MARKED
+                    g.obj_work.push(idx.to_u32())
+                }
+            } else if hi == str_hi || hi == big_hi {
+                let idx = gw & 0xFFFFFFFF
+                if idx < g.str_map.len() { g.str_map[idx] = MARKED }
+            }
+        }
+        let sw = props[i].setter.word
+        if sw >= GC_REF_WORD_MIN {
+            let hi = sw >> 32
+            if hi == obj_hi {
+                let idx = sw & 0xFFFFFFFF
+                if idx < g.obj_map.len() && g.obj_map[idx] == UNMARKED {
+                    g.obj_map[idx] = MARKED
+                    g.obj_work.push(idx.to_u32())
+                }
+            } else if hi == str_hi || hi == big_hi {
+                let idx = sw & 0xFFFFFFFF
+                if idx < g.str_map.len() { g.str_map[idx] = MARKED }
+            }
+        }
     }
 }
 
@@ -374,8 +416,24 @@ priv fn trace_obj(mut g: GcState, h: bbp.vm.eval_core.VmHeap, oid: u32) {
     if obj.proto is .Some(p) { mark_obj(mut g, p) }
     if obj.cell_val.word >= GC_REF_WORD_MIN { mark_val(mut g, obj.cell_val) }
     if !obj.elems.is_empty() {
+        let obj_hi = bbp.vm.value.HIGH_WORD_OBJECT
+        let str_hi = bbp.vm.value.HIGH_WORD_STRING
+        let big_hi = bbp.vm.value.HIGH_WORD_BIGINT
         for ev in obj.elems {
-            if ev.word >= GC_REF_WORD_MIN { mark_val(mut g, ev) }
+            let ew = ev.word
+            if ew >= GC_REF_WORD_MIN {
+                let hi = ew >> 32
+                if hi == obj_hi {
+                    let eidx = ew & 0xFFFFFFFF
+                    if eidx < g.obj_map.len() && g.obj_map[eidx] == UNMARKED {
+                        g.obj_map[eidx] = MARKED
+                        g.obj_work.push(eidx.to_u32())
+                    }
+                } else if hi == str_hi || hi == big_hi {
+                    let eidx = ew & 0xFFFFFFFF
+                    if eidx < g.str_map.len() { g.str_map[eidx] = MARKED }
+                }
+            }
         }
     }
     if !obj.props.is_empty() { mark_props(mut g, obj.props) }
@@ -768,9 +826,29 @@ priv fn remap_frame(g: GcState, mut fr: bbp.vm.eval_core.CallFrame) {
 }
 
 priv fn remap_vals(g: GcState, mut vs: Vec<bbp.vm.value.Value>) {
+    let obj_hi = bbp.vm.value.HIGH_WORD_OBJECT
+    let str_hi = bbp.vm.value.HIGH_WORD_STRING
+    let big_hi = bbp.vm.value.HIGH_WORD_BIGINT
     for v in mut vs {
-        if v.word >= GC_REF_WORD_MIN {
-            v = remap_val(g, v)
+        let vw = v.word
+        if vw >= GC_REF_WORD_MIN {
+            let hi = vw >> 32
+            if hi == obj_hi {
+                let idx = vw & 0xFFFFFFFF
+                v = if idx < g.obj_map.len() && g.obj_map[idx] != UNMARKED {
+                    bbp.vm.value.object(g.obj_map[idx].to_i64())
+                } else { bbp.vm.value.js_undefined() }
+            } else if hi == str_hi {
+                let idx = vw & 0xFFFFFFFF
+                v = if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
+                    bbp.vm.value.string_value(g.str_map[idx].to_i64())
+                } else { bbp.vm.value.js_undefined() }
+            } else if hi == big_hi {
+                let idx = vw & 0xFFFFFFFF
+                v = if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
+                    bbp.vm.value.bigint_value(g.str_map[idx].to_i64())
+                } else { bbp.vm.value.js_undefined() }
+            }
         }
     }
 }
@@ -784,8 +862,30 @@ priv fn remap_handlers(g: GcState, mut hds: Vec<bbp.vm.eval_core.ExHandler>) {
 }
 
 priv fn remap_props(g: GcState, mut props: Vec<bbp.vm.eval_core.Prop>) {
+    let obj_hi = bbp.vm.value.HIGH_WORD_OBJECT
+    let str_hi = bbp.vm.value.HIGH_WORD_STRING
+    let big_hi = bbp.vm.value.HIGH_WORD_BIGINT
     for pr in mut props {
-        if pr.value.word >= GC_REF_WORD_MIN { pr.value = remap_val(g, pr.value) }
+        let vw = pr.value.word
+        if vw >= GC_REF_WORD_MIN {
+            let hi = vw >> 32
+            if hi == obj_hi {
+                let idx = vw & 0xFFFFFFFF
+                pr.value = if idx < g.obj_map.len() && g.obj_map[idx] != UNMARKED {
+                    bbp.vm.value.object(g.obj_map[idx].to_i64())
+                } else { bbp.vm.value.js_undefined() }
+            } else if hi == str_hi {
+                let idx = vw & 0xFFFFFFFF
+                pr.value = if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
+                    bbp.vm.value.string_value(g.str_map[idx].to_i64())
+                } else { bbp.vm.value.js_undefined() }
+            } else if hi == big_hi {
+                let idx = vw & 0xFFFFFFFF
+                pr.value = if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
+                    bbp.vm.value.bigint_value(g.str_map[idx].to_i64())
+                } else { bbp.vm.value.js_undefined() }
+            }
+        }
         if pr.getter.word >= GC_REF_WORD_MIN { pr.getter = remap_val(g, pr.getter) }
         if pr.setter.word >= GC_REF_WORD_MIN { pr.setter = remap_val(g, pr.setter) }
     }
@@ -830,8 +930,8 @@ priv fn compact_strings(g: GcState, live_strs: u64, mut h: bbp.vm.eval_core.VmHe
             let e = h.strings[i]
             let new_start = new_units.len()
             if e.len > 0 {
-                let end = e.start + e.len
-                for j in e.start..end { new_units.push(h.units[j]) }
+                new_units.reserve(e.len)
+                for j in 0..e.len { new_units.push(h.units[e.start + j]) }
             }
             new_strings.push(bbp.vm.eval_core.StrEntry { start: new_start, len: e.len })
         }
@@ -948,6 +1048,7 @@ priv fn compact_u64s(map: [u32], mut xs: Vec<u64>) {
 
 priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
     let n = h.objs.len()
+    let pool_cap: u64 = if h.gc_min_objs <= 131072 { 4096 } else { 16384 }
     let write: u64 = 0
     for read in 0..n {
         if g.obj_map[read] != UNMARKED {
@@ -992,18 +1093,29 @@ priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
                 .Plain | .Array | .Closure | .Builtin | .Cell | .Arguments | .ForInIter | .NativeIterNext | .Error => ()
             }
             write += 1
+        } else {
+            let plen = h.objs[read].props.len()
+            if plen > 0 && plen <= 16 && h.prop_vec_pool.len() < pool_cap {
+                let pv = std.mem.replace(mut h.objs[read].props, [])
+                pv.clear()
+                h.prop_vec_pool.push(move pv)
+            }
+            let elen = h.objs[read].elems.len()
+            if elen > 0 && elen <= 32 && h.elem_vec_pool.len() < pool_cap {
+                let ev = std.mem.replace(mut h.objs[read].elems, [])
+                ev.clear()
+                h.elem_vec_pool.push(move ev)
+            }
         }
     }
-    if (n > 16384 && h.gc_min_objs <= 65536 && write * 3 < n) || (n > 2097152 && write * 8 < n) {
+    if (n > 16384 && h.gc_min_objs <= 131072 && write * 3 < n) || (n > 2097152 && write * 8 < n) {
         let shrunk: Vec<bbp.vm.eval_core.Obj> = Vec.with_capacity(write)
         for i in 0..write {
             shrunk.push(std.mem.replace(mut h.objs[i], empty_obj()))
         }
         h.objs = move shrunk
     } else {
-        while h.objs.len() > write {
-            let _ = h.objs.pop() catch { std.NotFound { .. } => break }
-        }
+        h.objs.truncate(write)
     }
 }
 
@@ -1031,9 +1143,7 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
         }
         h.map_entries = move shrunk_m
     } else {
-        while h.map_entries.len() > mw {
-            let _ = h.map_entries.pop() catch { std.NotFound { .. } => break }
-        }
+        h.map_entries.truncate(mw)
     }
     h.map_indices.clear()
 
@@ -1050,9 +1160,7 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
             rw += 1
         }
     }
-    while h.regexps.len() > rw {
-        let _ = h.regexps.pop() catch { std.NotFound { .. } => break }
-    }
+    h.regexps.truncate(rw)
 
     // bound_fns
     let bw: u64 = 0
@@ -1068,9 +1176,7 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
             bw += 1
         }
     }
-    while h.bound_fns.len() > bw {
-        let _ = h.bound_fns.pop() catch { std.NotFound { .. } => break }
-    }
+    h.bound_fns.truncate(bw)
 
     // proxies
     compact_proxies(g.proxy_map, mut h.proxies)
@@ -1100,9 +1206,7 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
         }
         h.buffers = move shrunk_b
     } else {
-        while h.buffers.len() > bfw {
-            let _ = h.buffers.pop() catch { std.NotFound { .. } => break }
-        }
+        h.buffers.truncate(bfw)
     }
 
     // typed_arrays
@@ -1127,9 +1231,7 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
             pw += 1
         }
     }
-    while h.promises.len() > pw {
-        let _ = h.promises.pop() catch { std.NotFound { .. } => break }
-    }
+    h.promises.truncate(pw)
 
     // promise_closures
     compact_pclos(g.pclo_map, mut h.promise_closures)
@@ -1170,9 +1272,7 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
             gw += 1
         }
     }
-    while h.generators.len() > gw {
-        let _ = h.generators.pop() catch { std.NotFound { .. } => break }
-    }
+    h.generators.truncate(gw)
 
     // async_gens
     let agw: u64 = 0
@@ -1207,16 +1307,12 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
                     qw += 1
                 }
             }
-            while h.async_gens[agw].queue.len() > qw {
-                let _ = h.async_gens[agw].queue.pop() catch { std.NotFound { .. } => break }
-            }
+            h.async_gens[agw].queue.truncate(qw)
             h.async_gens[agw].queue_head = 0
             agw += 1
         }
     }
-    while h.async_gens.len() > agw {
-        let _ = h.async_gens.pop() catch { std.NotFound { .. } => break }
-    }
+    h.async_gens.truncate(agw)
 
     // suspended_asyncs
     let saw: u64 = 0
@@ -1234,9 +1330,7 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
             saw += 1
         }
     }
-    while h.suspended_asyncs.len() > saw {
-        let _ = h.suspended_asyncs.pop() catch { std.NotFound { .. } => break }
-    }
+    h.suspended_asyncs.truncate(saw)
 
     // microtasks (compact microtask_head..len -> 0..)
     let mh = h.microtask_head
@@ -1256,12 +1350,53 @@ priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
             mtw += 1
         }
     }
-    while h.microtasks.len() > mtw {
-        let _ = h.microtasks.pop() catch { std.NotFound { .. } => break }
-    }
+    h.microtasks.truncate(mtw)
     h.microtask_head = 0
 
     buf_bytes
+}
+
+priv fn remap_shape_trans(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
+    let n = h.shape_trans.len()
+    if n == 0 { return }
+    let mask = n - 1
+    let new_tbl: Vec<bbp.vm.eval_core.ShapeTrans> = Vec.with_capacity(n)
+    for _ in 0..n {
+        new_tbl.push(bbp.vm.eval_core.empty_shape_trans())
+    }
+    let new_cnt: u64 = 0
+    for i in 0..n {
+        let t = std.mem.replace(mut h.shape_trans[i], bbp.vm.eval_core.empty_shape_trans())
+        if t.to_shape == 0 { continue }
+        let new_pkey: u32 = if t.from_shape != 0 || t.proto_oid == bbp.vm.eval_core.NONE_OID {
+            t.proto_oid
+        } else {
+            let pidx = t.proto_oid.to_u64()
+            if pidx >= g.obj_map.len() || g.obj_map[pidx] == UNMARKED {
+                continue
+            }
+            g.obj_map[pidx]
+        }
+        let slot = bbp.vm.eval_core.shape_trans_slot(t.from_shape, new_pkey, t.key_hash, n)
+        let steps: u64 = 0
+        while steps < n {
+            if new_tbl[slot].to_shape == 0 {
+                new_tbl[slot] = bbp.vm.eval_core.ShapeTrans {
+                    from_shape: t.from_shape
+                    proto_oid: new_pkey
+                    to_shape: t.to_shape
+                    key_hash: t.key_hash
+                    key: move t.key
+                }
+                new_cnt += 1
+                break
+            }
+            slot = (slot + 1) & mask
+            steps += 1
+        }
+    }
+    h.shape_trans = move new_tbl
+    h.shape_trans_count = new_cnt
 }
 
 priv fn remap_roots(g: GcState, mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<bbp.vm.value.Value>) {
@@ -1296,6 +1431,7 @@ priv fn remap_roots(g: GcState, mut h: bbp.vm.eval_core.VmHeap, mut extra_roots:
     h.uri_err_proto = remap_oid(g.obj_map, h.uri_err_proto)
     h.eval_err_proto = remap_oid(g.obj_map, h.eval_err_proto)
     h.eval_fn_oid = remap_oid(g.obj_map, h.eval_fn_oid)
+    if !bbp.vm.value.is_hole(h.empty_str) { h.empty_str = remap_val(g, h.empty_str) }
     if h.cljs_intrin.enabled {
         if h.cljs_intrin.proto_kw != 0 { h.cljs_intrin.proto_kw = remap_oid(g.obj_map, h.cljs_intrin.proto_kw) }
         if h.cljs_intrin.proto_sym != 0 { h.cljs_intrin.proto_sym = remap_oid(g.obj_map, h.cljs_intrin.proto_sym) }
@@ -1314,6 +1450,10 @@ priv fn remap_roots(g: GcState, mut h: bbp.vm.eval_core.VmHeap, mut extra_roots:
         if h.cljs_intrin.proto_vec_base != 0 { h.cljs_intrin.proto_vec_base = remap_oid(g.obj_map, h.cljs_intrin.proto_vec_base) }
         if h.cljs_intrin.proto_atom != 0 { h.cljs_intrin.proto_atom = remap_oid(g.obj_map, h.cljs_intrin.proto_atom) }
         if h.cljs_intrin.interned_kw_oid != 0 { h.cljs_intrin.interned_kw_oid = remap_oid(g.obj_map, h.cljs_intrin.interned_kw_oid) }
+        if h.cljs_intrin.identity_hashes_oid != 0 { h.cljs_intrin.identity_hashes_oid = remap_oid(g.obj_map, h.cljs_intrin.identity_hashes_oid) }
+        if h.cljs_intrin.identity_counter_oid != 0 { h.cljs_intrin.identity_counter_oid = remap_oid(g.obj_map, h.cljs_intrin.identity_counter_oid) }
+        if h.cljs_intrin.oid_min != 0 { h.cljs_intrin.oid_min = remap_oid(g.obj_map, h.cljs_intrin.oid_min) }
+        if h.cljs_intrin.oid_max != 0 { h.cljs_intrin.oid_max = remap_oid(g.obj_map, h.cljs_intrin.oid_max) }
         h.cljs_intrin.empty_list_val = remap_val(g, h.cljs_intrin.empty_list_val)
         h.cljs_intrin.str_list_val = remap_val(g, h.cljs_intrin.str_list_val)
         h.cljs_intrin.str_cons_val = remap_val(g, h.cljs_intrin.str_cons_val)
@@ -1385,6 +1525,9 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     compact_strings(g, live_strs, mut h)
     compact_captures(g, mut h)
     compact_and_remap_objs(g, mut h)
+    if !h.shape_trans.is_empty() {
+        remap_shape_trans(g, mut h)
+    }
     let buf_bytes_after = compact_aux_tables(g, mut h)
     remap_roots(g, mut h, mut extra_roots)
 
@@ -1398,7 +1541,7 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     let units_reclaimed = if units_before > units_after { units_before - units_after } else { 0 }
 
     let live_ent = if objs_after > strings_after { objs_after } else { strings_after }
-    let grow: u64 = if h.gc_min_objs >= 1048576 { 4 } else if h.gc_min_objs >= 524288 { 3 } else { 2 }
+    let grow: u64 = if h.gc_min_objs >= 1048576 { 4 } else if h.gc_min_objs >= 262144 { 3 } else { 2 }
     let next_objs = live_ent * grow
     let next_units = units_after * grow
     let next_bufs = buf_bytes_after * 2
@@ -1409,11 +1552,11 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     h.gc_collections += 1
     h.gc_reclaimed_objs += objs_reclaimed
     h.gc_reclaimed_units += units_reclaimed
-    if h.gc_min_objs <= 65536 {
-        if h.prop_ics.len() > 4096 { h.prop_ics = [] }
-        if h.set_prop_ics.len() > 1024 { h.set_prop_ics = [] }
-        if h.shape_ics.len() > 1024 { h.shape_ics = [] }
-        if h.indexed_ics.len() > 512 { h.indexed_ics = [] }
+    if h.gc_min_objs <= 131072 {
+        if h.prop_ics.len() > 8192 { h.prop_ics = [] }
+        if h.set_prop_ics.len() > 2048 { h.set_prop_ics = [] }
+        if h.shape_ics.len() > 4096 { h.shape_ics = [] }
+        if h.indexed_ics.len() > 2048 { h.indexed_ics = [] }
         if h.construct_plans.len() > 2048 { h.construct_plans = [] }
         if h.re_cache.len() > 64 { h.re_cache.clear() }
     }
