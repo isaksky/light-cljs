@@ -1629,6 +1629,7 @@ priv fn analyze_overlay_impl(
     move core_bindings: light_cljs.compiler_reader.CoreBindings
     move mh_opt: Option<light_cljs.macro_host.MacroHost>
     mut ws: WorkerScratch
+    needs_gensym_scope: bool
 ) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, Option<light_cljs.macro_host.MacroHost>, bool, bool) needs { light_cljs.build_services.ResourceIo } {
     let NamespaceJob {
         source_index: _job_src_idx
@@ -1855,6 +1856,11 @@ priv fn analyze_overlay_impl(
                     a.assertions_enabled = job_assertions
                     a.in_namespace_analysis = true
                     a.macro_host = std.mem.replace(mut mh_slot, .None) ?? light_cljs.macro_host.MacroHost.new()
+                    if needs_gensym_scope {
+                        if ns_scope is .Some(d) {
+                            set_macro_gensym_scope_io(mut a.macro_host, d, 0)
+                        }
+                    }
                     ws_install_worker_maps(mut ws, mut a)
                     a.import_scratch = std.mem.take(mut ws.import_scratch)
                     a.remap_gen = std.mem.take(mut ws.remap_gen)
@@ -1952,6 +1958,11 @@ priv fn analyze_overlay_impl(
                 a.assertions_enabled = job_assertions
                 a.in_namespace_analysis = true
                 a.macro_host = std.mem.replace(mut mh_slot, .None) ?? light_cljs.macro_host.MacroHost.new()
+                if needs_gensym_scope {
+                    if ns_scope is .Some(d) {
+                        set_macro_gensym_scope_io(mut a.macro_host, d, 0)
+                    }
+                }
                 ws_install_worker_maps(mut ws, mut a)
                 a.import_scratch = std.mem.take(mut ws.import_scratch)
                 a.remap_gen = std.mem.take(mut ws.remap_gen)
@@ -2115,7 +2126,7 @@ pub fn NamespaceJob.analyze_overlay_owned(
 ) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, bool) {
     provide { light_cljs.build_services.ResourceIo.Absent } {
         let ws = WorkerScratch.new()
-        let (res, _, bail, _) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .None, mut ws)
+        let (res, _, bail, _) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .None, mut ws, false)
         (res, bail)
     }
 }
@@ -2128,7 +2139,7 @@ pub fn NamespaceJob.analyze_overlay_owned_with_scratch(
     mut ws: WorkerScratch
 ) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, bool) {
     provide { light_cljs.build_services.ResourceIo.Absent } {
-        let (res, _, bail, _) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .None, mut ws)
+        let (res, _, bail, _) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .None, mut ws, false)
         (res, bail)
     }
 }
@@ -2141,7 +2152,19 @@ pub fn NamespaceJob.analyze_overlay_with_host_io(
     move mh: light_cljs.macro_host.MacroHost
 ) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool, bool) needs { light_cljs.build_services.ResourceIo } {
     let ws = WorkerScratch.new()
-    job.analyze_overlay_with_host_io_scratch(move inp, is_entry_result, move core_bindings, move mh, mut ws)
+    job.analyze_overlay_with_host_io_scratch_gs(move inp, is_entry_result, move core_bindings, move mh, mut ws, true)
+}
+
+pub fn NamespaceJob.analyze_overlay_with_host_io_gs(
+    move job: NamespaceJob
+    move inp: NamespaceInput
+    is_entry_result: bool
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    move mh: light_cljs.macro_host.MacroHost
+    needs_gensym_scope: bool
+) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool, bool) needs { light_cljs.build_services.ResourceIo } {
+    let ws = WorkerScratch.new()
+    job.analyze_overlay_with_host_io_scratch_gs(move inp, is_entry_result, move core_bindings, move mh, mut ws, needs_gensym_scope)
 }
 
 pub fn NamespaceJob.analyze_overlay_with_host_io_scratch(
@@ -2152,8 +2175,20 @@ pub fn NamespaceJob.analyze_overlay_with_host_io_scratch(
     move mh: light_cljs.macro_host.MacroHost
     mut ws: WorkerScratch
 ) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool, bool) needs { light_cljs.build_services.ResourceIo } {
+    job.analyze_overlay_with_host_io_scratch_gs(move inp, is_entry_result, move core_bindings, move mh, mut ws, true)
+}
+
+pub fn NamespaceJob.analyze_overlay_with_host_io_scratch_gs(
+    move job: NamespaceJob
+    move inp: NamespaceInput
+    is_entry_result: bool
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    move mh: light_cljs.macro_host.MacroHost
+    mut ws: WorkerScratch
+    needs_gensym_scope: bool
+) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool, bool) needs { light_cljs.build_services.ResourceIo } {
     mh.set_analyzing_site(inp.source_index, inp.name, inp.resolution.source_name)
-    let (res, mh_back, bail, entered_engine) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .Some(move mh), mut ws)
+    let (res, mh_back, bail, entered_engine) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .Some(move mh), mut ws, needs_gensym_scope)
     let out_mh = mh_back ?? light_cljs.macro_host.MacroHost.new()
     out_mh.reset_sync_cursor()
     let poison = (bail && entered_engine) || (!bail && res.is_err())
@@ -2363,6 +2398,7 @@ pub struct DeferredUnitItem {
 pub linear struct DeferredUnitBatchJob {
     pub pending_index: u64
     pub needs_engine: bool
+    pub needs_gensym_scope: bool
     pub eng_cursor: u64
     pub snap_globals_len: u64
     pub snap_mutation_len: u64
@@ -2393,6 +2429,40 @@ pub fn DeferredUnitBatchJob.release(move job: DeferredUnitBatchJob) {
     release_compact_delta(move delta)
     std.sync.Shared.release(move ns_ctx)
     engine_snap.release()
+}
+
+pub fn DeferredUnitBatchJob.restore_forms_and_release(
+    move job: DeferredUnitBatchJob
+    mut na: NamespaceAnalysis
+) {
+    let DeferredUnitBatchJob { pending_index, base, d0, d1, d2, d3, d4, d5, delta, ns_ctx, engine_snap, items, .. } = move job
+    for item in mut items {
+        let f = std.mem.replace(mut item.form, empty_placeholder_form())
+        na.restore_deferred_form(pending_index, item.unit_index, move f)
+    }
+    release_compact_snap(move base)
+    release_compact_delta(move d0)
+    release_compact_delta(move d1)
+    release_compact_delta(move d2)
+    release_compact_delta(move d3)
+    release_compact_delta(move d4)
+    release_compact_delta(move d5)
+    release_compact_delta(move delta)
+    std.sync.Shared.release(move ns_ctx)
+    engine_snap.release()
+}
+
+pub fn restore_batch_pub_forms(
+    mut bp: DeferredBatchPublication
+    pidx: u64
+    mut na: NamespaceAnalysis
+) {
+    for ui in 0..bp.orig_forms.len() {
+        if ui < bp.units.len() {
+            let f = std.mem.replace(mut bp.orig_forms[ui], empty_placeholder_form())
+            na.restore_deferred_form(pidx, bp.units[ui].unit_index, move f)
+        }
+    }
 }
 
 pub struct DeferredBatchUnitMeta {
@@ -2717,10 +2787,10 @@ priv fn has_any_key_since_idx(
 }
 
 priv const MIN_PARALLEL_UNIT_NODES: u64 = 1
-priv const MAX_MACRO_FREE_BATCH_UNITS: u64 = 12
-priv const MAX_ENGINE_BATCH_UNITS: u64 = 2
-priv const TARGET_BATCH_NODES: u64 = 150
-priv const TARGET_MFREE_BATCH_NODES: u64 = 300
+priv const MAX_MACRO_FREE_BATCH_UNITS: u64 = 24
+priv const MAX_ENGINE_BATCH_UNITS: u64 = 4
+priv const TARGET_BATCH_NODES: u64 = 400
+priv const TARGET_MFREE_BATCH_NODES: u64 = 2400
 
 priv fn form_head_name(form: light_cljs.compiler_data.Form) -> Option<(Option<str>, str)> {
     if form.nodes.is_empty() || form.root.index >= form.nodes.len() { return .None }
@@ -2946,16 +3016,35 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
     let snap_globals_len = wave.snap_globals_len
     let snap_mutation_len = wave.snap_mutation_len
     let can_eng = include_eng && engine_ready && !eng_snap.is_none() && !na.macro_host.uses_classify() && !na.macro_host.is_macro_dep_ns(pn.analyzer.ns)
+    let use_gs = na.uses_macro_gensym()
+    let gs_all = na.gensym_all_macros()
+    let narrow_gs = use_gs && !gs_all && !na.gensym_macro_keys().is_empty()
+    let gs_keys = if narrow_gs { na.gensym_macro_keys() } else { Set.new() }
+    let gs_base = light_cljs.compilation_session.MacroFilterBase.build(if narrow_gs { gs_keys } else { Set.new() })
+    let (gs_unqual, gs_flo, gs_fhi, gs_na, gs_lm, gs_al): (Set<str>, u64, u64, bool, u64, bool) = if narrow_gs {
+        light_cljs.compilation_session.NsMacroFilter.build_unqual_with_base(
+            gs_base,
+            gs_keys,
+            pn.analyzer.resolution.refers.view_of(),
+            pn.analyzer.ns
+        )
+    } else {
+        (Set.new(), 0u64, 0u64, false, 0u64, false)
+    }
 
+    na.refresh_macro_filter_base()
     let ns_ctx_shared = std.sync.Shared.new(build_deferred_ns_context(pn, na.scope_override))
-    let macro_filter = light_cljs.compilation_session.NsMacroFilter.build(
+    let (unqual_macros, u_first_lo, u_first_hi, u_non_ascii, u_len_mask, u_any_long) = light_cljs.compilation_session.NsMacroFilter.build_unqual_with_base(
+        na.macro_filter_base,
         known_macros,
         pn.analyzer.resolution.refers.view_of(),
         pn.analyzer.ns
     )
+    let filter_stack: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(64)
     let cur_items: Vec<DeferredUnitItem> = []
     let cur_nodes: u64 = 0
     let cur_needs_engine = false
+    let cur_needs_gs = false
     let submitted_units: u64 = 0
 
     for ui in 0..pn.analyzer.deferred.len() {
@@ -2963,14 +3052,22 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
         let u_nodes = pn.analyzer.deferred[ui].form.nodes.len()
         let skip = is_mac
         let needs_engine = false
+        let unit_needs_gs = false
         if !skip {
-            let mfree = light_cljs.compilation_session.is_deferred_unit_macro_free_fast(
+            let mfree = light_cljs.compilation_session.is_deferred_unit_macro_free_with_base(
                 pn.analyzer.deferred[ui].form,
-                macro_filter,
+                na.macro_filter_base,
+                unqual_macros,
+                u_first_lo,
+                u_first_hi,
+                u_non_ascii,
+                u_len_mask,
+                u_any_long,
                 known_macros,
                 pn.analyzer.aliases.view_of(),
                 pn.analyzer.resolution.refers.view_of(),
-                pn.analyzer.ns
+                pn.analyzer.ns,
+                mut filter_stack
             )
             if mfree {
                 if !include_mfree || u_nodes < MIN_PARALLEL_UNIT_NODES { skip = true }
@@ -2979,6 +3076,27 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
                     skip = true
                 } else {
                     needs_engine = true
+                    if use_gs {
+                        unit_needs_gs = if gs_all || !narrow_gs {
+                            true
+                        } else {
+                            !light_cljs.compilation_session.is_deferred_unit_macro_free_with_base(
+                                pn.analyzer.deferred[ui].form,
+                                gs_base,
+                                gs_unqual,
+                                gs_flo,
+                                gs_fhi,
+                                gs_na,
+                                gs_lm,
+                                gs_al,
+                                gs_keys,
+                                pn.analyzer.aliases.view_of(),
+                                pn.analyzer.resolution.refers.view_of(),
+                                pn.analyzer.ns,
+                                mut filter_stack
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2992,6 +3110,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
                 jobs.push_linear(DeferredUnitBatchJob {
                     pending_index
                     needs_engine: cur_needs_engine
+                    needs_gensym_scope: cur_needs_engine && cur_needs_gs
                     eng_cursor: if cur_needs_engine { eng_cursor } else { 0 }
                     snap_globals_len
                     snap_mutation_len
@@ -3010,6 +3129,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
                     items: std.mem.take(mut cur_items)
                 })
                 cur_nodes = 0
+                cur_needs_gs = false
             }
             continue
         }
@@ -3024,6 +3144,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
             jobs.push_linear(DeferredUnitBatchJob {
                 pending_index
                 needs_engine: cur_needs_engine
+                needs_gensym_scope: cur_needs_engine && cur_needs_gs
                 eng_cursor: if cur_needs_engine { eng_cursor } else { 0 }
                 snap_globals_len
                 snap_mutation_len
@@ -3042,6 +3163,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
                 items: std.mem.take(mut cur_items)
             })
             cur_nodes = 0
+            cur_needs_gs = false
         }
         let (h_start, h_end, extra_h, unit_overrides) = collect_unit_overrides(na, pn.analyzer.deferred[ui], snap_globals_len)
         let test_form_c: Option<light_cljs.compiler_data.Form> = match pn.analyzer.deferred[ui].test_form {
@@ -3075,6 +3197,9 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
         }
         if cur_items.is_empty() {
             cur_needs_engine = needs_engine
+            cur_needs_gs = unit_needs_gs
+        } else if unit_needs_gs {
+            cur_needs_gs = true
         }
         cur_items.push(move item)
         cur_nodes += u_nodes
@@ -3090,6 +3215,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
         jobs.push_linear(DeferredUnitBatchJob {
             pending_index
             needs_engine: cur_needs_engine
+            needs_gensym_scope: cur_needs_engine && cur_needs_gs
             eng_cursor: if cur_needs_engine { eng_cursor } else { 0 }
             snap_globals_len
             snap_mutation_len
@@ -3127,13 +3253,49 @@ pub fn NamespaceAnalysis.has_eligible_deferred_units_info(
     let .Some(pn) = na.pending[pending_index] else { return (false, false) }
     if pn.analyzer.deferred.is_empty() { return (false, false) }
     let known_macros = na.macro_host.macros
+    let can_eng = allow_engine && !na.macro_host.uses_classify() && !na.macro_host.is_macro_dep_ns(pn.analyzer.ns)
+    let any_elig = false
+    let filter_stack: Vec<light_cljs.compiler_data.FormId> = Vec.with_capacity(64)
+    if na.macro_filter_init && na.macro_filter_ver == na.macro_version {
+        let (unqual_macros, u_first_lo, u_first_hi, u_non_ascii, u_len_mask, u_any_long) = light_cljs.compilation_session.NsMacroFilter.build_unqual_with_base(
+            na.macro_filter_base,
+            known_macros,
+            pn.analyzer.resolution.refers.view_of(),
+            pn.analyzer.ns
+        )
+        for ui in 0..pn.analyzer.deferred.len() {
+            let u = pn.analyzer.deferred[ui]
+            if u.is_macro { continue }
+            let mfree = light_cljs.compilation_session.is_deferred_unit_macro_free_with_base(
+                u.form,
+                na.macro_filter_base,
+                unqual_macros,
+                u_first_lo,
+                u_first_hi,
+                u_non_ascii,
+                u_len_mask,
+                u_any_long,
+                known_macros,
+                pn.analyzer.aliases.view_of(),
+                pn.analyzer.resolution.refers.view_of(),
+                pn.analyzer.ns,
+                mut filter_stack
+            )
+            if mfree {
+                if u.form.nodes.len() >= MIN_PARALLEL_UNIT_NODES {
+                    any_elig = true
+                }
+            } else if can_eng && !u.compile_half && u.form.nodes.len() >= 1 {
+                return (true, true)
+            }
+        }
+        return (any_elig, false)
+    }
     let macro_filter = light_cljs.compilation_session.NsMacroFilter.build(
         known_macros,
         pn.analyzer.resolution.refers.view_of(),
         pn.analyzer.ns
     )
-    let can_eng = allow_engine && !na.macro_host.uses_classify() && !na.macro_host.is_macro_dep_ns(pn.analyzer.ns)
-    let any_elig = false
     for ui in 0..pn.analyzer.deferred.len() {
         let u = pn.analyzer.deferred[ui]
         if u.is_macro { continue }
@@ -3406,6 +3568,7 @@ priv fn analyze_deferred_unit_job_impl(
         job_scope_override
     )
     configure_delta_analyzer(mut a, s_exprs, s_locals, s_recurs, s_strings, s_named, s_globals, s_js, s_ns, s_lazy_ns)
+    let job_had_mh = mh_opt.is_some()
     if move mh_opt is .Some(mh) {
         a.macro_host = move mh
     }
@@ -3429,6 +3592,9 @@ priv fn analyze_deferred_unit_job_impl(
     if job_reader_gen_scope is .Some(d) {
         a.reader_gen = light_cljs.compiler_reader.NameGen.scoped_child(d, job_sub)
         a.native_gs = light_cljs.native_core_macros.MacroGensym.new_child(d, job_sub, 1)
+        if job_had_mh {
+            set_macro_gensym_scope_io(mut a.macro_host, d, job_sub)
+        }
     }
 
     let first_expr = a.first_expr
@@ -3603,6 +3769,7 @@ pub fn analyze_deferred_batch_with_scratch(
     let DeferredUnitBatchJob {
         pending_index: job_pending_index
         needs_engine: job_needs_engine
+        needs_gensym_scope: job_needs_gs
         eng_cursor: _job_eng_cursor
         snap_globals_len: job_snap_globals_len
         snap_mutation_len: job_snap_mutation_len
@@ -3845,6 +4012,9 @@ pub fn analyze_deferred_batch_with_scratch(
             if ctx_rg_scope is .Some(d) {
                 a.reader_gen = light_cljs.compiler_reader.NameGen.scoped_child(d, item_sub)
                 a.native_gs = light_cljs.native_core_macros.MacroGensym.new_child(d, item_sub, 1)
+                if had_mh && job_needs_gs {
+                    set_macro_gensym_scope_io(mut a.macro_host, d, item_sub)
+                }
             }
             a.nodes.clear()
             a.generated.clear()
@@ -4319,8 +4489,30 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
     let batch_checked_glen: Vec<u64> = Vec.with_capacity(batch_pubs.len())
     let batch_expr_start: Vec<u64> = Vec.with_capacity(batch_pubs.len())
     let batch_expr_shared: Vec<u64> = Vec.with_capacity(batch_pubs.len())
+    let res_exprs: u64 = 0
+    let res_locals: u64 = 0
+    let res_recurs: u64 = 0
+    let res_strings: u64 = 0
+    let res_named: u64 = 0
+    let res_globals: u64 = 0
+    for pki in 0..pc_keys.len() {
+        if precomputed.get_view(pc_keys[pki]) is .Some(du_v) {
+            res_exprs += du_v.program.exprs.len()
+            res_locals += du_v.program.locals.len()
+            res_recurs += du_v.program.recur_targets.len()
+            res_strings += du_v.program.strings.len()
+            res_named += du_v.program.named_literals.len()
+            res_globals += du_v.program.globals.len()
+        }
+    }
     for bi in 0..batch_pubs.len() {
         precomputed_bytes += batch_pubs[bi].added_bytes
+        res_exprs += batch_pubs[bi].program.exprs.len()
+        res_locals += batch_pubs[bi].program.locals.len()
+        res_recurs += batch_pubs[bi].program.recur_targets.len()
+        res_strings += batch_pubs[bi].program.strings.len()
+        res_named += batch_pubs[bi].program.named_literals.len()
+        res_globals += batch_pubs[bi].program.globals.len()
         batch_state.push(0u8)
         batch_checked_glen.push(0)
         batch_expr_start.push(0)
@@ -4333,6 +4525,12 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
             }
         }
     }
+    if res_exprs > 0 { na.program.exprs.reserve(res_exprs) }
+    if res_locals > 0 { na.program.locals.reserve(res_locals) }
+    if res_recurs > 0 { na.program.recur_targets.reserve(res_recurs) }
+    if res_strings > 0 { na.program.strings.reserve(res_strings) }
+    if res_named > 0 { na.program.named_literals.reserve(res_named) }
+    if res_globals > 0 { na.program.globals.reserve(res_globals) }
     let pn_src_idx = pn.analyzer.source_index
     let pn_ns = pn.analyzer.ns.clone()
     let pn_had_ch = pn.analyzer.compile_half || pn.analyzer.two_file_active
@@ -4635,6 +4833,23 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
                 if pn.analyzer.reader_gen.scope is .Some(d) {
                     pn.analyzer.reader_gen = light_cljs.compiler_reader.NameGen.scoped_child(d, u_sub)
                     pn.analyzer.native_gs = light_cljs.native_core_macros.MacroGensym.new_child(d, u_sub, 1)
+                    if na.uses_macro_gensym() && !pn.analyzer.macro_host.macros.is_empty() {
+                        let fb_need_scope = u_is_macro || u_compile_half || !light_cljs.compilation_session.is_deferred_unit_macro_free_fast(
+                            u_form,
+                            light_cljs.compilation_session.NsMacroFilter.build(
+                                pn.analyzer.macro_host.macros,
+                                pn.analyzer.resolution.refers.view_of(),
+                                pn.analyzer.ns
+                            ),
+                            pn.analyzer.macro_host.macros,
+                            pn.analyzer.aliases.view_of(),
+                            pn.analyzer.resolution.refers.view_of(),
+                            pn.analyzer.ns
+                        )
+                        if fb_need_scope {
+                            set_macro_gensym_scope_io(mut pn.analyzer.macro_host, d, u_sub)
+                        }
+                    }
                 }
                 let g_pre = an_globals_len(pn.analyzer)
                 let m_pre = pn.analyzer.global_mutations.len()
@@ -4806,6 +5021,7 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_io(
     if na.macro_host.registration_version != reg_before {
         na.macro_host.refresh_macro_dep_ns(na.program)
     }
+    na.reconcile_classify_flag()
     if na.macro_host.registration_version != reg_before
         || pn_had_ch
         || had_macro_unit

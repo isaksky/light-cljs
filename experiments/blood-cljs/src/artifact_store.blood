@@ -822,40 +822,51 @@ pub fn Store.trim(s: Store, retention: Retention, in_use: [light_cljs.sha256.Dig
 
 pub struct Snapshot {
     pub indexes: Vec<Index>
+    by_name: Map<str, u64>
     pub reservation: light_cljs.generated_names.Reservation
 }
 
-pub fn Snapshot.candidates(sn: Snapshot, ns_name: str) -> Result<Vec<Entry>, IndexError> {
+pub fn Snapshot.candidate_names(sn: Snapshot) -> Set<str> {
+    let out: Set<str> = Set.new()
     for i in 0..sn.indexes.len() {
-        if sn.indexes[i].ns_name == ns_name {
+        if !sn.indexes[i].entries.is_empty() {
+            let _ = out.insert(sn.indexes[i].ns_name.clone())
+        }
+    }
+    out
+}
+
+pub fn Snapshot.candidates(sn: Snapshot, ns_name: str) -> Result<Vec<Entry>, IndexError> {
+    match sn.by_name.lookup(ns_name) {
+        .Some(i) => {
             let out: Vec<Entry> = Vec.with_capacity(sn.indexes[i].entries.len())
             for j in 0..sn.indexes[i].entries.len() {
                 out.push(sn.indexes[i].entries[j].clone_entry())
             }
-            return .Ok(move out)
+            .Ok(move out)
         }
+        .None => .Err(.Missing)
     }
-    .Err(.Missing)
 }
 
 pub fn Snapshot.lookup(sn: Snapshot, ns_name: str, key: light_cljs.sha256.Digest) -> Option<Entry> {
-    for i in 0..sn.indexes.len() {
-        if sn.indexes[i].ns_name == ns_name {
+    match sn.by_name.lookup(ns_name) {
+        .Some(i) => {
             let es = sn.indexes[i].entries
             for j in 0..es.len() {
                 if es[j].key == key {
                     return .Some(es[j].clone_entry())
                 }
             }
-            return .None
+            .None
         }
+        .None => .None
     }
-    .None
 }
 
 pub fn Store.snapshot_all(s: Store) -> Snapshot needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(s.indexes_dir()) catch {
-        std.sys.IoError { .. } => return Snapshot { indexes: [], reservation: light_cljs.generated_names.Reservation.empty() }
+        std.sys.IoError { .. } => return Snapshot { indexes: [], by_name: Map.new(), reservation: light_cljs.generated_names.Reservation.empty() }
     }
     let names: Vec<str> = []
     for i in 0..entries.len() {
@@ -866,6 +877,7 @@ pub fn Store.snapshot_all(s: Store) -> Snapshot needs { std.sys.Fs } {
     }
     names.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
     let indexes: Vec<Index> = []
+    let by_name: Map<str, u64> = Map.new()
     let all_gen: Vec<light_cljs.generated_names.GeneratedNames> = []
     for i in 0..names.len() {
         let p = join_path(s.indexes_dir(), names[i])
@@ -874,10 +886,78 @@ pub fn Store.snapshot_all(s: Store) -> Snapshot needs { std.sys.Fs } {
                 for j in 0..idx.entries.len() {
                     all_gen.push(idx.entries[j].names.clone_names())
                 }
+                by_name.insert(idx.ns_name.clone(), indexes.len())
                 indexes.push(move idx)
             }
         }
     }
     let reservation = light_cljs.generated_names.Reservation.of(all_gen.view_of())
-    Snapshot { indexes, reservation }
+    Snapshot { indexes, by_name, reservation }
+}
+
+pub fn Store.snapshot_all_with_slots(s: Store, slots: light_cljs.scheduler.Slots) -> Snapshot needs { std.sys.Fs, std.tasks.Tasks } {
+    if slots.count <= 1 {
+        return s.snapshot_all()
+    }
+    let idx_dir = s.indexes_dir()
+    let entries = std.sys.Fs.list(idx_dir) catch {
+        std.sys.IoError { .. } => return Snapshot { indexes: [], by_name: Map.new(), reservation: light_cljs.generated_names.Reservation.empty() }
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.starts_with(TEMP_PREFIX) && parse_hex(name).is_some() {
+            names.push(name.clone())
+        }
+    }
+    names.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    if names.len() < 8 {
+        let indexes: Vec<Index> = []
+        let by_name: Map<str, u64> = Map.new()
+        let all_gen: Vec<light_cljs.generated_names.GeneratedNames> = []
+        for i in 0..names.len() {
+            let p = join_path(idx_dir, names[i])
+            if read_index_file(p) is .Ok(idx) {
+                if light_cljs.sha256.hex(fast_sha256_str(idx.ns_name)) == names[i] {
+                    for j in 0..idx.entries.len() {
+                        all_gen.push(idx.entries[j].names.clone_names())
+                    }
+                    by_name.insert(idx.ns_name.clone(), indexes.len())
+                    indexes.push(move idx)
+                }
+            }
+        }
+        let reservation = light_cljs.generated_names.Reservation.of(all_gen.view_of())
+        return Snapshot { indexes, by_name, reservation }
+    }
+    let io_w = if slots.count > 8 { 8 } else { slots.count }
+    let parsed = std.tasks.for_n_bounded(names.len(), io_w) { i =>
+        let nm = names[i]
+        let p = join_path(idx_dir, nm)
+        let res: Option<Index> = match read_index_file(p) {
+            .Ok(idx) => {
+                if light_cljs.sha256.hex(fast_sha256_str(idx.ns_name)) == nm {
+                    .Some(move idx)
+                } else {
+                    .None
+                }
+            }
+            .Err(_) => .None
+        }
+        move res
+    }
+    let indexes: Vec<Index> = Vec.with_capacity(parsed.len())
+    let by_name: Map<str, u64> = Map.new()
+    let all_gen: Vec<light_cljs.generated_names.GeneratedNames> = []
+    for slot in mut parsed {
+        if std.mem.replace(mut slot, .None) is .Some(idx) {
+            for j in 0..idx.entries.len() {
+                all_gen.push(idx.entries[j].names.clone_names())
+            }
+            by_name.insert(idx.ns_name.clone(), indexes.len())
+            indexes.push(move idx)
+        }
+    }
+    let reservation = light_cljs.generated_names.Reservation.of(all_gen.view_of())
+    Snapshot { indexes, by_name, reservation }
 }

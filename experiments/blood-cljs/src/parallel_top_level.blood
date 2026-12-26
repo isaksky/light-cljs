@@ -13,8 +13,8 @@ namespace light_cljs.parallel_top_level
 // workers with incremental macro GSP deltas.
 
 pub const LOOKAHEAD: u64 = 256
-pub const MAX_BUFFERED: u64 = 48
-pub const NEAR_LOOKAHEAD: u64 = 48
+pub const MAX_BUFFERED: u64 = 64
+pub const NEAR_LOOKAHEAD: u64 = 64
 pub const MAX_RETRIES: u8 = 2
 
 @derive(Copy, Eq, Show)
@@ -166,6 +166,7 @@ pub linear struct TopLevelWorkItem {
     pub source_index: u64
     pub needs_engine: bool
     pub is_entry: bool
+    pub needs_gensym_scope: bool
     pub snap_index: u64
     pub snap_globals_len: u64
     pub eng_cursor: u64
@@ -202,6 +203,7 @@ pub fn TopLevelWorkItem.new(
         source_index
         needs_engine: flags.needs_engine
         is_entry: flags.is_entry
+        needs_gensym_scope: true
         snap_index
         snap_globals_len
         eng_cursor
@@ -295,7 +297,12 @@ pub fn ParallelTopLevel.indexed_len(p: ParallelTopLevel) -> u64 {
 
 pub fn ParallelTopLevel.admit_engine_workers(mut p: ParallelTopLevel, admitted: u64) {
     p.engine_workers = admitted
-    p.max_in_flight_engine = if admitted > 0 { admitted * 2 } else { 0 }
+    p.max_in_flight_engine = if admitted > 0 {
+        let cap = admitted * 2
+        if cap < 16 { 16 } else { cap }
+    } else {
+        0
+    }
 }
 
 pub fn ParallelTopLevel.max_dep_for(p: ParallelTopLevel, j: u64) -> u64 {
@@ -304,6 +311,10 @@ pub fn ParallelTopLevel.max_dep_for(p: ParallelTopLevel, j: u64) -> u64 {
 
 pub fn ParallelTopLevel.retry_count_for(p: ParallelTopLevel, j: u64) -> u8 {
     if j < p.retries.len() { p.retries[j] } else { 0 }
+}
+
+pub fn ParallelTopLevel.lookup_ns(p: ParallelTopLevel, name: str) -> Option<u64> {
+    p.ns_index.lookup(name)
 }
 
 pub fn ParallelTopLevel.has_ready_engine_candidate(
@@ -984,6 +995,7 @@ pub fn execute_plain_top_level_work(
         source_index: item_src_idx
         needs_engine: item_needs_engine
         is_entry: item_is_entry
+        needs_gensym_scope: _item_needs_gs
         snap_index: item_snap_index
         snap_globals_len: item_snap_globals_len
         eng_cursor: _item_eng_cursor
@@ -1050,6 +1062,7 @@ pub fn execute_plain_top_level_work_with_scratch(
         source_index: item_src_idx
         needs_engine: item_needs_engine
         is_entry: item_is_entry
+        needs_gensym_scope: _item_needs_gs
         snap_index: item_snap_index
         snap_globals_len: item_snap_globals_len
         eng_cursor: _item_eng_cursor
@@ -1126,6 +1139,7 @@ pub fn execute_engine_top_level_work_io(
         source_index: item_src_idx
         needs_engine: _item_needs_engine
         is_entry: item_is_entry
+        needs_gensym_scope: item_needs_gs
         snap_index: item_snap_index
         snap_globals_len: item_snap_globals_len
         eng_cursor: _item_eng_cursor
@@ -1139,7 +1153,7 @@ pub fn execute_engine_top_level_work_io(
     } = move item
     item_engine_snap.release()
     let inp = std.Box.take(mut item_input)
-    let (res, mh_back, bail, poison) = item_job.analyze_overlay_with_host_io(move inp, item_is_entry, move core_bindings, move mh)
+    let (res, mh_back, bail, poison) = item_job.analyze_overlay_with_host_io_gs(move inp, item_is_entry, move core_bindings, move mh, item_needs_gs)
     if bail {
         return (
             TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
@@ -1191,6 +1205,7 @@ pub fn execute_engine_top_level_work_io_with_scratch(
         source_index: item_src_idx
         needs_engine: _item_needs_engine
         is_entry: item_is_entry
+        needs_gensym_scope: item_needs_gs
         snap_index: item_snap_index
         snap_globals_len: item_snap_globals_len
         eng_cursor: _item_eng_cursor
@@ -1204,7 +1219,7 @@ pub fn execute_engine_top_level_work_io_with_scratch(
     } = move item
     item_engine_snap.release()
     let inp = std.Box.take(mut item_input)
-    let (res, mh_back, bail, poison) = item_job.analyze_overlay_with_host_io_scratch(move inp, item_is_entry, move core_bindings, move mh, mut ws)
+    let (res, mh_back, bail, poison) = item_job.analyze_overlay_with_host_io_scratch_gs(move inp, item_is_entry, move core_bindings, move mh, mut ws, item_needs_gs)
     if bail {
         return (
             TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
