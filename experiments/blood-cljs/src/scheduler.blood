@@ -51,6 +51,19 @@ pub fn par_chunk_size(slots: Slots, len: u64, min_chunk: u64) -> u64 {
     if by_slots > mc { by_slots } else { mc }
 }
 
+/// Chunk size targeting `slots.count` (1x, not 2x) tasks for uniform linear passes.
+@inline
+@overflow(wrap)
+pub fn uniform_chunk_size(slots: Slots, len: u64, min_chunk: u64) -> u64 {
+    if len == 0 {
+        return 1
+    }
+    let mc = if min_chunk == 0 { 1 } else { min_chunk }
+    let target_slices = if slots.count <= 1 { 1 } else { slots.count }
+    let by_slots = (len + target_slices - 1) / target_slices
+    if by_slots > mc { by_slots } else { mc }
+}
+
 pub fn map_indexed<T: std.Shareable, U: std.Portable>(
     items: [T]
     slots: Slots

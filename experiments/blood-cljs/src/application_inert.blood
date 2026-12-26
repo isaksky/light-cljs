@@ -188,13 +188,20 @@ pub fn flatten(
     result: bool
     mut out: Vec<(light_cljs.ir.ExprId, bool)>
 ) {
-    match prog.exprs[id.index].kind {
-        .Do(items) => {
-            for i in 0..items.len() {
-                flatten(prog, items[i], result && (i + 1 == items.len()), mut out)
+    let stack: Vec<(light_cljs.ir.ExprId, bool)> = [(id, result)]
+    while stack.len() > 0 {
+        let (cur, res) = stack.pop() catch { std.NotFound { .. } => break }
+        match prog.exprs[cur.index].kind {
+            .Do(items) => {
+                let n = items.len()
+                let i = n
+                while i > 0 {
+                    i -= 1
+                    stack.push((items[i], res && (i + 1 == n)))
+                }
             }
+            _ => out.push((cur, res))
         }
-        _ => out.push((id, result))
     }
 }
 
@@ -627,6 +634,113 @@ pub fn Inert.new(
         functions.push(fn_info)
         constructors.push(ctor_info)
     }
+    Inert {
+        advanced: true
+        core_calls: facts.core_protocols_intact()
+        equiv_by_name: facts.equiv_by_name()
+        replaced
+        constructors
+        sole_defs
+        functions
+        scalar_globals
+        locals: []
+        active_fns: []
+        call_steps_left: MAX_INERT_CALL_STEPS
+        position: 0
+        changeable: false
+    }
+}
+
+pub fn Inert.new_with_slots(
+    prog: light_cljs.ir.Program
+    has_facts: bool
+    facts: light_cljs.program_facts.ProgramFacts
+    slots: light_cljs.scheduler.Slots
+) -> Inert needs { std.tasks.Tasks } {
+    if !has_facts || slots.count <= 1 || prog.globals.len() < 1024 {
+        return Inert.new(prog, has_facts, facts)
+    }
+    let op_count = light_cljs.core_fn_id.all_count()
+    let replaced: Vec<bool> = Vec.with_capacity(op_count)
+    for row in 0..op_count {
+        let rep = match light_cljs.core_fn_id.CoreFnId.from_row(row) {
+            .Some(core) => facts.replaced(core)
+            .None => false
+        }
+        replaced.push(rep)
+    }
+    let g_len = prog.globals.len()
+    let num_s = light_cljs.scheduler.slice_count(slots, g_len, 256, slots.count)
+    let chunk = (g_len + num_s - 1) / num_s
+    let actual = (g_len + chunk - 1) / chunk
+    let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > g_len { en = g_len }
+        let len = en - st
+        let p_sd: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(len)
+        let p_fn: Vec<Option<(u64, light_cljs.ir.ExprId)>> = Vec.with_capacity(len)
+        let p_ct: Vec<Option<Constructor>> = Vec.with_capacity(len)
+        for g in st..en {
+            let gid = light_cljs.ir.GlobalId { index: g }
+            let def_kind = facts.definition(gid)
+            let sd: Option<light_cljs.ir.ExprId> = .None
+            let fn_info: Option<(u64, light_cljs.ir.ExprId)> = .None
+            let ctor_info: Option<Constructor> = .None
+            match def_kind {
+                .Def(definition) => {
+                    if !prog.globals[g].name.contains(".") && !dynamic(prog, gid) {
+                        sd = .Some(definition)
+                        if prog.exprs[definition.index].kind is .Def { init: .Some(init_id), .. } {
+                            let unwrapped = light_cljs.ir.unwrap_do(prog, init_id)
+                            if prog.exprs[unwrapped.index].kind is .Fn { .. } {
+                                if facts.top_position(definition) is .Some(pos) {
+                                    fn_info = .Some((pos, unwrapped))
+                                }
+                            }
+                        }
+                    }
+                }
+                .TypeConstructor { definition, record, .. } => {
+                    if facts.top_position(definition) is .Some(pos) {
+                        ctor_info = .Some(Constructor {
+                            position: pos
+                            factory: false
+                            instance: if record { light_cljs.core_operations.RECORD } else { light_cljs.core_operations.OBJECT }
+                        })
+                    }
+                }
+                .TypeFactory { definition, record, .. } => {
+                    if facts.top_position(definition) is .Some(pos) {
+                        ctor_info = .Some(Constructor {
+                            position: pos
+                            factory: true
+                            instance: if record { light_cljs.core_operations.RECORD } else { light_cljs.core_operations.OBJECT }
+                        })
+                    }
+                }
+                _ => ()
+            }
+            p_sd.push(sd)
+            p_fn.push(fn_info)
+            p_ct.push(ctor_info)
+        }
+        (move p_sd, move p_fn, move p_ct)
+    }
+    let constructors: Vec<Option<Constructor>> = Vec.with_capacity(g_len)
+    let sole_defs: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
+    let functions: Vec<Option<(u64, light_cljs.ir.ExprId)>> = Vec.with_capacity(g_len)
+    for pi in 0..parts.len() {
+        let p_sd = parts[pi].0
+        let p_fn = parts[pi].1
+        let p_ct = parts[pi].2
+        for i in 0..p_sd.len() {
+            sole_defs.push(p_sd[i])
+            functions.push(p_fn[i])
+            constructors.push(p_ct[i])
+        }
+    }
+    let scalar_globals: Vec<Option<(u64, Shape, bool)>> = std.Vec.filled(g_len, .None)
     Inert {
         advanced: true
         core_calls: facts.core_protocols_intact()

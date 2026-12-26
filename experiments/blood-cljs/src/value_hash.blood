@@ -661,15 +661,14 @@ priv fn merge_items(ch: ConstantHashes, keys: [ConstantPart], values: [ConstantP
         let .Ok(sk_opt) = scalar_key_of(ch, key) else {
             return .None
         }
-        let matched = false
         let is_coll = false
         match sk_opt {
             .Some(sk) => {
                 if scalars.get_view(sk) is .Some(idx) {
                     let s = same_parts(ch, kept[idx].key, key)
                     if s == .Equal {
-                        kept[idx].value = val.clone()
-                        matched = true
+                        kept[idx].value = move val
+                        continue
                     } else if s == .Unknown {
                         return .None
                     }
@@ -679,26 +678,26 @@ priv fn merge_items(ch: ConstantHashes, keys: [ConstantPart], values: [ConstantP
             }
             .None => {
                 is_coll = true
-                for c in 0..collections.len() {
+                let hit_idx: Option<u64> = for c in 0..collections.len() {
                     let idx = collections[c]
                     let s = same_parts(ch, kept[idx].key, key)
                     if s == .Equal {
-                        kept[idx].value = val.clone()
-                        matched = true
-                        break
+                        break .Some(idx)
                     }
                     if s == .Unknown {
                         return .None
                     }
+                } else { .None }
+                if hit_idx is .Some(idx) {
+                    kept[idx].value = move val
+                    continue
                 }
             }
         }
-        if !matched {
-            if is_coll {
-                collections.push(kept.len())
-            }
-            kept.push(KeptPair { key, value: val })
+        if is_coll {
+            collections.push(kept.len())
         }
+        kept.push(KeptPair { key, value: val })
     }
     .Some(kept)
 }
@@ -757,7 +756,7 @@ pub fn ConstantHashes.composite_hash(ch: ConstantHashes, constructor: Composite,
             let es: Vec<MapHashEntry> = Vec.with_capacity(kept.len())
             for i in 0..kept.len() {
                 let .Some(kh) = ch.part(kept[i].key) else { return .None }
-                let .Some(vp) = kept[i].value.clone() else { return .None }
+                let .Some(vp) = kept[i].value else { return .None }
                 let .Some(vh) = ch.part(vp) else { return .None }
                 es.push(MapHashEntry { key: kh, value: vh })
             }

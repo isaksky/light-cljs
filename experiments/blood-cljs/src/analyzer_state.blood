@@ -1644,6 +1644,8 @@ priv fn an_own_string(mut a: Analyzer, move units: Vec<u16>) -> light_cljs.ir.St
 }
 
 priv fn an_lookup(a: Analyzer, name: str) -> Option<light_cljs.ir.LocalId> {
+    let base = a.base_locals
+    let locals = a.program.locals.view_of()
     let si = a.scopes.len()
     while si > 0 {
         si -= 1
@@ -1652,7 +1654,7 @@ priv fn an_lookup(a: Analyzer, name: str) -> Option<light_cljs.ir.LocalId> {
         while li > 0 {
             li -= 1
             let lid = scope[li]
-            if lid.index >= a.base_locals && a.program.locals[lid.index - a.base_locals].name == name {
+            if lid.index >= base && locals[lid.index - base].name == name {
                 return .Some(lid)
             }
         }
@@ -3393,8 +3395,7 @@ priv fn an_import_form_at_scratch(
     id
 }
 
-priv fn an_ir_kw(mut a: Analyzer, ns: Option<str>, name: str) -> light_cljs.ir.ExprId {
-    let raw_len = 1 + name.len() + match ns { .Some(s) => s.len() + 1, .None => 0 }
+priv fn an_ir_kw_at(mut a: Analyzer, ns: Option<str>, name: str, sp: light_cljs.tokenizer.Span) -> light_cljs.ir.ExprId {
     let ns_u16: Option<Vec<u16>> = match ns {
         .Some(s) => .Some(light_cljs.compiler_data.utf8_to_utf16(s))
         .None => .None
@@ -3404,26 +3405,39 @@ priv fn an_ir_kw(mut a: Analyzer, ns: Option<str>, name: str) -> light_cljs.ir.E
         ns: move ns_u16,
         name: light_cljs.compiler_data.utf8_to_utf16(name)
     })
-    an_push(mut a, .Keyword(nid), light_cljs.tokenizer.Span { start: 0, end: raw_len }, .Value)
+    an_push(mut a, .Keyword(nid), sp, .Value)
+}
+
+priv fn an_ir_kw(mut a: Analyzer, ns: Option<str>, name: str) -> light_cljs.ir.ExprId {
+    let raw_len = 1 + name.len() + match ns { .Some(s) => s.len() + 1, .None => 0 }
+    an_ir_kw_at(mut a, ns, name, light_cljs.tokenizer.Span { start: 0, end: raw_len })
+}
+
+priv fn an_ir_sym_at(mut a: Analyzer, ns: Option<str>, name: str, sp: light_cljs.tokenizer.Span) -> light_cljs.ir.ExprId {
+    let ns_u16: Option<Vec<u16>> = match ns {
+        .Some(s) => .Some(light_cljs.compiler_data.utf8_to_utf16(s))
+        .None => .None
+    }
+    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+    a.program.named_literals.push(light_cljs.ir.NamedLiteral {
+        ns: move ns_u16,
+        name: light_cljs.compiler_data.utf8_to_utf16(name)
+    })
+    an_push(mut a, .Symbol(nid), sp, .Value)
 }
 
 priv fn an_ir_sym(mut a: Analyzer, ns: Option<str>, name: str) -> light_cljs.ir.ExprId {
     let raw_len = name.len() + match ns { .Some(s) => s.len() + 1, .None => 0 }
-    let ns_u16: Option<Vec<u16>> = match ns {
-        .Some(s) => .Some(light_cljs.compiler_data.utf8_to_utf16(s))
-        .None => .None
-    }
-    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
-    a.program.named_literals.push(light_cljs.ir.NamedLiteral {
-        ns: move ns_u16,
-        name: light_cljs.compiler_data.utf8_to_utf16(name)
-    })
-    an_push(mut a, .Symbol(nid), light_cljs.tokenizer.Span { start: 0, end: raw_len }, .Value)
+    an_ir_sym_at(mut a, ns, name, light_cljs.tokenizer.Span { start: 0, end: raw_len })
+}
+
+priv fn an_ir_bool_at(mut a: Analyzer, v: bool, sp: light_cljs.tokenizer.Span) -> light_cljs.ir.ExprId {
+    an_push(mut a, .Bool(v), sp, .Value)
 }
 
 priv fn an_ir_bool(mut a: Analyzer, v: bool) -> light_cljs.ir.ExprId {
     let slen: u64 = if v { 4 } else { 5 }
-    an_push(mut a, .Bool(v), light_cljs.tokenizer.Span { start: 0, end: slen }, .Value)
+    an_ir_bool_at(mut a, v, light_cljs.tokenizer.Span { start: 0, end: slen })
 }
 
 priv fn an_ir_nil(mut a: Analyzer) -> light_cljs.ir.ExprId {

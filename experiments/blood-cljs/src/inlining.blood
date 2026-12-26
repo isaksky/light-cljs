@@ -27,6 +27,7 @@ priv struct Body {
 
 priv struct CachedBody {
     version: u32
+    shared_ver: u32
     body: Option<Body>
 }
 
@@ -72,30 +73,32 @@ priv fn call_is_multi_parent(c: DirectCallInfo) -> bool {
 priv struct InlineScan {
     reached: light_cljs.bitset.BitSet
     direct_calls: Vec<DirectCallInfo>
-    fn_owners: Vec<u32>
-    def_positions: Vec<u32>
+    fn_owners: Map<u32, u32>
+    def_positions: Map<u32, u32>
     fact_sites: light_cljs.bitset.BitSet
+    in_shared_subtree: light_cljs.bitset.BitSet
     has_shared: bool
 }
 
 priv struct InlineScanRange {
-    reached: light_cljs.bitset.BitSet
+    reached: light_cljs.bitset.PagedBitSet
     direct_calls: Vec<DirectCallInfo>
     fn_owner_pairs: Vec<(u32, u32)>
     def_pos_pairs: Vec<(u32, u32)>
-    fact_sites: light_cljs.bitset.BitSet
+    fact_site_hits: Vec<u32>
+    multi_seeds: Vec<u32>
     has_shared: bool
 }
 
-priv fn record_assign_site(
+priv fn record_assign_site_hit(
     prog: light_cljs.ir.Program,
     target: light_cljs.ir.ExprId,
-    mut fact_sites: light_cljs.bitset.BitSet
+    mut fact_site_hits: Vec<u32>
 ) {
-    let _ = fact_sites.set(target.index)
+    fact_site_hits.push(target.index.to_u32())
     match prog.exprs[target.index].kind {
         .Property { receiver, .. } | .JsIndex { receiver, .. } => {
-            let _ = fact_sites.set(receiver.index)
+            fact_site_hits.push(receiver.index.to_u32())
         }
         _ => ()
     }
@@ -153,29 +156,23 @@ priv fn scan_inline_range(
     start: u64,
     end: u64
 ) -> InlineScanRange {
-    let count = prog.exprs.len()
-    let visited = light_cljs.bitset.BitSet.new(count)
-    let pushed = light_cljs.bitset.BitSet.new(count)
-    let multi_parents = light_cljs.bitset.BitSet.new(count)
-    let fact_sites = light_cljs.bitset.BitSet.new(count)
+    let visited = light_cljs.bitset.PagedBitSet.new(prog.exprs.len())
+    let fact_site_hits: Vec<u32> = []
     let direct_calls: Vec<DirectCallInfo> = []
     let fn_owner_pairs: Vec<(u32, u32)> = []
     let def_pos_pairs: Vec<(u32, u32)> = []
     let roles: Vec<(light_cljs.ir.ExprId, bool)> = []
     let children_buf: Vec<light_cljs.ir.ExprId> = []
     let pending: Vec<(light_cljs.ir.ExprId, bool, bool, u32)> = []
+    let multi_seeds: Vec<u32> = []
     let has_shared = false
-    let any_multi = false
 
     for index in start..end {
         let form = top[index]
-        if visited.contains(form.index) {
+        if visited.set(form.index) {
             has_shared = true
+            multi_seeds.push(form.index.to_u32())
             continue
-        }
-        if pushed.set(form.index) {
-            let _ = multi_parents.set(form.index)
-            any_multi = true
         }
         pending.push((form, false, true, NO_OWNER))
         while pending.len() > 0 {
@@ -191,27 +188,23 @@ priv fn scan_inline_range(
                 }
                 continue
             }
-            if visited.set(id.index) {
-                has_shared = true
-                continue
-            }
             let kind = prog.exprs[id.index].kind
             match kind {
                 .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
                 | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments
                 | .LoadableType | .DefProtocol { .. } => continue
-                .SetGlobal { target, .. } => record_assign_site(prog, target, mut fact_sites)
+                .SetGlobal { target, .. } => record_assign_site_hit(prog, target, mut fact_site_hits)
                 .Binding { bindings, .. } => {
                     for bi in 0..bindings.len() {
-                        record_assign_site(prog, bindings[bi].first, mut fact_sites)
+                        record_assign_site_hit(prog, bindings[bi].first, mut fact_site_hits)
                     }
                 }
                 .JsTemplate { args, .. } => {
                     for ai in 0..args.len() {
-                        record_assign_site(prog, args[ai], mut fact_sites)
+                        record_assign_site_hit(prog, args[ai], mut fact_site_hits)
                     }
                 }
-                .ExtendType { target, .. } => { let _ = fact_sites.set(target.index) }
+                .ExtendType { target, .. } => fact_site_hits.push(target.index.to_u32())
                 .Def { .. } => { def_pos_pairs.push((id.index.to_u32(), index.to_u32())) }
                 .Fn { .. } => { fn_owner_pairs.push((id.index.to_u32(), cur_owner)) }
                 .Call { .. } => {
@@ -228,22 +221,21 @@ priv fn scan_inline_range(
             while ri > 0 {
                 ri -= 1
                 let (child, role) = roles[ri]
-                if pushed.set(child.index) {
-                    let _ = multi_parents.set(child.index)
-                    any_multi = true
+                if visited.set(child.index) {
                     has_shared = true
-                }
-                if !visited.contains(child.index) {
+                    multi_seeds.push(child.index.to_u32())
+                } else {
                     pending.push((child, false, role, inner))
                 }
             }
         }
     }
 
-    if any_multi {
-        has_shared = true
+    if !multi_seeds.is_empty() {
+        let multi_set: Set<u32> = Set.with_capacity(multi_seeds.len())
+        for mi in 0..multi_seeds.len() { let _ = multi_set.insert(multi_seeds[mi]) }
         for ci in mut direct_calls {
-            if multi_parents.contains(ci.id.to_u64()) {
+            if multi_set.contains(ci.id) {
                 ci.flags = ci.flags | FLAG_MULTI_PARENT
             }
         }
@@ -254,9 +246,28 @@ priv fn scan_inline_range(
         direct_calls: move direct_calls,
         fn_owner_pairs: move fn_owner_pairs,
         def_pos_pairs: move def_pos_pairs,
-        fact_sites: move fact_sites,
+        fact_site_hits: move fact_site_hits,
+        multi_seeds: move multi_seeds,
         has_shared
     }
+}
+
+priv fn mark_shared_subtrees(
+    prog: light_cljs.ir.Program,
+    seeds: [u32],
+    count: u64
+) -> light_cljs.bitset.BitSet {
+    if seeds.is_empty() { return light_cljs.bitset.BitSet { words: [], len: 0 } }
+    let shared = light_cljs.bitset.BitSet.new(count)
+    let pending: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(seeds.len() + 32)
+    for si in 0..seeds.len() {
+        let idx = seeds[si].to_u64()
+        if !shared.set(idx) {
+            pending.push(light_cljs.ir.ExprId { index: idx })
+        }
+    }
+    light_cljs.program_fragment.mark_reachable_from_pending(prog, mut shared, mut pending)
+    shared
 }
 
 @overflow(wrap)
@@ -267,22 +278,30 @@ priv fn scan_inline_serial(
 ) -> InlineScan {
     let count = prog.exprs.len()
     let sl = scan_inline_range(prog, shapes, top, 0, top.len())
-    let fn_owners = std.Vec.filled(count, NO_OWNER)
-    let def_positions = std.Vec.filled(count, light_cljs.folding.NOWHERE)
+    let fn_owners: Map<u32, u32> = Map.with_capacity(sl.fn_owner_pairs.len() + 16)
+    let def_positions: Map<u32, u32> = Map.with_capacity(sl.def_pos_pairs.len() + 16)
     for fi in 0..sl.fn_owner_pairs.len() {
         let (k, v) = sl.fn_owner_pairs[fi]
-        fn_owners[k.to_u64()] = v
+        fn_owners.insert(k, v)
     }
     for di in 0..sl.def_pos_pairs.len() {
         let (k, v) = sl.def_pos_pairs[di]
-        def_positions[k.to_u64()] = v
+        def_positions.insert(k, v)
     }
+    let reached = light_cljs.bitset.BitSet.new(count)
+    light_cljs.bitset.union_paged_bitsets(mut reached, [sl.reached])
+    let fact_sites = light_cljs.bitset.BitSet.new(count)
+    for hi in 0..sl.fact_site_hits.len() {
+        let _ = fact_sites.set(sl.fact_site_hits[hi].to_u64())
+    }
+    let in_shared_subtree = mark_shared_subtrees(prog, sl.multi_seeds.view_of(), count)
     InlineScan {
-        reached: move sl.reached,
+        reached: move reached,
         direct_calls: move sl.direct_calls,
         fn_owners: move fn_owners,
         def_positions: move def_positions,
-        fact_sites: move sl.fact_sites,
+        fact_sites: move fact_sites,
+        in_shared_subtree: move in_shared_subtree,
         has_shared: sl.has_shared
     }
 }
@@ -298,7 +317,7 @@ priv fn scan_inline_with_slots(
     if slots.count <= 1 || count < 4096 || top.len() < 64 {
         return scan_inline_serial(prog, shapes, top)
     }
-    let num_slices = light_cljs.scheduler.slice_count(slots, top.len(), 32, 16)
+    let num_slices = light_cljs.scheduler.slice_count(slots, top.len(), 32, slots.count)
     let chunk = (top.len() + num_slices - 1) / num_slices
     let actual = (top.len() + chunk - 1) / chunk
     let slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -307,20 +326,26 @@ priv fn scan_inline_with_slots(
         if en > top.len() { en = top.len() }
         scan_inline_range(prog, shapes, top, st, en)
     }
-    let reach_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(slices.len())
+    let reach_parts: Vec<light_cljs.bitset.PagedBitSet> = Vec.with_capacity(slices.len())
     for sl_elem in mut slices {
-        reach_parts.push(std.mem.replace(mut sl_elem.reached, light_cljs.bitset.BitSet { words: [], len: 0 }))
+        reach_parts.push(std.mem.replace(mut sl_elem.reached, light_cljs.bitset.PagedBitSet.empty()))
     }
     let global_reached = light_cljs.bitset.BitSet.new(count)
-    let overlaps = light_cljs.bitset.check_disjoint_and_union_with_slots(mut global_reached, reach_parts.view_of(), slots)
-    light_cljs.bitset.drop_bitsets_with_slots(mut reach_parts, slots)
+    let overlaps = light_cljs.bitset.check_disjoint_and_union_paged(mut global_reached, reach_parts.view_of())
     if overlaps {
         return scan_inline_serial(prog, shapes, top)
     }
+    let total_fn_owners: u64 = 0
+    let total_defs: u64 = 0
+    for sidx in 0..slices.len() {
+        total_fn_owners += slices[sidx].fn_owner_pairs.len()
+        total_defs += slices[sidx].def_pos_pairs.len()
+    }
     let direct_calls: Vec<DirectCallInfo> = []
-    let fn_owners = std.Vec.filled(count, NO_OWNER)
-    let def_positions = std.Vec.filled(count, light_cljs.folding.NOWHERE)
-    let fact_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(slices.len())
+    let fn_owners: Map<u32, u32> = Map.with_capacity(total_fn_owners + 16)
+    let def_positions: Map<u32, u32> = Map.with_capacity(total_defs + 16)
+    let fact_sites = light_cljs.bitset.BitSet.new(count)
+    let all_multi_seeds: Vec<u32> = []
     let has_shared = false
     for sl in mut slices {
         if sl.has_shared { has_shared = true }
@@ -329,23 +354,27 @@ priv fn scan_inline_with_slots(
         }
         for fi in 0..sl.fn_owner_pairs.len() {
             let (fk, v) = sl.fn_owner_pairs[fi]
-            fn_owners[fk.to_u64()] = v
+            fn_owners.insert(fk, v)
         }
         for di in 0..sl.def_pos_pairs.len() {
             let (dk, v) = sl.def_pos_pairs[di]
-            def_positions[dk.to_u64()] = v
+            def_positions.insert(dk, v)
         }
-        fact_parts.push(std.mem.replace(mut sl.fact_sites, light_cljs.bitset.BitSet { words: [], len: 0 }))
+        for mi in 0..sl.multi_seeds.len() {
+            all_multi_seeds.push(sl.multi_seeds[mi])
+        }
+        for hi in 0..sl.fact_site_hits.len() {
+            let _ = fact_sites.set(sl.fact_site_hits[hi].to_u64())
+        }
     }
-    let fact_sites = light_cljs.bitset.BitSet.new(count)
-    light_cljs.bitset.union_bitsets_with_slots(mut fact_sites, fact_parts.view_of(), slots)
-    light_cljs.bitset.drop_bitsets_with_slots(mut fact_parts, slots)
+    let in_shared_subtree = mark_shared_subtrees(prog, all_multi_seeds.view_of(), count)
     InlineScan {
         reached: move global_reached,
         direct_calls: move direct_calls,
         fn_owners: move fn_owners,
         def_positions: move def_positions,
         fact_sites: move fact_sites,
+        in_shared_subtree: move in_shared_subtree,
         has_shared
     }
 }
@@ -935,7 +964,7 @@ priv fn inline_pre_measure_with_slots(
     top: [light_cljs.ir.ExprId],
     scan: InlineScan,
     definitions: [Option<light_cljs.ir.ExprId>],
-    sites: [u32],
+    sites: Map<u32, u32>,
     slots: light_cljs.scheduler.Slots
 ) -> Map<u64, CachedBody> needs { std.tasks.Tasks } {
     let measured_bodies: Map<u64, CachedBody> = Map.new()
@@ -957,7 +986,7 @@ priv fn inline_pre_measure_with_slots(
             let .Global(global) = prog.exprs[callee.index].kind else { continue }
             if prog.globals[global.index].boolean_tag { continue }
             let .Some(definition) = definitions[global.index] else { continue }
-            let defined = scan.def_positions[definition.index]
+            let defined = scan.def_positions.get_cloned(definition.index.to_u32()) ?? light_cljs.folding.NOWHERE
             if defined.to_u64() >= top.len()
                 || top[defined.to_u64()].index != definition.index
                 || call_info.top_index == light_cljs.folding.NOWHERE
@@ -971,7 +1000,7 @@ priv fn inline_pre_measure_with_slots(
                 let target_fn = direct.function.index.to_u32()
                 while func != NO_OWNER {
                     if func == target_fn { inside = true; break }
-                    func = scan.fn_owners[func.to_u64()]
+                    func = scan.fn_owners.get_cloned(func) ?? NO_OWNER
                 }
                 if !inside { continue }
             }
@@ -988,7 +1017,7 @@ priv fn inline_pre_measure_with_slots(
             }
             let closed = shapes.closed(global)
             let func32 = direct.function.index.to_u32()
-            let call_count = sites[direct.function.index].to_u64()
+            let call_count = (sites.get_cloned(func32) ?? 0).to_u64()
             let single = closed && call_count == 1
             let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
             let key: u64 = (func32.to_u64() << 32) | direct.method
@@ -1014,7 +1043,7 @@ priv fn inline_pre_measure_with_slots(
     }
     if unique_bodies.len() >= 16 {
         let ub_len = unique_bodies.len()
-        let ub_s = light_cljs.scheduler.slice_count(slots, ub_len, 4, 16)
+        let ub_s = light_cljs.scheduler.slice_count(slots, ub_len, 4, slots.count)
         let ub_chunk = (ub_len + ub_s - 1) / ub_s
         let ub_actual = (ub_len + ub_chunk - 1) / ub_chunk
         let m_parts = std.tasks.for_n_bounded(ub_actual, slots.count) { sidx =>
@@ -1033,7 +1062,7 @@ priv fn inline_pre_measure_with_slots(
         for mp in mut m_parts {
             let items = std.mem.replace(mut mp, [])
             for pair in move items {
-                measured_bodies.insert(pair.0, CachedBody { version: 0, body: move pair.1 })
+                measured_bodies.insert(pair.0, CachedBody { version: 0, shared_ver: 0, body: move pair.1 })
             }
         }
         if slots.count > 1 && m_parts.len() >= 4 {
@@ -1071,24 +1100,28 @@ pub fn inline_with_facts_checked_with_slots(
         }
     }
 
-    let sites = std.Vec.filled(count, 0u32)
-    let fn_versions = std.Vec.filled(count, 0u32)
+    let sites: Map<u32, u32> = Map.with_capacity(scan.direct_calls.len() / 2 + 16)
+    let fn_versions: Map<u32, u32> = Map.new()
     for i in 0..scan.direct_calls.len() {
         let cid = light_cljs.ir.ExprId { index: scan.direct_calls[i].id.to_u64() }
         if shapes.call(cid) is .Some(direct) {
-            sites[direct.function.index] += 1
+            let fk = direct.function.index.to_u32()
+            let prev = sites.get_cloned(fk) ?? 0
+            sites.insert(fk, prev + 1)
         }
     }
 
     // Pre-filter eligible call sites and measure unique candidate bodies in parallel.
-    let measured_bodies: Map<u64, CachedBody> = if slots.count > 1 && !scan.has_shared && count >= 4096 && scan.direct_calls.len() >= 64 {
-        inline_pre_measure_with_slots(prog, shapes, facts, ops, top.view_of(), scan, definitions.view_of(), sites.view_of(), slots)
+    // Valid even when `scan.has_shared` is true because `prog` is immutable prior to the rewrite loop.
+    let measured_bodies: Map<u64, CachedBody> = if slots.count > 1 && count >= 4096 && scan.direct_calls.len() >= 64 {
+        inline_pre_measure_with_slots(prog, shapes, facts, ops, top.view_of(), scan, definitions.view_of(), sites, slots)
     } else {
         Map.new()
     }
 
     let inlined: u64 = 0
     let invalidated_facts = false
+    let shared_ver: u32 = 0
     let measure_pending: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(16)
     let measure_children: Vec<light_cljs.ir.ExprId> = []
 
@@ -1112,7 +1145,7 @@ pub fn inline_with_facts_checked_with_slots(
         let .Some(global) = global_opt else { continue }
         if prog.globals[global.index].boolean_tag { continue }
         let .Some(definition) = definitions[global.index] else { continue }
-        let defined = scan.def_positions[definition.index]
+        let defined = scan.def_positions.get_cloned(definition.index.to_u32()) ?? light_cljs.folding.NOWHERE
         if defined.to_u64() >= top.len()
             || top[defined.to_u64()].index != definition.index
             || call_info.top_index == light_cljs.folding.NOWHERE
@@ -1129,7 +1162,7 @@ pub fn inline_with_facts_checked_with_slots(
                     inside = true
                     break
                 }
-                func = scan.fn_owners[func.to_u64()]
+                func = scan.fn_owners.get_cloned(func) ?? NO_OWNER
             }
             if !inside { continue }
         }
@@ -1165,18 +1198,18 @@ pub fn inline_with_facts_checked_with_slots(
 
         let closed = shapes.closed(global)
         let func32 = direct.function.index.to_u32()
-        let call_count = sites[direct.function.index].to_u64()
+        let call_count = (sites.get_cloned(func32) ?? 0).to_u64()
         let single = closed && call_count == 1
         let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
 
         let key: u64 = (func32.to_u64() << 32) | direct.method
-        let cur_ver = fn_versions[direct.function.index]
-        let body_opt: Option<Body> = if scan.has_shared {
-            measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
-        } else if single {
-            match measured_bodies.remove(key) {
+        let cur_ver = fn_versions.get_cloned(func32) ?? 0
+        let accepted_inline = false
+        let inlined_nodes: u64 = 0
+        if single {
+            let sbody = match measured_bodies.remove(key) {
                 .Some(cb) => {
-                    if cb.version == cur_ver {
+                    if cb.version == cur_ver && cb.shared_ver == shared_ver {
                         move cb.body
                     } else {
                         measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
@@ -1184,151 +1217,47 @@ pub fn inline_with_facts_checked_with_slots(
                 }
                 .None => measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
             }
+            if sbody is .Some(body) {
+                inlined_nodes = body.nodes
+                accepted_inline = try_inline_with_body(
+                    mut prog, mut built, fenced, call_id, call_info, args.view_of(),
+                    m_params.view_of(), m_rest, m_body, fixed, single, closed, call_count, growth, body
+                )
+            }
         } else {
             let hit = false
-            let cached_res: Option<Body> = .None
             if measured_bodies.get_view(key) is .Some(cb) {
-                if cb.version == cur_ver {
+                if cb.version == cur_ver && cb.shared_ver == shared_ver {
                     hit = true
-                    cached_res = cb.body.clone()
                 }
             }
-            if hit {
-                move cached_res
-            } else {
+            if !hit {
                 let fresh_body = measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
-                let stored = fresh_body.clone()
-                measured_bodies.insert(key, CachedBody { version: cur_ver, body: move stored })
-                move fresh_body
+                measured_bodies.insert(key, CachedBody { version: cur_ver, shared_ver, body: move fresh_body })
             }
-        }
-        let .Some(body) = body_opt else { continue }
-        if !single {
-            let site_opt: Option<u64> = if closed { .Some(call_count) } else { .None }
-            if !body.pure || growth < body.nodes || !lowers_cost(body.nodes, args.len(), fixed, site_opt) {
-                continue
-            }
-        }
-        if body.binds && !call_is_block(call_info) {
-            continue
-        }
-
-        let uses: Vec<Use> = Vec.with_capacity(args.len())
-        for index in 0..args.len() {
-            let arg = args[index]
-            let ak = prog.exprs[arg.index].kind
-            let reads: u64 = if index < m_params.len() {
-                count_reads(body.reads, m_params[index].index.to_u32())
-            } else {
-                0
-            }
-            if reads > 0 && trivial(prog, ak) && !builds(prog, built, arg) {
-                uses.push(.Value)
-            } else if reads == 0 && light_cljs.folding_eval.effect_free(prog, ak) {
-                uses.push(.Dropped)
-            } else if reads == 1 && stable(prog, ak) {
-                uses.push(.Moved)
-            } else {
-                uses.push(.Bound)
-            }
-        }
-
-        let bound_count: u64 = 0
-        let bound_idx: u64 = 0
-        for ui in 0..uses.len() {
-            if uses[ui] == .Bound {
-                bound_count += 1
-                bound_idx = ui
-            }
-        }
-        if bound_count == 1 && bound_idx < m_params.len() {
-            let param = m_params[bound_idx]
-            let arg = args[bound_idx]
-            if !light_cljs.folding_eval.scoped(prog, arg)
-                && !light_cljs.ir.expr_awaits(prog, arg)
-                && count_reads(body.reads, param.index.to_u32()) == 1
-                && first_read(prog, m_body, param) == .Found
-            {
-                uses[bound_idx] = .Moved
-            }
-        }
-
-        let any_bound = for ui in 0..uses.len() {
-            if uses[ui] == .Bound {
-                break true
-            }
-        } else {
-            false
-        }
-        if any_bound && !call_is_block(call_info) {
-            continue
-        }
-
-        let saved_exprs = prog.exprs.len()
-        let saved_locals = prog.locals.len()
-        let parameters: Vec<(light_cljs.ir.LocalId, Parameter)> = Vec.with_capacity(args.len() + 1)
-        let bindings: Vec<light_cljs.ir.LocalInit> = []
-        for index in 0..args.len() {
-            let arg = args[index]
-            let u = uses[index]
-            let read: Parameter = match u {
-                .Value => .Value(arg)
-                .Moved => .Moved(arg)
-                .Dropped => .Unread
-                .Bound => {
-                    let like = if index < m_params.len() {
-                        m_params[index]
-                    } else {
-                        match m_rest {
-                            .Some(r) => r
-                            .None => break
-                        }
-                    }
-                    let loc = fresh(mut prog, like)
-                    bindings.push(light_cljs.ir.LocalInit { local: loc, init: arg })
-                    .Local(loc)
+            if measured_bodies.get_view(key) is .Some(cbv) {
+                if cbv.body is .Some(body) {
+                    inlined_nodes = body.nodes
+                    accepted_inline = try_inline_with_body(
+                        mut prog, mut built, fenced, call_id, call_info, args.view_of(),
+                        m_params.view_of(), m_rest, m_body, fixed, single, closed, call_count, growth, body
+                    )
                 }
             }
-            if index < m_params.len() {
-                parameters.push((m_params[index], read))
-            }
         }
-        if m_rest is .Some(rest) {
-            parameters.push((rest, .Unread))
-        }
-
-        let copy_opt = copier_copy(mut prog, mut built, call_id, mut parameters, m_body)
-        let accepted = match copy_opt {
-            .Some(copy_id) => {
-                !fenced.contains(call_id.index)
-                    || !light_cljs.folding_eval.constant_like(prog, prog.exprs[copy_id.index].kind)
-            }
-            .None => false
-        }
-        if !accepted {
-            prog.exprs.truncate(saved_exprs)
-            prog.locals.truncate(saved_locals)
-            built.truncate(saved_exprs)
-            continue
-        }
-        let .Some(copy_id) = copy_opt else { continue }
-        if bindings.len() == 0 {
-            built[call_id.index] = built[copy_id.index]
-            let repl = prog.exprs[copy_id.index].kind.clone()
-            prog.exprs[call_id.index].kind = move repl
-        } else {
-            built[call_id.index] = false
-            prog.exprs[call_id.index].kind = .Let { bindings: move bindings, body: copy_id }
-        }
+        if !accepted_inline { continue }
 
         let enclosing = call_info.owner
         while enclosing != NO_OWNER {
-            let ei = enclosing.to_u64()
-            fn_versions[ei] += 1
-            enclosing = scan.fn_owners[ei]
+            let pv = fn_versions.get_cloned(enclosing) ?? 0
+            fn_versions.insert(enclosing, pv + 1)
+            enclosing = scan.fn_owners.get_cloned(enclosing) ?? NO_OWNER
+        }
+        if scan.has_shared && scan.in_shared_subtree.contains(call_id.index) {
+            shared_ver += 1
         }
         if !single {
-            growth -= body.nodes
+            growth -= inlined_nodes
         }
         if scan.fact_sites.contains(call_id.index) {
             invalidated_facts = true
@@ -1337,6 +1266,143 @@ pub fn inline_with_facts_checked_with_slots(
     }
 
     InlineResult { inlined, invalidated_facts }
+}
+
+priv fn try_inline_with_body(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    fenced: light_cljs.bitset.BitSet,
+    call_id: light_cljs.ir.ExprId,
+    call_info: DirectCallInfo,
+    args: [light_cljs.ir.ExprId],
+    m_params: [light_cljs.ir.LocalId],
+    m_rest: Option<light_cljs.ir.LocalId>,
+    m_body: light_cljs.ir.ExprId,
+    fixed: u64,
+    single: bool,
+    closed: bool,
+    call_count: u64,
+    growth: u64,
+    body: Body
+) -> bool {
+    if !single {
+        let site_opt: Option<u64> = if closed { .Some(call_count) } else { .None }
+        if !body.pure || growth < body.nodes || !lowers_cost(body.nodes, args.len(), fixed, site_opt) {
+            return false
+        }
+    }
+    if body.binds && !call_is_block(call_info) {
+        return false
+    }
+
+    let uses: Vec<Use> = Vec.with_capacity(args.len())
+    for index in 0..args.len() {
+        let arg = args[index]
+        let ak = prog.exprs[arg.index].kind
+        let reads: u64 = if index < m_params.len() {
+            count_reads(body.reads, m_params[index].index.to_u32())
+        } else {
+            0
+        }
+        if reads > 0 && trivial(prog, ak) && !builds(prog, built, arg) {
+            uses.push(.Value)
+        } else if reads == 0 && light_cljs.folding_eval.effect_free(prog, ak) {
+            uses.push(.Dropped)
+        } else if reads == 1 && stable(prog, ak) {
+            uses.push(.Moved)
+        } else {
+            uses.push(.Bound)
+        }
+    }
+
+    let bound_count: u64 = 0
+    let bound_idx: u64 = 0
+    for ui in 0..uses.len() {
+        if uses[ui] == .Bound {
+            bound_count += 1
+            bound_idx = ui
+        }
+    }
+    if bound_count == 1 && bound_idx < m_params.len() {
+        let param = m_params[bound_idx]
+        let arg = args[bound_idx]
+        if !light_cljs.folding_eval.scoped(prog, arg)
+            && !light_cljs.ir.expr_awaits(prog, arg)
+            && count_reads(body.reads, param.index.to_u32()) == 1
+            && first_read(prog, m_body, param) == .Found
+        {
+            uses[bound_idx] = .Moved
+        }
+    }
+
+    let any_bound = for ui in 0..uses.len() {
+        if uses[ui] == .Bound {
+            break true
+        }
+    } else {
+        false
+    }
+    if any_bound && !call_is_block(call_info) {
+        return false
+    }
+
+    let saved_exprs = prog.exprs.len()
+    let saved_locals = prog.locals.len()
+    let parameters: Vec<(light_cljs.ir.LocalId, Parameter)> = Vec.with_capacity(args.len() + 1)
+    let bindings: Vec<light_cljs.ir.LocalInit> = []
+    for index in 0..args.len() {
+        let arg = args[index]
+        let u = uses[index]
+        let read: Parameter = match u {
+            .Value => .Value(arg)
+            .Moved => .Moved(arg)
+            .Dropped => .Unread
+            .Bound => {
+                let like = if index < m_params.len() {
+                    m_params[index]
+                } else {
+                    match m_rest {
+                        .Some(r) => r
+                        .None => break
+                    }
+                }
+                let loc = fresh(mut prog, like)
+                bindings.push(light_cljs.ir.LocalInit { local: loc, init: arg })
+                .Local(loc)
+            }
+        }
+        if index < m_params.len() {
+            parameters.push((m_params[index], read))
+        }
+    }
+    if m_rest is .Some(rest) {
+        parameters.push((rest, .Unread))
+    }
+
+    let copy_opt = copier_copy(mut prog, mut built, call_id, mut parameters, m_body)
+    let accepted = match copy_opt {
+        .Some(copy_id) => {
+            !fenced.contains(call_id.index)
+                || !light_cljs.folding_eval.constant_like(prog, prog.exprs[copy_id.index].kind)
+        }
+        .None => false
+    }
+    if !accepted {
+        prog.exprs.truncate(saved_exprs)
+        prog.locals.truncate(saved_locals)
+        built.truncate(saved_exprs)
+        return false
+    }
+    let .Some(copy_id) = copy_opt else { return false }
+    if bindings.len() == 0 {
+        built[call_id.index] = built[copy_id.index]
+        let repl = prog.exprs[copy_id.index].kind.clone()
+        prog.exprs[call_id.index].kind = move repl
+    } else {
+        built[call_id.index] = false
+        prog.exprs[call_id.index].kind = .Let { bindings: move bindings, body: copy_id }
+    }
+    true
 }
 
 /// Inline qualifying calls using precomputed `CallShapes` and `ProgramFacts`,

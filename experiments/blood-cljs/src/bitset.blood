@@ -15,7 +15,7 @@ pub fn BitSet.new(bits: u64) -> BitSet {
 /// Parallel-drop a `Vec<BitSet>` by overwriting elements across worker slots.
 @overflow(wrap)
 pub fn drop_bitsets_with_slots(mut parts: Vec<BitSet>, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
-    if slots.count > 1 && parts.len() >= 8 && parts[0].words.len() >= 2048 {
+    if slots.count > 1 && parts.len() >= 8 && parts[0].words.len() >= 65536 {
         std.tasks.par_for_chunks_mut(mut parts.items.slice_mut(0, parts.len()), 1) { _, mut ch =>
             for elem in mut ch {
                 elem = BitSet { words: [], len: 0 }
@@ -29,8 +29,8 @@ pub fn drop_bitsets_with_slots(mut parts: Vec<BitSet>, slots: light_cljs.schedul
 pub fn union_bitsets_with_slots(mut dst: BitSet, parts: [BitSet], slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
     let nw = dst.words.len()
     let np = parts.len()
-    if slots.count > 1 && nw * np >= 32768 && np >= 4 {
-        let chunk = light_cljs.scheduler.par_chunk_size(slots, nw, 128)
+    if slots.count > 1 && nw >= 8192 && nw * np >= 524288 && np >= 4 {
+        let chunk = light_cljs.scheduler.uniform_chunk_size(slots, nw, 1024)
         std.tasks.par_for_chunks_mut(mut dst.words.items.slice_mut(0, nw), chunk) { chunk_idx, mut ch =>
             let base = chunk_idx * chunk
             for i in 0..ch.len() {
@@ -57,9 +57,9 @@ pub fn union_bitsets_with_slots(mut dst: BitSet, parts: [BitSet], slots: light_c
 pub fn check_disjoint_and_union_with_slots(mut dst: BitSet, parts: [BitSet], slots: light_cljs.scheduler.Slots) -> bool needs { std.tasks.Tasks } {
     let nw = dst.words.len()
     let np = parts.len()
-    if slots.count > 1 && nw * np >= 32768 && np >= 4 {
+    if slots.count > 1 && nw >= 8192 && nw * np >= 524288 && np >= 4 {
         let overlapped = std.sync.Atomic.new(false)
-        let chunk = light_cljs.scheduler.par_chunk_size(slots, nw, 128)
+        let chunk = light_cljs.scheduler.uniform_chunk_size(slots, nw, 1024)
         std.tasks.par_for_chunks_mut(mut dst.words.items.slice_mut(0, nw), chunk) { chunk_idx, mut ch =>
             let base = chunk_idx * chunk
             for i in 0..ch.len() {
@@ -82,10 +82,16 @@ pub fn check_disjoint_and_union_with_slots(mut dst: BitSet, parts: [BitSet], slo
         overlapped.load(.Relaxed)
     } else {
         for p in 0..np {
-            if dst.intersects(parts[p]) {
-                return true
+            let pw = parts[p].words
+            let n = if dst.words.len() < pw.len() { dst.words.len() } else { pw.len() }
+            for i in 0..n {
+                let d = dst.words[i]
+                let w = pw[i]
+                if (d & w) != 0 {
+                    return true
+                }
+                dst.words[i] = d | w
             }
-            let _ = dst.union_with(parts[p])
         }
         false
     }
@@ -101,6 +107,17 @@ pub struct DirtyBitSet {
 pub fn DirtyBitSet.new(bits: u64) -> DirtyBitSet {
     let wc = (bits + 63) / 64
     DirtyBitSet { words: std.Vec.filled(wc, 0u64), dirty: Vec.with_capacity(64), len: bits }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn DirtyBitSet.contains(bs: DirtyBitSet, idx: u64) -> bool {
+    if idx >= bs.len {
+        return false
+    }
+    let w = idx >> 6
+    let mask: u64 = 1u64 << (idx & 63)
+    (bs.words[w] & mask) != 0
 }
 
 @inline(always)
@@ -127,6 +144,210 @@ pub fn DirtyBitSet.drain_into(mut src: DirtyBitSet, mut dst: BitSet) {
         src.words[w] = 0
     }
     src.dirty.clear()
+}
+
+/// Returns `true` if any bit in `src` overlaps `dst`; otherwise unions `src` into `dst`.
+/// Always clears `src`.
+@overflow(wrap)
+pub fn DirtyBitSet.check_disjoint_and_drain_into(mut src: DirtyBitSet, mut dst: BitSet) -> bool {
+    let overlap = for i in 0..src.dirty.len() {
+        let w = src.dirty[i].to_u64()
+        let sw = src.words[w]
+        let dw = dst.words[w]
+        if (dw & sw) != 0 {
+            break true
+        }
+        dst.words[w] = dw | sw
+        src.words[w] = 0
+    } else { false }
+    if overlap {
+        for i in 0..src.dirty.len() {
+            src.words[src.dirty[i].to_u64()] = 0
+        }
+    }
+    src.dirty.clear()
+    overlap
+}
+
+/// Check pairwise disjointness across `parts` and union all into `dst` using only dirty words.
+@overflow(wrap)
+pub fn check_disjoint_and_union_dirty(mut dst: BitSet, mut parts: [DirtyBitSet]) -> bool {
+    let overlap = false
+    for p in 0..parts.len() {
+        let ds = parts[p].dirty
+        for i in 0..ds.len() {
+            let w = ds[i].to_u64()
+            let sw = parts[p].words[w]
+            if (dst.words[w] & sw) != 0 {
+                overlap = true
+                break
+            }
+            dst.words[w] = dst.words[w] | sw
+        }
+        if overlap { break }
+    }
+    overlap
+}
+
+/// Union `parts` into `dst` using only dirty words.
+@overflow(wrap)
+pub fn union_dirty_bitsets(mut dst: BitSet, parts: [DirtyBitSet]) {
+    for p in 0..parts.len() {
+        let ds = parts[p].dirty
+        for i in 0..ds.len() {
+            let w = ds[i].to_u64()
+            dst.words[w] = dst.words[w] | parts[p].words[w]
+        }
+    }
+}
+
+/// Drop `Vec<DirtyBitSet>` in parallel only when buffers are huge.
+@overflow(wrap)
+pub fn drop_dirty_bitsets_with_slots(mut parts: Vec<DirtyBitSet>, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
+    if slots.count > 1 && parts.len() >= 8 && parts[0].words.len() >= 65536 {
+        std.tasks.par_for_chunks_mut(mut parts.items.slice_mut(0, parts.len()), 1) { _, mut ch =>
+            for elem in mut ch {
+                elem = DirtyBitSet { words: [], dirty: [], len: 0 }
+            }
+        }
+    }
+}
+
+/// Two-level 4096-bit (512 B) paged bitset. Uses `u32` page directory entries
+/// (`~684 B` for 700k exprs) and allocates 64-word pages lazily only when touched,
+/// avoiding `Set<u32>` hashing and macOS malloc large-region `madvise` churn
+/// regardless of `ExprId` ordering.
+pub struct PagedBitSet {
+    pub dir: Vec<u32>
+    pub pages: Vec<u64>
+    pub touched: Vec<u32>
+    pub len: u64
+}
+
+const NO_PAGE: u32 = 0xFFFFFFFFu32
+
+pub fn PagedBitSet.empty() -> PagedBitSet {
+    PagedBitSet { dir: [], pages: [], touched: [], len: 0 }
+}
+
+@overflow(wrap)
+pub fn PagedBitSet.new(bits: u64) -> PagedBitSet {
+    let npages = (bits + 4095) >> 12
+    PagedBitSet {
+        dir: std.Vec.filled(npages, NO_PAGE),
+        pages: Vec.with_capacity(512),
+        touched: Vec.with_capacity(16),
+        len: bits
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn PagedBitSet.contains(bs: PagedBitSet, idx: u64) -> bool {
+    let p = idx >> 12
+    if p >= bs.dir.len() { return false }
+    let slot = bs.dir[p]
+    if slot == NO_PAGE { return false }
+    let off = (slot.to_u64() << 6) | ((idx >> 6) & 63)
+    (bs.pages[off] & (1u64 << (idx & 63))) != 0
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn PagedBitSet.set(mut bs: PagedBitSet, idx: u64) -> bool {
+    let p = idx >> 12
+    let slot = bs.dir[p]
+    if slot == NO_PAGE {
+        slot = (bs.pages.len() >> 6).to_u32()
+        bs.dir[p] = slot
+        bs.touched.push(p.to_u32())
+        bs.pages.reserve(64)
+        for _ in 0..64 { bs.pages.push(0) }
+    }
+    let off = (slot.to_u64() << 6) | ((idx >> 6) & 63)
+    let mask: u64 = 1u64 << (idx & 63)
+    let prev = bs.pages[off]
+    if (prev & mask) != 0 {
+        return true
+    }
+    bs.pages[off] = prev | mask
+    false
+}
+
+/// OR every touched page into `dst` and reset this `PagedBitSet` in O(touched pages).
+@overflow(wrap)
+pub fn PagedBitSet.drain_into(mut bs: PagedBitSet, mut dst: BitSet) {
+    let nw = dst.words.len()
+    for ti in 0..bs.touched.len() {
+        let p = bs.touched[ti].to_u64()
+        let base_src = bs.dir[p].to_u64() << 6
+        bs.dir[p] = NO_PAGE
+        let base_dst = p << 6
+        if base_dst < nw {
+            let rem = nw - base_dst
+            let lim = if rem < 64 { rem } else { 64 }
+            for j in 0..lim {
+                let sw = bs.pages[base_src + j]
+                if sw != 0 {
+                    dst.words[base_dst + j] = dst.words[base_dst + j] | sw
+                }
+            }
+        }
+    }
+    bs.pages.clear()
+    bs.touched.clear()
+}
+
+/// Check pairwise disjointness across `parts` and union all touched pages into `dst`.
+@overflow(wrap)
+pub fn check_disjoint_and_union_paged(mut dst: BitSet, parts: [PagedBitSet]) -> bool {
+    let nw = dst.words.len()
+    for pi in 0..parts.len() {
+        let part = parts[pi]
+        let ts = part.touched
+        for ti in 0..ts.len() {
+            let p = ts[ti].to_u64()
+            let base_src = part.dir[p].to_u64() << 6
+            let base_dst = p << 6
+            if base_dst >= nw { continue }
+            let rem = nw - base_dst
+            let lim = if rem < 64 { rem } else { 64 }
+            for j in 0..lim {
+                let sw = part.pages[base_src + j]
+                if sw == 0 { continue }
+                let dw = dst.words[base_dst + j]
+                if (dw & sw) != 0 {
+                    return true
+                }
+                dst.words[base_dst + j] = dw | sw
+            }
+        }
+    }
+    false
+}
+
+/// Union all touched pages from `parts` into `dst` without overlap check.
+@overflow(wrap)
+pub fn union_paged_bitsets(mut dst: BitSet, parts: [PagedBitSet]) {
+    let nw = dst.words.len()
+    for pi in 0..parts.len() {
+        let part = parts[pi]
+        let ts = part.touched
+        for ti in 0..ts.len() {
+            let p = ts[ti].to_u64()
+            let base_src = part.dir[p].to_u64() << 6
+            let base_dst = p << 6
+            if base_dst >= nw { continue }
+            let rem = nw - base_dst
+            let lim = if rem < 64 { rem } else { 64 }
+            for j in 0..lim {
+                let sw = part.pages[base_src + j]
+                if sw != 0 {
+                    dst.words[base_dst + j] = dst.words[base_dst + j] | sw
+                }
+            }
+        }
+    }
 }
 
 @inline(always)

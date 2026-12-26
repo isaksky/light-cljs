@@ -458,6 +458,10 @@ priv fn walker_entries(
     }
 }
 
+priv fn prefixes_bytes_check(m: Map<str, Vec<SlotTarget>>, bs: [u8]) -> bool {
+    m.contains_bytes(bs)
+}
+
 priv fn walker_named_slots(prog: light_cljs.ir.Program, mut w: Walker, kind: light_cljs.ir.ExprKind) {
     if w.slots.len() == 0 { return }
     match kind {
@@ -479,7 +483,7 @@ priv fn walker_named_slots(prog: light_cljs.ir.Program, mut w: Walker, kind: lig
                     let len = w.slot_lengths[li]
                     if len > end { break }
                     let start = end - len
-                    if text.is_char_boundary(start) && text.is_char_boundary(end) {
+                    if prefixes_bytes_check(w.slots, tb[start..end]) && text.is_char_boundary(start) && text.is_char_boundary(end) {
                         let key_v: view str = text[start..end]
                         if w.slots.get_view(key_v.to_owned()) is .Some(found) {
                             for fi in 0..found.len() {
@@ -1186,46 +1190,21 @@ priv fn rta_init_tables_with_slots(
                 if prog.exprs[ei].kind is .DefProtocol { global, methods, .. } {
                     let b = prog.globals[global.index]
                     let marker = "${b.ns}/${b.name}"
-                    let proto_id: u64 = match protocol_ids.get_cloned(marker) {
-                        .Some(pid) => pid
-                        .None => {
-                            let next = protocol_ids.len()
-                            protocol_ids.insert(marker.clone(), next)
-                            next
-                        }
-                    }
+                    let next_pid = protocol_ids.len()
+                    let pslot = protocol_ids.ensure(marker.clone(), next_pid)
+                    let proto_id = protocol_ids.values_view()[pslot]
                     protocol_of[global.index] = .Some(proto_id)
                     let mstem = light_cljs.analyzer.protocol_slot_stem(marker, 0)
-                    match slots_map.get_view(mstem) {
-                        .Some(_) => {
-                            let list = slots_map.get(mstem) catch { std.NotFound { .. } => [] }
-                            list.push(SlotTarget { method: .None, protocol: proto_id })
-                            slots_map.insert(mstem, move list)
-                        }
-                        .None => slots_map.insert(mstem, [SlotTarget { method: .None, protocol: proto_id }])
-                    }
+                    slots_map.push_entry(mstem, SlotTarget { method: .None, protocol: proto_id })
                     for mi in 0..methods.len() {
                         let m = methods[mi]
-                        let mid: u64 = match method_ids.get_cloned(m.key) {
-                            .Some(id) => id
-                            .None => {
-                                let next = method_ids.len()
-                                method_ids.insert(m.key.clone(), next)
-                                next
-                            }
-                        }
+                        let next_mid = method_ids.len()
+                        let mslot = method_ids.ensure(m.key.clone(), next_mid)
+                        let mid = method_ids.values_view()[mslot]
                         method_of[m.global.index] = .Some(mid)
                         let stem = light_cljs.analyzer.protocol_slot_stem(m.key, 1)
                         let pref_v: view str = stem[..(stem.len() - 1)]
-                        let pref = pref_v.to_owned()
-                        match slots_map.get_view(pref) {
-                            .Some(_) => {
-                                let list = slots_map.get(pref) catch { std.NotFound { .. } => [] }
-                                list.push(SlotTarget { method: .Some(mid), protocol: proto_id })
-                                slots_map.insert(pref, move list)
-                            }
-                            .None => slots_map.insert(pref, [SlotTarget { method: .Some(mid), protocol: proto_id }])
-                        }
+                        slots_map.push_entry(pref_v.to_owned(), SlotTarget { method: .Some(mid), protocol: proto_id })
                     }
                 }
             }
@@ -1256,46 +1235,21 @@ priv fn rta_init_tables_with_slots(
                 .DefProtocol { global, methods, .. } => {
                     let b = prog.globals[global.index]
                     let marker = "${b.ns}/${b.name}"
-                    let proto_id: u64 = match protocol_ids.get_cloned(marker) {
-                        .Some(pid) => pid
-                        .None => {
-                            let next = protocol_ids.len()
-                            protocol_ids.insert(marker.clone(), next)
-                            next
-                        }
-                    }
+                    let next_pid = protocol_ids.len()
+                    let pslot = protocol_ids.ensure(marker.clone(), next_pid)
+                    let proto_id = protocol_ids.values_view()[pslot]
                     protocol_of[global.index] = .Some(proto_id)
                     let mstem = light_cljs.analyzer.protocol_slot_stem(marker, 0)
-                    match slots_map.get_view(mstem) {
-                        .Some(_) => {
-                            let list = slots_map.get(mstem) catch { std.NotFound { .. } => [] }
-                            list.push(SlotTarget { method: .None, protocol: proto_id })
-                            slots_map.insert(mstem, move list)
-                        }
-                        .None => slots_map.insert(mstem, [SlotTarget { method: .None, protocol: proto_id }])
-                    }
+                    slots_map.push_entry(mstem, SlotTarget { method: .None, protocol: proto_id })
                     for mi in 0..methods.len() {
                         let m = methods[mi]
-                        let mid: u64 = match method_ids.get_cloned(m.key) {
-                            .Some(id) => id
-                            .None => {
-                                let next = method_ids.len()
-                                method_ids.insert(m.key.clone(), next)
-                                next
-                            }
-                        }
+                        let next_mid = method_ids.len()
+                        let mslot = method_ids.ensure(m.key.clone(), next_mid)
+                        let mid = method_ids.values_view()[mslot]
                         method_of[m.global.index] = .Some(mid)
                         let stem = light_cljs.analyzer.protocol_slot_stem(m.key, 1)
                         let pref_v: view str = stem[..(stem.len() - 1)]
-                        let pref = pref_v.to_owned()
-                        match slots_map.get_view(pref) {
-                            .Some(_) => {
-                                let list = slots_map.get(pref) catch { std.NotFound { .. } => [] }
-                                list.push(SlotTarget { method: .Some(mid), protocol: proto_id })
-                                slots_map.insert(pref, move list)
-                            }
-                            .None => slots_map.insert(pref, [SlotTarget { method: .Some(mid), protocol: proto_id }])
-                        }
+                        slots_map.push_entry(pref_v.to_owned(), SlotTarget { method: .Some(mid), protocol: proto_id })
                     }
                 }
                 .DefType { global, layout, .. } => {
@@ -1800,6 +1754,10 @@ pub fn TypeAnalysis.apply(
     for g in 0..g_len {
         keep.push(if g < ta.read.len() { ta.read[g] } else { false })
     }
+    let do_name_multi = ta.names
+    let do_unbind_multi = ta.tables.is_none()
+    let multi_names: Vec<light_cljs.ir.ExprId> = []
+    let multi_unread: Vec<light_cljs.ir.ExprId> = []
 
     for idx in 0..prog.exprs.len() {
         let is_cand = if idx < candidates.len() { candidates[idx] } else { false }
@@ -1815,6 +1773,16 @@ pub fn TypeAnalysis.apply(
         match prog.exprs[idx].kind {
             .Def { global, .. } => {
                 keep[global.index] = true
+            }
+            .Construct { callee, args } => {
+                if (do_name_multi || do_unbind_multi) && prog.exprs[callee.index].kind is .CoreFn(.MultiFn) {
+                    if do_name_multi && args.len() > 0 {
+                        multi_names.push(args[0])
+                    }
+                    if do_unbind_multi && args.len() == 8 {
+                        for ai in 3..8 { multi_unread.push(args[ai]) }
+                    }
+                }
             }
             .DefType { .. } => {
                 let prev = std.mem.replace(mut prog.exprs[idx].kind, .Nil)
@@ -1924,11 +1892,26 @@ pub fn TypeAnalysis.apply(
     for g in 0..r_len {
         retained[g] = keep[g]
     }
-    if ta.names {
-        name_multimethods(mut prog, ta.live)
+    for ni in 0..multi_names.len() {
+        let name_id = multi_names[ni]
+        let sym_opt: Option<light_cljs.ir.NamedLiteralId> = match prog.exprs[name_id.index].kind {
+            .Symbol(s) => .Some(s)
+            _ => .None
+        }
+        let .Some(sid) = sym_opt else { continue }
+        let nl = prog.named_literals[sid.index]
+        let text: Vec<u16> = []
+        if nl.ns is .Some(ns) {
+            for j in 0..ns.len() { text.push(ns[j]) }
+            text.push(47u16)
+        }
+        for j in 0..nl.name.len() { text.push(nl.name[j]) }
+        let str_id = light_cljs.ir.StringId { index: prog.strings.len() }
+        prog.strings.push(move text)
+        prog.exprs[name_id.index].kind = .String(str_id)
     }
-    if ta.tables.is_none() {
-        unbind_multimethod_tables(mut prog, ta.live)
+    for i in 0..multi_unread.len() {
+        prog.exprs[multi_unread[i].index].kind = .Nil
     }
     Rewrite { removed_definitions, uninstantiated_types, dropped_methods, devirtualized_calls }
 }

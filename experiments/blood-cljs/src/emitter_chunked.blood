@@ -2196,6 +2196,117 @@ priv fn expr_weight_fast_tree(
     (w, false)
 }
 
+@inline
+@overflow(wrap)
+priv fn wmemo_hash(id: u32) -> u64 {
+    let x = id.to_u64()
+    ((x * 0x9E3779B97F4A7C15u64) >> 48)
+}
+
+@overflow(wrap)
+priv fn expr_weight_fast_local_memo(
+    prog: light_cljs.ir.Program
+    root: light_cljs.ir.ExprId
+    mut hkeys: Vec<u32>
+    mut hvals: Vec<u32>
+    mut fallback: Map<u32, u32>
+    mut stack: Vec<(light_cljs.ir.ExprId, bool)>
+    mut kids: Vec<light_cljs.ir.ExprId>
+) -> u64 {
+    let rkind = prog.exprs[root.index].kind
+    if is_leaf_expr_kind_fast(rkind) { return 1 }
+    let mask = hkeys.len() - 1
+    let rk = root.index.to_u32()
+    let rslot = wmemo_hash(rk) & mask
+    if hkeys[rslot] == rk { return hvals[rslot].to_u64() }
+    if fallback.get_cloned(rk) is .Some(fv) { return fv.to_u64() }
+    stack.clear()
+    stack.push((root, false))
+    while stack.len() > 0 {
+        let (id, expanded) = stack.pop() ?? (root, false)
+        let idu = id.index.to_u32()
+        let kind = prog.exprs[id.index].kind
+        if expanded {
+            let sum: u32 = 1
+            kids.clear()
+            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            let mx: u32 = 0xFFFFFFFFu32
+            for ki in 0..kids.len() {
+                let ku = kids[ki].index.to_u32()
+                let c: u32 = if is_leaf_expr_kind_fast(prog.exprs[kids[ki].index].kind) {
+                    1
+                } else {
+                    let s = wmemo_hash(ku) & mask
+                    let found: u32 = 0
+                    let p: u64 = 0
+                    while p < 4 {
+                        let idx = (s + p) & mask
+                        if hkeys[idx] == ku { found = hvals[idx]; break }
+                        if hkeys[idx] == 0xFFFFFFFFu32 { break }
+                        p += 1
+                    }
+                    if found != 0 { found } else { fallback.get_cloned(ku) ?? 1 }
+                }
+                sum = if c > mx - sum { mx } else { sum + c }
+            }
+            let s = wmemo_hash(idu) & mask
+            let stored = false
+            let p: u64 = 0
+            while p < 4 {
+                let idx = (s + p) & mask
+                if hkeys[idx] == 0xFFFFFFFFu32 || hkeys[idx] == idu {
+                    hkeys[idx] = idu
+                    hvals[idx] = sum
+                    stored = true
+                    break
+                }
+                p += 1
+            }
+            if !stored { fallback.insert(idu, sum) }
+        } else if is_leaf_expr_kind_fast(kind) {
+            continue
+        } else {
+            let s = wmemo_hash(idu) & mask
+            let hit = false
+            let p: u64 = 0
+            while p < 4 {
+                let idx = (s + p) & mask
+                if hkeys[idx] == idu { hit = true; break }
+                if hkeys[idx] == 0xFFFFFFFFu32 { break }
+                p += 1
+            }
+            if hit || fallback.contains(idu) { continue }
+            stack.push((id, true))
+            kids.clear()
+            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            for ki in 0..kids.len() {
+                let k = kids[ki]
+                if is_leaf_expr_kind_fast(prog.exprs[k.index].kind) { continue }
+                let ku = k.index.to_u32()
+                let ks = wmemo_hash(ku) & mask
+                let khit = false
+                let kp: u64 = 0
+                while kp < 4 {
+                    let idx = (ks + kp) & mask
+                    if hkeys[idx] == ku { khit = true; break }
+                    if hkeys[idx] == 0xFFFFFFFFu32 { break }
+                    kp += 1
+                }
+                if !khit && !fallback.contains(ku) { stack.push((k, false)) }
+            }
+        }
+    }
+    let rs = wmemo_hash(rk) & mask
+    let rp: u64 = 0
+    while rp < 4 {
+        let idx = (rs + rp) & mask
+        if hkeys[idx] == rk { return hvals[idx].to_u64() }
+        if hkeys[idx] == 0xFFFFFFFFu32 { break }
+        rp += 1
+    }
+    (fallback.get_cloned(rk) ?? 1).to_u64()
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn plan_parallel_application_fast_with_slots(
@@ -2214,20 +2325,22 @@ priv fn plan_parallel_application_fast_with_slots(
     }
     let n = prog.exprs.len()
     let weights: Vec<u64> = []
-    let used_par = false
     if slots.count > 1 && items.len() >= 128 && n >= 8192 {
-        let num_s = light_cljs.scheduler.slice_count(slots, items.len(), 64, 12)
+        // Pure order-independent DAG weight computation across all slots (no BitSet(n), no abort on shared nodes).
+        let num_s = light_cljs.scheduler.slice_count(slots, items.len(), 64, slots.count)
         let chunk = (items.len() + num_s - 1) / num_s
         let actual = (items.len() + chunk - 1) / chunk
         let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
             let st = sidx * chunk
             let en = st + chunk
             if en > items.len() { en = items.len() }
-            let seen = light_cljs.bitset.BitSet.new(n)
-            let stack: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(64)
+            let hkeys = std.Vec.filled(8192, 0xFFFFFFFFu32)
+            let hvals = std.Vec.filled(8192, 0u32)
+            let fallback: Map<u32, u32> = Map.new()
+            let stack: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(64)
             let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
             let ws: Vec<u64> = Vec.with_capacity(en - st)
-            let has_dag = for i in st..en {
+            for i in st..en {
                 let it = items[i]
                 let w: u64 = match it.kind {
                     .NamespaceEntry | .ReturnNull => 1
@@ -2238,36 +2351,20 @@ priv fn plan_parallel_application_fast_with_slots(
                             _ => false
                         }
                         if discard_nil_def { 0 } else {
-                            let (tw, dag) = expr_weight_fast_tree(prog, it.id, mut seen, mut stack, mut kids)
-                            if dag { break true }
-                            tw
+                            expr_weight_fast_local_memo(prog, it.id, mut hkeys, mut hvals, mut fallback, mut stack, mut kids)
                         }
                     }
                 }
                 ws.push(w)
-            } else { false }
-            (move seen, move ws, has_dag)
-        }
-        let any_dag = for sidx in 0..parts.len() {
-            if parts[sidx].2 { break true }
-        } else { false }
-        let vis_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(parts.len())
-        for part_elem in mut parts {
-            vis_parts.push(std.mem.replace(mut part_elem.0, light_cljs.bitset.BitSet { words: [], len: 0 }))
-        }
-        let merged = light_cljs.bitset.BitSet.new(n)
-        let overlaps = any_dag || light_cljs.bitset.check_disjoint_and_union_with_slots(mut merged, vis_parts.view_of(), slots)
-        light_cljs.bitset.drop_bitsets_with_slots(mut vis_parts, slots)
-        if !overlaps {
-            used_par = true
-            weights = Vec.with_capacity(items.len())
-            for sidx in 0..parts.len() {
-                let ws = parts[sidx].1
-                for i in 0..ws.len() { weights.push(ws[i]) }
             }
+            move ws
         }
-    }
-    if !used_par {
+        weights = Vec.with_capacity(items.len())
+        for sidx in 0..parts.len() {
+            let ws = parts[sidx]
+            for i in 0..ws.len() { weights.push(ws[i]) }
+        }
+    } else {
         let memo = std.Vec.filled(n, 0u32)
         let stack: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(64)
         let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
@@ -2350,6 +2447,84 @@ priv fn scope_flags_dfs_fast(
     }
 }
 
+@overflow(wrap)
+priv fn scope_flags_dfs_windowed(
+    prog: light_cljs.ir.Program
+    root: light_cljs.ir.ExprId
+    win_lo: u64
+    win_hi: u64
+    mut local_flags: Vec<u8>
+    mut overflow: Map<u32, u8>
+    mut pending: Vec<(light_cljs.ir.ExprId, bool)>
+    mut kids: Vec<light_cljs.ir.ExprId>
+) {
+    let root_done = if root.index >= win_lo && root.index < win_hi {
+        (local_flags[root.index - win_lo] & SCOPE_DONE) != 0
+    } else {
+        match overflow.get_view(root.index.to_u32()) {
+            .Some(v) => (v & SCOPE_DONE) != 0
+            .None => false
+        }
+    }
+    if root_done { return }
+    pending.clear()
+    pending.push((root, false))
+    while pending.len() > 0 {
+        let (id, expanded) = pending.pop() ?? (root, false)
+        let idx = id.index
+        let in_win = idx >= win_lo && idx < win_hi
+        let cur_flag: u8 = if in_win {
+            local_flags[idx - win_lo]
+        } else {
+            overflow.lookup(idx.to_u32()) ?? 0
+        }
+        if (cur_flag & SCOPE_DONE) != 0 { continue }
+        let own = own_scope_flag(prog, id)
+        if own != 0 {
+            let val = own | SCOPE_DONE
+            if in_win { local_flags[idx - win_lo] = val } else { overflow.insert(idx.to_u32(), val) }
+            continue
+        }
+        let kind = prog.exprs[idx].kind
+        if expanded {
+            let comp = SCOPE_DONE | stmt_scope_flag(prog, id)
+            kids.clear()
+            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            for ki in 0..kids.len() {
+                let kidx = kids[ki].index
+                let kf: u8 = if kidx >= win_lo && kidx < win_hi {
+                    local_flags[kidx - win_lo]
+                } else {
+                    overflow.lookup(kidx.to_u32()) ?? 0
+                }
+                comp = comp | kf
+            }
+            if in_win { local_flags[idx - win_lo] = comp } else { overflow.insert(idx.to_u32(), comp) }
+        } else if is_leaf_expr_kind_fast(kind) {
+            if in_win { local_flags[idx - win_lo] = SCOPE_DONE } else { overflow.insert(idx.to_u32(), SCOPE_DONE) }
+        } else {
+            pending.push((id, true))
+            kids.clear()
+            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            for ki in 0..kids.len() {
+                let k = kids[ki]
+                let kidx = k.index
+                let kdone = if kidx >= win_lo && kidx < win_hi {
+                    (local_flags[kidx - win_lo] & SCOPE_DONE) != 0
+                } else {
+                    match overflow.get_view(kidx.to_u32()) {
+                        .Some(v) => (v & SCOPE_DONE) != 0
+                        .None => false
+                    }
+                }
+                if !kdone {
+                    pending.push((k, false))
+                }
+            }
+        }
+    }
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn compute_scope_flags_fast_with_slots(
@@ -2367,35 +2542,62 @@ priv fn compute_scope_flags_fast_with_slots(
         can_par = top_items.len() >= 64
     }
     if can_par {
-        let num_s = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 8)
+        let num_s = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, slots.count)
         let chunk = (top_items.len() + num_s - 1) / num_s
         let actual = (top_items.len() + chunk - 1) / chunk
+        let win_cap = (n / actual) * 4 + 4096
+        let win_lo_list: Vec<u64> = Vec.with_capacity(actual)
+        let win_hi_list: Vec<u64> = Vec.with_capacity(actual)
+        let prev_hi: u64 = 0
+        for sidx in 0..actual {
+            let st = sidx * chunk
+            let en = st + chunk
+            if en > top_items.len() { en = top_items.len() }
+            let hi = prev_hi
+            for ti in st..en {
+                let idx = top_items[ti].index + 1
+                if idx > hi { hi = idx }
+            }
+            if hi > n { hi = n }
+            let lo = if sidx == 0 { 0 } else { prev_hi }
+            if lo > hi { lo = hi }
+            if hi - lo > win_cap {
+                lo = hi - win_cap
+            }
+            win_lo_list.push(lo)
+            win_hi_list.push(hi)
+            prev_hi = hi
+        }
         let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
             let st = sidx * chunk
             let en = st + chunk
             if en > top_items.len() { en = top_items.len() }
-            let lf = std.Vec.zeroed_u8(n)
+            let wlo = win_lo_list[sidx]
+            let whi = win_hi_list[sidx]
+            let lf = std.Vec.zeroed_u8(whi - wlo)
+            let ov: Map<u32, u8> = Map.new()
             let lp: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(64)
             let lk: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
             for ti in st..en {
-                scope_flags_dfs_fast(prog, top_items[ti], mut lf, mut lp, mut lk)
+                scope_flags_dfs_windowed(prog, top_items[ti], wlo, whi, mut lf, mut ov, mut lp, mut lk)
             }
-            move lf
+            (wlo, move lf, move ov)
         }
-        let np = parts.len()
-        let mchunk = light_cljs.scheduler.par_chunk_size(slots, n, 4096)
-        std.tasks.par_for_chunks_mut(mut flags.items.slice_mut(0, n), mchunk) { chunk_idx, mut ch =>
-            let base = chunk_idx * mchunk
-            for j in 0..ch.len() {
-                let idx = base + j
-                let acc: u8 = 0
-                for p in 0..np { acc = acc | parts[p][idx] }
-                ch[j] = acc
+        for sidx in 0..parts.len() {
+            let wlo = parts[sidx].0
+            let lf = parts[sidx].1
+            for j in 0..lf.len() {
+                let v = lf[j]
+                if v != 0 {
+                    flags[wlo + j] = flags[wlo + j] | v
+                }
             }
-        }
-        if np >= 4 && n >= 8192 {
-            std.tasks.par_for_chunks_mut(mut parts.items.slice_mut(0, np), 1) { _, mut ch =>
-                for elem in mut ch { elem = [] }
+            let ov = parts[sidx].2
+            if !ov.is_empty() {
+                ov.for_each({ k, v =>
+                    let idx = k.to_u64()
+                    flags[idx] = flags[idx] | v
+                })
             }
         }
     }
@@ -2662,6 +2864,22 @@ priv fn ft_compiler_name_bytes_fast(bs: [u8], s: u64, e: u64) -> bool {
     ft_compiler_name_bytes(bs, s, e)
 }
 
+priv struct FtLocalsScratch {
+    spelled_idx: Map<str, u32>
+    shadowed: Set<u64>
+    recorded: Set<u64>
+    numbers: Map<str, u32>
+}
+
+priv fn ft_locals_scratch_new() -> FtLocalsScratch {
+    FtLocalsScratch {
+        spelled_idx: Map.with_capacity(64),
+        shadowed: Set.new(),
+        recorded: Set.new(),
+        numbers: Map.with_capacity(64)
+    }
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn ft_locals_build_fast(
@@ -2675,7 +2893,12 @@ priv fn ft_locals_build_fast(
     kpb: [u8]
     remap: [u64]
     canon_k_names: [str]
+    mut sc_buf: FtLocalsScratch
 ) -> FtLocals {
+    sc_buf.spelled_idx.clear()
+    sc_buf.shadowed.clear()
+    sc_buf.recorded.clear()
+    sc_buf.numbers.clear()
     let nd = res.declarations.len()
     let nscopes = res.parents.len()
     let named: Vec<bool> = Vec.with_capacity(nd)
@@ -2690,13 +2913,12 @@ priv fn ft_locals_build_fast(
             }
         }
     }
-    let spelled_idx: Map<str, u32> = Map.new()
     let spelled_lists: Vec<Vec<u64>> = []
     let decl_name_id = std.Vec.filled(nd, 0xFFFFFFFFu32)
     for i in 0..nd {
         let nm = res.declarations[i].name
         if light_cljs.terse.compiler_name(nm) {
-            let lid: u32 = match spelled_idx.get_cloned(nm) {
+            let lid: u32 = match sc_buf.spelled_idx.get_cloned(nm) {
                 .Some(existing) => {
                     spelled_lists[existing.to_u64()].push(i)
                     existing
@@ -2704,7 +2926,7 @@ priv fn ft_locals_build_fast(
                 .None => {
                     let li = spelled_lists.len().to_u32()
                     spelled_lists.push([i])
-                    spelled_idx.insert(nm.clone(), li)
+                    sc_buf.spelled_idx.insert(nm.clone(), li)
                     li
                 }
             }
@@ -2716,14 +2938,13 @@ priv fn ft_locals_build_fast(
     for pe in res.parameter_expressions {
         if pe < nscopes { init_flags[pe] = true }
     }
-    let shadowed: Set<u64> = Set.new()
     let misread = std.Vec.filled(num_names, false)
     for i in 0..nd {
         let nid = decl_name_id[i]
         if nid == 0xFFFFFFFFu32 { continue }
         let sc = res.declarations[i].scope
         if spelled_lists[nid.to_u64()].len() > 1 {
-            let _ = shadowed.insert((sc << 32) | nid.to_u64())
+            let _ = sc_buf.shadowed.insert((sc << 32) | nid.to_u64())
         }
         if sc < nscopes && init_flags[sc] {
             misread[nid.to_u64()] = true
@@ -2739,7 +2960,7 @@ priv fn ft_locals_build_fast(
                 let nid64 = nid.to_u64()
                 let cur = occ.scope
                 while cur != target && cur != light_cljs.js_syntax.NO_SCOPE {
-                    if shadowed.contains((cur << 32) | nid64) {
+                    if sc_buf.shadowed.contains((cur << 32) | nid64) {
                         misread[nid64] = true
                         break
                     }
@@ -2778,9 +2999,7 @@ priv fn ft_locals_build_fast(
     }
     let n_decl_scopes = starts.len() - 1
     let crossing: Vec<Vec<u32>> = std.Vec.filled(n_decl_scopes, [])
-    let recorded: Set<u64> = Set.new()
     let words: Vec<str> = []
-    let numbers: Map<str, u32> = Map.new()
     let of_token = std.Vec.filled(tokens.len(), FT_NO_LOCAL)
     let count = std.Vec.filled(nlocals.to_u64(), 0u32)
     let first = std.Vec.filled(nlocals.to_u64(), 0xFFFFFFFFu32)
@@ -2804,12 +3023,12 @@ priv fn ft_locals_build_fast(
             let te = tokens[i].end.to_u64()
             if !ft_compiler_name_bytes_fast(bs, ts, te) { continue }
             let word = ft_canonical_k_bytes(source, bs, ts, te, has_k_prefix, k_prefix, kpb, remap, canon_k_names)
-            let num: u32 = match numbers.get_cloned(word) {
+            let num: u32 = match sc_buf.numbers.get_cloned(word) {
                 .Some(n) => n
                 .None => {
                     let n = words.len().to_u32()
                     words.push(word.clone())
-                    numbers.insert(move word, n)
+                    sc_buf.numbers.insert(move word, n)
                     n
                 }
             }
@@ -2818,7 +3037,7 @@ priv fn ft_locals_build_fast(
         let sc = up[occ.scope]
         while sc != target && sc != light_cljs.js_syntax.NO_SCOPE {
             let rkey = (sc << 32) | key.to_u64()
-            if !recorded.insert(rkey) { break }
+            if !sc_buf.recorded.insert(rkey) { break }
             crossing[declaring[sc].to_u64()].push(key)
             let par = res.parents[sc]
             sc = if par == light_cljs.js_syntax.NO_SCOPE { light_cljs.js_syntax.NO_SCOPE } else { up[par] }
@@ -2899,12 +3118,14 @@ priv fn ft_locals_assign_names_fast(
 
 @inline(never)
 @overflow(wrap)
-priv fn ft_lex_one_slice_fast(
+priv fn ft_lex_slice_into(
     sl: light_cljs.terse.TerseSlice
     sidx: u64
     check_capture: bool
     spelled: Set<str>
     canon_k_names: [str]
+    mut meta: FtMetaAcc
+    mut sc_buf: FtLocalsScratch
 ) -> Option<FtSliceLexed> {
     let source = sl.source
     if source.len() >= 0xFFFFFFFFu64 { return .None }
@@ -2931,15 +3152,13 @@ priv fn ft_lex_one_slice_fast(
     let resolved_ok = false
     let first_top_decl: Option<u8> = .None
     let last_top_decl: Option<u8> = .None
-    let top_decls: Set<str> = Set.new()
-    let disqualified: Set<str> = Set.new()
-    let occ_words: Set<str> = Set.new()
     match res_try {
         .Ok(res) => {
-            locals = ft_locals_build_fast(source, bs, tokens.view_of(), in_raw.view_of(), res, sl.has_k_prefix, sl.k_prefix, kpb, sl.remap.view_of(), canon_k_names)
+            locals = ft_locals_build_fast(source, bs, tokens.view_of(), in_raw.view_of(), res, sl.has_k_prefix, sl.k_prefix, kpb, sl.remap.view_of(), canon_k_names, mut sc_buf)
             for d in res.declarations {
                 if d.scope == 0 && d.token.is_some() && light_cljs.terse.compiler_name(d.name) && !ft_operand_local(d.name) {
-                    let _ = top_decls.insert(ft_canonical_k_str(d.name, sl.has_k_prefix, sl.k_prefix, sl.remap.view_of(), canon_k_names))
+                    let td_w = ft_canonical_k_str(d.name, sl.has_k_prefix, sl.k_prefix, sl.remap.view_of(), canon_k_names)
+                    if !meta.top_decls.contains(td_w) { let _ = meta.top_decls.insert(move td_w) }
                 }
             }
             for i in 0..res.occurrences.len() {
@@ -2950,9 +3169,9 @@ priv fn ft_lex_one_slice_fast(
                     if !ft_compiler_name_bytes_fast(bs, ts, te) { continue }
                     let word = ft_canonical_k_bytes(source, bs, ts, te, sl.has_k_prefix, sl.k_prefix, kpb, sl.remap.view_of(), canon_k_names)
                     if in_raw[i] || occ.shorthand {
-                        let _ = disqualified.insert(move word)
+                        if !meta.disqualified.contains(word) { let _ = meta.disqualified.insert(move word) }
                     } else {
-                        let _ = occ_words.insert(move word)
+                        if !meta.occ_words.contains(word) { let _ = meta.occ_words.insert(move word) }
                     }
                 }
             }
@@ -2972,8 +3191,6 @@ priv fn ft_lex_one_slice_fast(
             joins[i + 1] = .Keep
         }
     }
-    let wstats: Map<str, FtWordStat> = Map.new()
-    let excluded: Set<str> = Set.new()
     for i in 0..tokens.len() {
         let tok = tokens[i]
         if tok.kind != .Name { continue }
@@ -2982,13 +3199,14 @@ priv fn ft_lex_one_slice_fast(
         let te = tok.end.to_u64()
         if ft_compiler_name_bytes_fast(bs, ts, te) && !in_raw[i] {
             let word = ft_canonical_k_bytes(source, bs, ts, te, sl.has_k_prefix, sl.k_prefix, kpb, sl.remap.view_of(), canon_k_names)
-            match wstats.lookup(word) {
-                .Some(st) => wstats.insert(move word, FtWordStat { count: st.count + 1, slice_idx: st.slice_idx, tok_pos: st.tok_pos, tie: st.tie })
-                .None => wstats.insert(move word, FtWordStat { count: 1, slice_idx: sidx, tok_pos: i, tie: 0 })
-            }
+            let _ = meta.word_stats.update_or_insert(
+                move word,
+                { => FtWordStat { count: 1, slice_idx: sidx, tok_pos: i, tie: 0 } },
+                { mut st => st.count += 1 }
+            )
         } else {
             let rw = ft_slice_str(source, ts, te)
-            let _ = excluded.insert(move rw)
+            if !meta.excluded.contains(rw) { let _ = meta.excluded.insert(move rw) }
         }
     }
     .Some(FtSliceLexed {
@@ -3002,11 +3220,11 @@ priv fn ft_lex_one_slice_fast(
         captured_by_units: captured
         first_top_decl
         last_top_decl
-        word_stats: wstats
-        excluded
-        top_decls
-        disqualified
-        occ_words
+        word_stats: Map.new()
+        excluded: Set.new()
+        top_decls: Set.new()
+        disqualified: Set.new()
+        occ_words: Set.new()
     })
 }
 
@@ -3365,7 +3583,7 @@ priv fn ft_write_token_bytes_fast(
 
 @inline(never)
 @overflow(wrap)
-priv fn ft_rewrite_one_slice_fast(
+priv fn ft_rewrite_one_slice_with_cands(
     sl: light_cljs.terse.TerseSlice
     lexed: FtSliceLexed
     global_names: Map<str, str>
@@ -3374,11 +3592,11 @@ priv fn ft_rewrite_one_slice_fast(
     use_nested: bool
     canon_k_names: [str]
     count_lkeys: bool
+    mut cands: FtCandidatesFast
 ) -> FtSliceRewritten {
     let source = sl.source
     let bs: [u8] = source
     let kpb: [u8] = sl.k_prefix
-    let cands = ft_cands_new()
     let lnames = ft_locals_assign_names_fast(
         lexed.locals
         global_names
@@ -3549,6 +3767,182 @@ priv fn FtSliceLexed.empty() -> FtSliceLexed {
     }
 }
 
+priv struct FtMetaAcc {
+    word_stats: Map<str, FtWordStat>
+    excluded: Set<str>
+    top_decls: Set<str>
+    disqualified: Set<str>
+    occ_words: Set<str>
+}
+
+priv fn ft_meta_merge_pair(mut left: FtMetaAcc, move right: FtMetaAcc) {
+    let rentries = right.word_stats.into_entries()
+    for (w, st) in move rentries {
+        let add_cnt = st.count
+        let _ = left.word_stats.update_or_insert(
+            move w,
+            { => st },
+            { mut prev => prev.count += add_cnt }
+        )
+    }
+    for x in right.excluded.items_view() {
+        if !left.excluded.contains(x) { let _ = left.excluded.insert(x.clone()) }
+    }
+    for x in right.top_decls.items_view() {
+        if !left.top_decls.contains(x) { let _ = left.top_decls.insert(x.clone()) }
+    }
+    for x in right.disqualified.items_view() {
+        if !left.disqualified.contains(x) { let _ = left.disqualified.insert(x.clone()) }
+    }
+    for x in right.occ_words.items_view() {
+        if !left.occ_words.contains(x) { let _ = left.occ_words.insert(x.clone()) }
+    }
+}
+
+@overflow(wrap)
+priv fn ft_constrained_short_names_stats_fast(
+    move stats: Map<str, FtWordStat>
+    is_excluded: (str) -> bool
+    avoid: Map<str, Set<str>>
+) -> Map<str, str> {
+    let has_avoid = !avoid.is_empty()
+    let entries = stats.into_entries()
+    let n = entries.len()
+    let order_words: Vec<str> = Vec.with_capacity(n)
+    let order_stats: Vec<FtWordStat> = Vec.with_capacity(n)
+    for (word, st) in move entries {
+        order_words.push(move word)
+        order_stats.push(st)
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by({ a, b =>
+        let sa = order_stats[a]
+        let sb = order_stats[b]
+        if sa.count > sb.count { .Less }
+        else if sa.count < sb.count { .Greater }
+        else { ft_cmp_word_pos(sa, sb) }
+    })
+    let gen = light_cljs.js_syntax.NameGenerator.new()
+    let generated: Vec<str> = []
+    let taken: Vec<bool> = []
+    let free: u64 = 0
+    let chosen: Vec<u64> = Vec.with_capacity(n)
+    let word_has_av: Vec<bool> = if has_avoid { Vec.with_capacity(n) } else { [] }
+    for pos in 0..n {
+        let word = order_words[order[pos]]
+        let has_av = has_avoid && word.starts_with("rt$$") && avoid.contains(word)
+        if has_avoid { word_has_av.push(has_av) }
+        while free < taken.len() && taken[free] { free += 1 }
+        let at = free
+        while true {
+            if at == generated.len() {
+                let nm = ""
+                while true {
+                    let cand = gen.next()
+                    if !is_excluded(cand) { nm = cand; break }
+                }
+                generated.push(nm)
+                taken.push(false)
+            }
+            let av_hit = has_av && match avoid.get_view(word) {
+                .Some(s) => s.contains(generated[at])
+                .None => false
+            }
+            if !taken[at] && !av_hit { break }
+            at += 1
+        }
+        taken[at] = true
+        chosen.push(at)
+    }
+    let max_len: u64 = 0
+    for c in chosen {
+        let ln = generated[c].len()
+        if ln > max_len { max_len = ln }
+    }
+    let batches: Vec<Vec<u64>> = Vec.with_capacity(max_len + 1)
+    for _ in 0..(max_len + 1) { batches.push([]) }
+    for pos in 0..n {
+        let no_av = !has_avoid || !word_has_av[pos]
+        if no_av {
+            let ln = generated[chosen[pos]].len()
+            batches[ln].push(pos)
+        }
+    }
+    for batch in batches {
+        if batch.is_empty() { continue }
+        let slots_v: Vec<u64> = Vec.with_capacity(batch.len())
+        for pos in batch { slots_v.push(chosen[pos]) }
+        slots_v.sort()
+        let ws = batch.clone()
+        ws.sort_by({ a, b => ft_cmp_word_pos(order_stats[order[a]], order_stats[order[b]]) })
+        for i in 0..ws.len() { chosen[ws[i]] = slots_v[i] }
+    }
+    let names: Map<str, str> = Map.with_capacity(n)
+    for pos in 0..n {
+        let w = std.mem.replace(mut order_words[order[pos]], "")
+        names.insert(move w, generated[chosen[pos]].clone())
+    }
+    names
+}
+
+priv fn ft_meta_empty() -> FtMetaAcc {
+    FtMetaAcc {
+        word_stats: Map.new(), excluded: Set.new(), top_decls: Set.new(),
+        disqualified: Set.new(), occ_words: Set.new()
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ft_lex_batch(
+    slices: [light_cljs.terse.TerseSlice]
+    st: u64
+    en: u64
+    check_capture: bool
+    spelled: Set<str>
+    canon_k_names: [str]
+) -> (bool, Vec<FtSliceLexed>, FtMetaAcc) {
+    let meta = FtMetaAcc {
+        word_stats: Map.with_capacity(1024),
+        excluded: Set.new(),
+        top_decls: Set.new(),
+        disqualified: Set.new(),
+        occ_words: Set.new()
+    }
+    let out: Vec<FtSliceLexed> = Vec.with_capacity(en - st)
+    let sc_buf = ft_locals_scratch_new()
+    let ok = for sidx in st..en {
+        match ft_lex_slice_into(slices[sidx], sidx, check_capture, spelled, canon_k_names, mut meta, mut sc_buf) {
+            .Some(lx) => out.push(move lx)
+            .None => break false
+        }
+    } else { true }
+    (ok, move out, move meta)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn ft_rewrite_batch(
+    slices: [light_cljs.terse.TerseSlice]
+    lexed_slices: [FtSliceLexed]
+    st: u64
+    en: u64
+    global_names: Map<str, str>
+    excluded: Set<str>
+    rt: light_cljs.terse.TerseRuntime
+    use_nested: bool
+    canon_k_names: [str]
+    count_lkeys: bool
+) -> Vec<FtSliceRewritten> {
+    let cands = ft_cands_new()
+    let out: Vec<FtSliceRewritten> = Vec.with_capacity(en - st)
+    for sidx in st..en {
+        out.push(ft_rewrite_one_slice_with_cands(slices[sidx], lexed_slices[sidx], global_names, excluded, rt, use_nested, canon_k_names, count_lkeys, mut cands))
+    }
+    out
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn terse_program_slices_fast_with_slots(
@@ -3580,57 +3974,91 @@ priv fn terse_program_slices_fast_with_slots(
         }
     }
     let check_capture = has_runtime && runtime.can_nest
-    let lexed_opts: Vec<Option<FtSliceLexed>> = if slots.count > 1 && slices.len() > 1 {
-        std.tasks.for_n_bounded(slices.len(), slots.count) { sidx =>
-            ft_lex_one_slice_fast(slices[sidx], sidx, check_capture, spelled, canon_k_names)
+    let n_slices = slices.len()
+    let num_w: u64 = if slots.count > 1 && n_slices > 1 {
+        if slots.count < n_slices { slots.count } else { n_slices }
+    } else {
+        1
+    }
+    let batch_bounds: Vec<(u64, u64)> = Vec.with_capacity(num_w)
+    if num_w <= 1 || n_slices <= 1 {
+        if n_slices > 0 { batch_bounds.push((0, n_slices)) }
+    } else {
+        let total_b: u64 = 0
+        for si in 0..n_slices { total_b += slices[si].source.len() }
+        let target = (total_b + num_w - 1) / num_w
+        if target == 0 { target = 1 }
+        let cur_st: u64 = 0
+        let cur_b: u64 = 0
+        for si in 0..n_slices {
+            let slen = slices[si].source.len()
+            let rem_w = num_w - batch_bounds.len()
+            if rem_w <= 1 {
+                batch_bounds.push((cur_st, n_slices))
+                cur_st = n_slices
+                break
+            }
+            if slen >= target {
+                if cur_st < si {
+                    batch_bounds.push((cur_st, si))
+                }
+                batch_bounds.push((si, si + 1))
+                cur_st = si + 1
+                cur_b = 0
+            } else {
+                cur_b += slen
+                if cur_b >= target {
+                    batch_bounds.push((cur_st, si + 1))
+                    cur_st = si + 1
+                    cur_b = 0
+                }
+            }
+        }
+        if cur_st < n_slices {
+            batch_bounds.push((cur_st, n_slices))
+        }
+    }
+    let actual_w = batch_bounds.len()
+    let lex_batches: Vec<(bool, Vec<FtSliceLexed>, FtMetaAcc)> = if actual_w > 1 {
+        std.tasks.for_n_bounded(actual_w, slots.count) { wi =>
+            let (st, en) = batch_bounds[wi]
+            ft_lex_batch(slices.view_of(), st, en, check_capture, spelled, canon_k_names)
         }
     } else {
-        let acc: Vec<Option<FtSliceLexed>> = Vec.with_capacity(slices.len())
-        for sidx in 0..slices.len() {
-            acc.push(ft_lex_one_slice_fast(slices[sidx], sidx, check_capture, spelled, canon_k_names))
-        }
-        acc
+        let single_b: Vec<(bool, Vec<FtSliceLexed>, FtMetaAcc)> = [ft_lex_batch(slices.view_of(), 0, n_slices, check_capture, spelled, canon_k_names)]
+        single_b
     }
-    let need_fallback = for sidx in 0..lexed_opts.len() {
-        if lexed_opts[sidx].is_none() { break true }
+    let need_fallback = for wi in 0..lex_batches.len() {
+        if !lex_batches[wi].0 { break true }
     } else { false }
     if need_fallback {
         return light_cljs.terse.terse_program_slices(rt, manifest, slices, canon_k_names, runtime_opt, package_imports, opts)
     }
-    let lexed_slices: Vec<FtSliceLexed> = Vec.with_capacity(lexed_opts.len())
-    for opt in move lexed_opts {
-        if opt is .Some(lx) { lexed_slices.push(move lx) }
-    }
-
-    let gstats: Map<str, FtWordStat> = Map.new()
-    let excluded: Set<str> = Set.new()
-    let top_decls: Set<str> = Set.new()
-    let disqualified: Set<str> = Set.new()
-    let occ_words: Set<str> = Set.new()
+    let lexed_slices: Vec<FtSliceLexed> = Vec.with_capacity(n_slices)
     let any_captured = false
     let all_resolved = true
-    for sl in lexed_slices {
-        if sl.captured_by_units { any_captured = true }
-        if !sl.resolved_ok { all_resolved = false }
-        sl.word_stats.for_each({ w, st =>
-            match gstats.lookup(w) {
-                .Some(prev) => gstats.insert(w.clone(), FtWordStat { count: prev.count + st.count, slice_idx: prev.slice_idx, tok_pos: prev.tok_pos, tie: prev.tie })
-                .None => gstats.insert(w.clone(), st)
-            }
-        })
-        for x in sl.excluded.items_view() {
-            if !excluded.contains(x) { let _ = excluded.insert(x.clone()) }
+    let merged_meta = if lex_batches.is_empty() {
+        ft_meta_empty()
+    } else {
+        std.mem.replace(mut lex_batches[0].2, ft_meta_empty())
+    }
+    for wi in 0..lex_batches.len() {
+        if wi > 0 {
+            let wm = std.mem.replace(mut lex_batches[wi].2, ft_meta_empty())
+            ft_meta_merge_pair(mut merged_meta, move wm)
         }
-        for x in sl.top_decls.items_view() {
-            if !top_decls.contains(x) { let _ = top_decls.insert(x.clone()) }
-        }
-        for x in sl.disqualified.items_view() {
-            if !disqualified.contains(x) { let _ = disqualified.insert(x.clone()) }
-        }
-        for x in sl.occ_words.items_view() {
-            if !occ_words.contains(x) { let _ = occ_words.insert(x.clone()) }
+        let lxs = std.mem.replace(mut lex_batches[wi].1, [])
+        for lx in move lxs {
+            if lx.captured_by_units { any_captured = true }
+            if !lx.resolved_ok { all_resolved = false }
+            lexed_slices.push(move lx)
         }
     }
+    let gstats = move merged_meta.word_stats
+    let excluded = move merged_meta.excluded
+    let top_decls = move merged_meta.top_decls
+    let disqualified = move merged_meta.disqualified
+    let occ_words = move merged_meta.occ_words
     let use_nested = has_runtime && runtime.can_nest && !any_captured && all_resolved
         && !(for sp in spelled.items_view() { if excluded.contains(sp.clone()) { break true } } else { false })
         && !(for b in runtime.bindings { if rt.keeps_name(b) && disqualified.contains("rt$$$b") { break true } } else { false })
@@ -3645,13 +4073,14 @@ priv fn terse_program_slices_fast_with_slots(
             let word = "rt$$${runtime.bindings[pos]}"
             let _ = top_decls.insert(word.clone())
             let rt_pos = FtWordStat { count: 1, slice_idx: 0, tok_pos: rt_first_tok, tie: (pos + 1).to_u32() }
-            match gstats.lookup(word) {
-                .Some(prev) => {
+            let _ = gstats.update_or_insert(
+                move word,
+                { => rt_pos },
+                { mut prev =>
                     let best = if ft_cmp_word_pos(rt_pos, prev) == .Less { rt_pos } else { prev }
-                    gstats.insert(word, FtWordStat { count: prev.count + 1, slice_idx: best.slice_idx, tok_pos: best.tok_pos, tie: best.tie })
+                    prev = FtWordStat { count: prev.count + 1, slice_idx: best.slice_idx, tok_pos: best.tok_pos, tie: best.tie }
                 }
-                .None => gstats.insert(word, rt_pos)
-            }
+            )
         }
         if use_nested {
             for ui in 0..rt.units.len() {
@@ -3671,19 +4100,20 @@ priv fn terse_program_slices_fast_with_slots(
     let global_names: Map<str, str> = Map.new()
     let non_top_names_for_rooted: Vec<str> = []
     if all_resolved {
-        let non_top_stats: Map<str, FtWordStat> = Map.new()
+        let non_top_stats: Map<str, FtWordStat> = Map.with_capacity(gstats.len())
         let top_words: Vec<str> = Vec.with_capacity(top_decls.len())
         let top_stats: Vec<FtWordStat> = Vec.with_capacity(top_decls.len())
-        gstats.for_each({ w, st =>
+        let g_entries = gstats.into_entries()
+        for (w, st) in move g_entries {
             if top_decls.contains(w) && !disqualified.contains(w) {
-                top_words.push(w.clone())
+                top_words.push(move w)
                 top_stats.push(st)
             } else {
-                non_top_stats.insert(w.clone(), st)
+                non_top_stats.insert(move w, st)
             }
-        })
-        global_names = ft_constrained_short_names_stats(
-            non_top_stats
+        }
+        global_names = ft_constrained_short_names_stats_fast(
+            move non_top_stats
             { nm: str => light_cljs.terse.exclude_slice_global(rt, excluded, use_nested, nm) }
             avoid
         )
@@ -3701,22 +4131,23 @@ priv fn terse_program_slices_fast_with_slots(
             else if sa.count < sb.count { .Greater }
             else { ft_cmp_word_pos(sa, sb) }
         })
+        let has_avoid = !avoid.is_empty()
         let cands = FtCandidates { names: [], gen: light_cljs.js_syntax.NameGenerator.new() }
         let assigned = ft_constrained_scope_assign(
             order.view_of()
             top_avoided
             mut cands
             { nm: str => light_cljs.terse.exclude_slice_global(rt, excluded, use_nested, nm) }
-            { idx => match avoid.get_view(top_words[idx]) { .Some(st) => st.len() > 0, .None => false } }
-            { idx, nm => match avoid.get_view(top_words[idx]) { .Some(st) => st.contains(nm), .None => false } }
+            { idx => has_avoid && top_words[idx].starts_with("rt$$") && match avoid.get_view(top_words[idx]) { .Some(st) => st.len() > 0, .None => false } }
+            { idx, nm => has_avoid && top_words[idx].starts_with("rt$$") && match avoid.get_view(top_words[idx]) { .Some(st) => st.contains(nm), .None => false } }
             { idx => top_stats[idx] }
         )
         for (idx, short) in assigned {
             global_names.insert(top_words[idx].clone(), short.clone())
         }
     } else {
-        global_names = ft_constrained_short_names_stats(
-            gstats
+        global_names = ft_constrained_short_names_stats_fast(
+            move gstats
             { nm: str => light_cljs.terse.exclude_slice_global(rt, excluded, use_nested, nm) }
             avoid
         )
@@ -3889,20 +4320,23 @@ priv fn terse_program_slices_fast_with_slots(
     }
     let prefix = std.bytes.Bytes.into_str(move prefix_b) ?? ""
 
-    let rewritten: Vec<FtSliceRewritten> = if slots.count > 1 && slices.len() > 1 {
-        std.tasks.for_n_bounded(slices.len(), slots.count) { sidx =>
-            ft_rewrite_one_slice_fast(slices[sidx], lexed_slices[sidx], global_names, excluded, rt, use_nested, canon_k_names, count_lkeys)
+    let rewritten: Vec<FtSliceRewritten> = if actual_w > 1 {
+        let rw_batches = std.tasks.for_n_bounded(actual_w, slots.count) { wi =>
+            let (st, en) = batch_bounds[wi]
+            ft_rewrite_batch(slices.view_of(), lexed_slices.view_of(), st, en, global_names, excluded, rt, use_nested, canon_k_names, count_lkeys)
         }
+        let flat: Vec<FtSliceRewritten> = Vec.with_capacity(n_slices)
+        for rb in move rw_batches {
+            for r in move rb { flat.push(move r) }
+        }
+        flat
     } else {
-        let acc: Vec<FtSliceRewritten> = Vec.with_capacity(slices.len())
-        for sidx in 0..slices.len() {
-            acc.push(ft_rewrite_one_slice_fast(slices[sidx], lexed_slices[sidx], global_names, excluded, rt, use_nested, canon_k_names, count_lkeys))
-        }
-        acc
+        ft_rewrite_batch(slices.view_of(), lexed_slices.view_of(), 0, n_slices, global_names, excluded, rt, use_nested, canon_k_names, count_lkeys)
     }
 
     if slots.count > 1 && lexed_slices.len() >= 4 {
-        std.tasks.par_for_chunks_mut(mut lexed_slices.items.slice_mut(0, lexed_slices.len()), 1) { _, mut ch =>
+        let ldrop_chunk = light_cljs.scheduler.uniform_chunk_size(slots, lexed_slices.len(), 1)
+        std.tasks.par_for_chunks_mut(mut lexed_slices.items.slice_mut(0, lexed_slices.len()), ldrop_chunk) { _, mut ch =>
             for elem in mut ch { elem = FtSliceLexed.empty() }
         }
     }
@@ -4034,7 +4468,8 @@ priv fn terse_program_slices_fast_with_slots(
     total_len += suffix_exact.len()
     pieces.push(suffix_exact)
     if slots.count > 1 && slices.len() >= 4 {
-        std.tasks.par_for_chunks_mut(mut slices.items.slice_mut(0, slices.len()), 1) { _, mut ch =>
+        let sdrop_chunk = light_cljs.scheduler.uniform_chunk_size(slots, slices.len(), 1)
+        std.tasks.par_for_chunks_mut(mut slices.items.slice_mut(0, slices.len()), sdrop_chunk) { _, mut ch =>
             for elem in mut ch {
                 elem = light_cljs.terse.TerseSlice {
                     source: ""
@@ -4148,6 +4583,204 @@ priv fn pack_parallel_terse_fast_with_slots(
     }
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn merge_parallel_constants_head_fast(
+    mut outs: Vec<SliceOutput>
+    slice: bool
+    mapped: bool
+    app: Application
+) -> ConstantHead {
+    let total_c: u64 = 0
+    for sidx in 0..outs.len() { total_c += outs[sidx].constants.len() }
+    let canon_numbers: Map<ConstantKey, u64> = Map.with_capacity(total_c)
+    let call_changes: Map<u64, Vec<(u64, bool)>> = Map.new()
+    let canon_lazy: Vec<bool> = Vec.with_capacity(total_c)
+    let lazy_reads: Map<u64, u64> = Map.new()
+    let lazy_literals: Vec<LazyLiteral> = []
+    let canon_composites: u64 = 0
+    let canon_functions: u64 = 0
+    let canon_decls = std.bytes.Bytes.with_capacity(total_c * 32)
+    let canon_marks = light_cljs.source_map.Marks.new()
+    let canon_rk: Vec<RecordKitSite> = []
+    let remaps: Vec<Vec<u64>> = Vec.with_capacity(outs.len())
+    if slice {
+        for sidx in 0..outs.len() {
+            let entries = std.mem.replace(mut outs[sidx].constants, [])
+            let remap: Vec<u64> = Vec.with_capacity(entries.len())
+            let changed: Vec<(u64, bool)> = []
+            let new_entries: Vec<(u64, u64)> = []
+            for lid in 0..entries.len() {
+                let dkey = remap_constant_key(entries[lid].key, remap.view_of())
+                let next_cid = canon_lazy.len()
+                let slot = canon_numbers.ensure(move dkey, next_cid)
+                let cid = canon_numbers.values_view()[slot]
+                if cid != next_cid {
+                    if canon_lazy[cid] { lazy_reads.insert(cid, 2) }
+                    if canon_lazy[cid] != entries[lid].is_lazy {
+                        changed.push((lid, canon_lazy[cid]))
+                    }
+                    remap.push(cid)
+                } else {
+                    canon_lazy.push(entries[lid].is_lazy)
+                    if entries[lid].key is .Composite { .. } { canon_composites += 1 }
+                    if entries[lid].key is .Method { .. } { canon_functions += 1 }
+                    remap.push(cid)
+                    new_entries.push((lid, cid))
+                }
+            }
+            new_entries.sort_by({ a, b =>
+                let fa = entries[a.0].finalized_order
+                let fb = entries[b.0].finalized_order
+                if fa < fb { .Less } else if fa > fb { .Greater } else { .Equal }
+            })
+            let kp = "k${sidx}_"
+            for ni in 0..new_entries.len() {
+                let (lid, cid) = new_entries[ni]
+                let ent_val = entries[lid].value
+                let needs_rw = (entries[lid].key is .Composite { .. } || entries[lid].key is .Shape { .. } || entries[lid].key is .Method { .. }) && ent_val.contains(kp)
+                if needs_rw {
+                    let empty_raw: [ByteRange; 0] = []
+                    let (rw, anc) = rewrite_slice_k_names(ent_val, empty_raw, kp, remap.view_of(), changed.view_of())
+                    if mapped {
+                        for mi in 0..entries[lid].marks.len() {
+                            entries[lid].marks[mi].output = light_cljs.terse.renamed_offset(anc.view_of(), entries[lid].marks[mi].output)
+                        }
+                    }
+                    for rki in 0..entries[lid].record_kit_sites.len() {
+                        let st = light_cljs.terse.renamed_offset(anc.view_of(), entries[lid].record_kit_sites[rki].range.start)
+                        let en = light_cljs.terse.renamed_offset(anc.view_of(), entries[lid].record_kit_sites[rki].range.end)
+                        entries[lid].record_kit_sites[rki].range = ByteRange { start: st, end: en }
+                    }
+                    entries[lid].value = move rw
+                }
+                let start = canon_decls.len()
+                constant_prefix(mut canon_decls, app, cid, entries[lid].is_lazy)
+                let at = canon_decls.len()
+                if outs[sidx].has_marks {
+                    let emarks = std.mem.replace(mut entries[lid].marks, [])
+                    canon_marks.absorb_detached(outs[sidx].marks, move emarks, at)
+                }
+                for rki in 0..entries[lid].record_kit_sites.len() {
+                    let hs = entries[lid].record_kit_sites[rki]
+                    canon_rk.push(RecordKitSite { range: ByteRange { start: hs.range.start + at, end: hs.range.end + at }, expr: hs.expr, prefix: hs.prefix, sole: hs.sole })
+                }
+                canon_decls.push_str(entries[lid].value)
+                canon_decls.push_str(";\n")
+                if app.terse && entries[lid].is_lazy && entries[lid].key is .Composite { .. } {
+                    lazy_reads.insert(cid, outs[sidx].lazy_reads.lookup(lid) ?? 0)
+                    lazy_literals.push(LazyLiteral { number: cid, start, value: at, end: canon_decls.len() })
+                }
+            }
+            if !changed.is_empty() { call_changes.insert(sidx, move changed) }
+            remaps.push(move remap)
+        }
+    } else {
+        for _ in 0..outs.len() { remaps.push([]) }
+    }
+    let inlined = inline_lazy_literals(
+        lazy_literals.view_of(), lazy_reads, mut canon_decls, mut canon_marks.list, mut canon_rk
+    )
+    ConstantHead {
+        inlined
+        canon_numbers
+        canon_lazy
+        canon_composites
+        canon_functions
+        canon_decls
+        canon_marks
+        canon_rk
+        call_changes
+        remaps
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn merge_parallel_constants_fast_with_slots(
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    app: Application
+    mut outs: Vec<SliceOutput>
+    mut merged_rt: light_cljs.runtime_slice.RuntimeRoots
+    slice: bool
+    mapped: bool
+    slots: light_cljs.scheduler.Slots
+) -> MergedConstants needs { std.tasks.Tasks } {
+    let head = merge_parallel_constants_head_fast(mut outs, slice, mapped, app)
+    let any_rk = !head.canon_rk.is_empty() || for i in 0..outs.len() { if !outs[i].record_kit_sites.is_empty() { break true } } else { false }
+    if slice && any_rk {
+        let kits = record_kit_parts(merged_rt.record_kits(manifest), app.has_inference, app.inference)
+        if kits.any() {
+            let fkw: Map<str, u64> = if kits.lookup || kits.assoc {
+                collect_field_keywords(prog, outs.view_of(), head.canon_rk.view_of(), mut head, mut merged_rt)
+            } else { Map.new() }
+            if slots.count > 1 && outs.len() > 1 {
+                let spliced = std.tasks.for_n_bounded(outs.len(), slots.count) { si =>
+                    let added_rt = light_cljs.runtime_slice.RuntimeRoots.new()
+                    let out_b = outs[si].output.view_of()
+                    if outs[si].record_kit_sites.is_empty() {
+                        let empty_raw: Vec<ByteRange> = []
+                        let empty_ml: Vec<light_cljs.source_map.Mark> = []
+                        (std.bytes.Bytes.new(), move empty_raw, move empty_ml, move added_rt, false)
+                    } else {
+                        let buf = std.bytes.Bytes.with_capacity(out_b.len() + outs[si].record_kit_sites.len() * 512)
+                        buf.push_bytes(out_b)
+                        let raw_copy: Vec<ByteRange> = Vec.with_capacity(outs[si].raw_segments.len())
+                        for ri in 0..outs[si].raw_segments.len() { raw_copy.push(outs[si].raw_segments[ri]) }
+                        let ml: Vec<light_cljs.source_map.Mark> = if outs[si].has_marks {
+                            let mc: Vec<light_cljs.source_map.Mark> = Vec.with_capacity(outs[si].marks.list.len())
+                            for mi in 0..outs[si].marks.list.len() { mc.push(outs[si].marks.list[mi]) }
+                            mc
+                        } else { [] }
+                        let sites_c: Vec<RecordKitSite> = Vec.with_capacity(outs[si].record_kit_sites.len())
+                        for ri in 0..outs[si].record_kit_sites.len() {
+                            let s = outs[si].record_kit_sites[ri]
+                            sites_c.push(RecordKitSite { range: s.range, expr: s.expr, prefix: s.prefix, sole: s.sole })
+                        }
+                        splice_record_kits_into(prog, manifest, mut buf, mut raw_copy, outs[si].has_marks, mut ml, sites_c.view_of(), kits, fkw, mut added_rt)
+                        (move buf, move raw_copy, move ml, move added_rt, true)
+                    }
+                }
+                for si in 0..spliced.len() {
+                    if spliced[si].4 {
+                        outs[si].record_kit_sites = []
+                        outs[si].output = std.mem.replace(mut spliced[si].0, std.bytes.Bytes.new())
+                        outs[si].raw_segments = std.mem.replace(mut spliced[si].1, [])
+                        if outs[si].has_marks {
+                            outs[si].marks.list = std.mem.replace(mut spliced[si].2, [])
+                        }
+                        merged_rt.extend(spliced[si].3)
+                    }
+                }
+            } else {
+                for out_s in mut outs {
+                    if !out_s.record_kit_sites.is_empty() {
+                        let sites = std.mem.replace(mut out_s.record_kit_sites, [])
+                        let ml: Vec<light_cljs.source_map.Mark> = if out_s.has_marks { std.mem.replace(mut out_s.marks.list, []) } else { [] }
+                        splice_record_kits_into(prog, manifest, mut out_s.output, mut out_s.raw_segments, out_s.has_marks, mut ml, sites.view_of(), kits, fkw, mut merged_rt)
+                        if out_s.has_marks { out_s.marks.list = move ml }
+                    }
+                }
+            }
+            if !head.canon_rk.is_empty() {
+                let empty_raw: Vec<ByteRange> = []
+                splice_record_kits_into(prog, manifest, mut head.canon_decls, mut empty_raw, mapped, mut head.canon_marks.list, head.canon_rk.view_of(), kits, fkw, mut merged_rt)
+            }
+        }
+    }
+    MergedConstants {
+        inlined: head.inlined
+        canon_lazy: move head.canon_lazy
+        canon_composites: head.canon_composites
+        canon_functions: head.canon_functions
+        canon_decls: move head.canon_decls
+        canon_marks: move head.canon_marks
+        call_changes: move head.call_changes
+        remaps: move head.remaps
+    }
+}
+
 /// Fast parallel single-chunk release emitter (Wave 2 Track 3).
 /// Byte-exact parity with `emit_application_parallel_with_slots`.
 @overflow(wrap)
@@ -4184,7 +4817,7 @@ pub fn emit_application_fast_with_slots(
         if !merged_rt.is_empty() { record_application_roots_into(manifest, mut merged_rt, app) }
     }
     let meta = merge_parallel_slice_meta(mut outs, module)
-    let mc = merge_parallel_constants(prog, manifest, app, mut outs, mut merged_rt, slice, mapped, slots)
+    let mc = merge_parallel_constants_fast_with_slots(prog, manifest, app, mut outs, mut merged_rt, slice, mapped, slots)
     let pool = make_constant_pool(mc)
     let embed = if slice { !merged_rt.is_empty() } else { !prog.namespace_entries.is_empty() || meta.needs_runtime }
     let hdr = build_parallel_header(
