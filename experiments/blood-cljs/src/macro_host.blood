@@ -6,6 +6,8 @@ namespace light_cljs.macro_host
 
 const BOOT_STEP_LIMIT: i64 = 200000000
 const MACRO_STEP_LIMIT: i64 = 10000000000
+const AMBIGUOUS_ORIG_ID: u64 = std.u64.MAX - 1
+const AMBIGUOUS_JS_SENTINEL: f64 = -1.0f64
 
 pub enum MacroDeltaOp {
     SetConfig { key: str, val: str }
@@ -626,7 +628,7 @@ priv fn MacroHost.init_native_shapes(mut mh: MacroHost) {
     mh.shape_vec = mh.vm.heap.alloc_shape_id()
     mh.mask_vec = build_cell_mask(mh.shape_vec, ["meta$$LKEY", "cnt$$LKEY", "shift$$LKEY", "root$$LKEY", "tail$$LKEY", "hash$$LKEY"])
     mh.shape_arr_map = mh.vm.heap.alloc_shape_id()
-    mh.mask_arr_map = build_cell_mask(mh.shape_arr_map, ["cnt$$LKEY", "arr$$LKEY"])
+    mh.mask_arr_map = build_cell_mask(mh.shape_arr_map, ["cnt$$LKEY", "arr$$LKEY", "hash$$LKEY"])
     mh.shape_arr_map_meta = mh.vm.heap.alloc_shape_id()
     mh.mask_arr_map_meta = build_cell_mask(mh.shape_arr_map_meta, ["cnt$$LKEY", "arr$$LKEY", "meta$$LKEY"])
     mh.shape_cons = mh.vm.heap.alloc_shape_id()
@@ -663,7 +665,39 @@ priv fn register_proto_chain_op(mut h: bbp.vm.eval_core.VmHeap, proto_oid: u32, 
     register_cljs_op(mut h, fv, op)
 }
 
+priv fn register_runtime_fn_by_name(mut vm: bbp.vm.eval_core.SessionVm, name: str, op: u8) {
+    let nlen = name.len()
+    let nbytes: [u8] = name
+    let match_fid: i64 = -1
+    let matches: u64 = 0
+    for fid in 0..vm.code.functions.len() {
+        let f = vm.code.functions[fid]
+        if f.name_len.to_u64() != nlen { continue }
+        let ns = f.name_start.to_u64()
+        if ns + nlen > vm.code.units.len() { continue }
+        let ok = for i in 0..nlen {
+            if vm.code.units[ns + i] != nbytes[i].to_u16() { break false }
+        } else { true }
+        if ok {
+            match_fid = fid.to_i64()
+            matches += 1
+            if matches > 1 { return }
+        }
+    }
+    if matches == 1 && match_fid >= 0 {
+        let mf = match_fid.to_u64()
+        let need = mf + 1
+        if need > vm.heap.cljs_intrin.fid_to_op.len() {
+            vm.heap.cljs_intrin.fid_to_op.resize_u8(need, 0)
+        }
+        vm.heap.cljs_intrin.fid_to_op[mf] = op
+    }
+}
+
 priv fn MacroHost.install_cljs_intrinsics(mut mh: MacroHost, core_v: bbp.vm.value.Value) {
+    if mh.vm.heap.cljs_intrin.enabled && mh.vm.heap.cljs_intrin.shape_kw != 0 {
+        return
+    }
     if mh.proto_kw_oid == 0 || mh.proto_sym_oid == 0 || mh.proto_list_oid == 0
         || mh.proto_empty_list_oid == 0 || mh.proto_cons_oid == 0 || mh.proto_vec_oid == 0
         || mh.proto_arr_map_oid == 0 || mh.proto_hash_map_oid == 0 || mh.proto_hash_set_oid == 0
@@ -788,10 +822,10 @@ priv fn MacroHost.install_cljs_intrinsics(mut mh: MacroHost, core_v: bbp.vm.valu
     mh.vm.heap.cljs_intrin.shape_idx_seq = mh.shape_idx_seq
     mh.vm.heap.cljs_intrin.mask_idx_seq = mh.mask_idx_seq
     mh.vm.heap.cljs_intrin.shape_arr_map = mh.shape_arr_map
-    mh.vm.heap.cljs_intrin.mask_arr_map = mh.mask_arr_map
+    mh.vm.heap.cljs_intrin.mask_arr_map = build_cell_mask(mh.shape_arr_map, ["cnt$$LKEY", "arr$$LKEY", "hash$$LKEY"])
     let sh_hm = mh.vm.heap.alloc_shape_id()
     mh.vm.heap.cljs_intrin.shape_hash_map = sh_hm
-    mh.vm.heap.cljs_intrin.mask_hash_map = build_cell_mask(sh_hm, ["cnt$$LKEY", "root$$LKEY", "nil$$LKEY", "lit$$LKEY"])
+    mh.vm.heap.cljs_intrin.mask_hash_map = build_cell_mask(sh_hm, ["cnt$$LKEY", "root$$LKEY", "nil$$LKEY", "lit$$LKEY", "hash$$LKEY"])
     let sh_hn = mh.vm.heap.alloc_shape_id()
     mh.vm.heap.cljs_intrin.shape_hash_node = sh_hn
     mh.vm.heap.cljs_intrin.mask_hash_node = build_cell_mask(sh_hn, ["kind", "slots", "edit", "capacity", "count"])
@@ -801,7 +835,223 @@ priv fn MacroHost.install_cljs_intrinsics(mut mh: MacroHost, core_v: bbp.vm.valu
     let sh_hs = mh.vm.heap.alloc_shape_id()
     mh.vm.heap.cljs_intrin.shape_hash_set = sh_hs
     mh.vm.heap.cljs_intrin.mask_hash_set = build_cell_mask(sh_hs, ["entries$$LKEY", "skind$$LKEY"])
+    let sh_hsm = mh.vm.heap.alloc_shape_id()
+    mh.vm.heap.cljs_intrin.shape_hash_set_map = sh_hsm
+    mh.vm.heap.cljs_intrin.mask_hash_set_map = build_cell_mask(sh_hsm, ["root", "nil", "length"])
+    let sh_atom = mh.vm.heap.alloc_shape_id()
+    mh.vm.heap.cljs_intrin.shape_atom = sh_atom
+    mh.vm.heap.cljs_intrin.mask_atom = build_cell_mask(sh_atom, ["state", "meta", "validator", "watches"])
+
+    // Core hot predicates / stack / atom / helper ops
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "peek"), bbp.vm.eval_core.CLJS_OP_PEEK)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "pop"), bbp.vm.eval_core.CLJS_OP_POP)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "atom"), bbp.vm.eval_core.CLJS_OP_ATOM)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isPositive"), bbp.vm.eval_core.CLJS_OP_POS)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isZero"), bbp.vm.eval_core.CLJS_OP_ZERO)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "inc"), bbp.vm.eval_core.CLJS_OP_INC)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "dec"), bbp.vm.eval_core.CLJS_OP_DEC)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "not"), bbp.vm.eval_core.CLJS_OP_NOT)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "identical"), bbp.vm.eval_core.CLJS_OP_IDENTICAL)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isCounted"), bbp.vm.eval_core.CLJS_OP_IS_COUNTED)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isSequential"), bbp.vm.eval_core.CLJS_OP_IS_SEQUENTIAL)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isColl"), bbp.vm.eval_core.CLJS_OP_IS_COLL)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isChunkedSeq"), bbp.vm.eval_core.CLJS_OP_IS_CHUNKED_SEQ)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isRecord"), bbp.vm.eval_core.CLJS_OP_IS_RECORD)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(mh.rt_val, "keywordFqn"), bbp.vm.eval_core.CLJS_OP_KEYWORD_FQN)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(mh.rt_val, "get"), bbp.vm.eval_core.CLJS_OP_GET)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(mh.rt_val, "vector"), bbp.vm.eval_core.CLJS_OP_VECTOR)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(mh.rt_val, "setFromArray"), bbp.vm.eval_core.CLJS_OP_SET_FROM_ARR)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(mh.rt_val, "arraySetFromArray"), bbp.vm.eval_core.CLJS_OP_SET_FROM_ARR)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(mh.rt_val, "literalSetFromArray"), bbp.vm.eval_core.CLJS_OP_LIT_SET_FROM_ARR)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "subs"), bbp.vm.eval_core.CLJS_OP_SUBS)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "compare"), bbp.vm.eval_core.CLJS_OP_COMPARE)
+    let min_fn = mh.vm.heap.get_prop(c, "min")
+    let max_fn = mh.vm.heap.get_prop(c, "max")
+    let min_oid = obj_oid_or_zero(min_fn)
+    let max_oid = obj_oid_or_zero(max_fn)
+    if min_oid != 0 && max_oid != 0 {
+        mh.vm.heap.cljs_intrin.oid_min = min_oid
+        mh.vm.heap.cljs_intrin.oid_max = max_oid
+        register_cljs_op(mut mh.vm.heap, min_fn, bbp.vm.eval_core.CLJS_OP_MINMAX)
+        register_cljs_op(mut mh.vm.heap, max_fn, bbp.vm.eval_core.CLJS_OP_MINMAX)
+    }
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "second"), bbp.vm.eval_core.CLJS_OP_SECOND)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isEmpty"), bbp.vm.eval_core.CLJS_OP_IS_EMPTY)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "notEqual"), bbp.vm.eval_core.CLJS_OP_NOT_EQUAL)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "boolean"), bbp.vm.eval_core.CLJS_OP_BOOLEAN)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "identity"), bbp.vm.eval_core.CLJS_OP_IDENTITY)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "rotateLeft"), bbp.vm.eval_core.CLJS_OP_ROTATE_LEFT)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "quot"), bbp.vm.eval_core.CLJS_OP_QUOT)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isEven"), bbp.vm.eval_core.CLJS_OP_IS_EVEN)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "mixCollectionHash"), bbp.vm.eval_core.CLJS_OP_MIX_COLL_HASH)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "stringHash"), bbp.vm.eval_core.CLJS_OP_STRING_HASH)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "name"), bbp.vm.eval_core.CLJS_OP_NAME)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "namespace"), bbp.vm.eval_core.CLJS_OP_NAMESPACE)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isOdd"), bbp.vm.eval_core.CLJS_OP_IS_ODD)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isNegative"), bbp.vm.eval_core.CLJS_OP_IS_NEG)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isTrue"), bbp.vm.eval_core.CLJS_OP_IS_TRUE)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isFalse"), bbp.vm.eval_core.CLJS_OP_IS_FALSE)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isUndefined"), bbp.vm.eval_core.CLJS_OP_IS_UNDEF)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isArray"), bbp.vm.eval_core.CLJS_OP_IS_ARRAY)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "notEmpty"), bbp.vm.eval_core.CLJS_OP_NOT_EMPTY)
+    register_runtime_fn_by_name(mut mh.vm, "fixedFn1", bbp.vm.eval_core.CLJS_OP_FIXED_FN1)
+    register_runtime_fn_by_name(mut mh.vm, "fixedFn2", bbp.vm.eval_core.CLJS_OP_FIXED_FN2)
+    register_runtime_fn_by_name(mut mh.vm, "call0", bbp.vm.eval_core.CLJS_OP_CALL0)
+    register_runtime_fn_by_name(mut mh.vm, "call1", bbp.vm.eval_core.CLJS_OP_CALL1)
+    register_runtime_fn_by_name(mut mh.vm, "call2", bbp.vm.eval_core.CLJS_OP_CALL2)
+    register_runtime_fn_by_name(mut mh.vm, "equalPair", bbp.vm.eval_core.CLJS_OP_EQUAL)
+    register_runtime_fn_by_name(mut mh.vm, "conj2", bbp.vm.eval_core.CLJS_OP_CONJ)
+    register_runtime_fn_by_name(mut mh.vm, "hashNodeFind", bbp.vm.eval_core.CLJS_OP_HASH_NODE_FIND)
+    register_runtime_fn_by_name(mut mh.vm, "hashInt", bbp.vm.eval_core.CLJS_OP_HASH_INT)
+    register_runtime_fn_by_name(mut mh.vm, "hashChars", bbp.vm.eval_core.CLJS_OP_HASH_CHARS)
+    register_runtime_fn_by_name(mut mh.vm, "lazyStep", bbp.vm.eval_core.CLJS_OP_LAZY_STEP)
+    register_runtime_fn_by_name(mut mh.vm, "lazyRealized", bbp.vm.eval_core.CLJS_OP_LAZY_REALIZED)
+    register_proto_op(mut mh.vm.heap, mh.proto_vec_oid, "cljs$$core$$IStack$$_peek$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_PEEK)
+    register_proto_op(mut mh.vm.heap, mh.proto_vec_oid, "cljs$$core$$IStack$$_pop$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_POP)
+    register_proto_op(mut mh.vm.heap, mh.proto_list_oid, "cljs$$core$$IStack$$_peek$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_PEEK)
+    register_proto_op(mut mh.vm.heap, mh.proto_list_oid, "cljs$$core$$IStack$$_pop$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_POP)
+    register_proto_op(mut mh.vm.heap, mh.proto_empty_list_oid, "cljs$$core$$IStack$$_peek$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_PEEK)
+
+    // Discover record ILookup/-lookup arity 2 & 3 closures (cached on mh by boot_base_macro_vm).
+    let rl2_v = mh.vm.heap.get_prop(mh.mh_val, "_rl2")
+    let rl3_v = mh.vm.heap.get_prop(mh.mh_val, "_rl3")
+    if bbp.vm.value.is_object(rl2_v) && bbp.vm.value.is_object(rl3_v) {
+        let f2 = bbp.vm.value.id(rl2_v).to_u64()
+        let f3 = bbp.vm.value.id(rl3_v).to_u64()
+        if f2 < mh.vm.heap.objs.len() && (mh.vm.heap.objs[f2].kind is .Closure) {
+            mh.vm.heap.cljs_intrin.fid_record_lookup2 = mh.vm.heap.objs[f2].func_id
+            register_cljs_op(mut mh.vm.heap, rl2_v, bbp.vm.eval_core.CLJS_OP_RECORD_LOOKUP)
+        }
+        if f3 < mh.vm.heap.objs.len() && (mh.vm.heap.objs[f3].kind is .Closure) {
+            mh.vm.heap.cljs_intrin.fid_record_lookup3 = mh.vm.heap.objs[f3].func_id
+            register_cljs_op(mut mh.vm.heap, rl3_v, bbp.vm.eval_core.CLJS_OP_RECORD_LOOKUP)
+        }
+    } else {
+        let rm_fn = mh.vm.heap.get_prop(mh.rt_val, "recordMethods")
+        if bbp.vm.value.is_object(rm_fn) {
+            let dt_oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.vm.heap.obj_proto)).to_u64()
+            let fn_arr = mh.vm.heap.alloc_obj(.Array, .Some(mh.vm.heap.arr_proto))
+            let mem_arr = mh.vm.heap.alloc_obj(.Array, .Some(mh.vm.heap.arr_proto))
+            mh.vm.heap.set_prop_own(dt_oid, "fieldNames", bbp.vm.value.object(fn_arr.to_i64()))
+            mh.vm.heap.set_prop_own(dt_oid, "members", bbp.vm.value.object(mem_arr.to_i64()))
+            let rm_args: [bbp.vm.value.Value; 2] = [bbp.vm.value.object(dt_oid.to_i64()), bbp.vm.value.boolean(false)]
+            let rm_res = mh.vm.call_fn(rm_fn, bbp.vm.value.js_undefined(), rm_args, BOOT_STEP_LIMIT)
+            if rm_res.status == .Returned && bbp.vm.value.is_object(rm_res.value) {
+                let roid = bbp.vm.value.id(rm_res.value).to_u64()
+                if roid < mh.vm.heap.objs.len() && (mh.vm.heap.objs[roid].kind is .Array) {
+                    for ei in 0..mh.vm.heap.objs[roid].elems.len() {
+                        let ev = mh.vm.heap.objs[roid].elems[ei]
+                        if !bbp.vm.value.is_object(ev) { continue }
+                        let eoid = bbp.vm.value.id(ev).to_u64()
+                        if eoid >= mh.vm.heap.objs.len() || !(mh.vm.heap.objs[eoid].kind is .Array) || mh.vm.heap.objs[eoid].elems.len() < 3 {
+                            continue
+                        }
+                        let nm_v = mh.vm.heap.objs[eoid].elems[0]
+                        let ar_v = mh.vm.heap.objs[eoid].elems[1]
+                        let fv = mh.vm.heap.objs[eoid].elems[2]
+                        if bbp.vm.value.is_string(nm_v) && mh.vm.heap.str_as_utf8(nm_v) == "ILookup/-lookup"
+                            && bbp.vm.value.is_number(ar_v) && bbp.vm.value.is_object(fv) {
+                            let foid = bbp.vm.value.id(fv).to_u64()
+                            if foid < mh.vm.heap.objs.len() && (mh.vm.heap.objs[foid].kind is .Closure) {
+                                let ar = bbp.vm.value.num(ar_v)
+                                if ar == 2.0f64 {
+                                    mh.vm.heap.cljs_intrin.fid_record_lookup2 = mh.vm.heap.objs[foid].func_id
+                                    register_cljs_op(mut mh.vm.heap, fv, bbp.vm.eval_core.CLJS_OP_RECORD_LOOKUP)
+                                } else if ar == 3.0f64 {
+                                    mh.vm.heap.cljs_intrin.fid_record_lookup3 = mh.vm.heap.objs[foid].func_id
+                                    register_cljs_op(mut mh.vm.heap, fv, bbp.vm.eval_core.CLJS_OP_RECORD_LOOKUP)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Discover identityHashes WeakMap and identityCounter Cell (cached on mh by boot_base_macro_vm).
+    let id_h_v = mh.vm.heap.get_prop(mh.mh_val, "_idHashes")
+    let id_c_v = mh.vm.heap.get_prop(mh.mh_val, "_idCounter")
+    if bbp.vm.value.is_object(id_h_v) && bbp.vm.value.is_object(id_c_v) {
+        mh.vm.heap.cljs_intrin.identity_hashes_oid = bbp.vm.value.id(id_h_v)
+        mh.vm.heap.cljs_intrin.identity_counter_oid = bbp.vm.value.id(id_c_v)
+    } else {
+        let (id_h, id_c) = discover_identity_handles(mut mh.vm, c)
+        mh.vm.heap.cljs_intrin.identity_hashes_oid = id_h
+        mh.vm.heap.cljs_intrin.identity_counter_oid = id_c
+    }
+
     mh.vm.heap.cljs_intrin.enabled = true
+}
+
+priv fn discover_identity_handles(mut vm: bbp.vm.eval_core.SessionVm, c: bbp.vm.value.Value) -> (u32, u32) {
+    let found_h: u32 = 0
+    let found_c: u32 = 0
+    let hash_fn = vm.heap.get_prop(c, "hash")
+    if bbp.vm.value.is_object(hash_fn) {
+        let scan_lim: u64 = if vm.heap.objs.len() < 16384 { vm.heap.objs.len() } else { 16384 }
+        let dummy1_oid = vm.heap.alloc_obj(.Plain, .Some(vm.heap.obj_proto))
+        let dummy1_v = bbp.vm.value.object(dummy1_oid.to_i64())
+        let h1_args: [bbp.vm.value.Value; 1] = [dummy1_v]
+        let h1_res = vm.call_fn(hash_fn, bbp.vm.value.js_undefined(), h1_args, BOOT_STEP_LIMIT)
+        if h1_res.status == .Returned && bbp.vm.value.is_number(h1_res.value) {
+            let h1_f = bbp.vm.value.num(h1_res.value)
+            let cands: Vec<u64> = []
+            for oi in 0..scan_lim {
+                if (vm.heap.objs[oi].kind is .Cell) && vm.heap.objs[oi].cell_init
+                    && bbp.vm.value.is_number(vm.heap.objs[oi].cell_val)
+                    && bbp.vm.value.num(vm.heap.objs[oi].cell_val) == h1_f {
+                    cands.push(oi)
+                }
+            }
+            let dummy2_oid = vm.heap.alloc_obj(.Plain, .Some(vm.heap.obj_proto))
+            let dummy2_v = bbp.vm.value.object(dummy2_oid.to_i64())
+            let h2_args: [bbp.vm.value.Value; 1] = [dummy2_v]
+            let h2_res = vm.call_fn(hash_fn, bbp.vm.value.js_undefined(), h2_args, BOOT_STEP_LIMIT)
+            if h2_res.status == .Returned && bbp.vm.value.is_number(h2_res.value) {
+                let h2_f = bbp.vm.value.num(h2_res.value)
+                if h2_f == h1_f + 1.0f64 {
+                    let found_cnt: u64 = 0
+                    let found_coid: u64 = 0
+                    for ci in 0..cands.len() {
+                        let coid = cands[ci]
+                        if bbp.vm.value.is_number(vm.heap.objs[coid].cell_val)
+                            && bbp.vm.value.num(vm.heap.objs[coid].cell_val) == h2_f {
+                            found_cnt += 1
+                            found_coid = coid
+                        }
+                    }
+                    if found_cnt == 1 {
+                        found_c = found_coid.to_u32()
+                        vm.heap.objs[found_coid].cell_val = bbp.vm.value.number(h1_f - 1.0f64)
+                    }
+                }
+            }
+            for oi in 0..scan_lim {
+                if (vm.heap.objs[oi].kind is .JsMap) && vm.heap.objs[oi].cell_immutable {
+                    let mid = vm.heap.objs[oi].func_id.to_u64()
+                    if mid < vm.heap.map_entries.len() && !vm.heap.map_entries[mid].is_empty() {
+                        let last = vm.heap.map_entries[mid].len() - 1
+                        if vm.heap.map_entries[mid][last].0.word == dummy2_v.word {
+                            let _ = vm.heap.map_entries[mid].pop() catch { std.NotFound { .. } => (bbp.vm.value.js_undefined(), bbp.vm.value.js_undefined()) }
+                            if !vm.heap.map_entries[mid].is_empty() {
+                                let last2 = vm.heap.map_entries[mid].len() - 1
+                                if vm.heap.map_entries[mid][last2].0.word == dummy1_v.word {
+                                    let _ = vm.heap.map_entries[mid].pop() catch { std.NotFound { .. } => (bbp.vm.value.js_undefined(), bbp.vm.value.js_undefined()) }
+                                }
+                            }
+                            if mid < vm.heap.map_indices.len() {
+                                vm.heap.map_indices[mid].active = false
+                            }
+                            found_h = oi.to_u32()
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (found_h, found_c)
 }
 
 priv fn obj_oid_or_zero(v: bbp.vm.value.Value) -> u32 {
@@ -2588,10 +2838,11 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"mh.mapFrom = function(a) { const n = a.length, o = new Array(n); for (let i = 0; i < n; i++) o[i] = mh.fromDesc(a[i]); return o; }; ")
     bridge_b.push_str(r"mh.mapFromInPlace = function(a) { for (let i = 0, n = a.length; i < n; i++) a[i] = mh.fromDesc(a[i]); return a; }; ")
     bridge_b.push_str(r"mh.mapTo = function(a, d) { const n = a.length, o = new Array(n); for (let i = 0; i < n; i++) o[i] = mh.toDesc(a[i], d); return o; }; ")
+    bridge_b.push_str(r"mh.recId = function(o, id) { if (o && typeof o === 'object') { const p = mh.ids.get(o); if (p === undefined) mh.ids.set(o, id); else if (p !== id) mh.ids.set(o, -1); } }; ")
     bridge_b.push_str(r"mh.fromDesc = function(d) { ")
     bridge_b.push_str(r"if (d === null || typeof d !== 'object') return d; ")
     bridge_b.push_str(r"const t = d[0]; ")
-    bridge_b.push_str(r"if (t === 12) { const obj = mh.fromDesc(d[2]); if (obj && typeof obj === 'object') mh.ids.set(obj, d[1]); return obj; } ")
+    bridge_b.push_str(r"if (t === 12) { const obj = mh.fromDesc(d[2]); mh.recId(obj, d[1]); return obj; } ")
     bridge_b.push_str(r"if (t === 0) return null; ")
     bridge_b.push_str(r"if (t === 1 || t === 2 || t === 3) return d[1]; ")
     bridge_b.push_str(r"let obj, oid; ")
@@ -2606,14 +2857,14 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"else if (t === 13) { obj = mh.mapFromInPlace(d[1]); mh.literals.set(obj, 13); oid = d.length > 2 ? d[2] : undefined; } ")
     bridge_b.push_str(r"else if (t === 14) { const flat = mh.mapFromInPlace(d[1]); const pairs = new Array(flat.length); for (let i = 0; i < flat.length; i += 2) { const kk = flat[i]; pairs[i] = typeof kk === 'string' ? kk : r.core.name(kk); pairs[i + 1] = flat[i + 1]; } obj = r.jsObject(pairs); mh.literals.set(obj, 14); oid = d.length > 2 ? d[2] : undefined; } ")
     bridge_b.push_str(r"else throw new Error('unknown macro descriptor tag: ' + t); ")
-    bridge_b.push_str(r"if (oid !== undefined && obj && typeof obj === 'object') mh.ids.set(obj, oid); ")
+    bridge_b.push_str(r"if (oid !== undefined) mh.recId(obj, oid); ")
     bridge_b.push_str(r"return obj; }; ")
     bridge_b.push_str(r"mh.toDesc = function(v, depth) { ")
     bridge_b.push_str(r"if (depth > 256) throw new Error('macro output nesting limit exceeded'); ")
     bridge_b.push_str(r"if (v == null) return null; ")
     bridge_b.push_str(r"const tv = typeof v; ")
     bridge_b.push_str(r"if (tv === 'boolean' || tv === 'number' || tv === 'string') return v; ")
-    bridge_b.push_str(r"const oid = (tv === 'object' && mh.ids.size > 0) ? mh.ids.get(v) : undefined; ")
+    bridge_b.push_str(r"const _roid = (tv === 'object' && mh.ids.size > 0) ? mh.ids.get(v) : undefined; const oid = (_roid !== undefined && _roid >= 0) ? _roid : undefined; ")
     bridge_b.push_str(r"const k = v.cljs$$lang$$kind$$$$LKEY; ")
     bridge_b.push_str(r"if (k === undefined && v instanceof RegExp) return oid !== undefined ? [11, v.source, oid] : [11, v.source]; ")
     bridge_b.push_str(r"if (k === 20 && v.fqn$$LKEY !== undefined) return oid !== undefined ? [5, v.ns$$LKEY, v.name$$LKEY, oid] : [5, v.ns$$LKEY, v.name$$LKEY]; ")
@@ -2654,7 +2905,7 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"const ctxKw = ctxTag === 0 ? mh.kwExpr : (ctxTag === 1 ? mh.kwStmt : mh.kwRet); ")
     bridge_b.push_str(r"const envVal = r.mapFromArray([mh.kwLocals, localsMap, mh.kwNs, eb.ns, mh.kwCtx, ctxKw, mh.kwFile, eb.file, mh.kwLine, line, mh.kwCol, col, mh.kwRctx, eb.rctx]); ")
     bridge_b.push_str(r"let formVal, items; ")
-    bridge_b.push_str(r"if (Array.isArray(formDesc) && formDesc[0] === 6) { items = mh.mapFromInPlace(formDesc[1]); formVal = r.listFromArray(items); if (formDesc.length > 2) mh.ids.set(formVal, formDesc[2]); } ")
+    bridge_b.push_str(r"if (Array.isArray(formDesc) && formDesc[0] === 6) { items = mh.mapFromInPlace(formDesc[1]); formVal = r.listFromArray(items); if (formDesc.length > 2) mh.recId(formVal, formDesc[2]); } ")
     bridge_b.push_str(r"else { formVal = mh.fromDesc(formDesc); items = r.inspect(formVal).items; } ")
     bridge_b.push_str(r"const args = new Array(items.length < 1 ? 2 : items.length + 1); args[0] = formVal; args[1] = envVal; for (let i = 1; i < items.length; i++) args[i + 1] = items[i]; ")
     bridge_b.push_str(r"const out = f.apply(null, args); ")
@@ -2689,6 +2940,7 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"mh.formatErr = function(e) { if (e instanceof Error) { const n = e.name || 'Error'; const m = e.message || ''; return m ? (n + ': ' + m) : n; } return (r.compilerExceptionMessage && r.compilerExceptionMessage(e)) || String(e); }; ")
     bridge_b.push_str(r"mh.coreJsObj = function(_form, _env) { const rawPairs = []; for (let i = 2; i + 1 < arguments.length; i += 2) rawPairs.push([arguments[i], arguments[i + 1]]); let pairs; if (rawPairs.length <= 8) { pairs = []; for (let i = 0; i < rawPairs.length; i++) { const p = rawPairs[i]; let found = -1; for (let j = 0; j < pairs.length; j++) { if (r.core.equal(pairs[j][0], p[0])) { found = j; break; } } if (found >= 0) pairs[found] = p; else pairs.push(p); } } else { let m = r.mapFromArray([]); for (let i = 0; i < rawPairs.length; i++) m = r.core.assoc(m, rawPairs[i][0], rawPairs[i][1]); pairs = r.inspect(m).entries; } const strings = [], symbols = [], expressions = []; for (let i = 0; i < pairs.length; i++) { const p = pairs[i], k = p[0]; if (typeof k === 'string') strings.push(p); else if (r.core.isSymbol(k)) symbols.push(p); else expressions.push(p); } const bound = expressions.map(p => [r.core.gensym('key'), p[0], p[1]]); const obj = r.core.gensym('object'); const bindings = []; for (let i = 0; i < bound.length; i++) { bindings.push(bound[i][0]); bindings.push(bound[i][1]); } const tmpl = '({' + strings.map(() => '~{}:~{}').join(',') + '})'; const jsArgs = [r.symbol(null, 'js*'), tmpl]; for (let i = 0; i < strings.length; i++) { jsArgs.push(strings[i][0]); jsArgs.push(strings[i][1]); } bindings.push(obj); bindings.push(r.listFromArray(jsArgs)); const body = []; for (let i = 0; i < symbols.length; i++) body.push(r.listFromArray([r.symbol('cljs.core', 'unchecked-set'), obj, symbols[i][0], symbols[i][1]])); for (let i = 0; i < bound.length; i++) body.push(r.listFromArray([r.symbol('cljs.core', 'unchecked-set'), obj, bound[i][0], bound[i][2]])); body.push(obj); return r.listFromArray([r.symbol('cljs.core', 'let'), r.vectorFromArray(bindings)].concat(body)); }; ")
     bridge_b.push_str(r"mh.macros['cljs.core/js-obj'] = mh.coreJsObj; ")
+    bridge_b.push_str(r"mh._rl2 = null; mh._rl3 = null; { const _rm = r.recordMethods({fieldNames: [], members: []}, false); for (let _i = 0; _i < _rm.length; _i++) { const _e = _rm[_i]; if (_e[0] === 'ILookup/-lookup') { if (_e[1] === 2) mh._rl2 = _e[2]; else if (_e[1] === 3) mh._rl3 = _e[2]; } } } ")
     bridge_b.push_str(r"globalThis.__lightMacroHost = mh; ")
     bridge_b.push_str(r"if (typeof globalThis.lightCljsPackages === 'undefined') { const _pkgStub = () => { const _t = function lightCljsPackageStub() {}; return new Proxy(_t, { get: (t, p) => { if (p === 'prototype') return t.prototype; if (p === Symbol.toPrimitive || p === 'toString' || p === 'valueOf') return () => '[light-cljs compile-time package stub]'; if (typeof p === 'symbol') return undefined; return _pkgStub(); }, apply: () => _pkgStub(), construct: () => _pkgStub(), has: () => true }); }; globalThis.lightCljsPackages = new Proxy({}, { get: (t, p) => typeof p === 'symbol' ? undefined : _pkgStub(), has: () => true }); } ")
     bridge_b.push_str(r"globalThis.lightCljsBuild = (")
@@ -2704,7 +2956,16 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
         }
         return .Err(move msg)
     }
+    let rt_val = vm.get_global("__lightRt")
+    let core_val = vm.heap.get_prop(rt_val, "core")
+    let (id_h, id_c) = discover_identity_handles(mut vm, core_val)
     let mh_val = vm.get_global("__lightMacroHost")
+    if id_h != 0 && id_c != 0 && bbp.vm.value.is_object(mh_val) {
+        let mh_oid_u = bbp.vm.value.id(mh_val).to_u64()
+        let ro_attr = bbp.vm.eval_core.PropAttrs { writable: false, enumerable: false, configurable: false }
+        vm.heap.obj_push_prop(mh_oid_u, bbp.vm.eval_core.make_prop("_idHashes", -1, bbp.vm.value.object(id_h.to_i64()), ro_attr))
+        vm.heap.obj_push_prop(mh_oid_u, bbp.vm.eval_core.make_prop("_idCounter", -1, bbp.vm.value.object(id_c.to_i64()), ro_attr))
+    }
     let core_oid = bbp.vm.value.id(vm.heap.get_prop(mh_val, "coreKinds")).to_u64()
     let v_fn = vm.heap.intern_str("fn-var")
     let v_var = vm.heap.intern_str("var")
@@ -3010,8 +3271,8 @@ priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.F
 
 pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v22", rt_src, "bridge-v22")
-    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v22", key))
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v26", rt_src, "bridge-v26")
+    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v26", key))
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             if !bytes.is_empty() {
@@ -3037,8 +3298,8 @@ pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs {
 
 pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v22", rt_src, "bridge-v22")
-    if bbp.vm.runtime_cache.load_cached_image("mh-v22", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v26", rt_src, "bridge-v26")
+    if bbp.vm.runtime_cache.load_cached_image("mh-v26", key) is .Some(bytes) {
         if MacroHost.from_bbps_bytes(bytes) is .Ok(mh) {
             return .Ok(move mh)
         }
@@ -3047,7 +3308,7 @@ pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, st
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
         let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v22", key, img)
+        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v26", key, img)
     }
     .Ok(finalize_macro_host(move vm))
 }
@@ -3362,9 +3623,8 @@ priv fn MacroHost.alloc_kw_native(mut mh: MacroHost, ns_opt: Option<Vec<u16>>, n
             .Some(ns_u) => concat_ns_name_u16(mut mh.vm.heap, ns_u, nm_u)
             .None => nm_v
         }
-        let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_kw_oid)).to_u64()
+        let oid = mh.vm.heap.alloc_plain_with_props(.Some(mh.proto_kw_oid), 4)
         mh.vm.heap.objs[oid].iter_idx = mh.mask_kw
-        mh.vm.heap.objs[oid].props.reserve(4)
         push_shaped_prop(mut mh.vm.heap, oid, "ns$$LKEY", ns_v, true)
         push_shaped_prop(mut mh.vm.heap, oid, "name$$LKEY", nm_v, true)
         push_shaped_prop(mut mh.vm.heap, oid, "fqn$$LKEY", fqn_v, true)
@@ -3397,9 +3657,8 @@ priv fn MacroHost.alloc_sym_native(mut mh: MacroHost, ns_opt: Option<Vec<u16>>, 
         .Some(ns_u) => concat_ns_name_u16(mut mh.vm.heap, ns_u, nm_u)
         .None => nm_v
     }
-    let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_sym_oid)).to_u64()
+    let oid = mh.vm.heap.alloc_plain_with_props(.Some(mh.proto_sym_oid), 5)
     mh.vm.heap.objs[oid].iter_idx = mh.mask_sym
-    mh.vm.heap.objs[oid].props.reserve(5)
     push_shaped_prop(mut mh.vm.heap, oid, "ns$$LKEY", ns_v, true)
     push_shaped_prop(mut mh.vm.heap, oid, "name$$LKEY", nm_v, true)
     push_shaped_prop(mut mh.vm.heap, oid, "str$$LKEY", str_v, true)
@@ -3417,9 +3676,8 @@ priv fn MacroHost.alloc_list_native(mut mh: MacroHost, items: [bbp.vm.value.Valu
     if n == 0 {
         if !has_meta { return mh.empty_list_val }
         let mv = meta_opt ?? bbp.vm.value.js_null()
-        let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_empty_list_oid)).to_u64()
+        let oid = mh.vm.heap.alloc_plain_with_props(.Some(mh.proto_empty_list_oid), 4)
         mh.vm.heap.objs[oid].iter_idx = mh.mask_empty_list_meta
-        mh.vm.heap.objs[oid].props.reserve(4)
         push_shaped_prop(mut mh.vm.heap, oid, "cell$$LKEY", mh.str_list_val, true)
         push_shaped_prop(mut mh.vm.heap, oid, "count$$LKEY", bbp.vm.value.number(0.0f64), true)
         push_shaped_prop(mut mh.vm.heap, oid, "hash$$LKEY", bbp.vm.value.js_null(), true)
@@ -3431,13 +3689,11 @@ priv fn MacroHost.alloc_list_native(mut mh: MacroHost, items: [bbp.vm.value.Valu
     while i > 0 {
         i -= 1
         let is_head = i == 0 && has_meta
-        let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_list_oid)).to_u64()
+        let oid = mh.vm.heap.alloc_plain_with_props(.Some(mh.proto_list_oid), if is_head { 5 } else { 4 })
         if is_head {
             mh.vm.heap.objs[oid].iter_idx = mh.mask_list_meta
-            mh.vm.heap.objs[oid].props.reserve(5)
         } else {
             mh.vm.heap.objs[oid].iter_idx = mh.mask_list
-            mh.vm.heap.objs[oid].props.reserve(4)
         }
         push_shaped_prop(mut mh.vm.heap, oid, "cell$$LKEY", mh.str_list_val, true)
         push_shaped_prop(mut mh.vm.heap, oid, "first$$LKEY", items[i], true)
@@ -3456,9 +3712,8 @@ priv fn MacroHost.alloc_vec_small_native(mut mh: MacroHost, move items: Vec<bbp.
     let cnt = items.len().to_f64()
     let tail_val = push_arr(mut mh.vm.heap, move items)
     let root_val = push_arr(mut mh.vm.heap, [])
-    let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_vec_oid)).to_u64()
+    let oid = mh.vm.heap.alloc_plain_with_props(.Some(mh.proto_vec_oid), 6)
     mh.vm.heap.objs[oid].iter_idx = mh.mask_vec
-    mh.vm.heap.objs[oid].props.reserve(6)
     push_shaped_prop(mut mh.vm.heap, oid, "meta$$LKEY", meta_val, true)
     push_shaped_prop(mut mh.vm.heap, oid, "cnt$$LKEY", bbp.vm.value.number(cnt), true)
     push_shaped_prop(mut mh.vm.heap, oid, "shift$$LKEY", bbp.vm.value.number(5.0f64), true)
@@ -3475,19 +3730,19 @@ priv fn MacroHost.alloc_array_map_native(mut mh: MacroHost, move flat: Vec<bbp.v
     }
     let cnt = (flat.len() / 2).to_f64()
     let arr_val = push_arr(mut mh.vm.heap, move flat)
-    let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_arr_map_oid)).to_u64()
+    let oid = mh.vm.heap.alloc_plain_with_props(.Some(mh.proto_arr_map_oid), 3)
     if has_meta {
         mh.vm.heap.objs[oid].iter_idx = mh.mask_arr_map_meta
-        mh.vm.heap.objs[oid].props.reserve(3)
     } else {
         mh.vm.heap.objs[oid].iter_idx = mh.mask_arr_map
-        mh.vm.heap.objs[oid].props.reserve(2)
     }
     push_shaped_prop(mut mh.vm.heap, oid, "cnt$$LKEY", bbp.vm.value.number(cnt), true)
     push_shaped_prop(mut mh.vm.heap, oid, "arr$$LKEY", arr_val, true)
     if has_meta {
         let mv = meta_opt ?? bbp.vm.value.js_null()
         push_shaped_prop(mut mh.vm.heap, oid, "meta$$LKEY", mv, false)
+    } else {
+        push_shaped_prop(mut mh.vm.heap, oid, "hash$$LKEY", bbp.vm.value.js_null(), true)
     }
     bbp.vm.value.object(oid.to_i64())
 }
@@ -3518,7 +3773,15 @@ priv fn map_keys_trivially_distinct(h: bbp.vm.eval_core.VmHeap, proto_kw_oid: u3
 priv fn MacroHost.record_origin_id(mut mh: MacroHost, obj_val: bbp.vm.value.Value, oid_idx: u64) {
     if mh.ids_oid != 0 && bbp.vm.value.is_object(obj_val) {
         let mid = mh.vm.heap.objs[mh.ids_oid.to_u64()].func_id.to_u64()
-        bbp.vm.eval_builtins.map_set_indexed(mut mh.vm.heap, mid, obj_val, bbp.vm.value.number(oid_idx.to_f64()))
+        let new_f = oid_idx.to_f64()
+        match bbp.vm.eval_builtins.map_get_word_key(mut mh.vm.heap, mid, obj_val) {
+            .None => bbp.vm.eval_builtins.map_set_indexed(mut mh.vm.heap, mid, obj_val, bbp.vm.value.number(new_f))
+            .Some(existing) => {
+                if !(bbp.vm.value.is_number(existing) && bbp.vm.value.num(existing) == new_f) {
+                    bbp.vm.eval_builtins.map_set_indexed(mut mh.vm.heap, mid, obj_val, bbp.vm.value.number(AMBIGUOUS_JS_SENTINEL))
+                }
+            }
+        }
     }
 }
 
@@ -3805,7 +4068,10 @@ priv fn collect_trie_entries(h: bbp.vm.eval_core.VmHeap, node_val: bbp.vm.value.
     let noid = bbp.vm.value.id(node_val).to_u64()
     if noid >= h.objs.len() || !(h.objs[noid].kind is .Plain) { return false }
     let .Some(kind_v) = get_own_data_prop(h, noid, "kind") else { return false }
-    if bbp.vm.value.is_string(kind_v) && h.str_as_utf8(kind_v) == "collision" {
+    if bbp.vm.value.is_string(kind_v)
+        && kind_v.word != h.cljs_intrin.str_bitmap_val.word
+        && kind_v.word != h.cljs_intrin.str_array_val.word
+        && h.str_as_utf8(kind_v) == "collision" {
         let .Some(es_v) = get_own_data_prop(h, noid, "entries") else { return false }
         if !bbp.vm.value.is_object(es_v) { return false }
         let eoid = bbp.vm.value.id(es_v).to_u64()
@@ -3905,7 +4171,13 @@ priv fn MacroHost.walk_seq_native(
         }
         if mh.proto_cons_oid != 0 && cp_opt == .Some(mh.proto_cons_oid) {
             let .Some(ccell) = get_own_data_prop(mh.vm.heap, coid, "cell$$LKEY") else { return .Ok(false) }
-            if !bbp.vm.value.is_string(ccell) || mh.vm.heap.str_as_utf8(ccell) != "cons" { return .Ok(false) }
+            if !bbp.vm.value.is_string(ccell) { return .Ok(false) }
+            let is_cons = if bbp.vm.value.is_string(mh.str_cons_val) {
+                vm_str_eq_val(mh.vm.heap, ccell, mh.str_cons_val)
+            } else {
+                mh.vm.heap.str_as_utf8(ccell) == "cons"
+            }
+            if !is_cons { return .Ok(false) }
             let .Some(fv) = get_own_data_prop(mh.vm.heap, coid, "first$$LKEY") else { return .Ok(false) }
             let .Some(rv) = get_own_data_prop(mh.vm.heap, coid, "rest$$LKEY") else { return .Ok(false) }
             raw_items.push(fv)
@@ -4067,7 +4339,10 @@ priv fn MacroHost.vm_cljs_to_datum_inner(
     let orig_opt: Option<u64> = if mh.ids_oid != 0 {
         let mid = mh.vm.heap.objs[mh.ids_oid.to_u64()].func_id.to_u64()
         match bbp.vm.eval_builtins.map_get_word_key(mut mh.vm.heap, mid, v) {
-            .Some(ov) if bbp.vm.value.is_number(ov) => .Some(bbp.vm.value.num(ov).to_u64())
+            .Some(ov) if bbp.vm.value.is_number(ov) => {
+                let f = bbp.vm.value.num(ov)
+                if f >= 0.0f64 { .Some(f.to_u64()) } else { .Some(AMBIGUOUS_ORIG_ID) }
+            }
             _ => .None
         }
     } else {
@@ -4734,6 +5009,21 @@ priv fn MacroHost.run_pending_triggers_and_se_io(mut mh: MacroHost, macro_ns: st
     .Ok(())
 }
 
+priv fn build_expansion_form(
+    move out_arena: light_cljs.compiler_data.DatumArena,
+    out_id: light_cljs.compiler_data.DatumId,
+    form: light_cljs.compiler_data.Form,
+    form_root: light_cljs.compiler_data.FormId,
+    origin: light_cljs.compiler_data.Name,
+    mut orig_ids: Vec<u64>
+) -> light_cljs.compiler_data.Form {
+    if !orig_ids.is_empty() {
+        propagate_collection_orig_ids(out_arena, out_id, form.arena, mut orig_ids, 0)
+    }
+    let has_orig = !orig_ids.is_empty()
+    light_cljs.compiler_data.Form.from_bridge_expansion_at(move out_arena, out_id, form, form_root, origin, orig_ids.view_of(), has_orig)
+}
+
 priv fn MacroHost.finish_native_macro_result(
     mut mh: MacroHost,
     res: bbp.vm.eval_core.EvalResult,
@@ -4765,10 +5055,9 @@ priv fn MacroHost.finish_native_macro_result(
     if bbp.vm.reclaim.needs_collect(mh.vm.heap) {
         mh.collect_garbage()
     }
-    let has_orig = !orig_ids.is_empty()
     let (m_ns, m_name) = split_macro_key(key)
     let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
-    .Ok(light_cljs.compiler_data.Form.from_bridge_expansion_at(move out_arena, out_id, form, form_root, origin, orig_ids.view_of(), has_orig))
+    .Ok(build_expansion_form(move out_arena, out_id, form, form_root, origin, mut orig_ids))
 }
 
 priv fn opt_u16_to_vm(mut h: bbp.vm.eval_core.VmHeap, opt: Option<Vec<u16>>) -> bbp.vm.value.Value {
@@ -4941,6 +5230,249 @@ priv fn vm_opt_u16(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> Option<
     if bbp.vm.value.is_null(v) || bbp.vm.value.is_undefined(v) { return .None }
     if bbp.vm.value.is_string(v) { return .Some(h.str_u16_vec(v)) }
     .None
+}
+
+priv fn cross_u16_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn cross_name_eq(a: light_cljs.compiler_data.Name, b: light_cljs.compiler_data.Name) -> bool {
+    let ns_ok = match (a.ns, b.ns) {
+        (.Some(an), .Some(bn)) => cross_u16_eq(an, bn)
+        (.None, .None) => true
+        _ => false
+    }
+    ns_ok && cross_u16_eq(a.name, b.name)
+}
+
+priv fn cross_ratio_i64_eq(a: i64, b: i64, c: i64, d: i64) -> bool {
+    if b == 0 || d == 0 { return false }
+    let neg_lhs = (a < 0) != (b < 0)
+    let neg_rhs = (c < 0) != (d < 0)
+    if a != 0 && c != 0 && neg_lhs != neg_rhs { return false }
+    let lhs = std.u64.mul_wide(a.unsigned_abs(), d.unsigned_abs())
+    let rhs = std.u64.mul_wide(c.unsigned_abs(), b.unsigned_abs())
+    lhs.hi == rhs.hi && lhs.lo == rhs.lo
+}
+
+priv fn cross_arena_value_eq(
+    a: light_cljs.compiler_data.DatumArena,
+    a_id: light_cljs.compiler_data.DatumId,
+    b: light_cljs.compiler_data.DatumArena,
+    b_id: light_cljs.compiler_data.DatumId,
+    depth: u64
+) -> bool {
+    if depth > 128 || a_id.index >= a.entries.len() || b_id.index >= b.entries.len() {
+        return false
+    }
+    match (a.entries[a_id.index].kind, b.entries[b_id.index].kind) {
+        (.Nil, .Nil) => true
+        (.Boolean(x), .Boolean(y)) => x == y
+        (.Integer(x), .Integer(y)) => x == y
+        (.Double(x), .Double(y)) => x == y
+        (.Integer(x), .Double(y)) => x.to_f64() == y
+        (.Double(y), .Integer(x)) => x.to_f64() == y
+        (.Ratio { numerator: a1, denominator: b1 }, .Ratio { numerator: c1, denominator: d1 }) => {
+            cross_ratio_i64_eq(a1, b1, c1, d1)
+        }
+        (.Character(x), .Character(y)) => x == y
+        (.String(x), .String(y)) => cross_u16_eq(x, y)
+        (.Symbol(x), .Symbol(y)) => cross_name_eq(x, y)
+        (.Keyword(x), .Keyword(y)) => cross_name_eq(x, y)
+        (.CompilerLiteral { kind: ak, payload: ap }, .CompilerLiteral { kind: bk, payload: bp }) => {
+            ak == bk && cross_arena_value_eq(a, ap, b, bp, depth + 1)
+        }
+        (.Map(ac), .Map(bc)) => {
+            if ac.len() != bc.len() { return false }
+            let pc = ac.len() / 2
+            for i in 0..pc {
+                let ak = ac[i * 2]
+                let av = ac[i * 2 + 1]
+                let found = for j in 0..pc {
+                    if cross_arena_value_eq(a, ak, b, bc[j * 2], depth + 1)
+                        && cross_arena_value_eq(a, av, b, bc[j * 2 + 1], depth + 1) {
+                        break true
+                    }
+                } else { false }
+                if !found { return false }
+            }
+            true
+        }
+        (.Set(ac), .Set(bc)) => {
+            if ac.len() != bc.len() { return false }
+            for i in 0..ac.len() {
+                let ai = ac[i]
+                let found = for j in 0..bc.len() {
+                    if cross_arena_value_eq(a, ai, b, bc[j], depth + 1) {
+                        break true
+                    }
+                } else { false }
+                if !found { return false }
+            }
+            true
+        }
+        (.List(ac), .List(bc)) | (.List(ac), .Vector(bc)) | (.Vector(ac), .List(bc)) | (.Vector(ac), .Vector(bc)) => {
+            if ac.len() != bc.len() { return false }
+            for i in 0..ac.len() {
+                if !cross_arena_value_eq(a, ac[i], b, bc[i], depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn propagate_map_orig_ids(
+    out_arena: light_cljs.compiler_data.DatumArena,
+    out_cs: [light_cljs.compiler_data.DatumId],
+    orig_arena: light_cljs.compiler_data.DatumArena,
+    orig_cs: [light_cljs.compiler_data.DatumId],
+    mut orig_ids: Vec<u64>
+) {
+    if out_cs.len() != orig_cs.len() || (out_cs.len() & 1) != 0 { return }
+    let pc = out_cs.len() / 2
+    let in_order = for i in 0..pc {
+        if !cross_arena_value_eq(out_arena, out_cs[i * 2], orig_arena, orig_cs[i * 2], 0)
+            || !cross_arena_value_eq(out_arena, out_cs[i * 2 + 1], orig_arena, orig_cs[i * 2 + 1], 0) {
+            break false
+        }
+    } else { true }
+    if in_order {
+        for i in 0..out_cs.len() {
+            set_orig_id(mut orig_ids, out_cs[i].index, orig_cs[i].index)
+        }
+        return
+    }
+    let used: Vec<bool> = std.Vec.filled(pc, false)
+    let matches: Vec<u64> = Vec.with_capacity(pc)
+    for i in 0..pc {
+        let found: i64 = -1
+        for j in 0..pc {
+            if !used[j]
+                && cross_arena_value_eq(out_arena, out_cs[i * 2], orig_arena, orig_cs[j * 2], 0)
+                && cross_arena_value_eq(out_arena, out_cs[i * 2 + 1], orig_arena, orig_cs[j * 2 + 1], 0) {
+                found = j.to_i64()
+                break
+            }
+        }
+        if found < 0 { return }
+        used[found.to_u64()] = true
+        matches.push(found.to_u64())
+    }
+    for i in 0..pc {
+        let j = matches[i]
+        set_orig_id(mut orig_ids, out_cs[i * 2].index, orig_cs[j * 2].index)
+        set_orig_id(mut orig_ids, out_cs[i * 2 + 1].index, orig_cs[j * 2 + 1].index)
+    }
+}
+
+priv fn propagate_set_orig_ids(
+    out_arena: light_cljs.compiler_data.DatumArena,
+    out_cs: [light_cljs.compiler_data.DatumId],
+    orig_arena: light_cljs.compiler_data.DatumArena,
+    orig_cs: [light_cljs.compiler_data.DatumId],
+    mut orig_ids: Vec<u64>
+) {
+    if out_cs.len() != orig_cs.len() { return }
+    let n = out_cs.len()
+    let in_order = for i in 0..n {
+        if !cross_arena_value_eq(out_arena, out_cs[i], orig_arena, orig_cs[i], 0) {
+            break false
+        }
+    } else { true }
+    if in_order {
+        for i in 0..n {
+            set_orig_id(mut orig_ids, out_cs[i].index, orig_cs[i].index)
+        }
+        return
+    }
+    let used: Vec<bool> = std.Vec.filled(n, false)
+    let matches: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let found: i64 = -1
+        for j in 0..n {
+            if !used[j] && cross_arena_value_eq(out_arena, out_cs[i], orig_arena, orig_cs[j], 0) {
+                found = j.to_i64()
+                break
+            }
+        }
+        if found < 0 { return }
+        used[found.to_u64()] = true
+        matches.push(found.to_u64())
+    }
+    for i in 0..n {
+        set_orig_id(mut orig_ids, out_cs[i].index, orig_cs[matches[i]].index)
+    }
+}
+
+priv fn propagate_collection_orig_ids(
+    out_arena: light_cljs.compiler_data.DatumArena,
+    out_id: light_cljs.compiler_data.DatumId,
+    orig_arena: light_cljs.compiler_data.DatumArena,
+    mut orig_ids: Vec<u64>,
+    depth: u64
+) {
+    if depth > 256 || out_id.index >= out_arena.entries.len() { return }
+    if out_id.index < orig_ids.len() {
+        let orig_did = orig_ids[out_id.index]
+        if orig_did != std.u64.MAX && orig_did != AMBIGUOUS_ORIG_ID && orig_did < orig_arena.entries.len() {
+            match (out_arena.entries[out_id.index].kind, orig_arena.entries[orig_did].kind) {
+                (.List(out_cs), .List(orig_cs)) | (.Vector(out_cs), .Vector(orig_cs)) => {
+                    if out_cs.len() == orig_cs.len() {
+                        let all_eq = for i in 0..out_cs.len() {
+                            if !cross_arena_value_eq(out_arena, out_cs[i], orig_arena, orig_cs[i], 0) {
+                                break false
+                            }
+                        } else { true }
+                        if all_eq {
+                            for i in 0..out_cs.len() {
+                                set_orig_id(mut orig_ids, out_cs[i].index, orig_cs[i].index)
+                            }
+                        }
+                    }
+                }
+                (.Map(out_cs), .Map(orig_cs)) => {
+                    propagate_map_orig_ids(out_arena, out_cs, orig_arena, orig_cs, mut orig_ids)
+                }
+                (.Set(out_cs), .Set(orig_cs)) => {
+                    propagate_set_orig_ids(out_arena, out_cs, orig_arena, orig_cs, mut orig_ids)
+                }
+                (.CompilerLiteral { kind: ok, payload: op }, .CompilerLiteral { kind: rk, payload: rp }) => {
+                    if ok == rk && cross_arena_value_eq(out_arena, op, orig_arena, rp, 0) {
+                        set_orig_id(mut orig_ids, op.index, rp.index)
+                    }
+                }
+                _ => ()
+            }
+            if out_arena.entries[out_id.index].metadata is .Some(om) {
+                if orig_arena.entries[orig_did].metadata is .Some(rm) {
+                    if cross_arena_value_eq(out_arena, om, orig_arena, rm, 0) {
+                        set_orig_id(mut orig_ids, om.index, rm.index)
+                    }
+                }
+            }
+        }
+    }
+    match out_arena.entries[out_id.index].kind {
+        .List(cs) | .Vector(cs) | .Map(cs) | .Set(cs) => {
+            for i in 0..cs.len() {
+                propagate_collection_orig_ids(out_arena, cs[i], orig_arena, mut orig_ids, depth + 1)
+            }
+        }
+        .CompilerLiteral { payload, .. } => {
+            propagate_collection_orig_ids(out_arena, payload, orig_arena, mut orig_ids, depth + 1)
+        }
+        _ => ()
+    }
+    if out_arena.entries[out_id.index].metadata is .Some(om) {
+        propagate_collection_orig_ids(out_arena, om, orig_arena, mut orig_ids, depth + 1)
+    }
 }
 
 priv fn set_orig_id(mut orig_ids: Vec<u64>, did_idx: u64, oid: u64) {
@@ -7039,10 +7571,9 @@ pub fn MacroHost.expand_macro_fast_at_io(
     if bbp.vm.reclaim.needs_collect(mh.vm.heap) {
         mh.collect_garbage()
     }
-    let has_orig = !orig_ids.is_empty()
     let (m_ns, m_name) = split_macro_key(key)
     let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
-    .Ok(light_cljs.compiler_data.Form.from_bridge_expansion_at(move out_arena, out_id, form, form_root, origin, orig_ids.view_of(), has_orig))
+    .Ok(build_expansion_form(move out_arena, out_id, form, form_root, origin, mut orig_ids))
 }
 
 pub fn MacroHost.expand_core_js_obj_io(
@@ -7098,9 +7629,8 @@ pub fn MacroHost.expand_core_js_obj_io(
     if bbp.vm.reclaim.needs_collect(mh.vm.heap) {
         mh.collect_garbage()
     }
-    let has_orig = !orig_ids.is_empty()
     let origin = light_cljs.compiler_data.Name.new(.Some("cljs.core"), "js-obj")
-    .Ok(light_cljs.compiler_data.Form.from_bridge_expansion_at(move out_arena, out_id, form, form.root, origin, orig_ids.view_of(), has_orig))
+    .Ok(build_expansion_form(move out_arena, out_id, form, form.root, origin, mut orig_ids))
 }
 
 pub fn MacroHost.expand_macro_fast(
@@ -7298,10 +7828,9 @@ pub fn MacroHost.expand_macro_fast_at_jit_io(
     if bbp.vm.reclaim.needs_collect(mh.vm.heap) {
         mh.collect_garbage()
     }
-    let has_orig = !orig_ids.is_empty()
     let (m_ns, m_name) = split_macro_key(key)
     let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
-    .Ok(light_cljs.compiler_data.Form.from_bridge_expansion_at(move out_arena, out_id, form, form_root, origin, orig_ids.view_of(), has_orig))
+    .Ok(build_expansion_form(move out_arena, out_id, form, form_root, origin, mut orig_ids))
 }
 
 pub fn MacroHost.expand_macro_jit_io(
@@ -7382,10 +7911,9 @@ pub fn MacroHost.expand_macro_jit_io(
     if bbp.vm.reclaim.needs_collect(mh.vm.heap) {
         mh.collect_garbage()
     }
-    let has_orig = !orig_ids.is_empty()
     let (m_ns, m_name) = split_macro_key(key)
     let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
-    .Ok(light_cljs.compiler_data.Form.from_bridge_expansion_at(move out_arena, out_id, form, form.root, origin, orig_ids.view_of(), has_orig))
+    .Ok(build_expansion_form(move out_arena, out_id, form, form.root, origin, mut orig_ids))
 }
 
 pub fn MacroHost.expand_macro_io(
@@ -7466,10 +7994,9 @@ pub fn MacroHost.expand_macro_io(
     if bbp.vm.reclaim.needs_collect(mh.vm.heap) {
         mh.collect_garbage()
     }
-    let has_orig = !orig_ids.is_empty()
     let (m_ns, m_name) = split_macro_key(key)
     let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
-    .Ok(light_cljs.compiler_data.Form.from_bridge_expansion_at(move out_arena, out_id, form, form.root, origin, orig_ids.view_of(), has_orig))
+    .Ok(build_expansion_form(move out_arena, out_id, form, form.root, origin, mut orig_ids))
 }
 
 priv fn compile_data_reader_unit(function_source: str) -> Result<str, str> {

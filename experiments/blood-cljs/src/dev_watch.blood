@@ -728,7 +728,7 @@ priv fn WatchBuildState.step_with_session_inner(
         if w.namespace_of(dp) is .Some(ns) {
             match try w.provider.locate_halves(ns) {
                 .Ok(.None) => {
-                    std.sys.Stdio.eprintln("light-cljs: $dp was deleted; $ns keeps its unit")
+                    std.sys.Stdio.eprintln("${watch_lead(w.mount)}$dp was deleted; $ns keeps its unit")
                 }
                 .Ok(.Some(_)) => push_unique(mut recompile_deleted, ns)
                 .Err(_) => push_unique(mut recompile_deleted, ns)
@@ -1094,14 +1094,22 @@ priv fn push_unique_root(mut dst: Vec<str>, root: str) {
     dst.push(root.clone())
 }
 
+pub fn watch_lead(mount: Option<str>) -> str {
+    match mount {
+        .Some(name) if !name.is_empty() => "[:$name] "
+        _ => "light-cljs: "
+    }
+}
+
 priv fn run_watch_autorun(opts: light_cljs.dev_watch_cli.WatchOptions) needs { std.sys.Process, std.sys.Stdio } {
     if opts.test_build is .Some(tb) && tb.autorun {
+        let lead = watch_lead(opts.mount)
         let nf = light_cljs.test_runner.TestBuild.node_file(opts.out_dir, false)
-        std.sys.Stdio.eprintln("light-cljs: running node $nf")
+        std.sys.Stdio.eprintln("${lead}running node $nf")
         match light_cljs.test_runner.TestBuild.run_node(opts.out_dir, false) {
             .Ok(true) => ()
-            .Ok(false) => std.sys.Stdio.eprintln("light-cljs: tests failed")
-            .Err(err) => std.sys.Stdio.eprintln("light-cljs: $err")
+            .Ok(false) => std.sys.Stdio.eprintln("${lead}tests failed")
+            .Err(err) => std.sys.Stdio.eprintln("${lead}$err")
         }
     }
 }
@@ -1144,8 +1152,9 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
             }
         }
         let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
+        let lead = watch_lead(opts.mount)
         std.sys.Stdio.eprintln(
-            "light-cljs: built ${init_out.entry} (${init_out.ns_count} namespaces) into ${opts.out_dir} in $elapsed_ms ms; watching every ${opts.poll_ms} ms"
+            "${lead}built ${init_out.entry} (${init_out.ns_count} namespaces) into ${opts.out_dir} in $elapsed_ms ms; watching every ${opts.poll_ms} ms"
         )
         run_watch_autorun(opts)
         for ri in 0..eff_roots.len() {
@@ -1297,10 +1306,11 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                     if !changed.is_empty() || !deleted.is_empty() {
                         stamps_all[bi] = move curr
                         let opt_b = opts_list[bi]
+                        let lead = watch_lead(opt_b.mount)
                         if opt_b.test_build is .Some(tb) {
                             let wr = try tb.write_runner()
                             if wr is .Err(light_cljs.test_runner.TestRunnerError { msg }) {
-                                std.sys.Stdio.eprintln("light-cljs: $msg")
+                                std.sys.Stdio.eprintln("${lead}$msg")
                             }
                         }
                         let t1 = std.sys.Clock.now()
@@ -1327,7 +1337,7 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                                         }
                                     }
                                     notify.with_mutex { mut hub => hub.wake_all() }
-                                    std.sys.Stdio.eprintln("light-cljs: recompiled $names in $ms ms")
+                                    std.sys.Stdio.eprintln("${lead}recompiled $names in $ms ms")
                                     if opt_b.stats {
                                         let (live, roots) = sessions.with_mutex { mut ss =>
                                             let acc = light_cljs.compile_stats.LiveCounts.zero()
@@ -1338,14 +1348,14 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                                             }
                                             (acc, vr)
                                         }
-                                        std.sys.Stdio.eprintln("light-cljs: live ${live.summary()} value-roots=$roots")
+                                        std.sys.Stdio.eprintln("${lead}live ${live.summary()} value-roots=$roots")
                                     }
                                     run_watch_autorun(opt_b)
                                 }
                                 .Some(err) => {
                                     shared.with_mutex { mut s => s.publish_error_on(bi, err) }
                                     notify.with_mutex { mut hub => hub.wake_all() }
-                                    std.sys.Stdio.eprintln("light-cljs: $err")
+                                    std.sys.Stdio.eprintln("${lead}$err")
                                 }
                             }
                         }
@@ -1402,16 +1412,17 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                     } else {
                         std.text.join(res.recompiled, ", ")
                     }
+                    let lead = watch_lead(opts_list[bi].mount)
                     match res.error {
                         .None => {
-                            std.sys.Stdio.eprintln("light-cljs: recompiled $names in $ms ms")
+                            std.sys.Stdio.eprintln("${lead}recompiled $names in $ms ms")
                             if opts_list[bi].stats {
                                 let live = watch_states[bi].session.live_counts()
                                 let roots = watch_states[bi].session.value_roots()
-                                std.sys.Stdio.eprintln("light-cljs: live ${live.summary()} value-roots=$roots")
+                                std.sys.Stdio.eprintln("${lead}live ${live.summary()} value-roots=$roots")
                             }
                         }
-                        .Some(err) => std.sys.Stdio.eprintln("light-cljs: $err")
+                        .Some(err) => std.sys.Stdio.eprintln("${lead}$err")
                     }
                 }
             }

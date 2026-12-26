@@ -557,8 +557,8 @@ pub fn EvalSession.from_bbps_bytes(
 
 priv fn load_or_build_eval_snapshot() -> Result<EvalRuntimeSnapshot, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("es-v4", rt_src, "eval-base-v4")
-    if bbp.vm.runtime_cache.load_cached_image("es-v4", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("es-v5", rt_src, "eval-base-v5")
+    if bbp.vm.runtime_cache.load_cached_image("es-v5", key) is .Some(bytes) {
         let ctrl = bbp.vm.snapshot.SnapControl.default()
         if bbp.vm.service_image.decode_lazy(bytes, mut ctrl) is .Some(snap) {
             return .Ok(EvalRuntimeSnapshot { snap: move snap })
@@ -566,7 +566,7 @@ priv fn load_or_build_eval_snapshot() -> Result<EvalRuntimeSnapshot, light_cljs.
     }
     let base = EvalSession.capture_base_snapshot()?
     let img = bbp.vm.service_image.encode(base.snap)
-    let _ = bbp.vm.runtime_cache.save_cached_image("es-v4", key, img)
+    let _ = bbp.vm.runtime_cache.save_cached_image("es-v5", key, img)
     .Ok(move base)
 }
 
@@ -575,8 +575,8 @@ pub fn EvalSession.new_cached_with_id(
     identity: u64
 ) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("es-v4", rt_src, "eval-base-v4")
-    let sess = if bbp.vm.runtime_cache.load_cached_image("es-v4", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("es-v5", rt_src, "eval-base-v5")
+    let sess = if bbp.vm.runtime_cache.load_cached_image("es-v5", key) is .Some(bytes) {
         let opts_try = opts.clone_options()
         match EvalSession.from_bbps_bytes(bytes, move opts_try, identity) {
             .Ok(s) => move s
@@ -590,7 +590,7 @@ pub fn EvalSession.new_cached_with_id(
         let ctrl = bbp.vm.snapshot.SnapControl.default()
         if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
             let img = bbp.vm.service_image.encode(snap)
-            let _ = bbp.vm.runtime_cache.save_cached_image("es-v4", key, img)
+            let _ = bbp.vm.runtime_cache.save_cached_image("es-v5", key, img)
         }
         finalize_eval_session(move vm, move opts, identity)?
     }
@@ -833,7 +833,7 @@ pub fn EvalSession.print(mut s: EvalSession, h: ValueHandle) -> Result<str, ligh
     if r.status != .Returned {
         return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
     }
-    let text = s.vm.heap.str_as_utf8(r.value)
+    let text = s.vm.heap.str_as_utf8_escaped_surrogates(r.value)
     if text.len() > s.options.max_output_bytes {
         return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("output byte limit exceeded"))
     }

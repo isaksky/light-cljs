@@ -328,7 +328,7 @@ priv fn ReplSession.commit_value(mut s: ReplSession, val: bbp.vm.value.Value) ->
     let args: [bbp.vm.value.Value] = [val]
     let r = s.vm.call_fn(s.commit_fn, bbp.vm.value.js_undefined(), args, FORM_STEP_LIMIT)
     match r.status {
-        .Returned => .Ok(s.vm.heap.str_as_utf8(r.value))
+        .Returned => .Ok(s.vm.heap.str_as_utf8_escaped_surrogates(r.value))
         .Thrown => .Err(bbp.vm.eval_core.to_str_utf8(s.vm.heap, r.value))
         .Faulted => .Err("VM fault: ${r.fault}")
     }
