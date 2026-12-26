@@ -244,6 +244,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSl
         if !need_boot && slot.applied_deltas >= snap.delta_ops.len() {
             if std.mem.replace(mut slot.host, .None) is .Some(h_cur) {
                 h_cur.set_build_ctx(snap.build_ctx.clone_ctx())
+                h_cur.set_uses_classify(snap.uses_classify || snap.macro_dep_ns.contains("light.build"))
                 slot.host = .Some(move h_cur)
             }
             slot.active = true
@@ -280,7 +281,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSl
             }
             slot.applied_deltas = snap.delta_ops.len()
         }
-        host.set_uses_classify(snap.uses_classify)
+        host.set_uses_classify(snap.uses_classify || snap.macro_dep_ns.contains("light.build"))
         let dep_items = snap.macro_dep_ns.items_view()
         for i in 0..dep_items.len() {
             host.add_macro_dep_ns(dep_items[i])
@@ -333,7 +334,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSl
     for i in 0..items.len() {
         let _ = host.macros.insert(items[i].clone())
     }
-    host.set_uses_classify(snap.uses_classify)
+    host.set_uses_classify(snap.uses_classify || snap.macro_dep_ns.contains("light.build"))
     let dep_items = snap.macro_dep_ns.items_view()
     for i in 0..dep_items.len() {
         host.add_macro_dep_ns(dep_items[i])
@@ -572,6 +573,7 @@ pub fn run_pool_worker_io(
 ) needs { light_cljs.build_services.ResourceIo } {
     let cb = light_cljs.compiler_reader.CoreBindings.new()
     let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
+    let ws = light_cljs.analyzer.WorkerScratch.new()
     loop {
         let item = work_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
         match item {
@@ -595,12 +597,12 @@ pub fn run_pool_worker_io(
                         }))
                         continue
                     }
-                    let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io(move tl_item, move cb, move mh)
+                    let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io_with_scratch(move tl_item, move cb, move mh, mut ws)
                     cb = move cb2
                     if poison { eng_slot.retire() } else { eng_slot.host = .Some(move mh_back) }
                     let _ = done_ch.send(.TopLevel(move msg))
                 } else {
-                    let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work(move tl_item, move cb)
+                    let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work_with_scratch(move tl_item, move cb, mut ws)
                     cb = move cb2
                     let _ = done_ch.send(.TopLevel(move msg))
                 }
@@ -611,7 +613,6 @@ pub fn run_pool_worker_io(
                 let _ = done_ch.send(.DeferredUnit(move dres))
             }
             .DeferredUnitBatch(batch) => {
-                let ws = light_cljs.analyzer.WorkerScratch.new()
                 let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(move batch, move cb, .None, mut ws)
                 cb = move cb2
                 let _ = done_ch.send(.DeferredUnitBatch(move bres))

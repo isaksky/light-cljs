@@ -7,12 +7,24 @@ namespace light_cljs.compile_cache
 pub const DEFAULT_DIR: str = ".light-cljs/cache"
 pub const LOOKUP_WINDOW_MAX_NS: u64 = 48
 pub const LOOKUP_WINDOW_MAX_BYTES: u64 = 33554432
-pub const PUBLISH_BATCH_MAX: u64 = 64
+pub const PUBLISH_BATCH_MAX: u64 = 256
 
 pub struct LookupWindowItem {
     pub text: str
     pub compile_half_text: Option<str>
     pub has_macros_hint: bool
+}
+
+pub struct DeclarationSource {
+    pub ns_name: str
+    pub source_index: u64
+    pub text: str
+    pub compile_half_text: Option<str>
+    pub form_spans: Vec<light_cljs.tokenizer.Span>
+    pub start_exprs: u64
+    pub start_globals: u64
+    pub has_macros: bool
+    pub has_global_patch: bool
 }
 
 priv struct PrefetchedHit {
@@ -267,6 +279,9 @@ pub struct CompileCache {
     prefetch_base: u64
     prefetched: Vec<Option<PrefetchedHit>>
     pending_publishes: Vec<PendingPublish>
+    declaring: u64
+    core_reader_names: Set<str>
+    core_reader_names_init: bool
 }
 
 pub fn CompileCache.open(
@@ -319,6 +334,9 @@ pub fn CompileCache.open_with_config(
         prefetch_base: 0
         prefetched: []
         pending_publishes: []
+        declaring: 0
+        core_reader_names: Set.new()
+        core_reader_names_init: false
     }
 }
 
@@ -565,6 +583,192 @@ priv fn CompileCache.lookup_namespace_inner(
     .Miss
 }
 
+priv fn CompileCache.is_reader_core_name(mut c: CompileCache, name: str) -> bool {
+    if !c.core_reader_names_init {
+        let cbs = light_cljs.core_tables.core_public_bindings()
+        for i in 0..cbs.len() {
+            let _ = c.core_reader_names.insert(cbs[i].name.clone())
+        }
+        c.core_reader_names_init = true
+    }
+    c.core_reader_names.contains(name) || light_cljs.core_tables.core_metadata(name).is_some()
+}
+
+priv fn CompileCache.count_view(mut c: CompileCache, id: light_cljs.dependency_manifest.NamespaceId) {
+    let rec = c.prefix.record_view(id)
+    if rec.coarse {
+        c.counts.view_earlier += id.index.to_u64()
+        c.counts.view_declaring += c.declaring
+    }
+    let is_declaring = match rec.declarations {
+        .None => true
+        .Some(v) => v.prefix.is_some()
+    }
+    if is_declaring {
+        c.declaring += 1
+    }
+}
+
+priv fn expr_is_bundle_decl(prog: light_cljs.ir.Program, ei: u64) -> bool {
+    match prog.exprs[ei].kind {
+        .DefProtocol { .. } | .DefType { .. } | .ExtendType { .. } => true
+        .Call { callee, .. } => {
+            if callee.index < prog.exprs.len() {
+                match prog.exprs[callee.index].kind {
+                    .CoreFn(.AddMethod) | .CoreFn(.MultiFnFactory) | .CoreFn(.MultiFn) => true
+                    _ => false
+                }
+            } else {
+                false
+            }
+        }
+        .Construct { callee, .. } => {
+            if callee.index < prog.exprs.len() {
+                prog.exprs[callee.index].kind is .CoreFn(.MultiFn)
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn sort_dedup_view_strs(mut xs: Vec<str>) {
+    if xs.len() <= 1 { return }
+    xs.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    let write: u64 = 0
+    for read in 1..xs.len() {
+        if xs[read] != xs[write] {
+            write += 1
+            xs[write] = xs[read].clone()
+        }
+    }
+    let keep = write + 1
+    while xs.len() > keep {
+        let popped = try xs.pop()
+        assert popped.is_ok()
+    }
+}
+
+pub fn CompileCache.declaration_view(
+    mut c: CompileCache
+    prog: light_cljs.ir.Program
+    src: DeclarationSource
+) -> Option<light_cljs.dependency_manifest.DeclarationView> {
+    let iface = light_cljs.sha256.Fingerprint.new("light-cljs declaration interface")
+    let refer_locals: Set<str> = Set.new()
+    match prog.reader_contexts.get_view(src.ns_name) {
+        .None => iface.absent()
+        .Some(ctx) => {
+            iface.present()
+            iface.count(ctx.aliases.len())
+            for i in 0..ctx.aliases.len() {
+                iface.text(ctx.aliases[i].0)
+                iface.text(ctx.aliases[i].1)
+            }
+            iface.count(ctx.refers.len())
+            for i in 0..ctx.refers.len() {
+                let r = ctx.refers[i]
+                iface.text(r.0)
+                iface.text(r.1)
+                iface.text(r.2)
+                let _ = refer_locals.insert(r.0.clone())
+            }
+            iface.count(ctx.excludes.len())
+            for i in 0..ctx.excludes.len() {
+                iface.text(ctx.excludes[i])
+            }
+            iface.count(ctx.macros.len())
+            for i in 0..ctx.macros.len() {
+                iface.text(ctx.macros[i])
+            }
+            let shadowing: Vec<str> = []
+            for gi in src.start_globals..prog.globals.len() {
+                let g = prog.globals[gi]
+                if g.ns == src.ns_name {
+                    if refer_locals.contains(g.name) || c.is_reader_core_name(g.name) {
+                        shadowing.push(g.name.clone())
+                    }
+                }
+            }
+            sort_dedup_view_strs(mut shadowing)
+            iface.count(shadowing.len())
+            for i in 0..shadowing.len() {
+                iface.text(shadowing[i])
+            }
+        }
+    }
+    let iface_dig = iface.finish()
+    let has_bundle = false
+    let last_bundle_end: u64 = 0
+    for ei in src.start_exprs..prog.exprs.len() {
+        if prog.exprs[ei].source_index != src.source_index { continue }
+        if expr_is_bundle_decl(prog, ei) {
+            has_bundle = true
+            let ex = prog.exprs[ei]
+            if !ex.compile_half && ex.span.end > last_bundle_end {
+                last_bundle_end = ex.span.end
+            }
+        }
+    }
+    if !src.has_macros && !has_bundle {
+        return .Some(light_cljs.dependency_manifest.DeclarationView {
+            iface: iface_dig
+            prefix: .None
+        })
+    }
+    let whole = src.text.len()
+    let end = whole
+    if !src.has_macros && !src.has_global_patch && last_bundle_end > 0 && !src.form_spans.is_empty() {
+        let found_end: Option<u64> = .None
+        for fi in 0..src.form_spans.len() {
+            let sp = src.form_spans[fi]
+            if sp.start < last_bundle_end && sp.end >= last_bundle_end {
+                found_end = .Some(sp.end)
+            }
+        }
+        if found_end is .Some(form_end) {
+            if form_end <= whole && src.text.is_char_boundary(form_end) {
+                let safe = for ei in src.start_exprs..prog.exprs.len() {
+                    let ex = prog.exprs[ei]
+                    if ex.source_index != src.source_index { continue }
+                    if !ex.compile_half && ex.span.start >= form_end {
+                        match ex.kind {
+                            .Def { global, .. } | .DefProtocol { global, .. } | .DefType { global, .. } => {
+                                if global.index < src.start_globals {
+                                    break false
+                                }
+                                let g = prog.globals[global.index]
+                                if g.source_index != src.source_index || g.span.start < form_end {
+                                    break false
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                } else {
+                    true
+                }
+                if safe {
+                    end = form_end
+                }
+            }
+        }
+    }
+    let pref = light_cljs.sha256.Fingerprint.new("light-cljs declaration prefix")
+    pref.number(end)
+    let slice_text: view str = src.text[0..end]
+    pref.text(slice_text)
+    if src.compile_half_text is .Some(ct) {
+        pref.present()
+        pref.text(ct)
+    }
+    .Some(light_cljs.dependency_manifest.DeclarationView {
+        iface: iface_dig
+        prefix: .Some(pref.finish())
+    })
+}
+
 pub fn CompileCache.record_hit(mut c: CompileCache, has_macros: bool) {
     assert c.pending_kind == 1
     let .Some(key) = std.mem.replace(mut c.pending_key, .None) else {
@@ -575,6 +779,7 @@ pub fn CompileCache.record_hit(mut c: CompileCache, has_macros: bool) {
     c.prefix.set_macros(id, has_macros)
     let rec = c.prefix.record_view(id)
     c.keys.append(rec, move key)
+    c.count_view(id)
     c.propagated.push(.None)
     c.in_use.push(c.pending_artifact)
     c.artifacts.push(.Some(c.pending_artifact))
@@ -877,12 +1082,30 @@ pub fn CompileCache.publish_namespace_with_log(
     log: light_cljs.dependency_manifest.ObservationLog
     move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
 ) needs { std.sys.Fs, std.sys.Clock } {
+    c.publish_namespace_with_view(
+        loader, text, compile_half_text, program_namespaces, has_macros, log, .None, move artifact_res
+    )
+}
+
+pub fn CompileCache.publish_namespace_with_view(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    log: light_cljs.dependency_manifest.ObservationLog
+    move declarations: Option<light_cljs.dependency_manifest.DeclarationView>
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock } {
     c.clear_prefetch()
     let t0 = std.sys.Clock.now()
     let name = loader.sources[c.prefix.len()].name.clone()
     let id = c.prefix.push_analyzed(loader, log, program_namespaces, has_macros)
+    c.prefix.set_declarations(id, move declarations)
     let cht: Option<str> = match compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
     c.keys.push_on_prefix(c.environment, c.prefix, id, text, cht, c.entry)
+    c.count_view(id)
     let key = clone_key(c.keys.keys[id.index.to_u64()])
 
     let prop: Option<(light_cljs.cache_policy.Bypass, u32)> = match c.origin(id, false, true) {
@@ -1060,16 +1283,34 @@ pub fn CompileCache.publish_namespace_deferred_with_log(
     log: light_cljs.dependency_manifest.ObservationLog
     move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
 ) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    c.publish_namespace_deferred_with_view(
+        loader, text, compile_half_text, program_namespaces, has_macros, log, .None, move artifact_res
+    )
+}
+
+pub fn CompileCache.publish_namespace_deferred_with_view(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    text: str
+    compile_half_text: Option<str>
+    program_namespaces: [str]
+    has_macros: bool
+    log: light_cljs.dependency_manifest.ObservationLog
+    move declarations: Option<light_cljs.dependency_manifest.DeclarationView>
+    move artifact_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if c.slots.count <= 1 {
-        c.publish_namespace_with_log(loader, text, compile_half_text, program_namespaces, has_macros, log, move artifact_res)
+        c.publish_namespace_with_view(loader, text, compile_half_text, program_namespaces, has_macros, log, move declarations, move artifact_res)
         return
     }
     c.clear_prefetch()
     let t0 = std.sys.Clock.now()
     let name = loader.sources[c.prefix.len()].name.clone()
     let id = c.prefix.push_analyzed(loader, log, program_namespaces, has_macros)
+    c.prefix.set_declarations(id, move declarations)
     let cht: Option<str> = match compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
     c.keys.push_on_prefix(c.environment, c.prefix, id, text, cht, c.entry)
+    c.count_view(id)
     let key = clone_key(c.keys.keys[id.index.to_u64()])
 
     let prop: Option<(light_cljs.cache_policy.Bypass, u32)> = match c.origin(id, false, true) {

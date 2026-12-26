@@ -555,7 +555,40 @@ pub fn DevManifest.facade(m: DevManifest, key: light_cljs.runtime_key.RuntimeKey
     .Some(key.units().apply(js.to_str() ?? ""))
 }
 
-priv fn emit_dev_namespace_one(
+priv fn prepare_dev_context(
+    prog: light_cljs.ir.Program
+    build: Option<str>
+) -> (
+    Map<str, light_cljs.ir.ExprId>,
+    DevManifest,
+    light_cljs.runtime_key.RuntimeKey,
+    light_cljs.runtime_key.RuntimeKey,
+    light_cljs.emitter.NamespaceUnits
+) {
+    let entries: Map<str, light_cljs.ir.ExprId> = Map.new()
+    for (eid, ns) in prog.namespace_entries.entries() {
+        entries.insert(ns.clone(), eid)
+    }
+    assert !prog.namespaces.is_empty()
+    let dev_manifest = DevManifest.new(prog)
+    let page = dev_key(build, dev_manifest.entry)
+    let key = page.units()
+    let units = light_cljs.emitter.NamespaceUnits.new(prog)
+    (move entries, move dev_manifest, move page, move key, move units)
+}
+
+priv fn make_balanced_batches(n: u64, slots: light_cljs.scheduler.Slots) -> (u64, Vec<Vec<u64>>) {
+    let workers = if slots.count < n { slots.count } else { n }
+    let num_batches = if n < workers * 4 { n } else { workers * 4 }
+    let batches: Vec<Vec<u64>> = Vec.with_capacity(num_batches)
+    for _ in 0..num_batches { batches.push([]) }
+    for i in 0..n {
+        batches[i % num_batches].push(i)
+    }
+    (workers, move batches)
+}
+
+priv fn emit_dev_namespace_parts(
     prog: light_cljs.ir.Program
     rt_manifest: light_cljs.runtime_manifest.RuntimeManifest
     tr: light_cljs.terse.TerseRuntime
@@ -563,9 +596,8 @@ priv fn emit_dev_namespace_one(
     entries: Map<str, light_cljs.ir.ExprId>
     dev_manifest: DevManifest
     key: light_cljs.runtime_key.RuntimeKey
-    sources: [light_cljs.source_map.SourceFile]
     index: u64
-) -> (DevFile, DevFile) {
+) -> (str, str, str, light_cljs.source_map.SourceMapping) {
     let ns = dev_manifest.namespaces[index]
     let map_name = "${ns.file}.map"
     let def_b = std.bytes.Bytes.new()
@@ -579,19 +611,72 @@ priv fn emit_dev_namespace_one(
     after_b.push_str("), ")
     json_list(mut after_b, defined.view_of())
     after_b.push_str(");\n")
+    let def_s = std.bytes.Bytes.into_str(move def_b) ?? ""
+    let after_s = std.bytes.Bytes.into_str(move after_b) ?? ""
     let entry = entries.lookup(ns.name) ?? light_cljs.ir.ExprId { index: 0 }
     let (unit_raw, mapping) = units.emit(
-        prog, rt_manifest, tr, entry, ns.name, index == 0,
-        def_b.to_str() ?? "", after_b.to_str() ?? ""
+        prog, rt_manifest, tr, entry, ns.name, index == 0, def_s, after_s
     )
-    let unit_b = std.bytes.Bytes.with_capacity(unit_raw.len() + map_name.len() + 64)
-    unit_b.push_str(key.apply_mapped(unit_raw, mut mapping))
-    unit_b.push_str("//# sourceMappingURL=$map_name\n")
-    let json = mapping.to_json(.Some(ns.file.clone()), sources, false)
+    let unit_text = key.apply_mapped(unit_raw, mut mapping)
+    unit_text.push("//# sourceMappingURL=$map_name\n")
+    (ns.file.clone(), move map_name, move unit_text, move mapping)
+}
+
+priv fn emit_dev_namespace_one(
+    prog: light_cljs.ir.Program
+    rt_manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    units: light_cljs.emitter.NamespaceUnits
+    entries: Map<str, light_cljs.ir.ExprId>
+    dev_manifest: DevManifest
+    key: light_cljs.runtime_key.RuntimeKey
+    sources: [light_cljs.source_map.SourceFile]
+    index: u64
+) -> (DevFile, DevFile) {
+    let (file_name, map_name, unit_text, mapping) = emit_dev_namespace_parts(
+        prog, rt_manifest, tr, units, entries, dev_manifest, key, index
+    )
+    let json = mapping.to_json(.Some(file_name.clone()), sources, false)
     (
-        DevFile { name: ns.file.clone(), text: std.bytes.Bytes.into_str(move unit_b) ?? "" },
-        DevFile { name: map_name, text: move json }
+        DevFile { name: move file_name, text: move unit_text },
+        DevFile { name: move map_name, text: move json }
     )
+}
+
+priv fn emit_and_write_dev_namespace_one(
+    prog: light_cljs.ir.Program
+    rt_manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    units: light_cljs.emitter.NamespaceUnits
+    entries: Map<str, light_cljs.ir.ExprId>
+    dev_manifest: DevManifest
+    key: light_cljs.runtime_key.RuntimeKey
+    sources: [light_cljs.source_map.SourceFile]
+    out_dir: str
+    flavor: std.path.PathFlavor
+    index: u64
+) -> Option<str> needs { std.sys.Fs } {
+    let (file_name, map_name, unit_text, mapping) = emit_dev_namespace_parts(
+        prog, rt_manifest, tr, units, entries, dev_manifest, key, index
+    )
+    let unit_path = std.path.join_in(flavor, out_dir, file_name)
+    let write_unit_err: Option<str> = match try light_cljs.fs_write.write_text(unit_path, unit_text) {
+        .Ok(_) => .None
+        .Err(std.sys.IoError { kind, .. }) => .Some("cannot write $unit_path: ${kind.message()}")
+    }
+    // Release the emitted JS string before allocating the source-map JSON string.
+    let _ = std.mem.replace(mut unit_text, "")
+    if write_unit_err is .Some(msg) {
+        return .Some(move msg)
+    }
+    let json = mapping.to_json(.Some(file_name.clone()), sources, false)
+    let map_path = std.path.join_in(flavor, out_dir, map_name)
+    let write_map_err: Option<str> = match try light_cljs.fs_write.write_text(map_path, json) {
+        .Ok(_) => .None
+        .Err(std.sys.IoError { kind, .. }) => .Some("cannot write $map_path: ${kind.message()}")
+    }
+    let _ = std.mem.replace(mut json, "")
+    move write_map_err
 }
 
 pub fn emit_dev_build_bundle_on(
@@ -602,15 +687,7 @@ pub fn emit_dev_build_bundle_on(
     build: Option<str>
     slots: light_cljs.scheduler.Slots
 ) -> (DevManifest, Vec<DevFile>) needs { std.tasks.Tasks } {
-    let entries: Map<str, light_cljs.ir.ExprId> = Map.new()
-    for (eid, ns) in prog.namespace_entries.entries() {
-        entries.insert(ns.clone(), eid)
-    }
-    assert !prog.namespaces.is_empty()
-    let dev_manifest = DevManifest.new(prog)
-    let page = dev_key(build, dev_manifest.entry)
-    let key = page.units()
-    let units = light_cljs.emitter.NamespaceUnits.new(prog)
+    let (entries, dev_manifest, page, key, units) = prepare_dev_context(prog, build)
     let n = dev_manifest.namespaces.len()
     let files: Vec<DevFile> = Vec.with_capacity(n * 2 + 5)
     files.push(DevFile { name: "runtime.js", text: runtime_file(page) })
@@ -622,18 +699,33 @@ pub fn emit_dev_build_bundle_on(
             files.push(move m_file)
         }
     } else {
-        let indices: Vec<u64> = Vec.with_capacity(n)
-        for i in 0..n { indices.push(i) }
-        let pairs = light_cljs.scheduler.map_indexed(indices.view_of(), slots) { i =>
-            emit_dev_namespace_one(prog, rt_manifest, tr, units, entries, dev_manifest, key, sources, i)
+        let (workers, batches) = make_balanced_batches(n, slots)
+        let batch_out = std.tasks.for_n_bounded(batches.len(), workers) { bi =>
+            let idxs = batches[bi]
+            let out: Vec<(u64, DevFile, DevFile)> = Vec.with_capacity(idxs.len())
+            for k in 0..idxs.len() {
+                let idx = idxs[k]
+                let (u_file, m_file) = emit_dev_namespace_one(prog, rt_manifest, tr, units, entries, dev_manifest, key, sources, idx)
+                out.push((idx, move u_file, move m_file))
+            }
+            move out
         }
-        for pair in mut pairs {
-            let (u_file, m_file) = std.mem.replace(
-                mut pair,
-                (DevFile { name: "", text: "" }, DevFile { name: "", text: "" })
-            )
-            files.push(move u_file)
-            files.push(move m_file)
+        let ordered: Vec<Option<(DevFile, DevFile)>> = Vec.with_capacity(n)
+        for _ in 0..n { ordered.push(.None) }
+        for bvec in mut batch_out {
+            for item in mut bvec {
+                let (idx, u_file, m_file) = std.mem.replace(
+                    mut item,
+                    (0, DevFile { name: "", text: "" }, DevFile { name: "", text: "" })
+                )
+                ordered[idx] = .Some((move u_file, move m_file))
+            }
+        }
+        for slot in mut ordered {
+            if std.mem.replace(mut slot, .None) is .Some((u_file, m_file)) {
+                files.push(move u_file)
+                files.push(move m_file)
+            }
         }
     }
     let packages = packages_module(prog)
@@ -676,6 +768,13 @@ pub fn remove_stale_facade(out_dir: str) needs { std.sys.Fs } fails { DevBuildEr
     }
 }
 
+priv fn write_control_file(flavor: std.path.PathFlavor, out_dir: str, name: str, text: str) needs { std.sys.Fs } fails { DevBuildError } {
+    let target = std.path.join_in(flavor, out_dir, name)
+    light_cljs.fs_write.write_text(target, text) catch {
+        std.sys.IoError { kind, .. } => fail DevBuildError { msg: "cannot write $target: ${kind.message()}" }
+    }
+}
+
 pub fn write_dev_build_on(
     prog: light_cljs.ir.Program
     rt_manifest: light_cljs.runtime_manifest.RuntimeManifest
@@ -688,22 +787,50 @@ pub fn write_dev_build_on(
     std.sys.Fs.make_dir_all(out_dir) catch {
         std.sys.IoError { kind, .. } => fail DevBuildError { msg: "cannot create $out_dir: ${kind.message()}" }
     }
-    let files = emit_dev_build_on(prog, rt_manifest, tr, sources, build, slots)
-    let has_facade = false
-    for i in 0..files.len() {
-        if files[i].name == "index.mjs" {
-            has_facade = true
-        }
+    let (entries, dev_manifest, page, key, units) = prepare_dev_context(prog, build)
+    let flavor = std.path.host_flavor()
+    let packages = packages_module(prog)
+    if !packages.is_empty() {
+        write_control_file(flavor, out_dir, "packages.mjs", packages)?
     }
-    if !has_facade {
+    if dev_manifest.facade(page) is .Some(facade_text) {
+        write_control_file(flavor, out_dir, "index.mjs", facade_text)?
+    } else {
         remove_stale_facade(out_dir)?
     }
-    let flavor = std.path.host_flavor()
-    for i in 0..files.len() {
-        let f = files[i]
-        let target = std.path.join_in(flavor, out_dir, f.name)
-        light_cljs.fs_write.write_text(target, f.text) catch {
-            std.sys.IoError { kind, .. } => fail DevBuildError { msg: "cannot write $target: ${kind.message()}" }
+    write_control_file(flavor, out_dir, "runtime.js", runtime_file(page))?
+    write_control_file(flavor, out_dir, "client.js", client_file(page))?
+    write_control_file(flavor, out_dir, "manifest.json", dev_manifest.to_json())?
+    write_control_file(flavor, out_dir, "index.js", dev_manifest.index(page))?
+
+    let n = dev_manifest.namespaces.len()
+    if slots.workers() == 0 || n <= 1 {
+        for i in 0..n {
+            if emit_and_write_dev_namespace_one(
+                prog, rt_manifest, tr, units, entries, dev_manifest, key, sources, out_dir, flavor, i
+            ) is .Some(msg) {
+                fail DevBuildError { msg }
+            }
+        }
+    } else {
+        let (workers, batches) = make_balanced_batches(n, slots)
+        let errs = std.tasks.for_n_bounded(batches.len(), workers) { bi =>
+            let idxs = batches[bi]
+            let first_err: Option<str> = .None
+            for k in 0..idxs.len() {
+                if emit_and_write_dev_namespace_one(
+                    prog, rt_manifest, tr, units, entries, dev_manifest, key, sources, out_dir, flavor, idxs[k]
+                ) is .Some(msg) {
+                    first_err = .Some(move msg)
+                    break
+                }
+            }
+            move first_err
+        }
+        for ei in 0..errs.len() {
+            if std.mem.replace(mut errs[ei], .None) is .Some(msg) {
+                fail DevBuildError { msg }
+            }
         }
     }
 }

@@ -1,0 +1,621 @@
+namespace light_cljs.stage10_cache_dev_tests
+
+// Wave 2 Track 2 tests:
+// 1. Explicit `light.build/depend-on! :declarations` view invalidation (j=1 & j=4)
+// 2. Coarse source-macro consumer + earlier declaring namespace (`view_earlier` / `view_declaring` & `view` miss)
+// 3. Coarse source-macro consumer + earlier plain namespace (body edit hits; shadowing def / require misses with `view`)
+// 4. Streaming `dev_build.write_dev_build_on` (j=1 vs j=4 byte-exact, stale facade removal, error propagation)
+// 5. Tracked `artifact_capture` parity with legacy full capture + error-path tracker reset
+
+priv fn write_text_err(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("write $path: ${kind.message()}")
+    }
+}
+
+priv fn mkdir_err(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("mkdir $path: ${kind.message()}")
+    }
+}
+
+priv fn read_text_err(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("read $path: ${kind.message()}")
+        std.Malformed { .. } => .Err("read $path: malformed utf-8")
+    }
+}
+
+priv fn compile_cached(
+    root: str
+    cache_dir: str
+    entry: str
+    jobs: u64
+) -> Result<(light_cljs.compiler.CompiledProgram, light_cljs.compile_stats.CacheCounts), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let cc = light_cljs.compiler.CompileConfig.default_cfg()
+    cc.slots = light_cljs.scheduler.Slots { count: jobs }
+    let copts = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+    let res = match try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        entry, .None, .Files(move prov), cc, copts, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    .Ok((move res.compiled, move res.cache_counts))
+}
+
+priv fn find_miss_kind(counts: light_cljs.compile_stats.CacheCounts, ns_name: str) -> Option<str> {
+    for i in 0..counts.misses.len() {
+        let m = counts.misses[i]
+        if m.ns_name == ns_name {
+            return .Some(m.kind.clone())
+        }
+    }
+    .None
+}
+
+priv fn run_view_declarations_case(base: str, jobs: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/early.cljs"),
+        "(ns app.early)\n(defn helper [x] (+ x 1))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/macros.cljs"),
+        "(ns app.macros (:require [light.build :as build]))\n(defmacro watch-decls [] (build/depend-on! :declarations) \"watched\")\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/consumer.cljs"),
+        "(ns app.consumer (:require [app.macros :as m]))\n(def tag (m/watch-decls))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/main.cljs"),
+        "(ns app.main (:require [app.early] [app.consumer :as c]))\n(def out c/tag)\n"
+    )?
+
+    let (_, c1) = match compile_cached(root, cache_dir, "app.main", jobs) {
+        .Ok(r) => move r
+        .Err(e) => return .Err("j=$jobs cold: $e")
+    }
+    if c1.hits != 0 { return .Err("j=$jobs cold expected 0 hits, got ${c1.hits}") }
+    if c1.published < 4 { return .Err("j=$jobs cold expected >=4 published, got ${c1.published}") }
+
+    let (_, c2) = match compile_cached(root, cache_dir, "app.main", jobs) {
+        .Ok(r) => move r
+        .Err(e) => return .Err("j=$jobs warm: $e")
+    }
+    if !c2.misses.is_empty() { return .Err("j=$jobs warm expected 0 misses, got ${c2.misses.len()}") }
+    if c2.hits < 4 { return .Err("j=$jobs warm expected >=4 hits, got ${c2.hits}") }
+
+    write_text_err(
+        std.path.join_in(flavor, root, "app/early.cljs"),
+        "(ns app.early)\n(defn helper [x] (+ x 2))\n"
+    )?
+    let (_, c3) = match compile_cached(root, cache_dir, "app.main", jobs) {
+        .Ok(r) => move r
+        .Err(e) => return .Err("j=$jobs edit: $e")
+    }
+    match find_miss_kind(c3, "app.consumer") {
+        .Some(k) => {
+            if k != "view" {
+                return .Err("j=$jobs expected app.consumer miss kind 'view', got '$k'")
+            }
+        }
+        .None => return .Err("j=$jobs expected app.consumer to miss with 'view' after editing app.early")
+    }
+    .Ok(())
+}
+
+test "persistent cache depend-on! :declarations triggers view miss (j=1 and j=4)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp1 = std.r#test.TempDir.with_prefix("blood-cljs-s10-vd1")?
+        let r1 = run_view_declarations_case(tmp1.path(), 1)
+        tmp1.close()?
+        match r1 {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+        let tmp4 = std.r#test.TempDir.with_prefix("blood-cljs-s10-vd4")?
+        let r4 = run_view_declarations_case(tmp4.path(), 4)
+        tmp4.close()?
+        match r4 {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}
+
+priv fn run_coarse_declaring_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/proto.cljs"),
+        "(ns app.proto)\n(defprotocol Greet (greet [this]))\n(defrecord Person [name] Greet (greet [_] name))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/macros.cljs"),
+        "(ns app.macros)\n(defmacro const-val [x] x)\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/consumer.cljs"),
+        "(ns app.consumer (:require [app.macros :as m]))\n(def v (m/const-val 1))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/main.cljs"),
+        "(ns app.main (:require [app.proto] [app.consumer :as c]))\n(def out c/v)\n"
+    )?
+
+    let (_, c1) = compile_cached(root, cache_dir, "app.main", 1)?
+    if c1.view_earlier == 0 { return .Err("cold expected view_earlier > 0, got 0") }
+    if c1.view_declaring == 0 { return .Err("cold expected view_declaring > 0, got 0") }
+
+    let (_, c2) = compile_cached(root, cache_dir, "app.main", 1)?
+    if !c2.misses.is_empty() { return .Err("warm expected 0 misses, got ${c2.misses.len()}") }
+    if c2.view_earlier == 0 { return .Err("warm expected view_earlier > 0, got 0") }
+    if c2.view_declaring == 0 { return .Err("warm expected view_declaring > 0, got 0") }
+
+    // Editing the declaring namespace's protocol must trigger a `view` miss on the coarse consumer.
+    write_text_err(
+        std.path.join_in(flavor, root, "app/proto.cljs"),
+        "(ns app.proto)\n(defprotocol Greet (greet [this]) (wave [this]))\n(defrecord Person [name] Greet (greet [_] name) (wave [_] name))\n"
+    )?
+    let (_, c3) = compile_cached(root, cache_dir, "app.main", 1)?
+    match find_miss_kind(c3, "app.consumer") {
+        .Some(k) => {
+            if k != "view" {
+                return .Err("expected app.consumer miss kind 'view' after protocol edit, got '$k'")
+            }
+        }
+        .None => return .Err("expected app.consumer to miss with 'view' after protocol edit")
+    }
+    .Ok(())
+}
+
+test "coarse source-macro consumer tracks declaring namespace view counts and misses" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s10-cd")?
+        let r = run_coarse_declaring_case(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}
+
+priv fn run_coarse_plain_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/plain.cljs"),
+        "(ns app.plain)\n(defn helper [x] (+ x 1))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/macros.cljs"),
+        "(ns app.macros)\n(defmacro const-val [x] x)\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/consumer.cljs"),
+        "(ns app.consumer (:require [app.macros :as m]))\n(def v (m/const-val 7))\n"
+    )?
+    write_text_err(
+        std.path.join_in(flavor, root, "app/main.cljs"),
+        "(ns app.main (:require [app.plain] [app.consumer :as c]))\n(def out c/v)\n"
+    )?
+
+    let (_, c1) = compile_cached(root, cache_dir, "app.main", 1)?
+    if c1.view_earlier == 0 { return .Err("cold expected view_earlier > 0") }
+
+    // Editing a plain defn body leaves DeclarationView.iface unchanged and prefix is None -> consumer stays a HIT.
+    write_text_err(
+        std.path.join_in(flavor, root, "app/plain.cljs"),
+        "(ns app.plain)\n(defn helper [x] (+ x 99))\n"
+    )?
+    let (_, c2) = compile_cached(root, cache_dir, "app.main", 1)?
+    if find_miss_kind(c2, "app.plain").is_none() {
+        return .Err("expected app.plain to miss after body edit")
+    }
+    if find_miss_kind(c2, "app.consumer") is .Some(mk) {
+        return .Err("expected app.consumer to stay cache HIT on plain body edit, got miss '$mk'")
+    }
+
+    // Adding a core-shadowing def changes DeclarationView.iface -> consumer MUST miss with `view`.
+    write_text_err(
+        std.path.join_in(flavor, root, "app/plain.cljs"),
+        "(ns app.plain)\n(defn helper [x] (+ x 99))\n(def map 123)\n"
+    )?
+    let (_, c3) = compile_cached(root, cache_dir, "app.main", 1)?
+    match find_miss_kind(c3, "app.consumer") {
+        .Some(k) => {
+            if k != "view" {
+                return .Err("expected app.consumer miss kind 'view' after core-shadowing def, got '$k'")
+            }
+        }
+        .None => return .Err("expected app.consumer to miss with 'view' after core-shadowing def")
+    }
+    .Ok(())
+}
+
+test "coarse source-macro consumer hits on plain body edit and misses on shadowing def" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s10-cp")?
+        let r = run_coarse_plain_case(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}
+
+priv fn list_dir_sorted(dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => return .Err("list $dir: ${kind.message()}")
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+    .Ok(move names)
+}
+
+priv fn run_streaming_dev_build_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let out1 = std.path.join_in(flavor, base, "out1")
+    let out4 = std.path.join_in(flavor, base, "out4")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    write_text_err(std.path.join_in(flavor, root, "app/a.cljs"), "(ns app.a)\n(defn f [x] (+ x 1))\n")?
+    write_text_err(std.path.join_in(flavor, root, "app/b.cljs"), "(ns app.b (:require [app.a :as a]))\n(defn g [x] (a/f (* x 2)))\n")?
+    write_text_err(std.path.join_in(flavor, root, "app/c.cljs"), "(ns app.c (:require [app.b :as b]))\n(defn h [x] (b/g (+ x 3)))\n")?
+    write_text_err(std.path.join_in(flavor, root, "app/main.cljs"), "(ns app.main (:require [app.c :as c]))\n(defn run [] (c/h 10))\n")?
+
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let cc = light_cljs.compiler.CompileConfig.default_cfg()
+    let compiled = match try light_cljs.compiler.analyze_entry_with_backend_config(
+        "app.main", .None, .Files(move prov), cc, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    let rt_m = light_cljs.runtime_manifest.RuntimeManifest.empty()
+    let tr = light_cljs.terse.TerseRuntime.empty()
+    let w1 = try light_cljs.dev_build.write_dev_build_on(
+        compiled.program, rt_m, tr, [], .None, out1, light_cljs.scheduler.SLOTS_ONE
+    )
+    if w1 is .Err(e) { return .Err("write j=1: ${e.msg}") }
+    let w4 = try light_cljs.dev_build.write_dev_build_on(
+        compiled.program, rt_m, tr, [], .None, out4, light_cljs.scheduler.Slots { count: 4 }
+    )
+    if w4 is .Err(e) { return .Err("write j=4: ${e.msg}") }
+
+    let names1 = list_dir_sorted(out1)?
+    let names4 = list_dir_sorted(out4)?
+    if names1.len() != names4.len() || names1.is_empty() {
+        return .Err("file count mismatch j1=${names1.len()} j4=${names4.len()}")
+    }
+    for i in 0..names1.len() {
+        if names1[i] != names4[i] {
+            return .Err("file name mismatch at $i: ${names1[i]} vs ${names4[i]}")
+        }
+        let t1 = read_text_err(std.path.join_in(flavor, out1, names1[i]))?
+        let t4 = read_text_err(std.path.join_in(flavor, out4, names4[i]))?
+        if t1 != t4 {
+            return .Err("content mismatch in ${names1[i]}")
+        }
+    }
+
+    // Stale generated facade `index.mjs` should be removed when no facade is emitted.
+    let stale_facade = std.path.join_in(flavor, out4, "index.mjs")
+    write_text_err(stale_facade, "${light_cljs.dev_build.FACADE_HEADER}\n// stale\n")?
+    let w4b = try light_cljs.dev_build.write_dev_build_on(
+        compiled.program, rt_m, tr, [], .None, out4, light_cljs.scheduler.Slots { count: 4 }
+    )
+    if w4b is .Err(e) { return .Err("write j=4 stale cleanup: ${e.msg}") }
+    let names4b = list_dir_sorted(out4)?
+    if names4b.contains("index.mjs") {
+        return .Err("stale generated index.mjs was not removed")
+    }
+
+    // Write-error propagation when target directory path is an existing regular file.
+    let blocker = std.path.join_in(flavor, base, "blocker")
+    write_text_err(blocker, "not a directory")?
+    let werr = try light_cljs.dev_build.write_dev_build_on(
+        compiled.program, rt_m, tr, [], .None, blocker, light_cljs.scheduler.Slots { count: 4 }
+    )
+    if werr.is_ok() {
+        return .Err("expected write_dev_build_on to fail when out_dir is a regular file")
+    }
+    .Ok(())
+}
+
+test "streaming write_dev_build_on is byte-exact across j=1 and j=4, cleans stale facade, propagates errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s10-dev")?
+        let r = run_streaming_dev_build_case(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}
+
+priv fn mk_cap_pair(ns: str, path: str, src: str, src_idx: u64, entry: bool, reqs: Vec<str>) -> Result<(light_cljs.analyzer.NamespaceInput, light_cljs.artifact_capture.CaptureInput), str> {
+    let tree = match try light_cljs.parser.parse(src) {
+        .Ok(t) => move t
+        .Err(e) => return .Err("parse failed: ${e.kind}")
+    }
+    let res = light_cljs.analyzer.NamespaceResolution.empty()
+    res.source_name = .Some(path.clone())
+    let reqs1: Vec<str> = []
+    let reqs2: Vec<str> = []
+    for i in 0..reqs.len() {
+        reqs1.push(reqs[i].clone())
+        reqs2.push(reqs[i].clone())
+    }
+    let ni = light_cljs.analyzer.NamespaceInput {
+        name: ns.clone()
+        source: src.clone()
+        syntax: move tree
+        compile_half: .None
+        aliases: []
+        r#requires: move reqs1
+        resolution: res.duplicate()
+        source_index: src_idx
+        drain_before: false
+    }
+    let ci = light_cljs.artifact_capture.CaptureInput {
+        ns_name: ns.clone()
+        path: path.clone()
+        source_length: src.len()
+        compile_half: .None
+        entry
+        resolution: move res
+        aliases: []
+        names_from: light_cljs.generated_names.Counters.zero()
+        names_to: light_cljs.generated_names.Counters.zero()
+        reqs: move reqs2
+        options: light_cljs.analyzer.default_options()
+        accounting: .Some(light_cljs.artifact_capture.default_accounting())
+    }
+    .Ok((move ni, move ci))
+}
+
+priv fn run_tracked_capture_parity_case() -> Result<(), str> {
+    let s0 = "(ns app.proto)\n(defprotocol Greet (greet [this who]))\n(defrecord Person [name] Greet (greet [_ who] (str name \" hi \" who)))\n(defn f0 [x] (+ x 1))\n"
+    let s1 = "(ns app.mid (:require [app.proto :as p]))\n(defn f1 [x] (p/greet (p/->Person \"Ada\") x))\n"
+    let s2 = "(ns app.main (:require [app.mid :as m]))\n(def out (m/f1 \"Bob\"))\n"
+    let opts = light_cljs.analyzer.default_options()
+    let na_full = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let na_trk = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let tracker = light_cljs.artifact_capture.CaptureTracker.new()
+
+    let sources: Vec<(str, str, str, bool, Vec<str>)> = [
+        ("app.proto", "src/app/proto.cljs", s0, false, []),
+        ("app.mid", "src/app/mid.cljs", s1, false, ["app.proto"]),
+        ("app.main", "src/app/main.cljs", s2, true, ["app.mid"])
+    ]
+    let trk_arts: Vec<light_cljs.namespace_artifact.NamespaceArtifact> = []
+    for i in 0..sources.len() {
+        let (ns, path, src, entry, reqs) = sources[i]
+        let (ni_f, ci_f) = mk_cap_pair(ns, path, src, i, entry, reqs)?
+        let (ni_t, ci_t) = mk_cap_pair(ns, path, src, i, entry, reqs)?
+        if i == 1 {
+            ni_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+            ci_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+            ni_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+            ci_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+        } else if i == 2 {
+            ni_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+            ci_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+            ni_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+            ci_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+        }
+
+        let sf = light_cljs.artifact_capture.begin(na_full.program, i, na_full.warnings.view_of())
+        let st = light_cljs.artifact_capture.begin_tracked(na_trk.program, i, na_trk.warnings.view_of(), mut tracker)
+
+        if (try na_full.analyze_one(ni_f, false)) is .Err(le) { return .Err("full analyze $i: ${le.error.message()}") }
+        while (match try na_full.drain_front() { .Ok(o) => o, .Err(le) => return .Err("full drain $i: ${le.error.message()}") }) is .Some(_) {}
+        let art_f = light_cljs.artifact_capture.finish_with_macros(
+            sf, na_full.program, na_full.store, na_full.globals, na_full.warnings.view_of(),
+            na_full.roots[i], i, ci_f, [], 0, []
+        )?
+
+        let t_start_g = st.globals
+        if (try na_trk.analyze_one(ni_t, false)) is .Err(le) { return .Err("trk analyze $i: ${le.error.message()}") }
+        while (match try na_trk.drain_front() { .Ok(o) => o, .Err(le) => return .Err("trk drain $i: ${le.error.message()}") }) is .Some(_) {}
+        let touched: Vec<u64> = []
+        for gi in 0..t_start_g { touched.push(gi) }
+        let art_t = light_cljs.artifact_capture.finish_tracked_with_macros(
+            st, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+            na_trk.roots[i], i, ci_t, [], 0, [], mut tracker, touched.view_of()
+        )?
+
+        let sum_f = light_cljs.namespace_artifact.describe_summary(art_f)
+        let sum_t = light_cljs.namespace_artifact.describe_summary(art_t)
+        if sum_f != sum_t {
+            return .Err("summary mismatch at ns $i:\nfull:\n$sum_f\ntrk:\n$sum_t")
+        }
+        trk_arts.push(move art_t)
+    }
+
+    // Round-trip install into a fresh NamespaceAnalysis.
+    let na_inst = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let idx = light_cljs.artifact_install.InstallIndex.new()
+    for i in 0..sources.len() {
+        let (ns, path, src, entry, _) = sources[i]
+        let isrc = light_cljs.artifact_install.InstallSource {
+            ns_name: ns.clone()
+            path: path.clone()
+            text: src.clone()
+            compile_half: .None
+            entry
+            options: opts
+        }
+        let _ = na_inst.install_cached_namespace(trk_arts[i], isrc, i, mut idx)?
+    }
+
+    // Explicit GlobalPatch parity check: mutating an earlier global's flags.
+    let gf = na_full.program.globals.len()
+    let gt = na_trk.program.globals.len()
+    if gf != gt || gf == 0 { return .Err("global count mismatch before patch test: $gf vs $gt") }
+    let pf_start = light_cljs.artifact_capture.begin(na_full.program, 3, na_full.warnings.view_of())
+    let pt_start = light_cljs.artifact_capture.begin_tracked(na_trk.program, 3, na_trk.warnings.view_of(), mut tracker)
+    na_full.program.namespaces.push("app.patch")
+    na_trk.program.namespaces.push("app.patch")
+    na_full.program.globals[0].constant = !na_full.program.globals[0].constant
+    na_trk.program.globals[0].constant = !na_trk.program.globals[0].constant
+    let root_f = light_cljs.ir.ExprId { index: na_full.program.exprs.len() }
+    let root_t = light_cljs.ir.ExprId { index: na_trk.program.exprs.len() }
+    na_full.program.exprs.push(light_cljs.ir.Expr {
+        kind: .Global(light_cljs.ir.GlobalId { index: 0 })
+        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        context: .Return, source_index: 3, compile_half: false
+    })
+    na_trk.program.exprs.push(light_cljs.ir.Expr {
+        kind: .Global(light_cljs.ir.GlobalId { index: 0 })
+        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        context: .Return, source_index: 3, compile_half: false
+    })
+    let (_, ci_pf) = mk_cap_pair("app.patch", "src/app/patch.cljs", "(ns app.patch)\n", 3, false, [])?
+    let (_, ci_pt) = mk_cap_pair("app.patch", "src/app/patch.cljs", "(ns app.patch)\n", 3, false, [])?
+    let art_pf = light_cljs.artifact_capture.finish_with_macros(
+        pf_start, na_full.program, na_full.store, na_full.globals, na_full.warnings.view_of(),
+        root_f, 3, ci_pf, [], 0, []
+    )?
+    let art_pt = light_cljs.artifact_capture.finish_tracked_with_macros(
+        pt_start, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+        root_t, 3, ci_pt, [], 0, [], mut tracker, [0]
+    )?
+    if art_pf.patches.len() != 1 || art_pt.patches.len() != 1 {
+        return .Err("expected 1 GlobalPatch each, got ${art_pf.patches.len()} and ${art_pt.patches.len()}")
+    }
+    if light_cljs.namespace_artifact.describe_summary(art_pf) != light_cljs.namespace_artifact.describe_summary(art_pt) {
+        return .Err("GlobalPatch summary mismatch")
+    }
+
+    // Verify tracker resets cleanly on capture error so subsequent capture still succeeds.
+    let bad_st = light_cljs.artifact_capture.begin_tracked(na_trk.program, 99, na_trk.warnings.view_of(), mut tracker)
+    let (_, bad_ci) = mk_cap_pair("app.wrong", "src/app/wrong.cljs", "(ns app.wrong)\n", 99, false, [])?
+    let bad_res = light_cljs.artifact_capture.finish_tracked_with_macros(
+        bad_st, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+        na_trk.roots[0], 99, bad_ci, [], 0, [], mut tracker, []
+    )
+    if bad_res.is_ok() { return .Err("expected bad tracked capture to fail") }
+    if tracker.initialized { return .Err("expected tracker.initialized to reset to false on error") }
+    let (ni3, ci3) = mk_cap_pair("app.after", "src/app/after.cljs", "(ns app.after)\n(def z 42)\n", 4, false, [])?
+    let st3 = light_cljs.artifact_capture.begin_tracked(na_trk.program, 4, na_trk.warnings.view_of(), mut tracker)
+    if (try na_trk.analyze_one(ni3, false)) is .Err(le) { return .Err("after analyze: ${le.error.message()}") }
+    while (match try na_trk.drain_front() { .Ok(o) => o, .Err(le) => return .Err("after drain: ${le.error.message()}") }) is .Some(_) {}
+    let _ = light_cljs.artifact_capture.finish_tracked_with_macros(
+        st3, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+        na_trk.roots[3], 4, ci3, [], 0, [], mut tracker, []
+    )?
+    .Ok(())
+}
+
+test "tracked artifact_capture matches full capture, round-trips install, and resets on error" {
+    let res = run_tracked_capture_parity_case()
+    assert res.is_ok()
+}
+
+priv fn emit_js(move prog: light_cljs.ir.Program) -> str {
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(
+        move prog,
+        light_cljs.application.ApplicationOptions.new(.None),
+        ctx
+    )
+    prep.emit_js_ctx(ctx)
+}
+
+priv fn run_bodies_parallel_cache_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    // 10 chained namespaces (> DRAIN_LAG = 6) with defn bodies & a protocol/record so Bodies are exercised.
+    write_text_err(
+        std.path.join_in(flavor, root, "app/n0.cljs"),
+        "(ns app.n0)\n(defprotocol Label (label [this]))\n(defrecord Item [v] Label (label [_] (str \"i\" v)))\n(defn f0 [x] (+ x 1))\n"
+    )?
+    for i in 1..10 {
+        let prev = i - 1
+        let src = "(ns app.n$i (:require [app.n$prev :as p]))\n(defn f$i [x] (+ (p/f$prev x) $i))\n(def v$i (f$i 10))\n"
+        write_text_err(std.path.join_in(flavor, root, "app/n$i.cljs"), src)?
+    }
+    write_text_err(
+        std.path.join_in(flavor, root, "app/main.cljs"),
+        "(ns app.main (:require [app.n0 :as z] [app.n9 :as last]))\n(defn run [] [(z/label (z/->Item 3)) last/v9])\n(run)\n"
+    )?
+
+    let prov_nc = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let cc_nc = light_cljs.compiler.CompileConfig.default_cfg()
+    cc_nc.slots = light_cljs.scheduler.Slots { count: 4 }
+    let nc = match try light_cljs.compiler.analyze_entry_with_backend_config(
+        "app.main", .None, .Files(move prov_nc), cc_nc, light_cljs.build_config.BuildConfiguration.new()
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err("nc: ${e.format()}")
+    }
+    let js_nc = emit_js(move nc.program)
+
+    let (cold, c_cold) = compile_cached(root, cache_dir, "app.main", 4)?
+    if c_cold.hits != 0 || c_cold.published < 11 || !c_cold.unpublished.is_empty() {
+        return .Err("cold unexpected counts: hits=${c_cold.hits} pub=${c_cold.published} unpub=${c_cold.unpublished.len()}")
+    }
+    let js_cold = emit_js(move cold.program)
+    if js_cold != js_nc {
+        return .Err("cold cached parallel JS differs from --no-cache JS")
+    }
+
+    let (warm, c_warm) = compile_cached(root, cache_dir, "app.main", 4)?
+    if !c_warm.misses.is_empty() || c_warm.hits < 11 {
+        return .Err("warm unexpected counts: hits=${c_warm.hits} misses=${c_warm.misses.len()}")
+    }
+    let js_warm = emit_js(move warm.program)
+    if js_warm != js_nc {
+        return .Err("warm cached parallel JS differs from --no-cache JS")
+    }
+    .Ok(())
+}
+
+test "pipelined Bodies cached parallel build matches --no-cache and warm-hits 100%" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s10-bodies")?
+        let r = run_bodies_parallel_cache_case(tmp.path())
+        tmp.close()?
+        match r {
+            .Ok(()) => ()
+            .Err(m) => { dbg(m); assert false }
+        }
+    }
+}

@@ -1022,6 +1022,11 @@ pub struct NamespaceAnalysis {
     queued_ir_pending_bytes: Vec<u64>
     queued_ir_pending_units: Vec<u64>
     coord_scratch: WorkerScratch
+    capture_tracker: light_cljs.artifact_capture.CaptureTracker
+    capture_active: bool
+    capture_globals_start: u64
+    capture_touched_globals: Vec<u64>
+    last_drained_placeholders: Vec<(u64, u64)>
 }
 
 pub fn NamespaceAnalysis.new(
@@ -1074,8 +1079,17 @@ pub fn NamespaceAnalysis.new(
         queued_ir_unit_bytes: [],
         queued_ir_pending_bytes: [],
         queued_ir_pending_units: [],
-        coord_scratch: WorkerScratch.new()
+        coord_scratch: WorkerScratch.new(),
+        capture_tracker: light_cljs.artifact_capture.CaptureTracker.new(),
+        capture_active: false,
+        capture_globals_start: 0,
+        capture_touched_globals: [],
+        last_drained_placeholders: []
     }
+}
+
+pub fn NamespaceAnalysis.macro_host_call_count(na: NamespaceAnalysis) -> u64 {
+    na.macro_host.macro_call_count
 }
 
 pub fn NamespaceAnalysis.note_macro_nodes(mut na: NamespaceAnalysis, nodes: u64) {
@@ -1947,6 +1961,7 @@ pub fn NamespaceAnalysis.drain_front_io(
     if na.pending_head >= na.pending.len() {
         return .None
     }
+    na.last_drained_placeholders.clear()
     let first_lazy = na.program.lazy_targets.len()
     let slot = std.mem.replace(mut na.pending[na.pending_head], .None)
     na.pending_head += 1
@@ -1968,6 +1983,7 @@ pub fn NamespaceAnalysis.drain_front_io(
     let store_in = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
     let cb_in = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     let mh_in = std.mem.replace(mut na.macro_host, light_cljs.macro_host.MacroHost.new())
+    mh_in.set_analyzing_site(pn_src_idx, pn_ns, pn.analyzer.resolution.source_name)
     let pn_mc_before = pn.analyzer.macro_calls
     let pn_mn_before = pn.analyzer.macro_nodes
     let pn_mf_before = pn.analyzer.drained_macro_free
@@ -2023,6 +2039,14 @@ pub fn NamespaceAnalysis.drain_front_io(
         }
     }
     if na.pending_head >= na.pending.len() {
+        if na.capture_active {
+            for mi in 0..na.global_mutations.len() {
+                let gi = na.global_mutations[mi].global_idx
+                if gi < na.capture_globals_start {
+                    na.capture_touched_globals.push(gi)
+                }
+            }
+        }
         na.global_mutations.clear()
         na.active_snapshot_watermark = 0
     }
@@ -2045,23 +2069,94 @@ pub fn NamespaceAnalysis.set_build_config(
     na.macro_host.set_build_configuration(cfg)
 }
 
+priv fn collect_capture_touched(na: NamespaceAnalysis, limit: u64) -> Vec<u64> {
+    let touched: Vec<u64> = []
+    for i in 0..na.capture_touched_globals.len() {
+        let gi = na.capture_touched_globals[i]
+        if gi < limit { touched.push(gi) }
+    }
+    for i in 0..na.dirty_meta_globals.len() {
+        let gi = na.dirty_meta_globals[i]
+        if gi < limit { touched.push(gi) }
+    }
+    for i in 0..na.mutated_base_globals.len() {
+        let gi = na.mutated_base_globals[i]
+        if gi < limit { touched.push(gi) }
+    }
+    for i in 0..na.global_mutations.len() {
+        let gi = na.global_mutations[i].global_idx
+        if gi < limit { touched.push(gi) }
+    }
+    move touched
+}
+
+priv fn collect_artifact_patch_names(
+    artifact: light_cljs.namespace_artifact.NamespaceArtifact
+    tracker_init: bool
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !tracker_init || artifact.patches.is_empty() {
+        return move out
+    }
+    for pi in 0..artifact.patches.len() {
+        match artifact.patches[pi].global {
+            .External(idx) => {
+                let i = idx.to_u64()
+                if i < artifact.references.globals.len() {
+                    let eg = artifact.references.globals[i]
+                    out.push((eg.ns_name.clone(), eg.name.clone()))
+                }
+            }
+            .Own(_) => ()
+        }
+    }
+    move out
+}
+
+priv fn sync_tracker_after_install(
+    mut na: NamespaceAnalysis
+    exprs_before: u64
+    globals_before: u64
+    patch_names: [(str, str)]
+) {
+    if !na.capture_tracker.initialized { return }
+    let patched: Vec<u64> = []
+    for pi in 0..patch_names.len() {
+        if na.store.get_str(na.globals, patch_names[pi].0, patch_names[pi].1) is .Some(gid) {
+            if gid.index < globals_before {
+                patched.push(gid.index)
+            }
+        }
+    }
+    na.capture_tracker.sync_range(na.program, exprs_before, globals_before, patched.view_of())
+}
+
 pub fn NamespaceAnalysis.begin_capture(
-    na: NamespaceAnalysis,
+    mut na: NamespaceAnalysis,
     source_index: u64
 ) -> light_cljs.artifact_capture.CaptureStart {
-    light_cljs.artifact_capture.begin(na.program, source_index, na.warnings.view_of())
+    na.capture_active = true
+    na.capture_globals_start = na.program.globals.len()
+    na.capture_touched_globals.clear()
+    if na.program.globals.len() > na.active_snapshot_watermark {
+        na.active_snapshot_watermark = na.program.globals.len()
+    }
+    light_cljs.artifact_capture.begin_tracked(na.program, source_index, na.warnings.view_of(), mut na.capture_tracker)
 }
 
 pub fn NamespaceAnalysis.capture_namespace(
-    na: NamespaceAnalysis,
+    mut na: NamespaceAnalysis,
     start: light_cljs.artifact_capture.CaptureStart,
     source_index: u64,
     input: light_cljs.artifact_capture.CaptureInput
 ) -> Result<light_cljs.namespace_artifact.NamespaceArtifact, str> {
     if source_index >= na.roots.len() {
+        na.capture_active = false
+        na.capture_touched_globals.clear()
         return .Err("namespace root $source_index is missing")
     }
-    light_cljs.artifact_capture.finish(
+    let touched = collect_capture_touched(na, start.globals)
+    let res = light_cljs.artifact_capture.finish_tracked_with_macros(
         start,
         na.program,
         na.store,
@@ -2071,17 +2166,25 @@ pub fn NamespaceAnalysis.capture_namespace(
         source_index,
         input,
         [],
-        0
+        0,
+        [],
+        mut na.capture_tracker,
+        touched.view_of()
     )
+    na.capture_active = false
+    na.capture_touched_globals.clear()
+    move res
 }
 
 pub fn NamespaceAnalysis.capture_namespace_with_macros(
-    na: NamespaceAnalysis,
+    mut na: NamespaceAnalysis,
     start: light_cljs.artifact_capture.CaptureStart,
     source_index: u64,
     input: light_cljs.artifact_capture.CaptureInput
 ) -> Result<light_cljs.namespace_artifact.NamespaceArtifact, str> {
     if source_index >= na.roots.len() {
+        na.capture_active = false
+        na.capture_touched_globals.clear()
         return .Err("namespace root $source_index is missing")
     }
     let mnames = na.macro_host.source_macro_names(input.ns_name)
@@ -2118,7 +2221,8 @@ pub fn NamespaceAnalysis.capture_namespace_with_macros(
             view: light_cljs.namespace_artifact.RegistrationView.empty()
         })
     }
-    light_cljs.artifact_capture.finish_with_macros(
+    let touched = collect_capture_touched(na, start.globals)
+    let res = light_cljs.artifact_capture.finish_tracked_with_macros(
         start,
         na.program,
         na.store,
@@ -2129,8 +2233,87 @@ pub fn NamespaceAnalysis.capture_namespace_with_macros(
         input,
         [],
         0,
-        move macros
+        move macros,
+        mut na.capture_tracker,
+        touched.view_of()
     )
+    na.capture_active = false
+    na.capture_touched_globals.clear()
+    move res
+}
+
+pub fn NamespaceAnalysis.last_drained_placeholders_len(na: NamespaceAnalysis) -> u64 {
+    na.last_drained_placeholders.len()
+}
+
+pub fn NamespaceAnalysis.capture_bodies(
+    mut na: NamespaceAnalysis
+    start: light_cljs.artifact_capture.CaptureStart
+    top_exprs: u64
+    source_index: u64
+    ns_name: str
+) -> Result<light_cljs.namespace_artifact.Bodies, str> {
+    let touched = collect_capture_touched(na, start.globals)
+    let res = light_cljs.artifact_capture.finish_bodies_tracked(
+        start,
+        top_exprs,
+        na.last_drained_placeholders.view_of(),
+        na.program,
+        na.store,
+        na.globals,
+        ns_name,
+        source_index,
+        mut na.capture_tracker,
+        touched.view_of()
+    )
+    na.capture_active = false
+    na.capture_touched_globals.clear()
+    na.last_drained_placeholders.clear()
+    move res
+}
+
+pub fn NamespaceAnalysis.build_macro_declarations(
+    na: NamespaceAnalysis
+    ns_name: str
+    path: str
+    source_length: u64
+    compile_half: Option<(str, u64)>
+) -> Vec<light_cljs.namespace_artifact.MacroDeclaration> {
+    let mnames = na.macro_host.source_macro_names(ns_name)
+    let macros: Vec<light_cljs.namespace_artifact.MacroDeclaration> = Vec.with_capacity(mnames.len())
+    for i in 0..mnames.len() {
+        let mname = mnames[i]
+        let key = "$ns_name/$mname"
+        let unit_js = na.macro_host.macro_unit_js(key) ?? ""
+        let (site_src, s0, s1): (str, u64, u64) = match na.macro_host.macro_site(key) {
+            .Some((sp, a0, a1)) => {
+                if sp == path && a0 <= a1 && a1 <= source_length {
+                    (move sp, a0, a1)
+                } else {
+                    match compile_half {
+                        .Some((cp, clen)) if sp == cp && a0 <= a1 && a1 <= clen => (move sp, a0, a1)
+                        _ => (path.clone(), 0, 0)
+                    }
+                }
+            }
+            .None => (path.clone(), 0, 0)
+        }
+        macros.push(light_cljs.namespace_artifact.MacroDeclaration {
+            name: mname.clone()
+            generation: 0
+            metadata: light_cljs.namespace_artifact.Datum.new(.Nil)
+            definition: light_cljs.namespace_artifact.Site {
+                source: move site_src
+                bytes: light_cljs.namespace_artifact.Bytes { start: s0.to_u32(), end: s1.to_u32() }
+            }
+            code: light_cljs.namespace_artifact.RelocatableCode {
+                text: move unit_js
+                units: []
+            }
+            view: light_cljs.namespace_artifact.RegistrationView.empty()
+        })
+    }
+    move macros
 }
 
 priv fn collect_top_level_side_effects(
@@ -2190,6 +2373,8 @@ pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
     }
     let ns_name = source.ns_name.clone()
     let exprs_before = na.program.exprs.len()
+    let globals_before = na.program.globals.len()
+    let patch_names = collect_artifact_patch_names(artifact, na.capture_tracker.initialized)
     let outcome = light_cljs.artifact_install.install_with_macros(
         artifact,
         source,
@@ -2201,6 +2386,7 @@ pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
         mut na.warnings
     )?
     index_deftypes_range(na.program, exprs_before, mut na.record_field_counts)
+    sync_tracker_after_install(mut na, exprs_before, globals_before, patch_names.view_of())
     for fi in 0..saved_fn_vars.len() {
         na.macro_host.set_runtime_var_kind(saved_fn_vars[fi].0, saved_fn_vars[fi].1)
     }
@@ -2246,6 +2432,8 @@ pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
     }
     let ns_name = source.ns_name.clone()
     let exprs_before = na.program.exprs.len()
+    let globals_before = na.program.globals.len()
+    let patch_names = collect_artifact_patch_names(artifact, na.capture_tracker.initialized)
     let outcome = light_cljs.artifact_install.install_validated_with_macros(
         artifact,
         source,
@@ -2257,6 +2445,7 @@ pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
         mut na.warnings
     )?
     index_deftypes_range(na.program, exprs_before, mut na.record_field_counts)
+    sync_tracker_after_install(mut na, exprs_before, globals_before, patch_names.view_of())
     for fi in 0..saved_fn_vars.len() {
         na.macro_host.set_runtime_var_kind(saved_fn_vars[fi].0, saved_fn_vars[fi].1)
     }
@@ -2283,6 +2472,8 @@ pub fn NamespaceAnalysis.install_cached_namespace(
     mut index: light_cljs.artifact_install.InstallIndex
 ) -> Result<u64, str> {
     let exprs_before = na.program.exprs.len()
+    let globals_before = na.program.globals.len()
+    let patch_names = collect_artifact_patch_names(artifact, na.capture_tracker.initialized)
     let outcome = light_cljs.artifact_install.install(
         artifact,
         source,
@@ -2294,6 +2485,7 @@ pub fn NamespaceAnalysis.install_cached_namespace(
         mut na.warnings
     )?
     index_deftypes_range(na.program, exprs_before, mut na.record_field_counts)
+    sync_tracker_after_install(mut na, exprs_before, globals_before, patch_names.view_of())
     na.roots.push(outcome.root)
     na.ns_requires.push(move outcome.reqs)
     na.force_base_compact = true
@@ -2308,6 +2500,8 @@ pub fn NamespaceAnalysis.install_cached_namespace_ir_only(
     mut index: light_cljs.artifact_install.InstallIndex
 ) -> Result<u64, str> {
     let exprs_before = na.program.exprs.len()
+    let globals_before = na.program.globals.len()
+    let patch_names = collect_artifact_patch_names(artifact, na.capture_tracker.initialized)
     let outcome = light_cljs.artifact_install.install_ir_only(
         artifact,
         source,
@@ -2319,6 +2513,7 @@ pub fn NamespaceAnalysis.install_cached_namespace_ir_only(
         mut na.warnings
     )?
     index_deftypes_range(na.program, exprs_before, mut na.record_field_counts)
+    sync_tracker_after_install(mut na, exprs_before, globals_before, patch_names.view_of())
     na.roots.push(outcome.root)
     na.ns_requires.push(move outcome.reqs)
     na.force_base_compact = true

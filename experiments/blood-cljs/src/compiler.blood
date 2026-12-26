@@ -165,6 +165,8 @@ priv struct NamespaceSource {
     reader_warnings: Vec<light_cljs.compiler_reader.ReaderWarning>
     two_file_origins: Option<HeaderOrigins>
     has_defmacro: bool
+    form_spans: Vec<light_cljs.tokenizer.Span>
+    mutated_syntax: bool
     tree_bytes: u64
     tree_released: bool
 }
@@ -786,6 +788,7 @@ priv fn NamespaceSource.set_node_nil(mut f: NamespaceSource, half: light_cljs.an
         }
     }
     f.syntax.nodes[node.index].kind = .Nil
+    f.mutated_syntax = true
 }
 
 priv fn is_directive_keyword(kind: str) -> bool {
@@ -1694,6 +1697,10 @@ priv fn parse_loaded_source(item: RawLoadedSource) -> Result<NamespaceSource, Na
         res.reader_conditionals = rc
         res.bundled = item.bundled
         let has_dm = tree_has_defmacro(syntax, item.source)
+        let form_spans: Vec<light_cljs.tokenizer.Span> = Vec.with_capacity(syntax.roots.len())
+        for ri in 0..syntax.roots.len() {
+            form_spans.push(syntax.nodes[syntax.roots[ri].index].span)
+        }
         let tb = tree_bytes_one(item.source, syntax)
         match compile_half {
             .Some(ch) => {
@@ -1721,6 +1728,8 @@ priv fn parse_loaded_source(item: RawLoadedSource) -> Result<NamespaceSource, Na
             reader_warnings: move reader_warnings,
             two_file_origins: .None,
             has_defmacro: has_dm,
+            form_spans: move form_spans,
+            mutated_syntax: false,
             tree_bytes: tb,
             tree_released: false
         }
@@ -2913,7 +2922,7 @@ priv fn submit_pending_deferred_batch(
     mut tel: PoolTelemetry
 ) -> SharedWaveOpt {
     let total_pending = na.pending_len()
-    let cap_end = na.pending_head() + 4
+    let cap_end = na.pending_head() + 6
     let end_pending = if cap_end < total_pending { cap_end } else { total_pending }
     if from_pending >= end_pending { return move cached_wave }
     let any_eligible = for pi in from_pending..end_pending {
@@ -3287,32 +3296,42 @@ priv fn analyze_entry_with_backend_config_parallel(
                                 let prep_res = try prepare_source(ld.ordered[j])
                                 match prep_res {
                                     .Ok(resolution) => {
-                                        let inp = build_namespace_input_for(ld.ordered[j], j, move resolution)
-                                        let job = cur_wave_val.job(j)
-                                        let esnap_opt: light_cljs.parallel_top_level.EngineSnapOpt = if needs_engine {
-                                            cached_eng.share_opt()
-                                        } else {
-                                            light_cljs.parallel_top_level.EngineSnapOpt.none()
+                                        let disp_res = try build_namespace_input_dispatch(mut ld.ordered[j], j, move resolution, mut parsed_trees)
+                                        match disp_res {
+                                            .Ok(inp) => {
+                                                let job = cur_wave_val.job(j)
+                                                let esnap_opt: light_cljs.parallel_top_level.EngineSnapOpt = if needs_engine {
+                                                    cached_eng.share_opt()
+                                                } else {
+                                                    light_cljs.parallel_top_level.EngineSnapOpt.none()
+                                                }
+                                                let item = light_cljs.parallel_top_level.TopLevelWorkItem.new(
+                                                    j,
+                                                    light_cljs.parallel_top_level.TopLevelWorkFlags {
+                                                        needs_engine
+                                                        is_entry: is_single_eval && j == eager_end
+                                                    },
+                                                    cached_wave_index,
+                                                    snap_globals_len,
+                                                    if needs_engine { cached_eng_cursor } else { 0 },
+                                                    macro_ver,
+                                                    0,
+                                                    dr_cnt,
+                                                    snap_epoch,
+                                                    move job,
+                                                    std.Box.new(move inp),
+                                                    move esnap_opt
+                                                )
+                                                send_pool_work(work_sink, light_cljs.compilation_session.PoolWorkItem.top_level(move item))
+                                                sent_tl += 1
+                                            }
+                                            .Err(_) => {
+                                                pt.reap_one(index, light_cljs.parallel_top_level.TopLevelResultMsg {
+                                                    source_index: j
+                                                    outcome: .NeedCoordinator { retry: false }
+                                                })
+                                            }
                                         }
-                                        let item = light_cljs.parallel_top_level.TopLevelWorkItem.new(
-                                            j,
-                                            light_cljs.parallel_top_level.TopLevelWorkFlags {
-                                                needs_engine
-                                                is_entry: is_single_eval && j == eager_end
-                                            },
-                                            cached_wave_index,
-                                            snap_globals_len,
-                                            if needs_engine { cached_eng_cursor } else { 0 },
-                                            macro_ver,
-                                            0,
-                                            dr_cnt,
-                                            snap_epoch,
-                                            move job,
-                                            std.Box.new(move inp),
-                                            move esnap_opt
-                                        )
-                                        send_pool_work(work_sink, light_cljs.compilation_session.PoolWorkItem.top_level(move item))
-                                        sent_tl += 1
                                     }
                                     .Err(_) => {
                                         pt.reap_one(index, light_cljs.parallel_top_level.TopLevelResultMsg {
@@ -3339,29 +3358,38 @@ priv fn analyze_entry_with_backend_config_parallel(
                 }
 
                 let cur_name = ld.ordered[index].name.clone()
-                if na.pending_merges() > 0 {
-                    let f_cur = ld.ordered[index]
-                    let pre_drain = match f_cur.compile_half {
-                        .Some(ch) => na.tree_needs_macro_drain_raw(
-                            f_cur.name,
-                            f_cur.source,
-                            f_cur.syntax,
-                            true,
-                            ch.source,
-                            ch.syntax,
-                            f_cur.aliases.view_of(),
-                            f_cur.resolution.refers.view_of()
-                        )
-                        .None => na.tree_needs_macro_drain_raw(
-                            f_cur.name,
-                            f_cur.source,
-                            f_cur.syntax,
-                            false,
-                            "",
-                            light_cljs.parser.SyntaxTree { nodes: [], roots: [] },
-                            f_cur.aliases.view_of(),
-                            f_cur.resolution.refers.view_of()
-                        )
+                if na.pending_merges() > 0 && (file_has_defmacro(ld.ordered[index]) || na.has_macros()) {
+                    let pre_drain = if file_has_defmacro(ld.ordered[index]) {
+                        true
+                    } else {
+                        let ens_res = try ensure_syntax_loaded(mut ld.ordered[index], index, mut parsed_trees)
+                        if ens_res is .Err(e) {
+                            loop_err = .Some(move e)
+                            break
+                        }
+                        let f_cur = ld.ordered[index]
+                        match f_cur.compile_half {
+                            .Some(ch) => na.tree_needs_macro_drain_raw(
+                                f_cur.name,
+                                f_cur.source,
+                                f_cur.syntax,
+                                true,
+                                ch.source,
+                                ch.syntax,
+                                f_cur.aliases.view_of(),
+                                f_cur.resolution.refers.view_of()
+                            )
+                            .None => na.tree_needs_macro_drain_raw(
+                                f_cur.name,
+                                f_cur.source,
+                                f_cur.syntax,
+                                false,
+                                "",
+                                light_cljs.parser.SyntaxTree { nodes: [], roots: [] },
+                                f_cur.aliases.view_of(),
+                                f_cur.resolution.refers.view_of()
+                            )
+                        }
                     }
                     if pre_drain {
                         let t_du0 = std.perf.now_ns()
@@ -3432,6 +3460,11 @@ priv fn analyze_entry_with_backend_config_parallel(
                         na.publish_overlay_namespace(move pub_ns, light_cljs.analyzer.LOCAL_UNIT_BASE_ID)
                     }
                     .None => {
+                        let ens_res = try ensure_syntax_loaded(mut ld.ordered[index], index, mut parsed_trees)
+                        if ens_res is .Err(e) {
+                            loop_err = .Some(move e)
+                            break
+                        }
                         let res_res = try prepare_source(ld.ordered[index])
                         let resolution = match res_res {
                             .Ok(r) => move r
@@ -3913,6 +3946,42 @@ priv fn maybe_preload_macro_bbps(
     }
 }
 
+priv fn ensure_syntax_loaded(
+    mut f: NamespaceSource
+    index: u64
+    mut parsed_trees: ParsedTrees
+) fails { NamespaceCompileError } {
+    if !f.tree_released || !f.syntax.nodes.is_empty() { return }
+    let rc = light_cljs.source_provider.allows_reader_conditionals(f.path)
+    let (syn, _) = parse_file_syntax(f.path, f.source, rc, f.warning_mode)?
+    let tb = tree_bytes_one(f.source, syn)
+    f.syntax = move syn
+    f.tree_bytes = tb
+    f.tree_released = false
+    if index < parsed_trees.bytes.len() && parsed_trees.bytes[index] == 0 {
+        parsed_trees.bytes[index] = tb
+        parsed_trees.held += tb
+        parsed_trees.files += 1
+        if parsed_trees.held > parsed_trees.peak.bytes { parsed_trees.peak.bytes = parsed_trees.held }
+        if parsed_trees.files > parsed_trees.peak.files { parsed_trees.peak.files = parsed_trees.files }
+    }
+}
+
+priv fn build_namespace_input_dispatch(
+    mut f: NamespaceSource
+    index: u64
+    move resolution: light_cljs.analyzer.NamespaceResolution
+    mut parsed_trees: ParsedTrees
+) -> light_cljs.analyzer.NamespaceInput fails { NamespaceCompileError } {
+    ensure_syntax_loaded(mut f, index, mut parsed_trees)?
+    if !f.mutated_syntax && f.compile_half.is_none() && !f.tree_released {
+        let inp = build_namespace_input_owned(mut f, index, move resolution)
+        parsed_trees.released(index)
+        return move inp
+    }
+    build_namespace_input_for(f, index, move resolution)
+}
+
 priv fn build_namespace_input_owned(
     mut f: NamespaceSource
     index: u64
@@ -4073,6 +4142,166 @@ priv fn finish_cached_program(
     }
 }
 
+priv struct PendingCachedCapture {
+    index: u64
+    ns_name: str
+    path: str
+    source_length: u64
+    compile_half_meta: Option<(str, u64)>
+    source_text: str
+    cht_pub: Option<str>
+    form_spans: Vec<light_cljs.tokenizer.Span>
+    top_exprs: u64
+    start_globals: u64
+    has_macros: bool
+    top_obs: light_cljs.dependency_manifest.ObservationLog
+    art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str>
+}
+
+priv fn drain_one_cached_capture(
+    mut pending_caps: Vec<Option<PendingCachedCapture>>
+    mut pending_caps_head: u64
+    mut na: light_cljs.analyzer.NamespaceAnalysis
+    mut ld: Loader
+    cfg: CompileConfig
+    mut cache: light_cljs.compile_cache.CompileCache
+    mut loader_rec: light_cljs.dependency_manifest.LoaderRecord
+    mut install_idx: light_cljs.artifact_install.InstallIndex
+    mut pt: light_cljs.parallel_top_level.ParallelTopLevel
+    mut file_descs: Vec<light_cljs.parallel_top_level.TopLevelFileDesc>
+    mut skip_names: Set<str>
+    mut skip_synced_len: u64
+    mut sites_synced: u64
+    mut parsed_trees: ParsedTrees
+    mut deferred_in_flight: Map<u64, u64>
+    mut deferred_results: Map<u64, Map<u64, light_cljs.analyzer.DeferredUnitPublication>>
+    done_ch: std.sync.Channel<light_cljs.compilation_session.PoolOutcome>
+    current_index: u64
+    session: light_cljs.compilation_session.CompilationSession
+    mut tel: PoolTelemetry
+    mut known_macros_init: bool
+    mut deferred_units_ns: u64
+) -> Option<NamespaceCompileError> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, light_cljs.build_services.ResourceIo } {
+    if pending_caps_head >= pending_caps.len() { return .None }
+    let slot = std.mem.replace(mut pending_caps[pending_caps_head], .None)
+    pending_caps_head += 1
+    let .Some(pc) = slot else { return .None }
+
+    let pidx = na.pending_head()
+    let t_du0 = std.perf.now_ns()
+    wait_deferred_for_pending(pidx, done_ch, current_index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
+    let pre = deferred_results.remove(pidx) ?? Map.new()
+    let _ = na.take_observation_log()
+    let b_start = na.begin_capture(pc.index)
+    let warn_before = na.warnings.len()
+    let mc_before = na.macro_host_call_count()
+    let dres = na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch)
+    let t_du1 = std.perf.now_ns()
+    if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
+    match dres {
+        .Ok((.Some(dlrefs), merged, fallbacks)) => {
+            session.note_deferred_merged(merged, fallbacks)
+            known_macros_init = false
+            let vres2 = try visit_lazy_batch(mut ld, dlrefs.view_of(), pc.index, cfg.options, mut na)
+            if vres2 is .Err(e) {
+                return .Some(move e)
+            }
+            sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
+            parsed_trees.loaded(ld.ordered.view_of())
+            sync_loader_rec(mut loader_rec, ld.ordered.view_of())
+            sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
+            sync_skip_names(cache, ld.ordered.view_of(), skip_synced_len, mut skip_names)
+            skip_synced_len = ld.ordered.len()
+        }
+        .Ok((.None, _, _)) => ()
+        .Err(le) => {
+            return .Some(format_located_err(ld.ordered.view_of(), le))
+        }
+    }
+
+    let d_obs = na.take_observation_log()
+    pc.top_obs.merge_from(d_obs)
+    if na.macro_host_call_count() > mc_before {
+        pc.top_obs.executes_ns(pc.index)
+    }
+
+    let ns_has_macros = pc.has_macros || na.program.declares_macros(pc.ns_name)
+    let has_bodies_work = na.last_drained_placeholders_len() > 0
+        || na.program.exprs.len() > b_start.exprs
+        || na.program.globals.len() > b_start.globals
+    let final_art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str> = match move pc.art_res {
+        .Err(msg) => .Err(move msg)
+        .Ok(art) => {
+            let attach_err: Option<str> = if has_bodies_work {
+                match na.capture_bodies(b_start, pc.top_exprs, pc.index, pc.ns_name) {
+                    .Ok(bodies) => {
+                        art.bodies = .Some(std.Box.new(move bodies))
+                        .None
+                    }
+                    .Err(msg) => .Some(move msg)
+                }
+            } else {
+                .None
+            }
+            if attach_err is .None {
+                match light_cljs.artifact_capture.append_warnings_to_artifact(
+                    mut art, na.warnings.view_of(), pc.index, warn_before
+                ) {
+                    .Ok(()) => ()
+                    .Err(msg) => attach_err = .Some(move msg)
+                }
+            }
+            if attach_err is .None {
+                if ns_has_macros && art.declarations.macros.is_empty() && na.program.declares_macros(pc.ns_name) {
+                    art.declarations.macros = na.build_macro_declarations(
+                        pc.ns_name, pc.path, pc.source_length, pc.compile_half_meta
+                    )
+                }
+                match try art.validate() {
+                    .Ok(_) => ()
+                    .Err(light_cljs.namespace_artifact.ArtifactError { msg }) => attach_err = .Some(move msg)
+                }
+            }
+            match attach_err {
+                .None => .Ok(move art)
+                .Some(msg) => .Err(move msg)
+            }
+        }
+    }
+    let has_global_patch = match final_art_res {
+        .Ok(a) => !a.patches.is_empty() || (a.bodies is .Some(b) && !b.view().patches.is_empty())
+        .Err(_) => false
+    }
+    let cht_view: Option<str> = match pc.cht_pub {
+        .Some(t) => .Some(t.clone())
+        .None => .None
+    }
+    let dsrc = light_cljs.compile_cache.DeclarationSource {
+        ns_name: pc.ns_name.clone()
+        source_index: pc.index
+        text: pc.source_text.clone()
+        compile_half_text: move cht_view
+        form_spans: move pc.form_spans
+        start_exprs: pc.top_exprs
+        start_globals: pc.start_globals
+        has_macros: ns_has_macros
+        has_global_patch
+    }
+    let decl_view = cache.declaration_view(na.program, dsrc)
+    cache.publish_namespace_deferred_with_view(
+        loader_rec,
+        pc.source_text,
+        pc.cht_pub,
+        na.program.namespaces.view_of(),
+        ns_has_macros,
+        pc.top_obs,
+        move decl_view,
+        move final_art_res
+    )
+    install_idx.extend(na.program)
+    .None
+}
+
 priv fn analyze_entry_with_backend_cached_parallel(
     mut ld: Loader
     module_opt: Option<light_cljs.module.Module>
@@ -4191,6 +4420,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
     let cached_eng_macro_ver: u64 = 0
     let cached_eng_globals: u64 = 0
     let cached_eng_epoch: u64 = 0
+    let deferred_submitted_up_to: u64 = 0
+    let pending_caps: Vec<Option<PendingCachedCapture>> = []
+    let pending_caps_head: u64 = 0
     let known_macros: Set<str> = Set.new()
     let known_macros_ver: u64 = 0
     let known_macros_init = false
@@ -4221,7 +4453,34 @@ priv fn analyze_entry_with_backend_cached_parallel(
         let retire_ns_ctxs: Vec<std.sync.Shared<light_cljs.analyzer.DeferredNsContext>> = Vec.new_linear()
 
         provide { light_cljs.source_provider.BackendResourceIo(res_backend) } {
-            while index < ld.ordered.len() {
+            while true {
+                if index >= ld.ordered.len() {
+                    if pending_caps_head >= pending_caps.len() { break }
+                    let pidx = na.pending_head()
+                    if pidx >= deferred_submitted_up_to {
+                        let eng_ready = max_eng > 0
+                            && !cached_eng.is_none()
+                            && cached_eng_epoch == pt.foreign_mutation_epoch
+                            && (!na.uses_classify() || cached_eng_macro_ver == na.macro_version())
+                        cached_wave = submit_pending_deferred_batch(
+                            mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
+                            move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                            cached_eng, cached_eng_cursor, eng_ready,
+                            mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
+                        )
+                    }
+                    let derr = drain_one_cached_capture(
+                        mut pending_caps, mut pending_caps_head, mut na, mut ld, cfg, mut cache, mut loader_rec,
+                        mut install_idx, mut pt, mut file_descs, mut skip_names, mut skip_synced_len, mut sites_synced,
+                        mut parsed_trees, mut deferred_in_flight, mut deferred_results, done_ch, index, session,
+                        mut tel, mut known_macros_init, mut deferred_units_ns
+                    )
+                    if derr is .Some(e) {
+                        loop_err = .Some(move e)
+                        break
+                    }
+                    continue
+                }
                 // Reap completed worker results without blocking.
                 drain_pool_nonblocking(done_ch, mut drained, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
                 drain_retired_shared(mut retire_bases, mut retire_deltas, mut retire_eng_snaps, mut retire_ns_ctxs, false)
@@ -4232,36 +4491,30 @@ priv fn analyze_entry_with_backend_cached_parallel(
 
                 // For indices after first_miss_idx, probe cache if candidates exist.
                 if index > first_miss_idx && cache.has_candidates(cur_name) {
-                    // Soundness barrier: flush pending drains and publishes before lookup.
-                    while na.pending_merges() > 0 {
+                    // Soundness barrier: flush pending captures, drains, and publishes before lookup.
+                    while pending_caps_head < pending_caps.len() {
                         let pidx = na.pending_head()
-                        let t_du0 = std.perf.now_ns()
-                        wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
-                        let pre = deferred_results.remove(pidx) ?? Map.new()
-                        let dres = na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch)
-                        let t_du1 = std.perf.now_ns()
-                        if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
-                        match dres {
-                            .Ok((.Some(dlrefs), merged, fallbacks)) => {
-                                session.note_deferred_merged(merged, fallbacks)
-                                known_macros_init = false
-                                let vres = try visit_lazy_batch(mut ld, dlrefs.view_of(), index, cfg.options, mut na)
-                                if vres is .Err(e) {
-                                    loop_err = .Some(move e)
-                                    break
-                                }
-                                sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
-                                parsed_trees.loaded(ld.ordered.view_of())
-                                sync_loader_rec(mut loader_rec, ld.ordered.view_of())
-                                sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
-                                sync_skip_names(cache, ld.ordered.view_of(), skip_synced_len, mut skip_names)
-                                skip_synced_len = ld.ordered.len()
-                            }
-                            .Ok((.None, _, _)) => break
-                            .Err(le) => {
-                                loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
-                                break
-                            }
+                        if pidx >= deferred_submitted_up_to {
+                            let eng_ready = max_eng > 0
+                                && !cached_eng.is_none()
+                                && cached_eng_epoch == pt.foreign_mutation_epoch
+                                && (!na.uses_classify() || cached_eng_macro_ver == na.macro_version())
+                            cached_wave = submit_pending_deferred_batch(
+                                mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
+                                move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                                cached_eng, cached_eng_cursor, eng_ready,
+                                mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
+                            )
+                        }
+                        let derr = drain_one_cached_capture(
+                            mut pending_caps, mut pending_caps_head, mut na, mut ld, cfg, mut cache, mut loader_rec,
+                            mut install_idx, mut pt, mut file_descs, mut skip_names, mut skip_synced_len, mut sites_synced,
+                            mut parsed_trees, mut deferred_in_flight, mut deferred_results, done_ch, index, session,
+                            mut tel, mut known_macros_init, mut deferred_units_ns
+                        )
+                        if derr is .Some(e) {
+                            loop_err = .Some(move e)
+                            break
                         }
                     }
                     if loop_err.is_some() { break }
@@ -4313,21 +4566,47 @@ priv fn analyze_entry_with_backend_cached_parallel(
                             || cached_eng_macro_ver != macro_ver
                             || cached_eng_epoch != pt.foreign_mutation_epoch
                             || (na.uses_classify() && cached_eng_globals != na.globals_len())
-                        if eng_stale && na.pending_merges() == 0 {
-                            let esnap_res = if has_shared_base_bbps {
-                                na.capture_engine_snapshot_light_io()
-                            } else {
-                                na.capture_engine_snapshot_io()
+                        if eng_stale {
+                            if na.has_pending_macro_relevant() {
+                                while pending_caps_head < pending_caps.len() {
+                                    let pidx = na.pending_head()
+                                    if pidx >= deferred_submitted_up_to {
+                                        cached_wave = submit_pending_deferred_batch(
+                                            mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
+                                            move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                                            cached_eng, cached_eng_cursor, false,
+                                            mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
+                                        )
+                                    }
+                                    let derr = drain_one_cached_capture(
+                                        mut pending_caps, mut pending_caps_head, mut na, mut ld, cfg, mut cache, mut loader_rec,
+                                        mut install_idx, mut pt, mut file_descs, mut skip_names, mut skip_synced_len, mut sites_synced,
+                                        mut parsed_trees, mut deferred_in_flight, mut deferred_results, done_ch, index, session,
+                                        mut tel, mut known_macros_init, mut deferred_units_ns
+                                    )
+                                    if derr is .Some(e) {
+                                        loop_err = .Some(move e)
+                                        break
+                                    }
+                                }
+                                if loop_err.is_some() { break }
                             }
-                            if esnap_res is .Ok(esnap) {
-                                let esnap_cursor = esnap.prefix_cursor
-                                let old_e = std.mem.replace(mut cached_eng, light_cljs.parallel_top_level.EngineSnapOpt.some(std.sync.Shared.new(move esnap)))
-                                old_e.retire_into(mut retire_eng_snaps)
-                                cached_eng_cursor = esnap_cursor
-                                cached_eng_macro_ver = na.macro_version()
-                                cached_eng_globals = na.globals_len()
-                                cached_eng_epoch = pt.foreign_mutation_epoch
-                                pt.admit_engine_workers(max_eng)
+                            if !na.has_pending_macro_relevant() {
+                                let esnap_res = if has_shared_base_bbps {
+                                    na.capture_engine_snapshot_light_io()
+                                } else {
+                                    na.capture_engine_snapshot_io()
+                                }
+                                if esnap_res is .Ok(esnap) {
+                                    let esnap_cursor = esnap.prefix_cursor
+                                    let old_e = std.mem.replace(mut cached_eng, light_cljs.parallel_top_level.EngineSnapOpt.some(std.sync.Shared.new(move esnap)))
+                                    old_e.retire_into(mut retire_eng_snaps)
+                                    cached_eng_cursor = esnap_cursor
+                                    cached_eng_macro_ver = na.macro_version()
+                                    cached_eng_globals = na.globals_len()
+                                    cached_eng_epoch = pt.foreign_mutation_epoch
+                                    pt.admit_engine_workers(max_eng)
+                                }
                             }
                         }
                     }
@@ -4377,32 +4656,42 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                 let prep_res = try prepare_source(ld.ordered[j])
                                 match prep_res {
                                     .Ok(resolution) => {
-                                        let inp = build_namespace_input_for(ld.ordered[j], j, move resolution)
-                                        let job = cur_wave_val.job(j)
-                                        let esnap_opt: light_cljs.parallel_top_level.EngineSnapOpt = if needs_engine {
-                                            cached_eng.share_opt()
-                                        } else {
-                                            light_cljs.parallel_top_level.EngineSnapOpt.none()
+                                        let disp_res = try build_namespace_input_dispatch(mut ld.ordered[j], j, move resolution, mut parsed_trees)
+                                        match disp_res {
+                                            .Ok(inp) => {
+                                                let job = cur_wave_val.job(j)
+                                                let esnap_opt: light_cljs.parallel_top_level.EngineSnapOpt = if needs_engine {
+                                                    cached_eng.share_opt()
+                                                } else {
+                                                    light_cljs.parallel_top_level.EngineSnapOpt.none()
+                                                }
+                                                let item = light_cljs.parallel_top_level.TopLevelWorkItem.new(
+                                                    j,
+                                                    light_cljs.parallel_top_level.TopLevelWorkFlags {
+                                                        needs_engine
+                                                        is_entry: is_single_eval && j == eager_end
+                                                    },
+                                                    cached_wave_index,
+                                                    snap_globals_len,
+                                                    if needs_engine { cached_eng_cursor } else { 0 },
+                                                    macro_ver,
+                                                    0,
+                                                    dr_cnt,
+                                                    snap_epoch,
+                                                    move job,
+                                                    std.Box.new(move inp),
+                                                    move esnap_opt
+                                                )
+                                                send_pool_work(work_sink, light_cljs.compilation_session.PoolWorkItem.top_level(move item))
+                                                sent_tl += 1
+                                            }
+                                            .Err(_) => {
+                                                pt.reap_one(index, light_cljs.parallel_top_level.TopLevelResultMsg {
+                                                    source_index: j
+                                                    outcome: .NeedCoordinator { retry: false }
+                                                })
+                                            }
                                         }
-                                        let item = light_cljs.parallel_top_level.TopLevelWorkItem.new(
-                                            j,
-                                            light_cljs.parallel_top_level.TopLevelWorkFlags {
-                                                needs_engine
-                                                is_entry: is_single_eval && j == eager_end
-                                            },
-                                            cached_wave_index,
-                                            snap_globals_len,
-                                            if needs_engine { cached_eng_cursor } else { 0 },
-                                            macro_ver,
-                                            0,
-                                            dr_cnt,
-                                            snap_epoch,
-                                            move job,
-                                            std.Box.new(move inp),
-                                            move esnap_opt
-                                        )
-                                        send_pool_work(work_sink, light_cljs.compilation_session.PoolWorkItem.top_level(move item))
-                                        sent_tl += 1
                                     }
                                     .Err(_) => {
                                         pt.reap_one(index, light_cljs.parallel_top_level.TopLevelResultMsg {
@@ -4437,8 +4726,12 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         break
                     }
                 }
-                let ch_cap: Option<(str, u64)> = match ld.ordered[index].compile_half {
+                let ch_cap_meta: Option<(str, u64)> = match ld.ordered[index].compile_half {
                     .Some(ch) => .Some((ch.path.clone(), ch.source.len()))
+                    .None => .None
+                }
+                let ch_cap: Option<(str, u64)> = match ch_cap_meta {
+                    .Some((cp, cl)) => .Some((cp.clone(), cl))
                     .None => .None
                 }
                 let aliases_cap: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(ld.ordered[index].aliases.len())
@@ -4461,8 +4754,74 @@ priv fn analyze_entry_with_backend_cached_parallel(
                     accounting: .Some(light_cljs.artifact_capture.default_accounting())
                 }
 
+                if pending_caps_head < pending_caps.len() && (has_macros || na.has_macros()) {
+                    let pre_drain = if has_macros {
+                        true
+                    } else {
+                        let ens_res = try ensure_syntax_loaded(mut ld.ordered[index], index, mut parsed_trees)
+                        if ens_res is .Err(e) {
+                            loop_err = .Some(move e)
+                            break
+                        }
+                        let f_cur = ld.ordered[index]
+                        match f_cur.compile_half {
+                            .Some(ch) => na.tree_needs_macro_drain_raw(
+                                f_cur.name,
+                                f_cur.source,
+                                f_cur.syntax,
+                                true,
+                                ch.source,
+                                ch.syntax,
+                                f_cur.aliases.view_of(),
+                                f_cur.resolution.refers.view_of()
+                            )
+                            .None => na.tree_needs_macro_drain_raw(
+                                f_cur.name,
+                                f_cur.source,
+                                f_cur.syntax,
+                                false,
+                                "",
+                                light_cljs.parser.SyntaxTree { nodes: [], roots: [] },
+                                f_cur.aliases.view_of(),
+                                f_cur.resolution.refers.view_of()
+                            )
+                        }
+                    }
+                    if pre_drain {
+                        while pending_caps_head < pending_caps.len() {
+                            let pidx = na.pending_head()
+                            if pidx >= deferred_submitted_up_to {
+                                let eng_ready = max_eng > 0
+                                    && !cached_eng.is_none()
+                                    && cached_eng_epoch == pt.foreign_mutation_epoch
+                                    && (!na.uses_classify() || cached_eng_macro_ver == na.macro_version())
+                                cached_wave = submit_pending_deferred_batch(
+                                    mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
+                                    move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                                    cached_eng, cached_eng_cursor, eng_ready,
+                                    mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
+                                )
+                            }
+                            let derr = drain_one_cached_capture(
+                                mut pending_caps, mut pending_caps_head, mut na, mut ld, cfg, mut cache, mut loader_rec,
+                                mut install_idx, mut pt, mut file_descs, mut skip_names, mut skip_synced_len, mut sites_synced,
+                                mut parsed_trees, mut deferred_in_flight, mut deferred_results, done_ch, index, session,
+                                mut tel, mut known_macros_init, mut deferred_units_ns
+                            )
+                            if derr is .Some(e) {
+                                loop_err = .Some(move e)
+                                break
+                            }
+                        }
+                        if loop_err.is_some() { break }
+                    }
+                }
+
                 let _ = na.take_observation_log()
                 let cap_start = na.begin_capture(index)
+                let start_exprs = na.program.exprs.len()
+                let start_globals = na.program.globals.len()
+                let host_mc_before = na.macro_host_call_count()
                 let ready_pub = pt.take_ready(index, cur_name, na, na.macro_version(), 0, na.data_reader_count())
                 let mutated_foreign = false
                 let pub_units: u64 = 0
@@ -4473,6 +4832,11 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         na.publish_overlay_namespace(move pub_ns, light_cljs.analyzer.LOCAL_UNIT_BASE_ID)
                     }
                     .None => {
+                        let ens_res = try ensure_syntax_loaded(mut ld.ordered[index], index, mut parsed_trees)
+                        if ens_res is .Err(e) {
+                            loop_err = .Some(move e)
+                            break
+                        }
                         let inp = build_namespace_input_owned(mut ld.ordered[index], index, move resolution)
                         parsed_trees.released(index)
                         let globals_before = na.globals_len()
@@ -4512,73 +4876,78 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 sync_skip_names(cache, ld.ordered.view_of(), skip_synced_len, mut skip_names)
                 skip_synced_len = ld.ordered.len()
 
-                // Dispatch & drain `index`'s deferred units in parallel before capture so artifacts are self-contained.
-                let sub_from = na.pending_len() - 1
-                let t_du0 = std.perf.now_ns()
-                let eng_ready = max_eng > 0
-                    && !cached_eng.is_none()
-                    && cached_eng_epoch == pt.foreign_mutation_epoch
-                    && (!na.uses_classify() || cached_eng_macro_ver == na.macro_version())
-                cached_wave = submit_pending_deferred_batch(
-                    mut na, mut sub_from, index + 1, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
-                    move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
-                    cached_eng, cached_eng_cursor, eng_ready,
-                    mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
-                )
-                while na.pending_merges() > 0 {
-                    let pidx = na.pending_head()
-                    wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut na, mut tel)
-                    let pre = deferred_results.remove(pidx) ?? Map.new()
-                    let dres = na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch)
-                    match dres {
-                        .Ok((.Some(dlrefs), merged, fallbacks)) => {
-                            session.note_deferred_merged(merged, fallbacks)
-                            known_macros_init = false
-                            let vres2 = try visit_lazy_batch(mut ld, dlrefs.view_of(), index, cfg.options, mut na)
-                            if vres2 is .Err(e) {
-                                loop_err = .Some(move e)
-                                break
-                            }
-                            sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
-                            parsed_trees.loaded(ld.ordered.view_of())
-                            sync_loader_rec(mut loader_rec, ld.ordered.view_of())
-                            sync_parallel_files(mut pt, ld.ordered.view_of(), mut file_descs)
-                            sync_skip_names(cache, ld.ordered.view_of(), skip_synced_len, mut skip_names)
-                            skip_synced_len = ld.ordered.len()
-                        }
-                        .Ok((.None, _, _)) => break
-                        .Err(le) => {
-                            loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
-                            break
-                        }
-                    }
-                }
-                let t_du1 = std.perf.now_ns()
-                if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
-                drain_retired_shared(mut retire_bases, mut retire_deltas, mut retire_eng_snaps, mut retire_ns_ctxs, false)
-                if loop_err.is_some() { break }
-
-                let ns_has_macros = has_macros || na.program.declares_macros(cur_name)
-                let art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str> =
+                let top_art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str> =
                     na.capture_namespace_with_macros(cap_start, index, cap_in)
+                let top_obs = na.take_observation_log()
+                if na.macro_host_call_count() > host_mc_before {
+                    top_obs.executes_ns(index)
+                }
                 let cht_pub: Option<str> = match ld.ordered[index].compile_half {
                     .Some(ch) => .Some(ch.source.clone())
                     .None => .None
                 }
-                let ns_obs = na.take_observation_log()
-                cache.publish_namespace_deferred_with_log(
-                    loader_rec,
-                    ld.ordered[index].source,
-                    cht_pub,
-                    na.program.namespaces.view_of(),
-                    ns_has_macros,
-                    ns_obs,
-                    move art_res
-                )
-                install_idx.extend(na.program)
+                let ns_has_macros_top = has_macros || na.program.declares_macros(cur_name)
+                pending_caps.push(.Some(PendingCachedCapture {
+                    index
+                    ns_name: cur_name.clone()
+                    path: ld.ordered[index].path.clone()
+                    source_length: ld.ordered[index].source.len()
+                    compile_half_meta: move ch_cap_meta
+                    source_text: ld.ordered[index].source.clone()
+                    cht_pub: move cht_pub
+                    form_spans: std.mem.take(mut ld.ordered[index].form_spans)
+                    top_exprs: start_exprs
+                    start_globals
+                    has_macros: ns_has_macros_top
+                    top_obs: move top_obs
+                    art_res: move top_art_res
+                }))
                 pt.note_published(index, cur_name, mutated_foreign)
                 session.note_top_level_published(cur_name, pub_units)
+
+                let pending_unsubmitted = na.pending_len() - deferred_submitted_up_to
+                if pending_unsubmitted >= DEFERRED_BATCH_MIN_PENDING && index + 1 < ld.ordered.len() {
+                    let eng_ready = max_eng > 0
+                        && !cached_eng.is_none()
+                        && cached_eng_epoch == pt.foreign_mutation_epoch
+                        && (!na.uses_classify() || cached_eng_macro_ver == na.macro_version())
+                    cached_wave = submit_pending_deferred_batch(
+                        mut na, mut deferred_submitted_up_to, index + 1, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
+                        move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                        cached_eng, cached_eng_cursor, eng_ready,
+                        mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
+                    )
+                }
+
                 index += 1
+                let drain_limit: u64 = if na.has_pending_macro_relevant() { 0 } else { 6 }
+                while na.pending_merges() > drain_limit && pending_caps_head < pending_caps.len() {
+                    let pidx = na.pending_head()
+                    if pidx >= deferred_submitted_up_to {
+                        let eng_ready = max_eng > 0
+                            && !cached_eng.is_none()
+                            && cached_eng_epoch == pt.foreign_mutation_epoch
+                            && (!na.uses_classify() || cached_eng_macro_ver == na.macro_version())
+                        cached_wave = submit_pending_deferred_batch(
+                            mut na, mut deferred_submitted_up_to, index, pt.foreign_mutation_epoch, work_sink, session, mut deferred_in_flight,
+                            move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                            cached_eng, cached_eng_cursor, eng_ready,
+                            mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, mut tel
+                        )
+                    }
+                    let derr = drain_one_cached_capture(
+                        mut pending_caps, mut pending_caps_head, mut na, mut ld, cfg, mut cache, mut loader_rec,
+                        mut install_idx, mut pt, mut file_descs, mut skip_names, mut skip_synced_len, mut sites_synced,
+                        mut parsed_trees, mut deferred_in_flight, mut deferred_results, done_ch, index, session,
+                        mut tel, mut known_macros_init, mut deferred_units_ns
+                    )
+                    if derr is .Some(e) {
+                        loop_err = .Some(move e)
+                        break
+                    }
+                }
+                drain_retired_shared(mut retire_bases, mut retire_deltas, mut retire_eng_snaps, mut retire_ns_ctxs, false)
+                if loop_err.is_some() { break }
             }
         }
 
@@ -4813,6 +5182,9 @@ pub fn analyze_entry_with_backend_cached_config(
             parsed_trees.released(index)
             let _ = na.take_observation_log()
             let cap_start = na.begin_capture(index)
+            let start_exprs = na.program.exprs.len()
+            let start_globals = na.program.globals.len()
+            let host_mc_before = na.macro_host_call_count()
             na.set_analyzing_site(index, ld.ordered[index].name.clone(), .Some(ld.ordered[index].path.clone()))
             let ares = try na.analyze_one_owned_io(move inp, is_entry)
             match ares {
@@ -4855,18 +5227,42 @@ pub fn analyze_entry_with_backend_cached_config(
                     let ns_has_macros = has_macros || na.program.declares_macros(ld.ordered[index].name)
                     let art_res: Result<light_cljs.namespace_artifact.NamespaceArtifact, str> =
                         na.capture_namespace_with_macros(cap_start, index, cap_in)
+                    let has_global_patch = match art_res {
+                        .Ok(a) => !a.patches.is_empty()
+                        .Err(_) => false
+                    }
                     let cht_pub: Option<str> = match ld.ordered[index].compile_half {
                         .Some(ch) => .Some(ch.source.clone())
                         .None => .None
                     }
+                    let cht_view: Option<str> = match ld.ordered[index].compile_half {
+                        .Some(ch) => .Some(ch.source.clone())
+                        .None => .None
+                    }
+                    let dsrc = light_cljs.compile_cache.DeclarationSource {
+                        ns_name: ld.ordered[index].name.clone()
+                        source_index: index
+                        text: ld.ordered[index].source.clone()
+                        compile_half_text: move cht_view
+                        form_spans: std.mem.take(mut ld.ordered[index].form_spans)
+                        start_exprs
+                        start_globals
+                        has_macros: ns_has_macros
+                        has_global_patch
+                    }
+                    let decl_view = cache.declaration_view(na.program, dsrc)
                     let ns_obs = na.take_observation_log()
-                    cache.publish_namespace_with_log(
+                    if na.macro_host_call_count() > host_mc_before {
+                        ns_obs.executes_ns(index)
+                    }
+                    cache.publish_namespace_with_view(
                         loader_rec,
                         ld.ordered[index].source,
                         cht_pub,
                         na.program.namespaces.view_of(),
                         ns_has_macros,
                         ns_obs,
+                        move decl_view,
                         move art_res
                     )
                     install_idx.extend(na.program)
