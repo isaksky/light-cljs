@@ -1,8 +1,9 @@
 namespace light_cljs.compilation_session
 
 // Coordinator facade for Stage 6PAR-3 parallel compilation session.
-// Combines `PoolPolicy`, `EngineWorkerCapabilities` (Track 1 BBPS v1 fork hook),
-// `SharedCatalog`, and `EngineSnapshot` behind a single linear session handle.
+// Combines `PoolPolicy`, `EngineWorkerCapabilities` (live BBPS v2 snapshot/fork
+// engine workers), `SharedCatalog`, and `EngineSnapshot` behind a single linear
+// session handle.
 
 pub linear struct CompilationSession {
     pub policy: PoolPolicy

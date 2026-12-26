@@ -12,7 +12,7 @@ Toolchain: `blood 0.0.22` | Scripts: Babashka (`bb`) | CLI: `experiments/blood-c
 | 7W | Wire numeric-loop JIT (`jit_plan` + `jit_arm64` + `host_jit`) into `vm_eval_core` + hot-loop tuning | Done | 2 core + tests + C host + CLI/cdylib | 1,315 (+511 core/CLI + 106 C) | 1,879 | 12 lines / 261 B + 2 unit tests | 0 | `53780ef72` |
 | 7X | Method JIT (`jit_calls_plan.rs`, `jit_method.rs`, `jit_method_rt.rs`) | Done | 3 core + tests + C host + CLI/cdylib | 3,825 (+276 core/CLI/C) | 9,838 | 14 lines / 346 B + 4 unit tests | 0 | `3cdfac457` |
 | 7Y | Direct session & compiler intrinsics (`compiler_intrinsics.rs`, `form_ops.rs`, `direct_session.rs`, `aot_runtime.rs`) | Done | 4 core + tests + CLI ext | 3,678 (+557 core/CLI) | 6,745 | 16 lines / 625 B + 5 unit tests | 0 | `42e0ac16c` |
-| 7Z | Systems wiring: `SessionVm.call_fn`, zero-copy `into_session`, fast BBPS decode, `vm_runtime_cache`, GC-safe `MacroHost` & `ReplSession` caching | Done | 1 core + tests + oracle + 7 wired/opt | 326 (+1,494/-369 wire/opt/CLI) | — | 11 lines / 283 B + 5 unit tests | 0 | this commit |
+| 7Z | Systems wiring: `SessionVm.call_fn`, zero-copy `into_session`, fast BBPS decode, `vm_runtime_cache`, GC-safe `MacroHost` & `ReplSession` caching | Done | 1 core + tests + oracle + 7 wired/opt | 326 (+1,494/-369 wire/opt/CLI) | — | 11 lines / 283 B + 5 unit tests | 0 | `bb1ce67f8` |
 
 ## Stage 7U Details & Verification
 

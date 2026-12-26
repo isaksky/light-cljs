@@ -76,7 +76,7 @@ Branch: `feat/blood-lexer-parser` | Toolchain: `blood 0.0.22` | Scripts: Babashk
 | 6PAR-1..4 | Track 3: `namespace_publication`, `parallel_top_level`, `compilation_session` pool, parallel `compile_cache` (merged `cb99bf77f`) | Done | 20 files (10 new + 10 ext; `PROGRESS_PAR.md`) | +8,342 / -69 | — | 4 par suites + 6 regressions + 14 tests | 0 | `503dfca51` |
 | 4A–4C | Track 4: PR #8 parser/literals splits, emitter hot paths, `cache_key` & `artifact_codec` encode/decode opts (merged `e7964b40e`) | Done | 15 files (`PROGRESS_PERF.md`) | +3,247 / -1,668 | — | 12 oracles (incl. 204,162 parser cases) + 8 tests | 0 | `6b32c9c16` |
 | 6W-1..4 | Track 2: `eval_compiler`, `dev_session`, incremental `dev_watch`, `dev_repl`, connected `dev_server`/`dev_nrepl`, `eval_session` (merged `8fd295e2f`) | Done | 22 files (14 new + 8 ext; `PROGRESS_DEV.md`) | +10,405 / -194 | — | 9/9 suites (`stage6_dev1..4` + `6q1..6v`) + 15 tests | 0 | `1ab1a6639` |
-| 8A | Cross-track integration: `MacroHost` BBPS fork in `EngineWorkerSlot`/`CompilationSession`, cached BBPS base VM in `eval_session`/`eval_cli`/`stage7o_cli` | Done | 1 new test + 7 wired (`stage8a-smoke`) | 101 (+303 / -47) | — | `305/305` tests + 13/13 oracles | 0 | this commit |
+| 8A | Cross-track integration: `MacroHost` BBPS fork in `EngineWorkerSlot`/`CompilationSession`, cached BBPS base VM in `eval_session`/`eval_cli`/`stage7o_cli` | Done | 1 new test + 7 wired (`stage8a-smoke`) | 101 (+303 / -47) | — | `305/305` tests + 13/13 oracles | 0 | `e3ae4c6aa` |
 
 ## Codebase Dependency Map Summary
 
@@ -1652,7 +1652,7 @@ All 4 parallel tracks launched from `6ea36abda` merged cleanly onto `feat/blood-
 | 3 — Parallel Compile Engine | `feat/blood-parallel-compile` | `503dfca51` | `cb99bf77f` | Stages 6PAR-1..4: `program_fragment`, `namespace_publication`, `parallel_top_level`, `compilation_session_{types,overlay,pool}`, parallel sliding-window `compile_cache`. See [PROGRESS_PAR.md](PROGRESS_PAR.md). |
 | 4 — Hot-Path Perf Parity | `feat/blood-hotpath-perf` | `6b32c9c16` | `e7964b40e` | Stages 4A–4C: PR #8 parser/literals hot/cold splits, emitter frame/hot-path opts, `cache_key` (`4.58×` faster) & `artifact_codec` encode/decode (`2.02×` / `1.79×` faster). See [PROGRESS_PERF.md](PROGRESS_PERF.md). |
 | 2 — Interactive Dev & Reload | `feat/blood-dev-session` | `1ab1a6639` | `8fd295e2f` | Stages 6W-1..4: `eval_compiler`, `dev_session`, incremental `dev_watch`, `dev_repl`, connected `dev_server`/`dev_nrepl`, `eval_session`. See [PROGRESS_DEV.md](PROGRESS_DEV.md). |
-| 8A — Cross-Track Integration | `feat/blood-lexer-parser` | this commit | (direct) | Wired `MacroHost.snapshot_bbps`/`config_pairs`/`clone_known_macros` into `EngineSnapshot.from_macro_host`, `CompilationSession.with_bbps_engine`, `EngineWorkerSlot.fork_from_snapshot`; wired cached BBPS base VM (`"es-v1"`/`"eval-base-v1"`) into `eval_session`, `eval_cli`, `stage7o_cli`, plus `stage8a-smoke` & `stage8a_tests.blood`. |
+| 8A — Cross-Track Integration | `feat/blood-lexer-parser` | `e3ae4c6aa` | (direct) | Wired `MacroHost.snapshot_bbps`/`config_pairs`/`clone_known_macros` into `EngineSnapshot.from_macro_host`, `CompilationSession.with_bbps_engine`, `EngineWorkerSlot.fork_from_snapshot`; wired cached BBPS base VM (`"es-v1"`/`"eval-base-v1"`) into `eval_session`, `eval_cli`, `stage7o_cli`, plus `stage8a-smoke` & `stage8a_tests.blood`. |
 
 - **Total Blood Codebase**: **`329` `.blood` files, `242,736` LOC** under `experiments/blood-cljs/src/` (`git diff --stat -- src/ crates/` empty).
 - **Stage 8A Gate**: `ok: check`, **`305/305` tests passed** (`56` executed, `249` cached, `0` failed/skipped/refused), **`ok: 0 lint findings`**, both `target/blood_cljs` and `target/blood_bbp_systems` built cleanly, `stage8a-smoke ok parent=[:ok 7 parent] worker=[:ok 7 worker] eval=42/42`, `cargo check --quiet --all-targets` exit `0`.
@@ -1676,8 +1676,12 @@ All 4 parallel tracks launched from `6ea36abda` merged cleanly onto `feat/blood-
 
 ## Remaining Gaps / Future Work
 
-- **Blood `std.rt.slab` XNU `vm_map` lock at `>= 5` analysis workers**: Stage 8J caps parallel analysis `worker_n` at `4` (keeping full `cfg.slots` for `prepare`/`emit`), eliminating the macOS kernel `sys` cliff (`30.4 s` -> `0.13 s` at `--jobs 8` on 50k). Once `std.rt.slab` avoids `mmap`/`munmap`/`madvise` contention above 4 threads, lifting that cap will unlock full 8-core analysis scaling.
-- **Unported prod-no-op / optional features**: `edit_analysis_work.rs` (prod no-op), Maven HTTPS/TLS audit replacement (Blood's `pkg/tls` remains unaudited).
+- **Blood `std.rt.slab` XNU `vm_map` lock at `>= 5` analysis workers**: Re-verified after eliminating `TopLevelFileDesc` `SyntaxTree` clones (`b0c7083b7`): lifting the analysis worker cap from `4` to `8` on 50k still spikes macOS kernel `sys` time from `0.12 s` to `4.87 s` due to `std.rt.slab` cross-thread free / `mmap` contention on XNU `vm_map`. Keeping `worker_n <= 4` in `compiler.blood` keeps `sys = 0.12 s` on 50k and `0.47 s` on 200k at `--jobs 8` while `resolve-parse`, `prepare`, and `emission` use all 8 slots. Once `std.rt.slab` avoids `mmap`/`munmap`/`madvise` contention above 4 threads, lifting that cap will unlock full 8-core analysis scaling.
+- **Unaudited `pkg/tls`**: `maven_resolver.blood` intentionally retains `curl --proto =https --proto-redir =https` until Blood's `pkg/tls` is audited for production TLS.
+- **Intentional test-only / prod-no-op Rust harnesses**: `src/edit_analysis_work.rs` (`#[cfg(any(test, feature = "edit-analysis-accounting"))]`, compiles to zero-cost inline no-ops in release) and `src/scheduler/perturb.rs` (`#[cfg(any(debug_assertions, feature = "scheduling-stress"))]`, debug/stress-test only) are intentionally not wired into production Blood code; Blood determinism is verified directly across `--jobs 1/2/4/8` in `stage6_par{1..4}` and `50k`/`200k` byte-exact checks.
+- **Headless REPL fallback (`dev_server.blood`)**: Preserved Blood's guarded in-process `ReplSession` fallback when no SSE client is attached so existing `stage6q1`/`stage6q2` oracles remain green while connected SSE clients route through the live runtime identically to Rust (`stage6u`/`stage6_dev3`).
+- **`stage6t` `compile-unit` local counter offsets (`lN`/`__light*_lN`/`rN_`/`recurN`)**: Root-caused to (1) Blood draining `clojure.walk` before `light-cljs.test-runner`'s 3 top-level locals (`-3`), and (2) Blood advancing `prog.locals` while analyzing compile-time `defmacro` bodies (`+8` in `clojure.template`, `+122` in `cljs.test`, net `+127` in `demo.util`). Output is 100% semantically identical (`4 exact + 6 counter-normalized`, `0` diffs; `compile-unit-cold-vs-warm` 100% byte-exact across `20 files, 1,100,731 B`) and preserved to avoid disturbing `stage6b`/`stage6c`/`stage6s` byte-exact oracles.
+- **`MacroHost` compute-heavy macro JIT trade-off**: Benchmarked a 500k-iteration compute-heavy macro (`482.4 ms` Blood interpreter vs `41.0 ms` Rust); kept `MacroHost` pure (without `BbpHostSys`/`MAP_JIT`) so parallel analysis worker threads remain `Portable` and ordinary `~0.04 ms/call` macros avoid per-worker `MAP_JIT` `mmap` churn, while live `eval`/`repl`/`test` run with full ARM64 `MAP_JIT` (`fib(28)` `16.0 ms`, `5M loop` `18.8 ms`).
 
 ## Stage 8 Optimization Campaign (Tracks A–D + Stages 8B–8J)
 
@@ -1757,6 +1761,73 @@ All edits strictly inside `experiments/blood-cljs/` (`git diff --stat -- src/ cr
 | Bundle raw / gzip / brotli | `4,067,637 / 1,002,909 / 685,911 B` | `3,639,990 / 878,754 / 610,890 B` | **`3,639,990 / 878,754 / 610,890 B`** | **0 diffs** | **`-10.5%` raw, `-12.4%` gzip, `-10.9%` brotli** |
 | Waste markers retained | `457/4526` | `418/4526` | **`418/4526`** | Exact | `-39` markers |
 | Node runtime (40 iters) | `1,148.8 ms` | `1,007.2 ms` | **`1,033.9 ms`** | `0.97×` | **`1.11×` faster** |
+
+## Gap-Closure Campaign (Stages 8K–8N, `feat/blood-close-remaining-gaps`)
+
+All remaining unwired modules, observability gaps, live `MAP_JIT` / BBPS v2 lazy-thaw wiring, single-threaded & multi-core optimizations, and documentation hygiene completed strictly under `experiments/blood-cljs/` (`334` `.blood` files, `259,210` LOC; `git diff --stat -- src/ crates/` empty; `cargo check --quiet` exit `0`).
+
+| Stage | Summary | Commit |
+|---|---|---|
+| 8K | Real `light.build` services (`BUILD_OBJECT` + synchronous `HostStringBridge` + `ResourceIo` + `ObservationLog` + `EdgeKinds.OBSERVED` + `ExternalInput` end-to-end across `macro_host`, `analyzer`, `compiler`, `compile_cache`, `dev_watch`) and custom `data_readers.cljc` / `DataReader` registration & execution (`stage8_build_services_oracle.bb` 8/8 PASS, `stage6i_oracle.bb` PASS, 0 diffs) | `7d386bda2` |
+| 8L | Real atomic `LiveCounts` (`AtomicLiveCounters` + `Shared<AtomicLiveCounters>` across `compilation_session*`/`compiler`/`compile_cli`/`dev_watch`), per-file `resolve_parse_ns`/`analysis_ns`/`deferred_units_ns`/`macro_calls_by_ns` compiler phase stats, 100% `--stats` key parity (`memory.child-peak-rss-bytes`, `memory.peak-children`), and `ReplSession.new_cached_in` deduplicating cached dev/nREPL boot | `231157802` |
+| 8M | Wired pure-Blood ARM64 `MAP_JIT` (`BbpHostSys` + `std.Unsafe` + `MethodCache` = Stage 7W Numeric-Loop JIT + Stage 7X Method JIT) into live `target/blood_cljs` (`eval`, `repl`, `test`), BBPS v2 lazy bytecode decode/fork (`decode_lazy`, lazy `cold_ins_bytes`, lazy `VmHeap.ensure_const_key`), and default `.light-cljs/cache` + `OutputCache` in `test_cli` (`stage6_dev4` `184 ms` → **`88.5–94.9 ms`**; `stage6t test-warm-5x` `172.6 ms` → **`128.8 ms`**; `stage6p test-cold` `360 ms` → **`197.2 ms`**; live `blood_cljs -e` `fib(28)` **`16.0 ms`**, `5M loop` **`18.8 ms`**) | `8cbfcb7b0` |
+| 8N | Optimized `js_syntax.blood` (inline `punctuator_len`, `text_view(source)`, `root_declared` + zero-clone in-place `lookup_in_scope`, single-byte `compute_partners`), `program_fragment.blood` (in-place `std.Box.take` for `.DefType`, pre-sized `origins`/`pending`), and `parallel_top_level.blood` + `compiler.blood` (eliminated `TopLevelFileDesc` `SyntaxTree`/`source` clones, eager deferred-unit submission, re-verified `worker_n <= 4` macOS XNU cap) | `b0c7083b7` |
+| 8O | Harness disposition (`edit_analysis_work.rs`, `scheduler/perturb.rs`), stale comment & commit placeholder cleanup (`compilation_session.blood`, `parallel_top_level.blood`, `PROGRESS*.md`), and final 50k/200k `--jobs 1/4/8` head-to-head benchmarks | (final commit) |
+
+### Stages 8K–8N Verification Gate
+
+- `blood check --all-errors`: `ok: check`
+- `blood lint`: `ok: 0 lint findings`
+- `blood test`: **`341/341 passed`** (`0` failed, `0` skipped, `0` refused)
+- `blood build --opt 3 --lto thin`: `target/blood_cljs` and `target/blood_bbp_systems` built cleanly
+- `cargo check --quiet`: exit `0`; `git diff --stat -- src/ crates/`: empty
+- **Static profiles (all `brk #1: 0`)**:
+  - `light_cljs.js_syntax.lex_section`: `5.3 KiB`, `brk #1: 0`
+  - `light_cljs.js_syntax.resolve`: `2.1 KiB`, `brk #1: 0`
+  - `light_cljs.program_fragment.compact_expressions_core`: `12.4 KiB`, `brk #1: 0`
+  - All Stage 8K–8M touched functions (`build_services`, `macro_host`, `compile_stats`, `dev_watch`, `eval_cli`, `test_runner`, `vm_snapshot`, `vm_service_image`): `brk #1: 0`
+- **Differential Oracles (ALL PASS, 0 diffs)**:
+  - `stage8_build_services_oracle.bb`: `8/8` PASS (`0` diffs)
+  - `stage6i_oracle.bb`: PASS (`0` diffs)
+  - `stage8_cli_plumbing_oracle.bb`, `stage6q1`, `stage6q2`, `stage6_dev3`, `stage6_dev4`: ALL PASS (`0` diffs)
+  - `stage3b_oracle.bb`: `156 + 6 + 119` cases PASS (`0` diffs); Blood **`18.447 ms`** vs Rust `21.249 ms` (**`1.15×` faster**)
+  - `stage5a_oracle.bb`: `7/7` suites PASS (`0` diffs); Blood **`0.604 ms`** vs Rust `0.645 ms` (**`1.07×` faster**)
+  - `stage5b_oracle.bb`: `131` corpus (`1,161` checks) + `483` fixtures (`1,603` checks) PASS (`0` diffs)
+  - `stage5c_oracle.bb`: `57/57` cases PASS (`0` diffs)
+  - `stage6b_oracle.bb`: `96/96` suite + `99/99` projects + `22/22` CLI PASS (`0` diffs); Blood **`342.1 ms`** vs Rust `506.0 ms` (**`1.48×` faster at `j=1`**, **`1.31×` faster at `j=4`**)
+  - `stage6c_dev_oracle.bb`: `8/8` suite + `23/23` projects + `8/8` CLI PASS (`0` diffs)
+  - `stage6t_oracle.bb`: ALL PASS (`0` diffs); `compile-app` cold **`5.9 ms`** vs `11.8 ms` (**`2.0×` faster**), warm **`4.5 ms`** vs `6.6 ms` (**`1.46×` faster**); `test-warm-5x` **`128.8 ms`** vs `118.4 ms` (`0.92×`)
+  - `stage7u` (`rt-snap-fork-pure` **`13.84 ms`** vs `18.42 ms` = **`1.33×` faster**), `stage7o` (`repl-20forms` **`2.61 ms`** vs `6.57 ms` = **`2.51×` faster**), `stage7w`/`7x`/`7y`/`7z`/`7p`: ALL PASS (`0` diffs)
+
+### Final Head-to-Head Benchmarks vs Rust (`--seed 42`, `--jobs 1 / 4 / 8`, 100% Byte-Exact Output)
+
+#### 50k Project (`50,073` lines, `112` worker ns, `1,076,557 B` exact match across all cells)
+
+| Scenario | Jobs | Rust `light-cljs` | Blood `light-cljs` (`--opt 3`) | Blood vs Rust | Blood Emit vs Rust Emit |
+|---|---:|---:|---:|---:|---:|
+| Clean uncached | `j=1` | `947.7 ms` (`173.4 MB`, `sys 0.02 s`) | `1,328.6 ms` (`228.3 MB`, `sys 0.03 s`) | `0.71×` | `92.6 ms` vs `90.2 ms` (`0.97×`) |
+| Clean uncached | `j=4` | `462.6 ms` (`249.0 MB`, `sys 0.07 s`) | `766.1 ms` (`478.9 MB`, `sys 0.12 s`) | `0.60×` | **`41.8 ms` vs `42.9 ms` (`1.03×`)** |
+| Clean uncached | `j=8` | `324.9 ms` (`365.1 MB`, `sys 0.11 s`) | `682.7 ms` (`541.6 MB`, `sys 0.12 s`) | `0.48×` | `33.2 ms` vs `31.2 ms` (`0.94×`) |
+| Warm cached (`144/144`) | `j=1` | `124.9 ms` (`100.2 MB`) | **`86.2 ms`** (`113.9 MB`) | **`1.45×` faster** | — |
+| Warm cached (`144/144`) | `j=4` | `63.0 ms` (`128.0 MB`) | **`59.1 ms`** (`180.8 MB`) | **`1.07×` faster** | — |
+| Warm cached (`144/144`) | `j=8` | `53.7 ms` (`134.6 MB`) | **`54.2 ms`** (`170.4 MB`) | **`0.99×` (tie)** | — |
+| 1-file leaf (`141h/3m`) | `j=1` | `371.1 ms` (`165.5 MB`) | **`343.9 ms`** (`178.9 MB`) | **`1.08×` faster** | — |
+| 1-file leaf (`141h/3m`) | `j=4` | `231.1 ms` (`200.7 MB`) | `276.4 ms` (`228.2 MB`) | `0.84×` | — |
+| 1-file leaf (`141h/3m`) | `j=8` | `208.3 ms` (`252.3 MB`) | `253.7 ms` (`268.8 MB`) | `0.82×` | — |
+
+#### 200k Project (`199,128` lines, `450` worker ns, `3,639,990 B` exact match across all cells)
+
+| Scenario | Jobs | Rust `light-cljs` | Blood `light-cljs` (`--opt 3`) | Blood vs Rust | Blood Emit vs Rust Emit |
+|---|---:|---:|---:|---:|---:|
+| Clean uncached | `j=1` | `4,013.5 ms` (`563.9 MB`, `sys 0.09 s`) | `5,508.3 ms` (`598.7 MB`, `sys 0.15 s`) | `0.73×` | **`364.5 ms` vs `376.0 ms` (`1.03×`)** |
+| Clean uncached | `j=4` | `2,116.5 ms` (`689.0 MB`, `sys 0.27 s`) | `3,407.6 ms` (`1,207.8 MB`, `sys 0.41 s`) | `0.62×` | **`153.9 ms` vs `154.2 ms` (`1.00×`)** |
+| Clean uncached | `j=8` | `1,371.5 ms` (`739.3 MB`, `sys 0.40 s`) | `3,086.2 ms` (`1,281.4 MB`, `sys 0.47 s`) | `0.44×` | `117.2 ms` vs `112.5 ms` (`0.96×`) |
+| Warm cached (`569/569`) | `j=1` | `506.1 ms` (`344.5 MB`) | **`324.9 ms`** (`373.4 MB`) | **`1.56×` faster** | — |
+| Warm cached (`569/569`) | `j=4` | `264.1 ms` (`377.3 MB`) | **`222.8 ms`** (`492.5 MB`) | **`1.19×` faster** | — |
+| Warm cached (`569/569`) | `j=8` | `214.0 ms` (`403.9 MB`) | **`201.2 ms`** (`504.4 MB`) | **`1.06×` faster** | — |
+| 1-file leaf (`566h/3m`) | `j=1` | `1,501.0 ms` (`541.1 MB`) | **`1,358.1 ms`** (`553.9 MB`) | **`1.11×` faster** | — |
+| 1-file leaf (`566h/3m`) | `j=4` | `916.8 ms` (`671.0 MB`) | `1,010.0 ms` (`673.5 MB`) | `0.91×` | — |
+| 1-file leaf (`566h/3m`) | `j=8` | `816.2 ms` (`710.0 MB`) | `932.1 ms` (`685.6 MB`, **`-24 MB`**) | `0.88×` | — |
 
 ### Head-to-Head Rust vs Blood Across `--jobs 1 / 4 / 8`
 

@@ -5,11 +5,12 @@ namespace light_cljs.parallel_top_level
 // onto persistent `std.tasks.PoolTasks` workers while preserving exact `--jobs 1`
 // IR, unit IDs, warnings, error precedence, and JS output across `--jobs 1,2,4,8`.
 //
-// Engine-worker isolation hook (ready for Track 1 BBPS v1 `MacroHost` fork):
-// `Engine` and `CoordinatorOnly` namespaces currently stay on the coordinator
-// when `engine_workers == 0`. Once Track 1 merges BBPS v1 snapshot/fork, set
-// `admit_engine_workers(n)` and handle `needs_engine` work items via
-// `light_cljs.compilation_session.EngineWorkerSlot`.
+// Engine-worker isolation:
+// `Engine` and `CoordinatorOnly` namespaces stay on the coordinator when
+// `engine_workers == 0`. When `admit_engine_workers(n)` is enabled (wired via
+// BBPS v2 snapshot/fork in `CompilationSession.with_bbps_engine`), `needs_engine`
+// work items run on pooled `light_cljs.compilation_session.EngineWorkerSlot`
+// workers with incremental macro GSP deltas.
 
 pub const LOOKAHEAD: u64 = 256
 pub const MAX_BUFFERED: u64 = 16

@@ -8,7 +8,7 @@ Branch: `feat/blood-hotpath-perf` (branched from `feat/blood-lexer-parser` at `6
 |---|---|---|---|---:|---|
 | 4A | Port PR #8 (`df20265dc`) hot/cold splits & lazy children into `literals.blood` & `parser.blood` | Done | 259/259 | 0 | `9869079e5` |
 | 4B | Optimize `emitter*.blood` (`empty_inference`, `core_value_is_fn`, `NamespaceUnits`, zero-alloc strings/nums, frame splits, `runtime_read` fast path) | Done | 263/263 | 0 | `1796f2514` |
-| 4C | Optimize `cache_key.blood`, `artifact_codec.blood`, `artifact_codec_decode.blood` (`FastFp`, `StringTable`, `Bytes`, hot/cold splits) | Done | 265/265 | 0 | `HEAD` |
+| 4C | Optimize `cache_key.blood`, `artifact_codec.blood`, `artifact_codec_decode.blood` (`FastFp`, `StringTable`, `Bytes`, hot/cold splits) | Done | 265/265 | 0 | `6b32c9c16` |
 
 ## Stage 4A: Parser & Literals (PR #8 Port)
 
