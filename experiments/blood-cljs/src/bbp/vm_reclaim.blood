@@ -209,27 +209,27 @@ priv fn mark_sasync(mut g: GcState, aid: u32) {
     }
 }
 
+const GC_REF_WORD_MIN: u64 = 18442240504146952192 // HIGH_WORD_STRING << 32
+
 priv fn mark_val(mut g: GcState, v: bbp.vm.value.Value) {
-    if bbp.vm.value.is_object(v) {
-        mark_obj(mut g, bbp.vm.value.id(v))
-    } else if bbp.vm.value.is_string(v) {
-        mark_str(mut g, bbp.vm.value.sid(v))
-    } else if bbp.vm.value.is_bigint(v) {
-        mark_str(mut g, bbp.vm.value.big_id(v))
+    if v.word < GC_REF_WORD_MIN { return }
+    let hi = v.word >> 32
+    if hi == bbp.vm.value.HIGH_WORD_OBJECT {
+        mark_obj(mut g, (v.word & 0xFFFFFFFF).to_u32())
+    } else if hi == bbp.vm.value.HIGH_WORD_STRING || hi == bbp.vm.value.HIGH_WORD_BIGINT {
+        mark_str(mut g, (v.word & 0xFFFFFFFF).to_u32())
     }
 }
 
 priv fn is_val_marked(g: GcState, v: bbp.vm.value.Value) -> bool {
-    if bbp.vm.value.is_object(v) {
-        let idx = bbp.vm.value.id(v).to_u64()
+    if v.word < GC_REF_WORD_MIN { return true }
+    let hi = v.word >> 32
+    if hi == bbp.vm.value.HIGH_WORD_OBJECT {
+        let idx = (v.word & 0xFFFFFFFF)
         return idx >= g.obj_map.len() || g.obj_map[idx] != UNMARKED
     }
-    if bbp.vm.value.is_string(v) {
-        let idx = bbp.vm.value.sid(v).to_u64()
-        return idx >= g.str_map.len() || g.str_map[idx] != UNMARKED
-    }
-    if bbp.vm.value.is_bigint(v) {
-        let idx = bbp.vm.value.big_id(v).to_u64()
+    if hi == bbp.vm.value.HIGH_WORD_STRING || hi == bbp.vm.value.HIGH_WORD_BIGINT {
+        let idx = (v.word & 0xFFFFFFFF)
         return idx >= g.str_map.len() || g.str_map[idx] != UNMARKED
     }
     true
@@ -285,6 +285,34 @@ priv fn mark_roots(mut g: GcState, h: bbp.vm.eval_core.VmHeap, extra_roots: [bbp
     mark_obj(mut g, h.uri_err_proto)
     mark_obj(mut g, h.eval_err_proto)
     mark_obj(mut g, h.eval_fn_oid)
+    if h.cljs_intrin.enabled {
+        let ci = h.cljs_intrin
+        if ci.proto_kw != 0 { mark_obj(mut g, ci.proto_kw) }
+        if ci.proto_sym != 0 { mark_obj(mut g, ci.proto_sym) }
+        if ci.proto_list != 0 { mark_obj(mut g, ci.proto_list) }
+        if ci.proto_empty_list != 0 { mark_obj(mut g, ci.proto_empty_list) }
+        if ci.proto_cons != 0 { mark_obj(mut g, ci.proto_cons) }
+        if ci.proto_vec != 0 { mark_obj(mut g, ci.proto_vec) }
+        if ci.proto_arr_map != 0 { mark_obj(mut g, ci.proto_arr_map) }
+        if ci.proto_hash_map != 0 { mark_obj(mut g, ci.proto_hash_map) }
+        if ci.proto_hash_set != 0 { mark_obj(mut g, ci.proto_hash_set) }
+        if ci.proto_idx_seq != 0 { mark_obj(mut g, ci.proto_idx_seq) }
+        if ci.proto_lazy_seq != 0 { mark_obj(mut g, ci.proto_lazy_seq) }
+        if ci.proto_kw_base != 0 { mark_obj(mut g, ci.proto_kw_base) }
+        if ci.proto_map_base != 0 { mark_obj(mut g, ci.proto_map_base) }
+        if ci.proto_set_base != 0 { mark_obj(mut g, ci.proto_set_base) }
+        if ci.proto_vec_base != 0 { mark_obj(mut g, ci.proto_vec_base) }
+        if ci.proto_atom != 0 { mark_obj(mut g, ci.proto_atom) }
+        if ci.interned_kw_oid != 0 { mark_obj(mut g, ci.interned_kw_oid) }
+        mark_val(mut g, ci.empty_list_val)
+        mark_val(mut g, ci.str_list_val)
+        mark_val(mut g, ci.str_cons_val)
+        mark_val(mut g, ci.str_indexed_val)
+        mark_val(mut g, ci.str_bitmap_val)
+        mark_val(mut g, ci.str_array_val)
+        mark_val(mut g, ci.str_array_map_val)
+        mark_val(mut g, ci.str_hash_map_val)
+    }
 
     for cv in h.consts { mark_val(mut g, cv) }
     for fr in h.frames { mark_frame(mut g, fr) }
@@ -323,17 +351,19 @@ priv fn mark_roots(mut g: GcState, h: bbp.vm.eval_core.VmHeap, extra_roots: [bbp
 }
 
 priv fn is_gc_ref(v: bbp.vm.value.Value) -> bool {
-    bbp.vm.value.is_object(v) || bbp.vm.value.is_string(v) || bbp.vm.value.is_bigint(v)
+    if v.word < GC_REF_WORD_MIN { return false }
+    let hi = v.word >> 32
+    hi != bbp.vm.value.HIGH_WORD_SYMBOL
 }
 
 priv fn mark_props(mut g: GcState, props: [bbp.vm.eval_core.Prop]) {
     for i in 0..props.len() {
         let v = props[i].value
-        if is_gc_ref(v) { mark_val(mut g, v) }
+        if v.word >= GC_REF_WORD_MIN { mark_val(mut g, v) }
         let gt = props[i].getter
-        if !bbp.vm.value.is_hole(gt) { mark_val(mut g, gt) }
+        if gt.word >= GC_REF_WORD_MIN { mark_val(mut g, gt) }
         let st = props[i].setter
-        if !bbp.vm.value.is_hole(st) { mark_val(mut g, st) }
+        if st.word >= GC_REF_WORD_MIN { mark_val(mut g, st) }
     }
 }
 
@@ -342,10 +372,10 @@ priv fn trace_obj(mut g: GcState, h: bbp.vm.eval_core.VmHeap, oid: u32) {
     if idx >= h.objs.len() { return }
     let obj = h.objs[idx]
     if obj.proto is .Some(p) { mark_obj(mut g, p) }
-    if is_gc_ref(obj.cell_val) { mark_val(mut g, obj.cell_val) }
+    if obj.cell_val.word >= GC_REF_WORD_MIN { mark_val(mut g, obj.cell_val) }
     if !obj.elems.is_empty() {
         for ev in obj.elems {
-            if is_gc_ref(ev) { mark_val(mut g, ev) }
+            if ev.word >= GC_REF_WORD_MIN { mark_val(mut g, ev) }
         }
     }
     if !obj.props.is_empty() { mark_props(mut g, obj.props) }
@@ -597,22 +627,24 @@ priv fn assign_dense(mut map: Vec<u32>) -> u64 {
 }
 
 priv fn remap_val(g: GcState, v: bbp.vm.value.Value) -> bbp.vm.value.Value {
-    if bbp.vm.value.is_object(v) {
-        let idx = bbp.vm.value.id(v).to_u64()
+    if v.word < GC_REF_WORD_MIN { return v }
+    let hi = v.word >> 32
+    if hi == bbp.vm.value.HIGH_WORD_OBJECT {
+        let idx = v.word & 0xFFFFFFFF
         if idx < g.obj_map.len() && g.obj_map[idx] != UNMARKED {
             return bbp.vm.value.object(g.obj_map[idx].to_i64())
         }
         return bbp.vm.value.js_undefined()
     }
-    if bbp.vm.value.is_string(v) {
-        let idx = bbp.vm.value.sid(v).to_u64()
+    if hi == bbp.vm.value.HIGH_WORD_STRING {
+        let idx = v.word & 0xFFFFFFFF
         if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
             return bbp.vm.value.string_value(g.str_map[idx].to_i64())
         }
         return bbp.vm.value.js_undefined()
     }
-    if bbp.vm.value.is_bigint(v) {
-        let idx = bbp.vm.value.big_id(v).to_u64()
+    if hi == bbp.vm.value.HIGH_WORD_BIGINT {
+        let idx = v.word & 0xFFFFFFFF
         if idx < g.str_map.len() && g.str_map[idx] != UNMARKED {
             return bbp.vm.value.bigint_value(g.str_map[idx].to_i64())
         }
@@ -737,21 +769,25 @@ priv fn remap_frame(g: GcState, mut fr: bbp.vm.eval_core.CallFrame) {
 
 priv fn remap_vals(g: GcState, mut vs: Vec<bbp.vm.value.Value>) {
     for v in mut vs {
-        v = remap_val(g, v)
+        if v.word >= GC_REF_WORD_MIN {
+            v = remap_val(g, v)
+        }
     }
 }
 
 priv fn remap_handlers(g: GcState, mut hds: Vec<bbp.vm.eval_core.ExHandler>) {
     for hd in mut hds {
-        hd.value = remap_val(g, hd.value)
+        if hd.value.word >= GC_REF_WORD_MIN {
+            hd.value = remap_val(g, hd.value)
+        }
     }
 }
 
 priv fn remap_props(g: GcState, mut props: Vec<bbp.vm.eval_core.Prop>) {
     for pr in mut props {
-        if is_gc_ref(pr.value) { pr.value = remap_val(g, pr.value) }
-        if !bbp.vm.value.is_hole(pr.getter) { pr.getter = remap_val(g, pr.getter) }
-        if !bbp.vm.value.is_hole(pr.setter) { pr.setter = remap_val(g, pr.setter) }
+        if pr.value.word >= GC_REF_WORD_MIN { pr.value = remap_val(g, pr.value) }
+        if pr.getter.word >= GC_REF_WORD_MIN { pr.getter = remap_val(g, pr.getter) }
+        if pr.setter.word >= GC_REF_WORD_MIN { pr.setter = remap_val(g, pr.setter) }
     }
 }
 
@@ -958,7 +994,7 @@ priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
             write += 1
         }
     }
-    if (n > 16384 && h.gc_min_objs <= 65536 && write * 3 < n) || (n > 65536 && write * 4 < n) {
+    if (n > 16384 && h.gc_min_objs <= 65536 && write * 3 < n) || (n > 2097152 && write * 8 < n) {
         let shrunk: Vec<bbp.vm.eval_core.Obj> = Vec.with_capacity(write)
         for i in 0..write {
             shrunk.push(std.mem.replace(mut h.objs[i], empty_obj()))
@@ -1260,6 +1296,33 @@ priv fn remap_roots(g: GcState, mut h: bbp.vm.eval_core.VmHeap, mut extra_roots:
     h.uri_err_proto = remap_oid(g.obj_map, h.uri_err_proto)
     h.eval_err_proto = remap_oid(g.obj_map, h.eval_err_proto)
     h.eval_fn_oid = remap_oid(g.obj_map, h.eval_fn_oid)
+    if h.cljs_intrin.enabled {
+        if h.cljs_intrin.proto_kw != 0 { h.cljs_intrin.proto_kw = remap_oid(g.obj_map, h.cljs_intrin.proto_kw) }
+        if h.cljs_intrin.proto_sym != 0 { h.cljs_intrin.proto_sym = remap_oid(g.obj_map, h.cljs_intrin.proto_sym) }
+        if h.cljs_intrin.proto_list != 0 { h.cljs_intrin.proto_list = remap_oid(g.obj_map, h.cljs_intrin.proto_list) }
+        if h.cljs_intrin.proto_empty_list != 0 { h.cljs_intrin.proto_empty_list = remap_oid(g.obj_map, h.cljs_intrin.proto_empty_list) }
+        if h.cljs_intrin.proto_cons != 0 { h.cljs_intrin.proto_cons = remap_oid(g.obj_map, h.cljs_intrin.proto_cons) }
+        if h.cljs_intrin.proto_vec != 0 { h.cljs_intrin.proto_vec = remap_oid(g.obj_map, h.cljs_intrin.proto_vec) }
+        if h.cljs_intrin.proto_arr_map != 0 { h.cljs_intrin.proto_arr_map = remap_oid(g.obj_map, h.cljs_intrin.proto_arr_map) }
+        if h.cljs_intrin.proto_hash_map != 0 { h.cljs_intrin.proto_hash_map = remap_oid(g.obj_map, h.cljs_intrin.proto_hash_map) }
+        if h.cljs_intrin.proto_hash_set != 0 { h.cljs_intrin.proto_hash_set = remap_oid(g.obj_map, h.cljs_intrin.proto_hash_set) }
+        if h.cljs_intrin.proto_idx_seq != 0 { h.cljs_intrin.proto_idx_seq = remap_oid(g.obj_map, h.cljs_intrin.proto_idx_seq) }
+        if h.cljs_intrin.proto_lazy_seq != 0 { h.cljs_intrin.proto_lazy_seq = remap_oid(g.obj_map, h.cljs_intrin.proto_lazy_seq) }
+        if h.cljs_intrin.proto_kw_base != 0 { h.cljs_intrin.proto_kw_base = remap_oid(g.obj_map, h.cljs_intrin.proto_kw_base) }
+        if h.cljs_intrin.proto_map_base != 0 { h.cljs_intrin.proto_map_base = remap_oid(g.obj_map, h.cljs_intrin.proto_map_base) }
+        if h.cljs_intrin.proto_set_base != 0 { h.cljs_intrin.proto_set_base = remap_oid(g.obj_map, h.cljs_intrin.proto_set_base) }
+        if h.cljs_intrin.proto_vec_base != 0 { h.cljs_intrin.proto_vec_base = remap_oid(g.obj_map, h.cljs_intrin.proto_vec_base) }
+        if h.cljs_intrin.proto_atom != 0 { h.cljs_intrin.proto_atom = remap_oid(g.obj_map, h.cljs_intrin.proto_atom) }
+        if h.cljs_intrin.interned_kw_oid != 0 { h.cljs_intrin.interned_kw_oid = remap_oid(g.obj_map, h.cljs_intrin.interned_kw_oid) }
+        h.cljs_intrin.empty_list_val = remap_val(g, h.cljs_intrin.empty_list_val)
+        h.cljs_intrin.str_list_val = remap_val(g, h.cljs_intrin.str_list_val)
+        h.cljs_intrin.str_cons_val = remap_val(g, h.cljs_intrin.str_cons_val)
+        h.cljs_intrin.str_indexed_val = remap_val(g, h.cljs_intrin.str_indexed_val)
+        h.cljs_intrin.str_bitmap_val = remap_val(g, h.cljs_intrin.str_bitmap_val)
+        h.cljs_intrin.str_array_val = remap_val(g, h.cljs_intrin.str_array_val)
+        h.cljs_intrin.str_array_map_val = remap_val(g, h.cljs_intrin.str_array_map_val)
+        h.cljs_intrin.str_hash_map_val = remap_val(g, h.cljs_intrin.str_hash_map_val)
+    }
 
     remap_vals(g, mut h.consts)
     for fr in mut h.frames {
@@ -1335,8 +1398,9 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     let units_reclaimed = if units_before > units_after { units_before - units_after } else { 0 }
 
     let live_ent = if objs_after > strings_after { objs_after } else { strings_after }
-    let next_objs = live_ent * 2
-    let next_units = units_after * 2
+    let grow: u64 = if h.gc_min_objs >= 1048576 { 4 } else if h.gc_min_objs >= 524288 { 3 } else { 2 }
+    let next_objs = live_ent * grow
+    let next_units = units_after * grow
     let next_bufs = buf_bytes_after * 2
     h.gc_buf_bytes = buf_bytes_after
     h.gc_threshold = if next_objs > h.gc_min_objs { next_objs } else { h.gc_min_objs }
@@ -1345,8 +1409,13 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     h.gc_collections += 1
     h.gc_reclaimed_objs += objs_reclaimed
     h.gc_reclaimed_units += units_reclaimed
-    if h.gc_min_objs <= 65536 && h.prop_ics.len() > 131072 {
-        h.prop_ics = []
+    if h.gc_min_objs <= 65536 {
+        if h.prop_ics.len() > 4096 { h.prop_ics = [] }
+        if h.set_prop_ics.len() > 1024 { h.set_prop_ics = [] }
+        if h.shape_ics.len() > 1024 { h.shape_ics = [] }
+        if h.indexed_ics.len() > 512 { h.indexed_ics = [] }
+        if h.construct_plans.len() > 2048 { h.construct_plans = [] }
+        if h.re_cache.len() > 64 { h.re_cache.clear() }
     }
     h.invalidate_prop_ics()
 

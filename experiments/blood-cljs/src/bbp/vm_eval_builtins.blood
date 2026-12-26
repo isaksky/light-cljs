@@ -1072,11 +1072,15 @@ priv fn json_stringify_into(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, m
 
 // --- RegExp runtime execution via Stage 7C ---
 
-priv fn compile_regexp_for_flags(
+priv fn get_or_compile_regexp(
     mut h: bbp.vm.eval_core.VmHeap,
     pat: str,
     fl: str
-) -> Option<(bbp.vm.program.Pattern, Vec<bbp.vm.program.PatternOp>)> {
+) -> Option<str> {
+    let ck = "$fl\0$pat"
+    if h.re_cache.contains(ck) {
+        return .Some(move ck)
+    }
     let pat_u = light_cljs.compiler_data.utf8_to_utf16(pat)
     let fl_u = light_cljs.compiler_data.utf8_to_utf16(fl)
     let bytes: Vec<u8> = []
@@ -1092,7 +1096,11 @@ priv fn compile_regexp_for_flags(
     for i in 0..total_ops {
         ops.push(bbp.vm.program.pattern_op(bytes, pl, p.start.to_i64() + i))
     }
-    .Some((p, move ops))
+    if h.re_cache.len() >= 512 {
+        h.re_cache.clear()
+    }
+    h.re_cache.insert(ck.clone(), bbp.vm.eval_core.CompiledRegExp { pat: p, ops: move ops })
+    .Some(move ck)
 }
 
 priv fn strip_gy_flags(flags: str) -> str {
@@ -1106,20 +1114,31 @@ priv fn strip_gy_flags(flags: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn re_exec_compiled_u16(
+priv fn re_exec_cached(
     mut h: bbp.vm.eval_core.VmHeap,
     re_oid: u64,
-    p: bbp.vm.program.Pattern,
-    ops: [bbp.vm.program.PatternOp],
+    ck: str,
     input_v: bbp.vm.value.Value,
-    inp_u: [u16],
     advance: bool
 ) -> bbp.vm.value.Value {
     let rid = h.objs[re_oid].func_id.to_u64()
     let use_last = h.regexps[rid].global || h.regexps[rid].sticky
     let from: i64 = if use_last && h.regexps[rid].last_index > 0 { h.regexps[rid].last_index } else { 0 }
+    if !h.re_cache.contains(ck) {
+        let pat = h.regexps[rid].pattern.clone()
+        let fl = h.regexps[rid].flags.clone()
+        if get_or_compile_regexp(mut h, pat, fl).is_none() {
+            return bbp.vm.value.js_undefined()
+        }
+    }
+    let sid = bbp.vm.value.sid(input_v).to_u64()
+    let estart: u64 = if sid < h.strings.len() { h.strings[sid].start } else { 0 }
+    let elen: u64 = if sid < h.strings.len() { h.strings[sid].len } else { 0 }
     let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
-    let status = bbp.vm.regexp_match.search_u16(mut m, ops, p, inp_u, from)
+    let status = match h.re_cache.get_view(ck) {
+        .Some(cre) => bbp.vm.regexp_match.search_u16(mut m, cre.ops.view_of(), cre.pat, h.units[estart..(estart + elen)], from)
+        .None => return bbp.vm.value.js_undefined()
+    }
     if status != bbp.vm.regexp_match.MATCH_MATCHED {
         if use_last { h.regexps[rid].last_index = 0 }
         return bbp.vm.value.js_null()
@@ -1138,7 +1157,7 @@ priv fn re_exec_compiled_u16(
         if cs < 0 || ce < 0 {
             h.objs[arr_id.to_u64()].elems.push(bbp.vm.value.js_undefined())
         } else {
-            let sv = h.intern_u16(inp_u[cs.to_u64()..ce.to_u64()])
+            let sv = h.intern_u16_range(estart + cs.to_u64(), (ce - cs).to_u64())
             h.objs[arr_id.to_u64()].elems.push(sv)
         }
     }
@@ -1151,11 +1170,10 @@ priv fn re_exec_at(mut h: bbp.vm.eval_core.VmHeap, re_oid: u64, input_v: bbp.vm.
     let rid = h.objs[re_oid].func_id.to_u64()
     let pat = h.regexps[rid].pattern.clone()
     let fl = h.regexps[rid].flags.clone()
-    let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, fl) else {
+    let .Some(ck) = get_or_compile_regexp(mut h, pat, fl) else {
         return bbp.vm.value.js_undefined()
     }
-    let inp_u = h.str_u16_vec(input_v)
-    re_exec_compiled_u16(mut h, re_oid, p, ops, input_v, inp_u, advance)
+    re_exec_cached(mut h, re_oid, ck, input_v, advance)
 }
 
 // --- Small helpers ---
@@ -1293,7 +1311,7 @@ priv fn map_index_insert(mut h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.v
     }
 }
 
-priv fn map_ensure_index(mut h: bbp.vm.eval_core.VmHeap, mid: u64) {
+pub fn map_ensure_index(mut h: bbp.vm.eval_core.VmHeap, mid: u64) {
     while h.map_indices.len() <= mid {
         h.map_indices.push(bbp.vm.eval_core.JsMapIndex.empty())
     }
@@ -1308,7 +1326,7 @@ priv fn map_ensure_index(mut h: bbp.vm.eval_core.VmHeap, mid: u64) {
     h.map_indices[mid].active = true
 }
 
-priv fn map_invalidate_index(mut h: bbp.vm.eval_core.VmHeap, mid: u64) {
+pub fn map_invalidate_index(mut h: bbp.vm.eval_core.VmHeap, mid: u64) {
     if mid < h.map_indices.len() && h.map_indices[mid].active {
         h.map_indices[mid].active = false
         h.map_indices[mid].words.clear()
@@ -1316,7 +1334,14 @@ priv fn map_invalidate_index(mut h: bbp.vm.eval_core.VmHeap, mid: u64) {
     }
 }
 
-priv fn map_find_indexed(mut h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.value.Value) -> Option<u64> {
+pub fn map_clear(mut h: bbp.vm.eval_core.VmHeap, mid: u64) {
+    if mid < h.map_entries.len() && !h.map_entries[mid].is_empty() {
+        h.map_entries[mid].clear()
+        map_invalidate_index(mut h, mid)
+    }
+}
+
+pub fn map_find_indexed(mut h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.value.Value) -> Option<u64> {
     if h.map_entries[mid].len() < 16 || bbp.vm.value.is_bigint(key) {
         for i in 0..h.map_entries[mid].len() {
             let (ek, _) = h.map_entries[mid][i]
@@ -1331,7 +1356,43 @@ priv fn map_find_indexed(mut h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.v
     h.map_indices[mid].words.lookup(map_norm_word(key))
 }
 
-priv fn map_set_indexed(mut h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.value.Value, val: bbp.vm.value.Value) {
+pub fn map_get_word_key(mut h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.value.Value) -> Option<bbp.vm.value.Value> {
+    if mid >= h.map_entries.len() || h.map_entries[mid].is_empty() { return .None }
+    match map_find_indexed(mut h, mid, key) {
+        .Some(idx) => .Some(h.map_entries[mid][idx].1)
+        .None => .None
+    }
+}
+
+pub fn map_find_str_key(mut h: bbp.vm.eval_core.VmHeap, mid: u64, key: str) -> Option<u64> {
+    if mid >= h.map_entries.len() { return .None }
+    let n = h.map_entries[mid].len()
+    if n == 0 { return .None }
+    if n < 16 {
+        let kb: [u8] = key
+        let klen = kb.len()
+        for i in 0..n {
+            let ek = h.map_entries[mid][i].0
+            if !bbp.vm.value.is_string(ek) { continue }
+            let sid = bbp.vm.value.sid(ek).to_u64()
+            if sid >= h.strings.len() { continue }
+            let e = h.strings[sid]
+            if e.len == klen {
+                let ascii_eq = for j in 0..klen {
+                    let u = h.units[e.start + j]
+                    if u >= 128u16 || u.to_u8() != kb[j] { break false }
+                } else { true }
+                if ascii_eq { return .Some(i) }
+            }
+            if h.str_as_utf8(ek) == key { return .Some(i) }
+        }
+        return .None
+    }
+    map_ensure_index(mut h, mid)
+    h.map_indices[mid].strs.lookup(key)
+}
+
+pub fn map_set_indexed(mut h: bbp.vm.eval_core.VmHeap, mid: u64, key: bbp.vm.value.Value, val: bbp.vm.value.Value) {
     match map_find_indexed(mut h, mid, key) {
         .Some(idx) => h.map_entries[mid][idx] = (key, val)
         .None => {
@@ -1860,17 +1921,27 @@ pub fn call_builtin(
         B_OBJ_FREEZE => {
             if bbp.vm.value.is_object(a0) {
                 let oid = bbp.vm.value.id(a0).to_u64()
+                if h.objs[oid].kind is .Closure {
+                    h.ensure_closure_props(code, oid)
+                }
+                h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
                 h.objs[oid].frozen = true
                 h.objs[oid].sealed = true
                 h.objs[oid].extensible = false
+                h.invalidate_prop_ics()
             }
             a0
         }
         B_OBJ_SEAL => {
             if bbp.vm.value.is_object(a0) {
                 let oid = bbp.vm.value.id(a0).to_u64()
+                if h.objs[oid].kind is .Closure {
+                    h.ensure_closure_props(code, oid)
+                }
+                h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
                 h.objs[oid].sealed = true
                 h.objs[oid].extensible = false
+                h.invalidate_prop_ics()
             }
             a0
         }
@@ -1878,7 +1949,13 @@ pub fn call_builtin(
         B_OBJ_IS_SEALED => bbp.vm.value.boolean(!bbp.vm.value.is_object(a0) || h.objs[bbp.vm.value.id(a0).to_u64()].sealed)
         B_OBJ_PREVENT_EXT => {
             if bbp.vm.value.is_object(a0) {
-                h.objs[bbp.vm.value.id(a0).to_u64()].extensible = false
+                let oid = bbp.vm.value.id(a0).to_u64()
+                if h.objs[oid].kind is .Closure {
+                    h.ensure_closure_props(code, oid)
+                }
+                h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
+                h.objs[oid].extensible = false
+                h.invalidate_prop_ics()
             }
             a0
         }
@@ -1910,6 +1987,9 @@ pub fn call_builtin(
             let out_id = new_arr(mut h)
             if bbp.vm.value.is_object(a0) {
                 let oid = bbp.vm.value.id(a0).to_u64()
+                if bid == B_OBJ_GET_OWN_NAMES && (h.objs[oid].kind is .Closure) {
+                    h.ensure_closure_props(code, oid)
+                }
                 let keys: Vec<str> = []
                 if h.objs[oid].kind is .Array || h.objs[oid].kind is .Arguments {
                     for i in 0..h.objs[oid].elems.len() {
@@ -2012,6 +2092,10 @@ pub fn call_builtin(
         B_OBJ_DEFINE_PROP => {
             if !bbp.vm.value.is_object(a0) || !bbp.vm.value.is_object(a2) { return a0 }
             let oid = bbp.vm.value.id(a0).to_u64()
+            if h.objs[oid].kind is .Closure {
+                h.ensure_closure_props(code, oid)
+            }
+            h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
             let has_get = h.has_prop(a2, "get")
             let has_set = h.has_prop(a2, "set")
             let is_sym = bbp.vm.value.is_symbol(a1)
@@ -2036,6 +2120,7 @@ pub fn call_builtin(
                     p.setter = s
                     h.obj_push_prop(oid, move p)
                 }
+                h.note_proto_mutation(oid)
                 h.invalidate_prop_ics()
             } else {
                 let v = if h.has_prop(a2, "value") { h.get_prop(a2, "value") } else { bbp.vm.value.js_undefined() }
@@ -2051,6 +2136,8 @@ pub fn call_builtin(
                 } else {
                     h.obj_push_prop(oid, bbp.vm.eval_core.make_prop(key, sym_id, v, bbp.vm.eval_core.PropAttrs { writable: w, enumerable: e, configurable: c }))
                 }
+                h.note_proto_mutation(oid)
+                h.invalidate_prop_ics()
             }
             a0
         }
@@ -2072,6 +2159,9 @@ pub fn call_builtin(
         B_OBJ_GET_OWN_DESC => {
             if !bbp.vm.value.is_object(a0) { return bbp.vm.value.js_undefined() }
             let oid = bbp.vm.value.id(a0).to_u64()
+            if h.objs[oid].kind is .Closure {
+                h.ensure_closure_props(code, oid)
+            }
             let idx_opt = if bbp.vm.value.is_symbol(a1) {
                 h.get_prop_own_sym_idx(oid, bbp.vm.value.symbol_index(a1))
             } else {
@@ -2100,6 +2190,9 @@ pub fn call_builtin(
             let out_id = new_plain(mut h)
             if bbp.vm.value.is_object(a0) {
                 let oid = bbp.vm.value.id(a0).to_u64()
+                if h.objs[oid].kind is .Closure {
+                    h.ensure_closure_props(code, oid)
+                }
                 let entries: Vec<(str, i64)> = []
                 for p in h.objs[oid].props { entries.push((p.key.clone(), p.sym)) }
                 for (pk, ps) in entries {
@@ -2151,7 +2244,9 @@ pub fn call_builtin(
                     let _ = call_builtin(mut h, mut code, step_limit, B_OBJ_SET_PROTO, recv, fargs, false)
                     return a0
                 }
-                h.objs[bbp.vm.value.id(a0).to_u64()].proto = if bbp.vm.value.is_object(a1) { .Some(bbp.vm.value.id(a1)) } else { .None }
+                let sp_oid = bbp.vm.value.id(a0).to_u64()
+                h.objs[sp_oid].proto = if bbp.vm.value.is_object(a1) { .Some(bbp.vm.value.id(a1)) } else { .None }
+                h.objs[sp_oid].iter_idx = h.objs[sp_oid].iter_idx & 0xFFFFFFFF
                 h.invalidate_prop_ics()
             }
             a0
@@ -2162,7 +2257,13 @@ pub fn call_builtin(
             if bbp.vm.value.is_symbol(a1) {
                 return bbp.vm.value.boolean(h.get_prop_own_sym_idx(oid, bbp.vm.value.symbol_index(a1)).is_some())
             }
-            bbp.vm.value.boolean(h.get_prop_own_idx(oid, bbp.vm.eval_core.to_str_utf8(h, a1)).is_some())
+            let ks = bbp.vm.eval_core.to_str_utf8(h, a1)
+            if h.objs[oid].kind is .Closure {
+                if (h.objs[oid].cell_init && ks == "prototype") || (h.objs[oid].cell_immutable && ks == "name") {
+                    return bbp.vm.value.boolean(true)
+                }
+            }
+            bbp.vm.value.boolean(h.get_prop_own_idx(oid, ks).is_some())
         }
         B_OBJ_P_HAS_OWN => {
             if !bbp.vm.value.is_object(recv) { return bbp.vm.value.boolean(false) }
@@ -2170,7 +2271,13 @@ pub fn call_builtin(
             if bbp.vm.value.is_symbol(a0) {
                 return bbp.vm.value.boolean(h.get_prop_own_sym_idx(oid, bbp.vm.value.symbol_index(a0)).is_some())
             }
-            bbp.vm.value.boolean(h.get_prop_own_idx(oid, bbp.vm.eval_core.to_str_utf8(h, a0)).is_some())
+            let ks = bbp.vm.eval_core.to_str_utf8(h, a0)
+            if h.objs[oid].kind is .Closure {
+                if (h.objs[oid].cell_init && ks == "prototype") || (h.objs[oid].cell_immutable && ks == "name") {
+                    return bbp.vm.value.boolean(true)
+                }
+            }
+            bbp.vm.value.boolean(h.get_prop_own_idx(oid, ks).is_some())
         }
         B_OBJ_IS => bbp.vm.value.boolean(bbp.vm.eval_core.same_value(h, a0, a1))
         B_OBJ_P_TO_STRING => {
@@ -2312,8 +2419,24 @@ pub fn call_builtin(
         }
         B_ARR_P_SLICE => {
             if bbp.vm.value.is_object(recv) {
-                let rk = h.objs[bbp.vm.value.id(recv).to_u64()].kind
-                if !(rk is .Array) && !(rk is .Arguments) && !(rk is .JsSet) {
+                let roid = bbp.vm.value.id(recv).to_u64()
+                let rk = h.objs[roid].kind
+                if rk is .Array || rk is .Arguments {
+                    let len = h.objs[roid].elems.len().to_i64()
+                    let s = if bbp.vm.value.is_undefined(a0) { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a0), len) }
+                    let e = if bbp.vm.value.is_undefined(a1) { h.objs[roid].elems.len() } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), len) }
+                    let out_id = new_arr(mut h)
+                    let cnt = if e > s { e - s } else { 0 }
+                    h.objs[out_id.to_u64()].elems.reserve(cnt)
+                    let i = s
+                    while i < e {
+                        let ev = h.objs[roid].elems[i]
+                        h.objs[out_id.to_u64()].elems.push(ev)
+                        i += 1
+                    }
+                    return bbp.vm.value.object(out_id.to_i64())
+                }
+                if !(rk is .JsSet) {
                     let lk = h.intern_str("length")
                     let lv = h.get_prop_val(mut code, step_limit, recv, lk)
                     if h.threw || h.fault != .None { return bbp.vm.value.js_undefined() }
@@ -2385,8 +2508,22 @@ pub fn call_builtin(
         }
         B_ARR_P_JOIN => {
             let sep = if bbp.vm.value.is_undefined(a0) { "," } else { bbp.vm.eval_core.to_str_utf8(h, a0) }
-            let elems = arr_copy_elems(h, recv)
             let out = std.bytes.Bytes.new()
+            if bbp.vm.value.is_object(recv) {
+                let roid = bbp.vm.value.id(recv).to_u64()
+                if h.objs[roid].kind is .Array || h.objs[roid].kind is .Arguments {
+                    let elen = h.objs[roid].elems.len()
+                    for i in 0..elen {
+                        if i > 0 { out.push_str(sep) }
+                        let ev = h.objs[roid].elems[i]
+                        if !bbp.vm.value.is_undefined(ev) && !bbp.vm.value.is_null(ev) && !bbp.vm.value.is_hole(ev) {
+                            out.push_str(bbp.vm.eval_core.to_str_utf8(h, ev))
+                        }
+                    }
+                    return h.intern_str(out.to_str() ?? "")
+                }
+            }
+            let elems = arr_copy_elems(h, recv)
             for i in 0..elems.len() {
                 if i > 0 { out.push_str(sep) }
                 let ev = elems[i]
@@ -2398,6 +2535,20 @@ pub fn call_builtin(
         }
         B_ARR_P_TO_STRING => call_builtin(mut h, mut code, step_limit, B_ARR_P_JOIN, recv, [], false)
         B_ARR_P_INDEX_OF => {
+            if bbp.vm.value.is_object(recv) {
+                let roid = bbp.vm.value.id(recv).to_u64()
+                if h.objs[roid].kind is .Array || h.objs[roid].kind is .Arguments {
+                    let elen = h.objs[roid].elems.len()
+                    let from = if args.len() < 2 { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), elen.to_i64()) }
+                    for i in from..elen {
+                        let ev = h.objs[roid].elems[i]
+                        if !bbp.vm.value.is_hole(ev) && bbp.vm.eval_core.strict_eq(h, ev, a0) {
+                            return bbp.vm.value.number(i.to_f64())
+                        }
+                    }
+                    return bbp.vm.value.number(-1.0f64)
+                }
+            }
             let elems = arr_copy_elems(h, recv)
             let from = if args.len() < 2 { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), elems.len().to_i64()) }
             for i in from..elems.len() {
@@ -2408,6 +2559,26 @@ pub fn call_builtin(
             bbp.vm.value.number(-1.0f64)
         }
         B_ARR_P_LAST_INDEX_OF => {
+            if bbp.vm.value.is_object(recv) {
+                let roid = bbp.vm.value.id(recv).to_u64()
+                if h.objs[roid].kind is .Array || h.objs[roid].kind is .Arguments {
+                    let elen = h.objs[roid].elems.len()
+                    if elen == 0 { return bbp.vm.value.number(-1.0f64) }
+                    let i: i64 = elen.to_i64() - 1
+                    if args.len() >= 2 {
+                        let n = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a1)).to_i64()
+                        i = if n < 0 { elen.to_i64() + n } else if n < i { n } else { i }
+                    }
+                    while i >= 0 {
+                        let ev = h.objs[roid].elems[i.to_u64()]
+                        if !bbp.vm.value.is_hole(ev) && bbp.vm.eval_core.strict_eq(h, ev, a0) {
+                            return bbp.vm.value.number(i.to_f64())
+                        }
+                        i -= 1
+                    }
+                    return bbp.vm.value.number(-1.0f64)
+                }
+            }
             let elems = arr_copy_elems(h, recv)
             if elems.is_empty() { return bbp.vm.value.number(-1.0f64) }
             let i: i64 = elems.len().to_i64() - 1
@@ -2425,6 +2596,19 @@ pub fn call_builtin(
             bbp.vm.value.number(-1.0f64)
         }
         B_ARR_P_INCLUDES => {
+            if bbp.vm.value.is_object(recv) {
+                let roid = bbp.vm.value.id(recv).to_u64()
+                if h.objs[roid].kind is .Array || h.objs[roid].kind is .Arguments {
+                    let elen = h.objs[roid].elems.len()
+                    let from = if args.len() < 2 { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), elen.to_i64()) }
+                    for i in from..elen {
+                        let raw = h.objs[roid].elems[i]
+                        let ev = if bbp.vm.value.is_hole(raw) { bbp.vm.value.js_undefined() } else { raw }
+                        if bbp.vm.eval_core.same_value_zero(h, ev, a0) { return bbp.vm.value.boolean(true) }
+                    }
+                    return bbp.vm.value.boolean(false)
+                }
+            }
             let elems = arr_copy_elems(h, recv)
             let from = if args.len() < 2 { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), elems.len().to_i64()) }
             for i in from..elems.len() {
@@ -2844,6 +3028,18 @@ pub fn call_builtin(
         }
         B_STR_P_TO_STRING => bbp.vm.eval_core.to_str_val(mut h, recv)
         B_STR_P_SLICE => {
+            if bbp.vm.value.is_string(recv) {
+                let sid = bbp.vm.value.sid(recv).to_u64()
+                if sid < h.strings.len() {
+                    let e = h.strings[sid]
+                    let len = e.len.to_i64()
+                    let s = if bbp.vm.value.is_undefined(a0) { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a0), len) }
+                    let end = if bbp.vm.value.is_undefined(a1) { e.len } else { clamp_index(bbp.vm.eval_core.to_number(h, a1), len) }
+                    if s >= end { return h.intern_str("") }
+                    if end - s == 1 { return h.intern_ascii_unit(h.units[e.start + s]) }
+                    return h.intern_u16_range(e.start + s, end - s)
+                }
+            }
             let u = u16_slice_str(h, recv)
             let len = u.len().to_i64()
             let s = if bbp.vm.value.is_undefined(a0) { 0 } else { clamp_index(bbp.vm.eval_core.to_number(h, a0), len) }
@@ -2852,6 +3048,22 @@ pub fn call_builtin(
             h.intern_u16(u[s..e])
         }
         B_STR_P_SUBSTRING => {
+            if bbp.vm.value.is_string(recv) {
+                let sid = bbp.vm.value.sid(recv).to_u64()
+                if sid < h.strings.len() {
+                    let e = h.strings[sid]
+                    let len = e.len.to_i64()
+                    let raw_s = if bbp.vm.value.is_undefined(a0) { 0 } else { bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64() }
+                    let raw_e = if bbp.vm.value.is_undefined(a1) { len } else { bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a1)).to_i64() }
+                    let cs = if raw_s < 0 { 0 } else if raw_s > len { len } else { raw_s }
+                    let ce = if raw_e < 0 { 0 } else if raw_e > len { len } else { raw_e }
+                    let lo = (if cs < ce { cs } else { ce }).to_u64()
+                    let hi = (if cs < ce { ce } else { cs }).to_u64()
+                    if lo >= hi { return h.intern_str("") }
+                    if hi - lo == 1 { return h.intern_ascii_unit(h.units[e.start + lo]) }
+                    return h.intern_u16_range(e.start + lo, hi - lo)
+                }
+            }
             let u = u16_slice_str(h, recv)
             let len = u.len().to_i64()
             let raw_s = if bbp.vm.value.is_undefined(a0) { 0 } else { bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64() }
@@ -2863,17 +3075,34 @@ pub fn call_builtin(
             h.intern_u16(u[lo..hi])
         }
         B_STR_P_CHAR_CODE_AT => {
+            if bbp.vm.value.is_string(recv) {
+                let sid = bbp.vm.value.sid(recv).to_u64()
+                if sid < h.strings.len() {
+                    let e = h.strings[sid]
+                    let i = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
+                    if i < 0 || i.to_u64() >= e.len { return bbp.vm.value.number(std.f64.NAN) }
+                    return bbp.vm.value.number(h.units[e.start + i.to_u64()].to_f64())
+                }
+            }
             let u = u16_slice_str(h, recv)
             let i = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
             if i < 0 || i.to_u64() >= u.len() { return bbp.vm.value.number(std.f64.NAN) }
             bbp.vm.value.number(u[i.to_u64()].to_f64())
         }
         B_STR_P_CHAR_AT => {
+            if bbp.vm.value.is_string(recv) {
+                let sid = bbp.vm.value.sid(recv).to_u64()
+                if sid < h.strings.len() {
+                    let e = h.strings[sid]
+                    let i = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
+                    if i < 0 || i.to_u64() >= e.len { return h.intern_str("") }
+                    return h.intern_ascii_unit(h.units[e.start + i.to_u64()])
+                }
+            }
             let u = u16_slice_str(h, recv)
             let i = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a0)).to_i64()
             if i < 0 || i.to_u64() >= u.len() { return h.intern_str("") }
-            let ch: [u16] = [u[i.to_u64()]]
-            h.intern_u16(ch)
+            h.intern_ascii_unit(u[i.to_u64()])
         }
         B_STR_P_CODE_POINT_AT => {
             let u = u16_slice_str(h, recv)
@@ -2890,13 +3119,35 @@ pub fn call_builtin(
             bbp.vm.value.number(c.to_f64())
         }
         B_STR_P_INDEX_OF => {
-            let hay = u16_slice_str(h, recv)
-            let needle = u16_slice_str(h, a0)
             let from_raw = if args.len() < 2 { 0 } else { bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a1)).to_i64() }
             let from = if from_raw < 0 { 0 } else { from_raw.to_u64() }
+            if bbp.vm.value.is_string(recv) && bbp.vm.value.is_string(a0) {
+                let s1 = bbp.vm.value.sid(recv).to_u64()
+                let s2 = bbp.vm.value.sid(a0).to_u64()
+                if s1 < h.strings.len() && s2 < h.strings.len() {
+                    let e1 = h.strings[s1]
+                    let e2 = h.strings[s2]
+                    return bbp.vm.value.number(find_u16_sub(h.units[e1.start..(e1.start + e1.len)], h.units[e2.start..(e2.start + e2.len)], from).to_f64())
+                }
+            }
+            let hay = u16_slice_str(h, recv)
+            let needle = u16_slice_str(h, a0)
             bbp.vm.value.number(find_u16_sub(hay, needle, from).to_f64())
         }
         B_STR_P_LAST_INDEX_OF => {
+            if bbp.vm.value.is_string(recv) && bbp.vm.value.is_string(a0) {
+                let s1 = bbp.vm.value.sid(recv).to_u64()
+                let s2 = bbp.vm.value.sid(a0).to_u64()
+                if s1 < h.strings.len() && s2 < h.strings.len() {
+                    let e1 = h.strings[s1]
+                    let e2 = h.strings[s2]
+                    let mp = if args.len() < 2 || bbp.vm.value.is_undefined(a1) { e1.len } else {
+                        let raw = bbp.vm.eval_core.to_number(h, a1)
+                        if raw.is_nan() { e1.len } else if raw < 0.0f64 { 0 } else { raw.to_u64() }
+                    }
+                    return bbp.vm.value.number(rfind_u16_sub(h.units[e1.start..(e1.start + e1.len)], h.units[e2.start..(e2.start + e2.len)], mp).to_f64())
+                }
+            }
             let hay = u16_slice_str(h, recv)
             let needle = u16_slice_str(h, a0)
             let mp = if args.len() < 2 || bbp.vm.value.is_undefined(a1) { hay.len() } else {
@@ -2906,17 +3157,48 @@ pub fn call_builtin(
             bbp.vm.value.number(rfind_u16_sub(hay, needle, mp).to_f64())
         }
         B_STR_P_STARTS_WITH => {
-            let hay = u16_slice_str(h, recv)
-            let needle = u16_slice_str(h, a0)
             let pos = if args.len() < 2 { 0 } else {
                 let p = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a1)).to_i64()
                 if p < 0 { 0 } else { p.to_u64() }
             }
+            if bbp.vm.value.is_string(recv) && bbp.vm.value.is_string(a0) {
+                let s1 = bbp.vm.value.sid(recv).to_u64()
+                let s2 = bbp.vm.value.sid(a0).to_u64()
+                if s1 < h.strings.len() && s2 < h.strings.len() {
+                    let e1 = h.strings[s1]
+                    let e2 = h.strings[s2]
+                    if pos + e2.len > e1.len { return bbp.vm.value.boolean(false) }
+                    for j in 0..e2.len {
+                        if h.units[e1.start + pos + j] != h.units[e2.start + j] { return bbp.vm.value.boolean(false) }
+                    }
+                    return bbp.vm.value.boolean(true)
+                }
+            }
+            let hay = u16_slice_str(h, recv)
+            let needle = u16_slice_str(h, a0)
             if pos + needle.len() > hay.len() { return bbp.vm.value.boolean(false) }
             for j in 0..needle.len() { if hay[pos + j] != needle[j] { return bbp.vm.value.boolean(false) } }
             bbp.vm.value.boolean(true)
         }
         B_STR_P_ENDS_WITH => {
+            if bbp.vm.value.is_string(recv) && bbp.vm.value.is_string(a0) {
+                let s1 = bbp.vm.value.sid(recv).to_u64()
+                let s2 = bbp.vm.value.sid(a0).to_u64()
+                if s1 < h.strings.len() && s2 < h.strings.len() {
+                    let e1 = h.strings[s1]
+                    let e2 = h.strings[s2]
+                    let end_pos = if args.len() < 2 || bbp.vm.value.is_undefined(a1) { e1.len } else {
+                        let p = bbp.rt.math.trunc_f64(bbp.vm.eval_core.to_number(h, a1)).to_i64()
+                        if p < 0 { 0 } else if p.to_u64() > e1.len { e1.len } else { p.to_u64() }
+                    }
+                    if e2.len > end_pos { return bbp.vm.value.boolean(false) }
+                    let start = end_pos - e2.len
+                    for j in 0..e2.len {
+                        if h.units[e1.start + start + j] != h.units[e2.start + j] { return bbp.vm.value.boolean(false) }
+                    }
+                    return bbp.vm.value.boolean(true)
+                }
+            }
             let hay = u16_slice_str(h, recv)
             let needle = u16_slice_str(h, a0)
             let end_pos = if args.len() < 2 || bbp.vm.value.is_undefined(a1) { hay.len() } else {
@@ -2929,6 +3211,15 @@ pub fn call_builtin(
             bbp.vm.value.boolean(true)
         }
         B_STR_P_INCLUDES => {
+            if bbp.vm.value.is_string(recv) && bbp.vm.value.is_string(a0) {
+                let s1 = bbp.vm.value.sid(recv).to_u64()
+                let s2 = bbp.vm.value.sid(a0).to_u64()
+                if s1 < h.strings.len() && s2 < h.strings.len() {
+                    let e1 = h.strings[s1]
+                    let e2 = h.strings[s2]
+                    return bbp.vm.value.boolean(find_u16_sub(h.units[e1.start..(e1.start + e1.len)], h.units[e2.start..(e2.start + e2.len)], 0) >= 0)
+                }
+            }
             let hay = u16_slice_str(h, recv)
             let needle = u16_slice_str(h, a0)
             bbp.vm.value.boolean(find_u16_sub(hay, needle, 0) >= 0)
@@ -2954,12 +3245,16 @@ pub fn call_builtin(
                 let pat = h.regexps[rid].pattern.clone()
                 let unicode = h.regexps[rid].unicode
                 let split_flags = strip_gy_flags(h.regexps[rid].flags)
-                let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, split_flags) else {
+                let .Some(ck) = get_or_compile_regexp(mut h, pat, split_flags) else {
                     return bbp.vm.value.js_undefined()
                 }
                 if hay.is_empty() {
                     let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
-                    if bbp.vm.regexp_match.search_u16(mut m, ops, p, hay, 0) != bbp.vm.regexp_match.MATCH_MATCHED {
+                    let st_empty = match h.re_cache.get_view(ck) {
+                        .Some(cre) => bbp.vm.regexp_match.search_u16(mut m, cre.ops.view_of(), cre.pat, hay, 0)
+                        .None => return bbp.vm.value.js_undefined()
+                    }
+                    if st_empty != bbp.vm.regexp_match.MATCH_MATCHED {
                         let empty_sv = h.intern_str("")
                         h.objs[out_id.to_u64()].elems.push(empty_sv)
                     }
@@ -2969,7 +3264,11 @@ pub fn call_builtin(
                 let q: u64 = 0
                 while q < hay.len() {
                     let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
-                    if bbp.vm.regexp_match.search_u16(mut m, ops, p, hay, q.to_i64()) != bbp.vm.regexp_match.MATCH_MATCHED {
+                    let st = match h.re_cache.get_view(ck) {
+                        .Some(cre) => bbp.vm.regexp_match.search_u16(mut m, cre.ops.view_of(), cre.pat, hay, q.to_i64())
+                        .None => break
+                    }
+                    if st != bbp.vm.regexp_match.MATCH_MATCHED {
                         break
                     }
                     let m_start = m.caps[0].to_u64()
@@ -3047,6 +3346,18 @@ pub fn call_builtin(
             bbp.vm.value.object(out_id.to_i64())
         }
         B_STR_P_TRIM => {
+            if bbp.vm.value.is_string(recv) {
+                let sid = bbp.vm.value.sid(recv).to_u64()
+                if sid < h.strings.len() {
+                    let e = h.strings[sid]
+                    let s: u64 = 0
+                    let end = e.len
+                    while s < end && bbp.vm.date_strings.str_white_space(h.units[e.start + s]) { s += 1 }
+                    while end > s && bbp.vm.date_strings.str_white_space(h.units[e.start + end - 1]) { end -= 1 }
+                    if s == 0 && end == e.len { return recv }
+                    return h.intern_u16_range(e.start + s, end - s)
+                }
+            }
             let u = u16_slice_str(h, recv)
             let s: u64 = 0
             let e = u.len()
@@ -3055,12 +3366,32 @@ pub fn call_builtin(
             h.intern_u16(u[s..e])
         }
         B_STR_P_TRIM_START => {
+            if bbp.vm.value.is_string(recv) {
+                let sid = bbp.vm.value.sid(recv).to_u64()
+                if sid < h.strings.len() {
+                    let e = h.strings[sid]
+                    let s: u64 = 0
+                    while s < e.len && bbp.vm.date_strings.str_white_space(h.units[e.start + s]) { s += 1 }
+                    if s == 0 { return recv }
+                    return h.intern_u16_range(e.start + s, e.len - s)
+                }
+            }
             let u = u16_slice_str(h, recv)
             let s: u64 = 0
             while s < u.len() && bbp.vm.date_strings.str_white_space(u[s]) { s += 1 }
             h.intern_u16(u[s..u.len()])
         }
         B_STR_P_TRIM_END => {
+            if bbp.vm.value.is_string(recv) {
+                let sid = bbp.vm.value.sid(recv).to_u64()
+                if sid < h.strings.len() {
+                    let e = h.strings[sid]
+                    let end = e.len
+                    while end > 0 && bbp.vm.date_strings.str_white_space(h.units[e.start + end - 1]) { end -= 1 }
+                    if end == e.len { return recv }
+                    return h.intern_u16_range(e.start, end)
+                }
+            }
             let u = u16_slice_str(h, recv)
             let e = u.len()
             while e > 0 && bbp.vm.date_strings.str_white_space(u[e - 1]) { e -= 1 }
@@ -3117,12 +3448,12 @@ pub fn call_builtin(
                 if is_global { h.regexps[rid].last_index = 0 }
                 let pat = h.regexps[rid].pattern.clone()
                 let fl = h.regexps[rid].flags.clone()
-                let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, fl) else {
+                let .Some(ck) = get_or_compile_regexp(mut h, pat, fl) else {
                     return bbp.vm.value.js_undefined()
                 }
                 let prev: u64 = 0
                 loop {
-                    let m = re_exec_compiled_u16(mut h, re_oid, p, ops, hay_val, hay, true)
+                    let m = re_exec_cached(mut h, re_oid, ck, hay_val, true)
                     if h.threw { return bbp.vm.value.js_undefined() }
                     if bbp.vm.value.is_null(m) { break }
                     let m_idx = bbp.vm.eval_core.to_number(h, h.get_prop(m, "index")).to_i64().to_u64()
@@ -3219,13 +3550,13 @@ pub fn call_builtin(
             let hay = h.str_u16_vec(sv)
             let pat = h.regexps[rid].pattern.clone()
             let fl = h.regexps[rid].flags.clone()
-            let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, fl) else {
+            let .Some(ck) = get_or_compile_regexp(mut h, pat, fl) else {
                 return bbp.vm.value.js_undefined()
             }
             h.regexps[rid].last_index = 0
             let out_id = new_arr(mut h)
             loop {
-                let m = re_exec_compiled_u16(mut h, re_oid, p, ops, sv, hay, true)
+                let m = re_exec_cached(mut h, re_oid, ck, sv, true)
                 if h.threw { return bbp.vm.value.js_undefined() }
                 if bbp.vm.value.is_null(m) { break }
                 let m_oid = bbp.vm.value.id(m).to_u64()
@@ -3262,12 +3593,16 @@ pub fn call_builtin(
             let rid = h.objs[re_oid].func_id.to_u64()
             let pat = h.regexps[rid].pattern.clone()
             let search_flags = strip_gy_flags(h.regexps[rid].flags)
-            let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, search_flags) else {
+            let .Some(ck) = get_or_compile_regexp(mut h, pat, search_flags) else {
                 return bbp.vm.value.js_undefined()
             }
             let hay = u16_slice_str(h, recv)
             let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
-            if bbp.vm.regexp_match.search_u16(mut m, ops, p, hay, 0) != bbp.vm.regexp_match.MATCH_MATCHED {
+            let st = match h.re_cache.get_view(ck) {
+                .Some(cre) => bbp.vm.regexp_match.search_u16(mut m, cre.ops.view_of(), cre.pat, hay, 0)
+                .None => return bbp.vm.value.number(-1.0f64)
+            }
+            if st != bbp.vm.regexp_match.MATCH_MATCHED {
                 return bbp.vm.value.number(-1.0f64)
             }
             bbp.vm.value.number(m.caps[0].to_f64())
@@ -3493,6 +3828,12 @@ pub fn call_builtin(
             }
         }
         B_FN_P_BIND => {
+            if bbp.vm.value.is_object(recv) {
+                let tid = bbp.vm.value.id(recv).to_u64()
+                if tid < h.objs.len() && (h.objs[tid].kind is .Closure) {
+                    h.ensure_closure_name(code, tid)
+                }
+            }
             let bargs: Vec<bbp.vm.value.Value> = []
             for i in 1..args.len() { bargs.push(args[i]) }
             let bidx = h.bound_fns.len().to_u32()
