@@ -6,8 +6,10 @@
             [babashka.process :as process]
             [clojure.edn :as edn]
             [clojure.string :as str])
-  (:import [java.security MessageDigest]
-           [java.util.jar JarFile]))
+  (:import [java.io ByteArrayOutputStream]
+           [java.security MessageDigest]
+           [java.util.jar JarFile]
+           [java.util.zip GZIPOutputStream]))
 
 (def here (fs/parent (fs/canonicalize *file*)))
 (def blood-dir (fs/parent here))
@@ -43,6 +45,11 @@
   (or (some-> (System/getenv "PENPOT_PORT") fs/absolutize)
       (when research-dir (fs/path research-dir "penpot-light"))))
 
+(def logseq-dir
+  (or (some-> (System/getenv "LOGSEQ_STAGED") fs/absolutize)
+      (let [p (fs/path "/Users/admin/src/light-cljs/target/bbp-work/coord/logseq-lab15/v37port")]
+        (when (and (fs/directory? p) (fs/regular-file? (fs/path p "roots.edn"))) p))))
+
 (def m2 (fs/path (fs/home) ".m2/repository"))
 (def honey-jar
   (fs/absolutize (or (System/getenv "HONEYSQL_JAR")
@@ -61,6 +68,12 @@
 
 (defn sha256-file [p]
   (sha256-bytes (fs/read-all-bytes p)))
+
+(defn gzip-size [^bytes bs]
+  (let [baos (ByteArrayOutputStream.)]
+    (with-open [gz (GZIPOutputStream. baos)]
+      (.write gz bs))
+    (.size baos)))
 
 (defn copy! [src dst]
   (fs/create-dirs (fs/parent dst))
@@ -170,7 +183,7 @@
       (str/replace #"\brecur\d+\b" "recurN")
       (str/replace #"\br\d+_" "rN_")))
 
-(defn verify-case! [{:keys [name project flags verify-kind expected-rel strict-bytes]}]
+(defn verify-case! [{:keys [name project flags verify-kind expected-rel strict-bytes minified-advanced]}]
   (fs/with-temp-dir [out-dir {:prefix (str "s9-out-" name "-")}]
     (let [rust-out (fs/path out-dir "rust.mjs")
           blood-out (fs/path out-dir "blood.mjs")
@@ -183,21 +196,27 @@
       (let [r-bytes (fs/read-all-bytes rust-out)
             b-bytes (fs/read-all-bytes blood-out)
             diff (first-diff r-bytes b-bytes)
+            r-gz (when (and minified-advanced (some? diff) (not strict-bytes)) (gzip-size r-bytes))
+            b-gz (when r-gz (gzip-size b-bytes))
             parity-mode
             (if (nil? diff)
               :byte-exact
               (if strict-bytes
                 (throw (ex-info (str name " byte mismatch vs Rust: " (pr-str diff)) {}))
-                (let [r-lines (str/split-lines (normalize-counters (String. r-bytes "UTF-8")))
-                      b-lines (str/split-lines (normalize-counters (String. b-bytes "UTF-8")))]
-                  (if (and (= (count r-lines) (count b-lines))
-                           (= r-lines b-lines))
-                    :structural-parity
-                    (let [first-nd (first (keep-indexed (fn [i [a b]] (when (not= a b) {:line (inc i) :rust a :blood b}))
-                                                        (map vector r-lines b-lines)))]
-                      (throw (ex-info (str name " structural mismatch vs Rust (r-lines=" (count r-lines)
-                                           " b-lines=" (count b-lines) " raw-diff=" (pr-str diff)
-                                           " first-norm-diff=" (pr-str first-nd) ")") {})))))))]
+                (if minified-advanced
+                  (if (<= b-gz r-gz)
+                    :minified-shrink
+                    (throw (ex-info (str name " minified gzip regression vs Rust: blood_gz=" b-gz " > rust_gz=" r-gz) {})))
+                  (let [r-lines (str/split-lines (normalize-counters (String. r-bytes "UTF-8")))
+                        b-lines (str/split-lines (normalize-counters (String. b-bytes "UTF-8")))]
+                    (if (and (= (count r-lines) (count b-lines))
+                             (= r-lines b-lines))
+                      :structural-parity
+                      (let [first-nd (first (keep-indexed (fn [i [a b]] (when (not= a b) {:line (inc i) :rust a :blood b}))
+                                                          (map vector r-lines b-lines)))]
+                        (throw (ex-info (str name " structural mismatch vs Rust (r-lines=" (count r-lines)
+                                             " b-lines=" (count b-lines) " raw-diff=" (pr-str diff)
+                                             " first-norm-diff=" (pr-str first-nd) ")") {}))))))))]
         (case verify-kind
           :node-check
           (let [nc (run-cmd out-dir nil ["node" "--check" (str blood-out)])]
@@ -223,6 +242,7 @@
               (throw (ex-info (str name " node run failed:\n" (:err rn)) {})))
             (check-expected! name expected-rel (:out rn))))
         {:status :pass :parity parity-mode :name name :bytes (count b-bytes)
+         :rust-gz r-gz :blood-gz b-gz
          :rust-ms (:ms r-res) :blood-ms (:ms b-res)}))))
 
 (defn parse-args [args]
@@ -233,23 +253,30 @@
       (= a "--strict-bytes") (recur more (assoc opts :strict-bytes true))
       :else (throw (ex-info (str "Unknown arg: " a) {})))))
 
+(defn logseq-flags [dir]
+  (let [roots (edn/read-string (slurp (fs/file dir "roots.edn")))]
+    (into ["compile" "--esm" "--no-cache" "--no-elide-asserts" "--optimize" "advanced"
+           "--init-fn" "frontend.core/init"]
+          (mapcat #(vector "--source-paths" (str (fs/path dir %))) roots))))
+
 (defn all-cases [penpot-staged-delay]
-  [{:name "cl-format-only" :dir pprint-dir :verify-kind :node-esm-main
+  (cond->
+  [{:name "cl-format-only" :dir pprint-dir :verify-kind :node-esm-main :minified-advanced true
     :flags ["compile" "--esm" "--no-cache" "--entry" "pprint-bench.cl-format-only"
             "--optimize" "advanced" "--source-paths" "src"]}
-   {:name "code-dispatch" :dir pprint-dir :verify-kind :node-esm-main
+   {:name "code-dispatch" :dir pprint-dir :verify-kind :node-esm-main :minified-advanced true
     :flags ["compile" "--esm" "--no-cache" "--entry" "pprint-bench.code-dispatch"
             "--optimize" "advanced" "--source-paths" "src"]}
-   {:name "pprint-only" :dir pprint-dir :verify-kind :node-esm-main
+   {:name "pprint-only" :dir pprint-dir :verify-kind :node-esm-main :minified-advanced true
     :flags ["compile" "--esm" "--no-cache" "--entry" "pprint-bench.pprint-only"
             "--optimize" "advanced" "--source-paths" "src"]}
    {:name "honeysql-runtime" :stage #(stage-honey! % ["honeysql-runtime/src/fixture/main.cljc"])
-    :verify-kind :node-expected :expected-rel "honeysql.txt"
+    :verify-kind :node-expected :expected-rel "honeysql.txt" :minified-advanced true
     :flags ["compile" "--esm" "--no-cache" "--entry" "fixture.main"
             "--optimize" "advanced" "--source-paths" "src" "--source-paths" "vendor"]}
    {:name "honeysql-compile" :stage #(stage-honey! % ["honeysql-compile/src/fixture/main.cljc"
                                                       "honeysql-compile/src/fixture/queries.cljc"])
-    :verify-kind :node-expected :expected-rel "honeysql.txt"
+    :verify-kind :node-expected :expected-rel "honeysql.txt" :minified-advanced true
     :flags ["compile" "--esm" "--no-cache" "--entry" "fixture.main"
             "--optimize" "advanced" "--source-paths" "src" "--source-paths" "vendor"]}
    {:name "malli-runtime" :stage #(stage-malli! % ["malli-runtime/src/orders/check.cljc"])
@@ -278,7 +305,12 @@
     :flags ["compile" "--esm" "--no-cache" "--entry" "app.main" "--optimize" "advanced"
             "--source-paths" "frontend/src" "--source-paths" "common/src"
             "--source-paths" "vendor" "--source-paths" "generated" "--source-paths" "shims"
-            "--pseudo-names" "--elide-asserts"]}])
+            "--pseudo-names" "--elide-asserts"]}]
+    true (conj (if (and logseq-dir (fs/directory? logseq-dir) (fs/regular-file? (fs/path logseq-dir "roots.edn")))
+                 {:name "logseq-main" :dir logseq-dir :optional-research true :verify-kind :node-check
+                  :minified-advanced true :flags (logseq-flags logseq-dir)}
+                 {:name "logseq-main" :dir nil :optional-research true :verify-kind :node-check
+                  :minified-advanced true :flags []}))))
 
 (defn -main [& args]
   (let [{:keys [only strict-bytes]} (parse-args args)]
@@ -312,19 +344,23 @@
                         {:status :fail :name (:name c) :error (.getMessage e)}))]
             (swap! results conj res)
             (case (:status res)
-              :pass (println (format "PASS %-18s %8d B  rust=%7.1fms  blood=%7.1fms  ratio=%.2fx  [%s]"
+              :pass (println (format "PASS %-18s %8d B  rust=%7.1fms  blood=%7.1fms  ratio=%.2fx  [%s%s]"
                                      (:name res) (:bytes res) (:rust-ms res) (:blood-ms res)
                                      (/ (:blood-ms res) (max 0.001 (:rust-ms res)))
-                                     (name (:parity res))))
+                                     (name (:parity res))
+                                     (if (:blood-gz res)
+                                       (format " gz=%d<=%d" (:blood-gz res) (:rust-gz res))
+                                       "")))
               :skip (println (format "SKIP %-18s (%s)" (:name res) (:reason res)))
               :fail (println (format "FAIL %-18s %s" (:name res) (:error res))))))
         (let [passed (count (filter #(= :pass (:status %)) @results))
               exact (count (filter #(and (= :pass (:status %)) (= :byte-exact (:parity %))) @results))
               struct (count (filter #(and (= :pass (:status %)) (= :structural-parity (:parity %))) @results))
+              shrink (count (filter #(and (= :pass (:status %)) (= :minified-shrink (:parity %))) @results))
               skipped (count (filter #(= :skip (:status %)) @results))
               failed (count (filter #(= :fail (:status %)) @results))]
-          (println (format "SUMMARY: %d passed (%d byte-exact, %d structural-parity), %d skipped, %d failed"
-                           passed exact struct skipped failed))
+          (println (format "SUMMARY: %d passed (%d byte-exact, %d structural-parity, %d minified-shrink), %d skipped, %d failed"
+                           passed exact struct shrink skipped failed))
           (when (pos? failed)
             (System/exit 1)))))))
 

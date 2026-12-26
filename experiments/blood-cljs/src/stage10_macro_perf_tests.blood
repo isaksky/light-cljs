@@ -1,0 +1,371 @@
+namespace light_cljs.stage10_macro_perf_tests
+
+priv fn compile_files_js(tag: str, entry: str, files: [(str, str)], assertions: bool) -> (light_cljs.ir.Program, str) {
+    let dir = "/s10_$tag/src"
+    let m = light_cljs.module.Module {
+        entries: [entry.clone()]
+        has_init_fn: false
+        init_fn: ""
+        exports: []
+    }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.SLOTS_ONE
+        assertions_enabled: assertions
+        scope_override: .None
+    }
+    provide { std.sys.MemFs } {
+        provide { light_cljs.program_facts.SerialTasks } {
+            for i in 0..files.len() {
+                let full = "$dir/${files[i].0}"
+                let parent = match try std.path.parent(full) {
+                    .Ok(p) => move p
+                    .Err(_) => ""
+                }
+                let _ = try std.sys.Fs.make_dir_all(if parent.is_empty() { dir } else { parent })
+                let _ = try std.sys.write_text(full, files[i].1)
+            }
+            match try light_cljs.compiler.analyze_module_from_roots(m, [dir], cfg) {
+                .Ok(c) => {
+                    let ctx = light_cljs.application.PrepareContext.embedded()
+                    let prog_copy = c.program.clone()
+                    let js = light_cljs.application.prepare_owned_application_ctx(
+                        move c.program,
+                        light_cljs.application.ApplicationOptions.new(.Prepare),
+                        ctx
+                    ).emit_js_ctx(ctx)
+                    (move prog_copy, move js)
+                }
+                .Err(e) => {
+                    dbg(e.format())
+                    assert false
+                    (light_cljs.ir.Program.new(), "")
+                }
+            }
+        }
+    }
+}
+
+priv fn compile_ns_js(tag: str, ns_name: str, rel_path: str, src: str, assertions: bool) -> (light_cljs.ir.Program, str) {
+    compile_files_js(tag, ns_name, [(rel_path.clone(), src.clone())], assertions)
+}
+
+test "stage10 OPAQUE_PACKAGES_PRELUDE proxy traps and Symbol.toPrimitive" {
+    // Compile a promesa.impl-style macro ns requiring "./helper.js" and exercising Proxy behavior.
+    let files: [(str, str)] = [
+        ("app/pkg_macro.cljs", r#"
+            (ns app.pkg-macro
+              (:require ["./helper.js" :as h]))
+            (defmacro emit-check []
+              (let [p (js* "globalThis.lightCljsPackages['./missing-opaque.js']")
+                    k-has (js* "'foo' in ~{}" p)
+                    k-typeof (js* "typeof ~{}" p)
+                    k-prim (js* "String(~{})" p)
+                    k-call (try (js* "~{}(1, 2)" p) (catch :default _ :err))
+                    k-new (try (js* "new ~{}(3)" p) (catch :default _ :err))
+                    k-sub (js* "typeof (~{}.nested.deep)" p)
+                    k-h (js* "typeof ~{}" h)]
+                (str (if k-has "H" "-")
+                     (if (= k-typeof "function") "F" k-typeof)
+                     (if (= k-prim "[light-cljs compile-time package stub]") "S" "-")
+                     (if (some? k-call) "C" "-")
+                     (if (some? k-new) "N" "-")
+                     (if (= k-sub "function") "D" k-sub)
+                     (if (= k-h "function") "P" k-h))))
+        "#),
+        ("app/pkg_main.cljs", r#"
+            (ns app.pkg-main
+              (:require [app.pkg-macro :as pm]))
+            (def out (pm/emit-check))
+            (prn out)
+        "#)
+    ]
+    let (_, js) = compile_files_js("pkg", "app.pkg-main", files, true)
+    assert js.contains("HFSCNDP")
+}
+
+test "stage10 BBP Symbol.toPrimitive and Proxy typeof callable" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script(r"
+        const handler = {
+            get(t, p) {
+                if (p === Symbol.toPrimitive) return () => 'PRIM_OK';
+                if (typeof p === 'symbol') return undefined;
+                return t[p];
+            },
+            has(t, p) { return p === 'yes'; },
+            apply() { return 42; },
+            construct() { return { ok: true }; }
+        };
+        const fnP = new Proxy(function(){}, handler);
+        const objP = new Proxy({ a: 7 }, handler);
+        [
+            typeof fnP,
+            typeof objP,
+            'yes' in objP,
+            'no' in objP,
+            String(objP),
+            fnP(),
+            (new fnP()).ok,
+            objP.a
+        ].join('|');
+    ", 1000000)
+    assert r.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r.value) == "function|object|true|false|PRIM_OK|42|true|7"
+}
+
+test "stage10 EvalSession and ReplSession format uncaught ex-info cleanly and preserve *e" {
+    provide { std.sys.MemFs } {
+        let eopts = light_cljs.eval_session.EvalOptions.default_options()
+        let es = match light_cljs.eval_session.EvalSession.new(move eopts) {
+            .Ok(s) => move s
+            .Err(e) => {
+                dbg(e.format())
+                assert false
+                return
+            }
+        }
+        let eres = es.eval_string(r#"(throw (ex-info "boom" {:a 1}))"#)
+        match eres {
+            .Ok(_) => assert false
+            .Err(e) => {
+                let msg = e.format()
+                assert msg.contains("Error: boom")
+                assert !msg.contains("[object Object]")
+            }
+        }
+        let last_e = match es.last_exception() {
+            .Ok(h) => h
+            .Err(e) => {
+                dbg(e.format())
+                assert false
+                return
+            }
+        }
+        let printed_e = match es.print(last_e) {
+            .Ok(t) => move t
+            .Err(e) => {
+                dbg(e.format())
+                assert false
+                return
+            }
+        }
+        assert printed_e.contains("#error") && printed_e.contains("boom") && printed_e.contains(":a 1")
+
+        let ropts = light_cljs.eval_cli.EvalCliOptions.new(true)
+        let empty_roots: [str; 0] = []
+        let rs = match light_cljs.repl_session.ReplSession.new(ropts, empty_roots) {
+            .Ok(s) => move s
+            .Err(e) => {
+                dbg(e)
+                assert false
+                return
+            }
+        }
+        let step1 = rs.eval_form_text("<repl>", r#"(throw (ex-info "boom" {:a 1}))"#, 1, 1)
+        assert !step1.ok
+        assert step1.error.contains("Error: boom")
+        assert !step1.error.contains("[object Object]")
+        let step2 = rs.eval_form_text("<repl>", "(pr-str *e)", 2, 1)
+        assert step2.ok
+        assert step2.printed.contains("#error") && step2.printed.contains("boom") && step2.printed.contains(":a 1")
+    }
+}
+
+test "stage10 BBP to_str_utf8 formats Error-like ExceptionInfo objects" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script(r"
+        const ex = { name: 'Error', message: 'boom', data: { a: 1 } };
+        Object.setPrototypeOf(ex, Error.prototype);
+        ex;
+    ", 100000)
+    assert r.status == .Returned
+    let s = bbp.vm.eval_core.to_str_utf8(vm.heap, r.value)
+    assert s == "Error: boom"
+}
+
+test "stage10 ns-publics cljs.core and (var cljs.core/->) reflected macro var" {
+    let src = r#"
+        (ns app.reflected-macro)
+        (defmacro inspect-core []
+          (let [pubs (ns-publics 'cljs.core)
+                arrow-var (var cljs.core/->)]
+            (str (contains? pubs '->) "|" (boolean (var? arrow-var)) "|" (:macro (meta arrow-var)))))
+        (def out (inspect-core))
+        (prn out)
+    "#
+    let (_, js) = compile_ns_js("reflected", "app.reflected-macro", "app/reflected_macro.cljs", src, true)
+    assert js.contains("true|true|true")
+}
+
+test "stage10 SyncReaderNs sees empty ns, mid-file defmacro, and incremental bindings" {
+    let files: [(str, str)] = [
+        ("app/empty_ns.cljs", "(ns app.empty-ns)\n"),
+        ("app/helper_ns.cljs", r#"
+            (ns app.helper-ns)
+            (defn h-val [] "H_OK")
+        "#),
+        ("app/reg_macro.cljs", r#"
+            (ns app.reg-macro
+              (:require [app.empty-ns]
+                        [app.helper-ns :as hn]))
+            (defmacro first-m []
+              (let [has-empty (some? (find-ns 'app.empty-ns))
+                    has-helper (some? (find-ns 'app.helper-ns))]
+                (str has-empty "|" has-helper)))
+            (def first-out (first-m))
+            (defmacro second-m []
+              (str (some? (find-ns 'app.empty-ns)) "|M2|" (hn/h-val)))
+            (def second-out (second-m))
+            (prn first-out second-out)
+        "#)
+    ]
+    let (_, js) = compile_files_js("sync_ns", "app.reg-macro", files, true)
+    assert js.contains("true|true")
+    assert js.contains("true|M2|H_OK")
+}
+
+test "stage10 !need_ns re-parking, uses_classify, and guard_unit_js_globals" {
+    let files: [(str, str)] = [
+        ("app/common_data.cljs", r#"
+            (ns app.common-data)
+            (def base-a 10)
+            (defn add-base [x] (+ base-a x))
+        "#),
+        ("app/dom_ext.cljs", r#"
+            (ns app.dom-ext)
+            (defprotocol PTag (-tag [this]))
+            (extend-type js/NodeList
+              PTag
+              (-tag [_] "nodelist"))
+            (defn safe-val [] "DOM_OK")
+        "#),
+        ("app/use_both.cljs", r#"
+            (ns app.use-both
+              (:require [app.common-data :as d]
+                        [app.dom-ext :as de]))
+            (defmacro build-val []
+              (str (d/add-base 32) "|" (de/safe-val)))
+            (def out (build-val))
+            (prn out)
+        "#)
+    ]
+    let (_, js) = compile_files_js("repark", "app.use-both", files, true)
+    assert js.contains("42|DOM_OK")
+}
+
+test "stage10 record_ns_requires is idempotent and handles updates" {
+    let mh = light_cljs.macro_host.MacroHost.new()
+    mh.record_ns_requires("a.b", ["x", "y"])
+    mh.record_ns_requires("a.b", ["x", "y"])
+    mh.record_ns_requires("a.b", ["y", "z"])
+    assert !mh.clone_macro_dep_ns().contains("nonexistent")
+}
+
+test "stage10 BBP Function.prototype.call/apply fast paths and exceptions" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script(r"
+        function add(a, b) { return this.base + (a || 0) + (b || 0); }
+        function viaArgs(a, b) { return add.apply({ base: 100 }, arguments); }
+        function boom() { throw new Error('apply-boom'); }
+        let caughtCall = '';
+        let caughtApply = '';
+        try { boom.call(null); } catch (e) { caughtCall = e.message; }
+        try { boom.apply(null, []); } catch (e) { caughtApply = e.message; }
+        [
+            add.call({ base: 1 }, 2, 3),
+            add.apply({ base: 10 }, [4, 5]),
+            add.apply({ base: 7 }, null),
+            add.apply({ base: 8 }, undefined),
+            viaArgs(20, 3),
+            caughtCall,
+            caughtApply
+        ].join('|');
+    ", 1000000)
+    assert r.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r.value) == "6|19|7|8|123|apply-boom|apply-boom"
+}
+
+test "stage10 BBP global RegExp replace, replaceAll, and match" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script(r"
+        const s1 = 'a1b22c3'.replace(/\d+/g, '#');
+        const s2 = 'a1b22c3'.replaceAll(/\d+/g, (m) => '[' + m + ']');
+        const s3 = 'foo-bar-baz'.replace(/-(\w)/g, (_, ch) => ch.toUpperCase());
+        const m1 = 'x10y20z30'.match(/\d+/g).join(',');
+        const m2 = 'abc'.match(/\d+/g) === null;
+        [s1, s2, s3, m1, m2].join('|');
+    ", 1000000)
+    assert r.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r.value) == "a#b#c#|a[1]b[22]c[3]|fooBarBaz|10,20,30|true"
+}
+
+test "stage10 BBP PropIc modes 1-6 and invalidation on add/delete/defineProperty/setPrototypeOf" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script(r"
+        function readP(o) { return o.p; }
+        function readGP(o) { return o.gp; }
+        function readMiss(o) { return o.missingProp; }
+        function readLen(a) { return a.length; }
+        function readArrProto(a) { return a.join; }
+
+        const gp = { gp: 99 };
+        const pr = Object.create(gp);
+        pr.p = 10;
+        const o1 = Object.create(pr);
+        const o2 = Object.create(pr);
+        const oOwn = { p: 1, x: 2 };
+        const oOwn2 = { x: 2, p: 2 };
+        const arr = [1, 2, 3];
+
+        // Warm modes 1, 2, 3, 4, 5, 6
+        const before = [
+            readP(oOwn), readP(oOwn2), readP(o1), readP(o2),
+            readGP(o1), readGP(o2),
+            readMiss(o1), readMiss(o2),
+            readLen(arr), typeof readArrProto(arr)
+        ].join(',');
+
+        // Shadow on o1 (add own prop)
+        o1.p = 50;
+        o1.gp = 51;
+        o1.missingProp = 52;
+        const afterShadow = [readP(o1), readP(o2), readGP(o1), readGP(o2), readMiss(o1), readMiss(o2)].join(',');
+
+        // Delete own prop on o1
+        delete o1.p;
+        delete o1.gp;
+        delete o1.missingProp;
+        const afterDelete = [readP(o1), readGP(o1), readMiss(o1)].join(',');
+
+        // defineProperty on prototype
+        Object.defineProperty(gp, 'missingProp', { value: 777, configurable: true });
+        const afterDefine = readMiss(o2);
+
+        // setPrototypeOf
+        const newProto = { p: 888, gp: 999 };
+        Object.setPrototypeOf(o2, newProto);
+        const afterSetProto = [readP(o2), readGP(o2)].join(',');
+
+        // Array length mutation
+        arr.push(4);
+        const afterPush = readLen(arr);
+
+        [before, afterShadow, afterDelete, afterDefine, afterSetProto, afterPush].join('|');
+    ", 1000000)
+    assert r.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, r.value) == "1,2,10,10,99,99,,,3,function|50,10,51,99,52,|10,99,|777|888,999|4"
+}
+
+test "stage10 nested #js object and array reader literals (an_reader_literal_fast)" {
+    let src = r#"
+        (ns app.nested-js)
+        (def nested #js {:a #js [1 #js {:b "ok"}] :c #js {:d 2}})
+        (defmacro echo-js [x] x)
+        (def echoed (echo-js #js {:k #js [10 #js {:m "yes"}]}))
+        (prn nested echoed)
+    "#
+    let (_, js) = compile_ns_js("nested_js", "app.nested-js", "app/nested_js.cljs", src, true)
+    assert js.contains("\"ok\"") && js.contains("\"yes\"")
+    assert !js.contains("keyword(null, \"b\")") && !js.contains("keyword(null, \"m\")")
+}

@@ -123,7 +123,7 @@ priv fn boot_base_repl_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     init_b.push_str(r"c.assertions = true; ")
     init_b.push_str(r"c.currentNs = c.createNs(rt.symbol(null, 'cljs.user')); ")
     init_b.push_str(r"globalThis.__lightReplCommit = (v) => { const core = globalThis.__lightRt.core; core.replThree = core.replTwo; core.replTwo = core.replOne; core.replOne = v; return core.printForHost(v); }; ")
-    init_b.push_str(r"globalThis.__lightReplSetErr = (e) => { const r = globalThis.__lightRt; r.core.replError = e; return (r.compilerExceptionMessage && r.compilerExceptionMessage(e)) || String(e); }; ")
+    init_b.push_str(r"globalThis.__lightReplSetErr = (e) => { const r = globalThis.__lightRt; r.core.replError = e; const cm = r.compilerExceptionMessage ? r.compilerExceptionMessage(e) : undefined; if (cm && cm !== 'Error') return String(cm); if (e instanceof Error) { const n = e.name ? String(e.name) : 'Error'; const m = e.message != null && String(e.message) !== '' ? String(e.message) : ''; return m ? (n + ': ' + m) : n; } return String(e); }; ")
     init_b.push_str(r"globalThis.__lightReplSetNs = (name) => { const r = globalThis.__lightRt; r.core.currentNs = r.core.createNs(r.symbol(null, name)); return null; }; ")
     init_b.push_str(r"globalThis.__lightReplMakeErr = (msg, phase, file, line, col) => { const r = globalThis.__lightRt; const entries = [r.keyword(null, 'phase'), r.keyword(null, phase)]; if (file != null) { entries.push(r.keyword(null, 'file'), file, r.keyword(null, 'line'), line, r.keyword(null, 'column'), col); } r.core.replError = r.core.exInfo(msg, r.mapFromArray(entries)); return null; }; ")
     init_b.push_str(r"globalThis.console = { log: (...a) => { globalThis.__lightHostWriteOut(a.map(v => String(v)).join(' ') + '\n'); }, info: (...a) => { globalThis.__lightHostWriteOut(a.map(v => String(v)).join(' ') + '\n'); }, warn: (...a) => { globalThis.__lightHostWriteErr(a.map(v => String(v)).join(' ') + '\n'); }, error: (...a) => { globalThis.__lightHostWriteErr(a.map(v => String(v)).join(' ') + '\n'); } }; ")
@@ -156,7 +156,7 @@ priv fn finalize_repl_session(
         .None => "null"
     }
     let asserts = if opts.elide_asserts { "false" } else { "true" }
-    let cfg_js = "(() => { const c = globalThis.__lightRt.core; c.printFn = globalThis.__lightHostWriteOut; c.printErrFn = globalThis.__lightHostWriteErr; c.printLength = $plen; c.printLevel = $plev; c.assertions = $asserts; return null; })();"
+    let cfg_js = "(() => { const r = globalThis.__lightRt; const c = r.core; c.printFn = globalThis.__lightHostWriteOut; c.printErrFn = globalThis.__lightHostWriteErr; c.printLength = $plen; c.printLevel = $plev; c.assertions = $asserts; globalThis.__lightReplSetErr = (e) => { r.core.replError = e; const cm = r.compilerExceptionMessage ? r.compilerExceptionMessage(e) : undefined; if (cm && cm !== 'Error') return String(cm); if (e instanceof Error) { const n = e.name ? String(e.name) : 'Error'; const m = e.message != null && String(e.message) !== '' ? String(e.message) : ''; return m ? (n + ': ' + m) : n; } return String(e); }; return null; })();"
     let r1 = vm.eval_script(cfg_js, FORM_STEP_LIMIT)
     if r1.status != .Returned {
         let msg = if r1.status == .Thrown {
