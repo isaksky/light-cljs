@@ -265,6 +265,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSl
                 return false
             }
             host0.set_record_deltas(false)
+            light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
             slot.host = .Some(move host0)
             slot.delta_mode = true
             slot.applied_deltas = 0
@@ -322,6 +323,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSl
     let .Ok(host) = host_res else {
         return false
     }
+    light_cljs.analyzer.install_scoped_gensym_shim_io(mut host)
     host.set_build_ctx(snap.build_ctx.clone_ctx())
     for i in 0..snap.config_entries.len() {
         host.set_config(snap.config_entries[i].0, snap.config_entries[i].1)
@@ -367,15 +369,13 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_locked_io(
             let img: [u8] = if !snap.bbps_image.is_empty() { snap.bbps_image } else { base_bbps }
             if img.is_empty() { return false }
             let old_host = std.mem.replace(mut slot.host, .None)
-            let booted: Option<light_cljs.macro_host.MacroHost> = .None
-            std.sync.Shared.with_mutex(boot_lock) { _ =>
-                let _ = move old_host
-                if light_cljs.macro_host.MacroHost.from_bbps_bytes(img) is .Ok(host0) {
-                    booted = .Some(move host0)
-                }
+            let _ = move old_host
+            let _ = boot_lock
+            let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(img) else {
+                return false
             }
-            let .Some(host0) = move booted else { return false }
             host0.set_record_deltas(false)
+            light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
             slot.host = .Some(move host0)
             slot.delta_mode = true
             slot.applied_deltas = 0
@@ -674,6 +674,221 @@ priv fn matches_mask_u16(
     } else {
         ((first_hi >> (c0 - 64).to_u64()) & 1u64) != 0
     }
+}
+
+pub struct MacroFilterBase {
+    pub has_known: bool
+    pub qual_short_names: Set<str>
+    pub by_ns: Map<str, Vec<str>>
+    pub q_first_lo: u64
+    pub q_first_hi: u64
+    pub q_non_ascii: bool
+    pub q_len_mask: u64
+    pub q_any_long: bool
+}
+
+pub fn MacroFilterBase.build(known_macros: Set<str>) -> MacroFilterBase {
+    let has_known = !known_macros.is_empty()
+    let qual_short_names: Set<str> = Set.new()
+    let by_ns: Map<str, Vec<str>> = Map.new()
+    let q_first_lo: u64 = 0
+    let q_first_hi: u64 = 0
+    let q_non_ascii = false
+    let q_len_mask: u64 = 0
+    let q_any_long = false
+    add_mask_entry("quote", mut q_first_lo, mut q_first_hi, mut q_non_ascii, mut q_len_mask, mut q_any_long)
+    add_mask_entry("defmacro", mut q_first_lo, mut q_first_hi, mut q_non_ascii, mut q_len_mask, mut q_any_long)
+    if has_known {
+        let kms = known_macros.items_view()
+        for ki in 0..kms.len() {
+            if split_once_slash(kms[ki]) is .Some((k_ns, k_nm)) {
+                add_mask_entry(k_nm, mut q_first_lo, mut q_first_hi, mut q_non_ascii, mut q_len_mask, mut q_any_long)
+                let _ = qual_short_names.insert(k_nm.clone())
+                let list: Vec<str> = match by_ns.remove(k_ns) {
+                    .Some(v) => move v
+                    .None => []
+                }
+                list.push(move k_nm)
+                by_ns.insert(move k_ns, move list)
+            }
+        }
+    }
+    MacroFilterBase {
+        has_known
+        qual_short_names: move qual_short_names
+        by_ns: move by_ns
+        q_first_lo
+        q_first_hi
+        q_non_ascii
+        q_len_mask
+        q_any_long
+    }
+}
+
+pub fn NsMacroFilter.build_unqual_with_base(
+    base: MacroFilterBase
+    known_macros: Set<str>
+    refers: [light_cljs.analyzer.ReferEntry]
+    ns_name: str
+) -> (Set<str>, u64, u64, bool, u64, bool) {
+    let unqual_macros: Set<str> = Set.new()
+    let u_first_lo: u64 = 0
+    let u_first_hi: u64 = 0
+    let u_non_ascii = false
+    let u_len_mask: u64 = 0
+    let u_any_long = false
+    add_mask_entry("quote", mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+    add_mask_entry("defmacro", mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+    if base.has_known {
+        let referred_locals: Set<str> = Set.new()
+        for ri in 0..refers.len() {
+            let r = refers[ri]
+            if referred_locals.insert(r.local.clone()) {
+                if known_macros.contains("${r.ns}/${r.original}") {
+                    add_mask_entry(r.local, mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+                    let _ = unqual_macros.insert(r.local.clone())
+                }
+            }
+        }
+        if base.by_ns.get_view(ns_name) is .Some(own_list) {
+            for i in 0..own_list.len() {
+                let k_nm = own_list[i]
+                if !referred_locals.contains(k_nm) {
+                    add_mask_entry(k_nm, mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+                    let _ = unqual_macros.insert(k_nm.clone())
+                }
+            }
+        }
+        if ns_name != "cljs.core" {
+            if base.by_ns.get_view("cljs.core") is .Some(core_list) {
+                for i in 0..core_list.len() {
+                    let k_nm = core_list[i]
+                    if !referred_locals.contains(k_nm) {
+                        add_mask_entry(k_nm, mut u_first_lo, mut u_first_hi, mut u_non_ascii, mut u_len_mask, mut u_any_long)
+                        let _ = unqual_macros.insert(k_nm.clone())
+                    }
+                }
+            }
+        }
+    }
+    (move unqual_macros, u_first_lo, u_first_hi, u_non_ascii, u_len_mask, u_any_long)
+}
+
+pub fn is_deferred_unit_macro_free_with_base(
+    form: light_cljs.compiler_data.Form
+    base: MacroFilterBase
+    unqual_macros: Set<str>
+    u_first_lo: u64
+    u_first_hi: u64
+    u_non_ascii: bool
+    u_len_mask: u64
+    u_any_long: bool
+    known_macros: Set<str>
+    aliases: [light_cljs.analyzer.AliasPair]
+    refers: [light_cljs.analyzer.ReferEntry]
+    ns_name: str
+    mut stack: Vec<light_cljs.compiler_data.FormId>
+) -> bool {
+    if form.nodes.is_empty() { return true }
+    stack.clear()
+    stack.push(form.root)
+    while !stack.is_empty() {
+        let fid = stack.pop() catch { std.NotFound { .. } => break }
+        if fid.index >= form.nodes.len() { continue }
+        let node = form.nodes[fid.index]
+        if node.metadata is .Some(m) {
+            stack.push(m)
+        }
+        if node.compiler_payload is .Some(p) {
+            stack.push(p)
+        }
+        match node.kind {
+            .Scalar => ()
+            .List(cs) => {
+                if !cs.is_empty() {
+                    let head_fid = cs[0]
+                    let did = form.data[head_fid.index]
+                    let skip_quoted = false
+                    if did.index < form.arena.entries.len() {
+                        if form.arena.entries[did.index].kind is .Symbol(nm) {
+                            let units = nm.name.view_of()
+                            match nm.ns {
+                                .Some(ns_u16) => {
+                                    if matches_mask_u16(units, base.q_first_lo, base.q_first_hi, base.q_non_ascii, base.q_len_mask, base.q_any_long) {
+                                        let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(units)
+                                        if h_name == "quote" {
+                                            let h_ns = light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of())
+                                            if h_ns == "cljs.core" || h_ns == "clojure.core" {
+                                                skip_quoted = true
+                                            } else if base.has_known && base.qual_short_names.contains(h_name) {
+                                                if symbol_names_macro(.Some(h_ns), h_name, known_macros, aliases, refers, ns_name) {
+                                                    return false
+                                                }
+                                            }
+                                        } else if h_name == "defmacro" {
+                                            let h_ns = light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of())
+                                            if h_ns == "cljs.core" || h_ns == "clojure.core" {
+                                                return false
+                                            } else if base.has_known && base.qual_short_names.contains(h_name) {
+                                                if symbol_names_macro(.Some(h_ns), h_name, known_macros, aliases, refers, ns_name) {
+                                                    return false
+                                                }
+                                            }
+                                        } else if base.has_known && base.qual_short_names.contains(h_name) {
+                                            let h_ns = light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u16.view_of())
+                                            if symbol_names_macro(.Some(h_ns), h_name, known_macros, aliases, refers, ns_name) {
+                                                return false
+                                            }
+                                        }
+                                    }
+                                }
+                                .None => {
+                                    let slash_pos: Option<u64> = .None
+                                    for ui in 0..units.len() {
+                                        if units[ui] == 47u16 {
+                                            slash_pos = .Some(ui)
+                                            break
+                                        }
+                                    }
+                                    match slash_pos {
+                                        .None => {
+                                            if matches_mask_u16(units, u_first_lo, u_first_hi, u_non_ascii, u_len_mask, u_any_long) {
+                                                let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(units)
+                                                if h_name == "quote" {
+                                                    skip_quoted = true
+                                                } else if h_name == "defmacro" {
+                                                    return false
+                                                } else if base.has_known && unqual_macros.contains(h_name) {
+                                                    return false
+                                                }
+                                            }
+                                        }
+                                        .Some(sp) => {
+                                            if base.has_known && matches_mask_u16(units[(sp + 1)..units.len()], base.q_first_lo, base.q_first_hi, base.q_non_ascii, base.q_len_mask, base.q_any_long) {
+                                                let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(units)
+                                                if split_once_slash(h_name) is .Some((p, m)) {
+                                                    if symbol_names_macro(.Some(p), m, known_macros, aliases, refers, ns_name) {
+                                                        return false
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !skip_quoted {
+                        for i in 0..cs.len() { stack.push(cs[i]) }
+                    }
+                }
+            }
+            .Vector(cs) | .Map(cs) | .Set(cs) => {
+                for i in 0..cs.len() { stack.push(cs[i]) }
+            }
+        }
+    }
+    true
 }
 
 pub fn NsMacroFilter.build(
@@ -1153,15 +1368,63 @@ pub fn run_pool_worker_split_io_tracked_with_base(
     move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
     move base_bbps: std.sync.Shared<Vec<u8>>
 ) needs { light_cljs.build_services.ResourceIo } {
+    run_pool_worker_split_io_tracked_with_base_preboot(
+        slot_id, caps, has_plain_workers, du_eng_ch, du_mfree_ch, tl_eng_ch, tl_plain_ch,
+        eng_wake, plain_wake, move wake_state, move boot_lock, done_ch, move live, move base_bbps, false
+    )
+}
+
+pub fn run_pool_worker_split_io_tracked_with_base_preboot(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    has_plain_workers: bool
+    du_eng_ch: std.sync.Channel<light_cljs.analyzer.DeferredUnitBatchJob>
+    du_mfree_ch: std.sync.Channel<light_cljs.analyzer.DeferredUnitBatchJob>
+    tl_eng_ch: std.sync.Channel<light_cljs.parallel_top_level.TopLevelWorkItem>
+    tl_plain_ch: std.sync.Channel<light_cljs.parallel_top_level.TopLevelWorkItem>
+    eng_wake: std.sync.Channel<u8>
+    plain_wake: std.sync.Channel<u8>
+    move wake_state: std.sync.Shared<std.sync.Mutex<PoolWakeState>>
+    move boot_lock: std.sync.Shared<std.sync.Mutex<u8>>
+    done_ch: std.sync.Channel<PoolOutcome>
+    move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+    move base_bbps: std.sync.Shared<Vec<u8>>
+    eager_preboot: bool
+) needs { light_cljs.build_services.ResourceIo } {
     let can_eng = caps.bbps_fork_available && slot_id < caps.max_engine_workers
     let eng_first = can_eng && has_plain_workers
     let cb = light_cljs.compiler_reader.CoreBindings.new()
     let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
     let ws = light_cljs.analyzer.WorkerScratch.new()
+    let pending_startup_ns: u64 = 0
+    let pending_inits: u64 = 0
+    if can_eng && eager_preboot {
+        let ts0 = std.perf.now_ns()
+        let booted_opt: Option<light_cljs.macro_host.MacroHost> = .None
+        std.sync.Shared.with(base_bbps) { img =>
+            if !img.is_empty() {
+                if light_cljs.macro_host.MacroHost.from_bbps_bytes(img.view_of()) is .Ok(h0) {
+                    booted_opt = .Some(move h0)
+                }
+            }
+        }
+        if move booted_opt is .Some(h0) {
+            h0.set_record_deltas(false)
+            light_cljs.analyzer.install_scoped_gensym_shim_io(mut h0)
+            eng_slot.host = .Some(move h0)
+            eng_slot.delta_mode = true
+            eng_slot.applied_deltas = 0
+            pending_startup_ns = std.perf.now_ns() - ts0
+            pending_inits = 1
+            std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+        }
+    }
     loop {
         if can_eng && du_eng_ch.try_recv() is .Ok(batch) {
-            let startup_ns: u64 = 0
-            let inits: u64 = 0
+            let startup_ns = pending_startup_ns
+            let inits = pending_inits
+            pending_startup_ns = 0
+            pending_inits = 0
             let ready = eng_slot.can_run_engine()
                 && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= batch.eng_cursor)
                     || (eng_slot.macro_version == batch.snap_macro_version && eng_slot.prefix_cursor == batch.eng_cursor))
@@ -1173,12 +1436,12 @@ pub fn run_pool_worker_split_io_tracked_with_base(
                     if had_host && eng_slot.host.is_none() {
                         std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
                     }
-                    let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, 0, 0)))
+                    let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, startup_ns, inits)))
                     continue
                 }
                 if !had_host && eng_slot.host.is_some() {
-                    startup_ns = std.perf.now_ns() - ts0
-                    inits = 1
+                    startup_ns += std.perf.now_ns() - ts0
+                    inits += 1
                     std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
                 }
             }
@@ -1201,18 +1464,12 @@ pub fn run_pool_worker_split_io_tracked_with_base(
             let _ = done_ch.send(.DeferredUnitBatch(move bres))
             continue
         }
-        if !eng_first && du_mfree_ch.try_recv() is .Ok(batch) {
-            let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
-                move batch, move cb, .None, mut ws
-            )
-            cb = move cb2
-            let _ = done_ch.send(.DeferredUnitBatch(move bres))
-            continue
-        }
         if can_eng && tl_eng_ch.try_recv() is .Ok(tl_item) {
             let t0 = std.perf.now_ns()
-            let startup_ns: u64 = 0
-            let inits: u64 = 0
+            let startup_ns = pending_startup_ns
+            let inits = pending_inits
+            pending_startup_ns = 0
+            pending_inits = 0
             let ready = eng_slot.can_run_engine()
                 && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= tl_item.eng_cursor)
                     || (eng_slot.macro_version == tl_item.snap_macro_version && eng_slot.prefix_cursor == tl_item.eng_cursor))
@@ -1229,12 +1486,12 @@ pub fn run_pool_worker_split_io_tracked_with_base(
                     let _ = done_ch.send(.TopLevelTimed(light_cljs.parallel_top_level.TopLevelResultMsg {
                         source_index: src_idx
                         outcome: .NeedsEngine
-                    }, std.perf.now_ns() - t0, 0, 0))
+                    }, std.perf.now_ns() - t0, startup_ns, inits))
                     continue
                 }
                 if !had_host && eng_slot.host.is_some() {
-                    startup_ns = std.perf.now_ns() - ts0
-                    inits = 1
+                    startup_ns += std.perf.now_ns() - ts0
+                    inits += 1
                     std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
                 }
             }
@@ -1260,6 +1517,21 @@ pub fn run_pool_worker_split_io_tracked_with_base(
             let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, startup_ns, inits))
             continue
         }
+        if !eng_first && du_mfree_ch.try_recv() is .Ok(batch) {
+            let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
+                move batch, move cb, .None, mut ws
+            )
+            cb = move cb2
+            let _ = done_ch.send(.DeferredUnitBatch(move bres))
+            continue
+        }
+        if !eng_first && tl_plain_ch.try_recv() is .Ok(tl_item) {
+            let t0 = std.perf.now_ns()
+            let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work_with_scratch(move tl_item, move cb, mut ws)
+            cb = move cb2
+            let _ = done_ch.send(.TopLevelTimed(move msg, std.perf.now_ns() - t0, 0, 0))
+            continue
+        }
         if eng_first && du_mfree_ch.try_recv() is .Ok(batch) {
             let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
                 move batch, move cb, .None, mut ws
@@ -1268,7 +1540,7 @@ pub fn run_pool_worker_split_io_tracked_with_base(
             let _ = done_ch.send(.DeferredUnitBatch(move bres))
             continue
         }
-        if tl_plain_ch.try_recv() is .Ok(tl_item) {
+        if eng_first && tl_plain_ch.try_recv() is .Ok(tl_item) {
             let t0 = std.perf.now_ns()
             let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work_with_scratch(move tl_item, move cb, mut ws)
             cb = move cb2
