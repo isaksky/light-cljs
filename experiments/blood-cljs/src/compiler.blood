@@ -86,6 +86,7 @@ pub struct CompiledProgram {
     pub warnings: Vec<light_cljs.ir.AnalysisWarning>
     pub observations: light_cljs.dependency_manifest.ObservationLog
     pub macro_units: Vec<(str, str, str, u64, u64)>
+    pub stats: light_cljs.compile_stats.CompilerPhaseStats
 }
 
 priv struct MacroImport {
@@ -1829,6 +1830,7 @@ priv struct Loader {
     raw_cache: Map<str, Option<light_cljs.source_provider.SourceInput>>
     raw_err_cache: Map<str, NamespaceCompileError>
     parses: Map<str, Result<NamespaceSource, NamespaceCompileError>>
+    resolve_parse_ns: u64
 }
 
 priv fn Loader.discover(mut ld: Loader, root: str) needs { std.sys.Fs, std.tasks.Tasks } {
@@ -1945,11 +1947,15 @@ priv fn Loader.visit(mut ld: Loader, name: str) needs { std.sys.Fs } fails { Nam
 }
 
 priv fn Loader.load(mut ld: Loader, name: str) needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    let t0 = std.perf.now_ns()
     if ld.slots.count > 1 {
         ld.discover(name)
     }
-    ld.visit(name)?
+    let res = try ld.visit(name)
     ld.parses = Map.new()
+    let t1 = std.perf.now_ns()
+    if t1 > t0 { ld.resolve_parse_ns += t1 - t0 }
+    res?
 }
 
 priv fn Loader.visit_lazy(mut ld: Loader, name: str, requester: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
@@ -2335,6 +2341,9 @@ priv fn analyze_entry_with_backend_config_serial(
     cfg: CompileConfig
     move na: light_cljs.analyzer.NamespaceAnalysis
 ) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    let rp_before = ld.resolve_parse_ns
+    let t_an_start = std.perf.now_ns()
+    let deferred_units_ns: u64 = 0
     let res_backend = ld.backend.clone_backend()
     let sites_synced: u64 = 0
     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
@@ -2352,7 +2361,10 @@ priv fn analyze_entry_with_backend_config_serial(
                 if drain_head >= drain_indices.len() { break }
                 let src_idx = drain_indices[drain_head]
                 drain_head += 1
+                let t_du0 = std.perf.now_ns()
                 let dres = try na.drain_front_io()
+                let t_du1 = std.perf.now_ns()
+                if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                 match dres {
                     .Err(le) => {
                         drain_failed = true
@@ -2385,7 +2397,10 @@ priv fn analyze_entry_with_backend_config_serial(
                 while drain_head < drain_indices.len() && na.pending_merges() > 0 {
                     let src_idx = drain_indices[drain_head]
                     drain_head += 1
+                    let t_du0 = std.perf.now_ns()
                     let dres = try na.drain_front_io()
+                    let t_du1 = std.perf.now_ns()
+                    if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                     match dres {
                         .Err(le) => {
                             drain_failed = true
@@ -2424,7 +2439,10 @@ priv fn analyze_entry_with_backend_config_serial(
                     while na.pending_merges() > 6 && drain_head < drain_indices.len() {
                         let src_idx = drain_indices[drain_head]
                         drain_head += 1
+                        let t_du0 = std.perf.now_ns()
                         let dres = try na.drain_front_io()
+                        let t_du1 = std.perf.now_ns()
+                        if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                         match dres {
                             .Err(le) => {
                                 drain_failed = true
@@ -2467,9 +2485,14 @@ priv fn analyze_entry_with_backend_config_serial(
 
     let observations = na.take_observation_log()
     let macro_units = na.export_macro_units()
+    let (mc_by_ns, mc_total) = na.macro_calls_summary(ld.ordered.len())
     let finished = na.finish(eager_end, is_single_eval) catch {
         le => fail format_located_err(ld.ordered.view_of(), le)
     }
+    let t_an_end = std.perf.now_ns()
+    let total_an_ns = if t_an_end > t_an_start { t_an_end - t_an_start } else { 0 }
+    let lazy_rp_ns = if ld.resolve_parse_ns > rp_before { ld.resolve_parse_ns - rp_before } else { 0 }
+    let excl_an_ns = if total_an_ns > deferred_units_ns + lazy_rp_ns { total_an_ns - deferred_units_ns - lazy_rp_ns } else { 0 }
     let prog = move finished.program
     let warnings = move finished.warnings
     locate_warnings(ld.ordered.view_of(), mut warnings)
@@ -2506,7 +2529,15 @@ priv fn analyze_entry_with_backend_config_serial(
         }
         prog.compile_half_sources = move ch_idxs
     }
-    CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units }
+    let stats = light_cljs.compile_stats.CompilerPhaseStats {
+        resolve_parse_ns: ld.resolve_parse_ns
+        analysis_ns: excl_an_ns
+        deferred_units_ns
+        macro_calls_by_ns: move mc_by_ns
+        total_macro_calls: mc_total
+        live: light_cljs.compile_stats.LiveCounts.zero()
+    }
+    CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units, stats: move stats }
 }
 
 priv fn route_pool_outcome(
@@ -2685,6 +2716,7 @@ priv fn run_pool_worker_with_shared_backend(
     work_ch: std.sync.Channel<light_cljs.compilation_session.PoolWorkItem>
     done_ch: std.sync.Channel<light_cljs.compilation_session.PoolOutcome>
     move shared_backend: std.sync.Shared<light_cljs.source_provider.SourceBackend>
+    move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
 ) needs { std.sys.Fs } {
     let backend_opt: Option<light_cljs.source_provider.SourceBackend> = .None
     std.sync.Shared.with(shared_backend) { b =>
@@ -2694,10 +2726,13 @@ priv fn run_pool_worker_with_shared_backend(
     match move backend_opt {
         .Some(backend) => {
             provide { light_cljs.source_provider.BackendResourceIo(backend) } {
-                light_cljs.compilation_session.run_pool_worker_io(slot_id, caps, work_ch, done_ch)
+                light_cljs.compilation_session.run_pool_worker_io_tracked(slot_id, caps, work_ch, done_ch, move live)
             }
         }
-        .None => light_cljs.compilation_session.run_pool_worker(slot_id, caps, work_ch, done_ch)
+        .None => {
+            std.sync.Shared.release(move live)
+            light_cljs.compilation_session.run_pool_worker(slot_id, caps, work_ch, done_ch)
+        }
     }
 }
 
@@ -2707,6 +2742,9 @@ priv fn analyze_entry_with_backend_config_parallel(
     cfg: CompileConfig
     move na: light_cljs.analyzer.NamespaceAnalysis
 ) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    let rp_before = ld.resolve_parse_ns
+    let t_an_start = std.perf.now_ns()
+    let deferred_units_ns: u64 = 0
     let res_backend = ld.backend.clone_backend()
     let sites_synced: u64 = 0
     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
@@ -2752,10 +2790,11 @@ priv fn analyze_entry_with_backend_config_parallel(
     let known_macros_init = false
 
     let shared_backend = std.sync.Shared.new(res_backend.clone_backend())
+    let shared_live = session.live_share()
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for wi in 0..worker_n {
-            let t = fork { run_pool_worker_with_shared_backend(wi, session_caps, work_ch, done_ch, shared_backend.share()) }
+            let t = fork { run_pool_worker_with_shared_backend(wi, session_caps, work_ch, done_ch, shared_backend.share(), shared_live.share()) }
             tasks.push_linear(move t)
         }
 
@@ -2777,9 +2816,12 @@ priv fn analyze_entry_with_backend_config_parallel(
                             cached_eng, cached_eng_cursor, eng_ready
                         )
                     }
+                    let t_du0 = std.perf.now_ns()
                     wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
                     let pre = deferred_results.remove(pidx) ?? Map.new()
                     let dres = na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch)
+                    let t_du1 = std.perf.now_ns()
+                    if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                     match dres {
                         .Err(le) => {
                             drain_failed = true
@@ -3157,9 +3199,11 @@ priv fn analyze_entry_with_backend_config_parallel(
         std.Vec.drain_with(move tasks) { move t => t.join_ok() }
     }
     std.sync.Shared.release(move shared_backend)
+    std.sync.Shared.release(move shared_live)
     release_wave_opt(move cached_wave)
     cached_eng.release()
     let _ = session.counters()
+    let live_after = session.live_counts()
     std.sync.Sink.release(move work_sink)
     std.sync.Channel.close_drain(move work_ch) { move item => item.release() }
     std.sync.Channel.release(move done_ch)
@@ -3186,9 +3230,14 @@ priv fn analyze_entry_with_backend_config_parallel(
 
     let observations = na.take_observation_log()
     let macro_units = na.export_macro_units()
+    let (mc_by_ns, mc_total) = na.macro_calls_summary(ld.ordered.len())
     let finished = na.finish(eager_end, is_single_eval) catch {
         le => fail format_located_err(ld.ordered.view_of(), le)
     }
+    let t_an_end = std.perf.now_ns()
+    let total_an_ns = if t_an_end > t_an_start { t_an_end - t_an_start } else { 0 }
+    let lazy_rp_ns = if ld.resolve_parse_ns > rp_before { ld.resolve_parse_ns - rp_before } else { 0 }
+    let excl_an_ns = if total_an_ns > deferred_units_ns + lazy_rp_ns { total_an_ns - deferred_units_ns - lazy_rp_ns } else { 0 }
     let prog = move finished.program
     let warnings = move finished.warnings
     locate_warnings(ld.ordered.view_of(), mut warnings)
@@ -3225,7 +3274,15 @@ priv fn analyze_entry_with_backend_config_parallel(
         }
         prog.compile_half_sources = move ch_idxs
     }
-    CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units }
+    let stats = light_cljs.compile_stats.CompilerPhaseStats {
+        resolve_parse_ns: ld.resolve_parse_ns
+        analysis_ns: excl_an_ns
+        deferred_units_ns
+        macro_calls_by_ns: move mc_by_ns
+        total_macro_calls: mc_total
+        live: live_after
+    }
+    CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units, stats: move stats }
 }
 
 pub fn analyze_entry_with_backend_config(
@@ -3247,7 +3304,8 @@ pub fn analyze_entry_with_backend_config(
         slots: cfg.slots,
         raw_cache: Map.new(),
         raw_err_cache: Map.new(),
-        parses: Map.new()
+        parses: Map.new(),
+        resolve_parse_ns: 0
     }
     if module_opt is .Some(m) {
         let m_entry = m.entry() catch {
@@ -3494,8 +3552,12 @@ priv fn finish_cached_program(
     move cache_counts: light_cljs.compile_stats.CacheCounts
     move output_cache: light_cljs.compile_cache.OutputCache
     move observations: light_cljs.dependency_manifest.ObservationLog
+    move stats: light_cljs.compile_stats.CompilerPhaseStats
 ) -> CachedCompileResult fails { NamespaceCompileError } {
     let macro_units = na.export_macro_units()
+    let (mc_by_ns, mc_total) = na.macro_calls_summary(ld.ordered.len())
+    stats.macro_calls_by_ns = move mc_by_ns
+    stats.total_macro_calls = mc_total
     let finished = na.finish(eager_end, is_single_eval) catch {
         le => fail format_located_err(ld.ordered.view_of(), le)
     }
@@ -3536,7 +3598,7 @@ priv fn finish_cached_program(
         prog.compile_half_sources = move ch_idxs
     }
     CachedCompileResult {
-        compiled: CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units }
+        compiled: CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units, stats: move stats }
         cache_counts: move cache_counts
         output_cache: move output_cache
     }
@@ -3549,6 +3611,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
     move na: light_cljs.analyzer.NamespaceAnalysis
     move cache: light_cljs.compile_cache.CompileCache
 ) -> CachedCompileResult needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { NamespaceCompileError } {
+    let rp_before = ld.resolve_parse_ns
+    let t_an_start = std.perf.now_ns()
+    let deferred_units_ns: u64 = 0
     let res_backend = ld.backend.clone_backend()
     let sites_synced: u64 = 0
     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
@@ -3604,7 +3669,16 @@ priv fn analyze_entry_with_backend_cached_parallel(
     if index >= ld.ordered.len() {
         let obs = cache.collect_observations()
         let (counts, output_cache) = cache.finish_parallel_with_output()
-        return finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts, move output_cache, move obs)?
+        let t_an_end = std.perf.now_ns()
+        let fast_stats = light_cljs.compile_stats.CompilerPhaseStats {
+            resolve_parse_ns: ld.resolve_parse_ns
+            analysis_ns: if t_an_end > t_an_start { t_an_end - t_an_start } else { 0 }
+            deferred_units_ns: 0
+            macro_calls_by_ns: []
+            total_macro_calls: 0
+            live: light_cljs.compile_stats.LiveCounts.zero()
+        }
+        return finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts, move output_cache, move obs, move fast_stats)?
     }
 
     // Phase 2: Mixed/Cold parallel analysis + deferred unit pool + batched parallel cache encode/decode.
@@ -3646,10 +3720,11 @@ priv fn analyze_entry_with_backend_cached_parallel(
     let known_macros_init = false
 
     let shared_backend = std.sync.Shared.new(res_backend.clone_backend())
+    let shared_live = session.live_share()
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for wi in 0..worker_n {
-            let t = fork { run_pool_worker_with_shared_backend(wi, session_caps, work_ch, done_ch, shared_backend.share()) }
+            let t = fork { run_pool_worker_with_shared_backend(wi, session_caps, work_ch, done_ch, shared_backend.share(), shared_live.share()) }
             tasks.push_linear(move t)
         }
 
@@ -3937,9 +4012,13 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 )
                 while na.pending_merges() > 0 {
                     let pidx = na.pending_head()
+                    let t_du0 = std.perf.now_ns()
                     wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results)
                     let pre = deferred_results.remove(pidx) ?? Map.new()
-                    match na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch) {
+                    let dres = na.drain_front_with_results_io(mut pre, pt.foreign_mutation_epoch)
+                    let t_du1 = std.perf.now_ns()
+                    if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
+                    match dres {
                         .Ok((.Some(dlrefs), merged, fallbacks)) => {
                             session.note_deferred_merged(merged, fallbacks)
                             known_macros_init = false
@@ -3992,9 +4071,11 @@ priv fn analyze_entry_with_backend_cached_parallel(
         std.Vec.drain_with(move tasks) { move t => t.join_ok() }
     }
     std.sync.Shared.release(move shared_backend)
+    std.sync.Shared.release(move shared_live)
     release_wave_opt(move cached_wave)
     cached_eng.release()
     let _ = session.counters()
+    let live_after = session.live_counts()
     std.sync.Sink.release(move work_sink)
     std.sync.Channel.close_drain(move work_ch) { move item => item.release() }
     std.sync.Channel.release(move done_ch)
@@ -4007,7 +4088,19 @@ priv fn analyze_entry_with_backend_cached_parallel(
 
     let obs = cache.collect_observations()
     let (counts, output_cache) = cache.finish_parallel_with_output()
-    finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts, move output_cache, move obs)?
+    let t_an_end = std.perf.now_ns()
+    let total_an_ns = if t_an_end > t_an_start { t_an_end - t_an_start } else { 0 }
+    let lazy_rp_ns = if ld.resolve_parse_ns > rp_before { ld.resolve_parse_ns - rp_before } else { 0 }
+    let excl_an_ns = if total_an_ns > deferred_units_ns + lazy_rp_ns { total_an_ns - deferred_units_ns - lazy_rp_ns } else { 0 }
+    let par_stats = light_cljs.compile_stats.CompilerPhaseStats {
+        resolve_parse_ns: ld.resolve_parse_ns
+        analysis_ns: excl_an_ns
+        deferred_units_ns
+        macro_calls_by_ns: []
+        total_macro_calls: 0
+        live: live_after
+    }
+    finish_cached_program(ld, module_opt, move na, eager_end, is_single_eval, move counts, move output_cache, move obs, move par_stats)?
 }
 
 pub fn analyze_entry_with_backend_cached_config(
@@ -4030,7 +4123,8 @@ pub fn analyze_entry_with_backend_cached_config(
         slots: cfg.slots,
         raw_cache: Map.new(),
         raw_err_cache: Map.new(),
-        parses: Map.new()
+        parses: Map.new(),
+        resolve_parse_ns: 0
     }
     if module_opt is .Some(m) {
         let m_entry = m.entry() catch {
@@ -4062,6 +4156,9 @@ pub fn analyze_entry_with_backend_cached_config(
     if cfg.slots.count > 1 && ld.ordered.len() >= 2 {
         return analyze_entry_with_backend_cached_parallel(mut ld, module_opt, cfg, move na, move cache)?
     }
+    let rp_before = ld.resolve_parse_ns
+    let t_an_start = std.perf.now_ns()
+    let deferred_units_ns: u64 = 0
     let res_backend = ld.backend.clone_backend()
     let sites_synced: u64 = 0
     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
@@ -4074,7 +4171,11 @@ pub fn analyze_entry_with_backend_cached_config(
         while index < ld.ordered.len() {
             // Flush deferred units before capture/install so each artifact is self-contained.
             while true {
-                match try na.drain_front_io() {
+                let t_du0 = std.perf.now_ns()
+                let dres = try na.drain_front_io()
+                let t_du1 = std.perf.now_ns()
+                if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
+                match dres {
                     .Ok(.Some(lrefs)) => {
                         let vres = try visit_lazy_batch(mut ld, lrefs.view_of(), index, cfg.options, mut na)
                         if vres is .Err(e) {
@@ -4207,7 +4308,11 @@ pub fn analyze_entry_with_backend_cached_config(
                     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
                     // Drain this namespace's deferred units before capture.
                     while true {
-                        match try na.drain_front_io() {
+                        let t_du0 = std.perf.now_ns()
+                        let dres = try na.drain_front_io()
+                        let t_du1 = std.perf.now_ns()
+                        if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
+                        match dres {
                             .Ok(.Some(dlrefs)) => {
                                 let vres2 = try visit_lazy_batch(mut ld, dlrefs.view_of(), index, cfg.options, mut na)
                                 if vres2 is .Err(e) {
@@ -4253,9 +4358,14 @@ pub fn analyze_entry_with_backend_cached_config(
     }
 
     let macro_units = na.export_macro_units()
+    let (mc_by_ns, mc_total) = na.macro_calls_summary(ld.ordered.len())
     let finished = na.finish(eager_end, is_single_eval) catch {
         le => fail format_located_err(ld.ordered.view_of(), le)
     }
+    let t_an_end = std.perf.now_ns()
+    let total_an_ns = if t_an_end > t_an_start { t_an_end - t_an_start } else { 0 }
+    let lazy_rp_ns = if ld.resolve_parse_ns > rp_before { ld.resolve_parse_ns - rp_before } else { 0 }
+    let excl_an_ns = if total_an_ns > deferred_units_ns + lazy_rp_ns { total_an_ns - deferred_units_ns - lazy_rp_ns } else { 0 }
     let prog = move finished.program
     let warnings = move finished.warnings
     locate_warnings(ld.ordered.view_of(), mut warnings)
@@ -4294,8 +4404,16 @@ pub fn analyze_entry_with_backend_cached_config(
     }
     let observations = cache.collect_observations()
     let (cache_counts, output_cache) = cache.finish_with_output()
+    let stats = light_cljs.compile_stats.CompilerPhaseStats {
+        resolve_parse_ns: ld.resolve_parse_ns
+        analysis_ns: excl_an_ns
+        deferred_units_ns
+        macro_calls_by_ns: move mc_by_ns
+        total_macro_calls: mc_total
+        live: light_cljs.compile_stats.LiveCounts.zero()
+    }
     CachedCompileResult {
-        compiled: CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units }
+        compiled: CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units, stats: move stats }
         cache_counts: move cache_counts
         output_cache: move output_cache
     }

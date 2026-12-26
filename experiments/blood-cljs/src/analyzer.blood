@@ -904,6 +904,7 @@ pub struct NamespaceAnalysis {
     global_meta_flags: Vec<u8>
     declared_arglists: Map<u64, str>
     dirty_meta_globals: Vec<u64>
+    macro_calls_by_ns: Map<u64, u64>
 }
 
 pub fn NamespaceAnalysis.new(
@@ -938,8 +939,26 @@ pub fn NamespaceAnalysis.new(
         js_globals_indexed: 0,
         global_meta_flags: [],
         declared_arglists: Map.new(),
-        dirty_meta_globals: []
+        dirty_meta_globals: [],
+        macro_calls_by_ns: Map.new()
     }
+}
+
+pub fn NamespaceAnalysis.add_macro_calls(mut na: NamespaceAnalysis, source_index: u64, delta: u64) {
+    if delta == 0 { return }
+    let prev = na.macro_calls_by_ns.lookup(source_index) ?? 0
+    na.macro_calls_by_ns.insert(source_index, prev + delta)
+}
+
+pub fn NamespaceAnalysis.macro_calls_summary(na: NamespaceAnalysis, ns_count: u64) -> (Vec<u64>, u64) {
+    let out: Vec<u64> = Vec.with_capacity(ns_count)
+    let total: u64 = 0
+    for i in 0..ns_count {
+        let c = na.macro_calls_by_ns.lookup(i) ?? 0
+        out.push(c)
+        total += c
+    }
+    (move out, total)
 }
 
 priv fn na_sync_global_meta_flags(mut na: NamespaceAnalysis) {
@@ -1274,6 +1293,7 @@ pub fn NamespaceAnalysis.analyze_one_io(
     let fname = inp.resolution.source_name.clone() ?? inp.name.clone()
     let err_out: Option<LocatedAnalysisError> = .None
     let reg_before = na.macro_host.registration_version
+    let mc_before = na.macro_host.macro_call_count
 
     let a_opt: Option<Analyzer> = match inp.compile_half {
         .Some(cljc) => {
@@ -1491,6 +1511,9 @@ pub fn NamespaceAnalysis.analyze_one_io(
     na.globals = a.globals
     na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     na.macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
+    if na.macro_host.macro_call_count > mc_before {
+        na.add_macro_calls(inp.source_index, na.macro_host.macro_call_count - mc_before)
+    }
     if na.macro_host.registration_version != reg_before {
         na.macro_host.refresh_macro_dep_ns(na.program)
         na.macro_version += 1
@@ -1535,6 +1558,8 @@ pub fn NamespaceAnalysis.drain_front_io(
         return .None
     }
     let reg_before = na.macro_host.registration_version
+    let mc_before = na.macro_host.macro_call_count
+    let pn_src_idx = pn.analyzer.source_index
     let pn_ns = pn.analyzer.ns.clone()
     let pn_had_ch = pn.analyzer.compile_half || pn.analyzer.two_file_active
     let had_macro_unit = for ui in 0..pn.analyzer.deferred.len() {
@@ -1574,6 +1599,9 @@ pub fn NamespaceAnalysis.drain_front_io(
     na.globals = g2
     na.core_bindings = move c2
     na.macro_host = move m2
+    if na.macro_host.macro_call_count > mc_before {
+        na.add_macro_calls(pn_src_idx, na.macro_host.macro_call_count - mc_before)
+    }
     if na.pending_head >= na.pending.len() {
         na.global_mutations.clear()
         na.active_snapshot_watermark = 0

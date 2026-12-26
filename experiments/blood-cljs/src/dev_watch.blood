@@ -618,15 +618,9 @@ pub fn WatchBuildState.init(
     let session_load_ns = std.perf.now_ns() - t_s0
     if opts.stats {
         let st = light_cljs.compile_stats.CompileStats.new()
-        st.phases.analysis_ns = build_ns
+        light_cljs.compile_cli.apply_compiled_stats(mut st, compiled.stats, compiled.program.namespaces.view_of(), 0)
         st.session_load_ns = .Some(session_load_ns)
         st.wall_ns = build_ns + session_load_ns
-        for ni in 0..compiled.program.namespaces.len() {
-            st.namespaces.push(light_cljs.compile_stats.NamespaceStats {
-                name: compiled.program.namespaces[ni].clone()
-                macro_calls: 0
-            })
-        }
         light_cljs.compile_cli.report_compile_stats(mut st, .None) catch {
             light_cljs.compile_cli.CliError { msg } => return .Err(msg)
         }
@@ -1306,7 +1300,17 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                                     notify.with_mutex { mut hub => hub.wake_all() }
                                     std.sys.Stdio.eprintln("light-cljs: recompiled $names in $ms ms")
                                     if opt_b.stats {
-                                        std.sys.Stdio.eprintln("light-cljs: live artifacts=0 engines=0 engine-handles=0 bridge-payloads=0 value-roots=0")
+                                        let (live, roots) = sessions.with_mutex { mut ss =>
+                                            let acc = light_cljs.compile_stats.LiveCounts.zero()
+                                            let vr: u64 = 0
+                                            for s_item in mut ss {
+                                                s_item.collect_garbage()
+                                                acc = light_cljs.compile_stats.LiveCounts.add(acc, s_item.live_counts())
+                                                vr += s_item.value_roots()
+                                            }
+                                            (acc, vr)
+                                        }
+                                        std.sys.Stdio.eprintln("light-cljs: live ${live.summary()} value-roots=$roots")
                                     }
                                     run_watch_autorun(opt_b)
                                 }
@@ -1371,7 +1375,15 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                         std.text.join(res.recompiled, ", ")
                     }
                     match res.error {
-                        .None => std.sys.Stdio.eprintln("light-cljs: recompiled $names in $ms ms")
+                        .None => {
+                            std.sys.Stdio.eprintln("light-cljs: recompiled $names in $ms ms")
+                            if opts_list[bi].stats {
+                                watch_states[bi].session.collect_garbage()
+                                let live = watch_states[bi].session.live_counts()
+                                let roots = watch_states[bi].session.value_roots()
+                                std.sys.Stdio.eprintln("light-cljs: live ${live.summary()} value-roots=$roots")
+                            }
+                        }
                         .Some(err) => std.sys.Stdio.eprintln("light-cljs: $err")
                     }
                 }

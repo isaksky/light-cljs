@@ -244,24 +244,50 @@ pub fn ReplSession.from_bbps_bytes(
     finalize_repl_session(move vm, opts, roots)
 }
 
-pub fn ReplSession.new_cached(
+pub fn ReplSession.new_cached_in(
+    dir: str
     opts: light_cljs.eval_cli.EvalCliOptions
     roots: [str]
-) -> Result<ReplSession, str> needs { std.sys.Env, std.sys.Fs } {
+) -> Result<ReplSession, str> needs { std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
     let key = bbp.vm.runtime_cache.cache_key_hex("rt-v2", rt_src, "repl-base-v3")
-    if bbp.vm.runtime_cache.load_cached_image("rt-v2", key) is .Some(bytes) {
-        if ReplSession.from_bbps_bytes(bytes, opts, roots) is .Ok(s) {
-            return .Ok(move s)
+    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("rt-v2", key))
+    let has_file = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if has_file {
+        if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+            if ReplSession.from_bbps_bytes(bytes, opts, roots) is .Ok(s) {
+                return .Ok(move s)
+            }
         }
     }
     let vm = boot_base_repl_vm()?
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
         let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("rt-v2", key, img)
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if mk_ok {
+            let wrote = try {
+                std.sys.Fs.write_atomic(path, img)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = wrote
+        }
     }
     finalize_repl_session(move vm, opts, roots)
+}
+
+pub fn ReplSession.new_cached(
+    opts: light_cljs.eval_cli.EvalCliOptions
+    roots: [str]
+) -> Result<ReplSession, str> needs { std.sys.Env, std.sys.Fs } {
+    ReplSession.new_cached_in(bbp.vm.runtime_cache.temp_cache_dir(), opts, roots)
 }
 
 pub fn ReplSession.collect_gc(mut s: ReplSession) -> bbp.vm.reclaim.GcStats {

@@ -46,6 +46,7 @@ pub struct NamespacePublication {
     pub entered_engine: bool
     pub reflected_namespaces: Vec<str>
     pub observations: light_cljs.dependency_manifest.ObservationLog
+    pub macro_calls: u64
 }
 
 priv fn clone_str_set(src: Set<str>) -> Set<str> {
@@ -450,6 +451,10 @@ priv fn analyze_overlay_impl(
     let ns_root = light_cljs.ir.ExprId { index: s_exprs }
     let err_out: Option<LocatedAnalysisError> = .None
     let had_mh = mh_opt.is_some()
+    let mc_before: u64 = match mh_opt {
+        .Some(mh_v) => mh_v.macro_call_count
+        .None => 0
+    }
     let mh_slot: Option<light_cljs.macro_host.MacroHost> = move mh_opt
     let a_opt: Option<Analyzer> = .None
 
@@ -631,6 +636,7 @@ priv fn analyze_overlay_impl(
     let entered_engine = a.entered_engine
     let cb_out = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     let mh_out = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
+    let mc_delta = if mh_out.macro_call_count > mc_before { mh_out.macro_call_count - mc_before } else { 0 }
     let side_items_v = mh_out.side_effect_exprs.items_view()
     let side_effect_exprs: Vec<u64> = Vec.with_capacity(side_items_v.len())
     let obs_out = mh_out.take_observation_log()
@@ -711,6 +717,7 @@ priv fn analyze_overlay_impl(
             entered_engine
             reflected_namespaces: move reflected_namespaces
             observations: move obs_out
+            macro_calls: mc_delta
         }, move cb_out)),
         move mh_back,
         false,
@@ -832,6 +839,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     a.checked_array_exprs = move new_checked
 
     na.macro_host.merge_observation_log(published.observations)
+    na.add_macro_calls(published.source_index, published.macro_calls)
     for si in 0..published.side_effect_exprs.len() {
         let se = published.side_effect_exprs[si]
         if se >= published.first_expr {
@@ -952,6 +960,7 @@ pub struct DeferredUnitPublication {
     macro_function_expr: Option<light_cljs.ir.ExprId>
     pub added_global_keys: Vec<(str, str)>
     pub observations: light_cljs.dependency_manifest.ObservationLog
+    pub macro_calls: u64
 }
 
 pub struct DeferredUnitResult {
@@ -1366,7 +1375,9 @@ priv fn analyze_deferred_unit_job_impl(
         job_scope_override
     )
     configure_delta_analyzer(mut a, s_exprs, s_locals, s_recurs, s_strings, s_named, s_globals, s_js, s_ns, s_lazy_ns)
+    let mc_before: u64 = 0
     if move mh_opt is .Some(mh) {
+        mc_before = mh.macro_call_count
         a.macro_host = move mh
     }
     a.deferred_unit = true
@@ -1487,6 +1498,7 @@ priv fn analyze_deferred_unit_job_impl(
         }
     }
     let obs_out = mh_out.take_observation_log()
+    let mc_delta = if mh_out.macro_call_count > mc_before { mh_out.macro_call_count - mc_before } else { 0 }
     if had_mh {
         mh_out.side_effect_exprs.clear()
     }
@@ -1514,6 +1526,7 @@ priv fn analyze_deferred_unit_job_impl(
         macro_function_expr: macro_fn_expr
         added_global_keys: move added_keys
         observations: move obs_out
+        macro_calls: mc_delta
     }
     (
         DeferredUnitResult {
@@ -1583,6 +1596,8 @@ pub fn NamespaceAnalysis.drain_front_with_results_io(
         return .Ok((.None, 0, 0))
     }
     let reg_before = na.macro_host.registration_version
+    let mc_before = na.macro_host.macro_call_count
+    let pn_src_idx = pn.analyzer.source_index
     let pn_ns = pn.analyzer.ns.clone()
     let pn_had_ch = pn.analyzer.compile_half || pn.analyzer.two_file_active
     let had_macro_unit = for ui in 0..pn.analyzer.deferred.len() {
@@ -1667,6 +1682,9 @@ pub fn NamespaceAnalysis.drain_front_with_results_io(
                             let _ = pn.analyzer.checked_array_exprs.insert(ids.expr(du_pub.checked_array_exprs[ci]))
                         }
                         pn.analyzer.macro_host.merge_observation_log(du_pub.observations)
+                        if du_pub.macro_calls > 0 {
+                            pn.analyzer.macro_host.macro_call_count += du_pub.macro_calls
+                        }
                         for si in 0..du_pub.side_effect_exprs.len() {
                             let _ = pn.analyzer.macro_host.side_effect_exprs.insert(
                                 ids.expr(light_cljs.ir.ExprId { index: du_pub.side_effect_exprs[si] }).index
@@ -1802,6 +1820,9 @@ pub fn NamespaceAnalysis.drain_front_with_results_io(
     na.globals = pn.analyzer.globals
     na.core_bindings = move pn.analyzer.core_bindings
     na.macro_host = move pn.analyzer.macro_host
+    if na.macro_host.macro_call_count > mc_before {
+        na.add_macro_calls(pn_src_idx, na.macro_host.macro_call_count - mc_before)
+    }
     na.record_field_counts = std.mem.replace(mut pn.analyzer.record_field_counts, Map.new())
     na.global_mutations = std.mem.replace(mut pn.analyzer.global_mutations, [])
     na.active_snapshot_watermark = pn.analyzer.active_snapshot_watermark

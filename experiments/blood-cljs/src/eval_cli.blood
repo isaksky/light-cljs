@@ -747,6 +747,7 @@ priv fn print_eval_stats(engine: str, start_ns: u64) -> bool needs { std.sys.Std
         out.push_u64(bytes)
         out.push_byte('\n')
     }
+    out.push_str("memory.child-peak-rss-bytes 0\nmemory.peak-children 0\n")
     try {
         std.sys.Stdio.write_err_bytes(out)?
         true

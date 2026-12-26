@@ -1138,12 +1138,19 @@ priv fn run_one_build(
     let ns_stats: Vec<light_cljs.compile_stats.NamespaceStats> = []
     if f.stats {
         for ni in 0..compiled.program.namespaces.len() {
+            let mc: u64 = if ni < compiled.stats.macro_calls_by_ns.len() { compiled.stats.macro_calls_by_ns[ni] } else { 0 }
             ns_stats.push(light_cljs.compile_stats.NamespaceStats {
                 name: compiled.program.namespaces[ni].clone()
-                macro_calls: 0
+                macro_calls: mc
             })
         }
     }
+    let total_resolve_parse_ns = resolve_parse_ns + compiled.stats.resolve_parse_ns
+    let excl_analysis_ns = compiled.stats.analysis_ns
+    let deferred_units_ns = compiled.stats.deferred_units_ns
+    let total_macro_calls = compiled.stats.total_macro_calls
+    let live_after_compile = compiled.stats.live
+    let _ = analysis_ns
     let prepare_ns: u64 = 0
     let emission_ns: u64 = 0
     let write_ns: u64 = 0
@@ -1302,13 +1309,16 @@ priv fn run_one_build(
             cache_counts_opt = .Some(move cc)
         }
         let st = light_cljs.compile_stats.CompileStats.new()
-        st.phases.resolve_parse_ns = resolve_parse_ns
-        st.phases.analysis_ns = analysis_ns
+        st.phases.resolve_parse_ns = total_resolve_parse_ns
+        st.phases.analysis_ns = excl_analysis_ns
+        st.phases.deferred_units_ns = deferred_units_ns
         st.phases.prepare_application_ns = prepare_ns
         st.phases.emission_ns = emission_ns
         st.phases.write_ns = write_ns
         st.wall_ns = wall_ns
+        st.macro_calls = total_macro_calls
         st.namespaces = move ns_stats
+        st.memory.live = .Some(live_after_compile)
         st.cache = move cache_counts_opt
         let sf_resolved: Option<str> = match f.stats_file {
             .Some(sf) => .Some(cf.resolve(sf))

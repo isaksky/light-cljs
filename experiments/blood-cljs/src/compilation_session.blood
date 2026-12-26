@@ -9,6 +9,7 @@ pub linear struct CompilationSession {
     pub caps: EngineWorkerCapabilities
     pub catalog: SharedCatalog
     pub engine_snapshot: EngineSnapshot
+    pub live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
 }
 
 pub fn CompilationSession.new(slots: light_cljs.scheduler.Slots) -> CompilationSession {
@@ -19,6 +20,7 @@ pub fn CompilationSession.new(slots: light_cljs.scheduler.Slots) -> CompilationS
         caps
         catalog: SharedCatalog.new()
         engine_snapshot: EngineSnapshot.empty(0)
+        live: std.sync.Shared.new(light_cljs.compile_stats.AtomicLiveCounters.new())
     }
 }
 
@@ -37,7 +39,16 @@ pub fn CompilationSession.with_bbps_engine(slots: light_cljs.scheduler.Slots, ma
         caps
         catalog: SharedCatalog.new()
         engine_snapshot: EngineSnapshot.empty(0)
+        live: std.sync.Shared.new(light_cljs.compile_stats.AtomicLiveCounters.new())
     }
+}
+
+pub fn CompilationSession.live_counts(s: CompilationSession) -> light_cljs.compile_stats.LiveCounts {
+    std.sync.Shared.with(s.live) { c => c.snapshot() }
+}
+
+pub fn CompilationSession.live_share(s: CompilationSession) -> std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters> {
+    s.live.share()
 }
 
 pub fn CompilationSession.publish_engine_snapshot(mut s: CompilationSession, move snap: EngineSnapshot) {
@@ -45,7 +56,6 @@ pub fn CompilationSession.publish_engine_snapshot(mut s: CompilationSession, mov
 }
 
 /// Number of engine-enabled worker isolates admitted by policy and capabilities.
-/// Returns `0` while Track 1 BBPS v1 snapshot/fork is not yet enabled.
 pub fn CompilationSession.engine_worker_count(s: CompilationSession) -> u64 {
     if !s.caps.bbps_fork_available {
         return 0
@@ -81,6 +91,7 @@ pub fn CompilationSession.counters(s: CompilationSession) -> PoolCounters {
 }
 
 pub fn CompilationSession.close(move s: CompilationSession) {
-    let CompilationSession { catalog, .. } = s
+    let CompilationSession { catalog, live, .. } = s
     catalog.release()
+    std.sync.Shared.release(move live)
 }

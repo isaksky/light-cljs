@@ -290,3 +290,91 @@ test "stage8 dev_server and dev_nrepl cached boot inside fork" {
         }
     }
 }
+
+test "stage8 atomic live counters, compiler phase stats, and dev session live counts" {
+    let ac = light_cljs.compile_stats.AtomicLiveCounters.new()
+    assert ac.snapshot() == light_cljs.compile_stats.LiveCounts.zero()
+    ac.add_engines(1)
+    ac.add_handles(5)
+    let snap = ac.snapshot()
+    assert snap.artifacts == 0
+    assert snap.engines == 1
+    assert snap.engine_handles == 5
+    assert snap.bridge_payloads == 0
+    assert snap.summary() == "artifacts=0 engines=1 engine-handles=5 bridge-payloads=0"
+    ac.sub_engines(1)
+    ac.sub_handles(5)
+    assert ac.snapshot() == light_cljs.compile_stats.LiveCounts.zero()
+
+    provide { std.sys.Host } {
+      provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("demo/macros.cljs", "(ns demo.macros)\n(defmacro twice [x] (list '+ x x))\n"),
+            ("demo/a.cljs", "(ns demo.a (:require [demo.macros :as m]))\n(def va (m/twice 10))\n"),
+            ("demo/b.cljs", "(ns demo.b (:require [demo.a :as a] [demo.macros :refer [twice]]))\n(def vb (+ a/va (twice 11)))\n")
+        ]
+        for jobs in [1u64, 4u64] {
+            let prov = light_cljs.source_provider.MemorySourceProvider.new(files.view_of())
+            let cfg = light_cljs.compiler.CompileConfig {
+                options: light_cljs.analyzer.default_options()
+                slots: light_cljs.scheduler.Slots { count: jobs }
+                assertions_enabled: true
+                scope_override: .None
+            }
+            let compiled = light_cljs.compiler.analyze_entry_with_backend("demo.b", .None, .Memory(move prov), cfg) catch {
+                e => {
+                    let _ = e.format()
+                    assert false
+                    return
+                }
+            }
+            assert compiled.stats.resolve_parse_ns > 0
+            assert compiled.stats.total_macro_calls == 2
+            assert compiled.stats.live == light_cljs.compile_stats.LiveCounts.zero()
+            let st = light_cljs.compile_stats.CompileStats.new()
+            light_cljs.compile_cli.apply_compiled_stats(mut st, compiled.stats, compiled.program.namespaces.view_of(), 0)
+            assert st.phases.resolve_parse_ns > 0
+            assert st.macro_calls == 2
+            let rep = st.report()
+            assert rep.contains("demo.a 1\n")
+            assert rep.contains("demo.b 1\n")
+        }
+
+        // DevSession live counts & value roots before and after macro expansion.
+        let ds = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
+        assert ds.live_counts() == light_cljs.compile_stats.LiveCounts.zero()
+        assert ds.value_roots() == 0
+        let acts = ds.source(light_cljs.source_provider.SourceInput.new("<test>.cljs", "(ns demo.m) (defmacro inc2 [x] `(+ ~x 2)) (inc2 40)"))
+        assert !acts.is_empty()
+        ds.collect_garbage()
+        let lc = ds.live_counts()
+        assert lc.engines == 1
+        assert lc.engine_handles == 5
+        assert ds.value_roots() == 0
+
+        // ReplSession.new_cached_in cold write + warm hit.
+        let tmp = std.r#test.TempDir.with_prefix("blood-stage8-repl-cache") catch {
+            std.sys.IoError { .. } => { assert false; return }
+        }
+        let cdir = tmp.path().clone()
+        let opts = light_cljs.eval_cli.EvalCliOptions.new(true)
+        let r1 = light_cljs.repl_session.ReplSession.new_cached_in(cdir, opts, [])
+        match r1 {
+            .Ok(s1) => {
+                let o1 = s1.eval_form_text("<repl>", "(+ 1 2)", 1, 1)
+                assert o1.ok && o1.printed == "3"
+            }
+            .Err(_) => assert false
+        }
+        let r2 = light_cljs.repl_session.ReplSession.new_cached_in(cdir, opts, [])
+        match r2 {
+            .Ok(s2) => {
+                let o2 = s2.eval_form_text("<repl>", "(+ 40 2)", 1, 1)
+                assert o2.ok && o2.printed == "42"
+            }
+            .Err(_) => assert false
+        }
+        tmp.close_quiet()
+      }
+    }
+}

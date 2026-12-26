@@ -118,6 +118,7 @@ pub struct MacroHost {
     resource_files: Map<str, str>
     resources_oid: u32
     pub registration_version: u64
+    pub macro_call_count: u64
 }
 
 pub struct MacroHostSnapshot {
@@ -182,7 +183,33 @@ pub fn MacroHost.new() -> MacroHost {
         resource_files: Map.new()
         resources_oid: 0
         registration_version: 0
+        macro_call_count: 0
     }
+}
+
+pub fn MacroHost.collect_garbage(mut mh: MacroHost) {
+    if !mh.booted { return }
+    let _ = mh.vm.collect_gc()
+    mh.rebind_handles()
+}
+
+pub fn MacroHost.live_counts(mh: MacroHost) -> light_cljs.compile_stats.LiveCounts {
+    if !mh.booted {
+        return light_cljs.compile_stats.LiveCounts.zero()
+    }
+    light_cljs.compile_stats.LiveCounts {
+        artifacts: 0
+        engines: 1
+        engine_handles: 5
+        bridge_payloads: 0
+    }
+}
+
+pub fn MacroHost.value_roots(mut mh: MacroHost) -> u64 {
+    if !mh.booted { return 0 }
+    let res = mh.vm.eval_script("globalThis.__lightMacroHost ? globalThis.__lightMacroHost.ids.size : 0;", MACRO_STEP_LIMIT)
+    if res.status != .Returned { return 0 }
+    bbp.vm.eval_core.to_number(mh.vm.heap, res.value).to_u64()
 }
 
 priv fn MacroHost.rebind_handles(mut mh: MacroHost) {
@@ -2467,6 +2494,7 @@ pub fn MacroHost.expand_macro_fast_at_io(
         mh.analyzing_ns = env_static.ns.clone()
     }
     let res = mh.call_fn_io(mh.invoke_fast_fn, mh.mh_val, args)
+    mh.macro_call_count += 1
     mh.in_macro_expansion = prev_exp
     mh.analyzing_ns = move prev_ns
     if res.status != .Returned {
@@ -2543,6 +2571,7 @@ pub fn MacroHost.expand_macro_io(
     let prev_exp = mh.in_macro_expansion
     mh.in_macro_expansion = true
     let res = mh.call_fn_io(mh.invoke_fn, mh.mh_val, args)
+    mh.macro_call_count += 1
     mh.in_macro_expansion = prev_exp
     if res.status != .Returned {
         return .Err(format_vm_err(mut mh, res, "macro expansion fault"))

@@ -117,8 +117,87 @@ pub struct LiveCounts {
     pub bridge_payloads: u64
 }
 
+pub fn LiveCounts.zero() -> LiveCounts {
+    LiveCounts {
+        artifacts: 0
+        engines: 0
+        engine_handles: 0
+        bridge_payloads: 0
+    }
+}
+
+pub fn LiveCounts.add(a: LiveCounts, b: LiveCounts) -> LiveCounts {
+    LiveCounts {
+        artifacts: a.artifacts + b.artifacts
+        engines: a.engines + b.engines
+        engine_handles: a.engine_handles + b.engine_handles
+        bridge_payloads: a.bridge_payloads + b.bridge_payloads
+    }
+}
+
 pub fn LiveCounts.summary(l: LiveCounts) -> str {
     "artifacts=${l.artifacts} engines=${l.engines} engine-handles=${l.engine_handles} bridge-payloads=${l.bridge_payloads}"
+}
+
+pub struct AtomicLiveCounters {
+    pub artifacts: std.sync.Atomic<u64>
+    pub engines: std.sync.Atomic<u64>
+    pub engine_handles: std.sync.Atomic<u64>
+    pub bridge_payloads: std.sync.Atomic<u64>
+}
+
+pub fn AtomicLiveCounters.new() -> AtomicLiveCounters {
+    AtomicLiveCounters {
+        artifacts: std.sync.Atomic.new(0u64)
+        engines: std.sync.Atomic.new(0u64)
+        engine_handles: std.sync.Atomic.new(0u64)
+        bridge_payloads: std.sync.Atomic.new(0u64)
+    }
+}
+
+pub fn AtomicLiveCounters.add_engines(c: AtomicLiveCounters, n: u64) {
+    let _ = c.engines.fetch_add(n, .Relaxed)
+}
+
+pub fn AtomicLiveCounters.sub_engines(c: AtomicLiveCounters, n: u64) {
+    let _ = c.engines.fetch_sub(n, .Relaxed)
+}
+
+pub fn AtomicLiveCounters.add_handles(c: AtomicLiveCounters, n: u64) {
+    let _ = c.engine_handles.fetch_add(n, .Relaxed)
+}
+
+pub fn AtomicLiveCounters.sub_handles(c: AtomicLiveCounters, n: u64) {
+    let _ = c.engine_handles.fetch_sub(n, .Relaxed)
+}
+
+pub fn AtomicLiveCounters.snapshot(c: AtomicLiveCounters) -> LiveCounts {
+    LiveCounts {
+        artifacts: c.artifacts.load(.Relaxed)
+        engines: c.engines.load(.Relaxed)
+        engine_handles: c.engine_handles.load(.Relaxed)
+        bridge_payloads: c.bridge_payloads.load(.Relaxed)
+    }
+}
+
+pub struct CompilerPhaseStats {
+    pub resolve_parse_ns: u64
+    pub analysis_ns: u64
+    pub deferred_units_ns: u64
+    pub macro_calls_by_ns: Vec<u64>
+    pub total_macro_calls: u64
+    pub live: LiveCounts
+}
+
+pub fn CompilerPhaseStats.zero() -> CompilerPhaseStats {
+    CompilerPhaseStats {
+        resolve_parse_ns: 0
+        analysis_ns: 0
+        deferred_units_ns: 0
+        macro_calls_by_ns: []
+        total_macro_calls: 0
+        live: LiveCounts.zero()
+    }
 }
 
 @derive(Eq, Show)

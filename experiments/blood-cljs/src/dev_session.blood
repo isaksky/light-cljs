@@ -796,6 +796,18 @@ pub fn DevSession.take_observation_log(mut s: DevSession) -> light_cljs.dependen
     s.compiler.take_observation_log()
 }
 
+pub fn DevSession.collect_garbage(mut s: DevSession) {
+    s.compiler.state.macro_host.collect_garbage()
+}
+
+pub fn DevSession.live_counts(s: DevSession) -> light_cljs.compile_stats.LiveCounts {
+    s.compiler.state.macro_host.live_counts()
+}
+
+pub fn DevSession.value_roots(mut s: DevSession) -> u64 {
+    s.compiler.state.macro_host.value_roots()
+}
+
 pub fn DevSession.next_form(
     mut s: DevSession
     src: light_cljs.source_provider.SourceInput

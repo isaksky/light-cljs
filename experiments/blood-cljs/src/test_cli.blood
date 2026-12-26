@@ -458,12 +458,19 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
     let ns_stats: Vec<light_cljs.compile_stats.NamespaceStats> = []
     if opts.stats {
         for ni in 0..compiled.program.namespaces.len() {
+            let mc: u64 = if ni < compiled.stats.macro_calls_by_ns.len() { compiled.stats.macro_calls_by_ns[ni] } else { 0 }
             ns_stats.push(light_cljs.compile_stats.NamespaceStats {
                 name: compiled.program.namespaces[ni].clone()
-                macro_calls: 0
+                macro_calls: mc
             })
         }
     }
+    let total_resolve_parse_ns = resolve_parse_ns + compiled.stats.resolve_parse_ns
+    let excl_analysis_ns = compiled.stats.analysis_ns
+    let deferred_units_ns = compiled.stats.deferred_units_ns
+    let total_macro_calls = compiled.stats.total_macro_calls
+    let live_after_compile = compiled.stats.live
+    let _ = analysis_ns
     let ctx = light_cljs.application.PrepareContext.for_level(.Prepare, false)
     let tp0 = std.perf.now_ns()
     let prepared = light_cljs.application.prepare_owned_application_with_slots(
@@ -478,12 +485,15 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
     let emission_ns = std.perf.now_ns() - te0
     if opts.stats {
         let st = light_cljs.compile_stats.CompileStats.new()
-        st.phases.resolve_parse_ns = resolve_parse_ns
-        st.phases.analysis_ns = analysis_ns
+        st.phases.resolve_parse_ns = total_resolve_parse_ns
+        st.phases.analysis_ns = excl_analysis_ns
+        st.phases.deferred_units_ns = deferred_units_ns
         st.phases.prepare_application_ns = prepare_ns
         st.phases.emission_ns = emission_ns
         st.wall_ns = std.perf.now_ns() - t_start
+        st.macro_calls = total_macro_calls
         st.namespaces = move ns_stats
+        st.memory.live = .Some(live_after_compile)
         st.cache = move cache_counts_opt
         light_cljs.compile_cli.report_compile_stats(mut st, .None) catch {
             light_cljs.compile_cli.CliError { msg } => return .Err(msg)

@@ -494,6 +494,26 @@ pub fn write_named_files(out_dir: str, files: [(str, str)]) needs { std.sys.Fs }
     }
 }
 
+pub fn apply_compiled_stats(
+    mut st: light_cljs.compile_stats.CompileStats
+    cstats: light_cljs.compile_stats.CompilerPhaseStats
+    ns_names: [str]
+    cli_resolve_ns: u64
+) {
+    st.phases.resolve_parse_ns = cli_resolve_ns + cstats.resolve_parse_ns
+    st.phases.analysis_ns = cstats.analysis_ns
+    st.phases.deferred_units_ns = cstats.deferred_units_ns
+    st.macro_calls = cstats.total_macro_calls
+    st.memory.live = .Some(cstats.live)
+    for ni in 0..ns_names.len() {
+        let mc: u64 = if ni < cstats.macro_calls_by_ns.len() { cstats.macro_calls_by_ns[ni] } else { 0 }
+        st.namespaces.push(light_cljs.compile_stats.NamespaceStats {
+            name: ns_names[ni].clone()
+            macro_calls: mc
+        })
+    }
+}
+
 pub fn report_compile_stats(
     mut stats: light_cljs.compile_stats.CompileStats
     stats_file: Option<str>
@@ -501,13 +521,11 @@ pub fn report_compile_stats(
     if stats.memory.peak_rss.is_none() {
         stats.memory.peak_rss = light_cljs.compile_stats.peak_rss()
     }
+    if stats.memory.child_peak_rss.is_none() {
+        stats.memory.child_peak_rss = .Some(0)
+    }
     if stats.memory.live.is_none() {
-        stats.memory.live = .Some(light_cljs.compile_stats.LiveCounts {
-            artifacts: 0
-            engines: 0
-            engine_handles: 0
-            bridge_payloads: 0
-        })
+        stats.memory.live = .Some(light_cljs.compile_stats.LiveCounts.zero())
     }
     std.sys.Stdio.write_err_bytes(stats.report()) catch {
         std.sys.IoError { kind, .. } => fail CliError { msg: "stderr write failed: ${kind.message()}" }
@@ -664,12 +682,19 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
     let ns_stats: Vec<light_cljs.compile_stats.NamespaceStats> = []
     if f.stats {
         for ni in 0..compiled.program.namespaces.len() {
+            let mc: u64 = if ni < compiled.stats.macro_calls_by_ns.len() { compiled.stats.macro_calls_by_ns[ni] } else { 0 }
             ns_stats.push(light_cljs.compile_stats.NamespaceStats {
                 name: compiled.program.namespaces[ni].clone()
-                macro_calls: 0
+                macro_calls: mc
             })
         }
     }
+    let total_resolve_parse_ns = resolve_parse_ns + compiled.stats.resolve_parse_ns
+    let excl_analysis_ns = compiled.stats.analysis_ns
+    let deferred_units_ns = compiled.stats.deferred_units_ns
+    let total_macro_calls = compiled.stats.total_macro_calls
+    let live_after_compile = compiled.stats.live
+    let _ = analysis_ns
     let prepare_ns: u64 = 0
     let emission_ns: u64 = 0
     let write_ns: u64 = 0
@@ -724,11 +749,14 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             write_ns = std.perf.now_ns() - tw0
             if f.stats {
                 let st = light_cljs.compile_stats.CompileStats.new()
-                st.phases.resolve_parse_ns = resolve_parse_ns
-                st.phases.analysis_ns = analysis_ns
+                st.phases.resolve_parse_ns = total_resolve_parse_ns
+                st.phases.analysis_ns = excl_analysis_ns
+                st.phases.deferred_units_ns = deferred_units_ns
                 st.phases.write_ns = write_ns
                 st.wall_ns = std.perf.now_ns() - t_start
+                st.macro_calls = total_macro_calls
                 st.namespaces = move ns_stats
+                st.memory.live = .Some(live_after_compile)
                 st.cache = move cache_counts_opt
                 let rres = try report_compile_stats(mut st, f.stats_file)
                 if rres is .Err(CliError { msg }) {
@@ -807,11 +835,14 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                             cache_counts_opt = .Some(move cc)
                         }
                         let st = light_cljs.compile_stats.CompileStats.new()
-                        st.phases.resolve_parse_ns = resolve_parse_ns
-                        st.phases.analysis_ns = analysis_ns
+                        st.phases.resolve_parse_ns = total_resolve_parse_ns
+                        st.phases.analysis_ns = excl_analysis_ns
+                        st.phases.deferred_units_ns = deferred_units_ns
                         st.phases.write_ns = write_ns
                         st.wall_ns = std.perf.now_ns() - t_start
+                        st.macro_calls = total_macro_calls
                         st.namespaces = move ns_stats
+                        st.memory.live = .Some(live_after_compile)
                         st.cache = move cache_counts_opt
                         let rres = try report_compile_stats(mut st, f.stats_file)
                         if rres is .Err(CliError { msg }) {
@@ -873,13 +904,16 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                 cache_counts_opt = .Some(move cc)
             }
             let st = light_cljs.compile_stats.CompileStats.new()
-            st.phases.resolve_parse_ns = resolve_parse_ns
-            st.phases.analysis_ns = analysis_ns
+            st.phases.resolve_parse_ns = total_resolve_parse_ns
+            st.phases.analysis_ns = excl_analysis_ns
+            st.phases.deferred_units_ns = deferred_units_ns
             st.phases.prepare_application_ns = prepare_ns
             st.phases.emission_ns = emission_ns
             st.phases.write_ns = write_ns
             st.wall_ns = std.perf.now_ns() - t_start
+            st.macro_calls = total_macro_calls
             st.namespaces = move ns_stats
+            st.memory.live = .Some(live_after_compile)
             st.cache = move cache_counts_opt
             let rres = try report_compile_stats(mut st, f.stats_file)
             if rres is .Err(CliError { msg }) {
@@ -931,13 +965,16 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             cache_counts_opt = .Some(move cc)
         }
         let st = light_cljs.compile_stats.CompileStats.new()
-        st.phases.resolve_parse_ns = resolve_parse_ns
-        st.phases.analysis_ns = analysis_ns
+        st.phases.resolve_parse_ns = total_resolve_parse_ns
+        st.phases.analysis_ns = excl_analysis_ns
+        st.phases.deferred_units_ns = deferred_units_ns
         st.phases.prepare_application_ns = prepare_ns
         st.phases.emission_ns = emission_ns
         st.phases.write_ns = write_ns
         st.wall_ns = std.perf.now_ns() - t_start
+        st.macro_calls = total_macro_calls
         st.namespaces = move ns_stats
+        st.memory.live = .Some(live_after_compile)
         st.cache = move cache_counts_opt
         let rres = try report_compile_stats(mut st, f.stats_file)
         if rres is .Err(CliError { msg }) {

@@ -1117,7 +1117,11 @@ priv fn handle_eval(
                 .None => .None
             }
         }
-        match light_cljs.dev_server.load_or_boot_repl_cached(cache_dir, eopts, source_roots) {
+        let boot_res = match cache_dir {
+            .Some(dir) => light_cljs.repl_session.ReplSession.new_cached_in(dir, eopts, source_roots)
+            .None => light_cljs.repl_session.ReplSession.new(eopts, source_roots)
+        }
+        match move boot_res {
             .Ok(rs) => repl_opt = .Some(move rs)
             .Err(err) => {
                 let d = light_cljs.bencode.BencodeDoc.new()

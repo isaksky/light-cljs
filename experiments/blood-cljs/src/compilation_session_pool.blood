@@ -320,6 +320,20 @@ pub fn EngineWorkerSlot.retire(mut slot: EngineWorkerSlot) {
     slot.has_macro_redef = false
 }
 
+pub fn EngineWorkerSlot.retire_tracked(
+    mut slot: EngineWorkerSlot
+    live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+) {
+    if slot.host is .Some(h) {
+        let lc = h.live_counts()
+        std.sync.Shared.with(live) { c =>
+            if lc.engines > 0 { c.sub_engines(lc.engines) }
+            if lc.engine_handles > 0 { c.sub_handles(lc.engine_handles) }
+        }
+    }
+    slot.retire()
+}
+
 pub linear enum PoolWorkItem {
     TopLevel(light_cljs.parallel_top_level.TopLevelWorkItem)
     DeferredUnit(light_cljs.analyzer.DeferredUnitJob)
@@ -469,6 +483,18 @@ pub fn run_pool_worker_io(
     work_ch: std.sync.Channel<PoolWorkItem>
     done_ch: std.sync.Channel<PoolOutcome>
 ) needs { light_cljs.build_services.ResourceIo } {
+    let live = std.sync.Shared.new(light_cljs.compile_stats.AtomicLiveCounters.new())
+    run_pool_worker_io_tracked(slot_id, caps, work_ch, done_ch, live.share())
+    std.sync.Shared.release(move live)
+}
+
+pub fn run_pool_worker_io_tracked(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    work_ch: std.sync.Channel<PoolWorkItem>
+    done_ch: std.sync.Channel<PoolOutcome>
+    move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+) needs { light_cljs.build_services.ResourceIo } {
     let cb = light_cljs.compiler_reader.CoreBindings.new()
     let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
     loop {
@@ -489,8 +515,12 @@ pub fn run_pool_worker_io(
                         && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= tl_item.eng_cursor)
                             || (eng_slot.macro_version == tl_item.snap_macro_version && eng_slot.prefix_cursor == tl_item.eng_cursor))
                     if !ready {
+                        let had_host = eng_slot.host.is_some()
                         let forked = tl_item.engine_snap.try_fork_slot_io(mut eng_slot)
                         if !forked {
+                            if had_host && eng_slot.host.is_none() {
+                                std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                            }
                             let src_idx = tl_item.source_index
                             tl_item.release()
                             let _ = done_ch.send(.TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg {
@@ -498,6 +528,9 @@ pub fn run_pool_worker_io(
                                 outcome: .NeedsEngine
                             }))
                             continue
+                        }
+                        if !had_host && eng_slot.host.is_some() {
+                            std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
                         }
                     }
                     let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
@@ -514,6 +547,7 @@ pub fn run_pool_worker_io(
                     )
                     cb = move cb2
                     if poison {
+                        std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
                         eng_slot.retire()
                     } else {
                         eng_slot.host = .Some(move mh_back)
@@ -542,8 +576,12 @@ pub fn run_pool_worker_io(
                         && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= du_job.eng_cursor)
                             || (eng_slot.macro_version == du_job.snap_macro_version && eng_slot.prefix_cursor == du_job.eng_cursor))
                     if !ready {
+                        let had_host = eng_slot.host.is_some()
                         let forked = du_job.engine_snap.try_fork_slot_io(mut eng_slot)
                         if !forked {
+                            if had_host && eng_slot.host.is_none() {
+                                std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                            }
                             let pidx = du_job.pending_index
                             let uidx = du_job.unit_index
                             du_job.release()
@@ -553,6 +591,9 @@ pub fn run_pool_worker_io(
                                 publication: .None
                             }))
                             continue
+                        }
+                        if !had_host && eng_slot.host.is_some() {
+                            std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
                         }
                     }
                     let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
@@ -571,6 +612,7 @@ pub fn run_pool_worker_io(
                     )
                     cb = move cb2
                     if poison {
+                        std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
                         eng_slot.retire()
                     } else {
                         eng_slot.host = .Some(move mh_back)
@@ -584,5 +626,6 @@ pub fn run_pool_worker_io(
             }
         }
     }
-    eng_slot.retire()
+    eng_slot.retire_tracked(live)
+    std.sync.Shared.release(move live)
 }
