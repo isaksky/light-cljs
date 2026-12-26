@@ -1111,7 +1111,8 @@ priv fn run_one_build(
         options: aopts,
         slots,
         assertions_enabled: !elide,
-        scope_override: .None
+        scope_override: .None,
+        trace_enabled: f.stats_file.is_some()
     }
     let bcfg = build_configuration_from_settings(s, f, release, test_opt.is_some(), words)?
     let copts_opt = cache_options_from_settings(cf, s, f)
@@ -1122,7 +1123,14 @@ priv fn run_one_build(
     let compiled = match move copts_opt {
         .Some(copts) => {
             let cc = light_cljs.compiler.analyze_module_from_roots_cached_with_config(mod_plan, roots.view_of(), cfg, copts, bcfg) catch {
-                err => fail fail_words(words, err.format())
+                err => {
+                    let sf_res: Option<str> = match f.stats_file { .Some(sf) => .Some(cf.resolve(sf)), .None => .None }
+                    let e_stats = std.mem.replace(mut err.stats, .None)
+                    let e_ns = std.mem.replace(mut err.ns_names, [])
+                    let e_cc = std.mem.replace(mut err.cache_counts, .None)
+                    light_cljs.compile_cli.report_failed_compile_stats(f.stats, sf_res, t0, resolve_parse_ns, move e_stats, e_ns.view_of(), move e_cc)
+                    fail fail_words(words, err.format())
+                }
             }
             cache_counts_opt = .Some(move cc.cache_counts)
             output_cache_opt = .Some(move cc.output_cache)
@@ -1130,10 +1138,18 @@ priv fn run_one_build(
         }
         .None => {
             light_cljs.compiler.analyze_module_from_roots_with_config(mod_plan, roots.view_of(), cfg, bcfg) catch {
-                err => fail fail_words(words, err.format())
+                err => {
+                    let sf_res: Option<str> = match f.stats_file { .Some(sf) => .Some(cf.resolve(sf)), .None => .None }
+                    let e_stats = std.mem.replace(mut err.stats, .None)
+                    let e_ns = std.mem.replace(mut err.ns_names, [])
+                    let e_cc = std.mem.replace(mut err.cache_counts, .None)
+                    light_cljs.compile_cli.report_failed_compile_stats(f.stats, sf_res, t0, resolve_parse_ns, move e_stats, e_ns.view_of(), move e_cc)
+                    fail fail_words(words, err.format())
+                }
             }
         }
     }
+    let compiled_trace_opt: Option<light_cljs.compile_trace.Trace> = std.mem.replace(mut compiled.stats.trace, .None)
     let analysis_ns = std.perf.now_ns() - t0
     let ns_stats: Vec<light_cljs.compile_stats.NamespaceStats> = []
     if f.stats {
@@ -1333,6 +1349,7 @@ priv fn run_one_build(
         st.namespaces = move ns_stats
         st.memory.live = .Some(live_after_compile)
         st.cache = move cache_counts_opt
+        st.trace = std.mem.replace(mut compiled_trace_opt, .None)
         let sf_resolved: Option<str> = match f.stats_file {
             .Some(sf) => .Some(cf.resolve(sf))
             .None => .None

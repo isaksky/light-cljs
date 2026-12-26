@@ -16,6 +16,9 @@ pub struct NamespaceCompileError {
     pub line: u64
     pub col: u64
     pub warnings: Vec<light_cljs.ir.AnalysisWarning>
+    pub stats: Option<light_cljs.compile_stats.CompilerPhaseStats> = .None
+    pub ns_names: Vec<str> = []
+    pub cache_counts: Option<light_cljs.compile_stats.CacheCounts> = .None
 }
 
 pub fn NamespaceCompileError.new(message: str) -> NamespaceCompileError {
@@ -176,6 +179,7 @@ priv struct NamespaceSource {
     tree_released: bool
     header_only: bool
     precomputed_desc: Option<light_cljs.parallel_top_level.TopLevelFileDesc>
+    load_ns: u64 = 0
 }
 
 priv struct ParsedTrees {
@@ -2959,6 +2963,7 @@ priv fn Loader.visit(mut ld: Loader, name: str) needs { std.sys.Fs } fails { Nam
         .Some(.Ok(f)) => move f
         .Some(.Err(e)) => fail e
         .None => {
+            let tl0 = std.perf.now_ns()
             let raw_opt = fetch_raw_source(ld.backend, name, ld.warning_mode, mut ld.raw_cache, mut ld.raw_err_cache)?
             let .Some(raw) = raw_opt else {
                 fail missing_ns_error(name)
@@ -2967,7 +2972,10 @@ priv fn Loader.visit(mut ld: Loader, name: str) needs { std.sys.Fs } fails { Nam
                 .Ok(f) => move f
                 .Err(e) => fail e
             }
-            finalize_parsed_source(move parsed, ld.backend, mut ld.raw_cache, mut ld.raw_exists, mut ld.raw_err_cache)?
+            let fin = finalize_parsed_source(move parsed, ld.backend, mut ld.raw_cache, mut ld.raw_exists, mut ld.raw_err_cache)?
+            let tl1 = std.perf.now_ns()
+            if tl1 > tl0 { fin.load_ns = tl1 - tl0 }
+            move fin
         }
     }
     ld.states.insert(name.clone(), 1u8)
@@ -3321,6 +3329,79 @@ priv fn visit_lazy_batch(
     let new_sw: Vec<light_cljs.ir.AnalysisWarning> = []
     source_warnings(ld.ordered.view_of(), loaded, options, mut new_sw)
     na.add_warnings(new_sw.view_of())
+    if na.trace_enabled() {
+        for i in loaded..ld.ordered.len() {
+            let f = ld.ordered[i]
+            na.trace_set_namespace(i, f.name, f.source.len(), f.reqs.view_of())
+            na.trace_add_load_ns(i, f.load_ns)
+        }
+    }
+}
+
+priv fn init_trace_for_loader(
+    mut na: light_cljs.analyzer.NamespaceAnalysis
+    ordered: [NamespaceSource]
+    t_trace_start: u64
+    t_after_load: u64
+) {
+    na.enable_trace(t_trace_start)
+    let elapsed_load = if t_after_load > t_trace_start { t_after_load - t_trace_start } else { 0 }
+    let sum_load: u64 = 0
+    for i in 0..ordered.len() {
+        sum_load += ordered[i].load_ns
+    }
+    for i in 0..ordered.len() {
+        let f = ordered[i]
+        na.trace_set_namespace(i, f.name, f.source.len(), f.reqs.view_of())
+        let li: u64 = if sum_load == 0 {
+            if ordered.len() > 0 { elapsed_load / ordered.len() } else { 0 }
+        } else if sum_load > elapsed_load {
+            (f.load_ns.to_f64() * elapsed_load.to_f64() / sum_load.to_f64()).to_u64()
+        } else {
+            f.load_ns
+        }
+        na.trace_add_load_ns(i, li)
+    }
+}
+
+priv fn attach_partial_stats(
+    move err: NamespaceCompileError
+    mut na: light_cljs.analyzer.NamespaceAnalysis
+    ordered: [NamespaceSource]
+    resolve_parse_ns: u64
+    t_an_start: u64
+    deferred_units_ns: u64
+    rp_before: u64
+    parsed_trees_peak: light_cljs.compile_stats.ParsedTreePeak
+    live: light_cljs.compile_stats.LiveCounts
+    move cache_counts_opt: Option<light_cljs.compile_stats.CacheCounts>
+) -> NamespaceCompileError {
+    let (mc_by_ns, mc_total) = na.macro_calls_summary(ordered.len())
+    let t_an_end = std.perf.now_ns()
+    let total_an_ns = if t_an_end > t_an_start { t_an_end - t_an_start } else { 0 }
+    let lazy_rp_ns = if resolve_parse_ns > rp_before { resolve_parse_ns - rp_before } else { 0 }
+    let raw_excl = if total_an_ns > deferred_units_ns + lazy_rp_ns { total_an_ns - deferred_units_ns - lazy_rp_ns } else { 0 }
+    let excl_an_ns = if raw_excl == 0 && total_an_ns > 0 { total_an_ns } else { raw_excl }
+    let du_counts = na.deferred_unit_counts()
+    let ns_names: Vec<str> = Vec.with_capacity(ordered.len())
+    for i in 0..ordered.len() { ns_names.push(ordered[i].name.clone()) }
+    let partial = light_cljs.compile_stats.CompilerPhaseStats {
+        resolve_parse_ns
+        analysis_ns: excl_an_ns
+        deferred_units_ns
+        macro_calls_by_ns: move mc_by_ns
+        total_macro_calls: mc_total
+        peak_macro_nodes: na.peak_macro_nodes()
+        deferred_units: move du_counts
+        parsed_trees: parsed_trees_peak
+        queued_ir: na.queued_ir_peak()
+        live
+        trace: na.finish_trace()
+    }
+    err.stats = .Some(move partial)
+    err.ns_names = move ns_names
+    err.cache_counts = move cache_counts_opt
+    move err
 }
 
 @derive(Copy)
@@ -3329,6 +3410,7 @@ pub struct CompileConfig {
     pub slots: light_cljs.scheduler.Slots
     pub assertions_enabled: bool
     pub scope_override: Option<u64>
+    pub trace_enabled: bool = false
 }
 
 pub fn CompileConfig.default_cfg() -> CompileConfig {
@@ -3543,7 +3625,9 @@ priv fn analyze_entry_with_backend_config_serial(
                 let src_idx = drain_indices[drain_head]
                 drain_head += 1
                 let t_du0 = std.perf.now_ns()
+                na.trace_push_frame(.Drain, src_idx.to_u32())
                 let dres = try na.drain_front_io()
+                na.trace_pop_frame()
                 let t_du1 = std.perf.now_ns()
                 if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                 match dres {
@@ -3565,7 +3649,9 @@ priv fn analyze_entry_with_backend_config_serial(
                 }
                 continue
             }
+            na.trace_push_frame(.PrepareSource, index.to_u32())
             let res_res = try prepare_source(ld.ordered[index])
+            na.trace_pop_frame()
             let resolution = match res_res {
                 .Ok(r) => move r
                 .Err(e) => {
@@ -3604,7 +3690,9 @@ priv fn analyze_entry_with_backend_config_serial(
                     let src_idx = drain_indices[drain_head]
                     drain_head += 1
                     let t_du0 = std.perf.now_ns()
+                    na.trace_push_frame(.Drain, src_idx.to_u32())
                     let dres = try na.drain_front_io()
+                    na.trace_pop_frame()
                     let t_du1 = std.perf.now_ns()
                     if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                     match dres {
@@ -3628,7 +3716,9 @@ priv fn analyze_entry_with_backend_config_serial(
                 if loop_err.is_some() { break }
             }
             na.set_analyzing_site(index, ld.ordered[index].name.clone(), .Some(ld.ordered[index].path.clone()))
+            na.trace_push_frame(.TopLevel, index.to_u32())
             let ares = try na.analyze_one_owned_io_prechecked(move inp, is_entry, true)
+            na.trace_pop_frame()
             match ares {
                 .Err(le) => {
                     loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
@@ -3649,7 +3739,9 @@ priv fn analyze_entry_with_backend_config_serial(
                         let src_idx = drain_indices[drain_head]
                         drain_head += 1
                         let t_du0 = std.perf.now_ns()
+                        na.trace_push_frame(.Drain, src_idx.to_u32())
                         let dres = try na.drain_front_io()
+                        na.trace_pop_frame()
                         let t_du1 = std.perf.now_ns()
                         if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                         match dres {
@@ -3678,7 +3770,19 @@ priv fn analyze_entry_with_backend_config_serial(
         if loop_err is .Some(err) {
             if !drain_failed {
                 while na.pending_merges() > 0 {
+                    let ds_idx: u32 = if drain_head < drain_indices.len() {
+                        let si = drain_indices[drain_head]
+                        drain_head += 1
+                        si.to_u32()
+                    } else {
+                        0
+                    }
+                    let t_du0 = std.perf.now_ns()
+                    na.trace_push_frame(.Drain, ds_idx)
                     let dres = try na.drain_front_io()
+                    na.trace_pop_frame()
+                    let t_du1 = std.perf.now_ns()
+                    if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                     match dres {
                         .Ok(.Some(_)) => ()
                         .Ok(.None) => break
@@ -3689,7 +3793,10 @@ priv fn analyze_entry_with_backend_config_serial(
                     }
                 }
             }
-            fail attach_analysis_warnings(move err, mut na, ld.ordered.view_of())
+            let e_with_s = attach_partial_stats(
+                move err, mut na, ld.ordered.view_of(), ld.resolve_parse_ns, t_an_start, deferred_units_ns, rp_before, parsed_trees.peak, light_cljs.compile_stats.LiveCounts.zero(), .None
+            )
+            fail attach_analysis_warnings(move e_with_s, mut na, ld.ordered.view_of())
         }
     }
 
@@ -3699,20 +3806,55 @@ priv fn analyze_entry_with_backend_config_serial(
     let peak_mn = na.peak_macro_nodes()
     let du_counts = na.deferred_unit_counts()
     let qir_peak = na.queued_ir_peak()
-    let finished = na.finish(eager_end, is_single_eval) catch {
-        le => fail format_located_err(ld.ordered.view_of(), le)
+    let trace_rec_fin = na.take_trace_recorder()
+    if std.mem.replace(mut trace_rec_fin, .None) is .Some(rec) {
+        let _ = rec.push_frame(.Finish, 0, std.perf.now_ns())
+        trace_rec_fin = .Some(move rec)
+    }
+    let fin_res = try na.finish(eager_end, is_single_eval)
+    let trace_opt: Option<light_cljs.compile_trace.Trace> = if std.mem.replace(mut trace_rec_fin, .None) is .Some(rec) {
+        let now_f = std.perf.now_ns()
+        rec.pop_frame(now_f)
+        .Some(rec.finish(now_f))
+    } else {
+        .None
     }
     let t_an_end = std.perf.now_ns()
     let total_an_ns = if t_an_end > t_an_start { t_an_end - t_an_start } else { 0 }
     let lazy_rp_ns = if ld.resolve_parse_ns > rp_before { ld.resolve_parse_ns - rp_before } else { 0 }
     let excl_an_ns = if total_an_ns > deferred_units_ns + lazy_rp_ns { total_an_ns - deferred_units_ns - lazy_rp_ns } else { 0 }
+    let finished = match fin_res {
+        .Ok(fv) => move fv
+        .Err(le) => {
+            let e_with_s = format_located_err(ld.ordered.view_of(), le)
+            e_with_s.stats = .Some(light_cljs.compile_stats.CompilerPhaseStats {
+                resolve_parse_ns: ld.resolve_parse_ns, analysis_ns: excl_an_ns, deferred_units_ns,
+                macro_calls_by_ns: move mc_by_ns, total_macro_calls: mc_total, peak_macro_nodes: peak_mn,
+                deferred_units: move du_counts, parsed_trees: parsed_trees.peak, queued_ir: qir_peak,
+                live: light_cljs.compile_stats.LiveCounts.zero(), trace: move trace_opt
+            })
+            for i in 0..ld.ordered.len() { e_with_s.ns_names.push(ld.ordered[i].name.clone()) }
+            fail e_with_s
+        }
+    }
     let prog = move finished.program
     let warnings = move finished.warnings
     locate_warnings(ld.ordered.view_of(), mut warnings)
 
     if module_opt is .Some(m) {
         m.link(mut prog) catch {
-            light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
+            light_cljs.module.ModuleError.Bad { message } => {
+                let le = NamespaceCompileError.new(message)
+                let stats_l = light_cljs.compile_stats.CompilerPhaseStats {
+                    resolve_parse_ns: ld.resolve_parse_ns, analysis_ns: excl_an_ns, deferred_units_ns,
+                    macro_calls_by_ns: move mc_by_ns, total_macro_calls: mc_total, peak_macro_nodes: peak_mn,
+                    deferred_units: move du_counts, parsed_trees: parsed_trees.peak, queued_ir: qir_peak,
+                    live: light_cljs.compile_stats.LiveCounts.zero(), trace: move trace_opt
+                }
+                le.stats = .Some(move stats_l)
+                for i in 0..ld.ordered.len() { le.ns_names.push(ld.ordered[i].name.clone()) }
+                fail le
+            }
         }
     }
 
@@ -3760,6 +3902,7 @@ priv fn analyze_entry_with_backend_config_serial(
         parsed_trees: parsed_trees.peak
         queued_ir: qir_peak
         live: light_cljs.compile_stats.LiveCounts.zero()
+        trace: move trace_opt
     }
     CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units, stats: move stats }
 }
@@ -5980,6 +6123,7 @@ priv fn analyze_entry_with_backend_config_parallel(
             }
         }
     }
+    let live_after_session = session.live_counts()
     session.close()
 
     if loop_err is .Some(err) {
@@ -6025,7 +6169,10 @@ priv fn analyze_entry_with_backend_config_parallel(
                 }
             }
         }
-        fail attach_analysis_warnings(move err, mut na, ld.ordered.view_of())
+        let e_with_s = attach_partial_stats(
+            move err, mut na, ld.ordered.view_of(), ld.resolve_parse_ns, t_an_start, deferred_units_ns, rp_before, parsed_trees.peak, live_after_session, .None
+        )
+        fail attach_analysis_warnings(move e_with_s, mut na, ld.ordered.view_of())
     }
 
     let observations = na.take_observation_log()
@@ -6151,6 +6298,7 @@ priv fn analyze_entry_with_backend_config_with_blockers(
         header_only_candidates: Set.new(),
         header_only_all: false
     }
+    let t_trace_start = std.perf.now_ns()
     if module_opt is .Some(m) {
         let m_entry = m.entry() catch {
             light_cljs.module.ModuleError.Bad { message } => fail NamespaceCompileError.new(message)
@@ -6165,17 +6313,21 @@ priv fn analyze_entry_with_backend_config_with_blockers(
     } else {
         ld.load(entry)?
     }
+    let t_after_load = std.perf.now_ns()
     if ld.ordered.is_empty() {
         fail NamespaceCompileError.new("no source for namespace $entry")
     }
     let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
     na.set_build_config(build_cfg)
+    if cfg.trace_enabled {
+        init_trace_for_loader(mut na, ld.ordered.view_of(), t_trace_start, t_after_load)
+    }
     maybe_preload_macro_bbps(mut na, ld.ordered.view_of(), build_cfg, .None)
     let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
     source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
     na.add_warnings(init_sw.view_of())
 
-    if cfg.slots.count > 1 && ld.ordered.len() >= 2 {
+    if !cfg.trace_enabled && cfg.slots.count > 1 && ld.ordered.len() >= 2 {
         analyze_entry_with_backend_config_parallel(mut ld, module_opt, cfg, move na, blockers)?
     } else {
         analyze_entry_with_backend_config_serial(mut ld, module_opt, cfg, move na)?
@@ -8234,8 +8386,11 @@ priv fn analyze_entry_with_backend_cached_parallel(
     session.close()
 
     if loop_err is .Some(err) {
-        let _ = cache.finish_parallel_with_output()
-        fail attach_analysis_warnings(move err, mut na, ld.ordered.view_of())
+        let (cc_err, _) = cache.finish_parallel_with_output()
+        let e_with_s = attach_partial_stats(
+            move err, mut na, ld.ordered.view_of(), ld.resolve_parse_ns, t_an_start, deferred_units_ns, rp_before, parsed_trees.peak, live_after, .Some(move cc_err)
+        )
+        fail attach_analysis_warnings(move e_with_s, mut na, ld.ordered.view_of())
     }
 
     let obs = cache.collect_observations()
@@ -8286,7 +8441,8 @@ pub fn analyze_entry_with_backend_cached_config(
     if !light_cljs.source_provider.valid_namespace(entry) {
         fail NamespaceCompileError.new("invalid entry namespace: use dot-separated ASCII names; js is reserved")
     }
-    let cache_exists = cfg.slots.count > 1 && !cfg.options.warning_mode && light_cljs.artifact_store.Store.open(cache_opts.dir).has_indexes_dir()
+    let cache_exists = !cfg.trace_enabled && cfg.slots.count > 1 && !cfg.options.warning_mode && light_cljs.artifact_store.Store.open(cache_opts.dir).has_indexes_dir()
+    let t_trace_start = std.perf.now_ns()
     let ld = Loader {
         backend: move backend,
         states: Map.new(),
@@ -8352,6 +8508,7 @@ pub fn analyze_entry_with_backend_cached_config(
             ld.load(entry)?
         }
     }
+    let t_after_load = std.perf.now_ns()
     let cache = match move cache_opt {
         .Some(c) => move c
         .None => light_cljs.compile_cache.CompileCache.open_with_config_slots(
@@ -8365,12 +8522,15 @@ pub fn analyze_entry_with_backend_cached_config(
     let is_single_eval = module_opt.is_none()
     let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
     na.set_build_config(build_cfg)
+    if cfg.trace_enabled {
+        init_trace_for_loader(mut na, ld.ordered.view_of(), t_trace_start, t_after_load)
+    }
     let cache_bbps_dir: Option<str> = .Some(std.path.join(cache_opts.dir, "bbps"))
     let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
     source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
     na.add_warnings(init_sw.view_of())
 
-    if cfg.slots.count > 1 && ld.ordered.len() >= 2 {
+    if !cfg.trace_enabled && cfg.slots.count > 1 && ld.ordered.len() >= 2 {
         return analyze_entry_with_backend_cached_parallel(move ld, module_opt, cfg, move na, move cache, build_cfg, cache_bbps_dir)?
     }
     maybe_preload_macro_bbps(mut na, ld.ordered.view_of(), build_cfg, cache_bbps_dir)
@@ -8443,6 +8603,7 @@ pub fn analyze_entry_with_backend_cached_config(
                 match na.install_owned_cached_namespace_validated_with_macros(move art, isrc, index, mut install_idx, build_has_macros_ser || na.has_macros()) {
                     .Ok(_) => {
                         cache.record_hit(has_macros || na.program.declares_macros(f_view.name))
+                        na.trace_mark_installed(index)
                         installed_hit = true
                         let vz_res = try visit_installed_lazy_targets(mut ld, first_lazy_ser, cfg.options, mut na, mut sites_synced, mut parsed_trees)
                         if vz_res is .Err(e) {
@@ -8461,7 +8622,9 @@ pub fn analyze_entry_with_backend_cached_config(
                 continue
             }
 
+            na.trace_push_frame(.PrepareSource, index.to_u32())
             let res_res = try prepare_source(ld.ordered[index])
+            na.trace_pop_frame()
             let resolution = match res_res {
                 .Ok(r) => move r
                 .Err(e) => {
@@ -8500,7 +8663,9 @@ pub fn analyze_entry_with_backend_cached_config(
             let start_globals = na.program.globals.len()
             let host_mc_before = na.macro_host_call_count()
             na.set_analyzing_site(index, ld.ordered[index].name.clone(), .Some(ld.ordered[index].path.clone()))
+            na.trace_push_frame(.TopLevel, index.to_u32())
             let ares = try na.analyze_one_owned_io_prechecked(move inp, is_entry, true)
+            na.trace_pop_frame()
             match ares {
                 .Err(le) => {
                     loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
@@ -8517,7 +8682,9 @@ pub fn analyze_entry_with_backend_cached_config(
                     // Drain this namespace's deferred units before capture.
                     while true {
                         let t_du0 = std.perf.now_ns()
+                        na.trace_push_frame(.Drain, index.to_u32())
                         let dres = try na.drain_front_io()
+                        na.trace_pop_frame()
                         let t_du1 = std.perf.now_ns()
                         if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                         match dres {
@@ -8587,7 +8754,11 @@ pub fn analyze_entry_with_backend_cached_config(
     }
 
     if loop_err is .Some(err) {
-        fail attach_analysis_warnings(move err, mut na, ld.ordered.view_of())
+        let (cc_err, _) = cache.finish_with_output()
+        let e_with_s = attach_partial_stats(
+            move err, mut na, ld.ordered.view_of(), ld.resolve_parse_ns, t_an_start, deferred_units_ns, rp_before, parsed_trees.peak, light_cljs.compile_stats.LiveCounts.zero(), .Some(move cc_err)
+        )
+        fail attach_analysis_warnings(move e_with_s, mut na, ld.ordered.view_of())
     }
 
     let macro_units = na.export_macro_units()
@@ -8595,13 +8766,39 @@ pub fn analyze_entry_with_backend_cached_config(
     let peak_mn = na.peak_macro_nodes()
     let du_counts = na.deferred_unit_counts()
     let qir_peak = na.queued_ir_peak()
-    let finished = na.finish(eager_end, is_single_eval) catch {
-        le => fail format_located_err(ld.ordered.view_of(), le)
+    let trace_rec_fin = na.take_trace_recorder()
+    if std.mem.replace(mut trace_rec_fin, .None) is .Some(rec) {
+        let _ = rec.push_frame(.Finish, 0, std.perf.now_ns())
+        trace_rec_fin = .Some(move rec)
+    }
+    let fin_res = try na.finish(eager_end, is_single_eval)
+    let trace_opt: Option<light_cljs.compile_trace.Trace> = if std.mem.replace(mut trace_rec_fin, .None) is .Some(rec) {
+        let now_f = std.perf.now_ns()
+        rec.pop_frame(now_f)
+        .Some(rec.finish(now_f))
+    } else {
+        .None
     }
     let t_an_end = std.perf.now_ns()
     let total_an_ns = if t_an_end > t_an_start { t_an_end - t_an_start } else { 0 }
     let lazy_rp_ns = if ld.resolve_parse_ns > rp_before { ld.resolve_parse_ns - rp_before } else { 0 }
     let excl_an_ns = if total_an_ns > deferred_units_ns + lazy_rp_ns { total_an_ns - deferred_units_ns - lazy_rp_ns } else { 0 }
+    let finished = match fin_res {
+        .Ok(fv) => move fv
+        .Err(le) => {
+            let (cc_err, _) = cache.finish_with_output()
+            let e_with_s = format_located_err(ld.ordered.view_of(), le)
+            e_with_s.stats = .Some(light_cljs.compile_stats.CompilerPhaseStats {
+                resolve_parse_ns: ld.resolve_parse_ns, analysis_ns: excl_an_ns, deferred_units_ns,
+                macro_calls_by_ns: move mc_by_ns, total_macro_calls: mc_total, peak_macro_nodes: peak_mn,
+                deferred_units: move du_counts, parsed_trees: parsed_trees.peak, queued_ir: qir_peak,
+                live: light_cljs.compile_stats.LiveCounts.zero(), trace: move trace_opt
+            })
+            e_with_s.cache_counts = .Some(move cc_err)
+            for i in 0..ld.ordered.len() { e_with_s.ns_names.push(ld.ordered[i].name.clone()) }
+            fail e_with_s
+        }
+    }
     let prog = move finished.program
     let warnings = move finished.warnings
     locate_warnings(ld.ordered.view_of(), mut warnings)
@@ -8658,6 +8855,7 @@ pub fn analyze_entry_with_backend_cached_config(
         parsed_trees: parsed_trees.peak
         queued_ir: qir_peak
         live: light_cljs.compile_stats.LiveCounts.zero()
+        trace: move trace_opt
     }
     CachedCompileResult {
         compiled: CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units, stats: move stats }

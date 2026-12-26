@@ -525,8 +525,12 @@ priv fn an_catalog_bundle(
         .Ok(f) => f
         .Err(e) => fail an_error(a, id, .MacroExpansion(e.message))
     }
+    let bn_trace: Vec<str> = []
     if !a.base_active {
         let (bnames, tkeys, _) = a.macro_host.collect_bundle_names_and_triggers_overlay(a.program, an_expr_idx(a, expr), a.ns, a.base_exprs, a.base_globals)
+        if a.trace_rec.is_some() {
+            for bi in 0..bnames.len() { bn_trace.push(bnames[bi].clone()) }
+        }
         a.macro_host.mark_deferred_placeholder(expr.index)
         if !a.macro_names.is_empty() {
             if !bnames.is_empty() {
@@ -546,6 +550,7 @@ priv fn an_catalog_bundle(
     }
     a.program.exprs[an_expr_idx(a, expr)].kind = .Nil
     let sub = a.reader_gen.next_binding()
+    let (thas, tid, tnm, tln, tcol) = an_assign_deferred_trace_id(mut a, false, .None, bn_trace.view_of(), a.nodes[id.index].span.start)
     a.deferred.push(DeferredUnit {
         placeholder: expr,
         form: move form,
@@ -558,7 +563,12 @@ priv fn an_catalog_bundle(
         warnings_at: .None,
         snap_globals_len: 0,
         snap_mutation_len: 0,
-        extra_hidden_globals: []
+        extra_hidden_globals: [],
+        trace_unit_id: tid,
+        trace_has_id: thas,
+        trace_name: move tnm,
+        trace_line: tln,
+        trace_col: tcol
     })
     expr
 }
@@ -1574,6 +1584,37 @@ priv fn an_compile_deferred_key_io(
         let d_bnames: Vec<str> = Vec.with_capacity(df.bundle_names.len())
         for bi in 0..df.bundle_names.len() { d_bnames.push(df.bundle_names[bi].clone()) }
         let d_form = move df.form
+        let empty_bn_tr: [str; 0] = []
+        let tr_uid_opt: Option<u32> = if a.trace_rec.is_some() {
+            a.trace_unit_id_by_key.lookup(cur_key)
+        } else {
+            .None
+        }
+        let tr_active = false
+        let tr_uid: u32 = 0
+        let tr_parent_dem = light_cljs.compile_trace.Demander.Other(.Other)
+        let tr_mc0: u64 = 0
+        let tr_mn0: u64 = 0
+        let tr_sub_mc0: u64 = 0
+        let tr_sub_mn0: u64 = 0
+        if tr_uid_opt is .Some(uid) {
+            if !a.traced_unit_ids.contains(uid) {
+                if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                    tr_parent_dem = rec.current_demander()
+                    let _ = rec.push_frame(.Unit, uid, std.perf.now_ns())
+                    a.trace_rec = .Some(move rec)
+                    tr_active = true
+                    tr_uid = uid
+                    tr_mc0 = a.macro_calls
+                    tr_mn0 = a.macro_nodes
+                    tr_sub_mc0 = a.trace_nested_mc
+                    tr_sub_mn0 = a.trace_nested_mn
+                }
+            } else if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                tr_parent_dem = rec.current_demander()
+                a.trace_rec = .Some(move rec)
+            }
+        }
         let comp_res: Result<(Vec<str>, Vec<str>, bool, str), str> = {
             a.top_level = false
             a.deferred_unit = true
@@ -1599,6 +1640,28 @@ priv fn an_compile_deferred_key_io(
                 }
             }
         }
+        if tr_active {
+            let raw_mc_d = if a.macro_calls >= tr_mc0 { a.macro_calls - tr_mc0 } else { 0 }
+            let raw_mn_d = if a.macro_nodes >= tr_mn0 { a.macro_nodes - tr_mn0 } else { 0 }
+            let sub_mc_d = if a.trace_nested_mc >= tr_sub_mc0 { a.trace_nested_mc - tr_sub_mc0 } else { 0 }
+            let sub_mn_d = if a.trace_nested_mn >= tr_sub_mn0 { a.trace_nested_mn - tr_sub_mn0 } else { 0 }
+            let mc_d = if raw_mc_d >= sub_mc_d { raw_mc_d - sub_mc_d } else { 0 }
+            let mn_d = if raw_mn_d >= sub_mn_d { raw_mn_d - sub_mn_d } else { 0 }
+            a.trace_nested_mc += mc_d
+            a.trace_nested_mn += mn_d
+            let (msrc, mname, mln, mcol): (u32, str, u32, u32) = if tr_uid.to_u64() < a.trace_unit_meta.len() {
+                let m = a.trace_unit_meta[tr_uid.to_u64()]
+                (m.0, m.1.clone(), m.2, m.3)
+            } else {
+                (a.source_index.to_u32(), cur_key.clone(), 1, 1)
+            }
+            if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                rec.pop_unit_frame(tr_uid, msrc, mname, mln, mcol, mc_d, mn_d, 0, std.perf.now_ns())
+                a.trace_rec = .Some(move rec)
+            }
+            let _ = a.traced_unit_ids.insert(tr_uid)
+        }
+        let _ = empty_bn_tr
         an_restore_checkpoint(mut a, move cp)
         a.hidden_globals_start = saved_hs
         a.hidden_globals_end = saved_he
@@ -1615,6 +1678,10 @@ priv fn an_compile_deferred_key_io(
                 return .Err(move m)
             }
             .Ok((bn, tk, is_se, ujs)) => {
+                if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                    rec.engine_enter(std.perf.now_ns())
+                    a.trace_rec = .Some(move rec)
+                }
                 let reg_res: Result<(), str> = if d_is_bundle && d_bnames.len() == 1 && d_bnames[0].starts_with("__se__:") {
                     a.macro_host.register_on_demand_side_effect_io(d_bnames[0], ujs)
                 } else if d_is_bundle {
@@ -1629,8 +1696,20 @@ priv fn an_compile_deferred_key_io(
                 } else {
                     a.macro_host.register_on_demand_def_io("$d_ns/$d_name", d_once, ujs)
                 }
+                if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                    rec.engine_exit(std.perf.now_ns(), "evalUnit")
+                    a.trace_rec = .Some(move rec)
+                }
+                an_drain_trace_events(mut a)
                 match reg_res {
                     .Ok(_) => {
+                        if tr_uid_opt is .Some(uid) {
+                            if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                                rec.record_execution_with(uid, tr_parent_dem, false)
+                                rec.record_read_with(uid, tr_parent_dem)
+                                a.trace_rec = .Some(move rec)
+                            }
+                        }
                         if d_is_bundle {
                             a.macro_host.mark_on_demand_compiled(d_bnames.view_of())
                         }
@@ -1771,6 +1850,10 @@ priv fn an_expand_quoted_source(
                 let .Some(env_st) = std.mem.replace(mut a.env_static, .None) else {
                     fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("missing macro env"), span: sp }
                 }
+                if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                    rec.engine_enter(std.perf.now_ns())
+                    a.trace_rec = .Some(move rec)
+                }
                 let r = if a.base_active {
                     if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
                         a.env_static = .Some(move env_st)
@@ -1782,6 +1865,11 @@ priv fn an_expand_quoted_source(
                 } else {
                     a.macro_host.expand_macro_fast_io("$m_ns/$m_name", a.program, cur, env_st, locals.view_of(), 0, ln, col)
                 }
+                if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                    rec.engine_exit(std.perf.now_ns(), "expandMacro")
+                    a.trace_rec = .Some(move rec)
+                }
+                an_drain_trace_events(mut a)
                 a.env_static = .Some(move env_st)
                 if r is .Err(_) {
                     if a.macro_host.take_needed_def() is .Some(need_key) {
@@ -1910,6 +1998,10 @@ priv fn an_expand_macro(
                 let .Some(env_st) = std.mem.replace(mut a.env_static, .None) else {
                     fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("missing macro env"), span: call_sp }
                 }
+                if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                    rec.engine_enter(std.perf.now_ns())
+                    a.trace_rec = .Some(move rec)
+                }
                 let r = if a.base_active {
                     if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
                         a.env_static = .Some(move env_st)
@@ -1927,6 +2019,11 @@ priv fn an_expand_macro(
                     a.generated_forms = move gfs
                     move rr
                 }
+                if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                    rec.engine_exit(std.perf.now_ns(), "expandMacro")
+                    a.trace_rec = .Some(move rec)
+                }
+                an_drain_trace_events(mut a)
                 a.env_static = .Some(move env_st)
                 if r is .Err(_) {
                     if a.macro_host.take_needed_def() is .Some(need_key) {
@@ -1956,6 +2053,10 @@ priv fn an_expand_macro(
                 let .Some(env_st) = std.mem.replace(mut a.env_static, .None) else {
                     fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("missing macro env"), span: call_sp }
                 }
+                if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                    rec.engine_enter(std.perf.now_ns())
+                    a.trace_rec = .Some(move rec)
+                }
                 let r = if a.base_active {
                     if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
                         a.env_static = .Some(move env_st)
@@ -1967,6 +2068,11 @@ priv fn an_expand_macro(
                 } else {
                     a.macro_host.expand_macro_fast_at_io("$m_ns/$m_name", a.program, form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
                 }
+                if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                    rec.engine_exit(std.perf.now_ns(), "expandMacro")
+                    a.trace_rec = .Some(move rec)
+                }
+                an_drain_trace_events(mut a)
                 a.env_static = .Some(move env_st)
                 if r is .Err(_) {
                     if a.macro_host.take_needed_def() is .Some(need_key) {
@@ -2741,6 +2847,8 @@ priv fn an_direct_defn(
                 if g_len > a.active_snapshot_watermark {
                     a.active_snapshot_watermark = g_len
                 }
+                let empty_bn_df: [str; 0] = []
+                let (thas, tid, tnm, tln, tcol) = an_assign_deferred_trace_id(mut a, false, .Some(gname.clone()), empty_bn_df, sp.start)
                 a.deferred.push(DeferredUnit {
                     placeholder,
                     form: move form,
@@ -2753,7 +2861,12 @@ priv fn an_direct_defn(
                     warnings_at: .None,
                     snap_globals_len: g_len,
                     snap_mutation_len: a.global_mutations.len(),
-                    extra_hidden_globals: []
+                    extra_hidden_globals: [],
+                    trace_unit_id: tid,
+                    trace_has_id: thas,
+                    trace_name: move tnm,
+                    trace_line: tln,
+                    trace_col: tcol
                 })
                 .Ok(placeholder)
             }
@@ -4438,8 +4551,10 @@ priv fn an_call_form(
     args: [light_cljs.parser.NodeId],
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
-    if an_try_direct_core_macro(mut a, id, op_nid, args, context)? is .Some(direct_expr) {
-        return direct_expr
+    if a.trace_rec.is_none() {
+        if an_try_direct_core_macro(mut a, id, op_nid, args, context)? is .Some(direct_expr) {
+            return direct_expr
+        }
     }
     if an_expand_macro(mut a, id, op_nid, context)? is .Some(expanded) {
         a.macro_depth += 1
@@ -5686,6 +5801,8 @@ priv fn an_definition_inner(
                         if g_len > a.active_snapshot_watermark {
                             a.active_snapshot_watermark = g_len
                         }
+                        let empty_bn_def: [str; 0] = []
+                        let (thas, tid, tnm, tln, tcol) = an_assign_deferred_trace_id(mut a, is_macro, .Some(gname.clone()), empty_bn_def, sp.start)
                         a.deferred.push(DeferredUnit {
                             placeholder,
                             form: move form,
@@ -5698,7 +5815,12 @@ priv fn an_definition_inner(
                             warnings_at: .None,
                             snap_globals_len: g_len,
                             snap_mutation_len: a.global_mutations.len(),
-                            extra_hidden_globals: []
+                            extra_hidden_globals: [],
+                            trace_unit_id: tid,
+                            trace_has_id: thas,
+                            trace_name: move tnm,
+                            trace_line: tln,
+                            trace_col: tcol
                         })
                         .Ok(.Some(placeholder))
                     }

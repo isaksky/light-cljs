@@ -528,6 +528,35 @@ pub fn apply_compiled_stats(
     }
 }
 
+pub fn report_failed_compile_stats(
+    show_stats: bool
+    stats_file: Option<str>
+    t_start: u64
+    cli_resolve_ns: u64
+    move err_stats: Option<light_cljs.compile_stats.CompilerPhaseStats>
+    err_ns_names: [str]
+    move err_cache_counts: Option<light_cljs.compile_stats.CacheCounts>
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if !show_stats && stats_file.is_none() { return }
+    let st = light_cljs.compile_stats.CompileStats.new()
+    if move err_stats is .Some(cs) {
+        let tr_opt = std.mem.replace(mut cs.trace, .None)
+        apply_compiled_stats(mut st, cs, err_ns_names, cli_resolve_ns)
+        if move tr_opt is .Some(tr) {
+            st.trace_lines = tr.report_lines()
+            st.trace = .Some(move tr)
+        }
+    } else {
+        st.phases.resolve_parse_ns = cli_resolve_ns
+    }
+    st.cache = move err_cache_counts
+    st.wall_ns = std.perf.now_ns() - t_start
+    let rres = try report_compile_stats(mut st, stats_file)
+    if rres is .Err(CliError { msg }) {
+        eprintln_err("light-cljs: $msg")
+    }
+}
+
 pub fn report_compile_stats(
     mut stats: light_cljs.compile_stats.CompileStats
     stats_file: Option<str>
@@ -541,10 +570,19 @@ pub fn report_compile_stats(
     if stats.memory.live.is_none() {
         stats.memory.live = .Some(light_cljs.compile_stats.LiveCounts.zero())
     }
+    if stats.trace_lines.is_empty() {
+        if stats.trace is .Some(tr) {
+            stats.trace_lines = tr.report_lines()
+        }
+    }
     std.sys.Stdio.write_err_bytes(stats.report()) catch {
         std.sys.IoError { kind, .. } => fail CliError { msg: "stderr write failed: ${kind.message()}" }
     }
     if stats_file is .Some(path) {
+        let trace_opt = std.mem.replace(mut stats.trace, .None)
+        let .Some(trace) = move trace_opt else {
+            fail CliError { msg: "--stats-file: the compilation recorded no trace" }
+        }
         let extras: Vec<light_cljs.compile_trace.ExtraStage> = []
         if stats.phases.prepare_application_ns > 0 {
             extras.push(light_cljs.compile_trace.ExtraStage { name: "prepare-application", time_ns: stats.phases.prepare_application_ns })
@@ -556,7 +594,6 @@ pub fn report_compile_stats(
             extras.push(light_cljs.compile_trace.ExtraStage { name: "write", time_ns: stats.phases.write_ns })
         }
         extras.push(light_cljs.compile_trace.ExtraStage { name: "wall", time_ns: stats.wall_ns })
-        let trace = light_cljs.compile_trace.Trace.new()
         let tsv = trace.tsv(extras.view_of())
         light_cljs.fs_write.write_text(path, tsv) catch {
             std.sys.IoError { kind, .. } => fail CliError { msg: "--stats-file $path: ${kind.message()}" }
@@ -636,11 +673,13 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         }
     }
     let t_res0 = std.perf.now_ns()
+    let t_start = t_res0
     let activation = light_cljs.source_deps.select_activation(light_cljs.config_file.DepsConfig.disabled(), f.deps, cwd)
     let merge_res = try light_cljs.source_deps.resolve_and_merge_roots(f.roots.view_of(), activation)
     let (eff_roots, _resolved_deps) = match merge_res {
         .Ok(pair) => pair
         .Err(err) => {
+            report_failed_compile_stats(f.stats, f.stats_file, t_start, std.perf.now_ns() - t_res0, .None, [], .None)
             eprintln_err("light-cljs $cmd: ${err.format()}")
             return 1
         }
@@ -659,9 +698,9 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         options: f.options,
         slots: f.jobs,
         assertions_enabled: !(f.elide_asserts ?? false),
-        scope_override: .None
+        scope_override: .None,
+        trace_enabled: f.stats_file.is_some()
     }
-    let t_start = std.perf.now_ns()
     let eff_cache_dir_opt: Option<str> = if f.no_cache {
         .None
     } else {
@@ -708,10 +747,15 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             if f.options.warning_mode && !err.warnings.is_empty() {
                 print_warnings(err.warnings.view_of(), esm || reloadable)
             }
+            let e_stats = std.mem.replace(mut err.stats, .None)
+            let e_ns = std.mem.replace(mut err.ns_names, [])
+            let e_cc = std.mem.replace(mut err.cache_counts, .None)
+            report_failed_compile_stats(f.stats, f.stats_file, t_start, resolve_parse_ns, move e_stats, e_ns.view_of(), move e_cc)
             eprintln_err("light-cljs $cmd: ${err.format()}")
             return 1
         }
     }
+    let compiled_trace_opt: Option<light_cljs.compile_trace.Trace> = std.mem.replace(mut compiled.stats.trace, .None)
     let ns_stats: Vec<light_cljs.compile_stats.NamespaceStats> = []
     if f.stats {
         for ni in 0..compiled.program.namespaces.len() {
@@ -804,6 +848,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                 st.namespaces = move ns_stats
                 st.memory.live = .Some(live_after_compile)
                 st.cache = move cache_counts_opt
+                st.trace = std.mem.replace(mut compiled_trace_opt, .None)
                 let rres = try report_compile_stats(mut st, f.stats_file)
                 if rres is .Err(CliError { msg }) {
                     eprintln_err("light-cljs $cmd: $msg")
@@ -894,6 +939,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                         st.namespaces = move ns_stats
                         st.memory.live = .Some(live_after_compile)
                         st.cache = move cache_counts_opt
+                        st.trace = std.mem.replace(mut compiled_trace_opt, .None)
                         let rres = try report_compile_stats(mut st, f.stats_file)
                         if rres is .Err(CliError { msg }) {
                             eprintln_err("light-cljs $cmd: $msg")
@@ -979,6 +1025,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                         st.namespaces = move ns_stats
                         st.memory.live = .Some(live_after_compile)
                         st.cache = move cache_counts_opt
+                        st.trace = std.mem.replace(mut compiled_trace_opt, .None)
                         let rres = try report_compile_stats(mut st, f.stats_file)
                         if rres is .Err(CliError { msg }) {
                             eprintln_err("light-cljs $cmd: $msg")
@@ -1094,6 +1141,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             st.namespaces = move ns_stats
             st.memory.live = .Some(live_after_compile)
             st.cache = move cache_counts_opt
+            st.trace = std.mem.replace(mut compiled_trace_opt, .None)
             let rres = try report_compile_stats(mut st, f.stats_file)
             if rres is .Err(CliError { msg }) {
                 eprintln_err("light-cljs $cmd: $msg")
@@ -1164,6 +1212,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         st.namespaces = move ns_stats
         st.memory.live = .Some(live_after_compile)
         st.cache = move cache_counts_opt
+        st.trace = std.mem.replace(mut compiled_trace_opt, .None)
         let rres = try report_compile_stats(mut st, f.stats_file)
         if rres is .Err(CliError { msg }) {
             eprintln_err("light-cljs $cmd: $msg")
@@ -1232,6 +1281,10 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     if parse_res is .Err(CliError { msg }) {
         eprintln_err("light-cljs: $msg")
+        return 1
+    }
+    if f.stats || f.stats_file.is_some() {
+        eprintln_err("light-cljs: --stats reports a namespace compilation")
         return 1
     }
     let (source_name, source): (str, str) = if input_kind == 1u8 {
@@ -1504,9 +1557,11 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
             jobs_set = true
             i += 1
         } else if a == "--stats-file" && i + 1 < args.len() {
+            stats = true
             stats_file = .Some(args[i + 1].clone())
             i += 2
         } else if a.starts_with("--stats-file=") {
+            stats = true
             stats_file = .Some(str_after_prefix(a, "--stats-file="))
             i += 1
         } else if (a == "--optimize" || a == "--optimizations") && i + 1 < args.len() {
@@ -1621,7 +1676,8 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
         options: aopts,
         slots,
         assertions_enabled: !elide,
-        scope_override: .None
+        scope_override: .None,
+        trace_enabled: stats_file.is_some()
     }
     let bcfg = light_cljs.build_config.BuildConfiguration.new()
     bcfg.bbps_cache_dir = .Some(bbp.vm.runtime_cache.temp_cache_dir())
@@ -1671,7 +1727,15 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
     let compiled = match move copts_opt {
         .Some(copts) => {
             let cc = light_cljs.compiler.analyze_module_from_roots_cached_with_config(mod_plan, roots.view_of(), cfg, copts, bcfg) catch {
-                err => { eprintln_err("release ${s.name}: ${err.format()}"); return .Some(1) }
+                err => {
+                    let sf_res: Option<str> = match stats_file { .Some(sf) => .Some(cf.resolve(sf)), .None => .None }
+                    let e_stats = std.mem.replace(mut err.stats, .None)
+                    let e_ns = std.mem.replace(mut err.ns_names, [])
+                    let e_cc = std.mem.replace(mut err.cache_counts, .None)
+                    report_failed_compile_stats(stats, sf_res, t0, resolve_parse_ns, move e_stats, e_ns.view_of(), move e_cc)
+                    eprintln_err("release ${s.name}: ${err.format()}")
+                    return .Some(1)
+                }
             }
             cache_counts_opt = .Some(move cc.cache_counts)
             output_cache_opt = .Some(move cc.output_cache)
@@ -1679,10 +1743,19 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
         }
         .None => {
             light_cljs.compiler.analyze_module_from_roots_with_config(mod_plan, roots.view_of(), cfg, bcfg) catch {
-                err => { eprintln_err("release ${s.name}: ${err.format()}"); return .Some(1) }
+                err => {
+                    let sf_res: Option<str> = match stats_file { .Some(sf) => .Some(cf.resolve(sf)), .None => .None }
+                    let e_stats = std.mem.replace(mut err.stats, .None)
+                    let e_ns = std.mem.replace(mut err.ns_names, [])
+                    let e_cc = std.mem.replace(mut err.cache_counts, .None)
+                    report_failed_compile_stats(stats, sf_res, t0, resolve_parse_ns, move e_stats, e_ns.view_of(), move e_cc)
+                    eprintln_err("release ${s.name}: ${err.format()}")
+                    return .Some(1)
+                }
             }
         }
     }
+    let compiled_trace_opt: Option<light_cljs.compile_trace.Trace> = std.mem.replace(mut compiled.stats.trace, .None)
     let ns_stats: Vec<light_cljs.compile_stats.NamespaceStats> = []
     if stats {
         for ni in 0..compiled.program.namespaces.len() {
@@ -1926,6 +1999,7 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
         st.namespaces = move ns_stats
         st.memory.live = .Some(live_after_compile)
         st.cache = move cache_counts_opt
+        st.trace = std.mem.replace(mut compiled_trace_opt, .None)
         let sf_resolved: Option<str> = match stats_file {
             .Some(sf) => .Some(cf.resolve(sf))
             .None => .None

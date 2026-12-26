@@ -653,3 +653,118 @@ pub fn Recorder.finish(move rec: Recorder, now_ns: u64) -> Trace {
     rec.trace.wall_ns = wall
     move rec.trace
 }
+
+pub fn Recorder.set_namespace(mut rec: Recorder, idx: u64, name: str, bytes: u64, reqs: [str]) {
+    ensure_ns(mut rec, idx)
+    rec.trace.namespaces[idx].name = name.clone()
+    rec.trace.namespaces[idx].bytes = bytes
+    let req_copy: Vec<str> = Vec.with_capacity(reqs.len())
+    for i in 0..reqs.len() { req_copy.push(reqs[i].clone()) }
+    rec.trace.namespaces[idx].reqs = move req_copy
+}
+
+pub fn Recorder.mark_installed(mut rec: Recorder, idx: u64) {
+    ensure_ns(mut rec, idx)
+    rec.trace.namespaces[idx].installed = true
+}
+
+pub fn Recorder.add_top_level_expansions(mut rec: Recorder, idx: u64, count: u64) {
+    ensure_ns(mut rec, idx)
+    rec.trace.namespaces[idx].top_level_expansions += count
+}
+
+pub fn Recorder.add_load_ns(mut rec: Recorder, idx: u64, ns: u64) {
+    ensure_ns(mut rec, idx)
+    rec.trace.namespaces[idx].load_ns += ns
+    rec.trace.stages[Stage.Load.index()].time_ns += ns
+}
+
+pub fn Recorder.current_demander(rec: Recorder) -> Demander {
+    if rec.frames.is_empty() { return .Other(.Other) }
+    let f = rec.frames[rec.frames.len() - 1]
+    Demander.of(f.stage, f.owner)
+}
+
+pub fn Recorder.pop_unit_frame(
+    mut rec: Recorder
+    id: u32
+    source: u32
+    name: str
+    line: u32
+    column: u32
+    expansions: u64
+    nodes: u64
+    thread: u32
+    now_ns: u64
+) {
+    if rec.frames.len() <= 1 { return }
+    let frame = rec.frames.pop() catch { std.NotFound { .. } => return }
+    if rec.depth > 0 {
+        if rec.engine_started_ns is .Some(st) {
+            frame.engine_ns += if now_ns >= st { now_ns - st } else { 0 }
+            rec.engine_started_ns = .None
+        }
+    }
+    rec.depth = frame.saved_depth
+    if rec.depth > 0 {
+        rec.engine_started_ns = .Some(now_ns)
+    }
+    let inclusive = if now_ns >= frame.started_ns { now_ns - frame.started_ns } else { 0 }
+    let own_time = if inclusive >= frame.children_ns { inclusive - frame.children_ns } else { 0 }
+    let pidx = rec.frames.len() - 1
+    rec.frames[pidx].children_ns += inclusive
+    let parent_stage = rec.frames[pidx].stage
+    let parent_owner = rec.frames[pidx].owner
+    rec.frames[pidx].host = rec.frames[pidx].host || frame.host
+    if parent_stage is .TopLevel || parent_stage is .Unit {
+        rec.frames[pidx].demanded_ns += inclusive
+    }
+    let depth: u32 = 0
+    for fi in 0..rec.frames.len() {
+        if rec.frames[fi].stage is .Unit {
+            depth += 1
+        }
+    }
+    let sidx = Stage.Unit.index()
+    rec.trace.stages[sidx].time_ns += own_time
+    rec.trace.stages[sidx].engine_ns += frame.engine_ns
+    rec.trace.stages[sidx].engine_calls += frame.engine_calls
+    rec.trace.units.push(UnitTrace {
+        id
+        source
+        name: name.clone()
+        line
+        column
+        time_ns: own_time
+        engine_ns: frame.engine_ns
+        engine_calls: frame.engine_calls
+        wait_ns: frame.demanded_ns
+        expansions
+        nodes
+        host: frame.host
+        demander: Demander.of(parent_stage, parent_owner)
+        depth
+        thread
+    })
+}
+
+pub fn Recorder.record_execution_with(mut rec: Recorder, unit_id: u32, demander: Demander, prepared: bool) {
+    rec.trace.executions.push(Execution { unit: unit_id, demander, prepared })
+}
+
+pub fn Recorder.record_execution(mut rec: Recorder, unit_id: u32, prepared: bool) {
+    let dem = rec.current_demander()
+    rec.record_execution_with(unit_id, dem, prepared)
+}
+
+pub fn Recorder.record_read_with(mut rec: Recorder, unit_id: u32, demander: Demander) {
+    let r = Read { unit: unit_id, demander }
+    if rec.read_edges.insert(r) {
+        rec.trace.reads.push(r)
+    }
+}
+
+pub fn Recorder.record_read(mut rec: Recorder, unit_id: u32) {
+    let dem = rec.current_demander()
+    rec.record_read_with(unit_id, dem)
+}

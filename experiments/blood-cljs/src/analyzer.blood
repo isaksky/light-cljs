@@ -166,6 +166,30 @@ priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { Resolution
         let u_snap_mutation_len = units[ui].snap_mutation_len
         let u_extra_hidden = std.mem.take(mut units[ui].extra_hidden_globals)
         let u_form = std.mem.replace(mut units[ui].form, empty_placeholder_form())
+        let u_trace_has_id = units[ui].trace_has_id
+        let u_trace_uid = units[ui].trace_unit_id
+        let u_trace_name = std.mem.replace(mut units[ui].trace_name, "")
+        let u_trace_line = units[ui].trace_line
+        let u_trace_col = units[ui].trace_col
+        let tr_du_active = false
+        let tr_du_mc0: u64 = 0
+        let tr_du_mn0: u64 = 0
+        let tr_du_sub_mc0: u64 = 0
+        let tr_du_sub_mn0: u64 = 0
+        let tr_du_paused: Option<light_cljs.compile_trace.Recorder> = .None
+        if u_trace_has_id && !a.traced_unit_ids.contains(u_trace_uid) {
+            if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                let _ = rec.push_frame(.Unit, u_trace_uid, std.perf.now_ns())
+                a.trace_rec = .Some(move rec)
+                tr_du_active = true
+                tr_du_mc0 = a.macro_calls
+                tr_du_mn0 = a.macro_nodes
+                tr_du_sub_mc0 = a.trace_nested_mc
+                tr_du_sub_mn0 = a.trace_nested_mn
+            }
+        } else if u_trace_has_id {
+            tr_du_paused = std.mem.replace(mut a.trace_rec, .None)
+        }
         a.definition_name = move u_def_name
         a.compile_half = u_compile_half
         if a.reader_gen.scope is .Some(d) {
@@ -250,6 +274,24 @@ priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { Resolution
             m_pre,
             prev_wm
         )
+        if tr_du_active {
+            let raw_mc_d = if a.macro_calls >= tr_du_mc0 { a.macro_calls - tr_du_mc0 } else { 0 }
+            let raw_mn_d = if a.macro_nodes >= tr_du_mn0 { a.macro_nodes - tr_du_mn0 } else { 0 }
+            let sub_mc_d = if a.trace_nested_mc >= tr_du_sub_mc0 { a.trace_nested_mc - tr_du_sub_mc0 } else { 0 }
+            let sub_mn_d = if a.trace_nested_mn >= tr_du_sub_mn0 { a.trace_nested_mn - tr_du_sub_mn0 } else { 0 }
+            let mc_d = if raw_mc_d >= sub_mc_d { raw_mc_d - sub_mc_d } else { 0 }
+            let mn_d = if raw_mn_d >= sub_mn_d { raw_mn_d - sub_mn_d } else { 0 }
+            a.trace_nested_mc += mc_d
+            a.trace_nested_mn += mn_d
+            if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+                rec.pop_unit_frame(u_trace_uid, a.source_index.to_u32(), u_trace_name, u_trace_line, u_trace_col, mc_d, mn_d, 0, std.perf.now_ns())
+                a.trace_rec = .Some(move rec)
+            }
+            let _ = a.traced_unit_ids.insert(u_trace_uid)
+        } else if tr_du_paused is .Some(rec) {
+            let _ = a.macro_host.take_trace_events()
+            a.trace_rec = .Some(move rec)
+        }
         a.drained_units_count += 1
         if !u_is_macro && !u_compile_half && a.macro_host.macro_call_count == mc_host_before && a.macro_host.registration_version == reg_u0 {
             a.drained_macro_free += 1
@@ -462,6 +504,11 @@ priv fn drain_one_pending_located(
     mut dirty_meta_globals: Vec<u64>
 ) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
     let cs = WorkerScratch.new()
+    let tr_rec: Option<light_cljs.compile_trace.Recorder> = .None
+    let tr_next: u32 = 0
+    let tr_keys: Map<str, u32> = Map.new()
+    let tr_meta: Vec<(u32, str, u32, u32)> = []
+    let tr_done: Set<u32> = Set.new()
     let (p2, s2, g2, c2, m2, _, _, _, _, _) = drain_one_pending_located_inner(
         move p, move program, move store, globals, move core_bindings, move macro_host,
         mut arities, mut all_warnings, locate_warnings,
@@ -469,7 +516,8 @@ priv fn drain_one_pending_located(
         mut ns_globals, mut ns_globals_indexed,
         mut loaded_namespaces, mut loaded_namespaces_indexed,
         mut js_globals_index, mut js_globals_indexed, mut dirty_meta_globals,
-        mut cs
+        mut cs,
+        mut tr_rec, mut tr_next, mut tr_keys, mut tr_meta, mut tr_done
     )?
     (move p2, move s2, g2, move c2, move m2)
 }
@@ -495,6 +543,11 @@ priv fn drain_one_pending_located_tracked(
     mut js_globals_indexed: u64
     mut dirty_meta_globals: Vec<u64>
     mut coord_scratch: WorkerScratch
+    mut trace_rec: Option<light_cljs.compile_trace.Recorder>
+    mut trace_next_unit_id: u32
+    mut trace_unit_id_by_key: Map<str, u32>
+    mut trace_unit_meta: Vec<(u32, str, u32, u32)>
+    mut traced_unit_ids: Set<u32>
 ) -> Result<(light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, u64, u64, u64, u64, u64), LocatedAnalysisError> needs { light_cljs.build_services.ResourceIo } {
     provide { ResolutionBase.Empty } {
         try drain_one_pending_located_inner(
@@ -504,7 +557,8 @@ priv fn drain_one_pending_located_tracked(
             mut ns_globals, mut ns_globals_indexed,
             mut loaded_namespaces, mut loaded_namespaces_indexed,
             mut js_globals_index, mut js_globals_indexed, mut dirty_meta_globals,
-            mut coord_scratch
+            mut coord_scratch,
+            mut trace_rec, mut trace_next_unit_id, mut trace_unit_id_by_key, mut trace_unit_meta, mut traced_unit_ids
         )
     }
 }
@@ -530,6 +584,11 @@ priv fn drain_one_pending_located_inner(
     mut js_globals_indexed: u64
     mut dirty_meta_globals: Vec<u64>
     mut coord_scratch: WorkerScratch
+    mut trace_rec: Option<light_cljs.compile_trace.Recorder>
+    mut trace_next_unit_id: u32
+    mut trace_unit_id_by_key: Map<str, u32>
+    mut trace_unit_meta: Vec<(u32, str, u32, u32)>
+    mut traced_unit_ids: Set<u32>
 ) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, u64, u64, u64, u64, u64) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
     p.analyzer.program = move program
     p.analyzer.globals_store = move store
@@ -546,6 +605,11 @@ priv fn drain_one_pending_located_inner(
     p.analyzer.js_globals_index = std.mem.replace(mut js_globals_index, Map.new())
     p.analyzer.js_globals_indexed = js_globals_indexed
     p.analyzer.dirty_meta_globals = std.mem.replace(mut dirty_meta_globals, [])
+    p.analyzer.trace_rec = std.mem.replace(mut trace_rec, .None)
+    p.analyzer.trace_next_unit_id = trace_next_unit_id
+    p.analyzer.trace_unit_id_by_key = std.mem.replace(mut trace_unit_id_by_key, Map.new())
+    p.analyzer.trace_unit_meta = std.mem.replace(mut trace_unit_meta, [])
+    p.analyzer.traced_unit_ids = std.mem.replace(mut traced_unit_ids, Set.new())
     let bodies_start = p.analyzer.program.exprs.len()
     let drain_res = try an_drain_deferred(mut p.analyzer)
     record_field_counts = std.mem.replace(mut p.analyzer.record_field_counts, Map.new())
@@ -558,6 +622,11 @@ priv fn drain_one_pending_located_inner(
     js_globals_index = std.mem.replace(mut p.analyzer.js_globals_index, Map.new())
     js_globals_indexed = p.analyzer.js_globals_indexed
     dirty_meta_globals = std.mem.replace(mut p.analyzer.dirty_meta_globals, [])
+    trace_rec = std.mem.replace(mut p.analyzer.trace_rec, .None)
+    trace_next_unit_id = p.analyzer.trace_next_unit_id
+    trace_unit_id_by_key = std.mem.replace(mut p.analyzer.trace_unit_id_by_key, Map.new())
+    trace_unit_meta = std.mem.replace(mut p.analyzer.trace_unit_meta, [])
+    traced_unit_ids = std.mem.replace(mut p.analyzer.traced_unit_ids, Set.new())
     ws_reclaim_preserving_gen_forms(mut coord_scratch, mut p.analyzer)
     if drain_res.is_err() {
         let err_w_start = all_warnings.len()
@@ -572,17 +641,37 @@ priv fn drain_one_pending_located_inner(
     let prior_w = all_warnings.len()
     let w_start = all_warnings.len()
     for wi in 0..p.analyzer.warnings.len() { all_warnings.push(p.analyzer.warnings[wi].clone()) }
-    expression_warnings(
-        p.analyzer.program,
-        [p.range, drained_range],
-        [p.range, drained_range],
-        p.analyzer.source_index,
-        p.analyzer.checked_array_exprs,
-        mut arities,
-        mut all_warnings,
-        prior_w,
-        w_start
-    )
+    if std.mem.replace(mut trace_rec, .None) is .Some(rec) {
+        let _ = rec.push_frame(.Warnings, p.analyzer.source_index.to_u32(), std.perf.now_ns())
+        trace_rec = .Some(move rec)
+        expression_warnings(
+            p.analyzer.program,
+            [p.range, drained_range],
+            [p.range, drained_range],
+            p.analyzer.source_index,
+            p.analyzer.checked_array_exprs,
+            mut arities,
+            mut all_warnings,
+            prior_w,
+            w_start
+        )
+        if std.mem.replace(mut trace_rec, .None) is .Some(rec2) {
+            rec2.pop_frame(std.perf.now_ns())
+            trace_rec = .Some(move rec2)
+        }
+    } else {
+        expression_warnings(
+            p.analyzer.program,
+            [p.range, drained_range],
+            [p.range, drained_range],
+            p.analyzer.source_index,
+            p.analyzer.checked_array_exprs,
+            mut arities,
+            mut all_warnings,
+            prior_w,
+            w_start
+        )
+    }
     if locate_warnings {
         locate_single_source_warnings(.Some(p.fname), p.analyzer.source, mut all_warnings, w_start)
     }
@@ -1102,6 +1191,71 @@ pub struct NamespaceAnalysis {
     needs_macro_dep_refresh: bool
     name_index_deferred: bool
     name_index_synced_globals: u64
+    trace_rec: Option<light_cljs.compile_trace.Recorder> = .None
+    trace_next_unit_id: u32 = 0
+    trace_unit_id_by_key: Map<str, u32> = Map.new()
+    trace_unit_meta: Vec<(u32, str, u32, u32)> = []
+    traced_unit_ids: Set<u32> = Set.new()
+}
+
+pub fn NamespaceAnalysis.enable_trace(mut na: NamespaceAnalysis, start_ns: u64) {
+    na.trace_rec = .Some(light_cljs.compile_trace.Recorder.new(start_ns, 0))
+    na.macro_host.set_trace_reads(true)
+}
+
+pub fn NamespaceAnalysis.trace_enabled(na: NamespaceAnalysis) -> bool {
+    na.trace_rec.is_some()
+}
+
+pub fn NamespaceAnalysis.trace_set_namespace(mut na: NamespaceAnalysis, idx: u64, name: str, bytes: u64, reqs: [str]) {
+    if std.mem.replace(mut na.trace_rec, .None) is .Some(rec) {
+        rec.set_namespace(idx, name, bytes, reqs)
+        na.trace_rec = .Some(move rec)
+    }
+}
+
+pub fn NamespaceAnalysis.trace_add_load_ns(mut na: NamespaceAnalysis, idx: u64, ns: u64) {
+    if std.mem.replace(mut na.trace_rec, .None) is .Some(rec) {
+        rec.add_load_ns(idx, ns)
+        na.trace_rec = .Some(move rec)
+    }
+}
+
+pub fn NamespaceAnalysis.trace_mark_installed(mut na: NamespaceAnalysis, idx: u64) {
+    if std.mem.replace(mut na.trace_rec, .None) is .Some(rec) {
+        rec.mark_installed(idx)
+        na.trace_rec = .Some(move rec)
+    }
+}
+
+pub fn NamespaceAnalysis.trace_push_frame(mut na: NamespaceAnalysis, stage: light_cljs.compile_trace.Stage, owner: u32) {
+    if std.mem.replace(mut na.trace_rec, .None) is .Some(rec) {
+        let _ = rec.push_frame(stage, owner, std.perf.now_ns())
+        na.trace_rec = .Some(move rec)
+    }
+}
+
+pub fn NamespaceAnalysis.trace_pop_frame(mut na: NamespaceAnalysis) {
+    if std.mem.replace(mut na.trace_rec, .None) is .Some(rec) {
+        rec.pop_frame(std.perf.now_ns())
+        na.trace_rec = .Some(move rec)
+    }
+}
+
+pub fn NamespaceAnalysis.take_trace_recorder(mut na: NamespaceAnalysis) -> Option<light_cljs.compile_trace.Recorder> {
+    let rec_opt = std.mem.replace(mut na.trace_rec, .None)
+    if rec_opt.is_some() {
+        na.macro_host.set_trace_reads(false)
+    }
+    move rec_opt
+}
+
+pub fn NamespaceAnalysis.finish_trace(mut na: NamespaceAnalysis) -> Option<light_cljs.compile_trace.Trace> {
+    if std.mem.replace(mut na.trace_rec, .None) is .Some(rec) {
+        na.macro_host.set_trace_reads(false)
+        return .Some(rec.finish(std.perf.now_ns()))
+    }
+    .None
 }
 
 pub fn NamespaceAnalysis.new(
@@ -2409,6 +2563,12 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
             a.js_globals_index = std.mem.replace(mut na.js_globals_index, Map.new())
             a.js_globals_indexed = na.js_globals_indexed
             a.dirty_meta_globals = std.mem.replace(mut na.dirty_meta_globals, [])
+            a.trace_rec = std.mem.replace(mut na.trace_rec, .None)
+            a.trace_next_unit_id = na.trace_next_unit_id
+            a.trace_decl_counter = 0
+            a.trace_unit_id_by_key = std.mem.replace(mut na.trace_unit_id_by_key, Map.new())
+            a.trace_unit_meta = std.mem.replace(mut na.trace_unit_meta, [])
+            a.traced_unit_ids = std.mem.replace(mut na.traced_unit_ids, Set.new())
             a.in_namespace_analysis = true
             a.compile_half = true
             a.two_file_active = true
@@ -2510,6 +2670,12 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
             a.js_globals_index = std.mem.replace(mut na.js_globals_index, Map.new())
             a.js_globals_indexed = na.js_globals_indexed
             a.dirty_meta_globals = std.mem.replace(mut na.dirty_meta_globals, [])
+            a.trace_rec = std.mem.replace(mut na.trace_rec, .None)
+            a.trace_next_unit_id = na.trace_next_unit_id
+            a.trace_decl_counter = 0
+            a.trace_unit_id_by_key = std.mem.replace(mut na.trace_unit_id_by_key, Map.new())
+            a.trace_unit_meta = std.mem.replace(mut na.trace_unit_meta, [])
+            a.traced_unit_ids = std.mem.replace(mut na.traced_unit_ids, Set.new())
             a.in_namespace_analysis = true
             provide { ResolutionBase.Empty } {
                 register_namespace_context(mut a)
@@ -2538,7 +2704,7 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
     }
     let inlined_macro_relevant = false
     let inlined_du_count: u64 = 0
-    if err_out.is_none() && inline_macro_deferred && !na.capture_active && !na.options.warning_mode && !a.deferred.is_empty() {
+    if err_out.is_none() && inline_macro_deferred && !na.capture_active && !na.options.warning_mode && na.trace_rec.is_none() && a.trace_rec.is_none() && !a.deferred.is_empty() {
         let has_mac_unit = for ui in 0..a.deferred.len() {
             if a.deferred[ui].is_macro || a.deferred[ui].compile_half { break true }
         } else { false }
@@ -2575,6 +2741,26 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
         na.js_globals_index = std.mem.replace(mut a.js_globals_index, Map.new())
         na.js_globals_indexed = a.js_globals_indexed
         na.dirty_meta_globals = std.mem.replace(mut a.dirty_meta_globals, [])
+        na.trace_rec = std.mem.replace(mut a.trace_rec, .None)
+        na.trace_next_unit_id = a.trace_next_unit_id
+        na.trace_unit_id_by_key = std.mem.replace(mut a.trace_unit_id_by_key, Map.new())
+        na.trace_unit_meta = std.mem.replace(mut a.trace_unit_meta, [])
+        na.traced_unit_ids = std.mem.replace(mut a.traced_unit_ids, Set.new())
+        if a.macro_calls > 0 {
+            na.add_macro_calls(inp.source_index, a.macro_calls)
+            let tl_mc = if a.macro_calls >= a.trace_nested_mc { a.macro_calls - a.trace_nested_mc } else { 0 }
+            if std.mem.replace(mut na.trace_rec, .None) is .Some(rec) {
+                rec.add_top_level_expansions(inp.source_index, tl_mc)
+                na.trace_rec = .Some(move rec)
+            }
+            a.macro_calls = 0
+            a.trace_nested_mc = 0
+        }
+        if a.macro_nodes > 0 {
+            na.peak_macro_nodes += a.macro_nodes
+            a.macro_nodes = 0
+            a.trace_nested_mn = 0
+        }
         fail le
     }
     a.program.namespace_entries.insert(ns_root, inp.name.clone())
@@ -2586,13 +2772,25 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
     na.globals = a.globals
     na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     na.macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
+    na.trace_rec = std.mem.replace(mut a.trace_rec, .None)
+    na.trace_next_unit_id = a.trace_next_unit_id
+    na.trace_unit_id_by_key = std.mem.replace(mut a.trace_unit_id_by_key, Map.new())
+    na.trace_unit_meta = std.mem.replace(mut a.trace_unit_meta, [])
+    na.traced_unit_ids = std.mem.replace(mut a.traced_unit_ids, Set.new())
     if a.macro_calls > 0 {
         na.add_macro_calls(inp.source_index, a.macro_calls)
+        let tl_mc = if a.macro_calls >= a.trace_nested_mc { a.macro_calls - a.trace_nested_mc } else { 0 }
+        if std.mem.replace(mut na.trace_rec, .None) is .Some(rec) {
+            rec.add_top_level_expansions(inp.source_index, tl_mc)
+            na.trace_rec = .Some(move rec)
+        }
         a.macro_calls = 0
+        a.trace_nested_mc = 0
     }
     if a.macro_nodes > 0 {
         na.peak_macro_nodes += a.macro_nodes
         a.macro_nodes = 0
+        a.trace_nested_mn = 0
     }
     if na.macro_host.registration_version != reg_before {
         na.macro_host.refresh_macro_dep_ns(na.program)
@@ -2711,7 +2909,12 @@ pub fn NamespaceAnalysis.drain_front_io(
         mut na.js_globals_index,
         mut na.js_globals_indexed,
         mut na.dirty_meta_globals,
-        mut na.coord_scratch
+        mut na.coord_scratch,
+        mut na.trace_rec,
+        mut na.trace_next_unit_id,
+        mut na.trace_unit_id_by_key,
+        mut na.trace_unit_meta,
+        mut na.traced_unit_ids
     )
     na.release_pending_queued_ir(pn_idx)
     let (p2, s2, g2, c2, m2, mc_after, mn_after, mf_after, mf_ns_after, ex_after) = pn_ref?

@@ -1097,6 +1097,11 @@ priv struct DeferredUnit {
     snap_globals_len: u64
     snap_mutation_len: u64
     extra_hidden_globals: Vec<u64>
+    trace_unit_id: u32 = 0
+    trace_has_id: bool = false
+    trace_name: str = ""
+    trace_line: u32 = 1
+    trace_col: u32 = 1
 }
 
 priv struct Analyzer {
@@ -1202,6 +1207,74 @@ priv struct Analyzer {
     drained_macro_free: u64
     drained_macro_free_ns: u64
     drained_executed: u64
+    trace_rec: Option<light_cljs.compile_trace.Recorder> = .None
+    trace_next_unit_id: u32 = 0
+    trace_decl_counter: u32 = 0
+    trace_unit_id_by_key: Map<str, u32> = Map.new()
+    trace_unit_meta: Vec<(u32, str, u32, u32)> = []
+    traced_unit_ids: Set<u32> = Set.new()
+    trace_nested_mc: u64 = 0
+    trace_nested_mn: u64 = 0
+}
+
+priv fn an_drain_trace_events(mut a: Analyzer) {
+    if a.trace_rec.is_none() { return }
+    let evs = a.macro_host.take_trace_events()
+    if evs.is_empty() { return }
+    if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
+        for i in 0..evs.len() {
+            let (kind, key, prepared) = evs[i]
+            if a.trace_unit_id_by_key.lookup(key) is .Some(uid) {
+                if kind == 0 {
+                    rec.record_execution(uid, prepared)
+                } else {
+                    rec.record_read(uid)
+                }
+            }
+        }
+        a.trace_rec = .Some(move rec)
+    }
+}
+
+priv fn an_trace_line_col(mut a: Analyzer, span_start: u64) -> (u32, u32) {
+    let (ln, cl) = an_source_line_column(mut a, span_start) ?? (1, 1)
+    (ln.to_u32(), cl.to_u32())
+}
+
+priv fn an_assign_deferred_trace_id(
+    mut a: Analyzer
+    is_macro: bool
+    def_name: Option<str>
+    bundle_names: [str]
+    span_start: u64
+) -> (bool, u32, str, u32, u32) {
+    if a.trace_rec.is_none() || is_macro {
+        return (false, 0, "", 1, 1)
+    }
+    let uid = a.trace_next_unit_id
+    a.trace_next_unit_id += 1
+    let tname = match def_name {
+        .Some(gn) => "${a.ns}/$gn"
+        .None => {
+            let di = a.trace_decl_counter
+            a.trace_decl_counter += 1
+            "declaration#$di"
+        }
+    }
+    let (ln, col) = an_trace_line_col(mut a, span_start)
+    while a.trace_unit_meta.len() < uid.to_u64() {
+        a.trace_unit_meta.push((0, "", 1, 1))
+    }
+    a.trace_unit_meta.push((a.source_index.to_u32(), tname.clone(), ln, col))
+    match def_name {
+        .Some(gn) => a.trace_unit_id_by_key.insert("${a.ns}/$gn", uid)
+        .None => {
+            for bi in 0..bundle_names.len() {
+                a.trace_unit_id_by_key.insert(bundle_names[bi].clone(), uid)
+            }
+        }
+    }
+    (true, uid, move tname, ln, col)
 }
 
 priv struct CompilerSyntaxOut {
@@ -3261,18 +3334,6 @@ priv fn is_counted_macro_expansion(form: light_cljs.compiler_data.Form) -> bool 
                         return false
                     }
                 }
-            }
-        }
-        // Skip internal `fn` expansion lowered from `defmacro`.
-        for i in 0..n {
-            let em = form.expansions[i].macro_name
-            let en = light_cljs.compiler_data.utf16_to_utf8_lossy(em.name)
-            let ens = match em.ns {
-                .Some(u) => light_cljs.compiler_data.utf16_to_utf8_lossy(u)
-                .None => ""
-            }
-            if (ens == "cljs.core" || ens == "clojure.core") && en == "defmacro" {
-                return false
             }
         }
     }

@@ -303,6 +303,7 @@ pub struct MacroHost {
     mask_arr_map_meta: u64
     pub registration_version: u64
     pub macro_call_count: u64
+    pub trace_reads: bool = false
     pub jit_cache: bbp.vm.jit_method_rt.MethodCache
     pub jit_loops: bbp.vm.numeric_loop.LoopCache
 }
@@ -2396,7 +2397,7 @@ pub fn MacroHost.register_on_demand_def_io(
     mh.note_unit_ns_reg(unit_js)
     let kq = json_q(key)
     let once_cond: str = if once { "typeof _r[$kq] === 'undefined'" } else { "true" }
-    let wrapped = "(__lightInteractiveRuntime) => { const _mh = globalThis.__lightMacroHost; const _r = _mh.roots; const _prev = _mh.forcedKeys[$kq]; _mh.forcedKeys[$kq] = true; delete _r[$kq]; _mh.initDepth++; try { const _v = ($unit_js)(__lightInteractiveRuntime); if ($once_cond) { _r[$kq] = _v; } } catch (_e) { if (_mh.neededDef !== null) { if (!_prev) delete _mh.forcedKeys[$kq]; _mh.defineDemand($kq); } throw _e; } finally { _mh.initDepth--; } _mh.runTriggers($kq); return null; }"
+    let wrapped = "(__lightInteractiveRuntime) => { const _mh = globalThis.__lightMacroHost; const _r = _mh.roots; const _prev = _mh.forcedKeys[$kq]; _mh.forcedKeys[$kq] = true; delete _r[$kq]; _mh.initDepth++; try { const _v = ($unit_js)(__lightInteractiveRuntime); if ($once_cond) { _r[$kq] = _v; } if (_mh.traceReads) { _mh.wrapTracedRead($kq, _r[$kq]); } } catch (_e) { if (_mh.neededDef !== null) { if (!_prev) delete _mh.forcedKeys[$kq]; _mh.defineDemand($kq); } throw _e; } finally { _mh.initDepth--; } _mh.runTriggers($kq); return null; }"
     mh.ensure_handles()
     let res = mh.eval_unit_script_io("($wrapped)(globalThis.__lightRt); null;")
     if mh.capture_needed_def() is .Some(nd) {
@@ -2454,7 +2455,7 @@ pub fn MacroHost.register_on_demand_bundle_io(
     mh.note_unit_ns_reg(unit_js)
     let wrapped: str = if !names.is_empty() {
         let names_q = json_str_arr(names)
-        let w0 = "(__lightInteractiveRuntime) => { const _mh = globalThis.__lightMacroHost; const _r = _mh.roots; const _ns = $names_q; const _pf = new Array(_ns.length); for (let _i = 0; _i < _ns.length; _i++) { _pf[_i] = !!_mh.forcedKeys[_ns[_i]]; _mh.forcedKeys[_ns[_i]] = true; delete _r[_ns[_i]]; } _mh.initDepth++; try { ($unit_js)(__lightInteractiveRuntime); } catch (_e) { if (_mh.neededDef !== null) { for (let _i = 0; _i < _ns.length; _i++) { if (!_pf[_i]) delete _mh.forcedKeys[_ns[_i]]; _mh.defineDemand(_ns[_i]); } } throw _e; } finally { _mh.initDepth--; } for (let _i = 0; _i < _ns.length; _i++) { _mh.runTriggers(_ns[_i]); } return null; }"
+        let w0 = "(__lightInteractiveRuntime) => { const _mh = globalThis.__lightMacroHost; const _r = _mh.roots; const _ns = $names_q; const _pf = new Array(_ns.length); for (let _i = 0; _i < _ns.length; _i++) { _pf[_i] = !!_mh.forcedKeys[_ns[_i]]; _mh.forcedKeys[_ns[_i]] = true; delete _r[_ns[_i]]; } _mh.initDepth++; try { ($unit_js)(__lightInteractiveRuntime); if (_mh.traceReads) { for (let _i = 0; _i < _ns.length; _i++) { _mh.wrapTracedRead(_ns[_i], _r[_ns[_i]]); } } } catch (_e) { if (_mh.neededDef !== null) { for (let _i = 0; _i < _ns.length; _i++) { if (!_pf[_i]) delete _mh.forcedKeys[_ns[_i]]; _mh.defineDemand(_ns[_i]); } } throw _e; } finally { _mh.initDepth--; } for (let _i = 0; _i < _ns.length; _i++) { _mh.runTriggers(_ns[_i]); } return null; }"
         move w0
     } else if !trigger_keys.is_empty() {
         wrap_eval_unit_trigger(trigger_keys, unit_js)
@@ -2838,7 +2839,7 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r" = Object.create(null); ")
     bridge_b.push_str(r"const mh = { roots: ")
     bridge_b.push_str(light_cljs.emitter.APPLICATION_ROOTS)
-    bridge_b.push_str(r", nsSideEffects: Object.create(null), nsSideEffectsDone: Object.create(null), pendingNsSeCount: 0, triggers: Object.create(null), dirtyTriggerKeys: [], forcedKeys: Object.create(null), neededDef: null, macros: Object.create(null), dataReaders: Object.create(null), defaultDataReader: null, initDepth: 0, readerMode: false, configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), literals: new Map(), envBase: null, savedNs: null, emptyList: r.listFromArray([]), emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return'), fnKeyword: r.keyword, fnVectorFromArray: r.vectorFromArray, fnMapFromArray: r.mapFromArray, fnSetFromArray: r.setFromArray, fnWithMeta: r.core.withMeta, fnRePattern: r.core.rePattern, fnJsObject: r.jsObject, fnCoreName: r.core.name, fnCreateNs: r.core.createNs, fnCoreGet: r.core.get, fnInspect: r.inspect }; ")
+    bridge_b.push_str(r", nsSideEffects: Object.create(null), nsSideEffectsDone: Object.create(null), pendingNsSeCount: 0, triggers: Object.create(null), dirtyTriggerKeys: [], forcedKeys: Object.create(null), traceReads: false, traceEvents: [], neededDef: null, macros: Object.create(null), dataReaders: Object.create(null), defaultDataReader: null, initDepth: 0, readerMode: false, configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), literals: new Map(), envBase: null, savedNs: null, emptyList: r.listFromArray([]), emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return'), fnKeyword: r.keyword, fnVectorFromArray: r.vectorFromArray, fnMapFromArray: r.mapFromArray, fnSetFromArray: r.setFromArray, fnWithMeta: r.core.withMeta, fnRePattern: r.core.rePattern, fnJsObject: r.jsObject, fnCoreName: r.core.name, fnCreateNs: r.core.createNs, fnCoreGet: r.core.get, fnInspect: r.inspect }; ")
     bridge_b.push_str(r"mh.protoKeyword = Object.getPrototypeOf(mh.kwLocals); mh.protoSymbol = Object.getPrototypeOf(r.symbol(null, 'a')); mh.protoList = Object.getPrototypeOf(r.listFromArray([1])); mh.protoEmptyList = Object.getPrototypeOf(mh.emptyList); mh.protoVector = Object.getPrototypeOf(r.vectorFromArray([1])); mh.protoArrayMap = Object.getPrototypeOf(mh.emptyMap); mh.protoHashMap = Object.getPrototypeOf(r.mapFromArray([0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8])); mh.protoHashSet = Object.getPrototypeOf(r.setFromArray([1])); mh.protoCons = r.core.Cons.prototype; mh.protoIndexedSeq = r.core.IndexedSeq.prototype; mh.protoLazySeq = r.core.LazySeq.prototype; mh.protoChunkedCons = r.core.ChunkedCons.prototype; mh.protoChunkedSeq = Object.getPrototypeOf(r.core.seq(r.vectorFromArray(new Array(33)))); mh.fnCoreSeq = r.core.seq; ")
     bridge_b.push_str(r"mh.runSrc = function(s) { return (0, eval)('(' + s + ')')(globalThis.__lightRt); }; ")
     bridge_b.push_str(r"mh.retryDirtyTriggers = function() { if (mh.dirtyTriggerKeys.length === 0) return; const ks = mh.dirtyTriggerKeys.slice(); mh.dirtyTriggerKeys.length = 0; for (let i = 0; i < ks.length; i++) mh.runTriggers(ks[i]); }; ")
@@ -2846,7 +2847,8 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r"mh.addNsSideEffect = function(ns, fn) { let list = mh.nsSideEffects[ns]; if (!list) { list = []; mh.nsSideEffects[ns] = list; } const _src = typeof fn === 'string' ? fn : null; if (_src !== null) { for (let _i = 0; _i < list.length; _i++) if (list[_i].src === _src) return; } const _f = _src !== null ? (() => { mh.initDepth++; try { mh.runSrc(_src); } finally { mh.initDepth--; } }) : fn; list.push({ fn: _f, src: _src, done: false }); if (mh.nsSideEffectsDone[ns] !== false) { mh.nsSideEffectsDone[ns] = false; mh.pendingNsSeCount++; } }; ")
     bridge_b.push_str(r"mh.runTriggers = function(key) { const list = mh.triggers[key]; if (!list || list.length === 0) return; for (let i = 0; i < list.length; i++) { const e = list[i]; if (e.done) continue; e.done = true; try { e.fn(); } catch (err) { if (mh.neededDef !== null) { e.done = false; if (mh.dirtyTriggerKeys.indexOf(key) < 0) mh.dirtyTriggerKeys.push(key); } throw err; } } }; ")
     bridge_b.push_str(r"mh.addTrigger = function(key, fn) { let list = mh.triggers[key]; if (!list) { list = []; mh.triggers[key] = list; } const _src = typeof fn === 'string' ? fn : null; if (_src !== null) { for (let _i = 0; _i < list.length; _i++) if (list[_i].src === _src) return; } const _f = _src !== null ? (() => { mh.initDepth++; try { mh.runSrc(_src); } finally { mh.initDepth--; } }) : fn; list.push({ fn: _f, src: _src, done: false }); if (mh.forcedKeys[key] && mh.dirtyTriggerKeys.indexOf(key) < 0) mh.dirtyTriggerKeys.push(key); }; ")
-    bridge_b.push_str(r"mh.defineLazy = function(ns, names, fn, once) { const roots = mh.roots; let ran = false; const active = []; for (let i = 0; i < names.length; i++) { const n = names[i]; if (once && Object.prototype.hasOwnProperty.call(roots, n)) { const desc = Object.getOwnPropertyDescriptor(roots, n); if (desc && !desc.get) continue; } active.push(n); } if (active.length === 0) return; const _run = typeof fn === 'string' ? (() => mh.runSrc(fn)) : fn; const install = function(n) { Object.defineProperty(roots, n, { configurable: true, enumerable: true, get: function() { force(); return roots[n]; }, set: function(v) { Object.defineProperty(roots, n, { value: v, writable: true, configurable: true, enumerable: true }); mh.forcedKeys[n] = true; mh.runTriggers(n); } }); }; const force = function() { if (ran) return; ran = true; const pf = new Array(active.length); for (let i = 0; i < active.length; i++) { const n = active[i]; pf[i] = !!mh.forcedKeys[n]; mh.forcedKeys[n] = true; delete roots[n]; } try { mh.initDepth++; try { _run(); } finally { mh.initDepth--; } } catch (err) { if (mh.neededDef !== null) { ran = false; for (let i = 0; i < active.length; i++) { const n = active[i]; if (!pf[i]) delete mh.forcedKeys[n]; install(n); } } throw err; } if (ns) mh.runNsSideEffects(ns); for (let i = 0; i < active.length; i++) mh.runTriggers(active[i]); }; for (let i = 0; i < active.length; i++) { if (!once) delete mh.forcedKeys[active[i]]; install(active[i]); } }; ")
+    bridge_b.push_str(r"mh.wrapTracedRead = function(key, val) { let cur = val; const g = function() { if (mh.traceReads) mh.traceEvents.push([1, key]); return cur; }; g.__traced = true; Object.defineProperty(mh.roots, key, { configurable: true, enumerable: true, get: g, set: function(v) { cur = v; mh.forcedKeys[key] = true; mh.runTriggers(key); } }); }; ")
+    bridge_b.push_str(r"mh.defineLazy = function(ns, names, fn, once) { const roots = mh.roots; let ran = false; const active = []; for (let i = 0; i < names.length; i++) { const n = names[i]; if (once && Object.prototype.hasOwnProperty.call(roots, n)) { const desc = Object.getOwnPropertyDescriptor(roots, n); if (desc && (!desc.get || desc.get.__traced)) continue; } active.push(n); } if (active.length === 0) return; const _run = typeof fn === 'string' ? (() => mh.runSrc(fn)) : fn; const install = function(n) { Object.defineProperty(roots, n, { configurable: true, enumerable: true, get: function() { force(); return roots[n]; }, set: function(v) { Object.defineProperty(roots, n, { value: v, writable: true, configurable: true, enumerable: true }); mh.forcedKeys[n] = true; mh.runTriggers(n); } }); }; const force = function() { if (ran) return; ran = true; const pf = new Array(active.length); for (let i = 0; i < active.length; i++) { const n = active[i]; pf[i] = !!mh.forcedKeys[n]; mh.forcedKeys[n] = true; delete roots[n]; } try { mh.initDepth++; try { _run(); } finally { mh.initDepth--; } } catch (err) { if (mh.neededDef !== null) { ran = false; for (let i = 0; i < active.length; i++) { const n = active[i]; if (!pf[i]) delete mh.forcedKeys[n]; install(n); } } throw err; } if (mh.traceReads) { mh.traceEvents.push([0, active[0], 1]); for (let i = 0; i < active.length; i++) { const n = active[i]; mh.wrapTracedRead(n, roots[n]); } } if (ns) mh.runNsSideEffects(ns); for (let i = 0; i < active.length; i++) mh.runTriggers(active[i]); }; for (let i = 0; i < active.length; i++) { if (!once) delete mh.forcedKeys[active[i]]; install(active[i]); } }; ")
     bridge_b.push_str(r"mh.defineLazyWithTriggers = function(ns, names, triggers, src, once) { mh.defineLazy(ns, names, src, once); const first = names[0]; for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], () => mh.roots[first]); }; ")
     bridge_b.push_str(r"mh.defineDemand = function(key) { const roots = mh.roots; Object.defineProperty(roots, key, { configurable: true, enumerable: true, get: function() { mh.neededDef = key; throw { __lightNeedDef: key }; }, set: function(v) { Object.defineProperty(roots, key, { value: v, writable: true, configurable: true, enumerable: true }); mh.forcedKeys[key] = true; mh.runTriggers(key); } }); }; ")
     bridge_b.push_str(r"mh.defineDemandWithTriggers = function(key, triggers) { mh.defineDemand(key); for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], () => mh.roots[key]); }; ")
@@ -3092,9 +3094,48 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
     if !mh.assertions_enabled {
         let _ = mh.vm.eval_script("if (globalThis.__lightRt && globalThis.__lightRt.core) globalThis.__lightRt.core.assertions = false; null;", MACRO_STEP_LIMIT)
     }
+    if mh.trace_reads {
+        mh.vm.heap.set_prop_own_flags(mh.mh_oid.to_u64(), "traceReads", bbp.vm.value.boolean(true), true)
+    }
     mh.ensure_emit_assets()
     mh.booted = true
     .Ok(())
+}
+
+pub fn MacroHost.set_trace_reads(mut mh: MacroHost, on: bool) {
+    mh.trace_reads = on
+    if mh.booted && mh.mh_oid != 0 {
+        mh.vm.heap.set_prop_own_flags(mh.mh_oid.to_u64(), "traceReads", bbp.vm.value.boolean(on), true)
+    }
+}
+
+pub fn MacroHost.take_trace_events(mut mh: MacroHost) -> Vec<(u8, str, bool)> {
+    let out: Vec<(u8, str, bool)> = []
+    if !mh.trace_reads || !mh.booted || mh.mh_oid == 0 {
+        return out
+    }
+    let .Some(ev_val) = get_own_data_prop(mh.vm.heap, mh.mh_oid.to_u64(), "traceEvents") else {
+        return out
+    }
+    if !bbp.vm.value.is_object(ev_val) { return out }
+    let eoid = bbp.vm.value.id(ev_val).to_u64()
+    if eoid >= mh.vm.heap.objs.len() { return out }
+    let len = mh.vm.heap.objs[eoid].elems.len()
+    if len == 0 { return out }
+    for i in 0..len {
+        let item = mh.vm.heap.objs[eoid].elems[i]
+        if !bbp.vm.value.is_object(item) { continue }
+        let ioid = bbp.vm.value.id(item).to_u64()
+        if ioid >= mh.vm.heap.objs.len() { continue }
+        let ilen = mh.vm.heap.objs[ioid].elems.len()
+        if ilen < 2 { continue }
+        let kind = bbp.vm.eval_core.to_number(mh.vm.heap, mh.vm.heap.objs[ioid].elems[0]).to_u64().to_u8()
+        let key = bbp.vm.eval_core.to_str_utf8(mh.vm.heap, mh.vm.heap.objs[ioid].elems[1])
+        let prepared = ilen >= 3 && bbp.vm.eval_core.to_bool(mh.vm.heap, mh.vm.heap.objs[ioid].elems[2])
+        out.push((kind, move key, prepared))
+    }
+    mh.vm.heap.objs[eoid].elems.clear()
+    out
 }
 
 pub fn MacroHost.capture_snapshot() -> Result<MacroHostSnapshot, str> {
@@ -3218,6 +3259,9 @@ pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapsho
     if !mh.assertions_enabled {
         let _ = mh.vm.eval_script("if (globalThis.__lightRt && globalThis.__lightRt.core) globalThis.__lightRt.core.assertions = false; null;", MACRO_STEP_LIMIT)
     }
+    if mh.trace_reads {
+        mh.vm.heap.set_prop_own_flags(mh.mh_oid.to_u64(), "traceReads", bbp.vm.value.boolean(true), true)
+    }
     mh.ensure_emit_assets()
     mh.booted = true
     .Ok(())
@@ -3287,8 +3331,8 @@ priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.F
 
 pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v27", rt_src, "bridge-v27")
-    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v27", key))
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v28", rt_src, "bridge-v28")
+    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v28", key))
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             if !bytes.is_empty() {
@@ -3314,8 +3358,8 @@ pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs {
 
 pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v27", rt_src, "bridge-v27")
-    if bbp.vm.runtime_cache.load_cached_image("mh-v27", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v28", rt_src, "bridge-v28")
+    if bbp.vm.runtime_cache.load_cached_image("mh-v28", key) is .Some(bytes) {
         if MacroHost.from_bbps_bytes(bytes) is .Ok(mh) {
             return .Ok(move mh)
         }
@@ -3324,7 +3368,7 @@ pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, st
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
         let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v27", key, img)
+        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v28", key, img)
     }
     .Ok(finalize_macro_host(move vm))
 }

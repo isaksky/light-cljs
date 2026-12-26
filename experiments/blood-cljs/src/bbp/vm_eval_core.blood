@@ -13535,14 +13535,13 @@ priv fn run_until_depth_inner(
     let cbase: u64 = 0
     let pc: u64 = 0
     loop {
-        if h.fault != .None {
-            h.steps = steps
-            return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps })
-        }
         let cur_flen = h.frames.len()
         if cur_flen != cached_flen {
             if cur_flen <= stop_depth {
                 h.steps = steps
+                if h.fault != .None {
+                    return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps })
+                }
                 return .None
             }
             cached_flen = cur_flen
@@ -13553,6 +13552,11 @@ priv fn run_until_depth_inner(
             cbase = code.functions[fid].constants.to_u64()
         }
         if steps >= next_check {
+            if h.fault != .None {
+                h.frames[top].pc = pc
+                h.steps = steps
+                return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps })
+            }
             if h.effect_pending || (h.slice_limit > 0 && steps >= h.slice_limit) {
                 h.frames[top].pc = pc
                 h.steps = steps
@@ -13574,6 +13578,7 @@ priv fn run_until_depth_inner(
             let nc = step_limit
             if h.slice_limit > 0 && h.slice_limit < nc { nc = h.slice_limit }
             if stop_depth == 0 && next_gc < nc { nc = next_gc }
+            if h.has_memory_limit && steps + 64 < nc { nc = steps + 64 }
             next_check = nc
         }
         steps += 1

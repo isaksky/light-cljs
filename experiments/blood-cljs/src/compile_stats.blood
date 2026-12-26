@@ -209,6 +209,7 @@ pub fn DeferredUnitCounts.duplicate(u: DeferredUnitCounts) -> DeferredUnitCounts
     }
 }
 
+@derive(Eq, Show)
 pub struct CompilerPhaseStats {
     pub resolve_parse_ns: u64
     pub analysis_ns: u64
@@ -220,6 +221,7 @@ pub struct CompilerPhaseStats {
     pub parsed_trees: ParsedTreePeak
     pub queued_ir: QueuedIrPeak
     pub live: LiveCounts
+    pub trace: Option<light_cljs.compile_trace.Trace> = .None
 }
 
 pub fn CompilerPhaseStats.zero() -> CompilerPhaseStats {
@@ -234,6 +236,7 @@ pub fn CompilerPhaseStats.zero() -> CompilerPhaseStats {
         parsed_trees: ParsedTreePeak { bytes: 0, files: 0 }
         queued_ir: QueuedIrPeak { bytes: 0, units: 0 }
         live: LiveCounts.zero()
+        trace: .None
     }
 }
 
@@ -267,18 +270,21 @@ pub struct OutputCounts {
     pub time_ns: u64
 }
 
+@derive(Eq, Show)
 pub struct CacheMiss {
     pub ns_name: str
     pub kind: str
     pub description: str
 }
 
+@derive(Eq, Show)
 pub struct CacheBypass {
     pub ns_name: str
     pub reason: str
     pub path: str
 }
 
+@derive(Eq, Show)
 pub struct CacheCounts {
     pub hits: u64
     pub misses: Vec<CacheMiss>
@@ -354,6 +360,7 @@ pub struct CompileStats {
     pub keys: Option<KeyCounts>
     pub cache: Option<CacheCounts>
     pub trace_lines: Vec<(str, str)>
+    pub trace: Option<light_cljs.compile_trace.Trace> = .None
     pub memory: MemoryCounts
 }
 
@@ -373,6 +380,7 @@ pub fn CompileStats.new() -> CompileStats {
         keys: .None
         cache: .None
         trace_lines: []
+        trace: .None
         memory: MemoryCounts.zero()
     }
 }
