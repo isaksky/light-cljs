@@ -298,7 +298,7 @@ priv fn scan_inline_with_slots(
     if slots.count <= 1 || count < 4096 || top.len() < 64 {
         return scan_inline_serial(prog, shapes, top)
     }
-    let num_slices = light_cljs.scheduler.slice_count(slots, top.len(), 32, 8)
+    let num_slices = light_cljs.scheduler.slice_count(slots, top.len(), 32, 16)
     let chunk = (top.len() + num_slices - 1) / num_slices
     let actual = (top.len() + chunk - 1) / chunk
     let slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -322,8 +322,7 @@ priv fn scan_inline_with_slots(
     let def_positions = std.Vec.filled(count, light_cljs.folding.NOWHERE)
     let fact_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(slices.len())
     let has_shared = false
-    for sidx in 0..slices.len() {
-        let sl = slices[sidx]
+    for sl in mut slices {
         if sl.has_shared { has_shared = true }
         for ci in 0..sl.direct_calls.len() {
             direct_calls.push(sl.direct_calls[ci])
@@ -336,7 +335,7 @@ priv fn scan_inline_with_slots(
             let (dk, v) = sl.def_pos_pairs[di]
             def_positions[dk.to_u64()] = v
         }
-        fact_parts.push(std.mem.replace(mut slices[sidx].fact_sites, light_cljs.bitset.BitSet { words: [], len: 0 }))
+        fact_parts.push(std.mem.replace(mut sl.fact_sites, light_cljs.bitset.BitSet { words: [], len: 0 }))
     }
     let fact_sites = light_cljs.bitset.BitSet.new(count)
     light_cljs.bitset.union_bitsets_with_slots(mut fact_sites, fact_parts.view_of(), slots)
@@ -528,20 +527,21 @@ priv fn fresh(mut prog: light_cljs.ir.Program, like: light_cljs.ir.LocalId) -> l
 }
 
 @overflow(wrap)
-priv fn measure(
+priv fn measure_into(
     prog: light_cljs.ir.Program,
     facts: light_cljs.program_facts.ProgramFacts,
     ops: [light_cljs.core_operations.Operation],
     body: light_cljs.ir.ExprId,
-    limit: u64
+    limit: u64,
+    mut pending: Vec<(light_cljs.ir.ExprId, bool)>,
+    mut children: Vec<light_cljs.ir.ExprId>
 ) -> Option<Body> {
     let nodes: u64 = 0
     let pure = true
     let binds = false
     let reads: Vec<u32> = Vec.with_capacity(8)
-    let pending: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(16)
+    pending.clear()
     pending.push((body, true))
-    let children: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(8)
     while pending.len() > 0 {
         let (id, produces) = pending.pop() catch { std.NotFound { .. } => break }
         nodes += 1
@@ -616,6 +616,18 @@ priv fn measure(
         }
     }
     .Some(Body { nodes, pure, binds, reads: move reads })
+}
+
+priv fn measure(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    body: light_cljs.ir.ExprId,
+    limit: u64
+) -> Option<Body> {
+    let pending: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(16)
+    let children: Vec<light_cljs.ir.ExprId> = []
+    measure_into(prog, facts, ops, body, limit, mut pending, mut children)
 }
 
 priv fn copier_param(
@@ -995,9 +1007,14 @@ priv fn inline_pre_measure_with_slots(
             }
         }
     }
+    if slots.count > 1 && pre_slices.len() >= 4 {
+        std.tasks.par_for_chunks_mut(mut pre_slices.items.slice_mut(0, pre_slices.len()), 1) { _, mut ch =>
+            for elem in mut ch { elem = [] }
+        }
+    }
     if unique_bodies.len() >= 16 {
         let ub_len = unique_bodies.len()
-        let ub_s = light_cljs.scheduler.slice_count(slots, ub_len, 4, slots.count)
+        let ub_s = light_cljs.scheduler.slice_count(slots, ub_len, 4, 16)
         let ub_chunk = (ub_len + ub_s - 1) / ub_s
         let ub_actual = (ub_len + ub_chunk - 1) / ub_chunk
         let m_parts = std.tasks.for_n_bounded(ub_actual, slots.count) { sidx =>
@@ -1005,9 +1022,11 @@ priv fn inline_pre_measure_with_slots(
             let en = st + ub_chunk
             if en > ub_len { en = ub_len }
             let out: Vec<(u64, Option<Body>)> = Vec.with_capacity(en - st)
+            let pending: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(16)
+            let children: Vec<light_cljs.ir.ExprId> = []
             for ui in st..en {
                 let (key, m_body, limit) = unique_bodies[ui]
-                out.push((key, measure(prog, facts, ops, m_body, limit)))
+                out.push((key, measure_into(prog, facts, ops, m_body, limit, mut pending, mut children)))
             }
             move out
         }
@@ -1015,6 +1034,11 @@ priv fn inline_pre_measure_with_slots(
             let items = std.mem.replace(mut mp, [])
             for pair in move items {
                 measured_bodies.insert(pair.0, CachedBody { version: 0, body: move pair.1 })
+            }
+        }
+        if slots.count > 1 && m_parts.len() >= 4 {
+            std.tasks.par_for_chunks_mut(mut m_parts.items.slice_mut(0, m_parts.len()), 1) { _, mut ch =>
+                for elem in mut ch { elem = [] }
             }
         }
     }
@@ -1065,6 +1089,8 @@ pub fn inline_with_facts_checked_with_slots(
 
     let inlined: u64 = 0
     let invalidated_facts = false
+    let measure_pending: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(16)
+    let measure_children: Vec<light_cljs.ir.ExprId> = []
 
     for ci in 0..scan.direct_calls.len() {
         let call_info = scan.direct_calls[ci]
@@ -1146,17 +1172,17 @@ pub fn inline_with_facts_checked_with_slots(
         let key: u64 = (func32.to_u64() << 32) | direct.method
         let cur_ver = fn_versions[direct.function.index]
         let body_opt: Option<Body> = if scan.has_shared {
-            measure(prog, facts, ops, m_body, limit)
+            measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
         } else if single {
             match measured_bodies.remove(key) {
                 .Some(cb) => {
                     if cb.version == cur_ver {
                         move cb.body
                     } else {
-                        measure(prog, facts, ops, m_body, limit)
+                        measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
                     }
                 }
-                .None => measure(prog, facts, ops, m_body, limit)
+                .None => measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
             }
         } else {
             let hit = false
@@ -1170,7 +1196,7 @@ pub fn inline_with_facts_checked_with_slots(
             if hit {
                 move cached_res
             } else {
-                let fresh_body = measure(prog, facts, ops, m_body, limit)
+                let fresh_body = measure_into(prog, facts, ops, m_body, limit, mut measure_pending, mut measure_children)
                 let stored = fresh_body.clone()
                 measured_bodies.insert(key, CachedBody { version: cur_ver, body: move stored })
                 move fresh_body

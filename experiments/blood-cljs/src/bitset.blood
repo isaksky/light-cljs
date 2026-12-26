@@ -15,7 +15,7 @@ pub fn BitSet.new(bits: u64) -> BitSet {
 /// Parallel-drop a `Vec<BitSet>` by overwriting elements across worker slots.
 @overflow(wrap)
 pub fn drop_bitsets_with_slots(mut parts: Vec<BitSet>, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
-    if slots.count > 1 && parts.len() >= 16 && parts[0].words.len() >= 16384 {
+    if slots.count > 1 && parts.len() >= 8 && parts[0].words.len() >= 2048 {
         std.tasks.par_for_chunks_mut(mut parts.items.slice_mut(0, parts.len()), 1) { _, mut ch =>
             for elem in mut ch {
                 elem = BitSet { words: [], len: 0 }
@@ -29,8 +29,8 @@ pub fn drop_bitsets_with_slots(mut parts: Vec<BitSet>, slots: light_cljs.schedul
 pub fn union_bitsets_with_slots(mut dst: BitSet, parts: [BitSet], slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
     let nw = dst.words.len()
     let np = parts.len()
-    if slots.count > 1 && nw * np >= 131072 && np >= 4 {
-        let chunk = light_cljs.scheduler.par_chunk_size(slots, nw, 256)
+    if slots.count > 1 && nw * np >= 32768 && np >= 4 {
+        let chunk = light_cljs.scheduler.par_chunk_size(slots, nw, 128)
         std.tasks.par_for_chunks_mut(mut dst.words.items.slice_mut(0, nw), chunk) { chunk_idx, mut ch =>
             let base = chunk_idx * chunk
             for i in 0..ch.len() {
@@ -57,9 +57,9 @@ pub fn union_bitsets_with_slots(mut dst: BitSet, parts: [BitSet], slots: light_c
 pub fn check_disjoint_and_union_with_slots(mut dst: BitSet, parts: [BitSet], slots: light_cljs.scheduler.Slots) -> bool needs { std.tasks.Tasks } {
     let nw = dst.words.len()
     let np = parts.len()
-    if slots.count > 1 && nw * np >= 131072 && np >= 4 {
+    if slots.count > 1 && nw * np >= 32768 && np >= 4 {
         let overlapped = std.sync.Atomic.new(false)
-        let chunk = light_cljs.scheduler.par_chunk_size(slots, nw, 256)
+        let chunk = light_cljs.scheduler.par_chunk_size(slots, nw, 128)
         std.tasks.par_for_chunks_mut(mut dst.words.items.slice_mut(0, nw), chunk) { chunk_idx, mut ch =>
             let base = chunk_idx * chunk
             for i in 0..ch.len() {
@@ -89,6 +89,44 @@ pub fn check_disjoint_and_union_with_slots(mut dst: BitSet, parts: [BitSet], slo
         }
         false
     }
+}
+
+pub struct DirtyBitSet {
+    pub words: Vec<u64>
+    pub dirty: Vec<u32>
+    pub len: u64
+}
+
+@overflow(wrap)
+pub fn DirtyBitSet.new(bits: u64) -> DirtyBitSet {
+    let wc = (bits + 63) / 64
+    DirtyBitSet { words: std.Vec.filled(wc, 0u64), dirty: Vec.with_capacity(64), len: bits }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn DirtyBitSet.set(mut bs: DirtyBitSet, idx: u64) -> bool {
+    let w = idx >> 6
+    let mask: u64 = 1u64 << (idx & 63)
+    let prev = bs.words[w]
+    if (prev & mask) != 0 {
+        return true
+    }
+    if prev == 0 {
+        bs.dirty.push(w.to_u32())
+    }
+    bs.words[w] = prev | mask
+    false
+}
+
+@overflow(wrap)
+pub fn DirtyBitSet.drain_into(mut src: DirtyBitSet, mut dst: BitSet) {
+    for i in 0..src.dirty.len() {
+        let w = src.dirty[i].to_u64()
+        dst.words[w] = dst.words[w] | src.words[w]
+        src.words[w] = 0
+    }
+    src.dirty.clear()
 }
 
 @inline(always)

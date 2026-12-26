@@ -55,6 +55,10 @@ priv fn alloc_name(mut gs: MacroGensym, prefix: str) -> str {
     }
 }
 
+pub fn MacroGensym.alloc(mut gs: MacroGensym, prefix: str) -> str {
+    alloc_name(mut gs, prefix)
+}
+
 priv fn gensym(
     mut arena: light_cljs.compiler_data.DatumArena,
     mut gs: MacroGensym,

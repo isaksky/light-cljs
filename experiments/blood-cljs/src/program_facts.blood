@@ -1378,6 +1378,51 @@ priv fn FactsSlice.empty() -> FactsSlice {
     }
 }
 
+@overflow(wrap)
+priv fn pf_chunk_escapes_with_slots(
+    prog: light_cljs.ir.Program,
+    emitted: light_cljs.bitset.BitSet,
+    slots: light_cljs.scheduler.Slots
+) -> bool needs { std.tasks.Tasks } {
+    if slots.count <= 1 || prog.exprs.len() < 8192 {
+        return chunk_escapes(prog, emitted)
+    }
+    let e_len = prog.exprs.len()
+    let nw = emitted.words.len()
+    let num_s = light_cljs.scheduler.slice_count(slots, nw, 64, 16)
+    let wchunk = (nw + num_s - 1) / num_s
+    let actual = (nw + wchunk - 1) / wchunk
+    let slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let ws = sidx * wchunk
+        let we = ws + wchunk
+        if we > nw { we = nw }
+        let chunk_exprs: Vec<u32> = []
+        let chunk_first_exprs: Vec<u32> = []
+        for wi in ws..we {
+            let w = emitted.words[wi]
+            if w == 0 { continue }
+            let base = wi << 6
+            while w != 0 {
+                let bit = light_cljs.bitset.ctz_u64(w)
+                w = w & (w - 1)
+                let index = base | bit
+                if index >= e_len { break }
+                match prog.exprs[index].kind {
+                    .CoreFn(.Chunk) => chunk_exprs.push(index.to_u32())
+                    .CoreFn(.ChunkFirst) => chunk_first_exprs.push(index.to_u32())
+                    _ => ()
+                }
+            }
+        }
+        (!chunk_exprs.is_empty() || !chunk_first_exprs.is_empty())
+    }
+    let any_chunk = for sidx in 0..slices.len() {
+        if slices[sidx] { break true }
+    } else { false }
+    if !any_chunk { return false }
+    chunk_escapes(prog, emitted)
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn pf_mark_emitted_with_slots(
@@ -1385,22 +1430,15 @@ priv fn pf_mark_emitted_with_slots(
     slots: light_cljs.scheduler.Slots
 ) -> light_cljs.bitset.BitSet needs { std.tasks.Tasks } {
     let e_len = prog.exprs.len()
-    let can_par_reach = slots.count > 1 && e_len >= 8192 && match prog.exprs[prog.root.index].kind {
-        .Do(top_items) => top_items.len() >= 64
-        _ => false
+    let top_items: Vec<light_cljs.ir.ExprId> = []
+    let merged = light_cljs.bitset.BitSet.new(e_len)
+    let can_par_reach = false
+    if slots.count > 1 && e_len >= 8192 {
+        light_cljs.program_fragment.collect_top_marking_spine(prog, mut merged, mut top_items)
+        can_par_reach = top_items.len() >= 64
     }
     if can_par_reach {
-        let top_items: Vec<light_cljs.ir.ExprId> = []
-        match prog.exprs[prog.root.index].kind {
-            .Do(items) => {
-                top_items.reserve(items.len())
-                for i in 0..items.len() { top_items.push(items[i]) }
-            }
-            _ => ()
-        }
-        let merged = light_cljs.bitset.BitSet.new(e_len)
-        let _ = merged.set(prog.root.index)
-        let num_r = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 8)
+        let num_r = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 16)
         let chunk_r = (top_items.len() + num_r - 1) / num_r
         let actual_r = (top_items.len() + chunk_r - 1) / chunk_r
         let parts = std.tasks.for_n_bounded(actual_r, slots.count) { sidx =>
@@ -1413,10 +1451,7 @@ priv fn pf_mark_emitted_with_slots(
                 let id = top_items[ti]
                 if !local_em.set(id.index) { pending.push(id) }
             }
-            while pending.len() > 0 {
-                let id = pending.pop() catch { std.NotFound { .. } => break }
-                light_cljs.program_fragment.push_children_bitset(prog.exprs[id.index].kind, mut local_em, mut pending)
-            }
+            light_cljs.program_fragment.mark_reachable_from_pending(prog, mut local_em, mut pending)
             move local_em
         }
         light_cljs.bitset.union_bitsets_with_slots(mut merged, parts.view_of(), slots)
@@ -1426,10 +1461,7 @@ priv fn pf_mark_emitted_with_slots(
         let s_em = light_cljs.bitset.BitSet.new(e_len)
         let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
         let _ = s_em.set(prog.root.index)
-        while pending.len() > 0 {
-            let id = pending.pop() catch { std.NotFound { .. } => break }
-            light_cljs.program_fragment.push_children_bitset(prog.exprs[id.index].kind, mut s_em, mut pending)
-        }
+        light_cljs.program_fragment.mark_reachable_from_pending(prog, mut s_em, mut pending)
         move s_em
     } else {
         light_cljs.bitset.BitSet.new(0)
@@ -1722,10 +1754,21 @@ priv fn pf_build_protocols_and_vars(
 }
 
 @overflow(wrap)
-priv fn build_facts_with_slots(
+priv fn pf_all_emitted_bitset(e_len: u64) -> light_cljs.bitset.BitSet {
+    let wc = (e_len + 63) / 64
+    let words = std.Vec.filled(wc, 0xFFFFFFFFFFFFFFFFu64)
+    if wc > 0 && (e_len & 63) != 0 {
+        words[wc - 1] = (1u64 << (e_len & 63)) - 1
+    }
+    light_cljs.bitset.BitSet { words, len: e_len }
+}
+
+@overflow(wrap)
+priv fn build_facts_with_emitted_with_slots(
     prog: light_cljs.ir.Program,
     top: [light_cljs.ir.ExprId],
     full: bool,
+    move emitted_opt: Option<light_cljs.bitset.BitSet>,
     slots: light_cljs.scheduler.Slots
 ) -> ProgramFacts needs { std.tasks.Tasks } {
     let g_len = prog.globals.len()
@@ -1744,7 +1787,10 @@ priv fn build_facts_with_slots(
         let _ = markers.insert("${b.ns}/${b.name}")
     }
 
-    let emitted = pf_mark_emitted_with_slots(prog, slots)
+    let emitted = match emitted_opt {
+        .Some(em) => move em
+        .None => pf_mark_emitted_with_slots(prog, slots)
+    }
 
     let slices: Vec<FactsSlice> = if slots.count > 1 && e_len >= 8192 {
         let num_s = light_cljs.scheduler.slice_count(slots, e_len, 4096, slots.count)
@@ -1865,7 +1911,7 @@ priv fn build_facts_with_slots(
             dynamic_predicates = dynamic_predicates | predicate_bit(core.runtime_name())
         }
     }
-    if full && !implements_reduce && has_chunk_op && chunk_escapes(prog, emitted) {
+    if full && !implements_reduce && has_chunk_op && pf_chunk_escapes_with_slots(prog, emitted, slots) {
         implements_reduce = true
     }
 
@@ -2000,7 +2046,16 @@ pub fn ProgramFacts.new_with_slots(
     top: [light_cljs.ir.ExprId],
     slots: light_cljs.scheduler.Slots
 ) -> ProgramFacts needs { std.tasks.Tasks } {
-    build_facts_with_slots(prog, top, true, slots)
+    build_facts_with_emitted_with_slots(prog, top, true, .None, slots)
+}
+
+pub fn ProgramFacts.new_with_emitted_with_slots(
+    prog: light_cljs.ir.Program,
+    top: [light_cljs.ir.ExprId],
+    move emitted_opt: Option<light_cljs.bitset.BitSet>,
+    slots: light_cljs.scheduler.Slots
+) -> ProgramFacts needs { std.tasks.Tasks } {
+    build_facts_with_emitted_with_slots(prog, top, true, move emitted_opt, slots)
 }
 
 pub fn ProgramFacts.new_light_with_slots(
@@ -2008,18 +2063,27 @@ pub fn ProgramFacts.new_light_with_slots(
     top: [light_cljs.ir.ExprId],
     slots: light_cljs.scheduler.Slots
 ) -> ProgramFacts needs { std.tasks.Tasks } {
-    build_facts_with_slots(prog, top, false, slots)
+    build_facts_with_emitted_with_slots(prog, top, false, .None, slots)
+}
+
+pub fn ProgramFacts.new_light_all_emitted_with_slots(
+    prog: light_cljs.ir.Program,
+    top: [light_cljs.ir.ExprId],
+    slots: light_cljs.scheduler.Slots
+) -> ProgramFacts needs { std.tasks.Tasks } {
+    let all_em = pf_all_emitted_bitset(prog.exprs.len())
+    build_facts_with_emitted_with_slots(prog, top, false, .Some(move all_em), slots)
 }
 
 pub fn ProgramFacts.new(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId]) -> ProgramFacts {
     provide { SerialTasks } {
-        build_facts_with_slots(prog, top, true, light_cljs.scheduler.SLOTS_ONE)
+        build_facts_with_emitted_with_slots(prog, top, true, .None, light_cljs.scheduler.SLOTS_ONE)
     }
 }
 
 pub fn ProgramFacts.new_light(prog: light_cljs.ir.Program, top: [light_cljs.ir.ExprId]) -> ProgramFacts {
     provide { SerialTasks } {
-        build_facts_with_slots(prog, top, false, light_cljs.scheduler.SLOTS_ONE)
+        build_facts_with_emitted_with_slots(prog, top, false, .None, light_cljs.scheduler.SLOTS_ONE)
     }
 }
 

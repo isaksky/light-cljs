@@ -621,13 +621,21 @@ priv fn walker_visit(
     }
     w.live[id.index] = true
     match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .Local(_) | .JsArguments => return
+        .CoreFn(c) => {
+            if c == .MultiFn { w.has_multifn = true }
+            return
+        }
         .DefType { record, layout, .. } => {
             if record && layout.view().constructor.is_some() {
                 w.has_records = true
             }
         }
-        .LoadableType => w.has_loadable = true
-        .CoreFn(.MultiFn) => w.has_multifn = true
+        .LoadableType => {
+            w.has_loadable = true
+            return
+        }
         _ => ()
     }
     walker_named_slots(prog, mut w, kind)

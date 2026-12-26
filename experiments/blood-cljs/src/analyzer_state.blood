@@ -2525,6 +2525,14 @@ priv fn an_generated_ref(a: Analyzer, node: light_cljs.parser.NodeId) -> Option<
     }
 }
 
+priv fn an_has_node_meta(a: Analyzer, nid: light_cljs.parser.NodeId) -> bool {
+    if an_generated_ref(a, nid) is .Some(gref) {
+        a.generated_forms[gref.form_idx].nodes[gref.root.index].metadata.is_some()
+    } else {
+        false
+    }
+}
+
 priv fn has_defmacro_origin(form: light_cljs.compiler_data.Form) -> bool {
     let n = form.expansions.len()
     for i in 0..n {
@@ -3094,6 +3102,7 @@ priv fn an_needs_reader(a: Analyzer, root: light_cljs.parser.NodeId) -> bool {
     let pending: Vec<light_cljs.parser.NodeId> = [root]
     while pending.len() > 0 {
         let .Ok(id) = try pending.pop() else { break }
+        if an_has_generated(a, id) { continue }
         match a.nodes[id.index].kind {
             .Regex | .Tagged { .. } | .Metadata { .. } | .NamespacedMap { .. } | .ReadEval { .. } => return true
             .Collection { kind: .AnonymousFn, .. } => return true
@@ -3384,6 +3393,49 @@ priv fn an_import_form_at_scratch(
     id
 }
 
+priv fn an_ir_kw(mut a: Analyzer, ns: Option<str>, name: str) -> light_cljs.ir.ExprId {
+    let raw_len = 1 + name.len() + match ns { .Some(s) => s.len() + 1, .None => 0 }
+    let ns_u16: Option<Vec<u16>> = match ns {
+        .Some(s) => .Some(light_cljs.compiler_data.utf8_to_utf16(s))
+        .None => .None
+    }
+    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+    a.program.named_literals.push(light_cljs.ir.NamedLiteral {
+        ns: move ns_u16,
+        name: light_cljs.compiler_data.utf8_to_utf16(name)
+    })
+    an_push(mut a, .Keyword(nid), light_cljs.tokenizer.Span { start: 0, end: raw_len }, .Value)
+}
+
+priv fn an_ir_sym(mut a: Analyzer, ns: Option<str>, name: str) -> light_cljs.ir.ExprId {
+    let raw_len = name.len() + match ns { .Some(s) => s.len() + 1, .None => 0 }
+    let ns_u16: Option<Vec<u16>> = match ns {
+        .Some(s) => .Some(light_cljs.compiler_data.utf8_to_utf16(s))
+        .None => .None
+    }
+    let nid = light_cljs.ir.NamedLiteralId { index: a.base_named + a.program.named_literals.len() }
+    a.program.named_literals.push(light_cljs.ir.NamedLiteral {
+        ns: move ns_u16,
+        name: light_cljs.compiler_data.utf8_to_utf16(name)
+    })
+    an_push(mut a, .Symbol(nid), light_cljs.tokenizer.Span { start: 0, end: raw_len }, .Value)
+}
+
+priv fn an_ir_bool(mut a: Analyzer, v: bool) -> light_cljs.ir.ExprId {
+    let slen: u64 = if v { 4 } else { 5 }
+    an_push(mut a, .Bool(v), light_cljs.tokenizer.Span { start: 0, end: slen }, .Value)
+}
+
+priv fn an_ir_nil(mut a: Analyzer) -> light_cljs.ir.ExprId {
+    an_push(mut a, .Nil, light_cljs.tokenizer.Span { start: 0, end: 3 }, .Value)
+}
+
+priv fn an_ir_str(mut a: Analyzer, s: str) -> light_cljs.ir.ExprId {
+    let slen = s.len() + 2
+    let sid = an_own_string(mut a, light_cljs.compiler_data.utf8_to_utf16(s))
+    an_push(mut a, .String(sid), light_cljs.tokenizer.Span { start: 0, end: slen }, .Value)
+}
+
 priv fn an_data_source(mut a: Analyzer, text: str) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let bytes: [u8] = text
     let p = light_cljs.parser.Parser.new()
@@ -3629,16 +3681,63 @@ priv fn an_dotted_fields(
 // =============================================================================
 
 priv fn an_check_map_keys(mut a: Analyzer, children: [light_cljs.parser.NodeId]) fails { light_cljs.ir.AnalysisError } {
-    let seen: Vec<ReaderDatum> = []
     let pc = children.len() / 2
+    let seen = reader_set_with_capacity(pc)
     for i in 0..pc {
         let key = children[i * 2]
         if an_reader_identity(mut a, key, false)? is .Some(data) {
-            if !reader_set_insert(mut seen, move data) {
+            if !reader_set_put(mut seen, move data) {
                 fail an_error(a, key, .InvalidForm("duplicate map key"))
             }
         }
     }
+}
+
+priv fn an_check_and_order_map_keys(
+    mut a: Analyzer,
+    id: light_cljs.parser.NodeId,
+    children: [light_cljs.parser.NodeId]
+) -> Vec<light_cljs.parser.NodeId> fails { light_cljs.ir.AnalysisError } {
+    let pc = children.len() / 2
+    let can_order = children.len() > 16
+    if can_order {
+        if an_generated_ref(a, id) is .Some(gref) {
+            let form = a.generated_forms[gref.form_idx]
+            match form.nodes[gref.root.index].origin {
+                .Source | .Metadata => ()
+                _ => can_order = false
+            }
+        }
+    }
+    let seen = reader_set_with_capacity(pc)
+    let entries: Vec<HashOrderEntry> = if can_order { Vec.with_capacity(pc) } else { [] }
+    for i in 0..pc {
+        let key = children[i * 2]
+        if an_reader_identity(mut a, key, false)? is .Some(data) {
+            if can_order {
+                let is_nil = match data { .Nil => true, _ => false }
+                match reader_hash(data) {
+                    .Some(h) => entries.push(HashOrderEntry { first: key, second: children[i * 2 + 1], is_nil, hash: h })
+                    .None => can_order = false
+                }
+            }
+            if !reader_set_put(mut seen, move data) {
+                fail an_error(a, key, .InvalidForm("duplicate map key"))
+            }
+        } else {
+            can_order = false
+        }
+    }
+    if !can_order {
+        return clone_node_ids(children)
+    }
+    entries.sort_by { x, y => cmp_hash_trie(x.is_nil, x.hash, y.is_nil, y.hash) }
+    let out: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(children.len())
+    for i in 0..entries.len() {
+        out.push(entries[i].first)
+        out.push(entries[i].second)
+    }
+    out
 }
 
 @derive(Copy)
@@ -3727,8 +3826,8 @@ priv fn an_source_constant_collision(
     stride: u64,
     quoted_collection: bool
 ) -> bool fails { light_cljs.ir.AnalysisError } {
-    let seen: Vec<ReaderDatum> = []
-    let lowered: Vec<ReaderDatum> = []
+    let seen = reader_set_new()
+    let lowered = reader_set_new()
     let collision = false
     let idx: u64 = 0
     while idx < nodes.len() {
@@ -3779,10 +3878,10 @@ priv fn an_source_constant_collision(
             return false
         }
         let low = lowered_constants(ident)
-        if !reader_set_insert(mut lowered, move low) {
+        if !reader_set_put(mut lowered, move low) {
             collision = true
         }
-        if !reader_set_insert(mut seen, move ident) {
+        if !reader_set_put(mut seen, move ident) {
             return false
         }
     }
@@ -3790,11 +3889,11 @@ priv fn an_source_constant_collision(
 }
 
 priv fn an_check_set_members(mut a: Analyzer, children: [light_cljs.parser.NodeId]) fails { light_cljs.ir.AnalysisError } {
-    let seen: Vec<ReaderDatum> = []
+    let seen = reader_set_with_capacity(children.len())
     for i in 0..children.len() {
         let member = children[i]
         if an_reader_identity(mut a, member, false)? is .Some(data) {
-            if !reader_set_insert(mut seen, move data) {
+            if !reader_set_put(mut seen, move data) {
                 fail an_error(a, member, .InvalidForm("duplicate set member"))
             }
         }
@@ -4188,11 +4287,10 @@ priv fn an_datum_inner(
             match ck {
                 .List | .Vector | .Map | .Set => {
                     let cs = clone_node_ids(children)
-                    if ck == .Map { an_check_map_keys(mut a, cs)? }
-                    else if ck == .Set { an_check_set_members(mut a, cs)? }
                     let ordered: Vec<light_cljs.parser.NodeId> = if ck == .Map {
-                        an_source_map_order(mut a, id, cs)?
+                        an_check_and_order_map_keys(mut a, id, cs)?
                     } else if ck == .Set {
+                        an_check_set_members(mut a, cs)?
                         an_source_set_order(mut a, id, cs)?
                     } else {
                         clone_node_ids(cs)

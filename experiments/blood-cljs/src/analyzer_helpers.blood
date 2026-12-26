@@ -74,17 +74,15 @@ priv fn js_identifier(name: str) -> bool {
         if !(is_ascii_alpha(first) || first == '_' || first == '$') {
             return false
         }
-        let all_ascii_ok = true
-        for i in 1..n {
+        let all_ascii_ok = for i in 1..n {
             let b = bytes[i]
             if b >= 0x80 {
-                all_ascii_ok = false
-                break
+                break false
             }
             if !(is_ascii_alnum(b) || b == '_' || b == '$') {
                 return false
             }
-        }
+        } else { true }
         if all_ascii_ok {
             return true
         }
@@ -821,6 +819,127 @@ priv fn lowered_constants(d: ReaderDatum) -> ReaderDatum {
                 .None => .None
             },
             name: light_cljs.compiler_data.u16_slice_clone(name)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn mix_h64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 0x100000001b3u64
+}
+
+@overflow(wrap)
+priv fn hash_u16_slice64(h_in: u64, xs: [u16]) -> u64 {
+    let h = mix_h64(h_in, xs.len())
+    for i in 0..xs.len() {
+        h = mix_h64(h, xs[i].to_u64())
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn hash_str64(h_in: u64, s: str) -> u64 {
+    let bs: [u8] = s
+    let h = mix_h64(h_in, bs.len())
+    for i in 0..bs.len() {
+        h = mix_h64(h, bs[i].to_u64())
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn reader_datum_hash64(d: ReaderDatum) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    match d {
+        .Nil => mix_h64(h, 0)
+        .Bool(v) => mix_h64(mix_h64(h, 1), if v { 1 } else { 0 })
+        .Number { category, spelling } => {
+            hash_str64(mix_h64(mix_h64(h, 2), category.to_u64()), spelling)
+        }
+        .NonreflexiveNumber(v) => mix_h64(mix_h64(h, 3), v)
+        .ReaderLiteral { kind, value } => {
+            hash_str64(mix_h64(mix_h64(h, 4), kind.to_u64()), value)
+        }
+        .Character(v) => mix_h64(mix_h64(h, 5), v.to_u64())
+        .String(u) => hash_u16_slice64(mix_h64(h, 6), u)
+        .Named { keyword, ns, name } => {
+            let h1 = mix_h64(mix_h64(h, 7), if keyword { 1 } else { 0 })
+            let h2 = match ns {
+                .Some(nsu) => hash_u16_slice64(mix_h64(h1, 1), nsu)
+                .None => mix_h64(h1, 0)
+            }
+            hash_u16_slice64(h2, name)
+        }
+        .Sequential(xs) => {
+            let hs = mix_h64(mix_h64(h, 8), xs.len())
+            for i in 0..xs.len() {
+                hs = mix_h64(hs, reader_datum_hash64(xs[i]))
+            }
+            hs
+        }
+        .Map(xs) => {
+            let hs = mix_h64(mix_h64(h, 9), xs.len())
+            for i in 0..xs.len() {
+                hs = mix_h64(hs, reader_datum_hash64(xs[i].key))
+                hs = mix_h64(hs, reader_datum_hash64(xs[i].value))
+            }
+            hs
+        }
+        .Set(xs) => {
+            let hs = mix_h64(mix_h64(h, 10), xs.len())
+            for i in 0..xs.len() {
+                hs = mix_h64(hs, reader_datum_hash64(xs[i]))
+            }
+            hs
+        }
+    }
+}
+
+priv struct ReaderSet {
+    items: Vec<ReaderDatum>
+    single: Map<u64, u64>
+    overflow: Map<u64, Vec<u64>>
+}
+
+priv fn reader_set_new() -> ReaderSet {
+    ReaderSet { items: [], single: Map.new(), overflow: Map.new() }
+}
+
+priv fn reader_set_with_capacity(cap: u64) -> ReaderSet {
+    ReaderSet { items: Vec.with_capacity(cap), single: Map.new(), overflow: Map.new() }
+}
+
+priv fn reader_set_put(mut s: ReaderSet, move item: ReaderDatum) -> bool {
+    let h = reader_datum_hash64(item)
+    match s.single.get_view(h) {
+        .None => {
+            let idx = s.items.len()
+            s.items.push(move item)
+            s.single.insert(h, idx)
+            true
+        }
+        .Some(first_idx) => {
+            if reader_datum_eq(s.items[first_idx], item) {
+                return false
+            }
+            if s.overflow.get_view(h) is .Some(bucket) {
+                for bi in 0..bucket.len() {
+                    if reader_datum_eq(s.items[bucket[bi]], item) {
+                        return false
+                    }
+                }
+                let idx = s.items.len()
+                s.items.push(move item)
+                let list = s.overflow.remove(h) ?? []
+                list.push(idx)
+                s.overflow.insert(h, move list)
+                true
+            } else {
+                let idx = s.items.len()
+                s.items.push(move item)
+                s.overflow.insert(h, [idx])
+                true
+            }
         }
     }
 }

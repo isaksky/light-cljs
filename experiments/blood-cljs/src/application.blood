@@ -221,6 +221,12 @@ priv fn retain_collect_global_hits(kind: light_cljs.ir.ExprKind, mut hits: Vec<u
     }
 }
 
+priv struct RetainWaveSlot {
+    saw_jt: bool
+    dirty: light_cljs.bitset.DirtyBitSet
+    hit_globals: Vec<u32>
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn retain_run_wave_with_slots(
@@ -234,50 +240,60 @@ priv fn retain_run_wave_with_slots(
     mut retained_g: Vec<bool>
     mut visited: light_cljs.bitset.BitSet
     mut pending: Vec<light_cljs.ir.ExprId>
+    mut wave_slots: Vec<RetainWaveSlot>
     slots: light_cljs.scheduler.Slots
 ) -> bool needs { std.tasks.Tasks } {
     let e_len = prog.exprs.len()
     let wave = std.mem.replace(mut pending, [])
-    let num_s = light_cljs.scheduler.slice_count(slots, wave.len(), 64, 8)
+    let num_s = light_cljs.scheduler.slice_count(slots, wave.len(), 32, 16)
     let chunk = (wave.len() + num_s - 1) / num_s
     let actual = (wave.len() + chunk - 1) / chunk
+    while wave_slots.len() < actual {
+        wave_slots.push(RetainWaveSlot {
+            saw_jt: false,
+            dirty: light_cljs.bitset.DirtyBitSet.new(e_len),
+            hit_globals: []
+        })
+    }
     let raw_now = raw
     let raw_out = raw
-    let outs = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+    let ws_slice = wave_slots.items.slice_mut(0, actual)
+    std.tasks.par_for_chunks_mut(mut ws_slice, 1) { sidx, mut chunk_ws =>
         let st = sidx * chunk
         let en = st + chunk
         if en > wave.len() { en = wave.len() }
-        let local_vis = light_cljs.bitset.BitSet.new(e_len)
+        chunk_ws[0].saw_jt = false
+        chunk_ws[0].hit_globals.clear()
         let work: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(en - st + 16)
+        let kids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
         for wi in st..en { work.push(wave[wi]) }
-        let hit_globals: Vec<u32> = []
-        let saw_jt = false
         while work.len() > 0 {
             let id = work.pop() catch { std.NotFound { .. } => break }
             let kind = prog.exprs[id.index].kind
             if check_raw && !raw_now && (kind is .JsTemplate { .. }) {
-                saw_jt = true
+                chunk_ws[0].saw_jt = true
             }
-            retain_collect_global_hits(kind, mut hit_globals)
-            light_cljs.program_fragment.push_children_two_bitsets(kind, visited, mut local_vis, mut work)
+            retain_collect_global_hits(kind, mut chunk_ws[0].hit_globals)
+            kids.clear()
+            light_cljs.program_fragment.push_children_fast(kind, mut kids)
+            for ki in 0..kids.len() {
+                let cid = kids[ki]
+                if !visited.contains(cid.index) && !chunk_ws[0].dirty.set(cid.index) {
+                    work.push(cid)
+                }
+            }
         }
-        (saw_jt, move local_vis, move hit_globals)
     }
-    let vis_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(outs.len())
-    for out_elem in mut outs {
-        vis_parts.push(std.mem.replace(mut out_elem.1, light_cljs.bitset.BitSet { words: [], len: 0 }))
-    }
-    light_cljs.bitset.union_bitsets_with_slots(mut visited, vis_parts.view_of(), slots)
-    light_cljs.bitset.drop_bitsets_with_slots(mut vis_parts, slots)
-    for oi in 0..outs.len() {
-        if check_raw && !raw_out && outs[oi].0 {
+    for oi in 0..actual {
+        wave_slots[oi].dirty.drain_into(mut visited)
+        if check_raw && !raw_out && wave_slots[oi].saw_jt {
             raw_out = true
             for ti in 0..top.len() {
                 let tid = top[ti].0
                 if !visited.set(tid.index) { pending.push(tid) }
             }
         }
-        let hg = outs[oi].2
+        let hg = wave_slots[oi].hit_globals
         for hi in 0..hg.len() {
             let gi = hg[hi].to_u64()
             if !retained_g[gi] {
@@ -290,6 +306,61 @@ priv fn retain_run_wave_with_slots(
         }
     }
     raw_out
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn retain_finalize_removed_with_slots(
+    mut prog: light_cljs.ir.Program
+    candidates: [bool]
+    visited: light_cljs.bitset.BitSet
+    methods_map: Map<u64, Vec<light_cljs.ir.ExprId>>
+    mut stats: ApplicationStats
+    slots: light_cljs.scheduler.Slots
+) -> u64 needs { std.tasks.Tasks } {
+    let e_len = prog.exprs.len()
+    let removed: u64 = 0
+    for idx in 0..e_len {
+        if candidates[idx] && !visited.contains(idx) {
+            removed += 1
+        }
+    }
+    if removed > 0 {
+        stats.removed_definitions += removed
+        if slots.count > 1 && e_len >= 8192 && removed >= 64 {
+            let chunk_len = light_cljs.scheduler.par_chunk_size(slots, e_len, 2048)
+            std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, e_len), chunk_len) { chunk_idx, mut ch =>
+                let base = chunk_idx * chunk_len
+                for j in 0..ch.len() {
+                    let idx = base + j
+                    if candidates[idx] && !visited.contains(idx) {
+                        ch[j].kind = .Nil
+                    }
+                }
+            }
+        } else {
+            for idx in 0..e_len {
+                if candidates[idx] && !visited.contains(idx) {
+                    prog.exprs[idx].kind = .Nil
+                }
+            }
+        }
+    }
+    let m_keys = methods_map.keys_view()
+    for mki in 0..m_keys.len() {
+        let gi = m_keys[mki]
+        if methods_map.get_view(gi) is .Some(ms) {
+            for mi in 0..ms.len() {
+                let id = ms[mi]
+                if !visited.contains(id.index) {
+                    prog.exprs[id.index].kind = .Nil
+                    stats.removed_definitions += 1
+                    removed += 1
+                }
+            }
+        }
+    }
+    removed
 }
 
 @overflow(wrap)
@@ -408,12 +479,49 @@ priv fn retain_with_slots(
     let raw = false
     let can_par = slots.count > 1 && e_len >= 8192
     let check_raw = !level.is_advanced()
+    let wave_slots: Vec<RetainWaveSlot> = []
     while pending.len() > 0 {
-        if can_par && pending.len() >= 512 {
+        if can_par && pending.len() >= 32 {
             raw = retain_run_wave_with_slots(
                 prog, top.view_of(), first_def.view_of(), extra_defs, methods_map,
-                check_raw, raw, mut retained_g, mut visited, mut pending, slots
+                check_raw, raw, mut retained_g, mut visited, mut pending, mut wave_slots, slots
             )
+        } else if can_par {
+            let layer = std.mem.replace(mut pending, [])
+            for li in 0..layer.len() {
+                let id = layer[li]
+                let kind = prog.exprs[id.index].kind
+                if check_raw && !raw && (kind is .JsTemplate { .. }) {
+                    raw = true
+                    for ti in 0..top.len() {
+                        let tid = top[ti].0
+                        if !visited.set(tid.index) { pending.push(tid) }
+                    }
+                }
+                match kind {
+                    .Global(g) | .Def { global: g, .. } => {
+                        mark_retained_global_sparse(g, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    }
+                    .DefProtocol { global, methods: pmethods, .. } => {
+                        mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        for pmi in 0..pmethods.len() {
+                            mark_retained_global_sparse(pmethods[pmi].global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        }
+                    }
+                    .DefType { global, layout, .. } => {
+                        mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        let lv = layout.view()
+                        if lv.constructor is .Some(c) {
+                            mark_retained_global_sparse(c, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        }
+                        if lv.map_constructor is .Some(mc) {
+                            mark_retained_global_sparse(mc, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                        }
+                    }
+                    _ => ()
+                }
+                push_children_retain(kind, mut visited, mut pending)
+            }
         } else {
             let id = pending.pop() catch { std.NotFound { .. } => break }
             let kind = prog.exprs[id.index].kind
@@ -449,48 +557,22 @@ priv fn retain_with_slots(
             push_children_retain(kind, mut visited, mut pending)
         }
     }
+    if wave_slots.len() >= 8 {
+        let ws_len = wave_slots.len()
+        std.tasks.par_for_chunks_mut(mut wave_slots.items.slice_mut(0, ws_len), 1) { _, mut ch =>
+            for elem in mut ch {
+                elem = RetainWaveSlot {
+                    saw_jt: false
+                    dirty: light_cljs.bitset.DirtyBitSet { words: [], dirty: [], len: 0 }
+                    hit_globals: []
+                }
+            }
+        }
+    }
 
-    let removed: u64 = 0
-    for idx in 0..e_len {
-        if candidates[idx] && !visited.contains(idx) {
-            removed += 1
-        }
-    }
-    if removed > 0 {
-        stats.removed_definitions += removed
-        if slots.count > 1 && e_len >= 8192 && removed >= 64 {
-            let chunk_len = light_cljs.scheduler.par_chunk_size(slots, e_len, 2048)
-            std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, e_len), chunk_len) { chunk_idx, mut ch =>
-                let base = chunk_idx * chunk_len
-                for j in 0..ch.len() {
-                    let idx = base + j
-                    if candidates[idx] && !visited.contains(idx) {
-                        ch[j].kind = .Nil
-                    }
-                }
-            }
-        } else {
-            for idx in 0..e_len {
-                if candidates[idx] && !visited.contains(idx) {
-                    prog.exprs[idx].kind = .Nil
-                }
-            }
-        }
-    }
-    let m_keys = methods_map.keys_view()
-    for mki in 0..m_keys.len() {
-        let gi = m_keys[mki]
-        if methods_map.get_view(gi) is .Some(ms) {
-            for mi in 0..ms.len() {
-                let id = ms[mi]
-                if !visited.contains(id.index) {
-                    prog.exprs[id.index].kind = .Nil
-                    stats.removed_definitions += 1
-                    removed += 1
-                }
-            }
-        }
-    }
+    let removed = retain_finalize_removed_with_slots(
+        mut prog, candidates.view_of(), visited, methods_map, mut stats, slots
+    )
 
     if removed > 0 {
         let need_refresh = match facts_opt {
@@ -525,7 +607,7 @@ priv fn specialize_with_slots(
     mut stats: ApplicationStats
     top: [(light_cljs.ir.ExprId, bool)]
     slots: light_cljs.scheduler.Slots
-) needs { std.tasks.Tasks } {
+) -> Option<light_cljs.bitset.BitSet> needs { std.tasks.Tasks } {
     let e_len = prog.exprs.len()
     let g_len = prog.globals.len()
 
@@ -667,6 +749,11 @@ priv fn specialize_with_slots(
         }
         stats.specialized_calls += 1
     }
+    if core_calls.is_empty() {
+        .Some(move reached)
+    } else {
+        .None
+    }
 }
 
 priv fn resize_false(mut v: Vec<bool>, target_len: u64) {
@@ -744,7 +831,7 @@ pub fn prepare_owned_application_with_slots(
             retained.pinned = move new_pins
             if facts.any_pessimistic_dropped(ids.view_of()) {
                 let top_ids = top_expr_ids(retained.top.view_of())
-                facts = light_cljs.program_facts.ProgramFacts.new_light_with_slots(prog, top_ids.view_of(), slots)
+                facts = light_cljs.program_facts.ProgramFacts.new_light_all_emitted_with_slots(prog, top_ids.view_of(), slots)
                 facts.discard_tables()
             }
         }
@@ -807,8 +894,10 @@ pub fn prepare_owned_application_with_slots(
     }
 
     let calls: Map<light_cljs.ir.ExprId, u64> = Map.new()
-    if level.is_prepared() && !retained.raw {
+    let spec_emitted: Option<light_cljs.bitset.BitSet> = if level.is_prepared() && !retained.raw {
         specialize_with_slots(mut prog, mut calls, mut stats, retained.top.view_of(), slots)
+    } else {
+        .None
     }
     if !level.is_prepared() {
         for g in mut retained_globals { g = true }
@@ -817,7 +906,7 @@ pub fn prepare_owned_application_with_slots(
     let movable: Vec<bool> = []
     let app: light_cljs.emitter.Application = if level.is_advanced() {
         let top_ids = top_expr_ids(retained.top.view_of())
-        let facts = light_cljs.program_facts.ProgramFacts.new_with_slots(prog, top_ids.view_of(), slots)
+        let facts = light_cljs.program_facts.ProgramFacts.new_with_emitted_with_slots(prog, top_ids.view_of(), move spec_emitted, slots)
         if facts.has_var() && (!facts.var_ifn_extended() || !facts.var_deref_extended()) {
             if lower_literal_var_invocations(mut prog, facts, ctx.ops.view_of(), top_ids.view_of()) {
                 resize_false(mut retained.candidates, prog.exprs.len())
