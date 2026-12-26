@@ -794,3 +794,43 @@ test "protocol method named slash analyzes cleanly" {
     let prog = light_cljs.analyzer.analyze(src, tree)?
     assert prog.exprs.len() > 0
 }
+
+priv fn run_inc_leaf_binding_isolation() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("s13-inc-bind-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b = tmp.path()
+    let lib_src = "(ns app.lib)\n(defn op ([x] (+ x 1)) ([x y] (+ x y)))\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n(js/Math.random)\n"
+    let main_v0 = "(ns app.main (:require [app.lib :as lib]))\n(defn g ([x] (* x 2)) ([x y] (* x y)))\n(defn main [x] #js [(+ x 0) (let [t (if (> x 1) lib/op g)] #js [(t x) (t x 5)])])\n"
+    let (src_dir, cache_dir) = match write_project(b, lib_src, main_v0) {
+        .Ok(p) => p
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    let s0 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    if s0.hit { tmp.close_quiet(); return .Err("expected cold miss") }
+    let main_v1 = "(ns app.main (:require [app.lib :as lib]))\n(defn g ([x] (* x 2)) ([x y] (* x y)))\n(defn main [x] #js [(+ x 1) (let [t (if (> x 1) lib/op g)] #js [(t x) (t x 5)])])\n"
+    std.sys.write_text("$src_dir/app/main.cljs", main_v1) catch {
+        std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }
+    }
+    let s1 = match run_step(src_dir, cache_dir, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp.close_quiet(); return .Err(move e) }
+    }
+    tmp.close_quiet()
+    // Ensure leaf-local multi-arity names never redeclare prefix var names.
+    if s1.hit && s1.js.contains("var k=") && s1.js.contains("let r,k,l,s;") {
+        return .Err("inc-prep leaf collided with prefix var k/l: ${s1.js}")
+    }
+    if s1.js.is_empty() {
+        return .Err("inc-prep emitted empty JS")
+    }
+    .Ok(())
+}
+
+test "inc-prep isolates leaf-local multi-arity compiler bindings from prefix names" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_inc_leaf_binding_isolation() }
+    assert res is .Ok(_)
+}

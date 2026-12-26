@@ -8013,6 +8013,19 @@ priv fn ft_alloc_inc_name(
     }
 }
 
+priv fn is_inc_shared_prefix_name(w: str) -> bool {
+    w == "rt"
+        || w == "truth"
+        || w == "lazy$$"
+        || w == "host"
+        || w == "pkg"
+        || w == "__lightSessionRuntime"
+        || w.starts_with("rt$$")
+        || w.starts_with("core$$")
+        || w.starts_with("nativeCore$$")
+        || w.starts_with("nativeCoreGetter$$")
+}
+
 @overflow(wrap)
 pub fn emit_inc_leaf_slice(
     mini_prog: light_cljs.ir.Program
@@ -8230,7 +8243,11 @@ pub fn emit_inc_leaf_slice(
     }
     let k_short = std.Vec.filled(k_cap, "")
     let global_names: Map<str, str> = Map.with_capacity(rt_short_names.len() + 32)
-    rt_short_names.for_each({ k, v => global_names.insert(k.clone(), v.clone()) })
+    rt_short_names.for_each({ k, v =>
+        if is_inc_shared_prefix_name(k) {
+            global_names.insert(k.clone(), v.clone())
+        }
+    })
     let need_g: Vec<u64> = []
     let need_k: Vec<u64> = []
     let need_other: Vec<str> = []
@@ -8261,7 +8278,7 @@ pub fn emit_inc_leaf_slice(
             }
         } else {
             let w = ft_slice_str(leaf_raw, ts, te)
-            if w.starts_with("rt$$") || w.starts_with("core$$") || w == "rt" || w == "truth" || w == "lazy$$" {
+            if is_inc_shared_prefix_name(w) {
                 if !global_names.contains(w) {
                     return fail_res
                 }
