@@ -281,8 +281,11 @@ priv fn parse_common_flag(mut f: CliCompileFlags, args: [str], mut i: u64, flag:
     if flag == "--cache-retention" {
         let raw = next_arg(args, mut i, "--cache-retention")?
         let n = std.num.parse_u64(raw) catch {
-            std.Malformed { .. } => fail CliError { msg: "--cache-retention requires a nonnegative integer, got $raw" }
-            std.Overflow { .. } => fail CliError { msg: "--cache-retention requires a nonnegative integer, got $raw" }
+            std.Malformed { .. } => fail CliError { msg: "--cache-retention requires a positive integer, got $raw" }
+            std.Overflow { .. } => fail CliError { msg: "--cache-retention requires a positive integer, got $raw" }
+        }
+        if n == 0 {
+            fail CliError { msg: "--cache-retention requires a positive integer, got $raw" }
         }
         f.cache_retention = .Some(n)
         return true
@@ -295,7 +298,14 @@ priv fn parse_common_flag(mut f: CliCompileFlags, args: [str], mut i: u64, flag:
         return true
     }
     if flag == "--macro-memory-limit" {
-        let _ = next_arg(args, mut i, flag)?
+        let raw = next_arg(args, mut i, flag)?
+        let n = std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => fail CliError { msg: "--macro-memory-limit requires a positive integer, got $raw" }
+            std.Overflow { .. } => fail CliError { msg: "--macro-memory-limit requires a positive integer, got $raw" }
+        }
+        if n == 0 {
+            fail CliError { msg: "--macro-memory-limit requires a positive integer, got $raw" }
+        }
         return true
     }
     if flag == "--stats" { f.stats = true; return true }
@@ -689,7 +699,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             .Err(err) => .Err(move err)
         }
     } else {
-        try light_cljs.compiler.analyze_module_from_roots_with_config(f.module, eff_roots.view_of(), cfg, f.configuration)
+        try light_cljs.compiler.analyze_module_from_roots_with_config_blockers(f.module, eff_roots.view_of(), cfg, f.configuration, f.cache_blockers.view_of())
     }
     let analysis_ns = std.perf.now_ns() - t_start
     let compiled = match compiled_res {
@@ -1521,10 +1531,14 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
             defines.push(str_after_prefix(a, "--define="))
             i += 1
         } else if a == "--runtime-key" && i + 1 < args.len() {
-            runtime_key = .Some(args[i + 1].clone())
+            let rk = args[i + 1].clone()
+            if rk.is_empty() { return .None }
+            runtime_key = .Some(move rk)
             i += 2
         } else if a.starts_with("--runtime-key=") {
-            runtime_key = .Some(str_after_prefix(a, "--runtime-key="))
+            let rk = str_after_prefix(a, "--runtime-key=")
+            if rk.is_empty() { return .None }
+            runtime_key = .Some(move rk)
             i += 1
         } else if (a == "--output-dir" || a == "--out-dir") && i + 1 < args.len() {
             out_dir_opt = .Some(args[i + 1].clone())
@@ -1540,6 +1554,13 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
         }
     }
     if no_cache && cache_dir_opt.is_some() { return .None }
+    for di in 0..defines.len() {
+        if !defines[di].contains("=") { return .None }
+        let dname = fast_cfg_def_name(defines[di])
+        for prev in 0..di {
+            if fast_cfg_def_name(defines[prev]) == dname { return .None }
+        }
+    }
     let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return .None }
     let .Some(path) = light_cljs.config_file.ConfigFile.discover(cwd) else { return .None }
     let cf_res = try light_cljs.config_file.ConfigFile.read(path, { nm => std.sys.Env.var(nm) })
@@ -1554,6 +1575,7 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
     let s = s_list.pop() catch { std.NotFound { .. } => return .None }
     let tgt = fast_cfg_kw(s, .Target)
     if tgt == .Some("node-test") || tgt == .Some("browser-test") { return .None }
+    if s.get(.Autorun).is_some() || s.get(.NsRegexp).is_some() { return .None }
     if fast_cfg_kw(s, .Bundler).is_some() { return .None }
     if fast_cfg_explicit(s, .BuildCacheBlockers) { return .None }
     let ck = fast_cfg_kw(s, .CheckedArrays)
@@ -1626,6 +1648,16 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
             blockers: [],
             retention: ret
         })
+    }
+    if copts_opt is .Some(c) && c.dir == out_dir { return .None }
+    for pi in 0..project_roots.len() {
+        if project_roots[pi] == out_dir { return .None }
+    }
+    for bi in 0..cf.builds.len() {
+        if bi == s.build.index.to_u64() { continue }
+        if cf.builds[bi].output_dir_value(.Release) is .Some(tv) {
+            if tv.as_str() is .Some(tt) && cf.resolve(tt) == out_dir { return .None }
+        }
     }
     let inc_cache_dir_opt: Option<str> = match copts_opt {
         .Some(c) => .Some(c.dir.clone())

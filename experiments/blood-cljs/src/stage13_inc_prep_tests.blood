@@ -697,3 +697,100 @@ test "inc-prep side-review regressions: defines, content-id swap, retention, and
     let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_side_review_regressions() }
     assert res is .Ok(_)
 }
+
+priv fn run_batch1_regressions() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    // Cross-namespace with-redefs & set! on cljs.core/inc in prefix must propagate via GlobalFactsMask.
+    let tmp1 = std.r#test.TempDir.with_prefix("s13-b1-redef-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b1 = tmp1.path()
+    let lib_redef = make_lib_source("(defn run [f x] (with-redefs [cljs.core/inc (fn [n] (- n 1))] (f x)))\n")
+    let main_redef0 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 0) (lib/run (fn [y] (inc y)) x)]))\n"
+    let (src1, cache1) = match write_project(b1, lib_redef, main_redef0) {
+        .Ok(p) => p
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    let r0 = match run_step(src1, cache1, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    if r0.hit { tmp1.close_quiet(); return .Err("b1-redef: expected cold miss") }
+    let main_redef1 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 11111) (lib/run (fn [y] (inc y)) x)]))\n"
+    std.sys.write_text("$src1/app/main.cljs", main_redef1) catch {
+        std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) }
+    }
+    let r1 = match run_step(src1, cache1, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp1.close_quiet(); return .Err(move e) }
+    }
+    tmp1.close_quiet()
+    if r1.hit && r1.js.contains("+1]") {
+        return .Err("b1-redef: inc was folded to +1 instead of calling replaced core fn: ${r1.js}")
+    }
+    if r1.js.contains("+1]") {
+        return .Err("b1-redef: full rebuild folded inc to +1: ${r1.js}")
+    }
+
+    // Direct (set! cljs.core/inc ...) in prefix.
+    let tmp2 = std.r#test.TempDir.with_prefix("s13-b1-set-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b2 = tmp2.path()
+    let lib_set = make_lib_source("(set! cljs.core/inc (fn [x] (- x 1)))\n")
+    let main_set0 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 0) (inc x)]))\n"
+    let (src2, cache2) = match write_project(b2, lib_set, main_set0) {
+        .Ok(p) => p
+        .Err(e) => { tmp2.close_quiet(); return .Err(move e) }
+    }
+    let s0 = match run_step(src2, cache2, [], true) {
+        .Ok(s) => move s
+        .Err(e) => { tmp2.close_quiet(); return .Err(move e) }
+    }
+    if s0.hit { tmp2.close_quiet(); return .Err("b1-set: expected cold miss") }
+    let main_set1 = "(ns app.main (:require [app.lib :as lib]))\n(defn compute [x] (+ (lib/combine x) (lib/use-extra x)))\n(defn main [x] (let [v (or (compute x) 0)] #js [(+ v 11111) (inc x)]))\n"
+    std.sys.write_text("$src2/app/main.cljs", main_set1) catch {
+        std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) }
+    }
+    let s1 = match run_step(src2, cache2, [], false) {
+        .Ok(s) => move s
+        .Err(e) => { tmp2.close_quiet(); return .Err(move e) }
+    }
+    tmp2.close_quiet()
+    if s1.hit && s1.js.contains("+1]") {
+        return .Err("b1-set: inc was folded to +1 instead of calling replaced core fn: ${s1.js}")
+    }
+    if s1.js.contains("+1]") {
+        return .Err("b1-set: full rebuild folded inc to +1: ${s1.js}")
+    }
+
+    // GlobalFactsMask preserves custom IEquiv flag (bit 3).
+    let eq_src = "(deftype AlwaysEq [v] IEquiv (-equiv [_ _] true))\n(defn chk [a] (= (->AlwaysEq a) 999))\n"
+    let eq_tree = match try light_cljs.parser.parse(eq_src) {
+        .Ok(t) => move t
+        .Err(_) => return .Err("b1-eq: parse failed")
+    }
+    let eq_prog = match try light_cljs.analyzer.analyze(eq_src, eq_tree) {
+        .Ok(p) => move p
+        .Err(_) => return .Err("b1-eq: analyze failed")
+    }
+    let top: Vec<light_cljs.ir.ExprId> = []
+    light_cljs.ir.flatten_top_level(eq_prog, eq_prog.root, mut top)
+    let facts = light_cljs.program_facts.ProgramFacts.new(eq_prog, top)
+    let mask = facts.export_global_mask()
+    if (mask.flags & (1u32 << 3)) == 0 {
+        return .Err("b1-eq: expected IEquiv flag bit 3 in GlobalFactsMask")
+    }
+    .Ok(())
+}
+
+test "inc-prep GlobalFactsMask preserves cross-namespace with-redefs, set!, and IEquiv" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch1_regressions() }
+    assert res is .Ok(_)
+}
+
+test "protocol method named slash analyzes cleanly" {
+    let src = "(defprotocol Slashy (/ [_]))\n(extend-type string Slashy (/ [_] \"result\"))\n(defn main [] (/ \"\"))\n"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    assert prog.exprs.len() > 0
+}

@@ -2527,6 +2527,10 @@ pub fn CompileCache.publish_namespace_deferred_with_view(
     }
 }
 
+pub fn CompileCache.blockers_view(c: CompileCache) -> [str] {
+    c.blockers.view_of()
+}
+
 pub struct OutputCache {
     store: light_cljs.artifact_store.Store
     environment: light_cljs.cache_key.KeyEnvironment

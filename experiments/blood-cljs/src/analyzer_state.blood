@@ -1702,7 +1702,7 @@ priv fn an_binding_name(a: Analyzer, node: light_cljs.parser.NodeId) -> str fail
         _ => fail an_error(a, node, .InvalidBinding)
     }
     let name = an_spelling(a, node)
-    if name.contains("/") || name.contains(".") || name == "&" || name.len() == 0 {
+    if (name != "/" && name.contains("/")) || name.contains(".") || name == "&" || name.len() == 0 {
         fail an_error(a, node, .InvalidBinding)
     }
     name

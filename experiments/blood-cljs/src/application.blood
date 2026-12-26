@@ -580,6 +580,7 @@ priv fn retain_with_slots(
     exports: [light_cljs.ir.GlobalId]
     ops: [light_cljs.core_operations.Operation]
     move pre_emitted: Option<light_cljs.bitset.BitSet>
+    prefix_facts: Option<light_cljs.program_facts.GlobalFactsMask>
     mut stats: ApplicationStats
     mut scratch: PrepareScratch
     slots: light_cljs.scheduler.Slots
@@ -624,6 +625,9 @@ priv fn retain_with_slots(
         let f_built = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(
             prog, top_ids.view_of(), move pre_emitted, move tp, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
         )
+        if prefix_facts is .Some(pf) {
+            f_built.merge_global_mask(pf)
+        }
         record_prev_top(mut scratch.prev_top, top_ids.view_of())
         scratch.prev_top_valid = true
         .Some(move f_built)
@@ -815,6 +819,9 @@ priv fn retain_with_slots(
             let refreshed = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(
                 prog, top_ids.view_of(), .None, move tp, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
             )
+            if prefix_facts is .Some(pf) {
+                refreshed.merge_global_mask(pf)
+            }
             record_prev_top(mut scratch.prev_top, top_ids.view_of())
             scratch.prev_top_valid = true
             scratch.u32_b = refreshed.discard_top_table()
@@ -1052,7 +1059,7 @@ pub fn prepare_owned_application_with_slots(
 
     let stats = ApplicationStats.empty()
     let scratch = PrepareScratch.new()
-    let (retained, retained_globals) = retain_with_slots(mut prog, level, exports.view_of(), ctx.ops.view_of(), .None, mut stats, mut scratch, slots)
+    let (retained, retained_globals) = retain_with_slots(mut prog, level, exports.view_of(), ctx.ops.view_of(), .None, .None, mut stats, mut scratch, slots)
 
     if level.is_advanced() {
         let facts = take_facts(mut retained)
@@ -1129,7 +1136,7 @@ pub fn prepare_owned_application_with_slots(
                 } else {
                     .None
                 }
-                let (next_ret, next_rg) = retain_with_slots(mut prog, level, exports.view_of(), ctx.ops.view_of(), move pre_em, mut stats, mut scratch, slots)
+                let (next_ret, next_rg) = retain_with_slots(mut prog, level, exports.view_of(), ctx.ops.view_of(), move pre_em, .None, mut stats, mut scratch, slots)
                 retained = move next_ret
                 retained_globals = move next_rg
                 facts = take_facts(mut retained)
@@ -1828,6 +1835,7 @@ pub fn prepare_inc_leaf_program(
     move prog: light_cljs.ir.Program
     exports: [light_cljs.ir.GlobalId]
     ext_global_bits: [u32]
+    prefix_facts: light_cljs.program_facts.GlobalFactsMask
     ctx: PrepareContext
 ) -> (light_cljs.ir.Program, light_cljs.emitter.Application) {
     provide { light_cljs.program_facts.SerialTasks } {
@@ -1835,7 +1843,8 @@ pub fn prepare_inc_leaf_program(
         let level: light_cljs.opt_level.OptimizationLevel = .Advanced
         let stats = ApplicationStats.empty()
         let scratch = PrepareScratch.new()
-        let (retained, retained_globals) = retain_with_slots(mut prog, level, exports, ctx.ops.view_of(), .None, mut stats, mut scratch, slots)
+        let pf_opt: Option<light_cljs.program_facts.GlobalFactsMask> = .Some(light_cljs.program_facts.GlobalFactsMask.clone_mask(prefix_facts))
+        let (retained, retained_globals) = retain_with_slots(mut prog, level, exports, ctx.ops.view_of(), .None, pf_opt, mut stats, mut scratch, slots)
         let facts = take_facts(mut retained)
         facts.clear_pessimistic()
         let growth = light_cljs.inlining.growth_budget(prog.exprs.len())
@@ -1874,7 +1883,7 @@ pub fn prepare_inc_leaf_program(
                 retained.top = []
                 scratch.bool_a = std.mem.replace(mut retained.candidates, [])
                 scratch.bool_b = std.mem.replace(mut retained.pinned, [])
-                let (next_ret, next_rg) = retain_with_slots(mut prog, level, exports, ctx.ops.view_of(), .None, mut stats, mut scratch, slots)
+                let (next_ret, next_rg) = retain_with_slots(mut prog, level, exports, ctx.ops.view_of(), .None, pf_opt, mut stats, mut scratch, slots)
                 retained = move next_ret
                 retained_globals = move next_rg
                 facts = take_facts(mut retained)
@@ -1898,6 +1907,7 @@ pub fn prepare_inc_leaf_program(
                 facts = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(
                     prog, top_ids.view_of(), .None, move tp, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
                 )
+                facts.merge_global_mask(prefix_facts)
                 record_prev_top(mut scratch.prev_top, top_ids.view_of())
                 scratch.prev_top_valid = true
                 scratch.u32_b = facts.discard_top_table()
@@ -1916,6 +1926,7 @@ pub fn prepare_inc_leaf_program(
         let facts_full = light_cljs.program_facts.ProgramFacts.new_with_emitted_with_slots_scratch(
             prog, top_ids.view_of(), move spec_emitted, move tp_full, scratch.prev_top_valid, scratch.prev_top.view_of(), slots
         )
+        facts_full.merge_global_mask(prefix_facts)
         let replaced_core = facts_full.replaced_names()
         let cs_parent_in: Vec<u32> = []
         let (closed, cs_parent_mid) = light_cljs.call_shapes.closed_functions_with_slots_scratch(prog, ctx.ops.view_of(), exports, move cs_parent_in, slots)

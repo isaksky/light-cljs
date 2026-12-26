@@ -2528,6 +2528,75 @@ pub fn ProgramFacts.discard_top_table(mut f: ProgramFacts) -> Vec<u32> {
     std.mem.replace(mut f.top, [])
 }
 
+pub struct GlobalFactsMask {
+    pub replaced_rows: Vec<u32>
+    pub flags: u32
+    pub dynamic_predicates: u16
+}
+
+pub fn GlobalFactsMask.empty() -> GlobalFactsMask {
+    GlobalFactsMask { replaced_rows: [], flags: 0, dynamic_predicates: 0 }
+}
+
+pub fn GlobalFactsMask.clone_mask(m: GlobalFactsMask) -> GlobalFactsMask {
+    let rows: Vec<u32> = Vec.with_capacity(m.replaced_rows.len())
+    for i in 0..m.replaced_rows.len() { rows.push(m.replaced_rows[i]) }
+    GlobalFactsMask { replaced_rows: move rows, flags: m.flags, dynamic_predicates: m.dynamic_predicates }
+}
+
+pub fn ProgramFacts.export_global_mask(f: ProgramFacts) -> GlobalFactsMask {
+    let rows: Vec<u32> = []
+    for row in 0..f.replaced_bits.len() {
+        if f.replaced_bits[row] {
+            rows.push(row.to_u32())
+        }
+    }
+    let flags: u32 = 0
+    if !f.core_protocols { flags = flags | (1u32 << 0) }
+    if f.core_slots_by_name { flags = flags | (1u32 << 1) }
+    if f.protocol_members_named_flag { flags = flags | (1u32 << 2) }
+    if f.equiv { flags = flags | (1u32 << 3) }
+    if f.equiv_by_name_flag { flags = flags | (1u32 << 4) }
+    if f.receives_functions_flag { flags = flags | (1u32 << 5) }
+    if f.implements_vector_flag { flags = flags | (1u32 << 6) }
+    if f.implements_map_entry_flag { flags = flags | (1u32 << 7) }
+    if f.implements_set_flag { flags = flags | (1u32 << 8) }
+    if f.implements_transient_flag { flags = flags | (1u32 << 9) }
+    if f.implements_with_meta_flag { flags = flags | (1u32 << 10) }
+    if f.implements_reduce_flag { flags = flags | (1u32 << 11) }
+    if f.var_ifn_extended_flag { flags = flags | (1u32 << 12) }
+    if f.var_deref_extended_flag { flags = flags | (1u32 << 13) }
+    if f.has_dynamic_eval_flag { flags = flags | (1u32 << 14) }
+    if f.core_method_write_expr.is_some() { flags = flags | (1u32 << 15) }
+    GlobalFactsMask { replaced_rows: move rows, flags, dynamic_predicates: f.dynamic_predicates }
+}
+
+pub fn ProgramFacts.merge_global_mask(mut f: ProgramFacts, mask: GlobalFactsMask) {
+    for i in 0..mask.replaced_rows.len() {
+        let row = mask.replaced_rows[i].to_u64()
+        if row < f.replaced_bits.len() {
+            f.replaced_bits[row] = true
+        }
+    }
+    let fl = mask.flags
+    if (fl & (1u32 << 0)) != 0 { f.core_protocols = false }
+    if (fl & (1u32 << 1)) != 0 { f.core_slots_by_name = true }
+    if (fl & (1u32 << 2)) != 0 { f.protocol_members_named_flag = true }
+    if (fl & (1u32 << 3)) != 0 { f.equiv = true }
+    if (fl & (1u32 << 4)) != 0 { f.equiv_by_name_flag = true }
+    if (fl & (1u32 << 5)) != 0 { f.receives_functions_flag = true }
+    if (fl & (1u32 << 6)) != 0 { f.implements_vector_flag = true }
+    if (fl & (1u32 << 7)) != 0 { f.implements_map_entry_flag = true }
+    if (fl & (1u32 << 8)) != 0 { f.implements_set_flag = true }
+    if (fl & (1u32 << 9)) != 0 { f.implements_transient_flag = true }
+    if (fl & (1u32 << 10)) != 0 { f.implements_with_meta_flag = true }
+    if (fl & (1u32 << 11)) != 0 { f.implements_reduce_flag = true }
+    if (fl & (1u32 << 12)) != 0 { f.var_ifn_extended_flag = true }
+    if (fl & (1u32 << 13)) != 0 { f.var_deref_extended_flag = true }
+    if (fl & (1u32 << 14)) != 0 { f.has_dynamic_eval_flag = true }
+    f.dynamic_predicates = f.dynamic_predicates | mask.dynamic_predicates
+}
+
 pub fn ProgramFacts.clear_pessimistic(mut f: ProgramFacts) {
     f.pessimistic_exprs = []
 }

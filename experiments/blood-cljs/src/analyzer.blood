@@ -2054,6 +2054,11 @@ priv fn tree_has_defmacro(source: str, syntax: light_cljs.parser.SyntaxTree) -> 
     false
 }
 
+pub fn NamespaceAnalysis.inp_uses_known_macro(na: NamespaceAnalysis, inp: NamespaceInput) -> bool {
+    if na.macro_host.macros.is_empty() { return false }
+    inp_needs_macro_drain(inp, na.macro_host.macros)
+}
+
 pub fn NamespaceAnalysis.needs_macro_drain(na: NamespaceAnalysis, inp: NamespaceInput) -> bool {
     if na.pending_head >= na.pending.len() { return false }
     if any_pending_macro_relevant_incl_empty(na) {
