@@ -1676,8 +1676,120 @@ All 4 parallel tracks launched from `6ea36abda` merged cleanly onto `feat/blood-
 
 ## Remaining Gaps / Future Work
 
-- **Parallel pool `Program` sharing (`stage6_par2`/`par3`)**: multi-worker `jobs=2..8` currently clones `Program` per job; switching to `Shared<T>` snapshots + routing `needs_engine` work items onto `EngineWorkerSlot.host` inside `compiler.blood` unlocks real multi-core scaling.
-- **Cached BBPS boot in `dev_server.blood`, `dev_nrepl.blood`, `stage7p_cli.blood`**: switching their remaining `ReplSession.new` / `MacroHost.new` calls to `new_cached` / `boot_cached` (and giving `dev_server`/`dev_nrepl` `std.sys.Env` access) removes the last cold-boot sites.
-- **Release & cold-unit perf headroom**: `release-adv-warm-5x` (`10.9 ms` vs `4.5 ms`), `release-prep-warm-5x` (`10.5 ms` vs `7.5 ms`), `test-warm-5x` (`274.8 ms` vs `118.0 ms`), `stage6_par4` cold cache (`195.5 ms` vs `52.0 ms`), and `stage7p` `macro-50x` (`117.3 ms` vs `43.1 ms`).
-- **BBPS eager decode vs Rust lazy cold thaw**: `rt-img-install` (`37.6 ms` vs `6.2 ms`) and `direct-rt-fork-eval` (`59.6 ms` vs `10.7 ms`) eagerly validate and decode all instructions; lazy instruction decoding can close that gap if needed.
-- **Unported prod-no-op / optional features**: `edit_analysis_work.rs` (prod no-op), native `light.build/resource` callbacks in `MacroHost` (if project-relative resource reads are needed), and Maven HTTPS/TLS audit replacement (Blood's `pkg/tls` remains unaudited).
+- **Blood `std.rt.slab` XNU `vm_map` lock at `>= 5` analysis workers**: Stage 8J caps parallel analysis `worker_n` at `4` (keeping full `cfg.slots` for `prepare`/`emit`), eliminating the macOS kernel `sys` cliff (`30.4 s` -> `0.13 s` at `--jobs 8` on 50k). Once `std.rt.slab` avoids `mmap`/`munmap`/`madvise` contention above 4 threads, lifting that cap will unlock full 8-core analysis scaling.
+- **Unported prod-no-op / optional features**: `edit_analysis_work.rs` (prod no-op), Maven HTTPS/TLS audit replacement (Blood's `pkg/tls` remains unaudited).
+
+## Stage 8 Optimization Campaign (Tracks A–D + Stages 8B–8J)
+
+All edits strictly inside `experiments/blood-cljs/` (`git diff --stat -- src/ crates/` empty). Final Stage 8J commit: `a7c879049` (`blood 0.0.22`, `--opt 3 --lto thin`).
+
+| Stage | Summary | Commit |
+|---|---|---|
+| 8B | Wired `OutputCache` and `--stats`/`--stats-file` in Blood CLI | `32549baf7` |
+| 8C (Track A) | Scoped `MacroHost` sync, BBPS v2 lazy bytecode thaw, `light.build/resource` | `8bfbbb802` |
+| Track D | Packages/esbuild wiring, `peak_rss`/`--stats`, fork-safe cached dev/nREPL boot (merged `183e1c752`) | `6a8a37848` |
+| Track B | O(1) record arity, sparse deferred snapshots, zero-clone `Shared<CompactResolutionSnapshot>` parallel compile (merged `0e2c0b951`, lint cleanup `6561ae3e7`) | `bc720c391` |
+| Track C | Byte-level parallel `terse`, sparse `FinalDirect`, call-shapes scan threshold, O(N²) string-replace fixes (merged `9fbb0269b`) | `944365df6` |
+| 8D | Cross-track integration: parallel CLI `prepare`/`emit` + cached `MacroHost` BBPS boot | `ed69d60c7` |
+| 8E | O(1) BBP `Obj.prop_idx`, lazy macro install, reusable BBPS engine workers, parallel cache I/O | `20f165325` |
+| 8F | In-memory `VmSnapshot` engine forks, `--no-cache` engine admission, `const_keys` fast `GetNamed`, parallel cache index batch | `476e19c6c` |
+| 8G | Fixed `macro_version` thrash, parallelized macro deferred units, fused BBP VM hot ops | `c4737355e` |
+| 8H | Incremental worker VM delta sync, parallel scaling fix, leaf guard, O(1) JS Map | `57949a4a6` |
+| 8I | Precompiled macro GSP deltas, zero worker VM reboots, demand-only deferred drain, `eng_ready` fix | `485016763` |
+| 8J | Deferred `registerReaderNamespace` in `emit_interactive_expr`, `MacroEnvStatic` + direct `mh.toDesc`/`mh.invokeFast` fast paths (`mh-v6`/`bridge-v6`), interpreter `PropIc` inline cache, flat `add_form_expansion`, subtree-only `DatumRemap` `subform_clone`, `an_import_form_at_scratch`, `deftype` `DatumId` fix, analysis `worker_n <= 4` cap | `a7c879049` |
+
+### Stage 8J Verification Gate (`a7c879049`)
+
+- `blood check --all-errors`: `ok: check`
+- `blood test`: **`334/334 passed`** (`0` failed, `0` skipped, `0` refused)
+- `blood lint`: **`ok: 0 lint findings`**
+- `blood build` (`--opt 3 --lto thin`): `target/blood_cljs` and `target/blood_bbp_systems` built cleanly; `stage8a-smoke ok parent=[:ok 7 parent] worker=[:ok 7 worker] eval=42/42 res=world-8c`
+- `cargo check --quiet`: exit `0`; `git diff --stat -- src/ crates/`: empty
+- **Static profiles (8/8 `brk #1: 0`)**:
+  - `bbp.vm.eval_core.fast_get_named_ic`: `896 B / 224 insns / frame=208 B / spills=6 / traps=3 / brk #1: 0` (`fast_get_named_ic_slow`: `832 B / 208 insns / frame=224 B / spills=3 / traps=6`)
+  - `bbp.vm.eval_core.VmHeap.get_prop_own_idx`: `320 B / 80 insns / frame=80 B / spills=0 / traps=1 / brk #1: 0`
+  - `light_cljs.macro_host.MacroHost.expand_macro_fast_at`: `2,304 B / frame=624 B / spills=35 / traps=9 / brk #1: 0`
+  - `light_cljs.compiler_data.add_form_expansion`: `2,112 B / frame=432 B / spills=28 / traps=2 / brk #1: 0` (down from `2,688 B / 512 B / 44 spills`)
+  - `light_cljs.analyzer.subform_clone`: `512 B / 128 insns / frame=352 B / spills=0 / traps=0 / brk #1: 0` (`copy_subform_node`: `3,904 B / frame=384 B / spills=85 / traps=6 / brk #1: 0`)
+  - `light_cljs.analyzer.an_import_form_at_scratch`: `2,176 B / frame=240 B / spills=11 / traps=7 / brk #1: 0` (down from `3,072 B / 336 B / 14 spills`)
+  - `light_cljs.emitter.emit_interactive_expr`: `432 B / 108 insns / spills=0 / traps=0 / brk #1: 0`
+- **Differential oracles (12/12 PASS, 0 diffs)**:
+  - `stage6a`: suite `136/136`, chunks `416/416`, corpus `448/448` (`764.371 ms` vs Rust `499.516 ms`)
+  - `stage6b`: suite `96/96`, projects `99/99`, cli `22/22` (**`j=1` `357.344 ms` vs `482.861 ms` = `1.35×` faster; `j=4` `380.443 ms` vs `514.097 ms` = `1.35×` faster**)
+  - `stage6c_dev`: suite `8/8`, projects `23/23`, cli `8/8` (`j=1` `164.169 ms` vs `160.478 ms`)
+  - `stage6_par1`: `4/4` tests + `diamond-advanced` `49,390 B`
+  - `stage6_par2`: `wide-dag-48` (`j=1` `25.5 ms` vs `12.2 ms`)
+  - `stage6_par3`: `heavy-defn-24` (`j=4` `18.4 ms` vs `6.5 ms`)
+  - `stage6_par4`: `cache-{cold,warm,mixed}-42ns` (`cold j=1` **`45.9 ms` vs `44.1 ms` = `0.96×`**, down from `195.5 ms`!)
+  - `stage6_dev1`: 10/10 (`bench` **`6.3 ms` vs `34.0 ms` = `5.40×` faster**)
+  - `stage6_dev2`: base + `--reload-dependents` (`380.0 ms` vs `368.5 ms`)
+  - `stage6_dev3`: 24/24 (`50x nREPL` **`27.1 ms` vs `35.0 ms` = `1.29×` faster**)
+  - `stage6_dev4`: 21/21 (`175.9 ms` vs `66.3 ms`; `bench` `13.7 ms` vs `9.1 ms`)
+  - `stage8_cli_plumbing`: 8/8 (`first-http-repl=9.1 ms`, `first-nrepl=9.1 ms`, `eval` RSS `21.5 MB` vs `22.7 MB`)
+
+### Stage 8 50k Progression (Default `--jobs 1`)
+
+| Scenario | Blood Pre-Stage-8 | Blood Stage 8J | Improvement |
+|---|---:|---:|---:|
+| Clean uncached | `18.632 s` (`2,326 MB`) | **`1.244 s`** (`235.7 MB`) | **`15.0×` faster, `9.9×` less RAM** |
+| Warm cached | `0.208 s` (`143 MB`) | **`0.095 s`** (`117.6 MB`) | **`2.19×` faster, `1.2×` less RAM** |
+| 1-file leaf edit | `22.856 s` (`3,829 MB`) | **`0.347 s`** (`169.5 MB`) | **`65.9×` faster, `22.6×` less RAM** |
+| Bundle bytes | `1,077,279 B` | **`1,076,557 B`** | Byte-exact match with Rust |
+
+### Final 3-Way Scoreboard — 50k (`--seed 42`, 50,073 lines, 112 worker ns, 3 rotated rounds)
+
+| Metric | shadow-cljs `3.5.3` | Rust `light-cljs` | Blood `light-cljs` (`--opt 3`) | Blood vs Rust | Blood vs shadow-cljs |
+|---|---:|---:|---:|---:|---:|
+| Clean uncached (`j=1`) | `15.345 s` (`2,495.7 MB`) | `1.015 s` (`184.5 MB`) | **`1.244 s`** (`235.7 MB`) | `0.82×` | **`12.3×` faster, `10.6×` less RAM** |
+| Warm cached (`j=1`, 144/144 hits) | `12.662 s` (`1,648.5 MB`; warm JVM `5.629 s`) | `0.141 s` (`110.7 MB`) | **`0.095 s`** (`117.6 MB`) | **`1.48×` faster** | **`133×` faster (`59×` vs warm JVM), `14.0×` less RAM** |
+| 1-file leaf edit (`j=1`, 141h/3m) | `12.982 s` (`1,642.5 MB`) | `0.399 s` (`169.6 MB`) | **`0.347 s`** (`169.5 MB`) | **`1.15×` faster** | **`37.4×` faster, `9.7×` less RAM** |
+| Bundle raw / gzip / brotli | `1,167,005 / 280,970 / 203,966 B` | `1,076,557 / 268,617 / 201,090 B` | **`1,076,557 / 268,617 / 201,090 B`** | **0 diffs** | **`-7.8%` raw, `-4.4%` gzip** |
+| Waste markers retained | `116/1130` | `100/1130` | **`100/1130`** | Exact | `-16` markers |
+| Node runtime (40 iters) | `329.6 ms` | `320.7 ms` | **`320.0 ms`** | Parity | **`1.03×` faster** |
+
+### Final 3-Way Scoreboard — 200k (`--seed 42`, 199,128 lines, 450 worker ns, 1 round)
+
+| Metric | shadow-cljs `3.5.3` | Rust `light-cljs` | Blood `light-cljs` (`--opt 3`) | Blood vs Rust | Blood vs shadow-cljs |
+|---|---:|---:|---:|---:|---:|
+| Clean uncached (`j=1`) | `39.783 s` (`4,574.8 MB`) | `4.189 s` (`593.2 MB`) | **`5.132 s`** (`586.0 MB`) | `0.82×` (`-7 MB` RAM) | **`7.75×` faster, `7.81×` less RAM** |
+| Warm cached (`j=1`, 569/569 hits) | `32.206 s` (`3,807.0 MB`; warm JVM `28.729 s`) | `0.555 s` (`367.6 MB`) | **`0.361 s`** (`404.0 MB`) | **`1.54×` faster** | **`89.2×` faster (`79.6×` vs warm JVM), `9.4×` less RAM** |
+| 1-file leaf edit (`j=1`, 566h/3m) | `32.004 s` (`3,514.5 MB`) | `1.660 s` (`583.3 MB`) | **`1.433 s`** (`552.4 MB`) | **`1.16×` faster (`-31 MB` RAM)** | **`22.3×` faster, `6.4×` less RAM** |
+| Bundle raw / gzip / brotli | `4,067,637 / 1,002,909 / 685,911 B` | `3,639,990 / 878,754 / 610,890 B` | **`3,639,990 / 878,754 / 610,890 B`** | **0 diffs** | **`-10.5%` raw, `-12.4%` gzip, `-10.9%` brotli** |
+| Waste markers retained | `457/4526` | `418/4526` | **`418/4526`** | Exact | `-39` markers |
+| Node runtime (40 iters) | `1,148.8 ms` | `1,007.2 ms` | **`1,033.9 ms`** | `0.97×` | **`1.11×` faster** |
+
+### Head-to-Head Rust vs Blood Across `--jobs 1 / 4 / 8`
+
+**50k (3 rotated rounds, medians):**
+
+| Jobs | Scenario | Rust Wall (`emit`, RSS, `sys`) | Blood Wall (`emit`, RSS, `sys`) | Blood vs Rust |
+|---:|---|---:|---:|---:|
+| 1 | `nocache` | `1.000 s` (`96.1 ms`, `184 MB`, `0.02 s`) | `1.240 s` (`96.5 ms`, `214 MB`, `0.03 s`) | `0.81×` |
+| 1 | `clean` | `1.270 s` (`96.0 ms`, `191 MB`, `0.06 s`) | `1.380 s` (`96.2 ms`, `234 MB`, `0.07 s`) | `0.92×` |
+| 1 | `warm` | `0.130 s` (`108 MB`, `0.01 s`) | **`0.090 s`** (`118 MB`, `0.01 s`) | **`1.44×` faster** |
+| 1 | `leaf` | `0.390 s` (`95.3 ms`, `168 MB`, `0.02 s`) | **`0.340 s`** (`96.0 ms`, `183 MB`, `0.03 s`) | **`1.15×` faster** |
+| 4 | `nocache` | `0.460 s` (`41.1 ms`, `266 MB`, `0.06 s`) | `0.740 s` (`41.0 ms`, `534 MB`, `0.12 s`) | `0.62×` |
+| 4 | `clean` | `0.570 s` (`41.0 ms`, `281 MB`, `0.13 s`) | `1.010 s` (`40.5 ms`, `495 MB`, `0.18 s`) | `0.56×` |
+| 4 | `warm` | `0.070 s` (`133 MB`, `0.02 s`) | **`0.060 s`** (`184 MB`, `0.05 s`) | **`1.17×` faster** |
+| 4 | `leaf` | `0.250 s` (`41.6 ms`, `217 MB`, `0.04 s`) | `0.270 s` (`39.5 ms`, `266 MB`, `0.09 s`) | `0.93×` |
+| 8 | `nocache` | `0.330 s` (`32.4 ms`, `390 MB`, `0.12 s`) | `0.650 s` (`31.9 ms`, `556 MB`, `0.13 s`) | `0.51×` |
+| 8 | `clean` | `0.400 s` (`32.1 ms`, `400 MB`, `0.19 s`) | `0.940 s` (`30.9 ms`, `519 MB`, `0.24 s`) | `0.43×` |
+| 8 | `warm` | `0.060 s` (`138 MB`, `0.03 s`) | **`0.060 s`** (`182 MB`, `0.05 s`) | **Tie** |
+| 8 | `leaf` | `0.220 s` (`32.8 ms`, `250 MB`, `0.07 s`) | `0.230 s` (`29.9 ms`, `271 MB`, `0.08 s`) | `0.96×` |
+
+**200k (1 round):**
+
+| Jobs | Scenario | Rust Wall (`emit`, RSS, `sys`) | Blood Wall (`emit`, RSS, `sys`) | Blood vs Rust |
+|---:|---|---:|---:|---:|
+| 1 | `nocache` | `4.180 s` (`382.3 ms`, `593 MB`, `0.08 s`) | `5.130 s` (`371.7 ms`, `706 MB`, `0.14 s`) | `0.81×` |
+| 1 | `clean` | `5.310 s` (`397.2 ms`, `600 MB`, `0.27 s`) | `6.010 s` (`372.9 ms`, `731 MB`, `0.35 s`) | `0.88×` |
+| 1 | `warm` | `0.550 s` (`364 MB`, `0.06 s`) | **`0.360 s`** (`401 MB`, `0.06 s`) | **`1.53×` faster** |
+| 1 | `leaf` | `1.570 s` (`373.4 ms`, `583 MB`, `0.09 s`) | **`1.330 s`** (`362.6 ms`, `548 MB`, `0.11 s`) | **`1.18×` faster** |
+| 4 | `nocache` | `2.030 s` (`156.7 ms`, `713 MB`, `0.22 s`) | `3.360 s` (`164.2 ms`, `1,336 MB`, `0.50 s`) | `0.60×` |
+| 4 | `clean` | `2.480 s` (`152.6 ms`, `735 MB`, `0.54 s`) | `5.050 s` (`145.8 ms`, `1,269 MB`, `0.94 s`) | `0.49×` |
+| 4 | `warm` | `0.280 s` (`389 MB`, `0.08 s`) | **`0.230 s`** (`532 MB`, `0.16 s`) | **`1.22×` faster** |
+| 4 | `leaf` | `0.970 s` (`156.8 ms`, `687 MB`, `0.14 s`) | `1.130 s` (`147.8 ms`, `828 MB`, `0.46 s`) | `0.86×` |
+| 8 | `nocache` | `1.460 s` (`122.3 ms`, `793 MB`, `0.45 s`) | `3.240 s` (`118.0 ms`, `1,330 MB`, `1.02 s`) | `0.45×` |
+| 8 | `clean` | `1.710 s` (`123.7 ms`, `796 MB`, `0.68 s`) | `4.870 s` (`127.4 ms`, `1,286 MB`, `1.32 s`) | `0.35×` |
+| 8 | `warm` | `0.240 s` (`424 MB`, `0.14 s`) | `0.270 s` (`526 MB`, `0.25 s`) | `0.89×` |
+| 8 | `leaf` | `0.880 s` (`118.7 ms`, `747 MB`, `0.24 s`) | `1.080 s` (`106.8 ms`, `816 MB`, `0.50 s`) | `0.81×` |
