@@ -125,6 +125,7 @@ const B_STR_P_REPLACE_ALL: u32 = 122
 const B_STR_P_CONCAT: u32 = 123
 const B_STR_P_MATCH: u32 = 124
 const B_STR_P_TO_STRING: u32 = 125
+const B_STR_P_SEARCH: u32 = 126
 
 // Number statics & proto (130..145)
 const B_NUM_IS_FINITE: u32 = 130
@@ -547,6 +548,7 @@ pub fn install_realm(mut h: bbp.vm.eval_core.VmHeap) {
     def_method(mut h, h.str_proto, "replaceAll", B_STR_P_REPLACE_ALL)
     def_method(mut h, h.str_proto, "concat", B_STR_P_CONCAT)
     def_method(mut h, h.str_proto, "match", B_STR_P_MATCH)
+    def_method(mut h, h.str_proto, "search", B_STR_P_SEARCH)
     def_method(mut h, h.str_proto, "toString", B_STR_P_TO_STRING)
 
     // Number + Number.prototype
@@ -1070,21 +1072,46 @@ priv fn json_stringify_into(h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value, m
 
 // --- RegExp runtime execution via Stage 7C ---
 
-priv fn re_exec_at(mut h: bbp.vm.eval_core.VmHeap, re_oid: u64, input_v: bbp.vm.value.Value, advance: bool) -> bbp.vm.value.Value {
-    let rid = h.objs[re_oid].func_id.to_u64()
-    let pat_u = light_cljs.compiler_data.utf8_to_utf16(h.regexps[rid].pattern)
-    let fl_u = light_cljs.compiler_data.utf8_to_utf16(h.regexps[rid].flags)
+priv fn compile_regexp_for_flags(
+    mut h: bbp.vm.eval_core.VmHeap,
+    pat: str,
+    fl: str
+) -> Option<(bbp.vm.program.Pattern, Vec<bbp.vm.program.PatternOp>)> {
+    let pat_u = light_cljs.compiler_data.utf8_to_utf16(pat)
+    let fl_u = light_cljs.compiler_data.utf8_to_utf16(fl)
     let bytes: Vec<u8> = []
     let _ = bbp.vm.regexp_compile.compile_runtime_budgeted(mut bytes, pat_u, fl_u, bbp.vm.regexp_parse.max_compile_steps())
     let pl = bbp.vm.program.pattern_layout(bytes, 0)
     let p = bbp.vm.program.pattern_at(bytes, pl, 0)
     if p.failure != 0 {
-        return h.throw_error(h.syntax_err_proto, "SyntaxError", "Invalid regular expression")
+        let _ = h.throw_error(h.syntax_err_proto, "SyntaxError", "Invalid regular expression")
+        return .None
     }
     let total_ops = p.instructions.to_i64() + p.members.to_i64() + p.names.to_i64()
     let ops: Vec<bbp.vm.program.PatternOp> = Vec.with_capacity(total_ops.to_u64())
     for i in 0..total_ops {
         ops.push(bbp.vm.program.pattern_op(bytes, pl, p.start.to_i64() + i))
+    }
+    .Some((p, move ops))
+}
+
+priv fn strip_gy_flags(flags: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = flags
+    for b in bs {
+        if b != 'g' && b != 'y' {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn re_exec_at(mut h: bbp.vm.eval_core.VmHeap, re_oid: u64, input_v: bbp.vm.value.Value, advance: bool) -> bbp.vm.value.Value {
+    let rid = h.objs[re_oid].func_id.to_u64()
+    let pat = h.regexps[rid].pattern.clone()
+    let fl = h.regexps[rid].flags.clone()
+    let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, fl) else {
+        return bbp.vm.value.js_undefined()
     }
     let inp_u = h.str_u16_vec(input_v)
     let use_last = h.regexps[rid].global || h.regexps[rid].sticky
@@ -1807,7 +1834,15 @@ pub fn call_builtin(
         B_OBJ_CREATE => {
             let p_opt: Option<u32> = if bbp.vm.value.is_object(a0) { .Some(bbp.vm.value.id(a0)) } else { .None }
             let oid = h.alloc_obj(.Plain, p_opt)
-            bbp.vm.value.object(oid.to_i64())
+            let obj = bbp.vm.value.object(oid.to_i64())
+            if args.len() >= 2 && !bbp.vm.value.is_undefined(a1) {
+                if !bbp.vm.value.is_object(a1) {
+                    return h.throw_error(h.type_err_proto, "TypeError", "Object.create properties must be an object")
+                }
+                let dp_args: [bbp.vm.value.Value] = [obj, a1]
+                let _ = call_builtin(mut h, mut code, step_limit, B_OBJ_DEFINE_PROPS, recv, dp_args, false)
+            }
+            obj
         }
         B_OBJ_FREEZE => {
             if bbp.vm.value.is_object(a0) {
@@ -2888,13 +2923,90 @@ pub fn call_builtin(
         B_STR_P_SPLIT => {
             let out_id = new_arr(mut h)
             let hay = u16_slice_str(h, recv)
+            let lim: u64 = if bbp.vm.value.is_undefined(a1) {
+                4294967295
+            } else {
+                (bbp.vm.eval_core.to_int32(bbp.vm.eval_core.to_number(h, a1)) & 0xffff_ffff).to_u64()
+            }
+            if lim == 0 {
+                return bbp.vm.value.object(out_id.to_i64())
+            }
             if bbp.vm.value.is_undefined(a0) {
                 h.objs[out_id.to_u64()].elems.push(bbp.vm.eval_core.to_str_val(mut h, recv))
+                return bbp.vm.value.object(out_id.to_i64())
+            }
+            if bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsRegExp {
+                let re_oid = bbp.vm.value.id(a0).to_u64()
+                let rid = h.objs[re_oid].func_id.to_u64()
+                let pat = h.regexps[rid].pattern.clone()
+                let unicode = h.regexps[rid].unicode
+                let split_flags = strip_gy_flags(h.regexps[rid].flags)
+                let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, split_flags) else {
+                    return bbp.vm.value.js_undefined()
+                }
+                if hay.is_empty() {
+                    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+                    if bbp.vm.regexp_match.search_u16(mut m, ops, p, hay, 0) != bbp.vm.regexp_match.MATCH_MATCHED {
+                        let empty_sv = h.intern_str("")
+                        h.objs[out_id.to_u64()].elems.push(empty_sv)
+                    }
+                    return bbp.vm.value.object(out_id.to_i64())
+                }
+                let p_pos: u64 = 0
+                let q: u64 = 0
+                while q < hay.len() {
+                    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+                    if bbp.vm.regexp_match.search_u16(mut m, ops, p, hay, q.to_i64()) != bbp.vm.regexp_match.MATCH_MATCHED {
+                        break
+                    }
+                    let m_start = m.caps[0].to_u64()
+                    let m_end = m.caps[1].to_u64()
+                    if m_start >= hay.len() {
+                        break
+                    }
+                    if m_end == p_pos {
+                        let step: u64 = if unicode && q + 1 < hay.len() && hay[q] >= 0xD800 && hay[q] <= 0xDBFF && hay[q + 1] >= 0xDC00 && hay[q + 1] <= 0xDFFF {
+                            2
+                        } else {
+                            1
+                        }
+                        q += step
+                        continue
+                    }
+                    let sv = h.intern_u16(hay[p_pos..m_start])
+                    h.objs[out_id.to_u64()].elems.push(sv)
+                    if h.objs[out_id.to_u64()].elems.len() >= lim {
+                        return bbp.vm.value.object(out_id.to_i64())
+                    }
+                    let n_caps = m.caps.len() / 2
+                    for ci in 1..n_caps {
+                        let cs = m.caps[ci * 2]
+                        let ce = m.caps[ci * 2 + 1]
+                        let cap_v = if cs < 0 || ce < 0 {
+                            bbp.vm.value.js_undefined()
+                        } else {
+                            h.intern_u16(hay[cs.to_u64()..ce.to_u64()])
+                        }
+                        h.objs[out_id.to_u64()].elems.push(cap_v)
+                        if h.objs[out_id.to_u64()].elems.len() >= lim {
+                            return bbp.vm.value.object(out_id.to_i64())
+                        }
+                    }
+                    p_pos = m_end
+                    q = m_end
+                }
+                if h.objs[out_id.to_u64()].elems.len() < lim {
+                    let tail_sv = h.intern_u16(hay[p_pos..hay.len()])
+                    h.objs[out_id.to_u64()].elems.push(tail_sv)
+                }
                 return bbp.vm.value.object(out_id.to_i64())
             }
             let sep = u16_slice_str(h, a0)
             if sep.is_empty() {
                 for ch in hay {
+                    if h.objs[out_id.to_u64()].elems.len() >= lim {
+                        return bbp.vm.value.object(out_id.to_i64())
+                    }
                     let s1: [u16] = [ch]
                     let sv = h.intern_u16(s1)
                     h.objs[out_id.to_u64()].elems.push(sv)
@@ -2905,13 +3017,18 @@ pub fn call_builtin(
             loop {
                 let found = find_u16_sub(hay, sep, pos)
                 if found < 0 {
-                    let sv = h.intern_u16(hay[pos..hay.len()])
-                    h.objs[out_id.to_u64()].elems.push(sv)
+                    if h.objs[out_id.to_u64()].elems.len() < lim {
+                        let sv = h.intern_u16(hay[pos..hay.len()])
+                        h.objs[out_id.to_u64()].elems.push(sv)
+                    }
                     break
                 }
                 let fu = found.to_u64()
                 let sv = h.intern_u16(hay[pos..fu])
                 h.objs[out_id.to_u64()].elems.push(sv)
+                if h.objs[out_id.to_u64()].elems.len() >= lim {
+                    return bbp.vm.value.object(out_id.to_i64())
+                }
                 pos = fu + sep.len()
             }
             bbp.vm.value.object(out_id.to_i64())
@@ -3073,9 +3190,64 @@ pub fn call_builtin(
                 let rargs: [bbp.vm.value.Value] = [a0]
                 call_builtin(mut h, mut code, step_limit, B_REGEXP, bbp.vm.value.js_undefined(), rargs, true)
             }
+            if h.threw { return bbp.vm.value.js_undefined() }
             let re_oid = bbp.vm.value.id(re).to_u64()
+            let rid = h.objs[re_oid].func_id.to_u64()
             let sv = bbp.vm.eval_core.to_str_val(mut h, recv)
-            re_exec_at(mut h, re_oid, sv, true)
+            if !h.regexps[rid].global {
+                return re_exec_at(mut h, re_oid, sv, true)
+            }
+            let unicode = h.regexps[rid].unicode
+            let hay = h.str_u16_vec(sv)
+            h.regexps[rid].last_index = 0
+            let out_id = new_arr(mut h)
+            loop {
+                let m = re_exec_at(mut h, re_oid, sv, true)
+                if h.threw { return bbp.vm.value.js_undefined() }
+                if bbp.vm.value.is_null(m) { break }
+                let m_oid = bbp.vm.value.id(m).to_u64()
+                let m0 = if h.objs[m_oid].elems.is_empty() { h.intern_str("") } else { h.objs[m_oid].elems[0] }
+                h.objs[out_id.to_u64()].elems.push(m0)
+                let m0_len = if bbp.vm.value.is_string(m0) { h.str_len(m0) } else { 0 }
+                if m0_len == 0 {
+                    let li = h.regexps[rid].last_index
+                    if li < 0 || li.to_u64() >= hay.len() { break }
+                    let lu = li.to_u64()
+                    let step: i64 = if unicode && lu + 1 < hay.len() && hay[lu] >= 0xD800 && hay[lu] <= 0xDBFF && hay[lu + 1] >= 0xDC00 && hay[lu + 1] <= 0xDFFF {
+                        2
+                    } else {
+                        1
+                    }
+                    h.regexps[rid].last_index = li + step
+                }
+            }
+            if h.objs[out_id.to_u64()].elems.is_empty() {
+                bbp.vm.value.js_null()
+            } else {
+                bbp.vm.value.object(out_id.to_i64())
+            }
+        }
+        B_STR_P_SEARCH => {
+            let re = if bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsRegExp {
+                a0
+            } else {
+                let rargs: [bbp.vm.value.Value] = [a0]
+                call_builtin(mut h, mut code, step_limit, B_REGEXP, bbp.vm.value.js_undefined(), rargs, true)
+            }
+            if h.threw { return bbp.vm.value.js_undefined() }
+            let re_oid = bbp.vm.value.id(re).to_u64()
+            let rid = h.objs[re_oid].func_id.to_u64()
+            let pat = h.regexps[rid].pattern.clone()
+            let search_flags = strip_gy_flags(h.regexps[rid].flags)
+            let .Some((p, ops)) = compile_regexp_for_flags(mut h, pat, search_flags) else {
+                return bbp.vm.value.js_undefined()
+            }
+            let hay = u16_slice_str(h, recv)
+            let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+            if bbp.vm.regexp_match.search_u16(mut m, ops, p, hay, 0) != bbp.vm.regexp_match.MATCH_MATCHED {
+                return bbp.vm.value.number(-1.0f64)
+            }
+            bbp.vm.value.number(m.caps[0].to_f64())
         }
 
         // --- Number statics & prototype ---

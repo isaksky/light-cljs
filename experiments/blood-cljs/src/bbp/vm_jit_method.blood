@@ -599,10 +599,14 @@ priv fn store_op(mut out: Vec<u8>, reg: i64, d: i64) {
 
 priv fn emit_const_arm64(mut out: Vec<u8>, code: bbp.vm.code.Code, b: FnBuild, reg: i64, k: i64) {
     let idx = b.const_base + k
-    let c = code.constants[idx.to_u64()]
-    if bbp.vm.value.is_number(c) || bbp.vm.value.is_undefined(c) || bbp.vm.value.is_null(c) || bbp.vm.value.is_bool(c) {
-        imm64(mut out, reg, c.word)
-    } else if idx < 4096 {
+    if idx >= 0 && idx.to_u64() < code.constants.len() {
+        let c = code.constants[idx.to_u64()]
+        if bbp.vm.value.is_number(c) || bbp.vm.value.is_undefined(c) || bbp.vm.value.is_null(c) || bbp.vm.value.is_bool(c) {
+            imm64(mut out, reg, c.word)
+            return
+        }
+    }
+    if idx < 4096 {
         ldr_x(mut out, reg, 23, idx * 8)
     } else {
         imm32(mut out, 14, idx)
@@ -1271,7 +1275,9 @@ pub fn compile_method_arm64(
                 i += 1
             }
             .GetGlobal { k, .. } => {
-                let cv = code.constants[(b.const_base + k.to_i64()).to_u64()]
+                let cidx = b.const_base + k.to_i64()
+                if cidx < 0 || cidx.to_u64() >= code.constants.len() { return fail }
+                let cv = code.constants[cidx.to_u64()]
                 let .Some(gname) = code_str_utf8(code, cv) else { return fail }
                 let gidx = globals.intern(gname)
                 global_refs += 1
@@ -1888,13 +1894,16 @@ pub fn compile_method_x64(
         match code.ins[abs_pc.to_u64()] {
             .Const { k } | .ConstTest { k, .. } => {
                 let cidx = f.constants.to_i64() + k.to_i64()
-                let cv = code.constants[cidx.to_u64()]
-                if bbp.vm.value.is_number(cv) || bbp.vm.value.is_undefined(cv) || bbp.vm.value.is_null(cv) || bbp.vm.value.is_bool(cv) {
-                    x64_mov_imm64(mut out, 0, cv.word)
-                } else {
-                    x64_load_rbx(mut out, 11, CTX_CONSTS_PTR)
-                    out.push(0x49); out.push(0x8b); out.push(0x83); x64_u32(mut out, (cidx * 8).to_u32())
+                if cidx >= 0 && cidx.to_u64() < code.constants.len() {
+                    let cv = code.constants[cidx.to_u64()]
+                    if bbp.vm.value.is_number(cv) || bbp.vm.value.is_undefined(cv) || bbp.vm.value.is_null(cv) || bbp.vm.value.is_bool(cv) {
+                        x64_mov_imm64(mut out, 0, cv.word)
+                        x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
+                        continue
+                    }
                 }
+                x64_load_rbx(mut out, 11, CTX_CONSTS_PTR)
+                out.push(0x49); out.push(0x8b); out.push(0x83); x64_u32(mut out, (cidx * 8).to_u32())
                 x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
             }
             .Undefined => {
@@ -1937,7 +1946,9 @@ pub fn compile_method_x64(
                 x64_store_rbp(mut out, 0, (3 + locals + d) * 8)
             }
             .GetGlobal { k, .. } => {
-                let cv = code.constants[(f.constants.to_i64() + k.to_i64()).to_u64()]
+                let cidx = f.constants.to_i64() + k.to_i64()
+                if cidx < 0 || cidx.to_u64() >= code.constants.len() { return fail }
+                let cv = code.constants[cidx.to_u64()]
                 let .Some(gname) = code_str_utf8(code, cv) else { return fail }
                 let gidx = globals.intern(gname)
                 global_refs += 1
