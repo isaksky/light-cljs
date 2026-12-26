@@ -535,11 +535,13 @@ pub fn MacroHost.set_resource(mut mh: MacroHost, path: str, content: str) {
     }
 }
 
-priv fn expr_is_function(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+priv fn expr_is_function_with_base(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId, base_exprs: u64) -> bool {
     let cur = id
     for _ in 0..32 {
-        if cur.index >= prog.exprs.len() { return false }
-        match prog.exprs[cur.index].kind {
+        if cur.index < base_exprs { return false }
+        let li = cur.index - base_exprs
+        if li >= prog.exprs.len() { return false }
+        match prog.exprs[li].kind {
             .WithMeta { value, .. } => { cur = value }
             .Let { body, .. } => { cur = body }
             .LetFn { body, .. } => { cur = body }
@@ -552,6 +554,29 @@ priv fn expr_is_function(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) 
         }
     }
     false
+}
+
+priv fn expr_is_function(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
+    expr_is_function_with_base(prog, id, 0)
+}
+
+priv fn unwrap_do_overlay(prog: light_cljs.ir.Program, id_in: light_cljs.ir.ExprId, base_exprs: u64) -> Option<u64> {
+    let cur = id_in
+    for _ in 0..64 {
+        if cur.index < base_exprs { return .None }
+        let li = cur.index - base_exprs
+        if li >= prog.exprs.len() { return .None }
+        match prog.exprs[li].kind {
+            .Do(items) => {
+                if items.len() != 1 {
+                    return .Some(li)
+                }
+                cur = items[0]
+            }
+            _ => return .Some(li)
+        }
+    }
+    .None
 }
 
 priv fn is_ready_side_effect(prog: light_cljs.ir.Program, ei: u64) -> bool {
@@ -569,9 +594,8 @@ priv fn is_ready_side_effect(prog: light_cljs.ir.Program, ei: u64) -> bool {
 }
 
 priv fn record_do_kinds(mut mh: MacroHost, prog: light_cljs.ir.Program, ei: u64) {
-    let cur = light_cljs.ir.unwrap_do(prog, light_cljs.ir.ExprId { index: ei })
-    if cur.index >= prog.exprs.len() { return }
-    match prog.exprs[cur.index].kind {
+    let .Some(cur_idx) = unwrap_do_overlay(prog, light_cljs.ir.ExprId { index: ei }, 0) else { return }
+    match prog.exprs[cur_idx].kind {
         .Def { global, init: .Some(init_id), .. } => {
             if global.index < prog.globals.len() {
                 let g = prog.globals[global.index]
@@ -776,12 +800,23 @@ priv struct TopLevelFormInfo {
     has_side_effect: bool
 }
 
-priv fn collect_top_level_form_info(
+priv fn push_overlay_expr(mut stack: Vec<u64>, prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId, base_exprs: u64) {
+    if id.index >= base_exprs {
+        let li = id.index - base_exprs
+        if li < prog.exprs.len() {
+            stack.push(li)
+        }
+    }
+}
+
+priv fn collect_top_level_form_info_with_base(
     prog: light_cljs.ir.Program
     ei: u64
     fallback_ns: str
     proto_key_map: Map<str, Vec<str>>
     side_effect_exprs: Set<u64>
+    base_exprs: u64
+    base_globals: u64
 ) -> TopLevelFormInfo {
     let info = TopLevelFormInfo {
         ns: fallback_ns.clone()
@@ -805,85 +840,106 @@ priv fn collect_top_level_form_info(
         match prog.exprs[cur].kind {
             .Def { global, init, once, .. } => {
                 if init.is_some() {
-                    if global.index < prog.globals.len() {
-                        let g = prog.globals[global.index]
-                        if g.name != "<entry value>" && !g.name.contains(".") {
-                            let k = "${g.ns}/${g.name}"
-                            push_unique_str(mut info.names, k)
-                            let kind_str: str = match init {
-                                .Some(iid) => if expr_is_function(prog, iid) { "fn-var" } else { "var" }
-                                .None => "var"
+                    if global.index >= base_globals {
+                        let lgi = global.index - base_globals
+                        if lgi < prog.globals.len() {
+                            let g = prog.globals[lgi]
+                            if g.name != "<entry value>" && !g.name.contains(".") {
+                                let k = "${g.ns}/${g.name}"
+                                push_unique_str(mut info.names, k)
+                                let kind_str: str = match init {
+                                    .Some(iid) => if expr_is_function_with_base(prog, iid, base_exprs) { "fn-var" } else { "var" }
+                                    .None => "var"
+                                }
+                                info.kinds.push((move k, kind_str))
+                                if info.ns.is_empty() { info.ns = g.ns.clone() }
+                                def_count += 1
+                                single_def_once = once
                             }
-                            info.kinds.push((move k, kind_str))
-                            if info.ns.is_empty() { info.ns = g.ns.clone() }
-                            def_count += 1
-                            single_def_once = once
                         }
                     }
                     if init is .Some(iid) {
-                        stack.push(iid.index)
+                        push_overlay_expr(mut stack, prog, iid, base_exprs)
                     }
                 } else {
-                    if global.index < prog.globals.len() {
-                        let g = prog.globals[global.index]
-                        if g.name != "<entry value>" && !g.name.contains(".") {
-                            let k = "${g.ns}/${g.name}"
-                            info.kinds.push((move k, "var"))
+                    if global.index >= base_globals {
+                        let lgi = global.index - base_globals
+                        if lgi < prog.globals.len() {
+                            let g = prog.globals[lgi]
+                            if g.name != "<entry value>" && !g.name.contains(".") {
+                                let k = "${g.ns}/${g.name}"
+                                info.kinds.push((move k, "var"))
+                            }
                         }
                     }
                 }
             }
             .DefType { global, layout, .. } => {
-                if global.index < prog.globals.len() {
-                    let g = prog.globals[global.index]
-                    if g.name != "<entry value>" && !g.name.contains(".") {
-                        let k = "${g.ns}/${g.name}"
-                        push_unique_str(mut info.names, k)
-                        info.kinds.push((move k, "var"))
-                        if info.ns.is_empty() { info.ns = g.ns.clone() }
+                if global.index >= base_globals {
+                    let lgi = global.index - base_globals
+                    if lgi < prog.globals.len() {
+                        let g = prog.globals[lgi]
+                        if g.name != "<entry value>" && !g.name.contains(".") {
+                            let k = "${g.ns}/${g.name}"
+                            push_unique_str(mut info.names, k)
+                            info.kinds.push((move k, "var"))
+                            if info.ns.is_empty() { info.ns = g.ns.clone() }
+                        }
                     }
                 }
                 let lv = layout.view()
                 if lv.constructor is .Some(cgid) {
-                    if cgid.index < prog.globals.len() {
-                        let cg = prog.globals[cgid.index]
-                        if cg.name != "<entry value>" && !cg.name.contains(".") {
-                            let ck = "${cg.ns}/${cg.name}"
-                            push_unique_str(mut info.names, ck)
-                            info.kinds.push((move ck, "fn-var"))
+                    if cgid.index >= base_globals {
+                        let lcgi = cgid.index - base_globals
+                        if lcgi < prog.globals.len() {
+                            let cg = prog.globals[lcgi]
+                            if cg.name != "<entry value>" && !cg.name.contains(".") {
+                                let ck = "${cg.ns}/${cg.name}"
+                                push_unique_str(mut info.names, ck)
+                                info.kinds.push((move ck, "fn-var"))
+                            }
                         }
                     }
                 }
                 if lv.map_constructor is .Some(mgid) {
-                    if mgid.index < prog.globals.len() {
-                        let mg = prog.globals[mgid.index]
-                        if mg.name != "<entry value>" && !mg.name.contains(".") {
-                            let mk = "${mg.ns}/${mg.name}"
-                            push_unique_str(mut info.names, mk)
-                            info.kinds.push((move mk, "fn-var"))
+                    if mgid.index >= base_globals {
+                        let lmgi = mgid.index - base_globals
+                        if lmgi < prog.globals.len() {
+                            let mg = prog.globals[lmgi]
+                            if mg.name != "<entry value>" && !mg.name.contains(".") {
+                                let mk = "${mg.ns}/${mg.name}"
+                                push_unique_str(mut info.names, mk)
+                                info.kinds.push((move mk, "fn-var"))
+                            }
                         }
                     }
                 }
                 info.has_side_effect = true
             }
             .DefProtocol { global, methods, .. } => {
-                if global.index < prog.globals.len() {
-                    let g = prog.globals[global.index]
-                    if g.name != "<entry value>" && !g.name.contains(".") {
-                        let k = "${g.ns}/${g.name}"
-                        push_unique_str(mut info.names, k)
-                        info.kinds.push((move k, "var"))
-                        if info.ns.is_empty() { info.ns = g.ns.clone() }
+                if global.index >= base_globals {
+                    let lgi = global.index - base_globals
+                    if lgi < prog.globals.len() {
+                        let g = prog.globals[lgi]
+                        if g.name != "<entry value>" && !g.name.contains(".") {
+                            let k = "${g.ns}/${g.name}"
+                            push_unique_str(mut info.names, k)
+                            info.kinds.push((move k, "var"))
+                            if info.ns.is_empty() { info.ns = g.ns.clone() }
+                        }
                     }
                 }
                 for mi in 0..methods.len() {
                     let mgid = methods[mi].global
-                    if mgid.index < prog.globals.len() {
-                        let mg = prog.globals[mgid.index]
-                        if mg.name != "<entry value>" && !mg.name.contains(".") {
-                            let mk = "${mg.ns}/${mg.name}"
-                            push_unique_str(mut info.names, mk)
-                            info.kinds.push((move mk, "fn-var"))
+                    if mgid.index >= base_globals {
+                        let lmgi = mgid.index - base_globals
+                        if lmgi < prog.globals.len() {
+                            let mg = prog.globals[lmgi]
+                            if mg.name != "<entry value>" && !mg.name.contains(".") {
+                                let mk = "${mg.ns}/${mg.name}"
+                                push_unique_str(mut info.names, mk)
+                                info.kinds.push((move mk, "fn-var"))
+                            }
                         }
                     }
                 }
@@ -891,14 +947,16 @@ priv fn collect_top_level_form_info(
             }
             .ExtendType { target, methods, .. } => {
                 info.has_side_effect = true
-                let t_cur = light_cljs.ir.unwrap_do(prog, target)
-                if t_cur.index < prog.exprs.len() {
-                    match prog.exprs[t_cur.index].kind {
+                if unwrap_do_overlay(prog, target, base_exprs) is .Some(t_li) {
+                    match prog.exprs[t_li].kind {
                         .Global(gid) => {
-                            if gid.index < prog.globals.len() {
-                                let g = prog.globals[gid.index]
-                                if g.name != "<entry value>" && !g.name.contains(".") {
-                                    push_unique_str(mut info.trigger_keys, "${g.ns}/${g.name}")
+                            if gid.index >= base_globals {
+                                let lgi = gid.index - base_globals
+                                if lgi < prog.globals.len() {
+                                    let g = prog.globals[lgi]
+                                    if g.name != "<entry value>" && !g.name.contains(".") {
+                                        push_unique_str(mut info.trigger_keys, "${g.ns}/${g.name}")
+                                    }
                                 }
                             }
                         }
@@ -919,49 +977,54 @@ priv fn collect_top_level_form_info(
                 }
             }
             .Call { callee, args } => {
-                if args.len() >= 3 && callee.index < prog.exprs.len() && (prog.exprs[callee.index].kind is .CoreFn(.AddMethod)) {
-                    info.has_side_effect = true
-                    let m_cur = light_cljs.ir.unwrap_do(prog, args[0])
-                    if m_cur.index < prog.exprs.len() {
-                        match prog.exprs[m_cur.index].kind {
-                            .Global(gid) => {
-                                if gid.index < prog.globals.len() {
-                                    let g = prog.globals[gid.index]
-                                    if g.name != "<entry value>" && !g.name.contains(".") {
-                                        push_unique_str(mut info.trigger_keys, "${g.ns}/${g.name}")
+                if args.len() >= 3 && callee.index >= base_exprs {
+                    let c_li = callee.index - base_exprs
+                    if c_li < prog.exprs.len() && (prog.exprs[c_li].kind is .CoreFn(.AddMethod)) {
+                        info.has_side_effect = true
+                        if unwrap_do_overlay(prog, args[0], base_exprs) is .Some(m_li) {
+                            match prog.exprs[m_li].kind {
+                                .Global(gid) => {
+                                    if gid.index >= base_globals {
+                                        let lgi = gid.index - base_globals
+                                        if lgi < prog.globals.len() {
+                                            let g = prog.globals[lgi]
+                                            if g.name != "<entry value>" && !g.name.contains(".") {
+                                                push_unique_str(mut info.trigger_keys, "${g.ns}/${g.name}")
+                                            }
+                                        }
                                     }
                                 }
+                                _ => ()
                             }
-                            _ => ()
                         }
                     }
                 }
             }
             .Do(xs) => {
-                for i in 0..xs.len() { stack.push(xs[xs.len() - 1 - i].index) }
+                for i in 0..xs.len() { push_overlay_expr(mut stack, prog, xs[xs.len() - 1 - i], base_exprs) }
             }
             .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
-                stack.push(body.index)
-                for i in 0..bindings.len() { stack.push(bindings[bindings.len() - 1 - i].init.index) }
+                push_overlay_expr(mut stack, prog, body, base_exprs)
+                for i in 0..bindings.len() { push_overlay_expr(mut stack, prog, bindings[bindings.len() - 1 - i].init, base_exprs) }
             }
             .If { test_expr, yes, no } => {
-                stack.push(no.index)
-                stack.push(yes.index)
-                stack.push(test_expr.index)
+                push_overlay_expr(mut stack, prog, no, base_exprs)
+                push_overlay_expr(mut stack, prog, yes, base_exprs)
+                push_overlay_expr(mut stack, prog, test_expr, base_exprs)
             }
             .Binding { bindings, body } => {
-                stack.push(body.index)
+                push_overlay_expr(mut stack, prog, body, base_exprs)
                 for i in 0..bindings.len() {
-                    stack.push(bindings[bindings.len() - 1 - i].second.index)
-                    stack.push(bindings[bindings.len() - 1 - i].first.index)
+                    push_overlay_expr(mut stack, prog, bindings[bindings.len() - 1 - i].second, base_exprs)
+                    push_overlay_expr(mut stack, prog, bindings[bindings.len() - 1 - i].first, base_exprs)
                 }
             }
             .Try { body, catches, finally_expr } => {
-                if finally_expr is .Some(fe) { stack.push(fe.index) }
-                for i in 0..catches.len() { stack.push(catches[catches.len() - 1 - i].body.index) }
-                stack.push(body.index)
+                if finally_expr is .Some(fe) { push_overlay_expr(mut stack, prog, fe, base_exprs) }
+                for i in 0..catches.len() { push_overlay_expr(mut stack, prog, catches[catches.len() - 1 - i].body, base_exprs) }
+                push_overlay_expr(mut stack, prog, body, base_exprs)
             }
-            .WithMeta { value, .. } | .NamespaceView { value, .. } => stack.push(value.index)
+            .WithMeta { value, .. } | .NamespaceView { value, .. } => push_overlay_expr(mut stack, prog, value, base_exprs)
             .Fn { .. } | .Reify { .. } => ()
             _ => ()
         }
@@ -972,15 +1035,35 @@ priv fn collect_top_level_form_info(
     move info
 }
 
+priv fn collect_top_level_form_info(
+    prog: light_cljs.ir.Program
+    ei: u64
+    fallback_ns: str
+    proto_key_map: Map<str, Vec<str>>
+    side_effect_exprs: Set<u64>
+) -> TopLevelFormInfo {
+    collect_top_level_form_info_with_base(prog, ei, fallback_ns, proto_key_map, side_effect_exprs, 0, 0)
+}
+
+pub fn collect_bundle_names_and_triggers_overlay(
+    prog: light_cljs.ir.Program
+    ei: u64
+    fallback_ns: str
+    base_exprs: u64
+    base_globals: u64
+) -> (Vec<str>, Vec<str>, bool) {
+    let pkm = build_proto_key_map(prog)
+    let empty_se: Set<u64> = Set.new()
+    let info = collect_top_level_form_info_with_base(prog, ei, fallback_ns, pkm, empty_se, base_exprs, base_globals)
+    (move info.names, move info.trigger_keys, info.has_side_effect)
+}
+
 pub fn collect_bundle_names_and_triggers(
     prog: light_cljs.ir.Program
     ei: u64
     fallback_ns: str
 ) -> (Vec<str>, Vec<str>, bool) {
-    let pkm = build_proto_key_map(prog)
-    let empty_se: Set<u64> = Set.new()
-    let info = collect_top_level_form_info(prog, ei, fallback_ns, pkm, empty_se)
-    (move info.names, move info.trigger_keys, info.has_side_effect)
+    collect_bundle_names_and_triggers_overlay(prog, ei, fallback_ns, 0, 0)
 }
 
 pub fn MacroHost.record_ns_requires(mut mh: MacroHost, ns: str, reqs: [str]) {
@@ -1788,6 +1871,19 @@ pub fn MacroHost.from_bbps_bytes(bytes: [u8]) -> Result<MacroHost, str> {
         return .Err("macro host BBPS install failed: ${ctrl.error}")
     }
     .Ok(finalize_macro_host(move vm))
+}
+
+pub fn MacroHost.clear_worker_overlay_state(mut mh: MacroHost) {
+    mh.side_effect_exprs.clear()
+    mh.deferred_placeholders.clear()
+    mh.deferred_once_placeholders.clear()
+    mh.deferred_placeholder_names.clear()
+    mh.deferred_placeholder_triggers.clear()
+    mh.top_level_exprs.clear()
+    mh.synced_top_cursor = 0
+    mh.synced_ns_roots.clear()
+    mh.synced_unit_eis.clear()
+    mh.pending_deferred_eis.clear()
 }
 
 pub fn MacroHost.reset_sync_cursor(mut mh: MacroHost) {

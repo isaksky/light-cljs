@@ -1136,7 +1136,7 @@ priv fn analyze_overlay_impl(
     let side_effect_exprs: Vec<u64> = Vec.with_capacity(side_items_v.len())
     let obs_out = mh_out.take_observation_log()
     for si in 0..side_items_v.len() { side_effect_exprs.push(side_items_v[si]) }
-    if had_mh { mh_out.side_effect_exprs.clear() }
+    if had_mh { mh_out.clear_worker_overlay_state() }
     let mh_back: Option<light_cljs.macro_host.MacroHost> = if had_mh { .Some(move mh_out) } else { .None }
     if err_out is .Some(le) {
         return (.Err(move le), move mh_back, bail, entered_engine)
@@ -1364,6 +1364,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     a.checked_array_exprs = move new_checked
 
     na.macro_host.merge_observation_log(published.observations)
+    na.macro_host.record_ns_requires(published.ns_name, published.r#requires.view_of())
     na.add_macro_calls(published.source_index, published.macro_calls)
     if published.macro_nodes > 0 {
         na.peak_macro_nodes += published.macro_nodes
@@ -1380,6 +1381,7 @@ pub fn NamespaceAnalysis.publish_overlay_namespace(
     // at drain time (matching --jobs 1 and stage6_par1 diamond semantics).
     for u in mut a.deferred {
         u.placeholder = ids.expr(u.placeholder)
+        na.macro_host.mark_deferred_placeholder(u.placeholder.index)
         if u.is_def_init {
             let local_g = if u.snap_globals_len > shared_globals {
                 u.snap_globals_len - shared_globals
@@ -2363,7 +2365,7 @@ priv fn analyze_deferred_unit_job_impl(
     let mc_delta = a.macro_calls
     let mn_delta = a.macro_nodes
     if had_mh {
-        mh_out.side_effect_exprs.clear()
+        mh_out.clear_worker_overlay_state()
     }
     let mh_back: Option<light_cljs.macro_host.MacroHost> = if had_mh { .Some(move mh_out) } else { .None }
     let warnings_out = std.mem.take(mut a.warnings)
@@ -2760,7 +2762,7 @@ pub fn analyze_deferred_batch_with_scratch(
     let mh_out = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
     if had_mh {
         mh_out.reset_sync_cursor()
-        mh_out.side_effect_exprs.clear()
+        mh_out.clear_worker_overlay_state()
     }
     ws.reclaim_from(mut a)
     let mh_back: Option<light_cljs.macro_host.MacroHost> = if had_mh { .Some(move mh_out) } else { .None }

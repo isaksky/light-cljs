@@ -47,14 +47,14 @@ priv fn an_form(
         _ => false
     }
     a.top_level = a.top_level && allows_decl
-    if prev_top && !a.deferred_unit {
+    if prev_top && !a.deferred_unit && !a.base_active {
         a.macro_host.record_ns_requires(a.ns, a.r#requires.view_of())
     }
     let res = try an_form_inner(mut a, id, context)
     a.top_level = prev_top
     a.analysis_depth -= 1
     let expr = res?
-    if prev_top && !a.deferred_unit {
+    if prev_top && !a.deferred_unit && !a.base_active {
         a.macro_host.record_top_level_expr(a.ns, expr.index)
     }
     if prev_top && !allows_decl && an_defers(a) {
@@ -416,22 +416,24 @@ priv fn an_catalog_bundle(
         .Ok(f) => f
         .Err(e) => fail an_error(a, id, .MacroExpansion(e.message))
     }
-    let (bnames, tkeys, _) = light_cljs.macro_host.collect_bundle_names_and_triggers(a.program, an_expr_idx(a, expr), a.ns)
-    a.macro_host.mark_deferred_placeholder(expr.index)
-    if !bnames.is_empty() {
-        a.macro_host.mark_deferred_bundle_names(expr.index, move bnames)
-    } else if !tkeys.is_empty() {
-        a.macro_host.mark_deferred_bundle_triggers(expr.index, move tkeys)
-    }
-    if !a.macro_names.is_empty() {
-        let bnames2: Vec<str> = a.macro_host.deferred_bundle_names_for(expr.index) ?? []
-        if !bnames2.is_empty() {
-            a.macro_host.mark_deferred_bundle(a.ns, expr.index, bnames2.view_of(), subform_clone(form, form.root))
-        } else if a.macro_host.deferred_bundle_triggers_for(expr.index) is .Some(tks) {
-            a.macro_host.mark_deferred_triggered_side_effect(a.ns, expr.index, tks.view_of(), subform_clone(form, form.root))
-        } else {
-            let empty_bn: [str; 0] = []
-            a.macro_host.mark_deferred_bundle(a.ns, expr.index, empty_bn, subform_clone(form, form.root))
+    if !a.base_active {
+        let (bnames, tkeys, _) = light_cljs.macro_host.collect_bundle_names_and_triggers_overlay(a.program, an_expr_idx(a, expr), a.ns, a.base_exprs, a.base_globals)
+        a.macro_host.mark_deferred_placeholder(expr.index)
+        if !bnames.is_empty() {
+            a.macro_host.mark_deferred_bundle_names(expr.index, move bnames)
+        } else if !tkeys.is_empty() {
+            a.macro_host.mark_deferred_bundle_triggers(expr.index, move tkeys)
+        }
+        if !a.macro_names.is_empty() {
+            let bnames2: Vec<str> = a.macro_host.deferred_bundle_names_for(expr.index) ?? []
+            if !bnames2.is_empty() {
+                a.macro_host.mark_deferred_bundle(a.ns, expr.index, bnames2.view_of(), subform_clone(form, form.root))
+            } else if a.macro_host.deferred_bundle_triggers_for(expr.index) is .Some(tks) {
+                a.macro_host.mark_deferred_triggered_side_effect(a.ns, expr.index, tks.view_of(), subform_clone(form, form.root))
+            } else {
+                let empty_bn: [str; 0] = []
+                a.macro_host.mark_deferred_bundle(a.ns, expr.index, empty_bn, subform_clone(form, form.root))
+            }
         }
     }
     a.program.exprs[an_expr_idx(a, expr)].kind = .Nil
@@ -1183,7 +1185,7 @@ priv fn an_compile_deferred_bundle_form_io(
             .Ok(nid) => match try an_form(mut a, nid, .Discard) {
                 .Err(e) => .Err(e.message())
                 .Ok(expr) => {
-                    let (bnames, tkeys, is_se) = light_cljs.macro_host.collect_bundle_names_and_triggers(a.program, an_expr_idx(a, expr), a.ns)
+                    let (bnames, tkeys, is_se) = light_cljs.macro_host.collect_bundle_names_and_triggers_overlay(a.program, an_expr_idx(a, expr), a.ns, a.base_exprs, a.base_globals)
                     match a.macro_host.emit_expr_js(a.program, expr) {
                         .Ok(ujs) => .Ok((move bnames, move tkeys, is_se, move ujs))
                         .Err(m) => .Err(move m)
@@ -1253,7 +1255,7 @@ priv fn an_compile_deferred_key_io(
                         .Err(e) => .Err(e.message())
                         .Ok(expr) => {
                             let (bn, tk, is_se): (Vec<str>, Vec<str>, bool) = if d_is_bundle {
-                                light_cljs.macro_host.collect_bundle_names_and_triggers(a.program, an_expr_idx(a, expr), d_ns)
+                                light_cljs.macro_host.collect_bundle_names_and_triggers_overlay(a.program, an_expr_idx(a, expr), d_ns, a.base_exprs, a.base_globals)
                             } else {
                                 ([], [], false)
                             }
@@ -2955,12 +2957,14 @@ priv fn an_definition_inner(
                 match try an_compiler_read_form(mut a, inid) {
                     .Ok(form) => {
                         let placeholder = an_push(mut a, .Nil, a.nodes[inid.index].span, .Value)
-                        a.macro_host.mark_deferred_placeholder(placeholder.index)
-                        if once {
-                            a.macro_host.mark_deferred_once(placeholder.index)
-                        }
-                        if !a.macro_names.is_empty() {
-                            a.macro_host.mark_deferred_def(a.ns, gname, placeholder.index, once, subform_clone(form, form.root))
+                        if !a.base_active {
+                            a.macro_host.mark_deferred_placeholder(placeholder.index)
+                            if once {
+                                a.macro_host.mark_deferred_once(placeholder.index)
+                            }
+                            if !a.macro_names.is_empty() {
+                                a.macro_host.mark_deferred_def(a.ns, gname, placeholder.index, once, subform_clone(form, form.root))
+                            }
                         }
                         let sub = a.reader_gen.next_binding()
                         let g_len = an_globals_len(a)
