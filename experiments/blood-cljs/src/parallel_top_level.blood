@@ -13,8 +13,8 @@ namespace light_cljs.parallel_top_level
 // workers with incremental macro GSP deltas.
 
 pub const LOOKAHEAD: u64 = 256
-pub const MAX_BUFFERED: u64 = 8
-pub const NEAR_LOOKAHEAD: u64 = 12
+pub const MAX_BUFFERED: u64 = 48
+pub const NEAR_LOOKAHEAD: u64 = 48
 pub const MAX_RETRIES: u8 = 2
 
 @derive(Copy, Eq, Show)
@@ -108,6 +108,24 @@ pub fn EngineSnapOpt.try_fork_slot_io(
     mut slot: light_cljs.compilation_session.EngineWorkerSlot
 ) -> bool needs { light_cljs.build_services.ResourceIo } {
     e.try_fork_slot_with_base_io(mut slot, [])
+}
+
+pub fn EngineSnapOpt.try_fork_slot_with_base_locked_io(
+    e: EngineSnapOpt
+    mut slot: light_cljs.compilation_session.EngineWorkerSlot
+    base_bbps: [u8]
+    boot_lock: view std.sync.Shared<std.sync.Mutex<u8>>
+) -> bool needs { light_cljs.build_services.ResourceIo } {
+    match e {
+        .Some(es) => {
+            let ok = false
+            std.sync.Shared.with(es) { snap =>
+                ok = slot.fork_from_snapshot_with_base_locked_io(snap, base_bbps, boot_lock)
+            }
+            ok
+        }
+        .None => false
+    }
 }
 
 pub fn EngineSnapOpt.try_fork_slot_with_base_io(
@@ -277,7 +295,7 @@ pub fn ParallelTopLevel.indexed_len(p: ParallelTopLevel) -> u64 {
 
 pub fn ParallelTopLevel.admit_engine_workers(mut p: ParallelTopLevel, admitted: u64) {
     p.engine_workers = admitted
-    p.max_in_flight_engine = if admitted > 1 { admitted } else { 1 }
+    p.max_in_flight_engine = if admitted > 0 { admitted * 2 } else { 0 }
 }
 
 pub fn ParallelTopLevel.max_dep_for(p: ParallelTopLevel, j: u64) -> u64 {
