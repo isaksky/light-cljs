@@ -38,21 +38,19 @@ pub struct TopLevelReferSpec {
     pub original: str
 }
 
-pub struct TopLevelHalfView {
-    pub source: str
-    pub syntax: light_cljs.parser.SyntaxTree
-}
-
 pub struct TopLevelFileDesc {
     pub name: str
-    pub source: str
-    pub syntax: light_cljs.parser.SyntaxTree
-    pub compile_half: Option<TopLevelHalfView>
     pub aliases: Vec<light_cljs.analyzer.AliasPair>
     pub r#requires: Vec<str>
     pub namespace_imports: Vec<(str, str)>
     pub refers: Vec<TopLevelReferSpec>
     pub runtime_refers: Vec<TopLevelReferSpec>
+    pub syntax_dep_prefixes: Vec<str>
+    pub has_tagged: bool
+    pub has_coordinator_form: bool
+    pub has_deferred_coordinator_form: bool
+    pub top_ops: Vec<str>
+    pub deferred_ops: Vec<str>
 }
 
 pub struct CompletedNamespace {
@@ -356,16 +354,11 @@ priv fn add_dep_edge(
     }
 }
 
-priv fn scan_syntax_deps(
+priv fn collect_syntax_dep_prefixes(
     source: str
     syntax: light_cljs.parser.SyntaxTree
-    j: u64
-    published_count: u64
-    ns_index: Map<str, u64>
-    mut seen: Set<u64>
-    mut dependents: Vec<Vec<u64>>
-    mut unmet_deps: Vec<u64>
-    mut max_dep_index: Vec<u64>
+    mut seen_prefixes: Set<str>
+    mut out: Vec<str>
 ) {
     for ni in 0..syntax.nodes.len() {
         if syntax.nodes[ni].kind is .Symbol {
@@ -373,12 +366,14 @@ priv fn scan_syntax_deps(
             if sp.end <= source.len() {
                 let text: view str = source[sp.start..sp.end]
                 if split_once_byte(text, '/') is .Some((prefix, _)) {
-                    if !prefix.is_empty() {
-                        add_dep_edge(prefix, j, published_count, ns_index, mut seen, mut dependents, mut unmet_deps, mut max_dep_index)
+                    if !prefix.is_empty() && !seen_prefixes.contains(prefix) {
+                        let _ = seen_prefixes.insert(prefix.clone())
+                        out.push(move prefix)
                     }
                 } else if rsplit_once_byte(text, '.') is .Some((prefix, member)) {
-                    if !prefix.is_empty() && !member.is_empty() {
-                        add_dep_edge(prefix, j, published_count, ns_index, mut seen, mut dependents, mut unmet_deps, mut max_dep_index)
+                    if !prefix.is_empty() && !member.is_empty() && !seen_prefixes.contains(prefix) {
+                        let _ = seen_prefixes.insert(prefix.clone())
+                        out.push(move prefix)
                     }
                 }
             }
@@ -423,20 +418,11 @@ pub fn ParallelTopLevel.extend_graph(mut p: ParallelTopLevel, new_files: [TopLev
         for ii in 0..f.namespace_imports.len() {
             add_dep_edge(f.namespace_imports[ii].1, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
         }
-        if f.compile_half is .Some(ch) {
-            scan_syntax_deps(ch.source, ch.syntax, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
+        for pi in 0..f.syntax_dep_prefixes.len() {
+            add_dep_edge(f.syntax_dep_prefixes[pi], j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
         }
-        scan_syntax_deps(f.source, f.syntax, j, published_count, p.ns_index, mut seen, mut p.dependents, mut p.unmet_deps, mut p.max_dep_index)
     }
     p.indexed_len = new_len
-}
-
-priv fn merge_class(a: TopLevelClass, b: TopLevelClass) -> TopLevelClass {
-    match (a, b) {
-        (.CoordinatorOnly, _) | (_, .CoordinatorOnly) => .CoordinatorOnly
-        (.Engine, _) | (_, .Engine) => .Engine
-        (.Plain, .Plain) => .Plain
-    }
 }
 
 priv fn unwrap_meta(syntax: light_cljs.parser.SyntaxTree, node_in: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId {
@@ -499,129 +485,209 @@ priv fn is_deferred_def_op(op: str) -> bool {
         || op == "extend-type" || op == "extend-protocol" || op == "defmulti" || op == "defmethod"
 }
 
-priv fn classify_form(
-    file: TopLevelFileDesc
+priv fn scan_form_summary(
     source: str
     syntax: light_cljs.parser.SyntaxTree
-    known_macros: Set<str>
     node_in: light_cljs.parser.NodeId
-    inspect_deferred_bodies: bool
-) -> TopLevelClass {
+    in_deferred: bool
+    mut has_coord: bool
+    mut has_def_coord: bool
+    mut seen_top: Set<str>
+    mut top_ops: Vec<str>
+    mut seen_def: Set<str>
+    mut deferred_ops: Vec<str>
+) {
     let node = node_in
-    let acc: TopLevelClass = .Plain
     while syntax.nodes[node.index].kind is .Metadata { metadata, target } {
         if metadata_has_macro(source, syntax, metadata) {
-            return .CoordinatorOnly
+            if in_deferred { has_def_coord = true } else { has_coord = true }
+            return
         }
-        acc = merge_class(acc, classify_form(file, source, syntax, known_macros, metadata, inspect_deferred_bodies))
-        if acc == .CoordinatorOnly { return .CoordinatorOnly }
+        scan_form_summary(source, syntax, metadata, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
         node = target
     }
     match syntax.nodes[node.index].kind {
         .Collection { kind: .List, children } => {
-            if children.is_empty() { return acc }
+            if children.is_empty() { return }
             let head = unwrap_meta(syntax, children[0])
             if !(syntax.nodes[head.index].kind is .Symbol) {
                 for ci in 0..children.len() {
-                    acc = merge_class(acc, classify_form(file, source, syntax, known_macros, children[ci], inspect_deferred_bodies))
-                    if acc == .CoordinatorOnly { return .CoordinatorOnly }
+                    scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
                 }
-                return acc
+                return
             }
             let hsp = syntax.nodes[head.index].span
-            if hsp.end > source.len() { return acc }
+            if hsp.end > source.len() { return }
             let op_v: view str = source[hsp.start..hsp.end]
-            let op = op_v.to_owned()
-            let unqualified: str = if op.starts_with("cljs.core/") {
-                op[10..op.len()].clone()
-            } else if op.starts_with("clojure.core/") {
-                op[13..op.len()].clone()
+            let unqualified: view str = if op_v.starts_with("cljs.core/") {
+                op_v[10..op_v.len()]
+            } else if op_v.starts_with("clojure.core/") {
+                op_v[13..op_v.len()]
             } else {
-                op.clone()
+                op_v
             }
             if unqualified == "ns" || unqualified == "ns*" || unqualified == "comment" || unqualified == "quote" {
-                return acc
+                return
             }
             if unqualified == "do" {
                 for ci in 1..children.len() {
-                    acc = merge_class(acc, classify_form(file, source, syntax, known_macros, children[ci], inspect_deferred_bodies))
-                    if acc == .CoordinatorOnly { return .CoordinatorOnly }
+                    scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
                 }
-                return acc
+                return
             }
             if unqualified == "defmacro" {
-                return .CoordinatorOnly
+                if in_deferred { has_def_coord = true } else { has_coord = true }
+                return
             }
             if is_deferred_def_op(unqualified) {
                 if children.len() > 1 {
                     let nm = children[1]
                     if syntax.nodes[nm.index].kind is .Metadata { metadata, .. } {
                         if metadata_has_macro(source, syntax, metadata) {
-                            return .CoordinatorOnly
+                            if in_deferred { has_def_coord = true } else { has_coord = true }
+                            return
                         }
-                        acc = merge_class(acc, classify_form(file, source, syntax, known_macros, metadata, inspect_deferred_bodies))
+                        scan_form_summary(source, syntax, metadata, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
                     }
                 }
-                if !inspect_deferred_bodies {
-                    return acc
-                }
                 for ci in 1..children.len() {
-                    acc = merge_class(acc, classify_form(file, source, syntax, known_macros, children[ci], true))
-                    if acc == .CoordinatorOnly { return .CoordinatorOnly }
+                    scan_form_summary(source, syntax, children[ci], true, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
                 }
-                return acc
+                return
             }
-            if operator_is_js_macro(file, known_macros, op) {
-                acc = merge_class(acc, .Engine)
+            if in_deferred {
+                if !seen_def.contains(op_v) {
+                    let owned = op_v.to_owned()
+                    let _ = seen_def.insert(owned.clone())
+                    deferred_ops.push(move owned)
+                }
+            } else {
+                if !seen_top.contains(op_v) {
+                    let owned = op_v.to_owned()
+                    let _ = seen_top.insert(owned.clone())
+                    top_ops.push(move owned)
+                }
             }
             for ci in 1..children.len() {
-                acc = merge_class(acc, classify_form(file, source, syntax, known_macros, children[ci], inspect_deferred_bodies))
-                if acc == .CoordinatorOnly { return .CoordinatorOnly }
+                scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
             }
-            acc
         }
         .Collection { children, .. } => {
             for ci in 0..children.len() {
-                acc = merge_class(acc, classify_form(file, source, syntax, known_macros, children[ci], inspect_deferred_bodies))
-                if acc == .CoordinatorOnly { return .CoordinatorOnly }
+                scan_form_summary(source, syntax, children[ci], in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
             }
-            acc
         }
         .Prefix { kind, form } => {
-            if kind == .Quote {
-                acc
-            } else {
-                merge_class(acc, classify_form(file, source, syntax, known_macros, form, inspect_deferred_bodies))
+            if kind != .Quote {
+                scan_form_summary(source, syntax, form, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
             }
         }
-        .Tagged { form, .. } => merge_class(acc, classify_form(file, source, syntax, known_macros, form, inspect_deferred_bodies))
-        .NamespacedMap { map, .. } => merge_class(acc, classify_form(file, source, syntax, known_macros, map, inspect_deferred_bodies))
-        _ => acc
+        .Tagged { form, .. } => scan_form_summary(source, syntax, form, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+        .NamespacedMap { map, .. } => scan_form_summary(source, syntax, map, in_deferred, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+        _ => ()
     }
 }
 
-priv fn classify_half(
-    file: TopLevelFileDesc
+priv fn scan_half_summary(
     source: str
     syntax: light_cljs.parser.SyntaxTree
-    known_macros: Set<str>
-    data_reader_count: u64
-    warning_mode: bool
-) -> TopLevelClass {
-    let acc: TopLevelClass = .Plain
-    if data_reader_count > 0 {
+    mut seen_prefixes: Set<str>
+    mut dep_prefixes: Vec<str>
+    mut has_tagged: bool
+    mut has_coord: bool
+    mut has_def_coord: bool
+    mut seen_top: Set<str>
+    mut top_ops: Vec<str>
+    mut seen_def: Set<str>
+    mut deferred_ops: Vec<str>
+) {
+    collect_syntax_dep_prefixes(source, syntax, mut seen_prefixes, mut dep_prefixes)
+    if !has_tagged {
         for ni in 0..syntax.nodes.len() {
             if syntax.nodes[ni].kind is .Tagged { .. } {
-                acc = merge_class(acc, .Engine)
+                has_tagged = true
                 break
             }
         }
     }
     for ri in 0..syntax.roots.len() {
-        acc = merge_class(acc, classify_form(file, source, syntax, known_macros, syntax.roots[ri], warning_mode))
-        if acc == .CoordinatorOnly { return .CoordinatorOnly }
+        scan_form_summary(source, syntax, syntax.roots[ri], false, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
     }
-    acc
+}
+
+pub fn TopLevelFileDesc.from_syntax(
+    name: str
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    move aliases: Vec<light_cljs.analyzer.AliasPair>
+    move r#requires: Vec<str>
+    move namespace_imports: Vec<(str, str)>
+    move refers: Vec<TopLevelReferSpec>
+    move runtime_refers: Vec<TopLevelReferSpec>
+) -> TopLevelFileDesc {
+    let seen_prefixes: Set<str> = Set.new()
+    let dep_prefixes: Vec<str> = []
+    let has_tagged = false
+    let has_coord = false
+    let has_def_coord = false
+    let seen_top: Set<str> = Set.new()
+    let top_ops: Vec<str> = []
+    let seen_def: Set<str> = Set.new()
+    let deferred_ops: Vec<str> = []
+    scan_half_summary(source, syntax, mut seen_prefixes, mut dep_prefixes, mut has_tagged, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+    TopLevelFileDesc {
+        name: name.clone()
+        aliases: move aliases
+        r#requires: move r#requires
+        namespace_imports: move namespace_imports
+        refers: move refers
+        runtime_refers: move runtime_refers
+        syntax_dep_prefixes: move dep_prefixes
+        has_tagged
+        has_coordinator_form: has_coord
+        has_deferred_coordinator_form: has_def_coord
+        top_ops: move top_ops
+        deferred_ops: move deferred_ops
+    }
+}
+
+pub fn TopLevelFileDesc.from_syntax_two_half(
+    name: str
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    ch_source: str
+    ch_syntax: light_cljs.parser.SyntaxTree
+    move aliases: Vec<light_cljs.analyzer.AliasPair>
+    move r#requires: Vec<str>
+    move namespace_imports: Vec<(str, str)>
+    move refers: Vec<TopLevelReferSpec>
+    move runtime_refers: Vec<TopLevelReferSpec>
+) -> TopLevelFileDesc {
+    let seen_prefixes: Set<str> = Set.new()
+    let dep_prefixes: Vec<str> = []
+    let has_tagged = false
+    let has_coord = false
+    let has_def_coord = false
+    let seen_top: Set<str> = Set.new()
+    let top_ops: Vec<str> = []
+    let seen_def: Set<str> = Set.new()
+    let deferred_ops: Vec<str> = []
+    scan_half_summary(ch_source, ch_syntax, mut seen_prefixes, mut dep_prefixes, mut has_tagged, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+    scan_half_summary(source, syntax, mut seen_prefixes, mut dep_prefixes, mut has_tagged, mut has_coord, mut has_def_coord, mut seen_top, mut top_ops, mut seen_def, mut deferred_ops)
+    TopLevelFileDesc {
+        name: name.clone()
+        aliases: move aliases
+        r#requires: move r#requires
+        namespace_imports: move namespace_imports
+        refers: move refers
+        runtime_refers: move runtime_refers
+        syntax_dep_prefixes: move dep_prefixes
+        has_tagged
+        has_coordinator_form: has_coord
+        has_deferred_coordinator_form: has_def_coord
+        top_ops: move top_ops
+        deferred_ops: move deferred_ops
+    }
 }
 
 pub fn classify_top_level(
@@ -630,12 +696,27 @@ pub fn classify_top_level(
     data_reader_count: u64
     warning_mode: bool
 ) -> TopLevelClass {
-    let acc: TopLevelClass = .Plain
-    if file.compile_half is .Some(ch) {
-        acc = merge_class(acc, classify_half(file, ch.source, ch.syntax, known_macros, data_reader_count, warning_mode))
-        if acc == .CoordinatorOnly { return .CoordinatorOnly }
+    if file.has_coordinator_form || (warning_mode && file.has_deferred_coordinator_form) {
+        return .CoordinatorOnly
     }
-    merge_class(acc, classify_half(file, file.source, file.syntax, known_macros, data_reader_count, warning_mode))
+    if data_reader_count > 0 && file.has_tagged {
+        return .Engine
+    }
+    if !known_macros.is_empty() {
+        for i in 0..file.top_ops.len() {
+            if operator_is_js_macro(file, known_macros, file.top_ops[i]) {
+                return .Engine
+            }
+        }
+        if warning_mode {
+            for i in 0..file.deferred_ops.len() {
+                if operator_is_js_macro(file, known_macros, file.deferred_ops[i]) {
+                    return .Engine
+                }
+            }
+        }
+    }
+    .Plain
 }
 
 pub fn ParallelTopLevel.reap_one(

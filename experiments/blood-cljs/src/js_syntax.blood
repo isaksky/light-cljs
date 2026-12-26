@@ -71,97 +71,77 @@ pub fn identifier_part(byte: u8) -> bool {
     identifier_start(byte) || is_ascii_digit(byte)
 }
 
-priv fn starts_at(bytes: [u8], pos: u64, end: u64, pat: str) -> bool {
-    let pb: [u8] = pat
-    let plen = pb.len()
-    if pos + plen > end {
-        return false
-    }
-    for j in 0..plen {
-        if bytes[pos + j] != pb[j] {
-            return false
-        }
-    }
-    true
-}
-
 priv fn punctuator_len(bytes: [u8], pos: u64, end: u64) -> u64 {
     if pos >= end {
         return 0
     }
-    match bytes[pos] {
-        '>' => {
-            if starts_at(bytes, pos, end, ">>>=") { 4 }
-            else if starts_at(bytes, pos, end, ">>=") { 3 }
-            else if starts_at(bytes, pos, end, ">>>") { 3 }
-            else if starts_at(bytes, pos, end, ">=") { 2 }
-            else if starts_at(bytes, pos, end, ">>") { 2 }
-            else { 1 }
-        }
-        '<' => {
-            if starts_at(bytes, pos, end, "<<=") { 3 }
-            else if starts_at(bytes, pos, end, "<=") { 2 }
-            else if starts_at(bytes, pos, end, "<<") { 2 }
-            else { 1 }
-        }
+    let b0 = bytes[pos]
+    let b1: u8 = if pos + 1 < end { bytes[pos + 1] } else { 0 }
+    let b2: u8 = if pos + 2 < end { bytes[pos + 2] } else { 0 }
+    match b0 {
+        '{' | '}' | '(' | ')' | '[' | ']' | ';' | ',' | '~' | ':' | '@' => 1
         '=' => {
-            if starts_at(bytes, pos, end, "===") { 3 }
-            else if starts_at(bytes, pos, end, "=>") { 2 }
-            else if starts_at(bytes, pos, end, "==") { 2 }
+            if b1 == '=' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '>' { 2 }
             else { 1 }
+        }
+        '.' => {
+            if b1 == '.' && b2 == '.' { 3 } else { 1 }
         }
         '!' => {
-            if starts_at(bytes, pos, end, "!==") { 3 }
-            else if starts_at(bytes, pos, end, "!=") { 2 }
-            else { 1 }
+            if b1 == '=' {
+                if b2 == '=' { 3 } else { 2 }
+            } else { 1 }
         }
-        '*' => {
-            if starts_at(bytes, pos, end, "**=") { 3 }
-            else if starts_at(bytes, pos, end, "*=") { 2 }
-            else if starts_at(bytes, pos, end, "**") { 2 }
-            else { 1 }
+        '+' => {
+            if b1 == '+' || b1 == '=' { 2 } else { 1 }
+        }
+        '-' => {
+            if b1 == '-' || b1 == '=' { 2 } else { 1 }
         }
         '&' => {
-            if starts_at(bytes, pos, end, "&&=") { 3 }
-            else if starts_at(bytes, pos, end, "&&") { 2 }
-            else if starts_at(bytes, pos, end, "&=") { 2 }
+            if b1 == '&' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '=' { 2 }
             else { 1 }
         }
         '|' => {
-            if starts_at(bytes, pos, end, "||=") { 3 }
-            else if starts_at(bytes, pos, end, "||") { 2 }
-            else if starts_at(bytes, pos, end, "|=") { 2 }
+            if b1 == '|' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '=' { 2 }
+            else { 1 }
+        }
+        '<' => {
+            if b1 == '<' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '=' { 2 }
+            else { 1 }
+        }
+        '>' => {
+            if b1 == '>' {
+                if b2 == '>' {
+                    if pos + 3 < end && bytes[pos + 3] == '=' { 4 } else { 3 }
+                } else if b2 == '=' { 3 }
+                else { 2 }
+            } else if b1 == '=' { 2 }
+            else { 1 }
+        }
+        '*' => {
+            if b1 == '*' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '=' { 2 }
             else { 1 }
         }
         '?' => {
-            if starts_at(bytes, pos, end, "??=") { 3 }
-            else if starts_at(bytes, pos, end, "??") { 2 }
-            else if starts_at(bytes, pos, end, "?.") && !(pos + 2 < end && is_ascii_digit(bytes[pos + 2])) { 2 }
+            if b1 == '?' {
+                if b2 == '=' { 3 } else { 2 }
+            } else if b1 == '.' && !is_ascii_digit(b2) { 2 }
             else { 1 }
         }
-        '+' => {
-            if starts_at(bytes, pos, end, "++") { 2 }
-            else if starts_at(bytes, pos, end, "+=") { 2 }
-            else { 1 }
+        '/' | '%' | '^' => {
+            if b1 == '=' { 2 } else { 1 }
         }
-        '-' => {
-            if starts_at(bytes, pos, end, "--") { 2 }
-            else if starts_at(bytes, pos, end, "-=") { 2 }
-            else { 1 }
-        }
-        '/' => {
-            if starts_at(bytes, pos, end, "/=") { 2 } else { 1 }
-        }
-        '%' => {
-            if starts_at(bytes, pos, end, "%=") { 2 } else { 1 }
-        }
-        '^' => {
-            if starts_at(bytes, pos, end, "^=") { 2 } else { 1 }
-        }
-        '.' => {
-            if starts_at(bytes, pos, end, "...") { 3 } else { 1 }
-        }
-        '{' | '}' | '(' | ')' | '[' | ']' | ';' | ',' | '~' | ':' | '@' => 1
         _ => 0
     }
 }
@@ -364,12 +344,13 @@ pub fn lex_section(source: str, range_start: u64, range_end: u64, balanced: bool
             .Number
         } else if byte == '#' && identifier_start(byte_at(bytes, i + 1, end)) {
             i += 1
-            while identifier_part(byte_at(bytes, i, end)) {
+            while i < end && identifier_part(bytes[i]) {
                 i += 1
             }
             .Private
         } else if identifier_start(byte) {
-            while identifier_part(byte_at(bytes, i, end)) {
+            i += 1
+            while i < end && identifier_part(bytes[i]) {
                 i += 1
             }
             .Name
@@ -575,17 +556,11 @@ priv struct Stops {
 priv const SEQUENCE: Stops = Stops { comma: false, for_head: false }
 priv const ASSIGNMENT: Stops = Stops { comma: true, for_head: false }
 
-@derive(Eq, Hash, Show)
-priv struct ScopeNameKey {
-    scope: u64
-    name: str
-}
-
 priv struct JsParser {
     partners: Vec<u32>
     pos: u64
     scopes: Vec<Scope>
-    declared: Map<ScopeNameKey, u64>
+    root_declared: Map<str, u64>
     references: Vec<Reference>
     declarations: Vec<DeclEntry>
     statements: Vec<StmtEntry>
@@ -600,42 +575,36 @@ priv fn JsParser.peek(p: JsParser, tokens: [Token]) -> Option<Token> {
     if p.pos < tokens.len() { .Some(tokens[p.pos]) } else { .None }
 }
 
-priv fn JsParser.word_at(p: JsParser, source: str, tokens: [Token], idx: u64) -> Option<str> {
+priv fn JsParser.word_at(p: JsParser, source: str, tokens: [Token], idx: u64) -> Option<view str> {
     if idx < tokens.len() && tokens[idx].kind == .Name {
-        .Some(tokens[idx].text(source))
+        .Some(tokens[idx].text_view(source))
     } else {
         .None
     }
 }
 
-priv fn JsParser.word(p: JsParser, source: str, tokens: [Token]) -> Option<str> {
+priv fn JsParser.word(p: JsParser, source: str, tokens: [Token]) -> Option<view str> {
     p.word_at(source, tokens, p.pos)
 }
 
-priv fn JsParser.punct_at(p: JsParser, source: str, tokens: [Token], idx: u64) -> Option<str> {
+priv fn JsParser.punct_at(p: JsParser, source: str, tokens: [Token], idx: u64) -> Option<view str> {
     if idx < tokens.len() && tokens[idx].kind == .Punct {
-        .Some(tokens[idx].text(source))
+        .Some(tokens[idx].text_view(source))
     } else {
         .None
     }
 }
 
-priv fn JsParser.punct(p: JsParser, source: str, tokens: [Token]) -> Option<str> {
+priv fn JsParser.punct(p: JsParser, source: str, tokens: [Token]) -> Option<view str> {
     p.punct_at(source, tokens, p.pos)
 }
 
 priv fn JsParser.at_punct(p: JsParser, source: str, tokens: [Token], text: str) -> bool {
-    match p.punct(source, tokens) {
-        .Some(s) => s == text
-        .None => false
-    }
+    p.pos < tokens.len() && tokens[p.pos].kind == .Punct && tokens[p.pos].text_view(source) == text
 }
 
 priv fn JsParser.at_word(p: JsParser, source: str, tokens: [Token], text: str) -> bool {
-    match p.word(source, tokens) {
-        .Some(s) => s == text
-        .None => false
-    }
+    p.pos < tokens.len() && tokens[p.pos].kind == .Name && tokens[p.pos].text_view(source) == text
 }
 
 priv fn JsParser.fail_msg(mut p: JsParser, tokens: [Token], msg: str) {
@@ -675,17 +644,34 @@ priv fn JsParser.new_scope(mut p: JsParser, parent: u64, function: bool) -> u64 
     p.scopes.len() - 1
 }
 
-priv fn JsParser.declare(mut p: JsParser, scope: u64, name: str) {
-    let key = ScopeNameKey { scope, name: name.clone() }
-    if !p.declared.contains(key) {
-        let idx = p.scopes[scope].names.len()
-        p.scopes[scope].names.push(name.clone())
-        p.declared.insert(key, idx)
+priv fn JsParser.lookup_in_scope(p: JsParser, scope: u64, name: str) -> Option<u64> {
+    if scope == 0 {
+        return p.root_declared.lookup(name)
     }
+    let n = p.scopes[scope].names.len()
+    for i in 0..n {
+        if p.scopes[scope].names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn JsParser.declare(mut p: JsParser, scope: u64, name: str) {
+    if p.lookup_in_scope(scope, name).is_some() {
+        return
+    }
+    let idx = p.scopes[scope].names.len()
+    let owned = name.clone()
+    if scope == 0 {
+        p.root_declared.insert(owned.clone(), idx)
+    }
+    p.scopes[scope].names.push(move owned)
 }
 
 priv fn JsParser.declare_token(mut p: JsParser, source: str, tokens: [Token], scope: u64, lexical: u64, token: u64, shorthand: bool) {
-    p.declare(scope, tokens[token].text(source))
+    let name = tokens[token].text(source)
+    p.declare(scope, name)
     p.declarations.push(DeclEntry { token, scope, lexical, shorthand })
 }
 
@@ -789,9 +775,10 @@ priv fn JsParser.statement(mut p: JsParser, source: str, tokens: [Token], scope:
     }
     match word {
         "var" | "let" | "const" => {
+            let is_var = word == "var"
             let keyword = p.pos
             p.pos += 1
-            let target = if word == "var" { p.function_scope(scope) } else { scope }
+            let target = if is_var { p.function_scope(scope) } else { scope }
             p.parse_declarations(source, tokens, target, scope, false, keyword)
             if p.eat(source, tokens, ";") {
                 p.statements.push(StmtEntry { keyword, semi: p.pos - 1 })
@@ -886,6 +873,7 @@ priv fn JsParser.statement(mut p: JsParser, source: str, tokens: [Token], scope:
             }
         }
         "return" | "throw" => {
+            let is_ret = word == "return"
             p.pos += 1
             let ends = match p.peek(tokens) {
                 .None => true
@@ -894,7 +882,7 @@ priv fn JsParser.statement(mut p: JsParser, source: str, tokens: [Token], scope:
                         .Some(s) => s == ";" || s == "}"
                         .None => false
                     }
-                    (word == "return" && t.newline_before) || is_semi_or_brace
+                    (is_ret && t.newline_before) || is_semi_or_brace
                 }
             }
             if !ends {
@@ -941,9 +929,10 @@ priv fn JsParser.for_statement(mut p: JsParser, source: str, tokens: [Token], sc
     let head_word = p.word(source, tokens)
     match head_word {
         .Some(w) if w == "var" || w == "let" || w == "const" => {
+            let is_var = w == "var"
             let keyword = p.pos
             p.pos += 1
-            let target = if w == "var" { p.function_scope(head) } else { head }
+            let target = if is_var { p.function_scope(head) } else { head }
             p.parse_declarations(source, tokens, target, head, true, keyword)
         }
         _ => {
@@ -1027,7 +1016,7 @@ priv fn JsParser.binding(mut p: JsParser, source: str, tokens: [Token], target: 
     }
     match tok.kind {
         .Name => {
-            let name = tok.text(source)
+            let name = tok.text_view(source)
             if !reserved(name) {
                 p.pos += 1
                 p.declare_token(source, tokens, target, scope, p.pos - 1, false)
@@ -1036,7 +1025,7 @@ priv fn JsParser.binding(mut p: JsParser, source: str, tokens: [Token], target: 
             }
         }
         .Punct => {
-            let pt = tok.text(source)
+            let pt = tok.text_view(source)
             if pt == "[" {
                 p.pos += 1
                 while p.pos < tokens.len() && !p.at_punct(source, tokens, "]") {
@@ -1193,7 +1182,7 @@ priv fn JsParser.class_tail(mut p: JsParser, source: str, tokens: [Token], scope
                 p.pos += 2
             } else if p.word(source, tokens) is .Some(word) {
                 if !reserved(word) {
-                    p.record_ref(source, tokens, word, scope)
+                    p.record_ref(source, tokens, word.to_owned(), scope)
                 }
                 p.pos += 1
             } else {
@@ -1232,12 +1221,12 @@ priv fn JsParser.class_tail(mut p: JsParser, source: str, tokens: [Token], scope
     p.expect(source, tokens, "}")
 }
 
-priv fn JsParser.member_key(mut p: JsParser, source: str, tokens: [Token], scope: u64) -> Option<str> {
+priv fn JsParser.member_key(mut p: JsParser, source: str, tokens: [Token], scope: u64) -> Option<u64> {
     let modified = false
     while true {
         match p.peek(tokens) {
             .Some(t) if t.kind == .Name => {
-                let w = t.text(source)
+                let w = t.text_view(source)
                 if (w == "get" || w == "set" || w == "async" || w == "static") && p.key_start(source, tokens, p.pos + 1) {
                     p.pos += 1
                     modified = true
@@ -1245,7 +1234,7 @@ priv fn JsParser.member_key(mut p: JsParser, source: str, tokens: [Token], scope
                     break
                 }
             }
-            .Some(t) if t.kind == .Punct && t.text(source) == "*" => {
+            .Some(t) if t.kind == .Punct && t.text_view(source) == "*" => {
                 p.pos += 1
                 modified = true
             }
@@ -1253,15 +1242,16 @@ priv fn JsParser.member_key(mut p: JsParser, source: str, tokens: [Token], scope
         }
     }
     match p.peek(tokens) {
-        .Some(t) if t.kind == .Punct && t.text(source) == "[" => {
+        .Some(t) if t.kind == .Punct && t.text_view(source) == "[" => {
             p.pos += 1
             p.expression(source, tokens, scope, SEQUENCE)
             p.expect(source, tokens, "]")
             .None
         }
         .Some(t) if t.kind == .Name || t.kind == .Str || t.kind == .Number || t.kind == .Private => {
+            let idx = p.pos
             p.pos += 1
-            if t.kind == .Name && !modified { .Some(t.text(source)) } else { .None }
+            if t.kind == .Name && !modified { .Some(idx) } else { .None }
         }
         _ => {
             p.fail_msg(tokens, "expected a property name")
@@ -1283,8 +1273,8 @@ priv fn JsParser.object_literal(mut p: JsParser, source: str, tokens: [Token], s
                 p.expression(source, tokens, scope, ASSIGNMENT)
             } else {
                 match shorthand {
-                    .Some(name) if !reserved(name) => {
-                        p.references.push(Reference { name, scope, call: false, token: p.pos - 1, shorthand: true })
+                    .Some(tok_idx) if !reserved(tokens[tok_idx].text_view(source)) => {
+                        p.references.push(Reference { name: tokens[tok_idx].text(source), scope, call: false, token: p.pos - 1, shorthand: true })
                     }
                     _ => {
                         p.fail_msg(tokens, "expected `:` or `(` after a property name")
@@ -1307,11 +1297,11 @@ priv fn JsParser.ends_operand(p: JsParser, source: str, tokens: [Token], idx: u6
     let t = tokens[idx]
     match t.kind {
         .Name => {
-            let w = t.text(source)
+            let w = t.text_view(source)
             !reserved(w) || w == "this" || w == "super" || w == "null" || w == "true" || w == "false"
         }
         .Punct => {
-            let s = t.text(source)
+            let s = t.text_view(source)
             s == ")" || s == "]" || s == "}"
         }
         .TemplateHead | .TemplateMiddle => false
@@ -1323,7 +1313,7 @@ priv fn JsParser.expression(mut p: JsParser, source: str, tokens: [Token], scope
     let conditionals: u64 = 0
     let start = p.pos
     while p.peek(tokens) is .Some(token) {
-        let text = token.text(source)
+        let text = token.text_view(source)
         let starts_operand = match token.kind {
             .Name => text != "in" && text != "instanceof"
             .Punct | .TemplateMiddle | .TemplateTail => false
@@ -1430,7 +1420,7 @@ priv fn JsParser.expression(mut p: JsParser, source: str, tokens: [Token], scope
                 } else if (match p.punct_at(source, tokens, p.pos + 1) { .Some(s) => s == "=>", .None => false }) {
                     p.arrow(source, tokens, scope)
                 } else {
-                    p.record_ref(source, tokens, text, scope)
+                    p.record_ref(source, tokens, text.to_owned(), scope)
                     p.pos += 1
                 }
             }
@@ -1448,21 +1438,25 @@ priv fn compute_partners(source: str, tokens: [Token], check_balanced: bool) -> 
         result.push(NO_PARTNER)
     }
     let open: Vec<u64> = []
+    let open_ch: Vec<u8> = []
     for index in 0..tokens.len() {
         let tok = tokens[index]
-        if tok.kind != .Punct {
+        if tok.kind != .Punct || tok.end - tok.start != 1 {
             continue
         }
-        let text = tok.text(source)
-        if text == "(" || text == "[" || text == "{" {
+        let b = source.byte(tok.start.to_u64())
+        if b == '(' || b == '[' || b == '{' {
             open.push(index)
-        } else if text == ")" || text == "]" || text == "}" {
-            let expected = if text == ")" { "(" } else if text == "]" { "[" } else { "{" }
-            if !open.is_empty() && tokens[open[open.len() - 1]].text(source) == expected {
+            open_ch.push(b)
+        } else if b == ')' || b == ']' || b == '}' {
+            let expected: u8 = if b == ')' { '(' } else if b == ']' { '[' } else { '{' }
+            if !open.is_empty() && open_ch[open_ch.len() - 1] == expected {
                 let opener = open.pop() catch { std.NotFound { .. } => 0 }
+                let _ = open_ch.pop() catch { std.NotFound { .. } => 0 }
                 result[opener] = index.to_u32()
                 result[index] = opener.to_u32()
             } else if check_balanced {
+                let text = tok.text(source)
                 fail ParseError { offset: tok.start.to_u64(), message: "unbalanced `$text`" }
             }
         }
@@ -1481,7 +1475,7 @@ priv fn parse_with_variables(source: str, tokens: [Token], record_variables: boo
         partners: part
         pos: 0
         scopes: [Scope { parent: NO_SCOPE, function: true, names: [] }]
-        declared: Map.new()
+        root_declared: Map.new()
         references: []
         declarations: []
         statements: []
@@ -1517,7 +1511,7 @@ priv fn parse_with_variables(source: str, tokens: [Token], record_variables: boo
             has_effect_statements = true
         }
         p.statement_progressing(source, tokens, 0)
-        if prologue && tokens[start].kind == .Str && (p.pos == start + 1 || (p.pos == start + 2 && tokens[start + 1].text(source) == ";")) {
+        if prologue && tokens[start].kind == .Str && (p.pos == start + 1 || (p.pos == start + 2 && tokens[start + 1].text_view(source) == ";")) {
             p.directive_end = tokens[p.pos - 1].end.to_u64()
         } else {
             prologue = false
@@ -1580,7 +1574,7 @@ pub fn analyze(source: str, tokens: [Token]) -> Facts fails { ParseError } {
         let load_time = true
         let local = false
         while true {
-            let has = p.declared.contains(ScopeNameKey { scope: current, name: r_name.clone() })
+            let has = p.lookup_in_scope(current, r_name).is_some()
             if current == 0 {
                 local = has
                 break
@@ -1845,8 +1839,8 @@ pub fn resolve(source: str, tokens: [Token]) -> Resolution fails { ParseError } 
     }
     for di in 0..p.declarations.len() {
         let de = p.declarations[di]
-        let name = tokens[de.token].text(source)
-        let pos_in_scope = p.declared.get(ScopeNameKey { scope: de.scope, name }) ?? 0
+        let name = tokens[de.token].text_view(source)
+        let pos_in_scope = p.lookup_in_scope(de.scope, name) ?? 0
         let decl_idx = by_scope[de.scope] + pos_in_scope
         if declarations[decl_idx].token.is_none() {
             declarations[decl_idx].token = .Some(de.token)
@@ -1858,14 +1852,13 @@ pub fn resolve(source: str, tokens: [Token]) -> Resolution fails { ParseError } 
         })
     }
     for ri in 0..p.references.len() {
-        let r_name = p.references[ri].name.clone()
         let r_scope = p.references[ri].scope
         let r_token = p.references[ri].token
         let r_shorthand = p.references[ri].shorthand
         let current = r_scope
         let decl_opt: Option<u64> = .None
         while true {
-            match p.declared.lookup(ScopeNameKey { scope: current, name: r_name.clone() }) {
+            match p.lookup_in_scope(current, p.references[ri].name) {
                 .Some(pos_v) => {
                     decl_opt = .Some(by_scope[current] + pos_v)
                     break
@@ -2277,7 +2270,7 @@ pub fn TerseWriter.end_statements(mut w: TerseWriter) {
 }
 
 pub fn TerseWriter.token(mut w: TerseWriter, source: str, tok: Token) {
-    let text = tok.text(source)
+    let text = tok.text_view(source)
     w.write(tok.kind, text, text, tok.newline_before)
 }
 
@@ -2302,7 +2295,7 @@ pub fn closes_control_head(source: str, tokens: [Token], part: [u32], close: u64
     if prev.kind != .Name {
         return false
     }
-    let w = prev.text(source)
+    let w = prev.text_view(source)
     w == "if" || w == "for" || w == "while" || w == "with"
 }
 
@@ -2317,15 +2310,15 @@ pub fn redundant_semicolons(source: str, tokens: [Token], part: [u32]) -> Vec<bo
     }
     for i in 1..(n - 1) {
         let tok = tokens[i]
-        if tok.kind != .Punct || tok.text(source) != ";" {
+        if tok.kind != .Punct || tok.text_view(source) != ";" {
             continue
         }
         let nxt = tokens[i + 1]
-        if nxt.kind != .Punct || nxt.text(source) != "}" {
+        if nxt.kind != .Punct || nxt.text_view(source) != "}" {
             continue
         }
         let prev = tokens[i - 1]
-        let prev_text = prev.text(source)
+        let prev_text = prev.text_view(source)
         let body = match prev.kind {
             .Name => prev_text == "else" || prev_text == "do"
             .Punct => prev_text == ":" || (prev_text == ")" && closes_control_head(source, tokens, part, i - 1))

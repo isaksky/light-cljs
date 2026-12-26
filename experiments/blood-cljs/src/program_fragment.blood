@@ -328,34 +328,64 @@ priv fn remap_expr_kind(mut kind: light_cljs.ir.ExprKind, ids: [light_cljs.ir.Ex
             let prev = std.mem.replace(mut kind, .Nil)
             let .DefType { record, global, methods, layout } = prev else { return }
             remap_dispatch_methods(ids, mut methods)
-            let lv = layout.view()
-            let new_fields: Vec<str> = Vec.with_capacity(lv.fields.len())
-            for fi in 0..lv.fields.len() { new_fields.push(lv.fields[fi].clone()) }
-            let new_layout = light_cljs.ir.TypeLayout {
-                constructor: lv.constructor
-                body: remap_opt(ids, lv.body)
-                masks: remap_opt(ids, lv.masks)
-                map_constructor: lv.map_constructor
-                fields: move new_fields
-                mutable: lv.mutable
-            }
+            let lv = std.Box.take(mut layout)
+            lv.body = remap_opt(ids, lv.body)
+            lv.masks = remap_opt(ids, lv.masks)
             kind = .DefType {
                 record
                 global
                 methods: move methods
-                layout: std.Box.new(move new_layout)
+                layout: std.Box.new(move lv)
             }
         }
     }
 }
 
 /// Remove unreachable expressions from `prog.exprs` and remap every `ExprId`
-/// reference (`src/program_fragment.rs::compact_expressions_with_slots`).
+/// reference (`src/program_fragment.rs::compact_expressions`).
 /// Returns `.Some(origins)` where `origins[new] = old`, or `.None` if every
 /// expression is already live.
 pub fn compact_expressions(mut prog: light_cljs.ir.Program) -> Option<Vec<u64>> {
+    compact_expressions_core(mut prog)
+}
+
+priv fn remap_program_side_tables(mut prog: light_cljs.ir.Program, ids: [light_cljs.ir.ExprId]) {
+    prog.root = remap_id(ids, prog.root)
+    for g in mut prog.globals {
+        g.metadata = remap_opt(ids, g.metadata)
+    }
+    let old_ns = std.mem.replace(mut prog.namespace_entries, Map.new())
+    let new_ns: Map<light_cljs.ir.ExprId, str> = Map.new()
+    let old_ns_keys = old_ns.keys_view()
+    for ki in 0..old_ns_keys.len() {
+        let k = old_ns_keys[ki]
+        if old_ns.get_cloned(k) is .Some(v) {
+            new_ns.insert(remap_id(ids, k), move v)
+        }
+    }
+    prog.namespace_entries = move new_ns
+
+    let old_mf = std.mem.replace(mut prog.macro_functions, Set.new())
+    let new_mf: Set<light_cljs.ir.ExprId> = Set.new()
+    let old_mf_items = old_mf.items_view()
+    for mi in 0..old_mf_items.len() {
+        let _ = new_mf.insert(remap_id(ids, old_mf_items[mi]))
+    }
+    prog.macro_functions = move new_mf
+
+    for lt in mut prog.lazy_targets {
+        lt = light_cljs.ir.LazyTarget {
+            site: remap_id(ids, lt.site)
+            ns_index: lt.ns_index
+            global: lt.global
+        }
+    }
+}
+
+priv fn compact_expressions_core(mut prog: light_cljs.ir.Program) -> Option<Vec<u64>> {
     let total = prog.exprs.len()
-    let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
+    let pending: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(if total > 64 { total / 8 } else { 16 })
+    pending.push(prog.root)
     for gi in 0..prog.globals.len() {
         if prog.globals[gi].metadata is .Some(mid) {
             pending.push(mid)
@@ -383,7 +413,7 @@ pub fn compact_expressions(mut prog: light_cljs.ir.Program) -> Option<Vec<u64>> 
         }
     }
 
-    let origins: Vec<u64> = []
+    let origins: Vec<u64> = Vec.with_capacity(total)
     for i in 0..total {
         if live[i] { origins.push(i) }
     }
@@ -406,38 +436,7 @@ pub fn compact_expressions(mut prog: light_cljs.ir.Program) -> Option<Vec<u64>> 
         compacted.push(move expr)
     }
     prog.exprs = move compacted
-
-    prog.root = remap_id(ids.view_of(), prog.root)
-    for g in mut prog.globals {
-        g.metadata = remap_opt(ids.view_of(), g.metadata)
-    }
-    let old_ns = std.mem.replace(mut prog.namespace_entries, Map.new())
-    let new_ns: Map<light_cljs.ir.ExprId, str> = Map.new()
-    let old_ns_keys = old_ns.keys_view()
-    for ki in 0..old_ns_keys.len() {
-        let k = old_ns_keys[ki]
-        if old_ns.get_cloned(k) is .Some(v) {
-            new_ns.insert(remap_id(ids.view_of(), k), move v)
-        }
-    }
-    prog.namespace_entries = move new_ns
-
-    let old_mf = std.mem.replace(mut prog.macro_functions, Set.new())
-    let new_mf: Set<light_cljs.ir.ExprId> = Set.new()
-    let old_mf_items = old_mf.items_view()
-    for mi in 0..old_mf_items.len() {
-        let _ = new_mf.insert(remap_id(ids.view_of(), old_mf_items[mi]))
-    }
-    prog.macro_functions = move new_mf
-
-    for lt in mut prog.lazy_targets {
-        lt = light_cljs.ir.LazyTarget {
-            site: remap_id(ids.view_of(), lt.site)
-            ns_index: lt.ns_index
-            global: lt.global
-        }
-    }
-
+    remap_program_side_tables(mut prog, ids.view_of())
     .Some(origins)
 }
 

@@ -2212,16 +2212,6 @@ pub fn analyze_entry_with_backend(
 }
 
 priv fn build_top_level_file_desc(f: NamespaceSource) -> light_cljs.parallel_top_level.TopLevelFileDesc {
-    let ch_view: Option<light_cljs.parallel_top_level.TopLevelHalfView> = match f.compile_half {
-        .Some(ch) => .Some(light_cljs.parallel_top_level.TopLevelHalfView {
-            source: ch.source.clone()
-            syntax: light_cljs.parser.SyntaxTree {
-                nodes: clone_parser_nodes(ch.syntax.nodes.view_of())
-                roots: clone_node_ids(ch.syntax.roots.view_of())
-            }
-        })
-        .None => .None
-    }
     let aliases: Vec<light_cljs.analyzer.AliasPair> = Vec.with_capacity(f.aliases.len())
     for ai in 0..f.aliases.len() {
         aliases.push(light_cljs.analyzer.AliasPair {
@@ -2255,19 +2245,29 @@ priv fn build_top_level_file_desc(f: NamespaceSource) -> light_cljs.parallel_top
             })
         }
     }
-    light_cljs.parallel_top_level.TopLevelFileDesc {
-        name: f.name.clone()
-        source: f.source.clone()
-        syntax: light_cljs.parser.SyntaxTree {
-            nodes: clone_parser_nodes(f.syntax.nodes.view_of())
-            roots: clone_node_ids(f.syntax.roots.view_of())
-        }
-        compile_half: move ch_view
-        aliases: move aliases
-        r#requires: clone_strs(f.reqs.view_of())
-        namespace_imports: move ns_imps
-        refers: move refers
-        runtime_refers: move rt_refers
+    match f.compile_half {
+        .Some(ch) => light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax_two_half(
+            f.name,
+            f.source,
+            f.syntax,
+            ch.source,
+            ch.syntax,
+            move aliases,
+            clone_strs(f.reqs.view_of()),
+            move ns_imps,
+            move refers,
+            move rt_refers
+        )
+        .None => light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax(
+            f.name,
+            f.source,
+            f.syntax,
+            move aliases,
+            clone_strs(f.reqs.view_of()),
+            move ns_imps,
+            move refers,
+            move rt_refers
+        )
     }
 }
 
@@ -3131,7 +3131,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                 pt.note_published(index, cur_name, mutated_foreign)
                 session.note_top_level_published(cur_name, pub_units)
                 let pending_unsubmitted = na.pending_len() - deferred_submitted_up_to
-                if pending_unsubmitted >= 1 && pt.in_flight < worker_n * 2 && index + 1 < ld.ordered.len() {
+                if pending_unsubmitted >= 1 && index + 1 < ld.ordered.len() {
                     let eng_ready = max_eng > 0
                         && !cached_eng.is_none()
                         && cached_eng_epoch == pt.foreign_mutation_epoch

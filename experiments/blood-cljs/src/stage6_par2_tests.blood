@@ -7,17 +7,16 @@ priv fn mk_desc(name: str, src: str, move reqs: Vec<str>, move aliases: Vec<ligh
             light_cljs.parser.SyntaxTree { nodes: [], roots: [] }
         }
     }
-    light_cljs.parallel_top_level.TopLevelFileDesc {
-        name: name.clone()
-        source: src.clone()
-        syntax: move tree
-        compile_half: .None
-        aliases: move aliases
-        r#requires: move reqs
-        namespace_imports: []
-        refers: []
-        runtime_refers: []
-    }
+    light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax(
+        name,
+        src,
+        tree,
+        move aliases,
+        move reqs,
+        [],
+        [],
+        []
+    )
 }
 
 test "stage6_par2 classify_top_level distinguishes Plain, Engine, and CoordinatorOnly" {
