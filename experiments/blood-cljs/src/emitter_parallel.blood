@@ -238,6 +238,10 @@ priv fn emit_js_mode_inner(
     } else {
         (e1, p1)
     }
+    let inlined = inline_lazy_literals(
+        e.constants.lazy_literals.view_of(), e.constants.lazy_reads,
+        mut e.constants.declarations, mut e.constant_marks, mut e.constant_record_kit_sites
+    )
     if slice && (!e.record_kit_sites.is_empty() || !e.constant_record_kit_sites.is_empty()) {
         let rk = e.runtime.record_kits(manifest)
         if rk.any() { e.splice_record_kits(prog, manifest, app, rk) }
@@ -517,10 +521,10 @@ priv fn emit_js_mode_inner(
     for i in 0..e.constants.is_lazy.len() { if e.constants.is_lazy[i] { lazy_cnt += 1 } }
     let pool = if e.has_constants {
         light_cljs.runtime_slice.ConstantPool {
-            entries: e.constants.is_lazy.len()
-            composites: e.constants.composites
+            entries: e.constants.is_lazy.len() - inlined
+            composites: e.constants.composites - inlined
             functions: e.constants.functions
-            lazy: lazy_cnt
+            lazy: lazy_cnt - inlined
             bytes: e.constants.declarations.len()
         }
     } else {
@@ -1100,6 +1104,7 @@ priv struct SliceOutput {
     operands_declared: u64
     record_kit_sites: Vec<RecordKitSite>
     constants: Vec<LocalConstant>
+    lazy_reads: Map<u64, u64>
     has_raw_js: bool
     needs_runtime: bool
     needs_host: bool
@@ -1206,6 +1211,7 @@ priv fn emit_one_parallel_slice(
         operands_declared: ops_decl
         record_kit_sites: move e.record_kit_sites
         constants: move e.constants.entries
+        lazy_reads: move e.constants.lazy_reads
         has_raw_js: e.has_raw_js
         needs_runtime: e.needs_runtime
         needs_host: e.needs_host
@@ -1250,6 +1256,7 @@ priv fn run_parallel_stage1_with_slots(
 }
 
 priv struct MergedConstants {
+    inlined: u64
     canon_lazy: Vec<bool>
     canon_composites: u64
     canon_functions: u64
@@ -1260,6 +1267,7 @@ priv struct MergedConstants {
 }
 
 priv struct ConstantHead {
+    inlined: u64
     canon_numbers: Map<ConstantKey, u64>
     canon_lazy: Vec<bool>
     canon_composites: u64
@@ -1271,14 +1279,87 @@ priv struct ConstantHead {
     remaps: Vec<Vec<u64>>
 }
 
+// Each lazy parent runs once. A child whose only read is inside that parent
+// needs neither its own cache nor a function. Work on compiler-generated
+// composite initializers only, after the slices agree on constant identities.
+priv fn inline_lazy_literals(
+    literals: [LazyLiteral]
+    reads: Map<u64, u64>
+    mut declarations: std.bytes.Bytes
+    mut marks: Vec<light_cljs.source_map.Mark>
+    mut sites: Vec<RecordKitSite>
+) -> u64 {
+    if literals.len() < 2 { return 0 }
+    let source = bytes_to_str_owned(std.mem.replace(mut declarations, std.bytes.Bytes.new()))
+    let leaves: Map<u64, LazyLiteral> = Map.new()
+    let edits: Vec<(u64, u64, Option<LazyLiteral>)> = []
+    let skip: [light_cljs.terse.ByteRange; 0] = []
+    for parent in literals {
+        // Exclude the trailing semicolon and newline. Scan identifiers so
+        // strings containing text such as "k123()" remain untouched.
+        let value: view str = source[parent.value..parent.end - 2]
+        let leaf = true
+        // Cap the extra source per function so a large literal can't turn
+        // into one enormous function that the JS engine must parse at once.
+        let budget: u64 = 8 * 1024
+        for name in light_cljs.terse.scanned_names(value, skip) {
+            if !name.word.starts_with("k") || name.end + 2 > value.len()
+                || value.byte(name.end) != '(' || value.byte(name.end + 1) != ')' { continue }
+            let .Some(id) = constant_entry(name.word) else { continue }
+            leaf = false
+            let .Some(child) = leaves.lookup(id) else { continue }
+            let len = child.end - 2 - child.value
+            if len > budget { continue }
+            budget -= len
+            edits.push((child.start, child.end, .None))
+            edits.push((parent.value + name.start, parent.value + name.end + 2, .Some(child)))
+        }
+        // Only fold leaves, so replacements never overlap.
+        if leaf && reads.lookup(parent.number) == .Some(1) {
+            leaves.insert(parent.number, parent)
+        }
+    }
+    edits.sort_by({ a, b => ft_cmp_u64(a.0, b.0) })
+    let track = !marks.is_empty() || !sites.is_empty()
+    let anchors: Vec<light_cljs.terse.Anchor> = []
+    let bytes: [u8] = source
+    declarations.reserve(bytes.len())
+    let at: u64 = 0
+    for edit in edits {
+        declarations.push_bytes(bytes[at..edit.0])
+        if edit.2 is .Some(child) {
+            if track {
+                anchors.push(light_cljs.terse.Anchor { old_off: child.value, new_off: declarations.len() })
+            }
+            declarations.push_bytes(bytes[child.value..child.end - 2])
+        }
+        at = edit.1
+        if track { anchors.push(light_cljs.terse.Anchor { old_off: at, new_off: declarations.len() }) }
+    }
+    declarations.push_bytes(bytes[at..bytes.len()])
+    // Input offsets for moved values can be out of order.
+    anchors.sort_by({ a, b => ft_cmp_u64(a.old_off, b.old_off) })
+    for mark in mut marks {
+        mark.output = light_cljs.terse.renamed_offset(anchors.view_of(), mark.output)
+    }
+    for site in mut sites {
+        site.range.start = light_cljs.terse.renamed_offset(anchors.view_of(), site.range.start)
+        site.range.end = light_cljs.terse.renamed_offset(anchors.view_of(), site.range.end)
+    }
+    edits.len() / 2
+}
+
 priv fn merge_parallel_constants_head(
     mut outs: Vec<SliceOutput>
     slice: bool
     mapped: bool
+    app: Application
 ) -> ConstantHead {
     let canon_numbers: Map<ConstantKey, u64> = Map.new()
     let call_changes: Map<u64, Vec<(u64, bool)>> = Map.new()
     let canon_lazy: Vec<bool> = []
+    let lazy_reads: Map<u64, u64> = Map.new()
+    let lazy_literals: Vec<LazyLiteral> = []
     let canon_composites: u64 = 0
     let canon_functions: u64 = 0
     let canon_decls = std.bytes.Bytes.new()
@@ -1295,6 +1376,8 @@ priv fn merge_parallel_constants_head(
                 let dkey = remap_constant_key(entries[lid].key, remap.view_of())
                 match canon_numbers.lookup(dkey) {
                     .Some(cid) => {
+                        // Keep a cache whenever different slices share a value.
+                        if canon_lazy[cid] { lazy_reads.insert(cid, 2) }
                         if canon_lazy[cid] != entries[lid].is_lazy {
                             changed.push((lid, canon_lazy[cid]))
                         }
@@ -1336,20 +1419,8 @@ priv fn merge_parallel_constants_head(
                     }
                     entries[lid].value = move rw
                 }
-                let start_decl = canon_decls.len()
-                if entries[lid].is_lazy {
-                    canon_decls.push_str("  let c")
-                    canon_decls.push_u64(cid)
-                    canon_decls.push_str("; const k")
-                    canon_decls.push_u64(cid)
-                    canon_decls.push_str(" = () => c")
-                    canon_decls.push_u64(cid)
-                    canon_decls.push_str(" ??= ")
-                } else {
-                    canon_decls.push_str("  const k")
-                    canon_decls.push_u64(cid)
-                    canon_decls.push_str(" = ")
-                }
+                let start = canon_decls.len()
+                constant_prefix(mut canon_decls, app, cid, entries[lid].is_lazy)
                 let at = canon_decls.len()
                 if outs[sidx].has_marks {
                     let emarks = std.mem.replace(mut entries[lid].marks, [])
@@ -1359,9 +1430,12 @@ priv fn merge_parallel_constants_head(
                     let hs = entries[lid].record_kit_sites[rki]
                     canon_rk.push(RecordKitSite { range: ByteRange { start: hs.range.start + at, end: hs.range.end + at }, expr: hs.expr, prefix: hs.prefix, sole: hs.sole })
                 }
-                let _ = start_decl
                 canon_decls.push_str(entries[lid].value)
                 canon_decls.push_str(";\n")
+                if app.terse && entries[lid].is_lazy && entries[lid].key is .Composite { .. } {
+                    lazy_reads.insert(cid, outs[sidx].lazy_reads.lookup(lid) ?? 0)
+                    lazy_literals.push(LazyLiteral { number: cid, start, value: at, end: canon_decls.len() })
+                }
             }
             if !changed.is_empty() { call_changes.insert(sidx, move changed) }
             remaps.push(move remap)
@@ -1369,7 +1443,11 @@ priv fn merge_parallel_constants_head(
     } else {
         for _ in 0..outs.len() { remaps.push([]) }
     }
+    let inlined = inline_lazy_literals(
+        lazy_literals.view_of(), lazy_reads, mut canon_decls, mut canon_marks.list, mut canon_rk
+    )
     ConstantHead {
+        inlined
         canon_numbers
         canon_lazy
         canon_composites
@@ -1437,7 +1515,7 @@ priv fn merge_parallel_constants(
     mapped: bool
     slots: light_cljs.scheduler.Slots
 ) -> MergedConstants needs { std.tasks.Tasks } {
-    let head = merge_parallel_constants_head(mut outs, slice, mapped)
+    let head = merge_parallel_constants_head(mut outs, slice, mapped, app)
     let any_rk = !head.canon_rk.is_empty() || for i in 0..outs.len() { if !outs[i].record_kit_sites.is_empty() { break true } } else { false }
     if slice && any_rk {
         let kits = record_kit_parts(merged_rt.record_kits(manifest), app.has_inference, app.inference)
@@ -1500,6 +1578,7 @@ priv fn merge_parallel_constants(
         }
     }
     MergedConstants {
+        inlined: head.inlined
         canon_lazy: move head.canon_lazy
         canon_composites: head.canon_composites
         canon_functions: head.canon_functions
@@ -4047,7 +4126,7 @@ priv fn terse_program_slices_with_slots(
         })
         global_names = ft_constrained_short_names_stats(
             non_top_stats
-            { nm: str => excluded.contains(nm) || (use_nested && (rt.keeps_name(nm) || rt.is_global(nm))) }
+            { nm: str => light_cljs.terse.exclude_slice_global(rt, excluded, use_nested, nm) }
             avoid
         )
         let top_avoided: Set<str> = Set.new()
@@ -4069,7 +4148,7 @@ priv fn terse_program_slices_with_slots(
             order.view_of()
             top_avoided
             mut cands
-            { nm: str => excluded.contains(nm) || (use_nested && (rt.keeps_name(nm) || rt.is_global(nm))) }
+            { nm: str => light_cljs.terse.exclude_slice_global(rt, excluded, use_nested, nm) }
             { idx => match avoid.get_view(top_words[idx]) { .Some(st) => st.len() > 0, .None => false } }
             { idx, nm => match avoid.get_view(top_words[idx]) { .Some(st) => st.contains(nm), .None => false } }
             { idx => top_stats[idx] }
@@ -4080,7 +4159,7 @@ priv fn terse_program_slices_with_slots(
     } else {
         global_names = ft_constrained_short_names_stats(
             gstats
-            { nm: str => excluded.contains(nm) || (use_nested && (rt.keeps_name(nm) || rt.is_global(nm))) }
+            { nm: str => light_cljs.terse.exclude_slice_global(rt, excluded, use_nested, nm) }
             avoid
         )
     }
@@ -4542,10 +4621,10 @@ priv fn make_constant_pool(mc: MergedConstants) -> light_cljs.runtime_slice.Cons
     let lazy_cnt: u64 = 0
     for i in 0..mc.canon_lazy.len() { if mc.canon_lazy[i] { lazy_cnt += 1 } }
     light_cljs.runtime_slice.ConstantPool {
-        entries: mc.canon_lazy.len()
-        composites: mc.canon_composites
+        entries: mc.canon_lazy.len() - mc.inlined
+        composites: mc.canon_composites - mc.inlined
         functions: mc.canon_functions
-        lazy: lazy_cnt
+        lazy: lazy_cnt - mc.inlined
         bytes: mc.canon_decls.len()
     }
 }

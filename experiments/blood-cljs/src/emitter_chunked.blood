@@ -1221,7 +1221,7 @@ pub fn emit_chunked_in_slots(
         chunks_rt = move crt2
     }
     let (remaps, _, core_cells, targets, chunks_lazy, has_raw_js, needs_runtime, canon_constants, canon_decls) =
-        merge_chunk_task_meta(task_outs.view_of(), count0, slice)
+        merge_chunk_task_meta(task_outs.view_of(), slice, app)
     let (bodies2, max_ops2) = rewrite_chunk_bodies_with_slots(mut task_outs, remaps.view_of(), count0, slice, slots)
     let files_prep = finish_chunk_plan_and_write(
         prog, manifest, tr, app, plan_in, loaded.view_of(), shared, count0, slice, reg_ns,
@@ -1289,8 +1289,8 @@ pub fn emit_chunked_in_slots(
 
 priv fn merge_chunk_task_meta(
     task_outs: [ChunkTaskOut]
-    count0: u64
     slice: bool
+    app: Application
 ) -> (
     Vec<(Vec<u64>, Vec<(u64, bool)>)>,
     u64,
@@ -1302,7 +1302,6 @@ priv fn merge_chunk_task_meta(
     Vec<ChunkConstantMeta>,
     std.bytes.Bytes
 ) {
-    let _ = count0
     let core_cells: Vec<(str, light_cljs.runtime_slice.RuntimeName)> = []
     let targets: Vec<(light_cljs.chunks.ChunkId, str)> = []
     let chunks_lazy = false
@@ -1390,19 +1389,7 @@ priv fn merge_chunk_task_meta(
                     ent.value.clone()
                 }
                 let start = canon_decls.len()
-                if ent.is_lazy {
-                    canon_decls.push_str("  let c")
-                    canon_decls.push_u64(cid)
-                    canon_decls.push_str("; const k")
-                    canon_decls.push_u64(cid)
-                    canon_decls.push_str(" = () => c")
-                    canon_decls.push_u64(cid)
-                    canon_decls.push_str(" ??= ")
-                } else {
-                    canon_decls.push_str("  const k")
-                    canon_decls.push_u64(cid)
-                    canon_decls.push_str(" = ")
-                }
+                constant_prefix(mut canon_decls, app, cid, ent.is_lazy)
                 canon_decls.push_str(val)
                 canon_decls.push_str(";\n")
                 canon_constants[cid].decl_start = start

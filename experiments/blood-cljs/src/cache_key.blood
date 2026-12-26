@@ -1047,6 +1047,8 @@ priv fn emission_fields(mut fp: FastFp, opts: EmissionOptions) requires !fp.h.is
     fp.flag(app.no_inlining)
     fp.flag(app.no_folding)
     fp.flag(app.pseudo_names)
+    // Invalidate older minified bundles without discarding namespace analysis.
+    if app.optimize.is_advanced() && !app.pseudo_names { fp.text("terse-v2") }
     fp.optional_text(app.runtime_key)
     fp.number(match opts.layout {
         .Script => 0

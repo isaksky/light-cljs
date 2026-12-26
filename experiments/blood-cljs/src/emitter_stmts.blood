@@ -204,7 +204,19 @@ priv fn Emitter.emit_expr(
         }
         .Try { body, catches, finally_expr } => e.emit_try(prog, manifest, app, shared, fns, body, catches.view_of(), finally_expr, context)
         .Case { strict, keyword_tests, test_expr, branches, default_branch } => e.emit_case(prog, manifest, app, shared, fns, strict, keyword_tests, test_expr, branches.view_of(), default_branch, context)
-        .If { test_expr, yes, no } => e.emit_if(prog, manifest, app, shared, fns, test_expr, yes, no, context)
+        .If { test_expr, yes, no } => {
+            // Share a single return when neither branch needs statements or
+            // lifted operands. Preserve the switch lowering for membership.
+            if app.terse && context == .Return
+                && value_branch(prog.exprs[yes.index].kind)
+                && value_branch(prog.exprs[no.index].kind)
+                && e.membership(prog, app, test_expr).is_none()
+                && (e.scope_flags(prog, shared, id) & (SCOPE_READ | SCOPE_STATEMENT)) == 0 {
+                e.emit_value_stmt(prog, manifest, app, shared, fns, id, context)
+            } else {
+                e.emit_if(prog, manifest, app, shared, fns, test_expr, yes, no, context)
+            }
+        }
         .Do(exprs) => {
             if exprs.is_empty() && context == .Return {
                 e.indentation()
@@ -743,6 +755,15 @@ priv fn Emitter.emit_case(
     e.indent -= 1
     e.indentation()
     e.output.push_str("}\n")
+}
+
+priv fn value_branch(kind: light_cljs.ir.ExprKind) -> bool {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .Local(_) | .Global(_) | .CoreFn(_) | .Call { .. } | .Property { .. }
+        | .MethodCall { .. } | .Construct { .. } | .Vector(_) | .Map(_) | .Set(_) => true
+        _ => false
+    }
 }
 
 @inline(never)
