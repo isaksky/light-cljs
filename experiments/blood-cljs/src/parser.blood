@@ -184,20 +184,24 @@ pub struct LineIndex {
     length: u64
 }
 
+@overflow(wrap)
 pub fn LineIndex.new(source: str) -> LineIndex {
     let bytes: [u8] = source
-    let starts: Vec<u64> = [0]
-    let i: u64 = 0
     let n = bytes.len()
+    let starts: Vec<u64> = Vec.with_capacity(n / 32 + 4)
+    starts.push(0)
+    let i: u64 = 0
     while i < n {
-        let ch = bytes[i]
-        i += 1
+        let pos = std.bytes.find_byte2(bytes, i, n, '\r', '\n')
+        if pos >= n {
+            break
+        }
+        let ch = bytes[pos]
+        i = pos + 1
         if ch == '\r' && i < n && (bytes[i] == '\n' || bytes[i] == 0x0c) {
             i += 1
         }
-        if ch == '\r' || ch == '\n' {
-            starts.push(i)
-        }
+        starts.push(i)
     }
     LineIndex { starts, length: n }
 }
@@ -236,6 +240,19 @@ pub struct Parser {
 
 pub fn Parser.new() -> Parser {
     Parser.with_nesting_limit(128)
+}
+
+pub fn Parser.with_capacity(cap: u64) -> Parser {
+    Parser {
+        lexer: light_cljs.tokenizer.Tokenizer.new()
+        nodes: Vec.with_capacity(cap)
+        nesting_limit: 128
+        in_anonymous_fn: false
+        suppressed_conditionals: 0
+        finished: false
+        retain_discards: false
+        discarded: []
+    }
 }
 
 pub fn Parser.with_nesting_limit(limit: u64) -> Parser {
@@ -898,9 +915,10 @@ priv fn read_conditional_branches(
     fail eof_error(bytes.len(), .ClosingDelimiter, .None)
 }
 
+@overflow(wrap)
 pub fn parse_bytes(bytes: [u8]) -> SyntaxTree fails { ParseError } {
-    let parser = Parser.new()
-    let roots: Vec<NodeId> = []
+    let parser = Parser.with_capacity(bytes.len() / 6 + 8)
+    let roots: Vec<NodeId> = Vec.with_capacity(bytes.len() / 128 + 4)
     while parser.read_form(bytes)? is .Some(form) {
         roots.push(form)
     }

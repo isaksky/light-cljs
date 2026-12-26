@@ -1,9 +1,513 @@
 namespace light_cljs.program_fragment
 
+@cold
+@overflow(wrap)
+priv fn push_children_fast_rare(kind: light_cljs.ir.ExprKind, mut out: Vec<light_cljs.ir.ExprId>) {
+    match kind {
+        .ReaderLiteral { items, .. }
+        | .LiteralMap(items)
+        | .LiteralSet(items)
+        | .JsTemplate { args: items, .. }
+        | .Recur { args: items, .. } => {
+            for i in 0..items.len() { out.push(items[i]) }
+        }
+        .JsDelete { receiver: a, key: b }
+        | .ProtocolPredicate { protocol: a, value: b, .. } => {
+            out.push(a)
+            out.push(b)
+        }
+        .JsIndex { receiver, indices } => {
+            out.push(receiver)
+            for i in 0..indices.len() { out.push(indices[i]) }
+        }
+        .ExtendType { target, methods, .. } => {
+            out.push(target)
+            for i in 0..methods.len() { out.push(methods[i].method.body) }
+        }
+        .Reify { metadata, methods, .. } => {
+            if metadata is .Some(m) { out.push(m) }
+            for i in 0..methods.len() { out.push(methods[i].method.body) }
+        }
+        .DefType { layout, methods, .. } => {
+            let lv = layout.view()
+            if lv.body is .Some(b) { out.push(b) }
+            if lv.masks is .Some(m) { out.push(m) }
+            for i in 0..methods.len() { out.push(methods[i].method.body) }
+        }
+        .Assert { test_expr, message, .. } => {
+            out.push(test_expr)
+            if message is .Some(m) { out.push(m) }
+        }
+        .Binding { bindings, body } => {
+            for i in 0..bindings.len() {
+                out.push(bindings[i].first)
+                out.push(bindings[i].second)
+            }
+            out.push(body)
+        }
+        .Try { body, catches, finally_expr } => {
+            out.push(body)
+            for i in 0..catches.len() {
+                if catches[i].class is .Some(c) { out.push(c) }
+                out.push(catches[i].body)
+            }
+            if finally_expr is .Some(f) { out.push(f) }
+        }
+        .Case { test_expr, branches, default_branch, .. } => {
+            out.push(test_expr)
+            for i in 0..branches.len() {
+                out.push(branches[i].first)
+                out.push(branches[i].second)
+            }
+            if default_branch is .Some(d) { out.push(d) }
+        }
+        _ => ()
+    }
+}
+
+/// Fast-path replacement for `ir.push_children` with cold rare-variant split.
+@inline
+@overflow(wrap)
+pub fn push_children_fast(kind: light_cljs.ir.ExprKind, mut out: Vec<light_cljs.ir.ExprId>) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+        | .LoadableType | .DefProtocol { .. } => ()
+        .Loadable { class: v, .. }
+        | .DefinitionTest { value: v, .. }
+        | .NamespaceView { value: v, .. }
+        | .ThisAs { body: v, .. }
+        | .QualifiedMethod { class: v, .. }
+        | .Property { receiver: v, .. }
+        | .CopyArguments(v)
+        | .WithOutStr(v)
+        | .Exists(v)
+        | .BindingExists(v)
+        | .BooleanHint(v)
+        | .Throw(v)
+        | .Await(v) => out.push(v)
+        .List(items) | .Vector(items) | .Map(items) | .Set(items) | .Do(items) => {
+            out.reserve(items.len())
+            for i in 0..items.len() { out.push(items[i]) }
+        }
+        .WithMeta { value: a, metadata: b }
+        | .SetGlobal { target: a, value: b }
+        | .InstanceOf { class: a, value: b } => {
+            out.push(a)
+            out.push(b)
+        }
+        .Var { value, metadata, .. } => {
+            out.push(value)
+            if metadata is .Some(m) { out.push(m) }
+        }
+        .MethodCall { receiver, args, .. }
+        | .Construct { callee: receiver, args }
+        | .Call { callee: receiver, args } => {
+            out.reserve(args.len() + 1)
+            out.push(receiver)
+            for i in 0..args.len() { out.push(args[i]) }
+        }
+        .If { test_expr, yes, no } => {
+            out.push(test_expr)
+            out.push(yes)
+            out.push(no)
+        }
+        .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+            out.reserve(bindings.len() + 1)
+            for i in 0..bindings.len() { out.push(bindings[i].init) }
+            out.push(body)
+        }
+        .Fn { methods, .. } => {
+            for i in 0..methods.len() { out.push(methods[i].body) }
+        }
+        .Def { init, test_expr, .. } => {
+            if init is .Some(i) { out.push(i) }
+            if test_expr is .Some(t) { out.push(t) }
+        }
+        _ => push_children_fast_rare(kind, mut out)
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn push_children_bitset_rare(
+    kind: light_cljs.ir.ExprKind,
+    mut seen: light_cljs.bitset.BitSet,
+    mut out: Vec<light_cljs.ir.ExprId>
+) {
+    match kind {
+        .ReaderLiteral { items, .. }
+        | .LiteralMap(items)
+        | .LiteralSet(items)
+        | .JsTemplate { args: items, .. }
+        | .Recur { args: items, .. } => {
+            for i in 0..items.len() {
+                let c = items[i]
+                if !seen.set(c.index) { out.push(c) }
+            }
+        }
+        .JsDelete { receiver: a, key: b }
+        | .ProtocolPredicate { protocol: a, value: b, .. } => {
+            if !seen.set(a.index) { out.push(a) }
+            if !seen.set(b.index) { out.push(b) }
+        }
+        .JsIndex { receiver, indices } => {
+            if !seen.set(receiver.index) { out.push(receiver) }
+            for i in 0..indices.len() {
+                let c = indices[i]
+                if !seen.set(c.index) { out.push(c) }
+            }
+        }
+        .ExtendType { target, methods, .. } => {
+            if !seen.set(target.index) { out.push(target) }
+            for i in 0..methods.len() {
+                let c = methods[i].method.body
+                if !seen.set(c.index) { out.push(c) }
+            }
+        }
+        .Reify { metadata, methods, .. } => {
+            if metadata is .Some(m) {
+                if !seen.set(m.index) { out.push(m) }
+            }
+            for i in 0..methods.len() {
+                let c = methods[i].method.body
+                if !seen.set(c.index) { out.push(c) }
+            }
+        }
+        .DefType { layout, methods, .. } => {
+            let lv = layout.view()
+            if lv.body is .Some(b) {
+                if !seen.set(b.index) { out.push(b) }
+            }
+            if lv.masks is .Some(m) {
+                if !seen.set(m.index) { out.push(m) }
+            }
+            for i in 0..methods.len() {
+                let c = methods[i].method.body
+                if !seen.set(c.index) { out.push(c) }
+            }
+        }
+        .Assert { test_expr, message, .. } => {
+            if !seen.set(test_expr.index) { out.push(test_expr) }
+            if message is .Some(m) {
+                if !seen.set(m.index) { out.push(m) }
+            }
+        }
+        .Binding { bindings, body } => {
+            for i in 0..bindings.len() {
+                let c0 = bindings[i].first
+                let c1 = bindings[i].second
+                if !seen.set(c0.index) { out.push(c0) }
+                if !seen.set(c1.index) { out.push(c1) }
+            }
+            if !seen.set(body.index) { out.push(body) }
+        }
+        .Try { body, catches, finally_expr } => {
+            if !seen.set(body.index) { out.push(body) }
+            for i in 0..catches.len() {
+                if catches[i].class is .Some(c) {
+                    if !seen.set(c.index) { out.push(c) }
+                }
+                let cb = catches[i].body
+                if !seen.set(cb.index) { out.push(cb) }
+            }
+            if finally_expr is .Some(f) {
+                if !seen.set(f.index) { out.push(f) }
+            }
+        }
+        .Case { test_expr, branches, default_branch, .. } => {
+            if !seen.set(test_expr.index) { out.push(test_expr) }
+            for i in 0..branches.len() {
+                let c0 = branches[i].first
+                let c1 = branches[i].second
+                if !seen.set(c0.index) { out.push(c0) }
+                if !seen.set(c1.index) { out.push(c1) }
+            }
+            if default_branch is .Some(d) {
+                if !seen.set(d.index) { out.push(d) }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Push child `ExprId`s not yet in `seen`, marking each added bit.
+@inline
+@overflow(wrap)
+pub fn push_children_bitset(
+    kind: light_cljs.ir.ExprKind,
+    mut seen: light_cljs.bitset.BitSet,
+    mut out: Vec<light_cljs.ir.ExprId>
+) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+        | .LoadableType | .DefProtocol { .. } => ()
+        .Loadable { class: v, .. }
+        | .DefinitionTest { value: v, .. }
+        | .NamespaceView { value: v, .. }
+        | .ThisAs { body: v, .. }
+        | .QualifiedMethod { class: v, .. }
+        | .Property { receiver: v, .. }
+        | .CopyArguments(v)
+        | .WithOutStr(v)
+        | .Exists(v)
+        | .BindingExists(v)
+        | .BooleanHint(v)
+        | .Throw(v)
+        | .Await(v) => {
+            if !seen.set(v.index) { out.push(v) }
+        }
+        .List(items) | .Vector(items) | .Map(items) | .Set(items) | .Do(items) => {
+            for i in 0..items.len() {
+                let c = items[i]
+                if !seen.set(c.index) { out.push(c) }
+            }
+        }
+        .WithMeta { value: a, metadata: b }
+        | .SetGlobal { target: a, value: b }
+        | .InstanceOf { class: a, value: b } => {
+            if !seen.set(a.index) { out.push(a) }
+            if !seen.set(b.index) { out.push(b) }
+        }
+        .Var { value, metadata, .. } => {
+            if !seen.set(value.index) { out.push(value) }
+            if metadata is .Some(m) {
+                if !seen.set(m.index) { out.push(m) }
+            }
+        }
+        .MethodCall { receiver, args, .. }
+        | .Construct { callee: receiver, args }
+        | .Call { callee: receiver, args } => {
+            if !seen.set(receiver.index) { out.push(receiver) }
+            for i in 0..args.len() {
+                let c = args[i]
+                if !seen.set(c.index) { out.push(c) }
+            }
+        }
+        .If { test_expr, yes, no } => {
+            if !seen.set(test_expr.index) { out.push(test_expr) }
+            if !seen.set(yes.index) { out.push(yes) }
+            if !seen.set(no.index) { out.push(no) }
+        }
+        .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+            for i in 0..bindings.len() {
+                let c = bindings[i].init
+                if !seen.set(c.index) { out.push(c) }
+            }
+            if !seen.set(body.index) { out.push(body) }
+        }
+        .Fn { methods, .. } => {
+            for i in 0..methods.len() {
+                let c = methods[i].body
+                if !seen.set(c.index) { out.push(c) }
+            }
+        }
+        .Def { init, test_expr, .. } => {
+            if init is .Some(c) {
+                if !seen.set(c.index) { out.push(c) }
+            }
+            if test_expr is .Some(c) {
+                if !seen.set(c.index) { out.push(c) }
+            }
+        }
+        _ => push_children_bitset_rare(kind, mut seen, mut out)
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn push_children_two_bitsets_rare(
+    kind: light_cljs.ir.ExprKind,
+    ro_seen: light_cljs.bitset.BitSet,
+    mut local_seen: light_cljs.bitset.BitSet,
+    mut out: Vec<light_cljs.ir.ExprId>
+) {
+    match kind {
+        .ReaderLiteral { items, .. }
+        | .LiteralMap(items)
+        | .LiteralSet(items)
+        | .JsTemplate { args: items, .. }
+        | .Recur { args: items, .. } => {
+            for i in 0..items.len() {
+                let c = items[i]
+                if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+            }
+        }
+        .JsDelete { receiver: a, key: b }
+        | .ProtocolPredicate { protocol: a, value: b, .. } => {
+            if !ro_seen.contains(a.index) && !local_seen.set(a.index) { out.push(a) }
+            if !ro_seen.contains(b.index) && !local_seen.set(b.index) { out.push(b) }
+        }
+        .JsIndex { receiver, indices } => {
+            if !ro_seen.contains(receiver.index) && !local_seen.set(receiver.index) { out.push(receiver) }
+            for i in 0..indices.len() {
+                let c = indices[i]
+                if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+            }
+        }
+        .ExtendType { target, methods, .. } => {
+            if !ro_seen.contains(target.index) && !local_seen.set(target.index) { out.push(target) }
+            for i in 0..methods.len() {
+                let c = methods[i].method.body
+                if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+            }
+        }
+        .Reify { metadata, methods, .. } => {
+            if metadata is .Some(m) {
+                if !ro_seen.contains(m.index) && !local_seen.set(m.index) { out.push(m) }
+            }
+            for i in 0..methods.len() {
+                let c = methods[i].method.body
+                if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+            }
+        }
+        .DefType { layout, methods, .. } => {
+            let lv = layout.view()
+            if lv.body is .Some(b) {
+                if !ro_seen.contains(b.index) && !local_seen.set(b.index) { out.push(b) }
+            }
+            if lv.masks is .Some(m) {
+                if !ro_seen.contains(m.index) && !local_seen.set(m.index) { out.push(m) }
+            }
+            for i in 0..methods.len() {
+                let c = methods[i].method.body
+                if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+            }
+        }
+        .Assert { test_expr, message, .. } => {
+            if !ro_seen.contains(test_expr.index) && !local_seen.set(test_expr.index) { out.push(test_expr) }
+            if message is .Some(m) {
+                if !ro_seen.contains(m.index) && !local_seen.set(m.index) { out.push(m) }
+            }
+        }
+        .Binding { bindings, body } => {
+            for i in 0..bindings.len() {
+                let c0 = bindings[i].first
+                let c1 = bindings[i].second
+                if !ro_seen.contains(c0.index) && !local_seen.set(c0.index) { out.push(c0) }
+                if !ro_seen.contains(c1.index) && !local_seen.set(c1.index) { out.push(c1) }
+            }
+            if !ro_seen.contains(body.index) && !local_seen.set(body.index) { out.push(body) }
+        }
+        .Try { body, catches, finally_expr } => {
+            if !ro_seen.contains(body.index) && !local_seen.set(body.index) { out.push(body) }
+            for i in 0..catches.len() {
+                if catches[i].class is .Some(c) {
+                    if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+                }
+                let cb = catches[i].body
+                if !ro_seen.contains(cb.index) && !local_seen.set(cb.index) { out.push(cb) }
+            }
+            if finally_expr is .Some(f) {
+                if !ro_seen.contains(f.index) && !local_seen.set(f.index) { out.push(f) }
+            }
+        }
+        .Case { test_expr, branches, default_branch, .. } => {
+            if !ro_seen.contains(test_expr.index) && !local_seen.set(test_expr.index) { out.push(test_expr) }
+            for i in 0..branches.len() {
+                let c0 = branches[i].first
+                let c1 = branches[i].second
+                if !ro_seen.contains(c0.index) && !local_seen.set(c0.index) { out.push(c0) }
+                if !ro_seen.contains(c1.index) && !local_seen.set(c1.index) { out.push(c1) }
+            }
+            if default_branch is .Some(d) {
+                if !ro_seen.contains(d.index) && !local_seen.set(d.index) { out.push(d) }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Push child `ExprId`s absent from both read-only `ro_seen` and mutable `local_seen`.
+@inline
+@overflow(wrap)
+pub fn push_children_two_bitsets(
+    kind: light_cljs.ir.ExprKind,
+    ro_seen: light_cljs.bitset.BitSet,
+    mut local_seen: light_cljs.bitset.BitSet,
+    mut out: Vec<light_cljs.ir.ExprId>
+) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+        | .LoadableType | .DefProtocol { .. } => ()
+        .Loadable { class: v, .. }
+        | .DefinitionTest { value: v, .. }
+        | .NamespaceView { value: v, .. }
+        | .ThisAs { body: v, .. }
+        | .QualifiedMethod { class: v, .. }
+        | .Property { receiver: v, .. }
+        | .CopyArguments(v)
+        | .WithOutStr(v)
+        | .Exists(v)
+        | .BindingExists(v)
+        | .BooleanHint(v)
+        | .Throw(v)
+        | .Await(v) => {
+            if !ro_seen.contains(v.index) && !local_seen.set(v.index) { out.push(v) }
+        }
+        .List(items) | .Vector(items) | .Map(items) | .Set(items) | .Do(items) => {
+            for i in 0..items.len() {
+                let c = items[i]
+                if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+            }
+        }
+        .WithMeta { value: a, metadata: b }
+        | .SetGlobal { target: a, value: b }
+        | .InstanceOf { class: a, value: b } => {
+            if !ro_seen.contains(a.index) && !local_seen.set(a.index) { out.push(a) }
+            if !ro_seen.contains(b.index) && !local_seen.set(b.index) { out.push(b) }
+        }
+        .Var { value, metadata, .. } => {
+            if !ro_seen.contains(value.index) && !local_seen.set(value.index) { out.push(value) }
+            if metadata is .Some(m) {
+                if !ro_seen.contains(m.index) && !local_seen.set(m.index) { out.push(m) }
+            }
+        }
+        .MethodCall { receiver, args, .. }
+        | .Construct { callee: receiver, args }
+        | .Call { callee: receiver, args } => {
+            if !ro_seen.contains(receiver.index) && !local_seen.set(receiver.index) { out.push(receiver) }
+            for i in 0..args.len() {
+                let c = args[i]
+                if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+            }
+        }
+        .If { test_expr, yes, no } => {
+            if !ro_seen.contains(test_expr.index) && !local_seen.set(test_expr.index) { out.push(test_expr) }
+            if !ro_seen.contains(yes.index) && !local_seen.set(yes.index) { out.push(yes) }
+            if !ro_seen.contains(no.index) && !local_seen.set(no.index) { out.push(no) }
+        }
+        .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+            for i in 0..bindings.len() {
+                let c = bindings[i].init
+                if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+            }
+            if !ro_seen.contains(body.index) && !local_seen.set(body.index) { out.push(body) }
+        }
+        .Fn { methods, .. } => {
+            for i in 0..methods.len() {
+                let c = methods[i].body
+                if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+            }
+        }
+        .Def { init, test_expr, .. } => {
+            if init is .Some(c) {
+                if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+            }
+            if test_expr is .Some(c) {
+                if !ro_seen.contains(c.index) && !local_seen.set(c.index) { out.push(c) }
+            }
+        }
+        _ => push_children_two_bitsets_rare(kind, ro_seen, mut local_seen, mut out)
+    }
+}
+
 /// Calls `visit` for each direct child `ExprId` of `kind` in fragment-linking order.
 pub fn visit_children(kind: light_cljs.ir.ExprKind, visit: (light_cljs.ir.ExprId) -> ()) {
     let kids: Vec<light_cljs.ir.ExprId> = []
-    light_cljs.ir.push_children(kind, mut kids)
+    push_children_fast(kind, mut kids)
     for i in 0..kids.len() {
         visit(kids[i])
     }
@@ -17,7 +521,7 @@ pub fn awaits(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
         match prog.exprs[cur.index].kind {
             .Await(_) => return true
             .Fn { .. } => ()
-            _ => light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut pending)
+            _ => push_children_fast(prog.exprs[cur.index].kind, mut pending)
         }
     }
     false
@@ -94,11 +598,10 @@ priv fn remap_dispatch_methods(ids: [light_cljs.ir.ExprId], mut methods: Vec<lig
     }
 }
 
-priv fn remap_expr_kind(mut kind: light_cljs.ir.ExprKind, ids: [light_cljs.ir.ExprId]) {
+@cold
+@overflow(wrap)
+priv fn remap_expr_kind_rare(mut kind: light_cljs.ir.ExprKind, ids: [light_cljs.ir.ExprId]) {
     match kind {
-        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
-        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
-        | .LoadableType | .DefProtocol { .. } => ()
         .Loadable { target, class } => {
             kind = .Loadable { target, class: remap_id(ids, class) }
         }
@@ -116,24 +619,6 @@ priv fn remap_expr_kind(mut kind: light_cljs.ir.ExprKind, ids: [light_cljs.ir.Ex
             let .QualifiedMethod { class, method } = prev else { return }
             kind = .QualifiedMethod { class: remap_id(ids, class), method: move method }
         }
-        .CopyArguments(id) => { kind = .CopyArguments(remap_id(ids, id)) }
-        .WithOutStr(id) => { kind = .WithOutStr(remap_id(ids, id)) }
-        .Exists(id) => { kind = .Exists(remap_id(ids, id)) }
-        .BindingExists(id) => { kind = .BindingExists(remap_id(ids, id)) }
-        .BooleanHint(id) => { kind = .BooleanHint(remap_id(ids, id)) }
-        .Throw(id) => { kind = .Throw(remap_id(ids, id)) }
-        .Await(id) => { kind = .Await(remap_id(ids, id)) }
-        .Property { .. } => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .Property { receiver, property } = prev else { return }
-            kind = .Property { receiver: remap_id(ids, receiver), property: move property }
-        }
-        .WithMeta { value, metadata } => {
-            kind = .WithMeta { value: remap_id(ids, value), metadata: remap_id(ids, metadata) }
-        }
-        .Var { definition, value, symbol, metadata } => {
-            kind = .Var { definition, value: remap_id(ids, value), symbol, metadata: remap_opt(ids, metadata) }
-        }
         .JsDelete { receiver, key } => {
             kind = .JsDelete { receiver: remap_id(ids, receiver), key: remap_id(ids, key) }
         }
@@ -142,44 +627,11 @@ priv fn remap_expr_kind(mut kind: light_cljs.ir.ExprKind, ids: [light_cljs.ir.Ex
             let .ProtocolPredicate { protocol, value, key, direct } = prev else { return }
             kind = .ProtocolPredicate { protocol: remap_id(ids, protocol), value: remap_id(ids, value), key: move key, direct }
         }
-        .SetGlobal { target, value } => {
-            kind = .SetGlobal { target: remap_id(ids, target), value: remap_id(ids, value) }
-        }
-        .If { test_expr, yes, no } => {
-            kind = .If { test_expr: remap_id(ids, test_expr), yes: remap_id(ids, yes), no: remap_id(ids, no) }
-        }
-        .InstanceOf { class, value } => {
-            kind = .InstanceOf { class: remap_id(ids, class), value: remap_id(ids, value) }
-        }
         .ReaderLiteral { .. } => {
             let prev = std.mem.replace(mut kind, .Nil)
             let .ReaderLiteral { kind: rkind, items, quoted } = prev else { return }
             remap_ids(ids, mut items)
             kind = .ReaderLiteral { kind: rkind, items: move items, quoted }
-        }
-        .List(_) => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .List(items) = prev else { return }
-            remap_ids(ids, mut items)
-            kind = .List(move items)
-        }
-        .Vector(_) => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .Vector(items) = prev else { return }
-            remap_ids(ids, mut items)
-            kind = .Vector(move items)
-        }
-        .Map(_) => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .Map(items) = prev else { return }
-            remap_ids(ids, mut items)
-            kind = .Map(move items)
-        }
-        .Set(_) => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .Set(items) = prev else { return }
-            remap_ids(ids, mut items)
-            kind = .Set(move items)
         }
         .LiteralMap(_) => {
             let prev = std.mem.replace(mut kind, .Nil)
@@ -192,12 +644,6 @@ priv fn remap_expr_kind(mut kind: light_cljs.ir.ExprKind, ids: [light_cljs.ir.Ex
             let .LiteralSet(items) = prev else { return }
             remap_ids(ids, mut items)
             kind = .LiteralSet(move items)
-        }
-        .Do(_) => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .Do(items) = prev else { return }
-            remap_ids(ids, mut items)
-            kind = .Do(move items)
         }
         .JsTemplate { .. } => {
             let prev = std.mem.replace(mut kind, .Nil)
@@ -217,57 +663,16 @@ priv fn remap_expr_kind(mut kind: light_cljs.ir.ExprKind, ids: [light_cljs.ir.Ex
             remap_ids(ids, mut indices)
             kind = .JsIndex { receiver: remap_id(ids, receiver), indices: move indices }
         }
-        .MethodCall { .. } => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .MethodCall { receiver, method, args } = prev else { return }
-            remap_ids(ids, mut args)
-            kind = .MethodCall { receiver: remap_id(ids, receiver), method, args: move args }
-        }
-        .Construct { .. } => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .Construct { callee, args } = prev else { return }
-            remap_ids(ids, mut args)
-            kind = .Construct { callee: remap_id(ids, callee), args: move args }
-        }
-        .Call { .. } => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .Call { callee, args } = prev else { return }
-            remap_ids(ids, mut args)
-            kind = .Call { callee: remap_id(ids, callee), args: move args }
-        }
         .Assert { .. } => {
             let prev = std.mem.replace(mut kind, .Nil)
             let .Assert { test_expr, message, form } = prev else { return }
             kind = .Assert { test_expr: remap_id(ids, test_expr), message: remap_opt(ids, message), form }
-        }
-        .Def { .. } => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .Def { global, init, test_expr, once } = prev else { return }
-            kind = .Def { global, init: remap_opt(ids, init), test_expr: remap_opt(ids, test_expr), once }
         }
         .Binding { .. } => {
             let prev = std.mem.replace(mut kind, .Nil)
             let .Binding { bindings, body } = prev else { return }
             remap_pairs(ids, mut bindings)
             kind = .Binding { bindings: move bindings, body: remap_id(ids, body) }
-        }
-        .Let { .. } => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .Let { bindings, body } = prev else { return }
-            remap_inits(ids, mut bindings)
-            kind = .Let { bindings: move bindings, body: remap_id(ids, body) }
-        }
-        .LetFn { .. } => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .LetFn { bindings, body } = prev else { return }
-            remap_inits(ids, mut bindings)
-            kind = .LetFn { bindings: move bindings, body: remap_id(ids, body) }
-        }
-        .Loop { .. } => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .Loop { target, bindings, body } = prev else { return }
-            remap_inits(ids, mut bindings)
-            kind = .Loop { target, bindings: move bindings, body: remap_id(ids, body) }
         }
         .Try { .. } => {
             let prev = std.mem.replace(mut kind, .Nil)
@@ -296,12 +701,6 @@ priv fn remap_expr_kind(mut kind: light_cljs.ir.ExprKind, ids: [light_cljs.ir.Ex
                 branches: move branches
                 default_branch: remap_opt(ids, default_branch)
             }
-        }
-        .Fn { .. } => {
-            let prev = std.mem.replace(mut kind, .Nil)
-            let .Fn { name, methods } = prev else { return }
-            remap_methods(ids, mut methods)
-            kind = .Fn { name, methods: move methods }
         }
         .ExtendType { .. } => {
             let prev = std.mem.replace(mut kind, .Nil)
@@ -338,6 +737,121 @@ priv fn remap_expr_kind(mut kind: light_cljs.ir.ExprKind, ids: [light_cljs.ir.Ex
                 layout: std.Box.new(move lv)
             }
         }
+        _ => ()
+    }
+}
+
+@overflow(wrap)
+priv fn remap_expr_kind(mut kind: light_cljs.ir.ExprKind, ids: [light_cljs.ir.ExprId]) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+        | .LoadableType | .DefProtocol { .. } => ()
+        .CopyArguments(id) => { kind = .CopyArguments(remap_id(ids, id)) }
+        .WithOutStr(id) => { kind = .WithOutStr(remap_id(ids, id)) }
+        .Exists(id) => { kind = .Exists(remap_id(ids, id)) }
+        .BindingExists(id) => { kind = .BindingExists(remap_id(ids, id)) }
+        .BooleanHint(id) => { kind = .BooleanHint(remap_id(ids, id)) }
+        .Throw(id) => { kind = .Throw(remap_id(ids, id)) }
+        .Await(id) => { kind = .Await(remap_id(ids, id)) }
+        .Property { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Property { receiver, property } = prev else { return }
+            kind = .Property { receiver: remap_id(ids, receiver), property: move property }
+        }
+        .WithMeta { value, metadata } => {
+            kind = .WithMeta { value: remap_id(ids, value), metadata: remap_id(ids, metadata) }
+        }
+        .Var { definition, value, symbol, metadata } => {
+            kind = .Var { definition, value: remap_id(ids, value), symbol, metadata: remap_opt(ids, metadata) }
+        }
+        .SetGlobal { target, value } => {
+            kind = .SetGlobal { target: remap_id(ids, target), value: remap_id(ids, value) }
+        }
+        .If { test_expr, yes, no } => {
+            kind = .If { test_expr: remap_id(ids, test_expr), yes: remap_id(ids, yes), no: remap_id(ids, no) }
+        }
+        .InstanceOf { class, value } => {
+            kind = .InstanceOf { class: remap_id(ids, class), value: remap_id(ids, value) }
+        }
+        .List(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .List(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .List(move items)
+        }
+        .Vector(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Vector(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .Vector(move items)
+        }
+        .Map(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Map(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .Map(move items)
+        }
+        .Set(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Set(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .Set(move items)
+        }
+        .Do(_) => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Do(items) = prev else { return }
+            remap_ids(ids, mut items)
+            kind = .Do(move items)
+        }
+        .MethodCall { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .MethodCall { receiver, method, args } = prev else { return }
+            remap_ids(ids, mut args)
+            kind = .MethodCall { receiver: remap_id(ids, receiver), method, args: move args }
+        }
+        .Construct { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Construct { callee, args } = prev else { return }
+            remap_ids(ids, mut args)
+            kind = .Construct { callee: remap_id(ids, callee), args: move args }
+        }
+        .Call { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Call { callee, args } = prev else { return }
+            remap_ids(ids, mut args)
+            kind = .Call { callee: remap_id(ids, callee), args: move args }
+        }
+        .Def { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Def { global, init, test_expr, once } = prev else { return }
+            kind = .Def { global, init: remap_opt(ids, init), test_expr: remap_opt(ids, test_expr), once }
+        }
+        .Let { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Let { bindings, body } = prev else { return }
+            remap_inits(ids, mut bindings)
+            kind = .Let { bindings: move bindings, body: remap_id(ids, body) }
+        }
+        .LetFn { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .LetFn { bindings, body } = prev else { return }
+            remap_inits(ids, mut bindings)
+            kind = .LetFn { bindings: move bindings, body: remap_id(ids, body) }
+        }
+        .Loop { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Loop { target, bindings, body } = prev else { return }
+            remap_inits(ids, mut bindings)
+            kind = .Loop { target, bindings: move bindings, body: remap_id(ids, body) }
+        }
+        .Fn { .. } => {
+            let prev = std.mem.replace(mut kind, .Nil)
+            let .Fn { name, methods } = prev else { return }
+            remap_methods(ids, mut methods)
+            kind = .Fn { name, methods: move methods }
+        }
+        _ => remap_expr_kind_rare(mut kind, ids)
     }
 }
 
@@ -562,6 +1076,7 @@ priv fn push_children_live(kind: light_cljs.ir.ExprKind, mut live: light_cljs.bi
     }
 }
 
+@overflow(wrap)
 priv fn mark_live_seeds(
     prog: light_cljs.ir.Program,
     seeds: [light_cljs.ir.ExprId],
@@ -576,16 +1091,16 @@ priv fn mark_live_seeds(
     }
     while pending.len() > 0 {
         let id = pending.pop() catch { std.NotFound { .. } => break }
-        push_children_live(prog.exprs[id.index].kind, mut live, mut pending)
+        push_children_bitset(prog.exprs[id.index].kind, mut live, mut pending)
     }
 }
 
+@overflow(wrap)
 pub fn compact_expressions_with_slots(
     mut prog: light_cljs.ir.Program,
     slots: light_cljs.scheduler.Slots
 ) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
     let total = prog.exprs.len()
-    let live = light_cljs.bitset.BitSet.new(total)
     let side_seeds: Vec<light_cljs.ir.ExprId> = []
     for gi in 0..prog.globals.len() {
         if prog.globals[gi].metadata is .Some(mid) {
@@ -608,7 +1123,7 @@ pub fn compact_expressions_with_slots(
         .Do(top_items) => top_items.len() >= 64
         _ => false
     }
-    if can_par_mark {
+    let live: light_cljs.bitset.BitSet = if can_par_mark {
         let top_items: Vec<light_cljs.ir.ExprId> = []
         match prog.exprs[prog.root.index].kind {
             .Do(items) => {
@@ -617,9 +1132,9 @@ pub fn compact_expressions_with_slots(
             }
             _ => ()
         }
-        let _ = live.set(prog.root.index)
-        let num_slices = slots.count * 2
-        if num_slices > top_items.len() { num_slices = top_items.len() }
+        let merged = light_cljs.bitset.BitSet.new(total)
+        let _ = merged.set(prog.root.index)
+        let num_slices = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 8)
         let chunk = (top_items.len() + num_slices - 1) / num_slices
         let actual = (top_items.len() + chunk - 1) / chunk
         let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -630,21 +1145,23 @@ pub fn compact_expressions_with_slots(
             mark_live_seeds(prog, top_items.view_of()[st..en], mut local_live)
             move local_live
         }
-        for sidx in 0..parts.len() {
-            let _ = live.union_with(parts[sidx])
-        }
+        light_cljs.bitset.union_bitsets_with_slots(mut merged, parts.view_of(), slots)
+        light_cljs.bitset.drop_bitsets_with_slots(mut parts, slots)
         let rem_seeds: Vec<light_cljs.ir.ExprId> = []
         for si in 0..side_seeds.len() {
-            if !live.contains(side_seeds[si].index) {
+            if !merged.contains(side_seeds[si].index) {
                 rem_seeds.push(side_seeds[si])
             }
         }
         if !rem_seeds.is_empty() {
-            mark_live_seeds(prog, rem_seeds.view_of(), mut live)
+            mark_live_seeds(prog, rem_seeds.view_of(), mut merged)
         }
+        move merged
     } else {
+        let s_live = light_cljs.bitset.BitSet.new(total)
         side_seeds.push(prog.root)
-        mark_live_seeds(prog, side_seeds.view_of(), mut live)
+        mark_live_seeds(prog, side_seeds.view_of(), mut s_live)
+        move s_live
     }
 
     let live_count = live.count_ones()
@@ -653,52 +1170,65 @@ pub fn compact_expressions_with_slots(
     }
 
     let origins: Vec<u64> = Vec.with_capacity(live_count)
-    let ids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(total)
-    for _ in 0..total { ids.push(light_cljs.ir.ExprId { index: std.u64.MAX }) }
+    let ids = std.Vec.filled(total, light_cljs.ir.ExprId { index: std.u64.MAX })
     let nw = live.words.len()
     for wi in 0..nw {
         let w = live.words[wi]
         if w == 0 { continue }
-        let base = wi * 64
-        let bit: u64 = 0
-        while bit < 64 {
-            if ((w >> bit) & 1u64) != 0 {
-                let old = base + bit
-                if old < total {
-                    ids[old] = light_cljs.ir.ExprId { index: origins.len() }
-                    origins.push(old)
-                }
+        let base = wi << 6
+        while w != 0 {
+            let bit = light_cljs.bitset.ctz_u64(w)
+            w = w & (w - 1)
+            let old = base | bit
+            if old < total {
+                ids[old] = light_cljs.ir.ExprId { index: origins.len() }
+                origins.push(old)
             }
-            bit += 1
         }
     }
 
-    let old_exprs = std.mem.replace(mut prog.exprs, [])
-    let compacted: Vec<light_cljs.ir.Expr> = Vec.with_capacity(origins.len())
-    let do_par_remap = slots.count > 1 && origins.len() >= 8192
-    if do_par_remap {
-        for ni in 0..origins.len() {
-            let old = origins[ni]
-            compacted.push(std.mem.replace(mut old_exprs[old], dummy_nil_expr()))
+    let n_comp = origins.len()
+    let dropped_early = false
+    if slots.count > 1 && total - n_comp >= 4096 {
+        dropped_early = true
+        let drop_chunk = light_cljs.scheduler.par_chunk_size(slots, total, 2048)
+        std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, total), drop_chunk) { chunk_idx, mut ch =>
+            let base = chunk_idx * drop_chunk
+            for j in 0..ch.len() {
+                if !live.contains(base + j) {
+                    ch[j] = dummy_nil_expr()
+                }
+            }
         }
-        let n_comp = compacted.len()
-        let num_chunks = slots.count * 2
-        let chunk_len = (n_comp + num_chunks - 1) / num_chunks
-        if chunk_len < 1024 { chunk_len = 1024 }
-        std.tasks.par_for_chunks_mut(mut compacted.items.slice_mut(0, n_comp), chunk_len) { _, mut ch =>
+    }
+    for ni in 0..n_comp {
+        let old = origins[ni]
+        if old != ni {
+            prog.exprs[ni] = std.mem.replace(mut prog.exprs[old], dummy_nil_expr())
+        }
+    }
+    if !dropped_early && slots.count > 1 && total - n_comp >= 4096 {
+        let drop_chunk = light_cljs.scheduler.par_chunk_size(slots, total - n_comp, 1024)
+        std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(n_comp, total), drop_chunk) { _, mut ch =>
+            for elem in mut ch {
+                elem = dummy_nil_expr()
+            }
+        }
+    }
+    prog.exprs.truncate(n_comp)
+    let do_par_remap = slots.count > 1 && n_comp >= 8192
+    if do_par_remap {
+        let chunk_len = light_cljs.scheduler.par_chunk_size(slots, n_comp, 2048)
+        std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, n_comp), chunk_len) { _, mut ch =>
             for elem in mut ch {
                 remap_expr_kind(mut elem.kind, ids.view_of())
             }
         }
     } else {
-        for ni in 0..origins.len() {
-            let old = origins[ni]
-            let expr = std.mem.replace(mut old_exprs[old], dummy_nil_expr())
-            remap_expr_kind(mut expr.kind, ids.view_of())
-            compacted.push(move expr)
+        for ni in 0..n_comp {
+            remap_expr_kind(mut prog.exprs[ni].kind, ids.view_of())
         }
     }
-    prog.exprs = move compacted
     remap_program_side_tables(mut prog, ids.view_of())
     .Some(origins)
 }

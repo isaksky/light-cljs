@@ -222,7 +222,7 @@ pub fn Emitter.scope_flags(
             if expanded {
                 let comp = SCOPE_DONE | stmt_scope_flag(prog, cur)
                 kids.clear()
-                light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut kids)
+                light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut kids)
                 for ki in 0..kids.len() {
                     comp = comp | (e.owned_scope_flags.lookup(kids[ki]) ?? 0)
                 }
@@ -230,7 +230,7 @@ pub fn Emitter.scope_flags(
             } else {
                 pending.push((cur, true))
                 kids.clear()
-                light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut kids)
+                light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut kids)
                 for ki in 0..kids.len() {
                     if !e.owned_scope_flags.contains(kids[ki]) {
                         pending.push((kids[ki], false))
@@ -255,7 +255,7 @@ pub fn Emitter.scope_flags(
         if expanded {
             let comp = SCOPE_DONE | stmt_scope_flag(prog, cur)
             kids.clear()
-            light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut kids)
             for ki in 0..kids.len() {
                 comp = comp | (e.owned_scope_flags.lookup(kids[ki]) ?? 0)
             }
@@ -263,7 +263,7 @@ pub fn Emitter.scope_flags(
         } else {
             pending.push((cur, true))
             kids.clear()
-            light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut kids)
+            light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut kids)
             for ki in 0..kids.len() {
                 if !e.owned_scope_flags.contains(kids[ki]) {
                     pending.push((kids[ki], false))
@@ -632,7 +632,7 @@ priv fn Emitter.sequence_keeps_scope(e: Emitter, prog: light_cljs.ir.Program, id
             .JsArguments | .CopyArguments(_) | .JsTemplate { .. } => return false
             .Def { test_expr, .. } => if test_expr.is_some() { return false }
             .Fn { .. } => ()
-            _ => light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut pending)
+            _ => light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut pending)
         }
     }
     true

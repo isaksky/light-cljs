@@ -115,7 +115,7 @@ priv fn recompute_first_positions(
             while pending.len() > 0 {
                 let id = pending.pop() catch { std.NotFound { .. } => break }
                 children.clear()
-                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
                 for ci in 0..children.len() {
                     let child = children[ci]
                     if position[child.index] == NOWHERE {
@@ -131,32 +131,23 @@ priv fn recompute_first_positions(
 priv struct FoldReachData {
     position: Vec<u32>
     parents: Vec<u8>
-    reads: Vec<u32>
+    reads: light_cljs.bitset.BitSet
     saw_spine_edge: bool
     item_weights: Vec<u32>
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn push_children_fold(kind: light_cljs.ir.ExprKind, mut out: Vec<light_cljs.ir.ExprId>) {
-    match kind {
-        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
-        | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType
-        | .DefProtocol { .. } => ()
-        _ => light_cljs.ir.push_children(kind, mut out)
-    }
+    light_cljs.program_fragment.push_children_fast(kind, mut out)
 }
 
+@overflow(wrap)
 priv fn scan_fold_reachability_serial(prog: light_cljs.ir.Program, forms: TopForms) -> FoldReachData {
     let count = prog.exprs.len()
-    let position: Vec<u32> = Vec.with_capacity(count)
-    let parents: Vec<u8> = Vec.with_capacity(count)
-    for _ in 0..count {
-        position.push(NOWHERE)
-        parents.push(0)
-    }
-    let reads: Vec<u32> = Vec.with_capacity(prog.locals.len())
-    for _ in 0..prog.locals.len() {
-        reads.push(0)
-    }
+    let position = std.Vec.filled(count, NOWHERE)
+    let parents = std.Vec.zeroed_u8(count)
+    let reads = light_cljs.bitset.BitSet.new(prog.locals.len())
     let reached = light_cljs.bitset.BitSet.new(count)
     let saw_spine_edge = forms.spine_shared
 
@@ -193,8 +184,14 @@ priv fn scan_fold_reachability_serial(prog: light_cljs.ir.Program, forms: TopFor
                     w += 1
                     let kind = prog.exprs[id.index].kind
                     if kind is .Local(local) {
-                        reads[local.index] = sat_inc_u32(reads[local.index])
+                        let _ = reads.set(local.index)
                         continue
+                    }
+                    match kind {
+                        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                        | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments
+                        | .LoadableType | .DefProtocol { .. } => continue
+                        _ => ()
                     }
                     children.clear()
                     push_children_fold(kind, mut children)
@@ -233,6 +230,18 @@ priv struct FoldReachSlice {
     weights: Vec<u32>
 }
 
+priv fn FoldReachSlice.empty() -> FoldReachSlice {
+    FoldReachSlice {
+        touched_spine: false,
+        reached: light_cljs.bitset.BitSet { words: [], len: 0 },
+        pos_entries: [],
+        parent_edges: [],
+        read_hits: [],
+        weights: []
+    }
+}
+
+@overflow(wrap)
 priv fn scan_fold_reachability_with_slots(
     prog: light_cljs.ir.Program,
     forms: TopForms,
@@ -242,8 +251,7 @@ priv fn scan_fold_reachability_with_slots(
     if slots.count <= 1 || !forms.root_is_do || forms.spine_shared || forms.top.len() < 64 || count < 4096 {
         return scan_fold_reachability_serial(prog, forms)
     }
-    let num_slices = slots.count * 2
-    if num_slices > forms.top.len() { num_slices = forms.top.len() }
+    let num_slices = light_cljs.scheduler.slice_count(slots, forms.top.len(), 32, 8)
     let chunk = (forms.top.len() + num_slices - 1) / num_slices
     let actual = (forms.top.len() + chunk - 1) / chunk
     let slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -273,6 +281,12 @@ priv fn scan_fold_reachability_with_slots(
                         read_hits.push(local.index.to_u32())
                         continue
                     }
+                    match kind {
+                        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                        | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments
+                        | .LoadableType | .DefProtocol { .. } => continue
+                        _ => ()
+                    }
                     children.clear()
                     push_children_fold(kind, mut children)
                     for ci in 0..children.len() {
@@ -296,35 +310,23 @@ priv fn scan_fold_reachability_with_slots(
         FoldReachSlice { touched_spine, reached: move local_reached, pos_entries, parent_edges, read_hits, weights }
     }
 
-    let combined = forms.spine_bits.clone_bits()
-    let overlaps = false
-    for sidx in 0..slices.len() {
-        if slices[sidx].touched_spine {
-            overlaps = true
-            break
-        }
-        let wlen = slices[sidx].reached.words.len()
-        for wi in 0..wlen {
-            if (combined.words[wi] & slices[sidx].reached.words[wi]) != 0 {
-                overlaps = true
-                break
-            }
-        }
-        if overlaps { break }
-        let _ = combined.union_with(slices[sidx].reached)
+    let any_spine = for sidx in 0..slices.len() {
+        if slices[sidx].touched_spine { break true }
+    } else { false }
+    let vis_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(slices.len())
+    for sl_elem in mut slices {
+        vis_parts.push(std.mem.replace(mut sl_elem.reached, light_cljs.bitset.BitSet { words: [], len: 0 }))
     }
+    let combined = forms.spine_bits.clone_bits()
+    let overlaps = any_spine || light_cljs.bitset.check_disjoint_and_union_with_slots(mut combined, vis_parts.view_of(), slots)
+    light_cljs.bitset.drop_bitsets_with_slots(mut vis_parts, slots)
     if overlaps {
         return scan_fold_reachability_serial(prog, forms)
     }
 
-    let position: Vec<u32> = Vec.with_capacity(count)
-    let parents: Vec<u8> = Vec.with_capacity(count)
-    for _ in 0..count {
-        position.push(NOWHERE)
-        parents.push(0)
-    }
-    let reads: Vec<u32> = Vec.with_capacity(prog.locals.len())
-    for _ in 0..prog.locals.len() { reads.push(0) }
+    let position = std.Vec.filled(count, NOWHERE)
+    let parents = std.Vec.zeroed_u8(count)
+    let reads = light_cljs.bitset.BitSet.new(prog.locals.len())
     let spine: Vec<light_cljs.ir.ExprId> = [prog.root]
     let spine_seen = light_cljs.bitset.BitSet.new(count)
     let _ = spine_seen.set(prog.root.index)
@@ -353,7 +355,7 @@ priv fn scan_fold_reachability_with_slots(
         }
         for i in 0..sl.read_hits.len() {
             let li = sl.read_hits[i].to_u64()
-            reads[li] = sat_inc_u32(reads[li])
+            let _ = reads.set(li)
         }
         for i in 0..sl.weights.len() {
             item_weights.push(sl.weights[i])
@@ -388,12 +390,8 @@ priv fn scan_fold_arena(prog: light_cljs.ir.Program, position: [u32]) -> FoldAre
     let globals = prog.globals.len()
     let locals = prog.locals.len()
 
-    let def_counts: Vec<u32> = Vec.with_capacity(globals)
-    let def_exprs: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(globals)
-    for _ in 0..globals {
-        def_counts.push(0)
-        def_exprs.push(.None)
-    }
+    let def_counts = std.Vec.filled(globals, 0u32)
+    let def_exprs: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(globals, .None)
     let assigned = light_cljs.bitset.BitSet.new(globals)
     let pinned = light_cljs.bitset.BitSet.new(locals)
     let assignable = light_cljs.bitset.BitSet.new(locals)
@@ -529,8 +527,7 @@ pub fn sole_definitions_and_fenced_with_slots(
     if slots.count <= 1 || count < 8192 {
         return sole_definitions_and_fenced(prog, reached)
     }
-    let num_s = slots.count * 2
-    if num_s > count { num_s = count }
+    let num_s = light_cljs.scheduler.slice_count(slots, count, 4096, slots.count)
     let chunk = (count + num_s - 1) / num_s
     let actual = (count + chunk - 1) / chunk
     let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -540,7 +537,6 @@ pub fn sole_definitions_and_fenced_with_slots(
         let defs: Vec<(u32, u32)> = []
         let assigned_ids: Vec<u32> = []
         let fenced_ids: Vec<u32> = []
-        let gbuf: Vec<light_cljs.ir.GlobalId> = []
         for index in st..en {
             let kind = prog.exprs[index].kind
             match kind {
@@ -582,23 +578,23 @@ pub fn sole_definitions_and_fenced_with_slots(
                         fenced_ids.push(items[i].index.to_u32())
                     }
                 }
-                _ => {
-                    gbuf.clear()
-                    light_cljs.ir.push_globals(kind, mut gbuf)
-                    for gi in 0..gbuf.len() {
-                        assigned_ids.push(gbuf[gi].index.to_u32())
-                    }
+                .DefProtocol { global, methods, .. } => {
+                    assigned_ids.push(global.index.to_u32())
+                    for mi in 0..methods.len() { assigned_ids.push(methods[mi].global.index.to_u32()) }
                 }
+                .DefType { global, layout, .. } => {
+                    assigned_ids.push(global.index.to_u32())
+                    let lv = layout.view()
+                    if lv.constructor is .Some(c) { assigned_ids.push(c.index.to_u32()) }
+                    if lv.map_constructor is .Some(mc) { assigned_ids.push(mc.index.to_u32()) }
+                }
+                _ => ()
             }
         }
         (move defs, move assigned_ids, move fenced_ids)
     }
-    let def_counts: Vec<u32> = Vec.with_capacity(globals)
-    let def_exprs: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(globals)
-    for _ in 0..globals {
-        def_counts.push(0)
-        def_exprs.push(.None)
-    }
+    let def_counts = std.Vec.filled(globals, 0u32)
+    let def_exprs: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(globals, .None)
     let assigned = light_cljs.bitset.BitSet.new(globals)
     let fenced = light_cljs.bitset.BitSet.new(count)
     for sidx in 0..parts.len() {
@@ -631,15 +627,10 @@ pub fn sole_definitions_and_fenced(
     let count = prog.exprs.len()
     let globals = prog.globals.len()
 
-    let def_counts: Vec<u32> = Vec.with_capacity(globals)
-    let def_exprs: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(globals)
-    for _ in 0..globals {
-        def_counts.push(0)
-        def_exprs.push(.None)
-    }
+    let def_counts = std.Vec.filled(globals, 0u32)
+    let def_exprs: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(globals, .None)
     let assigned = light_cljs.bitset.BitSet.new(globals)
     let fenced = light_cljs.bitset.BitSet.new(count)
-    let gbuf: Vec<light_cljs.ir.GlobalId> = []
 
     for index in 0..count {
         let kind = prog.exprs[index].kind
@@ -674,13 +665,17 @@ pub fn sole_definitions_and_fenced(
                     let _ = fenced.set(items[i].index)
                 }
             }
-            _ => {
-                gbuf.clear()
-                light_cljs.ir.push_globals(kind, mut gbuf)
-                for gi in 0..gbuf.len() {
-                    let _ = assigned.set(gbuf[gi].index)
-                }
+            .DefProtocol { global, methods, .. } => {
+                let _ = assigned.set(global.index)
+                for mi in 0..methods.len() { let _ = assigned.set(methods[mi].global.index) }
             }
+            .DefType { global, layout, .. } => {
+                let _ = assigned.set(global.index)
+                let lv = layout.view()
+                if lv.constructor is .Some(c) { let _ = assigned.set(c.index) }
+                if lv.map_constructor is .Some(mc) { let _ = assigned.set(mc.index) }
+            }
+            _ => ()
         }
     }
 
@@ -846,7 +841,7 @@ priv struct FoldTables {
     returns: Vec<Option<(u32, light_cljs.ir.ExprKind)>>
     pinned: light_cljs.bitset.BitSet
     assignable: light_cljs.bitset.BitSet
-    reads: Vec<u32>
+    reads: light_cljs.bitset.BitSet
     kept: light_cljs.bitset.BitSet
     fenced: light_cljs.bitset.BitSet
     parents: Vec<u8>
@@ -1175,7 +1170,7 @@ priv fn folder_copyable(
         if nodes > COPY_LIMIT || folder_built_of(f, built, node) {
             return false
         }
-        light_cljs.ir.push_children(light_cljs.folding_eval.overlay_kind(prog, f.ov, node), mut pending)
+        light_cljs.program_fragment.push_children_fast(light_cljs.folding_eval.overlay_kind(prog, f.ov, node), mut pending)
     }
     true
 }
@@ -1301,7 +1296,7 @@ priv fn folder_check_skipped_unread_let(
         if kind is .Let { bindings, .. } {
             for bi in 0..bindings.len() {
                 let b = bindings[bi]
-                if tables.reads[b.local.index] == 0
+                if !tables.reads.contains(b.local.index)
                     && !tables.pinned.contains(b.local.index)
                     && light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, b.init))
                 {
@@ -1310,7 +1305,7 @@ priv fn folder_check_skipped_unread_let(
                 }
             }
         }
-        light_cljs.ir.push_children(kind, mut pending)
+        light_cljs.program_fragment.push_children_fast(kind, mut pending)
     }
 }
 
@@ -1823,7 +1818,9 @@ priv fn folder_invoke(
     folder_write(prog, tables, built, mut f, id, move folded, args, default_idx)
 }
 
-priv fn folder_visit(
+@inline(never)
+@overflow(wrap)
+priv fn folder_visit_let(
     prog: light_cljs.ir.Program,
     facts: light_cljs.program_facts.ProgramFacts,
     ops: [light_cljs.core_operations.Operation],
@@ -1831,242 +1828,264 @@ priv fn folder_visit(
     built: [bool],
     mut f: Folder,
     id: light_cljs.ir.ExprId,
-    discarded: bool
+    discarded: bool,
+    bindings: [light_cljs.ir.LocalInit],
+    body: light_cljs.ir.ExprId
 ) {
-    if id.index >= f.ov.base_exprs || f.visited.set(id.index) {
+    let shared = body.index < f.ov.base_exprs && f.visited.contains(body.index)
+    let saved_locals = f.local_undo.len()
+    let saved_truths = f.truth_undo.len()
+    let saved_bound = f.bound_undo.len()
+    let has_kept = false
+    let kept_vec: Vec<light_cljs.ir.LocalInit> = []
+    for bi in 0..bindings.len() {
+        let b = bindings[bi]
+        let local = b.local
+        let init = b.init
+        folder_visit(prog, facts, ops, tables, built, mut f, init, false)
+        if !shared && !tables.assignable.contains(local.index) && folder_is_bound_candidate(prog, tables, f, init) {
+            folder_push_bound(mut f, local, init)
+        }
+        let is_alias = !tables.pinned.contains(local.index)
+            && !shared
+            && match light_cljs.folding_eval.overlay_kind(prog, f.ov, init) {
+                .Local(other) => !tables.assignable.contains(other.index)
+                _ => false
+            }
+            && (folder_collection(prog, tables, mut f, init).is_some() || folder_keyed(prog, f, init).is_some())
+        let keep_binding = false
+        if tables.pinned.contains(local.index) || shared {
+            if shared
+                && !tables.pinned.contains(local.index)
+                && !tables.reads.contains(local.index)
+                && light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init))
+            {
+                f.saw_shared_unread_let = true
+            }
+            keep_binding = true
+        } else if light_cljs.folding_eval.constant_of_kind_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init)).is_some()
+            || is_alias
+        {
+            let val = light_cljs.folding_eval.overlay_kind(prog, f.ov, init).to_owned()
+            folder_push_local(mut f, local, move val)
+            f.folded += 1
+        } else if !tables.reads.contains(local.index)
+            && light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init))
+        {
+            f.folded += 1
+        } else {
+            if light_cljs.folding_eval.literal_truth_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init)) == .Some(true) {
+                folder_push_truth(mut f, local)
+            }
+            keep_binding = true
+        }
+        if keep_binding {
+            if has_kept {
+                kept_vec.push(b)
+            }
+        } else if !has_kept {
+            has_kept = true
+            kept_vec.reserve(bindings.len() - 1)
+            for prev_i in 0..bi {
+                kept_vec.push(bindings[prev_i])
+            }
+        }
+    }
+    let body_discarded = discarded && tables.parents[id.index] <= 1
+    folder_visit(prog, facts, ops, tables, built, mut f, body, body_discarded)
+    folder_rollback_scopes(mut f, saved_locals, saved_truths, saved_bound)
+    let kept_empty = if has_kept { kept_vec.len() == 0 } else { bindings.len() == 0 }
+    if kept_empty && !light_cljs.folding_eval.scoped_ov(prog, f.ov, body) {
+        if folder_adopt(prog, tables, built, mut f, id, body) is .Some(nk) {
+            folder_set_kind(mut f, id, move nk)
+            return
+        }
+    }
+    if has_kept {
+        folder_set_kind(mut f, id, .Let { bindings: move kept_vec, body })
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn folder_visit_if(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    id: light_cljs.ir.ExprId,
+    discarded: bool,
+    test_expr: light_cljs.ir.ExprId,
+    yes: light_cljs.ir.ExprId,
+    no: light_cljs.ir.ExprId
+) {
+    folder_visit(prog, facts, ops, tables, built, mut f, test_expr, false)
+    let branch_discarded = discarded && tables.parents[id.index] <= 1
+    let tk = light_cljs.folding_eval.overlay_kind(prog, f.ov, test_expr)
+    let truth: Option<bool> = match tk {
+        .Local(local) => {
+            if f.truths.contains(local.index.to_u32()) {
+                .Some(true)
+            } else {
+                light_cljs.folding_eval.literal_truth_ov(prog, f.ov, tk)
+            }
+        }
+        _ => light_cljs.folding_eval.literal_truth_ov(prog, f.ov, tk)
+    }
+    if truth is .Some(t) {
+        let branch = if t { yes } else { no }
+        folder_visit(prog, facts, ops, tables, built, mut f, branch, branch_discarded)
+        if folder_adopt(prog, tables, built, mut f, id, branch) is .Some(nk) {
+            folder_set_kind(mut f, id, move nk)
+            return
+        }
+    }
+    folder_visit(prog, facts, ops, tables, built, mut f, yes, branch_discarded)
+    folder_visit(prog, facts, ops, tables, built, mut f, no, branch_discarded)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn folder_visit_do(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    id: light_cljs.ir.ExprId,
+    discarded: bool,
+    items: [light_cljs.ir.ExprId]
+) {
+    let do_discarded = discarded && tables.parents[id.index] <= 1
+    let n = items.len()
+    let last = if n > 0 { n - 1 } else { 0 }
+    for i in 0..n {
+        folder_visit(prog, facts, ops, tables, built, mut f, items[i], do_discarded || i != last)
+    }
+    if tables.kept.contains(id.index) || n == 0 {
         return
     }
-    let kind = prog.exprs[id.index].kind
-    match kind {
-        .Global(global) => {
-            if tables.globals[global.index] is .Some((at, value)) {
-                if !tables.fenced.contains(id.index)
-                    && tables.position[id.index] != NOWHERE
-                    && tables.position[id.index] > at
-                {
-                    f.folded += 1
-                    folder_set_kind(mut f, id, value.clone())
-                }
-            }
-        }
-        .Local(local) => {
-            if f.locals.get_view(local.index.to_u32()) is .Some(val) {
-                let cloned = val.to_owned()
-                f.folded += 1
-                folder_set_kind(mut f, id, move cloned)
-            }
-        }
-        .Let { bindings, body } => {
-            let shared = body.index < f.ov.base_exprs && f.visited.contains(body.index)
-            let saved_locals = f.local_undo.len()
-            let saved_truths = f.truth_undo.len()
-            let saved_bound = f.bound_undo.len()
-            let has_kept = false
-            let kept_vec: Vec<light_cljs.ir.LocalInit> = []
-            for bi in 0..bindings.len() {
-                let b = bindings[bi]
-                let local = b.local
-                let init = b.init
-                folder_visit(prog, facts, ops, tables, built, mut f, init, false)
-                if !shared && !tables.assignable.contains(local.index) && folder_is_bound_candidate(prog, tables, f, init) {
-                    folder_push_bound(mut f, local, init)
-                }
-                let is_alias = !tables.pinned.contains(local.index)
-                    && !shared
-                    && match light_cljs.folding_eval.overlay_kind(prog, f.ov, init) {
-                        .Local(other) => !tables.assignable.contains(other.index)
-                        _ => false
-                    }
-                    && (folder_collection(prog, tables, mut f, init).is_some() || folder_keyed(prog, f, init).is_some())
-                let keep_binding = false
-                if tables.pinned.contains(local.index) || shared {
-                    if shared
-                        && !tables.pinned.contains(local.index)
-                        && tables.reads[local.index] == 0
-                        && light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init))
-                    {
-                        f.saw_shared_unread_let = true
-                    }
-                    keep_binding = true
-                } else if light_cljs.folding_eval.constant_of_kind_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init)).is_some()
-                    || is_alias
-                {
-                    let val = light_cljs.folding_eval.overlay_kind(prog, f.ov, init).to_owned()
-                    folder_push_local(mut f, local, move val)
-                    f.folded += 1
-                } else if tables.reads[local.index] == 0
-                    && light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init))
-                {
-                    f.folded += 1
-                } else {
-                    if light_cljs.folding_eval.literal_truth_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, init)) == .Some(true) {
-                        folder_push_truth(mut f, local)
-                    }
-                    keep_binding = true
-                }
-                if keep_binding {
-                    if has_kept {
-                        kept_vec.push(b)
-                    }
-                } else if !has_kept {
-                    has_kept = true
-                    kept_vec.reserve(bindings.len() - 1)
-                    for prev_i in 0..bi {
-                        kept_vec.push(bindings[prev_i])
-                    }
-                }
-            }
-            let body_discarded = discarded && tables.parents[id.index] <= 1
-            folder_visit(prog, facts, ops, tables, built, mut f, body, body_discarded)
-            folder_rollback_scopes(mut f, saved_locals, saved_truths, saved_bound)
-            let kept_empty = if has_kept { kept_vec.len() == 0 } else { bindings.len() == 0 }
-            if kept_empty && !light_cljs.folding_eval.scoped_ov(prog, f.ov, body) {
-                if folder_adopt(prog, tables, built, mut f, id, body) is .Some(nk) {
-                    folder_set_kind(mut f, id, move nk)
-                    return
-                }
-            }
-            if has_kept {
-                folder_set_kind(mut f, id, .Let { bindings: move kept_vec, body })
-            }
-        }
-        .If { test_expr, yes, no } => {
-            folder_visit(prog, facts, ops, tables, built, mut f, test_expr, false)
-            let branch_discarded = discarded && tables.parents[id.index] <= 1
-            let tk = light_cljs.folding_eval.overlay_kind(prog, f.ov, test_expr)
-            let truth: Option<bool> = match tk {
-                .Local(local) => {
-                    if f.truths.contains(local.index.to_u32()) {
-                        .Some(true)
-                    } else {
-                        light_cljs.folding_eval.literal_truth_ov(prog, f.ov, tk)
-                    }
-                }
-                _ => light_cljs.folding_eval.literal_truth_ov(prog, f.ov, tk)
-            }
-            if truth is .Some(t) {
-                let branch = if t { yes } else { no }
-                folder_visit(prog, facts, ops, tables, built, mut f, branch, branch_discarded)
-                if folder_adopt(prog, tables, built, mut f, id, branch) is .Some(nk) {
-                    folder_set_kind(mut f, id, move nk)
-                    return
-                }
-            }
-            folder_visit(prog, facts, ops, tables, built, mut f, yes, branch_discarded)
-            folder_visit(prog, facts, ops, tables, built, mut f, no, branch_discarded)
-        }
-        .BooleanHint(inner) => {
-            folder_visit(prog, facts, ops, tables, built, mut f, inner, false)
-            if light_cljs.folding_eval.constant_of_ov(prog, f.ov, inner) is .Some(c) {
-                if c.truth_is_js() {
-                    if folder_adopt(prog, tables, built, mut f, id, inner) is .Some(nk) {
-                        folder_set_kind(mut f, id, move nk)
-                    }
-                }
-            }
-        }
-        .Do(items) => {
-            let do_discarded = discarded && tables.parents[id.index] <= 1
-            let n = items.len()
-            let last = if n > 0 { n - 1 } else { 0 }
-            for i in 0..n {
-                folder_visit(prog, facts, ops, tables, built, mut f, items[i], do_discarded || i != last)
-            }
-            if tables.kept.contains(id.index) || n == 0 {
-                return
-            }
-            let has_forms = false
-            let forms_vec: Vec<light_cljs.ir.ExprId> = []
-            for i in 0..n {
-                let item = items[i]
-                let keep_item = (i == last && !do_discarded)
-                    || tables.kept.contains(item.index)
-                    || !light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, item))
-                if keep_item {
-                    if has_forms {
-                        forms_vec.push(item)
-                    }
-                } else if !has_forms {
-                    has_forms = true
-                    forms_vec.reserve(n - 1)
-                    for prev_i in 0..i {
-                        forms_vec.push(items[prev_i])
-                    }
-                }
-            }
-            let kept_len = if has_forms { forms_vec.len() } else { n }
-            f.folded += n - kept_len
-            if kept_len == 0 {
-                folder_set_kind(mut f, id, .Nil)
-                return
-            }
-            if kept_len == 1 {
-                let single = if has_forms { forms_vec[0] } else { items[0] }
-                if !light_cljs.folding_eval.scoped_ov(prog, f.ov, single) {
-                    if folder_adopt(prog, tables, built, mut f, id, single) is .Some(nk) {
-                        folder_set_kind(mut f, id, move nk)
-                        return
-                    }
-                }
-            }
+    let has_forms = false
+    let forms_vec: Vec<light_cljs.ir.ExprId> = []
+    for i in 0..n {
+        let item = items[i]
+        let keep_item = (i == last && !do_discarded)
+            || tables.kept.contains(item.index)
+            || !light_cljs.folding_eval.effect_free_ov(prog, f.ov, light_cljs.folding_eval.overlay_kind(prog, f.ov, item))
+        if keep_item {
             if has_forms {
-                folder_set_kind(mut f, id, .Do(move forms_vec))
+                forms_vec.push(item)
+            }
+        } else if !has_forms {
+            has_forms = true
+            forms_vec.reserve(n - 1)
+            for prev_i in 0..i {
+                forms_vec.push(items[prev_i])
             }
         }
-        .Call { callee, args } => {
-            folder_visit(prog, facts, ops, tables, built, mut f, callee, false)
-            for i in 0..args.len() {
-                folder_visit(prog, facts, ops, tables, built, mut f, args[i], false)
+    }
+    let kept_len = if has_forms { forms_vec.len() } else { n }
+    f.folded += n - kept_len
+    if kept_len == 0 {
+        folder_set_kind(mut f, id, .Nil)
+        return
+    }
+    if kept_len == 1 {
+        let single = if has_forms { forms_vec[0] } else { items[0] }
+        if !light_cljs.folding_eval.scoped_ov(prog, f.ov, single) {
+            if folder_adopt(prog, tables, built, mut f, id, single) is .Some(nk) {
+                folder_set_kind(mut f, id, move nk)
+                return
             }
-            let is_fenced = tables.fenced.contains(id.index)
-            let callee_core: Option<light_cljs.core_fn_id.CoreFnId> = match light_cljs.folding_eval.overlay_kind(prog, f.ov, callee) {
-                .CoreFn(c) => .Some(c)
-                _ => .None
-            }
-            match callee_core {
-                .Some(core) => {
-                    if !is_fenced {
-                        if folder_call(prog, facts, ops, tables, mut f, core, args.view_of()) is .Some(val) {
-                            f.folded += 1
-                            let nk = folder_constant_to_kind(mut f, move val)
-                            folder_set_kind(mut f, id, move nk)
-                            return
-                        }
-                        if folder_select(prog, facts, ops, tables, built, mut f, id, core, args.view_of()) is .Some(nk) {
-                            f.folded += 1
-                            folder_set_kind(mut f, id, move nk)
-                            return
-                        }
-                    }
-                    if folder_prefix(prog, facts, ops, tables, mut f, core, args.view_of()) is .Some(new_args) {
-                        f.folded += 1
-                        folder_set_kind(mut f, id, .Call { callee, args: move new_args })
-                        return
-                    }
-                }
-                .None => {
-                    if args.len() == 0 && !is_fenced && !tables.kept.contains(id.index) {
-                        if called_global_ov(prog, f.ov, callee) is .Some(global) {
-                            if tables.returns[global.index] is .Some((at, value)) {
-                                if tables.position[id.index] != NOWHERE && tables.position[id.index] > at {
-                                    f.folded += 1
-                                    folder_set_kind(mut f, id, value.clone())
-                                    return
-                                }
-                            }
-                        }
-                    }
-                    if !is_fenced {
-                        if folder_invoke(prog, facts, tables, built, mut f, id, callee, args.view_of()) is .Some(nk) {
-                            f.folded += 1
-                            folder_set_kind(mut f, id, move nk)
-                            return
-                        }
-                    }
-                }
-            }
-            folder_member_set(prog, facts, tables, built, mut f, callee, args.view_of())
         }
+    }
+    if has_forms {
+        folder_set_kind(mut f, id, .Do(move forms_vec))
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn folder_visit_call(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    id: light_cljs.ir.ExprId,
+    callee: light_cljs.ir.ExprId,
+    args: [light_cljs.ir.ExprId]
+) {
+    folder_visit(prog, facts, ops, tables, built, mut f, callee, false)
+    for i in 0..args.len() {
+        folder_visit(prog, facts, ops, tables, built, mut f, args[i], false)
+    }
+    let is_fenced = tables.fenced.contains(id.index)
+    let callee_core: Option<light_cljs.core_fn_id.CoreFnId> = match light_cljs.folding_eval.overlay_kind(prog, f.ov, callee) {
+        .CoreFn(c) => .Some(c)
+        _ => .None
+    }
+    match callee_core {
+        .Some(core) => {
+            if !is_fenced {
+                if folder_call(prog, facts, ops, tables, mut f, core, args) is .Some(val) {
+                    f.folded += 1
+                    let nk = folder_constant_to_kind(mut f, move val)
+                    folder_set_kind(mut f, id, move nk)
+                    return
+                }
+                if folder_select(prog, facts, ops, tables, built, mut f, id, core, args) is .Some(nk) {
+                    f.folded += 1
+                    folder_set_kind(mut f, id, move nk)
+                    return
+                }
+            }
+            if folder_prefix(prog, facts, ops, tables, mut f, core, args) is .Some(new_args) {
+                f.folded += 1
+                folder_set_kind(mut f, id, .Call { callee, args: move new_args })
+                return
+            }
+        }
+        .None => {
+            if args.len() == 0 && !is_fenced && !tables.kept.contains(id.index) {
+                if called_global_ov(prog, f.ov, callee) is .Some(global) {
+                    if tables.returns[global.index] is .Some((at, value)) {
+                        if tables.position[id.index] != NOWHERE && tables.position[id.index] > at {
+                            f.folded += 1
+                            folder_set_kind(mut f, id, value.clone())
+                            return
+                        }
+                    }
+                }
+            }
+            if !is_fenced {
+                if folder_invoke(prog, facts, tables, built, mut f, id, callee, args) is .Some(nk) {
+                    f.folded += 1
+                    folder_set_kind(mut f, id, move nk)
+                    return
+                }
+            }
+        }
+    }
+    folder_member_set(prog, facts, tables, built, mut f, callee, args)
+}
+
+@cold
+@overflow(wrap)
+priv fn folder_visit_rare(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    kind: light_cljs.ir.ExprKind
+) {
+    match kind {
         .Var { value, metadata, .. } => {
             folder_check_skipped_unread_let(prog, tables, mut f, value)
             if metadata is .Some(m) {
@@ -2102,11 +2121,73 @@ priv fn folder_visit(
         }
         _ => {
             let children: Vec<light_cljs.ir.ExprId> = []
-            light_cljs.ir.push_children(kind, mut children)
+            light_cljs.program_fragment.push_children_fast(kind, mut children)
             for ci in 0..children.len() {
                 folder_visit(prog, facts, ops, tables, built, mut f, children[ci], false)
             }
         }
+    }
+}
+
+@overflow(wrap)
+priv fn folder_visit(
+    prog: light_cljs.ir.Program,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    tables: FoldTables,
+    built: [bool],
+    mut f: Folder,
+    id: light_cljs.ir.ExprId,
+    discarded: bool
+) {
+    if id.index >= f.ov.base_exprs || f.visited.set(id.index) {
+        return
+    }
+    let kind = prog.exprs[id.index].kind
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType | .DefProtocol { .. } => ()
+        .Global(global) => {
+            if tables.globals[global.index] is .Some((at, value)) {
+                if !tables.fenced.contains(id.index)
+                    && tables.position[id.index] != NOWHERE
+                    && tables.position[id.index] > at
+                {
+                    f.folded += 1
+                    folder_set_kind(mut f, id, value.clone())
+                }
+            }
+        }
+        .Local(local) => {
+            if f.locals.get_view(local.index.to_u32()) is .Some(val) {
+                let cloned = val.to_owned()
+                f.folded += 1
+                folder_set_kind(mut f, id, move cloned)
+            }
+        }
+        .Let { bindings, body } => {
+            folder_visit_let(prog, facts, ops, tables, built, mut f, id, discarded, bindings.view_of(), body)
+        }
+        .If { test_expr, yes, no } => {
+            folder_visit_if(prog, facts, ops, tables, built, mut f, id, discarded, test_expr, yes, no)
+        }
+        .BooleanHint(inner) => {
+            folder_visit(prog, facts, ops, tables, built, mut f, inner, false)
+            if light_cljs.folding_eval.constant_of_ov(prog, f.ov, inner) is .Some(c) {
+                if c.truth_is_js() {
+                    if folder_adopt(prog, tables, built, mut f, id, inner) is .Some(nk) {
+                        folder_set_kind(mut f, id, move nk)
+                    }
+                }
+            }
+        }
+        .Do(items) => {
+            folder_visit_do(prog, facts, ops, tables, built, mut f, id, discarded, items.view_of())
+        }
+        .Call { callee, args } => {
+            folder_visit_call(prog, facts, ops, tables, built, mut f, id, callee, args.view_of())
+        }
+        _ => folder_visit_rare(prog, facts, ops, tables, built, mut f, kind)
     }
 }
 
@@ -2240,13 +2321,13 @@ priv fn fold_do_spine(
 priv fn reachable_reads_and_lets_into(
     prog: light_cljs.ir.Program,
     mut reached: light_cljs.bitset.BitSet,
-    mut reads: Vec<u32>,
+    mut reads: light_cljs.bitset.BitSet,
     mut lets: Vec<u64>,
     mut pending: Vec<light_cljs.ir.ExprId>,
     mut children: Vec<light_cljs.ir.ExprId>
 ) {
     reached.reset_all()
-    for r in mut reads { r = 0 }
+    reads.reset_all()
     lets.clear()
     pending.clear()
     let _ = reached.set(prog.root.index)
@@ -2256,27 +2337,22 @@ priv fn reachable_reads_and_lets_into(
         let kind = prog.exprs[id.index].kind
         match kind {
             .Local(local) => {
-                reads[local.index] = sat_inc_u32(reads[local.index])
+                let _ = reads.set(local.index)
                 continue
             }
             .Let { .. } => lets.push(id.index)
             _ => ()
         }
         children.clear()
-        push_children_fold(kind, mut children)
-        for ci in 0..children.len() {
-            let child = children[ci]
-            if !reached.set(child.index) {
-                pending.push(child)
-            }
-        }
+        light_cljs.program_fragment.push_children_bitset(kind, mut reached, mut pending)
     }
 }
 
+@overflow(wrap)
 priv fn reachable_reads_and_lets_with_slots(
     prog: light_cljs.ir.Program,
     mut reached: light_cljs.bitset.BitSet,
-    mut reads: Vec<u32>,
+    mut reads: light_cljs.bitset.BitSet,
     mut lets: Vec<u64>,
     mut pending: Vec<light_cljs.ir.ExprId>,
     mut children: Vec<light_cljs.ir.ExprId>,
@@ -2299,8 +2375,7 @@ priv fn reachable_reads_and_lets_with_slots(
         }
         _ => ()
     }
-    let num_s = slots.count * 2
-    if num_s > top_items.len() { num_s = top_items.len() }
+    let num_s = light_cljs.scheduler.slice_count(slots, top_items.len(), 32, 8)
     let chunk = (top_items.len() + num_s - 1) / num_s
     let actual = (top_items.len() + chunk - 1) / chunk
     let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -2311,79 +2386,46 @@ priv fn reachable_reads_and_lets_with_slots(
         let local_reads: Vec<u32> = []
         let local_lets: Vec<u64> = []
         let lpending: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(en - st + 64)
-        let lchildren: Vec<light_cljs.ir.ExprId> = []
-        let hit_root = for ti in st..en {
+        for ti in st..en {
             let item = top_items[ti]
-            if item.index == prog.root.index {
-                break true
-            }
             if !local_reached.set(item.index) {
                 lpending.push(item)
             }
-        } else { false }
-        if !hit_root {
-            while lpending.len() > 0 {
-                let id = lpending.pop() catch { std.NotFound { .. } => break }
-                let kind = prog.exprs[id.index].kind
-                match kind {
-                    .Local(local) => {
-                        local_reads.push(local.index.to_u32())
-                        continue
-                    }
-                    .Let { .. } => local_lets.push(id.index)
-                    _ => ()
-                }
-                lchildren.clear()
-                push_children_fold(kind, mut lchildren)
-                for ci in 0..lchildren.len() {
-                    let child = lchildren[ci]
-                    if child.index == prog.root.index {
-                        hit_root = true
-                        break
-                    }
-                    if !local_reached.set(child.index) {
-                        lpending.push(child)
-                    }
-                }
-                if hit_root { break }
-            }
         }
-        (hit_root, move local_reached, move local_reads, move local_lets)
+        while lpending.len() > 0 {
+            let id = lpending.pop() catch { std.NotFound { .. } => break }
+            let kind = prog.exprs[id.index].kind
+            match kind {
+                .Local(local) => {
+                    local_reads.push(local.index.to_u32())
+                    continue
+                }
+                .Let { .. } => local_lets.push(id.index)
+                _ => ()
+            }
+            light_cljs.program_fragment.push_children_bitset(kind, mut local_reached, mut lpending)
+        }
+        (move local_reached, move local_reads, move local_lets)
+    }
+    let reach_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(parts.len())
+    for part_elem in mut parts {
+        reach_parts.push(std.mem.replace(mut part_elem.0, light_cljs.bitset.BitSet { words: [], len: 0 }))
     }
     reached.reset_all()
     let _ = reached.set(prog.root.index)
-    let overlaps = false
-    for sidx in 0..parts.len() {
-        if parts[sidx].0 {
-            overlaps = true
-            break
-        }
-        let wlen = parts[sidx].1.words.len()
-        for wi in 0..wlen {
-            if (reached.words[wi] & parts[sidx].1.words[wi]) != 0 {
-                overlaps = true
-                break
-            }
-        }
-        if overlaps { break }
-        let _ = reached.union_with(parts[sidx].1)
-    }
+    let overlaps = light_cljs.bitset.check_disjoint_and_union_with_slots(mut reached, reach_parts.view_of(), slots)
+    light_cljs.bitset.drop_bitsets_with_slots(mut reach_parts, slots)
     if overlaps {
         reachable_reads_and_lets_into(prog, mut reached, mut reads, mut lets, mut pending, mut children)
         return
     }
-    for r in mut reads { r = 0 }
+    reads.reset_all()
     lets.clear()
     for sidx in 0..parts.len() {
-        let lr = parts[sidx].2
-        for i in 0..lr.len() {
-            let li = lr[i].to_u64()
-            reads[li] = sat_inc_u32(reads[li])
-        }
-        let ll = parts[sidx].3
-        for i in 0..ll.len() {
-            lets.push(ll[i])
-        }
+        let lr = parts[sidx].1
+        for i in 0..lr.len() { let _ = reads.set(lr[i].to_u64()) }
+        let ll = parts[sidx].2
+        for i in 0..ll.len() { lets.push(ll[i]) }
     }
 }
 
@@ -2397,8 +2439,7 @@ priv fn sweep_with_slots(
 ) -> u64 needs { std.tasks.Tasks } {
     let total_folded: u64 = 0
     let reached = light_cljs.bitset.BitSet.new(prog.exprs.len())
-    let reads: Vec<u32> = Vec.with_capacity(prog.locals.len())
-    for _ in 0..prog.locals.len() { reads.push(0) }
+    let reads = light_cljs.bitset.BitSet.new(prog.locals.len())
     let lets: Vec<u64> = []
     let pending: Vec<light_cljs.ir.ExprId> = []
     let children: Vec<light_cljs.ir.ExprId> = []
@@ -2419,7 +2460,7 @@ priv fn sweep_with_slots(
                     orig_len = bindings.len()
                     for bi in 0..orig_len {
                         let b = bindings[bi]
-                        let keep_binding = reads[b.local.index] > 0
+                        let keep_binding = reads.contains(b.local.index)
                             || pinned.contains(b.local.index)
                             || !light_cljs.folding_eval.effect_free(prog, prog.exprs[b.init.index].kind)
                         if keep_binding {
@@ -2582,12 +2623,8 @@ priv fn scan_fold_arena_with_slots(
     }
     let globals = prog.globals.len()
     let locals = prog.locals.len()
-    let def_counts: Vec<u32> = Vec.with_capacity(globals)
-    let def_exprs: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(globals)
-    for _ in 0..globals {
-        def_counts.push(0)
-        def_exprs.push(.None)
-    }
+    let def_counts = std.Vec.filled(globals, 0u32)
+    let def_exprs: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(globals, .None)
     let assigned = light_cljs.bitset.BitSet.new(globals)
     let pinned = light_cljs.bitset.BitSet.new(locals)
     let assignable = light_cljs.bitset.BitSet.new(locals)
@@ -2598,8 +2635,7 @@ priv fn scan_fold_arena_with_slots(
         let _ = pinned.set(loc.index)
         let _ = assignable.set(loc.index)
     }
-    let num_slices = slots.count * 2
-    if num_slices > count { num_slices = count }
+    let num_slices = light_cljs.scheduler.slice_count(slots, count, 4096, slots.count)
     let chunk = (count + num_slices - 1) / num_slices
     let actual = (count + chunk - 1) / chunk
     let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -2662,6 +2698,7 @@ priv fn shift_fold_dispatch(mut ms: Vec<light_cljs.ir.DispatchMethod>, base_e: u
     for m in mut ms { m.method.body = shift_fold_id(m.method.body, base_e, shift_e) }
 }
 
+@overflow(wrap)
 priv fn shift_fold_kind(move kind: light_cljs.ir.ExprKind, base_e: u64, shift_e: u64, base_s: u64, shift_s: u64) -> light_cljs.ir.ExprKind {
     if shift_e == 0 && shift_s == 0 { return move kind }
     match kind {
@@ -2759,6 +2796,222 @@ priv fn shift_fold_kind(move kind: light_cljs.ir.ExprKind, base_e: u64, shift_e:
 
 /// Fold `program` in place using precomputed `ProgramFacts` and `slots` CPU
 /// work slots, returning how many expressions were rewritten.
+@inline(never)
+@overflow(wrap)
+priv fn fold_pre_collections(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    forms: TopForms,
+    mut tables: FoldTables
+) -> (light_cljs.bitset.BitSet, u64, bool) {
+    let pre_positions: Vec<u32> = []
+    for ci in 0..tables.collections.len() {
+        if tables.collections[ci] is .Some((at, _)) { pre_positions.push(at) }
+    }
+    pre_positions.sort()
+    let pre_folded_defs = light_cljs.bitset.BitSet.new(forms.top.len())
+    let folded: u64 = 0
+    let saw_shared = false
+    if !pre_positions.is_empty() {
+        let pv = light_cljs.bitset.BitSet.new(prog.exprs.len())
+        for si in 0..forms.spine_dos.len() { let _ = pv.set(forms.spine_dos[si].0.index) }
+        let pf = folder_new(prog, move pv)
+        let last_p: u32 = NOWHERE
+        for pi in 0..pre_positions.len() {
+            let pos = pre_positions[pi]
+            if pos == last_p || pos.to_u64() >= forms.top.len() { continue }
+            last_p = pos
+            let _ = pre_folded_defs.set(pos.to_u64())
+            pf.visited.resize(prog.exprs.len())
+            folder_visit(prog, facts, ops, tables, built, mut pf, forms.top[pos.to_u64()], forms.top_discarded[pos.to_u64()])
+        }
+        folded += pf.folded
+        saw_shared = pf.saw_shared_unread_let
+        let pre_added = apply_fold_delta_reuse(mut prog, mut built, mut pf)
+        if pre_added > 0 {
+            let new_len = prog.exprs.len()
+            if tables.position.len() < new_len {
+                tables.position.reserve(new_len - tables.position.len())
+                while tables.position.len() < new_len { tables.position.push(NOWHERE) }
+            }
+            if tables.parents.len() < new_len {
+                tables.parents.reserve(new_len - tables.parents.len())
+                while tables.parents.len() < new_len { tables.parents.push(1) }
+            }
+            tables.kept.resize(new_len)
+            tables.fenced.resize(new_len)
+        }
+    }
+    (move pre_folded_defs, folded, saw_shared)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fold_parallel_slices(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    forms: TopForms,
+    item_weights: [u32],
+    mut tables: FoldTables,
+    pre_folded_defs: light_cljs.bitset.BitSet,
+    slots: light_cljs.scheduler.Slots
+) -> (bool, u64, bool) needs { std.tasks.Tasks } {
+    let base_e0 = prog.exprs.len()
+    let base_s0 = prog.strings.len()
+    let num_slices = light_cljs.scheduler.slice_count(slots, forms.top.len(), 32, 10)
+    let slice_bounds: Vec<(u64, u64)> = Vec.with_capacity(num_slices)
+    let total_weight: u64 = 0
+    for wi in 0..item_weights.len() { total_weight += item_weights[wi].to_u64() }
+    if total_weight > 0 && item_weights.len() == forms.top.len() {
+        let target_per = (total_weight + num_slices - 1) / num_slices
+        let cur_start: u64 = 0
+        let cur_w: u64 = 0
+        for wi in 0..forms.top.len() {
+            cur_w += item_weights[wi].to_u64()
+            let remaining_slices = num_slices - slice_bounds.len()
+            if remaining_slices <= 1 {
+                slice_bounds.push((cur_start, forms.top.len()))
+                break
+            }
+            if cur_w >= target_per {
+                slice_bounds.push((cur_start, wi + 1))
+                cur_start = wi + 1
+                cur_w = 0
+            }
+        }
+        if slice_bounds.is_empty() || slice_bounds[slice_bounds.len() - 1].1 < forms.top.len() {
+            let s = if slice_bounds.is_empty() { 0 } else { slice_bounds[slice_bounds.len() - 1].1 }
+            if s < forms.top.len() {
+                slice_bounds.push((s, forms.top.len()))
+            }
+        }
+    } else {
+        let chunk = (forms.top.len() + num_slices - 1) / num_slices
+        let s: u64 = 0
+        while s < forms.top.len() {
+            let e = s + chunk
+            if e > forms.top.len() { e = forms.top.len() }
+            slice_bounds.push((s, e))
+            s = e
+        }
+    }
+    let actual = slice_bounds.len()
+    let slice_outs = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let (st, en) = slice_bounds[sidx]
+        let sv = light_cljs.bitset.BitSet.new(base_e0)
+        let sf = folder_new(prog, move sv)
+        for ti in st..en {
+            if pre_folded_defs.contains(ti) || forms.spine_bits.contains(forms.top[ti].index) { continue }
+            folder_visit(prog, facts, ops, tables, built, mut sf, forms.top[ti], forms.top_discarded[ti])
+        }
+        let b_updates: Vec<(u64, bool)> = []
+        let bks = sf.built_overrides.keys_view()
+        for bi in 0..bks.len() {
+            let bk = bks[bi]
+            b_updates.push((bk, sf.built_overrides.get_cloned(bk) ?? false))
+        }
+        (move sf.visited, move sf.ov.replacements, move sf.ov.new_exprs, move sf.ov.new_strings, move b_updates, sf.folded, sf.saw_shared_unread_let)
+    }
+    let vis_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(slice_outs.len())
+    for so_elem in mut slice_outs {
+        vis_parts.push(std.mem.replace(mut so_elem.0, light_cljs.bitset.BitSet { words: [], len: 0 }))
+    }
+    let seen_any = forms.spine_bits.clone_bits()
+    let overlaps = light_cljs.bitset.check_disjoint_and_union_with_slots(mut seen_any, vis_parts.view_of(), slots)
+    light_cljs.bitset.drop_bitsets_with_slots(mut vis_parts, slots)
+    let folded: u64 = 0
+    let saw_shared = false
+    if !overlaps {
+        for so in mut slice_outs {
+            let shift_e = prog.exprs.len() - base_e0
+            let shift_s = prog.strings.len() - base_s0
+            let ns = std.mem.replace(mut so.3, [])
+            for s in move ns { prog.strings.push(move s) }
+            let ne = std.mem.replace(mut so.2, [])
+            for e in move ne {
+                e.kind = shift_fold_kind(move e.kind, base_e0, shift_e, base_s0, shift_s)
+                prog.exprs.push(move e)
+            }
+            if built.len() < prog.exprs.len() {
+                built.reserve(prog.exprs.len() - built.len())
+                while built.len() < prog.exprs.len() { built.push(false) }
+            }
+            let repls = std.mem.replace(mut so.1, [])
+            for pair in move repls {
+                prog.exprs[pair.0.index].kind = shift_fold_kind(move pair.1, base_e0, shift_e, base_s0, shift_s)
+            }
+            let bus = std.mem.replace(mut so.4, [])
+            for bi in 0..bus.len() {
+                let (idx, val) = bus[bi]
+                if idx < built.len() { built[idx] = val }
+            }
+            folded += so.5
+            saw_shared = saw_shared || so.6
+        }
+        let final_len = prog.exprs.len()
+        tables.kept.resize(final_len)
+        tables.fenced.resize(final_len)
+    }
+    (!overlaps, folded, saw_shared)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fold_serial_batches(
+    mut prog: light_cljs.ir.Program,
+    mut built: Vec<bool>,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    forms: TopForms,
+    mut tables: FoldTables
+) -> (u64, bool) {
+    let visited = light_cljs.bitset.BitSet.new(prog.exprs.len())
+    for si in 0..forms.spine_dos.len() {
+        let _ = visited.set(forms.spine_dos[si].0.index)
+    }
+    let f = folder_new(prog, move visited)
+    let folded: u64 = 0
+    let saw_shared = false
+    let batch_start: u64 = 0
+    while batch_start < forms.top.len() {
+        let batch_end = batch_start + FLUSH_BATCH
+        if batch_end > forms.top.len() {
+            batch_end = forms.top.len()
+        }
+        f.visited.resize(prog.exprs.len())
+        for ti in batch_start..batch_end {
+            folder_visit(prog, facts, ops, tables, built, mut f, forms.top[ti], forms.top_discarded[ti])
+        }
+        folded += f.folded
+        saw_shared = saw_shared || f.saw_shared_unread_let
+        let added = apply_fold_delta_reuse(mut prog, mut built, mut f)
+        if added > 0 {
+            let new_len = prog.exprs.len()
+            if tables.position.len() < new_len {
+                tables.position.reserve(new_len - tables.position.len())
+                while tables.position.len() < new_len {
+                    tables.position.push(NOWHERE)
+                }
+            }
+            if tables.parents.len() < new_len {
+                tables.parents.reserve(new_len - tables.parents.len())
+                while tables.parents.len() < new_len {
+                    tables.parents.push(1)
+                }
+            }
+            tables.kept.resize(new_len)
+            tables.fenced.resize(new_len)
+        }
+        batch_start = batch_end
+    }
+    (folded, saw_shared)
+}
+
+@overflow(wrap)
 pub fn fold_with_facts_with_slots(
     mut prog: light_cljs.ir.Program,
     mut built: Vec<bool>,
@@ -2818,185 +3071,21 @@ pub fn fold_with_facts_with_slots(
     if forms.root_is_do && !forms.spine_shared && !reach.saw_spine_edge && forms.top.len() > 0 {
         let par_applied = false
         if can_par {
-            // Pre-fold ^:const collection defs serially in top-level order.
-            let pre_positions: Vec<u32> = []
-            for ci in 0..tables.collections.len() {
-                if tables.collections[ci] is .Some((at, _)) { pre_positions.push(at) }
-            }
-            pre_positions.sort()
-            let pre_folded_defs = light_cljs.bitset.BitSet.new(forms.top.len())
-            if !pre_positions.is_empty() {
-                let pv = light_cljs.bitset.BitSet.new(prog.exprs.len())
-                for si in 0..forms.spine_dos.len() { let _ = pv.set(forms.spine_dos[si].0.index) }
-                let pf = folder_new(prog, move pv)
-                let last_p: u32 = NOWHERE
-                for pi in 0..pre_positions.len() {
-                    let pos = pre_positions[pi]
-                    if pos == last_p || pos.to_u64() >= forms.top.len() { continue }
-                    last_p = pos
-                    let _ = pre_folded_defs.set(pos.to_u64())
-                    pf.visited.resize(prog.exprs.len())
-                    folder_visit(prog, facts, ops, tables, built, mut pf, forms.top[pos.to_u64()], forms.top_discarded[pos.to_u64()])
-                }
-                total_folded += pf.folded
-                saw_shared_unread_let = saw_shared_unread_let || pf.saw_shared_unread_let
-                let pre_added = apply_fold_delta_reuse(mut prog, mut built, mut pf)
-                if pre_added > 0 {
-                    let new_len = prog.exprs.len()
-                    if tables.position.len() < new_len {
-                        tables.position.reserve(new_len - tables.position.len())
-                        while tables.position.len() < new_len { tables.position.push(NOWHERE) }
-                    }
-                    if tables.parents.len() < new_len {
-                        tables.parents.reserve(new_len - tables.parents.len())
-                        while tables.parents.len() < new_len { tables.parents.push(1) }
-                    }
-                    tables.kept.resize(new_len)
-                    tables.fenced.resize(new_len)
-                }
-            }
-            let base_e0 = prog.exprs.len()
-            let base_s0 = prog.strings.len()
-            let num_slices = slots.count * 2
-            if num_slices > forms.top.len() { num_slices = forms.top.len() }
-            // Weight-balance top-level form ranges by reach.item_weights.
-            let slice_bounds: Vec<(u64, u64)> = Vec.with_capacity(num_slices)
-            let total_weight: u64 = 0
-            for wi in 0..reach.item_weights.len() { total_weight += reach.item_weights[wi].to_u64() }
-            if total_weight > 0 && reach.item_weights.len() == forms.top.len() {
-                let target_per = (total_weight + num_slices - 1) / num_slices
-                let cur_start: u64 = 0
-                let cur_w: u64 = 0
-                for wi in 0..forms.top.len() {
-                    cur_w += reach.item_weights[wi].to_u64()
-                    let remaining_slices = num_slices - slice_bounds.len()
-                    if remaining_slices <= 1 {
-                        slice_bounds.push((cur_start, forms.top.len()))
-                        break
-                    }
-                    if cur_w >= target_per {
-                        slice_bounds.push((cur_start, wi + 1))
-                        cur_start = wi + 1
-                        cur_w = 0
-                    }
-                }
-                if slice_bounds.is_empty() || slice_bounds[slice_bounds.len() - 1].1 < forms.top.len() {
-                    let s = if slice_bounds.is_empty() { 0 } else { slice_bounds[slice_bounds.len() - 1].1 }
-                    if s < forms.top.len() {
-                        slice_bounds.push((s, forms.top.len()))
-                    }
-                }
-            } else {
-                let chunk = (forms.top.len() + num_slices - 1) / num_slices
-                let s: u64 = 0
-                while s < forms.top.len() {
-                    let e = s + chunk
-                    if e > forms.top.len() { e = forms.top.len() }
-                    slice_bounds.push((s, e))
-                    s = e
-                }
-            }
-            let actual = slice_bounds.len()
-            let slice_outs = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
-                let (st, en) = slice_bounds[sidx]
-                let sv = light_cljs.bitset.BitSet.new(base_e0)
-                let sf = folder_new(prog, move sv)
-                for ti in st..en {
-                    if pre_folded_defs.contains(ti) || forms.spine_bits.contains(forms.top[ti].index) { continue }
-                    folder_visit(prog, facts, ops, tables, built, mut sf, forms.top[ti], forms.top_discarded[ti])
-                }
-                let b_updates: Vec<(u64, bool)> = []
-                let bks = sf.built_overrides.keys_view()
-                for bi in 0..bks.len() {
-                    let bk = bks[bi]
-                    b_updates.push((bk, sf.built_overrides.get_cloned(bk) ?? false))
-                }
-                (move sf.visited, move sf.ov.replacements, move sf.ov.new_exprs, move sf.ov.new_strings, move b_updates, sf.folded, sf.saw_shared_unread_let)
-            }
-            let seen_any = forms.spine_bits.clone_bits()
-            let overlaps = false
-            for sidx in 0..slice_outs.len() {
-                let wlen = slice_outs[sidx].0.words.len()
-                for wi in 0..wlen {
-                    if (seen_any.words[wi] & slice_outs[sidx].0.words[wi]) != 0 {
-                        overlaps = true
-                        break
-                    }
-                }
-                if overlaps { break }
-                let _ = seen_any.union_with(slice_outs[sidx].0)
-            }
-            if !overlaps {
-                par_applied = true
-                for so in mut slice_outs {
-                    let shift_e = prog.exprs.len() - base_e0
-                    let shift_s = prog.strings.len() - base_s0
-                    let ns = std.mem.replace(mut so.3, [])
-                    for s in move ns { prog.strings.push(move s) }
-                    let ne = std.mem.replace(mut so.2, [])
-                    for e in move ne {
-                        e.kind = shift_fold_kind(move e.kind, base_e0, shift_e, base_s0, shift_s)
-                        prog.exprs.push(move e)
-                    }
-                    if built.len() < prog.exprs.len() {
-                        built.reserve(prog.exprs.len() - built.len())
-                        while built.len() < prog.exprs.len() { built.push(false) }
-                    }
-                    let repls = std.mem.replace(mut so.1, [])
-                    for pair in move repls {
-                        prog.exprs[pair.0.index].kind = shift_fold_kind(move pair.1, base_e0, shift_e, base_s0, shift_s)
-                    }
-                    let bus = std.mem.replace(mut so.4, [])
-                    for bi in 0..bus.len() {
-                        let (idx, val) = bus[bi]
-                        if idx < built.len() { built[idx] = val }
-                    }
-                    total_folded += so.5
-                    saw_shared_unread_let = saw_shared_unread_let || so.6
-                }
-                let final_len = prog.exprs.len()
-                tables.kept.resize(final_len)
-                tables.fenced.resize(final_len)
-            }
+            let (pre_folded_defs, pre_folded, pre_shared) =
+                fold_pre_collections(mut prog, mut built, facts, ops, forms, mut tables)
+            total_folded += pre_folded
+            saw_shared_unread_let = saw_shared_unread_let || pre_shared
+            let (applied, par_folded, par_shared) =
+                fold_parallel_slices(mut prog, mut built, facts, ops, forms, reach.item_weights.view_of(), mut tables, pre_folded_defs, slots)
+            par_applied = applied
+            total_folded += par_folded
+            saw_shared_unread_let = saw_shared_unread_let || par_shared
         }
         if !par_applied {
-            let visited = light_cljs.bitset.BitSet.new(prog.exprs.len())
-            for si in 0..forms.spine_dos.len() {
-                let _ = visited.set(forms.spine_dos[si].0.index)
-            }
-            let f = folder_new(prog, move visited)
-            let batch_start: u64 = 0
-            while batch_start < forms.top.len() {
-                let batch_end = batch_start + FLUSH_BATCH
-                if batch_end > forms.top.len() {
-                    batch_end = forms.top.len()
-                }
-                f.visited.resize(prog.exprs.len())
-                for ti in batch_start..batch_end {
-                    folder_visit(prog, facts, ops, tables, built, mut f, forms.top[ti], forms.top_discarded[ti])
-                }
-                total_folded += f.folded
-                saw_shared_unread_let = saw_shared_unread_let || f.saw_shared_unread_let
-                let added = apply_fold_delta_reuse(mut prog, mut built, mut f)
-                if added > 0 {
-                    let new_len = prog.exprs.len()
-                    if tables.position.len() < new_len {
-                        tables.position.reserve(new_len - tables.position.len())
-                        while tables.position.len() < new_len {
-                            tables.position.push(NOWHERE)
-                        }
-                    }
-                    if tables.parents.len() < new_len {
-                        tables.parents.reserve(new_len - tables.parents.len())
-                        while tables.parents.len() < new_len {
-                            tables.parents.push(1)
-                        }
-                    }
-                    tables.kept.resize(new_len)
-                    tables.fenced.resize(new_len)
-                }
-                batch_start = batch_end
-            }
+            let (ser_folded, ser_shared) =
+                fold_serial_batches(mut prog, mut built, facts, ops, forms, mut tables)
+            total_folded += ser_folded
+            saw_shared_unread_let = saw_shared_unread_let || ser_shared
         }
         total_folded += fold_do_spine(mut prog, mut built, forms.spine_dos, tables.kept, tables.fenced, tables.parents)
     } else {

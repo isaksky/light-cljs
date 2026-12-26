@@ -308,7 +308,7 @@ priv fn build_use_index(prog: light_cljs.ir.Program) -> Option<UseIndex> {
             }
             _ => {
                 children.clear()
-                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
                 for i in 0..children.len() {
                     push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, children[i], frame)
                 }

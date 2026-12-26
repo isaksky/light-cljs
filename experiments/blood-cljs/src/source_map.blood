@@ -101,17 +101,16 @@ pub fn Marks.shift(mut m: Marks, from: u64, delta: i64) {
     }
 }
 
+@overflow(wrap)
 pub fn Marks.split_off(mut m: Marks, start: u64) -> Vec<Mark> {
-    let out: Vec<Mark> = []
     if start >= m.list.len() {
-        return out
+        return []
     }
+    let out: Vec<Mark> = Vec.with_capacity(m.list.len() - start)
     for i in start..m.list.len() {
         out.push(m.list[i])
     }
-    while m.list.len() > start {
-        let _ = m.list.pop() catch { std.NotFound { .. } => break }
-    }
+    m.list.truncate(start)
     out
 }
 
@@ -215,9 +214,7 @@ pub fn Marks.relocate(mut m: Marks, relocate: (u64) -> Option<u64>) {
             .None => {}
         }
     }
-    while m.list.len() > write {
-        let _ = m.list.pop() catch { std.NotFound { .. } => break }
-    }
+    m.list.truncate(write)
 }
 
 priv fn is_ascii_ws(b: u8) -> bool {

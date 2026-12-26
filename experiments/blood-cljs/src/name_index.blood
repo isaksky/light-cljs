@@ -59,11 +59,15 @@ pub fn hash_pair(ns: str, name: str) -> u64 {
     h
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn hamt_bit(hash: u64, shift: u32) -> u32 {
     let idx: u32 = ((hash >> shift) & 31).to_u32()
     1u32 << idx
 }
 
+@inline(always)
+@overflow(wrap)
 priv fn hamt_pos(bitmap: u32, bit: u32) -> u64 {
     (bitmap & (bit - 1)).popcount().to_u64()
 }
@@ -167,57 +171,99 @@ priv fn insert_at(
     value: light_cljs.ir.GlobalId,
     shift: u32
 ) -> InsertOut {
-    let leaf_info: Option<(u64, Vec<NameEntry>)> = match store.nodes[node_id] {
-        .Leaf { hash: oh, entries } => .Some((oh, clone_entries(entries)))
-        .Branch { .. } => .None
-    }
-    if leaf_info is .Some((old_hash, entries)) {
-        if old_hash != hash {
-            let new_leaf = alloc_node(mut store, .Leaf {
-                hash,
-                entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
-            })
-            let branch = join_nodes(mut store, node_id, old_hash, new_leaf, hash, shift)
-            return InsertOut { node_id: branch, prev: .None }
-        }
-        for i in 0..entries.len() {
-            if entries[i].key.ns == ns && entries[i].key.name == name {
-                let old_val = entries[i].value
-                if old_val == value {
-                    return InsertOut { node_id, prev: .Some(value) }
+    let action: u8 = 0
+    let old_hash: u64 = 0
+    let hit_idx: u64 = 0
+    let hit_val = value
+    let branch_bitmap: u32 = 0
+    let branch_child: u64 = 0
+    let branch_pos: u64 = 0
+    let branch_bit: u32 = 0
+    match store.nodes[node_id] {
+        .Leaf { hash: oh, entries } => {
+            old_hash = oh
+            if oh != hash {
+                action = 1
+            } else {
+                let found = false
+                for i in 0..entries.len() {
+                    if entries[i].key.ns == ns && entries[i].key.name == name {
+                        found = true
+                        hit_idx = i
+                        hit_val = entries[i].value
+                        break
+                    }
                 }
-                entries[i].value = value
-                let updated = alloc_node(mut store, .Leaf { hash: old_hash, entries })
-                return InsertOut { node_id: updated, prev: .Some(old_val) }
+                if found {
+                    if hit_val == value {
+                        return InsertOut { node_id, prev: .Some(value) }
+                    }
+                    action = 2
+                } else {
+                    action = 3
+                }
             }
+        }
+        .Branch { bitmap, children } => {
+            branch_bitmap = bitmap
+            branch_bit = hamt_bit(hash, shift)
+            branch_pos = hamt_pos(bitmap, branch_bit)
+            if (bitmap & branch_bit) == 0 {
+                action = 4
+            } else {
+                branch_child = children[branch_pos]
+                action = 5
+            }
+        }
+    }
+    if action == 1 {
+        let new_leaf = alloc_node(mut store, .Leaf {
+            hash,
+            entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
+        })
+        let branch = join_nodes(mut store, node_id, old_hash, new_leaf, hash, shift)
+        return InsertOut { node_id: branch, prev: .None }
+    }
+    if action == 2 || action == 3 {
+        let entries: Vec<NameEntry> = match store.nodes[node_id] {
+            .Leaf { entries: es, .. } => clone_entries(es)
+            .Branch { .. } => []
+        }
+        if action == 2 {
+            entries[hit_idx].value = value
+            let updated = alloc_node(mut store, .Leaf { hash: old_hash, entries })
+            return InsertOut { node_id: updated, prev: .Some(hit_val) }
         }
         entries.push(NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value })
         let updated = alloc_node(mut store, .Leaf { hash: old_hash, entries })
         return InsertOut { node_id: updated, prev: .None }
     }
-    let (bitmap, children): (u32, Vec<u64>) = match store.nodes[node_id] {
-        .Branch { bitmap: bm, children: cs } => (bm, clone_u64s(cs))
-        .Leaf { .. } => (0, [])
-    }
-    let bit = hamt_bit(hash, shift)
-    let pos = hamt_pos(bitmap, bit)
-    if (bitmap & bit) == 0 {
+    if action == 4 {
         let leaf = alloc_node(mut store, .Leaf {
             hash,
             entries: [NameEntry { key: NameKey { ns: ns.clone(), name: name.clone() }, value }]
         })
-        let next_cs: Vec<u64> = Vec.with_capacity(children.len() + 1)
-        for i in 0..pos { next_cs.push(children[i]) }
-        next_cs.push(leaf)
-        for i in pos..children.len() { next_cs.push(children[i]) }
-        let updated = alloc_node(mut store, .Branch { bitmap: bitmap | bit, children: next_cs })
-        InsertOut { node_id: updated, prev: .None }
-    } else {
-        let sub = insert_at(mut store, children[pos], hash, ns, name, value, shift + 5)
-        children[pos] = sub.node_id
-        let updated = alloc_node(mut store, .Branch { bitmap, children })
-        InsertOut { node_id: updated, prev: sub.prev }
+        let next_cs: Vec<u64> = match store.nodes[node_id] {
+            .Branch { children, .. } => {
+                let cs: Vec<u64> = Vec.with_capacity(children.len() + 1)
+                for i in 0..branch_pos { cs.push(children[i]) }
+                cs.push(leaf)
+                for i in branch_pos..children.len() { cs.push(children[i]) }
+                cs
+            }
+            .Leaf { .. } => [leaf]
+        }
+        let updated = alloc_node(mut store, .Branch { bitmap: branch_bitmap | branch_bit, children: next_cs })
+        return InsertOut { node_id: updated, prev: .None }
     }
+    let sub = insert_at(mut store, branch_child, hash, ns, name, value, shift + 5)
+    let children: Vec<u64> = match store.nodes[node_id] {
+        .Branch { children: cs, .. } => clone_u64s(cs)
+        .Leaf { .. } => []
+    }
+    children[branch_pos] = sub.node_id
+    let updated = alloc_node(mut store, .Branch { bitmap: branch_bitmap, children })
+    InsertOut { node_id: updated, prev: sub.prev }
 }
 
 @derive(Copy)

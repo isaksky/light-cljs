@@ -271,7 +271,7 @@ pub fn Emitter.index_native_unit(mut e: Emitter, prog: light_cljs.ir.Program, ro
             }
             _ => ()
         }
-        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut pending)
+        light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut pending)
     }
 }
 

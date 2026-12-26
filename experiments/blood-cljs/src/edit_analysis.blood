@@ -463,7 +463,7 @@ priv fn index_uses(
                     ea.locals[bindings[i].local.index].loop_binding = true
                 }
                 children.clear()
-                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
                 for i in 0..children.len() {
                     stack.push(step_enter(children[i], boundary, role_observe()))
                 }
@@ -541,7 +541,7 @@ priv fn index_uses(
                     record_captures(mut ea, methods[i].method.captures)
                 }
                 children.clear()
-                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
                 for i in 0..children.len() {
                     let ch = children[i]
                     stack.push(step_enter(
@@ -585,7 +585,7 @@ priv fn index_uses(
                     _ => boundary
                 }
                 children.clear()
-                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
                 for i in 0..children.len() {
                     stack.push(step_enter(children[i], child_scope, child_role))
                 }
@@ -602,7 +602,7 @@ priv fn index_uses(
             ea.exprs[id.index].uses.crosses_boundary = true
             ea.exprs[id.index].may_have_effects = true
             children.clear()
-            light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+            light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
             for ci in 0..children.len() {
                 seen[children[ci].index] = 2
             }

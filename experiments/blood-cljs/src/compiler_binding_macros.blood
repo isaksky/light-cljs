@@ -90,7 +90,7 @@ priv fn keyword(mut arena: light_cljs.compiler_data.DatumArena, name: str) -> li
 priv fn named(arena: light_cljs.compiler_data.DatumArena, v: light_cljs.compiler_data.DatumId, target: str) -> bool {
     match arena.entries[v.index].kind {
         .Symbol(n) => {
-            n.ns.is_none() && light_cljs.compiler_data.u16_slice_eq(n.name, light_cljs.compiler_data.utf8_to_utf16(target))
+            n.ns.is_none() && light_cljs.compiler_data.u16_eq_ascii(n.name, target)
         }
         _ => false
     }
@@ -99,7 +99,7 @@ priv fn named(arena: light_cljs.compiler_data.DatumArena, v: light_cljs.compiler
 priv fn directive(arena: light_cljs.compiler_data.DatumArena, v: light_cljs.compiler_data.DatumId, target: str) -> bool {
     match arena.entries[v.index].kind {
         .Keyword(n) => {
-            n.ns.is_none() && light_cljs.compiler_data.u16_slice_eq(n.name, light_cljs.compiler_data.utf8_to_utf16(target))
+            n.ns.is_none() && light_cljs.compiler_data.u16_eq_ascii(n.name, target)
         }
         _ => false
     }

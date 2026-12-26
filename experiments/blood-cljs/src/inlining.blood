@@ -72,8 +72,17 @@ priv fn call_is_multi_parent(c: DirectCallInfo) -> bool {
 priv struct InlineScan {
     reached: light_cljs.bitset.BitSet
     direct_calls: Vec<DirectCallInfo>
-    fn_owners: Map<u32, u32>
-    def_positions: Map<u32, u32>
+    fn_owners: Vec<u32>
+    def_positions: Vec<u32>
+    fact_sites: light_cljs.bitset.BitSet
+    has_shared: bool
+}
+
+priv struct InlineScanRange {
+    reached: light_cljs.bitset.BitSet
+    direct_calls: Vec<DirectCallInfo>
+    fn_owner_pairs: Vec<(u32, u32)>
+    def_pos_pairs: Vec<(u32, u32)>
     fact_sites: light_cljs.bitset.BitSet
     has_shared: bool
 }
@@ -127,7 +136,7 @@ priv fn child_roles(
         }
         _ => {
             children.clear()
-            light_cljs.ir.push_children(kind, mut children)
+            light_cljs.program_fragment.push_children_fast(kind, mut children)
             out.reserve(children.len())
             for i in 0..children.len() {
                 out.push((children[i], false))
@@ -136,21 +145,22 @@ priv fn child_roles(
     }
 }
 
+@overflow(wrap)
 priv fn scan_inline_range(
     prog: light_cljs.ir.Program,
     shapes: light_cljs.call_shapes.CallShapes,
     top: [light_cljs.ir.ExprId],
     start: u64,
     end: u64
-) -> InlineScan {
+) -> InlineScanRange {
     let count = prog.exprs.len()
     let visited = light_cljs.bitset.BitSet.new(count)
     let pushed = light_cljs.bitset.BitSet.new(count)
     let multi_parents = light_cljs.bitset.BitSet.new(count)
     let fact_sites = light_cljs.bitset.BitSet.new(count)
     let direct_calls: Vec<DirectCallInfo> = []
-    let fn_owners: Map<u32, u32> = Map.new()
-    let def_positions: Map<u32, u32> = Map.new()
+    let fn_owner_pairs: Vec<(u32, u32)> = []
+    let def_pos_pairs: Vec<(u32, u32)> = []
     let roles: Vec<(light_cljs.ir.ExprId, bool)> = []
     let children_buf: Vec<light_cljs.ir.ExprId> = []
     let pending: Vec<(light_cljs.ir.ExprId, bool, bool, u32)> = []
@@ -187,6 +197,9 @@ priv fn scan_inline_range(
             }
             let kind = prog.exprs[id.index].kind
             match kind {
+                .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments
+                | .LoadableType | .DefProtocol { .. } => continue
                 .SetGlobal { target, .. } => record_assign_site(prog, target, mut fact_sites)
                 .Binding { bindings, .. } => {
                     for bi in 0..bindings.len() {
@@ -199,11 +212,15 @@ priv fn scan_inline_range(
                     }
                 }
                 .ExtendType { target, .. } => { let _ = fact_sites.set(target.index) }
-                .Def { .. } => { def_positions.insert(id.index.to_u32(), index.to_u32()) }
-                .Fn { .. } => { fn_owners.insert(id.index.to_u32(), cur_owner) }
+                .Def { .. } => { def_pos_pairs.push((id.index.to_u32(), index.to_u32())) }
+                .Fn { .. } => { fn_owner_pairs.push((id.index.to_u32(), cur_owner)) }
+                .Call { .. } => {
+                    if shapes.call(id).is_some() {
+                        pending.push((id, true, is_block, cur_owner))
+                    }
+                }
                 _ => ()
             }
-            pending.push((id, true, is_block, cur_owner))
             roles.clear()
             child_roles(prog, id, is_block, mut roles, mut children_buf)
             let inner = if kind is .Fn { .. } { id.index.to_u32() } else { cur_owner }
@@ -232,24 +249,45 @@ priv fn scan_inline_range(
         }
     }
 
-    InlineScan {
+    InlineScanRange {
         reached: move visited,
         direct_calls: move direct_calls,
-        fn_owners: move fn_owners,
-        def_positions: move def_positions,
+        fn_owner_pairs: move fn_owner_pairs,
+        def_pos_pairs: move def_pos_pairs,
         fact_sites: move fact_sites,
         has_shared
     }
 }
 
+@overflow(wrap)
 priv fn scan_inline_serial(
     prog: light_cljs.ir.Program,
     shapes: light_cljs.call_shapes.CallShapes,
     top: [light_cljs.ir.ExprId]
 ) -> InlineScan {
-    scan_inline_range(prog, shapes, top, 0, top.len())
+    let count = prog.exprs.len()
+    let sl = scan_inline_range(prog, shapes, top, 0, top.len())
+    let fn_owners = std.Vec.filled(count, NO_OWNER)
+    let def_positions = std.Vec.filled(count, light_cljs.folding.NOWHERE)
+    for fi in 0..sl.fn_owner_pairs.len() {
+        let (k, v) = sl.fn_owner_pairs[fi]
+        fn_owners[k.to_u64()] = v
+    }
+    for di in 0..sl.def_pos_pairs.len() {
+        let (k, v) = sl.def_pos_pairs[di]
+        def_positions[k.to_u64()] = v
+    }
+    InlineScan {
+        reached: move sl.reached,
+        direct_calls: move sl.direct_calls,
+        fn_owners: move fn_owners,
+        def_positions: move def_positions,
+        fact_sites: move sl.fact_sites,
+        has_shared: sl.has_shared
+    }
 }
 
+@overflow(wrap)
 priv fn scan_inline_with_slots(
     prog: light_cljs.ir.Program,
     shapes: light_cljs.call_shapes.CallShapes,
@@ -260,8 +298,7 @@ priv fn scan_inline_with_slots(
     if slots.count <= 1 || count < 4096 || top.len() < 64 {
         return scan_inline_serial(prog, shapes, top)
     }
-    let num_slices = slots.count * 2
-    if num_slices > top.len() { num_slices = top.len() }
+    let num_slices = light_cljs.scheduler.slice_count(slots, top.len(), 32, 8)
     let chunk = (top.len() + num_slices - 1) / num_slices
     let actual = (top.len() + chunk - 1) / chunk
     let slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -270,26 +307,20 @@ priv fn scan_inline_with_slots(
         if en > top.len() { en = top.len() }
         scan_inline_range(prog, shapes, top, st, en)
     }
-    let global_reached = light_cljs.bitset.BitSet.new(count)
-    let overlaps = false
-    for sidx in 0..slices.len() {
-        let wlen = slices[sidx].reached.words.len()
-        for wi in 0..wlen {
-            if (global_reached.words[wi] & slices[sidx].reached.words[wi]) != 0 {
-                overlaps = true
-                break
-            }
-        }
-        if overlaps { break }
-        let _ = global_reached.union_with(slices[sidx].reached)
+    let reach_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(slices.len())
+    for sl_elem in mut slices {
+        reach_parts.push(std.mem.replace(mut sl_elem.reached, light_cljs.bitset.BitSet { words: [], len: 0 }))
     }
+    let global_reached = light_cljs.bitset.BitSet.new(count)
+    let overlaps = light_cljs.bitset.check_disjoint_and_union_with_slots(mut global_reached, reach_parts.view_of(), slots)
+    light_cljs.bitset.drop_bitsets_with_slots(mut reach_parts, slots)
     if overlaps {
         return scan_inline_serial(prog, shapes, top)
     }
     let direct_calls: Vec<DirectCallInfo> = []
-    let fn_owners: Map<u32, u32> = Map.new()
-    let def_positions: Map<u32, u32> = Map.new()
-    let fact_sites = light_cljs.bitset.BitSet.new(count)
+    let fn_owners = std.Vec.filled(count, NO_OWNER)
+    let def_positions = std.Vec.filled(count, light_cljs.folding.NOWHERE)
+    let fact_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(slices.len())
     let has_shared = false
     for sidx in 0..slices.len() {
         let sl = slices[sidx]
@@ -297,18 +328,19 @@ priv fn scan_inline_with_slots(
         for ci in 0..sl.direct_calls.len() {
             direct_calls.push(sl.direct_calls[ci])
         }
-        let fkeys = sl.fn_owners.keys_view()
-        for fi in 0..fkeys.len() {
-            let fk = fkeys[fi]
-            if sl.fn_owners.get_cloned(fk) is .Some(v) { fn_owners.insert(fk, v) }
+        for fi in 0..sl.fn_owner_pairs.len() {
+            let (fk, v) = sl.fn_owner_pairs[fi]
+            fn_owners[fk.to_u64()] = v
         }
-        let dkeys = sl.def_positions.keys_view()
-        for di in 0..dkeys.len() {
-            let dk = dkeys[di]
-            if sl.def_positions.get_cloned(dk) is .Some(v) { def_positions.insert(dk, v) }
+        for di in 0..sl.def_pos_pairs.len() {
+            let (dk, v) = sl.def_pos_pairs[di]
+            def_positions[dk.to_u64()] = v
         }
-        let _ = fact_sites.union_with(sl.fact_sites)
+        fact_parts.push(std.mem.replace(mut slices[sidx].fact_sites, light_cljs.bitset.BitSet { words: [], len: 0 }))
     }
+    let fact_sites = light_cljs.bitset.BitSet.new(count)
+    light_cljs.bitset.union_bitsets_with_slots(mut fact_sites, fact_parts.view_of(), slots)
+    light_cljs.bitset.drop_bitsets_with_slots(mut fact_parts, slots)
     InlineScan {
         reached: move global_reached,
         direct_calls: move direct_calls,
@@ -340,7 +372,7 @@ priv fn builds(prog: light_cljs.ir.Program, built: [bool], id_in: light_cljs.ir.
             | .LiteralMap(_) | .LiteralSet(_) | .WithMeta { .. }
         {
             children.clear()
-            light_cljs.ir.push_children(kind, mut children)
+            light_cljs.program_fragment.push_children_fast(kind, mut children)
             for ci in 0..children.len() {
                 pending.push(children[ci])
             }
@@ -495,6 +527,7 @@ priv fn fresh(mut prog: light_cljs.ir.Program, like: light_cljs.ir.LocalId) -> l
     light_cljs.ir.LocalId { index: prog.locals.len() - 1 }
 }
 
+@overflow(wrap)
 priv fn measure(
     prog: light_cljs.ir.Program,
     facts: light_cljs.program_facts.ProgramFacts,
@@ -505,9 +538,10 @@ priv fn measure(
     let nodes: u64 = 0
     let pure = true
     let binds = false
-    let reads: Vec<u32> = []
-    let pending: Vec<(light_cljs.ir.ExprId, bool)> = [(body, true)]
-    let children: Vec<light_cljs.ir.ExprId> = []
+    let reads: Vec<u32> = Vec.with_capacity(8)
+    let pending: Vec<(light_cljs.ir.ExprId, bool)> = Vec.with_capacity(16)
+    pending.push((body, true))
+    let children: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(8)
     while pending.len() > 0 {
         let (id, produces) = pending.pop() catch { std.NotFound { .. } => break }
         nodes += 1
@@ -515,6 +549,12 @@ priv fn measure(
             return .None
         }
         let kind = prog.exprs[id.index].kind
+        match kind {
+            .Local(local) => { reads.push(local.index.to_u32()); continue }
+            .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_)
+            | .Symbol(_) | .Global(_) | .CoreFn(_) => continue
+            _ => ()
+        }
         if pooled(prog, kind) {
             continue
         }
@@ -567,7 +607,7 @@ priv fn measure(
             | .Construct { .. } | .InstanceOf { .. } | .WithMeta { .. } => {
                 pure = false
                 children.clear()
-                light_cljs.ir.push_children(kind, mut children)
+                light_cljs.program_fragment.push_children_fast(kind, mut children)
                 for ci in 0..children.len() {
                     pending.push((children[ci], false))
                 }
@@ -873,8 +913,117 @@ priv fn count_reads(reads: [u32], target: u32) -> u64 {
     n
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn inline_pre_measure_with_slots(
+    prog: light_cljs.ir.Program,
+    shapes: light_cljs.call_shapes.CallShapes,
+    facts: light_cljs.program_facts.ProgramFacts,
+    ops: [light_cljs.core_operations.Operation],
+    top: [light_cljs.ir.ExprId],
+    scan: InlineScan,
+    definitions: [Option<light_cljs.ir.ExprId>],
+    sites: [u32],
+    slots: light_cljs.scheduler.Slots
+) -> Map<u64, CachedBody> needs { std.tasks.Tasks } {
+    let measured_bodies: Map<u64, CachedBody> = Map.new()
+    let dc_len = scan.direct_calls.len()
+    let num_s = light_cljs.scheduler.slice_count(slots, dc_len, 16, slots.count)
+    let chunk = (dc_len + num_s - 1) / num_s
+    let actual = (dc_len + chunk - 1) / chunk
+    let pre_slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > dc_len { en = dc_len }
+        let cands: Vec<(u64, u32, u64, u64)> = []
+        for ci in st..en {
+            let call_info = scan.direct_calls[ci]
+            let call_id = light_cljs.ir.ExprId { index: call_info.id.to_u64() }
+            let .Some(direct) = shapes.call(call_id) else { continue }
+            if call_is_multi_parent(call_info) { continue }
+            let .Call { callee, args } = prog.exprs[call_id.index].kind else { continue }
+            let .Global(global) = prog.exprs[callee.index].kind else { continue }
+            if prog.globals[global.index].boolean_tag { continue }
+            let .Some(definition) = definitions[global.index] else { continue }
+            let defined = scan.def_positions[definition.index]
+            if defined.to_u64() >= top.len()
+                || top[defined.to_u64()].index != definition.index
+                || call_info.top_index == light_cljs.folding.NOWHERE
+                || call_info.top_index < defined
+            {
+                continue
+            }
+            if call_info.top_index == defined {
+                let inside = false
+                let func = call_info.owner
+                let target_fn = direct.function.index.to_u32()
+                while func != NO_OWNER {
+                    if func == target_fn { inside = true; break }
+                    func = scan.fn_owners[func.to_u64()]
+                }
+                if !inside { continue }
+            }
+            let .Fn { methods, .. } = prog.exprs[direct.function.index].kind else { continue }
+            let m = methods[direct.method]
+            let fixed = m.params.len()
+            if m.asynchronous
+                || m.captures.len() > 0
+                || prog.recur_targets[m.target.index].used
+                || (m.rest.is_none() && args.len() != fixed)
+                || args.len() < fixed
+            {
+                continue
+            }
+            let closed = shapes.closed(global)
+            let func32 = direct.function.index.to_u32()
+            let call_count = sites[direct.function.index].to_u64()
+            let single = closed && call_count == 1
+            let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
+            let key: u64 = (func32.to_u64() << 32) | direct.method
+            cands.push((key, m.body.index.to_u32(), limit, 0))
+        }
+        move cands
+    }
+    let seen_keys: Set<u64> = Set.new()
+    let unique_bodies: Vec<(u64, light_cljs.ir.ExprId, u64)> = []
+    for sidx in 0..pre_slices.len() {
+        let cs = pre_slices[sidx]
+        for i in 0..cs.len() {
+            let (key, body_u, limit, _) = cs[i]
+            if seen_keys.insert(key) {
+                unique_bodies.push((key, light_cljs.ir.ExprId { index: body_u.to_u64() }, limit))
+            }
+        }
+    }
+    if unique_bodies.len() >= 16 {
+        let ub_len = unique_bodies.len()
+        let ub_s = light_cljs.scheduler.slice_count(slots, ub_len, 4, slots.count)
+        let ub_chunk = (ub_len + ub_s - 1) / ub_s
+        let ub_actual = (ub_len + ub_chunk - 1) / ub_chunk
+        let m_parts = std.tasks.for_n_bounded(ub_actual, slots.count) { sidx =>
+            let st = sidx * ub_chunk
+            let en = st + ub_chunk
+            if en > ub_len { en = ub_len }
+            let out: Vec<(u64, Option<Body>)> = Vec.with_capacity(en - st)
+            for ui in st..en {
+                let (key, m_body, limit) = unique_bodies[ui]
+                out.push((key, measure(prog, facts, ops, m_body, limit)))
+            }
+            move out
+        }
+        for mp in mut m_parts {
+            let items = std.mem.replace(mut mp, [])
+            for pair in move items {
+                measured_bodies.insert(pair.0, CachedBody { version: 0, body: move pair.1 })
+            }
+        }
+    }
+    measured_bodies
+}
+
 /// Inline qualifying calls using precomputed `CallShapes` and `ProgramFacts`,
 /// running the read-only pre-scan across `slots` CPU work slots.
+@overflow(wrap)
 pub fn inline_with_facts_checked_with_slots(
     mut prog: light_cljs.ir.Program,
     shapes: light_cljs.call_shapes.CallShapes,
@@ -898,114 +1047,20 @@ pub fn inline_with_facts_checked_with_slots(
         }
     }
 
-    let sites: Map<u32, u32> = Map.new()
+    let sites = std.Vec.filled(count, 0u32)
+    let fn_versions = std.Vec.filled(count, 0u32)
     for i in 0..scan.direct_calls.len() {
         let cid = light_cljs.ir.ExprId { index: scan.direct_calls[i].id.to_u64() }
         if shapes.call(cid) is .Some(direct) {
-            let fn_key = direct.function.index.to_u32()
-            let prev = sites.get_cloned(fn_key) ?? 0
-            sites.insert(fn_key, prev + 1)
+            sites[direct.function.index] += 1
         }
     }
 
-    let measured_bodies: Map<u64, CachedBody> = Map.new()
-    let fn_versions: Map<u32, u32> = Map.new()
-
     // Pre-filter eligible call sites and measure unique candidate bodies in parallel.
-    if slots.count > 1 && !scan.has_shared && count >= 4096 && scan.direct_calls.len() >= 64 {
-        let dc_len = scan.direct_calls.len()
-        let num_s = slots.count * 2
-        if num_s > dc_len { num_s = dc_len }
-        let chunk = (dc_len + num_s - 1) / num_s
-        let actual = (dc_len + chunk - 1) / chunk
-        let pre_slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
-            let st = sidx * chunk
-            let en = st + chunk
-            if en > dc_len { en = dc_len }
-            let cands: Vec<(u64, u32, u64, u64)> = []
-            for ci in st..en {
-                let call_info = scan.direct_calls[ci]
-                let call_id = light_cljs.ir.ExprId { index: call_info.id.to_u64() }
-                let .Some(direct) = shapes.call(call_id) else { continue }
-                if call_is_multi_parent(call_info) { continue }
-                let .Call { callee, args } = prog.exprs[call_id.index].kind else { continue }
-                let .Global(global) = prog.exprs[callee.index].kind else { continue }
-                if prog.globals[global.index].boolean_tag { continue }
-                let .Some(definition) = definitions[global.index] else { continue }
-                let defined = scan.def_positions.get_cloned(definition.index.to_u32()) ?? light_cljs.folding.NOWHERE
-                if defined.to_u64() >= top.len()
-                    || top[defined.to_u64()].index != definition.index
-                    || call_info.top_index == light_cljs.folding.NOWHERE
-                    || call_info.top_index < defined
-                {
-                    continue
-                }
-                if call_info.top_index == defined {
-                    let inside = false
-                    let func = call_info.owner
-                    let target_fn = direct.function.index.to_u32()
-                    while func != NO_OWNER {
-                        if func == target_fn { inside = true; break }
-                        func = scan.fn_owners.get_cloned(func) ?? NO_OWNER
-                    }
-                    if !inside { continue }
-                }
-                let .Fn { methods, .. } = prog.exprs[direct.function.index].kind else { continue }
-                let m = methods[direct.method]
-                let fixed = m.params.len()
-                if m.asynchronous
-                    || m.captures.len() > 0
-                    || prog.recur_targets[m.target.index].used
-                    || (m.rest.is_none() && args.len() != fixed)
-                    || args.len() < fixed
-                {
-                    continue
-                }
-                let closed = shapes.closed(global)
-                let func32 = direct.function.index.to_u32()
-                let call_count = (sites.get_cloned(func32) ?? 0).to_u64()
-                let single = closed && call_count == 1
-                let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
-                let key: u64 = (func32.to_u64() << 32) | direct.method
-                cands.push((key, m.body.index.to_u32(), limit, 0))
-            }
-            move cands
-        }
-        let seen_keys: Set<u64> = Set.new()
-        let unique_bodies: Vec<(u64, light_cljs.ir.ExprId, u64)> = []
-        for sidx in 0..pre_slices.len() {
-            let cs = pre_slices[sidx]
-            for i in 0..cs.len() {
-                let (key, body_u, limit, _) = cs[i]
-                if seen_keys.insert(key) {
-                    unique_bodies.push((key, light_cljs.ir.ExprId { index: body_u.to_u64() }, limit))
-                }
-            }
-        }
-        if unique_bodies.len() >= 16 {
-            let ub_len = unique_bodies.len()
-            let ub_s = slots.count * 2
-            if ub_s > ub_len { ub_s = ub_len }
-            let ub_chunk = (ub_len + ub_s - 1) / ub_s
-            let ub_actual = (ub_len + ub_chunk - 1) / ub_chunk
-            let m_parts = std.tasks.for_n_bounded(ub_actual, slots.count) { sidx =>
-                let st = sidx * ub_chunk
-                let en = st + ub_chunk
-                if en > ub_len { en = ub_len }
-                let out: Vec<(u64, Option<Body>)> = Vec.with_capacity(en - st)
-                for ui in st..en {
-                    let (key, m_body, limit) = unique_bodies[ui]
-                    out.push((key, measure(prog, facts, ops, m_body, limit)))
-                }
-                move out
-            }
-            for mp in mut m_parts {
-                let items = std.mem.replace(mut mp, [])
-                for pair in move items {
-                    measured_bodies.insert(pair.0, CachedBody { version: 0, body: move pair.1 })
-                }
-            }
-        }
+    let measured_bodies: Map<u64, CachedBody> = if slots.count > 1 && !scan.has_shared && count >= 4096 && scan.direct_calls.len() >= 64 {
+        inline_pre_measure_with_slots(prog, shapes, facts, ops, top.view_of(), scan, definitions.view_of(), sites.view_of(), slots)
+    } else {
+        Map.new()
     }
 
     let inlined: u64 = 0
@@ -1031,7 +1086,7 @@ pub fn inline_with_facts_checked_with_slots(
         let .Some(global) = global_opt else { continue }
         if prog.globals[global.index].boolean_tag { continue }
         let .Some(definition) = definitions[global.index] else { continue }
-        let defined = scan.def_positions.get_cloned(definition.index.to_u32()) ?? light_cljs.folding.NOWHERE
+        let defined = scan.def_positions[definition.index]
         if defined.to_u64() >= top.len()
             || top[defined.to_u64()].index != definition.index
             || call_info.top_index == light_cljs.folding.NOWHERE
@@ -1048,7 +1103,7 @@ pub fn inline_with_facts_checked_with_slots(
                     inside = true
                     break
                 }
-                func = scan.fn_owners.get_cloned(func) ?? NO_OWNER
+                func = scan.fn_owners[func.to_u64()]
             }
             if !inside { continue }
         }
@@ -1084,12 +1139,12 @@ pub fn inline_with_facts_checked_with_slots(
 
         let closed = shapes.closed(global)
         let func32 = direct.function.index.to_u32()
-        let call_count = (sites.get_cloned(func32) ?? 0).to_u64()
+        let call_count = sites[direct.function.index].to_u64()
         let single = closed && call_count == 1
         let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
 
         let key: u64 = (func32.to_u64() << 32) | direct.method
-        let cur_ver = fn_versions.get_cloned(func32) ?? 0
+        let cur_ver = fn_versions[direct.function.index]
         let body_opt: Option<Body> = if scan.has_shared {
             measure(prog, facts, ops, m_body, limit)
         } else if single {
@@ -1242,9 +1297,9 @@ pub fn inline_with_facts_checked_with_slots(
 
         let enclosing = call_info.owner
         while enclosing != NO_OWNER {
-            let prev_v = fn_versions.get_cloned(enclosing) ?? 0
-            fn_versions.insert(enclosing, prev_v + 1)
-            enclosing = scan.fn_owners.get_cloned(enclosing) ?? NO_OWNER
+            let ei = enclosing.to_u64()
+            fn_versions[ei] += 1
+            enclosing = scan.fn_owners[ei]
         }
         if !single {
             growth -= body.nodes

@@ -111,6 +111,8 @@ pub fn FoldOverlay.for_batch(prog: light_cljs.ir.Program) -> FoldOverlay {
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn overlay_kind(
     prog: light_cljs.ir.Program,
     ov: FoldOverlay,
@@ -129,6 +131,8 @@ pub fn overlay_kind(
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn overlay_string(
     prog: light_cljs.ir.Program,
     ov: FoldOverlay,
@@ -226,6 +230,8 @@ pub fn shape_unwrapped(
     shape_unwrapped_ov(prog, ov, id)
 }
 
+@inline
+@overflow(wrap)
 pub fn constant_of_kind_ov(
     prog: light_cljs.ir.Program,
     ov: FoldOverlay,
@@ -242,6 +248,8 @@ pub fn constant_of_kind_ov(
     }
 }
 
+@inline
+@overflow(wrap)
 pub fn constant_of_ov(
     prog: light_cljs.ir.Program,
     ov: FoldOverlay,
@@ -1542,6 +1550,7 @@ pub fn constant_nodes_ov(
     nodes
 }
 
+@overflow(wrap)
 pub fn scoped_ov(
     prog: light_cljs.ir.Program,
     ov: FoldOverlay,
@@ -1552,13 +1561,15 @@ pub fn scoped_ov(
         let id = pending.pop() catch { std.NotFound { .. } => break }
         let kind = overlay_kind(prog, ov, id)
         match kind {
+            .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+            | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .LoadableType
+            | .DefProtocol { .. } | .Fn { .. } => ()
             .JsArguments | .CopyArguments(_) | .JsTemplate { .. } => return true
             .Def { test_expr, .. } => {
                 if test_expr.is_some() { return true }
-                light_cljs.ir.push_children(kind, mut pending)
+                light_cljs.program_fragment.push_children_fast(kind, mut pending)
             }
-            .Fn { .. } => ()
-            _ => light_cljs.ir.push_children(kind, mut pending)
+            _ => light_cljs.program_fragment.push_children_fast(kind, mut pending)
         }
     }
     false
@@ -1569,6 +1580,7 @@ pub fn scoped(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> bool {
     scoped_ov(prog, ov, id)
 }
 
+@overflow(wrap)
 pub fn constant_like_ov(
     prog: light_cljs.ir.Program,
     ov: FoldOverlay,
@@ -1598,6 +1610,7 @@ pub fn constant_like(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) 
     constant_like_ov(prog, ov, kind)
 }
 
+@overflow(wrap)
 pub fn effect_free_ov(
     prog: light_cljs.ir.Program,
     ov: FoldOverlay,
@@ -1644,6 +1657,8 @@ pub fn effect_free(prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) ->
     effect_free_ov(prog, ov, kind)
 }
 
+@inline
+@overflow(wrap)
 pub fn literal_truth_ov(
     prog: light_cljs.ir.Program,
     ov: FoldOverlay,

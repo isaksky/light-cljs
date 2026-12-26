@@ -155,7 +155,7 @@ priv fn body_reads_scope(prog: light_cljs.ir.Program, root: light_cljs.ir.ExprId
         match prog.exprs[id.index].kind {
             .JsArguments | .CopyArguments(_) | .JsTemplate { .. } => return true
             .Fn { .. } | .Reify { .. } | .DefType { .. } | .ExtendType { .. } => ()
-            _ => light_cljs.ir.push_children(prog.exprs[id.index].kind, mut stack)
+            _ => light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut stack)
         }
     }
     false
@@ -508,7 +508,7 @@ pub fn lower_vary_meta(
                     .Var { .. } => {
                         apply_kept_elsewhere = true
                         children_buf.clear()
-                        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                        light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children_buf)
                         for ci in 0..children_buf.len() {
                             if !visited[children_buf[ci].index] { stack.push(.Visit(children_buf[ci])) }
                         }
@@ -516,7 +516,7 @@ pub fn lower_vary_meta(
                     .Def { test_expr, .. } => {
                         if test_expr.is_some() { apply_kept_elsewhere = true }
                         children_buf.clear()
-                        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                        light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children_buf)
                         for ci in 0..children_buf.len() {
                             if !visited[children_buf[ci].index] { stack.push(.Visit(children_buf[ci])) }
                         }
@@ -549,7 +549,7 @@ pub fn lower_vary_meta(
                     }
                     _ => {
                         children_buf.clear()
-                        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                        light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children_buf)
                         for ci in 0..children_buf.len() {
                             if !visited[children_buf[ci].index] { stack.push(.Visit(children_buf[ci])) }
                         }
@@ -930,7 +930,7 @@ pub fn lower_literal_var_invocations(
                     }
                     _ => {
                         children_buf.clear()
-                        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                        light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children_buf)
                         let ci = children_buf.len()
                         while ci > 0 {
                             ci -= 1
@@ -1258,7 +1258,7 @@ pub fn collect_const_vars(
                 }
                 _ => {
                     children_buf.clear()
-                    light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                    light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children_buf)
                     for ci in 0..children_buf.len() {
                         let c = children_buf[ci]
                         if !visited[c.index] { stack.push(ConstVarStep { id: c, inside_fn: child_in_fn }) }
@@ -1382,7 +1382,7 @@ pub fn collect_pooled_var_symbols(
                     }
                 } else {
                     children_buf.clear()
-                    light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                    light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children_buf)
                     for ci in 0..children_buf.len() {
                         stack.push(PoolStep { id: children_buf[ci], repeatable })
                     }
@@ -1390,7 +1390,7 @@ pub fn collect_pooled_var_symbols(
             }
             _ => {
                 children_buf.clear()
-                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children_buf)
                 for ci in 0..children_buf.len() {
                     stack.push(PoolStep { id: children_buf[ci], repeatable })
                 }

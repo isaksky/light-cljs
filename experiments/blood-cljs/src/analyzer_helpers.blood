@@ -62,14 +62,37 @@ priv fn is_ecmascript_global(name: str) -> bool {
     }
 }
 
+@overflow(wrap)
 priv fn js_identifier(name: str) -> bool {
-    if name.len() == 0 {
+    let bytes: [u8] = name
+    let n = bytes.len()
+    if n == 0 {
         return false
     }
-    let first = true
+    let first = bytes[0]
+    if first < 0x80 {
+        if !(is_ascii_alpha(first) || first == '_' || first == '$') {
+            return false
+        }
+        let all_ascii_ok = true
+        for i in 1..n {
+            let b = bytes[i]
+            if b >= 0x80 {
+                all_ascii_ok = false
+                break
+            }
+            if !(is_ascii_alnum(b) || b == '_' || b == '$') {
+                return false
+            }
+        }
+        if all_ascii_ok {
+            return true
+        }
+    }
+    let is_first = true
     for cp in name.chars() {
-        let ok = if first {
-            first = false
+        let ok = if is_first {
+            is_first = false
             std.text.is_alphabetic(cp) || cp == '_' || cp == '$'
         } else {
             std.text.is_alphanumeric(cp) || cp == '_' || cp == '$'
@@ -125,11 +148,33 @@ priv fn push_munged_cp(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
+@inline
+@overflow(wrap)
+priv fn is_munge_passthrough_ascii(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '$' || b == '.'
+}
+
+@overflow(wrap)
 pub fn munge_js_member(name: str) -> str {
     let bytes: [u8] = name
-    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let n = bytes.len()
     let i: u64 = 0
-    while i < bytes.len() {
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 && is_munge_passthrough_ascii(b) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i == n {
+        return name.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    if i > 0 {
+        out.push_bytes(bytes[0..i])
+    }
+    while i < n {
         let b = bytes[i]
         if b < 0x80 {
             push_munged_cp(mut out, b.to_u32())
@@ -140,20 +185,20 @@ pub fn munge_js_member(name: str) -> str {
             i += len
         }
     }
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
-priv fn all_ascii_digits(s: str) -> bool {
-    if s.len() == 0 { return false }
-    let bytes: [u8] = s
+@overflow(wrap)
+priv fn all_ascii_digits_bytes(bytes: [u8]) -> bool {
+    if bytes.len() == 0 { return false }
     for i in 0..bytes.len() {
         if bytes[i] < '0' || bytes[i] > '9' { return false }
     }
     true
 }
 
-priv fn protocol_segments_ok(s: str, at_least: u64) -> bool {
-    let bytes: [u8] = s
+@overflow(wrap)
+priv fn protocol_segments_ok_bytes(bytes: [u8], at_least: u64) -> bool {
     let count: u64 = 0
     let start: u64 = 0
     let i: u64 = 0
@@ -162,14 +207,18 @@ priv fn protocol_segments_ok(s: str, at_least: u64) -> bool {
             if i == start { return false }
             let j = start
             while j < i {
-                let (cp, len) = light_cljs.tokenizer.decode_utf8(bytes, j)
-                let ok = cp == '_'
-                    || (cp >= 'a' && cp <= 'z')
-                    || (cp >= 'A' && cp <= 'Z')
-                    || (cp >= '0' && cp <= '9')
-                    || cp >= 0x80
-                if !ok { return false }
-                j += len
+                let b = bytes[j]
+                if b < 0x80 {
+                    let ok = b == '_'
+                        || (b >= 'a' && b <= 'z')
+                        || (b >= 'A' && b <= 'Z')
+                        || (b >= '0' && b <= '9')
+                    if !ok { return false }
+                    j += 1
+                } else {
+                    let (_, len) = light_cljs.tokenizer.decode_utf8(bytes, j)
+                    j += len
+                }
             }
             count += 1
             start = i + 1
@@ -179,9 +228,8 @@ priv fn protocol_segments_ok(s: str, at_least: u64) -> bool {
     count >= at_least
 }
 
-priv fn rfind_substr(haystack: str, needle: str) -> Option<u64> {
-    let hb: [u8] = haystack
-    let nb: [u8] = needle
+@overflow(wrap)
+priv fn rfind_bytes(hb: [u8], nb: [u8]) -> Option<u64> {
     if nb.len() == 0 || nb.len() > hb.len() {
         return .None
     }
@@ -198,22 +246,29 @@ priv fn rfind_substr(haystack: str, needle: str) -> Option<u64> {
     .None
 }
 
-pub fn protocol_member(member: str) -> bool {
-    let mask_prefix = "cljs$$lang$$protocol_mask$$partition"
-    if member.starts_with(mask_prefix) && member.ends_with("$$") {
-        let mid = member[mask_prefix.len()..(member.len() - 1)]
-        return all_ascii_digits(mid)
+@overflow(wrap)
+priv fn protocol_member_bytes(bytes: [u8]) -> bool {
+    let mask_prefix: [u8] = "cljs$$lang$$protocol_mask$$partition"
+    let n = bytes.len()
+    if n > mask_prefix.len() && std.bytes.starts_with(bytes, mask_prefix) && std.bytes.ends_with(bytes, "$$") {
+        return all_ascii_digits_bytes(bytes[mask_prefix.len()..(n - 1)])
     }
-    if rfind_substr(member, "$$arity$$") is .Some(pos) {
-        let stem = member[..pos]
-        let arity = member[(pos + 7)..]
-        return all_ascii_digits(arity) && stem != "cljs$$core$$IFn$$_invoke" && protocol_segments_ok(stem, 3)
+    let arity_tag: [u8] = "$$arity$$"
+    if rfind_bytes(bytes, arity_tag) is .Some(pos) {
+        let stem = bytes[0..pos]
+        let arity = bytes[(pos + 7)..n]
+        let ifn_inv: [u8] = "cljs$$core$$IFn$$_invoke"
+        return all_ascii_digits_bytes(arity) && !std.bytes.eq(stem, ifn_inv) && protocol_segments_ok_bytes(stem, 3)
     }
-    if member.ends_with("$$") {
-        let stem = member[..(member.len() - 1)]
-        return protocol_segments_ok(stem, 2)
+    if std.bytes.ends_with(bytes, "$$") {
+        return protocol_segments_ok_bytes(bytes[0..(n - 1)], 2)
     }
     false
+}
+
+pub fn protocol_member(member: str) -> bool {
+    let bytes: [u8] = member
+    protocol_member_bytes(bytes)
 }
 
 pub fn keyed_js_member(name: str) -> str {
@@ -222,7 +277,7 @@ pub fn keyed_js_member(name: str) -> str {
         let b = std.bytes.Bytes.with_capacity(member.len() + 5)
         b.push_str(member)
         b.push_str(key_placeholder())
-        b.to_str() ?? member
+        std.bytes.Bytes.into_str(move b) ?? member
     } else {
         member
     }
@@ -234,8 +289,8 @@ pub fn keyed_name(name: str) -> bool {
     if name.len() < key.len() || !name.ends_with(key) {
         return false
     }
-    let stem: view str = name[..(name.len() - key.len())]
-    protocol_member(stem.to_owned())
+    let bytes: [u8] = name
+    protocol_member_bytes(bytes[0..(bytes.len() - key.len())])
 }
 
 /// `src/rta.rs::protocol_slot_stem`.

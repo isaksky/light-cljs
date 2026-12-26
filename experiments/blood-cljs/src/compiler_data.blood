@@ -1,11 +1,22 @@
 namespace light_cljs.compiler_data
 
 /// UTF-8 string to UTF-16 code units (encoding supplementary code points as surrogate pairs).
+@overflow(wrap)
 pub fn utf8_to_utf16(text: str) -> Vec<u16> {
     let bytes: [u8] = text
-    let out: Vec<u16> = Vec.with_capacity(bytes.len())
+    let n = bytes.len()
+    let out: Vec<u16> = Vec.with_capacity(n)
     let i: u64 = 0
-    while i < bytes.len() {
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 {
+            out.push(b.to_u16())
+            i += 1
+        } else {
+            break
+        }
+    }
+    while i < n {
         let b = bytes[i]
         if b < 0x80 {
             out.push(b.to_u16())
@@ -41,6 +52,7 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
 @overflow(wrap)
 pub fn utf16_to_utf8_lossy(units: [u16]) -> str {
     let n = units.len()
+    if n == 0 { return "" }
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
@@ -77,13 +89,14 @@ pub fn utf16_to_utf8_lossy(units: [u16]) -> str {
             i += 1
         }
     }
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 /// UTF-16 code units to UTF-8, rejecting lone surrogates.
 @overflow(wrap)
 pub fn utf16_to_utf8_strict(units: [u16]) -> Option<str> {
     let n = units.len()
+    if n == 0 { return .Some("") }
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
@@ -118,7 +131,7 @@ pub fn utf16_to_utf8_strict(units: [u16]) -> Option<str> {
             i += 1
         }
     }
-    (try out.to_str()).ok()
+    (try std.bytes.Bytes.into_str(move out)).ok()
 }
 
 @overflow(wrap)
@@ -156,6 +169,7 @@ priv fn push_utf16_strict_into(units: [u16], mut out: std.bytes.Bytes) -> bool {
     true
 }
 
+@overflow(wrap)
 pub fn utf16_name_to_str_strict(n: Name) -> Option<str> {
     let cap = n.name.len() + match n.ns { .Some(nsu) => nsu.len() + 1, .None => 0 }
     let out = std.bytes.Bytes.with_capacity(cap)
@@ -164,9 +178,49 @@ pub fn utf16_name_to_str_strict(n: Name) -> Option<str> {
         out.push_byte('/')
     }
     if !push_utf16_strict_into(n.name, mut out) { return .None }
-    (try out.to_str()).ok()
+    (try std.bytes.Bytes.into_str(move out)).ok()
 }
 
+/// Zero-alloc check for lone UTF-16 surrogates.
+@inline
+@overflow(wrap)
+pub fn has_lone_surrogate(units: [u16]) -> bool {
+    let n = units.len()
+    let i: u64 = 0
+    while i < n {
+        let u = units[i]
+        if u < 0xD800 || u > 0xDFFF {
+            i += 1
+        } else if u <= 0xDBFF {
+            if i + 1 >= n { return true }
+            let lo = units[i + 1]
+            if lo < 0xDC00 || lo > 0xDFFF { return true }
+            i += 2
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Zero-alloc comparison of UTF-16 code units against an ASCII `str`.
+@inline
+@overflow(wrap)
+pub fn u16_eq_ascii(units: [u16], needle: str) -> bool {
+    let nb: [u8] = needle
+    if units.len() != nb.len() {
+        return false
+    }
+    for i in 0..nb.len() {
+        if units[i] != nb[i].to_u16() {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
 pub fn u16_slice_clone(src: [u16]) -> Vec<u16> {
     let out: Vec<u16> = Vec.with_capacity(src.len())
     for i in 0..src.len() {
@@ -175,6 +229,8 @@ pub fn u16_slice_clone(src: [u16]) -> Vec<u16> {
     out
 }
 
+@inline
+@overflow(wrap)
 pub fn u16_slice_eq(a: [u16], b: [u16]) -> bool {
     if a.len() != b.len() {
         return false
@@ -268,6 +324,10 @@ pub struct DatumArena {
 
 pub fn DatumArena.new() -> DatumArena {
     DatumArena { entries: [] }
+}
+
+pub fn DatumArena.with_capacity(cap: u64) -> DatumArena {
+    DatumArena { entries: Vec.with_capacity(cap) }
 }
 
 priv fn push_datum(mut arena: DatumArena, move kind: DatumKind, metadata: Option<DatumId>) -> DatumId {
