@@ -1669,15 +1669,19 @@ priv fn section_slice(
     (start, end)
 }
 
-priv fn decode_inner(
+priv fn decode_sections_inner(
     bytes: [u8],
+    manifest: light_cljs.artifact_codec.Manifest,
     limits: light_cljs.artifact_codec.DecodeLimits,
-    verify_sections: bool
-) -> (light_cljs.artifact_codec.Manifest, light_cljs.namespace_artifact.NamespaceArtifact) fails { light_cljs.artifact_codec.DecodeError } {
-    let budget = Budget.new(limits.max_decoded_bytes)
-    let manifest = read_manifest_charged(bytes, bytes.len(), limits, mut budget)?
+    mut budget: Budget,
+    verify_sections: bool,
+    check_depth: bool
+) -> light_cljs.namespace_artifact.NamespaceArtifact fails { light_cljs.artifact_codec.DecodeError } {
     if manifest.core_table != light_cljs.artifact_codec.core_table() {
         fail .CoreTable
+    }
+    if manifest.sections.len() < 6 {
+        fail .Invalid("expected 6 artifact sections")
     }
     let (s0a, s0b) = section_slice(bytes, manifest, 0, verify_sections)?
     let strings = read_string_table(bytes[s0a..s0b], limits, mut budget)?
@@ -1831,12 +1835,48 @@ priv fn decode_inner(
         registry
         bodies
     }
-    let depth = artifact.validate_with_depth() catch {
-        light_cljs.namespace_artifact.ArtifactError { msg } => fail .Invalid(msg)
+    if check_depth {
+        let depth = artifact.validate_with_depth() catch {
+            light_cljs.namespace_artifact.ArtifactError { msg } => fail .Invalid(msg)
+        }
+        if depth > limits.max_ir_depth {
+            fail .Limit { what: "expression nesting", value: depth.to_u64(), limit: limits.max_ir_depth.to_u64() }
+        }
     }
-    if depth > limits.max_ir_depth {
-        fail .Limit { what: "expression nesting", value: depth.to_u64(), limit: limits.max_ir_depth.to_u64() }
-    }
+    move artifact
+}
+
+pub fn decode_sections_from_manifest(
+    bytes: [u8],
+    move manifest: light_cljs.artifact_codec.Manifest,
+    limits: light_cljs.artifact_codec.DecodeLimits,
+    verify_sections: bool,
+    check_depth: bool
+) -> (light_cljs.artifact_codec.Manifest, light_cljs.namespace_artifact.NamespaceArtifact) fails { light_cljs.artifact_codec.DecodeError } {
+    let budget = Budget.new(limits.max_decoded_bytes)
+    let artifact = decode_sections_inner(bytes, manifest, limits, mut budget, verify_sections, check_depth)?
+    (move manifest, move artifact)
+}
+
+pub fn decode_sections_from_manifest_view(
+    bytes: [u8],
+    manifest: light_cljs.artifact_codec.Manifest,
+    limits: light_cljs.artifact_codec.DecodeLimits,
+    verify_sections: bool,
+    check_depth: bool
+) -> light_cljs.namespace_artifact.NamespaceArtifact fails { light_cljs.artifact_codec.DecodeError } {
+    let budget = Budget.new(limits.max_decoded_bytes)
+    decode_sections_inner(bytes, manifest, limits, mut budget, verify_sections, check_depth)?
+}
+
+priv fn decode_inner(
+    bytes: [u8],
+    limits: light_cljs.artifact_codec.DecodeLimits,
+    verify_sections: bool
+) -> (light_cljs.artifact_codec.Manifest, light_cljs.namespace_artifact.NamespaceArtifact) fails { light_cljs.artifact_codec.DecodeError } {
+    let budget = Budget.new(limits.max_decoded_bytes)
+    let manifest = read_manifest_charged(bytes, bytes.len(), limits, mut budget)?
+    let artifact = decode_sections_inner(bytes, manifest, limits, mut budget, verify_sections, true)?
     (move manifest, move artifact)
 }
 

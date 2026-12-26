@@ -1,0 +1,243 @@
+namespace light_cljs.stage11_par_scale_tests
+
+// Wave 3 Track 2 tests:
+// 1. Parallel `defrecord`/`deftype`/`defmulti` + macro-calling deferred units (j=1 == j=4 == j=8)
+// 2. Small (<16 node) macro-free deferred units batched in parallel (j=1 == j=4 == j=8)
+// 3. `analyze_interactive_step_io` O(1) move/swap on `.Ok` (incl. `defrecord`/`defprotocol`) and `.Err` rollback
+// 4. Warning-on-fatal-error preservation (`(ns wt.a) (defn f [] undeclared-x) (defn g [] (recur 1))`) on j=1 and j=4
+// 5. Fast cache roundtrip (prefetch + decode_sections_from_manifest + owned install) cold/warm/1-file-leaf-edit
+
+priv struct Out {
+    js: str
+    stats: light_cljs.compile_stats.CompilerPhaseStats
+}
+
+priv fn compile_mem(
+    entry: str
+    files: [(str, str)]
+    jobs: u64
+    warn_mode: bool
+) -> Out needs { std.sys.Fs, std.tasks.Tasks } fails { light_cljs.compiler.NamespaceCompileError } {
+    let prov = light_cljs.source_provider.MemorySourceProvider.new(files)
+    let opts = light_cljs.analyzer.default_options()
+    opts.warning_mode = warn_mode
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: opts
+        scope_override: .Some(111)
+        assertions_enabled: true
+        slots: light_cljs.scheduler.Slots { count: jobs }
+    }
+    let compiled = light_cljs.compiler.analyze_entry_with_backend(entry, .None, .Memory(move prov), cfg)?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let prep = light_cljs.application.prepare_owned_application_ctx(
+        move compiled.program,
+        light_cljs.application.ApplicationOptions.new(.None),
+        ctx
+    )
+    Out { js: prep.emit_js_ctx(ctx), stats: move compiled.stats }
+}
+
+test "stage11 parallel defrecord deftype defmulti and macro deferred units match j1" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("s11/macros.cljc", "(ns s11.macros)\n(defmacro inc2 [x] (list '+ x 2))\n(defmacro addm [a b] (list '+ a b))\n"),
+            ("s11/proto.cljs", "(ns s11.proto)\n(defprotocol P11 (val [this]))\n(defrecord RecA [x y] P11 (val [this] (+ x y)))\n(defrecord RecB [x] P11 (val [this] (* x 3)))\n(deftype TypA [z] P11 (val [this] (+ z 7)))\n"),
+            ("s11/multi.cljs", "(ns s11.multi (:require [s11.macros :as m] [s11.proto :as p]))\n(defmulti op (fn [k _] k))\n(defmethod op :a [_ v] (m/inc2 (p/val (p/->RecA v 1))))\n(defmethod op :b [_ v] (m/addm (p/val (p/->RecB v)) (p/val (p/TypA. v))))\n(defn tiny1 [x] x)\n(defn tiny2 [x] (+ x 1))\n(defn tiny3 [x] (* x 2))\n(defn tiny4 [x] (m/inc2 x))\n(defn tiny5 [x] (op :a x))\n(defn tiny6 [x] (op :b x))\n"),
+            ("s11/leaf.cljs", "(ns s11.leaf (:require [s11.multi :as u]))\n(defn f0 [x] (+ (u/tiny1 x) (u/tiny2 x)))\n(defn f1 [x] (+ (u/tiny3 x) (u/tiny4 x)))\n(defn f2 [x] (+ (u/tiny5 x) (u/tiny6 x)))\n(js/console.log (+ (f0 1) (f1 2) (f2 3)))\n")
+        ]
+        let c1 = compile_mem("s11.leaf", files.view_of(), 1, false) catch {
+            e => { let _ = e.format(); assert false; return }
+        }
+        let c4 = compile_mem("s11.leaf", files.view_of(), 4, false) catch {
+            e => { let _ = e.format(); assert false; return }
+        }
+        let c8 = compile_mem("s11.leaf", files.view_of(), 8, false) catch {
+            e => { let _ = e.format(); assert false; return }
+        }
+        assert c1.js == c4.js
+        assert c1.js == c8.js
+        assert c4.stats.deferred_units.registered == c1.stats.deferred_units.registered
+        assert c4.stats.deferred_units.pooled > 0
+        assert c8.stats.deferred_units.pooled == c4.stats.deferred_units.pooled
+        assert c4.stats.deferred_units.pool_workers > 0
+    }
+}
+
+test "stage11 small macro-free deferred units are pooled and byte-exact" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        b.push_str("(ns s11.small)\n")
+        for i in 0..40 {
+            b.push_str("(defn s$i [x] (+ x $i))\n")
+        }
+        let ssrc = b.to_str() ?? ""
+        let files: Vec<(str, str)> = [
+            ("s11/small.cljs", move ssrc),
+            ("s11/main.cljs", "(ns s11.main (:require [s11.small :as s]))\n(js/console.log (+ (s/s0 1) (s/s19 2) (s/s39 3)))\n")
+        ]
+        let c1 = compile_mem("s11.main", files.view_of(), 1, false) catch {
+            e => { let _ = e.format(); assert false; return }
+        }
+        let c4 = compile_mem("s11.main", files.view_of(), 4, false) catch {
+            e => { let _ = e.format(); assert false; return }
+        }
+        let c8 = compile_mem("s11.main", files.view_of(), 8, false) catch {
+            e => { let _ = e.format(); assert false; return }
+        }
+        assert c1.js == c4.js
+        assert c1.js == c8.js
+        // All 40 tiny (<16 node) defn units in s11.small must be pooled in parallel.
+        assert c4.stats.deferred_units.pooled >= 40
+        assert c4.stats.deferred_units.registered == c1.stats.deferred_units.registered
+    }
+}
+
+test "stage11 interactive step move-swap preserves state on ok and err rollback" {
+    let state = light_cljs.analyzer.InteractiveState.new()
+    let opts = light_cljs.ir.AnalysisOptions {
+        warning_mode: false
+        checked_arrays: false
+        array_checks: .Off
+    }
+    let s1 = "(def base-v 41)"
+    let t1 = light_cljs.parser.parse(s1) catch { _ => { assert false; return } }
+    let _ = light_cljs.analyzer.analyze_interactive_step(
+        mut state, "<repl>", s1, t1, "cljs.user", [], [],
+        light_cljs.analyzer.NamespaceResolution.empty(), opts, true
+    ) catch { _ => { assert false; return } }
+
+    let s2 = "(defprotocol PI (m [this])) (defrecord RR [a b] PI (m [this] (+ a b)))"
+    let t2 = light_cljs.parser.parse(s2) catch { _ => { assert false; return } }
+    let _ = light_cljs.analyzer.analyze_interactive_step(
+        mut state, "<repl>", s2, t2, "cljs.user", [], [],
+        light_cljs.analyzer.NamespaceResolution.empty(), opts, true
+    ) catch { _ => { assert false; return } }
+
+    let g_len = state.globals.len()
+    let ns_len = state.namespaces.len()
+    let p_len = state.protocols.len()
+    let rc_len = state.record_constructors.len()
+    let rf_len = state.record_fields.len()
+    assert g_len >= 4
+    assert p_len >= 1
+    assert rc_len >= 1
+    assert rf_len >= 1
+
+    // Failing plain form (no type mutation rollback clone) must restore exact state.
+    let s_bad1 = "(defn broken [] (recur 1 2))"
+    let t_bad1 = light_cljs.parser.parse(s_bad1) catch { _ => { assert false; return } }
+    let r_bad1 = try light_cljs.analyzer.analyze_interactive_step(
+        mut state, "<repl>", s_bad1, t_bad1, "cljs.user", [], [],
+        light_cljs.analyzer.NamespaceResolution.empty(), opts, true
+    )
+    assert r_bad1.is_err()
+    assert state.globals.len() == g_len
+    assert state.namespaces.len() == ns_len
+    assert state.protocols.len() == p_len
+    assert state.record_constructors.len() == rc_len
+    assert state.record_fields.len() == rf_len
+
+    // Failing defrecord form (takes type rollback path) must restore exact state.
+    let s_bad2 = "(defrecord BadR [x x] (m [this] (recur 1 2)))"
+    let t_bad2 = light_cljs.parser.parse(s_bad2) catch { _ => { assert false; return } }
+    let r_bad2 = try light_cljs.analyzer.analyze_interactive_step(
+        mut state, "<repl>", s_bad2, t_bad2, "cljs.user", [], [],
+        light_cljs.analyzer.NamespaceResolution.empty(), opts, true
+    )
+    assert r_bad2.is_err()
+    assert state.globals.len() == g_len
+    assert state.namespaces.len() == ns_len
+    assert state.protocols.len() == p_len
+    assert state.record_constructors.len() == rc_len
+    assert state.record_fields.len() == rf_len
+
+    // Follow-up valid form referencing prior bindings still succeeds.
+    let s3 = "(+ base-v (m (->RR 1 2)))"
+    let t3 = light_cljs.parser.parse(s3) catch { _ => { assert false; return } }
+    let r3 = try light_cljs.analyzer.analyze_interactive_step(
+        mut state, "<repl>", s3, t3, "cljs.user", [], [],
+        light_cljs.analyzer.NamespaceResolution.empty(), opts, true
+    )
+    assert r3.is_ok()
+}
+
+test "stage11 warnings preserved on fatal compile error for j1 and j4" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = [
+            ("wt/a.cljs", "(ns wt.a)\n(defn f [] undeclared-x)\n(defn g [] (recur 1))\n"),
+            ("wt/b.cljs", "(ns wt.b (:require [wt.a :as a]))\n(def y (a/f))\n")
+        ]
+        for jobs in [1u64, 4u64] {
+            let res = try compile_mem("wt.b", files.view_of(), jobs, true)
+            let .Err(err) = res else {
+                assert false
+                return
+            }
+            let saw_undeclared = for i in 0..err.warnings.len() {
+                if err.warnings[i].kind == "undeclared-var" && err.warnings[i].message.contains("undeclared-x") {
+                    break true
+                }
+            } else { false }
+            assert saw_undeclared
+        }
+    }
+}
+
+priv fn run_fast_cache_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, "c11")) catch { _ => return .Err("mkdir") }
+    std.sys.write_text(std.path.join_in(flavor, root, "c11/a.cljs"), "(ns c11.a)\n(defn fa [x] (+ x 1))\n") catch { _ => return .Err("write a") }
+    std.sys.write_text(std.path.join_in(flavor, root, "c11/b.cljs"), "(ns c11.b (:require [c11.a :as a]))\n(defn fb [x] (* (a/fa x) 2))\n") catch { _ => return .Err("write b") }
+    std.sys.write_text(std.path.join_in(flavor, root, "c11/main.cljs"), "(ns c11.main (:require [c11.b :as b]))\n(js/console.log (b/fb 10))\n") catch { _ => return .Err("write main") }
+
+    let cc = light_cljs.compiler.CompileConfig.default_cfg()
+    cc.slots = light_cljs.scheduler.Slots { count: 4 }
+    let copts = light_cljs.compile_cache.CacheOptions.for_dir(cache_dir)
+
+    let p1 = light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) catch { _ => return .Err("p1") }
+    let r1 = light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        "c11.main", .None, .Files(move p1), cc, copts, light_cljs.build_config.BuildConfiguration.new()
+    ) catch { _ => return .Err("r1") }
+    if r1.cache_counts.hits != 0 { return .Err("expected 0 hits on cold") }
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let js1 = light_cljs.application.prepare_owned_application_ctx(
+        move r1.compiled.program, light_cljs.application.ApplicationOptions.new(.None), ctx
+    ).emit_js_ctx(ctx)
+
+    let p2 = light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) catch { _ => return .Err("p2") }
+    let r2 = light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        "c11.main", .None, .Files(move p2), cc, copts, light_cljs.build_config.BuildConfiguration.new()
+    ) catch { _ => return .Err("r2") }
+    if r2.cache_counts.hits != 3 || !r2.cache_counts.misses.is_empty() { return .Err("expected 3 hits on warm") }
+    let js2 = light_cljs.application.prepare_owned_application_ctx(
+        move r2.compiled.program, light_cljs.application.ApplicationOptions.new(.None), ctx
+    ).emit_js_ctx(ctx)
+    if js1 != js2 { return .Err("warm js mismatch") }
+
+    std.sys.write_text(
+        std.path.join_in(flavor, root, "c11/main.cljs"),
+        "(ns c11.main (:require [c11.b :as b]))\n(js/console.log (b/fb 20))\n"
+    ) catch { _ => return .Err("write main2") }
+    let p3 = light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) catch { _ => return .Err("p3") }
+    let r3 = light_cljs.compiler.analyze_entry_with_backend_cached_config(
+        "c11.main", .None, .Files(move p3), cc, copts, light_cljs.build_config.BuildConfiguration.new()
+    ) catch { _ => return .Err("r3") }
+    if r3.cache_counts.hits != 2 || r3.cache_counts.misses.len() != 1 { return .Err("expected 2 hits 1 miss on leaf edit") }
+    let js3 = light_cljs.application.prepare_owned_application_ctx(
+        move r3.compiled.program, light_cljs.application.ApplicationOptions.new(.None), ctx
+    ).emit_js_ctx(ctx)
+    if js3 == js1 || !js3.contains("20") { return .Err("leaf edit js mismatch") }
+    .Ok(())
+}
+
+test "stage11 fast cache cold warm and leaf incremental roundtrip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("lcljs_s11_cache_") catch { _ => { assert false; return } }
+        let run_res = run_fast_cache_case(td.path())
+        let close_res = try td.close()
+        assert close_res.is_ok()
+        assert run_res.is_ok()
+    }
+}

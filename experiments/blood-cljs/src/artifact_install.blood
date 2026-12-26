@@ -1211,3 +1211,629 @@ pub fn install_validated_with_macros(
 ) -> Result<InstallOutcome, str> {
     install_inner(artifact, source, source_index, mut program, mut store, mut names, mut index, mut warnings, true, .WithMacros)
 }
+
+priv fn r_kind_owned(
+    res: Resolved
+    b: Bases
+    move kind: light_cljs.namespace_artifact.ExprKind
+) -> light_cljs.ir.ExprKind {
+    match move kind {
+        .Nil => .Nil
+        .Bool(v) => .Bool(v)
+        .Number(v) => .Number(v)
+        .String(id) => .String(r_string(b, id))
+        .ReaderLiteral { kind: lk, items, quoted } => .ReaderLiteral {
+            kind: lk
+            items: r_exprs(b, items.view_of())
+            quoted
+        }
+        .DefinitionTest { value, unit } => .DefinitionTest {
+            value: r_expr(b, value)
+            unit: res.first_unit + unit.index.to_u64()
+        }
+        .NamespaceView { ns_ref, value } => .NamespaceView {
+            ns: r_string(b, ns_ref)
+            value: r_expr(b, value)
+        }
+        .WithMeta { value, metadata } => .WithMeta {
+            value: r_expr(b, value)
+            metadata: r_expr(b, metadata)
+        }
+        .Var { definition, value, symbol, metadata } => {
+            let meta_opt: Option<light_cljs.ir.ExprId> = match metadata.tag {
+                1 => .Some(r_expr(b, light_cljs.namespace_artifact.ExprRef { index: metadata.idx }))
+                3 => res.metadata[metadata.idx.to_u64()]
+                _ => .None
+            }
+            .Var {
+                definition
+                value: r_expr(b, value)
+                symbol: r_named(b, symbol)
+                metadata: meta_opt
+            }
+        }
+        .Keyword(id) => .Keyword(r_named(b, id))
+        .Symbol(id) => .Symbol(r_named(b, id))
+        .List(items) => .List(r_exprs(b, items.view_of()))
+        .Vector(items) => .Vector(r_exprs(b, items.view_of()))
+        .Map(items) => .Map(r_exprs(b, items.view_of()))
+        .Set(items) => .Set(r_exprs(b, items.view_of()))
+        .LiteralMap(items) => .LiteralMap(r_exprs(b, items.view_of()))
+        .LiteralSet(items) => .LiteralSet(r_exprs(b, items.view_of()))
+        .CoreFn(id) => .CoreFn(id)
+        .Local(id) => .Local(r_local(b, id))
+        .Global(id) => .Global(r_global(res, b, id))
+        .JsGlobal(id) => .JsGlobal(b.js_globals[id.index.to_u64()])
+        .ThisAs { binding, body } => .ThisAs {
+            binding: r_local(b, binding)
+            body: r_expr(b, body)
+        }
+        .JsArguments => .JsArguments
+        .JsTemplate { segments, args } => .JsTemplate {
+            segments: move segments
+            args: r_exprs(b, args.view_of())
+        }
+        .JsIndex { receiver, indices } => .JsIndex {
+            receiver: r_expr(b, receiver)
+            indices: r_exprs(b, indices.view_of())
+        }
+        .JsDelete { receiver, key } => .JsDelete {
+            receiver: r_expr(b, receiver)
+            key: r_expr(b, key)
+        }
+        .QualifiedMethod { class, method } => .QualifiedMethod {
+            class: r_expr(b, class)
+            method: move method
+        }
+        .CopyArguments(id) => .CopyArguments(r_expr(b, id))
+        .DefProtocol { global, methods, via_metadata } => {
+            let pms: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(methods.len())
+            for i in 0..methods.len() { pms.push(r_proto_method(res, b, methods[i])) }
+            .DefProtocol { global: r_global(res, b, global), methods: move pms, via_metadata }
+        }
+        .ProtocolPredicate { protocol, value, key, direct } => .ProtocolPredicate {
+            protocol: r_expr(b, protocol)
+            value: r_expr(b, value)
+            key: move key
+            direct
+        }
+        .ExtendType { instance, return_target, target, methods } => .ExtendType {
+            instance
+            return_target
+            target: r_expr(b, target)
+            methods: r_methods(b, methods.view_of())
+        }
+        .Reify { metadata, captures, methods } => .Reify {
+            metadata: r_opt_expr(b, metadata)
+            captures: r_locals(b, captures.view_of())
+            methods: r_methods(b, methods.view_of())
+        }
+        .DefType { record, global, methods, layout } => {
+            let lv = std.Box.take(mut layout)
+            let lay = light_cljs.ir.TypeLayout {
+                constructor: r_opt_global(res, b, lv.constructor)
+                body: r_opt_expr(b, lv.body)
+                masks: r_opt_expr(b, lv.masks)
+                map_constructor: r_opt_global(res, b, lv.map_constructor)
+                fields: move lv.fields
+                mutable: lv.is_mut
+            }
+            .DefType {
+                record
+                global: r_global(res, b, global)
+                methods: r_methods(b, methods.view_of())
+                layout: Box.new(move lay)
+            }
+        }
+        .Construct { callee, args } => .Construct {
+            callee: r_expr(b, callee)
+            args: r_exprs(b, args.view_of())
+        }
+        .Assert { test_expr, message, form } => .Assert {
+            test_expr: r_expr(b, test_expr)
+            message: r_opt_expr(b, message)
+            form: r_string(b, form)
+        }
+        .Def { global, init, test_expr, once } => .Def {
+            global: r_global(res, b, global)
+            init: r_opt_expr(b, init)
+            test_expr: r_opt_expr(b, test_expr)
+            once
+        }
+        .SetGlobal { target, value } => .SetGlobal {
+            target: r_expr(b, target)
+            value: r_expr(b, value)
+        }
+        .Binding { bindings, body } => .Binding {
+            bindings: r_pairs(b, bindings.view_of())
+            body: r_expr(b, body)
+        }
+        .WithOutStr(id) => .WithOutStr(r_expr(b, id))
+        .Exists(id) => .Exists(r_expr(b, id))
+        .Loadable { target, class } => .Loadable {
+            target: light_cljs.ir.LazyTargetId { index: b.lazy_targets + target.index.to_u64() }
+            class: r_expr(b, class)
+        }
+        .LoadableType => .LoadableType
+        .BindingExists(id) => .BindingExists(r_expr(b, id))
+        .BooleanHint(id) => .BooleanHint(r_expr(b, id))
+        .Property { receiver, property } => .Property {
+            receiver: r_expr(b, receiver)
+            property: move property
+        }
+        .MethodCall { receiver, method, args } => .MethodCall {
+            receiver: r_expr(b, receiver)
+            method: move method
+            args: r_exprs(b, args.view_of())
+        }
+        .If { test_expr, yes, no } => .If {
+            test_expr: r_expr(b, test_expr)
+            yes: r_expr(b, yes)
+            no: r_expr(b, no)
+        }
+        .Do(items) => .Do(r_exprs(b, items.view_of()))
+        .Let { bindings, body } => .Let {
+            bindings: r_bindings(b, bindings.view_of())
+            body: r_expr(b, body)
+        }
+        .LetFn { bindings, body } => .LetFn {
+            bindings: r_bindings(b, bindings.view_of())
+            body: r_expr(b, body)
+        }
+        .Loop { target, bindings, body } => .Loop {
+            target: r_recur(b, target)
+            bindings: r_bindings(b, bindings.view_of())
+            body: r_expr(b, body)
+        }
+        .Recur { target, args } => .Recur {
+            target: r_recur(b, target)
+            args: r_exprs(b, args.view_of())
+        }
+        .Throw(id) => .Throw(r_expr(b, id))
+        .Await(id) => .Await(r_expr(b, id))
+        .Try { body, catches, finally } => {
+            let cs: Vec<light_cljs.ir.CatchClause> = Vec.with_capacity(catches.len())
+            for i in 0..catches.len() {
+                cs.push(light_cljs.ir.CatchClause {
+                    class: r_opt_expr(b, catches[i].class)
+                    binding: r_local(b, catches[i].binding)
+                    body: r_expr(b, catches[i].body)
+                })
+            }
+            .Try {
+                body: r_expr(b, body)
+                catches: move cs
+                finally_expr: r_opt_expr(b, finally)
+            }
+        }
+        .Case { strict, keyword_tests, test_expr, branches, default } => .Case {
+            strict
+            keyword_tests
+            test_expr: r_expr(b, test_expr)
+            branches: r_pairs(b, branches.view_of())
+            default_branch: r_opt_expr(b, default)
+        }
+        .Fn { name, methods } => {
+            let nopt: Option<light_cljs.ir.LocalId> = match name {
+                .Some(l) => .Some(r_local(b, l))
+                .None => .None
+            }
+            let ms: Vec<light_cljs.ir.FnMethod> = Vec.with_capacity(methods.len())
+            for i in 0..methods.len() { ms.push(r_method(b, methods[i])) }
+            .Fn { name: nopt, methods: move ms }
+        }
+        .Call { callee, args } => .Call {
+            callee: r_expr(b, callee)
+            args: r_exprs(b, args.view_of())
+        }
+        .InstanceOf { class, value } => .InstanceOf {
+            class: r_expr(b, class)
+            value: r_expr(b, value)
+        }
+    }
+}
+
+priv fn install_semantic_ir_owned(
+    res: Resolved
+    mut b: Bases
+    move sir: light_cljs.namespace_artifact.SemanticIr
+    mut program: light_cljs.ir.Program
+    mut index: InstallIndex
+) {
+    // Build `named_literals` while `sir.strings` is still intact, then move `sir.strings` directly.
+    for ni in 0..sir.named_literals.len() {
+        let lit = sir.named_literals[ni]
+        let ns_u16: Option<Vec<u16>> = match lit.ns_ref {
+            .Some(sr) => .Some(clone_u16s(sir.strings[sr.index.to_u64()].view_of()))
+            .None => .None
+        }
+        let nm_u16 = clone_u16s(sir.strings[lit.name.index.to_u64()].view_of())
+        program.named_literals.push(light_cljs.ir.NamedLiteral { ns: move ns_u16, name: move nm_u16 })
+    }
+    for si in 0..sir.strings.len() {
+        program.strings.push(std.mem.take(mut sir.strings[si]))
+    }
+    let jsg_ids: Vec<light_cljs.ir.JsGlobalId> = Vec.with_capacity(sir.js_globals.len())
+    for ji in 0..sir.js_globals.len() {
+        let p = std.mem.take(mut sir.js_globals[ji])
+        let k = js_path_key(p.view_of())
+        let id = match index.js_globals.lookup(k) {
+            .Some(existing) => existing
+            .None => {
+                let next = program.js_globals.len()
+                program.js_globals.push(light_cljs.ir.JsGlobal { path: move p })
+                index.js_globals.insert(move k, next)
+                next
+            }
+        }
+        jsg_ids.push(light_cljs.ir.JsGlobalId { index: id })
+    }
+    index.indexed_js_globals = program.js_globals.len()
+    b.js_globals = move jsg_ids
+    for li in 0..sir.locals.len() {
+        let loc = sir.locals[li]
+        let lname = std.mem.replace(mut loc.name, "")
+        program.locals.push(light_cljs.ir.LocalBinding {
+            name: move lname
+            span: to_span(loc.span)
+            source_index: r_source(res, loc.source)
+        })
+    }
+    for ri in 0..sir.recur_targets.len() {
+        let rt = sir.recur_targets[ri]
+        let slots: Vec<Option<u64>> = Vec.with_capacity(rt.argument_slots.len())
+        for si in 0..rt.argument_slots.len() {
+            let sopt: Option<u64> = match rt.argument_slots[si] {
+                .Some(v) => .Some(v.to_u64())
+                .None => .None
+            }
+            slots.push(sopt)
+        }
+        program.recur_targets.push(light_cljs.ir.RecurTarget {
+            params: r_locals(b, rt.params.view_of())
+            protocol_impl: rt.protocol_impl
+            receiver_from_this: rt.receiver_from_this
+            used: rt.used
+            argument_slots: move slots
+        })
+    }
+    for ei in 0..sir.exprs.len() {
+        let kind_in = std.mem.replace(mut sir.exprs[ei].kind, .Nil)
+        let ex_span = sir.exprs[ei].span
+        let ex_ctx = sir.exprs[ei].context
+        let ex_src = sir.exprs[ei].source
+        let ex_ch = sir.exprs[ei].compile_half
+        program.exprs.push(light_cljs.ir.Expr {
+            kind: r_kind_owned(res, b, move kind_in)
+            span: to_span(ex_span)
+            context: ex_ctx
+            source_index: r_source(res, ex_src)
+            compile_half: ex_ch
+        })
+    }
+}
+
+priv fn install_side_tables_owned(
+    res: Resolved
+    b: Bases
+    move decls: light_cljs.namespace_artifact.Declarations
+    patches: [light_cljs.namespace_artifact.GlobalPatch]
+    ns_name: str
+    mut program: light_cljs.ir.Program
+    mut index: InstallIndex
+    merge_reader_ctx: bool
+) {
+    for li in 0..decls.lazy_targets.len() {
+        let lt = decls.lazy_targets[li]
+        let lns_idx = match index.lazy_namespaces.lookup(lt.ns_name) {
+            .Some(existing) => existing
+            .None => {
+                let next = program.lazy_namespaces.len()
+                let lnm = std.mem.replace(mut lt.ns_name, "")
+                program.lazy_namespaces.push(lnm.clone())
+                index.lazy_namespaces.insert(move lnm, next)
+                next
+            }
+        }
+        program.lazy_targets.push(light_cljs.ir.LazyTarget {
+            site: r_expr(b, lt.site)
+            ns_index: lns_idx
+            global: r_opt_global(res, b, lt.global)
+        })
+    }
+    index.indexed_lazy_namespaces = program.lazy_namespaces.len()
+    for pi in 0..patches.len() {
+        let p = patches[pi]
+        let gid = r_global(res, b, p.global)
+        let meta = r_opt_expr(b, p.metadata)
+        program.globals[gid.index].type_descriptor = p.flags.type_descriptor
+        program.globals[gid.index].declared = p.flags.declared
+        program.globals[gid.index].constant = p.flags.constant
+        program.globals[gid.index].define = p.flags.define
+        program.globals[gid.index].boolean_tag = p.flags.boolean_tag
+        if meta.is_some() {
+            program.globals[gid.index].metadata = meta
+        }
+    }
+    for pri in 0..decls.protocols.len() {
+        let pd = decls.protocols[pri]
+        let pms: Vec<light_cljs.ir.ProtocolMethod> = Vec.with_capacity(pd.methods.len())
+        for mi in 0..pd.methods.len() { pms.push(r_proto_method(res, b, pd.methods[mi])) }
+        let gid = r_global(res, b, pd.global)
+        program.protocols.insert(gid, move pms)
+    }
+    for rci in 0..decls.record_constructors.len() {
+        let _ = program.record_constructors.insert(r_global(res, b, decls.record_constructors[rci]))
+    }
+    for fbi in 0..decls.field_bindings.len() {
+        let fb = decls.field_bindings[fbi]
+        program.field_bindings.insert(
+            r_local(b, fb.binding),
+            light_cljs.ir.FieldBindingInfo { target: r_recur(b, fb.target), mutable: fb.is_mut }
+        )
+    }
+    for tmi in 0..decls.type_methods.len() {
+        let _ = program.type_methods.insert(r_recur(b, decls.type_methods[tmi]))
+    }
+    for mfi in 0..decls.macro_functions.len() {
+        let _ = program.macro_functions.insert(r_expr(b, decls.macro_functions[mfi]))
+    }
+    let ctx_in = decls.reader_context
+    let aliases: Vec<(str, str)> = Vec.with_capacity(ctx_in.aliases.len())
+    for i in 0..ctx_in.aliases.len() {
+        aliases.push((std.mem.replace(mut ctx_in.aliases[i].first, ""), std.mem.replace(mut ctx_in.aliases[i].second, "")))
+    }
+    let refers: Vec<(str, str, str)> = Vec.with_capacity(ctx_in.refers.len())
+    for i in 0..ctx_in.refers.len() {
+        refers.push((
+            std.mem.replace(mut ctx_in.refers[i].first, ""),
+            std.mem.replace(mut ctx_in.refers[i].second, ""),
+            std.mem.replace(mut ctx_in.refers[i].third, "")
+        ))
+    }
+    let next_ctx = light_cljs.ir.RuntimeReaderNamespace {
+        aliases
+        refers
+        excludes: std.mem.take(mut ctx_in.excludes)
+        macros: std.mem.take(mut ctx_in.macros)
+    }
+    let should_insert = if merge_reader_ctx {
+        match program.reader_contexts.get_view(ns_name) {
+            .Some(existing) => existing != next_ctx
+            .None => true
+        }
+    } else {
+        true
+    }
+    if should_insert {
+        program.reader_contexts.insert(ns_name.clone(), move next_ctx)
+    }
+    if !decls.namespace_imports.is_empty() {
+        let imps: Vec<(str, str)> = Vec.with_capacity(decls.namespace_imports.len())
+        for i in 0..decls.namespace_imports.len() {
+            imps.push((
+                std.mem.replace(mut decls.namespace_imports[i].first, ""),
+                std.mem.replace(mut decls.namespace_imports[i].second, "")
+            ))
+        }
+        program.namespace_imports.insert(ns_name.clone(), move imps)
+    }
+}
+
+priv fn install_bodies_owned(
+    move bodies: light_cljs.namespace_artifact.Bodies
+    ns_name: str
+    top: InstalledTop
+    source_index: u64
+    mut program: light_cljs.ir.Program
+    mut store: light_cljs.name_index.NameIndexStore
+    mut names: light_cljs.name_index.NameIndex
+    mut index: InstallIndex
+) -> Result<(), str> {
+    index.extend(program)
+    let ns_ids: Vec<u64> = Vec.with_capacity(bodies.references.namespaces.len())
+    for i in 0..bodies.references.namespaces.len() {
+        let nm = bodies.references.namespaces[i]
+        let .Some(pos) = index.namespaces.lookup(nm) else {
+            return .Err("namespace $nm is not loaded before its bodies")
+        }
+        ns_ids.push(pos)
+    }
+    let ext_gids: Vec<light_cljs.ir.GlobalId> = Vec.with_capacity(bodies.references.globals.len())
+    let ext_meta: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(bodies.references.globals.len())
+    for i in 0..bodies.references.globals.len() {
+        let ext = bodies.references.globals[i]
+        let gid = match store.get_str(names, ext.ns_name, ext.name) {
+            .Some(existing) => existing
+            .None => {
+                let next = light_cljs.ir.GlobalId { index: program.globals.len() }
+                let gns = std.mem.replace(mut ext.ns_name, "")
+                let gnm = std.mem.replace(mut ext.name, "")
+                let ir = store.insert(names, gns, gnm, next)
+                names = ir.index
+                program.globals.push(light_cljs.ir.GlobalBinding {
+                    type_descriptor: false
+                    declared: false
+                    unbound: false
+                    constant: false
+                    define: false
+                    boolean_tag: false
+                    metadata: .None
+                    ns: move gns
+                    name: move gnm
+                    span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+                    source_index
+                })
+                next
+            }
+        }
+        ext_gids.push(gid)
+        ext_meta.push(program.globals[gid.index].metadata)
+    }
+    let res = Resolved {
+        source_index
+        namespaces: ns_ids
+        globals: ext_gids
+        metadata: ext_meta
+        new_namespace: false
+        first_unit: top.first_unit
+        warning_kinds: []
+    }
+    let b = Bases {
+        exprs: program.exprs.len()
+        locals: program.locals.len()
+        recur_targets: program.recur_targets.len()
+        strings: program.strings.len()
+        named_literals: program.named_literals.len()
+        globals: program.globals.len()
+        lazy_targets: program.lazy_targets.len()
+        js_globals: []
+        own_globals: []
+    }
+    for gi in 0..bodies.declarations.globals.len() {
+        let g = bodies.declarations.globals[gi]
+        match store.get_str(names, g.ns_name, g.name) {
+            .Some(existing) => {
+                let meta = r_opt_expr(b, g.metadata)
+                if g.flags.declared {
+                    program.globals[existing.index].declared = true
+                    program.globals[existing.index].type_descriptor = g.flags.type_descriptor
+                    program.globals[existing.index].constant = g.flags.constant
+                    program.globals[existing.index].define = g.flags.define
+                    program.globals[existing.index].boolean_tag = g.flags.boolean_tag
+                }
+                if meta.is_some() {
+                    program.globals[existing.index].metadata = meta
+                }
+                b.own_globals.push(existing)
+            }
+            .None => {
+                let next = light_cljs.ir.GlobalId { index: program.globals.len() }
+                let gns = std.mem.replace(mut g.ns_name, "")
+                let gnm = std.mem.replace(mut g.name, "")
+                let ir = store.insert(names, gns, gnm, next)
+                names = ir.index
+                program.globals.push(light_cljs.ir.GlobalBinding {
+                    type_descriptor: g.flags.type_descriptor
+                    declared: g.flags.declared
+                    unbound: false
+                    constant: g.flags.constant
+                    define: g.flags.define
+                    boolean_tag: g.flags.boolean_tag
+                    metadata: r_opt_expr(b, g.metadata)
+                    ns: move gns
+                    name: move gnm
+                    span: to_span(g.span)
+                    source_index: r_source(res, g.source)
+                })
+                b.own_globals.push(next)
+            }
+        }
+    }
+    install_semantic_ir_owned(res, mut b, move bodies.ir, mut program, mut index)
+    install_side_tables_owned(res, b, move bodies.declarations, bodies.patches.view_of(), ns_name, mut program, mut index, true)
+    for phi in 0..bodies.placeholders.len() {
+        let pair = bodies.placeholders[phi]
+        let root_id = r_expr(b, pair.root)
+        program.exprs[top.exprs + pair.placeholder.index.to_u64()].kind = .Do([root_id])
+    }
+    index.extend(program)
+    .Ok(())
+}
+
+pub fn install_owned_validated_with_macros(
+    move artifact: light_cljs.namespace_artifact.NamespaceArtifact
+    source: InstallSource
+    source_index: u64
+    mut program: light_cljs.ir.Program
+    mut store: light_cljs.name_index.NameIndexStore
+    mut names: light_cljs.name_index.NameIndex
+    mut index: InstallIndex
+    mut warnings: Vec<light_cljs.ir.AnalysisWarning>
+) -> Result<InstallOutcome, str> {
+    index.extend(program)
+    let res = resolve_artifact(program, store, names, index, source_index, artifact, source, true, .WithMacros)?
+    index.taken.take(artifact.names.from, artifact.names.to)
+    for gi in 0..artifact.names.gensyms.len() {
+        let _ = index.gensyms.insert(u16_key(artifact.names.gensyms[gi].view_of()))
+    }
+    let ns_name = artifact.header.ns_name
+    if res.new_namespace {
+        program.namespaces.push(ns_name.clone())
+    }
+    let top_exprs = program.exprs.len()
+    let b = Bases {
+        exprs: top_exprs
+        locals: program.locals.len()
+        recur_targets: program.recur_targets.len()
+        strings: program.strings.len()
+        named_literals: program.named_literals.len()
+        globals: program.globals.len()
+        lazy_targets: program.lazy_targets.len()
+        js_globals: []
+        own_globals: []
+    }
+    for gi in 0..artifact.declarations.globals.len() {
+        let g = artifact.declarations.globals[gi]
+        let gid = light_cljs.ir.GlobalId { index: program.globals.len() }
+        let gns = std.mem.replace(mut g.ns_name, "")
+        let gnm = std.mem.replace(mut g.name, "")
+        let ir = store.insert(names, gns, gnm, gid)
+        names = ir.index
+        program.globals.push(light_cljs.ir.GlobalBinding {
+            type_descriptor: g.flags.type_descriptor
+            declared: g.flags.declared
+            unbound: false
+            constant: g.flags.constant
+            define: g.flags.define
+            boolean_tag: g.flags.boolean_tag
+            metadata: r_opt_expr(b, g.metadata)
+            ns: move gns
+            name: move gnm
+            span: to_span(g.span)
+            source_index: r_source(res, g.source)
+        })
+    }
+    let reqs_out = std.mem.take(mut artifact.declarations.reqs)
+    let root_ref = artifact.header.root
+    install_semantic_ir_owned(res, mut b, move artifact.ir, mut program, mut index)
+    install_side_tables_owned(res, b, move artifact.declarations, artifact.patches.view_of(), ns_name, mut program, mut index, false)
+    let root = r_expr(b, root_ref)
+    program.namespace_entries.insert(root, ns_name.clone())
+    index.extend(program)
+    if move artifact.bodies is .Some(b_box) {
+        let bval = std.Box.take(mut b_box)
+        install_bodies_owned(
+            move bval,
+            ns_name,
+            InstalledTop { exprs: top_exprs, first_unit: 0 },
+            source_index,
+            mut program,
+            mut store,
+            mut names,
+            mut index
+        )?
+    }
+    let added_w = artifact.diagnostics.warnings.len()
+    for wi in 0..added_w {
+        let w = artifact.diagnostics.warnings[wi]
+        let wkind = std.mem.replace(mut res.warning_kinds[wi], "")
+        let wmsg = std.mem.replace(mut w.message, "")
+        warnings.push(light_cljs.ir.AnalysisWarning {
+            kind: move wkind
+            message: move wmsg
+            span: to_span(w.span)
+            source_index: res.source_index
+            file: .None
+            line: 0
+            col: 0
+            has_line_col: false
+            compile_half: w.compile_half
+        })
+    }
+    .Ok(InstallOutcome {
+        root
+        reqs: move reqs_out
+        warnings_added: added_w
+    })
+}

@@ -679,6 +679,9 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
     let compiled = match compiled_res {
         .Ok(c) => move c
         .Err(err) => {
+            if f.options.warning_mode && !err.warnings.is_empty() {
+                print_warnings(err.warnings.view_of(), esm || reloadable)
+            }
             eprintln_err("light-cljs $cmd: ${err.format()}")
             return 1
         }

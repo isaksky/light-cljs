@@ -520,6 +520,13 @@ priv fn drain_one_pending_located_inner(
     js_globals_indexed = p.analyzer.js_globals_indexed
     dirty_meta_globals = std.mem.replace(mut p.analyzer.dirty_meta_globals, [])
     ws_reclaim_preserving_gen_forms(mut coord_scratch, mut p.analyzer)
+    if drain_res.is_err() {
+        let err_w_start = all_warnings.len()
+        for wi in 0..p.analyzer.warnings.len() { all_warnings.push(p.analyzer.warnings[wi].clone()) }
+        if locate_warnings && all_warnings.len() > err_w_start {
+            locate_single_source_warnings(.Some(p.fname.clone()), p.analyzer.source, mut all_warnings, err_w_start)
+        }
+    }
     drain_res?
     an_refresh_reader_macros(mut p.analyzer)
     let drained_range = ExprRange { start: bodies_start, end: p.analyzer.program.exprs.len() }
@@ -1515,6 +1522,10 @@ pub fn NamespaceAnalysis.add_warnings(mut na: NamespaceAnalysis, items: [light_c
     }
 }
 
+pub fn NamespaceAnalysis.take_warnings(mut na: NamespaceAnalysis) -> Vec<light_cljs.ir.AnalysisWarning> {
+    std.mem.take(mut na.warnings)
+}
+
 pub fn NamespaceAnalysis.analyze_one(
     mut na: NamespaceAnalysis,
     inp: NamespaceInput,
@@ -1883,6 +1894,7 @@ pub fn NamespaceAnalysis.analyze_one_owned_io(
         return []
     }
     if err_out is .Some(le) {
+        for wi in 0..a.warnings.len() { na.warnings.push(a.warnings[wi].clone()) }
         na.program = std.mem.replace(mut a.program, light_cljs.ir.Program.new())
         na.store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
         na.globals = a.globals
@@ -2046,6 +2058,9 @@ pub fn NamespaceAnalysis.drain_front_io(
                     na.capture_touched_globals.push(gi)
                 }
             }
+        }
+        for mi in 0..na.global_mutations.len() {
+            na.mutated_base_globals.push(na.global_mutations[mi].global_idx)
         }
         na.global_mutations.clear()
         na.active_snapshot_watermark = 0
@@ -2454,6 +2469,76 @@ pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
         na.macro_host.register_cached_macro("$ns_name/$mname", unit_js, site_src, s0, s1)
     }
     collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
+    na.roots.push(outcome.root)
+    na.ns_requires.push(move outcome.reqs)
+    na.force_base_compact = true
+    if !saved_macros.is_empty() {
+        na.macro_host.refresh_macro_dep_ns(na.program)
+        na.macro_version += 1
+    }
+    .Ok(outcome.warnings_added)
+}
+
+pub fn NamespaceAnalysis.install_owned_cached_namespace_validated_with_macros(
+    mut na: NamespaceAnalysis,
+    move artifact: light_cljs.namespace_artifact.NamespaceArtifact,
+    source: light_cljs.artifact_install.InstallSource,
+    source_index: u64,
+    mut index: light_cljs.artifact_install.InstallIndex,
+    record_fn_vars: bool
+) -> Result<u64, str> {
+    let saved_macros: Vec<(str, str, str, u64, u64)> = Vec.with_capacity(artifact.declarations.macros.len())
+    for mi in 0..artifact.declarations.macros.len() {
+        let m = artifact.declarations.macros[mi]
+        saved_macros.push((
+            m.name.clone(),
+            m.code.text.clone(),
+            m.definition.source.clone(),
+            m.definition.bytes.start.to_u64(),
+            m.definition.bytes.end.to_u64()
+        ))
+    }
+    let want_fn_vars = record_fn_vars || !saved_macros.is_empty()
+    let saved_fn_vars: Vec<(str, bool)> = if want_fn_vars {
+        let out: Vec<(str, bool)> = Vec.with_capacity(artifact.declarations.globals.len())
+        for gi in 0..artifact.declarations.globals.len() {
+            let g = artifact.declarations.globals[gi]
+            if g.name != "<entry value>" && !g.name.contains(".") {
+                out.push(("${g.ns_name}/${g.name}", g.function))
+            }
+        }
+        move out
+    } else {
+        []
+    }
+    let ns_name = source.ns_name.clone()
+    let exprs_before = na.program.exprs.len()
+    let globals_before = na.program.globals.len()
+    let patch_names = collect_artifact_patch_names(artifact, na.capture_tracker.initialized)
+    let outcome = light_cljs.artifact_install.install_owned_validated_with_macros(
+        move artifact,
+        source,
+        source_index,
+        mut na.program,
+        mut na.store,
+        mut na.globals,
+        mut index,
+        mut na.warnings
+    )?
+    index_deftypes_range(na.program, exprs_before, mut na.record_field_counts)
+    sync_tracker_after_install(mut na, exprs_before, globals_before, patch_names.view_of())
+    if want_fn_vars {
+        for fi in 0..saved_fn_vars.len() {
+            na.macro_host.set_runtime_var_kind(saved_fn_vars[fi].0, saved_fn_vars[fi].1)
+        }
+    }
+    for mi in 0..saved_macros.len() {
+        let (mname, unit_js, site_src, s0, s1) = saved_macros[mi]
+        na.macro_host.register_cached_macro("$ns_name/$mname", unit_js, site_src, s0, s1)
+    }
+    if want_fn_vars {
+        collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
+    }
     na.roots.push(outcome.root)
     na.ns_requires.push(move outcome.reqs)
     na.force_base_compact = true
@@ -2948,6 +3033,52 @@ pub fn analyze_interactive_step(
     }
 }
 
+priv fn pack_global_flags(g: light_cljs.ir.GlobalBinding) -> u8 {
+    let b: u8 = 0
+    if g.type_descriptor { b = b | 1u8 }
+    if g.declared { b = b | 2u8 }
+    if g.unbound { b = b | 4u8 }
+    if g.constant { b = b | 8u8 }
+    if g.define { b = b | 16u8 }
+    if g.boolean_tag { b = b | 32u8 }
+    b
+}
+
+priv fn restore_global_flags(mut g: light_cljs.ir.GlobalBinding, b: u8) {
+    g.type_descriptor = (b & 1u8) != 0
+    g.declared = (b & 2u8) != 0
+    g.unbound = (b & 4u8) != 0
+    g.constant = (b & 8u8) != 0
+    g.define = (b & 16u8) != 0
+    g.boolean_tag = (b & 32u8) != 0
+    g.metadata = .None
+}
+
+priv fn form_may_mutate_types(
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    has_macros: bool
+) -> bool {
+    if has_macros { return true }
+    let slen = source.len()
+    for i in 0..syntax.nodes.len() {
+        if syntax.nodes[i].kind is .Symbol {
+            let sp = syntax.nodes[i].span
+            if sp.end <= slen {
+                let s: view str = source[sp.start..sp.end]
+                if s.ends_with("defprotocol")
+                    || s.ends_with("defrecord")
+                    || s.ends_with("deftype")
+                    || s.ends_with("defrecord*")
+                    || s.ends_with("deftype*") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn analyze_interactive_step_io(
     mut state: InteractiveState
     name: str
@@ -2961,15 +3092,33 @@ pub fn analyze_interactive_step_io(
     assertions_enabled: bool
 ) -> AnalyzeResult needs { light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let prepared = compiler_syntax(source, syntax)
+    let may_mutate_types = form_may_mutate_types(source, syntax, !state.macro_host.macros.is_empty())
+    let old_ns_len = state.namespaces.len()
+    let old_globals_len = state.globals.len()
+    let old_flags: Vec<u8> = Vec.with_capacity(old_globals_len)
+    for i in 0..old_globals_len {
+        old_flags.push(pack_global_flags(state.globals[i]))
+    }
+    let saved_protocols: Option<Map<light_cljs.ir.GlobalId, Vec<light_cljs.ir.ProtocolMethod>>> = if may_mutate_types {
+        .Some(clone_protocols_map(state.protocols))
+    } else {
+        .None
+    }
+    let saved_rcs: Option<Set<light_cljs.ir.GlobalId>> = if may_mutate_types {
+        .Some(clone_global_id_set(state.record_constructors))
+    } else {
+        .None
+    }
+    let saved_rf: Option<Map<light_cljs.ir.GlobalId, u64>> = if may_mutate_types {
+        .Some(clone_record_fields_map(state.record_fields))
+    } else {
+        .None
+    }
     let prog = light_cljs.ir.Program.new()
-    for i in 0..state.namespaces.len() {
-        prog.namespaces.push(state.namespaces[i].clone())
-    }
-    for i in 0..state.globals.len() {
-        prog.globals.push(clone_global_binding_nometa(state.globals[i]))
-    }
-    prog.protocols = clone_protocols_map(state.protocols)
-    prog.record_constructors = clone_global_id_set(state.record_constructors)
+    prog.namespaces = std.mem.take(mut state.namespaces)
+    prog.globals = std.mem.take(mut state.globals)
+    prog.protocols = std.mem.replace(mut state.protocols, Map.new())
+    prog.record_constructors = std.mem.replace(mut state.record_constructors, Set.new())
     let alias_vec: Vec<AliasPair> = Vec.with_capacity(aliases.len())
     for i in 0..aliases.len() {
         alias_vec.push(AliasPair { alias: aliases[i].alias.clone(), target: aliases[i].target.clone() })
@@ -3001,11 +3150,11 @@ pub fn analyze_interactive_step_io(
         .Some(next_scope)
     )
     a.assertions_enabled = assertions_enabled
-    a.record_fields = clone_record_fields_map(state.record_fields)
-    let rf_keys = state.record_fields.keys_view()
+    a.record_fields = std.mem.replace(mut state.record_fields, Map.new())
+    let rf_keys = a.record_fields.keys_view()
     for i in 0..rf_keys.len() {
         let k = rf_keys[i]
-        if state.record_fields.lookup(k) is .Some(v) {
+        if a.record_fields.lookup(k) is .Some(v) {
             a.record_field_counts.insert(k.index, v)
         }
     }
@@ -3028,6 +3177,20 @@ pub fn analyze_interactive_step_io(
     let root = match root_res {
         .Ok(r) => r
         .Err(err) => {
+            while a.program.namespaces.len() > old_ns_len {
+                let _ = a.program.namespaces.pop() catch { std.NotFound { .. } => break }
+            }
+            while a.program.globals.len() > old_globals_len {
+                let _ = a.program.globals.pop() catch { std.NotFound { .. } => break }
+            }
+            for i in 0..old_globals_len {
+                restore_global_flags(mut a.program.globals[i], old_flags[i])
+            }
+            state.namespaces = std.mem.take(mut a.program.namespaces)
+            state.globals = std.mem.take(mut a.program.globals)
+            state.protocols = move saved_protocols ?? std.mem.replace(mut a.program.protocols, Map.new())
+            state.record_constructors = move saved_rcs ?? std.mem.replace(mut a.program.record_constructors, Set.new())
+            state.record_fields = move saved_rf ?? std.mem.replace(mut a.record_fields, Map.new())
             state.globals_index = old_index
             fail err
         }
@@ -3048,15 +3211,17 @@ pub fn analyze_interactive_step_io(
     state.globals_index = a.globals
     state.protocols = clone_protocols_map(a.program.protocols)
     state.record_constructors = clone_global_id_set(a.program.record_constructors)
-    let synced_rf: Map<light_cljs.ir.GlobalId, u64> = Map.new()
-    let rfc_keys = a.record_field_counts.keys_view()
-    for i in 0..rfc_keys.len() {
-        let k = rfc_keys[i]
-        if a.record_field_counts.lookup(k) is .Some(v) {
-            synced_rf.insert(light_cljs.ir.GlobalId { index: k }, v)
+    if may_mutate_types || a.record_field_counts.len() != a.record_fields.len() {
+        let rfc_keys = a.record_field_counts.keys_view()
+        for i in 0..rfc_keys.len() {
+            let k = rfc_keys[i]
+            let gid = light_cljs.ir.GlobalId { index: k }
+            if a.record_field_counts.lookup(k) is .Some(v) {
+                a.record_fields.insert(gid, v)
+            }
         }
     }
-    state.record_fields = move synced_rf
+    state.record_fields = std.mem.replace(mut a.record_fields, Map.new())
     state.scope_counter = next_scope
     AnalyzeResult { program: move a.program, warnings: move a.warnings }
 }

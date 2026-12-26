@@ -5,8 +5,8 @@ namespace light_cljs.compile_cache
 // `compile_stats` (port of the core serial path of `src/compile_cache.rs`).
 
 pub const DEFAULT_DIR: str = ".light-cljs/cache"
-pub const LOOKUP_WINDOW_MAX_NS: u64 = 48
-pub const LOOKUP_WINDOW_MAX_BYTES: u64 = 33554432
+pub const LOOKUP_WINDOW_MAX_NS: u64 = 96
+pub const LOOKUP_WINDOW_MAX_BYTES: u64 = 67108864
 pub const PUBLISH_BATCH_MAX: u64 = 256
 
 pub struct LookupWindowItem {
@@ -50,6 +50,7 @@ priv struct ValidatedCand {
     key: light_cljs.cache_key.FrontEndKey
     artifact_digest: light_cljs.sha256.Digest
     has_macros_hint: bool
+    manifest: light_cljs.artifact_codec.Manifest
 }
 
 priv fn clone_prefix_fields(
@@ -563,7 +564,7 @@ priv fn CompileCache.lookup_namespace_inner(
         }
         c.counts.validate_time_ns += std.sys.Clock.now() - t0
         let t_dec = std.sys.Clock.now()
-        let dec_res = try light_cljs.artifact_codec_decode.decode_verified(bytes.view_of(), c.limits)
+        let dec_res = try light_cljs.artifact_codec_decode.decode_sections_from_manifest(bytes.view_of(), move manifest, c.limits, false, false)
         c.counts.decode_time_ns += std.sys.Clock.now() - t_dec
         match dec_res {
             .Ok((_, art)) => {
@@ -805,6 +806,26 @@ priv struct LoadedCand {
     manifest: light_cljs.artifact_codec.Manifest
 }
 
+pub fn CompileCache.take_prefetched_hit(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    cur_idx: u64
+) -> Option<light_cljs.namespace_artifact.NamespaceArtifact> {
+    if cur_idx >= c.prefetch_base && cur_idx < c.prefetch_base + c.prefetched.len() && cur_idx == c.prefix.len() {
+        let off = cur_idx - c.prefetch_base
+        let slot = std.mem.replace(mut c.prefetched[off], .None)
+        if slot is .Some(hit) {
+            c.pending_kind = 1
+            c.pending_macros_hint = hit.has_macros_hint
+            c.pending_artifact = hit.artifact_digest
+            c.pending_key = .Some(move hit.key)
+            let _ = c.prefix.push_stored(loader, hit.prefix_fields, hit.has_macros_hint)
+            return .Some(move hit.artifact)
+        }
+    }
+    .None
+}
+
 pub fn CompileCache.lookup_batched(
     mut c: CompileCache
     loader: light_cljs.dependency_manifest.LoaderRecord
@@ -836,17 +857,8 @@ priv fn CompileCache.lookup_batched_inner(
         return c.lookup_namespace_inner(loader, window[0].text, window[0].compile_half_text, backend_opt)
     }
     // O(1) delivery from already-decoded prefetch buffer.
-    if cur_idx >= c.prefetch_base && cur_idx < c.prefetch_base + c.prefetched.len() && cur_idx == c.prefix.len() {
-        let off = cur_idx - c.prefetch_base
-        let slot = std.mem.replace(mut c.prefetched[off], .None)
-        if slot is .Some(hit) {
-            c.pending_kind = 1
-            c.pending_macros_hint = hit.has_macros_hint
-            c.pending_artifact = hit.artifact_digest
-            c.pending_key = .Some(move hit.key)
-            let _ = c.prefix.push_stored(loader, hit.prefix_fields, hit.has_macros_hint)
-            return .Hit(move hit.artifact)
-        }
+    if c.take_prefetched_hit(loader, cur_idx) is .Some(art) {
+        return .Hit(move art)
     }
     c.clear_prefetch()
 
@@ -926,47 +938,53 @@ priv fn CompileCache.lookup_batched_inner(
         let id = light_cljs.dependency_manifest.NamespaceId { index: (base_len + w).to_u32() }
         let matched = false
         for ri in r_start..r_end {
-            match parsed_manifests[ri] {
-                .Some(m) => {
-                    if m.ns_name != name { continue }
-                    if has_resource_input(m.fields.inputs.view_of()) {
-                        let inputs_ok = match backend_opt {
-                            .Some(b) => light_cljs.cache_key.inputs_unchanged(m.fields.inputs.view_of(), b).is_ok()
-                            .None => false
-                        }
-                        if !inputs_ok { continue }
-                    }
-                    let no_cache = m.fields.no_cache
-                    let always = m.fields.always
-                    let pf = to_prefix_fields(m.fields)
-                    let pf_save = clone_prefix_fields(pf)
-                    let hint = window[w].has_macros_hint
-                    let _ = c.prefix.push_stored(loader, pf, hint)
-                    let cht: Option<str> = match window[w].compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
-                    let key = c.keys.next_on_prefix(c.environment, c.prefix, id, window[w].text, cht, c.entry)
-                    let cand = specs[ri]
-                    if key.digest != cand.key || m.fields.front_end_key.digest != key.digest {
-                        c.prefix.pop()
-                        continue
-                    }
-                    if no_cache || always || c.reaching(id).is_some() || c.origin(id, false, false).is_some() {
-                        c.prefix.pop()
-                        break
-                    }
-                    let rec = c.prefix.record_view(id)
-                    c.keys.append(rec, clone_key(key))
-                    validated.push(ValidatedCand {
-                        cand_buf_idx: ri
-                        prefix_fields: move pf_save
-                        key: move key
-                        artifact_digest: cand.artifact
-                        has_macros_hint: hint
-                    })
-                    matched = true
-                    break
-                }
-                .None => continue
+            if parsed_manifests[ri].is_none() { continue }
+            let m_slot = std.mem.replace(mut parsed_manifests[ri], .None)
+            let .Some(m) = m_slot else { continue }
+            if m.ns_name != name {
+                parsed_manifests[ri] = .Some(move m)
+                continue
             }
+            if has_resource_input(m.fields.inputs.view_of()) {
+                let inputs_ok = match backend_opt {
+                    .Some(b) => light_cljs.cache_key.inputs_unchanged(m.fields.inputs.view_of(), b).is_ok()
+                    .None => false
+                }
+                if !inputs_ok {
+                    parsed_manifests[ri] = .Some(move m)
+                    continue
+                }
+            }
+            let no_cache = m.fields.no_cache
+            let always = m.fields.always
+            let pf = to_prefix_fields(m.fields)
+            let hint = window[w].has_macros_hint
+            let _ = c.prefix.push_stored(loader, pf, hint)
+            let cht: Option<str> = match window[w].compile_half_text { .Some(t) => .Some(t.clone()), .None => .None }
+            let key = c.keys.next_on_prefix(c.environment, c.prefix, id, window[w].text, cht, c.entry)
+            let cand = specs[ri]
+            if key.digest != cand.key || m.fields.front_end_key.digest != key.digest {
+                c.prefix.pop()
+                parsed_manifests[ri] = .Some(move m)
+                continue
+            }
+            if no_cache || always || c.reaching(id).is_some() || c.origin(id, false, false).is_some() {
+                c.prefix.pop()
+                parsed_manifests[ri] = .Some(move m)
+                break
+            }
+            let rec = c.prefix.record_view(id)
+            c.keys.append(rec, clone_key(key))
+            validated.push(ValidatedCand {
+                cand_buf_idx: ri
+                prefix_fields: move pf
+                key: move key
+                artifact_digest: cand.artifact
+                has_macros_hint: hint
+                manifest: move m
+            })
+            matched = true
+            break
         }
         if !matched { break }
     }
@@ -979,7 +997,7 @@ priv fn CompileCache.lookup_batched_inner(
         return c.lookup_namespace_inner(loader, window[0].text, window[0].compile_half_text, backend_opt)
     }
 
-    // Stage C: Parallel verified decode across all validated hits.
+    // Stage C: Parallel section decode across all validated hits (skipping re-parse/re-hash/ir-depth).
     let t_dec = std.sys.Clock.now()
     let hit_bufs: Vec<Vec<u8>> = Vec.with_capacity(validated.len())
     for vi in 0..validated.len() {
@@ -988,65 +1006,57 @@ priv fn CompileCache.lookup_batched_inner(
         hit_bufs.push(move b)
     }
     let decoded = std.tasks.for_n_bounded(hit_bufs.len(), c.slots.count) { i =>
-        try light_cljs.artifact_codec_decode.decode_verified(hit_bufs[i].view_of(), limits_copy)
+        try light_cljs.artifact_codec_decode.decode_sections_from_manifest_view(hit_bufs[i].view_of(), validated[i].manifest, limits_copy, false, false)
     }
     c.counts.decode_time_ns += std.sys.Clock.now() - t_dec
 
     // Stage D: Ordered delivery of hit 0 and stash of decoded hits 1..k.
     let dec0 = std.mem.replace(mut decoded[0], .Err(.Truncated("consumed")))
-    let v0 = std.mem.replace(mut validated[0], ValidatedCand {
-        cand_buf_idx: 0
-        prefix_fields: light_cljs.manifest_prefix.ManifestFields {
-            dependencies: []
-            coarse: false
-            declarations: .None
-            absent: []
-            inputs: []
-        }
-        key: light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] }
-        artifact_digest: zero_digest()
-        has_macros_hint: false
+    let v0_pf = std.mem.replace(mut validated[0].prefix_fields, light_cljs.manifest_prefix.ManifestFields {
+        dependencies: []
+        coarse: false
+        declarations: .None
+        absent: []
+        inputs: []
     })
+    let v0_key = std.mem.replace(mut validated[0].key, light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] })
+    let v0_art_d = validated[0].artifact_digest
+    let v0_hint = validated[0].has_macros_hint
     match move dec0 {
         .Err(err) => {
             c.note_miss("undecodable", err.display())
             .Miss
         }
-        .Ok((_, art0)) => {
+        .Ok(art0) => {
             c.prefetch_base = cur_idx + 1
             for vi in 1..validated.len() {
                 let d_res = std.mem.replace(mut decoded[vi], .Err(.Truncated("consumed")))
                 match move d_res {
-                    .Ok((_, art_i)) => {
-                        let vi_data = std.mem.replace(mut validated[vi], ValidatedCand {
-                            cand_buf_idx: 0
-                            prefix_fields: light_cljs.manifest_prefix.ManifestFields {
-                                dependencies: []
-                                coarse: false
-                                declarations: .None
-                                absent: []
-                                inputs: []
-                            }
-                            key: light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] }
-                            artifact_digest: zero_digest()
-                            has_macros_hint: false
+                    .Ok(art_i) => {
+                        let vi_pf = std.mem.replace(mut validated[vi].prefix_fields, light_cljs.manifest_prefix.ManifestFields {
+                            dependencies: []
+                            coarse: false
+                            declarations: .None
+                            absent: []
+                            inputs: []
                         })
+                        let vi_key = std.mem.replace(mut validated[vi].key, light_cljs.cache_key.FrontEndKey { digest: zero_digest(), components: [], dependencies: [] })
                         c.prefetched.push(.Some(PrefetchedHit {
-                            prefix_fields: move vi_data.prefix_fields
-                            key: move vi_data.key
-                            artifact_digest: vi_data.artifact_digest
-                            has_macros_hint: vi_data.has_macros_hint
+                            prefix_fields: move vi_pf
+                            key: move vi_key
+                            artifact_digest: validated[vi].artifact_digest
+                            has_macros_hint: validated[vi].has_macros_hint
                             artifact: move art_i
                         }))
                     }
                     .Err(_) => break
                 }
             }
-            let _ = c.prefix.push_stored(loader, v0.prefix_fields, v0.has_macros_hint)
+            let _ = c.prefix.push_stored(loader, v0_pf, v0_hint)
             c.pending_kind = 1
-            c.pending_macros_hint = v0.has_macros_hint
-            c.pending_artifact = v0.artifact_digest
-            c.pending_key = .Some(move v0.key)
+            c.pending_macros_hint = v0_hint
+            c.pending_artifact = v0_art_d
+            c.pending_key = .Some(move v0_key)
             .Hit(move art0)
         }
     }
