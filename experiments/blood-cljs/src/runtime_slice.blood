@@ -122,7 +122,7 @@ pub fn RuntimeRoots.new() -> RuntimeRoots {
 }
 
 pub fn RuntimeRoots.record(mut rr: RuntimeRoots, name: RuntimeName, site: Option<light_cljs.ir.ExprId>, used: NameUse) {
-    match rr.seen.lookup(name.clone()) {
+    match rr.seen.lookup(name) {
         .Some(idx) => {
             rr.names[idx].used = rr.names[idx].used.join(used)
         }

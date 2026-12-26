@@ -10,20 +10,24 @@ pub struct PrepareContext {
 }
 
 pub fn PrepareContext.for_level(level: light_cljs.opt_level.OptimizationLevel, need_report: bool) -> PrepareContext {
-    let ops: Vec<light_cljs.core_operations.Operation> = light_cljs.core_operations.load_operations() catch {
-        light_cljs.core_operations.TableError { .. } => {
-            assert false
-            let empty_ops: Vec<light_cljs.core_operations.Operation> = []
-            empty_ops
+    let ops: Vec<light_cljs.core_operations.Operation> = if level.is_prepared() {
+        light_cljs.core_operations.load_operations() catch {
+            light_cljs.core_operations.TableError { .. } => {
+                assert false
+                let empty_ops: Vec<light_cljs.core_operations.Operation> = []
+                empty_ops
+            }
         }
+    } else {
+        []
     }
     if level.is_advanced() {
-        let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded_slim()
         let tr = light_cljs.terse.TerseRuntime.embedded()
-        let vary_meta = VaryMetaManifestInfo.new(manifest)
+        let vary_meta = VaryMetaManifestInfo.empty()
         PrepareContext { ops, manifest, tr, vary_meta }
     } else if need_report {
-        let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded()
+        let manifest = light_cljs.runtime_manifest.RuntimeManifest.embedded_slim()
         let tr = light_cljs.terse.TerseRuntime.empty()
         let vary_meta = VaryMetaManifestInfo.empty()
         PrepareContext { ops, manifest, tr, vary_meta }
@@ -141,29 +145,239 @@ priv fn can_use_short_names(prog: light_cljs.ir.Program, level: light_cljs.opt_l
     true
 }
 
-priv fn mark_retained_global(
-    g: light_cljs.ir.GlobalId
-    definitions: [Vec<light_cljs.ir.ExprId>]
-    methods: [Vec<light_cljs.ir.ExprId>]
-    mut retained_g: Vec<bool>
-    mut pending: Vec<light_cljs.ir.ExprId>
+priv fn push_def_expr(
+    g: light_cljs.ir.GlobalId,
+    id: light_cljs.ir.ExprId,
+    mut first_def: Vec<u32>,
+    mut extra_defs: Map<u64, Vec<light_cljs.ir.ExprId>>
 ) {
-    if !retained_g[g.index] {
-        retained_g[g.index] = true
-        let defs = definitions[g.index]
-        for di in 0..defs.len() { pending.push(defs[di]) }
-        let ms = methods[g.index]
-        for mi in 0..ms.len() { pending.push(ms[mi]) }
+    let gi = g.index
+    if first_def[gi] == 0xFFFFFFFFu32 {
+        first_def[gi] = id.index.to_u32()
+    } else {
+        match extra_defs.get_view(gi) {
+            .Some(_) => {
+                let list = extra_defs.get(gi) catch { std.NotFound { .. } => [] }
+                list.push(id)
+                extra_defs.insert(gi, move list)
+            }
+            .None => extra_defs.insert(gi, [id])
+        }
     }
 }
 
-priv fn retain(
+priv fn push_children_retain(kind: light_cljs.ir.ExprKind, mut visited: light_cljs.bitset.BitSet, mut pending: Vec<light_cljs.ir.ExprId>) {
+    match kind {
+        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+        | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType
+        | .DefProtocol { .. } => ()
+        .Do(items) | .Vector(items) | .List(items) | .Map(items) | .Set(items)
+        | .LiteralMap(items) | .LiteralSet(items) => {
+            for i in 0..items.len() {
+                let c = items[i]
+                if !visited.set(c.index) { pending.push(c) }
+            }
+        }
+        .ReaderLiteral { items, .. } | .Recur { args: items, .. } => {
+            for i in 0..items.len() {
+                let c = items[i]
+                if !visited.set(c.index) { pending.push(c) }
+            }
+        }
+        .WithMeta { value, metadata } => {
+            if !visited.set(value.index) { pending.push(value) }
+            if !visited.set(metadata.index) { pending.push(metadata) }
+        }
+        .Var { value, metadata, .. } => {
+            if !visited.set(value.index) { pending.push(value) }
+            if metadata is .Some(m) {
+                if !visited.set(m.index) { pending.push(m) }
+            }
+        }
+        .Call { callee, args } | .Construct { callee, args } => {
+            if !visited.set(callee.index) { pending.push(callee) }
+            for i in 0..args.len() {
+                let c = args[i]
+                if !visited.set(c.index) { pending.push(c) }
+            }
+        }
+        .If { test_expr, yes, no } => {
+            if !visited.set(test_expr.index) { pending.push(test_expr) }
+            if !visited.set(yes.index) { pending.push(yes) }
+            if !visited.set(no.index) { pending.push(no) }
+        }
+        .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
+            for i in 0..bindings.len() {
+                let c = bindings[i].init
+                if !visited.set(c.index) { pending.push(c) }
+            }
+            if !visited.set(body.index) { pending.push(body) }
+        }
+        .Fn { methods, .. } => {
+            for i in 0..methods.len() {
+                let c = methods[i].body
+                if !visited.set(c.index) { pending.push(c) }
+            }
+        }
+        .Def { init, test_expr, .. } => {
+            if init is .Some(c) {
+                if !visited.set(c.index) { pending.push(c) }
+            }
+            if test_expr is .Some(c) {
+                if !visited.set(c.index) { pending.push(c) }
+            }
+        }
+        .SetGlobal { target, value } => {
+            if !visited.set(target.index) { pending.push(target) }
+            if !visited.set(value.index) { pending.push(value) }
+        }
+        .Binding { bindings, body } => {
+            for i in 0..bindings.len() {
+                let c0 = bindings[i].first
+                let c1 = bindings[i].second
+                if !visited.set(c0.index) { pending.push(c0) }
+                if !visited.set(c1.index) { pending.push(c1) }
+            }
+            if !visited.set(body.index) { pending.push(body) }
+        }
+        .Throw(v) | .Await(v) | .WithOutStr(v) | .Exists(v) | .BindingExists(v)
+        | .BooleanHint(v) | .CopyArguments(v) | .ThisAs { body: v, .. }
+        | .DefinitionTest { value: v, .. } | .NamespaceView { value: v, .. }
+        | .Loadable { class: v, .. } | .Property { receiver: v, .. }
+        | .QualifiedMethod { class: v, .. } => {
+            if !visited.set(v.index) { pending.push(v) }
+        }
+        .MethodCall { receiver, args, .. } => {
+            if !visited.set(receiver.index) { pending.push(receiver) }
+            for i in 0..args.len() {
+                let c = args[i]
+                if !visited.set(c.index) { pending.push(c) }
+            }
+        }
+        .JsIndex { receiver, indices } => {
+            if !visited.set(receiver.index) { pending.push(receiver) }
+            for i in 0..indices.len() {
+                let c = indices[i]
+                if !visited.set(c.index) { pending.push(c) }
+            }
+        }
+        .JsDelete { receiver, key } => {
+            if !visited.set(receiver.index) { pending.push(receiver) }
+            if !visited.set(key.index) { pending.push(key) }
+        }
+        .JsTemplate { args, .. } => {
+            for i in 0..args.len() {
+                let c = args[i]
+                if !visited.set(c.index) { pending.push(c) }
+            }
+        }
+        .InstanceOf { class, value } | .ProtocolPredicate { protocol: class, value, .. } => {
+            if !visited.set(class.index) { pending.push(class) }
+            if !visited.set(value.index) { pending.push(value) }
+        }
+        .Assert { test_expr, message, .. } => {
+            if !visited.set(test_expr.index) { pending.push(test_expr) }
+            if message is .Some(m) {
+                if !visited.set(m.index) { pending.push(m) }
+            }
+        }
+        .Try { body, catches, finally_expr } => {
+            if !visited.set(body.index) { pending.push(body) }
+            for i in 0..catches.len() {
+                if catches[i].class is .Some(c) {
+                    if !visited.set(c.index) { pending.push(c) }
+                }
+                let cb = catches[i].body
+                if !visited.set(cb.index) { pending.push(cb) }
+            }
+            if finally_expr is .Some(f) {
+                if !visited.set(f.index) { pending.push(f) }
+            }
+        }
+        .Case { test_expr, branches, default_branch, .. } => {
+            if !visited.set(test_expr.index) { pending.push(test_expr) }
+            for i in 0..branches.len() {
+                let c0 = branches[i].first
+                let c1 = branches[i].second
+                if !visited.set(c0.index) { pending.push(c0) }
+                if !visited.set(c1.index) { pending.push(c1) }
+            }
+            if default_branch is .Some(d) {
+                if !visited.set(d.index) { pending.push(d) }
+            }
+        }
+        .Reify { metadata, methods, .. } => {
+            if metadata is .Some(m) {
+                if !visited.set(m.index) { pending.push(m) }
+            }
+            for i in 0..methods.len() {
+                let c = methods[i].method.body
+                if !visited.set(c.index) { pending.push(c) }
+            }
+        }
+        .ExtendType { target, methods, .. } => {
+            if !visited.set(target.index) { pending.push(target) }
+            for i in 0..methods.len() {
+                let c = methods[i].method.body
+                if !visited.set(c.index) { pending.push(c) }
+            }
+        }
+        .DefType { methods, layout, .. } => {
+            for i in 0..methods.len() {
+                let c = methods[i].method.body
+                if !visited.set(c.index) { pending.push(c) }
+            }
+            let lv = layout.view()
+            if lv.body is .Some(b) {
+                if !visited.set(b.index) { pending.push(b) }
+            }
+            if lv.masks is .Some(m) {
+                if !visited.set(m.index) { pending.push(m) }
+            }
+        }
+    }
+}
+
+priv fn mark_retained_global_sparse(
+    g: light_cljs.ir.GlobalId
+    first_def: [u32]
+    extra_defs: Map<u64, Vec<light_cljs.ir.ExprId>>
+    methods_map: Map<u64, Vec<light_cljs.ir.ExprId>>
+    mut retained_g: Vec<bool>
+    mut visited: light_cljs.bitset.BitSet
+    mut pending: Vec<light_cljs.ir.ExprId>
+) {
+    let gi = g.index
+    if !retained_g[gi] {
+        retained_g[gi] = true
+        let fd = first_def[gi]
+        if fd != 0xFFFFFFFFu32 {
+            let fid = light_cljs.ir.ExprId { index: fd.to_u64() }
+            if !visited.set(fid.index) { pending.push(fid) }
+        }
+        if extra_defs.get_view(gi) is .Some(defs) {
+            for di in 0..defs.len() {
+                let did = defs[di]
+                if !visited.set(did.index) { pending.push(did) }
+            }
+        }
+        if methods_map.get_view(gi) is .Some(ms) {
+            for mi in 0..ms.len() {
+                let mid = ms[mi]
+                if !visited.set(mid.index) { pending.push(mid) }
+            }
+        }
+    }
+}
+
+priv fn retain_with_slots(
     mut prog: light_cljs.ir.Program
     level: light_cljs.opt_level.OptimizationLevel
     exports: [light_cljs.ir.GlobalId]
     ops: [light_cljs.core_operations.Operation]
     mut stats: ApplicationStats
-) -> (Retained, Vec<bool>) {
+    slots: light_cljs.scheduler.Slots
+) -> (Retained, Vec<bool>) needs { std.tasks.Tasks } {
     let e_len = prog.exprs.len()
     let g_len = prog.globals.len()
     let top: Vec<(light_cljs.ir.ExprId, bool)> = []
@@ -174,17 +388,16 @@ priv fn retain(
         candidates.push(false)
         pinned.push(false)
     }
-    let definitions: Vec<Vec<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
-    let methods: Vec<Vec<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
-    for _ in 0..g_len {
-        definitions.push([])
-        methods.push([])
-    }
+    let first_def: Vec<u32> = Vec.with_capacity(g_len)
+    for _ in 0..g_len { first_def.push(0xFFFFFFFFu32) }
+    let extra_defs: Map<u64, Vec<light_cljs.ir.ExprId>> = Map.new()
+    let methods_map: Map<u64, Vec<light_cljs.ir.ExprId>> = Map.new()
     let pending: Vec<light_cljs.ir.ExprId> = []
+    let visited = light_cljs.bitset.BitSet.new(e_len)
 
     let facts_opt: Option<light_cljs.program_facts.ProgramFacts> = if level.is_advanced() {
         let top_ids = top_expr_ids(top.view_of())
-        .Some(light_cljs.program_facts.ProgramFacts.new_light(prog, top_ids.view_of()))
+        .Some(light_cljs.program_facts.ProgramFacts.new_light_with_slots(prog, top_ids.view_of(), slots))
     } else {
         .None
     }
@@ -196,7 +409,7 @@ priv fn retain(
             move built
         }
         .None => {
-            let dummy = light_cljs.program_facts.ProgramFacts.new_light(prog, [])
+            let dummy = light_cljs.program_facts.ProgramFacts.empty()
             Inert.new(prog, false, dummy)
         }
     }
@@ -205,7 +418,7 @@ priv fn retain(
         let (id, result) = top[pos]
         let handled = false
         if prog.exprs[id.index].kind is .Def { global, init, test_expr, .. } {
-            definitions[global.index].push(id)
+            push_def_expr(global, id, mut first_def, mut extra_defs)
             let inert_init: Option<(Shape, bool)> = if !level.is_prepared() || result || test_expr.is_some() {
                 .None
             } else {
@@ -224,93 +437,112 @@ priv fn retain(
             }
         }
         if handled { continue }
-        if !result {
+        if !result && level.is_prepared() {
             if inert.method(prog, ops, id, pos) is .Some(g) {
-                if definitions[g.index].len() == 1 {
-                    let def_id = definitions[g.index][0]
+                let fd = first_def[g.index]
+                if fd != 0xFFFFFFFFu32 && !extra_defs.contains(g.index) {
+                    let def_id = light_cljs.ir.ExprId { index: fd.to_u64() }
                     if candidates[def_id.index] && builds_multimethod(prog, def_id) {
-                        methods[g.index].push(id)
+                        match methods_map.get_view(g.index) {
+                            .Some(_) => {
+                                let list = methods_map.get(g.index) catch { std.NotFound { .. } => [] }
+                                list.push(id)
+                                methods_map.insert(g.index, move list)
+                            }
+                            .None => methods_map.insert(g.index, [id])
+                        }
                         continue
                     }
                 }
             }
         }
-        pending.push(id)
+        if !visited.set(id.index) { pending.push(id) }
     }
 
-    for gi in 0..g_len {
-        if definitions[gi].len() > 1 && !methods[gi].is_empty() {
-            for mi in 0..methods[gi].len() {
-                pending.push(methods[gi][mi])
+    let extra_keys = extra_defs.keys_view()
+    for eki in 0..extra_keys.len() {
+        let gi = extra_keys[eki]
+        if methods_map.remove(gi) is .Some(ms) {
+            for mi in 0..ms.len() {
+                let mid = ms[mi]
+                if !visited.set(mid.index) { pending.push(mid) }
             }
-            methods[gi].clear()
         }
     }
     for ei in 0..exports.len() {
         let eg = exports[ei]
-        if eg.index < definitions.len() {
-            let defs = definitions[eg.index]
-            for di in 0..defs.len() {
-                pending.push(defs[di])
+        if eg.index < g_len {
+            let fd = first_def[eg.index]
+            if fd != 0xFFFFFFFFu32 {
+                let fid = light_cljs.ir.ExprId { index: fd.to_u64() }
+                if !visited.set(fid.index) { pending.push(fid) }
+            }
+            if extra_defs.get_view(eg.index) is .Some(defs) {
+                for di in 0..defs.len() {
+                    let did = defs[di]
+                    if !visited.set(did.index) { pending.push(did) }
+                }
             }
         }
     }
 
-    let visited: Vec<bool> = Vec.with_capacity(e_len)
-    for _ in 0..e_len { visited.push(false) }
     let retained_g: Vec<bool> = Vec.with_capacity(g_len)
     for _ in 0..g_len { retained_g.push(false) }
     let raw = false
     while pending.len() > 0 {
         let id = pending.pop() catch { std.NotFound { .. } => break }
-        if visited[id.index] { continue }
-        visited[id.index] = true
         let kind = prog.exprs[id.index].kind
         if !raw && !level.is_advanced() && (kind is .JsTemplate { .. }) {
             raw = true
-            for ti in 0..top.len() { pending.push(top[ti].0) }
+            for ti in 0..top.len() {
+                let tid = top[ti].0
+                if !visited.set(tid.index) { pending.push(tid) }
+            }
         }
         match kind {
             .Global(g) | .Def { global: g, .. } => {
-                mark_retained_global(g, definitions.view_of(), methods.view_of(), mut retained_g, mut pending)
+                mark_retained_global_sparse(g, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
             }
             .DefProtocol { global, methods: pmethods, .. } => {
-                mark_retained_global(global, definitions.view_of(), methods.view_of(), mut retained_g, mut pending)
+                mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
                 for pmi in 0..pmethods.len() {
-                    mark_retained_global(pmethods[pmi].global, definitions.view_of(), methods.view_of(), mut retained_g, mut pending)
+                    mark_retained_global_sparse(pmethods[pmi].global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
                 }
             }
             .DefType { global, layout, .. } => {
-                mark_retained_global(global, definitions.view_of(), methods.view_of(), mut retained_g, mut pending)
+                mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
                 let lv = layout.view()
                 if lv.constructor is .Some(c) {
-                    mark_retained_global(c, definitions.view_of(), methods.view_of(), mut retained_g, mut pending)
+                    mark_retained_global_sparse(c, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
                 }
                 if lv.map_constructor is .Some(mc) {
-                    mark_retained_global(mc, definitions.view_of(), methods.view_of(), mut retained_g, mut pending)
+                    mark_retained_global_sparse(mc, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
                 }
             }
             _ => ()
         }
-        light_cljs.ir.push_children(kind, mut pending)
+        push_children_retain(kind, mut visited, mut pending)
     }
 
     let removed: u64 = 0
     for idx in 0..e_len {
-        if candidates[idx] && !visited[idx] {
+        if candidates[idx] && !visited.contains(idx) {
             prog.exprs[idx].kind = .Nil
             stats.removed_definitions += 1
             removed += 1
         }
     }
-    for gi in 0..g_len {
-        let ms = methods[gi]
-        for mi in 0..ms.len() {
-            let id = ms[mi]
-            if !visited[id.index] {
-                prog.exprs[id.index].kind = .Nil
-                stats.removed_definitions += 1
-                removed += 1
+    let m_keys = methods_map.keys_view()
+    for mki in 0..m_keys.len() {
+        let gi = m_keys[mki]
+        if methods_map.get_view(gi) is .Some(ms) {
+            for mi in 0..ms.len() {
+                let id = ms[mi]
+                if !visited.contains(id.index) {
+                    prog.exprs[id.index].kind = .Nil
+                    stats.removed_definitions += 1
+                    removed += 1
+                }
             }
         }
     }
@@ -322,7 +554,7 @@ priv fn retain(
         }
         if need_refresh {
             let top_ids = top_expr_ids(top.view_of())
-            let refreshed = light_cljs.program_facts.ProgramFacts.new_light(prog, top_ids.view_of())
+            let refreshed = light_cljs.program_facts.ProgramFacts.new_light_with_slots(prog, top_ids.view_of(), slots)
             refreshed.discard_tables()
             facts_opt = .Some(move refreshed)
         }
@@ -341,61 +573,107 @@ priv fn retain(
     )
 }
 
-priv fn specialize(
+priv fn specialize_with_slots(
     mut prog: light_cljs.ir.Program
     mut calls: Map<light_cljs.ir.ExprId, u64>
     mut stats: ApplicationStats
     top: [(light_cljs.ir.ExprId, bool)]
-) {
+    slots: light_cljs.scheduler.Slots
+) needs { std.tasks.Tasks } {
     let e_len = prog.exprs.len()
     let g_len = prog.globals.len()
 
-    let pending: Vec<light_cljs.ir.ExprId> = [prog.root]
-    let visited: Vec<bool> = Vec.with_capacity(e_len)
-    for _ in 0..e_len { visited.push(false) }
-    let nodes: Vec<light_cljs.ir.ExprId> = []
-    while pending.len() > 0 {
-        let id = pending.pop() catch { std.NotFound { .. } => break }
-        if !visited[id.index] {
-            visited[id.index] = true
-            nodes.push(id)
-            light_cljs.ir.push_children(prog.exprs[id.index].kind, mut pending)
-        }
-    }
-
-    let defs: Vec<Vec<Option<light_cljs.ir.ExprId>>> = Vec.with_capacity(g_len)
+    let reached = light_cljs.folding.reachable_bitset_with_slots(prog, slots)
+    let callees = light_cljs.bitset.BitSet.new(e_len)
+    let def_count: Vec<u32> = Vec.with_capacity(g_len)
+    let first_def_init: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
     let escaped: Vec<bool> = Vec.with_capacity(g_len)
     let initialized: Vec<bool> = Vec.with_capacity(g_len)
     for _ in 0..g_len {
-        defs.push([])
+        def_count.push(0)
+        first_def_init.push(.None)
         escaped.push(false)
         initialized.push(false)
     }
-    let callees: Vec<bool> = Vec.with_capacity(e_len)
-    for _ in 0..e_len { callees.push(false) }
 
-    for ni in 0..nodes.len() {
-        let id = nodes[ni]
-        if prog.exprs[id.index].kind is .Call { callee, .. } {
-            callees[callee.index] = true
+    if slots.count > 1 && e_len >= 8192 {
+        let num_s = slots.count * 2
+        if num_s > e_len { num_s = e_len }
+        let chunk = (e_len + num_s - 1) / num_s
+        let actual = (e_len + chunk - 1) / chunk
+        let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+            let st = sidx * chunk
+            let en = st + chunk
+            if en > e_len { en = e_len }
+            let cal_hits: Vec<u32> = []
+            let def_hits: Vec<(u32, Option<light_cljs.ir.ExprId>)> = []
+            let esc_hits: Vec<u32> = []
+            let greads: Vec<(u32, u32)> = []
+            for idx in st..en {
+                if !reached.contains(idx) { continue }
+                match prog.exprs[idx].kind {
+                    .Call { callee, .. } => cal_hits.push(callee.index.to_u32())
+                    .Def { global, init, once, test_expr } => {
+                        if !once && test_expr.is_none() {
+                            def_hits.push((global.index.to_u32(), init))
+                        } else {
+                            esc_hits.push(global.index.to_u32())
+                        }
+                    }
+                    .Global(g) => greads.push((g.index.to_u32(), idx.to_u32()))
+                    _ => ()
+                }
+            }
+            (move cal_hits, move def_hits, move esc_hits, move greads)
         }
-    }
-    for ni in 0..nodes.len() {
-        let id = nodes[ni]
-        match prog.exprs[id.index].kind {
-            .Def { global, init, once, test_expr } => {
-                if !once && test_expr.is_none() {
-                    defs[global.index].push(init)
-                } else {
-                    escaped[global.index] = true
+        for sidx in 0..parts.len() {
+            let ch = parts[sidx].0
+            for i in 0..ch.len() { let _ = callees.set(ch[i].to_u64()) }
+        }
+        for sidx in 0..parts.len() {
+            let dh = parts[sidx].1
+            for i in 0..dh.len() {
+                let gi = dh[i].0.to_u64()
+                def_count[gi] += 1
+                if def_count[gi] == 1 {
+                    first_def_init[gi] = dh[i].1
                 }
             }
-            .Global(g) => {
-                if !callees[id.index] {
-                    escaped[g.index] = true
-                }
+            let eh = parts[sidx].2
+            for i in 0..eh.len() { escaped[eh[i].to_u64()] = true }
+            let gr = parts[sidx].3
+            for i in 0..gr.len() {
+                let (gu, eu) = gr[i]
+                if !callees.contains(eu.to_u64()) { escaped[gu.to_u64()] = true }
             }
-            _ => ()
+        }
+    } else {
+        for idx in 0..e_len {
+            if !reached.contains(idx) { continue }
+            if prog.exprs[idx].kind is .Call { callee, .. } {
+                let _ = callees.set(callee.index)
+            }
+        }
+        for idx in 0..e_len {
+            if !reached.contains(idx) { continue }
+            match prog.exprs[idx].kind {
+                .Def { global, init, once, test_expr } => {
+                    if !once && test_expr.is_none() {
+                        def_count[global.index] += 1
+                        if def_count[global.index] == 1 {
+                            first_def_init[global.index] = init
+                        }
+                    } else {
+                        escaped[global.index] = true
+                    }
+                }
+                .Global(g) => {
+                    if !callees.contains(idx) {
+                        escaped[g.index] = true
+                    }
+                }
+                _ => ()
+            }
         }
     }
 
@@ -407,10 +685,10 @@ priv fn specialize(
         }
         let .Call { callee, args } = prog.exprs[id.index].kind else { continue }
         let .Global(g) = prog.exprs[callee.index].kind else { continue }
-        if escaped[g.index] || !initialized[g.index] || dynamic(prog, g) || defs[g.index].len() != 1 {
+        if escaped[g.index] || !initialized[g.index] || dynamic(prog, g) || def_count[g.index] != 1 {
             continue
         }
-        let .Some(init_raw) = defs[g.index][0] else { continue }
+        let .Some(init_raw) = first_def_init[g.index] else { continue }
         let init_id = light_cljs.ir.unwrap_do(prog, init_raw)
         match prog.exprs[init_id.index].kind {
             .Fn { methods, .. } => {
@@ -502,12 +780,12 @@ pub fn prepare_owned_application_with_slots(
     }
 
     let stats = ApplicationStats.empty()
-    let (retained, retained_globals) = retain(mut prog, level, exports.view_of(), ctx.ops.view_of(), mut stats)
+    let (retained, retained_globals) = retain_with_slots(mut prog, level, exports.view_of(), ctx.ops.view_of(), mut stats, slots)
 
     if level.is_advanced() {
         let facts = take_facts(mut retained)
         let growth = light_cljs.inlining.growth_budget(prog.exprs.len())
-        if light_cljs.program_fragment.compact_expressions(mut prog) is .Some(origins) {
+        if light_cljs.program_fragment.compact_expressions_with_slots(mut prog, slots) is .Some(origins) {
             let old_len = retained.candidates.len()
             let ids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(old_len)
             for _ in 0..old_len { ids.push(light_cljs.ir.ExprId { index: std.u64.MAX }) }
@@ -528,12 +806,12 @@ pub fn prepare_owned_application_with_slots(
             retained.pinned = move new_pins
             if facts.any_pessimistic_dropped(ids.view_of()) {
                 let top_ids = top_expr_ids(retained.top.view_of())
-                facts = light_cljs.program_facts.ProgramFacts.new_light(prog, top_ids.view_of())
+                facts = light_cljs.program_facts.ProgramFacts.new_light_with_slots(prog, top_ids.view_of(), slots)
                 facts.discard_tables()
             }
         }
         facts.clear_pessimistic()
-        let built = light_cljs.folding.built_literals(prog)
+        let built = light_cljs.folding.built_literals_with_slots(prog, slots)
         let prev_inlined: u64 = 0
         let prev_removed: u64 = 0
         for round in 0..SIMPLIFY_ROUNDS {
@@ -550,7 +828,7 @@ pub fn prepare_owned_application_with_slots(
                 retained.top = []
                 retained.candidates = []
                 retained.pinned = []
-                let (next_ret, next_rg) = retain(mut prog, level, exports.view_of(), ctx.ops.view_of(), mut stats)
+                let (next_ret, next_rg) = retain_with_slots(mut prog, level, exports.view_of(), ctx.ops.view_of(), mut stats, slots)
                 retained = move next_ret
                 retained_globals = move next_rg
                 facts = take_facts(mut retained)
@@ -578,7 +856,7 @@ pub fn prepare_owned_application_with_slots(
             if invalidated_facts {
                 let top_ids: Vec<light_cljs.ir.ExprId> = []
                 light_cljs.ir.flatten_top_level(prog, prog.root, mut top_ids)
-                facts = light_cljs.program_facts.ProgramFacts.new_light(prog, top_ids.view_of())
+                facts = light_cljs.program_facts.ProgramFacts.new_light_with_slots(prog, top_ids.view_of(), slots)
                 facts.discard_tables()
                 facts.clear_pessimistic()
             }
@@ -592,7 +870,7 @@ pub fn prepare_owned_application_with_slots(
 
     let calls: Map<light_cljs.ir.ExprId, u64> = Map.new()
     if level.is_prepared() && !retained.raw {
-        specialize(mut prog, mut calls, mut stats, retained.top.view_of())
+        specialize_with_slots(mut prog, mut calls, mut stats, retained.top.view_of(), slots)
     }
     if !level.is_prepared() {
         for g in mut retained_globals { g = true }
@@ -601,7 +879,7 @@ pub fn prepare_owned_application_with_slots(
     let movable: Vec<bool> = []
     let app: light_cljs.emitter.Application = if level.is_advanced() {
         let top_ids = top_expr_ids(retained.top.view_of())
-        let facts = light_cljs.program_facts.ProgramFacts.new(prog, top_ids.view_of())
+        let facts = light_cljs.program_facts.ProgramFacts.new_with_slots(prog, top_ids.view_of(), slots)
         if facts.has_var() && (!facts.var_ifn_extended() || !facts.var_deref_extended()) {
             if lower_literal_var_invocations(mut prog, facts, ctx.ops.view_of(), top_ids.view_of()) {
                 resize_false(mut retained.candidates, prog.exprs.len())
@@ -611,7 +889,16 @@ pub fn prepare_owned_application_with_slots(
         let has_vm = false
         let vm_mut_locals: Vec<bool> = []
         if facts.has_vary_meta() && !facts.replaced(.VaryMeta) && !facts.replaced(.WithMeta) && !facts.replaced(.Meta) {
-            if lower_vary_meta(mut prog, facts, ctx.vary_meta) is .Some(ml) {
+            let vm_opt: Option<VaryMetaManifestInfo> = if ctx.vary_meta.core_reaches_apply.is_empty() {
+                .Some(VaryMetaManifestInfo.new(ctx.manifest))
+            } else {
+                .None
+            }
+            let vm_lowered = match vm_opt {
+                .Some(vmi) => lower_vary_meta(mut prog, facts, vmi)
+                .None => lower_vary_meta(mut prog, facts, ctx.vary_meta)
+            }
+            if vm_lowered is .Some(ml) {
                 has_vm = true
                 vm_mut_locals = move ml
                 resize_false(mut retained.candidates, prog.exprs.len())
@@ -629,7 +916,7 @@ pub fn prepare_owned_application_with_slots(
             facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
         }
         let replaced_core = facts.replaced_names()
-        let closed = light_cljs.call_shapes_scan.closed_functions_with_slots(prog, ctx.ops.view_of(), exports.view_of(), slots)
+        let closed = light_cljs.call_shapes.closed_functions_with_slots(prog, ctx.ops.view_of(), exports.view_of(), slots)
         let inf = light_cljs.inference.Inference.new_with_slots(prog, ctx.ops.view_of(), move facts, closed, slots)
         stats.typed_parameters = inf.typed_parameters()
 

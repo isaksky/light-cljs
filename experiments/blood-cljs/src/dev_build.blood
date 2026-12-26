@@ -127,7 +127,7 @@ pub fn runtime_file(key: light_cljs.runtime_key.RuntimeKey) -> str {
     out.push_str(" = ")
     let _ = key.apply_slice_into(raw, start, end, mut out)
     out.push_str(";\n")
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 pub fn client_file(key: light_cljs.runtime_key.RuntimeKey) -> str {
@@ -584,12 +584,12 @@ priv fn emit_dev_namespace_one(
         prog, rt_manifest, tr, entry, ns.name, index == 0,
         def_b.to_str() ?? "", after_b.to_str() ?? ""
     )
-    let unit_b = std.bytes.Bytes.new()
+    let unit_b = std.bytes.Bytes.with_capacity(unit_raw.len() + map_name.len() + 64)
     unit_b.push_str(key.apply_mapped(unit_raw, mut mapping))
     unit_b.push_str("//# sourceMappingURL=$map_name\n")
     let json = mapping.to_json(.Some(ns.file.clone()), sources, false)
     (
-        DevFile { name: ns.file.clone(), text: unit_b.to_str() ?? "" },
+        DevFile { name: ns.file.clone(), text: std.bytes.Bytes.into_str(move unit_b) ?? "" },
         DevFile { name: map_name, text: move json }
     )
 }
@@ -627,10 +627,13 @@ pub fn emit_dev_build_bundle_on(
         let pairs = light_cljs.scheduler.map_indexed(indices.view_of(), slots) { i =>
             emit_dev_namespace_one(prog, rt_manifest, tr, units, entries, dev_manifest, key, sources, i)
         }
-        for i in 0..pairs.len() {
-            let (u_file, m_file) = pairs[i]
-            files.push(DevFile { name: u_file.name.clone(), text: u_file.text.clone() })
-            files.push(DevFile { name: m_file.name.clone(), text: m_file.text.clone() })
+        for pair in mut pairs {
+            let (u_file, m_file) = std.mem.replace(
+                mut pair,
+                (DevFile { name: "", text: "" }, DevFile { name: "", text: "" })
+            )
+            files.push(move u_file)
+            files.push(move m_file)
         }
     }
     let packages = packages_module(prog)

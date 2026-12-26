@@ -889,7 +889,7 @@ pub fn inline_with_facts_checked_with_slots(
     light_cljs.ir.flatten_top_level(prog, prog.root, mut top)
 
     let scan = scan_inline_with_slots(prog, shapes, top, slots)
-    let (definitions, fenced) = light_cljs.folding.sole_definitions_and_fenced(prog, scan.reached)
+    let (definitions, fenced) = light_cljs.folding.sole_definitions_and_fenced_with_slots(prog, scan.reached, slots)
 
     if built.len() < count {
         built.reserve(count - built.len())
@@ -910,6 +910,103 @@ pub fn inline_with_facts_checked_with_slots(
 
     let measured_bodies: Map<u64, CachedBody> = Map.new()
     let fn_versions: Map<u32, u32> = Map.new()
+
+    // Pre-filter eligible call sites and measure unique candidate bodies in parallel.
+    if slots.count > 1 && !scan.has_shared && count >= 4096 && scan.direct_calls.len() >= 64 {
+        let dc_len = scan.direct_calls.len()
+        let num_s = slots.count * 2
+        if num_s > dc_len { num_s = dc_len }
+        let chunk = (dc_len + num_s - 1) / num_s
+        let actual = (dc_len + chunk - 1) / chunk
+        let pre_slices = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+            let st = sidx * chunk
+            let en = st + chunk
+            if en > dc_len { en = dc_len }
+            let cands: Vec<(u64, u32, u64, u64)> = []
+            for ci in st..en {
+                let call_info = scan.direct_calls[ci]
+                let call_id = light_cljs.ir.ExprId { index: call_info.id.to_u64() }
+                let .Some(direct) = shapes.call(call_id) else { continue }
+                if call_is_multi_parent(call_info) { continue }
+                let .Call { callee, args } = prog.exprs[call_id.index].kind else { continue }
+                let .Global(global) = prog.exprs[callee.index].kind else { continue }
+                if prog.globals[global.index].boolean_tag { continue }
+                let .Some(definition) = definitions[global.index] else { continue }
+                let defined = scan.def_positions.get_cloned(definition.index.to_u32()) ?? light_cljs.folding.NOWHERE
+                if defined.to_u64() >= top.len()
+                    || top[defined.to_u64()].index != definition.index
+                    || call_info.top_index == light_cljs.folding.NOWHERE
+                    || call_info.top_index < defined
+                {
+                    continue
+                }
+                if call_info.top_index == defined {
+                    let inside = false
+                    let func = call_info.owner
+                    let target_fn = direct.function.index.to_u32()
+                    while func != NO_OWNER {
+                        if func == target_fn { inside = true; break }
+                        func = scan.fn_owners.get_cloned(func) ?? NO_OWNER
+                    }
+                    if !inside { continue }
+                }
+                let .Fn { methods, .. } = prog.exprs[direct.function.index].kind else { continue }
+                let m = methods[direct.method]
+                let fixed = m.params.len()
+                if m.asynchronous
+                    || m.captures.len() > 0
+                    || prog.recur_targets[m.target.index].used
+                    || (m.rest.is_none() && args.len() != fixed)
+                    || args.len() < fixed
+                {
+                    continue
+                }
+                let closed = shapes.closed(global)
+                let func32 = direct.function.index.to_u32()
+                let call_count = (sites.get_cloned(func32) ?? 0).to_u64()
+                let single = closed && call_count == 1
+                let limit = if single { SINGLE_USE_LIMIT } else { INLINE_BUDGET }
+                let key: u64 = (func32.to_u64() << 32) | direct.method
+                cands.push((key, m.body.index.to_u32(), limit, 0))
+            }
+            move cands
+        }
+        let seen_keys: Set<u64> = Set.new()
+        let unique_bodies: Vec<(u64, light_cljs.ir.ExprId, u64)> = []
+        for sidx in 0..pre_slices.len() {
+            let cs = pre_slices[sidx]
+            for i in 0..cs.len() {
+                let (key, body_u, limit, _) = cs[i]
+                if seen_keys.insert(key) {
+                    unique_bodies.push((key, light_cljs.ir.ExprId { index: body_u.to_u64() }, limit))
+                }
+            }
+        }
+        if unique_bodies.len() >= 16 {
+            let ub_len = unique_bodies.len()
+            let ub_s = slots.count * 2
+            if ub_s > ub_len { ub_s = ub_len }
+            let ub_chunk = (ub_len + ub_s - 1) / ub_s
+            let ub_actual = (ub_len + ub_chunk - 1) / ub_chunk
+            let m_parts = std.tasks.for_n_bounded(ub_actual, slots.count) { sidx =>
+                let st = sidx * ub_chunk
+                let en = st + ub_chunk
+                if en > ub_len { en = ub_len }
+                let out: Vec<(u64, Option<Body>)> = Vec.with_capacity(en - st)
+                for ui in st..en {
+                    let (key, m_body, limit) = unique_bodies[ui]
+                    out.push((key, measure(prog, facts, ops, m_body, limit)))
+                }
+                move out
+            }
+            for mp in mut m_parts {
+                let items = std.mem.replace(mut mp, [])
+                for pair in move items {
+                    measured_bodies.insert(pair.0, CachedBody { version: 0, body: move pair.1 })
+                }
+            }
+        }
+    }
 
     let inlined: u64 = 0
     let invalidated_facts = false

@@ -105,6 +105,7 @@ pub struct RuntimeManifest {
     names: Map<str, UnitId>
     pub core: Map<str, CoreReference>
     pub dispatchers: Map<str, str>
+    dispatcher_bindings: Set<str>
     dependencies: Vec<Vec<UnitId>>
     runs: Vec<Vec<UnitId>>
     for_values: Vec<bool>
@@ -275,28 +276,36 @@ priv fn slice_str(src: str, start: u64, end: u64) -> str {
     v.to_owned()
 }
 
-priv fn starts_at(bs: [u8], pos: u64, pat: [u8]) -> bool {
-    if pos + pat.len() > bs.len() {
-        return false
-    }
-    for j in 0..pat.len() {
-        if bs[pos + j] != pat[j] { return false }
-    }
-    true
-}
-
 priv fn find_sub(bs: [u8], from: u64, pat: [u8]) -> Option<u64> {
     if pat.is_empty() || from + pat.len() > bs.len() {
         return .None
     }
-    let limit = bs.len() - pat.len() + 1
-    let first = pat[0]
-    for i in from..limit {
-        if bs[i] == first && starts_at(bs, i, pat) {
-            return .Some(i)
-        }
+    let pos = std.bytes.find(bs, from, bs.len(), pat)
+    if pos < bs.len() { .Some(pos) } else { .None }
+}
+
+priv fn parse_u64_range(bs: [u8], start: u64, end: u64) -> u64 {
+    let val: u64 = 0
+    for i in start..end {
+        val = val * 10 + (bs[i] - '0').to_u64()
     }
-    .None
+    val
+}
+
+priv fn word_list_contains(bs: [u8], start: u64, end: u64, needle: [u8]) -> bool {
+    let i = start
+    while i < end {
+        while i < end && is_ascii_ws(bs[i]) { i += 1 }
+        if i >= end { break }
+        let ws = i
+        while i < end && !is_ascii_ws(bs[i]) { i += 1 }
+        if std.bytes.eq(bs[ws..i], needle) { return true }
+    }
+    false
+}
+
+priv fn is_ident_byte_rm(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '$'
 }
 
 // ---------------------------------------------------------------------------
@@ -493,6 +502,300 @@ priv struct Section {
     header: ParsedHeader
     header_range: ByteRange
     body: ByteRange
+}
+
+priv fn split_sections_fast(source: str, mut errors: Vec<ManifestError>) -> Option<(u64, Vec<Section>)> {
+    let sb: [u8] = source
+    let n = sb.len()
+    let pending: Vec<PendingHeader> = []
+    let pat: [u8] = "//@"
+    let prev_end: u64 = 0
+    let search_pos: u64 = 0
+    let line_idx: u64 = 1
+    let counted_to: u64 = 0
+    while search_pos < n {
+        let hit = std.bytes.find(sb, search_pos, n, pat)
+        if hit >= n { break }
+        let ls = hit
+        while ls > 0 && sb[ls - 1] != '\n' { ls -= 1 }
+        let line_end = std.bytes.find_byte(sb, hit + 3, n, '\n')
+        let end = if line_end < n { line_end + 1 } else { n }
+        let trim_s = trim_start_bytes(sb, ls, end)
+        if trim_s != hit {
+            search_pos = end
+            continue
+        }
+        // Count lines only between counted_to and ls (rare: only 2,446 header lines!).
+        let cp = counted_to
+        while cp < ls {
+            let nl = std.bytes.find_byte(sb, cp, ls, '\n')
+            if nl >= ls { break }
+            line_idx += 1
+            cp = nl + 1
+        }
+        counted_to = ls
+        let le = trim_end_bytes(sb, hit + 3, end)
+        let rstart = hit + 3
+        let rlen = le - rstart
+        let is_unit = rlen > 4 && sb[rstart] == 'u' && sb[rstart + 1] == 'n' && sb[rstart + 2] == 'i' && sb[rstart + 3] == 't' && is_ascii_ws(sb[rstart + 4])
+        if is_unit {
+            pending.push(PendingHeader {
+                start: ls
+                end
+                line: line_idx
+                exports: false
+                first: slice_str(source, rstart + 4, le)
+                continued: []
+            })
+        } else if rlen == 7 && std.bytes.eq(sb[rstart..le], "exports") {
+            pending.push(PendingHeader {
+                start: ls
+                end
+                line: line_idx
+                exports: true
+                first: ""
+                continued: []
+            })
+        } else if rlen == 0 || is_ascii_ws(sb[rstart]) {
+            if prev_end == ls && !pending.is_empty() && !pending[pending.len() - 1].exports {
+                let last_i = pending.len() - 1
+                pending[last_i].continued.push(slice_str(source, rstart, le))
+                pending[last_i].end = end
+            } else {
+                errors.push(ManifestError {
+                    line: line_idx
+                    message: "a `//@` continuation line must directly follow a `//@unit` header"
+                })
+            }
+        } else {
+            let txt = slice_str(source, trim_s, le)
+            errors.push(ManifestError {
+                line: line_idx
+                message: "unknown manifest header `$txt`; expected `//@unit`, `//@exports` or a `//@ ` continuation"
+            })
+        }
+        prev_end = end
+        search_pos = end
+    }
+    if pending.is_empty() {
+        errors.push(ManifestError { line: 1, message: "the runtime has no `//@unit` headers" })
+        return .None
+    }
+    let prologue_end = pending[0].start
+    let sections: Vec<Section> = Vec.with_capacity(pending.len())
+    for i in 0..pending.len() {
+        let ph = pending[i]
+        let body_end = if i + 1 < pending.len() { pending[i + 1].start } else { n }
+        if ph.exports {
+            if i + 1 != pending.len() {
+                errors.push(ManifestError { line: ph.line, message: "`//@exports` must be the last header" })
+            }
+            sections.push(Section {
+                header: ParsedHeader { is_exports: true, name: "", compile_time: false, mutator: false, effect: .None, req_bindings: [] }
+                header_range: ByteRange { start: ph.start, end: ph.end }
+                body: ByteRange { start: ph.end, end: body_end }
+            })
+        } else {
+            let parsed = try parse_unit_header(ph.first, ph.continued.view_of())
+            match parsed {
+                .Ok(hdr) => sections.push(Section {
+                    header: hdr
+                    header_range: ByteRange { start: ph.start, end: ph.end }
+                    body: ByteRange { start: ph.end, end: body_end }
+                })
+                .Err(msg) => errors.push(ManifestError { line: ph.line, message: msg.message })
+            }
+        }
+    }
+    if !pending[pending.len() - 1].exports {
+        errors.push(ManifestError {
+            line: line_at(sb, n)
+            message: "the runtime must end with an `//@exports` section"
+        })
+    }
+    .Some((prologue_end, sections))
+}
+
+priv fn parse_exports_fast(source: str, range: ByteRange) -> (Vec<str>, Option<str>) {
+    let sb: [u8] = source
+    let open = std.bytes.find_byte(sb, range.start, range.end, '{')
+    let close = std.bytes.find_byte(sb, open + 1, range.end, '}')
+    let names: Vec<str> = []
+    let pos = open + 1
+    while pos < close {
+        while pos < close && (is_ascii_ws(sb[pos]) || sb[pos] == ',') { pos += 1 }
+        if pos >= close { break }
+        let ws = pos
+        while pos < close && is_ident_byte_rm(sb[pos]) { pos += 1 }
+        if pos > ws {
+            names.push(slice_str(source, ws, pos))
+        }
+    }
+    let hp = trim_start_bytes(sb, range.start, open)
+    let wrapper: Option<str> = .None
+    if hp + 6 < open && std.bytes.eq(sb[hp..(hp + 6)], "return") {
+        let wp = trim_start_bytes(sb, hp + 6, open)
+        let we = wp
+        while we < open && is_ident_byte_rm(sb[we]) { we += 1 }
+        if we > wp && !std.bytes.eq(sb[wp..we], "Object") {
+            wrapper = .Some(slice_str(source, wp, we))
+        }
+    }
+    (names, wrapper)
+}
+
+priv fn skip_js_ws_and_comments(sb: [u8], pos_in: u64, end: u64) -> u64 {
+    let pos = pos_in
+    while pos < end {
+        let b = sb[pos]
+        if is_ascii_ws(b) {
+            pos += 1
+        } else if b == '/' && pos + 1 < end && sb[pos + 1] == '/' {
+            pos = std.bytes.find_byte(sb, pos + 2, end, '\n')
+        } else if b == '/' && pos + 1 < end && sb[pos + 1] == '*' {
+            let p = pos + 2
+            while p + 1 < end && !(sb[p] == '*' && sb[p + 1] == '/') { p += 1 }
+            pos = if p + 1 < end { p + 2 } else { end }
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+priv fn parse_core_table_fast(source: str, units: [Unit]) -> Map<str, CoreReference> {
+    let sb: [u8] = source
+    let table: Map<str, CoreReference> = Map.new()
+    let cells_opt: Option<u64> = for i in 0..units.len() {
+        if units[i].name == CORE_CELLS { break .Some(i) }
+    } else { .None }
+    let hub_opt: Option<u64> = for i in 0..units.len() {
+        if units[i].name == CORE_HUB { break .Some(i) }
+    } else { .None }
+    let .Some(cells_i) = cells_opt else { return table }
+    let cells_br = units[cells_i].body_range
+    let pos = std.bytes.find_byte(sb, cells_br.start, cells_br.end, '{') + 1
+    while pos < cells_br.end {
+        pos = skip_js_ws_and_comments(sb, pos, cells_br.end)
+        if pos >= cells_br.end || sb[pos] == '}' { break }
+        let ks = pos
+        while pos < cells_br.end && is_ident_byte_rm(sb[pos]) { pos += 1 }
+        if pos == ks { break }
+        let name = slice_str(source, ks, pos)
+        table.insert(name.clone(), CoreReference { kind: .Cell, binding: name, member: "" })
+        pos = skip_js_ws_and_comments(sb, pos, cells_br.end)
+        if pos < cells_br.end && sb[pos] == ':' {
+            pos += 1
+            let depth: u64 = 0
+            while pos < cells_br.end {
+                let c = sb[pos]
+                if c == '"' || c == '\'' {
+                    let q = c
+                    pos += 1
+                    while pos < cells_br.end && sb[pos] != q {
+                        if sb[pos] == '\\' { pos += 1 }
+                        pos += 1
+                    }
+                    if pos < cells_br.end { pos += 1 }
+                    continue
+                }
+                if c == '(' || c == '[' || c == '{' {
+                    depth += 1
+                } else if c == ')' || c == ']' {
+                    if depth > 0 { depth -= 1 }
+                } else if c == '}' && depth > 0 {
+                    depth -= 1
+                } else if (c == ',' || c == '}') && depth == 0 {
+                    break
+                }
+                pos += 1
+            }
+        }
+        if pos < cells_br.end && sb[pos] == ',' {
+            pos += 1
+        }
+    }
+    let .Some(hub_i) = hub_opt else { return table }
+    let hub_br = units[hub_i].body_range
+    let hpos = std.bytes.find_byte(sb, hub_br.start, hub_br.end, '{') + 1
+    while hpos < hub_br.end {
+        hpos = skip_js_ws_and_comments(sb, hpos, hub_br.end)
+        if hpos >= hub_br.end || sb[hpos] == '}' { break }
+        let ks = hpos
+        while hpos < hub_br.end && is_ident_byte_rm(sb[hpos]) { hpos += 1 }
+        if hpos == ks { break }
+        let name = slice_str(source, ks, hpos)
+        hpos = skip_js_ws_and_comments(sb, hpos, hub_br.end)
+        let ref_val = if hpos < hub_br.end && sb[hpos] == ':' {
+            hpos = skip_js_ws_and_comments(sb, hpos + 1, hub_br.end)
+            let bs_s = hpos
+            while hpos < hub_br.end && is_ident_byte_rm(sb[hpos]) { hpos += 1 }
+            let bname = slice_str(source, bs_s, hpos)
+            hpos = skip_js_ws_and_comments(sb, hpos, hub_br.end)
+            if hpos < hub_br.end && sb[hpos] == '.' {
+                hpos = skip_js_ws_and_comments(sb, hpos + 1, hub_br.end)
+                let ms_s = hpos
+                while hpos < hub_br.end && is_ident_byte_rm(sb[hpos]) { hpos += 1 }
+                let mname = slice_str(source, ms_s, hpos)
+                CoreReference { kind: .Member, binding: bname, member: mname }
+            } else {
+                CoreReference { kind: .Binding, binding: bname, member: "" }
+            }
+        } else {
+            CoreReference { kind: .Binding, binding: name.clone(), member: "" }
+        }
+        table.insert(name, ref_val)
+        hpos = skip_js_ws_and_comments(sb, hpos, hub_br.end)
+        if hpos < hub_br.end && sb[hpos] == ',' {
+            hpos += 1
+        }
+    }
+    table
+}
+
+priv fn parse_dispatchers_fast(source: str, units: [Unit], tsv: str, col4_ranges: [ByteRange]) -> Map<str, str> {
+    let sb: [u8] = source
+    let tb: [u8] = tsv
+    let cm_b: [u8] = CORE_METHOD
+    let table: Map<str, str> = Map.new()
+    for ui in 0..units.len() {
+        let cr = col4_ranges[ui]
+        if !word_list_contains(tb, cr.start, cr.end, cm_b) {
+            continue
+        }
+        let br = units[ui].body_range
+        let pos = br.start
+        while pos < br.end {
+            let hit = std.bytes.find(sb, pos, br.end, cm_b)
+            if hit >= br.end { break }
+            let after = hit + cm_b.len()
+            pos = after
+            // Verify word boundaries around coreMethod
+            if hit > br.start && is_ident_byte_rm(sb[hit - 1]) { continue }
+            if after < br.end && is_ident_byte_rm(sb[after]) { continue }
+            let p_open = skip_js_ws_and_comments(sb, after, br.end)
+            if p_open >= br.end || sb[p_open] != '(' { continue }
+            let p_q = skip_js_ws_and_comments(sb, p_open + 1, br.end)
+            if p_q >= br.end || (sb[p_q] != '"' && sb[p_q] != '\'') { continue }
+            let q = sb[p_q]
+            let ks = p_q + 1
+            let ke = std.bytes.find_byte(sb, ks, br.end, q)
+            if ke >= br.end { continue }
+            // Walk back past whitespace, '=', bname
+            let back = hit
+            while back > br.start && is_ascii_ws(sb[back - 1]) { back -= 1 }
+            if back <= br.start || sb[back - 1] != '=' { continue }
+            back -= 1
+            while back > br.start && is_ascii_ws(sb[back - 1]) { back -= 1 }
+            let b_end = back
+            while back > br.start && is_ident_byte_rm(sb[back - 1]) { back -= 1 }
+            if back == b_end { continue }
+            let bname = slice_str(source, back, b_end)
+            let key = slice_str(source, ks, ke)
+            table.insert(key, bname)
+        }
+    }
+    table
 }
 
 priv fn split_sections(source: str, mut errors: Vec<ManifestError>) -> Option<(u64, Vec<Section>)> {
@@ -911,6 +1214,359 @@ priv fn parse_compiled_facts_row(row: str, body: ByteRange) -> CompiledFactsRow 
     }
 }
 
+priv fn build_manifest_embedded_inner(source: str, slim: bool) -> RuntimeManifest fails { ManifestErrors } {
+    let errors: Vec<ManifestError> = []
+    let split_opt = split_sections_fast(source, mut errors)
+    if !errors.is_empty() {
+        fail ManifestErrors { items: errors }
+    }
+    let (prologue_end, sections) = match split_opt {
+        .Some(p) => p
+        .None => fail ManifestErrors { items: errors }
+    }
+    let tsv = light_cljs.runtime_facts_data.runtime_facts_tsv()
+    let tb: [u8] = tsv
+    let tlen = tb.len()
+    let tpos: u64 = 0
+    let units: Vec<Unit> = Vec.with_capacity(sections.len())
+    let col4_ranges: Vec<ByteRange> = Vec.with_capacity(sections.len())
+    let col6_ranges: Vec<ByteRange> = Vec.with_capacity(sections.len())
+    let col7_ranges: Vec<ByteRange> = Vec.with_capacity(sections.len())
+    let col8_ranges: Vec<ByteRange> = Vec.with_capacity(sections.len())
+    let col9_ranges: Vec<ByteRange> = Vec.with_capacity(sections.len())
+    let exports_opt: Option<Exports> = .None
+
+    for sec in sections {
+        if sec.header.is_exports {
+            let (names, wrapper) = if slim {
+                parse_exports_fast(source, sec.body)
+            } else {
+                let exp_res = try parse_exports(source, sec.body)
+                match exp_res {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        errors.push(e)
+                        let empty_names: Vec<str> = []
+                        let no_wrap: Option<str> = .None
+                        (empty_names, no_wrap)
+                    }
+                }
+            }
+            exports_opt = .Some(Exports {
+                header_range: sec.header_range
+                body_range: sec.body
+                names
+                wrapper
+            })
+        } else {
+            let line_end = std.bytes.find_byte(tb, tpos, tlen, '\n')
+            let row_end = if line_end < tlen && line_end > tpos && tb[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+            let rs = tpos
+            tpos = if line_end < tlen { line_end + 1 } else { tlen }
+
+            let c0_e = std.bytes.find_byte(tb, rs, row_end, '\t')
+            let c1_s = c0_e + 1
+            let c1_e = std.bytes.find_byte(tb, c1_s, row_end, '\t')
+            let c2_s = c1_e + 1
+            let c2_e = std.bytes.find_byte(tb, c2_s, row_end, '\t')
+            let c3_s = c2_e + 1
+            let c3_e = std.bytes.find_byte(tb, c3_s, row_end, '\t')
+            let c4_s = c3_e + 1
+            let c4_e = std.bytes.find_byte(tb, c4_s, row_end, '\t')
+            let c5_s = c4_e + 1
+            let c5_e = std.bytes.find_byte(tb, c5_s, row_end, '\t')
+            let c6_s = c5_e + 1
+            let c6_e = std.bytes.find_byte(tb, c6_s, row_end, '\t')
+            let c7_s = c6_e + 1
+            let c7_e = std.bytes.find_byte(tb, c7_s, row_end, '\t')
+            let c8_s = c7_e + 1
+            let c8_e = std.bytes.find_byte(tb, c8_s, row_end, '\t')
+            let c9_s = c8_e + 1
+            let c9_e = row_end
+
+            assert parse_u64_range(tb, rs, c0_e) == sec.body.start && parse_u64_range(tb, c1_s, c1_e) == sec.body.end
+            let has_effect = parse_u64_range(tb, c2_s, c2_e) != 0
+            let declares: Vec<str> = if c3_e > c3_s { split_ws(slice_str(tsv, c3_s, c3_e)) } else { [] }
+            let references: Vec<str> = if !slim && c4_e > c4_s { split_ws(slice_str(tsv, c4_s, c4_e)) } else { [] }
+            let load_time_calls: Vec<str> = if !slim && c5_e > c5_s { split_ws(slice_str(tsv, c5_s, c5_e)) } else { [] }
+            let load_time_runs: Vec<str> = if !slim && c6_e > c6_s { split_ws(slice_str(tsv, c6_s, c6_e)) } else { [] }
+            let assigns: Vec<str> = if !slim && c7_e > c7_s { split_ws(slice_str(tsv, c7_s, c7_e)) } else { [] }
+            let call_time_assigns: Vec<str> = if !slim && c8_e > c8_s { split_ws(slice_str(tsv, c8_s, c8_e)) } else { [] }
+            let load_time_appends: Vec<str> = if !slim && c9_e > c9_s { split_ws(slice_str(tsv, c9_s, c9_e)) } else { [] }
+
+            col4_ranges.push(ByteRange { start: c4_s, end: c4_e })
+            col6_ranges.push(ByteRange { start: c6_s, end: c6_e })
+            col7_ranges.push(ByteRange { start: c7_s, end: c7_e })
+            col8_ranges.push(ByteRange { start: c8_s, end: c8_e })
+            col9_ranges.push(ByteRange { start: c9_s, end: c9_e })
+
+            units.push(Unit {
+                name: sec.header.name.clone()
+                header_range: sec.header_range
+                body_range: sec.body
+                req_bindings: sec.header.req_bindings.clone()
+                compile_time: sec.header.compile_time
+                mutator: sec.header.mutator
+                effect: sec.header.effect.clone()
+                declares
+                references
+                load_time_calls
+                load_time_runs
+                assigns
+                call_time_assigns
+                load_time_appends
+                has_effect_statements: has_effect
+            })
+        }
+    }
+
+    let bindings: Map<str, UnitId> = Map.new()
+    let names: Map<str, UnitId> = Map.new()
+    for i in 0..units.len() {
+        let uname = units[i].name.clone()
+        names.insert(uname, UnitId { index: i })
+        for b in units[i].declares {
+            bindings.insert(b.clone(), UnitId { index: i })
+        }
+    }
+    let core: Map<str, CoreReference> = if slim {
+        parse_core_table_fast(source, units.view_of())
+    } else {
+        let core_res = try parse_core_table(source, units.view_of(), bindings)
+        match core_res {
+            .Ok(c) => c
+            .Err(e) => { errors.push(e); Map.new() }
+        }
+    }
+    let dispatchers: Map<str, str> = if slim {
+        parse_dispatchers_fast(source, units.view_of(), tsv, col4_ranges.view_of())
+    } else {
+        let disp_res = try parse_dispatchers(source, units.view_of())
+        match disp_res {
+            .Ok(d) => d
+            .Err(errs) => {
+                for e in errs.items { errors.push(e.clone()) }
+                Map.new()
+            }
+        }
+    }
+    let dispatcher_bindings: Set<str> = Set.new()
+    for v in dispatchers.values_view() {
+        let _ = dispatcher_bindings.insert(v.clone())
+    }
+    let exports = match exports_opt {
+        .Some(ex) if errors.is_empty() => ex
+        _ => fail ManifestErrors { items: errors }
+    }
+
+    let nunits = units.len()
+    let dependencies: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let runs: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let attached: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let installs: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let conditions: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let conditional: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let blockers: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let sharers: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    let shared: Vec<Vec<UnitId>> = Vec.with_capacity(nunits)
+    for _ in 0..nunits {
+        attached.push([])
+        installs.push([])
+        conditions.push([])
+        conditional.push([])
+        blockers.push([])
+        sharers.push([])
+        shared.push([])
+    }
+    for i in 0..nunits {
+        let reqs: Vec<UnitId> = []
+        for rname in units[i].req_bindings {
+            if bindings.lookup(rname) is .Some(owner) {
+                reqs.push(owner)
+            }
+        }
+        sort_dedup_units(mut reqs)
+        let uruns: Vec<UnitId> = []
+        let r6 = col6_ranges[i]
+        if r6.end > r6.start {
+            let p = r6.start
+            while p < r6.end {
+                while p < r6.end && is_ascii_ws(tb[p]) { p += 1 }
+                if p >= r6.end { break }
+                let ws = p
+                while p < r6.end && !is_ascii_ws(tb[p]) { p += 1 }
+                if bindings.lookup(slice_str(tsv, ws, p)) is .Some(bo) {
+                    if vec_has_unit(reqs.view_of(), bo) && !vec_has_unit(uruns.view_of(), bo) {
+                        uruns.push(bo)
+                    }
+                }
+            }
+            sort_dedup_units(mut uruns)
+        }
+        dependencies.push(reqs)
+        runs.push(uruns)
+        if units[i].effect is .Some(ef) {
+            for target in ef.targets {
+                if bindings.lookup(target) is .Some(owner) {
+                    if ef.install {
+                        installs[owner.index].push(UnitId { index: i })
+                    } else {
+                        attached[owner.index].push(UnitId { index: i })
+                    }
+                }
+            }
+            for wb in ef.when_bindings {
+                let owner_opt: Option<UnitId> = match bindings.lookup(wb) {
+                    .Some(id) => .Some(id)
+                    .None => names.lookup(wb)
+                }
+                if owner_opt is .Some(owner) {
+                    conditions[i].push(owner)
+                    conditional[owner.index].push(UnitId { index: i })
+                }
+            }
+            let ci = conditions[i].clone()
+            sort_dedup_units(mut ci)
+            conditions[i] = ci
+            let bi: Vec<UnitId> = []
+            for ub in ef.unless_bindings {
+                if bindings.lookup(ub) is .Some(owner) {
+                    bi.push(owner)
+                }
+            }
+            sort_dedup_units(mut bi)
+            blockers[i] = bi
+        }
+    }
+    let volatile: Set<str> = Set.new()
+    for i in 0..nunits {
+        let r7 = col7_ranges[i]
+        if r7.end > r7.start {
+            let p = r7.start
+            while p < r7.end {
+                while p < r7.end && is_ascii_ws(tb[p]) { p += 1 }
+                if p >= r7.end { break }
+                let ws = p
+                while p < r7.end && !is_ascii_ws(tb[p]) { p += 1 }
+                if bindings.lookup(slice_str(tsv, ws, p)) is .Some(owner) {
+                    if owner.index != i {
+                        sharers[owner.index].push(UnitId { index: i })
+                        shared[i].push(owner)
+                    }
+                }
+            }
+        }
+        let r9 = col9_ranges[i]
+        if r9.end > r9.start {
+            let p = r9.start
+            while p < r9.end {
+                while p < r9.end && is_ascii_ws(tb[p]) { p += 1 }
+                if p >= r9.end { break }
+                let ws = p
+                while p < r9.end && !is_ascii_ws(tb[p]) { p += 1 }
+                if bindings.lookup(slice_str(tsv, ws, p)) is .Some(owner) {
+                    if owner.index != i {
+                        sharers[owner.index].push(UnitId { index: i })
+                        shared[i].push(owner)
+                    }
+                }
+            }
+        }
+        let r8 = col8_ranges[i]
+        if r8.end > r8.start {
+            let p = r8.start
+            while p < r8.end {
+                while p < r8.end && is_ascii_ws(tb[p]) { p += 1 }
+                if p >= r8.end { break }
+                let ws = p
+                while p < r8.end && !is_ascii_ws(tb[p]) { p += 1 }
+                let b = slice_str(tsv, ws, p)
+                if bindings.contains(b) {
+                    let _ = volatile.insert(b)
+                }
+            }
+        }
+    }
+    if !volatile.is_empty() {
+        for i in 0..nunits {
+            let r4 = col4_ranges[i]
+            if r4.end > r4.start {
+                let p = r4.start
+                while p < r4.end {
+                    while p < r4.end && is_ascii_ws(tb[p]) { p += 1 }
+                    if p >= r4.end { break }
+                    let ws = p
+                    while p < r4.end && !is_ascii_ws(tb[p]) { p += 1 }
+                    let b = slice_str(tsv, ws, p)
+                    if volatile.contains(b) {
+                        if bindings.lookup(b) is .Some(owner) {
+                            if owner.index != i {
+                                sharers[owner.index].push(UnitId { index: i })
+                                shared[i].push(owner)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..nunits {
+        let s1 = sharers[i].clone()
+        sort_dedup_units(mut s1)
+        sharers[i] = s1
+        let s2 = shared[i].clone()
+        sort_dedup_units(mut s2)
+        shared[i] = s2
+    }
+    let lean: Vec<UnitId> = []
+    let for_values: Vec<bool> = Vec.with_capacity(nunits)
+    for i in 0..nunits {
+        if !blockers[i].is_empty() {
+            lean.push(UnitId { index: i })
+        }
+        let fv = match units[i].effect {
+            .Some(ef) => {
+                if ef.values {
+                    true
+                } else if !ef.when_bindings.is_empty() {
+                    let r7 = col7_ranges[i]
+                    let assigns_target = for t in ef.targets {
+                        let tbytes: [u8] = t
+                        if word_list_contains(tb, r7.start, r7.end, tbytes) { break true }
+                    } else { false }
+                    !assigns_target
+                } else {
+                    false
+                }
+            }
+            .None => false
+        }
+        for_values.push(fv)
+    }
+    RuntimeManifest {
+        source: source.clone()
+        prologue: ByteRange { start: 0, end: prologue_end }
+        units
+        exports
+        bindings
+        names
+        core
+        dispatchers
+        dispatcher_bindings
+        dependencies
+        runs
+        for_values
+        attached
+        installs
+        conditions
+        conditional
+        sharers
+        shared
+        blockers
+        lean
+    }
+}
+
 priv fn build_manifest(source: str, use_compiled_facts: bool) -> RuntimeManifest fails { ManifestErrors } {
     let sb: [u8] = source
     let errors: Vec<ManifestError> = []
@@ -1064,6 +1720,10 @@ priv fn build_manifest(source: str, use_compiled_facts: bool) -> RuntimeManifest
             for e in errs.items { errors.push(e.clone()) }
             Map.new()
         }
+    }
+    let dispatcher_bindings: Set<str> = Set.new()
+    for v in dispatchers.values_view() {
+        let _ = dispatcher_bindings.insert(v.clone())
     }
     let exports = match exports_opt {
         .Some(ex) if errors.is_empty() => ex
@@ -1222,6 +1882,7 @@ priv fn build_manifest(source: str, use_compiled_facts: bool) -> RuntimeManifest
         names
         core
         dispatchers
+        dispatcher_bindings
         dependencies
         runs
         for_values
@@ -1242,12 +1903,24 @@ pub fn RuntimeManifest.parse(source: str) -> RuntimeManifest fails { ManifestErr
 
 pub fn RuntimeManifest.embedded() -> RuntimeManifest {
     let src = light_cljs.runtime_source_data.annotated_runtime()
-    let res = try build_manifest(src, true)
+    let res = try build_manifest_embedded_inner(src, false)
     match res {
         .Ok(m) => m
         .Err(_) => {
             assert false
             build_manifest(src, true) ?? RuntimeManifest.empty_dummy()
+        }
+    }
+}
+
+pub fn RuntimeManifest.embedded_slim() -> RuntimeManifest {
+    let src = light_cljs.runtime_source_data.annotated_runtime()
+    let res = try build_manifest_embedded_inner(src, true)
+    match res {
+        .Ok(m) => m
+        .Err(_) => {
+            assert false
+            RuntimeManifest.empty_dummy()
         }
     }
 }
@@ -1266,6 +1939,7 @@ priv fn RuntimeManifest.empty_dummy() -> RuntimeManifest {
         names: Map.new()
         core: Map.new()
         dispatchers: Map.new()
+        dispatcher_bindings: Set.new()
         dependencies: []
         runs: []
         for_values: []
@@ -1328,10 +2002,7 @@ pub fn RuntimeManifest.core_dispatcher(m: RuntimeManifest, key: str) -> Option<s
 }
 
 pub fn RuntimeManifest.is_core_dispatcher(m: RuntimeManifest, binding: str) -> bool {
-    for v in m.dispatchers.values_view() {
-        if v == binding { return true }
-    }
-    false
+    m.dispatcher_bindings.contains(binding)
 }
 
 pub fn RuntimeManifest.is_core_protocol(m: RuntimeManifest, binding: str) -> bool {
@@ -1830,6 +2501,50 @@ pub fn RuntimeManifest.annotated_text(m: RuntimeManifest) -> str {
     let eb: view str = m.source[m.exports.body_range.start..m.exports.body_range.end]
     out.push_str(eb.to_owned())
     out.to_str() ?? ""
+}
+
+pub fn RuntimeManifest.runtime_text_trimmed(m: RuntimeManifest) -> str {
+    let out = std.bytes.Bytes.with_capacity(927011)
+    let sb: [u8] = m.source
+    let started = false
+    let ps = m.prologue.start
+    let pe = m.prologue.end
+    if pe > ps {
+        let s = trim_start_bytes(sb, ps, pe)
+        if s < pe {
+            out.push_bytes(sb[s..pe])
+            started = true
+        }
+    }
+    for u in m.units {
+        let br = u.body_range
+        if br.end > br.start {
+            if started {
+                out.push_bytes(sb[br.start..br.end])
+            } else {
+                let s = trim_start_bytes(sb, br.start, br.end)
+                if s < br.end {
+                    out.push_bytes(sb[s..br.end])
+                    started = true
+                }
+            }
+        }
+    }
+    let ebr = m.exports.body_range
+    if ebr.end > ebr.start {
+        if started {
+            out.push_bytes(sb[ebr.start..ebr.end])
+        } else {
+            let s = trim_start_bytes(sb, ebr.start, ebr.end)
+            if s < ebr.end {
+                out.push_bytes(sb[s..ebr.end])
+                started = true
+            }
+        }
+    }
+    let trimmed_end = trim_end_bytes(out.view_of(), 0, out.len())
+    out.truncate(trimmed_end)
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 pub fn RuntimeManifest.runtime_text(m: RuntimeManifest) -> str {
