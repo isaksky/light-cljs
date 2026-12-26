@@ -167,175 +167,7 @@ priv fn push_def_expr(
 }
 
 priv fn push_children_retain(kind: light_cljs.ir.ExprKind, mut visited: light_cljs.bitset.BitSet, mut pending: Vec<light_cljs.ir.ExprId>) {
-    match kind {
-        .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
-        | .Local(_) | .Global(_) | .CoreFn(_) | .JsGlobal(_) | .JsArguments | .LoadableType
-        | .DefProtocol { .. } => ()
-        .Do(items) | .Vector(items) | .List(items) | .Map(items) | .Set(items)
-        | .LiteralMap(items) | .LiteralSet(items) => {
-            for i in 0..items.len() {
-                let c = items[i]
-                if !visited.set(c.index) { pending.push(c) }
-            }
-        }
-        .ReaderLiteral { items, .. } | .Recur { args: items, .. } => {
-            for i in 0..items.len() {
-                let c = items[i]
-                if !visited.set(c.index) { pending.push(c) }
-            }
-        }
-        .WithMeta { value, metadata } => {
-            if !visited.set(value.index) { pending.push(value) }
-            if !visited.set(metadata.index) { pending.push(metadata) }
-        }
-        .Var { value, metadata, .. } => {
-            if !visited.set(value.index) { pending.push(value) }
-            if metadata is .Some(m) {
-                if !visited.set(m.index) { pending.push(m) }
-            }
-        }
-        .Call { callee, args } | .Construct { callee, args } => {
-            if !visited.set(callee.index) { pending.push(callee) }
-            for i in 0..args.len() {
-                let c = args[i]
-                if !visited.set(c.index) { pending.push(c) }
-            }
-        }
-        .If { test_expr, yes, no } => {
-            if !visited.set(test_expr.index) { pending.push(test_expr) }
-            if !visited.set(yes.index) { pending.push(yes) }
-            if !visited.set(no.index) { pending.push(no) }
-        }
-        .Let { bindings, body } | .LetFn { bindings, body } | .Loop { bindings, body, .. } => {
-            for i in 0..bindings.len() {
-                let c = bindings[i].init
-                if !visited.set(c.index) { pending.push(c) }
-            }
-            if !visited.set(body.index) { pending.push(body) }
-        }
-        .Fn { methods, .. } => {
-            for i in 0..methods.len() {
-                let c = methods[i].body
-                if !visited.set(c.index) { pending.push(c) }
-            }
-        }
-        .Def { init, test_expr, .. } => {
-            if init is .Some(c) {
-                if !visited.set(c.index) { pending.push(c) }
-            }
-            if test_expr is .Some(c) {
-                if !visited.set(c.index) { pending.push(c) }
-            }
-        }
-        .SetGlobal { target, value } => {
-            if !visited.set(target.index) { pending.push(target) }
-            if !visited.set(value.index) { pending.push(value) }
-        }
-        .Binding { bindings, body } => {
-            for i in 0..bindings.len() {
-                let c0 = bindings[i].first
-                let c1 = bindings[i].second
-                if !visited.set(c0.index) { pending.push(c0) }
-                if !visited.set(c1.index) { pending.push(c1) }
-            }
-            if !visited.set(body.index) { pending.push(body) }
-        }
-        .Throw(v) | .Await(v) | .WithOutStr(v) | .Exists(v) | .BindingExists(v)
-        | .BooleanHint(v) | .CopyArguments(v) | .ThisAs { body: v, .. }
-        | .DefinitionTest { value: v, .. } | .NamespaceView { value: v, .. }
-        | .Loadable { class: v, .. } | .Property { receiver: v, .. }
-        | .QualifiedMethod { class: v, .. } => {
-            if !visited.set(v.index) { pending.push(v) }
-        }
-        .MethodCall { receiver, args, .. } => {
-            if !visited.set(receiver.index) { pending.push(receiver) }
-            for i in 0..args.len() {
-                let c = args[i]
-                if !visited.set(c.index) { pending.push(c) }
-            }
-        }
-        .JsIndex { receiver, indices } => {
-            if !visited.set(receiver.index) { pending.push(receiver) }
-            for i in 0..indices.len() {
-                let c = indices[i]
-                if !visited.set(c.index) { pending.push(c) }
-            }
-        }
-        .JsDelete { receiver, key } => {
-            if !visited.set(receiver.index) { pending.push(receiver) }
-            if !visited.set(key.index) { pending.push(key) }
-        }
-        .JsTemplate { args, .. } => {
-            for i in 0..args.len() {
-                let c = args[i]
-                if !visited.set(c.index) { pending.push(c) }
-            }
-        }
-        .InstanceOf { class, value } | .ProtocolPredicate { protocol: class, value, .. } => {
-            if !visited.set(class.index) { pending.push(class) }
-            if !visited.set(value.index) { pending.push(value) }
-        }
-        .Assert { test_expr, message, .. } => {
-            if !visited.set(test_expr.index) { pending.push(test_expr) }
-            if message is .Some(m) {
-                if !visited.set(m.index) { pending.push(m) }
-            }
-        }
-        .Try { body, catches, finally_expr } => {
-            if !visited.set(body.index) { pending.push(body) }
-            for i in 0..catches.len() {
-                if catches[i].class is .Some(c) {
-                    if !visited.set(c.index) { pending.push(c) }
-                }
-                let cb = catches[i].body
-                if !visited.set(cb.index) { pending.push(cb) }
-            }
-            if finally_expr is .Some(f) {
-                if !visited.set(f.index) { pending.push(f) }
-            }
-        }
-        .Case { test_expr, branches, default_branch, .. } => {
-            if !visited.set(test_expr.index) { pending.push(test_expr) }
-            for i in 0..branches.len() {
-                let c0 = branches[i].first
-                let c1 = branches[i].second
-                if !visited.set(c0.index) { pending.push(c0) }
-                if !visited.set(c1.index) { pending.push(c1) }
-            }
-            if default_branch is .Some(d) {
-                if !visited.set(d.index) { pending.push(d) }
-            }
-        }
-        .Reify { metadata, methods, .. } => {
-            if metadata is .Some(m) {
-                if !visited.set(m.index) { pending.push(m) }
-            }
-            for i in 0..methods.len() {
-                let c = methods[i].method.body
-                if !visited.set(c.index) { pending.push(c) }
-            }
-        }
-        .ExtendType { target, methods, .. } => {
-            if !visited.set(target.index) { pending.push(target) }
-            for i in 0..methods.len() {
-                let c = methods[i].method.body
-                if !visited.set(c.index) { pending.push(c) }
-            }
-        }
-        .DefType { methods, layout, .. } => {
-            for i in 0..methods.len() {
-                let c = methods[i].method.body
-                if !visited.set(c.index) { pending.push(c) }
-            }
-            let lv = layout.view()
-            if lv.body is .Some(b) {
-                if !visited.set(b.index) { pending.push(b) }
-            }
-            if lv.masks is .Some(m) {
-                if !visited.set(m.index) { pending.push(m) }
-            }
-        }
-    }
+    light_cljs.program_fragment.push_children_bitset(kind, mut visited, mut pending)
 }
 
 priv fn mark_retained_global_sparse(
@@ -370,6 +202,97 @@ priv fn mark_retained_global_sparse(
     }
 }
 
+priv fn retain_collect_global_hits(kind: light_cljs.ir.ExprKind, mut hits: Vec<u32>) {
+    match kind {
+        .Global(g) | .Def { global: g, .. } => hits.push(g.index.to_u32())
+        .DefProtocol { global, methods: pmethods, .. } => {
+            hits.push(global.index.to_u32())
+            for pmi in 0..pmethods.len() {
+                hits.push(pmethods[pmi].global.index.to_u32())
+            }
+        }
+        .DefType { global, layout, .. } => {
+            hits.push(global.index.to_u32())
+            let lv = layout.view()
+            if lv.constructor is .Some(c) { hits.push(c.index.to_u32()) }
+            if lv.map_constructor is .Some(mc) { hits.push(mc.index.to_u32()) }
+        }
+        _ => ()
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn retain_run_wave_with_slots(
+    prog: light_cljs.ir.Program
+    top: [(light_cljs.ir.ExprId, bool)]
+    first_def: [u32]
+    extra_defs: Map<u64, Vec<light_cljs.ir.ExprId>>
+    methods_map: Map<u64, Vec<light_cljs.ir.ExprId>>
+    check_raw: bool
+    raw: bool
+    mut retained_g: Vec<bool>
+    mut visited: light_cljs.bitset.BitSet
+    mut pending: Vec<light_cljs.ir.ExprId>
+    slots: light_cljs.scheduler.Slots
+) -> bool needs { std.tasks.Tasks } {
+    let e_len = prog.exprs.len()
+    let wave = std.mem.replace(mut pending, [])
+    let num_s = light_cljs.scheduler.slice_count(slots, wave.len(), 64, 8)
+    let chunk = (wave.len() + num_s - 1) / num_s
+    let actual = (wave.len() + chunk - 1) / chunk
+    let raw_now = raw
+    let raw_out = raw
+    let outs = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > wave.len() { en = wave.len() }
+        let local_vis = light_cljs.bitset.BitSet.new(e_len)
+        let work: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(en - st + 16)
+        for wi in st..en { work.push(wave[wi]) }
+        let hit_globals: Vec<u32> = []
+        let saw_jt = false
+        while work.len() > 0 {
+            let id = work.pop() catch { std.NotFound { .. } => break }
+            let kind = prog.exprs[id.index].kind
+            if check_raw && !raw_now && (kind is .JsTemplate { .. }) {
+                saw_jt = true
+            }
+            retain_collect_global_hits(kind, mut hit_globals)
+            light_cljs.program_fragment.push_children_two_bitsets(kind, visited, mut local_vis, mut work)
+        }
+        (saw_jt, move local_vis, move hit_globals)
+    }
+    let vis_parts: Vec<light_cljs.bitset.BitSet> = Vec.with_capacity(outs.len())
+    for out_elem in mut outs {
+        vis_parts.push(std.mem.replace(mut out_elem.1, light_cljs.bitset.BitSet { words: [], len: 0 }))
+    }
+    light_cljs.bitset.union_bitsets_with_slots(mut visited, vis_parts.view_of(), slots)
+    light_cljs.bitset.drop_bitsets_with_slots(mut vis_parts, slots)
+    for oi in 0..outs.len() {
+        if check_raw && !raw_out && outs[oi].0 {
+            raw_out = true
+            for ti in 0..top.len() {
+                let tid = top[ti].0
+                if !visited.set(tid.index) { pending.push(tid) }
+            }
+        }
+        let hg = outs[oi].2
+        for hi in 0..hg.len() {
+            let gi = hg[hi].to_u64()
+            if !retained_g[gi] {
+                mark_retained_global_sparse(
+                    light_cljs.ir.GlobalId { index: gi },
+                    first_def, extra_defs, methods_map,
+                    mut retained_g, mut visited, mut pending
+                )
+            }
+        }
+    }
+    raw_out
+}
+
+@overflow(wrap)
 priv fn retain_with_slots(
     mut prog: light_cljs.ir.Program
     level: light_cljs.opt_level.OptimizationLevel
@@ -382,14 +305,9 @@ priv fn retain_with_slots(
     let g_len = prog.globals.len()
     let top: Vec<(light_cljs.ir.ExprId, bool)> = []
     flatten(prog, prog.root, true, mut top)
-    let candidates: Vec<bool> = Vec.with_capacity(e_len)
-    let pinned: Vec<bool> = Vec.with_capacity(e_len)
-    for _ in 0..e_len {
-        candidates.push(false)
-        pinned.push(false)
-    }
-    let first_def: Vec<u32> = Vec.with_capacity(g_len)
-    for _ in 0..g_len { first_def.push(0xFFFFFFFFu32) }
+    let candidates = std.Vec.filled(e_len, false)
+    let pinned = std.Vec.filled(e_len, false)
+    let first_def = std.Vec.filled(g_len, 0xFFFFFFFFu32)
     let extra_defs: Map<u64, Vec<light_cljs.ir.ExprId>> = Map.new()
     let methods_map: Map<u64, Vec<light_cljs.ir.ExprId>> = Map.new()
     let pending: Vec<light_cljs.ir.ExprId> = []
@@ -486,50 +404,77 @@ priv fn retain_with_slots(
         }
     }
 
-    let retained_g: Vec<bool> = Vec.with_capacity(g_len)
-    for _ in 0..g_len { retained_g.push(false) }
+    let retained_g = std.Vec.filled(g_len, false)
     let raw = false
+    let can_par = slots.count > 1 && e_len >= 8192
+    let check_raw = !level.is_advanced()
     while pending.len() > 0 {
-        let id = pending.pop() catch { std.NotFound { .. } => break }
-        let kind = prog.exprs[id.index].kind
-        if !raw && !level.is_advanced() && (kind is .JsTemplate { .. }) {
-            raw = true
-            for ti in 0..top.len() {
-                let tid = top[ti].0
-                if !visited.set(tid.index) { pending.push(tid) }
+        if can_par && pending.len() >= 512 {
+            raw = retain_run_wave_with_slots(
+                prog, top.view_of(), first_def.view_of(), extra_defs, methods_map,
+                check_raw, raw, mut retained_g, mut visited, mut pending, slots
+            )
+        } else {
+            let id = pending.pop() catch { std.NotFound { .. } => break }
+            let kind = prog.exprs[id.index].kind
+            if check_raw && !raw && (kind is .JsTemplate { .. }) {
+                raw = true
+                for ti in 0..top.len() {
+                    let tid = top[ti].0
+                    if !visited.set(tid.index) { pending.push(tid) }
+                }
             }
+            match kind {
+                .Global(g) | .Def { global: g, .. } => {
+                    mark_retained_global_sparse(g, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                }
+                .DefProtocol { global, methods: pmethods, .. } => {
+                    mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    for pmi in 0..pmethods.len() {
+                        mark_retained_global_sparse(pmethods[pmi].global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    }
+                }
+                .DefType { global, layout, .. } => {
+                    mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    let lv = layout.view()
+                    if lv.constructor is .Some(c) {
+                        mark_retained_global_sparse(c, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    }
+                    if lv.map_constructor is .Some(mc) {
+                        mark_retained_global_sparse(mc, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
+                    }
+                }
+                _ => ()
+            }
+            push_children_retain(kind, mut visited, mut pending)
         }
-        match kind {
-            .Global(g) | .Def { global: g, .. } => {
-                mark_retained_global_sparse(g, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
-            }
-            .DefProtocol { global, methods: pmethods, .. } => {
-                mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
-                for pmi in 0..pmethods.len() {
-                    mark_retained_global_sparse(pmethods[pmi].global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
-                }
-            }
-            .DefType { global, layout, .. } => {
-                mark_retained_global_sparse(global, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
-                let lv = layout.view()
-                if lv.constructor is .Some(c) {
-                    mark_retained_global_sparse(c, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
-                }
-                if lv.map_constructor is .Some(mc) {
-                    mark_retained_global_sparse(mc, first_def.view_of(), extra_defs, methods_map, mut retained_g, mut visited, mut pending)
-                }
-            }
-            _ => ()
-        }
-        push_children_retain(kind, mut visited, mut pending)
     }
 
     let removed: u64 = 0
     for idx in 0..e_len {
         if candidates[idx] && !visited.contains(idx) {
-            prog.exprs[idx].kind = .Nil
-            stats.removed_definitions += 1
             removed += 1
+        }
+    }
+    if removed > 0 {
+        stats.removed_definitions += removed
+        if slots.count > 1 && e_len >= 8192 && removed >= 64 {
+            let chunk_len = light_cljs.scheduler.par_chunk_size(slots, e_len, 2048)
+            std.tasks.par_for_chunks_mut(mut prog.exprs.items.slice_mut(0, e_len), chunk_len) { chunk_idx, mut ch =>
+                let base = chunk_idx * chunk_len
+                for j in 0..ch.len() {
+                    let idx = base + j
+                    if candidates[idx] && !visited.contains(idx) {
+                        ch[j].kind = .Nil
+                    }
+                }
+            }
+        } else {
+            for idx in 0..e_len {
+                if candidates[idx] && !visited.contains(idx) {
+                    prog.exprs[idx].kind = .Nil
+                }
+            }
         }
     }
     let m_keys = methods_map.keys_view()
@@ -573,6 +518,7 @@ priv fn retain_with_slots(
     )
 }
 
+@overflow(wrap)
 priv fn specialize_with_slots(
     mut prog: light_cljs.ir.Program
     mut calls: Map<light_cljs.ir.ExprId, u64>
@@ -585,20 +531,13 @@ priv fn specialize_with_slots(
 
     let reached = light_cljs.folding.reachable_bitset_with_slots(prog, slots)
     let callees = light_cljs.bitset.BitSet.new(e_len)
-    let def_count: Vec<u32> = Vec.with_capacity(g_len)
-    let first_def_init: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
-    let escaped: Vec<bool> = Vec.with_capacity(g_len)
-    let initialized: Vec<bool> = Vec.with_capacity(g_len)
-    for _ in 0..g_len {
-        def_count.push(0)
-        first_def_init.push(.None)
-        escaped.push(false)
-        initialized.push(false)
-    }
+    let def_count = std.Vec.filled(g_len, 0u32)
+    let first_def_init: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(g_len, .None)
+    let escaped = std.Vec.filled(g_len, false)
+    let initialized = std.Vec.filled(g_len, false)
 
     if slots.count > 1 && e_len >= 8192 {
-        let num_s = slots.count * 2
-        if num_s > e_len { num_s = e_len }
+        let num_s = light_cljs.scheduler.slice_count(slots, e_len, 2048, slots.count)
         let chunk = (e_len + num_s - 1) / num_s
         let actual = (e_len + chunk - 1) / chunk
         let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -787,8 +726,7 @@ pub fn prepare_owned_application_with_slots(
         let growth = light_cljs.inlining.growth_budget(prog.exprs.len())
         if light_cljs.program_fragment.compact_expressions_with_slots(mut prog, slots) is .Some(origins) {
             let old_len = retained.candidates.len()
-            let ids: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(old_len)
-            for _ in 0..old_len { ids.push(light_cljs.ir.ExprId { index: std.u64.MAX }) }
+            let ids = std.Vec.filled(old_len, light_cljs.ir.ExprId { index: std.u64.MAX })
             for new_i in 0..origins.len() {
                 ids[origins[new_i]] = light_cljs.ir.ExprId { index: new_i }
             }
@@ -911,7 +849,7 @@ pub fn prepare_owned_application_with_slots(
             facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
         }
         let repeats: Map<light_cljs.ir.ExprId, light_cljs.mixed_edit_fusion.RepeatedUpdate> = Map.new()
-        if light_cljs.mixed_edit_fusion.fuse_mixed_map_edits(mut prog, facts, ctx.ops.view_of(), mut repeats) > 0 {
+        if light_cljs.mixed_edit_fusion.fuse_mixed_map_edits_with_slots(mut prog, facts, ctx.ops.view_of(), mut repeats, slots) > 0 {
             resize_false(mut retained.candidates, prog.exprs.len())
             facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
         }
@@ -1061,13 +999,69 @@ pub fn PreparedApplication.movable_expr(p: PreparedApplication, id: light_cljs.i
     id.index < p.movable.len() && p.movable[id.index]
 }
 
+priv fn is_safe_key_split_byte(b: u8) -> bool {
+    b == '\n' || b == ';' || b == ',' || b == ' ' || b == '(' || b == ')' || b == '{' || b == '}'
+}
+
+@overflow(wrap)
+priv fn split_piece_ranges(
+    pieces: [str]
+    total_len: u64
+    slots: light_cljs.scheduler.Slots
+) -> Vec<(u64, u64, u64)> {
+    let target_chunk = total_len / (slots.count * 2)
+    if target_chunk < 65536 { target_chunk = 65536 }
+    let ranges: Vec<(u64, u64, u64)> = Vec.with_capacity(pieces.len() + slots.count * 2)
+    for pi in 0..pieces.len() {
+        let p = pieces[pi]
+        let plen = p.len()
+        if plen == 0 { continue }
+        if plen <= target_chunk || !p.contains("$$L") {
+            ranges.push((pi, 0, plen))
+            continue
+        }
+        let bs: [u8] = p
+        let st: u64 = 0
+        while st < plen {
+            let want = st + target_chunk
+            if want >= plen {
+                ranges.push((pi, st, plen))
+                break
+            }
+            let pos = want
+            let found = false
+            let limit = pos + 4096
+            if limit > plen { limit = plen }
+            while pos < limit {
+                if is_safe_key_split_byte(bs[pos]) && bs[pos - 1] != '\\' {
+                    found = true
+                    break
+                }
+                pos += 1
+            }
+            if !found {
+                while pos < plen && (bs[pos] & 0xC0) == 0x80 {
+                    pos += 1
+                }
+            }
+            if pos >= plen {
+                ranges.push((pi, st, plen))
+                break
+            }
+            ranges.push((pi, st, pos))
+            st = pos
+        }
+    }
+    ranges
+}
+
 priv fn apply_pieces_with_slots(
     key: light_cljs.runtime_key.RuntimeKey
     pieces: [str]
     total_len: u64
     slots: light_cljs.scheduler.Slots
 ) -> str needs { std.tasks.Tasks } {
-    if slots.count <= 1 || pieces.len() <= 1 {
+    if slots.count <= 1 || (pieces.len() <= 1 && total_len <= 65536) {
         let out = std.bytes.Bytes.with_capacity(total_len + total_len / 64)
         for p in pieces {
             if p.is_empty() { continue }
@@ -1079,28 +1073,38 @@ priv fn apply_pieces_with_slots(
         }
         return std.bytes.Bytes.into_str(move out) ?? ""
     }
-    let bufs = std.tasks.for_n_bounded(pieces.len(), slots.count) { i =>
-        let p = pieces[i]
-        if p.is_empty() || !p.contains("$$L") {
+    let ranges = split_piece_ranges(pieces, total_len, slots)
+    let bufs = std.tasks.for_n_bounded(ranges.len(), slots.count) { ri =>
+        let (pi, st, en) = ranges[ri]
+        let p = pieces[pi]
+        let len = en - st
+        let has_dl = if st == 0 && en == p.len() { p.contains("$$L") } else {
+            let bs: [u8] = p
+            std.bytes.find(bs, st, en, "$$L") < en
+        }
+        if len == 0 || !has_dl {
             std.bytes.Bytes.new()
         } else {
-            let b = std.bytes.Bytes.with_capacity(p.len() + p.len() / 64)
-            let _ = key.apply_slice_into(p, 0, p.len(), mut b)
+            let b = std.bytes.Bytes.with_capacity(len + len / 64)
+            let _ = key.apply_slice_into(p, st, en, mut b)
             move b
         }
     }
     let cap: u64 = 0
-    for i in 0..pieces.len() {
-        let blen = bufs[i].len()
-        cap += if blen > 0 { blen } else { pieces[i].len() }
+    for ri in 0..ranges.len() {
+        let blen = bufs[ri].len()
+        cap += if blen > 0 { blen } else { ranges[ri].2 - ranges[ri].1 }
     }
     let out = std.bytes.Bytes.with_capacity(cap)
-    for i in 0..pieces.len() {
-        let blen = bufs[i].len()
+    for ri in 0..ranges.len() {
+        let blen = bufs[ri].len()
         if blen > 0 {
-            out.push_bytes(bufs[i].view_of())
-        } else if !pieces[i].is_empty() {
-            out.push_str(pieces[i])
+            out.push_bytes(bufs[ri].view_of())
+        } else {
+            let (pi, st, en) = ranges[ri]
+            if en > st {
+                out.push_str_range(pieces[pi], st, en - st)
+            }
         }
     }
     std.bytes.Bytes.into_str(move out) ?? ""
@@ -1172,7 +1176,7 @@ priv fn PreparedApplication.keyed_emission_with_slots(
         count_lkeys: p.short_names && !mapped
         force: false
     }
-    let (emitted, runtime, mapping) = light_cljs.emitter.emit_application_parallel_with_slots(p.program, ctx.manifest, ctx.tr, p.app, opts, slots)
+    let (emitted, runtime, mapping) = light_cljs.emitter.emit_application_fast_with_slots(p.program, ctx.manifest, ctx.tr, p.app, opts, slots)
     let (done, key) = release_key_from_emitted(p, emitted)
     if !done {
         if emitted is .Pieces { pieces, .. } {

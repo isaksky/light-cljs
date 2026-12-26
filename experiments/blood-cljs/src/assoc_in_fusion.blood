@@ -1187,7 +1187,7 @@ priv fn build_program_index(
             }
             _ => {
                 children.clear()
-                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
                 for i in 0..children.len() {
                     push_child(prog, visited, mut stack, mut local_uses, local_def_frame, mut local_same_frame_use, children[i], frame)
                 }
@@ -2663,7 +2663,7 @@ priv fn rewriter_visit(
         return
     }
     let children: Vec<light_cljs.ir.ExprId> = []
-    light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+    light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
     for i in 0..children.len() {
         let ch = children[i]
         if ch.index < state.orig_expr_len && !state.visited[ch.index] {
@@ -2704,7 +2704,7 @@ priv fn rewriter_visit_let(
     }
     if !has_site {
         let children: Vec<light_cljs.ir.ExprId> = []
-        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children)
+        light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children)
         for i in 0..children.len() {
             let ch = children[i]
             if ch.index < state.orig_expr_len && !state.visited[ch.index] {

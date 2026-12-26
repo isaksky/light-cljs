@@ -528,11 +528,23 @@ pub struct Inert {
     sole_defs: Vec<Option<light_cljs.ir.ExprId>>
     functions: Vec<Option<(u64, light_cljs.ir.ExprId)>>
     scalar_globals: Vec<Option<(u64, Shape, bool)>>
-    locals: Vec<Option<Shape>>
+    locals: Vec<(u32, Shape)>
     active_fns: Vec<light_cljs.ir.ExprId>
     call_steps_left: u64
     position: u64
     changeable: bool
+}
+
+@inline(always)
+priv fn Inert.lookup_local(inert: Inert, idx: u32) -> Option<Shape> {
+    let i = inert.locals.len()
+    while i > 0 {
+        i -= 1
+        if inert.locals[i].0 == idx {
+            return .Some(inert.locals[i].1)
+        }
+    }
+    .None
 }
 
 pub fn Inert.new(
@@ -566,13 +578,11 @@ pub fn Inert.new(
         }
         replaced.push(rep)
     }
-    let locals: Vec<Option<Shape>> = Vec.with_capacity(prog.locals.len())
-    for _ in 0..prog.locals.len() { locals.push(.None) }
     let g_len = prog.globals.len()
     let constructors: Vec<Option<Constructor>> = Vec.with_capacity(g_len)
     let sole_defs: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
     let functions: Vec<Option<(u64, light_cljs.ir.ExprId)>> = Vec.with_capacity(g_len)
-    let scalar_globals: Vec<Option<(u64, Shape, bool)>> = Vec.with_capacity(g_len)
+    let scalar_globals: Vec<Option<(u64, Shape, bool)>> = std.Vec.filled(g_len, .None)
     for g in 0..g_len {
         let gid = light_cljs.ir.GlobalId { index: g }
         let def_kind = facts.definition(gid)
@@ -616,7 +626,6 @@ pub fn Inert.new(
         sole_defs.push(sd)
         functions.push(fn_info)
         constructors.push(ctor_info)
-        scalar_globals.push(.None)
     }
     Inert {
         advanced: true
@@ -627,7 +636,7 @@ pub fn Inert.new(
         sole_defs
         functions
         scalar_globals
-        locals
+        locals: []
         active_fns: []
         call_steps_left: MAX_INERT_CALL_STEPS
         position: 0
@@ -1037,26 +1046,20 @@ priv fn Inert.invoke_fn(
     if m.asynchronous {
         return .None
     }
-    let saved: Vec<(light_cljs.ir.LocalId, Option<Shape>)> = Vec.with_capacity(m.params.len())
+    let saved_len = inert.locals.len()
     for i in 0..m.params.len() {
         let param = m.params[i]
-        saved.push((param, inert.locals[param.index]))
         let arg = if i < arguments.len() {
             arguments[i].without_fresh()
         } else {
             Shape.of_const(light_cljs.core_operations.NIL, .Nil)
         }
-        inert.locals[param.index] = .Some(arg)
+        inert.locals.push((param.index.to_u32(), arg))
     }
     inert.active_fns.push(function)
     let result = inert.shape(prog, ops, m.body)
     let _ = inert.active_fns.pop() catch { std.NotFound { .. } => light_cljs.ir.ExprId { index: 0 } }
-    let si = saved.len()
-    while si > 0 {
-        si -= 1
-        let (param, prev) = saved[si]
-        inert.locals[param.index] = prev
-    }
+    inert.locals.truncate(saved_len)
     result
 }
 
@@ -1293,20 +1296,15 @@ priv fn Inert.shape(
             .None
         }
         .Local(local) => {
-            if local.index < inert.locals.len() {
-                .Some(inert.locals[local.index] ?? Shape.opaque(light_cljs.core_operations.ANY))
-            } else {
-                .Some(Shape.opaque(light_cljs.core_operations.ANY))
-            }
+            .Some(inert.lookup_local(local.index.to_u32()) ?? Shape.opaque(light_cljs.core_operations.ANY))
         }
         .Let { bindings, body } => {
-            let saved: Vec<(light_cljs.ir.LocalId, Option<Shape>)> = Vec.with_capacity(bindings.len())
+            let saved_len = inert.locals.len()
             let ok = for bi in 0..bindings.len() {
                 let b = bindings[bi]
                 match inert.shape(prog, ops, b.init) {
                     .Some(s) => {
-                        saved.push((b.local, inert.locals[b.local.index]))
-                        inert.locals[b.local.index] = .Some(s)
+                        inert.locals.push((b.local.index.to_u32(), s))
                     }
                     .None => break false
                 }
@@ -1314,12 +1312,7 @@ priv fn Inert.shape(
                 true
             }
             let result: Option<Shape> = if ok { inert.shape(prog, ops, body) } else { .None }
-            let si = saved.len()
-            while si > 0 {
-                si -= 1
-                let (loc, prev) = saved[si]
-                inert.locals[loc.index] = prev
-            }
+            inert.locals.truncate(saved_len)
             result
         }
         .SetGlobal { target, value } => {
@@ -1327,7 +1320,7 @@ priv fn Inert.shape(
                 .Property { receiver, property } => {
                     if property == "cljs$$lang$$test" {
                         if prog.exprs[receiver.index].kind is .Local(loc) {
-                            if inert.locals[loc.index] is .Some(ls) {
+                            if inert.lookup_local(loc.index.to_u32()) is .Some(ls) {
                                 if ls.fresh == .Fn {
                                     return inert.shape(prog, ops, value)
                                 }

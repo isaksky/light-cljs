@@ -166,7 +166,7 @@ priv fn is_keyword_named(
 ) -> bool {
     match arena.entries[id.index].kind {
         .Keyword(n) => {
-            n.ns.is_none() && light_cljs.compiler_data.u16_slice_eq(n.name, light_cljs.compiler_data.utf8_to_utf16(target))
+            n.ns.is_none() && light_cljs.compiler_data.u16_eq_ascii(n.name, target)
         }
         _ => false
     }
@@ -177,7 +177,11 @@ priv fn is_core_missing(
     id: light_cljs.compiler_data.DatumId
 ) -> bool {
     match arena.entries[id.index].kind {
-        .Keyword(n) => light_cljs.compiler_data.Name.eq_name(n, light_cljs.compiler_data.Name.new(.Some("cljs.core"), "missing"))
+        .Keyword(n) => {
+            n.ns is .Some(nsu)
+                && light_cljs.compiler_data.u16_eq_ascii(nsu, "cljs.core")
+                && light_cljs.compiler_data.u16_eq_ascii(n.name, "missing")
+        }
         _ => false
     }
 }

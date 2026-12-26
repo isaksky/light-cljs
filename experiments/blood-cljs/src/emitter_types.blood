@@ -1176,6 +1176,93 @@ pub struct RegFlags {
     pub has_indexes: bool
 }
 
+@overflow(wrap)
+pub fn scan_local_flags_with_slots(
+    prog: light_cljs.ir.Program
+    flags: LocalScanFlags
+    slots: light_cljs.scheduler.Slots
+) -> (Vec<bool>, Vec<bool>) needs { std.tasks.Tasks } {
+    let e_len = prog.exprs.len()
+    if slots.count <= 1 || e_len < 8192 {
+        return scan_local_flags(prog, flags)
+    }
+    let compute_exposed = flags.compute_exposed
+    let compute_assignable = flags.compute_assignable
+    let nloc = prog.locals.len()
+    let num_s = light_cljs.scheduler.slice_count(slots, e_len, 2048, 12)
+    let chunk = (e_len + num_s - 1) / num_s
+    let actual = (e_len + chunk - 1) / chunk
+    let parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
+        let st = sidx * chunk
+        let en = st + chunk
+        if en > e_len { en = e_len }
+        let exp_hits: Vec<u32> = []
+        let asg_hits: Vec<u32> = []
+        for ei in st..en {
+            match prog.exprs[ei].kind {
+                .JsTemplate { args, .. } => {
+                    for ai in 0..args.len() {
+                        if prog.exprs[args[ai].index].kind is .Local(loc) {
+                            if compute_exposed { exp_hits.push(loc.index.to_u32()) }
+                            if compute_assignable { asg_hits.push(loc.index.to_u32()) }
+                        }
+                    }
+                }
+                .Fn { methods, .. } => {
+                    if compute_assignable {
+                        for mi in 0..methods.len() {
+                            let m = methods[mi]
+                            for pi in 0..m.params.len() { asg_hits.push(m.params[pi].index.to_u32()) }
+                            if m.rest is .Some(r) { asg_hits.push(r.index.to_u32()) }
+                        }
+                    }
+                }
+                .Reify { methods, .. } | .DefType { methods, .. } | .ExtendType { methods, .. } => {
+                    if compute_assignable {
+                        for mi in 0..methods.len() {
+                            let m = methods[mi].method
+                            for pi in 0..m.params.len() { asg_hits.push(m.params[pi].index.to_u32()) }
+                            if m.rest is .Some(r) { asg_hits.push(r.index.to_u32()) }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        (move exp_hits, move asg_hits)
+    }
+    let exposed: Vec<bool> = []
+    if compute_exposed {
+        let any_exp = for sidx in 0..parts.len() {
+            if !parts[sidx].0.is_empty() { break true }
+        } else { false }
+        if any_exp {
+            exposed = std.Vec.filled(nloc, false)
+            for sidx in 0..parts.len() {
+                let eh = parts[sidx].0
+                for i in 0..eh.len() { exposed[eh[i].to_u64()] = true }
+            }
+        }
+    }
+    let assignable: Vec<bool> = if compute_assignable {
+        let a = std.Vec.filled(nloc + 1, false)
+        for sidx in 0..parts.len() {
+            let ah = parts[sidx].1
+            for i in 0..ah.len() { a[ah[i].to_u64()] = true }
+        }
+        a
+    } else {
+        []
+    }
+    if parts.len() > 1 {
+        std.tasks.par_for_chunks_mut(mut parts.items.slice_mut(0, parts.len()), 1) { _, mut ch =>
+            for elem in mut ch { elem = ([], []) }
+        }
+    }
+    (exposed, assignable)
+}
+
+@overflow(wrap)
 pub fn scan_local_flags(
     prog: light_cljs.ir.Program
     flags: LocalScanFlags
@@ -1255,7 +1342,7 @@ pub fn scan_unit_js_exposed_locals(prog: light_cljs.ir.Program, root: light_cljs
             }
             _ => ()
         }
-        light_cljs.ir.push_children(prog.exprs[id.index].kind, mut pending)
+        light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut pending)
     }
     exposed
 }
@@ -1860,7 +1947,7 @@ pub fn recurs_outward(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprId) -> 
         match prog.exprs[cur.index].kind {
             .Recur { .. } => return true
             .Fn { .. } | .Loop { .. } => ()
-            _ => light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut pending)
+            _ => light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut pending)
         }
     }
     false
@@ -1873,7 +1960,7 @@ pub fn reads_function_scope(prog: light_cljs.ir.Program, id: light_cljs.ir.ExprI
         match prog.exprs[cur.index].kind {
             .JsArguments | .CopyArguments(_) | .JsTemplate { .. } => return true
             .Fn { .. } => ()
-            _ => light_cljs.ir.push_children(prog.exprs[cur.index].kind, mut pending)
+            _ => light_cljs.program_fragment.push_children_fast(prog.exprs[cur.index].kind, mut pending)
         }
     }
     false

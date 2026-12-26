@@ -9,16 +9,14 @@ pub struct ParsedWithDiscards {
     pub discards: Vec<light_cljs.parser.NodeId>
 }
 
+@overflow(wrap)
 pub fn parse_retaining_discards(bytes: [u8]) -> ParsedWithDiscards fails { light_cljs.parser.ParseError } {
-    let p = light_cljs.parser.Parser.new().retaining_discards()
-    let roots: Vec<light_cljs.parser.NodeId> = []
+    let p = light_cljs.parser.Parser.with_capacity(bytes.len() / 6 + 8).retaining_discards()
+    let roots: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(bytes.len() / 128 + 4)
     while p.read_form(bytes)? is .Some(id) {
         roots.push(id)
     }
-    let discards: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(p.discarded.len())
-    for i in 0..p.discarded.len() {
-        discards.push(p.discarded[i])
-    }
+    let discards = std.mem.take(mut p.discarded)
     let nodes = p.into_nodes()
     ParsedWithDiscards {
         tree: light_cljs.parser.SyntaxTree { nodes, roots },
@@ -352,6 +350,18 @@ pub fn select_cljs_with_warnings(
     mut discards: Vec<light_cljs.parser.NodeId>,
     mut warnings: Vec<ReaderWarning>
 ) fails { SelectionError } {
+    if discards.len() == 0 {
+        let has_cond = for i in 0..tree.nodes.len() {
+            if tree.nodes[i].kind is .Conditional { .. } {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_cond {
+            return
+        }
+    }
     let roots = copy_node_ids(tree.roots)
     let warnings_start = warnings.len()
     sort_discards_by_start(tree, mut discards)
@@ -2315,8 +2325,7 @@ pub fn read_form(
     let .Some(root) = root_opt else {
         return .None
     }
-    let discards: Vec<light_cljs.parser.NodeId> = Vec.with_capacity(p.discarded.len())
-    for i in 0..p.discarded.len() { discards.push(p.discarded[i]) }
+    let discards = std.mem.take(mut p.discarded)
     let tree = light_cljs.parser.SyntaxTree { nodes: p.into_nodes(), roots: [root] }
     .Some(lower_form(source, tree, root, view_ns, core, discards, mut name_gen)?)
 }

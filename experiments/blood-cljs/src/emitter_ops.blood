@@ -28,7 +28,7 @@ priv fn Emitter.short_circuit_condition(
             .Reify { captures, .. } => { if captures.contains(tmp) { return .None } }
             _ => ()
         }
-        light_cljs.ir.push_children(prog.exprs[node.index].kind, mut pending)
+        light_cljs.program_fragment.push_children_fast(prog.exprs[node.index].kind, mut pending)
     }
     if (e.scope_flags(prog, shared, id) & SCOPE_READ) != 0 { return .None }
     .Some((init, other, is_and))

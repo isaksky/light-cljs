@@ -19,15 +19,32 @@ pub enum StringValue {
 }
 
 /// Materialize the value using the exact original source bytes.
+@overflow(wrap)
 pub fn StringValue.to_utf16(sv: StringValue, bytes: [u8]) -> Vec<u16> {
     match sv {
         .Source(span) => {
-            let out: Vec<u16> = []
+            let n = span.end - span.start
+            let out: Vec<u16> = Vec.with_capacity(n)
             let i = span.start
             while i < span.end {
-                let (cp, step) = light_cljs.tokenizer.decode_utf8(bytes, i)
-                push_utf16(mut out, cp)
-                i += step
+                let b = bytes[i]
+                if b < 0x80 {
+                    out.push(b.to_u16())
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            while i < span.end {
+                let b = bytes[i]
+                if b < 0x80 {
+                    out.push(b.to_u16())
+                    i += 1
+                } else {
+                    let (cp, step) = light_cljs.tokenizer.decode_utf8(bytes, i)
+                    push_utf16(mut out, cp)
+                    i += step
+                }
             }
             out
         }

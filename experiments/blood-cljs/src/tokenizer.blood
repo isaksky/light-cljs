@@ -141,7 +141,7 @@ pub fn decode_utf8(bytes: [u8], pos: u64) -> (u32, u64) {
 }
 
 /// Non-ASCII Character.isWhitespace set used by JVM tools.reader (all 3-byte UTF-8).
-@inline
+@cold
 @overflow(wrap)
 pub fn unicode_space(bytes: [u8], cursor: u64) -> bool {
     if cursor + 3 > bytes.len() {
@@ -183,6 +183,14 @@ pub fn Tokenizer.at(cursor: u64) -> Tokenizer {
     Tokenizer { cursor }
 }
 
+@cold
+priv fn digit_at_unicode(bytes: [u8], cursor: u64) -> bool {
+    let (cp, _) = decode_utf8(bytes, cursor)
+    light_cljs.char_classes.unicode_digit(cp)
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn digit_at(bytes: [u8], cursor: u64) -> bool {
     if cursor >= bytes.len() {
         return false
@@ -192,8 +200,7 @@ priv fn digit_at(bytes: [u8], cursor: u64) -> bool {
         return true
     }
     if b >= 0x80 {
-        let (cp, _) = decode_utf8(bytes, cursor)
-        return light_cljs.char_classes.unicode_digit(cp)
+        return digit_at_unicode(bytes, cursor)
     }
     false
 }
@@ -231,6 +238,10 @@ priv fn scan_atom(mut t: Tokenizer, bytes: [u8], mask: u8) {
 priv fn scan_comment(mut t: Tokenizer, bytes: [u8]) -> TokenKind {
     let n = bytes.len()
     let i = t.cursor
+    if n - i >= 16 {
+        t.cursor = std.bytes.find_byte2(bytes, i, n, '\r', '\n')
+        return TokenKind.Comment
+    }
     while i < n {
         let b = bytes[i]
         if b == '\r' || b == '\n' {
@@ -246,7 +257,9 @@ priv fn scan_comment(mut t: Tokenizer, bytes: [u8]) -> TokenKind {
 priv fn scan_quoted(mut t: Tokenizer, bytes: [u8], regex: bool) -> TokenKind {
     let n = bytes.len()
     let i = t.cursor
-    while i < n {
+    let fast_end = i + 16
+    if fast_end > n { fast_end = n }
+    while i < fast_end {
         let b = bytes[i]
         i += 1
         if b == '"' {
@@ -254,6 +267,23 @@ priv fn scan_quoted(mut t: Tokenizer, bytes: [u8], regex: bool) -> TokenKind {
             return if regex { TokenKind.Regex } else { TokenKind.String }
         }
         if b == '\\' && i < n {
+            i += 1
+            if i > fast_end { fast_end = i }
+        }
+    }
+    while i < n {
+        let pos = std.bytes.find_byte2(bytes, i, n, '"', '\\')
+        if pos >= n {
+            i = n
+            break
+        }
+        let b = bytes[pos]
+        i = pos + 1
+        if b == '"' {
+            t.cursor = i
+            return if regex { TokenKind.Regex } else { TokenKind.String }
+        }
+        if i < n {
             i += 1
         }
     }
@@ -379,10 +409,11 @@ pub fn Tokenizer.next(mut t: Tokenizer, bytes: [u8]) -> Option<Token> {
     })
 }
 
+@overflow(wrap)
 pub fn tokenize(source: str) -> Vec<Token> {
     let bytes: [u8] = source
     let t = Tokenizer.new()
-    let out: Vec<Token> = []
+    let out: Vec<Token> = Vec.with_capacity(bytes.len() / 3 + 8)
     while t.next(bytes) is .Some(tok) {
         out.push(tok)
     }

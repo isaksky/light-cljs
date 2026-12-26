@@ -8,16 +8,93 @@ pub struct BitSet {
 @overflow(wrap)
 pub fn BitSet.new(bits: u64) -> BitSet {
     let wc = (bits + 63) / 64
-    let words: Vec<u64> = Vec.with_capacity(wc)
-    for _ in 0..wc {
-        words.push(0)
-    }
+    let words = std.Vec.filled(wc, 0u64)
     BitSet { words, len: bits }
 }
 
+/// Parallel-drop a `Vec<BitSet>` by overwriting elements across worker slots.
+@overflow(wrap)
+pub fn drop_bitsets_with_slots(mut parts: Vec<BitSet>, slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
+    if slots.count > 1 && parts.len() >= 16 && parts[0].words.len() >= 16384 {
+        std.tasks.par_for_chunks_mut(mut parts.items.slice_mut(0, parts.len()), 1) { _, mut ch =>
+            for elem in mut ch {
+                elem = BitSet { words: [], len: 0 }
+            }
+        }
+    }
+}
+
+/// Union `parts` into `dst` (parallel word-wise OR when wide enough).
+@overflow(wrap)
+pub fn union_bitsets_with_slots(mut dst: BitSet, parts: [BitSet], slots: light_cljs.scheduler.Slots) needs { std.tasks.Tasks } {
+    let nw = dst.words.len()
+    let np = parts.len()
+    if slots.count > 1 && nw * np >= 131072 && np >= 4 {
+        let chunk = light_cljs.scheduler.par_chunk_size(slots, nw, 256)
+        std.tasks.par_for_chunks_mut(mut dst.words.items.slice_mut(0, nw), chunk) { chunk_idx, mut ch =>
+            let base = chunk_idx * chunk
+            for i in 0..ch.len() {
+                let w = base + i
+                let acc = ch[i]
+                for p in 0..np {
+                    if w < parts[p].words.len() {
+                        acc = acc | parts[p].words[w]
+                    }
+                }
+                ch[i] = acc
+            }
+        }
+    } else {
+        for p in 0..np {
+            let _ = dst.union_with(parts[p])
+        }
+    }
+}
+
+/// Returns `true` if any bit overlaps between `dst` and `parts` or across `parts`;
+/// otherwise unions all `parts` into `dst`.
+@overflow(wrap)
+pub fn check_disjoint_and_union_with_slots(mut dst: BitSet, parts: [BitSet], slots: light_cljs.scheduler.Slots) -> bool needs { std.tasks.Tasks } {
+    let nw = dst.words.len()
+    let np = parts.len()
+    if slots.count > 1 && nw * np >= 131072 && np >= 4 {
+        let overlapped = std.sync.Atomic.new(false)
+        let chunk = light_cljs.scheduler.par_chunk_size(slots, nw, 256)
+        std.tasks.par_for_chunks_mut(mut dst.words.items.slice_mut(0, nw), chunk) { chunk_idx, mut ch =>
+            let base = chunk_idx * chunk
+            for i in 0..ch.len() {
+                if overlapped.load(.Relaxed) { break }
+                let w = base + i
+                let acc = ch[i]
+                for p in 0..np {
+                    if w < parts[p].words.len() {
+                        let pw = parts[p].words[w]
+                        if (acc & pw) != 0 {
+                            overlapped.store(true, .Relaxed)
+                            break
+                        }
+                        acc = acc | pw
+                    }
+                }
+                ch[i] = acc
+            }
+        }
+        overlapped.load(.Relaxed)
+    } else {
+        for p in 0..np {
+            if dst.intersects(parts[p]) {
+                return true
+            }
+            let _ = dst.union_with(parts[p])
+        }
+        false
+    }
+}
+
+@inline(always)
 @overflow(wrap)
 pub fn BitSet.set(mut bs: BitSet, idx: u64) -> bool {
-    let w = idx / 64
+    let w = idx >> 6
     let mask: u64 = 1u64 << (idx & 63)
     let prev = bs.words[w]
     if (prev & mask) != 0 {
@@ -41,24 +118,38 @@ pub fn BitSet.resize(mut bs: BitSet, new_bits: u64) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 pub fn BitSet.contains(bs: BitSet, idx: u64) -> bool {
     if idx >= bs.len {
         return false
     }
-    let w = idx / 64
+    let w = idx >> 6
     let mask: u64 = 1u64 << (idx & 63)
     (bs.words[w] & mask) != 0
 }
 
+@inline(always)
 @overflow(wrap)
 pub fn BitSet.clear(mut bs: BitSet, idx: u64) {
     if idx >= bs.len {
         return
     }
-    let w = idx / 64
+    let w = idx >> 6
     let mask: u64 = 1u64 << (idx & 63)
     bs.words[w] = bs.words[w] & (mask ^ 0xFFFFFFFFFFFFFFFFu64)
+}
+
+@inline
+@overflow(wrap)
+pub fn BitSet.intersects(bs: BitSet, other: BitSet) -> bool {
+    let n = if bs.words.len() < other.words.len() { bs.words.len() } else { other.words.len() }
+    for i in 0..n {
+        if (bs.words[i] & other.words[i]) != 0 {
+            return true
+        }
+    }
+    false
 }
 
 @overflow(wrap)
@@ -93,8 +184,9 @@ pub fn BitSet.reset_all(mut bs: BitSet) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn popcount_u64(v_in: u64) -> u64 {
+pub fn popcount_u64(v_in: u64) -> u64 {
     let v = v_in
     v = v - ((v >> 1) & 0x5555555555555555u64)
     v = (v & 0x3333333333333333u64) + ((v >> 2) & 0x3333333333333333u64)
@@ -125,11 +217,7 @@ pub fn BitSet.first_set(bs: BitSet, start_word: u64) -> Option<u64> {
     for w in start_word..bs.words.len() {
         let word = bs.words[w]
         if word != 0 {
-            let bit: u64 = 0
-            while (word & (1u64 << bit)) == 0 {
-                bit += 1
-            }
-            let idx = w * 64 + bit
+            let idx = (w << 6) | ctz_u64(word)
             if idx < bs.len {
                 return .Some(idx)
             }
@@ -139,8 +227,9 @@ pub fn BitSet.first_set(bs: BitSet, start_word: u64) -> Option<u64> {
     .None
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn ctz_u64(x_in: u64) -> u64 {
+pub fn ctz_u64(x_in: u64) -> u64 {
     let x = x_in
     let n: u64 = 0
     if (x & 0xFFFFFFFFu64) == 0 { n += 32; x = x >> 32 }
@@ -152,8 +241,9 @@ priv fn ctz_u64(x_in: u64) -> u64 {
     n
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn clz_u64(x_in: u64) -> u64 {
+pub fn clz_u64(x_in: u64) -> u64 {
     let x = x_in
     let n: u64 = 0
     if (x & 0xFFFFFFFF00000000u64) == 0 { n += 32; x = x << 32 }

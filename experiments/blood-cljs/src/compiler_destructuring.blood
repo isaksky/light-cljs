@@ -49,7 +49,7 @@ priv fn is_map(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compil
 priv fn named(arena: light_cljs.compiler_data.DatumArena, id: light_cljs.compiler_data.DatumId, target: str) -> bool {
     match arena.entries[id.index].kind {
         .Symbol(n) => {
-            n.ns.is_none() && light_cljs.compiler_data.u16_slice_eq(n.name, light_cljs.compiler_data.utf8_to_utf16(target))
+            n.ns.is_none() && light_cljs.compiler_data.u16_eq_ascii(n.name, target)
         }
         _ => false
     }

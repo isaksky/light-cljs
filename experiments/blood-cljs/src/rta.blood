@@ -460,6 +460,11 @@ priv fn walker_entries(
 
 priv fn walker_named_slots(prog: light_cljs.ir.Program, mut w: Walker, kind: light_cljs.ir.ExprKind) {
     if w.slots.len() == 0 { return }
+    match kind {
+        .Property { .. } | .MethodCall { .. } | .QualifiedMethod { .. }
+        | .JsGlobal(_) | .JsTemplate { .. } | .String(_) => ()
+        _ => return
+    }
     let texts: Vec<str> = []
     texts_with_dollar_collect(prog, kind, mut texts)
     if texts.len() == 0 { return }
@@ -727,7 +732,7 @@ priv fn walker_visit(
                 | .LoadableType | .DefProtocol { .. } => ()
                 _ => {
                     children_buf.clear()
-                    light_cljs.ir.push_children(kind, mut children_buf)
+                    light_cljs.program_fragment.push_children_fast(kind, mut children_buf)
                     for ci in 0..children_buf.len() {
                         w.pending.push(children_buf[ci])
                     }
@@ -1110,34 +1115,36 @@ priv fn min_site(a: Option<light_cljs.ir.ExprId>, b: Option<light_cljs.ir.ExprId
     }
 }
 
-pub fn analyze_with_slots(
+@inline(never)
+@overflow(wrap)
+priv fn rta_init_tables_with_slots(
     prog: light_cljs.ir.Program,
-    inf: light_cljs.inference.Inference,
-    candidates: [bool],
-    exports: [light_cljs.ir.GlobalId],
     slots: light_cljs.scheduler.Slots
-) -> TypeAnalysis needs { std.tasks.Tasks } {
+) -> (
+    Map<str, u64>,
+    Map<str, u64>,
+    Vec<Option<u64>>,
+    Vec<Option<u64>>,
+    Vec<Option<light_cljs.ir.GlobalId>>,
+    Map<str, Vec<SlotTarget>>,
+    Vec<u64>,
+    Vec<light_cljs.ir.GlobalId>,
+    Vec<bool>
+) needs { std.tasks.Tasks } {
     let g_len = prog.globals.len()
     let e_len = prog.exprs.len()
     let method_ids: Map<str, u64> = Map.new()
     let protocol_ids: Map<str, u64> = Map.new()
-    let method_of: Vec<Option<u64>> = Vec.with_capacity(g_len)
-    let protocol_of: Vec<Option<u64>> = Vec.with_capacity(g_len)
-    let type_of: Vec<Option<light_cljs.ir.GlobalId>> = Vec.with_capacity(g_len)
-    for _ in 0..g_len {
-        method_of.push(.None)
-        protocol_of.push(.None)
-        type_of.push(.None)
-    }
+    let method_of: Vec<Option<u64>> = std.Vec.filled(g_len, .None)
+    let protocol_of: Vec<Option<u64>> = std.Vec.filled(g_len, .None)
+    let type_of: Vec<Option<light_cljs.ir.GlobalId>> = std.Vec.filled(g_len, .None)
     let slots_map: Map<str, Vec<SlotTarget>> = Map.new()
     let raw_types: Vec<light_cljs.ir.GlobalId> = []
-    let discarded: Vec<bool> = Vec.with_capacity(e_len)
-    for _ in 0..e_len { discarded.push(false) }
+    let discarded = std.Vec.filled(e_len, false)
     let discarded_dos: Vec<light_cljs.ir.ExprId> = []
 
     if slots.count > 1 && e_len >= 8192 {
-        let num_s = slots.count * 2
-        if num_s > e_len { num_s = e_len }
+        let num_s = light_cljs.scheduler.slice_count(slots, e_len, 2048, slots.count)
         let chunk = (e_len + num_s - 1) / num_s
         let actual = (e_len + chunk - 1) / chunk
         let init_parts = std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -1163,7 +1170,6 @@ pub fn analyze_with_slots(
             }
             (move def_protos, move def_types, move disc_items)
         }
-        // Merge in ascending order so protocol/method IDs and raw_types match serial exactly.
         let type_indices: Vec<u32> = []
         for sidx in 0..init_parts.len() {
             let dps = init_parts[sidx].0
@@ -1236,7 +1242,6 @@ pub fn analyze_with_slots(
                 }
             }
         }
-        // Re-sort raw_types only if needed? Wait: type_indices is already sorted ascending by ei!
     } else {
         for ei in 0..e_len {
             match prog.exprs[ei].kind {
@@ -1331,88 +1336,19 @@ pub fn analyze_with_slots(
         }
     }
 
-    let m_len = method_ids.len()
-    let p_len = protocol_ids.len()
-    let live: Vec<bool> = Vec.with_capacity(e_len)
-    let quiet: Vec<bool> = Vec.with_capacity(e_len)
-    let kept_slots: Vec<u32> = Vec.with_capacity(e_len)
-    for _ in 0..e_len {
-        live.push(false)
-        quiet.push(false)
-        kept_slots.push(0xFFFFFFFFu32)
-    }
-    let instantiated: Vec<bool> = Vec.with_capacity(g_len)
-    let read: Vec<bool> = Vec.with_capacity(g_len)
-    let on_instance: Vec<Vec<RtaEntry>> = Vec.with_capacity(g_len)
-    let on_read: Vec<Vec<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
-    for _ in 0..g_len {
-        instantiated.push(false)
-        read.push(false)
-        on_instance.push([])
-        on_read.push([])
-    }
-    let called: Vec<bool> = Vec.with_capacity(m_len)
-    let dispatched_m: Vec<bool> = Vec.with_capacity(m_len)
-    let on_called: Vec<Vec<RtaEntry>> = Vec.with_capacity(m_len)
-    let on_dispatched: Vec<Vec<RtaEntry>> = Vec.with_capacity(m_len)
-    for _ in 0..m_len {
-        called.push(false)
-        dispatched_m.push(false)
-        on_called.push([])
-        on_dispatched.push([])
-    }
-    let observed: Vec<bool> = Vec.with_capacity(p_len)
-    let on_observed: Vec<Vec<RtaEntry>> = Vec.with_capacity(p_len)
-    for _ in 0..p_len {
-        observed.push(false)
-        on_observed.push([])
-    }
-    let pending: Vec<light_cljs.ir.ExprId> = if e_len > 0 { [prog.root] } else { [] }
+    (method_ids, protocol_ids, method_of, protocol_of, type_of, slots_map, slot_lengths, raw_types, discarded)
+}
 
-    let walker = Walker {
-        candidates_len: candidates.len(),
-        method_ids,
-        protocol_ids,
-        method_of,
-        protocol_of,
-        type_of,
-        slots: slots_map,
-        slot_lengths,
-        replaced_core_names: inf.facts().replaced_names(),
-        live,
-        instantiated,
-        read,
-        called,
-        dispatched: dispatched_m,
-        observed,
-        kept_slots,
-        kept_vecs: [],
-        direct: Map.new(),
-        quiet,
-        discarded,
-        pending,
-        on_instance,
-        on_called,
-        on_dispatched,
-        on_observed,
-        on_read,
-        has_records: false,
-        has_loadable: false,
-        has_multifn: false
-    }
-
-    for i in 0..raw_types.len() {
-        walker_instantiate_ctx(prog, mut walker, raw_types[i])
-    }
-    for i in 0..exports.len() {
-        walker_read_global_ctx(prog, mut walker, exports[i], false)
-    }
-    let children_buf: Vec<light_cljs.ir.ExprId> = []
-    while walker.pending.len() > 0 {
-        let id = walker.pending.pop() catch { std.NotFound { .. } => break }
-        walker_visit(prog, inf, candidates, mut walker, id, mut children_buf)
-    }
-
+@inline(never)
+@overflow(wrap)
+priv fn rta_post_analyze_with_slots(
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference,
+    move walker: Walker,
+    slots: light_cljs.scheduler.Slots
+) -> TypeAnalysis needs { std.tasks.Tasks } {
+    let g_len = prog.globals.len()
+    let e_len = prog.exprs.len()
     let dispatched: Vec<bool> = Vec.with_capacity(g_len)
     for g in 0..g_len {
         let is_disp = match walker.method_of[g] {
@@ -1422,7 +1358,6 @@ pub fn analyze_with_slots(
         dispatched.push(is_disp)
     }
 
-    // Post-walk scan
     let facts = inf.facts()
     let proto_roots = light_cljs.rta_tables.protocol_roots()
     let markers: Vec<str> = Vec.with_capacity(proto_roots.len())
@@ -1440,16 +1375,11 @@ pub fn analyze_with_slots(
     let statics: Option<light_cljs.ir.ExprId> = .None
     let member_units: Vec<UnitSite> = []
     let record_first: Vec<Option<light_cljs.ir.ExprId>> = if walker.has_records {
-        let v: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(rec_units.len())
-        for _ in 0..rec_units.len() { v.push(.None) }
-        v
+        std.Vec.filled(rec_units.len(), .None)
     } else { [] }
-    let decl_first: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(decl_len)
-    for _ in 0..decl_len { decl_first.push(.None) }
+    let decl_first: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(decl_len, .None)
     let loadable_first: Vec<Option<light_cljs.ir.ExprId>> = if walker.has_loadable {
-        let v: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(load_units.len())
-        for _ in 0..load_units.len() { v.push(.None) }
-        v
+        std.Vec.filled(load_units.len(), .None)
     } else { [] }
     let blocks_multi_names = false
     let multi_direct_site: Option<light_cljs.ir.ExprId> = .None
@@ -1462,8 +1392,7 @@ pub fn analyze_with_slots(
     let has_filter_caller = false
 
     let post_slices: Vec<RtaPostSlice> = if slots.count > 1 && e_len >= 4096 {
-        let num_slices = slots.count * 2
-        if num_slices > e_len { num_slices = e_len }
+        let num_slices = light_cljs.scheduler.slice_count(slots, e_len, 4096, slots.count)
         let chunk = (e_len + num_slices - 1) / num_slices
         let actual = (e_len + chunk - 1) / chunk
         std.tasks.for_n_bounded(actual, slots.count) { sidx =>
@@ -1620,6 +1549,83 @@ pub fn analyze_with_slots(
         full_filter,
         full_remove
     }
+}
+
+@overflow(wrap)
+pub fn analyze_with_slots(
+    prog: light_cljs.ir.Program,
+    inf: light_cljs.inference.Inference,
+    candidates: [bool],
+    exports: [light_cljs.ir.GlobalId],
+    slots: light_cljs.scheduler.Slots
+) -> TypeAnalysis needs { std.tasks.Tasks } {
+    let g_len = prog.globals.len()
+    let e_len = prog.exprs.len()
+    let (method_ids, protocol_ids, method_of, protocol_of, type_of, slots_map, slot_lengths, raw_types, discarded) =
+        rta_init_tables_with_slots(prog, slots)
+
+    let m_len = method_ids.len()
+    let p_len = protocol_ids.len()
+    let live = std.Vec.filled(e_len, false)
+    let quiet = std.Vec.filled(e_len, false)
+    let kept_slots = std.Vec.filled(e_len, 0xFFFFFFFFu32)
+    let instantiated = std.Vec.filled(g_len, false)
+    let read = std.Vec.filled(g_len, false)
+    let on_instance: Vec<Vec<RtaEntry>> = std.Vec.filled(g_len, [])
+    let on_read: Vec<Vec<light_cljs.ir.ExprId>> = std.Vec.filled(g_len, [])
+    let called = std.Vec.filled(m_len, false)
+    let dispatched_m = std.Vec.filled(m_len, false)
+    let on_called: Vec<Vec<RtaEntry>> = std.Vec.filled(m_len, [])
+    let on_dispatched: Vec<Vec<RtaEntry>> = std.Vec.filled(m_len, [])
+    let observed = std.Vec.filled(p_len, false)
+    let on_observed: Vec<Vec<RtaEntry>> = std.Vec.filled(p_len, [])
+    let pending: Vec<light_cljs.ir.ExprId> = if e_len > 0 { [prog.root] } else { [] }
+
+    let walker = Walker {
+        candidates_len: candidates.len(),
+        method_ids,
+        protocol_ids,
+        method_of,
+        protocol_of,
+        type_of,
+        slots: slots_map,
+        slot_lengths,
+        replaced_core_names: inf.facts().replaced_names(),
+        live,
+        instantiated,
+        read,
+        called,
+        dispatched: dispatched_m,
+        observed,
+        kept_slots,
+        kept_vecs: [],
+        direct: Map.new(),
+        quiet,
+        discarded,
+        pending,
+        on_instance,
+        on_called,
+        on_dispatched,
+        on_observed,
+        on_read,
+        has_records: false,
+        has_loadable: false,
+        has_multifn: false
+    }
+
+    for i in 0..raw_types.len() {
+        walker_instantiate_ctx(prog, mut walker, raw_types[i])
+    }
+    for i in 0..exports.len() {
+        walker_read_global_ctx(prog, mut walker, exports[i], false)
+    }
+    let children_buf: Vec<light_cljs.ir.ExprId> = Vec.with_capacity(16)
+    while walker.pending.len() > 0 {
+        let id = walker.pending.pop() catch { std.NotFound { .. } => break }
+        walker_visit(prog, inf, candidates, mut walker, id, mut children_buf)
+    }
+
+    rta_post_analyze_with_slots(prog, inf, move walker, slots)
 }
 
 pub fn analyze(

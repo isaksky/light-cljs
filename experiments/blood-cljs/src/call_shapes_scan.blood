@@ -445,6 +445,7 @@ priv fn global_calls_of(resolved: [ResolvedCall], g_len: u64) -> Vec<Vec<light_c
     out
 }
 
+@overflow(wrap)
 priv fn build_scan_from_order(
     prog: light_cljs.ir.Program,
     ops: [light_cljs.core_operations.Operation],
@@ -458,36 +459,17 @@ priv fn build_scan_from_order(
     let track_inferred = mode == .Full
     let g_len = prog.globals.len()
     let l_len = prog.locals.len()
-    let definitions: Vec<u32> = Vec.with_capacity(g_len)
-    let definition: Vec<Option<light_cljs.ir.ExprId>> = Vec.with_capacity(g_len)
-    let fixed: Vec<bool> = Vec.with_capacity(g_len)
-    let escaped: Vec<bool> = Vec.with_capacity(g_len)
-    let values_escape: Vec<bool> = if track_callbacks { Vec.with_capacity(g_len) } else { [] }
-    let global_callbacks: Vec<Vec<CallbackSite>> = if track_callbacks { Vec.with_capacity(g_len) } else { [] }
-    for _ in 0..g_len {
-        definitions.push(0)
-        definition.push(.None)
-        fixed.push(true)
-        escaped.push(false)
-        if track_callbacks {
-            values_escape.push(false)
-            global_callbacks.push([])
-        }
-    }
-    let local_escapes: Vec<bool> = Vec.with_capacity(l_len)
-    let object_captures: Vec<bool> = Vec.with_capacity(l_len)
-    let local_calls: Vec<Vec<light_cljs.ir.ExprId>> = Vec.with_capacity(l_len)
-    let local_values_escape: Vec<bool> = if track_callbacks { Vec.with_capacity(l_len) } else { [] }
-    let local_callbacks: Vec<Vec<CallbackSite>> = if track_callbacks { Vec.with_capacity(l_len) } else { [] }
-    for _ in 0..l_len {
-        local_escapes.push(false)
-        object_captures.push(false)
-        local_calls.push([])
-        if track_callbacks {
-            local_values_escape.push(false)
-            local_callbacks.push([])
-        }
-    }
+    let definitions = std.Vec.filled(g_len, 0u32)
+    let definition: Vec<Option<light_cljs.ir.ExprId>> = std.Vec.filled(g_len, .None)
+    let fixed = std.Vec.filled(g_len, true)
+    let escaped = std.Vec.filled(g_len, false)
+    let values_escape: Vec<bool> = if track_callbacks { std.Vec.filled(g_len, false) } else { [] }
+    let global_callbacks: Vec<Vec<CallbackSite>> = if track_callbacks { std.Vec.filled(g_len, []) } else { [] }
+    let local_escapes = std.Vec.filled(l_len, false)
+    let object_captures = std.Vec.filled(l_len, false)
+    let local_calls: Vec<Vec<light_cljs.ir.ExprId>> = std.Vec.filled(l_len, [])
+    let local_values_escape: Vec<bool> = if track_callbacks { std.Vec.filled(l_len, false) } else { [] }
+    let local_callbacks: Vec<Vec<CallbackSite>> = if track_callbacks { std.Vec.filled(l_len, []) } else { [] }
 
     let sites: Vec<CallSite> = []
     let inferred_sites: Vec<light_cljs.ir.ExprId> = []
@@ -818,10 +800,10 @@ priv fn build_scan_from_order(
     }
 }
 
+@overflow(wrap)
 pub fn Scan.new_serial(prog: light_cljs.ir.Program, ops: [light_cljs.core_operations.Operation], exports: [light_cljs.ir.GlobalId], mode: ScanMode) -> Scan {
     let count = prog.exprs.len()
-    let parent: Vec<u32> = Vec.with_capacity(count)
-    for _ in 0..count { parent.push(NO_PARENT) }
+    let parent = std.Vec.filled(count, NO_PARENT)
     let order: Vec<u32> = Vec.with_capacity(count)
     let visited = light_cljs.bitset.BitSet.new(count)
     if count > 0 {
@@ -831,8 +813,15 @@ pub fn Scan.new_serial(prog: light_cljs.ir.Program, ops: [light_cljs.core_operat
         while pending.len() > 0 {
             let id = pending.pop() catch { std.NotFound { .. } => break }
             order.push(id.index.to_u32())
+            let ek = prog.exprs[id.index].kind
+            match ek {
+                .Nil | .Bool(_) | .Number(_) | .String(_) | .Keyword(_) | .Symbol(_)
+                | .CoreFn(_) | .Local(_) | .Global(_) | .JsGlobal(_) | .JsArguments
+                | .LoadableType | .DefProtocol { .. } => continue
+                _ => ()
+            }
             children_buf.clear()
-            light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+            light_cljs.program_fragment.push_children_fast(ek, mut children_buf)
             for ci in 0..children_buf.len() {
                 let child = children_buf[ci]
                 let prev = parent[child.index]
@@ -848,8 +837,7 @@ pub fn Scan.new_serial(prog: light_cljs.ir.Program, ops: [light_cljs.core_operat
         }
     }
 
-    let top: Vec<bool> = Vec.with_capacity(count)
-    for _ in 0..count { top.push(false) }
+    let top = std.Vec.filled(count, false)
     if count > 0 {
         let forms: Vec<light_cljs.ir.ExprId> = [prog.root]
         while forms.len() > 0 {
@@ -881,12 +869,8 @@ pub fn Scan.new_with_slots(
     }
     let spine_dos: Vec<(u64, u32)> = []
     let top_forms: Vec<light_cljs.ir.ExprId> = []
-    let spine_parent: Vec<u32> = Vec.with_capacity(count)
-    let top: Vec<bool> = Vec.with_capacity(count)
-    for _ in 0..count {
-        spine_parent.push(NO_PARENT)
-        top.push(false)
-    }
+    let spine_parent = std.Vec.filled(count, NO_PARENT)
+    let top = std.Vec.filled(count, false)
     let spine_seen = light_cljs.bitset.BitSet.new(count)
     let _ = spine_seen.set(prog.root.index)
     let stack: Vec<light_cljs.ir.ExprId> = [prog.root]
@@ -939,7 +923,7 @@ pub fn Scan.new_with_slots(
                 let (id, par_raw) = pending.pop() catch { std.NotFound { .. } => break }
                 nodes.push((id.index.to_u32(), par_raw))
                 children_buf.clear()
-                light_cljs.ir.push_children(prog.exprs[id.index].kind, mut children_buf)
+                light_cljs.program_fragment.push_children_fast(prog.exprs[id.index].kind, mut children_buf)
                 for ci in 0..children_buf.len() {
                     let child = children_buf[ci]
                     if spine_seen.contains(child.index) {
