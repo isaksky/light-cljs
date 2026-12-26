@@ -367,15 +367,134 @@ priv fn has_ns_header(src: str) -> bool {
     c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
-priv layer StdioStdinBridge: bbp.vm.eval_core.HostStringBridge needs { std.sys.Stdio } {
-    fn call(req: str) -> Option<str> {
-        if req != "__lightHostReadIn" { return .None }
-        let b = std.bytes.Bytes.new()
-        let n = std.sys.Stdio.read_in(mut b) catch {
-            std.sys.IoError { .. } => return .None
+priv struct HostIoBridgeState {
+    in_buf: Vec<u8>
+    in_pos: u64
+    in_eof: bool
+    stream_io: bool
+    max_output_bytes: u64
+    output_bytes: u64
+}
+
+priv fn new_host_io_state(stream_io: bool, max_output_bytes: u64) -> std.sync.Shared<std.sync.Mutex<HostIoBridgeState>> {
+    std.sync.Shared.new_mutex(HostIoBridgeState {
+        in_buf: []
+        in_pos: 0
+        in_eof: false
+        stream_io
+        max_output_bytes
+        output_bytes: 0
+    })
+}
+
+priv fn HostIoBridgeState.compact_in_buf(mut st: HostIoBridgeState) {
+    if st.in_pos == st.in_buf.len() {
+        st.in_buf.clear()
+        st.in_pos = 0
+    } else if st.in_pos >= 8192 {
+        let rem = st.in_buf.len() - st.in_pos
+        for k in 0..rem {
+            st.in_buf[k] = st.in_buf[st.in_pos + k]
         }
-        if n == 0 { return .None }
-        try b.to_str()
+        while st.in_buf.len() > rem {
+            let _ = st.in_buf.pop() catch { std.NotFound { .. } => break }
+        }
+        st.in_pos = 0
+    }
+}
+
+priv fn HostIoBridgeState.try_pop_line(mut st: HostIoBridgeState, mut scan_from: u64) -> Option<str> {
+    let i = scan_from
+    while i < st.in_buf.len() {
+        if st.in_buf[i] == 10u8 {
+            let end = i + 1
+            let dec = try std.text.from_utf8_slice(st.in_buf[st.in_pos..end])
+            st.in_pos = end
+            st.compact_in_buf()
+            return match dec {
+                .Ok(s) => .Some("ok:$s")
+                .Err(_) => .Some("err:stream did not contain valid UTF-8")
+            }
+        }
+        i += 1
+    }
+    scan_from = st.in_buf.len()
+    if st.in_eof && st.in_pos < st.in_buf.len() {
+        let dec = try std.text.from_utf8_slice(st.in_buf[st.in_pos..st.in_buf.len()])
+        st.in_buf.clear()
+        st.in_pos = 0
+        return match dec {
+            .Ok(s) => .Some("ok:$s")
+            .Err(_) => .Some("err:stream did not contain valid UTF-8")
+        }
+    }
+    .None
+}
+
+priv fn HostIoBridgeState.read_line_bridge(mut st: HostIoBridgeState) -> Option<str> needs { std.sys.Stdio } {
+    let scan_from = st.in_pos
+    loop {
+        if st.try_pop_line(mut scan_from) is .Some(resp) {
+            return .Some(move resp)
+        }
+        if st.in_eof {
+            return .None
+        }
+        let tmp = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut tmp) catch {
+            std.sys.IoError { kind, .. } => return .Some("err:${kind.message()}")
+        }
+        if n == 0 {
+            st.in_eof = true
+        } else {
+            let tbytes = std.bytes.Bytes.into_vec(move tmp)
+            for b in tbytes {
+                st.in_buf.push(b)
+            }
+        }
+    }
+}
+
+priv layer StdioHostBridge(
+    state: view std.sync.Shared<std.sync.Mutex<HostIoBridgeState>>
+): bbp.vm.eval_core.HostStringBridge needs { std.sys.Stdio } {
+    fn call(req: str) -> Option<str> {
+        if req == "__lightHostReadIn" {
+            return state.with_mutex { mut st =>
+                st.read_line_bridge()
+            }
+        }
+        if req.starts_with("__lightHostWriteOut:") {
+            let payload = req[20..req.len()].clone()
+            return state.with_mutex { mut st =>
+                if !st.stream_io { return .None }
+                let plen = payload.len()
+                if st.output_bytes > st.max_output_bytes || plen > st.max_output_bytes - st.output_bytes {
+                    return .Some("err:output byte limit exceeded")
+                }
+                st.output_bytes += plen
+                std.sys.Stdio.write_out(payload) catch {
+                    std.sys.IoError { kind, .. } => return .Some("err:${kind.message()}")
+                }
+                .Some("ok")
+            }
+        }
+        if req.starts_with("__lightHostWriteErr:") {
+            let payload = req[20..req.len()].clone()
+            return state.with_mutex { mut st =>
+                if !st.stream_io { return .None }
+                let plen = payload.len()
+                if st.output_bytes > st.max_output_bytes || plen > st.max_output_bytes - st.output_bytes {
+                    return .Some("err:output byte limit exceeded")
+                }
+                st.output_bytes += plen
+                std.sys.Stdio.write_err_bytes(payload) catch {
+                    std.sys.IoError { kind, .. } => return .Some("err:${kind.message()}")
+                }
+                .Some("ok")
+            }
+        }
+        .None
     }
 }
 
@@ -392,6 +511,7 @@ priv fn eval_cljs_source_script_mode(
     src: str
     opts: EvalCliOptions
     stdin_eof_only: bool
+    stream_io: bool
 ) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
     if src.len() > opts.source_limit {
         return .Err(([], [], "compiler source byte limit exceeded"))
@@ -424,7 +544,20 @@ priv fn eval_cljs_source_script_mode(
         return .Err(([], [], e.format()))
     }
     let inp = light_cljs.source_provider.SourceInput.new(file_name.clone(), src.clone())
-    let res = provide { StdioStdinBridge } { sess.eval_source_bridged(inp) }
+    let io_state = new_host_io_state(stream_io, opts.output_limit)
+    let (res, print_opt): (
+        Result<light_cljs.eval_session.EvalResult, light_cljs.eval_compiler.EvalDiagnostic>,
+        Option<Result<str, light_cljs.eval_compiler.EvalDiagnostic>>
+    ) = provide { StdioHostBridge(io_state) } {
+        match sess.eval_source_bridged(inp) {
+            .Ok(er) => {
+                let pr = sess.print_bridged(er.value)
+                (.Ok(move er), .Some(move pr))
+            }
+            .Err(e) => (.Err(move e), .None)
+        }
+    }
+    std.sync.Shared.release_mutex(move io_state)
     let stdout_bs = sess.take_stdout()
     let stderr_bs = sess.take_stderr()
     if opts.warning_mode {
@@ -438,19 +571,19 @@ priv fn eval_cljs_source_script_mode(
             for b in wbytes { stderr_bs.push(b) }
         }
     }
-    let er = match res {
-        .Ok(r) => move r
-        .Err(e) => return .Err((move stdout_bs, move stderr_bs, format_eval_diag_bytes(e)))
+    if res is .Err(e) {
+        return .Err((move stdout_bs, move stderr_bs, format_eval_diag_bytes(e)))
     }
-    let rendered = match sess.print(er.value) {
-        .Ok(t) => move t
-        .Err(e) => return .Err((move stdout_bs, move stderr_bs, e.format()))
+    let rendered = match print_opt {
+        .Some(.Ok(t)) => move t
+        .Some(.Err(e)) => return .Err((move stdout_bs, move stderr_bs, e.format()))
+        .None => return .Err((move stdout_bs, move stderr_bs, "missing rendered value"))
     }
     .Ok((move stdout_bs, move stderr_bs, move rendered))
 }
 
 pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
-    match eval_cljs_source_script_mode(file_name, src, opts, false) {
+    match eval_cljs_source_script_mode(file_name, src, opts, false, false) {
         .Ok(v) => .Ok(move v)
         .Err((_, _, msg)) => .Err(move msg)
     }
@@ -1085,6 +1218,7 @@ pub fn resolve_effective_roots(opts: EvalCliOptions) -> Result<Vec<str>, str> ne
 priv fn eval_cljs_main_mode(
     target: str
     opts: EvalCliOptions
+    stream_io: bool
 ) -> Result<(Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (ns_name, fn_name) = match parse_main_target(target) {
         .Ok(p) => p
@@ -1122,7 +1256,9 @@ priv fn eval_cljs_main_mode(
     }
     let runner_src = "(require '$ns_name)\n(apply $ns_name/$fn_name *command-line-args*)\n"
     let inp = light_cljs.source_provider.SourceInput.new("<main>.cljc", move runner_src)
-    let res = provide { StdioStdinBridge } { sess.eval_source_bridged(inp) }
+    let io_state = new_host_io_state(stream_io, opts.output_limit)
+    let res = provide { StdioHostBridge(io_state) } { sess.eval_source_bridged(inp) }
+    std.sync.Shared.release_mutex(move io_state)
     let stdout_bs = sess.take_stdout()
     let stderr_bs = sess.take_stderr()
     if opts.warning_mode {
@@ -1143,7 +1279,7 @@ priv fn eval_cljs_main_mode(
 }
 
 pub fn eval_cljs_main(target: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
-    match eval_cljs_main_mode(target, opts) {
+    match eval_cljs_main_mode(target, opts, false) {
         .Ok(v) => .Ok(move v)
         .Err((_, _, msg)) => .Err(move msg)
     }
@@ -1235,6 +1371,9 @@ priv fn advance_line_col(bs: [u8], mut line: u64, mut col: u64) {
 }
 
 priv fn format_repl_diag(diag: light_cljs.eval_compiler.EvalDiagnostic, form_line: u64, form_col: u64) -> (str, u64, u64) {
+    if diag.file.is_none() && !diag.has_span {
+        return (diag.message.clone(), form_line, form_col)
+    }
     let dline = diag.line ?? 1
     let dcol = diag.column ?? 1
     let eff_line = form_line + dline - 1
@@ -1282,11 +1421,13 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
         return 1
     }
     let exit_code: u8 = 0
-    provide { StdioStdinBridge } {
+    let io_state = new_host_io_state(true, opts.output_limit)
+    provide { StdioHostBridge(io_state) } {
         loop {
             match session.read_input_form_bridged() {
                 .Ok(.None) => break
                 .Ok(.Some((read, form_line, form_col))) => {
+                    io_state.with_mutex { mut st => st.output_bytes = 0 }
                     let res = session.eval_read_form_bridged(read)
                     let err_bs = session.take_stderr()
                     let out_bs = session.take_stdout()
@@ -1305,11 +1446,15 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
                     }
                     match res {
                         .Ok(er) => {
-                            session.remember_repl_result(er.value)
-                            let printed_res = session.print(er.value)
-                            let _ = session.release(er.value)
+                            let printed_res = session.print_bridged(er.value)
+                            let p_err_bs = session.take_stderr()
+                            let p_out_bs = session.take_stdout()
+                            flush_stderr_bytes(p_err_bs.view_of())
+                            let _ = write_bytes_to(p_out_bs.view_of(), false)
                             match printed_res {
                                 .Ok(printed) => {
+                                    session.remember_repl_result(er.value)
+                                    let _ = session.release(er.value)
                                     let out = std.bytes.Bytes.new()
                                     out.push_str(printed)
                                     out.push_byte('\n')
@@ -1319,19 +1464,27 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
                                     }
                                 }
                                 .Err(pe) => {
+                                    let _ = session.release(er.value)
                                     std.sys.Stdio.eprintln("light-cljs: ${pe.format()}")
+                                    if pe.terminal {
+                                        exit_code = 1
+                                        break
+                                    }
+                                    if !session.has_last_exception() {
+                                        session.remember_repl_error(pe.message, "print", "<stdin>.cljc", form_line, form_col)
+                                    }
                                 }
                             }
                         }
                         .Err(diag) => {
                             let (fmsg, eln, ecl) = format_repl_diag(diag, form_line, form_col)
                             std.sys.Stdio.eprintln("light-cljs: $fmsg")
-                            if diag.message.contains("stack overflow") || diag.message.contains("memory limit") {
+                            if diag.terminal {
                                 exit_code = 1
                                 break
                             }
                             if !session.has_last_exception() {
-                                session.remember_repl_error(diag.message, "compile", "<stdin>.cljc", eln, ecl)
+                                session.remember_repl_error(diag.message, "analysis", "<stdin>.cljc", eln, ecl)
                             }
                         }
                     }
@@ -1351,6 +1504,7 @@ priv fn run_repl_cli(opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.St
             }
         }
     }
+    std.sync.Shared.release_mutex(move io_state)
     exit_code
 }
 
@@ -1381,7 +1535,7 @@ priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.En
         return run_repl_cli(opts)
     }
     if opts.input is .Main(target) {
-        return match eval_cljs_main_mode(target, opts) {
+        return match eval_cljs_main_mode(target, opts, true) {
             .Ok((stdout_bytes, stderr_bytes)) => {
                 flush_stderr_bytes(stderr_bytes)
                 if write_bytes_to(stdout_bytes, false) { 0 } else { 1 }
@@ -1439,7 +1593,7 @@ priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.En
         _ => return 2
     }
     let _ = has_ns_header(src)
-    match eval_cljs_source_script_mode(file_name, src, opts, stdin_eof_only) {
+    match eval_cljs_source_script_mode(file_name, src, opts, stdin_eof_only, true) {
         .Ok((stdout_bytes, stderr_bytes, rendered)) => {
             flush_stderr_bytes(stderr_bytes)
             let out = std.bytes.Bytes.new()
@@ -1501,4 +1655,38 @@ pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Env, std.s
             1
         }
     }
+}
+
+test "stage13 batch4 HostIoBridgeState reassembles split UTF-8 and flags malformed bytes" {
+    let st = HostIoBridgeState { in_buf: [], in_pos: 0, in_eof: false, stream_io: false, max_output_bytes: 1024, output_bytes: 0 }
+    let scan: u64 = 0
+    // 4095 'a' + split 2-byte 'λ' (0xCE, 0xBB) + '\n'
+    for _ in 0..4095 { st.in_buf.push('a') }
+    st.in_buf.push(0xCEu8)
+    assert st.try_pop_line(mut scan).is_none()
+    st.in_buf.push(0xBBu8)
+    st.in_buf.push(10u8)
+    let r1 = st.try_pop_line(mut scan) ?? ""
+    assert r1.starts_with("ok:")
+    assert r1.len() == 3 + 4095 + 2 + 1
+    assert r1.ends_with("λ\n")
+
+    // Split 4-byte emoji '😀' (0xF0 0x9F 0x98 0x80) without trailing newline at EOF
+    scan = 0
+    st.in_buf.push(0xF0u8)
+    st.in_buf.push(0x9Fu8)
+    assert st.try_pop_line(mut scan).is_none()
+    st.in_buf.push(0x98u8)
+    st.in_buf.push(0x80u8)
+    assert st.try_pop_line(mut scan).is_none()
+    st.in_eof = true
+    let r2 = st.try_pop_line(mut scan) ?? ""
+    assert r2 == "ok:😀"
+
+    // Malformed UTF-8 yields err: rather than EOF
+    let st_bad = HostIoBridgeState { in_buf: [0xFFu8, 10u8], in_pos: 0, in_eof: false, stream_io: false, max_output_bytes: 1024, output_bytes: 0 }
+    let scan_bad: u64 = 0
+    let rb = st_bad.try_pop_line(mut scan_bad) ?? ""
+    assert rb.starts_with("err:")
+    assert rb.contains("UTF-8")
 }

@@ -4524,18 +4524,41 @@ pub fn call_builtin(
         // --- REPL host raw IO ---
         B_HOST_READ_IN => {
             match bbp.vm.eval_core.HostStringBridge.call("__lightHostReadIn") {
-                .Some(chunk) => h.intern_str(chunk)
+                .Some(resp) => {
+                    if resp.starts_with("ok:") {
+                        h.intern_str(resp[3..resp.len()].clone())
+                    } else if resp.starts_with("err:") {
+                        h.throw_error(h.err_proto, "Error", resp[4..resp.len()].clone())
+                    } else {
+                        h.intern_str(resp)
+                    }
+                }
                 .None => bbp.vm.value.js_null()
             }
         }
         B_HOST_WRITE_OUT | B_HOST_WRITE_ERR => {
             let sv = h.to_str_val_call(mut code, step_limit, a0)
             if h.threw || h.fault != .None { return bbp.vm.value.js_null() }
-            let bs: [u8] = h.str_as_utf8(sv)
-            if bid == B_HOST_WRITE_OUT {
-                for b in bs { h.stdout_buf.push(b) }
+            let text = h.str_as_utf8(sv)
+            let req = if bid == B_HOST_WRITE_OUT {
+                "__lightHostWriteOut:$text"
             } else {
-                for b in bs { h.stderr_buf.push(b) }
+                "__lightHostWriteErr:$text"
+            }
+            match bbp.vm.eval_core.HostStringBridge.call(req) {
+                .Some(resp) => {
+                    if resp.starts_with("err:") {
+                        return h.throw_error(h.err_proto, "Error", resp[4..resp.len()].clone())
+                    }
+                }
+                .None => {
+                    let bs: [u8] = text
+                    if bid == B_HOST_WRITE_OUT {
+                        for b in bs { h.stdout_buf.push(b) }
+                    } else {
+                        for b in bs { h.stderr_buf.push(b) }
+                    }
+                }
             }
             bbp.vm.value.js_null()
         }

@@ -226,6 +226,12 @@ priv fn vm_err_msg(vm: bbp.vm.eval_core.SessionVm, res: bbp.vm.eval_core.EvalRes
     }
 }
 
+priv fn vm_err_diag(vm: bbp.vm.eval_core.SessionVm, res: bbp.vm.eval_core.EvalResult) -> light_cljs.eval_compiler.EvalDiagnostic {
+    let d = light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(vm, res))
+    d.terminal = res.status == .Faulted
+    move d
+}
+
 priv fn EvalSession.drain_io(mut s: EvalSession) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
     let out = s.vm.take_stdout()
     let err = s.vm.take_stderr()
@@ -245,7 +251,7 @@ priv fn EvalSession.sync_vm_ns(mut s: EvalSession, ns_name: str) -> Result<(), l
     let lit = js_str(ns_name)
     let r = s.vm.eval_script("globalThis.__lightSetNs($lit);", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(())
 }
@@ -275,7 +281,7 @@ priv fn EvalSession.validate_handle(mut s: EvalSession, h: ValueHandle) -> Resul
     }
     let r = s.vm.eval_script("globalThis.__lightHas(${h.id});", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     if !bbp.vm.eval_core.to_bool(s.vm.heap, r.value) {
         return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("invalid value handle"))
@@ -287,7 +293,7 @@ priv fn EvalSession.alloc_handle(mut s: EvalSession, val: bbp.vm.value.Value) ->
     s.vm.set_global("__lightTmpVal", val)
     let r = s.vm.eval_script("globalThis.__lightAlloc(globalThis.__lightTmpVal);", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     let id = bbp.vm.eval_core.to_number(s.vm.heap, r.value).to_u64()
     .Ok(ValueHandle { id, session_id: s.identity })
@@ -325,6 +331,7 @@ priv fn EvalSession.run_unit_js_bridged(
             unit.span_end,
             true
         )
+        diag.terminal = r.status == .Faulted
         return .Err(move diag)
     }
     io_res?
@@ -351,7 +358,7 @@ priv fn boot_base_eval_vm() -> Result<bbp.vm.eval_core.SessionVm, light_cljs.eva
     let boot = "globalThis.__lightRt = $rt_src; globalThis.__lightRuntime = globalThis.__lightRt; null;"
     let r0 = vm.eval_script(boot, BOOT_STEP_LIMIT)
     if r0.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(vm, r0)))
+        return .Err(vm_err_diag(vm, r0))
     }
     let init_b = std.bytes.Bytes.new()
     init_b.push_str(r"if (!globalThis.__lightApplicationRoots$LKEY) globalThis.__lightApplicationRoots$LKEY = Object.create(null); ")
@@ -390,7 +397,7 @@ priv fn boot_base_eval_vm() -> Result<bbp.vm.eval_core.SessionVm, light_cljs.eva
     let init_js = init_b.to_str() ?? "null;"
     let r1 = vm.eval_script(init_js, FORM_STEP_LIMIT)
     if r1.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(vm, r1)))
+        return .Err(vm_err_diag(vm, r1))
     }
     .Ok(move vm)
 }
@@ -439,7 +446,7 @@ priv fn finalize_eval_session(
         let cfg_js = cfg_b.to_str() ?? "null;"
         let r1 = vm.eval_script(cfg_js, FORM_STEP_LIMIT)
         if r1.status != .Returned {
-            return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(vm, r1)))
+            return .Err(vm_err_diag(vm, r1))
         }
     }
     let sopts = light_cljs.dev_session.DevSessionOptions {
@@ -479,7 +486,7 @@ priv fn finalize_eval_session(
     }
     if sess.options.memory_limit is .Some(ml) {
         if ml == 0 || sess.memory_usage_bytes() > ml {
-            return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("JavaScript session memory limit exhausted"))
+            return .Err(light_cljs.eval_compiler.EvalDiagnostic.new_terminal("JavaScript session memory limit exhausted"))
         }
     }
     if sess.options.memory_limit.is_some() || sess.options.stack_limit.is_some() {
@@ -520,7 +527,9 @@ pub fn EvalSession.register_data_reader(
     let script = "(() => { const rt = globalThis.__lightRt; const fn = ($unit_js)(rt); rt.core.readerRegisterTagParser(rt.symbol($ns_js, $name_js), fn); return null; })();"
     let r = s.vm.eval_script(script, FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(r)))
+        let d = light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(r))
+        d.terminal = r.status == .Faulted
+        return .Err(move d)
     }
     .Ok(())
 }
@@ -536,7 +545,9 @@ pub fn EvalSession.register_default_data_reader(
     let script = "(() => { const rt = globalThis.__lightRt; const fn = ($unit_js)(rt); rt.core.readerRegisterDefaultTagParser(fn); return null; })();"
     let r = s.vm.eval_script(script, FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(r)))
+        let d = light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(r))
+        d.terminal = r.status == .Faulted
+        return .Err(move d)
     }
     .Ok(())
 }
@@ -608,7 +619,7 @@ pub fn EvalSession.new_cached_with_id(
         match EvalSession.from_bbps_bytes(bytes, move opts_try, identity) {
             .Ok(s) => move s
             .Err(e) => {
-                if e.message.contains("memory limit") || e.message.contains("stack overflow") {
+                if e.terminal {
                     return .Err(move e)
                 }
                 let vm = boot_base_eval_vm()?
@@ -708,21 +719,46 @@ pub fn EvalSession.take_unhandled_rejections(mut s: EvalSession) -> Vec<str> {
 }
 
 priv fn EvalSession.jobs_bridged(mut s: EvalSession, keep: bool) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { bbp.vm.eval_core.HostStringBridge } {
-    let jres = s.vm.run_jobs_bridged(FORM_STEP_LIMIT)
-    let _ = s.drain_io()
+    let first_err: Option<light_cljs.eval_compiler.EvalDiagnostic> = .None
+    loop {
+        let jres = s.vm.run_jobs_bridged(FORM_STEP_LIMIT)
+        let _ = s.drain_io()
+        if jres.status == .Returned { break }
+        if jres.status == .Faulted {
+            if first_err.is_none() {
+                first_err = .Some(vm_err_diag(s.vm, jres))
+            }
+            break
+        }
+        if first_err.is_none() {
+            if !keep {
+                s.vm.set_global("__lightTmpVal", jres.value)
+                let tr = s.vm.eval_script("(() => { const r = globalThis.__lightRt; const e = globalThis.__lightTmpVal; globalThis.__lightTmpVal = null; globalThis.__lightLastExc = e; r.core.replError = e; globalThis.__lightErrText = globalThis.__lightFmtErr(r, e); return globalThis.__lightErrText; })();", FORM_STEP_LIMIT)
+                let msg = if tr.status == .Returned {
+                    let m = s.vm.heap.str_as_utf8(tr.value)
+                    if !m.is_empty() { move m } else { vm_err_msg(s.vm, jres) }
+                } else {
+                    vm_err_msg(s.vm, jres)
+                }
+                first_err = .Some(light_cljs.eval_compiler.EvalDiagnostic.new(msg))
+            } else {
+                first_err = .Some(vm_err_diag(s.vm, jres))
+            }
+        }
+    }
     let report = s.options.unhandled_rejections == .Report
     let rejs = s.vm.take_unhandled_rejections()
     if report {
         for i in 0..rejs.len() {
             s.rejections.push("unhandled promise rejection: ${rejs[i]}")
         }
-        if jres.status != .Returned {
-            return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, jres)))
+        if first_err is .Some(fe) {
+            return .Err(move fe)
         }
         return .Ok(())
     }
-    if jres.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, jres)))
+    if first_err is .Some(fe) {
+        return .Err(move fe)
     }
     if !keep && !rejs.is_empty() {
         return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("unhandled promise rejection: ${rejs[0]}"))
@@ -749,7 +785,9 @@ priv fn EvalSession.after_jobs_bridged(
             }
         }
         .Err(err) => {
-            let _ = s.jobs_bridged(true)
+            if !err.terminal {
+                let _ = s.jobs_bridged(true)
+            }
             .Err(move err)
         }
     }
@@ -834,7 +872,7 @@ pub fn EvalSession.value_bool(mut s: EvalSession, v: bool) -> Result<ValueHandle
     let expr = if v { "globalThis.__lightAlloc(true);" } else { "globalThis.__lightAlloc(false);" }
     let r = s.vm.eval_script(expr, FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(ValueHandle { id: bbp.vm.eval_core.to_number(s.vm.heap, r.value).to_u64(), session_id: s.identity })
 }
@@ -842,7 +880,7 @@ pub fn EvalSession.value_bool(mut s: EvalSession, v: bool) -> Result<ValueHandle
 pub fn EvalSession.value_f64(mut s: EvalSession, v: f64) -> Result<ValueHandle, light_cljs.eval_compiler.EvalDiagnostic> {
     let r = s.vm.eval_script("globalThis.__lightAlloc(${std.text.show(v)});", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(ValueHandle { id: bbp.vm.eval_core.to_number(s.vm.heap, r.value).to_u64(), session_id: s.identity })
 }
@@ -851,7 +889,7 @@ pub fn EvalSession.value_str(mut s: EvalSession, v: str) -> Result<ValueHandle, 
     let lit = js_str(v)
     let r = s.vm.eval_script("globalThis.__lightAlloc($lit);", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(ValueHandle { id: bbp.vm.eval_core.to_number(s.vm.heap, r.value).to_u64(), session_id: s.identity })
 }
@@ -860,7 +898,7 @@ pub fn EvalSession.value_edn(mut s: EvalSession, edn: str) -> Result<ValueHandle
     let lit = js_str(edn)
     let r = s.vm.eval_script("globalThis.__lightReadEdn($lit);", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(ValueHandle { id: bbp.vm.eval_core.to_number(s.vm.heap, r.value).to_u64(), session_id: s.identity })
 }
@@ -869,7 +907,7 @@ pub fn EvalSession.number(mut s: EvalSession, h: ValueHandle) -> Result<f64, lig
     s.validate_handle(h)?
     let r = s.vm.eval_script("globalThis.__lightNumber(${h.id});", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(bbp.vm.eval_core.to_number(s.vm.heap, r.value))
 }
@@ -878,22 +916,32 @@ pub fn EvalSession.string(mut s: EvalSession, h: ValueHandle) -> Result<str, lig
     s.validate_handle(h)?
     let r = s.vm.eval_script("globalThis.__lightString(${h.id});", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(s.vm.heap.str_as_utf8(r.value))
 }
 
-pub fn EvalSession.print(mut s: EvalSession, h: ValueHandle) -> Result<str, light_cljs.eval_compiler.EvalDiagnostic> {
+pub fn EvalSession.print_bridged(mut s: EvalSession, h: ValueHandle) -> Result<str, light_cljs.eval_compiler.EvalDiagnostic> needs { bbp.vm.eval_core.HostStringBridge } {
     s.validate_handle(h)?
-    let r = s.vm.eval_script("globalThis.__lightPrint(${h.id});", FORM_STEP_LIMIT)
+    let r = s.vm.eval_script_bridged("(() => { const r = globalThis.__lightRt; try { return r.core.printForHost(globalThis.__lightHandles.get(${h.id})); } catch (e) { globalThis.__lightLastExc = e; r.core.replError = e; globalThis.__lightErrText = globalThis.__lightFmtErr(r, e); throw new Error(globalThis.__lightErrText); } })();", FORM_STEP_LIMIT)
+    let io_res = s.drain_io()
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        let d = light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(r))
+        d.terminal = r.status == .Faulted
+        return .Err(move d)
     }
+    io_res?
     let text = s.vm.heap.str_as_utf8_escaped_surrogates(r.value)
     if text.len() > s.options.max_output_bytes {
         return .Err(light_cljs.eval_compiler.EvalDiagnostic.new("output byte limit exceeded"))
     }
     .Ok(move text)
+}
+
+pub fn EvalSession.print(mut s: EvalSession, h: ValueHandle) -> Result<str, light_cljs.eval_compiler.EvalDiagnostic> {
+    provide { bbp.vm.eval_core.HostStringBridge.None } {
+        s.print_bridged(h)
+    }
 }
 
 pub fn EvalSession.release(mut s: EvalSession, h: ValueHandle) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> {
@@ -902,7 +950,7 @@ pub fn EvalSession.release(mut s: EvalSession, h: ValueHandle) -> Result<(), lig
     }
     let r = s.vm.eval_script("globalThis.__lightRelease(${h.id});", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(())
 }
@@ -910,7 +958,7 @@ pub fn EvalSession.release(mut s: EvalSession, h: ValueHandle) -> Result<(), lig
 pub fn EvalSession.last_exception(mut s: EvalSession) -> Result<ValueHandle, light_cljs.eval_compiler.EvalDiagnostic> {
     let r = s.vm.eval_script("globalThis.__lightLastErr();", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(ValueHandle { id: bbp.vm.eval_core.to_number(s.vm.heap, r.value).to_u64(), session_id: s.identity })
 }
@@ -955,7 +1003,7 @@ pub fn EvalSession.bind(
     let tlit = js_str(target)
     let r = s.vm.eval_script("globalThis.__lightBind($tlit, ${val.id}, ${bool_js(is_core)});", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(())
 }
@@ -968,7 +1016,7 @@ pub fn EvalSession.lookup(
     let tlit = js_str(target)
     let r = s.vm.eval_script("globalThis.__lightLookup($tlit, ${bool_js(is_core)});", FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(ValueHandle { id: bbp.vm.eval_core.to_number(s.vm.heap, r.value).to_u64(), session_id: s.identity })
 }
@@ -1004,7 +1052,7 @@ pub fn EvalSession.with_bindings(
         let tlit = js_str(target)
         let hr = s.vm.eval_script("globalThis.__lightHasBinding($tlit, ${bool_js(is_core)});", FORM_STEP_LIMIT)
         if hr.status != .Returned {
-            return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, hr)))
+            return .Err(vm_err_diag(s.vm, hr))
         }
         let existed = bbp.vm.eval_core.to_bool(s.vm.heap, hr.value)
         let old_val = if existed {
@@ -1032,7 +1080,7 @@ pub fn EvalSession.with_bindings(
                     let _ = s.vm.eval_script("globalThis.__lightDeleteBinding($plit, ${bool_js(prev.is_core)});", FORM_STEP_LIMIT)
                 }
             }
-            return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+            return .Err(vm_err_diag(s.vm, r))
         }
     }
     let body_res = body(mut s)
@@ -1071,7 +1119,9 @@ pub fn EvalSession.invoke(
     let r = s.vm.eval_script("globalThis.__lightCall(${fn_h.id}, $args_js);", FORM_STEP_LIMIT)
     let _ = s.drain_io()
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(r)))
+        let d = light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(r))
+        d.terminal = r.status == .Faulted
+        return .Err(move d)
     }
     .Ok(ValueHandle { id: bbp.vm.eval_core.to_number(s.vm.heap, r.value).to_u64(), session_id: s.identity })
 }
@@ -1133,11 +1183,11 @@ pub fn EvalSession.install_stdin_provider(mut s: EvalSession, eof_only: bool) ->
     let js = if eof_only {
         "(() => { const c = globalThis.__lightRt.core; c.readerCurrentInputValue = c.readerInputProvider('<host-input>', () => null); return null; })();"
     } else {
-        "(() => { const c = globalThis.__lightRt.core; let buf = ''; let eof = false; c.readerCurrentInputValue = c.readerInputProvider('<host-input>', () => { while (true) { const nl = buf.indexOf('\\n'); if (nl !== -1) { const line = buf.slice(0, nl + 1); buf = buf.slice(nl + 1); return line; } if (eof) { if (buf.length > 0) { const rest = buf; buf = ''; return rest; } return null; } const chunk = globalThis.__lightHostReadIn(); if (chunk == null || chunk.length === 0) { eof = true; } else { buf += chunk; } } }); return null; })();"
+        "(() => { const c = globalThis.__lightRt.core; c.readerCurrentInputValue = c.readerInputProvider('<host-input>', () => { const line = globalThis.__lightHostReadIn(); return (line == null || line.length === 0) ? null : line; }); return null; })();"
     }
     let r = s.vm.eval_script(js, FORM_STEP_LIMIT)
     if r.status != .Returned {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(vm_err_msg(s.vm, r)))
+        return .Err(vm_err_diag(s.vm, r))
     }
     .Ok(())
 }
@@ -1154,7 +1204,9 @@ pub fn EvalSession.read_input_form_bridged(
         let more_js = if more { "true" } else { "false" }
         let wr = s.vm.eval_script_bridged("(() => { const w = globalThis.__lightRt.core.compilerInputWindow($more_js); globalThis.__lightWinText = w[0]; globalThis.__lightWinPos = w[1]; globalThis.__lightWinEof = w[2]; globalThis.__lightWinLine = w[3]; return null; })();", FORM_STEP_LIMIT)
         if wr.status != .Returned {
-            return .Err(light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(wr)))
+            let d = light_cljs.eval_compiler.EvalDiagnostic.new(s.read_thrown_msg(wr))
+            d.terminal = wr.status == .Faulted
+            return .Err(move d)
         }
         let text = s.vm.heap.str_as_utf8(s.vm.get_global("__lightWinText"))
         let units = bbp.vm.eval_core.to_number(s.vm.heap, s.vm.get_global("__lightWinPos")).to_u64()

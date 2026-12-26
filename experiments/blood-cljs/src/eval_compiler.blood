@@ -16,6 +16,7 @@ pub struct EvalDiagnostic {
     pub span_end: u64
     pub has_span: bool
     pub data: Option<str>
+    pub terminal: bool = false
 }
 
 pub fn EvalDiagnostic.new(message: str) -> EvalDiagnostic {
@@ -28,6 +29,21 @@ pub fn EvalDiagnostic.new(message: str) -> EvalDiagnostic {
         span_end: 0
         has_span: false
         data: .None
+        terminal: false
+    }
+}
+
+pub fn EvalDiagnostic.new_terminal(message: str) -> EvalDiagnostic {
+    EvalDiagnostic {
+        message: message.clone()
+        file: .None
+        line: .None
+        column: .None
+        span_start: 0
+        span_end: 0
+        has_span: false
+        data: .None
+        terminal: true
     }
 }
 
@@ -46,6 +62,7 @@ pub fn EvalDiagnostic.at(message: str, file: str, text: str, start: u64, end: u6
         span_end: end
         has_span: true
         data: .None
+        terminal: false
     }
 }
 
@@ -67,6 +84,7 @@ pub fn EvalDiagnostic.at_loc(
         span_end: end
         has_span
         data: .None
+        terminal: false
     }
 }
 
@@ -80,6 +98,7 @@ pub fn EvalDiagnostic.clone_diag(d: EvalDiagnostic) -> EvalDiagnostic {
         span_end: d.span_end
         has_span: d.has_span
         data: clone_opt_str(d.data)
+        terminal: d.terminal
     }
 }
 

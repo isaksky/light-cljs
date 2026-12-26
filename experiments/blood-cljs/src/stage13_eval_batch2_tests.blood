@@ -83,7 +83,10 @@ test "stage13 batch2 EvalSession enforces memory_limit and stack_limit" {
         mopts.memory_limit = .Some(1)
         match light_cljs.eval_session.EvalSession.new(move mopts) {
             .Ok(_) => assert false
-            .Err(e) => assert e.message.contains("memory")
+            .Err(e) => {
+                assert e.message.contains("memory")
+                assert e.terminal
+            }
         }
         let sopts = light_cljs.eval_session.EvalOptions.default_options()
         sopts.stack_limit = .Some(1)
@@ -91,10 +94,33 @@ test "stage13 batch2 EvalSession enforces memory_limit and stack_limit" {
             .Ok(sess) => {
                 match sess.eval_string("[1 2 3]") {
                     .Ok(_) => assert false
-                    .Err(e) => assert e.message.contains("stack")
+                    .Err(e) => {
+                        assert e.message.contains("stack")
+                        assert e.terminal
+                    }
                 }
             }
             .Err(e) => assert e.message.contains("stack")
+        }
+        let nopts = light_cljs.eval_session.EvalOptions.default_options()
+        match light_cljs.eval_session.EvalSession.new(move nopts) {
+            .Ok(sess) => {
+                match sess.eval_string("(throw (ex-info \"memory limit\" {:code :app}))") {
+                    .Ok(_) => assert false
+                    .Err(e) => {
+                        assert e.message.contains("memory limit")
+                        assert !e.terminal
+                    }
+                }
+                match sess.eval_string("(throw (js/Error. \"stack overflow\"))") {
+                    .Ok(_) => assert false
+                    .Err(e) => {
+                        assert e.message.contains("stack overflow")
+                        assert !e.terminal
+                    }
+                }
+            }
+            .Err(_) => assert false
         }
     }
 }
