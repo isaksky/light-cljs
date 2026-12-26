@@ -47,10 +47,16 @@ priv fn an_form(
         _ => false
     }
     a.top_level = a.top_level && allows_decl
+    if prev_top && !a.deferred_unit {
+        a.macro_host.record_ns_requires(a.ns, a.r#requires.view_of())
+    }
     let res = try an_form_inner(mut a, id, context)
     a.top_level = prev_top
     a.analysis_depth -= 1
     let expr = res?
+    if prev_top && !a.deferred_unit {
+        a.macro_host.record_top_level_expr(a.ns, expr.index)
+    }
     if prev_top && !allows_decl && an_defers(a) {
         an_catalog_definition_group(mut a, expr)
     }
@@ -409,6 +415,24 @@ priv fn an_catalog_bundle(
     let form = match try an_compiler_read_form(mut a, id) {
         .Ok(f) => f
         .Err(e) => fail an_error(a, id, .MacroExpansion(e.message))
+    }
+    let (bnames, tkeys, _) = light_cljs.macro_host.collect_bundle_names_and_triggers(a.program, an_expr_idx(a, expr), a.ns)
+    a.macro_host.mark_deferred_placeholder(expr.index)
+    if !bnames.is_empty() {
+        a.macro_host.mark_deferred_bundle_names(expr.index, move bnames)
+    } else if !tkeys.is_empty() {
+        a.macro_host.mark_deferred_bundle_triggers(expr.index, move tkeys)
+    }
+    if !a.macro_names.is_empty() {
+        let bnames2: Vec<str> = a.macro_host.deferred_bundle_names_for(expr.index) ?? []
+        if !bnames2.is_empty() {
+            a.macro_host.mark_deferred_bundle(a.ns, expr.index, bnames2.view_of(), subform_clone(form, form.root))
+        } else if a.macro_host.deferred_bundle_triggers_for(expr.index) is .Some(tks) {
+            a.macro_host.mark_deferred_triggered_side_effect(a.ns, expr.index, tks.view_of(), subform_clone(form, form.root))
+        } else {
+            let empty_bn: [str; 0] = []
+            a.macro_host.mark_deferred_bundle(a.ns, expr.index, empty_bn, subform_clone(form, form.root))
+        }
     }
     a.program.exprs[an_expr_idx(a, expr)].kind = .Nil
     let sub = a.reader_gen.next_binding()
@@ -920,6 +944,131 @@ priv fn an_collect_macro_locals(a: Analyzer) -> Vec<str> {
     out
 }
 
+priv struct CompileTimeCheckpoint {
+    exprs_len: u64
+    locals_len: u64
+    recurs_len: u64
+    strings_len: u64
+    named_len: u64
+    js_globals_len: u64
+    lazy_targets_len: u64
+    lazy_ns_len: u64
+    globals_len: u64
+    globals_idx: light_cljs.name_index.NameIndex
+    global_muts_len: u64
+    warnings_len: u64
+    reader_gen: light_cljs.compiler_reader.NameGen
+    native_gs: light_cljs.native_core_macros.MacroGensym
+    nodes_len: u64
+    gen_forms_len: u64
+    top_level: bool
+    deferred_unit: bool
+    recur_target: Option<light_cljs.ir.RecurTargetId>
+}
+
+priv fn an_save_checkpoint(a: Analyzer) -> CompileTimeCheckpoint {
+    CompileTimeCheckpoint {
+        exprs_len: a.program.exprs.len()
+        locals_len: a.program.locals.len()
+        recurs_len: a.program.recur_targets.len()
+        strings_len: a.program.strings.len()
+        named_len: a.program.named_literals.len()
+        js_globals_len: a.program.js_globals.len()
+        lazy_targets_len: a.program.lazy_targets.len()
+        lazy_ns_len: a.program.lazy_namespaces.len()
+        globals_len: a.program.globals.len()
+        globals_idx: a.globals
+        global_muts_len: a.global_mutations.len()
+        warnings_len: a.warnings.len()
+        reader_gen: a.reader_gen
+        native_gs: a.native_gs
+        nodes_len: a.nodes.len()
+        gen_forms_len: a.generated_forms.len()
+        top_level: a.top_level
+        deferred_unit: a.deferred_unit
+        recur_target: a.recur_target
+    }
+}
+
+priv fn an_restore_checkpoint(mut a: Analyzer, move cp: CompileTimeCheckpoint) {
+    while a.program.exprs.len() > cp.exprs_len {
+        let idx = a.program.exprs.len() - 1
+        let eid = light_cljs.ir.ExprId { index: a.base_exprs + idx }
+        let _ = a.program.macro_functions.remove(eid)
+        let _ = a.checked_array_exprs.remove(eid)
+        let _ = a.macro_host.side_effect_exprs.remove(eid.index)
+        let _ = a.program.exprs.pop() catch { std.NotFound { .. } => break }
+    }
+    while a.program.locals.len() > cp.locals_len {
+        let idx = a.program.locals.len() - 1
+        let lid = light_cljs.ir.LocalId { index: a.base_locals + idx }
+        let _ = a.local_kinds.remove(lid)
+        let _ = a.program.field_bindings.remove(lid)
+        let _ = a.program.locals.pop() catch { std.NotFound { .. } => break }
+    }
+    while a.program.recur_targets.len() > cp.recurs_len {
+        let idx = a.program.recur_targets.len() - 1
+        let rid = light_cljs.ir.RecurTargetId { index: a.base_recurs + idx }
+        let _ = a.program.type_methods.remove(rid)
+        let _ = a.program.recur_targets.pop() catch { std.NotFound { .. } => break }
+    }
+    while a.program.strings.len() > cp.strings_len {
+        let _ = a.program.strings.pop() catch { std.NotFound { .. } => break }
+    }
+    while a.program.named_literals.len() > cp.named_len {
+        let _ = a.program.named_literals.pop() catch { std.NotFound { .. } => break }
+    }
+    while a.program.lazy_targets.len() > cp.lazy_targets_len {
+        let _ = a.program.lazy_targets.pop() catch { std.NotFound { .. } => break }
+    }
+    while a.program.lazy_namespaces.len() > cp.lazy_ns_len {
+        let _ = a.program.lazy_namespaces.pop() catch { std.NotFound { .. } => break }
+    }
+    if a.program.js_globals.len() > cp.js_globals_len {
+        while a.program.js_globals.len() > cp.js_globals_len {
+            let _ = a.program.js_globals.pop() catch { std.NotFound { .. } => break }
+        }
+        a.js_globals_index.clear()
+        a.js_globals_indexed = 0
+    }
+    if a.program.globals.len() > cp.globals_len {
+        while a.program.globals.len() > cp.globals_len {
+            let _ = a.program.globals.pop() catch { std.NotFound { .. } => break }
+        }
+        a.globals = cp.globals_idx
+        while a.global_mutations.len() > cp.global_muts_len {
+            let _ = a.global_mutations.pop() catch { std.NotFound { .. } => break }
+        }
+        if a.ns_globals_indexed > cp.globals_len {
+            a.ns_globals.clear()
+            a.ns_globals_indexed = 0
+        }
+    }
+    while a.warnings.len() > cp.warnings_len {
+        let _ = a.warnings.pop() catch { std.NotFound { .. } => break }
+    }
+    a.reader_gen = cp.reader_gen
+    a.native_gs = cp.native_gs
+    while a.nodes.len() > cp.nodes_len {
+        let _ = a.nodes.pop() catch { std.NotFound { .. } => break }
+    }
+    while a.generated.len() > cp.nodes_len {
+        let _ = a.generated.pop() catch { std.NotFound { .. } => break }
+    }
+    while a.spellings.len() > cp.nodes_len {
+        let _ = a.spellings.pop() catch { std.NotFound { .. } => break }
+    }
+    while a.numbers.len() > cp.nodes_len {
+        let _ = a.numbers.pop() catch { std.NotFound { .. } => break }
+    }
+    while a.generated_forms.len() > cp.gen_forms_len {
+        let _ = a.generated_forms.pop() catch { std.NotFound { .. } => break }
+    }
+    a.top_level = cp.top_level
+    a.deferred_unit = cp.deferred_unit
+    a.recur_target = cp.recur_target
+}
+
 priv fn an_defmacro_form(
     mut a: Analyzer
     id: light_cljs.parser.NodeId
@@ -941,31 +1090,275 @@ priv fn an_defmacro_form(
         .Ok(l) => move l
         .Err(e) => fail an_error(a, id, .MacroExpansion(e.message))
     }
-    if !a.deferred.is_empty() && !a.deferred_unit {
-        match try an_drain_deferred(mut a) {
-            .Ok(_) => ()
-            .Err(le) => fail le.error
-        }
-    }
-    let fn_nid = an_import_form(mut a, move lowering.function)?
-    let prev_top = a.top_level
-    a.top_level = false
-    let fn_res = try an_form(mut a, fn_nid, .Value)
-    a.top_level = prev_top
-    let fn_expr = fn_res?
+    let cp = an_save_checkpoint(a)
     let mkey = "${a.ns}/${lowering.name}"
     let site_path: str = if a.compile_half {
         a.two_file_compile_path.clone()
     } else {
         a.resolution.source_name.clone() ?? a.ns.clone()
     }
-    match a.macro_host.register_macro_at(mkey, a.program, fn_expr, site_path, sp.start, sp.end) {
-        .Ok(_) => ()
-        .Err(msg) => fail an_error(a, id, .MacroExpansion(msg))
+    let reg_res: Result<(), light_cljs.ir.AnalysisError> = try {
+        let fn_nid = an_import_form(mut a, move lowering.function)?
+        a.top_level = false
+        let fn_expr = an_form(mut a, fn_nid, .Value)?
+        match a.macro_host.register_macro_at(mkey, a.program, fn_expr, site_path, sp.start, sp.end) {
+            .Ok(_) => ()
+            .Err(msg) => fail an_error(a, id, .MacroExpansion(msg))
+        }
     }
+    an_restore_checkpoint(mut a, move cp)
+    reg_res?
     let _ = a.macro_names.insert(lowering.name.clone())
+    let rv = an_ensure_reader_view(mut a)
+    rv.refers.insert(
+        light_cljs.compiler_data.Name.new(.None, lowering.name.clone()),
+        light_cljs.compiler_data.Name.new(.Some(a.ns.clone()), lowering.name.clone())
+    )
+    a.reader_view = .Some(move rv)
+    if a.macro_host.mark_ns_promoted(a.ns) {
+        for ui in 0..a.deferred.len() {
+            if a.deferred[ui].is_def_init {
+                if a.deferred[ui].def_name is .Some(dname) {
+                    let is_once = a.macro_host.is_deferred_once(a.deferred[ui].placeholder.index)
+                    a.macro_host.mark_deferred_def(
+                        a.ns,
+                        dname,
+                        a.deferred[ui].placeholder.index,
+                        is_once,
+                        subform_clone(a.deferred[ui].form, a.deferred[ui].form.root)
+                    )
+                }
+            } else {
+                let bnames: Vec<str> = a.macro_host.deferred_bundle_names_for(a.deferred[ui].placeholder.index) ?? []
+                if !bnames.is_empty() {
+                    a.macro_host.mark_deferred_bundle(
+                        a.ns,
+                        a.deferred[ui].placeholder.index,
+                        bnames.view_of(),
+                        subform_clone(a.deferred[ui].form, a.deferred[ui].form.root)
+                    )
+                } else if a.macro_host.deferred_bundle_triggers_for(a.deferred[ui].placeholder.index) is .Some(tks) {
+                    a.macro_host.mark_deferred_triggered_side_effect(
+                        a.ns,
+                        a.deferred[ui].placeholder.index,
+                        tks.view_of(),
+                        subform_clone(a.deferred[ui].form, a.deferred[ui].form.root)
+                    )
+                } else {
+                    let empty_bn: [str; 0] = []
+                    a.macro_host.mark_deferred_bundle(
+                        a.ns,
+                        a.deferred[ui].placeholder.index,
+                        empty_bn,
+                        subform_clone(a.deferred[ui].form, a.deferred[ui].form.root)
+                    )
+                }
+            }
+        }
+    }
     an_refresh_reader_macros(mut a)
     an_push(mut a, .Nil, sp, context)
+}
+
+priv fn an_compile_deferred_bundle_form_io(
+    mut a: Analyzer
+    ei: u64
+    move form: light_cljs.compiler_data.Form
+    span: light_cljs.tokenizer.Span
+) -> Result<(), str> needs { ResolutionBase, light_cljs.build_services.ResourceIo } {
+    let cp = an_save_checkpoint(a)
+    let prev_def = std.mem.replace(mut a.definition_name, .None)
+    let saved_hs = a.hidden_globals_start
+    let saved_he = a.hidden_globals_end
+    let saved_ho = std.mem.replace(mut a.hidden_declared_overrides, Set.new())
+    let saved_eh = std.mem.replace(mut a.extra_hidden_set, Set.new())
+    a.hidden_globals_start = 0
+    a.hidden_globals_end = 0
+    let unit_res: Result<(Vec<str>, Vec<str>, bool, str), str> = {
+        a.top_level = false
+        a.deferred_unit = true
+        a.recur_target = .None
+        match try an_import_form(mut a, move form) {
+            .Err(e) => .Err(e.message())
+            .Ok(nid) => match try an_form(mut a, nid, .Discard) {
+                .Err(e) => .Err(e.message())
+                .Ok(expr) => {
+                    let (bnames, tkeys, is_se) = light_cljs.macro_host.collect_bundle_names_and_triggers(a.program, an_expr_idx(a, expr), a.ns)
+                    match a.macro_host.emit_expr_js(a.program, expr) {
+                        .Ok(ujs) => .Ok((move bnames, move tkeys, is_se, move ujs))
+                        .Err(m) => .Err(move m)
+                    }
+                }
+            }
+        }
+    }
+    an_restore_checkpoint(mut a, move cp)
+    a.hidden_globals_start = saved_hs
+    a.hidden_globals_end = saved_he
+    a.hidden_declared_overrides = move saved_ho
+    a.extra_hidden_set = move saved_eh
+    a.definition_name = move prev_def
+    let _ = ei
+    let (bnames, tkeys, is_se, ujs) = unit_res?
+    a.macro_host.register_on_demand_bundle_io(a.ns, bnames.view_of(), tkeys.view_of(), ujs, is_se)
+}
+
+priv fn an_compile_deferred_key_io(
+    mut a: Analyzer
+    initial_key: str
+    span: light_cljs.tokenizer.Span
+) -> Result<(), str> needs { ResolutionBase, light_cljs.build_services.ResourceIo } {
+    let stack: Vec<str> = [initial_key.clone()]
+    let active: Set<str> = Set.new()
+    let _ = active.insert(initial_key.clone())
+    let steps: u64 = 0
+    while !stack.is_empty() {
+        steps += 1
+        if steps > 64 {
+            return .Err("on-demand macro helper resolution depth exceeded for $initial_key")
+        }
+        let cur_key = stack.pop() catch { std.NotFound { .. } => break }
+        if a.macro_host.is_on_demand_compiled(cur_key) {
+            let _ = active.remove(cur_key)
+            continue
+        }
+        let .Some((idx, df)) = a.macro_host.take_deferred_form(cur_key) else {
+            return .Err("missing deferred form for $cur_key")
+        }
+        let cp = an_save_checkpoint(a)
+        let prev_def = std.mem.replace(mut a.definition_name, if df.is_bundle { .None } else { .Some(df.name.clone()) })
+        let saved_hs = a.hidden_globals_start
+        let saved_he = a.hidden_globals_end
+        let saved_ho = std.mem.replace(mut a.hidden_declared_overrides, Set.new())
+        let saved_eh = std.mem.replace(mut a.extra_hidden_set, Set.new())
+        a.hidden_globals_start = 0
+        a.hidden_globals_end = 0
+        let d_ns = df.ns.clone()
+        let d_name = df.name.clone()
+        let d_once = df.once
+        let d_is_bundle = df.is_bundle
+        let d_ei = df.placeholder_ei
+        let d_bnames: Vec<str> = Vec.with_capacity(df.bundle_names.len())
+        for bi in 0..df.bundle_names.len() { d_bnames.push(df.bundle_names[bi].clone()) }
+        let d_form = move df.form
+        let comp_res: Result<(Vec<str>, Vec<str>, bool, str), str> = {
+            a.top_level = false
+            a.deferred_unit = true
+            a.recur_target = .None
+            match try an_import_form(mut a, subform_clone(d_form, d_form.root)) {
+                .Err(e) => .Err(e.message())
+                .Ok(nid) => {
+                    let ctx: light_cljs.ir.ExprContext = if d_is_bundle { .Discard } else { .Value }
+                    match try an_form(mut a, nid, ctx) {
+                        .Err(e) => .Err(e.message())
+                        .Ok(expr) => {
+                            let (bn, tk, is_se): (Vec<str>, Vec<str>, bool) = if d_is_bundle {
+                                light_cljs.macro_host.collect_bundle_names_and_triggers(a.program, an_expr_idx(a, expr), d_ns)
+                            } else {
+                                ([], [], false)
+                            }
+                            match a.macro_host.emit_expr_js(a.program, expr) {
+                                .Ok(ujs) => .Ok((move bn, move tk, is_se, move ujs))
+                                .Err(m) => .Err(move m)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        an_restore_checkpoint(mut a, move cp)
+        a.hidden_globals_start = saved_hs
+        a.hidden_globals_end = saved_he
+        a.hidden_declared_overrides = move saved_ho
+        a.extra_hidden_set = move saved_eh
+        a.definition_name = move prev_def
+        let _ = span
+        match comp_res {
+            .Err(m) => {
+                a.macro_host.restore_deferred_form(idx, light_cljs.macro_host.DeferredMacroForm {
+                    ns: move d_ns, name: move d_name, placeholder_ei: d_ei, once: d_once,
+                    is_bundle: d_is_bundle, bundle_names: move d_bnames, form: move d_form
+                })
+                return .Err(move m)
+            }
+            .Ok((bn, tk, is_se, ujs)) => {
+                let reg_res: Result<(), str> = if d_is_bundle && d_bnames.len() == 1 && d_bnames[0].starts_with("__se__:") {
+                    a.macro_host.register_on_demand_side_effect_io(d_bnames[0], ujs)
+                } else if d_is_bundle {
+                    let use_names: Vec<str> = if bn.is_empty() {
+                        let copy: Vec<str> = Vec.with_capacity(d_bnames.len())
+                        for bi in 0..d_bnames.len() { copy.push(d_bnames[bi].clone()) }
+                        move copy
+                    } else {
+                        move bn
+                    }
+                    a.macro_host.register_on_demand_bundle_io(d_ns, use_names.view_of(), tk.view_of(), ujs, is_se)
+                } else {
+                    a.macro_host.register_on_demand_def_io("$d_ns/$d_name", d_once, ujs)
+                }
+                match reg_res {
+                    .Ok(_) => {
+                        if d_is_bundle {
+                            a.macro_host.mark_on_demand_compiled(d_bnames.view_of())
+                        }
+                        let _ = active.remove(cur_key)
+                    }
+                    .Err(m) => {
+                        a.macro_host.restore_deferred_form(idx, light_cljs.macro_host.DeferredMacroForm {
+                            ns: move d_ns, name: move d_name, placeholder_ei: d_ei, once: d_once,
+                            is_bundle: d_is_bundle, bundle_names: move d_bnames, form: move d_form
+                        })
+                        if a.macro_host.take_needed_def() is .Some(sub_need) {
+                            if !active.insert(sub_need.clone()) {
+                                return .Err("circular macro helper dependency on $sub_need")
+                            }
+                            stack.push(move cur_key)
+                            stack.push(move sub_need)
+                            continue
+                        }
+                        return .Err(move m)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn an_compile_deferred_side_effects_io(
+    mut a: Analyzer
+    ns: str
+    span: light_cljs.tokenizer.Span
+) -> Result<(), str> needs { ResolutionBase, light_cljs.build_services.ResourceIo } {
+    let ses = a.macro_host.deferred_side_effect_forms_for(ns)
+    for si in 0..ses.len() {
+        let (sei, sform) = ses[si]
+        let copy = subform_clone(sform, sform.root)
+        match an_compile_deferred_bundle_form_io(mut a, sei, move copy, span) {
+            .Ok(_) => ()
+            .Err(m) => {
+                if a.macro_host.take_needed_def() is .Some(sub_need) {
+                    let copy2 = subform_clone(sform, sform.root)
+                    match an_compile_deferred_key_io(mut a, sub_need, span) {
+                        .Ok(_) => match an_compile_deferred_bundle_form_io(mut a, sei, move copy2, span) {
+                            .Ok(_) => ()
+                            .Err(m2) => {
+                                a.macro_host.restore_deferred_side_effect(ns, sei, subform_clone(sform, sform.root))
+                                return .Err(move m2)
+                            }
+                        }
+                        .Err(m2) => {
+                            a.macro_host.restore_deferred_side_effect(ns, sei, subform_clone(sform, sform.root))
+                            return .Err(move m2)
+                        }
+                    }
+                } else {
+                    return .Err(move m)
+                }
+            }
+        }
+    }
+    .Ok(())
 }
 
 priv fn an_expand_quoted_source(
@@ -1030,30 +1423,50 @@ priv fn an_expand_quoted_source(
         if an_lookup(a, hname).is_some() { break }
         let user_m = an_resolve_user_macro(a, hname)
         let next_opt: Option<light_cljs.compiler_data.Form> = if user_m is .Some((m_ns, m_name)) {
-            if !a.deferred.is_empty() && !a.deferred_unit {
-                match try an_drain_deferred(mut a) {
+            if !a.base_active && (m_ns == a.ns || a.macro_host.is_macro_dep_ns(a.ns)) {
+                match an_compile_deferred_side_effects_io(mut a, a.ns, sp) {
                     .Ok(_) => ()
-                    .Err(le) => fail le.error
+                    .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $hname: $msg"), span: sp }
                 }
             }
             an_ensure_env_static(mut a)
+            a.macro_host.set_assertions(a.assertions_enabled)
             let locals = an_collect_macro_locals(a)
             let (ln, col) = an_source_line_column(mut a, sp.start) ?? (1, 1)
-            let .Some(env_st) = std.mem.replace(mut a.env_static, .None) else {
-                fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("missing macro env"), span: sp }
-            }
-            let exp_res = if a.base_active {
-                if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
-                    a.env_static = .Some(move env_st)
-                    a.needs_coordinator_bail = true
-                    fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: sp }
+            let exp_res: Result<light_cljs.compiler_data.Form, str> = .Err("macro expansion retry exhausted")
+            for _attempt in 0..64 {
+                let .Some(env_st) = std.mem.replace(mut a.env_static, .None) else {
+                    fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("missing macro env"), span: sp }
                 }
-                a.entered_engine = true
-                a.macro_host.expand_macro_fast_io("$m_ns/$m_name", light_cljs.ir.Program.new(), cur, env_st, locals.view_of(), 0, ln, col)
-            } else {
-                a.macro_host.expand_macro_fast_io("$m_ns/$m_name", a.program, cur, env_st, locals.view_of(), 0, ln, col)
+                let r = if a.base_active {
+                    if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
+                        a.env_static = .Some(move env_st)
+                        a.needs_coordinator_bail = true
+                        fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: sp }
+                    }
+                    a.entered_engine = true
+                    a.macro_host.expand_macro_fast_io("$m_ns/$m_name", light_cljs.ir.Program.new(), cur, env_st, locals.view_of(), 0, ln, col)
+                } else {
+                    a.macro_host.expand_macro_fast_io("$m_ns/$m_name", a.program, cur, env_st, locals.view_of(), 0, ln, col)
+                }
+                a.env_static = .Some(move env_st)
+                if r is .Err(_) {
+                    if a.macro_host.take_needed_def() is .Some(need_key) {
+                        if a.base_active {
+                            a.needs_coordinator_bail = true
+                            fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: needed deferred def $need_key"), span: sp }
+                        }
+                        if a.macro_host.has_deferred_form(need_key) {
+                            match an_compile_deferred_key_io(mut a, need_key, sp) {
+                                .Ok(_) => continue
+                                .Err(dm) => { exp_res = .Err(move dm); break }
+                            }
+                        }
+                    }
+                }
+                exp_res = move r
+                break
             }
-            a.env_static = .Some(move env_st)
             match exp_res {
                 .Ok(exp) => .Some(move exp)
                 .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $hname: $msg"), span: sp }
@@ -1137,59 +1550,99 @@ priv fn an_expand_macro(
         if an_expansion_depth_exceeded(a, a.macro_depth) {
             fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: compiler macro expansion depth limit exceeded"), span: call_sp }
         }
-        if !a.deferred.is_empty() && !a.deferred_unit
-            && (a.compile_half || m_ns == a.ns || a.macro_host.uses_classify() || a.macro_host.is_macro_dep_ns(a.ns)) {
-            match try an_drain_deferred(mut a) {
+        if !a.base_active && (m_ns == a.ns || a.macro_host.is_macro_dep_ns(a.ns)) {
+            match an_compile_deferred_side_effects_io(mut a, a.ns, call_sp) {
                 .Ok(_) => ()
-                .Err(le) => fail le.error
+                .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: $msg"), span: call_sp }
             }
         }
         an_check_compiler_sets(mut a, call)?
         an_ensure_env_static(mut a)
+        a.macro_host.set_assertions(a.assertions_enabled)
         let locals = an_collect_macro_locals(a)
         let (ln, col) = an_source_line_column(mut a, call_sp.start) ?? (1, 1)
-        let .Some(env_st) = std.mem.replace(mut a.env_static, .None) else {
-            fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("missing macro env"), span: call_sp }
-        }
-        let exp_res = if an_generated_ref(a, call) is .Some(gref) {
-            if a.base_active {
-                if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
-                    a.env_static = .Some(move env_st)
-                    a.needs_coordinator_bail = true
-                    fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: call_sp }
+        let exp_res: Result<light_cljs.compiler_data.Form, str> = .Err("macro expansion retry exhausted")
+        if an_generated_ref(a, call) is .Some(gref) {
+            for _attempt in 0..64 {
+                let .Some(env_st) = std.mem.replace(mut a.env_static, .None) else {
+                    fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("missing macro env"), span: call_sp }
                 }
-                a.entered_engine = true
-                let gfs = std.mem.replace(mut a.generated_forms, [])
-                let r = a.macro_host.expand_macro_fast_at_io("$m_ns/$m_name", light_cljs.ir.Program.new(), gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
-                a.generated_forms = move gfs
-                move r
-            } else {
-                let gfs = std.mem.replace(mut a.generated_forms, [])
-                let r = a.macro_host.expand_macro_fast_at_io("$m_ns/$m_name", a.program, gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
-                a.generated_forms = move gfs
-                move r
+                let r = if a.base_active {
+                    if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
+                        a.env_static = .Some(move env_st)
+                        a.needs_coordinator_bail = true
+                        fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: call_sp }
+                    }
+                    a.entered_engine = true
+                    let gfs = std.mem.replace(mut a.generated_forms, [])
+                    let rr = a.macro_host.expand_macro_fast_at_io("$m_ns/$m_name", light_cljs.ir.Program.new(), gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+                    a.generated_forms = move gfs
+                    move rr
+                } else {
+                    let gfs = std.mem.replace(mut a.generated_forms, [])
+                    let rr = a.macro_host.expand_macro_fast_at_io("$m_ns/$m_name", a.program, gfs[gref.form_idx], gref.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+                    a.generated_forms = move gfs
+                    move rr
+                }
+                a.env_static = .Some(move env_st)
+                if r is .Err(_) {
+                    if a.macro_host.take_needed_def() is .Some(need_key) {
+                        if a.base_active {
+                            a.needs_coordinator_bail = true
+                            fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: needed deferred def $need_key"), span: call_sp }
+                        }
+                        if a.macro_host.has_deferred_form(need_key) {
+                            match an_compile_deferred_key_io(mut a, need_key, call_sp) {
+                                .Ok(_) => continue
+                                .Err(dm) => { exp_res = .Err(move dm); break }
+                            }
+                        }
+                    }
+                }
+                exp_res = move r
+                break
             }
         } else {
             let form = match try an_compiler_read_form(mut a, call) {
                 .Ok(f) => f
                 .Err(e) => {
-                    a.env_static = .Some(move env_st)
                     fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: ${e.message}"), span: call_sp }
                 }
             }
-            if a.base_active {
-                if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
-                    a.env_static = .Some(move env_st)
-                    a.needs_coordinator_bail = true
-                    fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: call_sp }
+            for _attempt in 0..64 {
+                let .Some(env_st) = std.mem.replace(mut a.env_static, .None) else {
+                    fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("missing macro env"), span: call_sp }
                 }
-                a.entered_engine = true
-                a.macro_host.expand_macro_fast_at_io("$m_ns/$m_name", light_cljs.ir.Program.new(), form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
-            } else {
-                a.macro_host.expand_macro_fast_at_io("$m_ns/$m_name", a.program, form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+                let r = if a.base_active {
+                    if a.local_defs_dirty && (a.macro_host.uses_classify() || a.compile_half || a.macro_host.is_macro_dep_ns(a.ns)) {
+                        a.env_static = .Some(move env_st)
+                        a.needs_coordinator_bail = true
+                        fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: local def before macro"), span: call_sp }
+                    }
+                    a.entered_engine = true
+                    a.macro_host.expand_macro_fast_at_io("$m_ns/$m_name", light_cljs.ir.Program.new(), form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+                } else {
+                    a.macro_host.expand_macro_fast_at_io("$m_ns/$m_name", a.program, form, form.root, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+                }
+                a.env_static = .Some(move env_st)
+                if r is .Err(_) {
+                    if a.macro_host.take_needed_def() is .Some(need_key) {
+                        if a.base_active {
+                            a.needs_coordinator_bail = true
+                            fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("worker bail: needed deferred def $need_key"), span: call_sp }
+                        }
+                        if a.macro_host.has_deferred_form(need_key) {
+                            match an_compile_deferred_key_io(mut a, need_key, call_sp) {
+                                .Ok(_) => continue
+                                .Err(dm) => { exp_res = .Err(move dm); break }
+                            }
+                        }
+                    }
+                }
+                exp_res = move r
+                break
             }
         }
-        a.env_static = .Some(move env_st)
         let expanded = match exp_res {
             .Ok(f) => move f
             .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: $msg"), span: call_sp }
@@ -1222,21 +1675,40 @@ priv fn an_expand_macro(
             .Err(e) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: ${e.message}"), span: call_sp }
         }
         let call_d = form.data[form.root.index]
-        if light_cljs.native_core_macros.conversion_size(form.arena, call_d, 128).is_none() {
-            fail light_cljs.ir.AnalysisError { kind: .Unsupported("macro call too deep for native expansion: $name"), span: call_sp }
-        }
-        let ea = form.arena.clone()
-        if light_cljs.native_core_macros.expand(mut ea, core_name, call_d, a.ns, mut a.native_gs) is .Some(exp_d) {
-            if light_cljs.native_core_macros.conversion_size(ea, exp_d, 128).is_some() {
-                let fixed = apply_native_arguments(mut ea, call_d, exp_d)
-                let expanded = light_cljs.compiler_data.Form.from_expansion(
-                    move ea,
-                    fixed,
-                    form,
-                    light_cljs.compiler_data.Name.new(.Some("cljs.core"), core_name)
-                )
-                return .Some(an_import_form(mut a, move expanded)?)
+        let native_too_big = light_cljs.native_core_macros.conversion_size(form.arena, call_d, 128).is_none()
+        if !native_too_big {
+            let ea = form.arena.clone()
+            if light_cljs.native_core_macros.expand(mut ea, core_name, call_d, a.ns, mut a.native_gs) is .Some(exp_d) {
+                if light_cljs.native_core_macros.conversion_size(ea, exp_d, 128).is_some() {
+                    let fixed = apply_native_arguments(mut ea, call_d, exp_d)
+                    let expanded = light_cljs.compiler_data.Form.from_expansion(
+                        move ea,
+                        fixed,
+                        form,
+                        light_cljs.compiler_data.Name.new(.Some("cljs.core"), core_name)
+                    )
+                    return .Some(an_import_form(mut a, move expanded)?)
+                }
             }
+        }
+        if core_name == "js-obj" {
+            an_ensure_env_static(mut a)
+            let locals = an_collect_macro_locals(a)
+            let (ln, col) = an_source_line_column(mut a, call_sp.start) ?? (1, 1)
+            let .Some(env_st) = std.mem.replace(mut a.env_static, .None) else {
+                fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("missing macro env"), span: call_sp }
+            }
+            if a.base_active { a.entered_engine = true }
+            let js_res = a.macro_host.expand_core_js_obj_io(form, env_st, locals.view_of(), ctx_to_tag(context), ln, col)
+            a.env_static = .Some(move env_st)
+            let expanded = match js_res {
+                .Ok(f) => move f
+                .Err(msg) => fail light_cljs.ir.AnalysisError { kind: .MacroExpansion("while expanding $name: $msg"), span: call_sp }
+            }
+            return .Some(an_import_form(mut a, move expanded)?)
+        }
+        if native_too_big {
+            fail light_cljs.ir.AnalysisError { kind: .Unsupported("macro call too deep for native expansion: $name"), span: call_sp }
         }
         fail light_cljs.ir.AnalysisError { kind: .Unsupported("core macro call declined by native expansion (requires JS engine): $core_name"), span: call_sp }
     }
@@ -2483,6 +2955,13 @@ priv fn an_definition_inner(
                 match try an_compiler_read_form(mut a, inid) {
                     .Ok(form) => {
                         let placeholder = an_push(mut a, .Nil, a.nodes[inid.index].span, .Value)
+                        a.macro_host.mark_deferred_placeholder(placeholder.index)
+                        if once {
+                            a.macro_host.mark_deferred_once(placeholder.index)
+                        }
+                        if !a.macro_names.is_empty() {
+                            a.macro_host.mark_deferred_def(a.ns, gname, placeholder.index, once, subform_clone(form, form.root))
+                        }
                         let sub = a.reader_gen.next_binding()
                         let g_len = an_globals_len(a)
                         if g_len > a.active_snapshot_watermark {
@@ -3133,6 +3612,74 @@ priv fn an_js_template(
         }
         for i in 1..args.len() {
             eval_args.push(an_non_tail_form(mut a, args[i], .Value)?)
+        }
+    }
+    let has_var = for si in 0..segments.len() {
+        if segments[si].contains("var") { break true }
+    } else { false }
+    let has_local = for ai in 0..eval_args.len() {
+        if a.program.exprs[an_expr_idx(a, eval_args[ai])].kind is .Local(_) { break true }
+    } else { false }
+    if has_var && has_local {
+        let prefix = "__lightJsHole$"
+        loop {
+            let collides = for si in 0..segments.len() {
+                if segments[si].contains(prefix) { break true }
+            } else { false }
+            if !collides { break }
+            prefix.push("$")
+        }
+        let names: Vec<str> = Vec.with_capacity(eval_args.len())
+        let source_b = std.bytes.Bytes.new()
+        let locals: Vec<str> = []
+        for si in 0..segments.len() {
+            source_b.push_str(segments[si])
+            if si < eval_args.len() {
+                let nm = "${prefix}${si}$"
+                source_b.push_str(nm)
+                if a.program.exprs[an_expr_idx(a, eval_args[si])].kind is .Local(_) {
+                    locals.push(nm.clone())
+                }
+                names.push(move nm)
+            }
+        }
+        let assembled = source_b.to_str() ?? ""
+        if light_cljs.js_syntax.assign_existing_vars(assembled, locals.view_of()) is .Some(rewritten) {
+            let rebuilt_segments: Vec<str> = []
+            let rebuilt_args: Vec<light_cljs.ir.ExprId> = []
+            let tail_pos: u64 = 0
+            loop {
+                match try rewritten.find_from(prefix, tail_pos) {
+                    .Ok(start) => {
+                        let num_start = start + prefix.len()
+                        match try rewritten.find_from("$", num_start) {
+                            .Ok(end_p) => {
+                                let seg_view: view str = rewritten[tail_pos..start]
+                                let idx_view: view str = rewritten[num_start..end_p]
+                                let parsed_idx: Option<u64> = try std.num.parse_u64(idx_view.to_owned())
+                                match parsed_idx {
+                                    .Some(idx) => {
+                                        if idx < eval_args.len() {
+                                            rebuilt_segments.push(seg_view.to_owned())
+                                            rebuilt_args.push(eval_args[idx])
+                                            tail_pos = end_p + 1
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                    .None => break
+                                }
+                            }
+                            .Err(_) => break
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+            let tail_view: view str = rewritten[tail_pos..]
+            rebuilt_segments.push(tail_view.to_owned())
+            segments = move rebuilt_segments
+            eval_args = move rebuilt_args
         }
     }
     an_push(mut a, .JsTemplate { segments: move segments, args: move eval_args }, a.nodes[id.index].span, context)

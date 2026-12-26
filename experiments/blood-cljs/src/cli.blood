@@ -1033,6 +1033,15 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             light_cljs.stage7t_cli.run_stage7t_cmd(args)
         }
     }
+    if cmd == "stage9-jit-bench" {
+        return provide { std.sys.Clock.Live } {
+            provide { std.Unsafe } {
+                provide { bbp.host.sys.BbpHostSys } {
+                    light_cljs.macro_host.run_stage9_jit_bench()
+                }
+            }
+        }
+    }
     if cmd.starts_with("stage6j-") {
         return provide { std.sys.Clock.Live } {
             light_cljs.stage6j_cli.run_stage6j_cmd(args)

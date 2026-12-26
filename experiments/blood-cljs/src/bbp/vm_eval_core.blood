@@ -2487,11 +2487,28 @@ priv fn return_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, v
     .None
 }
 
+priv fn fault_to_error_obj(mut h: VmHeap, f: bbp.vm.code.Fault) -> Option<bbp.vm.value.Value> {
+    match f {
+        .TypeError => .Some(h.make_error_obj(h.type_err_proto, "TypeError", "TypeError"))
+        .ReferenceError => .Some(h.make_error_obj(h.ref_err_proto, "ReferenceError", "ReferenceError"))
+        .RangeError => .Some(h.make_error_obj(h.range_err_proto, "RangeError", "RangeError"))
+        .SyntaxError => .Some(h.make_error_obj(h.syntax_err_proto, "SyntaxError", "SyntaxError"))
+        .URIError => .Some(h.make_error_obj(h.uri_err_proto, "URIError", "URIError"))
+        _ => .None
+    }
+}
+
 priv fn handle_call_fail(mut h: VmHeap, stop_depth: u64) -> Option<EvalResult> {
     if h.threw {
         let ev = h.thrown_val
         h.threw = false
         return raise_val(mut h, ev, stop_depth)
+    }
+    if !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame >= stop_depth {
+        if fault_to_error_obj(mut h, h.fault) is .Some(err_obj) {
+            h.fault = .None
+            return raise_val(mut h, err_obj, stop_depth)
+        }
     }
     .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: h.fault, steps: h.steps })
 }
@@ -3018,18 +3035,30 @@ priv fn exec_cold_ins(
         .RequireCoercible => {
             let x = h.operands[h.operands.len() - 1]
             if bbp.vm.value.is_undefined(x) || bbp.vm.value.is_null(x) {
+                if !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame >= stop_depth {
+                    let err_obj = h.make_error_obj(h.type_err_proto, "TypeError", "Cannot convert undefined or null to object")
+                    return raise_val(mut h, err_obj, stop_depth)
+                }
                 return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .TypeError, steps: h.steps })
             }
         }
         .RequireObject => {
             let x = h.operands[h.operands.len() - 1]
             if !bbp.vm.value.is_object(x) {
+                if !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame >= stop_depth {
+                    let err_obj = h.make_error_obj(h.type_err_proto, "TypeError", "Value is not an object")
+                    return raise_val(mut h, err_obj, stop_depth)
+                }
                 return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .TypeError, steps: h.steps })
             }
         }
         .ToObject => {
             let x = pop_op(mut h)
             if bbp.vm.value.is_undefined(x) || bbp.vm.value.is_null(x) {
+                if !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame >= stop_depth {
+                    let err_obj = h.make_error_obj(h.type_err_proto, "TypeError", "Cannot convert undefined or null to object")
+                    return raise_val(mut h, err_obj, stop_depth)
+                }
                 return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .TypeError, steps: h.steps })
             }
             h.operands.push(x)
@@ -3437,7 +3466,21 @@ priv fn exec_cold_ins(
                 return .Some(res)
             }
         }
-        .ThrowError { .. } => {
+        .ThrowError { kind } => {
+            if !h.handlers.is_empty() && h.handlers[h.handlers.len() - 1].frame >= stop_depth {
+                let err_obj = if kind == 3 {
+                    h.make_error_obj(h.ref_err_proto, "ReferenceError", "ReferenceError")
+                } else if kind == 2 {
+                    h.make_error_obj(h.range_err_proto, "RangeError", "RangeError")
+                } else if kind == 4 {
+                    h.make_error_obj(h.syntax_err_proto, "SyntaxError", "SyntaxError")
+                } else if kind == 6 {
+                    h.make_error_obj(h.uri_err_proto, "URIError", "URIError")
+                } else {
+                    h.make_error_obj(h.type_err_proto, "TypeError", "TypeError")
+                }
+                return raise_val(mut h, err_obj, stop_depth)
+            }
             return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .TypeError, steps: h.steps })
         }
         .DirectEval { argc, method, spread } => {
@@ -5163,6 +5206,16 @@ pub fn run_until_depth_jit_step(
     }
 }
 
+pub fn run_until_depth_jit_step_b(
+    mut h: VmHeap,
+    mut code: bbp.vm.code.Code,
+    step_limit: i64,
+    stop_depth: u64,
+    mut lc: bbp.vm.numeric_loop.LoopCache
+) -> Option<EvalResult> needs { HostStringBridge } {
+    run_until_depth_inner(mut h, mut code, step_limit, stop_depth, mut lc, true)
+}
+
 priv fn run_until_depth_inner(
     mut h: VmHeap,
     mut code: bbp.vm.code.Code,
@@ -5839,6 +5892,9 @@ priv fn rebase_ins(ins: bbp.vm.code.Ins, off: u32) -> bbp.vm.code.Ins {
 
 priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.vm.code.Code) -> u64 {
     let unit_off = h.units.len()
+    if dst.units.is_empty() && unit_off > 0 {
+        dst.units.append_copy(h.units)
+    }
     let code_unit_off = dst.units.len()
     let str_off = h.strings.len()
     let const_off = h.consts.len()
@@ -5847,20 +5903,49 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
     let child_off = dst.children.len()
     let site_src_off = dst.site_sources.len().to_u32()
     let site_rec_off = dst.site_records.len().to_u32()
+    if dst.strings.len() < str_off {
+        dst.strings.reserve(str_off - dst.strings.len())
+        for i in dst.strings.len()..str_off {
+            dst.strings.push(bbp.vm.code.Str {
+                start: h.strings[i].start.to_u32()
+                len: h.strings[i].len.to_u32()
+                wide: true
+                key: false
+            })
+        }
+    }
+    let code_str_off = dst.strings.len()
+    if dst.constants.len() < const_off {
+        dst.constants.reserve(const_off - dst.constants.len())
+        for i in dst.constants.len()..const_off {
+            dst.constants.push(h.consts[i])
+        }
+    }
     h.units.append_copy(src.units)
     dst.units.append_copy(src.units)
     h.strings.reserve(src.strings.len())
+    dst.strings.reserve(src.strings.len())
     for st in src.strings {
         h.strings.push(StrEntry { start: st.start.to_u64() + unit_off, len: st.len.to_u64() })
+        dst.strings.push(bbp.vm.code.Str {
+            start: st.start + code_unit_off.to_u32()
+            len: st.len
+            wide: st.wide
+            key: st.key
+        })
     }
     h.consts.reserve(src.constants.len())
+    dst.constants.reserve(src.constants.len())
     for cv in src.constants {
         if bbp.vm.value.is_string(cv) {
             h.consts.push(bbp.vm.value.string_value(bbp.vm.value.sid(cv).to_i64() + str_off.to_i64()))
+            dst.constants.push(bbp.vm.value.string_value(bbp.vm.value.sid(cv).to_i64() + code_str_off.to_i64()))
         } else if bbp.vm.value.is_bigint(cv) {
             h.consts.push(bbp.vm.value.bigint_value(bbp.vm.value.big_id(cv).to_i64() + str_off.to_i64()))
+            dst.constants.push(bbp.vm.value.bigint_value(bbp.vm.value.big_id(cv).to_i64() + code_str_off.to_i64()))
         } else {
             h.consts.push(cv)
+            dst.constants.push(cv)
         }
     }
     dst.children.reserve(src.children.len())
@@ -6011,6 +6096,49 @@ pub fn SessionVm.call_fn(
     provide { HostStringBridge.None } {
         s.call_fn_bridged(callee, recv, args, step_limit)
     }
+}
+
+pub fn prepare_session_call_fn_b(
+    mut s: SessionVm
+    callee: bbp.vm.value.Value
+    recv: bbp.vm.value.Value
+    args: [bbp.vm.value.Value]
+    step_limit: i64
+) -> (bool, i64, Option<EvalResult>) needs { HostStringBridge } {
+    if !s.initialized {
+        return (false, 0, .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: s.heap.steps }))
+    }
+    s.heap.threw = false
+    s.heap.fault = .None
+    s.heap.frames.clear()
+    s.heap.locals.clear()
+    s.heap.operands.clear()
+    s.heap.handlers.clear()
+    let limit = s.heap.steps + step_limit
+    if !push_call(mut s.heap, mut s.code, limit, callee, recv, args, false) {
+        let res = if s.heap.threw {
+            EvalResult { status: .Thrown, value: s.heap.thrown_val, fault: .None, steps: s.heap.steps }
+        } else {
+            let f = if s.heap.fault != .None { s.heap.fault } else { bbp.vm.code.Fault.TypeError }
+            EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: f, steps: s.heap.steps }
+        }
+        s.heap.frames.clear()
+        s.heap.locals.clear()
+        s.heap.operands.clear()
+        s.heap.handlers.clear()
+        s.heap.threw = false
+        s.heap.fault = .None
+        return (false, limit, .Some(res))
+    }
+    if s.heap.frames.is_empty() {
+        let v = if !s.heap.operands.is_empty() {
+            pop_op(mut s.heap)
+        } else {
+            bbp.vm.value.js_undefined()
+        }
+        return (false, limit, .Some(EvalResult { status: .Returned, value: v, fault: .None, steps: s.heap.steps }))
+    }
+    (true, limit, .None)
 }
 
 pub fn SessionVm.call_fn_bridged(
