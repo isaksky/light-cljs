@@ -1149,6 +1149,10 @@ priv fn run_one_build(
     let excl_analysis_ns = compiled.stats.analysis_ns
     let deferred_units_ns = compiled.stats.deferred_units_ns
     let total_macro_calls = compiled.stats.total_macro_calls
+    let peak_macro_nodes = compiled.stats.peak_macro_nodes
+    let du_counts = light_cljs.compile_stats.DeferredUnitCounts.duplicate(compiled.stats.deferred_units)
+    let parsed_trees_peak = compiled.stats.parsed_trees
+    let queued_ir_peak = compiled.stats.queued_ir
     let live_after_compile = compiled.stats.live
     let _ = analysis_ns
     let prepare_ns: u64 = 0
@@ -1165,10 +1169,15 @@ priv fn run_one_build(
             std.sys.IoError { kind, .. } => fail fail_words(words, "cannot resolve $out_dir: ${kind.message()}")
         }
         let sm_files: Vec<light_cljs.source_map.SourceFile> = Vec.with_capacity(compiled.files.len())
-        for fi in 0..compiled.files.len() {
-            let url = light_cljs.compile_cli.source_url(compiled.files[fi].path, base)
-            sm_files.push(light_cljs.source_map.SourceFile { url, text: compiled.files[fi].source.clone() })
+        for cfile in mut compiled.files {
+            let url = light_cljs.compile_cli.source_url(cfile.path, base)
+            let txt = std.mem.replace(mut cfile.source, "")
+            sm_files.push(light_cljs.source_map.SourceFile { url, text: move txt })
         }
+        compiled.files = []
+        compiled.warnings = []
+        compiled.macro_units = []
+        compiled.observations = light_cljs.dependency_manifest.ObservationLog.empty()
         let tw0 = std.perf.now_ns()
         light_cljs.dev_build.write_dev_build_on(
             compiled.program,
@@ -1317,6 +1326,10 @@ priv fn run_one_build(
         st.phases.write_ns = write_ns
         st.wall_ns = wall_ns
         st.macro_calls = total_macro_calls
+        st.peak_macro_nodes = peak_macro_nodes
+        st.deferred_units = light_cljs.compile_stats.DeferredUnitCounts.duplicate(du_counts)
+        st.memory.parsed_trees = parsed_trees_peak
+        st.memory.queued_ir = queued_ir_peak
         st.namespaces = move ns_stats
         st.memory.live = .Some(live_after_compile)
         st.cache = move cache_counts_opt

@@ -180,12 +180,45 @@ pub fn AtomicLiveCounters.snapshot(c: AtomicLiveCounters) -> LiveCounts {
     }
 }
 
+pub fn PoolCounts.duplicate(p: PoolCounts) -> PoolCounts {
+    PoolCounts {
+        started: p.started, helped: p.helped, help_depth_max: p.help_depth_max,
+        local: p.local, claims: p.claims, claimed: p.claimed, steals: p.steals,
+        stolen: p.stolen, parks: p.parks, peak_admitted: p.peak_admitted,
+        peak_backlog: p.peak_backlog, queue_wait_ns: p.queue_wait_ns,
+        queue_wait_max_ns: p.queue_wait_max_ns, contended: p.contended
+    }
+}
+
+pub fn DeferredUnitCounts.duplicate(u: DeferredUnitCounts) -> DeferredUnitCounts {
+    DeferredUnitCounts {
+        registered: u.registered, analyzed: u.analyzed, prepared: u.prepared,
+        executed: u.executed, macro_free: u.macro_free,
+        macro_free_time_ns: u.macro_free_time_ns, pooled: u.pooled,
+        worker_isolates: u.worker_isolates,
+        worker_isolate_startup_ns: u.worker_isolate_startup_ns,
+        worker_unit_time_ns: u.worker_unit_time_ns,
+        worker_initializations: u.worker_initializations,
+        pool_workers: u.pool_workers,
+        pool_engine_workers: u.pool_engine_workers,
+        pool_engine_participants: u.pool_engine_participants,
+        engine_less_units: u.engine_less_units,
+        pool_time_ns: u.pool_time_ns,
+        pool: PoolCounts.duplicate(u.pool),
+        catalog_contended: u.catalog_contended
+    }
+}
+
 pub struct CompilerPhaseStats {
     pub resolve_parse_ns: u64
     pub analysis_ns: u64
     pub deferred_units_ns: u64
     pub macro_calls_by_ns: Vec<u64>
     pub total_macro_calls: u64
+    pub peak_macro_nodes: u64
+    pub deferred_units: DeferredUnitCounts
+    pub parsed_trees: ParsedTreePeak
+    pub queued_ir: QueuedIrPeak
     pub live: LiveCounts
 }
 
@@ -196,6 +229,10 @@ pub fn CompilerPhaseStats.zero() -> CompilerPhaseStats {
         deferred_units_ns: 0
         macro_calls_by_ns: []
         total_macro_calls: 0
+        peak_macro_nodes: 0
+        deferred_units: DeferredUnitCounts.zero()
+        parsed_trees: ParsedTreePeak { bytes: 0, files: 0 }
+        queued_ir: QueuedIrPeak { bytes: 0, units: 0 }
         live: LiveCounts.zero()
     }
 }

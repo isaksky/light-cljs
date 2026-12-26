@@ -504,6 +504,10 @@ pub fn apply_compiled_stats(
     st.phases.analysis_ns = cstats.analysis_ns
     st.phases.deferred_units_ns = cstats.deferred_units_ns
     st.macro_calls = cstats.total_macro_calls
+    st.peak_macro_nodes = cstats.peak_macro_nodes
+    st.deferred_units = light_cljs.compile_stats.DeferredUnitCounts.duplicate(cstats.deferred_units)
+    st.memory.parsed_trees = cstats.parsed_trees
+    st.memory.queued_ir = cstats.queued_ir
     st.memory.live = .Some(cstats.live)
     for ni in 0..ns_names.len() {
         let mc: u64 = if ni < cstats.macro_calls_by_ns.len() { cstats.macro_calls_by_ns[ni] } else { 0 }
@@ -693,6 +697,10 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
     let excl_analysis_ns = compiled.stats.analysis_ns
     let deferred_units_ns = compiled.stats.deferred_units_ns
     let total_macro_calls = compiled.stats.total_macro_calls
+    let peak_macro_nodes = compiled.stats.peak_macro_nodes
+    let du_counts = light_cljs.compile_stats.DeferredUnitCounts.duplicate(compiled.stats.deferred_units)
+    let parsed_trees_peak = compiled.stats.parsed_trees
+    let queued_ir_peak = compiled.stats.queued_ir
     let live_after_compile = compiled.stats.live
     let _ = analysis_ns
     let prepare_ns: u64 = 0
@@ -716,10 +724,15 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                 }
             }
             let sm_files: Vec<light_cljs.source_map.SourceFile> = Vec.with_capacity(compiled.files.len())
-            for fi in 0..compiled.files.len() {
-                let url = source_url(compiled.files[fi].path, base)
-                sm_files.push(light_cljs.source_map.SourceFile { url, text: compiled.files[fi].source.clone() })
+            for cf in mut compiled.files {
+                let url = source_url(cf.path, base)
+                let txt = std.mem.replace(mut cf.source, "")
+                sm_files.push(light_cljs.source_map.SourceFile { url, text: move txt })
             }
+            compiled.files = []
+            compiled.warnings = []
+            compiled.macro_units = []
+            compiled.observations = light_cljs.dependency_manifest.ObservationLog.empty()
             let tw0 = std.perf.now_ns()
             let wres = try light_cljs.dev_build.write_dev_build_on(
                 compiled.program, light_cljs.runtime_manifest.RuntimeManifest.empty(), light_cljs.terse.TerseRuntime.empty(), sm_files.view_of(), .None, out_dir, f.jobs
@@ -755,6 +768,10 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                 st.phases.write_ns = write_ns
                 st.wall_ns = std.perf.now_ns() - t_start
                 st.macro_calls = total_macro_calls
+                st.peak_macro_nodes = peak_macro_nodes
+                st.deferred_units = light_cljs.compile_stats.DeferredUnitCounts.duplicate(du_counts)
+                st.memory.parsed_trees = parsed_trees_peak
+                st.memory.queued_ir = queued_ir_peak
                 st.namespaces = move ns_stats
                 st.memory.live = .Some(live_after_compile)
                 st.cache = move cache_counts_opt
@@ -841,6 +858,10 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                         st.phases.write_ns = write_ns
                         st.wall_ns = std.perf.now_ns() - t_start
                         st.macro_calls = total_macro_calls
+                        st.peak_macro_nodes = peak_macro_nodes
+                        st.deferred_units = light_cljs.compile_stats.DeferredUnitCounts.duplicate(du_counts)
+                        st.memory.parsed_trees = parsed_trees_peak
+                        st.memory.queued_ir = queued_ir_peak
                         st.namespaces = move ns_stats
                         st.memory.live = .Some(live_after_compile)
                         st.cache = move cache_counts_opt
@@ -912,6 +933,10 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             st.phases.write_ns = write_ns
             st.wall_ns = std.perf.now_ns() - t_start
             st.macro_calls = total_macro_calls
+            st.peak_macro_nodes = peak_macro_nodes
+            st.deferred_units = light_cljs.compile_stats.DeferredUnitCounts.duplicate(du_counts)
+            st.memory.parsed_trees = parsed_trees_peak
+            st.memory.queued_ir = queued_ir_peak
             st.namespaces = move ns_stats
             st.memory.live = .Some(live_after_compile)
             st.cache = move cache_counts_opt
@@ -973,6 +998,10 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         st.phases.write_ns = write_ns
         st.wall_ns = std.perf.now_ns() - t_start
         st.macro_calls = total_macro_calls
+        st.peak_macro_nodes = peak_macro_nodes
+        st.deferred_units = light_cljs.compile_stats.DeferredUnitCounts.duplicate(du_counts)
+        st.memory.parsed_trees = parsed_trees_peak
+        st.memory.queued_ir = queued_ir_peak
         st.namespaces = move ns_stats
         st.memory.live = .Some(live_after_compile)
         st.cache = move cache_counts_opt

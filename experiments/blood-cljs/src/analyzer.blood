@@ -122,9 +122,16 @@ priv fn an_drain_deferred(mut a: Analyzer) needs { ResolutionBase, light_cljs.bu
         return
     }
     let units = std.mem.take(mut a.deferred)
+    let base_gen_forms = a.generated_forms.len()
+    let has_any_tf = for ui in 0..units.len() {
+        if units[ui].test_form.is_some() { break true }
+    } else { false }
     let prev_du = a.deferred_unit
     let prev_top = a.top_level
     let prev_ch = a.compile_half
+    let orig_nodes_empty = a.nodes.is_empty()
+    let can_clear_ast = !prev_du && orig_nodes_empty
+    let keep_gen: Option<u64> = if has_any_tf { .Some(base_gen_forms) } else { .None }
     let prev_def = std.mem.replace(mut a.definition_name, .None)
     let prev_recur = a.recur_target
     let prev_rg = a.reader_gen
@@ -134,22 +141,32 @@ priv fn an_drain_deferred(mut a: Analyzer) needs { ResolutionBase, light_cljs.bu
     a.recur_target = .None
     let drain_err: Option<LocatedAnalysisError> = .None
     for ui in 0..units.len() {
-        let u = units[ui]
-        a.definition_name = u.def_name
-        a.compile_half = u.compile_half
+        let u_placeholder = units[ui].placeholder
+        let u_def_name = std.mem.replace(mut units[ui].def_name, .None)
+        let u_test_form = units[ui].test_form
+        let u_is_def_init = units[ui].is_def_init
+        let u_is_macro = units[ui].is_macro
+        let u_compile_half = units[ui].compile_half
+        let u_sub = units[ui].sub
+        let u_snap_globals_len = units[ui].snap_globals_len
+        let u_snap_mutation_len = units[ui].snap_mutation_len
+        let u_extra_hidden = std.mem.take(mut units[ui].extra_hidden_globals)
+        let u_form = std.mem.replace(mut units[ui].form, empty_placeholder_form())
+        a.definition_name = move u_def_name
+        a.compile_half = u_compile_half
         if a.reader_gen.scope is .Some(d) {
-            a.reader_gen = light_cljs.compiler_reader.NameGen.scoped_child(d, u.sub)
-            a.native_gs = light_cljs.native_core_macros.MacroGensym.new_child(d, u.sub, 1)
+            a.reader_gen = light_cljs.compiler_reader.NameGen.scoped_child(d, u_sub)
+            a.native_gs = light_cljs.native_core_macros.MacroGensym.new_child(d, u_sub, 1)
         }
         let g_pre = an_globals_len(a)
         let m_pre = a.global_mutations.len()
         let prev_wm = a.active_snapshot_watermark
-        if u.is_def_init {
+        if u_is_def_init {
             an_rollback_globals_for_unit(
                 mut a,
-                u.snap_globals_len,
-                u.snap_mutation_len,
-                u.extra_hidden_globals.view_of(),
+                u_snap_globals_len,
+                u_snap_mutation_len,
+                u_extra_hidden.view_of(),
                 g_pre,
                 m_pre
             )
@@ -157,11 +174,14 @@ priv fn an_drain_deferred(mut a: Analyzer) needs { ResolutionBase, light_cljs.bu
         if g_pre > a.active_snapshot_watermark {
             a.active_snapshot_watermark = g_pre
         }
+        let tu0 = std.perf.now_ns()
+        let mc_host_before = a.macro_host.macro_call_count
+        let reg_u0 = a.macro_host.registration_version
         let res = try {
-            let nid = an_import_form(mut a, move u.form)?
+            let nid = an_import_unit_form(mut a, move u_form)?
             let full_span = light_cljs.tokenizer.Span { start: 0, end: a.source.len() }
             let body_root = an_body(mut a, [nid], full_span, .Return)?
-            if u.test_form is .Some(tf) {
+            if u_test_form is .Some(tf) {
                 let tn = an_import_form_at(mut a, tf.form_idx, tf.root)?
                 let test_val = an_body(mut a, [tn], full_span, .Return)?
                 let test_span = a.program.exprs[an_expr_idx(a, test_val)].span
@@ -179,27 +199,37 @@ priv fn an_drain_deferred(mut a: Analyzer) needs { ResolutionBase, light_cljs.bu
                 let do_body = an_push(mut a, .Do([assignment, val_ref]), bspan, .Return)
                 body_root = an_push(mut a, .Let { bindings: [light_cljs.ir.LocalInit { local, init: body_root }], body: do_body }, bspan, .Return)
             }
-            if u.is_def_init && u.is_macro {
+            if u_is_def_init && u_is_macro {
                 let unwrapped = an_unwrap_do(a, body_root)
                 match a.program.exprs[an_expr_idx(a, unwrapped)].kind {
                     .Fn { .. } => { let _ = a.program.macro_functions.insert(unwrapped) }
                     _ => ()
                 }
             }
-            a.program.exprs[an_expr_idx(a, u.placeholder)].kind = .Do([body_root])
+            a.program.exprs[an_expr_idx(a, u_placeholder)].kind = .Do([body_root])
         }
         an_restore_globals_after_unit(
             mut a,
-            u.is_def_init,
-            u.snap_globals_len,
-            u.snap_mutation_len,
+            u_is_def_init,
+            u_snap_globals_len,
+            u_snap_mutation_len,
             m_pre,
             prev_wm
         )
+        a.drained_units_count += 1
+        if !u_is_macro && !u_compile_half && a.macro_host.macro_call_count == mc_host_before && a.macro_host.registration_version == reg_u0 {
+            a.drained_macro_free += 1
+            a.drained_macro_free_ns += std.perf.now_ns() - tu0
+        } else {
+            a.drained_executed += 1
+        }
+        if can_clear_ast {
+            an_reset_ast_tables(mut a, keep_gen)
+        }
         match res {
             .Ok(_) => ()
             .Err(e) => {
-                let err_half: SourceHalf = if u.compile_half { .CompileTime } else { .Runtime }
+                let err_half: SourceHalf = if u_compile_half { .CompileTime } else { .Runtime }
                 drain_err = .Some(LocatedAnalysisError { source_index: a.source_index, half: err_half, error: e })
                 break
             }
@@ -359,7 +389,6 @@ priv struct PendingNs {
     analyzer: Analyzer
     range: ExprRange
     fname: str
-    source: str
 }
 
 priv fn index_deftypes_range(prog: light_cljs.ir.Program, start: u64, mut counts: Map<u64, u64>) {
@@ -393,6 +422,76 @@ priv fn drain_one_pending_located(
     mut js_globals_indexed: u64
     mut dirty_meta_globals: Vec<u64>
 ) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
+    let cs = WorkerScratch.new()
+    let (p2, s2, g2, c2, m2, _, _, _, _, _) = drain_one_pending_located_inner(
+        move p, move program, move store, globals, move core_bindings, move macro_host,
+        mut arities, mut all_warnings, locate_warnings,
+        mut record_field_counts, mut global_mutations, mut active_snapshot_watermark,
+        mut ns_globals, mut ns_globals_indexed,
+        mut loaded_namespaces, mut loaded_namespaces_indexed,
+        mut js_globals_index, mut js_globals_indexed, mut dirty_meta_globals,
+        mut cs
+    )?
+    (move p2, move s2, g2, move c2, move m2)
+}
+
+priv fn drain_one_pending_located_tracked(
+    move p: PendingNs
+    move program: light_cljs.ir.Program
+    move store: light_cljs.name_index.NameIndexStore
+    globals: light_cljs.name_index.NameIndex
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    move macro_host: light_cljs.macro_host.MacroHost
+    mut arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>
+    mut all_warnings: Vec<light_cljs.ir.AnalysisWarning>
+    locate_warnings: bool
+    mut record_field_counts: Map<u64, u64>
+    mut global_mutations: Vec<GlobalMutation>
+    mut active_snapshot_watermark: u64
+    mut ns_globals: Map<str, Vec<u64>>
+    mut ns_globals_indexed: u64
+    mut loaded_namespaces: Set<str>
+    mut loaded_namespaces_indexed: u64
+    mut js_globals_index: Map<str, u64>
+    mut js_globals_indexed: u64
+    mut dirty_meta_globals: Vec<u64>
+    mut coord_scratch: WorkerScratch
+) -> Result<(light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, u64, u64, u64, u64, u64), LocatedAnalysisError> needs { light_cljs.build_services.ResourceIo } {
+    provide { ResolutionBase.Empty } {
+        try drain_one_pending_located_inner(
+            move p, move program, move store, globals, move core_bindings, move macro_host,
+            mut arities, mut all_warnings, locate_warnings,
+            mut record_field_counts, mut global_mutations, mut active_snapshot_watermark,
+            mut ns_globals, mut ns_globals_indexed,
+            mut loaded_namespaces, mut loaded_namespaces_indexed,
+            mut js_globals_index, mut js_globals_indexed, mut dirty_meta_globals,
+            mut coord_scratch
+        )
+    }
+}
+
+priv fn drain_one_pending_located_inner(
+    move p: PendingNs
+    move program: light_cljs.ir.Program
+    move store: light_cljs.name_index.NameIndexStore
+    globals: light_cljs.name_index.NameIndex
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    move macro_host: light_cljs.macro_host.MacroHost
+    mut arities: Map<light_cljs.ir.GlobalId, Vec<AritySpec>>
+    mut all_warnings: Vec<light_cljs.ir.AnalysisWarning>
+    locate_warnings: bool
+    mut record_field_counts: Map<u64, u64>
+    mut global_mutations: Vec<GlobalMutation>
+    mut active_snapshot_watermark: u64
+    mut ns_globals: Map<str, Vec<u64>>
+    mut ns_globals_indexed: u64
+    mut loaded_namespaces: Set<str>
+    mut loaded_namespaces_indexed: u64
+    mut js_globals_index: Map<str, u64>
+    mut js_globals_indexed: u64
+    mut dirty_meta_globals: Vec<u64>
+    mut coord_scratch: WorkerScratch
+) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, u64, u64, u64, u64, u64) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
     p.analyzer.program = move program
     p.analyzer.globals_store = move store
     p.analyzer.globals = globals
@@ -420,6 +519,7 @@ priv fn drain_one_pending_located(
     js_globals_index = std.mem.replace(mut p.analyzer.js_globals_index, Map.new())
     js_globals_indexed = p.analyzer.js_globals_indexed
     dirty_meta_globals = std.mem.replace(mut p.analyzer.dirty_meta_globals, [])
+    ws_reclaim_preserving_gen_forms(mut coord_scratch, mut p.analyzer)
     drain_res?
     an_refresh_reader_macros(mut p.analyzer)
     let drained_range = ExprRange { start: bodies_start, end: p.analyzer.program.exprs.len() }
@@ -438,9 +538,9 @@ priv fn drain_one_pending_located(
         w_start
     )
     if locate_warnings {
-        locate_single_source_warnings(.Some(p.fname), p.source, mut all_warnings, w_start)
+        locate_single_source_warnings(.Some(p.fname), p.analyzer.source, mut all_warnings, w_start)
     }
-    (move p.analyzer.program, move p.analyzer.globals_store, p.analyzer.globals, move p.analyzer.core_bindings, move p.analyzer.macro_host)
+    (move p.analyzer.program, move p.analyzer.globals_store, p.analyzer.globals, move p.analyzer.core_bindings, move p.analyzer.macro_host, p.analyzer.macro_calls, p.analyzer.macro_nodes, p.analyzer.drained_macro_free, p.analyzer.drained_macro_free_ns, p.analyzer.drained_executed)
 }
 
 priv fn drain_one_pending(
@@ -904,7 +1004,24 @@ pub struct NamespaceAnalysis {
     global_meta_flags: Vec<u8>
     declared_arglists: Map<u64, str>
     dirty_meta_globals: Vec<u64>
+    mutated_base_globals: Vec<u64>
+    force_base_compact: bool
     macro_calls_by_ns: Map<u64, u64>
+    peak_macro_nodes: u64
+    deferred_registered: u64
+    deferred_analyzed: u64
+    deferred_prepared: u64
+    deferred_executed: u64
+    deferred_macro_free: u64
+    deferred_macro_free_ns: u64
+    queued_ir_cur_bytes: u64
+    queued_ir_cur_units: u64
+    queued_ir_peak_bytes: u64
+    queued_ir_peak_units: u64
+    queued_ir_unit_bytes: Vec<u64>
+    queued_ir_pending_bytes: Vec<u64>
+    queued_ir_pending_units: Vec<u64>
+    coord_scratch: WorkerScratch
 }
 
 pub fn NamespaceAnalysis.new(
@@ -940,8 +1057,115 @@ pub fn NamespaceAnalysis.new(
         global_meta_flags: [],
         declared_arglists: Map.new(),
         dirty_meta_globals: [],
-        macro_calls_by_ns: Map.new()
+        mutated_base_globals: [],
+        force_base_compact: false,
+        macro_calls_by_ns: Map.new(),
+        peak_macro_nodes: 0,
+        deferred_registered: 0,
+        deferred_analyzed: 0,
+        deferred_prepared: 0,
+        deferred_executed: 0,
+        deferred_macro_free: 0,
+        deferred_macro_free_ns: 0,
+        queued_ir_cur_bytes: 0,
+        queued_ir_cur_units: 0,
+        queued_ir_peak_bytes: 0,
+        queued_ir_peak_units: 0,
+        queued_ir_unit_bytes: [],
+        queued_ir_pending_bytes: [],
+        queued_ir_pending_units: [],
+        coord_scratch: WorkerScratch.new()
     }
+}
+
+pub fn NamespaceAnalysis.note_macro_nodes(mut na: NamespaceAnalysis, nodes: u64) {
+    if nodes > na.peak_macro_nodes {
+        na.peak_macro_nodes = nodes
+    }
+}
+
+pub fn NamespaceAnalysis.peak_macro_nodes(na: NamespaceAnalysis) -> u64 {
+    na.peak_macro_nodes
+}
+
+pub fn NamespaceAnalysis.record_deferred_stats(
+    mut na: NamespaceAnalysis,
+    registered: u64,
+    analyzed: u64,
+    prepared: u64,
+    executed: u64,
+    macro_free: u64,
+    macro_free_ns: u64
+) {
+    na.deferred_registered += registered
+    na.deferred_analyzed += analyzed
+    na.deferred_prepared += prepared
+    na.deferred_executed += executed
+    na.deferred_macro_free += macro_free
+    na.deferred_macro_free_ns += macro_free_ns
+}
+
+pub fn NamespaceAnalysis.deferred_unit_counts(na: NamespaceAnalysis) -> light_cljs.compile_stats.DeferredUnitCounts {
+    let u = light_cljs.compile_stats.DeferredUnitCounts.zero()
+    u.registered = na.deferred_registered
+    u.analyzed = na.deferred_analyzed
+    u.prepared = na.deferred_prepared
+    u.executed = na.deferred_executed
+    u.macro_free = na.deferred_macro_free
+    u.macro_free_time_ns = na.deferred_macro_free_ns
+    u
+}
+
+pub fn NamespaceAnalysis.queued_ir_peak(na: NamespaceAnalysis) -> light_cljs.compile_stats.QueuedIrPeak {
+    light_cljs.compile_stats.QueuedIrPeak { bytes: na.queued_ir_peak_bytes, units: na.queued_ir_peak_units }
+}
+
+pub fn NamespaceAnalysis.queued_ir_add(mut na: NamespaceAnalysis, bytes: u64, units: u64) {
+    if bytes == 0 && units == 0 { return }
+    na.queued_ir_cur_bytes += bytes
+    na.queued_ir_cur_units += units
+    if na.queued_ir_cur_bytes > na.queued_ir_peak_bytes {
+        na.queued_ir_peak_bytes = na.queued_ir_cur_bytes
+    }
+    if na.queued_ir_cur_units > na.queued_ir_peak_units {
+        na.queued_ir_peak_units = na.queued_ir_cur_units
+    }
+}
+
+pub fn NamespaceAnalysis.queued_ir_sub(mut na: NamespaceAnalysis, bytes: u64, units: u64) {
+    if bytes <= na.queued_ir_cur_bytes { na.queued_ir_cur_bytes -= bytes } else { na.queued_ir_cur_bytes = 0 }
+    if units <= na.queued_ir_cur_units { na.queued_ir_cur_units -= units } else { na.queued_ir_cur_units = 0 }
+}
+
+pub fn NamespaceAnalysis.note_pending_queued_ir(mut na: NamespaceAnalysis, pending_idx: u64, bytes: u64, units: u64) {
+    while na.queued_ir_pending_bytes.len() <= pending_idx {
+        na.queued_ir_pending_bytes.push(0)
+        na.queued_ir_pending_units.push(0)
+    }
+    na.queued_ir_pending_bytes[pending_idx] += bytes
+    na.queued_ir_pending_units[pending_idx] += units
+    na.queued_ir_add(bytes, units)
+}
+
+pub fn NamespaceAnalysis.release_pending_queued_ir(mut na: NamespaceAnalysis, pending_idx: u64) {
+    if pending_idx >= na.queued_ir_pending_bytes.len() { return }
+    let b = na.queued_ir_pending_bytes[pending_idx]
+    let u = na.queued_ir_pending_units[pending_idx]
+    na.queued_ir_pending_bytes[pending_idx] = 0
+    na.queued_ir_pending_units[pending_idx] = 0
+    na.queued_ir_sub(b, u)
+}
+
+priv fn estimate_deferred_unit_bytes(u: DeferredUnit) -> u64 {
+    u.form.nodes.len() * 64 + u.form.arena.entries.len() * 32
+}
+
+priv fn estimate_pending_deferred_bytes(a: Analyzer) -> u64 {
+    let total: u64 = 0
+    for i in 0..a.deferred.len() {
+        total += estimate_deferred_unit_bytes(a.deferred[i])
+    }
+    total
 }
 
 pub fn NamespaceAnalysis.add_macro_calls(mut na: NamespaceAnalysis, source_index: u64, delta: u64) {
@@ -979,6 +1203,7 @@ priv fn na_sync_global_meta_flags(mut na: NamespaceAnalysis) {
         for di in 0..dirty.len() {
             let gi = dirty[di]
             if gi < glen {
+                na.mutated_base_globals.push(gi)
                 let (bits, al_opt) = compute_meta_flags_in(na.program, 0, 0, na.program.globals[gi].metadata)
                 na.global_meta_flags[gi] = bits
                 if al_opt is .Some(als) {
@@ -1005,6 +1230,20 @@ pub fn NamespaceAnalysis.capture_engine_snapshot_io(
     na.macro_host.sync_definitions_delta_io(na.program)?
     let cursor = na.macro_host.delta_len()
     light_cljs.compilation_session.EngineSnapshot.from_macro_host_delta(
+        mut na.macro_host,
+        na.macro_version,
+        cursor,
+        0,
+        0
+    )
+}
+
+pub fn NamespaceAnalysis.capture_engine_snapshot_light_io(
+    mut na: NamespaceAnalysis
+) -> Result<light_cljs.compilation_session.EngineSnapshot, str> needs { light_cljs.build_services.ResourceIo } {
+    na.macro_host.sync_definitions_delta_io(na.program)?
+    let cursor = na.macro_host.delta_len()
+    light_cljs.compilation_session.EngineSnapshot.from_macro_host_delta_light(
         mut na.macro_host,
         na.macro_version,
         cursor,
@@ -1111,9 +1350,92 @@ pub fn NamespaceAnalysis.has_global_in_namespace_since(na: NamespaceAnalysis, si
     false
 }
 
+priv fn any_pending_macro_relevant(na: NamespaceAnalysis) -> bool {
+    if na.pending_head >= na.pending.len() { return false }
+    if na.macro_host.uses_classify() { return true }
+    for pi in na.pending_head..na.pending.len() {
+        if na.pending[pi] is .Some(pn) {
+            if pn.analyzer.two_file_active || pn.analyzer.compile_half || na.macro_host.is_macro_dep_ns(pn.analyzer.ns) {
+                return true
+            }
+            for ui in 0..pn.analyzer.deferred.len() {
+                let u = pn.analyzer.deferred[ui]
+                if u.is_macro || u.compile_half { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn NamespaceAnalysis.has_pending_macro_relevant(na: NamespaceAnalysis) -> bool {
+    any_pending_macro_relevant(na)
+}
+
+priv fn form_has_defmacro(
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    node: light_cljs.parser.NodeId
+) -> bool {
+    if node.index >= syntax.nodes.len() { return false }
+    match syntax.nodes[node.index].kind {
+        .Metadata { target, .. } => form_has_defmacro(source, syntax, target)
+        .Collection { kind: .List, children } => {
+            if children.is_empty() { return false }
+            let head = children[0]
+            while syntax.nodes[head.index].kind is .Metadata { target, .. } {
+                head = target
+            }
+            if syntax.nodes[head.index].kind is .Symbol {
+                let hsp = syntax.nodes[head.index].span
+                if hsp.end <= source.len() {
+                    let htxt: view str = source[hsp.start..hsp.end]
+                    let unq: view str = if htxt.starts_with("cljs.core/") {
+                        htxt[10..htxt.len()]
+                    } else if htxt.starts_with("clojure.core/") {
+                        htxt[13..htxt.len()]
+                    } else {
+                        htxt
+                    }
+                    if unq == "defmacro" { return true }
+                    if unq == "do" {
+                        for ci in 1..children.len() {
+                            if form_has_defmacro(source, syntax, children[ci]) { return true }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        .Conditional { branches, .. } => {
+            if syntax.nodes[branches.index].kind is .Collection { children, .. } {
+                let pc = children.len() / 2
+                for pi in 0..pc {
+                    if form_has_defmacro(source, syntax, children[pi * 2 + 1]) { return true }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn tree_has_defmacro(source: str, syntax: light_cljs.parser.SyntaxTree) -> bool {
+    for ri in 0..syntax.roots.len() {
+        if form_has_defmacro(source, syntax, syntax.roots[ri]) { return true }
+    }
+    false
+}
+
 pub fn NamespaceAnalysis.needs_macro_drain(na: NamespaceAnalysis, inp: NamespaceInput) -> bool {
     if na.pending_head >= na.pending.len() { return false }
-    inp_needs_macro_drain(inp, na.macro_host.macros)
+    if any_pending_macro_relevant(na) {
+        return inp_needs_macro_drain(inp, na.macro_host.macros)
+    }
+    if inp.drain_before { return true }
+    if inp.compile_half is .Some(cljc) {
+        if tree_has_defmacro(cljc.source, cljc.syntax) { return true }
+    }
+    tree_has_defmacro(inp.source, inp.syntax)
 }
 
 pub fn NamespaceAnalysis.tree_needs_macro_drain(
@@ -1132,6 +1454,30 @@ pub fn NamespaceAnalysis.tree_needs_macro_drain(
         }
     }
     tree_needs_macro_drain(name, aliases, refers, source, syntax, na.macro_host.macros)
+}
+
+pub fn NamespaceAnalysis.tree_needs_macro_drain_raw(
+    na: NamespaceAnalysis
+    name: str
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    ch_has: bool
+    ch_source: str
+    ch_syntax: light_cljs.parser.SyntaxTree
+    aliases: [AliasPair]
+    refers: [ReferEntry]
+) -> bool {
+    if na.pending_head >= na.pending.len() { return false }
+    if any_pending_macro_relevant(na) {
+        if ch_has {
+            if tree_needs_macro_drain(name, aliases, refers, ch_source, ch_syntax, na.macro_host.macros) {
+                return true
+            }
+        }
+        return tree_needs_macro_drain(name, aliases, refers, source, syntax, na.macro_host.macros)
+    }
+    if ch_has && tree_has_defmacro(ch_source, ch_syntax) { return true }
+    tree_has_defmacro(source, syntax)
 }
 
 pub fn NamespaceAnalysis.has_any_global_key_since(na: NamespaceAnalysis, since: u64, keys: [(str, str)]) -> bool {
@@ -1170,9 +1516,48 @@ pub fn NamespaceAnalysis.analyze_one_io(
     inp: NamespaceInput,
     is_entry_result: bool
 ) -> Vec<LazySiteRef> needs { light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
+    let ch_c: Option<CompileHalfInput> = match inp.compile_half {
+        .Some(c) => .Some(CompileHalfInput {
+            path: c.path.clone()
+            source: c.source.clone()
+            syntax: light_cljs.parser.SyntaxTree {
+                nodes: clone_nodes(c.syntax.nodes)
+                roots: clone_node_ids(c.syntax.roots)
+            }
+        })
+        .None => .None
+    }
+    let aliases_c: Vec<AliasPair> = Vec.with_capacity(inp.aliases.len())
+    for ai in 0..inp.aliases.len() {
+        aliases_c.push(AliasPair { alias: inp.aliases[ai].alias.clone(), target: inp.aliases[ai].target.clone() })
+    }
+    let reqs_c: Vec<str> = Vec.with_capacity(inp.r#requires.len())
+    for ri in 0..inp.r#requires.len() { reqs_c.push(inp.r#requires[ri].clone()) }
+    let owned_inp = NamespaceInput {
+        name: inp.name.clone()
+        source: inp.source.clone()
+        syntax: light_cljs.parser.SyntaxTree {
+            nodes: clone_nodes(inp.syntax.nodes)
+            roots: clone_node_ids(inp.syntax.roots)
+        }
+        aliases: move aliases_c
+        r#requires: move reqs_c
+        source_index: inp.source_index
+        resolution: inp.resolution.duplicate()
+        compile_half: move ch_c
+        drain_before: inp.drain_before
+    }
+    na.analyze_one_owned_io(move owned_inp, is_entry_result)?
+}
+
+pub fn NamespaceAnalysis.analyze_one_owned_io(
+    mut na: NamespaceAnalysis,
+    move inp: NamespaceInput,
+    is_entry_result: bool
+) -> Vec<LazySiteRef> needs { light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
     na.macro_host.set_analyzing_site(inp.source_index, inp.name, inp.resolution.source_name)
     let first_lazy = na.program.lazy_targets.len()
-    if na.pending_merges() > 0 && inp_needs_macro_drain(inp, na.macro_host.macros) {
+    if na.needs_macro_drain(inp) {
         while na.drain_front()? is .Some(_) {}
     }
     let combined_disc = match inp.compile_half {
@@ -1257,7 +1642,7 @@ pub fn NamespaceAnalysis.analyze_one_io(
         macros: na.macro_host.source_macro_names(inp.name)
     })
 
-    let rt_prepared = compiler_syntax(inp.source, inp.syntax)
+    let rt_prepared = compiler_syntax_owned(inp.source, move inp.syntax)
     if inp.resolution.reader_conditionals {
         let sel_tree = light_cljs.parser.SyntaxTree {
             nodes: move rt_prepared.nodes,
@@ -1293,11 +1678,10 @@ pub fn NamespaceAnalysis.analyze_one_io(
     let fname = inp.resolution.source_name.clone() ?? inp.name.clone()
     let err_out: Option<LocatedAnalysisError> = .None
     let reg_before = na.macro_host.registration_version
-    let mc_before = na.macro_host.macro_call_count
 
     let a_opt: Option<Analyzer> = match inp.compile_half {
         .Some(cljc) => {
-            let cljc_prep = compiler_syntax(cljc.source, cljc.syntax)
+            let cljc_prep = compiler_syntax_owned(cljc.source, move cljc.syntax)
             let cljc_sel = light_cljs.parser.SyntaxTree {
                 nodes: move cljc_prep.nodes,
                 roots: move cljc_prep.roots
@@ -1511,8 +1895,13 @@ pub fn NamespaceAnalysis.analyze_one_io(
     na.globals = a.globals
     na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     na.macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
-    if na.macro_host.macro_call_count > mc_before {
-        na.add_macro_calls(inp.source_index, na.macro_host.macro_call_count - mc_before)
+    if a.macro_calls > 0 {
+        na.add_macro_calls(inp.source_index, a.macro_calls)
+        a.macro_calls = 0
+    }
+    if a.macro_nodes > 0 {
+        na.peak_macro_nodes += a.macro_nodes
+        a.macro_nodes = 0
     }
     if na.macro_host.registration_version != reg_before {
         na.macro_host.refresh_macro_dep_ns(na.program)
@@ -1528,12 +1917,19 @@ pub fn NamespaceAnalysis.analyze_one_io(
     na.js_globals_index = std.mem.replace(mut a.js_globals_index, Map.new())
     na.js_globals_indexed = a.js_globals_indexed
     na.dirty_meta_globals = std.mem.replace(mut a.dirty_meta_globals, [])
+    let du_count = a.deferred.len()
+    let du_bytes = estimate_pending_deferred_bytes(a)
+    let pidx = na.pending.len()
+    na.deferred_registered += du_count
+    an_release_top_level_scratch(mut a)
     na.pending.push(.Some(PendingNs {
         analyzer: move a,
         range,
-        fname: move fname,
-        source: inp.source.clone()
+        fname: move fname
     }))
+    if du_count > 0 {
+        na.note_pending_queued_ir(pidx, du_bytes, du_count)
+    }
     lazy_refs_since(na.program, first_lazy)
 }
 
@@ -1558,10 +1954,11 @@ pub fn NamespaceAnalysis.drain_front_io(
         return .None
     }
     let reg_before = na.macro_host.registration_version
-    let mc_before = na.macro_host.macro_call_count
+    let pn_idx = na.pending_head - 1
     let pn_src_idx = pn.analyzer.source_index
     let pn_ns = pn.analyzer.ns.clone()
     let pn_had_ch = pn.analyzer.compile_half || pn.analyzer.two_file_active
+    let pn_unit_count = pn.analyzer.deferred.len()
     let had_macro_unit = for ui in 0..pn.analyzer.deferred.len() {
         if pn.analyzer.deferred[ui].is_macro || pn.analyzer.deferred[ui].compile_half {
             break true
@@ -1571,36 +1968,59 @@ pub fn NamespaceAnalysis.drain_front_io(
     let store_in = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
     let cb_in = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     let mh_in = std.mem.replace(mut na.macro_host, light_cljs.macro_host.MacroHost.new())
-    let (p2, s2, g2, c2, m2) = provide { ResolutionBase.Empty } {
-        drain_one_pending_located(
-            move pn,
-            move prog_in,
-            move store_in,
-            na.globals,
-            move cb_in,
-            move mh_in,
-            mut na.arities,
-            mut na.warnings,
-            false,
-            mut na.record_field_counts,
-            mut na.global_mutations,
-            mut na.active_snapshot_watermark,
-            mut na.ns_globals,
-            mut na.ns_globals_indexed,
-            mut na.loaded_namespaces,
-            mut na.loaded_namespaces_indexed,
-            mut na.js_globals_index,
-            mut na.js_globals_indexed,
-            mut na.dirty_meta_globals
-        )?
-    }
+    let pn_mc_before = pn.analyzer.macro_calls
+    let pn_mn_before = pn.analyzer.macro_nodes
+    let pn_mf_before = pn.analyzer.drained_macro_free
+    let pn_mf_ns_before = pn.analyzer.drained_macro_free_ns
+    let pn_ex_before = pn.analyzer.drained_executed
+    ws_install_preserving_gen_forms(mut na.coord_scratch, mut pn.analyzer)
+    let pn_ref = drain_one_pending_located_tracked(
+        move pn,
+        move prog_in,
+        move store_in,
+        na.globals,
+        move cb_in,
+        move mh_in,
+        mut na.arities,
+        mut na.warnings,
+        false,
+        mut na.record_field_counts,
+        mut na.global_mutations,
+        mut na.active_snapshot_watermark,
+        mut na.ns_globals,
+        mut na.ns_globals_indexed,
+        mut na.loaded_namespaces,
+        mut na.loaded_namespaces_indexed,
+        mut na.js_globals_index,
+        mut na.js_globals_indexed,
+        mut na.dirty_meta_globals,
+        mut na.coord_scratch
+    )
+    na.release_pending_queued_ir(pn_idx)
+    let (p2, s2, g2, c2, m2, mc_after, mn_after, mf_after, mf_ns_after, ex_after) = pn_ref?
     na.program = move p2
     na.store = move s2
     na.globals = g2
     na.core_bindings = move c2
     na.macro_host = move m2
-    if na.macro_host.macro_call_count > mc_before {
-        na.add_macro_calls(pn_src_idx, na.macro_host.macro_call_count - mc_before)
+    if mc_after > pn_mc_before {
+        na.add_macro_calls(pn_src_idx, mc_after - pn_mc_before)
+    }
+    if mn_after > pn_mn_before {
+        na.peak_macro_nodes += mn_after - pn_mn_before
+    }
+    if pn_unit_count > 0 {
+        na.deferred_analyzed += pn_unit_count
+        na.deferred_prepared += pn_unit_count
+        if mf_after > pn_mf_before {
+            na.deferred_macro_free += mf_after - pn_mf_before
+        }
+        if mf_ns_after > pn_mf_ns_before {
+            na.deferred_macro_free_ns += mf_ns_after - pn_mf_ns_before
+        }
+        if ex_after > pn_ex_before {
+            na.deferred_executed += ex_after - pn_ex_before
+        }
     }
     if na.pending_head >= na.pending.len() {
         na.global_mutations.clear()
@@ -1791,6 +2211,7 @@ pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
     collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
     na.roots.push(outcome.root)
     na.ns_requires.push(move outcome.reqs)
+    na.force_base_compact = true
     if !saved_macros.is_empty() {
         na.macro_host.refresh_macro_dep_ns(na.program)
         na.macro_version += 1
@@ -1846,6 +2267,7 @@ pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
     collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
     na.roots.push(outcome.root)
     na.ns_requires.push(move outcome.reqs)
+    na.force_base_compact = true
     if !saved_macros.is_empty() {
         na.macro_host.refresh_macro_dep_ns(na.program)
         na.macro_version += 1
@@ -1874,6 +2296,7 @@ pub fn NamespaceAnalysis.install_cached_namespace(
     index_deftypes_range(na.program, exprs_before, mut na.record_field_counts)
     na.roots.push(outcome.root)
     na.ns_requires.push(move outcome.reqs)
+    na.force_base_compact = true
     .Ok(outcome.warnings_added)
 }
 
@@ -1898,6 +2321,7 @@ pub fn NamespaceAnalysis.install_cached_namespace_ir_only(
     index_deftypes_range(na.program, exprs_before, mut na.record_field_counts)
     na.roots.push(outcome.root)
     na.ns_requires.push(move outcome.reqs)
+    na.force_base_compact = true
     .Ok(outcome.warnings_added)
 }
 
@@ -1906,6 +2330,7 @@ pub fn NamespaceAnalysis.finish(
     eager_end: u64,
     evaluate: bool
 ) -> AnalyzeResult fails { LocatedAnalysisError } {
+    na.coord_scratch = WorkerScratch.new()
     let ns_index: Map<str, u64> = Map.new()
     for i in 0..na.program.namespaces.len() {
         ns_index.insert(na.program.namespaces[i].clone(), i)
@@ -2154,11 +2579,11 @@ pub fn analyze_namespaces(
         js_globals_indexed = a.js_globals_indexed
         let fname = inp.resolution.source_name.clone() ?? inp.name.clone()
         // Push pending namespace and drain once past `DRAIN_LAG` (matching `src/analyzer.rs:4894`).
+        an_release_top_level_scratch(mut a)
         pending.push(.Some(PendingNs {
             analyzer: move a,
             range,
-            fname: move fname,
-            source: inp.source.clone()
+            fname: move fname
         }))
         while pending.len() - pending_head > DRAIN_LAG {
             let slot = std.mem.replace(mut pending[pending_head], .None)

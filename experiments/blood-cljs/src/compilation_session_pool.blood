@@ -130,6 +130,43 @@ pub fn EngineSnapshot.from_macro_host_delta(
     })
 }
 
+pub fn EngineSnapshot.from_macro_host_delta_light(
+    mut mh: light_cljs.macro_host.MacroHost
+    macro_version: u64
+    prefix_cursor: u64
+    prefix_bundles: u64
+    prefix_env_bundles: u64
+) -> Result<EngineSnapshot, str> {
+    mh.compile_delta_gsp()
+    let delta_ops = mh.clone_delta_log()
+    let known_macros = mh.clone_known_macros()
+    let uses_classify = mh.uses_classify()
+    let has_macro_redef = mh.has_macro_redef()
+    let macro_dep_ns = mh.clone_macro_dep_ns()
+    let build_ctx = mh.clone_build_ctx()
+    let data_readers = mh.data_reader_entries()
+    let default_data_reader = mh.default_data_reader_unit()
+    .Ok(EngineSnapshot {
+        bbps_image: []
+        vm_snap: .None
+        macro_version
+        known_macros: move known_macros
+        config_entries: []
+        resource_files: []
+        uses_classify
+        macro_dep_ns: move macro_dep_ns
+        prefix_cursor
+        prefix_bundles
+        prefix_env_bundles
+        delta_ops: move delta_ops
+        use_delta_mode: true
+        has_macro_redef
+        build_ctx: move build_ctx
+        data_readers: move data_readers
+        default_data_reader: move default_data_reader
+    })
+}
+
 @derive(Copy, Eq, Show)
 pub struct EngineWorkerCapabilities {
     pub bbps_fork_available: bool
@@ -190,16 +227,20 @@ pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: Eng
 }
 
 pub fn EngineWorkerSlot.fork_from_snapshot_io(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool needs { light_cljs.build_services.ResourceIo } {
+    slot.fork_from_snapshot_with_base_io(snap, [])
+}
+
+pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSlot, snap: EngineSnapshot, base_bbps: [u8]) -> bool needs { light_cljs.build_services.ResourceIo } {
     if !slot.capabilities.bbps_fork_available {
         return false
     }
     if snap.use_delta_mode {
-        if snap.bbps_image.is_empty() {
-            return false
-        }
         let need_boot = slot.host.is_none()
             || !slot.delta_mode
             || (slot.applied_deltas > snap.delta_ops.len() && (snap.uses_classify || snap.has_macro_redef))
+        if need_boot && snap.bbps_image.is_empty() && base_bbps.is_empty() {
+            return false
+        }
         if !need_boot && slot.applied_deltas >= snap.delta_ops.len() {
             if std.mem.replace(mut slot.host, .None) is .Some(h_cur) {
                 h_cur.set_build_ctx(snap.build_ctx.clone_ctx())
@@ -213,7 +254,8 @@ pub fn EngineWorkerSlot.fork_from_snapshot_io(mut slot: EngineWorkerSlot, snap: 
             return true
         }
         if need_boot {
-            let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(snap.bbps_image) else {
+            let img: [u8] = if !snap.bbps_image.is_empty() { snap.bbps_image } else { base_bbps }
+            let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(img) else {
                 return false
             }
             host0.set_record_deltas(false)
@@ -337,6 +379,7 @@ pub fn EngineWorkerSlot.retire_tracked(
 pub linear enum PoolWorkItem {
     TopLevel(light_cljs.parallel_top_level.TopLevelWorkItem)
     DeferredUnit(light_cljs.analyzer.DeferredUnitJob)
+    DeferredUnitBatch(light_cljs.analyzer.DeferredUnitBatchJob)
 }
 
 pub fn PoolWorkItem.top_level(move tl: light_cljs.parallel_top_level.TopLevelWorkItem) -> PoolWorkItem {
@@ -347,16 +390,60 @@ pub fn PoolWorkItem.deferred_unit(move du: light_cljs.analyzer.DeferredUnitJob) 
     .DeferredUnit(move du)
 }
 
+pub fn PoolWorkItem.deferred_unit_batch(move batch: light_cljs.analyzer.DeferredUnitBatchJob) -> PoolWorkItem {
+    .DeferredUnitBatch(move batch)
+}
+
 pub fn PoolWorkItem.release(move item: PoolWorkItem) {
     match item {
         .TopLevel(tl) => tl.release()
         .DeferredUnit(du) => du.release()
+        .DeferredUnitBatch(b) => b.release()
     }
 }
 
 pub enum PoolOutcome {
     TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg)
     DeferredUnit(light_cljs.analyzer.DeferredUnitResult)
+    DeferredUnitBatch(light_cljs.analyzer.DeferredUnitBatchResult)
+}
+
+priv fn batch_bail_result(move batch: light_cljs.analyzer.DeferredUnitBatchJob, startup_ns: u64, inits: u64) -> light_cljs.analyzer.DeferredUnitBatchResult {
+    let pidx = batch.pending_index
+    let res: Vec<light_cljs.analyzer.DeferredUnitResult> = Vec.with_capacity(batch.items.len())
+    for item in mut batch.items {
+        let form = std.Box.take(mut item.form)
+        res.push(light_cljs.analyzer.DeferredUnitResult {
+            pending_index: pidx
+            unit_index: item.unit_index
+            publication: .None
+            orig_form: .Some(std.Box.new(move form))
+        })
+    }
+    batch.release()
+    light_cljs.analyzer.DeferredUnitBatchResult {
+        pending_index: pidx
+        results: move res
+        elapsed_ns: 0
+        macro_free_ns: 0
+        macro_free_count: 0
+        engine_less_count: 0
+        isolate_startup_ns: startup_ns
+        isolate_inits: inits
+        poisoned: false
+    }
+}
+
+priv fn try_fork_with_shared_bbps_io(
+    esnap: light_cljs.parallel_top_level.EngineSnapOpt
+    mut eng_slot: EngineWorkerSlot
+    base_bbps: std.sync.Shared<Vec<u8>>
+) -> bool needs { light_cljs.build_services.ResourceIo } {
+    let ok = false
+    std.sync.Shared.with(base_bbps) { img =>
+        ok = esnap.try_fork_slot_with_base_io(mut eng_slot, img.view_of())
+    }
+    ok
 }
 
 priv fn split_once_slash(s: str) -> Option<(str, str)> {
@@ -483,9 +570,55 @@ pub fn run_pool_worker_io(
     work_ch: std.sync.Channel<PoolWorkItem>
     done_ch: std.sync.Channel<PoolOutcome>
 ) needs { light_cljs.build_services.ResourceIo } {
-    let live = std.sync.Shared.new(light_cljs.compile_stats.AtomicLiveCounters.new())
-    run_pool_worker_io_tracked(slot_id, caps, work_ch, done_ch, live.share())
-    std.sync.Shared.release(move live)
+    let cb = light_cljs.compiler_reader.CoreBindings.new()
+    let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
+    loop {
+        let item = work_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        match item {
+            .TopLevel(tl_item) => {
+                if tl_item.needs_engine {
+                    if !caps.bbps_fork_available || !tl_item.engine_snap.try_fork_slot_io(mut eng_slot) {
+                        let src_idx = tl_item.source_index
+                        tl_item.release()
+                        let _ = done_ch.send(.TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg {
+                            source_index: src_idx
+                            outcome: .NeedsEngine
+                        }))
+                        continue
+                    }
+                    let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                        let src_idx = tl_item.source_index
+                        tl_item.release()
+                        let _ = done_ch.send(.TopLevel(light_cljs.parallel_top_level.TopLevelResultMsg {
+                            source_index: src_idx
+                            outcome: .NeedsEngine
+                        }))
+                        continue
+                    }
+                    let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io(move tl_item, move cb, move mh)
+                    cb = move cb2
+                    if poison { eng_slot.retire() } else { eng_slot.host = .Some(move mh_back) }
+                    let _ = done_ch.send(.TopLevel(move msg))
+                } else {
+                    let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work(move tl_item, move cb)
+                    cb = move cb2
+                    let _ = done_ch.send(.TopLevel(move msg))
+                }
+            }
+            .DeferredUnit(du_job) => {
+                let (dres, cb2) = light_cljs.analyzer.analyze_deferred_unit_job(move du_job, move cb)
+                cb = move cb2
+                let _ = done_ch.send(.DeferredUnit(move dres))
+            }
+            .DeferredUnitBatch(batch) => {
+                let ws = light_cljs.analyzer.WorkerScratch.new()
+                let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(move batch, move cb, .None, mut ws)
+                cb = move cb2
+                let _ = done_ch.send(.DeferredUnitBatch(move bres))
+            }
+        }
+    }
+    eng_slot.retire()
 }
 
 pub fn run_pool_worker_io_tracked(
@@ -495,8 +628,20 @@ pub fn run_pool_worker_io_tracked(
     done_ch: std.sync.Channel<PoolOutcome>
     move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
 ) needs { light_cljs.build_services.ResourceIo } {
+    run_pool_worker_io_tracked_with_base(slot_id, caps, work_ch, done_ch, move live, std.sync.Shared.new([]))
+}
+
+pub fn run_pool_worker_io_tracked_with_base(
+    slot_id: u64
+    caps: EngineWorkerCapabilities
+    work_ch: std.sync.Channel<PoolWorkItem>
+    done_ch: std.sync.Channel<PoolOutcome>
+    move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
+    move base_bbps: std.sync.Shared<Vec<u8>>
+) needs { light_cljs.build_services.ResourceIo } {
     let cb = light_cljs.compiler_reader.CoreBindings.new()
     let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
+    let ws = light_cljs.analyzer.WorkerScratch.new()
     loop {
         let item = work_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
         match item {
@@ -516,7 +661,7 @@ pub fn run_pool_worker_io_tracked(
                             || (eng_slot.macro_version == tl_item.snap_macro_version && eng_slot.prefix_cursor == tl_item.eng_cursor))
                     if !ready {
                         let had_host = eng_slot.host.is_some()
-                        let forked = tl_item.engine_snap.try_fork_slot_io(mut eng_slot)
+                        let forked = try_fork_with_shared_bbps_io(tl_item.engine_snap, mut eng_slot, base_bbps)
                         if !forked {
                             if had_host && eng_slot.host.is_none() {
                                 std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
@@ -542,8 +687,8 @@ pub fn run_pool_worker_io_tracked(
                         }))
                         continue
                     }
-                    let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io(
-                        move tl_item, move cb, move mh
+                    let (msg, cb2, mh_back, poison) = light_cljs.parallel_top_level.execute_engine_top_level_work_io_with_scratch(
+                        move tl_item, move cb, move mh, mut ws
                     )
                     cb = move cb2
                     if poison {
@@ -554,7 +699,7 @@ pub fn run_pool_worker_io_tracked(
                     }
                     let _ = done_ch.send(.TopLevel(move msg))
                 } else {
-                    let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work(move tl_item, move cb)
+                    let (msg, cb2) = light_cljs.parallel_top_level.execute_plain_top_level_work_with_scratch(move tl_item, move cb, mut ws)
                     cb = move cb2
                     let _ = done_ch.send(.TopLevel(move msg))
                 }
@@ -569,6 +714,7 @@ pub fn run_pool_worker_io_tracked(
                             pending_index: pidx
                             unit_index: uidx
                             publication: .None
+                            orig_form: .None
                         }))
                         continue
                     }
@@ -577,7 +723,7 @@ pub fn run_pool_worker_io_tracked(
                             || (eng_slot.macro_version == du_job.snap_macro_version && eng_slot.prefix_cursor == du_job.eng_cursor))
                     if !ready {
                         let had_host = eng_slot.host.is_some()
-                        let forked = du_job.engine_snap.try_fork_slot_io(mut eng_slot)
+                        let forked = try_fork_with_shared_bbps_io(du_job.engine_snap, mut eng_slot, base_bbps)
                         if !forked {
                             if had_host && eng_slot.host.is_none() {
                                 std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
@@ -589,6 +735,7 @@ pub fn run_pool_worker_io_tracked(
                                 pending_index: pidx
                                 unit_index: uidx
                                 publication: .None
+                                orig_form: .None
                             }))
                             continue
                         }
@@ -604,6 +751,7 @@ pub fn run_pool_worker_io_tracked(
                             pending_index: pidx
                             unit_index: uidx
                             publication: .None
+                            orig_form: .None
                         }))
                         continue
                     }
@@ -624,8 +772,62 @@ pub fn run_pool_worker_io_tracked(
                     let _ = done_ch.send(.DeferredUnit(move dres))
                 }
             }
+            .DeferredUnitBatch(batch) => {
+                if batch.needs_engine {
+                    if !caps.bbps_fork_available {
+                        let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, 0, 0)))
+                        continue
+                    }
+                    let startup_ns: u64 = 0
+                    let inits: u64 = 0
+                    let ready = eng_slot.can_run_engine()
+                        && ((eng_slot.delta_mode && !eng_slot.uses_classify && !eng_slot.has_macro_redef && eng_slot.applied_deltas >= batch.eng_cursor)
+                            || (eng_slot.macro_version == batch.snap_macro_version && eng_slot.prefix_cursor == batch.eng_cursor))
+                    if !ready {
+                        let had_host = eng_slot.host.is_some()
+                        let ts0 = std.perf.now_ns()
+                        let forked = try_fork_with_shared_bbps_io(batch.engine_snap, mut eng_slot, base_bbps)
+                        if !forked {
+                            if had_host && eng_slot.host.is_none() {
+                                std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                            }
+                            let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, 0, 0)))
+                            continue
+                        }
+                        if !had_host && eng_slot.host.is_some() {
+                            startup_ns = std.perf.now_ns() - ts0
+                            inits = 1
+                            std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+                        }
+                    }
+                    let .Some(mh) = std.mem.replace(mut eng_slot.host, .None) else {
+                        let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, startup_ns, inits)))
+                        continue
+                    }
+                    let (bres, cb2, mh_opt_back, poison) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
+                        move batch, move cb, .Some(move mh), mut ws
+                    )
+                    cb = move cb2
+                    bres.isolate_startup_ns = startup_ns
+                    bres.isolate_inits = inits
+                    if poison {
+                        std.sync.Shared.with(live) { c => c.sub_engines(1); c.sub_handles(5) }
+                        eng_slot.retire()
+                    } else if mh_opt_back is .Some(mh_back) {
+                        eng_slot.host = .Some(move mh_back)
+                    }
+                    let _ = done_ch.send(.DeferredUnitBatch(move bres))
+                } else {
+                    let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
+                        move batch, move cb, .None, mut ws
+                    )
+                    cb = move cb2
+                    let _ = done_ch.send(.DeferredUnitBatch(move bres))
+                }
+            }
         }
     }
     eng_slot.retire_tracked(live)
+    std.sync.Shared.release(move base_bbps)
     std.sync.Shared.release(move live)
 }
