@@ -222,6 +222,83 @@ pub struct MacroHost {
     base_bbps_cache: Option<Vec<u8>>
     resource_files: Map<str, str>
     resources_oid: u32
+    mh_oid: u32
+    core_oid: u32
+    core_current_ns_pi: u64
+    saved_ns_pi: u64
+    dirty_triggers_oid: u32
+    pending_ns_se_pi: u64
+    needed_def_pi: u64
+    reader_mode_pi: u64
+    env_base_pi: u64
+    ids_oid: u32
+    literals_oid: u32
+    interned_kw_oid: u32
+    proto_kw_oid: u32
+    proto_sym_oid: u32
+    proto_list_oid: u32
+    proto_empty_list_oid: u32
+    proto_vec_oid: u32
+    proto_arr_map_oid: u32
+    proto_hash_map_oid: u32
+    proto_hash_set_oid: u32
+    proto_cons_oid: u32
+    proto_idx_seq_oid: u32
+    proto_lazy_seq_oid: u32
+    proto_chunked_cons_oid: u32
+    proto_chunked_seq_oid: u32
+    empty_list_val: bbp.vm.value.Value
+    empty_map_val: bbp.vm.value.Value
+    str_list_val: bbp.vm.value.Value
+    str_cons_val: bbp.vm.value.Value
+    str_indexed_val: bbp.vm.value.Value
+    kw_locals: bbp.vm.value.Value
+    kw_ns: bbp.vm.value.Value
+    kw_ctx: bbp.vm.value.Value
+    kw_file: bbp.vm.value.Value
+    kw_line: bbp.vm.value.Value
+    kw_col: bbp.vm.value.Value
+    kw_rctx: bbp.vm.value.Value
+    kw_name: bbp.vm.value.Value
+    kw_expr: bbp.vm.value.Value
+    kw_stmt: bbp.vm.value.Value
+    kw_ret: bbp.vm.value.Value
+    fn_keyword: bbp.vm.value.Value
+    fn_vector_from_array: bbp.vm.value.Value
+    fn_map_from_array: bbp.vm.value.Value
+    fn_set_from_array: bbp.vm.value.Value
+    fn_with_meta: bbp.vm.value.Value
+    fn_re_pattern: bbp.vm.value.Value
+    fn_js_object: bbp.vm.value.Value
+    fn_core_name: bbp.vm.value.Value
+    fn_create_ns: bbp.vm.value.Value
+    fn_core_get: bbp.vm.value.Value
+    fn_core_seq: bbp.vm.value.Value
+    fn_inspect: bbp.vm.value.Value
+    fn_to_desc: bbp.vm.value.Value
+    fn_from_desc: bbp.vm.value.Value
+    fn_retry_dirty: bbp.vm.value.Value
+    fn_run_ns_se: bbp.vm.value.Value
+    shape_kw: u32
+    mask_kw: u64
+    shape_sym: u32
+    mask_sym: u64
+    shape_list: u32
+    mask_list: u64
+    shape_list_meta: u32
+    mask_list_meta: u64
+    shape_cons: u32
+    mask_cons: u64
+    shape_idx_seq: u32
+    mask_idx_seq: u64
+    shape_empty_list_meta: u32
+    mask_empty_list_meta: u64
+    shape_vec: u32
+    mask_vec: u64
+    shape_arr_map: u32
+    mask_arr_map: u64
+    shape_arr_map_meta: u32
+    mask_arr_map_meta: u64
     pub registration_version: u64
     pub macro_call_count: u64
     pub jit_cache: bbp.vm.jit_method_rt.MethodCache
@@ -351,6 +428,83 @@ pub fn MacroHost.new() -> MacroHost {
         base_bbps_cache: .None
         resource_files: Map.new()
         resources_oid: 0
+        mh_oid: 0
+        core_oid: 0
+        core_current_ns_pi: std.u64.MAX
+        saved_ns_pi: std.u64.MAX
+        dirty_triggers_oid: 0
+        pending_ns_se_pi: std.u64.MAX
+        needed_def_pi: std.u64.MAX
+        reader_mode_pi: std.u64.MAX
+        env_base_pi: std.u64.MAX
+        ids_oid: 0
+        literals_oid: 0
+        interned_kw_oid: 0
+        proto_kw_oid: 0
+        proto_sym_oid: 0
+        proto_list_oid: 0
+        proto_empty_list_oid: 0
+        proto_vec_oid: 0
+        proto_arr_map_oid: 0
+        proto_hash_map_oid: 0
+        proto_hash_set_oid: 0
+        proto_cons_oid: 0
+        proto_idx_seq_oid: 0
+        proto_lazy_seq_oid: 0
+        proto_chunked_cons_oid: 0
+        proto_chunked_seq_oid: 0
+        empty_list_val: bbp.vm.value.js_undefined()
+        empty_map_val: bbp.vm.value.js_undefined()
+        str_list_val: bbp.vm.value.js_undefined()
+        str_cons_val: bbp.vm.value.js_undefined()
+        str_indexed_val: bbp.vm.value.js_undefined()
+        kw_locals: bbp.vm.value.js_undefined()
+        kw_ns: bbp.vm.value.js_undefined()
+        kw_ctx: bbp.vm.value.js_undefined()
+        kw_file: bbp.vm.value.js_undefined()
+        kw_line: bbp.vm.value.js_undefined()
+        kw_col: bbp.vm.value.js_undefined()
+        kw_rctx: bbp.vm.value.js_undefined()
+        kw_name: bbp.vm.value.js_undefined()
+        kw_expr: bbp.vm.value.js_undefined()
+        kw_stmt: bbp.vm.value.js_undefined()
+        kw_ret: bbp.vm.value.js_undefined()
+        fn_keyword: bbp.vm.value.js_undefined()
+        fn_vector_from_array: bbp.vm.value.js_undefined()
+        fn_map_from_array: bbp.vm.value.js_undefined()
+        fn_set_from_array: bbp.vm.value.js_undefined()
+        fn_with_meta: bbp.vm.value.js_undefined()
+        fn_re_pattern: bbp.vm.value.js_undefined()
+        fn_js_object: bbp.vm.value.js_undefined()
+        fn_core_name: bbp.vm.value.js_undefined()
+        fn_create_ns: bbp.vm.value.js_undefined()
+        fn_core_get: bbp.vm.value.js_undefined()
+        fn_core_seq: bbp.vm.value.js_undefined()
+        fn_inspect: bbp.vm.value.js_undefined()
+        fn_to_desc: bbp.vm.value.js_undefined()
+        fn_from_desc: bbp.vm.value.js_undefined()
+        fn_retry_dirty: bbp.vm.value.js_undefined()
+        fn_run_ns_se: bbp.vm.value.js_undefined()
+        shape_kw: 0
+        mask_kw: 0
+        shape_sym: 0
+        mask_sym: 0
+        shape_list: 0
+        mask_list: 0
+        shape_list_meta: 0
+        mask_list_meta: 0
+        shape_cons: 0
+        mask_cons: 0
+        shape_idx_seq: 0
+        mask_idx_seq: 0
+        shape_empty_list_meta: 0
+        mask_empty_list_meta: 0
+        shape_vec: 0
+        mask_vec: 0
+        shape_arr_map: 0
+        mask_arr_map: 0
+        shape_arr_map_meta: 0
+        mask_arr_map_meta: 0
         registration_version: 0
         macro_call_count: 0
         jit_cache: bbp.vm.jit_method_rt.MethodCache.new()
@@ -436,11 +590,260 @@ pub fn MacroHost.value_roots(mut mh: MacroHost) -> u64 {
     mh.js_map_len(mh.vm.heap.get_prop(mh.mh_val, "ids"))
 }
 
+@overflow(wrap)
+priv fn cljs_key_bit31(key: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let bs: [u8] = key
+    for b in bs {
+        h = (h ^ b.to_u64()) * 1099511628211
+    }
+    let one: u32 = 1
+    (one << (h % 31).to_u32()).to_u64()
+}
+
+priv fn build_cell_mask(shape_id: u32, keys: [str]) -> u64 {
+    let bits: u64 = 0x80000000 | (shape_id.to_u64() << 32)
+    for k in keys {
+        bits = bits | cljs_key_bit31(k)
+    }
+    bits
+}
+
+priv fn MacroHost.init_native_shapes(mut mh: MacroHost) {
+    if mh.shape_kw != 0 && mh.shape_idx_seq != 0 && mh.vm.heap.next_shape_id >= mh.shape_idx_seq {
+        return
+    }
+    mh.shape_kw = mh.vm.heap.alloc_shape_id()
+    mh.mask_kw = build_cell_mask(mh.shape_kw, ["ns$$LKEY", "name$$LKEY", "fqn$$LKEY", "hash$$LKEY"])
+    mh.shape_sym = mh.vm.heap.alloc_shape_id()
+    mh.mask_sym = build_cell_mask(mh.shape_sym, ["ns$$LKEY", "name$$LKEY", "str$$LKEY", "hash$$LKEY", "meta$$LKEY"])
+    mh.shape_list = mh.vm.heap.alloc_shape_id()
+    mh.mask_list = build_cell_mask(mh.shape_list, ["cell$$LKEY", "first$$LKEY", "rest$$LKEY", "count$$LKEY"])
+    mh.shape_list_meta = mh.vm.heap.alloc_shape_id()
+    mh.mask_list_meta = build_cell_mask(mh.shape_list_meta, ["cell$$LKEY", "first$$LKEY", "rest$$LKEY", "count$$LKEY", "meta$$LKEY"])
+    mh.shape_empty_list_meta = mh.vm.heap.alloc_shape_id()
+    mh.mask_empty_list_meta = build_cell_mask(mh.shape_empty_list_meta, ["cell$$LKEY", "count$$LKEY", "hash$$LKEY", "meta$$LKEY"])
+    mh.shape_vec = mh.vm.heap.alloc_shape_id()
+    mh.mask_vec = build_cell_mask(mh.shape_vec, ["meta$$LKEY", "cnt$$LKEY", "shift$$LKEY", "root$$LKEY", "tail$$LKEY", "hash$$LKEY"])
+    mh.shape_arr_map = mh.vm.heap.alloc_shape_id()
+    mh.mask_arr_map = build_cell_mask(mh.shape_arr_map, ["cnt$$LKEY", "arr$$LKEY"])
+    mh.shape_arr_map_meta = mh.vm.heap.alloc_shape_id()
+    mh.mask_arr_map_meta = build_cell_mask(mh.shape_arr_map_meta, ["cnt$$LKEY", "arr$$LKEY", "meta$$LKEY"])
+    mh.shape_cons = mh.vm.heap.alloc_shape_id()
+    mh.mask_cons = build_cell_mask(mh.shape_cons, ["cell$$LKEY", "first$$LKEY", "rest$$LKEY"])
+    mh.shape_idx_seq = mh.vm.heap.alloc_shape_id()
+    mh.mask_idx_seq = build_cell_mask(mh.shape_idx_seq, ["arr$$LKEY", "i$$LKEY", "indexed$$LKEY", "view$$LKEY"])
+}
+
+priv fn register_cljs_op(mut h: bbp.vm.eval_core.VmHeap, fn_val: bbp.vm.value.Value, op: u8) {
+    if !bbp.vm.value.is_object(fn_val) { return }
+    let oid = bbp.vm.value.id(fn_val).to_u64()
+    if oid >= h.objs.len() || !(h.objs[oid].kind is .Closure) { return }
+    let fid = h.objs[oid].func_id.to_u64()
+    let need = fid + 1
+    if need > h.cljs_intrin.fid_to_op.len() {
+        h.cljs_intrin.fid_to_op.reserve(need - h.cljs_intrin.fid_to_op.len())
+        while h.cljs_intrin.fid_to_op.len() < need {
+            h.cljs_intrin.fid_to_op.push(0)
+        }
+    }
+    h.cljs_intrin.fid_to_op[fid] = op
+}
+
+priv fn register_proto_op(mut h: bbp.vm.eval_core.VmHeap, proto_oid: u32, key: str, op: u8) {
+    if proto_oid == 0 { return }
+    if get_own_data_prop(h, proto_oid.to_u64(), key) is .Some(fv) {
+        register_cljs_op(mut h, fv, op)
+    }
+}
+
+priv fn register_proto_chain_op(mut h: bbp.vm.eval_core.VmHeap, proto_oid: u32, key: str, op: u8) {
+    if proto_oid == 0 { return }
+    let fv = h.get_prop(bbp.vm.value.object(proto_oid.to_i64()), key)
+    register_cljs_op(mut h, fv, op)
+}
+
+priv fn MacroHost.install_cljs_intrinsics(mut mh: MacroHost, core_v: bbp.vm.value.Value) {
+    if mh.proto_kw_oid == 0 || mh.proto_sym_oid == 0 || mh.proto_list_oid == 0
+        || mh.proto_empty_list_oid == 0 || mh.proto_cons_oid == 0 || mh.proto_vec_oid == 0
+        || mh.proto_arr_map_oid == 0 || mh.proto_hash_map_oid == 0 || mh.proto_hash_set_oid == 0
+        || mh.proto_idx_seq_oid == 0 || mh.proto_lazy_seq_oid == 0
+        || mh.core_oid == 0 || !bbp.vm.value.is_object(mh.empty_list_val) {
+        mh.vm.heap.cljs_intrin.enabled = false
+        return
+    }
+    mh.str_cons_val = mh.vm.heap.intern_str("cons")
+    mh.str_indexed_val = mh.vm.heap.intern_str("indexed")
+    let str_bitmap = mh.vm.heap.intern_str("bitmap")
+    let str_array = mh.vm.heap.intern_str("array")
+    let str_array_map = mh.vm.heap.intern_str("array-map")
+    let str_hash_map = mh.vm.heap.intern_str("hash-map")
+    mh.vm.heap.cljs_intrin.fid_to_op.clear()
+    let c = core_v
+    let atom_ctor = mh.vm.heap.get_prop(c, "Atom")
+    let proto_atom_oid = obj_oid_or_zero(mh.vm.heap.get_prop(atom_ctor, "prototype"))
+    let proto_kw_base = mh.vm.heap.objs[mh.proto_kw_oid.to_u64()].proto ?? 0
+    let proto_map_base = mh.vm.heap.objs[mh.proto_arr_map_oid.to_u64()].proto ?? 0
+    let proto_set_base = mh.vm.heap.objs[mh.proto_hash_set_oid.to_u64()].proto ?? 0
+    let proto_vec_base = mh.vm.heap.objs[mh.proto_vec_oid.to_u64()].proto ?? 0
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "hash"), bbp.vm.eval_core.CLJS_OP_HASH)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "equal"), bbp.vm.eval_core.CLJS_OP_EQUAL)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "first"), bbp.vm.eval_core.CLJS_OP_FIRST)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "next"), bbp.vm.eval_core.CLJS_OP_NEXT)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "rest"), bbp.vm.eval_core.CLJS_OP_REST)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "seq"), bbp.vm.eval_core.CLJS_OP_SEQ)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "cons"), bbp.vm.eval_core.CLJS_OP_CONS)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "count"), bbp.vm.eval_core.CLJS_OP_COUNT)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "nth"), bbp.vm.eval_core.CLJS_OP_NTH)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "get"), bbp.vm.eval_core.CLJS_OP_GET)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "conj"), bbp.vm.eval_core.CLJS_OP_CONJ)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "str"), bbp.vm.eval_core.CLJS_OP_STR)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isKeyword"), bbp.vm.eval_core.CLJS_OP_IS_KW)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isSymbol"), bbp.vm.eval_core.CLJS_OP_IS_SYM)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isVector"), bbp.vm.eval_core.CLJS_OP_IS_VEC)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isMap"), bbp.vm.eval_core.CLJS_OP_IS_MAP)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isList"), bbp.vm.eval_core.CLJS_OP_IS_LIST)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isSet"), bbp.vm.eval_core.CLJS_OP_IS_SET)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isSeq"), bbp.vm.eval_core.CLJS_OP_IS_SEQ)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isNil"), bbp.vm.eval_core.CLJS_OP_IS_NIL)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isSome"), bbp.vm.eval_core.CLJS_OP_IS_SOME)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isString"), bbp.vm.eval_core.CLJS_OP_IS_STR)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isNumber"), bbp.vm.eval_core.CLJS_OP_IS_NUM)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isBoolean"), bbp.vm.eval_core.CLJS_OP_IS_BOOL)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isFn"), bbp.vm.eval_core.CLJS_OP_IS_FN)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "contains"), bbp.vm.eval_core.CLJS_OP_CONTAINS)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "assoc"), bbp.vm.eval_core.CLJS_OP_ASSOC)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "dissoc"), bbp.vm.eval_core.CLJS_OP_DISSOC)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "deref"), bbp.vm.eval_core.CLJS_OP_DEREF)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "reset"), bbp.vm.eval_core.CLJS_OP_RESET)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "swap"), bbp.vm.eval_core.CLJS_OP_SWAP)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "meta"), bbp.vm.eval_core.CLJS_OP_META)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(c, "isReduced"), bbp.vm.eval_core.CLJS_OP_IS_REDUCED)
+    register_cljs_op(mut mh.vm.heap, mh.fn_keyword, bbp.vm.eval_core.CLJS_OP_KEYWORD_INTERN)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(mh.rt_val, "symbol"), bbp.vm.eval_core.CLJS_OP_SYMBOL_NEW)
+    register_cljs_op(mut mh.vm.heap, mh.fn_vector_from_array, bbp.vm.eval_core.CLJS_OP_VEC_FROM_ARR)
+    register_cljs_op(mut mh.vm.heap, mh.fn_map_from_array, bbp.vm.eval_core.CLJS_OP_ARR_MAP_FROM_ARR)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(mh.rt_val, "arrayMapFromArray"), bbp.vm.eval_core.CLJS_OP_ARR_MAP_FROM_ARR)
+    register_cljs_op(mut mh.vm.heap, mh.vm.heap.get_prop(mh.rt_val, "listFromArray"), bbp.vm.eval_core.CLJS_OP_LIST_FROM_ARR)
+    register_proto_op(mut mh.vm.heap, mh.proto_kw_oid, "cljs$$core$$IHash$$_hash$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_HASH)
+    register_proto_op(mut mh.vm.heap, mh.proto_kw_oid, "cljs$$core$$IEquiv$$_equiv$$arity$$2$$LKEY", bbp.vm.eval_core.CLJS_OP_EQUAL)
+    register_proto_chain_op(mut mh.vm.heap, mh.proto_kw_oid, "call", bbp.vm.eval_core.CLJS_OP_KW_CALL)
+    register_proto_op(mut mh.vm.heap, mh.proto_sym_oid, "cljs$$core$$IHash$$_hash$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_HASH)
+    register_proto_op(mut mh.vm.heap, mh.proto_sym_oid, "cljs$$core$$IEquiv$$_equiv$$arity$$2$$LKEY", bbp.vm.eval_core.CLJS_OP_EQUAL)
+    register_proto_op(mut mh.vm.heap, mh.proto_vec_oid, "cljs$$core$$ICounted$$_count$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_COUNT)
+    register_proto_op(mut mh.vm.heap, mh.proto_vec_oid, "cljs$$core$$IIndexed$$_nth$$arity$$2$$LKEY", bbp.vm.eval_core.CLJS_OP_NTH)
+    register_proto_op(mut mh.vm.heap, mh.proto_vec_oid, "cljs$$core$$IIndexed$$_nth$$arity$$3$$LKEY", bbp.vm.eval_core.CLJS_OP_NTH)
+    register_proto_op(mut mh.vm.heap, mh.proto_vec_oid, "cljs$$core$$ICollection$$_conj$$arity$$2$$LKEY", bbp.vm.eval_core.CLJS_OP_CONJ)
+    register_proto_chain_op(mut mh.vm.heap, mh.proto_vec_oid, "call", bbp.vm.eval_core.CLJS_OP_VEC_CALL)
+    register_proto_op(mut mh.vm.heap, mh.proto_list_oid, "cljs$$core$$ICounted$$_count$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_COUNT)
+    register_proto_op(mut mh.vm.heap, mh.proto_list_oid, "cljs$$core$$ICollection$$_conj$$arity$$2$$LKEY", bbp.vm.eval_core.CLJS_OP_CONJ)
+    register_proto_op(mut mh.vm.heap, mh.proto_arr_map_oid, "cljs$$core$$ICounted$$_count$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_COUNT)
+    register_proto_op(mut mh.vm.heap, mh.proto_arr_map_oid, "cljs$$core$$ILookup$$_lookup$$arity$$2$$LKEY", bbp.vm.eval_core.CLJS_OP_GET)
+    register_proto_op(mut mh.vm.heap, mh.proto_arr_map_oid, "cljs$$core$$ILookup$$_lookup$$arity$$3$$LKEY", bbp.vm.eval_core.CLJS_OP_GET)
+    register_proto_op(mut mh.vm.heap, mh.proto_arr_map_oid, "cljs$$core$$IAssociative$$_assoc$$arity$$3$$LKEY", bbp.vm.eval_core.CLJS_OP_ASSOC)
+    register_proto_op(mut mh.vm.heap, mh.proto_arr_map_oid, "cljs$$core$$IMap$$_dissoc$$arity$$2$$LKEY", bbp.vm.eval_core.CLJS_OP_DISSOC)
+    register_proto_chain_op(mut mh.vm.heap, mh.proto_arr_map_oid, "call", bbp.vm.eval_core.CLJS_OP_MAP_CALL)
+    register_proto_op(mut mh.vm.heap, mh.proto_hash_map_oid, "cljs$$core$$ICounted$$_count$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_COUNT)
+    register_proto_op(mut mh.vm.heap, mh.proto_hash_map_oid, "cljs$$core$$ILookup$$_lookup$$arity$$2$$LKEY", bbp.vm.eval_core.CLJS_OP_GET)
+    register_proto_op(mut mh.vm.heap, mh.proto_hash_map_oid, "cljs$$core$$ILookup$$_lookup$$arity$$3$$LKEY", bbp.vm.eval_core.CLJS_OP_GET)
+    register_proto_op(mut mh.vm.heap, mh.proto_hash_map_oid, "cljs$$core$$IAssociative$$_assoc$$arity$$3$$LKEY", bbp.vm.eval_core.CLJS_OP_ASSOC)
+    register_proto_chain_op(mut mh.vm.heap, mh.proto_hash_map_oid, "call", bbp.vm.eval_core.CLJS_OP_MAP_CALL)
+    register_proto_chain_op(mut mh.vm.heap, mh.proto_hash_set_oid, "call", bbp.vm.eval_core.CLJS_OP_SET_CALL)
+    register_proto_op(mut mh.vm.heap, proto_atom_oid, "cljs$$core$$IDeref$$_deref$$arity$$1$$LKEY", bbp.vm.eval_core.CLJS_OP_DEREF)
+    mh.vm.heap.cljs_intrin.proto_kw = mh.proto_kw_oid
+    mh.vm.heap.cljs_intrin.proto_sym = mh.proto_sym_oid
+    mh.vm.heap.cljs_intrin.proto_list = mh.proto_list_oid
+    mh.vm.heap.cljs_intrin.proto_empty_list = mh.proto_empty_list_oid
+    mh.vm.heap.cljs_intrin.proto_cons = mh.proto_cons_oid
+    mh.vm.heap.cljs_intrin.proto_vec = mh.proto_vec_oid
+    mh.vm.heap.cljs_intrin.proto_arr_map = mh.proto_arr_map_oid
+    mh.vm.heap.cljs_intrin.proto_hash_map = mh.proto_hash_map_oid
+    mh.vm.heap.cljs_intrin.proto_hash_set = mh.proto_hash_set_oid
+    mh.vm.heap.cljs_intrin.proto_idx_seq = mh.proto_idx_seq_oid
+    mh.vm.heap.cljs_intrin.proto_lazy_seq = mh.proto_lazy_seq_oid
+    mh.vm.heap.cljs_intrin.proto_kw_base = proto_kw_base
+    mh.vm.heap.cljs_intrin.proto_map_base = proto_map_base
+    mh.vm.heap.cljs_intrin.proto_set_base = proto_set_base
+    mh.vm.heap.cljs_intrin.proto_vec_base = proto_vec_base
+    mh.vm.heap.cljs_intrin.proto_atom = proto_atom_oid
+    mh.vm.heap.cljs_intrin.interned_kw_oid = mh.interned_kw_oid
+    mh.vm.heap.cljs_intrin.empty_list_val = mh.empty_list_val
+    mh.vm.heap.cljs_intrin.str_list_val = mh.str_list_val
+    mh.vm.heap.cljs_intrin.str_cons_val = mh.str_cons_val
+    mh.vm.heap.cljs_intrin.str_indexed_val = mh.str_indexed_val
+    mh.vm.heap.cljs_intrin.str_bitmap_val = str_bitmap
+    mh.vm.heap.cljs_intrin.str_array_val = str_array
+    mh.vm.heap.cljs_intrin.str_array_map_val = str_array_map
+    mh.vm.heap.cljs_intrin.str_hash_map_val = str_hash_map
+    mh.vm.heap.cljs_intrin.shape_kw = mh.shape_kw
+    mh.vm.heap.cljs_intrin.mask_kw = mh.mask_kw
+    mh.vm.heap.cljs_intrin.shape_sym = mh.shape_sym
+    mh.vm.heap.cljs_intrin.mask_sym = mh.mask_sym
+    mh.vm.heap.cljs_intrin.shape_list = mh.shape_list
+    mh.vm.heap.cljs_intrin.mask_list = mh.mask_list
+    mh.vm.heap.cljs_intrin.shape_cons = mh.shape_cons
+    mh.vm.heap.cljs_intrin.mask_cons = mh.mask_cons
+    mh.vm.heap.cljs_intrin.shape_vec = mh.shape_vec
+    mh.vm.heap.cljs_intrin.mask_vec = mh.mask_vec
+    mh.vm.heap.cljs_intrin.shape_idx_seq = mh.shape_idx_seq
+    mh.vm.heap.cljs_intrin.mask_idx_seq = mh.mask_idx_seq
+    mh.vm.heap.cljs_intrin.shape_arr_map = mh.shape_arr_map
+    mh.vm.heap.cljs_intrin.mask_arr_map = mh.mask_arr_map
+    let sh_hm = mh.vm.heap.alloc_shape_id()
+    mh.vm.heap.cljs_intrin.shape_hash_map = sh_hm
+    mh.vm.heap.cljs_intrin.mask_hash_map = build_cell_mask(sh_hm, ["cnt$$LKEY", "root$$LKEY", "nil$$LKEY", "lit$$LKEY"])
+    let sh_hn = mh.vm.heap.alloc_shape_id()
+    mh.vm.heap.cljs_intrin.shape_hash_node = sh_hn
+    mh.vm.heap.cljs_intrin.mask_hash_node = build_cell_mask(sh_hn, ["kind", "slots", "edit", "capacity", "count"])
+    let sh_he = mh.vm.heap.alloc_shape_id()
+    mh.vm.heap.cljs_intrin.shape_hash_entry = sh_he
+    mh.vm.heap.cljs_intrin.mask_hash_entry = build_cell_mask(sh_he, ["key", "value", "hash"])
+    let sh_hs = mh.vm.heap.alloc_shape_id()
+    mh.vm.heap.cljs_intrin.shape_hash_set = sh_hs
+    mh.vm.heap.cljs_intrin.mask_hash_set = build_cell_mask(sh_hs, ["entries$$LKEY", "skind$$LKEY"])
+    mh.vm.heap.cljs_intrin.enabled = true
+}
+
+priv fn obj_oid_or_zero(v: bbp.vm.value.Value) -> u32 {
+    if bbp.vm.value.is_object(v) { bbp.vm.value.id(v) } else { 0 }
+}
+
+priv fn discover_interned_kw_oid(mut h: bbp.vm.eval_core.VmHeap, fn_kw: bbp.vm.value.Value, kw_locals: bbp.vm.value.Value) -> u32 {
+    if !bbp.vm.value.is_object(fn_kw) || !bbp.vm.value.is_object(kw_locals) { return 0 }
+    let oid = bbp.vm.value.id(fn_kw).to_u64()
+    if oid >= h.objs.len() || !(h.objs[oid].kind is .Closure) { return 0 }
+    let cstart = h.objs[oid].captures_start
+    let clen = h.objs[oid].captures_len
+    for i in 0..clen {
+        if cstart + i >= h.captures.len() { break }
+        let cv = h.captures[cstart + i]
+        if !bbp.vm.value.is_object(cv) { continue }
+        let coid = bbp.vm.value.id(cv).to_u64()
+        if coid >= h.objs.len() { continue }
+        if h.objs[coid].kind is .Cell && h.objs[coid].cell_init {
+            cv = h.objs[coid].cell_val
+            if !bbp.vm.value.is_object(cv) { continue }
+            coid = bbp.vm.value.id(cv).to_u64()
+            if coid >= h.objs.len() { continue }
+        }
+        if h.objs[coid].kind is .JsMap {
+            let mid = h.objs[coid].func_id.to_u64()
+            if bbp.vm.eval_builtins.map_find_str_key(mut h, mid, "locals") is .Some(idx) {
+                if h.map_entries[mid][idx].1.word == kw_locals.word {
+                    return coid.to_u32()
+                }
+            }
+        }
+    }
+    0
+}
+
 priv fn MacroHost.rebind_handles(mut mh: MacroHost) {
     let rt = mh.vm.get_global("__lightRt")
     let mh_v = mh.vm.get_global("__lightMacroHost")
     mh.rt_val = rt
     mh.mh_val = mh_v
+    mh.mh_oid = obj_oid_or_zero(mh_v)
     mh.invoke_fn = mh.vm.heap.get_prop(mh_v, "invoke")
     mh.set_env_base_fn = mh.vm.heap.get_prop(mh_v, "setEnvBase")
     mh.invoke_fast_fn = mh.vm.heap.get_prop(mh_v, "invokeFast")
@@ -453,15 +856,103 @@ priv fn MacroHost.rebind_handles(mut mh: MacroHost) {
     mh.add_trigger_src_fn = mh.vm.heap.get_prop(mh_v, "addTriggerSrc")
     mh.add_ns_se_fn = mh.vm.heap.get_prop(mh_v, "addNsSideEffect")
     mh.sync_reader_ns_fn = mh.vm.heap.get_prop(mh_v, "syncReaderNs")
-    mh.macros_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "macros"))
-    let dr_v = mh.vm.heap.get_prop(mh_v, "dataReaders")
-    mh.data_readers_oid = if bbp.vm.value.is_object(dr_v) { bbp.vm.value.id(dr_v) } else { 0 }
-    mh.core_kinds_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "coreKinds"))
-    mh.prog_kinds_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "progKinds"))
-    mh.config_map_oid = bbp.vm.value.id(mh.vm.heap.get_prop(mh_v, "configMap"))
-    let rm_v = mh.vm.heap.get_prop(mh_v, "resources")
-    mh.resources_oid = if bbp.vm.value.is_object(rm_v) { bbp.vm.value.id(rm_v) } else { 0 }
+    mh.macros_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "macros"))
+    mh.data_readers_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "dataReaders"))
+    mh.core_kinds_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "coreKinds"))
+    mh.prog_kinds_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "progKinds"))
+    mh.config_map_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "configMap"))
+    mh.resources_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "resources"))
+    mh.ids_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "ids"))
+    mh.literals_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "literals"))
+    mh.dirty_triggers_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "dirtyTriggerKeys"))
+    mh.empty_list_val = mh.vm.heap.get_prop(mh_v, "emptyList")
+    mh.empty_map_val = mh.vm.heap.get_prop(mh_v, "emptyMap")
+    mh.str_list_val = if bbp.vm.value.is_object(mh.empty_list_val) {
+        mh.vm.heap.get_prop(mh.empty_list_val, "cell$$LKEY")
+    } else {
+        bbp.vm.value.js_undefined()
+    }
+    mh.proto_kw_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoKeyword"))
+    mh.proto_sym_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoSymbol"))
+    mh.proto_list_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoList"))
+    mh.proto_empty_list_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoEmptyList"))
+    mh.proto_vec_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoVector"))
+    mh.proto_arr_map_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoArrayMap"))
+    mh.proto_hash_map_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoHashMap"))
+    mh.proto_hash_set_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoHashSet"))
+    mh.proto_cons_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoCons"))
+    mh.proto_idx_seq_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoIndexedSeq"))
+    mh.proto_lazy_seq_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoLazySeq"))
+    mh.proto_chunked_cons_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoChunkedCons"))
+    mh.proto_chunked_seq_oid = obj_oid_or_zero(mh.vm.heap.get_prop(mh_v, "protoChunkedSeq"))
+    mh.kw_locals = mh.vm.heap.get_prop(mh_v, "kwLocals")
+    mh.kw_ns = mh.vm.heap.get_prop(mh_v, "kwNs")
+    mh.kw_ctx = mh.vm.heap.get_prop(mh_v, "kwCtx")
+    mh.kw_file = mh.vm.heap.get_prop(mh_v, "kwFile")
+    mh.kw_line = mh.vm.heap.get_prop(mh_v, "kwLine")
+    mh.kw_col = mh.vm.heap.get_prop(mh_v, "kwCol")
+    mh.kw_rctx = mh.vm.heap.get_prop(mh_v, "kwRctx")
+    mh.kw_name = mh.vm.heap.get_prop(mh_v, "kwName")
+    mh.kw_expr = mh.vm.heap.get_prop(mh_v, "kwExpr")
+    mh.kw_stmt = mh.vm.heap.get_prop(mh_v, "kwStmt")
+    mh.kw_ret = mh.vm.heap.get_prop(mh_v, "kwRet")
+    mh.fn_keyword = mh.vm.heap.get_prop(mh_v, "fnKeyword")
+    mh.fn_vector_from_array = mh.vm.heap.get_prop(mh_v, "fnVectorFromArray")
+    mh.fn_map_from_array = mh.vm.heap.get_prop(mh_v, "fnMapFromArray")
+    mh.fn_set_from_array = mh.vm.heap.get_prop(mh_v, "fnSetFromArray")
+    mh.fn_with_meta = mh.vm.heap.get_prop(mh_v, "fnWithMeta")
+    mh.fn_re_pattern = mh.vm.heap.get_prop(mh_v, "fnRePattern")
+    mh.fn_js_object = mh.vm.heap.get_prop(mh_v, "fnJsObject")
+    mh.fn_core_name = mh.vm.heap.get_prop(mh_v, "fnCoreName")
+    mh.fn_create_ns = mh.vm.heap.get_prop(mh_v, "fnCreateNs")
+    mh.fn_core_get = mh.vm.heap.get_prop(mh_v, "fnCoreGet")
+    mh.fn_core_seq = mh.vm.heap.get_prop(mh_v, "fnCoreSeq")
+    mh.fn_inspect = mh.vm.heap.get_prop(mh_v, "fnInspect")
+    mh.fn_to_desc = mh.vm.heap.get_prop(mh_v, "toDesc")
+    mh.fn_from_desc = mh.vm.heap.get_prop(mh_v, "fromDesc")
+    mh.fn_retry_dirty = mh.vm.heap.get_prop(mh_v, "retryDirtyTriggers")
+    mh.fn_run_ns_se = mh.vm.heap.get_prop(mh_v, "runNsSideEffects")
+    mh.interned_kw_oid = discover_interned_kw_oid(mut mh.vm.heap, mh.fn_keyword, mh.kw_locals)
+    let core_v = mh.vm.heap.get_prop(rt, "core")
+    mh.core_oid = obj_oid_or_zero(core_v)
+    mh.core_current_ns_pi = if mh.core_oid != 0 {
+        match mh.vm.heap.get_prop_own_idx(mh.core_oid.to_u64(), "currentNs") {
+            .Some(pi) => {
+                let p = mh.vm.heap.objs[mh.core_oid.to_u64()].props[pi]
+                if bbp.vm.value.is_hole(p.getter) && bbp.vm.value.is_hole(p.setter) { pi } else { std.u64.MAX }
+            }
+            .None => std.u64.MAX
+        }
+    } else {
+        std.u64.MAX
+    }
+    mh.saved_ns_pi = if mh.mh_oid != 0 { mh.vm.heap.get_prop_own_idx(mh.mh_oid.to_u64(), "savedNs") ?? std.u64.MAX } else { std.u64.MAX }
+    mh.pending_ns_se_pi = if mh.mh_oid != 0 { mh.vm.heap.get_prop_own_idx(mh.mh_oid.to_u64(), "pendingNsSeCount") ?? std.u64.MAX } else { std.u64.MAX }
+    mh.needed_def_pi = if mh.mh_oid != 0 { mh.vm.heap.get_prop_own_idx(mh.mh_oid.to_u64(), "neededDef") ?? std.u64.MAX } else { std.u64.MAX }
+    mh.reader_mode_pi = if mh.mh_oid != 0 { mh.vm.heap.get_prop_own_idx(mh.mh_oid.to_u64(), "readerMode") ?? std.u64.MAX } else { std.u64.MAX }
+    mh.env_base_pi = if mh.mh_oid != 0 { mh.vm.heap.get_prop_own_idx(mh.mh_oid.to_u64(), "envBase") ?? std.u64.MAX } else { std.u64.MAX }
+    mh.init_native_shapes()
+    mh.install_cljs_intrinsics(core_v)
     mh.handles_gc_gen = mh.vm.heap.gc_collections
+}
+
+priv fn MacroHost.native_bridge_ready(mh: MacroHost) -> bool {
+    mh.proto_kw_oid != 0
+        && mh.proto_sym_oid != 0
+        && mh.proto_list_oid != 0
+        && mh.proto_empty_list_oid != 0
+        && mh.proto_vec_oid != 0
+        && mh.proto_arr_map_oid != 0
+        && mh.core_oid != 0
+        && mh.core_current_ns_pi != std.u64.MAX
+        && mh.saved_ns_pi != std.u64.MAX
+        && mh.needed_def_pi != std.u64.MAX
+        && mh.env_base_pi != std.u64.MAX
+        && mh.ids_oid != 0
+        && mh.literals_oid != 0
+        && bbp.vm.value.is_object(mh.empty_list_val)
+        && bbp.vm.value.is_object(mh.empty_map_val)
+        && bbp.vm.value.is_string(mh.str_list_val)
 }
 
 priv fn MacroHost.ensure_handles(mut mh: MacroHost) {
@@ -2081,7 +2572,8 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
     bridge_b.push_str(r" = Object.create(null); ")
     bridge_b.push_str(r"const mh = { roots: ")
     bridge_b.push_str(light_cljs.emitter.APPLICATION_ROOTS)
-    bridge_b.push_str(r", nsSideEffects: Object.create(null), nsSideEffectsDone: Object.create(null), pendingNsSeCount: 0, triggers: Object.create(null), dirtyTriggerKeys: [], forcedKeys: Object.create(null), neededDef: null, macros: Object.create(null), dataReaders: Object.create(null), defaultDataReader: null, initDepth: 0, readerMode: false, configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), literals: new Map(), envBase: null, emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return') }; ")
+    bridge_b.push_str(r", nsSideEffects: Object.create(null), nsSideEffectsDone: Object.create(null), pendingNsSeCount: 0, triggers: Object.create(null), dirtyTriggerKeys: [], forcedKeys: Object.create(null), neededDef: null, macros: Object.create(null), dataReaders: Object.create(null), defaultDataReader: null, initDepth: 0, readerMode: false, configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), literals: new Map(), envBase: null, savedNs: null, emptyList: r.listFromArray([]), emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return'), fnKeyword: r.keyword, fnVectorFromArray: r.vectorFromArray, fnMapFromArray: r.mapFromArray, fnSetFromArray: r.setFromArray, fnWithMeta: r.core.withMeta, fnRePattern: r.core.rePattern, fnJsObject: r.jsObject, fnCoreName: r.core.name, fnCreateNs: r.core.createNs, fnCoreGet: r.core.get, fnInspect: r.inspect }; ")
+    bridge_b.push_str(r"mh.protoKeyword = Object.getPrototypeOf(mh.kwLocals); mh.protoSymbol = Object.getPrototypeOf(r.symbol(null, 'a')); mh.protoList = Object.getPrototypeOf(r.listFromArray([1])); mh.protoEmptyList = Object.getPrototypeOf(mh.emptyList); mh.protoVector = Object.getPrototypeOf(r.vectorFromArray([1])); mh.protoArrayMap = Object.getPrototypeOf(mh.emptyMap); mh.protoHashMap = Object.getPrototypeOf(r.mapFromArray([0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8])); mh.protoHashSet = Object.getPrototypeOf(r.setFromArray([1])); mh.protoCons = r.core.Cons.prototype; mh.protoIndexedSeq = r.core.IndexedSeq.prototype; mh.protoLazySeq = r.core.LazySeq.prototype; mh.protoChunkedCons = r.core.ChunkedCons.prototype; mh.protoChunkedSeq = Object.getPrototypeOf(r.core.seq(r.vectorFromArray(new Array(33)))); mh.fnCoreSeq = r.core.seq; ")
     bridge_b.push_str(r"mh.runSrc = function(s) { return (0, eval)('(' + s + ')')(globalThis.__lightRt); }; ")
     bridge_b.push_str(r"mh.retryDirtyTriggers = function() { if (mh.dirtyTriggerKeys.length === 0) return; const ks = mh.dirtyTriggerKeys.slice(); mh.dirtyTriggerKeys.length = 0; for (let i = 0; i < ks.length; i++) mh.runTriggers(ks[i]); }; ")
     bridge_b.push_str(r"mh.runNsSideEffects = function(ns) { if (!ns || mh.nsSideEffectsDone[ns]) return; const list = mh.nsSideEffects[ns]; if (!list || list.length === 0) return; mh.nsSideEffectsDone[ns] = true; mh.pendingNsSeCount--; for (let i = 0; i < list.length; i++) { const e = list[i]; if (e.done) continue; e.done = true; try { e.fn(); } catch (err) { if (mh.neededDef !== null) { e.done = false; if (mh.nsSideEffectsDone[ns] !== false) { mh.nsSideEffectsDone[ns] = false; mh.pendingNsSeCount++; } } throw err; } } }; ")
@@ -2240,16 +2732,16 @@ priv fn boot_base_macro_vm() -> Result<bbp.vm.eval_core.SessionVm, str> {
 }
 
 priv fn configure_macro_gc(mut vm: bbp.vm.eval_core.SessionVm) {
-    vm.heap.gc_min_objs = 524288
-    vm.heap.gc_min_units = 4194304
+    vm.heap.gc_min_objs = 1572864
+    vm.heap.gc_min_units = 12582912
     vm.heap.gc_min_buf_bytes = 67108864
     let want_objs = vm.heap.objs.len() * 2
     let want_strs = vm.heap.strings.len() * 2
     let want_ent = if want_objs > want_strs { want_objs } else { want_strs }
     let want_units = vm.heap.units.len() * 2
     let want_bufs = vm.heap.gc_buf_bytes * 2
-    vm.heap.gc_threshold = if want_ent > 524288 { want_ent } else { 524288 }
-    vm.heap.gc_units_threshold = if want_units > 4194304 { want_units } else { 4194304 }
+    vm.heap.gc_threshold = if want_ent > 1572864 { want_ent } else { 1572864 }
+    vm.heap.gc_units_threshold = if want_units > 12582912 { want_units } else { 12582912 }
     vm.heap.gc_buf_bytes_threshold = if want_bufs > 67108864 { want_bufs } else { 67108864 }
 }
 
@@ -2444,6 +2936,7 @@ pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapsho
     mh.emitted_unit_js.clear()
     mh.promoted_macro_ns.clear()
     mh.registration_version = 0
+    mh.shape_kw = 0
     mh.rebind_handles()
     if !mh.assertions_enabled {
         let _ = mh.vm.eval_script("if (globalThis.__lightRt && globalThis.__lightRt.core) globalThis.__lightRt.core.assertions = false; null;", MACRO_STEP_LIMIT)
@@ -2517,8 +3010,8 @@ priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.F
 
 pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v20", rt_src, "bridge-v20")
-    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v20", key))
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v22", rt_src, "bridge-v22")
+    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v22", key))
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             if !bytes.is_empty() {
@@ -2544,8 +3037,8 @@ pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs {
 
 pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v20", rt_src, "bridge-v20")
-    if bbp.vm.runtime_cache.load_cached_image("mh-v20", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v22", rt_src, "bridge-v22")
+    if bbp.vm.runtime_cache.load_cached_image("mh-v22", key) is .Some(bytes) {
         if MacroHost.from_bbps_bytes(bytes) is .Ok(mh) {
             return .Ok(move mh)
         }
@@ -2554,7 +3047,7 @@ pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, st
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
         let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v20", key, img)
+        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v22", key, img)
     }
     .Ok(finalize_macro_host(move vm))
 }
@@ -2800,6 +3293,1482 @@ priv fn push_arr(mut h: bbp.vm.eval_core.VmHeap, move elems: Vec<bbp.vm.value.Va
     let oid = h.alloc_obj(.Array, .Some(h.arr_proto))
     h.objs[oid.to_u64()].elems = move elems
     bbp.vm.value.object(oid.to_i64())
+}
+
+priv fn push_shaped_prop(mut h: bbp.vm.eval_core.VmHeap, oid: u64, move key: str, value: bbp.vm.value.Value, enumerable: bool) {
+    h.objs[oid].props.push(bbp.vm.eval_core.make_prop(
+        move key, -1, value,
+        bbp.vm.eval_core.PropAttrs { writable: true, enumerable, configurable: true }
+    ))
+}
+
+priv fn vm_str_eq_val(h: bbp.vm.eval_core.VmHeap, a: bbp.vm.value.Value, b: bbp.vm.value.Value) -> bool {
+    let sa = bbp.vm.value.sid(a).to_u64()
+    let sb = bbp.vm.value.sid(b).to_u64()
+    if sa == sb { return true }
+    if sa >= h.strings.len() || sb >= h.strings.len() { return false }
+    let ea = h.strings[sa]
+    let eb = h.strings[sb]
+    if ea.len != eb.len { return false }
+    for i in 0..ea.len {
+        if h.units[ea.start + i] != h.units[eb.start + i] { return false }
+    }
+    true
+}
+
+priv fn concat_ns_name_u16(mut h: bbp.vm.eval_core.VmHeap, ns_u: [u16], nm_u: [u16]) -> bbp.vm.value.Value {
+    let total = ns_u.len() + 1 + nm_u.len()
+    let start = h.units.len()
+    h.units.reserve(total)
+    for u in ns_u { h.units.push(u) }
+    h.units.push(47u16)
+    for u in nm_u { h.units.push(u) }
+    let sid = h.strings.len().to_i64()
+    h.strings.push(bbp.vm.eval_core.StrEntry { start, len: total })
+    bbp.vm.value.string_value(sid)
+}
+
+priv fn kw_intern_key(ns_opt: Option<Vec<u16>>, nm_u: [u16]) -> str {
+    match ns_opt {
+        .None => {
+            let nm_s = light_cljs.compiler_data.utf16_to_utf8_lossy(nm_u)
+            if !nm_u.is_empty() && nm_u[0] == 47u16 {
+                "/$nm_s"
+            } else {
+                move nm_s
+            }
+        }
+        .Some(ns_u) => {
+            let ns_s = light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u)
+            let nm_s = light_cljs.compiler_data.utf16_to_utf8_lossy(nm_u)
+            "/${ns_u.len()}/${ns_s}${nm_s}"
+        }
+    }
+}
+
+priv fn MacroHost.alloc_kw_native(mut mh: MacroHost, ns_opt: Option<Vec<u16>>, nm_u: [u16]) -> Result<bbp.vm.value.Value, str> {
+    if mh.interned_kw_oid != 0 {
+        let key_s = kw_intern_key(ns_opt, nm_u)
+        let mid = mh.vm.heap.objs[mh.interned_kw_oid.to_u64()].func_id.to_u64()
+        if bbp.vm.eval_builtins.map_find_str_key(mut mh.vm.heap, mid, key_s) is .Some(idx) {
+            return .Ok(mh.vm.heap.map_entries[mid][idx].1)
+        }
+        let nm_v = mh.vm.heap.intern_u16(nm_u)
+        let ns_v = match ns_opt {
+            .Some(ns_u) => mh.vm.heap.intern_u16(ns_u)
+            .None => bbp.vm.value.js_null()
+        }
+        let fqn_v = match ns_opt {
+            .Some(ns_u) => concat_ns_name_u16(mut mh.vm.heap, ns_u, nm_u)
+            .None => nm_v
+        }
+        let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_kw_oid)).to_u64()
+        mh.vm.heap.objs[oid].iter_idx = mh.mask_kw
+        mh.vm.heap.objs[oid].props.reserve(4)
+        push_shaped_prop(mut mh.vm.heap, oid, "ns$$LKEY", ns_v, true)
+        push_shaped_prop(mut mh.vm.heap, oid, "name$$LKEY", nm_v, true)
+        push_shaped_prop(mut mh.vm.heap, oid, "fqn$$LKEY", fqn_v, true)
+        push_shaped_prop(mut mh.vm.heap, oid, "hash$$LKEY", bbp.vm.value.js_null(), true)
+        let kv = bbp.vm.value.object(oid.to_i64())
+        let key_v = mh.vm.heap.intern_str(key_s)
+        bbp.vm.eval_builtins.map_set_indexed(mut mh.vm.heap, mid, key_v, kv)
+        return .Ok(kv)
+    }
+    let ns_v = match ns_opt {
+        .Some(ns_u) => mh.vm.heap.intern_u16(ns_u)
+        .None => bbp.vm.value.js_null()
+    }
+    let nm_v = mh.vm.heap.intern_u16(nm_u)
+    let args: [bbp.vm.value.Value; 2] = [ns_v, nm_v]
+    let res = mh.vm.call_fn(mh.fn_keyword, bbp.vm.value.js_undefined(), args, MACRO_STEP_LIMIT)
+    if res.status != .Returned {
+        return .Err(format_vm_err(mut mh, res, "keyword intern fault"))
+    }
+    .Ok(res.value)
+}
+
+priv fn MacroHost.alloc_sym_native(mut mh: MacroHost, ns_opt: Option<Vec<u16>>, nm_u: [u16], meta_val: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    let nm_v = mh.vm.heap.intern_u16(nm_u)
+    let ns_v = match ns_opt {
+        .Some(ns_u) => mh.vm.heap.intern_u16(ns_u)
+        .None => bbp.vm.value.js_null()
+    }
+    let str_v = match ns_opt {
+        .Some(ns_u) => concat_ns_name_u16(mut mh.vm.heap, ns_u, nm_u)
+        .None => nm_v
+    }
+    let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_sym_oid)).to_u64()
+    mh.vm.heap.objs[oid].iter_idx = mh.mask_sym
+    mh.vm.heap.objs[oid].props.reserve(5)
+    push_shaped_prop(mut mh.vm.heap, oid, "ns$$LKEY", ns_v, true)
+    push_shaped_prop(mut mh.vm.heap, oid, "name$$LKEY", nm_v, true)
+    push_shaped_prop(mut mh.vm.heap, oid, "str$$LKEY", str_v, true)
+    push_shaped_prop(mut mh.vm.heap, oid, "hash$$LKEY", bbp.vm.value.js_null(), true)
+    push_shaped_prop(mut mh.vm.heap, oid, "meta$$LKEY", meta_val, true)
+    bbp.vm.value.object(oid.to_i64())
+}
+
+priv fn MacroHost.alloc_list_native(mut mh: MacroHost, items: [bbp.vm.value.Value], meta_opt: Option<bbp.vm.value.Value>) -> bbp.vm.value.Value {
+    let has_meta = match meta_opt {
+        .Some(mv) => !bbp.vm.value.is_null(mv) && !bbp.vm.value.is_undefined(mv)
+        .None => false
+    }
+    let n = items.len()
+    if n == 0 {
+        if !has_meta { return mh.empty_list_val }
+        let mv = meta_opt ?? bbp.vm.value.js_null()
+        let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_empty_list_oid)).to_u64()
+        mh.vm.heap.objs[oid].iter_idx = mh.mask_empty_list_meta
+        mh.vm.heap.objs[oid].props.reserve(4)
+        push_shaped_prop(mut mh.vm.heap, oid, "cell$$LKEY", mh.str_list_val, true)
+        push_shaped_prop(mut mh.vm.heap, oid, "count$$LKEY", bbp.vm.value.number(0.0f64), true)
+        push_shaped_prop(mut mh.vm.heap, oid, "hash$$LKEY", bbp.vm.value.js_null(), true)
+        push_shaped_prop(mut mh.vm.heap, oid, "meta$$LKEY", mv, false)
+        return bbp.vm.value.object(oid.to_i64())
+    }
+    let cur = mh.empty_list_val
+    let i = n
+    while i > 0 {
+        i -= 1
+        let is_head = i == 0 && has_meta
+        let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_list_oid)).to_u64()
+        if is_head {
+            mh.vm.heap.objs[oid].iter_idx = mh.mask_list_meta
+            mh.vm.heap.objs[oid].props.reserve(5)
+        } else {
+            mh.vm.heap.objs[oid].iter_idx = mh.mask_list
+            mh.vm.heap.objs[oid].props.reserve(4)
+        }
+        push_shaped_prop(mut mh.vm.heap, oid, "cell$$LKEY", mh.str_list_val, true)
+        push_shaped_prop(mut mh.vm.heap, oid, "first$$LKEY", items[i], true)
+        push_shaped_prop(mut mh.vm.heap, oid, "rest$$LKEY", cur, true)
+        push_shaped_prop(mut mh.vm.heap, oid, "count$$LKEY", bbp.vm.value.number((n - i).to_f64()), true)
+        if is_head {
+            let mv = meta_opt ?? bbp.vm.value.js_null()
+            push_shaped_prop(mut mh.vm.heap, oid, "meta$$LKEY", mv, false)
+        }
+        cur = bbp.vm.value.object(oid.to_i64())
+    }
+    cur
+}
+
+priv fn MacroHost.alloc_vec_small_native(mut mh: MacroHost, move items: Vec<bbp.vm.value.Value>, meta_val: bbp.vm.value.Value) -> bbp.vm.value.Value {
+    let cnt = items.len().to_f64()
+    let tail_val = push_arr(mut mh.vm.heap, move items)
+    let root_val = push_arr(mut mh.vm.heap, [])
+    let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_vec_oid)).to_u64()
+    mh.vm.heap.objs[oid].iter_idx = mh.mask_vec
+    mh.vm.heap.objs[oid].props.reserve(6)
+    push_shaped_prop(mut mh.vm.heap, oid, "meta$$LKEY", meta_val, true)
+    push_shaped_prop(mut mh.vm.heap, oid, "cnt$$LKEY", bbp.vm.value.number(cnt), true)
+    push_shaped_prop(mut mh.vm.heap, oid, "shift$$LKEY", bbp.vm.value.number(5.0f64), true)
+    push_shaped_prop(mut mh.vm.heap, oid, "root$$LKEY", root_val, true)
+    push_shaped_prop(mut mh.vm.heap, oid, "tail$$LKEY", tail_val, true)
+    push_shaped_prop(mut mh.vm.heap, oid, "hash$$LKEY", bbp.vm.value.js_null(), true)
+    bbp.vm.value.object(oid.to_i64())
+}
+
+priv fn MacroHost.alloc_array_map_native(mut mh: MacroHost, move flat: Vec<bbp.vm.value.Value>, meta_opt: Option<bbp.vm.value.Value>) -> bbp.vm.value.Value {
+    let has_meta = match meta_opt {
+        .Some(mv) => !bbp.vm.value.is_null(mv) && !bbp.vm.value.is_undefined(mv)
+        .None => false
+    }
+    let cnt = (flat.len() / 2).to_f64()
+    let arr_val = push_arr(mut mh.vm.heap, move flat)
+    let oid = mh.vm.heap.alloc_obj(.Plain, .Some(mh.proto_arr_map_oid)).to_u64()
+    if has_meta {
+        mh.vm.heap.objs[oid].iter_idx = mh.mask_arr_map_meta
+        mh.vm.heap.objs[oid].props.reserve(3)
+    } else {
+        mh.vm.heap.objs[oid].iter_idx = mh.mask_arr_map
+        mh.vm.heap.objs[oid].props.reserve(2)
+    }
+    push_shaped_prop(mut mh.vm.heap, oid, "cnt$$LKEY", bbp.vm.value.number(cnt), true)
+    push_shaped_prop(mut mh.vm.heap, oid, "arr$$LKEY", arr_val, true)
+    if has_meta {
+        let mv = meta_opt ?? bbp.vm.value.js_null()
+        push_shaped_prop(mut mh.vm.heap, oid, "meta$$LKEY", mv, false)
+    }
+    bbp.vm.value.object(oid.to_i64())
+}
+
+priv fn map_keys_trivially_distinct(h: bbp.vm.eval_core.VmHeap, proto_kw_oid: u32, flat: [bbp.vm.value.Value]) -> bool {
+    let n = flat.len()
+    if (n & 1) != 0 || n > 16 { return false }
+    let pairs = n / 2
+    for i in 0..pairs {
+        let ki = flat[i * 2]
+        let is_kw = bbp.vm.value.is_object(ki) && h.objs[bbp.vm.value.id(ki).to_u64()].proto == .Some(proto_kw_oid)
+        let is_str = bbp.vm.value.is_string(ki)
+        let is_num = bbp.vm.value.is_number(ki) && {
+            let x = bbp.vm.value.num(ki)
+            !x.is_nan() && x != 0.0f64
+        }
+        if !is_kw && !is_str && !is_num { return false }
+        for j in 0..i {
+            let kj = flat[j * 2]
+            if ki.word == kj.word { return false }
+            if is_str && bbp.vm.value.is_string(kj) && vm_str_eq_val(h, ki, kj) { return false }
+            if is_num && bbp.vm.value.is_number(kj) && bbp.vm.value.num(ki) == bbp.vm.value.num(kj) { return false }
+        }
+    }
+    true
+}
+
+priv fn MacroHost.record_origin_id(mut mh: MacroHost, obj_val: bbp.vm.value.Value, oid_idx: u64) {
+    if mh.ids_oid != 0 && bbp.vm.value.is_object(obj_val) {
+        let mid = mh.vm.heap.objs[mh.ids_oid.to_u64()].func_id.to_u64()
+        bbp.vm.eval_builtins.map_set_indexed(mut mh.vm.heap, mid, obj_val, bbp.vm.value.number(oid_idx.to_f64()))
+    }
+}
+
+priv fn MacroHost.record_literal_tag(mut mh: MacroHost, obj_val: bbp.vm.value.Value, tag: f64) {
+    if mh.literals_oid != 0 && bbp.vm.value.is_object(obj_val) {
+        let mid = mh.vm.heap.objs[mh.literals_oid.to_u64()].func_id.to_u64()
+        bbp.vm.eval_builtins.map_set_indexed(mut mh.vm.heap, mid, obj_val, bbp.vm.value.number(tag))
+    }
+}
+
+priv fn MacroHost.clear_ids_and_literals(mut mh: MacroHost) {
+    if mh.ids_oid != 0 {
+        let mid = mh.vm.heap.objs[mh.ids_oid.to_u64()].func_id.to_u64()
+        bbp.vm.eval_builtins.map_clear(mut mh.vm.heap, mid)
+    }
+    if mh.literals_oid != 0 {
+        let mid = mh.vm.heap.objs[mh.literals_oid.to_u64()].func_id.to_u64()
+        bbp.vm.eval_builtins.map_clear(mut mh.vm.heap, mid)
+    }
+}
+
+priv fn MacroHost.apply_with_meta_js(mut mh: MacroHost, inner: bbp.vm.value.Value, mv: bbp.vm.value.Value) -> Result<bbp.vm.value.Value, str> {
+    let args: [bbp.vm.value.Value; 2] = [inner, mv]
+    let res = mh.vm.call_fn(mh.fn_with_meta, bbp.vm.value.js_undefined(), args, MACRO_STEP_LIMIT)
+    if res.status != .Returned {
+        return .Err(format_vm_err(mut mh, res, "withMeta fault"))
+    }
+    .Ok(res.value)
+}
+
+priv fn MacroHost.datum_to_vm_cljs_inner(
+    mut mh: MacroHost,
+    arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId,
+    track_ids: bool
+) -> Result<(bbp.vm.value.Value, Option<Vec<bbp.vm.value.Value>>), str> {
+    let entry = arena.entries[id.index]
+    let meta_id_opt = entry.metadata
+    let trackable = false
+    let meta_applied = false
+    let list_items_out: Option<Vec<bbp.vm.value.Value>> = .None
+    let val = match entry.kind {
+        .Nil => bbp.vm.value.js_null()
+        .Boolean(b) => bbp.vm.value.boolean(b)
+        .Integer(n) => bbp.vm.value.number(n.to_f64())
+        .Double(x) => bbp.vm.value.number(x)
+        .Ratio { numerator, denominator } => bbp.vm.value.number(numerator.to_f64() / denominator.to_f64())
+        .Character(c) => mh.vm.heap.intern_ascii_unit(c)
+        .String(u) => mh.vm.heap.intern_u16(u)
+        .Symbol(n) => {
+            trackable = true
+            let mv = match meta_id_opt {
+                .Some(mid) => {
+                    meta_applied = true
+                    mh.datum_to_vm_cljs_inner(arena, mid, track_ids)?.0
+                }
+                .None => bbp.vm.value.js_null()
+            }
+            mh.alloc_sym_native(n.ns, n.name, mv)
+        }
+        .Keyword(n) => {
+            trackable = true
+            mh.alloc_kw_native(n.ns, n.name)?
+        }
+        .List(cs) => {
+            trackable = true
+            let items: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                items.push(mh.datum_to_vm_cljs_inner(arena, cs[i], track_ids)?.0)
+            }
+            let meta_opt: Option<bbp.vm.value.Value> = match meta_id_opt {
+                .Some(mid) => {
+                    meta_applied = true
+                    .Some(mh.datum_to_vm_cljs_inner(arena, mid, track_ids)?.0)
+                }
+                .None => .None
+            }
+            let lv = mh.alloc_list_native(items.view_of(), meta_opt)
+            list_items_out = .Some(move items)
+            lv
+        }
+        .Vector(cs) => {
+            trackable = true
+            let items: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                items.push(mh.datum_to_vm_cljs_inner(arena, cs[i], track_ids)?.0)
+            }
+            if items.len() <= 32 {
+                let mv = match meta_id_opt {
+                    .Some(mid) => {
+                        meta_applied = true
+                        mh.datum_to_vm_cljs_inner(arena, mid, track_ids)?.0
+                    }
+                    .None => bbp.vm.value.js_null()
+                }
+                mh.alloc_vec_small_native(move items, mv)
+            } else {
+                let arr_v = push_arr(mut mh.vm.heap, move items)
+                let vargs: [bbp.vm.value.Value; 1] = [arr_v]
+                let vres = mh.vm.call_fn(mh.fn_vector_from_array, bbp.vm.value.js_undefined(), vargs, MACRO_STEP_LIMIT)
+                if vres.status != .Returned {
+                    return .Err(format_vm_err(mut mh, vres, "vectorFromArray fault"))
+                }
+                vres.value
+            }
+        }
+        .Map(cs) => {
+            trackable = true
+            let flat: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                flat.push(mh.datum_to_vm_cljs_inner(arena, cs[i], track_ids)?.0)
+            }
+            if map_keys_trivially_distinct(mh.vm.heap, mh.proto_kw_oid, flat.view_of()) {
+                let meta_opt: Option<bbp.vm.value.Value> = match meta_id_opt {
+                    .Some(mid) => {
+                        meta_applied = true
+                        .Some(mh.datum_to_vm_cljs_inner(arena, mid, track_ids)?.0)
+                    }
+                    .None => .None
+                }
+                mh.alloc_array_map_native(move flat, meta_opt)
+            } else {
+                let arr_v = push_arr(mut mh.vm.heap, move flat)
+                let margs: [bbp.vm.value.Value; 1] = [arr_v]
+                let mres = mh.vm.call_fn(mh.fn_map_from_array, bbp.vm.value.js_undefined(), margs, MACRO_STEP_LIMIT)
+                if mres.status != .Returned {
+                    return .Err(format_vm_err(mut mh, mres, "mapFromArray fault"))
+                }
+                mres.value
+            }
+        }
+        .Set(cs) => {
+            trackable = true
+            let items: Vec<bbp.vm.value.Value> = Vec.with_capacity(cs.len())
+            for i in 0..cs.len() {
+                items.push(mh.datum_to_vm_cljs_inner(arena, cs[i], track_ids)?.0)
+            }
+            let arr_v = push_arr(mut mh.vm.heap, move items)
+            let sargs: [bbp.vm.value.Value; 1] = [arr_v]
+            let sres = mh.vm.call_fn(mh.fn_set_from_array, bbp.vm.value.js_undefined(), sargs, MACRO_STEP_LIMIT)
+            if sres.status != .Returned {
+                return .Err(format_vm_err(mut mh, sres, "setFromArray fault"))
+            }
+            sres.value
+        }
+        .CompilerLiteral { kind, payload } => match kind {
+            .Regex => {
+                trackable = true
+                let ps = match arena.entries[payload.index].kind {
+                    .String(u) => mh.vm.heap.intern_u16(u)
+                    _ => mh.vm.heap.intern_str("")
+                }
+                let rargs: [bbp.vm.value.Value; 1] = [ps]
+                let rres = mh.vm.call_fn(mh.fn_re_pattern, bbp.vm.value.js_undefined(), rargs, MACRO_STEP_LIMIT)
+                if rres.status != .Returned {
+                    return .Err(format_vm_err(mut mh, rres, "rePattern fault"))
+                }
+                rres.value
+            }
+            .JsArray => {
+                trackable = true
+                let items: Vec<bbp.vm.value.Value> = []
+                if arena.entries[payload.index].kind is .Vector(cs) {
+                    items.reserve(cs.len())
+                    for i in 0..cs.len() {
+                        items.push(mh.datum_to_vm_cljs_inner(arena, cs[i], track_ids)?.0)
+                    }
+                }
+                let av = push_arr(mut mh.vm.heap, move items)
+                mh.record_literal_tag(av, 13.0f64)
+                av
+            }
+            .JsObject => {
+                trackable = true
+                let pairs: Vec<bbp.vm.value.Value> = []
+                if arena.entries[payload.index].kind is .Map(cs) {
+                    pairs.reserve(cs.len())
+                    for i in 0..cs.len() {
+                        pairs.push(mh.datum_to_vm_cljs_inner(arena, cs[i], track_ids)?.0)
+                    }
+                }
+                let p_i: u64 = 0
+                while p_i + 1 < pairs.len() {
+                    let kk = pairs[p_i]
+                    if !bbp.vm.value.is_string(kk) {
+                        let kargs: [bbp.vm.value.Value; 1] = [kk]
+                        let kres = mh.vm.call_fn(mh.fn_core_name, bbp.vm.value.js_undefined(), kargs, MACRO_STEP_LIMIT)
+                        if kres.status != .Returned {
+                            return .Err(format_vm_err(mut mh, kres, "jsObject key name fault"))
+                        }
+                        pairs[p_i] = kres.value
+                    }
+                    p_i += 2
+                }
+                let pv = push_arr(mut mh.vm.heap, move pairs)
+                let jargs: [bbp.vm.value.Value; 1] = [pv]
+                let jres = mh.vm.call_fn(mh.fn_js_object, bbp.vm.value.js_undefined(), jargs, MACRO_STEP_LIMIT)
+                if jres.status != .Returned {
+                    return .Err(format_vm_err(mut mh, jres, "jsObject fault"))
+                }
+                mh.record_literal_tag(jres.value, 14.0f64)
+                jres.value
+            }
+            _ => {
+                let (pv, pi) = mh.datum_to_vm_cljs_inner(arena, payload, track_ids)?
+                list_items_out = move pi
+                pv
+            }
+        }
+    }
+    if !meta_applied {
+        if meta_id_opt is .Some(mid) {
+            let mv = mh.datum_to_vm_cljs_inner(arena, mid, track_ids)?.0
+            val = mh.apply_with_meta_js(val, mv)?
+        }
+    }
+    if track_ids && trackable {
+        mh.record_origin_id(val, id.index)
+    }
+    .Ok((val, move list_items_out))
+}
+
+priv fn MacroHost.datum_to_vm_cljs(
+    mut mh: MacroHost,
+    arena: light_cljs.compiler_data.DatumArena,
+    id: light_cljs.compiler_data.DatumId,
+    track_ids: bool
+) -> Result<(bbp.vm.value.Value, Option<Vec<bbp.vm.value.Value>>), str> {
+    mh.vm.heap.gc_inhibit += 1
+    let res = mh.datum_to_vm_cljs_inner(arena, id, track_ids)
+    mh.vm.heap.gc_inhibit -= 1
+    move res
+}
+
+priv fn get_own_data_prop(h: bbp.vm.eval_core.VmHeap, oid: u64, key: str) -> Option<bbp.vm.value.Value> {
+    let .Some(pi) = h.get_prop_own_idx(oid, key) else { return .None }
+    let p = h.objs[oid].props[pi]
+    if !bbp.vm.value.is_hole(p.getter) { return .None }
+    .Some(p.value)
+}
+
+priv fn has_proto_kind(h: bbp.vm.eval_core.VmHeap, oid: u64) -> bool {
+    let cur = h.objs[oid].proto
+    let depth: u64 = 0
+    while cur is .Some(cid) && depth < 64 {
+        depth += 1
+        let poid = cid.to_u64()
+        if poid >= h.objs.len() { return false }
+        if h.get_prop_own_idx(poid, "cljs$$lang$$kind$$$$LKEY").is_some() { return true }
+        cur = h.objs[poid].proto
+    }
+    false
+}
+
+priv fn collect_vec_trie_elems(h: bbp.vm.eval_core.VmHeap, node_val: bbp.vm.value.Value, level: u64, limit: u64, mut out: Vec<bbp.vm.value.Value>) -> bool {
+    if !bbp.vm.value.is_object(node_val) { return false }
+    let noid = bbp.vm.value.id(node_val).to_u64()
+    if noid >= h.objs.len() || !(h.objs[noid].kind is .Array) { return false }
+    let elen = h.objs[noid].elems.len()
+    if level == 0 {
+        for i in 0..elen {
+            if out.len() >= limit { break }
+            let ev = h.objs[noid].elems[i]
+            if bbp.vm.value.is_hole(ev) { return false }
+            out.push(ev)
+        }
+        return true
+    }
+    for i in 0..elen {
+        if out.len() >= limit { break }
+        let child = h.objs[noid].elems[i]
+        if bbp.vm.value.is_null(child) || bbp.vm.value.is_undefined(child) || bbp.vm.value.is_hole(child) {
+            return false
+        }
+        if !collect_vec_trie_elems(h, child, level - 5, limit, mut out) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn collect_trie_entries(h: bbp.vm.eval_core.VmHeap, node_val: bbp.vm.value.Value, mut out: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)>, need_val: bool, depth: u64) -> bool {
+    if depth > 32 || !bbp.vm.value.is_object(node_val) { return false }
+    let noid = bbp.vm.value.id(node_val).to_u64()
+    if noid >= h.objs.len() || !(h.objs[noid].kind is .Plain) { return false }
+    let .Some(kind_v) = get_own_data_prop(h, noid, "kind") else { return false }
+    if bbp.vm.value.is_string(kind_v) && h.str_as_utf8(kind_v) == "collision" {
+        let .Some(es_v) = get_own_data_prop(h, noid, "entries") else { return false }
+        if !bbp.vm.value.is_object(es_v) { return false }
+        let eoid = bbp.vm.value.id(es_v).to_u64()
+        if eoid >= h.objs.len() || !(h.objs[eoid].kind is .Array) { return false }
+        for i in 0..h.objs[eoid].elems.len() {
+            let ev = h.objs[eoid].elems[i]
+            if !bbp.vm.value.is_object(ev) { return false }
+            let enoid = bbp.vm.value.id(ev).to_u64()
+            let .Some(ek) = get_own_data_prop(h, enoid, "key") else { return false }
+            let ev_val = if need_val {
+                match get_own_data_prop(h, enoid, "value") {
+                    .Some(vv) => vv
+                    .None => return false
+                }
+            } else {
+                bbp.vm.value.js_undefined()
+            }
+            out.push((ek, ev_val))
+        }
+        return true
+    }
+    let .Some(slots_v) = get_own_data_prop(h, noid, "slots") else { return false }
+    if !bbp.vm.value.is_object(slots_v) { return false }
+    let soid = bbp.vm.value.id(slots_v).to_u64()
+    if soid >= h.objs.len() || !(h.objs[soid].kind is .Array) { return false }
+    for i in 0..h.objs[soid].elems.len() {
+        let sl = h.objs[soid].elems[i]
+        if bbp.vm.value.is_null(sl) || bbp.vm.value.is_undefined(sl) || bbp.vm.value.is_hole(sl) {
+            continue
+        }
+        if !bbp.vm.value.is_object(sl) { return false }
+        let sloid = bbp.vm.value.id(sl).to_u64()
+        if sloid >= h.objs.len() { return false }
+        if h.get_prop_own_idx(sloid, "kind").is_some() {
+            if !collect_trie_entries(h, sl, mut out, need_val, depth + 1) {
+                return false
+            }
+        } else {
+            let .Some(ek) = get_own_data_prop(h, sloid, "key") else { return false }
+            let ev_val = if need_val {
+                match get_own_data_prop(h, sloid, "value") {
+                    .Some(vv) => vv
+                    .None => return false
+                }
+            } else {
+                bbp.vm.value.js_undefined()
+            }
+            out.push((ek, ev_val))
+        }
+    }
+    true
+}
+
+priv fn set_own_data_prop(mut h: bbp.vm.eval_core.VmHeap, oid: u64, key: str, val: bbp.vm.value.Value) {
+    if oid >= h.objs.len() { return }
+    if h.get_prop_own_idx(oid, key) is .Some(pi) {
+        h.objs[oid].props[pi].value = val
+    } else {
+        h.set_prop_own_flags(oid, key, val, true)
+    }
+}
+
+priv fn MacroHost.walk_seq_native(
+    mut mh: MacroHost,
+    start_v: bbp.vm.value.Value,
+    mut raw_items: Vec<bbp.vm.value.Value>
+) -> Result<bool, str> needs { light_cljs.build_services.ResourceIo } {
+    let cur = start_v
+    let steps: u64 = 0
+    while steps < 1000000 {
+        if bbp.vm.value.is_null(cur) || bbp.vm.value.is_undefined(cur) {
+            return .Ok(true)
+        }
+        if !bbp.vm.value.is_object(cur) {
+            return .Ok(false)
+        }
+        let coid = bbp.vm.value.id(cur).to_u64()
+        if coid >= mh.vm.heap.objs.len() || !(mh.vm.heap.objs[coid].kind is .Plain) {
+            return .Ok(false)
+        }
+        let cp_opt = mh.vm.heap.objs[coid].proto
+        if cp_opt == .Some(mh.proto_empty_list_oid) {
+            match get_own_data_prop(mh.vm.heap, coid, "cell$$LKEY") {
+                .Some(tc) if bbp.vm.value.is_string(tc) && vm_str_eq_val(mh.vm.heap, tc, mh.str_list_val) => return .Ok(true)
+                _ => return .Ok(false)
+            }
+        }
+        if cp_opt == .Some(mh.proto_list_oid) {
+            let .Some(ccell) = get_own_data_prop(mh.vm.heap, coid, "cell$$LKEY") else { return .Ok(false) }
+            if !bbp.vm.value.is_string(ccell) || !vm_str_eq_val(mh.vm.heap, ccell, mh.str_list_val) { return .Ok(false) }
+            let .Some(fv) = get_own_data_prop(mh.vm.heap, coid, "first$$LKEY") else { return .Ok(false) }
+            let .Some(rv) = get_own_data_prop(mh.vm.heap, coid, "rest$$LKEY") else { return .Ok(false) }
+            raw_items.push(fv)
+            cur = rv
+            steps += 1
+            continue
+        }
+        if mh.proto_cons_oid != 0 && cp_opt == .Some(mh.proto_cons_oid) {
+            let .Some(ccell) = get_own_data_prop(mh.vm.heap, coid, "cell$$LKEY") else { return .Ok(false) }
+            if !bbp.vm.value.is_string(ccell) || mh.vm.heap.str_as_utf8(ccell) != "cons" { return .Ok(false) }
+            let .Some(fv) = get_own_data_prop(mh.vm.heap, coid, "first$$LKEY") else { return .Ok(false) }
+            let .Some(rv) = get_own_data_prop(mh.vm.heap, coid, "rest$$LKEY") else { return .Ok(false) }
+            raw_items.push(fv)
+            cur = rv
+            steps += 1
+            continue
+        }
+        if mh.proto_idx_seq_oid != 0 && cp_opt == .Some(mh.proto_idx_seq_oid) {
+            let .Some(av) = get_own_data_prop(mh.vm.heap, coid, "arr$$LKEY") else { return .Ok(false) }
+            let .Some(iv) = get_own_data_prop(mh.vm.heap, coid, "i$$LKEY") else { return .Ok(false) }
+            if !bbp.vm.value.is_number(iv) { return .Ok(false) }
+            let idx_f = bbp.vm.value.num(iv)
+            if idx_f < 0.0f64 || bbp.rt.math.trunc_f64(idx_f) != idx_f { return .Ok(false) }
+            let start_i = idx_f.to_u64()
+            if bbp.vm.value.is_object(av) {
+                let aoid = bbp.vm.value.id(av).to_u64()
+                if aoid < mh.vm.heap.objs.len() && (mh.vm.heap.objs[aoid].kind is .Array) {
+                    let alen = mh.vm.heap.objs[aoid].elems.len()
+                    if start_i < alen {
+                        raw_items.reserve(alen - start_i)
+                        for j in start_i..alen {
+                            let ev = mh.vm.heap.objs[aoid].elems[j]
+                            raw_items.push(if bbp.vm.value.is_hole(ev) { bbp.vm.value.js_undefined() } else { ev })
+                        }
+                    }
+                    return .Ok(true)
+                }
+                return .Ok(false)
+            }
+            if bbp.vm.value.is_string(av) {
+                let sid = bbp.vm.value.sid(av).to_u64()
+                if sid < mh.vm.heap.strings.len() {
+                    let e = mh.vm.heap.strings[sid]
+                    if start_i < e.len {
+                        raw_items.reserve(e.len - start_i)
+                        for j in start_i..e.len {
+                            let cu = mh.vm.heap.units[e.start + j]
+                            raw_items.push(mh.vm.heap.intern_ascii_unit(cu))
+                        }
+                    }
+                    return .Ok(true)
+                }
+                return .Ok(false)
+            }
+            return .Ok(false)
+        }
+        if mh.proto_chunked_cons_oid != 0 && cp_opt == .Some(mh.proto_chunked_cons_oid) {
+            let .Some(chv) = get_own_data_prop(mh.vm.heap, coid, "chunk$$LKEY") else { return .Ok(false) }
+            let .Some(more_v) = get_own_data_prop(mh.vm.heap, coid, "more$$LKEY") else { return .Ok(false) }
+            if !bbp.vm.value.is_object(chv) { return .Ok(false) }
+            let choid = bbp.vm.value.id(chv).to_u64()
+            if choid >= mh.vm.heap.objs.len() || !(mh.vm.heap.objs[choid].kind is .Plain) { return .Ok(false) }
+            let .Some(step_v) = get_own_data_prop(mh.vm.heap, choid, "step$$LKEY") else { return .Ok(false) }
+            if !bbp.vm.value.is_null(step_v) && !bbp.vm.value.is_undefined(step_v) { return .Ok(false) }
+            let .Some(av) = get_own_data_prop(mh.vm.heap, choid, "arr$$LKEY") else { return .Ok(false) }
+            let .Some(off_v) = get_own_data_prop(mh.vm.heap, choid, "off$$LKEY") else { return .Ok(false) }
+            let .Some(end_v) = get_own_data_prop(mh.vm.heap, choid, "end$$LKEY") else { return .Ok(false) }
+            if !bbp.vm.value.is_object(av) || !bbp.vm.value.is_number(off_v) || !bbp.vm.value.is_number(end_v) { return .Ok(false) }
+            let aoid = bbp.vm.value.id(av).to_u64()
+            if aoid >= mh.vm.heap.objs.len() || !(mh.vm.heap.objs[aoid].kind is .Array) { return .Ok(false) }
+            let off_f = bbp.vm.value.num(off_v)
+            let end_f = bbp.vm.value.num(end_v)
+            if off_f < 0.0f64 || end_f < off_f || bbp.rt.math.trunc_f64(off_f) != off_f || bbp.rt.math.trunc_f64(end_f) != end_f {
+                return .Ok(false)
+            }
+            let off_u = off_f.to_u64()
+            let end_u = end_f.to_u64()
+            if end_u > mh.vm.heap.objs[aoid].elems.len() { return .Ok(false) }
+            raw_items.reserve(end_u - off_u)
+            for j in off_u..end_u {
+                let ev = mh.vm.heap.objs[aoid].elems[j]
+                raw_items.push(if bbp.vm.value.is_hole(ev) { bbp.vm.value.js_undefined() } else { ev })
+            }
+            cur = more_v
+            steps += 1
+            continue
+        }
+        if mh.proto_lazy_seq_oid != 0 && cp_opt == .Some(mh.proto_lazy_seq_oid) {
+            let .Some(fn_v) = get_own_data_prop(mh.vm.heap, coid, "fn$$LKEY") else { return .Ok(false) }
+            if !bbp.vm.value.is_null(fn_v) && !bbp.vm.value.is_undefined(fn_v) {
+                let lr = mh.call_fn_io(fn_v, bbp.vm.value.js_undefined(), [])
+                mh.ensure_handles()
+                if mh.capture_needed_def() is .Some(nd) {
+                    return .Err("needs deferred def: $nd")
+                }
+                if lr.status != .Returned {
+                    return .Err(format_vm_err(mut mh, lr, "macro output conversion fault"))
+                }
+                set_own_data_prop(mut mh.vm.heap, coid, "s$$LKEY", lr.value)
+                set_own_data_prop(mut mh.vm.heap, coid, "fn$$LKEY", bbp.vm.value.js_null())
+                cur = lr.value
+                steps += 1
+                continue
+            }
+            let .Some(sv) = get_own_data_prop(mh.vm.heap, coid, "s$$LKEY") else { return .Ok(false) }
+            cur = sv
+            steps += 1
+            continue
+        }
+        return .Ok(false)
+    }
+    .Ok(false)
+}
+
+priv fn MacroHost.vm_cljs_to_datum_fallback(
+    mut mh: MacroHost,
+    v: bbp.vm.value.Value,
+    depth: u64,
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut orig_ids: Vec<u64>
+) -> Result<light_cljs.compiler_data.DatumId, str> needs { light_cljs.build_services.ResourceIo } {
+    let args: [bbp.vm.value.Value; 2] = [v, bbp.vm.value.number(depth.to_f64())]
+    let res = mh.call_fn_io(mh.fn_to_desc, mh.mh_val, args)
+    mh.ensure_handles()
+    if mh.capture_needed_def() is .Some(nd) {
+        return .Err("needs deferred def: $nd")
+    }
+    if res.status != .Returned {
+        return .Err(format_vm_err(mut mh, res, "macro output conversion fault"))
+    }
+    vm_desc_to_datum(mh.vm.heap, res.value, mut arena, mut orig_ids)
+}
+
+priv fn MacroHost.vm_cljs_to_datum_inner(
+    mut mh: MacroHost,
+    v: bbp.vm.value.Value,
+    depth: u64,
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut orig_ids: Vec<u64>
+) -> Result<light_cljs.compiler_data.DatumId, str> needs { light_cljs.build_services.ResourceIo } {
+    if depth > 256 {
+        return .Err("macro output nesting limit exceeded")
+    }
+    if bbp.vm.value.is_null(v) || bbp.vm.value.is_undefined(v) {
+        return .Ok(arena.nil())
+    }
+    if bbp.vm.value.is_bool(v) {
+        return .Ok(arena.boolean(bbp.vm.value.flag(v)))
+    }
+    if bbp.vm.value.is_number(v) {
+        let x = bbp.vm.value.num(v)
+        let neg_zero = x == 0.0f64 && (x.to_bits() >> 63) == 1
+        if bbp.rt.math.is_finite(x) && bbp.rt.math.trunc_f64(x) == x && !neg_zero
+            && x >= -9007199254740991.0f64 && x <= 9007199254740991.0f64 {
+            return .Ok(arena.integer(x.to_i64()))
+        }
+        return .Ok(arena.double(x))
+    }
+    if bbp.vm.value.is_string(v) {
+        return .Ok(arena.string(mh.vm.heap.str_u16_vec(v)))
+    }
+    if !bbp.vm.value.is_object(v) {
+        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+    }
+    let oid = bbp.vm.value.id(v).to_u64()
+    if oid >= mh.vm.heap.objs.len() {
+        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+    }
+    let orig_opt: Option<u64> = if mh.ids_oid != 0 {
+        let mid = mh.vm.heap.objs[mh.ids_oid.to_u64()].func_id.to_u64()
+        match bbp.vm.eval_builtins.map_get_word_key(mut mh.vm.heap, mid, v) {
+            .Some(ov) if bbp.vm.value.is_number(ov) => .Some(bbp.vm.value.num(ov).to_u64())
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let p_opt = mh.vm.heap.objs[oid].proto
+    let okind = mh.vm.heap.objs[oid].kind
+
+    // 1. RegExp
+    if okind is .JsRegExp && p_opt == .Some(mh.vm.heap.regexp_proto) && mh.vm.heap.get_prop_own_idx(oid, "cljs$$lang$$kind$$$$LKEY").is_none() {
+        let rid = mh.vm.heap.objs[oid].func_id.to_u64()
+        let pat_s = mh.vm.heap.regexps[rid].pattern
+        let src_s: str = if pat_s.is_empty() { "(?:)" } else { pat_s }
+        let p = arena.string(light_cljs.compiler_data.utf8_to_utf16(src_s))
+        let res_id = arena.compiler_literal(.Regex, p)
+        if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+        return .Ok(res_id)
+    }
+
+    // 2. KeywordCell
+    if okind is .Plain && p_opt == .Some(mh.proto_kw_oid) {
+        if get_own_data_prop(mh.vm.heap, oid, "fqn$$LKEY") is .Some(_) {
+            if get_own_data_prop(mh.vm.heap, oid, "ns$$LKEY") is .Some(ns_v) {
+                if get_own_data_prop(mh.vm.heap, oid, "name$$LKEY") is .Some(nm_v) {
+                    if bbp.vm.value.is_string(nm_v) {
+                        let ns_opt = vm_opt_u16(mh.vm.heap, ns_v)
+                        let nm = mh.vm.heap.str_u16_vec(nm_v)
+                        let res_id = arena.keyword(light_cljs.compiler_data.Name.from_utf16(move ns_opt, move nm))
+                        if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+                        return .Ok(res_id)
+                    }
+                }
+            }
+        }
+        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+    }
+
+    // 3. SymbolCell
+    if okind is .Plain && p_opt == .Some(mh.proto_sym_oid) {
+        if get_own_data_prop(mh.vm.heap, oid, "str$$LKEY") is .Some(_) {
+            if get_own_data_prop(mh.vm.heap, oid, "ns$$LKEY") is .Some(ns_v) {
+                if get_own_data_prop(mh.vm.heap, oid, "name$$LKEY") is .Some(nm_v) {
+                    if bbp.vm.value.is_string(nm_v) {
+                        let ns_opt = vm_opt_u16(mh.vm.heap, ns_v)
+                        let nm = mh.vm.heap.str_u16_vec(nm_v)
+                        let meta_opt = mh.vm.heap.get_prop_own_idx(oid, "meta$$LKEY")
+                        let meta_v = match meta_opt {
+                            .Some(mpi) => {
+                                let mp = mh.vm.heap.objs[oid].props[mpi]
+                                if !bbp.vm.value.is_hole(mp.getter) {
+                                    return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+                                }
+                                mp.value
+                            }
+                            .None => bbp.vm.value.js_null()
+                        }
+                        let meta_d: Option<light_cljs.compiler_data.DatumId> = if !bbp.vm.value.is_null(meta_v) && !bbp.vm.value.is_undefined(meta_v) {
+                            .Some(mh.vm_cljs_to_datum_inner(meta_v, depth + 1, mut arena, mut orig_ids)?)
+                        } else {
+                            .None
+                        }
+                        let inner_id = arena.symbol(light_cljs.compiler_data.Name.from_utf16(move ns_opt, move nm))
+                        let res_id = match meta_d {
+                            .Some(mid) => arena.with_meta(inner_id, mid) ?? inner_id
+                            .None => inner_id
+                        }
+                        if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+                        return .Ok(res_id)
+                    }
+                }
+            }
+        }
+        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+    }
+
+    // 4. EmptyListCell
+    if okind is .Plain && p_opt == .Some(mh.proto_empty_list_oid) {
+        if get_own_data_prop(mh.vm.heap, oid, "cell$$LKEY") is .Some(cv) && bbp.vm.value.is_string(cv) && vm_str_eq_val(mh.vm.heap, cv, mh.str_list_val) {
+            let meta_v = match mh.vm.heap.get_prop_own_idx(oid, "meta$$LKEY") {
+                .Some(mpi) => {
+                    let mp = mh.vm.heap.objs[oid].props[mpi]
+                    if !bbp.vm.value.is_hole(mp.getter) {
+                        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+                    }
+                    mp.value
+                }
+                .None => bbp.vm.value.js_null()
+            }
+            let meta_d: Option<light_cljs.compiler_data.DatumId> = if !bbp.vm.value.is_null(meta_v) && !bbp.vm.value.is_undefined(meta_v) {
+                .Some(mh.vm_cljs_to_datum_inner(meta_v, depth + 1, mut arena, mut orig_ids)?)
+            } else {
+                .None
+            }
+            let inner_id = arena.list([])
+            let res_id = match meta_d {
+                .Some(mid) => arena.with_meta(inner_id, mid) ?? inner_id
+                .None => inner_id
+            }
+            if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+            return .Ok(res_id)
+        }
+        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+    }
+
+    // 5. ListCell / ConsCell / IndexedSeqCell / ChunkedConsCell / LazySeqCell
+    if okind is .Plain && (p_opt == .Some(mh.proto_list_oid)
+        || (mh.proto_cons_oid != 0 && p_opt == .Some(mh.proto_cons_oid))
+        || (mh.proto_idx_seq_oid != 0 && p_opt == .Some(mh.proto_idx_seq_oid))
+        || (mh.proto_chunked_cons_oid != 0 && p_opt == .Some(mh.proto_chunked_cons_oid))
+        || (mh.proto_lazy_seq_oid != 0 && p_opt == .Some(mh.proto_lazy_seq_oid))) {
+        let raw_items: Vec<bbp.vm.value.Value> = []
+        if mh.walk_seq_native(v, mut raw_items)? {
+            let items: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(raw_items.len())
+            for i in 0..raw_items.len() {
+                items.push(mh.vm_cljs_to_datum_inner(raw_items[i], depth + 1, mut arena, mut orig_ids)?)
+            }
+            let meta_v = match mh.vm.heap.get_prop_own_idx(oid, "meta$$LKEY") {
+                .Some(mpi) => {
+                    let mp = mh.vm.heap.objs[oid].props[mpi]
+                    if !bbp.vm.value.is_hole(mp.getter) {
+                        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+                    }
+                    mp.value
+                }
+                .None => bbp.vm.value.js_null()
+            }
+            let meta_d: Option<light_cljs.compiler_data.DatumId> = if !bbp.vm.value.is_null(meta_v) && !bbp.vm.value.is_undefined(meta_v) {
+                .Some(mh.vm_cljs_to_datum_inner(meta_v, depth + 1, mut arena, mut orig_ids)?)
+            } else {
+                .None
+            }
+            let inner_id = arena.list(move items)
+            let res_id = match meta_d {
+                .Some(mid) => arena.with_meta(inner_id, mid) ?? inner_id
+                .None => inner_id
+            }
+            if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+            return .Ok(res_id)
+        }
+        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+    }
+
+    // 6. VectorCell (<= 32 tail fast path + > 32 trie traversal)
+    if okind is .Plain && p_opt == .Some(mh.proto_vec_oid) {
+        if get_own_data_prop(mh.vm.heap, oid, "tail$$LKEY") is .Some(tail_v)
+            && bbp.vm.value.is_object(tail_v) {
+            let toid = bbp.vm.value.id(tail_v).to_u64()
+            if toid < mh.vm.heap.objs.len() && (mh.vm.heap.objs[toid].kind is .Array) {
+                if get_own_data_prop(mh.vm.heap, oid, "cnt$$LKEY") is .Some(cnt_v)
+                    && bbp.vm.value.is_number(cnt_v) {
+                    let cnt_f = bbp.vm.value.num(cnt_v)
+                    if cnt_f >= 0.0f64 && bbp.rt.math.trunc_f64(cnt_f) == cnt_f {
+                        let cnt = cnt_f.to_u64()
+                        let tail_len = mh.vm.heap.objs[toid].elems.len()
+                        let raw_elems: Vec<bbp.vm.value.Value> = []
+                        let vec_ok = false
+                        if cnt <= 32 && tail_len == cnt {
+                            raw_elems.reserve(cnt)
+                            for i in 0..cnt { raw_elems.push(mh.vm.heap.objs[toid].elems[i]) }
+                            vec_ok = true
+                        } else if cnt > 32 && tail_len <= cnt && tail_len <= 32 {
+                            let root_cnt = cnt - tail_len
+                            if get_own_data_prop(mh.vm.heap, oid, "shift$$LKEY") is .Some(sh_v)
+                                && bbp.vm.value.is_number(sh_v) {
+                                let sh_f = bbp.vm.value.num(sh_v)
+                                if sh_f >= 5.0f64 && bbp.rt.math.trunc_f64(sh_f) == sh_f {
+                                    let shift = sh_f.to_u64()
+                                    if (shift % 5) == 0 && shift <= 35 {
+                                        if get_own_data_prop(mh.vm.heap, oid, "root$$LKEY") is .Some(root_v) {
+                                            raw_elems.reserve(cnt)
+                                            if collect_vec_trie_elems(mh.vm.heap, root_v, shift - 5, root_cnt, mut raw_elems)
+                                                && raw_elems.len() == root_cnt {
+                                                for i in 0..tail_len { raw_elems.push(mh.vm.heap.objs[toid].elems[i]) }
+                                                vec_ok = true
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if vec_ok {
+                            let items: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(raw_elems.len())
+                            for i in 0..raw_elems.len() {
+                                items.push(mh.vm_cljs_to_datum_inner(raw_elems[i], depth + 1, mut arena, mut orig_ids)?)
+                            }
+                            let meta_v = match mh.vm.heap.get_prop_own_idx(oid, "meta$$LKEY") {
+                                .Some(mpi) => {
+                                    let mp = mh.vm.heap.objs[oid].props[mpi]
+                                    if !bbp.vm.value.is_hole(mp.getter) {
+                                        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+                                    }
+                                    mp.value
+                                }
+                                .None => bbp.vm.value.js_null()
+                            }
+                            let meta_d: Option<light_cljs.compiler_data.DatumId> = if !bbp.vm.value.is_null(meta_v) && !bbp.vm.value.is_undefined(meta_v) {
+                                .Some(mh.vm_cljs_to_datum_inner(meta_v, depth + 1, mut arena, mut orig_ids)?)
+                            } else {
+                                .None
+                            }
+                            let inner_id = arena.vector(move items)
+                            let res_id = match meta_d {
+                                .Some(mid) => arena.with_meta(inner_id, mid) ?? inner_id
+                                .None => inner_id
+                            }
+                            if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+                            return .Ok(res_id)
+                        }
+                    }
+                }
+            }
+        }
+        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+    }
+
+    // 7. ArrayMapCell
+    if okind is .Plain && p_opt == .Some(mh.proto_arr_map_oid) {
+        if mh.vm.heap.get_prop_own_idx(oid, "slots$$LKEY").is_none() {
+            if get_own_data_prop(mh.vm.heap, oid, "arr$$LKEY") is .Some(arr_v)
+                && bbp.vm.value.is_object(arr_v) {
+                let aoid = bbp.vm.value.id(arr_v).to_u64()
+                if aoid < mh.vm.heap.objs.len() && (mh.vm.heap.objs[aoid].kind is .Array) {
+                    let an = mh.vm.heap.objs[aoid].elems.len()
+                    let raw_flat: Vec<bbp.vm.value.Value> = Vec.with_capacity(an)
+                    for i in 0..an { raw_flat.push(mh.vm.heap.objs[aoid].elems[i]) }
+                    let flat: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(an)
+                    for i in 0..an {
+                        flat.push(mh.vm_cljs_to_datum_inner(raw_flat[i], depth + 1, mut arena, mut orig_ids)?)
+                    }
+                    let meta_v = match mh.vm.heap.get_prop_own_idx(oid, "meta$$LKEY") {
+                        .Some(mpi) => {
+                            let mp = mh.vm.heap.objs[oid].props[mpi]
+                            if !bbp.vm.value.is_hole(mp.getter) {
+                                return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+                            }
+                            mp.value
+                        }
+                        .None => bbp.vm.value.js_null()
+                    }
+                    let meta_d: Option<light_cljs.compiler_data.DatumId> = if !bbp.vm.value.is_null(meta_v) && !bbp.vm.value.is_undefined(meta_v) {
+                        .Some(mh.vm_cljs_to_datum_inner(meta_v, depth + 1, mut arena, mut orig_ids)?)
+                    } else {
+                        .None
+                    }
+                    let inner_id = arena.map(move flat)
+                    let res_id = match meta_d {
+                        .Some(mid) => arena.with_meta(inner_id, mid) ?? inner_id
+                        .None => inner_id
+                    }
+                    if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+                    return .Ok(res_id)
+                }
+            }
+        }
+        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+    }
+
+    // 8. HashMapCell
+    if mh.proto_hash_map_oid != 0 && okind is .Plain && p_opt == .Some(mh.proto_hash_map_oid) {
+        let pairs: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = []
+        let hm_ok = false
+        if get_own_data_prop(mh.vm.heap, oid, "traversal$$LKEY") is .Some(tv) && bbp.vm.value.is_object(tv) {
+            let toid = bbp.vm.value.id(tv).to_u64()
+            if toid < mh.vm.heap.objs.len() && (mh.vm.heap.objs[toid].kind is .Array) {
+                let tn = mh.vm.heap.objs[toid].elems.len()
+                pairs.reserve(tn)
+                hm_ok = true
+                for i in 0..tn {
+                    let ev = mh.vm.heap.objs[toid].elems[i]
+                    if !bbp.vm.value.is_object(ev) { hm_ok = false; break }
+                    let enoid = bbp.vm.value.id(ev).to_u64()
+                    let .Some(ek) = get_own_data_prop(mh.vm.heap, enoid, "key") else { hm_ok = false; break }
+                    let .Some(evv) = get_own_data_prop(mh.vm.heap, enoid, "value") else { hm_ok = false; break }
+                    pairs.push((ek, evv))
+                }
+            }
+        } else {
+            let nil_ok = match get_own_data_prop(mh.vm.heap, oid, "nil$$LKEY") {
+                .Some(nv) => {
+                    if bbp.vm.value.is_null(nv) || bbp.vm.value.is_undefined(nv) {
+                        true
+                    } else if bbp.vm.value.is_object(nv) {
+                        let noid = bbp.vm.value.id(nv).to_u64()
+                        match (get_own_data_prop(mh.vm.heap, noid, "key"), get_own_data_prop(mh.vm.heap, noid, "value")) {
+                            (.Some(nk), .Some(nvv)) => { pairs.push((nk, nvv)); true }
+                            _ => false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .None => false
+            }
+            if nil_ok {
+                match get_own_data_prop(mh.vm.heap, oid, "root$$LKEY") {
+                    .Some(rv) => {
+                        if bbp.vm.value.is_null(rv) || bbp.vm.value.is_undefined(rv) {
+                            hm_ok = true
+                        } else {
+                            hm_ok = collect_trie_entries(mh.vm.heap, rv, mut pairs, true, 0)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        }
+        if hm_ok {
+            let flat: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(pairs.len() * 2)
+            for i in 0..pairs.len() {
+                flat.push(mh.vm_cljs_to_datum_inner(pairs[i].0, depth + 1, mut arena, mut orig_ids)?)
+                flat.push(mh.vm_cljs_to_datum_inner(pairs[i].1, depth + 1, mut arena, mut orig_ids)?)
+            }
+            let meta_v = match mh.vm.heap.get_prop_own_idx(oid, "meta$$LKEY") {
+                .Some(mpi) => {
+                    let mp = mh.vm.heap.objs[oid].props[mpi]
+                    if !bbp.vm.value.is_hole(mp.getter) {
+                        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+                    }
+                    mp.value
+                }
+                .None => bbp.vm.value.js_null()
+            }
+            let meta_d: Option<light_cljs.compiler_data.DatumId> = if !bbp.vm.value.is_null(meta_v) && !bbp.vm.value.is_undefined(meta_v) {
+                .Some(mh.vm_cljs_to_datum_inner(meta_v, depth + 1, mut arena, mut orig_ids)?)
+            } else {
+                .None
+            }
+            let inner_id = arena.map(move flat)
+            let res_id = match meta_d {
+                .Some(mid) => arena.with_meta(inner_id, mid) ?? inner_id
+                .None => inner_id
+            }
+            if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+            return .Ok(res_id)
+        }
+        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+    }
+
+    // 9. HashSetCell
+    if mh.proto_hash_set_oid != 0 && okind is .Plain && p_opt == .Some(mh.proto_hash_set_oid) {
+        if get_own_data_prop(mh.vm.heap, oid, "skind$$LKEY") is .Some(sk_v) && bbp.vm.value.is_string(sk_v) {
+            let sk = mh.vm.heap.str_as_utf8(sk_v)
+            if get_own_data_prop(mh.vm.heap, oid, "entries$$LKEY") is .Some(es_v) && bbp.vm.value.is_object(es_v) {
+                let eoid = bbp.vm.value.id(es_v).to_u64()
+                let raw_keys: Vec<bbp.vm.value.Value> = []
+                let hs_ok = false
+                if sk == "array-map" && eoid < mh.vm.heap.objs.len() && (mh.vm.heap.objs[eoid].kind is .Array) {
+                    let en = mh.vm.heap.objs[eoid].elems.len()
+                    raw_keys.reserve(en)
+                    hs_ok = true
+                    for i in 0..en {
+                        let ev = mh.vm.heap.objs[eoid].elems[i]
+                        if !bbp.vm.value.is_object(ev) { hs_ok = false; break }
+                        let .Some(ek) = get_own_data_prop(mh.vm.heap, bbp.vm.value.id(ev).to_u64(), "key") else { hs_ok = false; break }
+                        raw_keys.push(ek)
+                    }
+                } else if sk == "hash-map" && eoid < mh.vm.heap.objs.len() && (mh.vm.heap.objs[eoid].kind is .Plain) {
+                    let pairs: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = []
+                    let nil_ok = match get_own_data_prop(mh.vm.heap, eoid, "nil") {
+                        .Some(nv) => {
+                            if bbp.vm.value.is_null(nv) || bbp.vm.value.is_undefined(nv) {
+                                true
+                            } else if bbp.vm.value.is_object(nv) {
+                                match get_own_data_prop(mh.vm.heap, bbp.vm.value.id(nv).to_u64(), "key") {
+                                    .Some(nk) => { pairs.push((nk, bbp.vm.value.js_undefined())); true }
+                                    .None => false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        .None => false
+                    }
+                    if nil_ok {
+                        match get_own_data_prop(mh.vm.heap, eoid, "root") {
+                            .Some(rv) => {
+                                if bbp.vm.value.is_null(rv) || bbp.vm.value.is_undefined(rv) {
+                                    hs_ok = true
+                                } else {
+                                    hs_ok = collect_trie_entries(mh.vm.heap, rv, mut pairs, false, 0)
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                    if hs_ok {
+                        raw_keys.reserve(pairs.len())
+                        for i in 0..pairs.len() { raw_keys.push(pairs[i].0) }
+                    }
+                }
+                if hs_ok {
+                    let items: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(raw_keys.len())
+                    for i in 0..raw_keys.len() {
+                        items.push(mh.vm_cljs_to_datum_inner(raw_keys[i], depth + 1, mut arena, mut orig_ids)?)
+                    }
+                    let meta_v = match mh.vm.heap.get_prop_own_idx(oid, "meta$$LKEY") {
+                        .Some(mpi) => {
+                            let mp = mh.vm.heap.objs[oid].props[mpi]
+                            if !bbp.vm.value.is_hole(mp.getter) {
+                                return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+                            }
+                            mp.value
+                        }
+                        .None => bbp.vm.value.js_null()
+                    }
+                    let meta_d: Option<light_cljs.compiler_data.DatumId> = if !bbp.vm.value.is_null(meta_v) && !bbp.vm.value.is_undefined(meta_v) {
+                        .Some(mh.vm_cljs_to_datum_inner(meta_v, depth + 1, mut arena, mut orig_ids)?)
+                    } else {
+                        .None
+                    }
+                    let inner_id = arena.set(move items)
+                    let res_id = match meta_d {
+                        .Some(mid) => arena.with_meta(inner_id, mid) ?? inner_id
+                        .None => inner_id
+                    }
+                    if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+                    return .Ok(res_id)
+                }
+            }
+        }
+        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+    }
+
+    // 10. Plain Array (#js [])
+    if okind is .Array && mh.vm.heap.get_prop_own_idx(oid, "cljs$$lang$$kind$$$$LKEY").is_none() && !has_proto_kind(mh.vm.heap, oid) {
+        let alen = mh.vm.heap.objs[oid].elems.len()
+        let raw_elems: Vec<bbp.vm.value.Value> = Vec.with_capacity(alen)
+        for i in 0..alen {
+            let ev = mh.vm.heap.objs[oid].elems[i]
+            raw_elems.push(if bbp.vm.value.is_hole(ev) { bbp.vm.value.js_undefined() } else { ev })
+        }
+        let items: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(alen)
+        for i in 0..alen {
+            items.push(mh.vm_cljs_to_datum_inner(raw_elems[i], depth + 1, mut arena, mut orig_ids)?)
+        }
+        let meta_v = match mh.vm.heap.get_prop_own_idx(oid, "meta$$LKEY") {
+            .Some(mpi) => {
+                let mp = mh.vm.heap.objs[oid].props[mpi]
+                if !bbp.vm.value.is_hole(mp.getter) {
+                    return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+                }
+                mp.value
+            }
+            .None => bbp.vm.value.js_null()
+        }
+        let meta_d: Option<light_cljs.compiler_data.DatumId> = if !bbp.vm.value.is_null(meta_v) && !bbp.vm.value.is_undefined(meta_v) {
+            .Some(mh.vm_cljs_to_datum_inner(meta_v, depth + 1, mut arena, mut orig_ids)?)
+        } else {
+            .None
+        }
+        let vec_id = arena.vector(move items)
+        let inner_id = arena.compiler_literal(.JsArray, vec_id)
+        let res_id = match meta_d {
+            .Some(mid) => arena.with_meta(inner_id, mid) ?? inner_id
+            .None => inner_id
+        }
+        if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+        return .Ok(res_id)
+    }
+
+    // 11. Plain Object (#js {})
+    if okind is .Plain && (p_opt == .Some(mh.vm.heap.obj_proto) || p_opt.is_none())
+        && mh.vm.heap.get_prop_own_idx(oid, "cljs$$lang$$kind$$$$LKEY").is_none()
+        && !has_proto_kind(mh.vm.heap, oid) {
+        let raw_kvs: Vec<(str, bbp.vm.value.Value)> = []
+        let obj_ok = for i in 0..mh.vm.heap.objs[oid].props.len() {
+            let p = mh.vm.heap.objs[oid].props[i]
+            if p.sym >= 0 || !p.enumerable { continue }
+            if p.key == "meta$$LKEY" { continue }
+            if !bbp.vm.value.is_hole(p.getter) { break false }
+            raw_kvs.push((p.key.clone(), p.value))
+        } else { true }
+        if obj_ok {
+            let flat: Vec<light_cljs.compiler_data.DatumId> = Vec.with_capacity(raw_kvs.len() * 2)
+            for i in 0..raw_kvs.len() {
+                flat.push(arena.string(light_cljs.compiler_data.utf8_to_utf16(raw_kvs[i].0)))
+                flat.push(mh.vm_cljs_to_datum_inner(raw_kvs[i].1, depth + 1, mut arena, mut orig_ids)?)
+            }
+            let meta_v = match mh.vm.heap.get_prop_own_idx(oid, "meta$$LKEY") {
+                .Some(mpi) => {
+                    let mp = mh.vm.heap.objs[oid].props[mpi]
+                    if !bbp.vm.value.is_hole(mp.getter) {
+                        return mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+                    }
+                    mp.value
+                }
+                .None => bbp.vm.value.js_null()
+            }
+            let meta_d: Option<light_cljs.compiler_data.DatumId> = if !bbp.vm.value.is_null(meta_v) && !bbp.vm.value.is_undefined(meta_v) {
+                .Some(mh.vm_cljs_to_datum_inner(meta_v, depth + 1, mut arena, mut orig_ids)?)
+            } else {
+                .None
+            }
+            let map_id = arena.map(move flat)
+            let inner_id = arena.compiler_literal(.JsObject, map_id)
+            let res_id = match meta_d {
+                .Some(mid) => arena.with_meta(inner_id, mid) ?? inner_id
+                .None => inner_id
+            }
+            if orig_opt is .Some(o) { set_orig_id(mut orig_ids, res_id.index, o) }
+            return .Ok(res_id)
+        }
+    }
+
+    // 12. Fallback to JS mh.toDesc (LazySeq, Cons, Subvec, Record, TreeMap, TreeSet, custom ISeq/IWithMeta, errors)
+    mh.vm_cljs_to_datum_fallback(v, depth, mut arena, mut orig_ids)
+}
+
+priv fn MacroHost.vm_cljs_to_datum(
+    mut mh: MacroHost,
+    v: bbp.vm.value.Value,
+    mut arena: light_cljs.compiler_data.DatumArena,
+    mut orig_ids: Vec<u64>
+) -> Result<light_cljs.compiler_data.DatumId, str> needs { light_cljs.build_services.ResourceIo } {
+    mh.vm.heap.gc_inhibit += 1
+    let res = mh.vm_cljs_to_datum_inner(v, 0, mut arena, mut orig_ids)
+    mh.vm.heap.gc_inhibit -= 1
+    res
+}
+
+priv fn MacroHost.build_native_env(
+    mut mh: MacroHost,
+    locals: [str],
+    ctx_tag: u8,
+    line: u64,
+    col: u64
+) -> Result<bbp.vm.value.Value, str> {
+    let eb_val = mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.env_base_pi].value
+    if !bbp.vm.value.is_object(eb_val) {
+        return .Err("missing envBase")
+    }
+    let eb_oid = bbp.vm.value.id(eb_val).to_u64()
+    let .Some(eb_ns) = get_own_data_prop(mh.vm.heap, eb_oid, "ns") else { return .Err("missing envBase.ns") }
+    let .Some(eb_file) = get_own_data_prop(mh.vm.heap, eb_oid, "file") else { return .Err("missing envBase.file") }
+    let .Some(eb_rctx) = get_own_data_prop(mh.vm.heap, eb_oid, "rctx") else { return .Err("missing envBase.rctx") }
+    mh.vm.heap.gc_inhibit += 1
+    let locals_res: Result<bbp.vm.value.Value, str> = if locals.is_empty() {
+        .Ok(mh.empty_map_val)
+    } else {
+        let lp: Vec<bbp.vm.value.Value> = Vec.with_capacity(locals.len() * 2)
+        for i in 0..locals.len() {
+            let sym_v = mh.alloc_sym_native(.None, light_cljs.compiler_data.utf8_to_utf16(locals[i]), bbp.vm.value.js_null())
+            let inner_pair: Vec<bbp.vm.value.Value> = [mh.kw_name, sym_v]
+            let entry_map = mh.alloc_array_map_native(move inner_pair, .None)
+            lp.push(sym_v)
+            lp.push(entry_map)
+        }
+        if locals.len() <= 8 {
+            // Check duplicate local names (shadowing in nested lets) — fall back to mapFromArray if duplicates exist.
+            let has_dup = for i in 0..locals.len() {
+                let d = for j in 0..i {
+                    if locals[i] == locals[j] { break true }
+                } else { false }
+                if d { break true }
+            } else { false }
+            if !has_dup {
+                .Ok(mh.alloc_array_map_native(move lp, .None))
+            } else {
+                let arr_v = push_arr(mut mh.vm.heap, move lp)
+                let margs: [bbp.vm.value.Value; 1] = [arr_v]
+                let mr = mh.vm.call_fn(mh.fn_map_from_array, bbp.vm.value.js_undefined(), margs, MACRO_STEP_LIMIT)
+                if mr.status != .Returned { .Err(format_vm_err(mut mh, mr, "locals map fault")) } else { .Ok(mr.value) }
+            }
+        } else {
+            let arr_v = push_arr(mut mh.vm.heap, move lp)
+            let margs: [bbp.vm.value.Value; 1] = [arr_v]
+            let mr = mh.vm.call_fn(mh.fn_map_from_array, bbp.vm.value.js_undefined(), margs, MACRO_STEP_LIMIT)
+            if mr.status != .Returned { .Err(format_vm_err(mut mh, mr, "locals map fault")) } else { .Ok(mr.value) }
+        }
+    }
+    let env_res: Result<bbp.vm.value.Value, str> = match locals_res {
+        .Ok(locals_map) => {
+            let ctx_kw = if ctx_tag == 0 { mh.kw_expr } else if ctx_tag == 1 { mh.kw_stmt } else { mh.kw_ret }
+            let flat: Vec<bbp.vm.value.Value> = [
+                mh.kw_locals, locals_map,
+                mh.kw_ns, eb_ns,
+                mh.kw_ctx, ctx_kw,
+                mh.kw_file, eb_file,
+                mh.kw_line, bbp.vm.value.number(line.to_f64()),
+                mh.kw_col, bbp.vm.value.number(col.to_f64()),
+                mh.kw_rctx, eb_rctx
+            ]
+            .Ok(mh.alloc_array_map_native(move flat, .None))
+        }
+        .Err(e) => .Err(move e)
+    }
+    mh.vm.heap.gc_inhibit -= 1
+    move env_res
+}
+
+priv fn MacroHost.save_and_set_current_ns(mut mh: MacroHost, ns_obj_opt: Option<bbp.vm.value.Value>) {
+    let prev = mh.vm.heap.objs[mh.core_oid.to_u64()].props[mh.core_current_ns_pi].value
+    mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.saved_ns_pi].value = prev
+    if ns_obj_opt is .Some(nobj) && !bbp.vm.value.is_null(nobj) && !bbp.vm.value.is_undefined(nobj) {
+        mh.vm.heap.objs[mh.core_oid.to_u64()].props[mh.core_current_ns_pi].value = nobj
+    }
+}
+
+priv fn MacroHost.restore_current_ns(mut mh: MacroHost) {
+    let saved = mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.saved_ns_pi].value
+    mh.vm.heap.objs[mh.core_oid.to_u64()].props[mh.core_current_ns_pi].value = saved
+}
+
+priv fn MacroHost.extract_form_call_args(
+    mut mh: MacroHost,
+    form_val: bbp.vm.value.Value,
+    env_val: bbp.vm.value.Value,
+    list_items_opt: Option<Vec<bbp.vm.value.Value>>
+) -> Result<Vec<bbp.vm.value.Value>, str> {
+    if list_items_opt is .Some(items) {
+        let out: Vec<bbp.vm.value.Value> = Vec.with_capacity(if items.len() < 1 { 2 } else { items.len() + 1 })
+        out.push(form_val)
+        out.push(env_val)
+        for i in 1..items.len() { out.push(items[i]) }
+        return .Ok(move out)
+    }
+    let iargs: [bbp.vm.value.Value; 1] = [form_val]
+    let ir = mh.vm.call_fn(mh.fn_inspect, bbp.vm.value.js_undefined(), iargs, MACRO_STEP_LIMIT)
+    if ir.status != .Returned {
+        return .Err(format_vm_err(mut mh, ir, "macro form inspect fault"))
+    }
+    let iv = mh.vm.heap.get_prop(ir.value, "items")
+    if !bbp.vm.value.is_object(iv) {
+        return .Err("macro form is not sequential")
+    }
+    let ioid = bbp.vm.value.id(iv).to_u64()
+    if ioid >= mh.vm.heap.objs.len() || !(mh.vm.heap.objs[ioid].kind is .Array) {
+        return .Err("macro form items is not an array")
+    }
+    let n = mh.vm.heap.objs[ioid].elems.len()
+    let out: Vec<bbp.vm.value.Value> = Vec.with_capacity(if n < 1 { 2 } else { n + 1 })
+    out.push(form_val)
+    out.push(env_val)
+    for i in 1..n { out.push(mh.vm.heap.objs[ioid].elems[i]) }
+    .Ok(move out)
+}
+
+priv fn MacroHost.run_pending_triggers_and_se_io(mut mh: MacroHost, macro_ns: str) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+    if mh.dirty_triggers_oid != 0 && !mh.vm.heap.objs[mh.dirty_triggers_oid.to_u64()].elems.is_empty() {
+        let tr = mh.call_fn_io(mh.fn_retry_dirty, mh.mh_val, [])
+        mh.ensure_handles()
+        if mh.capture_needed_def() is .Some(nd) {
+            return .Err("needs deferred def: $nd")
+        }
+        if tr.status != .Returned {
+            return .Err(format_vm_err(mut mh, tr, "macro trigger fault"))
+        }
+    }
+    if mh.pending_ns_se_pi != std.u64.MAX && !macro_ns.is_empty() {
+        let cnt_v = mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.pending_ns_se_pi].value
+        if bbp.vm.value.is_number(cnt_v) && bbp.vm.value.num(cnt_v) > 0.0f64 {
+            let ns_v = mh.vm.heap.intern_str(macro_ns)
+            let se_args: [bbp.vm.value.Value; 1] = [ns_v]
+            let sr = mh.call_fn_io(mh.fn_run_ns_se, mh.mh_val, se_args)
+            mh.ensure_handles()
+            if mh.capture_needed_def() is .Some(nd) {
+                return .Err("needs deferred def: $nd")
+            }
+            if sr.status != .Returned {
+                return .Err(format_vm_err(mut mh, sr, "macro ns side-effect fault"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn MacroHost.finish_native_macro_result(
+    mut mh: MacroHost,
+    res: bbp.vm.eval_core.EvalResult,
+    key: str,
+    form: light_cljs.compiler_data.Form,
+    form_root: light_cljs.compiler_data.FormId
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo } {
+    mh.ensure_handles()
+    if mh.capture_needed_def() is .Some(nd) {
+        mh.restore_current_ns()
+        mh.clear_ids_and_literals()
+        return .Err("needs deferred def: $nd")
+    }
+    if res.status != .Returned {
+        mh.restore_current_ns()
+        mh.clear_ids_and_literals()
+        return .Err(format_vm_err(mut mh, res, "macro expansion fault"))
+    }
+    let out_arena = light_cljs.compiler_data.DatumArena.new()
+    let orig_ids: Vec<u64> = []
+    let out_res = mh.vm_cljs_to_datum(res.value, mut out_arena, mut orig_ids)
+    mh.ensure_handles()
+    mh.restore_current_ns()
+    mh.clear_ids_and_literals()
+    if mh.capture_needed_def() is .Some(nd) {
+        return .Err("needs deferred def: $nd")
+    }
+    let out_id = out_res?
+    if bbp.vm.reclaim.needs_collect(mh.vm.heap) {
+        mh.collect_garbage()
+    }
+    let has_orig = !orig_ids.is_empty()
+    let (m_ns, m_name) = split_macro_key(key)
+    let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
+    .Ok(light_cljs.compiler_data.Form.from_bridge_expansion_at(move out_arena, out_id, form, form_root, origin, orig_ids.view_of(), has_orig))
 }
 
 priv fn opt_u16_to_vm(mut h: bbp.vm.eval_core.VmHeap, opt: Option<Vec<u16>>) -> bbp.vm.value.Value {
@@ -4964,6 +6933,69 @@ pub fn MacroHost.expand_macro_fast_at_io(
         mh.cached_env_ns = env_static.ns.clone()
         mh.cached_env_sig = env_static.sig
     }
+    if mh.native_bridge_ready() {
+        let .Some(f_val) = get_own_data_prop(mh.vm.heap, mh.macros_oid.to_u64(), key) else {
+            return .Err("Error: missing macro: $key")
+        }
+        mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.needed_def_pi].value = bbp.vm.value.js_null()
+        mh.clear_ids_and_literals()
+        let eb_val = mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.env_base_pi].value
+        let ns_obj_opt: Option<bbp.vm.value.Value> = if bbp.vm.value.is_object(eb_val) {
+            get_own_data_prop(mh.vm.heap, bbp.vm.value.id(eb_val).to_u64(), "nsObj")
+        } else {
+            .None
+        }
+        mh.save_and_set_current_ns(ns_obj_opt)
+        let prev_exp = mh.in_macro_expansion
+        let prev_ns = mh.analyzing_ns.clone()
+        mh.in_macro_expansion = true
+        if mh.analyzing_ns.is_empty() && !env_static.ns.is_empty() {
+            mh.analyzing_ns = env_static.ns.clone()
+        }
+        let (m_ns_trig, _) = split_macro_key(key)
+        if mh.run_pending_triggers_and_se_io(m_ns_trig) is .Err(e) {
+            mh.in_macro_expansion = prev_exp
+            mh.analyzing_ns = move prev_ns
+            mh.restore_current_ns()
+            mh.clear_ids_and_literals()
+            return .Err(move e)
+        }
+        let env_val = match mh.build_native_env(locals, ctx_tag, line, col) {
+            .Ok(ev) => ev
+            .Err(e) => {
+                mh.in_macro_expansion = prev_exp
+                mh.analyzing_ns = move prev_ns
+                mh.restore_current_ns()
+                mh.clear_ids_and_literals()
+                return .Err(move e)
+            }
+        }
+        let (form_val, list_items_opt) = match mh.datum_to_vm_cljs(form.arena, form.data[form_root.index], true) {
+            .Ok(t) => move t
+            .Err(e) => {
+                mh.in_macro_expansion = prev_exp
+                mh.analyzing_ns = move prev_ns
+                mh.restore_current_ns()
+                mh.clear_ids_and_literals()
+                return .Err(move e)
+            }
+        }
+        let call_args = match mh.extract_form_call_args(form_val, env_val, list_items_opt) {
+            .Ok(ca) => move ca
+            .Err(e) => {
+                mh.in_macro_expansion = prev_exp
+                mh.analyzing_ns = move prev_ns
+                mh.restore_current_ns()
+                mh.clear_ids_and_literals()
+                return .Err(move e)
+            }
+        }
+        let res = mh.call_fn_io(f_val, bbp.vm.value.js_undefined(), call_args.view_of())
+        mh.macro_call_count += 1
+        mh.in_macro_expansion = prev_exp
+        mh.analyzing_ns = move prev_ns
+        return mh.finish_native_macro_result(res, key, form, form_root)
+    }
     mh.vm.heap.gc_inhibit += 1
     let key_val = mh.vm.heap.intern_str(key)
     let form_desc = datum_to_vm_desc(mut mh.vm.heap, form.arena, form.data[form_root.index], true)
@@ -5029,6 +7061,26 @@ pub fn MacroHost.expand_core_js_obj_io(
     let _ = ctx_tag
     let _ = line
     let _ = col
+    if mh.native_bridge_ready() {
+        let .Some(f_val) = get_own_data_prop(mh.vm.heap, mh.macros_oid.to_u64(), "cljs.core/js-obj") else {
+            return .Err("Error: missing macro: cljs.core/js-obj")
+        }
+        mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.needed_def_pi].value = bbp.vm.value.js_null()
+        mh.clear_ids_and_literals()
+        mh.save_and_set_current_ns(.None)
+        let (form_val, list_items_opt) = match mh.datum_to_vm_cljs(form.arena, form.data[form.root.index], true) {
+            .Ok(t) => move t
+            .Err(e) => { mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
+        }
+        let em = mh.empty_map_val
+        let call_args = match mh.extract_form_call_args(form_val, em, list_items_opt) {
+            .Ok(ca) => move ca
+            .Err(e) => { mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
+        }
+        let res = mh.call_fn_io(f_val, bbp.vm.value.js_undefined(), call_args.view_of())
+        mh.macro_call_count += 1
+        return mh.finish_native_macro_result(res, "cljs.core/js-obj", form, form.root)
+    }
     mh.vm.heap.gc_inhibit += 1
     let key_val = mh.vm.heap.intern_str("cljs.core/js-obj")
     let form_desc = datum_to_vm_desc(mut mh.vm.heap, form.arena, form.data[form.root.index], true)
@@ -5140,6 +7192,69 @@ pub fn MacroHost.expand_macro_fast_at_jit_io(
         mh.cached_env_ns = env_static.ns.clone()
         mh.cached_env_sig = env_static.sig
     }
+    if mh.native_bridge_ready() {
+        let .Some(f_val) = get_own_data_prop(mh.vm.heap, mh.macros_oid.to_u64(), key) else {
+            return .Err("Error: missing macro: $key")
+        }
+        mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.needed_def_pi].value = bbp.vm.value.js_null()
+        mh.clear_ids_and_literals()
+        let eb_val = mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.env_base_pi].value
+        let ns_obj_opt: Option<bbp.vm.value.Value> = if bbp.vm.value.is_object(eb_val) {
+            get_own_data_prop(mh.vm.heap, bbp.vm.value.id(eb_val).to_u64(), "nsObj")
+        } else {
+            .None
+        }
+        mh.save_and_set_current_ns(ns_obj_opt)
+        let prev_exp = mh.in_macro_expansion
+        let prev_ns = mh.analyzing_ns.clone()
+        mh.in_macro_expansion = true
+        if mh.analyzing_ns.is_empty() && !env_static.ns.is_empty() {
+            mh.analyzing_ns = env_static.ns.clone()
+        }
+        let (m_ns_trig, _) = split_macro_key(key)
+        if mh.run_pending_triggers_and_se_io(m_ns_trig) is .Err(e) {
+            mh.in_macro_expansion = prev_exp
+            mh.analyzing_ns = move prev_ns
+            mh.restore_current_ns()
+            mh.clear_ids_and_literals()
+            return .Err(move e)
+        }
+        let env_val = match mh.build_native_env(locals, ctx_tag, line, col) {
+            .Ok(ev) => ev
+            .Err(e) => {
+                mh.in_macro_expansion = prev_exp
+                mh.analyzing_ns = move prev_ns
+                mh.restore_current_ns()
+                mh.clear_ids_and_literals()
+                return .Err(move e)
+            }
+        }
+        let (form_val, list_items_opt) = match mh.datum_to_vm_cljs(form.arena, form.data[form_root.index], true) {
+            .Ok(t) => move t
+            .Err(e) => {
+                mh.in_macro_expansion = prev_exp
+                mh.analyzing_ns = move prev_ns
+                mh.restore_current_ns()
+                mh.clear_ids_and_literals()
+                return .Err(move e)
+            }
+        }
+        let call_args = match mh.extract_form_call_args(form_val, env_val, list_items_opt) {
+            .Ok(ca) => move ca
+            .Err(e) => {
+                mh.in_macro_expansion = prev_exp
+                mh.analyzing_ns = move prev_ns
+                mh.restore_current_ns()
+                mh.clear_ids_and_literals()
+                return .Err(move e)
+            }
+        }
+        let res = mh.call_fn_jit_io(f_val, bbp.vm.value.js_undefined(), call_args.view_of())
+        mh.macro_call_count += 1
+        mh.in_macro_expansion = prev_exp
+        mh.analyzing_ns = move prev_ns
+        return mh.finish_native_macro_result(res, key, form, form_root)
+    }
     mh.vm.heap.gc_inhibit += 1
     let key_val = mh.vm.heap.intern_str(key)
     let form_desc = datum_to_vm_desc(mut mh.vm.heap, form.arena, form.data[form_root.index], true)
@@ -5201,6 +7316,49 @@ pub fn MacroHost.expand_macro_jit_io(
     mh.sync_definitions_io(prog)?
     mh.ensure_macro_installed_io(key)?
     mh.ensure_handles()
+    if mh.native_bridge_ready() {
+        let .Some(f_val) = get_own_data_prop(mh.vm.heap, mh.macros_oid.to_u64(), key) else {
+            return .Err("Error: missing macro: $key")
+        }
+        mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.needed_def_pi].value = bbp.vm.value.js_null()
+        mh.clear_ids_and_literals()
+        mh.save_and_set_current_ns(.None)
+        let prev_exp = mh.in_macro_expansion
+        mh.in_macro_expansion = true
+        let (m_ns_trig, _) = split_macro_key(key)
+        if mh.run_pending_triggers_and_se_io(m_ns_trig) is .Err(e) {
+            mh.in_macro_expansion = prev_exp
+            mh.restore_current_ns()
+            mh.clear_ids_and_literals()
+            return .Err(move e)
+        }
+        let (form_val, list_items_opt) = match mh.datum_to_vm_cljs(form.arena, form.data[form.root.index], true) {
+            .Ok(t) => move t
+            .Err(e) => { mh.in_macro_expansion = prev_exp; mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
+        }
+        let (env_val, _) = match mh.datum_to_vm_cljs(env_arena, env_id, false) {
+            .Ok(t) => move t
+            .Err(e) => { mh.in_macro_expansion = prev_exp; mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
+        }
+        let env_ns_r = mh.vm.call_fn(mh.fn_core_get, bbp.vm.value.js_undefined(), [env_val, mh.kw_ns], MACRO_STEP_LIMIT)
+        if env_ns_r.status == .Returned && !bbp.vm.value.is_null(env_ns_r.value) && !bbp.vm.value.is_undefined(env_ns_r.value) {
+            let sym_r = mh.vm.call_fn(mh.fn_core_get, bbp.vm.value.js_undefined(), [env_ns_r.value, mh.kw_name], MACRO_STEP_LIMIT)
+            if sym_r.status == .Returned && !bbp.vm.value.is_null(sym_r.value) && !bbp.vm.value.is_undefined(sym_r.value) {
+                let ns_obj_r = mh.vm.call_fn(mh.fn_create_ns, bbp.vm.value.js_undefined(), [sym_r.value], MACRO_STEP_LIMIT)
+                if ns_obj_r.status == .Returned && !bbp.vm.value.is_null(ns_obj_r.value) && !bbp.vm.value.is_undefined(ns_obj_r.value) {
+                    mh.vm.heap.objs[mh.core_oid.to_u64()].props[mh.core_current_ns_pi].value = ns_obj_r.value
+                }
+            }
+        }
+        let call_args = match mh.extract_form_call_args(form_val, env_val, list_items_opt) {
+            .Ok(ca) => move ca
+            .Err(e) => { mh.in_macro_expansion = prev_exp; mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
+        }
+        let res = mh.call_fn_jit_io(f_val, bbp.vm.value.js_undefined(), call_args.view_of())
+        mh.macro_call_count += 1
+        mh.in_macro_expansion = prev_exp
+        return mh.finish_native_macro_result(res, key, form, form.root)
+    }
     mh.vm.heap.gc_inhibit += 1
     let key_val = mh.vm.heap.intern_str(key)
     let form_desc = datum_to_vm_desc(mut mh.vm.heap, form.arena, form.data[form.root.index], true)
@@ -5242,6 +7400,49 @@ pub fn MacroHost.expand_macro_io(
     mh.sync_definitions_io(prog)?
     mh.ensure_macro_installed_io(key)?
     mh.ensure_handles()
+    if mh.native_bridge_ready() {
+        let .Some(f_val) = get_own_data_prop(mh.vm.heap, mh.macros_oid.to_u64(), key) else {
+            return .Err("Error: missing macro: $key")
+        }
+        mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.needed_def_pi].value = bbp.vm.value.js_null()
+        mh.clear_ids_and_literals()
+        mh.save_and_set_current_ns(.None)
+        let prev_exp = mh.in_macro_expansion
+        mh.in_macro_expansion = true
+        let (m_ns_trig, _) = split_macro_key(key)
+        if mh.run_pending_triggers_and_se_io(m_ns_trig) is .Err(e) {
+            mh.in_macro_expansion = prev_exp
+            mh.restore_current_ns()
+            mh.clear_ids_and_literals()
+            return .Err(move e)
+        }
+        let (form_val, list_items_opt) = match mh.datum_to_vm_cljs(form.arena, form.data[form.root.index], true) {
+            .Ok(t) => move t
+            .Err(e) => { mh.in_macro_expansion = prev_exp; mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
+        }
+        let (env_val, _) = match mh.datum_to_vm_cljs(env_arena, env_id, false) {
+            .Ok(t) => move t
+            .Err(e) => { mh.in_macro_expansion = prev_exp; mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
+        }
+        let env_ns_r = mh.vm.call_fn(mh.fn_core_get, bbp.vm.value.js_undefined(), [env_val, mh.kw_ns], MACRO_STEP_LIMIT)
+        if env_ns_r.status == .Returned && !bbp.vm.value.is_null(env_ns_r.value) && !bbp.vm.value.is_undefined(env_ns_r.value) {
+            let sym_r = mh.vm.call_fn(mh.fn_core_get, bbp.vm.value.js_undefined(), [env_ns_r.value, mh.kw_name], MACRO_STEP_LIMIT)
+            if sym_r.status == .Returned && !bbp.vm.value.is_null(sym_r.value) && !bbp.vm.value.is_undefined(sym_r.value) {
+                let ns_obj_r = mh.vm.call_fn(mh.fn_create_ns, bbp.vm.value.js_undefined(), [sym_r.value], MACRO_STEP_LIMIT)
+                if ns_obj_r.status == .Returned && !bbp.vm.value.is_null(ns_obj_r.value) && !bbp.vm.value.is_undefined(ns_obj_r.value) {
+                    mh.vm.heap.objs[mh.core_oid.to_u64()].props[mh.core_current_ns_pi].value = ns_obj_r.value
+                }
+            }
+        }
+        let call_args = match mh.extract_form_call_args(form_val, env_val, list_items_opt) {
+            .Ok(ca) => move ca
+            .Err(e) => { mh.in_macro_expansion = prev_exp; mh.restore_current_ns(); mh.clear_ids_and_literals(); return .Err(move e) }
+        }
+        let res = mh.call_fn_io(f_val, bbp.vm.value.js_undefined(), call_args.view_of())
+        mh.macro_call_count += 1
+        mh.in_macro_expansion = prev_exp
+        return mh.finish_native_macro_result(res, key, form, form.root)
+    }
     mh.vm.heap.gc_inhibit += 1
     let key_val = mh.vm.heap.intern_str(key)
     let form_desc = datum_to_vm_desc(mut mh.vm.heap, form.arena, form.data[form.root.index], true)
@@ -5413,6 +7614,50 @@ pub fn MacroHost.call_compiler_data_reader_io(
     let tag_key = name_key_str(tag)
     mh.ensure_data_reader_installed_io(tag_key, is_default)?
     mh.ensure_handles()
+    if mh.native_bridge_ready() && mh.reader_mode_pi != std.u64.MAX {
+        let f_val = if is_default {
+            mh.vm.heap.get_prop(mh.mh_val, "defaultDataReader")
+        } else {
+            match get_own_data_prop(mh.vm.heap, mh.data_readers_oid.to_u64(), tag_key) {
+                .Some(fv) => fv
+                .None => return .Err("Error: missing data reader: $tag_key")
+            }
+        }
+        if bbp.vm.value.is_null(f_val) || bbp.vm.value.is_undefined(f_val) {
+            return .Err("Error: missing data reader: $tag_key")
+        }
+        let prev_rm = mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.reader_mode_pi].value
+        mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.reader_mode_pi].value = bbp.vm.value.boolean(true)
+        mh.clear_ids_and_literals()
+        let val_v = match mh.datum_to_vm_cljs(arena, val_id, false) {
+            .Ok((vv, _)) => vv
+            .Err(e) => {
+                mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.reader_mode_pi].value = prev_rm
+                mh.clear_ids_and_literals()
+                return .Err(move e)
+            }
+        }
+        let res = if is_default {
+            let sym_v = mh.alloc_sym_native(tag.ns, tag.name, bbp.vm.value.js_null())
+            let dargs: [bbp.vm.value.Value; 2] = [sym_v, val_v]
+            mh.call_fn_io(f_val, bbp.vm.value.js_undefined(), dargs)
+        } else {
+            let dargs: [bbp.vm.value.Value; 1] = [val_v]
+            mh.call_fn_io(f_val, bbp.vm.value.js_undefined(), dargs)
+        }
+        mh.ensure_handles()
+        mh.vm.heap.objs[mh.mh_oid.to_u64()].props[mh.reader_mode_pi].value = prev_rm
+        if res.status != .Returned {
+            mh.clear_ids_and_literals()
+            return .Err(format_vm_err(mut mh, res, "data reader fault"))
+        }
+        let out_arena = light_cljs.compiler_data.DatumArena.new()
+        let orig_ids: Vec<u64> = []
+        let out_res = mh.vm_cljs_to_datum(res.value, mut out_arena, mut orig_ids)
+        mh.clear_ids_and_literals()
+        let out_id = out_res?
+        return .Ok(.Some((move out_arena, out_id)))
+    }
     mh.vm.heap.gc_inhibit += 1
     let key_val = mh.vm.heap.intern_str(tag_key)
     let val_desc = datum_to_vm_desc(mut mh.vm.heap, arena, val_id, false)

@@ -557,6 +557,7 @@ pub fn method_try_enter(
 
     let ctx = std.ffi.MutPtr.from_raw<u64>(mc.ctx_buf.addr)
     let arg_start = fr.local_base + f.locals.to_u64()
+    let n_params = f.params.to_u64()
     let undef = bbp.vm.value.js_undefined().word
 
     for _attempt in 0..8u64 {
@@ -575,6 +576,8 @@ pub fn method_try_enter(
         for j in 0..6u64 {
             let av = if j < fr.argc && arg_start + j < h.locals.len() {
                 h.locals[arg_start + j].word
+            } else if j < fr.argc && j < n_params && fr.local_base + j < h.locals.len() {
+                h.locals[fr.local_base + j].word
             } else {
                 undef
             }
