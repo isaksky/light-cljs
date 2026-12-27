@@ -16,7 +16,7 @@
   (js* "~{s}.replace(/([\\uD800-\\uDBFF])([\\uDC00-\\uDFFF])/g, '$2$1').split('').reverse().join('')"))
 
 (defn- replace* [s match replacement first?]
-  (js* "((s, match, replacement, first, vec) => {
+  (js* "((s, match, replacement, firstOnly, asVector) => {
     if (typeof s !== 'string') throw new TypeError('replace requires a string');
     if (typeof match === 'string') {
       if (typeof replacement !== 'string') throw new TypeError('literal replacement requires a string');
@@ -26,7 +26,7 @@
         if (index < 0) return result + s.substring(cursor);
         result += s.substring(cursor, index) + replacement;
         cursor = index + match.length;
-        if (first) return result + s.substring(cursor);
+        if (firstOnly) return result + s.substring(cursor);
         if (match.length === 0) {
           if (cursor === s.length) return result;
           result += s.charAt(cursor++);
@@ -35,12 +35,12 @@
       return result;
     }
     if (!(match instanceof RegExp)) throw new TypeError('Invalid match arg: ' + match);
-    const regex = new RegExp(match.source, match.flags.replace(/[gy]/g, '') + (first ? '' : 'g'));
+    const regex = new RegExp(match.source, match.flags.replace(/[gy]/g, '') + (firstOnly ? '' : 'g'));
     if (typeof replacement === 'string') return s.replace(regex, replacement);
     return s.replace(regex, (...args) => {
-      const end = args.length - (typeof args[args.length - 1] === 'object' ? 3 : 2);
-      const matches = args.slice(0, end);
-      return replacement.call(null, matches.length === 1 ? matches[0] : vec(matches));
+      const captureEnd = args.length - (typeof args[args.length - 1] === 'object' ? 3 : 2);
+      const matches = args.slice(0, captureEnd);
+      return replacement.call(null, matches.length === 1 ? matches[0] : asVector(matches));
     });
   })(~{s}, ~{match}, ~{replacement}, ~{first?}, ~{vec})"))
 

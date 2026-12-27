@@ -149,12 +149,8 @@ impl ShortNames {
         for (index, (stem, _)) in ranked.into_iter().enumerate() {
             let code = short_code(index);
             if slot_stem(&stem) {
-                if let Some(core) = stem.strip_prefix("cljs$core$") {
-                    table.push('.');
-                    table.push_str(core);
-                } else {
-                    table.push_str(&stem);
-                }
+                table.push('.');
+                table.push_str(&stem["cljs$core$".len()..]);
                 table.push(' ');
                 table.push_str(&code);
                 table.push(' ');
@@ -206,18 +202,15 @@ fn shortened_stem(stem: &str) -> bool {
 }
 
 /// Whether `protocolSlot` can name the keyed name of `stem` from a
-/// protocol's key without the text naming it: a protocol marker, or a slot
+/// protocol's key without the text naming it: a marker or a slot
 /// of a core protocol (`cljs$core$`), which the runtime's own lookups name
 /// from their keys. The masks and the kind, cell and record names
-/// (`cljs$lang$`) it never names, and a program protocol's slots `Advanced`
-/// output names where the runtime needs them: its `protocolMethod`'s
+/// (`cljs$lang$`) it never names, and a program protocol's slots and markers `Advanced`
+/// output names where the runtime needs them: its `protocol` marker, `protocolMethod`'s
 /// `names` and its method entries' slots (`crate::emitter`'s
 /// `object_methods`), so the runtime never builds them.
 fn slot_stem(stem: &str) -> bool {
-    stem.contains('$')
-        && !stem.starts_with("cljs$lang$")
-        && crate::analyzer::protocol_member(stem)
-        && (stem.ends_with('$') || stem.starts_with("cljs$core$"))
+    stem.starts_with("cljs$core$") && crate::analyzer::protocol_member(stem)
 }
 
 /// The code of the short name ranked `index`: one of [`CODE_DIGITS`], then
@@ -745,8 +738,7 @@ mod tests {
         assert_eq!(
             key.apply(text),
             "a.$q7kx0abca; c.$q7kx0abcb; d.$q7kx0abcc; e.$q7kx0abce; f.$q7kx0abcd; \
-             \" .IAssociative$_contains_key_QMARK_$arity$2 a .ICounted$ b \
-             my$ns$P$ c \""
+             \" .IAssociative$_contains_key_QMARK_$arity$2 a .ICounted$ b \""
         );
     }
 

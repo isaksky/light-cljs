@@ -4135,12 +4135,19 @@ mod tests {
                 at += 1;
                 continue;
             }
+            if text == "const"
+                && other == Some("let")
+                && left_resolution.statements.iter().any(|&(start, _)| start == index)
+            {
+                at += 1;
+                continue;
+            }
             let Some(occurrence) = left_resolution.occurrences[index] else {
                 if index >= 2
                     && left[index - 1].text(original) == "."
                     && matches!(
                         left[index - 2].text(original),
-                        "kindHooks" | "protocolHooks"
+                        "kindHooks" | "protocolHooks" | "hostHooks" | "multiHooks" | "typeHooks" | "operationPaths"
                     )
                 {
                     let property = other.unwrap();

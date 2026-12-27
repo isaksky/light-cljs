@@ -8944,3 +8944,25 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
     fields.forEach((field, i) => assert.equal(core.get(value, k(field)), i));
   }
 }
+
+// A supplied marker slot must agree with a direct predicate even when
+// no protocol object has been constructed yet.
+{
+  const key = "checks/Marker", slot = "$abcd1234x";
+  const receiver = {};
+  runtime.extendInstance(receiver, [[slot]], true);
+  assert.equal(runtime.protocolPredicate(null, key, receiver, slot), true);
+  const proto = runtime.protocol(key, slot);
+  assert.equal(runtime.protocolPredicate(proto, key, receiver, false), true);
+  assert.equal(runtime.protocolPredicate(proto, key, {}, false), false);
+}
+
+// Replacing a hash-trie leaf must also replace its literal-position
+// reference. Nil and undefined compare equal and keep the first key.
+{
+  const m = runtime.mapFromArray([kw, 1, null, 2, kw, 3, undefined, 4], "hash-map");
+  assert.equal(c.count(m), 2);
+  assert.equal(runtime.get(m, kw), 3);
+  assert.equal(runtime.get(m, null), 4);
+  assert.deepEqual(m.lit$LKEY.map(e => [e.key, e.value]), [[kw, 3], [null, 4]]);
+}

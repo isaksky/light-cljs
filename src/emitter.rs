@@ -4382,6 +4382,21 @@ impl<'a, 's> Emitter<'a, 's> {
         }
     }
 
+    fn keep_edit_batches(&mut self, core: crate::CoreFnId, arity: Option<usize>) {
+        match core {
+            crate::CoreFnId::Assoc if arity.is_none_or(|n| n >= 6) => {
+                self.keep_runtime("assocBatches")
+            }
+            crate::CoreFnId::Conj if arity.is_none_or(|n| (3..=33).contains(&n)) => {
+                self.keep_runtime("conjBatches")
+            }
+            crate::CoreFnId::Dissoc if arity.is_none_or(|n| n >= 4) => {
+                self.keep_runtime("dissocBatches")
+            }
+            _ => {}
+        }
+    }
+
     /// At `Advanced`, keep the unit declaring `binding` in the slice although
     /// the output does not read it: the runtime reaches it through a hook that
     /// its install effect fills in (`typeHooks`).
@@ -6995,6 +7010,12 @@ impl<'a, 's> Emitter<'a, 's> {
             _ => None,
         };
         match (core, args) {
+            (C::Distinct, [] | [_]) if inference.facts().core_slots_runtime_only() => {
+                self.write_runtime_read(RuntimeName::direct("distinctKeys", None), NameUse::Call);
+                self.output.push('(');
+                self.arguments(args);
+                self.output.push(')');
+            }
             (C::Add, []) => self.output.push('0'),
             (C::Multiply, []) => self.output.push('1'),
             (C::Add | C::Multiply, [value]) => self.value(*value),
@@ -10804,12 +10825,31 @@ impl<'a, 's> Emitter<'a, 's> {
                 MethodDispatch::Builtin(name) => {
                     // The runtime's branches for the values of a core protocol
                     // wait for its unit (`PROTOCOL_ROOTS`).
+                    if name.starts_with("Object/")
+                        || (name == "IFn/-invoke" && method.rest.is_some())
+                    {
+                        self.keep_runtime("complexMethods");
+                    }
                     let protocol = name.split_once('/').map_or(name.as_str(), |(p, _)| p);
                     if let Some(root) = crate::runtime_slice::PROTOCOL_ROOTS
                         .iter()
                         .find(|root| **root == protocol)
                     {
                         self.keep_runtime(root);
+                    }
+                    if arity == 0
+                        && self.names_program_slots()
+                        && slots != EntrySlots::None
+                        && name.contains('/')
+                    {
+                        if slots == EntrySlots::AfterFunction {
+                            self.string_units(&name.encode_utf16().collect::<Vec<_>>());
+                            self.output.push_str(", 0, null, ");
+                        }
+                        let marker = crate::rta::protocol_slot(name, 0);
+                        write_string(&mut self.output, marker.encode_utf16(), false);
+                        self.output.push(']');
+                        continue;
                     }
                     self.string_units(&name.encode_utf16().collect::<Vec<_>>());
                     name == "IFn/-invoke"
@@ -11230,6 +11270,7 @@ impl<'a, 's> Emitter<'a, 's> {
                 } else {
                     NameUse::Value
                 };
+                self.keep_edit_batches(*core, None);
                 self.write_runtime_read(RuntimeName::core(core.runtime_name()), used);
             }
             ExprKind::Local(local) => self.local_value(*local),
@@ -11896,6 +11937,12 @@ impl<'a, 's> Emitter<'a, 's> {
                             .encode_utf16()
                             .collect::<Vec<_>>(),
                     );
+                    if self.names_program_slots() {
+                        let key = format!("{}/{}", binding.namespace, binding.name);
+                        let marker = crate::rta::protocol_slot(&key, 0);
+                        self.output.push_str(", ");
+                        write_string(&mut self.output, marker.encode_utf16(), false);
+                    }
                     self.output.push(')');
                     if !declared {
                         self.output.push_str(separator);
@@ -12057,7 +12104,14 @@ impl<'a, 's> Emitter<'a, 's> {
                     self.string_units(&key.encode_utf16().collect::<Vec<_>>());
                     self.output.push_str(", ");
                     self.value(*value);
-                    write!(self.output, ", {})", direct).unwrap();
+                    if *direct && self.names_program_slots() {
+                        let marker = crate::rta::protocol_slot(key, 0);
+                        self.output.push_str(", ");
+                        write_string(&mut self.output, marker.encode_utf16(), false);
+                        self.output.push(')');
+                    } else {
+                        write!(self.output, ", {})", direct).unwrap();
+                    }
                 }
             }
             ExprKind::ExtendType {
@@ -12947,6 +13001,7 @@ impl<'a, 's> Emitter<'a, 's> {
                             && core.operation().value == crate::core_operations::Type::FN
                             && !self.replaced(core.runtime_name()))
                 {
+                    self.keep_edit_batches(core, Some(args.len()));
                     // `rt$add(1, 2)`: a core operation in a unit binding of its
                     // own. Only called, its value does not escape, so the slice
                     // leaves out its variadic arity ABI (`install:` units).
@@ -12962,7 +13017,37 @@ impl<'a, 's> Emitter<'a, 's> {
                     self.output.push_str(&text);
                     self.site = site;
                     self.output.push('(');
-                    self.arguments(args);
+                    // The callback itself never escapes these builtins. A
+                    // one-argument comp, in contrast, returns its argument.
+                    for (i, &arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            self.output.push_str(", ");
+                        }
+                        let callback = match core {
+                            crate::CoreFnId::Mapv | crate::CoreFnId::SortBy => {
+                                i == 0 && args.len() >= 2
+                            }
+                            crate::CoreFnId::Comp => args.len() > 1,
+                            _ => false,
+                        };
+                        if callback
+                            && self.replaced_core.is_some()
+                            && !self.replaced(core.runtime_name())
+                            && let ExprKind::CoreFn(
+                                f @ (crate::CoreFnId::KeyProtocol | crate::CoreFnId::ValProtocol),
+                            ) = self.program.exprs[arg.0].kind
+                            && !self.replaced(f.runtime_name())
+                        {
+                            let text = self.runtime_read(
+                                RuntimeName::core(f.runtime_name()),
+                                Some(arg),
+                                NameUse::Call,
+                            );
+                            self.output.push_str(&text);
+                        } else {
+                            self.value(arg);
+                        }
+                    }
                     self.output.push(')');
                     return;
                 }

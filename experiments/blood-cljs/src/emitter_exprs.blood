@@ -1301,6 +1301,7 @@ priv fn Emitter.object_methods(
                 }
                 write_string_str(mut e.output, name, true)
                 is_ifn = name == "IFn/-invoke"
+                if name.starts_with("Object/") || (is_ifn && method.rest.is_some()) { e.keep_runtime("complexMethods") }
                 if name.starts_with("Object/") {
                     is_obj_method = true
                     let b: [u8] = name

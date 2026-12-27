@@ -1230,9 +1230,15 @@ fn terse_runtime(source: &str, out: &Path) -> String {
         parsed.len()
     )
     .unwrap();
-    // Both hook tables are private, never aliased, and accessed only by
+    // These hook tables are private, never aliased, and accessed only by
     // dot notation. Allocate one spelling per property across all units,
     // independent of which slices and chunks a build eventually keeps.
+    let private_hooks = |text: &str| {
+        matches!(
+            text,
+            "kindHooks" | "protocolHooks" | "hostHooks" | "multiHooks" | "typeHooks" | "operationPaths"
+        )
+    };
     let mut hook_names = HashMap::new();
     let mut short = js_syntax::NameGenerator::default();
     let mut globals = BTreeSet::new();
@@ -1263,19 +1269,34 @@ fn terse_runtime(source: &str, out: &Path) -> String {
                 Join::Keep => {}
             }
             let text = token.text(source);
-            if matches!(text, "kindHooks" | "protocolHooks") {
+            if private_hooks(text) {
                 assert!(
                     matches!(tokens[position + 1].text(source), "." | "="),
                     "private runtime hook tables must use direct property access"
                 );
             }
+            // Runtime declarations are private and never reassigned through
+            // user code. Use one lexical keyword across adjacent units.
+            if text == "const"
+                && resolution
+                    .statements
+                    .iter()
+                    .any(|&(start, _)| start == position)
+            {
+                writer.write(
+                    Shape {
+                        kind: Kind::Name,
+                        text,
+                    },
+                    "let",
+                    token.newline_before,
+                );
+                continue;
+            }
             let Some(occurrence) = resolution.occurrences[position] else {
                 if position >= 2
                     && tokens[position - 1].text(source) == "."
-                    && matches!(
-                        tokens[position - 2].text(source),
-                        "kindHooks" | "protocolHooks"
-                    )
+                    && private_hooks(tokens[position - 2].text(source))
                 {
                     let property = hook_names
                         .entry(text)
@@ -1348,7 +1369,7 @@ fn terse_runtime(source: &str, out: &Path) -> String {
         // that the unit before it in a slice ends with.
         let keyword = |token: usize| {
             let text = tokens[token].text(source);
-            matches!(text, "let" | "const").then_some(text)
+            matches!(text, "let" | "const").then_some("let")
         };
         let opens = resolution
             .statements
@@ -1464,7 +1485,9 @@ fn shows_name(
     let Some(token) = declaration.token else {
         return false;
     };
-    if declaration.scope == 0 && declaration.name.ends_with("Cell") {
+    if declaration.scope == 0
+        && (declaration.name.ends_with("Cell") || declaration.name.ends_with("CellCopy"))
+    {
         return false;
     }
     let text = |index: usize| tokens.get(index).map(|token| token.text(source));

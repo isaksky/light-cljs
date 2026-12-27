@@ -4982,3 +4982,75 @@ fn array_map_batch_dissoc_keeps_order_without_transients() {
     }
     check_array_map_batch_slice(program, "PersistentArrayMapValue.dissocBatch");
 }
+
+#[test]
+fn fixed_collection_edits_do_not_keep_variadic_batch_paths() {
+    let source = "(let [m (assoc (hash-map :a 1) :b 2)] (pr-str (conj [] (dissoc m :a))))";
+    let app = prepared(source, OptimizationLevel::Advanced);
+    for unit in &app.retention().units {
+        assert!(
+            !unit.name.ends_with("Batch") && unit.name != "batchSlot",
+            "{}",
+            unit.name
+        );
+    }
+    assert_eq!(same_at_every_level(source), "[{:b 2}]\n");
+}
+
+#[test]
+fn distinct_uses_private_persistent_keys_only_without_core_extensions() {
+    let source = r#"
+        (let [xs [nil 1 2 3 4 5 6 7 8 9 10 9 nil :a :a [1] [1]]]
+          (pr-str [(vec (distinct xs)) (into [] (distinct) xs)]))"#;
+    let app = prepared(source, OptimizationLevel::Advanced);
+    assert!(
+        app.retention()
+            .units
+            .iter()
+            .any(|u| u.name == "distinctKeys")
+    );
+    assert!(
+        !app.retention()
+            .units
+            .iter()
+            .any(|u| u.name == "PersistentHashSetValue")
+    );
+    assert_eq!(
+        same_at_every_level(source),
+        "[[nil 1 2 3 4 5 6 7 8 9 10 :a [1]] [nil 1 2 3 4 5 6 7 8 9 10 :a [1]]]\n"
+    );
+    let extended = "(extend-type PersistentHashSet ICollection (-conj [s x] s)) (pr-str (vec (distinct [1 1])))";
+    assert_eq!(same_at_every_level(extended), "[1 1]\n");
+}
+
+#[test]
+fn fixed_callable_types_skip_extended_method_installation() {
+    let fixed = r#"
+        (deftype Adder [n] IFn (-invoke [_ x] (+ n x)))
+        (let [a (Adder. 4) b (reify IFn (-invoke [_] 3))]
+          (pr-str [(a 2) (b) (apply a [3])]))"#;
+    let extended = r#"
+        (deftype Named [s] Object (toString [_] s))
+        (.toString (Named. "text"))"#;
+    for (source, expected, needs_extended) in
+        [(fixed, "[6 3 7]\n", false), (extended, "text\n", true)]
+    {
+        let app = prepared(source, OptimizationLevel::Advanced);
+        assert_eq!(
+            app.retention()
+                .units
+                .iter()
+                .any(|u| u.name == "installMethods.extended"),
+            needs_extended,
+        );
+        assert_eq!(same_at_every_level(source), expected);
+    }
+}
+
+#[test]
+fn read_only_entry_callbacks_do_not_keep_protocol_mutation() {
+    let source = "(pr-str (mapv val (sort-by (comp name key) {:b 2 :a 1})))";
+    let app = prepared(source, OptimizationLevel::Advanced);
+    assert!(!app.retention().units.iter().any(|u| u.name == "extendType"));
+    assert_eq!(same_at_every_level(source), "[1 2]\n");
+}

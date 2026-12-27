@@ -164,7 +164,7 @@ fn runtime_key_placeholders_end_keyed_names() {
             .map(|error| error.message)
             .collect::<Vec<_>>()
     };
-    let unit = "  function mungeMember(name) { return name.replace(/[-:+><=~!@#'\"%^&*|{}[\\]\\/\\\\?]/g, c => memberMunging[c]); }\n";
+    let unit = "  function mungeMember(name) { return /^[a-zA-Z0-9_$]+$/.test(name) ? name : name.replace(/[-:+><=~!@#'\"%^&*|{}[\\]\\/\\\\?]/g, c => memberMunging[c]); }\n";
     assert!(ANNOTATED_RUNTIME.contains(unit));
     // Each text is a member call on the unit's result (light-cljs-1017).
     let with = |text: &str| {
@@ -507,6 +507,7 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "arrayMapOfLiteral",
     "entryPrototype",
     "MapEntryType.lean",
+    "keywordBatch",
     // The constructor of vector literals that only `Advanced` output calls
     // (light-cljs-1023).
     "vectorOfTail",
@@ -543,6 +544,7 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "isSetSite",
     "isRecordSite",
     "isDerefSite",
+    "distinctKeys",
     "mapEntry.equiv",
     // The lookups' own paths where a program writes a core protocol
     // method's member by name (light-cljs-1066), and the seq walk's
@@ -573,6 +575,7 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "protocolFallback",
     "multiTables",
     "addMethodDirect",
+    "removeLocalWatch",
     // Rooted directly at repeated unary updates on a map literal.
     "repeatUpdateLiteral",
     // Direct-root Var constructor for immutable top-level definitions at
@@ -601,6 +604,7 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "ClassBrand",
     "ClassBrand.types",
     "defineClass",
+    "recordFromLiteral",
     // Direct 2-arity `filter`/`remove` helpers that only `Advanced` output
     // calls when full `filter`/`remove` are not already kept (light-cljs-1205).
     "filterSeq",
@@ -608,6 +612,7 @@ const UNREACHABLE_FROM_EXPORTS: &[&str] = &[
     "filterSeq.chunked",
     "filterSeq.filter",
     "removeSeq",
+    "strScalar",
 ];
 
 /// The string-literal protocol method keys of `text` (`"IHash/-hash"`), each
@@ -634,27 +639,26 @@ fn method_keys(text: &str) -> Vec<(&str, bool)> {
 }
 
 /// The number and the core protocol method key, or core protocol, that a
-/// unit resolves for the protocol machinery, `methodKeys[30] =
-/// methodKey("ILookup/-lookup");` (light-cljs-358). The generic operations
-/// read it as `methodKeys[30]`.
+/// unit registers for the protocol machinery, `keyTexts[30] =
+/// "ILookup/-lookup";` (light-cljs-358). The generic operations
+/// read it as `methodKeys(30)`.
 fn key_install(text: &str) -> Option<(usize, &str)> {
     text.lines().find_map(|line| {
         let (number, call) = line
             .trim()
-            .strip_prefix("methodKeys[")?
-            .split_once("] = methodKey(\"")?;
-        Some((number.parse().ok()?, call.strip_suffix("\");")?))
+            .strip_prefix("keyTexts[")?
+            .split_once("] = \"")?;
+        Some((number.parse().ok()?, call.strip_suffix("\";")?))
     })
 }
 
-/// The numbers of the resolved keys a unit reads (`methodKeys[30]`), other
+/// The numbers of the resolved keys a unit reads (`methodKeys(30)`), other
 /// than the one it installs.
 fn key_reads(text: &str) -> Vec<usize> {
-    text.match_indices("methodKeys[")
+    text.match_indices("methodKeys(")
         .filter_map(|(start, needle)| {
             let after = &text[start + needle.len()..];
-            let (number, rest) = after.split_once(']')?;
-            (!rest.starts_with(" = methodKey(")).then(|| number.parse().ok())?
+            after.split_once(')')?.0.parse().ok()
         })
         .collect()
 }
@@ -923,6 +927,30 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
                     }
                 })
                 .collect()
+        } else if unit.name == "installMethods.extended" {
+            // Only these callers can merge existing entries, install Object
+            // or variadic methods, or roll back an installation.
+            [
+                "complexMethods",
+                "declarationTransaction",
+                "extendInstance",
+                "extendType",
+            ]
+            .into_iter()
+            .map(|name| manifest.unit_of(name).unwrap())
+            .collect()
+        } else if unit.name.ends_with("Batch") {
+            // These optional fast paths have ordinary single-edit fallbacks.
+            // The emitter roots the flag for a large call or an escaped value.
+            let flag = match unit.name {
+                "PersistentVectorValue.conjBatch" => "conjBatches",
+                "PersistentArrayMapValue.assocBatch" | "PersistentHashMapValue.assocBatch" => {
+                    "assocBatches"
+                }
+                "PersistentArrayMapValue.dissocBatch" => "dissocBatches",
+                _ => panic!("unknown batch effect {}", unit.name),
+            };
+            vec![manifest.unit_of(flag).unwrap()]
         } else if unit.name.starts_with("operationPaths.") {
             // A unit putting an operation's own path in front of its
             // upstream-shaped path (`operationPaths.count`, light-cljs-1078)
@@ -1191,7 +1219,9 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `PersistentVectorValue.conjBatch` (light-cljs-1268).
     // `PersistentArrayMapValue.assocBatch` (light-cljs-1266).
     // `PersistentArrayMapValue.dissocBatch` (light-cljs-1267).
-    assert_eq!(checked, 670);
+    // SymbolCell.printKey when a namespace map may contain symbol keys.
+    // installMethods.extended for Object, variadic and live declarations.
+    assert_eq!(checked, 672);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1754,11 +1784,11 @@ fn kind_hooks_are_installed_wherever_their_kind_can_be_built() {
     // Ordinary records inherit their kind. Classes and journaled types
     // install it directly. Both paths still require recordMethods.
     let decorate_type = body(manifest.unit_named("decorateType").unwrap().0);
-    assert!(decorate_type.contains("record && typeHooks.recordBase(Type)"));
+    assert!(decorate_type.contains("record && typeHooks.recordBase(Type, fresh)"));
     assert!(decorate_type.contains("if (!base) p.cljs$lang$kind$$LKEY = record ? 65 : 64;"));
     let records = body(manifest.unit_named("recordMethods").unwrap().0);
     assert!(records.contains("base.cljs$lang$kind$$LKEY = 65;"));
-    assert!(records.contains("Type.prototype = Object.create(base);"));
+    assert!(records.contains("Type.prototype = new RecordBase();"));
     // So the hooks a record reaches (`makeMap.seq`, `makeMap.print`,
     // `str.collections`, ...) wait for `recordMethods`, which only a program
     // with records keeps; none waits for `makeType`, which every `deftype`
@@ -1904,10 +1934,9 @@ fn kind_hooks_skip_records() {
         waits_for(effect, "getOf");
     }
     assert!(
-        body("installMethods.ILookupLookupKey")
-            .contains("methodKeys[30] = methodKey(\"ILookup/-lookup\");")
+        body("installMethods.ILookupLookupKey").contains("keyTexts[30] = \"ILookup/-lookup\";")
     );
-    assert!(body("getOf").contains("protocolHooks.programMethod?.(value, methodKeys[30]"));
+    assert!(body("getOf").contains("protocolHooks.programMethod?.(value, methodKeys(30)"));
 }
 
 /// `PROTOCOL_ROOTS` are exactly the core protocols that conditional effects
@@ -2280,7 +2309,20 @@ fn every_unit_is_reachable_from_the_export_list() {
         .chain(TYPE_STATICS)
         .map(|&name| light_cljs::runtime_slice::member_unit(name).unwrap())
         .map(|flag| manifest.unit_of(flag).expect("a member's flag"));
-    let reachable = manifest.reachable(manifest.export_roots().into_iter().chain(flags));
+    let edits = [
+        "assocBatches",
+        "conjBatches",
+        "dissocBatches",
+        "complexMethods",
+    ]
+    .map(|flag| manifest.unit_of(flag).expect("a batch edit flag"));
+    let reachable = manifest.reachable(
+        manifest
+            .export_roots()
+            .into_iter()
+            .chain(flags)
+            .chain(edits),
+    );
     let unreachable = manifest
         .units
         .iter()
@@ -2477,12 +2519,12 @@ fn type_brands_are_compile_time_units_no_other_unit_requires() {
 
 /// The generic operations pass the protocol lookups (`ownMethod`,
 /// `extendedMethod`, `builtin`, `ownProtocol` and the `satisfies` hooks) a key
-/// resolved where the runtime loads, read by number (`methodKeys[30]`), never
+/// resolved on first use, read by number (`methodKeys(30)`), never
 /// a key's text, which the lookups sliced and looked up in maps on every call
 /// wherever `installMethods` is kept (light-cljs-358). Every number read has
 /// one install, and the lookups take nothing apart.
 #[test]
-fn protocol_lookups_take_keys_resolved_at_load() {
+fn protocol_lookups_take_keys_resolved_on_demand() {
     let manifest = manifest();
     let body = |unit: usize| &ANNOTATED_RUNTIME[manifest.units[unit].body_range.clone()];
     let mut installed = std::collections::BTreeMap::new();

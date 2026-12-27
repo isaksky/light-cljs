@@ -928,7 +928,7 @@
   // `fast` and `direct` as that lookup takes them. Only the fallbacks call
   // it, after their nil, array and string answers.
   function fallbackMethod(value, slot, hook, n, arity, fast, direct) {
-    return value?.cljs$lang$kind$$LKEY < 64 && Object.getPrototypeOf(value)?.[slot] || hook?.(value, methodKeys[n], arity, fast, direct);
+    return value?.cljs$lang$kind$$LKEY < 64 && Object.getPrototypeOf(value)?.[slot] || hook?.(value, methodKeys(n), arity, fast, direct);
   }
   //@unit unsupported
   // The upstream-shaped paths' error for a value without the operation.
@@ -1014,7 +1014,7 @@
   // Each character `memberMunging` names is replaced; a name without one,
   // most fields', is given back as it is, with no array built
   // (light-cljs-1017).
-  function mungeMember(name) { return name.replace(/[-:+><=~!@#'"%^&*|{}[\]\/\\?]/g, c => memberMunging[c]); }
+  function mungeMember(name) { return /^[a-zA-Z0-9_$]+$/.test(name) ? name : name.replace(/[-:+><=~!@#'"%^&*|{}[\]\/\\?]/g, c => memberMunging[c]); }
   //@unit protocolSentinel requires: runtimeKey
   // One per key on the page: copies of a build share markers (docs/value-layout.md, section 1).
   const protocolSentinel = Symbol.for("light-cljs.protocol" + runtimeKey), protocolSlots = new Map();
@@ -1026,18 +1026,18 @@
   // At `:advanced` the output writer writes every keyed name short, `$`, the
   // key and a code of one or two letters (docs/value-layout.md, section 1,
   // "Short names at `:advanced`"), and for the placeholder here the codes of
-  // the core protocols' slots (with "." for "cljs$core$") and the markers, " stem code
+  // the core protocols' slots and markers (with "." for "cljs$core$"), " stem code
   // stem code ", so that `protocolSlot` names those as the text does; a
-  // program protocol's slots the text names where they are needed
+  // program protocol's slots and marker the text names where needed
   // (`protocolMethod`, `installMethods`). Elsewhere it stays the
   // placeholder and every name is whole.
   const protocolSlotCodes = "$LNAMES";
   //@unit protocolSlot requires: mungeMember, protocolSlotCodes, protocolSlots, runtimeKey
   // `spelled`, the slot as the text names it, is the answer from then on.
   function protocolSlot(key, arity, spelled) {
-    let slots = protocolSlots.get(key) ?? protocolSlots.set(key, new Map()).get(key), hit;
-    if (spelled) return slots.set(arity, spelled), spelled;
-    if ((hit = slots.get(arity)) !== void 0) return hit;
+    let slots = protocolSlots.get(key) ?? protocolSlots.set(key, Object.create(null)).get(key), hit;
+    if (spelled) return slots[arity] = spelled;
+    if ((hit = slots[arity]) !== void 0) return hit;
     const slash = key.indexOf("/"), qualified = !arity ? slash >= 0 : key.indexOf("/", slash + 1) >= 0,
       ns = qualified ? key.slice(0, slash) : "cljs.core",
       rem = qualified ? key.slice(slash + 1) : key,
@@ -1052,29 +1052,22 @@
       code = protocolSlotCodes.indexOf(" " + token + " ") + token.length + 2,
       slot = arity && stem.startsWith("cljs$core$IFn$_invoke$arity$") ? stem
         : code > token.length + 1 ? runtimeKey + protocolSlotCodes.slice(code, protocolSlotCodes.indexOf(" ", code)) : stem + "$LKEY";
-    return slots.set(arity, slot), slot;
+    return slots[arity] = slot;
   }
-  //@unit methodKeys
-  // The resolved keys (`methodKey`) the generic operations dispatch, by a
-  // number each: the key of `ILookup/-lookup` is number 30, which the unit
-  // `installMethods.ILookupLookupKey` installs.
-  const methodKeys = [];
+  //@unit methodKeys requires: protocolHooks
+  // The slice installs only the text of each reachable key. Resolve masks
+  // and slots on first dispatch, leaving unused fallbacks cold.
+  function methodKeys(i) {
+    const key = keyTexts[i];
+    return typeof key === "string" ? keyTexts[i] = protocolHooks.methodKey(key) : key;
+  }
+  const keyTexts = [];
   //@unit methodKey requires: protocolMasks, protocolSlot
   // A core protocol method's key, or a core protocol's name, resolved once
-  // (light-cljs-358): the protocol lookups (`ownMethod`, `extendedMethod`,
-  // `builtin`, `ownProtocol` and the `satisfies` hooks) take it in place of
-  // the key's text and read the protocol's mask property and bit, its marker
-  // and the method's slot for each arity from it, where they sliced the text
-  // and looked it up in maps on every call. The protocol machinery
-  // (`installMethods`) resolves each key a generic operation dispatches as it
-  // loads, into `methodKeys` under a number of its own, from which the
-  // operation reads it with a constant index; a program without protocol
-  // implementations resolves none, and the operation, which then finds no
-  // protocol lookup, reads none. `info` is that of `extendedMethod` and the
-  // `satisfies` hooks, which `extend-type` and `specify!` keep, filled in on
-  // their first call with the key, as it reads protocols that load later.
+  // (light-cljs-358). Its info and dispatch cell are filled on demand,
+  // because protocol declarations can load later.
   function methodKey(key) {
-    const name = key.split("/")[0], mask = protocolMasks.get(name) ?? ["", 0];
+    const slash = key.indexOf("/"), name = slash < 0 ? key : key.slice(0, slash), mask = protocolMasks.get(name) ?? ["", 0];
     // `slots` holds the method's slot name by arity, each named on its first
     // dispatch (`keySlot`): naming every arity of every key as the runtime
     // loads took more memory than the evaluator's smallest heaps allow. It
@@ -1084,210 +1077,177 @@
   //@unit keySlot requires: protocolSlot
   // The slot name of a resolved key's method for `arity`, named once.
   function keySlot(key, arity) { return key.slots[arity] ?? (key.slots[arity] = protocolSlot(key.key, arity)); }
-  //@unit installMethods.methodKey effect: installMethods when: coreMethod requires: methodKey,
+  //@unit installMethods.methodKey effect: installMethods when: coreMethod, methodKeys requires: methodKey,
   //@ protocolHooks
   protocolHooks.methodKey = methodKey;
-  //@unit installMethods.FnKey effect: installMethods when: isFn requires: methodKey, methodKeys
-  methodKeys[0] = methodKey("Fn");
+  //@unit installMethods.FnKey effect: installMethods when: isFn requires: keyTexts
+  keyTexts[0] = "Fn";
   //@unit installMethods.IAssociativeAssocKey effect: installMethods when: bSetOverrides, assocOf,
-  //@ assocPath requires: methodKey, methodKeys
-  methodKeys[1] = methodKey("IAssociative/-assoc");
+  //@ assocPath requires: keyTexts
+  keyTexts[1] = "IAssociative/-assoc";
   //@unit installMethods.IAssociativeContainsKeyKey effect: installMethods when: containsOf,
-  //@ containsPath requires: methodKey, methodKeys
-  methodKeys[2] = methodKey("IAssociative/-contains-key?");
-  //@unit installMethods.IAssociativeKey effect: installMethods when: isAssociative requires: methodKey,
-  //@ methodKeys
-  methodKeys[3] = methodKey("IAssociative");
-  //@unit installMethods.IChunkedNextKey effect: installMethods when: chunkNext requires: methodKey,
-  //@ methodKeys
-  methodKeys[4] = methodKey("IChunkedNext");
-  //@unit installMethods.IChunkedSeqKey effect: installMethods when: isChunkedSeq requires: methodKey,
-  //@ methodKeys
-  methodKeys[5] = methodKey("IChunkedSeq");
-  //@unit installMethods.ICloneableKey effect: installMethods when: isCloneable requires: methodKey,
-  //@ methodKeys
-  methodKeys[6] = methodKey("ICloneable");
+  //@ containsPath requires: keyTexts
+  keyTexts[2] = "IAssociative/-contains-key?";
+  //@unit installMethods.IAssociativeKey effect: installMethods when: isAssociative requires: keyTexts
+  keyTexts[3] = "IAssociative";
+  //@unit installMethods.IChunkedNextKey effect: installMethods when: chunkNext requires: keyTexts
+  keyTexts[4] = "IChunkedNext";
+  //@unit installMethods.IChunkedSeqKey effect: installMethods when: isChunkedSeq requires: keyTexts
+  keyTexts[5] = "IChunkedSeq";
+  //@unit installMethods.ICloneableKey effect: installMethods when: isCloneable requires: keyTexts
+  keyTexts[6] = "ICloneable";
   //@unit installMethods.ICollectionConjKey effect: installMethods when: conjOf, conjOwn, conjPath
-  //@ requires: methodKey, methodKeys
-  methodKeys[7] = methodKey("ICollection/-conj");
-  //@unit installMethods.ICollectionKey effect: installMethods when: isColl requires: methodKey,
-  //@ methodKeys
-  methodKeys[8] = methodKey("ICollection");
-  //@unit installMethods.IComparableCompareKey effect: installMethods when: compareKeys requires: methodKey,
-  //@ methodKeys
-  methodKeys[9] = methodKey("IComparable/-compare");
+  //@ requires: keyTexts
+  keyTexts[7] = "ICollection/-conj";
+  //@unit installMethods.ICollectionKey effect: installMethods when: isColl requires: keyTexts
+  keyTexts[8] = "ICollection";
+  //@unit installMethods.IComparableCompareKey effect: installMethods when: compareKeys requires: keyTexts
+  keyTexts[9] = "IComparable/-compare";
   //@unit installMethods.ICountedCountKey effect: installMethods when: bSetOverrides, countOf,
-  //@ countPath requires: methodKey, methodKeys
-  methodKeys[10] = methodKey("ICounted/-count");
+  //@ countPath requires: keyTexts
+  keyTexts[10] = "ICounted/-count";
   //@unit installMethods.ICountedKey effect: installMethods when: accumulatingCount, classEquiv,
-  //@ equalPairOf, isCounted, isEmpty, objectEquiv, structuralEqualPair requires: methodKey,
-  //@ methodKeys
-  methodKeys[11] = methodKey("ICounted");
+  //@ equalPairOf, isCounted, isEmpty, objectEquiv, structuralEqualPair requires: keyTexts
+  keyTexts[11] = "ICounted";
   //@unit installMethods.IDerefDerefKey effect: installMethods when: derefProtocol,
-  //@ Loadable.dispatch requires: methodKey, methodKeys
-  methodKeys[12] = methodKey("IDeref/-deref");
-  //@unit installMethods.IDropKey effect: installMethods when: drop requires: methodKey, methodKeys
-  methodKeys[13] = methodKey("IDrop");
-  //@unit installMethods.IEditableCollectionKey effect: installMethods when: into requires: methodKey,
-  //@ methodKeys
-  methodKeys[14] = methodKey("IEditableCollection");
+  //@ Loadable.dispatch requires: keyTexts
+  keyTexts[12] = "IDeref/-deref";
+  //@unit installMethods.IDropKey effect: installMethods when: drop requires: keyTexts
+  keyTexts[13] = "IDrop";
+  //@unit installMethods.IEditableCollectionKey effect: installMethods when: into requires: keyTexts
+  keyTexts[14] = "IEditableCollection";
   //@unit installMethods.IEmptyableCollectionEmptyKey effect: installMethods when: bSetOverrides,
-  //@ empty requires: methodKey, methodKeys
-  methodKeys[15] = methodKey("IEmptyableCollection/-empty");
-  //@unit installMethods.IEncodeClojureKey effect: installMethods when: jsToClj requires: methodKey,
-  //@ methodKeys
-  methodKeys[16] = methodKey("IEncodeClojure");
-  //@unit installMethods.IEncodeJSKey effect: installMethods when: cljToJs, keyToJs requires: methodKey,
-  //@ methodKeys
-  methodKeys[17] = methodKey("IEncodeJS");
+  //@ empty requires: keyTexts
+  keyTexts[15] = "IEmptyableCollection/-empty";
+  //@unit installMethods.IEncodeClojureKey effect: installMethods when: jsToClj requires: keyTexts
+  keyTexts[16] = "IEncodeClojure";
+  //@unit installMethods.IEncodeJSKey effect: installMethods when: cljToJs, keyToJs requires: keyTexts
+  keyTexts[17] = "IEncodeJS";
   //@unit installMethods.IEquivEquivKey effect: installMethods when: equalPairOf, equalPairPath,
-  //@ keywordLookupEquiv, objectEquiv requires: methodKey, methodKeys
-  methodKeys[18] = methodKey("IEquiv/-equiv");
-  //@unit installMethods.IFindFindKey effect: installMethods when: find requires: methodKey,
-  //@ methodKeys
-  methodKeys[19] = methodKey("IFind/-find");
-  //@unit installMethods.IFindKey effect: installMethods when: isIFind requires: methodKey,
-  //@ methodKeys
-  methodKeys[20] = methodKey("IFind");
-  //@unit installMethods.IFnKey effect: installMethods when: isIFn requires: methodKey, methodKeys
-  methodKeys[21] = methodKey("IFn");
+  //@ keywordLookupEquiv, objectEquiv requires: keyTexts
+  keyTexts[18] = "IEquiv/-equiv";
+  //@unit installMethods.IFindFindKey effect: installMethods when: find requires: keyTexts
+  keyTexts[19] = "IFind/-find";
+  //@unit installMethods.IFindKey effect: installMethods when: isIFind requires: keyTexts
+  keyTexts[20] = "IFind";
+  //@unit installMethods.IFnKey effect: installMethods when: isIFn requires: keyTexts
+  keyTexts[21] = "IFn";
   //@unit installMethods.IHashHashKey effect: installMethods when: hashOf, hashPath, hashStructural
-  //@ requires: methodKey, methodKeys
-  methodKeys[22] = methodKey("IHash/-hash");
-  //@unit installMethods.IHashKey effect: installMethods when: hashOf, hashPath requires: methodKey,
-  //@ methodKeys
-  methodKeys[23] = methodKey("IHash");
+  //@ requires: keyTexts
+  keyTexts[22] = "IHash/-hash";
+  //@unit installMethods.IHashKey effect: installMethods when: hashOf, hashPath requires: keyTexts
+  keyTexts[23] = "IHash";
   //@unit installMethods.IIndexedKey effect: installMethods when: isIndexed, nthOf, nthPath
-  //@ requires: methodKey, methodKeys
-  methodKeys[24] = methodKey("IIndexed");
+  //@ requires: keyTexts
+  keyTexts[24] = "IIndexed";
   //@unit installMethods.IIndexedNthKey effect: installMethods when: mapConj, nthOf, nthPath,
-  //@ subvec, SubvecValue requires: methodKey, methodKeys
-  methodKeys[25] = methodKey("IIndexed/-nth");
+  //@ subvec, SubvecValue requires: keyTexts
+  keyTexts[25] = "IIndexed/-nth";
   //@unit installMethods.IIterableIteratorKey effect: installMethods when: iterator, reduceOf
-  //@ requires: methodKey, methodKeys
-  methodKeys[26] = methodKey("IIterable/-iterator");
+  //@ requires: keyTexts
+  keyTexts[26] = "IIterable/-iterator";
   //@unit installMethods.IIterableKey effect: installMethods when: isIterable, reducePath,
-  //@ sequenceIterator requires: methodKey, methodKeys
-  methodKeys[27] = methodKey("IIterable");
+  //@ sequenceIterator requires: keyTexts
+  keyTexts[27] = "IIterable";
   //@unit installMethods.IKVReduceKvReduceKey effect: installMethods when: reduceKvOf, reduceKvPath
-  //@ requires: methodKey, methodKeys
-  methodKeys[28] = methodKey("IKVReduce/-kv-reduce");
-  //@unit installMethods.IListKey effect: installMethods when: isList requires: methodKey,
-  //@ methodKeys
-  methodKeys[29] = methodKey("IList");
-  //@unit installMethods.ILookupLookupKey effect: installMethods when: getOf, getPath requires: methodKey,
-  //@ methodKeys
-  methodKeys[30] = methodKey("ILookup/-lookup");
+  //@ requires: keyTexts
+  keyTexts[28] = "IKVReduce/-kv-reduce";
+  //@unit installMethods.IListKey effect: installMethods when: isList requires: keyTexts
+  keyTexts[29] = "IList";
+  //@unit installMethods.ILookupLookupKey effect: installMethods when: getOf, getPath requires: keyTexts
+  keyTexts[30] = "ILookup/-lookup";
   //@unit installMethods.IMapDissocKey effect: installMethods when: bSetOverrides, dissocOf,
-  //@ dissocPath requires: methodKey, methodKeys
-  methodKeys[31] = methodKey("IMap/-dissoc");
-  //@unit installMethods.IMapEntryKey effect: installMethods when: isMapEntry requires: methodKey,
-  //@ methodKeys
-  methodKeys[32] = methodKey("IMapEntry");
+  //@ dissocPath requires: keyTexts
+  keyTexts[31] = "IMap/-dissoc";
+  //@unit installMethods.IMapEntryKey effect: installMethods when: isMapEntry requires: keyTexts
+  keyTexts[32] = "IMapEntry";
   //@unit installMethods.IMapKey effect: installMethods when: isMap, mapEquiv, structuralEqualPair
-  //@ requires: methodKey, methodKeys
-  methodKeys[33] = methodKey("IMap");
-  //@unit installMethods.IMetaKey effect: installMethods when: printsMeta requires: methodKey,
-  //@ methodKeys
-  methodKeys[34] = methodKey("IMeta");
+  //@ requires: keyTexts
+  keyTexts[33] = "IMap";
+  //@unit installMethods.IMetaKey effect: installMethods when: printsMeta requires: keyTexts
+  keyTexts[34] = "IMeta";
   //@unit installMethods.IMetaMetaKey effect: installMethods when: bSetOverrides, metaOf,
-  //@ metaSupported requires: methodKey, methodKeys
-  methodKeys[35] = methodKey("IMeta/-meta");
-  //@unit installMethods.INamedKey effect: installMethods when: name, namespace requires: methodKey,
-  //@ methodKeys
-  methodKeys[36] = methodKey("INamed");
-  //@unit installMethods.INamedNameKey effect: installMethods when: name requires: methodKey,
-  //@ methodKeys
-  methodKeys[37] = methodKey("INamed/-name");
-  //@unit installMethods.INamedNamespaceKey effect: installMethods when: namespace requires: methodKey,
-  //@ methodKeys
-  methodKeys[38] = methodKey("INamed/-namespace");
-  //@unit installMethods.INextKey effect: installMethods when: KeySeqCell requires: methodKey,
-  //@ methodKeys
-  methodKeys[39] = methodKey("INext");
-  //@unit installMethods.INextNextKey effect: installMethods when: nextOf, nextPath requires: methodKey,
-  //@ methodKeys
-  methodKeys[40] = methodKey("INext/-next");
+  //@ metaSupported requires: keyTexts
+  keyTexts[35] = "IMeta/-meta";
+  //@unit installMethods.INamedKey effect: installMethods when: name, namespace requires: keyTexts
+  keyTexts[36] = "INamed";
+  //@unit installMethods.INamedNameKey effect: installMethods when: name requires: keyTexts
+  keyTexts[37] = "INamed/-name";
+  //@unit installMethods.INamedNamespaceKey effect: installMethods when: namespace requires: keyTexts
+  keyTexts[38] = "INamed/-namespace";
+  //@unit installMethods.INextKey effect: installMethods when: KeySeqCell requires: keyTexts
+  keyTexts[39] = "INext";
+  //@unit installMethods.INextNextKey effect: installMethods when: nextOf, nextPath requires: keyTexts
+  keyTexts[40] = "INext/-next";
   //@unit installMethods.IPrintWithWriterPrWriterKey effect: installMethods when: printWriterImpl
-  //@ requires: methodKey, methodKeys
-  methodKeys[41] = methodKey("IPrintWithWriter/-pr-writer");
+  //@ requires: keyTexts
+  keyTexts[41] = "IPrintWithWriter/-pr-writer";
   //@unit installMethods.IRecordKey effect: installMethods when: isRecord, mapEquiv,
-  //@ structuralEqualPair requires: methodKey, methodKeys
-  methodKeys[42] = methodKey("IRecord");
-  //@unit installMethods.IReduceKey effect: installMethods when: isReduceable requires: methodKey,
-  //@ methodKeys
-  methodKeys[43] = methodKey("IReduce");
+  //@ structuralEqualPair requires: keyTexts
+  keyTexts[42] = "IRecord";
+  //@unit installMethods.IReduceKey effect: installMethods when: isReduceable requires: keyTexts
+  keyTexts[43] = "IReduce";
   //@unit installMethods.IReduceReduceKey effect: installMethods when: PersistentHashSetValue.reduceSlot,
-  //@ reduceOf, reducePath requires: methodKey, methodKeys
-  methodKeys[44] = methodKey("IReduce/-reduce");
-  //@unit installMethods.IResetResetKey effect: installMethods when: resetProtocol requires: methodKey,
-  //@ methodKeys
-  methodKeys[45] = methodKey("IReset/-reset!");
-  //@unit installMethods.IReversibleKey effect: installMethods when: isReversible requires: methodKey,
-  //@ methodKeys
-  methodKeys[46] = methodKey("IReversible");
-  //@unit installMethods.IReversibleRseqKey effect: installMethods when: rseq requires: methodKey,
-  //@ methodKeys
-  methodKeys[47] = methodKey("IReversible/-rseq");
+  //@ reduceOf, reducePath requires: keyTexts
+  keyTexts[44] = "IReduce/-reduce";
+  //@unit installMethods.IResetResetKey effect: installMethods when: resetProtocol requires: keyTexts
+  keyTexts[45] = "IReset/-reset!";
+  //@unit installMethods.IReversibleKey effect: installMethods when: isReversible requires: keyTexts
+  keyTexts[46] = "IReversible";
+  //@unit installMethods.IReversibleRseqKey effect: installMethods when: rseq requires: keyTexts
+  keyTexts[47] = "IReversible/-rseq";
   //@unit installMethods.ISeqFirstKey effect: installMethods when: firstOf, firstPath, firstSeq
-  //@ requires: methodKey, methodKeys
-  methodKeys[48] = methodKey("ISeq/-first");
+  //@ requires: keyTexts
+  keyTexts[48] = "ISeq/-first";
   //@unit installMethods.ISeqKey effect: installMethods when: implementsSeq, isSeq, nthPath
-  //@ requires: methodKey, methodKeys
-  methodKeys[49] = methodKey("ISeq");
+  //@ requires: keyTexts
+  keyTexts[49] = "ISeq";
   //@unit installMethods.ISeqRestKey effect: installMethods when: restOf, restPath, restSeq
-  //@ requires: methodKey, methodKeys
-  methodKeys[50] = methodKey("ISeq/-rest");
+  //@ requires: keyTexts
+  keyTexts[50] = "ISeq/-rest";
   //@unit installMethods.ISeqableKey effect: installMethods when: countOf, countPath, isSeqable
-  //@ requires: methodKey, methodKeys
-  methodKeys[51] = methodKey("ISeqable");
+  //@ requires: keyTexts
+  keyTexts[51] = "ISeqable";
   //@unit installMethods.ISeqableSeqKey effect: installMethods when: reducePath, rseq, seqOf,
-  //@ seqPath, vectorReduceSlot requires: methodKey, methodKeys
-  methodKeys[52] = methodKey("ISeqable/-seq");
+  //@ seqPath, vectorReduceSlot requires: keyTexts
+  keyTexts[52] = "ISeqable/-seq";
   //@unit installMethods.ISequentialKey effect: installMethods when: classEquiv, equalPairOf,
-  //@ isSequential, nthOf, nthPath, objectEquiv, structuralEqualPair requires: methodKey, methodKeys
-  methodKeys[53] = methodKey("ISequential");
+  //@ isSequential, nthOf, nthPath, objectEquiv, structuralEqualPair requires: keyTexts
+  keyTexts[53] = "ISequential";
   //@unit installMethods.ISetDisjoinKey effect: installMethods when: disj, disjOf, disjPath
-  //@ requires: methodKey, methodKeys
-  methodKeys[54] = methodKey("ISet/-disjoin");
+  //@ requires: keyTexts
+  keyTexts[54] = "ISet/-disjoin";
   //@unit installMethods.ISetKey effect: installMethods when: classEquiv, isSet, structuralEqualPair
-  //@ requires: methodKey, methodKeys
-  methodKeys[55] = methodKey("ISet");
-  //@unit installMethods.ISortedKey effect: installMethods when: isSorted requires: methodKey,
-  //@ methodKeys
-  methodKeys[56] = methodKey("ISorted");
-  //@unit installMethods.IStackPeekKey effect: installMethods when: peekOf, peekPath requires: methodKey,
-  //@ methodKeys
-  methodKeys[57] = methodKey("IStack/-peek");
-  //@unit installMethods.IStackPopKey effect: installMethods when: pop, popOf, popPath requires: methodKey,
-  //@ methodKeys
-  methodKeys[58] = methodKey("IStack/-pop");
-  //@unit installMethods.ISwapSwapKey effect: installMethods when: swapProtocol, swapState requires: methodKey,
-  //@ methodKeys
-  methodKeys[59] = methodKey("ISwap/-swap!");
-  //@unit installMethods.IUUIDKey effect: installMethods when: isUuid requires: methodKey,
-  //@ methodKeys
-  methodKeys[60] = methodKey("IUUID");
-  //@unit installMethods.IVectorKey effect: installMethods when: isVector, mapConj requires: methodKey,
-  //@ methodKeys
-  methodKeys[61] = methodKey("IVector");
-  //@unit installMethods.IVolatileVresetKey effect: installMethods when: vresetProtocol requires: methodKey,
-  //@ methodKeys
-  methodKeys[62] = methodKey("IVolatile/-vreset!");
+  //@ requires: keyTexts
+  keyTexts[55] = "ISet";
+  //@unit installMethods.ISortedKey effect: installMethods when: isSorted requires: keyTexts
+  keyTexts[56] = "ISorted";
+  //@unit installMethods.IStackPeekKey effect: installMethods when: peekOf, peekPath requires: keyTexts
+  keyTexts[57] = "IStack/-peek";
+  //@unit installMethods.IStackPopKey effect: installMethods when: pop, popOf, popPath requires: keyTexts
+  keyTexts[58] = "IStack/-pop";
+  //@unit installMethods.ISwapSwapKey effect: installMethods when: swapProtocol, swapState requires: keyTexts
+  keyTexts[59] = "ISwap/-swap!";
+  //@unit installMethods.IUUIDKey effect: installMethods when: isUuid requires: keyTexts
+  keyTexts[60] = "IUUID";
+  //@unit installMethods.IVectorKey effect: installMethods when: isVector, mapConj requires: keyTexts
+  keyTexts[61] = "IVector";
+  //@unit installMethods.IVolatileVresetKey effect: installMethods when: vresetProtocol requires: keyTexts
+  keyTexts[62] = "IVolatile/-vreset!";
   //@unit installMethods.IWatchableAddWatchKey effect: installMethods when: addWatchProtocol
-  //@ requires: methodKey, methodKeys
-  methodKeys[63] = methodKey("IWatchable/-add-watch");
+  //@ requires: keyTexts
+  keyTexts[63] = "IWatchable/-add-watch";
   //@unit installMethods.IWatchableNotifyWatchesKey effect: installMethods when: notifyWatches
-  //@ requires: methodKey, methodKeys
-  methodKeys[64] = methodKey("IWatchable/-notify-watches");
+  //@ requires: keyTexts
+  keyTexts[64] = "IWatchable/-notify-watches";
   //@unit installMethods.IWatchableRemoveWatchKey effect: installMethods when: removeWatchProtocol
-  //@ requires: methodKey, methodKeys
-  methodKeys[65] = methodKey("IWatchable/-remove-watch");
+  //@ requires: keyTexts
+  keyTexts[65] = "IWatchable/-remove-watch";
   //@unit installMethods.IWithMetaWithMetaKey effect: installMethods when: collectionWithMeta,
-  //@ withMetaSupported requires: methodKey, methodKeys
-  methodKeys[66] = methodKey("IWithMeta/-with-meta");
-  //@unit installMethods.InstKey effect: installMethods when: isInst requires: methodKey, methodKeys
-  methodKeys[67] = methodKey("Inst");
+  //@ withMetaSupported requires: keyTexts
+  keyTexts[66] = "IWithMeta/-with-meta";
+  //@unit installMethods.InstKey effect: installMethods when: isInst requires: keyTexts
+  keyTexts[67] = "Inst";
   //@unit builtinType mutator
   // Called once per type, before any of its values exist; a type whose base
   // is `Object.prototype` has that prototype already. Extension prototypes
@@ -1714,7 +1674,7 @@
     // A view of a vector's store holding every index it names, as `subvec`;
     // else items that ask `nth` of the source when read.
     if (store && Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start + cnt <= store.cnt$LKEY
-      && !protocolHooks.programMethod?.(source, methodKeys[25], 2, true, true)) value = vectorView(store, start, cnt, metadata, cachedHash);
+      && !protocolHooks.programMethod?.(source, methodKeys(25), 2, true, true)) value = vectorView(store, start, cnt, metadata, cachedHash);
     else {
       // Every leaf keeps the getters, and the store is marked as reading a
       // caller's array (`callerTail`), so that no copy of an item is kept.
@@ -1901,7 +1861,7 @@
         return (k === 37 || k === 18) && seqValue(x);
       }
     }
-    return protocolHooks.implements?.(methodKeys[49], x, read) ?? seqValue(x);
+    return protocolHooks.implements?.(methodKeys(49), x, read) ?? seqValue(x);
   }
   //@unit listFromArray requires: emptyList, ListCell
   // Each tail was just built here. Its stored count is intrinsic, independent
@@ -1984,7 +1944,7 @@
       && !(value.cljs$lang$protocol_mask$partition0$$LKEY & 8388608) && value.cljs$core$ISeqable$$LKEY !== protocolSentinel) {
       return value.length ? new IndexedSeqCell(value, 0, true, "indexed") : null;
     }
-    const own = protocolHooks.programMethod?.(value, methodKeys[52], 1, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(52), 1, true);
     if (own) return own.call(value, value);
     if (Array.isArray(value) || typeof value === "string") return value.length ? new IndexedSeqCell(value, 0, true, "indexed") : null;
     if (value[Symbol.iterator] != null) return iteratorSeq(value[Symbol.iterator]());
@@ -1998,7 +1958,7 @@
     if (value == null) return null;
     // A program's implementation first, where `installMethods` is kept
     // (`protocolHooks`), as every operation of one value takes it.
-    const own = protocolHooks.programMethod?.(value, methodKeys[52], 1, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(52), 1, true);
     if (own) return own.call(value, value);
     const cell = cellOf(value);
     if (cell !== undefined) return cell.cell$LKEY === "list" && cell.count$LKEY === 0 && cell.cljs$lang$kind$$LKEY !== 12 ? null : value;
@@ -2172,12 +2132,12 @@
         if (cnt <= 32) return value.tail$LKEY[0];
       }
     }
-    const own = protocolHooks.programMethod?.(value, methodKeys[48], 1, false, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(48), 1, false, true);
     if (own) return own.call(value, value);
     const s = seq(value);
     if (s == null) return null;
     if (ownSeqs.on) return protocolHooks.firstSeq(s);
-    const method = s.cljs$core$ISeq$_first$arity$1$LKEY || Object.getPrototypeOf(s)?.cljs$core$ISeq$_first$arity$1$LKEY || protocolHooks.builtin?.(s, methodKeys[48], 1);
+    const method = s.cljs$core$ISeq$_first$arity$1$LKEY || Object.getPrototypeOf(s)?.cljs$core$ISeq$_first$arity$1$LKEY || protocolHooks.builtin?.(s, methodKeys(48), 1);
     if (method === cellFirstSlot) return s.first$LKEY;
     if (method === viewFirstSlot) { const arr = s.arr$LKEY, i = s.i$LKEY; return i < arr.length ? arr[i] : null; }
     if (method === emptyFirstSlot) return null;
@@ -2190,7 +2150,7 @@
   function firstPath(value) {
     if (value == null) return null;
     // As `seq`'s.
-    const own = protocolHooks.programMethod?.(value, methodKeys[48], 1, false, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(48), 1, false, true);
     if (own) return own.call(value, value);
     if (queues.has(value) && value.slots$LKEY) return first(value.slots$LKEY.front);
     const chunk = chunkOf(value);
@@ -2214,7 +2174,7 @@
     if (slice) return slice.i$LKEY < slice.arr$LKEY.length ? slice.arr$LKEY[slice.i$LKEY] : null;
     const own = iteratorSeqs.get(current);
     if (own) return own.first$LKEY;
-    const firstMethod = protocolHooks.builtin?.(current, methodKeys[48], 1);
+    const firstMethod = protocolHooks.builtin?.(current, methodKeys(48), 1);
     if (firstMethod) return firstMethod.call(current, current);
     unsupported("ISeq.-first");
   }
@@ -2240,12 +2200,12 @@
   //@ ownSeqs, protocolHooks, seq, unsupported
   function restOf(value) {
     if (value == null) return emptyList;
-    const own = protocolHooks.programMethod?.(value, methodKeys[50], 1, false, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(50), 1, false, true);
     if (own) return own.call(value, value);
     const s = seq(value);
     if (s == null) return emptyList;
     if (ownSeqs.on) return protocolHooks.restSeq(s);
-    const method = s.cljs$core$ISeq$_rest$arity$1$LKEY || Object.getPrototypeOf(s)?.cljs$core$ISeq$_rest$arity$1$LKEY || protocolHooks.builtin?.(s, methodKeys[50], 1);
+    const method = s.cljs$core$ISeq$_rest$arity$1$LKEY || Object.getPrototypeOf(s)?.cljs$core$ISeq$_rest$arity$1$LKEY || protocolHooks.builtin?.(s, methodKeys(50), 1);
     if (method === cellRestSlot) return s.rest$LKEY ?? emptyList;
     if (method === listRestSlot) return s.count$LKEY === 1 ? emptyList : s.rest$LKEY;
     if (method === emptyRestSlot) return emptyList;
@@ -2258,7 +2218,7 @@
   function restPath(value) {
     if (value == null) return emptyList;
     // As `seq`'s.
-    const own = protocolHooks.programMethod?.(value, methodKeys[50], 1, false, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(50), 1, false, true);
     if (own) return own.call(value, value);
     const lazy = lazyOf(value);
     if (lazy !== undefined) { seq(value); return rest(lazy.s$LKEY); }
@@ -2277,7 +2237,7 @@
     if (!slice) {
       const own = iteratorSeqs.get(current);
       if (own) return own.tail$LKEY ?? (own.tail$LKEY = iteratorSeq(own.iter$LKEY));
-      const restMethod = protocolHooks.builtin?.(current, methodKeys[50], 1);
+      const restMethod = protocolHooks.builtin?.(current, methodKeys(50), 1);
       if (restMethod) return restMethod.call(current, current);
       unsupported("ISeq.-rest");
     }
@@ -2318,7 +2278,7 @@
   //@unit nextOf requires: methodKeys, protocolHooks, rest, seq
   function nextOf(value) {
     if (value == null) return null;
-    const own = protocolHooks.programMethod?.(value, methodKeys[40], 1, false, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(40), 1, false, true);
     if (own) return own.call(value, value);
     return seq(rest(value));
   }
@@ -2328,7 +2288,7 @@
   function nextPath(value) {
     if (value == null) return null;
     // As `seq`'s.
-    const own = protocolHooks.programMethod?.(value, methodKeys[40], 1, false, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(40), 1, false, true);
     if (own) return own.call(value, value);
     const lazy = lazyOf(value);
     if (lazy !== undefined) { seq(value); return next(lazy.s$LKEY); }
@@ -2457,7 +2417,7 @@
   // Fallback for values without an inline -deref slot, Loadables, slotFirst.on === false, or copied builtinSlot.
   function derefProtocol(value) {
     if (kindHooks.isLoadable?.(value)) return value.deref();
-    const method = protocolHooks.builtin?.(value, methodKeys[12], 1);
+    const method = protocolHooks.builtin?.(value, methodKeys(12), 1);
     if (method) return method.call(value, value);
     if (isAtomCell(value)) {
       const obj = Object.prototype.cljs$core$IDeref$_deref$arity$1$LKEY;
@@ -2872,10 +2832,10 @@
       const k = x.cljs$lang$kind$$LKEY;
       return (k === 45 || k === 46) && fnValue(x);
     }
-    return protocolHooks.satisfies?.(methodKeys[0], x) ?? fnValue(x);
+    return protocolHooks.satisfies?.(methodKeys(0), x) ?? fnValue(x);
   };
   //@unit isIFn requires: ifnValue, isFn, methodKeys, protocolHooks
-  const isIFn = x => isFn(x) || (protocolHooks.satisfies?.(methodKeys[21], x) ?? ifnValue(x));
+  const isIFn = x => isFn(x) || (protocolHooks.satisfies?.(methodKeys(21), x) ?? ifnValue(x));
   //@unit isArray
   const isArray = x => Array.isArray(x);
   //@unit isObject requires: isCollectionValue, isIdent, reducedValues, uuids, vars
@@ -2886,7 +2846,7 @@
     const p = protocolHooks.pred;
     if (p && p.slot.on && !(p.ext.p0 & 8))
       return (typeof x === "object" || typeof x === "function") && ((x.cljs$lang$protocol_mask$partition0$$LKEY & 8) !== 0 || x.cljs$core$ICollection$$LKEY === p.sentinel);
-    return protocolHooks.satisfies?.(methodKeys[8], x) ?? collectionValue(x);
+    return protocolHooks.satisfies?.(methodKeys(8), x) ?? collectionValue(x);
   };
   //@unit isSeq requires: methodKeys, protocolHooks, seqValue
   const isSeq = x => {
@@ -2898,30 +2858,30 @@
       const k = x.cljs$lang$kind$$LKEY;
       return (k === 18 || k === 37) && seqValue(x);
     }
-    return protocolHooks.satisfies?.(methodKeys[49], x) ?? seqValue(x);
+    return protocolHooks.satisfies?.(methodKeys(49), x) ?? seqValue(x);
   };
   //@unit isList requires: listValue, methodKeys, protocolHooks
   const isList = x => {
     const p = protocolHooks.pred;
     if (p && p.slot.on && !(p.ext.p0 & 33554432))
       return x != null && (typeof x === "object" || typeof x === "function") && ((x.cljs$lang$protocol_mask$partition0$$LKEY & 33554432) !== 0 || x.cljs$core$IList$$LKEY === p.sentinel);
-    return protocolHooks.satisfies?.(methodKeys[29], x) ?? listValue(x);
+    return protocolHooks.satisfies?.(methodKeys(29), x) ?? listValue(x);
   };
   //@unit isSeqable requires: methodKeys, protocolHooks, seqableValue
-  const isSeqable = x => x == null || (protocolHooks.satisfies?.(methodKeys[51], x) ?? seqableValue(x)) || Array.isArray(x) || typeof x === "string" || x[Symbol.iterator] != null;
+  const isSeqable = x => x == null || (protocolHooks.satisfies?.(methodKeys(51), x) ?? seqableValue(x)) || Array.isArray(x) || typeof x === "string" || x[Symbol.iterator] != null;
   //@unit isSequential requires: methodKeys, protocolHooks, sequential
   const isSequential = x => {
     const p = protocolHooks.pred;
     if (p && p.slot.on && !(p.ext.p0 & 16777216))
       return x != null && (typeof x === "object" || typeof x === "function") && ((x.cljs$lang$protocol_mask$partition0$$LKEY & 16777216) !== 0 || x.cljs$core$ISequential$$LKEY === p.sentinel);
-    return protocolHooks.satisfies?.(methodKeys[53], x) ?? sequential(x);
+    return protocolHooks.satisfies?.(methodKeys(53), x) ?? sequential(x);
   };
   //@unit isVector requires: holdsVector, methodKeys, protocolHooks
   const isVector = x => {
     const p = protocolHooks.pred;
     if (p && p.slot.on && !(p.ext.p0 & 16384))
       return x != null && (typeof x === "object" || typeof x === "function") && ((x.cljs$lang$protocol_mask$partition0$$LKEY & 16384) !== 0 || x.cljs$core$IVector$$LKEY === p.sentinel);
-    return protocolHooks.satisfies?.(methodKeys[61], x) ?? holdsVector(x);
+    return protocolHooks.satisfies?.(methodKeys(61), x) ?? holdsVector(x);
   };
   //@unit isMap requires: maps, methodKeys, protocolHooks
   const isMap = x => {
@@ -2929,7 +2889,7 @@
     const p = protocolHooks.pred;
     if (p && p.slot.on && !(p.ext.p0 & 1024))
       return (typeof x === "object" || typeof x === "function") && ((x.cljs$lang$protocol_mask$partition0$$LKEY & 1024) !== 0 || x.cljs$core$IMap$$LKEY === p.sentinel);
-    return protocolHooks.satisfies?.(methodKeys[33], x) ?? maps.has(x);
+    return protocolHooks.satisfies?.(methodKeys(33), x) ?? maps.has(x);
   };
   //@unit isSet requires: methodKeys, protocolHooks, sets
   const isSet = x => {
@@ -2937,12 +2897,12 @@
     const p = protocolHooks.pred;
     if (p && p.slot.on && !(p.ext.p0 & 4096))
       return (typeof x === "object" || typeof x === "function") && ((x.cljs$lang$protocol_mask$partition0$$LKEY & 4096) !== 0 || x.cljs$core$ISet$$LKEY === p.sentinel);
-    return protocolHooks.satisfies?.(methodKeys[55], x) ?? sets.has(x);
+    return protocolHooks.satisfies?.(methodKeys(55), x) ?? sets.has(x);
   };
   //@unit isAssociative requires: associativeValue, methodKeys, protocolHooks
-  const isAssociative = x => protocolHooks.satisfies?.(methodKeys[3], x) ?? associativeValue(x);
+  const isAssociative = x => protocolHooks.satisfies?.(methodKeys(3), x) ?? associativeValue(x);
   //@unit isIFind requires: findValue, methodKeys, protocolHooks
-  const isIFind = x => protocolHooks.satisfies?.(methodKeys[20], x) ?? findValue(x);
+  const isIFind = x => protocolHooks.satisfies?.(methodKeys(20), x) ?? findValue(x);
   //@unit isCounted requires: countedValue, methodKeys, protocolHooks
   const isCounted = x => {
     if (x == null) return true;
@@ -2953,34 +2913,34 @@
       const k = x.cljs$lang$kind$$LKEY;
       return (k === 5 || k === 18 || k === 19) && countedValue(x);
     }
-    return protocolHooks.satisfies?.(methodKeys[11], x) ?? countedValue(x);
+    return protocolHooks.satisfies?.(methodKeys(11), x) ?? countedValue(x);
   };
   //@unit isIndexed requires: indexedValue, methodKeys, protocolHooks
-  const isIndexed = x => protocolHooks.satisfies?.(methodKeys[24], x) ?? indexedValue(x);
+  const isIndexed = x => protocolHooks.satisfies?.(methodKeys(24), x) ?? indexedValue(x);
   //@unit isReduceable requires: methodKeys, protocolHooks, reduceValue
-  const isReduceable = x => protocolHooks.satisfies?.(methodKeys[43], x) ?? reduceValue(x);
+  const isReduceable = x => protocolHooks.satisfies?.(methodKeys(43), x) ?? reduceValue(x);
   //@unit isReversible requires: methodKeys, protocolHooks, reversibleValue
-  const isReversible = x => protocolHooks.satisfies?.(methodKeys[46], x) ?? reversibleValue(x);
+  const isReversible = x => protocolHooks.satisfies?.(methodKeys(46), x) ?? reversibleValue(x);
   //@unit isSorted requires: methodKeys, protocolHooks, sortedValue
-  const isSorted = x => protocolHooks.satisfies?.(methodKeys[56], x) ?? sortedValue(x);
+  const isSorted = x => protocolHooks.satisfies?.(methodKeys(56), x) ?? sortedValue(x);
   //@unit isRecord requires: methodKeys, protocolHooks
   const isRecord = x => {
     const p = protocolHooks.pred;
     if (p && p.slot.on && !(p.ext.p0 & 67108864))
       return x != null && (typeof x === "object" || typeof x === "function") && ((x.cljs$lang$protocol_mask$partition0$$LKEY & 67108864) !== 0 || x.cljs$core$IRecord$$LKEY === p.sentinel);
-    return protocolHooks.satisfies?.(methodKeys[42], x) ?? false;
+    return protocolHooks.satisfies?.(methodKeys(42), x) ?? false;
   };
   //@unit isMapEntry requires: mapEntryValue, methodKeys, protocolHooks
   const isMapEntry = x => {
     const p = protocolHooks.pred;
     if (p && p.slot.on) return x != null && ((x.cljs$lang$protocol_mask$partition0$$LKEY & 2048) !== 0 || x.cljs$core$IMapEntry$$LKEY === p.sentinel);
-    return protocolHooks.implements?.(methodKeys[32], x) ?? mapEntryValue(x);
+    return protocolHooks.implements?.(methodKeys(32), x) ?? mapEntryValue(x);
   };
   //@unit isChunkedSeq requires: chunkedSeqValue, methodKeys, protocolHooks
   const isChunkedSeq = x => {
     const p = protocolHooks.pred;
     if (p && p.slot.on) return x != null && ((x.cljs$lang$protocol_mask$partition1$$LKEY & 512) !== 0 || x.cljs$core$IChunkedSeq$$LKEY === p.sentinel);
-    return protocolHooks.implements?.(methodKeys[5], x) ?? chunkedSeqValue(x);
+    return protocolHooks.implements?.(methodKeys(5), x) ?? chunkedSeqValue(x);
   };
   //@unit isEmpty requires: countedValue, countProtocol, countSlot, methodKeys, protocolHooks, seq,
   //@ slotFirst
@@ -2989,7 +2949,7 @@
     if (x == null) return true;
     const read = slotFirst.on;
     if (read && (x.cljs$lang$protocol_mask$partition0$$LKEY & 2) !== 0) return countSlot(x) === 0;
-    return (protocolHooks.satisfies?.(methodKeys[11], x, read) ?? countedValue(x)) ? countProtocol(x) === 0 : seq(x) === null;
+    return (protocolHooks.satisfies?.(methodKeys(11), x, read) ?? countedValue(x)) ? countProtocol(x) === 0 : seq(x) === null;
   };
   //@unit countSlot requires: builtinSlots, countProtocol
   // `-count` of a value that declares `ICounted` by its mask bit, as
@@ -3095,7 +3055,7 @@
     if (!(kind < 64 && slotFirst.on && !(hostExt.p0 & 524288)
       && (source.cljs$lang$protocol_mask$partition0$$LKEY & 524288) === 0
       && source.cljs$core$IReduce$$LKEY !== protocolSentinel)) {
-      const own = protocolHooks.programMethod?.(source, methodKeys[44], arity, true);
+      const own = protocolHooks.programMethod?.(source, methodKeys(44), arity, true);
       if (own) return arity === 3 ? own.call(source, source, rf, init) : own.call(source, source, rf);
     }
     if (Array.isArray(source) || typeof source === "string") return reduceWalk(source, rf, init, arity);
@@ -3107,7 +3067,7 @@
       if ((1879050222 >>> kind & 1) === 1) return reduceWalk(source, rf, init, arity);
       if ((264370176 >>> kind & 1) === 1) return seqReduce(source, rf, init, arity);
     }
-    const iterable = protocolHooks.programMethod?.(source, methodKeys[26], 1);
+    const iterable = protocolHooks.programMethod?.(source, methodKeys(26), 1);
     if (iterable) return iterReduce(iterable.call(source, source), rf, init, arity);
     // A set and the queue (kinds 33, 36, 44) walk their iterator, the
     // `SeqIter` of their seq.
@@ -3267,7 +3227,7 @@
     if (arity !== 2 && arity !== 3) return invalidArity(arity);
     const source = arity === 3 ? collection : init;
     if (arity === 2) init = undefined;
-    if (!reduceValue(source) && !Array.isArray(source) && typeof source !== "string" && (protocolHooks.satisfies?.(methodKeys[27], source) ?? iterableValue(source)))
+    if (!reduceValue(source) && !Array.isArray(source) && typeof source !== "string" && (protocolHooks.satisfies?.(methodKeys(27), source) ?? iterableValue(source)))
       return iterReduce(iteratorProtocol(source), rf, init, arity);
     const chunkedSlots = source?.slots$LKEY, chunked = viewOf(source)?.vec$LKEY ? source : undefined;
     if (chunkedSlots?.arr) return iterReduce(iterator(source), rf, init, arity);
@@ -3277,7 +3237,7 @@
     // received), and a public ChunkedSeq over one, walk its store.
     const store = vectorStore(chunked ? chunked.vec$LKEY : source);
     if (store && (chunked || chunkedSlots?.cnt != null && arity === 2
-      || (store.cnt$LKEY > 32 || store.sub$LKEY) && !protocolHooks.programMethod?.(source, methodKeys[52], 1, true)))
+      || (store.cnt$LKEY > 32 || store.sub$LKEY) && !protocolHooks.programMethod?.(source, methodKeys(52), 1, true)))
       return vectorReduce(store, rf, init, chunked ? chunked.base$LKEY + chunked.i$LKEY : 0, arity);
     const producer = cellOf(source);
     if (producer?.integer$LKEY) return rangeReduce(producer, rf, init, arity);
@@ -3338,7 +3298,7 @@
   //@ protocolHooks, reducePath
   reducePath = (operation => Object.defineProperty(function (rf, init, collection) {
     const arity = arguments.length, source = arity === 3 ? collection : init;
-    const method = arity === 2 || arity === 3 ? protocolHooks.programMethod?.(source, methodKeys[44], arity, true) : null;
+    const method = arity === 2 || arity === 3 ? protocolHooks.programMethod?.(source, methodKeys(44), arity, true) : null;
     if (method) return arity === 3 ? method.call(source, source, rf, init) : method.call(source, source, rf);
     return operation.apply(null, arguments);
   }, "name", {value: operation.name}))(reducePath);
@@ -3495,7 +3455,7 @@
   //@ kindHooks, mapPairs, methodKeys, protocolHooks, reduce, reducedValue, valProtocol, vectorItems
   // `reduce-kv`'s own path over the runtime's classes (`operationPaths`).
   function reduceKvPath(rf, init, collection) {
-    const method = protocolHooks.programMethod?.(collection, methodKeys[28], 3);
+    const method = protocolHooks.programMethod?.(collection, methodKeys(28), 3);
     if (method) return method.call(collection, collection, rf, init);
     if (collection == null) return init;
     // MapEntry has vector storage, but no IKVReduce implementation. Its
@@ -3533,7 +3493,7 @@
     if (!isVector(value)) throw new Error("subvec requires a vector");
     // A view of a vector's store, as upstream's Subvec, unless a protocol
     // implementation answers its `nth`: then a copy of what that answers.
-    const store = !protocolHooks.programMethod?.(value, methodKeys[25], 2, true, true) && vectorStore(value);
+    const store = !protocolHooks.programMethod?.(value, methodKeys(25), 2, true, true) && vectorStore(value);
     const result = store ? vectorView(store, start, end - start, null, null)
       : subvecOfTrie(vectorStore(vectorFromArray(Array.from({length: end - start}, (_, i) => nth(value, start + i)))), null, null);
     result.v$LKEY = value.v$LKEY ?? value;
@@ -3581,7 +3541,7 @@
   //@unit iterator requires: holdsVector, iteratorInit, kindHooks, methodKeys, protocolHooks,
   //@ SeqIter
   function iterator(value) {
-    const method = protocolHooks.builtin?.(value, methodKeys[26], 1);
+    const method = protocolHooks.builtin?.(value, methodKeys(26), 1);
     if (method) return method.call(value, value);
     const slots = value?.slots$LKEY;
     if (slots?.arr) return kindHooks.iteratorArrayMap(slots);
@@ -3700,7 +3660,7 @@
     let result = args[0];
     for (let i = 1; i < args.length; i++) {
       const previous = result;
-      const custom = result == null ? null : protocolHooks.builtin?.(result, methodKeys[7], 2);
+      const custom = result == null ? null : protocolHooks.builtin?.(result, methodKeys(7), 2);
       if (custom) { result = custom.call(result, result, args[i]); continue; }
       const items = vectorStore(result);
       if (queues.has(result)) result = kindHooks.conjQueue(result, args[i]);
@@ -3801,11 +3761,11 @@
       if (kind === 29 && arity >= 6 && slotFirst.on && kindHooks.assocHashMapBatch?.tagged(value))
         return kindHooks.assocHashMapBatch.run(arguments);
       // Four scalar keys after the first pair amortize the dispatch checks.
-      if (arity >= 10 && (kind === 28 || value == null) && slotFirst.on &&
+      if (arity >= 10 && kindHooks.assocArrayMapBatch && (kind === 28 || value == null) && slotFirst.on &&
           arrayMapScalar(arguments[3]) && arrayMapScalar(arguments[5]) &&
           arrayMapScalar(arguments[7]) && arrayMapScalar(arguments[9]))
         return kindHooks.assocArrayMapBatch.apply(null, arguments);
-      if (kind <= 3 && !(value.v$LKEY !== undefined && value.slots$LKEY) && !protocolHooks.builtin?.(value, methodKeys[1], 3))
+      if (kind <= 3 && !(value.v$LKEY !== undefined && value.slots$LKEY) && !protocolHooks.builtin?.(value, methodKeys(1), 3))
         return kindHooks.assocVector(value, value, key, item, Array.prototype.slice.call(arguments, 3));
       let result = assoc(value, key, item);
       for (let i = 3; i < arity; i += 2) result = assoc(result, arguments[i], i + 1 < arity ? arguments[i + 1] : null);
@@ -3824,7 +3784,7 @@
   //@ updatedMap, vectorStore
   // `assoc`'s own path over the runtime's classes (`operationPaths`).
   function assocPath(value, key, item, ...pairs) {
-    const method = value == null ? null : protocolHooks.builtin?.(value, methodKeys[1], 3);
+    const method = value == null ? null : protocolHooks.builtin?.(value, methodKeys(1), 3);
     if (method) {
       // A trailing key without its value gets nil, as upstream's `assoc`
       // takes `(second kvs)`: where the compile-time protocol lookup finds a
@@ -4617,7 +4577,7 @@
   // demands declarations, the protocol lookup's method, the class's own
   // none.
   function keywordLookupEquiv(key, external) {
-    const k = methodKeys[18];
+    const k = methodKeys(18);
     if (external) return protocolHooks.externalMethod?.(key, k, 2);
     const own = protocolHooks.keyMethod;
     const equiv = own ? own(key, k, 2) ?? protocolHooks.externalMethod?.(key, k, 2) : protocolHooks.builtin(key, k, 2);
@@ -4699,6 +4659,13 @@
       const result = {}, nil = entries.nil;
       if (key == null) entries.nil = nil ? {key: nil.key, value, hash: keyHash} : entry;
       else entries.root = hashNodeAssoc(entries.root, 0, keyHash, entry, edit, result);
+      // Literal lookup by index shares the exact leaf installed in the trie.
+      // Retain the first key and its position when a later pair replaces it.
+      if (entries.lit) {
+        const old = key == null ? nil : result.old, leaf = key == null ? entries.nil : result.entry ?? entry;
+        if (old) entries.lit[entries.lit.indexOf(old)] = leaf;
+        else entries.lit.push(leaf);
+      }
       entries.length += key == null ? !nil : !result.old;
       return;
     }
@@ -4713,15 +4680,14 @@
     hashRoots.set(entries, root);
   };
 
-  //@unit mapFromArray requires: arrayMapFromArray, displayStr, hashTrie, makeMap,
+  //@unit mapFromArray requires: arrayMapFromArray, displayStr, makeMap,
   //@ PersistentArrayMapValue, PersistentHashMapValue, putEntry
   function mapFromArray(pairs, kind = pairs.length <= 16 ? "array-map" : "hash-map") {
     if (pairs.length % 2) throw new Error("No value supplied for key: " + displayStr(pairs[pairs.length - 1]));
     if (kind === "array-map") return arrayMapFromArray(pairs);
-    const entries = [];
-    const edit = kind === "hash-map" ? {} : null;
+    const edit = kind === "hash-map" ? {} : null, entries = edit ? {root: null, nil: null, length: 0, lit: []} : [];
     for (let i = 0; i < pairs.length; i += 2) putEntry(entries, pairs[i], pairs[i + 1], kind, edit);
-    return kind === "hash-map" ? makeMap(PersistentHashMapValue, hashTrie(entries), kind) : makeMap(PersistentArrayMapValue, entries, kind);
+    return makeMap(edit ? PersistentHashMapValue : PersistentArrayMapValue, entries, kind);
   }
   //@unit arrayMapFromArray requires: arrayIndex, ArrayMapCell
   // Advanced map literals of at most 8 entries keep no hash map. A key it
@@ -4868,8 +4834,8 @@
   //@ maps, methodKeys, protocolHooks, unsupported
   // `dissoc`'s own path over the runtime's classes (`operationPaths`).
   function dissocPath(value, ...keys) {
-    if (value != null && protocolHooks.builtin?.(value, methodKeys[31], 2)) return keys.reduce((result, key) => {
-      const method = result == null ? null : protocolHooks.builtin?.(result, methodKeys[31], 2);
+    if (value != null && protocolHooks.builtin?.(value, methodKeys(31), 2)) return keys.reduce((result, key) => {
+      const method = result == null ? null : protocolHooks.builtin?.(result, methodKeys(31), 2);
       return method ? method.call(result, result, key) : dissoc(result, key);
     }, value);
     if (arguments.length === 0) return null;
@@ -4954,7 +4920,7 @@
       const kind = item.cljs$lang$kind$$LKEY;
       if ((kind === 1 || kind === 2 || kind === 3) && item.cnt$LKEY !== undefined) return true;
     }
-    return protocolHooks.satisfies?.(methodKeys[61], item) ?? holdsVector(item);
+    return protocolHooks.satisfies?.(methodKeys(61), item) ?? holdsVector(item);
   }
   // `-nth` of an entry, as upstream's maps' `-conj` calls it
   // (light-cljs-1076): a runtime class's value (a vector, a map entry)
@@ -4977,7 +4943,7 @@
   // undefined takes a host type's, `object`'s or `default`'s method, then
   // the runtime's own `-nth` (`indexedNth`), else the dispatcher's error.
   function entryNthRead(entry, index, read) {
-    const own = protocolHooks.builtin && (read != null && !builtinSlots.has(read) ? read : protocolHooks.externalMethod?.(entry, methodKeys[25], 2));
+    const own = protocolHooks.builtin && (read != null && !builtinSlots.has(read) ? read : protocolHooks.externalMethod?.(entry, methodKeys(25), 2));
     if (own != null) return own.call(entry, entry, index);
     if (indexedValue(entry)) return indexedNth(entry, index);
     throw new Error("No protocol method IIndexed/-nth defined for this value");
@@ -5130,7 +5096,7 @@
   // slot as read, as the old path's one lookup (`protocolHooks.builtin`)
   // finished it, without reading the slot again.
   function programDisj(value, key, read) {
-    const own = protocolHooks.builtin && (read != null ? read : protocolHooks.externalMethod?.(value, methodKeys[54], 2));
+    const own = protocolHooks.builtin && (read != null ? read : protocolHooks.externalMethod?.(value, methodKeys(54), 2));
     if (own) return own.call(value, value, key);
     unsupported("disj");
   }
@@ -5146,7 +5112,7 @@
     if (value == null) return arity === 1 ? value : null;
     if (arity !== 2) {
       const kind = value.cljs$lang$kind$$LKEY;
-      if ((kind === 33 || kind === 44) && arity > 2 && !protocolHooks.builtin?.(value, methodKeys[54], 2)) {
+      if ((kind === 33 || kind === 44) && arity > 2 && !protocolHooks.builtin?.(value, methodKeys(54), 2)) {
         const own = value.cljs$core$ISet$_disjoin$arity$2$LKEY;
         if (own) return own.apply(value, arguments);
       }
@@ -5162,7 +5128,7 @@
   //@ unsupported
   // `disj`'s own path over the runtime's classes (`operationPaths`).
   function disjPath(value, ...keys) {
-    const b = protocolHooks.builtin, mk = methodKeys[54];
+    const b = protocolHooks.builtin, mk = methodKeys(54);
     let m = value != null && b?.(value, mk, 2);
     if (m) return keys.reduce((r, k, i) => (i ? m = r != null && b(r, mk, 2) : m) ? m.call(r, r, k) : disj(r, k), value);
     if (!arguments.length) return null;
@@ -5547,35 +5513,12 @@
           entries.push(new ArrayMapEntry(member, null));
           return value;
         }
-        const edit = state.edit;
-        let root = null, nil = null, length = 0;
-        for (let i = 0; i < entries.length; i++) {
-          const k = entries[i].key;
-          if (k == null) {
-            if (!nil) { nil = {key: k, value: null, hash: 0}; length++; }
-          } else {
-            const h = hash(k), prev = edit.old;
-            if (!state.editable) editableTransient(value, "conj!");
-            edit.old = false;
-            root = hashNodeAssocTransient(root, h, {key: k, value: null, hash: h}, edit);
-            if (!edit.old) length++;
-            edit.old = prev;
-          }
-        }
-        if (member == null) {
-          if (!nil) { nil = {key: member, value: null, hash: 0}; length++; }
-        } else {
-          const keyHash = hash(member);
-          if (!state.editable) editableTransient(value, "conj!");
-          const prev = edit.old;
-          edit.old = false;
-          root = hashNodeAssocTransient(root, keyHash, {key: member, value: null, hash: keyHash}, edit);
-          if (!edit.old) length++;
-          edit.old = prev;
-        }
+        const promoted = {root: null, nil: null, length: 0};
+        for (let i = 0; i < entries.length; i++) insert(value, state, promoted, entries[i].key);
+        insert(value, state, promoted, member);
         if (!state.editable) editableTransient(value, "conj!");
         if (state.entries !== entries) return kindHooks.conjTransientSet(value, state, member);
-        state.entries = {root, nil, length};
+        state.entries = promoted;
         state.mapKind = "hash-map";
         return value;
       }
@@ -5586,6 +5529,9 @@
     return (value, state, member) => {
       const entries = state.entries;
       if (entries.root === undefined) return conjTransientSetArray(value, state, entries, member);
+      return insert(value, state, entries, member);
+    };
+    function insert(value, state, entries, member) {
       if (member == null) {
         if (!entries.nil) { entries.nil = {key: member, value: null, hash: 0}; entries.length++; }
         return value;
@@ -5598,7 +5544,7 @@
       if (!edit.old) entries.length++;
       edit.old = prev;
       return value;
-    };
+    }
   })();
   //@unit assocEntry requires: entryKey, entryVal, isEntryCell, keyProtocol, slotFirst, valProtocol
   // `assoc` of an entry's key and value onto a map transient, `conj!` of the
@@ -5906,6 +5852,12 @@
     return value;
   }
 
+  //@unit keywordBatch requires: keyword
+  function keywordBatch(text) {
+    const names = text.split(" ");
+    for (let i = 0; i < names.length; i++) names[i] = keyword(null, names[i]);
+    return names;
+  }
   //@unit keywordFqn requires: keywordOf
   // What keyword case compares, or null.
   const keywordFqn = value => keywordOf(value)?.fqn$LKEY ?? null;
@@ -6218,7 +6170,7 @@
   //@unit name requires: methodKeys, multiFns, namedOf, protocolHooks
   function name(value) {
     if (multiFns.has(value)) return name(value.name);
-    const method = protocolHooks.implements?.(methodKeys[36], value) ? protocolHooks.builtin?.(value, methodKeys[37], 1) : null;
+    const method = protocolHooks.implements?.(methodKeys(36), value) ? protocolHooks.builtin?.(value, methodKeys(37), 1) : null;
     if (method) return method.call(value, value);
     const named = namedOf(value);
     if (named) return named.name$LKEY;
@@ -6239,7 +6191,7 @@
   //@unit namespace requires: methodKeys, multiFns, namedOf, protocolHooks
   function namespace(value) {
     if (multiFns.has(value)) return namespace(value.name);
-    const method = protocolHooks.implements?.(methodKeys[36], value) ? protocolHooks.builtin?.(value, methodKeys[38], 1) : null;
+    const method = protocolHooks.implements?.(methodKeys(36), value) ? protocolHooks.builtin?.(value, methodKeys(38), 1) : null;
     if (method) return method.call(value, value);
     const named = namedOf(value);
     if (named) return named.ns$LKEY;
@@ -6286,14 +6238,14 @@
       if (method) return method.call(value, value);
     }
     if (typeof value === "string" || Array.isArray(value)) {
-      const key = methodKeys[10];
+      const key = methodKeys(10);
       if (key === undefined || !(value.cljs$lang$protocol_mask$partition0$$LKEY & key.bit) && value.cljs$core$ICounted$$LKEY !== protocolSentinel) return value.length;
     }
-    const own = protocolHooks.programMethod?.(value, methodKeys[10], 1, true, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(10), 1, true, true);
     if (own) return own.call(value, value);
     if (Array.isArray(value) || typeof value === "string") return value.length;
-    if (protocolHooks.implements?.(methodKeys[51], value) ?? seqableValue(value)) return kindHooks.countSeq(value);
-    const nativeCount = protocolHooks.builtin?.(value, methodKeys[10], 1);
+    if (protocolHooks.implements?.(methodKeys(51), value) ?? seqableValue(value)) return kindHooks.countSeq(value);
+    const nativeCount = protocolHooks.builtin?.(value, methodKeys(10), 1);
     if (nativeCount) return nativeCount.call(value, value);
     return unsupported("count");
   }
@@ -6302,7 +6254,7 @@
   // `count`'s own path over the runtime's classes (`operationPaths`).
   function countPath(value) {
     // As `seq`'s.
-    const own = value == null ? undefined : protocolHooks.programMethod?.(value, methodKeys[10], 1, true, true);
+    const own = value == null ? undefined : protocolHooks.programMethod?.(value, methodKeys(10), 1, true, true);
     if (own) return own.call(value, value);
     // A cons, a range of fractions and a lazy seq walk their seqs, and a
     // queue holds its items (below), here first, as their kind table branches
@@ -6310,7 +6262,7 @@
     // `-count` slot, as upstream's types do not implement `ICounted`).
     const cell = cellOf(value);
     if (cell !== undefined ? cell.cell$LKEY === "cons" || cell.cell$LKEY === "range" && !cell.integer$LKEY : isLazy(value)) {
-      if (protocolHooks.implements?.(methodKeys[51], value) ?? true) return kindHooks.countSeq(value);
+      if (protocolHooks.implements?.(methodKeys(51), value) ?? true) return kindHooks.countSeq(value);
     }
     const slots = value?.slots$LKEY;
     // A sorted map's seq holds its count, or one below 0 where it counts its
@@ -6350,8 +6302,8 @@
     const slice = viewOf(value);
     if (slice) return Math.max(0, slice.arr$LKEY.length - slice.i$LKEY);
     // Lazy seqs, cells without a count and other seqables walk their seqs.
-    if (protocolHooks.implements?.(methodKeys[51], value) ?? seqableValue(value)) return kindHooks.countSeq(value);
-    const nativeCount = protocolHooks.builtin?.(value, methodKeys[10], 1);
+    if (protocolHooks.implements?.(methodKeys(51), value) ?? seqableValue(value)) return kindHooks.countSeq(value);
+    const nativeCount = protocolHooks.builtin?.(value, methodKeys(10), 1);
     if (nativeCount) return nativeCount.call(value, value);
     unsupported("count");
   }
@@ -6364,7 +6316,7 @@
   function accumulatingCount(value) {
     let result = 0;
     for (let current = seq(value); current != null; current = next(current), result++) {
-      if (protocolHooks.satisfies?.(methodKeys[11], current) ?? countedValue(current)) return result + (protocolHooks.countProtocol ?? count)(current);
+      if (protocolHooks.satisfies?.(methodKeys(11), current) ?? countedValue(current)) return result + (protocolHooks.countProtocol ?? count)(current);
     }
     return result;
   }
@@ -6447,7 +6399,7 @@
       return fallback;
     }
     const implementing = protocolHooks.implements;
-    if (implementsSeq(value) || (implementing?.(methodKeys[53], value) ?? sequential(value))) {
+    if (implementsSeq(value) || (implementing?.(methodKeys(53), value) ?? sequential(value))) {
       // As `nthPath`'s walk.
       let current = value, remaining = index;
       if (!viewOf(current)?.indexed$LKEY && remaining < 0)
@@ -6463,7 +6415,7 @@
           if (seq(current) != null) return first(current);
           break;
         }
-        if (protocolHooks.satisfies?.(methodKeys[24], current) ?? indexedValue(current)) {
+        if (protocolHooks.satisfies?.(methodKeys(24), current) ?? indexedValue(current)) {
           const indexed = protocolHooks.nthProtocol ?? nth;
           return fallback === missing ? indexed(current, remaining) : indexed(current, remaining, fallback);
         }
@@ -6473,7 +6425,7 @@
       }
       return fallback === missing ? outOfBounds() : fallback;
     }
-    const nativeNth = protocolHooks.programMethod?.(value, methodKeys[25], arity);
+    const nativeNth = protocolHooks.programMethod?.(value, methodKeys(25), arity);
     if (nativeNth) return arity === 2 ? nativeNth.call(value, value, index) : nativeNth.call(value, value, index, notFound);
     return unsupported("nth");
   }
@@ -6501,7 +6453,7 @@
       return fallback;
     }
     const implementing = protocolHooks.implements;
-    if ((implementing?.(methodKeys[49], value) || implementing?.(methodKeys[53], value)) ?? (seqValue(value) || sequential(value))) {
+    if ((implementing?.(methodKeys(49), value) || implementing?.(methodKeys(53), value)) ?? (seqValue(value) || sequential(value))) {
       // Lists traverse to an exact zero. Indexed finite views retain the
       // pinned absolute-offset lookup, including fractional/missing slots.
       let current = value, remaining = index;
@@ -6518,7 +6470,7 @@
           if (seq(current) != null) return first(current);
           break;
         }
-        if (protocolHooks.satisfies?.(methodKeys[24], current) ?? indexedValue(current)) {
+        if (protocolHooks.satisfies?.(methodKeys(24), current) ?? indexedValue(current)) {
           // A seq is never a transient, so its `-nth` is `nth`'s own.
           const indexed = protocolHooks.nthProtocol ?? nth;
           return fallback === missing ? indexed(current, remaining) : indexed(current, remaining, fallback);
@@ -6529,7 +6481,7 @@
       }
       return fallback === missing ? outOfBounds() : fallback;
     }
-    const nativeNth = protocolHooks.programMethod?.(value, methodKeys[25], arity);
+    const nativeNth = protocolHooks.programMethod?.(value, methodKeys(25), arity);
     if (nativeNth) return nativeNth.call(value, ...arguments);
     unsupported("nth");
   }
@@ -6538,7 +6490,7 @@
   //@ protocolHooks
   nthPath = (operation => Object.defineProperty(function (value, index, notFound) {
     const arity = arguments.length;
-    const method = value == null || typeof index !== "number" || arity !== 2 && arity !== 3 ? null : protocolHooks.programMethod?.(value, methodKeys[25], arity, true, true);
+    const method = value == null || typeof index !== "number" || arity !== 2 && arity !== 3 ? null : protocolHooks.programMethod?.(value, methodKeys(25), arity, true, true);
     return method ? method.call(value, ...arguments) : operation.apply(null, arguments);
   }, "name", {value: operation.name}))(nthPath);
 
@@ -6608,10 +6560,10 @@
     if (kind !== undefined) {
       const holder = kind < 64 ? Object.getPrototypeOf(value) : value;
       const slot = arity === 2 ? holder?.cljs$core$ILookup$_lookup$arity$2$LKEY : holder?.cljs$core$ILookup$_lookup$arity$3$LKEY;
-      const method = slot || kind < 64 || slot === undefined ? slot : protocolHooks.declaredMethod?.(value, methodKeys[30], arity, slot);
+      const method = slot || kind < 64 || slot === undefined ? slot : protocolHooks.declaredMethod?.(value, methodKeys(30), arity, slot);
       if (method) return arity === 2 ? method.call(value, value, key) : method.call(value, value, key, notFound);
     }
-    const own = protocolHooks.programMethod?.(value, methodKeys[30], arity, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(30), arity, true);
     if (own) return arity === 2 ? own.call(value, value, key) : own.call(value, value, key, notFound);
     if (arity === 2) notFound = null;
     if (Array.isArray(value)) return key != null && key < value.length && (arity === 2 || key > -1) ? value[key | 0] : notFound;
@@ -6620,7 +6572,7 @@
   //@unit getPath requires: invalidArity, lookup, methodKeys, protocolHooks
   // `get`'s own path over the runtime's classes (`operationPaths`).
   function getPath(value, key, notFound) {
-    const method = value == null ? null : protocolHooks.programMethod?.(value, methodKeys[30], arguments.length, true);
+    const method = value == null ? null : protocolHooks.programMethod?.(value, methodKeys(30), arguments.length, true);
     if (method) return method.call(value, ...arguments);
     if (Array.isArray(value)) {
       const valid = key != null && key < value.length && (arguments.length === 2 || key > -1);
@@ -6645,7 +6597,7 @@
   // operation, and so does a runtime class's value whose slot answers
   // `noBranch` (`get.slots`).
   getPath = (operation => Object.defineProperty(function (value, key, notFound) {
-    const resolved = methodKeys[30], arity = arguments.length;
+    const resolved = methodKeys(30), arity = arguments.length;
     if (value != null && (arity === 2 || arity === 3) && (value[resolved.mask] & resolved.bit) !== 0) {
       demandKey(resolved, arity, value);
       const slot = value[keySlot(resolved, arity)], own = slot ? slot : protocolHooks.declaredMethod(value, resolved, arity, slot);
@@ -6703,6 +6655,15 @@
     return makeVector(null, vectorConj(self, item, preservedMeta(self)));
   });
   PersistentVectorValue.prototype.cljs$core$ICollection$_conj$arity$2$LKEY = kindHooks.vecConj;
+  // Only a variadic call large enough to batch, or a read of the
+  // function as a value, needs these optional fast paths. Fixed-arity
+  // calls inside the runtime continue to use the ordinary edit slots.
+  //@unit assocBatches
+  const assocBatches = true;
+  //@unit conjBatches
+  const conjBatches = true;
+  //@unit dissocBatches
+  const dissocBatches = true;
   //@unit batchSlot requires: hostExt, metaSlot
   // Only inspect the original prototype, after the last application callback.
   // Even a builtin can have an observable .call, and metaSlot itself checks
@@ -6715,7 +6676,7 @@
     return !hostExt.imeta.on || batchSlot(p, "cljs$core$IMeta$_meta$arity$1$LKEY", metaSlot) &&
       !("cljs$core$IMeta$_meta$arity$1$LKEY" in Object.prototype);
   }
-  //@unit PersistentVectorValue.conjBatch effect: PersistentVectorValue when: conj requires: batchMeta,
+  //@unit PersistentVectorValue.conjBatch effect: PersistentVectorValue when: conjBatches requires: batchMeta,
   //@ batchSlot, conjRest, fnCall, kindHooks, preservedMeta, slotFirst, VectorCell, vectorPrototype,
   //@ vectorPushFull, vectorTailOffset, viewTrie
   // Read the first method, metadata and storage exactly as conj2 does.
@@ -7440,7 +7401,7 @@
   // A setter could publish the new cell. Inspect only the original prototype.
   const plainArrayMap = p => ArrayMapCell.prototype === p && Object.getPrototypeOf(p) === mapPrototype &&
     !("cnt$LKEY" in p || "arr$LKEY" in p || "slots$LKEY" in p || "meta$LKEY" in p);
-  //@unit PersistentArrayMapValue.assocBatch effect: PersistentArrayMapValue when: assocOf requires: arrayIndex,
+  //@unit PersistentArrayMapValue.assocBatch effect: PersistentArrayMapValue when: assocBatches requires: arrayIndex,
   //@ arrayIndexOf, arrayMapAssocSlot, ArrayMapCell, arrayMapPromote, arrayMapScalar, arrayMapSlice,
   //@ assoc, assocOf, batchMeta, batchSlot, fnCall, hostExt, kindHooks, mapAssocEntries,
   //@ plainArrayMap, preservedMeta, setMeta, slotFirst
@@ -7577,7 +7538,7 @@
   //@ hashMapAssocSlot, kindHooks, PersistentHashMapValue
   PersistentHashMapValue.prototype.cljs$core$IAssociative$_assoc$arity$3$LKEY = hashMapAssocSlot;
   kindHooks.assocHashMap = hashMapAssoc;
-  //@unit PersistentHashMapValue.assocBatch effect: PersistentHashMapValue when: assocOf requires: hashMapAssocBatch,
+  //@unit PersistentHashMapValue.assocBatch effect: PersistentHashMapValue when: assocBatches requires: hashMapAssocBatch,
   //@ hashMapBrand, kindHooks
   kindHooks.assocHashMapBatch = {tagged: hashMapBrand.tagged, run: hashMapAssocBatch};
   //@unit treeMapAssocSlot requires: builtinSlot, treeMapAssoc
@@ -7598,7 +7559,7 @@
   PersistentArrayMapValue.prototype.cljs$core$IMap$_dissoc$arity$2$LKEY = arrayMapDissocSlot;
   // The operation's own path of an array map (`dissoc`, light-cljs-1036).
   kindHooks.dissocArrayMap = arrayMapDissoc;
-  //@unit PersistentArrayMapValue.dissocBatch effect: PersistentArrayMapValue when: dissoc requires: arrayIndexOf,
+  //@unit PersistentArrayMapValue.dissocBatch effect: PersistentArrayMapValue when: dissocBatches requires: arrayIndexOf,
   //@ ArrayMapCell, arrayMapDissoc, arrayMapDissocSlot, arrayMapEntries, arrayMapScalar,
   //@ arrayMapSlice, batchMeta, batchSlot, dissoc, dissocEntries, dissocOf, fnCall, hostExt,
   //@ kindHooks, plainArrayMap, preservedMeta, setMeta, slotFirst
@@ -8379,7 +8340,7 @@
     const cnt = self.cnt$LKEY, tail = self.tail$LKEY;
     if (own && (tail === undefined || cnt > 32 || tail.length === cnt && self.callerTail$LKEY !== true)
       || arity === 2 && self.slots$LKEY?.cnt != null
-      || (cnt > 32 || self.sub$LKEY) && !protocolHooks.programMethod?.(self, methodKeys[52], 1, true)) return vectorReduce(self, rf, init, 0, arity);
+      || (cnt > 32 || self.sub$LKEY) && !protocolHooks.programMethod?.(self, methodKeys(52), 1, true)) return vectorReduce(self, rf, init, 0, arity);
     return reduceWalk(self, rf, init, arity);
   }
   //@unit PersistentVectorValue.reduceSlot effect: PersistentVectorValue when: reduce, reduceOf,
@@ -9028,7 +8989,7 @@
   PersistentHashSetValue.prototype.cljs$core$IReduce$_reduce$arity$2$LKEY = builtinSlot(((own, first, next) => function (self, rf, init) {
     const arity = arguments.length;
     if (slotFirst.on && self.cljs$core$IReduce$_reduce$arity$2$LKEY !== self.cljs$core$IReduce$_reduce$arity$3$LKEY) {
-      const method = protocolHooks.programMethod?.(self, methodKeys[44], arity, true);
+      const method = protocolHooks.programMethod?.(self, methodKeys(44), arity, true);
       if (method) return arity === 3 ? method.call(self, self, rf, init) : method.call(self, self, rf);
       return iterReduce(iterator(self), rf, init, arity);
     }
@@ -9246,17 +9207,17 @@
     const kind = value?.cljs$lang$kind$$LKEY;
     if (kind !== undefined) {
       const slot = (kind < 64 ? Object.getPrototypeOf(value) : value)?.cljs$core$IAssociative$_contains_key_QMARK_$arity$2$LKEY;
-      const method = slot || kind < 64 || slot === undefined ? slot : protocolHooks.declaredMethod?.(value, methodKeys[2], 2, slot);
+      const method = slot || kind < 64 || slot === undefined ? slot : protocolHooks.declaredMethod?.(value, methodKeys(2), 2, slot);
       if (method) return method.call(value, value, key);
     }
-    const own = protocolHooks.programMethod?.(value, methodKeys[2], 2);
+    const own = protocolHooks.programMethod?.(value, methodKeys(2), 2);
     if (own) return own.call(value, value, key);
     return get(value, key, missing) !== missing;
   }
   //@unit containsPath requires: get, methodKeys, missing, protocolHooks, vectorStore
   // `contains?`'s own path over the runtime's classes (`operationPaths`).
   function containsPath(value, key) {
-    const method = protocolHooks.programMethod?.(value, methodKeys[2], 2);
+    const method = protocolHooks.programMethod?.(value, methodKeys(2), 2);
     if (method) return method.call(value, value, key);
     const store = vectorStore(value);
     if (store) return Number.isInteger(key) && key >= 0 && key < store.cnt$LKEY;
@@ -9269,7 +9230,7 @@
   // until then this skipped every runtime class's value), and a value made
   // by reflection, whose slot answers `noBranch`, takes the operation.
   containsPath = (operation => Object.defineProperty(function (value, key) {
-    const resolved = methodKeys[2];
+    const resolved = methodKeys(2);
     if (value != null && (value[resolved.mask] & resolved.bit) !== 0) {
       demandKey(resolved, 2, value);
       const slot = value[keySlot(resolved, 2)], own = slot ? slot : protocolHooks.declaredMethod(value, resolved, 2, slot);
@@ -9296,7 +9257,7 @@
   //@ isArrayMap, isAssociative, isHashMap, isTreeMap, kindHooks, mapEntry, maps, methodKeys,
   //@ protocolHooks, recordCells
   function find(value, key) {
-    const method = protocolHooks.programMethod?.(value, methodKeys[19], 2);
+    const method = protocolHooks.programMethod?.(value, methodKeys(19), 2);
     if (method) return method.call(value, value, key);
     // An array map's pairs and a hash map's trie are searched once
     // (light-cljs-1036), as the entries below.
@@ -9450,27 +9411,40 @@
     }
     return mapSeq(replaceOne, coll);
   }
-  //@unit distinct requires: conj, cons, contains, first, fixedFn2, invalidArity, lazySequence, makeSet,
-  //@ PersistentHashSetValue, reducingFunction, rest, seq, transform
+  //@unit distinct requires: conj, contains, distinctUsing, makeSet, PersistentHashSetValue
   function distinct(coll) {
-    if (arguments.length === 0) return transform(rf => {
-      let seen = makeSet(PersistentHashSetValue, [], "array-map");
+    return distinctUsing(coll, arguments.length, () => makeSet(PersistentHashSetValue, [], "array-map"), contains, conj);
+  }
+  //@unit distinctKeys requires: copyEntries, distinctUsing, entryIndex, putMember, trieEntry
+  // The seen set cannot escape. With unmodified core slots, keep just
+  // its persistent payload. Use the same key equivalence, promotion
+  // threshold, hashing and traversal order as a persistent hash set.
+  function distinctKeys(coll) {
+    return distinctUsing(coll, arguments.length, () => [],
+      (entries, key) => Array.isArray(entries) ? entryIndex(entries, key) >= 0 : trieEntry(entries, key) != null,
+      (entries, key) => putMember(copyEntries(entries), key));
+  }
+  //@unit distinctUsing requires: cons, first, fixedFn2, invalidArity, lazySequence, reducingFunction,
+  //@ rest, seq, transform
+  function distinctUsing(coll, arity, emptySeen, has, add) {
+    if (arity === 0) return transform(rf => {
+      let seen = emptySeen();
       const r2 = fixedFn2(rf);
       return reducingFunction(rf, (result, input) => {
-        if (contains(seen, input)) return result;
-        seen = conj(seen, input);
+        if (has(seen, input)) return result;
+        seen = add(seen, input);
         return r2 ? r2(result, input) : rf.call(null, result, input);
       });
     });
-    if (arguments.length !== 1) return invalidArity(arguments.length);
+    if (arity !== 1) return invalidArity(arity);
     const step = (values, seen) => lazySequence(() => {
       for (let s = seq(values); s !== null; s = seq(rest(s))) {
         const value = first(s);
-        if (!contains(seen, value)) return cons(value, step(rest(s), conj(seen, value)));
+        if (!has(seen, value)) return cons(value, step(rest(s), add(seen, value)));
       }
       return null;
     });
-    return step(coll, makeSet(PersistentHashSetValue, [], "array-map"));
+    return step(coll, emptySeen());
   }
   //@unit distinctMore requires: conj, contains, equalPair, first, hashSet, next
   function distinctMore(x, y, more) {
@@ -9644,7 +9618,7 @@
   // of their own (the sequential kinds of `equalPairOf`) compares its items.
   // Cycles and iterates keep their identity.
   function objectEquiv(value, other) {
-    const equiv = protocolHooks.builtin?.(value, methodKeys[18], 2);
+    const equiv = protocolHooks.builtin?.(value, methodKeys(18), 2);
     if (equiv && !builtinSlots.has(equiv)) return equiv.call(value, value, other);
     if (value === other) {
       const own = value?.cljs$core$IEquiv$_equiv$arity$2$LKEY, kind = value?.cljs$lang$kind$$LKEY;
@@ -9713,7 +9687,7 @@
           const own = left.cljs$core$IEquiv$_equiv$arity$2$LKEY;
           if (own) return own.call(left, left, right);
           if (hostExt.p0 & 2097152) {
-            const equiv = protocolHooks.externalMethod?.(left, methodKeys[18], 2);
+            const equiv = protocolHooks.externalMethod?.(left, methodKeys(18), 2);
             if (equiv) return equiv.call(left, left, right);
           }
         }
@@ -9721,7 +9695,7 @@
       }
       if (!(hostExt.p0 & 2097152)) return kind < 64 ? (kindHooks.equivNamed?.(left, right) ?? false) : false;
     }
-    const equiv = protocolHooks.builtin?.(left, methodKeys[18], 2);
+    const equiv = protocolHooks.builtin?.(left, methodKeys(18), 2);
     if (equiv) return equiv.call(left, left, right);
     return kindHooks.equivNamed?.(left, right) ?? (left instanceof Date && right instanceof Date && left.valueOf() === right.valueOf());
   }
@@ -9730,7 +9704,7 @@
   function equalPairPath(left, right) {
     if (left == null) return right == null;
     if (left === right) return true;
-    const equiv = protocolHooks.builtin?.(left, methodKeys[18], 2);
+    const equiv = protocolHooks.builtin?.(left, methodKeys(18), 2);
     if (equiv) return equiv.call(left, left, right);
     return structuralEqualPair(left, right);
   }
@@ -9785,7 +9759,7 @@
   // A record, no map here, compares through its `IEquiv` method
   // (`recordMethods.equiv`), which every reader of this hook keeps.
   kindHooks.equivMap = (left, right) => {
-    if (!(right != null && (protocolHooks.satisfies?.(methodKeys[33], right) ?? maps.has(right))) || (protocolHooks.satisfies?.(methodKeys[42], right) ?? false)) return false;
+    if (!(right != null && (protocolHooks.satisfies?.(methodKeys(33), right) ?? maps.has(right))) || (protocolHooks.satisfies?.(methodKeys(42), right) ?? false)) return false;
     if (protocolHooks.count ? protocolHooks.count(left) !== protocolHooks.count(right) : mapCount(left) !== mapCount(right)) return false;
     // Hash/tree maps use equiv-map's right-first value dispatch. Array
     // maps retain their distinct left-first IEquiv implementation.
@@ -9801,7 +9775,7 @@
   // Each member of `left`, in the order `seq` walks them, as upstream's
   // `reduce-kv` over its map, is looked up in the other set: O(n) lookups.
   kindHooks.equivSet = (left, right) => {
-    if (!(right != null && (protocolHooks.satisfies?.(methodKeys[55], right) ?? sets.has(right))) || sets.get(left).length !== (protocolHooks.count ? protocolHooks.count(right) : setCount(right))) return false;
+    if (!(right != null && (protocolHooks.satisfies?.(methodKeys(55), right) ?? sets.has(right))) || sets.get(left).length !== (protocolHooks.count ? protocolHooks.count(right) : setCount(right))) return false;
     try { return setTraversal(left).every(entry => protocolHooks.has ? protocolHooks.has(right, entry.key) : lookup(right, entry.key, missing) !== missing); }
     catch (error) { if (error instanceof Error) return false; throw error; }
   };
@@ -9849,8 +9823,8 @@
   // protocol's unit (`PROTOCOL_ROOTS` in src/runtime_slice.rs), as
   // `extend-type` and `specify!` can give any value an implementation.
   kindHooks.equivSequential = (left, right) => {
-    if (!(protocolHooks.satisfies?.(methodKeys[53], right) ?? sequential(right))) return false;
-    if ((protocolHooks.satisfies?.(methodKeys[11], left) ?? countedValue(left)) && (protocolHooks.satisfies?.(methodKeys[11], right) ?? countedValue(right)) && count(left) !== count(right)) return false;
+    if (!(protocolHooks.satisfies?.(methodKeys(53), right) ?? sequential(right))) return false;
+    if ((protocolHooks.satisfies?.(methodKeys(11), left) ?? countedValue(left)) && (protocolHooks.satisfies?.(methodKeys(11), right) ?? countedValue(right)) && count(left) !== count(right)) return false;
     let a = seq(left), b = seq(right);
     while (a !== null) {
       if (b === null || !equalPair(first(a), first(b))) return false;
@@ -9920,10 +9894,14 @@
   }
   //@unit hashInt requires: fmix, mixH1, mixK1
   function hashInt(value) { return value === 0 ? 0 : fmix(mixH1(0, mixK1(value)), 4); }
-  //@unit hashChars requires: fmix, mixH1, mixK1
+  //@unit hashChars requires: fmix, mixK1
   function hashChars(value) {
     let h = 0, i = 1;
-    for (; i < value.length; i += 2) h = mixH1(h, mixK1(value.charCodeAt(i - 1) | (value.charCodeAt(i) << 16)));
+    for (; i < value.length; i += 2) {
+      const k = Math.imul(value.charCodeAt(i - 1) | value.charCodeAt(i) << 16, 0xcc9e2d51);
+      h ^= Math.imul(k << 15 | k >>> 17, 0x1b873593);
+      h = (Math.imul(h << 13 | h >>> 19, 5) + 0xe6546b64) | 0;
+    }
     if (value.length & 1) h ^= mixK1(value.charCodeAt(value.length - 1));
     return fmix(h, value.length * 2);
   }
@@ -10003,13 +9981,13 @@
     }
     const type = typeof value, primitive = type === "string" || type === "number" || type === "boolean";
     if (primitive && (value.cljs$lang$protocol_mask$partition0$$LKEY & 4194304) === 0 && value.cljs$core$IHash$$LKEY !== protocolSentinel) return primitiveHash(value);
-    const method = protocolHooks.implements?.(methodKeys[23], value) ? protocolHooks.builtin?.(value, methodKeys[22], 1) : null;
+    const method = protocolHooks.implements?.(methodKeys(23), value) ? protocolHooks.builtin?.(value, methodKeys(22), 1) : null;
     if (method) return method.call(value, value) | 0;
     if (primitive) return primitiveHash(value);
     if (value instanceof Date) return value.valueOf() | 0;
     const named = kindHooks.hashNamed?.(value);
     if (named !== undefined) return named;
-    const own = protocolHooks.builtin?.(value, methodKeys[22], 1);
+    const own = protocolHooks.builtin?.(value, methodKeys(22), 1);
     if (own) return own.call(value, value) | 0;
     return type === "symbol" || type === "bigint" ? hash(String(value)) : objectHash(value);
   }
@@ -10040,7 +10018,7 @@
     // demands.
     if (typeof value !== "object" && typeof value !== "function" && slotFirst.on && (value.cljs$lang$protocol_mask$partition0$$LKEY & 4194304) === 0
       && value.cljs$core$IHash$$LKEY !== protocolSentinel) return hashStructural(value);
-    const method = protocolHooks.implements?.(methodKeys[23], value) ? protocolHooks.builtin?.(value, methodKeys[22], 1) : null;
+    const method = protocolHooks.implements?.(methodKeys(23), value) ? protocolHooks.builtin?.(value, methodKeys(22), 1) : null;
     if (method) return method.call(value, value) | 0;
     return hashStructural(value);
   }
@@ -10104,7 +10082,7 @@
     // A value made by reflection from a class's prototype reaches here: the
     // compile-time protocol lookup (build.rs) answers the
     // class's own `-hash` slot, which would ask this again.
-    const nativeHash = protocolHooks.builtin?.(value, methodKeys[22], 1);
+    const nativeHash = protocolHooks.builtin?.(value, methodKeys(22), 1);
     if (nativeHash && !builtinSlots.has(nativeHash)) return nativeHash.call(value, value) | 0;
     if (typeof value === "symbol" || typeof value === "bigint") return hash(String(value));
     return objectHash(value);
@@ -10924,7 +10902,7 @@
   //@unit metaOf requires: atoms, kindHooks, methodKeys, ownMeta, protocolHooks
   // `meta`'s own path: a program's method, else own `meta`, else a Var's, else an atom's.
   function metaOf(value) {
-    const method = value != null && protocolHooks.programMethod?.(value, methodKeys[35], 1);
+    const method = value != null && protocolHooks.programMethod?.(value, methodKeys(35), 1);
     if (method) return method.call(value, value);
     if (ownMeta(value)) return value.meta$LKEY;
     if (kindHooks.varMeta && value != null && value.cljs$lang$kind$$LKEY === 45) return kindHooks.varMeta(value);
@@ -10936,7 +10914,7 @@
   //@ preservedMeta, preserveMeta, protocolHooks, queueFromArray, queues, recordTypeOf, setKinds,
   //@ sets, treeSetOf, VectorCell, viewOf
   function empty(value) {
-    const method = value == null ? null : protocolHooks.programMethod?.(value, methodKeys[15], 1);
+    const method = value == null ? null : protocolHooks.programMethod?.(value, methodKeys(15), 1);
     if (method) return method.call(value, value);
     if (value == null) return null;
     if (recordTypeOf(value) !== undefined || isEntryCell(value)) return null;
@@ -10976,7 +10954,7 @@
   //@ vectorNth, vectorStore
   // `peek`'s own path over the runtime's classes (`operationPaths`).
   function peekPath(value) {
-    const method = value == null ? null : protocolHooks.builtin?.(value, methodKeys[57], 1);
+    const method = value == null ? null : protocolHooks.builtin?.(value, methodKeys(57), 1);
     if (method) return method.call(value, value);
     if (value == null) return null;
     if (holdsVector(value)) { const store = vectorStore(value); return store.cnt$LKEY ? vectorNth(store, store.cnt$LKEY - 1, null) : null; }
@@ -10995,7 +10973,7 @@
   }
   // As `programDisj`.
   function programPop(value, read) {
-    const own = protocolHooks.builtin && (read != null ? read : protocolHooks.externalMethod?.(value, methodKeys[58], 1));
+    const own = protocolHooks.builtin && (read != null ? read : protocolHooks.externalMethod?.(value, methodKeys(58), 1));
     if (own) return own.call(value, value);
     noMethod("IStack.-pop");
   }
@@ -11013,7 +10991,7 @@
   //@ SubvecValue, vector, preservedMeta, vectorPop, vectorStore
   // `pop`'s own path over the runtime's classes (`operationPaths`).
   function popPath(value) {
-    const method = value == null ? null : protocolHooks.builtin?.(value, methodKeys[58], 1);
+    const method = value == null ? null : protocolHooks.builtin?.(value, methodKeys(58), 1);
     if (method) return method.call(value, value);
     if (value == null) return null;
     if (holdsVector(value)) {
@@ -11038,7 +11016,7 @@
   //@unit rseq requires: comparatorOf, fieldComparisons, holdsVector, IndexedSeqValue, isTreeMap,
   //@ kindHooks, methodKeys, noMethod, protocolHooks, RSeqType, toArray, vectorItems, view, viewOf
   function rseq(value) {
-    const method = protocolHooks.builtin?.(value, methodKeys[47], 1);
+    const method = protocolHooks.builtin?.(value, methodKeys(47), 1);
     if (method) return method.call(value, value);
     // A sorted map's walks its tree from its last node (light-cljs-1035).
     if (isTreeMap(value)) return kindHooks.seqTree(value, false);
@@ -11049,7 +11027,7 @@
     // A vector's items copy leaf by leaf; one a public constructor built, or
     // whose seq a protocol implementation replaces, walks its seq, as before.
     const items = Object.freeze((holdsVector(value) && !value.slots$LKEY
-      && !protocolHooks.programMethod?.(value, methodKeys[52], 1, true) ? vectorItems(value) : toArray(value)).reverse());
+      && !protocolHooks.programMethod?.(value, methodKeys(52), 1, true) ? vectorItems(value) : toArray(value)).reverse());
     return items.length ? view(comparatorOf(value) !== undefined ? IndexedSeqValue : RSeqType, items, 0, false, "reverse") : null;
   }
   //@unit mapProjection requires: KeySeqCell, seq
@@ -11095,7 +11073,7 @@
   projectionProto.knext$LKEY = function () {
     const entries = this.mseq$LKEY, own = slotFirst.on && entries.cljs$lang$kind$$LKEY !== undefined ? entries.cljs$core$INext$_next$arity$1$LKEY : undefined;
     let following = own ? own.call(entries, entries) : noBranch;
-    if (following === noBranch) following = protocolHooks.satisfies?.(methodKeys[39], entries) ? protocolHooks.nextProtocol(entries) : next(entries);
+    if (following === noBranch) following = protocolHooks.satisfies?.(methodKeys(39), entries) ? protocolHooks.nextProtocol(entries) : next(entries);
     return following == null ? null : new KeySeqCell(this.cell$LKEY, following);
   };
   Object.defineProperties(projectionProto, {
@@ -11483,7 +11461,7 @@
         if (protocolHooks.builtin) {
           if (cmp && !builtinSlots.has(cmp)) return cmp.call(a, a, b);
           if (!cmp || !(a.cljs$lang$protocol_mask$partition1$$LKEY & 2048)) {
-            const ext = protocolHooks.externalMethod?.(a, methodKeys[9], 2);
+            const ext = protocolHooks.externalMethod?.(a, methodKeys(9), 2);
             if (ext) return ext.call(a, a, b);
           }
         }
@@ -11508,7 +11486,7 @@
     return compareKeys(am, bm);
   }
   function compareKeysSlow(a, b) {
-    const method = protocolHooks.builtin?.(a, methodKeys[9], 2);
+    const method = protocolHooks.builtin?.(a, methodKeys(9), 2);
     if (method) return method.call(a, a, b);
     if (uuids.has(a)) return uuids.has(b) ? compareKeys(uuids.get(a), uuids.get(b)) : cannotCompare(a, b);
     if (a instanceof Date) return b instanceof Date ? compareKeys(a.valueOf(), b.valueOf()) : cannotCompare(a, b);
@@ -12091,8 +12069,8 @@
       const method = map[keySlot(key, arity)];
       return method && !builtinSlots.has(method);
     };
-    return custom(methodKeys[10], 1) || custom(methodKeys[1], 3) || custom(methodKeys[31], 2)
-      || custom(methodKeys[15], 1) || custom(methodKeys[35], 1);
+    return custom(methodKeys(10), 1) || custom(methodKeys(1), 3) || custom(methodKeys(31), 2)
+      || custom(methodKeys(15), 1) || custom(methodKeys(35), 1);
   }
   //@unit treeSetBacking.overrides effect: markCoreTarget, slotWrites when: treeSetBacking requires: bSetMap,
   //@ bSetOverrides, treeSetBacking
@@ -12248,11 +12226,11 @@
   }
   //@unit metaSupported requires: metaValue, methodKeys, protocolHooks
   function metaSupported(value) {
-    return typeof value === "function" || !!protocolHooks.builtin?.(value, methodKeys[35], 1) || metaValue(value);
+    return typeof value === "function" || !!protocolHooks.builtin?.(value, methodKeys(35), 1) || metaValue(value);
   }
   //@unit withMetaSupported requires: methodKeys, protocolHooks, withMetaValue
   function withMetaSupported(value) {
-    return !!protocolHooks.builtin?.(value, methodKeys[66], 2) || withMetaValue(value);
+    return !!protocolHooks.builtin?.(value, methodKeys(66), 2) || withMetaValue(value);
   }
   //@unit declarationJournal
   // The open declarationTransaction's undo journal; applications open none.
@@ -12371,36 +12349,36 @@
   //@unit slotWrites.count effect: slotWrites when: countOf requires: countOf, countPath,
   //@ methodKeys, slotWrites
   countOf = (operation => function (value) {
-    return slotWrites(value, methodKeys[10]) ? countPath(value) : operation(value);
+    return slotWrites(value, methodKeys(10)) ? countPath(value) : operation(value);
   })(countOf);
   //@unit slotWrites.nth effect: slotWrites when: nthOf requires: methodKeys, nthOf, nthPath,
   //@ slotWrites
   nthOf = (operation => function (value, index, notFound, arity) {
-    if ((arity !== 2 && arity !== 3) || !slotWrites(value, methodKeys[25])) return operation(value, index, notFound, arity);
+    if ((arity !== 2 && arity !== 3) || !slotWrites(value, methodKeys(25))) return operation(value, index, notFound, arity);
     return arity === 2 ? nthPath(value, index) : nthPath(value, index, notFound);
   })(nthOf);
   //@unit slotWrites.get effect: slotWrites when: getOf requires: getOf, getPath, methodKeys,
   //@ slotWrites
   getOf = (operation => function (value, key, notFound, arity) {
-    if ((arity !== 2 && arity !== 3) || !slotWrites(value, methodKeys[30])) return operation(value, key, notFound, arity);
+    if ((arity !== 2 && arity !== 3) || !slotWrites(value, methodKeys(30))) return operation(value, key, notFound, arity);
     return arity === 2 ? getPath(value, key) : getPath(value, key, notFound);
   })(getOf);
   //@unit slotWrites.contains effect: slotWrites when: containsOf requires: containsOf,
   //@ containsPath, methodKeys, slotWrites
   containsOf = (operation => function (value, key) {
-    return slotWrites(value, methodKeys[2]) ? containsPath(value, key) : operation(value, key);
+    return slotWrites(value, methodKeys(2)) ? containsPath(value, key) : operation(value, key);
   })(containsOf);
   //@unit slotWrites.peek effect: slotWrites when: peekOf requires: methodKeys, peekOf, peekPath,
   //@ slotWrites
   peekOf = (operation => function (value) {
-    return slotWrites(value, methodKeys[57]) ? peekPath(value) : operation(value);
+    return slotWrites(value, methodKeys(57)) ? peekPath(value) : operation(value);
   })(peekOf);
   // The updates' (light-cljs-1068), at the arity whose slot the operation
   // reads.
   //@unit slotWrites.conj effect: slotWrites when: conjOf requires: conjOf, conjPath, methodKeys,
   //@ slotWrites
   conjOf = (operation => function (coll, item) {
-    return arguments.length === 2 && slotWrites(coll, methodKeys[7]) ? conjPath(coll, item) : operation.apply(null, arguments);
+    return arguments.length === 2 && slotWrites(coll, methodKeys(7)) ? conjPath(coll, item) : operation.apply(null, arguments);
   })(conjOf);
   // `into`'s `-conj` (`conjOwn`) and a map's `-nth` of an entry
   // (`entryNth`, light-cljs-1076) call a runtime class's value's slot
@@ -12429,22 +12407,22 @@
   //@unit slotWrites.assoc effect: slotWrites when: assocOf requires: assocOf, assocPath,
   //@ methodKeys, slotWrites
   assocOf = (operation => function (value, key, item) {
-    return arguments.length === 3 && slotWrites(value, methodKeys[1]) ? assocPath(value, key, item) : operation.apply(null, arguments);
+    return arguments.length === 3 && slotWrites(value, methodKeys(1)) ? assocPath(value, key, item) : operation.apply(null, arguments);
   })(assocOf);
   //@unit slotWrites.dissoc effect: slotWrites when: dissocOf requires: dissocOf, dissocPath,
   //@ methodKeys, slotWrites
   dissocOf = (operation => function (value, key) {
-    return arguments.length === 2 && slotWrites(value, methodKeys[31]) ? dissocPath(value, key) : operation.apply(null, arguments);
+    return arguments.length === 2 && slotWrites(value, methodKeys(31)) ? dissocPath(value, key) : operation.apply(null, arguments);
   })(dissocOf);
   //@unit slotWrites.disj effect: slotWrites when: disjOf requires: disjOf, disjPath, methodKeys,
   //@ slotWrites
   disjOf = (operation => function (value, key) {
-    return arguments.length === 2 && slotWrites(value, methodKeys[54]) ? disjPath(value, key) : operation.apply(null, arguments);
+    return arguments.length === 2 && slotWrites(value, methodKeys(54)) ? disjPath(value, key) : operation.apply(null, arguments);
   })(disjOf);
   //@unit slotWrites.pop effect: slotWrites when: popOf requires: methodKeys, popOf, popPath,
   //@ slotWrites
   popOf = (operation => function (value) {
-    return slotWrites(value, methodKeys[58]) ? popPath(value) : operation(value);
+    return slotWrites(value, methodKeys(58)) ? popPath(value) : operation(value);
   })(popOf);
   // And the seq walk's slots (`-seq`, `-first`, `-rest`, `-next`),
   // which `seq`, `first`, `rest` and `next` call first since
@@ -12457,49 +12435,49 @@
   //@unit slotWrites.seq effect: slotWrites when: seqOf requires: methodKeys, seqOf, seqPath,
   //@ slotWrites
   seqOf = (operation => function (value) {
-    return slotWrites(value, methodKeys[52]) ? seqPath(value) : operation(value);
+    return slotWrites(value, methodKeys(52)) ? seqPath(value) : operation(value);
   })(seqOf);
   //@unit slotWrites.first effect: slotWrites when: firstOf requires: firstOf, firstPath, firstSeq,
   //@ methodKeys, operationPaths, ownSeqs, protocolHooks, seq, slotWrites
   firstOf = (operation => function (value) {
-    if (value?.cljs$lang$kind$$LKEY < 64) return slotWrites(value, methodKeys[48]) ? firstPath(value) : operation(value);
+    if (value?.cljs$lang$kind$$LKEY < 64) return slotWrites(value, methodKeys(48)) ? firstPath(value) : operation(value);
     if (value == null || ownSeqs.on || operationPaths.first !== undefined) return operation(value);
-    const own = protocolHooks.programMethod?.(value, methodKeys[48], 1, false, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(48), 1, false, true);
     if (own) return own.call(value, value);
     const s = seq(value);
     if (s == null) return null;
-    const method = s.cljs$core$ISeq$_first$arity$1$LKEY || Object.getPrototypeOf(s)?.cljs$core$ISeq$_first$arity$1$LKEY || protocolHooks.builtin?.(s, methodKeys[48], 1);
+    const method = s.cljs$core$ISeq$_first$arity$1$LKEY || Object.getPrototypeOf(s)?.cljs$core$ISeq$_first$arity$1$LKEY || protocolHooks.builtin?.(s, methodKeys(48), 1);
     if (method) return method.call(s, s);
     return firstSeq(s);
   })(firstOf);
   //@unit slotWrites.rest effect: slotWrites when: restOf requires: emptyList, methodKeys,
   //@ operationPaths, ownSeqs, protocolHooks, restOf, restPath, restSeq, seq, slotWrites
   restOf = (operation => function (value) {
-    if (value?.cljs$lang$kind$$LKEY < 64) return slotWrites(value, methodKeys[50]) ? restPath(value) : operation(value);
+    if (value?.cljs$lang$kind$$LKEY < 64) return slotWrites(value, methodKeys(50)) ? restPath(value) : operation(value);
     if (value == null || ownSeqs.on || operationPaths.rest !== undefined) return operation(value);
-    const own = protocolHooks.programMethod?.(value, methodKeys[50], 1, false, true);
+    const own = protocolHooks.programMethod?.(value, methodKeys(50), 1, false, true);
     if (own) return own.call(value, value);
     const s = seq(value);
     if (s == null) return emptyList;
-    const method = s.cljs$core$ISeq$_rest$arity$1$LKEY || Object.getPrototypeOf(s)?.cljs$core$ISeq$_rest$arity$1$LKEY || protocolHooks.builtin?.(s, methodKeys[50], 1);
+    const method = s.cljs$core$ISeq$_rest$arity$1$LKEY || Object.getPrototypeOf(s)?.cljs$core$ISeq$_rest$arity$1$LKEY || protocolHooks.builtin?.(s, methodKeys(50), 1);
     if (method) return method.call(s, s);
     return restSeq(s);
   })(restOf);
   //@unit slotWrites.next effect: slotWrites when: nextOf requires: methodKeys, nextOf, nextPath,
   //@ slotWrites
   nextOf = (operation => function (value) {
-    return slotWrites(value, methodKeys[40]) ? nextPath(value) : operation(value);
+    return slotWrites(value, methodKeys(40)) ? nextPath(value) : operation(value);
   })(nextOf);
   // The reductions' (light-cljs-1072).
   //@unit slotWrites.reduce effect: slotWrites when: reduceOf requires: methodKeys, reduceOf,
   //@ reducePath, slotWrites
   reduceOf = (operation => function (rf, init, collection) {
-    return slotWrites(arguments.length === 3 ? collection : init, methodKeys[44]) ? reducePath.apply(null, arguments) : operation.apply(null, arguments);
+    return slotWrites(arguments.length === 3 ? collection : init, methodKeys(44)) ? reducePath.apply(null, arguments) : operation.apply(null, arguments);
   })(reduceOf);
   //@unit slotWrites.reduceKv effect: slotWrites when: reduceKvOf requires: methodKeys, reduceKvOf,
   //@ reduceKvPath, slotWrites
   reduceKvOf = (operation => function (rf, init, collection) {
-    return slotWrites(collection, methodKeys[28]) ? reduceKvPath(rf, init, collection) : operation(rf, init, collection);
+    return slotWrites(collection, methodKeys(28)) ? reduceKvPath(rf, init, collection) : operation(rf, init, collection);
   })(reduceKvOf);
   // And `=`'s and `hash`'s (light-cljs-1074), whose value without an
   // `-equiv` or `-hash` slot holding a method takes the old path
@@ -12507,12 +12485,12 @@
   //@unit slotWrites.equalPair effect: slotWrites when: equalPairOf requires: equalPairOf,
   //@ equalPairPath, methodKeys, slotWrites
   equalPairOf = (operation => function (left, right) {
-    return slotWrites(left, methodKeys[18]) ? equalPairPath(left, right) : operation(left, right);
+    return slotWrites(left, methodKeys(18)) ? equalPairPath(left, right) : operation(left, right);
   })(equalPairOf);
   //@unit slotWrites.hash effect: slotWrites when: hashOf requires: hashOf, hashPath, methodKeys,
   //@ slotWrites
   hashOf = (operation => function (value) {
-    return slotWrites(value, methodKeys[22]) ? hashPath(value) : operation(value);
+    return slotWrites(value, methodKeys(22)) ? hashPath(value) : operation(value);
   })(hashOf);
   // `.equiv` of an identical runtime value whose `-equiv` slot such a
   // program cleared compares it structurally, as `objectEquiv` did before
@@ -12521,7 +12499,7 @@
   //@unit slotWrites.objectEquiv effect: slotWrites when: objectEquiv requires: comparedSequential,
   //@ maps, methodKeys, namedOf, objectEquiv, sets, slotWrites, structuralEqualPair
   objectEquiv = (operation => function (value, other) {
-    return value === other && !value?.cljs$core$IEquiv$_equiv$arity$2$LKEY && slotWrites(value, methodKeys[18])
+    return value === other && !value?.cljs$core$IEquiv$_equiv$arity$2$LKEY && slotWrites(value, methodKeys(18))
       && (maps.has(value) || sets.has(value) || namedOf(value) !== undefined || comparedSequential(value)) ? structuralEqualPair(value, other) : operation(value, other);
   })(objectEquiv);
   //@unit slotWrites.hostExt effect: slotWrites when: hostExt requires: hostExt
@@ -12571,7 +12549,7 @@
   function protocolPredicate(protocol, key, value, direct) {
     if (slotFirst.on) {
       if (value != null) {
-        if (direct) return value[protocolSlot(key, 0)] === protocolSentinel;
+        if (direct) return value[direct === true ? protocolSlot(key, 0) : direct] === protocolSentinel;
         const marker = ProtocolMarker.slot(protocol, key);
         if (marker !== undefined && value[marker] === protocolSentinel) return true;
       }
@@ -13003,8 +12981,8 @@
   function ancestors(h, tag) { return hierarchyRel("ancestors", h, tag, arguments.length); }
   //@unit descendants requires: hierarchyRel
   function descendants(h, tag) { return hierarchyRel("descendants", h, tag, arguments.length); }
-  //@unit derive requires: assoc, conj, contains, deref, equalPair, get, getGlobalHierarchy,
-  //@ invalidArity, isIdent, keyword, mapFromArray, namespace, printHooks, reset, setFromArray,
+  //@unit derive requires: ArrayMapCell, assoc3, conj2, contains, deref, equalPair, get2, getGlobalHierarchy,
+  //@ invalidArity, isIdent, keyword, namespace, printHooks, protocolHooks, reset, setFromArray, slotFirst,
   //@ toArray
   function derive(h, tag, parent) {
     if (arguments.length === 2) {
@@ -13015,29 +12993,38 @@
     if (arguments.length !== 3) return invalidArity(arguments.length);
     if (equalPair(tag, parent) || !(typeof tag === "function" || isIdent(tag)) || !isIdent(parent)) throw new Error("Assert failed: derive tags");
     // Each part's keyword is looked up once, for its read and its entry.
-    const parents = keyword(null, "parents"), ancestors = keyword(null, "ancestors"), descendants = keyword(null, "descendants");
-    const p = get(h, parents), a = get(h, ancestors), d = get(h, descendants);
-    if (contains(get(p, tag), parent)) return h;
-    if (contains(get(a, tag), parent)) throw new Error(printHooks.text(tag) + "already has" + printHooks.text(parent) + "as ancestor");
-    if (contains(get(a, parent), tag)) throw new Error("Cyclic derivation:" + printHooks.text(parent) + "has" + printHooks.text(tag) + "as ancestor");
+    const parents = parentKey ??= keyword(null, "parents"), ancestors = ancestorKey ??= keyword(null, "ancestors"),
+      descendants = descendantKey ??= keyword(null, "descendants");
+    const p = get2(h, parents), a = get2(h, ancestors), d = get2(h, descendants);
+    // With no program protocol tables nil has no members or sequence.
+    // Avoid dispatching those misses for each new hierarchy edge.
+    const plain = slotFirst.on && !protocolHooks.extend;
+    function has(set, key) { return (!plain || set != null) && contains(set, key); }
+    function items(set) { return plain && set == null ? [] : toArray(set); }
+    function add(set, key) {
+      return plain && set == null ? setFromArray([key]) : conj2(set ?? setFromArray([]), key);
+    }
+    if (has(get2(p, tag), parent)) return h;
+    if (has(get2(a, tag), parent)) throw new Error(printHooks.text(tag) + "already has" + printHooks.text(parent) + "as ancestor");
+    if (has(get2(a, parent), tag)) throw new Error("Cyclic derivation:" + printHooks.text(parent) + "has" + printHooks.text(tag) + "as ancestor");
     // Each of `source` and its `sources` gets `target` and its `targets`,
     // conjoined into its set as upstream's `derive` does, where it rebuilt
     // every set from an array (light-cljs-1069): a set that grows with
     // each `derive` cost its size each time. The added items are read once.
     function closure(table, source, sources, target, targets) {
-      const added = toArray(get(targets, target)), keys = toArray(get(sources, source));
+      const added = items(get2(targets, target)), keys = items(get2(sources, source));
       let result = table;
       for (let i = -1; i < keys.length; i++) {
         const key = i < 0 ? source : keys[i];
-        let set = get(targets, key) ?? setFromArray([]);
-        set = conj(set, target);
-        for (let j = 0; j < added.length; j++) set = conj(set, added[j]);
-        result = assoc(result, key, set);
+        let set = add(get2(targets, key), target);
+        for (let j = 0; j < added.length; j++) set = conj2(set, added[j]);
+        result = assoc3(result, key, set);
       }
       return result;
     }
-    return mapFromArray([parents, assoc(p, tag, conj(get(p, tag, setFromArray([])), parent)), ancestors, closure(a, tag, d, parent, a), descendants, closure(d, parent, a, tag, d)]);
+    return new ArrayMapCell(3, [parents, assoc3(p, tag, add(get2(p, tag), parent)), ancestors, closure(a, tag, d, parent, a), descendants, closure(d, parent, a, tag, d)]);
   }
+  let parentKey, ancestorKey, descendantKey;
   //@unit underive requires: assoc, contains, count, deref, derive, disj, dissoc, get,
   //@ getGlobalHierarchy, hierarchyPart, invalidArity, makeHierarchy, nth, reset, toArray
   function underive(h, tag, parent) {
@@ -13305,18 +13292,18 @@
     return method.call(value, value, ...args);
   }
   //@unit resetProtocol requires: methodKeys, stateProtocol
-  function resetProtocol(value, state) { return stateProtocol(value, "IReset/-reset!", methodKeys[45], [state]); }
+  function resetProtocol(value, state) { return stateProtocol(value, "IReset/-reset!", methodKeys(45), [state]); }
   //@unit swapProtocol requires: invalidArity, methodKeys, stateProtocol
   function swapProtocol(value, fn, ...args) {
     if (arguments.length < 2 || arguments.length > 5) return invalidArity(arguments.length);
-    return stateProtocol(value, "ISwap/-swap!", methodKeys[59], [fn, ...args]);
+    return stateProtocol(value, "ISwap/-swap!", methodKeys(59), [fn, ...args]);
   }
   //@unit notifyWatches requires: atoms, first, methodKeys, next, nth, protocolHooks, seq,
   //@ stateProtocol
   function notifyWatches(value, oldState, state) {
-    const method = protocolHooks.builtin?.(value, methodKeys[64], 3);
+    const method = protocolHooks.builtin?.(value, methodKeys(64), 3);
     if (method) return method.call(value, value, oldState, state);
-    if (!atoms.has(value)) return stateProtocol(value, "IWatchable/-notify-watches", methodKeys[64], [oldState, state]);
+    if (!atoms.has(value)) return stateProtocol(value, "IWatchable/-notify-watches", methodKeys(64), [oldState, state]);
     // Hold the original persistent watch map through all synchronous callbacks.
     for (let s = seq(value.watches); s !== null; s = next(s)) {
       const entry = first(s);
@@ -13326,17 +13313,32 @@
   }
   //@unit addWatchProtocol requires: assoc, atoms, methodKeys, protocolHooks, stateProtocol
   function addWatchProtocol(value, key, fn) {
-    const method = protocolHooks.builtin?.(value, methodKeys[63], 3);
+    const method = protocolHooks.builtin?.(value, methodKeys(63), 3);
     if (method) return method.call(value, value, key, fn);
-    if (!atoms.has(value)) return stateProtocol(value, "IWatchable/-add-watch", methodKeys[63], [key, fn]);
+    if (!atoms.has(value)) return stateProtocol(value, "IWatchable/-add-watch", methodKeys(63), [key, fn]);
     value.watches = assoc(value.watches, key, fn);
+    return value;
+  }
+  //@unit removeLocalWatch requires: arrayIndex, ArrayMapCell
+  // Private atoms with at most eight literal watch keys never promote
+  // the watch table. Keep its versions immutable during notifications.
+  function removeLocalWatch(value, key) {
+    const pairs = value.watches?.arr$LKEY;
+    if (pairs) {
+      const index = arrayIndex(pairs, key);
+      if (index >= 0) {
+        const retained = pairs.slice();
+        retained.splice(index, 2);
+        value.watches = new ArrayMapCell(retained.length >> 1, retained);
+      }
+    }
     return value;
   }
   //@unit removeWatchProtocol requires: atoms, dissoc, methodKeys, protocolHooks, stateProtocol
   function removeWatchProtocol(value, key) {
-    const method = protocolHooks.builtin?.(value, methodKeys[65], 2);
+    const method = protocolHooks.builtin?.(value, methodKeys(65), 2);
     if (method) return method.call(value, value, key);
-    if (!atoms.has(value)) return stateProtocol(value, "IWatchable/-remove-watch", methodKeys[65], [key]);
+    if (!atoms.has(value)) return stateProtocol(value, "IWatchable/-remove-watch", methodKeys(65), [key]);
     return value.watches = dissoc(value.watches, key);
   }
   //@unit addWatch requires: addWatchProtocol
@@ -13370,7 +13372,7 @@
     }
     const oldState = pair ? deref(value) : null;
     const inputs = variadic ? [fn, first(args), first(next(args)), rest(next(args))] : [fn, ...toArray(args)];
-    const result = stateProtocol(value, "ISwap/-swap!", methodKeys[59], inputs);
+    const result = stateProtocol(value, "ISwap/-swap!", methodKeys(59), inputs);
     return pair ? vector(oldState, result) : result;
   }
   //@unit swap requires: apply, cons, fnRest, hostExt, isAtomCell, resetAtom, slotFirst, swapState
@@ -13423,10 +13425,10 @@
   function vreset(value, state) { return vresetProtocol(value, state); }
   //@unit vresetProtocol requires: methodKeys, protocolHooks, stateProtocol, volatiles
   function vresetProtocol(value, state) {
-    const method = protocolHooks.builtin?.(value, methodKeys[62], 2);
+    const method = protocolHooks.builtin?.(value, methodKeys(62), 2);
     if (method) return method.call(value, value, state);
     if (volatiles.has(value)) return value.state = state;
-    return stateProtocol(value, "IVolatile/-vreset!", methodKeys[62], [state]);
+    return stateProtocol(value, "IVolatile/-vreset!", methodKeys(62), [state]);
   }
   //@unit repeatUpdateLiteral requires: arrayMapOfLiteral
   // The compiler supplies a fresh array of distinct literal pairs and the
@@ -13512,7 +13514,7 @@
     if (value == null) return null;
     const fast = kindHooks.vectorWithMeta?.(value, metadata, true);
     if (fast !== undefined) return fast;
-    const method = protocolHooks.builtin?.(value, methodKeys[66], 2);
+    const method = protocolHooks.builtin?.(value, methodKeys(66), 2);
     if (method) return method.call(value, value, metadata);
     return copyWithMeta(value, metadata);
   }
@@ -14150,7 +14152,7 @@
   //@unit sequenceIterator requires: displayStr, isSeqable, iterableValue, iteratorInit,
   //@ iteratorProtocol, methodKeys, protocolHooks, SeqIter
   function sequenceIterator(value) {
-    if (protocolHooks.satisfies?.(methodKeys[27], value) ?? iterableValue(value)) return iteratorProtocol(value);
+    if (protocolHooks.satisfies?.(methodKeys(27), value) ?? iterableValue(value)) return iteratorProtocol(value);
     if (value == null) return {hasNext() { return false; }, next() { return new Error("No such element"); }, remove() { return new Error("Unsupported operation"); }};
     if (typeof value === "string" || Array.isArray(value)) {
       let index = 0;
@@ -14325,8 +14327,13 @@
   // (`methodKey`) holds its cell once `externalMethod` has looked it up, so
   // that a call reads them without a lookup by the key's text.
   function dispatchCell(text) { return coreDispatchers.get(text) ?? coreDispatchers.set(text, {}).get(text); }
-  //@unit protocol mutator requires: protocolNames, protocolValues, setDeclaration
-  function protocol(name) {
+  //@unit protocol mutator requires: protocolNames, protocolSlots, protocolValues, setDeclaration
+  function protocol(name, marker) {
+    if (marker) {
+      const slots = protocolSlots.get(name);
+      if (slots) slots[0] = marker;
+      else protocolSlots.set(name, {__proto__: null, 0: marker});
+    }
     const value = function () {};
     protocolNames.set(value, name); setDeclaration(protocolValues, name, value);
     return value;
@@ -14619,59 +14626,68 @@
       const start = key.indexOf("/") + 1;
       metadataName = key.slice(0, start) + key.slice(key.indexOf("/", start + 1) + 1);
     }
-    const rest = variadic == null ? -1 : variadic + 2, fixed = arities ? arities.filter(n => n !== rest) : [];
-    const single = rest < 0 && fixed.length === 1 ? fixed[0] : 0, slots = new Map();
-    for (let i = 0; i < arities?.length; i++) slots.set(arities[i], protocolSlot(key, arities[i], names?.[i]));
-    let slotMask = 0;
-    for (let i = 0; i < fixed.length; i++) if (fixed[i] < 31) slotMask |= 1 << fixed[i];
+    const rest = variadic == null ? -1 : variadic + 2, fixed = rest < 0 ? arities ?? [] : arities?.filter(n => n !== rest) ?? [];
+    const single = rest < 0 && fixed.length === 1 ? fixed[0] : 0;
+    // A declared arity and its slot are immutable for this dispatcher.
+    // Only the multi-arity case needs a second lookup table.
+    const one = single && protocolSlot(key, single, names?.[0]), slots = single ? null : Object.create(null);
+    if (!single) for (let i = 0; i < arities?.length; i++) slots[arities[i]] = protocolSlot(key, arities[i], names?.[i]);
     // Saved method values retain their direct slot while dynamic dispatch
     // observes the current method Var and live public host table, as the CLJS
     // macro expansion does.
-    const resolve = receiver => {
-      const impl = protocolExternal(getter ? getter() : protocolVariables.get(metadataName) ?? method, receiver);
-      if (impl != null) return impl;
-      throw new Error("No protocol method " + metadataName + " defined for this value");
-    };
-    const external = (receiver, args) => resolve(receiver).apply(null, args);
-    const dispatch = function (receiver) {
-      let args = arguments, arity = args.length;
-      if (single) {
-        if (arity !== single) { args = Array.from({length: single}, (_, i) => arguments[i]); arity = single; }
-      } else if (rest >= 0 && !fixed.includes(arity)) {
-        // CLJS accepts these declarations with a warning. Its macro's literal
-        // signature expansion forwards the unbound ampersand and packed tail.
-        args = [...Array.from({length: variadic}, (_, i) => arguments[i]), undefined, typeHooks.rest(arguments, variadic)];
-        arity = rest;
-      } else if (rest < 0 && fixed.length > 1 && !fixed.includes(arity)) return invalidArity(arity);
-      if (viaMetadata) {
-        const implementation = typeHooks.metadataMethod(receiver, metadataName);
-        if (implementation != null) return implementation.call(null, ...args);
-      }
-      demandMethod(key, arity, receiver);
-      const direct = receiver == null ? undefined : receiver[slots.get(arity) ?? protocolSlot(key, arity)];
-      return direct != null ? direct.apply(receiver, args) : external(receiver, args);
-    };
-    const miss = fast && function (r0, a1, a2, a3) {
-      const n = arguments.length;
-      if (!single && (n < 31 ? (slotMask & (1 << n)) === 0 : !slots.has(n))) return dispatch.apply(null, arguments);
-      const impl = resolve(r0), ap = impl.apply;
-      if (ap === fnApply) {
-        if (n === 1) return fnCall.call(impl, null, r0);
-        if (n === 2) return fnCall.call(impl, null, r0, a1);
-        if (n === 3) return fnCall.call(impl, null, r0, a1, a2);
-        if (n === 4) return fnCall.call(impl, null, r0, a1, a2, a3);
-      }
-      return ap.call(impl, null, arguments);
-    };
+    // Direct and shared dispatchers usually never miss. Build their slow
+    // path only once, on demand. The public miss property stays writable.
+    let slow;
+    function build() {
+      let slotMask = 0;
+      for (let i = 0; i < fixed.length; i++) if (fixed[i] < 31) slotMask |= 1 << fixed[i];
+      const resolve = receiver => {
+        const impl = protocolExternal(getter ? getter() : protocolVariables.get(metadataName) ?? method, receiver);
+        if (impl != null) return impl;
+        throw new Error("No protocol method " + metadataName + " defined for this value");
+      };
+      const external = (receiver, args) => resolve(receiver).apply(null, args);
+      const dispatch = function (receiver) {
+        let args = arguments, arity = args.length;
+        if (single) {
+          if (arity !== single) { args = Array.from({length: single}, (_, i) => arguments[i]); arity = single; }
+        } else if (rest >= 0 && !fixed.includes(arity)) {
+          // CLJS accepts these declarations with a warning. Its macro's literal
+          // signature expansion forwards the unbound ampersand and packed tail.
+          args = [...Array.from({length: variadic}, (_, i) => arguments[i]), undefined, typeHooks.rest(arguments, variadic)];
+          arity = rest;
+        } else if (rest < 0 && fixed.length > 1 && !fixed.includes(arity)) return invalidArity(arity);
+        if (viaMetadata) {
+          const implementation = typeHooks.metadataMethod(receiver, metadataName);
+          if (implementation != null) return implementation.call(null, ...args);
+        }
+        demandMethod(key, arity, receiver);
+        const direct = receiver == null ? undefined : receiver[one || slots[arity] || protocolSlot(key, arity)];
+        return direct != null ? direct.apply(receiver, args) : external(receiver, args);
+      };
+      return fast ? function (r0, a1, a2, a3) {
+        const n = arguments.length;
+        if (!single && (n < 31 ? (slotMask & (1 << n)) === 0 : !slots[n])) return dispatch.apply(null, arguments);
+        const impl = resolve(r0), ap = impl.apply;
+        if (ap === fnApply) {
+          if (n === 1) return fnCall.call(impl, null, r0);
+          if (n === 2) return fnCall.call(impl, null, r0, a1);
+          if (n === 3) return fnCall.call(impl, null, r0, a1, a2);
+          if (n === 4) return fnCall.call(impl, null, r0, a1, a2, a3);
+        }
+        return ap.call(impl, null, arguments);
+      } : dispatch;
+    }
+    function miss() { return (slow ??= build()).apply(null, arguments); }
     // Short direct dispatchers share code for the common fixed arities.
     // Keep the receiver, function length, and invalid-arity fallback of
     // the inline version, including its second property read on a hit.
     const method = fast === true ? function (receiver, b = undefined, c) {
-      const n = arguments.length, slot = slots.get(n);
+      const n = arguments.length, slot = single ? n === single && one : slots[n];
       if (slot && receiver != null && receiver[slot] != null)
         return n === 1 ? receiver[slot](receiver) : n === 2 ? receiver[slot](receiver, b) : receiver[slot](receiver, b, c);
       return method.protocolMiss$LKEY.apply(null, arguments);
-    } : !fast ? dispatch : direct ? fast : fast(miss, ...fixed.map(n => slots.get(n)));
+    } : !fast ? build() : direct ? fast : single ? fast(miss, one) : fast(miss, ...fixed.map(n => slots[n]));
     if (direct) Object.defineProperty(method, "protocolMiss$LKEY", {value: miss, writable: true, configurable: true});
     protocolKeys.set(method, key); setDeclaration(protocolFunctions, key, metadataName); setDeclaration(protocolVariables, metadataName, method);
     setDeclaration(protocolGetters, key, getter ?? (() => protocolVariables.get(metadataName)));
@@ -14694,7 +14710,7 @@
   function isCoreExtension(methods) {
     for (let i = 0; i < methods.length; i++) {
       let e = methods[i];
-      if (typeof e[3] === "string") continue;
+      if (e.length === 1 || typeof e[3] === "string") continue;
       let k = typeof e[0] === "string" ? e[0] : protocolKeys.get(e[0]), s;
       if (typeof k !== "string" || k.startsWith("cljs.core/") || (e[1] ? (s = k.indexOf("/")) >= 0 && k.indexOf("/", s + 1) < 0 : !k.includes("/"))) return true;
     }
@@ -14702,24 +14718,41 @@
   }
   //@unit extendUserHost mutator requires: fnApply, fnCall, invalidArity, protocolGetters,
   //@ protocolValues
-  function extendUserHost(target, methods, patch = Object.defineProperty, onEntry, getProto, getDispatch, onGroup, onSingle) {
-    let result = null, desc = value => ({value, writable: true, configurable: true, enumerable: true}), grouped = new Map(), value;
-    for (let [key, arity, fn, , rest] of methods) {
+  function extendUserHost(target, methods, patch, onEntry, getProto, getDispatch, onGroup, onSingle) {
+    let result = null, grouped, value;
+    const desc = value => ({value, writable: true, configurable: true, enumerable: true});
+    function set(obj, val) {
+      if (patch) patch(obj, target, desc(val));
+      else if (target === "__proto__" || target in obj) Object.defineProperty(obj, target, desc(val));
+      else obj[target] = val;
+    }
+    for (let i = 0; i < methods.length; i++) {
+      const entry = methods[i], key = entry[0], arity = entry[1], fn = entry[2], rest = entry[4];
       onEntry?.(key, desc);
-      !arity && (value = protocolValues.get(key) ?? getProto?.(key)) && (patch(value, target, desc(true)), result = true);
+      if (!arity && (value = protocolValues.get(key) ?? getProto?.(key))) {
+        set(value, true);
+        result = true;
+      }
+      // A user protocol marker followed by one method is the common case.
+      if (!patch && !arity) continue;
+      if (!patch && i + 1 === methods.length && !grouped) {
+        const dispatch = protocolGetters.get(key)?.();
+        result = singleHost(fn);
+        if (dispatch) set(dispatch, result);
+        return result;
+      }
+      grouped ??= new Map();
       let impls = grouped.get(key);
       impls || grouped.set(key, impls = new Map());
       rest == null ? impls.set(arity, fn) : impls.set(-1, [fn, rest]);
     }
+    if (!grouped) return result;
     for (let [key, impls] of grouped) {
       if (impls.has(0)) continue;
       let dispatch = protocolGetters.get(key)?.() ?? getDispatch?.(key), v = impls.get(-1),
         only = impls.size === 1 && (v ? v[0] : impls.values().next().value), impl;
       if (only) {
-        impl = (!v && onSingle?.(key, impls, only)) || function (a, b, c, d) {
-          let n = arguments.length, ap = only.apply;
-          return ap === fnApply && n && n < 5 ? (n === 1 ? fnCall.call(only, null, a) : n === 2 ? fnCall.call(only, null, a, b) : n === 3 ? fnCall.call(only, null, a, b, c) : fnCall.call(only, null, a, b, c, d)) : ap.call(only, null, arguments);
-        };
+        impl = (!v && onSingle?.(key, impls, only)) || singleHost(only);
       } else {
         let m1 = impls.get(1), m2 = impls.get(2), m3 = impls.get(3), m4 = impls.get(4), ifn = key === "IFn/-invoke";
         impl = function (a, b, c, d) {
@@ -14728,10 +14761,16 @@
         };
       }
       result = impl;
-      dispatch && patch(dispatch, target, desc(impl));
+      if (dispatch) set(dispatch, impl);
       onGroup?.(key, impls, desc);
     }
     return result;
+  }
+  function singleHost(only) {
+    return function (a, b, c, d) {
+      let n = arguments.length, ap = only.apply;
+      return ap === fnApply && n && n < 5 ? (n === 1 ? fnCall.call(only, null, a) : n === 2 ? fnCall.call(only, null, a, b) : n === 3 ? fnCall.call(only, null, a, b, c) : fnCall.call(only, null, a, b, c, d)) : ap.call(only, null, arguments);
+    };
   }
   //@unit installUserMethods mutator requires: declarationJournal, patchDeclaration, protocolSentinel,
   //@ protocolSlot
@@ -14818,8 +14857,7 @@
     return returnTarget ? target : methods.length ? (methods.at(-1)[1] === 0 ? protocolSentinel : methods.at(-1)[2]) : null;
   }
   //@unit installMethods mutator requires: declarationJournal, ifnInvokeEntry, ifnPrototype,
-  //@ ifnValues, ifnVariadics, invalidArity, mungeMember, patchDeclaration, protocolImplementations,
-  //@ protocolKeys, protocolSentinel, protocolSlot
+  //@ ifnValues, patchDeclaration, protocolKeys, protocolSentinel, protocolSlot, typeHooks
   function installMethods(value, methods, onSlot, ext, defaults) {
     if (value != null && typeof value !== "object" && typeof value !== "function") return value;
     const transaction = declarationJournal, desc = v => ({value: v, writable: true, configurable: true}), descriptor = desc(null), isObj = k => k.startsWith("Object/");
@@ -14849,13 +14887,34 @@
       const method = !arity ? protocolSentinel : entry[2];
       // Generated record methods take precedence over body methods.
       // A subsequent extend-type has no defaults and can shadow them.
-      if (defaults && Object.hasOwn(defaults, slot)) continue;
+      if (defaults && key && key.includes("/") && Object.hasOwn(defaults, slot)) continue;
       if (direct && slot !== "__proto__") value[slot] = method;
       else if (!transaction) { descriptor.value = method; Object.defineProperty(value, slot, descriptor); }
       else patchDeclaration(value, slot, desc(method));
     }
     if (!rest && !transaction) return value;
-    methods = rest ?? [];
+    const patch = (k, v, e) => patchDeclaration(value, k, e ? {...desc(v), enumerable: true} : desc(v));
+    if (typeHooks.installExtended) return typeHooks.installExtended(value, rest ?? [], ext, transaction, patch, isObj);
+    // Without extensions, Object methods, variadics or a journal, the
+    // remaining entries are fixed IFn methods on a fresh value.
+    const calls = {};
+    for (let i = 0; i < rest.length; i++) {
+      const entry = rest[i], n = entry[1] - 1;
+      calls[n] = entry[2];
+      patch("cljs$core$IFn$_invoke$arity$" + n, ifnInvokeEntry(entry[3] ?? entry[2]), true);
+    }
+    ifnValues.set(value, calls);
+    if (ext) patch("ifn$LKEY", calls);
+    patch("call", ifnPrototype.call);
+    patch("apply", ifnPrototype.apply);
+    return value;
+  }
+  //@unit complexMethods
+  const complexMethods = true;
+  //@unit installMethods.extended effect: installMethods when: complexMethods, declarationTransaction,
+  //@ extendInstance, extendType requires: ifnInvokeEntry, ifnPrototype, ifnValues, ifnVariadics,
+  //@ invalidArity, mungeMember, protocolImplementations, protocolKeys, typeHooks
+  typeHooks.installExtended = function (value, methods, ext, transaction, patch, isObj) {
     let oldImpls = protocolImplementations.get(value), oldCalls = ifnValues.get(value),
       impls = new Map(), calls = {}, invokes = {}, objVars = new Map(), variadic, fixed,
       setMap = (m, v) => v ? m.set(value, v) : m.delete(value),
@@ -14879,7 +14938,6 @@
         invokes[arity - 1] = fourth ?? method;
       }
     }
-    let patch = (k, v, e) => patchDeclaration(value, k, e ? {...desc(v), enumerable: true} : desc(v));
     for (let [key, entries] of impls) {
       let variadic = objVars.get(key),
         single = !variadic && entries.size === 1 ? entries.values().next().value : null,
@@ -14920,7 +14978,7 @@
     }
     protocolImplementations.set(value, impls);
     return value;
-  }
+  };
   //@unit installMethods.apply effect: installMethods when: apply requires: boundedCount, cons,
   //@ ifnMethods, ifnVariadics, kindHooks, typeHooks
   // Compiled variadic methods always emit `fnApplyTo`, which installs
@@ -15074,14 +15132,14 @@
   // Build after the slice has installed its method builders. A class
   // prototype is read-only, and a journal must own every installed slot.
   function RecordBase() {}
-  function recordBase(Type) {
-    if (declarationJournal || !Object.getOwnPropertyDescriptor(Type, "prototype").writable) return null;
+  function recordBase(Type, fresh) {
+    if (declarationJournal || !fresh && !Object.getOwnPropertyDescriptor(Type, "prototype").writable) return null;
     const base = RecordBase.prototype;
-    if (!Object.hasOwn(base, "cljs$lang$kind$$LKEY")) {
+    if (!base.cljs$lang$kind$$LKEY) {
       installMethods(base, recordMethods(null, false), null, 1);
       base.cljs$lang$kind$$LKEY = 65;
     }
-    Type.prototype = Object.create(base);
+    Type.prototype = new RecordBase();
     Type.prototype.constructor = Type;
     return base;
   }
@@ -15272,8 +15330,8 @@
   // lookup reads the mask bit first, and a test that reads the marker reads
   // the bit of a program's type too (typeMaskDeclares). The program's own entries
   // keep their markers.
-  function decorateType(Type, fields, methods, record, name, currentConstructor, markers = true, kit = null) {
-    const base = record && typeHooks.recordBase(Type), p = Type.prototype,
+  function decorateType(Type, fields, methods, record, name, currentConstructor, markers = true, kit = null, fresh = false) {
+    const base = record && typeHooks.recordBase(Type, fresh), p = Type.prototype,
       masks = record ? typeHooks.recordMasks.slice() : [0, 0];
     Type.fieldNames = fields;
     Type.members = fields.map(mungeMember);
@@ -15324,9 +15382,9 @@
   // record's `kit` is its own `-equiv` and `-hash`; it keeps its markers
   // only with `markers`, where the program names a protocol member or mask
   // (`decorateType`).
-  function defineType(Type, names, methods, record, currentConstructor, kit, markers) {
-    const [name, ...fields] = names.split?.(" ") ?? names,
-      masks = decorateType(Type, fields, methods, record, name, currentConstructor, markers === true, kit), p = Type.prototype;
+  function defineType(Type, names, methods, record, currentConstructor, kit, markers, fresh = true) {
+    const fields = typeof names === "string" ? names.split(" ") : names.slice(), name = fields.shift(),
+      masks = decorateType(Type, fields, methods, record, name, currentConstructor, markers === true, kit, fresh), p = Type.prototype;
     p.cljs$lang$protocol_mask$partition0$$LKEY = masks[0];
     p.cljs$lang$protocol_mask$partition1$$LKEY = masks[1];
     Type.cljs$lang$type = true;
@@ -15364,7 +15422,7 @@
     const check = Type.c, type = record ? Type : null;
     delete Type.c;
     new ClassBrand(Type.prototype, value => check(value) ? type : undefined);
-    return defineType(Type, names, methods, record, currentConstructor);
+    return defineType(Type, names, methods, record, currentConstructor, null, false, false);
   }
   //@unit typeMasks requires: isArrayMap, maps
   // What sets the masks of a raw type's mask map, for `makeType`.
@@ -15377,11 +15435,26 @@
     else for (const entry of maps.get(masks) ?? []) entries.push([name(entry.key), entry.value]);
     return value => { for (const [key, mask] of entries) value[key] = mask; };
   }
-  //@unit recordFromMap requires: dissoc, get, into, isRecord, mapFromArray, recordKeys, seq
+  //@unit recordFromLiteral requires: ArrayMapCell, recordFields, recordKeys
+  // A fresh small map with only literal keyword keys. No custom map
+  // dispatch or metadata can be observed on this path.
+  function recordFromLiteral(Type, map) {
+    const keys = recordKeys(Type), a = map.arr$LKEY, extra = [];
+    outer: for (let i = 0; i < a.length; i += 2) {
+      for (let j = 0; j < keys.length; j++) if (keys[j] === a[i]) continue outer;
+      extra.push(a[i], a[i + 1]);
+    }
+    return recordFields(Type, map, keys, extra.length ? new ArrayMapCell(extra.length >> 1, extra) : null);
+  }
+  //@unit recordFromMap requires: dissoc, into, isRecord, mapFromArray, recordFields, recordKeys
   function recordFromMap(Type, map) {
     const keys = recordKeys(Type);
     let extmap = dissoc(map, ...keys);
     if (isRecord(map)) extmap = into(mapFromArray([]), extmap);
+    return recordFields(Type, map, keys, extmap);
+  }
+  //@unit recordFields requires: get, seq
+  function recordFields(Type, map, keys, extmap) {
     // Preserve the order of user lookups and the final seq call.
     switch (keys.length) {
       case 1: return new Type(get(map, keys[0]), null, recordTail(extmap), null);
@@ -15461,7 +15534,7 @@
       const need = fixed - p, more = tailSeq(need);
       if (fixed === 0) return delegate.call(null, more);
       if (fixed === 1) return delegate.call(null, p ? a : at(0), more);
-      if (fixed === 2) return p === 0 ? delegate.call(null, at(0), at(1), more) : p === 1 ? delegate.call(null, a, at(0), more) : delegate.call(null, a, b, more);
+      if (fixed === 2) return delegate.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), more);
       if (fixed === 3) return delegate.call(null, p ? a : at(0), p > 1 ? b : at(1 - p), p > 2 ? c : at(2 - p), more);
       const args = applyPrefix(p, a, b, c);
       for (let i = 0; i < need; i++) args.push(at(i));
@@ -15476,25 +15549,30 @@
   }
   function applyTailCell(x, m, nl) { return nl && !m ? new ListCell(x, null, 1) : new ConsCell(x, m); }
   function applyPrefix(p, a, b, c) { return p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : []; }
-  //@unit applyFixed
+  //@unit applyFixed requires: applyPrefix
   function applyFixed(fn, p, a, b, c, len, at) {
     const total = p + len;
-    let e;
-    if (total === 0) return (e = fn.cljs$core$IFn$_invoke$arity$0) ? e.call(fn) : fn.call(fn);
-    if (total === 1) return (a = p ? a : at(0), (e = fn.cljs$core$IFn$_invoke$arity$1) ? e.call(fn, a) : fn.call(fn, a));
-    if (total === 2) return (a = p ? a : at(0), b = p === 2 ? b : at(1 - p), (e = fn.cljs$core$IFn$_invoke$arity$2) ? e.call(fn, a, b) : fn.call(fn, a, b));
-    if (total === 3) return (a = p ? a : at(0), b = p > 1 ? b : at(1 - p), c = p > 2 ? c : at(2 - p), (e = fn.cljs$core$IFn$_invoke$arity$3) ? e.call(fn, a, b, c) : fn.call(fn, a, b, c));
-    if (total === 4) return (a = p ? a : at(0), b = p > 1 ? b : at(1 - p), c = p > 2 ? c : at(2 - p), p = at(3 - p), (e = fn.cljs$core$IFn$_invoke$arity$4) ? e.call(fn, a, b, c, p) : fn.call(fn, a, b, c, p));
-    const out = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
-    for (let i = 0; i < len; i++) out.push(at(i));
-    return total > 20 ? fn.apply(fn, out) : (fn["cljs$core$IFn$_invoke$arity$" + total] || fn).call(fn, ...out);
+    if (total > 3) {
+      const out = applyPrefix(p, a, b, c);
+      for (let i = 0; i < len; i++) out.push(at(i));
+      return applyCollected(fn, out);
+    }
+    if (!total) return (fn.cljs$core$IFn$_invoke$arity$0 || fn).call(fn);
+    if (!p) a = at(0);
+    if (total === 1) return (fn.cljs$core$IFn$_invoke$arity$1 || fn).call(fn, a);
+    if (p < 2) b = at(1 - p);
+    if (total === 2) return (fn.cljs$core$IFn$_invoke$arity$2 || fn).call(fn, a, b);
+    if (p < 3) c = at(2 - p);
+    return (fn.cljs$core$IFn$_invoke$arity$3 || fn).call(fn, a, b, c);
   }
-  //@unit applyFixedLiveArray
+  function applyCollected(fn, out) {
+    return out.length > 20 ? fn.apply(fn, out) : (fn["cljs$core$IFn$_invoke$arity$" + out.length] || fn).call(fn, ...out);
+  }
+  //@unit applyFixedLiveArray requires: applyCollected, applyPrefix
   function applyFixedLiveArray(fn, p, a, b, c, arr, start) {
-    const out = p ? p < 2 ? [a] : p < 3 ? [a, b] : [a, b, c] : [];
+    const out = applyPrefix(p, a, b, c);
     for (; start < arr.length; ) out.push(arr[start++]);
-    const total = out.length;
-    return total > 20 ? fn.apply(fn, out) : (fn["cljs$core$IFn$_invoke$arity$" + total] || fn).call(fn, ...out);
+    return applyCollected(fn, out);
   }
   //@unit makeVector.apply effect: makeVector, mapEntry when: apply requires: applyDirect,
   //@ applyFixed, ChunkedSeqCell, IndexedSeqCell, kindHooks, vectorChunk, vectorNth
@@ -15684,7 +15762,7 @@
       const method = value.cljs$core$IChunkedNext$_chunked_next$arity$1$LKEY;
       if (method) { const result = method.call(value, value); if (result !== noBranch) return result; }
     }
-    return (protocolHooks.implements?.(methodKeys[4], value) ?? chunkedSeqValue(value)) ? chunkedNextProtocol(value) : seq(chunkRest(value));
+    return (protocolHooks.implements?.(methodKeys(4), value) ?? chunkedSeqValue(value)) ? chunkedNextProtocol(value) : seq(chunkRest(value));
   }
   //@unit chunkDropFirst requires: dropFirstProtocol, noBranch, slotFirst
   // `-drop-first` of a chunk, as `chunkFirst`.
@@ -15894,7 +15972,7 @@
       });
     });
     collectionArity("drop", arguments.length);
-    if (protocolHooks.implements?.(methodKeys[13], coll) ?? dropValue(coll)) return (n > 0 ? dropProtocol(coll, Math.ceil(n)) : seq(coll)) ?? emptyList;
+    if (protocolHooks.implements?.(methodKeys(13), coll) ?? dropValue(coll)) return (n > 0 ? dropProtocol(coll, Math.ceil(n)) : seq(coll)) ?? emptyList;
     return lazySequence(() => { let s = seq(coll), remaining = n; while (remaining > 0 && s !== null) { s = seq(rest(s)); remaining--; } return s; });
   }
   //@unit mapSeq requires: apply, arrayChunk, call0, call1, callable2, chunkCons, chunkFirst, chunkItem,
@@ -16545,7 +16623,7 @@
   // `slotWrites`, a seq without `-conj`, a record), else the dispatcher's
   // error, which a value that is no collection keeps.
   function conjRead(value, item, read) {
-    const own = protocolHooks.builtin && (read != null && !builtinSlots.has(read) ? read : protocolHooks.externalMethod?.(value, methodKeys[7], 2));
+    const own = protocolHooks.builtin && (read != null && !builtinSlots.has(read) ? read : protocolHooks.externalMethod?.(value, methodKeys(7), 2));
     if (own != null) return own.call(value, value, item);
     if (collectionValue(value)) return conj(value, item);
     noMethod("ICollection/-conj");
@@ -16613,7 +16691,7 @@
           && (kind === 30 ? to.comp$LKEY !== undefined : kind !== 2 && kind !== 33)) return false;
       }
     }
-    return protocolHooks.implements?.(methodKeys[14], to) ?? editableValue(to);
+    return protocolHooks.implements?.(methodKeys(14), to) ?? editableValue(to);
   }
   function into2(to, from) {
     if (editableTarget(to)) {
@@ -16818,7 +16896,7 @@
   }
   //@unit printsMeta requires: meta, metaValue, methodKeys, printOption, protocolHooks, truth
   function printsMeta(options, value) {
-    return truth(printOption(options, "meta", "printMeta")) && (protocolHooks.implements?.(methodKeys[34], value) ?? metaValue(value)) && meta(value) != null;
+    return truth(printOption(options, "meta", "printMeta")) && (protocolHooks.implements?.(methodKeys(34), value) ?? metaValue(value)) && meta(value) != null;
   }
   //@unit prSequentialWriter requires: invalidArity, printSequential
   function prSequentialWriter(writer, printOne, begin, separator, end, options, coll) {
@@ -16937,7 +17015,7 @@
   }
   //@unit makeKeyword.namespaceOf effect: makeKeyword, printMap, SymbolValue, symbol
   //@ when: printMap, printMapEntries requires: coreCells, freshKeyword, keywordOf, kindHooks, name,
-  //@ namedOf, symbol, truth
+  //@ namedOf, printHooks, truth
   // The namespace `*print-namespace-maps*` lifts out of keys that all have
   // it, else a falsy value; of a map's entries, or its keys and values,
   // flat (`pairs`).
@@ -16949,7 +17027,7 @@
     const ns = names.length && names[0]?.ns$LKEY;
     return ns && names.every(name => name?.ns$LKEY === ns) && ns;
   };
-  kindHooks.unqualified = key => keywordOf(key) !== undefined ? freshKeyword(null, name(key)) : symbol(null, name(key));
+  kindHooks.unqualified = key => keywordOf(key) !== undefined ? freshKeyword(null, name(key)) : printHooks.symbol(null, name(key));
   //@unit printNumber
   function printNumber(value) {
     return Number.isNaN(value) ? "##NaN" : value === Infinity ? "##Inf" : value === -Infinity ? "##-Inf" : Object.is(value, -0) ? "-0.0" : String(value);
@@ -16957,6 +17035,9 @@
   //@unit printHooks
   // The printer's hooks, which the units that can use them fill in.
   const printHooks = {};
+  //@unit SymbolCell.printKey effect: SymbolCell when: makeKeyword.namespaceOf requires: printHooks, symbol
+  // Lifting a map namespace only constructs a symbol for a symbol key.
+  printHooks.symbol = symbol;
   //@unit printHooks.defaults effect: printHooks when: entryPrototype, mapPrototype,
   //@ sequencePrototype, setPrototype, transientPrototype, vectorPrototype requires: printHooks
   // The printer for code that must not keep it; `printWriterImpl.install`
@@ -16992,7 +17073,7 @@
   function printWriterImpl(value, writer, options, skipMetadata = false) {
     if (value == null) return writeText(writer, "nil");
     if (!skipMetadata && (options != null || truth(coreCells.printMeta))) kindHooks.printMetadata?.(value, writer, options);
-    const writerMethod = protocolHooks.printWriter?.(value, methodKeys[41]);
+    const writerMethod = protocolHooks.printWriter?.(value, methodKeys(41));
     if (writerMethod) return writerMethod.call(value, value, writer, options);
     const t = typeof value;
     if (t === "string") {
@@ -17201,6 +17282,14 @@
     return prStr(value).replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g,
       units => units.length === 2 ? units : "\\u" + units.charCodeAt(0).toString(16).padStart(4, "0"));
   }
+  //@unit strScalar
+  // Only for operands proven scalar by the emitter. Unknown values
+  // retain the full collection printer.
+  function strScalar(...values) {
+    let text = "";
+    for (let i = 0; i < values.length; i++) if (values[i] != null) text += String(values[i]);
+    return text;
+  }
   //@unit strOne requires: kindHooks, maps, sequential, sets
   // `str` of one value: a string itself, a number its text, nil "", a
   // collection its printing, any other value `String`'s text. `Advanced`
@@ -17405,7 +17494,7 @@
   function jsInvoke(object, key, ...args) { return object[key].apply(object, args); }
   //@unit keyToJs requires: cljToJs, encodeJsProtocol, methodKeys, namedOf, protocolHooks, prStr
   function keyToJs(key, primitive = cljToJs) {
-    if (protocolHooks.satisfies?.(methodKeys[17], key)) return encodeJsProtocol(key);
+    if (protocolHooks.satisfies?.(methodKeys(17), key)) return encodeJsProtocol(key);
     return typeof key === "string" || typeof key === "number" || namedOf(key) !== undefined ? primitive.call(null, key) : prStr(key);
   }
   //@unit cljToJs requires: encodeJsProtocol, first, get, isColl, isMap, keyToJs, keyword,
@@ -17415,7 +17504,7 @@
     const opts = seqToMap(listFromArray(options)), keywordFn = get(opts, keyword(null, "keyword-fn"), name);
     const convert = value => {
       if (value == null) return null;
-      if (protocolHooks.satisfies?.(methodKeys[17], value)) return encodeJsProtocol(value);
+      if (protocolHooks.satisfies?.(methodKeys(17), value)) return encodeJsProtocol(value);
       if (keywordOf(value) !== undefined) return keywordFn.call(null, value);
       if (symbolOf(value) !== undefined) return str(value);
       if (isMap(value)) {
@@ -17435,7 +17524,7 @@
     if (arguments.length === 1) options = [keyword(null, "keywordize-keys"), false];
     const opts = seqToMap(listFromArray(options)), keywordize = truth(get(opts, keyword(null, "keywordize-keys")));
     const convert = value => {
-      if (protocolHooks.satisfies?.(methodKeys[16], value)) return encodeClojureProtocol(value, arrayMap(...options));
+      if (protocolHooks.satisfies?.(methodKeys(16), value)) return encodeClojureProtocol(value, arrayMap(...options));
       if (isSeq(value)) return doall(mapSeq(convert, value));
       if (isMapEntry(value)) return mapEntry(convert(nth(value, 0)), convert(nth(value, 1)));
       if (isColl(value)) return into(empty(value), mapSeq(convert, value));
@@ -18319,7 +18408,7 @@
   //@unit isUri
   const isUri = value => typeof globalThis.goog?.Uri === "function" && value instanceof globalThis.goog.Uri;
   //@unit isIterable requires: iterableValue, methodKeys, protocolHooks
-  const isIterable = value => protocolHooks.satisfies?.(methodKeys[27], value) ?? iterableValue(value);
+  const isIterable = value => protocolHooks.satisfies?.(methodKeys(27), value) ?? iterableValue(value);
   //@unit writeAll requires: write
   const writeAll = (writer, ...texts) => { for (const text of texts) write(writer, text); return null; };
   //@unit keyProtocol effect requires: coreMethod, entryKey, mapEntryValue
@@ -18359,7 +18448,7 @@
   // Only `extend-type` gives implementations that are not the value's own.
   protocolHooks.externalMethod = externalMethod;
   //@unit protocolHooks.extend effect: extendType, extendInstance when: containsOf,
-  //@ containsPath, containsProtocol, entryPrototype, member___hash, member_arr, member_cnt,
+  //@ containsPath, containsProtocol, derive, entryPrototype, member___hash, member_arr, member_cnt,
   //@ member_has_nil_QMARK_, member_nil_val, member_root, member_shift, member_tail, ownMap, ownSet,
   //@ treeMapSeqConstructor, vectorIndexOf, vectorPrototype requires: protocolHooks
   // Only `extend-type` and `specify!` can give the runtime's own values
@@ -18535,7 +18624,7 @@
   // Where `extend-type` or `specify!` can give a loadable another IDeref, `@l`
   // and `load` use it, as a deftype's would.
   Loadable.prototype.deref = (value => function () {
-    const method = protocolHooks.builtin?.(this, methodKeys[12], 1);
+    const method = protocolHooks.builtin?.(this, methodKeys(12), 1);
     return method ? method.call(this, this) : value.call(this);
   })(Loadable.prototype.deref);
   //@unit findProtocol effect requires: coreMethod, find, findValue
@@ -18558,7 +18647,7 @@
   //@unit evalCore compile-time
   const evalCore = Object.defineProperty(() => { throw new Error("compiler eval service is not installed"); }, "name", {value: "eval"});
   //@unit isCloneable requires: cloneablePayload, methodKeys, protocolHooks
-  const isCloneable = value => protocolHooks.satisfies?.(methodKeys[6], value) ?? cloneablePayload(value);
+  const isCloneable = value => protocolHooks.satisfies?.(methodKeys(6), value) ?? cloneablePayload(value);
   //@unit isDelay requires: delays
   const isDelay = value => delays.has(value);
   //@unit derefWithTimeoutProtocol effect requires: coreMethod, noValue
@@ -18604,9 +18693,9 @@
   //@unit identical
   const identical = (a, b) => a === b;
   //@unit isUuid requires: methodKeys, protocolHooks, uuidImplementation
-  const isUuid = value => protocolHooks.implements?.(methodKeys[60], value) ?? uuidImplementation(value);
+  const isUuid = value => protocolHooks.implements?.(methodKeys(60), value) ?? uuidImplementation(value);
   //@unit isInst requires: instValue, methodKeys, protocolHooks
-  const isInst = value => protocolHooks.satisfies?.(methodKeys[67], value) ?? instValue(value);
+  const isInst = value => protocolHooks.satisfies?.(methodKeys(67), value) ?? instValue(value);
   //@unit isTaggedLiteral requires: TaggedLiteral
   const isTaggedLiteral = value => value instanceof TaggedLiteral;
   //@unit encodeJsProtocol effect requires: coreMethod, noValue

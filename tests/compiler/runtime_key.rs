@@ -35,6 +35,8 @@ const PRINTED: &str =
 /// table the output writer wrote for the runtime's `protocolSlot` gives it
 /// ("stem code stem code").
 fn short_name(js: &str, stem: &str) -> Option<String> {
+    let token = stem.strip_prefix("cljs$core$").map(|s| format!(".{s}"));
+    let stem = token.as_deref().unwrap_or(stem);
     js.match_indices(stem).find_map(|(at, _)| {
         let before = js[..at].chars().next_back()?;
         let rest = js[at + stem.len()..].strip_prefix(' ')?;
@@ -703,6 +705,8 @@ fn program_protocol_slots_are_named_by_the_text() {
         "{js}"
     );
     for method in [
+        "P$",
+        "Q$",
         "P$m$arity$1",
         "P$m$arity$2",
         "P$v$arity$3",

@@ -633,9 +633,12 @@ Ran 1 tests containing 1 assertions.
                     "advanced default-reporter build unexpectedly kept {forbidden:?}"
                 );
             }
+            // The string library no longer retains unrelated public fields
+            // in the pprint build. Pin the default build itself as well, so
+            // shrinking the optional reporter cannot hide a size regression.
             assert!(
-                js_default.len() + 50_000 < js_pprint.len(),
-                "expected default-reporter advanced output ({}) to be at least 50 KB smaller than ::pprint ({})",
+                js_default.len() < 170_000 && js_default.len() + 47_000 < js_pprint.len(),
+                "expected default-reporter advanced output ({}) under 170 KB and at least 47 KB smaller than ::pprint ({})",
                 js_default.len(),
                 js_pprint.len()
             );
