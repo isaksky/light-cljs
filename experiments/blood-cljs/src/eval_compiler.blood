@@ -391,7 +391,15 @@ priv struct SavedCompilerVar {
     record_fields: Option<u64>
 }
 
+priv struct SavedWatchContext {
+    context: NamespaceContext
+    flags: Option<NsMetaFlags>
+    reader: Option<light_cljs.ir.RuntimeReaderNamespace>
+    imports: Option<Vec<(str, str)>>
+}
+
 pub struct SavedNamespaceVars {
+    watch: Option<SavedWatchContext> = .None
     vars: Vec<SavedCompilerVar>
     saved_macros: Vec<(str, str, str, u64, u64)>
 }
@@ -1081,6 +1089,8 @@ pub struct InteractiveCompiler {
     pub manifest: light_cljs.runtime_manifest.RuntimeManifest
     pub terse: light_cljs.terse.TerseRuntime
     source_counter: u64
+    reader_namespaces: Set<str> = Set.new()
+    reader_namespace_count: u64 = 0
     retained_meta_overwrites: u64
     retained_meta_live: u64 = 0
     batching_reload: bool = false
@@ -1423,13 +1433,13 @@ pub fn InteractiveCompiler.adopt_program(mut c: InteractiveCompiler, prog: light
     for i in 0..retained.namespaces.len() {
         new_ns.push(retained.namespaces[i].clone())
     }
-    let rec_fields: Map<light_cljs.ir.GlobalId, u64> = Map.new()
+    let rec_fields: Map<u64, u64> = Map.new()
     for ei in 0..prog.exprs.len() {
         if prog.exprs[ei].kind is .DefType(dtid) {
             let dt = prog.extra_def_types[dtid.index.to_u64()]
             let lv = dt.layout.view()
             if lv.map_constructor.is_some() {
-                rec_fields.insert(dt.global, lv.fields.len())
+                rec_fields.insert(dt.global.index, lv.fields.len())
             }
         }
         if prog.exprs[ei].kind is .Def { global, init: init_opt, .. } {
@@ -1455,6 +1465,9 @@ pub fn InteractiveCompiler.adopt_program(mut c: InteractiveCompiler, prog: light
     c.state.macro_host.queue_program_defs(prog, c.manifest, c.terse)
     c.state.globals = move new_state_globals
     c.state.namespaces = move new_ns
+    c.state.clear_watch_indexes()
+    c.reader_namespaces.clear()
+    c.reader_namespace_count = 0
     c.state.globals_store = move store
     c.state.globals_index = idx
     c.state.protocols = Map.new()
@@ -1516,14 +1529,15 @@ pub fn InteractiveCompiler.dev_hooks(
 }
 
 priv fn InteractiveCompiler.build_reader_view(
-    c: InteractiveCompiler
+    mut c: InteractiveCompiler
     source_id: light_cljs.compiler_data.SourceId
 ) -> light_cljs.compiler_reader.NamespaceView {
     let view_ns = light_cljs.compiler_reader.NamespaceView.new(c.ns_name, source_id)
-    let seen_ns: Set<str> = Set.new()
-    for i in 0..c.state.namespaces.len() {
+    let seen_ns = std.mem.replace(mut c.reader_namespaces, Set.new())
+    for i in c.reader_namespace_count..c.state.namespaces.len() {
         let _ = seen_ns.insert(c.state.namespaces[i].clone())
     }
+    c.reader_namespace_count = c.state.namespaces.len()
     let _ = seen_ns.insert(c.ns_name.clone())
     view_ns.session_namespaces = .Some(move seen_ns)
     for i in 0..c.aliases.len() {
@@ -1913,6 +1927,9 @@ pub fn InteractiveCompiler.next_form_with_warnings_io(
         } else {
             try light_cljs.compiler_reader.lower_form(src, sel_tree, chosen, view_ns, c.state.core_bindings, sel_disc.view_of(), mut ngen)
         }
+        // The reader borrows the namespace set for just this lowering.
+        // set_namespace records the previous name before switching.
+        c.reader_namespaces = move view_ns.session_namespaces ?? Set.new()
         let form = match move lower_res {
             .Ok(f) => move f
             .Err(re) => return .Err(EvalDiagnostic.from_read_error(re, input.file, input.source))
@@ -2919,32 +2936,36 @@ pub fn InteractiveCompiler.analyze_form_for_emit_io(
     defer_units: bool
 ) -> Result<light_cljs.ir.Program, EvalDiagnostic> needs { light_cljs.build_services.ResourceIo } {
     let record_macros = c.in_file_load()
-    let macros_before: Set<str> = Set.new()
-    if record_macros {
-        let items = c.state.macro_host.macros.items_view()
-        for i in 0..items.len() { let _ = macros_before.insert(items[i].clone()) }
-    }
+    // Registration only appends during analysis. Removals happen at file
+    // boundaries, so the suffix is precisely this form's new macros.
+    let macros_before = c.state.macro_host.macros.len()
+    let old_index = c.state.globals_index
+    let old_ns_len = c.state.namespaces.len()
+    let old_field_len = c.state.record_fields.len()
+    if defer_units && c.program.is_none() { c.program = .Some(light_cljs.ir.Program.new()) }
     let single_tree = clone_subtree_syntax(read.syntax.nodes.view_of(), read.root)
     let analyze_src = mask_discards_for_single_form(read.source_text, single_tree.nodes.view_of())
     c.state.macro_host.set_analyzing_site(0, c.ns_name.clone(), .Some(read.file_name.clone()))
-    let ares = match try light_cljs.analyzer.analyze_interactive_step_io(
-        mut c.state,
-        read.file_name,
-        analyze_src,
-        single_tree,
-        c.ns_name,
-        c.aliases.view_of(),
-        c.r#requires.view_of(),
-        c.resolution,
-        c.options,
-        c.assertions_enabled
-    ) {
+    let analyzed = if defer_units {
+        try light_cljs.analyzer.analyze_for_emit_io(mut c.state, read.file_name, analyze_src,
+            single_tree, c.ns_name, c.aliases.view_of(), c.r#requires.view_of(),
+            c.resolution, c.options, c.assertions_enabled, c.program)
+    } else {
+        try light_cljs.analyzer.analyze_interactive_step_io(mut c.state, read.file_name, analyze_src,
+            single_tree, c.ns_name, c.aliases.view_of(), c.r#requires.view_of(),
+            c.resolution, c.options, c.assertions_enabled)
+    }
+    let ares = match move analyzed {
         .Ok(a) => move a
         .Err(e) => {
             return .Err(EvalDiagnostic.at(e.message(), read.file_name, read.source_text, e.span.start, e.span.end))
         }
     }
     if c.policy.check_program(ares.program, 0, c.exposed) is .Err((msg, sp)) {
+        if defer_units && c.program is .Some(prev) {
+            c.state.reject_emit(mut ares.program, prev, old_index, old_ns_len, old_field_len)
+            c.state.scope_counter -= 1
+        }
         return .Err(EvalDiagnostic.at(msg, read.file_name, read.source_text, sp.start, sp.end))
     }
     for wi in 0..ares.warnings.len() {
@@ -2956,12 +2977,10 @@ pub fn InteractiveCompiler.analyze_form_for_emit_io(
     if record_macros {
         let new_macros: Vec<(str, str)> = []
         let items = c.state.macro_host.macros.items_view()
-        for i in 0..items.len() {
+        for i in macros_before..items.len() {
             let k = items[i]
-            if !macros_before.contains(k) {
-                if (try k.find("/")) is .Ok(pos) {
-                    new_macros.push((k[0..pos].clone(), k[(pos + 1)..k.len()].clone()))
-                }
+            if (try k.find("/")) is .Ok(pos) {
+                new_macros.push((k[0..pos].clone(), k[(pos + 1)..k.len()].clone()))
             }
         }
         c.last_defined_macros = move new_macros
@@ -2987,33 +3006,41 @@ pub fn InteractiveCompiler.analyze_form_for_emit_io(
         .None => light_cljs.ir.Program.new()
     }
     let memo: Map<u64, light_cljs.ir.ExprId> = Map.new()
-    for ni in 0..ares.program.namespaces.len() {
+    let ns_from = if defer_units { retained.namespaces.len() } else { 0 }
+    for ni in ns_from..ares.program.namespaces.len() {
         if ni >= retained.namespaces.len() || retained.namespaces[ni] != ares.program.namespaces[ni] {
             push_unique_str(mut retained.namespaces, ares.program.namespaces[ni])
         }
     }
-    let rkeys = ares.program.reader_contexts.keys_view()
-    for ki in 0..rkeys.len() {
-        let k = rkeys[ki]
-        if ares.program.reader_contexts.get_view(k) is .Some(ctx) {
-            retained.reader_contexts.insert(k.clone(), clone_reader_ns(ctx))
+    if ares.program.reader_contexts.get_view(c.ns_name) is .Some(ctx) {
+        let changed = match retained.reader_contexts.get_view(c.ns_name) {
+            .Some(old) => old != ctx
+            .None => true
+        }
+        if changed { retained.reader_contexts.insert(c.ns_name.clone(), clone_reader_ns(ctx)) }
+    }
+    for dp in ares.program.extra_def_protocols {
+        if ares.program.protocols.get_view(dp.global) is .Some(ms) {
+            retained.protocols.insert(dp.global, clone_protocol_methods(ms.view_of()))
         }
     }
-    let pkeys = ares.program.protocols.keys_view()
-    for ki in 0..pkeys.len() {
-        let k = pkeys[ki]
-        if ares.program.protocols.get_view(k) is .Some(ms) {
-            retained.protocols.insert(k, clone_protocol_methods(ms.view_of()))
+    for dt in ares.program.extra_def_types {
+        if ares.program.record_constructors.contains(dt.global) {
+            let _ = retained.record_constructors.insert(dt.global)
+        } else {
+            let _ = retained.record_constructors.remove(dt.global)
         }
     }
-    let rcs = ares.program.record_constructors.items_view()
-    for ri in 0..rcs.len() { let _ = retained.record_constructors.insert(rcs[ri]) }
     let redeclared: Vec<(u64, str)> = []
-    for gi in 0..ares.program.globals.len() {
+    let count = if defer_units { c.state.changed_globals.len() } else { ares.program.globals.len() }
+    for pos in 0..count {
+        let gi = if defer_units { c.state.changed_globals[pos] } else { pos }
         let ng = ares.program.globals[gi]
         if gi < retained.globals.len() {
             let old = retained.globals[gi]
-            if old.declared != ng.declared || old.unbound != ng.unbound || ng.metadata.is_some() {
+            if old.declared != ng.declared || old.unbound != ng.unbound || ng.metadata.is_some()
+                || old.type_descriptor != ng.type_descriptor || old.boolean_tag != ng.boolean_tag
+                || old.constant != ng.constant || old.define != ng.define {
                 let was_unbound = old.unbound
                 let copy = clone_global(ng)
                 if ng.metadata is .Some(mid) {
@@ -3098,7 +3125,10 @@ priv fn take_macros_of_ns(mut mh: light_cljs.macro_host.MacroHost, ns_name: str,
         let k = items[i]
         if k.starts_with(prefix) {
             let short = k[plen..k.len()].clone()
-            if names.contains(short) {
+            // A defmacro does not emit a runtime Var. In watch mode the
+            // transaction covers the entire source namespace, including
+            // macros defined only in the compile-time half.
+            if mh.watching || names.contains(short) {
                 let unit_js = mh.macro_unit_js(k) ?? ""
                 let (sp, s0, s1) = mh.macro_site(k) ?? ("", 0, 0)
                 saved.push((k.clone(), move unit_js, move sp, s0, s1))
@@ -3107,7 +3137,8 @@ priv fn take_macros_of_ns(mut mh: light_cljs.macro_host.MacroHost, ns_name: str,
         }
     }
     for i in 0..to_remove.len() {
-        let _ = mh.macros.remove(to_remove[i])
+        if mh.watching { mh.forget_source_macro(to_remove[i]) }
+        else { let _ = mh.macros.remove(to_remove[i]) }
     }
     saved
 }
@@ -3117,14 +3148,36 @@ pub fn InteractiveCompiler.take_namespace_vars(
     ns_name: str
     names: Set<str>
 ) -> SavedNamespaceVars {
+    let watch: Option<SavedWatchContext> = if c.state.macro_host.watching {
+        let context = if ns_name == c.ns_name {
+            NamespaceContext {
+                aliases: clone_aliases(c.aliases.view_of())
+                r#requires: clone_strs(c.r#requires.view_of())
+                resolution: light_cljs.analyzer.NamespaceResolution.duplicate(c.resolution)
+            }
+        } else {
+            match c.contexts.get_view(ns_name) {
+                .Some(ctx) => clone_ctx(ctx)
+                .None => empty_ctx()
+            }
+        }
+        let flags = c.ns_flags.get_cloned(ns_name)
+        let reader: Option<light_cljs.ir.RuntimeReaderNamespace> = .None
+        let imports: Option<Vec<(str, str)>> = .None
+        if c.program is .Some(p) {
+            reader = p.reader_contexts.get_cloned(ns_name)
+            imports = p.namespace_imports.get_cloned(ns_name)
+        }
+        .Some(SavedWatchContext { context, flags, reader, imports })
+    } else { .None }
     let saved_macros = take_macros_of_ns(mut c.state.macro_host, ns_name, names)
     let vars: Vec<SavedCompilerVar> = []
     if names.is_empty() {
-        return SavedNamespaceVars { vars: move vars, saved_macros: move saved_macros }
+        return SavedNamespaceVars { watch: move watch, vars: move vars, saved_macros: move saved_macros }
     }
     let taken = std.mem.replace(mut c.program, .None)
     let .Some(p) = taken else {
-        return SavedNamespaceVars { vars: move vars, saved_macros: move saved_macros }
+        return SavedNamespaceVars { watch: move watch, vars: move vars, saved_macros: move saved_macros }
     }
     let name_items = names.items_view()
     for i in 0..name_items.len() {
@@ -3145,7 +3198,7 @@ pub fn InteractiveCompiler.take_namespace_vars(
         } else { .None }
         let is_rc = c.state.record_constructors.remove(gid)
         if is_rc { let _ = p.record_constructors.remove(gid) }
-        let rf_opt = c.state.record_fields.remove(gid)
+        let rf_opt = c.state.record_fields.remove(gid.index)
         vars.push(SavedCompilerVar {
             id: gid
             name: nm.clone()
@@ -3195,7 +3248,7 @@ pub fn InteractiveCompiler.take_namespace_vars(
         c.bump_declaration_version(ns_name)
         let _ = c.touched.insert(ns_name.clone())
     }
-    SavedNamespaceVars { vars: move vars, saved_macros: move saved_macros }
+    SavedNamespaceVars { watch: move watch, vars: move vars, saved_macros: move saved_macros }
 }
 
 pub fn InteractiveCompiler.commit_namespace_vars(
@@ -3218,6 +3271,28 @@ pub fn InteractiveCompiler.restore_namespace_vars(
     discard: Set<str>
     keep: Set<str>
 ) {
+    if saved.watch is .Some(snapshot) {
+        if c.ns_name == ns_name {
+            c.aliases = move snapshot.context.aliases
+            c.r#requires = move snapshot.context.r#requires
+            c.resolution = move snapshot.context.resolution
+        } else {
+            c.contexts.insert(ns_name.clone(), move snapshot.context)
+        }
+        let _ = c.ns_flags.remove(ns_name)
+        if snapshot.flags is .Some(f) { c.ns_flags.insert(ns_name.clone(), move f) }
+        let taken = std.mem.replace(mut c.program, .None)
+        if taken is .Some(p) {
+            let _ = p.reader_contexts.remove(ns_name)
+            let _ = p.namespace_imports.remove(ns_name)
+            if snapshot.reader is .Some(ctx) { p.reader_contexts.insert(ns_name.clone(), move ctx) }
+            if snapshot.imports is .Some(imps) { p.namespace_imports.insert(ns_name.clone(), move imps) }
+            c.program = .Some(move p)
+        }
+        for nm in c.source_macros(ns_name) {
+            if !keep.contains(nm) { c.state.macro_host.forget_source_macro("$ns_name/$nm") }
+        }
+    }
     let d_items = discard.items_view()
     for i in 0..d_items.len() {
         let nm = d_items[i]
@@ -3265,7 +3340,7 @@ pub fn InteractiveCompiler.restore_namespace_vars(
         let _ = p.protocols.remove(gid)
         let _ = c.state.record_constructors.remove(gid)
         let _ = p.record_constructors.remove(gid)
-        let _ = c.state.record_fields.remove(gid)
+        let _ = c.state.record_fields.remove(gid.index)
     }
     let restored_ids: Vec<light_cljs.ir.GlobalId> = []
     for i in 0..saved.vars.len() {
@@ -3297,7 +3372,7 @@ pub fn InteractiveCompiler.restore_namespace_vars(
             let _ = p.record_constructors.insert(entry.id)
         }
         if entry.record_fields is .Some(fc) {
-            c.state.record_fields.insert(entry.id, fc)
+            c.state.record_fields.insert(entry.id.index, fc)
         }
         if !entry.unbound {
             restored_ids.push(entry.id)

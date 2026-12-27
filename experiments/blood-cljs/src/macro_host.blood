@@ -176,6 +176,7 @@ pub struct MacroHost {
     // Watch keeps at most the current file's definitions for namespaces
     // outside the macro dependency graph. A later macro can still use them.
     watch_units: Map<str, Vec<MacroDeltaOp>>
+    watch_checked_deps: Option<u64> = .None
     pub watching: bool = false
     last_gc_objs: u64
     last_gc_units: u64
@@ -552,13 +553,42 @@ pub fn MacroHost.collect_garbage(mut mh: MacroHost) {
     mh.rebind_handles()
 }
 
+// Called immediately after GC. Script compaction slides whole scripts toward
+// zero without moving heap objects. An unchanged closure ID therefore proves
+// that all earlier functions, instructions and constant offsets stayed put.
+pub fn MacroHost.compact_watch_scripts(mut mh: MacroHost) -> bool {
+    let live: Vec<(u64, u32)> = []
+    if !mh.jit_cache.fn_ptrs.is_empty() || !mh.jit_loops.method_state.is_empty() {
+        for i in 0..mh.vm.heap.objs.len() {
+            let obj = mh.vm.heap.objs[i]
+            if obj.kind is .Closure { live.push((i, obj.func_id)) }
+        }
+    }
+    if !mh.vm.compact_scripts() { return false }
+    let stable: u64 = 0
+    for (i, fid) in live {
+        if mh.vm.heap.objs[i].func_id == fid && fid.to_u64() >= stable {
+            stable = fid.to_u64() + 1
+        }
+    }
+    // Relocated methods may embed constant offsets. Limit both dispatch
+    // tables to the proven prefix. MethodCache publishes fn_ptrs.len() as
+    // the native bound and zeroes any slots it grows back. Trace pages are
+    // keyed by machine code, so only the active trace has stale heap IDs.
+    if mh.jit_cache.fn_ptrs.len() > stable { mh.jit_cache.fn_ptrs.truncate(stable) }
+    if mh.jit_loops.method_state.len() > stable {
+        mh.jit_loops.method_state.truncate(stable)
+        mh.jit_loops.method_hot.truncate(stable)
+    }
+    mh.jit_loops.invalidate()
+    true
+}
+
 pub fn MacroHost.collect_garbage_if_dirty(mut mh: MacroHost) needs { bbp.host.sys.BbpHostSys } {
     if !mh.booted { return }
     if mh.watching && mh.vm.script_collection_due() {
         mh.collect_garbage()
-        if mh.vm.compact_scripts() {
-            mh.destroy_jit()
-            mh.jit_cache = bbp.vm.jit_method_rt.MethodCache.new()
+        if mh.compact_watch_scripts() {
             // Removing constant roots lets this collection drop their strings.
             mh.collect_garbage()
         }
@@ -722,7 +752,13 @@ priv fn register_runtime_fn_by_name(mut vm: bbp.vm.eval_core.SessionVm, name: st
 }
 
 priv fn MacroHost.install_cljs_intrinsics(mut mh: MacroHost, core_v: bbp.vm.value.Value) {
-    if mh.vm.heap.cljs_intrin.enabled && mh.vm.heap.cljs_intrin.shape_kw != 0 {
+    if mh.vm.heap.cljs_intrin.enabled && mh.vm.heap.cljs_intrin.shape_kw != 0
+        && !mh.vm.heap.cljs_intrin.fid_to_op.is_empty() {
+        // GC relocates strings in the VM's root set, not the host's copies.
+        // A stale cons tag forces the entire expansion through JS toDesc.
+        // Script compaction also clears fid_to_op, requiring re-registration.
+        mh.str_cons_val = mh.vm.heap.cljs_intrin.str_cons_val
+        mh.str_indexed_val = mh.vm.heap.cljs_intrin.str_indexed_val
         return
     }
     if mh.proto_kw_oid == 0 || mh.proto_sym_oid == 0 || mh.proto_list_oid == 0
@@ -1263,6 +1299,14 @@ pub fn MacroHost.source_macro_names(mh: MacroHost, ns: str) -> Vec<str> {
     }
     out.sort_by { a, b => cmp_str_bytes(a, b) }
     out
+}
+
+pub fn MacroHost.forget_source_macro(mut mh: MacroHost, key: str) {
+    let _ = mh.macros.remove(key)
+    let _ = mh.macro_units.remove(key)
+    let _ = mh.macro_sites.remove(key)
+    let _ = mh.pending_macros.remove(key)
+    let _ = mh.pending_macro_gsp.remove(key)
 }
 
 pub fn MacroHost.macro_unit_js(mh: MacroHost, key: str) -> Option<str> {
@@ -2639,6 +2683,7 @@ pub fn MacroHost.take_watch_units(mut mh: MacroHost, ns: str) -> Vec<MacroDeltaO
 }
 
 pub fn MacroHost.restore_watch_units(mut mh: MacroHost, ns: str, move units: Vec<MacroDeltaOp>) {
+    if ns.is_empty() || mh.macro_dep_ns.contains(ns) { mh.watch_checked_deps = .None }
     mh.watch_units.insert(ns.clone(), move units)
 }
 
@@ -2651,6 +2696,10 @@ priv fn MacroHost.park_watch_unit(mut mh: MacroHost, ns: str, move op: MacroDelt
 priv fn MacroHost.activate_watch_units(mut mh: MacroHost, prog: light_cljs.ir.Program) {
     if !mh.watching || mh.watch_units.is_empty() { return }
     mh.recompute_macro_dep_ns_mode(prog, true)
+    // The dependency set grows monotonically between resets. Once parked
+    // units have been checked, ordinary macro calls need no namespace walk.
+    if !mh.uses_classify && mh.watch_checked_deps == .Some(mh.macro_dep_ns.len()) { return }
+    mh.watch_checked_deps = .Some(mh.macro_dep_ns.len())
     let active: Vec<str> = []
     for ns in mh.watch_units.keys_view() {
         if mh.uses_classify || ns.is_empty() || mh.macro_dep_ns.contains(ns) {
@@ -3368,6 +3417,7 @@ pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapsho
     mh.delta_compiled_up_to = 0
     mh.record_deltas = true
     mh.macro_dep_ns.clear()
+    mh.watch_checked_deps = .None
     mh.resource_files.clear()
     mh.uses_classify = false
     mh.uses_build_services = false
@@ -8785,4 +8835,46 @@ test "scoped gensym resets never append per-form VM bytecode" {
         return
     }
     assert mh.vm.heap.str_as_utf8(scope_v) == "99_2_"
+}
+
+test "watch compaction keeps stable method entries and drops moved constant offsets" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let mh = MacroHost.new()
+            assert mh.vm.eval_script("globalThis.keep = x => x + 1;", 100000).status == .Returned
+            mh.vm.track_scripts()
+            assert mh.vm.eval_script("globalThis.temp = x => x + 2;", 100000).status == .Returned
+            assert mh.vm.eval_script("globalThis.temp = x => x + 3;", 100000).status == .Returned
+            let keep = mh.vm.get_global("keep")
+            let temp = mh.vm.get_global("temp")
+            let k = mh.vm.heap.objs[bbp.vm.value.id(keep).to_u64()].func_id.to_u64()
+            let t = mh.vm.heap.objs[bbp.vm.value.id(temp).to_u64()].func_id.to_u64()
+            let addr = bbp.vm.jit_method_rt.method_compile_fn(mut mh.jit_cache, mut mh.jit_loops, mut mh.vm.code, k)
+            let other = bbp.vm.jit_method_rt.method_compile_fn(mut mh.jit_cache, mut mh.jit_loops, mut mh.vm.code, t)
+            let _ = mh.vm.collect_gc()
+            assert mh.compact_watch_scripts()
+            assert addr != 0 && other != 0
+            assert mh.jit_cache.fn_ptrs.len() > k && mh.jit_cache.fn_ptrs[k] == addr
+            assert mh.jit_cache.fn_ptrs.len() <= t
+            assert mh.jit_loops.method_state.len() <= t
+            let result = mh.vm.eval_script("keep(1) + temp(2)", 100000)
+            assert result.status == .Returned && bbp.vm.value.num(result.value) == 7.0f64
+            mh.destroy_jit()
+        }
+    }
+}
+
+test "watch rebind restores native sequence tags and intrinsic dispatch after script collection" {
+    let mh = MacroHost.new()
+    mh.watching = true
+    assert mh.ensure_booted().is_ok()
+    assert !mh.vm.heap.cljs_intrin.fid_to_op.is_empty()
+    assert mh.vm.eval_script("globalThis.edited = () => 1;", 100000).status == .Returned
+    assert mh.vm.eval_script("globalThis.edited = () => 2;", 100000).status == .Returned
+    mh.collect_garbage()
+    assert mh.str_cons_val.word == mh.vm.heap.cljs_intrin.str_cons_val.word
+    assert mh.compact_watch_scripts()
+    mh.collect_garbage()
+    assert !mh.vm.heap.cljs_intrin.fid_to_op.is_empty()
+    assert mh.vm.heap.str_as_utf8(mh.str_cons_val) == "cons"
 }

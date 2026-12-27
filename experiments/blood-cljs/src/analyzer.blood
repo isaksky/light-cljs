@@ -4166,13 +4166,19 @@ pub fn analyze_namespaces(
 
 pub struct InteractiveState {
     pub globals: Vec<light_cljs.ir.GlobalBinding>
-    pub spare_globals: Vec<light_cljs.ir.GlobalBinding>
+    // A watch form lends its tables to the emitter. Only the bindings touched
+    // by this form need their temporary metadata IDs cleared on return.
+    pub changed_globals: Vec<u64> = []
+    loaded: Set<str> = Set.new()
+    loaded_count: u64 = 0
+    ns_globals: Map<str, Vec<u64>> = Map.new()
+    ns_globals_indexed: u64 = 0
     pub namespaces: Vec<str>
     pub globals_store: light_cljs.name_index.NameIndexStore
     pub globals_index: light_cljs.name_index.NameIndex
     pub protocols: Map<light_cljs.ir.GlobalId, Vec<light_cljs.ir.ProtocolMethod>>
     pub record_constructors: Set<light_cljs.ir.GlobalId>
-    pub record_fields: Map<light_cljs.ir.GlobalId, u64>
+    pub record_fields: Map<u64, u64>
     pub core_bindings: light_cljs.compiler_reader.CoreBindings
     pub macro_host: light_cljs.macro_host.MacroHost
     pub scope_counter: u64
@@ -4181,7 +4187,6 @@ pub struct InteractiveState {
 pub fn InteractiveState.new() -> InteractiveState {
     InteractiveState {
         globals: []
-        spare_globals: []
         namespaces: []
         globals_store: light_cljs.name_index.NameIndexStore.new()
         globals_index: light_cljs.name_index.NameIndex.new()
@@ -4247,16 +4252,54 @@ priv fn clone_global_id_set(src: Set<light_cljs.ir.GlobalId>) -> Set<light_cljs.
     out
 }
 
-priv fn clone_record_fields_map(src: Map<light_cljs.ir.GlobalId, u64>) -> Map<light_cljs.ir.GlobalId, u64> {
-    let out: Map<light_cljs.ir.GlobalId, u64> = Map.new()
-    let keys = src.keys_view()
-    for i in 0..keys.len() {
-        let k = keys[i]
-        if src.lookup(k) is .Some(v) {
-            out.insert(k, v)
-        }
+pub fn InteractiveState.clear_watch_indexes(mut state: InteractiveState) {
+    state.loaded.clear()
+    state.loaded_count = 0
+    state.ns_globals.clear()
+    state.ns_globals_indexed = 0
+}
+
+pub fn InteractiveState.finish_emit(mut state: InteractiveState, mut prog: light_cljs.ir.Program) {
+    for gi in state.changed_globals {
+        prog.globals[gi].metadata = .None
     }
-    out
+    state.changed_globals.clear()
+    state.globals = std.mem.take(mut prog.globals)
+    state.namespaces = std.mem.take(mut prog.namespaces)
+    state.protocols = std.mem.replace(mut prog.protocols, Map.new())
+    state.record_constructors = std.mem.replace(mut prog.record_constructors, Set.new())
+}
+
+// Both analysis and the subsequent name-policy check can reject a form.
+// Recover the committed bindings without retaining any form-local ExprIds.
+pub fn InteractiveState.reject_emit(
+    mut state: InteractiveState
+    mut prog: light_cljs.ir.Program
+    prev: light_cljs.ir.Program
+    old_index: light_cljs.name_index.NameIndex
+    old_ns_len: u64
+    old_field_len: u64
+) {
+    state.clear_watch_indexes()
+    state.changed_globals.clear()
+    state.globals_index = old_index
+    state.globals = std.mem.take(mut prog.globals)
+    state.globals.truncate(prev.globals.len())
+    for i in 0..prev.globals.len() {
+        restore_global_flags(mut state.globals[i], pack_global_flags(prev.globals[i]))
+    }
+    state.namespaces = std.mem.take(mut prog.namespaces)
+    state.namespaces.truncate(old_ns_len)
+    state.protocols = clone_protocols_map(prev.protocols)
+    state.record_constructors = clone_global_id_set(prev.record_constructors)
+    state.truncate_fields(old_field_len)
+}
+
+priv fn InteractiveState.truncate_fields(mut state: InteractiveState, len: u64) {
+    while state.record_fields.len() > len {
+        let key = state.record_fields.keys_view()[state.record_fields.len() - 1]
+        let _ = state.record_fields.remove(key)
+    }
 }
 
 pub fn analyze_interactive_step(
@@ -4336,12 +4379,34 @@ pub fn analyze_interactive_step_io(
     options: light_cljs.ir.AnalysisOptions
     assertions_enabled: bool
 ) -> AnalyzeResult needs { light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    analyze_for_emit_io(mut state, name, source, syntax, ns, aliases, r#requires,
+        resolution, options, assertions_enabled, .None)?
+}
+
+// When retained is present it is the last committed resolution snapshot.
+// Rebuild from it only on failure. The caller returns the live tables with
+// finish_emit before reading another form or recursively loading a dependency.
+pub fn analyze_for_emit_io(
+    mut state: InteractiveState
+    name: str
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    ns: str
+    aliases: [AliasPair]
+    r#requires: [str]
+    resolution: NamespaceResolution
+    options: light_cljs.ir.AnalysisOptions
+    assertions_enabled: bool
+    retained: Option<light_cljs.ir.Program>
+) -> AnalyzeResult needs { light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
     let prepared = compiler_syntax(source, syntax)
-    let may_mutate_types = form_may_mutate_types(source, syntax, !state.macro_host.macros.is_empty())
+    let streaming = retained.is_some()
+    let may_mutate_types = !streaming && form_may_mutate_types(source, syntax, !state.macro_host.macros.is_empty())
     let old_ns_len = state.namespaces.len()
     let old_globals_len = state.globals.len()
-    let old_flags: Vec<u8> = Vec.with_capacity(old_globals_len)
-    for i in 0..old_globals_len {
+    let snapshot_len = if streaming { 0 } else { old_globals_len }
+    let old_flags: Vec<u8> = Vec.with_capacity(snapshot_len)
+    for i in 0..snapshot_len {
         old_flags.push(pack_global_flags(state.globals[i]))
     }
     let saved_protocols: Option<Map<light_cljs.ir.GlobalId, Vec<light_cljs.ir.ProtocolMethod>>> = if may_mutate_types {
@@ -4354,11 +4419,8 @@ pub fn analyze_interactive_step_io(
     } else {
         .None
     }
-    let saved_rf: Option<Map<light_cljs.ir.GlobalId, u64>> = if may_mutate_types {
-        .Some(clone_record_fields_map(state.record_fields))
-    } else {
-        .None
-    }
+    // Field counts are insert-only during a step, even for macro-generated types.
+    let old_field_len = state.record_fields.len()
     let prog = light_cljs.ir.Program.new()
     prog.namespaces = std.mem.take(mut state.namespaces)
     prog.globals = std.mem.take(mut state.globals)
@@ -4395,13 +4457,30 @@ pub fn analyze_interactive_step_io(
         .Some(next_scope)
     )
     a.assertions_enabled = assertions_enabled
-    a.record_fields = std.mem.replace(mut state.record_fields, Map.new())
-    let rf_keys = a.record_fields.keys_view()
-    for i in 0..rf_keys.len() {
-        let k = rf_keys[i]
-        if a.record_fields.lookup(k) is .Some(v) {
-            a.record_field_counts.insert(k.index, v)
+    a.record_field_counts = std.mem.replace(mut state.record_fields, Map.new())
+    if streaming {
+        a.active_snapshot_watermark = old_globals_len
+        a.loaded_namespaces = std.mem.replace(mut state.loaded, Set.new())
+        a.loaded_namespaces_indexed = state.loaded_count
+        a.ns_globals = std.mem.replace(mut state.ns_globals, Map.new())
+        a.ns_globals_indexed = state.ns_globals_indexed
+        // Seed the reader from the namespace index instead of scanning every
+        // program global the first time this form invokes a macro.
+        an_sync_ns_globals(mut a)
+        let bindings = std.mem.take(mut a.program.globals)
+        let reader = provide { ResolutionBase.Empty } { an_ensure_reader_view(mut a) }
+        a.program.globals = move bindings
+        if a.ns_globals.get_view(ns) is .Some(ids) {
+            for gi in ids.view_of() {
+                let g = a.program.globals[gi]
+                if !g.unbound {
+                    reader.refers.insert(light_cljs.compiler_data.Name.new(.None, g.name),
+                        light_cljs.compiler_data.Name.new(.Some(g.ns), g.name))
+                }
+            }
         }
+        a.reader_view = .Some(move reader)
+        a.reader_view_globals = old_globals_len
     }
     a.macro_host = std.mem.replace(mut state.macro_host, light_cljs.macro_host.MacroHost.new())
     let root_res: Result<light_cljs.ir.ExprId, light_cljs.ir.AnalysisError> = provide { ResolutionBase.Empty } {
@@ -4419,23 +4498,24 @@ pub fn analyze_interactive_step_io(
     state.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     state.globals_store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
     state.macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
+    state.record_fields = std.mem.replace(mut a.record_field_counts, Map.new())
     let root = match root_res {
         .Ok(r) => r
         .Err(err) => {
-            while a.program.namespaces.len() > old_ns_len {
-                let _ = a.program.namespaces.pop() catch { std.NotFound { .. } => break }
+            if retained is .Some(prev) {
+                state.reject_emit(mut a.program, prev, old_index, old_ns_len, old_field_len)
+                fail err
             }
-            while a.program.globals.len() > old_globals_len {
-                let _ = a.program.globals.pop() catch { std.NotFound { .. } => break }
-            }
+            state.truncate_fields(old_field_len)
+            a.program.namespaces.truncate(old_ns_len)
+            a.program.globals.truncate(old_globals_len)
             for i in 0..old_globals_len {
                 restore_global_flags(mut a.program.globals[i], old_flags[i])
             }
-            state.namespaces = std.mem.take(mut a.program.namespaces)
-            state.globals = std.mem.take(mut a.program.globals)
             state.protocols = move saved_protocols ?? std.mem.replace(mut a.program.protocols, Map.new())
             state.record_constructors = move saved_rcs ?? std.mem.replace(mut a.program.record_constructors, Set.new())
-            state.record_fields = move saved_rf ?? std.mem.replace(mut a.record_fields, Map.new())
+            state.namespaces = std.mem.take(mut a.program.namespaces)
+            state.globals = std.mem.take(mut a.program.globals)
             state.globals_index = old_index
             fail err
         }
@@ -4443,44 +4523,28 @@ pub fn analyze_interactive_step_io(
     a.program.root = root
     an_collect_expression_warnings(mut a)
     locate_single_source_warnings(.Some(name.clone()), source, mut a.warnings, 0)
-    // Watch returns the previous form's table after emission. Reuse its
-    // storage and names while refreshing all mutable binding information.
-    let new_globals = std.mem.take(mut state.spare_globals)
-    if new_globals.len() > a.program.globals.len() { new_globals.clear() }
-    new_globals.reserve(a.program.globals.len() - new_globals.len())
-    for i in 0..a.program.globals.len() {
-        let g = a.program.globals[i]
-        if i >= new_globals.len() {
-            new_globals.push(clone_global_binding_nometa(g))
-        } else if new_globals[i].name != g.name || new_globals[i].ns != g.ns {
-            new_globals[i] = clone_global_binding_nometa(g)
-        } else {
-            restore_global_flags(mut new_globals[i], pack_global_flags(g))
-            new_globals[i].span = g.span
-            new_globals[i].source_index = g.source_index
-        }
-    }
-    let new_ns: Vec<str> = Vec.with_capacity(a.program.namespaces.len())
-    for i in 0..a.program.namespaces.len() {
-        new_ns.push(a.program.namespaces[i].clone())
-    }
-    state.globals = move new_globals
-    state.namespaces = move new_ns
     state.globals_index = a.globals
-    state.protocols = clone_protocols_map(a.program.protocols)
-    state.record_constructors = clone_global_id_set(a.program.record_constructors)
-    if may_mutate_types || a.record_field_counts.len() != a.record_fields.len() {
-        let rfc_keys = a.record_field_counts.keys_view()
-        for i in 0..rfc_keys.len() {
-            let k = rfc_keys[i]
-            let gid = light_cljs.ir.GlobalId { index: k }
-            if a.record_field_counts.lookup(k) is .Some(v) {
-                a.record_fields.insert(gid, v)
-            }
-        }
-    }
-    state.record_fields = std.mem.replace(mut a.record_fields, Map.new())
     state.scope_counter = next_scope
+    if streaming {
+        state.loaded = std.mem.replace(mut a.loaded_namespaces, Set.new())
+        state.loaded_count = a.loaded_namespaces_indexed
+        state.ns_globals = std.mem.replace(mut a.ns_globals, Map.new())
+        state.ns_globals_indexed = a.ns_globals_indexed
+        let changed: Set<u64> = Set.new()
+        for m in a.global_mutations { let _ = changed.insert(m.global_idx) }
+        for gi in a.dirty_meta_globals { let _ = changed.insert(gi) }
+        for dt in a.program.extra_def_types { let _ = changed.insert(dt.global.index) }
+        for gi in changed.items_view() {
+            if gi < old_globals_len { state.changed_globals.push(gi) }
+        }
+        state.changed_globals.sort()
+        for gi in old_globals_len..a.program.globals.len() { state.changed_globals.push(gi) }
+    } else {
+        for g in a.program.globals { state.globals.push(clone_global_binding_nometa(g)) }
+        for nm in a.program.namespaces { state.namespaces.push(nm.clone()) }
+        state.protocols = clone_protocols_map(a.program.protocols)
+        state.record_constructors = clone_global_id_set(a.program.record_constructors)
+    }
     AnalyzeResult { program: move a.program, warnings: move a.warnings }
 }
 

@@ -831,6 +831,8 @@ priv fn WatchBuildState.step_with_session_inner(
     let ac = w.always_compile(session)
     for i in 0..ac.len() { push_unique(mut queue, ac[i]) }
     let recompiled: Vec<str> = []
+    let macro_consumers: Map<str, Vec<str>> = Map.new()
+    let indexed_consumers = false
     let failed_msg: Option<str> = .None
     let flavor = std.path.host_flavor()
     while !queue.is_empty() {
@@ -958,24 +960,28 @@ priv fn WatchBuildState.step_with_session_inner(
         let had_macros = w.macro_namespaces.contains(ns_name)
         let now_macros = session.declares_macros(ns_name)
         if had_macros || now_macros {
-            for oi in 0..w.ns_order.len() {
-                let other = w.ns_order[oi]
-                let already = for ri in 0..recompiled.len() {
-                    if recompiled[ri] == other { break true }
-                } else { false }
-                if !already && other != ns_name {
-                    let reqs = session.requires(other)
-                    let uses_mac = for r in reqs {
-                        if r == ns_name { break true }
-                    } else { false }
-                    if uses_mac {
+            // Dependencies can change only for recompiled units. Those
+            // units are already excluded from further fan-out this batch.
+            if !indexed_consumers {
+                for other in w.ns_order {
+                    for dep in session.requires(other) {
+                        let users = macro_consumers.remove(dep) ?? []
+                        users.push(other.clone())
+                        macro_consumers.insert(dep.clone(), move users)
+                    }
+                }
+                indexed_consumers = true
+            }
+            if macro_consumers.get_view(ns_name) is .Some(users) {
+                for other in users.view_of() {
+                    if other != ns_name && !recompiled.contains(other) {
                         push_unique(mut queue, other)
                     }
                 }
             }
         }
-        w.macro_namespaces = session.macro_namespaces()
     }
+    w.macro_namespaces = session.macro_namespaces()
     session.compiler.end_reload_batch()
     session.collect_garbage_if_dirty()
     w.refresh_flags(session)

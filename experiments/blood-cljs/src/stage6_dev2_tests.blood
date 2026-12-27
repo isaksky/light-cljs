@@ -330,3 +330,74 @@ test "watch script compaction preserves closures, generators and runtime eval ac
     assert last.status == .Returned
     assert bbp.vm.eval_core.to_str_utf8(vm.heap, last.value) == "second:true:2"
 }
+
+test "watch streams the same namespace JavaScript and mappings as standalone forms" {
+    provide { std.sys.Host } {
+        let slow = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
+        let fast = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
+        fast.compiler.state.macro_host.watching = true
+        for i in 0..2 {
+            let src = light_cljs.source_provider.SourceInput.new("demo/sample.cljs",
+                "(ns demo.sample)\n(declare f)\n(defprotocol P (m [x]))\n(defrecord R [a] P (m [this] a))\n(defn ^:dev/after-load f [] (m (->R $i)))\n")
+            let a = slow.load_namespace_file("demo.sample", src)
+            let b = fast.load_namespace_file("demo.sample", src)
+            assert !actions_has_error(a.view_of())
+            assert !actions_has_error(b.view_of())
+            let (js, sm) = light_cljs.dev_session.namespace_unit(slow, "demo.sample", [], ["demo.sample"],
+                load_units_of(a.view_of()).view_of(), false, { p => p.clone() })
+            let (wj, wm) = light_cljs.dev_session.namespace_unit(fast, "demo.sample", [], ["demo.sample"],
+                load_units_of(b.view_of()).view_of(), false, { p => p.clone() })
+            assert js.text == wj.text
+            assert sm.text == wm.text
+        }
+        let bad = light_cljs.source_provider.SourceInput.new("demo/sample.cljs",
+            "(ns demo.sample) (do (defrecord Tmp [a]) (defn bad [] (recur 1)))")
+        assert actions_has_error(fast.load_namespace_file("demo.sample", bad).view_of())
+        assert fast.compiler.defines("demo.sample", "R")
+        assert !fast.compiler.defines("demo.sample", "Tmp")
+        assert fast.compiler.state.protocols.len() == 1
+        assert fast.compiler.state.record_fields.len() == 1
+        assert fast.compiler.state.record_constructors.len() == 1
+    }
+}
+
+test "watch restores compile-only macros and reader flags after a cljc syntax error" {
+    provide { std.sys.Host } {
+        let s = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
+        s.compiler.state.macro_host.watching = true
+        let src = light_cljs.source_provider.SourceInput.new("demo/mac.cljc",
+            "(ns demo.mac) (defmacro salt [] 41)")
+        assert !actions_has_error(s.load_namespace_file("demo.mac", src).view_of())
+        let old = s.compiler.state.macro_host.macro_unit_js("demo.mac/salt")
+        assert old.is_some()
+        let bad = light_cljs.source_provider.SourceInput.new("demo/mac.cljc",
+            "(ns ^:dev/always demo.mac) (defmacro salt [] 42) (defmacro temp [] 9) (")
+        assert actions_has_error(s.load_namespace_file("demo.mac", bad).view_of())
+        assert s.compiler.state.macro_host.macro_unit_js("demo.mac/salt") == old
+        assert !s.compiler.state.macro_host.has_macro("demo.mac", "temp")
+        assert !s.namespace_flag("demo.mac", "always")
+        let ok = light_cljs.source_provider.SourceInput.new("demo/mac.cljc",
+            "(ns demo.mac) (defmacro salt [] 43) (def n (salt))")
+        let acts = s.load_namespace_file("demo.mac", ok)
+        assert !actions_has_error(acts.view_of())
+        assert light_cljs.dev_session.script(acts.view_of()).contains("43")
+    }
+}
+
+test "watch returns the previous resolution tables on a rejected emission" {
+    provide { std.sys.Host } {
+        let opts = light_cljs.dev_session.DevSessionOptions.default_options()
+        opts.policy.deny_name(.Some("js"), "Math")
+        let s = light_cljs.dev_session.DevSession.new(move opts)
+        s.compiler.state.macro_host.watching = true
+        let src = light_cljs.source_provider.SourceInput.new("demo/reject.cljs", "(ns demo.reject) (def x 1)")
+        assert !actions_has_error(s.load_namespace_file("demo.reject", src).view_of())
+        let count = s.compiler.state.globals.len()
+        let denied = light_cljs.source_provider.SourceInput.new("demo/reject.cljs", "(ns demo.reject) (def y js/Math)")
+        assert actions_has_error(s.load_namespace_file("demo.reject", denied).view_of())
+        assert s.compiler.state.globals.len() == count
+        assert !s.compiler.defines("demo.reject", "y")
+        assert s.compiler.defines("demo.reject", "x")
+        assert !actions_has_error(s.load_namespace_file("demo.reject", src).view_of())
+    }
+}

@@ -206,6 +206,9 @@ pub struct DevSession {
     pending_defined: Vec<(str, str)>
     pending_macros: Vec<(str, str)>
     mapped_files: Set<str>
+    // Watch files register once in namespace_unit. The form emitter shares
+    // an empty registration index and application across the session.
+    watch_emitter: light_cljs.emitter.NamespaceUnits
 }
 
 priv fn clone_str_set(s: Set<str>) -> Set<str> {
@@ -485,6 +488,7 @@ pub fn DevSession.new(move opts: DevSessionOptions) -> DevSession {
         pending_defined: []
         pending_macros: []
         mapped_files: Set.new()
+        watch_emitter: light_cljs.emitter.NamespaceUnits.new(light_cljs.ir.Program.new())
     }
 }
 
@@ -1034,11 +1038,18 @@ priv fn DevSession.analyze_one_with_io(
     // so `emit_interactive_unit_mapped` emits zero embedded registrations when
     // `s.registering == false` (matching `src/dev_session.rs`).
     let saved_ns = std.mem.replace(mut prog.namespaces, move reg_names)
-    let (raw_js, mapping) = light_cljs.emitter.emit_interactive_unit_mapped(
-        prog,
-        s.compiler.manifest,
-        s.compiler.terse
-    )
+    let (raw_js, mapping) = if watch {
+        // Only the expression arena is form-local. Supplying an empty index
+        // skips rebuilding registration groups for every global on each form.
+        let (exposed, assignable) = light_cljs.emitter.scan_local_flags(prog,
+            light_cljs.emitter.LocalScanFlags { compute_exposed: true, compute_assignable: true })
+        s.watch_emitter.empty_shared.js_exposed_locals = move exposed
+        s.watch_emitter.empty_shared.assignable_locals = move assignable
+        s.watch_emitter.function_names = light_cljs.emitter.FunctionNames.new(prog, 0)
+        s.watch_emitter.emit(prog, s.compiler.manifest, s.compiler.terse, prog.root, ns_name, false, "", "")
+    } else {
+        light_cljs.emitter.emit_interactive_unit_mapped(prog, s.compiler.manifest, s.compiler.terse)
+    }
     prog.namespaces = move saved_ns
     if watch {
         s.compiler.state.macro_host.queue_units(prog, s.compiler.manifest, s.compiler.terse, raw_js)
@@ -1323,9 +1334,14 @@ priv fn DevSession.compile_form_into(
     let f_text = read.source_text
     let sp0 = read.span_start
     let sp1 = read.span_end
-    let loaded_snap = clone_str_set(s.loaded)
-    let prov_snap = clone_opt_provider(s.provider)
-    let dir_opt = s.compiler.directive(read) { req => hosted_with(loaded_snap, prov_snap, req) }?
+    // Split do forms retain their parent's syntax. Tagged and metadata
+    // forms can also lower to directives, so check the datum in those cases.
+    let dir_opt: Option<light_cljs.eval_compiler.DirectiveResult> = if is_directive_node(f_text, read.syntax.nodes.view_of(), read.root)
+        || form_head_is_any(read.form, ["ns", "ns*", "in-ns", "require"]) {
+        let loaded_snap = clone_str_set(s.loaded)
+        let prov_snap = clone_opt_provider(s.provider)
+        s.compiler.directive(read) { req => hosted_with(loaded_snap, prov_snap, req) }?
+    } else { .None }
     s.flush_warnings(f_name, f_text, mut actions)
     if dir_opt is .Some(dir) {
         push_action_merging_load(mut actions, .Namespace(s.namespace()))
@@ -1349,7 +1365,13 @@ priv fn DevSession.compile_form_into(
         }
     }
     s.flush_warnings(f_name, f_text, mut actions)
-    if !prog.lazy_targets.is_empty() && !s.loaded.contains("light.lazy") {
+    let load_lazy = !prog.lazy_targets.is_empty() && !s.loaded.contains("light.lazy")
+    let watch = !s.registering && s.compiler.state.macro_host.watching
+    if watch {
+        s.record_lazy(prog, f_name, sp0, sp1)
+        s.compiler.state.finish_emit(mut prog)
+    }
+    if load_lazy {
         let req = light_cljs.source_provider.LoadRequest {
             ns_name: "light.lazy"
             requesting_ns: s.namespace()
@@ -1358,10 +1380,7 @@ priv fn DevSession.compile_form_into(
         }
         s.load_requests([move req], f_name, f_text, sp0, sp1, false, mut actions)?
     }
-    s.record_lazy(prog, f_name, sp0, sp1)
-    if !s.registering && s.compiler.state.macro_host.watching {
-        s.compiler.state.spare_globals = move prog.globals
-    }
+    if !watch { s.record_lazy(prog, f_name, sp0, sp1) }
     s.drain_lazy(mut actions)?
     for i in 0..regs.len() {
         s.registered.insert(regs[i].ns_name.clone(), Registration.clone_reg(regs[i].reg))
@@ -1730,18 +1749,20 @@ pub fn namespace_unit(
     let map_name = "$file.map"
     let prelude = light_cljs.emitter.interactive_prelude()
     let prelude_lines = count_newlines(prelude)
-    let texts: Vec<str> = Vec.with_capacity(units.len())
-    let stmts: Vec<str> = Vec.with_capacity(units.len())
+    // Stream mapped watch bodies from the emitter buffers. Standalone
+    // REPL units can have sourceURL trailers or custom wrappers.
     let all_stmts = true
-    for i in 0..units.len() {
-        let t = strip_source_url(units[i].js)
-        if t.starts_with(prelude) && t.ends_with(light_cljs.emitter.INTERACTIVE_CLOSE) {
-            let body_end = t.len() - light_cljs.emitter.INTERACTIVE_CLOSE.len()
-            stmts.push(t[prelude.len()..body_end].clone())
+    let ends: Vec<u64> = Vec.with_capacity(units.len())
+    for u in units {
+        let end = if u.js.ends_with(light_cljs.emitter.INTERACTIVE_CLOSE) {
+            u.js.len()
         } else {
+            strip_source_url(u.js).len()
+        }
+        if !u.js.starts_with(prelude) || !u.js[0..end].ends_with(light_cljs.emitter.INTERACTIVE_CLOSE) {
             all_stmts = false
         }
-        texts.push(move t)
+        ends.push(end)
     }
     let head = std.bytes.Bytes.new()
     head.push_str("globalThis.__lightDev$$LKEY.define(")
@@ -1787,20 +1808,22 @@ pub fn namespace_unit(
                 idx
             }
         }
+        let text: view str = units[i].js[0..ends[i]]
         mt.push_str(if returns { "  return (" } else { "  (" })
         if all_stmts {
             mt.push_str("() => {\n")
+            let body: view str = text[prelude.len()..(text.len() - light_cljs.emitter.INTERACTIVE_CLOSE.len())]
             if units[i].has_mapping {
-                mt.push_mapped_lines(stmts[i], units[i].mapping, [at], prelude_lines)
+                mt.push_mapped_lines(body, units[i].mapping, [at], prelude_lines)
             } else {
-                mt.push_str(stmts[i])
+                mt.push_str(body)
             }
             mt.push_str("})();\n")
         } else {
             if units[i].has_mapping {
-                mt.push_mapped(texts[i], units[i].mapping, [at])
+                mt.push_mapped(text, units[i].mapping, [at])
             } else {
-                mt.push_str(texts[i])
+                mt.push_str(text)
             }
             mt.push_str(")(__lightInteractiveRuntime);\n")
         }
