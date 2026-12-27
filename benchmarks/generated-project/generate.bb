@@ -6,7 +6,9 @@
 
 (def kit (fs/parent (fs/absolutize *file*)))
 (load-file (str (fs/path kit "profiles.bb")))
+(load-file (str (fs/path kit "watch-stream.bb")))
 (alias 'prof 'generated-project.profiles)
+(alias 'wstream 'generated-project.watch-stream)
 (def modulus 1000003)
 (def common-ns "workload.common")
 (def defaults {:seed 1 :lines 5000 :namespace-lines 400})
@@ -22,8 +24,12 @@
   --preset NAME        Named calibrated preset (e.g. calibrated, spa-penpot, spa-reframe,
                        dsl-malli, engine-datascript, compute-maxxer, biz-maxxer,
                        macro-hater, macro-maxxer, data-vegan, data-maxxer, proto-maxxer,
-                       defmethod-maxxer, reload-storm); --code overlays on top of --preset
+                       defmethod-maxxer, reload-storm, watch-chaos); --code overlays on top
   --list-codes         Show full hunt-code axis table and named presets
+  --watch-steps N      Generate watch-stream.edn with N seeded semantic mutations & exact
+                       oracle answers (plus watch-bench.bb harness); default 25 for watch-chaos
+  --watch-seed N       Seed for watch-stream.edn mutations (default: same as --seed)
+  --watch-errors       Include syntax-error injection + recovery steps in watch-stream.edn
   --shape SHAPE        plain (default) or re-frame: a runnable re-frame app whose
                        features use the plain shape's namespaces as utility code
   --libs DIR           re-frame shape: library sources made by re-frame-libs.bb
@@ -51,11 +57,30 @@ reference interpreter, both compiler configurations, and a waste checker.")
             (throw (ex-info "--namespace-lines must be 200..20000" {})))
           (when (and (= "re-frame" (:shape options)) (or (:code options) (:preset options)))
             (throw (ex-info "--code / --preset cannot be combined with --shape re-frame (use --preset spa-reframe instead)" {})))
-          (if-let [p (prof/resolve-profile options)]
-            (assoc options :profile p)
+          (when (and (= "re-frame" (:shape options)) (:watch-steps options))
+            (throw (ex-info "--watch-steps is not supported with --shape re-frame (use --preset spa-reframe --watch-steps N)" {})))
+          (when (and (:watch-steps options) (not (<= 1 (:watch-steps options) 500)))
+            (throw (ex-info "--watch-steps must be 1..500" {})))
+          (let [p (prof/resolve-profile options)
+                options (if p (assoc options :profile p) options)
+                options (if (and p (nil? (:watch-steps options)) (:default-watch-steps p))
+                          (assoc options :watch-steps (:default-watch-steps p))
+                          options)
+                options (if (and p (nil? (:watch-errors options)) (:default-watch-errors p))
+                          (assoc options :watch-errors true)
+                          options)]
             options))
       (= arg "--help") {:help true}
       (= arg "--list-codes") {:list-codes true}
+      (= arg "--watch-errors") (recur more (assoc options :watch-errors true))
+      (= arg "--watch-steps")
+      (let [v (parse-long (or (first more) ""))]
+        (when-not v (throw (ex-info "Invalid or missing value for --watch-steps" {})))
+        (recur (rest more) (assoc options :watch-steps v)))
+      (= arg "--watch-seed")
+      (let [v (parse-long (or (first more) ""))]
+        (when-not v (throw (ex-info "Invalid or missing value for --watch-seed" {})))
+        (recur (rest more) (assoc options :watch-seed v)))
       (= arg "--code")
       (if-let [v (first more)]
         (recur (rest more) (assoc options :code v))
@@ -1119,9 +1144,16 @@ object number string run main tag" #"\s+"))))
 
 ;;; Namespace builders
 
+(defn ns-path [nsname]
+  (str "src/" (str/replace (str/replace nsname "." "/") "-" "_") ".cljs"))
+
 (defn file-entry-of [b role]
-  {:path (str "src/" (str/replace (str/replace (:ns b) "." "/") "-" "_") ".cljs") :role role :ns (:ns b)
+  {:path (ns-path (:ns b)) :role role :ns (:ns b)
    :source (str (str/join "\n\n" @(:forms b)) "\n")})
+
+(defn record-watch-site! [S bucket site]
+  (when-let [ws (:watch-sites S)]
+    (swap! ws update bucket conj site)))
 
 (defn builder [S nsname alias-of]
   (let [names (atom #{})]
@@ -1242,6 +1274,22 @@ object number string run main tag" #"\s+"))))
                 (L '-lookup ['_ (y k) (y nf)] (L 'case (y k) (keyword kt) (y total) (keyword ks) (y step) (y nf)))))
     ref))
 
+(defn defmethod-form [rc mm tag a b body]
+  (L 'defmethod (gref rc mm) (if (= tag "default") :default (tagf rc tag))
+     ['_ (symbol a) (symbol b)] (rf rc body)))
+
+(defn protocol-form [rc proto style targets impls-map]
+  (case style
+    :extend-type-builtin
+    (let [tg (first targets)]
+      (apply list 'extend-type (symbol (name tg)) (gref rc proto) (method-forms rc (impls-map tg) true)))
+    :extend-type-record
+    (let [R (first targets)]
+      (apply list 'extend-type (gref rc R) (gref rc proto) (method-forms rc (impls-map R) true)))
+    :extend-protocol
+    (apply list 'extend-protocol (gref rc proto)
+           (mapcat (fn [tg] (cons (symbol (name tg)) (method-forms rc (impls-map tg) true))) targets))))
+
 (defn multi! [S b]
   (let [rng (:rng S) names (:names b) mm (fresh! rng names :var) ref [(:ns b) mm]
         tags (vec (repeatedly (between rng 2 4) #(str (:ns b) "/" (fresh! rng names :var))))
@@ -1260,8 +1308,10 @@ object number string run main tag" #"\s+"))))
                    (L 'defmulti (symbol mm) (L 'fn [(symbol dispatch) '_ '_] (symbol dispatch))))))
       (doseq [[c p] (sort parents)] (emit! b (L 'derive (tagf rc c) (tagf rc p))))
       (doseq [tag with-methods :let [m (methods tag)]]
-        (emit! b (L 'defmethod (symbol mm) (if (= tag "default") :default (tagf rc tag)) ['_ (symbol (:a m)) (symbol (:b m))]
-                    (rf rc (:body m))))))
+        (emit! b (defmethod-form rc ref tag (:a m) (:b m) (:body m)))
+        (record-watch-site! S :defmethods
+                            {:kind :defmethod :ns (:ns b) :path (ns-path (:ns b))
+                             :mm ref :tag tag :alias (:alias (:rc b)) :form-str (peek @(:forms b))})))
     ref))
 
 (defn extend-deps! [S b dep-infos own-protos]
@@ -1279,12 +1329,14 @@ object number string run main tag" #"\s+"))))
                   impls (vec (for [tg targets]
                                [tg (impl-methods! S b P tg (case tg :number :int :string :str nil) {})]))]
               (swap! (:W S) (fn [W] (reduce (fn [W [tg ms]] (assoc-in W [:impls [P tg]] {:inline false :methods ms})) W impls)))
-              (let [rc (rc-of S b)]
-                (emit! b (if (and (= 1 (count impls)) (chance rng 0.5))
-                           (let [[[tg ms]] impls]
-                             (apply list 'extend-type (symbol (name tg)) (gref rc P) (method-forms rc ms true)))
-                           (apply list 'extend-protocol (gref rc P)
-                                  (mapcat (fn [[tg ms]] (cons (symbol (name tg)) (method-forms rc ms true))) impls)))))))))
+              (let [rc (rc-of S b)
+                    style (if (and (= 1 (count impls)) (chance rng 0.5)) :extend-type-builtin :extend-protocol)
+                    impls-map (into {} impls)]
+                (emit! b (protocol-form rc P style targets impls-map))
+                (record-watch-site! S :protocols
+                                    {:kind :protocol :ns (:ns b) :path (ns-path (:ns b))
+                                     :proto P :style style :targets targets
+                                     :alias (:alias (:rc b)) :form-str (peek @(:forms b))}))))))
       ;; Implement a visible protocol on a dependency's record.
       (doseq [R (mapcat :records dep-infos) :when (chance rng proto-ext-p)]
         (let [W @(:W S)
@@ -1293,7 +1345,11 @@ object number string run main tag" #"\s+"))))
             (let [P (pick rng free) ms (impl-methods! S b P R [:rec R] {})]
               (swap! (:W S) assoc-in [:impls [P R]] {:inline false :methods ms})
               (let [rc (rc-of S b)]
-                (emit! b (apply list 'extend-type (gref rc R) (gref rc P) (method-forms rc ms true)))))))))
+                (emit! b (protocol-form rc P :extend-type-record [R] {R ms}))
+                (record-watch-site! S :protocols
+                                    {:kind :protocol :ns (:ns b) :path (ns-path (:ns b))
+                                     :proto P :style :extend-type-record :targets [R]
+                                     :alias (:alias (:rc b)) :form-str (peek @(:forms b))})))))))
     ;; Add methods and derived dispatch values to dependency multimethods.
     (when (pos? multi-ext-p)
       (doseq [mm (mapcat :multis dep-infos) :when (chance rng multi-ext-p)]
@@ -1311,7 +1367,10 @@ object number string run main tag" #"\s+"))))
                   body (int-body S b :impl (between rng 1 3) :scope {:int [a bb]} :budget (between rng 4 12))]
               (swap! (:W S) assoc-in [:methods mm tag] {:a a :b bb :body body})
               (let [rc (rc-of S b)]
-                (emit! b (L 'defmethod (gref rc mm) (tagf rc tag) ['_ (symbol a) (symbol bb)] (rf rc body)))))))))))
+                (emit! b (defmethod-form rc mm tag a bb body))
+                (record-watch-site! S :defmethods
+                                    {:kind :defmethod :ns (:ns b) :path (ns-path (:ns b))
+                                     :mm mm :tag tag :alias (:alias (:rc b)) :form-str (peek @(:forms b))})))))))))
 
 (defn fn-form [rc nm arities & {:keys [private macro waste-arity]}]
   (let [y symbol
@@ -1393,6 +1452,9 @@ object number string run main tag" #"\s+"))))
                   (mapv (fn [k] [(keyword k) (vals-map k)]) ks))]
     (swap! (:W S) assoc-in [:const-tables ref] vals-map)
     (emit! b (L 'def (raw "^:const") (symbol nm) (mapf entries)))
+    (record-watch-site! S :const-tables
+                        {:kind :const-table :ns (:ns b) :path (ns-path (:ns b))
+                         :ref ref :ks ks :nested? nested?})
     {:ref ref :ks ks :nested? nested?}))
 
 (defn worker! [S idx dep-ids macro-ns target & {:keys [macro-hub facade?]}]
@@ -1488,8 +1550,11 @@ object number string run main tag" #"\s+"))))
                                     (cond-> prev-tag (assoc-in [:parents tag] prev-tag))))
                       (when prev-tag
                         (emit! b (L 'derive (tagf rc tag) (tagf rc prev-tag))))
-                      (emit! b (L 'defmethod (gref rc hub-multi-ref) (tagf rc tag)
-                                  ['_ (y a) (y bb)] (rf rc body)))
+                      (emit! b (defmethod-form rc hub-multi-ref tag a bb body))
+                      (record-watch-site! S :defmethods
+                                          {:kind :defmethod :ns nsname :path (ns-path nsname)
+                                           :mm hub-multi-ref :tag tag :alias (:alias (:rc b))
+                                           :form-str (peek @(:forms b))})
                       (recur (inc i) tag))))))
           _ (extend-deps! S b dep-infos own-protos)
           _ (when waste-proto
@@ -1507,7 +1572,7 @@ object number string run main tag" #"\s+"))))
                                 (let [nm (fresh! rng (:names b) :var)
                                       s0 (between rng 1 991)
                                       ref [nsname nm]]
-                                  (swap! W assoc-in [:fns ref] {:arity-family true :salt (+ s0 msalt)})
+                                  (swap! W assoc-in [:fns ref] {:arity-family true :salt (+ s0 msalt) :mac af-mac :s0 s0})
                                   (emit! b (L (gref (:rc b) af-mac) (y nm) s0))
                                   ref))))
                        [])
@@ -1527,6 +1592,10 @@ object number string run main tag" #"\s+"))))
                             body (int-body S b :kernel (between rng 3 5) :scope {:int [x]} :calls calls :budget (between rng 18 45))]
                         (swap! W assoc-in [:fns ref] (cond-> {:arities [{:params [x] :body body}]} macro (assoc :macro macro)))
                         (emit! b (fn-form (rc-of S b) nm [{:params [x] :body body}] :macro macro))
+                        (record-watch-site! S :kernels
+                                            {:kind :kernel :ns nsname :path (ns-path nsname)
+                                             :ref ref :fn-name nm :param x :macro macro
+                                             :alias (:alias (:rc b)) :form-str (peek @(:forms b))})
                         (when (= 2 (mod (count ks) 3)) (waste-kernel! S b calls))
                         (recur (conj ks ref)))))
           _ (let [x (y (fresh! rng (:names b) :var))]
@@ -1568,10 +1637,64 @@ object number string run main tag" #"\s+"))))
 (def extra-macro-kinds [:cond-plus :unroll-chain])
 (def heavy-macro-kinds [:macro-tree :def-arity-family])
 
+(defn render-macro-source
+  [{:keys [ns nm salt k extra? heavy? proto-on? multi-on? m1 m2]}]
+  (str
+   "(ns " ns ")\n\n"
+   "(defn " (nm :wrap) " [form]\n  (list 'workload.common/norm form))\n\n"
+   "(defmacro " (nm :blend) " [[a b] k]\n  `(workload.common/norm (+ ~a (* ~b ~k) " salt ")))\n\n"
+   "(defmacro " (nm :twice) " [expr]\n  `(let [v# ~expr]\n     (workload.common/norm (+ v# v# " salt "))))\n\n"
+   "(defmacro " (nm :chain) " [x & steps]\n  (if (seq steps)\n"
+   "    `(" (nm :chain) " (workload.common/norm (+ (* ~x " k ") ~(first steps))) ~@(rest steps))\n    x))\n\n"
+   "(defmacro " (nm :argc) " [& _]\n  (+ " salt " (count &form)))\n\n"
+   "(defmacro " (nm :or-local) " [sym fallback]\n  (if (contains? (:locals &env) sym) sym fallback))\n\n"
+   "(defmacro " (nm :sum-all) " [& xs]\n  `(workload.common/norm (+ ~@(map (fn [x] `(* " k " ~x)) xs))))\n\n"
+   "(defmacro " (nm :doubled) " [[sym init] & body]\n  `(let [~sym (workload.common/norm (* 2 ~init))]\n     ~@body))\n\n"
+   "(defmacro " (nm :defcalc) " [name args & body]\n  `(defn ~name ~args ~(" (nm :wrap) " `(+ " salt " (do ~@body)))))\n\n"
+   (when proto-on?
+     (str
+      "(defmacro " (nm :defproto) " [pname & sigs]\n  `(defprotocol ~pname ~@sigs))\n\n"
+      "(defmacro " (nm :defshape) " [rname fields & impls]\n  `(defrecord ~rname ~fields ~@impls))\n\n"))
+   (when multi-on?
+     (str
+      "(defmacro " (nm :defdispatch) " [mname]\n  `(defmulti ~mname (fn [tag# & _#] tag#)))\n\n"))
+   (when extra?
+     (str
+      "(defmacro " (nm :cond-plus) " [a b kk fallback]\n"
+      "  `(let [x# (workload.common/norm ~a)\n"
+      "         y# (workload.common/norm ~b)]\n"
+      "     (if (even? x#)\n"
+      "       (workload.common/norm (+ x# (* y# ~kk) " salt "))\n"
+      "       (if (pos? y#)\n"
+      "         (workload.common/norm (+ (* x# 3) y# " salt "))\n"
+      "         (workload.common/norm (+ ~fallback " salt "))))))\n\n"
+      "(defmacro " (nm :unroll-chain) " [x & ks]\n"
+      "  (if (seq ks)\n"
+      "    `(" (nm :unroll-chain) " (workload.common/norm (+ (* ~x ~(first ks)) " salt ")) ~@(rest ks))\n"
+      "    x))\n\n"))
+   (when heavy?
+     (str
+      "(defmacro " (nm :macro-tree) " [depth a b]\n"
+      "  (if (<= depth 0)\n"
+      "    `(workload.common/norm (+ ~a ~b " salt "))\n"
+      "    `(let [a# ~a b# ~b]\n"
+      "       (workload.common/norm (+ (" (nm :macro-tree) " ~(dec depth) a# (workload.common/norm (+ b# 1)))\n"
+      "                                (" (nm :macro-tree) " ~(dec depth) (workload.common/norm (+ a# 2)) b#))))))\n\n"
+      "(defmacro " (nm :def-arity-family) " [fname s0]\n"
+      "  `(defn ~fname\n"
+      "     ([a#] (workload.common/norm (+ a# ~s0 " salt ")))\n"
+      "     ([a# b#] (workload.common/norm (+ (* 3 a#) b# ~s0 " salt ")))\n"
+      "     ([a# b# c#] (workload.common/norm (+ (* 5 a#) (* 3 b#) c# ~s0 " salt ")))\n"
+      "     ([a# b# c# & more#] (workload.common/norm (+ (* 5 a#) (* 3 b#) c# ~s0 " salt " (reduce workload.common/add 0 more#))))))\n\n"))
+   "(defmacro " (nm :unused1) " [x]\n  `(str " (pr-str m1) " ~x))\n\n"
+   "(defmacro " (nm :unused2) " [& xs]\n  `(vector " (pr-str m2) " ~@xs))\n"))
+
 (defn macro-ns! [S]
   (let [rng (:rng S) p (:profile S)
         extra? (boolean (and p (get-in p [:macro :extra-macros?])))
         heavy? (boolean (and p (get-in p [:macro :heavy-macros?])))
+        proto-on? (or (nil? p) (boolean (get-in p [:proto :enabled?])))
+        multi-on? (or (nil? p) (boolean (get-in p [:multi :enabled?])))
         kinds (cond-> macro-kinds
                 extra? (into extra-macro-kinds)
                 heavy? (into heavy-macro-kinds))
@@ -1580,59 +1703,15 @@ object number string run main tag" #"\s+"))))
         salt (between rng 1 991) k (between rng 2 31)
         b {:ns ns :tag "M"}
         m1 (marker! S b :macro :macro) m2 (marker! S b :macro :macro)
-        src (str
-             "(ns " ns ")\n\n"
-             "(defn " (nm :wrap) " [form]\n  (list 'workload.common/norm form))\n\n"
-             "(defmacro " (nm :blend) " [[a b] k]\n  `(workload.common/norm (+ ~a (* ~b ~k) " salt ")))\n\n"
-             "(defmacro " (nm :twice) " [expr]\n  `(let [v# ~expr]\n     (workload.common/norm (+ v# v# " salt "))))\n\n"
-             "(defmacro " (nm :chain) " [x & steps]\n  (if (seq steps)\n"
-             "    `(" (nm :chain) " (workload.common/norm (+ (* ~x " k ") ~(first steps))) ~@(rest steps))\n    x))\n\n"
-             "(defmacro " (nm :argc) " [& _]\n  (+ " salt " (count &form)))\n\n"
-             "(defmacro " (nm :or-local) " [sym fallback]\n  (if (contains? (:locals &env) sym) sym fallback))\n\n"
-             "(defmacro " (nm :sum-all) " [& xs]\n  `(workload.common/norm (+ ~@(map (fn [x] `(* " k " ~x)) xs))))\n\n"
-             "(defmacro " (nm :doubled) " [[sym init] & body]\n  `(let [~sym (workload.common/norm (* 2 ~init))]\n     ~@body))\n\n"
-             "(defmacro " (nm :defcalc) " [name args & body]\n  `(defn ~name ~args ~(" (nm :wrap) " `(+ " salt " (do ~@body)))))\n\n"
-             (when (or (nil? p) (get-in p [:proto :enabled?]))
-               (str
-                "(defmacro " (nm :defproto) " [pname & sigs]\n  `(defprotocol ~pname ~@sigs))\n\n"
-                "(defmacro " (nm :defshape) " [rname fields & impls]\n  `(defrecord ~rname ~fields ~@impls))\n\n"))
-             (when (or (nil? p) (get-in p [:multi :enabled?]))
-               (str
-                "(defmacro " (nm :defdispatch) " [mname]\n  `(defmulti ~mname (fn [tag# & _#] tag#)))\n\n"))
-             (when extra?
-               (str
-                "(defmacro " (nm :cond-plus) " [a b kk fallback]\n"
-                "  `(let [x# (workload.common/norm ~a)\n"
-                "         y# (workload.common/norm ~b)]\n"
-                "     (if (even? x#)\n"
-                "       (workload.common/norm (+ x# (* y# ~kk) " salt "))\n"
-                "       (if (pos? y#)\n"
-                "         (workload.common/norm (+ (* x# 3) y# " salt "))\n"
-                "         (workload.common/norm (+ ~fallback " salt "))))))\n\n"
-                "(defmacro " (nm :unroll-chain) " [x & ks]\n"
-                "  (if (seq ks)\n"
-                "    `(" (nm :unroll-chain) " (workload.common/norm (+ (* ~x ~(first ks)) " salt ")) ~@(rest ks))\n"
-                "    x))\n\n"))
-             (when heavy?
-               (str
-                "(defmacro " (nm :macro-tree) " [depth a b]\n"
-                "  (if (<= depth 0)\n"
-                "    `(workload.common/norm (+ ~a ~b " salt "))\n"
-                "    `(let [a# ~a b# ~b]\n"
-                "       (workload.common/norm (+ (" (nm :macro-tree) " ~(dec depth) a# (workload.common/norm (+ b# 1)))\n"
-                "                                (" (nm :macro-tree) " ~(dec depth) (workload.common/norm (+ a# 2)) b#))))))\n\n"
-                "(defmacro " (nm :def-arity-family) " [fname s0]\n"
-                "  `(defn ~fname\n"
-                "     ([a#] (workload.common/norm (+ a# ~s0 " salt ")))\n"
-                "     ([a# b#] (workload.common/norm (+ (* 3 a#) b# ~s0 " salt ")))\n"
-                "     ([a# b# c#] (workload.common/norm (+ (* 5 a#) (* 3 b#) c# ~s0 " salt ")))\n"
-                "     ([a# b# c# & more#] (workload.common/norm (+ (* 5 a#) (* 3 b#) c# ~s0 " salt " (reduce workload.common/add 0 more#))))))\n\n"))
-             "(defmacro " (nm :unused1) " [x]\n  `(str " (pr-str m1) " ~x))\n\n"
-             "(defmacro " (nm :unused2) " [& xs]\n  `(vector " (pr-str m2) " ~@xs))\n")]
+        info {:ns ns :nm nm :salt salt :k k :extra? extra? :heavy? heavy?
+              :proto-on? proto-on? :multi-on? multi-on? :m1 m1 :m2 m2}
+        src (render-macro-source info)
+        path (str "macros/" (str/replace ns "." "/") ".cljc")]
     (swap! (:W S) update :macros merge
            (into {} (for [kk kinds] [[ns (nm kk)] {:kind kk :salt salt :k k}])))
+    (record-watch-site! S :macros {:kind :macro :ns ns :path path :info info :kinds kinds})
     {:ns ns :macs (into {} (for [kk kinds] [kk [ns (nm kk)]]))
-     :file {:path (str "macros/" (str/replace ns "." "/") ".cljc") :role :macro :ns ns :source src}
+     :file {:path path :role :macro :ns ns :source src}
      :shim {:path (str "shadow-support/" (str/replace ns "." "/") ".cljs")
             :source (str "(ns " ns "\n  (:require-macros [" ns "]))\n")}}))
 
@@ -1837,10 +1916,14 @@ object number string run main tag" #"\s+"))))
                           :append (str "\n(defn reload-burst-" i "-" j " [x] x)\n")}))))})
            tiers))}))))
 
-(defn project [{:keys [seed lines namespace-lines profile]}]
+(declare live-trees)
+
+(defn project [{:keys [seed lines namespace-lines profile watch-steps watch-seed watch-errors]}]
   (let [S (cond-> {:rng (java.util.Random. seed) :W (atom (new-world)) :global (atom #{"g" "main" "common" "boot"})
                    :infos (atom []) :markers (atom []) :marker-id (atom 0) :waste-trees (atom [])}
-            profile (assoc :profile profile :tables (profile-tables profile)))
+            profile (assoc :profile profile :tables (profile-tables profile))
+            (and watch-steps (pos? watch-steps))
+            (assoc :watch-sites (atom {:kernels [] :defmethods [] :protocols [] :const-tables [] :macros []})))
         rng (:rng S)
         common (common-file S)
         macro-hub (when (and profile (get-in profile [:macro :hub?])) (macro-ns! S))
@@ -1864,10 +1947,23 @@ object number string run main tag" #"\s+"))))
                                                ids)))
                 files (-> files (into extra) (conj (main-file S (count ids))))
                 reload-plan (when profile (build-reload-plan S files profile))
-                W @(:W S)]
-            (cond-> {:model (-> W (dissoc :mm-tags) (assoc :format 2 :seed seed :modulus modulus))
+                W @(:W S)
+                model (-> W (dissoc :mm-tags) (assoc :format 2 :seed seed :modulus modulus))
+                watch-stream (when (and watch-steps (pos? watch-steps))
+                               (when-not (find-ns 'generated-project.oracle)
+                                 (load-file (str (fs/path kit "oracle.bb"))))
+                               (let [exp-fn (ns-resolve 'generated-project.oracle 'expected)]
+                                 (wstream/build-watch-stream
+                                  {:model model :files files :infos @(:infos S) :sites @(:watch-sites S)
+                                   :profile profile :watch-steps watch-steps
+                                   :watch-seed (or watch-seed seed) :watch-errors? (boolean watch-errors)}
+                                  {:oracle-expected exp-fn :live-trees live-trees :pretty text
+                                   :fn-form fn-form :defmethod-form defmethod-form
+                                   :protocol-form protocol-form :render-macro-src render-macro-source})))]
+            (cond-> {:model model
                      :files files :markers @(:markers S) :waste-trees @(:waste-trees S)}
-              reload-plan (assoc :reload-plan reload-plan)))
+              reload-plan (assoc :reload-plan reload-plan)
+              watch-stream (assoc :watch-stream watch-stream)))
           (let [new-macro (when (and macro-enabled? (zero? (mod n macro-every))) (macro-ns! S))
                 macro (when macro-enabled? (or new-macro macro))
                 deps (pick-worker-deps rng n profile)
@@ -2253,6 +2349,8 @@ object number string run main tag" #"\s+"))))
        "bb check-waste.bb out/light/workload.main.js out/shadow.js\n"
        (when (:reload-plan-steps manifest)
          "# Incremental reload benchmark across leaf/mid/hub/macro tiers:\nbb reload-bench.bb --light \"$LIGHT\" --jobs 8\n")
+       (when (:watch-stream-steps manifest)
+         "# Live watch-mode mutation & correctness/delay harness:\nbb watch-bench.bb --light \"$LIGHT\" --poll-ms 25\n")
        "# Unoptimized comparisons:\n"
        "\"$LIGHT\" release bench --optimize none\nnode run-light.mjs 42 3\n"
        "clojure -M:shadow compile bench\nnode out/shadow.js 42 3\n"
@@ -2324,7 +2422,7 @@ object number string run main tag" #"\s+"))))
                (or (not (fs/directory? root)) (seq (fs/list-dir root))))
       (throw (ex-info "Output directory must be absent or empty; nothing was overwritten" {:output output})))
     (let [libraries (when re-frame? (rf-libraries (:libs options)))
-          {:keys [files model markers waste-trees reload-plan]} (if re-frame? (re-frame-project options) (project options))
+          {:keys [files model markers waste-trees reload-plan watch-stream]} (if re-frame? (re-frame-project options) (project options))
           profile (:profile options)
           has-macros? (boolean (some #(= :macro (:role %)) files))
           sources (map :source (remove #(= :shim (:role %)) files))
@@ -2333,9 +2431,10 @@ object number string run main tag" #"\s+"))))
                     {:format 2 :generator-options (cond-> (dissoc options :output :libs :profile)
                                                     profile (assoc :code (:code profile)))
                      :generator-sha256 (into (sorted-map)
-                                             (for [file (cond-> ["generate.bb" "oracle.bb" "check-waste.bb" "profiles.bb"]
+                                             (for [file (cond-> ["generate.bb" "oracle.bb" "check-waste.bb" "profiles.bb" "watch-stream.bb"]
                                                           re-frame? (conj "re-frame-oracle.bb")
-                                                          reload-plan (conj "reload-bench.bb"))]
+                                                          reload-plan (conj "reload-bench.bb")
+                                                          watch-stream (conj "watch-bench.bb"))]
                                                [file (sha256 (slurp (fs/file kit file)))]))
                      :worker-namespaces (count (:workers model))
                      :source-namespaces (count (remove #(= :shim (:role %)) files))
@@ -2352,6 +2451,8 @@ object number string run main tag" #"\s+"))))
                        :profile (select-keys profile [:code :preset :segments])})
                     (when reload-plan
                       {:reload-plan-steps (count (:steps reload-plan))})
+                    (when watch-stream
+                      {:watch-stream-steps (count (:steps watch-stream))})
                     (when re-frame?
                       {:feature-namespaces (* 4 (count (:features model)))
                        :library-sha256 (into (sorted-map) (map (fn [[p t]] [p (sha256 t)])) libraries)})
@@ -2363,6 +2464,9 @@ object number string run main tag" #"\s+"))))
       (when reload-plan
         (write-file! root "reload-plan.edn" (edn-text reload-plan))
         (write-file! root "reload-bench.bb" (slurp (fs/file kit "reload-bench.bb"))))
+      (when watch-stream
+        (write-file! root "watch-stream.edn" (str (pr-str watch-stream) "\n"))
+        (write-file! root "watch-bench.bb" (slurp (fs/file kit "watch-bench.bb"))))
       (if re-frame?
         (do (write-file! root "oracle.bb" (slurp (fs/file kit "re-frame-oracle.bb")))
             (write-file! root "workload-oracle.bb" (slurp (fs/file kit "oracle.bb"))))

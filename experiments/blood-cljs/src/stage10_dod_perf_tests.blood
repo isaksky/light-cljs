@@ -320,3 +320,13 @@ test "stage10 parallel terse keeps canon_k covering inlined lazy literals" {
         assert !js_fast.contains("k3_")
     }
 }
+
+test "stage10 interactive dev unit gives each reify site a fresh Symbol" {
+    let src = "(defprotocol P (m [this]))\n(defn mk [] (reify P (m [_] 42)))\n"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let js = light_cljs.emitter.emit_interactive_unit(prog, ctx.manifest, ctx.tr)
+    assert js.contains("const __lightUnitReify0 = Symbol();")
+    assert js.contains("rt.reify(__lightUnitReify0, [")
+}

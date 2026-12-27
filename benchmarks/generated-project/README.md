@@ -160,6 +160,7 @@ bb benchmarks/generated-project/generate.bb /tmp/w-overlay --lines 50k --preset 
 | `dsl-malli` | `M2D3B2P2U3G2R1` | Malli/Reitit/SCI DSL-calibrated: deep nested schemas + giant tables, `reify`/`delay` protocols + mega-`defmethod` visitors, central hub |
 | `engine-datascript` | `M2D0B0P3U0G2R1` | DataScript-calibrated DB engine: perf macros, data vegan, `loop`/`recur` + transients, dense records/`deftype`s, 0 defmethods, hub DAG |
 | `reload-storm` | `M2D1B2P1U1G2R3` | Extensive hot-reload & incremental-cache torture: macro + hub-and-spoke DAG + 20-step multi-tier edit storm |
+| `watch-chaos` | `M2D2B2P2U2G2R3` | Live watch-mode chaos stream: balanced macros/data/protocols/defmethods + 25 semantic, burst, revert & error-recovery edits |
 
 ### Empirical Calibration
 
@@ -177,7 +178,7 @@ codebases plus a 100-library census from local Maven (`~/.m2`) and Gitlibs
 | **re-frame + Reagent + TodoMVC** | 6,895 LOC | Framework is hub-heavy with `deftype`/`defprotocol`; app code has **0 `defmacro`**, **0 `loop`/`recur`**, **0 protocols/records/defmethods**, 581 keywords/1k, 265 vecs/1k (Hiccup), 93 maps/1k (100% `<=8` keys), 128 closures/1k (2× `defn`s), `defonce` + `^:dev/after-load` |
 | **`.m2` + `.gitlibs` Census** | 226,682 SLOC, 100 libs, 1,152 files | 97.8% of maps have `<=8` keys; real extremes: `persistent-sorted-set` (143 custom macro calls/1k) vs `reitit-core`/`bb-cli`/`honeysql` (0); `portal` (233 data lits/1k) vs `cljs-bean` (1.2/1k); `core.rrb-vector` (399 compute/1k) vs `orchard`/`maestro`/`meander` (64–113 map ops/1k); `core.logic`/`transit-cljs` (30–35 proto+types/1k) |
 
-### Reload & Multi-Profile Sweep Tooling
+### Reload, Watch-Stream & Multi-Profile Sweep Tooling
 
 Projects generated with `R1`–`R3` include `reload-plan.edn` and `reload-bench.bb`,
 which replay isolated single-tier edits (`leaf-comment`, `leaf-body`,
@@ -189,6 +190,44 @@ cd /tmp/w-reload
 bb reload-bench.bb --light "$LIGHT" --mode release --jobs 8 --rounds 2 --verify-node
 bb reload-bench.bb --light "$LIGHT" --mode dev --jobs 8 --rounds 2
 ```
+
+#### Live Watch-Mode Mutation Stream & Harness (`--watch-steps` / `watch-bench.bb`)
+
+Pass `--watch-steps N` (with optional `--watch-seed S` and `--watch-errors`) to
+any profile—or use `--preset watch-chaos` (defaults to 25 steps with error
+injection + recovery)—to generate `watch-stream.edn` and `watch-bench.bb`.
+Initial project files stay byte-identical; `watch-stream.edn` records a seeded
+stream of surgical semantic mutations (`leaf-value`, `mid-value`, `hub-value`,
+`macro-salt`, `protocol-value`, `defmethod-value`, `const-table-value`,
+`new-helper`, `noop-comment`, `multi-file-burst`, `revert`, plus optional
+`syntax-error` + `error-recovery`) together with exact `oracle.bb` expected
+answers for two independent inputs (`[42 1]` and `[0 1]`) after every step.
+
+`watch-bench.bb` spawns a live `light-cljs watch bench` daemon, connects a
+persistent Node.js SSE hot-reload client to its dev server, applies each edit
+atomically, and verifies **both** the live hot-reloaded VM and fresh disk ESM
+imports (`out/light/index.mjs`) against the exact oracle answers while tracking
+per-tier compiler time, detect overhead, end-to-end watch delay, live hot-reload
+delivery delay, and watcher RSS drift:
+
+```sh
+bb benchmarks/generated-project/generate.bb /tmp/w-watch --lines 25k --preset watch-chaos
+cd /tmp/w-watch
+bb watch-bench.bb --light "$LIGHT" --poll-ms 25
+# Combine with any hunt code or preset:
+bb benchmarks/generated-project/generate.bb /tmp/w-m3 --lines 8k --preset macro-maxxer --watch-steps 20 --watch-errors
+cd /tmp/w-m3 && bb watch-bench.bb --light "$LIGHT" --poll-ms 25 --verify-disk sample
+```
+
+**Sample live watch-mode runs** (Apple Silicon, `--poll-ms 25`, live SSE
+hot-reload + disk verification, seed 42):
+
+| Profile | Scale | Steps | Result | Single-file Comp / Hot med | Macro-salt Comp / Hot med | Error detect / Recovery | Watch RSS (start → peak) |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `macro-hater` (`M0D1B2P0U0G1R1`) | 8k LOC | 15 | **15/15** | 4–6 ms / 24–35 ms | — | 23 ms / 28 ms | 39.7 → 93.8 MB |
+| `defmethod-maxxer` (`M1D2B2P0U3G2R1`) | 8k LOC | 15 | **15/15** | 10–15 ms / 37–51 ms | 126 ms / 179 ms (17 ns) | — | 58.0 → 185.8 MB |
+| `macro-maxxer` (`M3D1B1P2U1G2R2`) | 8k LOC | 15 | **15/15** | 50–211 ms / 80–261 ms | 830 ms / 881 ms (10.5 ns) | — | 179.9 → 508.8 MB |
+| `watch-chaos` (`M2D2B2P2U2G2R3`) | 25k LOC | 20 | **20/20** | 25–39 ms / 43–86 ms | 170 ms / 211 ms (6 ns) | 35 ms / 103 ms | 166.8 → 455.8 MB |
 
 `profile-sweep.bb` sweeps any set of presets or hunt codes at a chosen line
 count, measuring clean builds (`--jobs 1` and `--jobs N`), peak RSS, gzip size,

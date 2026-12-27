@@ -756,8 +756,8 @@
     (is (= "M0D1B1P3U0G1R1"
            (prof/format-code (prof/parse-code "M0P3U0"))))
     (is (nil? (prof/resolve-profile {}))))
-  (testing "all 14 named presets resolve cleanly and support --code overlays"
-    (is (= 14 (count prof/presets)))
+  (testing "all 15 named presets resolve cleanly and support --code overlays"
+    (is (= 15 (count prof/presets)))
     (doseq [[nm {:keys [code]}] prof/presets]
       (let [p (prof/resolve-profile {:preset nm})]
         (is (= code (:code p)) nm)
@@ -877,6 +877,57 @@
         (let [light (edn/read-string (slurp (fs/file dir "light-cljs.edn")))]
           (is (= ["src"] (:source-paths light))))
         (is (re-matches #"\d+\n" (:out (command dir "bb" "oracle.bb" "42" "3"))))))))
+
+(deftest watch-stream-generation-and-disk-artifacts
+  (testing "watch-chaos preset defaults to 25 steps with error injection + recovery"
+    (let [o (gen/parse-options ["out" "--preset" "watch-chaos"])]
+      (is (= "M2D2B2P2U2G2R3" (get-in o [:profile :code])))
+      (is (= 25 (:watch-steps o)))
+      (is (true? (:watch-errors o))))
+    (is (= 12 (:watch-steps (gen/parse-options ["out" "--code" "M0P0U0" "--watch-steps" "12"]))))
+    (doseq [args [["out" "--watch-steps" "0"] ["out" "--watch-steps" "abc"]
+                  ["out" "--watch-seed" "xyz"] ["out" "--shape" "re-frame" "--watch-steps" "5"]]]
+      (is (thrown? Exception (gen/parse-options args)) (pr-str args))))
+  (testing "watch-stream.edn is deterministic, surgical, and never alters initial project bytes"
+    (let [base-opts (assoc gen/defaults :seed 42 :lines 4000 :profile (prof/resolve-profile {:preset "calibrated"}))
+          p-plain (gen/project base-opts)
+          p-watch (gen/project (assoc base-opts :watch-steps 16 :watch-errors true))
+          p-watch2 (gen/project (assoc base-opts :watch-steps 16 :watch-errors true))
+          ws (:watch-stream p-watch)]
+      (is (= (map :source (:files p-plain)) (map :source (:files p-watch)))
+          "--watch-steps must not perturb initial project generation")
+      (is (= ws (:watch-stream p-watch2)) "watch stream is deterministic for same seed")
+      (is (= 16 (count (:steps ws))))
+      (is (= [[42 1] [0 1]] (:inputs ws)))
+      (is (some #(= :syntax-error (:tier %)) (:steps ws)))
+      (is (some #(= :error-recovery (:tier %)) (:steps ws)))
+      (is (some #(= :macro-salt (:tier %)) (:steps ws)))
+      (is (some #(= :multi-file-burst (:tier %)) (:steps ws)))
+      (is (some #(= :revert (:tier %)) (:steps ws)))
+      (is (some #(= :new-helper (:tier %)) (:steps ws)))
+      (is (some :checksum-changed? (:steps ws)))))
+  (testing "watch-chaos writes watch-stream.edn and watch-bench.bb with valid patch targets"
+    (with-project
+      (assoc gen/defaults :seed 42 :lines 4000 :profile (prof/resolve-profile {:preset "watch-chaos"})
+             :watch-steps 15 :watch-errors true)
+      (fn [dir manifest]
+        (is (= 15 (:watch-stream-steps manifest)))
+        (is (fs/exists? (fs/path dir "watch-stream.edn")))
+        (is (fs/exists? (fs/path dir "watch-bench.bb")))
+        (let [ws (edn/read-string (slurp (fs/file dir "watch-stream.edn")))
+              files (atom (into {} (for [{:keys [path]} (:files manifest)]
+                                     [path (slurp (fs/file dir path))])))]
+          (is (= 15 (count (:steps ws))))
+          ;; Replay every patch in-memory to prove every :find matches cleanly!
+          (doseq [{:keys [step edits]} (:steps ws)
+                  {:keys [path op find replace append content]} edits]
+            (is (contains? @files path) (str "step " step " unknown path " path))
+            (case op
+              :write (swap! files assoc path content)
+              :append (swap! files update path str append)
+              :replace (let [cur (get @files path)]
+                         (is (str/includes? cur find) (str "step " step " :find missing in " path))
+                         (swap! files assoc path (str/replace-first cur find replace))))))))))
 
 (let [{:keys [fail error]} (run-tests 'generated-project.test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

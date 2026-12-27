@@ -97,7 +97,9 @@
    "spa-reframe"       {:code "M0D2B3P0U0G0R3" :desc "re-frame/TodoMVC app-calibrated: 0 macros/protocols/defmethods, Hiccup + small maps, pure business logic + closures, flat app, extensive reloads"}
    "dsl-malli"         {:code "M2D3B2P2U3G2R1" :desc "Malli/Reitit/SCI DSL-calibrated: deep nested schemas + giant tables, reify/delay protocols + mega-defmethod visitors, central hub"}
    "engine-datascript" {:code "M2D0B0P3U0G2R1" :desc "DataScript-calibrated DB engine: perf macros, data vegan, loop/recur + transients, dense records/deftypes, 0 defmethods, hub DAG"}
-   "reload-storm"      {:code "M2D1B2P1U1G2R3" :desc "Extensive hot-reload & incremental-cache torture: macro + hub-and-spoke DAG + 20-step multi-tier edit storm"}})
+   "reload-storm"      {:code "M2D1B2P1U1G2R3" :desc "Extensive hot-reload & incremental-cache torture: macro + hub-and-spoke DAG + 20-step multi-tier edit storm"}
+   "watch-chaos"       {:code "M2D2B2P2U2G2R3" :watch-steps 25 :watch-errors true
+                        :desc "Live watch-mode chaos stream: balanced macros/data/protocols/defmethods + 25 semantic, burst, revert & error-recovery edits"}})
 
 (defn format-code [segments]
   (apply str (for [k axis-order] (str (name k) (get segments k 1)))))
@@ -137,17 +139,16 @@
   (returning nil preserves byte-identical legacy plain behavior)."
   [{:keys [preset code]}]
   (when (or preset code)
-    (let [base (if preset
-                 (if-let [p (get presets (str/lower-case preset))]
-                   (parse-code (:code p))
-                   (throw (ex-info (str "Unknown --preset " (pr-str preset)
-                                        ". Valid presets: " (str/join ", " (sort (keys presets))))
-                                   {:preset preset})))
-                 baseline-code)
+    (let [preset-spec (when preset
+                        (or (get presets (str/lower-case preset))
+                            (throw (ex-info (str "Unknown --preset " (pr-str preset)
+                                                 ". Valid presets: " (str/join ", " (sort (keys presets))))
+                                            {:preset preset}))))
+          base (if preset-spec (parse-code (:code preset-spec)) baseline-code)
           segs (if code (parse-code code base) base)]
-      {:code (format-code segs)
-       :preset (when preset (str/lower-case preset))
-       :segments segs
+      (cond-> {:code (format-code segs)
+               :preset (when preset (str/lower-case preset))
+               :segments segs
        :macro {:level (:M segs)
                :enabled? (pos? (:M segs))
                :hub? (= 3 (:M segs))
@@ -206,7 +207,9 @@
                 :hooks? (>= (:R segs) 2)
                 :dev-once? (= 3 (:R segs))
                 :plan-steps (case (:R segs) 0 0 1 5 2 10 3 20)
-                :state-mult (case (:R segs) 0 0.25 1 1.0 2 2.2 3 3.0)}})))
+                :state-mult (case (:R segs) 0 0.25 1 1.0 2 2.2 3 3.0)}}
+        (:watch-steps preset-spec) (assoc :default-watch-steps (:watch-steps preset-spec))
+        (:watch-errors preset-spec) (assoc :default-watch-errors (:watch-errors preset-spec))))))
 
 (defn describe-profile [profile]
   (let [segs (:segments profile)]

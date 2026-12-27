@@ -227,7 +227,7 @@ priv fn emit_js_mode_inner(
             has_interactive && inter.has_shared_exposed, shared_exposed_arg,
             has_shared_param, root,
             has_interactive && inter.compiler_collections, native_forms,
-            !slice, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
+            !slice, has_shared_param, track_runtime
         )
     } else {
         emit_body_once(
@@ -236,7 +236,7 @@ priv fn emit_js_mode_inner(
             has_interactive && inter.has_shared_exposed, shared_exposed_arg,
             has_shared_param, root,
             has_interactive && inter.compiler_collections, native_forms,
-            !slice, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
+            !slice, has_shared_param, track_runtime
         )
     }
     let (e, prelude_end) = if slice && e1.runtime.reach_reflection(manifest) {
@@ -247,7 +247,7 @@ priv fn emit_js_mode_inner(
                 has_interactive && inter.has_shared_exposed, shared_exposed_arg,
                 has_shared_param, root,
                 has_interactive && inter.compiler_collections, native_forms,
-                true, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
+                true, has_shared_param, track_runtime
             )
         } else {
             emit_body_once(
@@ -256,7 +256,7 @@ priv fn emit_js_mode_inner(
                 has_interactive && inter.has_shared_exposed, shared_exposed_arg,
                 has_shared_param, root,
                 has_interactive && inter.compiler_collections, native_forms,
-                true, has_shared_param && shared_param == UNIT_RUNTIME, track_runtime
+                true, has_shared_param, track_runtime
             )
         }
     } else {
@@ -413,6 +413,11 @@ priv fn emit_js_mode_inner(
         }
         if e.has_dev_keywords {
             rt_buf.push_bytes(e.dev_keywords.declarations.view_of())
+        }
+        if e.has_unit_reify_sites && !(has_shared_param && shared_param == UNIT_RUNTIME) {
+            for ri in 0..e.unit_reify_sites.len() {
+                rt_buf.push_str("  const __lightUnitReify$ri = Symbol();\n")
+            }
         }
         let reg_at = rt_buf.len()
         if has_detached {
