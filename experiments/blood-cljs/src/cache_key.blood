@@ -654,6 +654,10 @@ priv fn declared_digest(nk: NamespaceKeys, id: light_cljs.dependency_manifest.Na
     }
 }
 
+pub fn NamespaceKeys.declaration_chain(nk: NamespaceKeys) -> light_cljs.sha256.Digest {
+    declared_digest(nk, light_cljs.dependency_manifest.NamespaceId { index: nk.len().to_u32() })
+}
+
 pub fn NamespaceKeys.append(
     mut nk: NamespaceKeys,
     rec: light_cljs.dependency_manifest.NamespaceRecord,

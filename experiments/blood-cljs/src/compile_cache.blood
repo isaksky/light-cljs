@@ -223,7 +223,7 @@ priv fn options_digest(opts: light_cljs.ir.AnalysisOptions, assertions_enabled: 
 }
 
 pub fn default_compiler_build_id() -> light_cljs.sha256.Digest {
-    light_cljs.sha256.digest("light-cljs-blood-v2-batch4e")
+    light_cljs.sha256.digest("light-cljs-blood-v2-bundle-forms")
 }
 
 pub fn detect_binary_build_id() -> light_cljs.sha256.Digest needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Fs } {
@@ -288,7 +288,36 @@ priv fn mismatch_kind(m: light_cljs.cache_key.Mismatch) -> str {
     }
 }
 
+// A window may contain several generations of the same namespace. Only
+// reject it when every candidate is accounted for. The dependency keys are
+// the exact ones stored by this generation, including observed macro inputs.
+priv struct PlannedCandidate {
+    key: light_cljs.cache_key.FrontEndKey
+    uses_chain: bool
+}
+
+priv struct PlannedNamespace {
+    name: str
+    candidates: Vec<PlannedCandidate>
+    chain_after: light_cljs.sha256.Digest
+}
+
+priv struct MissPlan {
+    start: u64
+    rows: Vec<PlannedNamespace>
+    stale: Set<light_cljs.sha256.Digest>
+    misses: Map<str, light_cljs.cache_key.Mismatch>
+    chain_changed: bool
+    independent: Map<u64, light_cljs.sha256.Digest>
+    installed: Map<u64, BatchCacheHitMeta>
+}
+
+priv fn MissPlan.new() -> MissPlan {
+    MissPlan { start: 0, rows: [], stale: Set.new(), misses: Map.new(), chain_changed: false, independent: Map.new(), installed: Map.new() }
+}
+
 pub struct CompileCache {
+    plan: MissPlan
     store: light_cljs.artifact_store.Store
     snapshot: light_cljs.artifact_store.Snapshot
     blockers: Vec<str>
@@ -318,6 +347,7 @@ pub struct CompileCache {
     core_reader_names: Set<str>
     core_reader_names_init: bool
     loaded_objects: Map<light_cljs.sha256.Digest, LoadedCand>
+    complete_objects: Map<light_cljs.sha256.Digest, LoadedShellCand>
     snapshot_total_bytes: u64
     published_names: Vec<str>
 }
@@ -356,6 +386,7 @@ pub fn CompileCache.open_with_config(
         config: config_digest
     }
     CompileCache {
+        plan: MissPlan.new()
         store
         snapshot
         blockers: clone_strs(opts.blockers.view_of())
@@ -385,6 +416,7 @@ pub fn CompileCache.open_with_config(
         core_reader_names: Set.new()
         core_reader_names_init: false
         loaded_objects: Map.new()
+        complete_objects: Map.new()
         snapshot_total_bytes: 0
         published_names: []
     }
@@ -409,6 +441,7 @@ pub fn CompileCache.open_with_config_slots(
         config: config_digest
     }
     CompileCache {
+        plan: MissPlan.new()
         store
         snapshot
         blockers: clone_strs(opts.blockers.view_of())
@@ -438,6 +471,7 @@ pub fn CompileCache.open_with_config_slots(
         core_reader_names: Set.new()
         core_reader_names_init: false
         loaded_objects: Map.new()
+        complete_objects: Map.new()
         snapshot_total_bytes
         published_names: []
     }
@@ -618,7 +652,12 @@ priv fn CompileCache.lookup_namespace_inner(
     }
     for ci in 0..cands.len() {
         let cand = cands[ci]
-        let (bytes, manifest): (Vec<u8>, light_cljs.artifact_codec.Manifest) = match c.loaded_objects.remove(cand.artifact) {
+        let complete: Option<light_cljs.namespace_artifact.NamespaceArtifact> = .None
+        let (bytes, manifest): (Vec<u8>, light_cljs.artifact_codec.Manifest) = if c.complete_objects.remove(cand.artifact) is .Some(sc) {
+            let .Ok(sh) = move sc.shell else { continue }
+            complete = .Some(move sh.artifact)
+            ([], move sc.manifest)
+        } else { match c.loaded_objects.remove(cand.artifact) {
             .Some(lc) => (move lc.bytes, move lc.manifest)
             .None => {
                 let bs = match c.store.read_object(cand, c.limits.max_bytes) {
@@ -638,7 +677,7 @@ priv fn CompileCache.lookup_namespace_inner(
                 }
                 (move bs, move m)
             }
-        }
+        } }
         if manifest.ns_name != name {
             c.note_miss("undecodable", "the artifact is ${manifest.ns_name}'s")
             continue
@@ -675,6 +714,12 @@ priv fn CompileCache.lookup_namespace_inner(
             return .Bypassed
         }
         c.counts.validate_time_ns += std.sys.Clock.now() - t0
+        if move complete is .Some(art) {
+            c.pending_kind = 1
+            c.pending_key = .Some(move key)
+            c.pending_artifact = cand.artifact
+            return .Hit(move art)
+        }
         let t_dec = std.sys.Clock.now()
         let dec_res = try light_cljs.artifact_codec_decode.decode_sections_from_manifest(bytes.view_of(), move manifest, c.limits, false, false)
         c.counts.decode_time_ns += std.sys.Clock.now() - t_dec
@@ -760,6 +805,95 @@ priv fn sort_dedup_view_strs(mut xs: Vec<str>) {
     while xs.len() > keep {
         let popped = try xs.pop()
         assert popped.is_ok()
+    }
+}
+
+priv fn enclosing_form(forms: [light_cljs.tokenizer.Span], span: light_cljs.tokenizer.Span) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = forms.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if forms[mid].start <= span.start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 || span.end > forms[lo-1].end || span.end <= span.start { return .None }
+    .Some(lo - 1)
+}
+
+// A method can execute earlier helpers. Keep their bodies, including indirect
+// calls. Only elide plain functions with no incoming references from retained
+// forms. Unknown locations, nested definitions, and bundles inside functions
+// (including reify) must not be treated as independent function bodies.
+priv fn fingerprint_bundle_forms(
+    mut fp: light_cljs.sha256.Fingerprint
+    prog: light_cljs.ir.Program
+    src: DeclarationSource
+    end: u64
+) {
+    let forms = src.form_spans.view_of()
+    let defs: Map<u64, u64> = Map.new()
+    let keep: Set<u64> = Set.new()
+    let refs: Vec<(u64, u64)> = []
+    let headers: Vec<u64> = []
+    for i in 0..forms.len() {
+        let sp = forms[i]
+        if sp.start >= end { break }
+        let text: view str = src.text[sp.start..sp.end]
+        if !text.starts_with("(defn ") && !text.starts_with("(defn- ") {
+            let _ = keep.insert(i)
+        }
+        headers.push(0)
+    }
+    for ei in src.start_exprs..prog.exprs.len() {
+        let ex = prog.exprs[ei]
+        if ex.source_index != src.source_index || ex.compile_half { continue }
+        match ex.kind {
+            .Def { global, .. } => {
+                let g = prog.globals[global.index]
+                if enclosing_form(forms, g.span) is .Some(i) {
+                    if i < headers.len() {
+                        if headers[i] != 0 || g.source_index != src.source_index || g.constant || g.define || g.unbound {
+                            let _ = keep.insert(i)
+                        }
+                        headers[i] = g.span.end
+                        defs.insert(global.index, i)
+                    }
+                }
+            }
+            .Global(g) => {
+                if prog.globals[g.index].ns == src.ns_name {
+                    refs.push((enclosing_form(forms, ex.span) ?? forms.len(), g.index))
+                }
+            }
+            _ => if expr_is_bundle_decl(prog, ei) {
+                if enclosing_form(forms, ex.span) is .Some(i) {
+                    let _ = keep.insert(i)
+                } else {
+                    fp.absent()
+                    fp.text(src.text)
+                    return
+                }
+            }
+        }
+    }
+    for i in 0..headers.len() {
+        if headers[i] == 0 { let _ = keep.insert(i) }
+    }
+    loop {
+        let before = keep.len()
+        for pair in refs {
+            if pair.0 >= headers.len() || keep.contains(pair.0) {
+                if defs.lookup(pair.1) is .Some(i) { let _ = keep.insert(i) }
+            }
+        }
+        if keep.len() == before { break }
+    }
+    fp.present()
+    fp.count(headers.len())
+    for i in 0..headers.len() {
+        let sp = forms[i]
+        let stop = if keep.contains(i) { sp.end } else { headers[i] }
+        fp.flag(keep.contains(i))
+        fp.text(src.text[sp.start..stop])
     }
 }
 
@@ -868,10 +1002,16 @@ pub fn CompileCache.declaration_view(
             }
         }
     }
-    let pref = light_cljs.sha256.Fingerprint.new("light-cljs declaration prefix")
-    pref.number(end)
-    let slice_text: view str = src.text[0..end]
-    pref.text(slice_text)
+    let pref = light_cljs.sha256.Fingerprint.new("light-cljs declaration forms")
+    if src.has_macros || src.has_global_patch || src.compile_half_text.is_some() || src.form_spans.is_empty() {
+        // Macro definitions expose their locations and metadata. Patches
+        // and two-file namespaces can refer outside the captured forms.
+        pref.absent()
+        pref.text(src.text)
+    } else {
+        pref.present()
+        fingerprint_bundle_forms(mut pref, prog, src, end)
+    }
     if src.compile_half_text is .Some(ct) {
         pref.present()
         pref.text(ct)
@@ -1532,8 +1672,201 @@ pub struct LoadedShellBatch {
     bytes_read: u64
 }
 
+pub fn CompileCache.known_miss(c: CompileCache, name: str) -> bool {
+    c.plan.misses.contains(name)
+}
+
+// A changed source or exact dependency rules out a particular key, even
+// before the replacement key is available. A missing object, a bypass or
+// a failed installation alone proves nothing about that key.
+priv fn MissPlan.propagate(mut plan: MissPlan, from: u64) {
+    for i in from..plan.rows.len() {
+        let row = plan.rows[i]
+        let all = true
+        let reason: light_cljs.cache_key.Mismatch = .Source
+        for cand in row.candidates {
+            let k = cand.key
+            if plan.stale.contains(k.digest) { continue }
+            let changed = for dep in k.dependencies {
+                if plan.stale.contains(dep.key) {
+                    reason = .Dependency(dep.ns_name.clone())
+                    break true
+                }
+            } else { false }
+            if !changed && plan.chain_changed && cand.uses_chain {
+                reason = .View
+                changed = true
+            }
+            if changed {
+                let _ = plan.stale.insert(k.digest)
+            } else {
+                all = false
+            }
+        }
+        if all && !plan.misses.contains(row.name) {
+            plan.misses.insert(row.name.clone(), move reason)
+        }
+    }
+}
+
+// Build a reference declaration chain from one generation per namespace.
+// It need not be a consistent history. Only a candidate whose stored view
+// actually hashes this chain can be excluded when the real prefix differs.
+// Roll back the speculative records before returning to normal validation.
+priv fn CompileCache.plan_suffix(
+    mut c: CompileCache
+    loader: light_cljs.dependency_manifest.LoaderRecord
+    first: u64
+    ranges: [(u64, u64)]
+    shells: [Option<LoadedShellCand>]
+    src: [light_cljs.sha256.Digest]
+    res: [light_cljs.sha256.Digest]
+) {
+    let plan = MissPlan.new()
+    plan.start = c.keys.len()
+    for w in first..ranges.len() {
+        let (lo, hi) = ranges[w]
+        let name = loader.sources[c.keys.len()].name
+        let .Ok(entries) = c.snapshot.candidates(name) else { break }
+        if entries.len() != hi - lo { break }
+        let candidates: Vec<PlannedCandidate> = []
+        for j in lo..hi {
+            let .Some(sc) = shells[j] else { break }
+            let f = sc.manifest.fields
+            let k = f.front_end_key
+            if sc.manifest.ns_name != name || entries[j-lo].key != k.digest { break }
+            if k.component(.Source) != src[w] {
+                let _ = plan.stale.insert(k.digest)
+            }
+            let uses_chain = false
+            let broad = for input in f.inputs {
+                if input is .ViewDeclarations || input is .ViewNamespaces { break true }
+            } else { false }
+            // With no edges, observations or views, the full key is
+            // independent of every unsettled namespace. Validate it now.
+            let config_only = for input in f.inputs {
+                if !(input is .Configuration { .. }) { break false }
+            } else { true }
+            let independent = j == lo && !f.coarse && f.dependencies.is_empty() && config_only
+                && f.absent.is_empty() && !f.no_cache && !f.always && sc.manifest.reqs.is_empty()
+                && !c.is_directly_bypassed(name)
+            if (f.coarse && !broad) || independent {
+                let pf = to_prefix_fields(f)
+                let id = c.prefix.push_stored(loader, pf, false)
+                let check = c.keys.next_on_prefix_with_precomputed_fast(c.environment, c.prefix, id, src[w], res[w])
+                uses_chain = f.coarse && check.component(.View) == k.component(.View)
+                if independent && k.digest == check.digest {
+                    plan.independent.insert(c.keys.len(), entries[0].artifact)
+                }
+                c.prefix.pop()
+            }
+            candidates.push(PlannedCandidate { key: clone_key(k), uses_chain })
+        }
+        if candidates.len() != hi - lo { break }
+        let .Some(head) = shells[lo] else { break }
+        let pf = to_prefix_fields(head.manifest.fields)
+        let id = c.prefix.push_stored(loader, pf, false)
+        c.keys.append(c.prefix.record_view(id), clone_key(head.manifest.fields.front_end_key))
+        plan.rows.push(PlannedNamespace { name: name.clone(), candidates: move candidates, chain_after: c.keys.declaration_chain() })
+    }
+    while c.keys.len() > plan.start {
+        c.keys.pop()
+        c.prefix.pop()
+    }
+    plan.propagate(0)
+    c.plan = move plan
+}
+
+// Refresh the remaining work only when a settled key supplies new evidence.
+pub fn CompileCache.refresh_misses(mut c: CompileCache, mut skip: Set<str>, blocked: Set<str>) {
+    if c.keys.len() <= c.plan.start { return }
+    let last = c.keys.len() - 1
+    let i = last - c.plan.start
+    if i >= c.plan.rows.len() { return }
+    let row = c.plan.rows[i]
+    let changed = false
+    if !c.plan.chain_changed && row.chain_after != c.keys.declaration_chain() {
+        c.plan.chain_changed = true
+        changed = true
+    }
+    for cand in row.candidates {
+        if cand.key.digest != c.keys.keys[last].digest && c.plan.stale.insert(cand.key.digest) {
+            changed = true
+        }
+    }
+    if changed {
+        c.plan.propagate(i + 1)
+        for name in c.plan.misses.keys_view() {
+            if !blocked.contains(name) { let _ = skip.remove(name) }
+        }
+    }
+}
+
+// Independent providers can be installed at their canonical top-level
+// position without waiting for earlier bodies. Defer just the prefix append
+// until the keys ahead of them have settled.
+pub fn CompileCache.take_independent(mut c: CompileCache, idx: u64) -> Option<BatchCacheHit> {
+    let .Some(digest) = c.plan.independent.remove(idx) else { return .None }
+    let (manifest, artifact) = if c.complete_objects.remove(digest) is .Some(sc) {
+        let .Ok(sh) = move sc.shell else { return .None }
+        (move sc.manifest, move sh.artifact)
+    } else {
+        let .Some(lc) = c.loaded_objects.remove(digest) else { return .None }
+        let decoded = try light_cljs.artifact_codec_decode.decode_sections_from_manifest(lc.bytes.view_of(), move lc.manifest, c.limits, false, false)
+        let .Ok(pair) = move decoded else { return .None }
+        move pair
+    }
+    if !artifact.patches.is_empty() || !artifact.declarations.lazy_targets.is_empty() { return .None }
+    if artifact.bodies is .Some(b) {
+        if !b.view().patches.is_empty() || !b.view().declarations.lazy_targets.is_empty() { return .None }
+    }
+    let pf = to_prefix_fields(manifest.fields)
+    .Some(BatchCacheHit {
+        idx
+        artifact: move artifact
+        has_macros_hint: true
+        prefix_fields: move pf
+        key: move manifest.fields.front_end_key
+        artifact_digest: digest
+    })
+}
+
+pub fn CompileCache.defer_independent(mut c: CompileCache, move meta: BatchCacheHitMeta) {
+    let idx = meta.idx
+    c.plan.installed.insert(idx, move meta)
+}
+
+pub fn CompileCache.commit_independent(mut c: CompileCache, loader: light_cljs.dependency_manifest.LoaderRecord) {
+    while c.plan.installed.remove(c.prefix.len()) is .Some(meta) {
+        c.commit_batch_hit_meta(loader, move meta, true)
+    }
+}
+
+priv fn CompileCache.retain_suffix(
+    mut c: CompileCache
+    specs: [light_cljs.artifact_store.Entry]
+    ranges: [(u64, u64)]
+    first: u64
+    mut shells: Vec<Option<LoadedShellCand>>
+) {
+    if first >= ranges.len() { return }
+    for i in ranges[first].0..shells.len() {
+        if std.mem.replace(mut shells[i], .None) is .Some(sc) {
+            if move sc.shell is .Ok(sh) {
+                // Body shells own the original object. With no deferred
+                // bodies the decoder has already materialized the artifact.
+                if sh.body_shell.is_none() {
+                    c.complete_objects.insert(specs[i].artifact, LoadedShellCand { manifest: move sc.manifest, shell: .Ok(move sh) })
+                } else {
+                    c.loaded_objects.insert(specs[i].artifact, LoadedCand { bytes: move sh.raw_bytes, manifest: move sc.manifest })
+                }
+            }
+        }
+    }
+}
+
 pub fn CompileCache.is_direct_shell_ready(c: CompileCache) -> bool {
-    c.slots.count > 1 && c.loaded_objects.is_empty()
+    c.slots.count > 1 && c.loaded_objects.is_empty() && c.complete_objects.is_empty()
 }
 
 pub fn CompileCache.collect_batch_shell_specs(
@@ -1710,6 +2043,10 @@ pub fn CompileCache.validate_preloaded_shells_keep_prefix(
         if !matched { break }
     }
     c.counts.validate_time_ns += std.sys.Clock.now() - t0
+    if val_idx.len() < active_win {
+        c.plan_suffix(loader, val_idx.len(), ranges.view_of(), direct_shells.view_of(), src_digests, res_digests)
+        c.retain_suffix(specs.view_of(), ranges.view_of(), val_idx.len(), mut direct_shells)
+    }
     if val_idx.is_empty() {
         while c.prefix.len() > base_len { c.prefix.pop() }
         while c.keys.len() > base_len { c.keys.pop() }
@@ -1789,7 +2126,14 @@ pub fn CompileCache.peek_batch_window_len(
         let src_idx = cur_idx + w
         if src_idx >= loader.sources.len() { break }
         let name = loader.sources[src_idx].name
-        if c.is_directly_bypassed(name) { break }
+        if c.is_directly_bypassed(name) || c.known_miss(name) { break }
+        if !c.complete_objects.is_empty() {
+            let .Ok(entries) = c.snapshot.candidates(name) else { break }
+            let complete = for e in entries {
+                if c.complete_objects.contains(e.artifact) { break true }
+            } else { false }
+            if complete { break }
+        }
         let (c_cnt, c_bytes) = c.snapshot.candidate_count_and_bytes(name)
         if c_cnt == 0 { break }
         if total_bytes >= LOOKUP_WINDOW_MAX_BYTES && active_win > 0 { break }
@@ -2028,6 +2372,9 @@ pub fn CompileCache.lookup_batch_shells_with_digests(
     while c.prefix.len() > base_len { c.prefix.pop() }
     while c.keys.len() > base_len { c.keys.pop() }
     c.counts.validate_time_ns += std.sys.Clock.now() - t0
+    if use_direct {
+        c.retain_suffix(specs.view_of(), ranges.view_of(), validated.len(), mut direct_shells)
+    }
     if validated.is_empty() {
         return []
     }
@@ -2511,6 +2858,13 @@ pub fn CompileCache.publish_namespace_deferred_with_view(
     if prop.is_some() { c.any_propagated = true }
     c.propagated.push(prop)
 
+    if c.pending_kind != 2 {
+        if c.plan.misses.get_view(name) is .Some(reason) {
+            c.pending_kind = 2
+            c.pending_miss_kind = mismatch_kind(reason)
+            c.pending_miss_desc = reason.format()
+        }
+    }
     let was_miss = c.pending_kind == 2
     let mk = c.pending_miss_kind.clone()
     let md = c.pending_miss_desc.clone()

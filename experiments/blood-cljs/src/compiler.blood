@@ -2018,6 +2018,14 @@ priv fn NamespaceSource.ensure_full_syntax(mut f: NamespaceSource) fails { Names
     if !f.header_only { return }
     let rc = light_cljs.source_provider.allows_reader_conditionals(f.path)
     let (full_syntax, reader_warnings) = parse_file_syntax(f.path, f.source, rc, f.warning_mode)?
+    f.set_full_syntax(move full_syntax, move reader_warnings)
+}
+
+priv fn NamespaceSource.set_full_syntax(
+    mut f: NamespaceSource
+    move full_syntax: light_cljs.parser.SyntaxTree
+    move reader_warnings: Vec<light_cljs.compiler_reader.ReaderWarning>
+) {
     let has_dm = tree_has_defmacro(full_syntax, f.source)
     let form_spans: Vec<light_cljs.tokenizer.Span> = Vec.with_capacity(full_syntax.roots.len())
     for ri in 0..full_syntax.roots.len() {
@@ -4346,7 +4354,9 @@ priv fn precompile_macro_providers_at_t0(
     }
     let out_map: Map<u64, light_cljs.analyzer.PreCompiledMacroProvider> = Map.new()
     let pre_indices: Vec<u64> = []
-    let all_pre_ops: Vec<light_cljs.macro_host.MacroDeltaOp> = []
+    // A cached prefix can already have registered macros. The seeded
+    // snapshot replaces the host delta prefix, so preserve those operations.
+    let all_pre_ops = na.clone_delta_tail_since(0)
     let non_reg_ops: Vec<light_cljs.macro_host.MacroDeltaOp> = []
     na.macro_host.set_record_deltas(false)
     provide { light_cljs.source_provider.BackendResourceIo(backend) } {
@@ -6726,7 +6736,7 @@ priv fn sync_skip_names(
 ) {
     for i in from_idx..ordered.len() {
         let nm = ordered[i].name
-        if cache.has_candidates(nm) {
+        if cache.has_candidates(nm) && !cache.known_miss(nm) {
             let _ = skip_names.insert(nm.clone())
         }
     }
@@ -7085,6 +7095,8 @@ priv fn drain_one_cached_capture(
         move decl_view,
         move final_art_res
     )
+    cache.refresh_misses(mut skip_names, blocked_names)
+    cache.commit_independent(loader_rec)
     install_idx.extend(na.program)
     .None
 }
@@ -7368,6 +7380,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
     let max_eng: u64 = choose_engine_worker_cap(worker_n, ld.ordered.len())
     let skip_names: Set<str> = Set.new()
     sync_skip_names(cache, ld.ordered.view_of(), index, mut skip_names)
+    // Phase one has already ruled out this namespace, even if an
+    // installation failure (rather than a key mismatch) caused the miss.
+    let _ = skip_names.remove(ld.ordered[index].name)
     sync_blocked_reach(has_blockers, mut blocked, mut blocked_names, mut blocked_synced, mut ld.ordered)?
     sync_blocked_into_skip(blocked_names, mut skip_names)
     let skip_synced_len = ld.ordered.len()
@@ -7383,6 +7398,12 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 }
             }
         }
+    }
+    // A few dirty leaves do not need one engine per slot. Keep the full
+    // pool available for a changed provider or an unsettled first miss,
+    // either of which can still invalidate the entire declaration chain.
+    if !rem_needs_macros && rem_uncached > 1 && cache.known_miss(ld.ordered[index].name) {
+        max_eng = choose_engine_worker_cap(worker_n, rem_uncached)
     }
     // A candidate is not a hit. A changed declaration can invalidate the
     // entire remaining macro-dependent suffix, even with a full cache.
@@ -7628,16 +7649,58 @@ priv fn analyze_entry_with_backend_cached_parallel(
         return finish_cached_program(move ld, module_opt, move na, eager_end, is_single_eval, move counts, move output_cache, move obs, move leaf_stats)?
     }
     if max_eng > 0 {
-        na.flush_deferred_macro_hydration()
         maybe_preload_macro_bbps(mut na, ld.ordered.view_of(), build_cfg, cache_bbps_dir)
+        na.flush_deferred_macro_hydration()
     } else if rem_needs_macros {
         na.flush_deferred_macro_hydration()
+    }
+    // The graph must see the actual dependencies of dirty files, not
+    // coordinator-only placeholders from the header-only loader.
+    let dirty_headers: Vec<u64> = []
+    for i in index..ld.ordered.len() {
+        if ld.ordered[i].header_only && !skip_names.contains(ld.ordered[i].name) {
+            dirty_headers.push(i)
+        }
+    }
+    if !dirty_headers.is_empty() {
+        let parses = std.tasks.for_n_bounded(dirty_headers.len(), cfg.slots.count) { k =>
+            let f = ld.ordered[dirty_headers[k]]
+            try parse_file_syntax(f.path, f.source, light_cljs.source_provider.allows_reader_conditionals(f.path), f.warning_mode)
+        }
+        let k: u64 = 0
+        std.Vec.drain_with(move parses) { move parsed =>
+            let i = dirty_headers[k]
+            // Leave errors for the coordinator to report in source order.
+            if move parsed is .Ok((syn, warnings)) {
+                ld.ordered[i].set_full_syntax(move syn, move warnings)
+                parsed_trees.held -= parsed_trees.bytes[i]
+                parsed_trees.bytes[i] = ld.ordered[i].tree_bytes
+                parsed_trees.held += parsed_trees.bytes[i]
+            }
+            k += 1
+        }
+        if parsed_trees.held > parsed_trees.peak.bytes { parsed_trees.peak.bytes = parsed_trees.held }
     }
     let session = light_cljs.compilation_session.CompilationSession.with_bbps_engine(cfg.slots, max_eng)
     let session_caps = session.caps
     session_caps.macro_memory_limit = cfg.macro_memory_limit
     let pt = light_cljs.parallel_top_level.ParallelTopLevel.new(worker_n, 0)
     let file_descs: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = []
+    let delta_cache = IncrementalDeltaCache.new()
+    let has_defmacro = max_eng > 0 && any_file_has_defmacro(ld.ordered.view_of())
+    let pre_macro_pubs: Map<u64, light_cljs.analyzer.PreCompiledMacroProvider> = Map.new()
+    let base_bbps_bytes: Vec<u8> = []
+    if has_defmacro && !cfg.options.warning_mode && !cfg.trace_enabled {
+        let (pm, bb) = precompile_macro_providers_at_t0(ld.ordered.view_of(), index, skip_names, cfg, worker_n, res_backend, mut na, mut delta_cache, mut pt)
+        pre_macro_pubs = move pm
+        base_bbps_bytes = move bb
+    } else if has_defmacro {
+        base_bbps_bytes = match na.macro_host.ensure_base_bbps() {
+            .Ok(bytes) => move bytes
+            .Err(_) => []
+        }
+    }
+    let has_shared_base_bbps = !base_bbps_bytes.is_empty()
     sync_parallel_files_from(mut pt, mut ld.ordered, mut file_descs, index)
     for k in 0..index {
         pt.note_published(k, ld.ordered[k].name, false)
@@ -7681,25 +7744,28 @@ priv fn analyze_entry_with_backend_cached_parallel(
     let known_macros_init = false
     let tel = PoolTelemetry.zero()
     let t_pool_start = std.perf.now_ns()
-    let base_bbps_bytes: Vec<u8> = if max_eng > 0 && any_file_has_defmacro(ld.ordered.view_of()) {
-        match na.macro_host.ensure_base_bbps() {
-            .Ok(bytes) => move bytes
-            .Err(_) => []
+    if !pre_macro_pubs.is_empty() {
+        provide { light_cljs.source_provider.BackendResourceIo(res_backend) } {
+            if delta_cache.capture_chunked_snap_io(mut na, cfg.slots) is .Ok((esnap_opt, esnap_cursor)) {
+                let prev_eng = std.mem.replace(mut cached_eng, move esnap_opt)
+                prev_eng.release()
+                cached_eng_cursor = esnap_cursor
+                cached_eng_macro_ver = na.macro_version()
+                cached_eng_globals = na.globals_len()
+                cached_eng_epoch = pt.foreign_mutation_epoch
+                pt.admit_engine_workers(max_eng)
+            }
         }
-    } else {
-        []
     }
-    let has_shared_base_bbps = !base_bbps_bytes.is_empty()
     let shared_base_bbps = std.sync.Shared.new(move base_bbps_bytes)
 
     let shared_backend = std.sync.Shared.new(res_backend.clone_backend())
     let shared_live = session.live_share()
     let has_plain_workers = worker_n > max_eng
-    let eager_preboot = has_shared_base_bbps && ld.ordered.len() >= 16
+    let eager_preboot = has_shared_base_bbps && rem_uncached >= 16
     let drop_ch = std.sync.Channel.unbounded<DropPayload>()
     let drop_sink = drop_ch.sink()
     let drop_buf: Vec<DropPayload> = Vec.new_linear()
-    let delta_cache = IncrementalDeltaCache.new()
     scope {
         let drop_task = fork {
             loop {
@@ -7719,7 +7785,39 @@ priv fn analyze_entry_with_backend_cached_parallel(
 
         provide { light_cljs.source_provider.BackendResourceIo(res_backend) } {
             while true {
-                if index >= ld.ordered.len() {
+                // A potential hit needs a settled prefix. Drain one capture
+                // through the same engine submission path as the tail, then
+                // recheck: publishing it may have disproved the candidate.
+                let at_end = index >= ld.ordered.len()
+                let probe = !at_end && index > first_miss_idx && !blocked_names.contains(ld.ordered[index].name)
+                    && skip_names.contains(ld.ordered[index].name)
+                if probe && pending_caps_head < pending_caps.len() && !cfg.trace_enabled && !cfg.options.warning_mode
+                    && !na.has_pending_macro_relevant() && !na.uses_classify() && !has_blockers {
+                    let f = ld.ordered[index]
+                    if f.has_defmacro && f.compile_half.is_none() && f.reqs.is_empty() && is_independent_macro_source(f.source) {
+                        if cache.take_independent(index) is .Some(hit) {
+                            let (art, meta) = hit.split()
+                            let isrc = light_cljs.artifact_install.InstallSource {
+                                ns_name: f.name.clone()
+                                path: f.path.clone()
+                                text: f.source.clone()
+                                compile_half: .None
+                                entry: is_single_eval && index == eager_end
+                                options: cfg.options
+                            }
+                            if na.install_owned_cached_namespace_validated_with_macros(move art, isrc, index, mut install_idx, true) is .Ok(_) {
+                                cache.defer_independent(move meta)
+                                na.trace_mark_installed(index)
+                                known_macros_init = false
+                                pt.note_published(index, f.name, false)
+                                release_namespace_tree(mut ld.ordered, index, mut parsed_trees)
+                                index += 1
+                                continue
+                            }
+                        }
+                    }
+                }
+                if at_end || (probe && pending_caps_head < pending_caps.len()) {
                     if pending_caps_head >= pending_caps.len() { break }
                     let pidx = na.pending_head()
                     let tail_eng_ok = if cfg.trace_enabled { !na.has_pending_two_file_or_classify() } else { !na.has_pending_macro_relevant() }
@@ -7779,33 +7877,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 let has_macros = file_has_defmacro(ld.ordered[index])
                 let is_entry = is_single_eval && index == eager_end
 
-                // For indices after first_miss_idx, probe cache if candidates exist.
-                if !is_blocked && index > first_miss_idx && cache.has_candidates(cur_name) {
-                    // Drain to settle the prefix keys. Encoding and writing artifacts
-                    // can stay batched because lookup reads the original snapshot.
-                    while pending_caps_head < pending_caps.len() {
-                        let pidx = na.pending_head()
-                        if worker_n > 0 && (pidx >= deferred_submitted_up_to || !deferred_eng_pending.is_empty()) {
-                            let eng_ready = eng_ready_now(max_eng, cached_eng, cached_eng_macro_ver, cached_eng_epoch, pt.foreign_mutation_epoch, na.macro_version())
-                            cached_wave = submit_pending_deferred_batch(
-                                mut na, mut deferred_submitted_up_to, mut deferred_eng_pending, index, pt.foreign_mutation_epoch, du_eng_sink, du_mfree_sink, wake_state, eng_wake_sink, plain_wake_sink, session, mut deferred_in_flight,
-                                move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
-                                cached_eng, cached_eng_cursor, eng_ready,
-                                mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, blocked_pending, mut tel
-                            )
-                        }
-                        let derr = drain_one_cached_capture(
-                            mut pending_caps, mut pending_caps_head, mut na, mut ld, cfg, mut cache, mut loader_rec,
-                            mut install_idx, mut pt, mut file_descs, mut skip_names, mut skip_synced_len, has_blockers, mut blocked, mut blocked_names, mut blocked_synced, mut sites_synced,
-                            mut parsed_trees, mut deferred_in_flight, mut deferred_results, mut deferred_batches, done_ch, index, session,
-                            mut tel, mut known_macros_init, mut deferred_units_ns, drop_sink
-                        )
-                        if derr is .Some(e) {
-                            loop_err = .Some(move e)
-                            break
-                        }
-                    }
-                    if loop_err.is_some() { break }
+                if probe {
                     // After a miss, probe one namespace before reading another
                     // window. Otherwise an invalid suffix is decoded quadratically.
                     let peek_len = if previous_hit {
@@ -7960,6 +8032,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 }
 
                 // Lazily capture BBPS EngineSnapshot only when macros exist AND an Engine ns or deferred unit needs it.
+                if !is_blocked { let _ = skip_names.remove(cur_name) }
                 let macro_ver = na.macro_version()
                 let dr_cnt = na.data_reader_count()
                 if !known_macros_init || known_macros_ver != macro_ver {
@@ -8233,9 +8306,12 @@ priv fn analyze_entry_with_backend_cached_parallel(
                     accounting: .Some(light_cljs.artifact_capture.default_accounting())
                 }
 
+                let precompiled = pre_macro_pubs.contains(index)
                 if pending_caps_head < pending_caps.len() && (is_blocked || has_macros || (na.has_macros() && na.has_pending_macro_relevant())) {
-                    let pre_drain = if is_blocked || has_macros {
+                    let pre_drain = if is_blocked || (has_macros && !precompiled) {
                         true
+                    } else if precompiled {
+                        pending_intersects_transitive_deps(na, index, file_descs.view_of(), pt)
                     } else if cfg.trace_enabled && !na.has_pending_two_file_or_classify() {
                         false
                     } else {
@@ -8304,7 +8380,11 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 let ready_pub: Option<light_cljs.analyzer.NamespacePublication> = if is_blocked { .None } else { pt.take_ready(index, cur_name, na, na.macro_version(), 0, na.data_reader_count()) }
                 let mutated_foreign = false
                 let pub_units: u64 = 0
-                let lazy_refs: Vec<light_cljs.analyzer.LazySiteRef> = match ready_pub {
+                let lazy_refs: Vec<light_cljs.analyzer.LazySiteRef> = if pre_macro_pubs.remove(index) is .Some(pre_pub) {
+                    if pre_pub.has_deferred { pub_units = 1 }
+                    na.publish_precompiled_macro_top(move pre_pub)
+                    []
+                } else { match ready_pub {
                     .Some(pub_ns) => {
                         mutated_foreign = pub_ns.mutated_foreign_ns
                         pub_units = pub_ns.local_unit_count
@@ -8340,7 +8420,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                             }
                         }
                     }
-                }
+                } }
 
                 if is_blocked && na.pending_len() > pending_before_ns {
                     let _ = blocked_pending.insert(na.pending_len() - 1)

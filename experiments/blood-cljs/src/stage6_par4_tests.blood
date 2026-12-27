@@ -187,3 +187,42 @@ test "parallel compile_cache handles macros and corrupt object recovery" {
     }
     assert r is .Ok(_)
 }
+
+priv fn bundle_project(note: str, body: u64, helper: u64) -> Vec<(str, str)> {
+    [
+        ("par4/front.cljs", "(ns par4.front)\n(defn first-fn [x] x)\n"),
+        ("par4/decl.cljs", "(ns par4.decl)\n$note\n(defn unrelated [x] (+ x $body))\n(defn helper [x] (+ x $helper))\n(defn indirect [x] (helper x))\n(defprotocol Val (value [this]))\n(defrecord Box [x] Val (value [_] (indirect x)))\n"),
+        ("par4/mac.cljs", "(ns par4.mac)\n(defmacro twice [x] `(+ ~x ~x))\n"),
+        ("par4/other.cljs", "(ns par4.other (:require [par4.mac :refer [twice]]))\n(defn use-it [x] (twice x))\n"),
+        ("par4/main.cljs", "(ns par4.main (:require [par4.front] [par4.decl :as d] [par4.other :as o]))\n(o/use-it (d/value (d/->Box 3)))\n")
+    ]
+}
+
+test "bundle view excludes unrelated bodies but retains transitive method helpers" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Live } {
+            provide { std.tasks.PoolTasks } {
+                let .Ok(tmp) = try std.r#test.TempDir.with_prefix("par4-view-") else { assert false; return }
+                let dir = tmp.path()
+                let files = bundle_project("", 1, 2)
+                let (orig, cold) = compile_cached(files.view_of(), dir, 4, [])
+                assert cold.published == 5
+                let (_, warm) = compile_cached(files.view_of(), dir, 4, [])
+                let edit = bundle_project(";; before the protocol", 3, 2)
+                let (_, mixed) = compile_cached(edit.view_of(), dir, 4, [])
+                assert mixed.hits == 3 && mixed.published == 2
+                assert mixed.bytes_read <= warm.bytes_read
+                let change = bundle_project("", 3, 5)
+                let (js, changed) = compile_cached(change.view_of(), dir, 4, [])
+                assert changed.hits == 2 && changed.published == 3
+                assert js != orig
+                // All three generations are still present. The newest
+                // candidate misses on revert but the original must hit.
+                files[0].1.push(";; force a miss ahead of the revert\n")
+                let (again, reverted) = compile_cached(files.view_of(), dir, 4, [])
+                assert again == orig && reverted.hits == 3 && reverted.published == 2
+                tmp.close_quiet()
+            }
+        }
+    }
+}
