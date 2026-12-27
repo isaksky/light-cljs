@@ -365,6 +365,7 @@
         (fn [seed-x]
           (let [{:keys [n a m1 keys]} agg-cfg
                 ks (mapv keyword keys)
+                weights (into {} (map-indexed (fn [i k] [k (+ 3 (* 2 i))]) ks))
                 nk (count ks)
                 xs (into []
                          (comp (map (fn [i] (norm (+ (* i a) seed-x))))
@@ -376,12 +377,13 @@
                                   (range n))
                 updated (reduce-kv
                          (fn [m k vs]
-                           (-> m
-                               (assoc k (norm (+ (get freqs k 0) (reduce add 0 vs))))
-                               (update k (fn [v] (norm (+ v (count vs)))))))
+                           (let [w (get weights k 1)]
+                             (-> m
+                                 (assoc k (norm (* w (+ (get freqs k 0) (reduce add 0 vs)))))
+                                 (update k (fn [v] (norm (+ v (* w (count vs)))))))))
                          {}
                          grouped)]
-            (reduce-kv (fn [acc _ v] (add acc v)) 0 updated)))
+            (reduce-kv (fn [acc k v] (add acc (norm (* (get weights k 1) v)))) 0 updated)))
         mut-chain
         (fn [seed-x]
           (let [{:keys [n updates a k1 k2 keys]} mut-cfg

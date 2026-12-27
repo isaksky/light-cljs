@@ -335,14 +335,22 @@
               (let [{:keys [model files]} @st
                     path "src/workload/pipelines.cljs"
                     old-src (get files path)
-                    which (pick rng [:seq-cfg :xf-cfg :agg-cfg :mut-cfg])
-                    field (case which :seq-cfg :k1 :xf-cfg :k2 :agg-cfg :a :mut-cfg :k2)
-                    old-v (get-in pcfg [which field])
-                    new-v (let [v (between rng 5 97)] (if (= v old-v) (inc v) v))
-                    new-pcfg (assoc-in pcfg [which field] new-v)
-                    new-src (render-pipelines-src new-pcfg)
-                    new-model (assoc model :pipelines new-pcfg)
-                    new-exp (eval-inputs oracle-expected new-model inputs)]
+                    prev-exp (eval-inputs oracle-expected model inputs)
+                    try-mut (fn []
+                              (let [which (pick rng [:seq-cfg :xf-cfg :agg-cfg :mut-cfg])
+                                    field (case which :seq-cfg :k1 :xf-cfg :k2 :agg-cfg :a :mut-cfg :k2)
+                                    old-v (get-in pcfg [which field])
+                                    new-v (let [v (between rng 5 97)] (if (= v old-v) (inc v) v))
+                                    new-pcfg (assoc-in pcfg [which field] new-v)
+                                    new-model (assoc model :pipelines new-pcfg)
+                                    new-exp (eval-inputs oracle-expected new-model inputs)]
+                                {:which which :field field :old-v old-v :new-v new-v
+                                 :new-pcfg new-pcfg :new-model new-model :new-exp new-exp
+                                 :shifted? (not= new-exp prev-exp)}))
+                    cands (repeatedly 6 try-mut)
+                    {:keys [which field old-v new-v new-pcfg new-model new-exp]}
+                    (or (some #(when (:shifted? %) %) cands) (first cands))
+                    new-src (render-pipelines-src new-pcfg)]
                 (swap! st #(-> %
                                (assoc :model new-model)
                                (assoc-in [:files path] new-src)))
