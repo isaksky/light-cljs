@@ -87,7 +87,7 @@
     :render-macro-src   (fn [info] -> str)
     :common-ns          \"workload.common\""
   [{:keys [model files infos sites profile watch-steps watch-seed watch-errors?]}
-   {:keys [oracle-expected live-trees pretty fn-form defmethod-form protocol-form render-macro-src]}]
+   {:keys [oracle-expected live-trees pretty fn-form defmethod-form protocol-form render-macro-src render-pipelines-src]}]
   (when (and watch-steps (pos? watch-steps))
     (let [rng (java.util.Random. (long watch-seed))
           inputs [[42 1] [0 1]]
@@ -329,6 +329,29 @@
                    :undo {:kind :const-table :path path :old-str find-str :new-str repl-str
                           :ref ref :k k :old-v old-v}}))))
 
+          mutate-pipelines!
+          (fn []
+            (when-let [pcfg (:pipelines (:model @st))]
+              (let [{:keys [model files]} @st
+                    path "src/workload/pipelines.cljs"
+                    old-src (get files path)
+                    which (pick rng [:seq-cfg :xf-cfg :agg-cfg :mut-cfg])
+                    field (case which :seq-cfg :k1 :xf-cfg :k2 :agg-cfg :a :mut-cfg :k2)
+                    old-v (get-in pcfg [which field])
+                    new-v (let [v (between rng 5 97)] (if (= v old-v) (inc v) v))
+                    new-pcfg (assoc-in pcfg [which field] new-v)
+                    new-src (render-pipelines-src new-pcfg)
+                    new-model (assoc model :pipelines new-pcfg)
+                    new-exp (eval-inputs oracle-expected new-model inputs)]
+                (swap! st #(-> %
+                               (assoc :model new-model)
+                               (assoc-in [:files path] new-src)))
+                {:edits [{:op :write :path path :content new-src}]
+                 :paths #{path}
+                 :desc (str "Mutate large pipeline " (name which) "/" (name field) " (" old-v " -> " new-v ")")
+                 :expected new-exp
+                 :undo {:kind :pipelines :path path :old-src old-src :old-pcfg pcfg}})))
+
           apply-revert!
           (fn []
             (let [{:keys [history files model]} @st
@@ -418,6 +441,17 @@
                          :paths #{path}
                          :desc (str "Revert ^:const table in " path)
                          :expected new-exp}))
+                    :pipelines
+                    (let [new-model (assoc model :pipelines (:old-pcfg u))
+                          new-exp (eval-inputs oracle-expected new-model inputs)]
+                      (swap! st #(-> %
+                                     (assoc :model new-model)
+                                     (assoc-in [:files path] (:old-src u))
+                                     (assoc-in [:history hidx :undo] nil)))
+                      {:edits [{:op :write :path path :content (:old-src u)}]
+                       :paths #{path}
+                       :desc "Revert large pipeline in workload.pipelines"
+                       :expected new-exp})
                     nil)))))
 
           ;; Build tier schedule ensuring rich coverage across all active axes.
@@ -425,7 +459,8 @@
                       (seq live-macro-idxs) (conj :macro-salt :macro-salt)
                       (seq (:defmethods sites)) (conj :defmethod-value)
                       (seq (:protocols sites)) (conj :protocol-value)
-                      (seq live-const-idxs) (conj :const-table-value))
+                      (seq live-const-idxs) (conj :const-table-value)
+                      (some? (:pipelines model)) (conj :pipeline-value))
           error-slots (if (and watch-errors? (>= watch-steps 6))
                         (set (take 2 (range 4 (dec watch-steps) (max 5 (quot watch-steps 3)))))
                         #{})
@@ -482,6 +517,7 @@
                                               (mutate-protocol! (rint rng (count (:protocols @st))) i))
                             :const-table-value (when (seq live-const-idxs)
                                                  (mutate-const-table! (pick rng live-const-idxs)))
+                            :pipeline-value (mutate-pipelines!)
                             :revert (apply-revert!)
                             :multi-file-burst
                             (let [picked (loop [tries 0 used #{} chosen []]

@@ -905,7 +905,15 @@
       (is (some #(= :multi-file-burst (:tier %)) (:steps ws)))
       (is (some #(= :revert (:tier %)) (:steps ws)))
       (is (some #(= :new-helper (:tier %)) (:steps ws)))
-      (is (some :checksum-changed? (:steps ws)))))
+      (is (some #(= :pipeline-value (:tier %)) (:steps ws)))
+      (is (some :checksum-changed? (:steps ws))))
+    (testing "every profiled project includes large collection & transducer workload.pipelines"
+      (let [p (gen/project (assoc gen/defaults :seed 42 :lines 4000 :profile (prof/resolve-profile {:code "M0D0B0P0U0G0R0"})))
+            pf (first (filter #(= "src/workload/pipelines.cljs" (:path %)) (:files p)))]
+        (is (some? pf))
+        (is (some? (get-in p [:model :pipelines])))
+        (doseq [needle ["(->> (range " "(transduce" "(dedupe)" "(partition-all " "(frequencies " "(group-by " "(assoc-in [:buckets"]]
+          (is (str/includes? (:source pf) needle) needle)))))
   (testing "watch-chaos writes watch-stream.edn and watch-bench.bb with valid patch targets"
     (with-project
       (assoc gen/defaults :seed 42 :lines 4000 :profile (prof/resolve-profile {:preset "watch-chaos"})

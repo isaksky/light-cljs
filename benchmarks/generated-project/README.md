@@ -130,6 +130,17 @@ bb benchmarks/generated-project/generate.bb /tmp/w-custom --lines 50k --code M0-
 bb benchmarks/generated-project/generate.bb /tmp/w-overlay --lines 50k --preset spa-penpot --code M0U0
 ```
 
+`--code` / `--preset` projects also include a seeded `src/workload/pipelines.cljs`
+namespace executed on every iteration containing four large-collection throughput
+kernels (900–2,400 elements each): a `->>` sequence chain (`range` → `map` →
+`filter` → `mapcat` → `drop` → `take` → `partition-all` → `reduce`), a composed
+stateless+stateful `transduce` chain (`map`, `filter`, `keep`, `mapcat`,
+`dedupe`, `partition-all`, `take`), an `into` transducer + `frequencies` +
+`group-by` + `reduce-kv` map-update aggregation, and a persistent vector
+`assoc`/`nth` + map `update`/`assoc-in` chain. Worker `:transduce` weight is
+also kept active across all behavior levels (`B0`–`B3`), and `watch-stream.bb`
+includes a `:pipeline-value` mutation tier for live-editing these pipelines.
+
 ### The 7 Axes
 
 | Axis | Meaning | `0` | `1` (baseline) | `2` | `3` |

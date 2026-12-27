@@ -11,7 +11,7 @@
 (def modulus 1000003)
 (def common-ns "workload.common")
 (defn norm [x] (mod x modulus))
-(defn add [a b] (norm (+ a b)))
+(defn add ([a] a) ([a b] (norm (+ a b))))
 (def ^:dynamic *model* nil)
 
 ;; Record values. Fields and added keys live in one map, as in CLJS.
@@ -333,6 +333,82 @@
       :state-bump (norm (+ (add (e (:a n)) (e (:b n))) (:k n)))
       (throw (ex-info "Unknown model operation" {:node n})))))
 
+(defn run-pipelines [x {:keys [seq-cfg xf-cfg agg-cfg mut-cfg]}]
+  (let [seq-pipeline
+        (fn [seed-x]
+          (let [{:keys [n a m1 k1 d1 t1 p1]} seq-cfg]
+            (->> (range n)
+                 (map (fn [i] (norm (+ (* i a) seed-x))))
+                 (filter (fn [v] (not= (mod v m1) 0)))
+                 (mapcat (fn [v] [v (norm (+ v k1))]))
+                 (drop d1)
+                 (take t1)
+                 (partition-all p1)
+                 (map (fn [chunk] (reduce add 0 chunk)))
+                 (reduce add 0))))
+        xf-pipeline
+        (fn [seed-x]
+          (let [{:keys [n a m1 m2 k1 k2 k3 p1 t1]} xf-cfg]
+            (transduce
+             (comp (map (fn [i] (norm (+ (* i a) seed-x))))
+                   (filter (fn [v] (not= (mod v m1) 0)))
+                   (keep (fn [v] (when (not= (mod v m2) 0) (norm (+ (* v k1) k2)))))
+                   (mapcat (fn [v] [v (norm (+ v k3))]))
+                   (dedupe)
+                   (partition-all p1)
+                   (map (fn [chunk] (reduce add 0 chunk)))
+                   (take t1))
+             add
+             0
+             (range n))))
+        agg-pipeline
+        (fn [seed-x]
+          (let [{:keys [n a m1 keys]} agg-cfg
+                ks (mapv keyword keys)
+                nk (count ks)
+                xs (into []
+                         (comp (map (fn [i] (norm (+ (* i a) seed-x))))
+                               (filter (fn [v] (not= (mod v m1) 0)))
+                               (map (fn [v] (nth ks (mod v nk)))))
+                         (range n))
+                freqs (frequencies xs)
+                grouped (group-by (fn [i] (nth ks (mod (+ i seed-x) nk)))
+                                  (range n))
+                updated (reduce-kv
+                         (fn [m k vs]
+                           (-> m
+                               (assoc k (norm (+ (get freqs k 0) (reduce add 0 vs))))
+                               (update k (fn [v] (norm (+ v (count vs)))))))
+                         {}
+                         grouped)]
+            (reduce-kv (fn [acc _ v] (add acc v)) 0 updated)))
+        mut-chain
+        (fn [seed-x]
+          (let [{:keys [n updates a k1 k2 keys]} mut-cfg
+                ks (mapv keyword keys)
+                nk (count ks)
+                v0 (into [] (map (fn [i] (norm (+ (* i a) seed-x)))) (range n))
+                v1 (reduce (fn [v i]
+                             (let [idx (mod (+ (* i k1) seed-x) n)]
+                               (assoc v idx (norm (+ (nth v idx) i k2)))))
+                           v0
+                           (range updates))
+                m0 (reduce (fn [m i]
+                             (let [k (nth ks (mod i nk))]
+                               (-> m
+                                   (update k (fnil add 0) (nth v1 (mod i n)))
+                                   (assoc-in [:buckets k :last] (nth v1 (mod (inc i) n))))))
+                           {}
+                           (range updates))]
+            (add (reduce add 0 v1)
+                 (reduce (fn [acc k]
+                           (add acc (add (get m0 k 0) (get-in m0 [:buckets k :last] 0))))
+                         0
+                         ks))))]
+    (reduce (fn [v f] (norm (+ (* 31 v) (f v))))
+            x
+            [seq-pipeline xf-pipeline agg-pipeline mut-chain])))
+
 (defn run-worker [x {:keys [kernels]}]
   (reduce (fn [v k] (norm (+ (* 31 v) (call-fn k [v] {})))) x kernels))
 
@@ -343,7 +419,11 @@
                  (integer? iterations) (<= 1 iterations 1000000))
     (throw (ex-info "INPUT must be 0..1000002; ITERATIONS must be 1..1000000" {})))
   (binding [*model* model]
-    (reduce (fn [v iteration] (reduce run-worker (norm (+ v iteration)) (:workers model)))
+    (reduce (fn [v iteration]
+              (let [v1 (reduce run-worker (norm (+ v iteration)) (:workers model))]
+                (if-let [pcfg (:pipelines model)]
+                  (run-pipelines v1 pcfg)
+                  v1)))
             input (range iterations))))
 
 (defn main [args]

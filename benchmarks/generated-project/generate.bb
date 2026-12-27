@@ -434,7 +434,8 @@ object number string run main tag" #"\s+"))))
                            (proto-ops op) (* (:proto-call-mult proto))
                            (multi-ops op) (* (:op-mult multi))
                            (state-ops op) (* (:state-mult reload)))
-                       wi (long (Math/round w))]
+                       wi (long (Math/round w))
+                       wi (if (= op :transduce) (max 2 wi) wi)]
                    (when (pos? wi) [op wi req])))
         base (into {} (for [[k rows] tables] [k (vec (keep adjust rows))]))
         extra-int (vec
@@ -1777,6 +1778,114 @@ object number string run main tag" #"\s+"))))
   {:path "src/workload/boot.cljs" :role :support :ns "workload.boot"
    :source "(ns ^:dev/once workload.boot)\n\n(defonce boot-count (atom 0))\n(swap! boot-count inc)\n"})
 
+(defn render-pipelines-source [{:keys [seq-cfg xf-cfg agg-cfg mut-cfg]}]
+  (let [{sn :n sa :a sm1 :m1 sk1 :k1 sd1 :d1 st1 :t1 sp1 :p1} seq-cfg
+        {xn :n xa :a xm1 :m1 xm2 :m2 xk1 :k1 xk2 :k2 xk3 :k3 xp1 :p1 xt1 :t1} xf-cfg
+        {an :n aa :a am1 :m1 akeys :keys} agg-cfg
+        {mn :n mupd :updates ma :a mk1 :k1 mk2 :k2 mkeys :keys} mut-cfg
+        kw-vec (fn [ks] (str "[" (str/join " " (map #(str ":" %) ks)) "]"))]
+    (str
+     "(ns workload.pipelines\n"
+     "  (:require [workload.common :as c]))\n\n"
+     "(def ^:const agg-keys " (kw-vec akeys) ")\n\n"
+     "(def ^:const mut-keys " (kw-vec mkeys) ")\n\n"
+     "(defn seq-pipeline [seed-x]\n"
+     "  (->> (range " sn ")\n"
+     "       (map (fn [i] (c/norm (+ (* i " sa ") seed-x))))\n"
+     "       (filter (fn [v] (not= (mod v " sm1 ") 0)))\n"
+     "       (mapcat (fn [v] [v (c/norm (+ v " sk1 "))]))\n"
+     "       (drop " sd1 ")\n"
+     "       (take " st1 ")\n"
+     "       (partition-all " sp1 ")\n"
+     "       (map (fn [chunk] (reduce c/add 0 chunk)))\n"
+     "       (reduce c/add 0)))\n\n"
+     "(defn xf-pipeline [seed-x]\n"
+     "  (transduce\n"
+     "   (comp (map (fn [i] (c/norm (+ (* i " xa ") seed-x))))\n"
+     "         (filter (fn [v] (not= (mod v " xm1 ") 0)))\n"
+     "         (keep (fn [v] (when (not= (mod v " xm2 ") 0) (c/norm (+ (* v " xk1 ") " xk2 ")))))\n"
+     "         (mapcat (fn [v] [v (c/norm (+ v " xk3 "))]))\n"
+     "         (dedupe)\n"
+     "         (partition-all " xp1 ")\n"
+     "         (map (fn [chunk] (reduce c/add 0 chunk)))\n"
+     "         (take " xt1 "))\n"
+     "   c/add\n"
+     "   0\n"
+     "   (range " xn ")))\n\n"
+     "(defn agg-pipeline [seed-x]\n"
+     "  (let [nk (count agg-keys)\n"
+     "        xs (into []\n"
+     "                 (comp (map (fn [i] (c/norm (+ (* i " aa ") seed-x))))\n"
+     "                       (filter (fn [v] (not= (mod v " am1 ") 0)))\n"
+     "                       (map (fn [v] (nth agg-keys (mod v nk)))))\n"
+     "                 (range " an "))\n"
+     "        freqs (frequencies xs)\n"
+     "        grouped (group-by (fn [i] (nth agg-keys (mod (+ i seed-x) nk)))\n"
+     "                          (range " an "))\n"
+     "        updated (reduce-kv\n"
+     "                 (fn [m k vs]\n"
+     "                   (-> m\n"
+     "                       (assoc k (c/norm (+ (get freqs k 0) (reduce c/add 0 vs))))\n"
+     "                       (update k (fn [v] (c/norm (+ v (count vs)))))))\n"
+     "                 {}\n"
+     "                 grouped)]\n"
+     "    (reduce-kv (fn [acc _ v] (c/add acc v)) 0 updated)))\n\n"
+     "(defn mut-chain [seed-x]\n"
+     "  (let [nk (count mut-keys)\n"
+     "        v0 (into [] (map (fn [i] (c/norm (+ (* i " ma ") seed-x)))) (range " mn "))\n"
+     "        v1 (reduce (fn [v i]\n"
+     "                     (let [idx (mod (+ (* i " mk1 ") seed-x) " mn ")]\n"
+     "                       (assoc v idx (c/norm (+ (nth v idx) i " mk2 ")))))\n"
+     "                   v0\n"
+     "                   (range " mupd "))\n"
+     "        m0 (reduce (fn [m i]\n"
+     "                     (let [k (nth mut-keys (mod i nk))]\n"
+     "                       (-> m\n"
+     "                           (update k (fnil c/add 0) (nth v1 (mod i " mn ")))\n"
+     "                           (assoc-in [:buckets k :last] (nth v1 (mod (inc i) " mn "))))))\n"
+     "                   {}\n"
+     "                   (range " mupd "))]\n"
+     "    (c/add (reduce c/add 0 v1)\n"
+     "           (reduce (fn [acc k]\n"
+     "                     (c/add acc (c/add (get m0 k 0) (get-in m0 [:buckets k :last] 0))))\n"
+     "                   0\n"
+     "                   mut-keys))))\n\n"
+     "(defn run [x]\n"
+     "  (c/fold x [seq-pipeline xf-pipeline agg-pipeline mut-chain]))\n")))
+
+(defn pipelines-file! [S]
+  (let [rng (:rng S)
+        mk-keys (fn [prefix n] (vec (for [i (range n)] (str prefix i "-" (raw-word rng)))))
+        cfg {:seq-cfg {:n (between rng 1600 2400)
+                       :a (between rng 3 37)
+                       :m1 (between rng 3 9)
+                       :k1 (between rng 7 97)
+                       :d1 (between rng 5 25)
+                       :t1 (between rng 1400 2200)
+                       :p1 (between rng 5 11)}
+             :xf-cfg {:n (between rng 1600 2400)
+                      :a (between rng 5 41)
+                      :m1 (between rng 3 11)
+                      :m2 (between rng 5 13)
+                      :k1 (between rng 3 29)
+                      :k2 (between rng 11 97)
+                      :k3 (between rng 7 89)
+                      :p1 (between rng 4 9)
+                      :t1 (between rng 240 420)}
+             :agg-cfg {:n (between rng 900 1400)
+                       :a (between rng 3 31)
+                       :m1 (between rng 4 11)
+                       :keys (mk-keys "ag" 16)}
+             :mut-cfg {:n (between rng 900 1400)
+                       :updates (between rng 500 800)
+                       :a (between rng 5 37)
+                       :k1 (between rng 7 43)
+                       :k2 (between rng 11 97)
+                       :keys (mk-keys "mt" 16)}}]
+    (swap! (:W S) assoc :pipelines cfg)
+    {:path "src/workload/pipelines.cljs" :role :support :ns "workload.pipelines"
+     :source (render-pipelines-source cfg)}))
+
 (defn group-file [S gid worker-nss idle]
   (let [b (assoc (builder S (str "workload.g" gid) {}) :tag "G")
         aliases (map-indexed (fn [i ns] [ns (str "n" i)]) worker-nss)]
@@ -1791,12 +1900,16 @@ object number string run main tag" #"\s+"))))
   (let [p (:profile S)
         hooks? (boolean (and p (get-in p [:reload :hooks?])))
         dev-once? (boolean (and p (get-in p [:reload :dev-once?])))
+        pipes? (boolean p)
         b (assoc (builder S "workload.main" {}) :tag "E")
-        gs (map #(str "g" %) (range groups))]
+        gs (map #(str "g" %) (range groups))
+        runners (cond-> (mapv #(symbol % "run") gs)
+                  pipes? (conj 'pipes/run))]
     (emit! b (L 'ns 'workload.main
                 (apply list :require
                        (concat [[(symbol common-ns) :as 'c]]
                                (when dev-once? [['workload.boot :as 'boot]])
+                               (when pipes? [['workload.pipelines :as 'pipes]])
                                (map #(vector (symbol (str "workload." %)) :as (symbol %)) gs)))))
     (when hooks?
       (emit! b '(defonce reload-seq (atom 0)))
@@ -1805,7 +1918,7 @@ object number string run main tag" #"\s+"))))
     (emit! b (L 'defn 'run '[input iterations]
                 (L 'loop '[i 0 v input]
                    (L 'if '(< i iterations)
-                      (L 'recur '(inc i) (L 'c/pipeline '(c/norm (+ v i)) (mapv #(symbol % "run") gs)))
+                      (L 'recur '(inc i) (L 'c/pipeline '(c/norm (+ v i)) runners))
                       'v))))
     (emit! b '(defn main [& args]
                 (let [input (js/Number (or (first args) "1"))
@@ -1919,7 +2032,7 @@ object number string run main tag" #"\s+"))))
 (declare live-trees)
 
 (defn project [{:keys [seed lines namespace-lines profile watch-steps watch-seed watch-errors]}]
-  (let [S (cond-> {:rng (java.util.Random. seed) :W (atom (new-world)) :global (atom #{"g" "main" "common" "boot"})
+  (let [S (cond-> {:rng (java.util.Random. seed) :W (atom (new-world)) :global (atom #{"g" "main" "common" "boot" "pipelines"})
                    :infos (atom []) :markers (atom []) :marker-id (atom 0) :waste-trees (atom [])}
             profile (assoc :profile profile :tables (profile-tables profile))
             (and watch-steps (pos? watch-steps))
@@ -1927,7 +2040,9 @@ object number string run main tag" #"\s+"))))
         rng (:rng S)
         common (common-file S)
         macro-hub (when (and profile (get-in profile [:macro :hub?])) (macro-ns! S))
+        pipes (when profile (pipelines-file! S))
         init-files (cond-> [common]
+                     pipes (conj pipes)
                      macro-hub (into [(:file macro-hub) (assoc (:shim macro-hub) :role :shim)])
                      (and profile (get-in profile [:reload :dev-once?])) (conj (boot-file)))
         init-lines (reduce + (map #(code-lines (:source %)) (remove #(= :shim (:role %)) init-files)))
@@ -1959,7 +2074,8 @@ object number string run main tag" #"\s+"))))
                                    :watch-seed (or watch-seed seed) :watch-errors? (boolean watch-errors)}
                                   {:oracle-expected exp-fn :live-trees live-trees :pretty text
                                    :fn-form fn-form :defmethod-form defmethod-form
-                                   :protocol-form protocol-form :render-macro-src render-macro-source})))]
+                                   :protocol-form protocol-form :render-macro-src render-macro-source
+                                   :render-pipelines-src render-pipelines-source})))]
             (cond-> {:model model
                      :files files :markers @(:markers S) :waste-trees @(:waste-trees S)}
               reload-plan (assoc :reload-plan reload-plan)
