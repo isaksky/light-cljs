@@ -18,6 +18,16 @@
 (defrecord Rec [type m])
 (defn kount [x] (if (instance? Rec x) (count (:m x)) (count x)))
 
+(defn tree-digest [x]
+  (cond
+    (number? x) (norm x)
+    (keyword? x) (norm (count (name x)))
+    (string? x) (norm (count x))
+    (vector? x) (reduce (fn [h v] (norm (+ (* 31 h) (tree-digest v)))) (count x) x)
+    (map? x) (reduce (fn [h [k v]] (norm (+ (* 31 h) (tree-digest k) (tree-digest v))))
+                     (count x) (sort-by (comp name key) x))
+    :else 1))
+
 (declare ev test? call-fn)
 (defn lookup [env nm]
   (let [l (:l env)]
@@ -35,16 +45,23 @@
   (let [ref (loop [r ref] (if-let [t (get-in *model* [:aliases r])] (recur t) r))]
     (if (= common-ns (first ref))
       (builtin (second ref) args dyn)
-      (let [{:keys [arities macro]} (get-in *model* [:fns ref])
-            n (count args)
-            ar (or (first (filter #(and (not (:rest %)) (= n (count (:params %)))) arities))
-                   (first (filter #(and (:rest %) (>= n (count (:params %)))) arities))
-                   (throw (ex-info "No arity in model" {:fn ref :args n})))
-            fixed (:params ar)
-            l (cond-> (zipmap fixed args)
-                (:rest ar) (assoc (:rv ar) (vec (drop (count fixed) args))))
-            v (ev (:body ar) {:l l :d dyn})]
-        (if macro (norm (+ (get-in *model* [:macros macro :salt]) v)) v)))))
+      (let [{:keys [arities macro arity-family salt]} (get-in *model* [:fns ref])
+            n (count args)]
+        (if arity-family
+          (case n
+            1 (norm (+ (nth args 0) salt))
+            2 (norm (+ (* 3 (nth args 0)) (nth args 1) salt))
+            3 (norm (+ (* 5 (nth args 0)) (* 3 (nth args 1)) (nth args 2) salt))
+            (norm (+ (* 5 (nth args 0)) (* 3 (nth args 1)) (nth args 2) salt
+                     (reduce add 0 (drop 3 args)))))
+          (let [ar (or (first (filter #(and (not (:rest %)) (= n (count (:params %)))) arities))
+                       (first (filter #(and (:rest %) (>= n (count (:params %)))) arities))
+                       (throw (ex-info "No arity in model" {:fn ref :args n})))
+                fixed (:params ar)
+                l (cond-> (zipmap fixed args)
+                    (:rest ar) (assoc (:rv ar) (vec (drop (count fixed) args))))
+                v (ev (:body ar) {:l l :d dyn})]
+            (if macro (norm (+ (get-in *model* [:macros macro :salt]) v)) v)))))))
 
 (defn proto-impl [P recv]
   (let [impls (:impls *model*)
@@ -91,6 +108,15 @@
 
 (defn macro-of [n] (get-in *model* [:macros (:mac n)]))
 (defn sum [xs] (reduce add 0 xs))
+
+(defn eval-hiccup [node env]
+  (case (:h node)
+    :vec (mapv #(eval-hiccup % env) (:items node))
+    :map (into {} (map (fn [[k v]] [(keyword k) (eval-hiccup v env)]) (:entries node)))
+    :kw (keyword (:k node))
+    :str (:s node)
+    :bool (:v node)
+    :expr (ev (:e node) env)))
 
 (defn ev [n env]
   (let [e #(ev % env)]
@@ -261,6 +287,50 @@
       :partial (let [a (e (:a n))] (fn [dyn & args] (call-fn (:fn n) (cons a args) dyn)))
       :comp (let [f (e (:f n)) g (e (:g n))] (fn [dyn x] (f dyn (g dyn x))))
       :juxtsum (let [fs (mapv e (:fs n))] (fn [dyn x] (sum (map #(% dyn x) fs))))
+      ;; calibrated profile operations
+      :bitops (let [a (e (:a n)) b (e (:b n))]
+                (norm (bit-xor (bit-and (bit-or a b) (:mask n))
+                               (bit-shift-left (bit-and a 1023) (:shift n)))))
+      :map-pipe (let [m0 (into {} (map (fn [[k x]] [(keyword k) (e x)]) (:init n)))
+                      m1 (reduce (fn [m {:keys [kind k x cond]}]
+                                   (if (or (nil? cond) (test? cond env))
+                                     (case kind
+                                       :assoc (assoc m (keyword k) (e x))
+                                       :update (let [v (e x)] (update m (keyword k) #(add (or % 0) v)))
+                                       :dissoc (dissoc m (keyword k)))
+                                     m))
+                                 m0 (:ops n))]
+                  (or (get m1 (keyword (:read-k n))) (:d n)))
+      :assoc-in-trie (let [p1 (keyword (:p1 n)) p2 (keyword (:p2 n))
+                           m (reduce (fn [m [lk lx]] (assoc-in m [p1 p2 (keyword lk)] (e lx)))
+                                     {} (:leaves n))]
+                       (get-in m [p1 p2 (keyword (:read-k n))] 0))
+      :hiccup (tree-digest (eval-hiccup (:tree n) env))
+      :const-lookup (let [k (nth (:ks n) (mod (e (:i n)) (count (:ks n))))]
+                      (get (get-in *model* [:const-tables (:tbl n)]) k (:d n)))
+      :dyn-hashmap (let [m (into {} (map (fn [[k x]] [(keyword k) (e x)]) (:entries n)))]
+                     (get m (keyword (:read-k n)) 0))
+      :reify-call (let [cap-v (e (:cap-e n))
+                        arg-vs (mapv e (:args n))
+                        env1 (reduce (fn [ev [p v]] (bind ev p v))
+                                     (bind env (:cap-nm n) cap-v)
+                                     (map vector (:params n) arg-vs))]
+                    (ev (:body n) env1))
+      :cond-plus (let [salt (:salt (macro-of n))
+                       x (norm (e (:a n))) y (norm (e (:b n)))]
+                   (cond (even? x) (norm (+ x (* y (:k n)) salt))
+                         (pos? y) (norm (+ (* x 3) y salt))
+                         :else (norm (+ (e (:fallback n)) salt))))
+      :unroll-chain (let [salt (:salt (macro-of n))]
+                      (reduce (fn [v kk] (norm (+ (* v kk) salt))) (e (:x n)) (:ks n)))
+      :macro-tree (let [salt (:salt (macro-of n))
+                        rec (fn rec [d a b]
+                              (if (<= d 0)
+                                (norm (+ a b salt))
+                                (norm (+ (rec (dec d) a (norm (+ b 1)))
+                                         (rec (dec d) (norm (+ a 2)) b)))))]
+                    (rec (:depth n) (e (:a n)) (e (:b n))))
+      :state-bump (norm (+ (add (e (:a n)) (e (:b n))) (:k n)))
       (throw (ex-info "Unknown model operation" {:node n})))))
 
 (defn run-worker [x {:keys [kernels]}]

@@ -16,6 +16,7 @@
 (load-file (str (fs/path kit "compare.bb")))
 (load-file (str (fs/path kit "growth.bb")))
 (alias 'gen 'generated-project.generate)
+(alias 'prof 'generated-project.profiles)
 (alias 'oracle 'generated-project.oracle)
 (alias 'waste 'generated-project.check-waste)
 (alias 'compare 'generated-project.compare)
@@ -742,6 +743,140 @@
 
 ;;; End of the re-frame shape's tests.
 ;;; ---------------------------------------------------------------------------
+
+;;; ---------------------------------------------------------------------------
+;;; Colorado hunt-code workload profiles (--code / --preset / reload-plan.edn).
+
+(deftest hunt-code-parsing-and-presets
+  (testing "full, hyphenated, lowercase, and partial hunt codes"
+    (is (= {:M 2 :D 3 :B 0 :P 3 :U 0 :G 2 :R 3}
+           (prof/parse-code "M2D3B0P3U0G2R3")))
+    (is (= {:M 2 :D 3 :B 0 :P 3 :U 0 :G 2 :R 3}
+           (prof/parse-code "m2-d3-b0-p3-u0-g2-r3")))
+    (is (= "M0D1B1P3U0G1R1"
+           (prof/format-code (prof/parse-code "M0P3U0"))))
+    (is (nil? (prof/resolve-profile {}))))
+  (testing "all 14 named presets resolve cleanly and support --code overlays"
+    (is (= 14 (count prof/presets)))
+    (doseq [[nm {:keys [code]}] prof/presets]
+      (let [p (prof/resolve-profile {:preset nm})]
+        (is (= code (:code p)) nm)
+        (is (= nm (:preset p)) nm)))
+    (let [overlaid (prof/resolve-profile {:preset "spa-penpot" :code "M0U0R0"})]
+      (is (= "M0D2B2P2U0G2R0" (:code overlaid)))
+      (is (= "spa-penpot" (:preset overlaid)))))
+  (testing "CLI option parsing and rejection of invalid codes/presets"
+    (let [o (gen/parse-options ["out" "--preset" "dsl-malli" "--code" "P0"])]
+      (is (= "M2D3B2P0U3G2R1" (get-in o [:profile :code]))))
+    (is (:list-codes (gen/parse-options ["--list-codes"])))
+    (is (str/includes? (prof/codes-help) "M<0-3>D<0-3>B<0-3>P<0-3>U<0-3>G<0-3>R<0-3>"))
+    (doseq [bad ["" "M" "M4" "X1" "M1M2" "M1-D1-M0" "1234"]]
+      (is (thrown? Exception (prof/parse-code bad)) (pr-str bad)))
+    (doseq [args [["out" "--code"] ["out" "--preset"] ["out" "--preset" "does-not-exist"]
+                  ["out" "--code" "Z9"] ["out" "--shape" "re-frame" "--code" "M0"]]]
+      (is (thrown? Exception (gen/parse-options args)) (pr-str args)))))
+
+(deftest profile-axis-invariants
+  (let [gen-p (fn [extra]
+                (gen/project (merge gen/defaults {:seed 42 :lines 6000}
+                                    {:profile (prof/resolve-profile extra)})))
+        worker-src (fn [p] (str/join "\n" (map :source (filter #(= :worker (:role %)) (:files p)))))
+        all-src (fn [p] (str/join "\n" (map :source (:files p))))]
+    (testing "M0 macro-hater has zero macro namespaces and zero macro calls; M3 macro-maxxer has a macro hub"
+      (let [m0 (gen-p {:code "M0"})
+            m3 (gen-p {:code "M3"})]
+        (is (empty? (filter #(= :macro (:role %)) (:files m0))))
+        (is (empty? (filter #(= :macro (:category %)) (:markers m0))))
+        (is (>= (count (filter #(= :macro (:role %)) (:files m3))) 3))
+        (is (str/includes? (all-src m3) "(if (<= depth 0)"))
+        (is (str/includes? (all-src m3) "(reduce workload.common/add 0 more#)"))))
+    (testing "P0 protocol-hater emits zero protocols/records/deftypes/reify; P3 proto-maxxer emits all of them"
+      (let [p0 (gen-p {:code "P0"})
+            p3 (gen-p {:code "P3"})
+            s0 (all-src p0)
+            s3 (worker-src p3)]
+        (doseq [form ["(defprotocol " "(defrecord " "(deftype " "(reify " "(extend-protocol " "(extend-type "]]
+          (is (not (str/includes? s0 form)) (str "P0 must not emit " form)))
+        (doseq [form ["(defprotocol " "(defrecord " "(deftype " "(reify " "(extend-protocol "]]
+          (is (str/includes? s3 form) (str "P3 must emit " form)))))
+    (testing "U0 defmethod-hater emits zero defmulti/defmethod; U3 defmethod-maxxer builds hub dispatch-visit"
+      (let [u0 (gen-p {:code "U0"})
+            u3 (gen-p {:code "U3"})
+            s0 (all-src u0)
+            s3 (all-src u3)]
+        (is (not (str/includes? s0 "(defmulti ")))
+        (is (not (str/includes? s0 "(defmethod ")))
+        (is (str/includes? s3 "(defmulti dispatch-visit"))
+        (is (>= (count (re-seq #"\(defmethod [a-z-]+/dispatch-visit " s3)) 10))))
+    (testing "D0 data-vegan vs D3 data-maxxer (giant const tables, dynamic hash-maps, Hiccup trees)"
+      (let [d0 (gen-p {:code "D0"})
+            d3 (gen-p {:code "D3"})
+            s0 (worker-src d0)
+            s3 (worker-src d3)]
+        (is (not (str/includes? s0 "(def ^:const ")))
+        (is (str/includes? s3 "(def ^:const "))
+        (is (str/includes? s3 ":tk159-"))
+        (is (str/includes? (all-src d3) "defn tree-digest"))))
+    (testing "B0 compute-maxxer vs B3 biz-maxxer op mix"
+      (let [b0 (gen-p {:code "B0"})
+            b3 (gen-p {:code "B3"})
+            ops0 (gen/op-counts (gen/live-trees (:model b0)))
+            ops3 (gen/op-counts (gen/live-trees (:model b3)))]
+        (is (pos? (get ops0 :bitops 0)))
+        (is (zero? (get ops3 :bitops 0)))
+        (is (> (get ops3 :map-pipe 0) (get ops0 :map-pipe 0)))
+        (is (pos? (get ops3 :assoc-in-trie 0)))))
+    (testing "R0 static batch vs R3 reload-storm (boot hooks, defonce, reload-plan)"
+      (let [r0 (gen-p {:code "R0"})
+            r3 (gen-p {:code "R3"})
+            s3 (all-src r3)]
+        (is (nil? (:reload-plan r0)))
+        (is (not (some #(= "src/workload/boot.cljs" (:path %)) (:files r0))))
+        (is (some #(= "src/workload/boot.cljs" (:path %)) (:files r3)))
+        (is (str/includes? s3 "defonce"))
+        (is (str/includes? s3 "^:dev/before-load"))
+        (is (str/includes? s3 "^:dev/after-load"))
+        (is (= 20 (count (get-in r3 [:reload-plan :steps]))))))))
+
+(deftest presets-are-deterministic-readable-and-in-range
+  (doseq [preset ["calibrated" "macro-hater" "macro-maxxer" "data-vegan" "data-maxxer"
+                  "compute-maxxer" "biz-maxxer" "proto-maxxer" "defmethod-maxxer"
+                  "spa-penpot" "spa-reframe" "dsl-malli" "engine-datascript" "reload-storm"]]
+    (testing preset
+      (let [opts (assoc gen/defaults :seed 42 :lines 4000 :profile (prof/resolve-profile {:preset preset}))
+            p1 (gen/project opts)
+            p2 (gen/project opts)
+            v1 (oracle/expected (:model p1) 42 3)]
+        (is (= (:model p1) (:model p2)))
+        (is (= (map :source (:files p1)) (map :source (:files p2))))
+        (is (< -1 v1 gen/modulus))
+        (doseq [{:keys [path source]} (:files p1)]
+          (is (pos? (count (read-all source))) (str preset " " path)))))))
+
+(deftest profile-standalone-disk-artifacts
+  (testing "reload-storm writes reload-plan.edn, reload-bench.bb, and valid edit targets"
+    (with-project
+      (assoc gen/defaults :seed 42 :lines 5000 :profile (prof/resolve-profile {:preset "reload-storm"}))
+      (fn [dir manifest]
+        (is (= "M2D1B2P1U1G2R3" (get-in manifest [:profile :code])))
+        (is (= "reload-storm" (get-in manifest [:profile :preset])))
+        (is (fs/exists? (fs/path dir "reload-plan.edn")))
+        (is (fs/exists? (fs/path dir "reload-bench.bb")))
+        (let [plan (edn/read-string (slurp (fs/file dir "reload-plan.edn")))]
+          (is (= 20 (count (:steps plan))))
+          (doseq [{:keys [edits]} (:steps plan)
+                  {:keys [path]} edits]
+            (is (fs/exists? (fs/path dir path)) (str "missing reload target " path))))
+        (is (re-matches #"\d+\n" (:out (command dir "bb" "oracle.bb" "42" "3")))))))
+  (testing "macro-hater omits macros/ directory and still runs oracle cleanly"
+    (with-project
+      (assoc gen/defaults :seed 42 :lines 4000 :profile (prof/resolve-profile {:preset "macro-hater"}))
+      (fn [dir manifest]
+        (is (= "M0D1B2P0U0G1R1" (get-in manifest [:profile :code])))
+        (is (not (fs/exists? (fs/path dir "macros"))))
+        (let [light (edn/read-string (slurp (fs/file dir "light-cljs.edn")))]
+          (is (= ["src"] (:source-paths light))))
+        (is (re-matches #"\d+\n" (:out (command dir "bb" "oracle.bb" "42" "3"))))))))
 
 (let [{:keys [fail error]} (run-tests 'generated-project.test)]
   (System/exit (if (zero? (+ fail error)) 0 1)))

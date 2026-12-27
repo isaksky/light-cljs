@@ -4590,6 +4590,7 @@ priv fn pack_parallel_terse(
     move merged_rt: light_cljs.runtime_slice.RuntimeRoots
     embedding: light_cljs.runtime_slice.RuntimeEmbedding
     pool: light_cljs.runtime_slice.ConstantPool
+    k_cap: u64
     has_prt: bool
     move prt_kept: Vec<bool>
     move prt_bindings: Vec<str>
@@ -4599,8 +4600,8 @@ priv fn pack_parallel_terse(
     count_lkeys: bool
     slots: light_cljs.scheduler.Slots
 ) -> (EmittedCode, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>) needs { std.tasks.Tasks } {
-    let canon_k: Vec<str> = Vec.with_capacity(pool.entries)
-    for i in 0..pool.entries {
+    let canon_k: Vec<str> = Vec.with_capacity(k_cap)
+    for i in 0..k_cap {
         let kb = std.bytes.Bytes.with_capacity(12)
         kb.push_byte('k')
         kb.push_u64(i)
@@ -4773,6 +4774,7 @@ pub fn emit_application_parallel_with_slots(
     }
     let meta = merge_parallel_slice_meta(mut outs, module)
     let mc = merge_parallel_constants(prog, manifest, app, mut outs, mut merged_rt, slice, mapped, slots)
+    let k_cap = mc.canon_lazy.len()
     let pool = make_constant_pool(mc)
     let embed = if slice { !merged_rt.is_empty() } else { !prog.namespace_entries.is_empty() || meta.needs_runtime }
     let hdr = build_parallel_header(
@@ -4883,7 +4885,7 @@ pub fn emit_application_parallel_with_slots(
         return pack_parallel_terse(
             tr, manifest, mut outs, mut s_texts, mut remaps,
             move hdr.header_s, move hdr.header_marks, move merged_rt,
-            hdr.embedding, pool, hdr.has_prt, move hdr.prt_kept, move hdr.prt_bindings,
+            hdr.embedding, pool, k_cap, hdr.has_prt, move hdr.prt_kept, move hdr.prt_bindings,
             exp_prefix, module, mapped, count_lkeys, slots
         )
     }

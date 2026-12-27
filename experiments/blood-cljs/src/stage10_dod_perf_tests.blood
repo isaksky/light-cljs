@@ -247,3 +247,76 @@ test "stage10 apply_pieces_with_slots >64 KiB boundary split matches j=1" {
         assert js1 == js4
     }
 }
+
+test "stage10 parallel terse keeps canon_k covering inlined lazy literals" {
+    let b = std.bytes.Bytes.with_capacity(32000)
+    b.push_str("(def big-tbl {\n")
+    for i in 0..160 {
+        b.push_str("  :k")
+        b.push_u64(i)
+        b.push_str(" {:v ")
+        b.push_u64(i * 17 + 3)
+        b.push_str(" :tags [:t")
+        b.push_u64(i % 7)
+        b.push_str(" :g")
+        b.push_u64(i % 5)
+        b.push_str("] :xs [")
+        b.push_u64(i)
+        b.push_str(" ")
+        b.push_u64(i + 1)
+        b.push_str(" ")
+        b.push_u64(i + 2)
+        b.push_str(" ")
+        b.push_u64(i + 3)
+        b.push_str("]}\n")
+    }
+    b.push_str("})\n")
+    for i in 0..40 {
+        b.push_str("(defn use")
+        b.push_u64(i)
+        b.push_str(" [x] (+ x (get-in big-tbl [:k")
+        b.push_u64(i)
+        b.push_str(" :v] 0) (count [:tail-kw-")
+        b.push_u64(i)
+        b.push_str(" :extra-")
+        b.push_u64(i)
+        b.push_str("])))\n")
+    }
+    b.push_str("(def result (+ (use0 1) (use20 2) (use39 3)))\nresult\n")
+    let src = std.bytes.Bytes.into_str(move b) ?? ""
+    let tree = light_cljs.parser.parse(src)?
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let s4 = light_cljs.scheduler.Slots { count: 4 }
+
+    provide { std.tasks.PoolTasks } {
+        let p = light_cljs.application.prepare_owned_application_with_slots(
+            light_cljs.analyzer.analyze(src, tree)?,
+            light_cljs.application.ApplicationOptions.new(.Advanced),
+            ctx,
+            s4
+        )
+        let opts = light_cljs.emitter.EmitOptions {
+            module: false
+            mapped: false
+            count_lkeys: false
+            force: true
+        }
+        let (ec_ref, rt_ref, _) = light_cljs.emitter.emit_application_parallel_with_slots(
+            p.program, ctx.manifest, ctx.tr, p.app, opts, s4
+        )
+        let (ec_fast, rt_fast, _) = light_cljs.emitter.emit_application_fast_with_slots(
+            p.program, ctx.manifest, ctx.tr, p.app, opts, s4
+        )
+        let js_ref = emitted_to_str(ec_ref)
+        let js_fast = emitted_to_str(ec_fast)
+        assert js_ref == js_fast
+        assert rt_ref.constants.entries == rt_fast.constants.entries
+        assert rt_fast.constants.lazy > 0
+        // Every slice-local constant reference (k<slice>_<n>) must have been
+        // canonicalized even for IDs >= pool.entries after inline_lazy_literals.
+        assert !js_fast.contains("k0_")
+        assert !js_fast.contains("k1_")
+        assert !js_fast.contains("k2_")
+        assert !js_fast.contains("k3_")
+    }
+}
