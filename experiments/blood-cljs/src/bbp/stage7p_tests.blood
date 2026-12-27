@@ -53,7 +53,7 @@ test "stage7p analyzer expands user defmacro into advanced JS" {
     let ctx = light_cljs.application.PrepareContext.embedded()
     let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
     let js = prepared.emit_js_ctx(ctx)
-    let wrapped = "(() => { const v = $js; return JSON.stringify(v); })();"
+    let wrapped = "(() => { const v = $js; const [n, inner] = [...v]; return JSON.stringify([n, [...inner].map(String)]); })();"
     let (h, res) = bbp.vm.eval_core.eval_js(wrapped, 100000000)
     assert res.status == .Returned
     let s = h.str_as_utf8(res.value)

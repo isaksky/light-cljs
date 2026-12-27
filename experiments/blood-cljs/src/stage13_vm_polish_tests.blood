@@ -380,3 +380,139 @@ test "stage13 BBP VM JSON.stringify, Array.join, String.concat preserve lone UTF
     let res = eval_js_str(mut vm, "(() => { const s = 'a' + '\\uDC00' + 'b'; const c = 'a'.concat('\\uD83D', 'b'); const j = ['a', '\\uDC00', 'b'].join(''); const e = 'a' + ['🚀']; return JSON.stringify([s.charCodeAt(1), c.charCodeAt(1), j.charCodeAt(1), s, '\\uD83D', '🚀', e]); })()")
     assert res == "[56320,55357,56320,\"a\\udc00b\",\"\\ud83d\",\"🚀\",\"a🚀\"]"
 }
+
+test "stage13 batch6 JSON.stringify and JSON.parse full ES semantics" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let js = """
+        (() => {
+            const omit = JSON.stringify({ omit: Symbol("x"), u: undefined, f: () => 1, keep: 12 });
+            const arrOmit = JSON.stringify([1, undefined, Symbol("y"), () => 2, 3]);
+            let bigErr = "";
+            try { JSON.stringify({ b: 1n }); } catch (e) { bigErr = e.name; }
+            const cyc = {};
+            cyc.self = cyc;
+            let cycErr = "";
+            try { JSON.stringify(cyc); } catch (e) { cycErr = e.name; }
+            const cycArr = [];
+            cycArr.push(cycArr);
+            let cycArrErr = "";
+            try { JSON.stringify(cycArr); } catch (e) { cycArrErr = e.name; }
+            const dateOk = JSON.stringify(new Date(0));
+            const dateBad = JSON.stringify(new Date(NaN));
+            const boxed = JSON.stringify([new Number(7), new String("hi"), new Boolean(false)]);
+            const customTJ = JSON.stringify({ x: 1, toJSON(k) { return "tj:" + k; } });
+            const nestedTJ = JSON.stringify({ a: { toJSON(k) { return k + "!"; } } });
+            const getterObj = { a: 1 };
+            Object.defineProperty(getterObj, "g", { enumerable: true, get() { return this.a + 10; } });
+            const withGetter = JSON.stringify(getterObj);
+            const repFn = JSON.stringify({ a: 1, b: 2, c: 3 }, (k, v) => k === "b" ? undefined : (typeof v === "number" ? v * 10 : v));
+            const repArr = JSON.stringify({ a: 1, b: 2, c: 3 }, ["c", "a", "c"]);
+            const spNum = JSON.stringify({ a: 1 }, null, 2);
+            const spStr = JSON.stringify([1], null, "..");
+            const revived = JSON.stringify(JSON.parse('{"a":1,"b":2,"c":[1,2,3]}', (k, v) => k === "b" ? undefined : (typeof v === "number" ? v + 1 : v)));
+            const badNums = ["+1", "01", ".5", "1."].map((s) => {
+                try { JSON.parse(s); return "ok"; } catch (e) { return e.name; }
+            });
+            return JSON.stringify([omit, arrOmit, bigErr, cycErr, cycArrErr, dateOk, dateBad, boxed, customTJ, nestedTJ, withGetter, repFn, repArr, spNum, spStr, revived, badNums]);
+        })()
+        """
+    let res = eval_js_str(mut vm, js)
+    let want = "[\"{\\\"keep\\\":12}\",\"[1,null,null,null,3]\",\"TypeError\",\"TypeError\",\"TypeError\",\"\\\"1970-01-01T00:00:00.000Z\\\"\",\"null\",\"[7,\\\"hi\\\",false]\",\"\\\"tj:\\\"\",\"{\\\"a\\\":\\\"a!\\\"}\",\"{\\\"a\\\":1,\\\"g\\\":11}\",\"{\\\"a\\\":10,\\\"c\\\":30}\",\"{\\\"c\\\":3,\\\"a\\\":1}\",\"{\\n  \\\"a\\\": 1\\n}\",\"[\\n..1\\n]\",\"{\\\"a\\\":2,\\\"c\\\":[2,3,4]}\",[\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\"]]"
+    if res != want {
+        dbg(res)
+        dbg(want)
+        assert false
+    }
+}
+
+test "stage13 batch6 string exotic indices, length, descriptors, Array.from, and spread" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let js = """
+        (() => {
+            const bs = new String("cat");
+            const keys = [Object.keys("abc"), Object.keys(bs)];
+            const names = [Object.getOwnPropertyNames("abc"), Object.getOwnPropertyNames(bs)];
+            const vals = [Object.values("ab"), Object.values(bs)];
+            const ents = Object.entries("ab");
+            const d0 = Object.getOwnPropertyDescriptor("abc", "1");
+            const dL = Object.getOwnPropertyDescriptor("abc", "length");
+            const has = [bs.hasOwnProperty("1"), bs.hasOwnProperty("length"), bs.hasOwnProperty("3"), Object.hasOwn("abc", "0"), Object.hasOwn("abc", "length"), Object.hasOwn("abc", "3")];
+            const pEnum = ["abc".propertyIsEnumerable("1"), "abc".propertyIsEnumerable("length"), bs.propertyIsEnumerable("0"), bs.propertyIsEnumerable("length")];
+            const af = [Array.from("abc"), Array.from(bs), Array.from("a🚀b"), Array.from(new String("ab"), (c, i) => c + i)];
+            const forIn = [];
+            for (const k in bs) forIn.push(k);
+            const spreadArr = [...bs];
+            const spreadObj = { ..."ab" };
+            const ownKeys = Reflect.ownKeys("ab");
+            return JSON.stringify([keys, names, vals, ents, d0, dL, has, pEnum, af, forIn, spreadArr, spreadObj, ownKeys]);
+        })()
+        """
+    let res = eval_js_str(mut vm, js)
+    let want = "[[[\"0\",\"1\",\"2\"],[\"0\",\"1\",\"2\"]],[[\"0\",\"1\",\"2\",\"length\"],[\"0\",\"1\",\"2\",\"length\"]],[[\"a\",\"b\"],[\"c\",\"a\",\"t\"]],[[\"0\",\"a\"],[\"1\",\"b\"]],{\"value\":\"b\",\"writable\":false,\"enumerable\":true,\"configurable\":false},{\"value\":3,\"writable\":false,\"enumerable\":false,\"configurable\":false},[true,true,false,true,true,false],[true,false,true,false],[[\"a\",\"b\",\"c\"],[\"c\",\"a\",\"t\"],[\"a\",\"🚀\",\"b\"],[\"a0\",\"b1\"]],[\"0\",\"1\",\"2\"],[\"c\",\"a\",\"t\"],{\"0\":\"a\",\"1\":\"b\"},[\"0\",\"1\",\"length\"]]"
+    if res != want {
+        dbg(res)
+        dbg(want)
+        assert false
+    }
+}
+
+test "stage13 batch6 delete nullish, Number coercion/radix, toPrecision/toExponential, and all 35 Math methods" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let js = """
+        (() => {
+            let delUndef = "";
+            try { delete undefined.x; delUndef = "proceed"; } catch (e) { delUndef = e.name; }
+            let delNull = "";
+            try { delete null.x; delNull = "proceed"; } catch (e) { delNull = e.name; }
+            let refDel = "";
+            try { Reflect.deleteProperty(null, "x"); refDel = "proceed"; } catch (e) { refDel = e.name; }
+            const nums = [
+                Number({ valueOf() { return 13; } }),
+                Number({ [Symbol.toPrimitive]() { return 7; } }),
+                +{ valueOf() { return 13; } },
+                Number("0x20"),
+                Number("0X10"),
+                Number("0b111"),
+                Number("0o10"),
+                Number.isNaN(Number("-0x20")),
+                Number.isNaN(Number("0b2")),
+                Number.isNaN(Number("0o8"))
+            ];
+            const fmts = [
+                (1.2).toPrecision(3),
+                (1.2).toExponential(3),
+                (1.2).toPrecision(),
+                (1.2).toExponential(),
+                (NaN).toPrecision(2),
+                (Infinity).toExponential(2)
+            ];
+            let precErr = "";
+            try { (1.2).toPrecision(0); } catch (e) { precErr = e.name; }
+            let expErr = "";
+            try { (1.2).toExponential(101); } catch (e) { expErr = e.name; }
+            const mathNames = [
+                "abs","acos","acosh","asin","asinh","atan","atan2","atanh","cbrt","ceil",
+                "clz32","cos","cosh","exp","expm1","floor","f16round","fround","hypot","imul",
+                "log","log10","log1p","log2","max","min","pow","random","round","sign",
+                "sin","sinh","sqrt","tan","tanh","trunc"
+            ];
+            const allFns = mathNames.every((k) => typeof Math[k] === "function");
+            const mathVals = [
+                Math.cos(0), Math.sin(0), Math.log(1), Math.log10(100), Math.log1p(0),
+                Math.exp(0), Math.expm1(0), Math.atan2(1, 1) > 0.78 && Math.atan2(1, 1) < 0.79,
+                Math.hypot(3, 4), Math.hypot(3, 4, 12), Math.hypot(), Math.hypot(Infinity, NaN) === Infinity,
+                Math.cbrt(27), Math.acos(1), Math.asin(0), Math.atan(0),
+                Math.sinh(0), Math.cosh(1) > 1.54 && Math.cosh(1) < 1.55, Math.tanh(0),
+                Math.asinh(0), Math.acosh(1), Math.atanh(0)
+            ];
+            return JSON.stringify([delUndef, delNull, refDel, nums, fmts, precErr, expErr, allFns, mathVals]);
+        })()
+        """
+    let res = eval_js_str(mut vm, js)
+    let want = "[\"TypeError\",\"TypeError\",\"TypeError\",[13,7,13,32,16,7,8,true,true,true],[\"1.20\",\"1.200e+0\",\"1.2\",\"1.2e+0\",\"NaN\",\"Infinity\"],\"RangeError\",\"RangeError\",true,[1,0,0,2,0,1,0,true,5,13,0,true,3,0,0,0,0,true,0,0,0,0]]"
+    if res != want {
+        dbg(res)
+        dbg(want)
+        assert false
+    }
+}

@@ -3389,8 +3389,8 @@ priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.F
 
 pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v29", rt_src, "bridge-v29")
-    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v29", key))
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v30", rt_src, "bridge-v30")
+    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v30", key))
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             if !bytes.is_empty() {
@@ -3416,8 +3416,8 @@ pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs {
 
 pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v29", rt_src, "bridge-v29")
-    if bbp.vm.runtime_cache.load_cached_image("mh-v29", key) is .Some(bytes) {
+    let key = bbp.vm.runtime_cache.cache_key_hex("mh-v30", rt_src, "bridge-v30")
+    if bbp.vm.runtime_cache.load_cached_image("mh-v30", key) is .Some(bytes) {
         if MacroHost.from_bbps_bytes(bytes) is .Ok(mh) {
             return .Ok(move mh)
         }
@@ -3426,7 +3426,7 @@ pub fn MacroHost.boot_cached() -> Result<MacroHost, str> needs { std.sys.Env, st
     let ctrl = bbp.vm.snapshot.SnapControl.default()
     if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
         let img = bbp.vm.service_image.encode(snap)
-        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v29", key, img)
+        let _ = bbp.vm.runtime_cache.save_cached_image("mh-v30", key, img)
     }
     .Ok(finalize_macro_host(move vm))
 }

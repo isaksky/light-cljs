@@ -252,8 +252,8 @@ pub fn ReplSession.new_cached_in(
     roots: [str]
 ) -> Result<ReplSession, str> needs { std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("rt-v3", rt_src, "repl-base-v4")
-    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("rt-v3", key))
+    let key = bbp.vm.runtime_cache.cache_key_hex("rt-v4", rt_src, "repl-base-v5")
+    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("rt-v4", key))
     let has_file = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if has_file {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
