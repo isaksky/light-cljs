@@ -811,7 +811,7 @@ fn methods_that_read_their_scope_or_hold_raw_text_stay_in_it() {
     }
     assert!(calls_entry(&text, "1, 2, null"), "{text}");
     // `this-as` in a table entry, at the top level.
-    assert!(text.contains(" = (function() {\n    { const l"), "{text}");
+    assert!(text.contains(" = (function() {\n    { let l"), "{text}");
     assert_eq!(stats.dispatchers_removed, 9, "{stats:?}");
     assert_eq!(stats.hoisted_methods, 9, "{stats:?}");
 }

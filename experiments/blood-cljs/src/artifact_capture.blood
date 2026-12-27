@@ -551,7 +551,7 @@ pub fn begin_tracked(
     }
 }
 
-pub fn begin(
+priv fn begin(
     program: light_cljs.ir.Program
     source_index: u64
     warnings: [light_cljs.ir.AnalysisWarning]
@@ -1729,7 +1729,7 @@ priv fn c_patches(
     .Ok(move patches)
 }
 
-pub fn finish(
+priv fn finish(
     start: CaptureStart
     program: light_cljs.ir.Program
     store: light_cljs.name_index.NameIndexStore
@@ -1744,7 +1744,7 @@ pub fn finish(
     finish_with_macros(start, program, store, names, warnings, root, source_index, input, move gensyms, gensym_to, [])
 }
 
-pub fn finish_with_macros(
+priv fn finish_with_macros(
     start: CaptureStart
     program: light_cljs.ir.Program
     store: light_cljs.name_index.NameIndexStore
@@ -2250,4 +2250,181 @@ priv fn finish_impl(
         light_cljs.namespace_artifact.ArtifactError { msg } => return .Err(move msg)
     }
     .Ok(move art)
+}
+
+priv fn mk_cap_pair(ns: str, path: str, src: str, src_idx: u64, entry: bool, reqs: Vec<str>) -> Result<(light_cljs.analyzer.NamespaceInput, CaptureInput), str> {
+    let tree = match try light_cljs.parser.parse(src) {
+        .Ok(t) => move t
+        .Err(e) => return .Err("parse failed: ${e.kind}")
+    }
+    let res = light_cljs.analyzer.NamespaceResolution.empty()
+    res.source_name = .Some(path.clone())
+    let reqs1: Vec<str> = []
+    let reqs2: Vec<str> = []
+    for i in 0..reqs.len() {
+        reqs1.push(reqs[i].clone())
+        reqs2.push(reqs[i].clone())
+    }
+    let ni = light_cljs.analyzer.NamespaceInput {
+        name: ns.clone()
+        source: src.clone()
+        syntax: move tree
+        compile_half: .None
+        aliases: []
+        r#requires: move reqs1
+        resolution: res.duplicate()
+        source_index: src_idx
+        drain_before: false
+    }
+    let ci = CaptureInput {
+        ns_name: ns.clone()
+        path: path.clone()
+        source_length: src.len()
+        compile_half: .None
+        entry
+        resolution: move res
+        aliases: []
+        names_from: light_cljs.generated_names.Counters.zero()
+        names_to: light_cljs.generated_names.Counters.zero()
+        reqs: move reqs2
+        options: light_cljs.analyzer.default_options()
+        accounting: .Some(default_accounting())
+    }
+    .Ok((move ni, move ci))
+}
+
+priv fn run_tracked_capture_parity_case() -> Result<(), str> {
+    let s0 = "(ns app.proto)\n(defprotocol Greet (greet [this who]))\n(defrecord Person [name] Greet (greet [_ who] (str name \" hi \" who)))\n(defn f0 [x] (+ x 1))\n"
+    let s1 = "(ns app.mid (:require [app.proto :as p]))\n(defn f1 [x] (p/greet (p/->Person \"Ada\") x))\n"
+    let s2 = "(ns app.main (:require [app.mid :as m]))\n(def out (m/f1 \"Bob\"))\n"
+    let opts = light_cljs.analyzer.default_options()
+    let na_full = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let na_trk = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let tracker = CaptureTracker.new()
+
+    let sources: Vec<(str, str, str, bool, Vec<str>)> = [
+        ("app.proto", "src/app/proto.cljs", s0, false, []),
+        ("app.mid", "src/app/mid.cljs", s1, false, ["app.proto"]),
+        ("app.main", "src/app/main.cljs", s2, true, ["app.mid"])
+    ]
+    let trk_arts: Vec<light_cljs.namespace_artifact.NamespaceArtifact> = []
+    for i in 0..sources.len() {
+        let (ns, path, src, entry, reqs) = sources[i]
+        let (ni_f, ci_f) = mk_cap_pair(ns, path, src, i, entry, reqs)?
+        let (ni_t, ci_t) = mk_cap_pair(ns, path, src, i, entry, reqs)?
+        if i == 1 {
+            ni_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+            ci_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+            ni_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+            ci_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "p", target: "app.proto" })
+        } else if i == 2 {
+            ni_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+            ci_f.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+            ni_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+            ci_t.aliases.push(light_cljs.analyzer.AliasPair { alias: "m", target: "app.mid" })
+        }
+
+        let sf = begin(na_full.program, i, na_full.warnings.view_of())
+        let st = begin_tracked(na_trk.program, i, na_trk.warnings.view_of(), mut tracker)
+
+        if (try na_full.analyze_one(ni_f, false)) is .Err(le) { return .Err("full analyze $i: ${le.error.message()}") }
+        while (match try na_full.drain_front() { .Ok(o) => o, .Err(le) => return .Err("full drain $i: ${le.error.message()}") }) is .Some(_) {}
+        let art_f = finish_with_macros(
+            sf, na_full.program, na_full.store, na_full.globals, na_full.warnings.view_of(),
+            na_full.roots[i], i, ci_f, [], 0, []
+        )?
+
+        let t_start_g = st.globals
+        if (try na_trk.analyze_one(ni_t, false)) is .Err(le) { return .Err("trk analyze $i: ${le.error.message()}") }
+        while (match try na_trk.drain_front() { .Ok(o) => o, .Err(le) => return .Err("trk drain $i: ${le.error.message()}") }) is .Some(_) {}
+        let touched: Vec<u64> = []
+        for gi in 0..t_start_g { touched.push(gi) }
+        let art_t = finish_tracked_with_macros(
+            st, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+            na_trk.roots[i], i, ci_t, [], 0, [], mut tracker, touched.view_of()
+        )?
+
+        let sum_f = light_cljs.namespace_artifact.describe_summary(art_f)
+        let sum_t = light_cljs.namespace_artifact.describe_summary(art_t)
+        if sum_f != sum_t {
+            return .Err("summary mismatch at ns $i:\nfull:\n$sum_f\ntrk:\n$sum_t")
+        }
+        trk_arts.push(move art_t)
+    }
+
+    let na_inst = light_cljs.analyzer.NamespaceAnalysis.new(opts, .None, true)
+    let idx = light_cljs.artifact_install.InstallIndex.new()
+    for i in 0..sources.len() {
+        let (ns, path, src, entry, _) = sources[i]
+        let isrc = light_cljs.artifact_install.InstallSource {
+            ns_name: ns.clone()
+            path: path.clone()
+            text: src.clone()
+            compile_half: .None
+            entry
+            options: opts
+        }
+        let _ = na_inst.install_cached_namespace(trk_arts[i], isrc, i, mut idx)?
+    }
+
+    let gf = na_full.program.globals.len()
+    let gt = na_trk.program.globals.len()
+    if gf != gt || gf == 0 { return .Err("global count mismatch before patch test: $gf vs $gt") }
+    let pf_start = begin(na_full.program, 3, na_full.warnings.view_of())
+    let pt_start = begin_tracked(na_trk.program, 3, na_trk.warnings.view_of(), mut tracker)
+    na_full.program.namespaces.push("app.patch")
+    na_trk.program.namespaces.push("app.patch")
+    na_full.program.globals[0].constant = !na_full.program.globals[0].constant
+    na_trk.program.globals[0].constant = !na_trk.program.globals[0].constant
+    let root_f = light_cljs.ir.ExprId { index: na_full.program.exprs.len() }
+    let root_t = light_cljs.ir.ExprId { index: na_trk.program.exprs.len() }
+    na_full.program.exprs.push(light_cljs.ir.Expr {
+        kind: .Global(light_cljs.ir.GlobalId { index: 0 })
+        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        context: .Return, source_index: 3, compile_half: false
+    })
+    na_trk.program.exprs.push(light_cljs.ir.Expr {
+        kind: .Global(light_cljs.ir.GlobalId { index: 0 })
+        span: light_cljs.tokenizer.Span { start: 0, end: 1 }
+        context: .Return, source_index: 3, compile_half: false
+    })
+    let (_, ci_pf) = mk_cap_pair("app.patch", "src/app/patch.cljs", "(ns app.patch)\n", 3, false, [])?
+    let (_, ci_pt) = mk_cap_pair("app.patch", "src/app/patch.cljs", "(ns app.patch)\n", 3, false, [])?
+    let art_pf = finish_with_macros(
+        pf_start, na_full.program, na_full.store, na_full.globals, na_full.warnings.view_of(),
+        root_f, 3, ci_pf, [], 0, []
+    )?
+    let art_pt = finish_tracked_with_macros(
+        pt_start, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+        root_t, 3, ci_pt, [], 0, [], mut tracker, [0]
+    )?
+    if art_pf.patches.len() != 1 || art_pt.patches.len() != 1 {
+        return .Err("expected 1 GlobalPatch each, got ${art_pf.patches.len()} and ${art_pt.patches.len()}")
+    }
+    if light_cljs.namespace_artifact.describe_summary(art_pf) != light_cljs.namespace_artifact.describe_summary(art_pt) {
+        return .Err("GlobalPatch summary mismatch")
+    }
+
+    let bad_st = begin_tracked(na_trk.program, 99, na_trk.warnings.view_of(), mut tracker)
+    let (_, bad_ci) = mk_cap_pair("app.wrong", "src/app/wrong.cljs", "(ns app.wrong)\n", 99, false, [])?
+    let bad_res = finish_tracked_with_macros(
+        bad_st, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+        na_trk.roots[0], 99, bad_ci, [], 0, [], mut tracker, []
+    )
+    if bad_res.is_ok() { return .Err("expected bad tracked capture to fail") }
+    if tracker.initialized { return .Err("expected tracker.initialized to reset to false on error") }
+    let (ni3, ci3) = mk_cap_pair("app.after", "src/app/after.cljs", "(ns app.after)\n(def z 42)\n", 4, false, [])?
+    let st3 = begin_tracked(na_trk.program, 4, na_trk.warnings.view_of(), mut tracker)
+    if (try na_trk.analyze_one(ni3, false)) is .Err(le) { return .Err("after analyze: ${le.error.message()}") }
+    while (match try na_trk.drain_front() { .Ok(o) => o, .Err(le) => return .Err("after drain: ${le.error.message()}") }) is .Some(_) {}
+    let _ = finish_tracked_with_macros(
+        st3, na_trk.program, na_trk.store, na_trk.globals, na_trk.warnings.view_of(),
+        na_trk.roots[3], 4, ci3, [], 0, [], mut tracker, []
+    )?
+    .Ok(())
+}
+
+test "tracked artifact_capture matches full capture, round-trips install, and resets on error" {
+    let res = run_tracked_capture_parity_case()
+    assert res.is_ok()
 }

@@ -1110,24 +1110,23 @@ priv fn WatchBuildState.step_with_session_inner(
     }
 }
 
+@derive(Copy, Eq)
+pub enum WatchStepMode {
+    Local
+    Server
+}
+
 pub fn WatchBuildState.step(
     mut w: WatchBuildState,
     changed: [str],
-    deleted: [str]
+    deleted: [str],
+    mode: WatchStepMode
 ) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys } {
     let session = w.take_session()
-    let res = w.step_with_session(mut session, changed, deleted)
-    w.session = move session
-    move res
-}
-
-priv fn WatchBuildState.step_local(
-    mut w: WatchBuildState,
-    changed: [str],
-    deleted: [str]
-) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys } {
-    let session = w.take_session()
-    let res = w.step_with_session_inner(mut session, changed, deleted, false)
+    let res = match mode {
+        .Server => w.step_with_session(mut session, changed, deleted)
+        .Local => w.step_with_session_inner(mut session, changed, deleted, false)
+    }
     w.session = move session
     move res
 }
@@ -1465,7 +1464,7 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
             if !changed.is_empty() || !deleted.is_empty() {
                 stamps_all[bi] = move curr
                 let t1 = std.sys.Clock.now()
-                let res = watch_states[bi].step_local(changed.view_of(), deleted.view_of())
+                let res = watch_states[bi].step(changed.view_of(), deleted.view_of(), .Local)
                 if res.did_work {
                     let _ = std.mem.trim_heap()
                     let ms = (std.sys.Clock.now() - t1) / 1000000

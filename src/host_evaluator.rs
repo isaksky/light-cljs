@@ -233,10 +233,16 @@ impl HostEvaluator {
             // A failed compiler service invalidated the session, possibly
             // under a JavaScript catch: report its own diagnostic.
             let pending = state.pending_error.borrow().clone();
-            return Err(match pending {
-                Some(pending) if error.0.contains("invalidated") => pending,
-                _ => error,
-            });
+            if error.0.contains("invalidated") {
+                if let Some(pending) = pending {
+                    return Err(pending);
+                }
+                if let Err(HostFailure::Recoverable(err) | HostFailure::Fatal(err)) = &result {
+                    state.remember_error(err);
+                    return Err(err.clone());
+                }
+            }
+            return Err(error);
         }
         match result {
             Ok(value) => Ok(value),
@@ -885,7 +891,7 @@ impl MacroEvaluator for HostEvaluator {
         self.0.bridge.borrow_mut().importing_environment = true;
         #[cfg(light_bbp)]
         if let Some(bbp) = self.0.application.direct_host() {
-            let result = self.enter(|| {
+            let result = self.enter_recoverable(|| {
                 let (id, snapshots) = bbp
                     .call_direct(
                         self.0.generation,
@@ -927,10 +933,21 @@ impl MacroEvaluator for HostEvaluator {
                             Ok((id, res))
                         },
                     )
-                    .map_err(EvalError)?;
+                    .map_err(|message| {
+                        let error = EvalError(message);
+                        if is_terminal_bridge_error(&error.0) {
+                            HostFailure::Fatal(error)
+                        } else {
+                            HostFailure::Recoverable(error)
+                        }
+                    })?;
                 if let Err(e) = snapshots {
                     self.release_index(id);
-                    return Err(e);
+                    return Err(if is_terminal_bridge_error(&e.0) {
+                        HostFailure::Fatal(e)
+                    } else {
+                        HostFailure::Recoverable(e)
+                    });
                 }
                 Ok(self.value(id))
             });
@@ -941,44 +958,48 @@ impl MacroEvaluator for HostEvaluator {
             }
             return result;
         }
-        let result = self.enter(|| {
+        let result = self.enter_recoverable(|| {
+            let map_err = |e: EvalError| {
+                if is_terminal_bridge_error(&e.0) {
+                    HostFailure::Fatal(e)
+                } else {
+                    HostFailure::Recoverable(e)
+                }
+            };
             #[cfg(light_bbp)]
             let result = if self.0.application.bin_host().is_some() {
                 let mut bin = Vec::with_capacity(64);
                 bbw1::write_array_head(&mut bin, 3);
-                self.0.bridge.borrow_mut().encode_environment_bin(
-                    &mut bin,
-                    children,
-                    &self.0.control,
-                    limits,
-                )?;
+                self.0
+                    .bridge
+                    .borrow_mut()
+                    .encode_environment_bin(&mut bin, children, &self.0.control, limits)
+                    .map_err(map_err)?;
                 bbw1::write_usize(&mut bin, limits.nodes);
                 bbw1::write_usize(&mut bin, limits.depth);
-                self.invoke_bin("importEnvironment", &bin)?
+                self.invoke_bin("importEnvironment", &bin).map_err(map_err)?
             } else {
                 let mut args = String::from("[");
-                self.0.bridge.borrow_mut().encode_environment(
-                    &mut args,
-                    children,
-                    &self.0.control,
-                    limits,
-                )?;
+                self.0
+                    .bridge
+                    .borrow_mut()
+                    .encode_environment(&mut args, children, &self.0.control, limits)
+                    .map_err(map_err)?;
                 write!(args, ",{},{}]", limits.nodes, limits.depth).unwrap();
-                self.invoke("importEnvironment", &args)?
+                self.invoke("importEnvironment", &args).map_err(map_err)?
             };
             #[cfg(not(light_bbp))]
             let result = {
                 let mut args = String::from("[");
-                self.0.bridge.borrow_mut().encode_environment(
-                    &mut args,
-                    children,
-                    &self.0.control,
-                    limits,
-                )?;
+                self.0
+                    .bridge
+                    .borrow_mut()
+                    .encode_environment(&mut args, children, &self.0.control, limits)
+                    .map_err(map_err)?;
                 write!(args, ",{},{}]", limits.nodes, limits.depth).unwrap();
-                self.invoke("importEnvironment", &args)?
+                self.invoke("importEnvironment", &args).map_err(map_err)?
             };
-            let id = result.at(0).id()?;
+            let id = result.at(0).id().map_err(map_err)?;
             let snapshots = (|| {
                 let mut bridge = self.0.bridge.borrow_mut();
                 for snapshot in result.at(1).items()? {
@@ -991,7 +1012,7 @@ impl MacroEvaluator for HostEvaluator {
             })();
             if let Err(e) = snapshots {
                 self.release_index(id);
-                return Err(e);
+                return Err(map_err(e));
             }
             Ok(self.value(id))
         });

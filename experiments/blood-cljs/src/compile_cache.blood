@@ -728,7 +728,7 @@ priv fn CompileCache.lookup_namespace_inner(
             return .Hit(move art)
         }
         let t_dec = std.sys.Clock.now()
-        let dec_res = try light_cljs.artifact_codec_decode.decode_sections_from_manifest(bytes.view_of(), move manifest, c.limits, false, false)
+        let dec_res = try light_cljs.artifact_codec_decode.decode_sections_from_manifest(bytes.view_of(), move manifest, c.limits, light_cljs.artifact_codec_decode.DecodeSectionFlags { verify_sections: false, check_depth: false })
         c.counts.decode_time_ns += std.sys.Clock.now() - t_dec
         match dec_res {
             .Ok((_, art)) => {
@@ -1284,7 +1284,7 @@ priv fn CompileCache.lookup_batched_inner(
         hit_bufs.push(move b)
     }
     let decoded = std.tasks.for_n_bounded(hit_bufs.len(), io_w) { i =>
-        try light_cljs.artifact_codec_decode.decode_sections_from_manifest_view(hit_bufs[i].view_of(), validated[i].manifest, limits_copy, false, false)
+        try light_cljs.artifact_codec_decode.decode_sections_from_manifest_view(hit_bufs[i].view_of(), validated[i].manifest, limits_copy, light_cljs.artifact_codec_decode.DecodeSectionFlags { verify_sections: false, check_depth: false })
     }
     c.counts.decode_time_ns += std.sys.Clock.now() - t_dec
 
@@ -1618,7 +1618,7 @@ pub fn CompileCache.lookup_batch_hits_with_backend(
         }
     }
     let decoded = std.tasks.for_n_bounded(hit_bufs.len(), io_w) { i =>
-        try light_cljs.artifact_codec_decode.decode_sections_from_manifest_view(hit_bufs[i].view_of(), validated[i].manifest, limits_copy, false, false)
+        try light_cljs.artifact_codec_decode.decode_sections_from_manifest_view(hit_bufs[i].view_of(), validated[i].manifest, limits_copy, light_cljs.artifact_codec_decode.DecodeSectionFlags { verify_sections: false, check_depth: false })
     }
     c.counts.decode_time_ns += std.sys.Clock.now() - t_dec
 
@@ -1833,7 +1833,7 @@ pub fn CompileCache.take_independent(mut c: CompileCache, idx: u64) -> Option<Ba
         (move sc.manifest, move sh.artifact)
     } else {
         let .Some(lc) = c.loaded_objects.remove(digest) else { return .None }
-        let decoded = try light_cljs.artifact_codec_decode.decode_sections_from_manifest(lc.bytes.view_of(), move lc.manifest, c.limits, false, false)
+        let decoded = try light_cljs.artifact_codec_decode.decode_sections_from_manifest(lc.bytes.view_of(), move lc.manifest, c.limits, light_cljs.artifact_codec_decode.DecodeSectionFlags { verify_sections: false, check_depth: false })
         let .Ok(pair) = move decoded else { return .None }
         move pair
     }

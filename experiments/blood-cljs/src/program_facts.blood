@@ -96,15 +96,21 @@ priv fn predicate_bit(name: str) -> u16 {
     }
 }
 
-priv fn key_protocol_prefix(key: str) -> str {
-    let bytes: [u8] = key
-    for i in 0..bytes.len() {
-        if bytes[i] == '/' {
-            let v: view str = key[..i]
-            return v.to_owned()
-        }
-    }
-    key.clone()
+priv fn key_prefix_eq(key: str, proto: str) -> bool {
+    key == proto || (key.len() > proto.len() && key.starts_with(proto) && key.byte(proto.len()) == '/')
+}
+
+priv fn key_predicate_bit(key: str) -> u16 {
+    if key_prefix_eq(key, "ICollection") { return 1u16 << 0 }
+    if key_prefix_eq(key, "IList") { return 1u16 << 1 }
+    if key_prefix_eq(key, "ISequential") { return 1u16 << 2 }
+    if key_prefix_eq(key, "IVector") { return 1u16 << 3 }
+    if key_prefix_eq(key, "IMap") { return 1u16 << 4 }
+    if key_prefix_eq(key, "ISet") { return 1u16 << 5 }
+    if key_prefix_eq(key, "IRecord") { return 1u16 << 6 }
+    if key_prefix_eq(key, "IDeref") { return 1u16 << 7 }
+    if key_prefix_eq(key, "ISeq") { return 1u16 << 8 }
+    0
 }
 
 priv fn dispatch_implements(dispatch: light_cljs.ir.MethodDispatch, protocol: str) -> bool {
@@ -857,7 +863,7 @@ priv fn scan_facts_light_range(
                     if is_core_protocol_method(markers, dm, d.methods[mi].method) {
                         has_core_proto = true
                         if dm is .Builtin(k) {
-                            dynamic_predicates = dynamic_predicates | predicate_bit(key_protocol_prefix(k.clone()))
+                            dynamic_predicates = dynamic_predicates | key_predicate_bit(k)
                         }
                     }
                     if dispatch_implements(dm, "IEquiv") {
@@ -1327,7 +1333,7 @@ priv fn scan_facts_full_range(
                     if is_core_protocol_method(markers, dm, methods[mi].method) {
                         has_core_proto = true
                         if dm is .Builtin(k) {
-                            dynamic_predicates = dynamic_predicates | predicate_bit(key_protocol_prefix(k.clone()))
+                            dynamic_predicates = dynamic_predicates | key_predicate_bit(k)
                         }
                     }
                     if dispatch_implements(dm, "ILookup") { lookup_targets.push(target) }
@@ -2415,24 +2421,6 @@ priv fn build_facts_with_emitted_with_slots(
     build_facts_with_emitted_with_slots_scratch(prog, top, full, move emitted_opt, move empty_tp, false, empty_pt_vec.view_of(), slots)
 }
 
-pub fn ProgramFacts.new_with_slots(
-    prog: light_cljs.ir.Program,
-    top: [light_cljs.ir.ExprId],
-    slots: light_cljs.scheduler.Slots
-) -> ProgramFacts needs { std.tasks.Tasks } {
-    build_facts_with_emitted_with_slots(prog, top, true, .None, slots)
-}
-
-pub fn ProgramFacts.new_light_scratch(
-    prog: light_cljs.ir.Program,
-    top: [light_cljs.ir.ExprId],
-    move top_positions: Vec<u32>,
-    slots: light_cljs.scheduler.Slots
-) -> ProgramFacts needs { std.tasks.Tasks } {
-    let empty_pt: Vec<u32> = []
-    build_facts_with_emitted_with_slots_scratch(prog, top, false, .None, move top_positions, false, empty_pt.view_of(), slots)
-}
-
 pub fn ProgramFacts.new_light_with_emitted_scratch(
     prog: light_cljs.ir.Program,
     top: [light_cljs.ir.ExprId],
@@ -2466,14 +2454,6 @@ pub fn ProgramFacts.new_with_emitted_with_slots_scratch(
     build_facts_with_emitted_with_slots_scratch(prog, top, true, move emitted_opt, move top_positions, prev_top_valid, prev_top, slots)
 }
 
-pub fn ProgramFacts.new_light_with_slots(
-    prog: light_cljs.ir.Program,
-    top: [light_cljs.ir.ExprId],
-    slots: light_cljs.scheduler.Slots
-) -> ProgramFacts needs { std.tasks.Tasks } {
-    build_facts_with_emitted_with_slots(prog, top, false, .None, slots)
-}
-
 pub fn ProgramFacts.new_light_all_emitted_with_slots(
     prog: light_cljs.ir.Program,
     top: [light_cljs.ir.ExprId],
@@ -2502,16 +2482,6 @@ pub fn ProgramFacts.new_light(prog: light_cljs.ir.Program, top: [light_cljs.ir.E
     provide { SerialTasks } {
         build_facts_with_emitted_with_slots(prog, top, false, .None, light_cljs.scheduler.SLOTS_ONE)
     }
-}
-
-pub fn chunk_escapes_par_check_for_test(
-    prog: light_cljs.ir.Program,
-    emitted: light_cljs.bitset.BitSet,
-    slots: light_cljs.scheduler.Slots
-) -> (bool, bool) needs { std.tasks.Tasks } {
-    let ser = chunk_escapes(prog, emitted)
-    let par = pf_chunk_escapes_with_slots(prog, emitted, slots)
-    (ser, par)
 }
 
 pub fn ProgramFacts.discard_tables(mut f: ProgramFacts) {
@@ -2798,4 +2768,17 @@ test "program facts basic flags" {
     assert !facts.has_var()
     assert !facts.implements_equiv()
     assert facts.replaced_names().len() == 0
+}
+
+test "chunk_escapes parallel matches serial" {
+    let src = "(def a 1) (def b (+ a 2)) (def c (assoc {:x 1} :y b)) (defn f [n] (let [v [n a b]] (get c :y (first v)))) (f 9)"
+    let tree = light_cljs.parser.parse(src)?
+    let prog = light_cljs.analyzer.analyze(src, tree)?
+    let em = light_cljs.bitset.BitSet.new(prog.exprs.len())
+    let _ = em.set(prog.root.index)
+    let slots4 = light_cljs.scheduler.Slots { count: 4 }
+    let (esc_s, esc_p) = provide { std.tasks.PoolTasks } {
+        (chunk_escapes(prog, em), pf_chunk_escapes_with_slots(prog, em, slots4))
+    }
+    assert esc_s == esc_p
 }

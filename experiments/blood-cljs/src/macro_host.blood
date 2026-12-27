@@ -7525,12 +7525,10 @@ priv fn flush_eval_batch_io(mut mh: MacroHost, mut batch_units: Vec<str>) -> Res
 }
 
 pub fn MacroHost.apply_delta_slice(mut mh: MacroHost, ops: [MacroDeltaOp]) -> Result<(), str> {
-    provide { light_cljs.build_services.ResourceIo.Absent } {
-        mh.apply_delta_slice_io(ops)
-    }
+    mh.apply_delta_slice_io(ops)
 }
 
-pub fn MacroHost.apply_delta_slice_io(mut mh: MacroHost, ops: [MacroDeltaOp]) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+pub fn MacroHost.apply_delta_slice_io(mut mh: MacroHost, ops: [MacroDeltaOp]) -> Result<(), str> {
     if ops.is_empty() { return .Ok(()) }
     for i in 0..ops.len() {
         match ops[i] {

@@ -3781,7 +3781,7 @@ priv fn analyze_entry_with_backend_config_serial(
             }
             na.set_analyzing_site(index, ld.ordered[index].name.clone(), .Some(ld.ordered[index].path.clone()))
             na.trace_push_frame(.TopLevel, index.to_u32())
-            let ares = try na.analyze_one_owned_io_prechecked(move inp, is_entry, true)
+            let ares = try na.analyze_one_owned_io_prechecked(move inp, light_cljs.analyzer.PrecheckedAnalyzeFlags { is_entry_result: is_entry, inline_macro_deferred: true })
             na.trace_pop_frame()
             match ares {
                 .Err(le) => {
@@ -5176,7 +5176,9 @@ priv fn submit_pending_deferred_batch(
                         continue
                     }
                     let (jobs, ucount) = na.prepare_deferred_batches_shared_mode(
-                        pi, foreign_epoch, w, cached_eng, cached_eng_cursor, true, false, true, mut retire_ns_ctxs
+                        pi, foreign_epoch, w, cached_eng, cached_eng_cursor,
+                        light_cljs.analyzer.DeferredBatchMode { engine_ready: true, include_mfree: false, include_eng: true },
+                        mut retire_ns_ctxs
                     )
                     if ucount > 0 {
                         let prev = deferred_in_flight.lookup(pi) ?? 0
@@ -5208,7 +5210,9 @@ priv fn submit_pending_deferred_batch(
                     if !elig { continue }
                 }
                 let (jobs, ucount) = na.prepare_deferred_batches_shared_mode(
-                    pi, foreign_epoch, w, cached_eng, cached_eng_cursor, pi_eng_ready, true, include_eng, mut retire_ns_ctxs
+                    pi, foreign_epoch, w, cached_eng, cached_eng_cursor,
+                    light_cljs.analyzer.DeferredBatchMode { engine_ready: pi_eng_ready, include_mfree: true, include_eng: include_eng },
+                    mut retire_ns_ctxs
                 )
                 if ucount > 0 {
                     let prev = deferred_in_flight.lookup(pi) ?? 0
@@ -5274,8 +5278,10 @@ priv fn run_split_pool_worker_with_shared_backend(
         .Some(backend) => {
             provide { light_cljs.source_provider.BackendResourceIo(backend) } {
                 light_cljs.compilation_session.run_pool_worker_split_io_tracked_with_base_preboot(
-                    slot_id, caps, has_plain_workers, du_eng_ch, du_mfree_ch, tl_eng_ch, tl_plain_ch,
-                    eng_wake, plain_wake, move wake_state, move boot_lock, done_ch, move live, move base_bbps, eager_preboot
+                    slot_id, caps,
+                    light_cljs.compilation_session.PoolWorkerFlags { has_plain_workers, eager_preboot },
+                    du_eng_ch, du_mfree_ch, tl_eng_ch, tl_plain_ch,
+                    eng_wake, plain_wake, move wake_state, move boot_lock, done_ch, move live, move base_bbps
                 )
             }
         }
@@ -6048,7 +6054,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                         let globals_before = na.globals_len()
                         na.set_analyzing_site(index, cur_name, .Some(ld.ordered[index].path.clone()))
                         na.trace_push_frame(.TopLevel, index.to_u32())
-                        let ares = try na.analyze_one_owned_io_prechecked(move inp, is_entry, true)
+                        let ares = try na.analyze_one_owned_io_prechecked(move inp, light_cljs.analyzer.PrecheckedAnalyzeFlags { is_entry_result: is_entry, inline_macro_deferred: true })
                         na.trace_pop_frame()
                         known_macros_init = false
                         match ares {
@@ -7700,7 +7706,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 let host_mc_before = na.macro_host_call_count()
                 na.set_analyzing_site(index, ld.ordered[index].name.clone(), .Some(ld.ordered[index].path.clone()))
                 na.trace_push_frame(.TopLevel, index.to_u32())
-                let ares = try na.analyze_one_owned_io_prechecked(move inp, is_entry_m, true)
+                let ares = try na.analyze_one_owned_io_prechecked(move inp, light_cljs.analyzer.PrecheckedAnalyzeFlags { is_entry_result: is_entry_m, inline_macro_deferred: true })
                 na.trace_pop_frame()
                 match ares {
                     .Err(le) => {
@@ -8583,7 +8589,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         let globals_before = na.globals_len()
                         na.set_analyzing_site(index, cur_name, .Some(ld.ordered[index].path.clone()))
                         na.trace_push_frame(.TopLevel, index.to_u32())
-                        let ares = try na.analyze_one_owned_io_prechecked(move inp, is_entry, true)
+                        let ares = try na.analyze_one_owned_io_prechecked(move inp, light_cljs.analyzer.PrecheckedAnalyzeFlags { is_entry_result: is_entry, inline_macro_deferred: true })
                         na.trace_pop_frame()
                         known_macros_init = false
                         match ares {
@@ -9062,7 +9068,7 @@ pub fn analyze_entry_with_backend_cached_config(
             let host_mc_before = na.macro_host_call_count()
             na.set_analyzing_site(index, ld.ordered[index].name.clone(), .Some(ld.ordered[index].path.clone()))
             na.trace_push_frame(.TopLevel, index.to_u32())
-            let ares = try na.analyze_one_owned_io_prechecked(move inp, is_entry, true)
+            let ares = try na.analyze_one_owned_io_prechecked(move inp, light_cljs.analyzer.PrecheckedAnalyzeFlags { is_entry_result: is_entry, inline_macro_deferred: true })
             na.trace_pop_frame()
             match ares {
                 .Err(le) => {

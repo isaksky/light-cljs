@@ -506,13 +506,20 @@ priv fn format_eval_diag_bytes(d: light_cljs.eval_compiler.EvalDiagnostic) -> st
     move base
 }
 
-priv fn eval_cljs_source_script_mode(
+@derive(Copy)
+pub struct EvalSourceMode {
+    pub stdin_eof_only: bool
+    pub stream_io: bool
+}
+
+pub fn eval_cljs_source_mode(
     file_name: str
     src: str
     opts: EvalCliOptions
-    stdin_eof_only: bool
-    stream_io: bool
+    mode: EvalSourceMode
 ) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let stdin_eof_only = mode.stdin_eof_only
+    let stream_io = mode.stream_io
     if src.len() > opts.source_limit {
         return .Err(([], [], "compiler source byte limit exceeded"))
     }
@@ -580,84 +587,6 @@ priv fn eval_cljs_source_script_mode(
         .None => return .Err((move stdout_bs, move stderr_bs, "missing rendered value"))
     }
     .Ok((move stdout_bs, move stderr_bs, move rendered))
-}
-
-pub fn eval_cljs_source_script(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
-    match eval_cljs_source_script_mode(file_name, src, opts, false, false) {
-        .Ok(v) => .Ok(move v)
-        .Err((_, _, msg)) => .Err(move msg)
-    }
-}
-
-pub fn eval_cljs_source(file_name: str, src: str, opts: EvalCliOptions) -> Result<(Vec<u8>, Vec<u8>, str), str> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    if (try light_cljs.parser.parse_bytes(src)) is .Err(e) {
-        return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(e.message(), file_name, src, e.span.start, e.span.end).format())
-    }
-    let plen = match opts.print.length {
-        .Some(n) => "$n"
-        .None => "nil"
-    }
-    let plev = match opts.print.level {
-        .Some(n) => "$n"
-        .None => "nil"
-    }
-    let file_lit = edn_str_literal(file_name)
-    let args_lit = edn_args_list(opts.arguments.view_of())
-    let prefix = "(do (enable-console-print!) (binding [*file* $file_lit *command-line-args* $args_lit] (let [__light_eval_res__ (do\n"
-    let wrapped = "$prefix$src\n)] (binding [*print-length* $plen *print-level* $plev] (pr-str __light_eval_res__)))))"
-    let tree = match try light_cljs.parser.parse_bytes(wrapped) {
-        .Ok(t) => move t
-        .Err(e) => return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(e.message(), file_name, wrapped, e.span.start, e.span.end).format())
-    }
-    let aopts = light_cljs.ir.AnalysisOptions {
-        warning_mode: opts.warning_mode
-        checked_arrays: false
-        array_checks: .Off
-    }
-    let ares = match try light_cljs.analyzer.analyze_named_with_warnings(file_name, wrapped, tree, aopts, .None, !opts.elide_asserts) {
-        .Ok(a) => move a
-        .Err(e) => {
-            let off = prefix.len()
-            let s0 = if e.span.start >= off { e.span.start - off } else { 0 }
-            let s1 = if e.span.end >= off { e.span.end - off } else { s0 }
-            let slen = src.len()
-            let c0 = if s0 > slen { slen } else { s0 }
-            let c1 = if s1 > slen { slen } else { s1 }
-            return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(e.message(), file_name, src, c0, c1).format())
-        }
-    }
-    let ctx = light_cljs.application.PrepareContext.embedded()
-    let prepared = light_cljs.application.prepare_owned_application_ctx(move ares.program, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
-    let js = prepared.emit_js_ctx(ctx)
-    let vm = bbp.vm.eval_core.SessionVm.new()
-    let mc = bbp.vm.jit_method_rt.MethodCache.new()
-    let res = bbp.vm.jit_method_rt.eval_script_method_jit(mut vm, js, 10000000000, mut mc)
-    let jobs = vm.run_jobs(10000000000)
-    mc.destroy()
-    let out_buf = vm.take_stdout()
-    let err_buf = vm.take_stderr()
-    match res.status {
-        .Returned => ()
-        .Thrown => {
-            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, res.value)
-            return .Err(move msg)
-        }
-        .Faulted => return .Err("VM fault: ${res.fault}")
-    }
-    match jobs.status {
-        .Returned => ()
-        .Thrown => {
-            let msg = bbp.vm.eval_core.to_str_utf8(vm.heap, jobs.value)
-            return .Err(move msg)
-        }
-        .Faulted => return .Err("VM fault: ${jobs.fault}")
-    }
-    let rejs = vm.take_unhandled_rejections()
-    if !rejs.is_empty() {
-        return .Err("light-cljs: unhandled promise rejection: ${rejs[0]}")
-    }
-    let rendered = vm.heap.str_as_utf8_escaped_surrogates(res.value)
-    .Ok((move out_buf, move err_buf, move rendered))
 }
 
 priv fn deps_flag_of(opts: EvalCliOptions) -> light_cljs.source_deps.DepsFlag {
@@ -1090,7 +1019,7 @@ priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.En
         _ => return 2
     }
     let _ = has_ns_header(src)
-    match eval_cljs_source_script_mode(file_name, src, opts, stdin_eof_only, true) {
+    match eval_cljs_source_mode(file_name, src, opts, EvalSourceMode { stdin_eof_only, stream_io: true }) {
         .Ok((stdout_bytes, stderr_bytes, rendered)) => {
             flush_stderr_bytes(stderr_bytes)
             let out = std.bytes.Bytes.new()

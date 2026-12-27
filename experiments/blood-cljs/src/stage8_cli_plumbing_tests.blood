@@ -346,7 +346,11 @@ test "stage8 atomic live counters, compiler phase stats, and dev session live co
         assert ds.value_roots() == 0
         let acts = ds.source(light_cljs.source_provider.SourceInput.new("<test>.cljs", "(ns demo.m) (defmacro inc2 [x] `(+ ~x 2)) (inc2 40)"))
         assert !acts.is_empty()
-        ds.collect_garbage()
+        provide { std.Unsafe } {
+            provide { bbp.host.sys.BbpHostSys } {
+                ds.collect_garbage_if_dirty()
+            }
+        }
         let lc = ds.live_counts()
         assert lc.engines == 1
         assert lc.engine_handles == 5

@@ -718,7 +718,10 @@ priv fn remap_program_side_tables(mut prog: light_cljs.ir.Program, ids: [light_c
 
 priv fn compact_expressions(mut prog: light_cljs.ir.Program) -> Option<Vec<u64>> {
     provide { light_cljs.program_facts.SerialTasks } {
-        compact_expressions_with_slots(mut prog, light_cljs.scheduler.SLOTS_ONE)
+        match compact_expressions_with_live_scratch(mut prog, .None, [], light_cljs.scheduler.SLOTS_ONE) {
+            .Some((origins, _)) => .Some(move origins)
+            .None => .None
+        }
     }
 }
 
@@ -2614,25 +2617,6 @@ pub fn drop_program_with_slots(move prog: light_cljs.ir.Program, slots: light_cl
     }
 }
 
-pub fn compact_expressions_with_live_with_slots(
-    mut prog: light_cljs.ir.Program,
-    move pre_live: Option<light_cljs.bitset.BitSet>,
-    slots: light_cljs.scheduler.Slots
-) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
-    let empty_ids: Vec<u32> = []
-    match compact_expressions_with_live_scratch(mut prog, move pre_live, move empty_ids, slots) {
-        .Some((origins, _)) => .Some(move origins)
-        .None => .None
-    }
-}
-
-pub fn compact_expressions_with_slots(
-    mut prog: light_cljs.ir.Program,
-    slots: light_cljs.scheduler.Slots
-) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
-    compact_expressions_with_live_with_slots(mut prog, .None, slots)
-}
-
 test "compact_expressions drops dead exprs and remaps side tables" {
     let prog = light_cljs.ir.Program.new()
     let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
@@ -2710,11 +2694,11 @@ priv fn PublishedIds.identity(shared: u64) -> PublishedIds {
     PublishedIds { shared, suffix: [] }
 }
 
-pub fn PublishedIds.map(p: PublishedIds, id: u64) -> u64 {
+priv fn PublishedIds.map(p: PublishedIds, id: u64) -> u64 {
     if id < p.shared { id } else { p.suffix[id - p.shared] }
 }
 
-pub fn PublishedIds.clone_ids(p: PublishedIds) -> PublishedIds {
+priv fn PublishedIds.clone_ids(p: PublishedIds) -> PublishedIds {
     let suffix: Vec<u64> = Vec.with_capacity(p.suffix.len())
     for i in 0..p.suffix.len() { suffix.push(p.suffix[i]) }
     PublishedIds { shared: p.shared, suffix: move suffix }
@@ -2730,7 +2714,7 @@ pub struct Publication {
     pub js: PublishedIds
 }
 
-pub fn Publication.clone_pub(p: Publication) -> Publication {
+priv fn Publication.clone_pub(p: Publication) -> Publication {
     Publication {
         exprs: p.exprs.clone_ids()
         locals: p.locals.clone_ids()
@@ -2742,11 +2726,11 @@ pub fn Publication.clone_pub(p: Publication) -> Publication {
     }
 }
 
-pub fn Publication.expr(p: Publication, id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
+priv fn Publication.expr(p: Publication, id: light_cljs.ir.ExprId) -> light_cljs.ir.ExprId {
     light_cljs.ir.ExprId { index: p.exprs.map(id.index) }
 }
 
-pub fn Publication.opt_expr(p: Publication, id: Option<light_cljs.ir.ExprId>) -> Option<light_cljs.ir.ExprId> {
+priv fn Publication.opt_expr(p: Publication, id: Option<light_cljs.ir.ExprId>) -> Option<light_cljs.ir.ExprId> {
     match id {
         .Some(e) => .Some(p.expr(e))
         .None => .None
@@ -2769,7 +2753,7 @@ pub fn Publication.named(p: Publication, id: light_cljs.ir.NamedLiteralId) -> li
     light_cljs.ir.NamedLiteralId { index: p.named.map(id.index) }
 }
 
-pub fn Publication.global(p: Publication, id: light_cljs.ir.GlobalId) -> light_cljs.ir.GlobalId {
+priv fn Publication.global(p: Publication, id: light_cljs.ir.GlobalId) -> light_cljs.ir.GlobalId {
     light_cljs.ir.GlobalId { index: p.globals.map(id.index) }
 }
 
@@ -4212,7 +4196,7 @@ priv fn append_impl(
     (root, move pub_out, cur_names)
 }
 
-pub fn append(
+priv fn append(
     mut target: light_cljs.ir.Program
     move fragment: light_cljs.ir.Program
     shared: SharedPrefix
@@ -4230,7 +4214,7 @@ pub fn append(
 /// Append a delta-only `Program` fragment whose local vectors start at index 0
 /// while representing logical indices starting at `shared.*`. Eliminates prefix
 /// copying and cloning for zero-clone `Shared<CompactResolutionSnapshot>` workers.
-pub fn append_delta_published(
+priv fn append_delta_published(
     mut target: light_cljs.ir.Program
     move fragment: light_cljs.ir.Program
     shared: SharedPrefix
@@ -4597,4 +4581,530 @@ pub fn append_delta_published(
         }
     }
     (root, move pub_ids, cur_names)
+}
+
+priv fn pf_test_nil(source_index: u64) -> light_cljs.ir.Expr {
+    light_cljs.ir.Expr { kind: .Nil, span: light_cljs.tokenizer.Span { start: 0, end: 0 }, context: .Value, source_index, compile_half: false }
+}
+
+priv fn pf_test_num(v: f64, source_index: u64) -> light_cljs.ir.Expr {
+    light_cljs.ir.Expr { kind: .Number(v), span: light_cljs.tokenizer.Span { start: 0, end: 0 }, context: .Value, source_index, compile_half: false }
+}
+
+priv fn pf_test_local(name: str) -> light_cljs.ir.LocalBinding {
+    light_cljs.ir.LocalBinding { name: name.clone(), span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0 }
+}
+
+priv fn pf_test_global(ns: str, name: str) -> light_cljs.ir.GlobalBinding {
+    light_cljs.ir.GlobalBinding {
+        type_descriptor: false, declared: false, unbound: false, constant: false, define: false, boolean_tag: false
+        metadata: .None, ns: ns.clone(), name: name.clone(), span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0
+    }
+}
+
+test "stage6_par1 append_delta_published propagates changed_globals and protocols" {
+    let prog = light_cljs.ir.Program.new()
+    let sp = light_cljs.tokenizer.Span { start: 0, end: 0 }
+    prog.namespaces.push("app.a")
+    prog.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false, declared: false, unbound: true, constant: false, define: false, boolean_tag: false
+        metadata: .None, ns: "app.a", name: "p", span: sp, source_index: 0
+    })
+    let shared = SharedPrefix {
+        exprs: prog.exprs.len()
+        extra_exprs: prog.extra_exprs.len()
+        extra_local_inits: prog.extra_local_inits.len()
+        extra_expr_pairs: prog.extra_expr_pairs.len()
+        extra_strs: prog.extra_strs.len()
+        extra_fns: prog.extra_fns.len()
+        extra_tries: prog.extra_tries.len()
+        extra_js_templates: prog.extra_js_templates.len()
+        extra_def_protocols: prog.extra_def_protocols.len()
+        extra_extend_types: prog.extra_extend_types.len()
+        extra_reifies: prog.extra_reifies.len()
+        extra_def_types: prog.extra_def_types.len()
+        strings: prog.strings.len()
+        named_literals: prog.named_literals.len()
+        locals: prog.locals.len()
+        recur_targets: prog.recur_targets.len()
+        globals: prog.globals.len()
+        js_globals: prog.js_globals.len()
+        namespaces: prog.namespaces.len()
+        reader_contexts: prog.reader_contexts.len()
+        origin_exprs: []
+        origin_strings: []
+        origin_named: []
+        publication: .None
+    }
+    let store = light_cljs.name_index.NameIndexStore.new()
+    let names = light_cljs.name_index.NameIndex.new()
+    let ir0 = store.insert(names, "app.a", "p", light_cljs.ir.GlobalId { index: 0 })
+    names = ir0.index
+    let frag = light_cljs.ir.Program.new()
+    let meta_id = light_cljs.ir.ExprId { index: shared.exprs + frag.exprs.len() }
+    frag.exprs.push(light_cljs.ir.Expr { kind: .Map(light_cljs.ir.ExprSpan.empty()), span: sp, context: .Value, source_index: 0, compile_half: false })
+    frag.root = meta_id
+    let gb = clone_global_binding(prog.globals[0])
+    gb.declared = true
+    gb.unbound = false
+    gb.metadata = .Some(meta_id)
+    let proto_ms: Vec<light_cljs.ir.ProtocolMethod> = [
+        light_cljs.ir.ProtocolMethod { global: light_cljs.ir.GlobalId { index: 0 }, key: "m", arities: [1], variadic: .None }
+    ]
+    let changed: Vec<(u64, light_cljs.ir.GlobalBinding, Option<Vec<light_cljs.ir.ProtocolMethod>>, bool)> = [
+        (0, move gb, .Some(move proto_ms), false)
+    ]
+    let js_idx: Map<str, u64> = Map.new()
+    let js_n: u64 = 0
+    let (root, pub_ids, _next) = append_delta_published(
+        mut prog, move frag, shared, "app.a", mut store, names, prog.lazy_namespaces.len(), changed.view_of(), [], mut js_idx, mut js_n
+    )
+    assert prog.globals[0].declared
+    assert !prog.globals[0].unbound
+    assert prog.globals[0].metadata == .Some(root)
+    assert pub_ids.expr(meta_id) == root
+    assert prog.protocols.contains(light_cljs.ir.GlobalId { index: 0 })
+}
+
+test "stage14 fragment append and append_delta_published shift non-empty pool offsets" {
+    let target = light_cljs.ir.Program.new()
+    target.namespaces.push("app.base")
+    target.globals.push(pf_test_global("app.base", "g0"))
+    target.locals.push(pf_test_local("x0"))
+    target.exprs.push(pf_test_num(1.0, 0))
+    target.exprs.push(pf_test_num(2.0, 0))
+    let t_vec_sp = target.push_expr2(light_cljs.ir.ExprId { index: 0 }, light_cljs.ir.ExprId { index: 1 })
+    target.exprs.push(light_cljs.ir.Expr {
+        kind: .Vector(t_vec_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let t_li_sp = target.push_local_init1(light_cljs.ir.LocalInit {
+        local: light_cljs.ir.LocalId { index: 0 }
+        init: light_cljs.ir.ExprId { index: 0 }
+    })
+    target.exprs.push(light_cljs.ir.Expr {
+        kind: .Let { bindings: t_li_sp, body: light_cljs.ir.ExprId { index: 2 } },
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let t_ep_sp = target.push_expr_pairs([
+        light_cljs.ir.ExprPair { first: light_cljs.ir.ExprId { index: 0 }, second: light_cljs.ir.ExprId { index: 1 } }
+    ])
+    target.exprs.push(light_cljs.ir.Expr {
+        kind: .Case {
+            strict: true, keyword_tests: false
+            test_expr: light_cljs.ir.ExprId { index: 3 }
+            branches: t_ep_sp
+            default_branch: light_cljs.ir.OptExprId.none()
+        },
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+    target.root = light_cljs.ir.ExprId { index: 4 }
+
+    let shared = SharedPrefix {
+        exprs: target.exprs.len()
+        extra_exprs: target.extra_exprs.len()
+        extra_local_inits: target.extra_local_inits.len()
+        extra_expr_pairs: target.extra_expr_pairs.len()
+        extra_strs: target.extra_strs.len()
+        extra_fns: target.extra_fns.len()
+        extra_tries: target.extra_tries.len()
+        extra_js_templates: target.extra_js_templates.len()
+        extra_def_protocols: target.extra_def_protocols.len()
+        extra_extend_types: target.extra_extend_types.len()
+        extra_reifies: target.extra_reifies.len()
+        extra_def_types: target.extra_def_types.len()
+        strings: target.strings.len()
+        named_literals: target.named_literals.len()
+        locals: target.locals.len()
+        recur_targets: target.recur_targets.len()
+        globals: target.globals.len()
+        js_globals: target.js_globals.len()
+        namespaces: target.namespaces.len()
+        reader_contexts: target.reader_contexts.len()
+        origin_exprs: []
+        origin_strings: []
+        origin_named: []
+        publication: .None
+    }
+    let store = light_cljs.name_index.NameIndexStore.new()
+    let names = light_cljs.name_index.NameIndex.new()
+    let ir0 = store.insert(names, "app.base", "g0", light_cljs.ir.GlobalId { index: 0 })
+    names = ir0.index
+
+    let dfrag = light_cljs.ir.Program.new()
+    dfrag.locals.push(pf_test_local("dx"))
+    dfrag.exprs.push(pf_test_num(10.0, 0))
+    dfrag.exprs.push(pf_test_num(20.0, 0))
+    let d_do_sp = dfrag.push_expr2(
+        light_cljs.ir.ExprId { index: shared.exprs + 0 },
+        light_cljs.ir.ExprId { index: shared.exprs + 1 }
+    )
+    dfrag.exprs.push(light_cljs.ir.Expr {
+        kind: .Do(d_do_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let d_li_sp = dfrag.push_local_init1(light_cljs.ir.LocalInit {
+        local: light_cljs.ir.LocalId { index: shared.locals + 0 }
+        init: light_cljs.ir.ExprId { index: shared.exprs + 0 }
+    })
+    dfrag.exprs.push(light_cljs.ir.Expr {
+        kind: .Let { bindings: d_li_sp, body: light_cljs.ir.ExprId { index: shared.exprs + 2 } },
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let d_ep_sp = dfrag.push_expr_pairs([
+        light_cljs.ir.ExprPair {
+            first: light_cljs.ir.ExprId { index: shared.exprs + 0 }
+            second: light_cljs.ir.ExprId { index: shared.exprs + 1 }
+        }
+    ])
+    dfrag.exprs.push(light_cljs.ir.Expr {
+        kind: .Case {
+            strict: true, keyword_tests: false
+            test_expr: light_cljs.ir.ExprId { index: shared.exprs + 3 }
+            branches: d_ep_sp
+            default_branch: light_cljs.ir.OptExprId.none()
+        },
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+    dfrag.root = light_cljs.ir.ExprId { index: shared.exprs + 4 }
+
+    let js_idx: Map<str, u64> = Map.new()
+    let js_n: u64 = 0
+    let (d_root, _, names2) = append_delta_published(
+        mut target, move dfrag, shared, "app.delta", mut store, names,
+        target.lazy_namespaces.len(), [], [], mut js_idx, mut js_n
+    )
+    names = names2
+    assert d_root.index == 9
+    assert target.extra_exprs.len() == 4
+    assert target.extra_local_inits.len() == 2
+    assert target.extra_expr_pairs.len() == 2
+    if target.exprs[2].kind is .Vector(ov_sp) {
+        assert target.expr_at(ov_sp, 0).index == 0
+        assert target.expr_at(ov_sp, 1).index == 1
+    } else { assert false }
+    if target.exprs[7].kind is .Do(nd_sp) {
+        assert nd_sp.start == 2
+        assert target.expr_at(nd_sp, 0).index == 5
+        assert target.expr_at(nd_sp, 1).index == 6
+    } else { assert false }
+    if target.exprs[8].kind is .Let { bindings: nl_sp, body } {
+        assert nl_sp.start == 1
+        assert target.local_init_at(nl_sp, 0).local.index == 1
+        assert target.local_init_at(nl_sp, 0).init.index == 5
+        assert body.index == 7
+    } else { assert false }
+    if target.exprs[9].kind is .Case { branches: nc_sp, .. } {
+        assert nc_sp.start == 1
+        assert target.expr_pair_slice(nc_sp)[0].first.index == 5
+        assert target.expr_pair_slice(nc_sp)[0].second.index == 6
+    } else { assert false }
+
+    let frag = light_cljs.ir.Program.new()
+    for i in 0..shared.exprs { frag.exprs.push(pf_test_nil(0)) }
+    for i in 0..shared.extra_exprs { frag.extra_exprs.push(light_cljs.ir.ExprId { index: 0 }) }
+    for i in 0..shared.extra_local_inits {
+        frag.extra_local_inits.push(light_cljs.ir.LocalInit {
+            local: light_cljs.ir.LocalId { index: 0 }
+            init: light_cljs.ir.ExprId { index: 0 }
+        })
+    }
+    for i in 0..shared.extra_expr_pairs {
+        frag.extra_expr_pairs.push(light_cljs.ir.ExprPair {
+            first: light_cljs.ir.ExprId { index: 0 }
+            second: light_cljs.ir.ExprId { index: 0 }
+        })
+    }
+    for _ in 0..shared.locals { frag.locals.push(pf_test_local("p")) }
+    frag.globals.push(pf_test_global("app.base", "g0"))
+    frag.namespaces.push("app.base")
+    let f_e0 = light_cljs.ir.ExprId { index: frag.exprs.len() }
+    frag.exprs.push(pf_test_num(99.0, 0))
+    let f_sp = frag.push_expr1(f_e0)
+    let f_root = light_cljs.ir.ExprId { index: frag.exprs.len() }
+    frag.exprs.push(light_cljs.ir.Expr {
+        kind: .Vector(f_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+    frag.root = f_root
+    let (a_root, _) = append(
+        mut target, move frag, shared, false, .Some("app.frag"), mut store, names
+    )
+    assert a_root.index == 11
+    if target.exprs[a_root.index].kind is .Vector(av_sp) {
+        assert av_sp.start == 4
+        assert target.expr_at(av_sp, 0).index == 10
+    } else { assert false }
+}
+
+priv fn pf_test_eid(n: u64) -> light_cljs.ir.ExprId { light_cljs.ir.ExprId { index: n } }
+
+test "stage14 compact_expressions serial and parallel reclaim extra pools" {
+    let prog = light_cljs.ir.Program.new()
+    prog.locals.push(pf_test_local("l0"))
+    prog.exprs.push(pf_test_num(1.0, 0))
+    prog.exprs.push(pf_test_num(2.0, 0))
+    let dead_e = prog.push_expr2(light_cljs.ir.ExprId { index: 0 }, light_cljs.ir.ExprId { index: 1 })
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Vector(dead_e), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let dead_li = prog.push_local_init1(light_cljs.ir.LocalInit {
+        local: light_cljs.ir.LocalId { index: 0 }
+        init: light_cljs.ir.ExprId { index: 0 }
+    })
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Let { bindings: dead_li, body: light_cljs.ir.ExprId { index: 2 } },
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let dead_ep = prog.push_expr_pairs([
+        light_cljs.ir.ExprPair { first: light_cljs.ir.ExprId { index: 0 }, second: light_cljs.ir.ExprId { index: 1 } }
+    ])
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Case {
+            strict: true, keyword_tests: false
+            test_expr: light_cljs.ir.ExprId { index: 3 }
+            branches: dead_ep
+            default_branch: light_cljs.ir.OptExprId.none()
+        },
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+
+    prog.exprs.push(pf_test_num(42.0, 0))
+    let live_li = prog.push_local_init1(light_cljs.ir.LocalInit {
+        local: light_cljs.ir.LocalId { index: 0 }
+        init: light_cljs.ir.ExprId { index: 5 }
+    })
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Let { bindings: live_li, body: light_cljs.ir.ExprId { index: 5 } },
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let live_ep = prog.push_expr_pairs([
+        light_cljs.ir.ExprPair { first: light_cljs.ir.ExprId { index: 5 }, second: light_cljs.ir.ExprId { index: 6 } }
+    ])
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Case {
+            strict: true, keyword_tests: false
+            test_expr: light_cljs.ir.ExprId { index: 6 }
+            branches: live_ep
+            default_branch: light_cljs.ir.OptExprId.none()
+        },
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let live_root = prog.push_expr1(light_cljs.ir.ExprId { index: 7 })
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Do(live_root), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Return, source_index: 0, compile_half: false
+    })
+    prog.root = light_cljs.ir.ExprId { index: 8 }
+
+    provide { light_cljs.program_facts.SerialTasks } {
+        let .Some((origins, _)) = compact_expressions_with_live_scratch(
+            mut prog, .None, [], light_cljs.scheduler.SLOTS_ONE
+        ) else { assert false; return }
+        assert origins.len() == 4
+    }
+    assert prog.exprs.len() == 4
+    assert prog.extra_exprs.len() == 1
+    assert prog.extra_local_inits.len() == 1
+    assert prog.extra_expr_pairs.len() == 1
+    assert prog.root.index == 3
+    if prog.exprs[1].kind is .Let { bindings: ls, body } {
+        assert ls.start == 0
+        assert prog.local_init_at(ls, 0).init.index == 0
+        assert body.index == 0
+    } else { assert false }
+    if prog.exprs[2].kind is .Case { test_expr, branches: bs, .. } {
+        assert test_expr.index == 1
+        assert bs.start == 0
+        assert prog.expr_pair_slice(bs)[0].first.index == 0
+        assert prog.expr_pair_slice(bs)[0].second.index == 1
+    } else { assert false }
+
+    let pprog = light_cljs.ir.Program.new()
+    pprog.locals.push(pf_test_local("p0"))
+    let live_ids: Vec<light_cljs.ir.ExprId> = []
+    let dead_count: u64 = 20000
+    for i in 0..dead_count {
+        let leaf = light_cljs.ir.ExprId { index: pprog.exprs.len() }
+        pprog.exprs.push(pf_test_num(i.to_f64(), 0))
+        let sp = pprog.push_expr1(leaf)
+        pprog.exprs.push(light_cljs.ir.Expr {
+            kind: .Vector(sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            context: .Value, source_index: 0, compile_half: false
+        })
+    }
+    let live_groups: u64 = 1000
+    for i in 0..live_groups {
+        let leaf = light_cljs.ir.ExprId { index: pprog.exprs.len() }
+        pprog.exprs.push(pf_test_num((i + 100).to_f64(), 0))
+        let v_sp = pprog.push_expr1(leaf)
+        let vec_id = light_cljs.ir.ExprId { index: pprog.exprs.len() }
+        pprog.exprs.push(light_cljs.ir.Expr {
+            kind: .Vector(v_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            context: .Value, source_index: 0, compile_half: false
+        })
+        let li_sp = pprog.push_local_init1(light_cljs.ir.LocalInit {
+            local: light_cljs.ir.LocalId { index: 0 }
+            init: vec_id
+        })
+        let let_id = light_cljs.ir.ExprId { index: pprog.exprs.len() }
+        pprog.exprs.push(light_cljs.ir.Expr {
+            kind: .Let { bindings: li_sp, body: vec_id },
+            span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            context: .Value, source_index: 0, compile_half: false
+        })
+        let ep_sp = pprog.push_expr_pairs([
+            light_cljs.ir.ExprPair { first: leaf, second: let_id }
+        ])
+        let case_id = light_cljs.ir.ExprId { index: pprog.exprs.len() }
+        pprog.exprs.push(light_cljs.ir.Expr {
+            kind: .Case {
+                strict: true, keyword_tests: false
+                test_expr: let_id
+                branches: ep_sp
+                default_branch: light_cljs.ir.OptExprId.none()
+            },
+            span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+            context: .Value, source_index: 0, compile_half: false
+        })
+        live_ids.push(case_id)
+    }
+    let root_sp = pprog.push_expr_slice(live_ids.view_of())
+    pprog.root = light_cljs.ir.ExprId { index: pprog.exprs.len() }
+    pprog.exprs.push(light_cljs.ir.Expr {
+        kind: .Do(root_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        context: .Return, source_index: 0, compile_half: false
+    })
+    assert pprog.exprs.len() >= 32768
+    provide { std.tasks.PoolTasks } {
+        let .Some((origins, _)) = compact_expressions_with_live_scratch(
+            mut pprog, .None, [], light_cljs.scheduler.Slots { count: 4 }
+        ) else { assert false; return }
+        assert origins.len() == live_groups * 4 + 1
+    }
+    assert pprog.exprs.len() == live_groups * 4 + 1
+    assert pprog.extra_exprs.len() == live_groups * 2
+    assert pprog.extra_local_inits.len() == live_groups
+    assert pprog.extra_expr_pairs.len() == live_groups
+    let .Do(pr_sp) = pprog.exprs[pprog.root.index].kind else { assert false; return }
+    assert pr_sp.count() == live_groups
+    let last_case = pprog.expr_at(pr_sp, live_groups - 1)
+    let .Case { test_expr: lc_t, branches: lc_b, .. } = pprog.exprs[last_case.index].kind else { assert false; return }
+    assert pprog.expr_pair_slice(lc_b)[0].second == lc_t
+    let .Let { bindings: lc_li, body: lc_v } = pprog.exprs[lc_t.index].kind else { assert false; return }
+    assert pprog.local_init_at(lc_li, 0).init == lc_v
+    let .Vector(lc_vs) = pprog.exprs[lc_v.index].kind else { assert false; return }
+    let .Number(last_val) = pprog.exprs[pprog.expr_at(lc_vs, 0).index].kind else { assert false; return }
+    assert last_val == (live_groups - 1 + 100).to_f64()
+}
+
+test "stage14 phase2a ExprKind and Expr compact sizes and helper pools" {
+    assert std.mem.size_of<light_cljs.ir.ExprKind>() <= 32
+    assert std.mem.size_of<light_cljs.ir.Expr>() <= 64
+
+    let none_e = light_cljs.ir.OptExprId.none()
+    assert none_e.is_none()
+    assert !none_e.is_some()
+    assert none_e.to_opt().is_none()
+    let some_e = light_cljs.ir.OptExprId.some(pf_test_eid(77))
+    assert some_e.is_some()
+    assert !some_e.is_none()
+    assert some_e.to_opt() == .Some(pf_test_eid(77))
+    assert light_cljs.ir.OptExprId.from_opt(.Some(pf_test_eid(5))).to_opt() == .Some(pf_test_eid(5))
+    assert light_cljs.ir.OptExprId.from_opt(.None).is_none()
+
+    let prog = light_cljs.ir.Program.new()
+    let s0 = prog.push_extra_str("propName")
+    let os_none = prog.push_opt_extra_str(.None)
+    let os_some = prog.push_opt_extra_str(.Some("qualMethod"))
+    assert prog.extra_str(s0) == "propName"
+    assert prog.opt_extra_str(os_none).is_none()
+    assert prog.opt_extra_str(os_some) is .Some(v) && v == "qualMethod"
+
+    prog.locals.push(pf_test_local("c0"))
+    prog.exprs.push(pf_test_num(1.0, 0))
+    let dead_fn = prog.push_fn_data(light_cljs.ir.FnData {
+        name: .Some(light_cljs.ir.LocalId { index: 0 })
+        methods: [light_cljs.ir.FnMethod {
+            params: [], rest: .None, body: pf_test_eid(0)
+            target: light_cljs.ir.RecurTargetId { index: 0 }
+            captures: [], asynchronous: false
+        }]
+    })
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Fn(dead_fn), span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Value, source_index: 0, compile_half: false
+    })
+    prog.exprs.push(pf_test_num(99.0, 0))
+    let live_try = prog.push_try_data(light_cljs.ir.TryData {
+        body: pf_test_eid(2), catches: [], finally_expr: .Some(pf_test_eid(2))
+    })
+    let cloned_try_kind = prog.clone_kind_value(.Try(live_try))
+    let .Try(cloned_tid) = cloned_try_kind else { assert false; return }
+    assert cloned_tid != live_try
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Try(cloned_tid), span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let live_fn = prog.push_fn_data(light_cljs.ir.FnData {
+        name: .None
+        methods: [light_cljs.ir.FnMethod {
+            params: [], rest: .None, body: pf_test_eid(3)
+            target: light_cljs.ir.RecurTargetId { index: 0 }
+            captures: [], asynchronous: false
+        }]
+    })
+    let prop_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Property { receiver: pf_test_eid(2), property: s0 }
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let fn_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Fn(live_fn), span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let live_jt = prog.push_js_template_data(light_cljs.ir.JsTemplateData {
+        segments: ["a", "b"]
+        args: prog.push_expr1(pf_test_eid(2))
+    })
+    let jt_id = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .JsTemplate(live_jt), span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Value, source_index: 0, compile_half: false
+    })
+    let r_sp = prog.push_expr3(prop_id, fn_id, jt_id)
+    prog.root = light_cljs.ir.ExprId { index: prog.exprs.len() }
+    prog.exprs.push(light_cljs.ir.Expr {
+        kind: .Do(r_sp), span: light_cljs.tokenizer.Span { start: 0, end: 0 }
+        context: .Return, source_index: 0, compile_half: false
+    })
+    provide { light_cljs.program_facts.SerialTasks } {
+        let .Some((origins, _)) = compact_expressions_with_live_scratch(
+            mut prog, .None, [], light_cljs.scheduler.SLOTS_ONE
+        ) else { assert false; return }
+        assert origins.len() == 6
+    }
+    assert prog.extra_fns.len() == 1
+    assert prog.extra_tries.len() == 1
+    assert prog.extra_js_templates.len() == 1
+    let .Property { receiver: pr, property: pp } = prog.exprs[2].kind else { assert false; return }
+    assert pr.index == 0
+    assert prog.extra_str(pp) == "propName"
+    let .Fn(cfid) = prog.exprs[3].kind else { assert false; return }
+    assert prog.fn_data(cfid).methods[0].body.index == 1
+    let .Try(ctid) = prog.exprs[1].kind else { assert false; return }
+    assert prog.try_data(ctid).body.index == 0
+    let .JsTemplate(cjtid) = prog.exprs[4].kind else { assert false; return }
+    assert prog.expr_at(prog.js_template_data(cjtid).args, 0).index == 0
 }

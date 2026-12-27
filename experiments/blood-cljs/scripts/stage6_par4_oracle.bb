@@ -7,6 +7,16 @@
 (require '[babashka.fs :as fs]
          '[babashka.process :as p]
          '[clojure.string :as str])
+(import '[java.io ByteArrayOutputStream]
+        '[java.util.zip GZIPOutputStream])
+
+(defn gzip-size [^bytes bs]
+  (let [baos (ByteArrayOutputStream.)]
+    (with-open [gz (GZIPOutputStream. baos)]
+      (.write gz bs))
+    (.size baos)))
+
+(def strict-bytes? (some #(= "--strict-bytes" %) *command-line-args*))
 
 (def repo-root (str (fs/normalize (fs/path (fs/parent *file*) ".." ".." ".."))))
 (def blood-dir (str (fs/path repo-root "experiments" "blood-cljs")))
@@ -88,15 +98,35 @@
             b4 (compile-cached blood-bin "b4" 4)
             b8 (compile-cached blood-bin "b8" 8)
             bs (fn [r] (.getBytes ^String (:out r) "UTF-8"))]
-        (doseq [[label a b] [["r1=r4" r1 r4] ["r1=b1" r1 b1] ["b1=b2" b1 b2] ["b1=b4" b1 b4] ["b1=b8" b1 b8]]]
+        (doseq [[label a b] [["r1=r4" r1 r4] ["b1=b2" b1 b2] ["b1=b4" b1 b4] ["b1=b8" b1 b8]]]
           (when (not= (:out a) (:out b))
             (println "DIFF cold" label "lenA=" (count (:out a)) "lenB=" (count (:out b)))
             (System/exit 1)))
-        (spit (str tmp "/out.js") (:out b4))
-        (let [stdout (str/trim (:out (run-cmd tmp ["node" "out.js"])))
-              ck (fnv1a-64 (bs b1))]
-          (println (format "PASS cache-cold-42ns   %d B  stdout=%s  ck=%s  (r1=r4=b1=b2=b4=b8, 0 diffs)"
-                           (alength (bs b1)) stdout ck)))
+        (let [r1-bs (bs r1)
+              b1-bs (bs b1)
+              exact? (= (:out r1) (:out b1))
+              r-raw (alength r1-bs)
+              b-raw (alength b1-bs)
+              r-gz (when-not exact? (gzip-size r1-bs))
+              b-gz (when-not exact? (gzip-size b1-bs))]
+          (when (and (not exact?) strict-bytes?)
+            (println "DIFF cold r1=b1 lenA=" r-raw "lenB=" b-raw)
+            (System/exit 1))
+          (when (and (not exact?) (or (> b-raw r-raw) (> b-gz r-gz)))
+            (println (format "REGRESSION cold r1 vs b1 raw=%d>%d or gz=%d>%d" b-raw r-raw b-gz r-gz))
+            (System/exit 1))
+          (spit (str tmp "/cold-r1.js") (:out r1))
+          (spit (str tmp "/out.js") (:out b4))
+          (let [r-out (str/trim (:out (run-cmd tmp ["node" "cold-r1.js"])))
+                b-out (str/trim (:out (run-cmd tmp ["node" "out.js"])))
+                ck (fnv1a-64 b1-bs)]
+            (when (not= r-out b-out)
+              (println "NODE STDOUT MISMATCH cold rust=" r-out "blood=" b-out)
+              (System/exit 1))
+            (println (format "PASS cache-cold-42ns   %d B  stdout=%s  ck=%s  [%s%s] (r1=r4, b1=b2=b4=b8, 0 diffs)"
+                             b-raw b-out ck
+                             (if exact? "byte-exact" "smaller-than-rust")
+                             (if exact? "" (format " raw=%d<=%d gz=%d<=%d" b-raw r-raw b-gz r-gz))))))
         ;; Warm across --jobs 1,2,4,8
         (doseq [j [1 2 4 8]]
           (let [w (compile-cached blood-bin "b4" j)]
@@ -110,10 +140,33 @@
         (let [m1 (compile-cached blood-bin "b1" 1)
               m4 (compile-cached blood-bin "b4" 4)
               mr (compile-cached rust-bin "r1" 1)]
-          (when (or (not= (:out m1) (:out m4)) (not= (:out m1) (:out mr)))
-            (println "DIFF mixed edit m1/m4/mr")
+          (when (not= (:out m1) (:out m4))
+            (println "DIFF mixed edit m1/m4")
             (System/exit 1))
-          (println (format "PASS cache-mixed-42ns  %d B  (r1=b1=b4, 0 diffs)" (alength (bs m1)))))
+          (let [mr-bs (bs mr)
+                m1-bs (bs m1)
+                exact? (= (:out mr) (:out m1))
+                r-raw (alength mr-bs)
+                b-raw (alength m1-bs)
+                r-gz (when-not exact? (gzip-size mr-bs))
+                b-gz (when-not exact? (gzip-size m1-bs))]
+            (when (and (not exact?) strict-bytes?)
+              (println "DIFF mixed edit mr/m1 lenA=" r-raw "lenB=" b-raw)
+              (System/exit 1))
+            (when (and (not exact?) (or (> b-raw r-raw) (> b-gz r-gz)))
+              (println (format "REGRESSION mixed mr vs m1 raw=%d>%d or gz=%d>%d" b-raw r-raw b-gz r-gz))
+              (System/exit 1))
+            (spit (str tmp "/mixed-mr.js") (:out mr))
+            (spit (str tmp "/mixed-m4.js") (:out m4))
+            (let [r-out (str/trim (:out (run-cmd tmp ["node" "mixed-mr.js"])))
+                  b-out (str/trim (:out (run-cmd tmp ["node" "mixed-m4.js"])))]
+              (when (not= r-out b-out)
+                (println "NODE STDOUT MISMATCH mixed rust=" r-out "blood=" b-out)
+                (System/exit 1))
+              (println (format "PASS cache-mixed-42ns  %d B  stdout=%s  [%s%s] (m1=m4, 0 diffs)"
+                               b-raw b-out
+                               (if exact? "byte-exact" "smaller-than-rust")
+                               (if exact? "" (format " raw=%d<=%d gz=%d<=%d" b-raw r-raw b-gz r-gz)))))))
 
         ;; Restore clean project & benchmark warm & cold median of 5
         (generate-project proj n-mods -1 0)

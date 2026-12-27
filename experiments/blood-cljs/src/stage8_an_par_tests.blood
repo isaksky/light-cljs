@@ -352,11 +352,13 @@ test "stage8g local defs before macro run on engine overlay without bail" {
                 return
             }
             let (ov_res, _mh_back, bail, poison) = provide { light_cljs.build_services.ResourceIo.Absent } {
-                job.analyze_overlay_with_host_io(
+                let ws = light_cljs.analyzer.WorkerScratch.new()
+                job.analyze_overlay_with_host_io_scratch_gs(
                     move icons,
-                    true,
+                    light_cljs.analyzer.OverlayAnalysisFlags { is_entry_result: true, needs_gensym_scope: true },
                     light_cljs.compiler_reader.CoreBindings.new(),
-                    move mh
+                    move mh,
+                    mut ws
                 )
             }
             wave.release()

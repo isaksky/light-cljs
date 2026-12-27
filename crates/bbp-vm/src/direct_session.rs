@@ -278,6 +278,7 @@ fn default_heap() -> Heap {
         intrinsics: ArenaVec::new(),
         intrinsic_keys: compiler_intrinsics::IntrinsicKeys::default(),
         buffer_end: 0i64,
+        buffer_grant: i64::MAX,
         buffer_data: ArenaVec::new(),
         code: Code::default(),
         identity: 0i64,
@@ -820,6 +821,7 @@ impl DirectSession {
             grant = share_override;
         }
         s.core.grant = grant;
+        s.heap.buffer_grant = grant;
 
         let mut entry = roots[0].value;
         let lexicals = roots[1].value;
@@ -889,6 +891,7 @@ impl DirectSession {
                     return self.core.fail_and_close_core(&mut self.heap, b"Invalid BBP heap grant");
                 }
                 self.core.grant = offered;
+                self.heap.buffer_grant = offered;
                 if needed > self.core.grant {
                     return self.core.memory_and_close_core(&mut self.heap, b"JavaScript memory limit exceeded");
                 }
@@ -1019,6 +1022,7 @@ impl DirectSession {
                 .fail_and_close_core(&mut self.heap, b"Invalid BBP heap grant");
         }
         self.core.grant = offered;
+        self.heap.buffer_grant = offered;
         if needed > self.core.grant {
             return self
                 .core
@@ -1272,6 +1276,7 @@ impl DirectSession {
             }
             return self.core.fail_and_close_core(&mut self.heap, b"Invalid BBP project snapshot");
         }
+        self.heap.buffer_grant = self.core.grant;
         let required = session_common::heap_table_bytes(&self.heap)
             .wrapping_add(bbp_rt::bytes_of(&self.core.templates[..]).len() as i64);
         application::enable_caches(&mut self.heap, self.core.grant.wrapping_sub(required));

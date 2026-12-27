@@ -2727,7 +2727,7 @@ mod engine_tests {
         evaluator.begin_operation(&short).unwrap();
         // The lookahead keeps the regexp on V8's backtracking engine.
         let work =
-            "(()=>{try { /^(?=a)(a+)+$/.test('a'.repeat(30)+'!'); } catch(e) {} return 42;})()";
+            "(()=>{while(true){try { /^(?=a)(a+)+$/.test('a'.repeat(30)+'!'); } catch(e) {}}})()";
         let error = evaluator.evaluate_js(work).unwrap_err();
         assert!(error.0.contains("deadline exceeded"), "{error}");
         assert!(

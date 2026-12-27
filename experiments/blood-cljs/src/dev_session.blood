@@ -800,10 +800,6 @@ pub fn DevSession.take_observation_log(mut s: DevSession) -> light_cljs.dependen
     s.compiler.take_observation_log()
 }
 
-pub fn DevSession.collect_garbage(mut s: DevSession) {
-    s.compiler.state.macro_host.collect_garbage()
-}
-
 pub fn DevSession.collect_garbage_if_dirty(mut s: DevSession) needs { bbp.host.sys.BbpHostSys } {
     s.compiler.state.macro_host.collect_garbage_if_dirty()
 }

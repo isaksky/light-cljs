@@ -378,7 +378,9 @@ test "parallel prepare and emit are deterministic across slots 1 2 4 8" {
 
             // Direct per-pass determinism checks on fresh programs.
             let p_direct = parse_and_analyze(src)?
-            let _ = light_cljs.program_fragment.compact_expressions_with_slots(mut p_direct, slots)
+            let empty_c: Vec<bool> = []
+            let empty_p: Vec<bool> = []
+            let _ = light_cljs.program_fragment.compact_expressions_in_place_scratch(mut p_direct, mut empty_c, mut empty_p, .None, [], slots)
             if wi == 0 {
                 ref_exprs = p_direct.exprs.len()
                 assert ref_exprs > 8192
@@ -388,15 +390,15 @@ test "parallel prepare and emit are deterministic across slots 1 2 4 8" {
             let top: Vec<light_cljs.ir.ExprId> = []
             light_cljs.ir.flatten_top_level(p_direct, p_direct.root, mut top)
             assert top.len() >= 64
-            let _ = light_cljs.program_facts.ProgramFacts.new_light_with_slots(p_direct, top, slots)
-            let facts = light_cljs.program_facts.ProgramFacts.new_with_slots(p_direct, top, slots)
+            let _ = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(p_direct, top, .None, [], false, [], slots)
+            let facts = light_cljs.program_facts.ProgramFacts.new_with_emitted_with_slots_scratch(p_direct, top, .None, [], false, [], slots)
             let built = light_cljs.folding.built_literals_with_slots(p_direct, slots)
             let _ = light_cljs.folding.fold_with_facts_with_slots(mut p_direct, mut built, facts, ops, slots)
             let top2: Vec<light_cljs.ir.ExprId> = []
             light_cljs.ir.flatten_top_level(p_direct, p_direct.root, mut top2)
-            let facts2 = light_cljs.program_facts.ProgramFacts.new_with_slots(p_direct, top2, slots)
+            let facts2 = light_cljs.program_facts.ProgramFacts.new_with_emitted_with_slots_scratch(p_direct, top2, .None, [], false, [], slots)
             let cs_inl = light_cljs.call_shapes.analyze_for_inlining_with_slots(p_direct, ops, [], slots)
-            let closed = light_cljs.call_shapes.closed_functions_with_slots(p_direct, ops, [], slots)
+            let (closed, _) = light_cljs.call_shapes.closed_functions_with_slots_scratch(p_direct, ops, [], [], slots)
             let inf = light_cljs.inference.Inference.new_with_slots(p_direct, ops, move facts2, closed, slots)
             let cs_inf = light_cljs.call_shapes.analyze_with_inference_with_slots(p_direct, ops, inf, [], slots)
             let cands: Vec<bool> = Vec.with_capacity(p_direct.exprs.len())

@@ -121,7 +121,9 @@ priv fn run_step_full(
     }
     let inc_key = light_cljs.incremental_prepare.compute_build_key(
         light_cljs.compile_cache.blood_compiler_id(.None),
-        app_opts.optimize, app_opts.pseudo_names, assertions_enabled, app_opts.runtime_key,
+        app_opts.optimize,
+        light_cljs.incremental_prepare.BuildKeyFlags { pseudo_names: app_opts.pseudo_names, assertions_enabled },
+        app_opts.runtime_key,
         app_opts.defines.view_of(), cc.compiled.program, m.fingerprint()
     )
     let miss_names: Vec<str> = []
@@ -872,7 +874,9 @@ priv fn compile_emit_cached(
     let out_key = cc.output_cache.key(eopts)
     let inc_key = light_cljs.incremental_prepare.compute_build_key(
         light_cljs.compile_cache.blood_compiler_id(build_id_opt),
-        .Advanced, false, false, .None, [], cc.compiled.program, m.fingerprint()
+        .Advanced,
+        light_cljs.incremental_prepare.BuildKeyFlags { pseudo_names: false, assertions_enabled: false },
+        .None, [], cc.compiled.program, m.fingerprint()
     )
     let ctx = light_cljs.application.PrepareContext.embedded()
     let js = light_cljs.application.prepare_owned_application_ctx(

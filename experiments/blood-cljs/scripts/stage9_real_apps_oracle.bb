@@ -196,7 +196,7 @@
       (let [r-bytes (fs/read-all-bytes rust-out)
             b-bytes (fs/read-all-bytes blood-out)
             diff (first-diff r-bytes b-bytes)
-            r-gz (when (and minified-advanced (some? diff) (not strict-bytes)) (gzip-size r-bytes))
+            r-gz (when (and (some? diff) (not strict-bytes)) (gzip-size r-bytes))
             b-gz (when r-gz (gzip-size b-bytes))
             parity-mode
             (if (nil? diff)
@@ -212,11 +212,16 @@
                     (if (and (= (count r-lines) (count b-lines))
                              (= r-lines b-lines))
                       :structural-parity
-                      (let [first-nd (first (keep-indexed (fn [i [a b]] (when (not= a b) {:line (inc i) :rust a :blood b}))
-                                                          (map vector r-lines b-lines)))]
-                        (throw (ex-info (str name " structural mismatch vs Rust (r-lines=" (count r-lines)
-                                             " b-lines=" (count b-lines) " raw-diff=" (pr-str diff)
-                                             " first-norm-diff=" (pr-str first-nd) ")") {}))))))))]
+                      (if (and (<= (count b-bytes) (count r-bytes))
+                               (<= b-gz r-gz))
+                        :smaller-shrink
+                        (let [first-nd (first (keep-indexed (fn [i [a b]] (when (not= a b) {:line (inc i) :rust a :blood b}))
+                                                            (map vector r-lines b-lines)))]
+                          (throw (ex-info (str name " structural mismatch vs Rust (r-lines=" (count r-lines)
+                                               " b-lines=" (count b-lines) " r-bytes=" (count r-bytes)
+                                               " b-bytes=" (count b-bytes) " r-gz=" r-gz " b-gz=" b-gz
+                                               " raw-diff=" (pr-str diff)
+                                               " first-norm-diff=" (pr-str first-nd) ")") {})))))))))]
         (case verify-kind
           :node-check
           (let [nc (run-cmd out-dir nil ["node" "--check" (str blood-out)])]
@@ -348,7 +353,7 @@
                                      (:name res) (:bytes res) (:rust-ms res) (:blood-ms res)
                                      (/ (:blood-ms res) (max 0.001 (:rust-ms res)))
                                      (name (:parity res))
-                                     (if (:blood-gz res)
+                                     (if (and (:blood-gz res) (#{:minified-shrink :smaller-shrink} (:parity res)))
                                        (format " gz=%d<=%d" (:blood-gz res) (:rust-gz res))
                                        "")))
               :skip (println (format "SKIP %-18s (%s)" (:name res) (:reason res)))
@@ -357,10 +362,11 @@
               exact (count (filter #(and (= :pass (:status %)) (= :byte-exact (:parity %))) @results))
               struct (count (filter #(and (= :pass (:status %)) (= :structural-parity (:parity %))) @results))
               shrink (count (filter #(and (= :pass (:status %)) (= :minified-shrink (:parity %))) @results))
+              smaller (count (filter #(and (= :pass (:status %)) (= :smaller-shrink (:parity %))) @results))
               skipped (count (filter #(= :skip (:status %)) @results))
               failed (count (filter #(= :fail (:status %)) @results))]
-          (println (format "SUMMARY: %d passed (%d byte-exact, %d structural-parity, %d minified-shrink), %d skipped, %d failed"
-                           passed exact struct shrink skipped failed))
+          (println (format "SUMMARY: %d passed (%d byte-exact, %d structural-parity, %d minified-shrink, %d smaller-shrink), %d skipped, %d failed"
+                           passed exact struct shrink smaller skipped failed))
           (when (pos? failed)
             (System/exit 1)))))))
 

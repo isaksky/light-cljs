@@ -188,7 +188,7 @@ test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
                 // 1. Edit demo.util only -> demo.util + demo.always recompile; demo.app untouched.
                 let util_path = std.path.join_in(flavor, src_dir, "demo/util.cljs")
                 write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v \"v2\")\n")?
-                let r1 = ws.step([util_path.clone()], [])
+                let r1 = ws.step([util_path.clone()], [], .Server)
                 assert r1.did_work && r1.error.is_none()
                 assert r1.recompiled.contains("demo.util")
                 assert r1.recompiled.contains("demo.always")
@@ -201,18 +201,18 @@ test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
                 let map_path = "$js_path.map"
                 let old_map = std.sys.Fs.read_text(map_path)?
                 write_file_in(src_dir, "demo/util.cljs", "(ns demo.util) ; comment\n(def, v  \"v2\")\n")?
-                let noop = ws.step([util_path.clone()], [])
+                let noop = ws.step([util_path.clone()], [], .Server)
                 assert noop.did_work && noop.error.is_none()
                 assert noop.recompiled.is_empty() && noop.delta.is_empty() && noop.updated_units.is_empty()
                 assert std.sys.Fs.read_text(js_path)? == util_js
                 assert std.sys.Fs.read_text(map_path)? == old_map
                 write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v \"v2 ; literal\")\n")?
-                assert ws.step([util_path.clone()], []).recompiled.contains("demo.util")
+                assert ws.step([util_path.clone()], [], .Server).recompiled.contains("demo.util")
                 assert std.sys.Fs.read_text(js_path)?.contains("v2 ; literal")
                 // 2. Edit demo.once -> compiles to disk, excluded from SSE delta.
                 let once_path = std.path.join_in(flavor, src_dir, "demo/once.cljs")
                 write_file_in(src_dir, "demo/once.cljs", "(ns ^:dev/once demo.once)\n(def o \"o2\")\n")?
-                let r2 = ws.step([once_path], [])
+                let r2 = ws.step([once_path], [], .Server)
                 assert r2.did_work && r2.error.is_none()
                 assert r2.recompiled.contains("demo.once")
                 let delta_has_once = for i in 0..r2.delta.len() {
@@ -223,7 +223,7 @@ test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
                 // 3. Edit macro ns -> consumer demo.use-mac recompiled automatically.
                 let mac_path = std.path.join_in(flavor, src_dir, "demo/mac.cljs")
                 write_file_in(src_dir, "demo/mac.cljs", "(ns demo.mac)\n(defmacro tag [] \"m2\")\n")?
-                let r3 = ws.step([mac_path], [])
+                let r3 = ws.step([mac_path], [], .Server)
                 assert r3.did_work && r3.error.is_none()
                 assert r3.recompiled.contains("demo.mac")
                 assert r3.recompiled.contains("demo.use-mac")
@@ -232,23 +232,23 @@ test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
 
                 // 4. Compile error preserves previous demo.util.js and recovers on fix.
                 write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v (\n")?
-                let r4 = ws.step([util_path.clone()], [])
+                let r4 = ws.step([util_path.clone()], [], .Server)
                 assert r4.did_work && r4.error.is_some()
                 let util_after_err = std.sys.Fs.read_text(std.path.join_in(flavor, out_dir, "demo.util.js"))?
                 assert util_after_err.contains("v2")
 
                 // Restoring the last good source still clears the pending error.
                 write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v \"v2 ; literal\")\n")?
-                let restored = ws.step([util_path.clone()], [])
+                let restored = ws.step([util_path.clone()], [], .Server)
                 assert restored.error.is_none() && restored.recompiled.contains("demo.util")
                 write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v \"v3\")\n")?
-                let r5 = ws.step([util_path], [])
+                let r5 = ws.step([util_path], [], .Server)
                 assert r5.did_work && r5.error.is_none()
                 let util_after_fix = std.sys.Fs.read_text(std.path.join_in(flavor, out_dir, "demo.util.js"))?
                 assert util_after_fix.contains("v3")
                 // A new macro dependency must see the latest parked helper.
                 write_file_in(src_dir, "demo/mac.cljs", "(ns demo.mac (:require [demo.util :as u]))\n(defmacro tag [] u/v)\n")?
-                let late = ws.step([std.path.join_in(flavor, src_dir, "demo/mac.cljs")], [])
+                let late = ws.step([std.path.join_in(flavor, src_dir, "demo/mac.cljs")], [], .Server)
                 if late.error is .Some(msg) { dbg(msg.clone()) }
                 assert late.error.is_none()
                 assert std.sys.Fs.read_text(std.path.join_in(flavor, out_dir, "demo.use-mac.js"))?.contains("v3")

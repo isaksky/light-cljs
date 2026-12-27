@@ -56,17 +56,21 @@ test "stage11 watch reload keeps delta_log empty, retained exprs bounded, and li
 
     // Verify real live_counts and value_roots on DevSession after macro expansion + GC.
     provide { std.sys.MemFs } {
-        let ds = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
-        assert ds.live_counts() == light_cljs.compile_stats.LiveCounts.zero()
-        assert ds.value_roots() == 0
-        let acts = ds.source(light_cljs.source_provider.SourceInput.new("demo/m.cljs", "(ns demo.m)\n(defmacro inc3 [x] `(+ ~x 3))\n(inc3 39)\n"))
-        assert !acts.is_empty()
-        ds.collect_garbage()
-        let lc = ds.live_counts()
-        assert lc.engines == 1
-        assert lc.engine_handles == 5
-        assert lc.bridge_payloads == 0
-        assert ds.value_roots() == 0
+        provide { std.Unsafe } {
+            provide { bbp.host.sys.BbpHostSys } {
+                let ds = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
+                assert ds.live_counts() == light_cljs.compile_stats.LiveCounts.zero()
+                assert ds.value_roots() == 0
+                let acts = ds.source(light_cljs.source_provider.SourceInput.new("demo/m.cljs", "(ns demo.m)\n(defmacro inc3 [x] `(+ ~x 3))\n(inc3 39)\n"))
+                assert !acts.is_empty()
+                ds.collect_garbage_if_dirty()
+                let lc = ds.live_counts()
+                assert lc.engines == 1
+                assert lc.engine_handles == 5
+                assert lc.bridge_payloads == 0
+                assert ds.value_roots() == 0
+            }
+        }
     }
 }
 
@@ -169,24 +173,29 @@ test "stage11 eval_cli resolve_effective_roots honors deps.edn, light-cljs.edn, 
     }
 }
 
-test "stage11 eval_cli eval_cljs_source formats parse and analysis errors cleanly" {
-    provide { std.Unsafe } {
-        provide { bbp.host.sys.BbpHostSys } {
-            let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
-            match light_cljs.eval_cli.eval_cljs_source("<text>.cljc", "(+ 1", opts) {
-                .Ok(_) => assert false
-                .Err(msg) => {
-                    assert msg.contains("unexpected end of input")
-                    assert !msg.contains("ParseErrorKind")
-                    assert !msg.contains("AnalysisErrorKind")
-                }
-            }
-            match light_cljs.eval_cli.eval_cljs_source("<text>.cljc", "(def 123 456)", opts) {
-                .Ok(_) => assert false
-                .Err(msg) => {
-                    assert msg.contains("binding must be an unqualified symbol")
-                    assert !msg.contains("AnalysisErrorKind")
-                    assert !msg.contains("ParseErrorKind")
+test "stage11 eval_cli eval_cljs_source_mode formats parse and analysis errors cleanly" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.Unsafe } {
+                provide { bbp.host.sys.BbpHostSys } {
+                    let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
+                    let mode = light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: false, stream_io: false }
+                    match light_cljs.eval_cli.eval_cljs_source_mode("<text>.cljc", "(+ 1", opts, mode) {
+                        .Ok(_) => assert false
+                        .Err((_, _, msg)) => {
+                            assert msg.contains("unexpected end of input")
+                            assert !msg.contains("ParseErrorKind")
+                            assert !msg.contains("AnalysisErrorKind")
+                        }
+                    }
+                    match light_cljs.eval_cli.eval_cljs_source_mode("<text>.cljc", "(def 123 456)", opts, mode) {
+                        .Ok(_) => assert false
+                        .Err((_, _, msg)) => {
+                            assert msg.contains("binding must be an unqualified symbol")
+                            assert !msg.contains("AnalysisErrorKind")
+                            assert !msg.contains("ParseErrorKind")
+                        }
+                    }
                 }
             }
         }

@@ -127,7 +127,7 @@ pub fn EngineSnapOpt.try_fork_slot(
 pub fn EngineSnapOpt.try_fork_slot_io(
     e: EngineSnapOpt
     mut slot: light_cljs.compilation_session.EngineWorkerSlot
-) -> bool needs { light_cljs.build_services.ResourceIo } {
+) -> bool {
     e.try_fork_slot_with_base_io(mut slot, [])
 }
 
@@ -136,7 +136,7 @@ pub fn EngineSnapOpt.try_fork_slot_with_base_locked_io(
     mut slot: light_cljs.compilation_session.EngineWorkerSlot
     base_bbps: [u8]
     boot_lock: view std.sync.Shared<std.sync.Mutex<u8>>
-) -> bool needs { light_cljs.build_services.ResourceIo } {
+) -> bool {
     match e {
         .Some(es) => {
             let ok = false
@@ -160,7 +160,7 @@ pub fn EngineSnapOpt.try_fork_slot_with_base_io(
     e: EngineSnapOpt
     mut slot: light_cljs.compilation_session.EngineWorkerSlot
     base_bbps: [u8]
-) -> bool needs { light_cljs.build_services.ResourceIo } {
+) -> bool {
     match e {
         .Some(es) => {
             let ok = false
@@ -1303,7 +1303,8 @@ pub fn execute_plain_top_level_work(
     }
     item_engine_snap.release()
     let inp = std.Box.take(mut item_input)
-    let (res, bail) = item_job.analyze_overlay_owned(move inp, item_is_entry, move core_bindings)
+    let ws = light_cljs.analyzer.WorkerScratch.new()
+    let (res, bail) = item_job.analyze_overlay_owned_with_scratch(move inp, item_is_entry, move core_bindings, mut ws)
     if bail {
         return (
             TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
@@ -1439,7 +1440,14 @@ pub fn execute_engine_top_level_work_io(
     } = move item
     item_engine_snap.release()
     let inp = std.Box.take(mut item_input)
-    let (res, mh_back, bail, poison) = item_job.analyze_overlay_with_host_io_gs(move inp, item_is_entry, move core_bindings, move mh, item_needs_gs)
+    let ws = light_cljs.analyzer.WorkerScratch.new()
+    let (res, mh_back, bail, poison) = item_job.analyze_overlay_with_host_io_scratch_gs(
+        move inp,
+        light_cljs.analyzer.OverlayAnalysisFlags { is_entry_result: item_is_entry, needs_gensym_scope: item_needs_gs },
+        move core_bindings,
+        move mh,
+        mut ws
+    )
     if bail {
         return (
             TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },
@@ -1505,7 +1513,13 @@ pub fn execute_engine_top_level_work_io_with_scratch(
     } = move item
     item_engine_snap.release()
     let inp = std.Box.take(mut item_input)
-    let (res, mh_back, bail, poison) = item_job.analyze_overlay_with_host_io_scratch_gs(move inp, item_is_entry, move core_bindings, move mh, mut ws, item_needs_gs)
+    let (res, mh_back, bail, poison) = item_job.analyze_overlay_with_host_io_scratch_gs(
+        move inp,
+        light_cljs.analyzer.OverlayAnalysisFlags { is_entry_result: item_is_entry, needs_gensym_scope: item_needs_gs },
+        move core_bindings,
+        move mh,
+        mut ws
+    )
     if bail {
         return (
             TopLevelResultMsg { source_index: item_src_idx, outcome: .NeedCoordinator { retry: false } },

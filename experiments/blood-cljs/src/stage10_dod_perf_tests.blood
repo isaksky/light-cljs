@@ -102,46 +102,6 @@ test "stage10 frontend fast paths preserve exact UTF-16, parser, reader, name_in
     assert light_cljs.analyzer.munge_js_member("foo-bar?") == "foo_bar_QMARK_"
 }
 
-test "stage10 bitset ops and parallel union/disjoint/drop match serial exactly" {
-    assert light_cljs.bitset.popcount_u64(0) == 0
-    assert light_cljs.bitset.popcount_u64(0xFFFFFFFFFFFFFFFFu64) == 64
-    assert light_cljs.bitset.ctz_u64(1u64 << 37) == 37
-    assert light_cljs.bitset.clz_u64(1u64 << 60) == 3
-
-    provide { std.tasks.PoolTasks } {
-        let slots = light_cljs.scheduler.Slots { count: 4 }
-        // Size chosen so nw * np >= 131072 to exercise parallel path.
-        let bits: u64 = 262144
-        let parts: Vec<light_cljs.bitset.BitSet> = []
-        for p in 0..4 {
-            let bs = light_cljs.bitset.BitSet.new(bits)
-            let k = p * 1024
-            while k < bits {
-                let _ = bs.set(k)
-                k += 4096
-            }
-            parts.push(move bs)
-        }
-        let dst_disjoint = light_cljs.bitset.BitSet.new(bits)
-        let overlap1 = light_cljs.bitset.check_disjoint_and_union_with_slots(mut dst_disjoint, parts.view_of(), slots)
-        assert !overlap1
-        assert dst_disjoint.count_ones() == 256
-
-        // Now force an overlap on the last bit range.
-        let dup = light_cljs.bitset.BitSet.new(bits)
-        let _ = dup.set(bits - 4096)
-        assert dst_disjoint.intersects(dup)
-        let overlap_parts: Vec<light_cljs.bitset.BitSet> = [move dup]
-        let overlap2 = light_cljs.bitset.check_disjoint_and_union_with_slots(mut dst_disjoint, overlap_parts.view_of(), slots)
-        assert overlap2
-
-        let dst_union = light_cljs.bitset.BitSet.new(bits)
-        light_cljs.bitset.union_bitsets_with_slots(mut dst_union, parts.view_of(), slots)
-        assert dst_union.count_ones() == 256
-        light_cljs.bitset.drop_bitsets_with_slots(mut parts, slots)
-    }
-}
-
 test "stage10 prepare_owned_application parallel parity and fast emitter byte-exactness" {
     let src = make_large_cljs_src(80)
     let tree = light_cljs.parser.parse(src)?

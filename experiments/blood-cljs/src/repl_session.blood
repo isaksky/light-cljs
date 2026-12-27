@@ -819,7 +819,7 @@ pub fn ReplSession.eval_form_text(
     s.eval_form_internal(file_name, form_src, line_no, col_no, true)
 }
 
-pub fn ReplSession.eval_form_text_jit(
+priv fn ReplSession.eval_form_text_jit(
     mut s: ReplSession
     mut mc: bbp.vm.jit_method_rt.MethodCache
     file_name: str
@@ -964,4 +964,21 @@ pub fn ReplSession.eval_script_source(
         last_printed = move step.printed
     }
     .Ok((move out_bytes, move err_bytes, move last_printed))
+}
+
+test "stage8 ReplSession eval_form_text_jit executes recursive fn under MethodCache" {
+    provide { std.sys.Host } {
+        provide { std.Unsafe } {
+            provide { bbp.host.sys.BbpHostSys } {
+                let opts = light_cljs.eval_cli.EvalCliOptions.new(true)
+                let .Ok(rs) = ReplSession.new_cached(opts, []) else { assert false; return }
+                let mc = bbp.vm.jit_method_rt.MethodCache.new()
+                let o1 = rs.eval_form_text_jit(mut mc, "<jit-repl>", "(defn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))", 1, 1)
+                assert o1.ok
+                let o2 = rs.eval_form_text_jit(mut mc, "<jit-repl>", "(fib 15)", 2, 1)
+                assert o2.ok && o2.printed == "610"
+                mc.destroy()
+            }
+        }
+    }
 }

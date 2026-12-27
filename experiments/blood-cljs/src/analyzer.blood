@@ -1390,7 +1390,7 @@ pub const SCOPED_GENSYM_SHIM_JS: str = "(r) => { const g = globalThis; if (g.__l
 
 pub fn install_scoped_gensym_shim_io(
     mut mh: light_cljs.macro_host.MacroHost
-) needs { light_cljs.build_services.ResourceIo } {
+) {
     let op = light_cljs.macro_host.MacroDeltaOp.EvalUnit {
         unit_js: SCOPED_GENSYM_SHIM_JS
         gsp: []
@@ -1402,7 +1402,7 @@ pub fn set_macro_gensym_scope_io(
     mut mh: light_cljs.macro_host.MacroHost
     scope_id: u64
     sub: u64
-) needs { light_cljs.build_services.ResourceIo } {
+) {
     let op = light_cljs.macro_host.MacroDeltaOp.SetGensymScope { scope_id, sub }
     let _ = mh.apply_delta_slice_io([move op])
 }
@@ -2374,13 +2374,18 @@ pub fn NamespaceAnalysis.analyze_one_owned_io(
     na.analyze_one_owned_io_inner(move inp, is_entry_result, true, false)?
 }
 
+@derive(Copy)
+pub struct PrecheckedAnalyzeFlags {
+    pub is_entry_result: bool
+    pub inline_macro_deferred: bool
+}
+
 pub fn NamespaceAnalysis.analyze_one_owned_io_prechecked(
     mut na: NamespaceAnalysis,
     move inp: NamespaceInput,
-    is_entry_result: bool,
-    inline_macro_deferred: bool
+    flags: PrecheckedAnalyzeFlags
 ) -> Vec<LazySiteRef> needs { light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
-    na.analyze_one_owned_io_inner(move inp, is_entry_result, false, inline_macro_deferred)?
+    na.analyze_one_owned_io_inner(move inp, flags.is_entry_result, false, flags.inline_macro_deferred)?
 }
 
 priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
@@ -3505,44 +3510,6 @@ pub fn NamespaceAnalysis.flush_deferred_macro_hydration(mut na: NamespaceAnalysi
         na.macro_host.refresh_macro_dep_ns(na.program)
         na.reconcile_classify_flag()
     }
-}
-
-pub fn NamespaceAnalysis.install_owned_cached_batch_with_macros(
-    mut na: NamespaceAnalysis,
-    move items: Vec<Option<(light_cljs.namespace_artifact.NamespaceArtifact, light_cljs.artifact_install.InstallSource, u64)>>,
-    expected_has_macros: [bool],
-    mut index: light_cljs.artifact_install.InstallIndex,
-    record_fn_vars: bool,
-    hydrate_for_eval: bool,
-    slots: light_cljs.scheduler.Slots
-) -> (u64, Option<(u64, str)>, Vec<bool>) needs { std.tasks.Tasks } {
-    let len_items: Vec<Option<(light_cljs.namespace_artifact.NamespaceArtifact, light_cljs.artifact_install.BatchInstallSource, u64)>> = Vec.with_capacity(items.len())
-    std.Vec.drain_with(move items) { move opt =>
-        match move opt {
-            .Some((art, src, idx)) => {
-                let ch_len: Option<(str, u64)> = match src.compile_half {
-                    .Some((cp, ct)) => .Some((move cp, ct.len()))
-                    .None => .None
-                }
-                len_items.push(.Some((move art, light_cljs.artifact_install.BatchInstallSource {
-                    ns_name: move src.ns_name
-                    path: move src.path
-                    source_len: src.text.len()
-                    compile_half: move ch_len
-                    entry: src.entry
-                    options: src.options
-                }, idx)))
-            }
-            .None => len_items.push(.None)
-        }
-    }
-    na.install_owned_cached_batch_len_with_macros(
-        move len_items,
-        expected_has_macros,
-        mut index,
-        CachedBatchInstallFlags { record_fn_vars, hydrate_for_eval, defer_name_index: false, skip_post_expr_scans: false, skip_macro_scans: false },
-        slots
-    )
 }
 
 @derive(Copy, Eq, Show)

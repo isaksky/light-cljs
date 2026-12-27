@@ -191,7 +191,7 @@ test "stage7z ReplSession cached boot, option isolation, and GC rebind" {
     }
 }
 
-test "stage8 BBPS v2 decode_lazy fork, run_script_jit, and ReplSession eval_form_text_jit" {
+test "stage8 BBPS v2 decode_lazy fork and run_script_jit" {
     provide { std.sys.Host } {
         provide { std.Unsafe } {
             provide { bbp.host.sys.BbpHostSys } {
@@ -216,16 +216,6 @@ test "stage8 BBPS v2 decode_lazy fork, run_script_jit, and ReplSession eval_form
                     .Ok(res) => assert res.outcome == .Passed
                     .Err(_) => assert false
                 }
-
-                // 3. ReplSession.eval_form_text_jit executes recursive fn under persistent MethodCache.
-                let opts = light_cljs.eval_cli.EvalCliOptions.new(true)
-                let .Ok(rs) = light_cljs.repl_session.ReplSession.new_cached(opts, []) else { assert false; return }
-                let mc = bbp.vm.jit_method_rt.MethodCache.new()
-                let o1 = rs.eval_form_text_jit(mut mc, "<jit-repl>", "(defn fib [n] (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))", 1, 1)
-                assert o1.ok
-                let o2 = rs.eval_form_text_jit(mut mc, "<jit-repl>", "(fib 15)", 2, 1)
-                assert o2.ok && o2.printed == "610"
-                mc.destroy()
             }
         }
     }

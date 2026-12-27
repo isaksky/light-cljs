@@ -37,8 +37,6 @@ use crate::canonical_json::canonical;
 
 #[test]
 fn independent_runtime_maps_preserve_complete_order_effects_and_recovery() {
-    #[cfg(light_native)]
-    let context = crate::embedded_js::EmbeddedJs::new();
     let catalog = include_str!("../fixtures/contracts/runtime-map-traversal-contracts.json");
     let extract = format!(
         "(() => {{ const c=JSON.parse({catalog:?}); return c.sources.filter(s => !c.nonpassing_neighbors[s.id]).map(s => [s.id,s.source,JSON.stringify(c.canonical_expected.find(p=>p.id===s.id))]); }})()"
@@ -76,6 +74,8 @@ fn independent_runtime_maps_preserve_complete_order_effects_and_recovery() {
                 include_str!("../support/sci_execution_observation.js")
             );
             #[cfg(light_native)]
+            let context = crate::embedded_js::EmbeddedJs::new();
+            #[cfg(light_native)]
             let raw = context
                 .string(&script)
                 .unwrap_or_else(|error| panic!("{id}, macro={phase}: {error}"));
@@ -87,10 +87,7 @@ fn independent_runtime_maps_preserve_complete_order_effects_and_recovery() {
             // Sort JSON object property names only. Collection tags, every
             // sequence position, effects and output remain exact and complete.
             #[cfg(light_native)]
-            {
-                assert_eq!(canonical(&raw), canonical(expected), "{id}, macro={phase}");
-                context.collect_garbage();
-            }
+            assert_eq!(canonical(&raw), canonical(expected), "{id}, macro={phase}");
         }
     }
     for source in [
@@ -124,7 +121,7 @@ fn independent_runtime_maps_preserve_complete_order_effects_and_recovery() {
             .unwrap();
             assert_eq!(node(&js), "42");
             #[cfg(light_native)]
-            assert_eq!(context.number(&js).unwrap(), 42.0);
+            assert_eq!(crate::embedded_js::EmbeddedJs::new().number(&js).unwrap(), 42.0);
         }
     }
 }

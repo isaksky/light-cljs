@@ -1874,15 +1874,20 @@ priv fn decode_sections_inner(
     move artifact
 }
 
+@derive(Copy)
+pub struct DecodeSectionFlags {
+    pub verify_sections: bool
+    pub check_depth: bool
+}
+
 pub fn decode_sections_from_manifest(
     bytes: [u8],
     move manifest: light_cljs.artifact_codec.Manifest,
     limits: light_cljs.artifact_codec.DecodeLimits,
-    verify_sections: bool,
-    check_depth: bool
+    flags: DecodeSectionFlags
 ) -> (light_cljs.artifact_codec.Manifest, light_cljs.namespace_artifact.NamespaceArtifact) fails { light_cljs.artifact_codec.DecodeError } {
     let budget = Budget.new(limits.max_decoded_bytes)
-    let artifact = decode_sections_inner(bytes, manifest, limits, mut budget, verify_sections, check_depth)?
+    let artifact = decode_sections_inner(bytes, manifest, limits, mut budget, flags.verify_sections, flags.check_depth)?
     (move manifest, move artifact)
 }
 
@@ -1890,11 +1895,10 @@ pub fn decode_sections_from_manifest_view(
     bytes: [u8],
     manifest: light_cljs.artifact_codec.Manifest,
     limits: light_cljs.artifact_codec.DecodeLimits,
-    verify_sections: bool,
-    check_depth: bool
+    flags: DecodeSectionFlags
 ) -> light_cljs.namespace_artifact.NamespaceArtifact fails { light_cljs.artifact_codec.DecodeError } {
     let budget = Budget.new(limits.max_decoded_bytes)
-    decode_sections_inner(bytes, manifest, limits, mut budget, verify_sections, check_depth)?
+    decode_sections_inner(bytes, manifest, limits, mut budget, flags.verify_sections, flags.check_depth)?
 }
 
 priv fn decode_inner(

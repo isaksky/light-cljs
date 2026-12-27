@@ -262,7 +262,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot(mut slot: EngineWorkerSlot, snap: Eng
     }
 }
 
-pub fn EngineWorkerSlot.fork_from_snapshot_io(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool needs { light_cljs.build_services.ResourceIo } {
+pub fn EngineWorkerSlot.fork_from_snapshot_io(mut slot: EngineWorkerSlot, snap: EngineSnapshot) -> bool {
     slot.fork_from_snapshot_with_base_io(snap, [])
 }
 
@@ -273,7 +273,7 @@ pub fn EngineWorkerSlot.fork_from_chunked_with_base_locked_io(
     total_deltas: u64
     base_bbps: [u8]
     boot_lock: view std.sync.Shared<std.sync.Mutex<u8>>
-) -> bool needs { light_cljs.build_services.ResourceIo } {
+) -> bool {
     if !slot.capabilities.bbps_fork_available {
         return false
     }
@@ -371,7 +371,7 @@ pub fn EngineWorkerSlot.fork_from_chunked_with_base_io(
     chunks: [std.sync.Shared<Vec<light_cljs.macro_host.MacroDeltaOp>>]
     total_deltas: u64
     base_bbps: [u8]
-) -> bool needs { light_cljs.build_services.ResourceIo } {
+) -> bool {
     if !slot.capabilities.bbps_fork_available {
         return false
     }
@@ -461,7 +461,7 @@ pub fn EngineWorkerSlot.fork_from_chunked_with_base_io(
     true
 }
 
-pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSlot, snap: EngineSnapshot, base_bbps: [u8]) -> bool needs { light_cljs.build_services.ResourceIo } {
+pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSlot, snap: EngineSnapshot, base_bbps: [u8]) -> bool {
     if !slot.capabilities.bbps_fork_available {
         return false
     }
@@ -593,7 +593,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_locked_io(
     snap: EngineSnapshot
     base_bbps: [u8]
     boot_lock: view std.sync.Shared<std.sync.Mutex<u8>>
-) -> bool needs { light_cljs.build_services.ResourceIo } {
+) -> bool {
     if slot.capabilities.bbps_fork_available && snap.use_delta_mode {
         let need_boot = slot.host.is_none()
             || !slot.delta_mode
@@ -714,7 +714,7 @@ priv fn try_fork_with_shared_bbps_locked_io(
     mut eng_slot: EngineWorkerSlot
     base_bbps: std.sync.Shared<Vec<u8>>
     boot_lock: view std.sync.Shared<std.sync.Mutex<u8>>
-) -> bool needs { light_cljs.build_services.ResourceIo } {
+) -> bool {
     let ok = false
     std.sync.Shared.with(base_bbps) { img =>
         ok = esnap.try_fork_slot_with_base_locked_io(mut eng_slot, img.view_of(), boot_lock)
@@ -726,7 +726,7 @@ priv fn try_fork_with_shared_bbps_io(
     esnap: light_cljs.parallel_top_level.EngineSnapOpt
     mut eng_slot: EngineWorkerSlot
     base_bbps: std.sync.Shared<Vec<u8>>
-) -> bool needs { light_cljs.build_services.ResourceIo } {
+) -> bool {
     let ok = false
     std.sync.Shared.with(base_bbps) { img =>
         ok = esnap.try_fork_slot_with_base_io(mut eng_slot, img.view_of())
@@ -1038,15 +1038,20 @@ pub fn NsMacroFilter.build_unqual_with_base(
     (move unqual_macros, u_first_lo, u_first_hi, u_non_ascii, u_len_mask, u_any_long)
 }
 
+@derive(Copy)
+pub struct UnqualMacroFlags {
+    pub non_ascii: bool
+    pub any_long: bool
+}
+
 pub fn is_deferred_unit_macro_free_with_base(
     form: light_cljs.compiler_data.Form
     base: MacroFilterBase
     unqual_macros: Set<str>
     u_first_lo: u64
     u_first_hi: u64
-    u_non_ascii: bool
+    u_flags: UnqualMacroFlags
     u_len_mask: u64
-    u_any_long: bool
     known_macros: Set<str>
     aliases: [light_cljs.analyzer.AliasPair]
     refers: [light_cljs.analyzer.ReferEntry]
@@ -1116,7 +1121,7 @@ pub fn is_deferred_unit_macro_free_with_base(
                                     }
                                     match slash_pos {
                                         .None => {
-                                            if matches_mask_u16(units, u_first_lo, u_first_hi, u_non_ascii, u_len_mask, u_any_long) {
+                                            if matches_mask_u16(units, u_first_lo, u_first_hi, u_flags.non_ascii, u_len_mask, u_flags.any_long) {
                                                 let h_name = light_cljs.compiler_data.utf16_to_utf8_lossy(units)
                                                 if h_name == "quote" {
                                                     skip_quoted = true
@@ -1638,15 +1643,23 @@ pub fn run_pool_worker_split_io_tracked_with_base(
     move base_bbps: std.sync.Shared<Vec<u8>>
 ) needs { light_cljs.build_services.ResourceIo } {
     run_pool_worker_split_io_tracked_with_base_preboot(
-        slot_id, caps, has_plain_workers, du_eng_ch, du_mfree_ch, tl_eng_ch, tl_plain_ch,
-        eng_wake, plain_wake, move wake_state, move boot_lock, done_ch, move live, move base_bbps, false
+        slot_id, caps,
+        PoolWorkerFlags { has_plain_workers, eager_preboot: false },
+        du_eng_ch, du_mfree_ch, tl_eng_ch, tl_plain_ch,
+        eng_wake, plain_wake, move wake_state, move boot_lock, done_ch, move live, move base_bbps
     )
+}
+
+@derive(Copy)
+pub struct PoolWorkerFlags {
+    pub has_plain_workers: bool
+    pub eager_preboot: bool
 }
 
 pub fn run_pool_worker_split_io_tracked_with_base_preboot(
     slot_id: u64
     caps: EngineWorkerCapabilities
-    has_plain_workers: bool
+    flags: PoolWorkerFlags
     du_eng_ch: std.sync.Channel<light_cljs.analyzer.DeferredUnitBatchJob>
     du_mfree_ch: std.sync.Channel<light_cljs.analyzer.DeferredUnitBatchJob>
     tl_eng_ch: std.sync.Channel<light_cljs.parallel_top_level.TopLevelWorkItem>
@@ -1658,12 +1671,11 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
     done_ch: std.sync.Channel<PoolOutcome>
     move live: std.sync.Shared<light_cljs.compile_stats.AtomicLiveCounters>
     move base_bbps: std.sync.Shared<Vec<u8>>
-    eager_preboot: bool
 ) needs { light_cljs.build_services.ResourceIo } {
     let eligible_eng = caps.bbps_fork_available && slot_id < caps.max_engine_workers
     let init_admitted = std.sync.Shared.with_mutex(wake_state) { st => st.admitted_eng }
     let can_eng = eligible_eng && slot_id < init_admitted
-    let eng_first = can_eng && has_plain_workers
+    let eng_first = can_eng && flags.has_plain_workers
     let cb = light_cljs.compiler_reader.CoreBindings.new()
     let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
     let ws = light_cljs.analyzer.WorkerScratch.new()
@@ -1671,7 +1683,7 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
     let pending_inits: u64 = 0
     // A worker initially limited to plain jobs can preboot on promotion,
     // overlapping base-image installation with the coordinator's parses.
-    let preboot_pending = eager_preboot
+    let preboot_pending = flags.eager_preboot
     loop {
         if can_eng && preboot_pending {
             preboot_pending = false
@@ -1859,7 +1871,7 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
             // Admission and registration as a sleeper must be atomic.
             if !can_eng && eligible_eng && slot_id < st.admitted_eng {
                 can_eng = true
-                eng_first = has_plain_workers
+                eng_first = flags.has_plain_workers
             }
             let has_work = du_mfree_ch.len() > 0 || tl_plain_ch.len() > 0
                 || (can_eng && (du_eng_ch.len() > 0 || tl_eng_ch.len() > 0))
@@ -1882,7 +1894,7 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
                     std.sync.Shared.with_mutex(wake_state) { st =>
                         if slot_id < st.admitted_eng {
                             can_eng = true
-                            eng_first = has_plain_workers
+                            eng_first = flags.has_plain_workers
                         }
                     }
                 }

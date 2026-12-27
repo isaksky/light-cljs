@@ -237,7 +237,7 @@ priv fn run_watch_resource_case(base: str) -> Result<(), str> needs { std.sys.En
     write_file_str(std.path.join_in(flavor, root, "data/greeting.txt"), "hello-watch-v2")?
     let p1 = ws.poll_resources()
     if p1.is_empty() { return .Err("expected poll_resources to detect edit") }
-    let step1 = ws.step(p1.view_of(), [])
+    let step1 = ws.step(p1.view_of(), [], .Server)
     if step1.error is .Some(em) { return .Err("watch step1 err: $em") }
     if !step1.did_work { return .Err("watch step1 did_work=false") }
     let u2 = read_file_str(unit_path)?
@@ -247,7 +247,7 @@ priv fn run_watch_resource_case(base: str) -> Result<(), str> needs { std.sys.En
     write_file_str(std.path.join_in(flavor, root, "data/opt.txt"), "opt-appeared")?
     let p2 = ws.poll_resources()
     if p2.is_empty() { return .Err("expected poll_resources to detect opt.txt creation") }
-    let step2 = ws.step(p2.view_of(), [])
+    let step2 = ws.step(p2.view_of(), [], .Server)
     if step2.error is .Some(em) { return .Err("watch step2 err: $em") }
     if !step2.did_work { return .Err("watch step2 did_work=false") }
     let u3 = read_file_str(unit_path)?

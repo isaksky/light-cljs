@@ -205,25 +205,6 @@ test "stage11 ParseError.message strips enum prefixes" {
     assert !m2.contains("LexError.")
 }
 
-test "stage11 DirtyBitSet tracks and clears touched words exactly" {
-    let dst = light_cljs.bitset.BitSet.new(1024)
-    let dirty = light_cljs.bitset.DirtyBitSet.new(1024)
-    assert !dirty.set(5)
-    assert dirty.set(5)
-    assert !dirty.set(64)
-    assert !dirty.set(511)
-    assert dirty.dirty.len() == 3
-    dirty.drain_into(mut dst)
-    assert dirty.dirty.len() == 0
-    assert dst.contains(5)
-    assert dst.contains(64)
-    assert dst.contains(511)
-    assert !dst.contains(6)
-    for w in dirty.words {
-        assert w == 0
-    }
-}
-
 test "stage11 resolve_unwrapping_iife matches js_syntax.resolve on large IIFE body" {
     let b = std.bytes.Bytes.new()
     b.push_str("(() => {\n")

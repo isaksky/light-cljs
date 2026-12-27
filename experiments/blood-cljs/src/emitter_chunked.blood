@@ -8065,6 +8065,14 @@ priv fn is_inc_shared_prefix_name(w: str) -> bool {
         || w.starts_with("nativeCoreGetter$$")
 }
 
+@derive(Copy)
+pub struct IncLeafPrefixFlags {
+    pub has_host: bool
+    pub has_package: bool
+    pub has_truth: bool
+    pub use_nested: bool
+}
+
 @overflow(wrap)
 pub fn emit_inc_leaf_slice(
     mini_prog: light_cljs.ir.Program
@@ -8075,10 +8083,7 @@ pub fn emit_inc_leaf_slice(
     rt_short_names: Map<str, str>
     prefix_used_short: [str]
     kept_runtime_units: [bool]
-    prefix_has_host: bool
-    prefix_has_package: bool
-    prefix_has_truth: bool
-    use_nested: bool
+    prefix_flags: IncLeafPrefixFlags
     prefix_const_hashes: [u64]
 ) -> IncLeafEmitResult {
     let fail_res = IncLeafEmitResult { ok: false, leaf_unkeyed: "" }
@@ -8121,9 +8126,9 @@ pub fn emit_inc_leaf_slice(
         }
     }
     if e.has_raw_js
-        || (e.needs_host && !prefix_has_host)
-        || (e.needs_package && !prefix_has_package)
-        || (e.truth_used && !prefix_has_truth)
+        || (e.needs_host && !prefix_flags.has_host)
+        || (e.needs_package && !prefix_flags.has_package)
+        || (e.truth_used && !prefix_flags.has_truth)
         || !e.imports.is_empty()
         || !e.record_kit_sites.is_empty()
         || !e.constant_record_kit_sites.is_empty()
@@ -8327,9 +8332,9 @@ pub fn emit_inc_leaf_slice(
         }
     }
     let gen = light_cljs.js_syntax.NameGenerator.new()
-    for gi in need_g { g_short[gi] = ft_alloc_inc_name(mut gen, tr, mut forbidden, mut excluded, prefix_used_short, use_nested) }
-    for ki in need_k { k_short[ki] = ft_alloc_inc_name(mut gen, tr, mut forbidden, mut excluded, prefix_used_short, use_nested) }
-    for w in need_other { global_names.insert(w.clone(), ft_alloc_inc_name(mut gen, tr, mut forbidden, mut excluded, prefix_used_short, use_nested)) }
+    for gi in need_g { g_short[gi] = ft_alloc_inc_name(mut gen, tr, mut forbidden, mut excluded, prefix_used_short, prefix_flags.use_nested) }
+    for ki in need_k { k_short[ki] = ft_alloc_inc_name(mut gen, tr, mut forbidden, mut excluded, prefix_used_short, prefix_flags.use_nested) }
+    for w in need_other { global_names.insert(w.clone(), ft_alloc_inc_name(mut gen, tr, mut forbidden, mut excluded, prefix_used_short, prefix_flags.use_nested)) }
     let sl = light_cljs.terse.TerseSlice {
         source: move leaf_raw
         raw: []
@@ -8354,6 +8359,6 @@ pub fn emit_inc_leaf_slice(
     }
     let cands = ft_cands_new()
     let rsc = ft_rw_scratch_new()
-    let rw = ft_rewrite_one_slice_with_cands(sl, lexed, global_names, g_short.view_of(), k_short.view_of(), excluded, tr, use_nested, canon_k.view_of(), false, 0u8, false, true, mut cands, mut rsc)
+    let rw = ft_rewrite_one_slice_with_cands(sl, lexed, global_names, g_short.view_of(), k_short.view_of(), excluded, tr, prefix_flags.use_nested, canon_k.view_of(), false, 0u8, false, true, mut cands, mut rsc)
     IncLeafEmitResult { ok: true, leaf_unkeyed: move rw.text }
 }

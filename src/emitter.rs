@@ -3804,9 +3804,10 @@ impl<'a, 's> Emitter<'a, 's> {
         }
     }
 
-    /// `"let "` when `local` is exposed to a `js*` template, else `"const "`.
+    /// `"let "` in direct application emission or when `local` is exposed to a
+    /// `js*` template, else `"const "`.
     fn local_declaration_keyword(&mut self, local: LocalId) -> &'static str {
-        if self.js_exposed_local(local) {
+        if (self.replaced_core.is_some() && !self.native_forms) || self.js_exposed_local(local) {
             "let "
         } else {
             "const "

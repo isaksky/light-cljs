@@ -2993,17 +2993,6 @@ pub fn closed_functions_with_slots_scratch(
     (move closed, move out_p)
 }
 
-pub fn closed_functions_with_slots(
-    prog: light_cljs.ir.Program,
-    ops: [light_cljs.core_operations.Operation],
-    exports: [light_cljs.ir.GlobalId],
-    slots: light_cljs.scheduler.Slots
-) -> light_cljs.call_shapes_scan.ClosedFunctions needs { std.tasks.Tasks } {
-    let empty_p: Vec<u32> = []
-    let (closed, _) = closed_functions_with_slots_scratch(prog, ops, exports, move empty_p, slots)
-    move closed
-}
-
 pub fn analyze_with_inference_with_slots_scratch(
     prog: light_cljs.ir.Program,
     ops: [light_cljs.core_operations.Operation],

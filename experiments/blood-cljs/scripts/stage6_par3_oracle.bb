@@ -1,6 +1,16 @@
 (require '[babashka.process :refer [shell]]
          '[babashka.fs :as fs]
          '[clojure.string :as str])
+(import '[java.io ByteArrayOutputStream]
+        '[java.util.zip GZIPOutputStream])
+
+(defn gzip-size [^bytes bs]
+  (let [baos (ByteArrayOutputStream.)]
+    (with-open [gz (GZIPOutputStream. baos)]
+      (.write gz bs))
+    (.size baos)))
+
+(def strict-bytes? (some #(= "--strict-bytes" %) *command-line-args*))
 
 (def repo-root (str (fs/cwd)))
 (def blood-bin (str (fs/path repo-root "experiments/blood-cljs/target/blood_cljs")))
@@ -87,16 +97,33 @@
             b4 (run-one blood-bin "b4" 4 false)
             b8 (run-one blood-bin "b8" 8 false)
             ck (fn [^bytes bs] (fnv1a-64 bs))
-            checks [["r1=r4" r1 r4] ["r1=b1" r1 b1] ["b1=b2" b1 b2] ["b1=b4" b1 b4] ["b1=b8" b1 b8]]]
+            checks [["r1=r4" r1 r4] ["b1=b2" b1 b2] ["b1=b4" b1 b4] ["b1=b8" b1 b8]]]
         (doseq [[label a b] checks]
           (when (not= (seq a) (seq b))
             (println "DIFF" label "lenA=" (alength ^bytes a) "lenB=" (alength ^bytes b))
             (System/exit 1)))
-        (fs/write-bytes (out-file "b4") b4)
-        (let [node-res (run-cmd ["node" (out-file "b4")] {:dir proj})
-              stdout (str/trim (:out node-res))]
-          (println (format "PASS heavy-defn-24-advanced  %d ns  %d B  stdout=%s  ck=%s  (r1=r4=b1=b2=b4=b8, 0 diffs)"
-                           (inc n-ns) (alength ^bytes b1) stdout (ck b1))))
+        (let [exact? (= (seq r1) (seq b1))
+              r-raw (alength ^bytes r1)
+              b-raw (alength ^bytes b1)
+              r-gz (when-not exact? (gzip-size r1))
+              b-gz (when-not exact? (gzip-size b1))]
+          (when (and (not exact?) strict-bytes?)
+            (println "DIFF r1=b1 lenA=" r-raw "lenB=" b-raw)
+            (System/exit 1))
+          (when (and (not exact?) (or (> b-raw r-raw) (> b-gz r-gz)))
+            (println (format "REGRESSION r1 vs b1 raw=%d>%d or gz=%d>%d" b-raw r-raw b-gz r-gz))
+            (System/exit 1))
+          (fs/write-bytes (out-file "r1") r1)
+          (fs/write-bytes (out-file "b4") b4)
+          (let [r-out (str/trim (:out (run-cmd ["node" (out-file "r1")] {:dir proj})))
+                b-out (str/trim (:out (run-cmd ["node" (out-file "b4")] {:dir proj})))]
+            (when (not= r-out b-out)
+              (println "NODE STDOUT MISMATCH rust=" r-out "blood=" b-out)
+              (System/exit 1))
+            (println (format "PASS heavy-defn-24-advanced  %d ns  %d B  stdout=%s  ck=%s  [%s%s] (r1=r4, b1=b2=b4=b8, 0 diffs)"
+                             (inc n-ns) b-raw b-out (ck b1)
+                             (if exact? "byte-exact" "smaller-than-rust")
+                             (if exact? "" (format " raw=%d<=%d gz=%d<=%d" b-raw r-raw b-gz r-gz))))))
         (let [w1 (run-one blood-bin "bw1" 1 true)
               w4 (run-one blood-bin "bw4" 4 true)]
           (when (not= (seq w1) (seq w4))

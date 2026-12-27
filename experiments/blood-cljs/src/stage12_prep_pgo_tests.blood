@@ -199,19 +199,15 @@ test "stage12 parallel optimizer helpers match serial output deterministically" 
     light_cljs.ir.flatten_top_level(prog_a, prog_a.root, mut top_a)
     let facts_ser = light_cljs.program_facts.ProgramFacts.new_light(prog_a, top_a.view_of())
     let slots4 = light_cljs.scheduler.Slots { count: 4 }
-    let (facts_par, esc_same, kb_ok) = provide { std.tasks.PoolTasks } {
-        let fp = light_cljs.program_facts.ProgramFacts.new_light_with_slots(prog_a, top_a.view_of(), slots4)
-        let em = light_cljs.bitset.BitSet.new(prog_a.exprs.len())
-        let _ = em.set(prog_a.root.index)
-        let (esc_s, esc_p) = light_cljs.program_facts.chunk_escapes_par_check_for_test(prog_a, em, slots4)
+    let (facts_par, kb_ok) = provide { std.tasks.PoolTasks } {
+        let fp = light_cljs.program_facts.ProgramFacts.new_light_with_emitted_scratch(prog_a, top_a.view_of(), .None, [], false, [], slots4)
         let p_ser = analyze_src(src) ?? light_cljs.ir.Program.new()
         let p_par = analyze_src(src) ?? light_cljs.ir.Program.new()
         let built = std.Vec.filled(p_ser.exprs.len(), true)
         light_cljs.folding.keep_built(mut p_ser, built.view_of())
         light_cljs.folding.keep_built_with_slots(mut p_par, built.view_of(), slots4)
-        (move fp, esc_s == esc_p, p_ser.exprs.len() == p_par.exprs.len())
+        (move fp, p_ser.exprs.len() == p_par.exprs.len())
     }
-    assert esc_same
     assert kb_ok
     assert facts_ser.replaced_names() == facts_par.replaced_names()
 

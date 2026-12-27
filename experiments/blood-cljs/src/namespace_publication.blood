@@ -2133,9 +2133,8 @@ priv fn analyze_overlay_impl(
                         u_macs,
                         u_flo,
                         u_fhi,
-                        u_na,
+                        light_cljs.compilation_session.UnqualMacroFlags { non_ascii: u_na, any_long: u_al },
                         u_lm,
-                        u_al,
                         mf.known_macros,
                         a.aliases.view_of(),
                         a.resolution.refers.view_of(),
@@ -2228,17 +2227,10 @@ priv fn analyze_overlay_impl(
     )
 }
 
-pub fn NamespaceJob.analyze_overlay_owned(
-    move job: NamespaceJob
-    move inp: NamespaceInput
-    is_entry_result: bool
-    move core_bindings: light_cljs.compiler_reader.CoreBindings
-) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, bool) {
-    provide { light_cljs.build_services.ResourceIo.Absent } {
-        let ws = WorkerScratch.new()
-        let (res, _, bail, _) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .None, mut ws, false)
-        (res, bail)
-    }
+@derive(Copy)
+pub struct OverlayAnalysisFlags {
+    pub is_entry_result: bool
+    pub needs_gensym_scope: bool
 }
 
 pub fn NamespaceJob.analyze_overlay_owned_with_scratch(
@@ -2254,51 +2246,16 @@ pub fn NamespaceJob.analyze_overlay_owned_with_scratch(
     }
 }
 
-pub fn NamespaceJob.analyze_overlay_with_host_io(
-    move job: NamespaceJob
-    move inp: NamespaceInput
-    is_entry_result: bool
-    move core_bindings: light_cljs.compiler_reader.CoreBindings
-    move mh: light_cljs.macro_host.MacroHost
-) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool, bool) needs { light_cljs.build_services.ResourceIo } {
-    let ws = WorkerScratch.new()
-    job.analyze_overlay_with_host_io_scratch_gs(move inp, is_entry_result, move core_bindings, move mh, mut ws, true)
-}
-
-pub fn NamespaceJob.analyze_overlay_with_host_io_gs(
-    move job: NamespaceJob
-    move inp: NamespaceInput
-    is_entry_result: bool
-    move core_bindings: light_cljs.compiler_reader.CoreBindings
-    move mh: light_cljs.macro_host.MacroHost
-    needs_gensym_scope: bool
-) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool, bool) needs { light_cljs.build_services.ResourceIo } {
-    let ws = WorkerScratch.new()
-    job.analyze_overlay_with_host_io_scratch_gs(move inp, is_entry_result, move core_bindings, move mh, mut ws, needs_gensym_scope)
-}
-
-pub fn NamespaceJob.analyze_overlay_with_host_io_scratch(
-    move job: NamespaceJob
-    move inp: NamespaceInput
-    is_entry_result: bool
-    move core_bindings: light_cljs.compiler_reader.CoreBindings
-    move mh: light_cljs.macro_host.MacroHost
-    mut ws: WorkerScratch
-) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool, bool) needs { light_cljs.build_services.ResourceIo } {
-    job.analyze_overlay_with_host_io_scratch_gs(move inp, is_entry_result, move core_bindings, move mh, mut ws, true)
-}
-
 pub fn NamespaceJob.analyze_overlay_with_host_io_scratch_gs(
     move job: NamespaceJob
     move inp: NamespaceInput
-    is_entry_result: bool
+    flags: OverlayAnalysisFlags
     move core_bindings: light_cljs.compiler_reader.CoreBindings
     move mh: light_cljs.macro_host.MacroHost
     mut ws: WorkerScratch
-    needs_gensym_scope: bool
 ) -> (Result<(NamespacePublication, light_cljs.compiler_reader.CoreBindings), LocatedAnalysisError>, light_cljs.macro_host.MacroHost, bool, bool) needs { light_cljs.build_services.ResourceIo } {
     mh.set_analyzing_site(inp.source_index, inp.name, inp.resolution.source_name)
-    let (res, mh_back, bail, entered_engine) = analyze_overlay_impl(move job, move inp, is_entry_result, move core_bindings, .Some(move mh), mut ws, needs_gensym_scope)
+    let (res, mh_back, bail, entered_engine) = analyze_overlay_impl(move job, move inp, flags.is_entry_result, move core_bindings, .Some(move mh), mut ws, flags.needs_gensym_scope)
     let out_mh = mh_back ?? light_cljs.macro_host.MacroHost.new()
     out_mh.reset_sync_cursor()
     let poison = (bail && entered_engine) || (!bail && res.is_err())
@@ -3511,7 +3468,7 @@ pub fn precompile_independent_macro_ns_io(
     local_na.macro_host.set_record_deltas(true)
     local_na.register_source_site(src_idx, ns_name, .Some(path.clone()))
     local_na.set_analyzing_site(src_idx, ns_name, .Some(path.clone()))
-    let lrefs = match try local_na.analyze_one_owned_io_prechecked(move inp, false, true) {
+    let lrefs = match try local_na.analyze_one_owned_io_prechecked(move inp, PrecheckedAnalyzeFlags { is_entry_result: false, inline_macro_deferred: true }) {
         .Ok(r) => move r
         .Err(_) => return .None
     }
@@ -4690,7 +4647,9 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared(
     mut retire_ns_ctxs: Vec<std.sync.Shared<DeferredNsContext>>
 ) -> (Vec<DeferredUnitBatchJob>, u64) {
     na.prepare_deferred_batches_shared_mode(
-        pending_index, foreign_epoch, wave, eng_snap, eng_cursor, engine_ready, true, true, mut retire_ns_ctxs
+        pending_index, foreign_epoch, wave, eng_snap, eng_cursor,
+        DeferredBatchMode { engine_ready, include_mfree: true, include_eng: true },
+        mut retire_ns_ctxs
     )
 }
 
@@ -4711,6 +4670,13 @@ pub fn NamespaceAnalysis.has_earlier_pending_macro_dep(na: NamespaceAnalysis, pe
     false
 }
 
+@derive(Copy)
+pub struct DeferredBatchMode {
+    pub engine_ready: bool
+    pub include_mfree: bool
+    pub include_eng: bool
+}
+
 pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
     mut na: NamespaceAnalysis
     pending_index: u64
@@ -4718,9 +4684,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
     wave: SharedWaveSnapshot
     eng_snap: light_cljs.parallel_top_level.EngineSnapOpt
     eng_cursor: u64
-    engine_ready: bool
-    include_mfree: bool
-    include_eng: bool
+    mode: DeferredBatchMode
     mut retire_ns_ctxs: Vec<std.sync.Shared<DeferredNsContext>>
 ) -> (Vec<DeferredUnitBatchJob>, u64) {
     let jobs: Vec<DeferredUnitBatchJob> = Vec.new_linear()
@@ -4737,7 +4701,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
     let snap_mutation_len = wave.snap_mutation_len
     let allow_mdep_eng = !na.macro_host.is_macro_dep_ns(pn.analyzer.ns)
         || (na.trace_enabled() && !pn.analyzer.two_file_active && !pn.analyzer.compile_half)
-    let can_eng = include_eng && engine_ready && !eng_snap.is_none() && !na.macro_host.uses_classify() && allow_mdep_eng
+    let can_eng = mode.include_eng && mode.engine_ready && !eng_snap.is_none() && !na.macro_host.uses_classify() && allow_mdep_eng
     let use_gs = na.uses_macro_gensym()
     let gs_all = na.gensym_all_macros()
     let narrow_gs = use_gs && !gs_all && !na.gensym_macro_keys().is_empty()
@@ -4798,9 +4762,8 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
                     unqual_macros,
                     u_first_lo,
                     u_first_hi,
-                    u_non_ascii,
+                    light_cljs.compilation_session.UnqualMacroFlags { non_ascii: u_non_ascii, any_long: u_any_long },
                     u_len_mask,
-                    u_any_long,
                     known_macros,
                     pn.analyzer.aliases.view_of(),
                     pn.analyzer.resolution.refers.view_of(),
@@ -4811,7 +4774,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
                 mf
             }
             if mfree {
-                if !include_mfree || u_nodes < MIN_PARALLEL_UNIT_NODES { skip = true }
+                if !mode.include_mfree || u_nodes < MIN_PARALLEL_UNIT_NODES { skip = true }
             } else {
                 if !can_eng || pn.analyzer.deferred[ui].compile_half || u_nodes < 1 {
                     skip = true
@@ -4827,9 +4790,8 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
                                 gs_unqual,
                                 gs_flo,
                                 gs_fhi,
-                                gs_na,
+                                light_cljs.compilation_session.UnqualMacroFlags { non_ascii: gs_na, any_long: gs_al },
                                 gs_lm,
-                                gs_al,
                                 gs_keys,
                                 pn.analyzer.aliases.view_of(),
                                 pn.analyzer.resolution.refers.view_of(),
@@ -5040,9 +5002,8 @@ pub fn NamespaceAnalysis.has_eligible_deferred_units_info(
                 unqual_macros,
                 u_first_lo,
                 u_first_hi,
-                u_non_ascii,
+                light_cljs.compilation_session.UnqualMacroFlags { non_ascii: u_non_ascii, any_long: u_any_long },
                 u_len_mask,
-                u_any_long,
                 known_macros,
                 pn.analyzer.aliases.view_of(),
                 pn.analyzer.resolution.refers.view_of(),

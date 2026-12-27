@@ -967,7 +967,9 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                 inc_active_dir = inc_dir.clone()
                 inc_key = light_cljs.incremental_prepare.compute_build_key(
                     light_cljs.compile_cache.blood_compiler_id(.Some(bin_build_id)),
-                    app_opts.optimize, app_opts.pseudo_names, cfg.assertions_enabled, app_opts.runtime_key,
+                    app_opts.optimize,
+                    light_cljs.incremental_prepare.BuildKeyFlags { pseudo_names: app_opts.pseudo_names, assertions_enabled: cfg.assertions_enabled },
+                    app_opts.runtime_key,
                     app_opts.defines.view_of(), compiled.program, f.module.fingerprint()
                 )
                 let has_cc = false
@@ -1407,10 +1409,8 @@ pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, st
 }
 
 priv fn str_after_prefix(s: str, prefix: str) -> str {
-    let sb: [u8] = s
-    let pb: [u8] = prefix
-    if pb.len() >= sb.len() { return "" }
-    std.text.from_utf8_slice(sb[pb.len()..sb.len()]) catch { std.Malformed { .. } => "" }
+    if !s.starts_with(prefix) || prefix.len() >= s.len() { return "" }
+    s[prefix.len()..s.len()].clone()
 }
 
 priv fn fast_cfg_kw(s: light_cljs.config_file.BuildSettings, st: light_cljs.config_file.Setting) -> Option<str> {
@@ -1447,11 +1447,7 @@ priv fn fast_cfg_count(s: light_cljs.config_file.BuildSettings, st: light_cljs.c
 priv fn fast_cfg_def_name(spec: str) -> str {
     let eq_opt: Option<u64> = try spec.find("=")
     match eq_opt {
-        .Some(eq) => {
-            let sb: [u8] = spec
-            let s = std.text.from_utf8_slice(sb[0..eq]) catch { std.Malformed { .. } => "" }
-            s
-        }
+        .Some(eq) => spec[0..eq].clone()
         .None => spec.clone()
     }
 }
@@ -1865,7 +1861,9 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
                 inc_active_dir = inc_dir.clone()
                 inc_key = light_cljs.incremental_prepare.compute_build_key(
                     light_cljs.compile_cache.blood_compiler_id(.Some(bin_build_id)),
-                    eff_level, app_opts.pseudo_names, !elide, app_opts.runtime_key,
+                    eff_level,
+                    light_cljs.incremental_prepare.BuildKeyFlags { pseudo_names: app_opts.pseudo_names, assertions_enabled: !elide },
+                    app_opts.runtime_key,
                     app_opts.defines.view_of(), compiled.program, mod_plan.fingerprint()
                 )
                 let has_cc = false

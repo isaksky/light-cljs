@@ -1770,6 +1770,7 @@ pub struct Heap {
     pub intrinsics: bbp_rt::ArenaVec<crate::compiler_intrinsics::Intrinsic>,
     pub intrinsic_keys: crate::compiler_intrinsics::IntrinsicKeys,
     pub buffer_end: i64,
+    pub buffer_grant: i64,
     pub buffer_data: bbp_rt::ArenaVec<u8>,
     pub code: Code,
     pub identity: i64,
@@ -5365,6 +5366,9 @@ pub fn run_slice__Portable_AnyLimit(job: &mut Job<'_>, budget: i64, loops: &mut 
     let mut used: i64 = 0i64;
     while (((job.status == crate::vm::Status::Ready) && !(job.effect_pending)) && ((budget < 0i64) || (used < budget))) {
         if job.heap.reclaim {
+            if job.heap.buffer_end > job.heap.buffer_grant {
+                break;
+            }
             invalidate_loops(loops);
             crate::reclaim::reclaim(job);
         }
@@ -19734,6 +19738,9 @@ pub fn run_slice__Cache_AnyLimit(job: &mut Job<'_>, budget: i64, loops: &mut cra
     let mut used: i64 = 0i64;
     while (((job.status == crate::vm::Status::Ready) && !(job.effect_pending)) && ((budget < 0i64) || (used < budget))) {
         if job.heap.reclaim {
+            if job.heap.buffer_end > job.heap.buffer_grant {
+                break;
+            }
             invalidate_loops(loops);
             crate::reclaim::reclaim(job);
         }
@@ -23003,6 +23010,9 @@ pub fn run_slice__Cache_UnlimitedOnly(job: &mut Job<'_>, budget: i64, loops: &mu
     let mut used: i64 = 0i64;
     while (((job.status == crate::vm::Status::Ready) && !(job.effect_pending)) && ((budget < 0i64) || (used < budget))) {
         if job.heap.reclaim {
+            if job.heap.buffer_end > job.heap.buffer_grant {
+                break;
+            }
             invalidate_loops(loops);
             crate::reclaim::reclaim(job);
         }

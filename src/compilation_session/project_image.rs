@@ -687,6 +687,7 @@ mod tests {
     }
 
     fn project_fixture(isolates: usize, late: bool) -> (Rc<CompilationSession>, MacroEnvironment) {
+        let _names = crate::generated_names::enter_namespace(1);
         let (mut session, ids, _) = worker_tests::registered(
             r#"(defn plus-one [x] (+ x 1))
                (defn run [x] (plus-one x))

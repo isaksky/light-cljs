@@ -238,7 +238,8 @@ priv fn run_global_patch_test() -> Result<(), str> {
     })
     let ir = st.insert(ni, "early.ns", "v", light_cljs.ir.GlobalId { index: 0 })
     ni = ir.index
-    let cs = light_cljs.artifact_capture.begin(p, 1, [])
+    let tracker = light_cljs.artifact_capture.CaptureTracker.new()
+    let cs = light_cljs.artifact_capture.begin_tracked(p, 1, [], mut tracker)
     p.namespaces.push("late.ns")
     p.globals[0].declared = true
     p.globals[0].constant = true
@@ -256,7 +257,7 @@ priv fn run_global_patch_test() -> Result<(), str> {
         reqs: ["early.ns"], options: light_cljs.analyzer.default_options(),
         accounting: .Some(light_cljs.artifact_capture.default_accounting())
     }
-    let art = light_cljs.artifact_capture.finish(cs, p, st, ni, [], root, 1, cin, [], 0)?
+    let art = light_cljs.artifact_capture.finish_tracked_with_macros(cs, p, st, ni, [], root, 1, cin, [], 0, [], mut tracker, [0])?
     if art.patches.len() != 1 { return .Err("expected 1 patch") }
 
     let p2 = light_cljs.ir.Program.new()

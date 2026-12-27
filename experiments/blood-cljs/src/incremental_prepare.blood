@@ -741,11 +741,16 @@ priv fn is_eligible(prog: light_cljs.ir.Program, app_opts: light_cljs.applicatio
         && prog.namespaces.len() >= 2
 }
 
+@derive(Copy)
+pub struct BuildKeyFlags {
+    pub pseudo_names: bool
+    pub assertions_enabled: bool
+}
+
 pub fn compute_build_key(
     compiler_id: light_cljs.sha256.Digest
     level: light_cljs.opt_level.OptimizationLevel
-    pseudo_names: bool
-    assertions_enabled: bool
+    flags: BuildKeyFlags
     runtime_key: Option<str>
     defines: [light_cljs.defines.Define]
     _prog: light_cljs.ir.Program
@@ -755,8 +760,8 @@ pub fn compute_build_key(
     fp.digest(compiler_id)
     fp.number(FORMAT_VERSION.to_u64())
     fp.text(level.name())
-    fp.flag(pseudo_names)
-    fp.flag(assertions_enabled)
+    fp.flag(flags.pseudo_names)
+    fp.flag(flags.assertions_enabled)
     match runtime_key {
         .Some(k) => { fp.present(); fp.text(k) }
         .None => fp.absent()
@@ -2579,8 +2584,13 @@ pub fn try_incremental_release(
     let emit_res = light_cljs.emitter.emit_inc_leaf_slice(
         mini_prog, ctx.manifest, ctx.tr, mini_app, ex.ext_g_short.view_of(),
         rt_short_names, ext.prefix_used_short.view_of(), state.kept_runtime_units.view_of(),
-        state.prefix_has_host, state.prefix_has_package, state.prefix_has_truth,
-        state.use_nested, ext.prefix_const_hashes.view_of()
+        light_cljs.emitter.IncLeafPrefixFlags {
+            has_host: state.prefix_has_host
+            has_package: state.prefix_has_package
+            has_truth: state.prefix_has_truth
+            use_nested: state.use_nested
+        },
+        ext.prefix_const_hashes.view_of()
     )
     if !emit_res.ok { return IncBuildOutcome.miss() }
     // P5: verify runtime-key short-name stem invariants.

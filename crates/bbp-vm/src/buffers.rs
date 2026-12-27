@@ -323,6 +323,9 @@ pub fn new_buffer(h: &mut crate::source_vm::Heap, length: i64) -> crate::value::
     let mut v: crate::value::Value = { let _a0 = crate::source_vm::with_parent(crate::source_vm::Node { kind: 37i8, flags: 0u8, small: 0u8, tail: 0u8, link: 0u32, shape_or_count: 0u32, keys: 0u32, function: 0u32, length: ((length) as u32), start: ((h.buffer_end) as u32), count: 0u32, value: crate::value::js_undefined(), namespace_value: crate::value::js_null(), }, crate::source_vm::object_link(crate::realm::buffer_prototype_row())); crate::source_vm::allocate(h, _a0) };
     if (h.fault == crate::source_vm::Fault::None) {
         h.buffer_end = (h.buffer_end).wrapping_add(length);
+        if h.buffer_end > h.buffer_grant {
+            h.reclaim = true;
+        }
     }
     return v;
 }
