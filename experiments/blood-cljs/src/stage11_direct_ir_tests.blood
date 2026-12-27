@@ -120,6 +120,48 @@ test "stage11 direct protocol and record lowering preserves method dispatch and 
     assert js.contains("Box")
 }
 
+test "advanced protocols share record defaults and keep metadata names" {
+    let src = """
+    (defprotocol Paint (paint [o] [o n]))
+    (defprotocol Label :extend-via-metadata true (label [o]))
+    (defrecord Swatch [color] Paint
+      (paint [_] color)
+      (paint [_ n] (+ color n)))
+    (let [v (->Swatch 7)]
+      [paint (paint v) (paint v 2) (hash v) (satisfies? Paint v)
+       (label (with-meta v {`label (fn [_] "blue")}))])
+    """
+    let prog = analyze_src(src)?
+    let ctx = light_cljs.application.PrepareContext.for_level(.Advanced, false)
+    let app = light_cljs.application.prepare_owned_application_ctx(move prog, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js = app.emit_js_ctx(ctx)
+    assert js.contains("cljs.user/Paint/paint")
+    assert !js.contains("\"cljs.user/paint\"")
+    assert js.contains("\"cljs.user/label\"")
+    let at = js.find("cljs.user/Swatch color") ?? js.len()
+    assert at < js.len()
+    assert !js[at..].contains("IHash/-hash")
+}
+
+test "advanced record hash keeps a named slot with just the type salt" {
+    let src = """
+    (defrecord Many [a b c d])
+    (let [m (->Many :one 2 3 "4")]
+      [(.-cljs$$core$$IHash$$_hash$$arity$$1 m) (hash m)])
+    """
+    let prog = analyze_src(src)?
+    let ctx = light_cljs.application.PrepareContext.for_level(.Advanced, false)
+    let app = light_cljs.application.prepare_owned_application_ctx(move prog, light_cljs.application.ApplicationOptions.new(.Advanced), ctx)
+    let js = app.emit_js_ctx(ctx)
+    let at = js.find("cljs.user/Many a b c d") ?? js.len()
+    assert at < js.len()
+    let body = js[at..]
+    assert body.contains("IHash/-hash")
+    let salt = body.find("^") ?? body.len()
+    assert salt < body.len()
+    assert !body[salt + 1..].contains("^")
+}
+
 test "stage11 large map literals reject duplicates and preserve deterministic ordering" {
     let b = std.bytes.Bytes.new()
     b.push_str("{")

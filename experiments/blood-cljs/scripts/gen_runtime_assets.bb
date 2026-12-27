@@ -12,16 +12,30 @@
         dig (.digest md bs)]
     (apply str (map #(format "%02x" (bit-and % 0xff)) dig))))
 
+(defn dev-runtime-key-digest [^bytes runtime]
+  ;; runtime_key.blood fingerprints the domain and runtime as tagged,
+  ;; length-prefixed UTF-8. Keep the precomputed value with its source.
+  (let [domain (.getBytes "light-cljs dev runtime 1" "UTF-8")
+        buf (doto (java.nio.ByteBuffer/allocate (+ 18 (alength domain) (alength runtime)))
+              (.order java.nio.ByteOrder/LITTLE_ENDIAN)
+              (.put (byte 1)) (.putLong (alength domain)) (.put domain)
+              (.put (byte 3)) (.putLong (alength runtime)) (.put runtime))
+        words (re-seq #".{8}" (sha256-hex (.array buf)))]
+    (str "pub const DEV_RUNTIME_KEY_DIGEST: light_cljs.sha256.Digest = light_cljs.sha256.Digest {\n"
+         (str/join ",\n" (map-indexed #(str "    d" %1 ": 0x" %2) words))
+         "\n}\n\n")))
+
 (defn find-out-dir []
   (let [root (io/file "target/release/build")
-        dirs (->> (.listFiles root)
-                  (filter #(and (str/starts-with? (.getName %) "light-cljs-")
-                                (.exists (io/file % "out/terse_runtime.rs"))
+        ;; Cargo can group build outputs by package or use flat hash-suffixed dirs.
+        dirs (->> (concat (filter #(str/starts-with? (.getName %) "light-cljs-") (.listFiles root))
+                          (.listFiles (io/file root "light-cljs")))
+                  (filter #(and (.exists (io/file % "out/terse_runtime.rs"))
                                 (.exists (io/file % "out/runtime-facts.tsv"))
                                 (.exists (io/file % "out/js_runtime.js"))))
-                  (sort-by #(.lastModified %)))]
+                  (sort-by #(.lastModified (io/file % "out/terse_runtime.rs"))))]
     (when (empty? dirs)
-      (throw (ex-info "No built target/release/build/light-cljs-*/out directory found" {})))
+      (throw (ex-info "No light-cljs runtime assets under target/release/build" {})))
     (io/file (last dirs) "out")))
 
 (defn blood-escape
@@ -170,6 +184,7 @@
     (.append sb (str "pub const ANNOTATED_RUNTIME_SHA256: str = " (blood-str ann-sha) "\n"))
     (.append sb (str "pub const RUNTIME_SHA256: str = " (blood-str rt-sha) "\n"))
     (.append sb (str "pub const DEV_RUNTIME_SHA256: str = " (blood-str dev-sha) "\n\n"))
+    (.append sb (dev-runtime-key-digest rt-bytes))
     (doseq [[idx chunk] (map-indexed vector ann-chunks)]
       (.append sb (str "priv fn push_ann_" idx "(mut b: std.bytes.Bytes) {\n"))
       (.append sb (str "    b.push_str(" (blood-str chunk) ")\n"))

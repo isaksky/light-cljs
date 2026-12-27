@@ -4107,6 +4107,8 @@ mod tests {
         let redundant = redundant_semicolons(original, &left, &partners(original, &left));
         let mut forward: HashMap<Named, Named> = HashMap::new();
         let mut backward: HashMap<Named, Named> = HashMap::new();
+        let mut hooks = HashMap::new();
+        let mut reverse_hooks = HashMap::new();
         let mut at = 0;
         let context = |index: usize, text: &str| {
             let start = left[index].start as usize;
@@ -4134,6 +4136,20 @@ mod tests {
                 continue;
             }
             let Some(occurrence) = left_resolution.occurrences[index] else {
+                if index >= 2
+                    && left[index - 1].text(original) == "."
+                    && matches!(
+                        left[index - 2].text(original),
+                        "kindHooks" | "protocolHooks"
+                    )
+                {
+                    let property = other.unwrap();
+                    assert_eq!(right[at].kind, Kind::Name);
+                    assert_eq!(*hooks.entry(text).or_insert(property), property);
+                    assert_eq!(*reverse_hooks.entry(property).or_insert(text), text);
+                    at += 1;
+                    continue;
+                }
                 if other != Some(text) || right[at].kind != token.kind {
                     return Err(format!(
                         "{} expected `{text}`, found {other:?}",

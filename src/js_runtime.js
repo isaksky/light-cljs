@@ -1026,7 +1026,7 @@
   // At `:advanced` the output writer writes every keyed name short, `$`, the
   // key and a code of one or two letters (docs/value-layout.md, section 1,
   // "Short names at `:advanced`"), and for the placeholder here the codes of
-  // the core protocols' slots and the markers the text spells, " stem code
+  // the core protocols' slots (with "." for "cljs$core$") and the markers, " stem code
   // stem code ", so that `protocolSlot` names those as the text does; a
   // program protocol's slots the text names where they are needed
   // (`protocolMethod`, `installMethods`). Elsewhere it stays the
@@ -1048,9 +1048,10 @@
       stem = !arity ? prefix : prefix + (method === "/" ? "_SLASH_" : mungeMember(method)) + "$arity$" + arity,
       // The functions' invoke convention is not keyed (docs/value-layout.md,
       // section 1), as `installMethods` writes it and the analyzer reads it.
-      code = protocolSlotCodes.indexOf(" " + stem + " ") + stem.length + 2,
+      token = stem.startsWith("cljs$core$") ? "." + stem.slice(10) : stem,
+      code = protocolSlotCodes.indexOf(" " + token + " ") + token.length + 2,
       slot = arity && stem.startsWith("cljs$core$IFn$_invoke$arity$") ? stem
-        : code > stem.length + 1 ? runtimeKey + protocolSlotCodes.slice(code, protocolSlotCodes.indexOf(" ", code)) : stem + "$LKEY";
+        : code > token.length + 1 ? runtimeKey + protocolSlotCodes.slice(code, protocolSlotCodes.indexOf(" ", code)) : stem + "$LKEY";
     return slots.set(arity, slot), slot;
   }
   //@unit methodKeys
@@ -12910,11 +12911,13 @@
   }
   //@unit hierarchyPart requires: get, keyword
   function hierarchyPart(h, part) { return get(h, keyword(null, part)); }
-  //@unit bases requires: invalidArity, listFromArray
+  //@unit bases requires: invalidArity, listFromArray, typeHooks
   function bases(value) {
     if (arguments.length !== 1) return invalidArity(arguments.length);
     if (value == null || value === false) return null;
-    const base = Object.getPrototypeOf(value);
+    // Keep the private record defaults out of bases and supers.
+    let base = Object.getPrototypeOf(value);
+    if (base === typeHooks.recordPrototype) base = Object.getPrototypeOf(base);
     return base == null ? null : listFromArray([base]);
   }
   //@unit supers requires: bases, first, invalidArity, setFromArray
@@ -14610,8 +14613,15 @@
   // their first call. A `getter` reads the method's Var where the program
   // may assign it; else the method is the Var's value.
   function protocolMethod(key, metadataName, arities, viaMetadata = false, variadic = null, getter = null, fast = null, names = null, direct = false) {
+    // A non-metadata method's qualified Var name is implicit in its
+    // ns/Protocol/method key. Keep diagnostics and the live Var table exact.
+    if (metadataName === null) {
+      const start = key.indexOf("/") + 1;
+      metadataName = key.slice(0, start) + key.slice(key.indexOf("/", start + 1) + 1);
+    }
     const rest = variadic == null ? -1 : variadic + 2, fixed = arities ? arities.filter(n => n !== rest) : [];
-    const single = rest < 0 && fixed.length === 1 ? fixed[0] : 0, slots = new Map((arities ?? []).map((n, i) => [n, protocolSlot(key, n, names?.[i])]));
+    const single = rest < 0 && fixed.length === 1 ? fixed[0] : 0, slots = new Map();
+    for (let i = 0; i < arities?.length; i++) slots.set(arities[i], protocolSlot(key, arities[i], names?.[i]));
     let slotMask = 0;
     for (let i = 0; i < fixed.length; i++) if (fixed[i] < 31) slotMask |= 1 << fixed[i];
     // Saved method values retain their direct slot while dynamic dispatch
@@ -14653,7 +14663,15 @@
       }
       return ap.call(impl, null, arguments);
     };
-    const method = !fast ? dispatch : direct ? fast : fast(miss, ...fixed.map(n => slots.get(n)));
+    // Short direct dispatchers share code for the common fixed arities.
+    // Keep the receiver, function length, and invalid-arity fallback of
+    // the inline version, including its second property read on a hit.
+    const method = fast === true ? function (receiver, b = undefined, c) {
+      const n = arguments.length, slot = slots.get(n);
+      if (slot && receiver != null && receiver[slot] != null)
+        return n === 1 ? receiver[slot](receiver) : n === 2 ? receiver[slot](receiver, b) : receiver[slot](receiver, b, c);
+      return method.protocolMiss$LKEY.apply(null, arguments);
+    } : !fast ? dispatch : direct ? fast : fast(miss, ...fixed.map(n => slots.get(n)));
     if (direct) Object.defineProperty(method, "protocolMiss$LKEY", {value: miss, writable: true, configurable: true});
     protocolKeys.set(method, key); setDeclaration(protocolFunctions, key, metadataName); setDeclaration(protocolVariables, metadataName, method);
     setDeclaration(protocolGetters, key, getter ?? (() => protocolVariables.get(metadataName)));
@@ -14715,17 +14733,21 @@
     }
     return result;
   }
-  //@unit installUserMethods mutator requires: protocolSentinel, protocolSlot
+  //@unit installUserMethods mutator requires: declarationJournal, patchDeclaration, protocolSentinel,
+  //@ protocolSlot
   function installUserMethods(value, methods, returnTarget) {
     if (value == null || typeof value === "object" || typeof value === "function") {
-      const desc = {value: null, writable: true, configurable: true};
+      // Only extendUserType omits returnTarget. Instances and foreign
+      // prototypes keep non-enumerable slots, including during replay.
+      const direct = !declarationJournal && returnTarget === undefined && value?.cljs$lang$kind$$LKEY >= 64;
       for (let i = 0; i < methods.length; i++) {
-        const e = methods[i], a = e[1];
-        desc.value = a === 0 ? protocolSentinel : e[2];
-        Object.defineProperty(value, typeof e[3] === "string" ? e[3] : a !== 0 && !e[0].includes("/") ? e[0] : protocolSlot(e[0], a), desc);
+        const e = methods[i], a = e[1], method = a ? e[2] : protocolSentinel,
+          slot = typeof e[3] === "string" ? e[3] : a === undefined || a && !e[0].includes("/") ? e[0] : protocolSlot(e[0], a);
+        if (direct && slot !== "__proto__") value[slot] = method;
+        else patchDeclaration(value, slot, {value: method, writable: true, configurable: true});
       }
     }
-    return returnTarget ? value : methods.length ? (methods.at(-1)[1] === 0 ? protocolSentinel : methods.at(-1)[2]) : null;
+    return returnTarget ? value : methods.length ? (methods.at(-1)[1] ? methods.at(-1)[2] : protocolSentinel) : null;
   }
   //@unit extendUserType mutator requires: extendUserHost, installUserMethods
   function extendUserType(target, methods) {
@@ -14798,9 +14820,14 @@
   //@unit installMethods mutator requires: declarationJournal, ifnInvokeEntry, ifnPrototype,
   //@ ifnValues, ifnVariadics, invalidArity, mungeMember, patchDeclaration, protocolImplementations,
   //@ protocolKeys, protocolSentinel, protocolSlot
-  function installMethods(value, methods, onSlot, ext) {
+  function installMethods(value, methods, onSlot, ext, defaults) {
     if (value != null && typeof value !== "object" && typeof value !== "function") return value;
     const transaction = declarationJournal, desc = v => ({value: v, writable: true, configurable: true}), descriptor = desc(null), isObj = k => k.startsWith("Object/");
+    // ext === 1 is a fresh compiler-created prototype. On extension
+    // only program types carry these kinds. Host prototypes and instance
+    // methods must stay non-enumerable.
+    const direct = !transaction && (ext === 1 || ext && value.cljs$lang$kind$$LKEY >= 64);
+    // A one-element entry is a precomputed program marker slot.
     // A protocol method's or marker's entry is its slot alone: at
     // `:advanced` a program protocol's entry names its slot in place of its
     // key (a method's holds a slash) or as its fourth item. Only the
@@ -14816,11 +14843,15 @@
       if (typeof slot !== "string") {
         key = typeof dispatch === "string" ? dispatch : protocolKeys.get(dispatch);
         if (key === "IFn/-invoke" || isObj(key)) { (rest ??= []).push(entry); continue; }
-        slot = arity && !key.includes("/") ? key : protocolSlot(key, arity);
+        slot = arity === undefined || arity && !key.includes("/") ? key : protocolSlot(key, arity);
       }
       if (onSlot && key) onSlot(key);
       const method = !arity ? protocolSentinel : entry[2];
-      if (!transaction) { descriptor.value = method; Object.defineProperty(value, slot, descriptor); }
+      // Generated record methods take precedence over body methods.
+      // A subsequent extend-type has no defaults and can shadow them.
+      if (defaults && Object.hasOwn(defaults, slot)) continue;
+      if (direct && slot !== "__proto__") value[slot] = method;
+      else if (!transaction) { descriptor.value = method; Object.defineProperty(value, slot, descriptor); }
       else patchDeclaration(value, slot, desc(method));
     }
     if (!rest && !transaction) return value;
@@ -14929,7 +14960,11 @@
           return result;
         }], ...methods()], false, null, null, null, function (...values) {
         // Own fields like a type's, whatever their names (`__proto__`).
-        Type.members.forEach((member, i) => Object.defineProperty(this, member, {value: values[i], writable: true, enumerable: true, configurable: true}));
+        for (let i = 0; i < Type.members.length; i++) {
+          const member = Type.members[i];
+          if (member === "__proto__") Object.defineProperty(this, member, {value: values[i], writable: true, enumerable: true, configurable: true});
+          else this[member] = values[i];
+        }
       });
       Type.prototype.cljs$lang$kind$$LKEY = 66;
       reifySites.set(site, Type);
@@ -15025,7 +15060,7 @@
     masks[mask[0] === "cljs$lang$protocol_mask$partition0$$LKEY" ? 0 : 1] |= mask[1];
     return masks;
   }, [0, 0]);
-  //@unit recordMethods requires: recordMarkers, recordMethodTable
+  //@unit recordMethods requires: declarationJournal, installMethods, recordMarkers, recordMethodTable
   // Every record protocol's marker unless `markers` is false, and the
   // methods of the table.
   function recordMethods(Type, markers = true) {
@@ -15036,14 +15071,34 @@
     }
     return methods;
   }
-  //@unit recordMethods.install effect: recordMethods when: decorateType requires: recordMarkerMasks,
-  //@ recordMethods, typeHooks
+  // Build after the slice has installed its method builders. A class
+  // prototype is read-only, and a journal must own every installed slot.
+  function RecordBase() {}
+  function recordBase(Type) {
+    if (declarationJournal || !Object.getOwnPropertyDescriptor(Type, "prototype").writable) return null;
+    const base = RecordBase.prototype;
+    if (!Object.hasOwn(base, "cljs$lang$kind$$LKEY")) {
+      installMethods(base, recordMethods(null, false), null, 1);
+      base.cljs$lang$kind$$LKEY = 65;
+    }
+    Type.prototype = Object.create(base);
+    Type.prototype.constructor = Type;
+    return base;
+  }
+  //@unit recordMethods.install effect: recordMethods when: bases, decorateType requires: RecordBase,
+  //@ recordBase, recordMarkerMasks, recordMarkers, recordMethods, typeHooks
+  typeHooks.recordPrototype = RecordBase.prototype;
+  typeHooks.recordBase = recordBase;
+  typeHooks.recordMarkers = recordMarkers;
   typeHooks.recordMethods = recordMethods;
   typeHooks.recordMasks = recordMarkerMasks;
   //@unit recordMethods.clone effect: recordMethods when: clone requires: recordCopy,
   //@ recordMethodTable
-  recordMethodTable.push(Type => [
-    ["ICloneable/-clone", 1, function () { return recordCopy(this, Type, this.__meta, this.__extmap, this.__hash); }]]);
+  recordMethodTable.push(() => [
+    ["ICloneable/-clone", 1, function () {
+      const Type = this.cljs$lang$record$$LKEY;
+      return recordCopy(this, Type, this.__meta, this.__extmap, this.__hash);
+    }]]);
   //@unit recordEntriesHash requires: hash, nth
   // `result` plus each entry's key hash xor value hash (light-cljs-267).
   function recordEntriesHash(entries, result) {
@@ -15053,15 +15108,17 @@
   //@unit recordMethods.hash effect: recordMethods when: hashOf, hashPath, hashProtocol,
   //@ hashStructural requires: recordEntries, recordEntriesHash, recordMethodTable, stringHash,
   //@ typeNames
-  recordMethodTable.push(Type => [
+  recordMethodTable.push(() => [
     ["IHash/-hash", 1, function () {
+      const Type = this.cljs$lang$record$$LKEY;
       if (this.__hash != null) return this.__hash;
       return this.__hash = recordEntriesHash(recordEntries(this, Type), 0) ^ stringHash(typeNames.get(Type) ?? "");
     }]]);
   //@unit recordMethods.equiv effect: recordMethods when: equalPairOf, equalPairPath, equivProtocol,
   //@ keywordLookupEquiv, objectEquiv requires: equalPair, recordMethodTable
-  recordMethodTable.push(Type => [
+  recordMethodTable.push(() => [
     ["IEquiv/-equiv", 2, function (_self, other) {
+      const Type = this.cljs$lang$record$$LKEY;
       return other != null && this.constructor === other.constructor &&
         Type.members.every(member => equalPair(this[member], other[member])) && equalPair(this.__extmap, other.__extmap);
     }]]);
@@ -15070,20 +15127,27 @@
     ["IMeta/-meta", 1, function () { return this.__meta; }]]);
   //@unit recordMethods.withMeta effect: recordMethods when: collectionWithMeta, withMetaSupported
   //@ requires: recordCopy, recordMethodTable
-  recordMethodTable.push(Type => [
-    ["IWithMeta/-with-meta", 2, function (_self, metadata) { return recordCopy(this, Type, metadata, this.__extmap, this.__hash); }]]);
+  recordMethodTable.push(() => [
+    ["IWithMeta/-with-meta", 2, function (_self, metadata) {
+      const Type = this.cljs$lang$record$$LKEY;
+      return recordCopy(this, Type, metadata, this.__extmap, this.__hash);
+    }]]);
   //@unit recordMethods.lookup effect: recordMethods when: getOf, getPath, lookupProtocol requires: get,
   //@ protocolSlot, recordKeywordFieldIndex, recordMethodTable
   // `(-lookup r k)` calls the three-argument method `r` has, as `get` would.
-  recordMethodTable.push((Type, slot = protocolSlot("ILookup/-lookup", 3)) => [
+  recordMethodTable.push((captured, slot = protocolSlot("ILookup/-lookup", 3)) => [
     ["ILookup/-lookup", 2, function (_self, key) { return this[slot](this, key, null); }],
     ["ILookup/-lookup", 3, function (_self, key, fallback) {
-      const index = recordKeywordFieldIndex(Type, key); return index < 0 ? get(this.__extmap, key, fallback) : this[Type.members[index]];
+      const Type = captured ?? this.cljs$lang$record$$LKEY, index = recordKeywordFieldIndex(Type, key);
+      return index < 0 ? get(this.__extmap, key, fallback) : this[Type.members[index]];
     }]]);
   //@unit recordMethods.count effect: recordMethods when: bSetOverrides, countOf, countPath, countProtocol
   //@ requires: count, recordMethodTable
-  recordMethodTable.push(Type => [
-    ["ICounted/-count", 1, function () { return Type.fieldNames.length + count(this.__extmap); }]]);
+  recordMethodTable.push(() => [
+    ["ICounted/-count", 1, function () {
+      const Type = this.cljs$lang$record$$LKEY;
+      return Type.fieldNames.length + count(this.__extmap);
+    }]]);
   //@unit recordMethods.conj effect: recordMethods when: conjOf, conjOwn, conjPath, conjProtocol
   //@ requires: assoc, conj, isVector, nth, recordMethodTable, reduce
   recordMethodTable.push(() => [
@@ -15095,16 +15159,18 @@
   //@ containsProtocol requires: contains, protocolHooks, recordKeywordFieldIndex, recordMethodTable
   // `contains?` of a missing extmap is false unless `extend-type` could have
   // given nil `-contains-key?` (`protocolHooks.extend`).
-  recordMethodTable.push(Type => [
+  recordMethodTable.push(() => [
     ["IAssociative/-contains-key?", 2, function (_self, key) {
+      const Type = this.cljs$lang$record$$LKEY;
       if (recordKeywordFieldIndex(Type, key) >= 0) return true;
       const extmap = this.__extmap;
       return !(extmap == null && !protocolHooks.extend) && contains(extmap, key);
     }]]);
   //@unit recordMethods.assoc effect: recordMethods when: bSetOverrides, assocOf, assocPath, assocProtocol
   //@ requires: assoc, recordCopy, recordKeywordFieldIndex, recordMethodTable
-  recordMethodTable.push(Type => [
+  recordMethodTable.push(() => [
     ["IAssociative/-assoc", 3, function (_self, key, value) {
+      const Type = this.cljs$lang$record$$LKEY;
       const index = recordKeywordFieldIndex(Type, key);
       if (index < 0) return recordCopy(this, Type, this.__meta, assoc(this.__extmap, key, value), null);
       const Constructor = Type.currentConstructor?.() ?? Type;
@@ -15141,24 +15207,29 @@
   //@unit recordMethods.dissoc effect: recordMethods when: bSetOverrides, dissocOf, dissocPath, dissocProtocol
   //@ requires: collectionWithMeta, dissoc, recordCopy, recordDissoc, recordFieldIndex,
   //@ recordMethodTable, seq
-  recordMethodTable.push(Type => [
+  recordMethodTable.push(() => [
     ["IMap/-dissoc", 2, function (_self, key) {
+      const Type = this.cljs$lang$record$$LKEY;
       if (recordFieldIndex(Type, key) >= 0) return dissoc(collectionWithMeta(recordDissoc(this, Type), this.__meta), key);
       const extmap = dissoc(this.__extmap, key);
       return recordCopy(this, Type, this.__meta, seq(extmap) === null ? null : extmap, null);
     }]]);
   //@unit recordMethods.seq effect: recordMethods when: reducePath, rseq, seqOf, seqPath,
   //@ seqProtocol, vectorReduceSlot requires: recordEntries, recordMethodTable, seq, vectorFromArray
-  recordMethodTable.push(Type => [
-    ["ISeqable/-seq", 1, function () { return seq(vectorFromArray(recordEntries(this, Type))); }]]);
+  recordMethodTable.push(() => [
+    ["ISeqable/-seq", 1, function () {
+      const Type = this.cljs$lang$record$$LKEY;
+      return seq(vectorFromArray(recordEntries(this, Type)));
+    }]]);
   //@unit recordMethods.iterator effect: recordMethods when: iterator, iteratorProtocol, reduceOf
   //@ requires: iteratorInit, recordMethodTable, SeqIter
   recordMethodTable.push(() => [
     ["IIterable/-iterator", 1, function () { return new SeqIter(iteratorInit, this); }]]);
   //@unit recordMethods.print effect: recordMethods when: printWriterImpl, prWriter requires: printHooks,
   //@ recordEntries, recordMethodTable, typeNames
-  recordMethodTable.push(Type => [
+  recordMethodTable.push(() => [
     ["IPrintWithWriter/-pr-writer", 3, function (_self, writer, options) {
+      const Type = this.cljs$lang$record$$LKEY;
       const {sequentialWriter, writer: printOne} = printHooks;
       return sequentialWriter(writer, (entry, target, opts) => sequentialWriter(target, printOne, "", " ", "", opts, entry),
         "#" + (typeNames.get(Type) ?? "").replaceAll("/", ".") + "{", ", ", "}", options, recordEntries(this, Type));
@@ -15186,6 +15257,8 @@
     static type(value) { if (Object(value) === value && #t in value) return value.#t; }
   };
   //@unit decorateType requires: installMethods, mungeMember, protocolMasks, typeHooks, typeNames
+  // Shared defaults read their own receiver's keyed record type. The
+  // prototype is linked before installing any methods or publishing Type.
   // Gives a type its methods and its kind, and a record's prototype its type
   // (`recordTypeOf`); returns the masks its markers declare. The methods
   // read fields under `members`, the names the constructor assigns them to,
@@ -15197,26 +15270,27 @@
   // markers are their masks alone (`typeHooks.recordMasks`), as
   // upstream's `defrecord` sets no marker for its fast-path protocols: every
   // lookup reads the mask bit first, and a test that reads the marker reads
-  // the bit of a program's type too (`typeMaskDeclares`). So a record type
-  // defines some 20 slots where it defined 35 (light-cljs-1069). The
-  // program's own entries keep their markers.
+  // the bit of a program's type too (typeMaskDeclares). The program's own entries
+  // keep their markers.
   function decorateType(Type, fields, methods, record, name, currentConstructor, markers = true, kit = null) {
-    const recordMasks = record && !markers, masks = recordMasks ? typeHooks.recordMasks.slice() : [0, 0], p = Type.prototype;
+    const base = record && typeHooks.recordBase(Type), p = Type.prototype,
+      masks = record ? typeHooks.recordMasks.slice() : [0, 0];
     Type.fieldNames = fields;
     Type.members = fields.map(mungeMember);
     if (currentConstructor) Type.currentConstructor = currentConstructor;
     if (name) typeNames.set(Type, name);
-    let implementations = record ? methods.concat(typeHooks.recordMethods(Type, !recordMasks)) : methods;
-    if (kit) implementations = implementations.concat(kit);
+    if (record && !base) methods = methods.concat(typeHooks.recordMethods(Type, markers));
+    else if (record && markers) methods = methods.concat(typeHooks.recordMarkers);
     // A marker's mask bit by its name's last place in the names
     // (`protocolMasks`), found in a Map where each marker searched the
     // names (light-cljs-1017).
-    for (let i = 0; i < implementations.length; i++) {
-      const entry = implementations[i], mask = !entry[1] ? protocolMasks.get(entry[0]) : void 0;
+    for (let i = 0; i < methods.length; i++) {
+      const entry = methods[i], mask = !entry[1] ? protocolMasks.get(entry[0]) : void 0;
       if (mask) masks[mask[0] === "cljs$lang$protocol_mask$partition0$$LKEY" ? 0 : 1] |= mask[1];
     }
-    installMethods(p, implementations, null, 1);
-    Type.prototype.cljs$lang$kind$$LKEY = record ? 65 : 64;
+    if (methods.length) installMethods(p, methods, null, 1, base);
+    if (kit) installMethods(p, kit, null, 1);
+    if (!base) p.cljs$lang$kind$$LKEY = record ? 65 : 64;
     if (record) p.cljs$lang$record$$LKEY = Type;
     return masks;
   }
@@ -15251,8 +15325,8 @@
   // only with `markers`, where the program names a protocol member or mask
   // (`decorateType`).
   function defineType(Type, names, methods, record, currentConstructor, kit, markers) {
-    const [name, ...fields] = names.split?.(" ") ?? names, p = Type.prototype,
-      masks = decorateType(Type, fields, methods, record, name, currentConstructor, markers === true, kit);
+    const [name, ...fields] = names.split?.(" ") ?? names,
+      masks = decorateType(Type, fields, methods, record, name, currentConstructor, markers === true, kit), p = Type.prototype;
     p.cljs$lang$protocol_mask$partition0$$LKEY = masks[0];
     p.cljs$lang$protocol_mask$partition1$$LKEY = masks[1];
     Type.cljs$lang$type = true;
@@ -15308,8 +15382,16 @@
     const keys = recordKeys(Type);
     let extmap = dissoc(map, ...keys);
     if (isRecord(map)) extmap = into(mapFromArray([]), extmap);
-    return new Type(...keys.map(key => get(map, key)), null, seq(extmap) === null ? null : extmap, null);
+    // Preserve the order of user lookups and the final seq call.
+    switch (keys.length) {
+      case 1: return new Type(get(map, keys[0]), null, recordTail(extmap), null);
+      case 2: return new Type(get(map, keys[0]), get(map, keys[1]), null, recordTail(extmap), null);
+      case 3: return new Type(get(map, keys[0]), get(map, keys[1]), get(map, keys[2]), null, recordTail(extmap), null);
+      case 4: return new Type(get(map, keys[0]), get(map, keys[1]), get(map, keys[2]), get(map, keys[3]), null, recordTail(extmap), null);
+    }
+    return new Type(...keys.map(key => get(map, key)), null, recordTail(extmap), null);
   }
+  function recordTail(extmap) { return seq(extmap) === null ? null : extmap; }
   //@unit ifnMethods requires: ifnValues
   const ifnMethods = v => v != null && (ifnValues.get(v) ?? ifnValues.get(v = Object.getPrototypeOf(v)) ?? v?.ifn$LKEY);
   //@unit ifnPrototype requires: ifnApply, ifnMethods, ifnVariadics, invalidArity

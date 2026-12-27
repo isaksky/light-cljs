@@ -1230,6 +1230,11 @@ fn terse_runtime(source: &str, out: &Path) -> String {
         parsed.len()
     )
     .unwrap();
+    // Both hook tables are private, never aliased, and accessed only by
+    // dot notation. Allocate one spelling per property across all units,
+    // independent of which slices and chunks a build eventually keeps.
+    let mut hook_names = HashMap::new();
+    let mut short = js_syntax::NameGenerator::default();
     let mut globals = BTreeSet::new();
     for (tokens, resolution) in &parsed {
         let names = resolution.local_names(
@@ -1258,7 +1263,33 @@ fn terse_runtime(source: &str, out: &Path) -> String {
                 Join::Keep => {}
             }
             let text = token.text(source);
+            if matches!(text, "kindHooks" | "protocolHooks") {
+                assert!(
+                    matches!(tokens[position + 1].text(source), "." | "="),
+                    "private runtime hook tables must use direct property access"
+                );
+            }
             let Some(occurrence) = resolution.occurrences[position] else {
+                if position >= 2
+                    && tokens[position - 1].text(source) == "."
+                    && matches!(
+                        tokens[position - 2].text(source),
+                        "kindHooks" | "protocolHooks"
+                    )
+                {
+                    let property = hook_names
+                        .entry(text)
+                        .or_insert_with(|| short.next().unwrap());
+                    writer.write(
+                        Shape {
+                            kind: Kind::Name,
+                            text,
+                        },
+                        property,
+                        token.newline_before,
+                    );
+                    continue;
+                }
                 writer.token(source, token);
                 continue;
             };
@@ -1422,7 +1453,9 @@ fn vlq(out: &mut String, value: i64) {
 /// function or class declaration with an uppercase initial (`KeywordValue`,
 /// `Atom`), or a local one bound to a function or class expression (the
 /// `Type` of `makeType`). Protocol markers (`const IEquiv = function () {}`)
-/// have no instances and are renamed.
+/// have no instances and are renamed. Internal cell constructors borrow
+/// the public type's prototype, so only the public constructor (including
+/// KeywordValue and the other *Value types) needs its original name.
 fn shows_name(
     source: &str,
     tokens: &[js_syntax::Token],
@@ -1431,6 +1464,9 @@ fn shows_name(
     let Some(token) = declaration.token else {
         return false;
     };
+    if declaration.scope == 0 && declaration.name.ends_with("Cell") {
+        return false;
+    }
     let text = |index: usize| tokens.get(index).map(|token| token.text(source));
     declaration
         .name

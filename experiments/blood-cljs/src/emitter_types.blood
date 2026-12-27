@@ -705,6 +705,8 @@ pub fn Operands.new(hoists: bool) -> Operands {
 
 @derive(Copy, Eq, Show)
 pub enum EntrySlots {
+    // Both markers and methods can be installed by slot alone.
+    Keyed
     InPlaceOfKey
     AfterFunction
     None
@@ -1719,37 +1721,18 @@ pub fn write_record_kit_into(
     if kits.hash {
         if wrote { out.push_str(", ") }
         wrote = true
-        let to_array = record_direct_runtime_read(manifest, mut runtime, "toArray", .Some(expr))
-        let hash_fn = if !lv.fields.is_empty() {
-            record_direct_runtime_read(manifest, mut runtime, "hash", .Some(expr))
-        } else { "" }
+        // When a program names the protocol slot, preserve its own
+        // method. Only the type salt differs from the shared hash path.
+        let entries = record_direct_runtime_read(manifest, mut runtime, "recordEntries", .Some(expr))
         let rec_hash = record_direct_runtime_read(manifest, mut runtime, "recordEntriesHash", .Some(expr))
         out.push_str("[\"IHash/-hash\", 1, function() { const h = this")
         write_member_into(mut out, "__hash")
-        out.push_str("; if (h != null) return h; const ")
-        for i in 0..members.len() {
-            out.push_str("v$i = this")
-            write_member_into(mut out, members[i])
-            out.push_str(", ")
-        }
-        out.push_str("e = this")
-        write_member_into(mut out, "__extmap")
-        out.push_str(", x = e == null ? null : $to_array(e); let r = ")
-        if lv.fields.is_empty() { out.push_byte('0') }
-        let empty_u16: [u16; 0] = []
-        for i in 0..lv.fields.len() {
-            if i > 0 { out.push_str(" + ") }
-            let fus = str_to_utf16(lv.fields[i])
-            let key = light_cljs.value_hash.keyword(false, empty_u16, fus.view_of())
-            out.push_str("($key ^ $hash_fn(v$i))")
-        }
-        if lv.fields.len() > 1 { out.push_str(" | 0") }
-        out.push_str("; if (x != null) r = $rec_hash(x, r); return this")
+        out.push_str("; if (h != null) return h; return this")
         write_member_into(mut out, "__hash")
         let full_name = "${binding.ns}/${binding.name}"
         let nus = str_to_utf16(full_name)
         let type_hash = light_cljs.value_hash.string_hash(nus.view_of())
-        out.push_str(" = r ^ $type_hash; }]")
+        out.push_str(" = $rec_hash($entries(this, this.cljs$$lang$$record$$$$LKEY), 0) ^ $type_hash; }]")
     }
     if kits.lookup {
         if wrote { out.push_str(", ") }

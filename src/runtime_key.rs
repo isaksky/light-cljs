@@ -149,7 +149,12 @@ impl ShortNames {
         for (index, (stem, _)) in ranked.into_iter().enumerate() {
             let code = short_code(index);
             if slot_stem(&stem) {
-                table.push_str(&stem);
+                if let Some(core) = stem.strip_prefix("cljs$core$") {
+                    table.push('.');
+                    table.push_str(core);
+                } else {
+                    table.push_str(&stem);
+                }
                 table.push(' ');
                 table.push_str(&code);
                 table.push(' ');
@@ -683,7 +688,7 @@ mod tests {
             "a.$q7kx0abca + b.$q7kx0abca + \"$q7kx0abca\" in c; d.$q7kx0abcd(d); \
              e.$q7kx0abcc; f.$q7kx0abcb; g.$q7kx0abcb; \
              s + \"$q7kx0abc\"; \"x\" + \"$$q7kx0abc\"; globalThis.__lightDev$q7kx0abc; h.x$y$q7kx0abc; \
-             \" cljs$core$ISeq$ c cljs$core$ISeq$_first$arity$1 d \"; \"0123456789abcdef\""
+             \" .ISeq$ c .ISeq$_first$arity$1 d \"; \"0123456789abcdef\""
         );
         // Size reports count what the substitution writes.
         assert_eq!(
@@ -740,7 +745,7 @@ mod tests {
         assert_eq!(
             key.apply(text),
             "a.$q7kx0abca; c.$q7kx0abcb; d.$q7kx0abcc; e.$q7kx0abce; f.$q7kx0abcd; \
-             \" cljs$core$IAssociative$_contains_key_QMARK_$arity$2 a cljs$core$ICounted$ b \
+             \" .IAssociative$_contains_key_QMARK_$arity$2 a .ICounted$ b \
              my$ns$P$ c \""
         );
     }

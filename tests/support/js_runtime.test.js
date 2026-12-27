@@ -8857,3 +8857,90 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   }
   console.log('variadic_array_map_dissoc_single_copy');
 }
+
+// Shared record defaults belong to the slice. Overrides belong to one type.
+{
+  const source = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const r = (0, eval)(source.replace('return Object.freeze({setDeclarationDemand, ',
+    'return Object.freeze({defineType, installUserMethods, setDeclarationDemand, '));
+  const core = r.core, k = name => r.keyword(null, name);
+  const lookup = 'cljs$core$ILookup$_lookup$arity$3$LKEY';
+  const a = k('a'), b = k('b');
+  const A = r.defineType(function (x) { this.a = x; }, 'sample/A a', [
+    ['ILookup/-lookup', 3, () => 'body'], ['IHash/-hash', 1, () => 71],
+    ['IEquiv/-equiv', 2, () => false], ['Object/toString', 1, self => String(self.a)],
+    ['IFn', 0, null], ['IFn/-invoke', 1, self => self.a]
+  ], 1);
+  const B = r.defineType(function (x) { this.b = x; }, 'sample/B b', [], 1, null, null, true);
+  const Plain = r.defineType(function () {}, 'sample/Plain', []);
+  const x = new A(7), y = new B(8);
+  assert.equal(x.constructor, A);
+  assert.equal(core.isRecord(x), true);
+  assert.equal(core.isRecord(new Plain()), false);
+  assert.equal(Object.getPrototypeOf(A.prototype), Object.getPrototypeOf(B.prototype));
+  assert.equal(core.first(core.bases(A.prototype)), Object.prototype);
+  assert.equal(core.first(core.bases(x)), A.prototype);
+  assert.equal(Object.hasOwn(A.prototype, lookup), false);
+  assert.equal(x[lookup], y[lookup]);
+  assert.equal(declares(x, 'IRecord'), true);
+  assert.equal(x['cljs$core$IRecord$$LKEY'], undefined);
+  assert.ok(y['cljs$core$IRecord$$LKEY']);
+  assert.equal(core.get(x, a), 7);
+  assert.equal(core.get(y, b), 8);
+  assert.equal(core.equal(x, new A(7)), true);
+  assert.equal(core.equal(x, y), false);
+  assert.notEqual(r.hash(x), 71);
+  assert.equal(x.call(null), 7);
+  assert.equal(String(x), '7');
+  const change = () => r.extendType(A, [['ILookup/-lookup', 3, () => 'extended']]);
+  const {patches} = r.declarationTransaction(change, true);
+  assert.equal(core.get(x, a, 0), 'extended');
+  assert.equal(Object.getOwnPropertyDescriptor(A.prototype, lookup).enumerable, false);
+  r.applyDeclarationPatches(patches, false);
+  assert.equal(core.get(x, a, 0), 7);
+  change();
+  assert.equal(core.get(x, a, 0), 'extended');
+  assert.equal(core.get(y, b, 0), 8);
+  const marker = 'sample$P$$LKEY';
+  r.installUserMethods(B.prototype, [[marker]]);
+  assert.equal(core.satisfies(r.protocol('sample/P'), y), true);
+  const f = r.protocolMethod('sample/P/f', null, [1, 2], false, null, null, true, ['p1', 'p2'], true);
+  r.installUserMethods(B.prototype, [['p1', 1, function () { return this.b; }], ['p2', 2, (self, v) => self.b + v]]);
+  assert.equal(f(y), 8);
+  assert.equal(f(y, 2), 10);
+  assert.equal(Object.getOwnPropertyDescriptor(B.prototype, 'p1').enumerable, true);
+  const journal = r.declarationTransaction(() => r.installUserMethods(B.prototype, [['p3', 3, () => 3]]), true);
+  assert.equal(Object.getOwnPropertyDescriptor(B.prototype, 'p3').enumerable, false);
+  r.applyDeclarationPatches(journal.patches, false);
+  assert.equal(Object.hasOwn(B.prototype, 'p3'), false);
+  for (const Host of [Object, String, Number, Boolean, Symbol, BigInt, Array, Function, RegExp, Date, Error, Map, Set]) {
+    const slot = 'sample$Host$method$arity$1$LKEY';
+    try {
+      r.installUserMethods(Host.prototype, [[slot, 1, () => 1]]);
+      assert.equal(Object.getOwnPropertyDescriptor(Host.prototype, slot).enumerable, false);
+      delete Host.prototype[slot];
+      r.extendType(Host, [[slot, 1, () => 1]]);
+      assert.equal(Object.getOwnPropertyDescriptor(Host.prototype, slot).enumerable, false);
+    } finally {
+      delete Host.prototype[slot];
+    }
+  }
+  assert.throws(() => f(x), /No protocol method sample\/f /);
+  assert.throws(() => f(y, 1, 2), /Invalid arity/);
+  const reified = r.reify('special', ['__proto__', 'x'], [42, 7], () => []);
+  assert.equal(Object.hasOwn(reified, '__proto__'), true);
+  assert.equal(reified.__proto__, 42);
+  assert.equal(reified.x, 7);
+  for (let n = 0; n <= 5; n++) {
+    const fields = Array.from({length: n}, (_, i) => 'f' + i);
+    const Type = r.makeType(fields, [], true, null, 'sample/R' + n, null, function (...args) {
+      fields.forEach((field, i) => { this[field] = args[i]; });
+      [this.__meta, this.__extmap, this.__hash] = args.slice(n);
+    });
+    const map = core.hashMap(...fields.flatMap((field, i) => [k(field), i]));
+    const value = r.recordFromMap(Type, map);
+    assert.equal(value.__extmap, null);
+    assert.equal(core.get(r.recordFromMap(Type, core.assoc(map, a, 42)), a), 42);
+    fields.forEach((field, i) => assert.equal(core.get(value, k(field)), i));
+  }
+}

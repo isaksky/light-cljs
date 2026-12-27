@@ -265,7 +265,12 @@ priv fn short_names_from_counts(move counts: StemCounts) -> ShortNames {
         let stem = ranked[i].stem.clone()
         let code = short_code(i)
         if slot_stem(stem) {
-            table.push_str(stem)
+            if stem.starts_with("cljs$$core$$") {
+                table.push_byte('.')
+                table.push_str(stem[10..])
+            } else {
+                table.push_str(stem)
+            }
             table.push_byte(' ')
             table.push_str(code)
             table.push_byte(' ')
@@ -518,11 +523,6 @@ pub fn RuntimeKey.release_pieces(pieces: [str], total_len: u64, level: light_clj
     RuntimeKey { key: base36_key(d), hash: .Some(hex_slice_8_16(d)), names: .None }
 }
 
-priv const DEV_RUNTIME_KEY_DIGEST: light_cljs.sha256.Digest = light_cljs.sha256.Digest {
-    d0: 0x0de8f1ee, d1: 0x763a7891, d2: 0xfd40b9dc, d3: 0xcae98cc7,
-    d4: 0x8633771c, d5: 0xc3cca26f, d6: 0x4a1f7c58, d7: 0xb17d181e
-}
-
 priv fn compute_dev_runtime_digest() -> light_cljs.sha256.Digest {
     let rt_fp = FastFp.new("light-cljs dev runtime 1")
     rt_fp.text(light_cljs.runtime_source_data.runtime_source())
@@ -531,7 +531,7 @@ priv fn compute_dev_runtime_digest() -> light_cljs.sha256.Digest {
 
 pub fn RuntimeKey.dev(identity: str) -> RuntimeKey {
     let fp = FastFp.new("light-cljs dev runtime key 2")
-    fp.digest(DEV_RUNTIME_KEY_DIGEST)
+    fp.digest(light_cljs.runtime_source_data.DEV_RUNTIME_KEY_DIGEST)
     fp.text(identity)
     let d = fp.finish()
     RuntimeKey { key: base36_key(d), hash: .Some(hex_slice_8_16(d)), names: .None }

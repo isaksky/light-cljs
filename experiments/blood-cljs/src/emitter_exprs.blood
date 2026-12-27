@@ -987,7 +987,7 @@ pub fn Emitter.defined_type(
         write_string_str(mut e.output, std.bytes.Bytes.into_str(move joined) ?? "", true)
     }
     e.output.push_str(", ")
-    e.object_methods(prog, manifest, app, shared, fns, methods.view_of(), true, id, .InPlaceOfKey)
+    e.object_methods(prog, manifest, app, shared, fns, methods.view_of(), true, id, .Keyed)
     if record {
         e.output.push_str(", 1")
         let markers = !app.has_inference || app.inference.facts().protocol_members_named()
@@ -998,6 +998,9 @@ pub fn Emitter.defined_type(
         } else if markers {
             e.output.push_str(", null")
         }
+        // Ordinary records inherit the slice's defaults, including hash.
+        // Keep own specialized slots only for programs that can observe
+        // protocol properties directly.
         if markers {
             e.output.push_str(", ")
             let start = e.output.len()
@@ -1006,16 +1009,6 @@ pub fn Emitter.defined_type(
                 e.record_kit_sites.push(RecordKitSite { range: ByteRange { start, end: e.output.len() }, expr: id, prefix: "", sole })
             }
             e.output.push_str(", true")
-        } else {
-            let at = e.output.len()
-            if !e.has_chunks {
-                e.record_kit_sites.push(RecordKitSite {
-                    range: ByteRange { start: at, end: at }
-                    expr: id
-                    prefix: if sole { ", null, " } else { ", " }
-                    sole
-                })
-            }
         }
     }
     e.output.push_str("); ")
@@ -1143,7 +1136,9 @@ priv fn Emitter.defined_dispatcher(
     let .Protocol(protocol) = facts.definition(global) else { return .None }
     let .DefProtocol(dpid) = prog.exprs[protocol.index].kind else { return .None }
     let methods = prog.def_protocol_data(dpid).methods
-    let has_g = for i in 0..methods.len() { if methods[i].global == global { break true } } else { false }
+    let has_g = for i in 0..methods.len() {
+        if methods[i].global == global && methods[i].key == key { break true }
+    } else { false }
     if !has_g { return .None }
     let .Some(ppos) = facts.top_position(protocol) else { return .None }
     if ppos < owner_pos && !prog.globals[global.index].name.contains(".") {
@@ -1151,6 +1146,32 @@ priv fn Emitter.defined_dispatcher(
     } else {
         .None
     }
+}
+
+// A host marker can reuse the protocol variable when the following
+// method proves its declaration has run. Dynamic or elided declarations
+// and marker-only protocols keep their literal keys.
+priv fn Emitter.host_marker(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    shared: SharedTables
+    owner: light_cljs.ir.ExprId
+    methods: [light_cljs.ir.DispatchMethod]
+    index: u64
+    name: str
+) -> Option<light_cljs.ir.GlobalId> {
+    if index + 1 >= methods.len() { return .None }
+    let .Protocol(key) = methods[index + 1].dispatch else { return .None }
+    let .Some(d) = e.defined_dispatcher(prog, app, shared, key, owner) else { return .None }
+    let facts = app.inference.facts()
+    let .Protocol(id) = facts.definition(d) else { return .None }
+    let .DefProtocol(dp) = prog.exprs[id.index].kind else { return .None }
+    let g = prog.def_protocol_data(dp).global
+    let binding = prog.globals[g.index]
+    if binding.name.contains(".") || name != "${binding.ns}/${binding.name}" { return .None }
+    if e.has_app && g.index < app.globals.len() && !app.globals[g.index] { return .None }
+    if facts.definition(g) == .Protocol(id) { .Some(g) } else { .None }
 }
 
 priv fn Emitter.entry_function(
@@ -1203,7 +1224,11 @@ priv fn Emitter.object_methods(
     slots: EntrySlots
 ) {
     let proto_roots = light_cljs.rta_tables.protocol_roots()
-    e.output.push_byte('[')
+    // A reify emits its methods one at a time under separate captures.
+    // Its caller already opened the enclosing array.
+    let reified = prog.exprs[owner.index].kind is .Reify(_)
+    let host = slots == .None && e.names_program_slots() && !e.has_chunks
+    if !reified { e.output.push_byte('[') }
     for i in 0..methods.len() {
         if i > 0 { e.output.push_str(", ") }
         e.output.push_byte('[')
@@ -1217,16 +1242,25 @@ priv fn Emitter.object_methods(
         match dm.dispatch {
             .Protocol(key) => {
                 let names = slots != .None && e.names_program_slots() && arity > 0
-                let disp_opt: Option<light_cljs.ir.GlobalId> = if has_owner {
+                let disp_opt: Option<light_cljs.ir.GlobalId> = if has_owner || host {
                     match e.defined_dispatcher(prog, app, shared, key, owner) {
                         .Some(d) => if !names || e.declared_arity(prog, app, d, arity) { .Some(d) } else { .None }
                         .None => .None
                     }
                 } else { .None }
                 match disp_opt {
-                    .Some(d) => e.global(prog, d)
+                    .Some(d) => {
+                        // Host tables need the original key. A stable
+                        // dispatcher already has it in protocolKeys.
+                        if host {
+                            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("protocolKeys", .None))
+                            e.output.push_str(".get(")
+                        }
+                        e.global(prog, d)
+                        if host { e.output.push_byte(')') }
+                    }
                     .None => {
-                        if names && slots == .InPlaceOfKey {
+                        if names && (slots == .InPlaceOfKey || slots == .Keyed) {
                             let sl = light_cljs.analyzer.protocol_slot(key, arity)
                             write_string_str(mut e.output, sl, false)
                         } else {
@@ -1244,6 +1278,26 @@ priv fn Emitter.object_methods(
                 }
                 for ri in 0..proto_roots.len() {
                     if proto_roots[ri] == proto { e.keep_runtime(proto_roots[ri]); break }
+                }
+                // The analyzer synthesizes an arity-zero function returning
+                // true for a marker. Installation only reads its sentinel.
+                // A type can use the keyed slot alone. A host extension
+                // needs the original key to update the dispatch table.
+                if arity == 0 && e.names_program_slots() {
+                    if slots == .Keyed && name.contains("/") {
+                        write_string_str(mut e.output, light_cljs.analyzer.protocol_slot(name, 0), false)
+                        e.output.push_byte(']')
+                    } else {
+                        let marker: Option<light_cljs.ir.GlobalId> = if host { e.host_marker(prog, app, shared, owner, methods, i, name) } else { .None }
+                        if marker is .Some(g) {
+                            e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("protocolNames", .None))
+                            e.output.push_str(".get(")
+                            e.global(prog, g)
+                            e.output.push_byte(')')
+                        } else { write_string_str(mut e.output, name, true) }
+                        e.output.push_str(", 0]")
+                    }
+                    continue
                 }
                 write_string_str(mut e.output, name, true)
                 is_ifn = name == "IFn/-invoke"
@@ -1284,7 +1338,7 @@ priv fn Emitter.object_methods(
         if is_direct { e.output.push_str(", null, null, null, true") }
         e.output.push_byte(']')
     }
-    e.output.push_byte(']')
+    if !reified { e.output.push_byte(']') }
 }
 
 priv fn is_core_method_name(name: str) -> bool {
@@ -1898,7 +1952,7 @@ priv fn Emitter.reify_value(
     let old_rc = e.reify_captures.len()
     let old_rr = e.reify_receivers.len()
     for i in 0..methods.len() {
-        e.output.push_str(if i > 0 { ", ..." } else { "..." })
+        if i > 0 { e.output.push_str(", ") }
         let target = methods[i].method.target
         for ci in 0..captures.len() { e.reify_captures.push((captures[ci], target)) }
         e.reify_receivers.push(target)
@@ -1910,15 +1964,15 @@ priv fn Emitter.reify_value(
         }
         e.captures = move filtered
         let single: [light_cljs.ir.DispatchMethod; 1] = [methods[i].clone()]
-        e.object_methods(prog, manifest, app, shared, fns, single, false, id, .InPlaceOfKey)
+        e.object_methods(prog, manifest, app, shared, fns, single, false, id, .Keyed)
         e.captures = move saved_caps
         while e.reify_captures.len() > old_rc { let _ = e.reify_captures.pop() catch { std.NotFound { .. } => break } }
         while e.reify_receivers.len() > old_rr { let _ = e.reify_receivers.pop() catch { std.NotFound { .. } => break } }
     }
-    e.output.push_str("], ")
-    match metadata {
-        .Some(md) => e.value(prog, manifest, app, shared, fns, md)
-        .None => e.output.push_str("null")
+    e.output.push_byte(']')
+    if metadata is .Some(md) {
+        e.output.push_str(", ")
+        e.value(prog, manifest, app, shared, fns, md)
     }
     e.output.push_byte(')')
 }
@@ -2202,7 +2256,11 @@ pub fn Emitter.protocol_form(
                 write_string_str(mut e.output, m.key, true)
                 e.output.push_str(", ")
                 let mg = prog.globals[m.global.index]
-                write_root_name(mut e.output, mg.ns, mg.name)
+                if e.names_program_slots() && !via_metadata && mg.ns == prog.globals[global.index].ns {
+                    e.output.push_str("null")
+                } else {
+                    write_root_name(mut e.output, mg.ns, mg.name)
+                }
                 e.output.push_str(", [")
                 for ai in 0..m.arities.len() {
                     if ai > 0 { e.output.push_str(", ") }
@@ -2348,7 +2406,8 @@ pub fn Emitter.protocol_form(
                         _ => .AfterFunction
                     }
                 }
-            e.object_methods(prog, manifest, app, shared, fns, methods.view_of(), false, id, slots)
+            let entries = if user_only && slots == .InPlaceOfKey { EntrySlots.Keyed } else { slots }
+            e.object_methods(prog, manifest, app, shared, fns, methods.view_of(), false, id, entries)
             if instance { e.output.push_str(if return_target { ", true" } else { ", false" }) }
             e.output.push_byte(')')
         }

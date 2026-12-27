@@ -944,6 +944,12 @@ pub fn Emitter.protocol_direct_path(
 ) {
     let widest: u64 = 1
     for i in 0..arities.len() { if arities[i] > widest { widest = arities[i] } }
+    // The runtime's short dispatcher handles fixed multi-arity methods
+    // through arity three. Keep a named member call for a single arity.
+    if arities.len() > 1 && widest <= 3 {
+        e.output.push_str(", true")
+        return
+    }
     e.output.push_str(", function (")
     push_proto_params(mut e.output, widest, true)
     e.output.push_str(") { ")

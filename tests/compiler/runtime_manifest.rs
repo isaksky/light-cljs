@@ -1751,12 +1751,14 @@ fn kind_hooks_are_installed_wherever_their_kind_can_be_built() {
         }
         writers
     };
-    // Only a record's prototype holds the record kind (light-cljs-1037;
-    // its brand did since light-cljs-251), which `decorateType` gives where
-    // `recordMethods` decorates a record type, so a hook for records waits
-    // for that unit.
+    // Ordinary records inherit their kind. Classes and journaled types
+    // install it directly. Both paths still require recordMethods.
     let decorate_type = body(manifest.unit_named("decorateType").unwrap().0);
-    assert!(decorate_type.contains("Type.prototype.cljs$lang$kind$$LKEY = record ? 65 : 64;"));
+    assert!(decorate_type.contains("record && typeHooks.recordBase(Type)"));
+    assert!(decorate_type.contains("if (!base) p.cljs$lang$kind$$LKEY = record ? 65 : 64;"));
+    let records = body(manifest.unit_named("recordMethods").unwrap().0);
+    assert!(records.contains("base.cljs$lang$kind$$LKEY = 65;"));
+    assert!(records.contains("Type.prototype = Object.create(base);"));
     // So the hooks a record reaches (`makeMap.seq`, `makeMap.print`,
     // `str.collections`, ...) wait for `recordMethods`, which only a program
     // with records keeps; none waits for `makeType`, which every `deftype`
@@ -2122,7 +2124,9 @@ fn units_assigning_a_binding_share_its_unit() {
             "declarationJournal <- MultiFn.tables",
             "declarationJournal <- declarationTransaction",
             "declarationJournal <- installMethods",
+            "declarationJournal <- installUserMethods",
             "declarationJournal <- multiState",
+            "declarationJournal <- recordMethods",
             "demandProtocol <- MultiFn.tables",
             "demandProtocol <- builtin",
             "demandProtocol <- declarationReceiver",
@@ -2176,6 +2180,7 @@ fn units_assigning_a_binding_share_its_unit() {
             "patchDeclaration <- declarationTransaction",
             "patchDeclaration <- extendType",
             "patchDeclaration <- installMethods",
+            "patchDeclaration <- installUserMethods",
             "peekOf <- operationPaths.peek",
             "peekOf <- slotWrites.peek",
             "popOf <- operationPaths.pop",
