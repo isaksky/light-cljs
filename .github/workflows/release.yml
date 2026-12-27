@@ -1,7 +1,7 @@
 name: Release
 
-# Builds cross-platform native `light-cljs` binaries (with embedded BBP) and the
-# `light-cljs-scripter` WebAssembly bundle.
+# Builds cross-platform native `light-cljs` binaries (Blood with embedded BBP)
+# and the Blood WebAssembly `light-cljs-scripter` bundle.
 # - Tag push (`v*`): builds, smoke-tests, hashes, and publishes a GitHub Release.
 # - Manual dispatch: dry-run build and artifact upload without publishing.
 on:
@@ -24,33 +24,43 @@ jobs:
             os: ubuntu-latest
             archive: tar.gz
             bin: light-cljs
+            test_jsc: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             archive: tar.gz
             bin: light-cljs
+            test_jsc: false
           - target: aarch64-apple-darwin
             os: macos-15
             archive: tar.gz
             bin: light-cljs
+            test_jsc: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
             bin: light-cljs.exe
+            test_jsc: false
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
+      - uses: ./.github/actions/setup-blood
+      - name: Fetch Blood dependencies
+        run: blood pkg fetch
       - name: Build release binary
-        run: cargo build --locked --release --bin light-cljs
+        run: blood build -o target/${{ matrix.bin }}
       - name: Smoke-test embedded BBP binary
         shell: bash
         run: |
-          out=$(./target/release/${{ matrix.bin }} --engine bbp -e '(reduce + (map inc (range 80)))' | tr -d '\r\n')
-          echo "eval output: $out"
+          out=$(./target/${{ matrix.bin }} -e '(reduce + (map inc (range 80)))' | tr -d '\r\n')
+          echo "bbp eval output: $out"
+          test "$out" = "3240"
+      - name: Smoke-test macOS JSC oracle
+        if: matrix.test_jsc
+        shell: bash
+        run: |
+          out=$(./target/${{ matrix.bin }} --engine jsc -e '(reduce + (map inc (range 80)))' | tr -d '\r\n')
+          echo "jsc eval output: $out"
           test "$out" = "3240"
       - name: Package release archive
         shell: bash
@@ -58,7 +68,7 @@ jobs:
           VERSION="${GITHUB_REF_NAME:-dev}"
           PKG="light-cljs-${VERSION}-${{ matrix.target }}"
           mkdir -p "dist/${PKG}"
-          cp "target/release/${{ matrix.bin }}" "dist/${PKG}/"
+          cp "target/${{ matrix.bin }}" "dist/${PKG}/"
           cp LICENSE THIRD_PARTY_NOTICES.md epl-v10.html README.md "dist/${PKG}/"
           if [ "${{ matrix.archive }}" = "zip" ]; then
             (cd dist && 7z a -tzip "${PKG}.zip" "${PKG}")
@@ -78,22 +88,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-blood
         with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-scripter
-          workspaces: scripter/crate -> target
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-bindgen@0.2.129
+          wasm: 'true'
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
           bb: latest
       - uses: actions/setup-node@v4
         with:
           node-version: '26.12.0'
+      - run: blood pkg fetch
       - run: bb scripter/build.bb build
       - run: bb scripter/build.bb check
       - name: Package light-cljs-scripter bundle

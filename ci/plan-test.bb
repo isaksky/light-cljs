@@ -13,10 +13,9 @@
                               :labels []
                               :files ["README.md"]})]
     (is (true? (:full p)))
-    (is (true? (:rust p)))
-    (is (true? (:bbp p)))
-    (is (true? (:v8 p)))
+    (is (true? (:blood p)))
     (is (true? (:wasm p)))
+    (is (true? (:node_runtime p)))
     (is (true? (:site p)))))
 
 (deftest full-ci-label-forces-full-suite
@@ -25,76 +24,75 @@
                               :labels ["docs" "full-ci"]
                               :files ["site/pages/index.html"]})]
     (is (true? (:full p)))
-    (is (true? (:v8 p)))
-    (is (true? (:bbp p)))
+    (is (true? (:blood p)))
     (is (true? (:wasm p)))
+    (is (true? (:node_runtime p)))
     (is (true? (:site p)))))
 
-(deftest docs-only-pr-skips-rust-and-wasm
+(deftest docs-only-pr-skips-blood-and-wasm
   (let [p (plan/compute-plan {:event "pull_request"
                               :ref "refs/pull/13/merge"
                               :labels []
                               :files ["docs/cli.md" "site/pages/cli.html" "README.md"]})]
     (is (false? (:full p)))
-    (is (false? (:rust p)))
-    (is (false? (:bbp p)))
-    (is (false? (:v8 p)))
+    (is (false? (:blood p)))
     (is (false? (:wasm p)))
+    (is (false? (:node_runtime p)))
     (is (true? (:site p)))))
 
 (deftest wasm-only-pr-runs-wasm-only
   (let [p (plan/compute-plan {:event "pull_request"
                               :ref "refs/pull/14/merge"
                               :labels []
-                              :files ["scripter/light-cljs-scripter.js" "playground/index.html"]})]
+                              :files ["scripter/light-cljs-scripter.js" "playground/wasm/src/lib.blood"]})]
     (is (false? (:full p)))
-    (is (false? (:rust p)))
-    (is (false? (:bbp p)))
-    (is (false? (:v8 p)))
+    (is (false? (:blood p)))
     (is (true? (:wasm p)))
+    (is (false? (:node_runtime p)))
     (is (false? (:site p)))))
 
-(deftest bbp-pr-runs-bbp-and-skips-v8-and-wasm
+(deftest c-host-pr-runs-blood-and-skips-wasm
   (let [p (plan/compute-plan {:event "pull_request"
                               :ref "refs/pull/15/merge"
                               :labels []
-                              :files ["crates/bbp-vm/src/jit_method.rs" "crates/bbp-host/src/arena.rs"]})]
+                              :files ["c/host_linux.c" "c/host_windows.c"]})]
     (is (false? (:full p)))
-    (is (true? (:rust p)))
-    (is (true? (:bbp p)))
-    (is (false? (:v8 p)))
+    (is (true? (:blood p)))
     (is (false? (:wasm p)))
+    (is (true? (:node_runtime p)))
     (is (false? (:site p)))))
 
-(deftest compiler-src-pr-runs-bbp-and-wasm-skips-v8
+(deftest compiler-src-pr-runs-blood-and-wasm
   (let [p (plan/compute-plan {:event "pull_request"
                               :ref "refs/pull/16/merge"
                               :labels []
-                              :files ["src/emitter.rs"]})]
+                              :files ["src/emitter.blood"]})]
     (is (false? (:full p)))
-    (is (true? (:rust p)))
-    (is (true? (:bbp p)))
+    (is (true? (:blood p)))
     (is (true? (:wasm p)))
-    (is (false? (:v8 p)))
+    (is (true? (:node_runtime p)))
     (is (false? (:site p)))))
 
-(deftest v8-src-pr-triggers-v8-oracle
+(deftest runtime-js-pr-runs-blood-wasm-and-node
   (let [p (plan/compute-plan {:event "pull_request"
                               :ref "refs/pull/17/merge"
                               :labels []
-                              :files ["src/v8_evaluator.rs"]})]
+                              :files ["runtime/js_runtime.js"]})]
     (is (false? (:full p)))
-    (is (true? (:rust p)))
-    (is (true? (:v8 p)))))
+    (is (true? (:blood p)))
+    (is (true? (:wasm p)))
+    (is (true? (:node_runtime p)))
+    (is (false? (:site p)))))
 
-(deftest cargo-toml-triggers-full
+(deftest package-blood-triggers-full
   (let [p (plan/compute-plan {:event "pull_request"
                               :ref "refs/pull/18/merge"
                               :labels []
-                              :files ["Cargo.toml"]})]
+                              :files ["package.blood"]})]
     (is (true? (:full p)))
-    (is (true? (:v8 p)))
+    (is (true? (:blood p)))
     (is (true? (:wasm p)))
+    (is (true? (:node_runtime p)))
     (is (true? (:site p)))))
 
 (deftest benchmarks-only-pr-skips-everything-safely
@@ -103,10 +101,9 @@
                               :labels []
                               :files ["benchmarks/compiler.md"]})]
     (is (false? (:full p)))
-    (is (false? (:rust p)))
-    (is (false? (:bbp p)))
-    (is (false? (:v8 p)))
+    (is (false? (:blood p)))
     (is (false? (:wasm p)))
+    (is (false? (:node_runtime p)))
     (is (false? (:site p)))))
 
 (let [{:keys [fail error]} (run-tests 'ci.plan-test)]

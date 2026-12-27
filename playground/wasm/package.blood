@@ -2,7 +2,7 @@ Package {
     name: "light_cljs_playground"
     version: "0.1.0"
     deps: [
-        Dep { name: "blood_cljs", source: .Path { path: "../../experiments/blood-cljs" } }
+        Dep { name: "light_cljs", source: .Path { path: "../.." } }
     ]
     ffi: Ffi {
         symbols: [

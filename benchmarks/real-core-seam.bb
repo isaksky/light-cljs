@@ -1,5 +1,5 @@
 #!/usr/bin/env bb
-;; Counts the seam between the real cljs.core (src/js_runtime.js) and the
+;; Counts the seam between the real cljs.core (runtime/js_runtime.js) and the
 ;; Pants build's engine-owned values (docs/real-core-design.md, "Spike",
 ;; light-cljs-645):
 ;;
@@ -23,7 +23,7 @@
          '[clojure.string :as str])
 
 (def root (-> *file* java.io.File. .getAbsoluteFile .getParentFile .getParentFile))
-(def runtime-text (slurp (java.io.File. root "src/js_runtime.js")))
+(def runtime-text (slurp (java.io.File. root "runtime/js_runtime.js")))
 
 (defn units
   "The manifest units as {:name :body}, in order. A header is a `//@unit`
@@ -192,7 +192,7 @@
 
 (println "## Static seam counts")
 (println)
-(println (format "Units: %d (src/js_runtime.js)." (count bodies)))
+(println (format "Units: %d (runtime/js_runtime.js)." (count bodies)))
 (println)
 (println "| Store | Units reading the payload (`get`) | Units calling `set`/`reset` | Units writing the payload (any way) | Units testing the brand only (`has`) |")
 (println "| --- | ---: | ---: | ---: | ---: |")

@@ -2,8 +2,8 @@
 
 <section id="build">
   <h2>Build and serve the bundle</h2>
-  <p><code>light-cljs-scripter</code> lives in <a href="https://github.com/isaksky/light-cljs/tree/master/scripter"><code>scripter/</code></a> and uses the same <code>wasm32-unknown-unknown</code> Rust toolchain, <code>wasm-bindgen</code>, and Babashka setup as the playground.</p>
-  <pre>bb scripter/build.bb build   # compile scripter/crate into scripter/dist
+  <p><code>light-cljs-scripter</code> lives in <a href="https://github.com/isaksky/light-cljs/tree/master/scripter"><code>scripter/</code></a> and uses the same Blood <code>0.0.22</code>, Clang/<code>wasm-ld</code>, and Babashka setup as the playground.</p>
+  <pre>bb scripter/build.bb build   # compile scripter/wasm into scripter/dist
 bb scripter/build.bb check   # run Node integration checks against scripter/dist
 bb scripter/build.bb serve   # serve scripter/dist at http://localhost:8788</pre>
   <p>Serve the resulting <code>scripter/dist</code> directory over HTTP (ES modules and Web Workers do not load from <code>file:</code> URLs) with <code>application/wasm</code> for <code>.wasm</code> files.</p>

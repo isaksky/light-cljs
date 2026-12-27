@@ -2,12 +2,13 @@
 
 <section id="install">
   <h2>Install light-cljs</h2>
-  <p>To build from source, install <a href="https://rustup.rs/">Rust and Cargo</a> (version 1.91 or later) and Git. Native builds compile and embed <a href="runtime/#bbp">big-boy-pants-js</a> (a pure-Rust JavaScript engine) directly—no JVM, C++ toolchain, or prebuilt V8 download is required.</p>
+  <p>To build from source, install <a href="https://github.com/anomalyco/blood/releases">Blood 0.0.22</a>, Clang 16+, and Git. Native builds compile and embed <a href="runtime/#bbp">big-boy-pants-js</a> (a pure-Blood JavaScript engine) directly—no JVM or prebuilt V8 download is required.</p>
   <pre class="sh">git clone https://github.com/isaksky/light-cljs.git
 cd light-cljs
-cargo install --locked --path .
-light-cljs -e '(mapv inc [1 2 3])'</pre>
-  <p>The last command prints <code>[2 3 4]</code>. If your shell cannot find <code>light-cljs</code>, add Cargo's binary directory to <code>PATH</code>. On macOS and Linux, the default is <code>$HOME/.cargo/bin</code>.</p>
+blood pkg fetch
+blood build -o target/light-cljs
+./target/light-cljs -e '(mapv inc [1 2 3])'</pre>
+  <p>The last command prints <code>[2 3 4]</code>. Copy <code>target/light-cljs</code> to a directory on your <code>PATH</code> (for example <code>~/.local/bin</code>) to run <code>light-cljs</code> directly.</p>
 </section>
 
 <section id="program">

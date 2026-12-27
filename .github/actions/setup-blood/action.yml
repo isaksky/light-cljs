@@ -1,0 +1,123 @@
+name: Setup Blood
+description: Install a SHA-256 verified Blood compiler release toolchain.
+
+inputs:
+  version:
+    description: Blood release version to install (without leading 'v').
+    required: false
+    default: '0.0.22'
+  wasm:
+    description: Ensure lld (wasm-ld) and clang are available on Linux for wasm32 builds.
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood (Unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        BLOOD_VER: ${{ inputs.version }}
+        NEED_WASM: ${{ inputs.wasm }}
+      run: |
+        set -euo pipefail
+        platform="$(uname -sm)"
+        case "$platform" in
+          "Linux x86_64")
+            host=linux-x86_64
+            pinned=f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+            ;;
+          "Linux aarch64")
+            host=linux-arm64
+            pinned=2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+            ;;
+          "Darwin arm64")
+            host=macos-arm64
+            pinned=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+            ;;
+          *)
+            echo "unsupported platform for prebuilt Blood ${BLOOD_VER}: ${platform}" >&2
+            exit 1
+            ;;
+        esac
+        archive="blood-${BLOOD_VER}-${host}.tar.gz"
+        base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}"
+        tmp="${RUNNER_TEMP}/blood-dl"
+        install_dir="${RUNNER_TEMP}/blood"
+        rm -rf "$tmp" "$install_dir"
+        mkdir -p "$tmp" "$install_dir"
+        curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+        curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+        (
+          cd "$tmp"
+          grep "  ${archive}$" SHA256SUMS.txt > archive.sha256
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c archive.sha256
+            if [ "$BLOOD_VER" = "0.0.22" ]; then
+              echo "${pinned}  ${archive}" | sha256sum -c -
+            fi
+          else
+            shasum -a 256 -c archive.sha256
+            if [ "$BLOOD_VER" = "0.0.22" ]; then
+              echo "${pinned}  ${archive}" | shasum -a 256 -c -
+            fi
+          fi
+        )
+        tar -xzf "${tmp}/${archive}" -C "$install_dir"
+        test -x "${install_dir}/blood"
+        test -s "${install_dir}/std-store/sysroot.k2"
+        rm -rf "$tmp"
+        echo "$install_dir" >> "$GITHUB_PATH"
+        "${install_dir}/blood" --version
+
+        if [ "$(uname -s)" = "Linux" ]; then
+          pkgs=()
+          if ! command -v clang >/dev/null 2>&1; then
+            pkgs+=(clang)
+          fi
+          if [ "$NEED_WASM" = "true" ] && ! command -v wasm-ld >/dev/null 2>&1; then
+            pkgs+=(lld)
+          fi
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+        fi
+
+    - name: Install Blood (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BLOOD_VER: ${{ inputs.version }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $archive = "blood-$env:BLOOD_VER-windows-x86_64.zip"
+        $pinned = '52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff'
+        $base = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VER"
+        $tmp = Join-Path $env:RUNNER_TEMP 'blood-dl'
+        $installDir = Join-Path $env:RUNNER_TEMP 'blood'
+        Remove-Item -Recurse -Force $tmp, $installDir -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force -Path $tmp, $installDir | Out-Null
+        $zipPath = Join-Path $tmp $archive
+        $sumsPath = Join-Path $tmp 'SHA256SUMS.txt'
+        Invoke-WebRequest -Uri "$base/$archive" -OutFile $zipPath
+        Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sumsPath
+        $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $matchLine = Get-Content $sumsPath | Where-Object { $_ -match ("  " + [regex]::Escape($archive) + "$") } | Select-Object -First 1
+        if (-not $matchLine) { throw "missing checksum entry for $archive in SHA256SUMS.txt" }
+        $expected = ($matchLine -split '\s+')[0].ToLowerInvariant()
+        if ($actual -ne $expected) { throw "SHA-256 mismatch against SHA256SUMS.txt: got $actual, expected $expected" }
+        if ($env:BLOOD_VER -eq '0.0.22' -and $actual -ne $pinned) {
+          throw "SHA-256 mismatch against pinned v0.0.22 digest: got $actual, expected $pinned"
+        }
+        Expand-Archive -Path $zipPath -DestinationPath $installDir -Force
+        Remove-Item -Recurse -Force $tmp
+        $exe = Get-ChildItem -Path $installDir -Recurse -Filter 'blood.exe' | Select-Object -First 1
+        if (-not $exe) { throw "blood.exe not found in extracted archive" }
+        $binDir = $exe.Directory.FullName
+        Add-Content -Path $env:GITHUB_PATH -Value $binDir
+        if (Test-Path 'C:\Program Files\LLVM\bin') {
+          Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+        }
+        & $exe.FullName --version

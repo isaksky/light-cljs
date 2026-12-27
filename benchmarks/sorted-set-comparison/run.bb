@@ -2,7 +2,7 @@
 (require '[babashka.fs :as fs] '[babashka.process :as p])
 (def modes (set *command-line-args*))
 (def light (or (System/getenv "LIGHT")
-               (str (fs/absolutize "../../target/release/light-cljs"))))
+               (str (fs/absolutize "../../target/light-cljs"))))
 (defn compile-pair [build app path output & flags]
   (with-open [out (clojure.java.io/output-stream (str "out/" output ".js"))]
     (apply p/shell {:out out} light "release" "--init-fn" (str "sorted." app "/main")

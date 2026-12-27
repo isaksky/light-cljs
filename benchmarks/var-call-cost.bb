@@ -261,7 +261,7 @@
         (throw (ex-info (str "Checksum mismatch for " id ": expected " prev ", got " chk) {}))))))
 
 (defn run-single-mode! [opts selected-cases]
-  (let [bin (or (:light opts) (str (fs/path repo "target/release/light-cljs")))
+  (let [bin (or (:light opts) (str (fs/path repo "target/light-cljs")))
         _ (when-not (fs/executable? bin)
             (throw (ex-info (str "No executable binary at " bin) {})))
         tmp-dir (fs/create-temp-dir {:prefix "light-cljs-var-bench-"})]

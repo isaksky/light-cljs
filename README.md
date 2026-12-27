@@ -31,27 +31,33 @@ See [Known boundaries](#known-boundaries).
 
 ### Build
 
-Native light-cljs embeds big-boy-pants-js (BBP), a `#![no_std]` Rust JavaScript
-engine (`crates/bbp-*`). You only need Rust 1.91+. From the repository root, run
+Native light-cljs is written in [Blood](https://github.com/anomalyco/blood) (`0.0.22`)
+and embeds big-boy-pants-js (BBP), a pure-Blood JavaScript engine (`src/bbp/`).
+With Blood `0.0.22` and Clang 16+ installed, run from the repository root:
 
 ```sh
-cargo build --locked --release
-./target/release/light-cljs --engine bbp -e '(reduce + (map inc (range 80)))'
+blood pkg fetch
+blood build -o target/light-cljs
+./target/light-cljs -e '(reduce + (map inc (range 80)))'
 # 3240
 ```
 
-Cargo compiles BBP and embeds the engine directly in `light-cljs`. You can copy
-the resulting binary or install it with `cargo install --locked --path .`.
-Node.js is used by parts of the test suite.
+For an LLVM profile-guided build (`--opt 3 --lto thin --pgo`), run
+`bb scripts/build_pgo.bb`. Node.js is used by parts of the test suite.
 
-For a separate V8 binary, run
-`cargo build --locked --release --no-default-features --features v8-macros --target-dir target/v8`.
-That build downloads the prebuilt V8 library. The build selects one engine.
+On macOS, the `JavaScriptCore.framework` differential oracle is built in and
+can be selected with `--engine jsc`:
+
+```sh
+./target/light-cljs --engine jsc -e '(reduce + (map inc (range 80)))'
+# 3240
+```
+
 `--engine` checks your selection and never switches engines on an error.
 
-WebAssembly and native `--no-default-features` builds without an engine can
-run macros through the embedder's `ScriptHost`. The browser playground uses
-its browser's JavaScript engine.
+WebAssembly builds (`playground/wasm/`, `scripter/wasm/`) run macros through
+the embedder's `ScriptHost` (the browser's own JavaScript engine) with no
+embedded BBP VM.
 
 ### Run scripts or a REPL
 
@@ -235,8 +241,8 @@ flowchart LR
     end
 
     subgraph Macros["Macro Expansion"]
-        Native["Native Core Macros (Rust)"]
-        MacroHost["User Macros (BBP / Browser JS)"]
+        Native["Native Core Macros (Blood)"]
+        MacroHost["User Macros (BBP / JSC / Browser JS)"]
     end
 
     Analyze <--> Native
@@ -255,12 +261,12 @@ flowchart LR
 
 | Stage | What it does | Entry points |
 | --- | --- | --- |
-| **Tokenizer & Parser** | Zero-copy byte-span tokenization into a flat syntax arena ([lexer](docs/lexer.md), [parser](docs/parser.md)). | `src/lib.rs`, `src/parser.rs` |
-| **Reader** | Reader conditionals, syntax quote, `#()`, namespaced maps, tagged literals; custom data readers run in a separate JavaScript session. | `src/compiler_reader.rs`, `src/compiler_data.rs` |
-| **Analyzer** | Resolves bindings into a `Program` arena, expands binding/destructuring macros in Rust, and tracks core op types, purity, and runtime units. | `src/analyzer.rs`, `src/core_operations.tsv` |
-| **Macros** | Hot core macros (`cond`, `when`, `and`, `->`, `case`, `for`, `doseq`, …) expand natively in Rust; `defmacro`s compile through the same pipeline and run in BBP (or the browser host in WASM). | `src/native_core_macros.rs`, `src/macro_host.rs` |
-| **Optimizer & Emitter** | Dead-code elimination, type inference, specialization/inlining, code splitting, and JS emission with only the reachable slice of `js_runtime.js`. | `src/application.rs`, `src/emitter.rs`, `src/js_runtime.js` |
-| **Evaluation** | Incremental compilation and execution in a persistent JavaScript session for `-e`, `-m`, scripts, and `repl`. | `src/eval_session.rs`, `src/goose/application.rs` |
+| **Tokenizer & Parser** | Zero-copy byte-span tokenization into a flat syntax arena ([lexer](docs/lexer.md), [parser](docs/parser.md)). | `src/tokenizer.blood`, `src/parser.blood` |
+| **Reader** | Reader conditionals, syntax quote, `#()`, namespaced maps, tagged literals; custom data readers run in a separate JavaScript session. | `src/compiler_reader.blood`, `src/compiler_data.blood` |
+| **Analyzer** | Resolves bindings into a `Program` arena, expands binding/destructuring macros natively, and tracks core op types, purity, and runtime units. | `src/analyzer.blood`, `runtime/tables/core_operations.tsv` |
+| **Macros** | Hot core macros (`cond`, `when`, `and`, `->`, `case`, `for`, `doseq`, …) expand natively in Blood; `defmacro`s compile through the same pipeline and run in BBP, macOS JSC (`--engine jsc`), or the browser host in WASM. | `src/native_core_macros.blood`, `src/macro_host.blood`, `src/host_evaluator.blood` |
+| **Optimizer & Emitter** | Dead-code elimination, type inference, specialization/inlining, code splitting, and JS emission with only the reachable slice of `js_runtime.js`. | `src/application.blood`, `src/emitter.blood`, `runtime/js_runtime.js` |
+| **Evaluation** | Incremental compilation and execution in a persistent JavaScript session for `-e`, `-m`, scripts, and `repl`. | `src/eval_session.blood`, `src/bbp/` |
 
 ## Known boundaries
 
@@ -283,8 +289,8 @@ runs both macros and compiled output in the browser's JS engine inside a worker
 with `bb site/build.bb build` and `bb site/build.bb serve`.
 After a change to the [documentation pages](site/pages), run
 `bb site/build.bb build --reuse-playground` to rebuild the site and check
-internal links. Run `bb site/check.bb target/release/light-cljs` to test
-the examples with the release binary and Node.js.
+internal links. Run `bb site/check.bb target/light-cljs` to test
+the examples with the built binary and Node.js.
 
 ## Examples
 
@@ -300,7 +306,6 @@ the examples with the release binary and Node.js.
 | [examples/dev](examples/dev) | Dev workflow: `defonce`, macros, records, and reload hooks |
 | [examples/dev-two-file](examples/dev-two-file) | Dev workflow with a two-file `.cljc` + `.lcljs` namespace |
 | [examples/native](examples/native) | Standalone scripts for `light-cljs FILE` |
-| [examples/embedding.rs](examples/embedding.rs), [examples/evaluator.rs](examples/evaluator.rs) | Embedding API |
 
 ## Testing
 
@@ -311,14 +316,18 @@ The test suite requires Node.js. Optional upstream checkouts under `research/`
 their tests skip with a printed notice when absent.
 
 ```sh
-cargo nextest run                          # recommended
-cargo test                                 # alternative
-cargo clippy --all-targets -- -D warnings
+blood pkg fetch
+blood check
+blood test --all-reaching
+blood lint
+blood build -o target/light-cljs
 node tests/support/js_runtime.test.js
+bb scripts/conformance.bb --suite namespaces,boundaries,sci
 ```
 
-See [docs/testing.md](docs/testing.md) for test binaries, ratchets, phase
-oracles, reference ClojureScript comparisons, and benchmarks.
+See [docs/verification.md](docs/verification.md) for Blood exhaustive model
+checks and sampled property tests, and [docs/testing.md](docs/testing.md) for
+reference ClojureScript comparisons and benchmarks.
 
 ## Documentation
 

@@ -1,8 +1,8 @@
 name: Pages
 
-# Builds the documentation in site/ and the browser playground, and publishes
-# them to https://isaksky.github.io/light-cljs/ (`bb site/build.bb serve`
-# reproduces the result locally).
+# Builds the documentation in site/ and the Blood WebAssembly browser playground,
+# and publishes them to https://isaksky.github.io/light-cljs/
+# (`bb site/build.bb serve` reproduces the result locally).
 on:
   push:
     branches: [master]
@@ -24,28 +24,19 @@ jobs:
     name: Build site
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # The same toolchain steps as the conformance `playground` job.
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-blood
         with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: pages-playground
-          workspaces: playground/crate -> target
-      - uses: taiki-e/install-action@v2
-        with:
-          # Must match the pin in playground/crate/Cargo.toml.
-          tool: wasm-bindgen@0.2.129
+          wasm: 'true'
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
           bb: latest
       - uses: actions/setup-node@v4
         with:
           node-version: '26.12.0'
-      # The module compiles no C (light-cljs-357), so no wasm32 clang or llvm-ar.
       - run: bb --version
+      - run: blood pkg fetch
       - run: bb playground/build.bb build
       # A playground that fails its checks must not deploy.
       - run: bb playground/build.bb check

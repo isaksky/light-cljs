@@ -1,6 +1,6 @@
 #!/usr/bin/env bb
 ;; Measure whether post-construction field writes at two pinned sites in
-;; src/js_runtime.js cause V8 field-constness deoptimizations or slow readers:
+;; runtime/js_runtime.js cause V8 field-constness deoptimizations or slow readers:
 ;;   (a) metaFields / setMeta writing meta$LKEY and hash$LKEY
 ;;   (b) SubvecValue writing meta$LKEY and hash$LKEY on a built SubvecCell
 ;;
@@ -1701,7 +1701,7 @@
           (run-deopt-probes! branch-bin tmp-dir "branch" :sites (:sites opts)))
         (when (:time opts)
           (run-compare-timing! opts base-bin branch-bin tmp-dir selected)))
-      (let [bin (or (:light opts) (str (fs/path repo "target/release/light-cljs")))]
+      (let [bin (or (:light opts) (str (fs/path repo "target/light-cljs")))]
         (when-not (fs/executable? bin)
           (throw (ex-info (str "No executable binary at " bin) {})))
         (println (format "Binary: %s (SHA-256 %s)" bin (subs (sha256-file bin) 0 16)))

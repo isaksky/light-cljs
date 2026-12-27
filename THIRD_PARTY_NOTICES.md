@@ -15,25 +15,23 @@ here.
 - License: Eclipse Public License 1.0, reproduced in [epl-v10.html](epl-v10.html).
 - Files in this repository adapted from ClojureScript are EPL-1.0 and say so in
   a header notice that must not be removed:
-  - `src/compiler_sequence_macros.cljs` (bootstrap macros adapted from
-    `cljs/core.cljc`)
-  - `src/compiler_libraries/clojure/set.cljs`
-  - `src/compiler_libraries/clojure/data.cljs` (from
+  - `runtime/libraries/clojure/set.cljs`
+  - `runtime/libraries/clojure/data.cljs` (from
     `src/main/cljs/clojure/data.cljs`, by Stuart Halloway)
-  - `src/compiler_libraries/clojure/zip.cljs` (from
+  - `runtime/libraries/clojure/zip.cljs` (from
     `src/main/cljs/clojure/zip.cljs`)
-  - `src/compiler_libraries/clojure/string.cljs`
-  - `src/compiler_libraries/cljs/test.cljs` (from `src/main/cljs/cljs/test.cljs`
+  - `runtime/libraries/clojure/string.cljs`
+  - `runtime/libraries/cljs/test.cljs` (from `src/main/cljs/cljs/test.cljs`
     and `src/main/cljs/cljs/test.cljc`, by Stuart Sierra with contributions
     by Chas Emerick, Allen Rohner, Stuart Halloway, David Nolen and Leon
     Grapenthin)
-  - `src/compiler_libraries/cljs/pprint.cljs` (from
+  - `runtime/libraries/cljs/pprint.cljs` (from
     `src/main/cljs/cljs/pprint.cljs` and `src/main/cljs/cljs/pprint.cljc`)
-  - `src/compiler_libraries/clojure/core/protocols.cljs` (from
+  - `runtime/libraries/clojure/core/protocols.cljs` (from
     `src/main/cljs/clojure/core/protocols.cljs`)
-  - `src/compiler_libraries/clojure/datafy.cljs` (from
+  - `runtime/libraries/clojure/datafy.cljs` (from
     `src/main/cljs/clojure/datafy.cljs`)
-  - `src/compiler_libraries/cljs/math.cljs` (from
+  - `runtime/libraries/cljs/math.cljs` (from
     `src/main/cljs/cljs/math.cljs`, by Paula Gearon; verbatim with the EPL-1.0
     header notice prepended)
   - `tests/fixtures/cljs-pprint/cljs/pprint_test.cljs` (adapted from
@@ -46,18 +44,18 @@ here.
     `src/test/cljs/clojure/datafy_test.cljs`, origin recorded in
     `tests/reference/fixture-origins.tsv`)
   - `tests/fixtures/cljs-math/clojure/math_test.cljs` (from
-    `src/test/cljs/clojure/math_test.cljs`, origin recorded in
+    `src/test/cljs/cljs/math_test.cljs`, origin recorded in
     `tests/reference/fixture-origins.tsv`)
   - Test fixtures under `tests/fixtures/` whose header carries the ClojureScript
     notice. These hold complete or adapted bodies from the upstream test suite
     (`src/test/cljs/...`), with per-body SHA-256 provenance recorded in the
-    fixture files and checked by `tests/provenance.rs`.
+    fixture files.
   - `tests/reference/generate_core_var_metadata.clj` and the metadata it reads
     from the upstream checkout.
 - Compiled programs that use `clojure.string`, `clojure.set`, `clojure.data`,
   `clojure.zip`, `cljs.test`, `cljs.pprint`, `clojure.core.protocols`,
   `clojure.datafy` or `cljs.math` embed JavaScript compiled from the EPL-1.0
-  files above. The rest of the emitted runtime (`src/js_runtime.js`) is
+  files above. The rest of the emitted runtime (`runtime/js_runtime.js`) is
   original EPL-2.0-licensed work.
 
 Some tests additionally read the upstream checkout at run time from the
@@ -72,13 +70,8 @@ committed beyond the adapted files listed above.
 - License: Eclipse Public License 1.0, reproduced in [epl-v10.html](epl-v10.html).
 - Files in this repository adapted from Clojure are EPL-1.0 and say so in a
   header notice that must not be removed:
-  - `src/compiler_libraries/clojure/template.cljs` (from
+  - `runtime/libraries/clojure/template.cljs` (from
     `src/clj/clojure/template.clj`, by Stuart Sierra)
-  - The `UPSTREAM_ASSERTIONS` and `UPSTREAM_FIXTURES` sources in
-    `tests/compiler/cljs_test_conformance.rs` (from
-    `test/clojure/test_clojure/test.clj` and `test_fixtures.clj`, by Stuart
-    Sierra), whose origins are recorded in
-    `tests/reference/fixture-origins.tsv`
 - Compiled programs that use `clojure.template` may embed JavaScript compiled
   from that file.
 
@@ -96,37 +89,19 @@ committed beyond the adapted files listed above.
   Rich Hickey, EPL-1.0), is in
   [tests/reference/sci/NOTICE.md](tests/reference/sci/NOTICE.md).
 
-## mimalloc
-
-- Upstream: <https://github.com/purpleprotocol/mimalloc_rust>, version 0.1.52,
-  with `libmimalloc-sys` 0.1.49 and its bundled allocator from
-  <https://github.com/microsoft/mimalloc>.
-- License: MIT. These are normal Cargo dependencies for the native CLI;
-  the library and WebAssembly targets keep their allocator selection.
-
 ## BBP runtime and data tables
 
-Parts of the Rust BBP runtime in `crates/bbp-vm` were ported from
+Parts of the embedded BBP runtime in `src/bbp/` were ported from
 [Goose](https://github.com/aardappel/goose/tree/5c0acb398f50f6c10e6665bc02cfdd543540c493)
-under the [Apache License 2.0](crates/bbp-tables/licenses/GOOSE-LICENSE).
+under the [Apache License 2.0](runtime/licenses/GOOSE-LICENSE).
 
-The Unicode 17.0.0 tables in [BBP](crates/bbp-tables/src/unicode_data.rs)
+The Unicode 17.0.0 tables in [src/bbp/tables_unicode_data.blood](src/bbp/tables_unicode_data.blood)
 derive from [QuickJS](https://github.com/bellard/quickjs/tree/7d1c13c5d8f8c6b32893786ed35cdcebd88194d2)
-and the Unicode Character Database. See the [QuickJS license](crates/bbp-tables/licenses/QUICKJS-LICENSE),
-[Unicode license](crates/bbp-tables/licenses/UNICODE-LICENSE) and
-[source hashes](crates/bbp-tables/licenses/string_provenance.txt).
+and the Unicode Character Database. See the [QuickJS license](runtime/licenses/QUICKJS-LICENSE),
+[Unicode license](runtime/licenses/UNICODE-LICENSE) and
+[source hashes](runtime/licenses/string_provenance.txt).
 
-## rusty_v8 and V8 (optional)
+## Blood dependencies
 
-- Rust bindings: <https://github.com/denoland/rusty_v8>, the published `v8`
-  crate 152.2.0, an unmodified Cargo dependency with its prebuilt engine.
-  Copyright the Deno authors, MIT license.
-- V8 15.2.124.1: <https://chromium.googlesource.com/v8/v8>. Copyright the V8
-  project authors. BSD license in `vendor/v8-headers/LICENSE`.
-- `vendor/v8-headers/include` is an unmodified copy of the crate's public C++
-  headers, used by the small C++ shims in `src/v8_*.cc`.
-
-## Other Cargo dependencies
-
-Transitive crates are listed in `Cargo.lock` with their own licenses in their
-package metadata. `cargo tree` or `cargo about` can produce a full report.
+Pinned Blood package dependencies are listed in `package.lock` with their own
+licenses (currently the test-only `verify` package from `anomalyco/blood`).

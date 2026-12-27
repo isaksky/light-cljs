@@ -28,10 +28,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: conformance-bbp
+      - uses: ./.github/actions/setup-blood
       - uses: DeLaGuardo/setup-clojure@13.4
         with:
           bb: latest
@@ -51,7 +48,11 @@ jobs:
           clojure -Sdescribe
           java -version
           node --version
-          rustc --version
+          blood --version
+      - name: Build Blood compiler binary
+        run: |
+          blood pkg fetch
+          blood build -o target/light-cljs
       - name: Provision pinned reference compiler
         run: clojure -Srepro -Sdeps '{:deps {org.clojure/clojurescript {:mvn/version "1.12.134"}}}' -P
       - name: Fetch exact compiler source
@@ -68,15 +69,14 @@ jobs:
           LIGHT_CLJS_REFERENCE_CHECKOUT: ${{ github.workspace }}/research/clojurescript
           LIGHT_CLJS_REFERENCE_REVISION: a5e94c988fd0b50ffcff1ce6add12ffbb7839a3e
           LIGHT_CLJS_REFERENCE_TIMEOUT_SECONDS: '180'
-          # Keep the temporary reference builds for the diagnostics upload below.
           LIGHT_CLJS_KEEP_TMP: '1'
-        run: cargo test --locked --test execution -- --ignored --nocapture --test-threads=1
+        run: bb scripts/conformance.bb --bin target/light-cljs --from-env --suite cases,namespaces,boundaries
       - name: Preserve reference diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: reference-diagnostics
-          path: /tmp/light-cljs-reference-*
+          path: /tmp/light-cljs-conformance-*
           if-no-files-found: ignore
 
   sci-reference:
@@ -88,10 +88,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: DeLaGuardo/setup-clojure@13.4
         with:
-          key: sci-reference-bbp
+          bb: latest
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -107,17 +106,14 @@ jobs:
           git -C sci-reference remote add origin https://github.com/babashka/sci.git
           git -C sci-reference fetch --depth 1 origin 5fe89056384418be50d232b4278344cb3a1a526b
           git -C sci-reference checkout --detach FETCH_HEAD
-      - name: Check launcher failure enforcement without Java
-        run: python3 -m unittest discover -s tests/reference/sci -p 'test_regenerate.py' -v
       - name: Compare all historical oracle observations
         env:
-          # Keep the artifacts for the upload below.
           LIGHT_CLJS_KEEP_TMP: '1'
-        run: python3 tests/reference/sci/regenerate.py --checkout sci-reference
+        run: bb scripts/conformance.bb --suite sci --sci-checkout sci-reference --keep-tmp
       - name: Preserve historical reference diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: historical-sci-diagnostics
-          path: /tmp/light-cljs-sci-reference-*
+          path: /tmp/light-cljs-conformance-*
           if-no-files-found: error

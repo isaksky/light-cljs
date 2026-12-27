@@ -7,7 +7,7 @@ levels, warnings, pseudo names and the size report are all available.
 
 ```text
 playground/
-  crate/        the wasm crate: light-cljs plus a thin wasm-bindgen wrapper
+  wasm/         the Blood wasm32 package: light_cljs plus a thin ScriptHost wrapper
   index.html    the page (CodeMirror from a CDN, no npm)
   app.js        files, compile options, result views, local-storage persistence
   compiler.js   the page's handle on the compiler worker: stale results, Stop
@@ -24,10 +24,10 @@ playground/
 
 ## How it works
 
-`crate/src/lib.rs` exports `compile(paths, sources, entry, optimize,
-warnings, pseudo_names, size_report, esm)`. It feeds the files to
-`light_cljs::compiler::analyze_namespace_entry_with_provider` through
-`light_cljs::source_provider::MemorySourceProvider`, which shares the CLI's
+`wasm/src/lib.blood` exports `playground_compile`, `playground_version`, and
+`serve_macro_host` (loaded by `wasm-loader.js`). It feeds the files to
+`light_cljs.compiler.analyze_entry_with_backend_config_script_host` through
+`light_cljs.source_provider.MemorySourceProvider`, which shares the CLI's
 namespace resolution rules: dots become directories, hyphens underscores;
 `.lcljs` resolves ahead of `.cljs`, then `.cljc` (`.clj` files are never
 read); duplicate virtual paths report an ambiguous namespace error; a `.lcljs`
@@ -114,22 +114,10 @@ module is about 5.5 MB (around 1.7 MB gzipped).
 
 Requirements:
 
-- A Rust toolchain with the `wasm32-unknown-unknown` target. Homebrew's `rust`
-  ships no wasm target, so use rustup. To keep Homebrew's `cargo` as the
-  default, install the toolchain in an isolated home, which `build.bb` finds
-  on its own:
-
-  ```sh
-  brew install rustup
-  RUSTUP_HOME=~/.rustup-wasm CARGO_HOME=~/.rustup-wasm/cargo \
-    "$(brew --prefix rustup)/bin/rustup" toolchain install stable \
-    --profile minimal --target wasm32-unknown-unknown
-  ```
-
-  With a regular rustup install, `rustup target add wasm32-unknown-unknown`
-  is enough.
-- The wasm-bindgen CLI at the version `crate/Cargo.toml` pins:
-  `brew install wasm-bindgen`, or `cargo install wasm-bindgen-cli --version <pinned>`.
+- [Blood](https://github.com/anomalyco/blood) `0.0.22` on `PATH` (or `$BLOOD`).
+- Clang with `wasm32` support (`$BLOOD_CC`, auto-discovered from `llvm@22`,
+  `llvm`, or `clang`) and `wasm-ld` (`$BLOOD_WASM_LD`, auto-discovered from
+  `lld@22`, `lld`, or `wasm-ld`).
 - [babashka](https://babashka.org) for the build script, and Node for `check`.
 
 Then:
@@ -138,13 +126,13 @@ Then:
 bb playground/build.bb build       # playground/dist
 bb playground/build.bb serve       # http://localhost:8787/
 bb playground/build.bb check       # node playground/check.mjs against dist
-bb playground/build.bb lint        # cargo check of the crate for wasm32, warnings denied
+bb playground/build.bb lint        # blood check && blood lint in playground/wasm
 bb playground/build.bb             # build, then serve
 ```
 
 The script locates the toolchain as described in its header comment; each
-piece can be overridden with an environment variable (`LIGHT_CLJS_CARGO`,
-`WASM_BINDGEN`).
+piece can be overridden with an environment variable (`BLOOD`, `BLOOD_CC`,
+`BLOOD_WASM_LD`, `WASM_OPT`).
 `wasm-opt` is used when it is on `PATH` and skipped otherwise.
 
 The page must be served over HTTP (modules and workers do not load from

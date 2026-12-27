@@ -56,7 +56,7 @@ for _ in range(9):
     samples.append(json.loads(result.stderr.rstrip().split("\n")[-1]))
 sha = lambda data: hashlib.sha256(data).hexdigest()
 # The embedded runtime: the source without its `//@` manifest header lines (see build.rs).
-runtime = b"".join(line for line in (ROOT / "src/js_runtime.js").read_bytes().splitlines(keepends=True)
+runtime = b"".join(line for line in (ROOT / "runtime/js_runtime.js").read_bytes().splitlines(keepends=True)
                    if not line.lstrip().startswith(b"//@"))
 small_programs = []
 for label, source, expected_value in [("primitive", "42", 42), ("core-call", "(+ 1 2)", 3)]:

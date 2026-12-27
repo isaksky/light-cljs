@@ -4,7 +4,7 @@ import {Tree} from './tree.mjs';
 // As in tests/support/js_runtime.test.js, evaluate the checkout's factory.
 // Also expose internal entry points to avoid spread limits and to compare
 // tree cursors and sorted builders without generic sequence dispatch.
-const source = readFileSync(new URL('../../src/js_runtime.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../../runtime/js_runtime.js', import.meta.url), 'utf8');
 const {core, internals: rb} = (0, eval)(source.replace(
   /\/\/@exports\s+return Object.freeze\(\{/, `//@exports
   return Object.freeze({internals: {compareKeys, buildSortedMap,

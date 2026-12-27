@@ -2,10 +2,9 @@
 /research
 .DS_Store
 .claude/
+.blood/
 /playground/dist
-/playground/crate/target
 /scripter/dist
-/scripter/crate/target
 /site/dist
 .light-cljs/
 /examples/dev/out/
@@ -17,11 +16,3 @@
 /examples/react/out/
 /.clj-kondo/.cache
 /.lsp/.cache
-
-# Build directories left by the bbp Goose scripts (smoke.bb, compiler.bb)
-crates/big-boy-pants-js/scripts/.goose-smoke-*/
-crates/big-boy-pants-js/scripts/.goose-compiler-*/
-.blood/
-experiments/blood-lexer-parser/target/
-experiments/blood-systems-eval/target/
-experiments/blood-cljs/target/
