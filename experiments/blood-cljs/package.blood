@@ -13,6 +13,7 @@ Package {
             "pthread_self"
             "pthread_get_stackaddr_np"
             "pthread_get_stacksize_np"
+            "_dyld_get_image_header"
             "memcpy"
             "acos"
             "asin"

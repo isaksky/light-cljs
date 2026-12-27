@@ -38,6 +38,7 @@ priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
         dir: cache_dir.clone()
         blockers
         retention: light_cljs.artifact_store.Retention.default_retention()
+        compiler_build_id: .None
     }
     let bcfg = light_cljs.build_config.BuildConfiguration.new()
     light_cljs.cli_help.apply_load_tests(mut bcfg, false)

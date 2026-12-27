@@ -11,6 +11,7 @@ pub shareable extern service BbpHostSys {
     fn pthread_self() -> u64 = "pthread_self";
     fn pthread_get_stackaddr_np(t: u64) -> u64 = "pthread_get_stackaddr_np";
     fn pthread_get_stacksize_np(t: u64) -> u64 = "pthread_get_stacksize_np";
+    fn dyld_get_image_header(index: u32) -> u64 = "_dyld_get_image_header";
     fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy";
     @indirect fn call_ii_i(fp: u64, a: i64, b: i64) -> i64;
     @indirect fn call_i_i(fp: u64, a: i64) -> i64;
@@ -37,4 +38,39 @@ pub fn madv_release_advice() -> i32 {
 pub fn sc_pagesize() -> i32 {
     // macOS _SC_PAGESIZE = 29, Linux _SC_PAGESIZE = 30
     if std.os.target() is .MacOs { 29 } else { 30 }
+}
+
+@overflow(wrap)
+pub fn read_macho_uuid() -> Option<[u8; 16]> needs { BbpHostSys, std.Unsafe } {
+    if !std.os.macos() {
+        return .None
+    }
+    let hdr = BbpHostSys.dyld_get_image_header(0)
+    if hdr == 0 {
+        return .None
+    }
+    let magic = std.ffi.Ptr.from_raw<u32>(hdr).read()
+    if magic != 0xfeedfacfu32 {
+        return .None
+    }
+    let ncmds_raw = std.ffi.Ptr.from_raw<u32>(hdr + 16).read().to_u64()
+    let sizeofcmds = std.ffi.Ptr.from_raw<u32>(hdr + 20).read().to_u64()
+    let ncmds = if ncmds_raw > 4096 { 4096 } else { ncmds_raw }
+    let end = 32 + sizeofcmds
+    let off: u64 = 32
+    for _ in 0..ncmds {
+        if off + 8 > end { break }
+        let cmd = std.ffi.Ptr.from_raw<u32>(hdr + off).read()
+        let cmdsize = std.ffi.Ptr.from_raw<u32>(hdr + off + 4).read().to_u64()
+        if cmdsize < 8 || off + cmdsize > end { break }
+        if cmd == 0x1bu32 && cmdsize >= 24 {
+            let uuid: [u8; 16] = [0u8; 16]
+            for b in 0..16 {
+                uuid[b] = std.ffi.Ptr.from_raw<u8>(hdr + off + 8 + b).read()
+            }
+            return .Some(uuid)
+        }
+        off += cmdsize
+    }
+    .None
 }

@@ -742,6 +742,7 @@ priv fn is_eligible(prog: light_cljs.ir.Program, app_opts: light_cljs.applicatio
 }
 
 pub fn compute_build_key(
+    compiler_id: light_cljs.sha256.Digest
     level: light_cljs.opt_level.OptimizationLevel
     pseudo_names: bool
     assertions_enabled: bool
@@ -750,7 +751,8 @@ pub fn compute_build_key(
     _prog: light_cljs.ir.Program
     mod_fp: light_cljs.sha256.Digest
 ) -> str {
-    let fp = light_cljs.sha256.Fingerprint.new("light-cljs inc-prep build key 2")
+    let fp = light_cljs.sha256.Fingerprint.new("light-cljs inc-prep build key 3")
+    fp.digest(compiler_id)
     fp.number(FORMAT_VERSION.to_u64())
     fp.text(level.name())
     fp.flag(pseudo_names)

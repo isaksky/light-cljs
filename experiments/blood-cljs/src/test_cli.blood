@@ -443,6 +443,7 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
             dir: cdir.clone()
             blockers: move bs
             retention: ret
+            compiler_build_id: .Some(light_cljs.compile_cache.detect_binary_build_id())
         }
         match try light_cljs.compiler.analyze_module_from_roots_cached_with_config(m, roots.view_of(), cfg, copts, bcfg) {
             .Ok(cc) => {

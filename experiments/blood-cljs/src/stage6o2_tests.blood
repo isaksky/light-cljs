@@ -16,6 +16,7 @@ priv fn build_cached(
         dir: cache_dir.clone()
         blockers
         retention: light_cljs.artifact_store.Retention.default_retention()
+        compiler_build_id: .None
     }
     let res = match try light_cljs.compiler.analyze_module_from_roots_cached(m, [root.clone()], cfg, copts) {
         .Ok(r) => move r

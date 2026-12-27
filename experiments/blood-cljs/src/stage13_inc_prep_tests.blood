@@ -100,6 +100,7 @@ priv fn run_step_full(
         dir: cache_dir.clone()
         blockers: []
         retention: ret
+        compiler_build_id: .None
     }
     let cc = match try light_cljs.compiler.analyze_module_from_roots_cached(m, [src_dir.clone()], cfg, copts) {
         .Ok(r) => move r
@@ -119,6 +120,7 @@ priv fn run_step_full(
         app_opts.defines.push(light_cljs.defines.Define { name: defines[di].name.clone(), value: move dv })
     }
     let inc_key = light_cljs.incremental_prepare.compute_build_key(
+        light_cljs.compile_cache.blood_compiler_id(.None),
         app_opts.optimize, app_opts.pseudo_names, assertions_enabled, app_opts.runtime_key,
         app_opts.defines.view_of(), cc.compiled.program, m.fingerprint()
     )
@@ -832,5 +834,232 @@ priv fn run_inc_leaf_binding_isolation() -> Result<(), str> needs { std.sys.Env,
 
 test "inc-prep isolates leaf-local multi-arity compiler bindings from prefix names" {
     let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_inc_leaf_binding_isolation() }
+    assert res is .Ok(_)
+}
+
+priv fn compile_emit_cached(
+    src_dir: str
+    cache_dir: str
+    entry: str
+    build_id_opt: Option<light_cljs.sha256.Digest>
+    jobs: u64
+) -> Result<(str, light_cljs.compile_stats.CacheCounts, Option<light_cljs.sha256.Digest>, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let m = light_cljs.module.Module { entries: [entry.clone()], has_init_fn: false, init_fn: "", exports: [] }
+    let cfg = light_cljs.compiler.CompileConfig {
+        options: light_cljs.analyzer.default_options()
+        slots: light_cljs.scheduler.Slots { count: jobs }
+        assertions_enabled: false
+        scope_override: .None
+    }
+    let copts = light_cljs.compile_cache.CacheOptions {
+        dir: cache_dir.clone()
+        blockers: []
+        retention: light_cljs.artifact_store.Retention.default_retention()
+        compiler_build_id: build_id_opt
+    }
+    let cc = match try light_cljs.compiler.analyze_module_from_roots_cached(m, [src_dir.clone()], cfg, copts) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e.format())
+    }
+    let app_opts = light_cljs.application.ApplicationOptions.new(.Advanced)
+    let eopts = light_cljs.cache_key.EmissionOptions {
+        application: app_opts
+        layout: .Chunks
+        source_map: .None
+        include_sources: false
+        modules: .Some(m.fingerprint())
+    }
+    let out_key = cc.output_cache.key(eopts)
+    let inc_key = light_cljs.incremental_prepare.compute_build_key(
+        light_cljs.compile_cache.blood_compiler_id(build_id_opt),
+        .Advanced, false, false, .None, [], cc.compiled.program, m.fingerprint()
+    )
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let js = light_cljs.application.prepare_owned_application_ctx(
+        move cc.compiled.program,
+        light_cljs.application.ApplicationOptions.new(.Advanced),
+        ctx
+    ).emit_js_ctx(ctx)
+    .Ok((move js, move cc.cache_counts, out_key, move inc_key))
+}
+
+priv fn run_batch4e_compiler_identity() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if std.os.macos() {
+        let uuid = bbp.host.sys.read_macho_uuid()
+        if uuid.is_none() { return .Err("expected read_macho_uuid() = Some on macOS") }
+    }
+    let d1 = light_cljs.compile_cache.detect_binary_build_id()
+    let d2 = light_cljs.compile_cache.detect_binary_build_id()
+    if d1 != d2 { return .Err("detect_binary_build_id() is not deterministic") }
+    if std.os.macos() && d1 == light_cljs.compile_cache.default_compiler_build_id() {
+        return .Err("detect_binary_build_id() fell back to default_compiler_build_id() on macOS")
+    }
+    if d1 == light_cljs.sha256.digest("light-cljs-blood-stage6s") {
+        return .Err("detect_binary_build_id() matched legacy stage6s id")
+    }
+    let tmp = std.r#test.TempDir.with_prefix("b4e-cid-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let base = tmp.path()
+    let src_dir = "$base/src"
+    let cache_dir = "$base/cache"
+    std.sys.Fs.make_dir_all(src_dir) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/main.cljs", "(ns main)\n(js/console.log 42)\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    let id_a = light_cljs.sha256.digest("batch4e-compiler-build-a")
+    let id_b = light_cljs.sha256.digest("batch4e-compiler-build-b")
+    let r1 = compile_emit_cached(src_dir, cache_dir, "main", .Some(id_a), 1)
+    let (_, _, ok1, ik1) = match r1 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+    let r2 = compile_emit_cached(src_dir, cache_dir, "main", .Some(id_b), 1)
+    let (_, cnt2, ok2, ik2) = match r2 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+    tmp.close_quiet()
+    if cnt2.hits != 0 { return .Err("expected 0 hits across distinct compiler build IDs, got ${cnt2.hits}") }
+    if cnt2.misses.is_empty() || cnt2.misses[0].kind != "compiler" {
+        return .Err("expected miss kind 'compiler' across distinct compiler build IDs")
+    }
+    if ok1 == ok2 { return .Err("expected distinct OutputCache keys across compiler build IDs") }
+    if ik1 == ik2 { return .Err("expected distinct incremental_prepare keys across compiler build IDs") }
+    .Ok(())
+}
+
+priv fn run_batch4e_unaliased_require_replay() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    for kind in 0..2u64 {
+        let tmp = std.r#test.TempDir.with_prefix("b4e-unaliased-") catch {
+            std.sys.IoError { kind, .. } => return .Err(kind.message())
+        }
+        let base = tmp.path()
+        let src_dir = "$base/src"
+        let cache_dir = "$base/cache"
+        std.sys.Fs.make_dir_all("$src_dir/vendor") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+        let util_src: str = if kind == 0 {
+            "(ns vendor.util)\n(def word \"hey\")\n"
+        } else {
+            "(ns vendor.util)\n(defn helper [x] (str \"hey\" x))\n"
+        }
+        let mac_src: str = if kind == 0 {
+            "(ns macros (:require [vendor.util]))\n(defmacro shout [x] (str vendor.util/word x))\n"
+        } else {
+            "(ns macros (:require [vendor.util]))\n(defmacro shout [x] (vendor.util/helper x))\n"
+        }
+        std.sys.write_text("$src_dir/vendor/util.cljs", util_src) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+        std.sys.write_text("$src_dir/macros.cljs", mac_src) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+        std.sys.write_text("$src_dir/main.cljs", "(ns main (:require [macros :refer [shout]]))\n(js/console.log (shout 1))\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+        let r1 = compile_emit_cached(src_dir, cache_dir, "main", .None, 1)
+        let (js1, _, _, _) = match r1 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+        if !js1.contains("hey1") { tmp.close_quiet(); return .Err("cold unaliased build missing hey1") }
+        std.sys.write_text("$src_dir/main.cljs", "(ns main (:require [macros :refer [shout]]))\n(js/console.log (shout 2))\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+        let r2 = compile_emit_cached(src_dir, cache_dir, "main", .None, 1)
+        let (js2, _, _, _) = match r2 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+        tmp.close_quiet()
+        if !js2.contains("hey2") { return .Err("warm unaliased replay (kind=$kind) missing hey2") }
+    }
+    .Ok(())
+}
+
+priv fn run_batch4e_helper_init_resource() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.with_prefix("b4e-hres-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let base = tmp.path()
+    let src_dir = "$base/src"
+    let cache_dir = "$base/cache"
+    std.sys.Fs.make_dir_all(src_dir) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/mac.cljs", "(ns mac (:require [light.build :as lb]))\n(def text (when (exists? js/lightCljsBuild) (lb/resource \"msg.txt\")))\n(defmacro table [] text)\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/a.cljs", "(ns a (:require [mac :refer [table]]))\n(def value (table))\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/b.cljs", "(ns b (:require [mac :refer [table]]))\n(def value (table))\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/main.cljs", "(ns main (:require [a :as a] [b :as b]))\n(js/console.log a/value b/value)\n") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$src_dir/msg.txt", "one") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+
+    let r1 = compile_emit_cached(src_dir, cache_dir, "main", .None, 1)
+    let (js1, _, _, _) = match r1 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+    if !js1.contains("\"one\"") { tmp.close_quiet(); return .Err("expected initial helper resource 'one'") }
+    std.sys.write_text("$src_dir/msg.txt", "two") catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }
+    let r2 = compile_emit_cached(src_dir, cache_dir, "main", .None, 1)
+    let (js2, cnt2, _, _) = match r2 { .Ok(v) => move v, .Err(e) => { tmp.close_quiet(); return .Err(move e) } }
+    tmp.close_quiet()
+    let saw_a_inp = false
+    let saw_b_inp = false
+    for i in 0..cnt2.misses.len() {
+        if cnt2.misses[i].ns_name == "a" && cnt2.misses[i].kind == "inputs" { saw_a_inp = true }
+        if cnt2.misses[i].ns_name == "b" && cnt2.misses[i].kind == "inputs" { saw_b_inp = true }
+    }
+    if !saw_a_inp || !saw_b_inp {
+        return .Err("expected both a and b to miss on 'inputs' after helper resource edit")
+    }
+    if !js2.contains("\"two\"") || js2.contains("\"one\"") {
+        return .Err("expected updated helper resource 'two' without stale 'one'")
+    }
+    .Ok(())
+}
+
+priv fn run_batch4e_ns_reg_frontier() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    // 1. (all-ns) ordering: m before u on --jobs 1 cached.
+    let tmp1 = std.r#test.TempDir.with_prefix("b4e-allns-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b1 = tmp1.path()
+    let s1 = "$b1/src"
+    let c1 = "$b1/cache"
+    std.sys.Fs.make_dir_all(s1) catch { std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s1/m.cljs", "(ns m) (defmacro a [] 1)\n") catch { std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s1/u.cljs", "(ns u (:require [m :refer [a]])) (def value (a))\n") catch { std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s1/n.cljs", "(ns n) (defmacro which [] (pr-str (map str (all-ns))))\n") catch { std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s1/main.cljs", "(ns main (:require [u] [n :refer [which]])) (js/console.log (which))\n") catch { std.sys.IoError { kind, .. } => { tmp1.close_quiet(); return .Err(kind.message()) } }
+    let r1 = compile_emit_cached(s1, c1, "main", .None, 1)
+    let (js1, _, _, _) = match r1 { .Ok(v) => move v, .Err(e) => { tmp1.close_quiet(); return .Err(move e) } }
+    tmp1.close_quiet()
+    let im = js1.find("\\\"m\\\"") catch { std.NotFound { .. } => std.u64.MAX }
+    let iu = js1.find("\\\"u\\\"") catch { std.NotFound { .. } => std.u64.MAX }
+    if im == std.u64.MAX || iu == std.u64.MAX || im >= iu {
+        return .Err("expected m before u in cached (all-ns) output")
+    }
+
+    // 2. Frontier visibility: [p] [mac] [user] -> [true ...], [mac] [p] [user] -> [false ...] without "p".
+    let tmp2 = std.r#test.TempDir.with_prefix("b4e-front-") catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let b2 = tmp2.path()
+    let s2 = "$b2/src"
+    let c2 = "$b2/cache"
+    std.sys.Fs.make_dir_all(s2) catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s2/p.cljs", "(ns p) (def x 1)\n") catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s2/mac.cljs", "(ns mac) (defmacro listed [] (pr-str [(boolean (find-ns 'p)) (map str (all-ns))]))\n") catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s2/user.cljs", "(ns user (:require [mac :refer [listed]])) (defn f [] (listed))\n") catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    std.sys.write_text("$s2/main.cljs", "(ns main (:require [p] [mac] [user])) (js/console.log (user/f))\n") catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    let rf1 = compile_emit_cached(s2, c2, "main", .None, 1)
+    let (jsf1, _, _, _) = match rf1 { .Ok(v) => move v, .Err(e) => { tmp2.close_quiet(); return .Err(move e) } }
+    if !jsf1.contains("[true ") { tmp2.close_quiet(); return .Err("expected [true ...] when p precedes mac") }
+    std.sys.write_text("$s2/main.cljs", "(ns main (:require [mac] [p] [user])) (js/console.log (user/f))\n") catch { std.sys.IoError { kind, .. } => { tmp2.close_quiet(); return .Err(kind.message()) } }
+    let rf2 = compile_emit_cached(s2, c2, "main", .None, 1)
+    let (jsf2, _, _, _) = match rf2 { .Ok(v) => move v, .Err(e) => { tmp2.close_quiet(); return .Err(move e) } }
+    tmp2.close_quiet()
+    if !jsf2.contains("[false ") || jsf2.contains("\\\"p\\\"") {
+        return .Err("expected [false ...] without \"p\" when p follows mac")
+    }
+    .Ok(())
+}
+
+test "batch4e binary build id invalidates namespace, output, and inc-prep caches" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } {
+        provide { std.Unsafe } {
+            provide { bbp.host.sys.BbpHostSys } {
+                run_batch4e_compiler_identity()
+            }
+        }
+    }
+    assert res is .Ok(_)
+}
+
+test "batch4e unaliased require survives macro provider cache replay" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch4e_unaliased_require_replay() }
+    assert res is .Ok(_)
+}
+
+test "batch4e helper initializer resource propagates to sibling macro consumers" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch4e_helper_init_resource() }
+    assert res is .Ok(_)
+}
+
+test "batch4e all-ns order and macro registration frontier match Rust" {
+    let res = provide { std.sys.Host, light_cljs.program_facts.SerialTasks } { run_batch4e_ns_reg_frontier() }
     assert res is .Ok(_)
 }

@@ -3845,6 +3845,9 @@ pub fn NamespaceAnalysis.publish_precompiled_macro_top(
     let end = na.program.exprs.len()
     na.macro_host.merge_observation_log(observations)
     na.macro_host.record_ns_requires(ns_name, r#requires.view_of())
+    if !_macros.is_empty() {
+        na.macro_host.note_macro_reg_frontier(na.program.namespaces.len())
+    }
     index_deftypes_range(na.program, start, mut na.record_field_counts)
     na.roots.push(root)
     na.ns_requires.push(move r#requires)

@@ -193,7 +193,7 @@ test "light.build initializer relative path fails with exact expansion-site erro
     }
 }
 
-priv fn run_watch_resource_case(base: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_watch_resource_case(base: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let flavor = std.path.host_flavor()
     let root = std.path.join_in(flavor, base, "src")
     let out_dir = std.path.join_in(flavor, base, "out")
@@ -256,13 +256,19 @@ priv fn run_watch_resource_case(base: str) -> Result<(), str> needs { std.sys.En
 }
 
 test "dev_watch invalidates consumer namespace when watched resource changes or appears" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-watch-res")?
-        let r = run_watch_resource_case(tmp.path())
-        tmp.close()?
-        match r {
-            .Ok(()) => ()
-            .Err(m) => { dbg(m); assert false }
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            provide { std.Unsafe } {
+                provide { bbp.host.sys.BbpHostSys } {
+                    let tmp = std.r#test.TempDir.with_prefix("blood-cljs-watch-res")?
+                    let r = run_watch_resource_case(tmp.path())
+                    tmp.close()?
+                    match r {
+                        .Ok(()) => ()
+                        .Err(m) => { dbg(m); assert false }
+                    }
+                }
+            }
         }
     }
 }

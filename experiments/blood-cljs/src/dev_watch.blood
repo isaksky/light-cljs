@@ -177,7 +177,7 @@ priv fn build_dev_once_compiled(
     opts: light_cljs.dev_watch_cli.WatchOptions,
     eff_roots: [str],
     slots: light_cljs.scheduler.Slots
-) -> Result<(DevBuildOutput, light_cljs.compiler.CompiledProgram, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) -> Result<(DevBuildOutput, light_cljs.compiler.CompiledProgram, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let cfg = light_cljs.compiler.CompileConfig {
         options: light_cljs.analyzer.default_options()
         slots
@@ -194,6 +194,7 @@ priv fn build_dev_once_compiled(
             dir: cdir.clone()
             blockers: move bs
             retention: ret
+            compiler_build_id: .Some(light_cljs.compile_cache.detect_binary_build_id())
         }
         match try light_cljs.compiler.analyze_module_from_roots_cached_with_config(mod_copy, eff_roots, cfg, copts, opts.configuration) {
             .Ok(cc) => .Ok(move cc.compiled)
@@ -281,7 +282,7 @@ pub fn build_dev_once(
     opts: light_cljs.dev_watch_cli.WatchOptions,
     eff_roots: [str],
     slots: light_cljs.scheduler.Slots
-) -> Result<DevBuildOutput, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) -> Result<DevBuildOutput, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let (out, _, _) = build_dev_once_compiled(opts, eff_roots, slots)?
     .Ok(move out)
 }
@@ -592,7 +593,7 @@ pub fn WatchBuildState.init(
     opts: light_cljs.dev_watch_cli.WatchOptions,
     eff_roots: [str],
     slots: light_cljs.scheduler.Slots
-) -> Result<(WatchBuildState, DevBuildOutput), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) -> Result<(WatchBuildState, DevBuildOutput), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let t_b0 = std.perf.now_ns()
     let (init_out, compiled, base_dir) = build_dev_once_compiled(opts, eff_roots, slots)?
     let build_ns = std.perf.now_ns() - t_b0
@@ -1114,11 +1115,11 @@ priv fn run_watch_autorun(opts: light_cljs.dev_watch_cli.WatchOptions) needs { s
     }
 }
 
-pub fn run_watch(move opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+pub fn run_watch(move opts: light_cljs.dev_watch_cli.WatchOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
     run_watch_many([move opts])
 }
 
-pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
     if opts_list.is_empty() { return 1 }
     let slots = light_cljs.scheduler.SLOTS_ONE
     let eff_roots_all: Vec<Vec<str>> = Vec.with_capacity(opts_list.len())

@@ -601,7 +601,7 @@ pub fn report_compile_stats(
     }
 }
 
-priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let f = CliCompileFlags.empty()
     let i: u64 = 1
     let parse_res = try {
@@ -713,6 +713,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         .Some(d) => .Some(d.clone())
         .None => .None
     }
+    let bin_build_id = light_cljs.compile_cache.detect_binary_build_id()
     let cache_counts_opt: Option<light_cljs.compile_stats.CacheCounts> = .None
     let output_cache_opt: Option<light_cljs.compile_cache.OutputCache> = .None
     let compiled_res: Result<light_cljs.compiler.CompiledProgram, light_cljs.compiler.NamespaceCompileError> = if eff_cache_dir_opt is .Some(cdir) {
@@ -728,6 +729,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
                 move bs
             }
             retention: ret
+            compiler_build_id: .Some(bin_build_id)
         }
         match try light_cljs.compiler.analyze_module_from_roots_cached_with_config(f.module, eff_roots.view_of(), cfg, copts, f.configuration) {
             .Ok(cc) => {
@@ -960,6 +962,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
             if inc_cache_dir_opt is .Some(inc_dir) {
                 inc_active_dir = inc_dir.clone()
                 inc_key = light_cljs.incremental_prepare.compute_build_key(
+                    light_cljs.compile_cache.blood_compiler_id(.Some(bin_build_id)),
                     app_opts.optimize, app_opts.pseudo_names, cfg.assertions_enabled, app_opts.runtime_key,
                     app_opts.defines.view_of(), compiled.program, f.module.fingerprint()
                 )
@@ -1386,7 +1389,7 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     rc
 }
 
-pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
     if args.len() > 1 && !args[1].starts_with("-") {
         return light_cljs.config_cli.run_config_cmd("compile", args.view_of(), false)
     }
@@ -1501,7 +1504,7 @@ priv fn fast_cfg_parse_jobs(val: str) -> Option<light_cljs.scheduler.Slots> {
     if r is .Some(n) { light_cljs.scheduler.Slots.new(n) } else { .None }
 }
 
-priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
     if args.len() < 2 || args[1].starts_with("-") { return .None }
     if args.len() > 2 && !args[2].starts_with("-") { return .None }
     let build_name = args[1]
@@ -1687,12 +1690,13 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
     } else {
         parse_opt_level(fast_cfg_kw(s, .Optimizations) ?? "advanced") ?? .Advanced
     }
+    let bin_build_id = light_cljs.compile_cache.detect_binary_build_id()
     let copts_opt: Option<light_cljs.compile_cache.CacheOptions> = if no_cache {
         .None
     } else if cache_dir_opt is .Some(d) {
         let ret = light_cljs.artifact_store.Retention.default_retention()
         if fast_cfg_count(s, .CacheRetention) is .Some(n) { ret.per_namespace = n }
-        .Some(light_cljs.compile_cache.CacheOptions { dir: cf.resolve(d), blockers: [], retention: ret })
+        .Some(light_cljs.compile_cache.CacheOptions { dir: cf.resolve(d), blockers: [], retention: ret, compiler_build_id: .Some(bin_build_id) })
     } else if fast_cfg_kw(s, .CacheLevel) == .Some("off") {
         .None
     } else {
@@ -1702,7 +1706,8 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
         .Some(light_cljs.compile_cache.CacheOptions {
             dir: std.path.join_in(std.path.host_flavor(), cf.resolve(root), "cache"),
             blockers: [],
-            retention: ret
+            retention: ret,
+            compiler_build_id: .Some(bin_build_id)
         })
     }
     let canon_out = std.sys.Fs.resolve(out_dir) catch { std.sys.IoError { .. } => out_dir.clone() }
@@ -1854,6 +1859,7 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
             if inc_cache_dir_opt is .Some(inc_dir) {
                 inc_active_dir = inc_dir.clone()
                 inc_key = light_cljs.incremental_prepare.compute_build_key(
+                    light_cljs.compile_cache.blood_compiler_id(.Some(bin_build_id)),
                     eff_level, app_opts.pseudo_names, !elide, app_opts.runtime_key,
                     app_opts.defines.view_of(), compiled.program, mod_plan.fingerprint()
                 )
@@ -2018,7 +2024,7 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
     .Some(0)
 }
 
-pub fn run_release_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+pub fn run_release_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
     if args.len() > 1 && !args[1].starts_with("-") {
         if try_run_fast_config_release(args.view_of()) is .Some(rc) {
             return rc

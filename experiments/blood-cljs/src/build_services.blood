@@ -585,6 +585,17 @@ pub fn serve_request(
     }
     let sources: Vec<u32> = []
     for tok in split_char(parts[1], ',') {
+        if tok.is_empty() { continue }
+        if tok.starts_with("n:") {
+            let nm = tok[2..tok.len()]
+            for si in 0..ctx.sources.len() {
+                if ctx.sources[si] is .Some(site) && site.ns_name == nm {
+                    sources.push(si.to_u32())
+                    break
+                }
+            }
+            continue
+        }
         let u = std.num.parse_u64(tok) catch {
             std.Malformed { .. } => continue
             std.Overflow { .. } => continue

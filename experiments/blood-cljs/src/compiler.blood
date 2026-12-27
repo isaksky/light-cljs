@@ -4223,7 +4223,7 @@ priv fn clone_delta_op_local(op: light_cljs.macro_host.MacroDeltaOp) -> light_cl
             ns: ns.clone(), names: clone_strs(names.view_of()), triggers: clone_strs(triggers.view_of()), unit_js: unit_js.clone(), once
         }
         .DefineDemand { key, triggers } => .DefineDemand { key: key.clone(), triggers: clone_strs(triggers.view_of()) }
-        .AddTrigger { triggers, unit_js } => .AddTrigger { triggers: clone_strs(triggers.view_of()), unit_js: unit_js.clone() }
+        .AddTrigger { ns, triggers, unit_js } => .AddTrigger { ns: ns.clone(), triggers: clone_strs(triggers.view_of()), unit_js: unit_js.clone() }
         .AddNsSideEffect { ns, unit_js } => .AddNsSideEffect { ns: ns.clone(), unit_js: unit_js.clone() }
         .SyncReaderNs { ns, aliases, refers, excludes, bindings, added } => .SyncReaderNs {
             ns: ns.clone(),

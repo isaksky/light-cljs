@@ -869,7 +869,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         return provide { std.os.Libc } {
             provide { std.sys.SystemProcess } {
                 provide { std.sys.Clock.Live } {
-                    provide { std.tasks.PoolTasks } { light_cljs.compile_cli.run_compile_cmd(args) }
+                    provide { std.tasks.PoolTasks } {
+                        provide { std.Unsafe } {
+                            provide { bbp.host.sys.BbpHostSys } {
+                                light_cljs.compile_cli.run_compile_cmd(args)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -878,7 +884,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         return provide { std.os.Libc } {
             provide { std.sys.SystemProcess } {
                 provide { std.sys.Clock.Live } {
-                    provide { std.tasks.PoolTasks } { light_cljs.compile_cli.run_release_cmd(args) }
+                    provide { std.tasks.PoolTasks } {
+                        provide { std.Unsafe } {
+                            provide { bbp.host.sys.BbpHostSys } {
+                                light_cljs.compile_cli.run_release_cmd(args)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1090,7 +1102,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                     provide { std.sys.Net.Live } {
                         provide { std.sys.Poll.Live } {
                             provide { std.tasks.PoolTasks } {
-                                light_cljs.dev_watch_cli.run_watch_cli(args)
+                                provide { std.Unsafe } {
+                                    provide { bbp.host.sys.BbpHostSys } {
+                                        light_cljs.dev_watch_cli.run_watch_cli(args)
+                                    }
+                                }
                             }
                         }
                     }

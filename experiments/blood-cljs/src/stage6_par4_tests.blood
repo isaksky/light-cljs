@@ -44,6 +44,7 @@ priv fn compile_cached(
         dir: cache_dir.clone()
         blockers: move blockers
         retention: light_cljs.artifact_store.Retention.default_retention()
+        compiler_build_id: .None
     }
     let res = light_cljs.compiler.analyze_entry_with_backend_cached_config(
         "par4.main",

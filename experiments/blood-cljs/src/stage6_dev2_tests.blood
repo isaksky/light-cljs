@@ -178,7 +178,7 @@ test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
                     macro_limits: light_cljs.cli_help.MacroLimitFlags.empty()
                     test_build: .None
                 }
-                let (ws, _) = match light_cljs.dev_watch.WatchBuildState.init(wopts, [src_dir.clone()], light_cljs.scheduler.SLOTS_ONE) {
+                let (ws, _) = match (provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { light_cljs.dev_watch.WatchBuildState.init(wopts, [src_dir.clone()], light_cljs.scheduler.SLOTS_ONE) } }) {
                     .Ok(pair) => move pair
                     .Err(err) => { std.sys.Stdio.eprintln("INIT ERR: $err"); assert false; return }
                 }

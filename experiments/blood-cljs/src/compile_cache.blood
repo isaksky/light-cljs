@@ -97,6 +97,7 @@ pub struct CacheOptions {
     pub dir: str
     pub blockers: Vec<str>
     pub retention: light_cljs.artifact_store.Retention
+    pub compiler_build_id: Option<light_cljs.sha256.Digest>
 }
 
 pub fn CacheOptions.for_dir(dir: str) -> CacheOptions {
@@ -104,6 +105,7 @@ pub fn CacheOptions.for_dir(dir: str) -> CacheOptions {
         dir: dir.clone()
         blockers: []
         retention: light_cljs.artifact_store.Retention.default_retention()
+        compiler_build_id: .None
     }
 }
 
@@ -220,9 +222,40 @@ priv fn options_digest(opts: light_cljs.ir.AnalysisOptions, assertions_enabled: 
     fp.finish()
 }
 
-priv fn blood_compiler_id() -> light_cljs.sha256.Digest {
+pub fn default_compiler_build_id() -> light_cljs.sha256.Digest {
+    light_cljs.sha256.digest("light-cljs-blood-v2-batch4e")
+}
+
+pub fn detect_binary_build_id() -> light_cljs.sha256.Digest needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Fs } {
+    if std.os.macos() {
+        if bbp.host.sys.read_macho_uuid() is .Some(uuid) {
+            let buf = std.bytes.Bytes.with_capacity(48)
+            buf.push_str("light-cljs-blood-macho-uuid:")
+            for i in 0..16 {
+                buf.push_byte(uuid[i])
+            }
+            return light_cljs.sha256.digest(buf.view_of())
+        }
+    } else if std.os.linux() {
+        let head = std.sys.Fs.read_regular_bounded("/proc/self/exe", 65536) catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+        if !head.is_empty() {
+            let st_len: u64 = match try std.sys.Fs.stat("/proc/self/exe") {
+                .Ok(st) => st.len
+                .Err(_) => 0
+            }
+            let buf = std.bytes.Bytes.with_capacity(32 + head.len())
+            buf.push_str("light-cljs-blood-elf-exe:")
+            buf.push_u64_le(st_len)
+            buf.push_bytes(head.view_of())
+            return light_cljs.sha256.digest(buf.view_of())
+        }
+    }
+    default_compiler_build_id()
+}
+
+pub fn blood_compiler_id(build_id_opt: Option<light_cljs.sha256.Digest>) -> light_cljs.sha256.Digest {
     let spec = light_cljs.cache_key.CompilerIdSpec {
-        build_id: light_cljs.sha256.digest("light-cljs-blood-stage6s")
+        build_id: build_id_opt ?? default_compiler_build_id()
         core_table_hash: light_cljs.cache_key.core_table()
         interactive: false
         script_engine: .None
@@ -318,7 +351,7 @@ pub fn CompileCache.open_with_config(
     let counts = light_cljs.compile_stats.CacheCounts.zero()
     counts.validate_time_ns += std.sys.Clock.now() - t0
     let env = light_cljs.cache_key.KeyEnvironment {
-        compiler: blood_compiler_id()
+        compiler: blood_compiler_id(opts.compiler_build_id)
         options: options_digest(analysis, true)
         config: config_digest
     }
@@ -371,7 +404,7 @@ pub fn CompileCache.open_with_config_slots(
     let counts = light_cljs.compile_stats.CacheCounts.zero()
     counts.validate_time_ns += std.sys.Clock.now() - t0
     let env = light_cljs.cache_key.KeyEnvironment {
-        compiler: blood_compiler_id()
+        compiler: blood_compiler_id(opts.compiler_build_id)
         options: options_digest(analysis, assertions_enabled)
         config: config_digest
     }

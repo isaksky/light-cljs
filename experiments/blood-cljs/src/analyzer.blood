@@ -3313,9 +3313,11 @@ pub fn NamespaceAnalysis.install_cached_namespace_with_macros(
     }
     collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
     na.roots.push(outcome.root)
+    na.macro_host.record_ns_requires(ns_name, outcome.reqs.view_of())
     na.ns_requires.push(move outcome.reqs)
     na.force_base_compact = true
     if !saved_macros.is_empty() {
+        na.macro_host.note_macro_reg_frontier(source_index + 1)
         na.macro_host.refresh_macro_dep_ns(na.program)
         na.macro_version += 1
     }
@@ -3373,9 +3375,11 @@ pub fn NamespaceAnalysis.install_cached_namespace_validated_with_macros(
     }
     collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
     na.roots.push(outcome.root)
+    na.macro_host.record_ns_requires(ns_name, outcome.reqs.view_of())
     na.ns_requires.push(move outcome.reqs)
     na.force_base_compact = true
     if !saved_macros.is_empty() {
+        na.macro_host.note_macro_reg_frontier(source_index + 1)
         na.macro_host.refresh_macro_dep_ns(na.program)
         na.macro_version += 1
     }
@@ -3440,13 +3444,13 @@ pub fn NamespaceAnalysis.install_owned_cached_namespace_validated_with_macros(
         let (mname, unit_js, site_src, s0, s1) = saved_macros[mi]
         na.macro_host.register_cached_macro("$ns_name/$mname", unit_js, site_src, s0, s1)
     }
-    if want_fn_vars {
-        collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
-    }
+    collect_top_level_side_effects(na.program, outcome.root, mut na.macro_host.side_effect_exprs)
     na.roots.push(outcome.root)
+    na.macro_host.record_ns_requires(ns_name, outcome.reqs.view_of())
     na.ns_requires.push(move outcome.reqs)
     na.force_base_compact = true
     if !saved_macros.is_empty() {
+        na.macro_host.note_macro_reg_frontier(source_index + 1)
         na.macro_host.refresh_macro_dep_ns(na.program)
         na.macro_version += 1
     }
@@ -3660,6 +3664,12 @@ priv fn finish_cached_batch_install(
     let any_new_macros = false
     let hm_out: Vec<bool> = Vec.with_capacity(bi.admitted)
     let can_seed = !skipped_scans && !track_init && (na.cached_batch_exprs_up_to == exprs_before || exprs_before == 0)
+    let batch_base_ns = if na.program.namespaces.len() >= bi.admitted {
+        na.program.namespaces.len() - bi.admitted
+    } else {
+        0
+    }
+    let oi: u64 = 0
     std.Vec.drain_with(move bi.outcomes) { move o =>
         for di in 0..o.deftype_fields.len() {
             let (gi, cnt) = o.deftype_fields[di]
@@ -3675,6 +3685,7 @@ priv fn finish_cached_batch_install(
         if o.has_macros {
             want_fn_vars = true
             any_new_macros = true
+            na.macro_host.note_macro_reg_frontier(batch_base_ns + oi + 1)
         }
         if want_fn_vars {
             if hydrate_for_eval {
@@ -3691,7 +3702,7 @@ priv fn finish_cached_batch_install(
             let (mname, unit_js, site_src, s0, s1) = o.saved_macros[mi]
             na.macro_host.register_cached_macro("${o.ns_name}/$mname", unit_js, site_src, s0, s1)
         }
-        if want_fn_vars {
+        if want_fn_vars || !o.side_effect_exprs.is_empty() {
             if hydrate_for_eval {
                 for si in 0..o.side_effect_exprs.len() {
                     let _ = na.macro_host.side_effect_exprs.insert(o.side_effect_exprs[si])
@@ -3703,8 +3714,10 @@ priv fn finish_cached_batch_install(
             }
         }
         na.roots.push(o.root)
+        na.macro_host.record_ns_requires(o.ns_name, o.reqs.view_of())
         na.ns_requires.push(move o.reqs)
         hm_out.push(o.has_macros)
+        oi += 1
     }
     if can_seed {
         na.cached_batch_exprs_up_to = bi.total_exprs_after
@@ -3750,6 +3763,7 @@ pub fn NamespaceAnalysis.install_cached_namespace(
     index_deftypes_range(na.program, exprs_before, mut na.record_field_counts)
     sync_tracker_after_install(mut na, exprs_before, globals_before, patch_names.view_of())
     na.roots.push(outcome.root)
+    na.macro_host.record_ns_requires(source.ns_name, outcome.reqs.view_of())
     na.ns_requires.push(move outcome.reqs)
     na.force_base_compact = true
     .Ok(outcome.warnings_added)
@@ -3778,6 +3792,7 @@ pub fn NamespaceAnalysis.install_cached_namespace_ir_only(
     index_deftypes_range(na.program, exprs_before, mut na.record_field_counts)
     sync_tracker_after_install(mut na, exprs_before, globals_before, patch_names.view_of())
     na.roots.push(outcome.root)
+    na.macro_host.record_ns_requires(source.ns_name, outcome.reqs.view_of())
     na.ns_requires.push(move outcome.reqs)
     na.force_base_compact = true
     .Ok(outcome.warnings_added)

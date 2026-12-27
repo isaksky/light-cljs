@@ -1002,7 +1002,7 @@ priv fn cache_options_from_settings(
     cf: light_cljs.config_file.ConfigFile,
     s: light_cljs.config_file.BuildSettings,
     f: CmdFlags
-) -> Option<light_cljs.compile_cache.CacheOptions> {
+) -> Option<light_cljs.compile_cache.CacheOptions> needs { bbp.host.sys.BbpHostSys, std.Unsafe, std.sys.Fs } {
     let dir: str = if f.no_cache {
         return .None
     } else if f.cache_dir is .Some(d) {
@@ -1047,6 +1047,7 @@ priv fn cache_options_from_settings(
         dir
         blockers: move blockers
         retention: ret
+        compiler_build_id: .Some(light_cljs.compile_cache.detect_binary_build_id())
     })
 }
 
@@ -1056,7 +1057,7 @@ priv fn run_one_build(
     release: bool,
     f: CmdFlags,
     cmd: str
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } fails { CmdError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } fails { CmdError } {
     let words = "$cmd ${s.name}"
     let project_roots: Vec<str> = []
     if f.roots.is_empty() {
@@ -1399,7 +1400,7 @@ priv fn run_one_build(
     }
 }
 
-pub fn run_config_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+pub fn run_config_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let kind: ConfigCmd = if release { .Release } else { .Compile }
     let typed: Vec<str> = []
     let i: u64 = 1
@@ -1505,7 +1506,7 @@ priv fn watch_options_from_settings(
     s: light_cljs.config_file.BuildSettings,
     f: CmdFlags,
     words: str
-) -> light_cljs.dev_watch_cli.WatchOptions needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { CmdError } {
+) -> light_cljs.dev_watch_cli.WatchOptions needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } fails { CmdError } {
     let project_roots: Vec<str> = []
     if f.roots.is_empty() {
         if s.get(.SourcePaths) is .Some(sv) {
@@ -1645,7 +1646,7 @@ priv fn watch_options_from_settings(
     }
 }
 
-pub fn run_watch_config_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.os.Libc } {
+pub fn run_watch_config_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let typed: Vec<str> = []
     let i: u64 = 1
     while i < args.len() && !args[i].starts_with("-") {
