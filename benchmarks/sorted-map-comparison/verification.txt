@@ -1,0 +1,66 @@
+test builtin_types::sorted_collections_corpus ... ok
+test runtime_slicing::sorted_set_cursors_and_public_map_are_stable_across_levels ... ok
+test runtime_slicing::sorted_set_lookup_across_the_first_split ... ok
+test runtime_slicing::sorted_set_pages_and_backing_map_are_demand_driven ... ok
+test sorted_collections::complete_upstream_sorted_bodies_execute_in_both_engines ... ok
+test sorted_collections::sorted_fixtures_match_pinned_release_and_checkout ... ignored, requires Clojure CLI, Java, Node, and both pinned CLJS references
+test sorted_contracts::compare_fast_paths_preserve_protocol_extensions_and_edge_cases ... ok
+test sorted_contracts::compare_of_builtin_keys_skips_protocol_lookup ... ok
+test sorted_contracts::phase_oracles::sorted_receivers ... ok
+test sorted_contracts::sorted_callbacks_survive_reused_sessions_and_custom_protocol_dispatch ... ok
+test sorted_contracts::sorted_contract_executes_in_application_and_macro_phases ... ok
+test sorted_contracts::sorted_map_into_and_conj_respect_protocol_overrides ... ok
+test sorted_contracts::sorted_membership_does_not_hash_keys ... ok
+test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 1916 filtered out; finished in 23.32s
+test runtime_manifest::print_runtime_unit_sizes ... ignored, measurement; prints the unit table
+test runtime_manifest::units_calling_name_or_namespace_are_known ... ok
+test runtime_manifest::type_brands_are_compile_time_units_no_other_unit_requires ... ok
+test runtime_manifest::every_unit_is_reachable_from_the_export_list ... ok
+test runtime_manifest::install_methods_apply_relies_on_fn_apply_to_install ... ok
+test runtime_manifest::slices_keep_units_in_runtime_order_and_attribute_them_to_the_first_root ... ok
+test runtime_manifest::record_methods_name_a_condition_of_the_effect_installing_each ... ok
+test runtime_manifest::units_assigning_a_binding_share_its_unit ... ok
+test runtime_manifest::conditional_effects_wait_for_a_condition ... ok
+test runtime_manifest::protocol_roots_are_the_protocols_effects_wait_for ... ok
+test runtime_manifest::kind_hooks_skip_records ... ok
+test runtime_manifest::names_bindings_and_effect_targets_resolve_to_units ... ok
+test runtime_manifest::an_owned_type_is_decorated_wherever_it_can_be_observed ... ok
+test runtime_manifest::every_unit_declares_exactly_the_runtime_bindings_it_references ... ok
+test runtime_manifest::protocol_lookups_take_keys_resolved_on_demand ... ok
+test runtime_manifest::units_concatenate_back_to_the_annotated_file_and_the_embedded_runtime ... ok
+test runtime_manifest::export_wrapper_is_validated_and_preserved ... ok
+test runtime_manifest::hidden_edges_and_stale_requires_in_the_runtime_fail_validation ... ok
+test runtime_manifest::undeclared_load_time_effects_fail_validation ... ok
+test runtime_manifest::runtime_key_placeholders_end_keyed_names ... ok
+test runtime_manifest::kind_hooks_are_installed_wherever_their_kind_can_be_built ... ok
+test runtime_manifest::conditional_effects_name_every_unit_that_can_use_them ... ok
+test result: ok. 21 passed; 0 failed; 1 ignored; 0 measured; 1907 filtered out; finished in 3.93s
+cljs-sorted-collections-test-test-sorted-map true
+cljs-sorted-collections-test-test-sorted-sets true
+cljs-sorted-collections-test-test-784 true
+cljs-sorted-collections-test-test-cljs-1497 true
+cljs-sorted-core-test-test-459 true
+cljs-sorted-core-test-test-ordered-set true
+cljs-sorted-core-test-test-3454-conj true
+cljs-sorted-core-test-test-3454-disj true
+cljs-sorted-core-test-test-cljs-2075 true
+cljs-sorted-core-test-test-cljs-2079 true
+cljs-sorted-core-test-test-cljs-2943 true
+cljs-sorted-core-test-test-update-vals true
+cljs-sorted-core-test-test-update-keys true
+cljs-sorted-seqs-test-test-empy-and-seq true
+cljs-sorted-seqs-test-test-reduce-on-coll-seqs true
+cljs-sorted-src-test-cljs-cljs-other-functions-test-test-update-vals true
+cljs-sorted-src-test-cljs-cljs-other-functions-test-test-update-keys true
+cljs-sorted-src-test-cljs-cljs-set-equiv-test-test-set-equality true
+
+Both matched release compilers produced the preceding 18 fixture results with --no-elide-asserts.
+Standalone B+ model, structure, snapshots, bulk, seek and comparator checks passed.
+
+SHA-256 of the compiled bundles
+1c7c9b591dc7305655543f033aa019851de0fda12542edc850245aad83be07a7  base.cjs
+9dfe7f4e72f8b4f5015fdde5fdb2b12ae15943ebe85ba470f3f786090680af15  candidate.cjs
+0786c7b98a15e20eaf3a414a01ec9db57bd282f975c53c7e51af033888353769  generated/base-control.mjs
+e888d46c6bed90f8a2e174c117bdf65bbe78de59beb1930a957640c92caeffad  generated/base-maps.mjs
+fbfd32ba1f7216c7496c7fd10aac9c27b61d0dd4bcbc6a14f6860e6b4cc88ce8  generated/candidate-control.mjs
+d1c69c5853863bfedf7139ec8acdb9b1129cbc95077a791a88b3ad41af2113ff  generated/candidate-maps.mjs

@@ -1221,7 +1221,8 @@ fn conditional_effects_name_every_unit_that_can_use_them() {
     // `PersistentArrayMapValue.dissocBatch` (light-cljs-1267).
     // SymbolCell.printKey when a namespace map may contain symbol keys.
     // installMethods.extended for Object, variadic and live declarations.
-    assert_eq!(checked, 672);
+    // buildSortedMap.empty preserves paged storage through empty.
+    assert_eq!(checked, 673);
 }
 
 /// The decorations of a type the runtime owns for a library, `light.lazy`'s
@@ -1414,6 +1415,7 @@ const KIND_HOOKS: &[(&str, Kind)] = &[
     ("treeMapEntries", Kind::Units(&["TreeMapCell"])),
     ("treeEntryAt", Kind::Units(&["TreeMapCell"])),
     ("treeKvReduce", Kind::Units(&["TreeMapCell"])),
+    ("emptyPageMap", Kind::Units(&["buildSortedMap"])),
     // A sorted set's members, seq, comparator, count and lookup, of its tree
     // map (light-cljs-1038).
     ("treeSetMembers", Kind::Units(&["TreeSetCell"])),

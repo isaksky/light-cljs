@@ -417,10 +417,13 @@
   //@unit TreeMapCell
   // A sorted map, upstream's PersistentTreeMap, with `treeMapConstructor`'s
   // prototype, kind 30 (light-cljs-1035): its own keyed fields are its
-  // comparator `comp`, its red-black `tree`, null when empty, and its count
-  // `cnt`. Its nodes are map entries (`TreeNodeCell`); a public
-  // constructor's map holds the tree and count it was given, as upstream's.
-  function TreeMapCell(comp, tree, cnt) { this.comp$LKEY = comp; this.tree$LKEY = tree; this.cnt$LKEY = cnt; /*@brand*/ }
+  // comparator and count. Built-ins carry a page store and project their
+  // public red-black tree on demand. Public constructors retain the supplied root.
+  function TreeMapCell(comp, tree, cnt, store) {
+    this.comp$LKEY = comp; this.tree$LKEY = tree; this.cnt$LKEY = cnt;
+    if (store) this.pageStore$LKEY = store;
+    /*@brand*/
+  }
   //@unit TreeNodeCell
   // A node of a sorted map's tree, upstream's BlackNode and RedNode: a map
   // entry, of `EntryCell`'s own keyed fields on `MapEntryType`'s prototype
@@ -878,7 +881,7 @@
     const Cell = mapTypes[mapKinds.get(value)].prototype.cljs$lang$cell$$LKEY, kind = value.cljs$lang$kind$$LKEY;
     return kind === 28 ? new Cell(value.cnt$LKEY, value.arr$LKEY)
       : kind === 29 ? new Cell(value.cnt$LKEY, value.root$LKEY, value.nil$LKEY, value.lit$LKEY)
-      : new Cell(value.comp$LKEY, value.tree$LKEY, value.cnt$LKEY);
+      : new Cell(value.comp$LKEY, value.tree$LKEY, value.cnt$LKEY, value.pageStore$LKEY);
   };
   //@unit setQueueCopy effect: makeSet, queueFromArray, treeSetConstructor when: copyCollection
   //@ requires: kindHooks, queues, setCellOf, treeSetOf
@@ -3463,9 +3466,7 @@
     // A sorted map walks its tree (light-cljs-1035), another map its keys
     // and values, flat (`mapPairs`).
     if (isTreeMap(collection)) {
-      const tree = collection.tree$LKEY;
-      if (tree == null) return init;
-      const result = kindHooks.treeKvReduce(tree, rf, init);
+      const result = kindHooks.treeKvReduce(collection, rf, init);
       return isReduced(result) ? reducedValue(result) : result;
     }
     const pairs = mapPairs(collection);
@@ -3952,20 +3953,20 @@
   //@unit TreeMapCell.entries effect: TreeMapCell when: makeMap requires: kindHooks, treeOfEntries
   kindHooks.treeOfEntries = treeOfEntries;
   //@unit TreeMapCell.traversal effect: TreeMapCell when: mapTraversal, mapPairs requires: ArrayMapEntry,
-  //@ kindHooks, treePairs
+  //@ bMapRoot, kindHooks, treePairs
   // Its keys and values in order, flat (`mapPairs`) or as fresh entries
   // (`mapTraversal`), which a caller may change.
-  kindHooks.treeMapPairs = map => treePairs(map.tree$LKEY, []);
+  kindHooks.treeMapPairs = map => treePairs(bMapRoot(map), []);
   kindHooks.treeMapEntries = map => {
-    const pairs = treePairs(map.tree$LKEY, []), entries = [];
+    const pairs = treePairs(bMapRoot(map), []), entries = [];
     for (let i = 0; i < pairs.length; i += 2) entries.push(new ArrayMapEntry(pairs[i], pairs[i + 1]));
     return entries;
   };
   //@unit TreeMapCell.find effect: TreeMapCell when: find requires: kindHooks, treeEntryAt
   kindHooks.treeEntryAt = treeEntryAt;
   //@unit TreeMapCell.kvReduce effect: TreeMapCell when: reduceKvPath requires: kindHooks,
-  //@ treeKvReduce
-  kindHooks.treeKvReduce = treeKvReduce;
+  //@ treeMapReduce
+  kindHooks.treeKvReduce = treeMapReduce;
   //@unit PersistentArrayMapValue.kind effect: PersistentArrayMapValue requires: mapTypes,
   //@ PersistentArrayMapValue
   mapTypes["array-map"] = PersistentArrayMapValue;
@@ -7159,10 +7160,17 @@
     const cnt = self.cnt$LKEY;
     return cnt;
   }
-  //@unit treeMapLookup requires: treeEntryAt, treeVal
+  //@unit treeMapLookup requires: bSetBound, treeEntryAt, treeVal
   // `get` of a sorted map: the value of the node that holds the key
   // (`treeEntryAt`), as upstream's.
   function treeMapLookup(self, key, notFound) {
+    let page = self.pageStore$LKEY?.page;
+    while (page) {
+      const found = bSetBound(page.keys, key, self.comp$LKEY), i = found >= 0 ? found : ~found;
+      if (page.leaf) return found >= 0 ? page.payload[i] : notFound;
+      if (i === page.keys.length) return notFound;
+      page = page.payload[i];
+    }
     const node = treeEntryAt(self, key);
     return node === null ? notFound : node.red$LKEY !== undefined ? node.tail$LKEY[1] : treeVal(node);
   }
@@ -7804,12 +7812,10 @@
     return mapKvReduce(mapPairs(self), rf, init);
   });
   //@unit treeMapConstructor.kvReduceSlot effect: treeMapConstructor when: reduceKv, reduceKvOf
-  //@ requires: builtinSlot, isReduced, reducedValue, treeKvReduce, treeMapConstructor
+  //@ requires: builtinSlot, isReduced, reducedValue, treeMapReduce, treeMapConstructor
   // A sorted map walks its tree, as `reduceKv` (light-cljs-1035).
   treeMapConstructor.prototype.cljs$core$IKVReduce$_kv_reduce$arity$3$LKEY = builtinSlot(function (self, rf, init) {
-    const tree = self.tree$LKEY;
-    if (tree == null) return init;
-    const result = treeKvReduce(tree, rf, init);
+    const result = treeMapReduce(self, rf, init);
     return isReduced(result) ? reducedValue(result) : result;
   });
   // A hash or array set's and a queue's `-count`, `-seq` and `-conj`, and a
@@ -10943,6 +10949,7 @@
     if (value == null) return null;
     if (recordTypeOf(value) !== undefined || isEntryCell(value)) return null;
     if (holdsVector(value)) return makeVector(null, new VectorCell(preservedMeta(value), 0, 5, [], [], null));
+    if (isTreeMap(value) && value.pageStore$LKEY) return preserveMeta(value, kindHooks.emptyPageMap(value));
     if (maps.has(value)) return preserveMeta(value, makeMap(mapTypes[mapKinds.get(value)], isArrayMap(value) || isTreeMap(value) || Array.isArray(maps.get(value)) ? [] : {root: null, nil: null, length: 0}, mapKinds.get(value), comparatorOf(value)));
     // Empty sorted sets keep their comparator.
     const tree = treeSetOf(value);
@@ -11694,30 +11701,32 @@
       ? new TreeNodeCell(app.tail$LKEY, new TreeNodeCell(left.tail$LKEY, left.left$LKEY, app.left$LKEY, false), new TreeNodeCell(right.tail$LKEY, app.right$LKEY, right.right$LKEY, false), true)
       : treeBalanceLeftDel(left.tail$LKEY, left.left$LKEY, new TreeNodeCell(right.tail$LKEY, app, right.right$LKEY, false));
   }
-  //@unit treeMapAssoc requires: ownTree, preserveMeta, treeBlacken, TreeMapCell, treePut
+  //@unit treeMapAssoc requires: bMapUpdate, ownTree, preserveMeta, treeBlacken, TreeMapCell, treePut
   // `assoc` of a sorted map, upstream's: the map itself where it holds the
   // key with an equal value, else a map of the new tree, one more in its
   // count (a public constructor's too) where the key is new.
   function treeMapAssoc(self, key, item) {
+    if (self.pageStore$LKEY) return bMapUpdate(self, key, item, false);
     const cnt = self.cnt$LKEY;
     const tree = ownTree(self), comp = self.comp$LKEY, state = {added: false}, result = treePut(comp, tree, key, item, state);
     if (result === tree) return self;
     return preserveMeta(self, state.added ? new TreeMapCell(comp, treeBlacken(result), cnt + 1) : new TreeMapCell(comp, result, cnt));
   }
-  //@unit treeMapDissoc requires: ownTree, preserveMeta, treeBlacken, TreeMapCell, treeRemove
+  //@unit treeMapDissoc requires: bMapUpdate, ownTree, preserveMeta, treeBlacken, TreeMapCell, treeRemove
   // `dissoc` of a sorted map, upstream's: the map itself without the key.
   function treeMapDissoc(self, key) {
+    if (self.pageStore$LKEY) return bMapUpdate(self, key, null, true);
     const cnt = self.cnt$LKEY;
     const found = [null], comp = self.comp$LKEY, result = treeRemove(comp, ownTree(self), key, found);
     if (found[0] === null) return self;
     return preserveMeta(self, result === null ? new TreeMapCell(comp, null, 0) : new TreeMapCell(comp, treeBlacken(result), cnt - 1));
   }
-  //@unit treeEntryAt requires: compareKeys, treeKey, treeLeft, treeRight
+  //@unit treeEntryAt requires: bMapRoot, compareKeys, treeKey, treeLeft, treeRight
   // The node of a sorted map that holds `key`, or null, upstream's
   // `entry-at`: a walk of its tree that calls the comparator once a level.
   function treeEntryAt(map, key) {
     const comp = map.comp$LKEY;
-    let node = map.tree$LKEY;
+    let node = bMapRoot(map);
     if (node != null && node.red$LKEY === undefined) {
       while (node != null) {
         const order = comp === compareKeys ? compareKeys(key, treeKey(node)) : comp.call(null, key, treeKey(node));
@@ -11744,6 +11753,11 @@
     const right = treeRight(node);
     return right != null ? treeKvReduce(right, f, init) : init;
   }
+  //@unit treeMapReduce requires: bMapReduce, treeKvReduce
+  function treeMapReduce(map, f, init) {
+    if (map.pageStore$LKEY) return bMapReduce(map.pageStore$LKEY.page, f, init);
+    return map.tree$LKEY == null ? init : treeKvReduce(map.tree$LKEY, f, init);
+  }
   //@unit treeMapConstructor requires: metaFields, TreeMapCell
   // The public constructor: a sorted map of the comparator, tree and count
   // it is given, as they are (light-cljs-1035), which its operations read
@@ -11758,7 +11772,7 @@
   function treeSetConstructor(metadata, treeMap, cachedHash) {
     return metaFields(new TreeSetCell(treeMap), metadata, cachedHash);
   }
-  //@unit TreeSetCell.members effect: TreeSetCell when: sets requires: ArrayMapEntry, bSetWalk,
+  //@unit TreeSetCell.members effect: TreeSetCell when: sets requires: bMapRoot, ArrayMapEntry, bSetWalk,
   //@ isTreeMap, kindHooks, mapTraversal, treeKey, treeLeft, treeRight
   // Materialize only for operations that consume all entries. Read keys
   // alone even on foreign public tree nodes whose values may be getters.
@@ -11767,7 +11781,7 @@
     if (root) bSetWalk(root, put);
     else if (isTreeMap(map)) {
       const walk = node => { if (node != null) { walk(treeLeft(node)); put(treeKey(node)); walk(treeRight(node)); } };
-      walk(map.tree$LKEY);
+      walk(bMapRoot(map));
     } else if (map != null) for (const entry of mapTraversal(map)) put(entry.key);
     return Object.freeze(members);
   };
@@ -11833,7 +11847,7 @@
   }
   //@unit TreeSetCell.lookup effect: TreeSetCell when: lookup requires: kindHooks, treeSetMember
   kindHooks.treeSetLookup = treeSetMember;
-  //@unit treeMapSeqConstructor requires: conj, constructorSlots, count, emptyList, first, ListCell,
+  //@unit treeMapSeqConstructor requires: bMapRoot, conj, constructorSlots, count, emptyList, first, ListCell,
   //@ listConjSlot, metaSlot, next, ownMeta, protocolHooks, slotFirst, treeLeft, TreeMapStackCell,
   //@ treeRight, truth
   // The public constructor; and the seqs a sorted map builds (light-cljs-1035),
@@ -11872,7 +11886,7 @@
   // seq of `stack` of an unknown count (`sortedSeqFrom`).
   function treeMapSeq(map, ascending) {
     const cnt = map.cnt$LKEY;
-    return cnt > 0 ? new TreeMapStackCell(treeMapPush(map.tree$LKEY, null, ascending), ascending, cnt) : null;
+    return cnt > 0 ? new TreeMapStackCell(treeMapPush(bMapRoot(map), null, ascending), ascending, cnt) : null;
   }
   const treeStackSeq = (stack, ascending) => new TreeMapStackCell(stack, ascending, -1);
   // The seq past a sorted map seq's first node, or null, upstream's `-next`:
@@ -11945,20 +11959,113 @@
       putEntry(entries, key, value, array ? "array-map" : undefined);
     }
   }
-  //@unit buildSortedMap requires: treeBlacken, TreeMapCell, treePut
-  // A sorted map of `pairs`, each `assoc`ed in turn, as upstream's
-  // `sorted-map` builds it.
-  function buildSortedMap(comparator, pairs) {
-    let tree = null, cnt = 0;
-    for (let i = 0; i < pairs.length; i += 2) {
-      const state = {added: false};
-      tree = treePut(comparator, tree, pairs[i], i + 1 < pairs.length ? pairs[i + 1] : null, state);
-      if (state.added) { tree = treeBlacken(tree); cnt++; }
+  //@unit bMapPage
+  // Branch keys are the upper bounds of their children. A leaf's payload
+  // holds values at the same indices as its keys.
+  function bMapPage(keys, payload, leaf) { return {keys, payload, leaf}; }
+  const bMapHigh = page => page.keys[page.keys.length - 1];
+  const bMapSlice = (page, lo, hi) => bMapPage(page.keys.slice(lo, hi), page.payload.slice(lo, hi), page.leaf);
+  const bMapBranch = children => bMapPage(children.map(bMapHigh), children, false);
+  //@unit bMapStore
+  // Metadata copies share the lazy public node view as well as the pages.
+  function bMapStore(page) { return {page, view: undefined}; }
+  //@unit bMapRoot requires: treeOfPairs
+  // Public tree, find and seq expose the same nodes within a version.
+  function bMapRoot(map) {
+    const store = map.pageStore$LKEY;
+    if (!store) return map.tree$LKEY;
+    if (store.view === undefined) {
+      const pairs = [];
+      const walk = node => {
+        if (!node.leaf) { for (const child of node.payload) walk(child); }
+        else for (let i = 0; i < node.keys.length; i++) pairs.push(node.keys[i], node.payload[i]);
+      };
+      walk(store.page);
+      store.view = treeOfPairs(pairs);
     }
-    return new TreeMapCell(comparator, tree, cnt);
+    return store.view;
   }
-  //@unit sortedMap requires: buildSortedMap, compareKeys, TreeMapCell
-  function sortedMap() { return arguments.length === 0 ? new TreeMapCell(compareKeys, null, 0) : buildSortedMap(compareKeys, arguments); }
+  //@unit bMapUpdate requires: bMapBranch, bMapPage, bMapSlice, bMapStore, bSetBound,
+  //@ equalPair, preserveMeta, TreeMapCell
+  function bMapUpdate(map, key, value, remove) {
+    const comp = map.comp$LKEY;
+    let delta = 0;
+    const edit = page => {
+      const keys = page.keys, payload = page.payload, bound = bSetBound(keys, key, comp);
+      let i = bound >= 0 ? bound : ~bound;
+      if (page.leaf) {
+        if (bound < 0 && remove) return page;
+        if (bound >= 0 && !remove) {
+          if (equalPair(value, payload[i])) return page;
+          const values = payload.slice();
+          values[i] = value;
+          return bMapPage(keys, values, true);
+        }
+        const copy = keys.slice(), values = payload.slice();
+        if (remove) { copy.splice(i, 1); values.splice(i, 1); delta = -1; }
+        else { copy.splice(i, 0, key); values.splice(i, 0, value); delta = 1; }
+        return bMapPage(copy, values, true);
+      }
+      if (i === keys.length) { if (remove) return page; i--; }
+      const child = edit(payload[i]);
+      if (child === payload[i]) return page;
+      const children = payload.slice();
+      children[i] = child;
+      if (child.keys.length > 32) children.splice(i, 1, bMapSlice(child, 0, 16), bMapSlice(child, 16));
+      else if (child.keys.length < 16) {
+        const j = Math.max(0, i - 1), left = children[j], right = children[j + 1];
+        const both = bMapPage(left.keys.concat(right.keys), left.payload.concat(right.payload), child.leaf);
+        if (both.keys.length <= 32) children.splice(j, 2, both);
+        else {
+          const mid = both.keys.length >>> 1;
+          children.splice(j, 2, bMapSlice(both, 0, mid), bMapSlice(both, mid));
+        }
+      }
+      return bMapBranch(children);
+    };
+    const before = map.pageStore$LKEY.page;
+    let page = edit(before);
+    if (page === before) return map;
+    if (page.keys.length > 32) page = bMapBranch([bMapSlice(page, 0, 16), bMapSlice(page, 16)]);
+    if (!page.leaf && page.keys.length === 1) page = page.payload[0];
+    return preserveMeta(map, new TreeMapCell(comp, null, map.cnt$LKEY + delta, bMapStore(page)));
+  }
+  //@unit bMapReduce requires: isReduced
+  function bMapReduce(page, f, acc) {
+    for (let i = 0; i < page.keys.length; i++) {
+      acc = page.leaf ? f.call(null, acc, page.keys[i], page.payload[i]) : bMapReduce(page.payload[i], f, acc);
+      if (isReduced(acc)) break;
+    }
+    return acc;
+  }
+  //@unit bMapEmpty requires: bMapPage, bMapStore
+  const bMapEmpty = bMapStore(bMapPage([], [], true));
+  //@unit buildSortedMap requires: bMapBranch, bMapEmpty, bMapPage, bMapStore, equalPair, TreeMapCell
+  function buildSortedMap(comparator, pairs) {
+    if (!pairs.length) return new TreeMapCell(comparator, null, 0, bMapEmpty);
+    const order = [], keys = [], values = [];
+    for (let i = 0; i < pairs.length; i += 2) order.push(i);
+    order.sort((a, b) => comparator(pairs[a], pairs[b]));
+    for (const i of order) {
+      const key = pairs[i], value = i + 1 < pairs.length ? pairs[i + 1] : null;
+      const last = keys.length - 1;
+      if (last >= 0 && comparator(key, keys[last]) === 0) {
+        if (!equalPair(value, values[last])) values[last] = value;
+      } else { keys.push(key); values.push(value); }
+    }
+    const group = (n, make) => {
+      const groups = Math.max(1, Math.ceil(n / 32)), pages = [];
+      for (let i = 0; i < groups; i++) pages.push(make(Math.floor(n * i / groups), Math.floor(n * (i + 1) / groups)));
+      return pages;
+    };
+    let pages = group(keys.length, (lo, hi) => bMapPage(keys.slice(lo, hi), values.slice(lo, hi), true));
+    while (pages.length > 1) pages = group(pages.length, (lo, hi) => bMapBranch(pages.slice(lo, hi)));
+    return new TreeMapCell(comparator, null, keys.length, bMapStore(pages[0]));
+  }
+  //@unit buildSortedMap.empty effect: buildSortedMap when: empty requires: bMapEmpty, kindHooks, TreeMapCell
+  kindHooks.emptyPageMap = map => new TreeMapCell(map.comp$LKEY, null, 0, bMapEmpty);
+  //@unit sortedMap requires: buildSortedMap, compareKeys
+  function sortedMap() { return buildSortedMap(compareKeys, arguments); }
   //@unit sortedMapBy requires: buildSortedMap, fnComparator
   function sortedMapBy(comparator, ...pairs) {
     return buildSortedMap(fnComparator(comparator), pairs);
@@ -12190,7 +12297,7 @@
   function sortedSetBy(comparator, ...items) {
     return buildSortedSet(fnComparator(comparator), items);
   }
-  //@unit sortedSeqFrom requires: comparatorOf, identity, isTreeMap, kindHooks, mapSeq, sets,
+  //@unit sortedSeqFrom requires: bMapRoot, comparatorOf, identity, isTreeMap, kindHooks, mapSeq, sets,
   //@ sortedPosition, treeKey, treeLeft, treeRight, treeSetOf, treeStackPush, treeStackSeq, truth
   function sortedSeqFrom(value, key, ascending) {
     // A sorted map's, upstream's: the stack of the path to `key`, of the
@@ -12199,7 +12306,7 @@
       if (!(value.cnt$LKEY > 0)) return null;
       const comp = value.comp$LKEY, forward = truth(ascending);
       let stack = null;
-      for (let node = value.tree$LKEY; node != null;) {
+      for (let node = bMapRoot(value); node != null;) {
         const order = comp.call(null, key, treeKey(node));
         if (order === 0) return treeStackSeq(treeStackPush(stack, node), ascending);
         if (forward ? order < 0 : order > 0) { stack = treeStackPush(stack, node); node = forward ? treeLeft(node) : treeRight(node); }
@@ -18109,10 +18216,10 @@
   seqIndexes(IntegerRangeValue);
   IntegerRangeValue.prototype[Symbol.iterator] = seqMethods[Symbol.iterator];
   //@unit treeMapConstructor.fields effect: treeMapConstructor when: member_tree, member_cnt,
-  //@ member___hash, member_comp requires: comparatorOf, publicFields, treeMapConstructor
+  //@ member___hash, member_comp requires: bMapRoot, comparatorOf, publicFields, treeMapConstructor
   // Its own fields (light-cljs-1035): the tree a public constructor gave it
   // is the one it gives back.
-  publicFields(treeMapConstructor, ["tree", "cnt", "__hash"], (value, field) => field === "tree" ? value.tree$LKEY : value.cnt$LKEY);
+  publicFields(treeMapConstructor, ["tree", "cnt", "__hash"], (value, field) => field === "tree" ? bMapRoot(value) : value.cnt$LKEY);
   Object.defineProperty(treeMapConstructor.prototype, "comp", {get() { return comparatorOf(this); }});
   //@unit treeMapConstructor.metaField effect: treeMapConstructor when: member_meta, resetMeta
   //@ requires: meta, publicFields, treeMapConstructor
