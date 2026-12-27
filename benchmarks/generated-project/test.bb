@@ -610,6 +610,38 @@
       (is (empty? (filter #(= :removable (:expect %)) survivors)) (str path))
       (is (= (markers-with manifest loaded-expectations) survivors) (str path)))))
 
+(deftest profiled-release-determinism
+  (when-let [binary (:light options)]
+    (with-project
+      (assoc gen/defaults :seed 42 :lines 5000 :profile (prof/resolve-profile {:preset "proto-maxxer"}))
+      (fn [dir _]
+        (let [config (fs/file dir "light-cljs.edn")
+              main (fs/file dir "src/workload/main.cljs")
+              output (fs/path dir "out/light/workload.main.js")
+              release! (fn [level & flags]
+                         (fs/delete-if-exists output)
+                         (let [{:keys [err]} (apply command dir binary "release" "bench" "--optimize" level flags)
+                               digest (java.security.MessageDigest/getInstance "SHA-256")]
+                           (when (some #{"--stats"} flags)
+                             (is (pos? (get (compare/parse-stats err) "cache.hits" 0)) "cache hit after prepare"))
+                           (format "%064x" (BigInteger. 1 (.digest digest (fs/read-all-bytes output))))))]
+          (is (some #(str/includes? (slurp (str %)) "(reify ") (fs/glob dir "src/**/*.cljs")))
+          (spit config (pr-str (update-in (edn/read-string (slurp config))
+                                          [:builds :bench :build-options] dissoc :cache-level)))
+          ;; Keep an observable assertion in the entry point so elision changes the bytes.
+          (spit main (str/replace-first (slurp main) "(defn main [& args]"
+                                        "(defn main [& args] (assert (seq args))"))
+          (println "light proto-maxxer advanced jobs and cache parity")
+          (let [clean (release! "advanced" "--no-cache" "--jobs" "1" "--elide-asserts")]
+            (is (= clean (release! "advanced" "--no-cache" "--jobs" "8" "--elide-asserts")))
+            (is (not= clean (release! "prepare" "--elide-asserts")))
+            (is (= clean (release! "advanced" "--elide-asserts" "--stats")) "prepare -> advanced")
+            (is (= clean (release! "advanced" "--elide-asserts")) "warm advanced")
+            (let [kept (release! "advanced" "--no-elide-asserts")]
+              (is (not= clean kept))
+              (is (= kept (release! "advanced" "--no-cache" "--no-elide-asserts")))
+              (is (= clean (release! "advanced" "--elide-asserts")) "restore elision"))))))))
+
 (deftest compiler-comparisons
   (when (or (:light options) (:shadow options))
     (doseq [opts [fixture-options (assoc gen/defaults :seed -7 :lines 1000)]]
@@ -901,6 +933,13 @@
       (is (= [[42 1] [0 1]] (:inputs ws)))
       (is (some #(= :syntax-error (:tier %)) (:steps ws)))
       (is (some #(= :error-recovery (:tier %)) (:steps ws)))
+      (let [[broken recovered] (drop-while #(not= :macro-syntax-error (:tier %)) (:steps ws))
+            path (get-in broken [:edits 0 :path])]
+        (is (:expect-error broken))
+        (is (str/ends-with? (str path) ".cljc"))
+        (is (= :macro-error-recovery (:tier recovered)))
+        (is (= path (get-in recovered [:edits 0 :path])))
+        (is (:checksum-changed? recovered)))
       (is (some #(= :macro-salt (:tier %)) (:steps ws)))
       (is (some #(= :multi-file-burst (:tier %)) (:steps ws)))
       (is (some #(= :revert (:tier %)) (:steps ws)))

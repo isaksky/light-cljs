@@ -1915,8 +1915,12 @@ object number string run main tag" #"\s+"))))
                                (map #(vector (symbol (str "workload." %)) :as (symbol %)) gs)))))
     (when hooks?
       (emit! b '(defonce reload-seq (atom 0)))
-      (emit! b (L 'defn (raw "^:dev/before-load") 'before-reload '[] '(swap! reload-seq inc)))
-      (emit! b (L 'defn (raw "^:dev/after-load") 'after-reload '[] '(swap! reload-seq inc))))
+      (emit! b (L 'defn (raw "^:dev/before-load") 'before-reload '[]
+                  '(when-not (even? (deref reload-seq)) (throw (js/Error. "Unexpected before-load")))
+                  '(swap! reload-seq inc)))
+      (emit! b (L 'defn (raw "^:dev/after-load") 'after-reload '[]
+                  '(when-not (odd? (deref reload-seq)) (throw (js/Error. "Unexpected after-load")))
+                  '(swap! reload-seq inc))))
     (emit! b (L 'defn 'run '[input iterations]
                 (L 'loop '[i 0 v input]
                    (L 'if '(< i iterations)

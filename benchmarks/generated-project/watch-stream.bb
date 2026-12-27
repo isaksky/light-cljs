@@ -469,25 +469,29 @@
                       (seq (:protocols sites)) (conj :protocol-value)
                       (seq live-const-idxs) (conj :const-table-value)
                       (some? (:pipelines model)) (conj :pipeline-value))
-          error-slots (if (and watch-errors? (>= watch-steps 6))
+          macro-slot (when (and profile watch-errors? (seq (:macros sites)) (>= watch-steps 2))
+                       (min (- watch-steps 2) (+ 4 (max 5 (quot watch-steps 3)))))
+          error-slots (cond
+                        macro-slot (cond-> #{macro-slot} (>= macro-slot 2) (conj (min 4 (- macro-slot 2))))
+                        (and watch-errors? (>= watch-steps 6))
                         (set (take 2 (range 4 (dec watch-steps) (max 5 (quot watch-steps 3)))))
-                        #{})
+                        :else #{})
           steps
           (loop [i 0 tier-idx 0 prev-exp init-exp pending-recovery nil acc []]
             (if (>= i watch-steps)
               acc
               (cond
                 pending-recovery
-                ;; Recover from syntax error AND mutate a kernel so we verify new output, not stale!
-                (let [{:keys [path broken-tail]} pending-recovery
+                ;; Rewrite a broken macro with a new salt, or repair CLJS and mutate a kernel.
+                (let [{:keys [path broken-tail macro-idx]} pending-recovery
                       src (get-in @st [:files path])
                       clean-src (subs src 0 (- (count src) (count broken-tail)))
                       _ (swap! st assoc-in [:files path] clean-src)
-                      ;; Also apply a fresh leaf-value mutation on a leaf kernel!
-                      mut (mutate-kernel! (pick rng leaf-ks) i)
-                      edits (into [{:op :replace :path path :find broken-tail :replace ""}] (:edits mut))
+                      mut (if macro-idx (mutate-macro-salt! macro-idx) (mutate-kernel! (pick rng leaf-ks) i))
+                      edits (if macro-idx (:edits mut)
+                              (into [{:op :replace :path path :find broken-tail :replace ""}] (:edits mut)))
                       new-exp (:expected mut)
-                      step-rec {:step i :tier :error-recovery :expect-error false
+                      step-rec {:step i :tier (if macro-idx :macro-error-recovery :error-recovery) :expect-error false
                                 :checksum-changed? (not= new-exp prev-exp)
                                 :desc (str "Fix syntax error in " path " + " (:desc mut))
                                 :edits edits :expected new-exp}]
@@ -495,17 +499,18 @@
                   (recur (inc i) tier-idx new-exp nil (conj acc step-rec)))
 
                 (contains? error-slots i)
-                (let [k (nth (:kernels @st) (pick rng leaf-ks))
-                      path (:path k)
+                (let [macro-idx (when (= i macro-slot) (or (first live-macro-idxs) 0))
+                      path (if macro-idx (get-in @st [:macros macro-idx :path])
+                             (get-in @st [:kernels (pick rng leaf-ks) :path]))
                       broken-tail (str "\n(defn watch-broken-step-" i " [x\n")
                       _ (swap! st update-in [:files path] str broken-tail)
-                      step-rec {:step i :tier :syntax-error :expect-error true
+                      step-rec {:step i :tier (if macro-idx :macro-syntax-error :syntax-error) :expect-error true
                                 :checksum-changed? false
                                 :desc (str "Inject syntax error in " path)
                                 :edits [{:op :append :path path :append broken-tail}]
                                 :expected prev-exp}]
                   (swap! st update :history conj {:paths #{path} :undo nil})
-                  (recur (inc i) tier-idx prev-exp {:path path :broken-tail broken-tail} (conj acc step-rec)))
+                  (recur (inc i) tier-idx prev-exp {:path path :broken-tail broken-tail :macro-idx macro-idx} (conj acc step-rec)))
 
                 :else
                 (let [;; First pass cycles through every available tier; afterwards random weighted picks.

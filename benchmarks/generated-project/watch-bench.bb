@@ -216,12 +216,9 @@ function evalAll() {
     try { mainFn(String(inp), String(iters)); } finally { console.log = origLog; }
     results[inp + ',' + iters] = cap.join('\\n').trim();
   }
-  let reloadSeq = null;
-  const seqAtom = dev.roots['workload.main/reload-seq'];
-  if (seqAtom && dev.runtime?.core?.deref) {
-    try { reloadSeq = dev.runtime.core.deref(seqAtom); } catch {}
-  }
-  return { results, reloadSeq };
+  const readAtom = name => dev.roots[name] ? dev.runtime.core.deref(dev.roots[name]) : null;
+  return { results, reloadSeq: readAtom('workload.main/reload-seq'),
+           bootCount: readAtom('workload.boot/boot-count') };
 }
 
 emit({ type: 'init', ...evalAll() });
@@ -243,6 +240,7 @@ const conn = dev.connect(eventsUrl, {
         units: (msg.units || []).map(u => u.namespace),
         results: ev?.results || null,
         reloadSeq: ev?.reloadSeq ?? null,
+        bootCount: ev?.bootCount ?? null,
         error: evalErr,
       });
     } else if (msg.op === 'reload-page') {
@@ -294,6 +292,22 @@ rl.on('line', (line) => {
   (when (map? m)
     (into (sorted-map) (for [[k v] m] [(name k) (parse-long (str v))]))))
 
+(defn lifecycle-error [stream boot? expected-seq event]
+  (cond
+    (= "reload-page" (:type event)) "Unexpected reload-page instead of hot reload"
+    (:error event) (:error event)
+    (= "error" (:type event)) (:message event)
+    (and (:has-lifecycle-hooks? stream) (not= expected-seq (:reloadSeq event)))
+    (str "Expected reload-seq " expected-seq ", got " (pr-str (:reloadSeq event)))
+    (and boot? (not= 1 (:bootCount event)))
+    (str "Expected boot-count 1, got " (pr-str (:bootCount event)))))
+
+(defn eval-live! [client idx timeout-ms]
+  ((:send! client) {:cmd "eval" :id idx})
+  (:event (poll-until (:q client) timeout-ms
+                      #(or (#{"reload-page" "cmd-error" "load"} (:type %))
+                           (and (= "eval" (:type %)) (= idx (:id %)))))))
+
 (defn main [args]
   (let [opts (parse-args args)]
     (when (:help opts) (println usage) (System/exit 0))
@@ -305,6 +319,8 @@ rl.on('line', (line) => {
       (let [stream (edn/read-string (slurp stream-file))
             inputs (:inputs stream)
             init-exp (:initial-expected stream)
+            boot? (fs/exists? (fs/path dir "src/workload/boot.cljs"))
+            expected-seq (atom 0)
             all-steps (:steps stream)
             steps (if max-steps (vec (take max-steps all-steps)) all-steps)
             touched (distinct (mapcat #(map :path (:edits %)) steps))
@@ -356,6 +372,8 @@ rl.on('line', (line) => {
                                    (throw (ex-info "Live Node client failed to initialize"
                                                    (assoc ir :stderr (drain-queue! (:err-q c) 100)))))
                                got-init (parse-results-map (:results (:event ir)))
+                               _ (when-let [err (lifecycle-error stream boot? 0 (:event ir))]
+                                   (throw (ex-info err (:event ir))))
                                _ (when (not= got-init init-exp)
                                    (throw (ex-info "Initial live watch output mismatches oracle"
                                                    {:expected init-exp :got got-init})))
@@ -383,7 +401,10 @@ rl.on('line', (line) => {
             (doseq [[idx step] (map-indexed vector steps)]
               (when (pos? pacing-ms) (Thread/sleep pacing-ms))
               (drain-queue! wq 10)
-              (when client (drain-queue! (:q client) 5))
+              (when client
+                (doseq [event (drain-queue! (:q client) 5)]
+                  (when (= "reload-page" (:type event))
+                    (throw (ex-info "Unexpected reload-page between edits" {:step idx})))))
               (let [{:keys [tier expect-error edits expected burst-gap-ms desc]} step
                     distinct-paths (count (distinct (map :path edits)))
                     _ (apply-step-edits! dir edits burst-gap-ms)
@@ -395,13 +416,24 @@ rl.on('line', (line) => {
                         total-ms (when ev (/ (- (:ts-ns ev) t-write) 1e6))
                         ;; Drain trailing lines of multi-line diagnostic.
                         _ (drain-queue! wq 80)
-                        _ (when client (drain-queue! (:q client) 80))
+                        ;; An invalid edit must leave the last good program and hook state intact.
+                        snapshot (when client (eval-live! client idx timeout-ms))
+                        live-got (parse-results-map (:results snapshot))
+                        live-err (when client (lifecycle-error stream boot? @expected-seq snapshot))
+                        live-ok? (or (not client) (and (= "eval" (:type snapshot)) (nil? live-err)
+                                                       (= expected live-got)))
                         rss (process-rss-mb pid)
-                        ok? (and (= :error (:type ev)) (.isAlive ^Process (:proc wp)))
+                        ok? (and live-ok? (= :error (:type ev)) (.isAlive ^Process (:proc wp)))
                         rec {:step idx :tier tier :expect-error true :ok ok?
+                             :live-ok live-ok? :live-got live-got :expected expected :live-err live-err
+                             :reload-seq (:reloadSeq snapshot) :boot-count (:bootCount snapshot)
                              :total-ms total-ms :rss-mb rss :desc desc}]
                     (swap! step-results conj rec)
-                    (when-not ok? (swap! failures conj (assoc rec :reason "Expected syntax error diagnostic" :event ev)))
+                    (when-not ok?
+                      (swap! failures conj (assoc rec :event ev :reason
+                                                   (cond live-err live-err
+                                                         (not live-ok?) "Last good program unavailable after error"
+                                                         :else "Expected syntax error diagnostic from live watcher"))))
                     (printf "[%2d/%d] %-17s %s  total=%5.1fms  rss=%5.1fMB  (%s)\n"
                             (inc idx) (count steps) (name tier)
                             (if ok? "ERR-OK  " "ERR-FAIL") (or total-ms -1.0) (or rss 0.0) desc)
@@ -427,14 +459,14 @@ rl.on('line', (line) => {
                                            (if (pos? (:ns-count cur-ev))
                                              (let [hr (poll-until (:q client) timeout-ms #(#{"load" "reload-page" "error"} (:type %)))]
                                                (:event hr))
-                                             (do
-                                               ((:send! client) {:cmd "eval" :id idx})
-                                               (:event (poll-until (:q client) timeout-ms #(= "eval" (:type %))))))
+                                             (eval-live! client idx timeout-ms))
                                            cur-hot)
+                                    seq-no (if (= "load" (:type h-ev)) (swap! expected-seq + 2) @expected-seq)
+                                    h-ev (when h-ev (assoc h-ev :error (lifecycle-error stream boot? seq-no h-ev)))
                                     live-got (when (and h-ev (:results h-ev)) (parse-results-map (:results h-ev)))]
                                 ;; If this was a multi-file burst and first poll only saw subset of writes,
                                 ;; wait briefly for the coalesced/trailing recompile before declaring mismatch.
-                                (if (and (> distinct-paths 1) (< waits 3)
+                                (if (and (> distinct-paths 1) (< waits 3) (nil? (:error h-ev))
                                          (or (and client (not= live-got expected))
                                              (and (not client) (< (:ns-count cur-ev) distinct-paths))))
                                   (let [next-r (poll-until wq (+ (* 4 poll-ms) 400) #(= :recompiled (:type %)))]
@@ -447,11 +479,7 @@ rl.on('line', (line) => {
                             detect-ms (max 0.0 (- total-ms comp-ms))
                             hot-ms (when hot-ev (/ (- (:ts-ns hot-ev) t-write) 1e6))
                             live-got (when (and hot-ev (:results hot-ev)) (parse-results-map (:results hot-ev)))
-                            live-ok? (if client
-                                       (if (= "reload-page" (:type hot-ev))
-                                         true
-                                         (and (nil? (:error hot-ev)) (= live-got expected)))
-                                       true)
+                            live-ok? (or (not client) (and (nil? (:error hot-ev)) (= live-got expected)))
                             run-disk? (case verify-disk
                                         "every" true
                                         "sample" (or (zero? (mod idx 4)) (= idx (dec (count steps))))
@@ -466,7 +494,7 @@ rl.on('line', (line) => {
                                  :live-ok live-ok? :disk-ok disk-ok?
                                  :expected expected :live-got live-got :disk-got (:results disk-res)
                                  :live-err (:error hot-ev) :disk-err (:err disk-res)
-                                 :reload-seq (:reloadSeq hot-ev)
+                                 :reload-seq (:reloadSeq hot-ev) :boot-count (:bootCount hot-ev)
                                  :recompiled (:names ev) :desc desc}]
                         (swap! step-results conj rec)
                         (when-not ok? (swap! failures conj rec))
