@@ -8,47 +8,30 @@ pub fn page_size() -> i64 needs { bbp.host.sys.BbpHostSys } {
 }
 
 pub fn is_arm64() -> bool {
-    std.os.target() is .MacOs
+    std.os.host_cpu() is .Aarch64
 }
 
 pub fn alloc_chunk(size: i64) -> u64 needs { bbp.host.sys.BbpHostSys } {
-    if !(std.os.target() is .MacOs) || size <= 0 {
-        return 0
-    }
-    let prot = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE | bbp.host.sys.PROT_EXEC
-    let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag() | bbp.host.sys.MAP_JIT
-    let p = bbp.host.sys.BbpHostSys.mmap(0, size.to_u64(), prot, flags, -1, 0)
-    if p == 0 || p == bbp.host.sys.MAP_FAILED {
+    if size <= 0 {
         0
     } else {
-        p
+        bbp.host.sys.BbpHostSys.jit_alloc(size.to_u64())
     }
 }
 
-pub fn write_chunk(chunk: u64, offset: i64, bytes: [u8]) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    if !(std.os.target() is .MacOs) || chunk == 0 || offset < 0 || bytes.is_empty() {
-        return false
-    }
-    let dst_addr = chunk + offset.to_u64()
-    let dst: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw<u8>(dst_addr)
-    bbp.host.sys.BbpHostSys.jit_write_protect(0)
-    for i in 0..bytes.len() {
-        dst.write_at(i, bytes[i])
-    }
-    bbp.host.sys.BbpHostSys.jit_write_protect(1)
-    bbp.host.sys.BbpHostSys.icache_invalidate(dst_addr, bytes.len())
-    true
+pub fn write_chunk(chunk: u64, offset: i64, bytes: [u8]) -> bool needs { bbp.host.sys.BbpHostSys } {
+    chunk != 0 && offset >= 0 && !bytes.is_empty() && bbp.host.sys.BbpHostSys.jit_write(chunk, offset, bytes) != 0
 }
 
 /// Publish a W^X page: mmap RW, copy bytes, mprotect RX, icache invalidate.
-pub fn publish(bytes: [u8], ps: i64) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn publish(bytes: [u8], cap: i64) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let sz = bytes.len().to_i64()
-    if sz <= 0 || ps <= 0 || sz > ps {
+    if sz <= 0 || cap <= 0 || sz > cap {
         return 0
     }
     let prot_rw = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_WRITE
     let flags = bbp.host.sys.MAP_PRIVATE | bbp.host.sys.map_anon_flag()
-    let page = bbp.host.sys.BbpHostSys.mmap(0, ps.to_u64(), prot_rw, flags, -1, 0)
+    let page = bbp.host.sys.BbpHostSys.mmap(0, cap.to_u64(), prot_rw, flags, -1, 0)
     if page == 0 || page == bbp.host.sys.MAP_FAILED {
         return 0
     }
@@ -57,13 +40,11 @@ pub fn publish(bytes: [u8], ps: i64) -> u64 needs { bbp.host.sys.BbpHostSys, std
         dst.write_at(i, bytes[i])
     }
     let prot_rx = bbp.host.sys.PROT_READ | bbp.host.sys.PROT_EXEC
-    if bbp.host.sys.BbpHostSys.mprotect(page, ps.to_u64(), prot_rx) != 0 {
-        let _ = bbp.host.sys.BbpHostSys.munmap(page, ps.to_u64())
+    if bbp.host.sys.BbpHostSys.mprotect(page, cap.to_u64(), prot_rx) != 0 {
+        let _ = bbp.host.sys.BbpHostSys.munmap(page, cap.to_u64())
         return 0
     }
-    if std.os.target() is .MacOs {
-        bbp.host.sys.BbpHostSys.icache_invalidate(page, bytes.len())
-    }
+    bbp.host.sys.BbpHostSys.icache_invalidate(page, bytes.len())
     page
 }
 
@@ -74,15 +55,7 @@ pub fn drop_page(addr: u64, size: i64) needs { bbp.host.sys.BbpHostSys } {
 }
 
 pub fn thread_stack_limit() -> u64 needs { bbp.host.sys.BbpHostSys } {
-    if std.os.target() is .MacOs {
-        let t = bbp.host.sys.BbpHostSys.pthread_self()
-        let top = bbp.host.sys.BbpHostSys.pthread_get_stackaddr_np(t)
-        let size = bbp.host.sys.BbpHostSys.pthread_get_stacksize_np(t)
-        let bottom = if top >= size { top - size } else { 0 }
-        bottom.saturating_add(STACK_HEADROOM)
-    } else {
-        0
-    }
+    bbp.host.sys.BbpHostSys.thread_stack_limit(STACK_HEADROOM)
 }
 
 @derive(Copy, Eq, Show)
@@ -142,11 +115,11 @@ pub fn SharedCodePool.publish_code(mut pool: SharedCodePool, bytes: [u8]) -> u64
             drop_page(chunk, want)
         }
     }
-    if len <= ps && pool.total_bytes + ps <= pool.budget {
-        let pg = publish(bytes, ps)
+    if pool.total_bytes + rounded <= pool.budget {
+        let pg = publish(bytes, rounded)
         if pg != 0 {
-            pool.chunks.push(SharedCodeChunk { addr: pg, used: len, size: ps, is_chunk: false })
-            pool.total_bytes += ps
+            pool.chunks.push(SharedCodeChunk { addr: pg, used: len, size: rounded, is_chunk: false })
+            pool.total_bytes += rounded
             return pg
         }
     }

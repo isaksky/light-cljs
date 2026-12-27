@@ -88,13 +88,47 @@ test "bbp host arena and jit" {
             assert oom == 0
             small.destroy()
 
+            assert bbp.host.jit.thread_stack_limit() > 0
+            assert bbp.host.jit.is_arm64() == (bbp.host.sys.BbpHostSys.is_arm64() != 0)
+            let ps = bbp.host.jit.page_size()
+            assert ps >= 4096
             if bbp.host.jit.is_arm64() {
                 let code: Vec<u8> = [0x00, 0x04, 0x01, 0x9b, 0xc0, 0x03, 0x5f, 0xd6] // madd x0,x0,x1,x1; ret
-                let chunk = bbp.host.jit.alloc_chunk(16384)
+                let chunk = bbp.host.jit.alloc_chunk(ps)
                 assert chunk != 0
                 assert bbp.host.jit.write_chunk(chunk, 0, code)
                 assert bbp.host.jit.call_ii_i(chunk, 6, 7) == 49
-                bbp.host.jit.drop_page(chunk, 16384)
+                bbp.host.jit.drop_page(chunk, ps)
+
+                let pg = bbp.host.jit.publish(code, ps)
+                assert pg != 0
+                assert bbp.host.jit.call_ii_i(pg, 11, 13) == 156
+                bbp.host.jit.drop_page(pg, ps)
+
+                let pool = bbp.host.jit.SharedCodePool.new()
+                let pa = pool.publish_code(code)
+                assert pa != 0
+                assert bbp.host.jit.call_ii_i(pa, 5, 9) == 54
+                pool.destroy()
+            } else {
+                // x86_64 SysV ABI: imul rdi, rsi; lea rax, [rdi + rsi]; ret
+                let code: Vec<u8> = [0x48, 0x0f, 0xaf, 0xfe, 0x48, 0x8d, 0x04, 0x37, 0xc3]
+                let chunk = bbp.host.jit.alloc_chunk(ps)
+                assert chunk != 0
+                assert bbp.host.jit.write_chunk(chunk, 0, code)
+                assert bbp.host.jit.call_ii_i(chunk, 6, 7) == 49
+                bbp.host.jit.drop_page(chunk, ps)
+
+                let pg = bbp.host.jit.publish(code, ps)
+                assert pg != 0
+                assert bbp.host.jit.call_ii_i(pg, 11, 13) == 156
+                bbp.host.jit.drop_page(pg, ps)
+
+                let pool = bbp.host.jit.SharedCodePool.new()
+                let pa = pool.publish_code(code)
+                assert pa != 0
+                assert bbp.host.jit.call_ii_i(pa, 5, 9) == 54
+                pool.destroy()
             }
         }
     }

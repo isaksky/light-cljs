@@ -1,9 +1,14 @@
 #!/usr/bin/env bb
-;; Generate Blood embedded runtime data modules from src/js_runtime.js and
-;; target/release/build/light-cljs-*/out/{js_runtime.js,js_dev_runtime.js,runtime-facts.tsv,terse_runtime.rs}.
-;; Run from repo root: bb experiments/blood-cljs/scripts/gen_runtime_assets.bb
+;; Generate Blood embedded runtime data modules directly from src/js_runtime.js
+;; via the Blood `gen-runtime-assets` command (no Cargo/Rust build artifacts).
+;;
+;; Usage (from repo root):
+;;   bb experiments/blood-cljs/scripts/gen_runtime_assets.bb [--bin PATH] [--use-blood-run]
 
-(require '[clojure.java.io :as io]
+(require '[babashka.fs :as fs]
+         '[babashka.process :as p]
+         '[cheshire.core :as json]
+         '[clojure.java.io :as io]
          '[clojure.string :as str])
 (import '[java.security MessageDigest])
 
@@ -25,18 +30,57 @@
          (str/join ",\n" (map-indexed #(str "    d" %1 ": 0x" %2) words))
          "\n}\n\n")))
 
-(defn find-out-dir []
-  (let [root (io/file "target/release/build")
-        ;; Cargo can group build outputs by package or use flat hash-suffixed dirs.
-        dirs (->> (concat (filter #(str/starts-with? (.getName %) "light-cljs-") (.listFiles root))
-                          (.listFiles (io/file root "light-cljs")))
-                  (filter #(and (.exists (io/file % "out/terse_runtime.rs"))
-                                (.exists (io/file % "out/runtime-facts.tsv"))
-                                (.exists (io/file % "out/js_runtime.js"))))
-                  (sort-by #(.lastModified (io/file % "out/terse_runtime.rs"))))]
-    (when (empty? dirs)
-      (throw (ex-info "No light-cljs runtime assets under target/release/build" {})))
-    (io/file (last dirs) "out")))
+(defn parse-args [args]
+  (loop [rem args
+         opts {:bin "experiments/blood-cljs/target/blood_cljs"
+               :use-blood-run false}]
+    (if (empty? rem)
+      opts
+      (let [a (first rem)]
+        (cond
+          (= a "--bin")
+          (do
+            (when (empty? (rest rem))
+              (throw (ex-info "--bin requires a path" {})))
+            (recur (nnext rem) (assoc opts :bin (second rem))))
+          (= a "--use-blood-run")
+          (recur (rest rem) (assoc opts :use-blood-run true))
+          (or (= a "-h") (= a "--help"))
+          (do
+            (println "usage: bb experiments/blood-cljs/scripts/gen_runtime_assets.bb [--bin PATH] [--use-blood-run]")
+            (System/exit 0))
+          :else
+          (throw (ex-info (str "Unknown argument: " a) {:arg a})))))))
+
+(defn binary-fresh? [bin-path]
+  (let [bin (io/file bin-path)]
+    (and (.exists bin)
+         (.canExecute bin)
+         (let [bt (.lastModified bin)
+               deps ["experiments/blood-cljs/src/runtime_assets_gen.blood"
+                     "experiments/blood-cljs/src/js_syntax.blood"]]
+           (every? #(or (not (.exists (io/file %)))
+                        (<= (.lastModified (io/file %)) bt))
+                   deps)))))
+
+(defn run-generator [opts out-dir]
+  (let [src-abs (str (fs/absolutize "src/js_runtime.js"))
+        out-abs (str (fs/absolutize out-dir))
+        res (if (and (not (:use-blood-run opts)) (binary-fresh? (:bin opts)))
+              (do
+                (println "using Blood binary:" (:bin opts))
+                (p/shell {:out :string :err :string :continue true}
+                         (str (fs/absolutize (:bin opts))) "gen-runtime-assets" src-abs out-abs))
+              (do
+                (println "using `blood run` in experiments/blood-cljs")
+                (p/shell {:dir "experiments/blood-cljs" :out :string :err :string :continue true}
+                         "blood" "run" "--" "gen-runtime-assets" src-abs out-abs)))]
+    (when-not (zero? (:exit res))
+      (binding [*out* *err*]
+        (println "gen-runtime-assets failed with exit" (:exit res))
+        (when-not (str/blank? (:out res)) (print (:out res)))
+        (when-not (str/blank? (:err res)) (print (:err res))))
+      (System/exit (:exit res)))))
 
 (defn blood-escape
   "Encode a Java/Clojure String as a Blood double-quoted string literal body.
@@ -83,88 +127,12 @@
             (do (.append cur piece)
                 (recur (inc i) cur chunks))))))))
 
-(defn parse-rust-str-at
-  "Parse a Rust double-quoted string literal starting at index `start` (pointing at opening quote).
-   Returns [decoded-string next-index]."
-  [^String s start]
-  (assert (= (.charAt s start) \") (str "expected quote at " start))
-  (let [sb (StringBuilder.)
-        n (.length s)]
-    (loop [i (inc start)]
-      (when (>= i n)
-        (throw (ex-info "unterminated Rust string" {:start start})))
-      (let [ch (.charAt s i)]
-        (cond
-          (= ch \") [(.toString sb) (inc i)]
-          (= ch \\)
-          (let [esc (.charAt s (inc i))]
-            (cond
-              (= esc \\) (do (.append sb \\) (recur (+ i 2)))
-              (= esc \") (do (.append sb \") (recur (+ i 2)))
-              (= esc \') (do (.append sb \') (recur (+ i 2)))
-              (= esc \n) (do (.append sb \newline) (recur (+ i 2)))
-              (= esc \r) (do (.append sb \return) (recur (+ i 2)))
-              (= esc \t) (do (.append sb \tab) (recur (+ i 2)))
-              (= esc \0) (do (.append sb (char 0)) (recur (+ i 2)))
-              (= esc \x)
-              (let [hex (.substring s (+ i 2) (+ i 4))
-                    val (Integer/parseInt hex 16)]
-                (.append sb (char val))
-                (recur (+ i 4)))
-              (= esc \u)
-              (let [close (.indexOf s "}" (+ i 3))
-                    hex (.substring s (+ i 3) close)
-                    cp (Integer/parseInt hex 16)]
-                (.appendCodePoint sb cp)
-                (recur (inc close)))
-              :else (throw (ex-info (str "unknown Rust escape \\" esc) {:pos i}))))
-          :else (do (.append sb ch) (recur (inc i))))))))
-
-(defn parse-rust-str-array [^String line]
-  (let [lb (.indexOf line "[")
-        eq (.indexOf line " = [")
-        start (+ eq 4)
-        rb (.lastIndexOf line "]")]
-    (loop [i start
-           items []]
-      (let [q (.indexOf line "\"" i)]
-        (if (or (neg? q) (> q rb))
-          items
-          (let [[val nxt] (parse-rust-str-at line q)]
-            (recur nxt (conj items val))))))))
-
-(defn parse-decl-kind [^String s]
+(defn decl-kind-blood [s]
   (cond
-    (= s "None") ".None"
-    (= s "Some(\"const\")") ".Const"
-    (= s "Some(\"let\")") ".Let"
-    :else (throw (ex-info (str "unexpected opens/closes: " s) {}))))
-
-(defn parse-terse-unit [^String line]
-  (let [tpos (.indexOf line "text: \"")
-        [text after-text] (parse-rust-str-at line (+ tpos 6))
-        apos (.indexOf line "avoid: &[" after-text)
-        aend (.indexOf line "], opens: " apos)
-        avoid-body (.substring line (+ apos 9) aend)
-        avoid-items (if (empty? avoid-body)
-                      []
-                      (loop [i 0
-                             acc []]
-                        (let [lp (.indexOf avoid-body "(" i)]
-                          (if (neg? lp)
-                            acc
-                            (let [comma (.indexOf avoid-body ", " lp)
-                                  idx (Long/parseLong (.substring avoid-body (inc lp) comma))
-                                  [names nxt] (parse-rust-str-at avoid-body (+ comma 2))
-                                  rp (.indexOf avoid-body ")" nxt)]
-                              (recur (inc rp) (conj acc [idx names])))))))
-        opos (+ aend 10)
-        cpos (.indexOf line ", closes: " opos)
-        opens (parse-decl-kind (.substring line opos cpos))
-        lpos (.indexOf line ", lines: \"" cpos)
-        closes (parse-decl-kind (.substring line (+ cpos 10) lpos))
-        [lines-str _] (parse-rust-str-at line (+ lpos 9))]
-    {:text text :avoid avoid-items :opens opens :closes closes :lines lines-str}))
+    (nil? s) ".None"
+    (= s "const") ".Const"
+    (= s "let") ".Let"
+    :else (throw (ex-info (str "unexpected opens/closes: " (pr-str s)) {}))))
 
 (defn gen-runtime-source-data [out-dir]
   (let [ann-bytes (java.nio.file.Files/readAllBytes (.toPath (io/file "src/js_runtime.js")))
@@ -270,16 +238,18 @@
     (println "wrote runtime_facts_data.blood:" (count chunks) "chunks")))
 
 (defn gen-terse-runtime-data [out-dir]
-  (let [tr-path (io/file out-dir "terse_runtime.rs")
-        tr-text (slurp tr-path)
-        lines (str/split-lines tr-text)
-        ;; line 2: TERSE_PROLOGUE, 3: TERSE_BINDINGS, 4: TERSE_KEPT, 5: TERSE_UNITS [, 6..N-2: units, N-1: TERSE_GLOBALS
-        [prologue _] (parse-rust-str-at (nth lines 2) (.indexOf ^String (nth lines 2) "\""))
-        bindings (parse-rust-str-array (nth lines 3))
-        kept (parse-rust-str-array (nth lines 4))
-        globals (parse-rust-str-array (last lines))
-        unit-lines (subvec lines 6 (- (count lines) 2))
-        units (mapv parse-terse-unit unit-lines)
+  (let [data (json/parse-string (slurp (io/file out-dir "terse_runtime.json")) true)
+        prologue (:prologue data)
+        bindings (:bindings data)
+        kept (:kept data)
+        globals (:globals data)
+        units (mapv (fn [u]
+                      {:text (:text u)
+                       :avoid (:avoid u)
+                       :opens (decl-kind-blood (:opens u))
+                       :closes (decl-kind-blood (:closes u))
+                       :lines (:lines u)})
+                    (:units data))
         sb (StringBuilder.)]
     (.append sb "// Generated by experiments/blood-cljs/scripts/gen_runtime_assets.bb — do not edit by hand.\n")
     (.append sb "namespace light_cljs.terse_runtime_data\n\n")
@@ -356,8 +326,12 @@
       (spit "experiments/blood-cljs/src/terse_runtime_data.blood" (.toString sb))
       (println "wrote terse_runtime_data.blood:" (count bindings) "bindings," (count kept) "kept," (count globals) "globals," (count units) "units in" (count uchunks) "chunks"))))
 
-(let [out-dir (find-out-dir)]
-  (println "using OUT_DIR:" (.getPath out-dir))
-  (gen-runtime-source-data out-dir)
-  (gen-runtime-facts-data out-dir)
-  (gen-terse-runtime-data out-dir))
+(let [opts (parse-args *command-line-args*)
+      tmp-dir (fs/create-temp-dir {:prefix "blood-cljs-runtime-assets-"})]
+  (try
+    (run-generator opts tmp-dir)
+    (gen-runtime-source-data (io/file (str tmp-dir)))
+    (gen-runtime-facts-data (io/file (str tmp-dir)))
+    (gen-terse-runtime-data (io/file (str tmp-dir)))
+    (finally
+      (fs/delete-tree tmp-dir))))

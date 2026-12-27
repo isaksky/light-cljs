@@ -40,12 +40,17 @@ test "jit_plan fits_integer and word_path" {
 }
 
 test "jit_arm64 live MAP_JIT sum loop" {
-    if !(std.os.target() is .MacOs) { return }
+    if !std.os.macos() && !std.os.linux() { return }
     let t = make_sum_trace(1000.0f64)
     let body = bbp.vm.jit_plan.Body.new()
     assert bbp.vm.jit_plan.plan(t, 12, mut body, false)
     let code: Vec<u8> = []
-    assert bbp.vm.jit_arm64.encode(body, mut code, false)
+    let encoded = if bbp.host.jit.is_arm64() {
+        bbp.vm.jit_arm64.encode(body, mut code, false)
+    } else {
+        bbp.vm.jit_x64.encode(body, mut code, false)
+    }
+    assert encoded
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {
             let pool = bbp.host.jit.SharedCodePool.new()

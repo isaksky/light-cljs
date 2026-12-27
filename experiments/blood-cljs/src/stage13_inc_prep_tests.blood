@@ -896,8 +896,8 @@ priv fn run_batch4e_compiler_identity() -> Result<(), str> needs { std.sys.Env, 
     let d1 = light_cljs.compile_cache.detect_binary_build_id()
     let d2 = light_cljs.compile_cache.detect_binary_build_id()
     if d1 != d2 { return .Err("detect_binary_build_id() is not deterministic") }
-    if std.os.macos() && d1 == light_cljs.compile_cache.default_compiler_build_id() {
-        return .Err("detect_binary_build_id() fell back to default_compiler_build_id() on macOS")
+    if (std.os.macos() || std.os.linux()) && d1 == light_cljs.compile_cache.default_compiler_build_id() {
+        return .Err("detect_binary_build_id() fell back to default_compiler_build_id()")
     }
     if d1 == light_cljs.sha256.digest("light-cljs-blood-stage6s") {
         return .Err("detect_binary_build_id() matched legacy stage6s id")

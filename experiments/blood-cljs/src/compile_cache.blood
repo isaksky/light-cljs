@@ -241,17 +241,34 @@ pub fn detect_binary_build_id() -> light_cljs.sha256.Digest needs { bbp.host.sys
             return light_cljs.sha256.digest(buf.view_of())
         }
     } else if std.os.linux() {
-        let head = std.sys.Fs.read_regular_bounded("/proc/self/exe", 65536) catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
-        if !head.is_empty() {
-            let st_len: u64 = match try std.sys.Fs.stat("/proc/self/exe") {
-                .Ok(st) => st.len
-                .Err(_) => 0
-            }
-            let buf = std.bytes.Bytes.with_capacity(32 + head.len())
-            buf.push_str("light-cljs-blood-elf-exe:")
-            buf.push_u64_le(st_len)
-            buf.push_bytes(head.view_of())
+        if bbp.host.sys.read_binary_build_id() is .Some(bid) {
+            let buf = std.bytes.Bytes.with_capacity(32 + bid.len())
+            buf.push_str("light-cljs-blood-elf-build-id:")
+            buf.push_bytes(bid.view_of())
             return light_cljs.sha256.digest(buf.view_of())
+        }
+        let open_res = try std.sys.Fs.open("/proc/self/exe", .Read)
+        match open_res {
+            .Ok(f) => {
+                defer std.sys.Fs.close_quiet(move f)
+                let st_len: u64 = match try std.sys.Fs.size(f) {
+                    .Ok(n) => n
+                    .Err(_) => 0
+                }
+                let head = std.bytes.Bytes.with_capacity(131072)
+                let _ = std.sys.Fs.read_at(f, 0, 65536, mut head) catch { std.sys.IoError { .. } => 0 }
+                if st_len > 65536 {
+                    let _ = std.sys.Fs.read_at(f, st_len - 65536, 65536, mut head) catch { std.sys.IoError { .. } => 0 }
+                }
+                if !head.is_empty() {
+                    let buf = std.bytes.Bytes.with_capacity(32 + head.len())
+                    buf.push_str("light-cljs-blood-elf-exe:")
+                    buf.push_u64_le(st_len)
+                    buf.push_bytes(head.view_of())
+                    return light_cljs.sha256.digest(buf.view_of())
+                }
+            }
+            .Err(_) => ()
         }
     }
     default_compiler_build_id()

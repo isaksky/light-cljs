@@ -730,30 +730,30 @@ pub fn all_count() -> u64 { 721 }
 
 priv fn resolve_b42(name: str) -> Option<CoreFnId> {
     match name {
-        "*in*" => .Some(.ReaderCurrentInputValue)
+        "*" => .Some(.Multiply)
         "*1" => .Some(.ReplOne)
         "*2" => .Some(.ReplTwo)
         "*3" => .Some(.ReplThree)
+        "*assert*" => .Some(.Assertions)
+        "*command-line-args*" => .Some(.CommandLineArgs)
         "*e" => .Some(.ReplError)
+        "*exec-tap-fn*" => .Some(.ExecTapFn)
         "*file*" => .Some(.SourceFile)
-        "*" => .Some(.Multiply)
+        "*flush-on-newline*" => .Some(.FlushOnNewline)
+        "*in*" => .Some(.ReaderCurrentInputValue)
+        "*ns*" => .Some(.CurrentNs)
         "*out*" => .Some(.Out)
+        "*print-dup*" => .Some(.PrintDup)
+        "*print-err-fn*" => .Some(.PrintErrFn)
         "*print-fn*" => .Some(.PrintFn)
-        "*unchecked-arrays*" => .Some(.UncheckedArrays)
+        "*print-fn-bodies*" => .Some(.PrintFnBodies)
+        "*print-length*" => .Some(.PrintLength)
+        "*print-level*" => .Some(.PrintLevel)
+        "*print-meta*" => .Some(.PrintMeta)
+        "*print-namespace-maps*" => .Some(.PrintNamespaceMaps)
         "*print-newline*" => .Some(.PrintNewline)
         "*print-readably*" => .Some(.PrintReadably)
-        "*print-length*" => .Some(.PrintLength)
-        "*print-namespace-maps*" => .Some(.PrintNamespaceMaps)
-        "*print-level*" => .Some(.PrintLevel)
-        "*command-line-args*" => .Some(.CommandLineArgs)
-        "*print-err-fn*" => .Some(.PrintErrFn)
-        "*ns*" => .Some(.CurrentNs)
-        "*assert*" => .Some(.Assertions)
-        "*exec-tap-fn*" => .Some(.ExecTapFn)
-        "*print-meta*" => .Some(.PrintMeta)
-        "*print-dup*" => .Some(.PrintDup)
-        "*flush-on-newline*" => .Some(.FlushOnNewline)
-        "*print-fn-bodies*" => .Some(.PrintFnBodies)
+        "*unchecked-arrays*" => .Some(.UncheckedArrays)
         _ => .None
     }
 }
@@ -767,119 +767,119 @@ priv fn resolve_b43(name: str) -> Option<CoreFnId> {
 
 priv fn resolve_b45(name: str) -> Option<CoreFnId> {
     match name {
-        "-reset" => .Some(.ResetMultiFnProtocol)
-        "-add-method" => .Some(.AddMethod)
-        "-remove-method" => .Some(.RemoveMethodProtocol)
-        "-prefer-method" => .Some(.PreferMethodProtocol)
-        "-methods" => .Some(.MethodsProtocol)
-        "-get-method" => .Some(.GetMethodProtocol)
-        "-prefers" => .Some(.PrefersProtocol)
-        "-default-dispatch-val" => .Some(.DefaultDispatchValProtocol)
-        "-dispatch-fn" => .Some(.DispatchFnProtocol)
-        "-as-transient" => .Some(.AsTransientProtocol)
-        "-persistent!" => .Some(.PersistentBangProtocol)
-        "-conj!" => .Some(.ConjBangProtocol)
-        "-assoc!" => .Some(.AssocBangProtocol)
-        "-dissoc!" => .Some(.DissocBangProtocol)
-        "-disjoin!" => .Some(.DisjoinBangProtocol)
-        "-pop!" => .Some(.PopBangProtocol)
-        "-assoc-n!" => .Some(.AssocNBangProtocol)
         "-" => .Some(.Subtract)
+        "->ArrayChunk" => .Some(.ArrayChunk)
+        "->Atom" => .Some(.AtomFactory)
+        "->ChunkBuffer" => .Some(.ChunkBufferClass)
+        "->ChunkedCons" => .Some(.ChunkedConsClass)
+        "->ChunkedSeq" => .Some(.ChunkedSeq)
+        "->Cons" => .Some(.ConsType)
+        "->Cycle" => .Some(.CycleType)
         "->Delay" => .Some(.DelayFactory)
+        "->Eduction" => .Some(.EductionFactory)
+        "->EmptyList" => .Some(.EmptyList)
+        "->IndexedSeq" => .Some(.IndexedSeqFactory)
+        "->IntegerRange" => .Some(.IntegerRangeFactory)
+        "->Iterate" => .Some(.IterateType)
+        "->Keyword" => .Some(.KeywordType)
         "->LazySeq" => .Some(.LazySeqFactory)
-        "-realized?" => .Some(.RealizedProtocol)
-        "-key" => .Some(.KeyProtocol)
-        "-val" => .Some(.ValProtocol)
-        "-find" => .Some(.FindProtocol)
-        "-sorted-seq" => .Some(.SortedSeqProtocol)
-        "-sorted-seq-from" => .Some(.SortedSeqFromProtocol)
-        "-entry-key" => .Some(.EntryKeyProtocol)
-        "-comparator" => .Some(.ComparatorProtocol)
-        "-chunked-first" => .Some(.ChunkedFirstProtocol)
-        "-chunked-rest" => .Some(.ChunkedRestProtocol)
-        "-invoke" => .Some(.InvokeProtocol)
-        "->PersistentVector" => .Some(.PersistentVector)
-        "->Subvec" => .Some(.SubvecType)
+        "->List" => .Some(.ListType)
+        "->MapEntry" => .Some(.MapEntry)
+        "->MultiFn" => .Some(.MultiFnFactory)
+        "->Namespace" => .Some(.NamespaceFactory)
         "->PersistentArrayMap" => .Some(.PersistentArrayMap)
         "->PersistentHashMap" => .Some(.PersistentHashMap)
         "->PersistentHashSet" => .Some(.PersistentHashSet)
-        "->Cycle" => .Some(.CycleType)
-        "->Repeat" => .Some(.RepeatType)
-        "->Iterate" => .Some(.IterateType)
-        "->List" => .Some(.ListType)
-        "->EmptyList" => .Some(.EmptyList)
-        "->Cons" => .Some(.ConsType)
         "->PersistentQueue" => .Some(.PersistentQueue)
-        "->Keyword" => .Some(.KeywordType)
-        "->Symbol" => .Some(.SymbolType)
+        "->PersistentTreeMap" => .Some(.PersistentTreeMapFactory)
+        "->PersistentTreeMapSeq" => .Some(.PersistentTreeMapSeqFactory)
+        "->PersistentTreeSet" => .Some(.PersistentTreeSetFactory)
+        "->PersistentVector" => .Some(.PersistentVector)
+        "->Range" => .Some(.RangeFactory)
+        "->RangedIterator" => .Some(.RangedIteratorFactory)
         "->Reduced" => .Some(.ReducedType)
-        "->MapEntry" => .Some(.MapEntry)
-        "-clone" => .Some(.Clone)
-        "-pr-writer" => .Some(.PrWriter)
-        "-write" => .Some(.Write)
-        "-flush" => .Some(.FlushWriter)
-        "-reduce" => .Some(.ReduceProtocol)
-        "-kv-reduce" => .Some(.KvReduceProtocol)
-        "-assoc" => .Some(.AssocProtocol)
-        "-assoc-n" => .Some(.AssocNProtocol)
-        "-dissoc" => .Some(.DissocProtocol)
-        "-conj" => .Some(.ConjProtocol)
-        "-empty" => .Some(.EmptyProtocol)
-        "-disjoin" => .Some(.DisjoinProtocol)
-        "-peek" => .Some(.PeekProtocol)
-        "-pop" => .Some(.PopProtocol)
-        "-rseq" => .Some(.RseqProtocol)
-        "-compare" => .Some(.CompareProtocol)
-        "-iterator" => .Some(.IteratorProtocol)
-        "-hash" => .Some(.HashProtocol)
-        "-equiv" => .Some(.EquivProtocol)
-        "-seq" => .Some(.SeqProtocol)
-        "-first" => .Some(.FirstProtocol)
-        "-rest" => .Some(.RestProtocol)
-        "-next" => .Some(.NextProtocol)
-        "-count" => .Some(.CountProtocol)
-        "-nth" => .Some(.NthProtocol)
-        "-lookup" => .Some(.LookupProtocol)
-        "-contains-key?" => .Some(.ContainsProtocol)
-        "-meta" => .Some(.MetaProtocol)
-        "-with-meta" => .Some(.WithMetaProtocol)
-        "-notify-watches" => .Some(.NotifyWatches)
-        "-add-watch" => .Some(.AddWatchProtocol)
-        "-remove-watch" => .Some(.RemoveWatchProtocol)
-        "-deref" => .Some(.DerefProtocol)
-        "-reset!" => .Some(.ResetProtocol)
-        "-swap!" => .Some(.SwapProtocol)
-        "-vreset!" => .Some(.VResetProtocol)
-        "->Atom" => .Some(.AtomFactory)
-        "->Volatile" => .Some(.VolatileFactory)
-        "-deref-with-timeout" => .Some(.DerefWithTimeoutProtocol)
+        "->Repeat" => .Some(.RepeatType)
+        "->SeqIter" => .Some(.SeqIterFactory)
         "->StringBufferWriter" => .Some(.StringBufferWriter)
-        "->ChunkedCons" => .Some(.ChunkedConsClass)
-        "->ChunkBuffer" => .Some(.ChunkBufferClass)
-        "->ArrayChunk" => .Some(.ArrayChunk)
+        "->Subvec" => .Some(.SubvecType)
+        "->Symbol" => .Some(.SymbolType)
+        "->TaggedLiteral" => .Some(.TaggedLiteralFactory)
+        "->UUID" => .Some(.UUIDFactory)
+        "->Var" => .Some(.VarClass)
+        "->Volatile" => .Some(.VolatileFactory)
+        "-add-method" => .Some(.AddMethod)
+        "-add-watch" => .Some(.AddWatchProtocol)
+        "-as-transient" => .Some(.AsTransientProtocol)
+        "-assoc" => .Some(.AssocProtocol)
+        "-assoc!" => .Some(.AssocBangProtocol)
+        "-assoc-n" => .Some(.AssocNProtocol)
+        "-assoc-n!" => .Some(.AssocNBangProtocol)
+        "-chunked-first" => .Some(.ChunkedFirstProtocol)
+        "-chunked-next" => .Some(.ChunkedNextProtocol)
+        "-chunked-rest" => .Some(.ChunkedRestProtocol)
+        "-clj->js" => .Some(.EncodeJsProtocol)
+        "-clone" => .Some(.Clone)
+        "-comparator" => .Some(.ComparatorProtocol)
+        "-compare" => .Some(.CompareProtocol)
+        "-conj" => .Some(.ConjProtocol)
+        "-conj!" => .Some(.ConjBangProtocol)
+        "-contains-key?" => .Some(.ContainsProtocol)
+        "-count" => .Some(.CountProtocol)
+        "-default-dispatch-val" => .Some(.DefaultDispatchValProtocol)
+        "-deref" => .Some(.DerefProtocol)
+        "-deref-with-timeout" => .Some(.DerefWithTimeoutProtocol)
+        "-disjoin" => .Some(.DisjoinProtocol)
+        "-disjoin!" => .Some(.DisjoinBangProtocol)
+        "-dispatch-fn" => .Some(.DispatchFnProtocol)
+        "-dissoc" => .Some(.DissocProtocol)
+        "-dissoc!" => .Some(.DissocBangProtocol)
         "-drop" => .Some(.DropProtocol)
         "-drop-first" => .Some(.DropFirstProtocol)
-        "-chunked-next" => .Some(.ChunkedNextProtocol)
-        "->ChunkedSeq" => .Some(.ChunkedSeq)
+        "-empty" => .Some(.EmptyProtocol)
+        "-entry-key" => .Some(.EntryKeyProtocol)
+        "-equiv" => .Some(.EquivProtocol)
+        "-find" => .Some(.FindProtocol)
+        "-first" => .Some(.FirstProtocol)
+        "-flush" => .Some(.FlushWriter)
+        "-get-method" => .Some(.GetMethodProtocol)
+        "-hash" => .Some(.HashProtocol)
+        "-invoke" => .Some(.InvokeProtocol)
+        "-iterator" => .Some(.IteratorProtocol)
+        "-js->clj" => .Some(.EncodeClojureProtocol)
+        "-key" => .Some(.KeyProtocol)
+        "-key->js" => .Some(.EncodeKeyProtocol)
+        "-kv-reduce" => .Some(.KvReduceProtocol)
+        "-lookup" => .Some(.LookupProtocol)
+        "-meta" => .Some(.MetaProtocol)
+        "-methods" => .Some(.MethodsProtocol)
         "-name" => .Some(.NameProtocol)
         "-namespace" => .Some(.NamespaceProtocol)
-        "->Var" => .Some(.VarClass)
-        "-js->clj" => .Some(.EncodeClojureProtocol)
-        "-key->js" => .Some(.EncodeKeyProtocol)
-        "-clj->js" => .Some(.EncodeJsProtocol)
-        "->IndexedSeq" => .Some(.IndexedSeqFactory)
-        "->UUID" => .Some(.UUIDFactory)
-        "->Range" => .Some(.RangeFactory)
-        "->IntegerRange" => .Some(.IntegerRangeFactory)
-        "->PersistentTreeMap" => .Some(.PersistentTreeMapFactory)
-        "->PersistentTreeSet" => .Some(.PersistentTreeSetFactory)
-        "->PersistentTreeMapSeq" => .Some(.PersistentTreeMapSeqFactory)
-        "->Eduction" => .Some(.EductionFactory)
-        "->MultiFn" => .Some(.MultiFnFactory)
-        "->SeqIter" => .Some(.SeqIterFactory)
-        "->RangedIterator" => .Some(.RangedIteratorFactory)
-        "->Namespace" => .Some(.NamespaceFactory)
-        "->TaggedLiteral" => .Some(.TaggedLiteralFactory)
+        "-next" => .Some(.NextProtocol)
+        "-notify-watches" => .Some(.NotifyWatches)
+        "-nth" => .Some(.NthProtocol)
+        "-peek" => .Some(.PeekProtocol)
+        "-persistent!" => .Some(.PersistentBangProtocol)
+        "-pop" => .Some(.PopProtocol)
+        "-pop!" => .Some(.PopBangProtocol)
+        "-pr-writer" => .Some(.PrWriter)
+        "-prefer-method" => .Some(.PreferMethodProtocol)
+        "-prefers" => .Some(.PrefersProtocol)
+        "-realized?" => .Some(.RealizedProtocol)
+        "-reduce" => .Some(.ReduceProtocol)
+        "-remove-method" => .Some(.RemoveMethodProtocol)
+        "-remove-watch" => .Some(.RemoveWatchProtocol)
+        "-reset" => .Some(.ResetMultiFnProtocol)
+        "-reset!" => .Some(.ResetProtocol)
+        "-rest" => .Some(.RestProtocol)
+        "-rseq" => .Some(.RseqProtocol)
+        "-seq" => .Some(.SeqProtocol)
+        "-sorted-seq" => .Some(.SortedSeqProtocol)
+        "-sorted-seq-from" => .Some(.SortedSeqFromProtocol)
+        "-swap!" => .Some(.SwapProtocol)
+        "-val" => .Some(.ValProtocol)
+        "-vreset!" => .Some(.VResetProtocol)
+        "-with-meta" => .Some(.WithMetaProtocol)
+        "-write" => .Some(.Write)
         _ => .None
     }
 }
@@ -917,21 +917,21 @@ priv fn resolve_b62(name: str) -> Option<CoreFnId> {
 
 priv fn resolve_b65(name: str) -> Option<CoreFnId> {
     match name {
-        "Atom" => .Some(.AtomType)
         "ASeq" => .Some(.ASeq)
         "ArrayChunk" => .Some(.ArrayChunk)
-        "ArrayNodeSeq" => .Some(.ArrayNodeSeqClass)
         "ArrayList" => .Some(.ArrayListClass)
         "ArrayNode" => .Some(.ArrayNodeClass)
         "ArrayNodeIterator" => .Some(.ArrayNodeIteratorClass)
+        "ArrayNodeSeq" => .Some(.ArrayNodeSeqClass)
+        "Atom" => .Some(.AtomType)
         _ => .None
     }
 }
 
 priv fn resolve_b66(name: str) -> Option<CoreFnId> {
     match name {
-        "BlackNode" => .Some(.BlackNodeClass)
         "BitmapIndexedNode" => .Some(.BitmapIndexedNodeClass)
+        "BlackNode" => .Some(.BlackNodeClass)
         "Box" => .Some(.BoxClass)
         _ => .None
     }
@@ -939,11 +939,11 @@ priv fn resolve_b66(name: str) -> Option<CoreFnId> {
 
 priv fn resolve_b67(name: str) -> Option<CoreFnId> {
     match name {
-        "Cycle" => .Some(.CycleType)
-        "Cons" => .Some(.ConsType)
-        "ChunkedCons" => .Some(.ChunkedConsClass)
         "ChunkBuffer" => .Some(.ChunkBufferClass)
+        "ChunkedCons" => .Some(.ChunkedConsClass)
         "ChunkedSeq" => .Some(.ChunkedSeq)
+        "Cons" => .Some(.ConsType)
+        "Cycle" => .Some(.CycleType)
         _ => .None
     }
 }
@@ -957,8 +957,8 @@ priv fn resolve_b68(name: str) -> Option<CoreFnId> {
 
 priv fn resolve_b69(name: str) -> Option<CoreFnId> {
     match name {
-        "EmptyList" => .Some(.EmptyList)
         "Eduction" => .Some(.EductionType)
+        "EmptyList" => .Some(.EmptyList)
         "ExceptionInfo" => .Some(.ExceptionInfo)
         _ => .None
     }
@@ -983,66 +983,66 @@ priv fn resolve_b72(name: str) -> Option<CoreFnId> {
 
 priv fn resolve_b73(name: str) -> Option<CoreFnId> {
     match name {
-        "IMultiFn" => .Some(.IMultiFn)
-        "IEditableCollection" => .Some(.IEditableCollection)
-        "ITransientCollection" => .Some(.ITransientCollection)
-        "ITransientAssociative" => .Some(.ITransientAssociative)
-        "ITransientMap" => .Some(.ITransientMap)
-        "ITransientVector" => .Some(.ITransientVector)
-        "ITransientSet" => .Some(.ITransientSet)
-        "IPending" => .Some(.IPending)
-        "IMeta" => .Some(.IMeta)
-        "IWithMeta" => .Some(.IWithMeta)
-        "IMapEntry" => .Some(.IMapEntry)
-        "IFind" => .Some(.IFind)
-        "ISorted" => .Some(.ISorted)
-        "IChunkedSeq" => .Some(.IChunkedSeq)
-        "Iterate" => .Some(.IterateType)
-        "IndexedSeq" => .Some(.IndexedSeq)
-        "IRecord" => .Some(.IRecord)
-        "ICloneable" => .Some(.ICloneable)
-        "IPrintWithWriter" => .Some(.IPrintWithWriter)
-        "IWriter" => .Some(.IWriter)
-        "IList" => .Some(.IList)
-        "IFn" => .Some(.IFn)
-        "ISeqable" => .Some(.ISeqable)
-        "ISeq" => .Some(.ISeq)
-        "INext" => .Some(.INext)
-        "ICounted" => .Some(.ICounted)
-        "IIndexed" => .Some(.IIndexed)
-        "ILookup" => .Some(.ILookup)
-        "ISequential" => .Some(.ISequential)
         "IAssociative" => .Some(.IAssociative)
-        "IReduce" => .Some(.IReduce)
-        "IKVReduce" => .Some(.IKVReduce)
-        "IVector" => .Some(.IVector)
-        "IMap" => .Some(.IMap)
-        "ICollection" => .Some(.ICollection)
-        "IEmptyableCollection" => .Some(.IEmptyableCollection)
-        "ISet" => .Some(.ISet)
-        "IStack" => .Some(.IStack)
-        "IReversible" => .Some(.IReversible)
-        "IComparable" => .Some(.IComparable)
-        "IIterable" => .Some(.IIterable)
-        "IHash" => .Some(.IHash)
-        "IEquiv" => .Some(.IEquiv)
-        "IDeref" => .Some(.IDeref)
-        "IDerefWithTimeout" => .Some(.IDerefWithTimeout)
-        "Inst" => .Some(.Inst)
-        "IUUID" => .Some(.IUUID)
         "IAtom" => .Some(.IAtom)
-        "IReset" => .Some(.IReset)
-        "ISwap" => .Some(.ISwap)
-        "IVolatile" => .Some(.IVolatile)
-        "IWatchable" => .Some(.IWatchable)
         "IChunk" => .Some(.IChunk)
         "IChunkedNext" => .Some(.IChunkedNext)
+        "IChunkedSeq" => .Some(.IChunkedSeq)
+        "ICloneable" => .Some(.ICloneable)
+        "ICollection" => .Some(.ICollection)
+        "IComparable" => .Some(.IComparable)
+        "ICounted" => .Some(.ICounted)
+        "IDeref" => .Some(.IDeref)
+        "IDerefWithTimeout" => .Some(.IDerefWithTimeout)
         "IDrop" => .Some(.IDrop)
-        "INamed" => .Some(.INamed)
-        "IntegerRange" => .Some(.IntegerRangeClass)
+        "IEditableCollection" => .Some(.IEditableCollection)
+        "IEmptyableCollection" => .Some(.IEmptyableCollection)
         "IEncodeClojure" => .Some(.IEncodeClojure)
         "IEncodeJS" => .Some(.IEncodeJs)
+        "IEquiv" => .Some(.IEquiv)
+        "IFind" => .Some(.IFind)
+        "IFn" => .Some(.IFn)
+        "IHash" => .Some(.IHash)
+        "IIndexed" => .Some(.IIndexed)
+        "IIterable" => .Some(.IIterable)
+        "IKVReduce" => .Some(.IKVReduce)
+        "IList" => .Some(.IList)
+        "ILookup" => .Some(.ILookup)
+        "IMap" => .Some(.IMap)
+        "IMapEntry" => .Some(.IMapEntry)
+        "IMeta" => .Some(.IMeta)
+        "IMultiFn" => .Some(.IMultiFn)
         "INIT" => .Some(.IteratorInit)
+        "INamed" => .Some(.INamed)
+        "INext" => .Some(.INext)
+        "IPending" => .Some(.IPending)
+        "IPrintWithWriter" => .Some(.IPrintWithWriter)
+        "IRecord" => .Some(.IRecord)
+        "IReduce" => .Some(.IReduce)
+        "IReset" => .Some(.IReset)
+        "IReversible" => .Some(.IReversible)
+        "ISeq" => .Some(.ISeq)
+        "ISeqable" => .Some(.ISeqable)
+        "ISequential" => .Some(.ISequential)
+        "ISet" => .Some(.ISet)
+        "ISorted" => .Some(.ISorted)
+        "IStack" => .Some(.IStack)
+        "ISwap" => .Some(.ISwap)
+        "ITransientAssociative" => .Some(.ITransientAssociative)
+        "ITransientCollection" => .Some(.ITransientCollection)
+        "ITransientMap" => .Some(.ITransientMap)
+        "ITransientSet" => .Some(.ITransientSet)
+        "ITransientVector" => .Some(.ITransientVector)
+        "IUUID" => .Some(.IUUID)
+        "IVector" => .Some(.IVector)
+        "IVolatile" => .Some(.IVolatile)
+        "IWatchable" => .Some(.IWatchable)
+        "IWithMeta" => .Some(.IWithMeta)
+        "IWriter" => .Some(.IWriter)
+        "IndexedSeq" => .Some(.IndexedSeq)
+        "Inst" => .Some(.Inst)
+        "IntegerRange" => .Some(.IntegerRangeClass)
+        "Iterate" => .Some(.IterateType)
         _ => .None
     }
 }
@@ -1056,16 +1056,16 @@ priv fn resolve_b75(name: str) -> Option<CoreFnId> {
 
 priv fn resolve_b76(name: str) -> Option<CoreFnId> {
     match name {
-        "List" => .Some(.ListType)
         "LazySeq" => .Some(.LazySeq)
+        "List" => .Some(.ListType)
         _ => .None
     }
 }
 
 priv fn resolve_b77(name: str) -> Option<CoreFnId> {
     match name {
-        "MultiFn" => .Some(.MultiFn)
         "MapEntry" => .Some(.MapEntry)
+        "MultiFn" => .Some(.MultiFn)
         _ => .None
     }
 }
@@ -1073,9 +1073,9 @@ priv fn resolve_b77(name: str) -> Option<CoreFnId> {
 priv fn resolve_b78(name: str) -> Option<CoreFnId> {
     match name {
         "NaN?" => .Some(.IsNaN)
-        "NodeSeq" => .Some(.NodeSeqClass)
-        "NeverEquiv" => .Some(.NeverEquivClass)
         "Namespace" => .Some(.NamespaceClass)
+        "NeverEquiv" => .Some(.NeverEquivClass)
+        "NodeSeq" => .Some(.NodeSeqClass)
         _ => .None
     }
 }
@@ -1090,52 +1090,52 @@ priv fn resolve_b79(name: str) -> Option<CoreFnId> {
 
 priv fn resolve_b80(name: str) -> Option<CoreFnId> {
     match name {
-        "PersistentVector" => .Some(.PersistentVector)
+        "PROTOCOL_SENTINEL" => .Some(.ProtocolSentinel)
         "PersistentArrayMap" => .Some(.PersistentArrayMap)
+        "PersistentArrayMapSeq" => .Some(.PersistentArrayMapSeqClass)
         "PersistentHashMap" => .Some(.PersistentHashMap)
-        "PersistentTreeMap" => .Some(.PersistentTreeMap)
-        "PersistentTreeSet" => .Some(.PersistentTreeSet)
-        "PersistentTreeMapSeq" => .Some(.PersistentTreeMapSeq)
         "PersistentHashSet" => .Some(.PersistentHashSet)
         "PersistentQueue" => .Some(.PersistentQueue)
-        "PROTOCOL_SENTINEL" => .Some(.ProtocolSentinel)
-        "PersistentArrayMapSeq" => .Some(.PersistentArrayMapSeqClass)
+        "PersistentTreeMap" => .Some(.PersistentTreeMap)
+        "PersistentTreeMapSeq" => .Some(.PersistentTreeMapSeq)
+        "PersistentTreeSet" => .Some(.PersistentTreeSet)
+        "PersistentVector" => .Some(.PersistentVector)
         _ => .None
     }
 }
 
 priv fn resolve_b82(name: str) -> Option<CoreFnId> {
     match name {
-        "Repeat" => .Some(.RepeatType)
-        "Reduced" => .Some(.ReducedType)
-        "RangedIterator" => .Some(.RangedIterator)
-        "Range" => .Some(.RangeClass)
         "RSeq" => .Some(.RSeqClass)
+        "Range" => .Some(.RangeClass)
+        "RangedIterator" => .Some(.RangedIterator)
         "RedNode" => .Some(.RedNodeClass)
+        "Reduced" => .Some(.ReducedType)
+        "Repeat" => .Some(.RepeatType)
         _ => .None
     }
 }
 
 priv fn resolve_b83(name: str) -> Option<CoreFnId> {
     match name {
+        "START" => .Some(.IteratorStart)
+        "SeqIter" => .Some(.SeqIter)
+        "SetLite" => .Some(.SetLiteClass)
+        "StringBufferWriter" => .Some(.StringBufferWriter)
         "Subvec" => .Some(.SubvecType)
         "Symbol" => .Some(.SymbolType)
-        "SeqIter" => .Some(.SeqIter)
-        "StringBufferWriter" => .Some(.StringBufferWriter)
-        "SetLite" => .Some(.SetLiteClass)
-        "START" => .Some(.IteratorStart)
         _ => .None
     }
 }
 
 priv fn resolve_b84(name: str) -> Option<CoreFnId> {
     match name {
-        "TransientVector" => .Some(.TransientVectorClass)
+        "TaggedLiteral" => .Some(.TaggedLiteralType)
+        "Throwable->map" => .Some(.ThrowableToMap)
         "TransientArrayMap" => .Some(.TransientArrayMapClass)
         "TransientHashMap" => .Some(.TransientHashMapClass)
         "TransientHashSet" => .Some(.TransientHashSetClass)
-        "Throwable->map" => .Some(.ThrowableToMap)
-        "TaggedLiteral" => .Some(.TaggedLiteralType)
+        "TransientVector" => .Some(.TransientVectorClass)
         _ => .None
     }
 }
@@ -1149,41 +1149,41 @@ priv fn resolve_b85(name: str) -> Option<CoreFnId> {
 
 priv fn resolve_b86(name: str) -> Option<CoreFnId> {
     match name {
-        "Volatile" => .Some(.VolatileType)
         "Var" => .Some(.VarClass)
         "VectorLite" => .Some(.VectorLiteClass)
         "VectorLiteIterator" => .Some(.VectorLiteIteratorClass)
         "VectorNode" => .Some(.VectorNodeClass)
+        "Volatile" => .Some(.VolatileType)
         _ => .None
     }
 }
 
 priv fn resolve_b97(name: str) -> Option<CoreFnId> {
     match name {
-        "ancestors" => .Some(.Ancestors)
-        "assoc!" => .Some(.AssocBang)
-        "assoc" => .Some(.Assoc)
-        "assoc-in" => .Some(.AssocIn)
         "abs" => .Some(.Abs)
-        "any?" => .Some(.IsAny)
-        "array?" => .Some(.IsArray)
-        "associative?" => .Some(.IsAssociative)
-        "alter-meta!" => .Some(.AlterMeta)
-        "atom" => .Some(.Atom)
+        "aclone" => .Some(.AClone)
+        "add-tap" => .Some(.AddTap)
         "add-watch" => .Some(.AddWatch)
+        "aget" => .Some(.AGet)
+        "alength" => .Some(.ALength)
+        "all-ns" => .Some(.AllNs)
+        "alter-meta!" => .Some(.AlterMeta)
+        "ancestors" => .Some(.Ancestors)
+        "any?" => .Some(.IsAny)
         "apply" => .Some(.Apply)
-        "array-seq" => .Some(.ArraySeq)
         "apply-to" => .Some(.ApplyTo)
         "array" => .Some(.Array)
-        "aget" => .Some(.AGet)
-        "aset" => .Some(.ASet)
-        "alength" => .Some(.ALength)
-        "aclone" => .Some(.AClone)
         "array-chunk" => .Some(.ArrayChunk)
         "array-list" => .Some(.ArrayList)
-        "all-ns" => .Some(.AllNs)
-        "add-tap" => .Some(.AddTap)
         "array-map" => .Some(.ArrayMap)
+        "array-seq" => .Some(.ArraySeq)
+        "array?" => .Some(.IsArray)
+        "aset" => .Some(.ASet)
+        "assoc" => .Some(.Assoc)
+        "assoc!" => .Some(.AssocBang)
+        "assoc-in" => .Some(.AssocIn)
+        "associative?" => .Some(.IsAssociative)
+        "atom" => .Some(.Atom)
         _ => .None
     }
 }
@@ -1191,325 +1191,325 @@ priv fn resolve_b97(name: str) -> Option<CoreFnId> {
 priv fn resolve_b98(name: str) -> Option<CoreFnId> {
     match name {
         "bases" => .Some(.Bases)
-        "byte" => .Some(.Byte)
-        "bytes" => .Some(.Bytes)
-        "booleans" => .Some(.Booleans)
-        "bit-xor" => .Some(.BitXor)
         "bit-and" => .Some(.BitAnd)
-        "bit-or" => .Some(.BitOr)
         "bit-and-not" => .Some(.BitAndNot)
-        "bit-not" => .Some(.BitNot)
         "bit-clear" => .Some(.BitClear)
+        "bit-count" => .Some(.BitCount)
         "bit-flip" => .Some(.BitFlip)
+        "bit-not" => .Some(.BitNot)
+        "bit-or" => .Some(.BitOr)
         "bit-set" => .Some(.BitSet)
-        "bit-test" => .Some(.BitTest)
         "bit-shift-left" => .Some(.BitShiftLeft)
         "bit-shift-right" => .Some(.BitShiftRight)
         "bit-shift-right-zero-fill" => .Some(.BitShiftRightZeroFill)
-        "bit-count" => .Some(.BitCount)
+        "bit-test" => .Some(.BitTest)
+        "bit-xor" => .Some(.BitXor)
         "boolean" => .Some(.Boolean)
         "boolean?" => .Some(.IsBoolean)
+        "booleans" => .Some(.Booleans)
         "bounded-count" => .Some(.BoundedCount)
         "butlast" => .Some(.Butlast)
+        "byte" => .Some(.Byte)
+        "bytes" => .Some(.Bytes)
         _ => .None
     }
 }
 
 priv fn resolve_b99(name: str) -> Option<CoreFnId> {
     match name {
-        "compiler-edn-read-string" => .Some(.EdnReadString)
+        "cat" => .Some(.Cat)
+        "char" => .Some(.Char)
+        "char?" => .Some(.IsChar)
+        "chars" => .Some(.Chars)
+        "checked-aget" => .Some(.CheckedAGet)
+        "checked-aget'" => .Some(.CheckedAGetStrict)
+        "checked-aset" => .Some(.CheckedASet)
+        "checked-aset'" => .Some(.CheckedASetStrict)
+        "chunk" => .Some(.Chunk)
+        "chunk-append" => .Some(.ChunkAppend)
+        "chunk-buffer" => .Some(.ChunkBuffer)
+        "chunk-cons" => .Some(.ChunkCons)
+        "chunk-first" => .Some(.ChunkFirst)
+        "chunk-next" => .Some(.ChunkNext)
+        "chunk-rest" => .Some(.ChunkRest)
+        "chunked-seq?" => .Some(.IsChunkedSeq)
+        "clj->js" => .Some(.CljToJs)
+        "clone" => .Some(.Clone)
+        "cloneable?" => .Some(.IsCloneable)
+        "coll?" => .Some(.IsColl)
+        "comp" => .Some(.Comp)
+        "comparator" => .Some(.Comparator)
+        "compare" => .Some(.Compare)
+        "compare-and-set!" => .Some(.CompareAndSet)
         "compiler-edn-read" => .Some(.EdnRead)
-        "compiler-reader-read-string" => .Some(.ReaderReadString)
-        "compiler-reader-read" => .Some(.ReaderRead)
-        "compiler-reader-string-reader" => .Some(.ReaderStringReader)
-        "compiler-reader-read-line" => .Some(.ReaderReadLine)
-        "compiler-reader-input-provider" => .Some(.ReaderInputProvider)
-        "compiler-reader-parse-timestamp-fields" => .Some(.ReaderParseTimestampFields)
-        "compiler-reader-parse-timestamp" => .Some(.ReaderParseTimestamp)
-        "compiler-reader-initial-tag-table" => .Some(.ReaderInitialTagTable)
-        "compiler-reader-register-tag-parser" => .Some(.ReaderRegisterTagParser)
-        "compiler-reader-deregister-tag-parser" => .Some(.ReaderDeregisterTagParser)
-        "compiler-reader-register-default-tag-parser" => .Some(.ReaderRegisterDefaultTagParser)
-        "compiler-reader-deregister-default-tag-parser" => .Some(.ReaderDeregisterDefaultTagParser)
-        "compiler-reader-current-input" => .Some(.ReaderCurrentInput)
-        "compiler-reader-with-input" => .Some(.ReaderWithInput)
+        "compiler-edn-read-string" => .Some(.EdnReadString)
+        "compiler-macro-var*" => .Some(.CompilerMacroVar)
         "compiler-reader-close" => .Some(.ReaderClose)
+        "compiler-reader-current-input" => .Some(.ReaderCurrentInput)
+        "compiler-reader-deregister-default-tag-parser" => .Some(.ReaderDeregisterDefaultTagParser)
+        "compiler-reader-deregister-tag-parser" => .Some(.ReaderDeregisterTagParser)
+        "compiler-reader-initial-tag-table" => .Some(.ReaderInitialTagTable)
+        "compiler-reader-input-provider" => .Some(.ReaderInputProvider)
+        "compiler-reader-parse-timestamp" => .Some(.ReaderParseTimestamp)
+        "compiler-reader-parse-timestamp-fields" => .Some(.ReaderParseTimestampFields)
+        "compiler-reader-read" => .Some(.ReaderRead)
+        "compiler-reader-read-line" => .Some(.ReaderReadLine)
+        "compiler-reader-read-string" => .Some(.ReaderReadString)
+        "compiler-reader-register-default-tag-parser" => .Some(.ReaderRegisterDefaultTagParser)
+        "compiler-reader-register-tag-parser" => .Some(.ReaderRegisterTagParser)
+        "compiler-reader-string-reader" => .Some(.ReaderStringReader)
+        "compiler-reader-with-input" => .Some(.ReaderWithInput)
+        "complement" => .Some(.Complement)
+        "completing" => .Some(.Completing)
+        "concat" => .Some(.Concat)
         "conj" => .Some(.Conj)
         "conj!" => .Some(.ConjBang)
-        "count" => .Some(.Count)
-        "comparator" => .Some(.Comparator)
-        "contains?" => .Some(.Contains)
-        "cloneable?" => .Some(.IsCloneable)
-        "char" => .Some(.Char)
-        "chars" => .Some(.Chars)
-        "char?" => .Some(.IsChar)
-        "coll?" => .Some(.IsColl)
-        "counted?" => .Some(.IsCounted)
-        "chunked-seq?" => .Some(.IsChunkedSeq)
-        "completing" => .Some(.Completing)
-        "clone" => .Some(.Clone)
-        "compare" => .Some(.Compare)
-        "cycle" => .Some(.Cycle)
-        "compare-and-set!" => .Some(.CompareAndSet)
-        "concat" => .Some(.Concat)
-        "constantly" => .Some(.Constantly)
-        "complement" => .Some(.Complement)
-        "comp" => .Some(.Comp)
         "cons" => .Some(.Cons)
-        "checked-aget" => .Some(.CheckedAGet)
-        "checked-aset" => .Some(.CheckedASet)
-        "checked-aget'" => .Some(.CheckedAGetStrict)
-        "checked-aset'" => .Some(.CheckedASetStrict)
-        "chunk-first" => .Some(.ChunkFirst)
-        "chunk-rest" => .Some(.ChunkRest)
-        "chunk-next" => .Some(.ChunkNext)
-        "chunk-cons" => .Some(.ChunkCons)
-        "chunk-buffer" => .Some(.ChunkBuffer)
-        "chunk-append" => .Some(.ChunkAppend)
-        "chunk" => .Some(.Chunk)
-        "cat" => .Some(.Cat)
-        "clj->js" => .Some(.CljToJs)
+        "constantly" => .Some(.Constantly)
+        "contains?" => .Some(.Contains)
+        "count" => .Some(.Count)
+        "counted?" => .Some(.IsCounted)
         "create-ns" => .Some(.CreateNs)
-        "compiler-macro-var*" => .Some(.CompilerMacroVar)
+        "cycle" => .Some(.Cycle)
         _ => .None
     }
 }
 
 priv fn resolve_b100(name: str) -> Option<CoreFnId> {
     match name {
+        "dec" => .Some(.Dec)
+        "dedupe" => .Some(.Dedupe)
+        "default-dispatch-val" => .Some(.DefaultDispatchVal)
+        "delay?" => .Some(.IsDelay)
+        "demunge" => .Some(.Demunge)
+        "deref" => .Some(.Deref)
         "derive" => .Some(.Derive)
         "descendants" => .Some(.Descendants)
-        "default-dispatch-val" => .Some(.DefaultDispatchVal)
+        "disj" => .Some(.Disj)
+        "disj!" => .Some(.DisjBang)
         "dispatch-fn" => .Some(.DispatchFn)
         "dissoc" => .Some(.Dissoc)
-        "disj" => .Some(.Disj)
         "dissoc!" => .Some(.DissocBang)
-        "disj!" => .Some(.DisjBang)
         "distinct" => .Some(.Distinct)
         "distinct?" => .Some(.IsDistinct)
-        "double-array" => .Some(.DoubleArray)
-        "dec" => .Some(.Dec)
-        "double" => .Some(.Double)
-        "doubles" => .Some(.Doubles)
-        "double?" => .Some(.IsDouble)
-        "dedupe" => .Some(.Dedupe)
-        "deref" => .Some(.Deref)
-        "delay?" => .Some(.IsDelay)
-        "drop" => .Some(.Drop)
-        "drop-while" => .Some(.DropWhile)
-        "drop-last" => .Some(.DropLast)
-        "dorun" => .Some(.Dorun)
         "doall" => .Some(.Doall)
-        "demunge" => .Some(.Demunge)
+        "dorun" => .Some(.Dorun)
+        "double" => .Some(.Double)
+        "double-array" => .Some(.DoubleArray)
+        "double?" => .Some(.IsDouble)
+        "doubles" => .Some(.Doubles)
+        "drop" => .Some(.Drop)
+        "drop-last" => .Some(.DropLast)
+        "drop-while" => .Some(.DropWhile)
         _ => .None
     }
 }
 
 priv fn resolve_b101(name: str) -> Option<CoreFnId> {
     match name {
-        "every-pred" => .Some(.EveryPred)
-        "every?" => .Some(.Every)
-        "even?" => .Some(.IsEven)
+        "eduction" => .Some(.Eduction)
+        "empty" => .Some(.Empty)
         "empty?" => .Some(.IsEmpty)
+        "enable-console-print!" => .Some(.EnableConsolePrint)
         "ensure-reduced" => .Some(.EnsureReduced)
         "equiv-map" => .Some(.EquivMap)
-        "empty" => .Some(.Empty)
-        "eduction" => .Some(.Eduction)
-        "es6-iterator-seq" => .Some(.Es6IteratorSeq)
-        "es6-iterator" => .Some(.Es6Iterator)
         "es6-entries-iterator" => .Some(.Es6EntriesIterator)
-        "ex-info" => .Some(.ExInfo)
-        "ex-data" => .Some(.ExData)
-        "ex-message" => .Some(.ExMessage)
-        "ex-cause" => .Some(.ExCause)
+        "es6-iterator" => .Some(.Es6Iterator)
+        "es6-iterator-seq" => .Some(.Es6IteratorSeq)
         "eval" => .Some(.Eval)
-        "enable-console-print!" => .Some(.EnableConsolePrint)
+        "even?" => .Some(.IsEven)
+        "every-pred" => .Some(.EveryPred)
+        "every?" => .Some(.Every)
+        "ex-cause" => .Some(.ExCause)
+        "ex-data" => .Some(.ExData)
+        "ex-info" => .Some(.ExInfo)
+        "ex-message" => .Some(.ExMessage)
         _ => .None
     }
 }
 
 priv fn resolve_b102(name: str) -> Option<CoreFnId> {
     match name {
-        "first" => .Some(.First)
-        "frequencies" => .Some(.Frequencies)
-        "find" => .Some(.Find)
-        "float" => .Some(.Float)
-        "floats" => .Some(.Floats)
-        "float?" => .Some(.IsFloat)
         "false?" => .Some(.IsFalse)
-        "fn?" => .Some(.IsFn)
-        "force" => .Some(.Force)
-        "fnil" => .Some(.Fnil)
         "ffirst" => .Some(.Ffirst)
-        "fnext" => .Some(.Fnext)
         "filter" => .Some(.Filter)
         "filterv" => .Some(.Filterv)
-        "flatten" => .Some(.Flatten)
+        "find" => .Some(.Find)
         "find-ns" => .Some(.FindNs)
+        "first" => .Some(.First)
+        "flatten" => .Some(.Flatten)
+        "float" => .Some(.Float)
+        "float?" => .Some(.IsFloat)
+        "floats" => .Some(.Floats)
         "flush" => .Some(.Flush)
+        "fn?" => .Some(.IsFn)
+        "fnext" => .Some(.Fnext)
+        "fnil" => .Some(.Fnil)
+        "force" => .Some(.Force)
+        "frequencies" => .Some(.Frequencies)
         _ => .None
     }
 }
 
 priv fn resolve_b103(name: str) -> Option<CoreFnId> {
     match name {
-        "get-global-hierarchy" => .Some(.GetGlobalHierarchy)
-        "get-method" => .Some(.GetMethod)
-        "get" => .Some(.Get)
-        "get-in" => .Some(.GetIn)
-        "group-by" => .Some(.GroupBy)
-        "get-validator" => .Some(.GetValidator)
         "gensym" => .Some(.Gensym)
+        "get" => .Some(.Get)
+        "get-global-hierarchy" => .Some(.GetGlobalHierarchy)
+        "get-in" => .Some(.GetIn)
+        "get-method" => .Some(.GetMethod)
+        "get-validator" => .Some(.GetValidator)
+        "group-by" => .Some(.GroupBy)
         _ => .None
     }
 }
 
 priv fn resolve_b104(name: str) -> Option<CoreFnId> {
     match name {
-        "hash-map" => .Some(.HashMap)
-        "hash-set" => .Some(.HashSet)
         "halt-when" => .Some(.HaltWhen)
         "hash" => .Some(.Hash)
         "hash-combine" => .Some(.HashCombine)
-        "hash-ordered-coll" => .Some(.HashOrderedColl)
-        "hash-unordered-coll" => .Some(.HashUnorderedColl)
         "hash-double" => .Some(.HashDouble)
+        "hash-map" => .Some(.HashMap)
+        "hash-ordered-coll" => .Some(.HashOrderedColl)
+        "hash-set" => .Some(.HashSet)
         "hash-string" => .Some(.HashString)
+        "hash-unordered-coll" => .Some(.HashUnorderedColl)
         _ => .None
     }
 }
 
 priv fn resolve_b105(name: str) -> Option<CoreFnId> {
     match name {
-        "isa?" => .Some(.Isa)
-        "int-array" => .Some(.IntArray)
-        "inc" => .Some(.Inc)
-        "int" => .Some(.Int)
-        "ints" => .Some(.Ints)
-        "integer?" => .Some(.IsInteger)
-        "int?" => .Some(.IsInt)
-        "infinite?" => .Some(.IsInfinite)
-        "identity" => .Some(.Identity)
         "ident?" => .Some(.IsIdent)
-        "ifn?" => .Some(.IsIFn)
-        "ifind?" => .Some(.IsIFind)
-        "indexed?" => .Some(.IsIndexed)
-        "iterable?" => .Some(.IsIterable)
-        "implements?" => .Some(.Implements)
-        "inst-ms*" => .Some(.InstMsProtocol)
         "identical?" => .Some(.Identical)
-        "inst?" => .Some(.IsInst)
+        "identity" => .Some(.Identity)
+        "ifind?" => .Some(.IsIFind)
+        "ifn?" => .Some(.IsIFn)
+        "implements?" => .Some(.Implements)
+        "imul" => .Some(.Imul)
+        "inc" => .Some(.Inc)
+        "indexed?" => .Some(.IsIndexed)
+        "infinite?" => .Some(.IsInfinite)
         "inst-ms" => .Some(.InstMs)
-        "iterate" => .Some(.Iterate)
-        "into-array" => .Some(.IntoArray)
+        "inst-ms*" => .Some(.InstMsProtocol)
+        "inst?" => .Some(.IsInst)
+        "instance?" => .Some(.IsInstance)
+        "int" => .Some(.Int)
+        "int-array" => .Some(.IntArray)
+        "int-rotate-left" => .Some(.IntRotateLeft)
+        "int?" => .Some(.IsInt)
+        "integer?" => .Some(.IsInteger)
         "interleave" => .Some(.Interleave)
         "interpose" => .Some(.Interpose)
         "into" => .Some(.Into)
-        "int-rotate-left" => .Some(.IntRotateLeft)
-        "imul" => .Some(.Imul)
+        "into-array" => .Some(.IntoArray)
+        "ints" => .Some(.Ints)
+        "isa?" => .Some(.Isa)
         "iter" => .Some(.Iter)
+        "iterable?" => .Some(.IsIterable)
+        "iterate" => .Some(.Iterate)
         "iteration" => .Some(.Iteration)
-        "instance?" => .Some(.IsInstance)
         _ => .None
     }
 }
 
 priv fn resolve_b106(name: str) -> Option<CoreFnId> {
     match name {
-        "js-symbol?" => .Some(.IsJsSymbol)
-        "js-mod" => .Some(.JsMod)
-        "juxt" => .Some(.Juxt)
-        "js-obj" => .Some(.JsObj)
-        "js-keys" => .Some(.JsKeys)
+        "js->clj" => .Some(.JsToClj)
         "js-delete" => .Some(.JsDelete)
         "js-in" => .Some(.JsIn)
         "js-invoke" => .Some(.JsInvoke)
-        "js->clj" => .Some(.JsToClj)
         "js-iterable?" => .Some(.JsIterable)
+        "js-keys" => .Some(.JsKeys)
+        "js-mod" => .Some(.JsMod)
+        "js-obj" => .Some(.JsObj)
+        "js-symbol?" => .Some(.IsJsSymbol)
+        "juxt" => .Some(.Juxt)
         _ => .None
     }
 }
 
 priv fn resolve_b107(name: str) -> Option<CoreFnId> {
     match name {
-        "keyword" => .Some(.Keyword)
-        "keyword?" => .Some(.IsKeyword)
-        "keyword-identical?" => .Some(.KeywordIdentical)
-        "key" => .Some(.KeyProtocol)
-        "keys" => .Some(.Keys)
         "keep" => .Some(.Keep)
         "keep-indexed" => .Some(.KeepIndexed)
+        "key" => .Some(.KeyProtocol)
         "key->js" => .Some(.KeyToJs)
+        "keys" => .Some(.Keys)
+        "keyword" => .Some(.Keyword)
+        "keyword-identical?" => .Some(.KeywordIdentical)
+        "keyword?" => .Some(.IsKeyword)
         _ => .None
     }
 }
 
 priv fn resolve_b108(name: str) -> Option<CoreFnId> {
     match name {
-        "list" => .Some(.List)
-        "long-array" => .Some(.LongArray)
-        "long" => .Some(.Long)
-        "longs" => .Some(.Longs)
-        "list?" => .Some(.IsList)
-        "list*" => .Some(.ListStar)
         "last" => .Some(.Last)
+        "list" => .Some(.List)
+        "list*" => .Some(.ListStar)
+        "list?" => .Some(.IsList)
         "load-file" => .Some(.LoadFile)
+        "long" => .Some(.Long)
+        "long-array" => .Some(.LongArray)
+        "longs" => .Some(.Longs)
         _ => .None
     }
 }
 
 priv fn resolve_b109(name: str) -> Option<CoreFnId> {
     match name {
-        "make-hierarchy" => .Some(.MakeHierarchy)
-        "methods" => .Some(.Methods)
-        "merge" => .Some(.Merge)
-        "merge-with" => .Some(.MergeWith)
-        "min-key" => .Some(.MinKey)
-        "max-key" => .Some(.MaxKey)
-        "memoize" => .Some(.Memoize)
-        "max" => .Some(.Max)
-        "min" => .Some(.Min)
-        "mod" => .Some(.Mod)
-        "map?" => .Some(.IsMap)
-        "map-entry?" => .Some(.IsMapEntry)
-        "meta" => .Some(.Meta)
-        "mk-bound-fn" => .Some(.MkBoundFn)
-        "make-array" => .Some(.MakeArray)
-        "map" => .Some(.MapSeq)
-        "map-indexed" => .Some(.MapIndexed)
-        "mapcat" => .Some(.Mapcat)
-        "mapv" => .Some(.Mapv)
-        "mix-collection-hash" => .Some(.MixCollectionHash)
-        "munge-str" => .Some(.MungeStr)
-        "munge" => .Some(.Munge)
         "macroexpand" => .Some(.Macroexpand)
         "macroexpand-1" => .Some(.Macroexpand1)
+        "make-array" => .Some(.MakeArray)
+        "make-hierarchy" => .Some(.MakeHierarchy)
+        "map" => .Some(.MapSeq)
+        "map-entry?" => .Some(.IsMapEntry)
+        "map-indexed" => .Some(.MapIndexed)
+        "map?" => .Some(.IsMap)
+        "mapcat" => .Some(.Mapcat)
+        "mapv" => .Some(.Mapv)
+        "max" => .Some(.Max)
+        "max-key" => .Some(.MaxKey)
+        "memoize" => .Some(.Memoize)
+        "merge" => .Some(.Merge)
+        "merge-with" => .Some(.MergeWith)
+        "meta" => .Some(.Meta)
+        "methods" => .Some(.Methods)
+        "min" => .Some(.Min)
+        "min-key" => .Some(.MinKey)
+        "mix-collection-hash" => .Some(.MixCollectionHash)
+        "mk-bound-fn" => .Some(.MkBoundFn)
+        "mod" => .Some(.Mod)
+        "munge" => .Some(.Munge)
+        "munge-str" => .Some(.MungeStr)
         _ => .None
     }
 }
 
 priv fn resolve_b110(name: str) -> Option<CoreFnId> {
     match name {
-        "next" => .Some(.Next)
         "name" => .Some(.Name)
         "namespace" => .Some(.Namespace)
-        "nth" => .Some(.Nth)
-        "neg?" => .Some(.IsNegative)
-        "neg-int?" => .Some(.IsNegativeInt)
         "nat-int?" => .Some(.IsNaturalInt)
-        "number?" => .Some(.IsNumber)
-        "nil?" => .Some(.IsNil)
-        "not" => .Some(.Not)
-        "not=" => .Some(.NotEqual)
-        "nthrest" => .Some(.Nthrest)
-        "nthnext" => .Some(.Nthnext)
+        "neg-int?" => .Some(.IsNegativeInt)
+        "neg?" => .Some(.IsNegative)
+        "newline" => .Some(.Newline)
+        "next" => .Some(.Next)
         "nfirst" => .Some(.Nfirst)
+        "nil?" => .Some(.IsNil)
         "nnext" => .Some(.Nnext)
-        "not-every?" => .Some(.NotEvery)
+        "not" => .Some(.Not)
         "not-any?" => .Some(.NotAny)
         "not-empty" => .Some(.NotEmpty)
-        "newline" => .Some(.Newline)
+        "not-every?" => .Some(.NotEvery)
+        "not=" => .Some(.NotEqual)
         "ns-name" => .Some(.NsName)
+        "nth" => .Some(.Nth)
+        "nthnext" => .Some(.Nthnext)
+        "nthrest" => .Some(.Nthrest)
+        "number?" => .Some(.IsNumber)
         _ => .None
     }
 }
@@ -1517,8 +1517,8 @@ priv fn resolve_b110(name: str) -> Option<CoreFnId> {
 priv fn resolve_b111(name: str) -> Option<CoreFnId> {
     match name {
         "object-array" => .Some(.ObjectArray)
-        "odd?" => .Some(.IsOdd)
         "object?" => .Some(.IsObject)
+        "odd?" => .Some(.IsOdd)
         _ => .None
     }
 }
@@ -1526,236 +1526,236 @@ priv fn resolve_b111(name: str) -> Option<CoreFnId> {
 priv fn resolve_b112(name: str) -> Option<CoreFnId> {
     match name {
         "parents" => .Some(.Parents)
-        "prefer-method" => .Some(.PreferMethod)
-        "prefers" => .Some(.Prefers)
-        "persistent!" => .Some(.PersistentBang)
-        "pop!" => .Some(.PopBang)
-        "parse-long" => .Some(.ParseLong)
-        "parse-double" => .Some(.ParseDouble)
-        "parse-uuid" => .Some(.ParseUuid)
         "parse-boolean" => .Some(.ParseBoolean)
-        "pos?" => .Some(.IsPositive)
-        "pos-int?" => .Some(.IsPositiveInt)
-        "peek" => .Some(.Peek)
-        "pop" => .Some(.Pop)
-        "pr-str" => .Some(.PrStr)
-        "pr-str*" => .Some(.PrStrStar)
-        "prim-seq" => .Some(.PrimSeq)
+        "parse-double" => .Some(.ParseDouble)
+        "parse-long" => .Some(.ParseLong)
+        "parse-uuid" => .Some(.ParseUuid)
         "partial" => .Some(.Partial)
         "partition" => .Some(.Partition)
         "partition-all" => .Some(.PartitionAll)
         "partition-by" => .Some(.PartitionBy)
-        "print" => .Some(.Print)
-        "println-str" => .Some(.PrintlnStr)
-        "print-str" => .Some(.PrintStr)
-        "prn-str" => .Some(.PrnStr)
-        "pr" => .Some(.Pr)
-        "prn" => .Some(.Prn)
-        "println" => .Some(.Println)
-        "partitionv-all" => .Some(.PartitionVAll)
         "partitionv" => .Some(.PartitionV)
-        "pr-str-with-opts" => .Some(.PrStrWithOpts)
-        "prn-str-with-opts" => .Some(.PrnStrWithOpts)
-        "pr-sequential-writer" => .Some(.PrSequentialWriter)
+        "partitionv-all" => .Some(.PartitionVAll)
+        "peek" => .Some(.Peek)
+        "persistent!" => .Some(.PersistentBang)
+        "pop" => .Some(.Pop)
+        "pop!" => .Some(.PopBang)
+        "pos-int?" => .Some(.IsPositiveInt)
+        "pos?" => .Some(.IsPositive)
+        "pr" => .Some(.Pr)
         "pr-seq-writer" => .Some(.PrSeqWriter)
+        "pr-sequential-writer" => .Some(.PrSequentialWriter)
+        "pr-str" => .Some(.PrStr)
+        "pr-str*" => .Some(.PrStrStar)
+        "pr-str-with-opts" => .Some(.PrStrWithOpts)
         "pr-writer" => .Some(.PrWriterFn)
+        "prefer-method" => .Some(.PreferMethod)
+        "prefers" => .Some(.Prefers)
+        "prim-seq" => .Some(.PrimSeq)
+        "print" => .Some(.Print)
         "print-map" => .Some(.PrintMap)
-        "print-prefix-map" => .Some(.PrintPrefixMap)
         "print-meta?" => .Some(.PrintMetaQ)
+        "print-prefix-map" => .Some(.PrintPrefixMap)
+        "print-str" => .Some(.PrintStr)
+        "println" => .Some(.Println)
+        "println-str" => .Some(.PrintlnStr)
+        "prn" => .Some(.Prn)
+        "prn-str" => .Some(.PrnStr)
+        "prn-str-with-opts" => .Some(.PrnStrWithOpts)
         _ => .None
     }
 }
 
 priv fn resolve_b113(name: str) -> Option<CoreFnId> {
     match name {
-        "quot" => .Some(.Quot)
         "qualified-ident?" => .Some(.IsQualifiedIdent)
         "qualified-keyword?" => .Some(.IsQualifiedKeyword)
         "qualified-symbol?" => .Some(.IsQualifiedSymbol)
+        "quot" => .Some(.Quot)
         _ => .None
     }
 }
 
 priv fn resolve_b114(name: str) -> Option<CoreFnId> {
     match name {
-        "remove-all-methods" => .Some(.RemoveAllMethods)
-        "remove-method" => .Some(.RemoveMethod)
-        "read-string" => .Some(.ReadString)
-        "read" => .Some(.Read)
-        "read-line" => .Some(.ReadLine)
-        "rest" => .Some(.Rest)
-        "req!" => .Some(.RequiredGet)
-        "reductions" => .Some(.Reductions)
-        "replace" => .Some(.Replace)
         "rand" => .Some(.Rand)
         "rand-int" => .Some(.RandInt)
         "rand-nth" => .Some(.RandNth)
-        "reduce" => .Some(.Reduce)
-        "rem" => .Some(.Rem)
-        "reduceable?" => .Some(.IsReduceable)
-        "reversible?" => .Some(.IsReversible)
-        "record?" => .Some(.IsRecord)
         "random-sample" => .Some(.RandomSample)
+        "random-uuid" => .Some(.RandomUuid)
+        "range" => .Some(.Range)
+        "ranged-iterator" => .Some(.RangedIteratorHelper)
+        "re-find" => .Some(.ReFind)
+        "re-matches" => .Some(.ReMatches)
+        "re-pattern" => .Some(.RePattern)
+        "re-seq" => .Some(.ReSeq)
+        "read" => .Some(.Read)
+        "read-line" => .Some(.ReadLine)
+        "read-string" => .Some(.ReadString)
+        "realized?" => .Some(.Realized)
+        "record?" => .Some(.IsRecord)
+        "reduce" => .Some(.Reduce)
+        "reduce-kv" => .Some(.ReduceKv)
+        "reduceable?" => .Some(.IsReduceable)
         "reduced" => .Some(.Reduced)
         "reduced?" => .Some(.IsReduced)
-        "realized?" => .Some(.Realized)
-        "rsubseq" => .Some(.Rsubseq)
-        "reset-meta!" => .Some(.ResetMeta)
-        "reduce-kv" => .Some(.ReduceKv)
-        "rseq" => .Some(.Rseq)
-        "repeat" => .Some(.Repeat)
-        "reset!" => .Some(.Reset)
-        "reset-vals!" => .Some(.ResetVals)
-        "remove-watch" => .Some(.RemoveWatch)
-        "re-pattern" => .Some(.RePattern)
-        "re-find" => .Some(.ReFind)
-        "re-seq" => .Some(.ReSeq)
-        "re-matches" => .Some(.ReMatches)
+        "reductions" => .Some(.Reductions)
         "regexp?" => .Some(.IsRegex)
-        "range" => .Some(.Range)
-        "reverse" => .Some(.Reverse)
-        "run!" => .Some(.Run)
-        "repeatedly" => .Some(.Repeatedly)
-        "replicate" => .Some(.Replicate)
+        "rem" => .Some(.Rem)
         "remove" => .Some(.Remove)
-        "random-uuid" => .Some(.RandomUuid)
-        "ranged-iterator" => .Some(.RangedIteratorHelper)
+        "remove-all-methods" => .Some(.RemoveAllMethods)
+        "remove-method" => .Some(.RemoveMethod)
         "remove-tap" => .Some(.RemoveTap)
+        "remove-watch" => .Some(.RemoveWatch)
+        "repeat" => .Some(.Repeat)
+        "repeatedly" => .Some(.Repeatedly)
+        "replace" => .Some(.Replace)
+        "replicate" => .Some(.Replicate)
+        "req!" => .Some(.RequiredGet)
+        "reset!" => .Some(.Reset)
+        "reset-meta!" => .Some(.ResetMeta)
+        "reset-vals!" => .Some(.ResetVals)
+        "rest" => .Some(.Rest)
+        "reverse" => .Some(.Reverse)
+        "reversible?" => .Some(.IsReversible)
+        "rseq" => .Some(.Rseq)
+        "rsubseq" => .Some(.Rsubseq)
+        "run!" => .Some(.Run)
         _ => .None
     }
 }
 
 priv fn resolve_b115(name: str) -> Option<CoreFnId> {
     match name {
-        "supers" => .Some(.Supers)
-        "symbol" => .Some(.Symbol)
-        "seq" => .Some(.Seq)
-        "seq-to-map-for-destructuring" => .Some(.SeqToMap)
-        "subs" => .Some(.Subs)
+        "satisfies?" => .Some(.Satisfies)
+        "second" => .Some(.Second)
         "select-keys" => .Some(.SelectKeys)
-        "some-vals" => .Some(.SomeVals)
-        "sort" => .Some(.Sort)
-        "sort-by" => .Some(.SortBy)
-        "some-fn" => .Some(.SomeFn)
-        "special-symbol?" => .Some(.IsSpecialSymbol)
+        "seq" => .Some(.Seq)
+        "seq-iter" => .Some(.SeqIterHelper)
+        "seq-to-map-for-destructuring" => .Some(.SeqToMap)
+        "seq?" => .Some(.IsSeq)
+        "seqable?" => .Some(.IsSeqable)
+        "sequence" => .Some(.Sequence)
+        "sequential?" => .Some(.IsSequential)
         "set" => .Some(.Set)
+        "set-print-err-fn!" => .Some(.SetPrintErrFn)
+        "set-print-fn!" => .Some(.SetPrintFn)
+        "set-validator!" => .Some(.SetValidator)
+        "set?" => .Some(.IsSet)
         "short" => .Some(.Short)
         "shorts" => .Some(.Shorts)
-        "some?" => .Some(.IsSome)
-        "string?" => .Some(.IsString)
-        "symbol?" => .Some(.IsSymbol)
+        "shuffle" => .Some(.Shuffle)
         "simple-ident?" => .Some(.IsSimpleIdent)
         "simple-keyword?" => .Some(.IsSimpleKeyword)
         "simple-symbol?" => .Some(.IsSimpleSymbol)
-        "symbol-identical?" => .Some(.SymbolIdentical)
-        "seq?" => .Some(.IsSeq)
-        "seqable?" => .Some(.IsSeqable)
-        "sequential?" => .Some(.IsSequential)
-        "set?" => .Some(.IsSet)
-        "sorted?" => .Some(.IsSorted)
+        "some" => .Some(.Some)
+        "some-fn" => .Some(.SomeFn)
+        "some-vals" => .Some(.SomeVals)
+        "some?" => .Some(.IsSome)
+        "sort" => .Some(.Sort)
+        "sort-by" => .Some(.SortBy)
         "sorted-map" => .Some(.SortedMap)
         "sorted-map-by" => .Some(.SortedMapBy)
         "sorted-set" => .Some(.SortedSet)
         "sorted-set-by" => .Some(.SortedSetBy)
-        "subseq" => .Some(.Subseq)
-        "satisfies?" => .Some(.Satisfies)
-        "subvec" => .Some(.Subvec)
-        "swap!" => .Some(.Swap)
-        "swap-vals!" => .Some(.SwapVals)
-        "set-validator!" => .Some(.SetValidator)
-        "str" => .Some(.Str)
-        "str_" => .Some(.Str)
-        "sequence" => .Some(.Sequence)
-        "second" => .Some(.Second)
-        "some" => .Some(.Some)
+        "sorted?" => .Some(.IsSorted)
+        "special-symbol?" => .Some(.IsSpecialSymbol)
         "split-at" => .Some(.SplitAt)
         "split-with" => .Some(.SplitWith)
-        "shuffle" => .Some(.Shuffle)
         "splitv-at" => .Some(.SplitVAt)
-        "seq-iter" => .Some(.SeqIterHelper)
-        "system-time" => .Some(.SystemTime)
-        "set-print-fn!" => .Some(.SetPrintFn)
-        "set-print-err-fn!" => .Some(.SetPrintErrFn)
+        "str" => .Some(.Str)
+        "str_" => .Some(.Str)
         "string-print" => .Some(.StringPrint)
+        "string?" => .Some(.IsString)
+        "subs" => .Some(.Subs)
+        "subseq" => .Some(.Subseq)
+        "subvec" => .Some(.Subvec)
+        "supers" => .Some(.Supers)
+        "swap!" => .Some(.Swap)
+        "swap-vals!" => .Some(.SwapVals)
+        "symbol" => .Some(.Symbol)
+        "symbol-identical?" => .Some(.SymbolIdentical)
+        "symbol?" => .Some(.IsSymbol)
+        "system-time" => .Some(.SystemTime)
         _ => .None
     }
 }
 
 priv fn resolve_b116(name: str) -> Option<CoreFnId> {
     match name {
-        "transient" => .Some(.Transient)
-        "to-array-2d" => .Some(.ToArray2d)
-        "trampoline" => .Some(.Trampoline)
-        "true?" => .Some(.IsTrue)
-        "transduce" => .Some(.Transduce)
-        "type" => .Some(.Type)
+        "tagged-literal" => .Some(.TaggedLiteral)
+        "tagged-literal?" => .Some(.IsTaggedLiteral)
         "take" => .Some(.Take)
-        "to-array" => .Some(.ToArray)
-        "take-while" => .Some(.TakeWhile)
         "take-last" => .Some(.TakeLast)
         "take-nth" => .Some(.TakeNth)
-        "test" => .Some(.Test)
-        "tree-seq" => .Some(.TreeSeq)
-        "tagged-literal?" => .Some(.IsTaggedLiteral)
-        "tagged-literal" => .Some(.TaggedLiteral)
-        "the-ns" => .Some(.TheNs)
+        "take-while" => .Some(.TakeWhile)
         "tap>" => .Some(.TapGreater)
+        "test" => .Some(.Test)
+        "the-ns" => .Some(.TheNs)
+        "to-array" => .Some(.ToArray)
+        "to-array-2d" => .Some(.ToArray2d)
+        "trampoline" => .Some(.Trampoline)
+        "transduce" => .Some(.Transduce)
+        "transient" => .Some(.Transient)
+        "tree-seq" => .Some(.TreeSeq)
+        "true?" => .Some(.IsTrue)
+        "type" => .Some(.Type)
         _ => .None
     }
 }
 
 priv fn resolve_b117(name: str) -> Option<CoreFnId> {
     match name {
-        "underive" => .Some(.Underive)
-        "update-in" => .Some(.UpdateIn)
-        "update-vals" => .Some(.UpdateVals)
-        "update-keys" => .Some(.UpdateKeys)
-        "unchecked-int" => .Some(.UncheckedInt)
-        "unchecked-long" => .Some(.UncheckedLong)
-        "unchecked-byte" => .Some(.UncheckedByte)
-        "unchecked-char" => .Some(.UncheckedChar)
-        "unchecked-short" => .Some(.UncheckedShort)
-        "unchecked-float" => .Some(.UncheckedFloat)
-        "unchecked-double" => .Some(.UncheckedDouble)
         "unchecked-add" => .Some(.UncheckedAdd)
         "unchecked-add-int" => .Some(.UncheckedAddInt)
-        "unchecked-subtract" => .Some(.UncheckedSubtract)
-        "unchecked-subtract-int" => .Some(.UncheckedSubtractInt)
-        "unchecked-multiply" => .Some(.UncheckedMultiply)
-        "unchecked-multiply-int" => .Some(.UncheckedMultiplyInt)
-        "unchecked-divide-int" => .Some(.UncheckedDivideInt)
-        "unchecked-inc" => .Some(.UncheckedInc)
-        "unchecked-inc-int" => .Some(.UncheckedIncInt)
+        "unchecked-byte" => .Some(.UncheckedByte)
+        "unchecked-char" => .Some(.UncheckedChar)
         "unchecked-dec" => .Some(.UncheckedDec)
         "unchecked-dec-int" => .Some(.UncheckedDecInt)
+        "unchecked-divide-int" => .Some(.UncheckedDivideInt)
+        "unchecked-double" => .Some(.UncheckedDouble)
+        "unchecked-float" => .Some(.UncheckedFloat)
+        "unchecked-get" => .Some(.UncheckedGet)
+        "unchecked-inc" => .Some(.UncheckedInc)
+        "unchecked-inc-int" => .Some(.UncheckedIncInt)
+        "unchecked-int" => .Some(.UncheckedInt)
+        "unchecked-long" => .Some(.UncheckedLong)
+        "unchecked-multiply" => .Some(.UncheckedMultiply)
+        "unchecked-multiply-int" => .Some(.UncheckedMultiplyInt)
         "unchecked-negate" => .Some(.UncheckedNegate)
         "unchecked-negate-int" => .Some(.UncheckedNegateInt)
         "unchecked-remainder-int" => .Some(.UncheckedRemainderInt)
-        "unsigned-bit-shift-right" => .Some(.UnsignedBitShiftRight)
-        "undefined?" => .Some(.IsUndefined)
-        "unreduced" => .Some(.Unreduced)
-        "update" => .Some(.Update)
-        "uuid?" => .Some(.IsUuid)
-        "uuid" => .Some(.Uuid)
-        "unchecked-get" => .Some(.UncheckedGet)
         "unchecked-set" => .Some(.UncheckedSet)
+        "unchecked-short" => .Some(.UncheckedShort)
+        "unchecked-subtract" => .Some(.UncheckedSubtract)
+        "unchecked-subtract-int" => .Some(.UncheckedSubtractInt)
+        "undefined?" => .Some(.IsUndefined)
+        "underive" => .Some(.Underive)
+        "unreduced" => .Some(.Unreduced)
+        "unsigned-bit-shift-right" => .Some(.UnsignedBitShiftRight)
+        "update" => .Some(.Update)
+        "update-in" => .Some(.UpdateIn)
+        "update-keys" => .Some(.UpdateKeys)
+        "update-vals" => .Some(.UpdateVals)
         "uri?" => .Some(.IsUri)
+        "uuid" => .Some(.Uuid)
+        "uuid?" => .Some(.IsUuid)
         _ => .None
     }
 }
 
 priv fn resolve_b118(name: str) -> Option<CoreFnId> {
     match name {
-        "vector" => .Some(.Vector)
-        "vector?" => .Some(.IsVector)
-        "vary-meta" => .Some(.VaryMeta)
         "val" => .Some(.ValProtocol)
         "vals" => .Some(.Vals)
+        "var?" => .Some(.IsVar)
+        "vary-meta" => .Some(.VaryMeta)
+        "vec" => .Some(.Vec)
+        "vector" => .Some(.Vector)
+        "vector?" => .Some(.IsVector)
         "volatile!" => .Some(.Volatile)
         "volatile?" => .Some(.IsVolatile)
         "vreset!" => .Some(.VReset)
-        "vec" => .Some(.Vec)
-        "var?" => .Some(.IsVar)
         _ => .None
     }
 }
@@ -1770,8 +1770,8 @@ priv fn resolve_b119(name: str) -> Option<CoreFnId> {
 
 priv fn resolve_b122(name: str) -> Option<CoreFnId> {
     match name {
-        "zipmap" => .Some(.Zipmap)
         "zero?" => .Some(.IsZero)
+        "zipmap" => .Some(.Zipmap)
         _ => .None
     }
 }
@@ -2561,29 +2561,7 @@ pub fn CoreFnId.variant_name(id: CoreFnId) -> str {
 
 pub fn CoreFnId.runtime_name(id: CoreFnId) -> str {
     match id {
-        .EdnReadString => "ednReadString"
-        .EdnRead => "ednRead"
-        .ReaderReadString => "readerReadString"
-        .ReaderRead => "readerRead"
-        .ReaderStringReader => "readerStringReader"
-        .ReaderReadLine => "readerReadLine"
-        .ReaderInputProvider => "readerInputProvider"
-        .ReaderParseTimestampFields => "readerParseTimestampFields"
-        .ReaderParseTimestamp => "readerParseTimestamp"
-        .ReaderInitialTagTable => "readerInitialTagTable"
-        .ReaderRegisterTagParser => "readerRegisterTagParser"
-        .ReaderDeregisterTagParser => "readerDeregisterTagParser"
-        .ReaderRegisterDefaultTagParser => "readerRegisterDefaultTagParser"
-        .ReaderDeregisterDefaultTagParser => "readerDeregisterDefaultTagParser"
-        .ReaderCurrentInputValue => "readerCurrentInputValue"
-        .ReaderCurrentInput => "readerCurrentInput"
-        .ReaderWithInput => "readerWithInput"
-        .ReaderClose => "readerClose"
-        .ReadString => "readString"
-        .Read => "read"
-        .ReadLine => "readLine"
-        .Gensym => "gensym"
-        .CommandLineArgs => "commandLineArgs"
+        .ExecTapFn => "execTapFn"
         .NamespaceClass => "Namespace"
         .TaggedLiteralType => "TaggedLiteral"
         .IteratorInit => "iteratorInit"
@@ -2611,7 +2589,6 @@ pub fn CoreFnId.runtime_name(id: CoreFnId) -> str {
         .CurrentNs => "currentNs"
         .Assertions => "assertions"
         .CompilerMacroVar => "compilerMacroVar"
-        .ExecTapFn => "execTapFn"
         .SystemTime => "systemTime"
         .AddTap => "addTap"
         .RemoveTap => "removeTap"
@@ -2634,15 +2611,6 @@ pub fn CoreFnId.runtime_name(id: CoreFnId) -> str {
         .PrintMetaQ => "printMetaQ"
         .EnableConsolePrint => "enableConsolePrint"
         .PrintFnBodies => "printFnBodies"
-        .PrintErrFn => "printErrFn"
-        .ReplOne => "replOne"
-        .ReplTwo => "replTwo"
-        .ReplThree => "replThree"
-        .ReplError => "replError"
-        .SourceFile => "sourceFile"
-        .Eval => "eval"
-        .Macroexpand => "macroexpand"
-        .Macroexpand1 => "macroexpand1"
         .MultiFn => "MultiFn"
         .IMultiFn => "IMultiFn"
         .MakeHierarchy => "makeHierarchy"
@@ -2672,6 +2640,38 @@ pub fn CoreFnId.runtime_name(id: CoreFnId) -> str {
         .DefaultDispatchValProtocol => "defaultDispatchVal"
         .DispatchFn => "dispatchFn"
         .DispatchFnProtocol => "dispatchFn"
+        .EdnReadString => "ednReadString"
+        .EdnRead => "ednRead"
+        .ReaderReadString => "readerReadString"
+        .ReaderRead => "readerRead"
+        .ReaderStringReader => "readerStringReader"
+        .ReaderReadLine => "readerReadLine"
+        .ReaderInputProvider => "readerInputProvider"
+        .ReaderParseTimestampFields => "readerParseTimestampFields"
+        .ReaderParseTimestamp => "readerParseTimestamp"
+        .ReaderInitialTagTable => "readerInitialTagTable"
+        .ReaderRegisterTagParser => "readerRegisterTagParser"
+        .ReaderDeregisterTagParser => "readerDeregisterTagParser"
+        .ReaderRegisterDefaultTagParser => "readerRegisterDefaultTagParser"
+        .ReaderDeregisterDefaultTagParser => "readerDeregisterDefaultTagParser"
+        .ReaderCurrentInputValue => "readerCurrentInputValue"
+        .ReaderCurrentInput => "readerCurrentInput"
+        .ReaderWithInput => "readerWithInput"
+        .ReaderClose => "readerClose"
+        .ReadString => "readString"
+        .Read => "read"
+        .ReadLine => "readLine"
+        .Gensym => "gensym"
+        .CommandLineArgs => "commandLineArgs"
+        .PrintErrFn => "printErrFn"
+        .ReplOne => "replOne"
+        .ReplTwo => "replTwo"
+        .ReplThree => "replThree"
+        .ReplError => "replError"
+        .SourceFile => "sourceFile"
+        .Eval => "eval"
+        .Macroexpand => "macroexpand"
+        .Macroexpand1 => "macroexpand1"
         .Keyword => "keyword"
         .Symbol => "symbol"
         .Vector => "vector"
@@ -3087,8 +3087,8 @@ pub fn CoreFnId.runtime_name(id: CoreFnId) -> str {
         .Uuid => "uuid"
         .RePattern => "rePattern"
         .ReFind => "reFind"
-        .ReSeq => "reSeq"
         .ReMatches => "reMatches"
+        .ReSeq => "reSeq"
         .IsRegex => "isRegex"
         .Vec => "vec"
         .Concat => "concat"
@@ -4796,22 +4796,15 @@ pub fn CoreFnId.from_row(row: u64) -> Option<CoreFnId> {
 
 pub fn CoreFnId.accepts_direct_arity(id: CoreFnId, arity: u64) -> bool {
     match id {
-        .SystemTime | .AllNs | .Flush | .EnableConsolePrint => arity == 0
-        .FindNs | .NsName | .TheNs | .AddTap | .RemoveTap | .TapGreater | .LoadFile | .SetPrintFn | .SetPrintErrFn | .StringPrint => arity == 1
-        .CreateNs => arity == 1 || arity == 2
-        .PrimSeq => arity == 1 || arity == 2
-        .NamespaceClass | .CompilerMacroVar => arity == 2
+        .NamespaceClass | .CompilerMacroVar | .UncheckedRemainderInt | .JsMod | .BitClear | .BitFlip | .BitSet | .BitTest | .BitShiftLeft | .BitShiftRight | .BitShiftRightZeroFill | .UnsignedBitShiftRight | .Identical | .JsDelete | .JsIn | .UncheckedGet | .IsInstance => arity == 2
+        .CreateNs | .PrimSeq => arity == 1 || arity == 2
+        .FindNs | .NsName | .TheNs | .AddTap | .RemoveTap | .TapGreater | .LoadFile | .SetPrintFn | .SetPrintErrFn | .StringPrint | .Eval | .Macroexpand | .Macroexpand1 | .Inc | .Dec | .Int | .Byte | .Short | .Float | .Double | .UncheckedByte | .UncheckedChar | .UncheckedShort | .UncheckedFloat | .UncheckedDouble | .UncheckedInc | .UncheckedIncInt | .UncheckedDec | .UncheckedDecInt | .UncheckedNegate | .UncheckedNegateInt | .BitNot | .IsZero | .IsPositive | .IsNegative | .IsNumber | .IsTrue | .IsFalse | .IsNil | .IsSome | .IsUndefined | .IsString | .ALength => arity == 1
+        .AllNs | .SystemTime | .Flush | .EnableConsolePrint => arity == 0
         .Gensym => arity <= 1
-        .Eval | .Macroexpand | .Macroexpand1 => arity == 1
-        .AGet => arity >= 2
-        .ASet => arity >= 3
-        .UncheckedGet | .JsDelete | .JsIn => arity == 2
-        .UncheckedSet => arity == 3
-        .ALength => arity == 1
         .Subtract | .Divide | .Less | .LessEqual | .Greater | .GreaterEqual | .NumericEqual | .UncheckedSubtract | .UncheckedSubtractInt | .UncheckedDivideInt => arity >= 1
-        .BitXor | .BitAnd | .BitOr | .BitAndNot => arity >= 2
-        .Inc | .Dec | .Int | .Byte | .Short | .Float | .Double | .UncheckedByte | .UncheckedChar | .UncheckedShort | .UncheckedFloat | .UncheckedDouble | .UncheckedInc | .UncheckedIncInt | .UncheckedDec | .UncheckedDecInt | .UncheckedNegate | .UncheckedNegateInt | .BitNot | .IsZero | .IsPositive | .IsNegative | .IsNil | .IsSome | .IsUndefined | .IsNumber | .IsTrue | .IsFalse | .IsString => arity == 1
-        .JsMod | .UncheckedRemainderInt | .BitClear | .BitFlip | .BitSet | .BitTest | .BitShiftLeft | .BitShiftRight | .BitShiftRightZeroFill | .UnsignedBitShiftRight | .Identical | .IsInstance => arity == 2
+        .BitXor | .BitAnd | .BitOr | .BitAndNot | .AGet => arity >= 2
+        .ASet => arity >= 3
+        .UncheckedSet => arity == 3
         _ => true
     }
 }
