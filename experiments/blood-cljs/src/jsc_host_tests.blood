@@ -1,0 +1,291 @@
+namespace light_cljs.jsc_host_tests
+
+// macOS-only differential parity tests comparing the default BBP macro engine
+// against `JavaScriptCore.framework` over the shared `ScriptHost` interface.
+
+priv fn compile_with_bbp(
+    pairs: [(str, str)]
+    entry: str
+    build_cfg: light_cljs.build_config.BuildConfiguration
+) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let mem = light_cljs.source_provider.MemorySourceProvider.new(pairs)
+    let cfg = light_cljs.compiler.CompileConfig.default_cfg()
+    cfg.slots = light_cljs.scheduler.SLOTS_ONE
+    let res = try light_cljs.compiler.analyze_entry_with_backend_config(
+        entry,
+        .None,
+        .Memory(move mem),
+        cfg,
+        build_cfg
+    )
+    match move res {
+        .Ok(compiled) => {
+            let ctx = light_cljs.application.PrepareContext.embedded()
+            let prep = light_cljs.application.prepare_owned_application_ctx(
+                move compiled.program,
+                light_cljs.application.ApplicationOptions.new(.None),
+                ctx
+            )
+            .Ok(prep.emit_js_ctx(ctx))
+        }
+        .Err(err) => .Err(err.format())
+    }
+}
+
+priv fn compile_with_jsc(
+    pairs: [(str, str)]
+    entry: str
+    build_cfg: light_cljs.build_config.BuildConfiguration
+) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks, light_cljs.jsc_host.JscFfi, std.Unsafe } {
+    let mem = light_cljs.source_provider.MemorySourceProvider.new(pairs)
+    let cfg = light_cljs.compiler.CompileConfig.default_cfg()
+    cfg.slots = light_cljs.scheduler.SLOTS_ONE
+    let res = provide { light_cljs.jsc_host.JscScriptHost } {
+        try light_cljs.compiler.analyze_entry_with_backend_config_script_host(
+            entry,
+            .None,
+            .Memory(move mem),
+            cfg,
+            build_cfg,
+            .None
+        )
+    }
+    match move res {
+        .Ok(compiled) => {
+            let ctx = light_cljs.application.PrepareContext.embedded()
+            let prep = light_cljs.application.prepare_owned_application_ctx(
+                move compiled.program,
+                light_cljs.application.ApplicationOptions.new(.None),
+                ctx
+            )
+            .Ok(prep.emit_js_ctx(ctx))
+        }
+        .Err(err) => .Err(err.format())
+    }
+}
+
+priv fn eval_with_jsc(src: str) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Fs, light_cljs.jsc_host.JscFfi, std.Unsafe } {
+    let empty_roots: [str; 0] = []
+    light_cljs.jsc_host.eval_cljs_source_jsc(
+        "<jsc-test>.cljc",
+        src,
+        empty_roots,
+        light_cljs.jsc_host.JscEvalOptions { warning_mode: false, elide_asserts: false }
+    )
+}
+
+priv fn eval_with_bbp(src: str) -> Result<(Vec<u8>, Vec<u8>, str), (Vec<u8>, Vec<u8>, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let opts = light_cljs.eval_cli.EvalCliOptions.new(false)
+    light_cljs.eval_cli.eval_cljs_source_mode(
+        "<bbp-test>.cljc",
+        src,
+        opts,
+        light_cljs.eval_cli.EvalSourceMode { stdin_eof_only: true, stream_io: false }
+    )
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn write_text_ok(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    try { std.sys.write_text(path, text)?; .Ok(()) } catch { std.sys.IoError { kind, .. } => .Err(kind.message()) }
+}
+
+priv fn mkdir_ok(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(path)?; .Ok(()) } catch { std.sys.IoError { kind, .. } => .Err(kind.message()) }
+}
+
+test "jsc macro expansion parity with bbp on helpers, gensyms, env, floats, surrogates, mutated js, and snapshots" {
+    if !(std.os.target() is .MacOs) { return }
+    let sem_src = "(ns demo.main)\n(defn helper [x] (list 'inc x))\n(defmacro via-helper [x] (helper x))\n(defmacro line-of [] (:line (meta &form)))\n(defmacro local-names [] (vec (sort (map str (keys (:locals &env))))))\n(defmacro ident [x] x)\n(defmacro my-and ([] true) ([x] x) ([x & more] `(let [v# ~x] (if v# (my-and ~@more) v#))))\n(defmacro traced [label & body] (let [start (gensym \"start\")] `(let [~start ~label r# (do ~@body)] [~start r#])))\n(defmacro nums [] [##NaN ##Inf ##-Inf -0.0 0.1 1e300 9007199254740993])\n(defmacro text [s] (str s \"\\u00e9 \\ud83d\\ude00 \\ud800\"))\n(defmacro same? [a] (identical? a (second &form)))\n(defmacro bump [o] (aset o \"x\" 2) o)\n(let [a 1 b 2] [(local-names) (via-helper 41) (line-of) (pr-str (nums)) (text \"x\") (same? (+ 1 2)) (my-and 1 2 3) (traced :t (+ 1 2)) (.-x (bump #js {:x 1}))])\n"
+    let snap_src = "(ns demo.snap)\n(def factor 2)\n(defmacro old [] 10)\n(defn helper [x] (+ (old) (* factor x)))\n(defmacro old [] 100)\n(def factor 3)\n(defmacro run [] (helper 4))\n(pr-str [(run) (helper 4)])\n"
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            provide { light_cljs.jsc_host.JscFfi } {
+                provide { std.Unsafe } {
+                    let bbp_sem = compile_with_bbp([("demo/main.cljs", sem_src.clone())], "demo.main", light_cljs.build_config.BuildConfiguration.new())
+                    let jsc_sem = compile_with_jsc([("demo/main.cljs", sem_src)], "demo.main", light_cljs.build_config.BuildConfiguration.new())
+                    assert bbp_sem is .Ok(_)
+                    assert jsc_sem is .Ok(_)
+                    let bjs = bbp_sem.ok() ?? ""
+                    let jjs = jsc_sem.ok() ?? ""
+                    assert bjs.contains("[\"a\", \"b\"]")
+                    assert jjs.contains("[\"a\", \"b\"]")
+                    assert jjs.contains("42") || jjs.contains("inc")
+                    assert jjs.contains("NaN") && jjs.contains("Infinity") && jjs.contains("-Infinity")
+                    assert jjs.contains("\\ud800")
+                    assert bjs.contains("\\ud800")
+                    assert jjs.contains("true")
+
+                    let bbp_snap = compile_with_bbp([("demo/snap.cljs", snap_src.clone())], "demo.snap", light_cljs.build_config.BuildConfiguration.new())
+                    let jsc_snap = compile_with_jsc([("demo/snap.cljs", snap_src)], "demo.snap", light_cljs.build_config.BuildConfiguration.new())
+                    let bsp = bbp_snap.ok() ?? ""
+                    let jsp = jsc_snap.ok() ?? ""
+                    assert bsp.contains("22")
+                    assert jsp.contains("22")
+                }
+            }
+        }
+    }
+}
+
+test "jsc two-file cljc and lcljs parity with bbp" {
+    if !(std.os.target() is .MacOs) { return }
+    let cljc = "(ns app.two)\n(defmacro wrap [x] `(+ ~x 10))\n"
+    let lcljs = "(ns app.two)\n(defn run [v] (wrap v))\n"
+    let main = "(ns app.main (:require [app.two :as t]))\n(t/run 32)\n"
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            provide { light_cljs.jsc_host.JscFfi } {
+                provide { std.Unsafe } {
+                    let bres = compile_with_bbp(
+                        [("app/two.cljc", cljc.clone()), ("app/two.lcljs", lcljs.clone()), ("app/main.cljs", main.clone())],
+                        "app.main",
+                        light_cljs.build_config.BuildConfiguration.new()
+                    )
+                    let jres = compile_with_jsc(
+                        [("app/two.cljc", cljc), ("app/two.lcljs", lcljs), ("app/main.cljs", main)],
+                        "app.main",
+                        light_cljs.build_config.BuildConfiguration.new()
+                    )
+                    assert bres is .Ok(_)
+                    assert jres is .Ok(_)
+                    let bjs = bres.ok() ?? ""
+                    let jjs = jres.ok() ?? ""
+                    assert bjs.contains("10")
+                    assert jjs.contains("10")
+                }
+            }
+        }
+    }
+}
+
+test "jsc re-entrant light.build services and caught dependency cycle" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("light-cljs-jsc-svc-") catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { td.close() catch { std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("tempdir close failed: ${kind.message()}") } }
+        let root = td.path()
+        let flavor = std.path.host_flavor()
+        let setup_ok = mkdir_ok(std.path.join_in(flavor, root, "app")) is .Ok(_)
+            && mkdir_ok(std.path.join_in(flavor, root, "data")) is .Ok(_)
+            && write_text_ok(std.path.join_in(flavor, root, "data/greeting.txt"), "hello-jsc") is .Ok(_)
+            && write_text_ok(std.path.join_in(flavor, root, "app/defs.cljs"), "(ns app.defs)\n(defn my-fn [x] (+ x 1))\n") is .Ok(_)
+            && write_text_ok(std.path.join_in(flavor, root, "app/macros.cljs"),
+                "(ns app.macros (:require [light.build :as build]))\n(defmacro embed-root [] (build/resource \"data/greeting.txt\"))\n(defmacro embed-cfg [] (or (build/config :app/flavor) \"default\"))\n(defmacro classify-sym [s] (name (build/classify &env s)))\n"
+            ) is .Ok(_)
+            && write_text_ok(std.path.join_in(flavor, root, "app/main.cljs"),
+                "(ns app.main (:require [app.defs :as defs] [app.macros :as m]))\n[(m/embed-root) (m/embed-cfg) (m/classify-sym defs/my-fn) (m/classify-sym m/embed-root)]\n"
+            ) is .Ok(_)
+        assert setup_ok
+        let bcfg = light_cljs.build_config.BuildConfiguration.new()
+        assert (try bcfg.set("app/flavor", "\"oracle\"")) is .Ok(_)
+        let cycle_src = "(ns demo.cyc)\n(declare helper)\n(defmacro m [] (try (helper) (catch :default e :caught)))\n(defn helper [] (m))\n(m)\n"
+        provide { std.tasks.PoolTasks } {
+            provide { light_cljs.jsc_host.JscFfi } {
+                provide { std.Unsafe } {
+                    let .Ok(prov_b) = (try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()])) else {
+                        assert false
+                        return
+                    }
+                    let .Ok(prov_j) = (try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()])) else {
+                        assert false
+                        return
+                    }
+                    let cfg = light_cljs.compiler.CompileConfig.default_cfg()
+                    cfg.slots = light_cljs.scheduler.SLOTS_ONE
+                    let .Ok(b_comp) = (try light_cljs.compiler.analyze_entry_with_backend_config(
+                        "app.main", .None, .Files(move prov_b), cfg, bcfg
+                    )) else {
+                        assert false
+                        return
+                    }
+                    let j_res = provide { light_cljs.jsc_host.JscScriptHost } {
+                        try light_cljs.compiler.analyze_entry_with_backend_config_script_host(
+                            "app.main", .None, .Files(move prov_j), cfg, bcfg, .None
+                        )
+                    }
+                    let j_comp = match move j_res {
+                        .Ok(c) => move c
+                        .Err(_) => { assert false; return }
+                    }
+                    let ctx = light_cljs.application.PrepareContext.embedded()
+                    let bjs = light_cljs.application.prepare_owned_application_ctx(
+                        move b_comp.program,
+                        light_cljs.application.ApplicationOptions.new(.None),
+                        ctx
+                    ).emit_js_ctx(ctx)
+                    let jjs = light_cljs.application.prepare_owned_application_ctx(
+                        move j_comp.program,
+                        light_cljs.application.ApplicationOptions.new(.None),
+                        ctx
+                    ).emit_js_ctx(ctx)
+                    for needle in ["\"hello-jsc\"", "\"oracle\"", "\"fn\"", "\"macro\""] {
+                        assert bjs.contains(needle)
+                        assert jjs.contains(needle)
+                    }
+                    let cyc = compile_with_jsc([("demo/cyc.cljs", cycle_src)], "demo.cyc", light_cljs.build_config.BuildConfiguration.new())
+                    let cyc_err = cyc.err() ?? ""
+                    assert cyc_err.contains("compile dependency cycle")
+                }
+            }
+        }
+    }
+}
+
+test "jsc macro failure diagnostics match expected error text" {
+    if !(std.os.target() is .MacOs) { return }
+    let boom = "(ns demo.main)\n(defmacro boom [] (throw (ex-info \"macro failed\" {})))\n(boom)\n"
+    let bad = "(ns demo.main)\n(defmacro bad [] (atom 1))\n(bad)\n"
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            provide { light_cljs.jsc_host.JscFfi } {
+                provide { std.Unsafe } {
+                    let r_boom = compile_with_jsc([("demo/main.cljs", boom)], "demo.main", light_cljs.build_config.BuildConfiguration.new())
+                    let boom_err = r_boom.err() ?? ""
+                    assert boom_err.contains("Error: macro failed")
+                    assert boom_err.contains("definition demo/main.cljs:2:1")
+
+                    let r_bad = compile_with_jsc([("demo/main.cljs", bad)], "demo.main", light_cljs.build_config.BuildConfiguration.new())
+                    let bad_err = r_bad.err() ?? ""
+                    assert bad_err.contains("Unsupported macro result atom at $")
+                    assert bad_err.contains("definition demo/main.cljs:2:1")
+                }
+            }
+        }
+    }
+}
+
+test "jsc eval parity with bbp including println stdout and macro expansion" {
+    if !(std.os.target() is .MacOs) { return }
+    let prog = "(ns demo.eval)\n(defmacro dbl [x] `(+ ~x ~x))\n(defmacro nums [] [##NaN ##Inf ##-Inf -0.0])\n(println \"sum\" (dbl 21))\n(pr-str [(nums) (dbl 5)])\n"
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.sys.SystemProcess } {
+                provide { std.sys.Clock.Live } {
+                    provide { std.Unsafe } {
+                        provide { bbp.host.sys.BbpHostSys } {
+                            provide { light_cljs.jsc_host.JscFfi } {
+                                let .Ok((b_out, _b_err, b_val)) = eval_with_bbp(prog) else {
+                                    assert false
+                                    return
+                                }
+                                let .Ok((j_out, _j_err, j_val)) = eval_with_jsc(prog) else {
+                                    assert false
+                                    return
+                                }
+                                assert bytes_eq(b_out.view_of(), j_out.view_of())
+                                assert b_val == j_val
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -117,11 +117,11 @@ priv fn register_namespace_context(mut a: Analyzer) needs { ResolutionBase } {
     }
 }
 
-priv fn an_drain_deferred(mut a: Analyzer) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
+priv fn an_drain_deferred(mut a: Analyzer) needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { LocatedAnalysisError } {
     an_drain_deferred_gs(mut a, true)?
 }
 
-priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
+priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { LocatedAnalysisError } {
     if a.deferred.len() == 0 {
         return
     }
@@ -157,6 +157,10 @@ priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { Resolution
     for ui in 0..units.len() {
         let u_placeholder = units[ui].placeholder
         let u_def_name = std.mem.replace(mut units[ui].def_name, .None)
+        let u_def_key_opt: Option<str> = match u_def_name {
+            .Some(dn) => .Some("${a.ns}/$dn")
+            .None => .None
+        }
         let u_test_form = units[ui].test_form
         let u_is_def_init = units[ui].is_def_init
         let u_is_macro = units[ui].is_macro
@@ -273,6 +277,9 @@ priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { Resolution
             let ph_sp = a.program.push_expr1(body_root)
             a.program.exprs[an_expr_idx(a, u_placeholder)].kind = .Do(ph_sp)
         }
+        if res is .Ok(_) {
+            a.macro_host.clear_drained_deferred(u_placeholder.index, u_def_key_opt)
+        }
         an_restore_globals_after_unit(
             mut a,
             u_is_def_init,
@@ -376,7 +383,7 @@ priv fn run_single_analysis_core(
         scope
     )
     a.assertions_enabled = assertions_enabled
-    provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent } {
+    provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent, light_cljs.host_evaluator.ScriptHost.None } {
         register_namespace_context(mut a)
         let root_res: Result<light_cljs.ir.ExprId, light_cljs.ir.AnalysisError> = try {
             let root = an_body(mut a, prepared.roots, light_cljs.tokenizer.Span { start: 0, end: source.len() }, .Return)?
@@ -460,7 +467,7 @@ pub fn analyze_compiler_form(
         move core_bindings,
         scope
     )
-    provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent } {
+    provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent, light_cljs.host_evaluator.ScriptHost.None } {
         let nid = an_import_form(mut a, move form)?
         register_namespace_context(mut a)
         let root = an_body(mut a, [nid], light_cljs.tokenizer.Span { start: 0, end: source_text.len() }, .Return)?
@@ -513,7 +520,7 @@ priv fn drain_one_pending_located(
     mut js_globals_index: Map<str, u64>
     mut js_globals_indexed: u64
     mut dirty_meta_globals: Vec<u64>
-) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
+) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { LocatedAnalysisError } {
     let cs = WorkerScratch.new()
     let tr_rec: Option<light_cljs.compile_trace.Recorder> = .None
     let tr_next: u32 = 0
@@ -559,7 +566,7 @@ priv fn drain_one_pending_located_tracked(
     mut trace_unit_id_by_key: Map<str, u32>
     mut trace_unit_meta: Vec<(u32, str, u32, u32)>
     mut traced_unit_ids: Set<u32>
-) -> Result<(light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, u64, u64, u64, u64, u64), LocatedAnalysisError> needs { light_cljs.build_services.ResourceIo } {
+) -> Result<(light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, u64, u64, u64, u64, u64), LocatedAnalysisError> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     provide { ResolutionBase.Empty } {
         try drain_one_pending_located_inner(
             move p, move program, move store, globals, move core_bindings, move macro_host,
@@ -600,7 +607,7 @@ priv fn drain_one_pending_located_inner(
     mut trace_unit_id_by_key: Map<str, u32>
     mut trace_unit_meta: Vec<(u32, str, u32, u32)>
     mut traced_unit_ids: Set<u32>
-) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, u64, u64, u64, u64, u64) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
+) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost, u64, u64, u64, u64, u64) needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { LocatedAnalysisError } {
     p.analyzer.program = move program
     p.analyzer.globals_store = move store
     p.analyzer.globals = globals
@@ -707,7 +714,7 @@ priv fn drain_one_pending(
     mut loaded_namespaces_indexed: u64
     mut js_globals_index: Map<str, u64>
     mut js_globals_indexed: u64
-) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) needs { ResolutionBase, light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+) -> (light_cljs.ir.Program, light_cljs.name_index.NameIndexStore, light_cljs.name_index.NameIndex, light_cljs.compiler_reader.CoreBindings, light_cljs.macro_host.MacroHost) needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let dummy_dirty: Vec<u64> = []
     match try drain_one_pending_located(
         move p, move program, move store, globals, move core_bindings, move macro_host,
@@ -1216,6 +1223,14 @@ pub fn NamespaceAnalysis.enable_trace(mut na: NamespaceAnalysis, start_ns: u64) 
 
 pub fn NamespaceAnalysis.set_macro_memory_limit(mut na: NamespaceAnalysis, limit: Option<u64>) {
     na.macro_host.set_memory_limit(limit)
+}
+
+pub fn NamespaceAnalysis.set_macro_timeout_ms(mut na: NamespaceAnalysis, timeout_ms: Option<f64>) {
+    na.macro_host.set_timeout_ms(timeout_ms)
+}
+
+pub fn NamespaceAnalysis.close_script_host(mut na: NamespaceAnalysis) needs { light_cljs.host_evaluator.ScriptHost } {
+    na.macro_host.close_script_host()
 }
 
 pub fn NamespaceAnalysis.trace_enabled(na: NamespaceAnalysis) -> bool {
@@ -2371,7 +2386,9 @@ pub fn NamespaceAnalysis.analyze_one_owned_io(
     move inp: NamespaceInput,
     is_entry_result: bool
 ) -> Vec<LazySiteRef> needs { light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
-    na.analyze_one_owned_io_inner(move inp, is_entry_result, true, false)?
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        na.analyze_one_owned_io_inner(move inp, is_entry_result, true, false)?
+    }
 }
 
 @derive(Copy)
@@ -2385,6 +2402,16 @@ pub fn NamespaceAnalysis.analyze_one_owned_io_prechecked(
     move inp: NamespaceInput,
     flags: PrecheckedAnalyzeFlags
 ) -> Vec<LazySiteRef> needs { light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        na.analyze_one_owned_io_inner(move inp, flags.is_entry_result, false, flags.inline_macro_deferred)?
+    }
+}
+
+pub fn NamespaceAnalysis.analyze_one_owned_sh_prechecked(
+    mut na: NamespaceAnalysis,
+    move inp: NamespaceInput,
+    flags: PrecheckedAnalyzeFlags
+) -> Vec<LazySiteRef> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { LocatedAnalysisError } {
     na.analyze_one_owned_io_inner(move inp, flags.is_entry_result, false, flags.inline_macro_deferred)?
 }
 
@@ -2394,11 +2421,11 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
     is_entry_result: bool,
     check_pre_drain: bool,
     inline_macro_deferred: bool
-) -> Vec<LazySiteRef> needs { light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
+) -> Vec<LazySiteRef> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { LocatedAnalysisError } {
     na.macro_host.set_analyzing_site(inp.source_index, inp.name, inp.resolution.source_name)
     let first_lazy = na.program.lazy_targets.len()
     if check_pre_drain && na.needs_macro_drain(inp) {
-        while na.drain_front()? is .Some(_) {}
+        while na.drain_front_sh()? is .Some(_) {}
     }
     let combined_disc = match inp.compile_half {
         .Some(cljc) => {
@@ -2881,6 +2908,14 @@ pub fn NamespaceAnalysis.drain_front(
 pub fn NamespaceAnalysis.drain_front_io(
     mut na: NamespaceAnalysis
 ) -> Option<Vec<LazySiteRef>> needs { light_cljs.build_services.ResourceIo } fails { LocatedAnalysisError } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        na.drain_front_sh()?
+    }
+}
+
+pub fn NamespaceAnalysis.drain_front_sh(
+    mut na: NamespaceAnalysis
+) -> Option<Vec<LazySiteRef>> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { LocatedAnalysisError } {
     if na.pending_head >= na.pending.len() {
         return .None
     }
@@ -3906,7 +3941,7 @@ pub fn analyze_namespaces(
     let js_globals_index: Map<str, u64> = Map.new()
     let js_globals_indexed: u64 = 0
 
-    provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent } {
+    provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent, light_cljs.host_evaluator.ScriptHost.None } {
         for ii in 0..inputs.len() {
         let inp = inputs[ii]
         if pending_head < pending.len() && inp_needs_macro_drain(inp, macro_host.macros) {
@@ -4346,13 +4381,28 @@ pub fn analyze_interactive_step_io(
     options: light_cljs.ir.AnalysisOptions
     assertions_enabled: bool
 ) -> AnalyzeResult needs { light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
-    analyze_for_emit_io(mut state, name, source, syntax, ns, aliases, r#requires,
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        analyze_for_emit_sh(mut state, name, source, syntax, ns, aliases, r#requires,
+            resolution, options, assertions_enabled, .None)?
+    }
+}
+
+pub fn analyze_interactive_step_sh(
+    mut state: InteractiveState
+    name: str
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    ns: str
+    aliases: [AliasPair]
+    r#requires: [str]
+    resolution: NamespaceResolution
+    options: light_cljs.ir.AnalysisOptions
+    assertions_enabled: bool
+) -> AnalyzeResult needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
+    analyze_for_emit_sh(mut state, name, source, syntax, ns, aliases, r#requires,
         resolution, options, assertions_enabled, .None)?
 }
 
-// When retained is present it is the last committed resolution snapshot.
-// Rebuild from it only on failure. The caller returns the live tables with
-// finish_emit before reading another form or recursively loading a dependency.
 pub fn analyze_for_emit_io(
     mut state: InteractiveState
     name: str
@@ -4366,6 +4416,28 @@ pub fn analyze_for_emit_io(
     assertions_enabled: bool
     retained: Option<light_cljs.ir.Program>
 ) -> AnalyzeResult needs { light_cljs.build_services.ResourceIo } fails { light_cljs.ir.AnalysisError } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        analyze_for_emit_sh(mut state, name, source, syntax, ns, aliases, r#requires,
+            resolution, options, assertions_enabled, retained)?
+    }
+}
+
+// When retained is present it is the last committed resolution snapshot.
+// Rebuild from it only on failure. The caller returns the live tables with
+// finish_emit before reading another form or recursively loading a dependency.
+pub fn analyze_for_emit_sh(
+    mut state: InteractiveState
+    name: str
+    source: str
+    syntax: light_cljs.parser.SyntaxTree
+    ns: str
+    aliases: [AliasPair]
+    r#requires: [str]
+    resolution: NamespaceResolution
+    options: light_cljs.ir.AnalysisOptions
+    assertions_enabled: bool
+    retained: Option<light_cljs.ir.Program>
+) -> AnalyzeResult needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
     let prepared = compiler_syntax(source, syntax)
     let streaming = retained.is_some()
     let may_mutate_types = !streaming && form_may_mutate_types(source, syntax, !state.macro_host.macros.is_empty())

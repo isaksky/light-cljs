@@ -1,16 +1,11 @@
 #!/usr/bin/env bb
-;; Build, verify, lint, and serve light-cljs-scripter (zero-build browser runner).
+;; Build, verify, lint, and serve light-cljs-scripter using Blood WebAssembly (wasm32-unknown-unknown).
 ;;
-;;   bb scripter/build.bb build   compile scripter/crate to wasm, run wasm-bindgen,
-;;                                and assemble scripter/dist
+;;   bb scripter/build.bb build   compile scripter/wasm to wasm and assemble scripter/dist
 ;;   bb scripter/build.bb check   run scripter/check.mjs (Node) against scripter/dist
-;;   bb scripter/build.bb lint    cargo check scripter/crate for wasm32 with
-;;                                warnings denied
+;;   bb scripter/build.bb lint    run blood check && blood lint in scripter/wasm
 ;;   bb scripter/build.bb serve   serve scripter/dist on http://localhost:8788
 ;;   bb scripter/build.bb         build, then serve
-;;
-;; Needs: a Rust toolchain with the wasm32-unknown-unknown target and the
-;; wasm-bindgen CLI at the version scripter/crate/Cargo.toml pins.
 (ns build
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
@@ -19,7 +14,7 @@
            [java.util.zip GZIPOutputStream]))
 
 (def scripter-dir (-> *file* fs/parent fs/absolutize fs/normalize))
-(def crate-dir (fs/path scripter-dir "crate"))
+(def wasm-dir (fs/path scripter-dir "wasm"))
 (def dist-dir (fs/path scripter-dir "dist"))
 (def wasm-name "light_cljs_scripter")
 (def static-files ["light-cljs-scripter.js" "compiler-worker.js" "macro-host.js" "index.html" "demo.css"])
@@ -35,45 +30,25 @@
 (defn first-existing [paths]
   (some #(when (and % (fs/exists? %)) (str %)) paths))
 
-(def isolated-rustup-home (str (fs/path (fs/home) ".rustup-wasm")))
+(defn blood-binary []
+  (or (System/getenv "BLOOD")
+      (some-> (fs/which "blood") str)
+      (fail "blood is not on PATH")))
 
-(defn linker-env [sysroot]
-  (if (str/includes? (System/getProperty "os.name") "Mac")
-    {"DYLD_LIBRARY_PATH" (str sysroot "/lib")}
-    {}))
-
-(defn cargo-command []
-  (if-let [custom (System/getenv "LIGHT_CLJS_CARGO")]
-    {:command (str/split custom #"\s+") :env {}}
-    (let [rustup (or (fs/which "rustup")
-                     (first-existing [(some-> (brew-prefix "rustup") (str "/bin/rustup"))]))]
-      (if (and rustup (fs/directory? isolated-rustup-home))
-        (let [env {"RUSTUP_HOME" isolated-rustup-home
-                   "CARGO_HOME" (str (fs/path isolated-rustup-home "cargo"))}
-              {:keys [exit out]} (p/sh {:extra-env env :continue true} (str rustup) "run" "stable" "rustc" "--print" "sysroot")
-              sysroot (when (zero? exit) (str/trim out))]
-          (when-not sysroot
-            (fail isolated-rustup-home " exists but has no stable toolchain; see playground/README.md"))
-          {:command [(str sysroot "/bin/cargo")]
-           :env (merge env {"RUSTC" (str sysroot "/bin/rustc")} (linker-env sysroot))})
-        (let [{:keys [exit out]} (p/sh ["rustc" "--print" "sysroot"])]
-          {:command ["cargo"]
-           :env (if (zero? exit) (linker-env (str/trim out)) {})})))))
-
-(defn pinned-wasm-bindgen []
-  (let [manifest (slurp (str (fs/path crate-dir "Cargo.toml")))]
-    (or (second (re-find #"wasm-bindgen\s*=\s*\"=([0-9.]+)\"" manifest))
-        (fail "scripter/crate/Cargo.toml must pin wasm-bindgen = \"=VERSION\""))))
-
-(defn wasm-bindgen-binary []
-  (let [binary (or (System/getenv "WASM_BINDGEN") (some-> (fs/which "wasm-bindgen") str)
-                   (fail "wasm-bindgen is not on PATH (brew install wasm-bindgen, or cargo install wasm-bindgen-cli --version " (pinned-wasm-bindgen) ")"))
-        pinned (pinned-wasm-bindgen)
-        installed (-> (p/sh [binary "--version"]) :out str/trim (str/split #"\s+") last)]
-    (when (not= installed pinned)
-      (fail "wasm-bindgen " installed " is installed but the crate pins " pinned
-            "; install that CLI version or change the pin in scripter/crate/Cargo.toml"))
-    binary))
+(defn blood-wasm-env []
+  (let [cc (or (System/getenv "BLOOD_CC")
+               (first-existing ["/opt/homebrew/opt/llvm@22/bin/clang"
+                                (some-> (brew-prefix "llvm@22") (str "/bin/clang"))
+                                (some-> (brew-prefix "llvm") (str "/bin/clang"))
+                                (some-> (fs/which "clang") str)]))
+        ld (or (System/getenv "BLOOD_WASM_LD")
+               (first-existing ["/opt/homebrew/opt/lld@22/bin/wasm-ld"
+                                (some-> (brew-prefix "lld@22") (str "/bin/wasm-ld"))
+                                (some-> (brew-prefix "lld") (str "/bin/wasm-ld"))
+                                (some-> (fs/which "wasm-ld") str)]))]
+    (cond-> {}
+      cc (assoc "BLOOD_CC" cc)
+      ld (assoc "BLOOD_WASM_LD" ld))))
 
 (defn run! [{:keys [command env dir]}]
   (println ">" (str/join " " command))
@@ -88,33 +63,36 @@
     (.size baos)))
 
 (defn build []
-  (let [{:keys [command env]} (cargo-command)
-        wasm-bindgen (wasm-bindgen-binary)]
-    (run! {:command (into command ["build" "--release" "--target" "wasm32-unknown-unknown"])
-           :env env :dir crate-dir})
-    (let [wasm (fs/path crate-dir "target" "wasm32-unknown-unknown" "release" (str wasm-name ".wasm"))
-          pkg (fs/path dist-dir "pkg")]
-      (fs/create-dirs pkg)
-      (run! {:command [wasm-bindgen "--target" "web" "--no-typescript" "--out-dir" (str pkg)
-                       "--out-name" wasm-name (str wasm)]
-             :env {} :dir scripter-dir})
-      (when-let [wasm-opt (fs/which "wasm-opt")]
-        (let [bg (str (fs/path pkg (str wasm-name "_bg.wasm")))]
-          (run! {:command [(str wasm-opt) "-O2" "--enable-bulk-memory" "--enable-nontrapping-float-to-int" "-o" bg bg]
-                 :env {} :dir scripter-dir})))
-      (doseq [file static-files]
-        (fs/copy (fs/path scripter-dir file) (fs/path dist-dir file) {:replace-existing true}))
-      (let [examples-src (fs/path scripter-dir "examples")
-            examples-dst (fs/path dist-dir "examples")]
-        (when (fs/directory? examples-src)
-          (fs/create-dirs examples-dst)
-          (fs/copy-tree examples-src examples-dst {:replace-existing true})))
-      (let [bg (fs/path pkg (str wasm-name "_bg.wasm"))]
-        (println (format "built %s (%.2f MB raw, %.2f MB gzip) into %s"
-                         wasm-name
-                         (/ (fs/size bg) 1e6)
-                         (/ (gzip-size bg) 1e6)
-                         dist-dir))))))
+  (let [blood (blood-binary)
+        env (blood-wasm-env)
+        pkg (fs/path dist-dir "pkg")
+        bg (fs/path pkg (str wasm-name "_bg.wasm"))]
+    (fs/create-dirs pkg)
+    (run! {:command [blood "build" "light_cljs_scripter.scripter_session_new"
+                     "--target" "wasm32-unknown-unknown"
+                     "--emit" "cdylib"
+                     "--release"
+                     "-o" (str bg)]
+           :env env :dir wasm-dir})
+    (when-let [wasm-opt (or (System/getenv "WASM_OPT")
+                            (some-> (fs/which "wasm-opt") str))]
+      (run! {:command [wasm-opt "-O2" "--enable-bulk-memory" "--enable-nontrapping-float-to-int" "--enable-simd" "-o" (str bg) (str bg)]
+             :env {} :dir scripter-dir}))
+    (fs/copy (fs/path scripter-dir "wasm-loader.js")
+             (fs/path pkg (str wasm-name ".js"))
+             {:replace-existing true})
+    (doseq [file static-files]
+      (fs/copy (fs/path scripter-dir file) (fs/path dist-dir file) {:replace-existing true}))
+    (let [examples-src (fs/path scripter-dir "examples")
+          examples-dst (fs/path dist-dir "examples")]
+      (when (fs/directory? examples-src)
+        (fs/create-dirs examples-dst)
+        (fs/copy-tree examples-src examples-dst {:replace-existing true})))
+    (println (format "built %s (%.2f MB raw, %.2f MB gzip) into %s"
+                     wasm-name
+                     (/ (fs/size bg) 1e6)
+                     (/ (gzip-size bg) 1e6)
+                     dist-dir))))
 
 (def content-types
   {"html" "text/html; charset=utf-8"
@@ -149,9 +127,10 @@
     @(promise)))
 
 (defn lint []
-  (let [{:keys [command env]} (cargo-command)]
-    (run! {:command (into command ["check" "--target" "wasm32-unknown-unknown"])
-           :env (assoc env "RUSTFLAGS" "-D warnings") :dir crate-dir})))
+  (let [blood (blood-binary)
+        env (blood-wasm-env)]
+    (run! {:command [blood "check"] :env env :dir wasm-dir})
+    (run! {:command [blood "lint"] :env env :dir wasm-dir})))
 
 (defn check []
   (run! {:command ["node" (str (fs/path scripter-dir "check.mjs"))] :env {} :dir scripter-dir}))

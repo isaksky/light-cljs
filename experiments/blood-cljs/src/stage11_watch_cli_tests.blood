@@ -309,7 +309,7 @@ test "stage11 MacroHost apply_delta_slice_io stays lazy until macro invocation" 
             sig: 1
         }
         let prog = light_cljs.ir.Program.new()
-        match child.expand_macro_fast_io("t.lazy/add1", prog, form, env_st, [], 0, 1, 1) {
+        match provide { light_cljs.host_evaluator.ScriptHost.None } { child.expand_macro_fast_sh("t.lazy/add1", prog, form, env_st, [], 0, 1, 1) } {
             .Ok(expanded) => {
                 assert child.live_counts().engines == 1
                 let root_d = expanded.data[expanded.root.index]

@@ -1,0 +1,21 @@
+Package {
+    name: "light_cljs_playground"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "blood_cljs", source: .Path { path: "../../experiments/blood-cljs" } }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_alloc"
+            "blood_free"
+            "playground_version"
+            "playground_compile"
+            "serve_macro_host"
+            "light_cljs_wasm_*"
+        ]
+        common: Link {
+            c_sources: ["src/wasm_host.c"]
+            ld_flags: ["--allow-undefined", "--export-memory"]
+        }
+    }
+}

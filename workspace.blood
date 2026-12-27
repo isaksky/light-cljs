@@ -1,0 +1,7 @@
+Workspace {
+    members: [
+        "experiments/blood-cljs"
+        "playground/wasm"
+        "scripter/wasm"
+    ]
+}

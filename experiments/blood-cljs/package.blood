@@ -51,16 +51,18 @@ Package {
             "tanhf"
             "@indirect"
             "blood_bbp_*"
+            "light_cljs_jsc_*"
         ]
         macos: Link {
-            c_sources: ["c/host_macos.c"]
+            c_sources: ["c/host_macos.c", "src/jsc_shim.c"]
+            frameworks: ["JavaScriptCore"]
         }
         linux: Link {
-            c_sources: ["c/host_linux.c"]
+            c_sources: ["c/host_linux.c", "src/jsc_shim.c"]
             libs: ["m", "pthread"]
         }
         windows: Link {
-            c_sources: ["c/host_windows.c"]
+            c_sources: ["c/host_windows.c", "src/jsc_shim.c"]
         }
     }
     test_deps: [Dep { name: "verify", source: .Blood }]

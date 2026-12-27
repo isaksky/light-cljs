@@ -1830,6 +1830,17 @@ pub fn InteractiveCompiler.next_form_with_warnings_io(
     mut cursor: u64
     collect_warnings: bool
 ) -> Result<Option<ReadFormResult>, EvalDiagnostic> needs { light_cljs.build_services.ResourceIo } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        c.next_form_with_warnings_sh(input, mut cursor, collect_warnings)
+    }
+}
+
+pub fn InteractiveCompiler.next_form_with_warnings_sh(
+    mut c: InteractiveCompiler
+    input: light_cljs.source_provider.SourceInput
+    mut cursor: u64
+    collect_warnings: bool
+) -> Result<Option<ReadFormResult>, EvalDiagnostic> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     let bytes: [u8] = input.source
     let sid = c.source_counter
     c.source_counter += 1
@@ -1916,7 +1927,7 @@ pub fn InteractiveCompiler.next_form_with_warnings_io(
             c.state.macro_host.set_analyzing_site(0, c.ns_name.clone(), .Some(input.file.clone()))
             let mh = std.mem.replace(mut c.state.macro_host, light_cljs.macro_host.MacroHost.new())
             let mh_shared = std.sync.Shared.new_mutex(move mh)
-            let r = provide { light_cljs.macro_host.MacroHostTagReader(mh_shared) } {
+            let r = provide { light_cljs.macro_host.MacroHostTagReaderSh(mh_shared) } {
                 try light_cljs.compiler_reader.lower_form_with_tag_reader(src, sel_tree, chosen, view_ns, c.state.core_bindings, sel_disc.view_of(), mut ngen)
             }
             match std.sync.Shared.try_unwrap_mutex(move mh_shared) {
@@ -2927,7 +2938,9 @@ pub fn InteractiveCompiler.analyze_form_io(
     mut c: InteractiveCompiler
     read: ReadFormResult
 ) -> Result<light_cljs.ir.Program, EvalDiagnostic> needs { light_cljs.build_services.ResourceIo } {
-    c.analyze_form_for_emit_io(read, false)
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        c.analyze_form_for_emit_sh(read, false)
+    }
 }
 
 pub fn InteractiveCompiler.analyze_form_for_emit_io(
@@ -2935,6 +2948,16 @@ pub fn InteractiveCompiler.analyze_form_for_emit_io(
     read: ReadFormResult
     defer_units: bool
 ) -> Result<light_cljs.ir.Program, EvalDiagnostic> needs { light_cljs.build_services.ResourceIo } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        c.analyze_form_for_emit_sh(read, defer_units)
+    }
+}
+
+pub fn InteractiveCompiler.analyze_form_for_emit_sh(
+    mut c: InteractiveCompiler
+    read: ReadFormResult
+    defer_units: bool
+) -> Result<light_cljs.ir.Program, EvalDiagnostic> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     let record_macros = c.in_file_load()
     // Registration only appends during analysis. Removals happen at file
     // boundaries, so the suffix is precisely this form's new macros.
@@ -2947,11 +2970,11 @@ pub fn InteractiveCompiler.analyze_form_for_emit_io(
     let analyze_src = mask_discards_for_single_form(read.source_text, single_tree.nodes.view_of())
     c.state.macro_host.set_analyzing_site(0, c.ns_name.clone(), .Some(read.file_name.clone()))
     let analyzed = if defer_units {
-        try light_cljs.analyzer.analyze_for_emit_io(mut c.state, read.file_name, analyze_src,
+        try light_cljs.analyzer.analyze_for_emit_sh(mut c.state, read.file_name, analyze_src,
             single_tree, c.ns_name, c.aliases.view_of(), c.r#requires.view_of(),
             c.resolution, c.options, c.assertions_enabled, c.program)
     } else {
-        try light_cljs.analyzer.analyze_interactive_step_io(mut c.state, read.file_name, analyze_src,
+        try light_cljs.analyzer.analyze_interactive_step_sh(mut c.state, read.file_name, analyze_src,
             single_tree, c.ns_name, c.aliases.view_of(), c.r#requires.view_of(),
             c.resolution, c.options, c.assertions_enabled)
     }
@@ -3455,7 +3478,7 @@ pub fn InteractiveCompiler.macroexpand_io(
             if !c.policy.permits(.Some(target_ns), target_name, false) {
                 return .Err("name policy denies $fq_key")
             }
-            .Some(c.state.macro_host.expand_macro_io(fq_key, empty_prog, cur, env_arena, env_id)?)
+            .Some(provide { light_cljs.host_evaluator.ScriptHost.None } { c.state.macro_host.expand_macro_sh(fq_key, empty_prog, cur, env_arena, env_id)? })
         } else if (target_ns == "cljs.core" || target_ns == "clojure.core") && light_cljs.native_core_macros.is_native(target_name) {
             let exp_arena = cur.arena.clone()
             let gs = light_cljs.native_core_macros.MacroGensym.new(.None, 1)

@@ -199,6 +199,7 @@ priv struct CliCompileFlags {
     stats: bool
     stats_file: Option<str>
     macro_memory_limit: Option<u64>
+    engine: str
 }
 
 priv fn CliCompileFlags.empty() -> CliCompileFlags {
@@ -229,7 +230,8 @@ priv fn CliCompileFlags.empty() -> CliCompileFlags {
         bundler: .None,
         stats: false,
         stats_file: .None,
-        macro_memory_limit: .None
+        macro_memory_limit: .None,
+        engine: "bbp"
     }
 }
 
@@ -309,6 +311,20 @@ priv fn parse_common_flag(mut f: CliCompileFlags, args: [str], mut i: u64, flag:
             fail CliError { msg: "--macro-memory-limit requires a positive integer, got $raw" }
         }
         f.macro_memory_limit = .Some(n)
+        return true
+    }
+    if flag == "--engine" {
+        let eng = next_arg(args, mut i, "--engine")?
+        if eng == "jsc" || eng == "javascriptcore" {
+            if !(std.os.target() is .MacOs) {
+                fail CliError { msg: "engine jsc is only available on macOS" }
+            }
+            f.engine = "jsc"
+        } else if eng == "bbp" || eng == "big-boy-pants" || eng == "big-boy-pants-js" {
+            f.engine = "bbp"
+        } else {
+            fail CliError { msg: "unsupported engine: $eng" }
+        }
         return true
     }
     if flag == "--stats" { f.stats = true; return true }
@@ -604,7 +620,7 @@ pub fn report_compile_stats(
     }
 }
 
-priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
     let f = CliCompileFlags.empty()
     let i: u64 = 1
     let parse_res = try {
@@ -705,7 +721,7 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         trace_enabled: f.stats_file.is_some(),
         macro_memory_limit: f.macro_memory_limit
     }
-    let eff_cache_dir_opt: Option<str> = if f.no_cache {
+    let eff_cache_dir_opt: Option<str> = if f.no_cache || f.engine == "jsc" {
         .None
     } else {
         match f.cache_dir {
@@ -720,7 +736,34 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
     let bin_build_id = light_cljs.compile_cache.detect_binary_build_id()
     let cache_counts_opt: Option<light_cljs.compile_stats.CacheCounts> = .None
     let output_cache_opt: Option<light_cljs.compile_cache.OutputCache> = .None
-    let compiled_res: Result<light_cljs.compiler.CompiledProgram, light_cljs.compiler.NamespaceCompileError> = if eff_cache_dir_opt is .Some(cdir) {
+    let compiled_res: Result<light_cljs.compiler.CompiledProgram, light_cljs.compiler.NamespaceCompileError> = if f.engine == "jsc" {
+        let prov_res = try light_cljs.source_provider.FileSourceProvider.from_roots(eff_roots.view_of())
+        match move prov_res {
+            .Err(le) => .Err(light_cljs.compiler.NamespaceCompileError.new(le.message()))
+            .Ok(prov) => {
+                let entries_copy: Vec<str> = Vec.with_capacity(f.module.entries.len())
+                for ei in 0..f.module.entries.len() { entries_copy.push(f.module.entries[ei].clone()) }
+                let exports_copy: Vec<(str, str)> = Vec.with_capacity(f.module.exports.len())
+                for ei in 0..f.module.exports.len() { exports_copy.push((f.module.exports[ei].0.clone(), f.module.exports[ei].1.clone())) }
+                let m_copy = light_cljs.module.Module {
+                    entries: move entries_copy
+                    has_init_fn: f.module.has_init_fn
+                    init_fn: f.module.init_fn.clone()
+                    exports: move exports_copy
+                }
+                provide { light_cljs.jsc_host.JscScriptHost } {
+                    try light_cljs.compiler.analyze_entry_with_backend_config_script_host(
+                        entry,
+                        .Some(move m_copy),
+                        .Files(move prov),
+                        cfg,
+                        f.configuration,
+                        .None
+                    )
+                }
+            }
+        }
+    } else if eff_cache_dir_opt is .Some(cdir) {
         let ret = light_cljs.artifact_store.Retention.default_retention()
         if f.cache_retention is .Some(n) {
             ret.per_namespace = n
@@ -1395,7 +1438,7 @@ priv fn run_debug_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     rc
 }
 
-pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn run_compile_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
     if args.len() > 1 && !args[1].starts_with("-") {
         return light_cljs.config_cli.run_config_cmd("compile", args.view_of(), false)
     }
@@ -2027,7 +2070,7 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
     .Some(0)
 }
 
-pub fn run_release_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn run_release_cmd(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
     if args.len() > 1 && !args[1].starts_with("-") {
         if try_run_fast_config_release(args.view_of()) is .Some(rc) {
             return rc
