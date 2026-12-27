@@ -94,16 +94,30 @@
     (spit (str tmp) content)
     (fs/move tmp dst {:replace-existing true :atomic-move true})))
 
-(defn apply-edit! [dir {:keys [path op find replace append content]}]
-  (let [f (str (fs/path dir path))]
-    (case op
-      :write (atomic-write! dir path content)
-      :append (atomic-write! dir path (str (slurp f) append))
-      :replace (let [src (slurp f)
-                     updated (str/replace-first src find replace)]
-                 (when (= updated src)
-                   (throw (ex-info "Watch edit target not found" {:path path :find (subs find 0 (min 120 (count find)))})))
-                 (atomic-write! dir path updated)))))
+(defn apply-step-edits! [dir edits burst-gap-ms]
+  ;; Group edits by path preserving first-seen path order so multiple edits to
+  ;; the same file (e.g. error-recovery: fix syntax error + mutate kernel) land
+  ;; in a single atomic rename rather than two racing saves.
+  (let [path-order (vec (distinct (map :path edits)))
+        by-path (group-by :path edits)]
+    (doseq [[pi p] (map-indexed vector path-order)]
+      (when (and (pos? pi) burst-gap-ms (pos? burst-gap-ms))
+        (Thread/sleep burst-gap-ms))
+      (let [fp (str (fs/path dir p))
+            eds (get by-path p)
+            final-content
+            (reduce (fn [src {:keys [op find replace append content]}]
+                      (case op
+                        :write content
+                        :append (str src append)
+                        :replace (let [updated (str/replace-first src find replace)]
+                                   (when (= updated src)
+                                     (throw (ex-info "Watch edit target not found"
+                                                     {:path p :find (subs find 0 (min 120 (count find)))})))
+                                   updated)))
+                    (if (= :write (:op (first eds))) "" (slurp fp))
+                    eds)]
+        (atomic-write! dir p final-content)))))
 
 (defn parse-watch-line [line ts-ns]
   (cond
@@ -372,10 +386,7 @@ rl.on('line', (line) => {
               (when client (drain-queue! (:q client) 5))
               (let [{:keys [tier expect-error edits expected burst-gap-ms desc]} step
                     distinct-paths (count (distinct (map :path edits)))
-                    _ (doseq [[ei ed] (map-indexed vector edits)]
-                        (when (and (pos? ei) burst-gap-ms (pos? burst-gap-ms))
-                          (Thread/sleep burst-gap-ms))
-                        (apply-edit! dir ed))
+                    _ (apply-step-edits! dir edits burst-gap-ms)
                     t-write (System/nanoTime)]
                 (if expect-error
                   ;; Expect compile/syntax error without crashing watcher.
