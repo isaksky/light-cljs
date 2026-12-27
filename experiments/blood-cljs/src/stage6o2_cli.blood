@@ -20,7 +20,7 @@ priv fn push_ms(mut out: std.bytes.Bytes, ns: u64) {
     out.push_u64(frac)
 }
 
-priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn cmd_run(args: Vec<str>) -> u8 needs { std.Unsafe, bbp.host.sys.BbpHostSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     // stage6o2-run ENTRY SRC_ROOT CACHE_DIR [BLOCKER...]
     let entry = args[1]
     let src_root = args[2]
@@ -38,7 +38,7 @@ priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
         dir: cache_dir.clone()
         blockers
         retention: light_cljs.artifact_store.Retention.default_retention()
-        compiler_build_id: .None
+        compiler_build_id: .Some(light_cljs.compile_cache.detect_binary_build_id())
     }
     let bcfg = light_cljs.build_config.BuildConfiguration.new()
     light_cljs.cli_help.apply_load_tests(mut bcfg, false)
@@ -111,7 +111,7 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.s
     write_stdout(out)
 }
 
-pub fn run_stage6o2_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_stage6o2_cmd(args: Vec<str>) -> u8 needs { std.Unsafe, bbp.host.sys.BbpHostSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let cmd = args[0].clone()
     if cmd == "stage6o2-run" && args.len() >= 4 { return cmd_run(args) }
     if cmd == "stage6o2-bench" && args.len() >= 4 { return cmd_bench(args) }

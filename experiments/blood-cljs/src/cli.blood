@@ -1248,7 +1248,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if cmd.starts_with("stage6o2-") {
         return provide { std.sys.Clock.Live } {
             provide { std.tasks.PoolTasks } {
-                light_cljs.stage6o2_cli.run_stage6o2_cmd(args)
+                provide { std.Unsafe } {
+                    provide { bbp.host.sys.BbpHostSys } {
+                        light_cljs.stage6o2_cli.run_stage6o2_cmd(args)
+                    }
+                }
             }
         }
     }
