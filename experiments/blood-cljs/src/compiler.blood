@@ -3411,6 +3411,7 @@ pub struct CompileConfig {
     pub assertions_enabled: bool
     pub scope_override: Option<u64>
     pub trace_enabled: bool = false
+    pub macro_memory_limit: Option<u64> = .None
 }
 
 pub fn CompileConfig.default_cfg() -> CompileConfig {
@@ -5086,6 +5087,10 @@ priv fn submit_pending_deferred_batch(
                 for ri in 0..pending_retry.len() {
                     let pi = pending_retry[ri]
                     if pi < head || blocked_pending.contains(pi) { continue }
+                    if na.has_earlier_pending_macro_dep(pi) {
+                        eng_pending.push(pi)
+                        continue
+                    }
                     let (jobs, ucount) = na.prepare_deferred_batches_shared_mode(
                         pi, foreign_epoch, w, cached_eng, cached_eng_cursor, true, false, true, mut retire_ns_ctxs
                     )
@@ -5109,8 +5114,9 @@ priv fn submit_pending_deferred_batch(
                 if blocked_pending.contains(pi) { continue }
                 let (p_units, _) = na.pending_unit_stats(pi)
                 if p_units == 0 { continue }
-                let include_eng = engine_ready
-                if !engine_ready {
+                let pi_eng_ready = engine_ready && !na.has_earlier_pending_macro_dep(pi)
+                let include_eng = pi_eng_ready
+                if !pi_eng_ready {
                     let (elig, has_eng) = na.has_eligible_deferred_units_info(pi, true)
                     if has_eng {
                         eng_pending.push(pi)
@@ -5118,7 +5124,7 @@ priv fn submit_pending_deferred_batch(
                     if !elig { continue }
                 }
                 let (jobs, ucount) = na.prepare_deferred_batches_shared_mode(
-                    pi, foreign_epoch, w, cached_eng, cached_eng_cursor, engine_ready, true, include_eng, mut retire_ns_ctxs
+                    pi, foreign_epoch, w, cached_eng, cached_eng_cursor, pi_eng_ready, true, include_eng, mut retire_ns_ctxs
                 )
                 if ucount > 0 {
                     let prev = deferred_in_flight.lookup(pi) ?? 0
@@ -5233,13 +5239,14 @@ priv fn analyze_entry_with_backend_config_parallel(
     let max_eng: u64 = choose_engine_worker_cap(worker_n, ld.ordered.len())
     let session = light_cljs.compilation_session.CompilationSession.with_bbps_engine(cfg.slots, max_eng)
     let session_caps = session.caps
+    session_caps.macro_memory_limit = cfg.macro_memory_limit
     let pt = light_cljs.parallel_top_level.ParallelTopLevel.new(worker_n, 0)
     let file_descs: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = []
     let delta_cache = IncrementalDeltaCache.new()
     let has_defmacro = max_eng > 0 && any_file_has_defmacro(ld.ordered.view_of())
     let pre_macro_pubs: Map<u64, light_cljs.analyzer.PreCompiledMacroProvider> = Map.new()
     let base_bbps_bytes: Vec<u8> = []
-    if has_defmacro && !cfg.options.warning_mode {
+    if has_defmacro && !cfg.options.warning_mode && !cfg.trace_enabled {
         let (pm, bb) = precompile_macro_providers_at_t0(ld.ordered.view_of(), 0, blocked_names, cfg, worker_n, res_backend, mut na, mut delta_cache, mut pt)
         pre_macro_pubs = move pm
         base_bbps_bytes = move bb
@@ -5335,7 +5342,8 @@ priv fn analyze_entry_with_backend_config_parallel(
                     drain_head += 1
                     let pidx = na.pending_head()
                     let t_du0 = std.perf.now_ns()
-                    if max_eng > 0 && (na.has_macros() || na.data_reader_count() > 0) && !na.has_pending_macro_relevant()
+                    let tail_eng_ok = if cfg.trace_enabled { !na.has_pending_two_file_or_classify() } else { !na.has_pending_macro_relevant() }
+                    if max_eng > 0 && (na.has_macros() || na.data_reader_count() > 0) && tail_eng_ok
                         && has_unsubmitted_eng_deferred(na, deferred_submitted_up_to, deferred_eng_pending.view_of(), blocked_pending) {
                         let eng_stale_tail = cached_eng.is_none()
                             || cached_eng_macro_ver != na.macro_version()
@@ -5370,11 +5378,15 @@ priv fn analyze_entry_with_backend_config_parallel(
                             mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, blocked_pending, mut tel
                         )
                     }
+                    na.trace_push_frame(.Wait, src_idx.to_u32())
                     wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut deferred_batches, mut na, mut tel)
+                    na.trace_pop_frame()
                     let pre = deferred_results.remove(pidx) ?? Map.new()
                     let bpre = deferred_batches.remove(pidx) ?? []
                     let df: Vec<light_cljs.compiler_data.Form> = []
+                    na.trace_push_frame(.Drain, src_idx.to_u32())
                     let dres = na.drain_front_with_results_batch_offload_io(mut pre, mut bpre, pt.foreign_mutation_epoch, mut df)
+                    na.trace_pop_frame()
                     offload_batch_pubs_buf(mut drop_buf, drop_sink, move bpre)
                     offload_forms_buf(mut drop_buf, drop_sink, move df)
                     let t_du1 = std.perf.now_ns()
@@ -5430,7 +5442,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                             || cached_eng_epoch != pt.foreign_mutation_epoch
                             || (na.uses_classify() && cached_eng_globals != na.globals_len())
                         if eng_stale {
-                            if na.has_pending_macro_relevant() {
+                            if (!cfg.trace_enabled && na.has_pending_macro_relevant()) || (cfg.trace_enabled && na.has_pending_two_file_or_classify()) {
                                 let t_du0 = std.perf.now_ns()
                                 if na.pending_len() > deferred_submitted_up_to || !deferred_eng_pending.is_empty() {
                                     let eng_ready = eng_ready_now(max_eng, cached_eng, cached_eng_macro_ver, cached_eng_epoch, pt.foreign_mutation_epoch, na.macro_version())
@@ -5459,11 +5471,15 @@ priv fn analyze_entry_with_backend_config_parallel(
                                             mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, blocked_pending, mut tel
                                         )
                                     }
+                                    na.trace_push_frame(.Wait, src_idx.to_u32())
                                     wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut deferred_batches, mut na, mut tel)
+                                    na.trace_pop_frame()
                                     let pre = deferred_results.remove(pidx) ?? Map.new()
                                     let bpre = deferred_batches.remove(pidx) ?? []
                                     let df_e: Vec<light_cljs.compiler_data.Form> = []
+                                    na.trace_push_frame(.Drain, src_idx.to_u32())
                                     let dres_e = na.drain_front_with_results_batch_offload_io(mut pre, mut bpre, pt.foreign_mutation_epoch, mut df_e)
+                                    na.trace_pop_frame()
                                     offload_batch_pubs(drop_sink, move bpre)
                                     offload_forms(drop_sink, move df_e)
                                     match dres_e {
@@ -5496,7 +5512,7 @@ priv fn analyze_entry_with_backend_config_parallel(
                                 if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                                 if loop_err.is_some() { break }
                             }
-                            if !na.has_pending_macro_relevant() {
+                            if (!cfg.trace_enabled && !na.has_pending_macro_relevant()) || (cfg.trace_enabled && !na.has_pending_two_file_or_classify()) {
                                 let skip_cap = false
                                 if !cached_eng.is_none() && !na.uses_classify() {
                                     if na.sync_and_check_engine_changed_io() is .Ok(false) {
@@ -5523,6 +5539,14 @@ priv fn analyze_entry_with_backend_config_parallel(
                                         cached_eng_globals = na.globals_len()
                                         cached_eng_epoch = pt.foreign_mutation_epoch
                                         pt.admit_engine_workers(max_eng)
+                                        if cfg.trace_enabled && !deferred_eng_pending.is_empty() {
+                                            cached_wave = submit_pending_deferred_batch(
+                                                mut na, mut deferred_submitted_up_to, mut deferred_eng_pending, index, pt.foreign_mutation_epoch, du_eng_sink, du_mfree_sink, wake_state, eng_wake_sink, plain_wake_sink, session, mut deferred_in_flight,
+                                                move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                                                cached_eng, cached_eng_cursor, true,
+                                                mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, blocked_pending, mut tel
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -5539,7 +5563,9 @@ priv fn analyze_entry_with_backend_config_parallel(
                 }
 
                 // Dispatch ready lookahead namespaces (plus `index` when front drain exceeds UNIFIED_DRAIN_LAG) sharing one 2-tier snapshot.
-                let chosen = if na.pending_merges() > UNIFIED_DRAIN_LAG && drain_head < drain_indices.len() {
+                let chosen = if cfg.trace_enabled {
+                    []
+                } else if na.pending_merges() > UNIFIED_DRAIN_LAG && drain_head < drain_indices.len() {
                     pt.select_dispatch_indices_including_current(
                         index,
                         ld.ordered.len(),
@@ -5669,7 +5695,9 @@ priv fn analyze_entry_with_backend_config_parallel(
                             let pre_ov = deferred_results.remove(pidx_ov) ?? Map.new()
                             let bpre_ov = deferred_batches.remove(pidx_ov) ?? []
                             let df_ov: Vec<light_cljs.compiler_data.Form> = []
+                            na.trace_push_frame(.Drain, src_ov.to_u32())
                             let dres_ov = na.drain_front_with_results_batch_offload_io(mut pre_ov, mut bpre_ov, pt.foreign_mutation_epoch, mut df_ov)
+                            na.trace_pop_frame()
                             offload_batch_pubs_buf(mut drop_buf, drop_sink, move bpre_ov)
                             offload_forms_buf(mut drop_buf, drop_sink, move df_ov)
                             let t_ov1 = std.perf.now_ns()
@@ -5722,12 +5750,14 @@ priv fn analyze_entry_with_backend_config_parallel(
                 if (is_blocked && na.pending_merges() > 0) || pre_macro_needs_drain || (pre_macro_hit.is_none() && na.pending_merges() > 0 && (file_has_defmacro(ld.ordered[index]) || (na.has_macros() && na.has_pending_macro_relevant()))) {
                     let pre_drain = if is_blocked || pre_macro_needs_drain {
                         true
+                    } else if cfg.trace_enabled && !file_has_defmacro(ld.ordered[index]) && !na.has_pending_two_file_or_classify() {
+                        false
                     } else if file_has_defmacro(ld.ordered[index]) {
                         pending_intersects_transitive_deps(na, index, file_descs.view_of(), pt)
                     } else {
                         false
                     }
-                    if !pre_drain && na.has_pending_macro_relevant() {
+                    if !pre_drain && !cfg.trace_enabled && na.has_pending_macro_relevant() {
                         let ens_res = try ensure_syntax_loaded(mut ld.ordered[index], index, mut parsed_trees)
                         if ens_res is .Err(e) {
                             loop_err = .Some(move e)
@@ -5782,11 +5812,15 @@ priv fn analyze_entry_with_backend_config_parallel(
                                     mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, blocked_pending, mut tel
                                 )
                             }
+                            na.trace_push_frame(.Wait, src_idx.to_u32())
                             wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut deferred_batches, mut na, mut tel)
+                            na.trace_pop_frame()
                             let pre = deferred_results.remove(pidx) ?? Map.new()
                             let bpre = deferred_batches.remove(pidx) ?? []
                             let df: Vec<light_cljs.compiler_data.Form> = []
+                            na.trace_push_frame(.Drain, src_idx.to_u32())
                             let dres = na.drain_front_with_results_batch_offload_io(mut pre, mut bpre, pt.foreign_mutation_epoch, mut df)
+                            na.trace_pop_frame()
                             offload_batch_pubs(drop_sink, move bpre)
                             offload_forms(drop_sink, move df)
                             match dres {
@@ -5839,7 +5873,9 @@ priv fn analyze_entry_with_backend_config_parallel(
                             loop_err = .Some(move e)
                             break
                         }
+                        na.trace_push_frame(.PrepareSource, index.to_u32())
                         let res_res = try prepare_source(ld.ordered[index])
+                        na.trace_pop_frame()
                         let resolution = match res_res {
                             .Ok(r) => move r
                             .Err(e) => {
@@ -5882,11 +5918,15 @@ priv fn analyze_entry_with_backend_config_parallel(
                                             mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, blocked_pending, mut tel
                                         )
                                     }
+                                    na.trace_push_frame(.Wait, src_idx.to_u32())
                                     wait_deferred_for_pending(pidx, done_ch, index, mut pt, mut deferred_in_flight, mut deferred_results, mut deferred_batches, mut na, mut tel)
+                                    na.trace_pop_frame()
                                     let pre = deferred_results.remove(pidx) ?? Map.new()
                                     let bpre = deferred_batches.remove(pidx) ?? []
                                     let df: Vec<light_cljs.compiler_data.Form> = []
+                                    na.trace_push_frame(.Drain, src_idx.to_u32())
                                     let dres = na.drain_front_with_results_batch_offload_io(mut pre, mut bpre, pt.foreign_mutation_epoch, mut df)
+                                    na.trace_pop_frame()
                                     offload_batch_pubs(drop_sink, move bpre)
                                     offload_forms(drop_sink, move df)
                                     match dres {
@@ -5923,7 +5963,9 @@ priv fn analyze_entry_with_backend_config_parallel(
                         let is_entry = is_single_eval && index == eager_end
                         let globals_before = na.globals_len()
                         na.set_analyzing_site(index, cur_name, .Some(ld.ordered[index].path.clone()))
+                        na.trace_push_frame(.TopLevel, index.to_u32())
                         let ares = try na.analyze_one_owned_io_prechecked(move inp, is_entry, true)
+                        na.trace_pop_frame()
                         known_macros_init = false
                         match ares {
                             .Err(le) => {
@@ -5976,7 +6018,13 @@ priv fn analyze_entry_with_backend_config_parallel(
                     break
                 }
                 index += 1
-                let drain_limit: u64 = if is_blocked { 0 } else { parallel_drain_limit(worker_n, na.has_pending_macro_relevant()) }
+                let drain_limit: u64 = if is_blocked {
+                    0
+                } else if cfg.trace_enabled {
+                    if na.has_pending_two_file_or_classify() { 0 } else { 6 }
+                } else {
+                    parallel_drain_limit(worker_n, na.has_pending_macro_relevant())
+                }
                 while na.pending_merges() > drain_limit && drain_head < drain_indices.len() {
                     let src_idx = drain_indices[drain_head]
                     drain_head += 1
@@ -6195,13 +6243,37 @@ priv fn analyze_entry_with_backend_config_parallel(
     if tel.macro_free_ns > 0 {
         du_counts.macro_free_time_ns += tel.macro_free_ns
     }
-    let finished = na.finish(eager_end, is_single_eval) catch {
-        le => fail format_located_err(ld.ordered.view_of(), le)
+    let trace_rec_fin = na.take_trace_recorder()
+    if std.mem.replace(mut trace_rec_fin, .None) is .Some(rec) {
+        let _ = rec.push_frame(.Finish, 0, std.perf.now_ns())
+        trace_rec_fin = .Some(move rec)
+    }
+    let fin_res = try na.finish(eager_end, is_single_eval)
+    let trace_opt: Option<light_cljs.compile_trace.Trace> = if std.mem.replace(mut trace_rec_fin, .None) is .Some(rec) {
+        let now_f = std.perf.now_ns()
+        rec.pop_frame(now_f)
+        .Some(rec.finish(now_f))
+    } else {
+        .None
     }
     let t_an_end = std.perf.now_ns()
     let total_an_ns = if t_an_end > t_an_start { t_an_end - t_an_start } else { 0 }
     let lazy_rp_ns = if ld.resolve_parse_ns > rp_before { ld.resolve_parse_ns - rp_before } else { 0 }
     let excl_an_ns = if total_an_ns > deferred_units_ns + lazy_rp_ns { total_an_ns - deferred_units_ns - lazy_rp_ns } else { 0 }
+    let finished = match fin_res {
+        .Ok(fv) => move fv
+        .Err(le) => {
+            let e_with_s = format_located_err(ld.ordered.view_of(), le)
+            e_with_s.stats = .Some(light_cljs.compile_stats.CompilerPhaseStats {
+                resolve_parse_ns: ld.resolve_parse_ns, analysis_ns: excl_an_ns, deferred_units_ns,
+                macro_calls_by_ns: move mc_by_ns, total_macro_calls: mc_total, peak_macro_nodes: peak_mn,
+                deferred_units: move du_counts, parsed_trees: parsed_trees.peak, queued_ir: qir_peak,
+                live: live_after, trace: move trace_opt
+            })
+            for i in 0..ld.ordered.len() { e_with_s.ns_names.push(ld.ordered[i].name.clone()) }
+            fail e_with_s
+        }
+    }
     let prog = move finished.program
     let warnings = move finished.warnings
     locate_warnings(ld.ordered.view_of(), mut warnings)
@@ -6256,6 +6328,7 @@ priv fn analyze_entry_with_backend_config_parallel(
         parsed_trees: parsed_trees.peak
         queued_ir: qir_peak
         live: live_after
+        trace: move trace_opt
     }
     CompiledProgram { program: move prog, files: move files, warnings: move warnings, observations: move observations, macro_units: move macro_units, stats: move stats }
 }
@@ -6318,6 +6391,7 @@ priv fn analyze_entry_with_backend_config_with_blockers(
         fail NamespaceCompileError.new("no source for namespace $entry")
     }
     let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
+    na.set_macro_memory_limit(cfg.macro_memory_limit)
     na.set_build_config(build_cfg)
     if cfg.trace_enabled {
         init_trace_for_loader(mut na, ld.ordered.view_of(), t_trace_start, t_after_load)
@@ -6327,7 +6401,7 @@ priv fn analyze_entry_with_backend_config_with_blockers(
     source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
     na.add_warnings(init_sw.view_of())
 
-    if !cfg.trace_enabled && cfg.slots.count > 1 && ld.ordered.len() >= 2 {
+    if cfg.slots.count > 1 && ld.ordered.len() >= 2 {
         analyze_entry_with_backend_config_parallel(mut ld, module_opt, cfg, move na, blockers)?
     } else {
         analyze_entry_with_backend_config_serial(mut ld, module_opt, cfg, move na)?
@@ -6768,8 +6842,18 @@ priv fn finish_cached_program(
     let (mc_by_ns, mc_total) = na.macro_calls_summary(ld.ordered.len())
     stats.macro_calls_by_ns = move mc_by_ns
     stats.total_macro_calls = mc_total
+    let trace_rec_fin = na.take_trace_recorder()
+    if std.mem.replace(mut trace_rec_fin, .None) is .Some(rec) {
+        let _ = rec.push_frame(.Finish, 0, std.perf.now_ns())
+        trace_rec_fin = .Some(move rec)
+    }
     let finished = na.finish(eager_end, is_single_eval) catch {
         le => fail format_located_err(ld.ordered.view_of(), le)
+    }
+    if std.mem.replace(mut trace_rec_fin, .None) is .Some(rec) {
+        let now_f = std.perf.now_ns()
+        rec.pop_frame(now_f)
+        stats.trace = .Some(rec.finish(now_f))
     }
     let prog = move finished.program
     let warnings = move finished.warnings
@@ -6868,7 +6952,9 @@ priv fn drain_one_cached_capture(
 
     let pidx = na.pending_head()
     let t_du0 = std.perf.now_ns()
+    na.trace_push_frame(.Wait, pc.index.to_u32())
     wait_deferred_for_pending(pidx, done_ch, current_index, mut pt, mut deferred_in_flight, mut deferred_results, mut deferred_batches, mut na, mut tel)
+    na.trace_pop_frame()
     let pre = deferred_results.remove(pidx) ?? Map.new()
     let bpre = deferred_batches.remove(pidx) ?? []
     let _ = na.take_observation_log()
@@ -6876,7 +6962,9 @@ priv fn drain_one_cached_capture(
     let warn_before = na.warnings.len()
     let mc_before = na.macro_host_call_count()
     let df_c: Vec<light_cljs.compiler_data.Form> = []
+    na.trace_push_frame(.Drain, pc.index.to_u32())
     let dres = na.drain_front_with_results_batch_offload_io(mut pre, mut bpre, pt.foreign_mutation_epoch, mut df_c)
+    na.trace_pop_frame()
     offload_batch_pubs(drop_sink, move bpre)
     offload_forms(drop_sink, move df_c)
     let t_du1 = std.perf.now_ns()
@@ -7185,6 +7273,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 for k in 0..admitted {
                     let h_idx = hit_idxs[k]
                     commit_hms.push(actual_hms[k] || file_has_defmacro(ld.ordered[h_idx]))
+                    na.trace_mark_installed(h_idx)
                     release_namespace_tree(mut ld.ordered, h_idx, mut parsed_trees)
                 }
                 cache.finalize_kept_batch_hits(kept_base, admitted, hit_digs.view_of(), commit_hms.view_of())
@@ -7193,6 +7282,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                     if std.mem.replace(mut hit_metas[k], .None) is .Some(meta) {
                         let h_idx = meta.idx
                         let hm = actual_hms[k] || file_has_defmacro(ld.ordered[h_idx])
+                        na.trace_mark_installed(h_idx)
                         cache.commit_batch_hit_meta(loader_rec, move meta, hm)
                         release_namespace_tree(mut ld.ordered, h_idx, mut parsed_trees)
                     }
@@ -7240,6 +7330,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
             match na.install_owned_cached_namespace_validated_with_macros(move art, isrc, index, mut install_idx, build_has_macros || na.has_macros()) {
                 .Ok(_) => {
                     cache.record_hit(has_macros || na.program.declares_macros(f_view.name))
+                    na.trace_mark_installed(index)
                     release_namespace_tree(mut ld.ordered, index, mut parsed_trees)
                     if visit_installed_lazy_targets(mut ld, first_lazy_s1, cfg.options, mut na, mut sites_synced, mut parsed_trees)? {
                         sync_loader_rec(mut loader_rec, ld.ordered.view_of())
@@ -7358,6 +7449,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         match na.install_owned_cached_namespace_validated_with_macros(move art, isrc, index, mut install_idx, build_has_macros || na.has_macros()) {
                             .Ok(_) => {
                                 cache.record_hit(has_macros_h || na.program.declares_macros(f_view.name))
+                                na.trace_mark_installed(index)
                                 installed_hit = true
                                 let vz_res = try visit_installed_lazy_targets(mut ld, first_lazy_s0, cfg.options, mut na, mut sites_synced, mut parsed_trees)
                                 match vz_res {
@@ -7384,7 +7476,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
                     loop_err = .Some(move e)
                     break
                 }
+                na.trace_push_frame(.PrepareSource, index.to_u32())
                 let res_res = try prepare_source(ld.ordered[index])
+                na.trace_pop_frame()
                 let resolution = match res_res {
                     .Ok(r) => move r
                     .Err(e) => {
@@ -7425,7 +7519,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 let start_globals = na.program.globals.len()
                 let host_mc_before = na.macro_host_call_count()
                 na.set_analyzing_site(index, ld.ordered[index].name.clone(), .Some(ld.ordered[index].path.clone()))
+                na.trace_push_frame(.TopLevel, index.to_u32())
                 let ares = try na.analyze_one_owned_io_prechecked(move inp, is_entry_m, true)
+                na.trace_pop_frame()
                 match ares {
                     .Err(le) => {
                         loop_err = .Some(format_located_err(ld.ordered.view_of(), le))
@@ -7442,7 +7538,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         sync_loader_rec(mut loader_rec, ld.ordered.view_of())
                         while true {
                             let t_du0 = std.perf.now_ns()
+                            na.trace_push_frame(.Drain, index.to_u32())
                             let dres = try na.drain_front_io()
+                            na.trace_pop_frame()
                             let t_du1 = std.perf.now_ns()
                             if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
                             match dres {
@@ -7544,6 +7642,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
     }
     let session = light_cljs.compilation_session.CompilationSession.with_bbps_engine(cfg.slots, max_eng)
     let session_caps = session.caps
+    session_caps.macro_memory_limit = cfg.macro_memory_limit
     let pt = light_cljs.parallel_top_level.ParallelTopLevel.new(worker_n, 0)
     let file_descs: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = []
     sync_parallel_files_from(mut pt, mut ld.ordered, mut file_descs, index)
@@ -7630,7 +7729,8 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 if index >= ld.ordered.len() {
                     if pending_caps_head >= pending_caps.len() { break }
                     let pidx = na.pending_head()
-                    if max_eng > 0 && (na.has_macros() || na.data_reader_count() > 0) && !na.has_pending_macro_relevant()
+                    let tail_eng_ok = if cfg.trace_enabled { !na.has_pending_two_file_or_classify() } else { !na.has_pending_macro_relevant() }
+                    if max_eng > 0 && (na.has_macros() || na.data_reader_count() > 0) && tail_eng_ok
                         && has_unsubmitted_eng_deferred(na, deferred_submitted_up_to, deferred_eng_pending.view_of(), blocked_pending) {
                         let eng_stale_tail = cached_eng.is_none()
                             || cached_eng_macro_ver != na.macro_version()
@@ -7767,6 +7867,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                             if std.mem.replace(mut hit_metas[k], .None) is .Some(meta) {
                                 let h_idx = meta.idx
                                 let hm = actual_hms[k] || file_has_defmacro(ld.ordered[h_idx])
+                                na.trace_mark_installed(h_idx)
                                 cache.commit_batch_hit_meta(loader_rec, move meta, hm)
                                 release_namespace_tree(mut ld.ordered, h_idx, mut parsed_trees)
                                 pt.note_published(h_idx, ld.ordered[h_idx].name, false)
@@ -7828,6 +7929,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         match na.install_owned_cached_namespace_validated_with_macros(move art, isrc, index, mut install_idx, build_has_macros || na.has_macros()) {
                             .Ok(_) => {
                                 cache.record_hit(has_macros || na.program.declares_macros(cur_name))
+                                na.trace_mark_installed(index)
                                 known_macros_init = false
                                 release_namespace_tree(mut ld.ordered, index, mut parsed_trees)
                                 pt.note_published(index, cur_name, false)
@@ -7884,7 +7986,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                             || cached_eng_epoch != pt.foreign_mutation_epoch
                             || (na.uses_classify() && cached_eng_globals != na.globals_len())
                         if eng_stale {
-                            if na.has_pending_macro_relevant() {
+                            if (!cfg.trace_enabled && na.has_pending_macro_relevant()) || (cfg.trace_enabled && na.has_pending_two_file_or_classify()) {
                                 while pending_caps_head < pending_caps.len() {
                                     let pidx = na.pending_head()
                                     if worker_n > 0 && (pidx >= deferred_submitted_up_to || !deferred_eng_pending.is_empty()) {
@@ -7908,7 +8010,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                 }
                                 if loop_err.is_some() { break }
                             }
-                            if !na.has_pending_macro_relevant() {
+                            if (!cfg.trace_enabled && !na.has_pending_macro_relevant()) || (cfg.trace_enabled && !na.has_pending_two_file_or_classify()) {
                                 let skip_cap = false
                                 if !cached_eng.is_none() && !na.uses_classify() {
                                     if na.sync_and_check_engine_changed_io() is .Ok(false) {
@@ -7935,6 +8037,14 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                         cached_eng_globals = na.globals_len()
                                         cached_eng_epoch = pt.foreign_mutation_epoch
                                         pt.admit_engine_workers(max_eng)
+                                        if cfg.trace_enabled && !deferred_eng_pending.is_empty() {
+                                            cached_wave = submit_pending_deferred_batch(
+                                                mut na, mut deferred_submitted_up_to, mut deferred_eng_pending, index, pt.foreign_mutation_epoch, du_eng_sink, du_mfree_sink, wake_state, eng_wake_sink, plain_wake_sink, session, mut deferred_in_flight,
+                                                move cached_wave, mut cached_wave_index, mut cached_wave_globals, mut cached_wave_macro_ver, mut cached_wave_epoch,
+                                                cached_eng, cached_eng_cursor, true,
+                                                mut retire_bases, mut retire_deltas, mut retire_ns_ctxs, blocked_pending, mut tel
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -7943,7 +8053,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 }
 
                 // Dispatch ready lookahead namespaces sharing one 2-tier snapshot.
-                let chosen = if worker_n > 0 {
+                let chosen = if cfg.trace_enabled {
+                    []
+                } else if worker_n > 0 {
                     if na.pending_merges() > UNIFIED_DRAIN_LAG && pending_caps_head < pending_caps.len() {
                         pt.select_dispatch_indices_including_current(
                             index,
@@ -8092,7 +8204,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 if loop_err.is_some() { break }
 
                 // Prepare capture metadata for `index`.
+                na.trace_push_frame(.PrepareSource, index.to_u32())
                 let res_res = try prepare_source(ld.ordered[index])
+                na.trace_pop_frame()
                 let resolution = match res_res {
                     .Ok(r) => move r
                     .Err(e) => {
@@ -8131,6 +8245,8 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 if pending_caps_head < pending_caps.len() && (is_blocked || has_macros || (na.has_macros() && na.has_pending_macro_relevant())) {
                     let pre_drain = if is_blocked || has_macros {
                         true
+                    } else if cfg.trace_enabled && !na.has_pending_two_file_or_classify() {
+                        false
                     } else {
                         let ens_res = try ensure_syntax_loaded(mut ld.ordered[index], index, mut parsed_trees)
                         if ens_res is .Err(e) {
@@ -8213,7 +8329,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         parsed_trees.released(index)
                         let globals_before = na.globals_len()
                         na.set_analyzing_site(index, cur_name, .Some(ld.ordered[index].path.clone()))
-                        let ares = try na.analyze_one_owned_io(move inp, is_entry)
+                        na.trace_push_frame(.TopLevel, index.to_u32())
+                        let ares = try na.analyze_one_owned_io_prechecked(move inp, is_entry, true)
+                        na.trace_pop_frame()
                         known_macros_init = false
                         match ares {
                             .Err(le) => {
@@ -8297,7 +8415,13 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 }
 
                 index += 1
-                let drain_limit: u64 = if is_blocked { 0 } else { parallel_drain_limit(worker_n, na.has_pending_macro_relevant()) }
+                let drain_limit: u64 = if is_blocked {
+                    0
+                } else if cfg.trace_enabled {
+                    if na.has_pending_two_file_or_classify() { 0 } else { 6 }
+                } else {
+                    parallel_drain_limit(worker_n, na.has_pending_macro_relevant())
+                }
                 while na.pending_merges() > drain_limit && pending_caps_head < pending_caps.len() {
                     let pidx = na.pending_head()
                     if worker_n > 0 && (pidx >= deferred_submitted_up_to || !deferred_eng_pending.is_empty()) {
@@ -8521,6 +8645,7 @@ pub fn analyze_entry_with_backend_cached_config(
     let eager_end = ld.ordered.len() - 1
     let is_single_eval = module_opt.is_none()
     let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
+    na.set_macro_memory_limit(cfg.macro_memory_limit)
     na.set_build_config(build_cfg)
     if cfg.trace_enabled {
         init_trace_for_loader(mut na, ld.ordered.view_of(), t_trace_start, t_after_load)
@@ -8530,7 +8655,7 @@ pub fn analyze_entry_with_backend_cached_config(
     source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
     na.add_warnings(init_sw.view_of())
 
-    if !cfg.trace_enabled && cfg.slots.count > 1 && ld.ordered.len() >= 2 {
+    if cfg.slots.count > 1 && ld.ordered.len() >= 2 {
         return analyze_entry_with_backend_cached_parallel(move ld, module_opt, cfg, move na, move cache, build_cfg, cache_bbps_dir)?
     }
     maybe_preload_macro_bbps(mut na, ld.ordered.view_of(), build_cfg, cache_bbps_dir)

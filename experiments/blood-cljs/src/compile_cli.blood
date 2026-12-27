@@ -198,6 +198,7 @@ priv struct CliCompileFlags {
     bundler: Option<str>
     stats: bool
     stats_file: Option<str>
+    macro_memory_limit: Option<u64>
 }
 
 priv fn CliCompileFlags.empty() -> CliCompileFlags {
@@ -227,7 +228,8 @@ priv fn CliCompileFlags.empty() -> CliCompileFlags {
         configuration: light_cljs.build_config.BuildConfiguration.new(),
         bundler: .None,
         stats: false,
-        stats_file: .None
+        stats_file: .None,
+        macro_memory_limit: .None
     }
 }
 
@@ -306,6 +308,7 @@ priv fn parse_common_flag(mut f: CliCompileFlags, args: [str], mut i: u64, flag:
         if n == 0 {
             fail CliError { msg: "--macro-memory-limit requires a positive integer, got $raw" }
         }
+        f.macro_memory_limit = .Some(n)
         return true
     }
     if flag == "--stats" { f.stats = true; return true }
@@ -699,7 +702,8 @@ priv fn run_build_cmd(cmd: str, args: [str], release: bool) -> u8 needs { std.sy
         slots: f.jobs,
         assertions_enabled: !(f.elide_asserts ?? false),
         scope_override: .None,
-        trace_enabled: f.stats_file.is_some()
+        trace_enabled: f.stats_file.is_some(),
+        macro_memory_limit: f.macro_memory_limit
     }
     let eff_cache_dir_opt: Option<str> = if f.no_cache {
         .None
@@ -1680,7 +1684,8 @@ priv fn try_run_fast_config_release(args: [str]) -> Option<u8> needs { std.sys.E
         slots,
         assertions_enabled: !elide,
         scope_override: .None,
-        trace_enabled: stats_file.is_some()
+        trace_enabled: stats_file.is_some(),
+        macro_memory_limit: fast_cfg_count(s, .MacroMemoryLimit)
     }
     let bcfg = light_cljs.build_config.BuildConfiguration.new()
     bcfg.bbps_cache_dir = .Some(bbp.vm.runtime_cache.temp_cache_dir())

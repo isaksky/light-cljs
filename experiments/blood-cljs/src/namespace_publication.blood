@@ -4094,6 +4094,7 @@ pub linear struct DeferredUnitBatchJob {
     ns_ctx: std.sync.Shared<DeferredNsContext>
     pub engine_snap: light_cljs.parallel_top_level.EngineSnapOpt
     pub items: Vec<DeferredUnitItem>
+    pub trace_enabled: bool = false
 }
 
 pub fn DeferredUnitBatchJob.release(move job: DeferredUnitBatchJob) {
@@ -4157,6 +4158,12 @@ pub struct DeferredBatchUnitMeta {
     pub macro_calls: u64
     pub macro_nodes: u64
     pub macro_free: bool
+    pub trace_time_ns: u64 = 0
+    pub trace_engine_ns: u64 = 0
+    pub trace_engine_calls: u64 = 0
+    pub trace_host: bool = false
+    pub trace_thread: u32 = 0
+    pub trace_events: Vec<(u8, str, bool)> = []
 }
 
 pub struct DeferredBatchPublication {
@@ -4283,6 +4290,12 @@ pub struct DeferredUnitPublication {
     pub added_bytes: u64
     pub macro_free: bool
     pub orig_form: Option<light_cljs.compiler_data.Form>
+    pub trace_time_ns: u64 = 0
+    pub trace_engine_ns: u64 = 0
+    pub trace_engine_calls: u64 = 0
+    pub trace_host: bool = false
+    pub trace_thread: u32 = 0
+    pub trace_events: Vec<(u8, str, bool)> = []
 }
 
 pub fn restore_unit_pub_form(
@@ -4681,6 +4694,23 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared(
     )
 }
 
+pub fn NamespaceAnalysis.has_earlier_pending_macro_dep(na: NamespaceAnalysis, pending_index: u64) -> bool {
+    let end = if pending_index < na.pending.len() { pending_index } else { na.pending.len() }
+    for pj in na.pending_head..end {
+        if na.pending[pj] is .Some(p) {
+            if p.analyzer.deferred.is_empty() { continue }
+            if p.analyzer.two_file_active || p.analyzer.compile_half || na.macro_host.is_macro_dep_ns(p.analyzer.ns) {
+                return true
+            }
+            for ui in 0..p.analyzer.deferred.len() {
+                let u = p.analyzer.deferred[ui]
+                if u.is_macro || u.compile_half { return true }
+            }
+        }
+    }
+    false
+}
+
 pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
     mut na: NamespaceAnalysis
     pending_index: u64
@@ -4705,7 +4735,9 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
     let macro_ver = na.macro_version()
     let snap_globals_len = wave.snap_globals_len
     let snap_mutation_len = wave.snap_mutation_len
-    let can_eng = include_eng && engine_ready && !eng_snap.is_none() && !na.macro_host.uses_classify() && !na.macro_host.is_macro_dep_ns(pn.analyzer.ns)
+    let allow_mdep_eng = !na.macro_host.is_macro_dep_ns(pn.analyzer.ns)
+        || (na.trace_enabled() && !pn.analyzer.two_file_active && !pn.analyzer.compile_half)
+    let can_eng = include_eng && engine_ready && !eng_snap.is_none() && !na.macro_host.uses_classify() && allow_mdep_eng
     let use_gs = na.uses_macro_gensym()
     let gs_all = na.gensym_all_macros()
     let narrow_gs = use_gs && !gs_all && !na.gensym_macro_keys().is_empty()
@@ -4744,9 +4776,14 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
     let submitted_units: u64 = 0
 
     for ui in 0..pn.analyzer.deferred.len() {
-        let is_mac = pn.analyzer.deferred[ui].is_macro
-        let u_nodes = pn.analyzer.deferred[ui].form.nodes.len()
-        let skip = is_mac
+        let u_chk = pn.analyzer.deferred[ui]
+        let is_mac = u_chk.is_macro
+        let u_nodes = u_chk.form.nodes.len()
+        let u_already_done = (u_chk.is_def_init && match u_chk.def_name {
+            .Some(dn) => na.macro_host.is_on_demand_compiled("${pn.analyzer.ns}/$dn")
+            .None => false
+        }) || (u_chk.trace_has_id && na.traced_unit_ids.contains(u_chk.trace_unit_id))
+        let skip = is_mac || u_already_done
         let needs_engine = false
         let unit_needs_gs = false
         if skip {
@@ -4831,6 +4868,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
                     ns_ctx: ns_ctx_shared.share()
                     engine_snap: move es_opt
                     items: std.mem.take(mut cur_items)
+                    trace_enabled: na.trace_enabled()
                 })
                 cur_nodes = 0
                 cur_needs_gs = false
@@ -4865,6 +4903,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
                 ns_ctx: ns_ctx_shared.share()
                 engine_snap: move es_opt
                 items: std.mem.take(mut cur_items)
+                trace_enabled: na.trace_enabled()
             })
             cur_nodes = 0
             cur_needs_gs = false
@@ -4936,6 +4975,7 @@ pub fn NamespaceAnalysis.prepare_deferred_batches_shared_mode(
             ns_ctx: ns_ctx_shared.share()
             engine_snap: move es_opt
             items: move cur_items
+            trace_enabled: na.trace_enabled()
         })
     }
 
@@ -4961,12 +5001,19 @@ pub fn NamespaceAnalysis.has_eligible_deferred_units_info(
     let .Some(pn) = na.pending[pending_index] else { return (false, false) }
     if pn.analyzer.deferred.is_empty() { return (false, false) }
     let known_macros = na.macro_host.macros
-    let can_eng = allow_engine && !na.macro_host.uses_classify() && !na.macro_host.is_macro_dep_ns(pn.analyzer.ns)
+    let allow_mdep_eng = !na.macro_host.is_macro_dep_ns(pn.analyzer.ns)
+        || (na.trace_enabled() && !pn.analyzer.two_file_active && !pn.analyzer.compile_half)
+    let can_eng = allow_engine && !na.macro_host.uses_classify() && allow_mdep_eng
     if pn.mfree_ver == na.macro_version && pn.mfree_flags.len() == pn.analyzer.deferred.len() {
         let any_e = false
         for ui in 0..pn.analyzer.deferred.len() {
             let u = pn.analyzer.deferred[ui]
             if u.is_macro { continue }
+            let u_already_done = (u.is_def_init && match u.def_name {
+                .Some(dn) => na.macro_host.is_on_demand_compiled("${pn.analyzer.ns}/$dn")
+                .None => false
+            }) || (u.trace_has_id && na.traced_unit_ids.contains(u.trace_unit_id))
+            if u_already_done { continue }
             if pn.mfree_flags[ui] {
                 if u.form.nodes.len() >= MIN_PARALLEL_UNIT_NODES { any_e = true }
             } else if can_eng && !u.compile_half && u.form.nodes.len() >= 1 {
@@ -5489,7 +5536,18 @@ pub fn analyze_deferred_batch_with_scratch(
     move mh_opt: Option<light_cljs.macro_host.MacroHost>
     mut ws: WorkerScratch
 ) -> (DeferredUnitBatchResult, light_cljs.compiler_reader.CoreBindings, Option<light_cljs.macro_host.MacroHost>, bool) needs { light_cljs.build_services.ResourceIo } {
+    analyze_deferred_batch_with_scratch_slot(move job, move core_bindings, move mh_opt, mut ws, 0)
+}
+
+pub fn analyze_deferred_batch_with_scratch_slot(
+    move job: DeferredUnitBatchJob
+    move core_bindings: light_cljs.compiler_reader.CoreBindings
+    move mh_opt: Option<light_cljs.macro_host.MacroHost>
+    mut ws: WorkerScratch
+    slot_id: u64
+) -> (DeferredUnitBatchResult, light_cljs.compiler_reader.CoreBindings, Option<light_cljs.macro_host.MacroHost>, bool) needs { light_cljs.build_services.ResourceIo } {
     let t_batch0 = std.perf.now_ns()
+    let worker_thread: u32 = slot_id.to_u32() + 1
     let DeferredUnitBatchJob {
         pending_index: job_pending_index
         needs_engine: job_needs_engine
@@ -5510,6 +5568,7 @@ pub fn analyze_deferred_batch_with_scratch(
         ns_ctx: ns_ctx_shared
         engine_snap: job_engine_snap
         items: job_items
+        trace_enabled: job_trace_enabled
     } = move job
     job_engine_snap.release()
     let s_exprs: u64 = 0
@@ -5611,6 +5670,10 @@ pub fn analyze_deferred_batch_with_scratch(
     if move mh_opt is .Some(mh) {
         a.macro_host = move mh
         a.macro_host.set_analyzing_site(ctx_source_index, ctx_ns, a.resolution.source_name)
+        if job_trace_enabled {
+            a.macro_host.set_trace_reads(true)
+            let _ = a.macro_host.take_trace_events()
+        }
     }
     a.deferred_unit = true
     a.top_level = false
@@ -5774,6 +5837,16 @@ pub fn analyze_deferred_batch_with_scratch(
             let unit_mc_before: u64 = if had_mh { a.macro_host.macro_call_count } else { 0 }
             let body_root = light_cljs.ir.ExprId { index: first_expr }
             let macro_fn_expr: Option<light_cljs.ir.ExprId> = .None
+            if job_trace_enabled {
+                let tr_t0 = std.perf.now_ns()
+                let wrec = light_cljs.compile_trace.Recorder.new(tr_t0, worker_thread)
+                let _ = wrec.push_frame(.Unit, item_uidx.to_u32(), tr_t0)
+                a.trace_rec = .Some(move wrec)
+                a.worker_trace_events.clear()
+                if had_mh {
+                    let _ = a.macro_host.take_trace_events()
+                }
+            }
             let res: Result<(), light_cljs.ir.AnalysisError> = try {
                 let root_fid = a.generated_forms[0].root
                 let nid = an_import_form_at(mut a, 0, root_fid)?
@@ -5806,6 +5879,29 @@ pub fn analyze_deferred_batch_with_scratch(
                     }
                 }
                 body_root = br
+            }
+            let tr_time_ns: u64 = 0
+            let tr_eng_ns: u64 = 0
+            let tr_eng_calls: u64 = 0
+            let tr_host = false
+            let tr_evs: Vec<(u8, str, bool)> = []
+            if job_trace_enabled {
+                if had_mh {
+                    let rem_evs = a.macro_host.take_trace_events()
+                    for ei in 0..rem_evs.len() {
+                        let (ek, ekey, ep) = rem_evs[ei]
+                        a.worker_trace_events.push((ek, ekey.clone(), ep))
+                    }
+                }
+                tr_evs = std.mem.take(mut a.worker_trace_events)
+                let tr_now = std.perf.now_ns()
+                if std.mem.replace(mut a.trace_rec, .None) is .Some(wrec) {
+                    let (tt, te, tc, th) = wrec.top_frame_stats(tr_now)
+                    tr_time_ns = tt
+                    tr_eng_ns = te
+                    tr_eng_calls = tc
+                    tr_host = th
+                }
             }
             let orig_form_back: Option<light_cljs.compiler_data.Form> = if !a.generated_forms.is_empty() {
                 .Some(std.mem.replace(mut a.generated_forms[0], empty_placeholder_form()))
@@ -5918,6 +6014,12 @@ pub fn analyze_deferred_batch_with_scratch(
                         added_bytes: add_bytes
                         macro_free: !job_needs_engine
                         orig_form: move orig_form_back
+                        trace_time_ns: tr_time_ns
+                        trace_engine_ns: tr_eng_ns
+                        trace_engine_calls: tr_eng_calls
+                        trace_host: tr_host
+                        trace_thread: if job_trace_enabled { worker_thread } else { 0 }
+                        trace_events: move tr_evs
                     })
                     orig_form: .None
                 })
@@ -6058,6 +6160,12 @@ pub fn analyze_deferred_batch_with_scratch(
                 macro_calls: a.macro_calls
                 macro_nodes: a.macro_nodes
                 macro_free: !job_needs_engine
+                trace_time_ns: tr_time_ns
+                trace_engine_ns: tr_eng_ns
+                trace_engine_calls: tr_eng_calls
+                trace_host: tr_host
+                trace_thread: if job_trace_enabled { worker_thread } else { 0 }
+                trace_events: move tr_evs
             })
             batch_orig_forms.push(orig_form_back ?? empty_placeholder_form())
             if !job_needs_engine {
@@ -6103,6 +6211,9 @@ pub fn analyze_deferred_batch_with_scratch(
     let cb_out = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
     let mh_out = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
     if had_mh {
+        if job_trace_enabled {
+            mh_out.set_trace_reads(false)
+        }
         mh_out.reset_sync_cursor()
         mh_out.clear_worker_overlay_state()
     }
@@ -6299,6 +6410,13 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
     pn.analyzer.js_globals_index = std.mem.replace(mut na.js_globals_index, Map.new())
     pn.analyzer.js_globals_indexed = na.js_globals_indexed
     pn.analyzer.dirty_meta_globals = std.mem.replace(mut na.dirty_meta_globals, [])
+    pn.analyzer.trace_rec = std.mem.replace(mut na.trace_rec, .None)
+    pn.analyzer.trace_next_unit_id = na.trace_next_unit_id
+    pn.analyzer.trace_unit_id_by_key = std.mem.replace(mut na.trace_unit_id_by_key, Map.new())
+    pn.analyzer.trace_unit_meta = std.mem.replace(mut na.trace_unit_meta, [])
+    pn.analyzer.traced_unit_ids = std.mem.replace(mut na.traced_unit_ids, Set.new())
+    pn.analyzer.trace_nested_mc = 0
+    pn.analyzer.trace_nested_mn = 0
     ws_install_preserving_gen_forms(mut na.coord_scratch, mut pn.analyzer)
     let bodies_start = pn.analyzer.program.exprs.len()
 
@@ -6341,6 +6459,15 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                 let u_snap_mutation_len = units[ui].snap_mutation_len
                 let u_extra_hidden = std.mem.take(mut units[ui].extra_hidden_globals)
                 let u_form = std.mem.replace(mut units[ui].form, empty_placeholder_form())
+                let u_trace_has_id = units[ui].trace_has_id
+                let u_trace_uid = units[ui].trace_unit_id
+                let u_trace_name = std.mem.replace(mut units[ui].trace_name, "")
+                let u_trace_line = units[ui].trace_line
+                let u_trace_col = units[ui].trace_col
+                let u_already_od = u_is_def_init && match u_def_name {
+                    .Some(dn) => pn.analyzer.macro_host.is_on_demand_compiled("${pn.analyzer.ns}/$dn")
+                    .None => false
+                }
                 let used_pre = false
 
                 // 1. Check batched shared-Program publication first (zero per-unit Program frees).
@@ -6448,11 +6575,44 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                             let mse = if se >= b_sh { b_es + (se - b_sh) } else { se }
                             let _ = pn.analyzer.macro_host.side_effect_exprs.insert(mse)
                         }
-                        if um.macro_calls > 0 {
-                            pn.analyzer.macro_calls += um.macro_calls
-                        }
-                        if um.macro_nodes > 0 {
-                            pn.analyzer.macro_nodes += um.macro_nodes
+                        let u_skip_tr = u_already_od || (u_trace_has_id && pn.analyzer.traced_unit_ids.contains(u_trace_uid))
+                        if !u_skip_tr {
+                            if um.macro_calls > 0 {
+                                pn.analyzer.macro_calls += um.macro_calls
+                            }
+                            if um.macro_nodes > 0 {
+                                pn.analyzer.macro_nodes += um.macro_nodes
+                            }
+                            if u_trace_has_id {
+                                if std.mem.replace(mut pn.analyzer.trace_rec, .None) is .Some(rec) {
+                                    rec.record_worker_unit(
+                                        u_trace_uid,
+                                        pn_src_idx.to_u32(),
+                                        u_trace_name,
+                                        u_trace_line,
+                                        u_trace_col,
+                                        um.trace_time_ns,
+                                        um.trace_engine_ns,
+                                        um.trace_engine_calls,
+                                        um.macro_calls,
+                                        um.macro_nodes,
+                                        um.trace_host,
+                                        um.trace_thread
+                                    )
+                                    for ei in 0..um.trace_events.len() {
+                                        let (ek, ekey, eprep) = um.trace_events[ei]
+                                        if pn.analyzer.trace_unit_id_by_key.lookup(ekey) is .Some(target_uid) {
+                                            if ek == 0 {
+                                                rec.record_execution_with(target_uid, .Unit(u_trace_uid), eprep)
+                                            } else {
+                                                rec.record_read_with(target_uid, .Unit(u_trace_uid))
+                                            }
+                                        }
+                                    }
+                                    pn.analyzer.trace_rec = .Some(move rec)
+                                }
+                                let _ = pn.analyzer.traced_unit_ids.insert(u_trace_uid)
+                            }
                         }
                         if um.macro_free {
                             na.deferred_macro_free += 1
@@ -6561,11 +6721,44 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                             let _ = pn.analyzer.checked_array_exprs.insert(fdr_expr(ids, du_pub.checked_array_exprs[ci]))
                         }
                         pn.analyzer.macro_host.merge_observation_log(du_pub.observations)
-                        if du_pub.macro_calls > 0 {
-                            pn.analyzer.macro_calls += du_pub.macro_calls
-                        }
-                        if du_pub.macro_nodes > 0 {
-                            pn.analyzer.macro_nodes += du_pub.macro_nodes
+                        let du_skip_tr = u_already_od || (u_trace_has_id && pn.analyzer.traced_unit_ids.contains(u_trace_uid))
+                        if !du_skip_tr {
+                            if du_pub.macro_calls > 0 {
+                                pn.analyzer.macro_calls += du_pub.macro_calls
+                            }
+                            if du_pub.macro_nodes > 0 {
+                                pn.analyzer.macro_nodes += du_pub.macro_nodes
+                            }
+                            if u_trace_has_id {
+                                if std.mem.replace(mut pn.analyzer.trace_rec, .None) is .Some(rec) {
+                                    rec.record_worker_unit(
+                                        u_trace_uid,
+                                        pn_src_idx.to_u32(),
+                                        u_trace_name,
+                                        u_trace_line,
+                                        u_trace_col,
+                                        du_pub.trace_time_ns,
+                                        du_pub.trace_engine_ns,
+                                        du_pub.trace_engine_calls,
+                                        du_pub.macro_calls,
+                                        du_pub.macro_nodes,
+                                        du_pub.trace_host,
+                                        du_pub.trace_thread
+                                    )
+                                    for ei in 0..du_pub.trace_events.len() {
+                                        let (ek, ekey, eprep) = du_pub.trace_events[ei]
+                                        if pn.analyzer.trace_unit_id_by_key.lookup(ekey) is .Some(target_uid) {
+                                            if ek == 0 {
+                                                rec.record_execution_with(target_uid, .Unit(u_trace_uid), eprep)
+                                            } else {
+                                                rec.record_read_with(target_uid, .Unit(u_trace_uid))
+                                            }
+                                        }
+                                    }
+                                    pn.analyzer.trace_rec = .Some(move rec)
+                                }
+                                let _ = pn.analyzer.traced_unit_ids.insert(u_trace_uid)
+                            }
                         }
                         if du_pub.macro_free {
                             na.deferred_macro_free += 1
@@ -6603,6 +6796,28 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                 let fb_mc_host0 = pn.analyzer.macro_host.macro_call_count
                 let fb_reg_before = pn.analyzer.macro_host.registration_version
                 let fb_is_type = is_isolated_unit_form(u_form)
+                let tr_du_active = false
+                let tr_du_mc0: u64 = 0
+                let tr_du_mn0: u64 = 0
+                let tr_du_sub_mc0: u64 = 0
+                let tr_du_sub_mn0: u64 = 0
+                let tr_du_paused: Option<light_cljs.compile_trace.Recorder> = .None
+                if u_trace_has_id && !pn.analyzer.traced_unit_ids.contains(u_trace_uid) {
+                    if std.mem.replace(mut pn.analyzer.trace_rec, .None) is .Some(rec) {
+                        let _ = rec.push_frame(.Unit, u_trace_uid, std.perf.now_ns())
+                        pn.analyzer.trace_rec = .Some(move rec)
+                        tr_du_active = true
+                        tr_du_mc0 = pn.analyzer.macro_calls
+                        tr_du_mn0 = pn.analyzer.macro_nodes
+                        tr_du_sub_mc0 = pn.analyzer.trace_nested_mc
+                        tr_du_sub_mn0 = pn.analyzer.trace_nested_mn
+                    }
+                } else if u_trace_has_id {
+                    tr_du_paused = std.mem.replace(mut pn.analyzer.trace_rec, .None)
+                }
+                let dup_skip_mc = u_already_od || tr_du_paused.is_some()
+                let dup_saved_mc = pn.analyzer.macro_calls
+                let dup_saved_mn = pn.analyzer.macro_nodes
                 pn.analyzer.definition_name = move u_def_name
                 pn.analyzer.compile_half = u_compile_half
                 if pn.analyzer.reader_gen.scope is .Some(d) {
@@ -6691,6 +6906,28 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                     m_pre,
                     prev_wm
                 )
+                if dup_skip_mc {
+                    pn.analyzer.macro_calls = dup_saved_mc
+                    pn.analyzer.macro_nodes = dup_saved_mn
+                }
+                if tr_du_active {
+                    let raw_mc_d = if pn.analyzer.macro_calls >= tr_du_mc0 { pn.analyzer.macro_calls - tr_du_mc0 } else { 0 }
+                    let raw_mn_d = if pn.analyzer.macro_nodes >= tr_du_mn0 { pn.analyzer.macro_nodes - tr_du_mn0 } else { 0 }
+                    let sub_mc_d = if pn.analyzer.trace_nested_mc >= tr_du_sub_mc0 { pn.analyzer.trace_nested_mc - tr_du_sub_mc0 } else { 0 }
+                    let sub_mn_d = if pn.analyzer.trace_nested_mn >= tr_du_sub_mn0 { pn.analyzer.trace_nested_mn - tr_du_sub_mn0 } else { 0 }
+                    let mc_d = if raw_mc_d >= sub_mc_d { raw_mc_d - sub_mc_d } else { 0 }
+                    let mn_d = if raw_mn_d >= sub_mn_d { raw_mn_d - sub_mn_d } else { 0 }
+                    pn.analyzer.trace_nested_mc += mc_d
+                    pn.analyzer.trace_nested_mn += mn_d
+                    if std.mem.replace(mut pn.analyzer.trace_rec, .None) is .Some(rec) {
+                        rec.pop_unit_frame(u_trace_uid, pn_src_idx.to_u32(), u_trace_name, u_trace_line, u_trace_col, mc_d, mn_d, 0, std.perf.now_ns())
+                        pn.analyzer.trace_rec = .Some(move rec)
+                    }
+                    let _ = pn.analyzer.traced_unit_ids.insert(u_trace_uid)
+                } else if tr_du_paused is .Some(rec) {
+                    let _ = pn.analyzer.macro_host.take_trace_events()
+                    pn.analyzer.trace_rec = .Some(move rec)
+                }
                 if !u_is_macro && !u_compile_half && pn.analyzer.macro_host.macro_call_count == fb_mc_host0 && pn.analyzer.macro_host.registration_version == fb_reg_before {
                     na.deferred_macro_free += 1
                     na.deferred_macro_free_ns += std.perf.now_ns() - fb_t0
@@ -6741,6 +6978,11 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
         na.js_globals_index = std.mem.replace(mut pn.analyzer.js_globals_index, Map.new())
         na.js_globals_indexed = pn.analyzer.js_globals_indexed
         na.dirty_meta_globals = std.mem.replace(mut pn.analyzer.dirty_meta_globals, [])
+        na.trace_rec = std.mem.replace(mut pn.analyzer.trace_rec, .None)
+        na.trace_next_unit_id = pn.analyzer.trace_next_unit_id
+        na.trace_unit_id_by_key = std.mem.replace(mut pn.analyzer.trace_unit_id_by_key, Map.new())
+        na.trace_unit_meta = std.mem.replace(mut pn.analyzer.trace_unit_meta, [])
+        na.traced_unit_ids = std.mem.replace(mut pn.analyzer.traced_unit_ids, Set.new())
         return .Err(move le)
     }
 
@@ -6783,6 +7025,11 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
     na.js_globals_index = std.mem.replace(mut pn.analyzer.js_globals_index, Map.new())
     na.js_globals_indexed = pn.analyzer.js_globals_indexed
     na.dirty_meta_globals = std.mem.replace(mut pn.analyzer.dirty_meta_globals, [])
+    na.trace_rec = std.mem.replace(mut pn.analyzer.trace_rec, .None)
+    na.trace_next_unit_id = pn.analyzer.trace_next_unit_id
+    na.trace_unit_id_by_key = std.mem.replace(mut pn.analyzer.trace_unit_id_by_key, Map.new())
+    na.trace_unit_meta = std.mem.replace(mut pn.analyzer.trace_unit_meta, [])
+    na.traced_unit_ids = std.mem.replace(mut pn.analyzer.traced_unit_ids, Set.new())
     if na.pending_head >= na.pending.len() {
         if na.capture_active {
             for mi in 0..na.global_mutations.len() {

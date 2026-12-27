@@ -207,6 +207,7 @@ pub struct EngineWorkerCapabilities {
     pub bbps_fork_available: bool
     pub max_engine_workers: u64
     pub memory_limit_bytes: u64
+    pub macro_memory_limit: Option<u64> = .None
 }
 
 pub fn EngineWorkerCapabilities.plain_only(policy: PoolPolicy) -> EngineWorkerCapabilities {
@@ -307,6 +308,7 @@ pub fn EngineWorkerSlot.fork_from_chunked_with_base_locked_io(
             boot_res = light_cljs.macro_host.MacroHost.from_bbps_bytes(img)
         }
         let .Ok(host0) = boot_res else { return false }
+        host0.set_memory_limit(slot.capabilities.macro_memory_limit)
         host0.set_record_deltas(false)
         light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
         slot.host = .Some(move host0)
@@ -402,6 +404,7 @@ pub fn EngineWorkerSlot.fork_from_chunked_with_base_io(
         let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(img) else {
             return false
         }
+        host0.set_memory_limit(slot.capabilities.macro_memory_limit)
         host0.set_record_deltas(false)
         light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
         slot.host = .Some(move host0)
@@ -492,6 +495,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSl
             let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(img) else {
                 return false
             }
+            host0.set_memory_limit(slot.capabilities.macro_memory_limit)
             host0.set_record_deltas(false)
             light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
             slot.host = .Some(move host0)
@@ -551,6 +555,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_io(mut slot: EngineWorkerSl
     let .Ok(host) = host_res else {
         return false
     }
+    host.set_memory_limit(slot.capabilities.macro_memory_limit)
     light_cljs.analyzer.install_scoped_gensym_shim_io(mut host)
     host.set_build_ctx(snap.build_ctx.clone_ctx())
     for i in 0..snap.config_entries.len() {
@@ -602,6 +607,7 @@ pub fn EngineWorkerSlot.fork_from_snapshot_with_base_locked_io(
             let .Ok(host0) = light_cljs.macro_host.MacroHost.from_bbps_bytes(img) else {
                 return false
             }
+            host0.set_memory_limit(slot.capabilities.macro_memory_limit)
             host0.set_record_deltas(false)
             light_cljs.analyzer.install_scoped_gensym_shim_io(mut host0)
             slot.host = .Some(move host0)
@@ -1667,6 +1673,7 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
             }
         }
         if move booted_opt is .Some(h0) {
+            h0.set_memory_limit(caps.macro_memory_limit)
             h0.set_record_deltas(false)
             light_cljs.analyzer.install_scoped_gensym_shim_io(mut h0)
             eng_slot.host = .Some(move h0)
@@ -1707,8 +1714,8 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
                 let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, startup_ns, inits)))
                 continue
             }
-            let (bres, cb2, mh_opt_back, poison) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
-                move batch, move cb, .Some(move mh), mut ws
+            let (bres, cb2, mh_opt_back, poison) = light_cljs.analyzer.analyze_deferred_batch_with_scratch_slot(
+                move batch, move cb, .Some(move mh), mut ws, slot_id
             )
             cb = move cb2
             bres.isolate_startup_ns = startup_ns
@@ -1776,8 +1783,8 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
             continue
         }
         if !eng_first && du_mfree_ch.try_recv() is .Ok(batch) {
-            let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
-                move batch, move cb, .None, mut ws
+            let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch_slot(
+                move batch, move cb, .None, mut ws, slot_id
             )
             cb = move cb2
             let _ = done_ch.send(.DeferredUnitBatch(move bres))
@@ -1791,8 +1798,8 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
             continue
         }
         if eng_first && du_mfree_ch.try_recv() is .Ok(batch) {
-            let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
-                move batch, move cb, .None, mut ws
+            let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch_slot(
+                move batch, move cb, .None, mut ws, slot_id
             )
             cb = move cb2
             let _ = done_ch.send(.DeferredUnitBatch(move bres))
@@ -1912,8 +1919,8 @@ pub fn run_pool_worker_priority_io_tracked_with_base(
                     let _ = done_ch.send(.DeferredUnitBatch(batch_bail_result(move batch, startup_ns, inits)))
                     continue
                 }
-                let (bres, cb2, mh_opt_back, poison) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
-                    move batch, move cb, .Some(move mh), mut ws
+                let (bres, cb2, mh_opt_back, poison) = light_cljs.analyzer.analyze_deferred_batch_with_scratch_slot(
+                    move batch, move cb, .Some(move mh), mut ws, slot_id
                 )
                 cb = move cb2
                 bres.isolate_startup_ns = startup_ns
@@ -1926,8 +1933,8 @@ pub fn run_pool_worker_priority_io_tracked_with_base(
                 }
                 let _ = done_ch.send(.DeferredUnitBatch(move bres))
             } else {
-                let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch(
-                    move batch, move cb, .None, mut ws
+                let (bres, cb2, _, _) = light_cljs.analyzer.analyze_deferred_batch_with_scratch_slot(
+                    move batch, move cb, .None, mut ws, slot_id
                 )
                 cb = move cb2
                 let _ = done_ch.send(.DeferredUnitBatch(move bres))

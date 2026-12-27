@@ -190,6 +190,13 @@ priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { Resolution
         } else if u_trace_has_id {
             tr_du_paused = std.mem.replace(mut a.trace_rec, .None)
         }
+        let u_already_od = u_is_def_init && match u_def_name {
+            .Some(dn) => a.macro_host.is_on_demand_compiled("${a.ns}/$dn")
+            .None => false
+        }
+        let dup_skip_mc = u_already_od || tr_du_paused.is_some()
+        let dup_saved_mc = a.macro_calls
+        let dup_saved_mn = a.macro_nodes
         a.definition_name = move u_def_name
         a.compile_half = u_compile_half
         if a.reader_gen.scope is .Some(d) {
@@ -274,6 +281,10 @@ priv fn an_drain_deferred_gs(mut a: Analyzer, needs_gs: bool) needs { Resolution
             m_pre,
             prev_wm
         )
+        if dup_skip_mc {
+            a.macro_calls = dup_saved_mc
+            a.macro_nodes = dup_saved_mn
+        }
         if tr_du_active {
             let raw_mc_d = if a.macro_calls >= tr_du_mc0 { a.macro_calls - tr_du_mc0 } else { 0 }
             let raw_mn_d = if a.macro_nodes >= tr_du_mn0 { a.macro_nodes - tr_du_mn0 } else { 0 }
@@ -1201,6 +1212,10 @@ pub struct NamespaceAnalysis {
 pub fn NamespaceAnalysis.enable_trace(mut na: NamespaceAnalysis, start_ns: u64) {
     na.trace_rec = .Some(light_cljs.compile_trace.Recorder.new(start_ns, 0))
     na.macro_host.set_trace_reads(true)
+}
+
+pub fn NamespaceAnalysis.set_macro_memory_limit(mut na: NamespaceAnalysis, limit: Option<u64>) {
+    na.macro_host.set_memory_limit(limit)
 }
 
 pub fn NamespaceAnalysis.trace_enabled(na: NamespaceAnalysis) -> bool {
@@ -2151,6 +2166,20 @@ priv fn any_pending_macro_relevant_incl_empty(na: NamespaceAnalysis) -> bool {
 
 pub fn NamespaceAnalysis.has_pending_macro_relevant(na: NamespaceAnalysis) -> bool {
     any_pending_macro_relevant(na)
+}
+
+pub fn NamespaceAnalysis.has_pending_two_file_or_classify(na: NamespaceAnalysis) -> bool {
+    if na.pending_head >= na.pending.len() { return false }
+    if na.macro_host.uses_classify() { return true }
+    for pi in na.pending_head..na.pending.len() {
+        if na.pending[pi] is .Some(pn) {
+            if pn.analyzer.two_file_active || pn.analyzer.compile_half { return true }
+            for ui in 0..pn.analyzer.deferred.len() {
+                if pn.analyzer.deferred[ui].compile_half { return true }
+            }
+        }
+    }
+    false
 }
 
 priv fn form_has_defmacro(

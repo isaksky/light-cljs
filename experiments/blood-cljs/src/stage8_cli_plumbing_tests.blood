@@ -329,12 +329,12 @@ test "stage8 atomic live counters, compiler phase stats, and dev session live co
                 }
             }
             assert compiled.stats.resolve_parse_ns > 0
-            assert compiled.stats.total_macro_calls == 2
+            assert compiled.stats.total_macro_calls == 3
             assert compiled.stats.live == light_cljs.compile_stats.LiveCounts.zero()
             let st = light_cljs.compile_stats.CompileStats.new()
             light_cljs.compile_cli.apply_compiled_stats(mut st, compiled.stats, compiled.program.namespaces.view_of(), 0)
             assert st.phases.resolve_parse_ns > 0
-            assert st.macro_calls == 2
+            assert st.macro_calls == 3
             let rep = st.report()
             assert rep.contains("demo.a 1\n")
             assert rep.contains("demo.b 1\n")

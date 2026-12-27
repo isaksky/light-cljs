@@ -748,6 +748,72 @@ pub fn Recorder.pop_unit_frame(
     })
 }
 
+pub fn Recorder.top_frame_stats(rec: Recorder, now_ns: u64) -> (u64, u64, u64, bool) {
+    if rec.frames.is_empty() {
+        return (0, 0, 0, false)
+    }
+    let frame = rec.frames[rec.frames.len() - 1]
+    let inclusive = if now_ns >= frame.started_ns { now_ns - frame.started_ns } else { 0 }
+    let own_time = if inclusive >= frame.children_ns { inclusive - frame.children_ns } else { 0 }
+    let eng_ns = frame.engine_ns
+    if rec.depth > 0 {
+        if rec.engine_started_ns is .Some(st) {
+            eng_ns += if now_ns >= st { now_ns - st } else { 0 }
+        }
+    }
+    (own_time, eng_ns, frame.engine_calls, frame.host)
+}
+
+pub fn Recorder.record_worker_unit(
+    mut rec: Recorder
+    id: u32
+    source: u32
+    name: str
+    line: u32
+    column: u32
+    time_ns: u64
+    engine_ns: u64
+    engine_calls: u64
+    expansions: u64
+    nodes: u64
+    host: bool
+    thread: u32
+) {
+    let dem = rec.current_demander()
+    let depth: u32 = 0
+    for fi in 0..rec.frames.len() {
+        if rec.frames[fi].stage is .Unit {
+            depth += 1
+        }
+    }
+    // Do NOT add worker wall time_ns to stages[Stage.Unit].time_ns because worker
+    // execution overlaps coordinator wall time; only engine counters accumulate.
+    if engine_calls > 0 || engine_ns > 0 {
+        let sidx = Stage.Unit.index()
+        rec.trace.stages[sidx].engine_ns += engine_ns
+        rec.trace.stages[sidx].engine_calls += engine_calls
+        rec.trace.engine_outer_ns += engine_ns
+        rec.trace.engine_entries += engine_calls
+    }
+    rec.trace.units.push(UnitTrace {
+        id
+        source
+        name: name.clone()
+        line
+        column
+        time_ns
+        engine_ns
+        engine_calls
+        wait_ns: 0
+        expansions
+        nodes
+        host
+        demander: dem
+        depth
+        thread
+    })
+}
+
 pub fn Recorder.record_execution_with(mut rec: Recorder, unit_id: u32, demander: Demander, prepared: bool) {
     rec.trace.executions.push(Execution { unit: unit_id, demander, prepared })
 }

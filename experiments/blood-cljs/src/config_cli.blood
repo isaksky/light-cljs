@@ -1143,7 +1143,8 @@ priv fn run_one_build(
         slots,
         assertions_enabled: !elide,
         scope_override: .None,
-        trace_enabled: f.stats_file.is_some()
+        trace_enabled: f.stats_file.is_some(),
+        macro_memory_limit: if f.macro_memory_limit.is_some() { f.macro_memory_limit } else { setting_count(s, .MacroMemoryLimit) }
     }
     let bcfg = build_configuration_from_settings(s, f, release, test_opt.is_some(), words)?
     let copts_opt = cache_options_from_settings(cf, s, f)
@@ -1641,7 +1642,7 @@ priv fn watch_options_from_settings(
         blockers: move blockers
         cache_dir: move eff_cache
         cache_retention: cache_ret
-        macro_limits: light_cljs.cli_help.MacroLimitFlags.empty()
+        macro_limits: light_cljs.cli_help.MacroLimitFlags { memory_limit: if f.macro_memory_limit.is_some() { f.macro_memory_limit } else { setting_count(s, .MacroMemoryLimit) } }
         test_build: move test_opt
     }
 }

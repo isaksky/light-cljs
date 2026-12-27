@@ -1601,6 +1601,7 @@ priv fn an_compile_deferred_key_io(
             if !a.traced_unit_ids.contains(uid) {
                 if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
                     tr_parent_dem = rec.current_demander()
+                    rec.record_execution_with(uid, tr_parent_dem, false)
                     let _ = rec.push_frame(.Unit, uid, std.perf.now_ns())
                     a.trace_rec = .Some(move rec)
                     tr_active = true
@@ -1705,7 +1706,6 @@ priv fn an_compile_deferred_key_io(
                     .Ok(_) => {
                         if tr_uid_opt is .Some(uid) {
                             if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
-                                rec.record_execution_with(uid, tr_parent_dem, false)
                                 rec.record_read_with(uid, tr_parent_dem)
                                 a.trace_rec = .Some(move rec)
                             }
@@ -2875,6 +2875,7 @@ priv fn an_direct_defn(
         a.top_level = prev_top
         a.definition_name = move prev_def
         let init_e = init_res?
+        a.macro_calls += 1
         return .Some(an_push(mut a, .Def { global, init: light_cljs.ir.OptExprId.some(init_e), test_expr: light_cljs.ir.OptExprId.none(), once: false }, sp, context))
     }
     let prev_r = a.recur_target
@@ -2893,6 +2894,7 @@ priv fn an_direct_defn(
             fail light_cljs.ir.AnalysisError { kind: move kind, span: err.span }
         }
     }
+    a.macro_calls += 1
     .Some(an_push(mut a, .Def { global, init: light_cljs.ir.OptExprId.some(init_e), test_expr: light_cljs.ir.OptExprId.none(), once: false }, sp, context))
 }
 
@@ -4121,7 +4123,12 @@ priv fn an_try_direct_core_macro(
     a.top_level = prev_top
     a.macro_depth -= 1
     match res {
-        .Ok(opt) => opt
+        .Ok(opt) => {
+            if opt.is_some() {
+                a.macro_calls += 1
+            }
+            opt
+        }
         .Err(err) => {
             let kind: light_cljs.ir.AnalysisErrorKind = match err.kind {
                 .MacroExpansion(_) | .DuplicateDefinition(_) => err.kind

@@ -307,9 +307,12 @@ pub struct MacroHost {
     pub registration_version: u64
     pub macro_call_count: u64
     pub trace_reads: bool = false
+    memory_limit: Option<u64> = .None
     pub jit_cache: bbp.vm.jit_method_rt.MethodCache
     pub jit_loops: bbp.vm.numeric_loop.LoopCache
 }
+
+pub const MINIMUM_MACRO_MEMORY_LIMIT: u64 = 16777216
 
 pub struct MacroHostSnapshot {
     pub snap: bbp.vm.snapshot.VmSnapshot
@@ -2416,7 +2419,15 @@ pub fn MacroHost.register_on_demand_def_io(
     }
     let _ = mh.on_demand_compiled.insert(key.clone())
     if mh.record_deltas {
-        mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
+        let d_ns = if key.contains("/") { split_macro_key(key).0 } else { "" }
+        let lazy_js = "(__lightInteractiveRuntime) => { const _r = globalThis.__lightMacroHost.roots; const _v = ($unit_js)(__lightInteractiveRuntime); if ($once_cond) { _r[$kq] = _v; } return null; }"
+        mh.delta_log.push(.DefineLazy {
+            ns: move d_ns
+            names: [key.clone()]
+            triggers: []
+            unit_js: move lazy_js
+            once
+        })
     }
     .Ok(())
 }
@@ -2486,7 +2497,17 @@ pub fn MacroHost.register_on_demand_bundle_io(
         let _ = mh.on_demand_compiled.insert(names[i].clone())
     }
     if mh.record_deltas {
-        mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
+        if !names.is_empty() {
+            mh.delta_log.push(.DefineLazy {
+                ns: ns.clone()
+                names: clone_str_vec(names)
+                triggers: clone_str_vec(trigger_keys)
+                unit_js: unit_js.clone()
+                once: false
+            })
+        } else {
+            mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
+        }
     }
     .Ok(())
 }
@@ -3063,6 +3084,11 @@ priv fn finalize_macro_host(move vm: bbp.vm.eval_core.SessionVm) -> MacroHost {
 }
 
 priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
+    if mh.memory_limit is .Some(ml) {
+        if ml < MINIMUM_MACRO_MEMORY_LIMIT {
+            return .Err("JavaScript memory limit must be at least 16777216 bytes (16 MiB) for startup")
+        }
+    }
     if mh.booted {
         mh.ensure_handles()
         return .Ok(())
@@ -3112,7 +3138,21 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
     }
     mh.ensure_emit_assets()
     mh.booted = true
+    if mh.memory_limit is .Some(ml) {
+        mh.vm.set_limits(.Some(ml), .None)
+        let est = mh.vm.heap.objs.len() * 64 + mh.vm.heap.units.len() * 2 + mh.vm.heap.gc_buf_bytes
+        if est > ml {
+            return .Err("JavaScript macro memory limit exhausted")
+        }
+    }
     .Ok(())
+}
+
+pub fn MacroHost.set_memory_limit(mut mh: MacroHost, limit: Option<u64>) {
+    mh.memory_limit = limit
+    if mh.booted {
+        mh.vm.set_limits(limit, .None)
+    }
 }
 
 pub fn MacroHost.set_trace_reads(mut mh: MacroHost, on: bool) {
@@ -3276,6 +3316,9 @@ pub fn MacroHost.restore_from_snapshot(mut mh: MacroHost, snap: MacroHostSnapsho
     }
     if mh.trace_reads {
         mh.vm.heap.set_prop_own_flags(mh.mh_oid.to_u64(), "traceReads", bbp.vm.value.boolean(true), true)
+    }
+    if mh.memory_limit is .Some(ml) {
+        mh.vm.set_limits(.Some(ml), .None)
     }
     mh.ensure_emit_assets()
     mh.booted = true
@@ -3548,6 +3591,7 @@ pub fn MacroHost.fork_worker(mh: MacroHost) -> Result<MacroHost, str> {
     let pm_keys = mh.promoted_macro_ns.items_view()
     for i in 0..pm_keys.len() { let _ = child.promoted_macro_ns.insert(pm_keys[i].clone()) }
     child.registration_version = mh.registration_version
+    child.memory_limit = mh.memory_limit
     child.base_bbps_cache = if child.booted {
         .None
     } else {
@@ -3569,6 +3613,9 @@ pub fn MacroHost.fork_worker(mh: MacroHost) -> Result<MacroHost, str> {
     }
     if child.booted {
         child.rebind_handles()
+        if child.memory_limit.is_some() {
+            child.vm.set_limits(child.memory_limit, .None)
+        }
     }
     .Ok(move child)
 }

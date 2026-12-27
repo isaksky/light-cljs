@@ -111,3 +111,162 @@ test "stage13 batch3 analyze_module records full trace and partial error stats" 
         }
     }
 }
+
+priv fn unit_by_name(tr: light_cljs.compile_trace.Trace, name: str) -> view light_cljs.compile_trace.UnitTrace from { tr } {
+    for i in 0..tr.units.len() {
+        if tr.units[i].name == name {
+            return tr.units[i]
+        }
+    }
+    assert false
+    tr.units[0]
+}
+
+test "stage13 batch5 parallel trace edges, execute/read order, and macro_calls parity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let td = std.r#test.TempDir.with_prefix("stage13-batch5-trace-")?
+            let root = td.path().clone()
+            write_file_in(root, "app/macros.cljs", """
+(ns app.macros)
+(defn inner [x] (list 'inc x))
+(defmacro twice [x] (inner (inner x)))
+(defn outer [x] (twice x))
+(defmacro bump [x] (outer x))
+(js/console.log (bump 41))
+(def bumped (bump 41))
+(def native (let [a 1] a))
+(def plain (+ 1 2))
+""")?
+            write_file_in(root, "app/main.cljs", "(ns app.main (:require [app.macros :as m :refer [bump]])) (js/console.log (bump 1) m/bumped m/plain)\n")?
+            let m = light_cljs.module.Module { entries: ["app.main"], has_init_fn: false, init_fn: "", exports: [] }
+            let serial_execs: Vec<light_cljs.compile_trace.Execution> = []
+            for jobs in [1u64, 2u64, 8u64] {
+                let cfg_plain = light_cljs.compiler.CompileConfig {
+                    options: light_cljs.analyzer.default_options()
+                    slots: light_cljs.scheduler.Slots { count: jobs }
+                    assertions_enabled: true
+                    scope_override: .None
+                    trace_enabled: false
+                    macro_memory_limit: .Some(134217728)
+                }
+                let cp_plain = light_cljs.compiler.analyze_module_from_roots(m, [root.clone()], cfg_plain) catch {
+                    e => { dbg(e.format()); assert false; td.close()?; return }
+                }
+                assert cp_plain.stats.total_macro_calls == 11
+
+                let cfg = light_cljs.compiler.CompileConfig {
+                    options: light_cljs.analyzer.default_options()
+                    slots: light_cljs.scheduler.Slots { count: jobs }
+                    assertions_enabled: true
+                    scope_override: .None
+                    trace_enabled: true
+                    macro_memory_limit: .Some(134217728)
+                }
+                let cp = light_cljs.compiler.analyze_module_from_roots(m, [root.clone()], cfg) catch {
+                    e => { dbg(e.format()); assert false; td.close()?; return }
+                }
+                assert cp.stats.total_macro_calls == 11
+                let .Some(tr) = cp.stats.trace else { assert false; td.close()?; return }
+                assert tr.exclusive_total_ns() <= tr.wall_ns
+                assert tr.wall_ns - tr.exclusive_total_ns() <= 11
+                assert tr.units.len() == 5
+                for ui in 0..tr.units.len() {
+                    assert tr.units[ui].thread.to_u64() < jobs
+                }
+                let u_inner = unit_by_name(tr, "app.macros/inner")
+                let u_outer = unit_by_name(tr, "app.macros/outer")
+                let u_bumped = unit_by_name(tr, "app.macros/bumped")
+                let u_native = unit_by_name(tr, "app.macros/native")
+                let u_plain = unit_by_name(tr, "app.macros/plain")
+                assert u_inner.demander == .Unit(u_outer.id) && u_inner.depth == 1 && u_inner.expansions == 1 && u_inner.nodes == 11 && !u_inner.host
+                assert u_outer.demander == .TopLevel(0) && u_outer.depth == 0 && u_outer.expansions == 2 && u_outer.nodes == 13 && u_outer.host
+                assert u_bumped.demander == .Drain(0) && u_bumped.depth == 0 && u_bumped.expansions == 1 && u_bumped.nodes == 1 && u_bumped.host
+                assert u_native.demander == .Drain(0) && u_native.depth == 0 && u_native.expansions == 1 && u_native.nodes == 6 && !u_native.host
+                assert u_plain.demander == .Drain(0) && u_plain.depth == 0 && u_plain.expansions == 0 && u_plain.nodes == 0 && !u_plain.host
+                if jobs == 1 {
+                    assert tr.executions.len() == 2
+                    assert tr.executions[0] == light_cljs.compile_trace.Execution { unit: u_outer.id, demander: .TopLevel(0), prepared: false }
+                    assert tr.executions[1] == light_cljs.compile_trace.Execution { unit: u_inner.id, demander: .Unit(u_outer.id), prepared: false }
+                    serial_execs = [tr.executions[0], tr.executions[1]]
+                } else {
+                    let s_found: Vec<light_cljs.compile_trace.Execution> = []
+                    for ei in 0..tr.executions.len() {
+                        let ex = tr.executions[ei]
+                        if ex == serial_execs[0] || ex == serial_execs[1] {
+                            s_found.push(ex)
+                        } else {
+                            assert ex.prepared
+                        }
+                    }
+                    assert s_found.len() == 2 && s_found[0] == serial_execs[0] && s_found[1] == serial_execs[1]
+                }
+                assert tr.reads.len() == 4
+                assert tr.reads[0] == light_cljs.compile_trace.Read { unit: u_inner.id, demander: .Unit(u_outer.id) }
+                assert tr.reads[1] == light_cljs.compile_trace.Read { unit: u_outer.id, demander: .TopLevel(0) }
+                if jobs == 1 {
+                    assert tr.reads[2] == light_cljs.compile_trace.Read { unit: u_outer.id, demander: .Unit(u_bumped.id) }
+                    assert tr.reads[3] == light_cljs.compile_trace.Read { unit: u_outer.id, demander: .TopLevel(1) }
+                } else {
+                    assert tr.reads[2] == light_cljs.compile_trace.Read { unit: u_outer.id, demander: .TopLevel(1) }
+                    assert tr.reads[3] == light_cljs.compile_trace.Read { unit: u_outer.id, demander: .Unit(u_bumped.id) }
+                }
+            }
+            td.close()?
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+    }
+}
+
+test "stage13 batch5 counter fixture parity and macro_memory_limit enforcement" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let td = std.r#test.TempDir.with_prefix("stage13-batch5-mem-")?
+            let root = td.path().clone()
+            write_file_in(root, "app/macros.cljs", "(ns app.macros) (def counter (atom 0)) (defmacro next-value [] (swap! counter inc))\n")?
+            write_file_in(root, "app/dep.cljs", "(ns app.dep (:require [app.macros :refer [next-value]])) (def value (next-value))\n")?
+            write_file_in(root, "app/plain.cljs", "(ns app.plain) (def answer 42)\n")?
+            write_file_in(root, "app/main.cljs", "(ns app.main (:require [app.dep :as d] [app.plain :as p] [app.macros :refer [next-value]])) (js/console.log d/value (next-value) p/answer)\n")?
+            let m = light_cljs.module.Module { entries: ["app.main"], has_init_fn: false, init_fn: "", exports: [] }
+            let cfg_bad = light_cljs.compiler.CompileConfig {
+                options: light_cljs.analyzer.default_options()
+                slots: light_cljs.scheduler.SLOTS_ONE
+                assertions_enabled: true
+                scope_override: .None
+                macro_memory_limit: .Some(1000)
+            }
+            match try light_cljs.compiler.analyze_module_from_roots(m, [root.clone()], cfg_bad) {
+                .Ok(_) => assert false
+                .Err(e) => assert e.message.contains("JavaScript memory limit must be at least")
+            }
+            let cfg_ok = light_cljs.compiler.CompileConfig {
+                options: light_cljs.analyzer.default_options()
+                slots: light_cljs.scheduler.Slots { count: 2 }
+                assertions_enabled: true
+                scope_override: .None
+                trace_enabled: false
+                macro_memory_limit: .Some(134217728)
+            }
+            let cp_ok = light_cljs.compiler.analyze_module_from_roots(m, [root.clone()], cfg_ok) catch {
+                e => { dbg(e.format()); assert false; td.close()?; return }
+            }
+            assert cp_ok.stats.total_macro_calls == 3
+            let cfg_tr = light_cljs.compiler.CompileConfig {
+                options: light_cljs.analyzer.default_options()
+                slots: light_cljs.scheduler.Slots { count: 2 }
+                assertions_enabled: true
+                scope_override: .None
+                trace_enabled: true
+                macro_memory_limit: .Some(134217728)
+            }
+            let cp_tr = light_cljs.compiler.analyze_module_from_roots(m, [root.clone()], cfg_tr) catch {
+                e => { dbg(e.format()); assert false; td.close()?; return }
+            }
+            assert cp_tr.stats.total_macro_calls == 3
+            td.close()?
+        } catch {
+            std.sys.IoError { .. } => assert false
+        }
+    }
+}

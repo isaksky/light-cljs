@@ -1215,12 +1215,20 @@ priv struct Analyzer {
     traced_unit_ids: Set<u32> = Set.new()
     trace_nested_mc: u64 = 0
     trace_nested_mn: u64 = 0
+    worker_trace_events: Vec<(u8, str, bool)> = []
 }
 
 priv fn an_drain_trace_events(mut a: Analyzer) {
     if a.trace_rec.is_none() { return }
     let evs = a.macro_host.take_trace_events()
     if evs.is_empty() { return }
+    if a.base_active {
+        for i in 0..evs.len() {
+            let (kind, key, prepared) = evs[i]
+            a.worker_trace_events.push((kind, key.clone(), prepared))
+        }
+        return
+    }
     if std.mem.replace(mut a.trace_rec, .None) is .Some(rec) {
         for i in 0..evs.len() {
             let (kind, key, prepared) = evs[i]

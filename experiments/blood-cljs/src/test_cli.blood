@@ -426,6 +426,7 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
         slots
         assertions_enabled: !opts.elide_asserts
         scope_override: .None
+        macro_memory_limit: opts.macro_memory_limit
     }
     let t_start = std.perf.now_ns()
     let cache_counts_opt: Option<light_cljs.compile_stats.CacheCounts> = .None

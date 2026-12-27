@@ -183,6 +183,7 @@ priv fn build_dev_once_compiled(
         slots
         assertions_enabled: opts.assertions
         scope_override: .None
+        macro_memory_limit: opts.macro_limits.memory_limit
     }
     let mod_copy = clone_module(opts.module)
     let compiled_res: Result<light_cljs.compiler.CompiledProgram, light_cljs.compiler.NamespaceCompileError> = if opts.cache_dir is .Some(cdir) {
