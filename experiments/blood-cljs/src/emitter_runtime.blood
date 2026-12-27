@@ -150,6 +150,7 @@ pub fn Emitter.new(
         operand_locals: Map.new()
         operand_undo: []
         lifts: 0
+        direct_loop: .None
         loop_labels: []
         has_substitute: false
         substitute_expr: light_cljs.ir.ExprId { index: 0 }
@@ -225,7 +226,7 @@ pub fn Emitter.local_declaration_keyword(
     shared: SharedTables
     local: light_cljs.ir.LocalId
 ) -> str {
-    if e.js_exposed_local(prog, shared, local) { "let " } else { "const " }
+    if (e.has_direct && !e.native_forms) || e.js_exposed_local(prog, shared, local) { "let " } else { "const " }
 }
 
 pub fn Emitter.insert_point(e: Emitter) -> InsertPoint {
@@ -611,6 +612,17 @@ pub fn Emitter.write_runtime_read(
     }
     let text = e.runtime_read(manifest, app, move name, e.site, used)
     e.output.push_str(text)
+}
+
+pub fn Emitter.keep_edit_batches(mut e: Emitter, core: light_cljs.core_fn_id.CoreFnId, count: Option<u64>) {
+    // An escaped function can be called with any number of arguments.
+    let arity = count ?? 8
+    match core {
+        .Assoc => if arity >= 6 { e.keep_runtime("assocBatches") }
+        .Conj => if arity >= 3 && arity <= 33 { e.keep_runtime("conjBatches") }
+        .Dissoc => if arity >= 4 { e.keep_runtime("dissocBatches") }
+        _ => {}
+    }
 }
 
 pub fn Emitter.keep_runtime(mut e: Emitter, binding: str) {

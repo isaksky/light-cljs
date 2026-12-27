@@ -838,13 +838,18 @@ priv fn Emitter.map_factory(
     prog: light_cljs.ir.Program
     manifest: light_cljs.runtime_manifest.RuntimeManifest
     app: Application
+    shared: SharedTables
     global: light_cljs.ir.GlobalId
     map_ctor: light_cljs.ir.GlobalId
     declare: bool
 ) {
     e.declared_product(prog, map_ctor, declare)
     e.output.push_str(" = value => ")
-    e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("recordFromMap"))
+    if e.has_direct && !e.register_namespaces && shared.literal_factories.contains(map_ctor) {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("recordFromLiteral", .None))
+    } else {
+        e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.export_name("recordFromMap"))
+    }
     e.output.push_byte('(')
     e.global(prog, global)
     e.output.push_str(", value); ")
@@ -1017,7 +1022,7 @@ pub fn Emitter.defined_type(
     }
     e.type_basis(prog, manifest, app, global, lv.fields.view_of())
     if lv.map_constructor is .Some(mctor) {
-        e.map_factory(prog, manifest, app, global, mctor, declare)
+        e.map_factory(prog, manifest, app, shared, global, mctor, declare)
     }
 }
 
@@ -1242,7 +1247,7 @@ priv fn Emitter.object_methods(
         match dm.dispatch {
             .Protocol(key) => {
                 let names = slots != .None && e.names_program_slots() && arity > 0
-                let disp_opt: Option<light_cljs.ir.GlobalId> = if has_owner || host {
+                let disp_opt: Option<light_cljs.ir.GlobalId> = if (has_owner && !names) || host {
                     match e.defined_dispatcher(prog, app, shared, key, owner) {
                         .Some(d) => if !names || e.declared_arity(prog, app, d, arity) { .Some(d) } else { .None }
                         .None => .None
@@ -1284,7 +1289,11 @@ priv fn Emitter.object_methods(
                 // A type can use the keyed slot alone. A host extension
                 // needs the original key to update the dispatch table.
                 if arity == 0 && e.names_program_slots() {
-                    if slots == .Keyed && name.contains("/") {
+                    if slots != .None && name.contains("/") {
+                        if slots == .AfterFunction {
+                            write_string_str(mut e.output, name, true)
+                            e.output.push_str(", 0, null, ")
+                        }
                         write_string_str(mut e.output, light_cljs.analyzer.protocol_slot(name, 0), false)
                         e.output.push_byte(']')
                     } else {
@@ -1320,7 +1329,12 @@ priv fn Emitter.object_methods(
             e.output.push_str(", ")
             write_string_str(mut e.output, sl, false)
         }
-        if is_ifn {
+        // Fixed IFn entries share the same receiver and body unless recur
+        // needs independent capture resets. Keep exposed method slots distinct.
+        let share_entry = e.names_program_slots() && method.rest.is_none()
+            && !prog.recur_targets[method.target.index].used && app.has_inference
+            && !app.inference.facts().protocol_members_named()
+        if is_ifn && !share_entry {
             e.output.push_str(", ")
             e.entry_function(prog, manifest, app, shared, fns, method, false)
         }
@@ -1697,6 +1711,7 @@ priv fn Emitter.value_expr(
             } else {
                 .Value
             }
+            e.keep_edit_batches(core, .None)
             e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.core(core.runtime_name()), used)
         }
         .Local(loc) => e.local_value(prog, loc)
@@ -2065,7 +2080,7 @@ priv fn Emitter.def_type_value(
         }
     }
     if lv.map_constructor is .Some(mctor) {
-        e.map_factory(prog, manifest, app, global, mctor, false)
+        e.map_factory(prog, manifest, app, shared, global, mctor, false)
     }
     e.return_open()
     match lv.body {
@@ -2238,6 +2253,10 @@ pub fn Emitter.protocol_form(
                 e.output.push_byte('(')
                 let g = prog.globals[global.index]
                 write_root_name(mut e.output, g.ns, g.name)
+                if e.names_program_slots() {
+                    e.output.push_str(", ")
+                    write_string_str(mut e.output, light_cljs.analyzer.protocol_slot("${g.ns}/${g.name}", 0), false)
+                }
                 e.output.push_byte(')')
                 if !declared { e.output.push_str(sep) }
             }
@@ -2343,7 +2362,13 @@ pub fn Emitter.protocol_form(
                 write_string_str(mut e.output, key, true)
                 e.output.push_str(", ")
                 e.value(prog, manifest, app, shared, fns, value)
-                e.output.push_str(if direct { ", true)" } else { ", false)" })
+                if direct && e.names_program_slots() {
+                    e.output.push_str(", ")
+                    write_string_str(mut e.output, light_cljs.analyzer.protocol_slot(key, 0), false)
+                    e.output.push_byte(')')
+                } else {
+                    e.output.push_str(if direct { ", true)" } else { ", false)" })
+                }
             }
         }
         .ExtendType(etid) => {
@@ -2361,6 +2386,34 @@ pub fn Emitter.protocol_form(
                     }
                 }
             } else { true }
+            // Program constructors have ordinary, writable prototypes. Use
+            // the same keyed slots as protocolMethod. The comma expression
+            // also preserves the value of the last installed method.
+            if user_only && !instance && e.names_program_slots() && !methods.is_empty() {
+                if prog.exprs[target.index].kind is .Global(g) {
+                    if e.sole_type(app, g) && app.inference.facts().definition(g) is .TypeConstructor { .. } {
+                        e.output.push_byte('(')
+                        for i in 0..methods.len() {
+                            if i > 0 { e.output.push_str(", ") }
+                            e.global(prog, g)
+                            e.output.push_str(".prototype")
+                            let dm = methods[i]
+                            let m = dm.method
+                            let arity = m.params.len() + if m.rest.is_some() { 2 } else { 0 }
+                            let key = match dm.dispatch { .Protocol(k) | .Builtin(k) => k.clone() }
+                            e.keyed_member(light_cljs.analyzer.protocol_slot(key, arity))
+                            e.output.push_str(" = ")
+                            if arity == 0 {
+                                e.rt(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("protocolSentinel", .None))
+                            } else {
+                                e.entry_function(prog, manifest, app, shared, fns, m, false)
+                            }
+                        }
+                        e.output.push_byte(')')
+                        return
+                    }
+                }
+            }
             if user_only {
                 let helper = if instance { "installUserMethods" }
                     else if prog.exprs[target.index].kind is .String(_) { "extendUserHost" }
@@ -3109,13 +3162,32 @@ priv fn Emitter.call_value(
     if prog.exprs[callee.index].kind is .CoreFn(core) {
         if e.known_unit(manifest, app, shared.ops.view_of(), core)
             || (e.native_forms && core_value_is_fn(core.table_row()) && !e.replaced(app, core.runtime_name())) {
+            e.keep_edit_batches(core, .Some(args.len()))
             let saved_site = e.site
             e.site = .Some(callee)
             if !e.has_direct { e.needs_runtime = true }
             e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.core(core.runtime_name()), .Call)
             e.site = saved_site
             e.output.push_byte('(')
-            e.arguments(prog, manifest, app, shared, fns, args)
+            // These builtins invoke the callback internally. A one-argument
+            // comp returns its argument and must keep full escape handling.
+            for i in 0..args.len() {
+                if i > 0 { e.output.push_str(", ") }
+                let cb = match core {
+                    .SortBy | .Mapv => i == 0 && args.len() >= 2
+                    .Comp => args.len() > 1
+                    _ => false
+                }
+                if cb && e.has_direct && !e.replaced(app, core.runtime_name()) {
+                    if prog.exprs[args[i].index].kind is .CoreFn(f) {
+                        if (f == .KeyProtocol || f == .ValProtocol) && !e.replaced(app, f.runtime_name()) {
+                            e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.core(f.runtime_name()), .Call)
+                            continue
+                        }
+                    }
+                }
+                e.value(prog, manifest, app, shared, fns, args[i])
+            }
             e.output.push_byte(')')
             return
         }

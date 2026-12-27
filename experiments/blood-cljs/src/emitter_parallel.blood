@@ -746,6 +746,8 @@ pub fn NamespaceUnits.new(prog: light_cljs.ir.Program) -> NamespaceUnits {
             reify_sites: Map.new()
             js_exposed_locals: move exposed
             assignable_locals: move assignable
+            local_watches: Set.new()
+            literal_factories: Set.new()
             has_dispatchers: false
             dispatchers: Map.new()
             scope_flags: move sf
@@ -843,6 +845,108 @@ priv fn isqrt_u64(n: u64) -> u64 {
     x
 }
 
+// A watch table starts at nil. Keep its small-map representation only
+// when every use of the fresh atom is known, the watch function ignores
+// its receiver argument and neither watch operation returns a live alias.
+priv fn private_watches(prog: light_cljs.ir.Program, app: Application) -> Set<light_cljs.ir.LocalId> {
+    let locals: Set<light_cljs.ir.LocalId> = Set.new()
+    if !app.has_inference || !app.inference.facts().core_slots_runtime_only() { return locals }
+    let facts = app.inference.facts()
+    if facts.replaced(.Atom) || facts.replaced(.AtomType) || facts.replaced(.AddWatch)
+        || facts.replaced(.RemoveWatch) || facts.replaced(.Deref) || facts.replaced(.Swap) { return locals }
+    let ignored: Set<light_cljs.ir.ExprId> = Set.new()
+    let read: Set<light_cljs.ir.LocalId> = Set.new()
+    for i in 0..prog.exprs.len() {
+        match prog.exprs[i].kind {
+            .Local(loc) => { let _ = read.insert(loc) }
+            .Do(span) => {
+                let exprs = prog.expr_slice(span)
+                for j in 0..exprs.len() {
+                    if j + 1 < exprs.len() { let _ = ignored.insert(exprs[j]) }
+                }
+            }
+            .Let { bindings, .. } => {
+                let pairs = prog.local_init_slice(bindings)
+                for j in 0..pairs.len() {
+                    let .Call { callee, args } = prog.exprs[pairs[j].init.index].kind else { continue }
+                    if prog.exprs[callee.index].kind is .CoreFn(.Atom) && args.count() == 1 {
+                        let _ = locals.insert(pairs[j].local)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if locals.is_empty() { return locals }
+    let safe: Set<light_cljs.ir.ExprId> = Set.new()
+    let adds: Map<light_cljs.ir.LocalId, u64> = Map.new()
+    for i in 0..prog.exprs.len() {
+        let .Call { callee, args } = prog.exprs[i].kind else { continue }
+        let inputs = prog.expr_slice(args)
+        if inputs.is_empty() { continue }
+        let .Local(loc) = prog.exprs[inputs[0].index].kind else { continue }
+        if !locals.contains(loc) { continue }
+        let .CoreFn(core) = prog.exprs[callee.index].kind else { continue }
+        if core == .AddWatch || core == .RemoveWatch {
+            if !ignored.contains(light_cljs.ir.ExprId { index: i }) || inputs.len() < 2
+                || !(prog.exprs[inputs[1].index].kind is .Keyword(_)) { continue }
+            if core == .AddWatch {
+                if inputs.len() != 3 { continue }
+                let .Fn(fid) = prog.exprs[inputs[2].index].kind else { continue }
+                let methods = prog.fn_data(fid).methods
+                if methods.len() != 1 || methods[0].params.len() != 4 || methods[0].rest.is_some()
+                    || read.contains(methods[0].params[1]) || reads_function_scope(prog, methods[0].body) { continue }
+                let n = adds.lookup(loc) ?? 0
+                if n >= 8 { continue }
+                adds.insert(loc, n + 1)
+            } else if inputs.len() != 2 { continue }
+        } else if core != .Deref && core != .Swap { continue }
+        let _ = safe.insert(inputs[0])
+    }
+    for i in 0..prog.exprs.len() {
+        if prog.exprs[i].kind is .Local(loc) && locals.contains(loc)
+            && !safe.contains(light_cljs.ir.ExprId { index: i }) { let _ = locals.remove(loc) }
+    }
+    locals
+}
+
+// Only specialize map factories whose every read is a direct call with
+// an unadorned small keyword map. Exported, reflected, reassigned and
+// higher-order factories use the ordinary map protocol implementation.
+priv fn literal_map_factories(prog: light_cljs.ir.Program, app: Application) -> Set<light_cljs.ir.GlobalId> {
+    let eligible: Set<light_cljs.ir.GlobalId> = Set.new()
+    if !app.has_inference || !app.inference.facts().core_slots_runtime_only() { return eligible }
+    let reads: Set<light_cljs.ir.ExprId> = Set.new()
+    for i in 0..prog.exprs.len() {
+        let .Call { callee, args } = prog.exprs[i].kind else { continue }
+        let .Global(g) = prog.exprs[callee.index].kind else { continue }
+        if !(app.inference.facts().definition(g) is .TypeMapFactory { .. }) { continue }
+        let inputs = prog.expr_slice(args)
+        if inputs.len() != 1 { continue }
+        let .Map(span) = prog.exprs[inputs[0].index].kind else { continue }
+        let items = prog.expr_slice(span)
+        if items.len() > 16 { continue }
+        let literal = for j in 0..(items.len() / 2) {
+            if !(prog.exprs[items[j * 2].index].kind is .Keyword(_)) { break false }
+        } else { true }
+        if literal {
+            let _ = eligible.insert(g)
+            let _ = reads.insert(callee)
+        }
+    }
+    if !eligible.is_empty() {
+        for i in 0..prog.exprs.len() {
+            if prog.exprs[i].kind is .Global(g) {
+                if eligible.contains(g) && !reads.contains(light_cljs.ir.ExprId { index: i }) {
+                    let _ = eligible.remove(g)
+                }
+            }
+        }
+        for i in 0..prog.module_export_globals.len() { let _ = eligible.remove(prog.module_export_globals[i]) }
+    }
+    eligible
+}
+
 pub fn SharedTables.new_with_slots(
     prog: light_cljs.ir.Program,
     app: Application,
@@ -882,6 +986,8 @@ pub fn SharedTables.new_with_slots(
         reify_sites: release_reify_sites(prog)
         js_exposed_locals: move exposed
         assignable_locals: move assignable
+        local_watches: private_watches(prog, app)
+        literal_factories: literal_map_factories(prog, app)
         has_dispatchers: true
         dispatchers: move dispatchers
         scope_flags: move sf
@@ -897,6 +1003,8 @@ pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direc
             reify_sites: release_reify_sites(prog)
             js_exposed_locals: move exposed
             assignable_locals: move assignable
+            local_watches: Set.new()
+            literal_factories: Set.new()
             has_dispatchers: false
             dispatchers: Map.new()
             scope_flags: []
@@ -914,6 +1022,8 @@ pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direc
         reify_sites: release_reify_sites(prog)
         js_exposed_locals: move exposed
         assignable_locals: move assignable
+        local_watches: private_watches(prog, app)
+        literal_factories: literal_map_factories(prog, app)
         has_dispatchers: true
         dispatchers: move dispatchers
         scope_flags: move sf
@@ -1331,7 +1441,56 @@ priv struct MergedConstants {
     remaps: Vec<Vec<u64>>
 }
 
+// Intern simple keywords across slices before any composite reads them.
+// Slice order is deterministic. Keep mapped declarations separate so each
+// initializer has its own source range, and bound the size of each pattern.
+priv fn batch_keywords(
+    outs: [SliceOutput]
+    mut numbers: Map<ConstantKey, u64>
+    mut lazy: Vec<bool>
+    mut out: std.bytes.Bytes
+) -> bool {
+    let names: Vec<u16> = []
+    let keys: Vec<(u64, u64)> = []
+    for si in 0..outs.len() {
+        let entries = outs[si].constants.view_of()
+        for i in 0..entries.len() {
+            let .Keyword { has_ns, name, .. } = entries[i].key else { continue }
+            if has_ns || name.is_empty() || name.contains(32) || entries[i].is_lazy { continue }
+            if numbers.contains(entries[i].key) { continue }
+            let cid = lazy.len()
+            lazy.push(false)
+            numbers.insert(entries[i].key.clone_key(), cid)
+            keys.push((si, i))
+        }
+    }
+    if keys.len() < 8 {
+        numbers = Map.new()
+        lazy = []
+        return false
+    }
+    for i in 0..keys.len() {
+        if i % 512 == 0 { out.push_str("  let [") }
+        else { out.push_byte(','); names.push(32) }
+        out.push_byte('k')
+        out.push_u64(i)
+        let (si, ci) = keys[i]
+        let .Keyword { name, .. } = outs[si].constants[ci].key else { assert false; continue }
+        for j in 0..name.len() { names.push(name[j]) }
+        if i % 512 == 511 || i + 1 == keys.len() {
+            out.push_str("] = ")
+            write_runtime_name(mut out, light_cljs.runtime_slice.RuntimeName.direct("keywordBatch", .None))
+            out.push_byte('(')
+            write_string_units(mut out, names.view_of(), true)
+            out.push_str(");\n")
+            names = []
+        }
+    }
+    true
+}
+
 priv struct ConstantHead {
+    batched: bool
     inlined: u64
     canon_numbers: Map<ConstantKey, u64>
     canon_lazy: Vec<bool>
@@ -1428,6 +1587,7 @@ priv fn merge_parallel_constants_head(
     let canon_composites: u64 = 0
     let canon_functions: u64 = 0
     let canon_decls = std.bytes.Bytes.new()
+    let batched = slice && app.terse && !mapped && batch_keywords(outs.view_of(), mut canon_numbers, mut canon_lazy, mut canon_decls)
     let canon_marks = light_cljs.source_map.Marks.new()
     let canon_rk: Vec<RecordKitSite> = []
     let remaps: Vec<Vec<u64>> = Vec.with_capacity(outs.len())
@@ -1512,6 +1672,7 @@ priv fn merge_parallel_constants_head(
         lazy_literals.view_of(), lazy_reads, mut canon_decls, mut canon_marks.list, mut canon_rk
     )
     ConstantHead {
+        batched
         inlined
         canon_numbers
         canon_lazy
@@ -1581,6 +1742,9 @@ priv fn merge_parallel_constants(
     slots: light_cljs.scheduler.Slots
 ) -> MergedConstants needs { std.tasks.Tasks } {
     let head = merge_parallel_constants_head(mut outs, slice, mapped, app)
+    if head.batched {
+        merged_rt.record(light_cljs.runtime_slice.RuntimeName.direct("keywordBatch", .None), .None, .Call)
+    }
     let any_rk = !head.canon_rk.is_empty() || for i in 0..outs.len() { if !outs[i].record_kit_sites.is_empty() { break true } } else { false }
     if slice && any_rk {
         let kits = record_kit_parts(merged_rt.record_kits(manifest), app.has_inference, app.inference)

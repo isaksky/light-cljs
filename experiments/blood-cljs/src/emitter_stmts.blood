@@ -472,6 +472,12 @@ priv fn Emitter.emit_loop(
     e.indentation()
     e.output.push_str("{\n")
     e.indent += 1
+    // No initializer or iteration may close over the original locals.
+    let direct = app.terse && e.has_direct && !e.compiler_collections
+        && (e.scope_flags(prog, shared, body) & (SCOPE_CLOSURE | SCOPE_READ)) == 0
+        && for i in 0..bindings.len() {
+            if (e.scope_flags(prog, shared, bindings[i].init) & (SCOPE_CLOSURE | SCOPE_READ)) != 0 { break false }
+        } else { true }
     for bi in 0..bindings.len() {
         let loc = bindings[bi].local
         let init = bindings[bi].init
@@ -484,7 +490,7 @@ priv fn Emitter.emit_loop(
             continue
         }
         let head = e.lift_head(prog, manifest, app, shared, fns, init)
-        let kw = e.local_declaration_keyword(prog, shared, loc)
+        let kw = if direct { "let " } else { e.local_declaration_keyword(prog, shared, loc) }
         e.indentation()
         e.output.push_str(kw)
         e.local(loc)
@@ -507,7 +513,10 @@ priv fn Emitter.emit_loop(
             .None => e.compiler_edit_active = false
         }
     }
+    let previous = e.direct_loop
+    if direct { e.direct_loop = .Some(target) }
     e.iteration(prog, manifest, app, shared, fns, target, body, context)
+    e.direct_loop = previous
     e.compiler_edit_active = outer_active
     e.compiler_edit_site = outer_site
     e.compiler_edit_target = outer_target
@@ -530,25 +539,65 @@ priv fn Emitter.emit_recur(
     e.indentation()
     e.output.push_str("{\n")
     e.indent += 1
+    let frame = prog.recur_targets[target.index]
+    let slots = frame.argument_slots
+    let direct = e.direct_loop == .Some(target)
+    // Direct loops have no closures, argument aliases or raw JS. A
+    // later expression that reads a binding still needs its old value.
+    // Preserve the parallel assignment only for those bindings.
+    let delayed: Vec<bool> = Vec.with_capacity(args.len())
+    let pending: Vec<light_cljs.ir.ExprId> = []
     for i in 0..args.len() {
+        let loc = frame.params[i]
+        if direct && prog.exprs[args[i].index].kind is .Local(l) && l == loc {
+            delayed.push(false)
+            continue
+        }
+        // Snapshot loops read the current locals throughout the iteration.
+        // Their private next-iteration slots can be filled as we go.
+        let save = !direct && (!e.has_direct || e.native_forms || (i < slots.len() && slots[i].is_some()))
+        if direct {
+            for j in (i + 1)..args.len() { pending.push(args[j]) }
+            while !pending.is_empty() {
+                let id = pending.pop() ?? args[i]
+                if prog.exprs[id.index].kind is .Local(l) && l == loc {
+                    save = true
+                    pending = []
+                    break
+                }
+                light_cljs.program_fragment.push_children_fast(prog, prog.exprs[id.index].kind, mut pending)
+            }
+        }
+        delayed.push(save)
         e.indentation()
-        e.output.push_str("const next")
-        e.output.push_u64(i)
+        if save {
+            e.output.push_str("const next")
+            e.output.push_u64(i)
+        } else if direct { e.local(loc) } else {
+            e.output.push_byte('r')
+            e.output.push_u64(target.index)
+            e.output.push_byte('_')
+            e.output.push_u64(i)
+        }
         e.output.push_str(" = ")
         e.value(prog, manifest, app, shared, fns, args[i])
         e.output.push_str(";\n")
     }
     for i in 0..args.len() {
+        if !delayed[i] { continue }
         e.indentation()
-        e.output.push_byte('r')
-        e.output.push_u64(target.index)
-        e.output.push_byte('_')
-        e.output.push_u64(i)
+        if direct {
+            e.local(frame.params[i])
+        } else {
+            e.output.push_byte('r')
+            e.output.push_u64(target.index)
+            e.output.push_byte('_')
+            e.output.push_u64(i)
+        }
         e.output.push_str(" = next")
         e.output.push_u64(i)
         e.output.push_str(";\n")
     }
-    let slots = prog.recur_targets[target.index].argument_slots
     for i in 0..slots.len() {
         if slots[i] is .Some(slot) {
             e.indentation()
@@ -975,6 +1024,7 @@ pub fn Emitter.iteration(
 ) {
     let frame = prog.recur_targets[target.index]
     for i in 0..frame.params.len() {
+        if e.direct_loop == .Some(target) { break }
         e.indentation()
         e.output.push_str("let r")
         e.output.push_u64(target.index)
@@ -1000,6 +1050,7 @@ pub fn Emitter.iteration(
     }
     e.indent += 1
     for i in 0..frame.params.len() {
+        if e.direct_loop == .Some(target) { break }
         let kw = e.local_declaration_keyword(prog, shared, frame.params[i])
         e.indentation()
         e.output.push_str(kw)

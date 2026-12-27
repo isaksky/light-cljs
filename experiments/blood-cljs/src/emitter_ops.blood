@@ -762,6 +762,43 @@ pub fn Emitter.lowered_call(
     }
 }
 
+// A literal vector of strings has no conversions or sequence effects
+// when core dispatch is intact. Work in UTF-16, including lone surrogates.
+priv fn Emitter.literal_str_apply(
+    mut e: Emitter
+    prog: light_cljs.ir.Program
+    app: Application
+    args: [light_cljs.ir.ExprId]
+) -> bool {
+    if args.len() != 2 || !app.inference.facts().core_slots_runtime_only()
+        || e.replaced(app, light_cljs.core_fn_id.CoreFnId.Str.runtime_name())
+        || !(prog.exprs[args[0].index].kind is .CoreFn(.Str)) { return false }
+    let values = args[1]
+    let sep: Vec<u16> = []
+    if prog.exprs[values.index].kind is .Call { callee, args: a } {
+        if !(prog.exprs[callee.index].kind is .CoreFn(.Interpose))
+            || e.replaced(app, light_cljs.core_fn_id.CoreFnId.Interpose.runtime_name()) { return false }
+        let parts = prog.expr_slice(a)
+        if parts.len() != 2 { return false }
+        let .String(s) = prog.exprs[parts[0].index].kind else { return false }
+        sep = clone_u16s(prog.strings[s.index].view_of())
+        values = parts[1]
+    }
+    let .Vector(vs) = prog.exprs[values.index].kind else { return false }
+    let items = prog.expr_slice(vs)
+    if items.len() > 256 { return false }
+    let text: Vec<u16> = []
+    for i in 0..items.len() {
+        let .String(s) = prog.exprs[items[i].index].kind else { return false }
+        if i != 0 { for j in 0..sep.len() { text.push(sep[j]) } }
+        let units = prog.strings[s.index].view_of()
+        for j in 0..units.len() { text.push(units[j]) }
+        if text.len() > 8192 { return false }
+    }
+    write_string_units(mut e.output, text.view_of(), true)
+    true
+}
+
 priv fn Emitter.lowered_core_call(
     mut e: Emitter
     prog: light_cljs.ir.Program
@@ -882,6 +919,7 @@ priv fn Emitter.lowered_core_call(
                 return e.site_call(prog, manifest, app, shared, fns, core, args)
             }
         }
+        .Apply => return e.literal_str_apply(prog, app, args)
         .Str => return e.str_call(prog, manifest, app, shared, fns, args)
         .Count => {
             if n == 1 {
@@ -1051,6 +1089,8 @@ priv fn Emitter.site_call(
     if !facts.core_slots_runtime_only() { return false }
     let n = args.len()
     let entry = match core {
+        .Distinct => if n <= 1 { "distinctKeys" } else { "" }
+        .RemoveWatch => if n == 2 && prog.exprs[args[0].index].kind is .Local(loc) && shared.local_watches.contains(loc) { "removeLocalWatch" } else { "" }
         .Count => if n == 1 { "countSite" } else { "" }
         .Nth => if n == 2 { "nthSite" } else if n == 3 { "nthSite3" } else { "" }
         .NthProtocol => if n == 2 { "nthProtocolSite2" } else { "" }
@@ -1098,13 +1138,26 @@ priv fn Emitter.str_call(
         light_cljs.core_operations.Type.union(light_cljs.core_operations.STRING, light_cljs.core_operations.NUMBER),
         light_cljs.core_operations.BOOLEAN
     )
+    let scalars = light_cljs.core_operations.Type.union(own_text,
+        light_cljs.core_operations.Type.union(light_cljs.core_operations.NIL,
+            light_cljs.core_operations.Type.union(light_cljs.core_operations.KEYWORD, light_cljs.core_operations.SYMBOL)))
     let first_coded: Option<u64> = for i in 0..args.len() {
         let ty = app.inference.ty(args[i])
         if ty.is_never() || !own_text.contains(ty) { break .Some(i) }
     } else { .None }
     if first_coded is .Some(fc) {
         for i in (fc + 1)..args.len() {
-            if !e.pure_operand(prog, app, shared, args[i]) { return false }
+            if !e.pure_operand(prog, app, shared, args[i]) {
+                for j in 0..args.len() {
+                    let ty = app.inference.ty(args[j])
+                    if ty.is_never() || !scalars.contains(ty) { return false }
+                }
+                e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("strScalar", .None), .Call)
+                e.output.push_byte('(')
+                e.arguments(prog, manifest, app, shared, fns, args)
+                e.output.push_byte(')')
+                return true
+            }
         }
     }
     if args.is_empty() {
@@ -1123,7 +1176,8 @@ priv fn Emitter.str_call(
             e.value(prog, manifest, app, shared, fns, args[i])
             e.output.push_str("}`")
         } else {
-            e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct("strOne", .None), .Call)
+            let op = if !ty.is_never() && scalars.contains(ty) { "strScalar" } else { "strOne" }
+            e.write_runtime_read(manifest, app, light_cljs.runtime_slice.RuntimeName.direct(op, .None), .Call)
             e.output.push_byte('(')
             e.value(prog, manifest, app, shared, fns, args[i])
             e.output.push_byte(')')

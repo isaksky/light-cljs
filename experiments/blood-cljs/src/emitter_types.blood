@@ -730,6 +730,8 @@ pub fn DevKeywordPool.new() -> DevKeywordPool {
 }
 
 pub struct SharedTables {
+    pub local_watches: Set<light_cljs.ir.LocalId>
+    pub literal_factories: Set<light_cljs.ir.GlobalId>
     pub reify_sites: Map<light_cljs.ir.ExprId, u64>
     pub js_exposed_locals: Vec<bool>
     pub assignable_locals: Vec<bool>
@@ -745,6 +747,8 @@ pub fn SharedTables.empty() -> SharedTables {
         reify_sites: Map.new()
         js_exposed_locals: []
         assignable_locals: []
+        local_watches: Set.new()
+        literal_factories: Set.new()
         has_dispatchers: false
         dispatchers: Map.new()
         scope_flags: []
@@ -973,6 +977,7 @@ pub struct Emitter {
     pub operand_locals: Map<light_cljs.ir.LocalId, u32>
     pub operand_undo: Vec<(light_cljs.ir.LocalId, Option<u32>)>
     pub lifts: u64
+    pub direct_loop: Option<light_cljs.ir.RecurTargetId>
     pub loop_labels: Vec<(light_cljs.ir.RecurTargetId, u32)>
     pub has_substitute: bool
     pub substitute_expr: light_cljs.ir.ExprId

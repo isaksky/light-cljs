@@ -155,10 +155,7 @@ priv fn shortened_stem(stem: str) -> bool {
 }
 
 priv fn slot_stem(stem: str) -> bool {
-    stem.contains("$$")
-        && !stem.starts_with("cljs$$lang$$")
-        && light_cljs.analyzer.protocol_member(stem)
-        && (stem.ends_with("$$") || stem.starts_with("cljs$$core$$"))
+    stem.starts_with("cljs$$core$$") && light_cljs.analyzer.protocol_member(stem)
 }
 
 priv fn short_code(index: u64) -> str {
@@ -265,12 +262,8 @@ priv fn short_names_from_counts(move counts: StemCounts) -> ShortNames {
         let stem = ranked[i].stem.clone()
         let code = short_code(i)
         if slot_stem(stem) {
-            if stem.starts_with("cljs$$core$$") {
-                table.push_byte('.')
-                table.push_str(stem[10..])
-            } else {
-                table.push_str(stem)
-            }
+            table.push_byte('.')
+            table.push_str(stem[10..])
             table.push_byte(' ')
             table.push_str(code)
             table.push_byte(' ')

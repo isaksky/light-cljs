@@ -2946,6 +2946,8 @@ priv fn shared_tables_fast_with_slots(
             reify_sites: release_reify_sites(prog)
             js_exposed_locals: move exposed
             assignable_locals: move assignable
+            local_watches: Set.new()
+            literal_factories: Set.new()
             has_dispatchers: false
             dispatchers: Map.new()
             scope_flags: []
@@ -2968,6 +2970,8 @@ priv fn shared_tables_fast_with_slots(
         reify_sites: release_reify_sites(prog)
         js_exposed_locals: move exposed
         assignable_locals: move assignable
+        local_watches: private_watches(prog, app)
+        literal_factories: literal_map_factories(prog, app)
         has_dispatchers: true
         dispatchers: move dispatchers
         scope_flags: move sf
@@ -7353,6 +7357,7 @@ priv fn merge_parallel_constants_head_fast(
     let canon_composites: u64 = 0
     let canon_functions: u64 = 0
     let canon_decls = std.bytes.Bytes.with_capacity(total_val_bytes)
+    let batched = slice && app.terse && !mapped && batch_keywords(outs.view_of(), mut canon_numbers, mut canon_lazy, mut canon_decls)
     let canon_marks = light_cljs.source_map.Marks.new()
     let canon_rk: Vec<RecordKitSite> = []
     let remaps: Vec<Vec<u64>> = Vec.with_capacity(outs.len())
@@ -7434,6 +7439,7 @@ priv fn merge_parallel_constants_head_fast(
         lazy_literals.view_of(), lazy_reads, mut canon_decls, mut canon_marks.list, mut canon_rk
     )
     ConstantHead {
+        batched
         inlined
         canon_numbers
         canon_lazy
@@ -7460,6 +7466,9 @@ priv fn merge_parallel_constants_fast_with_slots(
     slots: light_cljs.scheduler.Slots
 ) -> MergedConstants needs { std.tasks.Tasks } {
     let head = merge_parallel_constants_head_fast(mut outs, slice, mapped, app)
+    if head.batched {
+        merged_rt.record(light_cljs.runtime_slice.RuntimeName.direct("keywordBatch", .None), .None, .Call)
+    }
     let any_rk = !head.canon_rk.is_empty() || for i in 0..outs.len() { if !outs[i].record_kit_sites.is_empty() { break true } } else { false }
     if slice && any_rk {
         let kits = record_kit_parts(merged_rt.record_kits(manifest), app.has_inference, app.inference)
