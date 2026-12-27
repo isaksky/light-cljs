@@ -375,22 +375,23 @@ priv fn emit_js(move prog: light_cljs.ir.Program) -> str {
 }
 
 priv fn run_leaf_admission_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let root = std.path.join(base, "src")
-    let cache_dir = std.path.join(base, "cache")
-    mkdir_err(std.path.join(root, "app"))?
-    let leaf = std.path.join(root, "app/leaf.cljs")
+    let flavor = std.path.host_flavor()
+    let root = std.path.join_in(flavor, base, "src")
+    let cache_dir = std.path.join_in(flavor, base, "cache")
+    mkdir_err(std.path.join_in(flavor, root, "app"))?
+    let leaf = std.path.join_in(flavor, root, "app/leaf.cljs")
     write_text_err(leaf, "(ns app.leaf)\n(defn helper [x] (+ x 1))\n")?
-    write_text_err(std.path.join(root, "app/macros.cljs"), "(ns app.macros)\n(defmacro value [x] x)\n")?
+    write_text_err(std.path.join_in(flavor, root, "app/macros.cljs"), "(ns app.macros)\n(defmacro value [x] x)\n")?
     let main = "(ns app.main (:require [app.leaf]"
     for i in 0..8 {
         main.push(" [app.c$i]")
         write_text_err(
-            std.path.join(root, "app/c$i.cljs"),
+            std.path.join_in(flavor, root, "app/c$i.cljs"),
             "(ns app.c$i (:require [app.macros :as m]))\n(def v (m/value $i))\n(defn f [x] (m/value x))\n"
         )?
     }
     main.push("))\n(app.leaf/helper (app.c7/f app.c0/v))\n")
-    write_text_err(std.path.join(root, "app/main.cljs"), main)?
+    write_text_err(std.path.join_in(flavor, root, "app/main.cljs"), main)?
     let _ = compile_cached(root, cache_dir, "app.main", 4)?
 
     let edited = "(ns app.leaf)\n(defn helper [x] (+ x 2))\n"

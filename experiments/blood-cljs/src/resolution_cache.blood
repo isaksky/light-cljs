@@ -168,6 +168,22 @@ pub fn default_cache_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var(light_cljs.git_resolver.DEPS_CACHE_ENV) is .Some(root) {
         if !root.is_empty() { return join_path(root, "resolution") }
     }
+    if std.os.windows() {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+            if !local.is_empty() { return join_path(join_path(join_path(local, "light-cljs"), "deps"), "resolution") }
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(profile) {
+            if !profile.is_empty() { return join_path(join_path(join_path(join_path(profile, ".cache"), "light-cljs"), "deps"), "resolution") }
+        }
+        let fallback = match std.sys.Env.var("TEMP") {
+            .Some(v) if !v.is_empty() => move v
+            _ => match std.sys.Env.var("TMP") {
+                .Some(v) if !v.is_empty() => move v
+                _ => "."
+            }
+        }
+        return join_path(join_path(fallback, "light-cljs-deps-cache"), "resolution")
+    }
     if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
         if !xdg.is_empty() { return join_path(join_path(join_path(xdg, "light-cljs"), "deps"), "resolution") }
     }

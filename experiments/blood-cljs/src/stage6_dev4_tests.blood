@@ -81,7 +81,8 @@ test "stage6_dev4 require reload, load_file, policy, and limits" {
         let cyc_path = std.path.join_in(flavor, root, "cycle.cljs")
         let _ = try std.sys.write_text(a_path, "(ns demo.a)\n(defn greet [x] (str \"v1:\" x))\n")
         let _ = try std.sys.write_text(extra_path, "(def y 7)\n(+ y 3)\n")
-        let _ = try std.sys.write_text(cyc_path, "(load-file \"$cyc_path\")\n")
+        let cyc_lit = cyc_path.replace("\\", "\\\\")
+        let _ = try std.sys.write_text(cyc_path, "(load-file \"$cyc_lit\")\n")
 
         let opts = light_cljs.eval_session.EvalOptions.default_options()
         opts.roots = [root.clone()]

@@ -95,11 +95,15 @@ pub fn temp_cache_dir() -> str needs { std.sys.Env } {
     }
     let bs: [u8] = base
     let end = bs.len()
-    while end > 1 && bs[end - 1] == '/' {
+    let is_win = std.path.host_flavor() is .Windows
+    while end > 1 && (bs[end - 1] == '/' || (is_win && bs[end - 1] == '\\')) {
+        if is_win && end == 3 && bs[1] == ':' {
+            break
+        }
         end -= 1
     }
     let trimmed = if end < bs.len() { base[0..end].clone() } else { move base }
-    std.path.join(trimmed, "light-cljs-blood-bbps")
+    std.path.join_in(std.path.host_flavor(), trimmed, "light-cljs-blood-bbps")
 }
 
 pub fn image_filename(kind: str, key_hex: str) -> str {
@@ -108,7 +112,7 @@ pub fn image_filename(kind: str, key_hex: str) -> str {
 
 pub fn load_cached_image(kind: str, key_hex: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
     let dir = temp_cache_dir()
-    let path = std.path.join(dir, image_filename(kind, key_hex))
+    let path = std.path.join_in(std.path.host_flavor(), dir, image_filename(kind, key_hex))
     if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
         return .None
     }
@@ -127,7 +131,7 @@ pub fn save_cached_image(kind: str, key_hex: str, bytes: [u8]) -> bool needs { s
         std.sys.IoError { .. } => false
     }
     if !mk_ok { return false }
-    let path = std.path.join(dir, image_filename(kind, key_hex))
+    let path = std.path.join_in(std.path.host_flavor(), dir, image_filename(kind, key_hex))
     try {
         std.sys.Fs.write_atomic(path, bytes)?
         true

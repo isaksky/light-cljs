@@ -2,7 +2,7 @@ namespace light_cljs.stage13_trace_stats_tests
 
 priv fn write_file_in(dir: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let full = std.path.join_in(std.path.host_flavor(), dir, rel)
-    if (try std.path.parent(full)) is .Ok(parent) {
+    if (try std.path.parent_in(std.path.host_flavor(), full)) is .Ok(parent) {
         if !parent.is_empty() {
             std.sys.Fs.make_dir_all(parent)?
         }

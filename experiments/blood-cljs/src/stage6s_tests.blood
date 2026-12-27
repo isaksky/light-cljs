@@ -32,15 +32,16 @@ priv fn run_macro_cache_roundtrip() -> Result<(), str> needs { std.sys.Env, std.
     let tmp = std.r#test.TempDir.with_prefix("lcljs_s6s_") catch {
         std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
     }
-    let src_dir = std.path.join(tmp.path(), "src")
-    let demo_dir = std.path.join(src_dir, "demo")
-    let cache_dir = std.path.join(tmp.path(), "cache")
+    let flavor = std.path.host_flavor()
+    let src_dir = std.path.join_in(flavor, tmp.path(), "src")
+    let demo_dir = std.path.join_in(flavor, src_dir, "demo")
+    let cache_dir = std.path.join_in(flavor, tmp.path(), "cache")
     std.sys.Fs.make_dir_all(demo_dir) catch {
         std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err("mkdir: ${kind.message()}") }
     }
 
-    let mac_path = std.path.join(demo_dir, "mac.cljs")
-    let app_path = std.path.join(demo_dir, "app.cljs")
+    let mac_path = std.path.join_in(flavor, demo_dir, "mac.cljs")
+    let app_path = std.path.join_in(flavor, demo_dir, "app.cljs")
     let mac_src = "(ns demo.mac (:require [light.build :as b]))\n(defmulti tag-it (fn [k] k))\n(defmethod tag-it :a [_] \"alpha\")\n(defmethod tag-it :default [_] \"other\")\n(defmacro emit-val [suffix] (let [m (b/config :app/mode)] (str (tag-it :a) \":\" (if m (name m) \"none\") suffix)))\n"
     let app_src = "(ns demo.app (:require [demo.mac :refer [emit-val]]))\n(def out (emit-val \"\"))\n(println out)\n"
     std.sys.write_text(mac_path, mac_src) catch { std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) } }

@@ -39,7 +39,14 @@ pub fn canonicalize_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.
     let meta_res = stat_metadata(path)
     match meta_res {
         .Err(err) => fail err
-        .Ok(_) => std.sys.Fs.resolve(path)?
+        .Ok(_) => {
+            let resolved = std.sys.Fs.resolve(path)?
+            if std.path.host_flavor() is .Windows {
+                light_cljs.canonical_path.simplify_windows(resolved)
+            } else {
+                move resolved
+            }
+        }
     }
 }
 

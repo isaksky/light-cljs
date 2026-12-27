@@ -3,7 +3,7 @@ namespace light_cljs.stage9_macro_compat_tests
 priv fn compile_ns_js(ns_name: str, rel_path: str, src: str, assertions: bool) -> (light_cljs.ir.Program, str) {
     let dir = "/s9/src"
     let full = "$dir/$rel_path"
-    let parent = match try std.path.parent(full) {
+    let parent = match try std.path.parent_in(std.path.host_flavor(), full) {
         .Ok(p) => move p
         .Err(_) => dir.clone()
     }

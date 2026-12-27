@@ -18,7 +18,7 @@ priv fn compile_files_js(tag: str, entry: str, files: [(str, str)], assertions: 
         provide { light_cljs.program_facts.SerialTasks } {
             for i in 0..files.len() {
                 let full = "$dir/${files[i].0}"
-                let parent = match try std.path.parent(full) {
+                let parent = match try std.path.parent_in(std.path.host_flavor(), full) {
                     .Ok(p) => move p
                     .Err(_) => ""
                 }

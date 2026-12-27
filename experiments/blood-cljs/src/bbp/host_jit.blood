@@ -7,6 +7,10 @@ pub fn page_size() -> i64 needs { bbp.host.sys.BbpHostSys } {
     bbp.host.sys.BbpHostSys.sysconf(bbp.host.sys.sc_pagesize())
 }
 
+pub fn native_jit_supported() -> bool {
+    !std.os.windows()
+}
+
 pub fn is_arm64() -> bool {
     std.os.target() is .MacOs
 }
@@ -61,7 +65,7 @@ pub fn publish(bytes: [u8], ps: i64) -> u64 needs { bbp.host.sys.BbpHostSys, std
         let _ = bbp.host.sys.BbpHostSys.munmap(page, ps.to_u64())
         return 0
     }
-    if std.os.target() is .MacOs {
+    if std.os.target() is .MacOs || std.os.target() is .Windows {
         bbp.host.sys.BbpHostSys.icache_invalidate(page, bytes.len())
     }
     page
@@ -74,7 +78,7 @@ pub fn drop_page(addr: u64, size: i64) needs { bbp.host.sys.BbpHostSys } {
 }
 
 pub fn thread_stack_limit() -> u64 needs { bbp.host.sys.BbpHostSys } {
-    if std.os.target() is .MacOs {
+    if std.os.target() is .MacOs || std.os.target() is .Windows {
         let t = bbp.host.sys.BbpHostSys.pthread_self()
         let top = bbp.host.sys.BbpHostSys.pthread_get_stackaddr_np(t)
         let size = bbp.host.sys.BbpHostSys.pthread_get_stacksize_np(t)

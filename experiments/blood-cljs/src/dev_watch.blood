@@ -487,7 +487,8 @@ priv fn WatchBuildState.namespace_of(w: WatchBuildState, path: str) -> Option<st
     if w.path_to_ns.get_cloned(canon) is .Some(ns) { return .Some(move ns) }
     for ri in 0..w.eff_roots.len() {
         let rc = canonical_or_self(w.eff_roots[ri])
-        let pref = if rc.ends_with("/") { rc.clone() } else { "$rc/" }
+        let sep = if std.path.host_flavor() is .Windows { "\\" } else { "/" }
+        let pref = if rc.ends_with("/") || rc.ends_with("\\") { rc.clone() } else { "$rc$sep" }
         if canon.starts_with(pref) {
             let rel = canon[pref.len()..canon.len()].clone()
             if ns_from_relative(rel) is .Some(ns) {
@@ -1238,7 +1239,7 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
         }
         let http_port_written: Option<(str, str)> = .None
         if opts0.http_port_file is .Some(pf) {
-            match try std.path.parent(pf) {
+            match try std.path.parent_in(std.path.host_flavor(), pf) {
                 .Ok(parent) => {
                     if !parent.is_empty() {
                         std.sys.Fs.make_dir_all(parent) catch {

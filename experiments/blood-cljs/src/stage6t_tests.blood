@@ -34,8 +34,9 @@ priv fn roundtrip_fs_write_tempdir() -> Result<(), str> needs { std.sys.Env, std
     let tmp = std.r#test.TempDir.with_prefix("lcljs_s6t_") catch {
         std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
     }
-    let p = std.path.join(tmp.path(), "out.js")
-    let pa = std.path.join(tmp.path(), "live.js")
+    let flavor = std.path.host_flavor()
+    let p = std.path.join_in(flavor, tmp.path(), "out.js")
+    let pa = std.path.join_in(flavor, tmp.path(), "live.js")
     let ok: Option<bool> = try {
         light_cljs.fs_write.write_text(p, "0123456789abcdef")?
         let a = std.sys.Fs.read_text(p)?
@@ -129,13 +130,14 @@ priv fn run_deftest_cache_roundtrip() -> Result<(), str> needs { std.sys.Env, st
     let tmp = std.r#test.TempDir.with_prefix("lcljs_s6t_dt_") catch {
         std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
     }
-    let src_dir = std.path.join(tmp.path(), "src")
-    let demo_dir = std.path.join(src_dir, "demo")
-    let cache_dir = std.path.join(tmp.path(), "cache")
+    let flavor = std.path.host_flavor()
+    let src_dir = std.path.join_in(flavor, tmp.path(), "src")
+    let demo_dir = std.path.join_in(flavor, src_dir, "demo")
+    let cache_dir = std.path.join_in(flavor, tmp.path(), "cache")
     std.sys.Fs.make_dir_all(demo_dir) catch {
         std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err("mkdir: ${kind.message()}") }
     }
-    let test_path = std.path.join(demo_dir, "math_test.cljs")
+    let test_path = std.path.join_in(flavor, demo_dir, "math_test.cljs")
     let test_src = "(ns demo.math-test (:require [cljs.test :refer [deftest is testing]]))\n(deftest math-ok (testing \"add\" (is (= 4 (+ 2 2)))))\n"
     light_cljs.fs_write.write_text(test_path, test_src) catch {
         std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err(kind.message()) }

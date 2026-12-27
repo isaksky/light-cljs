@@ -57,7 +57,7 @@ priv fn run_async_test_runner() -> Result<(), str> needs { std.sys.Env, std.sys.
     }
     let srcs = light_cljs.test_runner.runner_sources(["demo.async-test"])
     for i in 0..srcs.len() {
-        match light_cljs.test_runner.write_if_changed(std.path.join(runner_dir, srcs[i].0), srcs[i].1) {
+        match light_cljs.test_runner.write_if_changed(std.path.join_in(std.path.host_flavor(), runner_dir, srcs[i].0), srcs[i].1) {
             .Ok(_) => ()
             .Err(e) => { tmp.close_quiet(); return .Err(move e) }
         }

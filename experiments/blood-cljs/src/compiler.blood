@@ -8929,7 +8929,7 @@ pub fn analyze_entry_with_backend_cached_config(
     if cfg.trace_enabled {
         init_trace_for_loader(mut na, ld.ordered.view_of(), t_trace_start, t_after_load)
     }
-    let cache_bbps_dir: Option<str> = .Some(std.path.join(cache_opts.dir, "bbps"))
+    let cache_bbps_dir: Option<str> = .Some(std.path.join_in(std.path.host_flavor(), cache_opts.dir, "bbps"))
     let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
     source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
     na.add_warnings(init_sw.view_of())

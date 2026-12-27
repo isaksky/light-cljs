@@ -3564,7 +3564,7 @@ priv fn write_base_bbps_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.F
 pub fn MacroHost.load_or_build_base_bbps_in(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
     let key = bbp.vm.runtime_cache.cache_key_hex("mh-v30", rt_src, "bridge-v30")
-    let path = std.path.join(dir, bbp.vm.runtime_cache.image_filename("mh-v30", key))
+    let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("mh-v30", key))
     if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             if !bytes.is_empty() {
@@ -8813,7 +8813,7 @@ pub fn stage9_jit_smoke_test() -> bool needs { bbp.host.sys.BbpHostSys, std.Unsa
     }
     let did_mmap = mh.jit_mmap_allocated()
     mh.destroy_jit()
-    match_ok && did_mmap && !mh.jit_mmap_allocated()
+    match_ok && (!bbp.host.jit.native_jit_supported() || did_mmap) && !mh.jit_mmap_allocated()
 }
 
 test "scoped gensym resets never append per-form VM bytecode" {

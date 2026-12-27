@@ -108,57 +108,7 @@ pub fn Activation.is_active(a: Activation) -> bool {
 }
 
 pub fn lexical_normalize(path: str) -> str {
-    let flavor = std.path.host_flavor()
-    let is_abs = std.path.is_abs_in(flavor, path)
-    let pb: [u8] = path
-    let parts: Vec<str> = []
-    let start: u64 = 0
-    for i in 0..pb.len() {
-        if pb[i] == '/' || pb[i] == '\\' {
-            if i > start {
-                let sr = try std.text.from_utf8_slice(pb[start..i])
-                if sr is .Ok(seg) {
-                    if seg == "." {
-                        ()
-                    } else if seg == ".." {
-                        if !parts.is_empty() && parts[parts.len() - 1] != ".." {
-                            let popped = try parts.pop()
-                            assert popped.is_ok()
-                        } else if !is_abs {
-                            parts.push("..")
-                        }
-                    } else {
-                        parts.push(move seg)
-                    }
-                }
-            }
-            start = i + 1
-        }
-    }
-    if start < pb.len() {
-        let sr = try std.text.from_utf8_slice(pb[start..pb.len()])
-        if sr is .Ok(seg) {
-            if seg == "." {
-                ()
-            } else if seg == ".." {
-                if !parts.is_empty() && parts[parts.len() - 1] != ".." {
-                    let popped = try parts.pop()
-                    assert popped.is_ok()
-                } else if !is_abs {
-                    parts.push("..")
-                }
-            } else {
-                parts.push(move seg)
-            }
-        }
-    }
-    let out = std.bytes.Bytes.new()
-    if is_abs { out.push_byte('/') }
-    for i in 0..parts.len() {
-        if i > 0 { out.push_byte('/') }
-        out.push_str(parts[i])
-    }
-    if out.len() == 0 { "." } else { out.to_str() ?? "." }
+    std.path.normalize_in(std.path.host_flavor(), path)
 }
 
 pub fn resolve_under(base_dir: str, path: str) -> str {

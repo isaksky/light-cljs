@@ -62,6 +62,9 @@ Package {
             "@indirect"
             "blood_bbp_*"
         ]
+        windows: Link {
+            c_sources: ["csrc/bbp_host_windows.c"]
+        }
     }
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

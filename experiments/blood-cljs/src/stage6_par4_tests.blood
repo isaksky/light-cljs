@@ -72,9 +72,10 @@ priv fn run_cold_warm_mixed() -> Result<(), str> needs { std.sys.Env, std.sys.Fs
     let tmp = std.r#test.TempDir.with_prefix("par4-cache-") catch {
         std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
     }
+    let flavor = std.path.host_flavor()
     let base = tmp.path()
-    let c1 = std.path.join(base, "c1")
-    let c4 = std.path.join(base, "c4")
+    let c1 = std.path.join_in(flavor, base, "c1")
+    let c4 = std.path.join_in(flavor, base, "c4")
     let files = make_cached_project(20, -1, 0, false)
 
     // Cold build: jobs=1 vs jobs=4
@@ -121,9 +122,10 @@ priv fn run_macros_and_corrupt() -> Result<(), str> needs { std.sys.Env, std.sys
     let tmp = std.r#test.TempDir.with_prefix("par4-mac-") catch {
         std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}")
     }
+    let flavor = std.path.host_flavor()
     let base = tmp.path()
-    let c1 = std.path.join(base, "c1")
-    let c4 = std.path.join(base, "c4")
+    let c1 = std.path.join_in(flavor, base, "c1")
+    let c4 = std.path.join_in(flavor, base, "c4")
     let files = make_cached_project(12, -1, 0, true)
 
     let (js1_c, cnt1_c) = compile_cached(files.view_of(), c1, 1, [])
@@ -148,14 +150,14 @@ priv fn run_macros_and_corrupt() -> Result<(), str> needs { std.sys.Env, std.sys
     assert warm.misses.is_empty()
 
     // Corrupt cached objects in c4/objects and verify jobs=4 recovers cleanly.
-    let obj_dir = std.path.join(c4, "objects")
+    let obj_dir = std.path.join_in(flavor, c4, "objects")
     let has_obj = std.sys.Fs.exists(obj_dir) catch { std.sys.IoError { .. } => false }
     if has_obj {
         let entries = std.sys.Fs.list(obj_dir) catch {
             std.sys.IoError { kind, .. } => { tmp.close_quiet(); return .Err("list: ${kind.message()}") }
         }
         if !entries.is_empty() {
-            let first_path = std.path.join(obj_dir, entries[0].name)
+            let first_path = std.path.join_in(flavor, obj_dir, entries[0].name)
             let _ = try std.sys.Fs.write(first_path, [1u8, 2u8, 3u8, 4u8])
         }
     }
@@ -265,12 +267,13 @@ test "runtime dependencies use settled signatures across serial and parallel ins
 test "dev manifest skips intact units and repairs a missing map" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("par4-dev-")?
-        let out = std.path.join(tmp.path(), "out")
-        let cache = std.path.join(tmp.path(), "cache")
+        let flavor = std.path.host_flavor()
+        let out = std.path.join_in(flavor, tmp.path(), "out")
+        let cache = std.path.join_in(flavor, tmp.path(), "cache")
         defer { let _ = try tmp.close() }
         std.sys.Fs.make_dir_all(out)?
-        let main = std.path.join(out, "par4.main.js")
-        let map_file = std.path.join(out, "par4.base.js.map")
+        let main = std.path.join_in(flavor, out, "par4.main.js")
+        let map_file = std.path.join_in(flavor, out, "par4.base.js.map")
         let stamp: i64 = 0
         let files: Vec<(str, str)> = [
             ("par4/base.cljs", "(ns par4.base)\n(defn inc-k [x] (+ x 1))\n"),

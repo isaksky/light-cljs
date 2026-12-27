@@ -572,16 +572,37 @@ pub fn default_m2_repo_dir_from(override_env: Option<str>, home: Option<str>) ->
 }
 
 pub fn default_cache_dir() -> str needs { std.sys.Env } {
-    default_cache_dir_from(
-        std.sys.Env.var(light_cljs.git_resolver.DEPS_CACHE_ENV),
-        std.sys.Env.var("XDG_CACHE_HOME"),
-        std.sys.Env.var("HOME"),
-        "/tmp"
-    )
+    if std.os.windows() {
+        let fallback = match std.sys.Env.var("TEMP") {
+            .Some(v) if !v.is_empty() => move v
+            _ => match std.sys.Env.var("TMP") {
+                .Some(v) if !v.is_empty() => move v
+                _ => "."
+            }
+        }
+        default_cache_dir_from(
+            std.sys.Env.var(light_cljs.git_resolver.DEPS_CACHE_ENV),
+            std.sys.Env.var("LOCALAPPDATA"),
+            std.sys.Env.var("USERPROFILE"),
+            fallback
+        )
+    } else {
+        default_cache_dir_from(
+            std.sys.Env.var(light_cljs.git_resolver.DEPS_CACHE_ENV),
+            std.sys.Env.var("XDG_CACHE_HOME"),
+            std.sys.Env.var("HOME"),
+            "/tmp"
+        )
+    }
 }
 
 pub fn default_m2_repo_dir() -> Option<str> needs { std.sys.Env } {
-    default_m2_repo_dir_from(std.sys.Env.var(M2_REPO_ENV), std.sys.Env.var("HOME"))
+    let home = if std.os.windows() {
+        std.sys.Env.var("USERPROFILE")
+    } else {
+        std.sys.Env.var("HOME")
+    }
+    default_m2_repo_dir_from(std.sys.Env.var(M2_REPO_ENV), home)
 }
 
 pub fn MavenResolver.new(cache_dir: str) -> MavenResolver {
@@ -916,7 +937,7 @@ priv fn run_curl_to_file(
     url: str,
     dest_path: str
 ) -> CurlFetchResult needs { std.sys.Process } {
-    let cmd = std.sys.command("curl")
+    let cmd = std.sys.command(if std.os.windows() { "curl.exe" } else { "curl" })
     std.sys.arg(mut cmd, "--proto")
     std.sys.arg(mut cmd, "=https")
     std.sys.arg(mut cmd, "--proto-redir")
@@ -979,7 +1000,8 @@ priv fn MavenResolver.download_and_publish(
     ordered_repos: [MavenRepository],
     invalid_m2: Option<str>
 ) -> CachedArtifact needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { MavenResolveError } {
-    let parent_dir = std.path.parent(tgt.target_path) catch {
+    let flavor = std.path.host_flavor()
+    let parent_dir = std.path.parent_in(flavor, tgt.target_path) catch {
         NotFound { .. } => fail .Io { path: tgt.target_path.clone(), message: "artifact path has no parent dir" }
     }
     std.sys.Fs.make_dir_all(parent_dir) catch {
@@ -988,7 +1010,7 @@ priv fn MavenResolver.download_and_publish(
             message: "cannot create Maven artifact cache directory: ${light_cljs.config_file.format_io_kind(err.kind)}"
         }
     }
-    let filename = std.path.file_name(tgt.target_path) ?? "artifact"
+    let filename = std.path.file_name_in(flavor, tgt.target_path) ?? "artifact"
     let attempts: Vec<RepositoryAttempt> = []
     let all_not_found = true
 

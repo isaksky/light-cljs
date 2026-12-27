@@ -266,18 +266,19 @@ test "emit_chunks_reported_with_slots deterministic across slots 1 2 4 8" {
         provide { std.tasks.PoolTasks } {
             let td = std.r#test.TempDir.with_prefix("trackc_chunk") catch { _ => { assert false; return } }
             let root = td.path()
-            let lazy_dir = std.path.join(root, "light")
-            let app_dir = std.path.join(root, "app")
+            let flavor = std.path.host_flavor()
+            let lazy_dir = std.path.join_in(flavor, root, "light")
+            let app_dir = std.path.join_in(flavor, root, "app")
             std.sys.Fs.make_dir_all(lazy_dir) catch { _ => { assert false; return } }
             std.sys.Fs.make_dir_all(app_dir) catch { _ => { assert false; return } }
             let lazy_src = "(ns light.lazy)\n(def Loadable (light.lazy/loadable-type))\n(defn loaded? [l] (nil? (.-importer l)))\n(defn load [l] (.load l))\n"
             let common_src = "(ns app.common)\n(def shared [:k1 :k2 {:inner [1 2 3]}])\n(defn helper [x] (+ x (count shared)))\n"
             let main_src = "(ns app.main (:require [light.lazy :as lazy] [app.common :as cm]))\n(def lf (lazy/loadable app.feat/run))\n(defn start [] [(cm/helper 1) (lazy/load lf)])\n(start)\n"
             let feat_src = "(ns app.feat (:require [app.common :as cm]))\n(defn run [] (+ (cm/helper 2) (cm/helper 3)))\n"
-            std.sys.write_text(std.path.join(lazy_dir, "lazy.cljs"), lazy_src) catch { _ => { assert false; return } }
-            std.sys.write_text(std.path.join(app_dir, "common.cljs"), common_src) catch { _ => { assert false; return } }
-            std.sys.write_text(std.path.join(app_dir, "main.cljs"), main_src) catch { _ => { assert false; return } }
-            std.sys.write_text(std.path.join(app_dir, "feat.cljs"), feat_src) catch { _ => { assert false; return } }
+            std.sys.write_text(std.path.join_in(flavor, lazy_dir, "lazy.cljs"), lazy_src) catch { _ => { assert false; return } }
+            std.sys.write_text(std.path.join_in(flavor, app_dir, "common.cljs"), common_src) catch { _ => { assert false; return } }
+            std.sys.write_text(std.path.join_in(flavor, app_dir, "main.cljs"), main_src) catch { _ => { assert false; return } }
+            std.sys.write_text(std.path.join_in(flavor, app_dir, "feat.cljs"), feat_src) catch { _ => { assert false; return } }
 
             let ctx = light_cljs.application.PrepareContext.embedded()
             let cfg = light_cljs.compiler.CompileConfig {

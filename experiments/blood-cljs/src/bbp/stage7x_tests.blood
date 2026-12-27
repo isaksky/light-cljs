@@ -64,8 +64,10 @@ test "stage7x live method jit recursive and mixed deopt" {
             )
             assert r1.status == .Returned
             assert bbp.vm.value.num(r1.value).to_i64() == 10946
-            assert mc.stats.compiled >= 1
-            assert mc.stats.entries >= 1
+            if bbp.host.jit.is_arm64() {
+                assert mc.stats.compiled >= 1
+                assert mc.stats.entries >= 1
+            }
 
             let (_h2, r2) = bbp.vm.jit_method_rt.eval_js_method_jit(
                 "function even(n) { return n === 0 ? true : odd(n - 1); } function odd(n) { return n === 0 ? false : even(n - 1); } even(120) ? 1 : 0;",

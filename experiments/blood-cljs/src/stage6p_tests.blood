@@ -3,7 +3,7 @@ namespace light_cljs.stage6p_tests
 priv fn compile_and_run_test(root: str, ns_name: str, runner_root: str) -> Result<light_cljs.test_runner.RunResult, str> needs { std.sys.Fs, std.tasks.Tasks } {
     let srcs = light_cljs.test_runner.runner_sources([ns_name.clone()])
     for i in 0..srcs.len() {
-        let p = std.path.join(runner_root, srcs[i].0)
+        let p = std.path.join_in(std.path.host_flavor(), runner_root, srcs[i].0)
         match light_cljs.test_runner.write_if_changed(p, srcs[i].1) {
             .Ok(_) => ()
             .Err(e) => return .Err(move e)

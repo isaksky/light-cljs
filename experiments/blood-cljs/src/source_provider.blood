@@ -473,14 +473,17 @@ pub fn SourceBackend.load(
 }
 
 priv fn strip_root_dir(parent: str, root: str) -> Option<str> {
-    let p_norm = std.path.normalize(parent)
-    let r_norm = std.path.normalize(root)
+    let flavor = std.path.host_flavor()
+    let p_norm = std.path.normalize_in(flavor, parent)
+    let r_norm = std.path.normalize_in(flavor, root)
     if p_norm == r_norm {
         return .Some("")
     }
-    let prefix = if r_norm.ends_with("/") { r_norm.clone() } else { "$r_norm/" }
+    let sep = if flavor is .Windows { "\\" } else { "/" }
+    let prefix = if r_norm.ends_with(sep) || r_norm.ends_with("/") { r_norm.clone() } else { "$r_norm$sep" }
     if p_norm.starts_with(prefix) {
-        return .Some(p_norm[prefix.len()..p_norm.len()].clone())
+        let rel = p_norm[prefix.len()..p_norm.len()].clone()
+        return .Some(if flavor is .Windows { rel.replace("\\", "/") } else { move rel })
     }
     .None
 }
@@ -570,7 +573,7 @@ pub fn FileSourceProvider.directory(
     p: FileSourceProvider
     file: str
 ) -> Option<str> needs { std.sys.Fs } {
-    let parent = (try std.path.parent(file)).ok() ?? return .None
+    let parent = (try std.path.parent_in(std.path.host_flavor(), file)).ok() ?? return .None
     for i in 0..p.roots.len() {
         if strip_root_dir(parent, p.roots[i]) is .Some(rel) {
             return .Some(move rel)

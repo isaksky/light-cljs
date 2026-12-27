@@ -847,7 +847,7 @@ priv fn plan_jar_extraction(
 // Extraction execution (Pass 2: STORE / DEFLATE + CRC-32)
 
 priv fn make_dir_all_for_parent(path: str) needs { std.sys.Fs } fails { JarExtractError } {
-    let par = std.path.parent(path) catch {
+    let par = std.path.parent_in(std.path.host_flavor(), path) catch {
         NotFound { .. } => return
     }
     if !par.is_empty() {

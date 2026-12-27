@@ -827,7 +827,7 @@ priv struct OutputManifest {
 }
 
 priv fn stamp(dir: str, name: str, key: str) -> Option<FileStamp> needs { std.sys.Fs } {
-    let .Ok(st) = try std.sys.Fs.lstat(std.path.join(dir, name)) else { return .None }
+    let .Ok(st) = try std.sys.Fs.lstat(std.path.join_in(std.path.host_flavor(), dir, name)) else { return .None }
     if !(st.kind is .File) { return .None }
     .Some(FileStamp { name: name.clone(), key: key.clone(), len: st.len, modified: st.modified.ns })
 }
@@ -1072,7 +1072,7 @@ pub fn write_cached_dev_build(
     for source in sources { fp.text(source.url) }
     let options = fp.finish().hex()
     let program = match oc.program { .Some(d) => d.hex(), .None => "" }
-    let path = std.path.join(oc.store.root, "dev-${light_cljs.cache_key.fast_digest_str(out_dir).hex()}.json")
+    let path = std.path.join_in(std.path.host_flavor(), oc.store.root, "dev-${light_cljs.cache_key.fast_digest_str(out_dir).hex()}.json")
     let c = DevCache {
         dir: out_dir.clone(), valid: Map.new()
         next: OutputManifest { options: options.clone(), program: program.clone(), files: [] }

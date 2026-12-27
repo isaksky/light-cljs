@@ -395,9 +395,16 @@ priv fn join_relative_segments(base: str, raw: str) -> str {
     out
 }
 
-priv fn read_link_path(path: str) -> Option<str> needs { std.os.Libc } {
-    let parent = std.path.parent(path) catch { std.NotFound { .. } => return .None }
-    let leaf = std.path.file_name(path) catch { std.NotFound { .. } => return .None }
+priv fn read_link_path(path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if std.os.windows() {
+        return match try std.sys.Fs.read_link(path) {
+            .Ok(target) => .Some(move target)
+            .Err(_) => .None
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) catch { std.NotFound { .. } => return .None }
+    let leaf = std.path.file_name_in(flavor, path) catch { std.NotFound { .. } => return .None }
     if leaf.is_empty() { return .None }
     let dir_res = try std.os.DirFd.open_dir(parent)
     let .Ok(dir) = dir_res else { return .None }
@@ -423,7 +430,7 @@ priv fn escaping_symlink_target(candidate: str, checkout_dir: str) -> Option<str
         let resolved = if is_absolute_path_text(target) {
             target
         } else {
-            let parent = std.path.parent(current) catch { std.NotFound { .. } => checkout_dir }
+            let parent = std.path.parent_in(std.path.host_flavor(), current) catch { std.NotFound { .. } => checkout_dir }
             join_path(parent, target)
         }
         let normalized = light_cljs.source_deps.lexical_normalize(resolved)
@@ -482,7 +489,7 @@ pub fn check_confined_relative_candidate(
                     current = join_path(current, "..")
                     continue
                 }
-                current = std.path.parent(current) catch { std.NotFound { .. } => current.clone() }
+                current = std.path.parent_in(std.path.host_flavor(), current) catch { std.NotFound { .. } => current.clone() }
                 if !path_has_prefix(current, checkout_dir) {
                     let resolved = escape_diagnostic_path(current, segs.view_of(), i + 1, checkout_dir)
                     fail .PathEscapesCheckout {
@@ -735,7 +742,7 @@ priv fn is_valid_bare_repo(bare_dir: str, is_sha256: bool) -> bool needs { std.s
 }
 
 priv fn is_loose_object_fanout_dir(dir: str, name: str) -> bool {
-    let base = std.path.file_name(dir) catch { std.NotFound { .. } => return false }
+    let base = std.path.file_name_in(std.path.host_flavor(), dir) catch { std.NotFound { .. } => return false }
     if base != "objects" || name.len() != 2 { return false }
     all_hex(name)
 }
@@ -844,6 +851,22 @@ pub fn GitResolver.with_git_program(cache_dir: str, program: str) -> GitResolver
 pub fn default_cache_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var(DEPS_CACHE_ENV) is .Some(root) {
         if !root.is_empty() { return join_path(root, "git") }
+    }
+    if std.os.windows() {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+            if !local.is_empty() { return join_path(join_path(join_path(local, "light-cljs"), "deps"), "git") }
+        }
+        if std.sys.Env.var("USERPROFILE") is .Some(profile) {
+            if !profile.is_empty() { return join_path(join_path(join_path(join_path(profile, ".cache"), "light-cljs"), "deps"), "git") }
+        }
+        let fallback = match std.sys.Env.var("TEMP") {
+            .Some(v) if !v.is_empty() => move v
+            _ => match std.sys.Env.var("TMP") {
+                .Some(v) if !v.is_empty() => move v
+                _ => "."
+            }
+        }
+        return join_path(join_path(fallback, "light-cljs-deps-cache"), "git")
     }
     if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
         if !xdg.is_empty() { return join_path(join_path(join_path(xdg, "light-cljs"), "deps"), "git") }

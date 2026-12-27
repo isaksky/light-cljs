@@ -299,7 +299,7 @@ priv fn configured_from(
     }
     let cache_root = cf.resolve(raw_cache_root)
     if !opts.no_cache && opts.cache_dir.is_none() {
-        opts.cache_dir = .Some(std.path.join(cache_root, "cache"))
+        opts.cache_dir = .Some(std.path.join_in(std.path.host_flavor(), cache_root, "cache"))
     }
     std.sys.Stdio.eprintln("light-cljs - config: $path")
     .Ok((move cache_root, move merged_roots))
@@ -391,12 +391,12 @@ priv fn execute_test_cli(mut opts: TestCliOptions) -> Result<u8, str> needs { st
         return .Err("no test namespaces match $pat under the source roots ${join_str_vec(roots.view_of(), ", ")}")
     }
     if !opts.no_cache && opts.cache_dir.is_none() {
-        opts.cache_dir = .Some(std.path.join(cache_root, "cache"))
+        opts.cache_dir = .Some(std.path.join_in(std.path.host_flavor(), cache_root, "cache"))
     }
-    let runner_root = std.path.join(cache_root, "test-runner")
+    let runner_root = std.path.join_in(std.path.host_flavor(), cache_root, "test-runner")
     let srcs = light_cljs.test_runner.runner_sources(namespaces.view_of())
     for i in 0..srcs.len() {
-        let full = std.path.join(runner_root, srcs[i].0)
+        let full = std.path.join_in(std.path.host_flavor(), runner_root, srcs[i].0)
         match light_cljs.test_runner.write_if_changed(full, srcs[i].1) {
             .Ok(_) => ()
             .Err(e) => return .Err(move e)

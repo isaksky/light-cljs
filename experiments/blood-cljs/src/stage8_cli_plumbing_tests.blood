@@ -6,6 +6,9 @@ namespace light_cljs.stage8_cli_plumbing_tests
 
 priv fn write_exec_script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     std.sys.write_text(path, body)?
+    if std.path.host_flavor() is .Windows {
+        return
+    }
     let cmd = std.sys.command("chmod")
     std.sys.arg(mut cmd, "+x")
     std.sys.arg(mut cmd, path)
@@ -77,13 +80,18 @@ test "stage8 packages resolution, dev staging, css, and release" {
         assert bad is .Err(light_cljs.packages.PackageError { .. })
 
         // Local node_modules/.bin/esbuild detection (unset ESBUILD).
-        let local_bin_dir = std.path.join_in(flavor, dir, "node_modules/.bin")
+        let is_win = flavor is .Windows
+        let local_bin_dir = std.path.join_in(flavor, dir, if is_win { "node_modules\\.bin" } else { "node_modules/.bin" })
         std.sys.Fs.make_dir_all(local_bin_dir) catch {
             std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
         }
-        let fake_tool = std.path.join_in(flavor, local_bin_dir, "esbuild")
+        let fake_tool = std.path.join_in(flavor, local_bin_dir, if is_win { "esbuild.cmd" } else { "esbuild" })
         let log_path = std.path.join_in(flavor, dir, "esbuild.log")
-        let script = "#!/bin/sh\necho \"$@\" >> \"$log_path\"\ncase \"$*\" in\n  *--outfile=light-packages.next.mjs*)\n    printf \"// dev\\n\" > light-packages.next.mjs\n    if [ -f with-css ]; then printf \".a{}\\n\" > light-packages.next.css; fi\n    ;;\n  *--outdir=bundle*)\n    mkdir -p bundle\n    printf \"// rel\\n\" > bundle/app.main.js\n    ;;\nesac\n"
+        let script = if is_win {
+            "@echo off\r\necho %*>> \"$log_path\"\r\necho %* | findstr /C:\"--outfile=light-packages.next.mjs\" >nul && (\r\n  > light-packages.next.mjs echo // dev\r\n  if exist with-css > light-packages.next.css echo .a{}\r\n)\r\necho %* | findstr /C:\"--outdir=bundle\" >nul && (\r\n  if not exist bundle mkdir bundle\r\n  > bundle\\app.main.js echo // rel\r\n)\r\nexit /b 0\r\n"
+        } else {
+            "#!/bin/sh\necho \"$@\" >> \"$log_path\"\ncase \"$*\" in\n  *--outfile=light-packages.next.mjs*)\n    printf \"// dev\\n\" > light-packages.next.mjs\n    if [ -f with-css ]; then printf \".a{}\\n\" > light-packages.next.css; fi\n    ;;\n  *--outdir=bundle*)\n    mkdir -p bundle\n    printf \"// rel\\n\" > bundle/app.main.js\n    ;;\nesac\n"
+        }
         write_exec_script(fake_tool, script) catch {
             std.sys.IoError { .. } => { tmp.close_quiet(); assert false; return }
         }
@@ -246,7 +254,7 @@ test "stage8 dev_server and dev_nrepl cached boot inside fork" {
                         let cache_dir = tmp.path().clone()
                         let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
                         let img_key = bbp.vm.runtime_cache.cache_key_hex("rt-v4", rt_src, "repl-base-v5")
-                        let img_path = std.path.join(cache_dir, bbp.vm.runtime_cache.image_filename("rt-v4", img_key))
+                        let img_path = std.path.join_in(std.path.host_flavor(), cache_dir, bbp.vm.runtime_cache.image_filename("rt-v4", img_key))
                         assert !(std.sys.Fs.exists(img_path) catch { std.sys.IoError { .. } => true })
                         let st = light_cljs.dev_server.DevServerState.new(
                             "/tmp",

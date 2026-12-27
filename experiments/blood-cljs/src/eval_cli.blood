@@ -628,7 +628,7 @@ pub fn resolve_effective_roots(opts: EvalCliOptions) -> Result<Vec<str>, str> ne
             }
         }
         deps_cfg = cf.deps_config()
-        base_dir = match try std.path.parent(cfg_path) {
+        base_dir = match try std.path.parent_in(std.path.host_flavor(), cfg_path) {
             .Ok(p) => if p.is_empty() { "." } else { move p }
             .Err(_) => "."
         }

@@ -36,7 +36,7 @@ pub fn Packages.esbuild_for_project(project: str) -> Packages needs { std.sys.En
         }
     }
     let rel = if std.path.host_flavor() is .Windows {
-        "node_modules/.bin/esbuild.cmd"
+        "node_modules\\.bin\\esbuild.cmd"
     } else {
         "node_modules/.bin/esbuild"
     }
@@ -97,15 +97,50 @@ priv fn run_esbuild(
     } else {
         tool.clone()
     }
-    let cmd = std.sys.command(eff_tool)
-    cmd.cwd = out_dir.clone()
-    std.sys.arg(mut cmd, "./$entry")
-    std.sys.arg(mut cmd, "--bundle")
-    std.sys.arg(mut cmd, "--format=esm")
-    std.sys.arg(mut cmd, "--platform=browser")
-    std.sys.arg(mut cmd, "--log-level=warning")
+    let all_args: Vec<str> = [
+        "./$entry"
+        "--bundle"
+        "--format=esm"
+        "--platform=browser"
+        "--log-level=warning"
+    ]
     for i in 0..extra_args.len() {
-        std.sys.arg(mut cmd, extra_args[i])
+        all_args.push(extra_args[i].clone())
+    }
+    let cmd = if std.os.windows() && std.sys.win_is_batch_extension(eff_tool) {
+        if eff_tool.contains("\"") || eff_tool.contains("\r") || eff_tool.contains("\n") || eff_tool.contains("\0") {
+            fail PackageError { msg: "invalid batch tool path: $eff_tool" }
+        }
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("/d /s /c \"\"")
+        raw.push_str(eff_tool)
+        raw.push_str("\"")
+        for i in 0..all_args.len() {
+            let a = all_args[i]
+            raw.push_str(" ")
+            if (a.contains(" ") || a.contains("\t")) && !a.contains("\"") {
+                raw.push_str("\"")
+                raw.push_str(a)
+                raw.push_str("\"")
+            } else {
+                raw.push_str(a)
+            }
+        }
+        raw.push_str("\"")
+        let raw_str = raw.to_str() catch {
+            std.Malformed { .. } => fail PackageError { msg: "invalid UTF-8 in batch command line" }
+        }
+        let c = std.sys.command("cmd.exe")
+        c.cwd = out_dir.clone()
+        c.raw_win_args = .Some(move raw_str)
+        move c
+    } else {
+        let c = std.sys.command(eff_tool)
+        c.cwd = out_dir.clone()
+        for i in 0..all_args.len() {
+            std.sys.arg(mut c, all_args[i])
+        }
+        move c
     }
     let res = std.sys.run_bytes(cmd, 8 * 1024 * 1024) catch {
         err => fail PackageError {

@@ -8,7 +8,7 @@ priv fn eval_js_str(mut vm: bbp.vm.eval_core.SessionVm, src: str) -> str {
 
 priv fn write_file_in(dir: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let full = std.path.join_in(std.path.host_flavor(), dir, rel)
-    if (try std.path.parent(full)) is .Ok(parent) {
+    if (try std.path.parent_in(std.path.host_flavor(), full)) is .Ok(parent) {
         if !parent.is_empty() {
             std.sys.Fs.make_dir_all(parent)?
         }
@@ -154,9 +154,10 @@ test "stage13 batch2 DevSession loads two-file namespace and rejects cross-half 
             match sess.eval_string("(require '[app.dup])") {
                 .Ok(_) => assert false
                 .Err(e) => {
-                    assert e.message.contains("defined in both halves")
-                    assert e.message.contains("app/dup.cljc")
-                    assert e.message.contains("app/dup.cljs")
+                    let msg = e.message.replace("\\", "/")
+                    assert msg.contains("defined in both halves")
+                    assert msg.contains("app/dup.cljc")
+                    assert msg.contains("app/dup.cljs")
                 }
             }
             td.close()?

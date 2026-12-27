@@ -14,8 +14,9 @@ test "test_runner target and runner_sources" {
     assert node_srcs[1].1.contains("(set! (.-exitCode js/process) 1)")
     let web_srcs = light_cljs.test_runner.build_runner_sources(.Browser, ["app.a-test"])
     assert web_srcs[1].1.contains("^:dev/after-load rerun")
-    assert light_cljs.test_runner.TestBuild.node_file("out", false) == "out/index.js"
-    assert light_cljs.test_runner.TestBuild.node_file("out", true) == "out/light-cljs.test-runner.js"
+    let flavor = std.path.host_flavor()
+    assert light_cljs.test_runner.TestBuild.node_file("out", false) == std.path.join_in(flavor, "out", "index.js")
+    assert light_cljs.test_runner.TestBuild.node_file("out", true) == std.path.join_in(flavor, "out", "light-cljs.test-runner.js")
     let o: light_cljs.test_runner.RunOutcome = .Passed
     assert o is .Passed
 }

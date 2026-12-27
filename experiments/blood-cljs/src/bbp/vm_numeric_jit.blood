@@ -153,6 +153,7 @@ priv fn compile_trace(
     t: bbp.vm.numeric_loop_types.NumericTrace,
     force_float: bool
 ) -> i64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !bbp.host.jit.native_jit_supported() { return -1 }
     if !ensure_bank(mut c) { return -1 }
     let is_arm = bbp.host.jit.is_arm64()
     let body = bbp.vm.jit_plan.Body.new()
@@ -226,6 +227,11 @@ pub fn advance(
     mut h: bbp.vm.eval_core.VmHeap,
     step_limit: i64
 ) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !bbp.host.jit.native_jit_supported() {
+        lc.native_failed = true
+        lc.native_ready = false
+        return false
+    }
     if !lc.native_ready || lc.native_failed || !h.jit_enabled || lc.reclaims != h.gc_collections {
         return false
     }

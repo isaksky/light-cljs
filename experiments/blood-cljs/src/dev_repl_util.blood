@@ -218,7 +218,7 @@ priv fn map_build_file(out_dir: str, name: str, line: u32, column: u32) -> Optio
     if name.starts_with(".") || name.contains("/") || name.contains("\\") || name.contains(":") {
         return .None
     }
-    let path = if out_dir.ends_with("/") { "$out_dir$name.map" } else { "$out_dir/$name.map" }
+    let path = std.path.join_in(std.path.host_flavor(), out_dir, "$name.map")
     let text_opt: Option<str> = try std.sys.Fs.read_text(path)
     let .Some(text) = text_opt else { return .None }
     let doc = light_cljs.dev_json.JsonDoc.new()
@@ -238,7 +238,7 @@ priv fn map_build_file(out_dir: str, name: str, line: u32, column: u32) -> Optio
         }
         _ => return .None
     }
-    let joined = if out_dir.ends_with("/") { "$out_dir$url" } else { "$out_dir/$url" }
+    let joined = std.path.join_in(std.path.host_flavor(), out_dir, url)
     let norm = normalize_path(joined)
     .Some("$norm:${orig_line + 1}:${orig_col + 1}")
 }

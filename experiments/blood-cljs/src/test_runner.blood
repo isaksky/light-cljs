@@ -60,7 +60,7 @@ pub fn write_if_changed(path: str, text: str) -> Result<(), str> needs { std.sys
     if same {
         return .Ok(())
     }
-    match try std.path.parent(path) {
+    match try std.path.parent_in(std.path.host_flavor(), path) {
         .Ok(parent) => {
             if !parent.is_empty() {
                 std.sys.Fs.make_dir_all(parent) catch {
@@ -192,7 +192,7 @@ priv fn walk(dir: str, mut segments: Vec<str>, mut out: Vec<str>) needs { std.sy
         if name.starts_with(".") || name.contains("-") {
             continue
         }
-        let child = std.path.join(dir, name)
+        let child = std.path.join_in(std.path.host_flavor(), dir, name)
         let is_dir = kind is .Dir
         let is_file = if kind is .File {
             true
@@ -426,7 +426,7 @@ pub fn TestBuild.write_runner(tb: TestBuild) -> Vec<str> needs { std.sys.Fs } fa
     for i in 0..srcs.len() {
         let rel = srcs[i].0
         let text = srcs[i].1
-        let path = std.path.join(tb.runner_root, rel)
+        let path = std.path.join_in(std.path.host_flavor(), tb.runner_root, rel)
         let same = try {
             let old = std.sys.Fs.read_text(path)?
             old == text
@@ -437,7 +437,7 @@ pub fn TestBuild.write_runner(tb: TestBuild) -> Vec<str> needs { std.sys.Fs } fa
         if same {
             continue
         }
-        match try std.path.parent(path) {
+        match try std.path.parent_in(std.path.host_flavor(), path) {
             .Ok(parent) => {
                 if !parent.is_empty() {
                     std.sys.Fs.make_dir_all(parent) catch {
@@ -457,9 +457,9 @@ pub fn TestBuild.write_runner(tb: TestBuild) -> Vec<str> needs { std.sys.Fs } fa
 
 pub fn TestBuild.node_file(out_dir: str, release: bool) -> str {
     if release {
-        std.path.join(out_dir, "$RUNNER_NAMESPACE.js")
+        std.path.join_in(std.path.host_flavor(), out_dir, "$RUNNER_NAMESPACE.js")
     } else {
-        std.path.join(out_dir, "index.js")
+        std.path.join_in(std.path.host_flavor(), out_dir, "index.js")
     }
 }
 
