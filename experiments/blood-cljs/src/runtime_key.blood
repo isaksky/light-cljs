@@ -519,8 +519,8 @@ pub fn RuntimeKey.release_pieces(pieces: [str], total_len: u64, level: light_clj
 }
 
 priv const DEV_RUNTIME_KEY_DIGEST: light_cljs.sha256.Digest = light_cljs.sha256.Digest {
-    d0: 0x5d0752ea, d1: 0x35699666, d2: 0xb0d2845a, d3: 0x35f78ff0,
-    d4: 0x08d52505, d5: 0xeb255b89, d6: 0x22bf4b2b, d7: 0x85e6b5b7
+    d0: 0x0de8f1ee, d1: 0x763a7891, d2: 0xfd40b9dc, d3: 0xcae98cc7,
+    d4: 0x8633771c, d5: 0xc3cca26f, d6: 0x4a1f7c58, d7: 0xb17d181e
 }
 
 priv fn compute_dev_runtime_digest() -> light_cljs.sha256.Digest {

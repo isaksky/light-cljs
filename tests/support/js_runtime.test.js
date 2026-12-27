@@ -3189,6 +3189,22 @@ console.log('sorted maps are red-black trees of map entries');
 }
 console.log('public sorted map trees update as nodes and entry fields take shadow writes');
 
+// Persistent updates keep ordinary leaves for fast repeated slices. A seq
+// can retain the original leaf across both persistent and transient edits.
+{
+  const base = c.conj(c.vector(...Array.from({length: 32}, (_, i) => i)), 32);
+  const saved = c.seq(base);
+  const changed = c.assoc(base, 0, 100);
+  assert.equal(Object.isFrozen(base.root$LKEY[0]), false);
+  assert.equal(Object.isFrozen(changed.root$LKEY[0]), false);
+  const edited = c.persistentBang(c.assocBang(c.transient(changed), 0, 200));
+  c.seq(changed).node[0] = -1;
+  assert.equal(c.first(saved), 0);
+  assert.equal(c.nth(base, 0), 0);
+  assert.equal(c.nth(changed, 0), 100);
+  assert.equal(c.nth(edited, 0), 200);
+}
+
 // Sol findings #2, #4, #6, #7 (light-cljs-1108): transient vector edit tokens
 // stay non-enumerable on public chunk nodes and tails, constructor tails keep
 // slice semantics on persistent!, owned leaves move between tail and trie

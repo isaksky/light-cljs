@@ -5921,9 +5921,9 @@
   // `root` is `shift` / 5 levels above them; each a keyed field
   // (`VectorCell`). Nodes are arrays with no trailing holes. No operation
   // changes a persistent vector's nodes; only a transient changes those it
-  // owns (`vectorEditor`). Seqs share leaves, which are frozen, and the
-  // tail, which freezes when one first does (`vectorChunk`); the root and
-  // the other nodes stay private. A view (`vectorView`) has `sub` and
+  // owns (`vectorEditor`). Seqs share leaves and tails (`vectorChunk`). Only
+  // `vectorTrie` freezes leaves. Updates keep ordinary arrays so repeated
+  // `assoc` can slice them cheaply. A view (`vectorView`) has `sub` and
   // `begin` instead of the trie's fields.
   // The index of the first item in the tail:
   const vectorTailOffset = cnt => cnt < 32 ? 0 : (cnt - 1) & -32;
@@ -6080,7 +6080,7 @@
   }
   //@unit vectorConj requires: VectorCell, vectorPath, vectorPushTail, vectorTailOffset, viewTrie
   // A vector of `store`'s items and `item`: with a copy of the tail and
-  // `item`, or else with the tail of one item after a frozen copy of the
+  // `item`, or else with the tail of one item after a copy of the
   // full tail moves into the trie, which grows a level where its root is
   // full.
   function vectorConj(store, item, meta) {
@@ -6096,7 +6096,7 @@
     return vectorPushFull(meta, cnt, shift, root, tail, item);
   }
   function vectorPushFull(meta, cnt, shift, root, tail, item) {
-    const grow = (cnt >>> 5) > (1 << shift), leaf = Object.freeze(tail.slice());
+    const grow = (cnt >>> 5) > (1 << shift), leaf = tail.slice();
     return new VectorCell(meta, cnt + 1, grow ? shift + 5 : shift,
       grow ? [root, vectorPath(shift, leaf)] : vectorPushTail(cnt, shift, root, leaf), [item], null);
   }
@@ -6120,12 +6120,12 @@
     return store;
   }
   //@unit vectorAssocNode requires: vectorEditor
-  // `node`, `level` above the leaves, with `item` at index `i`: copied, a
-  // leaf frozen, or edited in place when owned by `edit` (see `vectorPushTail`).
+  // `node`, `level` above the leaves, with `item` at index `i`: copied
+  // unless owned by the transient (`vectorEditor`).
   function vectorAssocNode(level, node, i, item, edit) {
     const copy = edit ? vectorEditor(node, edit, !level) : node.slice(), at = (i >>> level) & 31;
     copy[at] = level ? vectorAssocNode(level - 5, node[at], i, item, edit) : item;
-    return edit || level ? copy : Object.freeze(copy);
+    return copy;
   }
   //@unit vectorAssoc requires: vectorAssocNode, VectorCell, vectorTailOffset, VectorViewCell
   // A vector of `store`'s items with `item` at its index `i`; of a view, a
