@@ -774,10 +774,9 @@ priv fn symbol_names_macro(
     }
 }
 
-/// Fast conservative check whether a deferred unit `Form` can execute without
-/// entering any JS macro engine. Returns `true` immediately when no JS macros
-/// are registered and no `defmacro` head appears.
-pub fn is_deferred_unit_macro_free(
+// Reference implementation for checking both filtered walks. Resolve every
+// list head directly, without relying on the first-unit or length masks.
+priv fn is_deferred_unit_macro_free(
     form: light_cljs.compiler_data.Form
     known_macros: Set<str>
     aliases: [light_cljs.analyzer.AliasPair]
@@ -865,19 +864,22 @@ priv fn add_mask_entry(
 ) {
     let bs: [u8] = s
     if bs.is_empty() { return }
+    // The first UTF-16 unit is the first byte for an ASCII prefix, even
+    // when a later character makes the UTF-8 byte length unusable.
+    let b0 = bs[0]
+    if b0 < 64 {
+        first_lo |= 1u64 << b0.to_u64()
+    } else if b0 < 128 {
+        first_hi |= 1u64 << (b0 - 64).to_u64()
+    } else {
+        non_ascii = true
+    }
     for i in 0..bs.len() {
         if bs[i] >= 128 {
-            non_ascii = true
             len_mask = std.u64.MAX
             any_long = true
             return
         }
-    }
-    let b0 = bs[0]
-    if b0 < 64 {
-        first_lo = first_lo | (1u64 << b0.to_u64())
-    } else {
-        first_hi = first_hi | (1u64 << (b0 - 64).to_u64())
     }
     if bs.len() < 64 {
         len_mask = len_mask | (1u64 << bs.len())

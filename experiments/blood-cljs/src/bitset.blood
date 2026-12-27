@@ -693,34 +693,48 @@ test "stage10 bitset ops and parallel union/disjoint/drop match serial exactly" 
 
     provide { std.tasks.PoolTasks } {
         let slots = light_cljs.scheduler.Slots { count: 4 }
-        // Size chosen so nw * np >= 131072 to exercise parallel path.
-        let bits: u64 = 262144
-        let parts: Vec<BitSet> = []
-        for p in 0..4 {
-            let bs = BitSet.new(bits)
-            let k = p * 1024
-            while k < bits {
-                let _ = bs.set(k)
-                k += 4096
+        // Eight parts cross both the 524288 word-union threshold and the
+        // 65536 words-per-part drop threshold at the second size.
+        for words in [65535u64, 65536u64] {
+            let bits = words * 64
+            let parts: Vec<BitSet> = []
+            let expected = BitSet.new(bits)
+            let disjoint = BitSet.new(bits)
+            let union = BitSet.new(bits)
+            for p in 0..8 {
+                let part = BitSet.new(bits)
+                // Straddle word boundaries and put a bit in the last word.
+                let k = 60 + p
+                while k < bits {
+                    let _ = part.set(k)
+                    let _ = expected.set(k)
+                    k += 4096
+                }
+                let _ = part.set(bits - 1 - p)
+                let _ = expected.set(bits - 1 - p)
+                parts.push(move part)
             }
-            parts.push(move bs)
+            let _ = expected.set(0)
+            let _ = disjoint.set(0)
+            let _ = union.set(0)
+            assert !check_disjoint_and_union_with_slots(mut disjoint, parts.view_of(), slots)
+            assert disjoint.words == expected.words
+            union_bitsets_with_slots(mut union, parts.view_of(), slots)
+            assert union.words == expected.words
+
+            // On overlap the workers can stop early, so only the flag is defined.
+            let existing = BitSet.new(bits)
+            let _ = existing.set(bits - 1)
+            assert existing.intersects(parts[0])
+            assert check_disjoint_and_union_with_slots(mut existing, parts.view_of(), slots)
+            let _ = parts[7].set(bits - 1)
+            let empty = BitSet.new(bits)
+            assert check_disjoint_and_union_with_slots(mut empty, parts.view_of(), slots)
+            drop_bitsets_with_slots(mut parts, slots)
+            let remaining = if words == 65536 { 0 } else { words }
+            for part in parts {
+                assert part.words.len() == remaining && part.len == remaining * 64
+            }
         }
-        let dst_disjoint = BitSet.new(bits)
-        let overlap1 = check_disjoint_and_union_with_slots(mut dst_disjoint, parts.view_of(), slots)
-        assert !overlap1
-        assert dst_disjoint.count_ones() == 256
-
-        // Now force an overlap on the last bit range.
-        let dup = BitSet.new(bits)
-        let _ = dup.set(bits - 4096)
-        assert dst_disjoint.intersects(dup)
-        let overlap_parts: Vec<BitSet> = [move dup]
-        let overlap2 = check_disjoint_and_union_with_slots(mut dst_disjoint, overlap_parts.view_of(), slots)
-        assert overlap2
-
-        let dst_union = BitSet.new(bits)
-        union_bitsets_with_slots(mut dst_union, parts.view_of(), slots)
-        assert dst_union.count_ones() == 256
-        drop_bitsets_with_slots(mut parts, slots)
     }
 }

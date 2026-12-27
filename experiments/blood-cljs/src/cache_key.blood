@@ -638,6 +638,8 @@ pub struct NamespaceKeys {
     implementations: Vec<light_cljs.sha256.Digest>
     chain: Vec<light_cljs.sha256.Digest>
     declared: Vec<light_cljs.sha256.Digest>
+    // Only a fixed batch manifest can reuse its namespace inventory. A
+    // speculative prefix can grow or roll back even before a key is appended.
     cached_inventory: Option<light_cljs.sha256.Digest>
     cached_empty_inputs: Option<light_cljs.sha256.Digest>
     cached_empty_view: Option<light_cljs.sha256.Digest>
@@ -1057,17 +1059,6 @@ pub fn NamespaceKeys.next_on_prefix_with_precomputed_fast(
         ifp.finish()
     }
 
-    let inv_opt: Option<light_cljs.sha256.Digest> = if want_ns {
-        match nk.cached_inventory {
-            .Some(d) => .Some(d)
-            .None => {
-                let d = inventory(prefix.namespaces.view_of())
-                nk.cached_inventory = .Some(d)
-                .Some(d)
-            }
-        }
-    } else { .None }
-
     let view_d = if !rec.coarse && !want_decl && !want_ns && rec.absent.is_empty() {
         match nk.cached_empty_view {
             .Some(d) => d
@@ -1092,11 +1083,7 @@ pub fn NamespaceKeys.next_on_prefix_with_precomputed_fast(
         } else if rec.coarse {
             vfp.digest(declared_digest(nk, id))
         }
-        if want_ns {
-            if inv_opt is .Some(ih) {
-                vfp.digest(ih)
-            }
-        }
+        if want_ns { vfp.digest(inventory(prefix.namespaces.view_of())) }
         vfp.count(rec.absent.len())
         for i in 0..rec.absent.len() {
             let name = rec.absent[i]
@@ -1193,17 +1180,6 @@ pub fn NamespaceKeys.next_on_prefix_with_src_digest(
         ifp.finish()
     }
 
-    let inv_opt: Option<light_cljs.sha256.Digest> = if want_ns {
-        match nk.cached_inventory {
-            .Some(d) => .Some(d)
-            .None => {
-                let d = inventory(prefix.namespaces.view_of())
-                nk.cached_inventory = .Some(d)
-                .Some(d)
-            }
-        }
-    } else { .None }
-
     let view_d = if !rec.coarse && !want_decl && !want_ns && rec.absent.is_empty() {
         match nk.cached_empty_view {
             .Some(d) => d
@@ -1228,11 +1204,7 @@ pub fn NamespaceKeys.next_on_prefix_with_src_digest(
         } else if rec.coarse {
             vfp.digest(declared_digest(nk, id))
         }
-        if want_ns {
-            if inv_opt is .Some(ih) {
-                vfp.digest(ih)
-            }
-        }
+        if want_ns { vfp.digest(inventory(prefix.namespaces.view_of())) }
         vfp.count(rec.absent.len())
         for i in 0..rec.absent.len() {
             let name = rec.absent[i]

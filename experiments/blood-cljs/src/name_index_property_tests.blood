@@ -1,0 +1,69 @@
+namespace light_cljs.name_index
+
+// An ordinary table per saved root is the oracle. Small domains force
+// overwrites and also let us check absent names in every earlier version.
+priv struct Snapshot {
+    index: NameIndex
+    values: Vec<Option<light_cljs.ir.GlobalId>>
+}
+
+priv fn snapshot_trial(mut t: std.Tape) -> bool {
+    let store = NameIndexStore.new()
+    let base = NameIndex.new()
+    let values: Vec<Option<light_cljs.ir.GlobalId>> = std.Vec.filled(12, .None)
+    if t.pick(2) == 1 {
+        let slots: Map<str, u64> = Map.new()
+        let table: Map<str, light_cljs.ir.GlobalId> = Map.new()
+        let id = light_cljs.ir.GlobalId { index: 0 }
+        slots.insert("ns0", 0)
+        table.insert("k0", id)
+        base = store.seed_base(move slots, [move table])
+        values[0] = .Some(id)
+    }
+    let saved: Vec<Snapshot> = [Snapshot { index: base, values: move values }]
+    for batch in 0..8 {
+        let parent = if t.pick(2) == 0 { batch } else { t.pick(saved.len()) }
+        let current = saved[parent].index
+        let expected: Vec<Option<light_cljs.ir.GlobalId>> = []
+        for v in saved[parent].values { expected.push(v) }
+        // Only nodes created in this batch may be updated in place.
+        let frontier = store.node_count()
+        let transient = t.pick(2) == 1
+        let repeat = if batch == 0 { 0 } else { t.pick(12) }
+        let count = 2 + t.pick(5)
+        for i in 0..count {
+            let k = if i == 0 || i == count - 1 { repeat } else { t.pick(12) }
+            let ns = "ns${k / 4}"
+            let name = "k${k % 4}"
+            let id = light_cljs.ir.GlobalId { index: 1 + batch * 6 + i }
+            let result = if transient {
+                store.insert_mut_since(current, frontier, ns, name, id)
+            } else {
+                store.insert(current, ns, name, id)
+            }
+            if result.previous != expected[k] {
+                t.show("overwrite", "batch $batch from $parent, $ns/$name, transient=$transient")
+                return false
+            }
+            current = result.index
+            expected[k] = .Some(id)
+        }
+        saved.push(Snapshot { index: current, values: move expected })
+    }
+    for i in 0..saved.len() {
+        let snapshot = saved[i]
+        for k in 0..12 {
+            let key = NameKey { ns: "ns${k / 4}", name: "k${k % 4}" }
+            let want = snapshot.values[k]
+            if store.get(snapshot.index, key) != want || store.get_str(snapshot.index, key.ns, key.name) != want {
+                t.show("snapshot", "root $i lost the expected value for ${key.ns}/${key.name}")
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "branched definition snapshots preserve every lookup across persistent and transient overwrites" {
+    verify.property(name: "name_snapshots", seed: 83, trials: 256) { mut t => snapshot_trial(mut t) }
+}

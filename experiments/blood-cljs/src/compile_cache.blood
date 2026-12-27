@@ -2116,7 +2116,9 @@ pub fn CompileCache.finalize_kept_batch_hits(
     admitted: u64
     hit_digests: [light_cljs.sha256.Digest]
     actual_hms: [bool]
-) {
+) requires c.keys.len() == c.prefix.len()
+    && base_len <= c.prefix.len() && admitted <= c.prefix.len() - base_len
+    && admitted <= hit_digests.len() && admitted <= actual_hms.len() {
     let keep = base_len + admitted
     while c.prefix.len() > keep { c.prefix.pop() }
     while c.keys.len() > keep { c.keys.pop() }
@@ -2571,7 +2573,7 @@ pub fn CompileCache.commit_batch_hit_meta(
     loader: light_cljs.dependency_manifest.LoaderRecord
     move meta: BatchCacheHitMeta
     actual_has_macros: bool
-) {
+) requires meta.idx == c.prefix.len() && c.keys.len() == c.prefix.len() {
     let id = light_cljs.dependency_manifest.NamespaceId { index: c.prefix.len().to_u32() }
     let _ = c.prefix.push_stored(loader, meta.prefix_fields, actual_has_macros)
     let rec = c.prefix.record_view(id)
@@ -3160,4 +3162,73 @@ pub fn CompileCache.finish_with_output(mut c: CompileCache) -> (light_cljs.compi
     }
     let counts = std.mem.replace(mut c.counts, light_cljs.compile_stats.CacheCounts.zero())
     (move counts, move out_cache)
+}
+
+// Each bit in a mask names one cached generation, newest to oldest. A source
+// mismatch is immediate. A dependency mismatch counts only after that provider
+// has settled, and a changed declaration chain affects only its readers.
+test "cache miss planning keeps every viable generation as dependency evidence arrives" {
+    let env = light_cljs.cache_key.KeyEnvironment {
+        compiler: light_cljs.sha256.digest_str("compiler")
+        options: light_cljs.sha256.digest_str("options")
+        config: light_cljs.sha256.digest_str("configuration")
+    }
+    let tags = [env.compiler, env.options, env.config]
+    let runtime = light_cljs.dependency_manifest.EDGE_RUNTIME
+    let loader = light_cljs.dependency_manifest.LoaderRecord.empty()
+    loader.lookups.push(light_cljs.dependency_manifest.Lookup {
+        ns_name: "lib", requester: "", candidates: [], found: .Some("lib.cljs"), compile_half_found: .None
+    })
+    loader.sources.push(light_cljs.dependency_manifest.LoadedSource {
+        name: "lib", file: "lib.cljs", kind: .Cljs, origin: .Provider,
+        lookup: light_cljs.dependency_manifest.LookupId { index: 0 }, compile_half: .None, reqs: []
+    })
+    let prefix = light_cljs.manifest_prefix.ManifestPrefix.new()
+    let keys = light_cljs.cache_key.NamespaceKeys.new()
+    let id = prefix.push_stored(loader, light_cljs.manifest_prefix.ManifestFields {
+        dependencies: [], coarse: false, declarations: .None, absent: [], inputs: [.ViewDeclarations]
+    }, false)
+    keys.push_on_prefix(env, prefix, id, "(ns lib)", .None, "main")
+    let settled_key = keys.dependency(0, runtime)
+    let unseen = light_cljs.manifest_prefix.ManifestPrefix.new()
+    let empty_keys = light_cljs.cache_key.NamespaceKeys.new()
+    for source_bad in 0..8 {
+        for dep_bad in 0..8 {
+            for uses_chain in 0..8 {
+                for changed in [false, true] {
+                    let plan = MissPlan.new()
+                    plan.chain_changed = changed
+                    let candidates: Vec<PlannedCandidate> = []
+                    for i in 0..3 {
+                        let bit = 1u64 << i
+                        if (source_bad & bit) != 0 { let _ = plan.stale.insert(tags[i]) }
+                        let dep = light_cljs.cache_key.DependencyKey {
+                            ns_name: "lib", kinds: runtime
+                            key: if (dep_bad & bit) != 0 { env.compiler } else { settled_key }
+                        }
+                        candidates.push(PlannedCandidate {
+                            key: light_cljs.cache_key.FrontEndKey {
+                                digest: tags[i], components: [], dependencies: [move dep]
+                            }
+                            uses_chain: (uses_chain & bit) != 0
+                        })
+                    }
+                    plan.rows.push(PlannedNamespace { name: "main", candidates: move candidates, chain_after: env.options })
+                    let rejected = source_bad | (if changed { uses_chain } else { 0 })
+                    for settled in [false, true] {
+                        if settled {
+                            plan.propagate(0, prefix, keys)
+                            rejected |= dep_bad
+                        } else {
+                            plan.propagate(0, unseen, empty_keys)
+                        }
+                        assert plan.misses.contains("main") == (rejected == 7)
+                        for i in 0..3 {
+                            assert plan.stale.contains(tags[i]) == ((rejected & (1u64 << i)) != 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

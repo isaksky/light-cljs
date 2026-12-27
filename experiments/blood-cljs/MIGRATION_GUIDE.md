@@ -47,9 +47,10 @@ Convention: use `ns` instead of `namespace`, `r#region` / `r#recur` when preserv
 
 ## 6. Verification & Tooling
 
+- See [Verification](VERIFICATION.md) for the model bounds, property tests and replay instructions.
 - Use Babashka (`bb`) for all helper, generator, and differential-oracle scripts (per `AGENTS.md`).
-- Gate every stage with:
-  - `blood check && blood test && blood lint` (0 errors, 0 warnings)
+- Run the stage checks
+  - `blood check && blood test --all-reaching && blood lint` (0 errors, 0 warnings)
   - `blood profile --static` on hot functions
   - Rust-vs-Blood stage-boundary differential oracle (0 diffs)
   - `cargo check` clean (do not modify Rust compiler logic)

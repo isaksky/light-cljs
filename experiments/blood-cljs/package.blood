@@ -63,4 +63,5 @@ Package {
             "blood_bbp_*"
         ]
     }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

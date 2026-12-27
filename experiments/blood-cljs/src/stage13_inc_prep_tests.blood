@@ -63,7 +63,7 @@ priv fn run_step(
     defines: [light_cljs.defines.Define]
     save_on_miss: bool
 ) -> Result<BuildStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    run_step_full(src_dir, cache_dir, defines, false, .None, .None, save_on_miss)
+    run_step_full(src_dir, cache_dir, defines, false, .None, .None, save_on_miss, light_cljs.scheduler.SLOTS_ONE)
 }
 
 priv fn run_step_asserts(
@@ -73,7 +73,7 @@ priv fn run_step_asserts(
     assertions_enabled: bool
     save_on_miss: bool
 ) -> Result<BuildStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    run_step_full(src_dir, cache_dir, defines, assertions_enabled, .None, .None, save_on_miss)
+    run_step_full(src_dir, cache_dir, defines, assertions_enabled, .None, .None, save_on_miss, light_cljs.scheduler.SLOTS_ONE)
 }
 
 priv fn run_step_full(
@@ -84,11 +84,12 @@ priv fn run_step_full(
     runtime_key: Option<str>
     retention_override: Option<u64>
     save_on_miss: bool
+    slots: light_cljs.scheduler.Slots
 ) -> Result<BuildStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let m = make_module()
     let cfg = light_cljs.compiler.CompileConfig {
         options: light_cljs.analyzer.default_options()
-        slots: light_cljs.scheduler.SLOTS_ONE
+        slots
         assertions_enabled
         scope_override: .None
     }
@@ -143,7 +144,7 @@ priv fn run_step_full(
             prefix_leaf
         },
         app_opts,
-        light_cljs.scheduler.SLOTS_ONE
+        slots
     )
     if inc_out.hit {
         let js = ""
@@ -158,18 +159,18 @@ priv fn run_step_full(
         return .Ok(BuildStep { hit: true, kind: inc_out.kind, prepare_ns: inc_out.prepare_ns, js, chunks_json: cjson, build_key: inc_key })
     }
     let pre_opt = light_cljs.incremental_prepare.capture_pre_snapshot(
-        inc_key, cc.compiled.program, cc.compiled.files.view_of(), app_opts, prefix_digest, light_cljs.scheduler.SLOTS_ONE
+        inc_key, cc.compiled.program, cc.compiled.files.view_of(), app_opts, prefix_digest, slots
     )
-    let ctx = light_cljs.application.PrepareContext.for_level_with_slots(.Advanced, false, light_cljs.scheduler.SLOTS_ONE)
+    let ctx = light_cljs.application.PrepareContext.for_level_with_slots(.Advanced, false, slots)
     let prepared = light_cljs.application.prepare_owned_application_with_slots(
-        move cc.compiled.program, app_opts, ctx, light_cljs.scheduler.SLOTS_ONE
+        move cc.compiled.program, app_opts, ctx, slots
     )
     let split_form: Option<light_cljs.ir.ExprId> = match pre_opt {
         .Some(pre) => light_cljs.incremental_prepare.find_leaf_split_form(prepared.program, pre.leaf_ns)
         .None => .None
     }
     let (chunks, _, cap_opt, rk_opt, prefix_keyed) = prepared.emit_chunks_with_inc_capture_with_slots(
-        ctx, split_form, light_cljs.scheduler.SLOTS_ONE
+        ctx, split_form, slots
     )
     let manifest = chunks.manifest()
     let files: Vec<(str, str)> = Vec.with_capacity(chunks.files.len() + 1)
@@ -180,7 +181,7 @@ priv fn run_step_full(
         }
         files.push((chunks.files[ci].name.clone(), chunks.files[ci].source.clone()))
     }
-    files.push(("chunks.json", move manifest))
+    files.push(("chunks.json", manifest.clone()))
     if save_on_miss {
         if pre_opt is .Some(pre) {
             if cap_opt is .Some(cap) {
@@ -194,7 +195,7 @@ priv fn run_step_full(
             }
         }
     }
-    .Ok(BuildStep { hit: false, kind: 0, prepare_ns: 0, js, chunks_json: "", build_key: inc_key })
+    .Ok(BuildStep { hit: false, kind: 0, prepare_ns: 0, js, chunks_json: manifest, build_key: inc_key })
 }
 
 priv fn run_fast_path_a() -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
@@ -656,7 +657,7 @@ priv fn run_side_review_regressions() -> Result<(), str> needs { std.sys.Env, st
         .Err(e) => { tmp6.close_quiet(); return .Err(move e) }
     }
     for ri in 0..5u64 {
-        let rstep = run_step_full(src6, cache6, [], false, .Some("build-$ri"), .Some(1), true)
+        let rstep = run_step_full(src6, cache6, [], false, .Some("build-$ri"), .Some(1), true, light_cljs.scheduler.SLOTS_ONE)
         if rstep is .Err(e) { tmp6.close_quiet(); return .Err(move e) }
     }
     let inc_entries = std.sys.Fs.list("$cache6/v1/inc-prep") catch {
