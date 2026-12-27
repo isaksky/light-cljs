@@ -196,6 +196,19 @@ test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
                 let util_js = std.sys.Fs.read_text(std.path.join_in(flavor, out_dir, "demo.util.js"))?
                 assert util_js.contains("demo.util/temp")
 
+                // Whitespace and comments bypass :dev/always, disk writes and SSE.
+                let js_path = std.path.join_in(flavor, out_dir, "demo.util.js")
+                let map_path = "$js_path.map"
+                let old_map = std.sys.Fs.read_text(map_path)?
+                write_file_in(src_dir, "demo/util.cljs", "(ns demo.util) ; comment\n(def, v  \"v2\")\n")?
+                let noop = ws.step([util_path.clone()], [])
+                assert noop.did_work && noop.error.is_none()
+                assert noop.recompiled.is_empty() && noop.delta.is_empty() && noop.updated_units.is_empty()
+                assert std.sys.Fs.read_text(js_path)? == util_js
+                assert std.sys.Fs.read_text(map_path)? == old_map
+                write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v \"v2 ; literal\")\n")?
+                assert ws.step([util_path.clone()], []).recompiled.contains("demo.util")
+                assert std.sys.Fs.read_text(js_path)?.contains("v2 ; literal")
                 // 2. Edit demo.once -> compiles to disk, excluded from SSE delta.
                 let once_path = std.path.join_in(flavor, src_dir, "demo/once.cljs")
                 write_file_in(src_dir, "demo/once.cljs", "(ns ^:dev/once demo.once)\n(def o \"o2\")\n")?
@@ -224,16 +237,47 @@ test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
                 let util_after_err = std.sys.Fs.read_text(std.path.join_in(flavor, out_dir, "demo.util.js"))?
                 assert util_after_err.contains("v2")
 
+                // Restoring the last good source still clears the pending error.
+                write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v \"v2 ; literal\")\n")?
+                let restored = ws.step([util_path.clone()], [])
+                assert restored.error.is_none() && restored.recompiled.contains("demo.util")
                 write_file_in(src_dir, "demo/util.cljs", "(ns demo.util)\n(def v \"v3\")\n")?
                 let r5 = ws.step([util_path], [])
                 assert r5.did_work && r5.error.is_none()
                 let util_after_fix = std.sys.Fs.read_text(std.path.join_in(flavor, out_dir, "demo.util.js"))?
                 assert util_after_fix.contains("v3")
+                // A new macro dependency must see the latest parked helper.
+                write_file_in(src_dir, "demo/mac.cljs", "(ns demo.mac (:require [demo.util :as u]))\n(defmacro tag [] u/v)\n")?
+                let late = ws.step([std.path.join_in(flavor, src_dir, "demo/mac.cljs")], [])
+                if late.error is .Some(msg) { dbg(msg.clone()) }
+                assert late.error.is_none()
+                assert std.sys.Fs.read_text(std.path.join_in(flavor, out_dir, "demo.use-mac.js"))?.contains("v3")
                 td.close()?
             } catch {
                 std.sys.IoError { .. } => assert false
                 std.Malformed { .. } => assert false
             }
         }
+    }
+}
+
+test "watch replaces inactive macro helpers and rolls back incomplete files" {
+    provide { std.sys.Host } {
+        let s = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
+        s.compiler.state.macro_host.watching = true
+        for i in 0..20 {
+            let src = light_cljs.source_provider.SourceInput.new("demo/u.cljs", "(ns demo.u) (def a $i)")
+            let actions = s.load_namespace_file("demo.u", src)
+            assert !actions_has_error(actions.view_of())
+            assert s.live_counts().engines == 0
+        }
+        let bad = light_cljs.source_provider.SourceInput.new("demo/u.cljs", "(ns demo.u) (def a 42) (")
+        let failed = s.load_namespace_file("demo.u", bad)
+        assert actions_has_error(failed.view_of())
+        let saved = s.compiler.state.macro_host.take_watch_units("demo.u")
+        assert saved.len() == 1
+        if saved[0] is .DefineLazy { unit_js, .. } {
+            assert unit_js.contains("19")
+        } else { assert false }
     }
 }

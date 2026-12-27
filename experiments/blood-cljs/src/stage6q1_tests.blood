@@ -51,7 +51,6 @@ test "stage6q1 content_type, etag, parse_segments, and load_message" {
         ],
         [
             light_cljs.dev_server_util.LoadUnit { ns_name: "demo.util", file: "demo.util.js", js: "u2", reqs: [] }
-            light_cljs.dev_server_util.LoadUnit { ns_name: "demo.app", file: "demo.app.js", js: "a1", reqs: ["demo.util"] }
         ],
         [],
         [],
@@ -60,10 +59,30 @@ test "stage6q1 content_type, etag, parse_segments, and load_message" {
         false
     )
     assert ds.mounts[0].step == 1
+    assert ds.mounts[0].units.len() == 2
+    assert ds.mounts[0].units[0].js == "u2" && ds.mounts[0].units[1].js == "a1"
     assert ds.mounts[0].events.len() == 1
     assert ds.mounts[0].events[0].1.contains("\"step\":1")
     assert ds.mounts[0].events[0].1.contains("\"namespace\":\"demo.util\"")
     assert !ds.mounts[0].events[0].1.contains("\"namespace\":\"demo.app\"")
+}
+
+test "watch event history follows the slowest connected runtime" {
+    let ds = light_cljs.dev_server.DevServerState.new("/tmp", "demo.app", [], light_cljs.dev_server.ServerFlags { loopback_only: true, dependents: false, nrepl_enabled: false })
+    ds.mounts[0].runtimes.push(light_cljs.dev_server.ConnectedRuntime { id: 1, agent: "a", pending_events: [] })
+    ds.mounts[0].runtimes.push(light_cljs.dev_server.ConnectedRuntime { id: 2, agent: "b", pending_events: [] })
+    for i in 0..70 {
+        ds.publish_error_on(0, "edit $i")
+    }
+    assert ds.mounts[0].events.len() == light_cljs.dev_server.EVENT_RING_CAP
+    assert ds.mounts[0].diagnostics.len() == 1
+    let cursor = ds.mounts[0].next_seq
+    ds.mounts[0].runtimes[0].cursor = cursor
+    ds.mounts[0].runtimes[1].cursor = cursor - 1
+    ds.reload_page_on(0)
+    assert ds.mounts[0].events.len() == 2
+    assert ds.mounts[0].events[0].1.contains("edit 69")
+    assert ds.mounts[0].events[1].0 == cursor
 }
 
 test "stage6q1 scan_roots and diff_stamps detect changes" {

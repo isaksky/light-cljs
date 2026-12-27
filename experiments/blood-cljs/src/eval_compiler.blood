@@ -2887,6 +2887,14 @@ pub fn InteractiveCompiler.analyze_form_io(
     mut c: InteractiveCompiler
     read: ReadFormResult
 ) -> Result<light_cljs.ir.Program, EvalDiagnostic> needs { light_cljs.build_services.ResourceIo } {
+    c.analyze_form_for_emit_io(read, false)
+}
+
+pub fn InteractiveCompiler.analyze_form_for_emit_io(
+    mut c: InteractiveCompiler
+    read: ReadFormResult
+    defer_units: bool
+) -> Result<light_cljs.ir.Program, EvalDiagnostic> needs { light_cljs.build_services.ResourceIo } {
     let record_macros = c.in_file_load()
     let macros_before: Set<str> = Set.new()
     if record_macros {
@@ -2946,7 +2954,9 @@ pub fn InteractiveCompiler.analyze_form_io(
             }
         }
     }
-    c.state.macro_host.queue_program_defs(ares.program, c.manifest, c.terse)
+    if !defer_units {
+        c.state.macro_host.queue_program_defs(ares.program, c.manifest, c.terse)
+    }
 
     // Update retained program snapshot (globals, metadata exprs, reader_contexts, namespaces).
     let prev_unbound: Vec<bool> = []

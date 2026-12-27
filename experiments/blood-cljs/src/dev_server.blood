@@ -208,6 +208,20 @@ pub fn load_message(
     always: [str]
 ) -> str {
     let out = std.bytes.Bytes.new()
+    load_message_into(mut out, step, flags, units, before_load, after_load, once, always)
+    std.bytes.Bytes.into_str(move out) ?? "{}"
+}
+
+priv fn load_message_into(
+    mut out: std.bytes.Bytes,
+    step: u64,
+    flags: LoadMsgFlags,
+    units: [light_cljs.dev_server_util.LoadUnit],
+    before_load: [light_cljs.dev_build.DevHook],
+    after_load: [light_cljs.dev_build.DevHook],
+    once: [str],
+    always: [str]
+) {
     let r_str = if flags.replay { "true" } else { "false" }
     out.push_str("{\"op\":\"load\",\"step\":$step,\"replay\":$r_str,\"units\":[")
     for i in 0..units.len() {
@@ -233,7 +247,6 @@ pub fn load_message(
     out.push_str(",\"dependents\":")
     out.push_str(if flags.dependents { "true" } else { "false" })
     out.push_byte('}')
-    out.to_str() ?? "{}"
 }
 
 pub fn diagnostic_message(msg: str) -> str {
@@ -248,6 +261,7 @@ pub struct ConnectedRuntime {
     pub id: u64
     pub agent: str
     pub pending_events: Vec<str>
+    pub cursor: u64 = 0
 }
 
 pub linear struct SseWakerEntry {
@@ -698,16 +712,12 @@ pub fn DevServerState.target_runtime_on(st: DevServerState, mid: u64, selected: 
 }
 
 priv fn DevServerState.remove_runtime_on(mut st: DevServerState, mid: u64, rid: u64) {
-    let old = std.mem.replace(mut st.mounts[mid].runtimes, [])
-    let keep: Vec<ConnectedRuntime> = Vec.with_capacity(old.len())
-    for i in 0..old.len() {
-        if old[i].id != rid {
-            let pe: Vec<str> = Vec.with_capacity(old[i].pending_events.len())
-            for j in 0..old[i].pending_events.len() { pe.push(old[i].pending_events[j].clone()) }
-            keep.push(ConnectedRuntime { id: old[i].id, agent: old[i].agent.clone(), pending_events: move pe })
+    for i in 0..st.mounts[mid].runtimes.len() {
+        if st.mounts[mid].runtimes[i].id == rid {
+            let _ = std.Vec.try_remove(mut st.mounts[mid].runtimes, i)
+            break
         }
     }
-    st.mounts[mid].runtimes = move keep
 }
 
 priv fn DevServerState.push_runtime_event_on(mut st: DevServerState, mid: u64, rid: u64, move sse_line: str) -> bool {
@@ -998,14 +1008,18 @@ pub fn DevServerState.session_ns(st: DevServerState, sid: str) -> Option<str> {
 priv fn push_event_on(mut st: DevServerState, mid: u64, move sse_line: str) {
     let seq = st.mounts[mid].next_seq
     st.mounts[mid].next_seq += 1
+    // A new runtime receives a full replay. Only connected runtimes that
+    // haven't copied an event into their outgoing buffer still need it.
+    let oldest = seq
+    for rt in st.mounts[mid].runtimes {
+        if rt.cursor < oldest { oldest = rt.cursor }
+    }
+    while !st.mounts[mid].events.is_empty() && st.mounts[mid].events[0].0 < oldest {
+        let _ = std.Vec.try_remove(mut st.mounts[mid].events, 0)
+    }
     st.mounts[mid].events.push((seq, move sse_line))
     if st.mounts[mid].events.len() > EVENT_RING_CAP {
-        let keep: Vec<(u64, str)> = Vec.with_capacity(EVENT_RING_CAP)
-        let start = st.mounts[mid].events.len() - EVENT_RING_CAP
-        for i in start..st.mounts[mid].events.len() {
-            keep.push((st.mounts[mid].events[i].0, st.mounts[mid].events[i].1.clone()))
-        }
-        st.mounts[mid].events = move keep
+        let _ = std.Vec.try_remove(mut st.mounts[mid].events, 0)
     }
 }
 
@@ -1031,7 +1045,7 @@ pub fn DevServerState.publish_step_on(
     mut st: DevServerState,
     mid: u64,
     move delta: Vec<light_cljs.dev_server_util.LoadUnit>,
-    move units: Vec<light_cljs.dev_server_util.LoadUnit>,
+    move updates: Vec<light_cljs.dev_server_util.LoadUnit>,
     move before_load: Vec<light_cljs.dev_build.DevHook>,
     move after_load: Vec<light_cljs.dev_build.DevHook>,
     move once: Vec<str>,
@@ -1042,13 +1056,26 @@ pub fn DevServerState.publish_step_on(
     st.mounts[mid].diagnostics.clear()
     st.mounts[mid].has_bundle = false
     st.mounts[mid].bundle_bytes.clear()
-    st.mounts[mid].units = move units
+    // The replay includes :dev/once units even when the live delta omits
+    // them. Replace written files in place and append newly loaded namespaces.
+    std.Vec.drain_with(move updates) { move u =>
+        let slot: Option<u64> = for i in 0..st.mounts[mid].units.len() {
+            if st.mounts[mid].units[i].ns_name == u.ns_name { break .Some(i) }
+        } else { .None }
+        match slot {
+            .Some(i) => st.mounts[mid].units[i] = move u
+            .None => st.mounts[mid].units.push(move u)
+        }
+    }
     st.mounts[mid].before_load = move before_load
     st.mounts[mid].after_load = move after_load
     st.mounts[mid].once = move once
     st.mounts[mid].always = move always
     st.mounts[mid].dependents = dependents
-    let msg = load_message(
+    let event = std.bytes.Bytes.new()
+    event.push_str("data: ")
+    load_message_into(
+        mut event,
         st.mounts[mid].step,
         LoadMsgFlags { replay: false, dependents: st.mounts[mid].dependents },
         delta.view_of(),
@@ -1057,7 +1084,8 @@ pub fn DevServerState.publish_step_on(
         st.mounts[mid].once.view_of(),
         st.mounts[mid].always.view_of()
     )
-    push_event_on(mut st, mid, light_cljs.dev_server_util.format_sse(msg))
+    event.push_str("\n\n")
+    push_event_on(mut st, mid, std.bytes.Bytes.into_str(move event) ?? "")
 }
 
 pub fn DevServerState.reload_page_on(mut st: DevServerState, mid: u64) {
@@ -1066,6 +1094,7 @@ pub fn DevServerState.reload_page_on(mut st: DevServerState, mid: u64) {
 
 pub fn DevServerState.publish_error_on(mut st: DevServerState, mid: u64, msg: str) {
     let d = diagnostic_message(msg)
+    st.mounts[mid].diagnostics.clear()
     st.mounts[mid].diagnostics.push(d.clone())
     push_event_on(mut st, mid, light_cljs.dev_server_util.format_sse(d))
 }
@@ -2763,23 +2792,23 @@ priv fn sse_stream_task(
     move notify: std.sync.Shared<std.sync.Mutex<NotifyHub>>
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let fd = std.os.from_raw(fd_raw)
-    let (stopped, first, cursor): (bool, str, u64) = shared.with_mutex { mut st =>
+    let (stopped, buf, cursor): (bool, std.bytes.Bytes, u64) = shared.with_mutex { mut st =>
         if st.stopped {
             st.remove_runtime_on(mount_id, my_rid)
-            (true, "", 0u64)
+            (true, std.bytes.Bytes.new(), 0u64)
         } else {
             let m = st.mounts[mount_id]
             let buf = std.bytes.Bytes.new()
             buf.push_str(light_cljs.dev_server_util.format_sse("{\"op\":\"hello\",\"runtime\":\"$my_rid\"}"))
             if !m.units.is_empty() {
-                buf.push_str(light_cljs.dev_server_util.format_sse(
-                    load_message(m.step, LoadMsgFlags { replay: true, dependents: m.dependents }, m.units.view_of(), m.before_load.view_of(), m.after_load.view_of(), m.once.view_of(), m.always.view_of())
-                ))
+                buf.push_str("data: ")
+                buf.push_str(load_message(m.step, LoadMsgFlags { replay: true, dependents: m.dependents }, m.units.view_of(), m.before_load.view_of(), m.after_load.view_of(), m.once.view_of(), m.always.view_of()))
+                buf.push_str("\n\n")
             }
             for i in 0..m.diagnostics.len() {
                 buf.push_str(light_cljs.dev_server_util.format_sse(m.diagnostics[i]))
             }
-            (false, buf.to_str() ?? "", m.next_seq)
+            (false, move buf, m.next_seq)
         }
     }
     if stopped {
@@ -2791,11 +2820,10 @@ priv fn sse_stream_task(
     }
     let hdr_str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
     let hdr_bs: [u8] = hdr_str
-    let first_bs: [u8] = first
     let ok = true
     std.sys.Net.send(fd, hdr_bs) catch { std.sys.IoError { .. } => ok = false }
     if ok {
-        std.sys.Net.send(fd, first_bs) catch { std.sys.IoError { .. } => ok = false }
+        std.sys.Net.send(fd, buf.view_of()) catch { std.sys.IoError { .. } => ok = false }
     }
     let sse_poller_opt: Option<std.sys.Poller> = if ok {
         match try std.sys.Poll.open() {
@@ -2828,11 +2856,11 @@ priv fn sse_stream_task(
     let probe = std.bytes.Bytes.with_capacity(64)
     let idle_ticks: u64 = 0
     while ok {
-        let (is_stop, outgoing, next_cur) = shared.with_mutex { mut st =>
+        buf.clear()
+        let (is_stop, next_cur) = shared.with_mutex { mut st =>
             if st.stopped {
-                (true, "", cursor)
+                (true, cursor)
             } else {
-                let buf = std.bytes.Bytes.new()
                 let nc = cursor
                 let evs = st.mounts[mount_id].events.view_of()
                 for i in 0..evs.len() {
@@ -2843,6 +2871,7 @@ priv fn sse_stream_task(
                 }
                 for ri in 0..st.mounts[mount_id].runtimes.len() {
                     if st.mounts[mount_id].runtimes[ri].id == my_rid {
+                        st.mounts[mount_id].runtimes[ri].cursor = nc
                         let pe = std.mem.replace(mut st.mounts[mount_id].runtimes[ri].pending_events, [])
                         for pi in 0..pe.len() {
                             buf.push_str(pe[pi])
@@ -2850,15 +2879,14 @@ priv fn sse_stream_task(
                         break
                     }
                 }
-                (false, buf.to_str() ?? "", nc)
+                (false, nc)
             }
         }
         if is_stop { break }
         cursor = next_cur
-        if !outgoing.is_empty() {
+        if buf.len() > 0 {
             idle_ticks = 0
-            let bs: [u8] = outgoing
-            std.sys.Net.send(fd, bs) catch { std.sys.IoError { .. } => ok = false }
+            std.sys.Net.send(fd, buf.view_of()) catch { std.sys.IoError { .. } => ok = false }
             continue
         }
         let peer_closed = false

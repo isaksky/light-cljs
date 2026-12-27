@@ -14,6 +14,7 @@ pub enum MacroDeltaOp {
     SetResource { path: str, content: str }
     SetProgKind { key: str, kind: str }
     SetAssertions { enabled: bool }
+    SetGensymScope { scope_id: u64, sub: u64 }
     EvalUnit { unit_js: str, gsp: Vec<u8> }
     RegisterMacro { key: str, unit_js: str, gsp: Vec<u8> }
     DefineLazy { ns: str, names: Vec<str>, triggers: Vec<str>, unit_js: str, once: bool }
@@ -41,6 +42,7 @@ priv fn clone_delta_op(op: MacroDeltaOp) -> MacroDeltaOp {
         .SetResource { path, content } => .SetResource { path: path.clone(), content: content.clone() }
         .SetProgKind { key, kind } => .SetProgKind { key: key.clone(), kind: kind.clone() }
         .SetAssertions { enabled } => .SetAssertions { enabled }
+        .SetGensymScope { scope_id, sub } => .SetGensymScope { scope_id, sub }
         .EvalUnit { unit_js, gsp } => .EvalUnit { unit_js: unit_js.clone(), gsp: clone_u8_vec(gsp) }
         .RegisterMacro { key, unit_js, gsp } => .RegisterMacro { key: key.clone(), unit_js: unit_js.clone(), gsp: clone_u8_vec(gsp) }
         .DefineLazy { ns, names, triggers, unit_js, once } => .DefineLazy {
@@ -171,6 +173,10 @@ pub struct MacroHost {
     pending_lazy_slot: Map<str, u64>
     pending_se_dedup: Set<str>
     queued_unit_hashes: Map<str, u64>
+    // Watch keeps at most the current file's definitions for namespaces
+    // outside the macro dependency graph. A later macro can still use them.
+    watch_units: Map<str, Vec<MacroDeltaOp>>
+    pub watching: bool = false
     last_gc_objs: u64
     last_gc_units: u64
     delta_log: Vec<MacroDeltaOp>
@@ -384,6 +390,7 @@ pub fn MacroHost.new() -> MacroHost {
         pending_lazy_slot: Map.new()
         pending_se_dedup: Set.new()
         queued_unit_hashes: Map.new()
+        watch_units: Map.new()
         last_gc_objs: 0
         last_gc_units: 0
         delta_log: []
@@ -2614,6 +2621,53 @@ pub fn MacroHost.queue_program_defs(
     manifest: light_cljs.runtime_manifest.RuntimeManifest
     tr: light_cljs.terse.TerseRuntime
 ) {
+    mh.queue_units(prog, manifest, tr, "")
+}
+
+pub fn MacroHost.take_watch_units(mut mh: MacroHost, ns: str) -> Vec<MacroDeltaOp> {
+    mh.watch_units.remove(ns) ?? []
+}
+
+pub fn MacroHost.restore_watch_units(mut mh: MacroHost, ns: str, move units: Vec<MacroDeltaOp>) {
+    mh.watch_units.insert(ns.clone(), move units)
+}
+
+priv fn MacroHost.park_watch_unit(mut mh: MacroHost, ns: str, move op: MacroDeltaOp) {
+    let units = mh.take_watch_units(ns)
+    units.push(move op)
+    mh.restore_watch_units(ns, move units)
+}
+
+priv fn MacroHost.activate_watch_units(mut mh: MacroHost, prog: light_cljs.ir.Program) {
+    if !mh.watching || mh.watch_units.is_empty() { return }
+    mh.recompute_macro_dep_ns_mode(prog, true)
+    let active: Vec<str> = []
+    for ns in mh.watch_units.keys_view() {
+        if mh.uses_classify || ns.is_empty() || mh.macro_dep_ns.contains(ns) {
+            active.push(ns.clone())
+        }
+    }
+    for ns in active {
+        let units = mh.take_watch_units(ns)
+        std.Vec.drain_with(move units) { move op =>
+            mh.push_pending_delta_op(move op, false)
+        }
+    }
+}
+
+// A watch unit has no embedded namespace registrations. Reuse its mapped
+// emission for the same root, splitting multi-expression do forms as before.
+pub fn MacroHost.queue_units(
+    mut mh: MacroHost
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    mapped: str
+) {
+    let watch = mh.watching && (!mapped.is_empty() || !prog.namespace_entries.is_empty())
+    let mapped_root = if !mapped.is_empty() && prog.root.index < prog.exprs.len() {
+        light_cljs.ir.unwrap_do(prog, prog.root).index
+    } else { std.u64.MAX }
     mh.ensure_proto_key_map(prog)
     let work: Vec<(str, u64)> = []
     let ne_keys = prog.namespace_entries.keys_view()
@@ -2651,9 +2705,19 @@ pub fn MacroHost.queue_program_defs(
         if is_expr_undrained(prog, cur_ei, mh.deferred_placeholders) { continue }
         let info = collect_top_level_form_info(prog, cur_ei, cur_ns, mh.proto_key_map_cache, mh.side_effect_exprs)
         if !info.names.is_empty() {
-            let unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: cur_ei })
+            let unit = if cur_ei == mapped_root { mapped.clone() } else {
+                light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: cur_ei })
+            }
             mh.note_unit_ns_reg(unit)
-            if !mh.record_deltas {
+            if watch {
+                mh.park_watch_unit(info.ns, .DefineLazy {
+                    ns: info.ns.clone()
+                    names: move info.names
+                    triggers: move info.trigger_keys
+                    unit_js: move unit
+                    once: info.once
+                })
+            } else if !mh.record_deltas {
                 let lk = if info.names.len() == 1 { info.names[0].clone() } else { dedup_key_strs("lz", info.names.view_of(), "") }
                 let lh = hash_lazy_unit(info.ns, info.names.view_of(), info.trigger_keys.view_of(), unit, info.once)
                 if mh.queued_unit_hashes.lookup(lk) != .Some(lh) {
@@ -2676,10 +2740,22 @@ pub fn MacroHost.queue_program_defs(
                 }, false))
             }
         } else if info.has_side_effect {
-            let raw_unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: cur_ei })
-            let unit = guard_unit_js_globals(raw_unit, info.required_js_globals.view_of())
+            let unit = if cur_ei == mapped_root {
+                guard_unit_js_globals(mapped, info.required_js_globals.view_of())
+            } else {
+                let raw_unit = light_cljs.emitter.emit_interactive_expr(prog, manifest, tr, light_cljs.ir.ExprId { index: cur_ei })
+                guard_unit_js_globals(raw_unit, info.required_js_globals.view_of())
+            }
             mh.note_unit_ns_reg(unit)
-            if !info.trigger_keys.is_empty() {
+            if watch {
+                if info.trigger_keys.is_empty() {
+                    mh.park_watch_unit(info.ns, .AddNsSideEffect { ns: info.ns.clone(), unit_js: move unit })
+                } else {
+                    mh.park_watch_unit(info.ns, .AddTrigger {
+                        ns: info.ns.clone(), triggers: move info.trigger_keys, unit_js: move unit
+                    })
+                }
+            } else if !info.trigger_keys.is_empty() {
                 if !mh.record_deltas {
                     let tk = dedup_key_strs("tr", info.trigger_keys.view_of(), unit)
                     let th = hash_lazy_unit("", [], info.trigger_keys.view_of(), unit, false)
@@ -2748,6 +2824,15 @@ priv fn MacroHost.flush_pending_units_io(mut mh: MacroHost) -> Result<(), str> n
                         batch.push(unit_js.clone())
                     }
                 }
+                .SetGensymScope { scope_id, sub } => {
+                    // Keep the shim and helper evaluation order, but avoid
+                    // appending a permanent script to SessionVm for every form.
+                    flush_eval_batch_io(mut mh, mut batch)?
+                    let global = mh.vm.heap.global_id.to_u64()
+                    let scope_value = mh.vm.heap.intern_str("${scope_id}_${sub}_")
+                    mh.vm.heap.set_prop_own_flags(global, "__lightGsScope", scope_value, true)
+                    mh.vm.heap.set_prop_own_flags(global, "__lightGsCount", bbp.vm.value.number(0.0), true)
+                }
                 .SetAssertions { enabled } => {
                     flush_eval_batch_io(mut mh, mut batch)?
                     mh.assertions_enabled = enabled
@@ -2787,6 +2872,20 @@ priv fn MacroHost.flush_pending_units(mut mh: MacroHost) -> Result<(), str> {
     provide { light_cljs.build_services.ResourceIo.Absent } {
         mh.flush_pending_units_io()
     }
+}
+
+pub fn MacroHost.prepare_watch(mut mh: MacroHost, prog: light_cljs.ir.Program, dir: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    if mh.macros.is_empty() { return .Ok(()) }
+    if dir is .Some(d) {
+        mh.base_bbps_cache = MacroHost.load_or_build_base_bbps_in(d)
+    }
+    mh.ensure_booted()?
+    mh.base_bbps_cache = .None
+    mh.activate_watch_units(prog)
+    mh.flush_pending_units()?
+    mh.flush_pending_macros()?
+    mh.collect_garbage()
+    .Ok(())
 }
 
 pub fn MacroHost.uses_classify(mh: MacroHost) -> bool {
@@ -6902,6 +7001,7 @@ priv fn MacroHost.sync_definitions_impl_io(
     eval_now: bool
 ) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
     if eval_now {
+        mh.activate_watch_units(prog)
         mh.flush_pending_units_io()?
     } else {
         mh.ensure_emit_assets()
@@ -7392,6 +7492,14 @@ pub fn MacroHost.apply_delta_slice_io(mut mh: MacroHost, ops: [MacroDeltaOp]) ->
             .SetProgKind { key, kind } => {
                 let code: u8 = if kind == "fn-var" { 2 } else { 1 }
                 mh.prog_kinds_map.insert(key.clone(), code)
+            }
+            .SetGensymScope { scope_id, sub } => {
+                let n = mh.pending_delta_ops.len()
+                if n > 0 && mh.pending_delta_ops[n - 1].0 is .SetGensymScope { .. } {
+                    mh.pending_delta_ops[n - 1] = (.SetGensymScope { scope_id, sub }, true)
+                } else {
+                    mh.pending_delta_ops.push((.SetGensymScope { scope_id, sub }, true))
+                }
             }
             .SetAssertions { enabled } => {
                 mh.assertions_enabled = enabled
@@ -8633,4 +8741,23 @@ pub fn stage9_jit_smoke_test() -> bool needs { bbp.host.sys.BbpHostSys, std.Unsa
     let did_mmap = mh.jit_mmap_allocated()
     mh.destroy_jit()
     match_ok && did_mmap && !mh.jit_mmap_allocated()
+}
+
+test "scoped gensym resets never append per-form VM bytecode" {
+    let mh = MacroHost.new()
+    assert mh.ensure_booted().is_ok()
+    let n = mh.vm.code.ins.len()
+    for i in 0..100 {
+        provide { light_cljs.build_services.ResourceIo.Absent } {
+            light_cljs.analyzer.set_macro_gensym_scope_io(mut mh, i, 2)
+        }
+        assert mh.flush_pending_units().is_ok()
+    }
+    mh.collect_garbage()
+    assert mh.vm.code.ins.len() == n
+    let .Some(scope_v) = get_own_data_prop(mh.vm.heap, mh.vm.heap.global_id.to_u64(), "__lightGsScope") else {
+        assert false
+        return
+    }
+    assert mh.vm.heap.str_as_utf8(scope_v) == "99_2_"
 }

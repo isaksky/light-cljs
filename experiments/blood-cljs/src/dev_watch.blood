@@ -296,7 +296,7 @@ pub struct StepResult {
     pub recompiled: Vec<str>
     pub delta: Vec<light_cljs.dev_server_util.LoadUnit>
     pub error: Option<str>
-    pub all_units: Vec<light_cljs.dev_server_util.LoadUnit>
+    pub updated_units: Vec<light_cljs.dev_server_util.LoadUnit>
     pub before_load: Vec<light_cljs.dev_build.DevHook>
     pub after_load: Vec<light_cljs.dev_build.DevHook>
     pub once: Vec<str>
@@ -321,6 +321,7 @@ pub struct WatchBuildState {
     pub session: light_cljs.dev_session.DevSession
     pub ns_order: Vec<str>
     path_to_ns: Map<str, str>
+    sources: Map<str, str>
     units: Map<str, light_cljs.dev_server_util.LoadUnit>
     pub before_load: Vec<light_cljs.dev_build.DevHook>
     pub after_load: Vec<light_cljs.dev_build.DevHook>
@@ -580,9 +581,10 @@ priv fn WatchBuildState.reload_set(w: WatchBuildState, session: light_cljs.dev_s
     set
 }
 
-priv fn WatchBuildState.all_units_ordered(w: WatchBuildState) -> Vec<light_cljs.dev_server_util.LoadUnit> {
+priv fn WatchBuildState.updated_units_ordered(w: WatchBuildState, written: Vec<str>) -> Vec<light_cljs.dev_server_util.LoadUnit> {
     let out: Vec<light_cljs.dev_server_util.LoadUnit> = []
     for i in 0..w.ns_order.len() {
+        if !written.contains(w.ns_order[i]) { continue }
         if w.units.get_view(w.ns_order[i]) is .Some(u) {
             out.push(clone_load_unit(u))
         }
@@ -612,11 +614,14 @@ pub fn WatchBuildState.init(
     let session = light_cljs.dev_session.DevSession.new(move sopts)
     let _ = light_cljs.dev_repl.declare(mut session)
     session.set_page_key(light_cljs.dev_build.dev_key(opts.mount, init_out.entry))
+    session.compiler.state.macro_host.watching = true
+    session.compiler.state.macro_host.set_memory_limit(opts.macro_limits.memory_limit)
     let install_res = session.install_compiled(compiled.program, compiled.files.view_of())
     if install_res is .Err(e) {
         return .Err("failed to install initial build into watch session: ${e.format()}")
     }
     session.install_macro_units(compiled.macro_units.view_of())
+    session.compiler.state.macro_host.prepare_watch(compiled.program, opts.configuration.bbps_cache_dir)?
     let session_load_ns = std.perf.now_ns() - t_s0
     if opts.stats {
         let st = light_cljs.compile_stats.CompileStats.new()
@@ -637,6 +642,7 @@ pub fn WatchBuildState.init(
         units.insert(u.ns_name.clone(), clone_load_unit(u))
     }
     let path_to_ns: Map<str, str> = Map.new()
+    let sources: Map<str, str> = Map.new()
     let lim = if compiled.files.len() < compiled.program.namespaces.len() {
         compiled.files.len()
     } else {
@@ -646,7 +652,9 @@ pub fn WatchBuildState.init(
         let fp = compiled.files[i].path
         let ns = compiled.program.namespaces[i]
         path_to_ns.insert(fp.clone(), ns.clone())
-        path_to_ns.insert(canonical_or_self(fp), ns.clone())
+        let canon = canonical_or_self(fp)
+        path_to_ns.insert(canon.clone(), ns.clone())
+        sources.insert(move canon, compiled.files[i].source.clone())
     }
     let provider = light_cljs.source_provider.FileSourceProvider.new(clone_strs(canon_roots.view_of()))
     let macro_ns = session.macro_namespaces()
@@ -683,6 +691,7 @@ pub fn WatchBuildState.init(
         session: move session
         ns_order: move ns_order
         path_to_ns: move path_to_ns
+        sources: move sources
         units: move units
         before_load: clone_hooks(init_out.before_load.view_of())
         after_load: clone_hooks(init_out.after_load.view_of())
@@ -717,6 +726,34 @@ priv fn WatchBuildState.step_with_session(
     w.step_with_session_inner(mut session, changed, deleted, true)
 }
 
+priv fn next_token(mut t: light_cljs.tokenizer.Tokenizer, src: str) -> Option<light_cljs.tokenizer.Token> {
+    while t.next(src) is .Some(tok) {
+        if tok.kind != .Comment { return .Some(tok) }
+    }
+    .None
+}
+
+// Compare token boundaries as well as spelling. Whitespace inside a string,
+// regex or character and whitespace joining two symbols remain significant.
+priv fn same_tokens(a: str, b: str) -> bool {
+    if a == b { return true }
+    let left = light_cljs.tokenizer.Tokenizer.new()
+    let right = light_cljs.tokenizer.Tokenizer.new()
+    loop {
+        let .Some(x) = next_token(mut left, a) else { return next_token(mut right, b).is_none() }
+        let .Some(y) = next_token(mut right, b) else { return false }
+        if x.kind != y.kind || x.kind.lex_error().is_some() { return false }
+        if a[x.span.start..x.span.end] != b[y.span.start..y.span.end] { return false }
+    }
+}
+
+priv fn WatchBuildState.unchanged(w: WatchBuildState, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(previous) = w.sources.get_view(path) else { return false }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(current) = text else { return false }
+    same_tokens(previous, current)
+}
+
 priv fn WatchBuildState.step_with_session_inner(
     mut w: WatchBuildState,
     mut session: light_cljs.dev_session.DevSession,
@@ -727,6 +764,7 @@ priv fn WatchBuildState.step_with_session_inner(
     let recompile_deleted: Vec<str> = []
     for i in 0..deleted.len() {
         let dp = deleted[i]
+        let _ = w.sources.remove(canonical_or_self(dp))
         if w.namespace_of(dp) is .Some(ns) {
             match try w.provider.locate_halves(ns) {
                 .Ok(.None) => {
@@ -743,7 +781,7 @@ priv fn WatchBuildState.step_with_session_inner(
             recompiled: []
             delta: []
             error: .None
-            all_units: []
+            updated_units: []
             before_load: []
             after_load: []
             once: []
@@ -752,30 +790,35 @@ priv fn WatchBuildState.step_with_session_inner(
             reload_page: false
         }
     }
+    let skipped_source = false
     let queue = std.mem.take(mut w.pending)
     for i in 0..recompile_deleted.len() { push_unique(mut queue, recompile_deleted[i]) }
     for i in 0..changed.len() {
         let cp = changed[i]
+        let cp_canon = canonical_or_self(cp)
         if w.namespace_of(cp) is .Some(ns) {
-            push_unique(mut queue, ns)
+            if w.unchanged(cp_canon) {
+                skipped_source = true
+            } else {
+                push_unique(mut queue, ns)
+            }
         }
         if w.resource_consumers.get_view(cp) is .Some(readers) {
             for ri in 0..readers.len() { push_unique(mut queue, readers[ri]) }
         }
-        let cp_canon = canonical_or_self(cp)
         if cp_canon != cp {
             if w.resource_consumers.get_view(cp_canon) is .Some(readers) {
                 for ri in 0..readers.len() { push_unique(mut queue, readers[ri]) }
             }
         }
     }
-    if queue.is_empty() {
+    if queue.is_empty() && w.unpushed.is_empty() {
         return StepResult {
-            did_work: false
+            did_work: skipped_source
             recompiled: []
             delta: []
             error: .None
-            all_units: []
+            updated_units: []
             before_load: []
             after_load: []
             once: []
@@ -823,23 +866,22 @@ priv fn WatchBuildState.step_with_session_inner(
         let grouped_ns: Vec<str> = []
         let grouped_units: Vec<Vec<light_cljs.dev_session.Unit>> = []
         for ai in 0..actions.len() {
-            match actions[ai] {
+            match std.mem.replace(mut actions[ai], .Namespace("")) {
                 .Error(err) => {
                     step_err = .Some(err.format())
                     break
                 }
                 .Load(us) => {
-                    for ui in 0..us.len() {
-                        let u = us[ui]
+                    std.Vec.drain_with(move us) { move u =>
                         let found_gi: Option<u64> = .None
                         for gi in 0..grouped_ns.len() {
                             if grouped_ns[gi] == u.ns_name { found_gi = .Some(gi); break }
                         }
                         match found_gi {
-                            .Some(gi) => grouped_units[gi].push(light_cljs.dev_session.Unit.clone_unit(u))
+                            .Some(gi) => grouped_units[gi].push(move u)
                             .None => {
                                 grouped_ns.push(u.ns_name.clone())
-                                grouped_units.push([light_cljs.dev_session.Unit.clone_unit(u)])
+                                grouped_units.push([move u])
                             }
                         }
                     }
@@ -853,7 +895,7 @@ priv fn WatchBuildState.step_with_session_inner(
             for qi in 0..queue.len() { push_unique(mut w.pending, queue[qi]) }
             break
         }
-        w.path_to_ns.insert(src_file_canon, ns_name.clone())
+        w.path_to_ns.insert(src_file_canon.clone(), ns_name.clone())
         let rdeps = extract_resource_deps(ns_obs)
         if rdeps.is_empty() {
             let _ = w.ns_resources.remove(ns_name)
@@ -908,6 +950,10 @@ priv fn WatchBuildState.step_with_session_inner(
             for qi in 0..queue.len() { push_unique(mut w.pending, queue[qi]) }
             break
         }
+        w.sources.insert(move src_file_canon, move src.source)
+        if src.compile_half is .Some(half) {
+            w.sources.insert(canonical_or_self(half.file), half.source.clone())
+        }
         let had_macros = w.macro_namespaces.contains(ns_name)
         let now_macros = session.declares_macros(ns_name)
         if had_macros || now_macros {
@@ -929,6 +975,7 @@ priv fn WatchBuildState.step_with_session_inner(
         }
         w.macro_namespaces = session.macro_namespaces()
     }
+    session.collect_garbage_if_dirty()
     w.refresh_flags(session)
     w.watch_resources()
     let reload_page = false
@@ -1006,7 +1053,7 @@ priv fn WatchBuildState.step_with_session_inner(
             recompiled: move recompiled
             delta: []
             error: move failed_msg
-            all_units: []
+            updated_units: []
             before_load: []
             after_load: []
             once: clone_strs(w.once.view_of())
@@ -1039,14 +1086,13 @@ priv fn WatchBuildState.step_with_session_inner(
     } else {
         light_cljs.dev_nrepl.NreplIndex.empty()
     }
-    let all_u = if include_server_state { w.all_units_ordered() } else { [] }
-    session.collect_garbage_if_dirty()
+    let updates = if include_server_state { w.updated_units_ordered(written) } else { [] }
     StepResult {
         did_work: true
         recompiled: move recompiled
         delta: move delta
         error: .None
-        all_units: move all_u
+        updated_units: move updates
         before_load: clone_hooks(w.before_load.view_of())
         after_load: clone_hooks(w.after_load.view_of())
         once: clone_strs(w.once.view_of())
@@ -1320,6 +1366,7 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                             watch_states[bi].step_with_session(mut ss[bi], changed.view_of(), deleted.view_of())
                         }
                         if res.did_work {
+                            let _ = std.mem.trim_heap()
                             let ms = (std.sys.Clock.now() - t1) / 1000000
                             let names = if res.recompiled.is_empty() {
                                 "nothing"
@@ -1328,11 +1375,15 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                             }
                             match res.error {
                                 .None => {
+                                    if res.recompiled.is_empty() && res.updated_units.is_empty() && !res.reload_page {
+                                        std.sys.Stdio.eprintln("${lead}recompiled nothing in $ms ms")
+                                        continue
+                                    }
                                     if res.reload_page {
                                         res.delta.clear()
                                     }
                                     shared.with_mutex { mut s =>
-                                        s.publish_step_on(bi, move res.delta, move res.all_units, move res.before_load, move res.after_load, move res.once, move res.always, opt_b.reload_dependents)
+                                        s.publish_step_on(bi, move res.delta, move res.updated_units, move res.before_load, move res.after_load, move res.once, move res.always, opt_b.reload_dependents)
                                         s.set_index_on(bi, move res.index)
                                         if res.reload_page {
                                             s.reload_page_on(bi)
@@ -1408,6 +1459,7 @@ pub fn run_watch_many(opts_list: Vec<light_cljs.dev_watch_cli.WatchOptions>) -> 
                 let t1 = std.sys.Clock.now()
                 let res = watch_states[bi].step_local(changed.view_of(), deleted.view_of())
                 if res.did_work {
+                    let _ = std.mem.trim_heap()
                     let ms = (std.sys.Clock.now() - t1) / 1000000
                     let names = if res.recompiled.is_empty() {
                         "nothing"

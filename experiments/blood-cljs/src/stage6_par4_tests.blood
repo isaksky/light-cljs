@@ -135,6 +135,18 @@ priv fn run_macros_and_corrupt() -> Result<(), str> needs { std.sys.Env, std.sys
     assert(js4_w == js1_c)
     assert(cnt4_w.hits == 15)
 
+    // A cached prefix followed by consecutive macro consumers with stale
+    // candidate artifacts must publish the new suffix and reuse it intact.
+    let edited = make_cached_project(12, -1, 0, true)
+    for i in 2..14 { edited[i].1.push("\n(def extra-$i $i)\n") }
+    let (serial, _) = compile_cached(edited.view_of(), c1, 1, [])
+    let (parallel, mixed) = compile_cached(edited.view_of(), c4, 4, [])
+    assert parallel == serial
+    assert mixed.hits == 2 && mixed.published == 13
+    let (again, warm) = compile_cached(edited.view_of(), c4, 4, [])
+    assert again == parallel && warm.hits == 15
+    assert warm.misses.is_empty()
+
     // Corrupt cached objects in c4/objects and verify jobs=4 recovers cleanly.
     let obj_dir = std.path.join(c4, "objects")
     let has_obj = std.sys.Fs.exists(obj_dir) catch { std.sys.IoError { .. } => false }

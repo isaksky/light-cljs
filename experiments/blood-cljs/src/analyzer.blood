@@ -1403,11 +1403,7 @@ pub fn set_macro_gensym_scope_io(
     scope_id: u64
     sub: u64
 ) needs { light_cljs.build_services.ResourceIo } {
-    let js = "(r) => { const g = globalThis; g.__lightGsScope = \"${scope_id}_${sub}_\"; g.__lightGsCount = 0; return null; }"
-    let op = light_cljs.macro_host.MacroDeltaOp.EvalUnit {
-        unit_js: move js
-        gsp: []
-    }
+    let op = light_cljs.macro_host.MacroDeltaOp.SetGensymScope { scope_id, sub }
     let _ = mh.apply_delta_slice_io([move op])
 }
 
@@ -4170,6 +4166,7 @@ pub fn analyze_namespaces(
 
 pub struct InteractiveState {
     pub globals: Vec<light_cljs.ir.GlobalBinding>
+    pub spare_globals: Vec<light_cljs.ir.GlobalBinding>
     pub namespaces: Vec<str>
     pub globals_store: light_cljs.name_index.NameIndexStore
     pub globals_index: light_cljs.name_index.NameIndex
@@ -4184,6 +4181,7 @@ pub struct InteractiveState {
 pub fn InteractiveState.new() -> InteractiveState {
     InteractiveState {
         globals: []
+        spare_globals: []
         namespaces: []
         globals_store: light_cljs.name_index.NameIndexStore.new()
         globals_index: light_cljs.name_index.NameIndex.new()
@@ -4445,9 +4443,22 @@ pub fn analyze_interactive_step_io(
     a.program.root = root
     an_collect_expression_warnings(mut a)
     locate_single_source_warnings(.Some(name.clone()), source, mut a.warnings, 0)
-    let new_globals: Vec<light_cljs.ir.GlobalBinding> = Vec.with_capacity(a.program.globals.len())
+    // Watch returns the previous form's table after emission. Reuse its
+    // storage and names while refreshing all mutable binding information.
+    let new_globals = std.mem.take(mut state.spare_globals)
+    if new_globals.len() > a.program.globals.len() { new_globals.clear() }
+    new_globals.reserve(a.program.globals.len() - new_globals.len())
     for i in 0..a.program.globals.len() {
-        new_globals.push(clone_global_binding_nometa(a.program.globals[i]))
+        let g = a.program.globals[i]
+        if i >= new_globals.len() {
+            new_globals.push(clone_global_binding_nometa(g))
+        } else if new_globals[i].name != g.name || new_globals[i].ns != g.ns {
+            new_globals[i] = clone_global_binding_nometa(g)
+        } else {
+            restore_global_flags(mut new_globals[i], pack_global_flags(g))
+            new_globals[i].span = g.span
+            new_globals[i].source_index = g.source_index
+        }
     }
     let new_ns: Vec<str> = Vec.with_capacity(a.program.namespaces.len())
     for i in 0..a.program.namespaces.len() {

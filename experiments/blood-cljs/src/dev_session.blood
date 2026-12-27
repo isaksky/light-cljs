@@ -205,6 +205,7 @@ pub struct DevSession {
     provisional_vars: Set<str>
     pending_defined: Vec<(str, str)>
     pending_macros: Vec<(str, str)>
+    mapped_files: Set<str>
 }
 
 priv fn clone_str_set(s: Set<str>) -> Set<str> {
@@ -237,9 +238,7 @@ priv fn push_action_merging_load(mut actions: Vec<Action>, move act: Action) {
                 if actions[last_i] is .Load(_) {
                     let prev = std.mem.replace(mut actions[last_i], .Namespace(""))
                     if prev is .Load(existing) {
-                        for i in 0..more.len() {
-                            existing.push(Unit.clone_unit(more[i]))
-                        }
+                        std.Vec.drain_with(move more) { move unit => existing.push(move unit) }
                         actions[last_i] = .Load(move existing)
                         return
                     }
@@ -485,6 +484,7 @@ pub fn DevSession.new(move opts: DevSessionOptions) -> DevSession {
         provisional_vars: Set.new()
         pending_defined: []
         pending_macros: []
+        mapped_files: Set.new()
     }
 }
 
@@ -1009,10 +1009,10 @@ priv fn DevSession.analyze_one_with_io(
     read: light_cljs.eval_compiler.ReadFormResult
 ) -> Result<(Unit, light_cljs.ir.Program, Vec<ChangedReg>, Vec<(str, str)>, Vec<(str, str)>), light_cljs.eval_compiler.EvalDiagnostic> needs { light_cljs.build_services.ResourceIo } {
     let f_name = read.file_name.clone()
-    let f_text = read.source_text.clone()
+    let watch = !s.registering && s.compiler.state.macro_host.watching
     let sp_start = read.span_start
     let sp_end = read.span_end
-    let prog = s.compiler.analyze_form_io(read)?
+    let prog = s.compiler.analyze_form_for_emit_io(read, watch)?
     let defined = s.compiler.take_last_defined()
     let defined_macros = s.compiler.take_last_defined_macros()
     if !s.compiler.in_file_load() && !defined.is_empty() {
@@ -1040,7 +1040,23 @@ priv fn DevSession.analyze_one_with_io(
         s.compiler.terse
     )
     prog.namespaces = move saved_ns
-
+    if watch {
+        s.compiler.state.macro_host.queue_units(prog, s.compiler.manifest, s.compiler.terse, raw_js)
+        // The watch writer merges mappings and serializes once per namespace.
+        let unit = Unit {
+            ns_name: move ns_name
+            js: move raw_js
+            source_map: .None
+            file: move f_name
+            source_text: if s.mapped_files.insert(read.file_name.clone()) { read.source_text.clone() } else { "" }
+            span_start: sp_start
+            span_end: sp_end
+            has_mapping: true
+            mapping: move mapping
+        }
+        return .Ok((move unit, move prog, move regs, move defined, move defined_macros))
+    }
+    let f_text = read.source_text.clone()
     let url = light_cljs.dev_build.unit_file(ns_name)
     let js_out = std.bytes.Bytes.new()
     js_out.push_str(raw_js)
@@ -1286,11 +1302,9 @@ priv fn DevSession.run_form_into(
         s.lazy_loads = []
         s.lazy_checks = []
     }
-    let f_name = read.file_name.clone()
-    let f_text = read.source_text.clone()
     let res = s.compile_form_into(read, mode, mut actions)
     if res.is_err() {
-        s.flush_warnings(f_name, f_text, mut actions)
+        s.flush_warnings(read.file_name, read.source_text, mut actions)
     }
     res
 }
@@ -1305,8 +1319,8 @@ priv fn DevSession.compile_form_into(
     if top_level_ns && s.has_provisional {
         s.commit_provisional()
     }
-    let f_name = read.file_name.clone()
-    let f_text = read.source_text.clone()
+    let f_name = read.file_name
+    let f_text = read.source_text
     let sp0 = read.span_start
     let sp1 = read.span_end
     let loaded_snap = clone_str_set(s.loaded)
@@ -1345,6 +1359,9 @@ priv fn DevSession.compile_form_into(
         s.load_requests([move req], f_name, f_text, sp0, sp1, false, mut actions)?
     }
     s.record_lazy(prog, f_name, sp0, sp1)
+    if !s.registering && s.compiler.state.macro_host.watching {
+        s.compiler.state.spare_globals = move prog.globals
+    }
     s.drain_lazy(mut actions)?
     for i in 0..regs.len() {
         s.registered.insert(regs[i].ns_name.clone(), Registration.clone_reg(regs[i].reg))
@@ -1439,6 +1456,8 @@ priv fn DevSession.load_requests(
         } else {
             .None
         }
+        let watch = !s.registering && s.compiler.state.macro_host.watching
+        let saved_units = if watch { s.compiler.state.macro_host.take_watch_units(name) } else { [] }
         s.loading.push(name.clone())
         s.compiler.begin_file_load(name)
         let buffered_actions: Vec<Action> = []
@@ -1458,6 +1477,7 @@ priv fn DevSession.load_requests(
         let defined = s.compiler.end_file_load()
         let _ = std.Vec.try_remove(mut s.loading, s.loading.len() - 1)
         if load_res.is_err() {
+            if watch { s.compiler.state.macro_host.restore_watch_units(name, move saved_units) }
             if saved_opt is .Some(sv) {
                 for bi in 0..buffered_actions.len() {
                     if buffered_actions[bi] is .Warnings(ws) {
@@ -1566,6 +1586,8 @@ pub fn DevSession.load_namespace_file(
     let saved_vars = s.compiler.take_namespace_vars(ns_name, prev_file_vars)
     s.compiler.begin_file_load(ns_name)
     let prev_reg = s.registering
+    s.mapped_files.clear()
+    let saved_units = s.compiler.state.macro_host.take_watch_units(ns_name)
     s.registering = false
     let res = if src.compile_half.is_some() {
         s.run_two_file_into(ns_name, src, mut actions)
@@ -1575,6 +1597,9 @@ pub fn DevSession.load_namespace_file(
     s.registering = prev_reg
     let defined = s.compiler.end_file_load()
     if res is .Err(e) {
+        if s.compiler.state.macro_host.watching {
+            s.compiler.state.macro_host.restore_watch_units(ns_name, move saved_units)
+        }
         s.compiler.restore_namespace_vars(ns_name, move saved_vars, defined, Set.new())
         actions.push(.Error(move e))
     } else {

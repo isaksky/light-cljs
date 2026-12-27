@@ -4215,6 +4215,7 @@ priv fn clone_delta_op_local(op: light_cljs.macro_host.MacroDeltaOp) -> light_cl
         .SetResource { path, content } => .SetResource { path: path.clone(), content: content.clone() }
         .SetProgKind { key, kind } => .SetProgKind { key: key.clone(), kind: kind.clone() }
         .SetAssertions { enabled } => .SetAssertions { enabled }
+        .SetGensymScope { scope_id, sub } => .SetGensymScope { scope_id, sub }
         .RegisterMacro { key, unit_js, gsp } => {
             let gb: Vec<u8> = Vec.with_capacity(gsp.len())
             for i in 0..gsp.len() { gb.push(gsp[i]) }
@@ -6805,26 +6806,11 @@ priv fn compute_window_src_digests_parallel(
     (move digs, move rdigs, move hints)
 }
 
-priv fn build_lookup_window(
-    ordered: [NamespaceSource]
-    cur_idx: u64
-) -> Vec<light_cljs.compile_cache.LookupWindowItem> {
-    let max_n = light_cljs.compile_cache.LOOKUP_WINDOW_MAX_NS
-    let end = if cur_idx + max_n < ordered.len() { cur_idx + max_n } else { ordered.len() }
-    let out: Vec<light_cljs.compile_cache.LookupWindowItem> = Vec.with_capacity(end - cur_idx)
-    for i in cur_idx..end {
-        let f = ordered[i]
-        let cht: Option<str> = match f.compile_half {
-            .Some(ch) => .Some(ch.source.clone())
-            .None => .None
-        }
-        out.push(light_cljs.compile_cache.LookupWindowItem {
-            text: f.source.clone()
-            compile_half_text: cht
-            has_macros_hint: file_has_defmacro(f)
-        })
+priv fn compile_half_text(f: NamespaceSource) -> Option<str> {
+    match f.compile_half {
+        .Some(ch) => .Some(ch.source.clone())
+        .None => .None
     }
-    move out
 }
 
 priv fn finish_cached_program(
@@ -7132,6 +7118,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
     let loop_err: Option<NamespaceCompileError> = .None
     let first_miss_idx: u64 = ld.ordered.len()
     let phase1_tail_plain = false
+    let probe_single = false
     let has_blockers = !cache.blockers_view().is_empty()
     let blocked = light_cljs.cache_policy.BlockerReach.new(cache.blockers_view())
     let blocked_names: Set<str> = Set.new()
@@ -7143,9 +7130,14 @@ priv fn analyze_entry_with_backend_cached_parallel(
         let kept_prefix = false
         let kept_base: u64 = 0
         let batch_hits: Vec<light_cljs.compile_cache.BatchShellHit> = []
-        if cfg.slots.count > 1 && cache.is_direct_shell_ready() {
+        let probed: u64 = 0
+        if probe_single {
+            // The previous window already stopped at this namespace.
+            probe_single = false
+        } else if cfg.slots.count > 1 && cache.is_direct_shell_ready() {
             let (specs, ranges, active_win) = cache.collect_batch_shell_specs(loader_rec, index, ld.ordered.len() - index)
             if active_win >= 2 {
+                probed = active_win
                 let store_dir = cache.store.dir.clone()
                 let limits_copy = cache.limits
                 let src_digs: Vec<light_cljs.sha256.Digest> = []
@@ -7177,6 +7169,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                 0
             }
             if peek_len >= 2 {
+                probed = peek_len
                 let (src_digs, _, hm_hints) = compute_window_src_digests_parallel(ld.ordered.view_of(), loader_rec, index, peek_len, cache.entry, cfg.slots, 12)
                 batch_hits = cache.lookup_batch_shells_with_digests(loader_rec, index, src_digs.view_of(), hm_hints.view_of(), res_backend)
             }
@@ -7291,6 +7284,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
             if visit_installed_lazy_targets(mut ld, first_lazy_b, cfg.options, mut na, mut sites_synced, mut parsed_trees)? {
                 sync_loader_rec(mut loader_rec, ld.ordered.view_of())
             }
+            probe_single = admitted < probed
             index += admitted
             if refused_opt is .Some((_, reason)) {
                 cache.note_batch_refused(reason)
@@ -7304,7 +7298,6 @@ priv fn analyze_entry_with_backend_cached_parallel(
             cache.finalize_kept_batch_hits(kept_base, 0, [], [])
         }
         na.ensure_name_index_synced_with_install_index(mut install_idx)
-        let win = build_lookup_window(ld.ordered.view_of(), index)
         let f_view = ld.ordered[index]
         let has_macros = file_has_defmacro(f_view)
         let ch_install: Option<(str, str)> = match f_view.compile_half {
@@ -7312,11 +7305,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
             .None => .None
         }
         let is_entry = is_single_eval && index == eager_end
-        let pref_hit = cache.take_prefetched_hit(loader_rec, index)
-        let lout: light_cljs.compile_cache.LookupOutcome = match move pref_hit {
-            .Some(art) => .Hit(move art)
-            .None => cache.lookup_batched_with_backend(loader_rec, win.view_of(), index, res_backend)
-        }
+        let lout = cache.lookup_namespace_with_backend(loader_rec, f_view.source, compile_half_text(f_view), res_backend)
         if move lout is .Hit(art) {
             let isrc = light_cljs.artifact_install.InstallSource {
                 ns_name: f_view.name.clone()
@@ -7372,6 +7361,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
     }
 
     // Phase 2: Mixed/Cold parallel analysis + deferred unit pool + batched parallel cache encode/decode.
+    let previous_hit = false
     na.ensure_name_index_synced_with_install_index(mut install_idx)
     let raw_workers = cfg.slots.workers()
     let worker_n: u64 = if raw_workers > MAX_ANALYSIS_WORKERS { MAX_ANALYSIS_WORKERS } else { raw_workers }
@@ -7394,7 +7384,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
             }
         }
     }
-    if rem_uncached <= 1 && index >= 2 {
+    // A candidate is not a hit. A changed declaration can invalidate the
+    // entire remaining macro-dependent suffix, even with a full cache.
+    if rem_uncached <= 1 && index >= 2 && (!build_has_macros || ld.ordered.len() - index <= 4) {
         worker_n = 0
         max_eng = 0
     }
@@ -7417,7 +7409,8 @@ priv fn analyze_entry_with_backend_cached_parallel(
         }
     }
     if worker_n == 0 {
-        if rem_needs_macros {
+        if rem_needs_macros || (na.has_macros() && !phase1_tail_plain) {
+            maybe_preload_macro_bbps(mut na, ld.ordered.view_of(), build_cfg, cache_bbps_dir)
             na.flush_deferred_macro_hydration()
         }
         provide { light_cljs.source_provider.BackendResourceIo(res_backend) } {
@@ -7788,7 +7781,8 @@ priv fn analyze_entry_with_backend_cached_parallel(
 
                 // For indices after first_miss_idx, probe cache if candidates exist.
                 if !is_blocked && index > first_miss_idx && cache.has_candidates(cur_name) {
-                    // Soundness barrier: flush pending captures, drains, and publishes before lookup.
+                    // Drain to settle the prefix keys. Encoding and writing artifacts
+                    // can stay batched because lookup reads the original snapshot.
                     while pending_caps_head < pending_caps.len() {
                         let pidx = na.pending_head()
                         if worker_n > 0 && (pidx >= deferred_submitted_up_to || !deferred_eng_pending.is_empty()) {
@@ -7812,10 +7806,10 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         }
                     }
                     if loop_err.is_some() { break }
-                    cache.flush_publishes()
-
-                    let peek_len = if cfg.slots.count > 1 {
-                        cache.peek_batch_window_len(loader_rec, index, ld.ordered.len() - index)
+                    // After a miss, probe one namespace before reading another
+                    // window. Otherwise an invalid suffix is decoded quadratically.
+                    let peek_len = if previous_hit {
+                        cache.peek_batch_window_len(loader_rec, index, cfg.slots.count * 4)
                     } else {
                         0
                     }
@@ -7894,6 +7888,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                 }
                             }
                             known_macros_init = false
+                            previous_hit = false
                             index += admitted
                             if refused_opt is .Some((_, reason)) {
                                 cache.note_batch_refused(reason)
@@ -7905,17 +7900,12 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         }
                     }
 
-                    let win = build_lookup_window(ld.ordered.view_of(), index)
-
+                    previous_hit = false
                     let ch_install: Option<(str, str)> = match ld.ordered[index].compile_half {
                         .Some(ch) => .Some((ch.path.clone(), ch.source.clone()))
                         .None => .None
                     }
-                    let pref_hit = cache.take_prefetched_hit(loader_rec, index)
-                    let lout: light_cljs.compile_cache.LookupOutcome = match move pref_hit {
-                        .Some(art) => .Hit(move art)
-                        .None => cache.lookup_batched_with_backend(loader_rec, win.view_of(), index, res_backend)
-                    }
+                    let lout = cache.lookup_namespace_with_backend(loader_rec, ld.ordered[index].source, compile_half_text(ld.ordered[index]), res_backend)
                     if move lout is .Hit(art) {
                         let isrc = light_cljs.artifact_install.InstallSource {
                             ns_name: cur_name.clone()
@@ -7928,6 +7918,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         let first_lazy_p2s = na.program.lazy_targets.len()
                         match na.install_owned_cached_namespace_validated_with_macros(move art, isrc, index, mut install_idx, build_has_macros || na.has_macros()) {
                             .Ok(_) => {
+                                previous_hit = true
                                 cache.record_hit(has_macros || na.program.declares_macros(cur_name))
                                 na.trace_mark_installed(index)
                                 known_macros_init = false
