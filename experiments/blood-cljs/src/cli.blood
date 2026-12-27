@@ -1066,10 +1066,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         return light_cljs.cli_help.print_full_help()
     }
     if cmd == "repl" {
-        return provide { std.tasks.PoolTasks } {
-            provide { std.Unsafe } {
-                provide { bbp.host.sys.BbpHostSys } {
-                    light_cljs.eval_cli.run_eval_cli(true, args)
+        return provide { std.os.Libc } {
+            provide { std.sys.SystemProcess } {
+                provide { std.sys.Clock.Live } {
+                    provide { std.Unsafe } {
+                        provide { bbp.host.sys.BbpHostSys } {
+                            light_cljs.eval_cli.run_eval_cli(true, args)
+                        }
+                    }
                 }
             }
         }
@@ -1188,10 +1192,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         || cmd == "--source-paths" || cmd == "--deps" || cmd == "--deps-file" || cmd == "--deps-alias"
         || cmd == "--no-deps" || cmd.ends_with(".cljs") || cmd.ends_with(".cljc") || cmd.ends_with(".lcljs")
         || cmd.ends_with(".clj") {
-        return provide { std.tasks.PoolTasks } {
-            provide { std.Unsafe } {
-                provide { bbp.host.sys.BbpHostSys } {
-                    light_cljs.eval_cli.run_eval_cli(false, args)
+        return provide { std.os.Libc } {
+            provide { std.sys.SystemProcess } {
+                provide { std.sys.Clock.Live } {
+                    provide { std.Unsafe } {
+                        provide { bbp.host.sys.BbpHostSys } {
+                            light_cljs.eval_cli.run_eval_cli(false, args)
+                        }
+                    }
                 }
             }
         }

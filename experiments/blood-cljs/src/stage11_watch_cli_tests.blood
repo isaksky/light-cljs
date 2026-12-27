@@ -105,56 +105,64 @@ test "stage11 eval_cli parse_args handles deps flags and conflicts" {
 }
 
 test "stage11 eval_cli resolve_effective_roots honors deps.edn, light-cljs.edn, and --no-deps" {
-    provide { std.sys.MemFs } {
-        provide { std.sys.Env.Empty } {
-            let _ = try std.sys.Fs.make_dir_all("src")
-            let _ = try std.sys.Fs.make_dir_all("dep-src")
-            let _ = try std.sys.Fs.make_dir_all("extra-src")
-            let _ = try std.sys.write_text("deps.edn", "{:paths [\"dep-src\"] :aliases {:extra {:extra-paths [\"extra-src\"]}}}")
-            let _ = try std.sys.write_text("light-cljs.edn", "{:source-paths [\"src\"] :deps true :builds {:app {:target :esm :output-dir \"out\" :modules {:main {:entries [app.main]}}}}}")
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.sys.SystemProcess } {
+                provide { std.sys.Clock.Live } {
+                    provide { std.sys.MemFs } {
+                        provide { std.sys.Env.Empty } {
+                            let _ = try std.sys.Fs.make_dir_all("src")
+                            let _ = try std.sys.Fs.make_dir_all("dep-src")
+                            let _ = try std.sys.Fs.make_dir_all("extra-src")
+                            let _ = try std.sys.write_text("deps.edn", "{:paths [\"dep-src\"] :aliases {:extra {:extra-paths [\"extra-src\"]}}}")
+                            let _ = try std.sys.write_text("light-cljs.edn", "{:source-paths [\"src\"] :deps true :builds {:app {:target :esm :output-dir \"out\" :modules {:main {:entries [app.main]}}}}}")
 
-            // light-cljs.edn {:deps true} auto-activates deps.edn.
-            let o_auto = light_cljs.eval_cli.EvalCliOptions.new(false)
-            match light_cljs.eval_cli.resolve_effective_roots(o_auto) {
-                .Ok(rs) => {
-                    assert rs.contains("src")
-                    assert rs.contains("dep-src")
-                    assert !rs.contains("extra-src")
-                }
-                .Err(e) => {
-                    dbg(e)
-                    assert false
-                }
-            }
+                            // light-cljs.edn {:deps true} auto-activates deps.edn.
+                            let o_auto = light_cljs.eval_cli.EvalCliOptions.new(false)
+                            match light_cljs.eval_cli.resolve_effective_roots(o_auto) {
+                                .Ok(rs) => {
+                                    assert rs.contains("src")
+                                    assert rs.contains("dep-src")
+                                    assert !rs.contains("extra-src")
+                                }
+                                .Err(e) => {
+                                    dbg(e)
+                                    assert false
+                                }
+                            }
 
-            // --deps-alias :extra adds extra-paths.
-            let o_alias = light_cljs.eval_cli.EvalCliOptions.new(false)
-            o_alias.deps_mode = .Enabled
-            o_alias.deps_aliases = ["extra"]
-            match light_cljs.eval_cli.resolve_effective_roots(o_alias) {
-                .Ok(rs) => {
-                    assert rs.contains("src")
-                    assert rs.contains("dep-src")
-                    assert rs.contains("extra-src")
-                }
-                .Err(e) => {
-                    dbg(e)
-                    assert false
-                }
-            }
+                            // --deps-alias :extra adds extra-paths.
+                            let o_alias = light_cljs.eval_cli.EvalCliOptions.new(false)
+                            o_alias.deps_mode = .Enabled
+                            o_alias.deps_aliases = ["extra"]
+                            match light_cljs.eval_cli.resolve_effective_roots(o_alias) {
+                                .Ok(rs) => {
+                                    assert rs.contains("src")
+                                    assert rs.contains("dep-src")
+                                    assert rs.contains("extra-src")
+                                }
+                                .Err(e) => {
+                                    dbg(e)
+                                    assert false
+                                }
+                            }
 
-            // --no-deps overrides light-cljs.edn {:deps true}.
-            let o_no = light_cljs.eval_cli.EvalCliOptions.new(false)
-            o_no.deps_mode = .Disabled
-            match light_cljs.eval_cli.resolve_effective_roots(o_no) {
-                .Ok(rs) => {
-                    assert rs.contains("src")
-                    assert !rs.contains("dep-src")
-                    assert !rs.contains("extra-src")
-                }
-                .Err(e) => {
-                    dbg(e)
-                    assert false
+                            // --no-deps overrides light-cljs.edn {:deps true}.
+                            let o_no = light_cljs.eval_cli.EvalCliOptions.new(false)
+                            o_no.deps_mode = .Disabled
+                            match light_cljs.eval_cli.resolve_effective_roots(o_no) {
+                                .Ok(rs) => {
+                                    assert rs.contains("src")
+                                    assert !rs.contains("dep-src")
+                                    assert !rs.contains("extra-src")
+                                }
+                                .Err(e) => {
+                                    dbg(e)
+                                    assert false
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
