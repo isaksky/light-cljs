@@ -1082,6 +1082,8 @@ pub struct InteractiveCompiler {
     pub terse: light_cljs.terse.TerseRuntime
     source_counter: u64
     retained_meta_overwrites: u64
+    retained_meta_live: u64 = 0
+    batching_reload: bool = false
 }
 
 pub fn InteractiveCompiler.new() -> InteractiveCompiler {
@@ -1468,6 +1470,7 @@ pub fn InteractiveCompiler.adopt_program(mut c: InteractiveCompiler, prog: light
     for i in 0..rcs.len() { let _ = c.state.record_constructors.insert(rcs[i]) }
     c.state.record_fields = move rec_fields
 
+    c.retained_meta_live = retained.exprs.len()
     c.program = .Some(move retained)
     c.namespace_globals = Map.new()
     c.program_namespaces = Map.new()
@@ -1720,6 +1723,25 @@ priv fn mask_discards_for_single_form(source: str, nodes: [light_cljs.parser.Nod
     (try std.text.from_utf8(out)).ok() ?? source.clone()
 }
 
+// SavedNamespaceVars borrows metadata IDs until commit or rollback, even
+// after end_file_load. Batch those safe points across a watch fan-out.
+pub fn InteractiveCompiler.begin_reload_batch(mut c: InteractiveCompiler) {
+    c.batching_reload = true
+}
+
+pub fn InteractiveCompiler.end_reload_batch(mut c: InteractiveCompiler) {
+    c.batching_reload = false
+    c.maybe_compact_metadata()
+}
+
+priv fn InteractiveCompiler.maybe_compact_metadata(mut c: InteractiveCompiler) {
+    if c.batching_reload || c.in_file_load() || c.retained_meta_overwrites == 0 { return }
+    let size = match c.program { .Some(p) => p.exprs.len(), .None => 0 }
+    if c.retained_meta_overwrites >= 64 || size > c.retained_meta_live + 4096 {
+        c.compact_retained_metadata()
+    }
+}
+
 priv fn InteractiveCompiler.compact_retained_metadata(mut c: InteractiveCompiler) {
     let taken = std.mem.replace(mut c.program, .None)
     if taken is .Some(p) {
@@ -1744,6 +1766,7 @@ priv fn InteractiveCompiler.compact_retained_metadata(mut c: InteractiveCompiler
                 p.globals[gi].metadata = .Some(clone_expr_data(tmp, mid, mut p, mut memo))
             }
         }
+        c.retained_meta_live = p.exprs.len()
         c.program = .Some(move p)
         c.hook_dirty_all = true
         c.hook_changes.clear()
@@ -2959,17 +2982,15 @@ pub fn InteractiveCompiler.analyze_form_for_emit_io(
     }
 
     // Update retained program snapshot (globals, metadata exprs, reader_contexts, namespaces).
-    let prev_unbound: Vec<bool> = []
     let retained = match std.mem.replace(mut c.program, .None) {
         .Some(p) => move p
         .None => light_cljs.ir.Program.new()
     }
-    for gi in 0..retained.globals.len() {
-        prev_unbound.push(retained.globals[gi].unbound)
-    }
     let memo: Map<u64, light_cljs.ir.ExprId> = Map.new()
     for ni in 0..ares.program.namespaces.len() {
-        push_unique_str(mut retained.namespaces, ares.program.namespaces[ni])
+        if ni >= retained.namespaces.len() || retained.namespaces[ni] != ares.program.namespaces[ni] {
+            push_unique_str(mut retained.namespaces, ares.program.namespaces[ni])
+        }
     }
     let rkeys = ares.program.reader_contexts.keys_view()
     for ki in 0..rkeys.len() {
@@ -2993,6 +3014,7 @@ pub fn InteractiveCompiler.analyze_form_for_emit_io(
         if gi < retained.globals.len() {
             let old = retained.globals[gi]
             if old.declared != ng.declared || old.unbound != ng.unbound || ng.metadata.is_some() {
+                let was_unbound = old.unbound
                 let copy = clone_global(ng)
                 if ng.metadata is .Some(mid) {
                     if old.metadata.is_some() {
@@ -3004,7 +3026,7 @@ pub fn InteractiveCompiler.analyze_form_for_emit_io(
                 }
                 retained.globals[gi] = move copy
                 c.hook_changes.push(gi)
-                if prev_unbound[gi] && !ng.unbound {
+                if was_unbound && !ng.unbound {
                     redeclared.push((gi, ng.ns.clone()))
                 }
             }
@@ -3018,9 +3040,7 @@ pub fn InteractiveCompiler.analyze_form_for_emit_io(
         }
     }
     c.program = .Some(move retained)
-    if !c.in_file_load() && c.retained_meta_overwrites >= 64 {
-        c.compact_retained_metadata()
-    }
+    c.maybe_compact_metadata()
     c.index_globals()
     if !redeclared.is_empty() {
         let changed_ns: Set<str> = Set.new()
@@ -3114,9 +3134,6 @@ pub fn InteractiveCompiler.take_namespace_vars(
         let g = c.state.globals[gid.index]
         if !g.declared { continue }
         let p_meta: Option<light_cljs.ir.ExprId> = if gid.index < p.globals.len() { p.globals[gid.index].metadata } else { .None }
-        if p_meta.is_some() {
-            c.retained_meta_overwrites += 1
-        }
         let pm_opt: Option<Vec<light_cljs.ir.ProtocolMethod>> = if c.state.protocols.contains(gid) {
             match c.state.protocols.remove(gid) {
                 .Some(ms) => {
@@ -3191,9 +3208,7 @@ pub fn InteractiveCompiler.commit_namespace_vars(
     for i in 0..deleted.len() {
         let _ = c.source_privates.remove("$ns_name/${deleted[i]}")
     }
-    if !c.in_file_load() && c.retained_meta_overwrites >= 128 {
-        c.compact_retained_metadata()
-    }
+    c.maybe_compact_metadata()
 }
 
 pub fn InteractiveCompiler.restore_namespace_vars(
@@ -3289,9 +3304,7 @@ pub fn InteractiveCompiler.restore_namespace_vars(
         }
     }
     c.program = .Some(move p)
-    if !c.in_file_load() && c.retained_meta_overwrites >= 64 {
-        c.compact_retained_metadata()
-    }
+    c.maybe_compact_metadata()
     let merged: Vec<light_cljs.ir.GlobalId> = []
     if c.namespace_globals.get_view(ns_name) is .Some(old_ids) {
         for i in 0..old_ids.len() {

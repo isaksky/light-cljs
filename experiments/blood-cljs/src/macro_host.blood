@@ -552,8 +552,18 @@ pub fn MacroHost.collect_garbage(mut mh: MacroHost) {
     mh.rebind_handles()
 }
 
-pub fn MacroHost.collect_garbage_if_dirty(mut mh: MacroHost) {
+pub fn MacroHost.collect_garbage_if_dirty(mut mh: MacroHost) needs { bbp.host.sys.BbpHostSys } {
     if !mh.booted { return }
+    if mh.watching && mh.vm.script_collection_due() {
+        mh.collect_garbage()
+        if mh.vm.compact_scripts() {
+            mh.destroy_jit()
+            mh.jit_cache = bbp.vm.jit_method_rt.MethodCache.new()
+            // Removing constant roots lets this collection drop their strings.
+            mh.collect_garbage()
+        }
+        return
+    }
     if mh.vm.heap.objs.len() <= mh.last_gc_objs + 1024 && mh.vm.heap.units.len() <= mh.last_gc_units + 16384 {
         return
     }
@@ -2874,7 +2884,20 @@ priv fn MacroHost.flush_pending_units(mut mh: MacroHost) -> Result<(), str> {
     }
 }
 
+priv fn MacroHost.configure_watch_vm(mut mh: MacroHost) {
+    mh.vm.track_scripts()
+    // Stay above reclaim's worker threshold (131072) so a fan-out
+    // reuses object storage and inline caches between collections.
+    if mh.memory_limit is .Some(limit) && limit < 67108864 {
+        configure_worker_macro_gc(mut mh.vm)
+    } else {
+        mh.vm.set_gc_thresholds(147456, 2097152, 8388608)
+    }
+}
+
 pub fn MacroHost.prepare_watch(mut mh: MacroHost, prog: light_cljs.ir.Program, dir: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    // A data reader may already have booted the session before watch.
+    if mh.booted { mh.configure_watch_vm() }
     if mh.macros.is_empty() { return .Ok(()) }
     if dir is .Some(d) {
         mh.base_bbps_cache = MacroHost.load_or_build_base_bbps_in(d)
@@ -3203,7 +3226,9 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
         .None => boot_base_macro_vm()?
     }
     mh.vm = move vm
-    if mh.record_deltas {
+    if mh.watching {
+        mh.configure_watch_vm()
+    } else if mh.record_deltas {
         configure_macro_gc(mut mh.vm)
     } else {
         configure_worker_macro_gc(mut mh.vm)

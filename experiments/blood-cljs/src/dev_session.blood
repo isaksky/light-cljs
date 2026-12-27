@@ -800,7 +800,7 @@ pub fn DevSession.collect_garbage(mut s: DevSession) {
     s.compiler.state.macro_host.collect_garbage()
 }
 
-pub fn DevSession.collect_garbage_if_dirty(mut s: DevSession) {
+pub fn DevSession.collect_garbage_if_dirty(mut s: DevSession) needs { bbp.host.sys.BbpHostSys } {
     s.compiler.state.macro_host.collect_garbage_if_dirty()
 }
 

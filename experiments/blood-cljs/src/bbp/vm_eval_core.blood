@@ -796,6 +796,9 @@ pub fn JsMapIndex.empty() -> JsMapIndex {
 }
 
 pub struct VmHeap {
+    track_scripts: bool = false
+    scripts: Vec<CodeBoundary> = []
+    script_growth: u64 = 0
     pub strings: Vec<StrEntry>
     pub units: Vec<u16>
     pub consts: Vec<bbp.vm.value.Value>
@@ -15240,20 +15243,243 @@ pub fn SessionVm.new() -> SessionVm {
     }
 }
 
-priv fn rebase_ins(ins: bbp.vm.code.Ins, off: u32) -> bbp.vm.code.Ins {
+// A runtime eval (including one nested in JS) appends a self-contained
+// script. Keep a boundary for each script in long-running watch VMs only.
+// The BBPS prefix stays in place, including any lazily decoded functions.
+priv struct CodeBoundary {
+    functions: u64
+    ins: u64
+    constants: u64
+    children: u64
+    strings: u64
+    units: u64
+    sites: u64
+    sources: u64
+    records: u64
+    heights: u64
+    depths: u64
+    deep: u64
+}
+
+priv fn CodeBoundary.duplicate(a: CodeBoundary) -> CodeBoundary {
+    CodeBoundary {
+        functions: a.functions, ins: a.ins, constants: a.constants, children: a.children
+        strings: a.strings, units: a.units, sites: a.sites, sources: a.sources
+        records: a.records, heights: a.heights, depths: a.depths, deep: a.deep
+    }
+}
+
+priv fn boundary(c: bbp.vm.code.Code) -> CodeBoundary {
+    CodeBoundary {
+        functions: c.functions.len()
+        ins: c.ins.len()
+        constants: c.constants.len()
+        children: c.children.len()
+        strings: c.strings.len()
+        units: c.units.len()
+        sites: c.sites.len()
+        sources: c.site_sources.len()
+        records: c.site_records.len()
+        heights: c.heights.len()
+        depths: c.depths.len()
+        deep: c.deep_depths.len()
+    }
+}
+
+pub fn SessionVm.track_scripts(mut s: SessionVm) {
+    s.heap.track_scripts = true
+}
+
+pub fn SessionVm.script_collection_due(s: SessionVm) -> bool {
+    s.heap.script_growth >= 524288
+}
+
+priv fn slide<T: std.Copy>(mut v: Vec<T>, dst: u64, start: u64, end: u64) -> u64 {
+    if dst < start {
+        for i in start..end { v.swap(dst + (i - start), i) }
+    }
+    dst + (end - start)
+}
+
+// All references inside a script are local except these rebased offsets.
+// Move toward lower addresses so that no unread input can be overwritten.
+priv fn slide_script(mut c: bbp.vm.code.Code, mut h: VmHeap, dst: CodeBoundary, a: CodeBoundary, b: CodeBoundary) -> CodeBoundary {
+    let pc = (a.ins - dst.ins).to_u32()
+    let fid = (a.functions - dst.functions).to_u32()
+    let units = (a.units - dst.units).to_u32()
+    let strings = (a.strings - dst.strings).to_u32()
+    for i in a.functions..b.functions {
+        let f = c.functions[i]
+        f.start -= pc
+        f.constants -= (a.constants - dst.constants).to_u32()
+        f.children -= (a.children - dst.children).to_u32()
+        f.name_start -= units
+        c.functions[i - fid.to_u64()] = f
+    }
+    for i in a.ins..b.ins {
+        c.ins[i - pc.to_u64()] = rebase_ins(c.ins[i], pc, 0)
+    }
+    for i in a.children..b.children {
+        c.children[dst.children + (i - a.children)] = c.children[i] - fid
+    }
+    for i in a.strings..b.strings {
+        let st = c.strings[i]
+        st.start -= units
+        c.strings[i - strings.to_u64()] = st
+    }
+    for i in a.constants..b.constants {
+        let cv = c.constants[i]
+        let j = dst.constants + (i - a.constants)
+        c.constants[j] = if bbp.vm.value.is_string(cv) {
+            bbp.vm.value.string_value((bbp.vm.value.sid(cv) - strings).to_i64())
+        } else if bbp.vm.value.is_bigint(cv) {
+            bbp.vm.value.bigint_value((bbp.vm.value.big_id(cv) - strings).to_i64())
+        } else { cv }
+        // Heap IDs were already remapped by the heap collector.
+        h.consts[j] = h.consts[i]
+    }
+    for i in a.sites..b.sites {
+        let site = c.sites[i]
+        site.op -= pc
+        site.sources -= (a.sources - dst.sources).to_u32()
+        site.record -= (a.records - dst.records).to_u32()
+        c.sites[dst.sites + (i - a.sites)] = site
+    }
+    for i in a.deep..b.deep {
+        let d = c.deep_depths[i]
+        d.pc -= pc
+        c.deep_depths[dst.deep + (i - a.deep)] = d
+    }
+    CodeBoundary {
+        functions: dst.functions + (b.functions - a.functions)
+        ins: dst.ins + (b.ins - a.ins)
+        constants: dst.constants + (b.constants - a.constants)
+        children: dst.children + (b.children - a.children)
+        strings: dst.strings + (b.strings - a.strings)
+        sites: dst.sites + (b.sites - a.sites)
+        deep: dst.deep + (b.deep - a.deep)
+        units: slide(mut c.units, dst.units, a.units, b.units)
+        sources: slide(mut c.site_sources, dst.sources, a.sources, b.sources)
+        records: slide(mut c.site_records, dst.records, a.records, b.records)
+        heights: slide(mut c.heights, dst.heights, a.heights, b.heights)
+        depths: slide(mut c.depths, dst.depths, a.depths, b.depths)
+    }
+}
+
+priv fn relocate_frame(mut frame: CallFrame, base: u64, offsets: [(u64, u64)]) -> u64 {
+    if frame.fid < base { return 0 }
+    let (df, dp) = offsets[frame.fid - base]
+    frame.fid -= df
+    frame.pc -= dp
+    dp
+}
+
+priv fn relocate_handlers(mut handlers: Vec<ExHandler>, dp: u64) {
+    for hd in mut handlers {
+        if hd.target_pc != 0 { hd.target_pc -= dp }
+    }
+}
+
+// Call at a quiescent boundary just after heap GC, with no external code
+// handles. Keep whole scripts so closures can still create nested functions.
+// No user JS is replayed and the heap (including defonce state) stays live.
+pub fn SessionVm.compact_scripts(mut s: SessionVm) -> bool {
+    if s.heap.scripts.is_empty() || !s.heap.frames.is_empty() || s.heap.effect_pending { return false }
+    s.heap.script_growth = 0
+    let marks = std.mem.take(mut s.heap.scripts)
+    let dst = marks[0].duplicate()
+    let base = dst.functions
+    let end = boundary(s.code)
+    let live: Vec<bool> = Vec.with_capacity(end.functions - base)
+    let offsets: Vec<(u64, u64)> = Vec.with_capacity(end.functions - base)
+    for _ in base..end.functions { live.push(false) }
+    for o in s.heap.objs {
+        if o.kind is .Closure && o.func_id.to_u64() >= base { live[o.func_id.to_u64() - base] = true }
+    }
+    for g in s.heap.generators { if g.frame.fid >= base { live[g.frame.fid - base] = true } }
+    for g in s.heap.async_gens { if g.frame.fid >= base { live[g.frame.fid - base] = true } }
+    for g in s.heap.suspended_asyncs { if g.frame.fid >= base { live[g.frame.fid - base] = true } }
+    let templates: Vec<(u64, u32)> = []
+    for t in s.heap.templates { if t.0 < dst.ins { templates.push(t) } }
+    marks.push(move end)
+    for i in 0..(marks.len() - 1) {
+        let a = marks[i]
+        let b = marks[i + 1]
+        let keep = for f in a.functions..b.functions { if live[f - base] { break true } } else { false }
+        let df = a.functions - dst.functions
+        let dp = a.ins - dst.ins
+        for _ in a.functions..b.functions { offsets.push((df, dp)) }
+        if !keep { continue }
+        s.heap.scripts.push(dst.duplicate())
+        for (pc, oid) in s.heap.templates {
+            if pc >= a.ins && pc < b.ins { templates.push((pc - dp, oid)) }
+        }
+        dst = if df == 0 { b.duplicate() } else { slide_script(mut s.code, mut s.heap, dst, a, b) }
+    }
+    if dst.functions == s.code.functions.len() { return false }
+    s.heap.templates = move templates
+    for o in mut s.heap.objs {
+        if o.kind is .Closure && o.func_id.to_u64() >= base {
+            o.func_id -= offsets[o.func_id.to_u64() - base].0.to_u32()
+        }
+    }
+    for g in mut s.heap.generators {
+        let dp = relocate_frame(mut g.frame, base, offsets.view_of())
+        relocate_handlers(mut g.handlers, dp)
+    }
+    for g in mut s.heap.async_gens {
+        let dp = relocate_frame(mut g.frame, base, offsets.view_of())
+        relocate_handlers(mut g.handlers, dp)
+    }
+    for g in mut s.heap.suspended_asyncs {
+        let dp = relocate_frame(mut g.frame, base, offsets.view_of())
+        relocate_handlers(mut g.handlers, dp)
+    }
+    s.code.functions.truncate(dst.functions)
+    if !s.code.cold_fn_offs.is_empty() {
+        s.code.cold_fn_offs.truncate(dst.functions)
+        s.code.cold_fn_lens.truncate(dst.functions)
+    }
+    s.code.ins.truncate(dst.ins)
+    s.code.constants.truncate(dst.constants)
+    s.code.children.truncate(dst.children)
+    s.code.strings.truncate(dst.strings)
+    s.code.units.truncate(dst.units)
+    s.code.sites.truncate(dst.sites)
+    s.code.site_sources.truncate(dst.sources)
+    s.code.site_records.truncate(dst.records)
+    s.code.heights.truncate(dst.heights)
+    s.code.depths.truncate(dst.depths)
+    s.code.deep_depths.truncate(dst.deep)
+    s.heap.consts.truncate(dst.constants)
+    s.heap.const_keys = []
+    s.heap.const_key_bits = []
+    s.heap.fn_needs_args = []
+    s.heap.construct_plans = []
+    s.heap.prop_ics = []
+    s.heap.set_prop_ics = []
+    s.heap.shape_ics = []
+    s.heap.indexed_ics = []
+    s.heap.cljs_intrin.fid_to_op.clear()
+    s.heap.cljs_intrin.fid_record_lookup2 = 0
+    s.heap.cljs_intrin.fid_record_lookup3 = 0
+    true
+}
+
+priv fn rebase_ins(ins: bbp.vm.code.Ins, old: u32, off: u32) -> bbp.vm.code.Ins {
     match ins {
-        .Jump { to } => .Jump { to: to + off }
-        .JumpUnless { to } => .JumpUnless { to: to + off }
-        .Try { to } => .Try { to: to + off }
-        .PushFinally { to } => .PushFinally { to: to + off }
-        .DupAnd { to } => .DupAnd { to: to + off }
-        .DupOr { to } => .DupOr { to: to + off }
-        .DupPresent { to } => .DupPresent { to: to + off }
-        .DupNullish { to } => .DupNullish { to: to + off }
-        .StrictEqJumpUnless { to } => .StrictEqJumpUnless { to: to + off }
-        .StrictEqNotBranch { to } => .StrictEqNotBranch { to: to + off }
-        .NotBranch { to } => .NotBranch { to: to + off }
-        .CallIterNext { done_to } => .CallIterNext { done_to: done_to + off }
+        .Jump { to } => .Jump { to: to - old + off }
+        .JumpUnless { to } => .JumpUnless { to: to - old + off }
+        .Try { to } => .Try { to: to - old + off }
+        .PushFinally { to } => .PushFinally { to: to - old + off }
+        .DupAnd { to } => .DupAnd { to: to - old + off }
+        .DupOr { to } => .DupOr { to: to - old + off }
+        .DupPresent { to } => .DupPresent { to: to - old + off }
+        .DupNullish { to } => .DupNullish { to: to - old + off }
+        .StrictEqJumpUnless { to } => .StrictEqJumpUnless { to: to - old + off }
+        .StrictEqNotBranch { to } => .StrictEqNotBranch { to: to - old + off }
+        .NotBranch { to } => .NotBranch { to: to - old + off }
+        .CallIterNext { done_to } => .CallIterNext { done_to: done_to - old + off }
         other => other
     }
 }
@@ -15271,7 +15497,10 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
     let child_off = dst.children.len()
     let site_src_off = dst.site_sources.len().to_u32()
     let site_rec_off = dst.site_records.len().to_u32()
-    if dst.strings.len() < str_off {
+    // In tracked scripts code and heap string IDs are independent. Heap
+    // GC moves strings, so padding with transient heap entries would create
+    // invalid code-unit offsets when the script slides.
+    if !h.track_scripts && dst.strings.len() < str_off {
         dst.strings.reserve(str_off - dst.strings.len())
         for i in dst.strings.len()..str_off {
             dst.strings.push(bbp.vm.code.Str {
@@ -15288,6 +15517,12 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
         for i in dst.constants.len()..const_off {
             dst.constants.push(h.consts[i])
         }
+    }
+    if h.track_scripts {
+        h.scripts.push(boundary(dst))
+        h.script_growth += src.ins.len() * std.mem.size_of<bbp.vm.code.Ins>()
+            + src.functions.len() * std.mem.size_of<bbp.vm.code.Function>()
+            + src.units.len() * 2 + src.constants.len() * 16 + src.site_records.len()
     }
     h.units.append_copy(src.units)
     dst.units.append_copy(src.units)
@@ -15322,7 +15557,7 @@ priv fn append_session_code(mut h: VmHeap, mut dst: bbp.vm.code.Code, src: bbp.v
     }
     dst.ins.reserve(src.ins.len())
     for ins in src.ins {
-        dst.ins.push(rebase_ins(ins, ins_off.to_u32()))
+        dst.ins.push(rebase_ins(ins, 0, ins_off.to_u32()))
     }
     dst.functions.reserve(src.functions.len())
     let had_cold = !dst.cold_fn_offs.is_empty()

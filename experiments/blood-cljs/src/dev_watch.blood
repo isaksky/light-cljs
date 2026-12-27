@@ -722,7 +722,7 @@ priv fn WatchBuildState.step_with_session(
     mut session: light_cljs.dev_session.DevSession,
     changed: [str],
     deleted: [str]
-) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys } {
     w.step_with_session_inner(mut session, changed, deleted, true)
 }
 
@@ -760,7 +760,7 @@ priv fn WatchBuildState.step_with_session_inner(
     changed: [str],
     deleted: [str],
     include_server_state: bool
-) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys } {
     let recompile_deleted: Vec<str> = []
     for i in 0..deleted.len() {
         let dp = deleted[i]
@@ -827,6 +827,7 @@ priv fn WatchBuildState.step_with_session_inner(
             reload_page: false
         }
     }
+    session.compiler.begin_reload_batch()
     let ac = w.always_compile(session)
     for i in 0..ac.len() { push_unique(mut queue, ac[i]) }
     let recompiled: Vec<str> = []
@@ -975,6 +976,7 @@ priv fn WatchBuildState.step_with_session_inner(
         }
         w.macro_namespaces = session.macro_namespaces()
     }
+    session.compiler.end_reload_batch()
     session.collect_garbage_if_dirty()
     w.refresh_flags(session)
     w.watch_resources()
@@ -1106,7 +1108,7 @@ pub fn WatchBuildState.step(
     mut w: WatchBuildState,
     changed: [str],
     deleted: [str]
-) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys } {
     let session = w.take_session()
     let res = w.step_with_session(mut session, changed, deleted)
     w.session = move session
@@ -1117,7 +1119,7 @@ priv fn WatchBuildState.step_local(
     mut w: WatchBuildState,
     changed: [str],
     deleted: [str]
-) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> StepResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, bbp.host.sys.BbpHostSys } {
     let session = w.take_session()
     let res = w.step_with_session_inner(mut session, changed, deleted, false)
     w.session = move session

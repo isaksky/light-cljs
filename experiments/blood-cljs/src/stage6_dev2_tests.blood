@@ -137,7 +137,7 @@ test "stage6_dev2 DevSession require cycle detection" {
 
 test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
     provide { std.sys.Host } {
-        provide { std.tasks.PoolTasks } {
+        provide { std.tasks.PoolTasks } { provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
             try {
                 let td = std.r#test.TempDir.with_prefix("light-s6d2-watch-")?
                 let root = td.path().clone()
@@ -178,7 +178,7 @@ test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
                     macro_limits: light_cljs.cli_help.MacroLimitFlags.empty()
                     test_build: .None
                 }
-                let (ws, _) = match (provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { light_cljs.dev_watch.WatchBuildState.init(wopts, [src_dir.clone()], light_cljs.scheduler.SLOTS_ONE) } }) {
+                let (ws, _) = match light_cljs.dev_watch.WatchBuildState.init(wopts, [src_dir.clone()], light_cljs.scheduler.SLOTS_ONE) {
                     .Ok(pair) => move pair
                     .Err(err) => { std.sys.Stdio.eprintln("INIT ERR: $err"); assert false; return }
                 }
@@ -257,7 +257,7 @@ test "stage6_dev2 WatchBuildState incremental edit flags macros and rollback" {
                 std.sys.IoError { .. } => assert false
                 std.Malformed { .. } => assert false
             }
-        }
+        } } }
     }
 }
 
@@ -280,4 +280,53 @@ test "watch replaces inactive macro helpers and rolls back incomplete files" {
             assert unit_js.contains("19")
         } else { assert false }
     }
+}
+
+test "watch batch compacts metadata only after failed reload restores hooks" {
+    provide { std.sys.Host } {
+        let s = light_cljs.dev_session.DevSession.new(light_cljs.dev_session.DevSessionOptions.default_options())
+        s.compiler.state.macro_host.watching = true
+        s.compiler.begin_reload_batch()
+        for i in 0..70 {
+            let src = light_cljs.source_provider.SourceInput.new("demo/h.cljs", "(ns demo.h) (defn ^:dev/after-load hook [] $i)")
+            assert !actions_has_error(s.load_namespace_file("demo.h", src).view_of())
+        }
+        let (before, after) = s.hooks(["demo.h"])
+        assert before.is_empty() && after.len() == 1
+        let bad = light_cljs.source_provider.SourceInput.new("demo/h.cljs", "(ns demo.h) (defn ^:dev/before-load hook [] 0) (")
+        assert actions_has_error(s.load_namespace_file("demo.h", bad).view_of())
+        let count = match s.compiler.program { .Some(p) => p.exprs.len(), .None => 0 }
+        s.compiler.end_reload_batch()
+        let .Some(p) = s.compiler.program else { assert false; return }
+        assert p.exprs.len() > 0 && p.exprs.len() < count / 10
+        let (b, a) = s.hooks(["demo.h"])
+        assert b.is_empty() && a.len() == 1 && a[0].name == "demo.h/hook"
+    }
+}
+
+test "watch script compaction preserves closures, generators and runtime eval across edits" {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    assert vm.eval_script("globalThis.state = {n: 1};", 100000).status == .Returned
+    vm.track_scripts()
+    assert vm.eval_script("globalThis.edit = () => 'obsolete';", 100000).status == .Returned
+    assert vm.eval_script("globalThis.keep = (() => { let n = 1; return () => ++n; })(); keep();", 100000).status == .Returned
+    assert vm.eval_script("globalThis.it = (function*(){try{yield 'first'; yield 'second';} finally {state.n++;}})(); it.next();", 100000).status == .Returned
+    assert vm.eval_script("globalThis.late = eval('(() => \"kept\")');", 100000).status == .Returned
+    let n = vm.code.functions.len()
+    let k = vm.heap.consts.len()
+    for i in 0..20 {
+        assert vm.eval_script("globalThis.edit = x => x ? (() => 'new$i')() : 'other';", 100000).status == .Returned
+        let _ = vm.collect_gc()
+        assert vm.compact_scripts()
+        let _ = vm.collect_gc()
+        assert vm.code.functions.len() <= n + 1
+        assert vm.heap.consts.len() <= k + 2
+        assert vm.heap.consts.len() == vm.code.constants.len()
+        let res = vm.eval_script("edit(true) + ':' + keep() + ':' + late()", 100000)
+        assert res.status == .Returned
+        assert bbp.vm.eval_core.to_str_utf8(vm.heap, res.value) == "new$i:${i + 3}:kept"
+    }
+    let last = vm.eval_script("it.next().value + ':' + it.next().done + ':' + state.n", 100000)
+    assert last.status == .Returned
+    assert bbp.vm.eval_core.to_str_utf8(vm.heap, last.value) == "second:true:2"
 }

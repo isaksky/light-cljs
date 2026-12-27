@@ -3,6 +3,10 @@ Package {
     entry: "light_cljs.cli.main"
     ffi: Ffi {
         symbols: [
+            "_NSGetArgv"
+            "setenv"
+            "unsetenv"
+            "execv"
             "mmap"
             "munmap"
             "madvise"
