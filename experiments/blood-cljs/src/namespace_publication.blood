@@ -1934,10 +1934,12 @@ priv fn analyze_overlay_impl(
                     let cljc_body_roots = skip_ns_header_roots(a.nodes.view_of(), cljc.source, cljc_prep.roots.view_of())
                     let rt_body_roots = skip_ns_header_roots(rt_prepared.nodes.view_of(), rt_source, rt_prepared.roots.view_of())
                     let cljc_ctx: light_cljs.ir.ExprContext = if rt_body_roots.len() > 0 { .Discard } else { ctx }
-                    let cljc_res = try {
-                        let cr = an_body(mut a, cljc_body_roots, light_cljs.tokenizer.Span { start: 0, end: cljc.source.len() }, cljc_ctx)?
-                        an_read_discards_before(mut a, cljc.source.len())?
-                        cr
+                    let cljc_res = provide { light_cljs.host_evaluator.ScriptHost.None } {
+                        try {
+                            let cr = an_body(mut a, cljc_body_roots, light_cljs.tokenizer.Span { start: 0, end: cljc.source.len() }, cljc_ctx)?
+                            an_read_discards_before(mut a, cljc.source.len())?
+                            cr
+                        }
                     }
                     match cljc_res {
                         .Err(e) => {
@@ -1960,10 +1962,12 @@ priv fn analyze_overlay_impl(
                             a.resolution.source_name = rt_source_name
                             a.resolution.reader_conditionals = rt_rc
                             if rt_body_roots.len() > 0 {
-                                let rt_res = try {
-                                    let rr = an_body(mut a, rt_body_roots, light_cljs.tokenizer.Span { start: 0, end: rt_source.len() }, ctx)?
-                                    an_read_discards_before(mut a, rt_source.len())?
-                                    rr
+                                let rt_res = provide { light_cljs.host_evaluator.ScriptHost.None } {
+                                    try {
+                                        let rr = an_body(mut a, rt_body_roots, light_cljs.tokenizer.Span { start: 0, end: rt_source.len() }, ctx)?
+                                        an_read_discards_before(mut a, rt_source.len())?
+                                        rr
+                                    }
                                 }
                                 match rt_res {
                                     .Err(e) => {
@@ -1979,7 +1983,7 @@ priv fn analyze_overlay_impl(
                                     }
                                 }
                             } else {
-                                let d_res = try an_read_discards_before(mut a, rt_source.len())
+                                let d_res = provide { light_cljs.host_evaluator.ScriptHost.None } { try an_read_discards_before(mut a, rt_source.len()) }
                                 match d_res {
                                     .Err(e) => {
                                         err_out = .Some(LocatedAnalysisError { source_index: src_index, half: .Runtime, error: e })
@@ -2030,9 +2034,11 @@ priv fn analyze_overlay_impl(
                 register_namespace_context(mut a)
                 let body_roots = skip_ns_header_roots(a.nodes.view_of(), rt_source, rt_prepared.roots.view_of())
                 let body_res = try {
-                    let r = an_body(mut a, body_roots, light_cljs.tokenizer.Span { start: 0, end: rt_source.len() }, ctx)?
-                    an_read_discards_before(mut a, rt_source.len())?
-                    r
+                    provide { light_cljs.host_evaluator.ScriptHost.None } {
+                        let r = an_body(mut a, body_roots, light_cljs.tokenizer.Span { start: 0, end: rt_source.len() }, ctx)?
+                        an_read_discards_before(mut a, rt_source.len())?
+                        r
+                    }
                 }
                 match body_res {
                     .Err(e) => {
@@ -5351,11 +5357,15 @@ priv fn analyze_deferred_unit_job_impl(
             let form_val = std.Box.take(mut job_form)
             let nid = an_import_unit_form(mut a, move form_val)?
             let full_span = light_cljs.tokenizer.Span { start: 0, end: a.source.len() }
-            let br = an_body(mut a, [nid], full_span, .Return)?
+            let br = provide { light_cljs.host_evaluator.ScriptHost.None } {
+                an_body(mut a, [nid], full_span, .Return)?
+            }
             if std.mem.replace(mut job_test_form, .None) is .Some(tf_box) {
                 let tf_val = std.Box.take(mut tf_box)
                 let tn = an_import_unit_form(mut a, move tf_val)?
-                let test_val = an_body(mut a, [tn], full_span, .Return)?
+                let test_val = provide { light_cljs.host_evaluator.ScriptHost.None } {
+                    an_body(mut a, [tn], full_span, .Return)?
+                }
                 let test_span = a.program.exprs[an_expr_idx(a, test_val)].span
                 let test_expr = an_push(mut a, .DefinitionTest { value: test_val, unit: 0 }, test_span, .Value)
                 let bspan = a.program.exprs[an_expr_idx(a, br)].span
@@ -5811,10 +5821,14 @@ pub fn analyze_deferred_batch_with_scratch_slot(
             let res: Result<(), light_cljs.ir.AnalysisError> = try {
                 let root_fid = a.generated_forms[0].root
                 let nid = an_import_form_at(mut a, 0, root_fid)?
-                let br = an_body(mut a, [nid], full_span, .Return)?
+                let br = provide { light_cljs.host_evaluator.ScriptHost.None } {
+                    an_body(mut a, [nid], full_span, .Return)?
+                }
                 if item_tf_opt is .Some(tf_val) {
                     let tn = an_import_unit_form(mut a, move tf_val)?
-                    let test_val = an_body(mut a, [tn], full_span, .Return)?
+                    let test_val = provide { light_cljs.host_evaluator.ScriptHost.None } {
+                        an_body(mut a, [tn], full_span, .Return)?
+                    }
                     let test_span = a.program.exprs[an_expr_idx(a, test_val)].span
                     let test_expr = an_push(mut a, .DefinitionTest { value: test_val, unit: 0 }, test_span, .Value)
                     let bspan = a.program.exprs[an_expr_idx(a, br)].span
@@ -6821,10 +6835,14 @@ pub fn NamespaceAnalysis.drain_front_with_results_batch_offload_io(
                 let res = try {
                     let nid = an_import_unit_form(mut pn.analyzer, move u_form)?
                     let full_span = light_cljs.tokenizer.Span { start: 0, end: pn.analyzer.source.len() }
-                    let body_root = an_body(mut pn.analyzer, [nid], full_span, .Return)?
+                    let body_root = provide { light_cljs.host_evaluator.ScriptHost.None } {
+                        an_body(mut pn.analyzer, [nid], full_span, .Return)?
+                    }
                     if u_test_form is .Some(tf) {
                         let tn = an_import_form_at(mut pn.analyzer, tf.form_idx, tf.root)?
-                        let test_val = an_body(mut pn.analyzer, [tn], full_span, .Return)?
+                        let test_val = provide { light_cljs.host_evaluator.ScriptHost.None } {
+                            an_body(mut pn.analyzer, [tn], full_span, .Return)?
+                        }
                         let test_span = pn.analyzer.program.exprs[an_expr_idx(pn.analyzer, test_val)].span
                         let test_expr = an_push(mut pn.analyzer, .DefinitionTest { value: test_val, unit: 0 }, test_span, .Value)
                         let bspan = pn.analyzer.program.exprs[an_expr_idx(pn.analyzer, body_root)].span

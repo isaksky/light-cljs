@@ -315,6 +315,14 @@ pub struct MacroHost {
     pub macro_call_count: u64
     pub trace_reads: bool = false
     memory_limit: Option<u64> = .None
+    host_session: Option<light_cljs.host_evaluator.HostSession> = .None
+    script_host_timeout_ms: Option<f64> = .None
+    script_host_deadline_ms: Option<f64> = .None
+    script_host_terminal: bool = false
+    script_host_terminal_error: Option<str> = .None
+    macro_def_lines: Map<str, (str, u64, u64)> = Map.new()
+    compiling_deferred_keys: Set<str> = Set.new()
+    resource_roots: Vec<str> = []
     pub jit_cache: bbp.vm.jit_method_rt.MethodCache
     pub jit_loops: bbp.vm.numeric_loop.LoopCache
 }
@@ -546,11 +554,209 @@ pub fn MacroHost.jit_mmap_allocated(mh: MacroHost) -> bool {
 }
 
 pub fn MacroHost.collect_garbage(mut mh: MacroHost) {
+    if mh.host_session.is_some() || (std.os.target() is .Wasm) { return }
     if !mh.booted { return }
     let _ = mh.vm.collect_gc()
     mh.last_gc_objs = mh.vm.heap.objs.len()
     mh.last_gc_units = mh.vm.heap.units.len()
     mh.rebind_handles()
+}
+
+pub fn MacroHost.set_resource_roots(mut mh: MacroHost, roots: [str]) {
+    let copy: Vec<str> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() { copy.push(roots[i].clone()) }
+    mh.resource_roots = move copy
+}
+
+pub fn MacroHost.set_timeout_ms(mut mh: MacroHost, timeout_ms: Option<f64>) {
+    mh.script_host_timeout_ms = timeout_ms
+    if std.mem.replace(mut mh.host_session, .None) is .Some(hs) {
+        hs.timeout_ms = timeout_ms
+        mh.host_session = .Some(move hs)
+    }
+}
+
+pub fn MacroHost.reset_deadline(mut mh: MacroHost) needs { light_cljs.host_evaluator.ScriptHost } {
+    mh.script_host_deadline_ms = match mh.script_host_timeout_ms {
+        .Some(ms) => .Some(light_cljs.host_evaluator.ScriptHost.now_ms() + ms)
+        .None => .None
+    }
+    if std.mem.replace(mut mh.host_session, .None) is .Some(hs) {
+        hs.timeout_ms = mh.script_host_timeout_ms
+        hs.deadline_ms = mh.script_host_deadline_ms
+        mh.host_session = .Some(move hs)
+    }
+}
+
+pub fn MacroHost.is_terminal(mh: MacroHost) -> bool {
+    mh.script_host_terminal
+}
+
+pub fn MacroHost.terminal_error(mh: MacroHost) -> Option<str> {
+    match mh.script_host_terminal_error {
+        .Some(m) => .Some(m.clone())
+        .None => .None
+    }
+}
+
+pub fn MacroHost.is_script_host_active(mh: MacroHost) -> bool {
+    mh.host_session.is_some() || (std.os.target() is .Wasm)
+}
+
+pub fn MacroHost.close_script_host(mut mh: MacroHost) needs { light_cljs.host_evaluator.ScriptHost } {
+    if std.mem.replace(mut mh.host_session, .None) is .Some(hs) {
+        hs.close()
+        mh.booted = false
+    }
+}
+
+pub fn MacroHost.record_macro_def_location(mut mh: MacroHost, key: str, path: str, line: u64, col: u64) {
+    mh.macro_def_lines.insert(key.clone(), (path.clone(), line, col))
+}
+
+pub fn MacroHost.macro_def_location(mh: MacroHost, key: str) -> Option<(str, u64, u64)> {
+    match mh.macro_def_lines.get_view(key) {
+        .Some(loc) => .Some((loc.0.clone(), loc.1, loc.2))
+        .None => .None
+    }
+}
+
+pub fn MacroHost.enter_deferred_compile(mut mh: MacroHost, key: str) -> bool {
+    mh.compiling_deferred_keys.insert(key.clone())
+}
+
+pub fn MacroHost.leave_deferred_compile(mut mh: MacroHost, key: str) {
+    let _ = mh.compiling_deferred_keys.remove(key)
+}
+
+pub fn MacroHost.is_compiling_deferred(mh: MacroHost, key: str) -> bool {
+    mh.compiling_deferred_keys.contains(key)
+}
+
+priv fn MacroHost.host_call_raw_simple_sh(
+    mut mh: MacroHost
+    name: str
+    args_json: str
+) -> Result<str, str> needs { light_cljs.host_evaluator.ScriptHost } {
+    let .Some(hs) = std.mem.replace(mut mh.host_session, .None) else {
+        return .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
+    }
+    let res = hs.call_raw(name, args_json)
+    if hs.terminal {
+        mh.script_host_terminal = true
+        if hs.terminal_error is .Some(te) {
+            mh.script_host_terminal_error = .Some(te.clone())
+        }
+    }
+    mh.host_session = .Some(move hs)
+    move res
+}
+
+priv fn MacroHost.host_call_sh(
+    mut mh: MacroHost
+    name: str
+    args_json: str
+) -> Result<str, str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    let .Some(hs) = std.mem.replace(mut mh.host_session, .None) else {
+        return .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
+    }
+    let ctx = std.mem.replace(mut mh.build_ctx, light_cljs.build_services.BuildContext.inactive())
+    let log = std.mem.replace(mut mh.obs_log, light_cljs.dependency_manifest.ObservationLog.empty())
+    let preloaded = std.mem.replace(mut mh.resource_files, Map.new())
+    let file_roots = std.mem.take(mut mh.resource_roots)
+    let macros = std.mem.replace(mut mh.macros, Set.new())
+    let kinds = std.mem.replace(mut mh.prog_kinds_map, Map.new())
+    let ans = std.mem.replace(mut mh.analyzing_ns, "")
+    let supply = light_cljs.build_services.ResourceIo.supply()
+    hs.sync_in_serve(move ctx, .Some(move log), move preloaded, move file_roots, move macros, move kinds, move ans, mh.in_macro_expansion, supply)
+    let call_res = hs.call_raw(name, args_json)
+    let serve_err: Option<str> = match hs.take_out_serve() {
+        .Some((ctx_b, log_b, pre_b, roots_b, mac_b, kinds_b, ans_b, err_b)) => {
+            mh.build_ctx = move ctx_b
+            mh.obs_log = log_b ?? light_cljs.dependency_manifest.ObservationLog.empty()
+            mh.resource_files = move pre_b
+            mh.resource_roots = move roots_b
+            mh.macros = move mac_b
+            mh.prog_kinds_map = move kinds_b
+            mh.analyzing_ns = move ans_b
+            move err_b
+        }
+        .None => .None
+    }
+    if hs.terminal {
+        mh.script_host_terminal = true
+        if hs.terminal_error is .Some(te) {
+            mh.script_host_terminal_error = .Some(te.clone())
+        }
+    }
+    mh.host_session = .Some(move hs)
+    if serve_err is .Some(se) {
+        mh.script_host_terminal = true
+        mh.script_host_terminal_error = .Some(se.clone())
+        return .Err(move se)
+    }
+    move call_res
+}
+
+priv fn MacroHost.ensure_booted_sh(mut mh: MacroHost) -> Result<(), str> needs { light_cljs.host_evaluator.ScriptHost } {
+    if mh.script_host_terminal {
+        return .Err(mh.script_host_terminal_error.clone() ?? "compiler session invalidated after engine or callback failure")
+    }
+    if mh.host_session.is_some() {
+        return .Ok(())
+    }
+    let is_wasm = std.os.target() is .Wasm
+    let use_sh = is_wasm || light_cljs.host_evaluator.ScriptHost.engine().is_some()
+    if use_sh {
+        let hs = light_cljs.host_evaluator.HostSession.open(mh.script_host_timeout_ms)?
+        if mh.script_host_deadline_ms is .Some(dl) {
+            hs.deadline_ms = .Some(dl)
+        }
+        mh.host_session = .Some(move hs)
+        let ckeys = mh.config_entries.keys_view()
+        for ci in 0..ckeys.len() {
+            let ck = ckeys[ci]
+            if mh.config_entries.get_view(ck) is .Some(cv) {
+                let b = std.bytes.Bytes.new()
+                b.push_byte('[')
+                light_cljs.host_evaluator.write_json_str(mut b, ck)
+                b.push_byte(',')
+                light_cljs.host_evaluator.write_json_str(mut b, cv)
+                b.push_byte(']')
+                let _ = mh.host_call_raw_simple_sh("setConfig", b.to_str() ?? "[\"\",\"\"]")?
+            }
+        }
+        let rkeys = mh.resource_files.keys_view()
+        for ri in 0..rkeys.len() {
+            let rk = rkeys[ri]
+            if mh.resource_files.get_view(rk) is .Some(rv) {
+                let b = std.bytes.Bytes.new()
+                b.push_byte('[')
+                light_cljs.host_evaluator.write_json_str(mut b, rk)
+                b.push_byte(',')
+                light_cljs.host_evaluator.write_json_str(mut b, rv)
+                b.push_byte(']')
+                let _ = mh.host_call_raw_simple_sh("setResource", b.to_str() ?? "[\"\",\"\"]")?
+            }
+        }
+        if !mh.assertions_enabled {
+            let _ = mh.host_call_raw_simple_sh("setAssertions", "[false]")?
+        }
+        mh.ensure_emit_assets()
+        mh.booted = true
+        return .Ok(())
+    }
+    if !(std.os.target() is .Wasm) {
+        return mh.ensure_booted()
+    }
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
+}
+
+priv fn MacroHost.host_limits(mh: MacroHost) -> (u64, u64) {
+    match mh.host_session {
+        .Some(hs) => (hs.max_depth, hs.max_nodes)
+        .None => (light_cljs.host_evaluator.DEFAULT_BRIDGE_DEPTH, light_cljs.host_evaluator.DEFAULT_BRIDGE_NODES)
+    }
 }
 
 // Called immediately after GC. Script compaction slides whole scripts toward
@@ -1331,6 +1537,7 @@ priv fn MacroHost.ensure_emit_assets(mut mh: MacroHost) {
 
 pub fn MacroHost.set_record_deltas(mut mh: MacroHost, v: bool) {
     mh.record_deltas = v
+    if mh.host_session.is_some() || (std.os.target() is .Wasm) { return }
     if !v && mh.booted {
         configure_worker_macro_gc(mut mh.vm)
     }
@@ -1411,6 +1618,11 @@ pub fn MacroHost.set_assertions(mut mh: MacroHost, enabled: bool) {
     if mh.record_deltas {
         mh.delta_log.push(.SetAssertions { enabled })
     }
+    if mh.host_session.is_some() {
+        mh.pending_delta_ops.push((.SetAssertions { enabled }, true))
+        return
+    }
+    if std.os.target() is .Wasm { return }
     if mh.booted {
         mh.ensure_handles()
         let v: str = if enabled { "true" } else { "false" }
@@ -1426,6 +1638,11 @@ pub fn MacroHost.set_config(mut mh: MacroHost, k: str, v: str) {
         mh.delta_log.push(.SetConfig { key: k.clone(), val: v.clone() })
     }
     mh.registration_version += 1
+    if mh.host_session.is_some() {
+        mh.pending_delta_ops.push((.SetConfig { key: k.clone(), val: v.clone() }, true))
+        return
+    }
+    if std.os.target() is .Wasm { return }
     if mh.booted {
         mh.ensure_handles()
         let sv = mh.vm.heap.intern_str(v)
@@ -1498,6 +1715,11 @@ pub fn MacroHost.set_resource(mut mh: MacroHost, path: str, content: str) {
         mh.delta_log.push(.SetResource { path: path.clone(), content: content.clone() })
     }
     mh.registration_version += 1
+    if mh.host_session.is_some() {
+        mh.pending_delta_ops.push((.SetResource { path: path.clone(), content: content.clone() }, true))
+        return
+    }
+    if std.os.target() is .Wasm { return }
     if mh.booted {
         mh.ensure_handles()
         if mh.resources_oid != 0 {
@@ -2314,6 +2536,29 @@ pub fn MacroHost.mark_ns_promoted(mut mh: MacroHost, ns: str) -> bool {
     added
 }
 
+pub fn MacroHost.clear_drained_deferred(
+    mut mh: MacroHost
+    placeholder_ei: u64
+    def_key_opt: Option<str>
+) {
+    let _ = mh.deferred_placeholders.remove(placeholder_ei)
+    let _ = mh.deferred_once_placeholders.remove(placeholder_ei)
+    if def_key_opt is .Some(dk) {
+        let should_clear = match mh.deferred_form_by_name.lookup(dk) {
+            .Some(idx) => match mh.deferred_bundles.get_view(idx) {
+                .Some(.Some(df)) => df.placeholder_ei == placeholder_ei
+                _ => false
+            }
+            .None => false
+        }
+        if should_clear {
+            let _ = mh.deferred_form_by_name.remove(dk)
+            let _ = mh.demanded_keys.remove(dk)
+            let _ = mh.on_demand_compiled.remove(dk)
+        }
+    }
+}
+
 pub fn MacroHost.mark_deferred_def(
     mut mh: MacroHost
     ns: str
@@ -2323,6 +2568,8 @@ pub fn MacroHost.mark_deferred_def(
     move form: light_cljs.compiler_data.Form
 ) {
     let key = "$ns/$name"
+    let _ = mh.on_demand_compiled.remove(key)
+    let _ = mh.demanded_keys.remove(key)
     let idx = mh.deferred_bundles.len()
     mh.deferred_bundles.push(.Some(DeferredMacroForm {
         ns: ns.clone()
@@ -2456,13 +2703,33 @@ priv fn MacroHost.capture_needed_def(mut mh: MacroHost) -> Option<str> {
     .None
 }
 
+priv fn decode_eval_unit_reply(ans: str) -> Result<Option<str>, str> {
+    let dummy = light_cljs.compiler_data.DatumArena.new()
+    let oids: Vec<u64> = []
+    match light_cljs.host_evaluator.decode_invoke_reply_json(ans, mut dummy, mut oids)? {
+        .Ok(_) => .Ok(.None)
+        .Need(k) => .Ok(.Some(move k))
+    }
+}
+
 pub fn MacroHost.register_on_demand_def_io(
     mut mh: MacroHost
     key: str
     once: bool
     unit_js: str
 ) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
-    mh.ensure_booted()?
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        mh.register_on_demand_def_sh(key, once, unit_js)
+    }
+}
+
+pub fn MacroHost.register_on_demand_def_sh(
+    mut mh: MacroHost
+    key: str
+    once: bool
+    unit_js: str
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    mh.ensure_booted_sh()?
     if !mh.uses_build_services && unit_js.contains("lightCljsBuild") {
         mh.uses_build_services = true
     }
@@ -2470,27 +2737,51 @@ pub fn MacroHost.register_on_demand_def_io(
     let kq = json_q(key)
     let once_cond: str = if once { "typeof _r[$kq] === 'undefined'" } else { "true" }
     let wrapped = "(__lightInteractiveRuntime) => { const _mh = globalThis.__lightMacroHost; const _r = _mh.roots; const _iKey = $kq; const _iNs = _iKey.indexOf('/') >= 0 ? _iKey.slice(0, _iKey.indexOf('/')) : ''; const _prev = _mh.forcedKeys[_iKey]; _mh.forcedKeys[_iKey] = true; delete _r[_iKey]; _mh.initDepth++; _mh.initStack.push(_iNs); try { const _v = ($unit_js)(__lightInteractiveRuntime); if ($once_cond) { _r[_iKey] = _v; } if (_mh.traceReads) { _mh.wrapTracedRead(_iKey, _r[_iKey]); } } catch (_e) { if (_mh.neededDef !== null) { if (!_prev) delete _mh.forcedKeys[_iKey]; _mh.defineDemand(_iKey); } throw _e; } finally { _mh.initStack.pop(); _mh.initDepth--; } _mh.runTriggers(_iKey); return null; }"
-    mh.ensure_handles()
-    let res = mh.eval_unit_script_io("($wrapped)(globalThis.__lightRt); null;")
-    if mh.capture_needed_def() is .Some(nd) {
-        return .Err("needs deferred def: $nd")
+    if mh.host_session.is_some() {
+        mh.flush_pending_units_sh()?
+        let ans = mh.host_call_sh("evalUnit", light_cljs.host_evaluator.encode_one_str_arg("($wrapped)(globalThis.__lightRt); null;"))?
+        if decode_eval_unit_reply(ans)? is .Some(nd) {
+            mh.last_needed_def = .Some(nd.clone())
+            return .Err("needs deferred def: $nd")
+        }
+        let _ = mh.on_demand_compiled.insert(key.clone())
+        if mh.record_deltas {
+            let d_ns = if key.contains("/") { split_macro_key(key).0 } else { "" }
+            let lazy_js = "(__lightInteractiveRuntime) => { const _r = globalThis.__lightMacroHost.roots; const _v = ($unit_js)(__lightInteractiveRuntime); if ($once_cond) { _r[$kq] = _v; } return null; }"
+            mh.delta_log.push(.DefineLazy {
+                ns: move d_ns
+                names: [key.clone()]
+                triggers: []
+                unit_js: move lazy_js
+                once
+            })
+        }
+        return .Ok(())
     }
-    if res.status != .Returned {
-        return .Err(format_vm_err(mut mh, res, "on-demand macro def fault"))
+    if !(std.os.target() is .Wasm) {
+        mh.ensure_handles()
+        let res = mh.eval_unit_script_io("($wrapped)(globalThis.__lightRt); null;")
+        if mh.capture_needed_def() is .Some(nd) {
+            return .Err("needs deferred def: $nd")
+        }
+        if res.status != .Returned {
+            return .Err(format_vm_err(mut mh, res, "on-demand macro def fault"))
+        }
+        let _ = mh.on_demand_compiled.insert(key.clone())
+        if mh.record_deltas {
+            let d_ns = if key.contains("/") { split_macro_key(key).0 } else { "" }
+            let lazy_js = "(__lightInteractiveRuntime) => { const _r = globalThis.__lightMacroHost.roots; const _v = ($unit_js)(__lightInteractiveRuntime); if ($once_cond) { _r[$kq] = _v; } return null; }"
+            mh.delta_log.push(.DefineLazy {
+                ns: move d_ns
+                names: [key.clone()]
+                triggers: []
+                unit_js: move lazy_js
+                once
+            })
+        }
+        return .Ok(())
     }
-    let _ = mh.on_demand_compiled.insert(key.clone())
-    if mh.record_deltas {
-        let d_ns = if key.contains("/") { split_macro_key(key).0 } else { "" }
-        let lazy_js = "(__lightInteractiveRuntime) => { const _r = globalThis.__lightMacroHost.roots; const _v = ($unit_js)(__lightInteractiveRuntime); if ($once_cond) { _r[$kq] = _v; } return null; }"
-        mh.delta_log.push(.DefineLazy {
-            ns: move d_ns
-            names: [key.clone()]
-            triggers: []
-            unit_js: move lazy_js
-            once
-        })
-    }
-    .Ok(())
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
 }
 
 pub fn MacroHost.register_on_demand_side_effect_io(
@@ -2498,26 +2789,52 @@ pub fn MacroHost.register_on_demand_side_effect_io(
     key: str
     unit_js: str
 ) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
-    mh.ensure_booted()?
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        mh.register_on_demand_side_effect_sh(key, unit_js)
+    }
+}
+
+pub fn MacroHost.register_on_demand_side_effect_sh(
+    mut mh: MacroHost
+    key: str
+    unit_js: str
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    mh.ensure_booted_sh()?
     if !mh.uses_build_services && unit_js.contains("lightCljsBuild") {
         mh.uses_build_services = true
     }
     mh.note_unit_ns_reg(unit_js)
     let kq = json_q(key)
     let wrapped = "(__lightInteractiveRuntime) => { const _mh = globalThis.__lightMacroHost; const _r = _mh.roots; const _iKey = $kq; const _iNs = _iKey.indexOf('/') >= 0 ? _iKey.slice(0, _iKey.indexOf('/')) : ''; const _prev = _mh.forcedKeys[_iKey]; _mh.forcedKeys[_iKey] = true; delete _r[_iKey]; _mh.initDepth++; _mh.initStack.push(_iNs); try { ($unit_js)(__lightInteractiveRuntime); _r[_iKey] = true; } catch (_e) { if (_mh.neededDef !== null) { if (!_prev) delete _mh.forcedKeys[_iKey]; _mh.defineDemand(_iKey); } throw _e; } finally { _mh.initStack.pop(); _mh.initDepth--; } return null; }"
-    mh.ensure_handles()
-    let res = mh.eval_unit_script_io("($wrapped)(globalThis.__lightRt); null;")
-    if mh.capture_needed_def() is .Some(nd) {
-        return .Err("needs deferred def: $nd")
+    if mh.host_session.is_some() {
+        mh.flush_pending_units_sh()?
+        let ans = mh.host_call_sh("evalUnit", light_cljs.host_evaluator.encode_one_str_arg("($wrapped)(globalThis.__lightRt); null;"))?
+        if decode_eval_unit_reply(ans)? is .Some(nd) {
+            mh.last_needed_def = .Some(nd.clone())
+            return .Err("needs deferred def: $nd")
+        }
+        let _ = mh.on_demand_compiled.insert(key.clone())
+        if mh.record_deltas {
+            mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
+        }
+        return .Ok(())
     }
-    if res.status != .Returned {
-        return .Err(format_vm_err(mut mh, res, "on-demand macro side-effect fault"))
+    if !(std.os.target() is .Wasm) {
+        mh.ensure_handles()
+        let res = mh.eval_unit_script_io("($wrapped)(globalThis.__lightRt); null;")
+        if mh.capture_needed_def() is .Some(nd) {
+            return .Err("needs deferred def: $nd")
+        }
+        if res.status != .Returned {
+            return .Err(format_vm_err(mut mh, res, "on-demand macro side-effect fault"))
+        }
+        let _ = mh.on_demand_compiled.insert(key.clone())
+        if mh.record_deltas {
+            mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
+        }
+        return .Ok(())
     }
-    let _ = mh.on_demand_compiled.insert(key.clone())
-    if mh.record_deltas {
-        mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
-    }
-    .Ok(())
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
 }
 
 pub fn MacroHost.register_on_demand_bundle_io(
@@ -2528,7 +2845,20 @@ pub fn MacroHost.register_on_demand_bundle_io(
     unit_js: str
     is_side_effect: bool
 ) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
-    mh.ensure_booted()?
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        mh.register_on_demand_bundle_sh(ns, names, trigger_keys, unit_js, is_side_effect)
+    }
+}
+
+pub fn MacroHost.register_on_demand_bundle_sh(
+    mut mh: MacroHost
+    ns: str
+    names: [str]
+    trigger_keys: [str]
+    unit_js: str
+    is_side_effect: bool
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    mh.ensure_booted_sh()?
     if !mh.uses_build_services && unit_js.contains("lightCljsBuild") {
         mh.uses_build_services = true
     }
@@ -2546,31 +2876,59 @@ pub fn MacroHost.register_on_demand_bundle_io(
         let ns_q = json_q(ns)
         "(__lightInteractiveRuntime) => { const _mh = globalThis.__lightMacroHost; _mh.initDepth++; _mh.initStack.push($ns_q); try { ($unit_js)(__lightInteractiveRuntime); } finally { _mh.initStack.pop(); _mh.initDepth--; } return null; }"
     }
-    mh.ensure_handles()
-    let res = mh.eval_unit_script_io("($wrapped)(globalThis.__lightRt); null;")
-    if mh.capture_needed_def() is .Some(nd) {
-        return .Err("needs deferred def: $nd")
-    }
-    if res.status != .Returned {
-        return .Err(format_vm_err(mut mh, res, "on-demand macro bundle fault"))
-    }
-    for i in 0..names.len() {
-        let _ = mh.on_demand_compiled.insert(names[i].clone())
-    }
-    if mh.record_deltas {
-        if !names.is_empty() {
-            mh.delta_log.push(.DefineLazy {
-                ns: ns.clone()
-                names: clone_str_vec(names)
-                triggers: clone_str_vec(trigger_keys)
-                unit_js: unit_js.clone()
-                once: false
-            })
-        } else {
-            mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
+    if mh.host_session.is_some() {
+        mh.flush_pending_units_sh()?
+        let ans = mh.host_call_sh("evalUnit", light_cljs.host_evaluator.encode_one_str_arg("($wrapped)(globalThis.__lightRt); null;"))?
+        if decode_eval_unit_reply(ans)? is .Some(nd) {
+            mh.last_needed_def = .Some(nd.clone())
+            return .Err("needs deferred def: $nd")
         }
+        for i in 0..names.len() {
+            let _ = mh.on_demand_compiled.insert(names[i].clone())
+        }
+        if mh.record_deltas {
+            if !names.is_empty() {
+                mh.delta_log.push(.DefineLazy {
+                    ns: ns.clone()
+                    names: clone_str_vec(names)
+                    triggers: clone_str_vec(trigger_keys)
+                    unit_js: unit_js.clone()
+                    once: false
+                })
+            } else {
+                mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
+            }
+        }
+        return .Ok(())
     }
-    .Ok(())
+    if !(std.os.target() is .Wasm) {
+        mh.ensure_handles()
+        let res = mh.eval_unit_script_io("($wrapped)(globalThis.__lightRt); null;")
+        if mh.capture_needed_def() is .Some(nd) {
+            return .Err("needs deferred def: $nd")
+        }
+        if res.status != .Returned {
+            return .Err(format_vm_err(mut mh, res, "on-demand macro bundle fault"))
+        }
+        for i in 0..names.len() {
+            let _ = mh.on_demand_compiled.insert(names[i].clone())
+        }
+        if mh.record_deltas {
+            if !names.is_empty() {
+                mh.delta_log.push(.DefineLazy {
+                    ns: ns.clone()
+                    names: clone_str_vec(names)
+                    triggers: clone_str_vec(trigger_keys)
+                    unit_js: unit_js.clone()
+                    once: false
+                })
+            } else {
+                mh.delta_log.push(.EvalUnit { unit_js: move wrapped, gsp: [] })
+            }
+        }
+        return .Ok(())
+    }
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
 }
 
 @overflow(wrap)
@@ -2860,6 +3218,109 @@ pub fn MacroHost.queue_units(
     mh.deferred_placeholder_names.clear()
     mh.deferred_placeholder_triggers.clear()
     mh.deferred_se_triggers.clear()
+}
+
+priv fn flush_eval_batch_sh(
+    mut mh: MacroHost
+    mut batch_units: Vec<str>
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    if batch_units.is_empty() { return .Ok(()) }
+    if mh.host_session.is_some() {
+        let units = std.mem.replace(mut batch_units, [])
+        let b = std.bytes.Bytes.new()
+        b.push_byte('[')
+        light_cljs.host_evaluator.write_json_str_array(mut b, units.view_of())
+        b.push_byte(']')
+        let ans = mh.host_call_sh("evalUnitBatch", b.to_str() ?? "[[]]")?
+        if decode_eval_unit_reply(ans)? is .Some(nd) {
+            mh.last_needed_def = .Some(nd.clone())
+            return .Err("needs deferred def: $nd")
+        }
+        return .Ok(())
+    }
+    if !(std.os.target() is .Wasm) {
+        return flush_eval_batch_io(mut mh, mut batch_units)
+    }
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
+}
+
+priv fn MacroHost.flush_pending_units_sh(
+    mut mh: MacroHost
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    if mh.host_session.is_some() {
+        if !mh.pending_delta_ops.is_empty() {
+            let ops = std.mem.replace(mut mh.pending_delta_ops, [])
+            mh.pending_lazy_slot.clear()
+            mh.pending_se_dedup.clear()
+            let batch: Vec<str> = []
+            for i in 0..ops.len() {
+                match ops[i].0 {
+                    .EvalUnit { unit_js, .. } => batch.push(unit_js.clone())
+                    .SetGensymScope { scope_id, sub } => {
+                        flush_eval_batch_sh(mut mh, mut batch)?
+                        let b = std.bytes.Bytes.new()
+                        b.push_byte('[')
+                        light_cljs.host_evaluator.write_json_str(mut b, "${scope_id}_${sub}_")
+                        b.push_str(",0]")
+                        let _ = mh.host_call_sh("setGensymScope", b.to_str() ?? "[\"\",0]")?
+                    }
+                    .SetAssertions { enabled } => {
+                        flush_eval_batch_sh(mut mh, mut batch)?
+                        mh.assertions_enabled = enabled
+                        let v: str = if enabled { "[true]" } else { "[false]" }
+                        let _ = mh.host_call_sh("setAssertions", v)?
+                    }
+                    .SetConfig { key, val } => {
+                        flush_eval_batch_sh(mut mh, mut batch)?
+                        let b = std.bytes.Bytes.new()
+                        b.push_byte('[')
+                        light_cljs.host_evaluator.write_json_str(mut b, key)
+                        b.push_byte(',')
+                        light_cljs.host_evaluator.write_json_str(mut b, val)
+                        b.push_byte(']')
+                        let _ = mh.host_call_sh("setConfig", b.to_str() ?? "[\"\",\"\"]")?
+                    }
+                    .SetResource { path, content } => {
+                        flush_eval_batch_sh(mut mh, mut batch)?
+                        let b = std.bytes.Bytes.new()
+                        b.push_byte('[')
+                        light_cljs.host_evaluator.write_json_str(mut b, path)
+                        b.push_byte(',')
+                        light_cljs.host_evaluator.write_json_str(mut b, content)
+                        b.push_byte(']')
+                        let _ = mh.host_call_sh("setResource", b.to_str() ?? "[\"\",\"\"]")?
+                    }
+                    _ => {
+                        flush_eval_batch_sh(mut mh, mut batch)?
+                        mh.apply_helper_op_sh(ops[i].0)?
+                    }
+                }
+                if !ops[i].1 && mh.record_deltas {
+                    mh.delta_log.push(clone_delta_op(ops[i].0))
+                }
+            }
+            flush_eval_batch_sh(mut mh, mut batch)?
+        }
+        if !mh.pending_units.is_empty() {
+            let units = std.mem.replace(mut mh.pending_units, [])
+            for i in 0..units.len() {
+                let (unit, logged) = units[i]
+                let ans = mh.host_call_sh("evalUnit", light_cljs.host_evaluator.encode_one_str_arg("globalThis.__lightMacroHost.initDepth++; try { ($unit)(globalThis.__lightRt); } finally { globalThis.__lightMacroHost.initDepth--; } null;"))?
+                if decode_eval_unit_reply(ans)? is .Some(nd) {
+                    mh.last_needed_def = .Some(nd.clone())
+                    return .Err("needs deferred def: $nd")
+                }
+                if !logged && mh.record_deltas {
+                    mh.delta_log.push(.EvalUnit { unit_js: unit.clone(), gsp: [] })
+                }
+            }
+        }
+        return .Ok(())
+    }
+    if !(std.os.target() is .Wasm) {
+        return mh.flush_pending_units_io()
+    }
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
 }
 
 priv fn MacroHost.flush_pending_units_io(mut mh: MacroHost) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
@@ -3323,6 +3784,7 @@ priv fn MacroHost.ensure_booted(mut mh: MacroHost) -> Result<(), str> {
 
 pub fn MacroHost.set_memory_limit(mut mh: MacroHost, limit: Option<u64>) {
     mh.memory_limit = limit
+    if mh.host_session.is_some() || (std.os.target() is .Wasm) { return }
     if mh.booted {
         mh.vm.set_limits(limit, .None)
     }
@@ -3330,6 +3792,7 @@ pub fn MacroHost.set_memory_limit(mut mh: MacroHost, limit: Option<u64>) {
 
 pub fn MacroHost.set_trace_reads(mut mh: MacroHost, on: bool) {
     mh.trace_reads = on
+    if mh.host_session.is_some() || (std.os.target() is .Wasm) { return }
     if mh.booted && mh.mh_oid != 0 {
         mh.vm.heap.set_prop_own_flags(mh.mh_oid.to_u64(), "traceReads", bbp.vm.value.boolean(on), true)
     }
@@ -3337,6 +3800,9 @@ pub fn MacroHost.set_trace_reads(mut mh: MacroHost, on: bool) {
 
 pub fn MacroHost.take_trace_events(mut mh: MacroHost) -> Vec<(u8, str, bool)> {
     let out: Vec<(u8, str, bool)> = []
+    if mh.host_session.is_some() || (std.os.target() is .Wasm) {
+        return out
+    }
     if !mh.trace_reads || !mh.booted || mh.mh_oid == 0 {
         return out
     }
@@ -6279,11 +6745,11 @@ pub fn MacroHost.note_macro_reg_frontier(mut mh: MacroHost, frontier: u64) {
     }
 }
 
-priv fn MacroHost.sync_caller_reader_ctx_io(
+priv fn MacroHost.sync_caller_reader_ctx_sh(
     mut mh: MacroHost
     prog: light_cljs.ir.Program
     caller_ns: str
-) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     if !mh.uses_ns_reg || caller_ns.is_empty() { return .Ok(()) }
     let limit = if mh.macro_reg_frontier < prog.namespaces.len() { mh.macro_reg_frontier } else { prog.namespaces.len() }
     for i in 0..limit {
@@ -6330,7 +6796,17 @@ priv fn MacroHost.sync_caller_reader_ctx_io(
         bindings: move bindings
         added: false
     }
-    mh.apply_helper_op_io(op)
+    mh.apply_helper_op_sh(op)
+}
+
+priv fn MacroHost.sync_caller_reader_ctx_io(
+    mut mh: MacroHost
+    prog: light_cljs.ir.Program
+    caller_ns: str
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        mh.sync_caller_reader_ctx_sh(prog, caller_ns)
+    }
 }
 
 priv fn MacroHost.sync_ns_registration(
@@ -6339,25 +6815,47 @@ priv fn MacroHost.sync_ns_registration(
     manifest: light_cljs.runtime_manifest.RuntimeManifest
     booted_eval: bool
 ) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        mh.sync_ns_registration_sh(prog, manifest, booted_eval)
+    }
+}
+
+priv fn MacroHost.sync_ns_registration_sh(
+    mut mh: MacroHost
+    prog: light_cljs.ir.Program
+    manifest: light_cljs.runtime_manifest.RuntimeManifest
+    booted_eval: bool
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     let _ = manifest
     let ns_len = prog.namespaces.len()
     let limit = if mh.macro_reg_frontier < ns_len { mh.macro_reg_frontier } else { ns_len }
     if !mh.uses_ns_reg {
         if booted_eval && limit > mh.synced_created_ns {
-            mh.ensure_handles()
             let create_names: Vec<str> = Vec.with_capacity(limit - mh.synced_created_ns)
             for ni in mh.synced_created_ns..limit {
                 create_names.push(prog.namespaces[ni].clone())
             }
-            mh.vm.heap.gc_inhibit += 1
-            let arr_v = intern_str_arr(mut mh.vm.heap, create_names.view_of())
-            mh.vm.heap.gc_inhibit -= 1
-            let args: [bbp.vm.value.Value] = [arr_v]
-            let res = mh.call_fn_io(mh.ensure_created_ns_fn, mh.mh_val, args)
-            if res.status != .Returned {
-                return .Err(format_vm_err(mut mh, res, "macro namespace create fault"))
+            if mh.host_session.is_some() {
+                let b = std.bytes.Bytes.new()
+                b.push_byte('[')
+                light_cljs.host_evaluator.write_json_str_array(mut b, create_names.view_of())
+                b.push_byte(']')
+                let _ = mh.host_call_sh("ensureCreatedNs", b.to_str() ?? "[[]]")?
+                mh.synced_created_ns = limit
+                return .Ok(())
             }
-            mh.synced_created_ns = limit
+            if !(std.os.target() is .Wasm) {
+                mh.ensure_handles()
+                mh.vm.heap.gc_inhibit += 1
+                let arr_v = intern_str_arr(mut mh.vm.heap, create_names.view_of())
+                mh.vm.heap.gc_inhibit -= 1
+                let args: [bbp.vm.value.Value] = [arr_v]
+                let res = mh.call_fn_io(mh.ensure_created_ns_fn, mh.mh_val, args)
+                if res.status != .Returned {
+                    return .Err(format_vm_err(mut mh, res, "macro namespace create fault"))
+                }
+                mh.synced_created_ns = limit
+            }
         }
         return .Ok(())
     }
@@ -6477,7 +6975,7 @@ priv fn MacroHost.sync_ns_registration(
             added: false
         }
         if booted_eval {
-            mh.apply_helper_op_io(op)?
+            mh.apply_helper_op_sh(op)?
         } else {
             mh.pending_delta_ops.push((clone_delta_op(op), true))
         }
@@ -6499,7 +6997,7 @@ priv fn MacroHost.sync_ns_registration(
             added: true
         }
         if booted_eval {
-            mh.apply_helper_op_io(op)?
+            mh.apply_helper_op_sh(op)?
         } else {
             mh.pending_delta_ops.push((clone_delta_op(op), true))
         }
@@ -6521,21 +7019,6 @@ priv fn name_key_str(n: light_cljs.compiler_data.Name) -> str {
         .Some(ns_u) => "${light_cljs.compiler_data.utf16_to_utf8_lossy(ns_u)}/$nm"
         .None => move nm
     }
-}
-
-priv fn core_kind_name(bname: str) -> str {
-    let provided = light_cljs.core_fn_id.CoreFnId.resolve(bname).is_some()
-    let is_fn = provided && match light_cljs.core_tables.core_metadata(bname) {
-        .Some(m) => m.contains(":arglists ([")
-        .None => false
-    }
-    if is_fn { return "fn-var" }
-    let is_mac = light_cljs.compiler_names.core_macro(bname)
-        || light_cljs.compiler_names.is_declaration_macro(bname)
-        || light_cljs.compiler_names.is_definition_macro("cljs.core", bname)
-    if is_mac { return "macro" }
-    if provided { return "var" }
-    "unresolved"
 }
 
 priv fn split_req_5(s: str) -> Vec<str> {
@@ -6592,7 +7075,7 @@ priv fn classify_in_bridge(mut st: BuildBridgeState, target: str) -> Result<str,
     let ns_part = target[0..pos].clone()
     let nm_part = target[(pos + 1)..target.len()].clone()
     if ns_part == "cljs.core" || ns_part == "clojure.core" {
-        return .Ok(core_kind_name(nm_part))
+        return .Ok(light_cljs.host_evaluator.core_kind_name(nm_part))
     }
     let kind: str = if st.macros.contains(target) {
         "macro"
@@ -6953,6 +7436,95 @@ priv fn intern_str_arr(mut h: bbp.vm.eval_core.VmHeap, xs: [str]) -> bbp.vm.valu
     push_arr(mut h, move elems)
 }
 
+priv fn MacroHost.apply_helper_op_sh(
+    mut mh: MacroHost
+    op: MacroDeltaOp
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    if mh.host_session.is_some() {
+        return match op {
+            .DefineLazy { ns, names, triggers, unit_js, once } => {
+                let b = std.bytes.Bytes.new()
+                b.push_byte('[')
+                light_cljs.host_evaluator.write_json_str(mut b, ns)
+                b.push_byte(',')
+                light_cljs.host_evaluator.write_json_str_array(mut b, names.view_of())
+                if triggers.is_empty() {
+                    b.push_byte(',')
+                    light_cljs.host_evaluator.write_json_str(mut b, unit_js)
+                    b.push_str(if once { ",true]" } else { ",false]" })
+                    let _ = mh.host_call_sh("defineLazy", b.to_str() ?? "[\"\",[],\"\",false]")?
+                } else {
+                    b.push_byte(',')
+                    light_cljs.host_evaluator.write_json_str_array(mut b, triggers.view_of())
+                    b.push_byte(',')
+                    light_cljs.host_evaluator.write_json_str(mut b, unit_js)
+                    b.push_str(if once { ",true]" } else { ",false]" })
+                    let _ = mh.host_call_sh("defineLazyWithTriggers", b.to_str() ?? "[\"\",[],[],\"\",false]")?
+                }
+                .Ok(())
+            }
+            .DefineDemand { key, triggers } => {
+                let b = std.bytes.Bytes.new()
+                b.push_byte('[')
+                light_cljs.host_evaluator.write_json_str(mut b, key)
+                if triggers.is_empty() {
+                    b.push_byte(']')
+                    let _ = mh.host_call_sh("defineDemand", b.to_str() ?? "[\"\"]")?
+                } else {
+                    b.push_byte(',')
+                    light_cljs.host_evaluator.write_json_str_array(mut b, triggers.view_of())
+                    b.push_byte(']')
+                    let _ = mh.host_call_sh("defineDemandWithTriggers", b.to_str() ?? "[\"\",[]]")?
+                }
+                .Ok(())
+            }
+            .AddTrigger { ns, triggers, unit_js } => {
+                let b = std.bytes.Bytes.new()
+                b.push_byte('[')
+                light_cljs.host_evaluator.write_json_str_array(mut b, triggers.view_of())
+                b.push_byte(',')
+                light_cljs.host_evaluator.write_json_str(mut b, unit_js)
+                b.push_byte(',')
+                light_cljs.host_evaluator.write_json_str(mut b, ns)
+                b.push_byte(']')
+                let _ = mh.host_call_sh("addTriggerSrc", b.to_str() ?? "[[],\"\",\"\"]")?
+                .Ok(())
+            }
+            .AddNsSideEffect { ns, unit_js } => {
+                let b = std.bytes.Bytes.new()
+                b.push_byte('[')
+                light_cljs.host_evaluator.write_json_str(mut b, ns)
+                b.push_byte(',')
+                light_cljs.host_evaluator.write_json_str(mut b, unit_js)
+                b.push_byte(']')
+                let _ = mh.host_call_sh("addNsSideEffect", b.to_str() ?? "[\"\",\"\"]")?
+                .Ok(())
+            }
+            .SyncReaderNs { ns, aliases, refers, excludes, bindings, added } => {
+                let b = std.bytes.Bytes.new()
+                b.push_byte('[')
+                light_cljs.host_evaluator.write_json_str(mut b, ns)
+                b.push_byte(',')
+                light_cljs.host_evaluator.write_json_str_array(mut b, aliases.view_of())
+                b.push_byte(',')
+                light_cljs.host_evaluator.write_json_str_array(mut b, refers.view_of())
+                b.push_byte(',')
+                light_cljs.host_evaluator.write_json_str_array(mut b, excludes.view_of())
+                b.push_byte(',')
+                light_cljs.host_evaluator.write_json_str_array(mut b, bindings.view_of())
+                b.push_str(if added { ",true]" } else { ",false]" })
+                let _ = mh.host_call_sh("syncReaderNs", b.to_str() ?? "[\"\",[],[],[],[],false]")?
+                .Ok(())
+            }
+            _ => .Ok(())
+        }
+    }
+    if !(std.os.target() is .Wasm) {
+        return mh.apply_helper_op_io(op)
+    }
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
+}
+
 priv fn MacroHost.apply_helper_op_io(
     mut mh: MacroHost
     op: MacroDeltaOp
@@ -7075,9 +7647,19 @@ priv fn MacroHost.sync_definitions_impl_io(
     prog: light_cljs.ir.Program
     eval_now: bool
 ) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        mh.sync_definitions_impl_sh(prog, eval_now)
+    }
+}
+
+priv fn MacroHost.sync_definitions_impl_sh(
+    mut mh: MacroHost
+    prog: light_cljs.ir.Program
+    eval_now: bool
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     if eval_now {
         mh.activate_watch_units(prog)
-        mh.flush_pending_units_io()?
+        mh.flush_pending_units_sh()?
     } else {
         mh.ensure_emit_assets()
         for i in 0..mh.pending_units.len() {
@@ -7255,7 +7837,7 @@ priv fn MacroHost.sync_definitions_impl_io(
                                 if is_ch || mh.macro_dep_ns.contains(dk_ns) || (!d_ns.is_empty() && mh.macro_dep_ns.contains(d_ns)) {
                                     let op = MacroDeltaOp.DefineDemand { key: dk.clone(), triggers: [] }
                                     if eval_now {
-                                        mh.apply_helper_op_io(op)?
+                                        mh.apply_helper_op_sh(op)?
                                     } else {
                                         mh.pending_delta_ops.push((clone_delta_op(op), true))
                                     }
@@ -7280,7 +7862,7 @@ priv fn MacroHost.sync_definitions_impl_io(
                                         if is_ch || (!se_ns.is_empty() && mh.macro_dep_ns.contains(se_ns)) {
                                             let op = MacroDeltaOp.DefineDemand { key: dk.clone(), triggers: clone_str_vec(tkeys.view_of()) }
                                             if eval_now {
-                                                mh.apply_helper_op_io(op)?
+                                                mh.apply_helper_op_sh(op)?
                                             } else {
                                                 mh.pending_delta_ops.push((clone_delta_op(op), true))
                                             }
@@ -7410,7 +7992,7 @@ priv fn MacroHost.sync_definitions_impl_io(
                             once: info.once
                         }
                         if eval_now {
-                            mh.apply_helper_op_io(op)?
+                            mh.apply_helper_op_sh(op)?
                         } else {
                             mh.pending_delta_ops.push((clone_delta_op(op), true))
                         }
@@ -7442,7 +8024,7 @@ priv fn MacroHost.sync_definitions_impl_io(
                         .AddNsSideEffect { ns: info.ns.clone(), unit_js: move unit }
                     }
                     if eval_now {
-                        mh.apply_helper_op_io(op)?
+                        mh.apply_helper_op_sh(op)?
                     } else {
                         mh.pending_delta_ops.push((clone_delta_op(op), true))
                     }
@@ -7456,7 +8038,7 @@ priv fn MacroHost.sync_definitions_impl_io(
         }
         mh.active_undrained_eis = move next_active
     }
-    mh.sync_ns_registration(prog, manifest, eval_now)?
+    mh.sync_ns_registration_sh(prog, manifest, eval_now)?
     mh.synced_expr_cursor = prog.exprs.len()
     .Ok(())
 }
@@ -7471,6 +8053,10 @@ pub fn MacroHost.sync_definitions_io(mut mh: MacroHost, prog: light_cljs.ir.Prog
     mh.sync_definitions_impl_io(prog, true)
 }
 
+pub fn MacroHost.sync_definitions_sh(mut mh: MacroHost, prog: light_cljs.ir.Program) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    mh.sync_definitions_impl_sh(prog, true)
+}
+
 pub fn MacroHost.sync_definitions_delta(mut mh: MacroHost, prog: light_cljs.ir.Program) -> Result<(), str> {
     provide { light_cljs.build_services.ResourceIo.Absent } {
         mh.sync_definitions_delta_io(prog)
@@ -7482,6 +8068,13 @@ pub fn MacroHost.sync_definitions_delta_io(mut mh: MacroHost, prog: light_cljs.i
         return mh.sync_definitions_io(prog)
     }
     mh.sync_definitions_impl_io(prog, false)
+}
+
+pub fn MacroHost.sync_definitions_delta_sh(mut mh: MacroHost, prog: light_cljs.ir.Program) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    if mh.booted {
+        return mh.sync_definitions_sh(prog)
+    }
+    mh.sync_definitions_impl_sh(prog, false)
 }
 
 priv fn flush_eval_batch_io(mut mh: MacroHost, mut batch_units: Vec<str>) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
@@ -7638,6 +8231,29 @@ pub fn MacroHost.apply_delta_slice_io(mut mh: MacroHost, ops: [MacroDeltaOp]) ->
         }
     }
     .Ok(())
+}
+
+priv fn MacroHost.ensure_macro_installed_sh(
+    mut mh: MacroHost
+    key: str
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    if mh.host_session.is_some() {
+        let _ = mh.pending_macro_gsp.remove(key)
+        if mh.pending_macros.remove(key) is .Some(unit) {
+            let b = std.bytes.Bytes.new()
+            b.push_byte('[')
+            light_cljs.host_evaluator.write_json_str(mut b, key)
+            b.push_byte(',')
+            light_cljs.host_evaluator.write_json_str(mut b, unit)
+            b.push_byte(']')
+            let _ = mh.host_call_sh("registerMacro", b.to_str() ?? "[\"\",\"\"]")?
+        }
+        return .Ok(())
+    }
+    if !(std.os.target() is .Wasm) {
+        return mh.ensure_macro_installed_io(key)
+    }
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
 }
 
 priv fn MacroHost.ensure_macro_installed_io(mut mh: MacroHost, key: str) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
@@ -7814,11 +8430,112 @@ pub fn MacroHost.expand_macro_fast_at(
     col: u64
 ) -> Result<light_cljs.compiler_data.Form, str> {
     provide { light_cljs.build_services.ResourceIo.Absent } {
-        mh.expand_macro_fast_at_io(key, prog, form, form_root, env_static, locals, ctx_tag, line, col)
+        provide { light_cljs.host_evaluator.ScriptHost.None } {
+            mh.expand_macro_fast_at_sh(key, prog, form, form_root, env_static, locals, ctx_tag, line, col)
+        }
     }
 }
 
-pub fn MacroHost.expand_macro_fast_at_io(
+pub fn MacroHost.expand_macro_fast_at_sh(
+    mut mh: MacroHost
+    key: str
+    prog: light_cljs.ir.Program
+    form: light_cljs.compiler_data.Form
+    form_root: light_cljs.compiler_data.FormId
+    env_static: MacroEnvStatic
+    locals: [str]
+    ctx_tag: u8
+    line: u64
+    col: u64
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    mh.ensure_booted_sh()?
+    mh.sync_definitions_sh(prog)?
+    mh.ensure_macro_installed_sh(key)?
+    if mh.host_session.is_some() {
+        if mh.cached_env_sig != env_static.sig || mh.cached_env_ns != env_static.ns {
+            let eb = std.bytes.Bytes.new()
+            eb.push_byte('[')
+            light_cljs.host_evaluator.write_json_str(mut eb, env_static.ns)
+            eb.push_byte(',')
+            light_cljs.host_evaluator.write_json_str(mut eb, env_static.file)
+            eb.push_str(",[")
+            for i in 0..env_static.req_pairs.len() {
+                if i > 0 { eb.push_byte(',') }
+                light_cljs.host_evaluator.write_json_str(mut eb, env_static.req_pairs[i].0)
+                eb.push_byte(',')
+                light_cljs.host_evaluator.write_json_str(mut eb, env_static.req_pairs[i].1)
+            }
+            eb.push_str("],[")
+            for i in 0..env_static.refers.len() {
+                if i > 0 { eb.push_byte(',') }
+                light_cljs.host_evaluator.write_json_str(mut eb, env_static.refers[i].0)
+                eb.push_byte(',')
+                light_cljs.host_evaluator.write_json_str(mut eb, env_static.refers[i].1)
+                eb.push_byte(',')
+                light_cljs.host_evaluator.write_json_str(mut eb, env_static.refers[i].2)
+            }
+            eb.push_str("],")
+            light_cljs.host_evaluator.write_json_str_array(mut eb, env_static.excludes.view_of())
+            eb.push_byte(']')
+            let _ = mh.host_call_sh("setEnvBase", eb.to_str() ?? "[\"\",\"\",[],[],[]]")?
+            mh.cached_env_ns = env_static.ns.clone()
+            mh.cached_env_sig = env_static.sig
+            mh.sync_caller_reader_ctx_sh(prog, env_static.ns)?
+        }
+        let (max_d, max_n) = mh.host_limits()
+        let ab = std.bytes.Bytes.new()
+        ab.push_byte('[')
+        light_cljs.host_evaluator.write_json_str(mut ab, key)
+        ab.push_byte(',')
+        light_cljs.host_evaluator.write_datum_desc_json(mut ab, form.arena, form.data[form_root.index], true)
+        ab.push_byte(',')
+        if locals.is_empty() {
+            ab.push_str("null")
+        } else {
+            light_cljs.host_evaluator.write_json_str_array(mut ab, locals)
+        }
+        ab.push_byte(',')
+        ab.push_u64(ctx_tag.to_u64())
+        ab.push_byte(',')
+        ab.push_u64(line)
+        ab.push_byte(',')
+        ab.push_u64(col)
+        ab.push_byte(',')
+        ab.push_u64(max_d)
+        ab.push_byte(',')
+        ab.push_u64(max_n)
+        ab.push_byte(']')
+        let prev_exp = mh.in_macro_expansion
+        let prev_ns = mh.analyzing_ns.clone()
+        mh.in_macro_expansion = true
+        if mh.analyzing_ns.is_empty() && !env_static.ns.is_empty() {
+            mh.analyzing_ns = env_static.ns.clone()
+        }
+        let call_res = mh.host_call_sh("invokeFast", ab.to_str() ?? "[]")
+        mh.macro_call_count += 1
+        mh.in_macro_expansion = prev_exp
+        mh.analyzing_ns = move prev_ns
+        let ans = call_res?
+        let out_arena = light_cljs.compiler_data.DatumArena.new()
+        let orig_ids: Vec<u64> = []
+        let out_id = match light_cljs.host_evaluator.decode_invoke_reply_json(ans, mut out_arena, mut orig_ids)? {
+            .Need(nd) => {
+                mh.last_needed_def = .Some(nd.clone())
+                return .Err("needs deferred def: $nd")
+            }
+            .Ok(id) => id
+        }
+        let (m_ns, m_name) = split_macro_key(key)
+        let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
+        return .Ok(build_expansion_form(move out_arena, out_id, form, form_root, origin, mut orig_ids))
+    }
+    if !(std.os.target() is .Wasm) {
+        return mh.expand_macro_fast_at_bbp_io(key, prog, form, form_root, env_static, locals, ctx_tag, line, col)
+    }
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
+}
+
+priv fn MacroHost.expand_macro_fast_at_bbp_io(
     mut mh: MacroHost
     key: str
     prog: light_cljs.ir.Program
@@ -7987,6 +8704,61 @@ pub fn MacroHost.expand_core_js_obj_io(
     line: u64
     col: u64
 ) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        mh.expand_core_js_obj_sh(form, env_static, locals, ctx_tag, line, col)
+    }
+}
+
+pub fn MacroHost.expand_core_js_obj_sh(
+    mut mh: MacroHost
+    form: light_cljs.compiler_data.Form
+    env_static: MacroEnvStatic
+    locals: [str]
+    ctx_tag: u8
+    line: u64
+    col: u64
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    mh.ensure_booted_sh()?
+    if mh.host_session.is_some() {
+        mh.flush_pending_units_sh()?
+        let (max_d, max_n) = mh.host_limits()
+        let ab = std.bytes.Bytes.new()
+        ab.push_str("[\"cljs.core/js-obj\",")
+        light_cljs.host_evaluator.write_datum_desc_json(mut ab, form.arena, form.data[form.root.index], true)
+        ab.push_str(",[8,[]],")
+        ab.push_u64(max_d)
+        ab.push_byte(',')
+        ab.push_u64(max_n)
+        ab.push_byte(']')
+        let ans = mh.host_call_sh("invoke", ab.to_str() ?? "[]")?
+        mh.macro_call_count += 1
+        let out_arena = light_cljs.compiler_data.DatumArena.new()
+        let orig_ids: Vec<u64> = []
+        let out_id = match light_cljs.host_evaluator.decode_invoke_reply_json(ans, mut out_arena, mut orig_ids)? {
+            .Need(nd) => {
+                mh.last_needed_def = .Some(nd.clone())
+                return .Err("needs deferred def: $nd")
+            }
+            .Ok(id) => id
+        }
+        let origin = light_cljs.compiler_data.Name.new(.Some("cljs.core"), "js-obj")
+        return .Ok(build_expansion_form(move out_arena, out_id, form, form.root, origin, mut orig_ids))
+    }
+    if !(std.os.target() is .Wasm) {
+        return mh.expand_core_js_obj_bbp_io(form, env_static, locals, ctx_tag, line, col)
+    }
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
+}
+
+priv fn MacroHost.expand_core_js_obj_bbp_io(
+    mut mh: MacroHost
+    form: light_cljs.compiler_data.Form
+    env_static: MacroEnvStatic
+    locals: [str]
+    ctx_tag: u8
+    line: u64
+    col: u64
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo } {
     mh.ensure_booted()?
     mh.ensure_handles()
     let _ = env_static
@@ -8049,7 +8821,7 @@ pub fn MacroHost.expand_macro_fast(
     mh.expand_macro_fast_at(key, prog, form, form.root, env_static, locals, ctx_tag, line, col)
 }
 
-pub fn MacroHost.expand_macro_fast_io(
+pub fn MacroHost.expand_macro_fast_sh(
     mut mh: MacroHost
     key: str
     prog: light_cljs.ir.Program
@@ -8059,8 +8831,8 @@ pub fn MacroHost.expand_macro_fast_io(
     ctx_tag: u8
     line: u64
     col: u64
-) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo } {
-    mh.expand_macro_fast_at_io(key, prog, form, form.root, env_static, locals, ctx_tag, line, col)
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    mh.expand_macro_fast_at_sh(key, prog, form, form.root, env_static, locals, ctx_tag, line, col)
 }
 
 pub fn MacroHost.expand_macro(
@@ -8327,6 +9099,69 @@ pub fn MacroHost.expand_macro_io(
     env_arena: light_cljs.compiler_data.DatumArena
     env_id: light_cljs.compiler_data.DatumId
 ) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        mh.expand_macro_sh(key, prog, form, env_arena, env_id)
+    }
+}
+
+pub fn MacroHost.expand_macro_sh(
+    mut mh: MacroHost
+    key: str
+    prog: light_cljs.ir.Program
+    form: light_cljs.compiler_data.Form
+    env_arena: light_cljs.compiler_data.DatumArena
+    env_id: light_cljs.compiler_data.DatumId
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    mh.ensure_booted_sh()?
+    mh.sync_definitions_sh(prog)?
+    mh.ensure_macro_installed_sh(key)?
+    if mh.host_session.is_some() {
+        let (max_d, max_n) = mh.host_limits()
+        let ab = std.bytes.Bytes.new()
+        ab.push_byte('[')
+        light_cljs.host_evaluator.write_json_str(mut ab, key)
+        ab.push_byte(',')
+        light_cljs.host_evaluator.write_datum_desc_json(mut ab, form.arena, form.data[form.root.index], true)
+        ab.push_byte(',')
+        light_cljs.host_evaluator.write_datum_desc_json(mut ab, env_arena, env_id, false)
+        ab.push_byte(',')
+        ab.push_u64(max_d)
+        ab.push_byte(',')
+        ab.push_u64(max_n)
+        ab.push_byte(']')
+        let prev_exp = mh.in_macro_expansion
+        mh.in_macro_expansion = true
+        let call_res = mh.host_call_sh("invoke", ab.to_str() ?? "[]")
+        mh.macro_call_count += 1
+        mh.in_macro_expansion = prev_exp
+        let ans = call_res?
+        let out_arena = light_cljs.compiler_data.DatumArena.new()
+        let orig_ids: Vec<u64> = []
+        let out_id = match light_cljs.host_evaluator.decode_invoke_reply_json(ans, mut out_arena, mut orig_ids)? {
+            .Need(nd) => {
+                mh.last_needed_def = .Some(nd.clone())
+                return .Err("needs deferred def: $nd")
+            }
+            .Ok(id) => id
+        }
+        let (m_ns, m_name) = split_macro_key(key)
+        let origin = light_cljs.compiler_data.Name.new(.Some(m_ns), m_name)
+        return .Ok(build_expansion_form(move out_arena, out_id, form, form.root, origin, mut orig_ids))
+    }
+    if !(std.os.target() is .Wasm) {
+        return mh.expand_macro_bbp_io(key, prog, form, env_arena, env_id)
+    }
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
+}
+
+priv fn MacroHost.expand_macro_bbp_io(
+    mut mh: MacroHost
+    key: str
+    prog: light_cljs.ir.Program
+    form: light_cljs.compiler_data.Form
+    env_arena: light_cljs.compiler_data.DatumArena
+    env_id: light_cljs.compiler_data.DatumId
+) -> Result<light_cljs.compiler_data.Form, str> needs { light_cljs.build_services.ResourceIo } {
     mh.ensure_booted()?
     mh.sync_definitions_io(prog)?
     mh.ensure_macro_installed_io(key)?
@@ -8483,6 +9318,44 @@ pub fn MacroHost.fingerprint_data_readers(mh: MacroHost, mut fp: light_cljs.sha2
     light_cljs.cache_key.fingerprint_data_readers(mut fp, entries.view_of(), mh.default_data_reader_unit)
 }
 
+priv fn MacroHost.ensure_data_reader_installed_sh(
+    mut mh: MacroHost
+    tag_key: str
+    is_default: bool
+) -> Result<(), str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    if mh.host_session.is_some() {
+        mh.flush_pending_units_sh()?
+        if is_default {
+            if mh.default_data_reader_pending {
+                let .Some(unit) = mh.default_data_reader_unit else { return .Ok(()) }
+                let b = std.bytes.Bytes.new()
+                b.push_byte('[')
+                light_cljs.host_evaluator.write_json_str(mut b, "")
+                b.push_byte(',')
+                light_cljs.host_evaluator.write_json_str(mut b, unit)
+                b.push_str(",true]")
+                let _ = mh.host_call_sh("registerDataReader", b.to_str() ?? "[\"\",\"\",true]")?
+                mh.default_data_reader_pending = false
+            }
+            return .Ok(())
+        }
+        if mh.pending_data_readers.remove(tag_key) is .Some(unit) {
+            let b = std.bytes.Bytes.new()
+            b.push_byte('[')
+            light_cljs.host_evaluator.write_json_str(mut b, tag_key)
+            b.push_byte(',')
+            light_cljs.host_evaluator.write_json_str(mut b, unit)
+            b.push_str(",false]")
+            let _ = mh.host_call_sh("registerDataReader", b.to_str() ?? "[\"\",\"\",false]")?
+        }
+        return .Ok(())
+    }
+    if !(std.os.target() is .Wasm) {
+        return mh.ensure_data_reader_installed_io(tag_key, is_default)
+    }
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
+}
+
 priv fn MacroHost.ensure_data_reader_installed_io(mut mh: MacroHost, tag_key: str, is_default: bool) -> Result<(), str> needs { light_cljs.build_services.ResourceIo } {
     if is_default {
         if mh.default_data_reader_pending {
@@ -8522,6 +9395,71 @@ pub fn MacroHost.call_compiler_data_reader(
 }
 
 pub fn MacroHost.call_compiler_data_reader_io(
+    mut mh: MacroHost
+    tag: light_cljs.compiler_data.Name
+    arena: light_cljs.compiler_data.DatumArena
+    val_id: light_cljs.compiler_data.DatumId
+) -> Result<Option<(light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId)>, str> needs { light_cljs.build_services.ResourceIo } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        mh.call_compiler_data_reader_sh(tag, arena, val_id)
+    }
+}
+
+pub fn MacroHost.call_compiler_data_reader_sh(
+    mut mh: MacroHost
+    tag: light_cljs.compiler_data.Name
+    arena: light_cljs.compiler_data.DatumArena
+    val_id: light_cljs.compiler_data.DatumId
+) -> Result<Option<(light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId)>, str> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    let has_named = mh.data_reader_units.contains(tag)
+    let is_default = !has_named
+    if is_default {
+        if tag.ns.is_none() {
+            let nm = light_cljs.compiler_data.utf16_to_utf8_lossy(tag.name)
+            if nm == "inst" || nm == "uuid" || nm == "js" || nm == "queue" {
+                return .Ok(.None)
+            }
+        }
+        if mh.default_data_reader_unit.is_none() {
+            return .Ok(.None)
+        }
+    }
+    mh.ensure_booted_sh()?
+    let tag_key = name_key_str(tag)
+    mh.ensure_data_reader_installed_sh(tag_key, is_default)?
+    if mh.host_session.is_some() {
+        let (max_d, max_n) = mh.host_limits()
+        let ab = std.bytes.Bytes.new()
+        ab.push_byte('[')
+        light_cljs.host_evaluator.write_json_str(mut ab, tag_key)
+        ab.push_byte(',')
+        light_cljs.host_evaluator.write_datum_desc_json(mut ab, arena, val_id, false)
+        ab.push_str(if is_default { ",true," } else { ",false," })
+        if is_default {
+            let tmp_a = light_cljs.compiler_data.DatumArena.new()
+            let sym_id = tmp_a.symbol(tag.clone())
+            light_cljs.host_evaluator.write_datum_desc_json(mut ab, tmp_a, sym_id, false)
+        } else {
+            ab.push_str("null")
+        }
+        ab.push_byte(',')
+        ab.push_u64(max_d)
+        ab.push_byte(',')
+        ab.push_u64(max_n)
+        ab.push_byte(']')
+        let ans = mh.host_call_sh("invokeDataReader", ab.to_str() ?? "[]")?
+        let out_arena = light_cljs.compiler_data.DatumArena.new()
+        let orig_ids: Vec<u64> = []
+        let out_id = light_cljs.host_evaluator.decode_desc_json(ans, mut out_arena, mut orig_ids)?
+        return .Ok(.Some((move out_arena, out_id)))
+    }
+    if !(std.os.target() is .Wasm) {
+        return mh.call_compiler_data_reader_bbp_io(tag, arena, val_id)
+    }
+    .Err(light_cljs.host_evaluator.NO_ENGINE_ERROR)
+}
+
+priv fn MacroHost.call_compiler_data_reader_bbp_io(
     mut mh: MacroHost
     tag: light_cljs.compiler_data.Name
     arena: light_cljs.compiler_data.DatumArena
@@ -8608,6 +9546,26 @@ pub fn MacroHost.call_compiler_data_reader_io(
     let orig_ids: Vec<u64> = []
     let out_id = vm_desc_to_datum(mh.vm.heap, res.value, mut out_arena, mut orig_ids)?
     .Ok(.Some((move out_arena, out_id)))
+}
+
+pub layer MacroHostTagReaderSh(
+    mh_shared: view std.sync.Shared<std.sync.Mutex<MacroHost>>
+): light_cljs.compiler_reader.TagReader needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
+    fn read_tag(
+        tag: light_cljs.compiler_data.Name,
+        arena: light_cljs.compiler_data.DatumArena,
+        val_id: light_cljs.compiler_data.DatumId,
+        _span: light_cljs.compiler_data.SpanRef
+    ) -> Result<Option<(light_cljs.compiler_data.DatumArena, light_cljs.compiler_data.DatumId)>, str> {
+        let mh = mh_shared.with_mutex { mut slot =>
+            std.mem.replace(mut slot, MacroHost.new())
+        }
+        let res = mh.call_compiler_data_reader_sh(tag, arena, val_id)
+        mh_shared.with_mutex { mut slot =>
+            slot = move mh
+        }
+        move res
+    }
 }
 
 pub layer MacroHostTagReader(

@@ -1,30 +1,26 @@
 #!/usr/bin/env bb
-;; Build and serve the browser playground.
+;; Build and serve the browser playground using Blood WebAssembly (wasm32-unknown-unknown).
 ;;
-;;   bb playground/build.bb build   compile playground/crate to wasm, run
-;;                                  wasm-bindgen and assemble playground/dist
+;;   bb playground/build.bb build   compile playground/wasm to wasm and assemble playground/dist
 ;;   bb playground/build.bb check   run playground/check.mjs (Node) against dist
-;;   bb playground/build.bb lint    cargo check playground/crate for wasm32 with
-;;                                  warnings denied
+;;   bb playground/build.bb lint    run blood check && blood lint in playground/wasm
 ;;   bb playground/build.bb serve   serve playground/dist on http://localhost:8787
 ;;   bb playground/build.bb         build, then serve
 ;;
-;; Needs: a Rust toolchain with the wasm32-unknown-unknown target and the
-;; wasm-bindgen CLI at the version playground/crate/Cargo.toml pins.
-;; See playground/README.md.
-;;
 ;; Toolchain discovery, each overridable through the environment:
-;;   LIGHT_CLJS_CARGO   the cargo command (default: `rustup run stable cargo`
-;;                      against ~/.rustup-wasm when that isolated install
-;;                      exists, else `cargo`)
-;;   WASM_BINDGEN       the wasm-bindgen binary (default: on PATH)
+;;   BLOOD          the blood binary (default: on PATH)
+;;   BLOOD_CC       clang with wasm32 support (default: llvm@22 / llvm / clang)
+;;   BLOOD_WASM_LD  wasm-ld binary (default: lld@22 / lld / wasm-ld)
+;;   WASM_OPT       optional wasm-opt binary
 (ns build
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
-            [clojure.string :as str]))
+            [clojure.string :as str])
+  (:import [java.io ByteArrayOutputStream]
+           [java.util.zip GZIPOutputStream]))
 
 (def playground-dir (-> *file* fs/parent fs/absolutize fs/normalize))
-(def crate-dir (fs/path playground-dir "crate"))
+(def wasm-dir (fs/path playground-dir "wasm"))
 (def dist-dir (fs/path playground-dir "dist"))
 (def wasm-name "light_cljs_playground")
 (def static-files ["index.html" "app.js" "compiler.js" "compiler-worker.js" "macro-host.js" "examples.js" "worker.js" "style.css"])
@@ -40,52 +36,25 @@
 (defn first-existing [paths]
   (some #(when (and % (fs/exists? %)) (str %)) paths))
 
-(def isolated-rustup-home (str (fs/path (fs/home) ".rustup-wasm")))
+(defn blood-binary []
+  (or (System/getenv "BLOOD")
+      (some-> (fs/which "blood") str)
+      (fail "blood is not on PATH")))
 
-(defn linker-env
-  "wasm32 links with the toolchain's own `rust-lld`, which on macOS loads
-  `libLLVM.dylib` through an rpath that rustup's layout does not satisfy
-  (observed with Rust 1.99): name the toolchain's lib directory outright."
-  [sysroot]
-  (if (str/includes? (System/getProperty "os.name") "Mac")
-    {"DYLD_LIBRARY_PATH" (str sysroot "/lib")}
-    {}))
-
-(defn cargo-command []
-  (if-let [custom (System/getenv "LIGHT_CLJS_CARGO")]
-    {:command (str/split custom #"\s+") :env {}}
-    (let [rustup (or (fs/which "rustup")
-                     (first-existing [(some-> (brew-prefix "rustup") (str "/bin/rustup"))]))]
-      (if (and rustup (fs/directory? isolated-rustup-home))
-        ;; An isolated install has no proxies on PATH, so cargo would find
-        ;; another rustc: name the toolchain's own binaries outright.
-        (let [env {"RUSTUP_HOME" isolated-rustup-home
-                   "CARGO_HOME" (str (fs/path isolated-rustup-home "cargo"))}
-              {:keys [exit out]} (p/sh {:extra-env env :continue true} (str rustup) "run" "stable" "rustc" "--print" "sysroot")
-              sysroot (when (zero? exit) (str/trim out))]
-          (when-not sysroot
-            (fail isolated-rustup-home " exists but has no stable toolchain; see playground/README.md"))
-          {:command [(str sysroot "/bin/cargo")]
-           :env (merge env {"RUSTC" (str sysroot "/bin/rustc")} (linker-env sysroot))})
-        ;; A regular rustup install (or a plain cargo with the target added).
-        (let [{:keys [exit out]} (p/sh ["rustc" "--print" "sysroot"])]
-          {:command ["cargo"]
-           :env (if (zero? exit) (linker-env (str/trim out)) {})})))))
-
-(defn pinned-wasm-bindgen []
-  (let [manifest (slurp (str (fs/path crate-dir "Cargo.toml")))]
-    (or (second (re-find #"wasm-bindgen\s*=\s*\"=([0-9.]+)\"" manifest))
-        (fail "playground/crate/Cargo.toml must pin wasm-bindgen = \"=VERSION\""))))
-
-(defn wasm-bindgen-binary []
-  (let [binary (or (System/getenv "WASM_BINDGEN") (some-> (fs/which "wasm-bindgen") str)
-                   (fail "wasm-bindgen is not on PATH (brew install wasm-bindgen, or cargo install wasm-bindgen-cli --version " (pinned-wasm-bindgen) ")"))
-        pinned (pinned-wasm-bindgen)
-        installed (-> (p/sh [binary "--version"]) :out str/trim (str/split #"\s+") last)]
-    (when (not= installed pinned)
-      (fail "wasm-bindgen " installed " is installed but the crate pins " pinned
-            "; install that CLI version or change the pin in playground/crate/Cargo.toml"))
-    binary))
+(defn blood-wasm-env []
+  (let [cc (or (System/getenv "BLOOD_CC")
+               (first-existing ["/opt/homebrew/opt/llvm@22/bin/clang"
+                                (some-> (brew-prefix "llvm@22") (str "/bin/clang"))
+                                (some-> (brew-prefix "llvm") (str "/bin/clang"))
+                                (some-> (fs/which "clang") str)]))
+        ld (or (System/getenv "BLOOD_WASM_LD")
+               (first-existing ["/opt/homebrew/opt/lld@22/bin/wasm-ld"
+                                (some-> (brew-prefix "lld@22") (str "/bin/wasm-ld"))
+                                (some-> (brew-prefix "lld") (str "/bin/wasm-ld"))
+                                (some-> (fs/which "wasm-ld") str)]))]
+    (cond-> {}
+      cc (assoc "BLOOD_CC" cc)
+      ld (assoc "BLOOD_WASM_LD" ld))))
 
 (defn run! [{:keys [command env dir]}]
   (println ">" (str/join " " command))
@@ -93,27 +62,40 @@
     (when-not (zero? (:exit result))
       (fail "command failed with exit " (:exit result)))))
 
+(defn gzip-size [path]
+  (let [baos (ByteArrayOutputStream.)]
+    (with-open [gz (GZIPOutputStream. baos)]
+      (.write gz (fs/read-all-bytes path)))
+    (.size baos)))
+
 (defn build []
-  (let [{:keys [command env]} (cargo-command)
-        wasm-bindgen (wasm-bindgen-binary)]
-    (run! {:command (into command ["build" "--release" "--target" "wasm32-unknown-unknown"])
-           :env env :dir crate-dir})
-    (let [wasm (fs/path crate-dir "target" "wasm32-unknown-unknown" "release" (str wasm-name ".wasm"))
-          pkg (fs/path dist-dir "pkg")]
-      (fs/create-dirs pkg)
-      (run! {:command [wasm-bindgen "--target" "web" "--no-typescript" "--out-dir" (str pkg)
-                       "--out-name" wasm-name (str wasm)]
-             :env {} :dir playground-dir})
-      (when-let [wasm-opt (fs/which "wasm-opt")]
-        (let [bg (str (fs/path pkg (str wasm-name "_bg.wasm")))]
-          (run! {:command [(str wasm-opt) "-O2" "--enable-bulk-memory" "--enable-nontrapping-float-to-int" "-o" bg bg]
-                 :env {} :dir playground-dir})))
-      (doseq [file ["theme.css" "theme.js" "logo.svg" "icons.svg"]]
-        (fs/copy (fs/path (fs/parent playground-dir) "site" file) (fs/path dist-dir file) {:replace-existing true}))
-      (doseq [file static-files]
-        (fs/copy (fs/path playground-dir file) (fs/path dist-dir file) {:replace-existing true}))
-      (let [bg (fs/path pkg (str wasm-name "_bg.wasm"))]
-        (println (format "built %s (%.1f MB) into %s" wasm-name (/ (fs/size bg) 1e6) dist-dir))))))
+  (let [blood (blood-binary)
+        env (blood-wasm-env)
+        pkg (fs/path dist-dir "pkg")
+        bg (fs/path pkg (str wasm-name "_bg.wasm"))]
+    (fs/create-dirs pkg)
+    (run! {:command [blood "build" "light_cljs_playground.playground_compile"
+                     "--target" "wasm32-unknown-unknown"
+                     "--emit" "cdylib"
+                     "--release"
+                     "-o" (str bg)]
+           :env env :dir wasm-dir})
+    (when-let [wasm-opt (or (System/getenv "WASM_OPT")
+                            (some-> (fs/which "wasm-opt") str))]
+      (run! {:command [wasm-opt "-O2" "--enable-bulk-memory" "--enable-nontrapping-float-to-int" "--enable-simd" "-o" (str bg) (str bg)]
+             :env {} :dir playground-dir}))
+    (fs/copy (fs/path playground-dir "wasm-loader.js")
+             (fs/path pkg (str wasm-name ".js"))
+             {:replace-existing true})
+    (doseq [file ["theme.css" "theme.js" "logo.svg" "icons.svg"]]
+      (fs/copy (fs/path (fs/parent playground-dir) "site" file) (fs/path dist-dir file) {:replace-existing true}))
+    (doseq [file static-files]
+      (fs/copy (fs/path playground-dir file) (fs/path dist-dir file) {:replace-existing true}))
+    (println (format "built %s (%.2f MB raw, %.2f MB gzip) into %s"
+                     wasm-name
+                     (/ (fs/size bg) 1e6)
+                     (/ (gzip-size bg) 1e6)
+                     dist-dir))))
 
 (def content-types
   {"html" "text/html; charset=utf-8"
@@ -144,9 +126,10 @@
     @(promise)))
 
 (defn lint []
-  (let [{:keys [command env]} (cargo-command)]
-    (run! {:command (into command ["check" "--target" "wasm32-unknown-unknown"])
-           :env (assoc env "RUSTFLAGS" "-D warnings") :dir crate-dir})))
+  (let [blood (blood-binary)
+        env (blood-wasm-env)]
+    (run! {:command [blood "check"] :env env :dir wasm-dir})
+    (run! {:command [blood "lint"] :env env :dir wasm-dir})))
 
 (defn check []
   (run! {:command ["node" (str (fs/path playground-dir "check.mjs"))] :env {} :dir playground-dir}))

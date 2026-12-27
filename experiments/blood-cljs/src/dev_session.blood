@@ -209,6 +209,64 @@ pub struct DevSession {
     // Watch files register once in namespace_unit. The form emitter shares
     // an empty registration index and application across the session.
     watch_emitter: light_cljs.emitter.NamespaceUnits
+    mem_files: Map<str, str> = Map.new()
+    has_mem_provider: bool = false
+    terminal: bool = false
+    terminal_error: Option<str> = .None
+}
+
+pub fn DevSession.enable_memory_provider(mut s: DevSession) {
+    s.has_mem_provider = true
+}
+
+pub fn DevSession.register_memory_file(mut s: DevSession, path: str, source: str) -> Result<(), str> {
+    let norm = path.clone()
+    while norm.starts_with("./") {
+        norm = norm[2..norm.len()].clone()
+    }
+    while norm.starts_with("/") {
+        norm = norm[1..norm.len()].clone()
+    }
+    if !(norm.ends_with(".lcljs") || norm.ends_with(".cljs") || norm.ends_with(".cljc")) {
+        return .Err("unsupported virtual source path \"$path\": expected .lcljs, .cljs, or .cljc")
+    }
+    s.has_mem_provider = true
+    s.mem_files.insert(move norm, source.clone())
+    .Ok(())
+}
+
+priv fn DevSession.build_mem_provider(s: DevSession) -> light_cljs.source_provider.MemorySourceProvider {
+    let ks = s.mem_files.keys_view()
+    let pairs: Vec<(str, str)> = Vec.with_capacity(ks.len())
+    for i in 0..ks.len() {
+        if s.mem_files.get_cloned(ks[i]) is .Some(v) {
+            pairs.push((ks[i].clone(), move v))
+        }
+    }
+    light_cljs.source_provider.MemorySourceProvider.new(pairs.view_of())
+}
+
+pub fn DevSession.set_macro_timeout_ms(mut s: DevSession, timeout_ms: Option<f64>) {
+    s.compiler.state.macro_host.set_timeout_ms(timeout_ms)
+}
+
+pub fn DevSession.set_resource_roots(mut s: DevSession, roots: [str]) {
+    s.compiler.state.macro_host.set_resource_roots(roots)
+}
+
+pub fn DevSession.is_terminal(s: DevSession) -> bool {
+    s.terminal || s.compiler.state.macro_host.is_terminal()
+}
+
+pub fn DevSession.mark_terminal(mut s: DevSession, msg: str) {
+    s.terminal = true
+    if s.terminal_error.is_none() {
+        s.terminal_error = .Some(msg.clone())
+    }
+}
+
+pub fn DevSession.close_script_host(mut s: DevSession) needs { light_cljs.host_evaluator.ScriptHost } {
+    s.compiler.state.macro_host.close_script_host()
 }
 
 priv fn clone_str_set(s: Set<str>) -> Set<str> {
@@ -762,7 +820,8 @@ pub fn DevSession.install_compiled(
             let .Some(read) = read_opt else { break }
             let loaded_snap = clone_str_set(s.loaded)
             let prov_snap = clone_opt_provider(s.provider)
-            let dir_res = s.compiler.directive(read) { req => hosted_with(loaded_snap, prov_snap, req) }
+            let mem_snap: Option<light_cljs.source_provider.MemorySourceProvider> = if s.has_mem_provider { .Some(s.build_mem_provider()) } else { .None }
+            let dir_res = s.compiler.directive(read) { req => hosted_with(loaded_snap, prov_snap, mem_snap, req) }
             match dir_res {
                 .Ok(.Some(d)) => {
                     let req_count = d.requests.len()
@@ -826,15 +885,27 @@ pub fn DevSession.next_form_io(
     src: light_cljs.source_provider.SourceInput
     mut cursor: u64
 ) -> Result<Option<light_cljs.eval_compiler.ReadFormResult>, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        s.next_form_sh(src, mut cursor)
+    }
+}
+
+priv fn DevSession.next_form_sh(
+    mut s: DevSession
+    src: light_cljs.source_provider.SourceInput
+    mut cursor: u64
+) -> Result<Option<light_cljs.eval_compiler.ReadFormResult>, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs, light_cljs.host_evaluator.ScriptHost } {
     let wm = s.compiler.options.warning_mode
     match s.provider {
         .Some(p) => {
             let p_copy = p.clone_provider()
             provide { light_cljs.source_provider.FileResourceIo(p_copy) } {
-                s.compiler.next_form_with_warnings_io(src, mut cursor, wm)
+                s.compiler.next_form_with_warnings_sh(src, mut cursor, wm)
             }
         }
-        .None => s.compiler.next_form_with_warnings(src, mut cursor, wm)
+        .None => provide { light_cljs.build_services.ResourceIo.Absent } {
+            s.compiler.next_form_with_warnings_sh(src, mut cursor, wm)
+        }
     }
 }
 
@@ -913,9 +984,17 @@ priv fn clone_strs_vec(src: [str]) -> Vec<str> {
 priv fn hosted_with(
     loaded: Set<str>
     provider: Option<light_cljs.source_provider.FileSourceProvider>
+    mem_opt: Option<light_cljs.source_provider.MemorySourceProvider>
     req: light_cljs.source_provider.LoadRequest
 ) -> bool needs { std.sys.Fs } {
     if loaded.contains(req.ns_name) { return false }
+    if mem_opt is .Some(mp) {
+        match try mp.load(req.ns_name) {
+            .Ok(.Some(_)) => return false
+            .Err(_) => return false
+            .Ok(.None) => ()
+        }
+    }
     let .Some(p) = provider else { return true }
     match try p.load(req.ns_name) {
         .Ok(.None) => true
@@ -980,7 +1059,7 @@ priv fn DevSession.analyze_one(
     mut s: DevSession
     read: light_cljs.eval_compiler.ReadFormResult
 ) -> Result<(Unit, light_cljs.ir.Program, Vec<ChangedReg>, Vec<(str, str)>, Vec<(str, str)>), light_cljs.eval_compiler.EvalDiagnostic> {
-    provide { light_cljs.build_services.ResourceIo.Absent } {
+    provide { light_cljs.build_services.ResourceIo.Absent, light_cljs.host_evaluator.ScriptHost.None } {
         s.analyze_one_with_io(read)
     }
 }
@@ -988,7 +1067,7 @@ priv fn DevSession.analyze_one(
 priv fn DevSession.analyze_one_io(
     mut s: DevSession
     read: light_cljs.eval_compiler.ReadFormResult
-) -> Result<(Unit, light_cljs.ir.Program, Vec<ChangedReg>, Vec<(str, str)>, Vec<(str, str)>), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+) -> Result<(Unit, light_cljs.ir.Program, Vec<ChangedReg>, Vec<(str, str)>, Vec<(str, str)>), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs, light_cljs.host_evaluator.ScriptHost } {
     match s.provider {
         .Some(p) => {
             let p_copy = p.clone_provider()
@@ -1007,12 +1086,12 @@ priv fn DevSession.analyze_one_io(
 priv fn DevSession.analyze_one_with_io(
     mut s: DevSession
     read: light_cljs.eval_compiler.ReadFormResult
-) -> Result<(Unit, light_cljs.ir.Program, Vec<ChangedReg>, Vec<(str, str)>, Vec<(str, str)>), light_cljs.eval_compiler.EvalDiagnostic> needs { light_cljs.build_services.ResourceIo } {
+) -> Result<(Unit, light_cljs.ir.Program, Vec<ChangedReg>, Vec<(str, str)>, Vec<(str, str)>), light_cljs.eval_compiler.EvalDiagnostic> needs { light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } {
     let f_name = read.file_name.clone()
     let watch = !s.registering && s.compiler.state.macro_host.watching
     let sp_start = read.span_start
     let sp_end = read.span_end
-    let prog = s.compiler.analyze_form_for_emit_io(read, watch)?
+    let prog = s.compiler.analyze_form_for_emit_sh(read, watch)?
     let defined = s.compiler.take_last_defined()
     let defined_macros = s.compiler.take_last_defined_macros()
     if !s.compiler.in_file_load() && !defined.is_empty() {
@@ -1125,7 +1204,7 @@ priv fn DevSession.record_lazy(mut s: DevSession, prog: light_cljs.ir.Program, f
 priv fn DevSession.drain_lazy(
     mut s: DevSession
     mut actions: Vec<Action>
-) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs, light_cljs.host_evaluator.ScriptHost } {
     if !s.loading.is_empty() { return .Ok(()) }
     while !s.lazy_loads.is_empty() {
         let Some((nm, fn_s, sp0, sp1)) = std.Vec.try_remove(mut s.lazy_loads, 0) else { break }
@@ -1154,7 +1233,7 @@ priv fn DevSession.run_file_into(
     src: light_cljs.source_provider.SourceInput
     mode: Mode
     mut actions: Vec<Action>
-) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs, light_cljs.host_evaluator.ScriptHost } {
     s.check_source(src)?
     let outer_has_prov = s.has_provisional
     let outer_prov_ns = std.mem.replace(mut s.provisional_ns, "")
@@ -1163,7 +1242,7 @@ priv fn DevSession.run_file_into(
     let cursor: u64 = 0
     let result: Result<(), light_cljs.eval_compiler.EvalDiagnostic> = .Ok(())
     loop {
-        let next = match s.next_form_io(src, mut cursor) {
+        let next = match s.next_form_sh(src, mut cursor) {
             .Ok(.Some(r)) => move r
             .Ok(.None) => break
             .Err(e) => {
@@ -1198,7 +1277,7 @@ priv fn DevSession.run_two_file_into(
     expected_ns: str
     src: light_cljs.source_provider.SourceInput
     mut actions: Vec<Action>
-) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs, light_cljs.host_evaluator.ScriptHost } {
     let .Some(ch) = src.compile_half else {
         return s.run_file_into(src, .Load, mut actions)
     }
@@ -1208,15 +1287,16 @@ priv fn DevSession.run_two_file_into(
     s.check_source(rt_in)?
     let cljc_cursor: u64 = 0
     let rt_cursor: u64 = 0
-    let .Some(cljc_ns_read) = s.next_form_io(cljc_in, mut cljc_cursor)? else {
+    let .Some(cljc_ns_read) = s.next_form_sh(cljc_in, mut cljc_cursor)? else {
         return .Err(light_cljs.eval_compiler.EvalDiagnostic.at("missing ns form in compile-time half", cljc_in.file, cljc_in.source, 0, 0))
     }
-    let .Some(rt_ns_read) = s.next_form_io(rt_in, mut rt_cursor)? else {
+    let .Some(rt_ns_read) = s.next_form_sh(rt_in, mut rt_cursor)? else {
         return .Err(light_cljs.eval_compiler.EvalDiagnostic.at("missing ns form in runtime half", rt_in.file, rt_in.source, 0, 0))
     }
     let loaded_snap = clone_str_set(s.loaded)
     let prov_snap = clone_opt_provider(s.provider)
-    let dir = s.compiler.two_file_directive(expected_ns, cljc_ns_read, rt_ns_read) { req => hosted_with(loaded_snap, prov_snap, req) }?
+    let mem_snap: Option<light_cljs.source_provider.MemorySourceProvider> = if s.has_mem_provider { .Some(s.build_mem_provider()) } else { .None }
+    let dir = s.compiler.two_file_directive(expected_ns, cljc_ns_read, rt_ns_read) { req => hosted_with(loaded_snap, prov_snap, mem_snap, req) }?
     s.flush_warnings(cljc_in.file, cljc_in.source, mut actions)
     push_action_merging_load(mut actions, .Namespace(expected_ns.clone()))
     s.load_requests(dir.requests.view_of(), rt_in.file, rt_in.source, rt_ns_read.span_start, rt_ns_read.span_end, false, mut actions)?
@@ -1226,7 +1306,7 @@ priv fn DevSession.run_two_file_into(
     s.drain_lazy(mut actions)?
     let cljc_defs: Map<str, u64> = Map.new()
     loop {
-        let next = match s.next_form_io(cljc_in, mut cljc_cursor) {
+        let next = match s.next_form_sh(cljc_in, mut cljc_cursor) {
             .Ok(.Some(r)) => move r
             .Ok(.None) => break
             .Err(e) => return .Err(move e)
@@ -1249,7 +1329,7 @@ priv fn DevSession.run_two_file_into(
     let cljc_idx = light_cljs.parser.LineIndex.new(cljc_in.source)
     let rt_idx = light_cljs.parser.LineIndex.new(rt_in.source)
     loop {
-        let next = match s.next_form_io(rt_in, mut rt_cursor) {
+        let next = match s.next_form_sh(rt_in, mut rt_cursor) {
             .Ok(.Some(r)) => move r
             .Ok(.None) => break
             .Err(e) => return .Err(move e)
@@ -1294,7 +1374,7 @@ priv fn DevSession.run_form_into(
     read: light_cljs.eval_compiler.ReadFormResult
     mode: Mode
     mut actions: Vec<Action>
-) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs, light_cljs.host_evaluator.ScriptHost } {
     let root_did = read.form.data[read.form.root.index]
     if split_top_level_do_nsstar(read.form.arena, root_did) {
         if read.form.arena.entries[root_did.index].kind is .List(cs) {
@@ -1321,7 +1401,7 @@ priv fn DevSession.compile_form_into(
     read: light_cljs.eval_compiler.ReadFormResult
     mode: Mode
     mut actions: Vec<Action>
-) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs, light_cljs.host_evaluator.ScriptHost } {
     let top_level_ns = s.mark_ns_loaded && s.loading.is_empty() && form_head_is_any(read.form, ["ns"])
     if top_level_ns && s.has_provisional {
         s.commit_provisional()
@@ -1336,7 +1416,8 @@ priv fn DevSession.compile_form_into(
         || form_head_is_any(read.form, ["ns", "ns*", "in-ns", "require"]) {
         let loaded_snap = clone_str_set(s.loaded)
         let prov_snap = clone_opt_provider(s.provider)
-        s.compiler.directive(read) { req => hosted_with(loaded_snap, prov_snap, req) }?
+        let mem_snap: Option<light_cljs.source_provider.MemorySourceProvider> = if s.has_mem_provider { .Some(s.build_mem_provider()) } else { .None }
+        s.compiler.directive(read) { req => hosted_with(loaded_snap, prov_snap, mem_snap, req) }?
     } else { .None }
     s.flush_warnings(f_name, f_text, mut actions)
     if dir_opt is .Some(dir) {
@@ -1403,7 +1484,7 @@ priv fn DevSession.load_requests(
     sp1: u64
     lazy: bool
     mut actions: Vec<Action>
-) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+) -> Result<(), light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs, light_cljs.host_evaluator.ScriptHost } {
     for ri in 0..requests.len() {
         let req = requests[ri]
         let name = req.ns_name.clone()
@@ -1441,19 +1522,31 @@ priv fn DevSession.load_requests(
             return .Err(light_cljs.eval_compiler.EvalDiagnostic.at("namespace load cycle: $chain -> $name", file_name, source_text, sp0, sp1))
         }
         if name == "cljs.core" || name == "clojure.core" { continue }
-        let provided: Option<light_cljs.source_provider.SourceInput> = match s.provider {
-            .Some(p) => match try p.load(name) {
+        let mem_provided: Option<light_cljs.source_provider.SourceInput> = if s.has_mem_provider {
+            let mp = s.build_mem_provider()
+            match try mp.load(name) {
                 .Ok(opt) => move opt
                 .Err(err) => return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(err.message(), file_name, source_text, sp0, sp1))
             }
-            .None => .None
+        } else {
+            .None
+        }
+        let provided: Option<light_cljs.source_provider.SourceInput> = match mem_provided {
+            .Some(ms) => .Some(move ms)
+            .None => match s.provider {
+                .Some(p) => match try p.load(name) {
+                    .Ok(opt) => move opt
+                    .Err(err) => return .Err(light_cljs.eval_compiler.EvalDiagnostic.at(err.message(), file_name, source_text, sp0, sp1))
+                }
+                .None => .None
+            }
         }
         let bundled_opt = light_cljs.compiler_libraries.source(name)
         let src: light_cljs.source_provider.SourceInput = match (provided, bundled_opt) {
             (.Some(p_src), _) => move p_src
             (.None, .Some(b_src)) => light_cljs.source_provider.SourceInput.new("<builtin>/$name.cljs", b_src.clone())
             (.None, .None) => {
-                if s.provider.is_none() {
+                if s.provider.is_none() && !s.has_mem_provider {
                     return .Err(light_cljs.eval_compiler.EvalDiagnostic.at("no source provider for $name", file_name, source_text, sp0, sp1))
                 }
                 let msg = if lazy { "lazy target namespace $name not found" } else { "missing namespace $name" }
@@ -1559,8 +1652,10 @@ pub fn DevSession.form_actions(
     read: light_cljs.eval_compiler.ReadFormResult
 ) -> Vec<Action> needs { std.sys.Fs } {
     let actions: Vec<Action> = []
-    if s.run_form_into(read, .Repl, mut actions) is .Err(e) {
-        actions.push(.Error(move e))
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        if s.run_form_into(read, .Repl, mut actions) is .Err(e) {
+            actions.push(.Error(move e))
+        }
     }
     actions
 }
@@ -1569,8 +1664,25 @@ pub fn DevSession.source(
     mut s: DevSession
     src: light_cljs.source_provider.SourceInput
 ) -> Vec<Action> needs { std.sys.Fs } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        s.source_script_host(src)
+    }
+}
+
+pub fn DevSession.source_script_host(
+    mut s: DevSession
+    src: light_cljs.source_provider.SourceInput
+) -> Vec<Action> needs { std.sys.Fs, light_cljs.host_evaluator.ScriptHost } {
+    if s.is_terminal() {
+        let msg = s.terminal_error.clone() ?? s.compiler.state.macro_host.terminal_error() ?? "compiler session invalidated after engine or callback failure"
+        return [.Error(light_cljs.eval_compiler.EvalDiagnostic.new_terminal(msg))]
+    }
+    s.compiler.state.macro_host.reset_deadline()
     let actions: Vec<Action> = []
     if s.run_file_into(src, .Repl, mut actions) is .Err(e) {
+        if s.compiler.state.macro_host.is_terminal() {
+            s.mark_terminal(s.compiler.state.macro_host.terminal_error() ?? e.message)
+        }
         actions.push(.Error(move e))
     }
     actions
@@ -1580,8 +1692,25 @@ pub fn DevSession.load_file(
     mut s: DevSession
     src: light_cljs.source_provider.SourceInput
 ) -> Vec<Action> needs { std.sys.Fs } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        s.load_file_script_host(src)
+    }
+}
+
+pub fn DevSession.load_file_script_host(
+    mut s: DevSession
+    src: light_cljs.source_provider.SourceInput
+) -> Vec<Action> needs { std.sys.Fs, light_cljs.host_evaluator.ScriptHost } {
+    if s.is_terminal() {
+        let msg = s.terminal_error.clone() ?? s.compiler.state.macro_host.terminal_error() ?? "compiler session invalidated after engine or callback failure"
+        return [.Error(light_cljs.eval_compiler.EvalDiagnostic.new_terminal(msg))]
+    }
+    s.compiler.state.macro_host.reset_deadline()
     let actions: Vec<Action> = []
     if s.run_file_into(src, .Load, mut actions) is .Err(e) {
+        if s.compiler.state.macro_host.is_terminal() {
+            s.mark_terminal(s.compiler.state.macro_host.terminal_error() ?? e.message)
+        }
         actions.push(.Error(move e))
     }
     actions
@@ -1604,10 +1733,12 @@ pub fn DevSession.load_namespace_file(
     s.mapped_files.clear()
     let saved_units = s.compiler.state.macro_host.take_watch_units(ns_name)
     s.registering = false
-    let res = if src.compile_half.is_some() {
-        s.run_two_file_into(ns_name, src, mut actions)
-    } else {
-        s.run_file_into(src, .Load, mut actions)
+    let res = provide { light_cljs.host_evaluator.ScriptHost.None } {
+        if src.compile_half.is_some() {
+            s.run_two_file_into(ns_name, src, mut actions)
+        } else {
+            s.run_file_into(src, .Load, mut actions)
+        }
     }
     s.registering = prev_reg
     let defined = s.compiler.end_file_load()

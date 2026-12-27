@@ -919,7 +919,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                     provide { std.tasks.PoolTasks } {
                         provide { std.Unsafe } {
                             provide { bbp.host.sys.BbpHostSys } {
-                                light_cljs.compile_cli.run_compile_cmd(args)
+                                provide { light_cljs.jsc_host.JscFfi } {
+                                    light_cljs.compile_cli.run_compile_cmd(args)
+                                }
                             }
                         }
                     }
@@ -934,7 +936,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                     provide { std.tasks.PoolTasks } {
                         provide { std.Unsafe } {
                             provide { bbp.host.sys.BbpHostSys } {
-                                light_cljs.compile_cli.run_release_cmd(args)
+                                provide { light_cljs.jsc_host.JscFfi } {
+                                    light_cljs.compile_cli.run_release_cmd(args)
+                                }
                             }
                         }
                     }
@@ -1130,7 +1134,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 provide { std.sys.Clock.Live } {
                     provide { std.Unsafe } {
                         provide { bbp.host.sys.BbpHostSys } {
-                            light_cljs.eval_cli.run_eval_cli(true, args)
+                            provide { light_cljs.jsc_host.JscFfi } {
+                                light_cljs.eval_cli.run_eval_cli(true, args)
+                            }
                         }
                     }
                 }
@@ -1267,7 +1273,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 provide { std.sys.Clock.Live } {
                     provide { std.Unsafe } {
                         provide { bbp.host.sys.BbpHostSys } {
-                            light_cljs.eval_cli.run_eval_cli(false, args)
+                            provide { light_cljs.jsc_host.JscFfi } {
+                                light_cljs.eval_cli.run_eval_cli(false, args)
+                            }
                         }
                     }
                 }

@@ -3664,10 +3664,28 @@ priv fn analyze_entry_with_backend_config_serial(
     cfg: CompileConfig
     move na: light_cljs.analyzer.NamespaceAnalysis
 ) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        analyze_entry_with_backend_config_serial_sh(mut ld, module_opt, cfg, move na)?
+    }
+}
+
+priv fn analyze_entry_with_backend_config_serial_sh(
+    mut ld: Loader
+    module_opt: Option<light_cljs.module.Module>
+    cfg: CompileConfig
+    move na: light_cljs.analyzer.NamespaceAnalysis
+) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks, light_cljs.host_evaluator.ScriptHost } fails { NamespaceCompileError } {
     let rp_before = ld.resolve_parse_ns
     let t_an_start = std.perf.now_ns()
     let deferred_units_ns: u64 = 0
     let res_backend = ld.backend.clone_backend()
+    if light_cljs.host_evaluator.ScriptHost.engine().is_some() {
+        match ld.backend {
+            .Files(p) => na.macro_host.set_resource_roots(p.roots.view_of())
+            .Overlay { base, .. } => na.macro_host.set_resource_roots(base.roots.view_of())
+            _ => ()
+        }
+    }
     let sites_synced: u64 = 0
     sync_na_source_sites(mut na, ld.ordered.view_of(), mut sites_synced)
     let parsed_trees = ParsedTrees.new()
@@ -3690,7 +3708,7 @@ priv fn analyze_entry_with_backend_config_serial(
                 drain_head += 1
                 let t_du0 = std.perf.now_ns()
                 na.trace_push_frame(.Drain, src_idx.to_u32())
-                let dres = try na.drain_front_io()
+                let dres = try na.drain_front_sh()
                 na.trace_pop_frame()
                 let t_du1 = std.perf.now_ns()
                 if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
@@ -3755,7 +3773,7 @@ priv fn analyze_entry_with_backend_config_serial(
                     drain_head += 1
                     let t_du0 = std.perf.now_ns()
                     na.trace_push_frame(.Drain, src_idx.to_u32())
-                    let dres = try na.drain_front_io()
+                    let dres = try na.drain_front_sh()
                     na.trace_pop_frame()
                     let t_du1 = std.perf.now_ns()
                     if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
@@ -3781,7 +3799,7 @@ priv fn analyze_entry_with_backend_config_serial(
             }
             na.set_analyzing_site(index, ld.ordered[index].name.clone(), .Some(ld.ordered[index].path.clone()))
             na.trace_push_frame(.TopLevel, index.to_u32())
-            let ares = try na.analyze_one_owned_io_prechecked(move inp, light_cljs.analyzer.PrecheckedAnalyzeFlags { is_entry_result: is_entry, inline_macro_deferred: true })
+            let ares = try na.analyze_one_owned_sh_prechecked(move inp, light_cljs.analyzer.PrecheckedAnalyzeFlags { is_entry_result: is_entry, inline_macro_deferred: true })
             na.trace_pop_frame()
             match ares {
                 .Err(le) => {
@@ -3804,7 +3822,7 @@ priv fn analyze_entry_with_backend_config_serial(
                         drain_head += 1
                         let t_du0 = std.perf.now_ns()
                         na.trace_push_frame(.Drain, src_idx.to_u32())
-                        let dres = try na.drain_front_io()
+                        let dres = try na.drain_front_sh()
                         na.trace_pop_frame()
                         let t_du1 = std.perf.now_ns()
                         if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
@@ -3843,7 +3861,7 @@ priv fn analyze_entry_with_backend_config_serial(
                     }
                     let t_du0 = std.perf.now_ns()
                     na.trace_push_frame(.Drain, ds_idx)
-                    let dres = try na.drain_front_io()
+                    let dres = try na.drain_front_sh()
                     na.trace_pop_frame()
                     let t_du1 = std.perf.now_ns()
                     if t_du1 > t_du0 { deferred_units_ns += t_du1 - t_du0 }
@@ -3857,12 +3875,14 @@ priv fn analyze_entry_with_backend_config_serial(
                     }
                 }
             }
+            na.close_script_host()
             let e_with_s = attach_partial_stats(
                 move err, mut na, ld.ordered.view_of(), ld.resolve_parse_ns, t_an_start, deferred_units_ns, rp_before, parsed_trees.peak, light_cljs.compile_stats.LiveCounts.zero(), .None
             )
             fail attach_analysis_warnings(move e_with_s, mut na, ld.ordered.view_of())
         }
     }
+    na.close_script_host()
 
     let observations = na.take_observation_log()
     let macro_units = na.export_macro_units()
@@ -6431,7 +6451,21 @@ pub fn analyze_entry_with_backend_config(
     build_cfg: light_cljs.build_config.BuildConfiguration
 ) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
     let empty_b: [str; 0] = []
-    analyze_entry_with_backend_config_with_blockers(entry, module_opt, move backend, cfg, build_cfg, empty_b)?
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        analyze_entry_with_backend_config_with_blockers_sh(entry, module_opt, move backend, cfg, build_cfg, empty_b, .None)?
+    }
+}
+
+pub fn analyze_entry_with_backend_config_script_host(
+    entry: str,
+    module_opt: Option<light_cljs.module.Module>,
+    move backend: light_cljs.source_provider.SourceBackend,
+    cfg: CompileConfig,
+    build_cfg: light_cljs.build_config.BuildConfiguration,
+    macro_timeout_ms: Option<f64>
+) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks, light_cljs.host_evaluator.ScriptHost } fails { NamespaceCompileError } {
+    let empty_b: [str; 0] = []
+    analyze_entry_with_backend_config_with_blockers_sh(entry, module_opt, move backend, cfg, build_cfg, empty_b, macro_timeout_ms)?
 }
 
 priv fn analyze_entry_with_backend_config_with_blockers(
@@ -6442,6 +6476,20 @@ priv fn analyze_entry_with_backend_config_with_blockers(
     build_cfg: light_cljs.build_config.BuildConfiguration,
     blockers: [str]
 ) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks } fails { NamespaceCompileError } {
+    provide { light_cljs.host_evaluator.ScriptHost.None } {
+        analyze_entry_with_backend_config_with_blockers_sh(entry, module_opt, move backend, cfg, build_cfg, blockers, .None)?
+    }
+}
+
+priv fn analyze_entry_with_backend_config_with_blockers_sh(
+    entry: str,
+    module_opt: Option<light_cljs.module.Module>,
+    move backend: light_cljs.source_provider.SourceBackend,
+    cfg: CompileConfig,
+    build_cfg: light_cljs.build_config.BuildConfiguration,
+    blockers: [str],
+    macro_timeout_ms: Option<f64>
+) -> CompiledProgram needs { std.sys.Fs, std.tasks.Tasks, light_cljs.host_evaluator.ScriptHost } fails { NamespaceCompileError } {
     if !light_cljs.source_provider.valid_namespace(entry) {
         fail NamespaceCompileError.new("invalid entry namespace: use dot-separated ASCII names; js is reserved")
     }
@@ -6482,19 +6530,23 @@ priv fn analyze_entry_with_backend_config_with_blockers(
     }
     let na = light_cljs.analyzer.NamespaceAnalysis.new(cfg.options, cfg.scope_override, cfg.assertions_enabled)
     na.set_macro_memory_limit(cfg.macro_memory_limit)
+    na.set_macro_timeout_ms(macro_timeout_ms)
     na.set_build_config(build_cfg)
     if cfg.trace_enabled {
         init_trace_for_loader(mut na, ld.ordered.view_of(), t_trace_start, t_after_load)
     }
-    maybe_preload_macro_bbps(mut na, ld.ordered.view_of(), build_cfg, .None)
+    let use_script_host = (std.os.target() is .Wasm) || light_cljs.host_evaluator.ScriptHost.engine().is_some()
+    if !use_script_host {
+        maybe_preload_macro_bbps(mut na, ld.ordered.view_of(), build_cfg, .None)
+    }
     let init_sw: Vec<light_cljs.ir.AnalysisWarning> = []
     source_warnings(ld.ordered.view_of(), 0, cfg.options, mut init_sw)
     na.add_warnings(init_sw.view_of())
 
-    if cfg.slots.count > 1 && ld.ordered.len() >= 2 {
+    if !use_script_host && cfg.slots.count > 1 && ld.ordered.len() >= 2 {
         analyze_entry_with_backend_config_parallel(mut ld, module_opt, cfg, move na, blockers)?
     } else {
-        analyze_entry_with_backend_config_serial(mut ld, module_opt, cfg, move na)?
+        analyze_entry_with_backend_config_serial_sh(mut ld, module_opt, cfg, move na)?
     }
 }
 

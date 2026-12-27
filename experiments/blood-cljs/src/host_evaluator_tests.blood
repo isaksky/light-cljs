@@ -1,0 +1,172 @@
+namespace light_cljs.host_evaluator
+
+test "json descriptor roundtrip preserves special floats, surrogates, metadata, and orig_ids" {
+    let arena = light_cljs.compiler_data.DatumArena.new()
+    let s_sur = arena.string([0x78u16, 0x00e9u16, 0xd83du16, 0xde00u16, 0xd800u16])
+    let n_nan = arena.double(std.f64.NAN)
+    let n_inf = arena.double(std.f64.INFINITY)
+    let n_ninf = arena.double(-std.f64.INFINITY)
+    let n_nz = arena.double(f64.from_bits(0x8000000000000000u64))
+    let n_int = arena.integer(42)
+    let n_big = arena.double(9007199254740993.0f64)
+    let kw = arena.keyword(light_cljs.compiler_data.Name.new(.Some("demo"), "k"))
+    let sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, "foo"))
+    let meta = arena.map([kw, n_int])
+    let sym_m = arena.with_meta(sym, meta) ?? sym
+    let lst = arena.list([sym_m, s_sur, n_nan, n_inf, n_ninf, n_nz, n_big])
+    let b = std.bytes.Bytes.new()
+    write_datum_desc_json(mut b, arena, lst, true)
+    let encoded = b.to_str() ?? ""
+    assert encoded.contains("{\"$$n\":\"NaN\"}")
+    assert encoded.contains("{\"$$n\":\"Infinity\"}")
+    assert encoded.contains("{\"$$n\":\"-Infinity\"}")
+    assert encoded.contains("{\"$$n\":\"-0\"}")
+    assert encoded.contains("\\ud800")
+
+    let out_arena = light_cljs.compiler_data.DatumArena.new()
+    let orig_ids: Vec<u64> = []
+    let out_id = match decode_desc_json(encoded, mut out_arena, mut orig_ids) {
+        .Ok(id) => id
+        .Err(m) => { assert false; let _ = m; return }
+    }
+    let .List(items) = out_arena.entries[out_id.index].kind else {
+        assert false
+        return
+    }
+    assert items.len() == 7
+    assert out_id.index < orig_ids.len() && orig_ids[out_id.index] == lst.index
+    let .String(su) = out_arena.entries[items[1].index].kind else { assert false; return }
+    assert su.len() == 5 && su[4] == 0xd800u16
+    let .Double(dn) = out_arena.entries[items[2].index].kind else { assert false; return }
+    assert dn.is_nan()
+    let .Double(di) = out_arena.entries[items[3].index].kind else { assert false; return }
+    assert di == std.f64.INFINITY
+    let .Double(dni) = out_arena.entries[items[4].index].kind else { assert false; return }
+    assert dni == -std.f64.INFINITY
+    let .Double(dnz) = out_arena.entries[items[5].index].kind else { assert false; return }
+    assert dnz == 0.0f64 && (dnz.to_bits() >> 63) == 1
+    let .Double(dbig) = out_arena.entries[items[6].index].kind else { assert false; return }
+    assert dbig == 9007199254740993.0f64
+}
+
+test "serve dispatches build services and invalidates session on error" {
+    let st = HostServeState.new()
+    st.build_ctx = light_cljs.build_services.BuildContext.new(.Stable, light_cljs.build_config.BuildConfiguration.new())
+    st.build_ctx.set_config_entry("my/key", "42")
+    st.preloaded_resources.insert("hello.txt", "world")
+    let _ = st.macros.insert("app.core/mac")
+    st.in_macro_expansion = true
+    let sid = std.hot.box_new<HostServeState>(move st)
+    defer { let _ = std.hot.try_box_drop<HostServeState>(sid) }
+
+    let cfg = serve(sid, 0, true, "e\u{0000}\u{0000}config\u{0000}my/key\u{0000}")
+    assert cfg is .Ok("v42")
+    let res = serve(sid, 0, true, "e\u{0000}\u{0000}resource\u{0000}hello.txt\u{0000}")
+    assert res is .Ok("vworld")
+    let cls = serve(sid, 0, true, "e\u{0000}\u{0000}classify\u{0000}app.core/mac\u{0000}")
+    assert cls is .Ok("vmacro")
+    let gs = serve(sid, 1, true, "g")
+    assert gs is .Ok("1")
+    let bad = serve(sid, 99, true, "x")
+    assert bad is .Err("unknown compiler string service")
+    let after = serve(sid, 0, true, "e\u{0000}\u{0000}config\u{0000}my/key\u{0000}")
+    assert after is .Err("unknown compiler string service")
+}
+
+test "ScriptHost.None returns NO_ENGINE_ERROR" {
+    provide { ScriptHost.None } {
+        let r = HostSession.open(.None)
+        assert r is .Err(m) && m == NO_ENGINE_ERROR
+    }
+}
+
+priv struct MockLog {
+    calls: Vec<str>
+    installed: Vec<str>
+    closed: bool
+    need_once: bool
+    served_cfg: str
+}
+
+priv layer MockScriptHost(log: view std.sync.Shared<std.sync.Mutex<MockLog>>): ScriptHost {
+    fn engine() -> Option<str> { .Some("mock-js/1.0") }
+    fn open(session: u64, services: str) -> Result<(), str> {
+        assert services.contains("globalThis.lightCljsBuild")
+        assert services.contains("invokeFast")
+        log.with_mutex { mut l => l.calls.push("open:$session") }
+        .Ok(())
+    }
+    fn install(session: u64, name: str, index: u64, strings: bool) -> Result<(), str> {
+        log.with_mutex { mut l => l.installed.push("$name:$index:$strings") }
+        let _ = session
+        .Ok(())
+    }
+    fn call(session: u64, name: str, arguments: str) -> Result<str, str> {
+        log.with_mutex { mut l => l.calls.push("$name:$arguments") }
+        if name == "invokeFast" {
+            let cfg = serve(session, 0, true, "e\u{0000}\u{0000}config\u{0000}my/flag\u{0000}")?
+            log.with_mutex { mut l => l.served_cfg = move cfg }
+            let want_need = log.with_mutex { mut l =>
+                if l.need_once {
+                    l.need_once = false
+                    true
+                } else {
+                    false
+                }
+            }
+            if want_need {
+                return .Ok("[\"need\",\"demo.m/h\"]")
+            }
+            return .Ok("[\"ok\",42]")
+        }
+        .Ok("null")
+    }
+    fn close(_session: u64) {
+        log.with_mutex { mut l => l.closed = true }
+    }
+    fn now_ms() -> f64 { 100.0f64 }
+}
+
+test "MacroHost drives ScriptHost with re-entrant serve and need replies" {
+    let st = MockLog { calls: [], installed: [], closed: false, need_once: true, served_cfg: "" }
+    let shared = std.sync.Shared.new_mutex(move st)
+    provide { light_cljs.build_services.ResourceIo.Absent } {
+        provide { MockScriptHost(shared) } {
+            let mh = light_cljs.macro_host.MacroHost.new()
+            mh.set_config("my/flag", "enabled")
+            mh.register_cached_macro("demo.m/answer", "(r) => () => 42", "demo/m.cljs", 0, 10)
+            let arena = light_cljs.compiler_data.DatumArena.new()
+            let call_sym = arena.symbol(light_cljs.compiler_data.Name.new(.None, "answer"))
+            let lst = arena.list([call_sym])
+            let form = light_cljs.compiler_data.Form.from_data(
+                move arena,
+                lst,
+                light_cljs.compiler_data.SpanRef { source_id: light_cljs.compiler_data.SourceId { id: 0 }, start: 0, end: 0 },
+                .Source
+            )
+            let env_st = light_cljs.macro_host.MacroEnvStatic {
+                ns: "demo.m", file: "demo/m.cljs", req_pairs: [], refers: [], excludes: [], sig: 1
+            }
+            let r1 = mh.expand_macro_fast_sh("demo.m/answer", light_cljs.ir.Program.new(), form, env_st, [], 0, 1, 1)
+            assert r1 is .Err(_)
+            assert mh.take_needed_def() is .Some("demo.m/h")
+            let r2 = mh.expand_macro_fast_sh("demo.m/answer", light_cljs.ir.Program.new(), form, env_st, [], 0, 1, 1)
+            assert r2 is .Ok(_)
+            mh.close_script_host()
+        }
+    }
+    let done = std.sync.Shared.try_unwrap_mutex(move shared)
+    match move done {
+        .Ok(l) => {
+            assert l.closed
+            assert l.served_cfg == "venabled"
+            assert l.installed.len() == 2
+            assert l.installed[0] == "__lightBuildService:0:true"
+            assert l.installed[1] == "__lightGensym:1:true"
+        }
+        .Err(rem) => {
+            std.sync.Shared.release_mutex(move rem)
+            assert false
+        }
+    }
+}

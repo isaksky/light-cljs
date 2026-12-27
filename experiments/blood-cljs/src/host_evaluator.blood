@@ -1,0 +1,1354 @@
+namespace light_cljs.host_evaluator
+
+// Pluggable external JavaScript macro host (`ScriptHost`) and JSON ABI-5
+// descriptor bridge matching `playground/macro-host.js`, `scripter/macro-host.js`,
+// and macOS `JavaScriptCore.framework` (`jsc_host.blood`).
+//
+// Zero dependency on the embedded BBP VM: uses only pure `bbp.rt.fmt`,
+// `bbp.rt.parse_flt`, and `bbp.rt.math` helpers so `wasm32-unknown-unknown`
+// builds prune the entire BBP engine cleanly.
+
+pub const NO_ENGINE_ERROR: str = "this build embeds no JavaScript engine. Use a native build or supply a ScriptHost for compiler macros"
+pub const DEADLINE_ERROR: str = "JavaScript session deadline exceeded"
+pub const DEFAULT_BRIDGE_DEPTH: u64 = 128
+pub const DEFAULT_BRIDGE_NODES: u64 = 100_000
+pub const MAX_JSON_PARSE_DEPTH: u64 = 256
+
+pub service ScriptHost {
+    fn engine() -> Option<str>
+    fn open(session: u64, services: str) -> Result<(), str>
+    fn call(session: u64, name: str, arguments: str) -> Result<str, str>
+    fn install(session: u64, name: str, index: u64, strings: bool) -> Result<(), str>
+    fn close(session: u64)
+    fn now_ms() -> f64
+}
+
+pub layer ScriptHost.None: ScriptHost {
+    fn engine() -> Option<str> { .None }
+    fn open(_session: u64, _services: str) -> Result<(), str> { .Err(NO_ENGINE_ERROR) }
+    fn call(_session: u64, _name: str, _arguments: str) -> Result<str, str> { .Err(NO_ENGINE_ERROR) }
+    fn install(_session: u64, _name: str, _index: u64, _strings: bool) -> Result<(), str> { .Err(NO_ENGINE_ERROR) }
+    fn close(_session: u64) {}
+    fn now_ms() -> f64 { 0.0f64 }
+}
+
+pub fn is_terminal_bridge_error(message: str) -> bool {
+    message.contains("Unsupported macro result ") && message.contains("limit")
+}
+
+pub fn core_kind_name(bname: str) -> str {
+    let provided = light_cljs.core_fn_id.CoreFnId.resolve(bname).is_some()
+    let is_fn = provided && match light_cljs.core_tables.core_metadata(bname) {
+        .Some(m) => m.contains(":arglists ([")
+        .None => false
+    }
+    if is_fn { return "fn-var" }
+    let is_mac = light_cljs.compiler_names.core_macro(bname)
+        || light_cljs.compiler_names.is_declaration_macro(bname)
+        || light_cljs.compiler_names.is_definition_macro("cljs.core", bname)
+    if is_mac { return "macro" }
+    if provided { return "var" }
+    "unresolved"
+}
+
+// ============================================================================
+// Re-entrant serve() state (stored in a `std.hot` box keyed by session u64)
+
+pub struct HostServeState {
+    pub active: bool
+    pub deadline_ms: Option<f64>
+    pub terminal: bool
+    pub pending_error: Option<str>
+    pub build_ctx: light_cljs.build_services.BuildContext
+    pub obs_log: Option<light_cljs.dependency_manifest.ObservationLog>
+    pub preloaded_resources: Map<str, str>
+    pub file_roots: Vec<str>
+    pub macros: Set<str>
+    pub prog_kinds: Map<str, u8>
+    pub analyzing_ns: str
+    pub in_macro_expansion: bool
+    pub resource_supply: light_cljs.build_services.ResourceSupply
+    pub gensym_scope: str
+    pub gensym_count: u64
+    pub unit_callbacks: Vec<str>
+}
+
+pub fn HostServeState.new() -> HostServeState {
+    HostServeState {
+        active: true
+        deadline_ms: .None
+        terminal: false
+        pending_error: .None
+        build_ctx: light_cljs.build_services.BuildContext.inactive()
+        obs_log: .None
+        preloaded_resources: Map.new()
+        file_roots: []
+        macros: Set.new()
+        prog_kinds: Map.new()
+        analyzing_ns: ""
+        in_macro_expansion: false
+        resource_supply: .Absent
+        gensym_scope: ""
+        gensym_count: 0
+        unit_callbacks: []
+    }
+}
+
+priv fn split_req_5(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..bs.len() {
+        if out.len() + 1 >= 5 { break }
+        if bs[i] == 0 {
+            out.push((try std.text.from_utf8_slice(bs[start..i])).ok() ?? "")
+            start = i + 1
+        }
+    }
+    out.push((try std.text.from_utf8_slice(bs[start..bs.len()])).ok() ?? "")
+    out
+}
+
+priv fn classify_in_serve(mut st: HostServeState, target: str) -> Result<str, str> {
+    let bs: [u8] = target
+    let slash: Option<u64> = for i in 0..bs.len() {
+        if bs[i] == '/' { break .Some(i) }
+    } else { .None }
+    let .Some(pos) = slash else {
+        return .Err("light.build/classify: expected a qualified name, got $target")
+    }
+    if pos == 0 || pos + 1 >= bs.len() {
+        return .Err("light.build/classify: expected a qualified name, got $target")
+    }
+    if !st.in_macro_expansion {
+        return .Err("light.build/classify is only available while a macro expands: call it from a macro or the helper code it runs")
+    }
+    let ns_part = target[0..pos].clone()
+    let nm_part = target[(pos + 1)..target.len()].clone()
+    if ns_part == "cljs.core" || ns_part == "clojure.core" {
+        return .Ok(core_kind_name(nm_part))
+    }
+    let kind: str = if st.macros.contains(target) {
+        "macro"
+    } else if st.prog_kinds.lookup(target) is .Some(code) {
+        if code == 2 { "fn-var" } else { "var" }
+    } else {
+        "unresolved"
+    }
+    if !st.analyzing_ns.is_empty() && ns_part != st.analyzing_ns {
+        match std.mem.replace(mut st.obs_log, .None) {
+            .Some(l) => {
+                l.named_ns(ns_part, light_cljs.dependency_manifest.EdgeKinds.observed())
+                st.obs_log = .Some(move l)
+            }
+            .None => ()
+        }
+    }
+    .Ok(move kind)
+}
+
+priv fn serve_build_request(mut st: HostServeState, req: str) -> str {
+    let parts = split_req_5(req)
+    let op: str = if parts.len() >= 3 { parts[2].clone() } else { "" }
+    if op == "classify" {
+        return match light_cljs.build_services.serve_local(req, { target => classify_in_serve(mut st, target) }) {
+            .Some(ans) => ans
+            .None => "elight.build: malformed classify request"
+        }
+    }
+    if !st.preloaded_resources.is_empty() {
+        st.build_ctx.set_resources(if st.resource_supply is .Absent { .Stable } else { st.resource_supply })
+    } else {
+        st.build_ctx.set_resources(st.resource_supply)
+    }
+    let log = std.mem.replace(mut st.obs_log, .None)
+    let empty_a: [u32; 0] = []
+    let ans = light_cljs.build_services.serve_request(
+        st.build_ctx,
+        mut log,
+        req,
+        { _u => .None },
+        empty_a,
+        { p =>
+            match st.preloaded_resources.get_view(p) {
+                .Some(txt) => light_cljs.build_services.ResourceAnswer {
+                    outcome: .Found(light_cljs.build_services.ResourceInput {
+                        file: p.clone()
+                        identity: .Some(p.clone())
+                        text: txt.to_owned()
+                    })
+                    candidates: [light_cljs.dependency_manifest.Candidate { path: p.clone(), present: true }]
+                }
+                .None => light_cljs.build_services.ResourceAnswer {
+                    outcome: .NotFound
+                    candidates: [light_cljs.dependency_manifest.Candidate { path: p.clone(), present: false }]
+                }
+            }
+        },
+        { f =>
+            if !st.preloaded_resources.contains(f) { return .None }
+            let bs: [u8] = f
+            let last_slash: Option<u64> = .None
+            for i in 0..bs.len() {
+                if bs[i] == '/' { last_slash = .Some(i) }
+            }
+            match last_slash {
+                .Some(pos) => .Some(f[0..pos].clone())
+                .None => .Some("")
+            }
+        },
+        { _t => .Err("unexpected classify") }
+    )
+    st.obs_log = move log
+    move ans
+}
+
+priv fn serve_build_request_fs(mut st: HostServeState, req: str) -> str needs { std.sys.Fs } {
+    let parts = split_req_5(req)
+    let op: str = if parts.len() >= 3 { parts[2].clone() } else { "" }
+    if op == "classify" {
+        return match light_cljs.build_services.serve_local(req, { target => classify_in_serve(mut st, target) }) {
+            .Some(ans) => ans
+            .None => "elight.build: malformed classify request"
+        }
+    }
+    if !st.preloaded_resources.is_empty() || !st.file_roots.is_empty() {
+        st.build_ctx.set_resources(if st.resource_supply is .Absent { .Stable } else { st.resource_supply })
+    } else {
+        st.build_ctx.set_resources(st.resource_supply)
+    }
+    let log = std.mem.replace(mut st.obs_log, .None)
+    let empty_a: [u32; 0] = []
+    let ans = light_cljs.build_services.serve_request(
+        st.build_ctx,
+        mut log,
+        req,
+        { _u => .None },
+        empty_a,
+        { p =>
+            match st.preloaded_resources.get_view(p) {
+                .Some(txt) => light_cljs.build_services.ResourceAnswer {
+                    outcome: .Found(light_cljs.build_services.ResourceInput {
+                        file: p.clone()
+                        identity: .Some(p.clone())
+                        text: txt.to_owned()
+                    })
+                    candidates: [light_cljs.dependency_manifest.Candidate { path: p.clone(), present: true }]
+                }
+                .None => {
+                    if !st.file_roots.is_empty() && !(std.os.target() is .Wasm) {
+                        let roots_copy: Vec<str> = Vec.with_capacity(st.file_roots.len())
+                        for ri in 0..st.file_roots.len() { roots_copy.push(st.file_roots[ri].clone()) }
+                        let prov = light_cljs.source_provider.FileSourceProvider.new(move roots_copy)
+                        prov.load_resource(p)
+                    } else {
+                        light_cljs.build_services.ResourceAnswer {
+                            outcome: .NotFound
+                            candidates: [light_cljs.dependency_manifest.Candidate { path: p.clone(), present: false }]
+                        }
+                    }
+                }
+            }
+        },
+        { f =>
+            if st.preloaded_resources.contains(f) {
+                let bs: [u8] = f
+                let last_slash: Option<u64> = .None
+                for i in 0..bs.len() {
+                    if bs[i] == '/' { last_slash = .Some(i) }
+                }
+                match last_slash {
+                    .Some(pos) => .Some(f[0..pos].clone())
+                    .None => .Some("")
+                }
+            } else if !st.file_roots.is_empty() && !(std.os.target() is .Wasm) {
+                let roots_copy: Vec<str> = Vec.with_capacity(st.file_roots.len())
+                for ri in 0..st.file_roots.len() { roots_copy.push(st.file_roots[ri].clone()) }
+                let prov = light_cljs.source_provider.FileSourceProvider.new(move roots_copy)
+                prov.directory(f)
+            } else {
+                .None
+            }
+        },
+        { _t => .Err("unexpected classify") }
+    )
+    st.obs_log = move log
+    move ans
+}
+
+pub fn serve_with_fs(session: u64, index: u64, strings: bool, request: str) -> Result<str, str> needs { std.sys.Fs } {
+    let key = std.hot.box_key<HostServeState>()
+    let claim = std.hot.try_box_lease<HostServeState>(session, key)
+    match move claim {
+        .Invalid | .Busy => .Err("compiler session expired")
+        .Claimed((lease, st)) => {
+            if !st.active {
+                std.hot.box_restore(move lease, move st)
+                return .Err("compiler session expired")
+            }
+            if st.terminal {
+                let err = st.pending_error.clone() ?? "compiler session invalidated after engine or callback failure"
+                std.hot.box_restore(move lease, move st)
+                return .Err(move err)
+            }
+            let res: Result<str, str> = if strings {
+                if index == 0 {
+                    .Ok(serve_build_request_fs(mut st, request))
+                } else if index == 1 {
+                    st.gensym_count += 1
+                    let prefix = if st.gensym_scope.is_empty() { "" } else { st.gensym_scope.clone() }
+                    .Ok("$prefix${st.gensym_count}")
+                } else {
+                    .Err("unknown compiler string service")
+                }
+            } else {
+                let parsed: Option<u64> = try std.num.parse_u64(request)
+                match parsed {
+                    .None => .Err("invalid compiler unit service ID")
+                    .Some(id) => {
+                        if index < st.unit_callbacks.len() {
+                            .Ok("${st.unit_callbacks[index]}:$id")
+                        } else {
+                            .Err("unknown compiler unit service")
+                        }
+                    }
+                }
+            }
+            match move res {
+                .Ok(ans) => {
+                    std.hot.box_restore(move lease, move st)
+                    .Ok(move ans)
+                }
+                .Err(err) => {
+                    remember_serve_error(mut st, err)
+                    std.hot.box_restore(move lease, move st)
+                    .Err(move err)
+                }
+            }
+        }
+    }
+}
+
+priv fn remember_serve_error(mut st: HostServeState, err: str) {
+    if st.pending_error.is_none() || !err.contains("invalidated after engine or callback failure") {
+        st.pending_error = .Some(err.clone())
+    }
+    st.terminal = true
+}
+
+/// Answer a synchronous compiler service call from an external JS `ScriptHost`.
+/// `index == 0` with `strings == true` serves `light.build/*`.
+/// `index == 1` with `strings == true` serves `__lightGensym`.
+/// Failures are terminal for the session so JS `try/catch` cannot swallow them.
+pub fn serve(session: u64, index: u64, strings: bool, request: str) -> Result<str, str> {
+    let key = std.hot.box_key<HostServeState>()
+    let claim = std.hot.try_box_lease<HostServeState>(session, key)
+    match move claim {
+        .Invalid | .Busy => .Err("compiler session expired")
+        .Claimed((lease, st)) => {
+            if !st.active {
+                std.hot.box_restore(move lease, move st)
+                return .Err("compiler session expired")
+            }
+            if st.terminal {
+                let err = st.pending_error.clone() ?? "compiler session invalidated after engine or callback failure"
+                std.hot.box_restore(move lease, move st)
+                return .Err(move err)
+            }
+            let res: Result<str, str> = if strings {
+                if index == 0 {
+                    .Ok(serve_build_request(mut st, request))
+                } else if index == 1 {
+                    st.gensym_count += 1
+                    let prefix = if st.gensym_scope.is_empty() { "" } else { st.gensym_scope.clone() }
+                    .Ok("$prefix${st.gensym_count}")
+                } else {
+                    .Err("unknown compiler string service")
+                }
+            } else {
+                let parsed: Option<u64> = try std.num.parse_u64(request)
+                match parsed {
+                    .None => .Err("invalid compiler unit service ID")
+                    .Some(id) => {
+                        if index < st.unit_callbacks.len() {
+                            .Ok("${st.unit_callbacks[index]}:$id")
+                        } else {
+                            .Err("unknown compiler unit service")
+                        }
+                    }
+                }
+            }
+            match move res {
+                .Ok(ans) => {
+                    std.hot.box_restore(move lease, move st)
+                    .Ok(move ans)
+                }
+                .Err(err) => {
+                    remember_serve_error(mut st, err)
+                    std.hot.box_restore(move lease, move st)
+                    .Err(move err)
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Pure-ASCII JSON wire codec (exact `$n` special floats & UTF-16 surrogates)
+
+priv fn hex_lower(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn push_u16_escape(mut out: std.bytes.Bytes, u: u16) {
+    out.push_str("\\u")
+    out.push_byte(hex_lower(((u >> 12) & 0xf).to_u8()))
+    out.push_byte(hex_lower(((u >> 8) & 0xf).to_u8()))
+    out.push_byte(hex_lower(((u >> 4) & 0xf).to_u8()))
+    out.push_byte(hex_lower((u & 0xf).to_u8()))
+}
+
+pub fn write_json_u16_str(mut out: std.bytes.Bytes, units: [u16]) {
+    out.push_byte('"')
+    for i in 0..units.len() {
+        let u = units[i]
+        if u == 0x22 { out.push_str("\\\"") }
+        else if u == 0x5c { out.push_str("\\\\") }
+        else if u == 0x08 { out.push_str("\\b") }
+        else if u == 0x0c { out.push_str("\\f") }
+        else if u == 0x0a { out.push_str("\\n") }
+        else if u == 0x0d { out.push_str("\\r") }
+        else if u == 0x09 { out.push_str("\\t") }
+        else if u >= 0x20 && u <= 0x7e { out.push_byte(u.to_u8()) }
+        else { push_u16_escape(mut out, u) }
+    }
+    out.push_byte('"')
+}
+
+pub fn write_json_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let ascii = for b in bs {
+        if b >= 0x80 { break false }
+    } else { true }
+    if ascii {
+        out.push_byte('"')
+        for b in bs {
+            if b == '"' { out.push_str("\\\"") }
+            else if b == '\\' { out.push_str("\\\\") }
+            else if b == 0x08 { out.push_str("\\b") }
+            else if b == 0x0c { out.push_str("\\f") }
+            else if b == '\n' { out.push_str("\\n") }
+            else if b == '\r' { out.push_str("\\r") }
+            else if b == '\t' { out.push_str("\\t") }
+            else if b < 0x20 || b == 0x7f { push_u16_escape(mut out, b.to_u16()) }
+            else { out.push_byte(b) }
+        }
+        out.push_byte('"')
+        return
+    }
+    let units = light_cljs.compiler_data.utf8_to_utf16(s)
+    write_json_u16_str(mut out, units.view_of())
+}
+
+pub fn write_json_opt_u16(mut out: std.bytes.Bytes, opt: Option<Vec<u16>>) {
+    match opt {
+        .Some(u) => write_json_u16_str(mut out, u.view_of())
+        .None => out.push_str("null")
+    }
+}
+
+pub fn write_json_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        write_json_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+pub fn write_json_f64(mut out: std.bytes.Bytes, x: f64) {
+    if x.is_nan() {
+        out.push_str("{\"$$n\":\"NaN\"}")
+        return
+    }
+    if x == std.f64.INFINITY {
+        out.push_str("{\"$$n\":\"Infinity\"}")
+        return
+    }
+    if x == -std.f64.INFINITY {
+        out.push_str("{\"$$n\":\"-Infinity\"}")
+        return
+    }
+    if x == 0.0f64 && (x.to_bits() >> 63) == 1 {
+        out.push_str("{\"$$n\":\"-0\"}")
+        return
+    }
+    bbp.rt.fmt.fmt_f64(mut out, x)
+}
+
+pub fn write_datum_desc_json(
+    mut out: std.bytes.Bytes
+    arena: light_cljs.compiler_data.DatumArena
+    id: light_cljs.compiler_data.DatumId
+    track_ids: bool
+) {
+    let entry = arena.entries[id.index]
+    let attach_oid = track_ids && entry.metadata.is_none()
+    let has_meta = entry.metadata.is_some()
+    let trackable = false
+    if has_meta {
+        out.push_str("[10,")
+        if entry.metadata is .Some(mid) {
+            write_datum_desc_json(mut out, arena, mid, track_ids)
+        }
+        out.push_byte(',')
+    }
+    match entry.kind {
+        .Nil => out.push_str("null")
+        .Boolean(b) => out.push_str(if b { "true" } else { "false" })
+        .Integer(n) => {
+            if n >= -9007199254740991 && n <= 9007199254740991 {
+                out.push_i64(n)
+            } else {
+                write_json_f64(mut out, n.to_f64())
+            }
+        }
+        .Double(x) => write_json_f64(mut out, x)
+        .Ratio { numerator, denominator } => {
+            write_json_f64(mut out, numerator.to_f64() / denominator.to_f64())
+        }
+        .Character(c) => {
+            let ch: [u16; 1] = [c]
+            write_json_u16_str(mut out, ch)
+        }
+        .String(u) => write_json_u16_str(mut out, u.view_of())
+        .Symbol(n) => {
+            trackable = true
+            out.push_str("[4,")
+            write_json_opt_u16(mut out, n.ns)
+            out.push_byte(',')
+            write_json_u16_str(mut out, n.name.view_of())
+            if attach_oid {
+                out.push_byte(',')
+                out.push_u64(id.index)
+            }
+            out.push_byte(']')
+        }
+        .Keyword(n) => {
+            trackable = true
+            out.push_str("[5,")
+            write_json_opt_u16(mut out, n.ns)
+            out.push_byte(',')
+            write_json_u16_str(mut out, n.name.view_of())
+            if attach_oid {
+                out.push_byte(',')
+                out.push_u64(id.index)
+            }
+            out.push_byte(']')
+        }
+        .List(cs) => {
+            trackable = true
+            out.push_str("[6,[")
+            for i in 0..cs.len() {
+                if i > 0 { out.push_byte(',') }
+                write_datum_desc_json(mut out, arena, cs[i], track_ids)
+            }
+            out.push_byte(']')
+            if attach_oid {
+                out.push_byte(',')
+                out.push_u64(id.index)
+            }
+            out.push_byte(']')
+        }
+        .Vector(cs) => {
+            trackable = true
+            out.push_str("[7,[")
+            for i in 0..cs.len() {
+                if i > 0 { out.push_byte(',') }
+                write_datum_desc_json(mut out, arena, cs[i], track_ids)
+            }
+            out.push_byte(']')
+            if attach_oid {
+                out.push_byte(',')
+                out.push_u64(id.index)
+            }
+            out.push_byte(']')
+        }
+        .Map(cs) => {
+            trackable = true
+            out.push_str("[8,[")
+            for i in 0..cs.len() {
+                if i > 0 { out.push_byte(',') }
+                write_datum_desc_json(mut out, arena, cs[i], track_ids)
+            }
+            out.push_byte(']')
+            if attach_oid {
+                out.push_byte(',')
+                out.push_u64(id.index)
+            }
+            out.push_byte(']')
+        }
+        .Set(cs) => {
+            trackable = true
+            out.push_str("[9,[")
+            for i in 0..cs.len() {
+                if i > 0 { out.push_byte(',') }
+                write_datum_desc_json(mut out, arena, cs[i], track_ids)
+            }
+            out.push_byte(']')
+            if attach_oid {
+                out.push_byte(',')
+                out.push_u64(id.index)
+            }
+            out.push_byte(']')
+        }
+        .CompilerLiteral { kind, payload } => match kind {
+            .Regex => {
+                trackable = true
+                out.push_str("[11,")
+                match arena.entries[payload.index].kind {
+                    .String(u) => write_json_u16_str(mut out, u.view_of())
+                    _ => out.push_str("\"\"")
+                }
+                if attach_oid {
+                    out.push_byte(',')
+                    out.push_u64(id.index)
+                }
+                out.push_byte(']')
+            }
+            .JsArray => {
+                trackable = true
+                out.push_str("[13,[")
+                if arena.entries[payload.index].kind is .Vector(cs) {
+                    for i in 0..cs.len() {
+                        if i > 0 { out.push_byte(',') }
+                        write_datum_desc_json(mut out, arena, cs[i], track_ids)
+                    }
+                }
+                out.push_byte(']')
+                if attach_oid {
+                    out.push_byte(',')
+                    out.push_u64(id.index)
+                }
+                out.push_byte(']')
+            }
+            .JsObject => {
+                trackable = true
+                out.push_str("[14,[")
+                if arena.entries[payload.index].kind is .Map(cs) {
+                    for i in 0..cs.len() {
+                        if i > 0 { out.push_byte(',') }
+                        write_datum_desc_json(mut out, arena, cs[i], track_ids)
+                    }
+                }
+                out.push_byte(']')
+                if attach_oid {
+                    out.push_byte(',')
+                    out.push_u64(id.index)
+                }
+                out.push_byte(']')
+            }
+            _ => write_datum_desc_json(mut out, arena, payload, track_ids)
+        }
+    }
+    if has_meta {
+        if track_ids && trackable {
+            out.push_byte(',')
+            out.push_u64(id.index)
+        }
+        out.push_byte(']')
+    }
+}
+
+// ============================================================================
+// Streaming JSON decoder preserving lone UTF-16 surrogates and `$n` floats
+
+@derive(Copy)
+priv struct JsonCursor {
+    pos: u64
+}
+
+priv fn skip_ws(bs: [u8], mut cur: JsonCursor) {
+    while cur.pos < bs.len() {
+        let b = bs[cur.pos]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            cur.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u16> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u16()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10).to_u16()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10).to_u16()) }
+    else { .None }
+}
+
+priv fn parse_u16_hex4(bs: [u8], mut cur: JsonCursor) -> Result<u16, str> {
+    if cur.pos + 4 > bs.len() {
+        return .Err("truncated \\u escape in JSON")
+    }
+    let d0 = hex_val(bs[cur.pos]) ?? return .Err("invalid hex digit in \\u escape")
+    let d1 = hex_val(bs[cur.pos + 1]) ?? return .Err("invalid hex digit in \\u escape")
+    let d2 = hex_val(bs[cur.pos + 2]) ?? return .Err("invalid hex digit in \\u escape")
+    let d3 = hex_val(bs[cur.pos + 3]) ?? return .Err("invalid hex digit in \\u escape")
+    cur.pos += 4
+    .Ok((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+priv fn parse_json_str_u16(bs: [u8], mut cur: JsonCursor) -> Result<Vec<u16>, str> {
+    skip_ws(bs, mut cur)
+    if cur.pos >= bs.len() || bs[cur.pos] != '"' {
+        return .Err("expected JSON string")
+    }
+    cur.pos += 1
+    let out: Vec<u16> = []
+    while cur.pos < bs.len() {
+        let b = bs[cur.pos]
+        if b == '"' {
+            cur.pos += 1
+            return .Ok(move out)
+        }
+        if b == '\\' {
+            cur.pos += 1
+            if cur.pos >= bs.len() { return .Err("truncated JSON escape") }
+            let e = bs[cur.pos]
+            cur.pos += 1
+            if e == '"' { out.push(0x22) }
+            else if e == '\\' { out.push(0x5c) }
+            else if e == '/' { out.push(0x2f) }
+            else if e == 'b' { out.push(0x08) }
+            else if e == 'f' { out.push(0x0c) }
+            else if e == 'n' { out.push(0x0a) }
+            else if e == 'r' { out.push(0x0d) }
+            else if e == 't' { out.push(0x09) }
+            else if e == 'u' {
+                out.push(parse_u16_hex4(bs, mut cur)?)
+            } else {
+                return .Err("invalid JSON escape sequence")
+            }
+            continue
+        }
+        if b < 0x80 {
+            out.push(b.to_u16())
+            cur.pos += 1
+        } else {
+            let start = cur.pos
+            cur.pos += 1
+            while cur.pos < bs.len() && (bs[cur.pos] & 0xc0) == 0x80 {
+                cur.pos += 1
+            }
+            let chunk = (try std.text.from_utf8_slice(bs[start..cur.pos])).ok() ?? return .Err("invalid UTF-8 in JSON string")
+            let units = light_cljs.compiler_data.utf8_to_utf16(chunk)
+            for ui in 0..units.len() { out.push(units[ui]) }
+        }
+    }
+    .Err("unterminated JSON string")
+}
+
+priv fn parse_json_str_utf8(bs: [u8], mut cur: JsonCursor) -> Result<str, str> {
+    let u = parse_json_str_u16(bs, mut cur)?
+    .Ok(light_cljs.compiler_data.utf16_to_utf8_lossy(u.view_of()))
+}
+
+priv fn consume_lit(bs: [u8], mut cur: JsonCursor, lit: str) -> bool {
+    let lb: [u8] = lit
+    if cur.pos + lb.len() > bs.len() { return false }
+    for i in 0..lb.len() {
+        if bs[cur.pos + i] != lb[i] { return false }
+    }
+    cur.pos += lb.len()
+    true
+}
+
+priv fn parse_json_number_f64(bs: [u8], mut cur: JsonCursor) -> Result<f64, str> {
+    skip_ws(bs, mut cur)
+    if cur.pos < bs.len() && bs[cur.pos] == '{' {
+        cur.pos += 1
+        let k = parse_json_str_utf8(bs, mut cur)?
+        if k != "$$n" { return .Err("unexpected JSON object in number position") }
+        skip_ws(bs, mut cur)
+        if cur.pos >= bs.len() || bs[cur.pos] != ':' { return .Err("expected ':' in $$n object") }
+        cur.pos += 1
+        let v = parse_json_str_utf8(bs, mut cur)?
+        skip_ws(bs, mut cur)
+        if cur.pos >= bs.len() || bs[cur.pos] != '}' { return .Err("expected '}' in $$n object") }
+        cur.pos += 1
+        if v == "NaN" { return .Ok(std.f64.NAN) }
+        if v == "Infinity" { return .Ok(std.f64.INFINITY) }
+        if v == "-Infinity" { return .Ok(-std.f64.INFINITY) }
+        if v == "-0" { return .Ok(f64.from_bits(0x8000000000000000u64)) }
+        return .Err("unknown $$n float tag: $v")
+    }
+    let start = cur.pos
+    if cur.pos < bs.len() && bs[cur.pos] == '-' { cur.pos += 1 }
+    while cur.pos < bs.len() {
+        let b = bs[cur.pos]
+        if (b >= '0' && b <= '9') || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' {
+            cur.pos += 1
+        } else {
+            break
+        }
+    }
+    if cur.pos == start { return .Err("expected JSON number") }
+    let (val, ok) = bbp.rt.parse_flt.parse_flt(bs[start..cur.pos])
+    if !ok { return .Err("invalid JSON number") }
+    .Ok(val)
+}
+
+priv fn datum_from_f64(mut arena: light_cljs.compiler_data.DatumArena, x: f64) -> light_cljs.compiler_data.DatumId {
+    let neg_zero = x == 0.0f64 && (x.to_bits() >> 63) == 1
+    if bbp.rt.math.is_finite(x) && bbp.rt.math.trunc_f64(x) == x && !neg_zero
+        && x >= -9007199254740991.0f64 && x <= 9007199254740991.0f64 {
+        return arena.integer(x.to_i64())
+    }
+    arena.double(x)
+}
+
+priv fn set_orig_id(mut orig_ids: Vec<u64>, did_idx: u64, oid: u64) {
+    if did_idx >= orig_ids.len() {
+        let need = did_idx + 1 - orig_ids.len()
+        orig_ids.reserve(need)
+        while orig_ids.len() <= did_idx {
+            orig_ids.push(std.u64.MAX)
+        }
+    }
+    orig_ids[did_idx] = oid
+}
+
+priv fn expect_byte(bs: [u8], mut cur: JsonCursor, expected: u8) -> Result<(), str> {
+    skip_ws(bs, mut cur)
+    if cur.pos >= bs.len() || bs[cur.pos] != expected {
+        return .Err("unexpected byte in JSON descriptor")
+    }
+    cur.pos += 1
+    .Ok(())
+}
+
+priv fn try_consume_comma(bs: [u8], mut cur: JsonCursor) -> bool {
+    skip_ws(bs, mut cur)
+    if cur.pos < bs.len() && bs[cur.pos] == ',' {
+        cur.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn parse_opt_u16_json(bs: [u8], mut cur: JsonCursor) -> Result<Option<Vec<u16>>, str> {
+    skip_ws(bs, mut cur)
+    if consume_lit(bs, mut cur, "null") {
+        return .Ok(.None)
+    }
+    .Ok(.Some(parse_json_str_u16(bs, mut cur)?))
+}
+
+priv fn parse_desc_inner(
+    bs: [u8]
+    mut cur: JsonCursor
+    depth: u64
+    mut arena: light_cljs.compiler_data.DatumArena
+    mut orig_ids: Vec<u64>
+) -> Result<light_cljs.compiler_data.DatumId, str> {
+    if depth > MAX_JSON_PARSE_DEPTH {
+        return .Err("macro descriptor nesting limit exceeded")
+    }
+    skip_ws(bs, mut cur)
+    if cur.pos >= bs.len() { return .Err("unexpected end of JSON descriptor") }
+    let b = bs[cur.pos]
+    if b == 'n' {
+        if !consume_lit(bs, mut cur, "null") { return .Err("invalid JSON literal") }
+        return .Ok(arena.nil())
+    }
+    if b == 't' {
+        if !consume_lit(bs, mut cur, "true") { return .Err("invalid JSON literal") }
+        return .Ok(arena.boolean(true))
+    }
+    if b == 'f' {
+        if !consume_lit(bs, mut cur, "false") { return .Err("invalid JSON literal") }
+        return .Ok(arena.boolean(false))
+    }
+    if b == '"' {
+        let u = parse_json_str_u16(bs, mut cur)?
+        return .Ok(arena.string(move u))
+    }
+    if b == '{' || b == '-' || (b >= '0' && b <= '9') {
+        let x = parse_json_number_f64(bs, mut cur)?
+        return .Ok(datum_from_f64(mut arena, x))
+    }
+    if b != '[' { return .Err("unexpected token in JSON descriptor") }
+    cur.pos += 1
+    let tag = parse_json_number_f64(bs, mut cur)?.to_i64()
+    if tag == 0 {
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(arena.nil())
+    }
+    if tag == 1 {
+        expect_byte(bs, mut cur, ',')?
+        skip_ws(bs, mut cur)
+        let bv = if consume_lit(bs, mut cur, "true") { true }
+            else if consume_lit(bs, mut cur, "false") { false }
+            else { return .Err("expected bool in tag 1 descriptor") }
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(arena.boolean(bv))
+    }
+    if tag == 2 {
+        expect_byte(bs, mut cur, ',')?
+        let x = parse_json_number_f64(bs, mut cur)?
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(datum_from_f64(mut arena, x))
+    }
+    if tag == 3 {
+        expect_byte(bs, mut cur, ',')?
+        let u = parse_json_str_u16(bs, mut cur)?
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(arena.string(move u))
+    }
+    if tag == 4 || tag == 5 {
+        expect_byte(bs, mut cur, ',')?
+        let ns_opt = parse_opt_u16_json(bs, mut cur)?
+        expect_byte(bs, mut cur, ',')?
+        let nm = parse_json_str_u16(bs, mut cur)?
+        let name = light_cljs.compiler_data.Name.from_utf16(move ns_opt, move nm)
+        let res_id = if tag == 4 { arena.symbol(move name) } else { arena.keyword(move name) }
+        if try_consume_comma(bs, mut cur) {
+            let oid = parse_json_number_f64(bs, mut cur)?.to_u64()
+            set_orig_id(mut orig_ids, res_id.index, oid)
+        }
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(res_id)
+    }
+    if (tag >= 6 && tag <= 9) || tag == 13 || tag == 14 {
+        expect_byte(bs, mut cur, ',')?
+        expect_byte(bs, mut cur, '[')?
+        let items: Vec<light_cljs.compiler_data.DatumId> = []
+        skip_ws(bs, mut cur)
+        if cur.pos < bs.len() && bs[cur.pos] == ']' {
+            cur.pos += 1
+        } else {
+            loop {
+                items.push(parse_desc_inner(bs, mut cur, depth + 1, mut arena, mut orig_ids)?)
+                if !try_consume_comma(bs, mut cur) { break }
+            }
+            expect_byte(bs, mut cur, ']')?
+        }
+        let res_id = if tag == 6 {
+            arena.list(move items)
+        } else if tag == 7 {
+            arena.vector(move items)
+        } else if tag == 8 {
+            arena.map(move items)
+        } else if tag == 9 {
+            arena.set(move items)
+        } else if tag == 13 {
+            let vec_id = arena.vector(move items)
+            arena.compiler_literal(.JsArray, vec_id)
+        } else {
+            let map_id = arena.map(move items)
+            arena.compiler_literal(.JsObject, map_id)
+        }
+        if try_consume_comma(bs, mut cur) {
+            let oid = parse_json_number_f64(bs, mut cur)?.to_u64()
+            set_orig_id(mut orig_ids, res_id.index, oid)
+        }
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(res_id)
+    }
+    if tag == 10 {
+        expect_byte(bs, mut cur, ',')?
+        let meta_id = parse_desc_inner(bs, mut cur, depth + 1, mut arena, mut orig_ids)?
+        expect_byte(bs, mut cur, ',')?
+        let inner_id = parse_desc_inner(bs, mut cur, depth + 1, mut arena, mut orig_ids)?
+        let res_id = arena.with_meta(inner_id, meta_id) ?? inner_id
+        if try_consume_comma(bs, mut cur) {
+            let oid = parse_json_number_f64(bs, mut cur)?.to_u64()
+            set_orig_id(mut orig_ids, res_id.index, oid)
+        }
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(res_id)
+    }
+    if tag == 11 {
+        expect_byte(bs, mut cur, ',')?
+        let pat = parse_json_str_u16(bs, mut cur)?
+        let pid = arena.string(move pat)
+        let res_id = arena.compiler_literal(.Regex, pid)
+        if try_consume_comma(bs, mut cur) {
+            let oid = parse_json_number_f64(bs, mut cur)?.to_u64()
+            set_orig_id(mut orig_ids, res_id.index, oid)
+        }
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(res_id)
+    }
+    if tag == 12 {
+        expect_byte(bs, mut cur, ',')?
+        let oid = parse_json_number_f64(bs, mut cur)?.to_u64()
+        expect_byte(bs, mut cur, ',')?
+        let inner_id = parse_desc_inner(bs, mut cur, depth + 1, mut arena, mut orig_ids)?
+        set_orig_id(mut orig_ids, inner_id.index, oid)
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(inner_id)
+    }
+    .Err("unknown macro descriptor tag: $tag")
+}
+
+pub fn decode_desc_json(
+    text: str
+    mut arena: light_cljs.compiler_data.DatumArena
+    mut orig_ids: Vec<u64>
+) -> Result<light_cljs.compiler_data.DatumId, str> {
+    let bs: [u8] = text
+    let cur = JsonCursor { pos: 0 }
+    let id = parse_desc_inner(bs, mut cur, 0, mut arena, mut orig_ids)?
+    skip_ws(bs, mut cur)
+    if cur.pos != bs.len() {
+        return .Err("trailing bytes after JSON descriptor")
+    }
+    .Ok(id)
+}
+
+/// Decode a reply of the form `["ok", desc]` or `["need", key]` from `invokeFast`/`invoke`.
+pub enum InvokeReply {
+    Ok(light_cljs.compiler_data.DatumId)
+    Need(str)
+}
+
+pub fn decode_invoke_reply_json(
+    text: str
+    mut arena: light_cljs.compiler_data.DatumArena
+    mut orig_ids: Vec<u64>
+) -> Result<InvokeReply, str> {
+    let bs: [u8] = text
+    let cur = JsonCursor { pos: 0 }
+    expect_byte(bs, mut cur, '[')?
+    let tag = parse_json_str_utf8(bs, mut cur)?
+    expect_byte(bs, mut cur, ',')?
+    if tag == "need" {
+        let key = parse_json_str_utf8(bs, mut cur)?
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(.Need(move key))
+    }
+    if tag == "ok" {
+        let id = parse_desc_inner(bs, mut cur, 0, mut arena, mut orig_ids)?
+        expect_byte(bs, mut cur, ']')?
+        return .Ok(.Ok(id))
+    }
+    .Err("unexpected invoke reply tag: $tag")
+}
+
+/// Decode a JSON string return value (e.g. from `evalUnit` or `services.call`).
+pub fn decode_json_string(text: str) -> Result<str, str> {
+    let bs: [u8] = text
+    let cur = JsonCursor { pos: 0 }
+    parse_json_str_utf8(bs, mut cur)
+}
+
+/// Encode a JSON array containing a single string element.
+pub fn encode_one_str_arg(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    write_json_str(mut b, s)
+    b.push_byte(']')
+    b.to_str() ?? "[\"\"]"
+}
+
+// ============================================================================
+// Host services script sent to `ScriptHost.open(session, services)`
+
+pub fn build_services_script() -> str {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let b = std.bytes.Bytes.with_capacity(rt_src.len() + 24576)
+    b.push_str("(() => {\n")
+    b.push_str("const r = ")
+    b.push_str(rt_src)
+    b.push_str(";\n")
+    b.push_str("globalThis.__lightRt = r;\n")
+    b.push_str("globalThis.")
+    b.push_str(light_cljs.emitter.APPLICATION_ROOTS)
+    b.push_str(" = Object.create(null);\n")
+    b.push_str(r"const mh = { roots: globalThis.")
+    b.push_str(light_cljs.emitter.APPLICATION_ROOTS)
+    b.push_str(r", nsSideEffects: Object.create(null), nsSideEffectsDone: Object.create(null), pendingNsSeCount: 0, triggers: Object.create(null), dirtyTriggerKeys: [], forcedKeys: Object.create(null), traceReads: false, traceEvents: [], neededDef: null, macros: Object.create(null), dataReaders: Object.create(null), defaultDataReader: null, initDepth: 0, initStack: [], readerMode: false, configMap: Object.create(null), coreKinds: Object.create(null), progKinds: Object.create(null), resources: Object.create(null), ids: new Map(), literals: new Map(), envBase: null, savedNs: null, emptyList: r.listFromArray([]), emptyMap: r.mapFromArray([]), kwLocals: r.keyword(null, 'locals'), kwNs: r.keyword(null, 'ns'), kwCtx: r.keyword(null, 'context'), kwFile: r.keyword(null, 'file'), kwLine: r.keyword(null, 'line'), kwCol: r.keyword(null, 'column'), kwRctx: r.keyword('light-cljs', 'reader-context'), kwName: r.keyword(null, 'name'), kwReqs: r.keyword(null, 'requires'), kwRefers: r.keyword(null, 'refers'), kwExcl: r.keyword(null, 'excludes'), kwExpr: r.keyword(null, 'expr'), kwStmt: r.keyword(null, 'statement'), kwRet: r.keyword(null, 'return') };")
+    b.push_byte('\n')
+    b.push_str(r"mh.runSrc = function(s) { return (0, eval)('(' + s + ')')(r); };")
+    b.push_byte('\n')
+    b.push_str(r"mh.retryDirtyTriggers = function() { if (mh.dirtyTriggerKeys.length === 0) return; const ks = mh.dirtyTriggerKeys.slice(); mh.dirtyTriggerKeys.length = 0; for (let i = 0; i < ks.length; i++) mh.runTriggers(ks[i]); };")
+    b.push_byte('\n')
+    b.push_str(r"mh.runNsSideEffects = function(ns) { if (!ns || mh.nsSideEffectsDone[ns]) return; const list = mh.nsSideEffects[ns]; if (!list || list.length === 0) return; mh.nsSideEffectsDone[ns] = true; mh.pendingNsSeCount--; for (let i = 0; i < list.length; i++) { const e = list[i]; if (e.done) continue; e.done = true; try { e.fn(); } catch (err) { if (mh.neededDef !== null) { e.done = false; if (mh.nsSideEffectsDone[ns] !== false) { mh.nsSideEffectsDone[ns] = false; mh.pendingNsSeCount++; } } throw err; } } };")
+    b.push_byte('\n')
+    b.push_str(r"mh.addNsSideEffect = function(ns, fn) { let list = mh.nsSideEffects[ns]; if (!list) { list = []; mh.nsSideEffects[ns] = list; } const _src = typeof fn === 'string' ? fn : null; if (_src !== null) { for (let _i = 0; _i < list.length; _i++) if (list[_i].src === _src) return; } const _f = _src !== null ? (() => { mh.initDepth++; mh.initStack.push(ns || ''); try { mh.runSrc(_src); } finally { mh.initStack.pop(); mh.initDepth--; } }) : fn; list.push({ fn: _f, src: _src, done: false }); if (mh.nsSideEffectsDone[ns] !== false) { mh.nsSideEffectsDone[ns] = false; mh.pendingNsSeCount++; } };")
+    b.push_byte('\n')
+    b.push_str(r"mh.runTriggers = function(key) { const list = mh.triggers[key]; if (!list || list.length === 0) return; for (let i = 0; i < list.length; i++) { const e = list[i]; if (e.done) continue; e.done = true; try { e.fn(); } catch (err) { if (mh.neededDef !== null) { e.done = false; if (mh.dirtyTriggerKeys.indexOf(key) < 0) mh.dirtyTriggerKeys.push(key); } throw err; } } };")
+    b.push_byte('\n')
+    b.push_str(r"mh.addTrigger = function(key, fn, ns) { let list = mh.triggers[key]; if (!list) { list = []; mh.triggers[key] = list; } const _src = typeof fn === 'string' ? fn : null; if (_src !== null) { for (let _i = 0; _i < list.length; _i++) if (list[_i].src === _src) return; } const _tNs = ns || (key && key.indexOf('/') >= 0 ? key.slice(0, key.indexOf('/')) : ''); const _f = _src !== null ? (() => { mh.initDepth++; mh.initStack.push(_tNs); try { mh.runSrc(_src); } finally { mh.initStack.pop(); mh.initDepth--; } }) : fn; list.push({ fn: _f, src: _src, done: false }); if (mh.forcedKeys[key] && mh.dirtyTriggerKeys.indexOf(key) < 0) mh.dirtyTriggerKeys.push(key); };")
+    b.push_byte('\n')
+    b.push_str(r"mh.wrapTracedRead = function(key, val) { let cur = val; const g = function() { if (mh.traceReads) mh.traceEvents.push([1, key]); return cur; }; g.__traced = true; Object.defineProperty(mh.roots, key, { configurable: true, enumerable: true, get: g, set: function(v) { cur = v; mh.forcedKeys[key] = true; mh.runTriggers(key); } }); };")
+    b.push_byte('\n')
+    b.push_str(r"mh.defineLazy = function(ns, names, fn, once) { const roots = mh.roots; let ran = false; const active = []; for (let i = 0; i < names.length; i++) { const n = names[i]; if (once && Object.prototype.hasOwnProperty.call(roots, n)) { const desc = Object.getOwnPropertyDescriptor(roots, n); if (desc && (!desc.get || desc.get.__traced)) continue; } active.push(n); } if (active.length === 0) return; const _iNs = ns || (active.length > 0 && active[0].indexOf('/') >= 0 ? active[0].slice(0, active[0].indexOf('/')) : ''); const _run = typeof fn === 'string' ? (() => mh.runSrc(fn)) : fn; const install = function(n) { Object.defineProperty(roots, n, { configurable: true, enumerable: true, get: function() { force(); return roots[n]; }, set: function(v) { Object.defineProperty(roots, n, { value: v, writable: true, configurable: true, enumerable: true }); mh.forcedKeys[n] = true; mh.runTriggers(n); } }); }; const force = function() { if (ran) return; ran = true; const pf = new Array(active.length); for (let i = 0; i < active.length; i++) { const n = active[i]; pf[i] = !!mh.forcedKeys[n]; mh.forcedKeys[n] = true; delete roots[n]; } try { mh.initDepth++; mh.initStack.push(_iNs); try { _run(); } finally { mh.initStack.pop(); mh.initDepth--; } } catch (err) { if (mh.neededDef !== null) { ran = false; for (let i = 0; i < active.length; i++) { const n = active[i]; if (!pf[i]) delete mh.forcedKeys[n]; install(n); } } throw err; } if (mh.traceReads) { mh.traceEvents.push([0, active[0], 1]); for (let i = 0; i < active.length; i++) { const n = active[i]; mh.wrapTracedRead(n, roots[n]); } } if (ns) mh.runNsSideEffects(ns); for (let i = 0; i < active.length; i++) mh.runTriggers(active[i]); }; for (let i = 0; i < active.length; i++) { if (!once) delete mh.forcedKeys[active[i]]; install(active[i]); } };")
+    b.push_byte('\n')
+    b.push_str(r"mh.defineLazyWithTriggers = function(ns, names, triggers, src, once) { mh.defineLazy(ns, names, src, once); const first = names[0]; for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], () => mh.roots[first]); };")
+    b.push_byte('\n')
+    b.push_str(r"mh.defineDemand = function(key) { const roots = mh.roots; Object.defineProperty(roots, key, { configurable: true, enumerable: true, get: function() { mh.neededDef = key; throw { __lightNeedDef: key }; }, set: function(v) { Object.defineProperty(roots, key, { value: v, writable: true, configurable: true, enumerable: true }); mh.forcedKeys[key] = true; mh.runTriggers(key); } }); };")
+    b.push_byte('\n')
+    b.push_str(r"mh.defineDemandWithTriggers = function(key, triggers) { mh.defineDemand(key); for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], () => mh.roots[key]); };")
+    b.push_byte('\n')
+    b.push_str(r"mh.addTriggerSrc = function(triggers, src, ns) { if (!mh.triggerSrcs) mh.triggerSrcs = Object.create(null); const _k = triggers.join('\0') + '\1' + src; if (mh.triggerSrcs[_k]) return; mh.triggerSrcs[_k] = true; const _tNs = ns || (triggers.length > 0 && triggers[0].indexOf('/') >= 0 ? triggers[0].slice(0, triggers[0].indexOf('/')) : ''); let _done = false; const _fn = () => { if (_done) return; _done = true; mh.initDepth++; mh.initStack.push(_tNs); try { mh.runSrc(src); } catch (_e) { if (mh.neededDef !== null) _done = false; throw _e; } finally { mh.initStack.pop(); mh.initDepth--; } }; for (let i = 0; i < triggers.length; i++) mh.addTrigger(triggers[i], _fn, _tNs); };")
+    b.push_byte('\n')
+    b.push_str(r"mh.mapFromInPlace = function(a) { for (let i = 0, n = a.length; i < n; i++) a[i] = mh.fromDesc(a[i]); return a; };")
+    b.push_byte('\n')
+    b.push_str(r"mh.recId = function(o, id) { if (o && typeof o === 'object') { const p = mh.ids.get(o); if (p === undefined) mh.ids.set(o, id); else if (p !== id) mh.ids.set(o, -1); } };")
+    b.push_byte('\n')
+    b.push_str(r"mh.fromDesc = function(d) { if (d === null || typeof d !== 'object') return d; const t = d[0]; if (t === 12) { const obj = mh.fromDesc(d[2]); mh.recId(obj, d[1]); return obj; } if (t === 0) return null; if (t === 1 || t === 2 || t === 3) return d[1]; let obj, oid; if (t === 4) { obj = r.symbol(d[1], d[2]); oid = d.length > 3 ? d[3] : undefined; } else if (t === 5) { obj = r.keyword(d[1], d[2]); oid = d.length > 3 ? d[3] : undefined; } else if (t === 6) { obj = r.listFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 7) { obj = r.vectorFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 8) { obj = r.mapFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 9) { obj = r.setFromArray(mh.mapFromInPlace(d[1])); oid = d.length > 2 ? d[2] : undefined; } else if (t === 10) { obj = r.core.withMeta(mh.fromDesc(d[2]), mh.fromDesc(d[1])); oid = d.length > 3 ? d[3] : undefined; } else if (t === 11) { obj = r.core.rePattern(d[1]); oid = d.length > 2 ? d[2] : undefined; } else if (t === 13) { obj = mh.mapFromInPlace(d[1]); mh.literals.set(obj, 13); } else if (t === 14) { const flat = mh.mapFromInPlace(d[1]); const pairs = new Array(flat.length); for (let i = 0; i < flat.length; i += 2) { const kk = flat[i]; pairs[i] = typeof kk === 'string' ? kk : r.core.name(kk); pairs[i + 1] = flat[i + 1]; } obj = r.jsObject(pairs); mh.literals.set(obj, 14); } else throw new Error('unknown macro descriptor tag: ' + t); if (oid !== undefined) mh.recId(obj, oid); return obj; };")
+    b.push_byte('\n')
+    b.push_str(r"mh.describeUnsupported = function(v) { if (v === undefined) return 'undefined'; if (typeof v === 'function') return 'function'; if (typeof v === 'symbol') return 'symbol'; if (typeof v === 'bigint') return 'bigint'; if (v && typeof v === 'object') { const k = v.cljs$lang$kind$$LKEY; if (k === 38) return 'atom'; if (k === 39) return 'volatile'; if (k === 40) return 'delay'; if (k === 45) return 'var'; if (k === 41) return 'multifn'; if (k === 36) return 'queue'; if (k === 42) return 'uuid'; if (k === 48) return 'error'; if (v instanceof Date) return 'date'; if (v instanceof Error) return 'error'; if (v instanceof Map) return 'Map'; if (v instanceof Set) return 'Set'; } return String(v); };")
+    b.push_byte('\n')
+    b.push_str(r"mh.toDesc = function(v, depth, path, maxDepth, maxNodes, state, active) { if (depth > maxDepth) throw new Error('Unsupported macro result depth limit at ' + path); if (++state.nodes > maxNodes) throw new Error('Unsupported macro result node limit at ' + path); if (v == null) return null; const tv = typeof v; if (tv === 'boolean' || tv === 'number' || tv === 'string') return v; if (tv !== 'object') throw new Error('Unsupported macro result ' + mh.describeUnsupported(v) + ' at ' + path); if (active.has(v)) throw new Error('Unsupported macro result cyclic data at ' + path); active.add(v); try { const _roid = mh.ids.size > 0 ? mh.ids.get(v) : undefined; const oid = (_roid !== undefined && _roid >= 0) ? _roid : undefined; const k = v.cljs$lang$kind$$LKEY; if (k === undefined && v instanceof RegExp) return oid !== undefined ? [11, v.source, oid] : [11, v.source]; const info = r.inspect(v); if (!info) { if (k === 16 || r.core.isSeq(v)) { const out = []; let i = 0; for (let cur = r.core.seq(v); cur != null; cur = r.core.next(cur), i++) out.push(mh.toDesc(r.core.first(cur), depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active)); let inner = [6, out]; const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; if (oid !== undefined) inner.push(oid); return inner; } const lit = mh.literals.get(v); if (lit === 13 || Array.isArray(v)) { const out = new Array(v.length); for (let i = 0; i < v.length; i++) out[i] = mh.toDesc(v[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); let inner = [13, out]; const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; return inner; } if (lit === 14 || (k === undefined && !(v instanceof Date) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null))) { const ks = Object.keys(v); const flat = []; for (let i = 0; i < ks.length; i++) { const kk = ks[i]; if (kk === 'meta$$LKEY') continue; flat.push(kk); flat.push(mh.toDesc(v[kk], depth + 1, path + '.' + kk, maxDepth, maxNodes, state, active)); } let inner = [14, flat]; const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; return inner; } throw new Error('Unsupported macro result ' + mh.describeUnsupported(v) + ' at ' + path); } let inner; if (info.kind === 'symbol') inner = [4, info.namespace, info.name]; else if (info.kind === 'keyword') inner = [5, info.namespace, info.name]; else if (info.kind === 'list' || info.kind === 'seq') { const it = info.items, out = new Array(it.length); for (let i = 0; i < it.length; i++) out[i] = mh.toDesc(it[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); inner = [6, out]; } else if (info.kind === 'vector') { const it = info.items, out = new Array(it.length); for (let i = 0; i < it.length; i++) out[i] = mh.toDesc(it[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); inner = [7, out]; } else if (info.kind === 'map') { const es = info.entries, en = es.length, flat = new Array(en * 2); for (let i = 0; i < en; i++) { const p = es[i]; flat[i * 2] = mh.toDesc(p[0], depth + 1, path + '[' + i + '].k', maxDepth, maxNodes, state, active); flat[i * 2 + 1] = mh.toDesc(p[1], depth + 1, path + '[' + i + '].v', maxDepth, maxNodes, state, active); } inner = [8, flat]; } else if (info.kind === 'set') { const it = info.items, out = new Array(it.length); for (let i = 0; i < it.length; i++) out[i] = mh.toDesc(it[i], depth + 1, path + '[' + i + ']', maxDepth, maxNodes, state, active); inner = [9, out]; } else throw new Error('Unsupported macro result ' + (info.kind === 'opaque' ? mh.describeUnsupported(v) : info.kind) + ' at ' + path); if (info.kind !== 'keyword') { const m = r.core.meta(v); if (m != null) inner = [10, mh.toDesc(m, depth + 1, path + '.$meta', maxDepth, maxNodes, state, active), inner]; } if (oid !== undefined) inner.push(oid); return inner; } finally { active.delete(v); } };")
+    b.push_byte('\n')
+    b.push_str(r"mh.setEnvBase = function(nsName, fileStr, reqFlat, refersFlat, excludesArr) { const reqPairs = new Array(reqFlat.length); for (let i = 0; i < reqFlat.length; i += 2) { reqPairs[i] = r.symbol(null, reqFlat[i]); reqPairs[i + 1] = r.symbol(null, reqFlat[i + 1]); } const nsMap = r.mapFromArray([mh.kwName, r.symbol(null, nsName), mh.kwReqs, r.mapFromArray(reqPairs)]); const refN = (refersFlat.length / 3) | 0; const refVecs = new Array(refN); for (let i = 0; i < refN; i++) { const o = i * 3; refVecs[i] = r.vectorFromArray([refersFlat[o], refersFlat[o + 1], refersFlat[o + 2]]); } const rctxMap = r.mapFromArray([mh.kwRefers, r.vectorFromArray(refVecs), mh.kwExcl, r.vectorFromArray(excludesArr)]); mh.envBase = { ns: nsMap, nsName: nsName, nsObj: nsName ? r.core.createNs(r.symbol(null, nsName)) : null, file: fileStr, rctx: rctxMap }; return null; };")
+    b.push_byte('\n')
+    b.push_str(r"mh.syncReaderNs = function(ns, aliasFlat, referFlat, excludes, bindings, added) { if (added) { r.core.registerReaderNamespace(ns, { bindings: bindings }, true); return null; } const existing = r.core.findNs(r.symbol(null, ns)); const prevB = (existing && existing.readerContext) ? existing.readerContext.bindings : null; const merged = prevB ? Array.from(prevB).concat(bindings) : bindings; const aliases = new Array((aliasFlat.length / 2) | 0); for (let i = 0; i < aliases.length; i++) aliases[i] = [aliasFlat[i * 2], aliasFlat[i * 2 + 1]]; const refers = new Array((referFlat.length / 3) | 0); for (let i = 0; i < refers.length; i++) refers[i] = [referFlat[i * 3], referFlat[i * 3 + 1], referFlat[i * 3 + 2]]; r.core.registerReaderNamespace(ns, { aliases: aliases, refers: refers, excludes: excludes, bindings: merged }, false); return null; };")
+    b.push_byte('\n')
+    b.push_str(r"mh.ensureCreatedNs = function(names) { for (let i = 0; i < names.length; i++) r.core.createNs(r.symbol(null, names[i])); return null; };")
+    b.push_byte('\n')
+    b.push_str(r"mh.rethrow = function(e) { const cm = r.compilerExceptionMessage ? r.compilerExceptionMessage(e) : undefined; if (cm !== undefined) throw new Error(cm); if (e && typeof e === 'object' && e.cljs$lang$kind$$LKEY === 48) throw new Error(e.message == null ? '' : String(e.message)); throw e; };")
+    b.push_byte('\n')
+    b.push_str(r"mh.coreJsObj = function(_form, _env) { const rawPairs = []; for (let i = 2; i + 1 < arguments.length; i += 2) rawPairs.push([arguments[i], arguments[i + 1]]); let pairs; if (rawPairs.length <= 8) { pairs = []; for (let i = 0; i < rawPairs.length; i++) { const p = rawPairs[i]; let found = -1; for (let j = 0; j < pairs.length; j++) { if (r.core.equal(pairs[j][0], p[0])) { found = j; break; } } if (found >= 0) pairs[found] = p; else pairs.push(p); } } else { let m = r.mapFromArray([]); for (let i = 0; i < rawPairs.length; i++) m = r.core.assoc(m, rawPairs[i][0], rawPairs[i][1]); pairs = r.inspect(m).entries; } const strings = [], symbols = [], expressions = []; for (let i = 0; i < pairs.length; i++) { const p = pairs[i], k = p[0]; if (typeof k === 'string') strings.push(p); else if (r.core.isSymbol(k)) symbols.push(p); else expressions.push(p); } const bound = expressions.map(p => [r.core.gensym('key'), p[0], p[1]]); const obj = r.core.gensym('object'); const bindings = []; for (let i = 0; i < bound.length; i++) { bindings.push(bound[i][0]); bindings.push(bound[i][1]); } const tmpl = '({' + strings.map(() => '~{}:~{}').join(',') + '})'; const jsArgs = [r.symbol(null, 'js*'), tmpl]; for (let i = 0; i < strings.length; i++) { jsArgs.push(strings[i][0]); jsArgs.push(strings[i][1]); } bindings.push(obj); bindings.push(r.listFromArray(jsArgs)); const body = []; for (let i = 0; i < symbols.length; i++) body.push(r.listFromArray([r.symbol('cljs.core', 'unchecked-set'), obj, symbols[i][0], symbols[i][1]])); for (let i = 0; i < bound.length; i++) body.push(r.listFromArray([r.symbol('cljs.core', 'unchecked-set'), obj, bound[i][0], bound[i][2]])); body.push(obj); return r.listFromArray([r.symbol('cljs.core', 'let'), r.vectorFromArray(bindings)].concat(body)); };")
+    b.push_byte('\n')
+    b.push_str(r"mh.macros['cljs.core/js-obj'] = mh.coreJsObj;")
+    b.push_byte('\n')
+    b.push_str(r"globalThis.__lightMacroHost = mh;")
+    b.push_byte('\n')
+    b.push_str(r"if (typeof globalThis.lightCljsPackages === 'undefined') { const _pkgStub = () => { const _t = function lightCljsPackageStub() {}; return new Proxy(_t, { get: (t, p) => { if (p === 'prototype') return t.prototype; if (p === Symbol.toPrimitive || p === 'toString' || p === 'valueOf') return () => '[light-cljs compile-time package stub]'; if (typeof p === 'symbol') return undefined; return _pkgStub(); }, apply: () => _pkgStub(), construct: () => _pkgStub(), has: () => true }); }; globalThis.lightCljsPackages = new Proxy({}, { get: (t, p) => typeof p === 'symbol' ? undefined : _pkgStub(), has: () => true }); }")
+    b.push_byte('\n')
+    b.push_str(r"globalThis.lightCljsBuild = (")
+    b.push_str(light_cljs.build_services.BUILD_OBJECT)
+    b.push_str(r")(req => globalThis.__lightBuildService(req), () => mh.readerMode ? 'r\u0000' : (mh.initDepth > 0 ? ('i\u0000' + (mh.initStack.length > 0 ? mh.initStack.map(s => 'n:' + s).join(',') : '')) : 'e\u0000'));")
+    b.push_byte('\n')
+    b.push_str(r"return Object.freeze({")
+    b.push_byte('\n')
+    b.push_str(r"  checkBridge: () => { r.compilerForms.check(); },")
+    b.push_byte('\n')
+    b.push_str(r"  clear: () => { mh.ids.clear(); mh.literals.clear(); mh.macros = Object.create(null); mh.dataReaders = Object.create(null); mh.defaultDataReader = null; },")
+    b.push_byte('\n')
+    b.push_str(r"  setAssertions: (on) => { r.core.assertions = Boolean(on); return null; },")
+    b.push_byte('\n')
+    b.push_str(r"  setConfig: (k, v) => { mh.configMap[k] = v; return null; },")
+    b.push_byte('\n')
+    b.push_str(r"  setResource: (p, c) => { mh.resources[p] = c; return null; },")
+    b.push_byte('\n')
+    b.push_str(r"  setGensymScope: (scope, count) => { globalThis.__lightGsScope = scope; globalThis.__lightGsCount = count; return null; },")
+    b.push_byte('\n')
+    b.push_str(r"  setEnvBase: (nsName, fileStr, reqFlat, refersFlat, excludesArr) => mh.setEnvBase(nsName, fileStr, reqFlat, refersFlat, excludesArr),")
+    b.push_byte('\n')
+    b.push_str(r"  syncReaderNs: (ns, al, ref, ex, bnd, added) => mh.syncReaderNs(ns, al, ref, ex, bnd, added),")
+    b.push_byte('\n')
+    b.push_str(r"  ensureCreatedNs: (names) => mh.ensureCreatedNs(names),")
+    b.push_byte('\n')
+    b.push_str(r"  defineLazy: (ns, names, src, once) => { mh.defineLazy(ns, names, src, once); return null; },")
+    b.push_byte('\n')
+    b.push_str(r"  defineLazyWithTriggers: (ns, names, trigs, src, once) => { mh.defineLazyWithTriggers(ns, names, trigs, src, once); return null; },")
+    b.push_byte('\n')
+    b.push_str(r"  defineDemand: (k) => { mh.defineDemand(k); return null; },")
+    b.push_byte('\n')
+    b.push_str(r"  defineDemandWithTriggers: (k, trigs) => { mh.defineDemandWithTriggers(k, trigs); return null; },")
+    b.push_byte('\n')
+    b.push_str(r"  addTriggerSrc: (trigs, src, ns) => { mh.addTriggerSrc(trigs, src, ns); return null; },")
+    b.push_byte('\n')
+    b.push_str(r"  addNsSideEffect: (ns, src) => { mh.addNsSideEffect(ns, src); return null; },")
+    b.push_byte('\n')
+    b.push_str(r"  registerMacro: (key, unit) => { try { mh.macros[key] = (0, eval)('(' + unit + ')')(r); return null; } catch (e) { mh.rethrow(e); } },")
+    b.push_byte('\n')
+    b.push_str(r"  registerDataReader: (key, unit, isDefault) => { try { const fn = (0, eval)('(' + unit + ')')(r); if (isDefault) mh.defaultDataReader = fn; else mh.dataReaders[key] = fn; return null; } catch (e) { mh.rethrow(e); } },")
+    b.push_byte('\n')
+    b.push_str(r"  evalUnit: (src) => { mh.neededDef = null; mh.initDepth++; try { (0, eval)(src); if (mh.neededDef !== null) return ['need', mh.neededDef]; return ['ok', null]; } catch (e) { if (mh.neededDef !== null) return ['need', mh.neededDef]; mh.rethrow(e); } finally { mh.initDepth--; } },")
+    b.push_byte('\n')
+    b.push_str(r"  evalUnitBatch: (units) => { mh.neededDef = null; mh.initDepth++; try { for (let i = 0; i < units.length; i++) { (0, eval)('(' + units[i] + ')')(r); if (mh.neededDef !== null) return ['need', mh.neededDef]; } return ['ok', null]; } catch (e) { if (mh.neededDef !== null) return ['need', mh.neededDef]; mh.rethrow(e); } finally { mh.initDepth--; } },")
+    b.push_byte('\n')
+    b.push_str(r"  invokeFast: (key, formDesc, localsArr, ctxTag, line, col, maxDepth, maxNodes) => { const f = mh.macros[key]; if (!f) throw new Error('missing macro: ' + key); const eb = mh.envBase; const prevNs = r.core.currentNs; mh.neededDef = null; mh.ids.clear(); mh.literals.clear(); try { if (eb && eb.nsObj) r.core.currentNs = eb.nsObj; if (mh.dirtyTriggerKeys.length > 0) mh.retryDirtyTriggers(); if (mh.pendingNsSeCount > 0) { const _sl = key.indexOf('/'); if (_sl >= 0) mh.runNsSideEffects(key.slice(0, _sl)); } let localsMap = mh.emptyMap; if (localsArr !== null) { const ln = localsArr.length; const lp = new Array(ln * 2); for (let i = 0; i < ln; i++) { const sym = r.symbol(null, localsArr[i]); lp[i * 2] = sym; lp[i * 2 + 1] = r.mapFromArray([mh.kwName, sym]); } localsMap = r.mapFromArray(lp); } const ctxKw = ctxTag === 0 ? mh.kwExpr : (ctxTag === 1 ? mh.kwStmt : mh.kwRet); const envVal = r.mapFromArray([mh.kwLocals, localsMap, mh.kwNs, eb.ns, mh.kwCtx, ctxKw, mh.kwFile, eb.file, mh.kwLine, line, mh.kwCol, col, mh.kwRctx, eb.rctx]); let formVal, items; if (Array.isArray(formDesc) && formDesc[0] === 6) { items = mh.mapFromInPlace(formDesc[1]); formVal = r.listFromArray(items); if (formDesc.length > 2) mh.recId(formVal, formDesc[2]); } else { formVal = mh.fromDesc(formDesc); items = r.inspect(formVal).items; } const args = new Array(items.length < 1 ? 2 : items.length + 1); args[0] = formVal; args[1] = envVal; for (let i = 1; i < items.length; i++) args[i + 1] = items[i]; const out = f.apply(null, args); if (mh.neededDef !== null) return ['need', mh.neededDef]; return ['ok', mh.toDesc(out, 0, '$', maxDepth, maxNodes, { nodes: 0 }, new Set())]; } catch (e) { if (mh.neededDef !== null) return ['need', mh.neededDef]; mh.rethrow(e); } finally { r.core.currentNs = prevNs; mh.ids.clear(); mh.literals.clear(); } },")
+    b.push_byte('\n')
+    b.push_str(r"  invoke: (key, formDesc, envDesc, maxDepth, maxNodes) => { const f = mh.macros[key]; if (!f) throw new Error('missing macro: ' + key); const _sl = key.indexOf('/'); const _mNs = _sl >= 0 ? key.slice(0, _sl) : ''; const prevNs = r.core.currentNs; mh.neededDef = null; mh.ids.clear(); mh.literals.clear(); try { mh.retryDirtyTriggers(); if (_mNs) mh.runNsSideEffects(_mNs); const formVal = mh.fromDesc(formDesc); const envVal = mh.fromDesc(envDesc); const _envNs = r.core.get(envVal, mh.kwNs); const _envNsSym = _envNs != null ? r.core.get(_envNs, mh.kwName) : null; if (_envNsSym != null) r.core.currentNs = r.core.createNs(_envNsSym); const items = r.inspect(formVal).items; const args = [formVal, envVal]; for (let i = 1; i < items.length; i++) args.push(items[i]); const out = f.apply(null, args); if (mh.neededDef !== null) return ['need', mh.neededDef]; return ['ok', mh.toDesc(out, 0, '$', maxDepth, maxNodes, { nodes: 0 }, new Set())]; } catch (e) { if (mh.neededDef !== null) return ['need', mh.neededDef]; mh.rethrow(e); } finally { r.core.currentNs = prevNs; mh.ids.clear(); mh.literals.clear(); } },")
+    b.push_byte('\n')
+    b.push_str(r"  invokeDataReader: (tagKey, valDesc, isDefault, tagSymDesc, maxDepth, maxNodes) => { const f = isDefault ? mh.defaultDataReader : mh.dataReaders[tagKey]; if (!f) throw new Error('missing data reader: ' + tagKey); const prev = mh.readerMode; mh.readerMode = true; mh.ids.clear(); mh.literals.clear(); try { const val = mh.fromDesc(valDesc); const out = isDefault ? f(mh.fromDesc(tagSymDesc), val) : f(val); return mh.toDesc(out, 0, '$', maxDepth, maxNodes, { nodes: 0 }, new Set()); } catch (e) { mh.rethrow(e); } finally { mh.readerMode = prev; mh.ids.clear(); mh.literals.clear(); } }")
+    b.push_byte('\n')
+    b.push_str(r"});")
+    b.push_byte('\n')
+    b.push_str(r"})()")
+    b.push_byte('\n')
+    b.to_str() ?? ""
+}
+
+// ============================================================================
+// HostSession wrapper driving `ScriptHost` + `HostServeState`
+
+pub struct HostSession {
+    pub session_id: u64
+    pub engine_name: str
+    pub timeout_ms: Option<f64>
+    pub deadline_ms: Option<f64>
+    pub terminal: bool
+    pub terminal_error: Option<str>
+    pub opened: bool
+    pub max_depth: u64
+    pub max_nodes: u64
+}
+
+pub fn HostSession.open(timeout_ms: Option<f64>) -> Result<HostSession, str> needs { ScriptHost } {
+    let deadline_ms: Option<f64> = match timeout_ms {
+        .Some(ms) => .Some(ScriptHost.now_ms() + ms)
+        .None => .None
+    }
+    if deadline_ms is .Some(dl) {
+        if ScriptHost.now_ms() > dl {
+            return .Err(DEADLINE_ERROR)
+        }
+    }
+    let .Some(eng) = ScriptHost.engine() else {
+        return .Err(NO_ENGINE_ERROR)
+    }
+    let st = HostServeState.new()
+    st.deadline_ms = deadline_ms
+    let sid = std.hot.box_new<HostServeState>(move st)
+    let services = build_services_script()
+    if ScriptHost.open(sid, services) is .Err(msg) {
+        let _ = std.hot.try_box_drop<HostServeState>(sid)
+        return .Err(move msg)
+    }
+    if ScriptHost.install(sid, "__lightBuildService", 0, true) is .Err(msg) {
+        ScriptHost.close(sid)
+        let _ = std.hot.try_box_drop<HostServeState>(sid)
+        return .Err(move msg)
+    }
+    if ScriptHost.install(sid, "__lightGensym", 1, true) is .Err(msg) {
+        ScriptHost.close(sid)
+        let _ = std.hot.try_box_drop<HostServeState>(sid)
+        return .Err(move msg)
+    }
+    .Ok(HostSession {
+        session_id: sid
+        engine_name: move eng
+        timeout_ms
+        deadline_ms
+        terminal: false
+        terminal_error: .None
+        opened: true
+        max_depth: DEFAULT_BRIDGE_DEPTH
+        max_nodes: DEFAULT_BRIDGE_NODES
+    })
+}
+
+pub fn HostSession.reset_deadline(mut hs: HostSession) needs { ScriptHost } {
+    hs.deadline_ms = match hs.timeout_ms {
+        .Some(ms) => .Some(ScriptHost.now_ms() + ms)
+        .None => .None
+    }
+}
+
+pub fn HostSession.check_deadline(mut hs: HostSession) -> Result<(), str> needs { ScriptHost } {
+    if hs.terminal {
+        return .Err(hs.terminal_error.clone() ?? "compiler session invalidated after engine or callback failure")
+    }
+    if hs.deadline_ms is .Some(dl) {
+        if ScriptHost.now_ms() > dl {
+            return .Err(DEADLINE_ERROR)
+        }
+    }
+    .Ok(())
+}
+
+pub fn HostSession.sync_in_serve(
+    hs: HostSession
+    move ctx: light_cljs.build_services.BuildContext
+    move log: Option<light_cljs.dependency_manifest.ObservationLog>
+    move preloaded: Map<str, str>
+    move file_roots: Vec<str>
+    move macros: Set<str>
+    move prog_kinds: Map<str, u8>
+    move analyzing_ns: str
+    in_macro_expansion: bool
+    supply: light_cljs.build_services.ResourceSupply
+) {
+    let key = std.hot.box_key<HostServeState>()
+    let claim = std.hot.try_box_lease<HostServeState>(hs.session_id, key)
+    match move claim {
+        .Invalid | .Busy => ()
+        .Claimed((lease, st)) => {
+            st.deadline_ms = hs.deadline_ms
+            st.build_ctx = move ctx
+            st.obs_log = move log
+            st.preloaded_resources = move preloaded
+            st.file_roots = move file_roots
+            st.macros = move macros
+            st.prog_kinds = move prog_kinds
+            st.analyzing_ns = move analyzing_ns
+            st.in_macro_expansion = in_macro_expansion
+            st.resource_supply = supply
+            std.hot.box_restore(move lease, move st)
+        }
+    }
+}
+
+pub fn HostSession.take_out_serve(
+    mut hs: HostSession
+) -> Option<(
+    light_cljs.build_services.BuildContext,
+    Option<light_cljs.dependency_manifest.ObservationLog>,
+    Map<str, str>,
+    Vec<str>,
+    Set<str>,
+    Map<str, u8>,
+    str,
+    Option<str>
+)> {
+    let key = std.hot.box_key<HostServeState>()
+    let claim = std.hot.try_box_lease<HostServeState>(hs.session_id, key)
+    match move claim {
+        .Invalid | .Busy => .None
+        .Claimed((lease, st)) => {
+            let ctx = std.mem.replace(mut st.build_ctx, light_cljs.build_services.BuildContext.inactive())
+            let log = std.mem.replace(mut st.obs_log, .None)
+            let preloaded = std.mem.replace(mut st.preloaded_resources, Map.new())
+            let file_roots = std.mem.replace(mut st.file_roots, [])
+            let macros = std.mem.replace(mut st.macros, Set.new())
+            let kinds = std.mem.replace(mut st.prog_kinds, Map.new())
+            let ans = std.mem.replace(mut st.analyzing_ns, "")
+            let err_opt: Option<str> = if st.terminal {
+                hs.terminal = true
+                let pe = st.pending_error.clone() ?? "compiler session invalidated after engine or callback failure"
+                hs.terminal_error = .Some(pe.clone())
+                .Some(move pe)
+            } else {
+                .None
+            }
+            std.hot.box_restore(move lease, move st)
+            .Some((move ctx, move log, move preloaded, move file_roots, move macros, move kinds, move ans, move err_opt))
+        }
+    }
+}
+
+pub fn HostSession.call_raw(mut hs: HostSession, name: str, args_json: str) -> Result<str, str> needs { ScriptHost } {
+    hs.check_deadline()?
+    let call_res = ScriptHost.call(hs.session_id, name, args_json)
+    if hs.deadline_ms is .Some(dl) {
+        if ScriptHost.now_ms() > dl {
+            return .Err(DEADLINE_ERROR)
+        }
+    }
+    match move call_res {
+        .Ok(ans) => .Ok(move ans)
+        .Err(msg) => {
+            if is_terminal_bridge_error(msg) {
+                hs.terminal = true
+                hs.terminal_error = .Some(msg.clone())
+            }
+            .Err(move msg)
+        }
+    }
+}
+
+pub fn HostSession.close(mut hs: HostSession) needs { ScriptHost } {
+    if !hs.opened { return }
+    hs.opened = false
+    ScriptHost.close(hs.session_id)
+    let _ = std.hot.try_box_drop<HostServeState>(hs.session_id)
+}

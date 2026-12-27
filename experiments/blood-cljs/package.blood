@@ -61,7 +61,12 @@ Package {
             "tanhf"
             "@indirect"
             "blood_bbp_*"
+            "light_cljs_jsc_*"
         ]
+        macos: Link {
+            c_sources: ["src/jsc_shim.c"]
+            frameworks: ["JavaScriptCore"]
+        }
     }
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

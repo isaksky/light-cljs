@@ -268,10 +268,16 @@ pub fn parse_args(repl: bool, args: [str]) -> Result<Option<EvalCliOptions>, str
             if arg == "--engine" {
                 if i >= args.len() { return .Err("--engine requires a value") }
                 let eng = args[i]
-                if eng != "bbp" && eng != "big-boy-pants" && eng != "big-boy-pants-js" {
+                if eng == "jsc" || eng == "javascriptcore" {
+                    if !(std.os.target() is .MacOs) {
+                        return .Err("engine jsc is only available on macOS")
+                    }
+                    opts.engine = "jsc"
+                } else if eng == "bbp" || eng == "big-boy-pants" || eng == "big-boy-pants-js" {
+                    opts.engine = "bbp"
+                } else {
                     return .Err("unsupported engine: $eng")
                 }
-                opts.engine = "bbp"
                 i += 1
                 continue
             }
@@ -956,11 +962,19 @@ priv fn print_eval_stats(engine: str, start_ns: u64) -> bool needs { std.sys.Std
     }
 }
 
-priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
     if repl {
+        if opts.engine == "jsc" {
+            std.sys.Stdio.eprintln("REPL mode is not supported with --engine jsc")
+            return 1
+        }
         return run_repl_cli(opts)
     }
     if opts.input is .Main(target) {
+        if opts.engine == "jsc" {
+            std.sys.Stdio.eprintln("-m is not supported with --engine jsc")
+            return 1
+        }
         return match eval_cljs_main_mode(target, opts, true) {
             .Ok((stdout_bytes, stderr_bytes)) => {
                 flush_stderr_bytes(stderr_bytes)
@@ -1018,6 +1032,35 @@ priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.En
         }
         _ => return 2
     }
+    if opts.engine == "jsc" {
+        let roots = match resolve_effective_roots(opts) {
+            .Ok(r) => move r
+            .Err(e) => {
+                std.sys.Stdio.eprintln(e)
+                return 1
+            }
+        }
+        let jopts = light_cljs.jsc_host.JscEvalOptions {
+            warning_mode: opts.warning_mode
+            elide_asserts: opts.elide_asserts
+        }
+        return match light_cljs.jsc_host.eval_cljs_source_jsc(file_name, src, roots.view_of(), jopts) {
+            .Ok((stdout_bytes, stderr_bytes, rendered)) => {
+                flush_stderr_bytes(stderr_bytes)
+                let out = std.bytes.Bytes.new()
+                for b in stdout_bytes { out.push_byte(b) }
+                out.push_str(rendered)
+                out.push_byte('\n')
+                if write_bytes_to(out, false) { 0 } else { 1 }
+            }
+            .Err((stdout_bytes, stderr_bytes, msg)) => {
+                flush_stderr_bytes(stderr_bytes)
+                let _ = write_bytes_to(stdout_bytes, false)
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+        }
+    }
     let _ = has_ns_header(src)
     match eval_cljs_source_mode(file_name, src, opts, EvalSourceMode { stdin_eof_only, stream_io: true }) {
         .Ok((stdout_bytes, stderr_bytes, rendered)) => {
@@ -1037,7 +1080,7 @@ priv fn run_eval_opts(repl: bool, opts: EvalCliOptions) -> u8 needs { std.sys.En
     }
 }
 
-pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, bbp.host.sys.BbpHostSys, std.Unsafe } {
+pub fn run_eval_cli(repl: bool, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, bbp.host.sys.BbpHostSys, light_cljs.jsc_host.JscFfi, std.Unsafe } {
     if !repl && args.len() >= 2 && args[0] == "--engine" && args[1] == "__stage6_dev1_oracle" {
         return light_cljs.eval_compiler.run_dev1_oracle_cmd(args.view_of())
     }
