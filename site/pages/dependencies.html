@@ -42,5 +42,5 @@ light-cljs deps app --mode release</pre>
 export LIGHT_CLJS_M2_REPO=""
 light-cljs compile app
 light-cljs release app</pre>
-  <p>Keep the same environment and directory when you go offline. After you change a version or Git commit, repeat the builds online. See the <a href="https://github.com/isaksky/light-cljs/blob/master/docs/cli.md#caches-and-offline-use">download cache reference</a> for the default paths.</p>
+  <p>Keep the same environment and directory when you go offline. Remote fetches invoke <code>git</code> (for Git coordinates) or <code>curl</code> (for Maven HTTPS downloads) only on cache misses; once populated, warm builds run completely offline. After you change a version or Git commit, repeat the builds online. See the <a href="https://github.com/isaksky/light-cljs/blob/master/docs/cli.md#caches-and-offline-use">download cache reference</a> for the default paths.</p>
 </section>

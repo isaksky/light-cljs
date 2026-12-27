@@ -173,11 +173,12 @@ and `--print-config`).
 
 ## Performance vs. shadow-cljs and clojurific
 
-December 24, 2026 measurements using the default **big-boy-pants-js (BBP)**
-release build of `light-cljs`, **shadow-cljs 3.5.3**, and **clojurific 0.12.17**
-(Vite 8 / Rolldown) on seeded 50k- and 200k-line projects (Apple M1, 16 GiB RAM,
-rotated rounds in fresh processes). Full tables, ranges, output sizes, and
-reproduction steps live in
+December 26, 2026 measurements using the default **big-boy-pants-js (BBP)**
+release build of `light-cljs` (default `--jobs 1`), **shadow-cljs 3.5.3**, and
+**clojurific 0.12.17** (Vite 8 / Rolldown) on seeded 50k- and 200k-line projects
+(Apple M3 Ultra Virtual, 24 CPUs, 32 GiB RAM, rotated rounds in fresh processes).
+Full tables, ranges, parallel `--jobs` timings, output sizes, and reproduction
+steps live in
 [benchmarks/three-way-comparison.md](benchmarks/three-way-comparison.md), with
 additional Chromium TodoMVC and 800k-line comparisons in
 [benchmarks/runtime-vs-shadow.md](benchmarks/runtime-vs-shadow.md).
@@ -186,33 +187,37 @@ additional Chromium TodoMVC and 800k-line comparisons in
 
 | Build | Lines | light-cljs (BBP) | shadow-cljs | clojurific (Vite 8) | light vs. shadow |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Clean | 50k | **1.33 s** (0.19 GB) | 22.41 s (2.32 GB) | 8.05 s (1.45 GB) | **16.8× faster, 12.6× less RAM** |
-| Nothing changed | 50k | **0.19 s** (0.11 GB) | 17.53 s (7.42 s warm JVM) | 3.71 s (1.18 GB) | **93× faster** (39× warm) |
-| One file edited | 50k | **0.52 s** (0.17 GB) | 18.10 s (1.50 GB) | 4.06 s (1.18 GB) | **35× faster** |
-| Clean | 200k | **5.35 s** (0.60 GB) | 55.57 s (4.10 GB) | 18.73 s (3.19 GB) | **10.4× faster, 6.8× less RAM** |
-| Nothing changed | 200k | **0.95 s** (0.35 GB) | 43.69 s (30.31 s warm JVM) | 8.60 s (3.26 GB) | **46× faster** (32× warm) |
-| One file edited | 200k | **2.26 s** (0.57 GB) | 43.01 s (3.43 GB) | 8.79 s (3.19 GB) | **19× faster** |
+| Clean | 50k | **0.47 s** (0.27 GB) | 16.08 s (2.52 GB) | 5.12 s (1.86 GB) | **33.9× faster, 9.5× less RAM** |
+| Nothing changed | 50k | **0.07 s** (0.09 GB) | 13.25 s (5.98 s warm JVM) | 2.87 s (1.16 GB) | **190× faster** (86× warm) |
+| One file edited | 50k | **0.27 s** (0.15 GB) | 13.48 s (1.75 GB) | 3.06 s (1.16 GB) | **49× faster** |
+| Clean | 200k | **1.76 s** (0.70 GB) | 39.72 s (4.07 GB) | 9.67 s (3.24 GB) | **22.6× faster, 5.8× less RAM** |
+| Nothing changed | 200k | **0.23 s** (0.28 GB) | 32.90 s (23.54 s warm JVM) | 6.24 s (3.25 GB) | **140× faster** (100× warm) |
+| One file edited | 200k | **0.99 s** (0.48 GB) | 32.53 s (3.64 GB) | 6.40 s (3.30 GB) | **33× faster** |
 
-**Compiled output speed and size (Node 22; ratios below `1.00` favor light-cljs):**
+*(With parallel `--jobs 16`, a clean 200k release finishes in **0.50 s**—**79×
+faster** than shadow-cljs—with **0.06 s** unchanged cached rebuilds and
+**0.40 s** one-file edits; 50k clean drops to **0.16 s** at `--jobs 8`.)*
+
+**Compiled output speed and size (Node 26; ratios below `1.00` favor light-cljs):**
 
 | Program | Measure | light-cljs vs. shadow-cljs |
 | --- | --- | --- |
-| Generated 50k / 200k lines, Node | steady state (ms / iter) | **0.95× / 0.93×** (5–7% faster) |
-| Generated 50k / 200k lines, Node | gzipped bundle (`gzip -9`) | **-4.4% / -12.4%** (269 KB / 879 KB) |
-| Generated 50k / 200k lines, Node | runtime peak RSS | **-15% / -6%** (112 MB / 184 MB) |
-| Generated 50k / 200k lines, Node | first output (1 iter) | 1.10× / 1.04× (overtakes by 10 iters) |
+| Generated 50k / 200k lines, Node | steady state (ms / iter) | **0.86× / 0.84×** (14–16% faster) |
+| Generated 50k / 200k lines, Node | gzipped bundle (`gzip -9`) | **-7.4% / -15.4%** (260 KB / 848 KB) |
+| Generated 50k / 200k lines, Node | runtime peak RSS | **-33% / -10%** (129 MB / 240 MB) |
+| Generated 50k / 200k lines, Node | first output (1 iter) | 1.08× / 1.01× (overtakes by 10 iters) |
 | Generated re-frame-shaped 200k lines, Node (Nov 2026) | steady state | 1.10× |
 | re-frame TodoMVC, Chromium (Nov 2026) | add 1,000 todos | **0.81×** (753 ms vs. 935 ms) |
 | re-frame TodoMVC, Chromium (Nov 2026) | toggle all, edit, clear completed | 1.01–1.02× (parity) |
 | re-frame TodoMVC, Chromium (Nov 2026) | page load to interactive | 1.23× |
 
 We [optimize release size for projects with 50,000 or more lines](docs/rationale.md#which-projects-do-we-optimize-for-size).
-After gzip, the generated 50k- and 200k-line programs measured **4.4%** and
-**12.4% smaller** than shadow-cljs (and **27.8%–32.1% smaller** than
+After gzip, the generated 50k- and 200k-line programs measured **7.4%** and
+**15.4% smaller** than shadow-cljs (and **30.1%–34.5% smaller** than
 clojurific). On smaller re-frame apps with React included (Nov 2026), simple
 was 22% larger, TodoMVC was 13% larger, and flow was 3% smaller.
 
-**Where light-cljs still loses:** cold 1-iteration startup on Node (4–10% slower
+**Where light-cljs still loses:** cold 1-iteration startup on Node (1–8% slower
 than shadow-cljs before steady state overtakes it), steady state on the
 re-frame-shaped benchmark, TodoMVC page load to interactive, dev-build
 toggle-all in TodoMVC, and bundle size on some small apps.

@@ -71,7 +71,7 @@ use than shadow-cljs.
 
 Compiling the existing compiler ahead of time may cut startup time.
 We also want to reduce the work each build does after startup. For
-example, light-cljs expands common macros such as `when` in Rust without
+example, light-cljs expands common macros such as `when` natively without
 a call into JavaScript. On a [repeat build](compiler-cache.md), it can reuse a
 namespace's analysis and skip macro expansion altogether.
 
