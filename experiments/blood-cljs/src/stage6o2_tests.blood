@@ -75,7 +75,7 @@ priv fn run_cold_warm_edit() -> Result<(), str> needs { std.sys.Env, std.sys.Fs,
         tmp.close_quiet()
         return .Err("warm expected hits=3 pub=0 eq=true, got hits=${c2.hits} pub=${c2.published}")
     }
-    // Edit leaf only: indep hits, leaf + main miss & republish
+    // Only the leaf body changed. Both indep and main can reuse their IR.
     try {
         std.sys.write_text("$src_dir/app/leaf.cljs", "(ns app.leaf)\n(defn k [] 99)\n")?
     } catch {
@@ -88,9 +88,9 @@ priv fn run_cold_warm_edit() -> Result<(), str> needs { std.sys.Env, std.sys.Fs,
         .Ok(p) => move p
         .Err(e) => { tmp.close_quiet(); return .Err(move e) }
     }
-    if c3.hits != 1 || c3.published != 2 || js3 == js1 {
+    if c3.hits != 2 || c3.published != 1 || js3 == js1 {
         tmp.close_quiet()
-        return .Err("edit expected hits=1 pub=2 changed=true, got hits=${c3.hits} pub=${c3.published}")
+        return .Err("edit expected hits=2 pub=1 changed=true, got hits=${c3.hits} pub=${c3.published}")
     }
     // Fresh uncached check matches updated JS byte-for-byte
     let m_u = light_cljs.module.Module { entries: ["app.main"], has_init_fn: false, init_fn: "", exports: [] }

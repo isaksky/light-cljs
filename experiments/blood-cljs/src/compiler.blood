@@ -174,6 +174,7 @@ priv struct NamespaceSource {
     two_file_origins: Option<HeaderOrigins>
     has_defmacro: bool
     form_spans: Vec<light_cljs.tokenizer.Span>
+    signatures: Vec<light_cljs.tokenizer.Span>
     mutated_syntax: bool
     tree_bytes: u64
     tree_released: bool
@@ -2021,6 +2022,54 @@ priv fn NamespaceSource.ensure_full_syntax(mut f: NamespaceSource) fails { Names
     f.set_full_syntax(move full_syntax, move reader_warnings)
 }
 
+// Save the declaration syntax before workers take ownership of the tree.
+// Unknown forms (including macro invocations) are retained in full. Only
+// plain defn bodies are opaque to downstream runtime analysis.
+priv fn defn_signature(
+    tree: light_cljs.parser.SyntaxTree
+    source: str
+    node: light_cljs.parser.Node
+    mut spans: Vec<light_cljs.tokenizer.Span>
+) -> bool {
+    let .Collection { kind: .List, children } = node.kind else { return false }
+    if children.len() < 3 { return false }
+    let head = tree.nodes[children[0].index].span
+    let sym: view str = source[head.start..head.end]
+    if sym != "defn" && sym != "defn-" { return false }
+    let pos: u64 = 2
+    if tree.nodes[children[pos].index].kind is .String(_) { pos += 1 }
+    if pos < children.len() && tree.nodes[children[pos].index].kind is .Collection { kind: .Map, .. } { pos += 1 }
+    if pos >= children.len() { return false }
+    let header: view str = source[node.span.start..tree.nodes[children[pos].index].span.start]
+    if header.contains(":inline") || header.contains(":const") || header.contains(":macro") { return false }
+    for i in 0..pos { spans.push(tree.nodes[children[i].index].span) }
+    if tree.nodes[children[pos].index].kind is .Collection { kind: .Vector, .. } {
+        spans.push(tree.nodes[children[pos].index].span)
+    } else {
+        for i in pos..children.len() {
+            let part = tree.nodes[children[i].index]
+            if part.kind is .Collection { kind: .List, children: method } {
+                if !method.is_empty() && tree.nodes[method[0].index].kind is .Collection { kind: .Vector, .. } {
+                    spans.push(tree.nodes[method[0].index].span)
+                    continue
+                }
+            }
+            spans.push(part.span)
+        }
+    }
+    true
+}
+
+priv fn signature_spans(tree: light_cljs.parser.SyntaxTree, source: str) -> Vec<light_cljs.tokenizer.Span> {
+    let out: Vec<light_cljs.tokenizer.Span> = []
+    for root in tree.roots {
+        let node = tree.nodes[root.index]
+        if !defn_signature(tree, source, node, mut out) { out.push(node.span) }
+        out.push(light_cljs.tokenizer.Span { start: 0, end: 0 })
+    }
+    move out
+}
+
 priv fn NamespaceSource.set_full_syntax(
     mut f: NamespaceSource
     move full_syntax: light_cljs.parser.SyntaxTree
@@ -2041,6 +2090,7 @@ priv fn NamespaceSource.set_full_syntax(
         }
         .None => ()
     }
+    f.signatures = signature_spans(full_syntax, f.source)
     f.syntax = move full_syntax
     f.reader_warnings = move reader_warnings
     f.has_defmacro = has_dm
@@ -2118,6 +2168,7 @@ priv fn parse_loaded_source_opt(item: RawLoadedSource, try_header_only: bool) ->
             name_span: light_cljs.tokenizer.Span { start: 0, end: 0 },
             path: item.path.clone(),
             source: item.source.clone(),
+            signatures: signature_spans(syntax, item.source),
             syntax: move syntax,
             compile_half: move compile_half,
             aliases: [],
@@ -6904,7 +6955,9 @@ priv struct PendingCachedCapture {
     source_text: str
     cht_pub: Option<str>
     form_spans: Vec<light_cljs.tokenizer.Span>
+    signatures: Vec<light_cljs.tokenizer.Span>
     top_exprs: u64
+    top_end: u64
     start_globals: u64
     has_macros: bool
     top_obs: light_cljs.dependency_manifest.ObservationLog
@@ -6940,6 +6993,8 @@ priv fn drain_one_cached_capture(
     mut known_macros_init: bool
     mut deferred_units_ns: u64
     drop_sink: std.sync.Sink<DropPayload>
+    publish_sink: std.sync.Sink<light_cljs.compile_cache.PendingPublish>
+    streaming: bool
 ) -> Option<NamespaceCompileError> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, light_cljs.build_services.ResourceIo } {
     if pending_caps_head >= pending_caps.len() { return .None }
     let slot = std.mem.replace(mut pending_caps[pending_caps_head], .None)
@@ -7029,10 +7084,6 @@ priv fn drain_one_cached_capture(
                         pc.ns_name, pc.path, pc.source_length, pc.compile_half_meta
                     )
                 }
-                match try art.validate() {
-                    .Ok(_) => ()
-                    .Err(light_cljs.namespace_artifact.ArtifactError { msg }) => attach_err = .Some(move msg)
-                }
             }
             match attach_err {
                 .None => .Ok(move art)
@@ -7076,9 +7127,13 @@ priv fn drain_one_cached_capture(
     let dsrc = light_cljs.compile_cache.DeclarationSource {
         ns_name: pc.ns_name.clone()
         source_index: pc.index
-        text: pc.source_text.clone()
+        text: move pc.source_text
         compile_half_text: move cht_view
+        signatures: move pc.signatures
         form_spans: move pc.form_spans
+        // Other namespaces' tops and bodies can lie between these ranges.
+        top_end: pc.top_end
+        body_start: b_start.exprs
         start_exprs: pc.top_exprs
         start_globals: pc.start_globals
         has_macros: ns_has_macros
@@ -7087,7 +7142,7 @@ priv fn drain_one_cached_capture(
     let decl_view = cache.declaration_view(na.program, dsrc)
     cache.publish_namespace_deferred_with_view(
         loader_rec,
-        pc.source_text,
+        dsrc.text,
         pc.cht_pub,
         na.program.namespaces.view_of(),
         ns_has_macros,
@@ -7095,6 +7150,7 @@ priv fn drain_one_cached_capture(
         move decl_view,
         move final_art_res
     )
+    if streaming { cache.dispatch_publish(publish_sink) }
     cache.refresh_misses(mut skip_names, blocked_names)
     cache.commit_independent(loader_rec)
     install_idx.extend(na.program)
@@ -7402,12 +7458,12 @@ priv fn analyze_entry_with_backend_cached_parallel(
     // A few dirty leaves do not need one engine per slot. Keep the full
     // pool available for a changed provider or an unsettled first miss,
     // either of which can still invalidate the entire declaration chain.
-    if !rem_needs_macros && rem_uncached > 1 && cache.known_miss(ld.ordered[index].name) {
+    if !rem_needs_macros && rem_uncached > 0 && cache.known_miss(ld.ordered[index].name) {
         max_eng = choose_engine_worker_cap(worker_n, rem_uncached)
     }
     // A candidate is not a hit. A changed declaration can invalidate the
     // entire remaining macro-dependent suffix, even with a full cache.
-    if rem_uncached <= 1 && index >= 2 && (!build_has_macros || ld.ordered.len() - index <= 4) {
+    if rem_uncached <= 1 && index >= 2 && ld.ordered.len() - index <= 4 {
         worker_n = 0
         max_eng = 0
     }
@@ -7596,6 +7652,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                             source_index: index
                             text: ld.ordered[index].source.clone()
                             compile_half_text: move cht_view
+                            signatures: std.mem.take(mut ld.ordered[index].signatures)
                             form_spans: std.mem.take(mut ld.ordered[index].form_spans)
                             start_exprs
                             start_globals
@@ -7766,7 +7823,21 @@ priv fn analyze_entry_with_backend_cached_parallel(
     let drop_ch = std.sync.Channel.unbounded<DropPayload>()
     let drop_sink = drop_ch.sink()
     let drop_buf: Vec<DropPayload> = Vec.new_linear()
+    let publish_ch = std.sync.Channel.new<light_cljs.compile_cache.PendingPublish>(light_cljs.compile_cache.PUBLISH_BATCH_MAX)
+    let publish_sink = publish_ch.sink()
+    let results = std.sync.Channel.unbounded<light_cljs.compile_cache.WrittenObject>()
+    let result_sink = results.sink()
+    let streaming = rem_uncached > 1 && cache.prepare_publish()
+    let dir = cache.store.dir.clone()
+    let t_pool_end: u64 = 0
     scope {
+        let publishers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        if streaming {
+            let n = if worker_n > 2 { 2 } else { worker_n }
+            for _ in 0..n {
+                publishers.push_linear(fork { light_cljs.compile_cache.publish_worker(dir, publish_ch, result_sink) })
+            }
+        }
         let drop_task = fork {
             loop {
                 let p = drop_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
@@ -7860,7 +7931,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         mut pending_caps, mut pending_caps_head, mut na, mut ld, cfg, mut cache, mut loader_rec,
                         mut install_idx, mut pt, mut file_descs, mut skip_names, mut skip_synced_len, has_blockers, mut blocked, mut blocked_names, mut blocked_synced, mut sites_synced,
                         mut parsed_trees, mut deferred_in_flight, mut deferred_results, mut deferred_batches, done_ch, index, session,
-                        mut tel, mut known_macros_init, mut deferred_units_ns, drop_sink
+                        mut tel, mut known_macros_init, mut deferred_units_ns, drop_sink, publish_sink, streaming
                     )
                     if derr is .Some(e) {
                         loop_err = .Some(move e)
@@ -8065,7 +8136,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                         mut pending_caps, mut pending_caps_head, mut na, mut ld, cfg, mut cache, mut loader_rec,
                                         mut install_idx, mut pt, mut file_descs, mut skip_names, mut skip_synced_len, has_blockers, mut blocked, mut blocked_names, mut blocked_synced, mut sites_synced,
                                         mut parsed_trees, mut deferred_in_flight, mut deferred_results, mut deferred_batches, done_ch, index, session,
-                                        mut tel, mut known_macros_init, mut deferred_units_ns, drop_sink
+                                        mut tel, mut known_macros_init, mut deferred_units_ns, drop_sink, publish_sink, streaming
                                     )
                                     if derr is .Some(e) {
                                         loop_err = .Some(move e)
@@ -8251,7 +8322,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                 mut pending_caps, mut pending_caps_head, mut na, mut ld, cfg, mut cache, mut loader_rec,
                                 mut install_idx, mut pt, mut file_descs, mut skip_names, mut skip_synced_len, has_blockers, mut blocked, mut blocked_names, mut blocked_synced, mut sites_synced,
                                 mut parsed_trees, mut deferred_in_flight, mut deferred_results, mut deferred_batches, done_ch, index, session,
-                                mut tel, mut known_macros_init, mut deferred_units_ns, drop_sink
+                                mut tel, mut known_macros_init, mut deferred_units_ns, drop_sink, publish_sink, streaming
                             )
                             if derr_ov is .Some(e) {
                                 loop_err = .Some(move e)
@@ -8360,7 +8431,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                                 mut pending_caps, mut pending_caps_head, mut na, mut ld, cfg, mut cache, mut loader_rec,
                                 mut install_idx, mut pt, mut file_descs, mut skip_names, mut skip_synced_len, has_blockers, mut blocked, mut blocked_names, mut blocked_synced, mut sites_synced,
                                 mut parsed_trees, mut deferred_in_flight, mut deferred_results, mut deferred_batches, done_ch, index, session,
-                                mut tel, mut known_macros_init, mut deferred_units_ns, drop_sink
+                                mut tel, mut known_macros_init, mut deferred_units_ns, drop_sink, publish_sink, streaming
                             )
                             if derr is .Some(e) {
                                 loop_err = .Some(move e)
@@ -8465,7 +8536,9 @@ priv fn analyze_entry_with_backend_cached_parallel(
                     compile_half_meta: move ch_cap_meta
                     source_text: ld.ordered[index].source.clone()
                     cht_pub: move cht_pub
+                    signatures: std.mem.take(mut ld.ordered[index].signatures)
                     form_spans: std.mem.take(mut ld.ordered[index].form_spans)
+                    top_end: na.program.exprs.len()
                     top_exprs: start_exprs
                     start_globals
                     has_macros: ns_has_macros_top
@@ -8508,7 +8581,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
                         mut pending_caps, mut pending_caps_head, mut na, mut ld, cfg, mut cache, mut loader_rec,
                         mut install_idx, mut pt, mut file_descs, mut skip_names, mut skip_synced_len, has_blockers, mut blocked, mut blocked_names, mut blocked_synced, mut sites_synced,
                         mut parsed_trees, mut deferred_in_flight, mut deferred_results, mut deferred_batches, done_ch, index, session,
-                        mut tel, mut known_macros_init, mut deferred_units_ns, drop_sink
+                        mut tel, mut known_macros_init, mut deferred_units_ns, drop_sink, publish_sink, streaming
                     )
                     if derr is .Some(e) {
                         loop_err = .Some(move e)
@@ -8527,6 +8600,7 @@ priv fn analyze_entry_with_backend_cached_parallel(
         std.sync.Channel.close(plain_wake)
         std.sync.Sink.close(du_eng_sink)
         std.sync.Channel.close(du_eng_ch)
+        std.sync.Sink.close(publish_sink)
         std.sync.Sink.close(du_mfree_sink)
         std.sync.Channel.close(du_mfree_ch)
         std.sync.Sink.close(tl_eng_sink)
@@ -8553,9 +8627,23 @@ priv fn analyze_entry_with_backend_cached_parallel(
         std.sync.Sink.close(drop_sink)
         std.sync.Channel.close(drop_ch)
         drop_task.join_ok()
+        t_pool_end = std.perf.now_ns()
+        let publish_start = std.sys.Clock.now()
+        std.Vec.drain_with(move publishers) { move t => t.join_ok() }
+        std.sync.Sink.close(result_sink)
+        let written: Vec<light_cljs.compile_cache.WrittenObject> = []
+        loop {
+            let obj = results.recv() catch { std.sync.ChannelClosed { .. } => break }
+            written.push(move obj)
+        }
+        cache.commit_objects(move written)
+        cache.counts.write_time_ns += std.sys.Clock.now() - publish_start
     }
+    std.sync.Sink.release(move publish_sink)
+    std.sync.Channel.release(move publish_ch)
+    std.sync.Sink.release(move result_sink)
+    std.sync.Channel.release(move results)
     std.Vec.drain_with(move drop_buf) { move p => p.release() }
-    let t_pool_end = std.perf.now_ns()
     std.sync.Sink.release(move drop_sink)
     std.sync.Channel.close_drain(move drop_ch) { move p => p.release() }
     std.sync.Shared.release(move shared_base_bbps)
@@ -8921,6 +9009,7 @@ pub fn analyze_entry_with_backend_cached_config(
                         source_index: index
                         text: ld.ordered[index].source.clone()
                         compile_half_text: move cht_view
+                        signatures: std.mem.take(mut ld.ordered[index].signatures)
                         form_spans: std.mem.take(mut ld.ordered[index].form_spans)
                         start_exprs
                         start_globals

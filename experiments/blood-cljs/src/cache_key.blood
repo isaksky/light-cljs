@@ -207,9 +207,13 @@ priv fn digest_from_bytes32(b: [u8; 32]) -> light_cljs.sha256.Digest {
 }
 
 @inline(always)
-priv fn fast_digest_str(s: str) -> light_cljs.sha256.Digest {
+pub fn fast_digest_str(s: str) -> light_cljs.sha256.Digest {
     let sb: [u8] = s
-    digest_from_bytes32(std.crypto.sha256(sb))
+    fast_digest(sb)
+}
+
+pub fn fast_digest(data: [u8]) -> light_cljs.sha256.Digest {
+    digest_from_bytes32(std.crypto.sha256(data))
 }
 
 priv struct FastFp {
@@ -617,8 +621,21 @@ pub fn declaration_key(
     fp.finish()
 }
 
+// A runtime consumer installs symbolic references against the current
+// program. A macro (or a helper it calls) can execute arbitrary earlier
+// bodies, so retain a separate transitive implementation key for those edges.
+priv fn runtime_key(rec: light_cljs.dependency_manifest.NamespaceRecord, key: FrontEndKey) -> light_cljs.sha256.Digest {
+    let .Some(v) = rec.declarations else { return key.digest }
+    let fp = FastFp.new("light-cljs runtime dependency")
+    fp.digest(v.iface)
+    if v.prefix is .Some(p) { fp.digest(p) }
+    declaration_key(rec, key, fp.finish())
+}
+
 pub struct NamespaceKeys {
     pub keys: Vec<FrontEndKey>
+    interfaces: Vec<light_cljs.sha256.Digest>
+    implementations: Vec<light_cljs.sha256.Digest>
     chain: Vec<light_cljs.sha256.Digest>
     declared: Vec<light_cljs.sha256.Digest>
     cached_inventory: Option<light_cljs.sha256.Digest>
@@ -628,7 +645,7 @@ pub struct NamespaceKeys {
 
 pub fn NamespaceKeys.new() -> NamespaceKeys {
     NamespaceKeys {
-        keys: [], chain: [], declared: [], cached_inventory: .None,
+        keys: [], interfaces: [], implementations: [], chain: [], declared: [], cached_inventory: .None,
         cached_empty_inputs: .None, cached_empty_view: .None
     }
 }
@@ -656,6 +673,11 @@ priv fn declared_digest(nk: NamespaceKeys, id: light_cljs.dependency_manifest.Na
 
 pub fn NamespaceKeys.declaration_chain(nk: NamespaceKeys) -> light_cljs.sha256.Digest {
     declared_digest(nk, light_cljs.dependency_manifest.NamespaceId { index: nk.len().to_u32() })
+}
+
+pub fn NamespaceKeys.dependency(nk: NamespaceKeys, idx: u64, kinds: u8) -> light_cljs.sha256.Digest {
+    let full = light_cljs.dependency_manifest.EDGE_HELPER | light_cljs.dependency_manifest.EDGE_OBSERVED | light_cljs.dependency_manifest.EDGE_MACRO_PROVIDER
+    if (kinds & full) != 0 { nk.implementations[idx] } else { nk.interfaces[idx] }
 }
 
 pub fn NamespaceKeys.append(
@@ -704,11 +726,30 @@ pub fn NamespaceKeys.append(
         }
     }
     nk.declared.push(dc.finish())
+    nk.interfaces.push(runtime_key(rec, key))
+    let implementation = key.digest
+    if rec.declarations.is_some() && !rec.reqs.is_empty() {
+        let fp = FastFp.new("light-cljs implementation")
+        fp.digest(key.digest)
+        for rq in rec.reqs {
+            if rq.target is .Namespace(t) {
+                if t.to_u64() < nk.implementations.len() {
+                    fp.digest(nk.implementations[t.to_u64()])
+                }
+            }
+        }
+        implementation = fp.finish()
+    }
+    nk.implementations.push(implementation)
     nk.keys.push(move key)
 }
 
 pub fn NamespaceKeys.pop(mut nk: NamespaceKeys) {
     if !nk.keys.is_empty() {
+        let pi = try nk.interfaces.pop()
+        assert pi.is_ok()
+        let pf = try nk.implementations.pop()
+        assert pf.is_ok()
         let p0 = try nk.keys.pop()
         assert p0.is_ok()
         let p1 = try nk.chain.pop()
@@ -780,7 +821,7 @@ priv fn next_on_manifest_borrowed(
             deps.push(DependencyKey {
                 ns_name: manifest.namespaces[tidx].name.clone()
                 kinds: kinds.bits
-                key: nk.keys[tidx].digest
+                key: nk.dependency(tidx, kinds.bits)
             })
         }
     }
@@ -983,7 +1024,7 @@ pub fn NamespaceKeys.next_on_prefix_with_precomputed_fast(
             let tidx = target.index.to_u64()
             dfp.text(prefix.namespaces[tidx].name)
             dfp.number(kinds.bits.to_u64())
-            dfp.digest(nk.keys[tidx].digest)
+            dfp.digest(nk.dependency(tidx, kinds.bits))
         }
     }
     let dep_d = dfp.finish()
@@ -1110,7 +1151,7 @@ pub fn NamespaceKeys.next_on_prefix_with_src_digest(
             deps.push(DependencyKey {
                 ns_name: prefix.namespaces[tidx].name.clone()
                 kinds: kinds.bits
-                key: nk.keys[tidx].digest
+                key: nk.dependency(tidx, kinds.bits)
             })
         }
     }

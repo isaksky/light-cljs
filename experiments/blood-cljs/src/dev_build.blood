@@ -804,11 +804,377 @@ pub fn write_dev_build_on(
     write_control_file(flavor, out_dir, "manifest.json", dev_manifest.to_json())?
     write_control_file(flavor, out_dir, "index.js", dev_manifest.index(page))?
 
-    let n = dev_manifest.namespaces.len()
+    let all: Vec<u64> = []
+    for i in 0..dev_manifest.namespaces.len() { all.push(i) }
+    write_units(prog, rt_manifest, tr, sources, out_dir, slots, entries, dev_manifest, key, units, all.view_of())?
+}
+
+// Keep the manifest outside the served tree. Its paths are only lookup
+// keys. Every filesystem operation uses a name derived from this program.
+@derive(std.Json)
+priv struct FileStamp {
+    name: str
+    key: str
+    len: u64
+    modified: i64
+}
+
+@derive(std.Json)
+priv struct OutputManifest {
+    options: str
+    program: str
+    files: Vec<FileStamp>
+}
+
+priv fn stamp(dir: str, name: str, key: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.lstat(std.path.join(dir, name)) else { return .None }
+    if !(st.kind is .File) { return .None }
+    .Some(FileStamp { name: name.clone(), key: key.clone(), len: st.len, modified: st.modified.ns })
+}
+
+priv struct DevCache {
+    dir: str
+    valid: Map<str, str>
+    next: OutputManifest
+}
+
+priv fn DevCache.matches(c: DevCache, name: str, key: str) -> bool {
+    if c.valid.get_view(name) is .Some(old) { return old == key }
+    false
+}
+
+priv fn DevCache.record(mut c: DevCache, name: str, key: str) needs { std.sys.Fs } {
+    if stamp(c.dir, name, key) is .Some(s) { c.next.files.push(move s) }
+}
+
+priv fn DevCache.control(mut c: DevCache, name: str, text: str) needs { std.sys.Fs } fails { DevBuildError } {
+    let key = light_cljs.cache_key.fast_digest_str(text).hex()
+    if !c.matches(name, key) {
+        write_control_file(std.path.host_flavor(), c.dir, name, text)?
+    }
+    c.record(name, key)
+}
+
+// Parallel analysis may interleave top levels and deferred bodies, whereas
+// installation appends a whole namespace at a time. Dev JS prints numeric
+// local and recur IDs. Assign those IDs in namespace/tree order before
+// emission so that installing a hit cannot change unrelated output bytes.
+priv struct DevIds {
+    locals: Vec<light_cljs.ir.LocalId>
+    targets: Vec<light_cljs.ir.RecurTargetId>
+    local_order: Vec<u64>
+    target_order: Vec<u64>
+}
+
+priv fn DevIds.local(mut ids: DevIds, id: light_cljs.ir.LocalId) {
+    if ids.locals[id.index].index == std.u64.MAX {
+        ids.locals[id.index].index = ids.local_order.len()
+        ids.local_order.push(id.index)
+    }
+}
+
+priv fn DevIds.target(mut ids: DevIds, id: light_cljs.ir.RecurTargetId) {
+    if ids.targets[id.index].index == std.u64.MAX {
+        ids.targets[id.index].index = ids.target_order.len()
+        ids.target_order.push(id.index)
+    }
+}
+
+priv fn DevIds.method(mut ids: DevIds, m: light_cljs.ir.FnMethod) {
+    ids.target(m.target)
+    for p in m.params { ids.local(p) }
+    if m.rest is .Some(r) { ids.local(r) }
+    for p in m.captures { ids.local(p) }
+}
+
+priv fn DevIds.visit(mut ids: DevIds, prog: light_cljs.ir.Program, kind: light_cljs.ir.ExprKind) {
+    match kind {
+        .Local(id) | .ThisAs { binding: id, .. } => ids.local(id)
+        .Fn(fid) => {
+            let f = prog.fn_data(fid)
+            if f.name is .Some(id) { ids.local(id) }
+            for m in f.methods { ids.method(m) }
+        }
+        .Let { bindings, .. } | .LetFn { bindings, .. } | .Loop { bindings, .. } => {
+            if kind is .Loop { target, .. } { ids.target(target) }
+            for i in 0..bindings.len.to_u64() {
+                ids.local(prog.extra_local_inits[bindings.start.to_u64() + i].local)
+            }
+        }
+        .Try(t) => for c in prog.extra_tries[t.index.to_u64()].catches { ids.local(c.binding) }
+        .DefType(t) => for m in prog.extra_def_types[t.index.to_u64()].methods { ids.method(m.method) }
+        .ExtendType(t) => for m in prog.extra_extend_types[t.index.to_u64()].methods { ids.method(m.method) }
+        .Reify(t) => {
+            let r = prog.extra_reifies[t.index.to_u64()]
+            for p in r.captures { ids.local(p) }
+            for m in r.methods { ids.method(m.method) }
+        }
+        _ => ()
+    }
+}
+
+// The extra_* pools can contain abandoned speculative methods whose
+// bindings were rolled back. They are unreachable from namespace entries.
+priv fn DevIds.mapped_local(ids: DevIds, id: light_cljs.ir.LocalId) -> light_cljs.ir.LocalId {
+    if id.index < ids.locals.len() { ids.locals[id.index] } else { id }
+}
+
+priv fn DevIds.mapped_target(ids: DevIds, id: light_cljs.ir.RecurTargetId) -> light_cljs.ir.RecurTargetId {
+    if id.index < ids.targets.len() { ids.targets[id.index] } else { id }
+}
+
+priv fn DevIds.remap_method(ids: DevIds, mut m: light_cljs.ir.FnMethod) {
+    m.target = ids.mapped_target(m.target)
+    for p in mut m.params { p = ids.mapped_local(p) }
+    if m.rest is .Some(r) { m.rest = .Some(ids.mapped_local(r)) }
+    for p in mut m.captures { p = ids.mapped_local(p) }
+}
+
+pub fn order_dev_bindings(mut prog: light_cljs.ir.Program) -> Vec<(u64, u64)> {
+    let ids = DevIds { locals: [], targets: [], local_order: [], target_order: [] }
+    for _ in prog.locals { ids.locals.push(light_cljs.ir.LocalId { index: std.u64.MAX }) }
+    for _ in prog.recur_targets { ids.targets.push(light_cljs.ir.RecurTargetId { index: std.u64.MAX }) }
+    let entries: Map<str, light_cljs.ir.ExprId> = Map.new()
+    for (eid, ns) in prog.namespace_entries.entries() { entries.insert(ns.clone(), eid) }
+    let seen: Vec<bool> = Vec.with_capacity(prog.exprs.len())
+    for _ in prog.exprs { seen.push(false) }
+    let stack: Vec<light_cljs.ir.ExprId> = []
+    let bases: Vec<(u64, u64)> = []
+    for ns in prog.namespaces {
+        bases.push((ids.local_order.len(), ids.target_order.len()))
+        if entries.lookup(ns) is .Some(entry) { stack.push(entry) }
+        while !stack.is_empty() {
+            let id = stack.pop() catch { NotFound { .. } => break }
+            if seen[id.index] { continue }
+            seen[id.index] = true
+            let kind = prog.exprs[id.index].kind
+            ids.visit(prog, kind)
+            light_cljs.ir.push_children(prog, kind, mut stack)
+        }
+    }
+    // Unreachable metadata and compiler-only bindings still need a total
+    // permutation, but must not shift IDs in the emitted trees.
+    for i in 0..prog.locals.len() { ids.local(light_cljs.ir.LocalId { index: i }) }
+    for i in 0..prog.recur_targets.len() { ids.target(light_cljs.ir.RecurTargetId { index: i }) }
+    for ex in mut prog.exprs {
+        ex.kind = match ex.kind {
+            .Local(id) => .Local(ids.mapped_local(id))
+            .ThisAs { binding, body } => .ThisAs { binding: ids.mapped_local(binding), body }
+            .Loop { target, bindings, body } => .Loop { target: ids.mapped_target(target), bindings, body }
+            .Recur { target, args } => .Recur { target: ids.mapped_target(target), args }
+            other => other
+        }
+    }
+    for b in mut prog.extra_local_inits { b.local = ids.mapped_local(b.local) }
+    for f in mut prog.extra_fns {
+        if f.name is .Some(n) { f.name = .Some(ids.mapped_local(n)) }
+        for m in mut f.methods { ids.remap_method(mut m) }
+    }
+    for t in mut prog.extra_tries {
+        for c in mut t.catches { c.binding = ids.mapped_local(c.binding) }
+    }
+    for t in mut prog.extra_def_types {
+        for m in mut t.methods { ids.remap_method(mut m.method) }
+    }
+    for t in mut prog.extra_extend_types {
+        for m in mut t.methods { ids.remap_method(mut m.method) }
+    }
+    for r in mut prog.extra_reifies {
+        for p in mut r.captures { p = ids.mapped_local(p) }
+        for m in mut r.methods { ids.remap_method(mut m.method) }
+    }
+    let fields = std.mem.replace(mut prog.field_bindings, Map.new())
+    for (loc, info) in fields.entries() {
+        prog.field_bindings.insert(ids.mapped_local(loc), light_cljs.ir.FieldBindingInfo {
+            target: ids.mapped_target(info.target), mutable: info.mutable
+        })
+    }
+    let methods = std.mem.replace(mut prog.type_methods, Set.new())
+    for t in methods.items_view() { let _ = prog.type_methods.insert(ids.mapped_target(t)) }
+    let locals = std.mem.take(mut prog.locals)
+    for i in ids.local_order {
+        prog.locals.push(std.mem.replace(mut locals[i], light_cljs.ir.LocalBinding {
+            name: "", span: light_cljs.tokenizer.Span { start: 0, end: 0 }, source_index: 0
+        }))
+    }
+    let targets = std.mem.take(mut prog.recur_targets)
+    for i in ids.target_order {
+        let t = std.mem.replace(mut targets[i], light_cljs.ir.RecurTarget {
+            params: [], protocol_impl: false, receiver_from_this: false, used: false, argument_slots: []
+        })
+        for p in mut t.params { p = ids.mapped_local(p) }
+        prog.recur_targets.push(move t)
+    }
+    move bases
+}
+
+// Local names and recur labels in dev JS are program-relative. Include
+// their actual positions so a newly introduced binding cannot leave stale
+// names in an otherwise unchanged namespace. Unit zero registers all
+// namespaces, including their reader aliases and bindings.
+priv fn dev_unit_keys(
+    prog: light_cljs.ir.Program
+    oc: light_cljs.compile_cache.OutputCache
+    bases: [(u64, u64)]
+) -> Vec<str> {
+    let registration = std.bytes.Bytes.new()
+    for name in prog.namespaces {
+        registration.push_u64_le(name.len())
+        registration.push_str(name)
+        if prog.reader_contexts.get_view(name) is .Some(ctx) {
+            let text = std.text.show(ctx)
+            registration.push_u64_le(text.len())
+            registration.push_str(text)
+        } else { registration.push_u64_le(0) }
+    }
+    for g in prog.globals {
+        registration.push_u64_le(g.ns.len())
+        registration.push_str(g.ns)
+        registration.push_u64_le(g.name.len())
+        registration.push_str(g.name)
+        registration.push_byte(if g.unbound { 1 } else { 0 })
+    }
+    let keys: Vec<str> = []
+    for i in 0..prog.namespaces.len() {
+        let name = prog.namespaces[i]
+        let fp = light_cljs.sha256.Fingerprint.new("dev unit")
+        if oc.unit_keys.lookup(name) is .Some(dig) { fp.digest(dig) }
+        fp.number(bases[i].0)
+        fp.number(bases[i].1)
+        if i == 0 { fp.digest(light_cljs.cache_key.fast_digest(registration.view_of())) }
+        keys.push(fp.finish().hex())
+    }
+    move keys
+}
+
+pub fn write_cached_dev_build(
+    mut prog: light_cljs.ir.Program
+    sources: [light_cljs.source_map.SourceFile]
+    build: str
+    out_dir: str
+    slots: light_cljs.scheduler.Slots
+    packages: light_cljs.packages.Packages
+    modules: light_cljs.sha256.Digest
+    mut oc: light_cljs.compile_cache.OutputCache
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.sys.Clock } fails { DevBuildError } {
+    let t0 = std.sys.Clock.now()
+    let manifest = DevManifest.new(prog)
+    let page = dev_key(.Some(build.clone()), manifest.entry)
+    let fp = light_cljs.sha256.Fingerprint.new("dev output v1")
+    fp.text(out_dir)
+    fp.text(page.key)
+    fp.text(manifest.entry)
+    fp.digest(modules)
+    fp.digest(oc.environment.compiler)
+    fp.digest(oc.environment.options)
+    fp.digest(oc.environment.config)
+    fp.text(std.text.show(packages))
+    for source in sources { fp.text(source.url) }
+    let options = fp.finish().hex()
+    let program = match oc.program { .Some(d) => d.hex(), .None => "" }
+    let path = std.path.join(oc.store.root, "dev-${light_cljs.cache_key.fast_digest_str(out_dir).hex()}.json")
+    let c = DevCache {
+        dir: out_dir.clone(), valid: Map.new()
+        next: OutputManifest { options: options.clone(), program: program.clone(), files: [] }
+    }
+    let names: Vec<str> = ["runtime.js", "client.js", "index.js", "manifest.json"]
+    if !manifest.module.exports.is_empty() { names.push("index.mjs") }
+    if !prog.packages.is_empty() { names.push("packages.mjs") }
+    for ns in manifest.namespaces {
+        names.push(ns.file.clone())
+        names.push("${ns.file}.map")
+    }
+    if !program.is_empty() {
+        if (try std.sys.Fs.read_regular_bounded(path, 16777216)) is .Ok(bytes) {
+            oc.counts.bytes_read = bytes.len()
+            if (try std.json.decode<OutputManifest>(bytes.to_str() ?? "")) is .Ok(old) {
+                if old.options == options {
+                    let allowed: Set<str> = Set.new()
+                    for name in names { let _ = allowed.insert(name.clone()) }
+                    for f in old.files {
+                        if !allowed.contains(f.name) { continue }
+                        if stamp(out_dir, f.name, f.key) is .Some(now) {
+                            if now.len == f.len && now.modified == f.modified {
+                                c.valid.insert(f.name.clone(), f.key.clone())
+                            }
+                        }
+                    }
+                    if old.program == program && c.valid.len() == names.len() && !packages.is_browser() {
+                        if manifest.module.exports.is_empty() { remove_stale_facade(out_dir)? }
+                        oc.counts.reused = true
+                        oc.counts.time_ns += std.sys.Clock.now() - t0
+                        return
+                    }
+                }
+            }
+        }
+    }
+    let pkg = packages_module(prog)
+    if !pkg.is_empty() { c.control("packages.mjs", pkg)? }
+    let loader = packages.dev(out_dir, !prog.packages.is_empty()) catch {
+        light_cljs.packages.PackageError { msg } => fail DevBuildError { msg }
+    }
+    if manifest.facade(page) is .Some(facade) { c.control("index.mjs", facade)? }
+    else { remove_stale_facade(out_dir)? }
+    if !c.matches("runtime.js", options) {
+        write_control_file(std.path.host_flavor(), out_dir, "runtime.js", runtime_file(page))?
+    }
+    if !c.matches("client.js", options) {
+        write_control_file(std.path.host_flavor(), out_dir, "client.js", client_file(page))?
+    }
+    c.record("runtime.js", options)
+    c.record("client.js", options)
+    c.control("manifest.json", manifest.to_json())?
+    c.control("index.js", manifest.index_with_packages(page, loader.to_dev_loader()))?
+    let bases = order_dev_bindings(mut prog)
+    let keys = dev_unit_keys(prog, oc, bases.view_of())
+    let dirty: Vec<u64> = []
+    for i in 0..manifest.namespaces.len() {
+        let name = manifest.namespaces[i].file
+        if !c.matches(name, keys[i]) || !c.matches("$name.map", keys[i]) { dirty.push(i) }
+    }
+    oc.counts.reused = dirty.len() < manifest.namespaces.len()
+    if !dirty.is_empty() {
+        let entries: Map<str, light_cljs.ir.ExprId> = Map.new()
+        for (eid, ns) in prog.namespace_entries.entries() { entries.insert(ns.clone(), eid) }
+        let units = light_cljs.emitter.NamespaceUnits.new(prog)
+        write_units(prog, light_cljs.runtime_manifest.RuntimeManifest.empty(), light_cljs.terse.TerseRuntime.empty(),
+            sources, out_dir, slots, entries, manifest, page.units(), units, dirty.view_of())?
+    }
+    for i in 0..manifest.namespaces.len() {
+        let name = manifest.namespaces[i].file
+        c.record(name, keys[i])
+        c.record("$name.map", keys[i])
+    }
+    if !program.is_empty() && c.next.files.len() == names.len() {
+        let json = std.json.encode(c.next)
+        if (try std.sys.Fs.write_atomic(path, json)).is_ok() {
+            oc.counts.stored = true
+            oc.counts.bytes_written = json.len()
+        }
+    }
+    oc.counts.time_ns += std.sys.Clock.now() - t0
+}
+
+priv fn write_units(
+    prog: light_cljs.ir.Program
+    rt_manifest: light_cljs.runtime_manifest.RuntimeManifest
+    tr: light_cljs.terse.TerseRuntime
+    sources: [light_cljs.source_map.SourceFile]
+    out_dir: str
+    slots: light_cljs.scheduler.Slots
+    entries: Map<str, light_cljs.ir.ExprId>
+    dev_manifest: DevManifest
+    key: light_cljs.runtime_key.RuntimeKey
+    units: light_cljs.emitter.NamespaceUnits
+    dirty: [u64]
+) needs { std.sys.Fs, std.tasks.Tasks } fails { DevBuildError } {
+    let flavor = std.path.host_flavor()
+    let n = dirty.len()
     if slots.workers() == 0 || n <= 1 {
         for i in 0..n {
             if emit_and_write_dev_namespace_one(
-                prog, rt_manifest, tr, units, entries, dev_manifest, key, sources, out_dir, flavor, i
+                prog, rt_manifest, tr, units, entries, dev_manifest, key, sources, out_dir, flavor, dirty[i]
             ) is .Some(msg) {
                 fail DevBuildError { msg }
             }
@@ -820,7 +1186,7 @@ pub fn write_dev_build_on(
             let first_err: Option<str> = .None
             for k in 0..idxs.len() {
                 if emit_and_write_dev_namespace_one(
-                    prog, rt_manifest, tr, units, entries, dev_manifest, key, sources, out_dir, flavor, idxs[k]
+                    prog, rt_manifest, tr, units, entries, dev_manifest, key, sources, out_dir, flavor, dirty[idxs[k]]
                 ) is .Some(msg) {
                     first_err = .Some(move msg)
                     break

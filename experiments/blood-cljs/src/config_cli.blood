@@ -1227,27 +1227,37 @@ priv fn run_one_build(
         compiled.macro_units = []
         compiled.observations = light_cljs.dependency_manifest.ObservationLog.empty()
         let tw0 = std.perf.now_ns()
-        light_cljs.dev_build.write_dev_build_on(
-            compiled.program,
-            light_cljs.runtime_manifest.RuntimeManifest.empty(),
-            light_cljs.terse.TerseRuntime.empty(),
-            sm_files.view_of(),
-            .Some(s.name.clone()),
-            out_dir,
-            slots
-        ) catch {
-            light_cljs.dev_build.DevBuildError { msg } => fail fail_words(words, msg)
-        }
-        let loader = packages.dev(out_dir, !compiled.program.packages.is_empty()) catch {
-            light_cljs.packages.PackageError { msg } => fail fail_words(words, msg)
-        }
-        let dev_loader = loader.to_dev_loader()
-        if dev_loader != .Host {
-            let key = light_cljs.dev_build.dev_key(.Some(s.name.clone()), entry)
-            let manifest = light_cljs.dev_build.DevManifest.new(compiled.program)
-            let idx_path = std.path.join_in(std.path.host_flavor(), out_dir, "index.js")
-            light_cljs.fs_write.write_text(idx_path, manifest.index_with_packages(key, dev_loader)) catch {
-                std.sys.IoError { kind, .. } => fail fail_words(words, "cannot write $idx_path: ${kind.message()}")
+        if std.mem.replace(mut output_cache_opt, .None) is .Some(oc) {
+            light_cljs.dev_build.write_cached_dev_build(
+                mut compiled.program, sm_files.view_of(), s.name, base, slots, packages, mod_plan.fingerprint(), mut oc
+            ) catch {
+                light_cljs.dev_build.DevBuildError { msg } => fail fail_words(words, msg)
+            }
+            output_cache_opt = .Some(move oc)
+        } else {
+            let _ = light_cljs.dev_build.order_dev_bindings(mut compiled.program)
+            light_cljs.dev_build.write_dev_build_on(
+                compiled.program,
+                light_cljs.runtime_manifest.RuntimeManifest.empty(),
+                light_cljs.terse.TerseRuntime.empty(),
+                sm_files.view_of(),
+                .Some(s.name.clone()),
+                out_dir,
+                slots
+            ) catch {
+                light_cljs.dev_build.DevBuildError { msg } => fail fail_words(words, msg)
+            }
+            let loader = packages.dev(out_dir, !compiled.program.packages.is_empty()) catch {
+                light_cljs.packages.PackageError { msg } => fail fail_words(words, msg)
+            }
+            let dev_loader = loader.to_dev_loader()
+            if dev_loader != .Host {
+                let key = light_cljs.dev_build.dev_key(.Some(s.name.clone()), entry)
+                let manifest = light_cljs.dev_build.DevManifest.new(compiled.program)
+                let idx_path = std.path.join_in(std.path.host_flavor(), out_dir, "index.js")
+                light_cljs.fs_write.write_text(idx_path, manifest.index_with_packages(key, dev_loader)) catch {
+                    std.sys.IoError { kind, .. } => fail fail_words(words, "cannot write $idx_path: ${kind.message()}")
+                }
             }
         }
         write_ns = std.perf.now_ns() - tw0

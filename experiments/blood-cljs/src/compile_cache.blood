@@ -4,6 +4,8 @@ namespace light_cljs.compile_cache
 // `artifact_codec_decode`, `cache_key`, `cache_policy`, `manifest_prefix`, and
 // `compile_stats` (port of the core serial path of `src/compile_cache.rs`).
 
+// Blood's semantic key format is distinct from the shared wire schema.
+priv const FORMAT_VERSION: u64 = 3
 pub const DEFAULT_DIR: str = ".light-cljs/cache"
 pub const LOOKUP_WINDOW_MAX_NS: u64 = 1024
 pub const LOOKUP_WINDOW_MAX_BYTES: u64 = 134217728
@@ -20,8 +22,11 @@ pub struct DeclarationSource {
     pub source_index: u64
     pub text: str
     pub compile_half_text: Option<str>
+    pub signatures: Vec<light_cljs.tokenizer.Span>
     pub form_spans: Vec<light_cljs.tokenizer.Span>
     pub start_exprs: u64
+    pub top_end: u64 = 0
+    pub body_start: u64 = 0
     pub start_globals: u64
     pub has_macros: bool
     pub has_global_patch: bool
@@ -35,10 +40,9 @@ priv struct PrefetchedHit {
     artifact: light_cljs.namespace_artifact.NamespaceArtifact
 }
 
-priv struct PendingPublish {
+pub struct PendingPublish {
     ns_name: str
     key_digest: light_cljs.sha256.Digest
-    names: light_cljs.generated_names.GeneratedNames
     artifact: light_cljs.namespace_artifact.NamespaceArtifact
     fields: light_cljs.artifact_codec.ManifestFields
     artifact_slot: u64
@@ -261,7 +265,10 @@ pub fn blood_compiler_id(build_id_opt: Option<light_cljs.sha256.Digest>) -> ligh
         script_engine: .None
         engine: .Bbp { form_graphs: false }
     }
-    light_cljs.cache_key.compiler_identity(spec)
+    let fp = light_cljs.sha256.Fingerprint.new("blood cache format")
+    fp.number(FORMAT_VERSION)
+    fp.digest(light_cljs.cache_key.compiler_identity(spec))
+    fp.finish()
 }
 
 priv fn bypass_label(b: light_cljs.cache_policy.Bypass) -> str {
@@ -827,7 +834,6 @@ priv fn fingerprint_bundle_forms(
     mut fp: light_cljs.sha256.Fingerprint
     prog: light_cljs.ir.Program
     src: DeclarationSource
-    end: u64
 ) {
     let forms = src.form_spans.view_of()
     let defs: Map<u64, u64> = Map.new()
@@ -836,14 +842,14 @@ priv fn fingerprint_bundle_forms(
     let headers: Vec<u64> = []
     for i in 0..forms.len() {
         let sp = forms[i]
-        if sp.start >= end { break }
         let text: view str = src.text[sp.start..sp.end]
         if !text.starts_with("(defn ") && !text.starts_with("(defn- ") {
             let _ = keep.insert(i)
         }
         headers.push(0)
     }
-    for ei in src.start_exprs..prog.exprs.len() {
+    for pos in src.start_exprs..(prog.exprs.len() - (src.body_start - src.top_end)) {
+        let ei = if pos >= src.top_end { pos + (src.body_start - src.top_end) } else { pos }
         let ex = prog.exprs[ei]
         if ex.source_index != src.source_index || ex.compile_half { continue }
         match ex.kind {
@@ -889,12 +895,30 @@ priv fn fingerprint_bundle_forms(
     }
     fp.present()
     fp.count(headers.len())
+    let retained = std.bytes.Bytes.new()
     for i in 0..headers.len() {
         let sp = forms[i]
+        // Other forms are already retained in full by the interface.
+        let text: view str = src.text[sp.start..sp.end]
+        if !text.starts_with("(defn ") && !text.starts_with("(defn- ") { continue }
         let stop = if keep.contains(i) { sp.end } else { headers[i] }
-        fp.flag(keep.contains(i))
-        fp.text(src.text[sp.start..stop])
+        retained.push_byte(if keep.contains(i) { 1 } else { 0 })
+        append_form(mut retained, src.text[sp.start..stop])
     }
+    fp.digest(light_cljs.cache_key.fast_digest(retained.view_of()))
+}
+
+// Retain token boundaries while ignoring comments. The parser has already
+// excluded ordinary defn bodies and supplied every arity's argument vector.
+priv fn append_form(mut data: std.bytes.Bytes, text: str) {
+    let tok = light_cljs.tokenizer.Tokenizer.new()
+    while tok.next(text) is .Some(t) {
+        if t.kind != .Comment {
+            data.push_u64_le(t.span.end - t.span.start)
+            data.push_str(text[t.span.start..t.span.end])
+        }
+    }
+    data.push_u64_le(0)
 }
 
 pub fn CompileCache.declaration_view(
@@ -945,62 +969,61 @@ pub fn CompileCache.declaration_view(
             }
         }
     }
-    let iface_dig = iface.finish()
-    let has_bundle = false
-    let last_bundle_end: u64 = 0
-    for ei in src.start_exprs..prog.exprs.len() {
-        if prog.exprs[ei].source_index != src.source_index { continue }
-        if expr_is_bundle_decl(prog, ei) {
-            has_bundle = true
-            let ex = prog.exprs[ei]
-            if !ex.compile_half && ex.span.end > last_bundle_end {
-                last_bundle_end = ex.span.end
-            }
+    // The actual, settled bindings include macro-generated declarations,
+    // aliases and shadowing. Source signatures also retain metadata, const
+    // values, records, protocols and multimethod forms. Unknown producers
+    // and global patches must remain conservative.
+    let data = std.bytes.Bytes.new()
+    for gi in src.start_globals..prog.globals.len() {
+        let g = prog.globals[gi]
+        if g.ns != src.ns_name || g.source_index != src.source_index { continue }
+        data.push_u64_le(g.name.len())
+        data.push_str(g.name)
+        for b in [g.declared, g.unbound, g.constant, g.define, g.type_descriptor, g.boolean_tag, g.metadata.is_some()] {
+            data.push_byte(if b { 1 } else { 0 })
         }
     }
-    if !src.has_macros && !has_bundle {
+    data.push_u64_le(0)
+    if src.has_macros || src.has_global_patch || src.compile_half_text.is_some() || src.signatures.is_empty() {
+        data.push_str(src.text)
+    } else {
+        for sp in src.signatures {
+            append_form(mut data, src.text[sp.start..sp.end])
+        }
+    }
+    iface.digest(light_cljs.cache_key.fast_digest(data.view_of()))
+    let arities = std.bytes.Bytes.new()
+    let has_bundle = false
+    for pos in src.start_exprs..(prog.exprs.len() - (src.body_start - src.top_end)) {
+        let ei = if pos >= src.top_end { pos + (src.body_start - src.top_end) } else { pos }
+        if prog.exprs[ei].source_index != src.source_index { continue }
+        if prog.exprs[ei].kind is .Def { global, init, .. } {
+            if init.to_opt() is .Some(id) {
+                if prog.exprs[id.index].kind is .Fn(fid) {
+                    let name = prog.globals[global.index].name
+                    arities.push_u64_le(name.len())
+                    arities.push_str(name)
+                    let f = prog.fn_data(fid)
+                    arities.push_u64_le(f.methods.len())
+                    for m in f.methods {
+                        arities.push_u64_le(m.params.len())
+                        arities.push_byte(if m.rest.is_some() { 1 } else { 0 })
+                        arities.push_byte(if m.asynchronous { 1 } else { 0 })
+                    }
+                }
+            }
+        }
+        if expr_is_bundle_decl(prog, ei) {
+            has_bundle = true
+        }
+    }
+    iface.digest(light_cljs.cache_key.fast_digest(arities.view_of()))
+    let iface_dig = iface.finish()
+    if !src.has_macros && !has_bundle && !src.has_global_patch && src.compile_half_text.is_none() {
         return .Some(light_cljs.dependency_manifest.DeclarationView {
             iface: iface_dig
             prefix: .None
         })
-    }
-    let whole = src.text.len()
-    let end = whole
-    if !src.has_macros && !src.has_global_patch && last_bundle_end > 0 && !src.form_spans.is_empty() {
-        let found_end: Option<u64> = .None
-        for fi in 0..src.form_spans.len() {
-            let sp = src.form_spans[fi]
-            if sp.start < last_bundle_end && sp.end >= last_bundle_end {
-                found_end = .Some(sp.end)
-            }
-        }
-        if found_end is .Some(form_end) {
-            if form_end <= whole && src.text.is_char_boundary(form_end) {
-                let safe = for ei in src.start_exprs..prog.exprs.len() {
-                    let ex = prog.exprs[ei]
-                    if ex.source_index != src.source_index { continue }
-                    if !ex.compile_half && ex.span.start >= form_end {
-                        match ex.kind {
-                            .Def { global, .. } => {
-                                if global.index < src.start_globals {
-                                    break false
-                                }
-                                let g = prog.globals[global.index]
-                                if g.source_index != src.source_index || g.span.start < form_end {
-                                    break false
-                                }
-                            }
-                            _ => ()
-                        }
-                    }
-                } else {
-                    true
-                }
-                if safe {
-                    end = form_end
-                }
-            }
-        }
     }
     let pref = light_cljs.sha256.Fingerprint.new("light-cljs declaration forms")
     if src.has_macros || src.has_global_patch || src.compile_half_text.is_some() || src.form_spans.is_empty() {
@@ -1010,7 +1033,9 @@ pub fn CompileCache.declaration_view(
         pref.text(src.text)
     } else {
         pref.present()
-        fingerprint_bundle_forms(mut pref, prog, src, end)
+        // Resolve references across the whole file. A runtime caller after
+        // the last bundle is a known form, not an unknown (retained) root.
+        fingerprint_bundle_forms(mut pref, prog, src)
     }
     if src.compile_half_text is .Some(ct) {
         pref.present()
@@ -1676,10 +1701,15 @@ pub fn CompileCache.known_miss(c: CompileCache, name: str) -> bool {
     c.plan.misses.contains(name)
 }
 
-// A changed source or exact dependency rules out a particular key, even
-// before the replacement key is available. A missing object, a bypass or
-// a failed installation alone proves nothing about that key.
-priv fn MissPlan.propagate(mut plan: MissPlan, from: u64) {
+// Source mismatches invalidate only the edited generation. Runtime
+// interfaces and transitive macro implementations settle at append time.
+// Never compare their digests with speculative front-end misses.
+priv fn MissPlan.propagate(
+    mut plan: MissPlan
+    from: u64
+    prefix: light_cljs.manifest_prefix.ManifestPrefix
+    keys: light_cljs.cache_key.NamespaceKeys
+) {
     for i in from..plan.rows.len() {
         let row = plan.rows[i]
         let all = true
@@ -1688,9 +1718,11 @@ priv fn MissPlan.propagate(mut plan: MissPlan, from: u64) {
             let k = cand.key
             if plan.stale.contains(k.digest) { continue }
             let changed = for dep in k.dependencies {
-                if plan.stale.contains(dep.key) {
-                    reason = .Dependency(dep.ns_name.clone())
-                    break true
+                if prefix.id(dep.ns_name) is .Some(id) {
+                    if keys.dependency(id.index.to_u64(), dep.kinds) != dep.key {
+                        reason = .Dependency(dep.ns_name.clone())
+                        break true
+                    }
                 }
             } else { false }
             if !changed && plan.chain_changed && cand.uses_chain {
@@ -1773,7 +1805,7 @@ priv fn CompileCache.plan_suffix(
         c.keys.pop()
         c.prefix.pop()
     }
-    plan.propagate(0)
+    plan.propagate(0, c.prefix, c.keys)
     c.plan = move plan
 }
 
@@ -1784,21 +1816,10 @@ pub fn CompileCache.refresh_misses(mut c: CompileCache, mut skip: Set<str>, bloc
     let i = last - c.plan.start
     if i >= c.plan.rows.len() { return }
     let row = c.plan.rows[i]
-    let changed = false
-    if !c.plan.chain_changed && row.chain_after != c.keys.declaration_chain() {
-        c.plan.chain_changed = true
-        changed = true
-    }
-    for cand in row.candidates {
-        if cand.key.digest != c.keys.keys[last].digest && c.plan.stale.insert(cand.key.digest) {
-            changed = true
-        }
-    }
-    if changed {
-        c.plan.propagate(i + 1)
-        for name in c.plan.misses.keys_view() {
-            if !blocked.contains(name) { let _ = skip.remove(name) }
-        }
+    if row.chain_after != c.keys.declaration_chain() { c.plan.chain_changed = true }
+    c.plan.propagate(i + 1, c.prefix, c.keys)
+    for name in c.plan.misses.keys_view() {
+        if !blocked.contains(name) { let _ = skip.remove(name) }
     }
 }
 
@@ -2710,82 +2731,118 @@ pub fn CompileCache.publish_namespace_with_view(
     c.counts.write_time_ns += std.sys.Clock.now() - t0
 }
 
-pub fn CompileCache.flush_publishes(mut c: CompileCache) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    if c.pending_publishes.is_empty() { return }
-    let t0 = std.sys.Clock.now()
-    let batch = std.mem.take(mut c.pending_publishes)
-    let dirs_ok = try {
+pub struct WrittenObject {
+    slot: u64
+    name: str
+    entry: Result<light_cljs.artifact_store.Entry, light_cljs.artifact_codec.EncodeError>
+}
+
+priv fn encode_object(
+    store: light_cljs.artifact_store.Store
+    item: PendingPublish
+    published: u64
+) -> WrittenObject needs { std.sys.Fs } {
+    let entry = try {
+        item.artifact.validate() catch {
+            light_cljs.namespace_artifact.ArtifactError { msg } => fail light_cljs.artifact_codec.EncodeError { msg }
+        }
+        let bytes = light_cljs.artifact_codec.encode(item.artifact, item.fields)?
+        let artifact = store.write_raw_object_unlocked(bytes.view_of()) catch {
+            std.sys.IoError { .. } => fail light_cljs.artifact_codec.EncodeError { msg: "the cache cannot be written" }
+        }
+        light_cljs.artifact_store.Entry {
+            key: item.key_digest
+            artifact
+            bytes: bytes.len()
+            published
+            names: clone_gen_names(item.artifact.names)
+        }
+    }
+    WrittenObject { slot: item.artifact_slot, name: item.ns_name.clone(), entry: move entry }
+}
+
+// Objects are immutable. Encode and drop each captured IR while the next
+// namespace is being analyzed. Only publish the indexes after joining.
+pub fn publish_worker(
+    dir: str
+    work: std.sync.Channel<PendingPublish>
+    results: std.sync.Sink<WrittenObject>
+) needs { std.sys.Fs, std.sys.Clock } {
+    let store = light_cljs.artifact_store.Store.open(dir)
+    loop {
+        let item = work.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let _ = results.send(encode_object(store, item, std.sys.Clock.now() / 1000000000))
+    }
+}
+
+pub fn CompileCache.prepare_publish(c: CompileCache) -> bool needs { std.sys.Fs } {
+    try {
         std.sys.Fs.make_dir_all(c.store.objects_dir())?
         std.sys.Fs.make_dir_all(c.store.indexes_dir())?
         true
     } catch {
         std.sys.IoError { .. } => false
     }
-    if !dirs_ok {
-        for i in 0..batch.len() {
-            c.counts.unpublished.push((batch[i].ns_name.clone(), "the cache cannot be written"))
-        }
-        c.counts.write_time_ns += std.sys.Clock.now() - t0
-        return
-    }
-    let store_dir = c.store.dir.clone()
-    let written = std.tasks.for_n_bounded(batch.len(), c.slots.count) { i =>
-        let r: Result<(light_cljs.sha256.Digest, u64), str> = match try light_cljs.artifact_codec.encode(batch[i].artifact, batch[i].fields) {
-            .Ok(bs) => {
-                let st = light_cljs.artifact_store.Store.open(store_dir)
-                match try st.write_raw_object_unlocked(bs.view_of()) {
-                    .Ok(dig) => .Ok((dig, bs.len()))
-                    .Err(_) => .Err("the cache cannot be written")
-                }
+}
+
+pub fn CompileCache.dispatch_publish(mut c: CompileCache, work: std.sync.Sink<PendingPublish>) {
+    while !c.pending_publishes.is_empty() {
+        let item = c.pending_publishes.pop() catch { NotFound { .. } => break }
+        match work.send(move item) {
+            .Ok(_) => ()
+            .Err(.Full(back)) | .Err(.Closed(back)) => {
+                c.pending_publishes.push(move back)
+                break
             }
-            .Err(err) => .Err(err.msg.clone())
         }
-        move r
     }
-    let pub_ts = std.sys.Clock.now() / 1000000000
+}
+
+pub fn CompileCache.commit_objects(mut c: CompileCache, move written: Vec<WrittenObject>) needs { std.sys.Fs, std.tasks.Tasks } {
+    written.sort_by({ a, b =>
+        if a.slot < b.slot { .Less } else if a.slot > b.slot { .Greater } else { .Equal }
+    })
     let idx_items: Vec<(str, light_cljs.artifact_store.Entry)> = []
     let ok_slots: Vec<u64> = []
-    for i in 0..batch.len() {
-        let nm = batch[i].ns_name
-        match written[i] {
-            .Ok((dig, nbytes)) => {
-                let entry = light_cljs.artifact_store.Entry {
-                    key: batch[i].key_digest
-                    artifact: dig
-                    bytes: nbytes
-                    published: pub_ts
-                    names: clone_gen_names(batch[i].names)
-                }
-                idx_items.push((nm.clone(), move entry))
-                ok_slots.push(i)
+    for obj in mut written {
+        match std.mem.replace(mut obj.entry, .Err(light_cljs.artifact_codec.EncodeError { msg: "" })) {
+            .Ok(entry) => {
+                idx_items.push((std.mem.take(mut obj.name), move entry))
+                ok_slots.push(obj.slot)
             }
-            .Err(msg) => {
-                c.counts.unpublished.push((nm.clone(), msg.clone()))
-            }
+            .Err(err) => c.counts.unpublished.push((std.mem.take(mut obj.name), move err.msg))
         }
     }
-    if !idx_items.is_empty() {
-        let idx_ok = try {
-            c.store.publish_index_batch(idx_items.view_of(), c.slots)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        if idx_ok {
-            for k in 0..ok_slots.len() {
-                let bi = ok_slots[k]
-                let entry = idx_items[k].1
-                c.counts.published += 1
-                c.counts.bytes_written += entry.bytes
-                c.in_use.push(entry.artifact)
-                c.artifacts[batch[bi].artifact_slot] = .Some(entry.artifact)
-                c.published_names.push(batch[bi].ns_name.clone())
-            }
+    if idx_items.is_empty() { return }
+    let ok = (try c.store.publish_index_batch(idx_items.view_of(), c.slots)).is_ok()
+    for k in 0..idx_items.len() {
+        let entry = idx_items[k].1
+        let name = idx_items[k].0.clone()
+        if ok {
+            c.counts.published += 1
+            c.counts.bytes_written += entry.bytes
+            c.in_use.push(entry.artifact)
+            c.artifacts[ok_slots[k]] = .Some(entry.artifact)
+            c.published_names.push(move name)
         } else {
-            for k in 0..ok_slots.len() {
-                let bi = ok_slots[k]
-                c.counts.unpublished.push((batch[bi].ns_name.clone(), "the cache cannot be written"))
-            }
+            c.counts.unpublished.push((move name, "the cache cannot be written"))
+        }
+    }
+}
+
+pub fn CompileCache.flush_publishes(mut c: CompileCache) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if c.pending_publishes.is_empty() { return }
+    let t0 = std.sys.Clock.now()
+    let batch = std.mem.take(mut c.pending_publishes)
+    if c.prepare_publish() {
+        let store = light_cljs.artifact_store.Store.open(c.store.dir)
+        let written = std.tasks.for_n_bounded(batch.len(), c.slots.count) { i =>
+            encode_object(store, batch[i], t0 / 1000000000)
+        }
+        c.commit_objects(move written)
+    } else {
+        for item in batch {
+            c.counts.unpublished.push((item.ns_name.clone(), "the cache cannot be written"))
         }
     }
     c.counts.write_time_ns += std.sys.Clock.now() - t0
@@ -2896,14 +2953,13 @@ pub fn CompileCache.publish_namespace_deferred_with_view(
             return
         }
     }
-    let fields = to_codec_fields(c.prefix, id, clone_key(key))
-    let names_c = clone_gen_names(art.names)
+    let key_digest = key.digest
+    let fields = to_codec_fields(c.prefix, id, move key)
     let slot = c.artifacts.len()
     c.artifacts.push(.None)
     c.pending_publishes.push(PendingPublish {
         ns_name: move name
-        key_digest: key.digest
-        names: move names_c
+        key_digest
         artifact: move art
         fields: move fields
         artifact_slot: slot
@@ -2922,6 +2978,7 @@ pub struct OutputCache {
     store: light_cljs.artifact_store.Store
     environment: light_cljs.cache_key.KeyEnvironment
     program: Option<light_cljs.sha256.Digest>
+    unit_keys: Map<str, light_cljs.sha256.Digest>
     prefix_digest: Option<light_cljs.sha256.Digest>
     prefix_leaf_ns: str
     retention: light_cljs.artifact_store.Retention
@@ -2980,6 +3037,7 @@ pub fn OutputCache.counts(oc: OutputCache) -> light_cljs.compile_stats.OutputCou
 priv fn CompileCache.build_output_cache(c: CompileCache) -> OutputCache {
     let prefix_digest: Option<light_cljs.sha256.Digest> = .None
     let prefix_leaf_ns = ""
+    let unit_keys: Map<str, light_cljs.sha256.Digest> = Map.new()
     let program: Option<light_cljs.sha256.Digest> = if c.artifacts.len() == c.prefix.len() && c.keys.keys.len() == c.prefix.len() {
         let fp = light_cljs.sha256.Fingerprint.new("light-cljs program")
         fp.text(c.entry)
@@ -2988,6 +3046,7 @@ priv fn CompileCache.build_output_cache(c: CompileCache) -> OutputCache {
             match c.artifacts[at] {
                 .Some(art) => {
                     let id = light_cljs.dependency_manifest.NamespaceId { index: at.to_u32() }
+                    unit_keys.insert(c.prefix.record_view(id).name.clone(), art)
                     fp.text(c.prefix.record_view(id).name)
                     fp.digest(c.keys.keys[at].digest)
                     fp.digest(art)
@@ -3036,6 +3095,7 @@ priv fn CompileCache.build_output_cache(c: CompileCache) -> OutputCache {
             config: c.environment.config
         }
         program
+        unit_keys: move unit_keys
         prefix_digest
         prefix_leaf_ns
         retention: light_cljs.artifact_store.Retention {

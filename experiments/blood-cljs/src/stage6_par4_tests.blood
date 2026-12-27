@@ -191,7 +191,7 @@ test "parallel compile_cache handles macros and corrupt object recovery" {
 priv fn bundle_project(note: str, body: u64, helper: u64) -> Vec<(str, str)> {
     [
         ("par4/front.cljs", "(ns par4.front)\n(defn first-fn [x] x)\n"),
-        ("par4/decl.cljs", "(ns par4.decl)\n$note\n(defn unrelated [x] (+ x $body))\n(defn helper [x] (+ x $helper))\n(defn indirect [x] (helper x))\n(defprotocol Val (value [this]))\n(defrecord Box [x] Val (value [_] (indirect x)))\n"),
+        ("par4/decl.cljs", "(ns par4.decl)\n$note\n(defn unrelated [x] (+ x $body))\n(defn helper [x] (+ x $helper))\n(defn indirect [x] (helper x))\n(defprotocol Val (value [this]))\n(defrecord Box [x] Val (value [_] (indirect x)))\n(defn later [x] (unrelated x))\n"),
         ("par4/mac.cljs", "(ns par4.mac)\n(defmacro twice [x] `(+ ~x ~x))\n"),
         ("par4/other.cljs", "(ns par4.other (:require [par4.mac :refer [twice]]))\n(defn use-it [x] (twice x))\n"),
         ("par4/main.cljs", "(ns par4.main (:require [par4.front] [par4.decl :as d] [par4.other :as o]))\n(o/use-it (d/value (d/->Box 3)))\n")
@@ -210,7 +210,7 @@ test "bundle view excludes unrelated bodies but retains transitive method helper
                 let (_, warm) = compile_cached(files.view_of(), dir, 4, [])
                 let edit = bundle_project(";; before the protocol", 3, 2)
                 let (_, mixed) = compile_cached(edit.view_of(), dir, 4, [])
-                assert mixed.hits == 3 && mixed.published == 2
+                assert mixed.hits == 4 && mixed.published == 1
                 assert mixed.bytes_read <= warm.bytes_read
                 let change = bundle_project("", 3, 5)
                 let (js, changed) = compile_cached(change.view_of(), dir, 4, [])
@@ -220,9 +220,83 @@ test "bundle view excludes unrelated bodies but retains transitive method helper
                 // candidate misses on revert but the original must hit.
                 files[0].1.push(";; force a miss ahead of the revert\n")
                 let (again, reverted) = compile_cached(files.view_of(), dir, 4, [])
-                assert again == orig && reverted.hits == 3 && reverted.published == 2
+                assert again == orig && reverted.hits == 4 && reverted.published == 1
                 tmp.close_quiet()
             }
+        }
+    }
+}
+
+test "runtime dependencies use settled signatures across serial and parallel installs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("par4-interface-")?
+        let files: Vec<(str, str)> = [
+            ("par4/base.cljs", "(ns par4.base)\n(defn calc [x] (+ x 1))\n"),
+            ("par4/main.cljs", "(ns par4.main (:require [par4.base :as b]))\n(b/calc 4)\n")
+        ]
+        let (orig, cold) = compile_cached(files.view_of(), tmp.path(), 4, [])
+        assert cold.published == 2
+        files[0].1 = "(ns par4.base)\n;; moved\n(defn calc [x] (+ x 2))\n"
+        let (edited, body) = compile_cached(files.view_of(), tmp.path(), 1, [])
+        assert body.hits == 1 && body.published == 1
+        assert edited != orig
+        for decl in [
+            "(defn calc ([x] x) ([x y] (+ x y)))",
+            "(defn calc [x & more] x)",
+            "(defn ^:boolean calc [x] true)",
+            "(def ^:const k 1) (defn calc [x] (+ x k))",
+            "(def ^:const k 2) (defn calc [x] (+ x k))",
+            "(def ^:dynamic k 2) (defn calc [x] (+ x k))",
+            "(defrecord Box [x]) (defn calc [x] x)",
+            "(defrecord Box [y]) (defn calc [x] x)",
+            "(defprotocol P (f [x])) (defn calc [x] x)",
+            "(defprotocol P (f [x y])) (defn calc [x] x)"
+        ] {
+            files[0].1 = "(ns par4.base)\n$decl\n"
+            let (_, changed) = compile_cached(files.view_of(), tmp.path(), 4, [])
+            assert changed.hits == 0 && changed.published == 2
+            let (_, warm) = compile_cached(files.view_of(), tmp.path(), 1, [])
+            assert warm.hits == 2
+        }
+        tmp.close()?
+    }
+}
+
+test "dev manifest skips intact units and repairs a missing map" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("par4-dev-")?
+        let out = std.path.join(tmp.path(), "out")
+        let cache = std.path.join(tmp.path(), "cache")
+        defer { let _ = try tmp.close() }
+        std.sys.Fs.make_dir_all(out)?
+        let main = std.path.join(out, "par4.main.js")
+        let map_file = std.path.join(out, "par4.base.js.map")
+        let stamp: i64 = 0
+        let files: Vec<(str, str)> = [
+            ("par4/base.cljs", "(ns par4.base)\n(defn inc-k [x] (+ x 1))\n"),
+            ("par4/main.cljs", "(ns par4.main (:require [par4.base :as b]))\n(b/inc-k 3)\n")
+        ]
+        for step in 0..4 {
+            if step == 2 { std.sys.Fs.remove(map_file)? }
+            if step == 3 { files[0].1.push(";; edited\n") }
+            let prov = light_cljs.source_provider.MemorySourceProvider.new(files.view_of())
+            let cfg = light_cljs.compiler.CompileConfig.default_cfg()
+            cfg.slots = light_cljs.scheduler.Slots { count: 4 }
+            let .Ok(res) = try light_cljs.compiler.analyze_entry_with_backend_cached_config(
+                "par4.main", .None, .Memory(move prov), cfg,
+                light_cljs.compile_cache.CacheOptions.for_dir(cache), light_cljs.build_config.BuildConfiguration.new()
+            ) else { assert false; return }
+            let result = try light_cljs.dev_build.write_cached_dev_build(
+                mut res.compiled.program, [], "app", out, cfg.slots, .Host,
+                light_cljs.sha256.digest_str("app"), mut res.output_cache
+            )
+            assert result.is_ok()
+            assert std.sys.Fs.exists(map_file)?
+            let current = std.sys.Fs.stat(main)?.modified.ns
+            if step == 0 { stamp = current }
+            assert stamp == current
+            assert res.output_cache.counts().reused == (step != 0)
+            assert res.output_cache.counts().stored == (step != 1)
         }
     }
 }

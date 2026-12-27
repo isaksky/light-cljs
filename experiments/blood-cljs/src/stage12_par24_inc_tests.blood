@@ -374,7 +374,7 @@ priv fn run_batch_inc_case(base: str) -> Result<(), str> needs { std.sys.Fs, std
     let js_inc_nc = run_nc_dir(root)?
     let (inc, c_inc) = compile_cached_dir(root, cache_dir, "bi.main", 8, false)?
     let js_inc = emit_js_level(move inc.program, .Advanced)
-    if c_inc.hits != 7 || c_inc.misses.len() != 7 {
+    if c_inc.hits != 13 || c_inc.misses.len() != 1 {
         return .Err("unexpected inc counts: hits=${c_inc.hits} misses=${c_inc.misses.len()}")
     }
     if js_inc == js_nc {
