@@ -3,10 +3,10 @@ namespace light_cljs.core_tables
 
 priv fn has_core_fn_b42(name: str) -> bool {
     match name {
-        "*in*" | "*1" | "*2" | "*3" | "*e" | "*file*" => true
-        "*" | "*out*" | "*print-fn*" | "*unchecked-arrays*" | "*print-newline*" | "*print-readably*" => true
-        "*print-length*" | "*print-namespace-maps*" | "*print-level*" | "*command-line-args*" | "*print-err-fn*" | "*ns*" => true
-        "*assert*" | "*exec-tap-fn*" | "*print-meta*" | "*print-dup*" | "*flush-on-newline*" | "*print-fn-bodies*" => true
+        "*" | "*1" | "*2" | "*3" | "*assert*" | "*command-line-args*" => true
+        "*e" | "*exec-tap-fn*" | "*file*" | "*flush-on-newline*" | "*in*" | "*ns*" => true
+        "*out*" | "*print-dup*" | "*print-err-fn*" | "*print-fn*" | "*print-fn-bodies*" | "*print-length*" => true
+        "*print-level*" | "*print-meta*" | "*print-namespace-maps*" | "*print-newline*" | "*print-readably*" | "*unchecked-arrays*" => true
         _ => false
     }
 }
@@ -20,25 +20,25 @@ priv fn has_core_fn_b43(name: str) -> bool {
 
 priv fn has_core_fn_b45(name: str) -> bool {
     match name {
-        "-reset" | "-add-method" | "-remove-method" | "-prefer-method" | "-methods" | "-get-method" => true
-        "-prefers" | "-default-dispatch-val" | "-dispatch-fn" | "-as-transient" | "-persistent!" | "-conj!" => true
-        "-assoc!" | "-dissoc!" | "-disjoin!" | "-pop!" | "-assoc-n!" | "-" => true
-        "->Delay" | "->LazySeq" | "-realized?" | "-key" | "-val" | "-find" => true
-        "-sorted-seq" | "-sorted-seq-from" | "-entry-key" | "-comparator" | "-chunked-first" | "-chunked-rest" => true
-        "-invoke" | "->PersistentVector" | "->Subvec" | "->PersistentArrayMap" | "->PersistentHashMap" | "->PersistentHashSet" => true
-        "->Cycle" | "->Repeat" | "->Iterate" | "->List" | "->EmptyList" | "->Cons" => true
-        "->PersistentQueue" | "->Keyword" | "->Symbol" | "->Reduced" | "->MapEntry" | "-clone" => true
-        "-pr-writer" | "-write" | "-flush" | "-reduce" | "-kv-reduce" | "-assoc" => true
-        "-assoc-n" | "-dissoc" | "-conj" | "-empty" | "-disjoin" | "-peek" => true
-        "-pop" | "-rseq" | "-compare" | "-iterator" | "-hash" | "-equiv" => true
-        "-seq" | "-first" | "-rest" | "-next" | "-count" | "-nth" => true
-        "-lookup" | "-contains-key?" | "-meta" | "-with-meta" | "-notify-watches" | "-add-watch" => true
-        "-remove-watch" | "-deref" | "-reset!" | "-swap!" | "-vreset!" | "->Atom" => true
-        "->Volatile" | "-deref-with-timeout" | "->StringBufferWriter" | "->ChunkedCons" | "->ChunkBuffer" | "->ArrayChunk" => true
-        "-drop" | "-drop-first" | "-chunked-next" | "->ChunkedSeq" | "-name" | "-namespace" => true
-        "->Var" | "-js->clj" | "-key->js" | "-clj->js" | "->IndexedSeq" | "->UUID" => true
-        "->Range" | "->IntegerRange" | "->PersistentTreeMap" | "->PersistentTreeSet" | "->PersistentTreeMapSeq" | "->Eduction" => true
-        "->MultiFn" | "->SeqIter" | "->RangedIterator" | "->Namespace" | "->TaggedLiteral" => true
+        "-" | "->ArrayChunk" | "->Atom" | "->ChunkBuffer" | "->ChunkedCons" | "->ChunkedSeq" => true
+        "->Cons" | "->Cycle" | "->Delay" | "->Eduction" | "->EmptyList" | "->IndexedSeq" => true
+        "->IntegerRange" | "->Iterate" | "->Keyword" | "->LazySeq" | "->List" | "->MapEntry" => true
+        "->MultiFn" | "->Namespace" | "->PersistentArrayMap" | "->PersistentHashMap" | "->PersistentHashSet" | "->PersistentQueue" => true
+        "->PersistentTreeMap" | "->PersistentTreeMapSeq" | "->PersistentTreeSet" | "->PersistentVector" | "->Range" | "->RangedIterator" => true
+        "->Reduced" | "->Repeat" | "->SeqIter" | "->StringBufferWriter" | "->Subvec" | "->Symbol" => true
+        "->TaggedLiteral" | "->UUID" | "->Var" | "->Volatile" | "-add-method" | "-add-watch" => true
+        "-as-transient" | "-assoc" | "-assoc!" | "-assoc-n" | "-assoc-n!" | "-chunked-first" => true
+        "-chunked-next" | "-chunked-rest" | "-clj->js" | "-clone" | "-comparator" | "-compare" => true
+        "-conj" | "-conj!" | "-contains-key?" | "-count" | "-default-dispatch-val" | "-deref" => true
+        "-deref-with-timeout" | "-disjoin" | "-disjoin!" | "-dispatch-fn" | "-dissoc" | "-dissoc!" => true
+        "-drop" | "-drop-first" | "-empty" | "-entry-key" | "-equiv" | "-find" => true
+        "-first" | "-flush" | "-get-method" | "-hash" | "-invoke" | "-iterator" => true
+        "-js->clj" | "-key" | "-key->js" | "-kv-reduce" | "-lookup" | "-meta" => true
+        "-methods" | "-name" | "-namespace" | "-next" | "-notify-watches" | "-nth" => true
+        "-peek" | "-persistent!" | "-pop" | "-pop!" | "-pr-writer" | "-prefer-method" => true
+        "-prefers" | "-realized?" | "-reduce" | "-remove-method" | "-remove-watch" | "-reset" => true
+        "-reset!" | "-rest" | "-rseq" | "-seq" | "-sorted-seq" | "-sorted-seq-from" => true
+        "-swap!" | "-val" | "-vreset!" | "-with-meta" | "-write" => true
         _ => false
     }
 }
@@ -73,22 +73,22 @@ priv fn has_core_fn_b62(name: str) -> bool {
 
 priv fn has_core_fn_b65(name: str) -> bool {
     match name {
-        "Atom" | "ASeq" | "ArrayChunk" | "ArrayNodeSeq" | "ArrayList" | "ArrayNode" => true
-        "ArrayNodeIterator" => true
+        "ASeq" | "ArrayChunk" | "ArrayList" | "ArrayNode" | "ArrayNodeIterator" | "ArrayNodeSeq" => true
+        "Atom" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b66(name: str) -> bool {
     match name {
-        "BlackNode" | "BitmapIndexedNode" | "Box" => true
+        "BitmapIndexedNode" | "BlackNode" | "Box" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b67(name: str) -> bool {
     match name {
-        "Cycle" | "Cons" | "ChunkedCons" | "ChunkBuffer" | "ChunkedSeq" => true
+        "ChunkBuffer" | "ChunkedCons" | "ChunkedSeq" | "Cons" | "Cycle" => true
         _ => false
     }
 }
@@ -102,7 +102,7 @@ priv fn has_core_fn_b68(name: str) -> bool {
 
 priv fn has_core_fn_b69(name: str) -> bool {
     match name {
-        "EmptyList" | "Eduction" | "ExceptionInfo" => true
+        "Eduction" | "EmptyList" | "ExceptionInfo" => true
         _ => false
     }
 }
@@ -123,16 +123,16 @@ priv fn has_core_fn_b72(name: str) -> bool {
 
 priv fn has_core_fn_b73(name: str) -> bool {
     match name {
-        "IMultiFn" | "IEditableCollection" | "ITransientCollection" | "ITransientAssociative" | "ITransientMap" | "ITransientVector" => true
-        "ITransientSet" | "IPending" | "IMeta" | "IWithMeta" | "IMapEntry" | "IFind" => true
-        "ISorted" | "IChunkedSeq" | "Iterate" | "IndexedSeq" | "IRecord" | "ICloneable" => true
-        "IPrintWithWriter" | "IWriter" | "IList" | "IFn" | "ISeqable" | "ISeq" => true
-        "INext" | "ICounted" | "IIndexed" | "ILookup" | "ISequential" | "IAssociative" => true
-        "IReduce" | "IKVReduce" | "IVector" | "IMap" | "ICollection" | "IEmptyableCollection" => true
-        "ISet" | "IStack" | "IReversible" | "IComparable" | "IIterable" | "IHash" => true
-        "IEquiv" | "IDeref" | "IDerefWithTimeout" | "Inst" | "IUUID" | "IAtom" => true
-        "IReset" | "ISwap" | "IVolatile" | "IWatchable" | "IChunk" | "IChunkedNext" => true
-        "IDrop" | "INamed" | "IntegerRange" | "IEncodeClojure" | "IEncodeJS" | "INIT" => true
+        "IAssociative" | "IAtom" | "IChunk" | "IChunkedNext" | "IChunkedSeq" | "ICloneable" => true
+        "ICollection" | "IComparable" | "ICounted" | "IDeref" | "IDerefWithTimeout" | "IDrop" => true
+        "IEditableCollection" | "IEmptyableCollection" | "IEncodeClojure" | "IEncodeJS" | "IEquiv" | "IFind" => true
+        "IFn" | "IHash" | "IIndexed" | "IIterable" | "IKVReduce" | "IList" => true
+        "ILookup" | "IMap" | "IMapEntry" | "IMeta" | "IMultiFn" | "INIT" => true
+        "INamed" | "INext" | "IPending" | "IPrintWithWriter" | "IRecord" | "IReduce" => true
+        "IReset" | "IReversible" | "ISeq" | "ISeqable" | "ISequential" | "ISet" => true
+        "ISorted" | "IStack" | "ISwap" | "ITransientAssociative" | "ITransientCollection" | "ITransientMap" => true
+        "ITransientSet" | "ITransientVector" | "IUUID" | "IVector" | "IVolatile" | "IWatchable" => true
+        "IWithMeta" | "IWriter" | "IndexedSeq" | "Inst" | "IntegerRange" | "Iterate" => true
         _ => false
     }
 }
@@ -146,21 +146,21 @@ priv fn has_core_fn_b75(name: str) -> bool {
 
 priv fn has_core_fn_b76(name: str) -> bool {
     match name {
-        "List" | "LazySeq" => true
+        "LazySeq" | "List" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b77(name: str) -> bool {
     match name {
-        "MultiFn" | "MapEntry" => true
+        "MapEntry" | "MultiFn" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b78(name: str) -> bool {
     match name {
-        "NaN?" | "NodeSeq" | "NeverEquiv" | "Namespace" => true
+        "NaN?" | "Namespace" | "NeverEquiv" | "NodeSeq" => true
         _ => false
     }
 }
@@ -174,29 +174,29 @@ priv fn has_core_fn_b79(name: str) -> bool {
 
 priv fn has_core_fn_b80(name: str) -> bool {
     match name {
-        "PersistentVector" | "PersistentArrayMap" | "PersistentHashMap" | "PersistentTreeMap" | "PersistentTreeSet" | "PersistentTreeMapSeq" => true
-        "PersistentHashSet" | "PersistentQueue" | "PROTOCOL_SENTINEL" | "PersistentArrayMapSeq" => true
+        "PROTOCOL_SENTINEL" | "PersistentArrayMap" | "PersistentArrayMapSeq" | "PersistentHashMap" | "PersistentHashSet" | "PersistentQueue" => true
+        "PersistentTreeMap" | "PersistentTreeMapSeq" | "PersistentTreeSet" | "PersistentVector" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b82(name: str) -> bool {
     match name {
-        "Repeat" | "Reduced" | "RangedIterator" | "Range" | "RSeq" | "RedNode" => true
+        "RSeq" | "Range" | "RangedIterator" | "RedNode" | "Reduced" | "Repeat" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b83(name: str) -> bool {
     match name {
-        "Subvec" | "Symbol" | "SeqIter" | "StringBufferWriter" | "SetLite" | "START" => true
+        "START" | "SeqIter" | "SetLite" | "StringBufferWriter" | "Subvec" | "Symbol" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b84(name: str) -> bool {
     match name {
-        "TransientVector" | "TransientArrayMap" | "TransientHashMap" | "TransientHashSet" | "Throwable->map" | "TaggedLiteral" => true
+        "TaggedLiteral" | "Throwable->map" | "TransientArrayMap" | "TransientHashMap" | "TransientHashSet" | "TransientVector" => true
         _ => false
     }
 }
@@ -210,226 +210,226 @@ priv fn has_core_fn_b85(name: str) -> bool {
 
 priv fn has_core_fn_b86(name: str) -> bool {
     match name {
-        "Volatile" | "Var" | "VectorLite" | "VectorLiteIterator" | "VectorNode" => true
+        "Var" | "VectorLite" | "VectorLiteIterator" | "VectorNode" | "Volatile" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b97(name: str) -> bool {
     match name {
-        "ancestors" | "assoc!" | "assoc" | "assoc-in" | "abs" | "any?" => true
-        "array?" | "associative?" | "alter-meta!" | "atom" | "add-watch" | "apply" => true
-        "array-seq" | "apply-to" | "array" | "aget" | "aset" | "alength" => true
-        "aclone" | "array-chunk" | "array-list" | "all-ns" | "add-tap" | "array-map" => true
+        "abs" | "aclone" | "add-tap" | "add-watch" | "aget" | "alength" => true
+        "all-ns" | "alter-meta!" | "ancestors" | "any?" | "apply" | "apply-to" => true
+        "array" | "array-chunk" | "array-list" | "array-map" | "array-seq" | "array?" => true
+        "aset" | "assoc" | "assoc!" | "assoc-in" | "associative?" | "atom" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b98(name: str) -> bool {
     match name {
-        "bases" | "byte" | "bytes" | "booleans" | "bit-xor" | "bit-and" => true
-        "bit-or" | "bit-and-not" | "bit-not" | "bit-clear" | "bit-flip" | "bit-set" => true
-        "bit-test" | "bit-shift-left" | "bit-shift-right" | "bit-shift-right-zero-fill" | "bit-count" | "boolean" => true
-        "boolean?" | "bounded-count" | "butlast" => true
+        "bases" | "bit-and" | "bit-and-not" | "bit-clear" | "bit-count" | "bit-flip" => true
+        "bit-not" | "bit-or" | "bit-set" | "bit-shift-left" | "bit-shift-right" | "bit-shift-right-zero-fill" => true
+        "bit-test" | "bit-xor" | "boolean" | "boolean?" | "booleans" | "bounded-count" => true
+        "butlast" | "byte" | "bytes" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b99(name: str) -> bool {
     match name {
-        "compiler-edn-read-string" | "compiler-edn-read" | "compiler-reader-read-string" | "compiler-reader-read" | "compiler-reader-string-reader" | "compiler-reader-read-line" => true
-        "compiler-reader-input-provider" | "compiler-reader-parse-timestamp-fields" | "compiler-reader-parse-timestamp" | "compiler-reader-initial-tag-table" | "compiler-reader-register-tag-parser" | "compiler-reader-deregister-tag-parser" => true
-        "compiler-reader-register-default-tag-parser" | "compiler-reader-deregister-default-tag-parser" | "compiler-reader-current-input" | "compiler-reader-with-input" | "compiler-reader-close" | "conj" => true
-        "conj!" | "count" | "comparator" | "contains?" | "cloneable?" | "char" => true
-        "chars" | "char?" | "coll?" | "counted?" | "chunked-seq?" | "completing" => true
-        "clone" | "compare" | "cycle" | "compare-and-set!" | "concat" | "constantly" => true
-        "complement" | "comp" | "cons" | "checked-aget" | "checked-aset" | "checked-aget'" => true
-        "checked-aset'" | "chunk-first" | "chunk-rest" | "chunk-next" | "chunk-cons" | "chunk-buffer" => true
-        "chunk-append" | "chunk" | "cat" | "clj->js" | "create-ns" | "compiler-macro-var*" => true
+        "cat" | "char" | "char?" | "chars" | "checked-aget" | "checked-aget'" => true
+        "checked-aset" | "checked-aset'" | "chunk" | "chunk-append" | "chunk-buffer" | "chunk-cons" => true
+        "chunk-first" | "chunk-next" | "chunk-rest" | "chunked-seq?" | "clj->js" | "clone" => true
+        "cloneable?" | "coll?" | "comp" | "comparator" | "compare" | "compare-and-set!" => true
+        "compiler-edn-read" | "compiler-edn-read-string" | "compiler-macro-var*" | "compiler-reader-close" | "compiler-reader-current-input" | "compiler-reader-deregister-default-tag-parser" => true
+        "compiler-reader-deregister-tag-parser" | "compiler-reader-initial-tag-table" | "compiler-reader-input-provider" | "compiler-reader-parse-timestamp" | "compiler-reader-parse-timestamp-fields" | "compiler-reader-read" => true
+        "compiler-reader-read-line" | "compiler-reader-read-string" | "compiler-reader-register-default-tag-parser" | "compiler-reader-register-tag-parser" | "compiler-reader-string-reader" | "compiler-reader-with-input" => true
+        "complement" | "completing" | "concat" | "conj" | "conj!" | "cons" => true
+        "constantly" | "contains?" | "count" | "counted?" | "create-ns" | "cycle" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b100(name: str) -> bool {
     match name {
-        "derive" | "descendants" | "default-dispatch-val" | "dispatch-fn" | "dissoc" | "disj" => true
-        "dissoc!" | "disj!" | "distinct" | "distinct?" | "double-array" | "dec" => true
-        "double" | "doubles" | "double?" | "dedupe" | "deref" | "delay?" => true
-        "drop" | "drop-while" | "drop-last" | "dorun" | "doall" | "demunge" => true
+        "dec" | "dedupe" | "default-dispatch-val" | "delay?" | "demunge" | "deref" => true
+        "derive" | "descendants" | "disj" | "disj!" | "dispatch-fn" | "dissoc" => true
+        "dissoc!" | "distinct" | "distinct?" | "doall" | "dorun" | "double" => true
+        "double-array" | "double?" | "doubles" | "drop" | "drop-last" | "drop-while" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b101(name: str) -> bool {
     match name {
-        "every-pred" | "every?" | "even?" | "empty?" | "ensure-reduced" | "equiv-map" => true
-        "empty" | "eduction" | "es6-iterator-seq" | "es6-iterator" | "es6-entries-iterator" | "ex-info" => true
-        "ex-data" | "ex-message" | "ex-cause" | "eval" | "enable-console-print!" => true
+        "eduction" | "empty" | "empty?" | "enable-console-print!" | "ensure-reduced" | "equiv-map" => true
+        "es6-entries-iterator" | "es6-iterator" | "es6-iterator-seq" | "eval" | "even?" | "every-pred" => true
+        "every?" | "ex-cause" | "ex-data" | "ex-info" | "ex-message" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b102(name: str) -> bool {
     match name {
-        "first" | "frequencies" | "find" | "float" | "floats" | "float?" => true
-        "false?" | "fn?" | "force" | "fnil" | "ffirst" | "fnext" => true
-        "filter" | "filterv" | "flatten" | "find-ns" | "flush" => true
+        "false?" | "ffirst" | "filter" | "filterv" | "find" | "find-ns" => true
+        "first" | "flatten" | "float" | "float?" | "floats" | "flush" => true
+        "fn?" | "fnext" | "fnil" | "force" | "frequencies" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b103(name: str) -> bool {
     match name {
-        "get-global-hierarchy" | "get-method" | "get" | "get-in" | "group-by" | "get-validator" => true
-        "gensym" => true
+        "gensym" | "get" | "get-global-hierarchy" | "get-in" | "get-method" | "get-validator" => true
+        "group-by" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b104(name: str) -> bool {
     match name {
-        "hash-map" | "hash-set" | "halt-when" | "hash" | "hash-combine" | "hash-ordered-coll" => true
-        "hash-unordered-coll" | "hash-double" | "hash-string" => true
+        "halt-when" | "hash" | "hash-combine" | "hash-double" | "hash-map" | "hash-ordered-coll" => true
+        "hash-set" | "hash-string" | "hash-unordered-coll" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b105(name: str) -> bool {
     match name {
-        "isa?" | "int-array" | "inc" | "int" | "ints" | "integer?" => true
-        "int?" | "infinite?" | "identity" | "ident?" | "ifn?" | "ifind?" => true
-        "indexed?" | "iterable?" | "implements?" | "inst-ms*" | "identical?" | "inst?" => true
-        "inst-ms" | "iterate" | "into-array" | "interleave" | "interpose" | "into" => true
-        "int-rotate-left" | "imul" | "iter" | "iteration" | "instance?" => true
+        "ident?" | "identical?" | "identity" | "ifind?" | "ifn?" | "implements?" => true
+        "imul" | "inc" | "indexed?" | "infinite?" | "inst-ms" | "inst-ms*" => true
+        "inst?" | "instance?" | "int" | "int-array" | "int-rotate-left" | "int?" => true
+        "integer?" | "interleave" | "interpose" | "into" | "into-array" | "ints" => true
+        "isa?" | "iter" | "iterable?" | "iterate" | "iteration" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b106(name: str) -> bool {
     match name {
-        "js-symbol?" | "js-mod" | "juxt" | "js-obj" | "js-keys" | "js-delete" => true
-        "js-in" | "js-invoke" | "js->clj" | "js-iterable?" => true
+        "js->clj" | "js-delete" | "js-in" | "js-invoke" | "js-iterable?" | "js-keys" => true
+        "js-mod" | "js-obj" | "js-symbol?" | "juxt" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b107(name: str) -> bool {
     match name {
-        "keyword" | "keyword?" | "keyword-identical?" | "key" | "keys" | "keep" => true
-        "keep-indexed" | "key->js" => true
+        "keep" | "keep-indexed" | "key" | "key->js" | "keys" | "keyword" => true
+        "keyword-identical?" | "keyword?" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b108(name: str) -> bool {
     match name {
-        "list" | "long-array" | "long" | "longs" | "list?" | "list*" => true
-        "last" | "load-file" => true
+        "last" | "list" | "list*" | "list?" | "load-file" | "long" => true
+        "long-array" | "longs" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b109(name: str) -> bool {
     match name {
-        "make-hierarchy" | "methods" | "merge" | "merge-with" | "min-key" | "max-key" => true
-        "memoize" | "max" | "min" | "mod" | "map?" | "map-entry?" => true
-        "meta" | "mk-bound-fn" | "make-array" | "map" | "map-indexed" | "mapcat" => true
-        "mapv" | "mix-collection-hash" | "munge-str" | "munge" | "macroexpand" | "macroexpand-1" => true
+        "macroexpand" | "macroexpand-1" | "make-array" | "make-hierarchy" | "map" | "map-entry?" => true
+        "map-indexed" | "map?" | "mapcat" | "mapv" | "max" | "max-key" => true
+        "memoize" | "merge" | "merge-with" | "meta" | "methods" | "min" => true
+        "min-key" | "mix-collection-hash" | "mk-bound-fn" | "mod" | "munge" | "munge-str" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b110(name: str) -> bool {
     match name {
-        "next" | "name" | "namespace" | "nth" | "neg?" | "neg-int?" => true
-        "nat-int?" | "number?" | "nil?" | "not" | "not=" | "nthrest" => true
-        "nthnext" | "nfirst" | "nnext" | "not-every?" | "not-any?" | "not-empty" => true
-        "newline" | "ns-name" => true
+        "name" | "namespace" | "nat-int?" | "neg-int?" | "neg?" | "newline" => true
+        "next" | "nfirst" | "nil?" | "nnext" | "not" | "not-any?" => true
+        "not-empty" | "not-every?" | "not=" | "ns-name" | "nth" | "nthnext" => true
+        "nthrest" | "number?" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b111(name: str) -> bool {
     match name {
-        "object-array" | "odd?" | "object?" => true
+        "object-array" | "object?" | "odd?" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b112(name: str) -> bool {
     match name {
-        "parents" | "prefer-method" | "prefers" | "persistent!" | "pop!" | "parse-long" => true
-        "parse-double" | "parse-uuid" | "parse-boolean" | "pos?" | "pos-int?" | "peek" => true
-        "pop" | "pr-str" | "pr-str*" | "prim-seq" | "partial" | "partition" => true
-        "partition-all" | "partition-by" | "print" | "println-str" | "print-str" | "prn-str" => true
-        "pr" | "prn" | "println" | "partitionv-all" | "partitionv" | "pr-str-with-opts" => true
-        "prn-str-with-opts" | "pr-sequential-writer" | "pr-seq-writer" | "pr-writer" | "print-map" | "print-prefix-map" => true
-        "print-meta?" => true
+        "parents" | "parse-boolean" | "parse-double" | "parse-long" | "parse-uuid" | "partial" => true
+        "partition" | "partition-all" | "partition-by" | "partitionv" | "partitionv-all" | "peek" => true
+        "persistent!" | "pop" | "pop!" | "pos-int?" | "pos?" | "pr" => true
+        "pr-seq-writer" | "pr-sequential-writer" | "pr-str" | "pr-str*" | "pr-str-with-opts" | "pr-writer" => true
+        "prefer-method" | "prefers" | "prim-seq" | "print" | "print-map" | "print-meta?" => true
+        "print-prefix-map" | "print-str" | "println" | "println-str" | "prn" | "prn-str" => true
+        "prn-str-with-opts" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b113(name: str) -> bool {
     match name {
-        "quot" | "qualified-ident?" | "qualified-keyword?" | "qualified-symbol?" => true
+        "qualified-ident?" | "qualified-keyword?" | "qualified-symbol?" | "quot" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b114(name: str) -> bool {
     match name {
-        "remove-all-methods" | "remove-method" | "read-string" | "read" | "read-line" | "rest" => true
-        "req!" | "reductions" | "replace" | "rand" | "rand-int" | "rand-nth" => true
-        "reduce" | "rem" | "reduceable?" | "reversible?" | "record?" | "random-sample" => true
-        "reduced" | "reduced?" | "realized?" | "rsubseq" | "reset-meta!" | "reduce-kv" => true
-        "rseq" | "repeat" | "reset!" | "reset-vals!" | "remove-watch" | "re-pattern" => true
-        "re-find" | "re-seq" | "re-matches" | "regexp?" | "range" | "reverse" => true
-        "run!" | "repeatedly" | "replicate" | "remove" | "random-uuid" | "ranged-iterator" => true
-        "remove-tap" => true
+        "rand" | "rand-int" | "rand-nth" | "random-sample" | "random-uuid" | "range" => true
+        "ranged-iterator" | "re-find" | "re-matches" | "re-pattern" | "re-seq" | "read" => true
+        "read-line" | "read-string" | "realized?" | "record?" | "reduce" | "reduce-kv" => true
+        "reduceable?" | "reduced" | "reduced?" | "reductions" | "regexp?" | "rem" => true
+        "remove" | "remove-all-methods" | "remove-method" | "remove-tap" | "remove-watch" | "repeat" => true
+        "repeatedly" | "replace" | "replicate" | "req!" | "reset!" | "reset-meta!" => true
+        "reset-vals!" | "rest" | "reverse" | "reversible?" | "rseq" | "rsubseq" => true
+        "run!" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b115(name: str) -> bool {
     match name {
-        "supers" | "symbol" | "seq" | "seq-to-map-for-destructuring" | "subs" | "select-keys" => true
-        "some-vals" | "sort" | "sort-by" | "some-fn" | "special-symbol?" | "set" => true
-        "short" | "shorts" | "some?" | "string?" | "symbol?" | "simple-ident?" => true
-        "simple-keyword?" | "simple-symbol?" | "symbol-identical?" | "seq?" | "seqable?" | "sequential?" => true
-        "set?" | "sorted?" | "sorted-map" | "sorted-map-by" | "sorted-set" | "sorted-set-by" => true
-        "subseq" | "satisfies?" | "subvec" | "swap!" | "swap-vals!" | "set-validator!" => true
-        "str" | "str_" | "sequence" | "second" | "some" | "split-at" => true
-        "split-with" | "shuffle" | "splitv-at" | "seq-iter" | "system-time" | "set-print-fn!" => true
-        "set-print-err-fn!" | "string-print" => true
+        "satisfies?" | "second" | "select-keys" | "seq" | "seq-iter" | "seq-to-map-for-destructuring" => true
+        "seq?" | "seqable?" | "sequence" | "sequential?" | "set" | "set-print-err-fn!" => true
+        "set-print-fn!" | "set-validator!" | "set?" | "short" | "shorts" | "shuffle" => true
+        "simple-ident?" | "simple-keyword?" | "simple-symbol?" | "some" | "some-fn" | "some-vals" => true
+        "some?" | "sort" | "sort-by" | "sorted-map" | "sorted-map-by" | "sorted-set" => true
+        "sorted-set-by" | "sorted?" | "special-symbol?" | "split-at" | "split-with" | "splitv-at" => true
+        "str" | "str_" | "string-print" | "string?" | "subs" | "subseq" => true
+        "subvec" | "supers" | "swap!" | "swap-vals!" | "symbol" | "symbol-identical?" => true
+        "symbol?" | "system-time" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b116(name: str) -> bool {
     match name {
-        "transient" | "to-array-2d" | "trampoline" | "true?" | "transduce" | "type" => true
-        "take" | "to-array" | "take-while" | "take-last" | "take-nth" | "test" => true
-        "tree-seq" | "tagged-literal?" | "tagged-literal" | "the-ns" | "tap>" => true
+        "tagged-literal" | "tagged-literal?" | "take" | "take-last" | "take-nth" | "take-while" => true
+        "tap>" | "test" | "the-ns" | "to-array" | "to-array-2d" | "trampoline" => true
+        "transduce" | "transient" | "tree-seq" | "true?" | "type" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b117(name: str) -> bool {
     match name {
-        "underive" | "update-in" | "update-vals" | "update-keys" | "unchecked-int" | "unchecked-long" => true
-        "unchecked-byte" | "unchecked-char" | "unchecked-short" | "unchecked-float" | "unchecked-double" | "unchecked-add" => true
-        "unchecked-add-int" | "unchecked-subtract" | "unchecked-subtract-int" | "unchecked-multiply" | "unchecked-multiply-int" | "unchecked-divide-int" => true
-        "unchecked-inc" | "unchecked-inc-int" | "unchecked-dec" | "unchecked-dec-int" | "unchecked-negate" | "unchecked-negate-int" => true
-        "unchecked-remainder-int" | "unsigned-bit-shift-right" | "undefined?" | "unreduced" | "update" | "uuid?" => true
-        "uuid" | "unchecked-get" | "unchecked-set" | "uri?" => true
+        "unchecked-add" | "unchecked-add-int" | "unchecked-byte" | "unchecked-char" | "unchecked-dec" | "unchecked-dec-int" => true
+        "unchecked-divide-int" | "unchecked-double" | "unchecked-float" | "unchecked-get" | "unchecked-inc" | "unchecked-inc-int" => true
+        "unchecked-int" | "unchecked-long" | "unchecked-multiply" | "unchecked-multiply-int" | "unchecked-negate" | "unchecked-negate-int" => true
+        "unchecked-remainder-int" | "unchecked-set" | "unchecked-short" | "unchecked-subtract" | "unchecked-subtract-int" | "undefined?" => true
+        "underive" | "unreduced" | "unsigned-bit-shift-right" | "update" | "update-in" | "update-keys" => true
+        "update-vals" | "uri?" | "uuid" | "uuid?" => true
         _ => false
     }
 }
 
 priv fn has_core_fn_b118(name: str) -> bool {
     match name {
-        "vector" | "vector?" | "vary-meta" | "val" | "vals" | "volatile!" => true
-        "volatile?" | "vreset!" | "vec" | "var?" => true
+        "val" | "vals" | "var?" | "vary-meta" | "vec" | "vector" => true
+        "vector?" | "volatile!" | "volatile?" | "vreset!" => true
         _ => false
     }
 }
@@ -443,7 +443,7 @@ priv fn has_core_fn_b119(name: str) -> bool {
 
 priv fn has_core_fn_b122(name: str) -> bool {
     match name {
-        "zipmap" | "zero?" => true
+        "zero?" | "zipmap" => true
         _ => false
     }
 }

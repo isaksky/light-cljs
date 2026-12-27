@@ -20,87 +20,55 @@
 (defn bucket-key [^String s]
   (if (empty? s) 0 (bit-and (int (.charAt s 0)) 0xff)))
 
-(def analyzer-lines (str/split-lines (slurp "src/analyzer.rs")))
+(defn parse-core-fn-id-tsv [path]
+  (->> (str/split-lines (slurp path))
+       (remove #(or (str/blank? %) (str/starts-with? % ";;")))
+       (mapv (fn [line]
+               (let [cols (str/split line #"\t" -1)]
+                 (when (not= (count cols) 4)
+                   (throw (ex-info (str "Expected 4 columns in " path ": " line) {:line line})))
+                 (let [[variant resolve-col runtime-name direct-arity] cols
+                       resolve-names (vec (remove str/blank? (str/split resolve-col #" ")))]
+                   (when (empty? resolve-names)
+                     (throw (ex-info (str "Missing resolve names for variant " variant) {:variant variant})))
+                   {:variant variant
+                    :resolve-names resolve-names
+                    :runtime-name runtime-name
+                    :direct-arity (when (not= direct-arity "-") direct-arity)}))))))
 
-;; 1. Parse enum CoreFnId variants (lines 33..765)
-(def variants
-  (let [start (first (keep-indexed #(when (str/starts-with? %2 "pub enum CoreFnId {") %1) analyzer-lines))]
-    (loop [i (inc start) acc []]
-      (let [line (str/trim (nth analyzer-lines i))]
-        (if (= line "}")
-          acc
-          (if-let [m (re-matches #"([A-Z][A-Za-z0-9_]*)," line)]
-            (recur (inc i) (conj acc (second m)))
-            (recur (inc i) acc)))))))
-
-;; 2. Parse CoreFnId::resolve arms (handles multi-string `|` patterns and multiline blocks)
+(def entries (parse-core-fn-id-tsv "experiments/blood-cljs/data/core_fn_id.tsv"))
+(def variants (mapv :variant entries))
 (def resolve-pairs
-  (let [start (first (keep-indexed #(when (str/includes? %2 "fn resolve(name: &str)") %1) analyzer-lines))
-        end (first (keep-indexed #(when (and (> %1 start) (str/includes? %2 "_ => return None,")) %1) analyzer-lines))
-        body (-> (str/join " " (map str/trim (subvec (vec analyzer-lines) (+ start 2) end)))
-                 (str/replace #"}" "},"))]
-    (vec (for [arm (str/split body #",")
-               :let [t (str/trim arm)]
-               :when (str/includes? t "=>")
-               :let [[lhs rhs] (str/split t #"=>" 2)
-                     v-match (re-find #"Self::([A-Z][A-Za-z0-9_]*)" rhs)]
-               :when v-match
-               [_ k] (re-seq #"\"((?:\\.|[^\"\\])*)\"" lhs)]
-           [k (second v-match)]))))
+  (->> (for [{:keys [variant resolve-names]} entries
+             nm resolve-names]
+         [nm variant])
+       (sort-by first)
+       vec))
+(def runtime-pairs (mapv (fn [{:keys [variant runtime-name]}] [variant runtime-name]) entries))
+(def arity-rules
+  (let [order (atom [])
+        grouped (atom {})]
+    (doseq [{:keys [variant direct-arity]} entries
+            :when (some? direct-arity)]
+      (when-not (contains? @grouped direct-arity)
+        (swap! order conj direct-arity))
+      (swap! grouped update direct-arity (fnil conj []) variant))
+    (mapv (fn [cond-str] [(get @grouped cond-str) cond-str]) @order)))
 
-;; 3. Parse CoreFnId::runtime_name arms (lines 1586..2319)
-(def runtime-pairs
-  (let [start (first (keep-indexed #(when (str/includes? %2 "fn runtime_name(self)") %1) analyzer-lines))]
-    (loop [i (inc start) acc []]
-      (let [line (nth analyzer-lines i)]
-        (if (= (str/trim line) "}")
-          acc
-          (if-let [[_ v k] (re-find #"Self::([A-Z][A-Za-z0-9_]*)\s*=>\s*\"((?:\\.|[^\"\\])*)\"" line)]
-            (recur (inc i) (conj acc [v k]))
-            (recur (inc i) acc)))))))
-
-;; 4. Parse CoreFnId::accepts_direct_arity (lines 1507..1585)
-(def arity-block
-  (let [start (first (keep-indexed #(when (str/includes? %2 "fn accepts_direct_arity(self") %1) analyzer-lines))
-        end (first (keep-indexed #(when (and (> %1 start) (= (str/trim %2) "}")) %1) analyzer-lines))
-        body (str/join "\n" (subvec (vec analyzer-lines) (+ start 2) (dec end)))]
-    (for [arm (str/split body #",(?![^{]*\})")]
-      arm)))
-
-(defn parse-arity-rules [lines]
-  (let [start (first (keep-indexed #(when (str/includes? %2 "fn accepts_direct_arity(self") %1) lines))
-        text (str/join "\n" (subvec (vec lines) (+ start 2) (+ start 75)))
-        raw-arms (str/split text #"(?<=,)\s*(?=Self::|_)")]
-    (vec (keep (fn [arm]
-                 (let [t (str/trim arm)
-                       t (str/replace t #",\s*$" "")]
-                   (when (and (not (empty? t)) (str/includes? t "=>"))
-                     (let [[lhs rhs] (str/split t #"=>" 2)
-                           lhs (str/trim lhs)
-                           rhs (str/trim rhs)]
-                       (when (not= lhs "_")
-                         (let [vs (mapv second (re-seq #"Self::([A-Z][A-Za-z0-9_]*)" lhs))
-                               cond-str (cond
-                                          (re-matches #"arity == (\d+)" rhs)
-                                          (str "arity == " (second (re-matches #"arity == (\d+)" rhs)))
-                                          (re-matches #"arity >= (\d+)" rhs)
-                                          (str "arity >= " (second (re-matches #"arity >= (\d+)" rhs)))
-                                          (re-matches #"arity <= (\d+)" rhs)
-                                          (str "arity <= " (second (re-matches #"arity <= (\d+)" rhs)))
-                                          (re-matches #"matches!\(arity, (\d+) \| (\d+)\)" rhs)
-                                          (let [[_ a b] (re-matches #"matches!\(arity, (\d+) \| (\d+)\)" rhs)]
-                                            (str "arity == " a " || arity == " b))
-                                          :else "true")]
-                           [vs cond-str]))))))
-               raw-arms))))
-
-(def arity-rules (parse-arity-rules analyzer-lines))
-
-;; 5. Parse core_operations.tsv row order
+;; Parse core_operations.tsv row order and verify exact variant set parity.
 (def tsv-variants
   (->> (str/split-lines (slurp "src/core_operations.tsv"))
        (remove #(or (str/blank? %) (str/starts-with? % ";")))
        (mapv #(first (str/split % #"\t")))))
+
+(when (not= (set variants) (set tsv-variants))
+  (binding [*out* *err*]
+    (println "ERROR: core_fn_id.tsv variants do not match src/core_operations.tsv")
+    (let [extra (sort (remove (set tsv-variants) variants))
+          missing (sort (remove (set variants) tsv-variants))]
+      (when (seq extra) (println "  only in core_fn_id.tsv:" extra))
+      (when (seq missing) (println "  only in core_operations.tsv:" missing))))
+  (System/exit 1))
 
 (when (not= (count variants) (count tsv-variants))
   (binding [*out* *err*]
@@ -131,12 +99,11 @@
     (.append sb (format "        %d => resolve_b%d(name)\n" b b)))
   (.append sb "        _ => .None\n    }\n}\n\n"))
 
-;; Chunked variant_name
-(let [chunks (vec (partition-all 150 (map-indexed vector variants)))]
-  (.append sb "pub fn CoreFnId.variant_name(id: CoreFnId) -> str {\n    match id {\n")
-  (doseq [v variants]
-    (.append sb (format "        .%s => %s\n" v (blood-str v))))
-  (.append sb "    }\n}\n\n"))
+;; variant_name
+(.append sb "pub fn CoreFnId.variant_name(id: CoreFnId) -> str {\n    match id {\n")
+(doseq [v variants]
+  (.append sb (format "        .%s => %s\n" v (blood-str v))))
+(.append sb "    }\n}\n\n")
 
 ;; runtime_name
 (.append sb "pub fn CoreFnId.runtime_name(id: CoreFnId) -> str {\n    match id {\n")

@@ -770,45 +770,17 @@ priv fn run_bench_parallel(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
 // limits only at startup. Re-exec before creating tasks, with the same PID
 // and argv, and remove our defaults before running any build subprocesses.
 priv extern service WatchStartup {
-    fn argv() -> std.ffi.Ptr<u64> = "_NSGetArgv";
-    fn set(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
-    fn unset(name: std.ffi.CStr) -> i32 = "unsetenv";
-    fn exec(path: std.ffi.CStr, argv: u64) -> i32 = "execv";
+    fn configure(path: std.ffi.CStr) = "blood_bbp_host_watch_configure_allocator";
 }
 
-priv const WATCH_REEXEC: str = "LIGHT_CLJS_WATCH_MALLOC_REEXEC"
-priv const MAGAZINES: str = "MallocMaxMagazines"
-priv const MEDIUM_MAGAZINES: str = "MallocMaxMediumMagazines"
-
-priv fn restore_watch_env(marker: str) needs { WatchStartup } {
-    if marker == "both" || marker == "small" { let _ = WatchStartup.unset(c"MallocMaxMagazines") }
-    if marker == "both" || marker == "medium" { let _ = WatchStartup.unset(c"MallocMaxMediumMagazines") }
-    let _ = WatchStartup.unset(c"LIGHT_CLJS_WATCH_MALLOC_REEXEC")
-}
-
-priv fn configure_watch_allocator() needs { std.sys.Env, std.os.Libc, WatchStartup, std.Unsafe } {
-    if std.sys.Env.var(WATCH_REEXEC) is .Some(marker) {
-        restore_watch_env(marker)
-        return
-    }
-    let small = std.sys.Env.var(MAGAZINES).is_none()
-    let medium = std.sys.Env.var(MEDIUM_MAGAZINES).is_none()
-    if !small && !medium { return }
+priv fn configure_watch_allocator() needs { std.os.Libc, WatchStartup } {
     // self_path uses _NSGetExecutablePath and resolves symlinks on Darwin.
     let .Ok(path) = try std.os.self_path() else { return }
-    let ptr = WatchStartup.argv()
-    if ptr.is_null() { return }
-    let argv = ptr.read()
-    let flag = if small && medium { c"both" } else if small { c"small" } else { c"medium" }
-    if WatchStartup.set(c"LIGHT_CLJS_WATCH_MALLOC_REEXEC", flag, 0) != 0 { return }
-    if (!small || WatchStartup.set(c"MallocMaxMagazines", c"1", 0) == 0)
-        && (!medium || WatchStartup.set(c"MallocMaxMediumMagazines", c"1", 0) == 0) {
-        provide { std.mem.Arena } {
-            if (try std.ffi.CStr.from_str(path)) is .Ok(exe) { let _ = WatchStartup.exec(exe, argv) }
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(path)) is .Ok(exe) {
+            WatchStartup.configure(exe)
         }
     }
-    // On failure the current process can still watch with system defaults.
-    restore_watch_env(if small && medium { "both" } else if small { "small" } else { "medium" })
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
@@ -841,6 +813,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     }
     if cmd == "check-file" && args.len() > 1 {
         return run_check_file(args[1])
+    }
+    if cmd == "gen-runtime-assets" {
+        return light_cljs.runtime_assets_gen.run_gen_runtime_assets_cmd(args)
+    }
+    if cmd == "conformance-compile-cases" {
+        return light_cljs.conformance_cli.run_conformance_compile_cases(args)
     }
     if cmd == "stage2-smoke-internal" {
         let _ = light_cljs.stage2_cli.exercise_stage2_helpers()
@@ -1145,7 +1123,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if cmd == "watch" {
         return provide { std.os.Libc } {
             if std.os.macos() && !light_cljs.dev_watch_cli.wants_help(args.view_of()) && !args.contains("--print-config") {
-                provide { std.Unsafe } { provide { WatchStartup } { configure_watch_allocator() } }
+                provide { WatchStartup } { configure_watch_allocator() }
             }
             provide { std.sys.SystemProcess } {
                 provide { std.sys.Clock.Live } {

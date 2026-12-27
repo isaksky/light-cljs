@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 static DWORD win_prot_from_posix(int32_t prot) {
     int r = (prot & 1) != 0;
@@ -65,62 +66,86 @@ int64_t sysconf(int32_t name) {
     return -1;
 }
 
-void pthread_jit_write_protect_np(int32_t enabled) {
-    (void)enabled;
+uint64_t blood_bbp_host_jit_alloc(uint64_t size) {
+    if (size == 0) {
+        return 0;
+    }
+    LPVOID p = VirtualAlloc(NULL, (SIZE_T)size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    return p ? (uint64_t)(uintptr_t)p : 0;
 }
 
-void sys_icache_invalidate(uint64_t start, uint64_t len) {
+int32_t blood_bbp_host_jit_write(uint64_t chunk, int64_t offset, const uint8_t *bytes, size_t len) {
+    if (chunk == 0 || offset < 0 || bytes == NULL || len == 0) {
+        return 0;
+    }
+    uintptr_t u_chunk = (uintptr_t)chunk;
+    uintptr_t u_off = (uintptr_t)offset;
+    if (UINTPTR_MAX - u_chunk < u_off) {
+        return 0;
+    }
+    uintptr_t start = u_chunk + u_off;
+    if (UINTPTR_MAX - start < len) {
+        return 0;
+    }
+    uintptr_t end = start + len;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uintptr_t ps = si.dwPageSize > 0 ? (uintptr_t)si.dwPageSize : 4096u;
+    uintptr_t mask = ~(ps - 1u);
+    uintptr_t page_start = start & mask;
+    uintptr_t page_end = (end + ps - 1u) & mask;
+    if (page_end < page_start) {
+        return 0;
+    }
+    size_t page_len = (size_t)(page_end - page_start);
+    DWORD old_prot = 0;
+    if (!VirtualProtect((LPVOID)page_start, page_len, PAGE_READWRITE, &old_prot)) {
+        return 0;
+    }
+    memcpy((void *)start, bytes, len);
+    if (!VirtualProtect((LPVOID)page_start, page_len, PAGE_EXECUTE_READ, &old_prot)) {
+        return 0;
+    }
+    FlushInstructionCache(GetCurrentProcess(), (LPCVOID)start, len);
+    return 1;
+}
+
+void blood_bbp_host_icache_invalidate(uint64_t start, uint64_t len) {
     if (start != 0 && len > 0) {
         FlushInstructionCache(GetCurrentProcess(), (LPCVOID)(uintptr_t)start, (SIZE_T)len);
     }
 }
 
-uint64_t pthread_self(void) {
-    return (uint64_t)GetCurrentThreadId();
-}
-
-uint64_t pthread_get_stackaddr_np(uint64_t t) {
-    (void)t;
+uint64_t blood_bbp_host_thread_stack_limit(uint64_t headroom) {
     ULONG_PTR low = 0;
     ULONG_PTR high = 0;
     GetCurrentThreadStackLimits(&low, &high);
-    return (uint64_t)high;
+    if (low == 0 || high <= low) {
+        return 0;
+    }
+    uint64_t bottom = (uint64_t)low;
+    if (UINT64_MAX - bottom < headroom) {
+        return UINT64_MAX;
+    }
+    return bottom + headroom;
 }
 
-uint64_t pthread_get_stacksize_np(uint64_t t) {
-    (void)t;
-    ULONG_PTR low = 0;
-    ULONG_PTR high = 0;
-    GetCurrentThreadStackLimits(&low, &high);
-    return (high >= low) ? (uint64_t)(high - low) : 0;
-}
-
-uint64_t _dyld_get_image_header(uint32_t index) {
-    (void)index;
+int32_t blood_bbp_host_binary_build_id(uint8_t *out, size_t cap) {
+    (void)out;
+    (void)cap;
     return 0;
 }
 
-// WatchStartup link stubs (guarded by std.os.macos() in cli.blood; dead at runtime on Windows).
-uint64_t *_NSGetArgv(void) {
-    return NULL;
+int32_t blood_bbp_host_is_arm64(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return 1;
+#else
+    return 0;
+#endif
 }
 
-int32_t setenv(const char *name, const char *value, int32_t overwrite) {
-    (void)name;
-    (void)value;
-    (void)overwrite;
-    return -1;
-}
-
-int32_t unsetenv(const char *name) {
-    (void)name;
-    return -1;
-}
-
-int32_t execv(const char *path, uint64_t argv) {
-    (void)path;
-    (void)argv;
-    return -1;
+void blood_bbp_host_watch_configure_allocator(const char *self_path) {
+    (void)self_path;
 }
 
 // UCRT defines hypotf as a static inline wrapper over _hypotf in <math.h>,

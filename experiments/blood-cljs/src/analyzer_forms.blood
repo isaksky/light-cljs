@@ -1896,7 +1896,7 @@ priv fn an_expand_quoted_source(
             let target: str = match an_split_once_byte(hname, '/') {
                 .Some((q, m)) => if an_is_core_alias(a, q) { "cljs.core/$m" } else { hname }
                 .None => match an_find_refer(a, hname) {
-                    .Some(r) => if r.ns == "cljs.core" { "cljs.core/${r.original}" } else { hname }
+                    .Some(r) => if r.ns == "cljs.core" || r.ns == "clojure.core" { "cljs.core/${r.original}" } else { hname }
                     .None => hname
                 }
             }
@@ -1953,7 +1953,7 @@ priv fn an_expand_macro(
         }
     } else {
         match refer_opt {
-            .Some(r) => if r.ns == "cljs.core" { .Some("cljs.core/${r.original}") } else { .None }
+            .Some(r) => if r.ns == "cljs.core" || r.ns == "clojure.core" { .Some("cljs.core/${r.original}") } else { .None }
             .None => .None
         }
     }
@@ -2185,7 +2185,7 @@ priv fn an_resolve_direct_core_name(
         }
     } else {
         match refer_opt {
-            .Some(r) => if r.ns == "cljs.core" { .Some("cljs.core/${r.original}") } else { .None }
+            .Some(r) => if r.ns == "cljs.core" || r.ns == "clojure.core" { .Some("cljs.core/${r.original}") } else { .None }
             .None => .None
         }
     }

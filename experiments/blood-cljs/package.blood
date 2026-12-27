@@ -3,21 +3,11 @@ Package {
     entry: "light_cljs.cli.main"
     ffi: Ffi {
         symbols: [
-            "_NSGetArgv"
-            "setenv"
-            "unsetenv"
-            "execv"
             "mmap"
             "munmap"
             "madvise"
             "mprotect"
             "sysconf"
-            "pthread_jit_write_protect_np"
-            "sys_icache_invalidate"
-            "pthread_self"
-            "pthread_get_stackaddr_np"
-            "pthread_get_stacksize_np"
-            "_dyld_get_image_header"
             "memcpy"
             "acos"
             "asin"
@@ -62,8 +52,15 @@ Package {
             "@indirect"
             "blood_bbp_*"
         ]
+        macos: Link {
+            c_sources: ["c/host_macos.c"]
+        }
+        linux: Link {
+            c_sources: ["c/host_linux.c"]
+            libs: ["m", "pthread"]
+        }
         windows: Link {
-            c_sources: ["csrc/bbp_host_windows.c"]
+            c_sources: ["c/host_windows.c"]
         }
     }
     test_deps: [Dep { name: "verify", source: .Blood }]

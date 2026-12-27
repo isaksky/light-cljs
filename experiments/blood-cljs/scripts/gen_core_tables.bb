@@ -24,15 +24,17 @@
                (let [idx (.indexOf line "\t")]
                  [(subs line 0 idx) (subs line (inc idx))])))))
 
-(defn parse-core-fn-names [analyzer-path]
-  (let [lines (str/split-lines (slurp analyzer-path))
-        start-idx (first (keep-indexed #(when (str/includes? %2 "pub(crate) fn resolve(name: &str)") %1) lines))]
-    (loop [i (inc start-idx) names []]
-      (let [line (nth lines i)]
-        (if (str/includes? line "_ => return None,")
-          (vec (distinct names))
-          (let [new-names (map second (re-seq #"\"((?:\\.|[^\"\\])*)\"" line))]
-            (recur (inc i) (into names new-names))))))))
+(defn parse-core-fn-names [tsv-path]
+  (->> (str/split-lines (slurp tsv-path))
+       (remove #(or (str/blank? %) (str/starts-with? % ";;")))
+       (mapcat (fn [line]
+                 (let [cols (str/split line #"\t" -1)]
+                   (when (not= (count cols) 4)
+                     (throw (ex-info (str "Expected 4 columns in " tsv-path ": " line) {:line line})))
+                   (remove str/blank? (str/split (nth cols 1) #" ")))))
+       distinct
+       sort
+       vec))
 
 (defn kind-tag [k]
   (case k
@@ -44,7 +46,7 @@
 
 (def bindings (parse-tsv "src/core_public_bindings.tsv"))
 (def metadata (parse-tsv "src/core_var_metadata.tsv"))
-(def core-fns (parse-core-fn-names "src/analyzer.rs"))
+(def core-fns (parse-core-fn-names "experiments/blood-cljs/data/core_fn_id.tsv"))
 
 (defn bucket-key [^String s]
   (if (empty? s) 0 (bit-and (int (.charAt s 0)) 0xff)))
