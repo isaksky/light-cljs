@@ -8966,3 +8966,37 @@ console.log('transient vector edit tokens stay hidden, preserve constructor tail
   assert.equal(runtime.get(m, null), 4);
   assert.deepEqual(m.lit$LKEY.map(e => [e.key, e.value]), [[kw, 3], [null, 4]]);
 }
+
+// A leading slash must not alias the encoded namespace length of a
+// qualified keyword in the intern table shared by scalar and batch literals.
+{
+  const source = fs.readFileSync(path.join(__dirname, '../../src/js_runtime.js'), 'utf8');
+  const r = (0, eval)(source.replace('return Object.freeze({setDeclarationDemand, ',
+    'return Object.freeze({keywordBatch, setDeclarationDemand, '));
+  const a = r.keyword(null, "a"), qualified = r.keyword("a", "b");
+  const batch = r.keywordBatch("a /1/ab / /1/ab");
+  assert.equal(batch[0], a);
+  assert.notEqual(batch[1], qualified);
+  assert.equal(batch[1], r.keyword(null, "/1/ab"));
+  assert.equal(batch[2], r.keyword(null, "/"));
+  assert.equal(batch[3], batch[1]);
+}
+
+// Parallel literals keep the first representative even when a collision
+// replaces its leaf. A subsequent insertion must not reuse that result.
+{
+  const first = c.vector("Aa"), other = c.vector("BB"), equal = c.list("Aa");
+  assert.equal(runtime.hash(first), runtime.hash(other));
+  const keys = [first, undefined, other, equal, kw, null, kw, 42];
+  const values = keys.map((_, i) => i);
+  const m = runtime.mapFromArrays(keys, values);
+  const paired = runtime.mapFromArray(keys.flatMap((key, i) => [key, i]), "hash-map");
+  assert.equal(c.equal(m, paired), true);
+  assert.equal(c.count(m), 5);
+  assert.equal(m.lit$LKEY[0].key, first);
+  assert.equal(m.lit$LKEY[1].key, undefined);
+  assert.deepEqual(m.lit$LKEY.map(e => e.value), [3, 5, 2, 6, 7]);
+  assert.equal(c.get(m, equal), 3);
+  assert.equal(c.get(m, other), 2);
+  assert.equal(c.get(m, null), 5);
+}

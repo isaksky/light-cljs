@@ -4722,13 +4722,32 @@
     return arrayMapFromArray(pairs);
   }
 
-  //@unit mapFromArrays requires: mapFromArray
-  // Source hash-map literals evaluate all reader-ordered keys before values.
-  // This emitter helper preserves the ordinary runtime constructor semantics.
+  //@unit mapFromArrays requires: hash, HashMapCell, hashNodeAssoc
+  // Source literals evaluate all keys before values. Build the trie and
+  // literal index directly from the two arrays, sharing one result box.
   function mapFromArrays(keys, values) {
-    const pairs = [];
-    for (let i = 0; i < keys.length; i++) pairs.push(keys[i], values[i]);
-    return mapFromArray(pairs, "hash-map");
+    const edit = {}, lit = [], result = {old: undefined, entry: undefined};
+    let root = null, nil = null;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i], value = values[i];
+      let old, leaf;
+      if (key == null) {
+        old = nil;
+        leaf = nil = {key: nil ? nil.key : key, value, hash: 0};
+      } else {
+        const keyHash = hash(key);
+        leaf = {key, value, hash: keyHash};
+        result.old = result.entry = undefined;
+        root = hashNodeAssoc(root, 0, keyHash, leaf, edit, result);
+        old = result.old;
+        if (old) leaf = result.entry;
+      }
+      // Keep the first key's index but share the trie's replacement leaf,
+      // including when a collision node allocated it.
+      if (old) lit[lit.indexOf(old)] = leaf;
+      else lit.push(leaf);
+    }
+    return new HashMapCell(lit.length, root, nil, lit);
   }
 
   //@unit mapShape
@@ -5852,10 +5871,15 @@
     return value;
   }
 
-  //@unit keywordBatch requires: keyword
+  //@unit keywordBatch requires: internedKeywords, KeywordCell
   function keywordBatch(text) {
     const names = text.split(" ");
-    for (let i = 0; i < names.length; i++) names[i] = keyword(null, names[i]);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i], key = name.charCodeAt(0) === 47 ? "/" + name : name;
+      let value = internedKeywords.get(key);
+      if (!value) internedKeywords.set(key, value = new KeywordCell(null, name, name, null));
+      names[i] = value;
+    }
     return names;
   }
   //@unit keywordFqn requires: keywordOf
@@ -17013,7 +17037,7 @@
       printKey(ns ? kindHooks.unqualified(entry.key) : entry.key, target, opts); writeText(target, " "); return printWriter(entry.value, target, opts);
     }, begin, ", ", "}", options, entries);
   }
-  //@unit makeKeyword.namespaceOf effect: makeKeyword, printMap, SymbolValue, symbol
+  //@unit makeKeyword.namespaceOf effect: keywordBatch, makeKeyword, printMap, SymbolValue, symbol
   //@ when: printMap, printMapEntries requires: coreCells, freshKeyword, keywordOf, kindHooks, name,
   //@ namedOf, printHooks, truth
   // The namespace `*print-namespace-maps*` lifts out of keys that all have
@@ -17153,7 +17177,7 @@
     const state = delays.get(value);
     write(writer, "#object[cljs.core.Delay {:status " + (state.thunk == null ? ":ready" : ":pending") + ", :val "); printWriter(state.value, writer, options); return write(writer, "}]");
   }, [40]);
-  //@unit makeKeyword.print effect: makeKeyword, VarCell, SymbolValue, symbol when: printWriterImpl
+  //@unit makeKeyword.print effect: keywordBatch, makeKeyword, VarCell, SymbolValue, symbol when: printWriterImpl
   //@ requires: kindHooks, namedOf, printKind, vars, writeText
   kindHooks.print = printKind(kindHooks.print, value => namedOf(value) !== undefined || vars.has(value), (value, writer) => writeText(writer, String(value)), [20, 21, 45]);
   //@unit uuidValue.print effect: uuidValue when: printWriterImpl requires: kindHooks, printKind,
