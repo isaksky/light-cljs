@@ -2943,6 +2943,7 @@ priv fn shared_tables_fast_with_slots(
     }
     if !has_direct {
         return SharedTables {
+            reify_sites: release_reify_sites(prog)
             js_exposed_locals: move exposed
             assignable_locals: move assignable
             has_dispatchers: false
@@ -2964,6 +2965,7 @@ priv fn shared_tables_fast_with_slots(
     }
     let sf = compute_scope_flags_fast_from_items_with_slots(prog, top_ids.view_of(), slots)
     SharedTables {
+        reify_sites: release_reify_sites(prog)
         js_exposed_locals: move exposed
         assignable_locals: move assignable
         has_dispatchers: true
@@ -4953,8 +4955,12 @@ priv fn ft_fast_resolve_slice(
         for si in 0..(fr.stmts.len() - 1) {
             let first = fr.stmts[si].0.to_u64()
             let semi = fr.stmts[si].1
-            let second = fr.stmts[si + 1].0.to_u64()
-            if semi != FR_NO_ID && second == semi.to_u64() + 1 {
+            let second = semi.to_u64() + 1
+            if second != fr.stmts[si + 1].0.to_u64() {
+                ft_join_adjacent_vars(bs, tokens, first, semi.to_u64(), mut fr.joins)
+                continue
+            }
+            if second < tokens.len() {
                 let k1 = ft_flat_decl_kw(bs, tokens[first])
                 let k2 = ft_flat_decl_kw(bs, tokens[second])
                 if k1 != 0 && k1 == k2 {
@@ -5197,7 +5203,7 @@ priv fn ft_lex_slice_into(
                     }
                 }
             }
-            joins = light_cljs.js_syntax.joined_declarations(source, tokens.view_of(), res.statements.view_of())
+            joins = ft_joined_declarations(source, tokens.view_of(), res.statements.view_of())
             let (fd, ld) = ft_boundary_top_decls(bs, tokens.view_of(), in_raw.view_of(), comments.view_of(), res.statements.view_of())
             first_top_decl = fd
             last_top_decl = ld
@@ -6381,7 +6387,7 @@ priv fn terse_program_slices_fast_with_slots(
     opts: light_cljs.terse.SliceEmitOpts
     slots: light_cljs.scheduler.Slots
 ) -> light_cljs.terse.ParallelTerseOutput needs { std.tasks.Tasks } {
-    let (out, _) = terse_program_slices_fast_cap_with_slots(rt, manifest, mut slices, canon_k_names, g_cap, runtime_opt, package_imports, opts, false, slots)
+    let (out, _) = terse_program_slices_fast_cap_with_slots(rt, manifest, mut slices, canon_k_names, g_cap, runtime_opt, package_imports, opts, false, false, slots)
     out
 }
 
@@ -6397,6 +6403,7 @@ priv fn terse_program_slices_fast_cap_with_slots(
     package_imports: str
     opts: light_cljs.terse.SliceEmitOpts
     split_last_leaf: bool
+    capture_leaf: bool
     slots: light_cljs.scheduler.Slots
 ) -> (light_cljs.terse.ParallelTerseOutput, Option<IncEmitCapture>) needs { std.tasks.Tasks } {
     let has_runtime = runtime_opt.is_some()
@@ -6761,7 +6768,7 @@ priv fn terse_program_slices_fast_cap_with_slots(
             rt_bytes = total_b
             ub_out = bytes
             has_ub = true
-            if split_last_leaf {
+            if capture_leaf {
                 for us in ugen_list { cap_ugen_list.push(us.clone()) }
             }
         } else {
@@ -7027,7 +7034,7 @@ priv fn terse_program_slices_fast_cap_with_slots(
     }
     total_len += suffix_exact.len()
     pieces.push(suffix_exact.clone())
-    let inc_cap_opt: Option<IncEmitCapture> = if split_last_leaf && n_slices >= 2 && joined_sidx.len() >= 2 && joined_sidx[joined_sidx.len() - 1] == n_slices - 1 && pieces.len() >= 3 {
+    let inc_cap_opt: Option<IncEmitCapture> = if capture_leaf && n_slices >= 2 && joined_sidx.len() >= 2 && joined_sidx[joined_sidx.len() - 1] == n_slices - 1 && pieces.len() >= 3 {
         let rt_short_names: Map<str, str> = Map.with_capacity(global_names.len() + 8)
         global_names.for_each({ k, v => rt_short_names.insert(k.clone(), v.clone()) })
         let used_set: Set<str> = Set.with_capacity(g_short.len() + k_short.len() + global_names.len() + excluded.len() + 32)
@@ -7247,6 +7254,7 @@ priv fn pack_parallel_terse_fast_with_slots(
     mapped: bool
     count_lkeys: bool
     split_last_leaf: bool
+    capture_leaf: bool
     slots: light_cljs.scheduler.Slots
 ) -> (EmittedCode, light_cljs.runtime_slice.EmittedRuntime, Option<light_cljs.source_map.SourceMapping>, Option<IncEmitCapture>) needs { std.tasks.Tasks } {
     let canon_k: Vec<str> = Vec.with_capacity(k_cap)
@@ -7300,7 +7308,7 @@ priv fn pack_parallel_terse_fast_with_slots(
         tr, manifest, mut tslices, canon_k.view_of(), g_cap,
         prt_opt, exp_prefix,
         light_cljs.terse.SliceEmitOpts { is_module: module, mapped, count_lkeys },
-        split_last_leaf,
+        split_last_leaf, capture_leaf,
         slots
     )
     let rt_rep = light_cljs.runtime_slice.EmittedRuntime {
@@ -7517,6 +7525,20 @@ priv fn merge_parallel_constants_fast_with_slots(
     }
 }
 
+priv fn release_leaf_start(prog: light_cljs.ir.Program) -> Option<light_cljs.ir.ExprId> {
+    if !prog.has_module || prog.namespaces.len() < 2 || !prog.lazy_targets.is_empty() { return .None }
+    let .Do(body) = prog.exprs[prog.root.index].kind else { return .None }
+    let items = prog.expr_slice(body)
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        if prog.namespace_entries.get_view(items[i]) is .Some(ns) {
+            return light_cljs.incremental_prepare.find_leaf_split_form(prog, ns)
+        }
+    }
+    .None
+}
+
 /// Fast parallel single-chunk release emitter (Wave 2 Track 3).
 /// Byte-exact parity with `emit_application_parallel_with_slots`.
 pub fn emit_application_fast_with_slots(
@@ -7546,19 +7568,25 @@ pub fn emit_application_fast_with_inc_capture_with_slots(
     let count_lkeys = opts.count_lkeys
     let slice = app.has_direct
     let terse = slice && app.terse
-    let want_cap = leaf_split_form.is_some() && terse && module && !mapped
-    let plan = plan_parallel_application_fast_with_split_with_slots(prog, slice, opts.force, leaf_split_form, slots)
+    // Incremental builds need a separately writable last namespace. Use that
+    // same boundary without a cache so declaration joins and release keys agree.
+    let can_split = terse && module && !mapped
+    let split_form = if can_split && leaf_split_form.is_none() {
+        release_leaf_start(prog)
+    } else { leaf_split_form }
+    let plan = plan_parallel_application_fast_with_split_with_slots(prog, slice, opts.force, split_form, slots)
     if !plan.should_parallel {
         let (code, rt, mp) = emit_application(prog, manifest, tr, app, opts)
         return (.Single(code), move rt, move mp, .None)
     }
-    let split_active = want_cap && plan.ranges.len() >= 2 && match leaf_split_form {
+    let split_leaf = can_split && plan.ranges.len() >= 2 && match split_form {
         .Some(sid) => {
             let last_start = plan.ranges[plan.ranges.len() - 1].start
             last_start < plan.items.len() && plan.items[last_start].id.index == sid.index
         }
         .None => false
     }
+    let split_active = split_leaf && leaf_split_form.is_some()
     let shared = shared_tables_fast_with_slots(prog, app, slice, plan.items.view_of(), slots)
     let fns = if mapped { FunctionNames.new(prog, 0) } else { FunctionNames.empty() }
     let reg_ns = !slice
@@ -7710,7 +7738,7 @@ pub fn emit_application_fast_with_inc_capture_with_slots(
             tr, manifest, prog.globals.len(), mut outs, mut s_texts, mut remaps,
             move hdr.header_s, move hdr.header_marks, move merged_rt,
             hdr.embedding, pool, k_cap, hdr.has_prt, move hdr.prt_kept, move hdr.prt_bindings,
-            exp_prefix, module, mapped, count_lkeys, split_active, slots
+            exp_prefix, module, mapped, count_lkeys, split_leaf, split_active, slots
         )
         if std.mem.replace(mut cap_opt, .None) is .Some(cap) {
             if leaf_raw_bad || reg_ns {
@@ -8226,7 +8254,7 @@ pub fn emit_inc_leaf_slice(
     let kpb: [u8] = ""
     let sc_buf = ft_locals_scratch_new()
     let locals = ft_locals_build_fast(leaf_raw, bs, tokens.view_of(), in_raw.view_of(), res, false, "", kpb, empty_remap, g_cap, k_cap, canon_k.view_of(), mut sc_buf)
-    let joins = light_cljs.js_syntax.joined_declarations(leaf_raw, tokens.view_of(), res.statements.view_of())
+    let joins = ft_joined_declarations(leaf_raw, tokens.view_of(), res.statements.view_of())
     let (fd, ld) = ft_boundary_top_decls(bs, tokens.view_of(), in_raw.view_of(), comments.view_of(), res.statements.view_of())
     let forbidden: Set<str> = Set.with_capacity(rt_short_names.len() + g_cap + 64)
     rt_short_names.for_each({ _, v => let _ = forbidden.insert(v.clone()) })

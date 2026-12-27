@@ -728,6 +728,7 @@ pub fn DevKeywordPool.new() -> DevKeywordPool {
 }
 
 pub struct SharedTables {
+    pub reify_sites: Map<light_cljs.ir.ExprId, u64>
     pub js_exposed_locals: Vec<bool>
     pub assignable_locals: Vec<bool>
     pub has_dispatchers: bool
@@ -739,6 +740,7 @@ pub struct SharedTables {
 
 pub fn SharedTables.empty() -> SharedTables {
     SharedTables {
+        reify_sites: Map.new()
         js_exposed_locals: []
         assignable_locals: []
         has_dispatchers: false
@@ -2424,4 +2426,32 @@ pub fn is_non_fn_with_meta_target(
         }
         _ => false
     }
+}
+
+// Arena positions vary with fragment merging and artifact installation. Number
+// reachable sites once in IR preorder, before splitting work among emitters.
+priv fn release_reify_sites(prog: light_cljs.ir.Program) -> Map<light_cljs.ir.ExprId, u64> {
+    let sites: Map<light_cljs.ir.ExprId, u64> = Map.new()
+    if prog.extra_reifies.is_empty() { return sites }
+    let seen = std.Vec.filled(prog.exprs.len(), false)
+    let stack: Vec<light_cljs.ir.ExprId> = [prog.root]
+    let kids: Vec<light_cljs.ir.ExprId> = []
+    while !stack.is_empty() {
+        let id = stack.pop() catch { std.NotFound { .. } => break }
+        if seen[id.index] { continue }
+        seen[id.index] = true
+        let kind = prog.exprs[id.index].kind
+        if kind is .Reify(_) {
+            let site = sites.len()
+            sites.insert(id, site)
+        }
+        kids.clear()
+        light_cljs.ir.push_children(prog, kind, mut kids)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    sites
 }

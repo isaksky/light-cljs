@@ -1882,7 +1882,8 @@ priv fn Emitter.reify_value(
         }
         e.output.push_str("(__lightUnitReify$site, [")
     } else {
-        e.output.push_str("(${id.index}, [")
+        let .Some(site) = shared.reify_sites.lookup(id) else { assert false; return }
+        e.output.push_str("($site, [")
     }
     for i in 0..captures.len() {
         if i > 0 { e.output.push_str(", ") }

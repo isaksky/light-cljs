@@ -178,6 +178,7 @@ priv fn emit_js_mode(
     let empty_globals: Map<str, Vec<light_cljs.ir.GlobalId>> = Map.new()
     let empty_pos: Map<str, u64> = Map.new()
     let empty_shared = SharedTables.empty()
+    if !has_shared_param { empty_shared.reify_sites = release_reify_sites(prog) }
     emit_js_mode_inner(
         prog, manifest, tr, app, empty_shared, has_shared_param, shared_param, demand_roots,
         has_interactive, inter, inter.shared_exposed.view_of(), has_app, module, mapped, has_detached, mut detached, native_forms,
@@ -742,6 +743,7 @@ pub fn NamespaceUnits.new(prog: light_cljs.ir.Program) -> NamespaceUnits {
         namespace_positions: move ns_positions
         empty_app: Application.empty(prog)
         empty_shared: SharedTables {
+            reify_sites: Map.new()
             js_exposed_locals: move exposed
             assignable_locals: move assignable
             has_dispatchers: false
@@ -877,6 +879,7 @@ pub fn SharedTables.new_with_slots(
     let sf = std.mem.replace(mut parts[1].2, [])
     let cc = std.mem.replace(mut parts[2].3, [])
     SharedTables {
+        reify_sites: release_reify_sites(prog)
         js_exposed_locals: move exposed
         assignable_locals: move assignable
         has_dispatchers: true
@@ -891,6 +894,7 @@ pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direc
     let (exposed, assignable) = scan_local_flags(prog, LocalScanFlags { compute_exposed: true, compute_assignable: has_direct })
     if !has_direct {
         return SharedTables {
+            reify_sites: release_reify_sites(prog)
             js_exposed_locals: move exposed
             assignable_locals: move assignable
             has_dispatchers: false
@@ -907,6 +911,7 @@ pub fn SharedTables.new(prog: light_cljs.ir.Program, app: Application, has_direc
     let sf = compute_scope_flags(prog)
     let cc = compute_constant_classes(prog, app.direct.view_of())
     SharedTables {
+        reify_sites: release_reify_sites(prog)
         js_exposed_locals: move exposed
         assignable_locals: move assignable
         has_dispatchers: true
@@ -3210,7 +3215,7 @@ priv fn ft_lex_one_slice(
                     }
                 }
             }
-            joins = light_cljs.js_syntax.joined_declarations(source, tokens.view_of(), res.statements.view_of())
+            joins = ft_joined_declarations(source, tokens.view_of(), res.statements.view_of())
             let (fd, ld) = ft_boundary_top_decls(bs, tokens.view_of(), in_raw.view_of(), comments.view_of(), res.statements.view_of())
             first_top_decl = fd
             last_top_decl = ld
@@ -4951,4 +4956,37 @@ priv fn record_application_roots_into(
         runtime.record(light_cljs.runtime_slice.RuntimeName.direct(light_cljs.runtime_slice.MULTI_TABLES_UNIT, .None), .Some(site), .Keep)
     }
     let _ = manifest
+}
+
+// A function initializer can contain declarations of its own. In keyword
+// order those intervene between two adjacent outer vars, but at a slice
+// boundary we already join the same pair. Check adjacency at the semicolon.
+priv fn ft_join_adjacent_vars(
+    bs: [u8]
+    tokens: [light_cljs.js_syntax.Token]
+    first: u64
+    semi: u64
+    mut joins: Vec<light_cljs.js_syntax.Join>
+) {
+    if semi + 1 >= tokens.len() || ft_flat_decl_kw(bs, tokens[first]) != 1 || ft_flat_decl_kw(bs, tokens[semi + 1]) != 1 { return }
+    if first != 0 {
+        let pt = tokens[first - 1]
+        if pt.kind != .Punct || !(ft_tok_eq_byte(bs, pt, ';') || ft_tok_eq_byte(bs, pt, '{') || ft_tok_eq_byte(bs, pt, '}')) { return }
+    }
+    joins[semi] = .Comma
+    joins[semi + 1] = .Drop
+}
+
+priv fn ft_joined_declarations(
+    source: str
+    tokens: [light_cljs.js_syntax.Token]
+    statements: [light_cljs.js_syntax.StatementRange]
+) -> Vec<light_cljs.js_syntax.Join> {
+    let joins = light_cljs.js_syntax.joined_declarations(source, tokens, statements)
+    for st in statements {
+        if joins[st.semi] == .Keep {
+            ft_join_adjacent_vars(source, tokens, st.keyword, st.semi, mut joins)
+        }
+    }
+    joins
 }

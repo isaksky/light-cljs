@@ -330,3 +330,30 @@ test "stage10 interactive dev unit gives each reify site a fresh Symbol" {
     assert js.contains("const __lightUnitReify0 = Symbol();")
     assert js.contains("rt.reify(__lightUnitReify0, [")
 }
+
+test "stage10 release reify sites follow form order across arena offsets and slices" {
+    let ctx = light_cljs.application.PrepareContext.embedded()
+    let opts = light_cljs.emitter.EmitOptions {
+        module: false
+        mapped: false
+        count_lkeys: false
+        force: true
+    }
+    for prefix in ["", "1 2 3 4\n"] {
+        let src = "${prefix}(defprotocol P (m [this]))\n(defn a [] (reify P (m [_] 1)))\n(defn b [] (reify P (m [_] 2)))\n"
+        let tree = light_cljs.parser.parse(src)?
+        let prog = light_cljs.analyzer.analyze(src, tree)?
+        let app = light_cljs.emitter.Application.empty(prog)
+        let (js, _, _) = light_cljs.emitter.emit_application(prog, ctx.manifest, ctx.tr, app, opts)
+        let first = js.find("rt.reify(0, [")?
+        assert first < js.find("rt.reify(1, [")?
+        provide { std.tasks.PoolTasks } {
+            let (fast, _, _) = light_cljs.emitter.emit_application_fast_with_slots(
+                prog, ctx.manifest, ctx.tr, app, opts, light_cljs.scheduler.Slots { count: 4 }
+            )
+            let parallel = emitted_to_str(fast)
+            let parallel_first = parallel.find("rt.reify(0, [")?
+            assert parallel_first < parallel.find("rt.reify(1, [")?
+        }
+    }
+}
