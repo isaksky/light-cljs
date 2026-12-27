@@ -554,6 +554,93 @@ priv fn emit_js(move prog: light_cljs.ir.Program) -> str {
     prep.emit_js_ctx(ctx)
 }
 
+priv fn run_leaf_admission_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let root = std.path.join(base, "src")
+    let cache_dir = std.path.join(base, "cache")
+    mkdir_err(std.path.join(root, "app"))?
+    let leaf = std.path.join(root, "app/leaf.cljs")
+    write_text_err(leaf, "(ns app.leaf)\n(defn helper [x] (+ x 1))\n")?
+    write_text_err(std.path.join(root, "app/macros.cljs"), "(ns app.macros)\n(defmacro value [x] x)\n")?
+    let main = "(ns app.main (:require [app.leaf]"
+    for i in 0..8 {
+        main.push(" [app.c$i]")
+        write_text_err(
+            std.path.join(root, "app/c$i.cljs"),
+            "(ns app.c$i (:require [app.macros :as m]))\n(def v (m/value $i))\n(defn f [x] (m/value x))\n"
+        )?
+    }
+    main.push("))\n(app.leaf/helper (app.c7/f app.c0/v))\n")
+    write_text_err(std.path.join(root, "app/main.cljs"), main)?
+    let _ = compile_cached(root, cache_dir, "app.main", 4)?
+
+    let edited = "(ns app.leaf)\n(defn helper [x] (+ x 2))\n"
+    write_text_err(leaf, edited)?
+    let (body, single) = compile_cached(root, cache_dir, "app.main", 4)?
+    if single.misses.len() != 1 || body.stats.deferred_units.pool_engine_workers != 1
+        || body.stats.deferred_units.worker_isolates > 1 {
+        return .Err("body edit: ${single.misses.len()} misses, ${body.stats.deferred_units.pool_engine_workers} engines")
+    }
+
+    edited.push("(defn extra [x] (* x 2))\n")
+    write_text_err(leaf, edited)?
+    let (cascade, counts) = compile_cached(root, cache_dir, "app.main", 4)?
+    if find_miss_kind(counts, "app.c0") != .Some("view") || cascade.stats.deferred_units.pool_engine_workers <= 1 {
+        return .Err("declaration edit: ${counts.misses.len()} misses, ${cascade.stats.deferred_units.pool_engine_workers} engines")
+    }
+    let prov = match try light_cljs.source_provider.FileSourceProvider.from_roots([root.clone()]) {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e.message())
+    }
+    let serial = match try light_cljs.compiler.analyze_entry_with_backend(
+        "app.main", .None, .Files(move prov), light_cljs.compiler.CompileConfig.default_cfg()
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err(e.format())
+    }
+    if emit_js(move cascade.program) != emit_js(move serial.program) {
+        return .Err("declaration edit differs from uncached serial output")
+    }
+    .Ok(())
+}
+
+test "refreshing a header replaces barrier waits and preserves running work" {
+    let files: Vec<light_cljs.parallel_top_level.TopLevelFileDesc> = []
+    for name in ["base", "provider", "consumer", "independent"] {
+        files.push(light_cljs.parallel_top_level.TopLevelFileDesc.from_syntax(
+            name, "", light_cljs.parser.SyntaxTree { nodes: [], roots: [] }, [], [], [], [], []
+        ))
+    }
+    files[1].has_coordinator_form = true
+    files[2].r#requires.push("provider")
+    let pt = light_cljs.parallel_top_level.ParallelTopLevel.new(4, 0)
+    pt.extend_graph(files.view_of())
+    let empty: Set<str> = Set.new()
+    let initial = pt.select_dispatch_indices(0, 4, files.view_of(), empty, 0, 0, false, empty)
+    assert initial.len() == 1 && initial[0].0 == 3
+
+    files[1].has_coordinator_form = false
+    files[1].top_level_hard_deps.push("base")
+    files[1].top_level_hard_deps.push("base")
+    files[1].top_level_hard_deps.push("consumer")
+    pt.refresh_unstarted_descs([1, 1], files.view_of(), 0)
+    assert pt.max_dep_for(1) == 1 && pt.max_dep_for(2) == 0
+    let next = pt.select_dispatch_indices(0, 4, files.view_of(), empty, 0, 0, false, empty)
+    assert next.len() == 1 && next[0].0 == 2
+    pt.note_published(0, "base", false)
+    let ready = pt.select_dispatch_indices(0, 4, files.view_of(), empty, 0, 0, false, empty)
+    assert ready.len() == 1 && ready[0].0 == 1
+    assert pt.in_flight == 3
+}
+
+test "cached leaf edit admits more engines only after a declaration cascade" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-cljs-s10-leaf")?
+        let result = run_leaf_admission_case(tmp.path())
+        tmp.close()?
+        if result is .Err(m) { dbg(m); assert false }
+    }
+}
+
 priv fn run_bodies_parallel_cache_case(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let flavor = std.path.host_flavor()
     let root = std.path.join_in(flavor, base, "src")

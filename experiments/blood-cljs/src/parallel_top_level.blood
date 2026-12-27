@@ -570,11 +570,48 @@ pub fn ParallelTopLevel.extend_graph(mut p: ParallelTopLevel, new_files: [TopLev
         p.ns_index.insert(f.name.clone(), j)
         p.ns_is_barrier[j] = f.has_coordinator_form || f.has_deferred_coordinator_form
     }
+    p.index_edges(old_len, new_files)
+    p.indexed_len = new_len
+}
+
+// A header placeholder is a barrier. Resolving it can also remove a wait
+// from a later, already parsed file. Reindex pending nodes in that suffix
+// together, keeping edges to dispatched nodes and the published prefix intact.
+pub fn ParallelTopLevel.refresh_unstarted_descs(
+    mut p: ParallelTopLevel
+    indices: [u64]
+    files: [TopLevelFileDesc]
+    current_index: u64
+) {
+    let first = p.indexed_len
+    for j in indices {
+        if j < current_index || p.states[j] != .Pending { continue }
+        let f = files[j]
+        p.ns_is_barrier[j] = !p.pre_registered_barriers.contains(j)
+            && (f.has_coordinator_form || f.has_deferred_coordinator_form)
+        p.class_cache_valid[j] = false
+        if j < first { first = j }
+    }
+    if first == p.indexed_len { return }
+    for dep in p.published_names.len()..p.indexed_len {
+        if p.dependents[dep].is_empty() { continue }
+        let old = std.mem.take(mut p.dependents[dep])
+        for j in old {
+            if j < first || p.states[j] != .Pending { p.dependents[dep].push(j) }
+        }
+    }
+    p.index_edges(first, files[first..p.indexed_len])
+}
+
+priv fn ParallelTopLevel.index_edges(mut p: ParallelTopLevel, start: u64, files: [TopLevelFileDesc]) {
     let published_count = p.published_names.len()
     let seen: Set<u64> = Set.new()
-    for off in 0..new_files.len() {
-        let j = old_len + off
-        let f = new_files[off]
+    for off in 0..files.len() {
+        let j = start + off
+        if p.states[j] != .Pending { continue }
+        let f = files[off]
+        p.unmet_deps[j] = 0
+        p.max_dep_index[j] = 0
         seen.clear()
         if f.has_coordinator_form || f.has_deferred_coordinator_form {
             for ri in 0..f.r#requires.len() {
@@ -615,7 +652,6 @@ pub fn ParallelTopLevel.extend_graph(mut p: ParallelTopLevel, new_files: [TopLev
             }
         }
     }
-    p.indexed_len = new_len
 }
 
 priv fn unwrap_meta(syntax: light_cljs.parser.SyntaxTree, node_in: light_cljs.parser.NodeId) -> light_cljs.parser.NodeId {

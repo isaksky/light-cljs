@@ -1609,11 +1609,16 @@ pub fn run_pool_worker_io_tracked_with_base(
 pub struct PoolWakeState {
     pub idle_eng: u64
     pub idle_plain: u64
+    pub admitted_eng: u64
     pub closed: bool
 }
 
 pub fn PoolWakeState.new() -> PoolWakeState {
-    PoolWakeState { idle_eng: 0, idle_plain: 0, closed: false }
+    PoolWakeState.with_admitted_eng(0xFFFF_FFFF_FFFF_FFFF)
+}
+
+pub fn PoolWakeState.with_admitted_eng(admitted_eng: u64) -> PoolWakeState {
+    PoolWakeState { idle_eng: 0, idle_plain: 0, admitted_eng, closed: false }
 }
 
 pub fn run_pool_worker_split_io_tracked_with_base(
@@ -1655,36 +1660,42 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
     move base_bbps: std.sync.Shared<Vec<u8>>
     eager_preboot: bool
 ) needs { light_cljs.build_services.ResourceIo } {
-    let can_eng = caps.bbps_fork_available && slot_id < caps.max_engine_workers
+    let eligible_eng = caps.bbps_fork_available && slot_id < caps.max_engine_workers
+    let init_admitted = std.sync.Shared.with_mutex(wake_state) { st => st.admitted_eng }
+    let can_eng = eligible_eng && slot_id < init_admitted
     let eng_first = can_eng && has_plain_workers
     let cb = light_cljs.compiler_reader.CoreBindings.new()
     let eng_slot = EngineWorkerSlot.inactive(slot_id, caps)
     let ws = light_cljs.analyzer.WorkerScratch.new()
     let pending_startup_ns: u64 = 0
     let pending_inits: u64 = 0
-    if can_eng && eager_preboot {
-        let ts0 = std.perf.now_ns()
-        let booted_opt: Option<light_cljs.macro_host.MacroHost> = .None
-        std.sync.Shared.with(base_bbps) { img =>
-            if !img.is_empty() {
-                if light_cljs.macro_host.MacroHost.from_bbps_bytes(img.view_of()) is .Ok(h0) {
-                    booted_opt = .Some(move h0)
+    // A worker initially limited to plain jobs can preboot on promotion,
+    // overlapping base-image installation with the coordinator's parses.
+    let preboot_pending = eager_preboot
+    loop {
+        if can_eng && preboot_pending {
+            preboot_pending = false
+            let ts0 = std.perf.now_ns()
+            let booted_opt: Option<light_cljs.macro_host.MacroHost> = .None
+            std.sync.Shared.with(base_bbps) { img =>
+                if !img.is_empty() {
+                    if light_cljs.macro_host.MacroHost.from_bbps_bytes(img.view_of()) is .Ok(h0) {
+                        booted_opt = .Some(move h0)
+                    }
                 }
             }
+            if move booted_opt is .Some(h0) {
+                h0.set_memory_limit(caps.macro_memory_limit)
+                h0.set_record_deltas(false)
+                light_cljs.analyzer.install_scoped_gensym_shim_io(mut h0)
+                eng_slot.host = .Some(move h0)
+                eng_slot.delta_mode = true
+                eng_slot.applied_deltas = 0
+                pending_startup_ns = std.perf.now_ns() - ts0
+                pending_inits = 1
+                std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
+            }
         }
-        if move booted_opt is .Some(h0) {
-            h0.set_memory_limit(caps.macro_memory_limit)
-            h0.set_record_deltas(false)
-            light_cljs.analyzer.install_scoped_gensym_shim_io(mut h0)
-            eng_slot.host = .Some(move h0)
-            eng_slot.delta_mode = true
-            eng_slot.applied_deltas = 0
-            pending_startup_ns = std.perf.now_ns() - ts0
-            pending_inits = 1
-            std.sync.Shared.with(live) { c => c.add_engines(1); c.add_handles(5) }
-        }
-    }
-    loop {
         if can_eng && du_eng_ch.try_recv() is .Ok(batch) {
             let startup_ns = pending_startup_ns
             let inits = pending_inits
@@ -1845,6 +1856,11 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
         let should_break = false
         let parked = false
         std.sync.Shared.with_mutex(wake_state) { st =>
+            // Admission and registration as a sleeper must be atomic.
+            if !can_eng && eligible_eng && slot_id < st.admitted_eng {
+                can_eng = true
+                eng_first = has_plain_workers
+            }
             let has_work = du_mfree_ch.len() > 0 || tl_plain_ch.len() > 0
                 || (can_eng && (du_eng_ch.len() > 0 || tl_eng_ch.len() > 0))
             if has_work {
@@ -1862,6 +1878,14 @@ pub fn run_pool_worker_split_io_tracked_with_base_preboot(
                 let _ = eng_wake.recv() catch { std.sync.ChannelClosed { .. } => break }
             } else {
                 let _ = plain_wake.recv() catch { std.sync.ChannelClosed { .. } => break }
+                if !can_eng && eligible_eng {
+                    std.sync.Shared.with_mutex(wake_state) { st =>
+                        if slot_id < st.admitted_eng {
+                            can_eng = true
+                            eng_first = has_plain_workers
+                        }
+                    }
+                }
             }
         }
     }
