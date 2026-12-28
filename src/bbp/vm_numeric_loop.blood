@@ -323,7 +323,7 @@ priv fn rec_global_read(
     }
     if members.len() >= 16 { return false }
     let gid = h.global_id.to_u64()
-    if gid >= h.objs.len() || h.objs[gid].frozen { return false }
+    if gid >= h.objs.len() || h.objs[gid].is_frozen() { return false }
     let .Some(pi) = h.get_prop_own_idx(gid, key) else { return false }
     let pr = h.objs[gid].props[pi]
     if !pr.writable || !bbp.vm.value.is_hole(pr.getter) || !bbp.vm.value.is_hole(pr.setter) {
@@ -551,7 +551,7 @@ pub fn record_loop(
                 } else {
                     if members.len() >= 16 { return false }
                     let gid = h.global_id.to_u64()
-                    if gid >= h.objs.len() || h.objs[gid].frozen { return false }
+                    if gid >= h.objs.len() || h.objs[gid].is_frozen() { return false }
                     let .Some(pi) = h.get_prop_own_idx(gid, key) else { return false }
                     let pr = h.objs[gid].props[pi]
                     if !pr.writable || !bbp.vm.value.is_hole(pr.getter) || !bbp.vm.value.is_hole(pr.setter) || !bbp.vm.value.is_number(pr.value) {
@@ -690,7 +690,7 @@ pub fn load_loop(mut t: bbp.vm.numeric_loop_types.NumericTrace, member_keys: [st
         let m = t.members[i]
         let oid = m.owner.to_u64()
         let sl = m.slot.to_u64()
-        if oid >= h.objs.len() || h.objs[oid].frozen || sl >= h.objs[oid].props.len() {
+        if oid >= h.objs.len() || h.objs[oid].is_frozen() || sl >= h.objs[oid].props.len() {
             return false
         }
         let pr = h.objs[oid].props[sl]
@@ -755,7 +755,9 @@ pub fn run_numeric_loop(mut lc: LoopCache, mut h: bbp.vm.eval_core.VmHeap, step_
         }
         for m in lc.trace.members {
             let v = lc.trace.regs[m.reg.to_u64()]
-            h.objs[m.owner.to_u64()].props[m.slot.to_u64()].value = bbp.vm.value.number(v)
+            let moid = m.owner.to_u64()
+            h.objs[moid].props[m.slot.to_u64()].value = bbp.vm.value.number(v)
+            h.note_prop_write(moid)
             lc.trace.regs[m.initial.to_u64()] = v
         }
         for cy in lc.trace.cycles {

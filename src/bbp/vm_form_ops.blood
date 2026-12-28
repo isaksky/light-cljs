@@ -955,9 +955,9 @@ pub fn seal_value(mut h: bbp.vm.eval_core.VmHeap, v: bbp.vm.value.Value) -> bbp.
     if !bbp.vm.value.is_object(v) { return v }
     let oid = bbp.vm.value.id(v).to_u64()
     if oid >= h.objs.len() { return v }
-    h.objs[oid].extensible = false
-    h.objs[oid].sealed = true
-    h.objs[oid].frozen = true
+    h.objs[oid].set_extensible(false)
+    h.objs[oid].set_sealed(true)
+    h.objs[oid].set_frozen(true)
     for p in mut h.objs[oid].props {
         p.writable = false
         p.configurable = false
@@ -982,18 +982,18 @@ pub fn seal_reachable(mut h: bbp.vm.eval_core.VmHeap, root: bbp.vm.value.Value, 
         let kind = h.objs[u].kind
         let do_seal = (kind is .Plain) || (kind is .Array) || (kind is .Cell)
             || (include_fns && ((kind is .Closure) || (kind is .BoundFn)))
-        if do_seal && !h.objs[u].frozen {
-            h.objs[u].extensible = false
-            h.objs[u].sealed = true
-            h.objs[u].frozen = true
-            if kind is .Cell { h.objs[u].cell_immutable = true }
+        if do_seal && !h.objs[u].is_frozen() {
+            h.objs[u].set_extensible(false)
+            h.objs[u].set_sealed(true)
+            h.objs[u].set_frozen(true)
+            if kind is .Cell { h.objs[u].set_cell_immutable(true) }
             for p in mut h.objs[u].props {
                 p.writable = false
                 p.configurable = false
             }
             sealed += 1
         }
-        if h.objs[u].cell_init && bbp.vm.value.is_object(h.objs[u].cell_val) {
+        if h.objs[u].is_cell_init() && bbp.vm.value.is_object(h.objs[u].cell_val) {
             queue.push(bbp.vm.value.id(h.objs[u].cell_val))
         }
         for ev in h.objs[u].elems {
@@ -1003,8 +1003,10 @@ pub fn seal_reachable(mut h: bbp.vm.eval_core.VmHeap, root: bbp.vm.value.Value, 
             if bbp.vm.value.is_object(pv.value) { queue.push(bbp.vm.value.id(pv.value)) }
         }
         if h.objs[u].captures_len > 0 {
-            for ci in 0..h.objs[u].captures_len {
-                let cv = h.captures[h.objs[u].captures_start + ci]
+            let cstart = h.objs[u].captures_start.to_u64()
+            let clen = h.objs[u].captures_len.to_u64()
+            for ci in 0..clen {
+                let cv = h.captures[cstart + ci]
                 if bbp.vm.value.is_object(cv) { queue.push(bbp.vm.value.id(cv)) }
             }
         }

@@ -546,15 +546,15 @@ pub fn trace(
             | .CaptureReadLoad { slot, .. }
             | .CaptureReadConst { slot, .. } => {
                 let cid = bbp.vm.value.id(plan.rows[frame.callee.to_u64()].value).to_u64()
-                if cid >= h.objs.len() || slot.to_u64() >= h.objs[cid].captures_len { return false }
-                let v = h.captures[h.objs[cid].captures_start + slot.to_u64()]
+                if cid >= h.objs.len() || slot.to_u64() >= h.objs[cid].captures_len.to_u64() { return false }
+                let v = h.captures[h.objs[cid].captures_start.to_u64() + slot.to_u64()]
                 if bbp.vm.value.is_hole(v) || bbp.vm.value.is_accessor(v) { return false }
                 s.stack.push(emit(mut plan, v, .Any, .Capture, frame.callee, -1, slot.to_i64(), 0))
             }
             .CapturePair { a, .. } => {
                 let cid = bbp.vm.value.id(plan.rows[frame.callee.to_u64()].value).to_u64()
-                if cid >= h.objs.len() || a.to_u64() >= h.objs[cid].captures_len { return false }
-                let v = h.captures[h.objs[cid].captures_start + a.to_u64()]
+                if cid >= h.objs.len() || a.to_u64() >= h.objs[cid].captures_len.to_u64() { return false }
+                let v = h.captures[h.objs[cid].captures_start.to_u64() + a.to_u64()]
                 if bbp.vm.value.is_hole(v) || bbp.vm.value.is_accessor(v) { return false }
                 s.stack.push(emit(mut plan, v, .Any, .Capture, frame.callee, -1, a.to_i64(), 0))
             }
@@ -563,7 +563,7 @@ pub fn trace(
                 let binding = plan.rows[x.to_u64()].value
                 if !bbp.vm.value.is_object(binding) { return false }
                 let oid = bbp.vm.value.id(binding).to_u64()
-                if oid >= h.objs.len() || !(h.objs[oid].kind is .Cell) || !h.objs[oid].cell_init {
+                if oid >= h.objs.len() || !(h.objs[oid].kind is .Cell) || !h.objs[oid].is_cell_init() {
                     return false
                 }
                 let cv = h.objs[oid].cell_val
@@ -805,14 +805,14 @@ pub fn execute_plan(
                 let cv = vals[st.left.to_u64()]
                 if !bbp.vm.value.is_object(cv) { return .None }
                 let oid = bbp.vm.value.id(cv).to_u64()
-                if oid >= h.objs.len() || st.index.to_u64() >= h.objs[oid].captures_len { return .None }
-                vals[st.out.to_u64()] = h.captures[h.objs[oid].captures_start + st.index.to_u64()]
+                if oid >= h.objs.len() || st.index.to_u64() >= h.objs[oid].captures_len.to_u64() { return .None }
+                vals[st.out.to_u64()] = h.captures[h.objs[oid].captures_start.to_u64() + st.index.to_u64()]
             }
             .Cell => {
                 let cv = vals[st.left.to_u64()]
                 if !bbp.vm.value.is_object(cv) { return .None }
                 let oid = bbp.vm.value.id(cv).to_u64()
-                if oid >= h.objs.len() || !(h.objs[oid].kind is .Cell) || !h.objs[oid].cell_init { return .None }
+                if oid >= h.objs.len() || !(h.objs[oid].kind is .Cell) || !h.objs[oid].is_cell_init() { return .None }
                 vals[st.out.to_u64()] = h.objs[oid].cell_val
             }
             .Field => {

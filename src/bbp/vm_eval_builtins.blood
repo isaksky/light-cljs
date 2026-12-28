@@ -408,7 +408,7 @@ priv fn make_array_iter_obj(mut h: bbp.vm.eval_core.VmHeap, move elems: Vec<bbp.
     let it_id = h.alloc_obj(.ArrayIter, .Some(h.obj_proto))
     h.objs[it_id.to_u64()].elems = move elems
     h.objs[it_id.to_u64()].iter_idx = 0
-    h.objs[it_id.to_u64()].cell_init = false
+    h.objs[it_id.to_u64()].set_cell_init(false)
     let next_id = h.alloc_obj(.NativeIterNext, .Some(h.fn_proto))
     h.set_prop_own_flags(it_id.to_u64(), "next", bbp.vm.value.object(next_id.to_i64()), false)
     def_sym_method(mut h, it_id, 0, B_ITER_SELF)
@@ -2034,6 +2034,7 @@ priv fn alloc_ta_backing(mut h: bbp.vm.eval_core.VmHeap, elem_kind: u8, length: 
     for _ in 0..blen { buf.push(0) }
     let bidx = h.buffers.len().to_u32()
     h.gc_buf_bytes += blen
+    h.alloc_bytes_since_gc += blen
     h.buffers.push(move buf)
     let buf_oid = h.alloc_obj(.JsArrayBuffer, .Some(h.ab_proto))
     h.objs[buf_oid.to_u64()].func_id = bidx
@@ -2366,8 +2367,7 @@ pub fn call_builtin(
         B_URI_ERROR => h.make_error_obj(h.uri_err_proto, "URIError", if bbp.vm.value.is_undefined(a0) { "" } else { bbp.vm.eval_core.to_str_utf8(h, a0) })
         B_EVAL_ERROR => h.make_error_obj(h.eval_err_proto, "EvalError", if bbp.vm.value.is_undefined(a0) { "" } else { bbp.vm.eval_core.to_str_utf8(h, a0) })
         B_MAP | B_WEAK_MAP => {
-            let mid = h.map_entries.len().to_u32()
-            h.map_entries.push([])
+            let mid = h.alloc_map_entries()
             let proto = if bid == B_WEAK_MAP {
                 let pv = h.get_prop(h.get_prop(bbp.vm.value.object(h.global_id.to_i64()), "WeakMap"), "prototype")
                 if bbp.vm.value.is_object(pv) { bbp.vm.value.id(pv) } else { h.map_proto }
@@ -2376,7 +2376,7 @@ pub fn call_builtin(
             }
             let oid = h.alloc_obj(.JsMap, .Some(proto))
             h.objs[oid.to_u64()].func_id = mid
-            h.objs[oid.to_u64()].cell_immutable = bid == B_WEAK_MAP
+            h.objs[oid.to_u64()].set_cell_immutable(bid == B_WEAK_MAP)
             if !bbp.vm.value.is_undefined(a0) && !bbp.vm.value.is_null(a0) {
                 if bbp.vm.value.is_object(a0) {
                     let a0_id = bbp.vm.value.id(a0).to_u64()
@@ -2407,8 +2407,7 @@ pub fn call_builtin(
             bbp.vm.value.object(oid.to_i64())
         }
         B_SET | B_WEAK_SET => {
-            let mid = h.map_entries.len().to_u32()
-            h.map_entries.push([])
+            let mid = h.alloc_map_entries()
             let proto = if bid == B_WEAK_SET {
                 let pv = h.get_prop(h.get_prop(bbp.vm.value.object(h.global_id.to_i64()), "WeakSet"), "prototype")
                 if bbp.vm.value.is_object(pv) { bbp.vm.value.id(pv) } else { h.set_proto }
@@ -2417,7 +2416,7 @@ pub fn call_builtin(
             }
             let oid = h.alloc_obj(.JsSet, .Some(proto))
             h.objs[oid.to_u64()].func_id = mid
-            h.objs[oid.to_u64()].cell_immutable = bid == B_WEAK_SET
+            h.objs[oid.to_u64()].set_cell_immutable(bid == B_WEAK_SET)
             if !bbp.vm.value.is_undefined(a0) && !bbp.vm.value.is_null(a0) {
                 let items: Vec<bbp.vm.value.Value> = if bbp.vm.value.is_object(a0) {
                     let a0_id = bbp.vm.value.id(a0).to_u64()
@@ -2552,9 +2551,9 @@ pub fn call_builtin(
                     h.ensure_closure_props(code, oid)
                 }
                 h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
-                h.objs[oid].frozen = true
-                h.objs[oid].sealed = true
-                h.objs[oid].extensible = false
+                h.objs[oid].set_frozen(true)
+                h.objs[oid].set_sealed(true)
+                h.objs[oid].set_extensible(false)
                 h.invalidate_prop_ics()
             }
             a0
@@ -2566,14 +2565,14 @@ pub fn call_builtin(
                     h.ensure_closure_props(code, oid)
                 }
                 h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
-                h.objs[oid].sealed = true
-                h.objs[oid].extensible = false
+                h.objs[oid].set_sealed(true)
+                h.objs[oid].set_extensible(false)
                 h.invalidate_prop_ics()
             }
             a0
         }
-        B_OBJ_IS_FROZEN => bbp.vm.value.boolean(!bbp.vm.value.is_object(a0) || h.objs[bbp.vm.value.id(a0).to_u64()].frozen)
-        B_OBJ_IS_SEALED => bbp.vm.value.boolean(!bbp.vm.value.is_object(a0) || h.objs[bbp.vm.value.id(a0).to_u64()].sealed)
+        B_OBJ_IS_FROZEN => bbp.vm.value.boolean(!bbp.vm.value.is_object(a0) || h.objs[bbp.vm.value.id(a0).to_u64()].is_frozen())
+        B_OBJ_IS_SEALED => bbp.vm.value.boolean(!bbp.vm.value.is_object(a0) || h.objs[bbp.vm.value.id(a0).to_u64()].is_sealed())
         B_OBJ_PREVENT_EXT => {
             if bbp.vm.value.is_object(a0) {
                 let oid = bbp.vm.value.id(a0).to_u64()
@@ -2581,12 +2580,12 @@ pub fn call_builtin(
                     h.ensure_closure_props(code, oid)
                 }
                 h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
-                h.objs[oid].extensible = false
+                h.objs[oid].set_extensible(false)
                 h.invalidate_prop_ics()
             }
             a0
         }
-        B_OBJ_IS_EXT => bbp.vm.value.boolean(bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].extensible)
+        B_OBJ_IS_EXT => bbp.vm.value.boolean(bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].is_extensible())
         B_OBJ_KEYS | B_OBJ_GET_OWN_NAMES => {
             if bbp.vm.value.is_object(a0) && h.objs[bbp.vm.value.id(a0).to_u64()].kind is .JsProxy {
                 let .Some((target, handler)) = h.check_proxy(a0, "ownKeys") else { return bbp.vm.value.js_undefined() }
@@ -2796,6 +2795,7 @@ pub fn call_builtin(
                     if h.has_prop(a2, "writable") { h.objs[oid].props[pi].writable = w }
                     if h.has_prop(a2, "enumerable") { h.objs[oid].props[pi].enumerable = e }
                     if h.has_prop(a2, "configurable") { h.objs[oid].props[pi].configurable = c }
+                    h.note_prop_write(oid)
                     h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
                 } else {
                     h.obj_push_prop(oid, bbp.vm.eval_core.make_prop(key, sym_id, v, bbp.vm.eval_core.PropAttrs { writable: w, enumerable: e, configurable: c }))
@@ -2992,7 +2992,7 @@ pub fn call_builtin(
                 }
             }
             if h.objs[oid].kind is .Closure {
-                if (h.objs[oid].cell_init && ks == "prototype") || (h.objs[oid].cell_immutable && ks == "name") {
+                if (h.objs[oid].is_cell_init() && ks == "prototype") || (h.objs[oid].is_cell_immutable() && ks == "name") {
                     return bbp.vm.value.boolean(true)
                 }
             }
@@ -3021,7 +3021,7 @@ pub fn call_builtin(
                 }
             }
             if h.objs[oid].kind is .Closure {
-                if (h.objs[oid].cell_init && ks == "prototype") || (h.objs[oid].cell_immutable && ks == "name") {
+                if (h.objs[oid].is_cell_init() && ks == "prototype") || (h.objs[oid].is_cell_immutable() && ks == "name") {
                     return bbp.vm.value.boolean(true)
                 }
             }
@@ -3070,8 +3070,8 @@ pub fn call_builtin(
                 .Array => "Array"
                 .Closure | .Builtin | .BoundFn | .NativeIterNext => "Function"
                 .Arguments => "Arguments"
-                .JsMap => if h.objs[oid].cell_immutable { "WeakMap" } else { "Map" }
-                .JsSet => if h.objs[oid].cell_immutable { "WeakSet" } else { "Set" }
+                .JsMap => if h.objs[oid].is_cell_immutable() { "WeakMap" } else { "Map" }
+                .JsSet => if h.objs[oid].is_cell_immutable() { "WeakSet" } else { "Set" }
                 .JsDate => "Date"
                 .JsRegExp => "RegExp"
                 .JsArrayBuffer => "ArrayBuffer"
@@ -5108,6 +5108,7 @@ pub fn call_builtin(
             for _ in 0..len { buf.push(0) }
             let bidx = h.buffers.len().to_u32()
             h.gc_buf_bytes += len
+            h.alloc_bytes_since_gc += len
             h.buffers.push(move buf)
             let oid = h.alloc_obj(.JsArrayBuffer, .Some(h.ab_proto))
             h.objs[oid.to_u64()].func_id = bidx
@@ -5139,21 +5140,21 @@ pub fn call_builtin(
             }
             let oid = h.alloc_obj(.JsDataView, .Some(h.dv_proto))
             h.objs[oid.to_u64()].func_id = bidx
-            h.objs[oid.to_u64()].captures_start = off
-            h.objs[oid.to_u64()].captures_len = view_len
+            h.objs[oid.to_u64()].captures_start = off.to_u32()
+            h.objs[oid.to_u64()].captures_len = view_len.to_u32()
             bbp.vm.value.object(oid.to_i64())
         }
         B_DV_P_BYTE_LEN => {
             if !bbp.vm.value.is_object(recv) || !(h.objs[bbp.vm.value.id(recv).to_u64()].kind is .JsDataView) {
                 return bbp.vm.value.number(0.0f64)
             }
-            bbp.vm.value.number(h.objs[bbp.vm.value.id(recv).to_u64()].captures_len.to_f64())
+            bbp.vm.value.number(h.objs[bbp.vm.value.id(recv).to_u64()].captures_len.to_u64().to_f64())
         }
         B_DV_P_GET_INT32 | B_DV_P_GET_UINT32 => {
             let dv_id = bbp.vm.value.id(recv).to_u64()
             let bidx = h.objs[dv_id].func_id.to_u64()
-            let base = h.objs[dv_id].captures_start
-            let vlen = h.objs[dv_id].captures_len
+            let base = h.objs[dv_id].captures_start.to_u64()
+            let vlen = h.objs[dv_id].captures_len.to_u64()
             let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
             if off + 4 > vlen {
                 return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
@@ -5169,8 +5170,8 @@ pub fn call_builtin(
         B_DV_P_SET_INT32 | B_DV_P_SET_UINT32 => {
             let dv_id = bbp.vm.value.id(recv).to_u64()
             let bidx = h.objs[dv_id].func_id.to_u64()
-            let base = h.objs[dv_id].captures_start
-            let vlen = h.objs[dv_id].captures_len
+            let base = h.objs[dv_id].captures_start.to_u64()
+            let vlen = h.objs[dv_id].captures_len.to_u64()
             let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
             if off + 4 > vlen {
                 return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
@@ -5183,8 +5184,8 @@ pub fn call_builtin(
         B_DV_P_GET_FLOAT64 => {
             let dv_id = bbp.vm.value.id(recv).to_u64()
             let bidx = h.objs[dv_id].func_id.to_u64()
-            let base = h.objs[dv_id].captures_start
-            let vlen = h.objs[dv_id].captures_len
+            let base = h.objs[dv_id].captures_start.to_u64()
+            let vlen = h.objs[dv_id].captures_len.to_u64()
             let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
             if off + 8 > vlen {
                 return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
@@ -5205,8 +5206,8 @@ pub fn call_builtin(
         B_DV_P_SET_FLOAT64 => {
             let dv_id = bbp.vm.value.id(recv).to_u64()
             let bidx = h.objs[dv_id].func_id.to_u64()
-            let base = h.objs[dv_id].captures_start
-            let vlen = h.objs[dv_id].captures_len
+            let base = h.objs[dv_id].captures_start.to_u64()
+            let vlen = h.objs[dv_id].captures_len.to_u64()
             let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
             if off + 8 > vlen {
                 return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
@@ -5227,8 +5228,8 @@ pub fn call_builtin(
         B_DV_P_GET_UINT8 => {
             let dv_id = bbp.vm.value.id(recv).to_u64()
             let bidx = h.objs[dv_id].func_id.to_u64()
-            let base = h.objs[dv_id].captures_start
-            let vlen = h.objs[dv_id].captures_len
+            let base = h.objs[dv_id].captures_start.to_u64()
+            let vlen = h.objs[dv_id].captures_len.to_u64()
             let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
             if off >= vlen {
                 return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
@@ -5238,8 +5239,8 @@ pub fn call_builtin(
         B_DV_P_SET_UINT8 => {
             let dv_id = bbp.vm.value.id(recv).to_u64()
             let bidx = h.objs[dv_id].func_id.to_u64()
-            let base = h.objs[dv_id].captures_start
-            let vlen = h.objs[dv_id].captures_len
+            let base = h.objs[dv_id].captures_start.to_u64()
+            let vlen = h.objs[dv_id].captures_len.to_u64()
             let off = bbp.vm.eval_core.to_uint32(bbp.vm.eval_core.to_number(h, a0)).to_u64()
             if off >= vlen {
                 return h.throw_error(h.range_err_proto, "RangeError", "Offset is outside the bounds of the DataView")
@@ -5947,7 +5948,7 @@ pub fn call_builtin(
                 }
             }
             h.objs[it_id.to_u64()].iter_idx = 0
-            h.objs[it_id.to_u64()].cell_init = false
+            h.objs[it_id.to_u64()].set_cell_init(false)
             let next_id = h.alloc_obj(.NativeIterNext, .Some(h.fn_proto))
             h.set_prop_own_flags(it_id.to_u64(), "next", bbp.vm.value.object(next_id.to_i64()), true)
             bbp.vm.value.object(it_id.to_i64())

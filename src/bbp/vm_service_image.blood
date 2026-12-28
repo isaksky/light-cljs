@@ -965,26 +965,100 @@ pub fn encode(snap: bbp.vm.snapshot.VmSnapshot) -> Vec<u8> {
         out.push_u32_le(f.text_start)
         out.push_u32_le(f.text_end)
     }
-    out.push_u32_le(snap.ins.len().to_u32())
+    let has_cold = !snap.cold_ins_bytes.is_empty()
+        && snap.cold_fn_offs.len() == snap.functions.len()
+        && snap.cold_fn_lens.len() == snap.functions.len()
+    let ins_total = if has_cold { snap.header.ins_count } else { snap.ins.len() }
+    out.push_u32_le(ins_total.to_u32())
     let ins_bytes_len_pos = out.len()
     out.push_u32_le(0)
     let ins_data_start = out.len()
-    let ins_starts: Vec<u32> = Vec.with_capacity(snap.ins.len() + 1)
-    for ins in snap.ins {
+    if !has_cold {
+        let ins_starts: Vec<u32> = Vec.with_capacity(snap.ins.len() + 1)
+        for ins in snap.ins {
+            ins_starts.push((out.len() - ins_data_start).to_u32())
+            write_ins(mut out, ins)
+        }
         ins_starts.push((out.len() - ins_data_start).to_u32())
-        write_ins(mut out, ins)
+        let ins_byte_len = (out.len() - ins_data_start).to_u32()
+        out.push_u32_le(snap.functions.len().to_u32())
+        for f in snap.functions {
+            let s_idx = f.start.to_u64()
+            let e_idx = s_idx + f.count.to_u64()
+            let off = ins_starts[s_idx]
+            let len = ins_starts[e_idx] - off
+            out.push_u32_le(off)
+            out.push_u32_le(len)
+        }
+        let _ = ins_byte_len
+    } else {
+        let n_fns = snap.functions.len()
+        let order: Vec<u64> = Vec.with_capacity(n_fns)
+        for fi in 0..n_fns { order.push(fi) }
+        let sorted = for i in 1..n_fns {
+            if snap.functions[i].start < snap.functions[i - 1].start {
+                break false
+            }
+        } else { true }
+        if !sorted {
+            order.sort_by { a, b =>
+                let sa = snap.functions[a].start
+                let sb = snap.functions[b].start
+                if sa < sb { .Less } else if sa > sb { .Greater } else if a < b { .Less } else { .Greater }
+            }
+        }
+        let fn_offs: Vec<u32> = std.Vec.filled(n_fns, 0u32)
+        let fn_lens: Vec<u32> = std.Vec.filled(n_fns, 0u32)
+        let cursor: u64 = 0
+        for oi in 0..n_fns {
+            let fi = order[oi]
+            let f = snap.functions[fi]
+            let s_idx = f.start.to_u64()
+            let e_idx = s_idx + f.count.to_u64()
+            if s_idx > cursor {
+                for ii in cursor..s_idx {
+                    if ii < snap.ins.len() {
+                        write_ins(mut out, snap.ins[ii])
+                    } else {
+                        write_ins(mut out, bbp.vm.code.Ins.Undefined)
+                    }
+                }
+                cursor = s_idx
+            }
+            let f_off = (out.len() - ins_data_start).to_u32()
+            let co = snap.cold_fn_offs[fi]
+            if co != bbp.vm.code.COLD_THAWED {
+                let st = co.to_u64()
+                let ln = snap.cold_fn_lens[fi].to_u64()
+                out.push_bytes(snap.cold_ins_bytes[st..(st + ln)])
+            } else {
+                for ii in s_idx..e_idx {
+                    write_ins(mut out, snap.ins[ii])
+                }
+            }
+            let f_len = (out.len() - ins_data_start).to_u32() - f_off
+            fn_offs[fi] = f_off
+            fn_lens[fi] = f_len
+            if e_idx > cursor { cursor = e_idx }
+        }
+        if cursor < ins_total {
+            for ii in cursor..ins_total {
+                if ii < snap.ins.len() {
+                    write_ins(mut out, snap.ins[ii])
+                } else {
+                    write_ins(mut out, bbp.vm.code.Ins.Undefined)
+                }
+            }
+        }
+        let ins_byte_len = (out.len() - ins_data_start).to_u32()
+        out.push_u32_le(n_fns.to_u32())
+        for fi in 0..n_fns {
+            out.push_u32_le(fn_offs[fi])
+            out.push_u32_le(fn_lens[fi])
+        }
+        let _ = ins_byte_len
     }
-    ins_starts.push((out.len() - ins_data_start).to_u32())
-    let ins_byte_len = (out.len() - ins_data_start).to_u32()
-    out.push_u32_le(snap.functions.len().to_u32())
-    for f in snap.functions {
-        let s_idx = f.start.to_u64()
-        let e_idx = s_idx + f.count.to_u64()
-        let off = ins_starts[s_idx]
-        let len = ins_starts[e_idx] - off
-        out.push_u32_le(off)
-        out.push_u32_le(len)
-    }
+    let ins_byte_len = (out.len() - ins_data_start - 4 - snap.functions.len() * 8).to_u32()
     write_u32s(mut out, snap.children)
     write_u16s(mut out, snap.code_units)
     out.push_u32_le(snap.sites.len().to_u32())
@@ -1651,15 +1725,25 @@ priv fn fail_ctrl_none<T>(mut ctrl: bbp.vm.snapshot.SnapControl, err: bbp.vm.sna
     .None
 }
 
+pub fn validate_checksum(data: [u8]) -> bool {
+    if data.len() < 16 { return false }
+    if data[0] != 'B' || data[1] != 'B' || data[2] != 'P' || data[3] != 'S' {
+        return false
+    }
+    if le_u32(data, 4) != FORMAT_VERSION { return false }
+    let want_sum = le_u64(data, 8)
+    fnv1a_bytes(data[16..data.len()]) == want_sum
+}
+
 pub fn decode(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.snapshot.VmSnapshot> {
-    decode_mode(data, false, mut ctrl)
+    decode_mode(data, false, false, mut ctrl)
 }
 
 pub fn decode_lazy(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.snapshot.VmSnapshot> {
-    decode_mode(data, true, mut ctrl)
+    decode_mode(data, true, false, mut ctrl)
 }
 
-priv fn decode_mode(data: [u8], lazy: bool, mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.snapshot.VmSnapshot> {
+priv fn decode_mode(data: [u8], lazy: bool, trusted_checksum: bool, mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.snapshot.VmSnapshot> {
     if data.len() < 16 { return fail_ctrl(mut ctrl, .Length) }
     if data[0] != 'B' || data[1] != 'B' || data[2] != 'P' || data[3] != 'S' {
         return fail_ctrl(mut ctrl, .Version)
@@ -1789,7 +1873,11 @@ priv fn decode_mode(data: [u8], lazy: bool, mut ctrl: bbp.vm.snapshot.SnapContro
     if at != data.len() {
         return fail_ctrl(mut ctrl, .Length)
     }
-    if !bbp.vm.snapshot.validate(snap, mut ctrl) {
+    if trusted_checksum {
+        if !bbp.vm.snapshot.validate_header_and_realm(snap, mut ctrl) {
+            return .None
+        }
+    } else if !bbp.vm.snapshot.validate(snap, mut ctrl) {
         return .None
     }
     snap.validated = true
@@ -1808,6 +1896,14 @@ pub fn freeze_js(source: [u8], step_limit: i64, mut ctrl: bbp.vm.snapshot.SnapCo
 }
 
 pub fn install_image(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.eval_core.SessionVm> {
-    let .Some(snap) = decode_mode(data, true, mut ctrl) else { return .None }
+    let .Some(snap) = decode_mode(data, true, false, mut ctrl) else { return .None }
+    bbp.vm.snapshot.into_session(move snap, mut ctrl)
+}
+
+// Fast install path for checksum-verified self-generated cache images:
+// verifies magic, format version, FNV-1a checksum, section bounds, and header/realm
+// invariants, skipping the redundant O(heap) cross-link validation walk.
+pub fn install_trusted_image(data: [u8], mut ctrl: bbp.vm.snapshot.SnapControl) -> Option<bbp.vm.eval_core.SessionVm> {
+    let .Some(snap) = decode_mode(data, true, true, mut ctrl) else { return .None }
     bbp.vm.snapshot.into_session(move snap, mut ctrl)
 }
