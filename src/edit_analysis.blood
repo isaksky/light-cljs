@@ -89,6 +89,7 @@ pub struct LocalFacts {
     pub captured: bool
     pub stored: bool
     pub loop_binding: bool
+    pub assigned: bool
     scope: Scope
 }
 
@@ -99,6 +100,7 @@ priv fn default_local_facts() -> LocalFacts {
         captured: false,
         stored: false,
         loop_binding: false,
+        assigned: false,
         scope: default_scope()
     }
 }
@@ -429,6 +431,11 @@ priv fn index_uses(
             .Store => ea.exprs[id.index].uses.stored = true
             _ => {}
         }
+        if prog.exprs[id.index].kind is .SetGlobal { target, .. } {
+            if prog.exprs[target.index].kind is .Local(loc) {
+                ea.locals[loc.index].assigned = true
+            }
+        }
         if prog.exprs[id.index].kind is .Local(local) {
             let lidx = local.index
             ea.exprs[id.index].may_have_effects =
@@ -636,6 +643,11 @@ priv fn index_uses(
             }
         }
         let uses = ea.exprs[id.index].uses
+        if prog.exprs[id.index].kind is .SetGlobal { target, .. } {
+            if prog.exprs[target.index].kind is .Local(loc) {
+                ea.locals[loc.index].assigned = true
+            }
+        }
         if prog.exprs[id.index].kind is .Local(local) {
             if ea.locals[local.index].init is .Some(init) {
                 ea.locals[local.index].stored = ea.locals[local.index].stored || uses.stored
@@ -1077,20 +1089,26 @@ priv fn keyword_batch(
     items: [light_cljs.ir.ExprId]
 ) -> Option<(light_cljs.ir.ExprId, Vec<light_cljs.ir.ExprId>)> {
     let input = ea.get(base)
+    let local_base = match prog.exprs[base.index].kind {
+        .Local(loc) => !ea.locals[loc.index].assigned
+        _ => false
+    }
     let origin_ok = match input.origin {
         .Nil | .ArrayMap | .HashMap => true
         _ => false
     }
-    if !origin_ok || input.may_have_effects {
+    if input.may_have_effects || (!origin_ok && !local_base) {
         return .None
     }
-    match input.uses.sole_receiver() {
-        .Some(sr) => {
-            if sr != call_in {
-                return .None
+    if !local_base {
+        match input.uses.sole_receiver() {
+            .Some(sr) => {
+                if sr != call_in {
+                    return .None
+                }
             }
+            .None => return .None
         }
-        .None => return .None
     }
 
     let args: Vec<light_cljs.ir.ExprId> = [base]
@@ -1101,7 +1119,11 @@ priv fn keyword_batch(
     loop {
         let value = ea.get(call)
         let .Some(edit) = value.edit else { return .None }
-        if edit.dispatch != .Native {
+        if !local_base {
+            if edit.dispatch != .Native {
+                return .None
+            }
+        } else if value.uses.crosses_boundary {
             return .None
         }
         if !is_assoc_valid(prog, call) {
@@ -1128,7 +1150,7 @@ priv fn keyword_batch(
             }
             if call != first {
                 if prog.exprs[item.index].kind is .Local(local) {
-                    if inf.pinned(local) {
+                    if ea.locals[local.index].assigned || (!local_base && inf.pinned(local)) {
                         return .None
                     }
                 }
@@ -1149,7 +1171,10 @@ priv fn keyword_batch(
         if !next_ok {
             break
         }
-        if !edit.unobserved {
+        if !local_base && !edit.unobserved {
+            return .None
+        }
+        if local_base && ea.get(next).uses.crosses_boundary {
             return .None
         }
         call = next
@@ -1159,7 +1184,7 @@ priv fn keyword_batch(
         return .None
     }
 
-    if !ea.get(call).scalar_values && (input.origin == .HashMap || items.len() / 2 + keys.len() > 8) {
+    if !local_base && !ea.get(call).scalar_values && (input.origin == .HashMap || items.len() / 2 + keys.len() > 8) {
         let p: u64 = 0
         while p < items.len() {
             if prog.exprs[items[p].index].kind is .Keyword(_) {
@@ -1215,6 +1240,7 @@ pub fn keyword_assocs(
         match prog.exprs[base.index].kind {
             .Nil => base_ok = true
             .Map(_) => base_ok = true
+            .Local(_) => base_ok = true
             .Call { callee, .. } => {
                 match prog.exprs[callee.index].kind {
                     .CoreFn(.ArrayMap) | .CoreFn(.HashMap) => base_ok = true
@@ -1234,7 +1260,7 @@ pub fn keyword_assocs(
             break
         }
         let res: Option<(light_cljs.ir.ExprId, Vec<light_cljs.ir.ExprId>)> = match prog.exprs[base.index].kind {
-            .Nil => keyword_batch(idx_ea, prog, inf, outer[0], base, empty_items.view_of())
+            .Nil | .Local(_) => keyword_batch(idx_ea, prog, inf, outer[0], base, empty_items.view_of())
             .Map(items) => keyword_batch(idx_ea, prog, inf, outer[0], base, prog.expr_slice(items))
             .Call { args, .. } => keyword_batch(idx_ea, prog, inf, outer[0], base, prog.expr_slice(args))
             _ => .None

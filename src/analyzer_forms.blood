@@ -3710,6 +3710,52 @@ priv fn an_collect_method_captures(
     captures
 }
 
+priv fn an_node_has_free_recur(a: Analyzer, nid: light_cljs.parser.NodeId) -> bool {
+    match a.nodes[nid.index].kind {
+        .Collection { kind: .AnonymousFn, .. } => false
+        .Collection { kind: .List, children } => {
+            if children.is_empty() {
+                return false
+            }
+            if a.nodes[children[0].index].kind is .Symbol {
+                let head = an_spelling(a, children[0])
+                if head == "recur" {
+                    return true
+                }
+                if head == "fn" || head == "fn*" || head == "quote" {
+                    return false
+                }
+                if head == "loop" || head == "loop*" {
+                    if children.len() >= 2 {
+                        return an_node_has_free_recur(a, children[1])
+                    }
+                    return false
+                }
+            }
+            for i in 0..children.len() {
+                if an_node_has_free_recur(a, children[i]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Collection { children, .. } => {
+            for i in 0..children.len() {
+                if an_node_has_free_recur(a, children[i]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Prefix { kind: .Quote, .. } => false
+        .Prefix { form, .. } => an_node_has_free_recur(a, form)
+        .Metadata { metadata, target } => an_node_has_free_recur(a, metadata) || an_node_has_free_recur(a, target)
+        .Tagged { form, .. } => an_node_has_free_recur(a, form)
+        .NamespacedMap { map, .. } => an_node_has_free_recur(a, map)
+        _ => false
+    }
+}
+
 priv fn an_direct_for(
     mut a: Analyzer,
     sp: light_cljs.tokenizer.Span,
@@ -3718,269 +3764,43 @@ priv fn an_direct_for(
     body_nid: light_cljs.parser.NodeId,
     context: light_cljs.ir.ExprContext
 ) -> light_cljs.ir.ExprId needs { ResolutionBase, light_cljs.build_services.ResourceIo, light_cljs.host_evaluator.ScriptHost } fails { light_cljs.ir.AnalysisError } {
-    // Match `sequence_for` / `emit_for` + `when-let` gensym prefix/order in `native_core_macros.blood`.
-    let iter_name = a.native_gs.alloc("iter")
-    let seq_name = a.native_gs.alloc("seq")
-    let idx_name = a.native_gs.alloc("index")
-    let buf_name = a.native_gs.alloc("buffer")
-    let wl_temp_name = a.native_gs.alloc("binding")
-    let body_ctx: light_cljs.ir.ExprContext = if context == .Value { .Return } else { context }
-    a.scopes.push([])
+    // Plain single-binding `(for [x coll] body)` with no modifiers lowers to
+    // `(cljs.core/map (fn [x] body) coll)` so `body` is analyzed and emitted once.
+    let coll_e = an_non_tail_form(mut a, coll_nid, .Value)?
     let prev_r = a.recur_target
     let prev_async = a.asynchronous
-    let res = try {
-        let fn_expr: light_cljs.ir.ExprId = {
-            a.scopes.push([])
-            let fn_res = try {
-                let iter_self_lid = an_push_temp_local(mut a, iter_name, sp)
-                a.local_kinds.insert(iter_self_lid, LocalKindInfo { kind: .Fn, argument: .None })
-                let outer_m = an_collect_outer_locals(a)
-                let first_expr_m = a.program.exprs.len()
-                a.scopes.push([])
-                let m_res = try {
-                    let param_s_lid = an_push_temp_local(mut a, seq_name, sp)
-                    a.local_kinds.insert(param_s_lid, LocalKindInfo { kind: .Arg, argument: .Some(0) })
-                    let fn_target = an_new_recur_target(mut a, [param_s_lid], false)
-                    a.program.recur_targets[an_recur_idx(a, fn_target)].argument_slots = [.Some(0)]
-                    // `(lazy-seq ...)` thunk
-                    a.asynchronous = false
-                    let outer_thunk = an_collect_outer_locals(a)
-                    let first_expr_thunk = a.program.exprs.len()
-                    a.scopes.push([])
-                    let thunk_res = try {
-                        let thunk_target = an_new_recur_target(mut a, [], false)
-                        a.program.recur_targets[an_recur_idx(a, thunk_target)].argument_slots = []
-                        // `(loop* [s s] (when-let [s (seq s)] ...))`
-                        a.scopes.push([])
-                        let loop_res = try {
-                            let s_init = an_push(mut a, .Local(param_s_lid), sp, .Value)
-                            let loop_s_lid = an_push_temp_local(mut a, seq_name, sp)
-                            a.local_kinds.insert(loop_s_lid, LocalKindInfo { kind: .Loop, argument: .None })
-                            let outer_loop_target = an_new_recur_target(mut a, [loop_s_lid], false)
-                            a.recur_target = .Some(outer_loop_target)
-                            a.scopes.push([])
-                            let wl_res = try {
-                                let seq_c1 = an_push(mut a, .CoreFn(.Seq), sp, .Value)
-                                let ls_arg = an_push(mut a, .Local(loop_s_lid), sp, .Value)
-                                let sq_sp = an_push_expr1(mut a, ls_arg)
-                                let sq_e = an_push(mut a, .Call { callee: seq_c1, args: sq_sp }, sp, .Value)
-                                let wl_lid = an_push_temp_local(mut a, wl_temp_name, sp)
-                                let wl_test = an_push(mut a, .Local(wl_lid), sp, .Value)
-                                let wl_yes: light_cljs.ir.ExprId = {
-                                    a.scopes.push([])
-                                    let wy_res = try {
-                                        let wl_init = an_push(mut a, .Local(wl_lid), sp, .Value)
-                                        let s_lid = an_push_temp_local(mut a, seq_name, sp)
-                                        let cs_c = an_push(mut a, .CoreFn(.IsChunkedSeq), sp, .Value)
-                                        let cs_a = an_push(mut a, .Local(s_lid), sp, .Value)
-                                        let cs_sp = an_push_expr1(mut a, cs_a)
-                                        let cs_test = an_push(mut a, .Call { callee: cs_c, args: cs_sp }, sp, .Value)
-                                        // Chunk branch
-                                        let chunk_branch: light_cljs.ir.ExprId = {
-                                            a.scopes.push([])
-                                            let cb_res = try {
-                                                let cf_c = an_push(mut a, .CoreFn(.ChunkFirst), sp, .Value)
-                                                let cf_a = an_push(mut a, .Local(s_lid), sp, .Value)
-                                                let cf_sp = an_push_expr1(mut a, cf_a)
-                                                let cf_e = an_push(mut a, .Call { callee: cf_c, args: cf_sp }, sp, .Value)
-                                                let c_lid = an_push_temp_local(mut a, "c__0_3__auto__", sp)
-                                                let cnt_c = an_push(mut a, .CoreFn(.Count), sp, .Value)
-                                                let cnt_a = an_push(mut a, .Local(c_lid), sp, .Value)
-                                                let cnt_sp = an_push_expr1(mut a, cnt_a)
-                                                let cnt_e = an_push(mut a, .Call { callee: cnt_c, args: cnt_sp }, sp, .Value)
-                                                let sz_lid = an_push_temp_local(mut a, "size__0_4__auto__", sp)
-                                                let cbuf_c = an_push(mut a, .CoreFn(.ChunkBuffer), sp, .Value)
-                                                let cbuf_a = an_push(mut a, .Local(sz_lid), sp, .Value)
-                                                let cbuf_sp = an_push_expr1(mut a, cbuf_a)
-                                                let cbuf_e = an_push(mut a, .Call { callee: cbuf_c, args: cbuf_sp }, sp, .Value)
-                                                let buf_lid = an_push_temp_local(mut a, buf_name, sp)
-                                                let bool_c = an_push(mut a, .CoreFn(.Boolean), sp, .Value)
-                                                let inner_loop_e: light_cljs.ir.ExprId = {
-                                                    a.scopes.push([])
-                                                    let il_res = try {
-                                                        let z_e = an_push(mut a, .Number(0.0), sp, .Value)
-                                                        let idx_lid = an_push_temp_local(mut a, idx_name, sp)
-                                                        a.local_kinds.insert(idx_lid, LocalKindInfo { kind: .Loop, argument: .None })
-                                                        let idx_target = an_new_recur_target(mut a, [idx_lid], false)
-                                                        a.program.recur_targets[an_recur_idx(a, idx_target)].used = true
-                                                        a.recur_target = .Some(idx_target)
-                                                        let lt_c = an_push(mut a, .CoreFn(.Less), sp, .Value)
-                                                        let lt_a = an_push(mut a, .Local(idx_lid), sp, .Value)
-                                                        let lt_b = an_push(mut a, .Local(sz_lid), sp, .Value)
-                                                        let lt_sp = an_push_expr2(mut a, lt_a, lt_b)
-                                                        let lt_e = an_push(mut a, .Call { callee: lt_c, args: lt_sp }, sp, .Value)
-                                                        let il_yes: light_cljs.ir.ExprId = {
-                                                            a.scopes.push([])
-                                                            let iy_res = try {
-                                                                let nth_c = an_push(mut a, .CoreFn(.NthProtocol), sp, .Value)
-                                                                let na = an_push(mut a, .Local(c_lid), sp, .Value)
-                                                                let nb = an_push(mut a, .Local(idx_lid), sp, .Value)
-                                                                let nth_sp = an_push_expr2(mut a, na, nb)
-                                                                let nth_e = an_push(mut a, .Call { callee: nth_c, args: nth_sp }, sp, .Value)
-                                                                let user_lid = an_bind(mut a, bind_nid)?
-                                                                let ca_c = an_push(mut a, .CoreFn(.ChunkAppend), sp, .Value)
-                                                                let ca_b = an_push(mut a, .Local(buf_lid), sp, .Value)
-                                                                let body_v1 = an_non_tail_form(mut a, body_nid, .Value)?
-                                                                let ca_sp = an_push_expr2(mut a, ca_b, body_v1)
-                                                                let ca_e = an_push(mut a, .Call { callee: ca_c, args: ca_sp }, sp, .Discard)
-                                                                let inc_c = an_push(mut a, .CoreFn(.Inc), sp, .Value)
-                                                                let inc_a = an_push(mut a, .Local(idx_lid), sp, .Value)
-                                                                let inc_sp = an_push_expr1(mut a, inc_a)
-                                                                let inc_e = an_push(mut a, .Call { callee: inc_c, args: inc_sp }, sp, .Value)
-                                                                let rec_sp = an_push_expr1(mut a, inc_e)
-                                                                let rec_e = an_push(mut a, .Recur { target: idx_target, args: rec_sp }, sp, .Return)
-                                                                let do_sp = an_push_expr2(mut a, ca_e, rec_e)
-                                                                let do_e = an_push(mut a, .Do(do_sp), sp, .Return)
-                                                                let li_sp = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: user_lid, init: nth_e })
-                                                                an_push(mut a, .Let { bindings: li_sp, body: do_e }, sp, .Return)
-                                                            }
-                                                            a.scopes.pop() catch { std.NotFound { .. } => [] }
-                                                            iy_res?
-                                                        }
-                                                        let il_no = an_push(mut a, .Bool(true), sp, .Return)
-                                                        let il_if = an_push(mut a, .If { test_expr: lt_e, yes: il_yes, no: il_no }, sp, .Return)
-                                                        let ild_sp = an_push_expr1(mut a, il_if)
-                                                        let il_do = an_push(mut a, .Do(ild_sp), sp, .Return)
-                                                        let il_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: idx_lid, init: z_e })
-                                                        an_push(mut a, .Loop { target: idx_target, bindings: il_li, body: il_do }, sp, .Value)
-                                                    }
-                                                    a.scopes.pop() catch { std.NotFound { .. } => [] }
-                                                    il_res?
-                                                }
-                                                let bool_sp = an_push_expr1(mut a, inner_loop_e)
-                                                let bool_e = an_push(mut a, .Call { callee: bool_c, args: bool_sp }, sp, .Value)
-                                                let cc1_c = an_push(mut a, .CoreFn(.ChunkCons), sp, .Value)
-                                                let ch1_c = an_push(mut a, .CoreFn(.Chunk), sp, .Value)
-                                                let ch1_b = an_push(mut a, .Local(buf_lid), sp, .Value)
-                                                let ch1_sp = an_push_expr1(mut a, ch1_b)
-                                                let ch1_e = an_push(mut a, .Call { callee: ch1_c, args: ch1_sp }, sp, .Value)
-                                                let iter_ca = an_push(mut a, .Local(iter_self_lid), sp, .Value)
-                                                let cr_c = an_push(mut a, .CoreFn(.ChunkRest), sp, .Value)
-                                                let cr_a = an_push(mut a, .Local(s_lid), sp, .Value)
-                                                let cr_sp = an_push_expr1(mut a, cr_a)
-                                                let cr_e = an_push(mut a, .Call { callee: cr_c, args: cr_sp }, sp, .Value)
-                                                let ic_sp = an_push_expr1(mut a, cr_e)
-                                                let iter_call = an_push(mut a, .Call { callee: iter_ca, args: ic_sp }, sp, .Value)
-                                                let cm_sp = an_push_expr2(mut a, ch1_e, iter_call)
-                                                let cons_more = an_push(mut a, .Call { callee: cc1_c, args: cm_sp }, sp, .Return)
-                                                let cc2_c = an_push(mut a, .CoreFn(.ChunkCons), sp, .Value)
-                                                let ch2_c = an_push(mut a, .CoreFn(.Chunk), sp, .Value)
-                                                let ch2_b = an_push(mut a, .Local(buf_lid), sp, .Value)
-                                                let ch2_sp = an_push_expr1(mut a, ch2_b)
-                                                let ch2_e = an_push(mut a, .Call { callee: ch2_c, args: ch2_sp }, sp, .Value)
-                                                let nil_end = an_push(mut a, .Nil, sp, .Value)
-                                                let ce_sp = an_push_expr2(mut a, ch2_e, nil_end)
-                                                let cons_end = an_push(mut a, .Call { callee: cc2_c, args: ce_sp }, sp, .Return)
-                                                let c_if = an_push(mut a, .If { test_expr: bool_e, yes: cons_more, no: cons_end }, sp, .Return)
-                                                let cd_sp = an_push_expr1(mut a, c_if)
-                                                let c_do = an_push(mut a, .Do(cd_sp), sp, .Return)
-                                                let c_li = an_push_local_inits(mut a, [
-                                                    light_cljs.ir.LocalInit { local: c_lid, init: cf_e },
-                                                    light_cljs.ir.LocalInit { local: sz_lid, init: cnt_e },
-                                                    light_cljs.ir.LocalInit { local: buf_lid, init: cbuf_e }
-                                                ])
-                                                an_push(mut a, .Let {
-                                                    bindings: c_li,
-                                                    body: c_do
-                                                }, sp, .Return)
-                                            }
-                                            a.scopes.pop() catch { std.NotFound { .. } => [] }
-                                            cb_res?
-                                        }
-                                        // Seq branch
-                                        let seq_branch: light_cljs.ir.ExprId = {
-                                            a.scopes.push([])
-                                            let sb_res = try {
-                                                let fst_c = an_push(mut a, .CoreFn(.First), sp, .Value)
-                                                let fst_a = an_push(mut a, .Local(s_lid), sp, .Value)
-                                                let fst_sp = an_push_expr1(mut a, fst_a)
-                                                let fst_e = an_push(mut a, .Call { callee: fst_c, args: fst_sp }, sp, .Value)
-                                                let user_lid2 = an_bind(mut a, bind_nid)?
-                                                let cons_c = an_push(mut a, .CoreFn(.Cons), sp, .Value)
-                                                let body_v2 = an_non_tail_form(mut a, body_nid, .Value)?
-                                                let iter_ca2 = an_push(mut a, .Local(iter_self_lid), sp, .Value)
-                                                let rst_c = an_push(mut a, .CoreFn(.Rest), sp, .Value)
-                                                let rst_a = an_push(mut a, .Local(s_lid), sp, .Value)
-                                                let rst_sp = an_push_expr1(mut a, rst_a)
-                                                let rst_e = an_push(mut a, .Call { callee: rst_c, args: rst_sp }, sp, .Value)
-                                                let ic2_sp = an_push_expr1(mut a, rst_e)
-                                                let iter_call2 = an_push(mut a, .Call { callee: iter_ca2, args: ic2_sp }, sp, .Value)
-                                                let cs2_sp = an_push_expr2(mut a, body_v2, iter_call2)
-                                                let cons_e = an_push(mut a, .Call { callee: cons_c, args: cs2_sp }, sp, .Return)
-                                                let sd_sp = an_push_expr1(mut a, cons_e)
-                                                let s_do = an_push(mut a, .Do(sd_sp), sp, .Return)
-                                                let s_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: user_lid2, init: fst_e })
-                                                an_push(mut a, .Let { bindings: s_li, body: s_do }, sp, .Return)
-                                            }
-                                            a.scopes.pop() catch { std.NotFound { .. } => [] }
-                                            sb_res?
-                                        }
-                                        let body_if = an_push(mut a, .If { test_expr: cs_test, yes: chunk_branch, no: seq_branch }, sp, .Return)
-                                        let wyd_sp = an_push_expr1(mut a, body_if)
-                                        let wy_do = an_push(mut a, .Do(wyd_sp), sp, .Return)
-                                        let wy_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: s_lid, init: wl_init })
-                                        an_push(mut a, .Let { bindings: wy_li, body: wy_do }, sp, .Return)
-                                    }
-                                    a.scopes.pop() catch { std.NotFound { .. } => [] }
-                                    wy_res?
-                                }
-                                let wl_no = an_push(mut a, .Nil, sp, .Return)
-                                let wl_if = an_push(mut a, .If { test_expr: wl_test, yes: wl_yes, no: wl_no }, sp, .Return)
-                                let wld_sp = an_push_expr1(mut a, wl_if)
-                                let wl_do = an_push(mut a, .Do(wld_sp), sp, .Return)
-                                let wl_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: wl_lid, init: sq_e })
-                                an_push(mut a, .Let { bindings: wl_li, body: wl_do }, sp, .Return)
-                            }
-                            a.scopes.pop() catch { std.NotFound { .. } => [] }
-                            let wl_e = wl_res?
-                            let ld_sp = an_push_expr1(mut a, wl_e)
-                            let loop_do = an_push(mut a, .Do(ld_sp), sp, .Return)
-                            let l_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: loop_s_lid, init: s_init })
-                            an_push(mut a, .Loop { target: outer_loop_target, bindings: l_li, body: loop_do }, sp, .Return)
-                        }
-                        a.scopes.pop() catch { std.NotFound { .. } => [] }
-                        let loop_e = loop_res?
-                        let lz_c = an_push(mut a, .CoreFn(.LazySeq), sp, .Value)
-                        let nil1 = an_push(mut a, .Nil, sp, .Value)
-                        let td_sp = an_push_expr1(mut a, loop_e)
-                        let thunk_do = an_push(mut a, .Do(td_sp), sp, .Return)
-                        let thunk_captures = an_collect_method_captures(a, outer_thunk, first_expr_thunk)
-                        let thunk_fid = a.program.push_fn_data(light_cljs.ir.FnData { name: .None, methods: [light_cljs.ir.FnMethod { params: [], rest: .None, body: thunk_do, target: thunk_target, captures: move thunk_captures, asynchronous: false }] })
-                        let thunk_fn = an_push(mut a, .Fn(thunk_fid), sp, .Value)
-                        let nil2 = an_push(mut a, .Nil, sp, .Value)
-                        let nil3 = an_push(mut a, .Nil, sp, .Value)
-                        let lz_sp = an_push_exprs(mut a, [nil1, thunk_fn, nil2, nil3])
-                        an_push(mut a, .Construct { callee: lz_c, args: lz_sp }, sp, .Return)
-                    }
-                    a.scopes.pop() catch { std.NotFound { .. } => [] }
-                    let lazy_e = thunk_res?
-                    let md_sp = an_push_expr1(mut a, lazy_e)
-                    let m_do = an_push(mut a, .Do(md_sp), sp, .Return)
-                    let m_captures = an_collect_method_captures(a, outer_m, first_expr_m)
-                    light_cljs.ir.FnMethod { params: [param_s_lid], rest: .None, body: m_do, target: fn_target, captures: move m_captures, asynchronous: false }
-                }
-                a.scopes.pop() catch { std.NotFound { .. } => [] }
-                let m = m_res?
-                let iter_fid = a.program.push_fn_data(light_cljs.ir.FnData { name: .Some(iter_self_lid), methods: [m] })
-                an_push(mut a, .Fn(iter_fid), sp, .Value)
-            }
-            a.scopes.pop() catch { std.NotFound { .. } => [] }
-            fn_res?
+    let outer_m = an_collect_outer_locals(a)
+    let first_expr_m = a.program.exprs.len()
+    a.scopes.push([])
+    let fn_res = try {
+        let user_lid = an_bind(mut a, bind_nid)?
+        a.local_kinds.insert(user_lid, LocalKindInfo { kind: .Arg, argument: .Some(0) })
+        let fn_target = an_new_recur_target(mut a, [user_lid], false)
+        a.program.recur_targets[an_recur_idx(a, fn_target)].argument_slots = [.Some(0)]
+        a.recur_target = .None
+        a.asynchronous = false
+        let body_e = an_non_tail_form(mut a, body_nid, .Return)?
+        let bd_sp = an_push_expr1(mut a, body_e)
+        let b_do = an_push(mut a, .Do(bd_sp), sp, .Return)
+        let m_captures = an_collect_method_captures(a, outer_m, first_expr_m)
+        let method = light_cljs.ir.FnMethod {
+            params: [user_lid],
+            rest: .None,
+            body: b_do,
+            target: fn_target,
+            captures: move m_captures,
+            asynchronous: false
         }
-        let iter_outer_lid = an_push_temp_local(mut a, "iter__0_5__auto__", sp)
-        let iter_ref = an_push(mut a, .Local(iter_outer_lid), sp, .Value)
-        let coll_e = an_non_tail_form(mut a, coll_nid, .Value)?
-        let ic_sp = an_push_expr1(mut a, coll_e)
-        let call_e = an_push(mut a, .Call { callee: iter_ref, args: ic_sp }, sp, body_ctx)
-        let od_sp = an_push_expr1(mut a, call_e)
-        let outer_do = an_push(mut a, .Do(od_sp), sp, body_ctx)
-        let o_li = an_push_local_init1(mut a, light_cljs.ir.LocalInit { local: iter_outer_lid, init: fn_expr })
-        an_push(mut a, .Let { bindings: o_li, body: outer_do }, sp, context)
+        let fid = a.program.push_fn_data(light_cljs.ir.FnData { name: .None, methods: [method] })
+        an_push(mut a, .Fn(fid), sp, .Value)
     }
     a.asynchronous = prev_async
     a.recur_target = prev_r
     a.scopes.pop() catch { std.NotFound { .. } => [] }
-    res?
+    let fn_expr = fn_res?
+    let map_callee = an_push(mut a, .CoreFn(.MapSeq), sp, .Value)
+    let call_args = an_push_expr2(mut a, fn_expr, coll_e)
+    an_push(mut a, .Call { callee: map_callee, args: call_args }, sp, context)
 }
 
 priv fn an_direct_doseq(
@@ -4480,6 +4300,13 @@ priv fn an_try_direct_core_macro_inner(
         }
         "for" => {
             if n != 2 || an_has_node_meta(a, args[0]) { return .None }
+            let map_shadowed = a.source_values.contains("map")
+                || an_global_declared(a, a.ns, "map")
+                || an_excluded(a, "map")
+                || an_lookup(a, "map").is_some()
+            if map_shadowed || an_node_has_free_recur(a, args[1]) {
+                return .None
+            }
             let (bind_nid, coll_nid): (light_cljs.parser.NodeId, light_cljs.parser.NodeId) = match a.nodes[args[0].index].kind {
                 .Collection { kind: .Vector, children } => {
                     if children.len() != 2 || !an_is_plain_source_sym(a, children[0]) { return .None }
