@@ -308,6 +308,7 @@ priv fn prop_key_bit31(key: str) -> u32 {
 pub struct CompiledRegExp {
     pub pat: bbp.vm.program.Pattern
     pub ops: Vec<bbp.vm.program.PatternOp>
+    pub fast_plan: bbp.vm.regexp_match.FastRegexPlan
 }
 
 @derive(Copy)

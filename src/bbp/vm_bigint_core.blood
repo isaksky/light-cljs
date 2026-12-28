@@ -135,11 +135,14 @@ pub fn bigint_binary(op: i64, a: bbp.vm.integer.BigInt, b: bbp.vm.integer.BigInt
         bbp.vm.integer.multiply(mut out, a, b)
         return .Some(move out)
     }
-    if op == 33 || op == 34 {
+    if op == 33 {
         if b.d.is_empty() { return .None }
-        let rem = bbp.vm.integer.BigInt.zero()
-        bbp.vm.integer.divide(mut out, mut rem, a, b)
-        if op == 34 { return .Some(move rem) }
+        bbp.vm.integer.quotient(mut out, a, b)
+        return .Some(move out)
+    }
+    if op == 34 {
+        if b.d.is_empty() { return .None }
+        bbp.vm.integer.remainder(mut out, a, b)
         return .Some(move out)
     }
     if op == 66 || op == 67 {

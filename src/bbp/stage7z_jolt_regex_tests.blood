@@ -1,0 +1,457 @@
+namespace light_cljs.bbp.stage7z_jolt_regex_tests
+
+priv fn utf8_to_u16(s: str) -> Vec<u16> {
+    light_cljs.compiler_data.utf8_to_utf16(s)
+}
+
+priv fn eval_bbp_str(src: str) -> str {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r = vm.eval_script(src, 20000000)
+    assert r.status == .Returned
+    vm.heap.str_as_utf8_escaped_surrogates(r.value)
+}
+
+priv fn assert_bbp_matches_jsc(src: str) needs { light_cljs.jsc_host.JscFfi, std.Unsafe } {
+    let bbp_out = eval_bbp_str(src)
+    if std.os.target() is .MacOs {
+        let .Ok(jvm) = light_cljs.jsc_host.JscEvalVm.open() else {
+            assert false
+            return
+        }
+        let jres = jvm.eval(src)
+        jvm.close()
+        match jres {
+            .Ok(jsc_out) => assert bbp_out == jsc_out
+            .Err(_) => assert false
+        }
+    }
+}
+
+priv fn bi_from_str(s: str) -> bbp.vm.integer.BigInt {
+    let u = utf8_to_u16(s)
+    match bbp.vm.bigint_core.parse_bigint_u16(u.view_of()) {
+        .Some(v) => move v
+        .None => {
+            assert false
+            bbp.vm.integer.BigInt.zero()
+        }
+    }
+}
+
+test "regexp Matcher.reset, prefilter, PatternOutput, and FastRegexPlan unit checks" {
+    // 1. PatternOutput byte output matches compile_direct_budgeted op-for-op
+    let p_u = utf8_to_u16("([a-z]+)-(\\d+)")
+    let f_u = utf8_to_u16("")
+    let bytes: Vec<u8> = []
+    let _ = bbp.vm.regexp_compile.compile_runtime_budgeted(mut bytes, p_u.view_of(), f_u.view_of(), 1000000)
+    let pl = bbp.vm.program.pattern_layout(bytes.view_of(), 0)
+    assert bbp.vm.program.validate_patterns(bytes.view_of(), pl, 0, false) == .None
+    let p_bytes = bbp.vm.program.pattern_at(bytes.view_of(), pl, 0)
+    let (p_dir, ops_dir, _) = bbp.vm.regexp_compile.compile_direct_budgeted(p_u.view_of(), f_u.view_of(), 1000000)
+    assert p_bytes.failure == 0 && p_dir.failure == 0
+    assert p_bytes.flags == p_dir.flags
+    assert p_bytes.captures == p_dir.captures
+    assert p_bytes.repeats == p_dir.repeats
+    assert p_bytes.instructions == p_dir.instructions
+    assert p_bytes.members == p_dir.members
+    assert p_bytes.names == p_dir.names
+    let total = (p_dir.instructions + p_dir.members + p_dir.names).to_u64()
+    assert ops_dir.len() == total
+    for i in 0..total {
+        assert ops_dir[i] == bbp.vm.program.pattern_op(bytes.view_of(), pl, i.to_i64())
+    }
+
+    // 2. Matcher.reset reuses matcher cleanly across multiple searches
+    let m = bbp.vm.regexp_match.Matcher.with_allowance(1000000)
+    let t1 = utf8_to_u16("___foo-42___")
+    let st1 = bbp.vm.regexp_match.search_u16(mut m, ops_dir.view_of(), p_dir, t1.view_of(), 0)
+    assert st1 == 1 && m.caps[0] == 3 && m.caps[1] == 9 && m.caps[2] == 3 && m.caps[3] == 6 && m.caps[4] == 7 && m.caps[5] == 9
+    bbp.vm.regexp_match.Matcher.reset(mut m, 1000000)
+    assert m.caps.is_empty() && m.reps.is_empty() && m.trail.is_empty() && m.stack.is_empty() && m.used == 0
+    let t2 = utf8_to_u16("bar-999")
+    let st2 = bbp.vm.regexp_match.search_u16(mut m, ops_dir.view_of(), p_dir, t2.view_of(), 0)
+    assert st2 == 1 && m.caps[0] == 0 && m.caps[1] == 7 && m.caps[2] == 0 && m.caps[3] == 3 && m.caps[4] == 4 && m.caps[5] == 7
+
+    // 3. Prefilter safety on optional/zero repeats vs mandatory repeats
+    let no_flags: [u16] = []
+    let (p_opt, ops_opt, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("a*b").view_of(), no_flags, 1000000)
+    let t_opt = utf8_to_u16("xxb")
+    bbp.vm.regexp_match.Matcher.reset(mut m, 1000000)
+    assert bbp.vm.regexp_match.search_u16(mut m, ops_opt.view_of(), p_opt, t_opt.view_of(), 0) == 1 && m.caps[0] == 2 && m.caps[1] == 3
+
+    let (p_zero, ops_zero, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("a{0}b").view_of(), no_flags, 1000000)
+    bbp.vm.regexp_match.Matcher.reset(mut m, 1000000)
+    assert bbp.vm.regexp_match.search_u16(mut m, ops_zero.view_of(), p_zero, t_opt.view_of(), 0) == 1 && m.caps[0] == 2 && m.caps[1] == 3
+
+    let (p_cap, ops_cap, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("(([0-9]+))x").view_of(), no_flags, 1000000)
+    let t_cap = utf8_to_u16("hello 123x!")
+    bbp.vm.regexp_match.Matcher.reset(mut m, 1000000)
+    assert bbp.vm.regexp_match.search_u16(mut m, ops_cap.view_of(), p_cap, t_cap.view_of(), 0) == 1 && m.caps[0] == 6 && m.caps[1] == 10
+
+    // 4. FastRegexPlan classification invariants
+    let (p_lit, ops_lit, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("café").view_of(), no_flags, 1000000)
+    assert bbp.vm.regexp_match.analyze_fast_plan(p_lit, ops_lit.view_of()) is .LiteralU16 { .. }
+
+    let (p_dig, ops_dig, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("\\d+").view_of(), no_flags, 1000000)
+    assert bbp.vm.regexp_match.analyze_fast_plan(p_dig, ops_dig.view_of()) is .AsciiClassPlus { .. }
+
+    let (p_word, ops_word, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("\\w").view_of(), utf8_to_u16("u").view_of(), 1000000)
+    assert bbp.vm.regexp_match.analyze_fast_plan(p_word, ops_word.view_of()) is .AsciiClassSingle { .. }
+
+    let (p_cls, ops_cls, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("[a-z0-9_]+").view_of(), no_flags, 1000000)
+    assert bbp.vm.regexp_match.analyze_fast_plan(p_cls, ops_cls.view_of()) is .AsciiClassPlus { .. }
+
+    let (p_sp, ops_sp, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("\\s+").view_of(), utf8_to_u16("u").view_of(), 1000000)
+    assert bbp.vm.regexp_match.analyze_fast_plan(p_sp, ops_sp.view_of()) is .SpacePlus { negated: false }
+
+    // Bail to .General for ignore_case, negated && unicode, captures, and lazy quantifiers
+    let (p_ic, ops_ic, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("abc").view_of(), utf8_to_u16("i").view_of(), 1000000)
+    assert bbp.vm.regexp_match.analyze_fast_plan(p_ic, ops_ic.view_of()) is .General
+
+    let (p_ic2, ops_ic2, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("(?i:abc)").view_of(), no_flags, 1000000)
+    assert bbp.vm.regexp_match.analyze_fast_plan(p_ic2, ops_ic2.view_of()) is .General
+
+    let (p_nu, ops_nu, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("[^a-z]+").view_of(), utf8_to_u16("u").view_of(), 1000000)
+    assert bbp.vm.regexp_match.analyze_fast_plan(p_nu, ops_nu.view_of()) is .General
+
+    let (p_su, ops_su, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("\\S+").view_of(), utf8_to_u16("u").view_of(), 1000000)
+    assert bbp.vm.regexp_match.analyze_fast_plan(p_su, ops_su.view_of()) is .General
+
+    let (p_lazy, ops_lazy, _) = bbp.vm.regexp_compile.compile_direct_budgeted(utf8_to_u16("\\d+?").view_of(), no_flags, 1000000)
+    assert bbp.vm.regexp_match.analyze_fast_plan(p_lazy, ops_lazy.view_of()) is .General
+
+    assert bbp.vm.regexp_match.analyze_fast_plan(p_dir, ops_dir.view_of()) is .General
+}
+
+test "BigInt 2-3 limb u64 divide, quotient, and remainder unit checks" {
+    let dividends: [str] = [
+        "0"
+        "1"
+        "-1"
+        "65535"
+        "-65535"
+        "65536"
+        "-65536"
+        "4294967295"
+        "-4294967295"
+        "4294967296"
+        "-4294967296"
+        "281474976710654"
+        "-281474976710654"
+        "281474976710655"
+        "-281474976710655"
+        "281474976710656"
+        "-281474976710656"
+        "562949953421310"
+        "-562949953421310"
+        "18446744073709551615"
+        "-18446744073709551615"
+        "340282366920938463463374607431768211455"
+        "-340282366920938463463374607431768211455"
+        "1234567890123456789012345678901234567890"
+        "-1234567890123456789012345678901234567890"
+    ]
+    let divisors: [str] = [
+        "1"
+        "-1"
+        "7"
+        "-7"
+        "65535"
+        "-65535"
+        "65536"
+        "-65536"
+        "1000000007"
+        "-1000000007"
+        "4294967295"
+        "-4294967295"
+        "4294967296"
+        "-4294967296"
+        "281474976710654"
+        "-281474976710654"
+        "281474976710655"
+        "-281474976710655"
+        "281474976710656"
+        "-281474976710656"
+        "18446744073709551617"
+        "-18446744073709551617"
+    ]
+    let zero = bbp.vm.integer.BigInt.zero()
+    for as_ in dividends {
+        let a = bi_from_str(as_)
+        assert bbp.vm.bigint_core.bigint_binary(33, a, zero) is .None
+        assert bbp.vm.bigint_core.bigint_binary(34, a, zero) is .None
+        for bs_ in divisors {
+            let b = bi_from_str(bs_)
+            let q = bbp.vm.integer.BigInt.zero()
+            let r = bbp.vm.integer.BigInt.zero()
+            bbp.vm.integer.divide(mut q, mut r, a, b)
+
+            let .Some(q2) = bbp.vm.bigint_core.bigint_binary(33, a, b) else { assert false; return }
+            let .Some(r2) = bbp.vm.bigint_core.bigint_binary(34, a, b) else { assert false; return }
+            assert q == q2 && r == r2
+
+            // Never -0n
+            if q.d.is_empty() { assert !q.negative }
+            if r.d.is_empty() { assert !r.negative }
+
+            // |r| < |b| and q * b + r == a
+            assert bbp.vm.integer.absolute(r, b) < 0
+            let prod = bbp.vm.integer.BigInt.zero()
+            bbp.vm.integer.multiply(mut prod, q, b)
+            let recon = bbp.vm.integer.BigInt.zero()
+            bbp.vm.integer.add(mut recon, prod, r, false)
+            assert recon == a
+
+            // JS truncation-toward-zero sign rules
+            if !q.d.is_empty() {
+                assert q.negative == (a.negative != b.negative)
+            }
+            if !r.d.is_empty() {
+                assert r.negative == a.negative
+            }
+        }
+    }
+}
+
+test "differential jsc parity: regex flags g/i/m/s/u/v/y/d and SyntaxError" {
+    provide { light_cljs.jsc_host.JscFfi } {
+        provide { std.Unsafe } {
+            assert_bbp_matches_jsc(r"
+        (function() {
+            const out = [];
+            // g + fast plans
+            out.push(JSON.stringify('a1b22c333'.match(/\d+/g)));
+            out.push(JSON.stringify('foo_1 bar_2 baz'.match(/\w+/g)));
+            out.push(JSON.stringify('a,b,c'.split(/,/)));
+            out.push(JSON.stringify('a12b34c'.replace(/\d+/g, '#')));
+            out.push(JSON.stringify('a12b34c'.replaceAll(/\d+/g, '[$&]')));
+            out.push('abc'.replace(/zzz/, 'X'));
+            // zero-length matches with g
+            const zre = /a*/g;
+            out.push(JSON.stringify('ab'.match(zre)) + ':' + zre.lastIndex);
+            // i flag
+            out.push(JSON.stringify('AbC abc ABC'.match(/abc/gi)));
+            out.push(JSON.stringify('a1B2'.replace(/[a-z]+/gi, 'X')));
+            out.push(JSON.stringify('kelvin \u212A'.match(/\w+/giu)));
+            // m flag
+            out.push(JSON.stringify('a\nb\nc'.match(/^[a-z]/gm)));
+            out.push(JSON.stringify('a\nb\nc'.match(/[a-z]$/gm)));
+            // s flag
+            out.push(String(/a.b/.test('a\nb')) + ':' + String(/a.b/s.test('a\nb')));
+            // u flag with surrogates & negated classes
+            out.push(JSON.stringify('a😀b'.match(/[^a]/gu)));
+            out.push(JSON.stringify('a😀b'.match(/\D/gu)));
+            out.push(JSON.stringify('😀12😀34'.match(/\d+/gu)));
+            out.push(JSON.stringify('a😀b'.match(/./gu)));
+            out.push(JSON.stringify('😀'.split(/(?:)/u)));
+            // v flag
+            out.push(JSON.stringify('abx'.match(/[\q{ab|a|}]x/v)));
+            out.push(JSON.stringify('123 abc'.match(/\d+/gv)));
+            // y (sticky) flag
+            const sy = /\d+/y;
+            sy.lastIndex = 2;
+            const m1 = sy.exec('ab123cd');
+            const li1 = sy.lastIndex;
+            const m2 = sy.exec('ab123cd');
+            const li2 = sy.lastIndex;
+            out.push((m1 ? m1[0] + '@' + m1.index : 'null') + ':' + li1 + ':' + String(m2) + ':' + li2);
+            const sgy = /a/gy;
+            out.push(JSON.stringify('aabaa'.match(sgy)) + ':' + sgy.lastIndex);
+            const rgy = /a/gy;
+            out.push('aabaa'.replace(rgy, 'X') + ':' + rgy.lastIndex);
+            // sticky + unicode mid-surrogate lastIndex
+            const suy = /a/uy;
+            suy.lastIndex = 1;
+            out.push(String(suy.exec('😀a')) + ':' + suy.lastIndex);
+            // d flag
+            const md = /(\d+)/d.exec('x42y');
+            out.push(md ? md[0] + '|' + md[1] + '|' + md.index : 'null');
+            // search honors y at index 0, ignores g, and preserves lastIndex
+            const sr = /\d+/gy;
+            sr.lastIndex = 5;
+            out.push(String('abc42def'.search(sr)) + ':' + sr.lastIndex);
+            const sr2 = /\d+/y;
+            sr2.lastIndex = 5;
+            out.push(String('42def'.search(sr2)) + ':' + sr2.lastIndex);
+            const sr3 = /\d+/g;
+            sr3.lastIndex = 5;
+            out.push(String('abc42def'.search(sr3)) + ':' + sr3.lastIndex);
+            // Invalid regex and invalid flags throw SyntaxError
+            let err1 = 'none';
+            try { new RegExp('[').test('a'); } catch (e) { err1 = e.name; }
+            let err2 = 'none';
+            try { new RegExp('a', 'uv').test('a'); } catch (e) { err2 = e.name; }
+            out.push(err1 + ':' + err2);
+            return out.join('\n');
+        })();
+    ")
+        }
+    }
+    // ECMAScript non-global sticky replace honors and updates lastIndex
+    assert eval_bbp_str("const sly = /foo/y; sly.lastIndex = 3; 'barfoobaz'.replace(sly, 'QUX') + ':' + sly.lastIndex;") == "barQUXbaz:6"
+}
+
+test "differential jsc parity: unicode whitespace, surrogates, and re-entrant replacers" {
+    provide { light_cljs.jsc_host.JscFfi } {
+        provide { std.Unsafe } {
+            assert_bbp_matches_jsc(r"
+        (function() {
+            const out = [];
+            // ECMAScript \s covers NBSP, Ogham, En Quad..Hair Space, LS, PS, NNBSP, MMSP, Ideographic Space, BOM
+            const ws = 'a\u00a0b\u2028c\u2029d\uFEFFe\u1680f\u2000g\u3000h\t\r\n i';
+            out.push(JSON.stringify(ws.split(/\s+/)));
+            out.push(ws.replace(/\s+/g, '-'));
+            out.push(JSON.stringify(ws.match(/\s+/g).map(s => s.length)));
+            out.push(String('abc\u00a0def'.search(/\s/)));
+            out.push(String('abc\u2028def'.search(/\s/)));
+            out.push(String('abc\uFEFFdef'.search(/\s/)));
+            out.push(JSON.stringify('a,\u00a0b\u2028,c'.split(/[\s,]+/)));
+            out.push(JSON.stringify('a\u00a0😀\uFEFFb'.match(/\S+/gu)));
+            // Non-unicode vs unicode surrogate handling
+            out.push(String('a😀b'.search(/😀/)));
+            out.push(String('a😀b'.search(/😀/u)));
+            out.push('a😀b'.replace(/😀/g, '!'));
+            out.push('a😀b'.replace(/😀/gu, '!'));
+            // Lone surrogates
+            const lone = 'x\uD800y\uDC00z';
+            out.push(String(lone.search(/y/)) + ':' + lone.replace(/y/, 'Y').length);
+            // Re-entrant function replacers (nested other regex AND same regex + lastIndex mutation)
+            const shared = /([a-z])(\d)/g;
+            const r1 = 'a1b2c3'.replace(shared, (m, g1, g2, idx) => {
+                const nested = 'p9q8'.replace(/([a-z])(\d)/g, (nm, ng1, ng2) => ng2 + ng1);
+                shared.lastIndex = 0;
+                const inner = 'z7'.replace(shared, '$2$1');
+                return g2 + g1.toUpperCase() + '@' + idx + '(' + nested + ',' + inner + ')';
+            });
+            out.push(r1 + ':' + shared.lastIndex);
+            // Re-entrant replaceAll with fast-plan regex
+            const r2 = '10 20 30'.replaceAll(/\d+/g, (m, idx) => {
+                return '[' + m + ':' + idx + ':' + 'x  y'.replace(/\s+/g, '_') + ']';
+            });
+            out.push(r2);
+            // Replacement templates $$, $&, $`, $', $1, unmatched optional group, zero-capture literal $1
+            out.push('foo12bar'.replace(/(\d)(\d)/, '$$|$&|$`|$' + String.fromCharCode(39) + '|$2$1'));
+            out.push('b'.replace(/(a)?b/, '[$1]'));
+            out.push('abc'.replace(/b/, '$1|$&|$$'));
+            out.push('a-b-c'.replaceAll('-', '$&$&'));
+            // Split with captures and limit
+            out.push(JSON.stringify('a1b22c'.split(/(\d+)/)));
+            out.push(JSON.stringify('a1b22c'.split(/(\d+)/, 3)));
+            out.push(JSON.stringify(''.split(/a/)));
+            out.push(JSON.stringify(''.split(/a*/)));
+            return out.join('\n');
+        })();
+    ")
+        }
+    }
+    // ECMAScript non-global sticky replace honors and updates lastIndex
+    assert eval_bbp_str("const sly = /foo/y; sly.lastIndex = 3; 'barfoobaz'.replace(sly, 'QUX') + ':' + sly.lastIndex;") == "barQUXbaz:6"
+}
+
+test "differential jsc parity: Unicode casing, Final Sigma, SpecialCasing, and zero-alloc fast path" {
+    provide { light_cljs.jsc_host.JscFfi } {
+        provide { std.Unsafe } {
+            assert_bbp_matches_jsc(r"
+        (function() {
+            const out = [];
+            // ASCII & already-cased
+            out.push('hello_123'.toLowerCase());
+            out.push('HELLO_123'.toUpperCase());
+            out.push('Hello World 123!'.toLowerCase());
+            out.push('Hello World 123!'.toUpperCase());
+            // Accented & Latin-1
+            out.push('É'.toLowerCase() + '|' + 'é'.toUpperCase());
+            out.push('Café NAÏVE Übung'.toLowerCase());
+            out.push('Café NAÏVE Übung'.toUpperCase());
+            // SpecialCasing expansions
+            out.push('ß'.toUpperCase());
+            out.push('straße'.toUpperCase());
+            out.push('\uFB01'.toUpperCase());
+            out.push('\u0130'.toLowerCase());
+            // Greek Final Sigma contexts
+            const sigmas = [
+                'Σ',
+                'ΟΔΥΣΣΕΥΣ',
+                'AΣ',
+                'AΣA',
+                'A.Σ',
+                'A.Σ.A',
+                'A\x27Σ',
+                'A\x27Σ\x27B',
+                '\u0345Σ',
+                'AΣ\u0345',
+                'AΣ\u0345.',
+                'A\u0345Σ',
+                'Σ\u0345',
+                'ΑΣ ΣΑ ΑΣΑ ΣΣ'
+            ];
+            for (const s of sigmas) {
+                out.push(s.toLowerCase());
+            }
+            // Supplementary plane casing (Deseret U+10400 <-> U+10428, Adlam U+1E900 <-> U+1E922)
+            out.push('\u{10400}\u{10428}'.toLowerCase());
+            out.push('\u{10400}\u{10428}'.toUpperCase());
+            out.push('\u{1E900}\u{1E922}'.toLowerCase());
+            out.push('\u{1E900}\u{1E922}'.toUpperCase());
+            // Lone surrogates preserved verbatim
+            const ls = '\uD800a\uDC00B\uDC00\uD800';
+            const lsLo = ls.toLowerCase();
+            const lsUp = ls.toUpperCase();
+            out.push([lsLo.charCodeAt(0), lsLo.charCodeAt(1), lsLo.charCodeAt(2), lsLo.charCodeAt(3), lsLo.charCodeAt(4), lsLo.charCodeAt(5)].join(','));
+            out.push([lsUp.charCodeAt(0), lsUp.charCodeAt(1), lsUp.charCodeAt(2), lsUp.charCodeAt(3), lsUp.charCodeAt(4), lsUp.charCodeAt(5)].join(','));
+            return out.join('\n');
+        })();
+    ")
+        }
+    }
+
+    // Verify already-cased strings return recv with zero h.units growth in BBP
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let r0 = vm.eval_script("globalThis.s1 = 'already_lower_ascii_string_12345'; globalThis.s2 = 'ALREADY_UPPER_ASCII_STRING_12345'; globalThis.s3 = 'café_日本語'; 'ok';", 1000000)
+    assert r0.status == .Returned
+    let r_check = vm.eval_script("globalThis.a = globalThis.s1.toLowerCase(); globalThis.b = globalThis.s2.toUpperCase(); globalThis.c = globalThis.s3.toLowerCase(); 'ok';", 1000000)
+    assert r_check.status == .Returned
+    assert vm.get_global("a").word == vm.get_global("s1").word
+    assert vm.get_global("b").word == vm.get_global("s2").word
+    assert vm.get_global("c").word == vm.get_global("s3").word
+}
+
+test "differential jsc parity: BigInt 1-4 limb division and remainder" {
+    provide { light_cljs.jsc_host.JscFfi } {
+        provide { std.Unsafe } {
+            assert_bbp_matches_jsc(r"
+        (function() {
+            const nums = [
+                0n, 1n, -1n, 65535n, -65535n, 65536n, -65536n,
+                4294967295n, -4294967295n, 4294967296n, -4294967296n,
+                281474976710654n, -281474976710654n,
+                281474976710655n, -281474976710655n,
+                281474976710656n, -281474976710656n,
+                18446744073709551615n, -18446744073709551615n,
+                1234567890123456789012345678901234567890n,
+                -1234567890123456789012345678901234567890n
+            ];
+            const divs = [
+                1n, -1n, 7n, -7n,
+                65535n, -65535n, 65536n, -65536n,
+                1000000007n, -1000000007n,
+                4294967295n, -4294967295n, 4294967296n, -4294967296n,
+                281474976710654n, -281474976710654n,
+                281474976710655n, -281474976710655n,
+                281474976710656n, -281474976710656n,
+                18446744073709551617n, -18446744073709551617n
+            ];
+            const out = [];
+            for (const a of nums) {
+                for (const d of divs) {
+                    const q = a / d;
+                    const r = a % d;
+                    out.push(q.toString() + ',' + r.toString());
+                }
+            }
+            return out.join(';');
+        })();
+    ")
+        }
+    }
+}
