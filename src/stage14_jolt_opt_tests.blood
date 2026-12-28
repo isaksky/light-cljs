@@ -751,3 +751,19 @@ test "stage14 jolt opt bbp vs jsc differential parity" {
         }
     }
 }
+
+test "stage14 loop edit fusion handles multiple accumulator slots without full rescan" {
+    let js_multi = compile_advanced_js(
+        "(defn split-both [n] (loop [i 0 vs [] ms {}] (if (< i n) (recur (inc i) (conj vs i) (assoc ms i (* i 10))) [vs ms]))) (js/console.log (pr-str (split-both 5)))",
+        true
+    )
+    assert js_multi.contains("conjBang")
+    assert js_multi.contains("assocBang")
+    assert js_multi.contains("persistentBang")
+    provide { std.sys.Host } {
+        assert_node_parity(
+            "(let [both (fn [n] (loop [i 0 vs [] ms {}] (if (< i n) (recur (inc i) (conj vs i) (assoc ms i (* i 10))) [vs ms]))) gboth (fn [v0 m0 n] (loop [i 0 vs v0 ms m0] (if (< i n) (recur (inc i) (conj vs i) (assoc ms i (* i 2))) [vs ms])))] [(both 4) (gboth [9] {:a 1} 3) (gboth [9] {:a 1} 0)])",
+            "[[[0 1 2 3] {0 0, 1 10, 2 20, 3 30}] [[9 0 1 2] {:a 1, 0 0, 1 2, 2 4}] [[9] {:a 1}]]"
+        )
+    }
+}

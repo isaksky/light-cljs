@@ -474,12 +474,26 @@ test "stage7v adaptive byte-budgeted headroom and allocation-byte trigger" {
     s.heap.gc_worker_mode = false
     let _ = s.collect_gc()
     let live_objs = s.heap.objs.len()
+    let live_strs = s.heap.strings.len()
+    let live_ent = if live_objs > live_strs { live_objs } else { live_strs }
     let slot_bytes = std.mem.size_of<bbp.vm.eval_core.Obj>()
     let byte_cap_objs = 131072u64 / (2u64 * slot_bytes)
-    let raw_allowance = if live_objs * 3u64 < byte_cap_objs { live_objs * 3u64 } else { byte_cap_objs }
-    let eff_allowance = if raw_allowance > live_objs { raw_allowance } else { live_objs }
-    let want_thresh = if live_objs + eff_allowance > 512u64 { live_objs + eff_allowance } else { 512u64 }
+    let raw_allowance = if live_ent < byte_cap_objs { live_ent } else { byte_cap_objs }
+    let floor_allowance = live_ent / 2u64
+    let eff_allowance = if raw_allowance > floor_allowance { raw_allowance } else { floor_allowance }
+    let want_thresh = if live_ent + eff_allowance > 512u64 { live_ent + eff_allowance } else { 512u64 }
     assert s.heap.gc_threshold == want_thresh
+
+    // Verify worker mode stays capped at 2x live_ent (never 4x) even with a 32 MiB byte budget.
+    s.heap.gc_worker_mode = true
+    s.heap.gc_min_objs = 32768
+    s.set_gc_byte_threshold(33554432)
+    let _ = s.collect_gc()
+    let w_live_objs = s.heap.objs.len()
+    let w_live_strs = s.heap.strings.len()
+    let w_live_ent = if w_live_objs > w_live_strs { w_live_objs } else { w_live_strs }
+    let w_want_thresh = if w_live_ent * 2u64 > 32768u64 { w_live_ent * 2u64 } else { 32768u64 }
+    assert s.heap.gc_threshold == w_want_thresh
 
     // Verify allocation-byte trigger fires even when object count is below gc_threshold.
     s.heap.gc_threshold = s.heap.objs.len() + 1_000_000

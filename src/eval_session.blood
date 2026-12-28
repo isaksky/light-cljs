@@ -430,13 +430,13 @@ priv fn is_default_vm_opts(opts: EvalOptions) -> bool {
 
 priv fn configure_eval_gc_headroom(mut vm: bbp.vm.eval_core.SessionVm) {
     vm.heap.gc_worker_mode = false
-    vm.heap.gc_min_objs = 131072
-    vm.heap.gc_min_units = 2097152
-    vm.heap.gc_min_buf_bytes = 16777216
-    vm.heap.gc_byte_threshold = 67108864
-    if vm.heap.gc_threshold < 131072 { vm.heap.gc_threshold = 131072 }
-    if vm.heap.gc_units_threshold < 2097152 { vm.heap.gc_units_threshold = 2097152 }
-    if vm.heap.gc_buf_bytes_threshold < 16777216 { vm.heap.gc_buf_bytes_threshold = 16777216 }
+    vm.heap.gc_min_objs = 65536
+    vm.heap.gc_min_units = 1048576
+    vm.heap.gc_min_buf_bytes = 8388608
+    vm.heap.gc_byte_threshold = 33554432
+    if vm.heap.gc_threshold < 65536 { vm.heap.gc_threshold = 65536 }
+    if vm.heap.gc_units_threshold < 1048576 { vm.heap.gc_units_threshold = 1048576 }
+    if vm.heap.gc_buf_bytes_threshold < 8388608 { vm.heap.gc_buf_bytes_threshold = 8388608 }
 }
 
 priv fn finalize_eval_session(
@@ -1866,8 +1866,8 @@ test "corrupt EvalSession bbps cache self-heals and applies minimum headroom" {
             assert false
             return
         }
-        assert sess.vm.heap.gc_min_objs >= 131072
-        assert sess.vm.heap.gc_byte_threshold >= 67108864
+        assert sess.vm.heap.gc_min_objs >= 65536
+        assert sess.vm.heap.gc_byte_threshold >= 33554432
         assert !sess.vm.heap.gc_worker_mode
 
         let .Ok(on_disk) = try std.sys.Fs.read(path) else {

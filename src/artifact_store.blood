@@ -816,7 +816,7 @@ priv fn merge_catalog_updates_locked(
                     }
                     .None => {
                         if !cur.entries.is_empty() {
-                            merged.push(cur.clone_index())
+                            merged.push(std.mem.replace(mut existing[ei], Index.empty()))
                         }
                     }
                 }
@@ -830,8 +830,50 @@ priv fn merge_catalog_updates_locked(
             write_catalog_locked(s, merged.view_of())?
         }
         .Err(_) => {
-            let rebuilt = scan_indexes_dir_serial(s)
-            write_catalog_locked(s, rebuilt.view_of())?
+            let remove_set: Set<str> = Set.new()
+            for ri in 0..removals.len() {
+                let _ = remove_set.insert(removals[ri].clone())
+            }
+            let upd_by_hex: Map<str, u64> = Map.new()
+            for ui in 0..updates.len() {
+                upd_by_hex.insert(light_cljs.sha256.hex(fast_sha256_str(updates[ui].ns_name)), ui)
+            }
+            let idx_dir = s.indexes_dir()
+            let entries = std.sys.Fs.list(idx_dir) catch {
+                std.sys.IoError { .. } => []
+            }
+            let names: Vec<str> = Vec.with_capacity(entries.len())
+            for i in 0..entries.len() {
+                let name = entries[i].name
+                if !name.starts_with(TEMP_PREFIX) && is_lower_hex_64(name) {
+                    names.push(name.clone())
+                }
+            }
+            names.sort_by({ a, b => light_cljs.build_config.cmp_str_bytes(a, b) })
+            let out: Vec<Index> = Vec.with_capacity(names.len())
+            for i in 0..names.len() {
+                let name = names[i]
+                match upd_by_hex.lookup(name) {
+                    .Some(ui) => {
+                        let u = updates[ui]
+                        if !u.entries.is_empty() && !remove_set.contains(u.ns_name) {
+                            out.push(u.clone_index())
+                        }
+                    }
+                    .None => {
+                        let p = join_path(idx_dir, name)
+                        if read_index_file(p) is .Ok(idx) {
+                            if light_cljs.sha256.hex(fast_sha256_str(idx.ns_name)) == name
+                                && !idx.entries.is_empty()
+                                && !remove_set.contains(idx.ns_name)
+                            {
+                                out.push(move idx)
+                            }
+                        }
+                    }
+                }
+            }
+            write_catalog_locked(s, out.view_of())?
         }
     }
 }

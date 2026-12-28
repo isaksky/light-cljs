@@ -98,6 +98,15 @@ test "stage14 jolt rt manifest validates and new units tree-shake when unused" {
         let .Some(uid) = m.unit_of(direct_helpers[i]) else { assert false; return }
         assert !kept[uid.index]
     }
+
+    // 0-arg transducer distinctKeysXf must not pull in chunk/seq runtime machinery.
+    let .Some(dxf_u) = m.unit_of("distinctKeysXf") else { assert false; return }
+    let dxf_kept = m.reachable([dxf_u])
+    let no_chunk_seq = ["arrayChunk", "chunkCons", "isChunkedSeq", "lazySequence"]
+    for i in 0..no_chunk_seq.len() {
+        let .Some(uid) = m.unit_of(no_chunk_seq[i]) else { assert false; return }
+        assert !dxf_kept[uid.index]
+    }
 }
 
 test "stage14 jolt rt subvec bounds before int32 truncation" {
@@ -403,6 +412,7 @@ test "stage14 jolt rt direct helpers assocIn2/3 getIn2/3/Def updateIn2/3 reSeqCo
         "reSeqCount",
         "reSeq",
         "assocKeywords",
+        "distinctKeysXf",
         "distinctKeys",
         "keyword",
         "mapFromArray",
@@ -503,12 +513,15 @@ const akChecks = [
   rt.get(smUpd, kc) === 3
 ];
 
-// 6. distinctKeys transducer (mutable) + chunked lazy
+// 6. distinctKeysXf transducer (no chunk/seq deps) + distinctKeys chunked lazy
+const dxf0 = rt.distinctKeysXf();
+const dt0 = rt.into(vec([]), dxf0, vec([1, 2, 1, 3, 2, 4, 5, 6, 7, 8, 9, 10, 9, 1]));
 const dxf = rt.distinctKeys();
 const dt1 = rt.into(vec([]), dxf, vec([1, 2, 1, 3, 2, 4, 5, 6, 7, 8, 9, 10, 9, 1]));
 const dt2 = rt.into(vec([]), dxf, vec([1, 2, 1]));
 const dl = rt.distinctKeys(vec([1, 2, 1, 3, 2, 4]));
 const dkChecks = [
+  rt.equal(dt0, dt1),
   rt.count(dt1) === 10,
   rt.count(dt2) === 2,
   rt.equal(rt.vec(dl), vec([1, 2, 3, 4]))

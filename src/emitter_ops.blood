@@ -1346,7 +1346,7 @@ priv fn Emitter.site_call(
     if !facts.core_slots_runtime_only() { return false }
     let n = args.len()
     let entry = match core {
-        .Distinct => if n <= 1 { "distinctKeys" } else { "" }
+        .Distinct => if n == 0 { "distinctKeysXf" } else if n == 1 { "distinctKeys" } else { "" }
         .RemoveWatch => if n == 2 && prog.exprs[args[0].index].kind is .Local(loc) && shared.local_watches.contains(loc) { "removeLocalWatch" } else { "" }
         .Count => if n == 1 { "countSite" } else { "" }
         .Nth => if n == 2 { "nthSite" } else if n == 3 { "nthSite3" } else { "" }

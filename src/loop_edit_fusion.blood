@@ -128,8 +128,7 @@ priv struct ProgramMeta {
 
 priv fn scan_program_meta(prog: light_cljs.ir.Program) -> ProgramMeta {
     let n = prog.exprs.len()
-    let parent_count: Vec<u32> = Vec.with_capacity(n)
-    for _ in 0..n { parent_count.push(0) }
+    let parent_count: Vec<u32> = std.Vec.filled(n, 0u32)
     let mutated: Set<u64> = Set.new()
     let fb_keys = prog.field_bindings.keys_view()
     for i in 0..fb_keys.len() {
@@ -1245,9 +1244,10 @@ pub fn fuse_loop_edits(
     if meta.loops.is_empty() {
         return 0
     }
+    let loops = std.mem.take(mut meta.loops)
     let rewritten: u64 = 0
-    for li in 0..meta.loops.len() {
-        let loop_id = meta.loops[li]
+    for li in 0..loops.len() {
+        let loop_id = loops[li]
         let orig_b_count: u64 = match prog.exprs[loop_id.index].kind {
             .Loop { target, bindings, .. } => {
                 if !prog.recur_targets[target.index].used { continue }
@@ -1268,7 +1268,10 @@ pub fn fuse_loop_edits(
                 apply_phase_a(mut prog, plan)
             }
             rewritten += 1
-            meta = scan_program_meta(prog)
+            let new_exprs_len = prog.exprs.len()
+            while meta.parent_count.len() < new_exprs_len {
+                meta.parent_count.push(1u32)
+            }
         }
     }
     rewritten

@@ -9610,11 +9610,9 @@
       () => [], has, (entries, key) => putMember(copyEntries(entries), key),
       () => [], has, putMember);
   }
-  //@unit distinctUsing requires: arrayChunk, chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore,
-  //@ cons, count, first, fixedFn2, invalidArity, isChunkedSeq, lazySequence, reducingFunction,
-  //@ rest, seq, transform
-  function distinctUsing(coll, arity, emptySeen, has, add, emptyMut, hasMut, addMut) {
-    if (arity === 0) return transform(rf => {
+  //@unit distinctXfUsing requires: fixedFn2, reducingFunction, transform
+  function distinctXfUsing(emptyMut, hasMut, addMut) {
+    return transform(rf => {
       let seen = emptyMut();
       const edit = {};
       const r2 = fixedFn2(rf);
@@ -9624,6 +9622,16 @@
         return r2 ? r2(result, input) : rf.call(null, result, input);
       });
     });
+  }
+  //@unit distinctKeysXf requires: distinctXfUsing, entryIndex, putMember, trieEntry
+  function distinctKeysXf() {
+    const has = (entries, key) => Array.isArray(entries) ? entryIndex(entries, key) >= 0 : trieEntry(entries, key) != null;
+    return distinctXfUsing(() => [], has, putMember);
+  }
+  //@unit distinctUsing requires: arrayChunk, chunkCons, chunkFirst, chunkItem, chunkRest, chunkStore,
+  //@ cons, count, distinctXfUsing, first, invalidArity, isChunkedSeq, lazySequence, rest, seq
+  function distinctUsing(coll, arity, emptySeen, has, add, emptyMut, hasMut, addMut) {
+    if (arity === 0) return distinctXfUsing(emptyMut, hasMut, addMut);
     if (arity !== 1) return invalidArity(arity);
     const step = (values, seen) => lazySequence(() => {
       for (let s = seq(values); s !== null; ) {

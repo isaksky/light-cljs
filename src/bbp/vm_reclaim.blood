@@ -1087,14 +1087,14 @@ priv fn remap_reaction(g: GcState, rx: bbp.vm.eval_core.PromiseReaction) -> bbp.
     }
 }
 
-priv fn retain_units_slab(capacity: u64, used: u64, byte_limit: u64) -> bool {
-    if byte_limit == 0 { return false }
-    capacity <= std.num.min(byte_limit / 4u64, 16_777_216u64) && used >= capacity / 4u64
+priv fn retain_units_slab(capacity: u64, used: u64, byte_limit: u64, worker_mode: bool) -> bool {
+    if worker_mode || byte_limit == 0 { return false }
+    capacity <= std.num.min(byte_limit / 8u64, 2_097_152u64) && used >= capacity / 4u64
 }
 
-priv fn retain_caps_slab(capacity: u64, used: u64, byte_limit: u64) -> bool {
-    if byte_limit == 0 { return false }
-    capacity <= std.num.min(byte_limit / 16u64, 4_194_304u64) && used >= capacity / 4u64
+priv fn retain_caps_slab(capacity: u64, used: u64, byte_limit: u64, worker_mode: bool) -> bool {
+    if worker_mode || byte_limit == 0 { return false }
+    capacity <= std.num.min(byte_limit / 32u64, 524_288u64) && used >= capacity / 4u64
 }
 
 @overflow(wrap)
@@ -1122,7 +1122,7 @@ priv fn compact_strings(g: GcState, live_strs: u64, mut h: bbp.vm.eval_core.VmHe
     let old_len = h.units.len()
     if live_strs == 0 {
         h.strings.clear()
-        if old_len > 65536 && !retain_units_slab(h.units.cap(), old_len, h.gc_byte_threshold) {
+        if old_len > 65536 && !retain_units_slab(h.units.cap(), old_len, h.gc_byte_threshold, h.gc_worker_mode) {
             h.units = []
         } else {
             h.units.truncate(0)
@@ -1152,7 +1152,7 @@ priv fn compact_strings(g: GcState, live_strs: u64, mut h: bbp.vm.eval_core.VmHe
     if total_units == 0 {
         compact_strings_table_inplace(g, mut h.strings)
         for se in mut h.strings { se = bbp.vm.eval_core.StrEntry { start: 0, len: 0 } }
-        if old_len > 65536 && !retain_units_slab(h.units.cap(), old_len, h.gc_byte_threshold) {
+        if old_len > 65536 && !retain_units_slab(h.units.cap(), old_len, h.gc_byte_threshold, h.gc_worker_mode) {
             h.units = []
         } else {
             h.units.truncate(0)
@@ -1161,8 +1161,12 @@ priv fn compact_strings(g: GcState, live_strs: u64, mut h: bbp.vm.eval_core.VmHe
     }
     // Skip repacking when small, >= 75% live, or already packed in a prefix
     // (safely handling overlapping slices from `intern_u16_range`).
-    let packed_prefix = max_live_unit_end <= total_units
-        && (h.units.cap() <= std.num.max(8192u64, std.num.min(h.gc_byte_threshold / 4u64, 16_777_216u64)))
+    let max_keep_units: u64 = if h.gc_worker_mode {
+        262_144u64
+    } else {
+        std.num.max(8192u64, std.num.min(h.gc_byte_threshold / 4u64, 4_194_304u64))
+    }
+    let packed_prefix = max_live_unit_end <= total_units && h.units.cap() <= max_keep_units
     if old_len <= 8192 || total_units * 4 >= old_len * 3 || packed_prefix {
         compact_strings_table_inplace(g, mut h.strings)
         if max_live_unit_end < old_len {
@@ -1191,7 +1195,7 @@ priv fn compact_strings(g: GcState, live_strs: u64, mut h: bbp.vm.eval_core.VmHe
         }
     }
     h.strings = move new_strings
-    if new_units.len() <= old_len / 8 && retain_units_slab(old_units.cap(), old_len, h.gc_byte_threshold) {
+    if new_units.len() <= old_len / 8 && retain_units_slab(old_units.cap(), old_len, h.gc_byte_threshold, h.gc_worker_mode) {
         let packed_len = new_units.len()
         old_units.truncate(0)
         if packed_len > 0 {
@@ -1232,15 +1236,19 @@ priv fn compact_captures(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
         }
     }
     if total_caps == 0 {
-        if old_len > 4096 && !retain_caps_slab(h.captures.cap(), old_len, h.gc_byte_threshold) {
+        if old_len > 4096 && !retain_caps_slab(h.captures.cap(), old_len, h.gc_byte_threshold, h.gc_worker_mode) {
             h.captures = []
         } else {
             h.captures.truncate(0)
         }
         return
     }
-    let packed_prefix = max_live_cap_end <= total_caps
-        && (h.captures.cap() <= std.num.max(4096u64, std.num.min(h.gc_byte_threshold / 16u64, 4_194_304u64)))
+    let max_keep_caps: u64 = if h.gc_worker_mode {
+        65_536u64
+    } else {
+        std.num.max(4096u64, std.num.min(h.gc_byte_threshold / 16u64, 1_048_576u64))
+    }
+    let packed_prefix = max_live_cap_end <= total_caps && h.captures.cap() <= max_keep_caps
     if old_len <= 4096 || total_caps * 4 >= old_len * 3 || packed_prefix {
         if max_live_cap_end < old_len {
             h.captures.truncate(max_live_cap_end)
@@ -1274,7 +1282,7 @@ priv fn compact_captures(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
         }
     }
     remap_vals(g, mut new_caps)
-    if new_caps.len() <= old_len / 8 && retain_caps_slab(old_caps.cap(), old_len, h.gc_byte_threshold) {
+    if new_caps.len() <= old_len / 8 && retain_caps_slab(old_caps.cap(), old_len, h.gc_byte_threshold, h.gc_worker_mode) {
         let packed_len = new_caps.len()
         old_caps.truncate(0)
         if packed_len > 0 {
@@ -1461,7 +1469,8 @@ priv fn compact_and_remap_one_obj(
 @overflow(wrap)
 priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
     let n = h.objs.len()
-    let pool_cap: u64 = if h.gc_worker_mode { 4096 } else { 16384 }
+    let low_mem = h.gc_worker_mode || h.gc_min_objs <= 131072
+    let pool_cap: u64 = if low_mem { 4096 } else { 16384 }
     let old_pi = std.mem.take(mut h.prop_indices)
     let has_old_pi = !old_pi.is_empty()
     let new_pi: Vec<Map<str, u64>> = []
@@ -1510,7 +1519,8 @@ priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
     }
     h.prop_indices = move new_pi
     h.priv_prop_tables = move new_pp
-    if (n > 16384 && h.gc_worker_mode && write * 3 < n) || (n > 2097152 && write * 8 < n) {
+    let low_mem = h.gc_worker_mode || h.gc_min_objs <= 131072
+    if (n > 16384 && low_mem && write * 3 < n) || (n > 2097152 && write * 8 < n) {
         let shrunk: Vec<bbp.vm.eval_core.Obj> = Vec.with_capacity(write)
         for i in 0..write {
             shrunk.push(std.mem.replace(mut h.objs[i], empty_obj()))
@@ -1523,7 +1533,7 @@ priv fn compact_and_remap_objs(g: GcState, mut h: bbp.vm.eval_core.VmHeap) {
 
 priv fn compact_aux_tables(g: GcState, mut h: bbp.vm.eval_core.VmHeap) -> u64 {
     // map_entries (with dead buffer recycling by `.cap()`)
-    let map_pool_cap: u64 = if h.gc_worker_mode { 2048 } else { 8192 }
+    let map_pool_cap: u64 = if h.gc_worker_mode || h.gc_min_objs <= 131072 { 2048 } else { 8192 }
     if !h.map_entries.is_empty() {
         let mw: u64 = 0
         for read in 0..h.map_entries.len() {
@@ -2007,17 +2017,28 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
 
     let live_ent = if objs_after > strings_after { objs_after } else { strings_after }
     let slot_bytes = std.mem.size_of<bbp.vm.eval_core.Obj>()
-    let next_objs: u64 = if h.gc_byte_threshold > 0 {
-        let allowance = std.num.min(3 * live_ent, h.gc_byte_threshold / (2 * slot_bytes))
-        live_ent + std.num.max(live_ent, allowance)
+    let max_add_mult: u64 = if h.gc_worker_mode {
+        1
+    } else if h.gc_min_objs >= 1048576 {
+        3
+    } else if h.gc_min_objs >= 262144 {
+        2
     } else {
-        live_ent * 2
+        1
+    }
+    let next_objs: u64 = if h.gc_byte_threshold > 0 {
+        let byte_cap = h.gc_byte_threshold / (2 * slot_bytes)
+        let allowance = std.num.min(max_add_mult * live_ent, byte_cap)
+        live_ent + std.num.max(live_ent / 2, allowance)
+    } else {
+        live_ent * (max_add_mult + 1)
     }
     let next_units: u64 = if h.gc_byte_threshold > 0 {
-        let u_allowance = std.num.min(3 * units_after, h.gc_byte_threshold / 4)
-        units_after + std.num.max(units_after, u_allowance)
+        let u_byte_cap = h.gc_byte_threshold / 4
+        let u_allowance = std.num.min(max_add_mult * units_after, u_byte_cap)
+        units_after + std.num.max(units_after / 2, u_allowance)
     } else {
-        units_after * 2
+        units_after * (max_add_mult + 1)
     }
     let next_bufs = buf_bytes_after * 2
     h.gc_buf_bytes = buf_bytes_after
@@ -2029,7 +2050,7 @@ pub fn collect_with_roots(mut h: bbp.vm.eval_core.VmHeap, mut extra_roots: Vec<b
     h.gc_reclaimed_objs += objs_reclaimed
     h.gc_reclaimed_units += units_reclaimed
     h.global_prop_version += 1
-    if h.gc_worker_mode {
+    if h.gc_worker_mode || h.gc_min_objs <= 131072 {
         if h.prop_ics.len() > 8192 { h.prop_ics = [] }
         if h.set_prop_ics.len() > 2048 { h.set_prop_ics = [] }
         if h.shape_ics.len() > 4096 { h.shape_ics = [] }
