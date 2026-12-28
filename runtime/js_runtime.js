@@ -6715,8 +6715,10 @@
     const meta = preservedMeta(c), s = c.sub$LKEY ? viewTrie(c) : c;
     const cnt = s.cnt$LKEY, shift = s.shift$LKEY, root = s.root$LKEY, tail = s.tail$LKEY;
     const off = cnt - vectorTailOffset(cnt), l = tail.length, d = args.length - 1;
-    const valid = typeof cnt === "number" && (cnt >>> 0) === cnt && d <= 0x7fffffe0 - cnt && l === off && !s.callerTail$LKEY;
-    const firstLen = !valid ? (off < 32 ? l + 1 : 0) : l + d <= 32 ? l + d : 32;
+    const singleTail = typeof cnt === "number" && (cnt >>> 0) === cnt && cnt < 0x7fffffe0 && l === off && l + d <= 32;
+    const multiTail = !singleTail && typeof cnt === "number" && (cnt >>> 0) === cnt && d <= 0x7fffffe0 - cnt && l === off && !s.callerTail$LKEY;
+    const valid = singleTail || multiTail;
+    const firstLen = !valid ? (off < 32 ? l + 1 : 0) : singleTail ? l + d : 32;
     const a = firstLen ? new Array(firstLen) : null;
     if (a) for (let i = 0; i < l; i++) a[i] = tail[i];
     // Only inspect the original prototype. Setters could expose a partial
@@ -6727,7 +6729,7 @@
         || "root$LKEY" in p || "tail$LKEY" in p || "hash$LKEY" in p)
       && Object.getOwnPropertyDescriptor(p, "cljs$lang$kind$$LKEY")?.value === 1
       && batchSlot(p, key, fn) && batchMeta(p)) {
-      if (l + d <= 32) {
+      if (singleTail) {
         for (let j = 0; j < d; j++) a[l + j] = args[j + 1];
         return new VectorCell(meta, cnt + d, shift, root, a, null);
       }
@@ -6756,7 +6758,7 @@
       for (let i = 0; i < rem; i++) newTail[i] = args[pos++];
       return new VectorCell(meta, curCnt + rem, curShift, curRoot, newTail, null);
     }
-    if (!(off < 32)) return conjRest(vectorPushFull(meta, cnt, shift, root, tail, x), args);
+    if (!(off < 32)) return conjRest(vectorPushFull(meta, cnt, shift, root, a ?? tail, x), args);
     a.length = l + 1;
     a[l] = x;
     return conjRest(new VectorCell(meta, cnt + 1, shift, root, a, null), args);
