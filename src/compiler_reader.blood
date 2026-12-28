@@ -504,39 +504,18 @@ priv fn binding_kind_from_tag(tag: u8) -> BindingKind {
     }
 }
 
-/// Precomputed immutable `cljs.core` binding table (built once, borrowed everywhere).
+/// Precomputed immutable `cljs.core` binding toggle backed by static tables.
+@derive(Copy)
 pub struct CoreBindings {
-    pub entries: Map<light_cljs.compiler_data.Name, ResolvedBinding>
+    priv enabled: bool
 }
 
 pub fn CoreBindings.empty() -> CoreBindings {
-    CoreBindings { entries: Map.new() }
+    CoreBindings { enabled: false }
 }
 
 pub fn CoreBindings.new() -> CoreBindings {
-    let raw = light_cljs.core_tables.core_public_bindings()
-    let entries: Map<light_cljs.compiler_data.Name, ResolvedBinding> = Map.new()
-    for i in 0..raw.len() {
-        let name_s = raw[i].name
-        let has_fn = light_cljs.core_tables.has_core_fn(name_s)
-        let is_mac = light_cljs.compiler_names.core_macro(name_s)
-            || light_cljs.compiler_names.is_definition_macro("cljs.core", name_s)
-        if !has_fn && !is_mac {
-            continue
-        }
-        let kind: BindingKind = if !has_fn && is_mac {
-            .Macro
-        } else {
-            binding_kind_from_tag(raw[i].kind_tag)
-        }
-        let qualified = light_cljs.compiler_data.Name.new(.Some("cljs.core"), name_s)
-        entries.insert(qualified.clone(), ResolvedBinding {
-            id: BindingId { index: std.u64.MAX - i },
-            kind,
-            name: qualified
-        })
-    }
-    CoreBindings { entries }
+    CoreBindings { enabled: true }
 }
 
 /// Immutable definition-site name resolution.
@@ -585,7 +564,43 @@ pub fn NamespaceView.binding(
     if own_binding(view_ns, q) is .Some(b) {
         return .Some(b)
     }
-    core.entries.get_cloned(q)
+    if !core.enabled {
+        return .None
+    }
+    let .Some(qns) = q.ns else {
+        return .None
+    }
+    if light_cljs.compiler_data.utf16_to_utf8_lossy(qns) != "cljs.core" {
+        return .None
+    }
+    let text = light_cljs.compiler_data.utf16_to_utf8_lossy(q.name)
+    if !light_cljs.core_tables.has_core_public_binding(text) {
+        return .None
+    }
+    let has_fn = light_cljs.core_tables.has_core_fn(text)
+    let is_mac = light_cljs.compiler_names.core_macro(text)
+        || light_cljs.compiler_names.is_definition_macro("cljs.core", text)
+    if !has_fn && !is_mac {
+        return .None
+    }
+    let kind: BindingKind = if !has_fn && is_mac {
+        .Macro
+    } else {
+        let raw = light_cljs.core_tables.core_public_bindings()
+        let found: BindingKind = .Value
+        for i in 0..raw.len() {
+            if raw[i].name == text {
+                found = binding_kind_from_tag(raw[i].kind_tag)
+                break
+            }
+        }
+        found
+    }
+    .Some(ResolvedBinding {
+        id: BindingId { index: std.u64.MAX },
+        kind,
+        name: q
+    })
 }
 
 priv fn is_java_lang(text: str) -> bool {
@@ -618,15 +633,16 @@ pub fn NamespaceView.qualify(
         return n.clone()
     }
     let text = light_cljs.compiler_data.utf16_to_utf8_lossy(n.name)
-    let core_qualified = light_cljs.compiler_data.Name.new(.Some("cljs.core"), text)
     if !view_ns.excludes.contains(n)
         && (light_cljs.compiler_names.core_macro(text)
             || light_cljs.compiler_names.is_definition_macro("cljs.core", text)
             || light_cljs.compiler_names.is_declaration_macro(text)
             || light_cljs.core_tables.core_metadata(text).is_some()
-            || core.entries.contains(core_qualified))
+            || (core.enabled
+                && light_cljs.core_tables.has_core_public_binding(text)
+                && light_cljs.core_tables.has_core_fn(text)))
     {
-        return core_qualified
+        return light_cljs.compiler_data.Name.new(.Some("cljs.core"), text)
     }
     if is_java_lang(text) {
         return light_cljs.compiler_data.Name.new(.None, "java.lang.$text")
@@ -2375,4 +2391,40 @@ test "namespace view snapshots keep aliases, excludes, and core qualification" {
     let gen = NameGen.new()
     let f = try read_form(src, view_ns, core, mut gen)
     assert f.is_ok()
+}
+
+test "CoreBindings.empty vs CoreBindings.new static qualification and binding lookup" {
+    let src = light_cljs.compiler_data.Source.new(1, "core_bindings_test.cljs", "nil")
+    let view_ns = NamespaceView.new("demo", src.id)
+    let full = CoreBindings.new()
+    let empty = CoreBindings.empty()
+    let inc_name = light_cljs.compiler_data.Name.new(.None, "inc")
+    assert view_ns.binding(full, inc_name).is_some()
+    assert view_ns.binding(empty, inc_name).is_none()
+    // Pick a public core fn without core_metadata or macro status if present.
+    let raw = light_cljs.core_tables.core_public_bindings()
+    let found_fn_only = false
+    for i in 0..raw.len() {
+        let nm = raw[i].name
+        if light_cljs.core_tables.has_core_fn(nm)
+            && !light_cljs.compiler_names.core_macro(nm)
+            && !light_cljs.compiler_names.is_definition_macro("cljs.core", nm)
+            && !light_cljs.compiler_names.is_declaration_macro(nm)
+            && light_cljs.core_tables.core_metadata(nm).is_none()
+        {
+            let target = light_cljs.compiler_data.Name.new(.None, nm)
+            let q_full = view_ns.qualify(full, target)
+            let q_empty = view_ns.qualify(empty, target)
+            assert light_cljs.compiler_data.Name.eq_name(q_full, light_cljs.compiler_data.Name.new(.Some("cljs.core"), nm))
+            assert light_cljs.compiler_data.Name.eq_name(q_empty, light_cljs.compiler_data.Name.new(.Some("demo"), nm))
+            assert view_ns.binding(full, target).is_some()
+            assert view_ns.binding(empty, target).is_none()
+            found_fn_only = true
+            break
+        }
+    }
+    assert found_fn_only
+    let unknown = light_cljs.compiler_data.Name.new(.None, "definitely-not-in-core-xyz")
+    assert view_ns.binding(full, unknown).is_none()
+    assert view_ns.binding(empty, unknown).is_none()
 }

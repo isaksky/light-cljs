@@ -1112,6 +1112,7 @@ priv struct Analyzer {
     generated_forms: Vec<light_cljs.compiler_data.Form>
     reader_view: Option<light_cljs.compiler_reader.NamespaceView>
     reader_view_globals: u64
+    reader_view_has_sq: bool
     deferred: Vec<DeferredUnit>
     deferred_unit: bool
     in_namespace_analysis: bool
@@ -1415,6 +1416,7 @@ priv fn new_analyzer(
         generated_forms: [],
         reader_view: .None,
         reader_view_globals: 0,
+        reader_view_has_sq: false,
         deferred: [],
         deferred_unit: false,
         in_namespace_analysis: false,
@@ -1538,6 +1540,8 @@ priv fn an_release_top_level_scratch(mut a: Analyzer) {
     a.spellings = []
     a.numbers = []
     a.reader_view = .None
+    a.reader_view_globals = 0
+    a.reader_view_has_sq = false
     a.source_obj = .None
     a.source_lines = .None
     a.import_scratch = []
@@ -3096,7 +3100,49 @@ priv fn an_ensure_source_obj(mut a: Analyzer) -> light_cljs.compiler_data.Source
     s
 }
 
+priv fn an_subtree_has_syntax_quote(a: Analyzer, root: light_cljs.parser.NodeId) -> bool {
+    let pending: Vec<light_cljs.parser.NodeId> = [root]
+    let rspan = a.nodes[root.index].span
+    for i in 0..a.discards.len() {
+        let did = a.discards[i]
+        if did.index != root.index {
+            let ds = a.nodes[did.index].span.start
+            if ds >= rspan.start && ds < rspan.end {
+                pending.push(did)
+            }
+        }
+    }
+    while pending.len() > 0 {
+        let .Ok(nid) = try pending.pop() else { break }
+        match a.nodes[nid.index].kind {
+            .Prefix { kind: .SyntaxQuote, .. } => return true
+            .Prefix { form, .. } => pending.push(form)
+            .Collection { children, .. } => {
+                for i in 0..children.len() { pending.push(children[i]) }
+            }
+            .Metadata { metadata, target } => {
+                pending.push(metadata)
+                pending.push(target)
+            }
+            .Discard { form } | .ReadEval { form } => pending.push(form)
+            .Tagged { tag, form } => {
+                pending.push(tag)
+                pending.push(form)
+            }
+            .Conditional { branches, .. } => pending.push(branches)
+            .NamespacedMap { map, .. } => pending.push(map)
+            .Argument { index: .Some(idx), .. } => pending.push(idx)
+            _ => ()
+        }
+    }
+    false
+}
+
 priv fn an_ensure_reader_view(mut a: Analyzer) -> light_cljs.compiler_reader.NamespaceView needs { ResolutionBase } {
+    an_ensure_reader_view_for(mut a, true)
+}
+
+priv fn an_ensure_reader_view_for(mut a: Analyzer, has_sq: bool) -> light_cljs.compiler_reader.NamespaceView needs { ResolutionBase } {
     let view = match std.mem.replace(mut a.reader_view, .None) {
         .Some(v) => v
         .None => {
@@ -3107,25 +3153,32 @@ priv fn an_ensure_reader_view(mut a: Analyzer) -> light_cljs.compiler_reader.Nam
                     light_cljs.compiler_data.Name.new(.None, a.aliases[i].target)
                 )
             }
+            a.reader_view_has_sq = false
+            a.reader_view_globals = 0
+            v
+        }
+    }
+    if has_sq {
+        if !a.reader_view_has_sq {
             let core_exn: [str; 7] = ["ExceptionInfo", "ex-info", "ex-data", "ex-message", "ex-cause", "instance?", "Throwable->map"]
             for i in 0..7 {
                 let nm = core_exn[i]
-                v.refers.insert(
+                view.refers.insert(
                     light_cljs.compiler_data.Name.new(.None, nm),
                     light_cljs.compiler_data.Name.new(.Some("cljs.core"), nm)
                 )
             }
             for i in 0..a.resolution.excludes.len() {
                 let ex = a.resolution.excludes[i]
-                v.excludes.insert(light_cljs.compiler_data.Name.new(.None, ex))
-                v.refers.insert(
+                view.excludes.insert(light_cljs.compiler_data.Name.new(.None, ex))
+                view.refers.insert(
                     light_cljs.compiler_data.Name.new(.None, ex),
                     light_cljs.compiler_data.Name.new(.Some(a.ns.clone()), ex)
                 )
             }
             for i in 0..a.resolution.refers.len() {
                 let r = a.resolution.refers[i]
-                v.refers.insert(
+                view.refers.insert(
                     light_cljs.compiler_data.Name.new(.None, r.local),
                     light_cljs.compiler_data.Name.new(.Some(r.ns), r.original)
                 )
@@ -3136,7 +3189,7 @@ priv fn an_ensure_reader_view(mut a: Analyzer) -> light_cljs.compiler_reader.Nam
                         let gi = gis[i]
                         if !an_global_flags(a, gi).unbound {
                             let (gns, gnm) = an_global_ns_name(a, gi)
-                            v.refers.insert(
+                            view.refers.insert(
                                 light_cljs.compiler_data.Name.new(.None, gnm),
                                 light_cljs.compiler_data.Name.new(.Some(gns), gnm)
                             )
@@ -3144,21 +3197,21 @@ priv fn an_ensure_reader_view(mut a: Analyzer) -> light_cljs.compiler_reader.Nam
                     }
                 }
             }
+            a.reader_view_has_sq = true
             a.reader_view_globals = 0
-            v
         }
-    }
-    let glen = a.program.globals.len()
-    for i in a.reader_view_globals..glen {
-        let g = a.program.globals[i]
-        if g.ns == a.ns && !g.unbound {
-            view.refers.insert(
-                light_cljs.compiler_data.Name.new(.None, g.name),
-                light_cljs.compiler_data.Name.new(.Some(g.ns), g.name)
-            )
+        let glen = a.program.globals.len()
+        for i in a.reader_view_globals..glen {
+            let g = a.program.globals[i]
+            if g.ns == a.ns && !g.unbound {
+                view.refers.insert(
+                    light_cljs.compiler_data.Name.new(.None, g.name),
+                    light_cljs.compiler_data.Name.new(.Some(g.ns), g.name)
+                )
+            }
         }
+        a.reader_view_globals = glen
     }
-    a.reader_view_globals = glen
     view
 }
 
@@ -3169,8 +3222,9 @@ priv fn an_compiler_read_form(
     if an_generated_form_at(mut a, id) is .Some(f) {
         return f
     }
+    let has_sq = an_subtree_has_syntax_quote(a, id)
     let src = an_take_source_obj(mut a)
-    let view = an_ensure_reader_view(mut a)
+    let view = an_ensure_reader_view_for(mut a, has_sq)
     let nodes = std.mem.replace(mut a.nodes, [])
     let tree = light_cljs.parser.SyntaxTree { nodes, roots: [] }
     let res = if a.macro_host.data_reader_count() > 0 {
@@ -4583,4 +4637,82 @@ priv fn apply_native_arguments(
     }
     let _ = idents.insert(call_id.index)
     rewrite_returned_datum(mut arena, expanded_id, prims, idents)
+}
+
+test "Analyzer defers syntax-quote reader view until needed and detects enclosed discards" {
+    let source = "[::self #::lib{:a 1}] [#_`helper 2] `[own-g helper + inc]"
+    let .Ok(syntax) = try light_cljs.parser.parse(source) else {
+        assert false
+        return
+    }
+    let prepared = compiler_syntax(source, syntax)
+    assert prepared.roots.len() == 3
+    let res = NamespaceResolution.empty()
+    res.refers.push(ReferEntry { local: "helper", ns: "demo.lib", original: "helper" })
+    res.excludes.push("+")
+    let prog = light_cljs.ir.Program.new()
+    let _ = prog.globals.push(light_cljs.ir.GlobalBinding {
+        type_descriptor: false,
+        declared: true,
+        unbound: false,
+        constant: false,
+        define: false,
+        boolean_tag: false,
+        metadata: .None,
+        ns: "demo.app",
+        name: "own-g",
+        span: light_cljs.tokenizer.Span { start: 0, end: 0 },
+        source_index: 0
+    })
+    let a = new_analyzer(
+        source,
+        move prepared.nodes,
+        move prepared.discards,
+        "demo.app",
+        [AliasPair { alias: "lib", target: "demo.lib" }],
+        [],
+        move res,
+        0,
+        default_options(),
+        move prog,
+        light_cljs.name_index.NameIndexStore.new(),
+        light_cljs.name_index.NameIndex.new(),
+        light_cljs.compiler_reader.CoreBindings.new(),
+        .None
+    )
+    provide { ResolutionBase.Empty, light_cljs.build_services.ResourceIo.Absent, light_cljs.host_evaluator.ScriptHost.None } {
+        // Root 0 has no syntax-quote: reader_view stays slim (aliases only, refers/excludes empty).
+        assert !an_subtree_has_syntax_quote(a, prepared.roots[0])
+        let .Ok(f0) = try an_compiler_read_form(mut a, prepared.roots[0]) else {
+            assert false
+            return
+        }
+        assert !a.reader_view_has_sq
+        if a.reader_view is .Some(rv) {
+            assert rv.aliases.len() == 1
+            assert rv.refers.len() == 0
+            assert rv.excludes.len() == 0
+        } else {
+            assert false
+        }
+        let d0 = light_cljs.compiler_data.utf16_to_utf8_lossy(f0.arena.diagnostic_text(f0.data[f0.root.index]))
+        assert d0.contains(":demo.app/self")
+        assert d0.contains(":demo.lib/a")
+
+        // Root 1 has syntax-quote only inside an enclosed #_ discard: must detect it.
+        assert an_subtree_has_syntax_quote(a, prepared.roots[1])
+
+        // Root 2 has syntax-quote: lazily upgrades reader_view with refers, excludes, and own globals.
+        assert an_subtree_has_syntax_quote(a, prepared.roots[2])
+        let .Ok(f2) = try an_compiler_read_form(mut a, prepared.roots[2]) else {
+            assert false
+            return
+        }
+        assert a.reader_view_has_sq
+        let d2 = light_cljs.compiler_data.utf16_to_utf8_lossy(f2.arena.diagnostic_text(f2.data[f2.root.index]))
+        assert d2.contains("demo.app/own-g")
+        assert d2.contains("demo.lib/helper")
+        assert d2.contains("demo.app/+")
+        assert d2.contains("cljs.core/inc")
+    }
 }

@@ -121,9 +121,19 @@ pub fn num(v: Value) -> f64 { if is_number(v) { bits_f64(v.word) } else { 0.0 } 
 @overflow(wrap)
 pub fn tag(v: Value) -> i64 {
     if is_number(v) {
-        VALUE_TAG_NUMBER
-    } else {
-        ((v.word >> 32).to_i64() - HIGH_WORD_FIRST.to_i64()) - 2
+        return VALUE_TAG_NUMBER
+    }
+    match v.word >> 32 {
+        4293918721 => VALUE_TAG_ACCESSOR
+        4293918722 => VALUE_TAG_EMPTY
+        4293918723 => VALUE_TAG_UNDEFINED
+        4293918724 => VALUE_TAG_NULL
+        4293918725 => VALUE_TAG_BOOL
+        4293918727 => VALUE_TAG_STRING
+        4293918728 => VALUE_TAG_OBJECT
+        4293918729 => VALUE_TAG_SYMBOL
+        4293918730 => VALUE_TAG_BIGINT
+        _ => VALUE_TAG_EMPTY
     }
 }
 

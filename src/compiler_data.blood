@@ -751,6 +751,17 @@ priv fn lit_kind_tag(k: CompilerLiteralKind) -> u64 {
     }
 }
 
+priv fn gcd_u64(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    a
+}
+
 @overflow(wrap)
 pub fn DatumArena.value_hash(arena: DatumArena, id: DatumId) -> u64 {
     let basis: u64 = 0xcbf2_9ce4_8422_2325
@@ -763,8 +774,22 @@ pub fn DatumArena.value_hash(arena: DatumArena, id: DatumId) -> u64 {
             hash_mix(hash_mix(basis, 2), norm.to_bits())
         }
         .Ratio { numerator, denominator } => {
-            let fv = numerator.to_f64() / denominator.to_f64()
-            hash_mix(hash_mix(basis, 2), fv.to_bits())
+            if numerator == 0 {
+                hash_mix(hash_mix(basis, 2), (0.0f64).to_bits())
+            } else {
+                let neg = (numerator < 0) != (denominator < 0)
+                let a = numerator.unsigned_abs()
+                let b = denominator.unsigned_abs()
+                let g = gcd_u64(a, b)
+                let rn = a / g
+                let rd = b / g
+                if rd == 1 {
+                    let fv = if neg { -(rn.to_f64()) } else { rn.to_f64() }
+                    hash_mix(hash_mix(basis, 2), fv.to_bits())
+                } else {
+                    hash_mix(hash_mix(hash_mix(hash_mix(basis, 11), if neg { 1 } else { 0 }), rn), rd)
+                }
+            }
         }
         .Character(v) => hash_mix(hash_mix(basis, 3), v.to_u64())
         .String(u) => hash_u16s(hash_mix(basis, 4), u)
@@ -1406,7 +1431,22 @@ test "datum arena value equality, ratio cross-mul, and diagnostic_text" {
     let r2 = arena.ratio(3, 6)
     let r3 = arena.ratio(-1, 2)
     assert arena.value_eq(r1, r2)
+    assert arena.value_hash(r1) == arena.value_hash(r2)
     assert !arena.value_eq(r1, r3)
+    let r_z1 = arena.ratio(0, 1)
+    let r_z2 = arena.ratio(0, -5)
+    assert arena.value_eq(r_z1, r_z2)
+    assert arena.value_hash(r_z1) == arena.value_hash(r_z2)
+    assert arena.value_hash(r_z1) == arena.value_hash(arena.integer(0))
+    let r_min = arena.ratio(std.i64.MIN, std.i64.MIN)
+    let r_one = arena.ratio(1, 1)
+    assert arena.value_eq(r_min, r_one)
+    assert arena.value_hash(r_min) == arena.value_hash(r_one)
+    assert arena.value_hash(r_one) == arena.value_hash(arena.integer(1))
+    let r_big1 = arena.ratio(1, 3)
+    let r_big2 = arena.ratio(3_000_000_000_000_000_001, 9_000_000_000_000_000_003)
+    assert arena.value_eq(r_big1, r_big2)
+    assert arena.value_hash(r_big1) == arena.value_hash(r_big2)
     let sym = arena.symbol(Name.new(.Some("foo"), "bar"))
     let dt = utf16_to_utf8_lossy(arena.diagnostic_text(sym))
     assert dt == "foo/bar"

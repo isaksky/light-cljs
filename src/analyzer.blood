@@ -365,7 +365,7 @@ priv fn run_single_analysis_core(
     let prepared = compiler_syntax(source, syntax)
     let res = NamespaceResolution.empty()
     res.source_name = name.clone()
-    let cb = std.mem.replace(mut core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    let cb = std.mem.replace(mut core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
     let a = new_analyzer(
         source,
         move prepared.nodes,
@@ -394,7 +394,7 @@ priv fn run_single_analysis_core(
             }
             root
         }
-        core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+        core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
         a.program.root = root_res?
     }
     an_collect_expression_warnings(mut a)
@@ -2550,7 +2550,7 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
     let program = std.mem.replace(mut na.program, light_cljs.ir.Program.new())
     let store = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
     let globals = na.globals
-    let core_bindings = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    let core_bindings = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
 
     let ns_root: light_cljs.ir.ExprId = light_cljs.ir.ExprId { index: 0 }
     let fname = inp.resolution.source_name.clone() ?? inp.name.clone()
@@ -2786,7 +2786,7 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
         na.program = std.mem.replace(mut a.program, light_cljs.ir.Program.new())
         na.store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
         na.globals = a.globals
-        na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+        na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
         na.macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
         na.record_field_counts = std.mem.replace(mut a.record_field_counts, Map.new())
         na.global_mutations = std.mem.replace(mut a.global_mutations, [])
@@ -2827,7 +2827,7 @@ priv fn NamespaceAnalysis.analyze_one_owned_io_inner(
     na.program = std.mem.replace(mut a.program, light_cljs.ir.Program.new())
     na.store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
     na.globals = a.globals
-    na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    na.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
     na.macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
     na.trace_rec = std.mem.replace(mut a.trace_rec, .None)
     na.trace_next_unit_id = a.trace_next_unit_id
@@ -2945,7 +2945,7 @@ pub fn NamespaceAnalysis.drain_front_sh(
     } else { false }
     let prog_in = std.mem.replace(mut na.program, light_cljs.ir.Program.new())
     let store_in = std.mem.replace(mut na.store, light_cljs.name_index.NameIndexStore.new())
-    let cb_in = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    let cb_in = std.mem.replace(mut na.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
     let mh_in = std.mem.replace(mut na.macro_host, light_cljs.macro_host.MacroHost.new())
     mh_in.set_analyzing_site(pn_src_idx, pn_ns, pn.analyzer.resolution.source_name)
     let pn_mc_before = pn.analyzer.macro_calls
@@ -4086,7 +4086,7 @@ pub fn analyze_namespaces(
         program = std.mem.replace(mut a.program, light_cljs.ir.Program.new())
         store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
         globals = a.globals
-        core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+        core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
         macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
         record_field_counts = std.mem.replace(mut a.record_field_counts, Map.new())
         global_mutations = std.mem.replace(mut a.global_mutations, [])
@@ -4477,7 +4477,7 @@ pub fn analyze_for_emit_sh(
     res.source_name = .Some(name.clone())
     let old_index = state.globals_index
     let store = std.mem.replace(mut state.globals_store, light_cljs.name_index.NameIndexStore.new())
-    let cb = std.mem.replace(mut state.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    let cb = std.mem.replace(mut state.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
     let next_scope = state.scope_counter + 1
     let a = new_analyzer(
         source,
@@ -4534,7 +4534,7 @@ pub fn analyze_for_emit_sh(
             root
         }
     }
-    state.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings { entries: Map.new() })
+    state.core_bindings = std.mem.replace(mut a.core_bindings, light_cljs.compiler_reader.CoreBindings.empty())
     state.globals_store = std.mem.replace(mut a.globals_store, light_cljs.name_index.NameIndexStore.new())
     state.macro_host = std.mem.replace(mut a.macro_host, light_cljs.macro_host.MacroHost.new())
     state.record_fields = std.mem.replace(mut a.record_field_counts, Map.new())

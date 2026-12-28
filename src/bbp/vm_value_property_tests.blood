@@ -1,0 +1,213 @@
+namespace bbp.vm.value_property_tests
+
+priv fn pick_u64(mut t: std.Tape) -> u64 {
+    let hi = t.pick(0x1_0000_0000u64)
+    let lo = t.pick(0x1_0000_0000u64)
+    (hi << 32u64) | lo
+}
+
+@overflow(wrap)
+priv fn check_parts_tag_agreement(v: bbp.vm.value.Value) -> bool {
+    let tg = bbp.vm.value.tag(v)
+    match bbp.vm.value.parts(v) {
+        .Number(f) => {
+            tg == bbp.vm.value.VALUE_TAG_NUMBER
+                && bbp.vm.value.is_number(v)
+                && f.to_bits() == v.word
+                && bbp.vm.value.num(v).to_bits() == v.word
+        }
+        .Undefined => tg == bbp.vm.value.VALUE_TAG_UNDEFINED && !bbp.vm.value.is_number(v)
+        .Null => tg == bbp.vm.value.VALUE_TAG_NULL && !bbp.vm.value.is_number(v)
+        .Bool(b) => {
+            tg == bbp.vm.value.VALUE_TAG_BOOL
+                && bbp.vm.value.is_bool(v)
+                && bbp.vm.value.flag(v) == b
+        }
+        .String(r) => {
+            tg == bbp.vm.value.VALUE_TAG_STRING
+                && bbp.vm.value.is_string(v)
+                && bbp.vm.value.sid(v) == r
+                && bbp.vm.value.payload(v) == r
+        }
+        .Object(r) => {
+            tg == bbp.vm.value.VALUE_TAG_OBJECT
+                && bbp.vm.value.is_object(v)
+                && bbp.vm.value.id(v) == r
+                && bbp.vm.value.payload(v) == r
+        }
+        .Symbol(r) => {
+            tg == bbp.vm.value.VALUE_TAG_SYMBOL
+                && bbp.vm.value.is_symbol(v)
+                && bbp.vm.value.symbol_index(v) == r.to_i64()
+                && bbp.vm.value.payload(v) == r
+        }
+        .BigInt(r) => {
+            tg == bbp.vm.value.VALUE_TAG_BIGINT
+                && bbp.vm.value.is_bigint(v)
+                && bbp.vm.value.big_id(v) == r
+                && bbp.vm.value.payload(v) == r
+        }
+        .Accessor(r) => {
+            tg == bbp.vm.value.VALUE_TAG_ACCESSOR
+                && bbp.vm.value.is_accessor(v)
+                && bbp.vm.value.payload(v) == r
+        }
+        .Empty => {
+            tg == bbp.vm.value.VALUE_TAG_EMPTY
+                && !bbp.vm.value.is_number(v)
+                && !bbp.vm.value.is_string(v)
+                && !bbp.vm.value.is_object(v)
+                && !bbp.vm.value.is_symbol(v)
+                && !bbp.vm.value.is_bigint(v)
+                && !bbp.vm.value.is_accessor(v)
+                && !bbp.vm.value.is_bool(v)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn check_vm_value_nanbox(mut t: std.Tape) -> bool {
+    let boundary: u64 = 18442240478377148416
+    let canon_nan: u64 = 9221120237041090560
+
+    // 1. Singleton constructors.
+    let u = bbp.vm.value.js_undefined()
+    let n = bbp.vm.value.js_null()
+    let h = bbp.vm.value.js_hole()
+    if !bbp.vm.value.valid_encoding(u) || !bbp.vm.value.is_undefined(u) || !check_parts_tag_agreement(u) {
+        return false
+    }
+    if !bbp.vm.value.valid_encoding(n) || !bbp.vm.value.is_null(n) || !check_parts_tag_agreement(n) {
+        return false
+    }
+    if !bbp.vm.value.valid_encoding(h) || !bbp.vm.value.is_hole(h) || !check_parts_tag_agreement(h) {
+        return false
+    }
+
+    // 2. Boolean constructors.
+    let b = t.bool()
+    let bv = bbp.vm.value.boolean(b)
+    if !bbp.vm.value.valid_encoding(bv) || !bbp.vm.value.is_bool(bv) || bbp.vm.value.flag(bv) != b {
+        return false
+    }
+    if !check_parts_tag_agreement(bv) {
+        return false
+    }
+
+    // 3. Payload-carrying constructors across full u32 range.
+    let row_u32 = t.pick(0x1_0000_0000u64).to_u32()
+    let row_i64 = row_u32.to_i64()
+    let sv = bbp.vm.value.string_value(row_i64)
+    let ov = bbp.vm.value.object(row_i64)
+    let syv = bbp.vm.value.symbol_value(row_i64)
+    let biv = bbp.vm.value.bigint_value(row_i64)
+    let av = bbp.vm.value.accessor_value(row_i64)
+    if !bbp.vm.value.valid_encoding(sv) || bbp.vm.value.sid(sv) != row_u32 || !check_parts_tag_agreement(sv) {
+        return false
+    }
+    if !bbp.vm.value.valid_encoding(ov) || bbp.vm.value.id(ov) != row_u32 || !check_parts_tag_agreement(ov) {
+        return false
+    }
+    if !bbp.vm.value.valid_encoding(syv) || bbp.vm.value.symbol_index(syv) != row_i64 || !check_parts_tag_agreement(syv) {
+        return false
+    }
+    if !bbp.vm.value.valid_encoding(biv) || bbp.vm.value.big_id(biv) != row_u32 || !check_parts_tag_agreement(biv) {
+        return false
+    }
+    if !bbp.vm.value.valid_encoding(av) || bbp.vm.value.payload(av) != row_u32 || !check_parts_tag_agreement(av) {
+        return false
+    }
+
+    // 4. Number constructor: edge IEEE-754 bit patterns and random 64-bit floats.
+    let edge_bits: [u64; 12] = [
+        0x0000_0000_0000_0000, // +0.0
+        0x8000_0000_0000_0000, // -0.0
+        0x7FF0_0000_0000_0000, // +Inf
+        0xFFF0_0000_0000_0000, // -Inf
+        0x7FF0_0000_0000_0001, // +sNaN
+        0xFFF0_0000_0000_0001, // -sNaN (below colliding boundary)
+        0x7FF8_0000_0000_0000, // +qNaN
+        0xFFF8_0000_0000_0000, // -qNaN (colliding)
+        18442240478377148415,  // boundary - 1 (highest inline NaN)
+        18442240478377148416,  // exact colliding boundary
+        18442240478377148417,  // boundary + 1
+        0xFFFF_FFFF_FFFF_FFFF  // max u64 colliding NaN
+    ]
+    let bits: u64 = if t.pick(3) == 0 {
+        edge_bits[t.pick(12)]
+    } else {
+        pick_u64(mut t)
+    }
+    let f = bbp.vm.value.bits_f64(bits)
+    let nv = bbp.vm.value.number(f)
+    if !bbp.vm.value.valid_encoding(nv) || !bbp.vm.value.is_number(nv) || !check_parts_tag_agreement(nv) {
+        return false
+    }
+    if bits >= boundary {
+        if nv.word != canon_nan || !bbp.vm.value.num(nv).is_nan() {
+            return false
+        }
+    } else if nv.word != bits {
+        return false
+    }
+
+    // 5. Invalid high words (including HIGH_WORD_UNUSED) and bad singleton payloads.
+    let bad_payload = 1u64 + t.pick(0xFFFF_FFFFu64)
+    let bad_bool_payload = 2u64 + t.pick(0xFFFF_FFFEu64)
+    let bad_hi_above = (bbp.vm.value.HIGH_WORD_BIGINT + 1) + t.pick(1000)
+    let invalid_words: [u64; 6] = [
+        (bbp.vm.value.HIGH_WORD_UNUSED << 32) | row_u32.to_u64(),
+        (bbp.vm.value.HIGH_WORD_BOOL << 32) | bad_bool_payload,
+        (bbp.vm.value.HIGH_WORD_UNDEFINED << 32) | bad_payload,
+        (bbp.vm.value.HIGH_WORD_NULL << 32) | bad_payload,
+        (bbp.vm.value.HIGH_WORD_EMPTY << 32) | bad_payload,
+        (bad_hi_above << 32) | row_u32.to_u64()
+    ]
+    let bad_v = bbp.vm.value.Value { word: invalid_words[t.pick(6)] }
+    if bbp.vm.value.valid_encoding(bad_v) {
+        return false
+    }
+    if !check_parts_tag_agreement(bad_v) {
+        return false
+    }
+
+    // Explicitly check HIGH_WORD_UNUSED never masquerades as VALUE_TAG_NUMBER.
+    let unused_v = bbp.vm.value.Value { word: (bbp.vm.value.HIGH_WORD_UNUSED << 32) | row_u32.to_u64() }
+    if bbp.vm.value.valid_encoding(unused_v)
+        || bbp.vm.value.is_number(unused_v)
+        || bbp.vm.value.tag(unused_v) != bbp.vm.value.VALUE_TAG_EMPTY
+        || !(bbp.vm.value.parts(unused_v) is .Empty)
+    {
+        return false
+    }
+
+    // 6. Arbitrary raw 64-bit word satisfies parts/tag agreement.
+    let raw_v = bbp.vm.value.Value { word: pick_u64(mut t) }
+    if !check_parts_tag_agreement(raw_v) {
+        return false
+    }
+    true
+}
+
+test "bbp vm value NaN-boxing constructors, boundaries, and valid_encoding round-trip" {
+    verify.property(name: "bbp_vm_value_nanbox", seed: 101, trials: 1024) { mut t =>
+        check_vm_value_nanbox(mut t)
+    }
+
+    // Explicit regression check for HIGH_WORD_UNUSED and boundary NaNs.
+    let unused = bbp.vm.value.Value { word: bbp.vm.value.HIGH_WORD_UNUSED << 32 }
+    assert !bbp.vm.value.valid_encoding(unused)
+    assert !bbp.vm.value.is_number(unused)
+    assert bbp.vm.value.tag(unused) == bbp.vm.value.VALUE_TAG_EMPTY
+    assert bbp.vm.value.parts(unused) is .Empty
+
+    let neg_zero = bbp.vm.value.number(-0.0)
+    assert bbp.vm.value.is_number(neg_zero)
+    assert neg_zero.word == 0x8000_0000_0000_0000
+    assert bbp.vm.value.tag(neg_zero) == bbp.vm.value.VALUE_TAG_NUMBER
+
+    let at_boundary = bbp.vm.value.number(bbp.vm.value.bits_f64(18442240478377148416))
+    assert bbp.vm.value.is_number(at_boundary)
+    assert at_boundary.word == 9221120237041090560
+    assert bbp.vm.value.num(at_boundary).is_nan()
+}
