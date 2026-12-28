@@ -375,6 +375,7 @@ pub struct CompileCache {
     complete_objects: Map<light_cljs.sha256.Digest, LoadedShellCand>
     snapshot_total_bytes: u64
     published_names: Vec<str>
+    pending_catalog_indexes: Vec<light_cljs.artifact_store.Index>
 }
 
 pub fn CompileCache.open(
@@ -444,6 +445,7 @@ pub fn CompileCache.open_with_config(
         complete_objects: Map.new()
         snapshot_total_bytes: 0
         published_names: []
+        pending_catalog_indexes: []
     }
 }
 
@@ -499,6 +501,7 @@ pub fn CompileCache.open_with_config_slots(
         complete_objects: Map.new()
         snapshot_total_bytes
         published_names: []
+        pending_catalog_indexes: []
     }
 }
 
@@ -2755,14 +2758,15 @@ pub fn CompileCache.publish_namespace_with_view_and_discovery(
         }
     }
     let pub_ts = std.sys.Clock.now() / 1000000000
-    let entry_res = try c.store.publish_raw_object_with_discovery(name, key.digest, encoded.view_of(), art.names, pub_ts, move discovery)
-    match entry_res {
-        .Ok(entry) => {
+    let entry_res = try c.store.publish_raw_object_deferred_catalog(name, key.digest, encoded.view_of(), art.names, pub_ts, move discovery)
+    match move entry_res {
+        .Ok((entry, idx)) => {
             c.counts.published += 1
             c.counts.bytes_written += entry.bytes
             c.in_use.push(entry.artifact)
             c.artifacts.push(.Some(entry.artifact))
             c.published_names.push(name.clone())
+            c.pending_catalog_indexes.push(move idx)
         }
         .Err(_) => {
             c.counts.unpublished.push((name, "the cache cannot be written"))
@@ -3195,8 +3199,20 @@ pub fn CompileCache.collect_observations(c: CompileCache) -> light_cljs.dependen
     move out
 }
 
+priv fn CompileCache.flush_catalog_updates(mut c: CompileCache) needs { std.sys.Fs, std.sys.Stdio } {
+    if c.pending_catalog_indexes.is_empty() { return }
+    let t0 = std.perf.now_ns()
+    let updates = std.mem.take(mut c.pending_catalog_indexes)
+    if (try c.store.merge_catalog_updates(updates.view_of())) is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Stdio.eprintln("warning: cannot update the compiler cache catalog in ${c.store.root}: ${kind.message()}")
+    }
+    let t1 = std.perf.now_ns()
+    if t1 > t0 { c.counts.write_time_ns += t1 - t0 }
+}
+
 pub fn CompileCache.finish_parallel_with_output(mut c: CompileCache) -> (light_cljs.compile_stats.CacheCounts, OutputCache) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     c.flush_publishes()
+    c.flush_catalog_updates()
     c.loaded_objects.clear()
     let out_cache = c.build_output_cache()
     if c.counts.published > 0 || c.saw_damage {
@@ -3214,6 +3230,7 @@ pub fn CompileCache.finish_parallel_with_output(mut c: CompileCache) -> (light_c
 }
 
 pub fn CompileCache.finish_with_output(mut c: CompileCache) -> (light_cljs.compile_stats.CacheCounts, OutputCache) needs { std.sys.Fs, std.sys.Stdio } {
+    c.flush_catalog_updates()
     c.loaded_objects.clear()
     let out_cache = c.build_output_cache()
     if c.counts.published > 0 || c.saw_damage {

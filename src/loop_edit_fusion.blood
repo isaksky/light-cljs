@@ -1269,8 +1269,11 @@ pub fn fuse_loop_edits(
             }
             rewritten += 1
             let new_exprs_len = prog.exprs.len()
-            while meta.parent_count.len() < new_exprs_len {
-                meta.parent_count.push(1u32)
+            if meta.parent_count.len() < new_exprs_len {
+                meta.parent_count.reserve(new_exprs_len - meta.parent_count.len())
+                while meta.parent_count.len() < new_exprs_len {
+                    meta.parent_count.push(1u32)
+                }
             }
         }
     }

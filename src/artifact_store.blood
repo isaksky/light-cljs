@@ -896,6 +896,34 @@ pub fn Store.publish_raw_object(s: Store, ns_name: str, key: light_cljs.sha256.D
     s.publish_raw_object_with_discovery(ns_name, key, bytes, names, published, .None)?
 }
 
+priv fn write_raw_object_and_index_locked(
+    s: Store
+    ns_name: str
+    entry: Entry
+    bytes: [u8]
+) -> Index needs { std.sys.Fs } fails { std.sys.IoError } {
+    let idx: Index = match read_index_file(s.index_path(ns_name)) {
+        .Ok(existing) => move existing
+        .Err(_) => {
+            let fresh = Index.empty()
+            fresh.ns_name = ns_name.clone()
+            move fresh
+        }
+    }
+    let kept: Vec<Entry> = [entry.clone_entry()]
+    for i in 0..idx.entries.len() {
+        let old = idx.entries[i]
+        if old.key != entry.key && old.artifact != entry.artifact {
+            kept.push(old.clone_entry())
+        }
+    }
+    idx.entries = move kept
+    std.sys.Fs.write_atomic(s.object_path(entry.artifact), bytes)?
+    let idx_bytes = encode_index(idx)
+    std.sys.Fs.write_atomic(s.index_path(ns_name), idx_bytes.view_of())?
+    move idx
+}
+
 pub fn Store.publish_raw_object_with_discovery(
     s: Store
     ns_name: str
@@ -917,30 +945,60 @@ pub fn Store.publish_raw_object_with_discovery(
     std.sys.Fs.make_dir_all(s.objects_dir())?
     std.sys.Fs.make_dir_all(s.indexes_dir())?
     std.sys.Fs.with_lock(s.lock_path(), .Exclusive) {
-        let idx: Index = match read_index_file(s.index_path(ns_name)) {
-            .Ok(existing) => move existing
-            .Err(_) => {
-                let fresh = Index.empty()
-                fresh.ns_name = ns_name.clone()
-                move fresh
-            }
-        }
-        let kept: Vec<Entry> = [entry.clone_entry()]
-        for i in 0..idx.entries.len() {
-            let old = idx.entries[i]
-            if old.key != entry.key && old.artifact != entry.artifact {
-                kept.push(old.clone_entry())
-            }
-        }
-        idx.entries = move kept
-        std.sys.Fs.write_atomic(s.object_path(entry.artifact), bytes)?
-        let idx_bytes = encode_index(idx)
-        std.sys.Fs.write_atomic(s.index_path(ns_name), idx_bytes.view_of())?
+        let idx = write_raw_object_and_index_locked(s, ns_name, entry, bytes)?
         let upd: [Index; 1] = [move idx]
         let no_rm: [str; 0] = []
         merge_catalog_updates_locked(s, upd, no_rm)?
     }?
     move entry
+}
+
+pub fn Store.publish_raw_object_deferred_catalog(
+    s: Store
+    ns_name: str
+    key: light_cljs.sha256.Digest
+    bytes: [u8]
+    names: light_cljs.generated_names.GeneratedNames
+    published: u64
+    move discovery: Option<DiscoveryMeta>
+) -> (Entry, Index) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let artifact = fast_sha256(bytes)
+    let entry = Entry {
+        key
+        artifact
+        bytes: bytes.len()
+        published
+        names: names.clone_names()
+        discovery: move discovery
+    }
+    std.sys.Fs.make_dir_all(s.objects_dir())?
+    std.sys.Fs.make_dir_all(s.indexes_dir())?
+    let idx = std.sys.Fs.with_lock(s.lock_path(), .Exclusive) {
+        write_raw_object_and_index_locked(s, ns_name, entry, bytes)?
+    }?
+    (move entry, move idx)
+}
+
+pub fn Store.merge_catalog_updates(
+    s: Store
+    updates: [Index]
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if updates.is_empty() { return }
+    let deduped: Vec<Index> = []
+    let seen: Map<str, u64> = Map.new()
+    for ui in 0..updates.len() {
+        let nm = updates[ui].ns_name
+        if seen.lookup(nm) is .Some(pos) {
+            deduped[pos] = updates[ui].clone_index()
+        } else {
+            seen.insert(nm.clone(), deduped.len())
+            deduped.push(updates[ui].clone_index())
+        }
+    }
+    std.sys.Fs.with_lock(s.lock_path(), .Exclusive) {
+        let no_rm: [str; 0] = []
+        merge_catalog_updates_locked(s, deduped.view_of(), no_rm)?
+    }?
 }
 
 pub fn Store.write_raw_object_unlocked(
