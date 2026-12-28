@@ -1669,6 +1669,24 @@ pub fn evaluate_ov(
             let .Some(v) = one_number(args) else { return .None }
             .Some(.Bool(v < 0.0))
         }
+        .Name => {
+            if args.len() != 1 { return .None }
+            match args[0] {
+                .String(units) => .Some(.String(units.clone()))
+                .Keyword(lit) | .Symbol(lit) => .Some(.String(prog.named_literals[lit.index].name.clone()))
+                _ => .None
+            }
+        }
+        .Namespace => {
+            if args.len() != 1 { return .None }
+            match args[0] {
+                .Keyword(lit) | .Symbol(lit) => match prog.named_literals[lit.index].ns {
+                    .Some(ns) => .Some(.String(ns.clone()))
+                    .None => .Some(.Nil)
+                }
+                _ => .None
+            }
+        }
         .Str => {
             let units: Vec<u16> = []
             for i in 0..args.len() {

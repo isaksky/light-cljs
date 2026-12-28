@@ -1234,6 +1234,10 @@ pub fn prepare_owned_application_with_slots(
             resize_false(mut retained.candidates, prog.exprs.len())
             facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
         }
+        if light_cljs.loop_edit_fusion.fuse_loop_edits(mut prog, facts) > 0 {
+            resize_false(mut retained.candidates, prog.exprs.len())
+            facts.extend_exprs_keeping_vary_meta(prog.exprs.len())
+        }
         let replaced_core = facts.replaced_names()
         let cs_parent_in = std.mem.replace(mut scratch.inline_scratch.parent_buf, [])
         let (closed, cs_parent_mid) = light_cljs.call_shapes.closed_functions_with_slots_scratch(prog, ctx.ops.view_of(), exports.view_of(), move cs_parent_in, slots)

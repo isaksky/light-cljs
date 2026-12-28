@@ -1338,34 +1338,44 @@ priv fn emit_for(
     gi: u64,
     body: light_cljs.compiler_data.DatumId,
     names: [light_cljs.compiler_data.DatumId],
-    mut ni: u64
+    mut ni: u64,
+    has_outer_tail: bool
 ) -> light_cljs.compiler_data.DatumId {
     let iter = names[ni]
     let s = names[ni + 1]
     let i_var = names[ni + 2]
     let b = names[ni + 3]
-    ni += 4
+    let tail_sym = names[ni + 4]
+    ni += 5
     let grp_bind = groups[gi].bind
     let grp_mods = groups[gi].mods
     let has_more = gi + 1 < groups.len()
+    let tail_expr: light_cljs.compiler_data.DatumId = if has_outer_tail { tail_sym } else { arena.nil() }
     let base: light_cljs.compiler_data.DatumId = if has_more {
         let next_expr = groups[gi + 1].expr
-        let nested = emit_for(mut arena, groups, gi + 1, body, names, mut ni)
-        let fn_sym = sym(mut arena, for_nested())
+        let nested = emit_for(mut arena, groups, gi + 1, body, names, mut ni, true)
         let fi_sym = sym(mut arena, for_inner())
-        let fn_call = list(mut arena, [fn_sym, next_expr])
-        let seq_call = list(mut arena, [core(mut arena, "seq"), fn_call])
-        let bv = vector(mut arena, [sym(mut arena, for_nested()), nested, sym(mut arena, for_inner()), seq_call])
+        let seq_call = list(mut arena, [core(mut arena, "seq"), next_expr])
         let r1 = list(mut arena, [core(mut arena, "rest"), s])
-        let iter_r = list(mut arena, [iter, r1])
-        let cat = list(mut arena, [core(mut arena, "concat"), sym(mut arena, for_inner()), iter_r])
+        let iter_r: light_cljs.compiler_data.DatumId = if has_outer_tail {
+            list(mut arena, [iter, r1, tail_sym])
+        } else {
+            list(mut arena, [iter, r1])
+        }
+        let fn_sym = sym(mut arena, for_nested())
+        let nested_call = list(mut arena, [fn_sym, sym(mut arena, for_inner()), iter_r])
+        let nested_let = list(mut arena, [core(mut arena, "let"), vector(mut arena, [sym(mut arena, for_nested()), nested]), nested_call])
         let r2 = list(mut arena, [core(mut arena, "rest"), s])
         let rec = list(mut arena, [sym(mut arena, "recur"), r2])
-        let if_expr = list(mut arena, [sym(mut arena, "if"), fi_sym, cat, rec])
-        list(mut arena, [core(mut arena, "let"), bv, if_expr])
+        let if_expr = list(mut arena, [sym(mut arena, "if"), fi_sym, nested_let, rec])
+        list(mut arena, [core(mut arena, "let"), vector(mut arena, [sym(mut arena, for_inner()), seq_call]), if_expr])
     } else {
         let r = list(mut arena, [core(mut arena, "rest"), s])
-        let iter_r = list(mut arena, [iter, r])
+        let iter_r: light_cljs.compiler_data.DatumId = if has_outer_tail {
+            list(mut arena, [iter, r, tail_sym])
+        } else {
+            list(mut arena, [iter, r])
+        }
         list(mut arena, [core(mut arena, "cons"), body, iter_r])
     }
     let normal = base
@@ -1375,7 +1385,7 @@ priv fn emit_for(
         let m = grp_mods[mi]
         match m.kind {
             "let" => normal = list(mut arena, [core(mut arena, "let"), m.value, normal])
-            "while" => normal = list(mut arena, [core(mut arena, "when"), m.value, normal])
+            "while" => normal = list(mut arena, [sym(mut arena, "if"), m.value, normal, tail_expr])
             _ => {
                 let r = list(mut arena, [core(mut arena, "rest"), s])
                 let skip = list(mut arena, [sym(mut arena, "recur"), r])
@@ -1402,8 +1412,11 @@ priv fn emit_for(
         }
     }
     let looped: light_cljs.compiler_data.DatumId = if has_more {
-        let bv = vector(mut arena, [grp_bind, s])
-        list(mut arena, [core(mut arena, "when-first"), bv, normal])
+        let sq = list(mut arena, [core(mut arena, "seq"), s])
+        let fst = list(mut arena, [core(mut arena, "first"), s])
+        let bind_let = list(mut arena, [core(mut arena, "let"), vector(mut arena, [grp_bind, fst]), normal])
+        let if_s = list(mut arena, [sym(mut arena, "if"), s, bind_let, tail_expr])
+        list(mut arena, [core(mut arena, "let"), vector(mut arena, [s, sq]), if_s])
     } else {
         let c1 = list(mut arena, [clojure(mut arena, "chunk"), b])
         let c2 = list(mut arena, [clojure(mut arena, "chunk"), b])
@@ -1422,21 +1435,30 @@ priv fn emit_for(
         let inner_loop = list(mut arena, [core(mut arena, "loop"), vector(mut arena, [i_var, zero]), loop_if])
         let bool_e = list(mut arena, [core(mut arena, "boolean"), inner_loop])
         let crest = list(mut arena, [clojure(mut arena, "chunk-rest"), s])
-        let iter_cr = list(mut arena, [iter, crest])
+        let iter_cr: light_cljs.compiler_data.DatumId = if has_outer_tail {
+            list(mut arena, [iter, crest, tail_sym])
+        } else {
+            list(mut arena, [iter, crest])
+        }
         let cons_more = list(mut arena, [clojure(mut arena, "chunk-cons"), c1, iter_cr])
-        let nil_v = arena.nil()
-        let cons_end = list(mut arena, [clojure(mut arena, "chunk-cons"), c2, nil_v])
+        let cons_end = list(mut arena, [clojure(mut arena, "chunk-cons"), c2, tail_expr])
         let chunk_branch = list(mut arena, [core(mut arena, "let"), c_bv, list(mut arena, [sym(mut arena, "if"), bool_e, cons_more, cons_end])])
         let fst = list(mut arena, [core(mut arena, "first"), s])
         let seq_branch = list(mut arena, [core(mut arena, "let"), vector(mut arena, [grp_bind, fst]), normal])
         let cs_pred = list(mut arena, [clojure(mut arena, "chunked-seq?"), s])
         let body_if = list(mut arena, [sym(mut arena, "if"), cs_pred, chunk_branch, seq_branch])
         let sq = list(mut arena, [core(mut arena, "seq"), s])
-        list(mut arena, [core(mut arena, "when-let"), vector(mut arena, [s, sq]), body_if])
+        let if_s = list(mut arena, [sym(mut arena, "if"), s, body_if, tail_expr])
+        list(mut arena, [core(mut arena, "let"), vector(mut arena, [s, sq]), if_s])
     }
     let loop_expr = list(mut arena, [core(mut arena, "loop"), vector(mut arena, [s, s]), looped])
     let lazy_expr = list(mut arena, [core(mut arena, "lazy-seq"), loop_expr])
-    list(mut arena, [core(mut arena, "fn"), iter, vector(mut arena, [s]), lazy_expr])
+    let params = if has_outer_tail {
+        vector(mut arena, [s, tail_sym])
+    } else {
+        vector(mut arena, [s])
+    }
+    list(mut arena, [core(mut arena, "fn"), iter, params, lazy_expr])
 }
 
 priv fn sequence_for(
@@ -1468,16 +1490,17 @@ priv fn sequence_for(
             groups.push(ForGroup { bind: k, expr: v, mods: [] })
         }
     }
-    let prefixes: Vec<str> = Vec.with_capacity(groups.len() * 4)
+    let prefixes: Vec<str> = Vec.with_capacity(groups.len() * 5)
     for _ in 0..groups.len() {
         prefixes.push("iter")
         prefixes.push("seq")
         prefixes.push("index")
         prefixes.push("buffer")
+        prefixes.push("tail")
     }
     let names = gensym(mut arena, mut gs, prefixes)
     let ni: u64 = 0
-    let expansion = emit_for(mut arena, groups, 0, body, names, mut ni)
+    let expansion = emit_for(mut arena, groups, 0, body, names, mut ni, false)
     let first_expr: light_cljs.compiler_data.DatumId = if pairs.len() > 1 { pairs[1] } else { arena.nil() }
     let fi_a = sym(mut arena, for_iterator())
     let fi_b = sym(mut arena, for_iterator())
