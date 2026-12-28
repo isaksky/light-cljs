@@ -305,33 +305,121 @@ pub fn multiply(mut out: BigInt, a: BigInt, b: BigInt) {
     trim(mut out)
 }
 
+@inline(always)
+priv fn small_divisor_u64(b: BigInt) -> u64 {
+    let d = b.d[0].to_u64()
+    if b.d.len() >= 2 {
+        d |= b.d[1].to_u64() << 16
+    }
+    if b.d.len() >= 3 {
+        d |= b.d[2].to_u64() << 32
+    }
+    d
+}
+
+priv fn set_u64_mag(mut out: BigInt, val: u64, negative: bool) {
+    out.d.clear()
+    let v = val
+    while v != 0 {
+        out.d.push((v & 65535).to_u16())
+        v >>= 16
+    }
+    out.negative = negative && !out.d.is_empty()
+}
+
+pub fn divide_small_u64(mut a: BigInt, divisor: u64) -> u64 {
+    let rem: u64 = 0
+    let i = a.d.len()
+    while i > 0 {
+        i -= 1
+        let cur = (rem << 16) | a.d[i].to_u64()
+        a.d[i] = (cur / divisor).to_u16()
+        rem = cur % divisor
+    }
+    trim(mut a)
+    rem
+}
+
+pub fn rem_small_u64(a: BigInt, divisor: u64) -> u64 {
+    let rem: u64 = 0
+    let i = a.d.len()
+    while i > 0 {
+        i -= 1
+        let cur = (rem << 16) | a.d[i].to_u64()
+        rem = cur % divisor
+    }
+    rem
+}
+
 @overflow(wrap)
 pub fn divide(mut q: BigInt, mut r: BigInt, a: BigInt, b: BigInt) {
+    if absolute(a, b) < 0 {
+        q.d.clear()
+        q.negative = false
+        copy_from(mut r, a)
+        return
+    }
+    if b.d.len() >= 1 && b.d.len() <= 3 {
+        copy_from(mut q, a)
+        let rem = divide_small_u64(mut q, small_divisor_u64(b))
+        set_u64_mag(mut r, rem, a.negative)
+        q.negative = q.d.len() != 0 && a.negative != b.negative
+        return
+    }
+    resize_u16(mut q.d, a.d.len(), 0)
+    let i = bits(a)
+    while i > 0 {
+        i -= 1
+        append_digit(mut r, 2, bit(a, i))
+        if absolute(r, b) >= 0 {
+            subtract_abs(mut r, b)
+            let wi = (i / 16).to_u64()
+            q.d[wi] |= (1i64 << bbp.rt.ops.euclid_mod_i64(i, 16)).to_u16()
+        }
+    }
+    trim(mut q)
+    q.negative = q.d.len() != 0 && a.negative != b.negative
+    r.negative = r.d.len() != 0 && a.negative
+}
+
+@overflow(wrap)
+pub fn quotient(mut q: BigInt, a: BigInt, b: BigInt) {
+    if absolute(a, b) < 0 {
+        q.d.clear()
+        q.negative = false
+        return
+    }
+    if b.d.len() >= 1 && b.d.len() <= 3 {
+        copy_from(mut q, a)
+        let _ = divide_small_u64(mut q, small_divisor_u64(b))
+        q.negative = q.d.len() != 0 && a.negative != b.negative
+        return
+    }
+    let rem = BigInt.zero()
+    divide(mut q, mut rem, a, b)
+}
+
+@overflow(wrap)
+pub fn remainder(mut r: BigInt, a: BigInt, b: BigInt) {
     if absolute(a, b) < 0 {
         copy_from(mut r, a)
         return
     }
-    if b.d.len() == 1 {
-        copy_from(mut q, a)
-        let rem = divide_word(mut q, b.d[0].to_i64())
-        if rem != 0 {
-            r.d.push(rem.to_u16())
-        }
-    } else {
-        resize_u16(mut q.d, a.d.len(), 0)
-        let i = bits(a)
-        while i > 0 {
-            i -= 1
-            append_digit(mut r, 2, bit(a, i))
-            if absolute(r, b) >= 0 {
-                subtract_abs(mut r, b)
-                let wi = (i / 16).to_u64()
-                q.d[wi] |= (1i64 << bbp.rt.ops.euclid_mod_i64(i, 16)).to_u16()
-            }
-        }
-        trim(mut q)
+    if b.d.len() >= 1 && b.d.len() <= 3 {
+        let rem = rem_small_u64(a, small_divisor_u64(b))
+        set_u64_mag(mut r, rem, a.negative)
+        return
     }
-    q.negative = q.d.len() != 0 && a.negative != b.negative
+    r.d.clear()
+    r.negative = false
+    let i = bits(a)
+    while i > 0 {
+        i -= 1
+        append_digit(mut r, 2, bit(a, i))
+        if absolute(r, b) >= 0 {
+            subtract_abs(mut r, b)
+        }
+    }
     r.negative = r.d.len() != 0 && a.negative
 }
 

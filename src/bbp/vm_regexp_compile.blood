@@ -277,35 +277,58 @@ priv fn emit_branches(mut p: bbp.vm.regexp_parse.Parser, first: i64, reverse: bo
     }
 }
 
-priv fn write_op(mut out: bbp.vm.js_image.Output, op: bbp.vm.regexp_parse.Op, instructions: i64) {
+pub struct PatternOutput {
+    pub patterns: Vec<u32>
+    pub pattern_ops: Vec<u32>
+    pub pattern_units: Vec<u16>
+}
+
+pub fn PatternOutput.new() -> PatternOutput {
+    PatternOutput { patterns: [], pattern_ops: [], pattern_units: [] }
+}
+
+priv fn write_op_into(mut pattern_ops: Vec<u32>, op: bbp.vm.regexp_parse.Op, instructions: i64) {
     let a: i64 = match op.kind {
         2 | 4 | 23 | 24 | 26 | 27 => op.a + instructions
         _ => op.a
     }
-    out.pattern_ops.push((op.kind | (op.flags << 8)).to_u32())
-    out.pattern_ops.push(a.to_u32())
-    out.pattern_ops.push(op.b.to_u32())
-    out.pattern_ops.push(op.c.to_u32())
-    out.pattern_ops.push(op.d.to_u32())
+    pattern_ops.push((op.kind | (op.flags << 8)).to_u32())
+    pattern_ops.push(a.to_u32())
+    pattern_ops.push(op.b.to_u32())
+    pattern_ops.push(op.c.to_u32())
+    pattern_ops.push(op.d.to_u32())
 }
 
-pub fn compile_budgeted(mut out: bbp.vm.js_image.Output, input: [u16], flags: [u16], instruction_row: i64, allowance: i64) -> (i64, i64) {
+priv fn parse_and_emit(input: [u16], flags: [u16], allowance: i64) -> bbp.vm.regexp_parse.Parser {
     let p = bbp.vm.regexp_parse.Parser.with_allowance(allowance)
     let root = bbp.vm.regexp_parse.parse(mut p, input, flags)
     if p.failure == 0 {
         emit_branches(mut p, root, false)
         let _ = instruction(mut p, 16, 0, 0, 0, 0, 0)
     }
+    move p
+}
+
+priv fn compile_into_vecs(
+    mut patterns: Vec<u32>
+    mut pattern_ops: Vec<u32>
+    mut pattern_units: Vec<u16>
+    input: [u16]
+    flags: [u16]
+    instruction_row: i64
+    allowance: i64
+) -> (i64, i64) {
+    let p = parse_and_emit(input, flags, allowance)
     if p.failure == 0 {
         let total_ops = ((p.ops.len().to_i64() + p.members.len().to_i64()) + p.groups.len().to_i64()) - 1
-        let existing_ops = (out.pattern_ops.len() / 5).to_i64()
-        let total_units = p.names.len().to_i64() + out.pattern_units.len().to_i64()
+        let existing_ops = (pattern_ops.len() / 5).to_i64()
+        let total_units = p.names.len().to_i64() + pattern_units.len().to_i64()
         if total_ops + existing_ops > 1048576 || total_units > 1048576 {
             bbp.vm.regexp_parse.problem(mut p, "Regular expression size limit exceeded", 2)
         }
     }
-    let op_start = (out.pattern_ops.len() / 5).to_i64()
-    let unit_start = out.pattern_units.len().to_i64()
+    let op_start = (pattern_ops.len() / 5).to_i64()
+    let unit_start = pattern_units.len().to_i64()
     let captures: i64 = 0
     let repeats: i64 = 0
     let instructions: i64 = 0
@@ -318,42 +341,46 @@ pub fn compile_budgeted(mut out: bbp.vm.js_image.Output, input: [u16], flags: [u
         members = p.members.len().to_i64()
         names = captures - 1
         for op in p.ops {
-            write_op(mut out, op, instructions)
+            write_op_into(mut pattern_ops, op, instructions)
         }
         for op in p.members {
-            write_op(mut out, op, instructions)
+            write_op_into(mut pattern_ops, op, instructions)
         }
         for i in 1..p.groups.len() {
             let group = p.groups[i]
-            write_op(
-                mut out
+            write_op_into(
+                mut pattern_ops
                 bbp.vm.regexp_parse.Op { kind: 20, flags: 0, a: group.start, b: group.count, c: if group.count != 0 { 1 } else { 0 }, d: 0 }
                 instructions
             )
         }
-        out.pattern_units.reserve(p.names.len())
+        pattern_units.reserve(p.names.len())
         for u in p.names {
-            out.pattern_units.push(u)
+            pattern_units.push(u)
         }
     } else {
-        out.pattern_units.reserve(p.message.len())
+        pattern_units.reserve(p.message.len())
         for u in p.message {
-            out.pattern_units.push(u)
+            pattern_units.push(u)
         }
     }
-    let unit_count = out.pattern_units.len().to_i64() - unit_start
-    out.patterns.push(instruction_row.to_u32())
-    out.patterns.push(p.flags.to_u32())
-    out.patterns.push(p.failure.to_u32())
-    out.patterns.push(captures.to_u32())
-    out.patterns.push(repeats.to_u32())
-    out.patterns.push(op_start.to_u32())
-    out.patterns.push(instructions.to_u32())
-    out.patterns.push(members.to_u32())
-    out.patterns.push(names.to_u32())
-    out.patterns.push(unit_start.to_u32())
-    out.patterns.push(unit_count.to_u32())
+    let unit_count = pattern_units.len().to_i64() - unit_start
+    patterns.push(instruction_row.to_u32())
+    patterns.push(p.flags.to_u32())
+    patterns.push(p.failure.to_u32())
+    patterns.push(captures.to_u32())
+    patterns.push(repeats.to_u32())
+    patterns.push(op_start.to_u32())
+    patterns.push(instructions.to_u32())
+    patterns.push(members.to_u32())
+    patterns.push(names.to_u32())
+    patterns.push(unit_start.to_u32())
+    patterns.push(unit_count.to_u32())
     (p.failure, p.work)
+}
+
+pub fn compile_budgeted(mut out: bbp.vm.js_image.Output, input: [u16], flags: [u16], instruction_row: i64, allowance: i64) -> (i64, i64) {
+    compile_into_vecs(mut out.patterns, mut out.pattern_ops, mut out.pattern_units, input, flags, instruction_row, allowance)
 }
 
 pub fn compile(mut out: bbp.vm.js_image.Output, input: [u16], flags: [u16], instruction_row: i64) -> i64 {
@@ -361,11 +388,112 @@ pub fn compile(mut out: bbp.vm.js_image.Output, input: [u16], flags: [u16], inst
     failure
 }
 
+priv fn push_u32_le(mut bytes: Vec<u8>, value: i64) {
+    bytes.push((value & 255).to_u8())
+    bytes.push(((value >> 8) & 255).to_u8())
+    bytes.push(((value >> 16) & 255).to_u8())
+    bytes.push(((value >> 24) & 255).to_u8())
+}
+
+pub fn write_pattern_output(mut bytes: Vec<u8>, o: PatternOutput) {
+    push_u32_le(mut bytes, (o.patterns.len() / 11).to_i64())
+    push_u32_le(mut bytes, (o.pattern_ops.len() / 5).to_i64())
+    push_u32_le(mut bytes, o.pattern_units.len().to_i64())
+    bbp.vm.js_image.words(mut bytes, o.patterns.view_of())
+    bbp.vm.js_image.words(mut bytes, o.pattern_ops.view_of())
+    bbp.vm.js_image.write_units(mut bytes, o.pattern_units.view_of())
+}
+
 pub fn compile_runtime_budgeted(mut bytes: Vec<u8>, input: [u16], flags: [u16], allowance: i64) -> i64 {
-    let out = bbp.vm.js_image.Output.new()
-    let (_, spent) = compile_budgeted(mut out, input, flags, 4294967295, allowance)
-    bbp.vm.js_image.write_patterns(mut bytes, out)
+    let out = PatternOutput.new()
+    let (_, spent) = compile_into_vecs(mut out.patterns, mut out.pattern_ops, mut out.pattern_units, input, flags, 4294967295, allowance)
+    write_pattern_output(mut bytes, out)
     spent
+}
+
+pub fn compile_direct_budgeted(input: [u16], flags: [u16], allowance: i64) -> (bbp.vm.program.Pattern, Vec<bbp.vm.program.PatternOp>, i64) {
+    let p = parse_and_emit(input, flags, allowance)
+    if p.failure == 0 {
+        let total_ops = ((p.ops.len().to_i64() + p.members.len().to_i64()) + p.groups.len().to_i64()) - 1
+        let total_units = p.names.len().to_i64()
+        if total_ops > 1048576 || total_units > 1048576 {
+            bbp.vm.regexp_parse.problem(mut p, "Regular expression size limit exceeded", 2)
+        }
+    }
+    let ops: Vec<bbp.vm.program.PatternOp> = []
+    let captures: u32 = 0
+    let repeats: u32 = 0
+    let instructions: u32 = 0
+    let members: u32 = 0
+    let names: u32 = 0
+    let unit_count: u32 = 0
+    if p.failure == 0 {
+        let ins_n = p.ops.len().to_i64()
+        captures = p.groups.len().to_u32()
+        repeats = p.repeats.to_u32()
+        instructions = ins_n.to_u32()
+        members = p.members.len().to_u32()
+        names = captures - 1
+        unit_count = p.names.len().to_u32()
+        let total = p.ops.len() + p.members.len() + (p.groups.len() - 1)
+        ops.reserve(total)
+        for op in p.ops {
+            let a: i64 = match op.kind {
+                2 | 4 | 23 | 24 | 26 | 27 => op.a + ins_n
+                _ => op.a
+            }
+            ops.push(bbp.vm.program.PatternOp {
+                kind: op.kind.to_u8()
+                flags: op.flags.to_u8()
+                a: a.to_u32()
+                b: op.b.to_u32()
+                c: op.c.to_u32()
+                d: op.d.to_u32()
+            })
+        }
+        for op in p.members {
+            let a: i64 = match op.kind {
+                2 | 4 | 23 | 24 | 26 | 27 => op.a + ins_n
+                _ => op.a
+            }
+            ops.push(bbp.vm.program.PatternOp {
+                kind: op.kind.to_u8()
+                flags: op.flags.to_u8()
+                a: a.to_u32()
+                b: op.b.to_u32()
+                c: op.c.to_u32()
+                d: op.d.to_u32()
+            })
+        }
+        for i in 1..p.groups.len() {
+            let group = p.groups[i]
+            ops.push(bbp.vm.program.PatternOp {
+                kind: 20
+                flags: 0
+                a: group.start.to_u32()
+                b: group.count.to_u32()
+                c: if group.count != 0 { 1 } else { 0 }
+                d: 0
+            })
+        }
+    } else {
+        unit_count = p.message.len().to_u32()
+    }
+    let pat = bbp.vm.program.Pattern {
+        op: 4294967295
+        literal: false
+        flags: p.flags.to_u8()
+        failure: p.failure.to_u8()
+        captures
+        repeats
+        start: 0
+        instructions
+        members
+        names
+        units: 0
+        unit_count
+    }
+    (pat, move ops, p.work)
 }
 
 pub fn literal(mut p: bbp.vm.js_syntax.Tree, mut o: bbp.vm.js_image.Output, t: bbp.vm.js_lexer.Token) {
