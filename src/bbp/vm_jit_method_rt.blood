@@ -141,6 +141,12 @@ pub fn MethodCache.new() -> MethodCache {
     }
 }
 
+pub fn MethodCache.invalidate_watermarks(mut mc: MethodCache) {
+    mc.typeof_ready = false
+    mc.last_objs_len = 0
+    mc.last_consts_len = 0
+}
+
 @overflow(wrap)
 priv fn hash_code_sig(code: bbp.vm.code.Code) -> u64 {
     let h: u64 = 14695981039346656037
@@ -417,7 +423,7 @@ priv fn method_sync_context(
                 let coid = bbp.vm.value.id(cv).to_u64()
                 if coid < nobj && (h.objs[coid].kind is .Cell) {
                     mc.cap_cell_indices.push((ci, coid.to_u32()))
-                    if h.objs[coid].cell_init {
+                    if h.objs[coid].is_cell_init() {
                         cread.write_at(ci, h.objs[coid].cell_val.word)
                     } else {
                         cread.write_at(ci, hole)
@@ -445,7 +451,7 @@ priv fn method_sync_context(
                     cf.write_at(oid, 0)
                 }
                 if h.objs[oid].captures_len > 0 {
-                    ocs.write_at(oid, h.objs[oid].captures_start + 1)
+                    ocs.write_at(oid, h.objs[oid].captures_start.to_u64() + 1)
                 } else {
                     ocs.write_at(oid, 0)
                 }
@@ -461,7 +467,7 @@ priv fn method_sync_context(
         let hole = bbp.vm.value.js_hole().word
         for (ci, coid) in mc.cap_cell_indices {
             let uoid = coid.to_u64()
-            if uoid < h.objs.len() && (h.objs[uoid].kind is .Cell) && h.objs[uoid].cell_init {
+            if uoid < h.objs.len() && (h.objs[uoid].kind is .Cell) && h.objs[uoid].is_cell_init() {
                 cread.write_at(ci, h.objs[uoid].cell_val.word)
             } else {
                 cread.write_at(ci, hole)

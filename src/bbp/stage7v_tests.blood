@@ -333,3 +333,294 @@ test "stage7v CellTable handles and snapshot interop" {
     let rt_out = eval_str(mut forked, "const rt = globalThis.__lightRt; rt.core.prStr(rt.vector(7, 8, 9));", 10000000)
     assert rt_out == "[7 8 9]"
 }
+
+test "stage7v Obj struct size is shrunk to <= 96 bytes" {
+    assert std.mem.size_of<bbp.vm.eval_core.Obj>() <= 96
+}
+
+@overflow(wrap)
+priv fn ref_assign_dense(bits: [u64], len: u64) -> (Vec<u32>, u64, u64) {
+    let map: Vec<u32> = std.Vec.filled(len, 4294967295u32)
+    let next: u32 = 0
+    let first_hole: u64 = len
+    for i in 0..len {
+        let w = i >> 6u64
+        let bit = 1u64 << (i & 63u64)
+        if (bits[w] & bit) != 0u64 {
+            map[i] = next
+            next += 1
+        } else if first_hole == len {
+            first_hole = i
+        }
+    }
+    (move map, next.to_u64(), first_hole)
+}
+
+@overflow(wrap)
+priv fn test_lcg_next(s: u64) -> u64 {
+    s * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+@overflow(wrap)
+priv fn test_set_bit(mut bits: Vec<u64>, i: u64) {
+    bits[i >> 6u64] |= 1u64 << (i & 63u64)
+}
+
+test "stage7v block-rank forwarding matches dense assignment across edge sizes" {
+    let sizes: [u64; 8] = [0, 1, 2, 63, 64, 65, 128, 300]
+    let rank: Vec<u32> = []
+    for si in 0..sizes.len() {
+        let len = sizes[si]
+        let nw = (len + 63u64) / 64u64
+        // Pattern 0: all dead, 1: all live, 2: alternating, 3: single hole at 0,
+        // 4: single hole at 63/last, 5: pseudo-random.
+        for pat in 0..6u64 {
+            let bits: Vec<u64> = std.Vec.filled(nw, 0u64)
+            let state: u64 = 0x9E3779B97F4A7C15 ^ (len * 131 + pat * 17)
+            for i in 0..len {
+                let live = match pat {
+                    0 => false
+                    1 => true
+                    2 => (i & 1u64) == 0u64
+                    3 => i != 0u64
+                    4 => i + 1u64 != len && i != 63u64
+                    _ => {
+                        state = test_lcg_next(state)
+                        (state >> 63u64) != 0u64
+                    }
+                }
+                if live {
+                    test_set_bit(mut bits, i)
+                }
+            }
+            let (exp_map, exp_live, exp_hole) = ref_assign_dense(bits.view_of(), len)
+            let (got_live, got_hole) = bbp.vm.reclaim.build_block_rank(bits.view_of(), len, mut rank)
+            assert got_live == exp_live
+            assert got_hole == exp_hole
+            for i in 0..len {
+                let got = bbp.vm.reclaim.forward_ranked(bits.view_of(), rank.view_of(), len, got_hole, i)
+                assert got == exp_map[i]
+            }
+            // Out-of-bounds returns UNMARKED.
+            assert bbp.vm.reclaim.forward_ranked(bits.view_of(), rank.view_of(), len, got_hole, len) == 4294967295u32
+        }
+    }
+}
+
+test "stage7v pool cap==0 guard, .cap() recycling filter, and map_vec_pool" {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s, "'ok';", 100000)
+    s.heap.gc_enabled = false
+
+    // Seed both pools with one buffer each and verify cap == 0 does NOT pop them.
+    s.heap.prop_vec_pool.clear()
+    s.heap.elem_vec_pool.clear()
+    s.heap.prop_vec_pool.push(Vec.with_capacity(8))
+    s.heap.elem_vec_pool.push(Vec.with_capacity(8))
+    let p0 = s.heap.alloc_plain_with_props(.Some(s.heap.obj_proto), 0)
+    let a0 = s.heap.alloc_array_with_elems(0)
+    assert s.heap.prop_vec_pool.len() == 1
+    assert s.heap.elem_vec_pool.len() == 1
+    assert s.heap.objs[p0].props.cap() == 0
+    assert s.heap.objs[a0].elems.cap() == 0
+
+    // Verify .cap() filter in GC: small cleared vec (len==0, cap==8) IS recycled,
+    // oversized vec (len==1, cap==64) is NOT recycled.
+    s.heap.prop_vec_pool.clear()
+    s.heap.elem_vec_pool.clear()
+    s.heap.map_vec_pool.clear()
+    let small_p = s.heap.alloc_obj(.Plain, .Some(s.heap.obj_proto))
+    s.heap.objs[small_p].props = Vec.with_capacity(8)
+    let big_p = s.heap.alloc_obj(.Plain, .Some(s.heap.obj_proto))
+    let bp: Vec<bbp.vm.eval_core.Prop> = Vec.with_capacity(64)
+    bp.push(bbp.vm.eval_core.Prop {
+        key: "x", sym: -1, value: bbp.vm.value.number(1.0f64),
+        getter: bbp.vm.value.js_undefined(), setter: bbp.vm.value.js_undefined(),
+        writable: true, enumerable: true, configurable: true
+    })
+    s.heap.objs[big_p].props = move bp
+
+    let small_a = s.heap.alloc_obj(.Array, .Some(s.heap.arr_proto))
+    s.heap.objs[small_a].elems = Vec.with_capacity(12)
+    let big_a = s.heap.alloc_obj(.Array, .Some(s.heap.arr_proto))
+    let ba: Vec<bbp.vm.value.Value> = Vec.with_capacity(64)
+    ba.push(bbp.vm.value.number(1.0f64))
+    s.heap.objs[big_a].elems = move ba
+
+    // Unreachable JsMap with small map_entries vec (cap <= 32) should recycle into map_vec_pool.
+    let dead_map = s.heap.alloc_obj(.JsMap, .Some(s.heap.map_proto))
+    let mid = s.heap.map_entries.len().to_u32()
+    let mv: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = Vec.with_capacity(8)
+    mv.push((bbp.vm.value.number(1.0f64), bbp.vm.value.number(2.0f64)))
+    s.heap.map_entries.push(move mv)
+    s.heap.objs[dead_map].func_id = mid
+
+    let _ = s.collect_gc()
+    assert !s.heap.prop_vec_pool.is_empty()
+    for pv in s.heap.prop_vec_pool { assert pv.cap() > 0 && pv.cap() <= 16 && pv.is_empty() }
+    assert !s.heap.elem_vec_pool.is_empty()
+    for ev in s.heap.elem_vec_pool { assert ev.cap() > 0 && ev.cap() <= 32 && ev.is_empty() }
+    assert !s.heap.map_vec_pool.is_empty()
+    for mv2 in s.heap.map_vec_pool { assert mv2.cap() > 0 && mv2.cap() <= 32 && mv2.is_empty() }
+}
+
+test "stage7v adaptive byte-budgeted headroom and allocation-byte trigger" {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s, "'ok';", 100000)
+    // Tight byte budget (128 KiB) with generous object threshold so byte budget caps growth
+    // and triggers needs_collect via alloc_bytes_since_gc.
+    s.set_gc_byte_threshold(131072)
+    s.heap.gc_min_objs = 512
+    s.heap.gc_worker_mode = false
+    let _ = s.collect_gc()
+    let live_objs = s.heap.objs.len()
+    let slot_bytes = std.mem.size_of<bbp.vm.eval_core.Obj>()
+    let byte_cap_objs = 131072u64 / (2u64 * slot_bytes)
+    let raw_allowance = if live_objs * 3u64 < byte_cap_objs { live_objs * 3u64 } else { byte_cap_objs }
+    let eff_allowance = if raw_allowance > live_objs { raw_allowance } else { live_objs }
+    let want_thresh = if live_objs + eff_allowance > 512u64 { live_objs + eff_allowance } else { 512u64 }
+    assert s.heap.gc_threshold == want_thresh
+
+    // Verify allocation-byte trigger fires even when object count is below gc_threshold.
+    s.heap.gc_threshold = s.heap.objs.len() + 1_000_000
+    s.heap.gc_units_threshold = s.heap.units.len() + 10_000_000
+    s.heap.gc_buf_bytes_threshold = 100_000_000
+    s.heap.alloc_bytes_since_gc = 0
+    assert !bbp.vm.reclaim.needs_collect(s.heap)
+    s.heap.alloc_bytes_since_gc = s.heap.gc_byte_threshold
+    assert bbp.vm.reclaim.needs_collect(s.heap)
+}
+
+test "stage7v units and captures packed-prefix, overlapping slices, and sparse reuse" {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s, "'ok';", 100000)
+    s.heap.gc_enabled = false
+
+    // 1. Overlapping string slices via intern_u16_range + dead tail -> packed-prefix truncation.
+    let base_u: Vec<u16> = Vec.with_capacity(12000)
+    for i in 0..12000u64 { base_u.push((65u64 + (i % 26u64)).to_u16()) }
+    let full_v = s.heap.intern_u16(base_u.view_of())
+    let full_id = full_v.word & 0xFFFFFFFF
+    let full_st = s.heap.strings[full_id].start
+    let sub_v = s.heap.intern_u16_range(full_st + 10, 200)
+    s.set_global("keepFull", full_v)
+    s.set_global("keepSub", sub_v)
+    // Add a dead tail of 10000 units and an empty string at the tail.
+    let tail_u: Vec<u16> = std.Vec.filled(10000, 90u16)
+    let _ = s.heap.intern_u16(tail_u.view_of())
+    let empty_v = s.heap.intern_u16([])
+    s.set_global("keepEmpty", empty_v)
+
+    let before_units = s.heap.units.len()
+    let _ = s.collect_gc()
+    assert s.heap.units.len() < before_units
+    assert s.heap.str_as_utf8(s.get_global("keepEmpty")) == ""
+    let got_sub = s.heap.str_as_utf8(s.get_global("keepSub"))
+    assert got_sub.len() == 200 && got_sub.starts_with("KLMNOP")
+    // Verify snapshot validation succeeds after packed-prefix truncation.
+    let sc = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.snapshot.capture(s, mut sc).is_some()
+
+    // 2. Sparse collection (< 1/8 live) triggers bounded old-slab reuse for units & captures.
+    s.set_global("keepFull", bbp.vm.value.js_undefined())
+    s.set_global("keepSub", bbp.vm.value.js_undefined())
+    let sparse_src = r"
+        (() => {
+            let last = '';
+            for (let i = 0; i < 60; i++) {
+                const s = 'x'.repeat(2000) + i;
+                if (i === 59) last = 'tiny';
+                const c = (() => () => s.length)();
+                void c;
+            }
+            globalThis.keepTiny = last;
+            globalThis.keepClosure = ((a, b) => () => a + b)(19, 23);
+            return 'ok';
+        })();
+    "
+    assert eval_str(mut s, sparse_src, 50000000) == "ok"
+    let u_before_sparse = s.heap.units.len()
+    let _ = s.collect_gc()
+    assert s.heap.units.len() < u_before_sparse / 2
+    assert eval_str(mut s, "globalThis.keepTiny + ':' + globalThis.keepClosure()", 1000000) == "tiny:42"
+}
+
+test "stage7v GcProfileStats off has zero ns and on records timings" {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s, "for (let i = 0; i < 400; i++) ({ a: i }); 'ok';", 10000000)
+    assert !s.heap.gc_profile_enabled
+    let _ = s.collect_gc()
+    assert s.gc_profile().total_gc_ns == 0
+    assert s.gc_profile().last_gc_ns == 0
+
+    s.set_gc_profile(true)
+    let _ = eval_str(mut s, "for (let i = 0; i < 400; i++) ({ b: i }); 'ok';", 10000000)
+    let _ = s.collect_gc()
+    let prof = s.gc_profile()
+    assert prof.total_gc_ns > 0
+    assert prof.last_gc_ns > 0
+    assert prof.max_gc_ns >= prof.last_gc_ns
+    s.reset_gc_profile()
+    assert s.gc_profile().total_gc_ns == 0 && s.gc_profile().last_gc_ns == 0
+}
+
+test "stage7v global_prop_version, code_compact_gen, typeof_strs, prop_indices, and method_hot saturation" {
+    let s = bbp.vm.eval_core.SessionVm.new()
+    let _ = eval_str(mut s, "'ok';", 100000)
+    let v0 = s.heap.global_prop_version
+    let _ = eval_str(mut s, "globalThis.__gpvTest = 1; 'ok';", 100000)
+    let v1 = s.heap.global_prop_version
+    assert v1 > v0
+    let _ = eval_str(mut s, "delete globalThis.__gpvTest; 'ok';", 100000)
+    let v2 = s.heap.global_prop_version
+    assert v2 > v1
+
+    // typeof_strs survives GC (remapped, not cleared).
+    let _ = eval_str(mut s, "typeof 1 + '|' + typeof 'a' + '|' + typeof ({});", 100000)
+    assert !s.heap.typeof_strs.is_empty()
+    let _ = s.collect_gc()
+    assert !s.heap.typeof_strs.is_empty()
+    assert s.heap.global_prop_version > v2
+    assert eval_str(mut s, "typeof 1 + '|' + typeof 'a' + '|' + typeof ({});", 100000) == "number|string|object"
+
+    // Out-of-line prop_indices (>= 16 props) and priv_prop_tables survive GC & snapshot.
+    let big_src = r"
+        const big = {};
+        for (let i = 0; i < 24; i++) big['k' + i] = i * 10;
+        globalThis.bigObj = big;
+        class Vault {
+            #v = 77;
+            get() { return this.#v; }
+        }
+        globalThis.vault = new Vault();
+        'ok';
+    "
+    assert eval_str(mut s, big_src, 1000000) == "ok"
+    assert !s.heap.prop_indices.is_empty()
+    assert !s.heap.priv_prop_tables.is_empty()
+    let _ = s.collect_gc()
+    assert eval_str(mut s, "globalThis.bigObj.k23 + ':' + globalThis.vault.get()", 1000000) == "230:77"
+
+    // code_compact_gen increments on compact_scripts and restore_into.
+    s.track_scripts()
+    let _ = eval_str(mut s, "globalThis.f = () => 1; 'ok';", 100000)
+    let _ = eval_str(mut s, "globalThis.f = () => 2; 'ok';", 100000)
+    let _ = s.collect_gc()
+    let g0 = s.heap.code_compact_gen
+    let _ = s.compact_scripts()
+    assert s.heap.code_compact_gen == g0 + 1
+
+    let sc = bbp.vm.snapshot.SnapControl.default()
+    let .Some(snap) = bbp.vm.snapshot.capture(s, mut sc) else { assert false; return }
+    let g1 = s.heap.code_compact_gen
+    let rc = bbp.vm.snapshot.SnapControl.default()
+    assert bbp.vm.snapshot.restore_into(snap, mut s, mut rc)
+    assert s.heap.code_compact_gen == g1 + 1
+
+    // note_method_call saturates at 16 without u16 wraparound.
+    let lc = bbp.vm.numeric_loop.LoopCache.new()
+    for _ in 0..70000u64 {
+        let _ = bbp.vm.eval_core.note_method_call(mut lc, 0)
+    }
+    assert lc.method_hot[0] == 16
+}

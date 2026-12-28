@@ -352,14 +352,7 @@ pub struct EvalRuntimeSnapshot {
     pub snap: bbp.vm.snapshot.VmSnapshot
 }
 
-priv fn boot_base_eval_vm() -> Result<bbp.vm.eval_core.SessionVm, light_cljs.eval_compiler.EvalDiagnostic> {
-    let vm = bbp.vm.eval_core.SessionVm.new()
-    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let boot = "globalThis.__lightRt = $rt_src; globalThis.__lightRuntime = globalThis.__lightRt; null;"
-    let r0 = vm.eval_script(boot, BOOT_STEP_LIMIT)
-    if r0.status != .Returned {
-        return .Err(vm_err_diag(vm, r0))
-    }
+priv fn eval_bridge_source() -> str {
     let init_b = std.bytes.Bytes.new()
     init_b.push_str(r"if (!globalThis.__lightApplicationRoots$LKEY) globalThis.__lightApplicationRoots$LKEY = Object.create(null); ")
     init_b.push_str(r"const rt = globalThis.__lightRt; const c = rt.core; ")
@@ -394,11 +387,29 @@ priv fn boot_base_eval_vm() -> Result<bbp.vm.eval_core.SessionVm, light_cljs.eva
     init_b.push_str(r"globalThis.__lightLookup = (name, isCore) => { const t = isCore ? globalThis.__lightRt.core : globalThis.__lightApplicationRoots$LKEY; if (!Object.prototype.hasOwnProperty.call(t, name)) throw new Error('missing binding: ' + name); return globalThis.__lightAlloc(t[name]); }; ")
     init_b.push_str(r"globalThis.__lightCall = (fnId, argIds) => { const f = globalThis.__lightHandles.get(fnId); const args = argIds.map(i => globalThis.__lightHandles.get(i)); const r = globalThis.__lightRt; try { return globalThis.__lightAlloc(f.apply(null, args)); } catch (e) { globalThis.__lightLastExc = e; r.core.replError = e; globalThis.__lightErrText = globalThis.__lightFmtErr(r, e); throw new Error(globalThis.__lightErrText); } }; ")
     init_b.push_str("null;")
-    let init_js = init_b.to_str() ?? "null;"
+    init_b.to_str() ?? "null;"
+}
+
+pub fn EvalSession.base_bbps_cache_key() -> str {
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let extra = "eval-base-v8|${eval_bridge_source()}"
+    bbp.vm.runtime_cache.cache_key_hex("es-v8", rt_src, extra)
+}
+
+priv fn boot_base_eval_vm() -> Result<bbp.vm.eval_core.SessionVm, light_cljs.eval_compiler.EvalDiagnostic> {
+    let vm = bbp.vm.eval_core.SessionVm.new()
+    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
+    let boot = "globalThis.__lightRt = $rt_src; globalThis.__lightRuntime = globalThis.__lightRt; null;"
+    let r0 = vm.eval_script(boot, BOOT_STEP_LIMIT)
+    if r0.status != .Returned {
+        return .Err(vm_err_diag(vm, r0))
+    }
+    let init_js = eval_bridge_source()
     let r1 = vm.eval_script(init_js, FORM_STEP_LIMIT)
     if r1.status != .Returned {
         return .Err(vm_err_diag(vm, r1))
     }
+    let _ = vm.collect_gc()
     .Ok(move vm)
 }
 
@@ -417,11 +428,23 @@ priv fn is_default_vm_opts(opts: EvalOptions) -> bool {
         && opts.ns_name == "cljs.user"
 }
 
+priv fn configure_eval_gc_headroom(mut vm: bbp.vm.eval_core.SessionVm) {
+    vm.heap.gc_worker_mode = false
+    vm.heap.gc_min_objs = 131072
+    vm.heap.gc_min_units = 2097152
+    vm.heap.gc_min_buf_bytes = 16777216
+    vm.heap.gc_byte_threshold = 67108864
+    if vm.heap.gc_threshold < 131072 { vm.heap.gc_threshold = 131072 }
+    if vm.heap.gc_units_threshold < 2097152 { vm.heap.gc_units_threshold = 2097152 }
+    if vm.heap.gc_buf_bytes_threshold < 16777216 { vm.heap.gc_buf_bytes_threshold = 16777216 }
+}
+
 priv fn finalize_eval_session(
     move vm: bbp.vm.eval_core.SessionVm
     move opts: EvalOptions
     identity: u64
 ) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> {
+    configure_eval_gc_headroom(mut vm)
     vm.install_repl_io()
     if !is_default_vm_opts(opts) {
         let p = opts.print
@@ -594,55 +617,85 @@ pub fn EvalSession.from_bbps_bytes(
 }
 
 priv fn load_or_build_eval_snapshot() -> Result<EvalRuntimeSnapshot, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
-    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("es-v7", rt_src, "eval-base-v7")
-    if bbp.vm.runtime_cache.load_cached_image("es-v7", key) is .Some(bytes) {
-        let ctrl = bbp.vm.snapshot.SnapControl.default()
-        if bbp.vm.service_image.decode_lazy(bytes, mut ctrl) is .Some(snap) {
-            return .Ok(EvalRuntimeSnapshot { snap: move snap })
+    let key = EvalSession.base_bbps_cache_key()
+    if bbp.vm.runtime_cache.load_cached_image("es-v8", key) is .Some(bytes) {
+        if bbp.vm.service_image.validate_checksum(bytes.view_of()) {
+            let ctrl = bbp.vm.snapshot.SnapControl.default()
+            if bbp.vm.service_image.decode_lazy(bytes, mut ctrl) is .Some(snap) {
+                return .Ok(EvalRuntimeSnapshot { snap: move snap })
+            }
         }
     }
     let base = EvalSession.capture_base_snapshot()?
     let img = bbp.vm.service_image.encode(base.snap)
-    let _ = bbp.vm.runtime_cache.save_cached_image("es-v7", key, img)
+    let _ = bbp.vm.runtime_cache.save_cached_image("es-v8", key, img)
     .Ok(move base)
+}
+
+pub fn EvalSession.new_cached_in_with_id(
+    dir: str
+    move opts: EvalOptions
+    identity: u64
+) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Fs } {
+    let key = EvalSession.base_bbps_cache_key()
+    let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("es-v8", key))
+    let cached_sess: Option<EvalSession> = .None
+    if (std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) {
+        if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+            if bbp.vm.service_image.validate_checksum(bytes.view_of()) {
+                let ctrl = bbp.vm.snapshot.SnapControl.default()
+                if bbp.vm.service_image.install_trusted_image(bytes.view_of(), mut ctrl) is .Some(vm) {
+                    let opts_try = opts.clone_options()
+                    match finalize_eval_session(move vm, move opts_try, identity) {
+                        .Ok(s) => { cached_sess = .Some(move s) }
+                        .Err(e) => {
+                            if e.terminal { return .Err(move e) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let sess = match move cached_sess {
+        .Some(s) => move s
+        .None => {
+            let vm = boot_base_eval_vm()?
+            let ctrl = bbp.vm.snapshot.SnapControl.default()
+            if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
+                let img = bbp.vm.service_image.encode(snap)
+                let mk_ok = try {
+                    std.sys.Fs.make_dir_all(dir)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if mk_ok {
+                    let _ = try {
+                        std.sys.Fs.write_atomic(path, img)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                }
+            }
+            finalize_eval_session(move vm, move opts, identity)?
+        }
+    }
+    let m_dir = match sess.options.configuration.bbps_cache_dir {
+        .Some(d) => d.clone()
+        .None => dir.clone()
+    }
+    if light_cljs.macro_host.MacroHost.load_or_build_base_bbps_in(m_dir) is .Some(mbytes) {
+        sess.dev.compiler.state.macro_host.set_base_bbps(mbytes.view_of())
+    }
+    .Ok(move sess)
 }
 
 pub fn EvalSession.new_cached_with_id(
     move opts: EvalOptions
     identity: u64
 ) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
-    let rt_src = light_cljs.runtime_source_data.dev_runtime_source()
-    let key = bbp.vm.runtime_cache.cache_key_hex("es-v7", rt_src, "eval-base-v7")
-    let sess = if bbp.vm.runtime_cache.load_cached_image("es-v7", key) is .Some(bytes) {
-        let opts_try = opts.clone_options()
-        match EvalSession.from_bbps_bytes(bytes, move opts_try, identity) {
-            .Ok(s) => move s
-            .Err(e) => {
-                if e.terminal {
-                    return .Err(move e)
-                }
-                let vm = boot_base_eval_vm()?
-                finalize_eval_session(move vm, move opts, identity)?
-            }
-        }
-    } else {
-        let vm = boot_base_eval_vm()?
-        let ctrl = bbp.vm.snapshot.SnapControl.default()
-        if bbp.vm.snapshot.capture(vm, mut ctrl) is .Some(snap) {
-            let img = bbp.vm.service_image.encode(snap)
-            let _ = bbp.vm.runtime_cache.save_cached_image("es-v7", key, img)
-        }
-        finalize_eval_session(move vm, move opts, identity)?
-    }
-    let cache_dir = match sess.options.configuration.bbps_cache_dir {
-        .Some(d) => d.clone()
-        .None => bbp.vm.runtime_cache.temp_cache_dir()
-    }
-    if light_cljs.macro_host.MacroHost.load_or_build_base_bbps_in(cache_dir) is .Some(mbytes) {
-        sess.dev.compiler.state.macro_host.set_base_bbps(mbytes.view_of())
-    }
-    .Ok(move sess)
+    EvalSession.new_cached_in_with_id(bbp.vm.runtime_cache.temp_cache_dir(), move opts, identity)
 }
 
 pub fn EvalSession.new_cached(move opts: EvalOptions) -> Result<EvalSession, light_cljs.eval_compiler.EvalDiagnostic> needs { std.sys.Env, std.sys.Fs } {
@@ -1795,5 +1848,43 @@ pub fn run_dev4_oracle_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, s
         0
     } catch {
         std.sys.IoError { .. } => 1
+    }
+}
+
+test "corrupt EvalSession bbps cache self-heals and applies minimum headroom" {
+    provide { std.sys.Host } {
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("light-cljs-es-heal-") else {
+            assert false
+            return
+        }
+        let dir = td.path().clone()
+        let key = EvalSession.base_bbps_cache_key()
+        let path = std.path.join_in(std.path.host_flavor(), dir, bbp.vm.runtime_cache.image_filename("es-v8", key))
+        let corrupt: Vec<u8> = [0x42, 0x42, 0x50, 0x53, 0x00, 0x00, 0x00, 0x01, 0xDE, 0xAD]
+        assert (try std.sys.Fs.write(path, corrupt)).is_ok()
+
+        let .Ok(sess) = EvalSession.new_cached_in_with_id(dir, EvalOptions.default_options(), 7) else {
+            let _ = try td.close()
+            assert false
+            return
+        }
+        assert sess.vm.heap.gc_min_objs >= 131072
+        assert sess.vm.heap.gc_byte_threshold >= 67108864
+        assert !sess.vm.heap.gc_worker_mode
+
+        let .Ok(on_disk) = try std.sys.Fs.read(path) else {
+            let _ = try td.close()
+            assert false
+            return
+        }
+        assert bbp.vm.service_image.validate_checksum(on_disk.view_of())
+
+        let .Ok(ev) = sess.eval_string("(+ 20 22)") else {
+            let _ = try td.close()
+            assert false
+            return
+        }
+        assert (sess.print(ev.value).ok() ?? "") == "42"
+        let _ = try td.close()
     }
 }

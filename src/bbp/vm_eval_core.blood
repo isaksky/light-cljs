@@ -161,23 +161,65 @@ pub struct Prop {
     pub configurable: bool
 }
 
+pub const OBJ_FLAG_CELL_INIT: u8 = 2
+pub const OBJ_FLAG_CELL_IMMUTABLE: u8 = 4
+pub const OBJ_FLAG_EXTENSIBLE: u8 = 8
+pub const OBJ_FLAG_FROZEN: u8 = 16
+pub const OBJ_FLAG_SEALED: u8 = 32
+
 pub struct Obj {
-    pub kind: ObjKind
-    pub proto: Option<u32>
-    pub func_id: u32
-    pub captures_start: u64
-    pub captures_len: u64
-    pub cell_val: bbp.vm.value.Value
-    pub cell_init: bool
-    pub cell_immutable: bool
-    pub extensible: bool
-    pub frozen: bool
-    pub sealed: bool
     pub iter_idx: u64
+    pub cell_val: bbp.vm.value.Value
     pub elems: Vec<bbp.vm.value.Value>
     pub props: Vec<Prop>
-    pub prop_idx: Map<str, u64>
-    pub priv_props: Vec<Prop>
+    pub proto: Option<u32>
+    pub func_id: u32
+    pub captures_start: u32
+    pub captures_len: u32
+    pub prop_idx_id: u32
+    pub priv_props_id: u32
+    pub kind: ObjKind
+    pub flags: u8
+}
+
+@inline(always)
+pub fn Obj.is_cell_init(o: Obj) -> bool { (o.flags & OBJ_FLAG_CELL_INIT) != 0 }
+
+@inline(always)
+pub fn Obj.set_cell_init(mut o: Obj, v: bool) {
+    if v { o.flags |= OBJ_FLAG_CELL_INIT } else { o.flags &= (OBJ_FLAG_CELL_INIT ^ 0xFFu8) }
+}
+
+@inline(always)
+pub fn Obj.is_cell_immutable(o: Obj) -> bool { (o.flags & OBJ_FLAG_CELL_IMMUTABLE) != 0 }
+
+@inline(always)
+pub fn Obj.set_cell_immutable(mut o: Obj, v: bool) {
+    if v { o.flags |= OBJ_FLAG_CELL_IMMUTABLE } else { o.flags &= (OBJ_FLAG_CELL_IMMUTABLE ^ 0xFFu8) }
+}
+
+@inline(always)
+pub fn Obj.is_extensible(o: Obj) -> bool { (o.flags & OBJ_FLAG_EXTENSIBLE) != 0 }
+
+@inline(always)
+pub fn Obj.set_extensible(mut o: Obj, v: bool) {
+    if v { o.flags |= OBJ_FLAG_EXTENSIBLE } else { o.flags &= (OBJ_FLAG_EXTENSIBLE ^ 0xFFu8) }
+}
+
+@inline(always)
+pub fn Obj.is_frozen(o: Obj) -> bool { (o.flags & OBJ_FLAG_FROZEN) != 0 }
+
+@inline(always)
+pub fn Obj.set_frozen(mut o: Obj, v: bool) {
+    if v { o.flags |= OBJ_FLAG_FROZEN } else { o.flags &= (OBJ_FLAG_FROZEN ^ 0xFFu8) }
+}
+
+@inline(always)
+pub fn Obj.is_sealed(o: Obj) -> bool { (o.flags & OBJ_FLAG_SEALED) != 0 }
+
+@inline(always)
+pub fn Obj.set_sealed(mut o: Obj, v: bool) {
+    if v { o.flags |= OBJ_FLAG_SEALED } else { o.flags &= (OBJ_FLAG_SEALED ^ 0xFFu8) }
 }
 
 pub struct RegExpState {
@@ -249,7 +291,7 @@ pub struct EvalResult {
     pub steps: i64
 }
 
-const NONE_OID: u32 = 0xffffffff
+pub const NONE_OID: u32 = 0xffffffff
 const OWN_MASK_VALID: u64 = 0x80000000
 
 @overflow(wrap)
@@ -464,7 +506,7 @@ pub fn shape_trans_slot(from_shape: u32, proto_oid: u32, key_hash: u32, len: u64
 }
 
 pub fn lookup_or_create_shape_trans(mut h: VmHeap, from_shape: u32, proto_oid: u32, key: str) -> u32 {
-    let max_cap: u64 = if h.gc_min_objs <= 131072 { 2048 } else { 8192 }
+    let max_cap: u64 = if h.gc_worker_mode { 2048 } else { 8192 }
     let max_entries: u64 = max_cap >> 1
     if h.shape_trans.is_empty() {
         h.shape_trans.reserve(max_cap)
@@ -900,6 +942,23 @@ pub struct VmHeap {
     pub shape_trans_count: u64 = 0
     pub prop_vec_pool: Vec<Vec<Prop>> = []
     pub elem_vec_pool: Vec<Vec<bbp.vm.value.Value>> = []
+    pub map_vec_pool: Vec<Vec<(bbp.vm.value.Value, bbp.vm.value.Value)>> = []
+    pub prop_indices: Vec<Map<str, u64>> = []
+    pub priv_prop_tables: Vec<Vec<Prop>> = []
+    pub obj_marked_bits: Vec<u64> = []
+    pub str_marked_bits: Vec<u64> = []
+    pub obj_rank: Vec<u32> = []
+    pub str_rank: Vec<u32> = []
+    pub obj_work: Vec<u32> = []
+    pub const_ref_indices: Vec<u32> = []
+    pub const_indexed_prefix: u64 = 0
+    pub alloc_bytes_since_gc: u64 = 0
+    pub gc_byte_threshold: u64 = 67108864
+    pub gc_worker_mode: bool = false
+    pub gc_profile_enabled: bool = false
+    pub gc_profile: bbp.vm.reclaim.GcProfileStats = bbp.vm.reclaim.GcProfileStats.empty()
+    pub global_prop_version: u64 = 1
+    pub code_compact_gen: u64 = 0
     pub cljs_intrin: CljsIntrinsics = CljsIntrinsics.empty()
     pub has_memory_limit: bool = false
     pub memory_limit: u64 = 0
@@ -935,22 +994,18 @@ priv fn new_obj_rec(kind: ObjKind, proto: Option<u32>) -> Obj {
         0
     }
     Obj {
-        kind
+        iter_idx: mask
+        cell_val: bbp.vm.value.js_undefined()
+        elems: []
+        props: []
         proto
         func_id: 0
         captures_start: 0
         captures_len: 0
-        cell_val: bbp.vm.value.js_undefined()
-        cell_init: false
-        cell_immutable: false
-        extensible: true
-        frozen: false
-        sealed: false
-        iter_idx: mask
-        elems: []
-        props: []
-        prop_idx: Map.new()
-        priv_props: []
+        prop_idx_id: NONE_OID
+        priv_props_id: NONE_OID
+        kind
+        flags: OBJ_FLAG_EXTENSIBLE
     }
 }
 
@@ -965,14 +1020,50 @@ priv fn Obj.recompute_own_mask(mut o: Obj) {
     o.iter_idx = m
 }
 
-pub fn Obj.rebuild_prop_idx(mut o: Obj) {
-    o.prop_idx.clear()
-    if o.props.len() >= 16 {
-        for i in 0..o.props.len() {
-            if o.props[i].sym < 0 {
-                o.prop_idx.insert(o.props[i].key.clone(), i)
+@inline(always)
+@overflow(wrap)
+pub fn VmHeap.note_prop_write(mut h: VmHeap, oid: u64) {
+    if oid == h.global_id.to_u64() {
+        h.global_prop_version += 1
+    }
+}
+
+pub fn VmHeap.alloc_map_entries(mut h: VmHeap) -> u32 {
+    let entries: Vec<(bbp.vm.value.Value, bbp.vm.value.Value)> = if !h.map_vec_pool.is_empty() {
+        h.map_vec_pool.pop() catch { std.NotFound { .. } => [] }
+    } else {
+        []
+    }
+    let mid = h.map_entries.len().to_u32()
+    h.map_entries.push(move entries)
+    mid
+}
+
+pub fn VmHeap.rebuild_prop_idx(mut h: VmHeap, oid: u64) {
+    let pid = h.objs[oid].prop_idx_id
+    if h.objs[oid].props.len() >= 16 {
+        let p_u: u64 = if pid != NONE_OID && pid.to_u64() < h.prop_indices.len() {
+            let idx = pid.to_u64()
+            h.prop_indices[idx].clear()
+            idx
+        } else {
+            let idx = h.prop_indices.len()
+            h.prop_indices.push(Map.new())
+            h.objs[oid].prop_idx_id = idx.to_u32()
+            idx
+        }
+        let n = h.objs[oid].props.len()
+        for i in 0..n {
+            if h.objs[oid].props[i].sym < 0 {
+                h.prop_indices[p_u].insert(h.objs[oid].props[i].key.clone(), i)
             }
         }
+    } else if pid != NONE_OID {
+        let p_u = pid.to_u64()
+        if p_u < h.prop_indices.len() {
+            h.prop_indices[p_u].clear()
+        }
+        h.objs[oid].prop_idx_id = NONE_OID
     }
 }
 
@@ -992,6 +1083,7 @@ pub fn VmHeap.obj_push_prop(mut h: VmHeap, oid: u64, move p: Prop) {
     if h.cljs_intrin.enabled && is_watched_cljs_proto(h.cljs_intrin, h, oid) {
         h.cljs_intrin.enabled = false
     }
+    h.note_prop_write(oid)
     let idx = h.objs[oid].props.len()
     let low = h.objs[oid].iter_idx & 0xFFFFFFFF
     if (low & OWN_MASK_VALID) != 0 {
@@ -999,16 +1091,17 @@ pub fn VmHeap.obj_push_prop(mut h: VmHeap, oid: u64, move p: Prop) {
     } else {
         h.objs[oid].iter_idx = low
     }
-    let k_opt: Option<str> = if p.sym < 0 && !h.objs[oid].prop_idx.is_empty() {
+    let pid = h.objs[oid].prop_idx_id
+    let k_opt: Option<str> = if p.sym < 0 && pid != NONE_OID {
         .Some(p.key.clone())
     } else {
         .None
     }
     h.objs[oid].props.push(move p)
     if k_opt is .Some(k) {
-        h.objs[oid].prop_idx.insert(move k, idx)
-    } else if h.objs[oid].prop_idx.is_empty() && h.objs[oid].props.len() >= 16 {
-        h.objs[oid].rebuild_prop_idx()
+        h.prop_indices[pid.to_u64()].insert(move k, idx)
+    } else if pid == NONE_OID && h.objs[oid].props.len() >= 16 {
+        h.rebuild_prop_idx(oid)
     }
 }
 
@@ -1016,6 +1109,7 @@ pub fn VmHeap.obj_push_prop_prehashed(mut h: VmHeap, oid: u64, move key: str, kb
     if h.cljs_intrin.enabled && is_watched_cljs_proto(h.cljs_intrin, h, oid) {
         h.cljs_intrin.enabled = false
     }
+    h.note_prop_write(oid)
     let idx = h.objs[oid].props.len()
     let low = h.objs[oid].iter_idx & 0xFFFFFFFF
     if (low & OWN_MASK_VALID) != 0 {
@@ -1023,16 +1117,17 @@ pub fn VmHeap.obj_push_prop_prehashed(mut h: VmHeap, oid: u64, move key: str, kb
     } else {
         h.objs[oid].iter_idx = low
     }
-    let k_opt: Option<str> = if !h.objs[oid].prop_idx.is_empty() {
+    let pid = h.objs[oid].prop_idx_id
+    let k_opt: Option<str> = if pid != NONE_OID {
         .Some(key.clone())
     } else {
         .None
     }
     h.objs[oid].props.push(make_prop(move key, -1, val, PropAttrs { writable: true, enumerable: true, configurable: true }))
     if k_opt is .Some(k) {
-        h.objs[oid].prop_idx.insert(move k, idx)
-    } else if h.objs[oid].prop_idx.is_empty() && h.objs[oid].props.len() >= 16 {
-        h.objs[oid].rebuild_prop_idx()
+        h.prop_indices[pid.to_u64()].insert(move k, idx)
+    } else if pid == NONE_OID && h.objs[oid].props.len() >= 16 {
+        h.rebuild_prop_idx(oid)
     }
 }
 
@@ -1040,67 +1135,78 @@ priv fn VmHeap.obj_push_prop_prehashed_shaped(mut h: VmHeap, oid: u64, move key:
     if h.cljs_intrin.enabled && is_watched_cljs_proto(h.cljs_intrin, h, oid) {
         h.cljs_intrin.enabled = false
     }
+    h.note_prop_write(oid)
     let low = (h.objs[oid].iter_idx & 0xFFFFFFFF) | kbit.to_u64()
     h.objs[oid].iter_idx = (to_shape.to_u64() << 32) | low
     h.objs[oid].props.push(make_prop(move key, -1, val, PropAttrs { writable: true, enumerable: true, configurable: true }))
 }
 
 pub fn VmHeap.alloc_plain_with_props(mut h: VmHeap, proto: Option<u32>, cap: u64) -> u64 {
-    let props: Vec<Prop> = if !h.prop_vec_pool.is_empty() {
+    let oid = h.objs.len()
+    if h.has_memory_limit && (h.memory_limit < 4194304 || (oid & 63) == 0) {
+        let est = h.objs.len() * 64 + h.units.len() * 2 + h.gc_buf_bytes
+        if est > h.memory_limit {
+            h.fault = .MemoryLimit
+        }
+    }
+    let props: Vec<Prop> = if cap == 0 {
+        []
+    } else if !h.prop_vec_pool.is_empty() {
         let pv = h.prop_vec_pool.pop() catch { std.NotFound { .. } => Vec.with_capacity(cap) }
         if pv.cap() < cap { pv.reserve(cap - pv.cap()) }
         move pv
     } else {
         Vec.with_capacity(cap)
     }
-    let oid = h.objs.len()
+    h.alloc_bytes_since_gc += std.mem.size_of<Obj>() + cap * std.mem.size_of<Prop>()
     h.objs.push(Obj {
-        kind: .Plain
+        iter_idx: OWN_MASK_VALID
+        cell_val: bbp.vm.value.js_undefined()
+        elems: []
+        props: move props
         proto
         func_id: 0
         captures_start: 0
         captures_len: 0
-        cell_val: bbp.vm.value.js_undefined()
-        cell_init: false
-        cell_immutable: false
-        extensible: true
-        frozen: false
-        sealed: false
-        iter_idx: OWN_MASK_VALID
-        elems: []
-        props: move props
-        prop_idx: Map.new()
-        priv_props: []
+        prop_idx_id: NONE_OID
+        priv_props_id: NONE_OID
+        kind: .Plain
+        flags: OBJ_FLAG_EXTENSIBLE
     })
     oid
 }
 
 pub fn VmHeap.alloc_array_with_elems(mut h: VmHeap, cap: u64) -> u64 {
-    let elems: Vec<bbp.vm.value.Value> = if !h.elem_vec_pool.is_empty() {
+    let oid = h.objs.len()
+    if h.has_memory_limit && (h.memory_limit < 4194304 || (oid & 63) == 0) {
+        let est = h.objs.len() * 64 + h.units.len() * 2 + h.gc_buf_bytes
+        if est > h.memory_limit {
+            h.fault = .MemoryLimit
+        }
+    }
+    let elems: Vec<bbp.vm.value.Value> = if cap == 0 {
+        []
+    } else if !h.elem_vec_pool.is_empty() {
         let ev = h.elem_vec_pool.pop() catch { std.NotFound { .. } => Vec.with_capacity(cap) }
         if ev.cap() < cap { ev.reserve(cap - ev.cap()) }
         move ev
     } else {
         Vec.with_capacity(cap)
     }
-    let oid = h.objs.len()
+    h.alloc_bytes_since_gc += std.mem.size_of<Obj>() + cap * 8
     h.objs.push(Obj {
-        kind: .Array
+        iter_idx: OWN_MASK_VALID
+        cell_val: bbp.vm.value.js_undefined()
+        elems: move elems
+        props: []
         proto: .Some(h.arr_proto)
         func_id: 0
         captures_start: 0
         captures_len: 0
-        cell_val: bbp.vm.value.js_undefined()
-        cell_init: false
-        cell_immutable: false
-        extensible: true
-        frozen: false
-        sealed: false
-        iter_idx: OWN_MASK_VALID
-        elems: move elems
-        props: []
-        prop_idx: Map.new()
-        priv_props: []
+        prop_idx_id: NONE_OID
+        priv_props_id: NONE_OID
+        kind: .Array
+        flags: OBJ_FLAG_EXTENSIBLE
     })
     oid
 }
@@ -1113,6 +1219,7 @@ pub fn VmHeap.alloc_obj(mut h: VmHeap, kind: ObjKind, proto: Option<u32>) -> u32
             h.fault = .MemoryLimit
         }
     }
+    h.alloc_bytes_since_gc += std.mem.size_of<Obj>()
     h.objs.push(new_obj_rec(kind, proto))
     id
 }
@@ -1163,6 +1270,7 @@ pub fn VmHeap.intern_u16(mut h: VmHeap, src: [u16]) -> bbp.vm.value.Value {
     let start = h.units.len()
     h.units.reserve(src.len())
     for u in src { h.units.push(u) }
+    h.alloc_bytes_since_gc += 16 + src.len() * 2
     let sid = h.strings.len().to_i64()
     h.strings.push(StrEntry { start, len: src.len() })
     bbp.vm.value.string_value(sid)
@@ -1180,6 +1288,7 @@ pub fn VmHeap.intern_u16_range(mut h: VmHeap, start: u64, len: u64) -> bbp.vm.va
         let u = h.units[start]
         if u < 128 { return h.intern_ascii_unit(u) }
     }
+    h.alloc_bytes_since_gc += 16
     let sid = h.strings.len().to_i64()
     h.strings.push(StrEntry { start, len })
     bbp.vm.value.string_value(sid)
@@ -2016,8 +2125,9 @@ pub fn VmHeap.proto_of_val(h: VmHeap, obj: bbp.vm.value.Value) -> Option<u32> {
 @overflow(wrap)
 pub fn VmHeap.get_prop_own_idx(h: VmHeap, oid: u64, key: str) -> Option<u64> {
     if h.objs[oid].props.is_empty() { return .None }
-    if !h.objs[oid].prop_idx.is_empty() {
-        return h.objs[oid].prop_idx.lookup(key)
+    let pid = h.objs[oid].prop_idx_id
+    if pid != NONE_OID {
+        return h.prop_indices[pid.to_u64()].lookup(key)
     }
     let ps = h.objs[oid].props.view_of()
     let klen = key.len()
@@ -2042,8 +2152,9 @@ pub fn VmHeap.get_prop_own_idx(h: VmHeap, oid: u64, key: str) -> Option<u64> {
 priv fn no_own_prop(h: VmHeap, oid: u64, key: str) -> bool {
     let ps = h.objs[oid].props.view_of()
     if ps.is_empty() { return true }
-    if !h.objs[oid].prop_idx.is_empty() {
-        return h.objs[oid].prop_idx.lookup(key).is_none()
+    let pid = h.objs[oid].prop_idx_id
+    if pid != NONE_OID {
+        return h.prop_indices[pid.to_u64()].lookup(key).is_none()
     }
     let klen = key.len()
     if klen == 0 {
@@ -2067,7 +2178,7 @@ priv fn VmHeap.get_prop_own_idx_str_val(h: VmHeap, oid: u64, key_val: bbp.vm.val
     if !bbp.vm.value.is_string(key_val) { return .None }
     let ps = h.objs[oid].props.view_of()
     if ps.is_empty() { return .Some(.None) }
-    if !h.objs[oid].prop_idx.is_empty() { return .None }
+    if h.objs[oid].prop_idx_id != NONE_OID { return .None }
     let sid = bbp.vm.value.sid(key_val).to_u64()
     if sid >= h.strings.len() { return .None }
     let e = h.strings[sid]
@@ -2122,12 +2233,13 @@ priv fn find_prop_chain_str_val_prehashed(
         }
         let ps = h.objs[oid].props.view_of()
         if !ps.is_empty() {
-            if !h.objs[oid].prop_idx.is_empty() {
+            let pid = h.objs[oid].prop_idx_id
+            if pid != NONE_OID {
                 if klen <= 128 {
                     let buf: [u8; 128] = [0u8; 128]
                     for j in 0..klen { buf[j] = h.units[start + j].to_u8() }
                     if (try std.text.from_utf8_slice(buf[0..klen])) is .Ok(ks) {
-                        if h.objs[oid].prop_idx.lookup(ks) is .Some(pi) {
+                        if h.prop_indices[pid.to_u64()].lookup(ks) is .Some(pi) {
                             return .Some(.Some((oid, pi)))
                         }
                         cur = h.objs[oid].proto
@@ -2351,7 +2463,7 @@ pub fn VmHeap.get_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit
         let oid0 = bbp.vm.value.id(obj).to_u64()
         if oid0 < h.objs.len() {
             let ok0 = h.objs[oid0].kind
-            if ok0 is .Closure && (h.objs[oid0].cell_init || h.objs[oid0].cell_immutable) {
+            if ok0 is .Closure && (h.objs[oid0].is_cell_init() || h.objs[oid0].is_cell_immutable()) {
                 maybe_materialize_closure_key(mut h, code, oid0, key_val)
             }
             if !(ok0 is .Array || ok0 is .Arguments || ok0 is .JsTypedArray || ok0 is .JsRegExp || ok0 is .JsMap || ok0 is .JsSet || ok0 is .JsProxy || ok0 is .BoxedPrim) {
@@ -2459,9 +2571,9 @@ pub fn VmHeap.get_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit
     if bbp.vm.value.is_object(obj) {
         let oid = bbp.vm.value.id(obj).to_u64()
         if oid < h.objs.len() && (h.objs[oid].kind is .Closure) {
-            if h.objs[oid].cell_init && key == "prototype" {
+            if h.objs[oid].is_cell_init() && key == "prototype" {
                 h.ensure_closure_prototype(oid)
-            } else if h.objs[oid].cell_immutable && key == "name" {
+            } else if h.objs[oid].is_cell_immutable() && key == "name" {
                 h.ensure_closure_name(code, oid)
             }
         }
@@ -2512,7 +2624,7 @@ pub fn VmHeap.has_prop(h: VmHeap, obj: bbp.vm.value.Value, key: str) -> bool {
                 if key == "lastIndex" { return true }
             }
             if h.objs[oid].kind is .Closure {
-                if (h.objs[oid].cell_init && key == "prototype") || (h.objs[oid].cell_immutable && key == "name") {
+                if (h.objs[oid].is_cell_init() && key == "prototype") || (h.objs[oid].is_cell_immutable() && key == "name") {
                     return true
                 }
             }
@@ -2557,9 +2669,9 @@ pub fn VmHeap.has_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit
             let oid0 = bbp.vm.value.id(obj).to_u64()
             if oid0 < h.objs.len() {
                 let ok0 = h.objs[oid0].kind
-                if ok0 is .Closure && (h.objs[oid0].cell_init || h.objs[oid0].cell_immutable) {
-                    if (h.objs[oid0].cell_init && is_str_eq_ascii(h, key_val, "prototype"))
-                        || (h.objs[oid0].cell_immutable && is_str_eq_ascii(h, key_val, "name")) {
+                if ok0 is .Closure && (h.objs[oid0].is_cell_init() || h.objs[oid0].is_cell_immutable()) {
+                    if (h.objs[oid0].is_cell_init() && is_str_eq_ascii(h, key_val, "prototype"))
+                        || (h.objs[oid0].is_cell_immutable() && is_str_eq_ascii(h, key_val, "name")) {
                         return true
                     }
                 }
@@ -2637,20 +2749,21 @@ pub fn VmHeap.set_prop_own_flags(mut h: VmHeap, oid: u64, key: str, val: bbp.vm.
     }
     if h.objs[oid].kind is .Closure {
         if key == "prototype" {
-            h.objs[oid].cell_init = false
+            h.objs[oid].set_cell_init(false)
             h.invalidate_prop_ics()
         } else if key == "name" {
-            h.objs[oid].cell_immutable = false
+            h.objs[oid].set_cell_immutable(false)
         }
     }
     if h.cljs_intrin.enabled && is_watched_cljs_proto(h.cljs_intrin, h, oid) {
         h.cljs_intrin.enabled = false
     }
     if h.get_prop_own_idx(oid, key) is .Some(pi) {
-        if !h.objs[oid].frozen && h.objs[oid].props[pi].writable {
+        if !h.objs[oid].is_frozen() && h.objs[oid].props[pi].writable {
             h.objs[oid].props[pi].value = val
+            h.note_prop_write(oid)
         }
-    } else if h.objs[oid].extensible && !h.objs[oid].frozen {
+    } else if h.objs[oid].is_extensible() && !h.objs[oid].is_frozen() {
         h.obj_push_prop(oid, make_prop(key.clone(), -1, val, PropAttrs { writable: true, enumerable, configurable: true }))
     }
 }
@@ -2662,10 +2775,11 @@ pub fn VmHeap.set_prop_own(mut h: VmHeap, oid: u64, key: str, val: bbp.vm.value.
 pub fn VmHeap.set_prop_sym(mut h: VmHeap, oid: u64, sym_id: i64, val: bbp.vm.value.Value, enumerable: bool) {
     if oid >= h.objs.len() { return }
     if h.get_prop_own_sym_idx(oid, sym_id) is .Some(pi) {
-        if !h.objs[oid].frozen && h.objs[oid].props[pi].writable {
+        if !h.objs[oid].is_frozen() && h.objs[oid].props[pi].writable {
             h.objs[oid].props[pi].value = val
+            h.note_prop_write(oid)
         }
-    } else if h.objs[oid].extensible && !h.objs[oid].frozen {
+    } else if h.objs[oid].is_extensible() && !h.objs[oid].is_frozen() {
         h.obj_push_prop(oid, make_prop("", sym_id, val, PropAttrs { writable: true, enumerable, configurable: true }))
     }
 }
@@ -2683,7 +2797,6 @@ pub fn VmHeap.invalidate_prop_ics(mut h: VmHeap) {
     } else {
         h.prop_ic_epoch = next
     }
-    h.typeof_strs.clear()
     h.ascii_strs.clear()
     if h.const_keys.is_empty() {
         h.const_key_bits.clear()
@@ -2697,6 +2810,7 @@ pub fn VmHeap.define_accessor_prop_flags(mut h: VmHeap, oid: u64, key: str, sym_
     if h.cljs_intrin.enabled && is_watched_cljs_proto(h.cljs_intrin, h, oid) {
         h.cljs_intrin.enabled = false
     }
+    h.note_prop_write(oid)
     h.objs[oid].iter_idx = h.objs[oid].iter_idx & 0xFFFFFFFF
     let idx_opt = if sym_id >= 0 { h.get_prop_own_sym_idx(oid, sym_id) } else { h.get_prop_own_idx(oid, key) }
     if idx_opt is .Some(pi) {
@@ -2773,16 +2887,17 @@ pub fn VmHeap.set_prop_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit
         let ok0 = h.objs[oid].kind
         if ok0 is .Closure {
             if is_str_eq_ascii(h, key_val, "prototype") {
-                h.objs[oid].cell_init = false
+                h.objs[oid].set_cell_init(false)
                 h.invalidate_prop_ics()
             } else if is_str_eq_ascii(h, key_val, "name") {
-                h.objs[oid].cell_immutable = false
+                h.objs[oid].set_cell_immutable(false)
             }
         }
         if !(ok0 is .Array || ok0 is .Arguments || ok0 is .JsTypedArray || ok0 is .JsRegExp) {
             if h.get_prop_own_idx_str_val(oid, key_val) is .Some(.Some(pi)) {
-                if !h.objs[oid].frozen && h.objs[oid].props[pi].writable && bbp.vm.value.is_hole(h.objs[oid].props[pi].setter) {
+                if !h.objs[oid].is_frozen() && h.objs[oid].props[pi].writable && bbp.vm.value.is_hole(h.objs[oid].props[pi].setter) {
                     h.objs[oid].props[pi].value = val
+                    h.note_prop_write(oid)
                     return
                 }
             }
@@ -2849,12 +2964,12 @@ pub fn VmHeap.delete_prop(mut h: VmHeap, obj: bbp.vm.value.Value, key: str) -> b
     if h.objs[oid].kind is .Closure {
         if key == "prototype" {
             h.ensure_closure_prototype(oid)
-        } else if key == "name" && h.objs[oid].cell_immutable {
-            h.objs[oid].cell_immutable = false
+        } else if key == "name" && h.objs[oid].is_cell_immutable() {
+            h.objs[oid].set_cell_immutable(false)
         }
     }
     if h.get_prop_own_idx(oid, key) is .Some(pi) {
-        if !h.objs[oid].props[pi].configurable || h.objs[oid].frozen || h.objs[oid].sealed {
+        if !h.objs[oid].props[pi].configurable || h.objs[oid].is_frozen() || h.objs[oid].is_sealed() {
             return false
         }
         let last = h.objs[oid].props.len() - 1
@@ -2875,10 +2990,11 @@ pub fn VmHeap.delete_prop(mut h: VmHeap, obj: bbp.vm.value.Value, key: str) -> b
         let _ = h.objs[oid].props.pop() catch {
             std.NotFound { .. } => make_prop("", -1, bbp.vm.value.js_undefined(), PropAttrs { writable: true, enumerable: true, configurable: true })
         }
-        if !h.objs[oid].prop_idx.is_empty() {
-            h.objs[oid].rebuild_prop_idx()
+        if h.objs[oid].prop_idx_id != NONE_OID {
+            h.rebuild_prop_idx(oid)
         }
         h.objs[oid].recompute_own_mask()
+        h.note_prop_write(oid)
         h.invalidate_prop_ics()
     }
     true
@@ -2889,7 +3005,7 @@ pub fn VmHeap.delete_prop_sym(mut h: VmHeap, obj: bbp.vm.value.Value, sym_id: i6
     let oid = bbp.vm.value.id(obj).to_u64()
     if oid >= h.objs.len() { return true }
     if h.get_prop_own_sym_idx(oid, sym_id) is .Some(pi) {
-        if !h.objs[oid].props[pi].configurable || h.objs[oid].frozen || h.objs[oid].sealed {
+        if !h.objs[oid].props[pi].configurable || h.objs[oid].is_frozen() || h.objs[oid].is_sealed() {
             return false
         }
         let last = h.objs[oid].props.len() - 1
@@ -2910,10 +3026,11 @@ pub fn VmHeap.delete_prop_sym(mut h: VmHeap, obj: bbp.vm.value.Value, sym_id: i6
         let _ = h.objs[oid].props.pop() catch {
             std.NotFound { .. } => make_prop("", -1, bbp.vm.value.js_undefined(), PropAttrs { writable: true, enumerable: true, configurable: true })
         }
-        if !h.objs[oid].prop_idx.is_empty() {
-            h.objs[oid].rebuild_prop_idx()
+        if h.objs[oid].prop_idx_id != NONE_OID {
+            h.rebuild_prop_idx(oid)
         }
         h.objs[oid].recompute_own_mask()
+        h.note_prop_write(oid)
         h.invalidate_prop_ics()
     }
     true
@@ -3238,25 +3355,25 @@ priv fn init_heap(code: bbp.vm.code.Code) -> VmHeap {
 }
 
 pub fn VmHeap.ensure_closure_prototype(mut h: VmHeap, oid: u64) {
-    if oid >= h.objs.len() || !(h.objs[oid].kind is .Closure) || !h.objs[oid].cell_init {
+    if oid >= h.objs.len() || !(h.objs[oid].kind is .Closure) || !h.objs[oid].is_cell_init() {
         return
     }
-    h.objs[oid].cell_init = false
+    h.objs[oid].set_cell_init(false)
     if h.get_prop_own_idx(oid, "prototype").is_some() { return }
     let proto_id = h.alloc_obj(.Plain, .Some(h.obj_proto))
     let proto_val = bbp.vm.value.object(proto_id.to_i64())
     let fn_val = bbp.vm.value.object(oid.to_i64())
-    let is_frz = h.objs[oid].frozen
-    let is_sld = h.objs[oid].sealed
+    let is_frz = h.objs[oid].is_frozen()
+    let is_sld = h.objs[oid].is_sealed()
     h.obj_push_prop(oid, make_prop("prototype", -1, proto_val, PropAttrs { writable: !is_frz, enumerable: false, configurable: !is_sld && !is_frz }))
     h.obj_push_prop(proto_id.to_u64(), make_prop("constructor", -1, fn_val, PropAttrs { writable: true, enumerable: false, configurable: true }))
 }
 
 pub fn VmHeap.ensure_closure_name(mut h: VmHeap, code: bbp.vm.code.Code, oid: u64) {
-    if oid >= h.objs.len() || !(h.objs[oid].kind is .Closure) || !h.objs[oid].cell_immutable {
+    if oid >= h.objs.len() || !(h.objs[oid].kind is .Closure) || !h.objs[oid].is_cell_immutable() {
         return
     }
-    h.objs[oid].cell_immutable = false
+    h.objs[oid].set_cell_immutable(false)
     if h.get_prop_own_idx(oid, "name").is_some() { return }
     let fid = h.objs[oid].func_id.to_u64()
     if fid < code.functions.len() {
@@ -3265,8 +3382,8 @@ pub fn VmHeap.ensure_closure_name(mut h: VmHeap, code: bbp.vm.code.Code, oid: u6
         let nl = nf.name_len.to_u64()
         if nl > 0 && ns + nl <= code.units.len() {
             let nv = h.intern_u16(code.units[ns..(ns + nl)])
-            let is_frz = h.objs[oid].frozen
-            let is_sld = h.objs[oid].sealed
+            let is_frz = h.objs[oid].is_frozen()
+            let is_sld = h.objs[oid].is_sealed()
             h.obj_push_prop(oid, make_prop("name", -1, nv, PropAttrs { writable: !is_frz, enumerable: false, configurable: !is_sld && !is_frz }))
         }
     }
@@ -3274,8 +3391,8 @@ pub fn VmHeap.ensure_closure_name(mut h: VmHeap, code: bbp.vm.code.Code, oid: u6
 
 pub fn VmHeap.ensure_closure_props(mut h: VmHeap, code: bbp.vm.code.Code, oid: u64) {
     if oid >= h.objs.len() || !(h.objs[oid].kind is .Closure) { return }
-    if h.objs[oid].cell_init { h.ensure_closure_prototype(oid) }
-    if h.objs[oid].cell_immutable { h.ensure_closure_name(code, oid) }
+    if h.objs[oid].is_cell_init() { h.ensure_closure_prototype(oid) }
+    if h.objs[oid].is_cell_immutable() { h.ensure_closure_name(code, oid) }
 }
 
 priv fn is_str_eq_ascii(h: VmHeap, v: bbp.vm.value.Value, target: str) -> bool {
@@ -3294,9 +3411,9 @@ priv fn is_str_eq_ascii(h: VmHeap, v: bbp.vm.value.Value, target: str) -> bool {
 
 priv fn maybe_materialize_closure_key(mut h: VmHeap, code: bbp.vm.code.Code, oid: u64, key_val: bbp.vm.value.Value) {
     if oid >= h.objs.len() || !(h.objs[oid].kind is .Closure) { return }
-    if h.objs[oid].cell_init && is_str_eq_ascii(h, key_val, "prototype") {
+    if h.objs[oid].is_cell_init() && is_str_eq_ascii(h, key_val, "prototype") {
         h.ensure_closure_prototype(oid)
-    } else if h.objs[oid].cell_immutable && is_str_eq_ascii(h, key_val, "name") {
+    } else if h.objs[oid].is_cell_immutable() && is_str_eq_ascii(h, key_val, "name") {
         h.ensure_closure_name(code, oid)
     }
 }
@@ -3305,17 +3422,18 @@ priv fn make_closure(mut h: VmHeap, code: bbp.vm.code.Code, fid: u64, caps: [bbp
     let oid = h.alloc_obj(.Closure, .Some(h.fn_proto))
     let cap_start = h.captures.len()
     for cv in caps { h.captures.push(cv) }
+    h.alloc_bytes_since_gc += caps.len() * 8
     let oidx = oid.to_u64()
     h.objs[oidx].func_id = fid.to_u32()
-    h.objs[oidx].captures_start = cap_start
-    h.objs[oidx].captures_len = caps.len()
-    h.objs[oidx].cell_init = true
+    h.objs[oidx].captures_start = cap_start.to_u32()
+    h.objs[oidx].captures_len = caps.len().to_u32()
+    h.objs[oidx].set_cell_init(true)
     if fid < code.functions.len() {
         let nf = code.functions[fid]
         let ns = nf.name_start.to_u64()
         let nl = nf.name_len.to_u64()
         if nl > 0 && ns + nl <= code.units.len() {
-            h.objs[oidx].cell_immutable = true
+            h.objs[oidx].set_cell_immutable(true)
         }
     }
     bbp.vm.value.object(oid.to_i64())
@@ -3801,7 +3919,7 @@ priv fn push_call_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64,
         if constructing && bbp.vm.value.is_object(rv) && bbp.vm.value.is_object(new_target)
             && bbp.vm.value.id(new_target) != bbp.vm.value.id(callee) {
             let ntoid = bbp.vm.value.id(new_target).to_u64()
-            if h.objs[ntoid].kind is .Closure && h.objs[ntoid].cell_init {
+            if h.objs[ntoid].kind is .Closure && h.objs[ntoid].is_cell_init() {
                 h.ensure_closure_prototype(ntoid)
             }
             let tp = h.get_prop(new_target, "prototype")
@@ -3836,7 +3954,7 @@ priv fn push_call_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64,
             return false
         }
         let idx = h.objs[iid].iter_idx
-        let is_obj_src = h.objs[iid].cell_init
+        let is_obj_src = h.objs[iid].is_cell_init()
         let res_val = bbp.vm.value.js_undefined()
         let done = true
         if is_obj_src {
@@ -3886,7 +4004,7 @@ priv fn push_call_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64,
     if constructing {
         if f.kind > 2 {
             let cid_cell = h.alloc_obj(.Cell, .None)
-            h.objs[cid_cell.to_u64()].cell_init = false
+            h.objs[cid_cell.to_u64()].set_cell_init(false)
             h.objs[cid_cell.to_u64()].cell_val = bbp.vm.value.js_undefined()
             eff_recv = bbp.vm.value.object(cid_cell.to_i64())
             new_obj = eff_recv
@@ -3894,7 +4012,7 @@ priv fn push_call_nt(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64,
             let proto_src = if bbp.vm.value.is_object(new_target) { new_target } else { callee }
             if bbp.vm.value.is_object(proto_src) {
                 let psoid = bbp.vm.value.id(proto_src).to_u64()
-                if psoid < h.objs.len() && (h.objs[psoid].kind is .Closure) && h.objs[psoid].cell_init {
+                if psoid < h.objs.len() && (h.objs[psoid].kind is .Closure) && h.objs[psoid].is_cell_init() {
                     h.ensure_closure_prototype(psoid)
                 }
             }
@@ -4083,7 +4201,7 @@ priv fn return_val(mut h: VmHeap, mut code: bbp.vm.code.Code, step_limit: i64, v
                 let err = h.make_error_obj(h.type_err_proto, "TypeError", "derived class constructor must return an object or undefined")
                 return raise_val(mut h, err, stop_depth)
             }
-            if !h.objs[cid].cell_init {
+            if !h.objs[cid].is_cell_init() {
                 let err = h.make_error_obj(h.ref_err_proto, "ReferenceError", "this is not initialized")
                 return raise_val(mut h, err, stop_depth)
             }
@@ -4293,7 +4411,7 @@ priv fn exec_cold_ins(
                 } else {
                     let c = h.alloc_obj(.Cell, .None)
                     h.objs[c.to_u64()].cell_val = h.locals[lb + i]
-                    h.objs[c.to_u64()].cell_init = true
+                    h.objs[c.to_u64()].set_cell_init(true)
                     h.locals[lb + i] = bbp.vm.value.object(c.to_i64())
                 }
             }
@@ -4390,7 +4508,7 @@ priv fn exec_cold_ins(
             let val = h.operands[h.operands.len() - 1]
             if bbp.vm.value.is_object(val) && h.objs[bbp.vm.value.id(val).to_u64()].kind is .Cell {
                 let cid = bbp.vm.value.id(val).to_u64()
-                if !h.objs[cid].cell_init {
+                if !h.objs[cid].is_cell_init() {
                     let _ = h.throw_error(h.ref_err_proto, "ReferenceError", "this is not initialized")
                     if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
                 } else {
@@ -4459,7 +4577,7 @@ priv fn exec_cold_ins(
                     h.objs[cid].iter_idx = h.objs[cid].iter_idx & 0xFFFFFFFF
                     h.invalidate_prop_ics()
                 }
-                if h.objs[cid].kind is .Closure && h.objs[cid].cell_init {
+                if h.objs[cid].kind is .Closure && h.objs[cid].is_cell_init() {
                     h.ensure_closure_prototype(cid)
                 }
                 if h.get_prop_own_idx(cid, "prototype") is .Some(pi) {
@@ -4521,12 +4639,12 @@ priv fn exec_cold_ins(
                 return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps })
             }
             let cid = bbp.vm.value.id(cell).to_u64()
-            if h.objs[cid].cell_init {
+            if h.objs[cid].is_cell_init() {
                 let _ = h.throw_error(h.ref_err_proto, "ReferenceError", "this can be initialized only once")
                 if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
             } else {
                 h.objs[cid].cell_val = val
-                h.objs[cid].cell_init = true
+                h.objs[cid].set_cell_init(true)
                 h.operands.push(val)
             }
         }
@@ -4869,7 +4987,7 @@ priv fn exec_cold_ins(
                     }
                 } else {
                     let ks = to_str_utf8(h, k)
-                    if h.objs[oid].kind is .Closure && ((h.objs[oid].cell_init && ks == "prototype") || (h.objs[oid].cell_immutable && ks == "name")) {
+                    if h.objs[oid].kind is .Closure && ((h.objs[oid].is_cell_init() && ks == "prototype") || (h.objs[oid].is_cell_immutable() && ks == "name")) {
                         h.ensure_closure_props(code, oid)
                     }
                     if (h.objs[oid].kind is .Array || h.objs[oid].kind is .Arguments)
@@ -4955,13 +5073,13 @@ priv fn exec_cold_ins(
                 h.objs[tpl_id.to_u64()].elems.push(h.operands[base + 2 * k])
                 h.objs[raw_id.to_u64()].elems.push(h.operands[base + 2 * k + 1])
             }
-            h.objs[raw_id.to_u64()].frozen = true
-            h.objs[raw_id.to_u64()].sealed = true
-            h.objs[raw_id.to_u64()].extensible = false
+            h.objs[raw_id.to_u64()].set_frozen(true)
+            h.objs[raw_id.to_u64()].set_sealed(true)
+            h.objs[raw_id.to_u64()].set_extensible(false)
             h.obj_push_prop(tpl_id.to_u64(), make_prop("raw", -1, bbp.vm.value.object(raw_id.to_i64()), PropAttrs { writable: false, enumerable: false, configurable: false }))
-            h.objs[tpl_id.to_u64()].frozen = true
-            h.objs[tpl_id.to_u64()].sealed = true
-            h.objs[tpl_id.to_u64()].extensible = false
+            h.objs[tpl_id.to_u64()].set_frozen(true)
+            h.objs[tpl_id.to_u64()].set_sealed(true)
+            h.objs[tpl_id.to_u64()].set_extensible(false)
             h.templates.push((pc, tpl_id))
             while h.operands.len() > base { let _ = pop_op(mut h) }
             h.operands.push(bbp.vm.value.object(tpl_id.to_i64()))
@@ -4978,19 +5096,22 @@ priv fn exec_cold_ins(
                 return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps })
             }
             let sid = bbp.vm.value.symbol_index(name)
-            let found: Option<u64> = if bbp.vm.value.is_object(obj) {
+            let found: Option<(u64, u64)> = if bbp.vm.value.is_object(obj) {
                 let oid = bbp.vm.value.id(obj).to_u64()
-                for pi in 0..h.objs[oid].priv_props.len() {
-                    if h.objs[oid].priv_props[pi].sym == sid { break .Some(pi) }
+                let ppid = h.objs[oid].priv_props_id
+                if ppid != NONE_OID {
+                    let pt = ppid.to_u64()
+                    for pi in 0..h.priv_prop_tables[pt].len() {
+                        if h.priv_prop_tables[pt][pi].sym == sid { break .Some((pt, pi)) }
+                    } else { .None }
                 } else { .None }
             } else { .None }
-            let .Some(pi) = found else {
+            let .Some((pt, pi)) = found else {
                 let _ = h.throw_error(h.type_err_proto, "TypeError", "invalid private member receiver or operation")
                 return handle_call_fail(mut h, stop_depth)
             }
-            let oid = bbp.vm.value.id(obj).to_u64()
-            let getter = h.objs[oid].priv_props[pi].getter
-            let setter = h.objs[oid].priv_props[pi].setter
+            let getter = h.priv_prop_tables[pt][pi].getter
+            let setter = h.priv_prop_tables[pt][pi].setter
             if !bbp.vm.value.is_hole(getter) || !bbp.vm.value.is_hole(setter) {
                 if bbp.vm.value.is_hole(getter) {
                     let _ = h.throw_error(h.type_err_proto, "TypeError", "private accessor has no getter")
@@ -5005,7 +5126,7 @@ priv fn exec_cold_ins(
                     }
                 }
             } else {
-                h.operands.push(h.objs[oid].priv_props[pi].value)
+                h.operands.push(h.priv_prop_tables[pt][pi].value)
             }
         }
         .PutPrivate => {
@@ -5016,19 +5137,22 @@ priv fn exec_cold_ins(
                 return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .InvalidState, steps: h.steps })
             }
             let sid = bbp.vm.value.symbol_index(name)
-            let found: Option<u64> = if bbp.vm.value.is_object(obj) {
+            let found: Option<(u64, u64)> = if bbp.vm.value.is_object(obj) {
                 let oid = bbp.vm.value.id(obj).to_u64()
-                for pi in 0..h.objs[oid].priv_props.len() {
-                    if h.objs[oid].priv_props[pi].sym == sid { break .Some(pi) }
+                let ppid = h.objs[oid].priv_props_id
+                if ppid != NONE_OID {
+                    let pt = ppid.to_u64()
+                    for pi in 0..h.priv_prop_tables[pt].len() {
+                        if h.priv_prop_tables[pt][pi].sym == sid { break .Some((pt, pi)) }
+                    } else { .None }
                 } else { .None }
             } else { .None }
-            let .Some(pi) = found else {
+            let .Some((pt, pi)) = found else {
                 let _ = h.throw_error(h.type_err_proto, "TypeError", "invalid private member receiver or operation")
                 return handle_call_fail(mut h, stop_depth)
             }
-            let oid = bbp.vm.value.id(obj).to_u64()
-            let getter = h.objs[oid].priv_props[pi].getter
-            let setter = h.objs[oid].priv_props[pi].setter
+            let getter = h.priv_prop_tables[pt][pi].getter
+            let setter = h.priv_prop_tables[pt][pi].setter
             if !bbp.vm.value.is_hole(getter) || !bbp.vm.value.is_hole(setter) {
                 if bbp.vm.value.is_hole(setter) {
                     let _ = h.throw_error(h.type_err_proto, "TypeError", "invalid private member receiver or operation")
@@ -5043,11 +5167,11 @@ priv fn exec_cold_ins(
                         }
                     }
                 }
-            } else if !h.objs[oid].priv_props[pi].writable {
+            } else if !h.priv_prop_tables[pt][pi].writable {
                 let _ = h.throw_error(h.type_err_proto, "TypeError", "invalid private member receiver or operation")
                 if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
             } else {
-                h.objs[oid].priv_props[pi].value = val
+                h.priv_prop_tables[pt][pi].value = val
                 h.operands.push(val)
             }
         }
@@ -5063,8 +5187,12 @@ priv fn exec_cold_ins(
             } else {
                 let sid = bbp.vm.value.symbol_index(name)
                 let oid = bbp.vm.value.id(obj).to_u64()
-                let found = for pi in 0..h.objs[oid].priv_props.len() {
-                    if h.objs[oid].priv_props[pi].sym == sid { break true }
+                let ppid = h.objs[oid].priv_props_id
+                let found = if ppid != NONE_OID {
+                    let pt = ppid.to_u64()
+                    for pi in 0..h.priv_prop_tables[pt].len() {
+                        if h.priv_prop_tables[pt][pi].sym == sid { break true }
+                    } else { false }
                 } else { false }
                 h.operands.push(bbp.vm.value.boolean(found))
             }
@@ -5084,16 +5212,25 @@ priv fn exec_cold_ins(
                 let oid = bbp.vm.value.id(obj).to_u64()
                 let is_get = op == 188
                 let is_set = op == 189
-                let found: Option<u64> = for pi in 0..h.objs[oid].priv_props.len() {
-                    if h.objs[oid].priv_props[pi].sym == sid { break .Some(pi) }
+                let ppid = h.objs[oid].priv_props_id
+                let pt: u64 = if ppid == NONE_OID {
+                    let nid = h.priv_prop_tables.len()
+                    h.priv_prop_tables.push([])
+                    h.objs[oid].priv_props_id = nid.to_u32()
+                    nid
+                } else {
+                    ppid.to_u64()
+                }
+                let found: Option<u64> = for pi in 0..h.priv_prop_tables[pt].len() {
+                    if h.priv_prop_tables[pt][pi].sym == sid { break .Some(pi) }
                 } else { .None }
                 if found is .Some(pi) {
-                    let og = h.objs[oid].priv_props[pi].getter
-                    let os = h.objs[oid].priv_props[pi].setter
+                    let og = h.priv_prop_tables[pt][pi].getter
+                    let os = h.priv_prop_tables[pt][pi].setter
                     if (is_get && bbp.vm.value.is_hole(og) && !bbp.vm.value.is_hole(os)) {
-                        h.objs[oid].priv_props[pi].getter = val
+                        h.priv_prop_tables[pt][pi].getter = val
                     } else if (is_set && bbp.vm.value.is_hole(os) && !bbp.vm.value.is_hole(og)) {
-                        h.objs[oid].priv_props[pi].setter = val
+                        h.priv_prop_tables[pt][pi].setter = val
                     } else {
                         let _ = h.throw_error(h.type_err_proto, "TypeError", "private member already initialized")
                         if handle_call_fail(mut h, stop_depth) is .Some(res) { return .Some(res) }
@@ -5102,7 +5239,7 @@ priv fn exec_cold_ins(
                     let p = make_prop("", sid, if is_get || is_set { bbp.vm.value.js_undefined() } else { val }, PropAttrs { writable: op == 186, enumerable: false, configurable: false })
                     if is_get { p.getter = val }
                     if is_set { p.setter = val }
-                    h.objs[oid].priv_props.push(move p)
+                    h.priv_prop_tables[pt].push(move p)
                 }
             }
         }
@@ -5188,7 +5325,7 @@ priv fn exec_cold_ins(
         }
         .NewCell { immutable, .. } => {
             let oid = h.alloc_obj(.Cell, .None)
-            h.objs[oid.to_u64()].cell_immutable = immutable
+            h.objs[oid.to_u64()].set_cell_immutable(immutable)
             h.operands.push(bbp.vm.value.object(oid.to_i64()))
         }
         .InitCell => {
@@ -5196,7 +5333,7 @@ priv fn exec_cold_ins(
             let cell = pop_op(mut h)
             let cid = bbp.vm.value.id(cell).to_u64()
             h.objs[cid].cell_val = val
-            h.objs[cid].cell_init = true
+            h.objs[cid].set_cell_init(true)
         }
         .ReadCell => {
             let cell = pop_op(mut h)
@@ -5212,7 +5349,7 @@ priv fn exec_cold_ins(
                 }
                 h.operands.push(v)
             } else {
-                if !h.objs[cid].cell_init {
+                if !h.objs[cid].is_cell_init() {
                     return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .ReferenceError, steps: h.steps })
                 }
                 h.operands.push(h.objs[cid].cell_val)
@@ -5230,7 +5367,7 @@ priv fn exec_cold_ins(
                 }
                 h.objs[arg_oid].elems[idx] = val
             } else {
-                if h.objs[cid].cell_immutable {
+                if h.objs[cid].is_cell_immutable() {
                     return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .ConstAssignment, steps: h.steps })
                 }
                 h.objs[cid].cell_val = val
@@ -5459,7 +5596,7 @@ priv fn exec_direct_eval(
         if ss.kind == 0 {
             captures.push(h.locals[frame.local_base + ss.index.to_u64()])
         } else if ss.kind == 1 {
-            let cstart = h.objs[bbp.vm.value.id(frame.callee).to_u64()].captures_start
+            let cstart = h.objs[bbp.vm.value.id(frame.callee).to_u64()].captures_start.to_u64()
             captures.push(h.captures[cstart + ss.index.to_u64()])
         } else if ss.kind == 2 {
             captures.push(frame.callee)
@@ -5594,7 +5731,7 @@ priv fn get_sync_iterator_record(
                 h.objs[it_id.to_u64()].elems.push(bbp.vm.value.object(pair_id.to_i64()))
             }
             h.objs[it_id.to_u64()].iter_idx = 0
-            h.objs[it_id.to_u64()].cell_init = false
+            h.objs[it_id.to_u64()].set_cell_init(false)
         } else if h.objs[src_id].kind is .JsTypedArray {
             let ta = h.typed_arrays[h.objs[src_id].func_id.to_u64()]
             for ei in 0..ta.length {
@@ -5602,7 +5739,7 @@ priv fn get_sync_iterator_record(
                 h.objs[it_id.to_u64()].elems.push(tv)
             }
             h.objs[it_id.to_u64()].iter_idx = 0
-            h.objs[it_id.to_u64()].cell_init = false
+            h.objs[it_id.to_u64()].set_cell_init(false)
         } else if h.objs[src_id].kind is .JsSet {
             let mid = h.objs[src_id].func_id.to_u64()
             let entry_count = h.map_entries[mid].len()
@@ -5611,7 +5748,7 @@ priv fn get_sync_iterator_record(
                 h.objs[it_id.to_u64()].elems.push(mk)
             }
             h.objs[it_id.to_u64()].iter_idx = 0
-            h.objs[it_id.to_u64()].cell_init = false
+            h.objs[it_id.to_u64()].set_cell_init(false)
         } else if string_prim_of(h, iterable) is .Some(sv) {
             let slen = h.str_len(sv)
             let si: u64 = 0
@@ -5633,11 +5770,11 @@ priv fn get_sync_iterator_record(
                 si += 1
             }
             h.objs[it_id.to_u64()].iter_idx = 0
-            h.objs[it_id.to_u64()].cell_init = false
+            h.objs[it_id.to_u64()].set_cell_init(false)
         } else {
             h.objs[it_id.to_u64()].func_id = bbp.vm.value.id(iterable)
             h.objs[it_id.to_u64()].iter_idx = 0
-            h.objs[it_id.to_u64()].cell_init = true
+            h.objs[it_id.to_u64()].set_cell_init(true)
         }
     } else if bbp.vm.value.is_string(iterable) {
         let slen = h.str_len(iterable)
@@ -5660,7 +5797,7 @@ priv fn get_sync_iterator_record(
             si += 1
         }
         h.objs[it_id.to_u64()].iter_idx = 0
-        h.objs[it_id.to_u64()].cell_init = false
+        h.objs[it_id.to_u64()].set_cell_init(false)
     } else {
         let _ = h.throw_error(h.type_err_proto, "TypeError", "value is not iterable")
         return handle_call_fail(mut h, stop_depth)
@@ -6647,11 +6784,8 @@ priv fn shape_ic_slot(pc: u32, key_id: u32, len: u64) -> u64 {
 
 priv fn store_shape_ic(mut h: VmHeap, pc: u64, sic: ShapeIc) {
     if h.shape_ics.is_empty() {
-        let cap = if h.gc_min_objs <= 131072 { SHAPE_IC_LEN_WORKER } else { SHAPE_IC_LEN_MAIN }
-        h.shape_ics.reserve(cap)
-        for _ in 0..cap {
-            h.shape_ics.push(empty_shape_ic())
-        }
+        let cap = if h.gc_worker_mode { SHAPE_IC_LEN_WORKER } else { SHAPE_IC_LEN_MAIN }
+        h.shape_ics = std.Vec.filled(cap, empty_shape_ic())
     }
     let idx = shape_ic_slot(pc.to_u32(), sic.key_id, h.shape_ics.len())
     h.shape_ics[idx] = sic
@@ -6693,11 +6827,8 @@ priv fn prop_ic_to_shape_ic(pc: u64, ic: PropIc) -> Option<ShapeIc> {
 @overflow(wrap)
 priv fn record_prop_ic(mut h: VmHeap, pc: u64, ic: PropIc) {
     if h.prop_ics.is_empty() {
-        let cap = if h.gc_min_objs <= 131072 { PROP_IC_LEN_WORKER } else { PROP_IC_LEN_MAIN }
-        h.prop_ics.reserve(cap)
-        for _ in 0..cap {
-            h.prop_ics.push(empty_prop_ic())
-        }
+        let cap = if h.gc_worker_mode { PROP_IC_LEN_WORKER } else { PROP_IC_LEN_MAIN }
+        h.prop_ics = std.Vec.filled(cap, empty_prop_ic())
     }
     let slot = pc_ic_slot(pc.to_u32(), h.prop_ics.len())
     let prev = h.prop_ics[slot]
@@ -6717,11 +6848,8 @@ priv fn record_prop_ic(mut h: VmHeap, pc: u64, ic: PropIc) {
 
 priv fn record_set_prop_ic(mut h: VmHeap, pc: u64, sic: SetPropIc) {
     if h.set_prop_ics.is_empty() {
-        let cap = if h.gc_min_objs <= 131072 { SET_PROP_IC_LEN_WORKER } else { SET_PROP_IC_LEN_MAIN }
-        h.set_prop_ics.reserve(cap)
-        for _ in 0..cap {
-            h.set_prop_ics.push(empty_set_prop_ic())
-        }
+        let cap = if h.gc_worker_mode { SET_PROP_IC_LEN_WORKER } else { SET_PROP_IC_LEN_MAIN }
+        h.set_prop_ics = std.Vec.filled(cap, empty_set_prop_ic())
     }
     let slot = pc_ic_slot(pc.to_u32(), h.set_prop_ics.len())
     h.set_prop_ics[slot] = sic
@@ -6828,7 +6956,7 @@ priv fn fast_get_named_ic_slow(mut h: VmHeap, pc: u64, obj: bbp.vm.value.Value, 
             let ck = h.const_keys[cidx]
             if !ck.is_empty() {
                 if okind is .Closure {
-                    if (h.objs[oid].cell_init && ck == "prototype") || (h.objs[oid].cell_immutable && ck == "name") {
+                    if (h.objs[oid].is_cell_init() && ck == "prototype") || (h.objs[oid].is_cell_immutable() && ck == "name") {
                         return .None
                     }
                 }
@@ -7029,11 +7157,8 @@ priv fn try_shape_ic(h: VmHeap, pc: u64, oid: u64, shape: u32, cidx: u64) -> Opt
 
 priv fn store_indexed_ic(mut h: VmHeap, ksid: u32, sic: IndexedPropIc) {
     if h.indexed_ics.is_empty() {
-        let cap = if h.gc_min_objs <= 131072 { INDEXED_IC_LEN_WORKER } else { INDEXED_IC_LEN_MAIN }
-        h.indexed_ics.reserve(cap)
-        for _ in 0..cap {
-            h.indexed_ics.push(empty_indexed_prop_ic())
-        }
+        let cap = if h.gc_worker_mode { INDEXED_IC_LEN_WORKER } else { INDEXED_IC_LEN_MAIN }
+        h.indexed_ics = std.Vec.filled(cap, empty_indexed_prop_ic())
     }
     let idx = shape_ic_slot(ksid, sic.key_id, h.indexed_ics.len())
     h.indexed_ics[idx] = sic
@@ -7103,7 +7228,7 @@ priv fn fast_get_indexed_str_slow(mut h: VmHeap, obj: bbp.vm.value.Value, oid: u
     if !(okind is .Plain || okind is .Closure || okind is .Builtin || okind is .BoundFn) {
         return .None
     }
-    if okind is .Closure && (h.objs[oid].cell_init || h.objs[oid].cell_immutable) {
+    if okind is .Closure && (h.objs[oid].is_cell_init() || h.objs[oid].is_cell_immutable()) {
         if is_str_eq_ascii(h, key_val, "prototype") || is_str_eq_ascii(h, key_val, "name") {
             return .None
         }
@@ -7498,7 +7623,7 @@ priv fn has_setter_on_chain(h: VmHeap, proto_opt: Option<u32>, key: str) -> bool
 }
 
 priv fn validate_construct_plan_proto(mut h: VmHeap, fid: u64, cid: u64) -> bool {
-    if h.objs[cid].kind is .Closure && h.objs[cid].cell_init {
+    if h.objs[cid].kind is .Closure && h.objs[cid].is_cell_init() {
         h.ensure_closure_prototype(cid)
     }
     let .Some(ppi) = h.get_prop_own_idx(cid, "prototype") else { return false }
@@ -7744,7 +7869,7 @@ priv fn try_inline_builtin_method(mut h: VmHeap, base: u64, n: u64, recv: bbp.vm
     if bid == 63 { // Array.prototype.push
         if bbp.vm.value.is_object(recv) {
             let roid = bbp.vm.value.id(recv).to_u64()
-            if roid < h.objs.len() && (h.objs[roid].kind is .Array) && !h.objs[roid].frozen && h.objs[roid].extensible {
+            if roid < h.objs.len() && (h.objs[roid].kind is .Array) && !h.objs[roid].is_frozen() && h.objs[roid].is_extensible() {
                 if n > 0 {
                     h.objs[roid].elems.reserve(n)
                     for i in 0..n {
@@ -7907,7 +8032,7 @@ priv fn try_inline_builtin_method(mut h: VmHeap, base: u64, n: u64, recv: bbp.vm
     } else if bid == 64 { // Array.prototype.pop
         if bbp.vm.value.is_object(recv) {
             let roid = bbp.vm.value.id(recv).to_u64()
-            if roid < h.objs.len() && (h.objs[roid].kind is .Array) && !h.objs[roid].frozen && h.objs[roid].extensible {
+            if roid < h.objs.len() && (h.objs[roid].kind is .Array) && !h.objs[roid].is_frozen() && h.objs[roid].is_extensible() {
                 let rv = h.objs[roid].elems.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
                 h.operands.truncate(base)
                 h.operands.push(if bbp.vm.value.is_hole(rv) { bbp.vm.value.js_undefined() } else { rv })
@@ -7917,7 +8042,7 @@ priv fn try_inline_builtin_method(mut h: VmHeap, base: u64, n: u64, recv: bbp.vm
     } else if bid == 247 { // Set.prototype.add
         if bbp.vm.value.is_object(recv) {
             let roid = bbp.vm.value.id(recv).to_u64()
-            if roid < h.objs.len() && (h.objs[roid].kind is .JsSet) && !h.objs[roid].cell_immutable {
+            if roid < h.objs.len() && (h.objs[roid].kind is .JsSet) && !h.objs[roid].is_cell_immutable() {
                 let mid = h.objs[roid].func_id.to_u64()
                 let a0 = if n > 0 { h.operands[base + 2] } else { bbp.vm.value.js_undefined() }
                 if bbp.vm.eval_builtins.map_find_indexed(mut h, mid, a0).is_none() {
@@ -7931,7 +8056,7 @@ priv fn try_inline_builtin_method(mut h: VmHeap, base: u64, n: u64, recv: bbp.vm
     } else if bid == 248 { // Set.prototype.has
         if bbp.vm.value.is_object(recv) {
             let roid = bbp.vm.value.id(recv).to_u64()
-            if roid < h.objs.len() && (h.objs[roid].kind is .JsSet) && !h.objs[roid].cell_immutable {
+            if roid < h.objs.len() && (h.objs[roid].kind is .JsSet) && !h.objs[roid].is_cell_immutable() {
                 let mid = h.objs[roid].func_id.to_u64()
                 let a0 = if n > 0 { h.operands[base + 2] } else { bbp.vm.value.js_undefined() }
                 let has = bbp.vm.eval_builtins.map_find_indexed(mut h, mid, a0).is_some()
@@ -8118,7 +8243,7 @@ priv fn cljs_fast_hash(mut h: VmHeap, v: bbp.vm.value.Value, depth: u32) -> Opti
                     .None => {
                         if ci.identity_counter_oid != 0 {
                             let coid = ci.identity_counter_oid.to_u64()
-                            if coid < h.objs.len() && (h.objs[coid].kind is .Cell) && h.objs[coid].cell_init
+                            if coid < h.objs.len() && (h.objs[coid].kind is .Cell) && h.objs[coid].is_cell_init()
                                 && bbp.vm.value.is_number(h.objs[coid].cell_val) {
                                 let next_c = bbp.vm.value.num(h.objs[coid].cell_val) + 1.0f64
                                 let nv = bbp.vm.value.number(next_c)
@@ -9366,9 +9491,8 @@ priv fn cljs_fast_record_get(mut h: VmHeap, oid: u64, p: u32, key: bbp.vm.value.
     }
     if !bbp.vm.value.is_null(ns_v) && !bbp.vm.value.is_undefined(ns_v) { return .None }
     if h.record_field_cache.is_empty() {
-        let cap = if h.gc_min_objs <= 131072 { RECORD_FIELD_CACHE_WORKER } else { RECORD_FIELD_CACHE_MAIN }
-        h.record_field_cache.reserve(cap)
-        for _ in 0..cap { h.record_field_cache.push(empty_record_field_cache_entry()) }
+        let cap = if h.gc_worker_mode { RECORD_FIELD_CACHE_WORKER } else { RECORD_FIELD_CACHE_MAIN }
+        h.record_field_cache = std.Vec.filled(cap, empty_record_field_cache_entry())
     }
     let kw_u32 = koid.to_u32()
     let slot = record_field_cache_slot(p, kw_u32, h.record_field_cache.len())
@@ -13675,7 +13799,7 @@ priv fn fast_set_indexed_num(mut h: VmHeap, obj: bbp.vm.value.Value, k: bbp.vm.v
         return true
     }
     if kind is .Array {
-        if !h.objs[oid].frozen && h.objs[oid].extensible && idx < h.objs[oid].elems.len() {
+        if !h.objs[oid].is_frozen() && h.objs[oid].is_extensible() && idx < h.objs[oid].elems.len() {
             h.objs[oid].elems[idx] = val
             return true
         }
@@ -13688,7 +13812,7 @@ priv fn fast_set_indexed_str(mut h: VmHeap, obj: bbp.vm.value.Value, key_val: bb
     if !bbp.vm.value.is_object(obj) || !bbp.vm.value.is_string(key_val) { return false }
     let oid = bbp.vm.value.id(obj).to_u64()
     if oid >= h.objs.len() { return false }
-    if !(h.objs[oid].kind is .Plain) || !h.objs[oid].extensible || h.objs[oid].frozen || h.objs[oid].sealed {
+    if !(h.objs[oid].kind is .Plain) || !h.objs[oid].is_extensible() || h.objs[oid].is_frozen() || h.objs[oid].is_sealed() {
         return false
     }
     let sid = bbp.vm.value.sid(key_val).to_u64()
@@ -13711,6 +13835,7 @@ priv fn fast_set_indexed_str(mut h: VmHeap, obj: bbp.vm.value.Value, key_val: bb
     if h.get_prop_own_idx(oid, key) is .Some(pi) {
         if h.objs[oid].props[pi].writable && bbp.vm.value.is_hole(h.objs[oid].props[pi].setter) {
             h.objs[oid].props[pi].value = val
+            h.note_prop_write(oid)
             if h.cljs_intrin.enabled && is_watched_cljs_proto(h.cljs_intrin, h, oid) {
                 h.cljs_intrin.enabled = false
             }
@@ -13728,7 +13853,7 @@ priv fn fast_set_indexed_str(mut h: VmHeap, obj: bbp.vm.value.Value, key_val: bb
     true
 }
 
-priv fn note_method_call(mut lc: bbp.vm.numeric_loop.LoopCache, fid: u64) -> bool {
+pub fn note_method_call(mut lc: bbp.vm.numeric_loop.LoopCache, fid: u64) -> bool {
     while lc.method_state.len() <= fid {
         lc.method_state.push(0)
         lc.method_hot.push(0)
@@ -13741,8 +13866,11 @@ priv fn note_method_call(mut lc: bbp.vm.numeric_loop.LoopCache, fid: u64) -> boo
     if st == 1 {
         return false
     }
-    let cnt = lc.method_hot[fid] + 1
-    lc.method_hot[fid] = cnt
+    let cnt = lc.method_hot[fid]
+    if cnt < 16 {
+        cnt += 1
+        lc.method_hot[fid] = cnt
+    }
     if cnt >= 16 {
         lc.method_ready = true
         return true
@@ -14480,7 +14608,7 @@ priv fn run_until_depth_inner(
                         && (h.objs[coid].kind is .NativeIterNext)
                         && (h.objs[roid].kind is .ArrayIter) {
                         let idx = h.objs[roid].iter_idx
-                        let is_obj_src = h.objs[roid].cell_init
+                        let is_obj_src = h.objs[roid].is_cell_init()
                         let res_val = bbp.vm.value.js_undefined()
                         let done = true
                         if is_obj_src {
@@ -14561,15 +14689,16 @@ priv fn run_until_depth_inner(
                     h.captures.reserve(ncap)
                     for i in 0..ncap { h.captures.push(h.operands[base + i]) }
                     h.operands.truncate(base)
+                    h.alloc_bytes_since_gc += ncap * 8
                 }
                 h.objs[oid].func_id = cfid.to_u32()
-                h.objs[oid].captures_start = cap_start
-                h.objs[oid].captures_len = ncap
-                h.objs[oid].cell_init = true
+                h.objs[oid].captures_start = cap_start.to_u32()
+                h.objs[oid].captures_len = ncap.to_u32()
+                h.objs[oid].set_cell_init(true)
                 let ns = cf.name_start.to_u64()
                 let nl = cf.name_len.to_u64()
                 if nl > 0 && ns + nl <= code.units.len() {
-                    h.objs[oid].cell_immutable = true
+                    h.objs[oid].set_cell_immutable(true)
                 }
                 if home { h.objs[oid].cell_val = home_val }
                 h.operands.push(bbp.vm.value.object(oid.to_i64()))
@@ -14594,7 +14723,7 @@ priv fn run_until_depth_inner(
                 let cidx = cbase + k.to_u64()
                 if half == 0 && bbp.vm.value.is_object(obj) {
                     let oid = bbp.vm.value.id(obj).to_u64()
-                    if oid < h.objs.len() && (h.objs[oid].kind is .Plain) && h.objs[oid].extensible && !h.objs[oid].frozen && !h.objs[oid].sealed {
+                    if oid < h.objs.len() && (h.objs[oid].kind is .Plain) && h.objs[oid].is_extensible() && !h.objs[oid].is_frozen() && !h.objs[oid].is_sealed() {
                         let mask = h.objs[oid].iter_idx
                         let shape = (mask >> 32).to_u32()
                         let pc32 = cur_pc.to_u32()
@@ -14667,7 +14796,7 @@ priv fn run_until_depth_inner(
             }
             .NewCell { immutable, .. } => {
                 let oid = h.alloc_obj(.Cell, .None)
-                h.objs[oid.to_u64()].cell_immutable = immutable
+                h.objs[oid.to_u64()].set_cell_immutable(immutable)
                 h.operands.push(bbp.vm.value.object(oid.to_i64()))
             }
             .InitCell => {
@@ -14677,7 +14806,7 @@ priv fn run_until_depth_inner(
                 h.operands.truncate(_n)
                 let cid = bbp.vm.value.id(cell).to_u64()
                 h.objs[cid].cell_val = val
-                h.objs[cid].cell_init = true
+                h.objs[cid].set_cell_init(true)
             }
             .ReadCell => {
                 let _n = h.operands.len() - 1
@@ -14695,7 +14824,7 @@ priv fn run_until_depth_inner(
                     }
                     h.operands.push(v)
                 } else {
-                    if !h.objs[cid].cell_init {
+                    if !h.objs[cid].is_cell_init() {
                         h.frames[top].pc = pc
                         h.steps = steps
                         return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .ReferenceError, steps })
@@ -14717,7 +14846,7 @@ priv fn run_until_depth_inner(
                     }
                     h.objs[arg_oid].elems[idx] = val
                 } else {
-                    if h.objs[cid].cell_immutable {
+                    if h.objs[cid].is_cell_immutable() {
                         h.frames[top].pc = pc
                         h.steps = steps
                         return .Some(EvalResult { status: .Faulted, value: bbp.vm.value.js_undefined(), fault: .ConstAssignment, steps })
@@ -14743,16 +14872,16 @@ priv fn run_until_depth_inner(
             .Callee => h.operands.push(h.frames[top].callee)
             .Capture { slot } => {
                 let cid = bbp.vm.value.id(h.frames[top].callee).to_u64()
-                let cstart = h.objs[cid].captures_start
+                let cstart = h.objs[cid].captures_start.to_u64()
                 h.operands.push(h.captures[cstart + slot.to_u64()])
             }
             .CaptureRead { slot } => {
                 let cid = bbp.vm.value.id(h.frames[top].callee).to_u64()
-                let cstart = h.objs[cid].captures_start
+                let cstart = h.objs[cid].captures_start.to_u64()
                 let cell = h.captures[cstart + slot.to_u64()]
                 if bbp.vm.value.is_object(cell) {
                     let coid = bbp.vm.value.id(cell).to_u64()
-                    if coid < h.objs.len() && (h.objs[coid].kind is .Cell) && h.objs[coid].cell_init {
+                    if coid < h.objs.len() && (h.objs[coid].kind is .Cell) && h.objs[coid].is_cell_init() {
                         h.operands.push(h.objs[coid].cell_val)
                         pc = cur_pc + 2
                         steps += 1
@@ -14763,11 +14892,11 @@ priv fn run_until_depth_inner(
             }
             .CaptureReadLoad { slot, local } => {
                 let cid = bbp.vm.value.id(h.frames[top].callee).to_u64()
-                let cstart = h.objs[cid].captures_start
+                let cstart = h.objs[cid].captures_start.to_u64()
                 let cell = h.captures[cstart + slot.to_u64()]
                 if bbp.vm.value.is_object(cell) {
                     let coid = bbp.vm.value.id(cell).to_u64()
-                    if coid < h.objs.len() && (h.objs[coid].kind is .Cell) && h.objs[coid].cell_init {
+                    if coid < h.objs.len() && (h.objs[coid].kind is .Cell) && h.objs[coid].is_cell_init() {
                         h.operands.push(h.objs[coid].cell_val)
                         h.operands.push(h.locals[lb + local.to_u64()])
                         pc = cur_pc + 3
@@ -14779,11 +14908,11 @@ priv fn run_until_depth_inner(
             }
             .CaptureReadConst { slot, k } => {
                 let cid = bbp.vm.value.id(h.frames[top].callee).to_u64()
-                let cstart = h.objs[cid].captures_start
+                let cstart = h.objs[cid].captures_start.to_u64()
                 let cell = h.captures[cstart + slot.to_u64()]
                 if bbp.vm.value.is_object(cell) {
                     let coid = bbp.vm.value.id(cell).to_u64()
-                    if coid < h.objs.len() && (h.objs[coid].kind is .Cell) && h.objs[coid].cell_init {
+                    if coid < h.objs.len() && (h.objs[coid].kind is .Cell) && h.objs[coid].is_cell_init() {
                         h.operands.push(h.objs[coid].cell_val)
                         h.operands.push(h.consts[cbase + k.to_u64()])
                         pc = cur_pc + 3
@@ -14795,7 +14924,7 @@ priv fn run_until_depth_inner(
             }
             .CapturePair { a, b } => {
                 let cid = bbp.vm.value.id(h.frames[top].callee).to_u64()
-                let cstart = h.objs[cid].captures_start
+                let cstart = h.objs[cid].captures_start.to_u64()
                 h.operands.push(h.captures[cstart + a.to_u64()])
                 h.operands.push(h.captures[cstart + b.to_u64()])
                 pc = cur_pc + 2
@@ -14893,6 +15022,7 @@ priv fn run_until_depth_inner(
                             if sic.pc == pc32 && sic.epoch == h.prop_ic_epoch {
                                 if sic.mode == 1 && shape != 0 && shape == sic.target_id {
                                     h.objs[oid].props[sic.prop_idx.to_u64()].value = val
+                                    h.note_prop_write(oid)
                                     if h.cljs_intrin.enabled && is_watched_cljs_proto(h.cljs_intrin, h, oid) {
                                         h.cljs_intrin.enabled = false
                                     }
@@ -14900,7 +15030,7 @@ priv fn run_until_depth_inner(
                                     did_fast = true
                                 } else if sic.mode == 2
                                     && (h.objs[oid].kind is .Plain)
-                                    && h.objs[oid].extensible && !h.objs[oid].frozen && !h.objs[oid].sealed
+                                    && h.objs[oid].is_extensible() && !h.objs[oid].is_frozen() && !h.objs[oid].is_sealed()
                                     && (mask & OWN_MASK_VALID) != 0 && (mask & sic.key_bit.to_u64()) == 0 {
                                     let chain_ok = if sic.target_id == NONE_OID {
                                         h.objs[oid].proto.is_none()
@@ -14952,8 +15082,9 @@ priv fn run_until_depth_inner(
                                     if !is_lazy_clo_key {
                                         let kbit = h.const_key_bits[cidx]
                                         if h.get_prop_own_idx(oid, ck) is .Some(pi) {
-                                            if !h.objs[oid].frozen && h.objs[oid].props[pi].writable && bbp.vm.value.is_hole(h.objs[oid].props[pi].setter) {
+                                            if !h.objs[oid].is_frozen() && h.objs[oid].props[pi].writable && bbp.vm.value.is_hole(h.objs[oid].props[pi].setter) {
                                                 h.objs[oid].props[pi].value = val
+                                                h.note_prop_write(oid)
                                                 if h.cljs_intrin.enabled && is_watched_cljs_proto(h.cljs_intrin, h, oid) {
                                                     h.cljs_intrin.enabled = false
                                                 }
@@ -14963,7 +15094,7 @@ priv fn run_until_depth_inner(
                                                 h.operands.push(val)
                                                 did_fast = true
                                             }
-                                        } else if (okind is .Plain) && h.objs[oid].extensible && !h.objs[oid].frozen && !h.objs[oid].sealed && !has_setter_on_chain(h, h.objs[oid].proto, ck) {
+                                        } else if (okind is .Plain) && h.objs[oid].is_extensible() && !h.objs[oid].is_frozen() && !h.objs[oid].is_sealed() && !has_setter_on_chain(h, h.objs[oid].proto, ck) {
                                             let to_shape: u32 = if (shape != 0 || h.objs[oid].props.is_empty()) && h.objs[oid].props.len() < 23 {
                                                 lookup_or_create_shape_trans(mut h, shape, h.objs[oid].proto ?? NONE_OID, ck)
                                             } else {
@@ -15452,6 +15583,9 @@ pub fn SessionVm.compact_scripts(mut s: SessionVm) -> bool {
     s.code.depths.truncate(dst.depths)
     s.code.deep_depths.truncate(dst.deep)
     s.heap.consts.truncate(dst.constants)
+    s.heap.const_ref_indices.clear()
+    s.heap.const_indexed_prefix = 0
+    s.heap.code_compact_gen += 1
     s.heap.const_keys = []
     s.heap.const_key_bits = []
     s.heap.fn_needs_args = []
@@ -15858,6 +15992,10 @@ pub fn SessionVm.set_limits(mut s: SessionVm, memory_limit: Option<u64>, stack_l
         .Some(ml) => {
             s.heap.has_memory_limit = true
             s.heap.memory_limit = ml
+            let cap_budget = ml / 2
+            if cap_budget > 0 && (s.heap.gc_byte_threshold == 0 || s.heap.gc_byte_threshold > cap_budget) {
+                s.heap.gc_byte_threshold = cap_budget
+            }
         }
         .None => {
             s.heap.has_memory_limit = false
@@ -15942,6 +16080,36 @@ pub fn SessionVm.set_gc_thresholds(mut s: SessionVm, min_objs: u64, min_units: u
     s.heap.gc_threshold = min_objs
     s.heap.gc_units_threshold = min_units
     s.heap.gc_buf_bytes_threshold = min_buf_bytes
+}
+
+pub fn SessionVm.set_gc_byte_threshold(mut s: SessionVm, byte_budget: u64) {
+    s.heap.gc_byte_threshold = byte_budget
+}
+
+pub fn SessionVm.set_gc_profile(mut s: SessionVm, enabled: bool) {
+    s.heap.gc_profile_enabled = enabled
+}
+
+pub fn SessionVm.gc_profile(s: SessionVm) -> bbp.vm.reclaim.GcProfileStats {
+    let p = s.heap.gc_profile
+    bbp.vm.reclaim.GcProfileStats {
+        root_mark_ns: p.root_mark_ns
+        trace_ns: p.trace_ns
+        ephemeron_ns: p.ephemeron_ns
+        rank_ns: p.rank_ns
+        strings_ns: p.strings_ns
+        captures_ns: p.captures_ns
+        objs_ns: p.objs_ns
+        aux_ns: p.aux_ns
+        remap_roots_ns: p.remap_roots_ns
+        total_gc_ns: p.total_gc_ns
+        max_gc_ns: p.max_gc_ns
+        last_gc_ns: p.last_gc_ns
+    }
+}
+
+pub fn SessionVm.reset_gc_profile(mut s: SessionVm) {
+    s.heap.gc_profile = bbp.vm.reclaim.GcProfileStats.empty()
 }
 
 pub fn SessionVm.heap_metrics(s: SessionVm) -> bbp.vm.reclaim.HeapMetrics {
