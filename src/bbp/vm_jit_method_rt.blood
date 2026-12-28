@@ -5,6 +5,8 @@ namespace bbp.vm.jit_method_rt
 // globals/consts/captures sync, on-demand compilation, and unified execution
 // combining Stage 7W numeric-loop JIT + Stage 7X ARM64/x64 Method JIT.
 
+const MAX_CONSECUTIVE_DEOPTS: u16 = 6
+
 @derive(Copy, Eq)
 pub struct MethodStats {
     pub compiled: u64
@@ -48,24 +50,28 @@ priv fn mmap_rw(bytes: u64) -> u64 needs { bbp.host.sys.BbpHostSys } {
     if p == 0 || p == bbp.host.sys.MAP_FAILED { 0 } else { p }
 }
 
-priv fn ensure_u64_buf(mut buf: MmapBuf, need_slots: u64) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    let want_bytes = if need_slots == 0 { 64 } else { need_slots * 8 }
+priv fn ensure_u64_buf(mut buf: MmapBuf, need_slots: u64) -> bool needs { bbp.host.sys.BbpHostSys } {
+    if need_slots > std.u64.MAX / 8 {
+        return false
+    }
+    let want_bytes = if need_slots == 0 { 64u64 } else { need_slots * 8u64 }
     if buf.addr != 0 && buf.cap_bytes >= want_bytes {
         return true
     }
     let rounded: u64 = 4096
     while rounded < want_bytes {
+        if rounded > std.u64.MAX / 2 {
+            return false
+        }
         rounded = rounded * 2
+    }
+    if rounded > std.i64.MAX.to_u64() {
+        return false
     }
     let new_addr = mmap_rw(rounded)
     if new_addr == 0 { return false }
     if buf.addr != 0 {
-        let old_slots = buf.cap_bytes / 8
-        let src = std.ffi.MutPtr.from_raw<u64>(buf.addr)
-        let dst = std.ffi.MutPtr.from_raw<u64>(new_addr)
-        for i in 0..old_slots {
-            dst.write_at(i, src.read_at(i))
-        }
+        let _ = bbp.host.sys.BbpHostSys.memcpy(new_addr, buf.addr, buf.cap_bytes)
         bbp.host.jit.drop_page(buf.addr, buf.cap_bytes.to_i64())
     }
     buf.addr = new_addr
@@ -81,10 +87,44 @@ priv fn drop_buf(mut buf: MmapBuf) needs { bbp.host.sys.BbpHostSys } {
     }
 }
 
+priv fn ensure_lc_method_len(mut lc: bbp.vm.numeric_loop.LoopCache, fid: u64) {
+    let need = fid + 1
+    let cur = lc.method_state.len()
+    if cur < need {
+        lc.method_state.reserve(need - cur)
+        while lc.method_state.len() < need {
+            lc.method_state.push(0u8)
+        }
+    }
+    let hcur = lc.method_hot.len()
+    if hcur < need {
+        lc.method_hot.reserve(need - hcur)
+        while lc.method_hot.len() < need {
+            lc.method_hot.push(0u16)
+        }
+    }
+}
+
+priv fn emit_sp_probe(mut out: Vec<u8>) {
+    if bbp.host.jit.is_arm64() {
+        // bti c; mov x0, sp; ret
+        bbp.vm.gs_std_binary.write_u32le(mut out, 0xd503_245fu32)
+        bbp.vm.gs_std_binary.write_u32le(mut out, 0x9100_03e0u32)
+        bbp.vm.gs_std_binary.write_u32le(mut out, 0xd65f_03c0u32)
+    } else {
+        // mov rax, rsp; ret
+        out.push(0x48)
+        out.push(0x89)
+        out.push(0xe0)
+        out.push(0xc3)
+    }
+}
+
 pub struct MethodCache {
     pub pool: bbp.host.jit.SharedCodePool
     pub loops: bbp.vm.numeric_jit.JitCache
     pub trampoline_addr: u64
+    sp_probe_addr: u64
     ctx_buf: MmapBuf
     fn_table_buf: MmapBuf
     closure_fid_buf: MmapBuf
@@ -94,20 +134,32 @@ pub struct MethodCache {
     cap_read_buf: MmapBuf
     obj_cap_start_buf: MmapBuf
     pub fn_ptrs: Vec<u64>
+    fn_fps: Vec<u64>
+    fn_deopts: Vec<u16>
+    fn_backoff_rem: Vec<u16>
     pub globals: bbp.vm.jit_method.GlobalNameTable
     cap_cell_indices: Vec<(u64, u32)>
     last_reclaims: u64
+    last_compact_gen: u64
     last_objs_len: u64
     last_consts_len: u64
     last_caps_len: u64
+    last_global_ver: u64
+    last_globals_len: u64
     typeof_ready: bool
     typeof_reclaims: u64
-    code_sig: u64
+    code_id: u64
+    code_gen: u64
+    code_compact_gen: u64
     code_fns: u64
     code_ins_len: u64
     code_consts_len: u64
+    pool_epoch: u64
     initialized: bool
     pub stats: MethodStats
+    pub sync_full: u64
+    pub sync_incremental: u64
+    pub globals_synced: u64
 }
 
 pub fn MethodCache.new() -> MethodCache {
@@ -115,6 +167,7 @@ pub fn MethodCache.new() -> MethodCache {
         pool: bbp.host.jit.SharedCodePool.new()
         loops: bbp.vm.numeric_jit.JitCache.new()
         trampoline_addr: 0
+        sp_probe_addr: 0
         ctx_buf: MmapBuf.empty()
         fn_table_buf: MmapBuf.empty()
         closure_fid_buf: MmapBuf.empty()
@@ -124,20 +177,32 @@ pub fn MethodCache.new() -> MethodCache {
         cap_read_buf: MmapBuf.empty()
         obj_cap_start_buf: MmapBuf.empty()
         fn_ptrs: []
+        fn_fps: []
+        fn_deopts: []
+        fn_backoff_rem: []
         globals: bbp.vm.jit_method.GlobalNameTable.new()
         cap_cell_indices: []
         last_reclaims: 0
+        last_compact_gen: 0
         last_objs_len: 0
         last_consts_len: 0
         last_caps_len: 0
+        last_global_ver: 0
+        last_globals_len: 0
         typeof_ready: false
         typeof_reclaims: 0
-        code_sig: 0
+        code_id: 0
+        code_gen: 0
+        code_compact_gen: 0
         code_fns: 0
         code_ins_len: 0
         code_consts_len: 0
+        pool_epoch: 1
         initialized: false
         stats: MethodStats.empty()
+        sync_full: 0
+        sync_incremental: 0
+        globals_synced: 0
     }
 }
 
@@ -145,35 +210,100 @@ pub fn MethodCache.invalidate_watermarks(mut mc: MethodCache) {
     mc.typeof_ready = false
     mc.last_objs_len = 0
     mc.last_consts_len = 0
+    mc.last_caps_len = 0
+    mc.last_global_ver = 0
+    mc.last_globals_len = 0
 }
 
-@overflow(wrap)
-priv fn hash_code_sig(code: bbp.vm.code.Code) -> u64 {
-    let h: u64 = 14695981039346656037
-    let prime: u64 = 1099511628211
-    h = (h ^ code.source_bytes.len()) * prime
-    for b in code.source_bytes {
-        h = (h ^ b.to_u64()) * prime
-    }
-    if !code.functions.is_empty() {
-        h = (h ^ code.functions[0].count.to_u64()) * prime
-        h = (h ^ code.functions[0].locals.to_u64()) * prime
-    }
-    h
+priv fn MethodCache.align_fn_side_tables(mut mc: MethodCache) {
+    let nf = mc.fn_ptrs.len()
+    if mc.fn_fps.len() > nf { mc.fn_fps.truncate(nf) }
+    if mc.fn_deopts.len() > nf { mc.fn_deopts.truncate(nf) }
+    if mc.fn_backoff_rem.len() > nf { mc.fn_backoff_rem.truncate(nf) }
 }
 
-priv fn MethodCache.reset_code_state(mut mc: MethodCache, sig: u64, code: bbp.vm.code.Code) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+priv fn MethodCache.ensure_deopt_slot(mut mc: MethodCache, fid: u64) {
+    let need = fid + 1
+    if mc.fn_deopts.len() < need {
+        mc.fn_deopts.reserve(need - mc.fn_deopts.len())
+        while mc.fn_deopts.len() < need {
+            mc.fn_deopts.push(0u16)
+        }
+    }
+    if mc.fn_backoff_rem.len() < need {
+        mc.fn_backoff_rem.reserve(need - mc.fn_backoff_rem.len())
+        while mc.fn_backoff_rem.len() < need {
+            mc.fn_backoff_rem.push(0u16)
+        }
+    }
+}
+
+priv fn record_deopt_backoff(
+    mut mc: MethodCache,
+    mut lc: bbp.vm.numeric_loop.LoopCache,
+    fid: u64,
+    transient: bool
+) {
+    ensure_lc_method_len(mut lc, fid)
+    mc.ensure_deopt_slot(fid)
+    let streak = if mc.fn_deopts[fid] < MAX_CONSECUTIVE_DEOPTS {
+        mc.fn_deopts[fid] + 1
+    } else {
+        MAX_CONSECUTIVE_DEOPTS
+    }
+    mc.fn_deopts[fid] = streak
+    if streak >= MAX_CONSECUTIVE_DEOPTS {
+        lc.method_state[fid] = 1
+        mc.fn_backoff_rem[fid] = 0
+        return
+    }
+    if transient {
+        // Cool down uncompiled functions so repeated constructing/7-arg calls do
+        // not yield on every invocation, without permanently disabling on a
+        // single transient call.
+        if lc.method_state[fid] == 0 {
+            lc.method_hot[fid] = 0
+        }
+        return
+    }
+    let shift: u16 = if streak > 1 { streak - 1 } else { 0 }
+    let capped: u16 = if shift > 6 { 6 } else { shift }
+    mc.fn_backoff_rem[fid] = (1u16 << capped)
+}
+
+pub fn MethodCache.reclaim_quiescent(mut mc: MethodCache, h: bbp.vm.eval_core.VmHeap) -> u64 needs { bbp.host.sys.BbpHostSys } {
+    if !h.frames.is_empty() || mc.pool.retired_chunks == 0 {
+        return 0
+    }
+    mc.pool.reclaim_before_epoch(mc.pool_epoch)
+}
+
+priv fn MethodCache.reset_code_state(
+    mut mc: MethodCache,
+    cid: u64,
+    code: bbp.vm.code.Code,
+    compact_gen: u64,
+    quiescent: bool
+) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     mc.fn_ptrs.clear()
+    mc.fn_fps.clear()
+    mc.fn_deopts.clear()
+    mc.fn_backoff_rem.clear()
     mc.globals.names.clear()
     mc.globals.index.clear()
     mc.cap_cell_indices.clear()
     mc.last_reclaims = 0
+    mc.last_compact_gen = 0
     mc.last_objs_len = 0
     mc.last_consts_len = 0
     mc.last_caps_len = 0
+    mc.last_global_ver = 0
+    mc.last_globals_len = 0
     mc.typeof_ready = false
     mc.typeof_reclaims = 0
-    mc.code_sig = sig
+    mc.code_id = cid
+    mc.code_gen = code.code_gen
+    mc.code_compact_gen = compact_gen
     mc.code_fns = code.functions.len()
     mc.code_ins_len = code.ins.len()
     mc.code_consts_len = code.constants.len()
@@ -184,17 +314,31 @@ priv fn MethodCache.reset_code_state(mut mc: MethodCache, sig: u64, code: bbp.vm
             ft.write_at(i, 0)
         }
     }
+    let retired = mc.pool.retire_all_active(mc.pool_epoch)
+    if retired > 0 {
+        mc.pool_epoch += 1
+    }
+    if quiescent && mc.pool.retired_chunks > 0 {
+        let _ = mc.pool.reclaim_before_epoch(mc.pool_epoch)
+    }
 }
 
-priv fn MethodCache.sync_code_identity(mut mc: MethodCache, code: bbp.vm.code.Code) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    let sig = hash_code_sig(code)
-    let mismatch = mc.code_sig != sig
+priv fn MethodCache.sync_code_identity(
+    mut mc: MethodCache,
+    h: bbp.vm.eval_core.VmHeap,
+    code: bbp.vm.code.Code
+) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let cid = if code.code_id != 0 { code.code_id } else { bbp.vm.code.compute_code_id(code) }
+    let mismatch = mc.code_id != cid
+        || mc.code_gen != code.code_gen
+        || mc.code_compact_gen != h.code_compact_gen
         || code.functions.len() < mc.code_fns
         || code.ins.len() < mc.code_ins_len
         || code.constants.len() < mc.code_consts_len
     if mismatch {
-        mc.reset_code_state(sig, code)
+        mc.reset_code_state(cid, code, h.code_compact_gen, h.frames.is_empty())
     } else {
+        mc.align_fn_side_tables()
         mc.code_fns = code.functions.len()
         mc.code_ins_len = code.ins.len()
         mc.code_consts_len = code.constants.len()
@@ -206,7 +350,9 @@ pub fn MethodCache.mmap_allocated(mc: MethodCache) -> bool {
         || mc.ctx_buf.addr != 0
         || mc.fn_table_buf.addr != 0
         || mc.trampoline_addr != 0
+        || mc.sp_probe_addr != 0
         || !mc.pool.chunks.is_empty()
+        || !mc.pool.pinned_chunks.is_empty()
         || !mc.loops.pages.is_empty()
         || mc.loops.bank_addr != 0
 }
@@ -214,35 +360,26 @@ pub fn MethodCache.mmap_allocated(mc: MethodCache) -> bool {
 priv fn MethodCache.sync_session_code(
     mut mc: MethodCache,
     mut lc: bbp.vm.numeric_loop.LoopCache,
+    h: bbp.vm.eval_core.VmHeap,
     code: bbp.vm.code.Code
 ) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
-    let mismatch = code.functions.len() < mc.code_fns
+    let cid = if code.code_id != 0 { code.code_id } else { bbp.vm.code.compute_code_id(code) }
+    let mismatch = mc.code_id != cid
+        || mc.code_gen != code.code_gen
+        || mc.code_compact_gen != h.code_compact_gen
+        || code.functions.len() < mc.code_fns
         || code.ins.len() < mc.code_ins_len
         || code.constants.len() < mc.code_consts_len
     if mismatch {
-        mc.fn_ptrs.clear()
-        mc.globals.names.clear()
-        mc.globals.index.clear()
-        mc.cap_cell_indices.clear()
-        mc.last_reclaims = 0
-        mc.last_objs_len = 0
-        mc.last_consts_len = 0
-        mc.last_caps_len = 0
-        mc.typeof_ready = false
-        mc.typeof_reclaims = 0
-        if mc.fn_table_buf.addr != 0 {
-            let slots = mc.fn_table_buf.cap_bytes / 8
-            let ft = std.ffi.MutPtr.from_raw<u64>(mc.fn_table_buf.addr)
-            for i in 0..slots {
-                ft.write_at(i, 0)
-            }
-        }
+        mc.reset_code_state(cid, code, h.code_compact_gen, h.frames.is_empty())
         lc.method_state.clear()
         lc.method_hot.clear()
+    } else {
+        mc.align_fn_side_tables()
+        mc.code_fns = code.functions.len()
+        mc.code_ins_len = code.ins.len()
+        mc.code_consts_len = code.constants.len()
     }
-    mc.code_fns = code.functions.len()
-    mc.code_ins_len = code.ins.len()
-    mc.code_consts_len = code.constants.len()
     lc.enable_method_jit(code.functions.len())
 }
 
@@ -258,7 +395,11 @@ pub fn MethodCache.destroy(mut mc: MethodCache) needs { bbp.host.sys.BbpHostSys 
     drop_buf(mut mc.cap_read_buf)
     drop_buf(mut mc.obj_cap_start_buf)
     mc.trampoline_addr = 0
+    mc.sp_probe_addr = 0
     mc.fn_ptrs.clear()
+    mc.fn_fps.clear()
+    mc.fn_deopts.clear()
+    mc.fn_backoff_rem.clear()
     mc.cap_cell_indices.clear()
     mc.initialized = false
 }
@@ -274,19 +415,55 @@ pub fn method_ensure_init(mut mc: MethodCache, code: bbp.vm.code.Code) -> bool n
         } else {
             bbp.vm.jit_method.emit_trampoline_x64(mut tbuf)
         }
-        let taddr = mc.pool.publish_code(tbuf)
+        let taddr = mc.pool.publish_pinned_code(tbuf)
         if taddr == 0 { return false }
+        let spbuf: Vec<u8> = []
+        emit_sp_probe(mut spbuf)
+        let spaddr = mc.pool.publish_pinned_code(spbuf)
         mc.trampoline_addr = taddr
+        mc.sp_probe_addr = spaddr
         mc.initialized = true
     }
+    mc.align_fn_side_tables()
     let nf = code.functions.len()
     if mc.fn_ptrs.len() < nf {
+        let prev_addr = mc.fn_table_buf.addr
+        let prev_cap = mc.fn_table_buf.cap_bytes
         if !ensure_u64_buf(mut mc.fn_table_buf, nf) { return false }
-        let ft = std.ffi.MutPtr.from_raw<u64>(mc.fn_table_buf.addr)
-        while mc.fn_ptrs.len() < nf {
-            let idx = mc.fn_ptrs.len()
-            mc.fn_ptrs.push(0)
-            ft.write_at(idx, 0)
+        let fresh_mmap = prev_addr == 0
+        let prev_len = mc.fn_ptrs.len()
+        if prev_len == 0 {
+            mc.fn_ptrs = Vec.filled(nf, 0u64)
+            mc.fn_fps = Vec.filled(nf, 0u64)
+            mc.fn_deopts = Vec.filled(nf, 0u16)
+            mc.fn_backoff_rem = Vec.filled(nf, 0u16)
+        } else {
+            mc.fn_ptrs.reserve(nf - prev_len)
+            while mc.fn_ptrs.len() < nf { mc.fn_ptrs.push(0u64) }
+            if mc.fn_fps.len() < nf {
+                mc.fn_fps.reserve(nf - mc.fn_fps.len())
+                while mc.fn_fps.len() < nf { mc.fn_fps.push(0u64) }
+            }
+            if mc.fn_deopts.len() < nf {
+                mc.fn_deopts.reserve(nf - mc.fn_deopts.len())
+                while mc.fn_deopts.len() < nf { mc.fn_deopts.push(0u16) }
+            }
+            if mc.fn_backoff_rem.len() < nf {
+                mc.fn_backoff_rem.reserve(nf - mc.fn_backoff_rem.len())
+                while mc.fn_backoff_rem.len() < nf { mc.fn_backoff_rem.push(0u16) }
+            }
+        }
+        // Fresh anonymous mmap is zero-filled by the OS; only zero previously
+        // live slots that could hold stale pointers after table truncation.
+        if !fresh_mmap && prev_cap > 0 {
+            let stale_end = prev_cap / 8
+            let zero_end = if nf < stale_end { nf } else { stale_end }
+            if prev_len < zero_end {
+                let ft = std.ffi.MutPtr.from_raw<u64>(mc.fn_table_buf.addr)
+                for idx in prev_len..zero_end {
+                    ft.write_at(idx, 0)
+                }
+            }
         }
     }
     true
@@ -301,20 +478,28 @@ pub fn method_compile_fn(
     if fid >= code.functions.len() {
         return 0
     }
-    while lc.method_state.len() <= fid {
-        lc.method_state.push(0)
-        lc.method_hot.push(0)
-    }
+    ensure_lc_method_len(mut lc, fid)
     if lc.method_state[fid] == 1 {
         return 0
     }
+    mc.align_fn_side_tables()
     if fid < mc.fn_ptrs.len() {
         let existing = mc.fn_ptrs[fid]
         if existing >= 4096 {
-            mc.stats.cache_hits += 1
-            return existing
-        }
-        if existing == 1 {
+            let cur_fp = bbp.vm.code.fn_structural_fingerprint(code, fid)
+            if fid < mc.fn_fps.len() && mc.fn_fps[fid] == cur_fp {
+                lc.method_state[fid] = 2
+                mc.stats.cache_hits += 1
+                return existing
+            }
+            // Fingerprint mismatch: invalidate stale entry and recompile.
+            mc.fn_ptrs[fid] = 0
+            if fid < mc.fn_fps.len() { mc.fn_fps[fid] = 0 }
+            if mc.fn_table_buf.addr != 0 && (fid + 1) * 8 <= mc.fn_table_buf.cap_bytes {
+                let ft = std.ffi.MutPtr.from_raw<u64>(mc.fn_table_buf.addr)
+                ft.write_at(fid, 0)
+            }
+        } else if existing == 1 {
             lc.method_state[fid] = 1
             return 0
         }
@@ -331,6 +516,7 @@ pub fn method_compile_fn(
         mc.stats.skipped += 1
         return 0
     }
+    let fp = bbp.vm.code.fn_structural_fingerprint(code, fid)
     let buf: Vec<u8> = []
     let meta = if bbp.host.jit.is_arm64() {
         bbp.vm.jit_method.compile_method_arm64(code, fid.to_i64(), mut mc.globals, mut buf)
@@ -356,6 +542,9 @@ pub fn method_compile_fn(
         return 0
     }
     mc.fn_ptrs[fid] = addr
+    mc.fn_fps[fid] = fp
+    mc.fn_deopts[fid] = 0
+    mc.fn_backoff_rem[fid] = 0
     let ft = std.ffi.MutPtr.from_raw<u64>(mc.fn_table_buf.addr)
     ft.write_at(fid, addr)
     lc.method_state[fid] = 2
@@ -372,23 +561,149 @@ priv fn method_prepare_fn(
     if fid >= code.functions.len() {
         return 0
     }
-    if fid < lc.method_state.len() && lc.method_state[fid] == 1 {
+    ensure_lc_method_len(mut lc, fid)
+    if lc.method_state[fid] == 1 {
         return 0
     }
     if fid < mc.fn_ptrs.len() {
         let ptr = mc.fn_ptrs[fid]
         if ptr >= 4096 {
-            return ptr
-        }
-        if ptr == 1 {
+            if lc.method_state[fid] == 2 && fid < mc.fn_fps.len() && mc.fn_fps[fid] != 0 {
+                return ptr
+            }
+            let cur_fp = bbp.vm.code.fn_structural_fingerprint(code, fid)
+            if fid < mc.fn_fps.len() && mc.fn_fps[fid] == cur_fp {
+                lc.method_state[fid] = 2
+                mc.stats.cache_hits += 1
+                return ptr
+            }
+            mc.fn_ptrs[fid] = 0
+            if fid < mc.fn_fps.len() { mc.fn_fps[fid] = 0 }
+            if mc.fn_table_buf.addr != 0 && (fid + 1) * 8 <= mc.fn_table_buf.cap_bytes {
+                let ft = std.ffi.MutPtr.from_raw<u64>(mc.fn_table_buf.addr)
+                ft.write_at(fid, 0)
+            }
+        } else if ptr == 1 {
+            lc.method_state[fid] = 1
             return 0
         }
     }
     method_compile_fn(mut mc, mut lc, mut code, fid)
 }
 
-priv fn find_global_str_word(mut h: bbp.vm.eval_core.VmHeap, s: str) -> u64 {
+priv fn find_global_str_word(mut h: bbp.vm.eval_core.VmHeap, idx: u64, s: str) -> u64 {
+    if idx < h.typeof_strs.len() {
+        return h.typeof_strs[idx].word
+    }
     h.intern_str(s).word
+}
+
+priv fn sync_capture_range(
+    mut mc: MethodCache,
+    h: bbp.vm.eval_core.VmHeap,
+    start_ci: u64,
+    end_ci: u64,
+    nobj: u64
+) needs { std.Unsafe } {
+    let craw = std.ffi.MutPtr.from_raw<u64>(mc.cap_raw_buf.addr)
+    let cread = std.ffi.MutPtr.from_raw<u64>(mc.cap_read_buf.addr)
+    let hole = bbp.vm.value.js_hole().word
+    for ci in start_ci..end_ci {
+        let cv = h.captures[ci]
+        craw.write_at(ci, cv.word)
+        if bbp.vm.value.is_object(cv) {
+            let coid = bbp.vm.value.id(cv).to_u64()
+            if coid < nobj && (h.objs[coid].kind is .Cell) {
+                mc.cap_cell_indices.push((ci, coid.to_u32()))
+                if h.objs[coid].is_cell_init() {
+                    cread.write_at(ci, h.objs[coid].cell_val.word)
+                } else {
+                    cread.write_at(ci, hole)
+                }
+            } else {
+                cread.write_at(ci, hole)
+            }
+        } else {
+            cread.write_at(ci, hole)
+        }
+    }
+}
+
+priv fn sync_obj_range(
+    mc: MethodCache,
+    h: bbp.vm.eval_core.VmHeap,
+    code: bbp.vm.code.Code,
+    start_oid: u64,
+    end_oid: u64
+) needs { std.Unsafe } {
+    let cf = std.ffi.MutPtr.from_raw<u64>(mc.closure_fid_buf.addr)
+    let ocs = std.ffi.MutPtr.from_raw<u64>(mc.obj_cap_start_buf.addr)
+    let nfn = code.functions.len()
+    for oid in start_oid..end_oid {
+        if h.objs[oid].kind is .Closure {
+            let fid = h.objs[oid].func_id.to_u64()
+            if fid < nfn {
+                let f = code.functions[fid]
+                if f.kind < 2 && !f.generator && !f.asynchronous && !f.eval {
+                    cf.write_at(oid, fid + 1)
+                } else {
+                    cf.write_at(oid, 0)
+                }
+            } else {
+                cf.write_at(oid, 0)
+            }
+            if h.objs[oid].captures_len > 0 {
+                ocs.write_at(oid, h.objs[oid].captures_start.to_u64() + 1)
+            } else {
+                ocs.write_at(oid, 0)
+            }
+        } else {
+            cf.write_at(oid, 0)
+            ocs.write_at(oid, 0)
+        }
+    }
+}
+
+@inline(never)
+priv fn method_sync_full_rebuild(
+    mut mc: MethodCache,
+    mut h: bbp.vm.eval_core.VmHeap,
+    code: bbp.vm.code.Code
+) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let ctx = std.ffi.MutPtr.from_raw<u64>(mc.ctx_buf.addr)
+    let nobj = h.objs.len()
+    let ncaps = h.captures.len()
+    let nc = h.consts.len()
+
+    if !ensure_u64_buf(mut mc.closure_fid_buf, nobj) { return false }
+    if !ensure_u64_buf(mut mc.obj_cap_start_buf, nobj) { return false }
+    if !ensure_u64_buf(mut mc.cap_raw_buf, ncaps) { return false }
+    if !ensure_u64_buf(mut mc.cap_read_buf, ncaps) { return false }
+    if !ensure_u64_buf(mut mc.consts_buf, nc) { return false }
+
+    mc.cap_cell_indices.clear()
+    sync_capture_range(mut mc, h, 0, ncaps, nobj)
+    sync_obj_range(mc, h, code, 0, nobj)
+
+    let cp = std.ffi.MutPtr.from_raw<u64>(mc.consts_buf.addr)
+    for i in 0..nc {
+        cp.write_at(i, h.consts[i].word)
+    }
+
+    let names: [str] = ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"]
+    for i in 0..names.len() {
+        ctx.write_at(bbp.vm.jit_method.CTX_STR_TYPEOF_BASE + i, find_global_str_word(mut h, i, names[i]))
+    }
+    mc.typeof_ready = true
+    mc.typeof_reclaims = h.gc_collections
+
+    mc.last_objs_len = nobj
+    mc.last_caps_len = ncaps
+    mc.last_consts_len = nc
+    mc.last_reclaims = h.gc_collections
+    mc.last_compact_gen = h.code_compact_gen
+    mc.sync_full += 1
+    true
 }
 
 priv fn method_sync_context(
@@ -397,105 +712,61 @@ priv fn method_sync_context(
     code: bbp.vm.code.Code
 ) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let ctx = std.ffi.MutPtr.from_raw<u64>(mc.ctx_buf.addr)
-    let objs_changed = !mc.typeof_ready
-        || h.gc_collections != mc.last_reclaims
-        || h.objs.len() != mc.last_objs_len
-        || h.captures.len() != mc.last_caps_len
+    let nobj = h.objs.len()
+    let ncaps = h.captures.len()
+    let nc = h.consts.len()
 
-    if objs_changed {
-        let nobj = h.objs.len()
-        if !ensure_u64_buf(mut mc.closure_fid_buf, nobj) { return false }
-        if !ensure_u64_buf(mut mc.obj_cap_start_buf, nobj) { return false }
-        let cf = std.ffi.MutPtr.from_raw<u64>(mc.closure_fid_buf.addr)
-        let ocs = std.ffi.MutPtr.from_raw<u64>(mc.obj_cap_start_buf.addr)
-        let ncaps = h.captures.len()
-        if !ensure_u64_buf(mut mc.cap_raw_buf, ncaps) { return false }
-        if !ensure_u64_buf(mut mc.cap_read_buf, ncaps) { return false }
-        let craw = std.ffi.MutPtr.from_raw<u64>(mc.cap_raw_buf.addr)
-        let cread = std.ffi.MutPtr.from_raw<u64>(mc.cap_read_buf.addr)
-        let hole = bbp.vm.value.js_hole().word
-        mc.cap_cell_indices.clear()
+    let can_incremental = mc.typeof_ready
+        && h.gc_collections == mc.last_reclaims
+        && h.code_compact_gen == mc.last_compact_gen
+        && nobj >= mc.last_objs_len
+        && ncaps >= mc.last_caps_len
+        && nc >= mc.last_consts_len
 
-        for ci in 0..ncaps {
-            let cv = h.captures[ci]
-            craw.write_at(ci, cv.word)
-            if bbp.vm.value.is_object(cv) {
-                let coid = bbp.vm.value.id(cv).to_u64()
-                if coid < nobj && (h.objs[coid].kind is .Cell) {
-                    mc.cap_cell_indices.push((ci, coid.to_u32()))
-                    if h.objs[coid].is_cell_init() {
-                        cread.write_at(ci, h.objs[coid].cell_val.word)
-                    } else {
-                        cread.write_at(ci, hole)
-                    }
+    if can_incremental {
+        let prev_cells = mc.cap_cell_indices.len()
+        if ncaps > mc.last_caps_len {
+            if !ensure_u64_buf(mut mc.cap_raw_buf, ncaps) { return false }
+            if !ensure_u64_buf(mut mc.cap_read_buf, ncaps) { return false }
+            sync_capture_range(mut mc, h, mc.last_caps_len, ncaps, nobj)
+            mc.last_caps_len = ncaps
+        }
+        if prev_cells > 0 {
+            let cread = std.ffi.MutPtr.from_raw<u64>(mc.cap_read_buf.addr)
+            let hole = bbp.vm.value.js_hole().word
+            for idx in 0..prev_cells {
+                let (ci, coid) = mc.cap_cell_indices[idx]
+                let uoid = coid.to_u64()
+                if uoid < nobj && (h.objs[uoid].kind is .Cell) && h.objs[uoid].is_cell_init() {
+                    cread.write_at(ci, h.objs[uoid].cell_val.word)
                 } else {
                     cread.write_at(ci, hole)
                 }
-            } else {
-                cread.write_at(ci, hole)
             }
         }
-
-        let nfn = code.functions.len()
-        for oid in 0..nobj {
-            if h.objs[oid].kind is .Closure {
-                let fid = h.objs[oid].func_id.to_u64()
-                if fid < nfn {
-                    let f = code.functions[fid]
-                    if f.kind < 2 && !f.generator && !f.asynchronous && !f.eval {
-                        cf.write_at(oid, fid + 1)
-                    } else {
-                        cf.write_at(oid, 0)
-                    }
-                } else {
-                    cf.write_at(oid, 0)
-                }
-                if h.objs[oid].captures_len > 0 {
-                    ocs.write_at(oid, h.objs[oid].captures_start.to_u64() + 1)
-                } else {
-                    ocs.write_at(oid, 0)
-                }
-            } else {
-                cf.write_at(oid, 0)
-                ocs.write_at(oid, 0)
+        if nobj > mc.last_objs_len {
+            if !ensure_u64_buf(mut mc.closure_fid_buf, nobj) { return false }
+            if !ensure_u64_buf(mut mc.obj_cap_start_buf, nobj) { return false }
+            sync_obj_range(mc, h, code, mc.last_objs_len, nobj)
+            mc.last_objs_len = nobj
+        }
+        if nc > mc.last_consts_len {
+            if !ensure_u64_buf(mut mc.consts_buf, nc) { return false }
+            let cp = std.ffi.MutPtr.from_raw<u64>(mc.consts_buf.addr)
+            for i in mc.last_consts_len..nc {
+                cp.write_at(i, h.consts[i].word)
             }
+            mc.last_consts_len = nc
         }
-        mc.last_objs_len = nobj
-        mc.last_caps_len = ncaps
-    } else if !mc.cap_cell_indices.is_empty() {
-        let cread = std.ffi.MutPtr.from_raw<u64>(mc.cap_read_buf.addr)
-        let hole = bbp.vm.value.js_hole().word
-        for (ci, coid) in mc.cap_cell_indices {
-            let uoid = coid.to_u64()
-            if uoid < h.objs.len() && (h.objs[uoid].kind is .Cell) && h.objs[uoid].is_cell_init() {
-                cread.write_at(ci, h.objs[uoid].cell_val.word)
-            } else {
-                cread.write_at(ci, hole)
-            }
+        mc.sync_incremental += 1
+    } else {
+        if !method_sync_full_rebuild(mut mc, mut h, code) {
+            return false
         }
-    }
-
-    if !mc.typeof_ready || h.gc_collections != mc.last_reclaims || h.consts.len() != mc.last_consts_len {
-        let nc = h.consts.len()
-        if !ensure_u64_buf(mut mc.consts_buf, nc) { return false }
-        let cp = std.ffi.MutPtr.from_raw<u64>(mc.consts_buf.addr)
-        for i in 0..nc {
-            cp.write_at(i, h.consts[i].word)
-        }
-        mc.last_consts_len = nc
-    }
-
-    if !mc.typeof_ready || mc.typeof_reclaims != h.gc_collections {
-        let names: [str] = ["undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function"]
-        for i in 0..names.len() {
-            ctx.write_at(bbp.vm.jit_method.CTX_STR_TYPEOF_BASE + i, find_global_str_word(mut h, names[i]))
-        }
-        mc.typeof_ready = true
-        mc.typeof_reclaims = h.gc_collections
     }
 
     let ng = mc.globals.names.len()
-    if ng > 0 {
+    if ng > 0 && (!can_incremental || h.global_prop_version != mc.last_global_ver || ng != mc.last_globals_len) {
         if !ensure_u64_buf(mut mc.globals_buf, ng) { return false }
         let gp = std.ffi.MutPtr.from_raw<u64>(mc.globals_buf.addr)
         let goid = h.global_id.to_u64()
@@ -515,9 +786,14 @@ priv fn method_sync_context(
                 .None => gp.write_at(i, hole)
             }
         }
+        mc.last_global_ver = h.global_prop_version
+        mc.last_globals_len = ng
+        mc.globals_synced += 1
+    } else if ng == 0 {
+        mc.last_global_ver = h.global_prop_version
+        mc.last_globals_len = 0
     }
 
-    mc.last_reclaims = h.gc_collections
     ctx.write_at(bbp.vm.jit_method.CTX_FN_TABLE_PTR, mc.fn_table_buf.addr)
     ctx.write_at(bbp.vm.jit_method.CTX_FN_TABLE_LEN, mc.fn_ptrs.len())
     ctx.write_at(bbp.vm.jit_method.CTX_GLOBALS_PTR, mc.globals_buf.addr)
@@ -533,6 +809,33 @@ priv fn method_sync_context(
     true
 }
 
+priv fn compute_safe_max_depth(mc: MethodCache, h: bbp.vm.eval_core.VmHeap) -> u64 needs { bbp.host.sys.BbpHostSys } {
+    let max_depth = bbp.vm.jit_method.METHOD_MAX_DEPTH.to_u64()
+    if h.has_stack_limit {
+        if h.frames.len() >= h.max_frames {
+            return 0
+        }
+        let rem_frames = h.max_frames - h.frames.len()
+        if rem_frames < max_depth {
+            max_depth = rem_frames
+        }
+    }
+    let stack_lim = bbp.host.jit.thread_stack_limit()
+    if stack_lim != 0 && mc.sp_probe_addr != 0 {
+        let sp = bbp.host.jit.call_i_i(mc.sp_probe_addr, 0).to_u64()
+        if sp <= stack_lim {
+            return 0
+        }
+        let avail = sp - stack_lim
+        // Worst-case compiled native frame is < 4096 bytes.
+        let safe_depth = avail / 4096
+        if safe_depth < max_depth {
+            max_depth = safe_depth
+        }
+    }
+    max_depth
+}
+
 pub fn method_try_enter(
     mut mc: MethodCache,
     mut lc: bbp.vm.numeric_loop.LoopCache,
@@ -545,11 +848,22 @@ pub fn method_try_enter(
     }
     let top = h.frames.len() - 1
     let fr = h.frames[top]
-    if fr.constructing || fr.argc > 6 || fr.fid >= code.functions.len() {
+    if fr.fid >= code.functions.len() {
         return false
     }
     let f = code.functions[fr.fid]
     if f.kind >= 2 || f.generator || f.asynchronous || f.eval {
+        ensure_lc_method_len(mut lc, fr.fid)
+        lc.method_state[fr.fid] = 1
+        if fr.fid < mc.fn_ptrs.len() { mc.fn_ptrs[fr.fid] = 1 }
+        return false
+    }
+    if fr.constructing || fr.argc > 6 {
+        record_deopt_backoff(mut mc, mut lc, fr.fid, true)
+        return false
+    }
+    if fr.fid < mc.fn_backoff_rem.len() && mc.fn_backoff_rem[fr.fid] > 0 {
+        mc.fn_backoff_rem[fr.fid] -= 1
         return false
     }
     let left = step_limit - h.steps
@@ -558,6 +872,10 @@ pub fn method_try_enter(
     }
     let code_ptr = method_prepare_fn(mut mc, mut lc, mut code, fr.fid)
     if code_ptr == 0 {
+        return false
+    }
+    let max_depth = compute_safe_max_depth(mc, h)
+    if max_depth == 0 {
         return false
     }
 
@@ -575,7 +893,7 @@ pub fn method_try_enter(
         ctx.write_at(bbp.vm.jit_method.CTX_STEPS_LEFT, left.to_u64())
         ctx.write_at(bbp.vm.jit_method.CTX_STEPS_INITIAL, left.to_u64())
         ctx.write_at(bbp.vm.jit_method.CTX_DEPTH, 0)
-        ctx.write_at(bbp.vm.jit_method.CTX_MAX_DEPTH, bbp.vm.jit_method.METHOD_MAX_DEPTH.to_u64())
+        ctx.write_at(bbp.vm.jit_method.CTX_MAX_DEPTH, max_depth)
         ctx.write_at(bbp.vm.jit_method.CTX_ENTRY_CALLEE, fr.callee.word)
         ctx.write_at(bbp.vm.jit_method.CTX_ENTRY_RECEIVER, fr.receiver.word)
         ctx.write_at(bbp.vm.jit_method.CTX_ENTRY_ARGC, fr.argc)
@@ -593,6 +911,10 @@ pub fn method_try_enter(
         let st = bbp.host.jit.call_jit(mc.trampoline_addr, mc.ctx_buf.addr, code_ptr, 0, 0, 0, 0)
         mc.stats.entries += 1
         if st == 0 {
+            if fr.fid < mc.fn_deopts.len() {
+                mc.fn_deopts[fr.fid] = 0
+                mc.fn_backoff_rem[fr.fid] = 0
+            }
             let ret_w = ctx.read_at(bbp.vm.jit_method.CTX_RET_VAL)
             let sl = ctx.read_at(bbp.vm.jit_method.CTX_STEPS_LEFT).to_i64()
             let raw_used = left - sl
@@ -600,11 +922,11 @@ pub fn method_try_enter(
             h.steps += used
             mc.stats.native_steps += used.to_u64()
             let _ = h.frames.pop() catch { std.NotFound { .. } => return false }
-            while h.locals.len() > fr.local_base {
-                let _ = h.locals.pop() catch { std.NotFound { .. } => break }
+            if h.locals.len() > fr.local_base {
+                h.locals.truncate(fr.local_base)
             }
-            while h.operands.len() > fr.operand_base {
-                let _ = h.operands.pop() catch { std.NotFound { .. } => break }
+            if h.operands.len() > fr.operand_base {
+                h.operands.truncate(fr.operand_base)
             }
             h.operands.push(bbp.vm.value.Value { word: ret_w })
             return true
@@ -613,11 +935,24 @@ pub fn method_try_enter(
             let want = ctx.read_at(bbp.vm.jit_method.CTX_WANT_COMPILE_FID)
             if want > 0 {
                 let wfid = want - 1
+                if wfid < lc.method_state.len() && lc.method_state[wfid] == 1 {
+                    ensure_lc_method_len(mut lc, fr.fid)
+                    lc.method_state[fr.fid] = 1
+                    mc.stats.deopts += 1
+                    return false
+                }
                 if method_compile_fn(mut mc, mut lc, mut code, wfid) != 0 {
                     mc.stats.retries += 1
                     continue
                 }
+                if wfid < lc.method_state.len() && lc.method_state[wfid] == 1 {
+                    ensure_lc_method_len(mut lc, fr.fid)
+                    lc.method_state[fr.fid] = 1
+                    mc.stats.deopts += 1
+                    return false
+                }
             }
+            record_deopt_backoff(mut mc, mut lc, fr.fid, false)
             mc.stats.deopts += 1
             return false
         }
@@ -626,9 +961,11 @@ pub fn method_try_enter(
             h.fault = .InstructionLimit
             return true
         }
+        record_deopt_backoff(mut mc, mut lc, fr.fid, false)
         mc.stats.deopts += 1
         return false
     }
+    record_deopt_backoff(mut mc, mut lc, fr.fid, false)
     mc.stats.deopts += 1
     false
 }
@@ -640,7 +977,7 @@ pub fn evaluate_method_jit(
     step_limit: i64
 ) -> bbp.vm.eval_core.EvalResult needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     let lc = bbp.vm.numeric_loop.LoopCache.new()
-    mc.sync_code_identity(code)
+    mc.sync_code_identity(h, code)
     lc.enable_method_jit(code.functions.len())
     loop {
         if lc.method_ready && !h.frames.is_empty() {
@@ -656,6 +993,7 @@ pub fn evaluate_method_jit(
                     }
                 }
                 if h.frames.is_empty() {
+                    let _ = mc.reclaim_quiescent(h)
                     let rv = if !h.operands.is_empty() {
                         h.operands.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
                     } else {
@@ -679,11 +1017,15 @@ pub fn evaluate_method_jit(
             lc.native_ready = false
         }
         match bbp.vm.eval_core.run_until_depth_jit_step(mut h, mut code, step_limit, 0, mut lc) {
-            .Some(res) => return res
+            .Some(res) => {
+                let _ = mc.reclaim_quiescent(h)
+                return res
+            }
             .None => {
                 if (lc.method_ready || lc.native_ready) && !h.frames.is_empty() {
                     continue
                 }
+                let _ = mc.reclaim_quiescent(h)
                 let rv = if !h.operands.is_empty() {
                     h.operands.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
                 } else {
@@ -771,6 +1113,7 @@ pub fn eval_script_method_jit(
         s.heap.handlers.clear()
         s.heap.threw = false
         s.heap.fault = .None
+        let _ = mc.reclaim_quiescent(s.heap)
     }
     res
 }
@@ -782,7 +1125,7 @@ pub fn evaluate_method_jit_session_bridged(
     mut code: bbp.vm.code.Code,
     step_limit: i64
 ) -> bbp.vm.eval_core.EvalResult needs { bbp.vm.eval_core.HostStringBridge, bbp.host.sys.BbpHostSys, std.Unsafe } {
-    mc.sync_session_code(mut lc, code)
+    mc.sync_session_code(mut lc, h, code)
     loop {
         if lc.method_ready && !h.frames.is_empty() {
             lc.method_ready = false
@@ -797,6 +1140,7 @@ pub fn evaluate_method_jit_session_bridged(
                     }
                 }
                 if h.frames.is_empty() {
+                    let _ = mc.reclaim_quiescent(h)
                     let rv = if !h.operands.is_empty() {
                         h.operands.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
                     } else {
@@ -820,11 +1164,15 @@ pub fn evaluate_method_jit_session_bridged(
             lc.native_ready = false
         }
         match bbp.vm.eval_core.run_until_depth_jit_step_b(mut h, mut code, step_limit, 0, mut lc) {
-            .Some(res) => return res
+            .Some(res) => {
+                let _ = mc.reclaim_quiescent(h)
+                return res
+            }
             .None => {
                 if (lc.method_ready || lc.native_ready) && !h.frames.is_empty() {
                     continue
                 }
+                let _ = mc.reclaim_quiescent(h)
                 let rv = if !h.operands.is_empty() {
                     h.operands.pop() catch { std.NotFound { .. } => bbp.vm.value.js_undefined() }
                 } else {
@@ -870,6 +1218,7 @@ pub fn call_fn_method_jit_session_bridged(
         s.heap.handlers.clear()
         s.heap.threw = false
         s.heap.fault = .None
+        let _ = mc.reclaim_quiescent(s.heap)
     }
     res
 }

@@ -174,3 +174,68 @@ test "bbp vm value integer and regexp_case" {
     assert bbp.vm.regexp_case.canonical(97, false) == 65
     assert bbp.vm.regexp_case.in_range(107, 0x212a, 0x212a, true)
 }
+
+test "bbp host jit checked_align_up, pinned code, and pool reclamation" {
+    assert bbp.host.jit.checked_align_up(0, 16) == .Some(0)
+    assert bbp.host.jit.checked_align_up(1, 16) == .Some(16)
+    assert bbp.host.jit.checked_align_up(16, 16) == .Some(16)
+    assert bbp.host.jit.checked_align_up(17, 16) == .Some(32)
+    assert bbp.host.jit.checked_align_up(7, 0) == .Some(7)
+    assert bbp.host.jit.checked_align_up(7, 1) == .Some(7)
+    assert bbp.host.jit.checked_align_up(std.u64.MAX, 16).is_none()
+    assert bbp.host.jit.checked_align_up(std.u64.MAX - 14, 16).is_none()
+    assert bbp.host.jit.checked_align_up(std.u64.MAX - 15, 16) == .Some(std.u64.MAX - 15)
+    assert bbp.host.jit.SHARED_CODE_BUDGET == 32 * 1024 * 1024
+
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let stub: Vec<u8> = if bbp.host.jit.is_arm64() {
+                [0x00, 0x04, 0x01, 0x9b, 0xc0, 0x03, 0x5f, 0xd6] // madd x0,x0,x1,x1; ret
+            } else if std.os.target() is .Windows {
+                [0x48, 0x8d, 0x04, 0x11, 0xc3] // lea rax, [rcx + rdx]; ret
+            } else {
+                [0x48, 0x0f, 0xaf, 0xfe, 0x48, 0x8d, 0x04, 0x37, 0xc3] // imul rdi,rsi; lea rax,[rdi+rsi]; ret
+            }
+            let expected: i64 = if !bbp.host.jit.is_arm64() && (std.os.target() is .Windows) { 13 } else { 49 }
+
+            let pool = bbp.host.jit.SharedCodePool.new()
+            let pinned = pool.publish_pinned_code(stub)
+            assert pinned != 0
+            assert pool.pinned_chunks.len() == 1
+            assert bbp.host.jit.call_ii_i(pinned, 6, 7) == expected
+
+            let a1 = pool.publish_code(stub)
+            let a2 = pool.publish_code(stub)
+            assert a1 != 0 && a2 != 0 && a1 != a2
+            assert pool.emitted_bytes == stub.len() * 2
+            assert pool.committed_bytes >= pool.emitted_bytes
+            assert pool.reserved_bytes >= pool.committed_bytes
+            assert bbp.host.jit.call_ii_i(a1, 6, 7) == expected
+            assert bbp.host.jit.call_ii_i(a2, 6, 7) == expected
+
+            // Retire and reclaim active chunks while pinned code stays live.
+            let retired = pool.retire_all_active(1)
+            assert retired >= 1 && pool.retired_chunks == retired
+            assert pool.reclaim_before_epoch(0) == 0
+            let reclaimed = pool.reclaim_before_epoch(1)
+            assert reclaimed == retired
+            assert pool.chunks.is_empty()
+            assert pool.retired_chunks == 0
+            assert pool.reserved_bytes == 0 && pool.committed_bytes == 0 && pool.emitted_bytes == 0
+            assert pool.pinned_chunks.len() == 1
+            assert bbp.host.jit.call_ii_i(pinned, 6, 7) == expected
+
+            // Publish again after reclamation.
+            let a3 = pool.publish_code(stub)
+            assert a3 != 0
+            assert bbp.host.jit.call_ii_i(a3, 6, 7) == expected
+            pool.destroy()
+            assert pool.pinned_chunks.is_empty() && pool.chunks.is_empty()
+
+            // Tiny budget rejects oversized publication cleanly.
+            let tiny = bbp.host.jit.SharedCodePool.with_budget(1024)
+            assert tiny.publish_code(stub) == 0
+            tiny.destroy()
+        }
+    }
+}

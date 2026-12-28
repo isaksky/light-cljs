@@ -1037,7 +1037,7 @@ priv fn build_code_from_snap(snap: VmSnapshot) -> bbp.vm.code.Code {
     } else {
         []
     }
-    bbp.vm.code.Code {
+    let code = bbp.vm.code.Code {
         source_bytes: if inc { copy_vec(snap.source_bytes) } else { [] }
         functions: copy_vec(snap.functions)
         constants: if inc { copy_vec(snap.code_constants) } else { [] }
@@ -1065,7 +1065,11 @@ priv fn build_code_from_snap(snap: VmSnapshot) -> bbp.vm.code.Code {
         cold_ins_bytes: copy_vec(snap.cold_ins_bytes)
         cold_fn_offs: copy_vec(snap.cold_fn_offs)
         cold_fn_lens: copy_vec(snap.cold_fn_lens)
+        code_id: 0
+        code_gen: 1
     }
+    code.code_id = bbp.vm.code.compute_code_id(code)
+    move code
 }
 
 priv fn build_prop_idx_map(props: [bbp.vm.eval_core.Prop]) -> Map<str, u64> {
@@ -1439,7 +1443,10 @@ pub fn into_session(move snap: VmSnapshot, mut ctrl: SnapControl) -> Option<bbp.
         cold_ins_bytes: if lazy_ins { std.mem.replace(mut snap.cold_ins_bytes, []) } else { [] }
         cold_fn_offs: if lazy_ins { std.mem.replace(mut snap.cold_fn_offs, []) } else { [] }
         cold_fn_lens: if lazy_ins { std.mem.replace(mut snap.cold_fn_lens, []) } else { [] }
+        code_id: 0
+        code_gen: 1
     }
+    code.code_id = bbp.vm.code.compute_code_id(code)
     if lazy_ins {
         for sa in snap.suspended_asyncs {
             if !bbp.vm.code.thaw_fn(mut code, sa.frame.fid) { let _ = reject(mut ctrl, .Code); return .None }
@@ -1675,6 +1682,14 @@ pub fn restore_into(snap: VmSnapshot, mut dst: bbp.vm.eval_core.SessionVm, mut c
     dst.code.error_pc = -1
     dst.code.decoded = hd.code_decoded
     dst.code.aot_enabled = hd.code_aot_enabled
+    let next_code_id = bbp.vm.code.compute_code_id(dst.code)
+    dst.code.code_id = if next_code_id == dst.code.code_id {
+        next_code_id ^ 0x9E37_79B9_7F4A_7C15u64
+    } else {
+        next_code_id
+    }
+    if dst.code.code_id == 0 { dst.code.code_id = 1 }
+    dst.code.code_gen += 1
 
     // Restore VmHeap in place reusing existing Vec allocations.
     restore_heap_into(snap, mut dst.heap)
